@@ -70,6 +70,7 @@ fn cursor_is_incremental_and_import_does_not_echo() {
     assert_eq!(pull(&mut b, &a).applied, 3);
     assert!(b.get_task(&d.task.id).unwrap().title.starts_with("书房主机 的任务 #"));
     assert!(b.export_since(0).unwrap().is_empty(), "导入不得产生回声");
+    assert_eq!((a.list_local_tasks().unwrap().len(), b.list_local_tasks().unwrap().len()), (1, 0));
     assert_eq!(pull(&mut b, &a), ImportStats::default(), "游标之前的记录不重复处理");
     let head = b.sync_peer(P).unwrap().unwrap().devices[a.device_id()].seq;
     a.set_task_pinned(&d.task.id, true).unwrap();

@@ -52,6 +52,11 @@ export interface OpResult { needs_force: boolean; ok: boolean; message: string; 
 export interface HookFinding { level: "warn" | "block"; rule: string; message: string }
 export interface DocsState { has_docs_dir: boolean; has_overview: boolean; has_changelog: boolean; has_agents_md: boolean; files: string[] }
 export interface HubState { url: string | null; connected: boolean; user: any }
+export interface SyncStatus {
+  enabled: boolean; target: string | null; device_name: string; last_ok_at: number | null; last_error: string | null;
+  devices: Record<string, { seq: number; name: string; last_push_at: number }>;
+}
+export interface SyncReport { pushed: number; applied: number; kept_local: number; rejected: number; warnings: string[] }
 export interface AppInfo { version: string; device_id: string; data_dir: string; os: string }
 
 export type EngineEvent =
@@ -95,6 +100,10 @@ export const api = {
   gitPreMergeCheck: (target: string, branch: string) => invoke<HookFinding[]>("git_pre_merge_check", { target, branch }),
   gitOp: (target: string, op: Record<string, unknown>) => invoke<OpResult>("git_op", { target, op }),
   gitCommitDiff: (target: string, hash: string) => invoke<string>("git_commit_diff", { target, hash }),
+  syncStatus: () => invoke<SyncStatus>("sync_status"),
+  syncConfigure: (url: string, name: string) => invoke<void>("sync_configure", { url, name }),
+  syncDisable: () => invoke<void>("sync_disable"),
+  syncNow: () => invoke<SyncReport | null>("sync_now"),
   hubState: () => invoke<HubState>("hub_state"),
   hubAuth: (url: string, kind: string, body: Record<string, unknown>) => invoke<HubState>("hub_auth", { url, kind, body }),
   hubLogout: () => invoke<void>("hub_logout"),

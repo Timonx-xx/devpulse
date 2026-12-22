@@ -3,6 +3,7 @@ import { api, type AppInfo, type CodexProbe, type EngineSettings } from "../api"
 import { toast, toastError, useStore, actions } from "../store";
 import { confirmDialog } from "../components/Modals";
 import { addProjectFlow } from "./NewTaskPage";
+import { SyncSection } from "./SyncSection";
 
 export function SettingsPage() {
   const projects = useStore((s) => s.projects);
@@ -88,6 +89,7 @@ export function SettingsPage() {
           ))}
           <button className="btn small" onClick={addProjectFlow}>添加项目…</button>
         </div>
+        <SyncSection />
         <h3>关于</h3>
         <div className="card">
           {info && (

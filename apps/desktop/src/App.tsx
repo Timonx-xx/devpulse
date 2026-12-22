@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api, onEngineEvent } from "./api";
 import { actions, toast, useStore } from "./store";
 import { Sidebar } from "./components/Sidebar";
@@ -20,6 +21,7 @@ export default function App() {
     document.documentElement.dataset.os = navigator.userAgent.includes("Windows") ? "windows" : navigator.userAgent.includes("Mac") ? "mac" : "linux";
     actions.refresh().catch(() => {});
     const un = onEngineEvent(actions.handle);
+    const unSync = listen("dp-sync", () => actions.onSynced().catch(() => {}));
     // 团队中心事件轮询：新胶囊 / 回复 / 状态变化提醒
 
     const poll = async () => {
@@ -40,6 +42,7 @@ export default function App() {
     const timer = setInterval(poll, 8000);
     return () => {
       un.then((f) => f());
+      unSync.then((f) => f());
       clearInterval(timer);
     };
   }, []);

@@ -257,6 +257,17 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// 仅本机执行的任务（团队动态按设备上报，不重复上报其他设备同步来的任务）。
+    pub fn list_local_tasks(&self) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{TASK_SELECT} WHERE deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.task_id=tasks.id AND s.exec_device<>?1)
+             ORDER BY pinned DESC, last_activity_at DESC"
+        ))?;
+        let rows = stmt.query_map([&self.device_id], task_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn task_detail(&self, task_id: &str) -> Result<TaskDetail> {
         let task = self.get_task(task_id)?;
         let sessions = self.sessions_of(task_id)?;

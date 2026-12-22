@@ -112,7 +112,7 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
                 let (Some(url), Some(token)) = (s.meta_get("hub_url").ok().flatten(), s.meta_get("hub_token").ok().flatten()) else { continue };
                 let projects = s.list_projects().unwrap_or_default();
                 let tasks: Vec<Value> = s
-                    .list_tasks()
+                    .list_local_tasks()
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|t| !t.scratch)

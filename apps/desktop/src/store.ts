@@ -92,6 +92,14 @@ export const actions = {
     const [tasks, projects, pending] = await Promise.all([api.listTasks(), api.listProjects(), api.pendingApprovals()]);
     set({ tasks, projects, pendingApprovals: new Set(pending) });
   },
+  /** 多设备同步完成：刷新列表并丢弃可能过期的详情缓存。 */
+  async onSynced() {
+    await actions.refresh();
+    const { view, tasks } = state;
+    const open = view.kind === "task" ? view.id : null;
+    set((s) => ({ details: Object.fromEntries(Object.entries(s.details).filter(([id]) => id === open)) }));
+    if (open && tasks.some((t) => t.id === open)) await actions.loadDetail(open);
+  },
   async refreshProjects() {
     set({ projects: await api.listProjects() });
   },

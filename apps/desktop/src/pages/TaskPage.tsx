@@ -18,6 +18,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
 
+  const [deviceId, setDeviceId] = useState<string | null>(null);
+  useEffect(() => { api.appInfo().then((i) => setDeviceId(i.device_id)).catch(() => {}); }, []);
+
   useEffect(() => {
     if (!detail) actions.loadDetail(taskId);
   }, [taskId, detail]);
@@ -39,6 +42,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     if (t) api.updateTask(task.id, { op: "rename", title: t }).catch(toastError);
   };
 
+  const foreign = deviceId !== null && session.exec_device !== deviceId;
   return (
     <div className={"taskpage" + (panel ? " with-panel" : "")}>
       <div className="ctool" data-tauri-drag-region>
@@ -53,15 +57,17 @@ export function TaskPage({ taskId }: { taskId: string }) {
           {session.workspace_mode === "worktree" ? "隔离工作区" : session.workspace_mode === "in_place" ? (project ? "直接改项目目录" : "独立目录") : "临时目录"}
         </div>
         <div className="spacer" data-tauri-drag-region />
-        {running && (
+        {running && !foreign && (
           <button className="btn small" onClick={() => api.interrupt(task.id).catch(toastError)}>
             ■ 停止
           </button>
         )}
         <MoreMenu detail={detail} />
-        <button className={"btn small" + (panel ? " on" : "")} onClick={() => setPanel(!panel)} title="改动面板">
-          ± 改动
-        </button>
+        {!foreign && (
+          <button className={"btn small" + (panel ? " on" : "")} onClick={() => setPanel(!panel)} title="改动面板">
+            ± 改动
+          </button>
+        )}
       </div>
       <div className="task-body">
         <div
@@ -73,15 +79,20 @@ export function TaskPage({ taskId }: { taskId: string }) {
           }}
         >
           <div className="thread">
-            {detail.turns.map((t) => (
+            {foreign && (
+              <div className="muted center pad">
+                该任务在其他设备上执行，这里只同步状态（{detail.turns.length} 个回合，{running ? "运行中" : "未在运行"}）；对话与改动请到执行设备查看。
+              </div>
+            )}
+            {!foreign && detail.turns.map((t) => (
               <TurnView key={t.id} turn={t} items={detail.items.filter((i) => i.turn_id === t.id)} pending={pending} taskId={task.id} live={live} />
             ))}
-            {detail.turns.length === 0 && <div className="muted center pad">准备工作区…</div>}
+            {!foreign && detail.turns.length === 0 && <div className="muted center pad">准备工作区…</div>}
           </div>
         </div>
-        <Composer taskId={task.id} running={running} />
+        {!foreign && <Composer taskId={task.id} running={running} />}
       </div>
-      {panel && <ChangesPanel detail={detail} tick={live.diffTick} onClose={() => setPanel(false)} />}
+      {panel && !foreign && <ChangesPanel detail={detail} tick={live.diffTick} onClose={() => setPanel(false)} />}
     </div>
   );
 }

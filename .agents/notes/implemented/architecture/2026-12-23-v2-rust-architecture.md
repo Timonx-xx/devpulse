@@ -47,6 +47,16 @@ date: 2026-12-23
 - 桌面壳：Tauri 2，命令层见 `apps/desktop/src-tauri/src/lib.rs`；引擎事件经 `dp-event` 推给 UI；窗口失焦时发系统通知。
   hub 访问经 Rust 侧 reqwest(rustls) 代理（避免 webview 混合内容/CORS），路径限制 `/api/` 前缀。
 
+## GitHub 私有仓同步契约
+- 领域层 `devpulse-core::sync`，传输层 `devpulse-runner::sync`，桌面壳每 120 秒一轮（失败指数退避）。教程见 `docs/github-sync.md`。
+- 导出是**结构化白名单**，不做自由文本脱敏：标题、提示词、回复、failure_message、remote_url、路径、自定义分支一律不出本机；
+  新增字段若含自由文本不得直接加入 DTO。仓库只传归一化地址的 UUIDv5（`repo_key`），这是匹配标识，不防字典猜测。
+- 布局 `devices/<设备ID>/{device.json,log/<首seq>.jsonl}`，每台设备只写自己的目录。记录 `seq` = 来源设备 `change_log.seq`。
+- 推送进度以远端自己日志的末条 seq 为真相（`sync_peers.push_cursor` 仅作展示）；拉取游标按设备存于 `sync_peers.pull_cursor`(JSON)，与导入同事务。
+- 合并全序键 `(已删除, rev, origin_device)`，`origin_device` = 最后写入设备（由 `log_change` 统一维护）。会话/回合单写者，只接受 exec_device 写出的记录；
+  任务只能由执行设备删除。导入不写 change_log；重启收敛只处理本机会话并写 change_log。
+- 格式不兼容时递增 `SYNC_FORMAT`，旧客户端跳过该设备目录。仓库地址仅允许 github.com 两种规范写法，推送前匿名探测，公开仓拒绝。
+
 ## 已知未做
-- GitHub 私有仓异步同步（change_log 游标与 sync_peers 表已就绪，传输与合并未实现）。
+- 同步：标题可选共享、字段级合并、已各自登记的同仓项目合并、日志压缩、GitHub 以外托管。
 - hub 实时推送（目前客户端轮询）；会话跨设备迁移；队列（queue）意图；codex 以外引擎。

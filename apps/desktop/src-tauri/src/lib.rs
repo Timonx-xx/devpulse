@@ -1,6 +1,7 @@
 //! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
 mod hub;
+mod sync;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -368,6 +369,9 @@ pub fn run() {
             let engine = Engine::new(store, data_dir.clone(), Arc::new(move |e: EngineEvent| on_engine_event(&handle, e)));
             let hub = hub::HubClient::new();
             hub::spawn_sync(engine.clone(), hub.clone());
+            let github: sync::Handle = Arc::new(devpulse_runner::sync::GithubSync::new(engine.store().clone(), &data_dir));
+            sync::spawn_loop(app.handle().clone(), github.clone());
+            app.manage(github);
             app.manage(AppState { engine, data_dir, hub });
             Ok(())
         })
@@ -402,6 +406,10 @@ pub fn run() {
             hub_auth,
             hub_logout,
             hub_request,
+            sync::sync_status,
+            sync::sync_configure,
+            sync::sync_disable,
+            sync::sync_now,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DevPulse")
