@@ -28,7 +28,7 @@ export function TeamPage() {
     api.hubState().then(setHub);
   }, []);
   if (!hub) return <div className="center muted">加载中…</div>;
-  return hub.connected ? <TeamHome hub={hub} onLogout={async () => { await api.hubLogout(); setHub(await api.hubState()); }} /> : <Connect initialUrl={hub.url} onDone={setHub} />;
+  return hub.connected ? <TeamHome hub={hub} onLogout={async () => { await api.hubLogout(); localStorage.removeItem("dp.hubCursor"); setHub(await api.hubState()); }} /> : <Connect initialUrl={hub.url} onDone={setHub} />;
 }
 
 function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h: HubState) => void }) {

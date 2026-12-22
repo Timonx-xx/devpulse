@@ -21,13 +21,13 @@ export default function App() {
     actions.refresh().catch(() => {});
     const un = onEngineEvent(actions.handle);
     // 团队中心事件轮询：新胶囊 / 回复 / 状态变化提醒
-    let cursor = Number(localStorage.getItem("dp.hubCursor") ?? "0");
+    let cursor = Number(localStorage.getItem("dp.hubCursor") ?? "-1");
     const poll = async () => {
       try {
         const h = await api.hubState();
         if (!h.connected) return;
         const r = await api.hub("GET", `/api/events?after=${cursor}`);
-        for (const e of r.events ?? []) if (cursor > 0) toast(e.title, e.body, "info");
+        for (const e of r.events ?? []) if (cursor >= 0) toast(e.title, e.body, "info");
         if (typeof r.last === "number") {
           cursor = r.last;
           localStorage.setItem("dp.hubCursor", String(cursor));
