@@ -1,0 +1,744 @@
+//! SQLite（WAL）数据层。
+//!
+//! 单连接 + 外部互斥（调用方以 `Mutex<Store>` 持有）；所有写操作在事务内同时写业务行与
+//! `change_log`（临时会话除外），保证“状态 + 增量游标”原子一致。
+
+pub mod migrations;
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+
+use crate::ids::{new_id, now_ms};
+use crate::model::*;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid: {0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+pub struct Store {
+    conn: Connection,
+    device_id: String,
+    local_space_id: String,
+}
+
+/// 会话写入上下文（用于判断是否需要写 change_log）。
+struct SessionCtx {
+    task_id: String,
+    scratch: bool,
+}
+
+impl Store {
+    /// 打开（必要时创建）数据库文件并执行迁移。
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        migrate(&mut conn)?;
+        let device_id = ensure_meta(&conn, "device_id", new_id)?;
+        let local_space_id = match conn
+            .query_row(
+                "SELECT id FROM spaces WHERE kind='local' AND deleted_at IS NULL ORDER BY created_at LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(id) => id,
+            None => {
+                let id = new_id();
+                let now = now_ms();
+                conn.execute(
+                    "INSERT INTO spaces(id,kind,name,created_at,updated_at,origin_device) VALUES (?1,'local','个人空间',?2,?2,?3)",
+                    params![id, now, device_id],
+                )?;
+                conn.execute(
+                    "INSERT INTO change_log(entity,entity_id,op,rev,device_id,changed_at) VALUES ('space',?1,'upsert',1,?2,?3)",
+                    params![id, device_id, now],
+                )?;
+                id
+            }
+        };
+        // 进程重启后，上次运行中的会话/回合不可能还活着：收敛为崩溃/中断，避免任务栏永远“运行中”。
+        let now = now_ms();
+        conn.execute(
+            "UPDATE turns SET status='interrupted', failure_kind='agent_crashed', failure_message='应用重启，回合已中止', ended_at=?1, updated_at=?1, rev=rev+1
+             WHERE status IN ('queued','running','waiting_input')",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET status='idle', updated_at=?1, rev=rev+1 WHERE status IN ('running','waiting_input')",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET status='attention', updated_at=?1, rev=rev+1
+             WHERE status='active' AND archived_at IS NULL AND id IN (
+               SELECT s.task_id FROM sessions s JOIN turns t ON t.session_id=s.id
+               WHERE t.failure_kind='agent_crashed' AND t.ended_at=?1)",
+            params![now],
+        )?;
+        Ok(Self { conn, device_id, local_space_id })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn local_space_id(&self) -> &str {
+        &self.local_space_id
+    }
+
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    // ---------------------------------------------------------------- projects
+
+    /// 登记本机项目（按本机路径去重）。
+    pub fn add_project(&mut self, name: &str, local_path: &str, remote_url: Option<&str>) -> Result<ProjectView> {
+        if let Some(existing) = self.list_projects()?.into_iter().find(|p| p.local_path.as_deref() == Some(local_path)) {
+            return Ok(existing);
+        }
+        let tx = self.conn.transaction()?;
+        let id = new_id();
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO projects(id,space_id,name,remote_url,created_at,updated_at,origin_device) VALUES (?1,?2,?3,?4,?5,?5,?6)",
+            params![id, self.local_space_id, name, remote_url, now, self.device_id],
+        )?;
+        tx.execute(
+            "INSERT INTO project_checkouts(project_id,device_id,path,updated_at) VALUES (?1,?2,?3,?4)",
+            params![id, self.device_id, local_path, now],
+        )?;
+        log_change(&tx, "project", &id, "upsert", 1, &self.device_id)?;
+        tx.commit()?;
+        self.get_project(&id)
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<ProjectView> {
+        self.conn
+            .query_row(
+                &format!("{PROJECT_SELECT} WHERE p.id=?2"),
+                params![self.device_id, id],
+                project_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("project {id}")))
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<ProjectView>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{PROJECT_SELECT} WHERE p.deleted_at IS NULL ORDER BY p.name COLLATE NOCASE"))?;
+        let rows = stmt.query_map(params![self.device_id], project_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn remove_project(&mut self, id: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        let n = tx.execute(
+            "UPDATE projects SET deleted_at=?1, updated_at=?1, rev=rev+1 WHERE id=?2 AND deleted_at IS NULL",
+            params![now, id],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("project {id}")));
+        }
+        let rev: i64 = tx.query_row("SELECT rev FROM projects WHERE id=?1", [id], |r| r.get(0))?;
+        log_change(&tx, "project", id, "delete", rev, &self.device_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- tasks
+
+    /// 新建任务及其首个会话（会话驻留本机执行）。工作目录由调用方准备好后经 [`Store::set_session_workspace`] 回填。
+    pub fn create_task(&mut self, input: &NewTask) -> Result<TaskDetail> {
+        if let Some(pid) = &input.project_id {
+            self.get_project(pid)?;
+        } else if !input.scratch {
+            return Err(StoreError::Invalid("非临时会话必须选择项目".into()));
+        }
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        let task_id = new_id();
+        let (title, source) = match input.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => (t.to_string(), TitleSource::User),
+            None => (if input.scratch { "临时会话" } else { "新任务" }.to_string(), TitleSource::Auto),
+        };
+        tx.execute(
+            "INSERT INTO tasks(id,space_id,project_id,title,title_source,status,scratch,last_activity_at,created_at,updated_at,origin_device)
+             VALUES (?1,?2,?3,?4,?5,'active',?6,?7,?7,?7,?8)",
+            params![task_id, self.local_space_id, input.project_id, title, source.as_str(), input.scratch, now, self.device_id],
+        )?;
+        let mode = if input.scratch {
+            WorkspaceMode::ScratchDir
+        } else if input.in_place {
+            WorkspaceMode::InPlace
+        } else {
+            WorkspaceMode::Worktree
+        };
+        let session_id = new_id();
+        tx.execute(
+            "INSERT INTO sessions(id,task_id,engine,exec_device,workspace_mode,status,created_at,updated_at,origin_device)
+             VALUES (?1,?2,'codex',?3,?4,'idle',?5,?5,?3)",
+            params![session_id, task_id, self.device_id, mode.as_str(), now],
+        )?;
+        if !input.scratch {
+            log_change(&tx, "task", &task_id, "upsert", 1, &self.device_id)?;
+            log_change(&tx, "session", &session_id, "upsert", 1, &self.device_id)?;
+        }
+        tx.commit()?;
+        self.task_detail(&task_id)
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Task> {
+        self.conn
+            .query_row(&format!("{TASK_SELECT} WHERE id=?1 AND deleted_at IS NULL"), [id], task_from_row)
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("task {id}")))
+    }
+
+    /// 列出任务（含已归档，由前端分桶）。
+    pub fn list_tasks(&self) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{TASK_SELECT} WHERE deleted_at IS NULL ORDER BY pinned DESC, last_activity_at DESC"
+        ))?;
+        let rows = stmt.query_map([], task_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn task_detail(&self, task_id: &str) -> Result<TaskDetail> {
+        let task = self.get_task(task_id)?;
+        let sessions = self.sessions_of(task_id)?;
+        let mut turns = Vec::new();
+        let mut items = Vec::new();
+        for s in &sessions {
+            let mut st = self.conn.prepare(&format!("{TURN_SELECT} WHERE session_id=?1 ORDER BY ordinal"))?;
+            turns.extend(st.query_map([&s.id], turn_from_row)?.collect::<std::result::Result<Vec<_>, _>>()?);
+            let mut si = self.conn.prepare(
+                "SELECT id,session_id,turn_id,seq,kind,payload,created_at FROM turn_items WHERE session_id=?1 ORDER BY seq",
+            )?;
+            items.extend(si.query_map([&s.id], item_from_row)?.collect::<std::result::Result<Vec<_>, _>>()?);
+        }
+        Ok(TaskDetail { task, sessions, turns, items })
+    }
+
+    pub fn rename_task(&mut self, id: &str, title: &str, source: TitleSource) -> Result<Task> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(StoreError::Invalid("标题不能为空".into()));
+        }
+        // 自动标题不覆盖用户手改标题
+        let guard = if source == TitleSource::Auto { " AND title_source='auto'" } else { "" };
+        self.update_task(id, &format!("title=?2, title_source='{}'", source.as_str()), guard, title)
+    }
+
+    pub fn set_task_status(&mut self, id: &str, status: TaskStatus) -> Result<Task> {
+        self.update_task(id, "status=?2", "", status.as_str())
+    }
+
+    pub fn set_task_pinned(&mut self, id: &str, pinned: bool) -> Result<Task> {
+        self.update_task(id, "pinned=?2", "", if pinned { "1" } else { "0" })
+    }
+
+    pub fn set_task_archived(&mut self, id: &str, archived: bool) -> Result<Task> {
+        let v = if archived { now_ms().to_string() } else { String::new() };
+        self.update_task(id, "archived_at=CAST(NULLIF(?2,'') AS INTEGER)", "", &v)
+    }
+
+    /// 标记任务活跃（任务栏排序用）。
+    pub fn touch_task(&mut self, id: &str) -> Result<Task> {
+        self.update_task(id, "last_activity_at=CAST(?2 AS INTEGER)", "", &now_ms().to_string())
+    }
+
+    fn update_task(&mut self, id: &str, set: &str, guard: &str, value: &str) -> Result<Task> {
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        let n = tx.execute(
+            &format!("UPDATE tasks SET {set}, updated_at=?1, rev=rev+1 WHERE id=?3 AND deleted_at IS NULL{guard}"),
+            params![now, value, id],
+        )?;
+        if n > 0 {
+            let (rev, scratch): (i64, bool) =
+                tx.query_row("SELECT rev, scratch FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if !scratch {
+                log_change(&tx, "task", id, "upsert", rev, &self.device_id)?;
+            }
+        }
+        tx.commit()?;
+        self.get_task(id)
+    }
+
+    /// 彻底删除任务（临时会话关闭即净场）；非临时任务写墓碑并同步删除。
+    pub fn delete_task(&mut self, id: &str) -> Result<()> {
+        let task = self.get_task(id)?;
+        let tx = self.conn.transaction()?;
+        if task.scratch {
+            tx.execute(
+                "DELETE FROM turn_items WHERE session_id IN (SELECT id FROM sessions WHERE task_id=?1)",
+                [id],
+            )?;
+            tx.execute("DELETE FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE task_id=?1)", [id])?;
+            tx.execute("DELETE FROM sessions WHERE task_id=?1", [id])?;
+            tx.execute("DELETE FROM tasks WHERE id=?1", [id])?;
+        } else {
+            let now = now_ms();
+            tx.execute("UPDATE tasks SET deleted_at=?1, updated_at=?1, rev=rev+1 WHERE id=?2", params![now, id])?;
+            log_change(&tx, "task", id, "delete", task.rev + 1, &self.device_id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 临时会话“转正”：之后的写入开始进入同步日志，并补记当前快照。
+    pub fn promote_scratch(&mut self, id: &str, project_id: Option<&str>) -> Result<Task> {
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        tx.execute(
+            "UPDATE tasks SET scratch=0, project_id=COALESCE(?3, project_id), updated_at=?1, rev=rev+1 WHERE id=?2 AND scratch=1",
+            params![now, id, project_id],
+        )?;
+        let rev: i64 = tx.query_row("SELECT rev FROM tasks WHERE id=?1", [id], |r| r.get(0))?;
+        log_change(&tx, "task", id, "upsert", rev, &self.device_id)?;
+        let sessions: Vec<(String, i64)> = {
+            let mut st = tx.prepare("SELECT id, rev FROM sessions WHERE task_id=?1")?;
+            st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?
+        };
+        for (sid, srev) in sessions {
+            log_change(&tx, "session", &sid, "upsert", srev, &self.device_id)?;
+            let turns: Vec<(String, i64)> = {
+                let mut st = tx.prepare("SELECT id, rev FROM turns WHERE session_id=?1")?;
+                st.query_map([&sid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?
+            };
+            for (tid, trev) in turns {
+                log_change(&tx, "turn", &tid, "upsert", trev, &self.device_id)?;
+            }
+            let items: Vec<String> = {
+                let mut st = tx.prepare("SELECT id FROM turn_items WHERE session_id=?1 ORDER BY seq")?;
+                st.query_map([&sid], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?
+            };
+            for iid in items {
+                log_change(&tx, "turn_item", &iid, "insert", 1, &self.device_id)?;
+            }
+        }
+        tx.commit()?;
+        self.get_task(id)
+    }
+
+    // ---------------------------------------------------------------- sessions
+
+    pub fn get_session(&self, id: &str) -> Result<Session> {
+        self.conn
+            .query_row(&format!("{SESSION_SELECT} WHERE id=?1"), [id], session_from_row)
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("session {id}")))
+    }
+
+    pub fn sessions_of(&self, task_id: &str) -> Result<Vec<Session>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("{SESSION_SELECT} WHERE task_id=?1 AND deleted_at IS NULL ORDER BY created_at"))?;
+        let rows = st.query_map([task_id], session_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// 任务当前（最新）会话。
+    pub fn current_session(&self, task_id: &str) -> Result<Session> {
+        self.sessions_of(task_id)?
+            .pop()
+            .ok_or_else(|| StoreError::NotFound(format!("session of task {task_id}")))
+    }
+
+    pub fn set_session_workspace(
+        &mut self,
+        id: &str,
+        cwd: &str,
+        branch: Option<&str>,
+        base_commit: Option<&str>,
+    ) -> Result<Session> {
+        self.update_session(id, |tx, now| {
+            tx.execute(
+                "UPDATE sessions SET cwd=?1, branch=?2, base_commit=?3, updated_at=?4, rev=rev+1 WHERE id=?5",
+                params![cwd, branch, base_commit, now, id],
+            )
+        })
+    }
+
+    pub fn set_session_thread(&mut self, id: &str, thread_id: &str) -> Result<Session> {
+        self.update_session(id, |tx, now| {
+            tx.execute(
+                "UPDATE sessions SET engine_thread_id=?1, updated_at=?2, rev=rev+1 WHERE id=?3",
+                params![thread_id, now, id],
+            )
+        })
+    }
+
+    pub fn set_session_status(&mut self, id: &str, status: SessionStatus) -> Result<Session> {
+        self.update_session(id, |tx, now| {
+            tx.execute(
+                "UPDATE sessions SET status=?1, updated_at=?2, rev=rev+1 WHERE id=?3",
+                params![status.as_str(), now, id],
+            )
+        })
+    }
+
+    fn update_session(
+        &mut self,
+        id: &str,
+        f: impl FnOnce(&Transaction, i64) -> rusqlite::Result<usize>,
+    ) -> Result<Session> {
+        let tx = self.conn.transaction()?;
+        let ctx = session_ctx(&tx, id)?;
+        let n = f(&tx, now_ms())?;
+        if n > 0 && !ctx.scratch {
+            let rev: i64 = tx.query_row("SELECT rev FROM sessions WHERE id=?1", [id], |r| r.get(0))?;
+            log_change(&tx, "session", id, "upsert", rev, &self.device_id)?;
+        }
+        tx.commit()?;
+        self.get_session(id)
+    }
+
+    // ---------------------------------------------------------------- turns & items
+
+    /// 开启新回合（序号 = 会话内最大序号 + 1）。
+    pub fn start_turn(&mut self, session_id: &str, intent: TurnIntent, prompt: &str) -> Result<Turn> {
+        let tx = self.conn.transaction()?;
+        let ctx = session_ctx(&tx, session_id)?;
+        let now = now_ms();
+        let ordinal: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(ordinal),0)+1 FROM turns WHERE session_id=?1",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        let id = new_id();
+        tx.execute(
+            "INSERT INTO turns(id,session_id,ordinal,intent,status,prompt,started_at,created_at,updated_at,origin_device)
+             VALUES (?1,?2,?3,?4,'running',?5,?6,?6,?6,?7)",
+            params![id, session_id, ordinal, intent.as_str(), prompt, now, self.device_id],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET last_activity_at=?1, status='active', updated_at=?1, rev=rev+1 WHERE id=?2",
+            params![now, ctx.task_id],
+        )?;
+        if !ctx.scratch {
+            log_change(&tx, "turn", &id, "upsert", 1, &self.device_id)?;
+            let rev: i64 = tx.query_row("SELECT rev FROM tasks WHERE id=?1", [&ctx.task_id], |r| r.get(0))?;
+            log_change(&tx, "task", &ctx.task_id, "upsert", rev, &self.device_id)?;
+        }
+        tx.commit()?;
+        self.get_turn(&id)
+    }
+
+    pub fn get_turn(&self, id: &str) -> Result<Turn> {
+        self.conn
+            .query_row(&format!("{TURN_SELECT} WHERE id=?1"), [id], turn_from_row)
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("turn {id}")))
+    }
+
+    pub fn set_turn_engine_id(&mut self, id: &str, engine_turn_id: &str) -> Result<Turn> {
+        self.update_turn(id, |tx, now| {
+            tx.execute(
+                "UPDATE turns SET engine_turn_id=?1, updated_at=?2, rev=rev+1 WHERE id=?3",
+                params![engine_turn_id, now, id],
+            )
+        })
+    }
+
+    pub fn set_turn_status(&mut self, id: &str, status: TurnStatus) -> Result<Turn> {
+        self.update_turn(id, |tx, now| {
+            tx.execute(
+                "UPDATE turns SET status=?1, updated_at=?2, rev=rev+1 WHERE id=?3",
+                params![status.as_str(), now, id],
+            )
+        })
+    }
+
+    /// 结束回合（完成 / 失败 / 中断）。
+    pub fn finish_turn(
+        &mut self,
+        id: &str,
+        status: TurnStatus,
+        failure: Option<(&str, &str)>,
+    ) -> Result<Turn> {
+        let (fk, fm) = failure.map(|(k, m)| (Some(k), Some(m))).unwrap_or((None, None));
+        self.update_turn(id, |tx, now| {
+            tx.execute(
+                "UPDATE turns SET status=?1, failure_kind=?2, failure_message=?3, ended_at=?4, updated_at=?4, rev=rev+1 WHERE id=?5",
+                params![status.as_str(), fk, fm, now, id],
+            )
+        })
+    }
+
+    fn update_turn(&mut self, id: &str, f: impl FnOnce(&Transaction, i64) -> rusqlite::Result<usize>) -> Result<Turn> {
+        let tx = self.conn.transaction()?;
+        let session_id: String = tx
+            .query_row("SELECT session_id FROM turns WHERE id=?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("turn {id}")))?;
+        let ctx = session_ctx(&tx, &session_id)?;
+        let n = f(&tx, now_ms())?;
+        if n > 0 && !ctx.scratch {
+            let rev: i64 = tx.query_row("SELECT rev FROM turns WHERE id=?1", [id], |r| r.get(0))?;
+            log_change(&tx, "turn", id, "upsert", rev, &self.device_id)?;
+        }
+        tx.commit()?;
+        self.get_turn(id)
+    }
+
+    /// 追加步骤条目。`engine_item_id` 相同的条目幂等（重复完成通知不重复落库），返回 `None`。
+    pub fn append_item(
+        &mut self,
+        turn_id: &str,
+        kind: ItemKind,
+        engine_item_id: Option<&str>,
+        payload: &serde_json::Value,
+    ) -> Result<Option<TurnItem>> {
+        let tx = self.conn.transaction()?;
+        let session_id: String = tx
+            .query_row("SELECT session_id FROM turns WHERE id=?1", [turn_id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("turn {turn_id}")))?;
+        let ctx = session_ctx(&tx, &session_id)?;
+        if let Some(eid) = engine_item_id {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_items WHERE session_id=?1 AND engine_item_id=?2)",
+                params![session_id, eid],
+                |r| r.get(0),
+            )?;
+            if exists {
+                return Ok(None);
+            }
+        }
+        let seq: i64 = tx.query_row(
+            "UPDATE sessions SET item_seq=item_seq+1 WHERE id=?1 RETURNING item_seq",
+            [&session_id],
+            |r| r.get(0),
+        )?;
+        let id = new_id();
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO turn_items(id,session_id,turn_id,seq,kind,engine_item_id,payload,created_at,origin_device)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![id, session_id, turn_id, seq, kind.as_str(), engine_item_id, serde_json::to_string(payload)?, now, self.device_id],
+        )?;
+        tx.execute("UPDATE tasks SET last_activity_at=?1 WHERE id=?2", params![now, ctx.task_id])?;
+        if !ctx.scratch {
+            log_change(&tx, "turn_item", &id, "insert", 1, &self.device_id)?;
+        }
+        tx.commit()?;
+        Ok(Some(TurnItem {
+            id,
+            session_id,
+            turn_id: turn_id.to_string(),
+            seq,
+            kind,
+            payload: payload.clone(),
+            created_at: now,
+        }))
+    }
+
+    // ---------------------------------------------------------------- sync
+
+    /// 读取本地增量变更（游标 `after_seq` 之后，至多 `limit` 条）。
+    pub fn changes_since(&self, after_seq: i64, limit: i64) -> Result<Vec<Change>> {
+        let mut st = self.conn.prepare(
+            "SELECT seq,entity,entity_id,op,rev,device_id,changed_at FROM change_log WHERE seq>?1 ORDER BY seq LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![after_seq, limit], |r| {
+            Ok(Change {
+                seq: r.get(0)?,
+                entity: r.get(1)?,
+                entity_id: r.get(2)?,
+                op: r.get(3)?,
+                rev: r.get(4)?,
+                device_id: r.get(5)?,
+                changed_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+// -------------------------------------------------------------------- helpers
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let total = migrations::MIGRATIONS.len() as i64;
+    if current > total {
+        return Err(StoreError::Invalid(format!(
+            "数据库版本 {current} 高于本程序支持的 {total}，请升级 DevPulse"
+        )));
+    }
+    for (i, sql) in migrations::MIGRATIONS.iter().enumerate().skip(current as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn ensure_meta(conn: &Connection, key: &str, init: impl FnOnce() -> String) -> Result<String> {
+    if let Some(v) = conn
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        return Ok(v);
+    }
+    let v = init();
+    conn.execute("INSERT INTO meta(key,value) VALUES (?1,?2)", params![key, v])?;
+    Ok(v)
+}
+
+fn log_change(tx: &Transaction, entity: &str, id: &str, op: &str, rev: i64, device: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO change_log(entity,entity_id,op,rev,device_id,changed_at) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![entity, id, op, rev, device, now_ms()],
+    )?;
+    Ok(())
+}
+
+fn session_ctx(tx: &Transaction, session_id: &str) -> Result<SessionCtx> {
+    tx.query_row(
+        "SELECT t.id, t.scratch FROM sessions s JOIN tasks t ON t.id=s.task_id WHERE s.id=?1",
+        [session_id],
+        |r| Ok(SessionCtx { task_id: r.get(0)?, scratch: r.get(1)? }),
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::NotFound(format!("session {session_id}")))
+}
+
+fn bad_enum(col: usize, v: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, format!("unknown enum {v}").into())
+}
+
+macro_rules! enum_col {
+    ($row:expr, $idx:expr, $ty:ty) => {{
+        let v: String = $row.get($idx)?;
+        <$ty>::parse(&v).ok_or_else(|| bad_enum($idx, v))?
+    }};
+}
+
+const PROJECT_SELECT: &str = "SELECT p.id,p.space_id,p.name,p.remote_url,p.created_at,p.updated_at,p.rev,c.path
+  FROM projects p LEFT JOIN project_checkouts c ON c.project_id=p.id AND c.device_id=?1";
+
+fn project_from_row(r: &Row) -> rusqlite::Result<ProjectView> {
+    Ok(ProjectView {
+        project: Project {
+            id: r.get(0)?,
+            space_id: r.get(1)?,
+            name: r.get(2)?,
+            remote_url: r.get(3)?,
+            created_at: r.get(4)?,
+            updated_at: r.get(5)?,
+            rev: r.get(6)?,
+        },
+        local_path: r.get(7)?,
+    })
+}
+
+const TASK_SELECT: &str = "SELECT id,space_id,project_id,title,title_source,status,scratch,pinned,archived_at,
+  last_activity_at,created_at,updated_at,rev,origin_device FROM tasks";
+
+fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: r.get(0)?,
+        space_id: r.get(1)?,
+        project_id: r.get(2)?,
+        title: r.get(3)?,
+        title_source: enum_col!(r, 4, TitleSource),
+        status: enum_col!(r, 5, TaskStatus),
+        scratch: r.get(6)?,
+        pinned: r.get(7)?,
+        archived_at: r.get(8)?,
+        last_activity_at: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+        rev: r.get(12)?,
+        origin_device: r.get(13)?,
+    })
+}
+
+const SESSION_SELECT: &str = "SELECT id,task_id,engine,engine_thread_id,exec_device,workspace_mode,cwd,branch,
+  base_commit,status,created_at,updated_at,rev FROM sessions";
+
+fn session_from_row(r: &Row) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        engine: enum_col!(r, 2, Engine),
+        engine_thread_id: r.get(3)?,
+        exec_device: r.get(4)?,
+        workspace_mode: enum_col!(r, 5, WorkspaceMode),
+        cwd: r.get(6)?,
+        branch: r.get(7)?,
+        base_commit: r.get(8)?,
+        status: enum_col!(r, 9, SessionStatus),
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+        rev: r.get(12)?,
+    })
+}
+
+const TURN_SELECT: &str = "SELECT id,session_id,ordinal,intent,status,prompt,engine_turn_id,failure_kind,
+  failure_message,started_at,ended_at,created_at,updated_at,rev FROM turns";
+
+fn turn_from_row(r: &Row) -> rusqlite::Result<Turn> {
+    Ok(Turn {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        ordinal: r.get(2)?,
+        intent: enum_col!(r, 3, TurnIntent),
+        status: enum_col!(r, 4, TurnStatus),
+        prompt: r.get(5)?,
+        engine_turn_id: r.get(6)?,
+        failure_kind: r.get(7)?,
+        failure_message: r.get(8)?,
+        started_at: r.get(9)?,
+        ended_at: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+        rev: r.get(13)?,
+    })
+}
+
+fn item_from_row(r: &Row) -> rusqlite::Result<TurnItem> {
+    let payload: String = r.get(5)?;
+    Ok(TurnItem {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        turn_id: r.get(2)?,
+        seq: r.get(3)?,
+        kind: enum_col!(r, 4, ItemKind),
+        payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+        created_at: r.get(6)?,
+    })
+}
+
+#[cfg(test)]
+mod tests;

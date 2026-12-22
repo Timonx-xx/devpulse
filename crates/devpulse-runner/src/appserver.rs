@@ -1,0 +1,205 @@
+//! `codex app-server` JSON-RPC（stdio，换行分隔 JSON）客户端。
+//!
+//! - 客户端请求：`request()` 按自增 id 关联响应。
+//! - 服务端通知与服务端反向请求（审批等）统一投递到 `Inbound` 通道。
+//! - 凭据零触碰：子进程继承当前用户环境，由官方 CLI 自管登录态与刷新；对 token 刷新 / attestation
+//!   等反向请求一律以 -32601 拒绝。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use crate::codex::CodexBinary;
+use crate::env::{quiet_tokio, tool_path};
+
+#[derive(Debug, thiserror::Error)]
+pub enum RpcError {
+    #[error("无法启动 codex app-server：{0}")]
+    Spawn(std::io::Error),
+    #[error("codex app-server 已退出")]
+    Closed,
+    #[error("等待 {0} 响应超时")]
+    Timeout(String),
+    #[error("{method} 失败（{code}）：{message}")]
+    Remote { method: String, code: i64, message: String },
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// 服务端推送。
+#[derive(Debug, Clone)]
+pub enum Inbound {
+    Notification { method: String, params: Value },
+    /// 服务端反向请求（需 `respond`）。
+    Request { id: Value, method: String, params: Value },
+    /// 进程退出或 stdout 关闭。
+    Exited,
+}
+
+type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, (i64, String)>>>>>;
+
+pub struct AppServer {
+    stdin: Mutex<ChildStdin>,
+    next_id: AtomicI64,
+    pending: Pending,
+    child: Mutex<Child>,
+}
+
+const REFUSED_SERVER_METHODS: &[&str] = &["account/chatgptAuthTokens/refresh", "attestation/generate"];
+
+impl AppServer {
+    /// 启动并完成 `initialize` 握手，返回客户端与推送通道。
+    pub async fn spawn(
+        bin: &CodexBinary,
+        cwd: Option<&Path>,
+    ) -> Result<(Arc<AppServer>, Value, mpsc::UnboundedReceiver<Inbound>), RpcError> {
+        let mut cmd = Command::new(&bin.path);
+        cmd.arg("app-server")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .env("PATH", bin.path_env());
+        for (k, v) in &bin.env {
+            cmd.env(k, v);
+        }
+        if let Some(c) = cwd {
+            cmd.current_dir(c);
+        }
+        quiet_tokio(&mut cmd);
+        let mut child = cmd.spawn().map_err(RpcError::Spawn)?;
+        let stdin = child.stdin.take().ok_or(RpcError::Closed)?;
+        let stdout = child.stdout.take().ok_or(RpcError::Closed)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let server = Arc::new(AppServer {
+            stdin: Mutex::new(stdin),
+            next_id: AtomicI64::new(1),
+            pending: pending.clone(),
+            child: Mutex::new(child),
+        });
+
+        let weak = Arc::downgrade(&server);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                let has_method = msg.get("method").and_then(Value::as_str).map(str::to_string);
+                let id = msg.get("id").cloned();
+                match (has_method, id) {
+                    (Some(method), Some(id)) => {
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        if REFUSED_SERVER_METHODS.contains(&method.as_str()) {
+                            if let Some(s) = weak.upgrade() {
+                                let _ = s.respond_error(id, -32601, "not supported by DevPulse").await;
+                            }
+                            continue;
+                        }
+                        let _ = tx.send(Inbound::Request { id, method, params });
+                    }
+                    (Some(method), None) => {
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        let _ = tx.send(Inbound::Notification { method, params });
+                    }
+                    (None, Some(id)) => {
+                        let Some(id) = id.as_i64() else { continue };
+                        if let Some(waiter) = pending.lock().await.remove(&id) {
+                            let res = if let Some(err) = msg.get("error") {
+                                Err((
+                                    err.get("code").and_then(Value::as_i64).unwrap_or(-1),
+                                    err.get("message").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+                                ))
+                            } else {
+                                Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                            };
+                            let _ = waiter.send(res);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pending.lock().await.clear();
+            let _ = tx.send(Inbound::Exited);
+        });
+
+        let init = server
+            .request_timeout(
+                "initialize",
+                json!({
+                    "clientInfo": {"name": "devpulse", "title": "DevPulse", "version": env!("CARGO_PKG_VERSION")},
+                    "capabilities": {"experimentalApi": false, "requestAttestation": false}
+                }),
+                Duration::from_secs(30),
+            )
+            .await?;
+        server.notify("initialized", Value::Null).await?;
+        Ok((server, init, rx))
+    }
+
+    async fn write(&self, msg: &Value) -> Result<(), RpcError> {
+        let mut line = serde_json::to_vec(msg).expect("json");
+        line.push(b'\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(&line).await.map_err(|_| RpcError::Closed)?;
+        stdin.flush().await.map_err(|_| RpcError::Closed)?;
+        Ok(())
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.request_timeout(method, params, Duration::from_secs(120)).await
+    }
+
+    pub async fn request_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let mut msg = json!({"jsonrpc": "2.0", "id": id, "method": method});
+        if !params.is_null() {
+            msg["params"] = params;
+        }
+        self.write(&msg).await?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Err((code, message)))) => Err(RpcError::Remote { method: method.into(), code, message }),
+            Ok(Err(_)) => Err(RpcError::Closed),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(RpcError::Timeout(method.into()))
+            }
+        }
+    }
+
+    pub async fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
+        let mut msg = json!({"jsonrpc": "2.0", "method": method});
+        if !params.is_null() {
+            msg["params"] = params;
+        }
+        self.write(&msg).await
+    }
+
+    pub async fn respond(&self, id: Value, result: Value) -> Result<(), RpcError> {
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": result})).await
+    }
+
+    pub async fn respond_error(&self, id: Value, code: i64, message: &str) -> Result<(), RpcError> {
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})).await
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.child.lock().await.kill().await;
+    }
+}
+
+/// 测试辅助：确认 PATH 已合并（避免未使用警告）。
+#[allow(dead_code)]
+fn _path_used() -> &'static std::ffi::OsString {
+    tool_path()
+}

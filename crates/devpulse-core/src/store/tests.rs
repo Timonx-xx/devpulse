@@ -1,0 +1,153 @@
+use super::*;
+use serde_json::json;
+
+fn store_with_project() -> (Store, String) {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = s.add_project("demo", "/tmp/demo", None).unwrap();
+    (s, p.project.id)
+}
+
+#[test]
+fn migrations_and_identity() {
+    let s = Store::open_in_memory().unwrap();
+    assert_eq!(s.schema_version().unwrap(), crate::SCHEMA_VERSION);
+    assert!(!s.device_id().is_empty());
+    assert!(!s.local_space_id().is_empty());
+}
+
+#[test]
+fn reopen_file_keeps_device_and_space() {
+    let dir = std::env::temp_dir().join(format!("dp-test-{}", new_id()));
+    let path = dir.join("t.db");
+    let (dev, space) = {
+        let s = Store::open(&path).unwrap();
+        (s.device_id().to_string(), s.local_space_id().to_string())
+    };
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.device_id(), dev);
+    assert_eq!(s.local_space_id(), space);
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn project_dedupes_by_path() {
+    let (mut s, pid) = store_with_project();
+    let again = s.add_project("other", "/tmp/demo", None).unwrap();
+    assert_eq!(again.project.id, pid);
+    assert_eq!(s.list_projects().unwrap().len(), 1);
+}
+
+#[test]
+fn task_turn_item_flow_with_ordinals_and_seq() {
+    let (mut s, pid) = store_with_project();
+    let d = s.create_task(&NewTask { project_id: Some(pid), ..Default::default() }).unwrap();
+    assert_eq!(d.sessions.len(), 1);
+    assert_eq!(d.task.title_source, TitleSource::Auto);
+    let sid = d.sessions[0].id.clone();
+
+    let t1 = s.start_turn(&sid, TurnIntent::Start, "hello").unwrap();
+    assert_eq!(t1.ordinal, 1);
+    let i1 = s.append_item(&t1.id, ItemKind::UserMessage, Some("u1"), &json!({"text":"hello"})).unwrap().unwrap();
+    let i2 = s.append_item(&t1.id, ItemKind::AgentMessage, Some("a1"), &json!({"text":"hi"})).unwrap().unwrap();
+    assert_eq!((i1.seq, i2.seq), (1, 2));
+    // 幂等
+    assert!(s.append_item(&t1.id, ItemKind::AgentMessage, Some("a1"), &json!({})).unwrap().is_none());
+    s.finish_turn(&t1.id, TurnStatus::Completed, None).unwrap();
+
+    let t2 = s.start_turn(&sid, TurnIntent::FollowUp, "more").unwrap();
+    assert_eq!(t2.ordinal, 2);
+    let i3 = s.append_item(&t2.id, ItemKind::AgentMessage, None, &json!({"text":"ok"})).unwrap().unwrap();
+    assert_eq!(i3.seq, 3);
+
+    let detail = s.task_detail(&d.task.id).unwrap();
+    assert_eq!(detail.turns.len(), 2);
+    assert_eq!(detail.items.len(), 3);
+}
+
+#[test]
+fn auto_title_does_not_override_user_title() {
+    let (mut s, pid) = store_with_project();
+    let d = s.create_task(&NewTask { project_id: Some(pid), ..Default::default() }).unwrap();
+    let t = s.rename_task(&d.task.id, "自动标题", TitleSource::Auto).unwrap();
+    assert_eq!(t.title, "自动标题");
+    s.rename_task(&d.task.id, "我的标题", TitleSource::User).unwrap();
+    let t = s.rename_task(&d.task.id, "又一个自动", TitleSource::Auto).unwrap();
+    assert_eq!(t.title, "我的标题");
+}
+
+#[test]
+fn archive_unarchive_pin() {
+    let (mut s, pid) = store_with_project();
+    let d = s.create_task(&NewTask { project_id: Some(pid), ..Default::default() }).unwrap();
+    assert!(s.set_task_archived(&d.task.id, true).unwrap().archived_at.is_some());
+    assert!(s.set_task_archived(&d.task.id, false).unwrap().archived_at.is_none());
+    assert!(s.set_task_pinned(&d.task.id, true).unwrap().pinned);
+}
+
+#[test]
+fn change_log_cursor_and_scratch_isolation() {
+    let (mut s, pid) = store_with_project();
+    let base = s.changes_since(0, 1000).unwrap();
+    let cursor = base.last().unwrap().seq;
+
+    let d = s.create_task(&NewTask { project_id: Some(pid), ..Default::default() }).unwrap();
+    let t = s.start_turn(&d.sessions[0].id, TurnIntent::Start, "x").unwrap();
+    s.append_item(&t.id, ItemKind::AgentMessage, None, &json!({})).unwrap();
+    let after = s.changes_since(cursor, 1000).unwrap();
+    assert!(after.iter().any(|c| c.entity == "task"));
+    assert!(after.iter().any(|c| c.entity == "turn_item"));
+    assert!(after.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    // 临时会话：零同步痕迹
+    let cursor2 = after.last().unwrap().seq;
+    let sc = s.create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+    assert_eq!(sc.sessions[0].workspace_mode, WorkspaceMode::ScratchDir);
+    let st = s.start_turn(&sc.sessions[0].id, TurnIntent::Start, "试探").unwrap();
+    s.append_item(&st.id, ItemKind::AgentMessage, None, &json!({})).unwrap();
+    s.finish_turn(&st.id, TurnStatus::Completed, None).unwrap();
+    assert!(s.changes_since(cursor2, 1000).unwrap().is_empty());
+
+    // 关闭即净场
+    s.delete_task(&sc.task.id).unwrap();
+    assert!(s.get_task(&sc.task.id).is_err());
+}
+
+#[test]
+fn promote_scratch_backfills_changes() {
+    let mut s = Store::open_in_memory().unwrap();
+    let sc = s.create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+    let t = s.start_turn(&sc.sessions[0].id, TurnIntent::Start, "x").unwrap();
+    s.append_item(&t.id, ItemKind::AgentMessage, None, &json!({})).unwrap();
+    let cursor = s.changes_since(0, 1000).unwrap().last().map(|c| c.seq).unwrap_or(0);
+    s.promote_scratch(&sc.task.id, None).unwrap();
+    let ch = s.changes_since(cursor, 1000).unwrap();
+    let kinds: Vec<_> = ch.iter().map(|c| c.entity.as_str()).collect();
+    assert!(kinds.contains(&"task") && kinds.contains(&"session") && kinds.contains(&"turn") && kinds.contains(&"turn_item"));
+}
+
+#[test]
+fn non_scratch_requires_project() {
+    let mut s = Store::open_in_memory().unwrap();
+    assert!(s.create_task(&NewTask::default()).is_err());
+}
+
+#[test]
+fn restart_recovers_running_turns() {
+    let dir = std::env::temp_dir().join(format!("dp-test-{}", new_id()));
+    let path = dir.join("t.db");
+    let task_id;
+    {
+        let mut s = Store::open(&path).unwrap();
+        let p = s.add_project("d", "/tmp/d", None).unwrap();
+        let d = s.create_task(&NewTask { project_id: Some(p.project.id), ..Default::default() }).unwrap();
+        task_id = d.task.id.clone();
+        s.start_turn(&d.sessions[0].id, TurnIntent::Start, "x").unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    let d = s.task_detail(&task_id).unwrap();
+    assert_eq!(d.turns[0].status, TurnStatus::Interrupted);
+    assert_eq!(d.task.status, TaskStatus::Attention);
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}

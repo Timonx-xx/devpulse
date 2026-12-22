@@ -1,0 +1,17 @@
+//! DevPulse v2 核心领域库。
+//!
+//! - [`model`]：任务 / 会话 / 回合 / 步骤条目等领域模型（按“可同步”设计：全局唯一 ID、
+//!   会话内单调序号、行级 `rev` 与本地增量变更日志游标）。
+//! - [`store`]：嵌入式 SQLite（WAL）数据层与版本化迁移。
+//! - [`ids`]：ID 与毫秒时间戳工具（全库统一 `i64` UnixMilli）。
+//!
+//! 本 crate 不依赖任何 UI / 网络运行时，可同时被桌面端（Tauri）、团队中心（hub）与无头 runner 链接。
+
+pub mod ids;
+pub mod model;
+pub mod store;
+
+pub use store::{Store, StoreError};
+
+/// 当前数据库 schema 版本（与 `store::migrations::MIGRATIONS` 长度一致）。
+pub const SCHEMA_VERSION: i64 = store::migrations::MIGRATIONS.len() as i64;

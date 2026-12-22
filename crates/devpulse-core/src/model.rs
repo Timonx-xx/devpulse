@@ -1,0 +1,238 @@
+//! 领域模型。
+//!
+//! 层次：`Space`（个人/团队空间）→ `Project`（逻辑项目，不含本机路径）→ `Task`（任务栏条目）
+//! → `Session`（一条引擎会话线程，驻留在某台执行设备上）→ `Turn`（一轮派活/追问/纠偏）
+//! → `TurnItem`（步骤流条目：用户消息、回复、工具调用、Diff、审批请求……）。
+//!
+//! 同步约定（详见 `docs/v2/m0-skeleton.md` §4）：
+//! - 可变元数据行（space/project/task/session/turn）带 `rev`（每次修改 +1）与 `origin_device`，
+//!   合并时按 `(rev, origin_device)` 做行级 LWW。
+//! - `TurnItem` 只追加不修改，按 `(session_id, seq)` 唯一；流式 delta 不落库。
+//! - 每次写入在同一事务内追加本地 `change_log`，其自增 `seq` 即增量推送游标。
+//! - 临时会话（`scratch = true`）的一切写入不进入 `change_log`，永不离开本机。
+
+use serde::{Deserialize, Serialize};
+
+macro_rules! str_enum {
+    ($(#[$m:meta])* $name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub fn as_str(&self) -> &'static str {
+                match self { $(Self::$variant => $s),+ }
+            }
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
+}
+
+str_enum!(
+    /// 空间类型：个人空间只读写本机库；团队空间挂载自托管 hub。
+    SpaceKind { Local => "local", Team => "team" }
+);
+
+str_enum!(
+    /// 任务在任务栏中的状态桶（归档独立用 `archived_at` 表达）。
+    TaskStatus { Active => "active", Attention => "attention", Done => "done" }
+);
+
+str_enum!(
+    /// 标题来源：自动生成可被覆盖；用户手改后不再自动覆盖。
+    TitleSource { Auto => "auto", User => "user" }
+);
+
+str_enum!(
+    /// 执行引擎。M0 仅 codex（app-server JSON-RPC），后续扩展 claude / acp。
+    Engine { Codex => "codex" }
+);
+
+str_enum!(
+    /// 工作区模式：隔离 worktree / 直接改项目目录 / 临时隔离目录（临时会话）。
+    WorkspaceMode { Worktree => "worktree", InPlace => "in_place", ScratchDir => "scratch_dir" }
+);
+
+str_enum!(
+    SessionStatus {
+        Idle => "idle",
+        Running => "running",
+        WaitingInput => "waiting_input",
+        Crashed => "crashed",
+        Closed => "closed",
+    }
+);
+
+str_enum!(
+    /// 回合派发意图（复刻 Hermesh：开始 / 追问 / 运行中纠偏 / 保留 worktree 新上下文）。
+    TurnIntent {
+        Start => "start",
+        FollowUp => "follow_up",
+        Steer => "steer",
+        FreshContext => "fresh_context",
+    }
+);
+
+str_enum!(
+    TurnStatus {
+        Queued => "queued",
+        Running => "running",
+        WaitingInput => "waiting_input",
+        Completed => "completed",
+        Failed => "failed",
+        Interrupted => "interrupted",
+    }
+);
+
+str_enum!(
+    /// 步骤流条目类型。
+    ItemKind {
+        UserMessage => "user_message",
+        AgentMessage => "agent_message",
+        Reasoning => "reasoning",
+        Command => "command",
+        ToolCall => "tool_call",
+        FileChange => "file_change",
+        Todo => "todo",
+        ApprovalRequest => "approval_request",
+        Error => "error",
+        Notice => "notice",
+    }
+);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Space {
+    pub id: String,
+    pub kind: SpaceKind,
+    pub name: String,
+    pub hub_url: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Project {
+    pub id: String,
+    pub space_id: String,
+    pub name: String,
+    /// 仓库远端地址（跨设备识别同一项目）；本机检出路径存于本地表 `project_checkouts`。
+    pub remote_url: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Task {
+    pub id: String,
+    pub space_id: String,
+    pub project_id: Option<String>,
+    pub title: String,
+    pub title_source: TitleSource,
+    pub status: TaskStatus,
+    pub scratch: bool,
+    pub pinned: bool,
+    pub archived_at: Option<i64>,
+    pub last_activity_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub rev: i64,
+    pub origin_device: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Session {
+    pub id: String,
+    pub task_id: String,
+    pub engine: Engine,
+    /// 引擎侧线程 ID（codex `thread/start` 返回），用于断线续接。
+    pub engine_thread_id: Option<String>,
+    /// 执行驻留设备：会话只在这台设备上执行，其他设备只同步状态。
+    pub exec_device: String,
+    pub workspace_mode: WorkspaceMode,
+    /// 会话工作目录（worktree / 项目目录 / 临时目录），仅在执行设备上有意义。
+    pub cwd: Option<String>,
+    pub branch: Option<String>,
+    /// 会话创建时的基线提交，用于 Diff 审阅。
+    pub base_commit: Option<String>,
+    pub status: SessionStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Turn {
+    pub id: String,
+    pub session_id: String,
+    /// 会话内单调递增序号（从 1 开始）。
+    pub ordinal: i64,
+    pub intent: TurnIntent,
+    pub status: TurnStatus,
+    pub prompt: String,
+    pub engine_turn_id: Option<String>,
+    pub failure_kind: Option<String>,
+    pub failure_message: Option<String>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnItem {
+    pub id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    /// 会话内单调递增序号（从 1 开始），也是客户端订阅续传的 `after_seq` 游标。
+    pub seq: i64,
+    pub kind: ItemKind,
+    pub payload: serde_json::Value,
+    pub created_at: i64,
+}
+
+/// 本地增量变更日志条目；`seq` 即推送游标。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Change {
+    pub seq: i64,
+    pub entity: String,
+    pub entity_id: String,
+    pub op: String,
+    pub rev: i64,
+    pub device_id: String,
+    pub changed_at: i64,
+}
+
+/// 项目 + 本机检出路径。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectView {
+    #[serde(flatten)]
+    pub project: Project,
+    pub local_path: Option<String>,
+}
+
+/// 新建任务入参。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewTask {
+    pub title: Option<String>,
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub scratch: bool,
+    /// 隔离 worktree（默认）或直接改项目目录；临时会话强制 `ScratchDir`。
+    #[serde(default)]
+    pub in_place: bool,
+}
+
+/// 任务详情视图（任务 + 当前会话 + 回合 + 条目）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskDetail {
+    pub task: Task,
+    pub sessions: Vec<Session>,
+    pub turns: Vec<Turn>,
+    pub items: Vec<TurnItem>,
+}

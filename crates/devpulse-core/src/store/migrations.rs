@@ -1,0 +1,139 @@
+//! 版本化迁移：`PRAGMA user_version` 记录已应用条数，只追加、永不改写已发布的迁移。
+
+pub const MIGRATIONS: &[&str] = &[
+    // 0001 —— v2 初始 schema
+    r#"
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- 可同步元数据行公共列：id(UUIDv7) / created_at / updated_at / rev / origin_device / deleted_at(墓碑)
+CREATE TABLE spaces (
+  id            TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL CHECK (kind IN ('local','team')),
+  name          TEXT NOT NULL,
+  hub_url       TEXT,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  rev           INTEGER NOT NULL DEFAULT 1,
+  origin_device TEXT NOT NULL,
+  deleted_at    INTEGER
+);
+
+CREATE TABLE projects (
+  id            TEXT PRIMARY KEY,
+  space_id      TEXT NOT NULL REFERENCES spaces(id),
+  name          TEXT NOT NULL,
+  remote_url    TEXT,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  rev           INTEGER NOT NULL DEFAULT 1,
+  origin_device TEXT NOT NULL,
+  deleted_at    INTEGER
+);
+
+-- 仅本机：项目在每台设备上的检出路径（不同步，“不搬资产”）
+CREATE TABLE project_checkouts (
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  device_id  TEXT NOT NULL,
+  path       TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, device_id)
+);
+
+CREATE TABLE tasks (
+  id               TEXT PRIMARY KEY,
+  space_id         TEXT NOT NULL REFERENCES spaces(id),
+  project_id       TEXT REFERENCES projects(id),
+  title            TEXT NOT NULL,
+  title_source     TEXT NOT NULL DEFAULT 'auto',
+  status           TEXT NOT NULL DEFAULT 'active',
+  scratch          INTEGER NOT NULL DEFAULT 0,
+  pinned           INTEGER NOT NULL DEFAULT 0,
+  archived_at      INTEGER,
+  last_activity_at INTEGER NOT NULL,
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL,
+  rev              INTEGER NOT NULL DEFAULT 1,
+  origin_device    TEXT NOT NULL,
+  deleted_at       INTEGER
+);
+CREATE INDEX idx_tasks_activity ON tasks(space_id, archived_at, last_activity_at DESC);
+
+CREATE TABLE sessions (
+  id               TEXT PRIMARY KEY,
+  task_id          TEXT NOT NULL REFERENCES tasks(id),
+  engine           TEXT NOT NULL,
+  engine_thread_id TEXT,
+  exec_device      TEXT NOT NULL,
+  workspace_mode   TEXT NOT NULL,
+  cwd              TEXT,
+  branch           TEXT,
+  base_commit      TEXT,
+  status           TEXT NOT NULL DEFAULT 'idle',
+  item_seq         INTEGER NOT NULL DEFAULT 0,
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL,
+  rev              INTEGER NOT NULL DEFAULT 1,
+  origin_device    TEXT NOT NULL,
+  deleted_at       INTEGER
+);
+CREATE INDEX idx_sessions_task ON sessions(task_id);
+
+CREATE TABLE turns (
+  id              TEXT PRIMARY KEY,
+  session_id      TEXT NOT NULL REFERENCES sessions(id),
+  ordinal         INTEGER NOT NULL,
+  intent          TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  prompt          TEXT NOT NULL,
+  engine_turn_id  TEXT,
+  failure_kind    TEXT,
+  failure_message TEXT,
+  started_at      INTEGER,
+  ended_at        INTEGER,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  rev             INTEGER NOT NULL DEFAULT 1,
+  origin_device   TEXT NOT NULL,
+  UNIQUE (session_id, ordinal)
+);
+
+-- 只追加：流式 delta 不落库，只存完成态条目
+CREATE TABLE turn_items (
+  id             TEXT PRIMARY KEY,
+  session_id     TEXT NOT NULL REFERENCES sessions(id),
+  turn_id        TEXT NOT NULL REFERENCES turns(id),
+  seq            INTEGER NOT NULL,
+  kind           TEXT NOT NULL,
+  engine_item_id TEXT,
+  payload        TEXT NOT NULL,
+  created_at     INTEGER NOT NULL,
+  origin_device  TEXT NOT NULL,
+  UNIQUE (session_id, seq)
+);
+CREATE UNIQUE INDEX idx_items_engine ON turn_items(session_id, engine_item_id) WHERE engine_item_id IS NOT NULL;
+
+-- 本地增量变更日志：seq 即推送游标；临时会话不写入
+CREATE TABLE change_log (
+  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity     TEXT NOT NULL,
+  entity_id  TEXT NOT NULL,
+  op         TEXT NOT NULL,
+  rev        INTEGER NOT NULL,
+  device_id  TEXT NOT NULL,
+  changed_at INTEGER NOT NULL
+);
+
+-- 同步对端（GitHub 私有仓 / 自托管 hub）的游标
+CREATE TABLE sync_peers (
+  id          TEXT PRIMARY KEY,
+  kind        TEXT NOT NULL CHECK (kind IN ('github','hub')),
+  target      TEXT NOT NULL,
+  push_cursor INTEGER NOT NULL DEFAULT 0,
+  pull_cursor TEXT,
+  updated_at  INTEGER NOT NULL
+);
+"#,
+];
