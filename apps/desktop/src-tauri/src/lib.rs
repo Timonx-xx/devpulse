@@ -1,0 +1,402 @@
+//! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
+
+mod hub;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use devpulse_core::Store;
+use devpulse_core::model::*;
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, codex, git, project};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tauri::{Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
+
+pub struct AppState {
+    engine: Arc<Engine>,
+    data_dir: PathBuf,
+    hub: hub::HubClient,
+}
+
+type CmdResult<T> = Result<T, String>;
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+fn store(st: &AppState) -> std::sync::MutexGuard<'_, Store> {
+    st.engine.store().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------- 应用 / 引擎
+
+#[derive(Serialize)]
+struct AppInfo {
+    version: &'static str,
+    device_id: String,
+    data_dir: String,
+    os: &'static str,
+}
+
+#[tauri::command]
+fn app_info(st: State<'_, AppState>) -> AppInfo {
+    AppInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        device_id: store(&st).device_id().to_string(),
+        data_dir: st.data_dir.to_string_lossy().into_owned(),
+        os: std::env::consts::OS,
+    }
+}
+
+#[tauri::command]
+async fn codex_probe() -> codex::CodexProbe {
+    codex::probe().await
+}
+
+#[tauri::command]
+fn get_settings(st: State<'_, AppState>) -> EngineSettings {
+    st.engine.settings()
+}
+
+#[tauri::command]
+fn save_settings(st: State<'_, AppState>, settings: EngineSettings) -> CmdResult<()> {
+    st.engine.save_settings(&settings).map_err(err)
+}
+
+#[tauri::command]
+fn base_prompt() -> &'static str {
+    project::BASE_PROMPT
+}
+
+// ---------------------------------------------------------------- 项目
+
+#[tauri::command]
+fn list_projects(st: State<'_, AppState>) -> CmdResult<Vec<ProjectView>> {
+    store(&st).list_projects().map_err(err)
+}
+
+#[tauri::command]
+fn add_project(st: State<'_, AppState>, path: String) -> CmdResult<ProjectView> {
+    let p = PathBuf::from(&path);
+    if !p.is_dir() {
+        return Err(format!("目录不存在：{path}"));
+    }
+    let root = git::toplevel(&p).unwrap_or(p);
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "项目".into());
+    let remote = git::remote_url(&root);
+    store(&st).add_project(&name, &root.to_string_lossy(), remote.as_deref()).map_err(err)
+}
+
+#[tauri::command]
+fn remove_project(st: State<'_, AppState>, id: String) -> CmdResult<()> {
+    store(&st).remove_project(&id).map_err(err)
+}
+
+fn project_root(st: &AppState, id: &str) -> CmdResult<PathBuf> {
+    let p = store(st).get_project(id).map_err(err)?;
+    p.local_path.map(PathBuf::from).ok_or_else(|| "该项目在本机没有检出路径".into())
+}
+
+#[tauri::command]
+fn project_docs(st: State<'_, AppState>, id: String) -> CmdResult<project::DocsState> {
+    Ok(project::docs_state(&project_root(&st, &id)?))
+}
+
+#[tauri::command]
+fn read_doc(st: State<'_, AppState>, id: String, path: String) -> CmdResult<String> {
+    project::read_doc(&project_root(&st, &id)?, &path).map_err(err)
+}
+
+#[tauri::command]
+fn scaffold_docs(st: State<'_, AppState>, id: String) -> CmdResult<Vec<String>> {
+    let name = store(&st).get_project(&id).map_err(err)?.project.name;
+    project::scaffold_docs(&project_root(&st, &id)?, &name).map_err(err)
+}
+
+// ---------------------------------------------------------------- 任务 / 派活
+
+#[tauri::command]
+fn list_tasks(st: State<'_, AppState>) -> CmdResult<Vec<Task>> {
+    store(&st).list_tasks().map_err(err)
+}
+
+#[tauri::command]
+fn task_detail(st: State<'_, AppState>, id: String) -> CmdResult<TaskDetail> {
+    store(&st).task_detail(&id).map_err(err)
+}
+
+#[tauri::command]
+async fn create_task(st: State<'_, AppState>, input: NewTask, prompt: String) -> CmdResult<TaskDetail> {
+    st.engine.create_task(input, prompt).await.map_err(err)
+}
+
+#[tauri::command]
+async fn dispatch(st: State<'_, AppState>, task_id: String, input: DispatchInput) -> CmdResult<Turn> {
+    st.engine.dispatch(&task_id, input).await.map_err(err)
+}
+
+#[tauri::command]
+async fn interrupt(st: State<'_, AppState>, task_id: String) -> CmdResult<()> {
+    st.engine.interrupt(&task_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn respond_approval(st: State<'_, AppState>, approval_id: String, decision: String) -> CmdResult<()> {
+    st.engine.respond_approval(&approval_id, &decision).await.map_err(err)
+}
+
+#[tauri::command]
+fn pending_approvals(st: State<'_, AppState>) -> Vec<String> {
+    st.engine.pending_approvals()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "op")]
+enum TaskUpdate {
+    Rename { title: String },
+    Pin { pinned: bool },
+    Archive { archived: bool },
+    Status { status: TaskStatus },
+    Promote { project_id: Option<String> },
+}
+
+#[tauri::command]
+fn update_task(app: tauri::AppHandle, st: State<'_, AppState>, id: String, update: TaskUpdate) -> CmdResult<Task> {
+    let mut s = store(&st);
+    let t = match update {
+        TaskUpdate::Rename { title } => s.rename_task(&id, &title, TitleSource::User),
+        TaskUpdate::Pin { pinned } => s.set_task_pinned(&id, pinned),
+        TaskUpdate::Archive { archived } => s.set_task_archived(&id, archived),
+        TaskUpdate::Status { status } => s.set_task_status(&id, status),
+        TaskUpdate::Promote { project_id } => s.promote_scratch(&id, project_id.as_deref()),
+    }
+    .map_err(err)?;
+    let _ = app.emit("dp-event", EngineEvent::TaskUpdated { task: t.clone() });
+    Ok(t)
+}
+
+#[tauri::command]
+async fn delete_task(st: State<'_, AppState>, id: String) -> CmdResult<Option<String>> {
+    st.engine.delete_task(&id).await.map_err(err)
+}
+
+#[tauri::command]
+fn diff_stat(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<git::FileStat>> {
+    st.engine.diff_stat(&task_id).map_err(err)
+}
+
+#[tauri::command]
+fn diff_file(st: State<'_, AppState>, task_id: String, path: String) -> CmdResult<String> {
+    st.engine.diff_file(&task_id, &path).map_err(err)
+}
+
+// ---------------------------------------------------------------- Git 面板
+
+/// 目标仓库：`project:<id>`（项目主检出）或 `task:<id>`（任务工作区）。
+fn repo_of(st: &AppState, target: &str) -> CmdResult<PathBuf> {
+    if let Some(id) = target.strip_prefix("project:") {
+        return project_root(st, id);
+    }
+    if let Some(id) = target.strip_prefix("task:") {
+        let s = store(st).current_session(id).map_err(err)?;
+        return s.cwd.map(PathBuf::from).ok_or_else(|| "任务工作区未就绪".into());
+    }
+    Err("未知仓库目标".into())
+}
+
+#[derive(Serialize)]
+struct GitOverview {
+    path: String,
+    status: git::RepoStatus,
+    branches: Vec<git::BranchInfo>,
+    commits: Vec<git::CommitInfo>,
+}
+
+#[tauri::command]
+async fn git_overview(st: State<'_, AppState>, target: String, rev: Option<String>, limit: Option<usize>) -> CmdResult<GitOverview> {
+    let repo = repo_of(&st, &target)?;
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<GitOverview> {
+        if !git::is_repo(&repo) {
+            return Err("该目录不是 git 仓库".into());
+        }
+        Ok(GitOverview {
+            path: repo.to_string_lossy().into_owned(),
+            status: git::status(&repo).map_err(err)?,
+            branches: git::branches(&repo).map_err(err)?,
+            commits: git::log(&repo, rev.as_deref(), limit.unwrap_or(300)).map_err(err)?,
+        })
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn git_pre_merge_check(st: State<'_, AppState>, target: String, branch: String) -> CmdResult<Vec<project::HookFinding>> {
+    let repo = repo_of(&st, &target)?;
+    tauri::async_runtime::spawn_blocking(move || project::pre_merge_check(&repo, &branch)).await.map_err(err)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "op")]
+enum GitOp {
+    Fetch,
+    Pull,
+    Push { branch: Option<String> },
+    Checkout { branch: String },
+    Merge { branch: String, message: Option<String> },
+    MergeAbort,
+    Undo { undo_ref: String },
+    Commit { message: String },
+    CreateBranch { name: String, from: Option<String> },
+    DeleteBranch { branch: String, force: bool },
+}
+
+#[tauri::command]
+async fn git_op(st: State<'_, AppState>, target: String, op: GitOp) -> CmdResult<git::OpResult> {
+    let repo = repo_of(&st, &target)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        match op {
+            GitOp::Fetch => git::fetch(&repo),
+            GitOp::Pull => git::pull(&repo),
+            GitOp::Push { branch } => git::push(&repo, branch.as_deref()),
+            GitOp::Checkout { branch } => git::checkout(&repo, &branch),
+            GitOp::Merge { branch, message } => git::merge(&repo, &branch, message.as_deref()),
+            GitOp::MergeAbort => git::merge_abort(&repo),
+            GitOp::Undo { undo_ref } => git::undo_to(&repo, &undo_ref),
+            GitOp::Commit { message } => git::commit_all(&repo, &message),
+            GitOp::CreateBranch { name, from } => git::create_branch(&repo, &name, from.as_deref()),
+            GitOp::DeleteBranch { branch, force } => git::delete_branch(&repo, &branch, force),
+        }
+        .map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn git_commit_diff(st: State<'_, AppState>, target: String, hash: String) -> CmdResult<String> {
+    let repo = repo_of(&st, &target)?;
+    if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("非法提交".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || git::run(&repo, &["show", "--stat", "--patch", "--format=%H%n%an <%ae>%n%ci%n%n%B", &hash]).map_err(err))
+        .await
+        .map_err(err)?
+}
+
+// ---------------------------------------------------------------- 团队中心（hub）
+
+#[tauri::command]
+fn hub_state(st: State<'_, AppState>) -> hub::HubState {
+    st.hub.state(&store(&st))
+}
+
+#[tauri::command]
+async fn hub_auth(st: State<'_, AppState>, url: String, kind: String, body: Value) -> CmdResult<hub::HubState> {
+    let device = store(&st).device_id().to_string();
+    let (token, user) = st.hub.auth(&url, &kind, body, &device).await?;
+    let mut s = store(&st);
+    s.meta_set("hub_url", Some(url.trim_end_matches('/'))).map_err(err)?;
+    s.meta_set("hub_token", Some(&token)).map_err(err)?;
+    s.meta_set("hub_user", Some(&user.to_string())).map_err(err)?;
+    Ok(st.hub.state(&s))
+}
+
+#[tauri::command]
+fn hub_logout(st: State<'_, AppState>) -> CmdResult<()> {
+    let mut s = store(&st);
+    s.meta_set("hub_token", None).map_err(err)?;
+    s.meta_set("hub_user", None).map_err(err)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn hub_request(st: State<'_, AppState>, method: String, path: String, body: Option<Value>) -> CmdResult<Value> {
+    let (url, token) = {
+        let s = store(&st);
+        (s.meta_get("hub_url").ok().flatten(), s.meta_get("hub_token").ok().flatten())
+    };
+    let (Some(url), Some(token)) = (url, token) else { return Err("尚未连接团队中心".into()) };
+    st.hub.request(&url, &token, &method, &path, body).await
+}
+
+// ---------------------------------------------------------------- 启动
+
+fn on_engine_event(app: &tauri::AppHandle, e: EngineEvent) {
+    if let EngineEvent::Notify { title, body, .. } = &e {
+        let focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
+        if !focused {
+            let _ = app.notification().builder().title(title).body(body).show();
+        }
+    }
+    let _ = app.emit("dp-event", e);
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let data_dir = std::env::var_os("DEVPULSE_DATA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| app.path().app_data_dir().expect("app data dir"));
+            std::fs::create_dir_all(&data_dir)?;
+            let store = Store::open(data_dir.join("devpulse.db")).map_err(|e| Box::new(std::io::Error::other(e.to_string())))?;
+            let store = Arc::new(Mutex::new(store));
+            let handle = app.handle().clone();
+            let engine = Engine::new(store, data_dir.clone(), Arc::new(move |e: EngineEvent| on_engine_event(&handle, e)));
+            let hub = hub::HubClient::new();
+            hub::spawn_sync(engine.clone(), hub.clone());
+            app.manage(AppState { engine, data_dir, hub });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            codex_probe,
+            get_settings,
+            save_settings,
+            base_prompt,
+            list_projects,
+            add_project,
+            remove_project,
+            project_docs,
+            read_doc,
+            scaffold_docs,
+            list_tasks,
+            task_detail,
+            create_task,
+            dispatch,
+            interrupt,
+            respond_approval,
+            pending_approvals,
+            update_task,
+            delete_task,
+            diff_stat,
+            diff_file,
+            git_overview,
+            git_pre_merge_check,
+            git_op,
+            git_commit_diff,
+            hub_state,
+            hub_auth,
+            hub_logout,
+            hub_request,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building DevPulse")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(st) = app.try_state::<AppState>()
+            {
+                let engine = st.engine.clone();
+                tauri::async_runtime::block_on(async move { engine.shutdown().await });
+            }
+        });
+}
+
+#[allow(dead_code)]
+fn _json_used() -> Value {
+    json!(null)
+}

@@ -1,0 +1,120 @@
+//! 自托管团队中心（devpulse-hub）客户端：鉴权、通用代理请求、任务状态后台同步。
+//!
+//! 只同步任务元数据（标题 / 状态 / 项目远端 / 最近活跃），不上传代码、会话内容与本机路径
+//! （“同步状态、执行驻留、不搬资产”）。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use devpulse_core::Store;
+use devpulse_runner::Engine;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+#[derive(Clone)]
+pub struct HubClient {
+    http: reqwest::Client,
+}
+
+#[derive(Serialize)]
+pub struct HubState {
+    pub url: Option<String>,
+    pub connected: bool,
+    pub user: Option<Value>,
+}
+
+impl HubClient {
+    pub fn new() -> Self {
+        Self { http: reqwest::Client::builder().timeout(Duration::from_secs(20)).build().expect("http client") }
+    }
+
+    pub fn state(&self, s: &Store) -> HubState {
+        let url = s.meta_get("hub_url").ok().flatten();
+        let token = s.meta_get("hub_token").ok().flatten();
+        let user = s.meta_get("hub_user").ok().flatten().and_then(|u| serde_json::from_str(&u).ok());
+        HubState { url, connected: token.is_some(), user }
+    }
+
+    /// `kind`：`setup`（首个管理员）/ `login` / `register`（邀请码）。
+    pub async fn auth(&self, url: &str, kind: &str, mut body: Value, device: &str) -> Result<(String, Value), String> {
+        if !["setup", "login", "register"].contains(&kind) {
+            return Err("未知鉴权方式".into());
+        }
+        let base = normalize(url)?;
+        body["device"] = json!(device);
+        let resp = self.http.post(format!("{base}/api/{kind}")).json(&body).send().await.map_err(net_err)?;
+        let v = parse(resp).await?;
+        let token = v.get("token").and_then(Value::as_str).ok_or("团队中心未返回令牌")?.to_string();
+        Ok((token, v.get("user").cloned().unwrap_or(Value::Null)))
+    }
+
+    pub async fn request(&self, url: &str, token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        if !path.starts_with("/api/") || path.contains("..") {
+            return Err("非法路径".into());
+        }
+        let base = normalize(url)?;
+        let m = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| "非法方法")?;
+        let mut req = self.http.request(m, format!("{base}{path}")).bearer_auth(token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        parse(req.send().await.map_err(net_err)?).await
+    }
+}
+
+fn normalize(url: &str) -> Result<String, String> {
+    let u = url.trim().trim_end_matches('/');
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("团队中心地址需以 http:// 或 https:// 开头".into());
+    }
+    Ok(u.to_string())
+}
+
+fn net_err(e: reqwest::Error) -> String {
+    format!("无法连接团队中心：{e}")
+}
+
+async fn parse(resp: reqwest::Response) -> Result<Value, String> {
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(v.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("团队中心返回 {status}")));
+    }
+    Ok(v)
+}
+
+/// 后台每 20 秒把本机非临时任务的状态摘要推送到团队中心。
+pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let payload = {
+                let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                let (Some(url), Some(token)) = (s.meta_get("hub_url").ok().flatten(), s.meta_get("hub_token").ok().flatten()) else { continue };
+                let projects = s.list_projects().unwrap_or_default();
+                let tasks: Vec<Value> = s
+                    .list_tasks()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| !t.scratch)
+                    .take(200)
+                    .map(|t| {
+                        let p = t.project_id.as_ref().and_then(|pid| projects.iter().find(|p| &p.project.id == pid));
+                        json!({
+                            "id": t.id,
+                            "title": t.title,
+                            "status": t.status,
+                            "archived": t.archived_at.is_some(),
+                            "project_name": p.map(|p| p.project.name.clone()),
+                            "project_remote": p.and_then(|p| p.project.remote_url.clone()),
+                            "last_activity_at": t.last_activity_at,
+                        })
+                    })
+                    .collect();
+                (url, token, json!({"device": s.device_id(), "tasks": tasks}))
+            };
+            let (url, token, body) = payload;
+            let _ = hub.request(&url, &token, "POST", "/api/tasks/sync", Some(body)).await;
+        }
+    });
+}

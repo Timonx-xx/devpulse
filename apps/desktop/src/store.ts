@@ -1,0 +1,217 @@
+import { useSyncExternalStore } from "react";
+import { api, type EngineEvent, type ProjectView, type Task, type TaskDetail, errText } from "./api";
+
+export type View =
+  | { kind: "new"; projectId?: string; scratch?: boolean }
+  | { kind: "task"; id: string }
+  | { kind: "overview" }
+  | { kind: "git"; projectId?: string }
+  | { kind: "docs"; projectId?: string }
+  | { kind: "team" }
+  | { kind: "settings" };
+
+export interface Live {
+  /** item_id → 流式文本 */
+  deltas: Record<string, { kind: string; text: string; turnId: string }>;
+  /** 进行中条目 */
+  running: Record<string, any>;
+  plan: any | null;
+  diffTick: number;
+}
+
+export interface Toast { id: number; title: string; body?: string; level: string; taskId?: string }
+
+interface State {
+  tasks: Task[];
+  projects: ProjectView[];
+  view: View;
+  details: Record<string, TaskDetail>;
+  live: Record<string, Live>;
+  unread: Record<string, boolean>;
+  pendingApprovals: Set<string>;
+  toasts: Toast[];
+  engineMessage: string | null;
+}
+
+let state: State = {
+  tasks: [],
+  projects: [],
+  view: { kind: "new" },
+  details: {},
+  live: {},
+  unread: {},
+  pendingApprovals: new Set(),
+  toasts: [],
+  engineMessage: null,
+};
+const subs = new Set<() => void>();
+
+function set(patch: Partial<State> | ((s: State) => Partial<State>)) {
+  const p = typeof patch === "function" ? patch(state) : patch;
+  state = { ...state, ...p };
+  subs.forEach((f) => f());
+}
+
+export function useStore<T>(sel: (s: State) => T): T {
+  return useSyncExternalStore(
+    (cb) => {
+      subs.add(cb);
+      return () => subs.delete(cb);
+    },
+    () => sel(state),
+  );
+}
+
+export const getState = () => state;
+
+function emptyLive(): Live {
+  return { deltas: {}, running: {}, plan: null, diffTick: 0 };
+}
+
+function upsertTask(list: Task[], t: Task): Task[] {
+  const i = list.findIndex((x) => x.id === t.id);
+  if (i < 0) return [t, ...list];
+  const next = list.slice();
+  next[i] = t;
+  return next;
+}
+
+let toastSeq = 1;
+export function toast(title: string, body?: string, level = "info", taskId?: string) {
+  const id = toastSeq++;
+  set((s) => ({ toasts: [...s.toasts, { id, title, body, level, taskId }].slice(-4) }));
+  setTimeout(() => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), level === "error" ? 9000 : 5000);
+}
+
+export function toastError(e: unknown, title = "操作失败") {
+  toast(title, errText(e), "error");
+}
+
+export const actions = {
+  async refresh() {
+    const [tasks, projects, pending] = await Promise.all([api.listTasks(), api.listProjects(), api.pendingApprovals()]);
+    set({ tasks, projects, pendingApprovals: new Set(pending) });
+  },
+  async refreshProjects() {
+    set({ projects: await api.listProjects() });
+  },
+  go(view: View) {
+    set((s) => {
+      const unread = { ...s.unread };
+      if (view.kind === "task") delete unread[view.id];
+      return { view, unread };
+    });
+    if (view.kind === "task") actions.loadDetail(view.id);
+  },
+  async loadDetail(id: string) {
+    try {
+      const d = await api.taskDetail(id);
+      set((s) => ({ details: { ...s.details, [id]: d } }));
+    } catch (e) {
+      toastError(e, "加载任务失败");
+    }
+  },
+  handle(e: EngineEvent) {
+    switch (e.type) {
+      case "task_updated":
+        set((s) => {
+          const d = s.details[e.task.id];
+          return { tasks: upsertTask(s.tasks, e.task), details: d ? { ...s.details, [e.task.id]: { ...d, task: e.task } } : s.details };
+        });
+        break;
+      case "task_removed":
+        set((s) => {
+          const details = { ...s.details };
+          delete details[e.task_id];
+          const view = s.view.kind === "task" && s.view.id === e.task_id ? ({ kind: "new" } as View) : s.view;
+          return { tasks: s.tasks.filter((t) => t.id !== e.task_id), details, view };
+        });
+        break;
+      case "session_updated":
+        patchDetail(e.task_id, (d) => {
+          const i = d.sessions.findIndex((x) => x.id === e.session.id);
+          const sessions = d.sessions.slice();
+          if (i < 0) sessions.push(e.session);
+          else sessions[i] = e.session;
+          return { ...d, sessions };
+        });
+        break;
+      case "turn_updated":
+        patchDetail(e.task_id, (d) => {
+          const i = d.turns.findIndex((x) => x.id === e.turn.id);
+          const turns = d.turns.slice();
+          if (i < 0) turns.push(e.turn);
+          else turns[i] = e.turn;
+          return { ...d, turns };
+        });
+        if (e.turn.ended_at) {
+          patchLive(e.task_id, (l) => ({ ...l, deltas: {}, running: {}, plan: null, diffTick: l.diffTick + 1 }));
+        }
+        break;
+      case "item_appended":
+        patchDetail(e.task_id, (d) => (d.items.some((x) => x.id === e.item.id) ? d : { ...d, items: [...d.items, e.item] }));
+        patchLive(e.task_id, (l) => {
+          const eid = e.item.payload?.id;
+          if (!eid) return l;
+          const deltas = { ...l.deltas };
+          const running = { ...l.running };
+          delete deltas[eid];
+          delete running[eid];
+          return { ...l, deltas, running };
+        });
+        if (e.item.kind === "approval_request") {
+          set((s) => ({ pendingApprovals: new Set([...s.pendingApprovals, e.item.payload.approvalId]) }));
+        }
+        if (e.item.kind === "notice" && e.item.payload?.type === "approvalResolved") {
+          set((s) => {
+            const p = new Set(s.pendingApprovals);
+            p.delete(e.item.payload.approvalId);
+            return { pendingApprovals: p };
+          });
+        }
+        markUnread(e.task_id);
+        break;
+      case "item_live":
+        patchLive(e.task_id, (l) => ({ ...l, running: { ...l.running, [e.item.id]: e.item } }));
+        break;
+      case "delta":
+        patchLive(e.task_id, (l) => {
+          const cur = l.deltas[e.item_id];
+          return { ...l, deltas: { ...l.deltas, [e.item_id]: { kind: e.kind, turnId: e.turn_id, text: (cur?.text ?? "") + e.delta } } };
+        });
+        break;
+      case "plan_updated":
+        patchLive(e.task_id, (l) => ({ ...l, plan: e.plan }));
+        break;
+      case "diff_updated":
+        patchLive(e.task_id, (l) => ({ ...l, diffTick: l.diffTick + 1 }));
+        break;
+      case "notify":
+        toast(e.title, e.body, e.level, e.task_id);
+        break;
+      case "engine_status":
+        set({ engineMessage: e.running ? null : e.message });
+        break;
+    }
+  },
+};
+
+function patchDetail(id: string, f: (d: TaskDetail) => TaskDetail) {
+  set((s) => (s.details[id] ? { details: { ...s.details, [id]: f(s.details[id]) } } : {}));
+}
+
+function patchLive(id: string, f: (l: Live) => Live) {
+  set((s) => ({ live: { ...s.live, [id]: f(s.live[id] ?? emptyLive()) } }));
+}
+
+function markUnread(taskId: string) {
+  const v = state.view;
+  if (v.kind === "task" && v.id === taskId && document.hasFocus()) return;
+  if (state.unread[taskId]) return;
+  set((s) => ({ unread: { ...s.unread, [taskId]: true } }));
+}
+
+export function liveOf(s: State, id: string): Live {
+  return s.live[id] ?? EMPTY_LIVE;
+}
+const EMPTY_LIVE = emptyLive();

@@ -1,0 +1,524 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { api, type FileStat, type HookFinding, type TaskDetail, type Turn, type TurnItem, errText } from "../api";
+import { actions, liveOf, toast, toastError, useStore } from "../store";
+import { Markdown } from "../components/Markdown";
+import { DiffView } from "../components/DiffView";
+import { confirmDialog, promptDialog } from "../components/Modals";
+import { startCapsuleFromTask } from "./TeamPage";
+
+const TOOLISH = new Set(["command", "tool_call", "file_change", "reasoning"]);
+
+export function TaskPage({ taskId }: { taskId: string }) {
+  const detail = useStore((s) => s.details[taskId]);
+  const live = useStore((s) => liveOf(s, taskId));
+  const pending = useStore((s) => s.pendingApprovals);
+  const projects = useStore((s) => s.projects);
+  const [panel, setPanel] = useState(false);
+  const scroller = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+
+  useEffect(() => {
+    if (!detail) actions.loadDetail(taskId);
+  }, [taskId, detail]);
+
+  const session = detail?.sessions[detail.sessions.length - 1];
+  const running = session?.status === "running" || session?.status === "waiting_input";
+  const project = projects.find((p) => p.id === detail?.task.project_id);
+
+  useEffect(() => {
+    const el = scroller.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [detail?.items.length, live, detail?.turns.length]);
+
+  if (!detail || !session) return <div className="center muted">加载中…</div>;
+  const task = detail.task;
+
+  const rename = async () => {
+    const t = await promptDialog("重命名任务", task.title);
+    if (t) api.updateTask(task.id, { op: "rename", title: t }).catch(toastError);
+  };
+
+  return (
+    <div className={"taskpage" + (panel ? " with-panel" : "")}>
+      <div className="ctool" data-tauri-drag-region>
+        <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
+          {task.scratch && <span className="tag">临时</span>}
+          {task.title}
+        </div>
+        <div className="crumb">
+          {task.scratch ? "临时会话" : project?.name}
+          {session.branch && <> · <code>{session.branch}</code></>}
+          {" · "}
+          {session.workspace_mode === "worktree" ? "隔离工作区" : session.workspace_mode === "in_place" ? "直接改项目目录" : "临时目录"}
+        </div>
+        <div className="spacer" data-tauri-drag-region />
+        {running && (
+          <button className="btn small" onClick={() => api.interrupt(task.id).catch(toastError)}>
+            ■ 停止
+          </button>
+        )}
+        <MoreMenu detail={detail} />
+        <button className={"btn small" + (panel ? " on" : "")} onClick={() => setPanel(!panel)} title="改动面板">
+          ± 改动
+        </button>
+      </div>
+      <div className="task-body">
+        <div
+          className="cscroll"
+          ref={scroller}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+        >
+          <div className="thread">
+            {detail.turns.map((t) => (
+              <TurnView key={t.id} turn={t} items={detail.items.filter((i) => i.turn_id === t.id)} pending={pending} taskId={task.id} live={live} />
+            ))}
+            {detail.turns.length === 0 && <div className="muted center pad">准备工作区…</div>}
+          </div>
+        </div>
+        <Composer taskId={task.id} running={running} />
+      </div>
+      {panel && <ChangesPanel detail={detail} tick={live.diffTick} onClose={() => setPanel(false)} />}
+    </div>
+  );
+}
+
+function MoreMenu({ detail }: { detail: TaskDetail }) {
+  const [open, setOpen] = useState(false);
+  const task = detail.task;
+  const session = detail.sessions[detail.sessions.length - 1];
+  const projects = useStore((s) => s.projects);
+  const act = (f: () => Promise<unknown> | void) => async () => {
+    setOpen(false);
+    try {
+      await f();
+    } catch (e) {
+      toastError(e);
+    }
+  };
+  return (
+    <div className="more">
+      <button className="btn small" onClick={() => setOpen(!open)}>
+        ⋯
+      </button>
+      {open && (
+        <div className="menu-scrim" onMouseDown={() => setOpen(false)}>
+          <div className="menu right" onMouseDown={(e) => e.stopPropagation()}>
+            {session.cwd && <button onClick={act(() => openPath(session.cwd!))}>打开工作目录</button>}
+            {session.cwd && <button onClick={act(() => navigator.clipboard.writeText(session.cwd!))}>复制工作目录路径</button>}
+            {session.branch && <button onClick={act(() => navigator.clipboard.writeText(session.branch!))}>复制分支名</button>}
+            <button
+              onClick={act(async () => {
+                const text = await promptDialog("新上下文", "", { body: <p className="muted">保留工作区与改动，开启全新对话上下文。输入首条消息：</p>, multiline: true });
+                if (text) await api.dispatch(task.id, text, "fresh_context");
+              })}
+            >
+              新上下文继续…
+            </button>
+            {!task.scratch && (
+              <button onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>发起接力胶囊…</button>
+            )}
+            {task.scratch && projects.length > 0 && (
+              <button
+                onClick={act(async () => {
+                  await api.updateTask(task.id, { op: "promote", project_id: null });
+                  toast("已转为正式任务", "之后的记录会参与多设备同步", "success");
+                })}
+              >
+                转为正式任务
+              </button>
+            )}
+            {!task.archived_at ? (
+              <button onClick={act(() => api.updateTask(task.id, { op: "archive", archived: true }))}>归档</button>
+            ) : (
+              <button onClick={act(() => api.updateTask(task.id, { op: "archive", archived: false }))}>取消归档</button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function textOfUser(p: any): string {
+  return (p?.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n");
+}
+
+type Block = { kind: "single"; item: TurnItem } | { kind: "group"; items: TurnItem[] };
+
+function groupItems(items: TurnItem[]): Block[] {
+  const out: Block[] = [];
+  for (const it of items) {
+    if (TOOLISH.has(it.kind)) {
+      const last = out[out.length - 1];
+      if (last && last.kind === "group") last.items.push(it);
+      else out.push({ kind: "group", items: [it] });
+    } else out.push({ kind: "single", item: it });
+  }
+  return out;
+}
+
+function groupSummary(items: TurnItem[]): string {
+  const c = { cmd: 0, file: 0, tool: 0, think: 0 };
+  const files = new Set<string>();
+  for (const i of items) {
+    if (i.kind === "command") c.cmd++;
+    else if (i.kind === "file_change") {
+      c.file++;
+      (i.payload.changes ?? []).forEach((ch: any) => files.add(ch.path));
+    } else if (i.kind === "reasoning") c.think++;
+    else c.tool++;
+  }
+  const parts = [];
+  if (c.think) parts.push(`思考 ${c.think} 次`);
+  if (c.cmd) parts.push(`运行 ${c.cmd} 条命令`);
+  if (files.size) parts.push(`修改 ${files.size} 个文件`);
+  if (c.tool) parts.push(`调用 ${c.tool} 个工具`);
+  return parts.join(" · ");
+}
+
+function TurnView({ turn, items, pending, taskId, live }: { turn: Turn; items: TurnItem[]; pending: Set<string>; taskId: string; live: ReturnType<typeof liveOf> }) {
+  const hasUser = items.some((i) => i.kind === "user_message");
+  const blocks = useMemo(() => groupItems(items), [items]);
+  const resolved = useMemo(() => {
+    const m: Record<string, string> = {};
+    for (const i of items) if (i.kind === "notice" && i.payload?.type === "approvalResolved") m[i.payload.approvalId] = i.payload.decision;
+    return m;
+  }, [items]);
+  const isLive = turn.status === "running" || turn.status === "waiting_input";
+  const deltas = Object.entries(live.deltas).filter(([, d]) => d.turnId === turn.id);
+  const runningItems = Object.values(live.running);
+  const dur = turn.ended_at && turn.started_at ? Math.round((turn.ended_at - turn.started_at) / 1000) : null;
+
+  return (
+    <div className="turn">
+      {!hasUser && <div className="msg user"><div className="bubble">{turn.prompt}</div></div>}
+      {blocks.map((b, i) =>
+        b.kind === "group" ? <ToolGroup key={i} items={b.items} /> : <ItemView key={b.item.id} item={b.item} pending={pending} resolved={resolved} />,
+      )}
+      {isLive && runningItems.length > 0 && (
+        <div className="tool-live">
+          {runningItems.map((it: any) => (
+            <div key={it.id} className="live-row">
+              <span className="spin" /> {it.type === "commandExecution" ? <code>{shortCmd(it.command)}</code> : it.type === "fileChange" ? "正在修改文件…" : `${it.type}…`}
+            </div>
+          ))}
+        </div>
+      )}
+      {isLive && live.plan && <PlanView plan={live.plan.plan} />}
+      {isLive &&
+        deltas.map(([id, d]) =>
+          d.kind === "agent" ? (
+            <div key={id} className="msg agent"><Markdown text={d.text} /></div>
+          ) : d.kind === "reasoning" ? (
+            <div key={id} className="think muted">{d.text}</div>
+          ) : null,
+        )}
+      {isLive && deltas.length === 0 && runningItems.length === 0 && <div className="working"><span className="shimmer">正在工作…</span></div>}
+      <div className={"turn-foot " + turn.status}>
+        {turn.status === "completed" && `✓ 完成${dur !== null ? ` · ${fmtDur(dur)}` : ""}`}
+        {turn.status === "failed" && `✕ 失败：${turn.failure_message ?? ""}`}
+        {turn.status === "interrupted" && `■ 已停止${turn.failure_message ? `：${turn.failure_message}` : ""}`}
+      </div>
+      <span className="hidden">{taskId}</span>
+    </div>
+  );
+}
+
+function fmtDur(s: number) {
+  return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+}
+
+function shortCmd(c: string) {
+  const m = /^\S*(?:zsh|bash|sh|pwsh|powershell)(?:\.exe)?\s+-\w*c\s+(['"])([\s\S]*)\1$/.exec(c ?? "");
+  return m ? m[2] : c;
+}
+
+function ToolGroup({ items }: { items: TurnItem[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="tgroup">
+      <button className="tgroup-h" onClick={() => setOpen(!open)}>
+        <span className="chev">{open ? "▾" : "▸"}</span> {groupSummary(items)}
+      </button>
+      {open && <div className="tgroup-b">{items.map((i) => <ToolItem key={i.id} item={i} />)}</div>}
+    </div>
+  );
+}
+
+function ToolItem({ item }: { item: TurnItem }) {
+  const [open, setOpen] = useState(false);
+  const p = item.payload;
+  if (item.kind === "reasoning") return <div className="think muted">{(p.summary ?? []).join("\n")}</div>;
+  if (item.kind === "command") {
+    const failed = p.exitCode !== undefined && p.exitCode !== null && p.exitCode !== 0;
+    return (
+      <div className="titem">
+        <button className="titem-h" onClick={() => setOpen(!open)}>
+          <span className={failed ? "bad" : "ok"}>{failed ? "✕" : "✓"}</span> <code>{shortCmd(p.command)}</code>
+          {p.durationMs != null && <span className="muted small"> {Math.round(p.durationMs / 100) / 10}s</span>}
+        </button>
+        {open && <pre className="out">{p.aggregatedOutput || "（无输出）"}</pre>}
+      </div>
+    );
+  }
+  if (item.kind === "file_change") {
+    return (
+      <div className="titem">
+        {(p.changes ?? []).map((c: any) => (
+          <details key={c.path}>
+            <summary>
+              <span className="ok">✎</span> {c.kind?.type === "add" ? "新增" : c.kind?.type === "delete" ? "删除" : "修改"} <code>{c.path}</code>
+            </summary>
+            <DiffView diff={c.diff ?? ""} />
+          </details>
+        ))}
+      </div>
+    );
+  }
+  const label = p.type === "mcpToolCall" ? `${p.server}.${p.tool}` : p.type === "webSearch" ? `搜索：${p.query ?? ""}` : p.type;
+  return (
+    <div className="titem">
+      <button className="titem-h" onClick={() => setOpen(!open)}>
+        <span className="ok">⚙</span> {label}
+      </button>
+      {open && <pre className="out">{JSON.stringify(p, null, 2).slice(0, 8000)}</pre>}
+    </div>
+  );
+}
+
+function PlanView({ plan }: { plan: any[] }) {
+  if (!plan?.length) return null;
+  return (
+    <div className="todo">
+      {plan.map((s, i) => (
+        <div key={i} className={"todo-i " + s.status}>
+          <span className="todo-mark">{s.status === "completed" ? "✓" : s.status === "inProgress" ? "◐" : "○"}</span>
+          {s.step}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ItemView({ item, pending, resolved }: { item: TurnItem; pending: Set<string>; resolved: Record<string, string> }) {
+  const p = item.payload;
+  switch (item.kind) {
+    case "user_message":
+      return (
+        <div className="msg user">
+          <div className="bubble">{textOfUser(p)}</div>
+        </div>
+      );
+    case "agent_message":
+      return (
+        <div className="msg agent">
+          <Markdown text={p.text ?? ""} />
+        </div>
+      );
+    case "todo":
+      if (p.type === "planSnapshot") return <PlanView plan={p.plan ?? []} />;
+      return <div className="msg agent"><Markdown text={p.text ?? ""} /></div>;
+    case "approval_request":
+      return <ApprovalCard payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
+    case "error":
+      return <div className="err-card">⚠ {p?.error?.message ?? p?.message ?? JSON.stringify(p).slice(0, 400)}</div>;
+    case "notice":
+      if (p.type === "approvalResolved") return null;
+      return <div className="notice">{p.text ?? p.type}</div>;
+    default:
+      return null;
+  }
+}
+
+const DECISION_LABEL: Record<string, string> = { accept: "已允许一次", acceptForSession: "已允许（本会话）", decline: "已拒绝", cancel: "已取消" };
+
+function ApprovalCard({ payload, active, decision }: { payload: any; active: boolean; decision?: string }) {
+  const [busy, setBusy] = useState(false);
+  const params = payload.params ?? {};
+  const isCmd = payload.method?.includes("commandExecution");
+  const respond = async (d: string) => {
+    setBusy(true);
+    try {
+      await api.respondApproval(payload.approvalId, d);
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={"approval" + (active ? " active" : "")}>
+      <div className="approval-h">{isCmd ? "请求执行命令" : payload.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限"}</div>
+      {isCmd && <pre className="out">{params.command}</pre>}
+      {params.reason && <div className="muted small">原因：{params.reason}</div>}
+      {params.grantRoot && <div className="muted small">申请写入目录：{params.grantRoot}</div>}
+      {active ? (
+        <div className="approval-a">
+          <button className="btn primary small" disabled={busy} onClick={() => respond("accept")}>允许一次</button>
+          {payload.method !== "item/permissions/requestApproval" && (
+            <button className="btn small" disabled={busy} onClick={() => respond("acceptForSession")}>本会话都允许</button>
+          )}
+          <button className="btn small danger" disabled={busy} onClick={() => respond("decline")}>拒绝</button>
+        </div>
+      ) : (
+        <div className="muted small">{decision ? DECISION_LABEL[decision] ?? decision : "已失效"}</div>
+      )}
+    </div>
+  );
+}
+
+function Composer({ taskId, running }: { taskId: string; running: boolean }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const send = async (intent?: string) => {
+    const t = text.trim();
+    if (!t || busy) return;
+    setBusy(true);
+    try {
+      await api.dispatch(taskId, t, intent);
+      setText("");
+    } catch (e) {
+      toastError(e, "发送失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="cmp-dock">
+      <div className="cmp">
+        <textarea
+          value={text}
+          placeholder={running ? "运行中：输入纠偏指令，Enter 发送（不打断当前回合）" : "继续追问或补充需求，Enter 发送，Shift+Enter 换行"}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              send();
+            }
+          }}
+          rows={Math.min(8, Math.max(2, text.split("\n").length))}
+        />
+        <div className="cmp-bar">
+          <span className="muted small">{running ? "纠偏会注入当前回合" : "追问会在同一会话中开启新回合"}</span>
+          <div className="spacer" />
+          {running && (
+            <button className="btn small" onClick={() => api.interrupt(taskId).catch(toastError)}>
+              停止
+            </button>
+          )}
+          <button className="btn primary small" disabled={!text.trim() || busy} onClick={() => send()}>
+            {running ? "纠偏" : "发送"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: number; onClose: () => void }) {
+  const [files, setFiles] = useState<FileStat[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [sel, setSel] = useState<string | null>(null);
+  const [diff, setDiff] = useState<string>("");
+  const task = detail.task;
+  const session = detail.sessions[detail.sessions.length - 1];
+
+  const load = () =>
+    api
+      .diffStat(task.id)
+      .then((f) => {
+        setFiles(f);
+        setError(null);
+      })
+      .catch((e) => setError(errText(e)));
+  useEffect(() => {
+    load();
+  }, [tick, task.id]);
+  useEffect(() => {
+    if (sel) api.diffFile(task.id, sel).then(setDiff).catch((e) => setDiff(errText(e)));
+  }, [sel, tick]);
+
+  const commit = async () => {
+    const msg = await promptDialog("提交工作区改动", "", { body: <p className="muted">将 add -A 并提交到 {session.branch ?? "当前分支"}。建议 Conventional Commits：feat(scope): 中文摘要</p> });
+    if (!msg) return;
+    try {
+      const r = await api.gitOp(`task:${task.id}`, { op: "commit", message: msg });
+      toast("已提交", r.message, "success");
+      load();
+    } catch (e) {
+      toastError(e, "提交失败");
+    }
+  };
+
+  const merge = async () => {
+    if (!task.project_id || !session.branch) return;
+    const target = `project:${task.project_id}`;
+    try {
+      const ov = await api.gitOverview(target, null, 1);
+      const findings: HookFinding[] = await api.gitPreMergeCheck(target, session.branch);
+      const blocked = findings.some((f) => f.level === "block");
+      const ok = await confirmDialog(
+        `合并 ${session.branch} → ${ov.status.branch ?? "当前分支"}`,
+        <div>
+          <p>将在项目主检出目录执行 <code>git merge --no-ff {session.branch}</code>，合并前自动创建撤销点。</p>
+          {findings.length > 0 && (
+            <ul className="findings">
+              {findings.map((f, i) => (
+                <li key={i} className={f.level}>{f.level === "block" ? "⛔" : "⚠"} {f.message}</li>
+              ))}
+            </ul>
+          )}
+          {blocked && <p className="bad">存在阻断项，建议先处理再合并。</p>}
+        </div>,
+        { okText: blocked ? "仍然合并" : "合并", danger: blocked },
+      );
+      if (!ok) return;
+      const r = await api.gitOp(target, { op: "merge", branch: session.branch });
+      if (r.ok) toast("合并完成", r.message, "success");
+      else toast("合并冲突", `${r.message}：${r.conflicts.join(", ")}（可在“代码与分支”中中止或撤销）`, "warn");
+    } catch (e) {
+      toastError(e, "合并失败");
+    }
+  };
+
+  const total = files?.reduce((a, f) => [a[0] + f.additions, a[1] + f.deletions], [0, 0]) ?? [0, 0];
+  return (
+    <div className="sidepanel">
+      <div className="sp-h">
+        <b>改动</b>
+        {files && <span className="muted small">{files.length} 个文件 <span className="add">+{total[0]}</span> <span className="del">-{total[1]}</span></span>}
+        <div className="spacer" />
+        <button className="btn small" onClick={load}>刷新</button>
+        <button className="btn small" onClick={onClose}>✕</button>
+      </div>
+      {session.workspace_mode !== "in_place" && (
+        <div className="sp-actions">
+          <button className="btn small" disabled={!files?.length} onClick={commit}>提交改动</button>
+          {session.workspace_mode === "worktree" && <button className="btn small" onClick={merge}>合并到主检出…</button>}
+        </div>
+      )}
+      {error && <div className="muted pad">{error}</div>}
+      <div className="sp-files">
+        {files?.map((f) => (
+          <button key={f.path} className={"sp-file" + (sel === f.path ? " sel" : "")} onClick={() => setSel(f.path)}>
+            <span className={"st st-" + (f.status === "?" ? "A" : f.status)}>{f.status === "?" ? "A" : f.status}</span>
+            <span className="sp-path">{f.path}</span>
+            <span className="add">+{f.additions}</span>
+            <span className="del">-{f.deletions}</span>
+          </button>
+        ))}
+        {files && files.length === 0 && <div className="muted pad">暂无改动</div>}
+      </div>
+      {sel && (
+        <div className="sp-diff">
+          <div className="sp-diff-h"><code>{sel}</code></div>
+          <DiffView diff={diff} />
+        </div>
+      )}
+    </div>
+  );
+}
