@@ -5,8 +5,8 @@
 //! → `TurnItem`（步骤流条目：用户消息、回复、工具调用、Diff、审批请求……）。
 //!
 //! 同步约定（详见 `.agents/notes/implemented/architecture/2026-12-23-v2-rust-architecture.md`）：
-//! - 可变元数据行（space/project/task/session/turn）带 `rev`（每次修改 +1）与 `origin_device`，
-//!   合并时按 `(rev, origin_device)` 做行级 LWW。
+//! - 可变元数据行（space/project/task/session/turn）带 `rev`（每次修改 +1）与 `origin_device`（最后写入设备），
+//!   合并时按 `(是否删除, rev, origin_device)` 做行级 LWW，见 [`crate::sync`]。
 //! - `TurnItem` 只追加不修改，按 `(session_id, seq)` 唯一；流式 delta 不落库。
 //! - 每次写入在同一事务内追加本地 `change_log`，其自增 `seq` 即增量推送游标。
 //! - 临时会话（`scratch = true`）的一切写入不进入 `change_log`，永不离开本机。

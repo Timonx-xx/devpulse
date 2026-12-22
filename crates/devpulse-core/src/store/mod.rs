@@ -27,9 +27,9 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 pub struct Store {
-    conn: Connection,
-    device_id: String,
-    local_space_id: String,
+    pub(crate) conn: Connection,
+    pub(crate) device_id: String,
+    pub(crate) local_space_id: String,
 }
 
 /// 会话写入上下文（用于判断是否需要写 change_log）。
@@ -83,24 +83,7 @@ impl Store {
                 id
             }
         };
-        // 进程重启后，上次运行中的会话/回合不可能还活着：收敛为崩溃/中断，避免任务栏永远“运行中”。
-        let now = now_ms();
-        conn.execute(
-            "UPDATE turns SET status='interrupted', failure_kind='agent_crashed', failure_message='应用重启，回合已中止', ended_at=?1, updated_at=?1, rev=rev+1
-             WHERE status IN ('queued','running','waiting_input')",
-            params![now],
-        )?;
-        conn.execute(
-            "UPDATE sessions SET status='idle', updated_at=?1, rev=rev+1 WHERE status IN ('running','waiting_input')",
-            params![now],
-        )?;
-        conn.execute(
-            "UPDATE tasks SET status='attention', updated_at=?1, rev=rev+1
-             WHERE status='active' AND archived_at IS NULL AND id IN (
-               SELECT s.task_id FROM sessions s JOIN turns t ON t.session_id=s.id
-               WHERE t.failure_kind='agent_crashed' AND t.ended_at=?1)",
-            params![now],
-        )?;
+        converge_after_restart(&mut conn, &device_id)?;
         Ok(Self { conn, device_id, local_space_id })
     }
 
@@ -139,6 +122,26 @@ impl Store {
     pub fn add_project(&mut self, name: &str, local_path: &str, remote_url: Option<&str>) -> Result<ProjectView> {
         if let Some(existing) = self.list_projects()?.into_iter().find(|p| p.local_path.as_deref() == Some(local_path)) {
             return Ok(existing);
+        }
+        // 其他设备已登记同一仓库：复用其项目，只补本机检出路径
+        if let Some(key) = remote_url.and_then(crate::sync::repo_key) {
+            let synced: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM projects p WHERE repo_key=?1 AND deleted_at IS NULL AND NOT EXISTS (
+                       SELECT 1 FROM project_checkouts c WHERE c.project_id=p.id AND c.device_id=?2)
+                     ORDER BY created_at LIMIT 1",
+                    params![key, self.device_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = synced {
+                self.conn.execute(
+                    "INSERT INTO project_checkouts(project_id,device_id,path,updated_at) VALUES (?1,?2,?3,?4)",
+                    params![id, self.device_id, local_path, now_ms()],
+                )?;
+                return self.get_project(&id);
+            }
         }
         let tx = self.conn.transaction()?;
         let id = new_id();
@@ -240,6 +243,11 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("task {id}")))
     }
 
+    /// 含已删除（墓碑）任务，供同步导出。
+    pub(crate) fn task_any(&self, id: &str) -> Result<Option<Task>> {
+        Ok(self.conn.query_row(&format!("{TASK_SELECT} WHERE id=?1"), [id], task_from_row).optional()?)
+    }
+
     /// 列出任务（含已归档，由前端分桶）。
     pub fn list_tasks(&self) -> Result<Vec<Task>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -314,6 +322,7 @@ impl Store {
     /// 彻底删除任务（临时会话关闭即净场）；非临时任务写墓碑并同步删除。
     pub fn delete_task(&mut self, id: &str) -> Result<()> {
         let task = self.get_task(id)?;
+        self.ensure_local_exec(id)?;
         let tx = self.conn.transaction()?;
         if task.scratch {
             tx.execute(
@@ -329,6 +338,13 @@ impl Store {
             log_change(&tx, "task", id, "delete", task.rev + 1, &self.device_id)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn ensure_local_exec(&self, id: &str) -> Result<()> {
+        if self.foreign_exec_device(id)?.is_some() {
+            return Err(StoreError::Invalid("该任务在其他设备上执行，本机只同步状态；请到执行设备操作".into()));
+        }
         Ok(())
     }
 
@@ -639,6 +655,50 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// 进程重启后，本机上次运行中的会话/回合不可能还活着：收敛为崩溃/中断，避免任务栏永远“运行中”。
+/// 只处理本机执行的会话（同步来的可能仍在其他设备运行），并写入 change_log 让其他设备一起收敛。
+fn converge_after_restart(conn: &mut Connection, device_id: &str) -> Result<()> {
+    const STEPS: [(&str, &str, &str); 3] = [
+        (
+            "turn",
+            "UPDATE turns SET status='interrupted', failure_kind='agent_crashed', failure_message='应用重启，回合已中止', ended_at=?1, updated_at=?1, rev=rev+1
+             WHERE status IN ('queued','running','waiting_input')
+               AND session_id IN (SELECT id FROM sessions WHERE exec_device=?2) RETURNING id, rev",
+            "SELECT k.scratch FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id WHERE t.id=?1",
+        ),
+        (
+            "session",
+            "UPDATE sessions SET status='idle', updated_at=?1, rev=rev+1
+             WHERE status IN ('running','waiting_input') AND exec_device=?2 RETURNING id, rev",
+            "SELECT k.scratch FROM sessions s JOIN tasks k ON k.id=s.task_id WHERE s.id=?1",
+        ),
+        (
+            "task",
+            "UPDATE tasks SET status='attention', updated_at=?1, rev=rev+1
+             WHERE status='active' AND archived_at IS NULL AND id IN (
+               SELECT s.task_id FROM sessions s JOIN turns t ON t.session_id=s.id
+               WHERE t.failure_kind='agent_crashed' AND t.ended_at=?1 AND s.exec_device=?2) RETURNING id, rev",
+            "SELECT scratch FROM tasks WHERE id=?1",
+        ),
+    ];
+    let tx = conn.transaction()?;
+    let now = now_ms();
+    for (entity, update, is_scratch) in STEPS {
+        let rows: Vec<(String, i64)> = {
+            let mut st = tx.prepare(update)?;
+            st.query_map(params![now, device_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        for (id, rev) in rows {
+            if !tx.query_row(is_scratch, [&id], |r| r.get::<_, bool>(0))? {
+                log_change(&tx, entity, &id, "upsert", rev, device_id)?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn ensure_meta(conn: &Connection, key: &str, init: impl FnOnce() -> String) -> Result<String> {
     if let Some(v) = conn
         .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get::<_, String>(0))
@@ -656,6 +716,15 @@ fn log_change(tx: &Transaction, entity: &str, id: &str, op: &str, rev: i64, devi
         "INSERT INTO change_log(entity,entity_id,op,rev,device_id,changed_at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![entity, id, op, rev, device, now_ms()],
     )?;
+    // origin_device = 当前版本的写入设备，是 LWW 平局时的决胜键
+    let table = match entity {
+        "project" => "projects",
+        "task" => "tasks",
+        "session" => "sessions",
+        "turn" => "turns",
+        _ => return Ok(()),
+    };
+    tx.execute(&format!("UPDATE {table} SET origin_device=?1 WHERE id=?2"), params![device, id])?;
     Ok(())
 }
 

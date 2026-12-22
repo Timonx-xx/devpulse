@@ -136,4 +136,6 @@ CREATE TABLE sync_peers (
   updated_at  INTEGER NOT NULL
 );
 "#,
+    // 0002 —— 跨设备识别同一仓库的单向标识（由其他设备同步而来的项目没有 remote_url）
+    "ALTER TABLE projects ADD COLUMN repo_key TEXT;",
 ];
