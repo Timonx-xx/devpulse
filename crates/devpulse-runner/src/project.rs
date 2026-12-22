@@ -95,6 +95,19 @@ pub struct HookFinding {
     pub message: String,
 }
 
+/// 合并钩子输出：stderr 优先（失败原因通常在此），再附 stdout，截断到 600 字符。
+fn hook_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr).trim().to_string();
+    let out = String::from_utf8_lossy(stdout).trim().to_string();
+    let joined = match (err.is_empty(), out.is_empty()) {
+        (true, true) => "（无输出）".to_string(),
+        (false, true) => err,
+        (true, false) => out,
+        (false, false) => format!("{err}\n{out}"),
+    };
+    joined.chars().take(600).collect()
+}
+
 const SECRET_PATTERN: &str = r"(-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})";
 
 /// 合并 `branch` 到当前分支前的钩子检查：提交信息规范、疑似密钥、docs 同步、项目自定义钩子。
@@ -150,7 +163,7 @@ pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
                 Ok(o) => out.push(HookFinding {
                     level: "block".into(),
                     rule: "custom-hook".into(),
-                    message: format!("自定义钩子 {name} 未通过：{}", String::from_utf8_lossy(&o.stdout).trim().chars().take(400).collect::<String>()),
+                    message: format!("自定义钩子 {name} 未通过（退出码 {}）：{}", o.status.code().map_or("信号终止".into(), |c| c.to_string()), hook_output(&o.stdout, &o.stderr)),
                 }),
                 Err(e) => out.push(HookFinding { level: "warn".into(), rule: "custom-hook".into(), message: format!("无法执行 {name}：{e}") }),
             }
@@ -158,4 +171,33 @@ pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_output_prefers_stderr_and_keeps_stdout() {
+        assert_eq!(hook_output(b"", b"lint failed"), "lint failed");
+        assert_eq!(hook_output(b"3 errors", b""), "3 errors");
+        assert_eq!(hook_output(b"details", b"lint failed\n"), "lint failed\ndetails");
+        assert_eq!(hook_output(b"", b""), "（无输出）");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_custom_hook_reports_stderr() {
+        let dir = std::env::temp_dir().join(format!("dp-hook-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(dir.join(".devpulse/hooks")).unwrap();
+        git::run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        git::run(&dir, &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "feat: init"]).unwrap();
+        git::run(&dir, &["branch", "feat"]).unwrap();
+        std::fs::write(dir.join(".devpulse/hooks/pre-merge.sh"), "echo 'stdout line'\necho 'tests failed' >&2\nexit 3\n").unwrap();
+        let f = pre_merge_check(&dir, "feat");
+        let hook = f.iter().find(|x| x.rule == "custom-hook").expect("hook finding");
+        assert_eq!(hook.level, "block");
+        assert!(hook.message.contains("tests failed") && hook.message.contains("stdout line") && hook.message.contains("3"), "{}", hook.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

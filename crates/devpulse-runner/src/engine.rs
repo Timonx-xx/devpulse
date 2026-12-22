@@ -124,6 +124,8 @@ struct ThreadCtx {
 struct PendingApproval {
     rpc_id: Value,
     method: String,
+    /// 原始请求参数（权限审批需回传所请求的权限档）。
+    params: Value,
     task_id: String,
     turn_id: String,
 }
@@ -327,10 +329,9 @@ impl Engine {
         if let Some(m) = settings.model.filter(|m| !m.is_empty()) {
             params["model"] = json!(m);
         }
+        // 临时会话不落 codex 本地历史（关闭即净场）；正式任务持久化以便重启后 thread/resume 续接
         let task = lock(&self.store).get_task(&session.task_id)?;
-        if task.scratch {
-            params["ephemeral"] = json!(false);
-        }
+        params["ephemeral"] = json!(task.scratch);
         let resumed = if !fresh && let Some(tid) = &session.engine_thread_id {
             let mut p = params.clone();
             p["threadId"] = json!(tid);
@@ -471,7 +472,7 @@ impl Engine {
         let pending = lock(&self.rt).approvals.remove(approval_id).ok_or_else(|| EngineError::Invalid("审批请求已失效（可能 codex 已重启）".into()))?;
         let server = self.server().await?;
         let result = if pending.method == "item/permissions/requestApproval" {
-            json!({"permissions": {}, "scope": "turn"})
+            permissions_response(&pending.params, decision)
         } else {
             json!({"decision": decision})
         };
@@ -726,7 +727,7 @@ impl Engine {
             return;
         };
         let approval_id = ids::new_id();
-        lock(&self.rt).approvals.insert(approval_id.clone(), PendingApproval { rpc_id: id, method: method.into(), task_id: task_id.clone(), turn_id: turn_id.clone() });
+        lock(&self.rt).approvals.insert(approval_id.clone(), PendingApproval { rpc_id: id, method: method.into(), params: params.clone(), task_id: task_id.clone(), turn_id: turn_id.clone() });
         let payload = json!({"type": "approvalRequest", "approvalId": approval_id, "method": method, "params": params});
         if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
             self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
@@ -750,6 +751,26 @@ impl Engine {
     pub fn pending_approvals(&self) -> Vec<String> {
         lock(&self.rt).approvals.keys().cloned().collect()
     }
+}
+
+/// 权限审批回包：允许时授予所请求的权限档（去掉空项），`acceptForSession` 作用域为会话；拒绝/取消不授予任何权限。
+fn permissions_response(params: &Value, decision: &str) -> Value {
+    let granted = match decision {
+        "accept" | "acceptForSession" => {
+            let mut g = serde_json::Map::new();
+            if let Some(req) = params.get("permissions").and_then(Value::as_object) {
+                for (k, v) in req {
+                    if !v.is_null() {
+                        g.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(g)
+        }
+        _ => json!({}),
+    };
+    let scope = if decision == "acceptForSession" { "session" } else { "turn" };
+    json!({"permissions": granted, "scope": scope})
 }
 
 fn text_input(text: &str) -> Value {
@@ -795,6 +816,19 @@ mod tests {
         assert!(auto_title(&"长".repeat(50)).ends_with('…'));
         assert_eq!(slugify("My App!"), "my-app");
         assert_eq!(slugify("研发平台"), "project");
+    }
+
+    #[test]
+    fn permissions_response_grants_requested_profile_only_on_accept() {
+        let params = json!({"permissions": {"network": {"enabled": true}, "fileSystem": null}});
+        let a = permissions_response(&params, "accept");
+        assert_eq!(a, json!({"permissions": {"network": {"enabled": true}}, "scope": "turn"}));
+        let s = permissions_response(&params, "acceptForSession");
+        assert_eq!(s["scope"], "session");
+        assert_eq!(s["permissions"]["network"]["enabled"], true);
+        for d in ["decline", "cancel"] {
+            assert_eq!(permissions_response(&params, d), json!({"permissions": {}, "scope": "turn"}));
+        }
     }
 
     #[test]
