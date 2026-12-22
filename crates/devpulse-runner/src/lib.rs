@@ -6,5 +6,6 @@ pub mod engine;
 pub mod env;
 pub mod git;
 pub mod project;
+pub mod sync;
 
 pub use engine::{DispatchInput, Engine, EngineEvent, EngineSettings, EventSink, RuntimeMode};

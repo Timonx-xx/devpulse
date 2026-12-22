@@ -368,6 +368,7 @@ impl Engine {
         if text.is_empty() {
             return Err(EngineError::Invalid("消息不能为空".into()));
         }
+        lock(&self.store).ensure_local_exec(task_id)?;
         let session = lock(&self.store).current_session(task_id)?;
         let task = lock(&self.store).get_task(task_id)?;
         if task.archived_at.is_some() {
@@ -536,6 +537,7 @@ impl Engine {
     /// 关闭 / 删除任务：临时会话彻底净场（删目录），普通任务写墓碑；隔离 worktree 无未提交改动时释放。
     pub async fn delete_task(self: &Arc<Self>, task_id: &str) -> Result<Option<String>> {
         let _guard = self.workspace_gate.read().await;
+        lock(&self.store).ensure_local_exec(task_id)?;
         let _ = self.interrupt(task_id).await;
         let (task, sessions) = {
             let st = lock(&self.store);
