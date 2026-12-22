@@ -234,7 +234,10 @@ async fn git_overview(st: State<'_, AppState>, target: String, rev: Option<Strin
 #[tauri::command]
 async fn git_pre_merge_check(st: State<'_, AppState>, target: String, branch: String) -> CmdResult<Vec<project::HookFinding>> {
     let repo = repo_of(&st, &target)?;
-    tauri::async_runtime::spawn_blocking(move || project::pre_merge_check(&repo, &branch)).await.map_err(err)
+    tauri::async_runtime::spawn_blocking(move || {
+        git::ensure_source_clean(&repo, &branch).map_err(err)?;
+        Ok(project::pre_merge_check(&repo, &branch))
+    }).await.map_err(err)?
 }
 
 #[derive(Deserialize)]
@@ -249,7 +252,7 @@ enum GitOp {
     Undo { undo_ref: String },
     Commit { message: String },
     CreateBranch { name: String, from: Option<String> },
-    DeleteBranch { branch: String, force: bool },
+    DeleteBranch { branch: String, #[serde(default)] force: bool },
 }
 
 #[tauri::command]

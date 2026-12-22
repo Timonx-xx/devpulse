@@ -332,7 +332,7 @@ impl Engine {
         // 临时会话不落 codex 本地历史（关闭即净场）；正式任务持久化以便重启后 thread/resume 续接
         let task = lock(&self.store).get_task(&session.task_id)?;
         params["ephemeral"] = json!(task.scratch);
-        let resumed = if !fresh && let Some(tid) = &session.engine_thread_id {
+        let resumed = if !task.scratch && !fresh && let Some(tid) = &session.engine_thread_id {
             let mut p = params.clone();
             p["threadId"] = json!(tid);
             p["excludeTurns"] = json!(true);

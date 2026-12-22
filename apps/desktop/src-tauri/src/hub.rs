@@ -55,10 +55,23 @@ impl HubClient {
         let base = normalize(url)?;
         let m = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| "非法方法")?;
         let mut req = self.http.request(m, format!("{base}{path}")).bearer_auth(token);
-        if let Some(b) = body {
+        if let Some(mut b) = body {
+            sanitize_payload(&mut b);
             req = req.json(&b);
         }
         parse(req.send().await.map_err(net_err)?).await
+    }
+}
+
+fn sanitize_payload(body: &mut Value) {
+    fn clean(item: &mut Value) {
+        if let Some(Value::String(remote)) = item.get_mut("project_remote") {
+            *remote = devpulse_core::remote::sanitize_remote(remote);
+        }
+    }
+    clean(body);
+    if let Some(tasks) = body.get_mut("tasks").and_then(Value::as_array_mut) {
+        tasks.iter_mut().for_each(clean);
     }
 }
 
@@ -117,4 +130,16 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
             let _ = hub.request(&url, &token, "POST", "/api/tasks/sync", Some(body)).await;
         }
     });
+}
+
+#[test]
+fn strips_remote_credentials_from_capsule_and_sync() {
+    let raw = "https://changeme:changeme@example.org/project";
+    let mut capsule = json!({"project_remote":raw});
+    let mut sync = json!({"tasks":[capsule.clone(), {"project_remote":null}]});
+    sanitize_payload(&mut capsule);
+    sanitize_payload(&mut sync);
+    assert_eq!(capsule["project_remote"], "https://example.org/project");
+    assert_eq!(sync["tasks"][0], capsule);
+    assert!(sync["tasks"][1]["project_remote"].is_null());
 }

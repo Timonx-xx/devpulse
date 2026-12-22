@@ -74,7 +74,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [rev, setRev] = useState<string>("");
-  const [lastUndo, setLastUndo] = useState<{ ref: string; label: string } | null>(null);
+  const [lastUndo, setLastUndo] = useState<{ ref: string; label: string; target: string; restore: boolean } | null>(null);
   const [showCommit, setShowCommit] = useState<CommitInfo | null>(null);
   const [showRemote, setShowRemote] = useState(false);
 
@@ -100,8 +100,13 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const run = async (label: string, op: Record<string, unknown>) => {
     setBusy(true);
     try {
-      const r = await api.gitOp(target, op);
-      if (r.undo_ref) setLastUndo({ ref: r.undo_ref, label });
+      let r = await api.gitOp(target, op);
+      if (op.op === "delete_branch" && r.needs_force) {
+        if (!await confirmDialog(`强制删除分支 ${op.branch}？`, <p>{r.message}</p>, { danger: true, okText: "强制删除" })) return;
+        r = await api.gitOp(target, { ...op, force: true });
+      }
+      if (op.op === "undo" && r.ok) setLastUndo(null);
+      if (r.undo_ref) setLastUndo({ ref: r.undo_ref, label, target, restore: op.op === "delete_branch" });
       if (r.ok) toast(label, r.message, "success");
       else toast(`${label}：需要处理`, `${r.message}${r.conflicts.length ? "：" + r.conflicts.join(", ") : ""}`, "warn");
     } catch (e) {
@@ -119,6 +124,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       findings = await api.gitPreMergeCheck(target, b.name);
     } catch (e) {
       toastError(e, "合并前检查失败");
+      return;
     }
     const blocked = findings.some((f) => f.level === "block");
     const ok = await confirmDialog(
@@ -203,15 +209,17 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
                 <button className="btn small primary" onClick={async () => { const m = await promptDialog("完成合并提交", "Merge"); if (m) run("完成合并", { op: "commit", message: m }); }}>完成合并提交</button>
               )}
             </div>
-            {lastUndo && (
+            {lastUndo?.target === target && (
               <div className="banner info small">
                 {lastUndo.label} 可撤销
                 <button
                   className="btn small"
                   onClick={async () => {
-                    if (await confirmDialog("撤销操作", <p>将执行 <code>git reset --hard</code> 回到“{lastUndo.label}”之前的状态，期间的工作区改动会丢失。</p>, { danger: true, okText: "撤销" })) {
+                    const confirmed = lastUndo.restore
+                      ? await confirmDialog("恢复分支", <p>将按删除时的提交重建分支，当前分支与工作区保持不变。</p>, { okText: "恢复" })
+                      : await confirmDialog("撤销操作", <p>将执行 <code>git reset --hard</code> 回到“{lastUndo.label}”之前的状态，期间的工作区改动会丢失。</p>, { danger: true, okText: "撤销" });
+                    if (confirmed) {
                       await run("撤销", { op: "undo", undo_ref: lastUndo.ref });
-                      setLastUndo(null);
                     }
                   }}
                 >
@@ -234,7 +242,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
               </button>
             </div>
             {local.map((b) => <BranchRow key={b.name} b={b} busy={busy} onView={() => setRev(b.name)} onCheckout={() => run(`切换到 ${b.name}`, { op: "checkout", branch: b.name })} onMerge={() => merge(b)} onDelete={async () => {
-              if (await confirmDialog(`删除分支 ${b.name}`, <p>删除前会记录撤销点，可恢复。未合并的分支需强制删除。</p>, { danger: true, okText: "删除" })) run(`删除 ${b.name}`, { op: "delete_branch", branch: b.name, force: true });
+              if (await confirmDialog(`删除分支 ${b.name}`, <p>删除前会记录撤销点，可恢复。未合并的分支需强制删除。</p>, { danger: true, okText: "删除" })) run(`删除 ${b.name}`, { op: "delete_branch", branch: b.name, force: false });
             }} />)}
             <div className="sec-h clickable" onClick={() => setShowRemote(!showRemote)}>
               远程分支 <span className="sec-n">{remote.length}</span> <span className="chev">{showRemote ? "▾" : "▸"}</span>

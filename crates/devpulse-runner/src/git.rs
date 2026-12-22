@@ -4,8 +4,8 @@
 //! - Diff 审阅：相对基线的文件统计 + 按需单文件 unified diff（含未跟踪文件）。
 //! - Git 面板：分支（本地/远程、领先落后）、提交列表（含父提交，前端画图）、状态、
 //!   fetch / checkout / merge / 中止合并 / 撤销 / 提交 / 删除分支 / 推送。
-//! - 危险操作（merge / 撤销 / 删除分支）执行前写入“撤销点”引用 `refs/devpulse/undo/<毫秒>`，
-//!   可通过 [`undo_to`] 回到操作前状态。
+//! - 合并和拉取执行前写入“撤销点”引用 `refs/devpulse/undo/<毫秒>`，
+//!   删除分支单独使用 restore 引用，由 [`undo_to`] 重建分支。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -72,7 +72,7 @@ pub fn current_branch(path: &Path) -> Option<String> {
 }
 
 pub fn remote_url(path: &Path) -> Option<String> {
-    run(path, &["remote", "get-url", "origin"]).ok().filter(|s| !s.is_empty())
+    run(path, &["remote", "get-url", "origin"]).ok().map(|url| devpulse_core::remote::sanitize_remote(&url)).filter(|s| !s.is_empty())
 }
 
 /// 新建隔离 worktree：`git worktree add -b <branch> <dir> HEAD`。返回基线提交。
@@ -106,7 +106,7 @@ pub fn remove_worktree(repo: &Path, dir: &Path, force: bool) -> Result<bool> {
 }
 
 fn status_porcelain(dir: &Path) -> Result<String> {
-    run(dir, &["status", "--porcelain"])
+    run(dir, &["status", "--porcelain", "--untracked-files=normal"])
 }
 
 // ------------------------------------------------------------------ diff 审阅
@@ -413,12 +413,7 @@ pub fn merge(repo: &Path, branch: &str, message: Option<&str>) -> Result<OpResul
     if st.staged + st.unstaged > 0 {
         return Err(GitError::Invalid("工作区有未提交改动，请先提交后再合并".into()));
     }
-    if let Some((dir, n)) = dirty_worktree_of(repo, branch)? {
-        return Err(GitError::Invalid(format!(
-            "分支 {branch} 所在工作区（{}）还有 {n} 处未提交改动，合并只会带入已提交的内容。请先提交这些改动再合并",
-            dir.display()
-        )));
-    }
+    ensure_source_clean(repo, branch)?;
     let undo = create_undo_point(repo, &format!("before merge {branch}"))?;
     let msg = message.map(str::to_string).unwrap_or_else(|| format!("Merge branch '{branch}'"));
     let out = run_raw(repo, &["merge", "--no-ff", "-m", &msg, branch])?;
@@ -438,17 +433,26 @@ pub fn merge(repo: &Path, branch: &str, message: Option<&str>) -> Result<OpResul
     Err(GitError::Failed { args: format!("merge {branch}"), stderr: String::from_utf8_lossy(&out.stderr).trim().to_string() })
 }
 
+pub fn ensure_source_clean(repo: &Path, branch: &str) -> Result<()> {
+    if let Some((dir, n)) = dirty_worktree_of(repo, branch)? {
+        return Err(GitError::Invalid(format!(
+            "分支 {branch} 所在工作区（{}）还有 {n} 处未提交改动，合并只会带入已提交的内容。请先提交这些改动再合并",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// 若 `branch` 正被某个 worktree 检出且该工作区有未提交改动，返回（工作区路径, 改动条目数）。
 pub fn dirty_worktree_of(repo: &Path, branch: &str) -> Result<Option<(PathBuf, usize)>> {
-    let list = run(repo, &["worktree", "list", "--porcelain"])?;
+    let list = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
     let want = format!("branch refs/heads/{branch}");
     let mut cur: Option<PathBuf> = None;
-    for line in list.lines() {
+    for line in list.split('\0') {
         if let Some(p) = line.strip_prefix("worktree ") {
             cur = Some(PathBuf::from(p));
         } else if line == want
             && let Some(dir) = cur.take()
-            && dir.exists()
         {
             let n = status_porcelain(&dir)?.lines().filter(|l| !l.is_empty()).count();
             return Ok((n > 0).then_some((dir, n)));
@@ -462,7 +466,7 @@ pub fn merge_abort(repo: &Path) -> Result<OpResult> {
     Ok(OpResult::done("已中止合并"))
 }
 
-/// 回到撤销点（`reset --hard`；调用方需二次确认）。
+/// 删除仅重建分支，合并和拉取的撤销会 reset，调用方需二次确认。
 pub fn undo_to(repo: &Path, undo_ref: &str) -> Result<OpResult> {
     if let Some(rest) = undo_ref.strip_prefix(RESTORE_PREFIX) {
         // 删除分支的撤销：只重建分支，绝不触碰当前分支与工作区
@@ -472,7 +476,7 @@ pub fn undo_to(repo: &Path, undo_ref: &str) -> Result<OpResult> {
             return Err(GitError::Invalid(format!("分支 {name} 已存在，无需恢复")));
         }
         let target = run(repo, &["rev-parse", "--verify", undo_ref])?;
-        run(repo, &["branch", name, &target])?;
+        run(repo, &["branch", name, undo_ref])?;
         let _ = run(repo, &["update-ref", "-d", undo_ref]);
         return Ok(OpResult::done(format!("已恢复分支 {name}（{}）", &target[..8.min(target.len())])));
     }
@@ -505,26 +509,23 @@ pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<OpResult>
         return Err(GitError::Invalid("不能删除当前所在分支".into()));
     }
     let tip = run(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
-    if !force {
-        let out = run_raw(repo, &["branch", "-d", branch])?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            if err.contains("not fully merged") {
-                return Ok(OpResult {
-                    ok: false,
-                    message: format!("分支 {branch} 尚未合并，删除会丢失其独有提交，需确认后强制删除"),
-                    undo_ref: None,
-                    conflicts: vec![],
-                    needs_force: true,
-                });
-            }
-            return Err(GitError::Failed { args: format!("branch -d {branch}"), stderr: err.trim().to_string() });
-        }
-    }
     let name = format!("{RESTORE_PREFIX}{}/{branch}", devpulse_core::ids::now_ms());
-    run(repo, &["update-ref", "-m", &format!("before delete {branch}"), &name, &tip])?;
-    if force {
-        run(repo, &["branch", "-D", branch])?;
+    run(repo, &["update-ref", "-m", &format!("before delete {branch}"), &name, &tip, ""])?;
+    let flag = if force { "-D" } else { "-d" };
+    let out = run_raw(repo, &["branch", flag, "--", branch])?;
+    if !out.status.success() {
+        let _ = run(repo, &["update-ref", "-d", &name, &tip]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !force && err.contains("not fully merged") {
+            return Ok(OpResult {
+                ok: false,
+                message: format!("分支 {branch} 尚未合并，强制删除后其独有提交将失去该分支引用。"),
+                undo_ref: None,
+                conflicts: vec![],
+                needs_force: true,
+            });
+        }
+        return Err(GitError::Failed { args: format!("branch {flag} {branch}"), stderr: err.trim().to_string() });
     }
     Ok(OpResult {
         ok: true,
@@ -649,7 +650,7 @@ mod tests {
         std::fs::write(p.join("a.txt"), "main2\n").unwrap();
         commit_all(p, "feat: main2").unwrap();
         let main_head = head_commit(p).unwrap();
-        std::fs::write(p.join("dirty.txt"), "keep me\n").unwrap();
+        std::fs::write(p.join("a.txt"), "keep me\n").unwrap();
         let r = delete_branch(p, "wip", true).unwrap();
         assert!(r.ok);
         assert!(run(p, &["rev-parse", "--verify", "refs/heads/wip"]).is_err());
@@ -658,7 +659,7 @@ mod tests {
         assert_eq!(run(p, &["rev-parse", "refs/heads/wip"]).unwrap(), wip_tip);
         assert_eq!(head_commit(p).unwrap(), main_head, "当前分支 HEAD 不变");
         assert_eq!(current_branch(p).as_deref(), Some("main"));
-        assert!(p.join("dirty.txt").exists(), "工作区改动保留");
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "keep me\n");
         assert!(delete_branch(p, "main", true).is_err(), "不能删当前分支");
     }
 
@@ -666,7 +667,7 @@ mod tests {
     fn merge_refuses_branch_whose_worktree_is_dirty() {
         let repo = init_repo();
         let p = repo.path();
-        let wt = p.join(".wt").join("s2");
+        let wt = p.join(".wt").join("中文 s2");
         add_worktree(p, &wt, "devpulse/s2").unwrap();
         std::fs::write(wt.join("a.txt"), "one\nuncommitted\n").unwrap();
         let e = merge(p, "devpulse/s2", None).unwrap_err().to_string();

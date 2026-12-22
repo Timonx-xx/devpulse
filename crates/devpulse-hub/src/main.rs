@@ -114,6 +114,7 @@ impl Hub {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        devpulse_core::remote::scrub_stored_remotes(&conn, true)?;
         Ok(Self { db: Arc::new(Mutex::new(conn)) })
     }
 
@@ -343,7 +344,7 @@ fn capsule_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, String>(0)?, "no": r.get::<_, i64>(1)?, "from_user": r.get::<_, String>(2)?, "from_name": r.get::<_, String>(3)?,
         "to_user": r.get::<_, String>(4)?, "to_name": r.get::<_, String>(5)?, "title": r.get::<_, String>(6)?, "body": r.get::<_, String>(7)?,
-        "project_remote": r.get::<_, Option<String>>(8)?, "task_title": r.get::<_, Option<String>>(9)?, "status": r.get::<_, String>(10)?,
+        "project_remote": r.get::<_, Option<String>>(8)?.as_deref().map(devpulse_core::remote::sanitize_remote), "task_title": r.get::<_, Option<String>>(9)?, "status": r.get::<_, String>(10)?,
         "created_at": r.get::<_, i64>(11)?, "updated_at": r.get::<_, i64>(12)?, "comments": r.get::<_, i64>(13)?,
     }))
 }
@@ -404,7 +405,7 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     let now = now_ms();
     db.execute(
         "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_remote,task_title,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'open',?9,?9)",
-        params![id, no, u.id, req.to_user, title, req.body, req.project_remote, req.task_title, now],
+        params![id, no, u.id, req.to_user, title, req.body, req.project_remote.as_deref().map(devpulse_core::remote::sanitize_remote), req.task_title, now],
     )?;
     push_event(&db, &req.to_user, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?;
     let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
@@ -528,7 +529,7 @@ async fn sync_tasks(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(user_id,id) DO UPDATE SET device=excluded.device,title=excluded.title,status=excluded.status,archived=excluded.archived,
                project_name=excluded.project_name,project_remote=excluded.project_remote,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at",
-            params![u.id, t.id, req.device, t.title, t.status, t.archived, t.project_name, t.project_remote, t.last_activity_at, now],
+            params![u.id, t.id, req.device, t.title, t.status, t.archived, t.project_name, t.project_remote.as_deref().map(devpulse_core::remote::sanitize_remote), t.last_activity_at, now],
         )?;
     }
     tx.commit()?;
@@ -547,7 +548,7 @@ async fn team_tasks(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
             Ok(json!({
                 "user_id": r.get::<_, String>(0)?, "display_name": r.get::<_, String>(1)?, "id": r.get::<_, String>(2)?,
                 "title": r.get::<_, String>(3)?, "status": r.get::<_, String>(4)?, "project_name": r.get::<_, Option<String>>(5)?,
-                "project_remote": r.get::<_, Option<String>>(6)?, "last_activity_at": r.get::<_, i64>(7)?, "device": r.get::<_, Option<String>>(8)?,
+                "project_remote": r.get::<_, Option<String>>(6)?.as_deref().map(devpulse_core::remote::sanitize_remote), "last_activity_at": r.get::<_, i64>(7)?, "device": r.get::<_, Option<String>>(8)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -627,4 +628,18 @@ async fn main() {
         })
         .await
         .expect("服务异常退出");
+}
+
+#[test]
+fn cleans_legacy_task_and_capsule_remotes() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    let raw = "https://changeme:changeme@example.org/demo";
+    db.execute("INSERT INTO team_tasks(user_id,id,title,status,project_remote,last_activity_at,updated_at) VALUES ('u','t','demo','done',?1,0,0)", [raw]).unwrap();
+    db.execute("INSERT INTO capsules(id,no,from_user,to_user,title,body,project_remote,status,created_at,updated_at) VALUES ('c',1,'u','v','demo','',?1,'open',0,0)", [raw]).unwrap();
+    devpulse_core::remote::scrub_stored_remotes(&db, true).unwrap();
+    for table in ["team_tasks", "capsules"] {
+        let value: String = db.query_row(&format!("SELECT project_remote FROM {table}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(value, "https://example.org/demo");
+    }
 }

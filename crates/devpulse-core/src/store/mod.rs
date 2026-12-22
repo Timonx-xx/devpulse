@@ -58,6 +58,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         migrate(&mut conn)?;
+        crate::remote::scrub_stored_remotes(&conn, false)?;
         let device_id = ensure_meta(&conn, "device_id", new_id)?;
         let local_space_id = match conn
             .query_row(
@@ -144,7 +145,7 @@ impl Store {
         let now = now_ms();
         tx.execute(
             "INSERT INTO projects(id,space_id,name,remote_url,created_at,updated_at,origin_device) VALUES (?1,?2,?3,?4,?5,?5,?6)",
-            params![id, self.local_space_id, name, remote_url, now, self.device_id],
+            params![id, self.local_space_id, name, remote_url.map(crate::remote::sanitize_remote), now, self.device_id],
         )?;
         tx.execute(
             "INSERT INTO project_checkouts(project_id,device_id,path,updated_at) VALUES (?1,?2,?3,?4)",

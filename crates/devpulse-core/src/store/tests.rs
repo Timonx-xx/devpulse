@@ -151,3 +151,15 @@ fn restart_recovers_running_turns() {
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn project_remote_clean_on_insert_and_reopen() {
+    let mut s = Store::open_in_memory().unwrap();
+    let raw = "https://changeme:changeme@example.org/demo.git";
+    let expected = "https://example.org/demo.git";
+    let p = s.add_project("demo", "/tmp/demo", Some(raw)).unwrap();
+    assert_eq!(p.project.remote_url.as_deref(), Some(expected));
+    s.conn.execute("UPDATE projects SET remote_url=?1", [raw]).unwrap();
+    let reopened = Store::init(s.conn).unwrap();
+    assert_eq!(reopened.get_project(&p.project.id).unwrap().project.remote_url.as_deref(), Some(expected));
+}

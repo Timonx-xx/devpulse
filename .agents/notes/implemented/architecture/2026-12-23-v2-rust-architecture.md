@@ -1,7 +1,7 @@
 ---
 title: DevPulse v2 全 Rust 架构与派活/同步契约
 status: implemented
-related_tickets: [v2-rust]
+related_tickets: [v2-rust, B1, B2, B3, B4]
 date: 2026-12-23
 ---
 
@@ -28,16 +28,17 @@ date: 2026-12-23
     - 引擎 turn id 通过 turn/start 响应或首个带 turnId 的通知绑定到等待中的本地回合（容忍乱序）。
     - `item/completed` 落库；delta / item/started / turn/plan/updated / turn/diff/updated 只推实时事件；回合结束时计划快照落为 todo 条目。
     - 审批：`item/commandExecution|fileChange|permissions/requestApproval` → approval_request 条目 + 任务 attention；
-      决定后回包并追加 `approvalResolved` notice 条目。其他反向请求回 -32601。
+      权限允许时仅回传所请求的非空权限（turn / session），拒绝不授权。决定后回包并追加 `approvalResolved` notice 条目。其他反向请求回 -32601。
     - 权限档位：supervised=untrusted / auto=on-request+workspace-write（默认）/ full_access=never+danger-full-access。
     - 工作区：worktree 放在数据目录 `worktrees/<slug>-<短ID>`，分支 `devpulse/<短ID>`，基线 = 创建时 HEAD；
-      in_place 基线 = 当前 HEAD；scratch 在 `scratch/<task>` 并 git init 以支持 Diff。删除任务时 worktree 无未提交改动才释放。
-  - `git`：调用本机 git CLI（GIT_TERMINAL_PROMPT=0）。危险操作前写撤销点 `refs/devpulse/undo/<ms>`，`undo_to` 仅接受该前缀。
+      in_place 基线 = 当前 HEAD；scratch 在 `scratch/<task>` 并 git init 以支持 Diff，临时线程 ephemeral=true 且重启不 resume。删除任务时 worktree 无未提交改动才释放。
+  - `git`：调用本机 git CLI（GIT_TERMINAL_PROMPT=0）。合并预检和执行前检查源 worktree，未提交时阻断。合并和拉取使用 `refs/devpulse/undo/<ms>`。
+    删除分支默认 -d，未合并返回 needs_force，二次确认后才用 -D。撤销删除按 `refs/devpulse/restore/<ms>/<branch>` 重建分支，保留当前工作区。
   - `project`：内置提示词 `prompts/base.md`（git/文档规范）作为 developerInstructions 注入；docs 骨架；合并前钩子
     （Conventional Commits、疑似密钥=block、docs 未同步、`.devpulse/hooks/pre-merge*` 自定义钩子非零=block）。
 - `devpulse-hub`：axum + SQLite 单二进制。argon2 密码，令牌 `dph_…` 以 sha256 存储；首个管理员 `/api/setup`，其余邀请码注册。
   胶囊编号 `#H-<no>` 全局递增；事件表按收件人投递，`/api/events?after=` 游标轮询（after<0 只取游标）。
-  `/api/tasks/sync` 按 (user, device) 全量快照，仅元数据。
+  `/api/tasks/sync` 按 (user, device) 全量快照，仅元数据。项目远端在本机入库、任务和胶囊发送、Hub 写入及返回时统一清除 userinfo，启动时清理旧记录。
 - 桌面壳：Tauri 2，命令层见 `apps/desktop/src-tauri/src/lib.rs`；引擎事件经 `dp-event` 推给 UI；窗口失焦时发系统通知。
   hub 访问经 Rust 侧 reqwest(rustls) 代理（避免 webview 混合内容/CORS），路径限制 `/api/` 前缀。
 

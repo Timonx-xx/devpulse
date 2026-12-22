@@ -339,6 +339,7 @@ const DECISION_LABEL: Record<string, string> = { accept: "已允许一次", acce
 function ApprovalCard({ payload, active, decision }: { payload: any; active: boolean; decision?: string }) {
   const [busy, setBusy] = useState(false);
   const params = payload.params ?? {};
+  const isPermissions = payload.method === "item/permissions/requestApproval";
   const isCmd = payload.method?.includes("commandExecution");
   const respond = async (d: string) => {
     setBusy(true);
@@ -354,18 +355,17 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
     <div className={"approval" + (active ? " active" : "")}>
       <div className="approval-h">{isCmd ? "请求执行命令" : payload.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限"}</div>
       {isCmd && <pre className="out">{params.command}</pre>}
+      {isPermissions && <pre className="out">{JSON.stringify(params.permissions ?? {}, null, 2)}</pre>}
       {params.reason && <div className="muted small">原因：{params.reason}</div>}
       {params.grantRoot && <div className="muted small">申请写入目录：{params.grantRoot}</div>}
       {active ? (
         <div className="approval-a">
-          <button className="btn primary small" disabled={busy} onClick={() => respond("accept")}>允许一次</button>
-          {payload.method !== "item/permissions/requestApproval" && (
-            <button className="btn small" disabled={busy} onClick={() => respond("acceptForSession")}>本会话都允许</button>
-          )}
+          <button className="btn primary small" disabled={busy} onClick={() => respond("accept")}>{isPermissions ? "本回合允许" : "允许一次"}</button>
+          <button className="btn small" disabled={busy} onClick={() => respond("acceptForSession")}>本会话都允许</button>
           <button className="btn small danger" disabled={busy} onClick={() => respond("decline")}>拒绝</button>
         </div>
       ) : (
-        <div className="muted small">{decision ? DECISION_LABEL[decision] ?? decision : "已失效"}</div>
+        <div className="muted small">{isPermissions && decision === "accept" ? "本回合已允许" : decision ? DECISION_LABEL[decision] ?? decision : "已失效"}</div>
       )}
     </div>
   );
