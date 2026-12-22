@@ -1,0 +1,806 @@
+//! 派活引擎：把任务 / 会话 / 回合映射到本机 `codex app-server`。
+//!
+//! - 单个共享 app-server 进程承载所有会话线程，按 `threadId` 路由通知；进程退出后下次派活自动重启并
+//!   `thread/resume` 续接。
+//! - 派发意图：首轮 `turn/start`；运行中追加输入走 `turn/steer`（纠偏）；空闲时追加走新回合（追问）；
+//!   `fresh_context` 保留工作区开新线程。
+//! - 步骤流：`item/completed` 落库（只追加），delta / 进行中条目 / 计划 / 聚合 diff 只推实时事件。
+//! - 审批：命令执行 / 文件修改审批请求落成 `approval_request` 条目并置任务“待处理”，用户决定后回包。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use devpulse_core::model::*;
+use devpulse_core::{Store, StoreError, ids};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::appserver::{AppServer, Inbound, RpcError};
+use crate::codex::{self, CodexBinary};
+use crate::{git, project};
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    #[error(transparent)]
+    Git(#[from] git::GitError),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// 推给 UI 的实时事件。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineEvent {
+    TaskUpdated { task: Task },
+    TaskRemoved { task_id: String },
+    SessionUpdated { task_id: String, session: Session },
+    TurnUpdated { task_id: String, turn: Turn },
+    ItemAppended { task_id: String, item: TurnItem },
+    /// 进行中条目（如正在执行的命令），完成后由 `ItemAppended` 取代。
+    ItemLive { task_id: String, turn_id: String, item: Value },
+    Delta { task_id: String, turn_id: String, item_id: String, kind: String, delta: String },
+    PlanUpdated { task_id: String, turn_id: String, plan: Value },
+    DiffUpdated { task_id: String, turn_id: String },
+    Notify { task_id: String, title: String, body: String, level: String },
+    EngineStatus { running: bool, message: Option<String> },
+}
+
+pub trait EventSink: Send + Sync + 'static {
+    fn emit(&self, event: EngineEvent);
+}
+
+impl<F: Fn(EngineEvent) + Send + Sync + 'static> EventSink for F {
+    fn emit(&self, event: EngineEvent) {
+        self(event)
+    }
+}
+
+/// 权限档位（由窄到宽）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    /// 命令与改动都需审批
+    Supervised,
+    /// 工作区内自动，越界时审批（默认）
+    #[default]
+    Auto,
+    /// 完全放开（不审批、无沙箱）
+    FullAccess,
+}
+
+impl RuntimeMode {
+    fn approval(&self) -> &'static str {
+        match self {
+            Self::Supervised => "untrusted",
+            Self::Auto => "on-request",
+            Self::FullAccess => "never",
+        }
+    }
+    fn sandbox(&self) -> &'static str {
+        match self {
+            Self::FullAccess => "danger-full-access",
+            _ => "workspace-write",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EngineSettings {
+    #[serde(default)]
+    pub mode: RuntimeMode,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 追加到内置提示词后的个人/团队规范。
+    #[serde(default)]
+    pub extra_instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DispatchInput {
+    pub text: String,
+    /// `auto`（默认：运行中纠偏、空闲追问）/ `follow_up` / `steer` / `fresh_context`
+    #[serde(default)]
+    pub intent: Option<String>,
+}
+
+struct ThreadCtx {
+    session_id: String,
+    task_id: String,
+    /// 已创建、等待引擎 turn id 绑定的本地回合。
+    pending_turn: Option<String>,
+    /// (引擎 turn id, 本地 turn id)
+    active: Option<(String, String)>,
+    plan: Option<Value>,
+}
+
+struct PendingApproval {
+    rpc_id: Value,
+    method: String,
+    task_id: String,
+    turn_id: String,
+}
+
+#[derive(Default)]
+struct Runtime {
+    threads: HashMap<String, ThreadCtx>,
+    approvals: HashMap<String, PendingApproval>,
+    /// 引擎 turn id → 本地 turn id（历史回合晚到的通知也能落到正确回合）。
+    turn_map: HashMap<String, String>,
+}
+
+pub struct Engine {
+    store: Arc<Mutex<Store>>,
+    data_dir: PathBuf,
+    sink: Arc<dyn EventSink>,
+    server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
+    rt: Arc<Mutex<Runtime>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Engine {
+    pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
+        Arc::new(Self { store, data_dir, sink, server: tokio::sync::Mutex::new(None), rt: Arc::new(Mutex::new(Runtime::default())) })
+    }
+
+    pub fn store(&self) -> &Arc<Mutex<Store>> {
+        &self.store
+    }
+
+    pub fn settings(&self) -> EngineSettings {
+        lock(&self.store)
+            .meta_get("engine_settings")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, s: &EngineSettings) -> Result<()> {
+        let v = serde_json::to_string(s).map_err(StoreError::from)?;
+        lock(&self.store).meta_set("engine_settings", Some(&v))?;
+        Ok(())
+    }
+
+    fn emit(&self, e: EngineEvent) {
+        self.sink.emit(e);
+    }
+
+    // ------------------------------------------------------------ app-server 生命周期
+
+    async fn server(self: &Arc<Self>) -> Result<Arc<AppServer>> {
+        let mut guard = self.server.lock().await;
+        if let Some(s) = guard.as_ref() {
+            return Ok(s.clone());
+        }
+        let bin: CodexBinary = tokio::task::spawn_blocking(codex::locate)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| EngineError::Invalid("未找到 codex：请先安装（npm i -g @openai/codex）并在终端执行 codex login".into()))?;
+        let (server, _init, rx) = AppServer::spawn(&bin, None).await?;
+        *guard = Some(server.clone());
+        drop(guard);
+        let me = self.clone();
+        tokio::spawn(async move { me.inbound_loop(rx).await });
+        self.emit(EngineEvent::EngineStatus { running: true, message: None });
+        Ok(server)
+    }
+
+    async fn inbound_loop(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Inbound>) {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                Inbound::Notification { method, params } => {
+                    if let Err(e) = self.on_notification(&method, &params) {
+                        eprintln!("[engine] notification {method} failed: {e}");
+                    }
+                }
+                Inbound::Request { id, method, params } => self.on_server_request(id, &method, params).await,
+                Inbound::Exited => {
+                    self.on_exited().await;
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn on_exited(&self) {
+        *self.server.lock().await = None;
+        let threads: Vec<ThreadCtx> = {
+            let mut rt = lock(&self.rt);
+            rt.approvals.clear();
+            rt.threads.drain().map(|(_, v)| v).collect()
+        };
+        for t in threads {
+            if let Some((_, turn_id)) = t.active.or(t.pending_turn.map(|p| (String::new(), p))) {
+                let _ = self.finish_turn(&t.task_id, &t.session_id, &turn_id, TurnStatus::Failed, Some(("agent_crashed", "codex 进程意外退出")));
+            }
+        }
+        self.emit(EngineEvent::EngineStatus { running: false, message: Some("codex app-server 已退出，下次派活将自动重启".into()) });
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(s) = self.server.lock().await.take() {
+            s.shutdown().await;
+        }
+    }
+
+    // ------------------------------------------------------------ 任务入口
+
+    /// 新建任务并派发首轮。
+    pub async fn create_task(self: &Arc<Self>, input: NewTask, prompt: String) -> Result<TaskDetail> {
+        if prompt.trim().is_empty() {
+            return Err(EngineError::Invalid("请输入任务内容".into()));
+        }
+        let mut input = input;
+        if input.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            input.title = None;
+        }
+        let detail = lock(&self.store).create_task(&input)?;
+        let task_id = detail.task.id.clone();
+        if input.title.is_none() {
+            let _ = lock(&self.store).rename_task(&task_id, &auto_title(&prompt), TitleSource::Auto);
+        }
+        let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
+        if let Err(e) = self.prepare_workspace(&detail.task, &session) {
+            let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
+            self.emit_task(&task_id);
+            return Err(e);
+        }
+        self.emit_task(&task_id);
+        self.dispatch(&task_id, DispatchInput { text: prompt, intent: Some("start".into()) }).await?;
+        Ok(lock(&self.store).task_detail(&task_id)?)
+    }
+
+    fn prepare_workspace(&self, task: &Task, session: &Session) -> Result<()> {
+        let short: String = task.id.chars().rev().take(8).collect::<String>().chars().rev().collect();
+        let (cwd, branch, base) = match session.workspace_mode {
+            WorkspaceMode::ScratchDir => {
+                let dir = self.data_dir.join("scratch").join(&task.id);
+                std::fs::create_dir_all(&dir).map_err(|e| EngineError::Invalid(format!("创建临时目录失败：{e}")))?;
+                // 初始化为 git 仓库，便于 Diff 审阅
+                let _ = git::run(&dir, &["init", "-q"]);
+                let _ = git::run(&dir, &["-c", "user.name=DevPulse", "-c", "user.email=devpulse@localhost", "commit", "-q", "--allow-empty", "-m", "scratch"]);
+                let base = git::head_commit(&dir);
+                (dir, None, base)
+            }
+            mode => {
+                let pid = task.project_id.as_deref().ok_or_else(|| EngineError::Invalid("任务未关联项目".into()))?;
+                let proj = lock(&self.store).get_project(pid)?;
+                let root = PathBuf::from(proj.local_path.ok_or_else(|| EngineError::Invalid("该项目在本机没有检出路径".into()))?);
+                if !root.is_dir() {
+                    return Err(EngineError::Invalid(format!("项目目录不存在：{}", root.display())));
+                }
+                if mode == WorkspaceMode::InPlace || !git::is_repo(&root) {
+                    let base = git::head_commit(&root);
+                    (root.clone(), git::current_branch(&root), base)
+                } else {
+                    let slug = slugify(&proj.project.name);
+                    let dir = self.data_dir.join("worktrees").join(format!("{slug}-{short}"));
+                    let branch = format!("devpulse/{short}");
+                    let base = git::add_worktree(&root, &dir, &branch)?;
+                    (dir, Some(branch), Some(base))
+                }
+            }
+        };
+        let s = lock(&self.store).set_session_workspace(&session.id, &cwd.to_string_lossy(), branch.as_deref(), base.as_deref())?;
+        self.emit(EngineEvent::SessionUpdated { task_id: task.id.clone(), session: s });
+        Ok(())
+    }
+
+    fn instructions(&self) -> String {
+        let s = self.settings();
+        match s.extra_instructions.filter(|x| !x.trim().is_empty()) {
+            Some(extra) => format!("{}\n\n## 个人/团队补充规范\n{}", project::BASE_PROMPT, extra),
+            None => project::BASE_PROMPT.to_string(),
+        }
+    }
+
+    /// 确保会话已绑定到一个已加载的引擎线程，返回 thread id。
+    async fn ensure_thread(self: &Arc<Self>, session: &Session, fresh: bool) -> Result<String> {
+        let server = self.server().await?;
+        if !fresh
+            && let Some(tid) = &session.engine_thread_id
+            && lock(&self.rt).threads.contains_key(tid)
+        {
+            return Ok(tid.clone());
+        }
+        let settings = self.settings();
+        let cwd = session.cwd.clone().ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
+        let mut params = json!({
+            "cwd": cwd,
+            "approvalPolicy": settings.mode.approval(),
+            "sandbox": settings.mode.sandbox(),
+            "developerInstructions": self.instructions(),
+            "serviceName": "devpulse",
+        });
+        if let Some(m) = settings.model.filter(|m| !m.is_empty()) {
+            params["model"] = json!(m);
+        }
+        let task = lock(&self.store).get_task(&session.task_id)?;
+        if task.scratch {
+            params["ephemeral"] = json!(false);
+        }
+        let resumed = if !fresh && let Some(tid) = &session.engine_thread_id {
+            let mut p = params.clone();
+            p["threadId"] = json!(tid);
+            p["excludeTurns"] = json!(true);
+            server.request("thread/resume", p).await.ok()
+        } else {
+            None
+        };
+        let resp = match resumed {
+            Some(r) => r,
+            None => server.request("thread/start", params).await?,
+        };
+        let tid = resp
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EngineError::Invalid("thread/start 未返回线程 ID".into()))?
+            .to_string();
+        if session.engine_thread_id.as_deref() != Some(&tid) {
+            let s = lock(&self.store).set_session_thread(&session.id, &tid)?;
+            self.emit(EngineEvent::SessionUpdated { task_id: session.task_id.clone(), session: s });
+        }
+        lock(&self.rt).threads.insert(
+            tid.clone(),
+            ThreadCtx { session_id: session.id.clone(), task_id: session.task_id.clone(), pending_turn: None, active: None, plan: None },
+        );
+        Ok(tid)
+    }
+
+    /// 派发消息：首轮 / 追问 / 纠偏 / 新上下文。
+    pub async fn dispatch(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
+        let text = input.text.trim().to_string();
+        if text.is_empty() {
+            return Err(EngineError::Invalid("消息不能为空".into()));
+        }
+        let session = lock(&self.store).current_session(task_id)?;
+        let task = lock(&self.store).get_task(task_id)?;
+        if task.archived_at.is_some() {
+            let t = lock(&self.store).set_task_archived(task_id, false)?;
+            self.emit(EngineEvent::TaskUpdated { task: t });
+        }
+        let intent = input.intent.as_deref().unwrap_or("auto");
+        let fresh = intent == "fresh_context";
+        let active = session
+            .engine_thread_id
+            .as_ref()
+            .and_then(|tid| lock(&self.rt).threads.get(tid).and_then(|t| t.active.clone().map(|a| (tid.clone(), a))));
+
+        // 运行中：纠偏（steer）
+        if let Some((tid, (engine_turn, local_turn))) = active.clone()
+            && (intent == "auto" || intent == "steer")
+        {
+            let server = self.server().await?;
+            server
+                .request("turn/steer", json!({"threadId": tid, "expectedTurnId": engine_turn, "input": [text_input(&text)]}))
+                .await?;
+            return Ok(lock(&self.store).get_turn(&local_turn)?);
+        }
+        if active.is_some() && !fresh {
+            return Err(EngineError::Invalid("当前回合仍在运行，请先停止或使用纠偏".into()));
+        }
+        if fresh && let Some((tid, (engine_turn, _))) = active {
+            let server = self.server().await?;
+            let _ = server.request("turn/interrupt", json!({"threadId": tid, "turnId": engine_turn})).await;
+        }
+
+        let tid = self.ensure_thread(&session, fresh).await?;
+        let ti = match intent {
+            "start" => TurnIntent::Start,
+            "fresh_context" => TurnIntent::FreshContext,
+            _ => TurnIntent::FollowUp,
+        };
+        let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        if fresh {
+            let _ = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "notice", "text": "已开启新上下文（保留工作区与改动）"}));
+        }
+        {
+            let mut rt = lock(&self.rt);
+            if let Some(t) = rt.threads.get_mut(&tid) {
+                t.pending_turn = Some(turn.id.clone());
+                t.plan = None;
+            }
+        }
+        let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
+        self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session: s });
+        self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
+        self.emit_task(task_id);
+
+        let server = self.server().await?;
+        let res = server
+            .request("turn/start", json!({"threadId": tid, "input": [text_input(&text)], "clientUserMessageId": turn.id}))
+            .await;
+        match res {
+            Ok(r) => {
+                if let Some(eid) = r.pointer("/turn/id").and_then(Value::as_str) {
+                    self.bind_turn(&tid, eid);
+                }
+                Ok(lock(&self.store).get_turn(&turn.id)?)
+            }
+            Err(e) => {
+                lock(&self.rt).threads.get_mut(&tid).map(|t| t.pending_turn = None);
+                self.finish_turn(task_id, &session.id, &turn.id, TurnStatus::Failed, Some(("dispatch_failed", &e.to_string())))?;
+                Err(e.into())
+            }
+        }
+    }
+
+    /// 把引擎 turn id 绑定到等待中的本地回合；返回本地回合 id。
+    fn bind_turn(&self, tid: &str, engine_turn: &str) -> Option<String> {
+        let mut rt = lock(&self.rt);
+        if let Some(local) = rt.turn_map.get(engine_turn).cloned() {
+            return Some(local);
+        }
+        let t = rt.threads.get_mut(tid)?;
+        let local = t.pending_turn.take()?;
+        t.active = Some((engine_turn.to_string(), local.clone()));
+        rt.turn_map.insert(engine_turn.to_string(), local.clone());
+        drop(rt);
+        let _ = lock(&self.store).set_turn_engine_id(&local, engine_turn);
+        Some(local)
+    }
+
+    pub async fn interrupt(self: &Arc<Self>, task_id: &str) -> Result<()> {
+        let session = lock(&self.store).current_session(task_id)?;
+        let Some(tid) = session.engine_thread_id.clone() else { return Ok(()) };
+        let active = lock(&self.rt).threads.get(&tid).and_then(|t| t.active.clone());
+        if let Some((engine_turn, _)) = active {
+            let server = self.server().await?;
+            server.request("turn/interrupt", json!({"threadId": tid, "turnId": engine_turn})).await?;
+        }
+        Ok(())
+    }
+
+    /// 回应审批：`accept` / `acceptForSession` / `decline` / `cancel`。
+    pub async fn respond_approval(self: &Arc<Self>, approval_id: &str, decision: &str) -> Result<()> {
+        if !["accept", "acceptForSession", "decline", "cancel"].contains(&decision) {
+            return Err(EngineError::Invalid("未知审批决定".into()));
+        }
+        let pending = lock(&self.rt).approvals.remove(approval_id).ok_or_else(|| EngineError::Invalid("审批请求已失效（可能 codex 已重启）".into()))?;
+        let server = self.server().await?;
+        let result = if pending.method == "item/permissions/requestApproval" {
+            json!({"permissions": {}, "scope": "turn"})
+        } else {
+            json!({"decision": decision})
+        };
+        server.respond(pending.rpc_id, result).await?;
+        if let Ok(Some(item)) = lock(&self.store).append_item(
+            &pending.turn_id,
+            ItemKind::Notice,
+            None,
+            &json!({"type": "approvalResolved", "approvalId": approval_id, "decision": decision}),
+        ) {
+            self.emit(EngineEvent::ItemAppended { task_id: pending.task_id.clone(), item });
+        }
+        let still_waiting = lock(&self.rt).approvals.values().any(|a| a.task_id == pending.task_id);
+        if !still_waiting {
+            let session = lock(&self.store).current_session(&pending.task_id)?;
+            let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
+            let _ = lock(&self.store).set_task_status(&pending.task_id, TaskStatus::Active);
+            self.emit(EngineEvent::SessionUpdated { task_id: pending.task_id.clone(), session: s });
+            self.emit_task(&pending.task_id);
+        }
+        Ok(())
+    }
+
+    /// 关闭 / 删除任务：临时会话彻底净场（删目录），普通任务写墓碑；隔离 worktree 无未提交改动时释放。
+    pub async fn delete_task(self: &Arc<Self>, task_id: &str) -> Result<Option<String>> {
+        let _ = self.interrupt(task_id).await;
+        let (task, sessions) = {
+            let st = lock(&self.store);
+            (st.get_task(task_id)?, st.sessions_of(task_id)?)
+        };
+        let mut kept = None;
+        for s in &sessions {
+            if let Some(tid) = &s.engine_thread_id {
+                lock(&self.rt).threads.remove(tid);
+            }
+            let Some(cwd) = s.cwd.as_deref().map(PathBuf::from) else { continue };
+            match s.workspace_mode {
+                WorkspaceMode::ScratchDir => {
+                    let _ = std::fs::remove_dir_all(&cwd);
+                }
+                WorkspaceMode::Worktree => {
+                    let root = task.project_id.as_deref().and_then(|p| lock(&self.store).get_project(p).ok()).and_then(|p| p.local_path);
+                    if let Some(root) = root {
+                        match git::remove_worktree(Path::new(&root), &cwd, false) {
+                            Ok(true) => {}
+                            _ => kept = Some(format!("工作区有未提交改动，已保留目录：{}", cwd.display())),
+                        }
+                    }
+                }
+                WorkspaceMode::InPlace => {}
+            }
+        }
+        lock(&self.store).delete_task(task_id)?;
+        self.emit(EngineEvent::TaskRemoved { task_id: task_id.into() });
+        Ok(kept)
+    }
+
+    // ------------------------------------------------------------ Diff 审阅
+
+    fn session_cwd_base(&self, task_id: &str) -> Result<(PathBuf, String)> {
+        let s = lock(&self.store).current_session(task_id)?;
+        let cwd = s.cwd.ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
+        let base = s.base_commit.ok_or_else(|| EngineError::Invalid("该工作区不是 git 仓库，无法审阅 Diff".into()))?;
+        Ok((PathBuf::from(cwd), base))
+    }
+
+    pub fn diff_stat(&self, task_id: &str) -> Result<Vec<git::FileStat>> {
+        let (cwd, base) = self.session_cwd_base(task_id)?;
+        Ok(git::diff_stat(&cwd, &base)?)
+    }
+
+    pub fn diff_file(&self, task_id: &str, path: &str) -> Result<String> {
+        let (cwd, base) = self.session_cwd_base(task_id)?;
+        Ok(git::diff_file(&cwd, &base, path)?)
+    }
+
+    // ------------------------------------------------------------ 通知处理
+
+    fn emit_task(&self, task_id: &str) {
+        if let Ok(task) = lock(&self.store).get_task(task_id) {
+            self.emit(EngineEvent::TaskUpdated { task });
+        }
+    }
+
+    fn ctx_of(&self, tid: &str) -> Option<(String, String)> {
+        lock(&self.rt).threads.get(tid).map(|t| (t.task_id.clone(), t.session_id.clone()))
+    }
+
+    /// 解析通知所属的本地回合。
+    fn local_turn(&self, tid: &str, engine_turn: Option<&str>) -> Option<String> {
+        if let Some(et) = engine_turn
+            && let Some(l) = self.bind_turn(tid, et)
+        {
+            return Some(l);
+        }
+        let rt = lock(&self.rt);
+        let t = rt.threads.get(tid)?;
+        t.active.as_ref().map(|a| a.1.clone()).or_else(|| t.pending_turn.clone())
+    }
+
+    fn on_notification(&self, method: &str, p: &Value) -> Result<()> {
+        let Some(tid) = p.get("threadId").and_then(Value::as_str) else { return Ok(()) };
+        let Some((task_id, session_id)) = self.ctx_of(tid) else { return Ok(()) };
+        let engine_turn = p.get("turnId").and_then(Value::as_str).or_else(|| p.pointer("/turn/id").and_then(Value::as_str));
+        match method {
+            "turn/started" => {
+                self.local_turn(tid, engine_turn);
+            }
+            "item/started" => {
+                if let (Some(turn_id), Some(item)) = (self.local_turn(tid, engine_turn), p.get("item")) {
+                    let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    if !matches!(ty, "userMessage" | "agentMessage" | "reasoning") {
+                        self.emit(EngineEvent::ItemLive { task_id, turn_id, item: item.clone() });
+                    }
+                }
+            }
+            "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" | "item/commandExecution/outputDelta" => {
+                if let Some(turn_id) = self.local_turn(tid, engine_turn) {
+                    let kind = match method {
+                        "item/agentMessage/delta" => "agent",
+                        "item/reasoning/summaryTextDelta" => "reasoning",
+                        _ => "command",
+                    };
+                    self.emit(EngineEvent::Delta {
+                        task_id,
+                        turn_id,
+                        item_id: p.get("itemId").and_then(Value::as_str).unwrap_or("").into(),
+                        kind: kind.into(),
+                        delta: p.get("delta").and_then(Value::as_str).unwrap_or("").into(),
+                    });
+                }
+            }
+            "item/completed" => {
+                let (Some(turn_id), Some(item)) = (self.local_turn(tid, engine_turn), p.get("item")) else { return Ok(()) };
+                let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let kind = match ty {
+                    "userMessage" => ItemKind::UserMessage,
+                    "agentMessage" => ItemKind::AgentMessage,
+                    "reasoning" => {
+                        let empty = item.get("summary").and_then(Value::as_array).is_none_or(|a| a.iter().all(|s| s.as_str().is_none_or(str::is_empty)));
+                        if empty {
+                            return Ok(());
+                        }
+                        ItemKind::Reasoning
+                    }
+                    "commandExecution" => ItemKind::Command,
+                    "fileChange" => ItemKind::FileChange,
+                    "plan" => ItemKind::Todo,
+                    "hookPrompt" | "sleep" => return Ok(()),
+                    "contextCompaction" | "enteredReviewMode" | "exitedReviewMode" => ItemKind::Notice,
+                    _ => ItemKind::ToolCall,
+                };
+                let eid = item.get("id").and_then(Value::as_str);
+                if let Some(it) = lock(&self.store).append_item(&turn_id, kind, eid, &compact_item(item))? {
+                    self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                }
+                if kind == ItemKind::FileChange {
+                    self.emit(EngineEvent::DiffUpdated { task_id, turn_id });
+                }
+            }
+            "turn/plan/updated" => {
+                if let Some(turn_id) = self.local_turn(tid, engine_turn) {
+                    if let Some(t) = lock(&self.rt).threads.get_mut(tid) {
+                        t.plan = Some(p.clone());
+                    }
+                    self.emit(EngineEvent::PlanUpdated { task_id, turn_id, plan: p.clone() });
+                }
+            }
+            "turn/diff/updated" => {
+                if let Some(turn_id) = self.local_turn(tid, engine_turn) {
+                    self.emit(EngineEvent::DiffUpdated { task_id, turn_id });
+                }
+            }
+            "turn/completed" => {
+                let Some(turn_id) = self.local_turn(tid, engine_turn) else { return Ok(()) };
+                let turn = p.get("turn").cloned().unwrap_or(Value::Null);
+                let status = turn.get("status").and_then(Value::as_str).unwrap_or("completed");
+                let err = turn.pointer("/error/message").and_then(Value::as_str).map(str::to_string);
+                let plan = {
+                    let mut rt = lock(&self.rt);
+                    rt.threads.get_mut(tid).and_then(|t| {
+                        t.active = None;
+                        t.pending_turn = None;
+                        t.plan.take()
+                    })
+                };
+                if let Some(plan) = plan {
+                    let eid = format!("plan:{turn_id}");
+                    if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::Todo, Some(&eid), &json!({"type": "planSnapshot", "plan": plan.get("plan"), "explanation": plan.get("explanation")})) {
+                        self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                    }
+                }
+                let (ts, failure) = match status {
+                    "failed" => (TurnStatus::Failed, Some(("engine_error", err.as_deref().unwrap_or("回合失败")))),
+                    "interrupted" => (TurnStatus::Interrupted, None),
+                    _ => (TurnStatus::Completed, None),
+                };
+                self.finish_turn(&task_id, &session_id, &turn_id, ts, failure)?;
+            }
+            "thread/status/changed" => {
+                if p.pointer("/status/type").and_then(Value::as_str) == Some("systemError") {
+                    self.emit(EngineEvent::Notify { task_id, title: "codex 线程异常".into(), body: "引擎报告系统错误，请查看步骤流".into(), level: "error".into() });
+                }
+            }
+            "error" => {
+                if let Some(turn_id) = self.local_turn(tid, engine_turn)
+                    && let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::Error, None, p)
+                {
+                    self.emit(EngineEvent::ItemAppended { task_id, item: it });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish_turn(&self, task_id: &str, session_id: &str, turn_id: &str, status: TurnStatus, failure: Option<(&str, &str)>) -> Result<()> {
+        let turn = lock(&self.store).finish_turn(turn_id, status, failure)?;
+        let session = lock(&self.store).set_session_status(session_id, SessionStatus::Idle)?;
+        let task_status = match status {
+            TurnStatus::Failed => TaskStatus::Attention,
+            _ => TaskStatus::Done,
+        };
+        let task = lock(&self.store).set_task_status(task_id, task_status)?;
+        lock(&self.rt).approvals.retain(|_, a| a.turn_id != turn_id);
+        self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
+        self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session });
+        let (title, level) = match status {
+            TurnStatus::Completed => ("任务完成", "success"),
+            TurnStatus::Failed => ("任务失败", "error"),
+            _ => ("任务已停止", "info"),
+        };
+        let body = match failure {
+            Some((_, m)) => format!("{}：{}", task.title, m),
+            None => task.title.clone(),
+        };
+        self.emit(EngineEvent::TaskUpdated { task });
+        self.emit(EngineEvent::Notify { task_id: task_id.into(), title: title.into(), body, level: level.into() });
+        Ok(())
+    }
+
+    async fn on_server_request(&self, id: Value, method: &str, params: Value) {
+        let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+        let ctx = self.ctx_of(&tid);
+        let turn_id = self.local_turn(&tid, params.get("turnId").and_then(Value::as_str));
+        let supported = matches!(method, "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval");
+        let (Some((task_id, session_id)), Some(turn_id), true) = (ctx, turn_id, supported) else {
+            // 不支持的反向请求：拒绝，避免引擎挂起
+            if let Some(s) = self.server.lock().await.clone() {
+                let _ = s.respond_error(id, -32601, "DevPulse 暂不支持该交互").await;
+            }
+            return;
+        };
+        let approval_id = ids::new_id();
+        lock(&self.rt).approvals.insert(approval_id.clone(), PendingApproval { rpc_id: id, method: method.into(), task_id: task_id.clone(), turn_id: turn_id.clone() });
+        let payload = json!({"type": "approvalRequest", "approvalId": approval_id, "method": method, "params": params});
+        if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
+            self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+        }
+        if let Ok(s) = lock(&self.store).set_session_status(&session_id, SessionStatus::WaitingInput) {
+            self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
+        }
+        let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
+        self.emit_task(&task_id);
+        let what = if method.contains("commandExecution") {
+            format!("请求执行命令：{}", params.get("command").and_then(Value::as_str).unwrap_or(""))
+        } else if method.contains("fileChange") {
+            "请求修改文件".to_string()
+        } else {
+            "请求额外权限".to_string()
+        };
+        self.emit(EngineEvent::Notify { task_id, title: "等待你的审批".into(), body: what, level: "warn".into() });
+    }
+
+    /// 活跃中的审批 id 集合（前端据此判断审批卡是否仍可操作）。
+    pub fn pending_approvals(&self) -> Vec<String> {
+        lock(&self.rt).approvals.keys().cloned().collect()
+    }
+}
+
+fn text_input(text: &str) -> Value {
+    json!({"type": "text", "text": text, "text_elements": []})
+}
+
+/// 去掉体积大且前端用不到的字段（命令输出截断到 64KB）。
+fn compact_item(item: &Value) -> Value {
+    let mut v = item.clone();
+    if let Some(out) = v.get_mut("aggregatedOutput")
+        && let Some(s) = out.as_str()
+        && s.len() > 65536
+    {
+        let cut: String = s.chars().rev().take(32768).collect::<Vec<_>>().into_iter().rev().collect();
+        *out = json!(format!("…（已截断，仅保留末尾）\n{cut}"));
+    }
+    v
+}
+
+/// 由首条消息生成任务标题。
+pub fn auto_title(prompt: &str) -> String {
+    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("新任务");
+    let t: String = line.chars().take(40).collect();
+    if line.chars().count() > 40 { format!("{t}…") } else { t }
+}
+
+fn slugify(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let s = s.trim_matches('-').chars().take(24).collect::<String>();
+    if s.is_empty() { "project".into() } else { s }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_and_slugs() {
+        assert_eq!(auto_title("\n  修复登录页白屏\n细节……"), "修复登录页白屏");
+        assert!(auto_title(&"长".repeat(50)).ends_with('…'));
+        assert_eq!(slugify("My App!"), "my-app");
+        assert_eq!(slugify("研发平台"), "project");
+    }
+
+    #[test]
+    fn runtime_modes_map_to_codex_policy() {
+        assert_eq!(RuntimeMode::Auto.approval(), "on-request");
+        assert_eq!(RuntimeMode::FullAccess.sandbox(), "danger-full-access");
+        assert_eq!(RuntimeMode::Supervised.approval(), "untrusted");
+    }
+}

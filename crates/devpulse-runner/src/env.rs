@@ -45,7 +45,7 @@ pub fn tool_path() -> &'static OsString {
 
 fn compute_tool_path() -> OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut push_all = |s: &OsString, dirs: &mut Vec<PathBuf>| {
+    let push_all = |s: &OsString, dirs: &mut Vec<PathBuf>| {
         for d in std::env::split_paths(s) {
             if !d.as_os_str().is_empty() && !dirs.contains(&d) {
                 dirs.push(d);

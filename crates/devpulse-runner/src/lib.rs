@@ -1,14 +1,10 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! DevPulse v2 执行侧：本机 codex 定位与 app-server 客户端、派活引擎、git 操作与项目规范。
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod appserver;
+pub mod codex;
+pub mod engine;
+pub mod env;
+pub mod git;
+pub mod project;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use engine::{DispatchInput, Engine, EngineEvent, EngineSettings, EventSink, RuntimeMode};
