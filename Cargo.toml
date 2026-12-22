@@ -9,7 +9,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "UNLICENSED"
-rust-version = "1.85"
+rust-version = "1.95"
 
 [profile.release]
 codegen-units = 1

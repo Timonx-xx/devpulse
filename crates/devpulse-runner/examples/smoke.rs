@@ -19,15 +19,34 @@ async fn main() {
     let store = Arc::new(Mutex::new(Store::open(root.join("dp.db")).unwrap()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<EngineEvent>();
     let engine = Engine::new(store.clone(), root.join("data"), Arc::new(move |e: EngineEvent| { let _ = tx.send(e); }));
+    let supervised = std::env::var("DP_SMOKE_MODE").as_deref() == Ok("supervised");
+    if supervised {
+        engine.save_settings(&devpulse_runner::EngineSettings { mode: devpulse_runner::RuntimeMode::Supervised, ..Default::default() }).unwrap();
+    }
     let p = store.lock().unwrap().add_project("demo", &repo.to_string_lossy(), None).unwrap();
     let detail = engine
         .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "在仓库根目录创建 hello.txt，内容为一行 hi。不要提交。完成后用一句话回复。".into())
         .await
         .expect("create_task");
     let task_id = detail.task.id.clone();
-    wait_turn(&mut rx).await;
+    if std::env::var("DP_SMOKE_MODE").as_deref() == Ok("steer") {
+        // 等到首个进行中条目再纠偏
+        loop {
+            if let Some(EngineEvent::ItemLive { .. }) | Some(EngineEvent::ItemAppended { .. }) = rx.recv().await {
+                let t = engine.dispatch(&task_id, DispatchInput { text: "补充要求：再额外创建 steer.txt，内容为一行 ok。".into(), intent: None }).await.expect("steer");
+                println!("steered into turn {}", t.ordinal);
+                break;
+            }
+        }
+        wait_turn(&mut rx, &engine).await;
+        println!("steer.txt exists: {}", detail.sessions[0].cwd.is_some() && std::path::Path::new(&store.lock().unwrap().current_session(&task_id).unwrap().cwd.unwrap()).join("steer.txt").exists());
+        engine.shutdown().await;
+        return;
+    }
+    wait_turn(&mut rx, &engine).await;
+    if supervised { engine.shutdown().await; return; }
     engine.dispatch(&task_id, DispatchInput { text: "再追加一行 bye 到 hello.txt，一句话回复".into(), intent: None }).await.expect("follow-up");
-    wait_turn(&mut rx).await;
+    wait_turn(&mut rx, &engine).await;
     let d = store.lock().unwrap().task_detail(&task_id).unwrap();
     println!("task={} status={:?} turns={} items={}", d.task.title, d.task.status, d.turns.len(), d.items.len());
     for it in &d.items { println!("  #{} {:?} {}", it.seq, it.kind, it.payload.to_string().chars().take(120).collect::<String>()); }
@@ -35,7 +54,7 @@ async fn main() {
     engine.shutdown().await;
 }
 
-async fn wait_turn(rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>) {
+async fn wait_turn(rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>, engine: &Arc<Engine>) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
         let e = tokio::time::timeout_at(deadline, rx.recv()).await.expect("timeout").expect("closed");
@@ -45,7 +64,13 @@ async fn wait_turn(rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>) {
                 println!("turn {} {:?} {:?}", turn.ordinal, turn.status, turn.failure_message);
                 if turn.ended_at.is_some() { return; }
             }
-            EngineEvent::ItemAppended { item, .. } => println!("item {:?}", item.kind),
+            EngineEvent::ItemAppended { item, .. } => {
+                println!("item {:?}", item.kind);
+                if item.kind == devpulse_core::model::ItemKind::ApprovalRequest {
+                    println!("  approval {} -> accept", item.payload["method"]);
+                    engine.respond_approval(item.payload["approvalId"].as_str().unwrap(), "accept").await.expect("approve");
+                }
+            }
             other => println!("{}", serde_json::to_string(other).unwrap().chars().take(160).collect::<String>()),
         }
     }

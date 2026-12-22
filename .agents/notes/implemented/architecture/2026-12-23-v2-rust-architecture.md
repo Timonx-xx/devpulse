@@ -1,0 +1,46 @@
+---
+title: DevPulse v2 全 Rust 架构与派活/同步契约
+status: implemented
+related_tickets: [v2-rust]
+date: 2026-12-23
+---
+
+# DevPulse v2 全 Rust 架构
+
+## 背景与定案
+- v1（Go 后端 + PDS 对接）封存于 tag `v1-pds-final` / 分支 `archive/v1-pds`；v2 在孤儿分支 `v2-rust` 从零开始。
+- 定案：全 Rust 核心（core / runner / hub / Tauri 壳）+ React/TS UI；单人零中心（本地 SQLite）；自托管 hub 做团队协作；
+  多设备“同步状态、执行驻留、不搬资产”；不做 Her；派活体验复刻 Hermesh；codex 复用本机官方登录走 app-server。
+
+## 分层
+- `devpulse-core`：模型 Space → Project → Task → Session → Turn → TurnItem。ID 为 UUIDv7，时间为 i64 毫秒。
+  - 可变行带 `rev` + `origin_device`（行级 LWW 预留）；`turn_items` 只追加，`(session_id, seq)` 唯一，`engine_item_id` 幂等。
+  - 所有写入同事务追加 `change_log`（自增 seq 即推送游标）；临时会话（scratch）不写 change_log，转正时补记快照。
+  - `project_checkouts` 为本机表：项目在每台设备的路径，不同步。
+  - 进程重启时把 running/waiting 回合收敛为 interrupted（agent_crashed），任务置 attention。
+- `devpulse-runner`
+  - `codex`：定位顺序 `DEVPULSE_CODEX_BIN` → 合并 PATH（登录 Shell / Windows 注册表 PATH）→ 常见目录；npm 垫片穿透到
+    `@openai/codex-<platform>/vendor/<triple>/bin/codex(.exe)`。探活只读 `account/read {refreshToken:false}`。
+  - `appserver`：stdio 换行 JSON-RPC；`account/chatgptAuthTokens/refresh`、`attestation/generate` 反向请求一律 -32601。
+  - `engine`：单个共享 app-server 进程，按 threadId 路由。
+    - 首轮/追问 `turn/start`（clientUserMessageId = 本地 turn id）；运行中追加输入 `turn/steer`（expectedTurnId）；
+      `fresh_context` 中断后 `thread/start` 新线程（同工作区）；重启后 `thread/resume {excludeTurns:true}` 续接。
+    - 引擎 turn id 通过 turn/start 响应或首个带 turnId 的通知绑定到等待中的本地回合（容忍乱序）。
+    - `item/completed` 落库；delta / item/started / turn/plan/updated / turn/diff/updated 只推实时事件；回合结束时计划快照落为 todo 条目。
+    - 审批：`item/commandExecution|fileChange|permissions/requestApproval` → approval_request 条目 + 任务 attention；
+      决定后回包并追加 `approvalResolved` notice 条目。其他反向请求回 -32601。
+    - 权限档位：supervised=untrusted / auto=on-request+workspace-write（默认）/ full_access=never+danger-full-access。
+    - 工作区：worktree 放在数据目录 `worktrees/<slug>-<短ID>`，分支 `devpulse/<短ID>`，基线 = 创建时 HEAD；
+      in_place 基线 = 当前 HEAD；scratch 在 `scratch/<task>` 并 git init 以支持 Diff。删除任务时 worktree 无未提交改动才释放。
+  - `git`：调用本机 git CLI（GIT_TERMINAL_PROMPT=0）。危险操作前写撤销点 `refs/devpulse/undo/<ms>`，`undo_to` 仅接受该前缀。
+  - `project`：内置提示词 `prompts/base.md`（git/文档规范）作为 developerInstructions 注入；docs 骨架；合并前钩子
+    （Conventional Commits、疑似密钥=block、docs 未同步、`.devpulse/hooks/pre-merge*` 自定义钩子非零=block）。
+- `devpulse-hub`：axum + SQLite 单二进制。argon2 密码，令牌 `dph_…` 以 sha256 存储；首个管理员 `/api/setup`，其余邀请码注册。
+  胶囊编号 `#H-<no>` 全局递增；事件表按收件人投递，`/api/events?after=` 游标轮询（after<0 只取游标）。
+  `/api/tasks/sync` 按 (user, device) 全量快照，仅元数据。
+- 桌面壳：Tauri 2，命令层见 `apps/desktop/src-tauri/src/lib.rs`；引擎事件经 `dp-event` 推给 UI；窗口失焦时发系统通知。
+  hub 访问经 Rust 侧 reqwest(rustls) 代理（避免 webview 混合内容/CORS），路径限制 `/api/` 前缀。
+
+## 已知未做
+- GitHub 私有仓异步同步（change_log 游标与 sync_peers 表已就绪，传输与合并未实现）。
+- hub 实时推送（目前客户端轮询）；会话跨设备迁移；队列（queue）意图；codex 以外引擎。

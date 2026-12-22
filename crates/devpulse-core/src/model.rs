@@ -4,7 +4,7 @@
 //! → `Session`（一条引擎会话线程，驻留在某台执行设备上）→ `Turn`（一轮派活/追问/纠偏）
 //! → `TurnItem`（步骤流条目：用户消息、回复、工具调用、Diff、审批请求……）。
 //!
-//! 同步约定（详见 `docs/v2/m0-skeleton.md` §4）：
+//! 同步约定（详见 `.agents/notes/implemented/architecture/2026-12-23-v2-rust-architecture.md`）：
 //! - 可变元数据行（space/project/task/session/turn）带 `rev`（每次修改 +1）与 `origin_device`，
 //!   合并时按 `(rev, origin_device)` 做行级 LWW。
 //! - `TurnItem` 只追加不修改，按 `(session_id, seq)` 唯一；流式 delta 不落库。
