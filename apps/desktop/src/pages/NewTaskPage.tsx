@@ -107,7 +107,7 @@ export function NewTaskPage({ initialProject, initialScratch }: { initialProject
             <button className="btn primary" disabled={busy || !prompt.trim()} onClick={start}>{busy ? "启动中…" : "开始"}</button>
           </div>
         </div>
-        {scratch && <p className="muted small">临时会话在独立临时目录中运行，不进入同步；关闭即删除目录与记录，可随时“转为正式任务”。</p>}
+        {scratch && <p className="muted small">临时会话在独立临时目录中运行，不进入同步；关闭即删除目录与记录，回合结束后可转为正式任务并保留文件。</p>}
         {docs && !docs.has_docs_dir && (
           <div className="banner info">
             该项目还没有 <code>docs/</code> 目录。强建议创建：项目百科与概览以 docs 为信息源，派活时 AI 也会按规范维护文档。

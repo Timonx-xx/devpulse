@@ -59,9 +59,15 @@ impl HubClient {
             sanitize_payload(&mut b);
             req = req.json(&b);
         }
-        parse(req.send().await.map_err(net_err)?).await
+        let response = req.send().await.map_err(net_err)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(EXPIRED.into());
+        }
+        parse(response).await
     }
 }
+
+pub const EXPIRED: &str = "团队登录已失效，请重新登录";
 
 fn sanitize_payload(body: &mut Value) {
     fn clean(item: &mut Value) {

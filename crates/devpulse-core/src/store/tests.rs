@@ -120,7 +120,10 @@ fn promote_scratch_backfills_changes() {
     let t = s.start_turn(&sc.sessions[0].id, TurnIntent::Start, "x").unwrap();
     s.append_item(&t.id, ItemKind::AgentMessage, None, &json!({})).unwrap();
     let cursor = s.changes_since(0, 1000).unwrap().last().map(|c| c.seq).unwrap_or(0);
-    s.promote_scratch(&sc.task.id, None).unwrap();
+    assert!(s.promote_scratch(&sc.task.id, None, "tasks").is_err());
+    s.finish_turn(&t.id, TurnStatus::Completed, None).unwrap();
+    s.promote_scratch(&sc.task.id, None, "tasks").unwrap();
+    assert!(s.promote_scratch(&sc.task.id, None, "tasks").is_err());
     let ch = s.changes_since(cursor, 1000).unwrap();
     let kinds: Vec<_> = ch.iter().map(|c| c.entity.as_str()).collect();
     assert!(kinds.contains(&"task") && kinds.contains(&"session") && kinds.contains(&"turn") && kinds.contains(&"turn_item"));

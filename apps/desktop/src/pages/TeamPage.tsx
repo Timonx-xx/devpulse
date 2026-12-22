@@ -28,7 +28,12 @@ export function TeamPage() {
     api.hubState().then(setHub);
   }, []);
   if (!hub) return <div className="center muted">加载中…</div>;
-  return hub.connected ? <TeamHome hub={hub} onLogout={async () => { await api.hubLogout(); localStorage.removeItem("dp.hubCursor"); setHub(await api.hubState()); }} /> : <Connect initialUrl={hub.url} onDone={setHub} />;
+  return hub.connected ? <TeamHome hub={hub} onLogout={async (expired) => {
+    if (!expired) await api.hubLogout().catch((e) => toastError(e));
+    else toast("团队登录已失效", "请重新登录", "info");
+    localStorage.removeItem("dp.hubCursor");
+    setHub(await api.hubState());
+  }} /> : <Connect initialUrl={hub.url} onDone={setHub} />;
 }
 
 function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h: HubState) => void }) {
@@ -39,7 +44,9 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
   const submit = async () => {
     setBusy(true);
     try {
-      onDone(await api.hubAuth(url, mode, f));
+      const state = await api.hubAuth(url, mode, f);
+      localStorage.removeItem("dp.hubCursor");
+      onDone(state);
       toast("已连接团队中心", url, "success");
     } catch (e) {
       toastError(e, "连接失败");
@@ -74,7 +81,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
   );
 }
 
-function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: () => void }) {
+function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boolean) => void }) {
   const [tab, setTab] = useState<"capsules" | "contacts" | "tasks">("capsules");
   const [box, setBox] = useState<"inbox" | "outbox">("inbox");
   const [capsules, setCapsules] = useState<any[]>([]);
@@ -86,6 +93,14 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const isAdmin = hub.user?.role === "admin";
 
+  const manage = async (u: any, label: string, change: {role?: string; disabled?: boolean; revoke?: boolean}) => {
+    if (!await confirmDialog(label, <p>确认对 @{u.username} 执行「{label}」？变更角色、停用或吊销后，该成员需要重新登录。</p>)) return;
+    try {
+      await api.hub("POST", `/api/members/${u.id}`, change);
+      await load();
+    } catch (e) { toastError(e); }
+  };
+
   const load = async () => {
     try {
       const [c, u, t] = await Promise.all([api.hub("GET", `/api/capsules?box=${box}`), api.hub("GET", "/api/contacts"), api.hub("GET", "/api/tasks")]);
@@ -95,6 +110,7 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: () => void }) {
       if (isAdmin) setInvites((await api.hub("GET", "/api/invites")).invites ?? []);
       setError(null);
     } catch (e) {
+      if (!(await api.hubState()).connected) return onLogout(true);
       setError(errText(e));
     }
   };
@@ -146,9 +162,16 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: () => void }) {
             {contacts.map((u) => (
               <div key={u.id} className="contact">
                 <span className={"dot " + (u.online ? "dot-ok" : "dot-off")} />
-                <b>{u.display_name}</b> <span className="muted small">@{u.username}{u.role === "admin" ? " · 管理员" : ""} · {u.online ? "在线" : u.last_seen ? `${timeAgo(u.last_seen)}活跃` : "未上线"}</span>
+                <b>{u.display_name}</b> <span className="muted small">@{u.username}{u.role === "admin" ? " · 管理员" : ""} · {u.disabled ? "已停用" : u.online ? "在线" : u.last_seen ? `${timeAgo(u.last_seen)}活跃` : "未上线"}</span>
                 <div className="spacer" />
-                {u.id !== hub.user?.id && <button className="link small" onClick={() => { setDraft({ title: "", body: "", project_remote: null, task_title: null, to: u.id } as any); setTab("capsules"); }}>发胶囊</button>}
+                {isAdmin && u.id !== hub.user?.id && <>
+                  {!u.disabled && <>
+                    <button className="link small" onClick={() => manage(u, u.role === "admin" ? "改为成员" : "设为管理员", { role: u.role === "admin" ? "member" : "admin" })}>{u.role === "admin" ? "改为成员" : "设为管理员"}</button>
+                    <button className="link small" onClick={() => manage(u, "吊销全部令牌", { revoke: true })}>吊销令牌</button>
+                  </>}
+                  <button className="link small" onClick={() => manage(u, u.disabled ? "启用" : "停用", { disabled: !u.disabled })}>{u.disabled ? "启用" : "停用"}</button>
+                </>}
+                {!u.disabled && u.id !== hub.user?.id && <button className="link small" onClick={() => { setDraft({ title: "", body: "", project_remote: null, task_title: null, to: u.id } as any); setTab("capsules"); }}>发胶囊</button>}
               </div>
             ))}
             {isAdmin && (
@@ -182,7 +205,7 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: () => void }) {
           </>
         )}
       </div>
-      {draft && <NewCapsule draft={draft} contacts={contacts.filter((u) => u.id !== hub.user?.id)} onClose={() => setDraft(null)} onSent={() => { setDraft(null); setBox("outbox"); load(); }} />}
+      {draft && <NewCapsule draft={draft} contacts={contacts.filter((u) => !u.disabled && u.id !== hub.user?.id)} onClose={() => setDraft(null)} onSent={() => { setDraft(null); setBox("outbox"); load(); }} />}
       {openId && <CapsuleView id={openId} me={hub.user} onClose={() => { setOpenId(null); load(); }} />}
     </div>
   );
@@ -190,6 +213,9 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: () => void }) {
 
 function NewCapsule({ draft, contacts, onClose, onSent }: { draft: CapsuleDraft & { to?: string }; contacts: any[]; onClose: () => void; onSent: () => void }) {
   const [to, setTo] = useState(draft.to ?? contacts[0]?.id ?? "");
+  useEffect(() => {
+    if (!contacts.some((u) => u.id === to)) setTo(contacts[0]?.id ?? "");
+  }, [contacts, to]);
   const [title, setTitle] = useState(draft.title);
   const [body, setBody] = useState(draft.body);
   const send = async () => {
@@ -239,7 +265,8 @@ function CapsuleView({ id, me, onClose }: { id: string; me: any; onClose: () => 
       <div className="row-flex">
         {isReceiver && c.status === "open" && <><button className="btn primary small" onClick={() => setStatus("accepted")}>接收</button><button className="btn small" onClick={() => setStatus("declined")}>退回</button></>}
         {isReceiver && c.status === "accepted" && <button className="btn primary small" onClick={() => setStatus("done")}>标记完成</button>}
-        {isReceiver && c.status !== "done" && localProject && (
+        {c.from_user === me?.id && ["done", "declined"].includes(c.status) && <button className="btn small" onClick={() => setStatus("open")}>重新打开</button>}
+        {isReceiver && ["open", "accepted"].includes(c.status) && localProject && (
           <button className="btn small" onClick={() => { onClose(); actions.go({ kind: "new", projectId: localProject.id }); navigator.clipboard.writeText(`${c.title}\n\n${c.body}`).catch(() => {}); toast("已复制胶囊内容", "粘贴到任务描述即可开工", "info"); }}>
             在本机开工…
           </button>

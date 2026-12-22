@@ -47,10 +47,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
           {task.title}
         </div>
         <div className="crumb">
-          {task.scratch ? "临时会话" : project?.name}
+          {task.scratch ? "临时会话" : project?.name ?? "独立任务"}
           {session.branch && <> · <code>{session.branch}</code></>}
           {" · "}
-          {session.workspace_mode === "worktree" ? "隔离工作区" : session.workspace_mode === "in_place" ? "直接改项目目录" : "临时目录"}
+          {session.workspace_mode === "worktree" ? "隔离工作区" : session.workspace_mode === "in_place" ? (project ? "直接改项目目录" : "独立目录") : "临时目录"}
         </div>
         <div className="spacer" data-tauri-drag-region />
         {running && (
@@ -121,11 +121,12 @@ function MoreMenu({ detail }: { detail: TaskDetail }) {
             {!task.scratch && (
               <button onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>发起接力胶囊…</button>
             )}
-            {task.scratch && projects.length > 0 && (
+            {task.scratch && (
               <button
+                disabled={session?.status === "running" || session?.status === "waiting_input"}
                 onClick={act(async () => {
                   await api.updateTask(task.id, { op: "promote", project_id: null });
-                  toast("已转为正式任务", "之后的记录会参与多设备同步", "success");
+                  toast("已转为正式任务", "文件已移至正式目录，下次派活将使用新上下文", "success");
                 })}
               >
                 转为正式任务

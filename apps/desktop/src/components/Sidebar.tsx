@@ -90,7 +90,7 @@ export function Sidebar() {
                       {t.scratch && <span className="tag">临时</span>}
                       {t.title}
                     </div>
-                    <div className="row-s">{t.scratch ? "临时会话" : projectName(t.project_id) ?? ""}</div>
+                    <div className="row-s">{t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务"}</div>
                   </div>
                   <div className="row-ind">
                     {t.status === "active" && !t.archived_at && <span className="run-dots"><i /><i /><i /></span>}

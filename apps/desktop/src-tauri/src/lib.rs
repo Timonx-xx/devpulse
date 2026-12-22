@@ -162,14 +162,13 @@ enum TaskUpdate {
 }
 
 #[tauri::command]
-fn update_task(app: tauri::AppHandle, st: State<'_, AppState>, id: String, update: TaskUpdate) -> CmdResult<Task> {
-    let mut s = store(&st);
+async fn update_task(app: tauri::AppHandle, st: State<'_, AppState>, id: String, update: TaskUpdate) -> CmdResult<Task> {
     let t = match update {
-        TaskUpdate::Rename { title } => s.rename_task(&id, &title, TitleSource::User),
-        TaskUpdate::Pin { pinned } => s.set_task_pinned(&id, pinned),
-        TaskUpdate::Archive { archived } => s.set_task_archived(&id, archived),
-        TaskUpdate::Status { status } => s.set_task_status(&id, status),
-        TaskUpdate::Promote { project_id } => s.promote_scratch(&id, project_id.as_deref()),
+        TaskUpdate::Rename { title } => store(&st).rename_task(&id, &title, TitleSource::User),
+        TaskUpdate::Pin { pinned } => store(&st).set_task_pinned(&id, pinned),
+        TaskUpdate::Archive { archived } => store(&st).set_task_archived(&id, archived),
+        TaskUpdate::Status { status } => store(&st).set_task_status(&id, status),
+        TaskUpdate::Promote { project_id } => return st.engine.promote_scratch(&id, project_id.as_deref()).await.map_err(err),
     }
     .map_err(err)?;
     let _ = app.emit("dp-event", EngineEvent::TaskUpdated { task: t.clone() });
@@ -307,10 +306,19 @@ async fn hub_auth(st: State<'_, AppState>, url: String, kind: String, body: Valu
 }
 
 #[tauri::command]
-fn hub_logout(st: State<'_, AppState>) -> CmdResult<()> {
-    let mut s = store(&st);
-    s.meta_set("hub_token", None).map_err(err)?;
-    s.meta_set("hub_user", None).map_err(err)?;
+async fn hub_logout(st: State<'_, AppState>) -> CmdResult<()> {
+    let (url, token) = {
+        let mut s = store(&st);
+        let url = s.meta_get("hub_url").map_err(err)?;
+        let token = s.meta_get("hub_token").map_err(err)?;
+        s.meta_set("hub_token", None).map_err(err)?;
+        s.meta_set("hub_user", None).map_err(err)?;
+        (url, token)
+    };
+    if let (Some(url), Some(token)) = (url, token) {
+        st.hub.request(&url, &token, "POST", "/api/logout", None).await
+            .map_err(|e| format!("本机已断开，未确认远端注销：{e}"))?;
+    }
     Ok(())
 }
 
@@ -321,7 +329,15 @@ async fn hub_request(st: State<'_, AppState>, method: String, path: String, body
         (s.meta_get("hub_url").ok().flatten(), s.meta_get("hub_token").ok().flatten())
     };
     let (Some(url), Some(token)) = (url, token) else { return Err("尚未连接团队中心".into()) };
-    st.hub.request(&url, &token, &method, &path, body).await
+    let result = st.hub.request(&url, &token, &method, &path, body).await;
+    if result.as_ref().is_err_and(|e| e == hub::EXPIRED) {
+        let mut s = store(&st);
+        if s.meta_get("hub_token").map_err(err)?.as_ref() == Some(&token) {
+            s.meta_set("hub_token", None).map_err(err)?;
+            s.meta_set("hub_user", None).map_err(err)?;
+        }
+    }
+    result
 }
 
 // ---------------------------------------------------------------- 启动

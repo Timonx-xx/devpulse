@@ -139,6 +139,7 @@ struct Runtime {
 }
 
 pub struct Engine {
+    workspace_gate: tokio::sync::RwLock<()>,
     store: Arc<Mutex<Store>>,
     data_dir: PathBuf,
     sink: Arc<dyn EventSink>,
@@ -152,7 +153,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
-        Arc::new(Self { store, data_dir, sink, server: tokio::sync::Mutex::new(None), rt: Arc::new(Mutex::new(Runtime::default())) })
+        Arc::new(Self { workspace_gate: Default::default(), store, data_dir, sink, server: tokio::sync::Mutex::new(None), rt: Arc::new(Mutex::new(Runtime::default())) })
     }
 
     pub fn store(&self) -> &Arc<Mutex<Store>> {
@@ -362,6 +363,7 @@ impl Engine {
 
     /// 派发消息：首轮 / 追问 / 纠偏 / 新上下文。
     pub async fn dispatch(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
+        let _guard = self.workspace_gate.read().await;
         let text = input.text.trim().to_string();
         if text.is_empty() {
             return Err(EngineError::Invalid("消息不能为空".into()));
@@ -496,8 +498,44 @@ impl Engine {
         Ok(())
     }
 
+    /// 与派发和删除互斥，避免继续使用迁移前的 cwd 或临时线程。
+    pub async fn promote_scratch(&self, id: &str, project_id: Option<&str>) -> Result<Task> {
+        let _guard = self.workspace_gate.write().await;
+        let mut store = lock(&self.store);
+        let task = store.get_task(id)?;
+        let session = store.current_session(id)?;
+        let src = self.data_dir.join("scratch").join(&task.id);
+        let dst = self.data_dir.join("tasks").join(&task.id);
+        if !task.scratch || session.workspace_mode != WorkspaceMode::ScratchDir
+            || session.cwd.as_deref().map(Path::new) != Some(src.as_path())
+            || !src.is_dir() || src.is_symlink() || dst.symlink_metadata().is_ok() {
+            return Err(EngineError::Invalid("临时目录不可用或目标目录已存在".into()));
+        }
+        store.ensure_task_idle(id)?;
+        std::fs::create_dir_all(self.data_dir.join("tasks"))
+            .and_then(|_| std::fs::rename(&src, &dst))
+            .map_err(|e| EngineError::Invalid(format!("迁移临时目录失败：{e}")))?;
+        let task = match store.promote_scratch(id, project_id, &dst.to_string_lossy()) {
+            Ok(task) => task,
+            Err(e) => {
+                std::fs::rename(&dst, &src).map_err(|rollback| EngineError::Invalid(
+                    format!("{e}，回滚失败：{rollback}，文件位于 {}", dst.display())))?;
+                return Err(e.into());
+            }
+        };
+        let updated = store.current_session(id)?;
+        drop(store);
+        if let Some(tid) = session.engine_thread_id {
+            lock(&self.rt).threads.remove(&tid);
+        }
+        self.emit(EngineEvent::SessionUpdated { task_id: id.into(), session: updated });
+        self.emit(EngineEvent::TaskUpdated { task: task.clone() });
+        Ok(task)
+    }
+
     /// 关闭 / 删除任务：临时会话彻底净场（删目录），普通任务写墓碑；隔离 worktree 无未提交改动时释放。
     pub async fn delete_task(self: &Arc<Self>, task_id: &str) -> Result<Option<String>> {
+        let _guard = self.workspace_gate.read().await;
         let _ = self.interrupt(task_id).await;
         let (task, sessions) = {
             let st = lock(&self.store);
@@ -511,7 +549,12 @@ impl Engine {
             let Some(cwd) = s.cwd.as_deref().map(PathBuf::from) else { continue };
             match s.workspace_mode {
                 WorkspaceMode::ScratchDir => {
-                    let _ = std::fs::remove_dir_all(&cwd);
+                    // 旧版本转正只更新了任务标记，仍可能留下 scratch_dir。
+                    if task.scratch && cwd == self.data_dir.join("scratch").join(task_id) {
+                        let _ = std::fs::remove_dir_all(&cwd);
+                    } else {
+                        kept = Some(format!("已保留工作目录：{}", cwd.display()));
+                    }
                 }
                 WorkspaceMode::Worktree => {
                     let root = task.project_id.as_deref().and_then(|p| lock(&self.store).get_project(p).ok()).and_then(|p| p.local_path);
@@ -809,6 +852,33 @@ fn slugify(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn promotion_moves_files_rolls_back_and_preserves_on_delete() {
+        let mut store = Store::open_in_memory().unwrap();
+        let sc = store.create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+        let id = &sc.task.id;
+        let root = std::env::temp_dir().join(id);
+        let src = root.join("scratch").join(id);
+        let dst = root.join("tasks").join(id);
+        let engine = Engine::new(Arc::new(Mutex::new(store)), root.clone(), Arc::new(|_| {}));
+        engine.prepare_workspace(&sc.task, &sc.sessions[0]).unwrap();
+        lock(engine.store()).set_session_thread(&sc.sessions[0].id, "temporary").unwrap();
+        std::fs::write(src.join("note"), "keep").unwrap();
+        assert!(engine.promote_scratch(id, Some("missing")).await.is_err());
+        assert!(src.join("note").exists() && !dst.exists());
+        std::fs::create_dir_all(&dst).unwrap();
+        assert!(engine.promote_scratch(id, None).await.is_err());
+        std::fs::remove_dir(&dst).unwrap();
+        assert!(!engine.promote_scratch(id, None).await.unwrap().scratch);
+        let session = lock(engine.store()).current_session(id).unwrap();
+        assert_eq!(session.cwd.as_deref().map(Path::new), Some(dst.as_path()));
+        assert_eq!(session.workspace_mode, WorkspaceMode::InPlace);
+        assert!(session.engine_thread_id.is_none() && !src.exists() && dst.join(".git").is_dir());
+        engine.delete_task(id).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("note")).unwrap(), "keep");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn titles_and_slugs() {

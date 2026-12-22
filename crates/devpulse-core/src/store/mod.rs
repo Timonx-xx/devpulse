@@ -332,13 +332,30 @@ impl Store {
         Ok(())
     }
 
+    pub fn ensure_task_idle(&self, id: &str) -> Result<()> {
+        let busy: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s LEFT JOIN turns t ON t.session_id=s.id
+             WHERE s.task_id=?1 AND (s.status IN ('running','waiting_input') OR t.status IN ('queued','running','waiting_input')))",
+            [id], |r| r.get(0))?;
+        if busy { return Err(StoreError::Invalid("请等待回合结束再转正".into())); }
+        Ok(())
+    }
+
     /// 临时会话“转正”：之后的写入开始进入同步日志，并补记当前快照。
-    pub fn promote_scratch(&mut self, id: &str, project_id: Option<&str>) -> Result<Task> {
+    pub fn promote_scratch(&mut self, id: &str, project_id: Option<&str>, cwd: &str) -> Result<Task> {
+        self.ensure_task_idle(id)?;
         let tx = self.conn.transaction()?;
         let now = now_ms();
-        tx.execute(
-            "UPDATE tasks SET scratch=0, project_id=COALESCE(?3, project_id), updated_at=?1, rev=rev+1 WHERE id=?2 AND scratch=1",
+        if tx.execute(
+            "UPDATE tasks SET scratch=0, project_id=COALESCE(?3, project_id), updated_at=?1, rev=rev+1 WHERE id=?2 AND scratch=1 AND deleted_at IS NULL",
             params![now, id, project_id],
+        )? != 1 {
+            return Err(StoreError::Invalid("只能转换临时任务".into()));
+        }
+        tx.execute(
+            "UPDATE sessions SET workspace_mode='in_place', cwd=?1, engine_thread_id=NULL, updated_at=?2, rev=rev+1
+             WHERE task_id=?3 AND workspace_mode='scratch_dir'",
+            params![cwd, now, id],
         )?;
         let rev: i64 = tx.query_row("SELECT rev FROM tasks WHERE id=?1", [id], |r| r.get(0))?;
         log_change(&tx, "task", id, "upsert", rev, &self.device_id)?;
@@ -363,8 +380,9 @@ impl Store {
                 log_change(&tx, "turn_item", &iid, "insert", 1, &self.device_id)?;
             }
         }
+        let task = tx.query_row(&format!("{TASK_SELECT} WHERE id=?1"), [id], task_from_row)?;
         tx.commit()?;
-        self.get_task(id)
+        Ok(task)
     }
 
     // ---------------------------------------------------------------- sessions

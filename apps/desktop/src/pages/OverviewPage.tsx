@@ -17,11 +17,11 @@ export function OverviewPage() {
   const attention = live.filter((t) => t.status === "attention");
   const working = live.filter((t) => t.status === "active");
   const done = live.filter((t) => t.status === "done").slice(0, 5);
-  const pname = (id: string | null) => projects.find((p) => p.id === id)?.name ?? (id ? "" : "临时会话");
+  const pname = (id: string | null) => projects.find((p) => p.id === id)?.name ?? "独立任务";
   const Row = ({ t }: { t: (typeof tasks)[number] }) => (
     <button className="ov-row" onClick={() => actions.go({ kind: "task", id: t.id })}>
       <span className="ov-t">{t.title}</span>
-      <span className="muted small">{pname(t.project_id)} · {timeAgo(t.last_activity_at)}</span>
+      <span className="muted small">{t.scratch ? "临时会话" : pname(t.project_id)} · {timeAgo(t.last_activity_at)}</span>
     </button>
   );
   return (

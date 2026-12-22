@@ -59,6 +59,17 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id, seq);
 "#;
 
+// 旧库保留原表，令牌按签发时间统一计算绝对有效期。
+const ACCESS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS disabled_users(user_id TEXT PRIMARY KEY REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS login_failures(
+  username TEXT PRIMARY KEY COLLATE NOCASE, attempts INTEGER NOT NULL, until_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_created ON tokens(created_at);
+CREATE INDEX IF NOT EXISTS idx_login_until ON login_failures(until_ms);
+";
+const TOKEN_TTL: i64 = 30 * 86_400_000;
+const LOGIN_WINDOW: i64 = 60_000;
 const ONLINE_WINDOW_MS: i64 = 90_000;
 
 #[derive(Clone)]
@@ -66,6 +77,7 @@ struct Hub {
     db: Arc<Mutex<Connection>>,
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -100,6 +112,14 @@ impl User {
     }
 }
 
+fn bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
+    headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "未登录".into()))
+}
+
 fn sha(s: &str) -> String {
     Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -114,6 +134,7 @@ impl Hub {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(ACCESS_SCHEMA)?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true)?;
         Ok(Self { db: Arc::new(Mutex::new(conn)) })
     }
@@ -123,17 +144,17 @@ impl Hub {
     }
 
     fn auth(&self, headers: &HeaderMap) -> Result<User, ApiError> {
-        let token = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "未登录".into()))?;
-        let db = self.db();
+        self.auth_db(&self.db(), headers)
+    }
+
+    fn auth_db(&self, db: &Connection, headers: &HeaderMap) -> Result<User, ApiError> {
+        let token = bearer(headers)?;
         let now = now_ms();
         let u = db
             .query_row(
-                "SELECT u.id,u.username,u.display_name,u.role FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?1",
-                [sha(token)],
+                "SELECT u.id,u.username,u.display_name,u.role FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?1
+                 AND t.created_at>?2 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+                params![sha(token), now-TOKEN_TTL],
                 |r| Ok(User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? }),
             )
             .optional()?
@@ -146,6 +167,7 @@ impl Hub {
     fn issue_token(&self, db: &Connection, user_id: &str, device: Option<&str>) -> rusqlite::Result<String> {
         let token = random_token();
         let now = now_ms();
+        db.execute("DELETE FROM tokens WHERE created_at<=?1", [now-TOKEN_TTL])?;
         db.execute(
             "INSERT INTO tokens(token_hash,user_id,device,created_at,last_seen) VALUES (?1,?2,?3,?4,?4)",
             params![sha(&token), user_id, device, now],
@@ -184,11 +206,22 @@ struct SetupReq {
     invite_code: String,
 }
 
-fn create_user(hub: &Hub, req: &SetupReq, role: &str) -> Result<Json<Value>, ApiError> {
+fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, ApiError> {
     let username = valid_username(&req.username)?;
     let hash = hash_password(&req.password)?;
     let display = if req.display_name.trim().is_empty() { username.clone() } else { req.display_name.trim().to_string() };
-    let db = hub.db();
+    let mut conn = hub.db();
+    let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let role: String = if setup {
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get::<_,bool>(0))? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "团队中心已初始化".into()));
+        }
+        "admin".into()
+    } else {
+        db.query_row("UPDATE invites SET used=used+1 WHERE code=?1 AND used<max_uses AND expires_at>?2 RETURNING role",
+            params![req.invite_code.trim(), now_ms()], |r| r.get(0)).optional()?
+            .ok_or_else(|| bad("邀请码无效、已用完或已过期"))?
+    };
     let id = new_id();
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE username=?1)", [&username], |r| r.get(0))?;
     if exists {
@@ -199,7 +232,8 @@ fn create_user(hub: &Hub, req: &SetupReq, role: &str) -> Result<Json<Value>, Api
         params![id, username, display, hash, role, now_ms()],
     )?;
     let token = hub.issue_token(&db, &id, req.device.as_deref())?;
-    let user = User { id, username, display_name: display, role: role.into() };
+    db.commit()?;
+    let user = User { id, username, display_name: display, role };
     Ok(Json(json!({"token": token, "user": user.json()})))
 }
 
@@ -213,27 +247,14 @@ async fn setup(State(hub): State<Hub>, Json(req): Json<SetupReq>) -> ApiResult {
     if users > 0 {
         return Err(ApiError(StatusCode::FORBIDDEN, "团队中心已初始化，请登录或使用邀请码加入".into()));
     }
-    create_user(&hub, &req, "admin")
+    create_user(&hub, &req, true)
 }
 
 async fn register(State(hub): State<Hub>, Json(req): Json<SetupReq>) -> ApiResult {
-    let code = req.invite_code.trim().to_string();
-    let role: String = {
-        let db = hub.db();
-        let inv = db
-            .query_row("SELECT role,max_uses,used,expires_at FROM invites WHERE code=?1", [&code], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
-            })
-            .optional()?
-            .ok_or_else(|| bad("邀请码无效"))?;
-        if inv.2 >= inv.1 || inv.3 < now_ms() {
-            return Err(bad("邀请码已用完或已过期"));
-        }
-        inv.0
-    };
-    let res = create_user(&hub, &req, &role)?;
-    hub.db().execute("UPDATE invites SET used=used+1 WHERE code=?1", [&code])?;
-    Ok(res)
+    let valid: bool = hub.db().query_row("SELECT EXISTS(SELECT 1 FROM invites WHERE code=?1 AND used<max_uses AND expires_at>?2)",
+        params![req.invite_code.trim(), now_ms()], |r| r.get(0))?;
+    if !valid { return Err(bad("邀请码无效、已用完或已过期")); }
+    create_user(&hub, &req, false)
 }
 
 #[derive(Deserialize)]
@@ -245,9 +266,18 @@ struct LoginReq {
 
 async fn login(State(hub): State<Hub>, Json(req): Json<LoginReq>) -> ApiResult {
     let db = hub.db();
+    let name = valid_username(&req.username)?;
+    let now = now_ms();
+    db.execute("DELETE FROM login_failures WHERE until_ms<=?1", [now])?;
+    let attempts: i64 = db.query_row("INSERT INTO login_failures VALUES (?1,1,?2)
+        ON CONFLICT(username) DO UPDATE SET attempts=attempts+1 RETURNING attempts",
+        params![name, now+LOGIN_WINDOW], |r| r.get(0))?;
+    if attempts > 5 {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "登录尝试过多，请稍后重试".into()));
+    }
     let row = db
         .query_row(
-            "SELECT id,username,display_name,role,password_hash FROM users WHERE username=?1",
+            "SELECT id,username,display_name,role,password_hash FROM users WHERE username=?1 AND id NOT IN (SELECT user_id FROM disabled_users)",
             [req.username.trim()],
             |r| Ok((User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? }, r.get::<_, String>(4)?)),
         )
@@ -256,6 +286,7 @@ async fn login(State(hub): State<Hub>, Json(req): Json<LoginReq>) -> ApiResult {
     let (user, hash) = row.ok_or_else(denied)?;
     let parsed = PasswordHash::new(&hash).map_err(|_| denied())?;
     Argon2::default().verify_password(req.password.as_bytes(), &parsed).map_err(|_| denied())?;
+    db.execute("DELETE FROM login_failures WHERE username=?1", [&name])?;
     let token = hub.issue_token(&db, &user.id, req.device.as_deref())?;
     Ok(Json(json!({"token": token, "user": user.json()})))
 }
@@ -264,17 +295,62 @@ async fn me(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     Ok(Json(json!({"user": hub.auth(&headers)?.json()})))
 }
 
+async fn logout(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let db = hub.db();
+    hub.auth_db(&db, &headers)?;
+    let token = bearer(&headers)?;
+    db.execute("DELETE FROM tokens WHERE token_hash=?1", [sha(token)])?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+struct MemberUpdate {
+    role: Option<String>,
+    disabled: Option<bool>,
+    #[serde(default)]
+    revoke: bool,
+}
+
+async fn update_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<MemberUpdate>) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    require_admin(&actor)?;
+    if actor.id == id {
+        return Err(bad("不能修改自己"));
+    }
+    let old: String = tx.query_row("SELECT role FROM users WHERE id=?1", [&id], |r| r.get(0))
+        .optional()?.ok_or_else(|| bad("成员不存在"))?;
+    let role = req.role.as_deref().unwrap_or(&old);
+    if !matches!(role, "admin" | "member") { return Err(bad("未知角色")); }
+    tx.execute("UPDATE users SET role=?1 WHERE id=?2", params![role,id])?;
+    match req.disabled {
+        Some(true) => { tx.execute("INSERT OR IGNORE INTO disabled_users VALUES (?1)", [&id])?; }
+        Some(false) => { tx.execute("DELETE FROM disabled_users WHERE user_id=?1", [&id])?; }
+        None => {}
+    }
+    if req.disabled == Some(true) || role != old || req.revoke {
+        tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
+        tx.execute("UPDATE users SET last_seen=NULL WHERE id=?1", [&id])?;
+    }
+    if req.disabled == Some(true) || role == "member" {
+        tx.execute("UPDATE invites SET expires_at=MIN(expires_at,?1) WHERE created_by=?2", params![now_ms(),id])?;
+    }
+    tx.commit()?;
+    Ok(Json(json!({"ok":true})))
+}
+
 async fn contacts(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     hub.auth(&headers)?;
     let db = hub.db();
     let now = now_ms();
-    let mut st = db.prepare("SELECT id,username,display_name,role,last_seen FROM users ORDER BY display_name COLLATE NOCASE")?;
+    let mut st = db.prepare("SELECT id,username,display_name,role,last_seen,id IN (SELECT user_id FROM disabled_users) FROM users ORDER BY display_name COLLATE NOCASE")?;
     let users: Vec<Value> = st
         .query_map([], |r| {
             let last: Option<i64> = r.get(4)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?, "username": r.get::<_, String>(1)?, "display_name": r.get::<_, String>(2)?,
-                "role": r.get::<_, String>(3)?, "last_seen": last, "online": last.is_some_and(|l| now - l < ONLINE_WINDOW_MS),
+                "role": r.get::<_, String>(3)?, "disabled": r.get::<_,bool>(5)?, "last_seen": last, "online": last.is_some_and(|l| now - l < ONLINE_WINDOW_MS),
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -308,7 +384,8 @@ fn require_admin(u: &User) -> Result<(), ApiError> {
 }
 
 async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<InviteReq>) -> ApiResult {
-    let u = hub.auth(&headers)?;
+    let db = hub.db();
+    let u = hub.auth_db(&db, &headers)?;
     require_admin(&u)?;
     if !["admin", "member"].contains(&req.role.as_str()) {
         return Err(bad("未知角色"));
@@ -316,17 +393,17 @@ async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Js
     let code = uuid::Uuid::new_v4().simple().to_string()[..10].to_uppercase();
     let now = now_ms();
     let expires = now + req.ttl_hours.clamp(1, 24 * 30) * 3_600_000;
-    hub.db().execute(
+    db.execute(
         "INSERT INTO invites(code,created_by,role,max_uses,expires_at,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![code, u.id, req.role, req.max_uses.clamp(1, 100), expires, now],
     )?;
-    Ok(Json(json!({"invite": {"code": code, "role": req.role, "max_uses": req.max_uses, "used": 0, "expires_at": expires}})))
+    Ok(Json(json!({"invite": {"code": code, "role": req.role, "max_uses": req.max_uses.clamp(1,100), "used": 0, "expires_at": expires}})))
 }
 
 async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    let u = hub.auth(&headers)?;
-    require_admin(&u)?;
     let db = hub.db();
+    let u = hub.auth_db(&db, &headers)?;
+    require_admin(&u)?;
     let mut st = db.prepare("SELECT code,role,max_uses,used,expires_at FROM invites ORDER BY created_at DESC LIMIT 50")?;
     let v: Vec<Value> = st
         .query_map([], |r| {
@@ -390,15 +467,16 @@ fn push_event(db: &Connection, user_id: &str, actor: &str, kind: &str, ref_id: &
 }
 
 async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<NewCapsule>) -> ApiResult {
-    let u = hub.auth(&headers)?;
+    let mut conn = hub.db();
+    let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let u = hub.auth_db(&db, &headers)?;
     let title = req.title.trim();
     if title.is_empty() {
         return Err(bad("标题不能为空"));
     }
-    let db = hub.db();
-    let to_exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [&req.to_user], |r| r.get(0))?;
-    if !to_exists {
-        return Err(bad("接收人不存在"));
+    let to_exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND id NOT IN (SELECT user_id FROM disabled_users))", [&req.to_user], |r| r.get(0))?;
+    if !to_exists || req.to_user == u.id {
+        return Err(bad("请选择其他已启用成员"));
     }
     let no: i64 = db.query_row("SELECT COALESCE(MAX(no),0)+1 FROM capsules", [], |r| r.get(0))?;
     let id = new_id();
@@ -409,6 +487,7 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     )?;
     push_event(&db, &req.to_user, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?;
     let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
+    db.commit()?;
     Ok(Json(json!({"capsule": c})))
 }
 
@@ -417,7 +496,7 @@ fn load_capsule(db: &Connection, id: &str, user: &User) -> Result<Value, ApiErro
         .query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [id], capsule_row)
         .optional()?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "胶囊不存在".into()))?;
-    if c["from_user"] != user.id.as_str() && c["to_user"] != user.id.as_str() && user.role != "admin" {
+    if c["from_user"] != user.id.as_str() && c["to_user"] != user.id.as_str() {
         return Err(ApiError(StatusCode::FORBIDDEN, "无权查看".into()));
     }
     Ok(c)
@@ -444,14 +523,20 @@ struct StatusReq {
 }
 
 async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<StatusReq>) -> ApiResult {
-    let u = hub.auth(&headers)?;
+    let mut conn = hub.db();
+    let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let u = hub.auth_db(&db, &headers)?;
     if !["open", "accepted", "done", "declined"].contains(&req.status.as_str()) {
         return Err(bad("未知状态"));
     }
-    let db = hub.db();
     let c = load_capsule(&db, &id, &u)?;
-    if c["to_user"] != u.id.as_str() && c["from_user"] != u.id.as_str() {
-        return Err(ApiError(StatusCode::FORBIDDEN, "只有收发双方可以变更状态".into()));
+    let allowed = match (c["status"].as_str(), req.status.as_str()) {
+        (Some("open"), "accepted" | "declined") | (Some("accepted"), "done") => c["to_user"] == u.id,
+        (Some("done" | "declined"), "open") => c["from_user"] == u.id,
+        _ => false,
+    };
+    if !allowed {
+        return Err(ApiError(StatusCode::FORBIDDEN, "当前状态或收发身份不允许此操作".into()));
     }
     let now = now_ms();
     db.execute("UPDATE capsules SET status=?1, updated_at=?2 WHERE id=?3", params![req.status, now, id])?;
@@ -467,6 +552,7 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         _ => "重新打开",
     };
     push_event(&db, &other, &u.id, "capsule_status", &id, &format!("#H-{} {label}", c["no"]), &format!("{}：{}", u.display_name, c["title"].as_str().unwrap_or("")))?;
+    db.commit()?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -476,12 +562,13 @@ struct CommentReq {
 }
 
 async fn capsule_comment(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<CommentReq>) -> ApiResult {
-    let u = hub.auth(&headers)?;
+    let mut conn = hub.db();
+    let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let u = hub.auth_db(&db, &headers)?;
     let body = req.body.trim();
     if body.is_empty() {
         return Err(bad("回复不能为空"));
     }
-    let db = hub.db();
     let c = load_capsule(&db, &id, &u)?;
     let now = now_ms();
     db.execute(
@@ -492,6 +579,7 @@ async fn capsule_comment(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
     for target in [c["to_user"].as_str(), c["from_user"].as_str()].into_iter().flatten() {
         push_event(&db, target, &u.id, "capsule_comment", &id, &format!("#H-{} 新回复", c["no"]), &format!("{}：{body}", u.display_name))?;
     }
+    db.commit()?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -514,12 +602,12 @@ struct SyncTask {
 }
 
 async fn sync_tasks(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<SyncReq>) -> ApiResult {
-    let u = hub.auth(&headers)?;
     if req.tasks.len() > 500 {
         return Err(bad("单次最多同步 500 条"));
     }
     let mut db = hub.db();
     let tx = db.transaction()?;
+    let u = hub.auth_db(&tx, &headers)?;
     let now = now_ms();
     // 本设备的快照为全量：先删本设备旧行再写入（已删除任务随之消失）
     tx.execute("DELETE FROM team_tasks WHERE user_id=?1 AND device IS ?2", params![u.id, req.device])?;
@@ -541,7 +629,7 @@ async fn team_tasks(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let db = hub.db();
     let mut st = db.prepare(
         "SELECT t.user_id,u.display_name,t.id,t.title,t.status,t.project_name,t.project_remote,t.last_activity_at,t.device
-         FROM team_tasks t JOIN users u ON u.id=t.user_id WHERE t.archived=0 ORDER BY t.last_activity_at DESC LIMIT 300",
+         FROM team_tasks t JOIN users u ON u.id=t.user_id WHERE t.archived=0 AND u.id NOT IN (SELECT user_id FROM disabled_users) ORDER BY t.last_activity_at DESC LIMIT 300",
     )?;
     let v: Vec<Value> = st
         .query_map([], |r| {
@@ -585,6 +673,8 @@ fn app(hub: Hub) -> Router {
         .route("/api/setup", post(setup))
         .route("/api/register", post(register))
         .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/members/{id}", post(update_member))
         .route("/api/me", get(me))
         .route("/api/contacts", get(contacts))
         .route("/api/invites", get(list_invites).post(create_invite))
@@ -641,5 +731,108 @@ fn cleans_legacy_task_and_capsule_remotes() {
     for table in ["team_tasks", "capsules"] {
         let value: String = db.query_row(&format!("SELECT project_remote FROM {table}"), [], |r| r.get(0)).unwrap();
         assert_eq!(value, "https://example.org/demo");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hub() -> Hub {
+        Hub::open(std::path::Path::new(":memory:")).unwrap()
+    }
+
+    fn signup(name: &str) -> SetupReq {
+        serde_json::from_value(json!({"username":name,"password":"changeme","invite_code":"changeme"})).unwrap()
+    }
+
+    fn headers(token: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        h
+    }
+
+    fn seed(h: &Hub, id: &str, role: &str) -> HeaderMap {
+        let db = h.db();
+        db.execute("INSERT INTO users VALUES (?1,?1,?1,'changeme',?2,0,NULL)", params![id,role]).unwrap();
+        headers(&h.issue_token(&db,id,None).unwrap())
+    }
+
+    #[test]
+    fn single_use_invite_rolls_back_and_has_one_winner() {
+        let h = hub();
+        seed(&h,"owner","admin");
+        h.db().execute("INSERT INTO invites VALUES ('changeme','owner','member',1,0,?1,0)", [now_ms()+60000]).unwrap();
+        assert_eq!(create_user(&h,&signup("owner"),false).unwrap_err().0,StatusCode::CONFLICT);
+        let workers = ["alice","bob"].map(|name| {
+            let h = h.clone();
+            std::thread::spawn(move || create_user(&h,&signup(name),false).is_ok())
+        });
+        assert_eq!(workers.into_iter().map(|w| w.join().unwrap() as usize).sum::<usize>(),1);
+        assert_eq!(h.db().query_row("SELECT used FROM invites", [], |r| r.get::<_,i64>(0)).unwrap(),1);
+    }
+
+    #[tokio::test]
+    async fn admin_controls_and_token_lifetime() {
+        let h = hub();
+        let admin = seed(&h,"owner","admin");
+        let member = seed(&h,"alice","member");
+        let edit = |actor, id: &str, v| update_member(State(h.clone()),actor,Path(id.to_owned()),Json(serde_json::from_value(v).unwrap()));
+        assert_eq!(edit(member.clone(),"owner",json!({"disabled":true})).await.unwrap_err().0,StatusCode::FORBIDDEN);
+        assert!(edit(admin.clone(),"owner",json!({"role":"member"})).await.is_err());
+        let _ = edit(admin.clone(),"alice",json!({"disabled":true})).await.unwrap();
+        let _ = edit(admin.clone(),"alice",json!({"disabled":false})).await.unwrap();
+        assert!(h.auth(&member).is_err());
+        let issue = || headers(&h.issue_token(&h.db(),"alice",None).unwrap());
+        let other = issue();
+        let _ = edit(admin.clone(),"alice",json!({"role":"admin"})).await.unwrap();
+        assert!(h.auth(&other).is_err());
+        let other = issue();
+        assert_eq!(h.auth(&other).unwrap().role,"admin");
+        let _ = edit(admin.clone(),"alice",json!({"revoke":true})).await.unwrap();
+        assert!(h.auth(&other).is_err());
+        let _ = logout(State(h.clone()),admin.clone()).await.unwrap();
+        assert!(h.auth(&admin).is_err());
+        let expired = issue();
+        h.db().execute("UPDATE tokens SET created_at=?1",[now_ms()-TOKEN_TTL]).unwrap();
+        assert!(h.auth(&expired).is_err());
+    }
+
+    #[tokio::test]
+    async fn throttle_case_insensitive_and_reset() {
+        let h = hub();
+        let attempt = |name: &str| login(State(h.clone()), Json(LoginReq {
+            username:name.into(),password:"changeme".into(),device:None
+        }));
+        for _ in 0..5 {
+            assert_eq!(attempt("Alice").await.unwrap_err().0,StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(attempt(" alice ").await.unwrap_err().0,StatusCode::TOO_MANY_REQUESTS);
+        h.db().execute("UPDATE login_failures SET until_ms=0",[]).unwrap();
+        let _ = create_user(&h,&signup("alice"),true).unwrap();
+        let _ = attempt("alice").await.unwrap();
+        assert_eq!(h.db().query_row("SELECT COUNT(*) FROM login_failures",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[tokio::test]
+    async fn capsule_participants_and_transitions() {
+        let h = hub();
+        let outsider = seed(&h,"owner","admin");
+        let sender = seed(&h,"alice","member");
+        let receiver = seed(&h,"bob","member");
+        let req = serde_json::from_value(json!({"to_user":"bob","title":"demo"})).unwrap();
+        let result = create_capsule(State(h.clone()),sender.clone(),Json(req)).await.unwrap();
+        let id = result["capsule"]["id"].as_str().unwrap().to_owned();
+        let change = |actor, status: &str| capsule_status(State(h.clone()),actor,Path(id.clone()),Json(StatusReq {status:status.into()}));
+        assert!(get_capsule(State(h.clone()),outsider.clone(),Path(id.clone())).await.is_err());
+        assert!(capsule_comment(State(h.clone()),outsider,Path(id.clone()),Json(CommentReq{body:"x".into()})).await.is_err());
+        assert!(change(sender.clone(),"accepted").await.is_err());
+        assert!(change(receiver.clone(),"done").await.is_err());
+        assert!(change(receiver.clone(),"declined").await.is_ok());
+        assert!(change(receiver.clone(),"open").await.is_err());
+        assert!(change(sender.clone(),"open").await.is_ok());
+        assert!(change(receiver.clone(),"accepted").await.is_ok());
+        assert!(change(sender,"done").await.is_err());
+        assert!(change(receiver,"done").await.is_ok());
     }
 }
