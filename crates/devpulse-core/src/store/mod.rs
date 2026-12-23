@@ -298,11 +298,20 @@ impl Store {
         } else {
             WorkspaceMode::Worktree
         };
+        let engine = input
+            .engine
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_ENGINE);
+        if !valid_engine_id(engine) {
+            return Err(StoreError::Invalid(format!("非法的 Agent ID：{engine}")));
+        }
         let session_id = new_id();
         tx.execute(
             "INSERT INTO sessions(id,task_id,engine,exec_device,workspace_mode,status,created_at,updated_at,origin_device)
-             VALUES (?1,?2,'codex',?3,?4,'idle',?5,?5,?3)",
-            params![session_id, task_id, self.device_id, mode.as_str(), now],
+             VALUES (?1,?2,?3,?4,?5,'idle',?6,?6,?4)",
+            params![session_id, task_id, engine, self.device_id, mode.as_str(), now],
         )?;
         if !input.scratch {
             log_change(&tx, "task", &task_id, "upsert", 1, &self.device_id)?;
@@ -565,7 +574,7 @@ impl Store {
     pub fn sessions_of(&self, task_id: &str) -> Result<Vec<Session>> {
         let mut st = self
             .conn
-            .prepare(&format!("{SESSION_SELECT} WHERE task_id=?1 AND deleted_at IS NULL ORDER BY created_at"))?;
+            .prepare(&format!("{SESSION_SELECT} WHERE task_id=?1 AND deleted_at IS NULL ORDER BY created_at, id"))?;
         let rows = st.query_map([task_id], session_from_row)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -575,6 +584,40 @@ impl Store {
         self.sessions_of(task_id)?
             .pop()
             .ok_or_else(|| StoreError::NotFound(format!("session of task {task_id}")))
+    }
+
+    /// 切换任务执行 Agent：保留当前工作区（目录、分支与基线），新建一条归属新 Agent 的会话。
+    pub fn add_session_for_agent(&mut self, task_id: &str, engine: &str) -> Result<Session> {
+        let engine = engine.trim();
+        if !valid_engine_id(engine) {
+            return Err(StoreError::Invalid(format!("非法的 Agent ID：{engine}")));
+        }
+        self.ensure_local_exec(task_id)?;
+        let prev = self.current_session(task_id)?;
+        let task = self.get_task(task_id)?;
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        let session_id = new_id();
+        tx.execute(
+            "INSERT INTO sessions(id,task_id,engine,exec_device,workspace_mode,cwd,branch,base_commit,status,created_at,updated_at,origin_device)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'idle',?9,?9,?4)",
+            params![
+                session_id,
+                task_id,
+                engine,
+                self.device_id,
+                prev.workspace_mode.as_str(),
+                prev.cwd,
+                prev.branch,
+                prev.base_commit,
+                now,
+            ],
+        )?;
+        if !task.scratch {
+            log_change(&tx, "session", &session_id, "upsert", 1, &self.device_id)?;
+        }
+        tx.commit()?;
+        self.get_session(&session_id)
     }
 
     pub fn set_session_workspace(
@@ -965,7 +1008,7 @@ fn session_from_row(r: &Row) -> rusqlite::Result<Session> {
     Ok(Session {
         id: r.get(0)?,
         task_id: r.get(1)?,
-        engine: enum_col!(r, 2, Engine),
+        engine: r.get(2)?,
         engine_thread_id: r.get(3)?,
         exec_device: r.get(4)?,
         workspace_mode: enum_col!(r, 5, WorkspaceMode),

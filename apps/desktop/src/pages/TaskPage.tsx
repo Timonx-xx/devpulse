@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
+import { agentDisplayName } from "../agent";
 import { api, type FileStat, type HookFinding, type TaskDetail, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
@@ -8,7 +9,7 @@ import { confirmDialog, promptDialog } from "../components/Modals";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
 import { AttachStrip, useAttachments } from "../components/Attach";
-import { ModelPicker } from "../components/ModelPicker";
+import { AgentPicker, ModelPicker, type ModelChoice } from "../components/ModelPicker";
 import { fmtTok } from "../time";
 import { Icon } from "../components/Icon";
 import { Menu, MenuItem } from "../components/Menu";
@@ -22,6 +23,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const live = useStore((s) => liveOf(s, taskId));
   const pending = useStore((s) => s.pendingApprovals);
   const projects = useStore((s) => s.projects);
+  const agents = useStore((s) => s.agents);
   const [panel, setPanel] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -66,6 +68,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
           {task.title}
         </div>
         <div className="crumb">
+          <span>{agentDisplayName(session.engine, agents)}</span>
+          <i />
           {task.scratch ? "临时会话" : project?.name ?? "独立任务"}
           {session.branch && <><i /><code>{session.branch}</code></>}
           <i />
@@ -115,7 +119,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             {!foreign && detail.turns.length === 0 && <div className="empty"><span className="shimmer">准备工作区…</span></div>}
           </div>
         </div>
-        {!foreign && <Composer taskId={task.id} running={running} />}
+        {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} />}
       </div>
       {panel && !foreign && <ChangesPanel detail={detail} tick={live.diffTick} onClose={() => setPanel(false)} />}
     </div>
@@ -394,7 +398,8 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   const [busy, setBusy] = useState(false);
   const params = payload.params ?? {};
   const isPermissions = payload.method === "item/permissions/requestApproval";
-  const isCmd = payload.method?.includes("commandExecution");
+  const isAcp = payload.method === "session/request_permission";
+  const isCmd = payload.method?.includes("commandExecution") || isAcp;
   const respond = async (d: string) => {
     setBusy(true);
     try {
@@ -407,7 +412,7 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   };
   return (
     <div className={"approval" + (active ? " active" : "")}>
-      <div className="approval-h"><Icon name="shield" />{isCmd ? "请求执行命令" : payload.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限"}</div>
+      <div className="approval-h"><Icon name="shield" />{isAcp ? "ACP 权限请求" : isCmd ? "请求执行命令" : payload.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限"}</div>
       {isCmd && <pre className="out">{params.command}</pre>}
       {isPermissions && <pre className="out">{JSON.stringify(params.permissions ?? {}, null, 2)}</pre>}
       {params.reason && <div className="muted small">原因：{params.reason}</div>}
@@ -425,12 +430,31 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   );
 }
 
-function Composer({ taskId, running }: { taskId: string; running: boolean }) {
+function Composer({ taskId, sessionEngine, running }: { taskId: string; sessionEngine: string; running: boolean }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const settings = useStore((s) => s.settings);
+  const agents = useStore((s) => s.agents);
+  const [agentId, setAgentId] = useState<string>(sessionEngine);
+  const [modelChoice, setModelChoice] = useState<ModelChoice>(() => {
+    const cfg = agents.find((a) => a.id === sessionEngine);
+    return {
+      model: cfg?.default_model ?? (sessionEngine === "codex" ? settings?.model ?? null : null),
+      effort: cfg?.default_effort ?? (sessionEngine === "codex" ? settings?.effort ?? null : null),
+    };
+  });
   const att = useAttachments();
   const dock = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setAgentId(sessionEngine);
+    const cfg = agents.find((a) => a.id === sessionEngine);
+    setModelChoice({
+      model: cfg?.default_model ?? (sessionEngine === "codex" ? settings?.model ?? null : null),
+      effort: cfg?.default_effort ?? (sessionEngine === "codex" ? settings?.effort ?? null : null),
+    });
+  }, [taskId, sessionEngine]);
+
   // 输入框悬浮在对话之上：把实时高度写给滚动区做底部留白
   useLayoutEffect(() => {
     const el = dock.current!;
@@ -444,12 +468,40 @@ function Composer({ taskId, running }: { taskId: string; running: boolean }) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  const onSelectAgent = (nextId: string) => {
+    setAgentId(nextId);
+    const cfg = agents.find((a) => a.id === nextId);
+    setModelChoice({
+      model: cfg?.default_model ?? (nextId === "codex" ? settings?.model ?? null : null),
+      effort: cfg?.default_effort ?? (nextId === "codex" ? settings?.effort ?? null : null),
+    });
+  };
+
+  const onChangeModel = (v: ModelChoice) => {
+    setModelChoice(v);
+    if (agentId === "codex" && settings) {
+      actions.saveSettings({ ...settings, model: v.model, effort: v.effort }).catch(() => {});
+    }
+  };
+
+  const switched = agentId !== sessionEngine;
   const send = async (intent?: string) => {
     const t = text.trim();
     if (!t || busy) return;
     setBusy(true);
     try {
-      await api.dispatch(taskId, t, intent, att.list.map((a) => a.path));
+      await api.dispatch(
+        taskId,
+        t,
+        intent,
+        att.list.map((a) => a.path),
+        {
+          agent: switched ? agentId : null,
+          model: modelChoice.model,
+          effort: modelChoice.effort,
+        },
+      );
       setText("");
       att.clear();
     } catch (e) {
@@ -465,7 +517,7 @@ function Composer({ taskId, running }: { taskId: string; running: boolean }) {
         <textarea
           onPaste={att.onPaste}
           value={text}
-          placeholder={running ? "运行中：输入纠偏指令，Enter 发送（不打断当前回合）" : "继续追问或补充需求，Enter 发送，Shift+Enter 换行"}
+          placeholder={running ? "运行中：输入纠偏指令，Enter 发送（不打断当前回合）" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求，Enter 发送，Shift+Enter 换行"}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -477,9 +529,10 @@ function Composer({ taskId, running }: { taskId: string; running: boolean }) {
         />
         <div className="cmp-bar">
           <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
-          <span className="hint">{running ? "纠偏会注入当前回合" : "追问会在同一会话中开启新回合"}</span>
+          <span className="hint">{running ? "纠偏会注入当前回合" : switched ? "将在同一工作区切换 Agent 继续" : "追问会在同一会话中开启新回合"}</span>
           <div className="spacer" />
-          {settings && !running && <ModelPicker value={settings} onChange={(v) => actions.saveSettings({ ...settings, ...v }).catch(toastError)} />}
+          {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
+          {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
           {running && (
             <button className="btn send" title="停止" aria-label="停止" onClick={() => api.interrupt(taskId).catch(toastError)}>
               <Icon name="stop" size={14} />

@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { agentDisplayName } from "../agent";
 import { api, type CodexProbe, type DocsState, type KbEntry } from "../api";
 import { actions, getState, toast, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
-import { ModelPicker, useModels } from "../components/ModelPicker";
+import { AgentPicker, ModelPicker, useModels, type ModelChoice } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
 
 let probeCache: CodexProbe | null = null;
@@ -59,6 +60,24 @@ export function NewTaskPage({
   fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
 }) {
   const projects = useStore((s) => s.projects);
+  const agents = useStore((s) => s.agents);
+  const discovered = useStore((s) => s.discoveredAgents);
+  const settings = useStore((s) => s.settings);
+
+  const enabledAgents = useMemo(() => agents.filter((a) => a.enabled), [agents]);
+  const defaultAgentId = useMemo(() => {
+    const saved = localStorage.getItem("dp.lastAgent");
+    if (saved && enabledAgents.some((a) => a.id === saved)) return saved;
+    if (settings?.default_agent && enabledAgents.some((a) => a.id === settings.default_agent)) return settings.default_agent;
+    return enabledAgents[0]?.id ?? "codex";
+  }, [enabledAgents, settings?.default_agent]);
+
+  const [agentId, setAgentId] = useState<string>(defaultAgentId);
+  const [modelChoice, setModelChoice] = useState<ModelChoice>({
+    model: settings?.model ?? null,
+    effort: settings?.effort ?? null,
+  });
+
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
   const [scratch, setScratch] = useState(!!initialScratch);
   const [inPlace, setInPlace] = useState(false);
@@ -67,17 +86,32 @@ export function NewTaskPage({
   const [kb, setKb] = useState<KbEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [probe, setProbe] = useState<CodexProbe | null>(probeCache);
-  const settings = useStore((s) => s.settings);
   const att = useAttachments();
   const [docs, setDocs] = useState<DocsState | null>(null);
   const autoScaffolded = useRef(new Set<string>());
 
   useEffect(() => {
-    if (!probeCache) api.codexProbe().then((p) => { probeCache = p; setProbe(p); }).catch(() => {});
-  }, []);
+    if (discovered.length === 0) actions.scanAgents().catch(() => {});
+  }, [discovered.length]);
+
+  useEffect(() => {
+    if (enabledAgents.length > 0 && !enabledAgents.some((a) => a.id === agentId)) {
+      setAgentId(defaultAgentId);
+      const cfg = enabledAgents.find((a) => a.id === defaultAgentId);
+      setModelChoice({ model: cfg?.default_model ?? null, effort: cfg?.default_effort ?? null });
+    }
+  }, [enabledAgents, agentId, defaultAgentId]);
+
+  useEffect(() => {
+    if (agentId === "codex" && !probeCache) {
+      api.codexProbe().then((p) => { probeCache = p; setProbe(p); }).catch(() => {});
+    }
+  }, [agentId]);
+
   useEffect(() => {
     if (projects.length && !projects.some((p) => p.id === projectId)) setProjectId(projects[0].id);
   }, [projects, projectId]);
+
   useEffect(() => {
     setDocs(null);
     if (!projectId || scratch) return;
@@ -109,9 +143,30 @@ export function NewTaskPage({
     return () => { off = true; clearTimeout(t); };
   }, [prompt, projectId, scratch, settings?.knowledge_off]);
 
-  const { models } = useModels();
-  const chosen = models?.find((m) => (settings?.model ? m.id === settings.model : m.is_default));
+  const { models } = useModels(agentId);
+  const chosen = models?.find((m) => (modelChoice.model ? m.id === modelChoice.model : m.is_default));
   const noImage = !!chosen && !chosen.images && att.list.some((a) => a.kind === "image");
+
+  const activeDisc = discovered.find((d) => d.id === agentId);
+  const activeCfg = agents.find((a) => a.id === agentId);
+  const activeName = activeCfg?.name ?? agentDisplayName(agentId, agents);
+
+  const onSelectAgent = (nextId: string) => {
+    setAgentId(nextId);
+    localStorage.setItem("dp.lastAgent", nextId);
+    const nextCfg = agents.find((a) => a.id === nextId);
+    setModelChoice({
+      model: nextCfg?.default_model ?? (nextId === "codex" ? settings?.model ?? null : null),
+      effort: nextCfg?.default_effort ?? (nextId === "codex" ? settings?.effort ?? null : null),
+    });
+  };
+
+  const onChangeModel = (v: ModelChoice) => {
+    setModelChoice(v);
+    if (agentId === "codex" && settings) {
+      actions.saveSettings({ ...settings, model: v.model, effort: v.effort }).catch(() => {});
+    }
+  };
 
   const start = async () => {
     if (!prompt.trim() || busy || noImage) return;
@@ -122,6 +177,7 @@ export function NewTaskPage({
     setBusy(true);
     try {
       localStorage.setItem("dp.lastProject", projectId);
+      localStorage.setItem("dp.lastAgent", agentId);
       const d = await api.createTask(
         {
           title: fromCapsule ? `#H-${fromCapsule.no} ${fromCapsule.title}` : fromFeishu ? fromFeishu.title : null,
@@ -129,9 +185,12 @@ export function NewTaskPage({
           scratch,
           in_place: inPlace,
           base_ref: !scratch && !inPlace ? baseRef : null,
+          engine: agentId,
         },
         prompt,
         att.list.map((a) => a.path),
+        modelChoice.model,
+        modelChoice.effort,
       );
       if (fromFeishu) {
         await api.feishuSetItemStatus(fromFeishu.itemId, "converted", d.task.id).catch(() => {});
@@ -146,7 +205,8 @@ export function NewTaskPage({
     }
   };
 
-  const codexBad = probe && (!probe.found || !probe.app_server_ok || !probe.logged_in);
+  const codexBad = agentId === "codex" && probe && (!probe.found || !probe.app_server_ok || !probe.logged_in);
+  const otherMissing = agentId !== "codex" && activeDisc && !activeDisc.found;
 
   return (
     <div className="page newtask">
@@ -158,16 +218,27 @@ export function NewTaskPage({
           </>}
         </h1>
         {!scratch && projects.length === 0 && <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}><Icon name="folder" size={14} />添加项目…</button>}
-        {probe && !codexBad && (
-          <p className="nt-note"><span className="dot dot-ok" />codex {probe.version?.replace("codex-cli ", "")} · {probe.account_type === "chatgpt" ? `ChatGPT ${probe.plan_type ?? ""}` : probe.account_type} · 复用本机官方登录</p>
+        {agentId === "codex" && probe && !codexBad && (
+          <p className="nt-note"><span className="dot dot-ok" />Codex {probe.version?.replace("codex-cli ", "")} · {probe.account_type === "chatgpt" ? `ChatGPT ${probe.plan_type ?? ""}` : probe.account_type} · 复用本机官方登录</p>
+        )}
+        {agentId !== "codex" && activeDisc && activeDisc.found && (
+          <p className="nt-note"><span className="dot dot-ok" />{activeName}{activeDisc.version ? ` ${activeDisc.version}` : ""} · {activeDisc.driver_label} · 复用本机官方登录</p>
         )}
       </div>
       <div className="nt-dock">
         {codexBad && (
           <div className="banner warn">
             <Icon name="alert" />
-            <span className="banner-t">{!probe!.found ? "未检测到 codex。请安装：npm i -g @openai/codex，然后在终端执行 codex login。" : !probe!.logged_in ? "codex 未登录：请在终端执行 codex login（DevPulse 复用本机官方登录，不读取凭据）。" : `codex app-server 不可用：${probe!.error ?? ""}`}</span>
+            <span className="banner-t">{!probe!.found ? "未检测到 codex。请安装：npm i -g @openai/codex，或在右下角切换其他已安装的 Agent。" : !probe!.logged_in ? "codex 未登录：请在终端执行 codex login（DevPulse 复用本机官方登录，不读取凭据）。" : `codex app-server 不可用：${probe!.error ?? ""}`}</span>
             <button className="btn small" onClick={() => { probeCache = null; setProbe(null); api.codexProbe().then((p) => { probeCache = p; setProbe(p); }); }}>重新检测</button>
+            <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>管理 Agent</button>
+          </div>
+        )}
+        {otherMissing && (
+          <div className="banner warn">
+            <Icon name="alert" />
+            <span className="banner-t">未检测到 {activeName} CLI（{activeDisc!.install_hint}）。可前往「设置 → 执行引擎」指定路径或扫描启用其他 Agent。</span>
+            <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>去设置</button>
           </div>
         )}
         {fromCapsule && (
@@ -234,21 +305,20 @@ export function NewTaskPage({
           <div className="nt-bar">
             <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
             {!scratch && (
-              <>
-                <Select
-                  label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
-                  options={[
-                    { value: "worktree", label: "隔离工作区", hint: "在新分支中改动，不影响当前检出" },
-                    { value: "in_place", label: "直接改项目目录", hint: "改动立即出现在项目目录里" },
-                  ]}
-                />
-              </>
+              <Select
+                label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
+                options={[
+                  { value: "worktree", label: "隔离工作区", hint: "在新分支中改动，不影响当前检出" },
+                  { value: "in_place", label: "直接改项目目录", hint: "改动立即出现在项目目录里" },
+                ]}
+              />
             )}
             <label className="chip">
               <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
             </label>
             <div className="spacer" />
-            {settings && <ModelPicker value={settings} onChange={(v) => actions.saveSettings({ ...settings, ...v }).catch(toastError)} />}
+            <AgentPicker value={agentId} onChange={onSelectAgent} />
+            <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />
             <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={start}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
           </div>
         </div>

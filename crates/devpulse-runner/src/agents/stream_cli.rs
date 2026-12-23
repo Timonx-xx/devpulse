@@ -1,0 +1,498 @@
+//! 原生流式 CLI 驱动：支持 Claude Code (`claude -p --output-format stream-json`)
+//! 与 Grok (`grok -p --output-format stream-json`)。
+//!
+//! 特点：
+//! - 复用本机官方 CLI 登录态，绝不触碰凭据文件；
+//! - 支持 `--resume <session_id>` 多轮续接、`--model`、`--effort` / `--reasoning-effort`、`--permission-mode`；
+//! - 实时解析 NDJSON 流式文本、思考过程、工具调用与 Token 用量；
+//! - 支持通过取消通道随时中断子进程。
+
+use std::path::Path;
+use std::process::Stdio;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+use crate::agents::DriverKind;
+use crate::engine::RuntimeMode;
+use crate::env::{quiet_tokio, tool_path};
+
+#[derive(Debug, Clone)]
+pub struct StreamCliRequest {
+    pub driver: DriverKind,
+    pub binary: std::path::PathBuf,
+    pub extra_args: Vec<String>,
+    pub cwd: std::path::PathBuf,
+    pub prompt: String,
+    pub system_append: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: RuntimeMode,
+    pub extra_env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamCliEvent {
+    SessionId(String),
+    Model(String),
+    Delta { item_id: String, kind: String, text: String },
+    Reasoning(String),
+    AgentText(String),
+    ToolUse { id: String, name: String, input: Value },
+    ToolResult { tool_use_id: String, content: String, is_error: bool },
+    Usage { input: i64, cached: i64, output: i64, reasoning: i64, total: i64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamCliOutcome {
+    pub session_id: Option<String>,
+    pub final_text: Option<String>,
+    pub interrupted: bool,
+    pub error: Option<String>,
+}
+
+fn permission_mode_arg(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::Supervised => "default",
+        RuntimeMode::Auto => "acceptEdits",
+        RuntimeMode::FullAccess => "bypassPermissions",
+    }
+}
+
+/// 启动并执行单轮 Claude / Grok CLI 流式任务，直到结束或收到 `cancel_rx` 中断信号。
+pub async fn run_turn(
+    req: StreamCliRequest,
+    mut cancel_rx: oneshot::Receiver<()>,
+    mut on_event: impl FnMut(StreamCliEvent),
+) -> StreamCliOutcome {
+    let mut cmd = Command::new(&req.binary);
+    cmd.current_dir(&req.cwd)
+        .env("PATH", tool_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &req.extra_env {
+        cmd.env(k, v);
+    }
+
+    match req.driver {
+        DriverKind::ClaudeStream => {
+            cmd.args([
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--permission-mode",
+                permission_mode_arg(req.mode),
+            ]);
+            if let Some(ref m) = req.model {
+                cmd.args(["--model", m]);
+            }
+            if let Some(ref e) = req.effort {
+                cmd.args(["--effort", e]);
+            }
+            if let Some(ref sid) = req.resume_session_id {
+                cmd.args(["--resume", sid]);
+            }
+            if let Some(ref sys) = req.system_append
+                && !sys.trim().is_empty()
+            {
+                cmd.args(["--append-system-prompt", sys]);
+            }
+            cmd.args(&req.extra_args);
+        }
+        DriverKind::GrokStream => {
+            cmd.args([
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--include-partial-messages",
+                "--permission-mode",
+                permission_mode_arg(req.mode),
+            ]);
+            if req.mode == RuntimeMode::FullAccess {
+                cmd.arg("--always-approve");
+            }
+            if let Some(ref m) = req.model {
+                cmd.args(["--model", m]);
+            }
+            if let Some(ref e) = req.effort {
+                cmd.args(["--reasoning-effort", e]);
+            }
+            if let Some(ref sid) = req.resume_session_id {
+                cmd.args(["--resume", sid]);
+            }
+            cmd.args(&req.extra_args);
+        }
+        _ => {
+            return StreamCliOutcome {
+                session_id: None,
+                final_text: None,
+                interrupted: false,
+                error: Some("不支持的流式 CLI 驱动类型".into()),
+            };
+        }
+    }
+
+    quiet_tokio(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return StreamCliOutcome {
+                session_id: None,
+                final_text: None,
+                interrupted: false,
+                error: Some(format!("无法启动 {}：{e}", req.binary.display())),
+            };
+        }
+    };
+
+    // 将 prompt 通过 stdin 写入，规避命令行长度限制与特殊字符转义问题
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut payload = req.prompt.clone();
+        if req.driver == DriverKind::GrokStream
+            && let Some(ref sys) = req.system_append
+            && !sys.trim().is_empty()
+        {
+            payload = format!("{sys}\n\n---\n\n{payload}");
+        }
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill().await;
+            return StreamCliOutcome {
+                session_id: None,
+                final_text: None,
+                interrupted: false,
+                error: Some("无法读取子进程标准输出".into()),
+            };
+        }
+    };
+    let stderr_handle = child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut r = BufReader::new(err);
+            let mut line = String::new();
+            while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                if buf.len() < 4096 {
+                    buf.push_str(&line);
+                }
+                line.clear();
+            }
+            buf
+        })
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut session_id: Option<String> = None;
+    let mut final_text: Option<String> = None;
+    let mut plain_buf = String::new();
+    let mut stream_err: Option<String> = None;
+    let mut interrupted = false;
+    let delta_item_id = format!("stream-{}", devpulse_core::ids::new_id());
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                interrupted = true;
+                let _ = child.kill().await;
+                break;
+            }
+            line_res = lines.next_line() => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                            process_json_event(&v, &delta_item_id, &mut session_id, &mut final_text, &mut stream_err, &mut on_event);
+                        } else {
+                            // 兼容某些 CLI 输出非 JSON 纯文本行
+                            if !plain_buf.is_empty() {
+                                plain_buf.push('\n');
+                            }
+                            plain_buf.push_str(trimmed);
+                            on_event(StreamCliEvent::Delta {
+                                item_id: delta_item_id.clone(),
+                                kind: "agent".into(),
+                                text: format!("{trimmed}\n"),
+                            });
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        stream_err = Some(format!("读取输出失败：{e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let status = child.wait().await.ok();
+    let stderr_text = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default().trim().to_string(),
+        None => String::new(),
+    };
+
+    if final_text.is_none() && !plain_buf.trim().is_empty() {
+        final_text = Some(plain_buf);
+    }
+
+    let error = if interrupted {
+        None
+    } else if stream_err.is_some() {
+        stream_err
+    } else if !status.is_some_and(|s| s.success()) {
+        let msg = if !stderr_text.is_empty() {
+            stderr_text
+        } else if let Some(ref t) = final_text {
+            t.chars().take(400).collect()
+        } else {
+            format!("进程以非零状态退出（{:?}）", status.and_then(|s| s.code()))
+        };
+        Some(msg)
+    } else {
+        None
+    };
+
+    StreamCliOutcome { session_id, final_text, interrupted, error }
+}
+
+pub fn process_json_event(
+    v: &Value,
+    delta_item_id: &str,
+    session_id: &mut Option<String>,
+    final_text: &mut Option<String>,
+    stream_err: &mut Option<String>,
+    on_event: &mut impl FnMut(StreamCliEvent),
+) {
+    if let Some(sid) = v
+        .get("session_id")
+        .or_else(|| v.get("sessionId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && session_id.as_deref() != Some(sid)
+    {
+        *session_id = Some(sid.to_string());
+        on_event(StreamCliEvent::SessionId(sid.to_string()));
+    }
+
+    let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    match ty {
+        "system" => {
+            if let Some(model) = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                on_event(StreamCliEvent::Model(model.to_string()));
+            }
+        }
+        "stream_event" => {
+            let ev = v.get("event").unwrap_or(&Value::Null);
+            let et = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            if et == "content_block_delta" {
+                let d = ev.get("delta").unwrap_or(&Value::Null);
+                match d.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(t) = d.get("text").and_then(Value::as_str) {
+                            on_event(StreamCliEvent::Delta {
+                                item_id: delta_item_id.to_string(),
+                                kind: "agent".into(),
+                                text: t.to_string(),
+                            });
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(t) = d.get("thinking").and_then(Value::as_str) {
+                            on_event(StreamCliEvent::Delta {
+                                item_id: format!("{delta_item_id}-think"),
+                                kind: "reasoning".into(),
+                                text: t.to_string(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "delta" | "content_block_delta" => {
+            if let Some(t) = v
+                .get("text")
+                .or_else(|| v.pointer("/delta/text"))
+                .and_then(Value::as_str)
+            {
+                on_event(StreamCliEvent::Delta {
+                    item_id: delta_item_id.to_string(),
+                    kind: "agent".into(),
+                    text: t.to_string(),
+                });
+            }
+        }
+        "assistant" => {
+            if let Some(model) = v.pointer("/message/model").and_then(Value::as_str) {
+                on_event(StreamCliEvent::Model(model.to_string()));
+            }
+            if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                for b in blocks {
+                    match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                *final_text = Some(t.to_string());
+                                on_event(StreamCliEvent::AgentText(t.to_string()));
+                            }
+                        }
+                        "thinking" => {
+                            if let Some(t) = b.get("thinking").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                on_event(StreamCliEvent::Reasoning(t.to_string()));
+                            }
+                        }
+                        "tool_use" => {
+                            let id = b.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                            let name = b.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+                            let input = b.get("input").cloned().unwrap_or(json!({}));
+                            on_event(StreamCliEvent::ToolUse { id, name, input });
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(t) = v.get("text").or_else(|| v.get("content")).and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                *final_text = Some(t.to_string());
+                on_event(StreamCliEvent::AgentText(t.to_string()));
+            }
+            emit_usage(v.pointer("/message/usage"), on_event);
+        }
+        "user" => {
+            if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let tool_use_id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        let content = match b.get("content") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Array(arr)) => arr
+                                .iter()
+                                .filter_map(|x| x.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        on_event(StreamCliEvent::ToolResult { tool_use_id, content, is_error });
+                    }
+                }
+            }
+        }
+        "result" => {
+            let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                || v.get("subtype").and_then(Value::as_str).is_some_and(|s| s.contains("error"));
+            if let Some(res) = v.get("result").and_then(Value::as_str)
+                && !res.is_empty()
+            {
+                if is_err {
+                    *stream_err = Some(res.to_string());
+                } else {
+                    *final_text = Some(res.to_string());
+                }
+            } else if is_err {
+                let err_msg = v
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("执行返回错误");
+                *stream_err = Some(err_msg.to_string());
+            }
+            emit_usage(v.get("usage"), on_event);
+        }
+        "error" => {
+            let msg = v
+                .pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("CLI 报告错误");
+            *stream_err = Some(msg.to_string());
+        }
+        _ => {}
+    }
+}
+
+fn emit_usage(u: Option<&Value>, on_event: &mut impl FnMut(StreamCliEvent)) {
+    let Some(u) = u.filter(|x| x.is_object()) else { return };
+    let input = u.get("input_tokens").or_else(|| u.get("inputTokens")).and_then(Value::as_i64).unwrap_or(0);
+    let cached = u
+        .get("cache_read_input_tokens")
+        .or_else(|| u.get("cachedInputTokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let output = u.get("output_tokens").or_else(|| u.get("outputTokens")).and_then(Value::as_i64).unwrap_or(0);
+    let reasoning = u
+        .get("reasoning_tokens")
+        .or_else(|| u.get("reasoningOutputTokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let total = u
+        .get("total_tokens")
+        .or_else(|| u.get("totalTokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(input + cached + output);
+    if total > 0 {
+        on_event(StreamCliEvent::Usage { input: input + cached, cached, output, reasoning, total });
+    }
+}
+
+/// 将工具调用映射成与现有步骤流兼容的条目类型。
+pub fn classify_tool_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "bash" | "shell" | "run_command" | "execute" | "terminal") {
+        "command"
+    } else if matches!(lower.as_str(), "edit" | "write" | "multiedit" | "write_file" | "edit_file" | "apply_patch") {
+        "file_change"
+    } else {
+        "tool_call"
+    }
+}
+
+#[allow(dead_code)]
+fn _path_ref(_p: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_stream_json_sequence() {
+        let mut sid = None;
+        let mut final_text = None;
+        let mut err = None;
+        let mut events = Vec::new();
+        let seq = [
+            json!({"type": "system", "subtype": "init", "session_id": "sess-123", "model": "claude-sonnet-4-6"}),
+            json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hello "}}}),
+            json!({"type": "assistant", "message": {"model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "Hello world"}, {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "Hello world", "session_id": "sess-123", "usage": {"input_tokens": 100, "cache_read_input_tokens": 20, "output_tokens": 50}}),
+        ];
+        for ev in &seq {
+            process_json_event(ev, "item-1", &mut sid, &mut final_text, &mut err, &mut |e| events.push(e));
+        }
+        assert_eq!(sid.as_deref(), Some("sess-123"));
+        assert_eq!(final_text.as_deref(), Some("Hello world"));
+        assert!(err.is_none());
+        assert!(events.iter().any(|e| matches!(e, StreamCliEvent::Delta { text, .. } if text == "Hello ")));
+        assert!(events.iter().any(|e| matches!(e, StreamCliEvent::ToolUse { name, .. } if name == "Bash")));
+        assert!(events.iter().any(|e| matches!(e, StreamCliEvent::Usage { total: 170, .. })));
+    }
+}

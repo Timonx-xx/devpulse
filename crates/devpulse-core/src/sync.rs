@@ -53,7 +53,7 @@ pub enum SyncData {
     },
     Session {
         task_id: String,
-        engine: Engine,
+        engine: String,
         exec_device: String,
         workspace_mode: WorkspaceMode,
         /// 仅 DevPulse 自动生成的 `devpulse/*` 分支。
@@ -417,6 +417,9 @@ fn import_one(tx: &Transaction, me: &str, space: &str, batch: &DeviceBatch, rec:
             )?;
         }
         SyncData::Session { task_id, engine, exec_device, workspace_mode, branch, status } => {
+            if !valid_engine_id(engine) {
+                return Ok(Outcome::Rejected);
+            }
             let owner_changed = exists(
                 tx,
                 "SELECT 1 FROM sessions WHERE id=?1 AND (exec_device<>?2 OR task_id<>?3)",

@@ -780,6 +780,31 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .pds-pill.ro { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
 .pds-pill.off { background: var(--fill2); color: var(--l3); }
 
+/* ---------- 多 Agent 管理与切换 ---------- */
+.select.agent { flex: none; max-width: 170px; }
+.ap-h { display: flex; align-items: center; justify-content: space-between; gap: 10px; height: 26px; padding: 0 8px; font-size: 11.5px; color: var(--l3); }
+.menu .ap-h .link { display: inline; width: auto; min-height: 0; padding: 0 4px; font-size: 11.5px; color: var(--accent-fg); }
+.mp-custom { display: flex; align-items: center; gap: 6px; padding: 6px 6px 2px; border-top: .5px solid var(--sep); margin-top: 4px; }
+.mp-custom .input { flex: 1; min-height: 26px; padding: 3px 8px; font-size: 12px; }
+.dot-off { background: var(--l4); }
+.agent-card { padding: 12px 14px; border-bottom: .5px solid var(--sep); display: flex; flex-direction: column; gap: 7px; }
+.agent-card:last-child { border-bottom: 0; }
+.agent-card-top { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.agent-card-title { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 160px; flex-wrap: wrap; }
+.agent-card-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.agent-card-meta { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--l2); padding-left: 16px; flex-wrap: wrap; }
+.agent-probe { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-left: 16px; padding: 7px 10px; border-radius: var(--r-sm); font-size: 12px; }
+.agent-probe.ok-box { background: color-mix(in srgb, var(--ok) 11%, transparent); color: var(--ok); }
+.agent-probe.warn-box { background: color-mix(in srgb, var(--warn) 11%, transparent); color: var(--warn); }
+.agent-edit, .agent-add { padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 2px; }
+.agent-edit { margin: 4px 0 0 16px; border-radius: var(--r-md); background: var(--fill); }
+.agent-edit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.agent-edit .field, .agent-add .field { margin: 6px 0; font-size: 12.5px; }
+.agent-edit-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.agent-filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: .5px solid var(--sep); flex-wrap: wrap; }
+.agent-search { width: 220px; min-height: 28px; padding: 3px 10px; font-size: 12.5px; }
+.agent-row-lbl { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
 /* ---------- App 内更新 ---------- */
 .banner.update { background: color-mix(in srgb, var(--accent) 11%, var(--win2)); border: .5px solid color-mix(in srgb, var(--accent) 28%, var(--sep)); flex-wrap: wrap; }
 .banner.update > .icon { color: var(--accent-fg); }
@@ -798,6 +823,6 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .update-repo-row .input { flex: 1; min-width: 0; }
 
 @media (max-width: 860px) { .us-main { grid-template-columns: minmax(0, 1fr); gap: 21px; } }
-@media (max-width: 760px) { .set { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); } .set-nav { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px 13px 8px; } .set-nav .nav { width: auto; margin: 0; } .set-body { padding: 10px 21px 34px; } .kb-cats { grid-template-columns: repeat(2, 1fr); } .git-body { grid-template-columns: 220px minmax(0, 1fr); } .docs-body { grid-template-columns: 232px minmax(0, 1fr); } .docs-content { padding: 16px 21px 48px; } .hint { display: none; } .team-modes { grid-template-columns: minmax(0, 1fr); } .team-form-grid { grid-template-columns: minmax(0, 1fr); } .team-inv-row { grid-template-columns: minmax(0, 1fr); gap: 6px; } .team-inv-item { flex-direction: column; align-items: flex-start; } }
+@media (max-width: 760px) { .set { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); } .set-nav { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px 13px 8px; } .set-nav .nav { width: auto; margin: 0; } .set-body { padding: 10px 21px 34px; } .kb-cats { grid-template-columns: repeat(2, 1fr); } .git-body { grid-template-columns: 220px minmax(0, 1fr); } .docs-body { grid-template-columns: 232px minmax(0, 1fr); } .docs-content { padding: 16px 21px 48px; } .hint { display: none; } .team-modes { grid-template-columns: minmax(0, 1fr); } .team-form-grid { grid-template-columns: minmax(0, 1fr); } .team-inv-row { grid-template-columns: minmax(0, 1fr); gap: 6px; } .team-inv-item { flex-direction: column; align-items: flex-start; } .agent-edit-grid { grid-template-columns: minmax(0, 1fr); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; } }
 @media (prefers-reduced-transparency: reduce) { .glass { background: var(--win2); -webkit-backdrop-filter: none; backdrop-filter: none; } }

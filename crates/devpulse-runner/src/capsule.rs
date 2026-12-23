@@ -669,6 +669,7 @@ mod tests {
                 scratch: false,
                 in_place: true,
                 base_ref: None,
+                engine: None,
             })
             .unwrap();
         let sid = detail.sessions[0].id.clone();

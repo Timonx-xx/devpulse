@@ -18,9 +18,9 @@ const HUB = CX + 73, SYNC = CX + CW - 73, NW = 146, ROW = 48, TASKS = 3, SIDE = 
 const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
 const flat = (x1: number, y1: number, x2: number, y2: number) => { const m = (x1 + x2) / 2; return `M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${x2} ${y2}`; };
 
-export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, hub, sync, model, now, pick, onPick, onAddProject }: {
+export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, hub, sync, agentLabel = "Codex", model, now, pick, onPick, onAddProject }: {
   tasks: Task[]; briefs: Record<string, TaskBrief>; projects: ProjectView[]; me: string; mates: Mate[]; devices: Record<string, string>; localId: string | null;
-  hub: HubState | null; sync: SyncStatus | null; model: string; now: number; pick: Pick; onPick: (p: Pick) => void; onAddProject: () => void;
+  hub: HubState | null; sync: SyncStatus | null; agentLabel?: string; model: string; now: number; pick: Pick; onPick: (p: Pick) => void; onAddProject: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
@@ -137,7 +137,7 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
             <button className="lm-dev" aria-pressed={pick?.id === localId} title="只看本机执行的任务" onClick={() => localId && toggle("device", localId)}>
               <span className="lm-ic"><Icon name="device" size={18} /></span><span className="lm-t"><b>{(localId && devices[localId]) || "本机"}</b><small>本机 · 代码与会话都留在这里</small></span>
             </button>
-            <div className="lm-agent"><span className="lm-beat"><Icon name="terminal" size={14} /></span><b>codex</b><small>{model}</small><em>{running ? `${running} 个执行中` : asking ? "等待确认" : "空闲"}</em></div>
+            <div className="lm-agent"><span className="lm-beat"><Icon name="terminal" size={14} /></span><b>{agentLabel}</b><small>{model}</small><em>{running ? `${running} 个执行中` : asking ? "等待确认" : "空闲"}</em></div>
             {rows.map((t) => {
               const s = briefs[t.id]?.started_at;
               return (

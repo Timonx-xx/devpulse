@@ -19,6 +19,11 @@ date: 2026-12-23
   - `project_checkouts` 为本机表：项目在每台设备的路径，不同步。
   - 进程重启时把 running/waiting 回合收敛为 interrupted（agent_crashed），任务置 attention。
 - `devpulse-runner`
+  - `agents`（多 Agent 发现扫描与驱动，参考 Hermesh 机制）：
+    - 21 个内置 Agent 注册表（`codex`、`claude`、`antigravity`、`gemini`、`grok`、`opencode`、`cursor`、`copilot`、`goose`、`cline`、`kilo`、`amp`、`kiro`、`qwen`、`kimi`、`deepseek`、`droid`、`auggie`、`codebuddy`、`junie`、`aider`）+ 自定义 Agent 配置（持久化于本机 `meta["agent_configs"]`，不进同步）。
+    - 三类驱动：`CodexAppServer`（原生 `codex app-server`）、`ClaudeStream`/`GrokStream`（原生 `-p --output-format stream-json --include-partial-messages --resume` 流式 CLI）、`Acp`（统一 Agent Client Protocol v1 stdio JSON-RPC，支持 `initialize`/`session/new`/`session/load`/`session/set_model`/`session/set_config_option`/`session/prompt`/`session/cancel`/`session/request_permission`）。
+    - `env` 合并当前 PATH、登录 Shell PATH（Unix）/ 注册表 PATH（Windows）与常见工具链及各 Agent 专属安装目录，并发扫描本机已安装 CLI 与版本，复用本机官方登录、零凭据触碰。
+    - `Engine` 支持在新建任务或会话追问时自由切换 Agent 与模型（会话内切换通过 `Store::add_session_for_agent` 在同一工作区新建归属新 Agent 的会话，历史回合归属原会话）。
   - `codex`：定位顺序 `DEVPULSE_CODEX_BIN` → 合并 PATH（登录 Shell / Windows 注册表 PATH）→ 常见目录；npm 垫片穿透到
     `@openai/codex-<platform>/vendor/<triple>/bin/codex(.exe)`。探活只读 `account/read {refreshToken:false}`。
   - `appserver`：stdio 换行 JSON-RPC；`account/chatgptAuthTokens/refresh`、`attestation/generate` 反向请求一律 -32601。
@@ -74,4 +79,4 @@ date: 2026-12-23
 
 ## 已知未做
 - 同步：标题可选共享、字段级合并、已各自登记的同仓项目合并、日志压缩、GitHub 以外托管。
-- hub 实时推送（目前客户端轮询）；会话跨设备迁移；队列（queue）意图；codex 以外引擎。
+- hub 实时推送（目前客户端轮询）；会话跨设备迁移；队列（queue）意图。

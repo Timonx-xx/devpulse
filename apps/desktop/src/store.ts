@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
 
 export type View =
   | {
@@ -35,6 +35,8 @@ interface State {
   tasks: Task[];
   briefs: Record<string, TaskBrief>;
   settings: EngineSettings | null;
+  agents: AgentConfig[];
+  discoveredAgents: AgentDiscovery[];
   /** 设备 ID → 显示名（本机与已同步设备） */
   devices: Record<string, string>;
   deviceId: string | null;
@@ -59,6 +61,8 @@ let state: State = {
   tasks: [],
   briefs: {},
   settings: null,
+  agents: [],
+  discoveredAgents: [],
   devices: {},
   deviceId: null,
   projects: [],
@@ -141,8 +145,24 @@ export const actions = {
       loadBriefs(),
       loadDevices(),
       api.getSettings().then((settings) => set({ settings })).catch(() => {}),
+      api.agentsList().then((agents) => set({ agents })).catch(() => {}),
       api.feishuMentionCount().then((feishuMentions) => set({ feishuMentions })).catch(() => {}),
     ]);
+  },
+  async refreshAgents() {
+    try {
+      const agents = await api.agentsList();
+      set({ agents });
+      return agents;
+    } catch {
+      return state.agents;
+    }
+  },
+  async scanAgents() {
+    const discoveredAgents = await api.agentsScan();
+    const agents = await api.agentsList().catch(() => state.agents);
+    set({ discoveredAgents, agents });
+    return discoveredAgents;
   },
   async refreshFeishuMentions() {
     try { set({ feishuMentions: await api.feishuMentionCount() }); } catch { /* 静默 */ }

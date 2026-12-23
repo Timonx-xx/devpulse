@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, formatBytes, timeAgo, type AppInfo, type CodexProbe, type EngineSettings, type MigrationReport, type StorageInfo, type UpdateConfig } from "../api";
+import { api, formatBytes, timeAgo, type AppInfo, type EngineSettings, type MigrationReport, type StorageInfo, type UpdateConfig } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { setTheme, useTheme, type ThemePref } from "../theme";
 import { Group, Row } from "../components/Form";
 import { Icon, type IconName } from "../components/Icon";
 import { Markdown } from "../components/Markdown";
-import { ModelPicker } from "../components/ModelPicker";
 import { confirmDialog } from "../components/Modals";
 import { Toolbar } from "../components/Toolbar";
+import { AgentsSection } from "./AgentsSection";
 import { addProjectFlow } from "./NewTaskPage";
 import { FeishuSection } from "./FeishuSection";
 import { PdsSection } from "./PdsSection";
@@ -46,7 +46,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
   };
   const view: Record<Pane, ReactNode> = {
     general: <Look />,
-    engine: s && <Engine s={s} save={save} />,
+    engine: s && <AgentsSection s={s} save={save} />,
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
     storage: <Storage />,
@@ -87,46 +87,6 @@ function Look() {
 }
 
 interface Edit { s: EngineSettings; setS: (s: EngineSettings) => void; save: (s: EngineSettings) => void }
-
-function Engine({ s, save }: Omit<Edit, "setS">) {
-  const [probe, setProbe] = useState<CodexProbe | null>(null);
-  const [probing, setProbing] = useState(false);
-  const run = () => { setProbing(true); api.codexProbe().then(setProbe).catch(toastError).finally(() => setProbing(false)); };
-  useEffect(run, []);
-  const ok = probe?.found && probe.app_server_ok && probe.logged_in;
-  return (
-    <>
-      <Group title="codex" note="直接使用本机 codex 的官方登录，DevPulse 不读取也不保存凭据。">
-        <Row label="状态" desc={!probing && probe && !ok ? probe.error ?? (probe.found ? "在终端执行 codex login 后重新检测" : "执行 npm i -g @openai/codex 安装后重新检测") : undefined}>
-          {probing ? "检测中…" : probe && <><span className={"dot " + (ok ? "dot-ok" : "dot-w")} />{ok ? "可用" : probe.found ? "未登录或不可用" : "未安装"}</>}
-          <button className="btn small" disabled={probing} onClick={run}>重新检测</button>
-        </Row>
-        {probe?.found && <>
-          <Row label="账号">{probe.account_type === "chatgpt" ? "ChatGPT" : probe.account_type ?? "—"} {probe.plan_type ?? ""}</Row>
-          <Row label="版本">{probe.version?.replace("codex-cli ", "") ?? "—"}</Row>
-          <Row label="位置"><code className="clip" title={probe.binary_path ?? ""}>{probe.binary_path ?? "—"}</code></Row>
-        </>}
-      </Group>
-      <Group title="权限" note="对之后的新会话生效。">
-        <div role="radiogroup" aria-label="权限">
-          {([
-            ["supervised", "严格监督", "每条命令和每次改动都先问你"],
-            ["auto", "自动", "工作区内自动执行，联网或写到工作区外时先问你"],
-            ["full_access", "完全放开", "不询问也不隔离，只在可信环境使用"],
-          ] as const).map(([v, label, desc]) => (
-            <label key={v} className="fr pick">
-              <div className="fr-t">{label}<small>{desc}</small></div>
-              <input type="radio" name="mode" checked={s.mode === v} onChange={() => save({ ...s, mode: v })} />
-            </label>
-          ))}
-        </div>
-      </Group>
-      <Group title="模型">
-        <Row label="模型与推理强度" desc="列表来自 codex，也可以在输入框旁随时切换"><ModelPicker value={s} onChange={(v) => save({ ...s, ...v })} /></Row>
-      </Group>
-    </>
-  );
-}
 
 function Prompt({ s, setS, save }: Edit) {
   const [text, setText] = useState("");

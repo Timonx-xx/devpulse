@@ -1,0 +1,1192 @@
+//! 多 Agent 注册表、本机 CLI 发现扫描、探活与模型目录（参考 Hermesh 机制）。
+//!
+//! - **21 个内置 Agent**：原生驱动（`codex` app-server、`claude` stream-json、`grok` stream-json）
+//!   + 统一 ACP（Agent Client Protocol）stdio 驱动（`antigravity`、`gemini`、`opencode`、`cursor`、
+//!   `copilot`、`goose`、`cline`、`kilo`、`amp`、`kiro`、`qwen`、`kimi`、`deepseek`、`droid`、
+//!   `auggie`、`codebuddy`、`junie`、`aider`）。
+//! - **自定义 Agent**：用户可在设置页添加任意自定义 ACP/CLI Agent，与内置 Agent 统一管理与派活。
+//! - **零凭据触碰**：所有 Agent 均复用用户本机官方 CLI 登录态，DevPulse 不读取、不转存凭据文件。
+
+pub mod acp;
+pub mod stream_cli;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use devpulse_core::model::{DEFAULT_ENGINE, valid_engine_id};
+use devpulse_core::{Store, StoreError};
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+
+use crate::catalog::{Effort, ModelInfo};
+use crate::codex;
+use crate::env::{find_tool_with_extras, quiet_std, tool_path};
+
+pub const CONFIG_META_KEY: &str = "agent_configs";
+
+/// Agent 执行驱动类型。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverKind {
+    /// 原生 `codex app-server` JSON-RPC 驱动
+    CodexAppServer,
+    /// 原生 Claude Code `stream-json` 驱动
+    ClaudeStream,
+    /// Grok CLI `stream-json` 驱动
+    GrokStream,
+    /// 统一 ACP（Agent Client Protocol）stdio JSON-RPC 驱动
+    #[default]
+    Acp,
+}
+
+impl DriverKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::CodexAppServer => "原生 Codex App-Server",
+            Self::ClaudeStream => "原生 Claude Stream",
+            Self::GrokStream => "原生 Grok Stream",
+            Self::Acp => "ACP 统一驱动",
+        }
+    }
+}
+
+pub struct StaticModel {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub efforts: &'static [&'static str],
+    pub default_effort: Option<&'static str>,
+    pub images: bool,
+    pub is_default: bool,
+}
+
+/// 内置 Agent 规格。
+pub struct BuiltinAgentSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub vendor: &'static str,
+    pub driver: DriverKind,
+    pub binaries: &'static [&'static str],
+    pub acp_args: &'static [&'static str],
+    pub extra_home_paths: &'static [&'static str],
+    pub install_hint: &'static str,
+    pub login_hint: &'static str,
+    pub default_models: &'static [StaticModel],
+}
+
+const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "max"];
+const GROK_EFFORTS: &[&str] = &["low", "medium", "high"];
+const GEMINI_EFFORTS: &[&str] = &["low", "medium", "high"];
+
+const CLAUDE_MODELS: &[StaticModel] = &[
+    StaticModel {
+        id: "claude-sonnet-4-6",
+        name: "Claude Sonnet 4.6",
+        description: "日常编码与均衡推理",
+        efforts: CLAUDE_EFFORTS,
+        default_effort: Some("medium"),
+        images: true,
+        is_default: true,
+    },
+    StaticModel {
+        id: "claude-opus-4-6",
+        name: "Claude Opus 4.6",
+        description: "深度架构分析与复杂重构",
+        efforts: CLAUDE_EFFORTS,
+        default_effort: Some("high"),
+        images: true,
+        is_default: false,
+    },
+    StaticModel {
+        id: "claude-haiku-4-5",
+        name: "Claude Haiku 4.5",
+        description: "快速轻量问答与修改",
+        efforts: &["low", "medium"],
+        default_effort: Some("low"),
+        images: true,
+        is_default: false,
+    },
+    StaticModel {
+        id: "sonnet",
+        name: "sonnet（官方别名）",
+        description: "始终指向当前最新 Sonnet",
+        efforts: CLAUDE_EFFORTS,
+        default_effort: None,
+        images: true,
+        is_default: false,
+    },
+    StaticModel {
+        id: "opus",
+        name: "opus（官方别名）",
+        description: "始终指向当前最新 Opus",
+        efforts: CLAUDE_EFFORTS,
+        default_effort: None,
+        images: true,
+        is_default: false,
+    },
+];
+
+const ANTIGRAVITY_MODELS: &[StaticModel] = &[
+    StaticModel {
+        id: "gemini-4-neon-high",
+        name: "Gemini Neon (High)",
+        description: "Antigravity 默认主力模型",
+        efforts: &[],
+        default_effort: None,
+        images: true,
+        is_default: true,
+    },
+    StaticModel {
+        id: "gemini-4-carbon-high",
+        name: "Gemini Carbon (High)",
+        description: "深度审查与复杂工程推理",
+        efforts: &[],
+        default_effort: None,
+        images: true,
+        is_default: false,
+    },
+    StaticModel {
+        id: "gemini-helium-medium",
+        name: "Gemini Helium (Medium)",
+        description: "快速响应与轻量任务",
+        efforts: &[],
+        default_effort: None,
+        images: true,
+        is_default: false,
+    },
+];
+
+const GEMINI_MODELS: &[StaticModel] = &[
+    StaticModel {
+        id: "gemini-2.5-pro",
+        name: "Gemini 2.5 Pro",
+        description: "长上下文与复杂代码推理",
+        efforts: GEMINI_EFFORTS,
+        default_effort: Some("medium"),
+        images: true,
+        is_default: true,
+    },
+    StaticModel {
+        id: "gemini-2.5-flash",
+        name: "Gemini 2.5 Flash",
+        description: "高速低延迟代码修改",
+        efforts: GEMINI_EFFORTS,
+        default_effort: Some("low"),
+        images: true,
+        is_default: false,
+    },
+];
+
+const GROK_MODELS: &[StaticModel] = &[
+    StaticModel {
+        id: "grok-4.7",
+        name: "Grok 4.7",
+        description: "Grok CLI 默认编码模型",
+        efforts: GROK_EFFORTS,
+        default_effort: Some("medium"),
+        images: true,
+        is_default: true,
+    },
+    StaticModel {
+        id: "grok-code-fast-1",
+        name: "Grok Code Fast",
+        description: "快速迭代与编辑",
+        efforts: GROK_EFFORTS,
+        default_effort: Some("low"),
+        images: false,
+        is_default: false,
+    },
+];
+
+/// 21 个内置 Agent 定义（参考 Hermesh 21 内置体系：原生 codex/claude/grok + 统一 ACP 驱动）。
+pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
+    // 1. Codex (OpenAI) — 原生 app-server
+    BuiltinAgentSpec {
+        id: "codex",
+        name: "Codex",
+        vendor: "OpenAI",
+        driver: DriverKind::CodexAppServer,
+        binaries: &["codex"],
+        acp_args: &[],
+        extra_home_paths: &[".local/bin/codex", ".codex/bin/codex"],
+        install_hint: "npm i -g @openai/codex",
+        login_hint: "codex login",
+        default_models: &[],
+    },
+    // 2. Claude Code (Anthropic) — 原生 stream-json
+    BuiltinAgentSpec {
+        id: "claude",
+        name: "Claude Code",
+        vendor: "Anthropic",
+        driver: DriverKind::ClaudeStream,
+        binaries: &["claude"],
+        acp_args: &[],
+        extra_home_paths: &[".local/bin/claude", ".claude/local/claude", ".claude/bin/claude"],
+        install_hint: "curl -fsSL https://claude.ai/install.sh | bash",
+        login_hint: "claude login",
+        default_models: CLAUDE_MODELS,
+    },
+    // 3. Antigravity (Google) — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "antigravity",
+        name: "Antigravity",
+        vendor: "Google",
+        driver: DriverKind::Acp,
+        binaries: &["agy", "antigravity"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".local/bin/agy", ".antigravity/bin/agy"],
+        install_hint: "安装 Antigravity CLI（agy）并加入 PATH",
+        login_hint: "agy login",
+        default_models: ANTIGRAVITY_MODELS,
+    },
+    // 4. Gemini CLI (Google) — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "gemini",
+        name: "Gemini CLI",
+        vendor: "Google",
+        driver: DriverKind::Acp,
+        binaries: &["gemini"],
+        acp_args: &["--experimental-acp"],
+        extra_home_paths: &[".local/bin/gemini", ".gemini/bin/gemini"],
+        install_hint: "npm i -g @google/gemini-cli",
+        login_hint: "gemini（按终端提示完成 Google 登录）",
+        default_models: GEMINI_MODELS,
+    },
+    // 5. Grok (xAI) — 原生 stream-json
+    BuiltinAgentSpec {
+        id: "grok",
+        name: "Grok",
+        vendor: "xAI",
+        driver: DriverKind::GrokStream,
+        binaries: &["grok"],
+        acp_args: &[],
+        extra_home_paths: &[".local/bin/grok", ".grok/bin/grok"],
+        install_hint: "brew install grok 或参考官方 CLI 安装文档",
+        login_hint: "grok login",
+        default_models: GROK_MODELS,
+    },
+    // 6. OpenCode — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "opencode",
+        name: "OpenCode",
+        vendor: "OpenCode",
+        driver: DriverKind::Acp,
+        binaries: &["opencode"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".opencode/bin/opencode", ".local/bin/opencode"],
+        install_hint: "brew install anomalyco/tap/opencode",
+        login_hint: "opencode auth login",
+        default_models: &[],
+    },
+    // 7. Cursor Agent — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "cursor",
+        name: "Cursor Agent",
+        vendor: "Cursor",
+        driver: DriverKind::Acp,
+        binaries: &["cursor-agent"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".local/bin/cursor-agent", ".cursor/bin/cursor-agent"],
+        install_hint: "curl https://cursor.com/install -fsS | bash",
+        login_hint: "cursor-agent login",
+        default_models: &[],
+    },
+    // 8. GitHub Copilot CLI — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "copilot",
+        name: "GitHub Copilot",
+        vendor: "GitHub",
+        driver: DriverKind::Acp,
+        binaries: &["copilot"],
+        acp_args: &["--acp"],
+        extra_home_paths: &[".local/bin/copilot"],
+        install_hint: "npm i -g @github/copilot",
+        login_hint: "copilot auth login",
+        default_models: &[],
+    },
+    // 9. Goose (Block) — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "goose",
+        name: "Goose",
+        vendor: "Block",
+        driver: DriverKind::Acp,
+        binaries: &["goose"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".local/bin/goose", ".goose/bin/goose"],
+        install_hint: "brew install block/tap/goose",
+        login_hint: "goose configure",
+        default_models: &[],
+    },
+    // 10. Cline CLI — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "cline",
+        name: "Cline",
+        vendor: "Cline",
+        driver: DriverKind::Acp,
+        binaries: &["cline"],
+        acp_args: &["--acp"],
+        extra_home_paths: &[".local/bin/cline"],
+        install_hint: "npm i -g cline",
+        login_hint: "cline auth",
+        default_models: &[],
+    },
+    // 11. Kilo Code — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "kilo",
+        name: "Kilo Code",
+        vendor: "Kilo",
+        driver: DriverKind::Acp,
+        binaries: &["kilocode", "kilo"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".local/bin/kilocode", ".local/bin/kilo"],
+        install_hint: "npm i -g @kilocode/cli",
+        login_hint: "kilocode auth",
+        default_models: &[],
+    },
+    // 12. Amp (Sourcegraph) — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "amp",
+        name: "Amp",
+        vendor: "Sourcegraph",
+        driver: DriverKind::Acp,
+        binaries: &["amp"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".amp/bin/amp", ".local/bin/amp"],
+        install_hint: "npm i -g @sourcegraph/amp",
+        login_hint: "amp login",
+        default_models: &[],
+    },
+    // 13. Kiro CLI (AWS) — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "kiro",
+        name: "Kiro CLI",
+        vendor: "AWS",
+        driver: DriverKind::Acp,
+        binaries: &["kiro-cli"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".kiro/bin/kiro-cli", ".local/bin/kiro-cli"],
+        install_hint: "curl -fsSL https://cli.kiro.dev/install | bash",
+        login_hint: "kiro-cli login",
+        default_models: &[],
+    },
+    // 14. Qwen Code (Alibaba) — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "qwen",
+        name: "Qwen Code",
+        vendor: "Alibaba",
+        driver: DriverKind::Acp,
+        binaries: &["qwen"],
+        acp_args: &["--acp"],
+        extra_home_paths: &[".qwen/bin/qwen", ".local/bin/qwen"],
+        install_hint: "npm i -g @qwen-code/qwen-code",
+        login_hint: "qwen（按终端提示完成登录或配置 API Key）",
+        default_models: &[],
+    },
+    // 15. Kimi CLI (Moonshot) — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "kimi",
+        name: "Kimi CLI",
+        vendor: "Moonshot",
+        driver: DriverKind::Acp,
+        binaries: &["kimi"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".kimi/bin/kimi", ".local/bin/kimi"],
+        install_hint: "uv tool install kimi-cli",
+        login_hint: "kimi login",
+        default_models: &[],
+    },
+    // 16. DeepSeek CLI — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "deepseek",
+        name: "DeepSeek",
+        vendor: "DeepSeek",
+        driver: DriverKind::Acp,
+        binaries: &["dsh", "deepseek"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".local/bin/dsh", ".local/bin/deepseek"],
+        install_hint: "安装 DeepSeek CLI（dsh）并初始化 acp profile",
+        login_hint: "dsh login",
+        default_models: &[],
+    },
+    // 17. Factory Droid — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "droid",
+        name: "Factory Droid",
+        vendor: "Factory",
+        driver: DriverKind::Acp,
+        binaries: &["droid"],
+        acp_args: &["acp"],
+        extra_home_paths: &[".factory/bin/droid", ".droid/bin/droid", ".local/bin/droid"],
+        install_hint: "curl -fsSL https://app.factory.ai/cli | sh",
+        login_hint: "droid login",
+        default_models: &[],
+    },
+    // 18. Augment Code — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "auggie",
+        name: "Augment Code",
+        vendor: "Augment",
+        driver: DriverKind::Acp,
+        binaries: &["auggie"],
+        acp_args: &["--acp"],
+        extra_home_paths: &[".augment/bin/auggie", ".local/bin/auggie"],
+        install_hint: "npm i -g @augmentcode/auggie",
+        login_hint: "auggie login",
+        default_models: &[],
+    },
+    // 19. CodeBuddy — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "codebuddy",
+        name: "CodeBuddy",
+        vendor: "Tencent",
+        driver: DriverKind::Acp,
+        binaries: &["codebuddy"],
+        acp_args: &["--acp"],
+        extra_home_paths: &[".codebuddy/bin/codebuddy", ".local/bin/codebuddy"],
+        install_hint: "npm i -g @tencent-ai/codebuddy-code",
+        login_hint: "codebuddy login",
+        default_models: &[],
+    },
+    // 20. JetBrains Junie — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "junie",
+        name: "Junie",
+        vendor: "JetBrains",
+        driver: DriverKind::Acp,
+        binaries: &["junie"],
+        acp_args: &["--acp"],
+        extra_home_paths: &[".junie/bin/junie", ".local/bin/junie"],
+        install_hint: "安装 JetBrains Junie CLI",
+        login_hint: "junie login",
+        default_models: &[],
+    },
+    // 21. Aider — ACP 统一驱动
+    BuiltinAgentSpec {
+        id: "aider",
+        name: "Aider",
+        vendor: "Aider",
+        driver: DriverKind::Acp,
+        binaries: &["aider"],
+        acp_args: &["--acp"],
+        extra_home_paths: &[".aider/bin/aider", ".local/bin/aider"],
+        install_hint: "pip install aider-chat",
+        login_hint: "通过环境变量配置对应模型商 API Key",
+        default_models: &[],
+    },
+];
+
+pub fn builtin_spec(id: &str) -> Option<&'static BuiltinAgentSpec> {
+    BUILTIN_AGENTS.iter().find(|a| a.id == id)
+}
+
+/// 持久化于本机 `meta["agent_configs"]` 的 Agent 配置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub driver: DriverKind,
+    /// 可选：用户手动指定的 CLI 路径或命令名（留空时自动扫描 PATH 与常见目录）。
+    #[serde(default)]
+    pub command: Option<String>,
+    /// 可选：覆盖/附加启动参数（ACP 驱动默认用内置 `acp_args`）。
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// 该 Agent 的默认模型（留空时跟随 CLI 自身默认）。
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// 该 Agent 的默认推理强度。
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    /// 用户补充的可选模型 ID（供无动态枚举接口的 Agent 或自建路由使用）。
+    #[serde(default)]
+    pub custom_models: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl AgentConfig {
+    pub fn from_builtin(spec: &BuiltinAgentSpec, enabled: bool) -> Self {
+        Self {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            vendor: spec.vendor.to_string(),
+            builtin: true,
+            enabled,
+            driver: spec.driver,
+            command: None,
+            args: spec.acp_args.iter().map(|s| s.to_string()).collect(),
+            default_model: None,
+            default_effort: None,
+            custom_models: Vec::new(),
+        }
+    }
+
+    pub fn effective_args(&self) -> Vec<String> {
+        if !self.args.is_empty() {
+            return self.args.clone();
+        }
+        builtin_spec(&self.id)
+            .map(|s| s.acp_args.iter().map(|a| a.to_string()).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// 发现扫描条目（展示给设置页与派活选择器）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentDiscovery {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub driver: DriverKind,
+    pub driver_label: String,
+    pub builtin: bool,
+    pub enabled: bool,
+    pub found: bool,
+    pub binary_path: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub version: Option<String>,
+    pub install_hint: String,
+    pub login_hint: String,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub custom_models: Vec<String>,
+}
+
+/// 单 Agent 深度连通性探活结果。
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentProbe {
+    pub id: String,
+    pub name: String,
+    pub driver: DriverKind,
+    pub found: bool,
+    pub ok: bool,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    pub account_summary: Option<String>,
+    pub protocol_info: Option<String>,
+    pub capabilities: Vec<String>,
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// 读取已保存的 Agent 配置列表；首次使用时默认启用 `codex`（向后兼容旧版行为）。
+pub fn load_configs(store: &Store) -> Vec<AgentConfig> {
+    let saved: Option<Vec<AgentConfig>> = store
+        .meta_get(CONFIG_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    match saved {
+        Some(mut list) if !list.is_empty() => {
+            // 同步内置元数据（vendor/builtin），不覆盖用户配置
+            for item in &mut list {
+                if let Some(spec) = builtin_spec(&item.id) {
+                    item.builtin = true;
+                    if item.vendor.is_empty() {
+                        item.vendor = spec.vendor.to_string();
+                    }
+                    if item.name.trim().is_empty() {
+                        item.name = spec.name.to_string();
+                    }
+                }
+            }
+            list
+        }
+        _ => {
+            let codex_spec = builtin_spec(DEFAULT_ENGINE).expect("codex builtin");
+            vec![AgentConfig::from_builtin(codex_spec, true)]
+        }
+    }
+}
+
+pub fn save_configs(store: &mut Store, list: &[AgentConfig]) -> Result<(), StoreError> {
+    let raw = serde_json::to_string(list)?;
+    store.meta_set(CONFIG_META_KEY, Some(&raw))
+}
+
+/// 校验并更新/新增一条 Agent 配置（内置可改参数与开关，自定义可新建或编辑）。
+pub fn upsert_config(store: &mut Store, mut cfg: AgentConfig) -> Result<Vec<AgentConfig>, String> {
+    cfg.id = cfg.id.trim().to_lowercase();
+    if !valid_engine_id(&cfg.id) {
+        return Err("Agent ID 需以小写字母或数字开头，仅允许小写字母、数字、-、_、:（最长 64 字符）".into());
+    }
+    cfg.name = cfg.name.trim().to_string();
+    if cfg.name.is_empty() {
+        return Err("Agent 名称不能为空".into());
+    }
+    cfg.command = cfg.command.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    cfg.default_model = cfg.default_model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    cfg.default_effort = cfg.default_effort.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    cfg.args = cfg.args.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    cfg.custom_models = cfg
+        .custom_models
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if let Some(spec) = builtin_spec(&cfg.id) {
+        cfg.builtin = true;
+        if cfg.vendor.trim().is_empty() {
+            cfg.vendor = spec.vendor.to_string();
+        }
+    } else {
+        cfg.builtin = false;
+        if cfg.command.is_none() {
+            return Err("自定义 Agent 必须填写 CLI 命令或可执行文件路径".into());
+        }
+        if cfg.vendor.trim().is_empty() {
+            cfg.vendor = "自定义".into();
+        }
+    }
+
+    let mut list = load_configs(store);
+    if let Some(slot) = list.iter_mut().find(|x| x.id == cfg.id) {
+        *slot = cfg;
+    } else {
+        list.push(cfg);
+    }
+    save_configs(store, &list).map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+/// 切换某 Agent（内置或自定义）的启用状态。
+pub fn set_enabled(store: &mut Store, id: &str, enabled: bool) -> Result<Vec<AgentConfig>, String> {
+    let id = id.trim().to_lowercase();
+    let mut list = load_configs(store);
+    if let Some(slot) = list.iter_mut().find(|x| x.id == id) {
+        slot.enabled = enabled;
+    } else if let Some(spec) = builtin_spec(&id) {
+        list.push(AgentConfig::from_builtin(spec, enabled));
+    } else {
+        return Err(format!("未知 Agent：{id}"));
+    }
+    save_configs(store, &list).map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+/// 删除一条自定义 Agent（内置 Agent 仅停用，不可删除）。
+pub fn remove_custom(store: &mut Store, id: &str) -> Result<Vec<AgentConfig>, String> {
+    let id = id.trim().to_lowercase();
+    if builtin_spec(&id).is_some() {
+        return Err("内置 Agent 不可删除，请直接关闭启用开关".into());
+    }
+    let mut list = load_configs(store);
+    let before = list.len();
+    list.retain(|x| x.id != id);
+    if list.len() == before {
+        return Err(format!("未找到自定义 Agent：{id}"));
+    }
+    save_configs(store, &list).map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+/// 解析某个 Agent 的有效配置（优先已保存配置，其次内置规格）。
+pub fn resolve_config(store: &Store, id: &str) -> Option<AgentConfig> {
+    let list = load_configs(store);
+    if let Some(found) = list.into_iter().find(|x| x.id == id) {
+        return Some(found);
+    }
+    builtin_spec(id).map(|spec| AgentConfig::from_builtin(spec, false))
+}
+
+/// 定位某个 Agent 的本机可执行文件（优先自定义覆盖路径，codex 走原生包穿透，其余扫 PATH + 常见安装目录）。
+pub fn locate_binary(cfg: &AgentConfig) -> Option<PathBuf> {
+    if cfg.driver == DriverKind::CodexAppServer && cfg.command.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return codex::locate().map(|b| b.path);
+    }
+    if let Some(spec) = builtin_spec(&cfg.id) {
+        return find_tool_with_extras(spec.binaries, spec.extra_home_paths, cfg.command.as_deref());
+    }
+    find_tool_with_extras(&[], &[], cfg.command.as_deref())
+}
+
+/// 并发扫描全部 21 个内置 Agent + 已配置的自定义 Agent（PATH + 登录 Shell PATH + 常见安装目录）。
+pub async fn scan_all(configs: Vec<AgentConfig>) -> Vec<AgentDiscovery> {
+    let cfg_map: HashMap<String, AgentConfig> = configs.iter().cloned().map(|c| (c.id.clone(), c)).collect();
+    let mut ordered: Vec<(AgentConfig, &'static str, &'static str)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for spec in BUILTIN_AGENTS {
+        seen.insert(spec.id.to_string());
+        let cfg = cfg_map
+            .get(spec.id)
+            .cloned()
+            .unwrap_or_else(|| AgentConfig::from_builtin(spec, false));
+        ordered.push((cfg, spec.install_hint, spec.login_hint));
+    }
+    for cfg in configs {
+        if !seen.contains(&cfg.id) {
+            ordered.push((cfg, "自定义 CLI", "按该 CLI 自身文档完成登录"));
+        }
+    }
+
+    let mut set = JoinSet::new();
+    for (idx, (cfg, install_hint, login_hint)) in ordered.into_iter().enumerate() {
+        set.spawn_blocking(move || {
+            let bin = locate_binary(&cfg);
+            let version = bin.as_deref().and_then(|p| read_cli_version(p, Duration::from_secs(2)));
+            let disc = AgentDiscovery {
+                id: cfg.id.clone(),
+                name: cfg.name.clone(),
+                vendor: cfg.vendor.clone(),
+                driver: cfg.driver,
+                driver_label: cfg.driver.label().to_string(),
+                builtin: cfg.builtin,
+                enabled: cfg.enabled,
+                found: bin.is_some(),
+                binary_path: bin.map(|p| p.to_string_lossy().into_owned()),
+                command: cfg.command.clone(),
+                args: cfg.effective_args(),
+                version,
+                install_hint: install_hint.to_string(),
+                login_hint: login_hint.to_string(),
+                default_model: cfg.default_model.clone(),
+                default_effort: cfg.default_effort.clone(),
+                custom_models: cfg.custom_models.clone(),
+            };
+            (idx, disc)
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            results.push(item);
+        }
+    }
+    results.sort_by_key(|(idx, _)| *idx);
+    results.into_iter().map(|(_, d)| d).collect()
+}
+
+/// 针对单个 Agent 执行深度连通性探活（只读，不接触凭据文件）。
+pub async fn probe_agent(cfg: &AgentConfig) -> AgentProbe {
+    let started = Instant::now();
+    let mut out = AgentProbe {
+        id: cfg.id.clone(),
+        name: cfg.name.clone(),
+        driver: cfg.driver,
+        ..Default::default()
+    };
+
+    if cfg.driver == DriverKind::CodexAppServer && cfg.command.is_none() {
+        let p = codex::probe().await;
+        out.found = p.found;
+        out.ok = p.found && p.app_server_ok && p.logged_in;
+        out.binary_path = p.binary_path;
+        out.version = p.version;
+        out.account_summary = match (p.account_type.as_deref(), p.plan_type.as_deref()) {
+            (Some("chatgpt"), Some(plan)) => Some(format!("ChatGPT {plan}")),
+            (Some("chatgpt"), None) => Some("ChatGPT".into()),
+            (Some(t), _) if t != "none" => Some(t.to_string()),
+            _ => None,
+        };
+        out.protocol_info = if p.app_server_ok { Some("codex app-server JSON-RPC".into()) } else { None };
+        out.error = p.error;
+        out.elapsed_ms = p.elapsed_ms;
+        return out;
+    }
+
+    let cfg_clone = cfg.clone();
+    let bin = tokio::task::spawn_blocking(move || locate_binary(&cfg_clone))
+        .await
+        .ok()
+        .flatten();
+    let Some(bin) = bin else {
+        let hint = builtin_spec(&cfg.id).map(|s| s.install_hint).unwrap_or("请检查命令路径是否正确");
+        out.error = Some(format!("未在 PATH 或常见安装目录中找到 {}（{}）", cfg.name, hint));
+        out.elapsed_ms = started.elapsed().as_millis() as u64;
+        return out;
+    };
+    out.found = true;
+    out.binary_path = Some(bin.to_string_lossy().into_owned());
+    let bin_for_ver = bin.clone();
+    out.version = tokio::task::spawn_blocking(move || read_cli_version(&bin_for_ver, Duration::from_secs(3)))
+        .await
+        .ok()
+        .flatten();
+
+    match cfg.driver {
+        DriverKind::CodexAppServer => {
+            // 自定义路径 codex
+            let bin_struct = codex::CodexBinary { path: bin, native: true, extra_path: vec![], env: vec![] };
+            match tokio::time::timeout(Duration::from_secs(20), crate::appserver::AppServer::spawn(&bin_struct, None)).await {
+                Ok(Ok((srv, _init, _rx))) => {
+                    srv.shutdown().await;
+                    out.ok = true;
+                    out.protocol_info = Some("codex app-server JSON-RPC".into());
+                }
+                Ok(Err(e)) => out.error = Some(e.to_string()),
+                Err(_) => out.error = Some("codex app-server 探活超时".into()),
+            }
+        }
+        DriverKind::ClaudeStream => {
+            out.protocol_info = Some("Claude Code stream-json".into());
+            let bin_auth = bin.clone();
+            let auth_out = tokio::task::spawn_blocking(move || run_short_cli(&bin_auth, &["auth", "status"], Duration::from_secs(4)))
+                .await
+                .ok()
+                .flatten();
+            if let Some((ok, text)) = auth_out {
+                let first = first_clean_line(&text);
+                if ok {
+                    out.ok = true;
+                    out.account_summary = first.or_else(|| Some("已复用本机 Claude 登录".into()));
+                } else {
+                    // 某些旧版 claude 没有 auth status 子命令，只要 --version 正常即标记 CLI 就绪
+                    if text.contains("unknown command") || text.contains("Unknown command") {
+                        out.ok = out.version.is_some();
+                        out.account_summary = Some("CLI 已就绪（复用本机登录）".into());
+                    } else {
+                        out.ok = false;
+                        out.error = first.or_else(|| Some("Claude 未登录，请在终端执行 claude login".into()));
+                    }
+                }
+            } else {
+                out.ok = out.version.is_some();
+                out.account_summary = Some("CLI 已就绪（复用本机登录）".into());
+            }
+        }
+        DriverKind::GrokStream => {
+            out.protocol_info = Some("Grok stream-json".into());
+            let bin_who = bin.clone();
+            let who = tokio::task::spawn_blocking(move || run_short_cli(&bin_who, &["whoami"], Duration::from_secs(4)))
+                .await
+                .ok()
+                .flatten();
+            if let Some((ok, text)) = who {
+                let first = first_clean_line(&text);
+                if ok {
+                    out.ok = true;
+                    out.account_summary = first.or_else(|| Some("已复用本机 Grok 登录".into()));
+                } else {
+                    out.ok = false;
+                    out.error = first.or_else(|| Some("Grok 未登录，请在终端执行 grok login".into()));
+                }
+            } else {
+                out.ok = out.version.is_some();
+                out.account_summary = Some("CLI 已就绪".into());
+            }
+        }
+        DriverKind::Acp => {
+            let args = cfg.effective_args();
+            match acp::probe_acp(&bin, &args, Duration::from_secs(12)).await {
+                Ok(info) => {
+                    out.ok = true;
+                    out.protocol_info = Some(format!("ACP v{}", info.protocol_version));
+                    out.capabilities = info.capabilities;
+                    if let Some(summary) = info.agent_title {
+                        out.account_summary = Some(summary);
+                    }
+                }
+                Err(e) => {
+                    out.ok = false;
+                    out.error = Some(e);
+                }
+            }
+        }
+    }
+
+    out.elapsed_ms = started.elapsed().as_millis() as u64;
+    out
+}
+
+/// 获取指定 Agent 的可用模型列表（codex 走 `Engine::models`，其余走 ACP 动态发现 / CLI 子命令 / 内置推荐 + 自定义模型）。
+pub async fn list_models_for_agent(cfg: &AgentConfig, cwd: Option<&Path>) -> Result<Vec<ModelInfo>, String> {
+    let mut models: Vec<ModelInfo> = Vec::new();
+    let cfg_clone = cfg.clone();
+    let bin = tokio::task::spawn_blocking(move || locate_binary(&cfg_clone))
+        .await
+        .ok()
+        .flatten();
+
+    match cfg.driver {
+        DriverKind::Acp => {
+            if let Some(ref b) = bin {
+                let args = cfg.effective_args();
+                let workdir = cwd.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+                if let Ok(live) = acp::list_models(b, &args, &workdir, Duration::from_secs(14)).await
+                    && !live.is_empty()
+                {
+                    models = live;
+                }
+                // opencode 回退：`opencode models`
+                if models.is_empty() && cfg.id == "opencode" {
+                    let b2 = b.clone();
+                    if let Ok(Some((true, out))) =
+                        tokio::task::spawn_blocking(move || run_short_cli(&b2, &["models"], Duration::from_secs(6))).await
+                    {
+                        models = parse_plain_model_lines(&out);
+                    }
+                }
+            }
+        }
+        DriverKind::GrokStream => {
+            if let Some(ref b) = bin {
+                let b2 = b.clone();
+                if let Ok(Some((true, out))) =
+                    tokio::task::spawn_blocking(move || run_short_cli(&b2, &["models"], Duration::from_secs(6))).await
+                {
+                    models = parse_grok_models(&out);
+                }
+            }
+        }
+        DriverKind::ClaudeStream | DriverKind::CodexAppServer => {}
+    }
+
+    // 若动态获取为空，使用内置模型目录
+    if models.is_empty()
+        && let Some(spec) = builtin_spec(&cfg.id)
+    {
+        models = spec
+            .default_models
+            .iter()
+            .map(|m| ModelInfo {
+                id: m.id.to_string(),
+                name: m.name.to_string(),
+                description: m.description.to_string(),
+                efforts: m
+                    .efforts
+                    .iter()
+                    .map(|e| Effort { id: e.to_string(), description: String::new() })
+                    .collect(),
+                default_effort: m.default_effort.map(str::to_string),
+                images: m.images,
+                is_default: m.is_default,
+            })
+            .collect();
+    }
+
+    // 合并用户在设置页填写的自定义模型
+    for cm in &cfg.custom_models {
+        if !models.iter().any(|m| m.id == *cm) {
+            models.push(ModelInfo {
+                id: cm.clone(),
+                name: cm.clone(),
+                description: "自定义模型".into(),
+                efforts: Vec::new(),
+                default_effort: None,
+                images: true,
+                is_default: models.is_empty(),
+            });
+        }
+    }
+
+    // 应用用户配置的默认模型/强度
+    if let Some(ref def_m) = cfg.default_model {
+        if !models.iter().any(|m| m.id == *def_m) {
+            models.push(ModelInfo {
+                id: def_m.clone(),
+                name: def_m.clone(),
+                description: "来自 Agent 默认配置".into(),
+                efforts: Vec::new(),
+                default_effort: cfg.default_effort.clone(),
+                images: true,
+                is_default: true,
+            });
+        }
+        for m in &mut models {
+            m.is_default = m.id == *def_m;
+            if m.is_default
+                && let Some(ref e) = cfg.default_effort
+            {
+                m.default_effort = Some(e.clone());
+            }
+        }
+    }
+
+    Ok(models)
+}
+
+pub fn parse_grok_models(raw: &str) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    let mut default_id: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Default model:") {
+            let id = rest.trim();
+            if !id.is_empty() {
+                default_id = Some(id.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("* ").or_else(|| trimmed.strip_prefix("- ")) {
+            let is_def = rest.contains("(default)");
+            let id = rest.split_whitespace().next().unwrap_or("").trim();
+            if !id.is_empty() && !out.iter().any(|m: &ModelInfo| m.id == id) {
+                out.push(ModelInfo {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: if is_def { "Grok 默认模型".into() } else { "Grok CLI 可用模型".into() },
+                    efforts: GROK_EFFORTS
+                        .iter()
+                        .map(|e| Effort { id: e.to_string(), description: String::new() })
+                        .collect(),
+                    default_effort: Some("medium".into()),
+                    images: true,
+                    is_default: is_def,
+                });
+            }
+        }
+    }
+    if let Some(def) = default_id {
+        for m in &mut out {
+            m.is_default = m.id == def;
+        }
+    }
+    out
+}
+
+fn parse_plain_model_lines(raw: &str) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let id = line.trim();
+        if id.is_empty() || id.contains(' ') || id.starts_with("Usage") || id.starts_with("Error") {
+            continue;
+        }
+        if !out.iter().any(|m: &ModelInfo| m.id == id) {
+            out.push(ModelInfo {
+                id: id.to_string(),
+                name: id.to_string(),
+                description: "CLI 可用模型".into(),
+                efforts: Vec::new(),
+                default_effort: None,
+                images: true,
+                is_default: out.is_empty(),
+            });
+        }
+    }
+    out
+}
+
+fn first_clean_line(raw: &str) -> Option<String> {
+    raw.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|s| s.chars().take(120).collect())
+}
+
+fn read_cli_version(bin: &Path, timeout: Duration) -> Option<String> {
+    let (ok, text) = run_short_cli(bin, &["--version"], timeout)?;
+    if !ok && text.trim().is_empty() {
+        return None;
+    }
+    first_clean_line(&text)
+}
+
+fn run_short_cli(bin: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args)
+        .env("PATH", tool_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    quiet_std(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let text = if !stdout.is_empty() { stdout } else { stderr };
+    Some((out.status.success(), text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_has_21_unique_builtins() {
+        assert_eq!(BUILTIN_AGENTS.len(), 21);
+        let ids: HashSet<&str> = BUILTIN_AGENTS.iter().map(|a| a.id).collect();
+        assert_eq!(ids.len(), 21);
+        for required in ["codex", "claude", "antigravity", "gemini", "grok", "opencode", "cursor", "copilot", "goose", "deepseek"] {
+            assert!(builtin_spec(required).is_some(), "missing builtin {required}");
+        }
+        assert_eq!(builtin_spec("codex").unwrap().driver, DriverKind::CodexAppServer);
+        assert_eq!(builtin_spec("claude").unwrap().driver, DriverKind::ClaudeStream);
+        assert_eq!(builtin_spec("antigravity").unwrap().driver, DriverKind::Acp);
+        assert_eq!(builtin_spec("opencode").unwrap().driver, DriverKind::Acp);
+    }
+
+    #[test]
+    fn config_crud_and_defaults_work() {
+        let mut store = Store::open_in_memory().unwrap();
+        let initial = load_configs(&store);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].id, "codex");
+        assert!(initial[0].enabled);
+
+        // 启用内置 claude 与 antigravity
+        let list = set_enabled(&mut store, "claude", true).unwrap();
+        assert!(list.iter().any(|a| a.id == "claude" && a.enabled));
+        let list = set_enabled(&mut store, "antigravity", true).unwrap();
+        assert!(list.iter().any(|a| a.id == "antigravity" && a.enabled));
+
+        // 添加自定义 ACP Agent
+        let custom = AgentConfig {
+            id: "my-acp".into(),
+            name: "My Custom ACP".into(),
+            vendor: "Team".into(),
+            builtin: false,
+            enabled: true,
+            driver: DriverKind::Acp,
+            command: Some("/usr/local/bin/my-agent".into()),
+            args: vec!["acp".into()],
+            default_model: Some("team-model-1".into()),
+            default_effort: None,
+            custom_models: vec!["team-model-1".into(), "team-model-2".into()],
+        };
+        let list = upsert_config(&mut store, custom).unwrap();
+        assert!(list.iter().any(|a| a.id == "my-acp" && !a.builtin));
+
+        // 内置不可删除，自定义可删除
+        assert!(remove_custom(&mut store, "claude").is_err());
+        let list = remove_custom(&mut store, "my-acp").unwrap();
+        assert!(!list.iter().any(|a| a.id == "my-acp"));
+    }
+
+    #[test]
+    fn parses_grok_models_output() {
+        let sample = "You are logged in.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  * grok-code-fast-1\n";
+        let list = parse_grok_models(sample);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "grok-4.7");
+        assert!(list[0].is_default);
+        assert_eq!(list[1].id, "grok-code-fast-1");
+        assert!(!list[1].is_default);
+    }
+
+    #[tokio::test]
+    async fn scan_all_returns_all_21_builtins_and_customs() {
+        let store = Store::open_in_memory().unwrap();
+        let list = scan_all(load_configs(&store)).await;
+        assert_eq!(list.len(), 21);
+        for d in list.iter().filter(|d| d.found) {
+            eprintln!("[scan] found {} ({}) @ {:?} ver={:?}", d.id, d.driver_label, d.binary_path, d.version);
+        }
+    }
+}

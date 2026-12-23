@@ -46,10 +46,16 @@ str_enum!(
     TitleSource { Auto => "auto", User => "user" }
 );
 
-str_enum!(
-    /// 执行引擎。M0 仅 codex（app-server JSON-RPC），后续扩展 claude / acp。
-    Engine { Codex => "codex" }
-);
+/// 默认执行引擎（向后兼容）。
+pub const DEFAULT_ENGINE: &str = "codex";
+
+/// 校验执行引擎 / Agent ID 合法性（小写字母或数字开头，允许 `-`、`_`、`:`，最长 64 字符）。
+pub fn valid_engine_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b':'))
+}
 
 str_enum!(
     /// 工作区模式：隔离 worktree / 直接改项目目录 / 临时隔离目录（临时会话）。
@@ -148,8 +154,8 @@ pub struct Task {
 pub struct Session {
     pub id: String,
     pub task_id: String,
-    pub engine: Engine,
-    /// 引擎侧线程 ID（codex `thread/start` 返回），用于断线续接。
+    pub engine: String,
+    /// 引擎侧线程/会话 ID（codex `thread/start` / claude `session_id` / ACP `sessionId`），用于断线续接。
     pub engine_thread_id: Option<String>,
     /// 执行驻留设备：会话只在这台设备上执行，其他设备只同步状态。
     pub exec_device: String,
@@ -271,6 +277,9 @@ pub struct NewTask {
     /// 可选：隔离 worktree 的基准引用（分支名 / `origin/<branch>` / commit SHA）；为空时用当前 HEAD。
     #[serde(default)]
     pub base_ref: Option<String>,
+    /// 可选：指定执行 Agent ID（如 `codex` / `claude` / `antigravity` / `opencode` / `grok` 等）；为空时使用默认 Agent。
+    #[serde(default)]
+    pub engine: Option<String>,
 }
 
 /// 任务详情视图（任务 + 当前会话 + 回合 + 条目）。

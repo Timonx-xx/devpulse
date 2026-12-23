@@ -32,6 +32,7 @@ export function Sidebar() {
   const [filter, setFilter] = useState("");
   const [searching, setSearching] = useState(false);
   const briefs = useStore((s) => s.briefs);
+  const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
   const feishuMentions = useStore((s) => s.feishuMentions);
@@ -71,7 +72,7 @@ export function Sidebar() {
   /** 处理 agent + 项目名；在其他设备上执行时附设备名 */
   const whereOf = (t: Task) => {
     const d = briefs[t.id]?.exec_device;
-    return [agentOf(briefs[t.id])?.name, placeOf(t), d && d !== deviceId ? devices[d] ?? "其他设备" : null].filter(Boolean).join(" · ");
+    return [agentOf(briefs[t.id], agents)?.name, placeOf(t), d && d !== deviceId ? devices[d] ?? "其他设备" : null].filter(Boolean).join(" · ");
   };
 
   return (

@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { agentDisplayName } from "../agent";
 import { api, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
 import { actions, onPulse, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
@@ -60,7 +61,11 @@ function LiveView() {
   const localId = useStore((s) => s.deviceId);
   const live = useStore((s) => s.live);
   const settings = useStore((s) => s.settings);
-  const { models } = useModels();
+  const agents = useStore((s) => s.agents);
+  const enabledAgents = agents.filter((a) => a.enabled);
+  const activeAgentId = (settings?.default_agent && enabledAgents.some((a) => a.id === settings.default_agent)) ? settings.default_agent : enabledAgents[0]?.id ?? "codex";
+  const agentLabel = enabledAgents.length > 1 ? `${agentDisplayName(activeAgentId, agents)} +${enabledAgents.length - 1}` : agentDisplayName(activeAgentId, agents);
+  const { models } = useModels(activeAgentId);
   const [hub, setHub] = useState<HubState | null>(null);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [team, setTeam] = useState<any[]>([]);
@@ -100,7 +105,7 @@ function LiveView() {
         </Section>
       )}
       <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"} mates={[...mates.values()].map((m) => ({ id: m.id, name: m.name, active: m.n })).sort((a, b) => b.active - a.active)}
-        devices={devices} localId={localId} hub={hub} sync={sync} model={settings?.model ? `${modelName(models, settings.model)}${settings.effort ? ` · ${effortLabel(settings.effort)}` : ""}` : "默认模型"} now={now} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
+        devices={devices} localId={localId} hub={hub} sync={sync} agentLabel={agentLabel} model={settings?.model ? `${modelName(models, settings.model)}${settings.effort ? ` · ${effortLabel(settings.effort)}` : ""}` : "默认模型"} now={now} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
       <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新任务…</button>}>
         {working.length === 0 && <p className="ov-none">{pick ? "这条链路上没有进行中的任务" : "没有进行中的任务"}</p>}
         {working.map((t) => {
