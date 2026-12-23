@@ -226,6 +226,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             <KbQaPanel
               projectId={pid}
               projectName={curProject.name}
+              entries={entries}
               onSelectDoc={(p) => { pick(p); }}
               onClose={() => setQaOpen(false)}
             />
@@ -307,6 +308,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             <KbQaPanel
               projectId={pid}
               projectName={curProject.name}
+              entries={entries}
               currentEntry={cur}
               focusTick={qaFocusTick}
               onSelectDoc={(p) => { pick(p); }}

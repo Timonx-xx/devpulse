@@ -260,6 +260,10 @@ struct KbQaAskReq {
     #[serde(default)]
     focus_path: Option<String>,
     #[serde(default)]
+    selected_paths: Option<Vec<String>>,
+    #[serde(default)]
+    manual_paths: Vec<String>,
+    #[serde(default)]
     history: Vec<kb_qa::QaHistoryTurn>,
 }
 
@@ -295,6 +299,8 @@ async fn kb_qa_ask(
                 effort: req.effort,
                 question: req.question,
                 focus_path: req.focus_path,
+                selected_paths: req.selected_paths,
+                manual_paths: req.manual_paths,
                 history: req.history,
             },
             emit,

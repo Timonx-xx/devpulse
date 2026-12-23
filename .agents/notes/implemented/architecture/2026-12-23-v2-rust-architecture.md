@@ -37,7 +37,7 @@ date: 2026-12-23
     删除分支默认 -d，未合并返回 needs_force，二次确认后才用 -D。撤销删除按 `refs/devpulse/restore/<ms>/<branch>` 重建分支，保留当前工作区。
   - `project`：内置提示词 `prompts/base.md`（git/文档规范）作为 developerInstructions 注入；docs 骨架；合并前钩子
     （Conventional Commits、疑似密钥=block、docs 未同步、`.devpulse/hooks/pre-merge*` 自定义钩子非零=block）。
-  - `kb_qa`：项目知识库只读多 Agent 流式问答。`knowledge::retrieve_for_qa` 融合当前阅读文档、全文关键词命中、词元 TF-IDF 相关度与项目概览兜底并附带知识库目录清单；支持探测本机 `codex`（复用共享 `app-server` 的 `read-only` + `ephemeral` 线程并支持选模型/推理强度）、`claude`（`stream-json` 只读工具白名单）、`opencode` 与 `gemini`，经 Tauri 事件 `dp-kb-qa` 实时流式推送正文/思考增量与状态，支持随时中止且不污染任务栏。
+  - `kb_qa`：项目知识库只读多 Agent 流式问答。`knowledge::retrieve_for_qa` 融合当前阅读文档、全文关键词命中、词元 TF-IDF 相关度与项目概览兜底并附带知识库目录清单，`retrieve_for_qa_selected` 支持发送前严格按用户编辑后的 `selected_paths`（可逐个删除默认条目、自由搜索勾选任意知识库条目或清空为 0 篇，路径仅限已发现知识库条目）组装正文上下文；支持探测本机 `codex`（复用共享 `app-server` 的 `read-only` + `ephemeral` 线程并支持选模型/推理强度）、`claude`（`stream-json` 只读工具白名单）、`opencode` 与 `gemini`，经 Tauri 事件 `dp-kb-qa` 实时流式推送正文/思考增量与状态，支持随时中止且不污染任务栏。
 - `devpulse-hub`：axum + SQLite 单二进制。argon2 密码，令牌 `dph_…` 以 sha256 存储；首个管理员 `/api/setup`，其余邀请码注册。
   - 首次初始化与注册在 SQLite IMMEDIATE 事务内复核，邀请码按未过期及剩余次数条件扣减，与建号、签发令牌同事务。
   - 登录按去空格、忽略大小写的用户名计数，60 秒固定窗口内失败 5 次后返回 429，成功清零。令牌自签发起 30 天失效，POST /api/logout 吊销当前令牌。旧库追加 disabled_users、login_failures 与索引。

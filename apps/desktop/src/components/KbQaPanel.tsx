@@ -3,6 +3,7 @@ import {
   api,
   errText,
   onKbQaEvent,
+  type KbCategory,
   type KbEntry,
   type KbQaCitation,
   type KbQaContext,
@@ -31,10 +32,22 @@ interface QaMessage {
 }
 
 const REASON_LABEL: Record<string, string> = {
+  manual: "手动",
   focus: "当前阅读",
   search: "检索命中",
   relevant: "相关",
+  selected: "已选",
   overview: "概览",
+};
+
+const CAT_LABEL: Record<KbCategory, string> = {
+  rule: "规则",
+  sop: "SOP",
+  decision: "决策",
+  architecture: "架构",
+  pitfall: "踩坑",
+  contract: "契约",
+  guide: "说明",
 };
 
 const AGENT_LABEL: Record<string, string> = {
@@ -43,6 +56,8 @@ const AGENT_LABEL: Record<string, string> = {
   opencode: "OpenCode",
   gemini: "Gemini CLI",
 };
+
+const MAX_ATTACHMENTS = 20;
 
 let agentsCache: QaAgentInfo[] | null = null;
 const historyByProject = new Map<string, QaMessage[]>();
@@ -63,6 +78,7 @@ function loadSavedModel(): ModelChoice {
 export function KbQaPanel({
   projectId,
   projectName,
+  entries = [],
   currentEntry,
   focusTick,
   onSelectDoc,
@@ -70,6 +86,7 @@ export function KbQaPanel({
 }: {
   projectId: string;
   projectName: string;
+  entries?: KbEntry[];
   currentEntry?: KbEntry;
   focusTick?: number;
   onSelectDoc: (path: string) => void;
@@ -86,14 +103,21 @@ export function KbQaPanel({
   const [includeCurrent, setIncludeCurrent] = useState<boolean>(!!currentEntry);
   const [question, setQuestion] = useState("");
   const [preview, setPreview] = useState<KbQaContext | null>(null);
+  const [excludedPaths, setExcludedPaths] = useState<Set<string>>(() => new Set());
+  const [pinnedPaths, setPinnedPaths] = useState<string[]>([]);
+  const [suppressAuto, setSuppressAuto] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState("");
   const [messages, setMessages] = useState<QaMessage[]>(() => historyByProject.get(projectId) ?? []);
   const [activeQaId, setActiveQaId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
   const scroller = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const pickerRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const activeQaRef = useRef<string | null>(null);
+  const previewQueryRef = useRef<string>("");
   const pendingEvents = useRef<Map<string, KbQaEvent[]>>(new Map());
 
   useEffect(() => {
@@ -104,10 +128,16 @@ export function KbQaPanel({
     historyByProject.set(projectId, messages);
   }, [projectId, messages]);
 
-  // 切换项目时：停止旧项目未完成的流式问答并切换历史
+  // 切换项目时：停止旧项目未完成的流式问答，重置附带编辑状态并切换历史
   useEffect(() => {
     setMessages(historyByProject.get(projectId) ?? []);
     setPreview(null);
+    previewQueryRef.current = "";
+    setExcludedPaths(new Set());
+    setPinnedPaths([]);
+    setSuppressAuto(false);
+    setPickerOpen(false);
+    setPickerQuery("");
     return () => {
       const runningId = activeQaRef.current;
       if (runningId) {
@@ -117,13 +147,44 @@ export function KbQaPanel({
     };
   }, [projectId]);
 
-  // 点“问这篇”时勾选附带当前文档并聚焦输入框
+  // 点击外部或按 Escape 关闭文档选择器
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+        setPickerOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [pickerOpen]);
+
+  // 点“问这篇”时确保当前文档已纳入附带清单并聚焦输入框
   useEffect(() => {
     if (focusTick && currentEntry) {
       setIncludeCurrent(true);
+      setExcludedPaths((prev) => {
+        if (!prev.has(currentEntry.path)) return prev;
+        const next = new Set(prev);
+        next.delete(currentEntry.path);
+        return next;
+      });
+      if (suppressAuto) {
+        setPinnedPaths((prev) => (prev.includes(currentEntry.path) ? prev : [...prev, currentEntry.path]));
+      }
       inputRef.current?.focus();
     }
-  }, [focusTick, currentEntry?.path]);
+  }, [focusTick, currentEntry?.path, suppressAuto]);
 
   // 探测本机可用 Agent
   const loadAgents = (force = false) => {
@@ -152,7 +213,6 @@ export function KbQaPanel({
   const applyEvent = (list: QaMessage[], ev: KbQaEvent): { next: QaMessage[]; matched: boolean } => {
     let idx = list.findIndex((m) => m.qaId === ev.qa_id);
     if (idx < 0) {
-      // invoke 返回前事件已到达：绑定到最新的等待中的 streaming 消息
       idx = list.findIndex((m) => m.qaId === null && m.status === "streaming");
     }
     if (idx < 0) return { next: list, matched: false };
@@ -223,7 +283,7 @@ export function KbQaPanel({
     }
   }, [messages]);
 
-  // 实时预览将附带的知识库条目
+  // 实时预览默认推荐附带的知识库条目
   const focusPath = includeCurrent && currentEntry ? currentEntry.path : null;
   useEffect(() => {
     if (!projectId) return;
@@ -232,14 +292,150 @@ export function KbQaPanel({
     const t = setTimeout(() => {
       api
         .kbQaPreview(projectId, q, focusPath)
-        .then((ctx) => !off && setPreview(ctx))
+        .then((ctx) => {
+          if (off) return;
+          previewQueryRef.current = question.trim();
+          setPreview(ctx);
+        })
         .catch(() => !off && setPreview(null));
     }, question.trim() ? 220 : 80);
     return () => {
       off = true;
       clearTimeout(t);
     };
-  }, [projectId, question, focusPath]);
+  }, [projectId, question, focusPath, entries.length]);
+
+  // 发送前可编辑的最终附带文档清单（默认推荐 - 用户删除 + 用户手动勾选）
+  const entryByPath = useMemo(() => new Map(entries.map((e) => [e.path, e])), [entries]);
+  const autoCitations = useMemo(() => (suppressAuto ? [] : preview?.citations ?? []), [suppressAuto, preview]);
+  const autoSet = useMemo(() => new Set(autoCitations.map((c) => c.path)), [autoCitations]);
+  const pinnedSet = useMemo(() => new Set(pinnedPaths), [pinnedPaths]);
+
+  const attachedDocs = useMemo<KbQaCitation[]>(() => {
+    const out: KbQaCitation[] = [];
+    const seen = new Set<string>();
+    for (const c of autoCitations) {
+      if (excludedPaths.has(c.path) || seen.has(c.path)) continue;
+      seen.add(c.path);
+      out.push(pinnedSet.has(c.path) ? { ...c, reason: "manual" } : c);
+    }
+    for (const path of pinnedPaths) {
+      if (seen.has(path)) continue;
+      const e = entryByPath.get(path);
+      if (!e) continue;
+      seen.add(path);
+      out.push({
+        path: e.path,
+        title: e.title,
+        category: e.category,
+        policy: e.policy,
+        stale: e.freshness.state === "stale",
+        reason: "manual",
+      });
+    }
+    return out;
+  }, [autoCitations, excludedPaths, pinnedPaths, pinnedSet, entryByPath]);
+
+  const attachedSet = useMemo(() => new Set(attachedDocs.map((d) => d.path)), [attachedDocs]);
+  const isAttachmentEdited = suppressAuto || excludedPaths.size > 0 || pinnedPaths.length > 0;
+
+  // 文档选择器搜索过滤
+  const filteredEntries = useMemo(() => {
+    const terms = pickerQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return entries;
+    return entries.filter((e) => {
+      const hay = `${e.title} ${e.path} ${e.tags.join(" ")} ${e.category} ${CAT_LABEL[e.category] ?? ""} ${e.scope} ${e.summary}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+  }, [entries, pickerQuery]);
+
+  const removeAttachment = (path: string) => {
+    setPinnedPaths((prev) => prev.filter((p) => p !== path));
+    setExcludedPaths((prev) => {
+      if (prev.has(path)) return prev;
+      const next = new Set(prev);
+      next.add(path);
+      return next;
+    });
+    if (currentEntry?.path === path) {
+      setIncludeCurrent(false);
+    }
+  };
+
+  const addAttachment = (path: string) => {
+    if (attachedSet.has(path)) return;
+    if (attachedDocs.length >= MAX_ATTACHMENTS) {
+      toast("附带文档已达上限", `单次最多附带 ${MAX_ATTACHMENTS} 篇文档，请先移除部分条目`, "warn");
+      return;
+    }
+    setExcludedPaths((prev) => {
+      if (!prev.has(path)) return prev;
+      const next = new Set(prev);
+      next.delete(path);
+      return next;
+    });
+    setPinnedPaths((prev) => (prev.includes(path) ? prev : [...prev, path]));
+  };
+
+  const toggleAttachment = (path: string) => {
+    if (attachedSet.has(path)) removeAttachment(path);
+    else addAttachment(path);
+  };
+
+  const selectFilteredAttachments = () => {
+    const toAdd = filteredEntries.map((e) => e.path).filter((p) => !attachedSet.has(p));
+    if (!toAdd.length) return;
+    const room = Math.max(0, MAX_ATTACHMENTS - attachedDocs.length);
+    if (room === 0) {
+      toast("附带文档已达上限", `单次最多附带 ${MAX_ATTACHMENTS} 篇文档`, "warn");
+      return;
+    }
+    const chosen = toAdd.slice(0, room);
+    setExcludedPaths((prev) => {
+      const next = new Set(prev);
+      for (const p of chosen) next.delete(p);
+      return next;
+    });
+    setPinnedPaths((prev) => {
+      const next = prev.slice();
+      for (const p of chosen) if (!next.includes(p)) next.push(p);
+      return next;
+    });
+    if (toAdd.length > room) {
+      toast("已按上限勾选", `仅新增前 ${room} 篇（单次上限 ${MAX_ATTACHMENTS} 篇）`, "info");
+    }
+  };
+
+  const clearAttachments = () => {
+    setSuppressAuto(true);
+    setPinnedPaths([]);
+    setExcludedPaths(new Set());
+    setIncludeCurrent(false);
+  };
+
+  const resetAttachments = () => {
+    setSuppressAuto(false);
+    setExcludedPaths(new Set());
+    setPinnedPaths([]);
+  };
+
+  const toggleIncludeCurrent = (checked: boolean) => {
+    setIncludeCurrent(checked);
+    if (!currentEntry) return;
+    if (checked) {
+      setExcludedPaths((prev) => {
+        if (!prev.has(currentEntry.path)) return prev;
+        const next = new Set(prev);
+        next.delete(currentEntry.path);
+        return next;
+      });
+      if (suppressAuto) {
+        addAttachment(currentEntry.path);
+      }
+    } else {
+      removeAttachment(currentEntry.path);
+    }
+  };
 
   const currentAgent = useMemo(() => agents.find((a) => a.id === agent), [agents, agent]);
   const isStreaming = starting || activeQaId !== null || messages.some((m) => m.status === "streaming");
@@ -283,6 +479,24 @@ export function KbQaPanel({
     const chosenEffort = agent === "codex" ? modelChoice.effort : null;
     const effectiveFocus = forceFocus !== undefined ? forceFocus : focusPath;
 
+    // 是否把当前编辑器里的清单作为最终附带清单发送：
+    // - 用户手动增删/清空过：始终严格按编辑后的清单发送（含清空为 []）
+    // - 未编辑且来自输入框且预览已对齐当前问题：按预览所见即所得发送
+    // - 未编辑且为快捷预设或输入防抖尚未完成：传 null 让后端针对该问题做实时检索
+    const isManualSend = rawQuestion === undefined;
+    const previewAligned = isManualSend && preview !== null && previewQueryRef.current === q;
+    let selectedPaths: string[] | null = null;
+    let manualPaths: string[] = [];
+    if (isAttachmentEdited || previewAligned) {
+      const list = attachedDocs.map((d) => d.path);
+      if (forceFocus && !list.includes(forceFocus)) {
+        list.unshift(forceFocus);
+      }
+      selectedPaths = list;
+      manualPaths = pinnedPaths.filter((p) => list.includes(p));
+    }
+
+    setPickerOpen(false);
     setStarting(true);
     stick.current = true;
     if (rawQuestion === undefined) setQuestion("");
@@ -295,9 +509,9 @@ export function KbQaPanel({
         question: q,
         agent,
         model: chosenModel,
-        citations: preview?.citations ?? [],
-        totalEntries: preview?.total_entries ?? 0,
-        statusText: "正在检索知识库上下文…",
+        citations: selectedPaths !== null ? attachedDocs : preview?.citations ?? [],
+        totalEntries: preview?.total_entries ?? entries.length,
+        statusText: "正在准备知识库上下文…",
         reasoning: "",
         answer: "",
         status: "streaming",
@@ -313,6 +527,8 @@ export function KbQaPanel({
         effort: chosenEffort,
         question: q,
         focus_path: effectiveFocus,
+        selected_paths: selectedPaths,
+        manual_paths: manualPaths,
         history,
       });
       setActiveQaId(res.qa_id);
@@ -329,7 +545,6 @@ export function KbQaPanel({
               }
             : m,
         );
-        // 回放在 invoke 返回前到达的早到事件
         const queued = pendingEvents.current.get(res.qa_id);
         if (queued?.length) {
           pendingEvents.current.delete(res.qa_id);
@@ -456,7 +671,7 @@ export function KbQaPanel({
             <Icon name="spark" size={24} className="empty-i" />
             <p className="kbqa-empty-t">选一个本机 Agent，快速查询项目信息或任意问题</p>
             <p className="muted small">
-              自动检索 <code>docs/</code> 与 <code>.ai/</code> 知识库并附带上下文，回答实时流式呈现。
+              自动检索 <code>docs/</code> 与 <code>.ai/</code> 知识库并附带上下文，发送前可自由增删文档。
             </p>
             <div className="kbqa-presets">
               {presets.map((p) => (
@@ -478,7 +693,7 @@ export function KbQaPanel({
               <div className="kbqa-q">
                 <div className="bubble">{m.question}</div>
               </div>
-              {m.citations.length > 0 && (
+              {m.citations.length > 0 ? (
                 <div className="kb-used kbqa-cites">
                   <Icon name="book" size={13} />
                   <span>附带 {m.citations.length} 篇</span>
@@ -494,6 +709,10 @@ export function KbQaPanel({
                     </button>
                   ))}
                 </div>
+              ) : (
+                m.status !== "streaming" && (
+                  <div className="kbqa-nocite muted small">未附带具体知识库文档正文</div>
+                )
               )}
               <div className="kbqa-a">
                 <div className="kbqa-a-meta">
@@ -573,19 +792,147 @@ export function KbQaPanel({
       </div>
 
       <div className="kbqa-composer">
-        {preview && preview.citations.length > 0 && (
-          <div className="kb-used kbqa-preview">
-            <Icon name="book" size={13} />
-            <span>将附带</span>
-            {preview.citations.slice(0, 4).map((c) => (
-              <button key={c.path} title={`${c.path} · ${REASON_LABEL[c.reason] ?? c.reason}`} onClick={() => onSelectDoc(c.path)}>
-                {c.stale && <i className="dot dot-w" />}
-                {c.title}
-              </button>
-            ))}
-            {preview.citations.length > 4 && <span className="muted small">+{preview.citations.length - 4} 篇</span>}
+        <div className="kbqa-att" ref={pickerRef}>
+          <div className="kbqa-att-h">
+            <span className="kbqa-att-label">
+              <Icon name="book" size={13} />
+              {attachedDocs.length > 0 ? `将附带 ${attachedDocs.length} 篇` : "未附带文档"}
+              {isAttachmentEdited && <em className="kbqa-att-edited">已自定义</em>}
+            </span>
+            <div className="kbqa-att-acts">
+              {entries.length > 0 && (
+                <button
+                  type="button"
+                  className={"kbqa-att-btn" + (pickerOpen ? " on" : "")}
+                  aria-expanded={pickerOpen}
+                  onClick={() => setPickerOpen((v) => !v)}
+                >
+                  <Icon name="plus" size={11} />添加文档
+                </button>
+              )}
+              {isAttachmentEdited && (
+                <button type="button" className="kbqa-att-link" onClick={resetAttachments}>
+                  恢复默认
+                </button>
+              )}
+              {attachedDocs.length > 0 && (
+                <button type="button" className="kbqa-att-link" onClick={clearAttachments}>
+                  清空
+                </button>
+              )}
+            </div>
           </div>
-        )}
+
+          {attachedDocs.length > 0 && (
+            <div className="kbqa-att-list" role="list" aria-label="本次附带文档清单">
+              {attachedDocs.map((c) => (
+                <span
+                  key={c.path}
+                  role="listitem"
+                  className={"kbqa-att-chip" + (c.reason === "manual" ? " manual" : "")}
+                  title={`${c.path} · ${REASON_LABEL[c.reason] ?? c.reason}${c.stale ? "（可能过期）" : ""}`}
+                >
+                  <button type="button" className="kbqa-att-open" onClick={() => onSelectDoc(c.path)}>
+                    {c.stale && <i className="dot dot-w" />}
+                    <span className="kbqa-att-t">{c.title}</span>
+                    <em>{REASON_LABEL[c.reason] ?? c.reason}</em>
+                  </button>
+                  <button
+                    type="button"
+                    className="kbqa-att-del"
+                    aria-label={`移除 ${c.title}`}
+                    title={`移除 ${c.path}`}
+                    onClick={() => removeAttachment(c.path)}
+                  >
+                    <Icon name="x" size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {pickerOpen && (
+            <div className="kbqa-picker glass" role="dialog" aria-label="选择附带文档">
+              <div className="kbqa-picker-top">
+                <label className="side-filter kbqa-picker-search">
+                  <Icon name="search" size={13} />
+                  <input
+                    autoFocus
+                    placeholder="搜索标题、路径、标签或分类…"
+                    aria-label="搜索知识库文档"
+                    value={pickerQuery}
+                    onChange={(e) => setPickerQuery(e.target.value)}
+                  />
+                  {pickerQuery && (
+                    <button type="button" aria-label="清空搜索" onClick={() => setPickerQuery("")}>
+                      <Icon name="x" size={11} />
+                    </button>
+                  )}
+                </label>
+                <div className="kbqa-picker-meta">
+                  <span>已选 {attachedDocs.length} / 共 {entries.length} 篇</span>
+                  <div className="kbqa-picker-acts">
+                    {filteredEntries.some((e) => !attachedSet.has(e.path)) && (
+                      <button type="button" className="kbqa-att-link" onClick={selectFilteredAttachments}>
+                        全选当前
+                      </button>
+                    )}
+                    {isAttachmentEdited && (
+                      <button type="button" className="kbqa-att-link" onClick={resetAttachments}>
+                        恢复默认
+                      </button>
+                    )}
+                    <button type="button" className="kbqa-att-link" onClick={() => setPickerOpen(false)}>
+                      完成
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="kbqa-picker-list">
+                {filteredEntries.length === 0 ? (
+                  <p className="sec-empty">没有匹配“{pickerQuery}”的文档</p>
+                ) : (
+                  filteredEntries.map((e) => {
+                    const checked = attachedSet.has(e.path);
+                    const isAuto = autoSet.has(e.path) && !excludedPaths.has(e.path);
+                    const isManual = pinnedSet.has(e.path);
+                    return (
+                      <button
+                        key={e.path}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        className={"kbqa-picker-row" + (checked ? " on" : "")}
+                        onClick={() => toggleAttachment(e.path)}
+                      >
+                        <span className={"kbqa-chk" + (checked ? " on" : "")}>
+                          {checked && <Icon name="check" size={11} />}
+                        </span>
+                        <span className="kbqa-picker-info">
+                          <span className="kbqa-picker-t">
+                            <b>{e.title}</b>
+                            <i className="kbqa-picker-cat">{CAT_LABEL[e.category] ?? e.category}</i>
+                            {isManual ? (
+                              <i className="kbqa-picker-tag manual">手动</i>
+                            ) : isAuto ? (
+                              <i className="kbqa-picker-tag">默认</i>
+                            ) : null}
+                            {e.freshness.state === "stale" && <i className="dot dot-w" title="可能过期" />}
+                          </span>
+                          <small>
+                            {e.path}
+                            {e.tags.length > 0 && ` · #${e.tags.slice(0, 3).join(" #")}`}
+                          </small>
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
         <div className="kbqa-box">
           <textarea
             ref={inputRef}
@@ -608,7 +955,7 @@ export function KbQaPanel({
                   type="checkbox"
                   className="switch"
                   checked={includeCurrent}
-                  onChange={(e) => setIncludeCurrent(e.target.checked)}
+                  onChange={(e) => toggleIncludeCurrent(e.target.checked)}
                 />
                 附带当前文档
               </label>

@@ -56,6 +56,10 @@ pub struct KbQaRequest {
     pub effort: Option<String>,
     pub question: String,
     pub focus_path: Option<String>,
+    /// 用户发送前编辑后的最终附带文档路径清单；`None` 表示自动检索，`Some(vec![])` 表示不附带任何文档正文。
+    pub selected_paths: Option<Vec<String>>,
+    /// 用户手动勾选添加的文档路径（用于标注来源为 `manual`）。
+    pub manual_paths: Vec<String>,
     pub history: Vec<QaHistoryTurn>,
 }
 
@@ -247,9 +251,14 @@ impl KbQaService {
         let root_for_kb = req.project_root.clone();
         let q_for_kb = question.clone();
         let focus_for_kb = req.focus_path.clone();
-        let ctx = tokio::task::spawn_blocking(move || knowledge::retrieve_for_qa(&root_for_kb, &q_for_kb, focus_for_kb.as_deref(), 8))
-            .await
-            .map_err(|e| format!("检索知识库失败：{e}"))?;
+        let selected_for_kb = req.selected_paths.clone();
+        let manual_for_kb = req.manual_paths.clone();
+        let ctx = tokio::task::spawn_blocking(move || match selected_for_kb {
+            Some(paths) => knowledge::retrieve_for_qa_selected(&root_for_kb, &paths, focus_for_kb.as_deref(), &manual_for_kb),
+            None => knowledge::retrieve_for_qa(&root_for_kb, &q_for_kb, focus_for_kb.as_deref(), 8),
+        })
+        .await
+        .map_err(|e| format!("检索知识库失败：{e}"))?;
 
         let qa_id = ids::new_id();
         let model = req.model.filter(|m| !m.trim().is_empty());

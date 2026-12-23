@@ -40,7 +40,7 @@ export interface KbEntry {
 export interface KbHit { path: string; line: number | null; snippet: string }
 export interface KbQaCitation {
   path: string; title: string; category: string; policy: string; stale: boolean;
-  reason: "focus" | "search" | "relevant" | "overview" | string;
+  reason: "manual" | "focus" | "search" | "relevant" | "selected" | "overview" | string;
 }
 export interface KbQaContext { total_entries: number; citations: KbQaCitation[]; context_markdown: string }
 export interface QaAgentInfo {
@@ -374,7 +374,9 @@ export const api = {
     invoke<KbQaContext>("kb_qa_preview", { id, question, focusPath: focusPath ?? null }),
   kbQaAsk: (req: {
     project_id: string; agent: string; model?: string | null; effort?: string | null;
-    question: string; focus_path?: string | null; history?: { question: string; answer: string }[];
+    question: string; focus_path?: string | null;
+    selected_paths?: string[] | null; manual_paths?: string[];
+    history?: { question: string; answer: string }[];
   }) => invoke<KbQaStartResult>("kb_qa_ask", { req }),
   kbQaStop: (qaId: string) => invoke<void>("kb_qa_stop", { qaId }),
   scaffoldDocs: (id: string) => invoke<string[]>("scaffold_docs", { id }),
