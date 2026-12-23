@@ -101,6 +101,16 @@ pub struct FeishuConfigView {
     pub identity: Option<FeishuIdentity>,
 }
 
+/// 多维表子表元数据（绑定一个 Base 时枚举其全部子表）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeishuSubTable {
+    pub table_id: String,
+    pub name: String,
+    pub kind: FeishuDocKind,
+    #[serde(default)]
+    pub record_count: usize,
+}
+
 /// 项目级飞书文档绑定记录。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FeishuBinding {
@@ -113,6 +123,8 @@ pub struct FeishuBinding {
     pub view_id: Option<String>,
     pub kind: FeishuDocKind,
     pub title: String,
+    #[serde(default)]
+    pub tables: Vec<FeishuSubTable>,
     pub sync_to_kb: bool,
     pub kb_path: Option<String>,
     pub poll_enabled: bool,
@@ -148,6 +160,8 @@ pub struct FeishuItem {
     pub id: String,
     pub binding_id: String,
     pub project_id: String,
+    pub table_id: Option<String>,
+    pub table_name: Option<String>,
     pub source_kind: FeishuItemSource,
     pub external_id: String,
     pub item_type: FeishuItemType,
@@ -171,6 +185,10 @@ pub struct FeishuItem {
 pub struct UpsertFeishuItem {
     pub binding_id: String,
     pub project_id: String,
+    #[serde(default)]
+    pub table_id: Option<String>,
+    #[serde(default)]
+    pub table_name: Option<String>,
     pub source_kind: FeishuItemSource,
     pub external_id: String,
     pub item_type: FeishuItemType,
@@ -346,7 +364,7 @@ pub fn parse_feishu_url(raw: &str) -> Result<ParsedFeishuUrl, String> {
     })
 }
 
-/// 拼装条目直达飞书原文链接（附带记录/评论/锚点定位参数）。
+/// 拼装条目直达飞书原文链接（附带精确子表、记录或评论锚点参数）。
 pub fn build_item_source_url(
     doc_url: &str,
     doc_type: FeishuDocType,
@@ -355,6 +373,7 @@ pub fn build_item_source_url(
     external_id: &str,
 ) -> String {
     let base = doc_url.trim().split('#').next().unwrap_or(doc_url.trim());
+    let (path_only, _) = base.split_once('?').unwrap_or((base, ""));
     let sep = if base.contains('?') { '&' } else { '?' };
     match source_kind {
         FeishuItemSource::Comment | FeishuItemSource::Mention => {
@@ -365,14 +384,12 @@ pub fn build_item_source_url(
             }
         }
         FeishuItemSource::Record if doc_type == FeishuDocType::Bitable => {
+            // external_id 可能带 `tblXXX:recYYY` 前缀，还原真实 record_id
+            let rec_id = external_id.rsplit_once(':').map(|(_, r)| r).unwrap_or(external_id);
             if let Some(tid) = table_id.filter(|t| !t.is_empty()) {
-                if base.contains("table=") {
-                    format!("{base}&record={external_id}")
-                } else {
-                    format!("{base}{sep}table={tid}&record={external_id}")
-                }
+                format!("{path_only}?table={tid}&record={rec_id}")
             } else {
-                format!("{base}{sep}record={external_id}")
+                format!("{path_only}?record={rec_id}")
             }
         }
         FeishuItemSource::Section if !external_id.is_empty() => format!("{base}#{external_id}"),
@@ -403,7 +420,7 @@ pub fn build_task_title(item: &FeishuItem) -> String {
     }
 }
 
-/// 生成一键转 DevPulse 任务的结构化提示词（完整携带原文链接与上下文）。
+/// 生成一键转 DevPulse 任务的结构化提示词（完整携带所属子表、状态、跟进人、原文链接与上下文）。
 pub fn build_task_prompt(project_name: &str, binding: &FeishuBinding, item: &FeishuItem) -> String {
     let type_label = match item.item_type {
         FeishuItemType::Bug => "Bug / 缺陷",
@@ -417,29 +434,51 @@ pub fn build_task_prompt(project_name: &str, binding: &FeishuBinding, item: &Fei
         format!("### {}", item.title.trim()),
         String::new(),
         format!("- 来源文档：{}（{}）", binding.title, binding.kind.as_str()),
-        format!("- 原文链接：{}", item.source_url),
     ];
-    if let Some(author) = item.author_name.as_deref().filter(|s| !s.trim().is_empty()) {
-        lines.push(format!("- 提出/提及人：{author}"));
+    if let Some(tname) = item.table_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("- 所属子表：{tname}"));
+    }
+    lines.push(format!("- 原文链接：{}", item.source_url));
+
+    let meta = item.raw_meta.as_ref().and_then(Value::as_object);
+    let meta_str = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+
+    let assignee = meta_str("assignee").or_else(|| {
+        if item.source_kind == FeishuItemSource::Record {
+            item.author_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    });
+    let reporter = meta_str("reporter").or_else(|| {
+        if item.source_kind != FeishuItemSource::Record {
+            item.author_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    });
+    if let Some(a) = assignee {
+        lines.push(format!("- 跟进人/负责人：{a}"));
+    }
+    if let Some(r) = reporter {
+        lines.push(format!("- 提出/评论人：{r}"));
     }
     if item.mentioned_me {
-        lines.push("- 标记：飞书中直接 @ 了你 / 指派给你".into());
+        let reason = meta_str("mention_reason").unwrap_or("飞书中直接 @ 了你 / 指派给你");
+        lines.push(format!("- 关联标记：{reason}"));
     }
-    if let Some(meta) = item.raw_meta.as_ref().and_then(Value::as_object) {
-        let mut extras = Vec::new();
-        for (k, label) in [
-            ("priority", "优先级"),
-            ("status", "飞书状态"),
-            ("assignee", "负责人"),
-            ("module", "模块"),
-        ] {
-            if let Some(v) = meta.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                extras.push(format!("{label}：{v}"));
-            }
+    let mut extras = Vec::new();
+    for (k, label) in [
+        ("status", "飞书状态"),
+        ("priority", "优先级"),
+        ("module", "模块"),
+    ] {
+        if let Some(v) = meta_str(k) {
+            extras.push(format!("{label}：{v}"));
         }
-        if !extras.is_empty() {
-            lines.push(format!("- 属性：{}", extras.join(" · ")));
-        }
+    }
+    if !extras.is_empty() {
+        lines.push(format!("- 属性：{}", extras.join(" · ")));
     }
     if let Some(kb_path) = binding.kb_path.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("- 同步知识库：`docs/{kb_path}`"));
@@ -447,7 +486,7 @@ pub fn build_task_prompt(project_name: &str, binding: &FeishuBinding, item: &Fei
     let body = item.content.trim();
     if !body.is_empty() {
         lines.push(String::new());
-        lines.push("#### 原文内容".into());
+        lines.push("#### 原文内容与字段明细".into());
         lines.push(body.chars().take(4000).collect());
     }
     lines.push(String::new());
@@ -490,13 +529,13 @@ mod tests {
     #[test]
     fn builds_source_url_and_task_prompt_with_context() {
         let url = build_item_source_url(
-            "https://acme.feishu.cn/base/App1?table=tbl1",
+            "https://acme.feishu.cn/base/App1?table=tblOld",
             FeishuDocType::Bitable,
-            Some("tbl1"),
+            Some("tbl2"),
             FeishuItemSource::Record,
-            "rec99",
+            "tbl2:rec99",
         );
-        assert_eq!(url, "https://acme.feishu.cn/base/App1?table=tbl1&record=rec99");
+        assert_eq!(url, "https://acme.feishu.cn/base/App1?table=tbl2&record=rec99");
 
         let binding = FeishuBinding {
             id: "b1".into(),
@@ -508,6 +547,12 @@ mod tests {
             view_id: None,
             kind: FeishuDocKind::Buglist,
             title: "登录模块 Buglist".into(),
+            tables: vec![FeishuSubTable {
+                table_id: "tbl2".into(),
+                name: "buglist 二期".into(),
+                kind: FeishuDocKind::Buglist,
+                record_count: 1,
+            }],
             sync_to_kb: true,
             kb_path: Some("feishu/buglist-app1.md".into()),
             poll_enabled: true,
@@ -522,8 +567,10 @@ mod tests {
             id: "i1".into(),
             binding_id: "b1".into(),
             project_id: "p1".into(),
+            table_id: Some("tbl2".into()),
+            table_name: Some("buglist 二期".into()),
             source_kind: FeishuItemSource::Record,
-            external_id: "rec99".into(),
+            external_id: "tbl2:rec99".into(),
             item_type: FeishuItemType::Bug,
             title: "Safari 登录后白屏".into(),
             content: "无痕模式下点击登录后控制台报 Storage quota error".into(),
@@ -534,7 +581,7 @@ mod tests {
             source_url: url.clone(),
             revision_hash: "h1".into(),
             linked_task_id: None,
-            raw_meta: Some(json!({"priority": "P0", "status": "待修复"})),
+            raw_meta: Some(json!({"priority": "P0", "status": "待修复", "assignee": "张三", "reporter": "李四"})),
             source_updated_at: 100,
             first_seen_at: 100,
             updated_at: 100,
@@ -542,6 +589,8 @@ mod tests {
         assert_eq!(build_task_title(&item), "[Bug] Safari 登录后白屏");
         let prompt = build_task_prompt("devpulse", &binding, &item);
         assert!(prompt.contains(&url));
+        assert!(prompt.contains("所属子表：buglist 二期"));
+        assert!(prompt.contains("跟进人/负责人：张三"));
         assert!(prompt.contains("优先级：P0"));
         assert!(prompt.contains("docs/feishu/buglist-app1.md"));
         assert!(prompt.contains("Storage quota error"));

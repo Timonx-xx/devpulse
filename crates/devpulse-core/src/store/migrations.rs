@@ -202,4 +202,11 @@ CREATE TABLE feishu_items (
 CREATE INDEX idx_feishu_items_project ON feishu_items(project_id, status, updated_at DESC);
 CREATE INDEX idx_feishu_items_binding ON feishu_items(binding_id, updated_at DESC);
 "#,
+    // 0005 —— 飞书多维表多子表枚举与条目所属子表元数据
+    r#"
+ALTER TABLE feishu_bindings ADD COLUMN tables_json TEXT;
+ALTER TABLE feishu_items ADD COLUMN table_id TEXT;
+ALTER TABLE feishu_items ADD COLUMN table_name TEXT;
+CREATE INDEX idx_feishu_items_table ON feishu_items(binding_id, table_id, updated_at DESC);
+"#,
 ];
