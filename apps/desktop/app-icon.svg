@@ -1,5 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3b6cf6"/><stop offset="1" stop-color="#16a3a0"/></linearGradient></defs>
-  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#g)"/>
-  <polyline points="200,540 380,540 450,360 560,700 640,470 700,540 824,540" fill="none" stroke="#fff" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0.35" y2="1">
+      <stop stop-color="#537bff"/>
+      <stop offset=".55" stop-color="#354ef1"/>
+      <stop offset="1" stop-color="#2934be"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="94" height="94" rx="23" fill="url(#tile)"/>
+  <rect x="3.5" y="3.5" width="93" height="93" rx="22.5" fill="none" stroke="#fff" stroke-opacity=".2"/>
+  <g transform="translate(50 50) scale(0.86) translate(-46 -50)">
+    <path fill="#fff" d="M28 15H55C102 15 102 85 55 85H18L24 72H55C84 72 84 28 55 28H22Z"/>
+    <path fill="#9af9fc" d="M18 35L24 41L14 50L24 59L18 65L1 50ZM37 34H46L35 66H26ZM54 35L71 50L54 65L48 59L58 50L48 41Z"/>
+  </g>
 </svg>

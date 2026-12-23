@@ -67,6 +67,7 @@ export function Sidebar() {
   return (
     <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "")} inert={hidden && !peek}>
       <div className="side-drag" data-tauri-drag-region>
+        <span className="side-brand">DevPulse</span>
         <SideToggle />
         <button className={"btn icon ghost side-search" + (searching ? " on" : "")} title="筛选任务" aria-label="筛选任务" aria-expanded={searching} onClick={() => { setFilter(""); setSearching(!searching); }}><Icon name="search" /></button>
       </div>

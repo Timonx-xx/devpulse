@@ -36,6 +36,8 @@
     "longDescription": "给没有 bot 的团队与个人的 AI 研发工作台：派活、审阅、git 与团队接力。",
     "windows": {
       "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "installMode": "currentUser",
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false
