@@ -57,9 +57,9 @@ date: 2026-12-23
 - 团队版预留：`devpulse-hub` 新增 `feishu_member_bindings` / `feishu_oauth_states` / `feishu_webhook_events` 与 `/api/feishu/{capabilities,oauth/start,oauth/callback,oauth/binding,events/callback}`，支持 `url_verification`、`X-Lark-Signature` 验签、`event_id` 幂等去重与按绑定 `open_id` 路由进 `/api/events`；配置指南见 `docs/feishu-docs.md`。
 
 ## PDS MCP 可选只读数据源契约
-- 定位与零影响边界：`devpulse-runner::pds` 将 PDS 降级为可选只读 MCP 数据源插件，**绝不参与登录鉴权**；非敏感配置存于本地 `meta["pds_mcp_config"]`（不进 `change_log` 与多设备同步），默认关闭，关闭时对 `app-server` 参数、环境变量与提示词零影响。
-- 跨平台凭据隔离：Unix 默认走独立 Encrypt-then-MAC 保险箱（`.pds-vault.enc` / `.pds-vault.key`，0600，`zeroize`，支持切换环境变量）；Windows 强制走系统环境变量（默认 `DEVPULSE_PDS_MCP_TOKEN`，实时读取 User/Machine 注册表环境变量，绝不落盘），设置页提供一键打开 Windows 系统环境变量窗口（`rundll32.exe sysdm.cpl,EditEnvironmentVariables`）及变量名/值/PowerShell 命令复制助手。
-- 只读优先与派活注入：`probe_mcp_endpoint` 兼容 Streamable HTTP JSON 与 SSE 响应，按 MCP `annotations` 与动词分类过滤写/发布/鉴权工具；派活时通过 `AppServer::spawn_with_options` 注入 `-c mcp_servers.<name>.{enabled,url,bearer_token_env_var,enabled_tools}`（命令行绝不含令牌明文，令牌仅经子进程环境变量内存传递）与精简 `developerInstructions`；配置或环境变量变化后，空闲时按配置指纹平滑回收旧 `app-server`（`Arc::ptr_eq` 防止竞态误清），下次派活自动以新配置重启并 `thread/resume`。契约见 `docs/pds-mcp.md`。
+- 定位与按项目隔离：`devpulse-runner::pds` 将 PDS 降级为可选只读 MCP 数据源插件，**绝不参与登录鉴权**；配置存于本地 `meta["pds_mcp_config"]`（不进 `change_log` 与同步），默认关闭开关，开启后仅需填 PDS 地址、环境变量名（默认 `DEVPULSE_PDS_MCP_TOKEN`）与 `enabled_project_ids`。
+- 环境变量凭据：令牌统一走操作系统环境变量，绝不落 SQLite 或磁盘文件；Windows 实时读取 User/Machine 注册表并提供一键打开系统环境变量窗口（`rundll32.exe sysdm.cpl,EditEnvironmentVariables`），Unix 回退读取登录 Shell 环境变量；设置页提供不落盘的变量名/值/命令复制助手。
+- 线程级只读注入：共享 `codex app-server` 不注册全局 PDS MCP，仅在有启用项目时透传环境变量；`Engine::ensure_thread` 仅对 `enabled_project_ids` 内的项目线程传入 `config.mcp_servers.pds`（含 `bearer_token_env_var` 与经 `probe_mcp_endpoint` 只读分类过滤的 `enabled_tools`）及只读指引 `developerInstructions`，未启用项目与临时会话零探测、零注入；线程按 `pds_fp` 感知项目开关变更并自动 `thread/resume`。契约见 `docs/pds-mcp.md`。
 
 ## GitHub 私有仓同步契约
 - 领域层 `devpulse-core::sync`，传输层 `devpulse-runner::sync`，桌面壳每 120 秒一轮（失败指数退避）。教程见 `docs/github-sync.md`。

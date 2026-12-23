@@ -149,6 +149,8 @@ struct ThreadCtx {
     overridden: bool,
     /// 本地回合 id → 该回合开始前线程的累计用量。
     usage_base: HashMap<String, [i64; 5]>,
+    /// 本线程当前生效的 PDS MCP 指纹（未启用项目为 `None`）。
+    pds_fp: Option<String>,
 }
 
 struct PendingApproval {
@@ -187,7 +189,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
         attach::clear_inbox(&data_dir);
-        let pds = Arc::new(pds::PdsMcpService::new(store.clone(), &data_dir));
+        let pds = Arc::new(pds::PdsMcpService::new(store.clone()));
         Arc::new(Self {
             workspace_gate: Default::default(),
             store,
@@ -207,7 +209,6 @@ impl Engine {
 
     pub fn set_data_dir(&self, dir: PathBuf) {
         attach::clear_inbox(&dir);
-        self.pds.set_data_dir(&dir);
         *self.data_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
     }
 
@@ -275,20 +276,15 @@ impl Engine {
     }
 
     async fn server(self: &Arc<Self>) -> Result<Arc<AppServer>> {
-        // 首次启用只读优先且尚未探测过工具时，快速探测一次以构建精确的 enabled_tools 白名单；
-        // 未启用 PDS MCP 时此判断为纯本地零开销。
-        if self.pds.prepare_injection().is_some_and(|i| i.needs_discovery) {
-            self.pds.discover_best_effort().await;
-        }
         let mut guard = self.server.lock().await;
-        let inj = self.pds.prepare_injection();
-        let desired_fp = inj.as_ref().map(|i| i.fingerprint.clone());
+        // 仅向子进程透传最新的环境变量值（不注册全局 MCP；是否注入 MCP 由各项目线程单独控制）
+        let (extra_env, desired_fp) = self.pds.server_env();
         if let Some(s) = guard.as_ref() {
             let current_fp = lock(&self.server_mcp_fp).clone();
             if current_fp == desired_fp || !self.is_idle() {
                 return Ok(s.clone());
             }
-            // MCP 配置或环境变量已变更且当前无运行中回合：平滑回收旧进程，使新派活立即生效
+            // 环境变量已变更且当前无运行中回合：平滑回收旧进程，使新派活读到最新环境变量
             if let Some(old) = guard.take() {
                 lock(&self.rt).threads.clear();
                 *lock(&self.server_mcp_fp) = None;
@@ -300,12 +296,9 @@ impl Engine {
             .ok()
             .flatten()
             .ok_or_else(|| EngineError::Invalid("未找到 codex：请先安装（npm i -g @openai/codex）并在终端执行 codex login".into()))?;
-        let opts = match inj {
-            Some(i) => SpawnOptions {
-                extra_args: i.cli_config_args,
-                extra_env: i.env.into_iter().map(|(k, v)| (k, v.expose().to_string())).collect(),
-            },
-            None => SpawnOptions::default(),
+        let opts = SpawnOptions {
+            extra_args: Vec::new(),
+            extra_env: extra_env.into_iter().map(|(k, v)| (k, v.expose().to_string())).collect(),
         };
         let (server, _init, rx) = AppServer::spawn_with_options(&bin, None, opts).await?;
         *lock(&self.server_mcp_fp) = desired_fp;
@@ -427,13 +420,13 @@ impl Engine {
         Ok(())
     }
 
-    fn instructions(&self) -> String {
+    fn instructions_for(&self, project_id: Option<&str>) -> String {
         let s = self.settings();
         let mut out = match s.extra_instructions.filter(|x| !x.trim().is_empty()) {
             Some(extra) => format!("{}\n\n## 个人/团队补充规范\n{}", project::BASE_PROMPT, extra),
             None => project::BASE_PROMPT.to_string(),
         };
-        if let Some(pds_hint) = self.pds.developer_instructions() {
+        if let Some(pds_hint) = self.pds.developer_instructions_for(project_id) {
             out.push_str("\n\n");
             out.push_str(&pds_hint);
         }
@@ -442,10 +435,22 @@ impl Engine {
 
     /// 确保会话已绑定到一个已加载的引擎线程，返回 thread id。
     async fn ensure_thread(self: &Arc<Self>, session: &Session, fresh: bool) -> Result<String> {
+        let task = lock(&self.store).get_task(&session.task_id)?;
+        let project_id = if task.scratch { None } else { task.project_id.as_deref() };
+        // 仅对已启用 PDS 的项目在首次派活前做一次快速只读工具探测；未启用项目零探测、零注入。
+        if self.pds.prepare_for_project(project_id).is_some_and(|i| i.needs_discovery) {
+            self.pds.discover_best_effort().await;
+        }
+        let pds_inj = self.pds.prepare_for_project(project_id);
+        let desired_pds_fp = pds_inj.as_ref().map(|i| i.fingerprint.clone());
+
         let server = self.server().await?;
         if !fresh
             && let Some(tid) = &session.engine_thread_id
-            && lock(&self.rt).threads.contains_key(tid)
+            && lock(&self.rt)
+                .threads
+                .get(tid)
+                .is_some_and(|t| t.pds_fp == desired_pds_fp)
         {
             return Ok(tid.clone());
         }
@@ -455,15 +460,17 @@ impl Engine {
             "cwd": cwd,
             "approvalPolicy": settings.mode.approval(),
             "sandbox": settings.mode.sandbox(),
-            "developerInstructions": self.instructions(),
+            "developerInstructions": self.instructions_for(project_id),
             "serviceName": "devpulse",
         });
+        if let Some(ref inj) = pds_inj {
+            params["config"] = inj.thread_config.clone();
+        }
         let explicit = settings.model.as_deref().is_some_and(|m| !m.is_empty());
         if let Some(m) = settings.model.filter(|m| !m.is_empty()) {
             params["model"] = json!(m);
         }
         // 临时会话不落 codex 本地历史（关闭即净场）；正式任务持久化以便重启后 thread/resume 续接
-        let task = lock(&self.store).get_task(&session.task_id)?;
         params["ephemeral"] = json!(task.scratch);
         let resumed = if !task.scratch && !fresh && let Some(tid) = &session.engine_thread_id {
             let mut p = params.clone();
@@ -488,9 +495,19 @@ impl Engine {
         }
         lock(&self.rt).threads.insert(
             tid.clone(),
-            ThreadCtx { session_id: session.id.clone(), task_id: session.task_id.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-                model: resp.get("model").and_then(Value::as_str).map(str::to_string), effort: resp.get("reasoningEffort").and_then(Value::as_str).map(str::to_string),
-                overridden: explicit, usage_base: HashMap::new() },
+            ThreadCtx {
+                session_id: session.id.clone(),
+                task_id: session.task_id.clone(),
+                pending_turn: None,
+                active: None,
+                plan: None,
+                knowledge: HashSet::new(),
+                model: resp.get("model").and_then(Value::as_str).map(str::to_string),
+                effort: resp.get("reasoningEffort").and_then(Value::as_str).map(str::to_string),
+                overridden: explicit,
+                usage_base: HashMap::new(),
+                pds_fp: desired_pds_fp,
+            },
         );
         Ok(tid)
     }
@@ -1189,7 +1206,7 @@ mod tests {
         };
         lock(&e.rt).threads.insert("th".into(), ThreadCtx {
             session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-            model: Some("m".into()), effort: None, overridden: false, usage_base: HashMap::new(),
+            model: Some("m".into()), effort: None, overridden: false, usage_base: HashMap::new(), pds_fp: None,
         });
         let send = |turn: &str, total: i64, last: i64| {
             let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
@@ -1242,36 +1259,44 @@ mod tests {
     }
 
     #[test]
-    fn pds_mcp_instructions_injected_only_when_enabled() {
+    fn pds_mcp_instructions_injected_only_for_enabled_projects() {
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let dir = std::env::temp_dir().join(format!("dp-eng-pds-{}", ids::new_id()));
         let e = Engine::new(store, dir.clone(), Arc::new(|_: EngineEvent| {}));
 
-        // 未启用时零影响
-        assert!(!e.instructions().contains("PDS MCP"));
-        assert!(e.pds().prepare_injection().is_none());
+        // 默认关闭：所有项目零影响
+        assert!(!e.instructions_for(Some("proj-a")).contains("PDS MCP"));
+        assert!(e.pds().prepare_for_project(Some("proj-a")).is_none());
 
-        // 启用后注入只读优先说明
+        // 开启并仅启用 proj-a
         e.pds()
             .save_config(pds::SavePdsMcpConfig {
                 enabled: Some(true),
                 url: Some("https://pds.example.internal/mcp".into()),
-                read_only_only: Some(true),
-                ..Default::default()
+                token_env_var: Some("DEVPULSE_PDS_MCP_TOKEN".into()),
+                enabled_project_ids: Some(vec!["proj-a".into()]),
             })
             .unwrap();
-        let instr = e.instructions();
-        assert!(instr.contains("PDS MCP"));
-        assert!(instr.contains("只读优先"));
+        // 已启用项目注入
+        let instr_a = e.instructions_for(Some("proj-a"));
+        assert!(instr_a.contains("PDS MCP"));
+        assert!(instr_a.contains("只读优先"));
+        assert!(e.pds().prepare_for_project(Some("proj-a")).is_some());
 
-        // 关闭后立即恢复零影响
+        // 未启用项目与临时会话零注入
+        assert!(!e.instructions_for(Some("proj-b")).contains("PDS MCP"));
+        assert!(e.pds().prepare_for_project(Some("proj-b")).is_none());
+        assert!(!e.instructions_for(None).contains("PDS MCP"));
+        assert!(e.pds().prepare_for_project(None).is_none());
+
+        // 关闭开关后立即恢复零影响
         e.pds()
             .save_config(pds::SavePdsMcpConfig {
                 enabled: Some(false),
                 ..Default::default()
             })
             .unwrap();
-        assert!(!e.instructions().contains("PDS MCP"));
+        assert!(!e.instructions_for(Some("proj-a")).contains("PDS MCP"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
