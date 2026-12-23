@@ -165,7 +165,8 @@ fn add_project(st: State<'_, AppState>, path: String) -> CmdResult<ProjectView> 
     let view = store(&st).add_project(&name, &root.to_string_lossy(), remote.as_deref()).map_err(err)?;
     if st.engine.settings().auto_scaffold_kb {
         let ds = project::docs_state(&root);
-        if !ds.has_docs_dir || !ds.has_ai_dir {
+        // 项目根或任意子项目已存在 .ai/ 或 docs/ 时不再自动创建骨架
+        if !ds.has_kb_dirs {
             let _ = project::scaffold_docs(&root, &name);
         }
     }

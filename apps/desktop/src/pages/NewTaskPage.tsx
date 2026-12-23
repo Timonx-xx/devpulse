@@ -25,10 +25,10 @@ export async function addProjectFlow(): Promise<string | null> {
     }
     toast("已添加项目", p.name, "success");
     const ds = await api.projectDocs(p.id).catch(() => null);
-    if (ds && (!ds.has_docs_dir || !ds.has_ai_dir)) {
+    if (ds && !ds.has_kb_dirs) {
       const ok = await confirmDialog(
         `为 ${p.name} 创建 .ai 与 docs 骨架？`,
-        <p>检测到该项目缺少 <code>.ai/</code> 或 <code>docs/</code> 目录。是否立即创建规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与文档骨架？（不会覆盖已有文件；也可在“设置 → 规范与知识库”开启自动创建）</p>,
+        <p>项目根目录与子项目目录均未发现 <code>.ai/</code> 或 <code>docs/</code>。是否立即创建规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与文档骨架？（不会覆盖已有文件；也可在“设置 → 规范与知识库”开启自动创建）</p>,
         { okText: "创建骨架" },
       );
       if (ok) {
@@ -192,10 +192,10 @@ export function NewTaskPage({
             <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
           </div>
         )}
-        {docs && (!docs.has_docs_dir || !docs.has_ai_dir) && (
+        {docs && !docs.has_kb_dirs && (
           <div className="banner info">
             <Icon name="book" />
-            <span className="banner-t">该项目缺少 {!docs.has_ai_dir && !docs.has_docs_dir ? <><code>.ai/</code> 与 <code>docs/</code></> : !docs.has_ai_dir ? <code>.ai/</code> : <code>docs/</code>} 目录。创建骨架可生成规则入口、SOP 模板与项目速览，派活时自动高权重注入规则与 SOP。</span>
+            <span className="banner-t">该项目及子目录均未发现 <code>.ai/</code> 或 <code>docs/</code> 目录。创建骨架可生成规则入口、SOP 模板与项目速览，派活时自动高权重注入规则与 SOP。</span>
             <button className="btn small" onClick={async () => {
               try {
                 const created = await api.scaffoldDocs(projectId);
@@ -222,9 +222,9 @@ export function NewTaskPage({
           {kb.length > 0 && (
             <div className="kb-used"><Icon name="book" size={14} />将附带
               {kb.map((e) => (
-                <span key={e.path} title={`${e.path}${e.policy === "priority" ? "（高权重注入）" : e.policy === "demoted" ? "（变更流水降权）" : ""}${e.freshness.state === "stale" ? " · 可能过期" : ""}`}>
+                <span key={e.path} title={`${e.path}${e.scope ? ` · 子项目 ${e.scope}` : ""}${e.policy === "priority" ? "（高权重注入）" : e.policy === "demoted" ? "（变更流水降权）" : ""}${e.freshness.state === "stale" ? " · 可能过期" : ""}`}>
                   {e.freshness.state === "stale" && <i className="dot dot-w" />}
-                  {e.policy === "priority" && <em className="kb-pol priority">高权重</em>}
+                  {e.policy === "priority" && <em className="kb-pol priority">{e.scope ? e.scope.split("/").pop() : "高权重"}</em>}
                   {e.title}
                 </span>
               ))}

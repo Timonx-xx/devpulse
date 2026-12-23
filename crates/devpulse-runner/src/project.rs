@@ -20,6 +20,8 @@ const IGNORED_DIRS: &[&str] = &[
     "coverage",
     ".next",
     ".nuxt",
+    ".output",
+    ".astro",
     ".svelte-kit",
     ".venv",
     "venv",
@@ -27,10 +29,15 @@ const IGNORED_DIRS: &[&str] = &[
     "vendor",
     "third_party",
     ".gradle",
+    ".mvn",
     ".idea",
     ".vscode",
     ".turbo",
     ".cache",
+    ".pnpm-store",
+    ".yarn",
+    ".parcel-cache",
+    ".dart_tool",
     ".devpulse",
     "worktrees",
     "Pods",
@@ -65,8 +72,8 @@ pub struct DocsState {
     pub files: Vec<String>,
 }
 
-/// 自动发现项目内全部 `docs/` 与 `.ai/` 目录（含根目录及深度 1..=3 的子项目）。
-/// 跳过依赖/构建目录与符号链接，不递归进入已识别的知识库目录内部查找嵌套根。
+/// 自动发现项目内全部 `docs/` 与 `.ai/` 目录（含根目录及深度 1..=5 的子项目，兼容大小写如 `Docs/`、`.AI/`）。
+/// 跳过依赖/构建目录与符号链接，不递归进入已识别的知识库目录内部查找嵌套根（其内部 `.ai/docs/` 等子目录随 `collect_md` 统一索引）。
 pub fn discover_kb_roots(root: &Path) -> Vec<KbRoot> {
     let mut out = Vec::new();
     walk_kb_roots(root, root, 0, &mut out);
@@ -82,7 +89,7 @@ pub fn discover_kb_roots(root: &Path) -> Vec<KbRoot> {
 }
 
 fn walk_kb_roots(root: &Path, dir: &Path, depth: usize, out: &mut Vec<KbRoot>) {
-    if depth > 3 || out.len() >= 64 {
+    if depth > 5 || out.len() >= 128 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -93,7 +100,9 @@ fn walk_kb_roots(root: &Path, dir: &Path, depth: usize, out: &mut Vec<KbRoot>) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "docs" || name == ".ai" {
+        let is_docs = name.eq_ignore_ascii_case("docs");
+        let is_ai = name.eq_ignore_ascii_case(".ai");
+        if is_docs || is_ai {
             let p = entry.path();
             if let Ok(rel) = p.strip_prefix(root) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -101,7 +110,7 @@ fn walk_kb_roots(root: &Path, dir: &Path, depth: usize, out: &mut Vec<KbRoot>) {
                     .parent()
                     .map(|par| par.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
-                let kind = if name == ".ai" { "ai" } else { "docs" };
+                let kind = if is_ai { "ai" } else { "docs" };
                 out.push(KbRoot {
                     path: rel_str,
                     kind: kind.to_string(),
@@ -131,31 +140,55 @@ pub fn docs_state(root: &Path) -> DocsState {
     files.sort();
     files.dedup();
 
-    let docs = root.join("docs");
-    let ai = root.join(".ai");
-    let has_docs_dir = docs.is_dir();
-    let has_ai_dir = ai.is_dir();
+    let has_docs_dir = kb_roots.iter().any(|r| r.kind == "docs")
+        || files.iter().any(|f| {
+            let low = f.to_lowercase();
+            low.starts_with(".ai/docs/") || low.contains("/.ai/docs/")
+        });
+    let has_ai_dir = kb_roots.iter().any(|r| r.kind == "ai");
     let has_kb_dirs = !kb_roots.is_empty();
     let has_agent_rules = files.iter().any(|f| {
         let low = f.to_lowercase();
-        low == ".ai/agent_rules.md"
-            || low.ends_with("/.ai/agent_rules.md")
-            || low == ".ai/agent-rules.md"
-            || low.ends_with("/.ai/agent-rules.md")
+        let name = low.rsplit('/').next().unwrap_or(&low);
+        name == "agent_rules.md"
+            || name == "agent-rules.md"
+            || name == "rules.md"
+            || name == "agents.md"
+            || name.starts_with("agent_rules-")
+            || name.starts_with("agent_rules_")
+            || name.starts_with("agent-rules-")
+            || low.contains("/.ai/rules/")
+            || low.starts_with(".ai/rules/")
     });
     let has_sop = files.iter().any(|f| {
         let low = f.to_lowercase();
         let name = low.rsplit('/').next().unwrap_or(&low);
-        low.contains("/sop/") || name.starts_with("sop-") || name.starts_with("sop_") || name == "sop.md"
+        low.contains("/sop/")
+            || low.contains("/sops/")
+            || low.contains("/runbook/")
+            || low.contains("/runbooks/")
+            || low.contains("/playbook/")
+            || low.contains("/playbooks/")
+            || name.starts_with("sop-")
+            || name.starts_with("sop_")
+            || name == "sop.md"
     });
+    let has_overview = files.iter().any(|f| f.to_lowercase().ends_with("/overview.md"));
+    let has_changelog = files.iter().any(|f| f.to_lowercase().ends_with("/changelog.md"));
+    let has_agents_md = root.join("AGENTS.md").is_file()
+        || root.join("CLAUDE.md").is_file()
+        || kb_roots.iter().any(|kr| {
+            let base = if kr.scope.is_empty() { root.to_path_buf() } else { root.join(&kr.scope) };
+            base.join("AGENTS.md").is_file() || base.join("CLAUDE.md").is_file()
+        });
 
     DocsState {
         has_docs_dir,
         has_ai_dir,
         has_kb_dirs,
-        has_overview: docs.join("overview.md").is_file(),
-        has_changelog: docs.join("CHANGELOG.md").is_file(),
-        has_agents_md: root.join("AGENTS.md").is_file() || root.join("CLAUDE.md").is_file(),
+        has_overview,
+        has_changelog,
+        has_agents_md,
         has_agent_rules,
         has_sop,
         kb_roots,
@@ -164,7 +197,7 @@ pub fn docs_state(root: &Path) -> DocsState {
 }
 
 fn collect_md(repo_root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
-    if depth > 4 || out.len() >= 1000 {
+    if depth > 6 || out.len() >= 2000 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -244,7 +277,7 @@ pub fn validate_kb_root(root: &Path, kb_root: &str) -> std::io::Result<PathBuf> 
         return Err(std::io::Error::other("非法知识库目录"));
     }
     let leaf = norm.rsplit('/').next().unwrap_or("");
-    if leaf != "docs" && leaf != ".ai" {
+    if !leaf.eq_ignore_ascii_case("docs") && !leaf.eq_ignore_ascii_case(".ai") {
         return Err(std::io::Error::other("知识库目录必须以 docs 或 .ai 结尾"));
     }
     let repo_canon = root.canonicalize()?;
@@ -339,7 +372,8 @@ fn hook_output(stdout: &[u8], stderr: &[u8]) -> String {
 const SECRET_PATTERN: &str = r"(-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})";
 
 fn is_kb_file(f: &str) -> bool {
-    f.starts_with("docs/") || f.starts_with(".ai/") || f.contains("/docs/") || f.contains("/.ai/")
+    let low = f.to_lowercase();
+    low.starts_with("docs/") || low.starts_with(".ai/") || low.contains("/docs/") || low.contains("/.ai/")
 }
 
 /// 合并 `branch` 到当前分支前的钩子检查：提交信息规范、疑似密钥、docs/.ai 同步、项目自定义钩子。
@@ -442,6 +476,36 @@ mod tests {
         assert_eq!(paths, vec![".ai", "docs", "apps/web/.ai", "services/pay/docs"]);
         assert_eq!(roots[2].kind, "ai");
         assert_eq!(roots[2].scope, "apps/web");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subproject_only_ai_and_docs_satisfy_kb_state_without_root_dirs() {
+        // 灵光类结构：项目根无 .ai/ 与 docs/，仅前端用户端、前端管理端、后端各自带有 .ai/ 与 docs/
+        let dir = std::env::temp_dir().join(format!("dp-lingguang-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(dir.join("frontend-user/.ai/sop")).unwrap();
+        std::fs::create_dir_all(dir.join("frontend-user/.ai/docs")).unwrap();
+        std::fs::create_dir_all(dir.join("frontend-admin/.ai/sop")).unwrap();
+        std::fs::create_dir_all(dir.join("backend/.ai/sop")).unwrap();
+        std::fs::create_dir_all(dir.join("backend/docs")).unwrap();
+        std::fs::write(dir.join("frontend-user/.ai/AGENT_RULES.md"), "# 用户端规则\n").unwrap();
+        std::fs::write(dir.join("frontend-user/.ai/docs/overview.md"), "# 用户端概览\n").unwrap();
+        std::fs::write(dir.join("frontend-admin/.ai/AGENT_RULES.md"), "# 管理端规则\n").unwrap();
+        std::fs::write(dir.join("backend/.ai/AGENT_RULES.md"), "# 后端规则\n").unwrap();
+        std::fs::write(dir.join("backend/.ai/sop/deploy.md"), "# 后端发布 SOP\n").unwrap();
+        std::fs::write(dir.join("backend/docs/CHANGELOG.md"), "# 后端变更记录\n").unwrap();
+
+        let st = docs_state(&dir);
+        assert!(st.has_kb_dirs);
+        assert!(st.has_ai_dir);
+        assert!(st.has_docs_dir);
+        assert!(st.has_agent_rules);
+        assert!(st.has_sop);
+        assert!(st.has_overview);
+        assert!(st.has_changelog);
+        assert!(st.files.contains(&"frontend-user/.ai/docs/overview.md".to_string()));
+        assert!(st.files.contains(&"frontend-admin/.ai/AGENT_RULES.md".to_string()));
+        assert!(st.files.contains(&"backend/.ai/sop/deploy.md".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
