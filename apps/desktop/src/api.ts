@@ -172,7 +172,6 @@ export interface HubFeishuCapabilities {
   callback_configured: boolean; signature_enforced: boolean; callback_path: string;
 }
 
-export type PdsCredentialMode = "vault" | "env_var";
 export interface PdsToolInfo {
   name: string; description: string; read_only: boolean; reason: string;
 }
@@ -180,11 +179,9 @@ export interface PdsReadonlyRef {
   scope: string; legacy_endpoint: string; summary: string;
 }
 export interface PdsMcpConfigView {
-  enabled: boolean; url: string; server_name: string;
-  credential_mode: PdsCredentialMode; windows_env_only: boolean;
-  token_env_var: string; has_vault_token: boolean; env_var_present: boolean; token_ready: boolean;
-  storage_backend: string; read_only_only: boolean;
-  allowed_tools: string[]; discovered_tools: PdsToolInfo[]; effective_tools: string[] | null;
+  enabled: boolean; url: string; token_env_var: string;
+  env_var_present: boolean; windows_env_settings_supported: boolean;
+  enabled_project_ids: string[]; discovered_tools: PdsToolInfo[];
   last_checked_at: number | null; last_error: string | null;
   readonly_contract_refs: PdsReadonlyRef[];
 }
@@ -291,10 +288,7 @@ export const api = {
   feishuMentionCount: () => invoke<number>("feishu_mention_count"),
   pdsMcpConfig: () => invoke<PdsMcpConfigView>("pds_mcp_config"),
   pdsMcpSaveConfig: (req: {
-    enabled?: boolean; url?: string; server_name?: string;
-    credential_mode?: PdsCredentialMode; token_env_var?: string;
-    token?: string | null; clear_token?: boolean;
-    read_only_only?: boolean; allowed_tools?: string[];
+    enabled?: boolean; url?: string; token_env_var?: string; enabled_project_ids?: string[];
   }) => invoke<PdsMcpConfigView>("pds_mcp_save_config", { req }),
   pdsMcpTestConnection: () => invoke<PdsTestResult>("pds_mcp_test_connection"),
   pdsMcpOpenEnvSettings: () => invoke<string>("pds_mcp_open_env_settings"),

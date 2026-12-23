@@ -2,17 +2,17 @@
 //!
 //! 设计定位与边界：
 //! - PDS 在 v2 中降级为可选 MCP 数据源插件，**绝不参与登录鉴权**。
-//! - 默认关闭；未启用或未配置时，`prepare_injection()` 返回 `None`，对无 PDS 团队零影响。
-//! - 参考旧版 `contracts/pds-api.md` 只读接口边界（项目与运行版本、项目成员、历史错误日志快照），
-//!   默认开启 `read_only_only = true`，在 `codex app-server` 工具注册层通过 `enabled_tools` 过滤写工具，
-//!   同时在 `developerInstructions` 中附带只读优先使用说明。
-//! - 凭据隔离：Unix 默认使用加密保险箱（`.pds-vault.enc`，0600）；Windows 走系统环境变量
-//!   （默认 `DEVPULSE_PDS_MCP_TOKEN`），令牌绝不落 SQLite、绝不进命令行参数与明文日志。
+//! - 默认关闭（并非所有人和项目都有 PDS）；开启后仅需配置：PDS 地址、环境变量名、启用项目列表。
+//! - **按项目隔离注入**：仅对已勾选项目在 `thread/start` / `thread/resume` 时通过 `config.mcp_servers.pds`
+//!   与 `developerInstructions` 注入；未启用项目与临时会话完全不注入 MCP，对无 PDS 团队/项目零影响。
+//! - **只读优先**：参考旧版 `contracts/pds-api.md` 只读接口边界（项目运行版本、项目成员、错误日志快照），
+//!   自动按 MCP `annotations` 与工具命名过滤写/发布/鉴权工具，仅将只读工具放行到 `enabled_tools`。
+//! - **环境变量凭据**：统一通过操作系统环境变量提供令牌（默认 `DEVPULSE_PDS_MCP_TOKEN`），绝不落 SQLite，
+//!   不写入磁盘文件，不出现在命令行参数或 JSON-RPC 报文明文中。
 
 pub mod secrets;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,32 +22,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use self::secrets::{
-    DEFAULT_TOKEN_ENV_VAR, PdsSecretVault, PdsSecrets, SecretString, is_valid_env_var_name,
-    lookup_env_var,
+    DEFAULT_TOKEN_ENV_VAR, SecretString, is_valid_env_var_name, lookup_env_var, redact_text,
 };
 
 const META_PDS_MCP_CONFIG: &str = "pds_mcp_config";
-const DEFAULT_SERVER_NAME: &str = "pds";
-
-/// 凭据来源模式。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PdsCredentialMode {
-    /// Unix 默认：本机 Encrypt-then-MAC 加密保险箱（0600），派活时仅经子进程环境变量内存注入。
-    Vault,
-    /// Windows 专用 / 跨平台可选：直接从操作系统环境变量读取，绝不落盘。
-    EnvVar,
-}
-
-impl Default for PdsCredentialMode {
-    fn default() -> Self {
-        if cfg!(windows) {
-            Self::EnvVar
-        } else {
-            Self::Vault
-        }
-    }
-}
+const PDS_SERVER_NAME: &str = "pds";
 
 /// 从 PDS MCP 服务端发现的工具条目。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,7 +39,7 @@ pub struct PdsToolInfo {
     pub reason: String,
 }
 
-/// 参考旧版 `contracts/pds-api.md` 的只读能力映射说明（仅作前端指引与文档对齐）。
+/// 参考旧版 `contracts/pds-api.md` 的只读能力映射说明。
 #[derive(Debug, Clone, Serialize)]
 pub struct PdsReadonlyRef {
     pub scope: &'static str,
@@ -93,16 +72,11 @@ pub struct PdsMcpConfig {
     pub enabled: bool,
     #[serde(default)]
     pub url: String,
-    #[serde(default = "default_server_name")]
-    pub server_name: String,
-    #[serde(default)]
-    pub credential_mode: PdsCredentialMode,
     #[serde(default = "default_token_env_var")]
     pub token_env_var: String,
-    #[serde(default = "default_true")]
-    pub read_only_only: bool,
+    /// 允许注入 PDS MCP 的本机项目 ID 列表；未在列表中的项目与临时会话一律不注入。
     #[serde(default)]
-    pub allowed_tools: Vec<String>,
+    pub enabled_project_ids: Vec<String>,
     #[serde(default)]
     pub discovered_tools: Vec<PdsToolInfo>,
     #[serde(default)]
@@ -111,16 +85,8 @@ pub struct PdsMcpConfig {
     pub last_error: Option<String>,
 }
 
-fn default_server_name() -> String {
-    DEFAULT_SERVER_NAME.to_string()
-}
-
 fn default_token_env_var() -> String {
     DEFAULT_TOKEN_ENV_VAR.to_string()
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for PdsMcpConfig {
@@ -128,11 +94,8 @@ impl Default for PdsMcpConfig {
         Self {
             enabled: false,
             url: String::new(),
-            server_name: default_server_name(),
-            credential_mode: PdsCredentialMode::default(),
             token_env_var: default_token_env_var(),
-            read_only_only: true,
-            allowed_tools: Vec::new(),
+            enabled_project_ids: Vec::new(),
             discovered_tools: Vec::new(),
             last_checked_at: None,
             last_error: None,
@@ -141,23 +104,6 @@ impl Default for PdsMcpConfig {
 }
 
 impl PdsMcpConfig {
-    pub fn effective_credential_mode(&self) -> PdsCredentialMode {
-        if cfg!(windows) {
-            PdsCredentialMode::EnvVar
-        } else {
-            self.credential_mode
-        }
-    }
-
-    pub fn normalized_server_name(&self) -> String {
-        let s = self.server_name.trim();
-        if is_valid_server_name(s) {
-            s.to_string()
-        } else {
-            DEFAULT_SERVER_NAME.to_string()
-        }
-    }
-
     pub fn normalized_env_var(&self) -> String {
         let s = self.token_env_var.trim();
         if is_valid_env_var_name(s) {
@@ -166,6 +112,16 @@ impl PdsMcpConfig {
             DEFAULT_TOKEN_ENV_VAR.to_string()
         }
     }
+
+    pub fn is_project_enabled(&self, project_id: Option<&str>) -> bool {
+        if !self.enabled || self.url.trim().is_empty() {
+            return false;
+        }
+        let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.enabled_project_ids.iter().any(|id| id == pid)
+    }
 }
 
 /// 返回给桌面 UI 的安全配置视图（绝不回传令牌明文）。
@@ -173,18 +129,11 @@ impl PdsMcpConfig {
 pub struct PdsMcpConfigView {
     pub enabled: bool,
     pub url: String,
-    pub server_name: String,
-    pub credential_mode: PdsCredentialMode,
-    pub windows_env_only: bool,
     pub token_env_var: String,
-    pub has_vault_token: bool,
     pub env_var_present: bool,
-    pub token_ready: bool,
-    pub storage_backend: &'static str,
-    pub read_only_only: bool,
-    pub allowed_tools: Vec<String>,
+    pub windows_env_settings_supported: bool,
+    pub enabled_project_ids: Vec<String>,
     pub discovered_tools: Vec<PdsToolInfo>,
-    pub effective_tools: Option<Vec<String>>,
     pub last_checked_at: Option<i64>,
     pub last_error: Option<String>,
     pub readonly_contract_refs: &'static [PdsReadonlyRef],
@@ -194,15 +143,8 @@ pub struct PdsMcpConfigView {
 pub struct SavePdsMcpConfig {
     pub enabled: Option<bool>,
     pub url: Option<String>,
-    pub server_name: Option<String>,
-    pub credential_mode: Option<PdsCredentialMode>,
     pub token_env_var: Option<String>,
-    /// 仅 Unix `vault` 模式下保存至加密保险箱；Windows 模式下忽略且绝不落盘。
-    pub token: Option<String>,
-    #[serde(default)]
-    pub clear_token: bool,
-    pub read_only_only: Option<bool>,
-    pub allowed_tools: Option<Vec<String>>,
+    pub enabled_project_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,40 +160,31 @@ pub struct PdsTestResult {
     pub filtered_write_count: usize,
 }
 
-/// 派活时注入到 `codex app-server` 的 MCP 启动与提示词配置。
-pub struct McpInjection {
-    pub server_name: String,
-    pub url: String,
-    /// 传给 `codex app-server` 的 `-c ...` 参数（绝不含任何令牌明文）。
-    pub cli_config_args: Vec<String>,
-    /// 仅在内存传给子进程的环境变量（如 `DEVPULSE_PDS_MCP_TOKEN`）。
-    pub env: Vec<(String, SecretString)>,
-    /// 注入到 `developerInstructions` 的只读优先指引。
+/// 单个项目线程的 PDS MCP 注入规格（传给 `thread/start` / `thread/resume` 的 `config` 与 `developerInstructions`）。
+pub struct PdsThreadInjection {
+    /// 传给 `thread/start` / `thread/resume` 的 `config` 字段（仅含 `mcp_servers.pds`，绝不含令牌明文）。
+    pub thread_config: Value,
+    /// 附加到 `developerInstructions` 的只读优先指引。
     pub developer_instructions: String,
-    /// 当前生效配置的 SHA-256 指纹（用于检测配置/凭据变更后按需重载空闲 app-server）。
+    /// 当前项目生效的 MCP 配置指纹，用于识别变更后重新 `thread/resume`。
     pub fingerprint: String,
-    /// 是否尚未发现过工具且启用了只读优先（触发派活前轻量探测）。
+    /// 是否尚未探测过工具列表（首次派活前可轻量探测以精确过滤写工具）。
     pub needs_discovery: bool,
 }
 
 pub struct PdsMcpService {
     store: Arc<Mutex<Store>>,
-    vault: PdsSecretVault,
     http: reqwest::Client,
 }
 
 impl PdsMcpService {
-    pub fn new(store: Arc<Mutex<Store>>, data_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(store: Arc<Mutex<Store>>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .user_agent(concat!("DevPulse/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");
-        Self {
-            store,
-            vault: PdsSecretVault::new(data_dir),
-            http,
-        }
+        Self { store, http }
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -280,40 +213,16 @@ impl PdsMcpService {
     }
 
     fn build_view(&self, cfg: &PdsMcpConfig) -> PdsMcpConfigView {
-        let mode = cfg.effective_credential_mode();
         let env_var = cfg.normalized_env_var();
-        let has_vault_token = !cfg!(windows) && self.vault.has_token();
         let env_var_present = lookup_env_var(&env_var).is_some();
-        let token_ready = match mode {
-            PdsCredentialMode::Vault => has_vault_token,
-            PdsCredentialMode::EnvVar => env_var_present,
-        };
-        let storage_backend = match mode {
-            PdsCredentialMode::EnvVar => {
-                if cfg!(windows) {
-                    "windows_env_var"
-                } else {
-                    "os_env_var"
-                }
-            }
-            PdsCredentialMode::Vault => self.vault.backend_name(),
-        };
-        let effective_tools = resolve_enabled_tools(cfg);
         PdsMcpConfigView {
             enabled: cfg.enabled,
             url: cfg.url.clone(),
-            server_name: cfg.normalized_server_name(),
-            credential_mode: mode,
-            windows_env_only: cfg!(windows),
             token_env_var: env_var,
-            has_vault_token,
             env_var_present,
-            token_ready,
-            storage_backend,
-            read_only_only: cfg.read_only_only,
-            allowed_tools: cfg.allowed_tools.clone(),
+            windows_env_settings_supported: cfg!(windows),
+            enabled_project_ids: cfg.enabled_project_ids.clone(),
             discovered_tools: cfg.discovered_tools.clone(),
-            effective_tools,
             last_checked_at: cfg.last_checked_at,
             last_error: cfg.last_error.clone(),
             readonly_contract_refs: READONLY_CONTRACT_REFS,
@@ -331,6 +240,7 @@ impl PdsMcpService {
             if trimmed.is_empty() {
                 cfg.url.clear();
                 cfg.discovered_tools.clear();
+                cfg.last_checked_at = None;
                 cfg.last_error = None;
             } else {
                 let clean = sanitize_mcp_url(trimmed)?;
@@ -341,25 +251,6 @@ impl PdsMcpService {
                 }
                 cfg.url = clean;
             }
-        }
-        if let Some(name) = req.server_name {
-            let trimmed = name.trim();
-            let next = if trimmed.is_empty() {
-                DEFAULT_SERVER_NAME
-            } else {
-                trimmed
-            };
-            if !is_valid_server_name(next) {
-                return Err("MCP 服务标识仅支持字母开头，包含字母、数字、下划线或短横线（最多 32 字符）".into());
-            }
-            cfg.server_name = next.to_string();
-        }
-        if let Some(mode) = req.credential_mode {
-            cfg.credential_mode = if cfg!(windows) {
-                PdsCredentialMode::EnvVar
-            } else {
-                mode
-            };
         }
         if let Some(var) = req.token_env_var {
             let trimmed = var.trim();
@@ -373,12 +264,9 @@ impl PdsMcpService {
             }
             cfg.token_env_var = next.to_string();
         }
-        if let Some(ro) = req.read_only_only {
-            cfg.read_only_only = ro;
-        }
-        if let Some(allowed) = req.allowed_tools {
+        if let Some(ids) = req.enabled_project_ids {
             let mut seen = HashSet::new();
-            cfg.allowed_tools = allowed
+            cfg.enabled_project_ids = ids
                 .into_iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty() && seen.insert(s.clone()))
@@ -386,144 +274,106 @@ impl PdsMcpService {
         }
 
         if cfg.enabled && cfg.url.trim().is_empty() {
-            return Err("启用 PDS MCP 前请填写有效的 MCP 地址（http:// 或 https://）".into());
-        }
-
-        // 令牌处理：Windows / EnvVar 模式绝不把令牌写入本地文件。
-        if req.clear_token {
-            self.vault.clear()?;
-        } else if let Some(tok) = req.token {
-            let trimmed = tok.trim();
-            if !trimmed.is_empty() {
-                if cfg.effective_credential_mode() == PdsCredentialMode::Vault && !cfg!(windows) {
-                    self.vault.save(&PdsSecrets {
-                        token: Some(trimmed.to_string()),
-                    })?;
-                }
-            }
+            return Err("开启 PDS 前请填写有效的 PDS MCP 地址（http:// 或 https://）".into());
         }
 
         self.store_config(&cfg)?;
         Ok(self.build_view(&cfg))
     }
 
-    /// 按当前凭据模式解析令牌（仅存于内存 `SecretString`）。
-    fn resolve_token(&self, cfg: &PdsMcpConfig) -> Option<SecretString> {
-        match cfg.effective_credential_mode() {
-            PdsCredentialMode::Vault => {
-                if cfg!(windows) {
-                    lookup_env_var(&cfg.normalized_env_var())
-                } else {
-                    self.vault
-                        .load()
-                        .ok()
-                        .and_then(|mut s| s.token.take())
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty())
-                        .map(SecretString::new)
-                }
-            }
-            PdsCredentialMode::EnvVar => lookup_env_var(&cfg.normalized_env_var()),
-        }
-    }
-
-    /// 生成派活注入规格；未启用或未配置时返回 `None`（对无 PDS 团队零影响）。
-    pub fn prepare_injection(&self) -> Option<McpInjection> {
+    /// 供 `codex app-server` 启动时透传最新的环境变量值（特别是 Windows 注册表 / macOS 登录 Shell 新建的变量）。
+    ///
+    /// 注意：此处**不**注册全局 MCP 服务；是否向某个线程注入 `mcp_servers.pds` 完全由
+    /// `prepare_for_project(project_id)` 按项目单独控制。
+    pub fn server_env(&self) -> (Vec<(String, SecretString)>, Option<String>) {
         let cfg = self.load_config();
-        self.prepare_injection_for(&cfg)
+        if !cfg.enabled || cfg.url.trim().is_empty() || cfg.enabled_project_ids.is_empty() {
+            return (Vec::new(), None);
+        }
+        let env_var = cfg.normalized_env_var();
+        let Some(tok) = lookup_env_var(&env_var) else {
+            return (Vec::new(), None);
+        };
+        let mut h = Sha256::new();
+        h.update(env_var.as_bytes());
+        h.update(b"\0");
+        h.update(tok.expose().as_bytes());
+        let fp = hex::encode(h.finalize());
+        (vec![(env_var, tok)], Some(fp))
     }
 
-    fn prepare_injection_for(&self, cfg: &PdsMcpConfig) -> Option<McpInjection> {
-        if !cfg.enabled || cfg.url.trim().is_empty() {
+    /// 按项目生成线程级 MCP 注入规格；总开关关闭、地址为空、临时会话或项目未启用时返回 `None`（零注入）。
+    pub fn prepare_for_project(&self, project_id: Option<&str>) -> Option<PdsThreadInjection> {
+        let cfg = self.load_config();
+        if !cfg.is_project_enabled(project_id) {
             return None;
         }
-        let server_name = cfg.normalized_server_name();
         let env_var = cfg.normalized_env_var();
-        let token = self.resolve_token(cfg);
-        let enabled_tools = resolve_enabled_tools(cfg);
-        let needs_discovery = cfg.read_only_only
-            && cfg.allowed_tools.is_empty()
-            && cfg.discovered_tools.is_empty();
+        let env_present = lookup_env_var(&env_var).is_some();
+        let readonly_tools = resolve_readonly_tools(&cfg);
+        let needs_discovery = cfg.discovered_tools.is_empty();
 
-        let prefix = format!("mcp_servers.{server_name}");
-        let mut args = vec![
-            "-c".to_string(),
-            format!("{prefix}.enabled=true"),
-            "-c".to_string(),
-            format!("{prefix}.url={}", toml_string(&cfg.url)),
-            "-c".to_string(),
-            format!("{prefix}.startup_timeout_sec=10"),
-            "-c".to_string(),
-            format!("{prefix}.tool_timeout_sec=30"),
-        ];
-
-        let mut env = Vec::new();
-        if let Some(tok) = token {
-            // 仅把环境变量名写入 -c 参数，绝不把令牌明文放进命令行参数！
-            args.push("-c".to_string());
-            args.push(format!("{prefix}.bearer_token_env_var={}", toml_string(&env_var)));
-            env.push((env_var.clone(), tok));
+        let mut pds_entry = serde_json::Map::new();
+        pds_entry.insert("enabled".into(), json!(true));
+        pds_entry.insert("url".into(), json!(cfg.url));
+        pds_entry.insert("startup_timeout_sec".into(), json!(10));
+        pds_entry.insert("tool_timeout_sec".into(), json!(30));
+        if env_present {
+            // 仅传环境变量名，绝不传令牌明文
+            pds_entry.insert("bearer_token_env_var".into(), json!(env_var));
+        }
+        if let Some(ref tools) = readonly_tools {
+            pds_entry.insert("enabled_tools".into(), json!(tools));
         }
 
-        if let Some(ref tools) = enabled_tools {
-            args.push("-c".to_string());
-            args.push(format!("{prefix}.enabled_tools={}", toml_string_array(tools)));
-        }
+        let thread_config = json!({
+            "mcp_servers": {
+                PDS_SERVER_NAME: Value::Object(pds_entry)
+            }
+        });
 
-        // 计算指纹（令牌仅参与 SHA-256 哈希，不暴露明文）
-        let mut hasher = Sha256::new();
-        hasher.update(server_name.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(cfg.url.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(env_var.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(if cfg.read_only_only { b"1" } else { b"0" });
-        if let Some(ref tools) = enabled_tools {
+        let mut h = Sha256::new();
+        h.update(cfg.url.as_bytes());
+        h.update(b"\0");
+        h.update(env_var.as_bytes());
+        h.update(if env_present { b"1" } else { b"0" });
+        if let Some(ref tools) = readonly_tools {
             for t in tools {
-                hasher.update(b"\x1f");
-                hasher.update(t.as_bytes());
+                h.update(b"\x1f");
+                h.update(t.as_bytes());
             }
         }
-        if let Some((_, tok)) = env.first() {
-            hasher.update(b"\x1e");
-            hasher.update(tok.expose().as_bytes());
-        }
-        let fingerprint = hex::encode(hasher.finalize());
+        let fingerprint = hex::encode(h.finalize());
 
         let developer_instructions = build_developer_instructions(
-            &server_name,
-            cfg.read_only_only,
-            enabled_tools.as_deref(),
+            readonly_tools.as_deref(),
             &cfg.discovered_tools,
         );
 
-        Some(McpInjection {
-            server_name,
-            url: cfg.url.clone(),
-            cli_config_args: args,
-            env,
+        Some(PdsThreadInjection {
+            thread_config,
             developer_instructions,
             fingerprint,
             needs_discovery,
         })
     }
 
-    /// 供 `Engine::instructions()` 使用；未启用时返回 `None`。
-    pub fn developer_instructions(&self) -> Option<String> {
-        self.prepare_injection().map(|i| i.developer_instructions)
+    /// 供 `Engine::instructions_for()` 使用；未启用项目返回 `None`。
+    pub fn developer_instructions_for(&self, project_id: Option<&str>) -> Option<String> {
+        self.prepare_for_project(project_id)
+            .map(|i| i.developer_instructions)
     }
 
-    /// 测试连接 PDS MCP 服务并发现其工具列表（只读分类，结果缓存到本地 meta）。
+    /// 测试连接 PDS MCP 服务并发现其工具列表（只读分类并缓存到本地 meta）。
     pub async fn test_connection(&self) -> Result<PdsTestResult, String> {
         let cfg = self.load_config();
         self.probe_and_cache(cfg, Duration::from_secs(12)).await
     }
 
-    /// 派活前快速探测（仅当已开启只读优先且尚未发现过工具时触发，超时短且失败不阻断派活）。
+    /// 首次向已启用项目派活前快速探测一次工具列表，以便精确过滤写工具（失败不阻断派活）。
     pub async fn discover_best_effort(&self) {
         let cfg = self.load_config();
-        if !cfg.enabled || cfg.url.trim().is_empty() {
+        if !cfg.enabled || cfg.url.trim().is_empty() || cfg.enabled_project_ids.is_empty() {
             return;
         }
         let _ = self.probe_and_cache(cfg, Duration::from_secs(4)).await;
@@ -537,7 +387,8 @@ impl PdsMcpService {
         if cfg.url.trim().is_empty() {
             return Err("请先填写 PDS MCP 地址".into());
         }
-        let token = self.resolve_token(&cfg);
+        let env_var = cfg.normalized_env_var();
+        let token = lookup_env_var(&env_var);
         let token_ref = token.as_ref().map(SecretString::expose);
         let started = Instant::now();
 
@@ -552,17 +403,16 @@ impl PdsMcpService {
                 let _ = self.store_config(&cfg);
                 let msg = if probe.tools.is_empty() {
                     "连接成功，服务端未返回任何工具".to_string()
-                } else if filtered_write_count > 0 && cfg.read_only_only {
+                } else if filtered_write_count > 0 {
                     format!(
-                        "连接成功：发现 {} 个工具（{} 个只读可用，{} 个写操作已按只读优先策略过滤）",
+                        "连接成功：发现 {} 个工具（{} 个只读可用，{} 个非只读已自动过滤）",
                         probe.tools.len(),
                         readonly_count,
                         filtered_write_count
                     )
                 } else {
                     format!(
-                        "连接成功：发现 {} 个工具（{} 个只读）",
-                        probe.tools.len(),
+                        "连接成功：发现 {} 个只读工具",
                         readonly_count
                     )
                 };
@@ -579,7 +429,7 @@ impl PdsMcpService {
                 })
             }
             Err(raw_err) => {
-                let clean_err = self.vault.redact(&raw_err, token_ref);
+                let clean_err = redact_text(&raw_err, token_ref);
                 cfg.last_checked_at = Some(ids::now_ms());
                 cfg.last_error = Some(clean_err.clone());
                 let _ = self.store_config(&cfg);
@@ -645,11 +495,9 @@ async fn probe_mcp_endpoint(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    // 通知服务端初始化完成（忽略 202 / 空响应）
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     let _ = mcp_post_notification(http, url, bearer_token, session_id.as_deref(), &notif, timeout).await;
 
-    // 枚举工具（支持 cursor 分页，最多 5 页防止失控）
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     let mut req_id = 2i64;
@@ -750,7 +598,7 @@ async fn mcp_post(
     if !status.is_success() {
         let preview: String = text.trim().chars().take(240).collect();
         return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
-            format!("PDS MCP 鉴权失败（HTTP {}）：请检查令牌或环境变量是否正确", status.as_u16())
+            format!("PDS MCP 鉴权失败（HTTP {}）：请检查环境变量令牌是否正确", status.as_u16())
         } else if preview.is_empty() {
             format!("PDS MCP 返回错误状态 HTTP {}", status.as_u16())
         } else {
@@ -885,70 +733,32 @@ pub fn classify_tool_readonly(
         return (true, "描述标明只读".into());
     }
 
-    (false, "未声明只读属性，默认按保守策略拦截".into())
+    (false, "未声明只读属性，默认按只读优先策略过滤".into())
 }
 
-/// 计算最终注入给 `codex app-server` 的 `enabled_tools` 白名单。
-/// - 返回 `Some(vec)`：显式限制 Codex 只暴露列表内工具；
-/// - 返回 `None`：不额外限制（仅在关闭 `read_only_only` 且未指定白名单，或尚未探测到工具时）。
-pub fn resolve_enabled_tools(cfg: &PdsMcpConfig) -> Option<Vec<String>> {
-    let discovered_map: std::collections::HashMap<&str, bool> = cfg
-        .discovered_tools
-        .iter()
-        .map(|t| (t.name.as_str(), t.read_only))
-        .collect();
-
-    if !cfg.allowed_tools.is_empty() {
-        let filtered: Vec<String> = cfg
-            .allowed_tools
-            .iter()
-            .filter(|name| {
-                if !cfg.read_only_only {
-                    return true;
-                }
-                if let Some(&ro) = discovered_map.get(name.as_str()) {
-                    ro
-                } else {
-                    classify_tool_readonly(name, "", None).0
-                }
-            })
-            .cloned()
-            .collect();
-        return Some(filtered);
-    }
-
-    if cfg.read_only_only {
-        if !cfg.discovered_tools.is_empty() {
-            let ro: Vec<String> = cfg
-                .discovered_tools
-                .iter()
-                .filter(|t| t.read_only)
-                .map(|t| t.name.clone())
-                .collect();
-            return Some(ro);
-        }
+fn resolve_readonly_tools(cfg: &PdsMcpConfig) -> Option<Vec<String>> {
+    if cfg.discovered_tools.is_empty() {
         return None;
     }
-
-    None
+    let ro: Vec<String> = cfg
+        .discovered_tools
+        .iter()
+        .filter(|t| t.read_only)
+        .map(|t| t.name.clone())
+        .collect();
+    Some(ro)
 }
 
 fn build_developer_instructions(
-    server_name: &str,
-    read_only_only: bool,
     enabled_tools: Option<&[String]>,
     discovered: &[PdsToolInfo],
 ) -> String {
     let mut lines = vec![
-        format!("## 可选外部数据源：PDS MCP（服务名：`{server_name}`）"),
-        "- PDS 在 DevPulse 中仅作为可选只读数据源插件，不参与任何登录或鉴权流程。".to_string(),
-        "- 当任务需要核对项目线上/测试环境运行版本、项目活跃成员或历史脱敏错误日志快照时，可优先调用本 MCP 服务的只读工具取证（对应原 PDS 只读范围：项目运行摘要、项目成员、错误日志快照）。".to_string(),
+        format!("## 可选外部数据源：PDS MCP（服务名：`{PDS_SERVER_NAME}`）"),
+        "- PDS 仅作为本项目的可选只读数据源插件，不参与任何登录或鉴权流程。".to_string(),
+        "- 需要核对项目各环境运行版本、项目活跃成员或脱敏历史错误日志快照时，优先调用本 MCP 服务的只读工具取证。".to_string(),
+        "- **只读优先约束**：严禁通过 PDS 执行任何写入、变更、发布、重启或鉴权类操作；仅使用只读查询工具。".to_string(),
     ];
-    if read_only_only {
-        lines.push("- **只读优先约束**：严禁通过 PDS 执行任何写入、变更、发布、重启或鉴权类操作；仅使用只读查询工具。".to_string());
-    } else {
-        lines.push("- **只读优先建议**：默认优先使用只读查询工具；如确需非只读操作，务必先向用户说明影响并确认。".to_string());
-    }
     if let Some(tools) = enabled_tools {
         if !tools.is_empty() {
             let listed: Vec<String> = tools.iter().take(16).map(|t| format!("`{t}`")).collect();
@@ -957,9 +767,9 @@ fn build_developer_instructions(
             } else {
                 String::new()
             };
-            lines.push(format!("- 当前已放行的工具：{}{more}。", listed.join("、")));
+            lines.push(format!("- 当前已放行的只读工具：{}{more}。", listed.join("、")));
         } else if !discovered.is_empty() {
-            lines.push("- 注意：当前已开启“仅注入只读工具”，但探测结果中暂无只读工具，请直接基于本地代码与文档推进任务。".to_string());
+            lines.push("- 注意：探测结果中暂无只读工具，请直接基于本地代码与文档推进任务。".to_string());
         }
     }
     lines.push("- 若 PDS MCP 不可达、鉴权失败或无相关数据，请直接基于本地仓库代码与 `docs/` 继续完成任务，不要因此阻塞。".to_string());
@@ -976,30 +786,11 @@ pub fn sanitize_mcp_url(raw: &str) -> Result<String, String> {
     if parsed.host_str().is_none() {
         return Err("PDS MCP 地址缺少主机名".into());
     }
-    // 禁止 URL 内嵌明文凭据
     if !parsed.username().is_empty() || parsed.password().is_some() {
         let _ = parsed.set_username("");
         let _ = parsed.set_password(None);
     }
     Ok(parsed.to_string().trim_end_matches('/').to_string())
-}
-
-pub fn is_valid_server_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && name.len() <= 32
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-fn toml_string(s: &str) -> String {
-    serde_json::to_string(s).expect("json string")
-}
-
-fn toml_string_array(items: &[String]) -> String {
-    serde_json::to_string(items).expect("json string array")
 }
 
 #[cfg(test)]
@@ -1008,18 +799,44 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn tmp_dir(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("dp-pds-{tag}-{}", ids::new_id()))
-    }
-
     #[test]
-    fn disabled_pds_has_zero_impact() {
+    fn default_off_and_unselected_projects_get_zero_injection() {
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
-        let dir = tmp_dir("zero");
-        let svc = PdsMcpService::new(store, &dir);
-        assert!(svc.prepare_injection().is_none());
-        assert!(svc.developer_instructions().is_none());
-        assert!(!dir.exists());
+        let svc = PdsMcpService::new(store);
+
+        // 默认关闭
+        assert!(svc.prepare_for_project(Some("proj-a")).is_none());
+        assert!(svc.prepare_for_project(None).is_none());
+        assert!(svc.server_env().0.is_empty());
+
+        // 开启并仅选择 proj-a
+        svc.save_config(SavePdsMcpConfig {
+            enabled: Some(true),
+            url: Some("https://user:pass@pds.internal/mcp/".into()),
+            token_env_var: Some("DEVPULSE_PDS_MCP_TOKEN".into()),
+            enabled_project_ids: Some(vec!["proj-a".into()]),
+        })
+        .unwrap();
+
+        assert_eq!(svc.load_config().url, "https://pds.internal/mcp");
+        // 未启用项目与临时会话一律不注入
+        assert!(svc.prepare_for_project(Some("proj-b")).is_none());
+        assert!(svc.prepare_for_project(None).is_none());
+        assert!(svc.developer_instructions_for(Some("proj-b")).is_none());
+
+        // 已启用项目才注入
+        let inj = svc.prepare_for_project(Some("proj-a")).expect("proj-a enabled");
+        assert_eq!(inj.thread_config.pointer("/mcp_servers/pds/url").and_then(Value::as_str), Some("https://pds.internal/mcp"));
+        assert_eq!(inj.thread_config.pointer("/mcp_servers/pds/enabled").and_then(Value::as_bool), Some(true));
+        assert!(inj.developer_instructions.contains("只读优先"));
+
+        // 关回总开关后全部不注入
+        svc.save_config(SavePdsMcpConfig {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(svc.prepare_for_project(Some("proj-a")).is_none());
     }
 
     #[test]
@@ -1035,7 +852,6 @@ mod tests {
         assert!(!classify_tool_readonly("verify_token", "", None).0);
         assert!(!classify_tool_readonly("pds_custom_action", "", None).0);
 
-        // annotations 优先
         let ro_ann = json!({"readOnlyHint": true, "destructiveHint": false});
         assert!(classify_tool_readonly("custom_pds_op", "", Some(&ro_ann)).0);
         let rw_ann = json!({"readOnlyHint": false});
@@ -1044,78 +860,14 @@ mod tests {
         assert!(!classify_tool_readonly("list_projects", "", Some(&dest_ann)).0);
     }
 
-    #[test]
-    fn injection_never_puts_token_in_cli_args_and_filters_write_tools() {
-        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
-        let dir = tmp_dir("inject");
-        let svc = PdsMcpService::new(store.clone(), &dir);
-
-        let secret_token = "pds_live_top_secret_value_778899";
-        svc.save_config(SavePdsMcpConfig {
-            enabled: Some(true),
-            url: Some("https://user:pass@pds.internal/mcp/".into()),
-            credential_mode: Some(PdsCredentialMode::Vault),
-            token: Some(secret_token.into()),
-            read_only_only: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-
-        // URL 中的 user:pass 已被剥离
-        let mut cfg = svc.load_config();
-        assert_eq!(cfg.url, "https://pds.internal/mcp");
-        // SQLite meta 中绝不包含明文令牌
-        let meta_raw = store.lock().unwrap().meta_get(META_PDS_MCP_CONFIG).unwrap().unwrap();
-        assert!(!meta_raw.contains(secret_token));
-
-        cfg.discovered_tools = vec![
-            PdsToolInfo {
-                name: "pds_runtime_summary".into(),
-                description: "projects".into(),
-                read_only: true,
-                reason: "ok".into(),
-            },
-            PdsToolInfo {
-                name: "pds_error_logs".into(),
-                description: "errors".into(),
-                read_only: true,
-                reason: "ok".into(),
-            },
-            PdsToolInfo {
-                name: "pds_restart_env".into(),
-                description: "restart".into(),
-                read_only: false,
-                reason: "write".into(),
-            },
-        ];
-        svc.store_config(&cfg).unwrap();
-
-        let inj = svc.prepare_injection().expect("enabled injection");
-        let joined = inj.cli_config_args.join(" ");
-        assert!(joined.contains("mcp_servers.pds.url=\"https://pds.internal/mcp\""));
-        assert!(joined.contains("mcp_servers.pds.enabled_tools=[\"pds_runtime_summary\",\"pds_error_logs\"]"));
-        assert!(!joined.contains("pds_restart_env"));
-        assert!(!joined.contains(secret_token), "token must NEVER appear in CLI args");
-        assert!(inj.developer_instructions.contains("只读优先"));
-        assert!(inj.developer_instructions.contains("pds_runtime_summary"));
-        assert!(!inj.developer_instructions.contains("pds_restart_env"));
-
-        #[cfg(not(windows))]
-        {
-            assert!(joined.contains("mcp_servers.pds.bearer_token_env_var=\"DEVPULSE_PDS_MCP_TOKEN\""));
-            assert_eq!(inj.env.len(), 1);
-            assert_eq!(inj.env[0].0, "DEVPULSE_PDS_MCP_TOKEN");
-            assert_eq!(inj.env[0].1.expose(), secret_token);
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[tokio::test]
-    async fn probe_discovers_tools_over_json_and_sse_and_redacts_errors() {
+    async fn probe_discovers_readonly_tools_and_injects_only_env_var_name() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let expected_tok = "pds_live_probe_tok_424242";
+        let env_name = "DEVPULSE_PDS_TEST_TOKEN_UNIQUE";
+        let expected_tok = "pds_live_probe_tok_556677";
+        // SAFETY: 测试独占唯一环境变量名
+        unsafe { std::env::set_var(env_name, expected_tok) };
 
         let server = tokio::spawn(async move {
             for _ in 0..4 {
@@ -1171,31 +923,40 @@ mod tests {
         });
 
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
-        let dir = tmp_dir("probe");
-        let svc = PdsMcpService::new(store, &dir);
+        let svc = PdsMcpService::new(store.clone());
         svc.save_config(SavePdsMcpConfig {
             enabled: Some(true),
             url: Some(format!("http://{addr}/mcp")),
-            credential_mode: Some(PdsCredentialMode::Vault),
-            token: Some(expected_tok.into()),
-            read_only_only: Some(true),
-            ..Default::default()
+            token_env_var: Some(env_name.into()),
+            enabled_project_ids: Some(vec!["proj-1".into()]),
         })
         .unwrap();
 
         let res = svc.test_connection().await.unwrap();
         assert!(res.ok, "unexpected failure: {}", res.message);
-        assert_eq!(res.server_name.as_deref(), Some("pds-mcp"));
         assert_eq!(res.readonly_count, 3);
         assert_eq!(res.filtered_write_count, 1);
 
-        let view = svc.config_view();
+        let inj = svc.prepare_for_project(Some("proj-1")).expect("proj-1 injection");
+        let cfg_str = inj.thread_config.to_string();
+        assert!(!cfg_str.contains(expected_tok), "token must never appear in thread config JSON");
         assert_eq!(
-            view.effective_tools.unwrap(),
-            vec!["pds_list_projects", "pds_list_members", "pds_recent_errors"]
+            inj.thread_config.pointer("/mcp_servers/pds/bearer_token_env_var").and_then(Value::as_str),
+            Some(env_name)
+        );
+        assert_eq!(
+            inj.thread_config.pointer("/mcp_servers/pds/enabled_tools"),
+            Some(&json!(["pds_list_projects", "pds_list_members", "pds_recent_errors"]))
         );
 
+        // SQLite meta 不含令牌明文
+        let meta_raw = store.lock().unwrap().meta_get(META_PDS_MCP_CONFIG).unwrap().unwrap();
+        assert!(!meta_raw.contains(expected_tok));
+
+        // 未启用项目仍不注入
+        assert!(svc.prepare_for_project(Some("proj-2")).is_none());
+
         server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::remove_var(env_name) };
     }
 }
