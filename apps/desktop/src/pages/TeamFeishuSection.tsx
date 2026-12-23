@@ -14,7 +14,7 @@ import {
   type HubFeishuDispatchSummary,
   type HubState,
 } from "../api";
-import { actions, toast, toastError } from "../store";
+import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
 import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
@@ -72,11 +72,15 @@ function isLocalOrHttpUrl(raw: string): boolean {
  */
 export function TeamFeishuSection({
   hub: externalHub,
+  spaceId: externalSpaceId,
   onAuthExpired,
 }: {
   hub?: HubState | null;
+  spaceId?: string | null;
   onAuthExpired?: () => void;
 }) {
+  const activeTeam = useStore(activeTeamOf);
+  const spaceId = externalSpaceId ?? externalHub?.space_id ?? activeTeam?.space_id ?? null;
   const [hub, setHub] = useState<HubState | null>(externalHub ?? null);
   const [caps, setCaps] = useState<HubFeishuCapabilities | null>(null);
   const [cfg, setCfg] = useState<HubFeishuConfigView | null>(null);
@@ -115,7 +119,7 @@ export function TeamFeishuSection({
         brand: FeishuBrand;
         manual_guide?: FeishuManualSetupGuide;
         dispatches?: HubFeishuDispatchSummary[];
-      }>("GET", "/api/feishu/bot/status");
+      }>("GET", "/api/feishu/bot/status", undefined, spaceId);
       setBotStatus(st.status);
       setManualGuide(st.manual_guide ?? null);
       setDispatches(st.dispatches ?? []);
@@ -130,7 +134,7 @@ export function TeamFeishuSection({
     setLoadErr(null);
     setLegacyHub(false);
     try {
-      const h = externalHub ?? (await api.hubState());
+      const h = externalHub ?? (await api.hubState(spaceId));
       setHub(h);
       if (!h.connected) {
         setCaps(null);
@@ -145,6 +149,8 @@ export function TeamFeishuSection({
           const res = await api.hub<{ config: HubFeishuConfigView; capabilities: HubFeishuCapabilities }>(
             "GET",
             "/api/feishu/config",
+            undefined,
+            spaceId,
           );
           setCfg(res.config);
           setCaps(res.capabilities);
@@ -158,7 +164,7 @@ export function TeamFeishuSection({
           if (msg.includes("404") || msg.includes("Not Found")) {
             setLegacyHub(true);
           } else {
-            if (!(await api.hubState()).connected) {
+            if (!(await api.hubState(spaceId)).connected) {
               onAuthExpired?.();
               return;
             }
@@ -166,14 +172,14 @@ export function TeamFeishuSection({
           }
         }
       }
-      const capRes = await api.hub<{ feishu: HubFeishuCapabilities }>("GET", "/api/feishu/capabilities");
+      const capRes = await api.hub<{ feishu: HubFeishuCapabilities }>("GET", "/api/feishu/capabilities", undefined, spaceId);
       setCaps(capRes.feishu);
       setCfg(null);
       setWsEnabled(!!capRes.feishu.ws_enabled);
       setBrand((capRes.feishu.brand as FeishuBrand) || "feishu");
       await loadBotStatus();
     } catch (e) {
-      if (!(await api.hubState()).connected) {
+      if (!(await api.hubState(spaceId)).connected) {
         onAuthExpired?.();
         return;
       }
@@ -193,7 +199,7 @@ export function TeamFeishuSection({
       clearPoll();
       window.removeEventListener("dp-hub-feishu-updated", onUpdated);
     };
-  }, [externalHub?.connected, externalHub?.url, externalHub?.user?.role]);
+  }, [spaceId, externalHub?.connected, externalHub?.url, externalHub?.user?.role]);
 
   const scheduleQrPoll = (sessionId: string, secs: number) => {
     clearPoll();
@@ -205,7 +211,7 @@ export function TeamFeishuSection({
           message?: string;
           config?: HubFeishuConfigView;
           capabilities?: HubFeishuCapabilities;
-        }>("POST", "/api/feishu/bot/register/poll", { session_id: sessionId });
+        }>("POST", "/api/feishu/bot/register/poll", { session_id: sessionId }, spaceId);
         if (res.status === "pending") {
           setQrStatusText("等待手机飞书扫码确认创建团队自建应用…");
           scheduleQrPoll(sessionId, res.interval_secs ?? 5);
@@ -235,6 +241,7 @@ export function TeamFeishuSection({
         "POST",
         "/api/feishu/bot/register/begin",
         { brand, name: qrAppName },
+        spaceId,
       );
       setQr(res.registration);
       setQrStatusText("请用管理员手机飞书扫码，一步创建团队自建应用并自动启动 Hub 中心长连接");
@@ -250,13 +257,13 @@ export function TeamFeishuSection({
     clearPoll();
     setQr(null);
     setQrStatusText("");
-    await api.hub("POST", "/api/feishu/bot/register/cancel").catch(() => {});
+    await api.hub("POST", "/api/feishu/bot/register/cancel", undefined, spaceId).catch(() => {});
   };
 
   const reconnectHubWs = async () => {
     setBusy(true);
     try {
-      const res = await api.hub<{ status: BotStatusSnapshot }>("POST", "/api/feishu/bot/reconnect");
+      const res = await api.hub<{ status: BotStatusSnapshot }>("POST", "/api/feishu/bot/reconnect", undefined, spaceId);
       setBotStatus(res.status);
       toast("已触发中心长连接重连", "Hub 正在重新握手飞书长连接", "info");
     } catch (e) {
@@ -299,6 +306,7 @@ export function TeamFeishuSection({
         "PUT",
         "/api/feishu/config",
         payload,
+        spaceId,
       );
       setCfg(res.config);
       setCaps(res.capabilities);
@@ -325,7 +333,7 @@ export function TeamFeishuSection({
         "success",
       );
     } catch (e) {
-      if (!(await api.hubState()).connected) {
+      if (!(await api.hubState(spaceId)).connected) {
         onAuthExpired?.();
         return;
       }
@@ -349,6 +357,8 @@ export function TeamFeishuSection({
       const res = await api.hub<{ ok: boolean; config: HubFeishuConfigView; capabilities: HubFeishuCapabilities }>(
         "DELETE",
         "/api/feishu/config",
+        undefined,
+        spaceId,
       );
       setCfg(res.config);
       setCaps(res.capabilities);
@@ -374,8 +384,8 @@ export function TeamFeishuSection({
         <Row label="中心状态" desc="当前为单人模式（未连接团队中心）">
           <span className="dot dot-n" />
           <span>单人直连</span>
-          <button className="btn small" onClick={() => actions.go({ kind: "team" })}>
-            前往团队页
+          <button className="btn small" onClick={() => actions.go({ kind: "team", connect: true })}>
+            连接团队
           </button>
         </Row>
       </Group>

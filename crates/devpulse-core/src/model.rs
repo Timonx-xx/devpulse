@@ -115,6 +115,8 @@ pub struct Space {
     pub kind: SpaceKind,
     pub name: String,
     pub hub_url: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub rev: i64,
@@ -127,6 +129,9 @@ pub struct Project {
     pub name: String,
     /// 仓库远端地址（跨设备识别同一项目）；本机检出路径存于本地表 `project_checkouts`。
     pub remote_url: Option<String>,
+    /// 归属团队中心（devpulse-hub）时的远端项目 ID；个人空间项目恒为 `None`。
+    #[serde(default)]
+    pub hub_project_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub rev: i64,
@@ -272,6 +277,9 @@ pub struct ProjectView {
 pub struct NewTask {
     pub title: Option<String>,
     pub project_id: Option<String>,
+    /// 可选：临时会话归属空间（非临时任务自动继承所选项目的 `space_id`）。
+    #[serde(default)]
+    pub space_id: Option<String>,
     #[serde(default)]
     pub scratch: bool,
     /// 隔离 worktree（默认）或直接改项目目录；临时会话强制 `ScratchDir`。

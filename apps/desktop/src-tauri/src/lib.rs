@@ -208,7 +208,12 @@ fn base_prompt() -> &'static str {
     project::BASE_PROMPT
 }
 
-// ---------------------------------------------------------------- 项目
+// ---------------------------------------------------------------- 空间与项目
+
+#[tauri::command]
+fn list_spaces(st: State<'_, AppState>) -> CmdResult<Vec<Space>> {
+    store(&st).list_spaces().map_err(err)
+}
 
 #[tauri::command]
 fn list_projects(st: State<'_, AppState>) -> CmdResult<Vec<ProjectView>> {
@@ -216,7 +221,7 @@ fn list_projects(st: State<'_, AppState>) -> CmdResult<Vec<ProjectView>> {
 }
 
 #[tauri::command]
-async fn add_project(st: State<'_, AppState>, path: String) -> CmdResult<ProjectView> {
+async fn add_project(st: State<'_, AppState>, path: String, space_id: Option<String>) -> CmdResult<ProjectView> {
     let engine = st.engine.clone();
     let auto_scaffold = engine.settings().auto_scaffold_kb;
     tauri::async_runtime::spawn_blocking(move || {
@@ -227,12 +232,17 @@ async fn add_project(st: State<'_, AppState>, path: String) -> CmdResult<Project
         let root = git::toplevel(&p).unwrap_or(p);
         let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "项目".into());
         let remote = git::remote_url(&root);
-        let view = engine
-            .store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .add_project(&name, &root.to_string_lossy(), remote.as_deref())
-            .map_err(err)?;
+        let view = {
+            let mut s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            let target_space = space_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| s.local_space_id().to_string());
+            s.add_project_in_space(&target_space, &name, &root.to_string_lossy(), remote.as_deref())
+                .map_err(err)?
+        };
         if auto_scaffold {
             let ds = project::docs_state(&root);
             // 项目根或任意子项目已存在 .ai/ 或 docs/ 时不再自动创建骨架
@@ -241,6 +251,26 @@ async fn add_project(st: State<'_, AppState>, path: String) -> CmdResult<Project
             }
         }
         Ok(view)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn bind_project_path(st: State<'_, AppState>, project_id: String, path: String) -> CmdResult<ProjectView> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.is_dir() {
+            return Err(format!("目录不存在：{path}"));
+        }
+        let root = git::toplevel(&p).unwrap_or(p);
+        engine
+            .store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind_project_checkout(&project_id, &root.to_string_lossy())
+            .map_err(err)
     })
     .await
     .map_err(err)?
@@ -647,61 +677,126 @@ async fn git_commit_diff(st: State<'_, AppState>, target: String, hash: String) 
         .map_err(err)?
 }
 
-// ---------------------------------------------------------------- 团队中心（hub）
+// ---------------------------------------------------------------- 团队中心（hub 多中心连接池）
 
 #[tauri::command]
-fn hub_share_tasks(st: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
-    store(&st).meta_set("hub_share_tasks", Some(if enabled { "1" } else { "0" })).map_err(err)
+fn hub_spaces(st: State<'_, AppState>) -> Vec<hub::HubSpaceState> {
+    st.hub.list_spaces(&store(&st))
 }
 
 #[tauri::command]
-fn hub_state(st: State<'_, AppState>) -> hub::HubState {
-    st.hub.state(&store(&st))
-}
-
-#[tauri::command]
-async fn hub_auth(st: State<'_, AppState>, url: String, kind: String, body: Value) -> CmdResult<hub::HubState> {
-    let device = store(&st).device_id().to_string();
-    let (token, user) = st.hub.auth(&url, &kind, body, &device).await?;
+fn hub_share_tasks(st: State<'_, AppState>, enabled: bool, space_id: Option<String>) -> CmdResult<()> {
     let mut s = store(&st);
-    let url = url.trim().trim_end_matches('/');
-    st.hub.set_token(&mut s, Some(url), Some(&token))?;
-    s.meta_set("hub_url", Some(url)).map_err(err)?;
-    s.meta_set("hub_user", Some(&user.to_string())).map_err(err)?;
-    Ok(st.hub.state(&s))
+    let Some(sid) = st.hub.resolve_space_id(&s, space_id.as_deref()) else {
+        return Err("尚未连接团队中心".into());
+    };
+    st.hub.set_share_tasks(&mut s, &sid, enabled)
 }
 
 #[tauri::command]
-async fn hub_logout(st: State<'_, AppState>) -> CmdResult<()> {
-    let (url, token) = {
+fn hub_state(st: State<'_, AppState>, space_id: Option<String>) -> hub::HubState {
+    st.hub.state_for(&store(&st), space_id.as_deref())
+}
+
+#[tauri::command]
+async fn hub_auth(st: State<'_, AppState>, url: String, kind: String, body: Value) -> CmdResult<hub::HubSpaceState> {
+    let device = store(&st).device_id().to_string();
+    let res = st.hub.auth(&url, &kind, body, &device).await?;
+    let clean_url = url.trim().trim_end_matches('/').to_string();
+    let display_name = res
+        .team_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            clean_url
+                .strip_prefix("https://")
+                .or_else(|| clean_url.strip_prefix("http://"))
+                .unwrap_or(&clean_url)
+                .to_string()
+        });
+    let space = {
         let mut s = store(&st);
-        let url = s.meta_get("hub_url").map_err(err)?;
-        let token = st.hub.token(&s)?;
-        st.hub.set_token(&mut s, None, None)?;
-        s.meta_set("hub_user", None).map_err(err)?;
-        (url, token)
+        let sp = s
+            .upsert_team_space(&clean_url, res.team_id.as_deref(), &display_name)
+            .map_err(err)?;
+        st.hub
+            .set_session(&mut s, &sp.id, Some(&clean_url), Some(&res.token), Some(&res.user))?;
+        let _ = s.meta_set("hub_active_space_id", Some(&sp.id));
+        sp
     };
-    if let (Some(url), Some(token)) = (url, token) {
-        st.hub.request(&url, &token, "POST", "/api/logout", None).await
-            .map_err(|e| format!("本机已断开，未确认远端注销：{e}"))?;
+    let _ = st.hub.sync_space_projects(&st.engine, &space.id).await;
+    let s = store(&st);
+    st.hub
+        .list_spaces(&s)
+        .into_iter()
+        .find(|x| x.space_id == space.id)
+        .ok_or_else(|| "创建团队空间失败".into())
+}
+
+#[tauri::command]
+async fn hub_logout(st: State<'_, AppState>, space_id: Option<String>, remove_space: Option<bool>) -> CmdResult<()> {
+    let (sid, cred) = {
+        let mut s = store(&st);
+        let Some(sid) = st.hub.resolve_space_id(&s, space_id.as_deref()) else {
+            return Ok(());
+        };
+        let cred = st.hub.token_for(&s, &sid)?;
+        st.hub.set_session(&mut s, &sid, None, None, None)?;
+        if remove_space.unwrap_or(false) {
+            let _ = s.remove_team_space(&sid);
+        }
+        (sid, cred)
+    };
+    if let Some((url, token)) = cred {
+        st.hub
+            .request(&url, &token, "POST", "/api/logout", None)
+            .await
+            .map_err(|e| format!("本机已断开团队 {sid}，未确认远端注销：{e}"))?;
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn hub_request(st: State<'_, AppState>, method: String, path: String, body: Option<Value>) -> CmdResult<Value> {
-    let (url, token) = {
+async fn hub_sync_projects(st: State<'_, AppState>, space_id: String) -> CmdResult<Vec<ProjectView>> {
+    st.hub.sync_space_projects(&st.engine, &space_id).await
+}
+
+#[tauri::command]
+async fn hub_request(
+    st: State<'_, AppState>,
+    method: String,
+    path: String,
+    body: Option<Value>,
+    space_id: Option<String>,
+) -> CmdResult<Value> {
+    let (sid, url, token) = {
         let s = store(&st);
-        (s.meta_get("hub_url").ok().flatten(), st.hub.token(&s)?)
+        let Some(sid) = st.hub.resolve_space_id(&s, space_id.as_deref()) else {
+            return Err("尚未连接团队中心".into());
+        };
+        let Some((url, token)) = st.hub.token_for(&s, &sid)? else {
+            return Err("尚未连接该团队中心".into());
+        };
+        (sid, url, token)
     };
-    let (Some(url), Some(token)) = (url, token) else { return Err("尚未连接团队中心".into()) };
     let result = st.hub.request(&url, &token, &method, &path, body).await;
-    if result.as_ref().is_err_and(|e| e == hub::EXPIRED)
-        || (result.is_ok() && method == "POST" && matches!(path.as_str(), "/api/team/leave" | "/api/team/close")) {
+    let is_team_exit = result.is_ok()
+        && method.eq_ignore_ascii_case("POST")
+        && matches!(path.as_str(), "/api/team/leave" | "/api/team/close");
+    if result.as_ref().is_err_and(|e| e == hub::EXPIRED) || is_team_exit {
         let mut s = store(&st);
-        if st.hub.token(&s)?.as_ref() == Some(&token) {
-            st.hub.set_token(&mut s, None, None)?;
-            s.meta_set("hub_user", None).map_err(err)?;
+        if st.hub.token_for(&s, &sid)?.as_ref().map(|(_, t)| t) == Some(&token) {
+            st.hub.set_session(&mut s, &sid, None, None, None)?;
+            if is_team_exit {
+                let _ = s.remove_team_space(&sid);
+            }
+        }
+    } else if result.is_ok() && method.eq_ignore_ascii_case("PUT") && path == "/api/team" {
+        if let Some(new_name) = result.as_ref().ok().and_then(|v| v.get("name")).and_then(Value::as_str) {
+            let mut s = store(&st);
+            let _ = s.rename_space(&sid, new_name);
         }
     }
     result
@@ -865,8 +960,10 @@ pub fn run() {
             get_settings,
             save_settings,
             base_prompt,
+            list_spaces,
             list_projects,
             add_project,
+            bind_project_path,
             remove_project,
             project_docs,
             read_doc,
@@ -907,10 +1004,12 @@ pub fn run() {
             git_pre_merge_check,
             git_op,
             git_commit_diff,
+            hub_spaces,
             hub_state,
             hub_share_tasks,
             hub_auth,
             hub_logout,
+            hub_sync_projects,
             hub_request,
             capsule_collect_context,
             capsule_prepare_restore,

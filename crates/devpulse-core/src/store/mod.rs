@@ -192,22 +192,135 @@ impl Store {
         Ok(updated_sessions)
     }
 
+    // ---------------------------------------------------------------- spaces
+
+    pub fn list_spaces(&self) -> Result<Vec<Space>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{SPACE_SELECT} WHERE deleted_at IS NULL ORDER BY (kind='local') DESC, created_at ASC"
+        ))?;
+        let rows = stmt.query_map([], space_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn get_space(&self, id: &str) -> Result<Space> {
+        self.conn
+            .query_row(&format!("{SPACE_SELECT} WHERE id=?1 AND deleted_at IS NULL"), [id], space_from_row)
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("space {id}")))
+    }
+
+    /// 新建或复用团队空间（优先按 `team_id`，其次按归一化 `hub_url` 匹配）。
+    pub fn upsert_team_space(&mut self, hub_url: &str, team_id: Option<&str>, name: &str) -> Result<Space> {
+        let url = hub_url.trim().trim_end_matches('/');
+        if url.is_empty() {
+            return Err(StoreError::Invalid("团队中心地址不能为空".into()));
+        }
+        let clean_team_id = team_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_name = name.trim();
+        let fallback_name = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url);
+        let display = if clean_name.is_empty() { fallback_name } else { clean_name };
+
+        let existing_id: Option<String> = if let Some(tid) = clean_team_id {
+            self.conn
+                .query_row(
+                    "SELECT id FROM spaces WHERE kind='team' AND deleted_at IS NULL AND (team_id=?1 OR lower(hub_url)=lower(?2))
+                     ORDER BY (team_id=?1) DESC, created_at ASC LIMIT 1",
+                    params![tid, url],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT id FROM spaces WHERE kind='team' AND deleted_at IS NULL AND lower(hub_url)=lower(?1)
+                     ORDER BY created_at ASC LIMIT 1",
+                    [url],
+                    |r| r.get(0),
+                )
+                .optional()?
+        };
+
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        let id = if let Some(id) = existing_id {
+            tx.execute(
+                "UPDATE spaces SET hub_url=?1, team_id=COALESCE(?2, team_id), name=?3, updated_at=?4, rev=rev+1 WHERE id=?5",
+                params![url, clean_team_id, display, now, id],
+            )?;
+            id
+        } else {
+            let id = new_id();
+            tx.execute(
+                "INSERT INTO spaces(id,kind,name,hub_url,team_id,created_at,updated_at,origin_device)
+                 VALUES (?1,'team',?2,?3,?4,?5,?5,?6)",
+                params![id, display, url, clean_team_id, now, self.device_id],
+            )?;
+            id
+        };
+        tx.commit()?;
+        self.get_space(&id)
+    }
+
+    pub fn rename_space(&mut self, id: &str, name: &str) -> Result<Space> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(StoreError::Invalid("空间名称不能为空".into()));
+        }
+        let n = self.conn.execute(
+            "UPDATE spaces SET name=?1, updated_at=?2, rev=rev+1 WHERE id=?3 AND deleted_at IS NULL",
+            params![name, now_ms(), id],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("space {id}")));
+        }
+        self.get_space(id)
+    }
+
+    pub fn remove_team_space(&mut self, id: &str) -> Result<()> {
+        if id == self.local_space_id {
+            return Err(StoreError::Invalid("不能删除个人空间".into()));
+        }
+        let n = self.conn.execute(
+            "UPDATE spaces SET deleted_at=?1, updated_at=?1, rev=rev+1 WHERE id=?2 AND kind='team' AND deleted_at IS NULL",
+            params![now_ms(), id],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("team space {id}")));
+        }
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- projects
 
-    /// 登记本机项目（按本机路径去重）。
+    /// 登记本机项目到个人空间（按本机路径去重）。
     pub fn add_project(&mut self, name: &str, local_path: &str, remote_url: Option<&str>) -> Result<ProjectView> {
-        if let Some(existing) = self.list_projects()?.into_iter().find(|p| p.local_path.as_deref() == Some(local_path)) {
+        let sid = self.local_space_id.clone();
+        self.add_project_in_space(&sid, name, local_path, remote_url)
+    }
+
+    /// 登记本机项目到指定空间（空间内按本机路径去重）。
+    pub fn add_project_in_space(&mut self, space_id: &str, name: &str, local_path: &str, remote_url: Option<&str>) -> Result<ProjectView> {
+        self.get_space(space_id)?;
+        if let Some(existing) = self
+            .list_projects_in_space(space_id)?
+            .into_iter()
+            .find(|p| p.local_path.as_deref() == Some(local_path))
+        {
             return Ok(existing);
         }
-        // 其他设备已登记同一仓库：复用其项目，只补本机检出路径
-        if let Some(key) = remote_url.and_then(crate::sync::repo_key) {
+        let key = remote_url.and_then(crate::sync::repo_key);
+        // 同空间内其他设备或 Hub 已登记同一仓库：复用其项目，只补本机检出路径
+        if let Some(ref key) = key {
             let synced: Option<String> = self
                 .conn
                 .query_row(
-                    "SELECT id FROM projects p WHERE repo_key=?1 AND deleted_at IS NULL AND NOT EXISTS (
-                       SELECT 1 FROM project_checkouts c WHERE c.project_id=p.id AND c.device_id=?2)
-                     ORDER BY created_at LIMIT 1",
-                    params![key, self.device_id],
+                    "SELECT id FROM projects p WHERE p.space_id=?1 AND p.repo_key=?2 AND p.deleted_at IS NULL AND NOT EXISTS (
+                       SELECT 1 FROM project_checkouts c WHERE c.project_id=p.id AND c.device_id=?3)
+                     ORDER BY p.created_at LIMIT 1",
+                    params![space_id, key, self.device_id],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -222,17 +335,168 @@ impl Store {
         let tx = self.conn.transaction()?;
         let id = new_id();
         let now = now_ms();
+        let sanitized = remote_url.map(crate::remote::sanitize_remote);
         tx.execute(
-            "INSERT INTO projects(id,space_id,name,remote_url,created_at,updated_at,origin_device) VALUES (?1,?2,?3,?4,?5,?5,?6)",
-            params![id, self.local_space_id, name, remote_url.map(crate::remote::sanitize_remote), now, self.device_id],
+            "INSERT INTO projects(id,space_id,name,remote_url,repo_key,created_at,updated_at,origin_device) VALUES (?1,?2,?3,?4,?5,?6,?6,?7)",
+            params![id, space_id, name, sanitized, key, now, self.device_id],
         )?;
         tx.execute(
             "INSERT INTO project_checkouts(project_id,device_id,path,updated_at) VALUES (?1,?2,?3,?4)",
             params![id, self.device_id, local_path, now],
         )?;
-        log_change(&tx, "project", &id, "upsert", 1, &self.device_id)?;
+        if space_id == self.local_space_id {
+            log_change(&tx, "project", &id, "upsert", 1, &self.device_id)?;
+        }
         tx.commit()?;
         self.get_project(&id)
+    }
+
+    /// 同步 Hub 授权项目到指定团队空间，并按 `repo_key` / 远端地址自动匹配本机已有 Git 检出路径。
+    pub fn upsert_hub_project(
+        &mut self,
+        space_id: &str,
+        hub_project_id: &str,
+        name: &str,
+        remote_url: Option<&str>,
+        repo_key_hint: Option<&str>,
+    ) -> Result<ProjectView> {
+        let space = self.get_space(space_id)?;
+        if space.kind != SpaceKind::Team {
+            return Err(StoreError::Invalid("仅团队空间可同步中心项目".into()));
+        }
+        let sanitized = remote_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::remote::sanitize_remote)
+            .filter(|s| !s.is_empty());
+        let rk = repo_key_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| sanitized.as_deref().and_then(crate::sync::repo_key));
+
+        let tx = self.conn.transaction()?;
+        let now = now_ms();
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM projects WHERE space_id=?1 AND hub_project_id=?2 AND deleted_at IS NULL LIMIT 1",
+                params![space_id, hub_project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE projects SET name=?1, remote_url=COALESCE(?2, remote_url), repo_key=COALESCE(?3, repo_key), updated_at=?4, rev=rev+1 WHERE id=?5",
+                params![name, sanitized, rk, now, id],
+            )?;
+            id
+        } else {
+            let id = new_id();
+            tx.execute(
+                "INSERT INTO projects(id,space_id,name,remote_url,repo_key,hub_project_id,created_at,updated_at,origin_device)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8)",
+                params![id, space_id, name, sanitized, rk, hub_project_id, now, self.device_id],
+            )?;
+            id
+        };
+
+        // 若本机尚未为该团队项目绑定路径，尝试按 repo_key 自动匹配本机已有检出
+        let has_checkout: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_checkouts WHERE project_id=?1 AND device_id=?2)",
+            params![id, self.device_id],
+            |r| r.get(0),
+        )?;
+        if !has_checkout && let Some(ref want_rk) = rk {
+            let matched_path: Option<String> = {
+                let mut st = tx.prepare(
+                    "SELECT c.path, p.repo_key, p.remote_url
+                     FROM project_checkouts c JOIN projects p ON p.id=c.project_id
+                     WHERE c.device_id=?1 AND p.deleted_at IS NULL AND p.id<>?2
+                     ORDER BY c.updated_at DESC",
+                )?;
+                let mut rows = st.query_map(params![self.device_id, id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+                })?;
+                rows.find_map(|res| {
+                    let (path, existing_rk, existing_rem) = res.ok()?;
+                    let key = existing_rk.or_else(|| existing_rem.as_deref().and_then(crate::sync::repo_key));
+                    (key.as_deref() == Some(want_rk.as_str())).then_some(path)
+                })
+            };
+            if let Some(path) = matched_path {
+                tx.execute(
+                    "INSERT OR IGNORE INTO project_checkouts(project_id,device_id,path,updated_at) VALUES (?1,?2,?3,?4)",
+                    params![id, self.device_id, path, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.get_project(&id)
+    }
+
+    /// 为已有项目（例如未检出的团队项目）绑定或更新本机目录路径。
+    pub fn bind_project_checkout(&mut self, project_id: &str, local_path: &str) -> Result<ProjectView> {
+        self.get_project(project_id)?;
+        self.conn.execute(
+            "INSERT INTO project_checkouts(project_id,device_id,path,updated_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(project_id,device_id) DO UPDATE SET path=excluded.path, updated_at=excluded.updated_at",
+            params![project_id, self.device_id, local_path, now_ms()],
+        )?;
+        self.get_project(project_id)
+    }
+
+    /// 清理团队空间中已无权访问或已归档的远端项目：无本地任务则软删，有本地任务则解绑 `hub_project_id` 停止上报。
+    pub fn detach_stale_hub_projects(&mut self, space_id: &str, active_hub_ids: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let rows: Vec<(String, String)> = {
+            let mut st = tx.prepare(
+                "SELECT id, hub_project_id FROM projects WHERE space_id=?1 AND hub_project_id IS NOT NULL AND deleted_at IS NULL",
+            )?;
+            st.query_map([space_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let now = now_ms();
+        for (local_id, hub_id) in rows {
+            if active_hub_ids.iter().any(|x| x == &hub_id) {
+                continue;
+            }
+            let has_tasks: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND deleted_at IS NULL)",
+                [&local_id],
+                |r| r.get(0),
+            )?;
+            if has_tasks {
+                tx.execute(
+                    "UPDATE projects SET hub_project_id=NULL, updated_at=?1, rev=rev+1 WHERE id=?2",
+                    params![now, local_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE projects SET deleted_at=?1, updated_at=?1, rev=rev+1 WHERE id=?2",
+                    params![now, local_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_projects_in_space(&self, space_id: &str) -> Result<Vec<ProjectView>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{PROJECT_SELECT} WHERE p.deleted_at IS NULL AND p.space_id=?2 ORDER BY p.name COLLATE NOCASE"
+        ))?;
+        let rows = stmt.query_map(params![self.device_id, space_id], project_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn list_local_tasks_in_space(&self, space_id: &str) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{TASK_SELECT} WHERE deleted_at IS NULL AND space_id=?2
+               AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.task_id=tasks.id AND s.exec_device<>?1)
+             ORDER BY (archived_at IS NOT NULL) ASC, pinned DESC, last_activity_at DESC"
+        ))?;
+        let rows = stmt.query_map(params![self.device_id, space_id], task_from_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn get_project(&self, id: &str) -> Result<ProjectView> {
@@ -274,11 +538,15 @@ impl Store {
 
     /// 新建任务及其首个会话（会话驻留本机执行）。工作目录由调用方准备好后经 [`Store::set_session_workspace`] 回填。
     pub fn create_task(&mut self, input: &NewTask) -> Result<TaskDetail> {
-        if let Some(pid) = &input.project_id {
-            self.get_project(pid)?;
+        let space_id = if let Some(pid) = &input.project_id {
+            self.get_project(pid)?.project.space_id
         } else if !input.scratch {
             return Err(StoreError::Invalid("非临时会话必须选择项目".into()));
-        }
+        } else if let Some(sid) = input.space_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.get_space(sid)?.id
+        } else {
+            self.local_space_id.clone()
+        };
         let tx = self.conn.transaction()?;
         let now = now_ms();
         let task_id = new_id();
@@ -289,7 +557,7 @@ impl Store {
         tx.execute(
             "INSERT INTO tasks(id,space_id,project_id,title,title_source,status,scratch,last_activity_at,created_at,updated_at,origin_device)
              VALUES (?1,?2,?3,?4,?5,'active',?6,?7,?7,?7,?8)",
-            params![task_id, self.local_space_id, input.project_id, title, source.as_str(), input.scratch, now, self.device_id],
+            params![task_id, space_id, input.project_id, title, source.as_str(), input.scratch, now, self.device_id],
         )?;
         let mode = if input.scratch {
             WorkspaceMode::ScratchDir
@@ -524,11 +792,15 @@ impl Store {
     /// 临时会话“转正”：之后的写入开始进入同步日志，并补记当前快照。
     pub fn promote_scratch(&mut self, id: &str, project_id: Option<&str>, cwd: &str) -> Result<Task> {
         self.ensure_task_idle(id)?;
+        let next_space = match project_id {
+            Some(pid) => Some(self.get_project(pid)?.project.space_id),
+            None => None,
+        };
         let tx = self.conn.transaction()?;
         let now = now_ms();
         if tx.execute(
-            "UPDATE tasks SET scratch=0, project_id=COALESCE(?3, project_id), updated_at=?1, rev=rev+1 WHERE id=?2 AND scratch=1 AND deleted_at IS NULL",
-            params![now, id, project_id],
+            "UPDATE tasks SET scratch=0, project_id=COALESCE(?3, project_id), space_id=COALESCE(?4, space_id), updated_at=?1, rev=rev+1 WHERE id=?2 AND scratch=1 AND deleted_at IS NULL",
+            params![now, id, project_id, next_space],
         )? != 1 {
             return Err(StoreError::Invalid("只能转换临时任务".into()));
         }
@@ -964,7 +1236,22 @@ macro_rules! enum_col {
     }};
 }
 
-const PROJECT_SELECT: &str = "SELECT p.id,p.space_id,p.name,p.remote_url,p.created_at,p.updated_at,p.rev,c.path
+const SPACE_SELECT: &str = "SELECT id,kind,name,hub_url,team_id,created_at,updated_at,rev FROM spaces";
+
+fn space_from_row(r: &Row) -> rusqlite::Result<Space> {
+    Ok(Space {
+        id: r.get(0)?,
+        kind: enum_col!(r, 1, SpaceKind),
+        name: r.get(2)?,
+        hub_url: r.get(3)?,
+        team_id: r.get(4)?,
+        created_at: r.get(5)?,
+        updated_at: r.get(6)?,
+        rev: r.get(7)?,
+    })
+}
+
+const PROJECT_SELECT: &str = "SELECT p.id,p.space_id,p.name,p.remote_url,p.hub_project_id,p.created_at,p.updated_at,p.rev,c.path
   FROM projects p LEFT JOIN project_checkouts c ON c.project_id=p.id AND c.device_id=?1";
 
 fn project_from_row(r: &Row) -> rusqlite::Result<ProjectView> {
@@ -974,11 +1261,12 @@ fn project_from_row(r: &Row) -> rusqlite::Result<ProjectView> {
             space_id: r.get(1)?,
             name: r.get(2)?,
             remote_url: r.get(3)?,
-            created_at: r.get(4)?,
-            updated_at: r.get(5)?,
-            rev: r.get(6)?,
+            hub_project_id: r.get(4)?,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+            rev: r.get(7)?,
         },
-        local_path: r.get(7)?,
+        local_path: r.get(8)?,
     })
 }
 

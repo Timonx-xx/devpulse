@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errText, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
-import { actions, toast, toastError, useStore } from "../store";
+import { actions, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon, type IconName } from "../components/Icon";
 import { KbQaPanel } from "../components/KbQaPanel";
@@ -37,7 +37,8 @@ function matchEntryPath(list: KbEntry[], want: string | null): string | null {
 }
 
 export function DocsPage({ initialProject, initialPath }: { initialProject?: string; initialPath?: string }) {
-  const projects = useStore((s) => s.projects);
+  const allSpaceProjects = useStore(scopedProjectsOf);
+  const projects = useMemo(() => allSpaceProjects.filter((p) => !!p.local_path), [allSpaceProjects]);
   const settings = useStore((s) => s.settings);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.docsProject") ?? "");
   const [docs, setDocs] = useState<DocsState | null>(null);

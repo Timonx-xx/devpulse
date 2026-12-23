@@ -1,8 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, errText, timeAgo, type HubState } from "../api";
-import { actions, toast, toastError } from "../store";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  api,
+  errText,
+  timeAgo,
+  type HubProject,
+  type HubProjectMember,
+  type HubSpaceState,
+  type HubState,
+} from "../api";
+import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
-import { confirmDialog } from "../components/Modals";
+import { confirmDialog, promptDialog } from "../components/Modals";
+import { Select } from "../components/Select";
 import { Avatar } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { startCapsuleToUser } from "./CapsulesPage";
@@ -35,6 +46,7 @@ interface HubInvite {
   created_by?: string;
   created_by_name?: string;
   revoked_at?: number | null;
+  project_ids?: string[];
   status?: InviteStatus;
 }
 
@@ -90,7 +102,7 @@ function buildInviteShareText(url: string | null, inv: HubInvite): string {
     "邀请你加入 DevPulse 团队中心：",
     `中心地址：${addr}`,
     `邀请码：${inv.code}（${roleName}，最多可用 ${inv.max_uses} 次，有效至 ${formatDateTime(inv.expires_at)}）`,
-    "加入方法：打开 DevPulse 左侧「团队」→ 点「加入已有团队」→ 选择「用邀请码加入」，粘贴地址和邀请码即可注册。",
+    "加入方法：打开 DevPulse 左上角空间切换器 → 点「加入或部署团队」→ 选择「用邀请码加入」，粘贴地址和邀请码即可注册。",
   ].join("\n");
 }
 
@@ -115,38 +127,65 @@ function HttpWarning({ url }: { url: string }) {
   return null;
 }
 
-export function TeamPage() {
-  const [hub, setHub] = useState<HubState | null>(null);
-  useEffect(() => {
-    api.hubState().then(setHub);
-  }, []);
-  if (!hub) {
+export function TeamPage({ connectMode = false }: { connectMode?: boolean }) {
+  const activeTeam = useStore(activeTeamOf);
+  const localSpace = useStore(localSpaceOf);
+
+  if (connectMode || !activeTeam || !activeTeam.connected) {
     return (
-      <div className="page">
-        <Toolbar title="团队" />
-        <div className="center muted">加载中…</div>
-      </div>
+      <Connect
+        initialUrl={!connectMode ? activeTeam?.url ?? null : null}
+        reconnectSpace={!connectMode ? activeTeam : null}
+        onDone={async (created) => {
+          localStorage.removeItem(`dp.hubCursor.${created.space_id}`);
+          await actions.refreshSpaces();
+          actions.selectSpace(created.space_id, { kind: "team" });
+        }}
+        onBack={() => {
+          if (activeTeam?.connected) actions.go({ kind: "team" });
+          else if (localSpace) actions.selectSpace(localSpace.id, { kind: "overview" });
+          else actions.go({ kind: "overview" });
+        }}
+      />
     );
   }
-  return hub.connected ? (
+
+  return (
     <TeamHome
-      hub={hub}
-      onLogout={async (expired, completed) => {
-        if (!expired) await api.hubLogout().catch((e) => toastError(e));
-        else if (completed) toast(completed, "本机项目与对话已保留", "success");
-        else toast("团队登录已失效", "请重新登录", "info");
-        localStorage.removeItem("dp.hubCursor");
-        setHub(await api.hubState());
+      key={activeTeam.space_id}
+      team={activeTeam}
+      onLogout={async (expired, completed, removeSpace = false) => {
+        if (!expired) {
+          await api.hubLogout(activeTeam.space_id, removeSpace).catch((e) => toastError(e));
+        } else if (completed) {
+          toast(completed, "本机项目与对话已保留", "success");
+        } else {
+          toast("团队登录已失效", "请重新登录", "info");
+        }
+        localStorage.removeItem(`dp.hubCursor.${activeTeam.space_id}`);
+        await actions.refreshSpaces();
+        if (removeSpace || completed) {
+          if (localSpace) actions.selectSpace(localSpace.id, { kind: "overview" });
+          else actions.go({ kind: "overview" });
+        }
       }}
     />
-  ) : (
-    <Connect initialUrl={hub.url} onDone={setHub} />
   );
 }
 
 type GuideMode = "solo" | "join" | "deploy";
 
-function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h: HubState) => void }) {
+function Connect({
+  initialUrl,
+  reconnectSpace,
+  onDone,
+  onBack,
+}: {
+  initialUrl: string | null;
+  reconnectSpace: HubSpaceState | null;
+  onDone: (h: HubSpaceState) => Promise<void> | void;
+  onBack: () => void;
+}) {
   const hasSavedUrl = !!(initialUrl && initialUrl.trim() && initialUrl.trim() !== "http://");
   const [guide, setGuide] = useState<GuideMode>("join");
   const [joinTab, setJoinTab] = useState<"login" | "register">(hasSavedUrl ? "login" : "register");
@@ -154,7 +193,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const [url, setUrl] = useState(initialUrl ?? "http://");
-  const [f, setF] = useState({ username: "", password: "", display_name: "", invite_code: "", setup_token: "" });
+  const [f, setF] = useState({ username: "", password: "", display_name: "", invite_code: "", setup_token: "", team_name: "" });
   const [busy, setBusy] = useState(false);
 
   const validateAndSubmit = async (authKind: "login" | "register" | "setup") => {
@@ -189,17 +228,17 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
         display_name: f.display_name.trim(),
         invite_code: f.invite_code.trim(),
         setup_token: authKind === "setup" ? f.setup_token : undefined,
+        team_name: authKind === "setup" ? f.team_name.trim() : undefined,
       };
-      const state = await api.hubAuth(cleanUrl, authKind, payload);
-      localStorage.removeItem("dp.hubCursor");
-      onDone(state);
+      const space = await api.hubAuth(cleanUrl, authKind, payload);
+      await onDone(space);
       const okMsg =
         authKind === "setup"
           ? "管理员已创建并连接成功"
           : authKind === "register"
             ? "注册成功，已加入团队"
             : "已连接团队中心";
-      toast(okMsg, cleanUrl, "success");
+      toast(okMsg, `${space.name}（${cleanUrl}）`, "success");
     } catch (e) {
       toastError(e, authKind === "setup" ? "初始化失败" : authKind === "register" ? "加入失败" : "登录失败");
     } finally {
@@ -218,22 +257,38 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
 
   return (
     <div className="page">
-      <Toolbar title="团队">
+      <Toolbar title={reconnectSpace ? `重新连接 · ${reconnectSpace.name}` : "加入或部署团队"}>
         <div className="spacer" data-tauri-drag-region />
-        <button className="btn small" onClick={() => actions.go({ kind: "capsules" })}>
-          <Icon name="relay" size={14} />协作胶囊
-        </button>
+        {reconnectSpace && (
+          <button
+            className="btn small danger"
+            onClick={async () => {
+              const ok = await confirmDialog(
+                `移除离线团队「${reconnectSpace.name}」`,
+                <p>仅从本机空间列表移除该团队入口，不会影响服务端数据，本机历史对话保留。</p>,
+                { okText: "移除", danger: true },
+              );
+              if (!ok) return;
+              await api.hubLogout(reconnectSpace.space_id, true).catch(() => {});
+              await actions.refreshSpaces();
+              onBack();
+            }}
+          >
+            移除该团队入口
+          </button>
+        )}
+        <button className="btn small" onClick={onBack}>返回</button>
       </Toolbar>
       <div className="page-body team-body">
         <div className="team-wrap">
           <header className="team-hero">
-            <h2>团队协作</h2>
+            <h2>{reconnectSpace ? `重新登录「${reconnectSpace.name}」` : "连接团队中心（支持一人多团队）"}</h2>
             <p className="muted">
-              自己一个人用完全不需要连服务器；只有想和同事看彼此进度、传「协作胶囊」接力时，才需要连团队中心。
+              个人空间完全零中心离线使用；你可以按需加入一个或多个团队中心，各团队的项目、任务动态与协作胶囊彼此完全隔离。
             </p>
             <div className="team-safe-note">
               <Icon name="shield" size={14} />
-              <span>只同步通讯录、任务标题与状态，绝不上传你的代码、对话记录和本机目录。</span>
+              <span>只同步授权项目内的通讯录、任务标题与状态，绝不上传你的代码、对话记录和本机目录。</span>
             </div>
           </header>
 
@@ -246,10 +301,10 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
             >
               <div className="team-mode-top">
                 <span className="team-mode-ic"><Icon name="device" size={16} /></span>
-                <b>单人使用（不用连）</b>
-                <span className="pill s-done">当前模式</span>
+                <b>个人空间（零中心）</b>
+                <span className="pill s-done">无需服务器</span>
               </div>
-              <p>自己写代码直接去派活就行，数据全存在自己电脑里，这里什么都不用配。</p>
+              <p>自己写代码直接在个人空间派活，数据全存本机 SQLite，完全隔离不向任何团队上报。</p>
             </button>
 
             <button
@@ -263,7 +318,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                 <b>加入已有团队</b>
                 <span className="pill">同事已搭好</span>
               </div>
-              <p>找管理员要「中心地址」和「邀请码」，填进来就能加入团队、和同事传胶囊。</p>
+              <p>找管理员要「中心地址」和「邀请码」，即可加入该团队并在左上角空间切换器随时切换。</p>
             </button>
 
             <button
@@ -285,32 +340,15 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
             <section className="card team-panel">
               <div className="team-panel-h">
                 <div>
-                  <h3>你现在就是单人模式，可以直接开始干活</h3>
+                  <h3>个人空间与团队空间彼此独立</h3>
                   <p className="muted small">
-                    不需要注册账号，也不依赖任何外部服务器。本机已经具备全部研发能力：
+                    不需要注册账号，也不依赖任何外部服务器；即使连接了多个团队，个人空间的项目与任务也绝不会上报到任何团队中心。
                   </p>
                 </div>
               </div>
-              <ul className="team-solo-list">
-                <li>
-                  <Icon name="checkCircle" size={15} className="ok" />
-                  <span><b>派活与改代码</b>：复用本机已登录的 codex，任务、Diff、分支记录全存本机 SQLite。</span>
-                </li>
-                <li>
-                  <Icon name="checkCircle" size={15} className="ok" />
-                  <span><b>本机协作胶囊</b>：哪怕不连团队，也能随时打包当前分支和改动现场，留给自己以后一键恢复。</span>
-                </li>
-                <li>
-                  <Icon name="checkCircle" size={15} className="ok" />
-                  <span><b>随时再连团队</b>：以后想拉同事一起用时，随时回来选「加入已有团队」或「自己部署中心」即可，本机数据不会丢。</span>
-                </li>
-              </ul>
               <div className="team-panel-acts">
-                <button className="btn primary" onClick={() => actions.go({ kind: "new" })}>
-                  <Icon name="compose" size={14} />去新建任务
-                </button>
-                <button className="btn" onClick={() => actions.go({ kind: "capsules" })}>
-                  <Icon name="relay" size={14} />打开协作胶囊
+                <button className="btn primary" onClick={onBack}>
+                  <Icon name="device" size={14} />回到工作台
                 </button>
               </div>
             </section>
@@ -323,7 +361,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                   <h3>加入已有团队</h3>
                   <p className="muted small">
                     {joinTab === "register"
-                      ? "第一次加入请先向管理员拿「团队中心地址」和「邀请码」，填完即自动注册并登录。"
+                      ? "第一次加入请先向管理员拿「团队中心地址」和「邀请码」，填完即自动注册并加入对应项目组。"
                       : "已经有这个团队中心的账号？直接输入地址、用户名和密码即可连接。"}
                   </p>
                 </div>
@@ -367,7 +405,6 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                       onChange={(e) => setF({ ...f, invite_code: e.target.value })}
                       placeholder="粘贴管理员发给你的邀请码，例如 A1B2C3D4E5"
                     />
-                    <small className="team-field-hint">管理员在「团队 → 邀请码」里生成，注意是否在有效期内。</small>
                   </label>
                 )}
 
@@ -433,34 +470,15 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                   <div className="team-step-t">
                     <h3>在服务器上启动团队中心</h3>
                     <p className="muted small">
-                      找一台同事都能访问的机器（公司内网电脑、NAS 或云服务器），运行下面命令。程序只有一个文件，数据自动存在指定目录的 SQLite 里，不用装 MySQL。
+                      单文件 Rust 二进制 + SQLite WAL，无需额外数据库中间件。
                     </p>
                   </div>
                   <div className="seg">
-                    <button
-                      type="button"
-                      className={cmdKind === "docker" ? "on" : ""}
-                      onClick={() => setCmdKind("docker")}
-                    >
-                      Docker（推荐）
-                    </button>
-                    <button
-                      type="button"
-                      className={cmdKind === "binary" ? "on" : ""}
-                      onClick={() => setCmdKind("binary")}
-                    >
-                      直接运行
-                    </button>
-                    <button
-                      type="button"
-                      className={cmdKind === "cargo" ? "on" : ""}
-                      onClick={() => setCmdKind("cargo")}
-                    >
-                      源码运行
-                    </button>
+                    <button type="button" className={cmdKind === "docker" ? "on" : ""} onClick={() => setCmdKind("docker")}>Docker（推荐）</button>
+                    <button type="button" className={cmdKind === "binary" ? "on" : ""} onClick={() => setCmdKind("binary")}>直接运行</button>
+                    <button type="button" className={cmdKind === "cargo" ? "on" : ""} onClick={() => setCmdKind("cargo")}>源码运行</button>
                   </div>
                 </div>
-
                 <div className="team-cmd">
                   <code>{cmdText}</code>
                   <button type="button" className="btn small" onClick={copyDeployCmd}>
@@ -468,72 +486,52 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                     {copiedCmd ? "已复制" : "复制命令"}
                   </button>
                 </div>
-
-                <ul className="team-tips">
-                  {cmdKind === "docker" ? (
-                    <>
-                      <li>在仓库根目录运行 <code>docker compose up -d --build</code>，会自动拉起 7878 端口并把 SQLite 数据持久化到 <code>/data</code> 卷，完整教程见 <code>docs/hub-deploy.md</code>。</li>
-                      <li>确保服务器防火墙放行 7878 端口（如改端口可在 <code>docker-compose.yml</code> 调整）。</li>
-                    </>
-                  ) : (
-                    <>
-                      <li><code>--listen 0.0.0.0:7878</code>：监听 7878 端口，记得在服务器防火墙放行该端口。</li>
-                      <li><code>--data ./hub-data</code>：数据保存目录，以后升级或重启保留这个目录就不会丢数据。</li>
-                    </>
-                  )}
-                  <li>启动后把 <code>0.0.0.0</code> 换成服务器的局域网 IP 或域名，就是团队中心地址（例如 <code>http://192.168.1.10:7878</code>）。</li>
-                </ul>
               </div>
 
               <div className="card team-step">
                 <div className="team-step-h">
                   <span className="team-step-no">2</span>
                   <div className="team-step-t">
-                    <h3>初始化首位管理员账号</h3>
-                    <p className="muted small">
-                      刚启动的中心里还没有任何账号。把第 1 步得到的地址填进来，建好第一个管理员账号后会自动连上。
-                    </p>
+                    <h3>初始化团队名称与首位管理员账号</h3>
+                    <p className="muted small">建好首个管理员账号后将自动创建默认项目并进入该团队空间。</p>
                   </div>
                 </div>
-
                 <div className="team-form">
-                  <label className="field">
-                    <span>团队中心地址</span>
-                    <input
-                      className="input"
-                      value={url}
-                      onChange={(e) => setUrl(e.target.value)}
-                      placeholder="例如 http://192.168.1.10:7878"
-                    />
-                  </label>
-
+                  <div className="team-form-grid">
+                    <label className="field">
+                      <span>团队中心地址</span>
+                      <input
+                        className="input"
+                        value={url}
+                        onChange={(e) => setUrl(e.target.value)}
+                        placeholder="例如 http://192.168.1.10:7878"
+                      />
+                    </label>
+                    <label className="field">
+                      <span>团队名称（选填）</span>
+                      <input
+                        className="input"
+                        value={f.team_name}
+                        onChange={(e) => setF({ ...f, team_name: e.target.value })}
+                        placeholder="例如 核心研发组"
+                      />
+                    </label>
+                  </div>
                   <HttpWarning url={url} />
                   <label className="field">
                     <span>初始化口令（服务器设置后必填）</span>
-                    <input className="input" type="password" value={f.setup_token}
-                      onChange={(e) => setF({ ...f, setup_token: e.target.value })} />
+                    <input className="input" type="password" value={f.setup_token} onChange={(e) => setF({ ...f, setup_token: e.target.value })} />
                   </label>
                   <div className="team-form-grid">
                     <label className="field">
                       <span>管理员用户名</span>
-                      <input
-                        className="input"
-                        value={f.username}
-                        onChange={(e) => setF({ ...f, username: e.target.value })}
-                        placeholder="2-32 位字母、数字或 . _ -"
-                      />
+                      <input className="input" value={f.username} onChange={(e) => setF({ ...f, username: e.target.value })} placeholder="2-32 位字母、数字或 . _ -" />
                     </label>
                     <label className="field">
                       <span>你的称呼（选填）</span>
-                      <input
-                        className="input"
-                        value={f.display_name}
-                        onChange={(e) => setF({ ...f, display_name: e.target.value })}
-                        placeholder="同事看到的名字，例如 李四"
-                      />
+                      <input className="input" value={f.display_name} onChange={(e) => setF({ ...f, display_name: e.target.value })} placeholder="同事看到的名字，例如 李四" />
                     </label>
                   </div>
-
                   <label className="field">
                     <span>管理员密码</span>
                     <input
@@ -545,40 +543,10 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                       placeholder="至少 6 位，请妥善记住"
                     />
                   </label>
-
                   <div className="team-panel-acts">
-                    <button
-                      type="button"
-                      className="btn primary"
-                      disabled={busy}
-                      onClick={() => validateAndSubmit("setup")}
-                    >
-                      {busy ? "正在初始化…" : "创建管理员并连接"}
+                    <button type="button" className="btn primary" disabled={busy} onClick={() => validateAndSubmit("setup")}>
+                      {busy ? "正在初始化…" : "创建团队并连接"}
                     </button>
-                    <div className="spacer" />
-                    <span className="muted small">已经初始化过了？</span>
-                    <button
-                      type="button"
-                      className="link small"
-                      onClick={() => {
-                        setJoinTab("login");
-                        setGuide("join");
-                      }}
-                    >
-                      去直接登录
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="card team-step team-step-last">
-                <div className="team-step-h">
-                  <span className="team-step-no">3</span>
-                  <div className="team-step-t">
-                    <h3>生成邀请码发给同事</h3>
-                    <p className="muted small">
-                      第 2 步连上以后，进入页面顶部的「邀请码」管理区，设置可用次数和有效期就能生成邀请码。点一下「复制邀请文案」发到工作群，同事在「加入已有团队」里粘贴就能注册上线。
-                    </p>
                   </div>
                 </div>
               </div>
@@ -590,19 +558,43 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
   );
 }
 
-function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boolean, completed?: string) => void }) {
-  const [shareTasks, setShareTasks] = useState(hub.share_tasks);
-  const isAdmin = hub.user?.role === "admin";
-  const [tab, setTab] = useState<"contacts" | "invites" | "feishu" | "tasks">("contacts");
+function TeamHome({
+  team,
+  onLogout,
+}: {
+  team: HubSpaceState;
+  onLogout: (expired?: boolean, completed?: string, removeSpace?: boolean) => void;
+}) {
+  const spaceId = team.space_id;
+  const hub: HubState = {
+    space_id: team.space_id,
+    team_id: team.team_id,
+    name: team.name,
+    url: team.url,
+    connected: team.connected,
+    share_tasks: team.share_tasks,
+    user: team.user,
+  };
+  const spaceProjects = useStore(scopedProjectsOf);
+  const [shareTasks, setShareTasks] = useState(team.share_tasks);
+  const isAdmin = team.user?.role === "admin";
+  const [tab, setTab] = useState<"projects" | "contacts" | "invites" | "feishu" | "tasks">("projects");
+  const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [contacts, setContacts] = useState<HubMember[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
+  const [taskProjectFilter, setTaskProjectFilter] = useState<string>("");
   const [invites, setInvites] = useState<HubInvite[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  // 邀请码生成表单状态
+  // 项目新建与成员弹窗
+  const [showNewProj, setShowNewProj] = useState(false);
+  const [membersModalProj, setMembersModalProj] = useState<HubProject | null>(null);
+
+  // 邀请码生成表单状态（含预授权项目）
   const [inviteRole, setInviteRole] = useState<"member" | "admin">("member");
+  const [inviteProjectIds, setInviteProjectIds] = useState<string[]>([]);
   const [maxUsesText, setMaxUsesText] = useState<string>("5");
   const [ttlHours, setTtlHours] = useState<number>(72);
   const [creatingInvite, setCreatingInvite] = useState(false);
@@ -612,19 +604,30 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
   const parsedMaxUses = Number.parseInt(maxUsesText.trim(), 10);
   const validMaxUses = Number.isFinite(parsedMaxUses) && parsedMaxUses >= 1 && parsedMaxUses <= 100;
 
-  const load = async (manual = false) => {
+  const load = async (manual = false, nextTaskProject = taskProjectFilter) => {
     if (manual) setRefreshing(true);
     try {
-      const [u, t] = await Promise.all([api.hub("GET", "/api/contacts"), api.hub("GET", "/api/tasks")]);
+      const taskUrl = nextTaskProject ? `/api/tasks?project_id=${encodeURIComponent(nextTaskProject)}` : "/api/tasks";
+      const projUrl = isAdmin ? "/api/projects?all=1" : "/api/projects";
+      const [p, u, t] = await Promise.all([
+        api.hub("GET", projUrl, undefined, spaceId).catch(() => ({ projects: [] })),
+        api.hub("GET", "/api/contacts", undefined, spaceId),
+        api.hub("GET", taskUrl, undefined, spaceId),
+      ]);
+      setHubProjects(p.projects ?? []);
       setContacts(u.users ?? []);
       setTasks(t.tasks ?? []);
       if (isAdmin) {
-        const inv = await api.hub("GET", "/api/invites");
+        const inv = await api.hub("GET", "/api/invites", undefined, spaceId);
         setInvites(inv.invites ?? []);
+      }
+      if (manual) {
+        await api.hubSyncProjects(spaceId).catch(() => {});
+        await actions.refreshProjects().catch(() => {});
       }
       setError(null);
     } catch (e) {
-      if (!(await api.hubState()).connected) return onLogout(true);
+      if (!(await api.hubState(spaceId)).connected) return onLogout(true);
       setError(errText(e));
     } finally {
       if (manual) setRefreshing(false);
@@ -632,10 +635,10 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
   };
 
   useEffect(() => {
-    load();
-    const timer = setInterval(() => load(), 5000);
+    load(false, taskProjectFilter);
+    const timer = setInterval(() => load(false, taskProjectFilter), 5000);
     return () => clearInterval(timer);
-  }, []);
+  }, [spaceId, taskProjectFilter]);
 
   const now = Date.now();
   const memberStats = useMemo(() => {
@@ -647,6 +650,12 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
     }
     return { total: contacts.length, online, disabled };
   }, [contacts]);
+
+  const projectNameMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const p of hubProjects) m.set(p.id, p.name);
+    return m;
+  }, [hubProjects]);
 
   const inviteView = useMemo(() => {
     const items = invites.map((inv) => ({ inv, status: resolveInviteStatus(inv, now) }));
@@ -661,6 +670,43 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
     return { items, visible, active, inactive };
   }, [invites, inviteFilter, now]);
 
+  const toggleInviteProject = (pid: string) => {
+    setInviteProjectIds((cur) => (cur.includes(pid) ? cur.filter((x) => x !== pid) : [...cur, pid]));
+  };
+
+  const bindLocalFolder = async (hp: HubProject) => {
+    const dir = await open({ directory: true, multiple: false, title: `为项目「${hp.name}」绑定本机目录` });
+    if (!dir || Array.isArray(dir)) return;
+    try {
+      let local = spaceProjects.find((p) => p.hub_project_id === hp.id);
+      if (!local) {
+        const synced = await api.hubSyncProjects(spaceId);
+        local = synced.find((p) => p.hub_project_id === hp.id);
+      }
+      if (!local) {
+        toast("你不在该项目成员列表中", "加入项目后再绑定本机目录", "warn");
+        return;
+      }
+      await api.bindProjectPath(local.id, dir);
+      await actions.refreshProjects();
+      toast("已绑定本机仓库目录", `${hp.name} → ${dir}`, "success");
+    } catch (e) {
+      toastError(e, "绑定目录失败");
+    }
+  };
+
+  const renameTeam = async () => {
+    const next = await promptDialog("重命名团队", team.name);
+    if (!next || next.trim() === team.name) return;
+    try {
+      await api.hub("PUT", "/api/team", { name: next.trim() }, spaceId);
+      await actions.refreshSpaces();
+      toast("已更新团队名称", next.trim(), "success");
+    } catch (e) {
+      toastError(e, "更新团队名称失败");
+    }
+  };
+
   const manage = async (
     u: HubMember,
     label: string,
@@ -668,15 +714,11 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
     change: { role?: string; disabled?: boolean; revoke?: boolean },
     danger = false,
   ) => {
-    const ok = await confirmDialog(
-      `${label}（${u.display_name}）`,
-      <p>{desc}</p>,
-      { okText: label, danger },
-    );
+    const ok = await confirmDialog(`${label}（${u.display_name}）`, <p>{desc}</p>, { okText: label, danger });
     if (!ok) return;
     setBusyId(u.id);
     try {
-      await api.hub("POST", `/api/members/${u.id}`, change);
+      await api.hub("POST", `/api/members/${u.id}`, change, spaceId);
       toast(`已${label}`, `${u.display_name}（@${u.username}）`, "success");
       await load();
     } catch (e) {
@@ -691,16 +733,14 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
       `注销账号（${u.display_name}）`,
       <>
         <p>确认永久注销 <b>{u.display_name}</b>（@{u.username}）？</p>
-        <p className="muted small">
-          注销后会删除该账号、立刻让所有设备掉线、清空其同步的团队任务与飞书绑定，并作废对方发出的有效邀请码。此操作不可恢复；历史协作胶囊仍会保留并显示为「已注销成员」。
-        </p>
+        <p className="muted small">注销后会删除该账号、立刻让所有设备掉线、清空其项目成员关系与任务同步记录。</p>
       </>,
       { okText: "确认注销", danger: true },
     );
     if (!ok) return;
     setBusyId(u.id);
     try {
-      await api.hub("DELETE", `/api/members/${u.id}`);
+      await api.hub("DELETE", `/api/members/${u.id}`, undefined, spaceId);
       toast("已注销账号", `${u.display_name}（@${u.username}）`, "success");
       await load();
     } catch (e) {
@@ -717,11 +757,17 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
     }
     setCreatingInvite(true);
     try {
-      const r = await api.hub("POST", "/api/invites", {
-        role: inviteRole,
-        max_uses: parsedMaxUses,
-        ttl_hours: ttlHours,
-      });
+      const r = await api.hub(
+        "POST",
+        "/api/invites",
+        {
+          role: inviteRole,
+          max_uses: parsedMaxUses,
+          ttl_hours: ttlHours,
+          project_ids: inviteProjectIds,
+        },
+        spaceId,
+      );
       const created: HubInvite = r.invite;
       setFreshInvite(created);
       await navigator.clipboard.writeText(created.code).catch(() => {});
@@ -737,25 +783,18 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
   const revokeInvite = async (inv: HubInvite) => {
     const ok = await confirmDialog(
       `作废邀请码 ${inv.code}`,
-      <p>
-        作废后这个邀请码立刻失效，还没用它注册的同事将无法使用；已经加入团队的同事不受影响。
-      </p>,
+      <p>作废后这个邀请码立刻失效，还没用它注册的同事将无法使用；已经加入团队的同事不受影响。</p>,
       { okText: "确认作废", danger: true },
     );
     if (!ok) return;
     setRevokingCode(inv.code);
     try {
-      await api.hub("DELETE", `/api/invites/${encodeURIComponent(inv.code)}`);
+      await api.hub("DELETE", `/api/invites/${encodeURIComponent(inv.code)}`, undefined, spaceId);
       if (freshInvite?.code === inv.code) setFreshInvite(null);
       toast("邀请码已作废", inv.code, "success");
       await load();
     } catch (e) {
-      const msg = errText(e);
-      if (msg.includes("404")) {
-        toast("团队中心版本较旧", "请重启升级团队中心（devpulse-hub）以支持作废邀请码", "warn");
-      } else {
-        toastError(e, "作废失败");
-      }
+      toastError(e, "作废失败");
     } finally {
       setRevokingCode(null);
     }
@@ -765,8 +804,11 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
 
   return (
     <div className="page">
-      <Toolbar title="团队">
+      <Toolbar title={team.name}>
         <div className="seg">
+          <button className={tab === "projects" ? "on" : ""} onClick={() => setTab("projects")}>
+            项目{hubProjects.length > 0 ? ` (${hubProjects.length})` : ""}
+          </button>
           <button className={tab === "contacts" ? "on" : ""} onClick={() => setTab("contacts")}>
             通讯录
           </button>
@@ -788,20 +830,28 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
           <Icon name="relay" size={14} />协作胶囊
         </button>
         <div className="spacer" data-tauri-drag-region />
-        <span className="crumb" title={hub.url ?? ""}>
-          {hub.user?.display_name}{isAdmin ? "（管理员）" : ""}
+        <span className="crumb" title={team.url}>
+          {team.user?.display_name}{isAdmin ? "（管理员）" : ""}
           <i />
-          {hub.url?.replace(/^https?:\/\//, "")}
+          {team.url.replace(/^https?:\/\//, "")}
         </span>
+        {isAdmin && (
+          <button className="btn icon mini ghost" title="重命名团队" onClick={renameTeam}>
+            <Icon name="pencil" size={13} />
+          </button>
+        )}
+        <button className="btn small" title="再连接一个团队中心" onClick={() => actions.enterNewTeamConnect()}>
+          <Icon name="plus" size={13} />连接其他团队
+        </button>
         <button
           className="btn small"
           onClick={async () => {
             const ok = await confirmDialog(
-              "断开团队中心",
-              <p>断开后只退出团队中心登录，你电脑上的项目、任务和对话记录都不会受影响。</p>,
+              `断开「${team.name}」`,
+              <p>断开后仅退出当前团队登录，不影响其他已连接团队，也不影响本机项目与对话记录。</p>,
               { okText: "断开" },
             );
-            if (ok) onLogout();
+            if (ok) onLogout(false, undefined, false);
           }}
         >
           断开
@@ -810,24 +860,55 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
           const close = action === "close";
           if (close && !isAdmin) return null;
           const title = close ? "关闭团队" : "退出团队";
-          return <button key={action} className="btn small danger" onClick={async () => {
-            if (!await confirmDialog(title, <p>{close
-              ? "所有成员将无法再登录此中心，邀请码全部失效。历史数据保留，无法通过客户端恢复。"
-              : "将注销你的团队账号并清除共享任务、飞书绑定和你发出的有效邀请。历史胶囊保留，重新加入需要邀请码。"}本机项目和对话不受影响。</p>, { danger: true, okText: title })) return;
-            try {
-              await api.hub("POST", "/api/team/" + action);
-              onLogout(true, close ? "团队已关闭" : "已退出团队");
-            } catch (e) { toastError(e); }
-          }}>{title}</button>;
+          return (
+            <button
+              key={action}
+              className="btn small danger"
+              onClick={async () => {
+                if (
+                  !(await confirmDialog(
+                    `${title}（${team.name}）`,
+                    <p>
+                      {close
+                        ? "所有成员将无法再登录此中心，邀请码全部失效。历史数据保留，无法通过客户端恢复。"
+                        : "将注销你在此团队的账号并清除共享任务、飞书绑定和你发出的有效邀请。"}
+                      本机项目、对话和其他团队不受影响。
+                    </p>,
+                    { danger: true, okText: title },
+                  ))
+                )
+                  return;
+                try {
+                  await api.hub("POST", "/api/team/" + action, undefined, spaceId);
+                  onLogout(true, close ? "团队已关闭" : "已退出团队", true);
+                } catch (e) {
+                  toastError(e);
+                }
+              }}
+            >
+              {title}
+            </button>
+          );
         })}
       </Toolbar>
 
-      <HttpWarning url={hub.url ?? ""} />
-      <label className="small">
-        <input type="checkbox" checked={shareTasks} onChange={async (event) => {
-          const enabled = event.target.checked;
-          try { await api.hubShareTasks(enabled); setShareTasks(enabled); } catch (e) { toastError(e); }
-        }} /> 向团队动态同步本机任务标题和状态（关闭后保留已同步记录）
+      <HttpWarning url={team.url} />
+      <label className="small team-share-bar">
+        <input
+          type="checkbox"
+          checked={shareTasks}
+          onChange={async (event) => {
+            const enabled = event.target.checked;
+            try {
+              await api.hubShareTasks(enabled, spaceId);
+              setShareTasks(enabled);
+              await actions.refreshSpaces();
+            } catch (e) {
+              toastError(e);
+            }
+          }}
+        />{" "}
+        仅向当前团队同步已关联授权项目的任务标题和状态（个人空间私仓与其他团队任务绝不上报）
       </label>
       {error && (
         <div className="banner warn">
@@ -839,6 +920,110 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
 
       <div className="page-body team-body">
         <div className="team-wrap">
+          {tab === "projects" && (
+            <>
+              <div className="team-bar">
+                <span className="muted small">
+                  共 {hubProjects.length} 个团队项目 · 资产按项目硬隔离，非项目成员无法读写私有项目胶囊与任务
+                </span>
+                <div className="spacer" />
+                {isAdmin && (
+                  <button className="btn small primary" onClick={() => setShowNewProj(true)}>
+                    <Icon name="plus" size={14} />新建项目
+                  </button>
+                )}
+                <button className="btn icon mini ghost" title="同步团队项目" disabled={refreshing} onClick={() => load(true)}>
+                  <Icon name="refresh" size={14} />
+                </button>
+              </div>
+
+              {hubProjects.length === 0 ? (
+                <div className="empty">
+                  <Icon name="folder" size={26} className="empty-i" />
+                  <span>暂无有权限的团队项目</span>
+                  <span className="muted small">
+                    {isAdmin ? "点击右上角「新建项目」创建团队项目并分配成员。" : "请联系团队管理员将你加入对应项目组。"}
+                  </span>
+                </div>
+              ) : (
+                <div className="list team-proj-list">
+                  {hubProjects.map((hp) => {
+                    const local = spaceProjects.find((p) => p.hub_project_id === hp.id);
+                    const canManage = isAdmin || hp.my_role === "maintainer";
+                    const canUse = hp.is_member || hp.visibility === "team";
+                    return (
+                      <div key={hp.id} className="team-proj-item">
+                        <div className="team-proj-main">
+                          <div className="team-proj-head">
+                            <Icon name="folder" size={15} />
+                            <b>{hp.name}</b>
+                            <code className="team-proj-slug">#{hp.slug}</code>
+                            <span className={"pill " + (hp.visibility === "team" ? "team-st-ok" : "")}>
+                              {hp.visibility === "team" ? "全团队可见" : "私有隔离"}
+                            </span>
+                            {hp.my_role === "maintainer" && <span className="pill team-pill-admin">维护者</span>}
+                            {!canUse && <span className="pill team-st-muted">未加入</span>}
+                          </div>
+                          <div className="team-proj-meta muted small">
+                            <span>{hp.member_count} 位成员</span>
+                            {hp.sanitized_remote && <span title={hp.sanitized_remote}>{hp.sanitized_remote}</span>}
+                            {local?.local_path ? (
+                              <span className="ok" title={local.local_path}>本机已绑定：{local.local_path}</span>
+                            ) : canUse ? (
+                              <span>本机未绑定目录（仍可浏览胶囊与动态）</span>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="team-proj-acts">
+                          {canUse && local?.local_path && (
+                            <button
+                              className="btn small"
+                              onClick={() => actions.go({ kind: "new", projectId: local.id })}
+                            >
+                              <Icon name="plus" size={13} />派活
+                            </button>
+                          )}
+                          {canUse && (
+                            <button className="btn small" onClick={() => bindLocalFolder(hp)}>
+                              <Icon name="folder" size={13} />{local?.local_path ? "改绑目录" : "绑定本机目录"}
+                            </button>
+                          )}
+                          {(canUse || isAdmin) && (
+                            <button className="btn small" onClick={() => setMembersModalProj(hp)}>
+                              <Icon name="team" size={13} />{canManage ? "成员权限" : "查看成员"}
+                            </button>
+                          )}
+                          {isAdmin && (
+                            <button
+                              className="link small danger"
+                              onClick={async () => {
+                                const ok = await confirmDialog(
+                                  `归档项目「${hp.name}」`,
+                                  <p>归档后该项目将从活跃项目列表隐藏，成员无法再向其同步任务或发起新胶囊。</p>,
+                                  { okText: "归档", danger: true },
+                                );
+                                if (!ok) return;
+                                try {
+                                  await api.hub("DELETE", `/api/projects/${hp.id}`, undefined, spaceId);
+                                  toast("已归档项目", hp.name, "info");
+                                  await load(true);
+                                } catch (e) {
+                                  toastError(e, "归档失败");
+                                }
+                              }}
+                            >
+                              归档
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+
           {tab === "contacts" && (
             <>
               <div className="team-bar">
@@ -852,19 +1037,14 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                     <Icon name="plus" size={14} />邀请新同事
                   </button>
                 )}
-                <button
-                  className="btn icon mini ghost"
-                  title="刷新通讯录"
-                  disabled={refreshing}
-                  onClick={() => load(true)}
-                >
+                <button className="btn icon mini ghost" title="刷新通讯录" disabled={refreshing} onClick={() => load(true)}>
                   <Icon name="refresh" size={14} />
                 </button>
               </div>
 
               <div className="list">
                 {contacts.map((u) => {
-                  const isSelf = u.id === hub.user?.id;
+                  const isSelf = u.id === team.user?.id;
                   const rowBusy = busyId === u.id;
                   return (
                     <div key={u.id} className={"contact" + (u.disabled ? " is-disabled" : "")}>
@@ -875,9 +1055,7 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                           {isSelf && <span className="pill">我</span>}
                           {u.role === "admin" && <span className="pill team-pill-admin">管理员</span>}
                           {u.disabled && <span className="pill team-pill-danger">已停用</span>}
-                          {u.feishu_bound && (
-                            <span className="pill" title={u.feishu_name ?? "已绑定飞书"}>飞书</span>
-                          )}
+                          {u.feishu_bound && <span className="pill" title={u.feishu_name ?? "已绑定飞书"}>飞书</span>}
                         </div>
                         <span className="muted small">
                           @{u.username} ·{" "}
@@ -904,8 +1082,8 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                                       u,
                                       u.role === "admin" ? "改为普通成员" : "设为管理员",
                                       u.role === "admin"
-                                        ? "降级为普通成员后，对方将不能再管理成员和邀请码，其此前发出的未用邀请码也会失效，并需要重新登录。"
-                                        : "设为管理员后，对方可以管理成员和邀请码；角色变更后需要重新登录生效。",
+                                        ? "降级为普通成员后，对方将不能再管理成员和邀请码，并需要重新登录。"
+                                        : "设为管理员后，对方可以管理项目、成员和邀请码；角色变更后需要重新登录生效。",
                                       { role: u.role === "admin" ? "member" : "admin" },
                                     )
                                   }
@@ -916,12 +1094,7 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                                   className="link small"
                                   disabled={rowBusy}
                                   onClick={() =>
-                                    manage(
-                                      u,
-                                      "强制下线",
-                                      "会清除该成员所有设备上的登录状态，对方需要重新输入密码登录。",
-                                      { revoke: true },
-                                    )
+                                    manage(u, "强制下线", "清除该成员所有设备登录状态，需重新登录。", { revoke: true })
                                   }
                                 >
                                   强制下线
@@ -935,9 +1108,7 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                                 manage(
                                   u,
                                   u.disabled ? "启用账号" : "停用账号",
-                                  u.disabled
-                                    ? "重新启用后，该成员可以再次登录团队中心。"
-                                    : "停用后该成员会立刻掉线且无法再登录，对方曾发出的有效邀请码也会一并失效。",
+                                  u.disabled ? "重新启用后，该成员可以再次登录团队中心。" : "停用后该成员会立刻掉线且无法再登录。",
                                   { disabled: !u.disabled },
                                   !u.disabled,
                                 )
@@ -945,21 +1116,13 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                             >
                               {u.disabled ? "启用" : "停用"}
                             </button>
-                            <button
-                              className="link small danger"
-                              disabled={rowBusy}
-                              onClick={() => deleteMember(u)}
-                            >
+                            <button className="link small danger" disabled={rowBusy} onClick={() => deleteMember(u)}>
                               注销
                             </button>
                           </>
                         )}
                         {!u.disabled && !isSelf && (
-                          <button
-                            className="btn small"
-                            disabled={rowBusy}
-                            onClick={() => startCapsuleToUser(u.id)}
-                          >
+                          <button className="btn small" disabled={rowBusy} onClick={() => startCapsuleToUser(u.id)}>
                             <Icon name="relay" size={13} />发胶囊
                           </button>
                         )}
@@ -967,19 +1130,6 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                     </div>
                   );
                 })}
-              </div>
-
-              <div className="team-foot-note muted small">
-                {isAdmin ? (
-                  <>
-                    有新同事要加入？去「邀请码」生成后，把中心地址（<code>{hub.url}</code>）和邀请码一起发给对方即可。
-                    <button className="link small" onClick={() => setTab("invites")}>去管理邀请码</button>
-                  </>
-                ) : (
-                  <>
-                    新同事想加入团队？请向管理员索取中心地址（<code>{hub.url}</code>）和邀请码。
-                  </>
-                )}
               </div>
             </>
           )}
@@ -990,9 +1140,7 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                 <div className="team-panel-h">
                   <div>
                     <h3>生成新邀请码</h3>
-                    <p className="muted small">
-                      把中心地址和邀请码发给同事，对方在「团队 → 加入已有团队」填进去就能注册。
-                    </p>
+                    <p className="muted small">支持预授权指定项目组：同事用该邀请码注册后自动获得勾选项目的访问权限。</p>
                   </div>
                 </div>
 
@@ -1001,38 +1149,41 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                     <span className="team-inv-lbl">加入角色</span>
                     <div className="team-inv-ctrl">
                       <div className="seg">
-                        <button
-                          type="button"
-                          className={inviteRole === "member" ? "on" : ""}
-                          onClick={() => setInviteRole("member")}
-                        >
-                          普通成员
-                        </button>
-                        <button
-                          type="button"
-                          className={inviteRole === "admin" ? "on" : ""}
-                          onClick={() => setInviteRole("admin")}
-                        >
-                          管理员
-                        </button>
+                        <button type="button" className={inviteRole === "member" ? "on" : ""} onClick={() => setInviteRole("member")}>普通成员</button>
+                        <button type="button" className={inviteRole === "admin" ? "on" : ""} onClick={() => setInviteRole("admin")}>管理员</button>
                       </div>
-                      <span className="muted small">
-                        {inviteRole === "admin" ? "可管理成员与邀请码，请按需授予" : "可看通讯录、收发协作胶囊、同步任务进度"}
-                      </span>
                     </div>
                   </div>
+
+                  {hubProjects.length > 0 && (
+                    <div className="team-inv-row">
+                      <span className="team-inv-lbl">预授权项目</span>
+                      <div className="team-inv-ctrl">
+                        <div className="team-chips">
+                          {hubProjects.map((p) => {
+                            const on = inviteProjectIds.includes(p.id);
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                className={"team-chip" + (on ? " on" : "")}
+                                onClick={() => toggleInviteProject(p.id)}
+                              >
+                                {on ? "✓ " : ""}{p.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="team-inv-row">
                     <span className="team-inv-lbl">最多可用次数</span>
                     <div className="team-inv-ctrl">
                       <div className="team-chips">
                         {MAX_USES_PRESETS.map((n) => (
-                          <button
-                            key={n}
-                            type="button"
-                            className={"team-chip" + (parsedMaxUses === n ? " on" : "")}
-                            onClick={() => setMaxUsesText(String(n))}
-                          >
+                          <button key={n} type="button" className={"team-chip" + (parsedMaxUses === n ? " on" : "")} onClick={() => setMaxUsesText(String(n))}>
                             {n === 1 ? "1 次（单人）" : `${n} 次`}
                           </button>
                         ))}
@@ -1061,12 +1212,7 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                     <div className="team-inv-ctrl">
                       <div className="team-chips">
                         {TTL_PRESETS.map((p) => (
-                          <button
-                            key={p.hours}
-                            type="button"
-                            className={"team-chip" + (ttlHours === p.hours ? " on" : "")}
-                            onClick={() => setTtlHours(p.hours)}
-                          >
+                          <button key={p.hours} type="button" className={"team-chip" + (ttlHours === p.hours ? " on" : "")} onClick={() => setTtlHours(p.hours)}>
                             {p.label}
                           </button>
                         ))}
@@ -1077,15 +1223,10 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
 
                 <div className="team-inv-foot">
                   <span className="muted small">
-                    将生成「{inviteRole === "admin" ? "管理员" : "普通成员"}」邀请码，最多可用 <b>{validMaxUses ? parsedMaxUses : "—"}</b> 人次，<b>{ttlLabel}</b>内有效。
+                    将生成「{inviteRole === "admin" ? "管理员" : "普通成员"}」邀请码，预授权 <b>{inviteProjectIds.length}</b> 个项目，最多 <b>{validMaxUses ? parsedMaxUses : "—"}</b> 人次，<b>{ttlLabel}</b>内有效。
                   </span>
                   <div className="spacer" />
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={creatingInvite}
-                    onClick={createInvite}
-                  >
+                  <button type="button" className="btn primary" disabled={creatingInvite} onClick={createInvite}>
                     <Icon name="plus" size={14} />
                     {creatingInvite ? "生成中…" : "生成邀请码"}
                   </button>
@@ -1098,82 +1239,45 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                       <b>邀请码已生成并自动复制</b>
                       <code className="team-fresh-code">{freshInvite.code}</code>
                       <div className="spacer" />
-                      <button
-                        type="button"
-                        className="btn small"
-                        onClick={() => copyText(freshInvite.code, "已复制邀请码", freshInvite.code)}
-                      >
+                      <button type="button" className="btn small" onClick={() => copyText(freshInvite.code, "已复制邀请码", freshInvite.code)}>
                         <Icon name="copy" size={13} />复制邀请码
                       </button>
                       <button
                         type="button"
                         className="btn small primary"
-                        onClick={() =>
-                          copyText(
-                            buildInviteShareText(hub.url, freshInvite),
-                            "已复制给同事的邀请文案",
-                            "包含中心地址、邀请码和加入步骤，可直接发群里",
-                          )
-                        }
+                        onClick={() => copyText(buildInviteShareText(team.url, freshInvite), "已复制给同事的邀请文案", "包含中心地址、邀请码和加入步骤")}
                       >
                         <Icon name="relay" size={13} />复制给同事的邀请文案
                       </button>
-                      <button
-                        type="button"
-                        className="btn icon mini ghost"
-                        title="收起"
-                        onClick={() => setFreshInvite(null)}
-                      >
+                      <button type="button" className="btn icon mini ghost" title="收起" onClick={() => setFreshInvite(null)}>
                         <Icon name="x" size={13} />
                       </button>
                     </div>
-                    <p className="muted small">
-                      把中心地址 <code>{hub.url}</code> 和邀请码发给同事即可，点「复制给同事的邀请文案」会一次性打包好说明。
-                    </p>
                   </div>
                 )}
               </section>
 
               <div className="team-bar">
                 <div className="team-chips">
-                  <button
-                    type="button"
-                    className={"team-chip" + (inviteFilter === "all" ? " on" : "")}
-                    onClick={() => setInviteFilter("all")}
-                  >
+                  <button type="button" className={"team-chip" + (inviteFilter === "all" ? " on" : "")} onClick={() => setInviteFilter("all")}>
                     全部 <em>{inviteView.items.length}</em>
                   </button>
-                  <button
-                    type="button"
-                    className={"team-chip" + (inviteFilter === "active" ? " on" : "")}
-                    onClick={() => setInviteFilter("active")}
-                  >
+                  <button type="button" className={"team-chip" + (inviteFilter === "active" ? " on" : "")} onClick={() => setInviteFilter("active")}>
                     有效中 <em>{inviteView.active}</em>
                   </button>
-                  <button
-                    type="button"
-                    className={"team-chip" + (inviteFilter === "inactive" ? " on" : "")}
-                    onClick={() => setInviteFilter("inactive")}
-                  >
+                  <button type="button" className={"team-chip" + (inviteFilter === "inactive" ? " on" : "")} onClick={() => setInviteFilter("inactive")}>
                     已失效 <em>{inviteView.inactive}</em>
                   </button>
                 </div>
                 <div className="spacer" />
-                <button
-                  className="btn icon mini ghost"
-                  title="刷新邀请码列表"
-                  disabled={refreshing}
-                  onClick={() => load(true)}
-                >
+                <button className="btn icon mini ghost" title="刷新邀请码列表" disabled={refreshing} onClick={() => load(true)}>
                   <Icon name="refresh" size={14} />
                 </button>
               </div>
 
               {inviteView.visible.length === 0 ? (
                 <div className="card team-empty-card muted small">
-                  {inviteView.items.length === 0
-                    ? "还没有生成过邀请码。点上面的「生成邀请码」，就能邀请同事加入团队。"
-                    : "当前筛选下没有邀请码。"}
+                  {inviteView.items.length === 0 ? "还没有生成过邀请码。" : "当前筛选下没有邀请码。"}
                 </div>
               ) : (
                 <div className="list team-inv-list">
@@ -1181,13 +1285,7 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                     const active = status === "active";
                     const remaining = Math.max(0, inv.max_uses - inv.used);
                     const statusClass =
-                      status === "active"
-                        ? "team-st-ok"
-                        : status === "revoked"
-                          ? "team-st-danger"
-                          : status === "expired"
-                            ? "team-st-warn"
-                            : "team-st-muted";
+                      status === "active" ? "team-st-ok" : status === "revoked" ? "team-st-danger" : status === "expired" ? "team-st-warn" : "team-st-muted";
                     return (
                       <div key={inv.code} className={"team-inv-item" + (active ? "" : " is-inactive")}>
                         <div className="team-inv-main">
@@ -1197,48 +1295,33 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                             <span className={"pill" + (inv.role === "admin" ? " team-pill-admin" : "")}>
                               {inv.role === "admin" ? "管理员" : "普通成员"}
                             </span>
+                            {(inv.project_ids ?? []).map((pid) => (
+                              <span key={pid} className="pill">{projectNameMap.get(pid) ?? pid.slice(0, 8)}</span>
+                            ))}
                           </div>
                           <div className="team-inv-meta muted small">
-                            <span>
-                              已用 {inv.used}/{inv.max_uses} 次{active ? `（还剩 ${remaining} 次）` : ""}
-                            </span>
+                            <span>已用 {inv.used}/{inv.max_uses} 次{active ? `（还剩 ${remaining} 次）` : ""}</span>
                             <span>
                               {status === "active"
                                 ? `${formatRemaining(inv.expires_at, now)} · ${formatDateTime(inv.expires_at)} 过期`
                                 : status === "revoked"
-                                  ? inv.revoked_at
-                                    ? `已于 ${formatDateTime(inv.revoked_at)} 作废`
-                                    : "已手动作废"
+                                  ? inv.revoked_at ? `已于 ${formatDateTime(inv.revoked_at)} 作废` : "已手动作废"
                                   : status === "expired"
                                     ? `已于 ${formatDateTime(inv.expires_at)} 过期`
-                                    : `名额已用完（原有效至 ${formatDateTime(inv.expires_at)}）`}
+                                    : `名额已用完`}
                             </span>
-                            {inv.created_by_name && <span>创建人：{inv.created_by_name}</span>}
                           </div>
                         </div>
-
                         <div className="team-inv-acts">
                           {active ? (
                             <>
+                              <button type="button" className="link small" onClick={() => copyText(inv.code, "已复制邀请码", inv.code)}>复制码</button>
                               <button
                                 type="button"
                                 className="link small"
-                                onClick={() => copyText(inv.code, "已复制邀请码", inv.code)}
+                                onClick={() => copyText(buildInviteShareText(team.url, inv), "已复制给同事的邀请文案")}
                               >
-                                复制码
-                              </button>
-                              <button
-                                type="button"
-                                className="link small"
-                                onClick={() =>
-                                  copyText(
-                                    buildInviteShareText(hub.url, inv),
-                                    "已复制给同事的邀请文案",
-                                    "包含中心地址、邀请码和加入方法",
-                                  )
-                                }
-                              >
-                                复制邀请文案
+                                复制文案
                               </button>
                               <button
                                 type="button"
@@ -1263,23 +1346,36 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
 
           {tab === "feishu" && isAdmin && (
             <div className="team-feishu-wrap">
-              <TeamFeishuSection hub={hub} onAuthExpired={() => onLogout(true)} />
+              <TeamFeishuSection hub={hub} spaceId={spaceId} onAuthExpired={() => onLogout(true)} />
             </div>
           )}
 
           {tab === "tasks" && (
             <>
               <div className="team-bar">
-                <span className="muted small">
-                  共 {tasks.length} 条团队任务 · 成员连上中心后每 20 秒同步一次（只同步标题和状态，不含代码和对话）
-                </span>
+                <div className="team-chips">
+                  <button
+                    type="button"
+                    className={"team-chip" + (taskProjectFilter === "" ? " on" : "")}
+                    onClick={() => setTaskProjectFilter("")}
+                  >
+                    全部授权项目
+                  </button>
+                  {hubProjects
+                    .filter((p) => p.is_member || p.visibility === "team")
+                    .map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={"team-chip" + (taskProjectFilter === p.id ? " on" : "")}
+                        onClick={() => setTaskProjectFilter(p.id)}
+                      >
+                        {p.name}
+                      </button>
+                    ))}
+                </div>
                 <div className="spacer" />
-                <button
-                  className="btn icon mini ghost"
-                  title="刷新团队任务"
-                  disabled={refreshing}
-                  onClick={() => load(true)}
-                >
+                <button className="btn icon mini ghost" title="刷新团队任务" disabled={refreshing} onClick={() => load(true)}>
                   <Icon name="refresh" size={14} />
                 </button>
               </div>
@@ -1287,8 +1383,8 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
               {tasks.length === 0 ? (
                 <div className="empty">
                   <Icon name="team" size={26} className="empty-i" />
-                  <span>团队成员还没有同步任务</span>
-                  <span className="muted small">成员连上团队中心后，非临时任务的标题与进度会自动出现在这里。</span>
+                  <span>当前项目范围下暂无同步中的团队任务</span>
+                  <span className="muted small">成员仅同步其有权限的团队项目任务（私仓与其他团队任务绝不上报）。</span>
                 </div>
               ) : (
                 <div className="list">
@@ -1301,6 +1397,261 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
           )}
         </div>
       </div>
+
+      {showNewProj && (
+        <NewProjectDialog
+          spaceId={spaceId}
+          onClose={() => setShowNewProj(false)}
+          onCreated={async () => {
+            setShowNewProj(false);
+            await load(true);
+          }}
+        />
+      )}
+
+      {membersModalProj && (
+        <ProjectMembersDialog
+          spaceId={spaceId}
+          project={membersModalProj}
+          contacts={contacts.filter((c) => !c.disabled)}
+          canManage={isAdmin || membersModalProj.my_role === "maintainer"}
+          onClose={() => {
+            setMembersModalProj(null);
+            load(true);
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function NewProjectDialog({
+  spaceId,
+  onClose,
+  onCreated,
+}: {
+  spaceId: string;
+  onClose: () => void;
+  onCreated: () => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [slug, setSlug] = useState("");
+  const [remoteUrl, setRemoteUrl] = useState("");
+  const [visibility, setVisibility] = useState<"private" | "team">("private");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    try {
+      await api.hub(
+        "POST",
+        "/api/projects",
+        {
+          name: name.trim(),
+          slug: slug.trim() || null,
+          remote_url: remoteUrl.trim() || null,
+          visibility,
+        },
+        spaceId,
+      );
+      toast("项目已创建", name.trim(), "success");
+      await onCreated();
+    } catch (e) {
+      toastError(e, "创建项目失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      title="新建团队项目"
+      onClose={onClose}
+      actions={
+        <>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn primary" disabled={!name.trim() || busy} onClick={submit}>
+            {busy ? "创建中…" : "创建项目"}
+          </button>
+        </>
+      }
+    >
+      <label className="field">
+        项目名称
+        <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 核心订单服务" />
+      </label>
+      <label className="field">
+        项目标识 slug（选填，用于飞书 #项目名 路由）
+        <input className="input" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="留空自动生成，如 order-service" />
+      </label>
+      <label className="field">
+        Git 远端地址（选填，用于成员桌面端自动匹配本机仓库）
+        <input className="input" value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} placeholder="https://git.company.com/org/repo.git" />
+      </label>
+      <div className="field">
+        可见性与资产隔离
+        <div className="seg">
+          <button type="button" className={visibility === "private" ? "on" : ""} onClick={() => setVisibility("private")}>
+            私有隔离（仅授权成员）
+          </button>
+          <button type="button" className={visibility === "team" ? "on" : ""} onClick={() => setVisibility("team")}>
+            全团队可见
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+function ProjectMembersDialog({
+  spaceId,
+  project,
+  contacts,
+  canManage,
+  onClose,
+}: {
+  spaceId: string;
+  project: HubProject;
+  contacts: HubMember[];
+  canManage: boolean;
+  onClose: () => void;
+}) {
+  const [members, setMembers] = useState<HubProjectMember[]>([]);
+  const [addUserId, setAddUserId] = useState("");
+  const [addRole, setAddRole] = useState<"developer" | "maintainer">("developer");
+  const [busy, setBusy] = useState(false);
+
+  const loadMembers = async () => {
+    try {
+      const r = await api.hub("GET", `/api/projects/${project.id}/members`, undefined, spaceId);
+      setMembers(r.members ?? []);
+    } catch (e) {
+      toastError(e, "读取项目成员失败");
+    }
+  };
+
+  useEffect(() => {
+    loadMembers();
+  }, [project.id]);
+
+  const candidates = useMemo(
+    () => contacts.filter((c) => !members.some((m) => m.user_id === c.id)),
+    [contacts, members],
+  );
+
+  useEffect(() => {
+    if (candidates.length > 0 && !candidates.some((c) => c.id === addUserId)) {
+      setAddUserId(candidates[0].id);
+    }
+  }, [candidates, addUserId]);
+
+  const addMember = async () => {
+    if (!addUserId || busy) return;
+    setBusy(true);
+    try {
+      await api.hub(
+        "POST",
+        `/api/projects/${project.id}/members`,
+        { user_id: addUserId, project_role: addRole },
+        spaceId,
+      );
+      toast("已添加项目成员", undefined, "success");
+      await loadMembers();
+    } catch (e) {
+      toastError(e, "添加失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleRole = async (m: HubProjectMember) => {
+    const nextRole = m.project_role === "maintainer" ? "developer" : "maintainer";
+    setBusy(true);
+    try {
+      await api.hub(
+        "POST",
+        `/api/projects/${project.id}/members`,
+        { user_id: m.user_id, project_role: nextRole },
+        spaceId,
+      );
+      await loadMembers();
+    } catch (e) {
+      toastError(e, "修改角色失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeMember = async (m: HubProjectMember) => {
+    setBusy(true);
+    try {
+      await api.hub("DELETE", `/api/projects/${project.id}/members/${m.user_id}`, undefined, spaceId);
+      toast("已移出项目", m.display_name, "info");
+      await loadMembers();
+    } catch (e) {
+      toastError(e, "移除失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog title={`项目成员 · ${project.name}`} wide onClose={onClose} actions={<button className="btn" onClick={onClose}>完成</button>}>
+      {canManage && candidates.length > 0 && (
+        <div className="row-flex" style={{ marginBottom: 12 }}>
+          <Select
+            label="选择团队成员"
+            value={addUserId}
+            onChange={setAddUserId}
+            options={candidates.map((c) => ({ value: c.id, label: `${c.display_name}（@${c.username}）` }))}
+          />
+          <Select
+            label="项目角色"
+            value={addRole}
+            onChange={(v) => setAddRole(v as "developer" | "maintainer")}
+            options={[
+              { value: "developer", label: "成员 (developer)" },
+              { value: "maintainer", label: "维护者 (maintainer)" },
+            ]}
+          />
+          <button className="btn primary small" disabled={busy || !addUserId} onClick={addMember}>
+            <Icon name="plus" size={13} />加入项目
+          </button>
+        </div>
+      )}
+
+      {members.length === 0 ? (
+        <p className="muted small">暂无项目成员。</p>
+      ) : (
+        <div className="list">
+          {members.map((m) => (
+            <div key={m.user_id} className="contact">
+              <Avatar name={m.display_name} />
+              <div className="contact-t">
+                <div className="contact-name">
+                  <b>{m.display_name}</b>
+                  <span className={"pill" + (m.project_role === "maintainer" ? " team-pill-admin" : "")}>
+                    {m.project_role === "maintainer" ? "维护者" : "成员"}
+                  </span>
+                </div>
+                <span className="muted small">@{m.username}</span>
+              </div>
+              <div className="spacer" />
+              {canManage && (
+                <div className="contact-acts">
+                  <button className="link small" disabled={busy} onClick={() => toggleRole(m)}>
+                    {m.project_role === "maintainer" ? "改为成员" : "设为维护者"}
+                  </button>
+                  <button className="link small danger" disabled={busy} onClick={() => removeMember(m)}>
+                    移出
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </Dialog>
   );
 }

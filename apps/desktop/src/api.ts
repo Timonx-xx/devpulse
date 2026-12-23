@@ -104,10 +104,54 @@ export interface TurnActivity {
   ended_at: number | null;
   usage: TurnUsage | null;
 }
+export interface Space {
+  id: string;
+  kind: "local" | "team";
+  name: string;
+  hub_url: string | null;
+  team_id?: string | null;
+  created_at: number;
+  updated_at: number;
+  rev: number;
+}
+export interface HubSpaceState {
+  space_id: string;
+  team_id: string | null;
+  name: string;
+  url: string;
+  connected: boolean;
+  share_tasks: boolean;
+  user: any;
+}
+export interface HubProject {
+  id: string;
+  slug: string;
+  name: string;
+  repo_key: string | null;
+  sanitized_remote: string | null;
+  visibility: "private" | "team";
+  archived_at: number | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  my_role: "maintainer" | "developer" | null;
+  is_member: boolean;
+  member_count: number;
+}
+export interface HubProjectMember {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: string;
+  project_role: "maintainer" | "developer";
+  added_at: number;
+  disabled: boolean;
+}
 export interface TaskDetail { task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
 export interface ProjectView {
-  id: string; space_id: string; name: string; remote_url: string | null; created_at: number;
-  updated_at: number; rev: number; local_path: string | null;
+  id: string; space_id: string; name: string; remote_url: string | null;
+  hub_project_id?: string | null;
+  created_at: number; updated_at: number; rev: number; local_path: string | null;
 }
 export interface FileStat { path: string; status: string; additions: number; deletions: number; binary: boolean }
 export interface CodexProbe {
@@ -243,7 +287,15 @@ export interface DocsState {
   kb_roots: KbRoot[];
   files: string[];
 }
-export interface HubState { share_tasks: boolean; url: string | null; connected: boolean; user: any }
+export interface HubState {
+  space_id?: string | null;
+  team_id?: string | null;
+  name?: string | null;
+  share_tasks: boolean;
+  url: string | null;
+  connected: boolean;
+  user: any;
+}
 export interface CapsuleProject { name: string; remote_url?: string | null }
 export interface CapsuleCommit { hash: string; short: string; author: string; committed_at: number; subject: string }
 export interface CapsuleGit {
@@ -272,7 +324,8 @@ export interface CapsuleContext {
 }
 export interface CapsuleItem {
   id: string; no: number; from_user: string; from_name: string; to_user: string; to_name: string;
-  title: string; body: string; project_remote: string | null; task_title: string | null;
+  title: string; body: string; project_id?: string | null; project_name?: string | null;
+  project_remote: string | null; task_title: string | null;
   status: "open" | "accepted" | "done" | "declined" | string;
   created_at: number; updated_at: number; comments: number;
   context?: CapsuleContext | null;
@@ -576,8 +629,10 @@ export const api = {
   getSettings: () => invoke<EngineSettings>("get_settings"),
   saveSettings: (settings: EngineSettings) => invoke<void>("save_settings", { settings }),
   basePrompt: () => invoke<string>("base_prompt"),
+  listSpaces: () => invoke<Space[]>("list_spaces"),
   listProjects: () => invoke<ProjectView[]>("list_projects"),
-  addProject: (path: string) => invoke<ProjectView>("add_project", { path }),
+  addProject: (path: string, spaceId?: string | null) => invoke<ProjectView>("add_project", { path, spaceId: spaceId ?? null }),
+  bindProjectPath: (projectId: string, path: string) => invoke<ProjectView>("bind_project_path", { projectId, path }),
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
   projectDocs: (id: string) => invoke<DocsState>("project_docs", { id }),
   readDoc: (id: string, path: string) => invoke<string>("read_doc", { id, path }),
@@ -607,7 +662,7 @@ export const api = {
   turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),
   createTask: (
-    input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean; base_ref?: string | null; engine?: string | null },
+    input: { title?: string | null; project_id?: string | null; space_id?: string | null; scratch?: boolean; in_place?: boolean; base_ref?: string | null; engine?: string | null },
     prompt: string,
     attachments: string[] = [],
     model?: string | null,
@@ -647,11 +702,17 @@ export const api = {
   syncConfigure: (url: string, name: string) => invoke<void>("sync_configure", { url, name }),
   syncDisable: () => invoke<void>("sync_disable"),
   syncNow: () => invoke<SyncReport | null>("sync_now"),
-  hubShareTasks: (enabled: boolean) => invoke<void>("hub_share_tasks", { enabled }),
-  hubState: () => invoke<HubState>("hub_state"),
-  hubAuth: (url: string, kind: string, body: Record<string, unknown>) => invoke<HubState>("hub_auth", { url, kind, body }),
-  hubLogout: () => invoke<void>("hub_logout"),
-  hub: <T = any>(method: string, path: string, body?: unknown) => invoke<T>("hub_request", { method, path, body }),
+  hubSpaces: () => invoke<HubSpaceState[]>("hub_spaces"),
+  hubShareTasks: (enabled: boolean, spaceId?: string | null) =>
+    invoke<void>("hub_share_tasks", { enabled, spaceId: spaceId ?? null }),
+  hubState: (spaceId?: string | null) => invoke<HubState>("hub_state", { spaceId: spaceId ?? null }),
+  hubAuth: (url: string, kind: string, body: Record<string, unknown>) =>
+    invoke<HubSpaceState>("hub_auth", { url, kind, body }),
+  hubLogout: (spaceId?: string | null, removeSpace = false) =>
+    invoke<void>("hub_logout", { spaceId: spaceId ?? null, removeSpace }),
+  hubSyncProjects: (spaceId: string) => invoke<ProjectView[]>("hub_sync_projects", { spaceId }),
+  hub: <T = any>(method: string, path: string, body?: unknown, spaceId?: string | null) =>
+    invoke<T>("hub_request", { method, path, body, spaceId: spaceId ?? null }),
   capsuleCollectContext: (target: string) => invoke<CapsuleContext>("capsule_collect_context", { target }),
   capsulePrepareRestore: (req: {
     project_id: string; capsule_no: number; title: string; body: string; from_name: string;

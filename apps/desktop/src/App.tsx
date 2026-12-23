@@ -55,17 +55,28 @@ export default function App() {
     const updateTimer = setTimeout(() => {
       actions.checkUpdate(true).catch(() => {});
     }, 1500);
-    // 团队中心事件轮询：新胶囊 / 回复 / 状态变化提醒
-
+    // 多团队中心事件轮询：独立按 space_id 维护游标，互不串流
     const poll = async () => {
       try {
-        const h = await api.hubState();
-        if (!h.connected) return;
-        const cursor = Number(localStorage.getItem("dp.hubCursor") ?? "-1");
-        const r = await api.hub("GET", `/api/events?after=${cursor}`);
-        for (const e of r.events ?? []) if (cursor >= 0) toast(e.title, e.body, "info");
-        if (typeof r.last === "number") {
-          localStorage.setItem("dp.hubCursor", String(r.last));
+        const list = await api.hubSpaces();
+        const connected = list.filter((h) => h.connected);
+        for (const sp of connected) {
+          try {
+            const key = `dp.hubCursor.${sp.space_id}`;
+            const cursor = Number(localStorage.getItem(key) ?? "-1");
+            const r = await api.hub("GET", `/api/events?after=${cursor}`, undefined, sp.space_id);
+            for (const e of r.events ?? []) {
+              if (cursor >= 0) {
+                const prefix = connected.length > 1 ? `[${sp.name}] ` : "";
+                toast(`${prefix}${e.title}`, e.body, "info");
+              }
+            }
+            if (typeof r.last === "number") {
+              localStorage.setItem(key, String(r.last));
+            }
+          } catch {
+            /* 单个中心不可达时不影响其他中心 */
+          }
         }
       } catch {
         /* 中心不可达时静默 */
@@ -108,7 +119,7 @@ export default function App() {
       page = <FeishuPage key={view.projectId} initialProject={view.projectId} />;
       break;
     case "team":
-      page = <TeamPage />;
+      page = <TeamPage key={view.connect ? "connect" : "home"} connectMode={view.connect} />;
       break;
     case "settings":
       page = <SettingsPage key={view.pane} initial={view.pane} />;

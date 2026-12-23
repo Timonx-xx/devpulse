@@ -6,11 +6,11 @@ import {
   timeAgo,
   type CapsuleContext,
   type CapsuleItem,
-  type HubState,
+  type HubProject,
   type ProjectView,
   type TaskDetail,
 } from "../api";
-import { actions, toast, toastError, useStore } from "../store";
+import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
@@ -149,9 +149,13 @@ function matchLocalProject(projects: ProjectView[], remote: string | null, proje
 }
 
 export function CapsulesPage() {
-  const [hub, setHub] = useState<HubState | null>(null);
-  const [box, setBox] = useState<"inbox" | "outbox" | "local">("local");
+  const activeTeam = useStore(activeTeamOf);
+  const spaceId = activeTeam?.space_id ?? null;
+  const connected = !!activeTeam?.connected;
+  const [box, setBox] = useState<"inbox" | "outbox" | "local">(connected ? "inbox" : "local");
   const [hubCapsules, setHubCapsules] = useState<CapsuleItem[]>([]);
+  const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
+  const [projectFilter, setProjectFilter] = useState<string>("");
   const [contacts, setContacts] = useState<any[]>([]);
   const [localCapsules, setLocalCapsules] = useState<LocalCapsule[]>(() => loadLocalCapsules());
   const [draft, setDraft] = useState<CapsuleDraft | null>(() => {
@@ -162,33 +166,34 @@ export function CapsulesPage() {
   const [openHubId, setOpenHubId] = useState<string | null>(null);
   const [openLocalId, setOpenLocalId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const tasks = useStore((s) => s.tasks);
-  const projects = useStore((s) => s.projects);
+  const tasks = useStore(scopedTasksOf);
+  const projects = useStore(scopedProjectsOf);
   const deviceId = useStore((s) => s.deviceId);
 
-  const connected = !!hub?.connected;
-
   useEffect(() => {
-    api.hubState().then((h) => {
-      setHub(h);
-      if (h.connected) setBox((cur) => (cur === "local" ? "inbox" : cur));
-    }).catch(() => setHub({ url: null, connected: false, user: null, share_tasks: false }));
-  }, []);
+    setProjectFilter("");
+    setOpenHubId(null);
+    if (connected) setBox((cur) => (cur === "local" ? "inbox" : cur));
+    else setBox("local");
+  }, [spaceId, connected]);
 
-  const loadHub = async (targetBox = box) => {
-    if (!connected || targetBox === "local") return;
+  const loadHub = async (targetBox = box, targetProjectId = projectFilter) => {
+    if (!connected || !spaceId || targetBox === "local") return;
     try {
-      const [c, u] = await Promise.all([
-        api.hub("GET", `/api/capsules?box=${targetBox}`),
-        api.hub("GET", "/api/contacts"),
+      const q = targetProjectId ? `&project_id=${encodeURIComponent(targetProjectId)}` : "";
+      const [c, u, p] = await Promise.all([
+        api.hub("GET", `/api/capsules?box=${targetBox}${q}`, undefined, spaceId),
+        api.hub("GET", "/api/contacts", undefined, spaceId),
+        api.hub("GET", "/api/projects", undefined, spaceId).catch(() => ({ projects: [] })),
       ]);
       setHubCapsules(c.capsules ?? []);
       setContacts(u.users ?? []);
+      setHubProjects(p.projects ?? []);
       setError(null);
     } catch (e) {
-      const latest = await api.hubState().catch(() => null);
+      const latest = await api.hubState(spaceId).catch(() => null);
       if (latest && !latest.connected) {
-        setHub(latest);
+        await actions.refreshSpaces().catch(() => {});
         setBox("local");
         toast("团队登录已失效", "已切换到本机快照模式", "info");
         return;
@@ -198,16 +203,22 @@ export function CapsulesPage() {
   };
 
   useEffect(() => {
-    if (!connected) return;
-    api.hub("GET", "/api/contacts").then((u) => setContacts(u.users ?? [])).catch(() => {});
-  }, [connected]);
+    if (!connected || !spaceId) return;
+    Promise.all([
+      api.hub("GET", "/api/contacts", undefined, spaceId),
+      api.hub("GET", "/api/projects", undefined, spaceId).catch(() => ({ projects: [] })),
+    ]).then(([u, p]) => {
+      setContacts(u.users ?? []);
+      setHubProjects(p.projects ?? []);
+    }).catch(() => {});
+  }, [connected, spaceId]);
 
   useEffect(() => {
-    if (!connected || box === "local") return;
-    loadHub(box);
-    const t = setInterval(() => loadHub(box), 5000);
+    if (!connected || !spaceId || box === "local") return;
+    loadHub(box, projectFilter);
+    const t = setInterval(() => loadHub(box, projectFilter), 5000);
     return () => clearInterval(t);
-  }, [connected, box]);
+  }, [connected, spaceId, box, projectFilter]);
 
   const addLocalCapsule = (entry: Omit<LocalCapsule, "id" | "no" | "created_at" | "updated_at">) => {
     const now = Date.now();
@@ -281,12 +292,12 @@ export function CapsulesPage() {
         </div>
         <div className="spacer" data-tauri-drag-region />
         {connected ? (
-          <button className="btn small ghost" title="前往团队中心" onClick={() => actions.go({ kind: "team" })}>
-            <span className="dot dot-ok" />{hub?.user?.display_name}
+          <button className="btn small ghost" title="前往团队管理" onClick={() => actions.go({ kind: "team" })}>
+            <span className="dot dot-ok" />{activeTeam?.name} · {activeTeam?.user?.display_name}
           </button>
         ) : (
           <button className="btn small" onClick={() => actions.go({ kind: "team" })}>
-            <Icon name="team" size={14} />连接团队中心…
+            <Icon name="team" size={14} />重新连接团队…
           </button>
         )}
         <button className="btn primary small" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
@@ -308,6 +319,27 @@ export function CapsulesPage() {
 
         {box !== "local" && connected && (
           <>
+            {hubProjects.length > 0 && (
+              <div className="team-chips" style={{ marginBottom: 12 }}>
+                <button
+                  type="button"
+                  className={"team-chip" + (projectFilter === "" ? " on" : "")}
+                  onClick={() => setProjectFilter("")}
+                >
+                  全部项目
+                </button>
+                {hubProjects.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={"team-chip" + (projectFilter === p.id ? " on" : "")}
+                    onClick={() => setProjectFilter(p.id)}
+                  >
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+            )}
             {hubCapsules.length === 0 && (
               <div className="empty">
                 <Icon name="relay" size={26} className="empty-i" />
@@ -320,6 +352,7 @@ export function CapsulesPage() {
                 <button key={c.id} className="capsule-card" onClick={() => setOpenHubId(c.id)}>
                   <div className="cap-card-top">
                     <span className="cap-no">#H-{c.no}</span>
+                    {c.project_name && <span className="pill">{c.project_name}</span>}
                     <span className="cap-t">{c.title}</span>
                     <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
                   </div>
@@ -399,12 +432,14 @@ export function CapsulesPage() {
         <NewCapsuleDialog
           draft={draft}
           connected={connected}
-          contacts={contacts.filter((u) => !u.disabled && u.id !== hub?.user?.id)}
+          spaceId={spaceId}
+          hubProjects={hubProjects}
+          contacts={contacts.filter((u) => !u.disabled && u.id !== activeTeam?.user?.id)}
           onClose={() => setDraft(null)}
           onSentHub={() => {
             setDraft(null);
             setBox("outbox");
-            loadHub("outbox");
+            loadHub("outbox", projectFilter);
           }}
           onSavedLocal={(entry) => {
             const saved = addLocalCapsule(entry);
@@ -418,7 +453,8 @@ export function CapsulesPage() {
       {openHubId && (
         <HubCapsuleView
           id={openHubId}
-          me={hub?.user}
+          spaceId={spaceId}
+          me={activeTeam?.user}
           onClose={() => {
             setOpenHubId(null);
             loadHub();
@@ -452,6 +488,8 @@ export function CapsulesPage() {
 function NewCapsuleDialog({
   draft,
   connected,
+  spaceId,
+  hubProjects,
   contacts,
   onClose,
   onSentHub,
@@ -459,19 +497,22 @@ function NewCapsuleDialog({
 }: {
   draft: CapsuleDraft;
   connected: boolean;
+  spaceId: string | null;
+  hubProjects: HubProject[];
   contacts: any[];
   onClose: () => void;
   onSentHub: () => void;
   onSavedLocal: (entry: Omit<LocalCapsule, "id" | "no" | "created_at" | "updated_at">) => void;
 }) {
-  const localTasks = useStore((s) => s.tasks);
-  const localProjects = useStore((s) => s.projects);
+  const localTasks = useStore(scopedTasksOf);
+  const localProjects = useStore(scopedProjectsOf);
   const deviceId = useStore((s) => s.deviceId);
 
   const canSendTeam = connected && contacts.length > 0;
   const [targetMode, setTargetMode] = useState<"team" | "local">(canSendTeam || draft.to ? "team" : "local");
   const [modeTouched, setModeTouched] = useState(false);
   const [to, setTo] = useState(draft.to ?? contacts[0]?.id ?? "");
+  const [hubProjectId, setHubProjectId] = useState<string>(hubProjects[0]?.id ?? "");
 
   useEffect(() => {
     if (!modeTouched && canSendTeam) setTargetMode("team");
@@ -540,6 +581,16 @@ function NewCapsuleDialog({
     try {
       const ctx = await api.capsuleCollectContext(target);
       setContext(ctx);
+      if (target.startsWith("task:")) {
+        const tid = target.slice(5);
+        const t = localTasks.find((x) => x.id === tid);
+        const lp = t?.project_id ? localProjects.find((x) => x.id === t.project_id) : null;
+        if (lp?.hub_project_id) setHubProjectId(lp.hub_project_id);
+      } else if (target.startsWith("project:")) {
+        const pid = target.slice(8);
+        const lp = localProjects.find((x) => x.id === pid);
+        if (lp?.hub_project_id) setHubProjectId(lp.hub_project_id);
+      }
       if (!titleTouched) {
         if (ctx.task?.title) setTitle(`接力：${ctx.task.title}`);
         else if (ctx.project?.name) setTitle(`接力：${ctx.project.name}${ctx.git?.branch ? ` (${ctx.git.branch})` : ""}`);
@@ -586,10 +637,11 @@ function NewCapsuleDialog({
         to_user: to,
         title: title.trim(),
         body,
+        project_id: hubProjectId || null,
         project_remote: remote,
         task_title: taskTitle,
         context: effectiveContext,
-      });
+      }, spaceId);
       toast("胶囊已发出", effectiveContext ? `${title.trim()}（已附带结构化现场）` : title.trim(), "success");
       onSentHub();
     } catch (e) {
@@ -629,6 +681,21 @@ function NewCapsuleDialog({
           <div className="field">
             接收人
             <Select block label="接收人" value={to} onChange={setTo} placeholder="通讯录里还没有其他成员" options={contacts.map((u) => ({ value: u.id, label: `${u.display_name}（@${u.username}）` }))} />
+          </div>
+        )}
+        {targetMode === "team" && hubProjects.length > 0 && (
+          <div className="field">
+            所属项目（按项目隔离）
+            <Select
+              block
+              label="所属项目"
+              value={hubProjectId}
+              onChange={setHubProjectId}
+              options={[
+                { value: "", label: "不绑定具体项目" },
+                ...hubProjects.map((p) => ({ value: p.id, label: p.name })),
+              ]}
+            />
           </div>
         )}
         <div className="field">
@@ -702,7 +769,7 @@ function RestorePanel({
   onBeforeDispatch?: () => Promise<void>;
   onClose: () => void;
 }) {
-  const projects = useStore((s) => s.projects);
+  const projects = useStore(scopedProjectsOf);
   const [fetchBeforeRestore, setFetchBeforeRestore] = useState(tagPrefix === "H");
   const [restoring, setRestoring] = useState<"direct" | "edit" | null>(null);
 
@@ -818,7 +885,7 @@ function LocalCapsuleView({
   onDelete: () => void;
   onSendToTeam: () => void;
 }) {
-  const projects = useStore((s) => s.projects);
+  const projects = useStore(scopedProjectsOf);
   const [manualProjectId, setManualProjectId] = useState("");
   const remote = c.context?.project?.remote_url ?? c.project_remote ?? null;
   const matchedProject = useMemo(() => matchLocalProject(projects, remote, c.context?.project?.name), [projects, remote, c.context?.project?.name]);
@@ -890,23 +957,27 @@ function LocalCapsuleView({
   );
 }
 
-function HubCapsuleView({ id, me, onClose }: { id: string; me: any; onClose: () => void }) {
+function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: string | null; me: any; onClose: () => void }) {
   const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
   const [reply, setReply] = useState("");
   const [manualProjectId, setManualProjectId] = useState<string>("");
-  const projects = useStore((s) => s.projects);
+  const projects = useStore(scopedProjectsOf);
 
-  const load = () => api.hub("GET", `/api/capsules/${id}`).then(setData).catch((e) => toastError(e));
+  const load = () => api.hub("GET", `/api/capsules/${id}`, undefined, spaceId).then(setData).catch((e) => toastError(e));
   useEffect(() => {
     load();
-  }, [id]);
+  }, [id, spaceId]);
 
   const c = data?.capsule ?? null;
   const remote = c?.context?.project?.remote_url ?? c?.project_remote ?? null;
-  const matchedProject = useMemo(
-    () => (c ? matchLocalProject(projects, remote, c.context?.project?.name) : null),
-    [projects, c, remote],
-  );
+  const matchedProject = useMemo(() => {
+    if (!c) return null;
+    if (c.project_id) {
+      const byHubId = projects.find((p) => p.local_path && p.hub_project_id === c.project_id);
+      if (byHubId) return byHubId;
+    }
+    return matchLocalProject(projects, remote, c.context?.project?.name ?? c.project_name);
+  }, [projects, c, remote]);
   const targetProject = manualProjectId ? (projects.find((p) => p.id === manualProjectId) ?? matchedProject) : matchedProject;
 
   if (!data || !c) return null;
@@ -914,7 +985,7 @@ function HubCapsuleView({ id, me, onClose }: { id: string; me: any; onClose: () 
   const canRestore = isReceiver && ["open", "accepted"].includes(c.status);
 
   const setStatus = async (status: string) => {
-    try { await api.hub("POST", `/api/capsules/${id}/status`, { status }); load(); } catch (e) { toastError(e); }
+    try { await api.hub("POST", `/api/capsules/${id}/status`, { status }, spaceId); load(); } catch (e) { toastError(e); }
   };
 
   const bindLocalProject = async () => {
@@ -966,7 +1037,7 @@ function HubCapsuleView({ id, me, onClose }: { id: string; me: any; onClose: () 
           manualProjectId={manualProjectId}
           setManualProjectId={setManualProjectId}
           onBindProject={bindLocalProject}
-          onBeforeDispatch={c.status === "open" ? async () => { await api.hub("POST", `/api/capsules/${id}/status`, { status: "accepted" }); } : undefined}
+          onBeforeDispatch={c.status === "open" ? async () => { await api.hub("POST", `/api/capsules/${id}/status`, { status: "accepted" }, spaceId); } : undefined}
           onClose={onClose}
         />
       )}
@@ -993,7 +1064,7 @@ function HubCapsuleView({ id, me, onClose }: { id: string; me: any; onClose: () 
       <div className="row-flex">
         <input className="input block" placeholder="回复，Enter 发送" value={reply} onChange={(e) => setReply(e.target.value)} onKeyDown={async (e) => {
           if (e.key === "Enter" && reply.trim()) {
-            try { await api.hub("POST", `/api/capsules/${id}/comments`, { body: reply }); setReply(""); load(); } catch (err) { toastError(err); }
+            try { await api.hub("POST", `/api/capsules/${id}/comments`, { body: reply }, spaceId); setReply(""); load(); } catch (err) { toastError(err); }
           }
         }} />
       </div>

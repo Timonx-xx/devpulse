@@ -1059,6 +1059,7 @@ impl FeishuBotService {
         let new_task = NewTask {
             title: Some(make_task_title(prompt)),
             project_id: resolved_project.as_ref().map(|p| p.project.id.clone()),
+            space_id: None,
             scratch: resolved_project.is_none(),
             in_place: false,
             base_ref: None,
@@ -1383,6 +1384,7 @@ mod tests {
                 space_id: "s1".into(),
                 name: name.into(),
                 remote_url: None,
+                hub_project_id: None,
                 created_at: 1,
                 updated_at: 1,
                 rev: 1,

@@ -250,3 +250,70 @@ fn multi_agent_task_creation_and_session_switching() {
     // 非法 Agent ID 被拒绝
     assert!(s.add_session_for_agent(&d.task.id, "Bad Agent!").is_err());
 }
+
+#[test]
+fn multi_team_spaces_and_hub_project_auto_checkout_isolation() {
+    let mut s = Store::open_in_memory().unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::MIGRATIONS.len() as i64);
+
+    // 个人空间登记本地仓库
+    let local_proj = s
+        .add_project("devpulse", "/tmp/devpulse", Some("https://git.example.com/org/devpulse.git"))
+        .unwrap();
+    assert_eq!(local_proj.project.space_id, s.local_space_id());
+    assert!(local_proj.project.hub_project_id.is_none());
+
+    // 连接两个独立团队空间
+    let team_a = s.upsert_team_space("https://hub-a.example.com/", Some("team-uuid-a"), "团队 A").unwrap();
+    let team_b = s.upsert_team_space("https://hub-b.example.com", Some("team-uuid-b"), "团队 B").unwrap();
+    assert_eq!(team_a.kind, SpaceKind::Team);
+    assert_eq!(team_a.hub_url.as_deref(), Some("https://hub-a.example.com"));
+    assert_eq!(s.list_spaces().unwrap().len(), 3);
+
+    // 团队 A 同步远端项目，自动按 repo_key 匹配到本机已有检出路径 /tmp/devpulse
+    let hub_a_proj = s
+        .upsert_hub_project(
+            &team_a.id,
+            "hp_a1",
+            "DevPulse 中心仓",
+            Some("git@git.example.com:org/devpulse.git"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(hub_a_proj.project.space_id, team_a.id);
+    assert_eq!(hub_a_proj.project.hub_project_id.as_deref(), Some("hp_a1"));
+    assert_eq!(hub_a_proj.local_path.as_deref(), Some("/tmp/devpulse"));
+
+    // 团队 B 同步未检出的远端项目
+    let hub_b_proj = s
+        .upsert_hub_project(&team_b.id, "hp_b1", "财务系统", Some("https://git.example.com/b/fin.git"), None)
+        .unwrap();
+    assert!(hub_b_proj.local_path.is_none());
+    let bound_b = s.bind_project_checkout(&hub_b_proj.project.id, "/tmp/fin").unwrap();
+    assert_eq!(bound_b.local_path.as_deref(), Some("/tmp/fin"));
+
+    // 创建任务自动继承所属项目的 space_id，各空间严格隔离
+    let t_local = s
+        .create_task(&NewTask { title: Some("个人任务".into()), project_id: Some(local_proj.project.id.clone()), ..Default::default() })
+        .unwrap();
+    let t_a = s
+        .create_task(&NewTask { title: Some("团队A任务".into()), project_id: Some(hub_a_proj.project.id.clone()), ..Default::default() })
+        .unwrap();
+    let t_b = s
+        .create_task(&NewTask { title: Some("团队B任务".into()), project_id: Some(hub_b_proj.project.id.clone()), ..Default::default() })
+        .unwrap();
+    assert_eq!(t_local.task.space_id, s.local_space_id());
+    assert_eq!(t_a.task.space_id, team_a.id);
+    assert_eq!(t_b.task.space_id, team_b.id);
+
+    assert_eq!(s.list_local_tasks_in_space(&team_a.id).unwrap().len(), 1);
+    assert_eq!(s.list_local_tasks_in_space(&team_a.id).unwrap()[0].id, t_a.task.id);
+    assert_eq!(s.list_local_tasks_in_space(&team_b.id).unwrap().len(), 1);
+    assert_eq!(s.list_local_tasks_in_space(&team_b.id).unwrap()[0].id, t_b.task.id);
+
+    // 权限回收后：有本地任务的团队项目保留本地记录但解绑 hub_project_id 停止同步
+    s.detach_stale_hub_projects(&team_a.id, &[]).unwrap();
+    let after_detach = s.get_project(&hub_a_proj.project.id).unwrap();
+    assert!(after_detach.project.hub_project_id.is_none());
+    assert!(s.get_task(&t_a.task.id).is_ok());
+}

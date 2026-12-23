@@ -8,6 +8,7 @@
 
 mod feishu;
 mod feishu_bot;
+mod projects;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -156,6 +157,7 @@ impl Hub {
         feishu::ensure_feishu_bot_columns(&conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
         ensure_capsule_context_column(&conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
         ensure_invite_revoked_column(&conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
+        projects::ensure_project_migrations(&conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
@@ -245,6 +247,8 @@ struct SetupReq {
     invite_code: String,
     #[serde(default)]
     setup_token: String,
+    #[serde(default)]
+    team_name: String,
 }
 
 fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, ApiError> {
@@ -254,15 +258,24 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
     let mut conn = hub.db();
     let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure_open(&db)?;
-    let role: String = if setup {
+    let now = now_ms();
+    let (role, pre_projects): (String, Vec<String>) = if setup {
         if db.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get::<_,bool>(0))? {
             return Err(ApiError(StatusCode::FORBIDDEN, "团队中心已初始化".into()));
         }
-        "admin".into()
+        let team_name = req.team_name.trim();
+        if !team_name.is_empty() && team_name.chars().count() <= 64 {
+            db.execute("UPDATE team_meta SET name=?1, updated_at=?2 WHERE id=1", params![team_name, now])?;
+        }
+        ("admin".into(), Vec::new())
     } else {
-        db.query_row("UPDATE invites SET used=used+1 WHERE code=?1 AND revoked_at IS NULL AND used<max_uses AND expires_at>?2 RETURNING role",
-            params![req.invite_code.trim(), now_ms()], |r| r.get(0)).optional()?
-            .ok_or_else(|| bad("邀请码无效、已作废、已用完或已过期"))?
+        let (r, pj): (String, Option<String>) = db.query_row(
+            "UPDATE invites SET used=used+1 WHERE code=?1 AND revoked_at IS NULL AND used<max_uses AND expires_at>?2 RETURNING role, project_ids_json",
+            params![req.invite_code.trim(), now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?
+            .ok_or_else(|| bad("邀请码无效、已作废、已用完或已过期"))?;
+        (r, projects::parse_invite_project_ids(pj.as_deref()))
     };
     let id = new_id();
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE username=?1)", [&username], |r| r.get(0))?;
@@ -271,19 +284,39 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
     }
     db.execute(
         "INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![id, username, display, hash, role, now_ms()],
+        params![id, username, display, hash, role, now],
     )?;
+    if setup {
+        projects::ensure_default_project_on_setup(&db, &id, now)?;
+    } else {
+        let proj_role = if role == "admin" { "maintainer" } else { "developer" };
+        for pid in pre_projects {
+            let active: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hub_projects WHERE id=?1 AND archived_at IS NULL)",
+                [&pid],
+                |r| r.get(0),
+            )?;
+            if active {
+                db.execute(
+                    "INSERT OR IGNORE INTO hub_project_members(project_id,user_id,project_role,added_at) VALUES (?1,?2,?3,?4)",
+                    params![pid, id, proj_role, now],
+                )?;
+            }
+        }
+    }
     let token = hub.issue_token(&db, &id, req.device.as_deref())?;
+    let (team_id, team_name) = projects::load_team_meta(&db)?;
     db.commit()?;
     let user = User { id, username, display_name: display, role };
-    Ok(Json(json!({"token": token, "user": user.json()})))
+    Ok(Json(json!({"token": token, "user": user.json(), "team_id": team_id, "team_name": team_name})))
 }
 
 async fn health(State(hub): State<Hub>) -> ApiResult {
     let db = hub.db();
     let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
-    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "version": env!("CARGO_PKG_VERSION"), "initialized": users > 0, "closed": closed})))
+    let (team_id, team_name) = projects::load_team_meta(&db)?;
+    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "version": env!("CARGO_PKG_VERSION"), "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
 }
 
 fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
@@ -363,11 +396,15 @@ async fn login(
         .optional()?.ok_or_else(denied)?;
     db.execute("DELETE FROM login_failures WHERE username=?1", [&name])?;
     let token = hub.issue_token(&db, &user.id, req.device.as_deref())?;
-    Ok(Json(json!({"token": token, "user": user.json()})))
+    let (team_id, team_name) = projects::load_team_meta(&db)?;
+    Ok(Json(json!({"token": token, "user": user.json(), "team_id": team_id, "team_name": team_name})))
 }
 
 async fn me(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    Ok(Json(json!({"user": hub.auth(&headers)?.json()})))
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    let (team_id, team_name) = projects::load_team_meta(&db)?;
+    Ok(Json(json!({"user": user.json(), "team_id": team_id, "team_name": team_name})))
 }
 
 async fn logout(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
@@ -474,6 +511,7 @@ fn remove_account(tx: rusqlite::Transaction<'_>, id: String) -> ApiResult {
     let now = now_ms();
     tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM disabled_users WHERE user_id=?1", [&id])?;
+    tx.execute("DELETE FROM hub_project_members WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM team_tasks WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM events WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM feishu_member_bindings WHERE user_id=?1", [&id])?;
@@ -525,6 +563,8 @@ struct InviteReq {
     max_uses: i64,
     #[serde(default = "seventy_two")]
     ttl_hours: i64,
+    #[serde(default)]
+    project_ids: Vec<String>,
 }
 fn member() -> String {
     "member".into()
@@ -568,12 +608,33 @@ async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Js
     if !(1..=24 * 30).contains(&req.ttl_hours) {
         return Err(bad("有效期需在 1 至 720 小时（30 天）之间"));
     }
+    let mut project_ids = Vec::new();
+    for raw_pid in &req.project_ids {
+        let pid = raw_pid.trim();
+        if pid.is_empty() || project_ids.iter().any(|x| x == pid) {
+            continue;
+        }
+        let ok: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hub_projects WHERE id=?1 AND archived_at IS NULL)",
+            [pid],
+            |r| r.get(0),
+        )?;
+        if !ok {
+            return Err(bad("邀请码关联的项目不存在或已归档"));
+        }
+        project_ids.push(pid.to_string());
+    }
+    let project_ids_json = if project_ids.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&project_ids).map_err(|_| bad("项目列表序列化失败"))?)
+    };
     let code = uuid::Uuid::new_v4().simple().to_string()[..10].to_uppercase();
     let now = now_ms();
     let expires = now + req.ttl_hours * 3_600_000;
     db.execute(
-        "INSERT INTO invites(code,created_by,role,max_uses,expires_at,created_at,revoked_at) VALUES (?1,?2,?3,?4,?5,?6,NULL)",
-        params![code, u.id, req.role, req.max_uses, expires, now],
+        "INSERT INTO invites(code,created_by,role,max_uses,expires_at,created_at,revoked_at,project_ids_json) VALUES (?1,?2,?3,?4,?5,?6,NULL,?7)",
+        params![code, u.id, req.role, req.max_uses, expires, now, project_ids_json],
     )?;
     Ok(Json(json!({
         "invite": {
@@ -586,6 +647,7 @@ async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Js
             "created_by": u.id,
             "created_by_name": u.display_name,
             "revoked_at": Value::Null,
+            "project_ids": project_ids,
             "status": "active",
         }
     })))
@@ -597,7 +659,7 @@ async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     require_admin(&u)?;
     let now = now_ms();
     let mut st = db.prepare(
-        "SELECT i.code,i.role,i.max_uses,i.used,i.expires_at,i.created_at,i.created_by,COALESCE(u.display_name,'已注销成员'),i.revoked_at
+        "SELECT i.code,i.role,i.max_uses,i.used,i.expires_at,i.created_at,i.created_by,COALESCE(u.display_name,'已注销成员'),i.revoked_at,i.project_ids_json
          FROM invites i LEFT JOIN users u ON u.id=i.created_by
          ORDER BY i.created_at DESC LIMIT 100",
     )?;
@@ -607,6 +669,7 @@ async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
             let used: i64 = r.get(3)?;
             let expires_at: i64 = r.get(4)?;
             let revoked_at: Option<i64> = r.get(8)?;
+            let project_ids_raw: Option<String> = r.get(9)?;
             let status = invite_status(used, max_uses, expires_at, revoked_at, now);
             Ok(json!({
                 "code": r.get::<_, String>(0)?,
@@ -618,6 +681,7 @@ async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
                 "created_by": r.get::<_, String>(6)?,
                 "created_by_name": r.get::<_, String>(7)?,
                 "revoked_at": revoked_at,
+                "project_ids": projects::parse_invite_project_ids(project_ids_raw.as_deref()),
                 "status": status,
             }))
         })?
@@ -658,8 +722,8 @@ async fn revoke_invite(State(hub): State<Hub>, headers: HeaderMap, Path(code): P
 
 const CAPSULE_SELECT: &str = "SELECT c.id,c.no,c.from_user,COALESCE(fu.display_name,'已注销成员'),c.to_user,COALESCE(tu.display_name,'已注销成员'),c.title,c.body,c.project_remote,c.task_title,c.status,c.created_at,c.updated_at,
   (SELECT COUNT(*) FROM capsule_events e WHERE e.capsule_id=c.id AND e.kind='comment'),
-  c.context_json
-  FROM capsules c LEFT JOIN users fu ON fu.id=c.from_user LEFT JOIN users tu ON tu.id=c.to_user";
+  c.context_json,c.project_id,hp.name
+  FROM capsules c LEFT JOIN users fu ON fu.id=c.from_user LEFT JOIN users tu ON tu.id=c.to_user LEFT JOIN hub_projects hp ON hp.id=c.project_id";
 
 fn ensure_capsule_context_column(conn: &Connection) -> rusqlite::Result<()> {
     let mut st = conn.prepare("PRAGMA table_info(capsules)")?;
@@ -712,13 +776,17 @@ fn capsule_row_mode(r: &rusqlite::Row, lite: bool) -> rusqlite::Result<Value> {
         "project_remote": r.get::<_, Option<String>>(8)?.as_deref().map(devpulse_core::remote::sanitize_remote), "task_title": r.get::<_, Option<String>>(9)?, "status": r.get::<_, String>(10)?,
         "created_at": r.get::<_, i64>(11)?, "updated_at": r.get::<_, i64>(12)?, "comments": r.get::<_, i64>(13)?,
         "context": parse_capsule_context(r.get::<_, Option<String>>(14)?, lite),
+        "project_id": r.get::<_, Option<String>>(15)?,
+        "project_name": r.get::<_, Option<String>>(16)?,
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct BoxQuery {
     #[serde(rename = "box")]
     b: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<BoxQuery>) -> ApiResult {
@@ -729,8 +797,17 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
         _ => "c.to_user=?1",
     };
     let db = hub.db();
-    let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE {filter} ORDER BY c.updated_at DESC LIMIT 200"))?;
-    let v: Vec<Value> = st.query_map([&u.id], capsule_row_lite)?.collect::<Result<_, _>>()?;
+    let v: Vec<Value> = if let Some(pid) = q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !projects::can_access_project(&db, &u.id, pid)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权访问该项目胶囊".into()));
+        }
+        let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE {filter} AND c.project_id=?2 ORDER BY c.updated_at DESC LIMIT 200"))?;
+        st.query_map(params![u.id, pid], capsule_row_lite)?.collect::<Result<_, _>>()?
+    } else {
+        let access_clause = "(c.project_id IS NULL OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))";
+        let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE {filter} AND {access_clause} ORDER BY c.updated_at DESC LIMIT 200"))?;
+        st.query_map([&u.id], capsule_row_lite)?.collect::<Result<_, _>>()?
+    };
     Ok(Json(json!({"capsules": v})))
 }
 
@@ -740,6 +817,8 @@ struct NewCapsule {
     title: String,
     #[serde(default)]
     body: String,
+    #[serde(default)]
+    project_id: Option<String>,
     project_remote: Option<String>,
     task_title: Option<String>,
     #[serde(default)]
@@ -798,12 +877,27 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let resolved_project_id = match req.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) => Some(pid.to_string()),
+        None => match remote.as_deref() {
+            Some(r) => projects::find_project_by_remote(&db, r)?,
+            None => None,
+        },
+    };
+    if let Some(ref pid) = resolved_project_id {
+        if !projects::can_access_project(&db, &u.id, pid)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权在该项目发起协作胶囊".into()));
+        }
+        if !projects::can_access_project(&db, &req.to_user, pid)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "接收人没有该项目的访问权限".into()));
+        }
+    }
     let no: i64 = db.query_row("SELECT COALESCE(MAX(no),0)+1 FROM capsules", [], |r| r.get(0))?;
     let id = new_id();
     let now = now_ms();
     db.execute(
-        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_remote,task_title,context_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'open',?10,?10)",
-        params![id, no, u.id, req.to_user, title, req.body, remote, task_title, context_json, now],
+        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'open',?11,?11)",
+        params![id, no, u.id, req.to_user, title, req.body, resolved_project_id, remote, task_title, context_json, now],
     )?;
     push_event(&db, &req.to_user, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?;
     let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
@@ -818,6 +912,11 @@ fn load_capsule(db: &Connection, id: &str, user: &User) -> Result<Value, ApiErro
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "胶囊不存在".into()))?;
     if c["from_user"] != user.id.as_str() && c["to_user"] != user.id.as_str() {
         return Err(ApiError(StatusCode::FORBIDDEN, "无权查看".into()));
+    }
+    if let Some(pid) = c["project_id"].as_str().filter(|s| !s.is_empty())
+        && !projects::can_access_project(db, &user.id, pid)?
+    {
+        return Err(ApiError(StatusCode::FORBIDDEN, "你已不在该项目成员中，无权访问该项目胶囊".into()));
     }
     Ok(c)
 }
@@ -916,6 +1015,8 @@ struct SyncTask {
     status: String,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    project_id: Option<String>,
     project_name: Option<String>,
     project_remote: Option<String>,
     last_activity_at: i64,
@@ -926,40 +1027,100 @@ async fn sync_tasks(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
         return Err(bad("单次最多同步 500 条"));
     }
     let mut db = hub.db();
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let u = hub.auth_db(&tx, &headers)?;
     let now = now_ms();
+    let has_projects = projects::has_any_active_projects(&tx)?;
+
+    // 先校验全部任务的 project_id 权限，任一越权直接 403 整批拒收
+    let mut resolved: Vec<(&SyncTask, Option<String>, Option<String>)> = Vec::with_capacity(req.tasks.len());
+    for t in &req.tasks {
+        let clean_remote = t.project_remote.as_deref().map(devpulse_core::remote::sanitize_remote).filter(|s| !s.is_empty());
+        let pid = if let Some(raw_pid) = t.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !projects::can_access_project(&tx, &u.id, raw_pid)? {
+                return Err(ApiError(StatusCode::FORBIDDEN, "无权向该项目同步任务".into()));
+            }
+            Some(raw_pid.to_string())
+        } else if let Some(ref rem) = clean_remote {
+            match projects::find_project_by_remote(&tx, rem)? {
+                Some(matched) => {
+                    if !projects::can_access_project(&tx, &u.id, &matched)? {
+                        return Err(ApiError(StatusCode::FORBIDDEN, "无权向该项目同步任务".into()));
+                    }
+                    Some(matched)
+                }
+                None if has_projects => {
+                    return Err(ApiError(StatusCode::FORBIDDEN, "任务所属项目未纳入当前团队，拒绝同步".into()));
+                }
+                None => None,
+            }
+        } else if has_projects {
+            return Err(ApiError(StatusCode::FORBIDDEN, "同步任务必须关联当前团队有权限的项目".into()));
+        } else {
+            None
+        };
+        resolved.push((t, pid, clean_remote));
+    }
+
     // 本设备的快照为全量：先删本设备旧行再写入（已删除任务随之消失）
     tx.execute("DELETE FROM team_tasks WHERE user_id=?1 AND device IS ?2", params![u.id, req.device])?;
-    for t in &req.tasks {
+    for (t, pid, clean_remote) in resolved {
         tx.execute(
-            "INSERT INTO team_tasks(user_id,id,device,title,status,archived,project_name,project_remote,last_activity_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            "INSERT INTO team_tasks(user_id,id,device,title,status,archived,project_id,project_name,project_remote,last_activity_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(user_id,id) DO UPDATE SET device=excluded.device,title=excluded.title,status=excluded.status,archived=excluded.archived,
-               project_name=excluded.project_name,project_remote=excluded.project_remote,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at",
-            params![u.id, t.id, req.device, t.title, t.status, t.archived, t.project_name, t.project_remote.as_deref().map(devpulse_core::remote::sanitize_remote), t.last_activity_at, now],
+               project_id=excluded.project_id,project_name=excluded.project_name,project_remote=excluded.project_remote,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at",
+            params![u.id, t.id, req.device, t.title, t.status, t.archived, pid, t.project_name, clean_remote, t.last_activity_at, now],
         )?;
     }
     tx.commit()?;
     Ok(Json(json!({"ok": true, "count": req.tasks.len()})))
 }
 
-async fn team_tasks(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    hub.auth(&headers)?;
+#[derive(Deserialize, Default)]
+struct TasksQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn team_tasks(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<TasksQuery>) -> ApiResult {
+    let u = hub.auth(&headers)?;
     let db = hub.db();
-    let mut st = db.prepare(
-        "SELECT t.user_id,u.display_name,t.id,t.title,t.status,t.project_name,t.project_remote,t.last_activity_at,t.device
-         FROM team_tasks t JOIN users u ON u.id=t.user_id WHERE t.archived=0 AND u.id NOT IN (SELECT user_id FROM disabled_users) ORDER BY t.last_activity_at DESC LIMIT 300",
-    )?;
-    let v: Vec<Value> = st
-        .query_map([], |r| {
-            Ok(json!({
-                "user_id": r.get::<_, String>(0)?, "display_name": r.get::<_, String>(1)?, "id": r.get::<_, String>(2)?,
-                "title": r.get::<_, String>(3)?, "status": r.get::<_, String>(4)?, "project_name": r.get::<_, Option<String>>(5)?,
-                "project_remote": r.get::<_, Option<String>>(6)?.as_deref().map(devpulse_core::remote::sanitize_remote), "last_activity_at": r.get::<_, i64>(7)?, "device": r.get::<_, Option<String>>(8)?,
-            }))
-        })?
-        .collect::<Result<_, _>>()?;
+    let row_map = |r: &rusqlite::Row| {
+        let hub_proj_name: Option<String> = r.get(10)?;
+        let raw_proj_name: Option<String> = r.get(5)?;
+        Ok(json!({
+            "user_id": r.get::<_, String>(0)?, "display_name": r.get::<_, String>(1)?, "id": r.get::<_, String>(2)?,
+            "title": r.get::<_, String>(3)?, "status": r.get::<_, String>(4)?,
+            "project_name": hub_proj_name.or(raw_proj_name),
+            "project_remote": r.get::<_, Option<String>>(6)?.as_deref().map(devpulse_core::remote::sanitize_remote),
+            "last_activity_at": r.get::<_, i64>(7)?, "device": r.get::<_, Option<String>>(8)?,
+            "project_id": r.get::<_, Option<String>>(9)?,
+        }))
+    };
+    let v: Vec<Value> = if let Some(pid) = q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !projects::can_access_project(&db, &u.id, pid)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权查看该项目团队动态".into()));
+        }
+        let mut st = db.prepare(
+            "SELECT t.user_id,u.display_name,t.id,t.title,t.status,t.project_name,t.project_remote,t.last_activity_at,t.device,t.project_id,hp.name
+             FROM team_tasks t JOIN users u ON u.id=t.user_id LEFT JOIN hub_projects hp ON hp.id=t.project_id
+             WHERE t.archived=0 AND u.id NOT IN (SELECT user_id FROM disabled_users) AND t.project_id=?1
+             ORDER BY t.last_activity_at DESC LIMIT 300",
+        )?;
+        st.query_map([pid], row_map)?.collect::<Result<_, _>>()?
+    } else {
+        let mut st = db.prepare(
+            "SELECT t.user_id,u.display_name,t.id,t.title,t.status,t.project_name,t.project_remote,t.last_activity_at,t.device,t.project_id,hp.name
+             FROM team_tasks t JOIN users u ON u.id=t.user_id LEFT JOIN hub_projects hp ON hp.id=t.project_id
+             WHERE t.archived=0 AND u.id NOT IN (SELECT user_id FROM disabled_users)
+               AND ((t.project_id IS NULL AND t.user_id=?1)
+                    OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=t.project_id AND p.archived_at IS NULL
+                              AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))
+             ORDER BY t.last_activity_at DESC LIMIT 300",
+        )?;
+        st.query_map([&u.id], row_map)?.collect::<Result<_, _>>()?
+    };
     Ok(Json(json!({"tasks": v})))
 }
 
@@ -1002,8 +1163,13 @@ fn app(hub: Hub) -> Router {
         .route("/api/setup", post(setup))
         .route("/api/register", post(register))
         .route("/api/login", post(login))
+        .route("/api/team", get(projects::get_team_meta).put(projects::update_team_meta))
         .route("/api/team/leave", post(leave_team))
         .route("/api/team/close", post(close_team))
+        .route("/api/projects", get(projects::list_projects).post(projects::create_project))
+        .route("/api/projects/{id}", axum::routing::put(projects::update_project).delete(projects::delete_project))
+        .route("/api/projects/{id}/members", get(projects::list_project_members).post(projects::upsert_project_member))
+        .route("/api/projects/{id}/members/{user_id}", delete(projects::remove_project_member))
         .route("/api/logout", post(logout))
         .route("/api/members/{id}", post(update_member).delete(delete_member))
         .route("/api/me", get(me))
@@ -1378,7 +1544,7 @@ mod tests {
         assert!(cap["context"]["diff"]["summary"].as_str().unwrap().contains("+hello"));
 
         // 列表返回轻量结构（无长 diff.summary，但保留 has_summary 与计数）
-        let listed = list_capsules(State(h.clone()), receiver.clone(), Query(BoxQuery { b: Some("inbox".into()) })).await.unwrap();
+        let listed = list_capsules(State(h.clone()), receiver.clone(), Query(BoxQuery { b: Some("inbox".into()), project_id: None })).await.unwrap();
         let row = &listed["capsules"][0];
         assert_eq!(row["context"]["diff"]["total_files"], 2);
         assert_eq!(row["context"]["diff"]["has_summary"], true);
@@ -1759,21 +1925,21 @@ mod tests {
 
         // 2. 参数校验与权限校验
         assert_eq!(
-            create_invite(State(h.clone()), member.clone(), Json(InviteReq { role: "member".into(), max_uses: 1, ttl_hours: 24 }))
+            create_invite(State(h.clone()), member.clone(), Json(InviteReq { role: "member".into(), max_uses: 1, ttl_hours: 24, project_ids: vec![] }))
                 .await
                 .unwrap_err()
                 .0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 0, ttl_hours: 24 }))
+            create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 0, ttl_hours: 24, project_ids: vec![] }))
                 .await
                 .unwrap_err()
                 .0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 5, ttl_hours: 1000 }))
+            create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 5, ttl_hours: 1000, project_ids: vec![] }))
                 .await
                 .unwrap_err()
                 .0,
@@ -1781,7 +1947,7 @@ mod tests {
         );
 
         // 3. 创建指定次数与有效期的邀请码，并在列表核对状态
-        let created = create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "admin".into(), max_uses: 2, ttl_hours: 48 }))
+        let created = create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "admin".into(), max_uses: 2, ttl_hours: 48, project_ids: vec![] }))
             .await
             .unwrap();
         let code = created["invite"]["code"].as_str().unwrap().to_string();
@@ -1825,7 +1991,7 @@ mod tests {
         let bob = seed(&h, "bob", "admin");
 
         // bob 作为管理员发了一个邀请码，且与 alice 互发了胶囊、同步了任务
-        let bob_inv = create_invite(State(h.clone()), bob.clone(), Json(InviteReq { role: "member".into(), max_uses: 3, ttl_hours: 24 }))
+        let bob_inv = create_invite(State(h.clone()), bob.clone(), Json(InviteReq { role: "member".into(), max_uses: 3, ttl_hours: 24, project_ids: vec![] }))
             .await
             .unwrap();
         let bob_code = bob_inv["invite"]["code"].as_str().unwrap().to_string();
@@ -1851,6 +2017,7 @@ mod tests {
                     title: "bob task".into(),
                     status: "active".into(),
                     archived: false,
+                    project_id: None,
                     project_name: None,
                     project_remote: None,
                     last_activity_at: now_ms(),
@@ -1872,7 +2039,7 @@ mod tests {
         // 通讯录与团队任务不再包含 bob
         let cts = contacts(State(h.clone()), admin.clone()).await.unwrap();
         assert!(!cts["users"].as_array().unwrap().iter().any(|u| u["id"] == "bob"));
-        let tts = team_tasks(State(h.clone()), admin.clone()).await.unwrap();
+        let tts = team_tasks(State(h.clone()), admin.clone(), Query(TasksQuery::default())).await.unwrap();
         assert!(tts["tasks"].as_array().unwrap().is_empty());
 
         // bob 发出的邀请码自动作废
@@ -1887,7 +2054,7 @@ mod tests {
         assert_eq!(cap_detail["events"][0]["user_name"], "已注销成员");
 
         // 注销后的用户名可被新成员通过新邀请码重新注册
-        let new_inv = create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 1, ttl_hours: 24 }))
+        let new_inv = create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 1, ttl_hours: 24, project_ids: vec![] }))
             .await
             .unwrap();
         let new_code = new_inv["invite"]["code"].as_str().unwrap().to_string();
@@ -1900,5 +2067,310 @@ mod tests {
         .unwrap();
         let rejoined = register(State(h.clone()), Json(rejoin)).await.unwrap();
         assert_eq!(rejoined["user"]["username"], "bob");
+    }
+
+    #[tokio::test]
+    async fn multi_project_isolation_403_and_invite_preauth() {
+        let h = hub();
+        let admin = seed(&h, "owner", "admin");
+
+        let pa = projects::create_project(
+            State(h.clone()),
+            admin.clone(),
+            Json(projects::CreateProjectReq {
+                name: "核心后端".into(),
+                slug: Some("core-api".into()),
+                remote_url: Some("https://git.example.com/org/core-api.git".into()),
+                visibility: Some("private".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let pa_id = pa["project"]["id"].as_str().unwrap().to_string();
+
+        let pb = projects::create_project(
+            State(h.clone()),
+            admin.clone(),
+            Json(projects::CreateProjectReq {
+                name: "财务中台".into(),
+                slug: Some("finance".into()),
+                remote_url: Some("https://git.example.com/org/finance.git".into()),
+                visibility: Some("private".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let pb_id = pb["project"]["id"].as_str().unwrap().to_string();
+
+        let ppub = projects::create_project(
+            State(h.clone()),
+            admin.clone(),
+            Json(projects::CreateProjectReq {
+                name: "公共规范".into(),
+                slug: Some("shared".into()),
+                remote_url: None,
+                visibility: Some("team".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let ppub_id = ppub["project"]["id"].as_str().unwrap().to_string();
+
+        // 邀请码预授权进 core-api
+        let inv_a = create_invite(
+            State(h.clone()),
+            admin.clone(),
+            Json(InviteReq { role: "member".into(), max_uses: 2, ttl_hours: 24, project_ids: vec![pa_id.clone()] }),
+        )
+        .await
+        .unwrap();
+        let code_a = inv_a["invite"]["code"].as_str().unwrap().to_string();
+        assert_eq!(inv_a["invite"]["project_ids"], json!([pa_id]));
+
+        let alice_reg = register(
+            State(h.clone()),
+            Json(serde_json::from_value(json!({"username": "alice", "password": "changeme", "invite_code": code_a})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let alice_id = alice_reg["user"]["id"].as_str().unwrap().to_string();
+        let alice = headers(alice_reg["token"].as_str().unwrap());
+
+        let bob = seed(&h, "bob", "member");
+        let _ = projects::upsert_project_member(
+            State(h.clone()),
+            admin.clone(),
+            Path(pb_id.clone()),
+            Json(projects::AddProjectMemberReq { user_id: "bob".into(), project_role: Some("developer".into()) }),
+        )
+        .await
+        .unwrap();
+
+        // 1. Alice 只能看见 core-api 与公共项目，看不见 finance；?all=1 对非管理员无效
+        let alice_projs = projects::list_projects(
+            State(h.clone()),
+            alice.clone(),
+            Query(projects::ListProjectsQuery { all: Some(true), include_archived: None }),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = alice_projs["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&pa_id.as_str()));
+        assert!(ids.contains(&ppub_id.as_str()));
+        assert!(!ids.contains(&pb_id.as_str()));
+
+        // 非项目成员查看私有项目成员列表返回 403
+        assert_eq!(
+            projects::list_project_members(State(h.clone()), alice.clone(), Path(pb_id.clone()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. 任务同步严格隔离：无权 project_id 与无 project_id 均返 403
+        assert_eq!(
+            sync_tasks(
+                State(h.clone()),
+                alice.clone(),
+                Json(SyncReq {
+                    device: Some("d1".into()),
+                    tasks: vec![SyncTask {
+                        id: "t-bad".into(),
+                        title: "越权任务".into(),
+                        status: "active".into(),
+                        archived: false,
+                        project_id: Some(pb_id.clone()),
+                        project_name: Some("财务中台".into()),
+                        project_remote: None,
+                        last_activity_at: now_ms(),
+                    }],
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            sync_tasks(
+                State(h.clone()),
+                alice.clone(),
+                Json(SyncReq {
+                    device: Some("d1".into()),
+                    tasks: vec![SyncTask {
+                        id: "t-unmapped".into(),
+                        title: "私仓任务".into(),
+                        status: "active".into(),
+                        archived: false,
+                        project_id: None,
+                        project_name: Some("私仓".into()),
+                        project_remote: None,
+                        last_activity_at: now_ms(),
+                    }],
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 合法同步至各自授权项目
+        let _ = sync_tasks(
+            State(h.clone()),
+            alice.clone(),
+            Json(SyncReq {
+                device: Some("d1".into()),
+                tasks: vec![SyncTask {
+                    id: "t-a1".into(),
+                    title: "核心接口改造".into(),
+                    status: "active".into(),
+                    archived: false,
+                    project_id: Some(pa_id.clone()),
+                    project_name: Some("核心后端".into()),
+                    project_remote: None,
+                    last_activity_at: now_ms(),
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = sync_tasks(
+            State(h.clone()),
+            bob.clone(),
+            Json(SyncReq {
+                device: Some("d2".into()),
+                tasks: vec![SyncTask {
+                    id: "t-b1".into(),
+                    title: "财务对账".into(),
+                    status: "active".into(),
+                    archived: false,
+                    project_id: Some(pb_id.clone()),
+                    project_name: Some("财务中台".into()),
+                    project_remote: None,
+                    last_activity_at: now_ms(),
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Bob 查询 core-api 任务被 403；默认列表仅见 finance
+        assert_eq!(
+            team_tasks(State(h.clone()), bob.clone(), Query(TasksQuery { project_id: Some(pa_id.clone()) }))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let bob_tasks = team_tasks(State(h.clone()), bob.clone(), Query(TasksQuery::default())).await.unwrap();
+        let bob_tids: Vec<&str> = bob_tasks["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(bob_tids, vec!["t-b1"]);
+
+        // 3. 胶囊严格隔离：接收人不在项目内返 403；移除项目成员后历史项目胶囊即刻不可读
+        assert_eq!(
+            create_capsule(
+                State(h.clone()),
+                alice.clone(),
+                Json(serde_json::from_value(json!({"to_user": "bob", "title": "跨项目接力", "project_id": pa_id})).unwrap()),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let _ = projects::upsert_project_member(
+            State(h.clone()),
+            admin.clone(),
+            Path(pa_id.clone()),
+            Json(projects::AddProjectMemberReq { user_id: "bob".into(), project_role: Some("developer".into()) }),
+        )
+        .await
+        .unwrap();
+        let cap = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"to_user": "bob", "title": "项目内接力", "project_id": pa_id})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let cap_id = cap["capsule"]["id"].as_str().unwrap().to_string();
+        assert_eq!(cap["capsule"]["project_id"], pa_id);
+
+        // 移除 Bob 后 Bob 既查不到该胶囊详情也看不到列表
+        let _ = projects::remove_project_member(State(h.clone()), admin.clone(), Path((pa_id.clone(), "bob".into())))
+            .await
+            .unwrap();
+        assert_eq!(
+            get_capsule(State(h.clone()), bob.clone(), Path(cap_id.clone())).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        let bob_inbox = list_capsules(State(h.clone()), bob.clone(), Query(BoxQuery { b: Some("inbox".into()), project_id: None }))
+            .await
+            .unwrap();
+        assert!(bob_inbox["capsules"].as_array().unwrap().is_empty());
+
+        // Alice 仍在项目内，仍可查看
+        let alice_cap = get_capsule(State(h.clone()), alice.clone(), Path(cap_id)).await.unwrap();
+        assert_eq!(alice_cap["capsule"]["from_user"], alice_id);
+    }
+
+    #[test]
+    fn legacy_single_team_db_migrates_to_default_project_losslessly() {
+        let dir = std::env::temp_dir().join(format!("dp-hub-legacy-m1-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("hub.db");
+
+        // 构造 M1 之前的旧库结构与数据（无 hub_projects / project_id / project_ids_json / team_meta）
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(ACCESS_SCHEMA).unwrap();
+            conn.execute_batch(feishu::FEISHU_SCHEMA).unwrap();
+            conn.execute("INSERT INTO users VALUES ('u1','owner','管理员','hash','admin',10,NULL)", []).unwrap();
+            conn.execute("INSERT INTO users VALUES ('u2','alice','爱丽丝','hash','member',20,NULL)", []).unwrap();
+            conn.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,status,created_at,updated_at) VALUES ('c1',1,'u1','u2','旧胶囊','内容','open',100,100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO team_tasks(user_id,id,title,status,archived,last_activity_at,updated_at) VALUES ('u2','t1','旧任务','active',0,200,200)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 启动升级
+        let h = Hub::open(&db_path).unwrap();
+        let db = h.db();
+        let (team_id, team_name) = projects::load_team_meta(&db).unwrap();
+        assert!(!team_id.is_empty());
+        assert_eq!(team_name, "我的团队");
+
+        let (def_id, def_slug): (String, String) = db
+            .query_row("SELECT id, slug FROM hub_projects", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(def_slug, "default");
+
+        let member_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM hub_project_members WHERE project_id=?1", [&def_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(member_count, 2);
+
+        let cap_pid: String = db.query_row("SELECT project_id FROM capsules WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        let task_pid: String = db.query_row("SELECT project_id FROM team_tasks WHERE id='t1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(cap_pid, def_id);
+        assert_eq!(task_pid, def_id);
+
+        drop(db);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

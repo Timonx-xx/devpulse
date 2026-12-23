@@ -209,4 +209,11 @@ ALTER TABLE feishu_items ADD COLUMN table_id TEXT;
 ALTER TABLE feishu_items ADD COLUMN table_name TEXT;
 CREATE INDEX idx_feishu_items_table ON feishu_items(binding_id, table_id, updated_at DESC);
 "#,
+    // 0006 —— 团队空间标识与中心项目映射（M1：一团队多项目 + 一人多团队）
+    r#"
+ALTER TABLE spaces ADD COLUMN team_id TEXT;
+ALTER TABLE projects ADD COLUMN hub_project_id TEXT;
+CREATE UNIQUE INDEX idx_projects_space_hub ON projects(space_id, hub_project_id) WHERE hub_project_id IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX idx_spaces_kind_hub ON spaces(kind, hub_url) WHERE deleted_at IS NULL;
+"#,
 ];

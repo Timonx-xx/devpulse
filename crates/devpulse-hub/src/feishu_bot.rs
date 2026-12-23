@@ -204,10 +204,12 @@ pub async fn status(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let mut st = db.prepare(
         "SELECT d.id, d.target_user_id, COALESCE(u.display_name, '已注销成员'), d.sender_name,
                 d.chat_type, d.chat_name, d.project_hint, d.prompt, d.status, d.task_title,
-                d.branch, d.created_at, d.updated_at
+                d.branch, d.created_at, d.updated_at, d.project_id, hp.name
          FROM feishu_dispatches d
          LEFT JOIN users u ON u.id = d.target_user_id
-         WHERE (?1 = 'admin' OR d.target_user_id = ?2)
+         LEFT JOIN hub_projects hp ON hp.id = d.project_id
+         WHERE (?1 = 'admin' OR (d.target_user_id = ?2
+                AND (d.project_id IS NULL OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=d.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?2))))))
          ORDER BY d.created_at DESC
          LIMIT 20",
     )?;
@@ -227,6 +229,8 @@ pub async fn status(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
                 "branch": r.get::<_, Option<String>>(10)?,
                 "created_at": r.get::<_, i64>(11)?,
                 "updated_at": r.get::<_, i64>(12)?,
+                "project_id": r.get::<_, Option<String>>(13)?,
+                "project_name": r.get::<_, Option<String>>(14)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -445,9 +449,10 @@ pub async fn pending_dispatches(State(hub): State<Hub>, headers: HeaderMap) -> A
     let user = hub.auth_db(&db, &headers)?;
     let mut st = db.prepare(
         "SELECT id, sender_open_id, sender_name, chat_id, chat_type, chat_name,
-                message_id, parent_id, parent_task_id, project_hint, force_new, prompt, created_at
+                message_id, parent_id, parent_task_id, project_hint, force_new, prompt, created_at, project_id
          FROM feishu_dispatches
          WHERE target_user_id = ?1 AND status = 'queued'
+           AND (project_id IS NULL OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))
          ORDER BY created_at ASC
          LIMIT 20",
     )?;
@@ -467,6 +472,7 @@ pub async fn pending_dispatches(State(hub): State<Hub>, headers: HeaderMap) -> A
                 "force_new": r.get::<_, i64>(10)? != 0,
                 "prompt": r.get::<_, String>(11)?,
                 "created_at": r.get::<_, i64>(12)?,
+                "project_id": r.get::<_, Option<String>>(13)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -903,6 +909,32 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         return;
     }
 
+    // 若携带 #项目名 且匹配到团队中心项目，强制校验目标成员具备该项目权限
+    let mut resolved_project_id: Option<String> = None;
+    if let Some(ref hint) = project_hint {
+        let matched = {
+            let db = hub.db();
+            crate::projects::find_project_by_hint(&db, hint).ok().flatten()
+        };
+        if let Some((hp_id, hp_name)) = matched {
+            let allowed = {
+                let db = hub.db();
+                crate::projects::can_access_project(&db, &target_uid, &hp_id).unwrap_or(false)
+            };
+            if !allowed {
+                let card = CardOut {
+                    title: Some(format!("无权派活至项目 `{hp_name}`")),
+                    template: CardTemplate::Orange,
+                    markdown: format!("成员 **{target_name}** 不在项目 `{hp_name}` 成员列表中，已按项目资产隔离策略拦截本次派活。"),
+                    ..Default::default()
+                };
+                let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+                return;
+            }
+            resolved_project_id = Some(hp_id);
+        }
+    }
+
     let _ = api.add_glance_reaction(&msg.message_id).await;
 
     let dispatch_id = new_id();
@@ -935,9 +967,9 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         .execute(
             "INSERT OR IGNORE INTO feishu_dispatches
              (id, target_user_id, sender_open_id, sender_name, chat_id, chat_type, chat_name,
-              message_id, parent_id, parent_task_id, reply_card_id, project_hint, force_new, prompt,
+              message_id, parent_id, parent_task_id, reply_card_id, project_id, project_hint, force_new, prompt,
               status, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'queued',?15,?15)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'queued',?16,?16)",
             params![
                 dispatch_id,
                 target_uid,
@@ -950,6 +982,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
                 msg.parent_id,
                 if force_new { None } else { parent_task_id },
                 reply_card_id,
+                resolved_project_id,
                 project_hint,
                 if force_new { 1 } else { 0 },
                 prompt,
@@ -1284,5 +1317,81 @@ mod tests {
             .query_row("SELECT status FROM feishu_dispatches WHERE id=?1", [&did], |r| r.get(0))
             .unwrap();
         assert_eq!(st, "completed");
+    }
+
+    #[tokio::test]
+    async fn feishu_dispatch_blocks_unauthorized_project_and_allows_authorized() {
+        let (hub, admin_h, bob_h) = make_hub_with_members();
+        let api = FeishuBotApi::with_base("cli_team", "sec_team", Brand::Feishu, "http://127.0.0.1:9");
+        let created = crate::projects::create_project(
+            State(hub.clone()),
+            admin_h.clone(),
+            Json(crate::projects::CreateProjectReq {
+                name: "机密项目".into(),
+                slug: Some("secret-app".into()),
+                remote_url: None,
+                visibility: Some("private".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let pid = created["project"]["id"].as_str().unwrap().to_string();
+
+        // Bob 不在 secret-app 中 -> 被拦截，不生成派活
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_sec_1".into(),
+                message_id: "om_sec_1".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_g".into(), kind: ChatKind::Group, name: Some("群".into()) },
+                sender_open_id: "ou_admin".into(),
+                sender_name: Some("管理员".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: "#secret-app 修复权限".into(),
+                mentions_bot: true,
+                reply_to_bot: false,
+                other_mentions: vec![MentionInfo { key: "@_u".into(), open_id: "ou_bob".into(), name: "小博".into() }],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        let pend0 = pending_dispatches(State(hub.clone()), bob_h.clone()).await.unwrap();
+        assert!(pend0["dispatches"].as_array().unwrap().is_empty());
+
+        // 把 Bob 加入 secret-app 后再次派活成功并携带 project_id
+        let _ = crate::projects::upsert_project_member(
+            State(hub.clone()),
+            admin_h,
+            Path(pid.clone()),
+            Json(crate::projects::AddProjectMemberReq { user_id: "u_bob".into(), project_role: Some("developer".into()) }),
+        )
+        .await
+        .unwrap();
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_sec_2".into(),
+                message_id: "om_sec_2".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_g".into(), kind: ChatKind::Group, name: Some("群".into()) },
+                sender_open_id: "ou_admin".into(),
+                sender_name: Some("管理员".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: "#secret-app 修复权限".into(),
+                mentions_bot: true,
+                reply_to_bot: false,
+                other_mentions: vec![MentionInfo { key: "@_u".into(), open_id: "ou_bob".into(), name: "小博".into() }],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        let pend1 = pending_dispatches(State(hub.clone()), bob_h).await.unwrap();
+        assert_eq!(pend1["dispatches"].as_array().unwrap().len(), 1);
+        assert_eq!(pend1["dispatches"][0]["project_id"], pid);
     }
 }

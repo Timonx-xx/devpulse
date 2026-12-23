@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
-import { actions, toast, toastError, useStore, type View } from "../store";
+import { actions, activeSpaceOf, activeTeamOf, localSpaceOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
 import { clampSide, layout, sideHidden, SIDE, useLayout } from "../layout";
 import { clock, useNow } from "../time";
 import { Icon, type IconName } from "./Icon";
@@ -22,10 +22,16 @@ function bucketOf(t: Task): Bucket {
 }
 
 export function Sidebar() {
-  const tasks = useStore((s) => s.tasks);
+  const tasks = useStore(scopedTasksOf);
   const view = useStore((s) => s.view);
   const unread = useStore((s) => s.unread);
-  const projects = useStore((s) => s.projects);
+  const projects = useStore(scopedProjectsOf);
+  const activeSpace = useStore(activeSpaceOf);
+  const activeTeam = useStore(activeTeamOf);
+  const localSpace = useStore(localSpaceOf);
+  const hubSpaces = useStore((s) => s.hubSpaces);
+  const [spaceMenuOpen, setSpaceMenuOpen] = useState(false);
+  const spaceBtnRef = useRef<HTMLButtonElement>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [doneExpanded, setDoneExpanded] = useState(false);
   const [menu, setMenu] = useState<{ task: Task; x: number; y: number } | null>(null);
@@ -58,7 +64,7 @@ export function Sidebar() {
     return g;
   }, [tasks, filter]);
 
-  const isSel = (v: View) => v.kind === view.kind;
+  const isSel = (v: View) => v.kind === view.kind && !(v.kind === "team" && view.kind === "team" && view.connect);
   const nav = (v: View, label: string, icon: IconName, dot?: boolean) => (
     <button className={"nav" + (isSel(v) ? " sel" : "")} aria-current={isSel(v) ? "page" : undefined} onClick={() => actions.go(v)}>
       <Icon name={icon} />
@@ -66,6 +72,7 @@ export function Sidebar() {
       {dot && <span className="dot dot-w" />}
     </button>
   );
+  const inTeam = activeSpace?.kind === "team";
   const projectName = (id: string | null) => projects.find((p) => p.id === id)?.name;
 
   const placeOf = (t: Task) => (t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务");
@@ -83,6 +90,25 @@ export function Sidebar() {
         <button className={"btn icon ghost side-search" + (searching ? " on" : "")} title="筛选任务" aria-label="筛选任务" aria-expanded={searching} onClick={() => { setFilter(""); setSearching(!searching); }}><Icon name="search" /></button>
       </div>
       <div className="side-top">
+        <button
+          ref={spaceBtnRef}
+          type="button"
+          className={"space-sw" + (inTeam ? " is-team" : "")}
+          aria-haspopup="menu"
+          aria-expanded={spaceMenuOpen}
+          title={inTeam ? `当前团队：${activeSpace?.name}（点击切换个人或团队空间）` : "当前为个人空间（点击切换或加入团队）"}
+          onClick={() => setSpaceMenuOpen((v) => !v)}
+        >
+          <span className="space-sw-ic"><Icon name={inTeam ? "team" : "device"} size={14} /></span>
+          <span className="space-sw-t">
+            <span className="space-sw-name">{activeSpace?.name ?? "个人空间"}</span>
+            <span className="space-sw-sub">
+              {inTeam ? (activeTeam?.connected ? "团队 · 已连接" : "团队 · 未连接") : "本地个人空间"}
+            </span>
+          </span>
+          {inTeam && <span className={"dot " + (activeTeam?.connected ? "dot-ok" : "dot-w")} />}
+          <Icon name="chevUD" size={13} className="space-sw-chev" />
+        </button>
         <div className="nav-list">
           <button className={"nav" + (view.kind === "new" ? " sel" : "")} onClick={() => actions.go({ kind: "new" })}>
             <Icon name="plus" />
@@ -91,9 +117,14 @@ export function Sidebar() {
           {nav({ kind: "overview" }, "概览", "overview", groups.attention.length > 0)}
           {nav({ kind: "git" }, "代码与分支", "branch")}
           {nav({ kind: "docs" }, "项目知识库", "book")}
-          {nav({ kind: "capsules" }, "协作胶囊", "relay")}
           {nav({ kind: "feishu" }, "飞书文档", "link", feishuMentions > 0)}
-          {nav({ kind: "team" }, "团队", "team")}
+          {inTeam && (
+            <>
+              <div className="side-label side-label-team">团队协同</div>
+              {nav({ kind: "capsules" }, "协作胶囊", "relay")}
+              {nav({ kind: "team" }, "团队管理", "team")}
+            </>
+          )}
         </div>
         {!searching ? <div className="side-label">任务</div> : <label className="side-filter">
           <Icon name="search" size={14} />
@@ -164,6 +195,47 @@ export function Sidebar() {
       </div>
       {hovered && <TaskHoverCard task={hovered} el={hover.target!.el} project={placeOf(hovered)} now={now} />}
       {menu && <TaskMenu {...menu} onClose={() => setMenu(null)} />}
+      {spaceMenuOpen && spaceBtnRef.current && (
+        <Menu anchor={{ el: spaceBtnRef.current }} onClose={() => setSpaceMenuOpen(false)}>
+          {localSpace && (
+            <MenuItem
+              icon={activeSpace?.id === localSpace.id ? "check" : "device"}
+              onClick={() => {
+                setSpaceMenuOpen(false);
+                actions.selectSpace(localSpace.id);
+              }}
+            >
+              个人空间
+            </MenuItem>
+          )}
+          {hubSpaces.length > 0 && <hr />}
+          {hubSpaces.map((hs) => (
+            <MenuItem
+              key={hs.space_id}
+              icon={activeSpace?.id === hs.space_id ? "check" : "team"}
+              onClick={() => {
+                setSpaceMenuOpen(false);
+                actions.selectSpace(hs.space_id);
+              }}
+            >
+              <span className="space-menu-item">
+                <span>{hs.name}</span>
+                <span className={"dot " + (hs.connected ? "dot-ok" : "dot-w")} />
+              </span>
+            </MenuItem>
+          ))}
+          <hr />
+          <MenuItem
+            icon="plus"
+            onClick={() => {
+              setSpaceMenuOpen(false);
+              actions.enterNewTeamConnect();
+            }}
+          >
+            加入或部署团队…
+          </MenuItem>
+        </Menu>
+      )}
     </aside>
   );
 }

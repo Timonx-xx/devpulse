@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { api, timeAgo, type BranchInfo, type CommitInfo, type GitOverview, type HookFinding, errText } from "../api";
-import { toast, toastError, useStore } from "../store";
+import { scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { Menu, MenuItem, type Anchor } from "../components/Menu";
 import { Avatar } from "../components/Status";
@@ -120,7 +120,8 @@ function dayName(ms: number) {
 const hm = (ms: number) => new Date(ms).toTimeString().slice(0, 5);
 
 export function GitPage({ initialProject }: { initialProject?: string }) {
-  const projects = useStore((s) => s.projects);
+  const allSpaceProjects = useStore(scopedProjectsOf);
+  const projects = useMemo(() => allSpaceProjects.filter((p) => !!p.local_path), [allSpaceProjects]);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.gitProject") ?? "");
   const [ov, setOv] = useState<GitOverview | null>(null);
   const [error, setError] = useState<string | null>(null);

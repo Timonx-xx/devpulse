@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { agentDisplayName } from "../agent";
 import { api, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
-import { actions, onPulse, toastError, useStore, type Live } from "../store";
+import { actions, activeTeamOf, onPulse, scopedProjectsOf, scopedTasksOf, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
 import { Avatar, STATUS_TEXT } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
@@ -17,7 +17,7 @@ const VIEWS = [["live", "实时"], ["usage", "用量"], ["limits", "额度"]] as
 export function OverviewPage() {
   const [view, setView] = useState<(typeof VIEWS)[number][0]>("live");
   const [usageState, setUsageState] = useState<UsageViewState>(USAGE_INITIAL_STATE);
-  const projects = useStore((s) => s.projects);
+  const projects = useStore(scopedProjectsOf);
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const localId = useStore((s) => s.deviceId);
@@ -64,8 +64,9 @@ function stepOf(l: Live | undefined): string | null {
 }
 
 function LiveView() {
-  const allTasks = useStore((s) => s.tasks);
-  const projects = useStore((s) => s.projects);
+  const allTasks = useStore(scopedTasksOf);
+  const projects = useStore(scopedProjectsOf);
+  const activeTeam = useStore(activeTeamOf);
   const briefs = useStore((s) => s.briefs);
   const devices = useStore((s) => s.devices);
   const localId = useStore((s) => s.deviceId);
@@ -76,18 +77,32 @@ function LiveView() {
   const activeAgentId = (settings?.default_agent && enabledAgents.some((a) => a.id === settings.default_agent)) ? settings.default_agent : enabledAgents[0]?.id ?? "codex";
   const agentLabel = enabledAgents.length > 1 ? `${agentDisplayName(activeAgentId, agents)} +${enabledAgents.length - 1}` : agentDisplayName(activeAgentId, agents);
   const { models } = useModels(activeAgentId);
-  const [hub, setHub] = useState<HubState | null>(null);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [team, setTeam] = useState<any[]>([]);
   const [pick, setPick] = useState<Pick>(null);
+  const hub: HubState | null = activeTeam
+    ? {
+        space_id: activeTeam.space_id,
+        team_id: activeTeam.team_id,
+        name: activeTeam.name,
+        url: activeTeam.url,
+        connected: activeTeam.connected,
+        share_tasks: activeTeam.share_tasks,
+        user: activeTeam.user,
+      }
+    : null;
   useEffect(() => onPulse((p) => { if (p.kind === "sync") api.syncStatus().then(setSync).catch(() => {}); }), []);
   useEffect(() => {
     api.syncStatus().then(setSync).catch(() => {});
-    api.hubState().then((h) => {
-      setHub(h);
-      if (h.connected) api.hub("GET", "/api/tasks").then((r) => setTeam(r.tasks ?? [])).catch(() => {});
-    }).catch(() => {});
   }, []);
+  useEffect(() => {
+    setPick(null);
+    if (activeTeam?.connected) {
+      api.hub("GET", "/api/tasks", undefined, activeTeam.space_id).then((r) => setTeam(r.tasks ?? [])).catch(() => setTeam([]));
+    } else {
+      setTeam([]);
+    }
+  }, [activeTeam?.space_id, activeTeam?.connected]);
 
   const tasks = allTasks.filter((t) => !t.archived_at);
   const shown = tasks.filter((t) => !pick || (pick.kind === "project" ? t.project_id === pick.id : briefs[t.id]?.exec_device === pick.id));

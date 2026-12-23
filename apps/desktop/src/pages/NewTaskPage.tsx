@@ -3,7 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
 import { api, type CodexProbe, type DocsState, type KbEntry } from "../api";
-import { actions, getState, toast, toastError, useStore } from "../store";
+import { actions, activeSpaceOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
@@ -17,8 +17,10 @@ export async function addProjectFlow(): Promise<string | null> {
   const dir = await open({ directory: true, multiple: false, title: "选择项目目录（git 仓库）" });
   if (!dir || Array.isArray(dir)) return null;
   try {
-    const settings = getState().settings ?? await api.getSettings().catch(() => null);
-    const p = await api.addProject(dir);
+    const st = getState();
+    const activeSpace = activeSpaceOf(st);
+    const settings = st.settings ?? await api.getSettings().catch(() => null);
+    const p = await api.addProject(dir, activeSpace?.id ?? null);
     await actions.refreshProjects();
     if (settings?.auto_scaffold_kb) {
       toast("已添加项目", `${p.name}（已按设置自动检查并补齐 .ai 与 docs 骨架）`, "success");
@@ -59,7 +61,9 @@ export function NewTaskPage({
   fromCapsule?: { no: number; title: string; note?: string };
   fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
 }) {
-  const projects = useStore((s) => s.projects);
+  const spaceProjects = useStore(scopedProjectsOf);
+  const activeSpace = useStore(activeSpaceOf);
+  const projects = useMemo(() => spaceProjects.filter((p) => !!p.local_path), [spaceProjects]);
   const agents = useStore((s) => s.agents);
   const discovered = useStore((s) => s.discoveredAgents);
   const settings = useStore((s) => s.settings);
@@ -182,6 +186,7 @@ export function NewTaskPage({
         {
           title: fromCapsule ? `#H-${fromCapsule.no} ${fromCapsule.title}` : fromFeishu ? fromFeishu.title : null,
           project_id: scratch ? null : projectId,
+          space_id: activeSpace?.id ?? null,
           scratch,
           in_place: inPlace,
           base_ref: !scratch && !inPlace ? baseRef : null,

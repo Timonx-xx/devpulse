@@ -57,13 +57,39 @@ impl fmt::Display for SecretString {
     }
 }
 
-/// 存储在加密保险箱内的全部飞书敏感凭据。
+/// 单个团队空间（`space_id`）对应的 Hub 会话凭据。
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct HubSessionSecret {
+    pub hub_url: String,
+    pub hub_token: String,
+}
+
+impl Drop for HubSessionSecret {
+    fn drop(&mut self) {
+        self.hub_token.zeroize();
+    }
+}
+
+impl fmt::Debug for HubSessionSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubSessionSecret")
+            .field("hub_url", &self.hub_url)
+            .field("hub_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// 存储在加密保险箱内的全部飞书与团队中心敏感凭据。
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct FeishuSecrets {
+    /// 旧版单团队兼容字段（启动迁移至 `hub_sessions` 后清空）。
     #[serde(default)]
     pub hub_token: Option<String>,
     #[serde(default)]
     pub hub_url: Option<String>,
+    /// 多团队空间会话字典（key = `space_id`）。
+    #[serde(default)]
+    pub hub_sessions: std::collections::BTreeMap<String, HubSessionSecret>,
     #[serde(default)]
     pub app_secret: Option<String>,
     #[serde(default)]
@@ -79,6 +105,10 @@ pub struct FeishuSecrets {
 impl Drop for FeishuSecrets {
     fn drop(&mut self) {
         self.hub_token.zeroize();
+        for sess in self.hub_sessions.values_mut() {
+            sess.hub_token.zeroize();
+        }
+        self.hub_sessions.clear();
         if let Some(s) = self.app_secret.as_mut() {
             s.zeroize();
         }
@@ -97,6 +127,7 @@ impl Drop for FeishuSecrets {
 impl fmt::Debug for FeishuSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FeishuSecrets")
+            .field("hub_sessions_count", &self.hub_sessions.len())
             .field("app_secret", &self.app_secret.as_ref().map(|_| "[REDACTED]"))
             .field("bot_app_secret", &self.bot_app_secret.as_ref().map(|_| "[REDACTED]"))
             .field("user_access_token", &self.user_access_token.as_ref().map(|_| "[REDACTED]"))
@@ -187,6 +218,7 @@ impl SecretVault {
                 ]
                     .into_iter()
                     .flatten()
+                    .chain(s.hub_sessions.values().map(|hs| hs.hub_token.as_str()))
             {
                 if secret.len() >= 6 {
                     out = out.replace(secret, "[REDACTED]");
@@ -446,6 +478,7 @@ mod tests {
             .save(&FeishuSecrets {
                 hub_token: None,
                 hub_url: None,
+                hub_sessions: Default::default(),
                 app_secret: Some(secret.into()),
                 bot_app_secret: None,
                 user_access_token: Some(tok.into()),
@@ -487,6 +520,36 @@ mod tests {
         assert!(vault.load().is_err());
         assert!(vault.update(|v| v.hub_token = None).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_stores_multiple_team_hub_sessions_and_redacts_all_tokens() {
+        let dir = std::env::temp_dir().join(format!("dp-feishu-multi-hub-{}", devpulse_core::ids::new_id()));
+        let vault = SecretVault::new(&dir);
+        let tok_a = "dph_team_a_super_secret_token_111";
+        let tok_b = "dph_team_b_super_secret_token_222";
+        vault
+            .update(|s| {
+                s.hub_sessions.insert(
+                    "space-a".into(),
+                    HubSessionSecret { hub_url: "https://hub-a.example.com".into(), hub_token: tok_a.into() },
+                );
+                s.hub_sessions.insert(
+                    "space-b".into(),
+                    HubSessionSecret { hub_url: "https://hub-b.example.com".into(), hub_token: tok_b.into() },
+                );
+            })
+            .unwrap();
+        let loaded = vault.load().unwrap();
+        assert_eq!(loaded.hub_sessions.len(), 2);
+        assert_eq!(loaded.hub_sessions["space-a"].hub_token, tok_a);
+        assert_eq!(loaded.hub_sessions["space-b"].hub_token, tok_b);
+        assert!(!format!("{loaded:?}").contains(tok_a));
+        assert!(!format!("{loaded:?}").contains(tok_b));
+        let clean = vault.redact(&format!("err a={tok_a} b={tok_b}"));
+        assert!(!clean.contains(tok_a));
+        assert!(!clean.contains(tok_b));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

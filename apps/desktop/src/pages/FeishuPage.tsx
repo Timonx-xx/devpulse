@@ -12,7 +12,7 @@ import {
   type FeishuItemStatus,
   type FeishuItemType,
 } from "../api";
-import { actions, toast, toastError, useStore } from "../store";
+import { actions, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
@@ -39,7 +39,7 @@ function itemTableLabel(it: FeishuItem): string {
 }
 
 export function FeishuPage({ initialProject }: { initialProject?: string }) {
-  const projects = useStore((s) => s.projects);
+  const projects = useStore(scopedProjectsOf);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.feishuProject") ?? "");
   const [cfg, setCfg] = useState<FeishuConfigView | null>(null);
   const [bindings, setBindings] = useState<FeishuBinding[]>([]);

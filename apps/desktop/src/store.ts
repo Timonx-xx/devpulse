@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
 
 export type View =
   | {
@@ -17,7 +17,7 @@ export type View =
   | { kind: "docs"; projectId?: string; path?: string }
   | { kind: "capsules" }
   | { kind: "feishu"; projectId?: string }
-  | { kind: "team" }
+  | { kind: "team"; connect?: boolean }
   | { kind: "settings"; pane?: string };
 
 export interface Live {
@@ -43,6 +43,9 @@ interface State {
   /** 设备 ID → 显示名（本机与已同步设备） */
   devices: Record<string, string>;
   deviceId: string | null;
+  spaces: Space[];
+  hubSpaces: HubSpaceState[];
+  activeSpaceId: string | null;
   projects: ProjectView[];
   view: View;
   details: Record<string, TaskDetail>;
@@ -71,6 +74,9 @@ let state: State = {
   agentUpgrading: {},
   devices: {},
   deviceId: null,
+  spaces: [],
+  hubSpaces: [],
+  activeSpaceId: localStorage.getItem("dp.activeSpaceId"),
   projects: [],
   view: { kind: "new" },
   details: {},
@@ -106,6 +112,41 @@ export function useStore<T>(sel: (s: State) => T): T {
 }
 
 export const getState = () => state;
+
+export function localSpaceOf(s: State): Space | undefined {
+  return s.spaces.find((sp) => sp.kind === "local");
+}
+
+export function activeSpaceOf(s: State): Space | undefined {
+  if (s.activeSpaceId) {
+    const hit = s.spaces.find((sp) => sp.id === s.activeSpaceId);
+    if (hit) return hit;
+  }
+  return localSpaceOf(s) ?? s.spaces[0];
+}
+
+export function activeTeamOf(s: State): HubSpaceState | null {
+  const sp = activeSpaceOf(s);
+  if (!sp || sp.kind !== "team") return null;
+  return s.hubSpaces.find((h) => h.space_id === sp.id) ?? null;
+}
+
+export function scopedProjectsOf(s: State): ProjectView[] {
+  const sp = activeSpaceOf(s);
+  if (!sp) return s.projects;
+  return s.projects.filter((p) => p.space_id === sp.id);
+}
+
+export function scopedTasksOf(s: State): Task[] {
+  const sp = activeSpaceOf(s);
+  if (!sp) return s.tasks;
+  return s.tasks.filter((t) => t.space_id === sp.id);
+}
+
+function resolveActiveSpaceId(spaces: Space[], current: string | null): string | null {
+  if (current && spaces.some((sp) => sp.id === current)) return current;
+  return spaces.find((sp) => sp.kind === "local")?.id ?? spaces[0]?.id ?? null;
+}
 
 function emptyLive(): Live {
   return { deltas: {}, running: {}, plan: null, diffTick: 0 };
@@ -145,8 +186,24 @@ export const onQuota = (f: () => void) => { quotaSubs.add(f); return () => { quo
 
 export const actions = {
   async refresh() {
-    const [tasks, projects, pending] = await Promise.all([api.listTasks(), api.listProjects(), api.pendingApprovals()]);
-    set({ tasks, projects, pendingApprovals: new Set(pending) });
+    const [tasks, projects, pending, spaces, hubSpaces] = await Promise.all([
+      api.listTasks(),
+      api.listProjects(),
+      api.pendingApprovals(),
+      api.listSpaces().catch(() => state.spaces),
+      api.hubSpaces().catch(() => state.hubSpaces),
+    ]);
+    const activeSpaceId = resolveActiveSpaceId(spaces, state.activeSpaceId);
+    if (activeSpaceId) localStorage.setItem("dp.activeSpaceId", activeSpaceId);
+    const activeSpace = spaces.find((sp) => sp.id === activeSpaceId);
+    let nextView = state.view;
+    if (
+      activeSpace?.kind !== "team" &&
+      (nextView.kind === "capsules" || (nextView.kind === "team" && !nextView.connect))
+    ) {
+      nextView = { kind: "overview" };
+    }
+    set({ tasks, projects, spaces, hubSpaces, activeSpaceId, view: nextView, pendingApprovals: new Set(pending) });
     await Promise.all([
       loadBriefs(),
       loadDevices(),
@@ -154,6 +211,55 @@ export const actions = {
       api.agentsList().then((agents) => set({ agents })).catch(() => {}),
       api.feishuMentionCount().then((feishuMentions) => set({ feishuMentions })).catch(() => {}),
     ]);
+  },
+  async refreshSpaces() {
+    const [spaces, hubSpaces, projects] = await Promise.all([
+      api.listSpaces(),
+      api.hubSpaces(),
+      api.listProjects(),
+    ]);
+    const activeSpaceId = resolveActiveSpaceId(spaces, state.activeSpaceId);
+    if (activeSpaceId) localStorage.setItem("dp.activeSpaceId", activeSpaceId);
+    const activeSpace = spaces.find((sp) => sp.id === activeSpaceId);
+    let nextView = state.view;
+    if (
+      activeSpace?.kind !== "team" &&
+      (nextView.kind === "capsules" || (nextView.kind === "team" && !nextView.connect))
+    ) {
+      nextView = { kind: "overview" };
+    }
+    set({ spaces, hubSpaces, projects, activeSpaceId, view: nextView });
+    return { spaces, hubSpaces, activeSpaceId };
+  },
+  selectSpace(spaceId: string, nextViewOverride?: View) {
+    const target = state.spaces.find((sp) => sp.id === spaceId);
+    if (!target) return;
+    localStorage.setItem("dp.activeSpaceId", spaceId);
+    let view = nextViewOverride ?? state.view;
+    if (target.kind === "local") {
+      if (view.kind === "capsules" || (view.kind === "team" && !view.connect)) {
+        view = { kind: "overview" };
+      }
+    } else if (view.kind === "team" && view.connect) {
+      view = { kind: "team" };
+    }
+    if (view.kind === "task") {
+      const taskId = view.id;
+      const task = state.tasks.find((t) => t.id === taskId);
+      if (task && task.space_id !== spaceId) {
+        view = { kind: "overview" };
+      }
+    }
+    set({ activeSpaceId: spaceId, view });
+    if (target.kind === "team") {
+      const hs = state.hubSpaces.find((h) => h.space_id === spaceId);
+      if (hs?.connected) {
+        api.hubSyncProjects(spaceId).then(() => actions.refreshProjects()).catch(() => {});
+      }
+    }
+  },
+  enterNewTeamConnect() {
+    set({ view: { kind: "team", connect: true } });
   },
   async refreshAgents() {
     try {

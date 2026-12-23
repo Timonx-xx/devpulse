@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
 import { api, type FileStat, type HookFinding, type TaskDetail, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
-import { actions, liveOf, toast, toastError, useStore } from "../store";
+import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
 import { confirmDialog, promptDialog } from "../components/Modals";
@@ -23,6 +23,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const live = useStore((s) => liveOf(s, taskId));
   const pending = useStore((s) => s.pendingApprovals);
   const projects = useStore((s) => s.projects);
+  const activeTeam = useStore(activeTeamOf);
   const agents = useStore((s) => s.agents);
   const [panel, setPanel] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
@@ -81,7 +82,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             <Icon name="stop" size={12} />停止
           </button>
         )}
-        {!task.scratch && !foreign && (
+        {!task.scratch && !foreign && activeTeam?.connected && (
           <button
             className="btn small"
             title="打包当前任务的分支、提交、改动 Diff 与上下文为结构化胶囊"
@@ -132,6 +133,7 @@ function MoreMenu({ detail }: { detail: TaskDetail }) {
   const task = detail.task;
   const session = detail.sessions[detail.sessions.length - 1];
   const projects = useStore((s) => s.projects);
+  const activeTeam = useStore(activeTeamOf);
   const act = (f: () => Promise<unknown> | void) => async () => {
     setOpen(false);
     try {
@@ -158,7 +160,7 @@ function MoreMenu({ detail }: { detail: TaskDetail }) {
             >
               新上下文继续…
             </MenuItem>
-            {!task.scratch && (
+            {!task.scratch && activeTeam?.connected && (
               <MenuItem icon="relay" onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>发起接力胶囊…</MenuItem>
             )}
             {task.scratch && (

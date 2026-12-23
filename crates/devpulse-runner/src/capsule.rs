@@ -666,6 +666,7 @@ mod tests {
             .create_task(&NewTask {
                 title: Some("实现结构化胶囊".into()),
                 project_id: Some(proj.project.id.clone()),
+                space_id: None,
                 scratch: false,
                 in_place: true,
                 base_ref: None,

@@ -160,8 +160,8 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
           {P.length === 0 && <button className="lm-node p ghost" style={at(RX, cy, RW, 38)} onClick={onAddProject}><Icon name="plus" /><span className="lm-t"><b>添加项目</b></span></button>}
           {allP.length > P.length && <span className="lm-more" style={{ left: RX, width: RW, top: pY(P.length - 1) + 22 }}>还有 {allP.length - P.length} 个项目</span>}
 
-          <button className={"lm-node" + (hubOn ? "" : " ghost") + dim(!pick)} style={at(HUB - NW / 2, ly, NW, 46)} onClick={() => actions.go({ kind: "team" })}>
-            <Icon name="team" size={17} /><span className="lm-t"><b>团队中心</b><small>{hubOn ? "已连接" : "未连接，去设置"}</small></span>
+          <button className={"lm-node" + (hubOn ? "" : " ghost") + dim(!pick)} style={at(HUB - NW / 2, ly, NW, 46)} onClick={() => actions.go({ kind: "team", connect: !hubOn })}>
+            <Icon name="team" size={17} /><span className="lm-t"><b>{hubOn && hub?.name ? hub.name : "团队中心"}</b><small>{hubOn ? "已连接" : "加入或部署团队"}</small></span>
           </button>
           <button className={"lm-node" + (syncOn ? "" : " ghost") + (sync?.last_error ? " bad" : "") + dim(!pick || pick.kind === "device")} style={at(SYNC - NW / 2, ly, NW, 46)} onClick={() => actions.go({ kind: "settings", pane: "sync" })}>
             <Icon name="refresh" size={16} /><span className="lm-t"><b>同步仓</b><small>{!syncOn ? "未启用，去设置" : sync?.last_error ? "上次同步失败" : sync?.last_ok_at ? `${new Date(sync.last_ok_at).toTimeString().slice(0, 5)} 已同步` : "等待首次同步"}</small></span>
