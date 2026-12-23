@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { api, timeAgo, type BranchInfo, type CommitInfo, type GitOverview, type HookFinding, errText } from "../api";
 import { toast, toastError, useStore } from "../store";
 import { confirmDialog, promptDialog } from "../components/Modals";
@@ -6,7 +6,9 @@ import { Menu, MenuItem, type Anchor } from "../components/Menu";
 import { Avatar } from "../components/Status";
 import { DiffView } from "../components/DiffView";
 import { addProjectFlow } from "./NewTaskPage";
-import { Icon } from "../components/Icon";
+import { Icon, type IconName } from "../components/Icon";
+import { GitRunBar } from "../components/GitRunBar";
+import { dismissRun, dismissUndo, runGit, setVisibleRepo, useGitRepo, type GitOpArgs } from "../gitOps";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 
@@ -122,9 +124,8 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.gitProject") ?? "");
   const [ov, setOv] = useState<GitOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [rev, setRev] = useState<string>("");
-  const [lastUndo, setLastUndo] = useState<{ ref: string; label: string; target: string; restore: boolean } | null>(null);
   const [showCommit, setShowCommit] = useState<CommitInfo | null>(null);
   const [sessions, setSessions] = useState(false);
   const [q, setQ] = useState("");
@@ -137,9 +138,13 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
     if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
   }, [projects, pid]);
   const target = `project:${pid}`;
+  const { run: cur, undo, tick } = useGitRepo(target);
+  const busy = cur?.phase === "running";
+  useEffect(() => { setVisibleRepo(target); return () => setVisibleRepo(null); }, [target]);
   const load = async () => {
     if (!pid) return;
     const n = ++seq.current;
+    setLoading(true);
     try {
       const o = await api.gitOverview(target, rev || null, 400, sessions);
       if (n !== seq.current) return;
@@ -149,35 +154,32 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       if (n !== seq.current) return;
       setOv(null);
       setError(errText(e));
+    } finally {
+      if (n === seq.current) setLoading(false);
     }
   };
   useEffect(() => {
     localStorage.setItem("dp.gitProject", pid);
     load();
-  }, [pid, rev, sessions]);
+  }, [pid, rev, sessions, tick]);
 
-  const run = async (label: string, op: Record<string, unknown>) => {
-    setBusy(true);
-    try {
-      let r = await api.gitOp(target, op);
-      if (op.op === "delete_branch" && r.needs_force) {
-        if (!await confirmDialog(`强制删除分支 ${op.branch}？`, <p>{r.message}</p>, { danger: true, okText: "强制删除" })) return;
-        r = await api.gitOp(target, { ...op, force: true });
-      }
-      if (op.op === "undo" && r.ok) setLastUndo(null);
-      if (r.undo_ref) setLastUndo({ ref: r.undo_ref, label, target, restore: op.op === "delete_branch" });
-      if (r.ok) toast(label, r.message, "success");
-      else toast(`${label}：需要处理`, `${r.message}${r.conflicts.length ? "：" + r.conflicts.join(", ") : ""}`, "warn");
-    } catch (e) {
-      toastError(e, `${label}失败`);
-    } finally {
-      setBusy(false);
-      load();
-    }
+  const projectName = projects.find((p) => p.id === pid)?.name;
+  const run = async (label: string, op: GitOpArgs) => {
+    const r = await runGit(target, label, op, projectName);
+    if (r?.needs_force && await confirmDialog(`强制删除分支 ${op.branch}？`, <p>{r.message}</p>, { danger: true, okText: "强制删除" })) await runGit(target, label, { ...op, force: true }, projectName);
   };
+  const undoLast = async () => {
+    if (!undo) return;
+    const ok = undo.restore
+      ? await confirmDialog("恢复分支", <p>将按删除时的提交重建分支，当前分支与工作区保持不变。</p>, { okText: "恢复" })
+      : await confirmDialog("撤销操作", <p>将执行 <code>git reset --hard</code> 回到“{undo.label}”之前的状态，期间的工作区改动会丢失。</p>, { danger: true, okText: "撤销" });
+    if (ok) run("撤销", { op: "undo", undo_ref: undo.ref });
+  };
+  /** 结果条里已带撤销按钮时，不再单独显示撤销提示。 */
+  const undoInBar = !!undo && cur?.undoRef === undo.ref;
 
   const merge = async (b: BranchInfo) => {
-    const cur = ov?.status.branch ?? "当前分支";
+    const into = ov?.status.branch ?? "当前分支";
     let findings: HookFinding[] = [];
     try {
       findings = await api.gitPreMergeCheck(target, b.name);
@@ -187,7 +189,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
     }
     const blocked = findings.some((f) => f.level === "block");
     const ok = await confirmDialog(
-      `合并 ${b.name} → ${cur}`,
+      `合并 ${b.name} → ${into}`,
       <div>
         <p>执行 <code>git merge --no-ff {b.name}</code>。合并前自动创建撤销点，完成后可一键撤销。</p>
         {findings.length > 0 ? (
@@ -223,19 +225,15 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       <Toolbar title="代码与分支">
         <Select label="项目" icon="folder" value={pid} onChange={pickProject} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
         <div className="spacer" data-tauri-drag-region />
-        <button className="btn small" disabled={busy || !ov} onClick={() => run("获取远程", { op: "fetch" })}>获取</button>
-        <button className="btn small" disabled={busy || !ov} onClick={() => run("拉取", { op: "pull" })}><Icon name="arrowDown" size={14} />拉取{!!st?.behind && <em className="num">{st.behind}</em>}</button>
-        <button
-          className="btn small"
-          disabled={busy || !ov}
-          onClick={async () => {
-            if (await confirmDialog("推送到远程", <p>将当前分支 <code>{st?.branch}</code> 推送到 origin（git push -u）。</p>, { okText: "推送" })) run("推送", { op: "push" });
-          }}
-        >
-          <Icon name="arrowUp" size={14} />推送{!!st?.ahead && <em className="num">{st.ahead}</em>}
-        </button>
-        <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={load}><Icon name="refresh" /></button>
+        <OpButton op="fetch" label="获取" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("获取", { op: "fetch" })} />
+        <OpButton op="pull" label="拉取" icon="arrowDown" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("拉取", { op: "pull" })}>{!!st?.behind && <em className="num">{st.behind}</em>}</OpButton>
+        <OpButton op="push" label="推送" icon="arrowUp" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={async () => {
+          if (!st?.branch) { run("推送", { op: "push" }); return; }
+          if (await confirmDialog("推送到远程", <p>将当前分支 <code>{st.branch}</code> 推送到 origin（git push -u）。</p>, { okText: "推送" })) run("推送", { op: "push" });
+        }}>{!!st?.ahead && <em className="num">{st.ahead}</em>}</OpButton>
+        <button className="btn icon ghost" title="刷新" aria-label="刷新" aria-busy={loading} disabled={loading} onClick={load}>{loading ? <span className="spin" /> : <Icon name="refresh" />}</button>
       </Toolbar>
+      {cur && <GitRunBar run={cur} onRetry={() => run(cur.label, cur.args)} onUndo={undoInBar ? undoLast : undefined} onClose={() => dismissRun(target)} />}
       {projects.length === 0 ? (
         <div className="center">
           <Icon name="branch" size={28} className="empty-i" />
@@ -264,34 +262,22 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
           {st?.merging && (
             <div className="banner warn small gs-b">
               <span className="banner-t">合并进行中{st.conflicted.length ? `，冲突：${st.conflicted.join(", ")}` : "，冲突已全部解决"}</span>
-              <button className="btn small" onClick={() => run("中止合并", { op: "merge_abort" })}>中止合并</button>
-              {st.conflicted.length === 0 && <button className="btn small primary" onClick={async () => { const m = await promptDialog("完成合并提交", "Merge"); if (m) run("完成合并", { op: "commit", message: m }); }}>完成合并提交</button>}
+              <button className="btn small" disabled={busy} onClick={() => run("中止合并", { op: "merge_abort" })}>中止合并</button>
+              {st.conflicted.length === 0 && <button className="btn small primary" disabled={busy} onClick={async () => { const m = await promptDialog("完成合并提交", "Merge"); if (m) run("完成合并", { op: "commit", message: m }); }}>完成合并提交</button>}
             </div>
           )}
-            {lastUndo?.target === target && (
-              <div className="banner info small gs-b">
-                <span className="banner-t">{lastUndo.label} 可撤销</span>
-                <button
-                  className="btn small"
-                  onClick={async () => {
-                    const confirmed = lastUndo.restore
-                      ? await confirmDialog("恢复分支", <p>将按删除时的提交重建分支，当前分支与工作区保持不变。</p>, { okText: "恢复" })
-                      : await confirmDialog("撤销操作", <p>将执行 <code>git reset --hard</code> 回到“{lastUndo.label}”之前的状态，期间的工作区改动会丢失。</p>, { danger: true, okText: "撤销" });
-                    if (confirmed) {
-                      await run("撤销", { op: "undo", undo_ref: lastUndo.ref });
-                    }
-                  }}
-                >
-                  撤销
-                </button>
-                <button className="link small" onClick={() => setLastUndo(null)}>忽略</button>
-              </div>
-            )}
+          {undo && !undoInBar && !busy && (
+            <div className="banner info small gs-b">
+              <span className="banner-t">{undo.label} 可撤销</span>
+              <button className="btn small" disabled={busy} onClick={undoLast}>撤销</button>
+              <button className="link small" onClick={() => dismissUndo(target)}>忽略</button>
+            </div>
+          )}
           <div className="git-body">
             <div className="git-side">
               <div className="gb-top">
                 <label className="gb-q"><Icon name="search" size={13} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="筛选分支" aria-label="筛选分支" />{q && <button aria-label="清除" onClick={() => setQ("")}><Icon name="x" size={11} /></button>}</label>
-                <button className="btn icon ghost" title="新建分支" aria-label="新建分支" onClick={async () => { const n = await promptDialog("新建分支（基于当前 HEAD）", "feat/"); if (n) run("新建分支", { op: "create_branch", name: n }); }}><Icon name="plus" /></button>
+                <button className="btn icon ghost" title="新建分支" aria-label="新建分支" disabled={busy} onClick={async () => { const n = await promptDialog("新建分支（基于当前 HEAD）", "feat/"); if (n) run("新建分支", { op: "create_branch", name: n }); }}><Icon name="plus" /></button>
               </div>
               <button className={"gb-all" + (rev ? "" : " on")} aria-pressed={!rev} onClick={() => setRev("")}><Icon name="merge" size={14} />全部提交</button>
               {shown.map((g) => {
@@ -345,6 +331,16 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
         </>
       )}
     </div>
+  );
+}
+
+/** 远程操作按钮：执行中原位换成加载动画与“…中”，其余按钮置灰。 */
+function OpButton({ op, label, icon, running, disabled, onClick, children }: { op: string; label: string; icon?: IconName; running?: string; disabled: boolean; onClick: () => void; children?: ReactNode }) {
+  const on = running === op;
+  return (
+    <button className={"btn small" + (on ? " busy" : "")} aria-busy={on} disabled={disabled || !!running} onClick={onClick}>
+      {on ? <><span className="spin" aria-hidden="true" />{label}中…</> : <>{icon && <Icon name={icon} size={14} />}{label}{children}</>}
+    </button>
   );
 }
 

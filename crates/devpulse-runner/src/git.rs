@@ -7,6 +7,7 @@
 //! - 合并和拉取执行前写入“撤销点”引用 `refs/devpulse/undo/<毫秒>`，
 //!   删除分支单独使用 restore 引用，由 [`undo_to`] 重建分支。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -32,13 +33,31 @@ fn git_bin() -> Result<PathBuf> {
     find_tool("git").ok_or(GitError::NotFound)
 }
 
+/// 去除 git 错误输出中可能带有的内联凭据（`scheme://user:pass@host` -> `scheme://host`）。
+fn sanitize_stderr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("://") {
+        let after_scheme = pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | ')' | ']')).unwrap_or(rest.len());
+        let auth_end = rest[..end].find('/').unwrap_or(end);
+        if let Some(at) = rest[..auth_end].rfind('@') {
+            rest = &rest[at + 1..];
+        }
+    }
+    out.push_str(rest);
+    out.trim().chars().take(2000).collect()
+}
+
 /// 执行 git 并返回 stdout（去除末尾换行）。
 pub fn run(cwd: &Path, args: &[&str]) -> Result<String> {
     let out = run_raw(cwd, args)?;
     if !out.status.success() {
         return Err(GitError::Failed {
             args: args.join(" "),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().chars().take(2000).collect(),
+            stderr: sanitize_stderr(&String::from_utf8_lossy(&out.stderr)),
         });
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
@@ -412,17 +431,92 @@ pub struct OpResult {
     /// 删除未合并分支时为 true：需用户二次确认后以强制方式删除。
     #[serde(default)]
     pub needs_force: bool,
+    /// 更新明细（拉取 / 推送的提交、获取到的分支变化），最多 [`MAX_DETAILS`] 条，超出时末行注明余数。
+    #[serde(default)]
+    pub details: Vec<String>,
 }
+
+const MAX_DETAILS: usize = 20;
 
 impl OpResult {
     fn done(message: impl Into<String>) -> Self {
-        Self { ok: true, message: message.into(), undo_ref: None, conflicts: vec![], needs_force: false }
+        Self { ok: true, message: message.into(), undo_ref: None, conflicts: vec![], needs_force: false, details: vec![] }
     }
 }
 
+fn cap_details(mut list: Vec<String>, total: usize) -> Vec<String> {
+    list.truncate(MAX_DETAILS);
+    if total > list.len() {
+        list.push(format!("还有 {} 条", total - list.len()));
+    }
+    list
+}
+
+/// `from..to` 之间的提交数与摘要列表。只用于展示，读取失败时返回空，不影响操作结果。
+fn commits_between(repo: &Path, from: &str, to: &str) -> (usize, Vec<String>) {
+    let range = format!("{from}..{to}");
+    let total = run(repo, &["rev-list", "--count", &range, "--"]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let n = format!("-n{MAX_DETAILS}");
+    let list = run(repo, &["log", &n, "--format=%h %s", &range, "--"]).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default();
+    (total, cap_details(list, total))
+}
+
+/// 远程分支与标签快照：完整引用名 → 对象哈希（略去 `origin/HEAD` 这类符号引用）。
+fn remote_refs(repo: &Path) -> Result<BTreeMap<String, String>> {
+    let out = run(repo, &["for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", "refs/remotes", "refs/tags"])?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.split('\t');
+            let (name, hash, sym) = (p.next()?, p.next()?, p.next().unwrap_or(""));
+            sym.is_empty().then(|| (name.to_string(), hash.to_string()))
+        })
+        .collect())
+}
+
 pub fn fetch(repo: &Path) -> Result<OpResult> {
-    let out = run(repo, &["fetch", "--all", "--prune"])?;
-    Ok(OpResult { ok: true, message: if out.is_empty() { "已获取远程更新".into() } else { out }, undo_ref: None, conflicts: vec![], needs_force: false })
+    let before = remote_refs(repo)?;
+    run(repo, &["fetch", "--all", "--prune"])?;
+    let after = remote_refs(repo)?;
+    let short = |r: &str| r.trim_start_matches("refs/remotes/").trim_start_matches("refs/tags/").to_string();
+    let (mut updated, mut added, mut tags, mut removed) = (0, 0, 0, 0);
+    let mut details = vec![];
+    for (name, hash) in &after {
+        let is_tag = name.starts_with("refs/tags/");
+        match before.get(name) {
+            Some(old) if old == hash => {}
+            None if is_tag => {
+                tags += 1;
+                details.push(format!("{} 新标签", short(name)));
+            }
+            None => {
+                added += 1;
+                details.push(format!("{} 新分支", short(name)));
+            }
+            Some(_) if is_tag => {
+                tags += 1;
+                details.push(format!("{} 标签已更新", short(name)));
+            }
+            Some(old) => {
+                updated += 1;
+                // 只为会展示的条目数提交，避免大量分支更新时逐个起进程
+                let n = if details.len() < MAX_DETAILS { commits_between(repo, old, hash).0 } else { 0 };
+                details.push(if n > 0 { format!("{} 新增 {n} 个提交", short(name)) } else { format!("{} 已更新", short(name)) });
+            }
+        }
+    }
+    for name in before.keys().filter(|n| !after.contains_key(*n)) {
+        removed += 1;
+        details.push(format!("{} 已在远程删除", short(name)));
+    }
+    let parts: Vec<String> = [(updated, "个分支有更新"), (added, "个新分支"), (tags, "个标签变化"), (removed, "个分支已在远程删除")]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, t)| format!("{n} {t}"))
+        .collect();
+    let total = details.len();
+    let message = if parts.is_empty() { "远程没有新内容".to_string() } else { parts.join("，") };
+    Ok(OpResult { details: cap_details(details, total), ..OpResult::done(message) })
 }
 
 pub fn checkout(repo: &Path, branch: &str) -> Result<OpResult> {
@@ -462,19 +556,21 @@ pub fn merge(repo: &Path, branch: &str, message: Option<&str>) -> Result<OpResul
     let msg = message.map(str::to_string).unwrap_or_else(|| format!("Merge branch '{branch}'"));
     let out = run_raw(repo, &["merge", "--no-ff", "-m", &msg, branch])?;
     if out.status.success() {
+        let (_, details) = commits_between(repo, &undo, "HEAD");
         return Ok(OpResult {
             ok: true,
             message: String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("合并完成").to_string(),
             undo_ref: Some(undo),
             conflicts: vec![],
             needs_force: false,
+            details,
         });
     }
     let st = status(repo)?;
     if st.merging || !st.conflicted.is_empty() {
-        return Ok(OpResult { ok: false, message: "合并产生冲突，请解决后提交，或中止合并".into(), undo_ref: Some(undo), conflicts: st.conflicted, needs_force: false });
+        return Ok(OpResult { ok: false, message: "合并产生冲突，请解决后提交，或中止合并".into(), undo_ref: Some(undo), conflicts: st.conflicted, needs_force: false, details: vec![] });
     }
-    Err(GitError::Failed { args: format!("merge {branch}"), stderr: String::from_utf8_lossy(&out.stderr).trim().to_string() })
+    Err(GitError::Failed { args: format!("merge {branch}"), stderr: sanitize_stderr(&String::from_utf8_lossy(&out.stderr)) })
 }
 
 pub fn ensure_source_clean(repo: &Path, branch: &str) -> Result<()> {
@@ -567,6 +663,7 @@ pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<OpResult>
                 undo_ref: None,
                 conflicts: vec![],
                 needs_force: true,
+                details: vec![],
             });
         }
         return Err(GitError::Failed { args: format!("branch {flag} {branch}"), stderr: err.trim().to_string() });
@@ -577,6 +674,7 @@ pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<OpResult>
         undo_ref: Some(name),
         conflicts: vec![],
         needs_force: false,
+        details: vec![],
     })
 }
 
@@ -597,14 +695,47 @@ pub fn push(repo: &Path, branch: Option<&str>) -> Result<OpResult> {
         None => current_branch(repo).ok_or_else(|| GitError::Invalid("当前不在分支上".into()))?,
     };
     valid_ref_name(&b)?;
-    run(repo, &["push", "-u", "origin", &b])?;
-    Ok(OpResult::done(format!("已推送 {b}")))
+    let out = run(repo, &["push", "--porcelain", "-u", "origin", &b])?;
+    // 每个引用一行：`<标志>\t<源>:<目标>\t<摘要>`；`=` 无变化，`*` 新引用，空格为快进（摘要形如 `旧..新`）
+    let line = out.lines().find_map(|l| {
+        let mut p = l.splitn(3, '\t');
+        Some((p.next()?, p.next()?, p.next()?))
+    });
+    Ok(match line {
+        Some(("=", ..)) => OpResult::done(format!("origin/{b} 已是最新，没有需要推送的提交")),
+        Some(("*", ..)) => OpResult::done(format!("已在远程新建分支 origin/{b}")),
+        Some((_, _, sum)) if sum.contains("..") => {
+            let (from, to) = sum
+                .split_whitespace()
+                .next()
+                .and_then(|r| r.split_once(".."))
+                .map(|(f, t)| (f, t.trim_start_matches('.')))
+                .unwrap_or_default();
+            let (n, details) = commits_between(repo, from, to);
+            OpResult { details, ..OpResult::done(if n > 0 { format!("已推送 {n} 个提交到 origin/{b}") } else { format!("已推送到 origin/{b}") }) }
+        }
+        _ => OpResult::done(format!("已推送到 origin/{b}")),
+    })
 }
 
 pub fn pull(repo: &Path) -> Result<OpResult> {
     let undo = create_undo_point(repo, "before pull")?;
-    let out = run(repo, &["pull", "--ff-only"])?;
-    Ok(OpResult { ok: true, message: out.lines().last().unwrap_or("已更新").to_string(), undo_ref: Some(undo), conflicts: vec![], needs_force: false })
+    let drop_undo = || {
+        let _ = run(repo, &["update-ref", "-d", &undo]);
+    };
+    if let Err(e) = run(repo, &["pull", "--ff-only"]) {
+        drop_undo();
+        return Err(e);
+    }
+    let (n, details) = commits_between(repo, &undo, "HEAD");
+    if n == 0 {
+        // 没有变化就不留撤销点，免得界面提示“可撤销”
+        drop_undo();
+        return Ok(OpResult::done("已是最新，没有新提交"));
+    }
+    let files = run(repo, &["diff", "--name-only", &undo, "HEAD"]).map(|s| s.lines().count()).unwrap_or(0);
+    let summary = if files > 0 { format!("更新了 {n} 个提交，涉及 {files} 个文件") } else { format!("更新了 {n} 个提交") };
+    Ok(OpResult { undo_ref: Some(undo), details, ..OpResult::done(summary) })
 }
 
 #[cfg(test)]
@@ -650,6 +781,73 @@ mod tests {
         undo_to(p, r.undo_ref.as_deref().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\n");
         assert!(remove_worktree(p, &wt, false).unwrap());
+    }
+
+    #[test]
+    fn remote_ops_report_what_changed() {
+        let origin = init_repo();
+        let o = origin.path();
+        run(o, &["config", "receive.denyCurrentBranch", "updateInstead"]).unwrap();
+        let clone = tempdir::TempDir::new();
+        let c = clone.path();
+        run(c, &["clone", "-q", &o.to_string_lossy(), "."]).unwrap();
+        run(c, &["config", "user.email", "t@example.com"]).unwrap();
+        run(c, &["config", "user.name", "t"]).unwrap();
+        let undo_points = || run(c, &["for-each-ref", "refs/devpulse/undo"]).unwrap();
+
+        // 无变化：如实说明，且不留撤销点
+        assert_eq!(fetch(c).unwrap().message, "远程没有新内容");
+        let r = pull(c).unwrap();
+        assert!(r.ok && r.undo_ref.is_none() && r.details.is_empty());
+        assert!(undo_points().is_empty());
+        assert!(push(c, None).unwrap().message.contains("没有需要推送的提交"));
+
+        // 远程有新提交与新分支
+        std::fs::write(o.join("a.txt"), "two\n").unwrap();
+        commit_all(o, "feat: 二").unwrap();
+        create_branch(o, "feat/x", None).unwrap();
+        let r = fetch(c).unwrap();
+        assert_eq!(r.message, "1 个分支有更新，1 个新分支");
+        assert_eq!(r.details, ["origin/feat/x 新分支", "origin/main 新增 1 个提交"]);
+        let r = pull(c).unwrap();
+        assert_eq!(r.message, "更新了 1 个提交，涉及 1 个文件");
+        assert!(r.details[0].ends_with("feat: 二"));
+        assert!(r.undo_ref.is_some());
+
+        // 推送：提交数、新分支
+        std::fs::write(c.join("a.txt"), "three\n").unwrap();
+        commit_all(c, "feat: 三").unwrap();
+        let r = push(c, None).unwrap();
+        assert_eq!(r.message, "已推送 1 个提交到 origin/main");
+        assert!(r.details[0].ends_with("feat: 三"));
+        create_branch(c, "feat/y", None).unwrap();
+        assert_eq!(push(c, Some("feat/y")).unwrap().message, "已在远程新建分支 origin/feat/y");
+
+        // 分叉：拉取失败并清掉撤销点，推送被拒
+        let kept = undo_points();
+        std::fs::write(o.join("b.txt"), "o\n").unwrap();
+        commit_all(o, "o").unwrap();
+        std::fs::write(c.join("c.txt"), "c\n").unwrap();
+        commit_all(c, "c").unwrap();
+        assert!(push(c, None).unwrap_err().to_string().contains("rejected"));
+        assert!(pull(c).unwrap_err().to_string().contains("fast-forward"));
+        assert_eq!(undo_points(), kept);
+
+        // 远程删除分支与新增标签
+        run(o, &["branch", "-D", "feat/x"]).unwrap();
+        run(o, &["tag", "v0.1.0"]).unwrap();
+        let r = fetch(c).unwrap();
+        assert_eq!(r.message, "1 个标签变化，1 个分支已在远程删除");
+        assert!(r.details.iter().any(|d| d == "v0.1.0 新标签"));
+        assert!(r.details.iter().any(|d| d == "origin/feat/x 已在远程删除"));
+
+        // 明细有上限 & 凭据脱敏
+        let many = cap_details((0..30).map(|i| i.to_string()).collect(), 30);
+        assert_eq!((many.len(), many[MAX_DETAILS].as_str()), (MAX_DETAILS + 1, "还有 10 条"));
+        assert_eq!(
+            sanitize_stderr("fatal: unable to access 'https://user:ghp_secret@github.com/a/b.git/': Failed"),
+            "fatal: unable to access 'https://github.com/a/b.git/': Failed"
+        );
     }
 
     #[test]

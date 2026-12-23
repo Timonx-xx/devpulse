@@ -70,7 +70,7 @@ export interface RepoStatus {
   staged: number; unstaged: number; untracked: number; conflicted: string[]; merging: boolean; files: [string, string][];
 }
 export interface GitOverview { path: string; status: RepoStatus; branches: BranchInfo[]; commits: CommitInfo[] }
-export interface OpResult { needs_force: boolean; ok: boolean; message: string; undo_ref: string | null; conflicts: string[] }
+export interface OpResult { needs_force: boolean; ok: boolean; message: string; undo_ref: string | null; conflicts: string[]; details?: string[] }
 export interface HookFinding { level: "warn" | "block"; rule: string; message: string }
 export interface DocsState { has_docs_dir: boolean; has_overview: boolean; has_changelog: boolean; has_agents_md: boolean; files: string[] }
 export interface HubState { url: string | null; connected: boolean; user: any }
