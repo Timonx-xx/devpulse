@@ -140,13 +140,19 @@ fn field(head: &[&str], key: &str) -> Vec<String> {
     list.into_iter().filter(|s| !s.is_empty()).collect()
 }
 
-fn is_agent_rules_filename(file_name_low: &str) -> bool {
-    file_name_low == "agent_rules.md"
+fn is_agent_rules_path(rel_in_root_low: &str, file_name_low: &str, source_kind: &str) -> bool {
+    let by_name = file_name_low == "agent_rules.md"
         || file_name_low == "agent-rules.md"
         || file_name_low == "rules.md"
+        || file_name_low == "agents.md"
         || file_name_low.starts_with("agent_rules-")
         || file_name_low.starts_with("agent_rules_")
-        || file_name_low.starts_with("agent-rules-")
+        || file_name_low.starts_with("agent-rules-");
+    let in_ai_rules_dir = source_kind == "ai"
+        && rel_in_root_low
+            .rsplit_once('/')
+            .is_some_and(|(dirs, _)| dirs.split('/').any(|d| matches!(d, "rule" | "rules")));
+    by_name || in_ai_rules_dir
 }
 
 fn is_sop_path(rel_in_root_low: &str, file_name_low: &str) -> bool {
@@ -156,7 +162,7 @@ fn is_sop_path(rel_in_root_low: &str, file_name_low: &str) -> bool {
     in_sop_dir || file_name_low == "sop.md" || file_name_low.starts_with("sop-") || file_name_low.starts_with("sop_")
 }
 
-fn category_of(head: &[&str], rel_in_root: &str) -> &'static str {
+fn category_of(head: &[&str], rel_in_root: &str, source_kind: &str) -> &'static str {
     let named = field(head, "category").into_iter().next().unwrap_or_default().to_lowercase();
     let known = |s: &str| match s {
         "rule" | "rules" | "agent_rules" | "规范" | "规则" => Some("rule"),
@@ -172,7 +178,7 @@ fn category_of(head: &[&str], rel_in_root: &str) -> &'static str {
     }
     let rel_low = rel_in_root.to_lowercase();
     let file_low = rel_low.rsplit('/').next().unwrap_or(&rel_low);
-    if is_agent_rules_filename(file_low) {
+    if is_agent_rules_path(&rel_low, file_low, source_kind) {
         return "rule";
     }
     if is_sop_path(&rel_low, file_low) {
@@ -277,7 +283,7 @@ fn policy_and_weight(head: &[&str], rel_in_root: &str, source_kind: &str, catego
     }
 
     // 3. AGENT_RULES / SOP：高权重派活注入
-    if category == "rule" || is_agent_rules_filename(file_low) {
+    if category == "rule" || is_agent_rules_path(&rel_low, file_low, source_kind) {
         return (POLICY_PRIORITY, if source_kind == "ai" { 2.6 } else { 2.3 });
     }
     if category == "sop" || is_sop_path(&rel_low, file_low) {
@@ -355,7 +361,7 @@ fn parse(root: &Path, kr: &KbRoot, full_rel: String, text: &str, updated_at: i64
         .chars()
         .take(120)
         .collect();
-    let category = category_of(&head, rel_in_root);
+    let category = category_of(&head, rel_in_root, &kr.kind);
     let (policy, weight) = policy_and_weight(&head, rel_in_root, &kr.kind, category);
 
     let mut covers = clean(&field(&head, "covers"));
@@ -657,27 +663,178 @@ fn tokens(s: &str) -> HashSet<String> {
     out
 }
 
-/// 判断任务描述是否显式指向某个子项目作用域（如 `apps/web` 或 `web`、`billing`）。
-fn scope_matches_prompt(scope: &str, prompt: &str) -> bool {
-    if scope.is_empty() {
-        return false;
+/// 拆分目录作用域为细粒度标识符（按 `/`、`-`、`_`、`.`、空白切分，保留原小写词段）。
+fn scope_segments(scope: &str) -> Vec<String> {
+    scope
+        .to_lowercase()
+        .split(|c: char| matches!(c, '/' | '-' | '_' | '.' | ' '))
+        .filter(|s| s.chars().count() >= 2)
+        .map(str::to_string)
+        .collect()
+}
+
+fn prompt_has_word(prompt_low: &str, prompt_words: &HashSet<&str>, kw: &str) -> bool {
+    if kw.is_ascii() {
+        prompt_words.contains(kw)
+    } else {
+        prompt_low.contains(kw)
     }
+}
+
+/// 基于中英文子项目角色约定与路径/标题信号，识别本次任务涉及的子项目作用域。
+/// - 优先匹配显式路径前缀（如 `backend/src/...`）、子项目唯一目录段（如 `admin` / `user` / `backend`）、
+///   中英文角色同义词（如 `管理端`→`admin`、`用户端`→`user`、`后端`→`backend`、`前端`→`frontend`）
+///   以及各子项目规则/概览文档的标题与标签。
+/// - 若存在高置信特定端命中（如“管理端页面”同时含“管理端”与“页面”），仅激活高分端，避免串注入其他端规则。
+fn detect_target_scopes(docs: &[Entry], prompt: &str, want: &HashSet<String>) -> HashMap<String, f64> {
+    let scopes: Vec<String> = {
+        let mut set: Vec<String> = docs.iter().filter(|e| !e.scope.is_empty()).map(|e| e.scope.clone()).collect();
+        set.sort();
+        set.dedup();
+        set
+    };
+    if scopes.is_empty() {
+        return HashMap::new();
+    }
+
     let prompt_low = prompt.to_lowercase();
-    let scope_low = scope.to_lowercase();
-    if prompt_low.contains(&scope_low) {
-        return true;
-    }
-    let words: HashSet<&str> = prompt_low
+    let prompt_words: HashSet<&str> = prompt_low
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .filter(|w| w.len() >= 2)
         .collect();
-    let leaf = scope_low.rsplit('/').next().unwrap_or(&scope_low);
-    leaf.len() >= 2 && (words.contains(leaf) || (leaf.chars().any(|c| !c.is_ascii()) && prompt_low.contains(leaf)))
+    let prompt_sub_words: HashSet<&str> = prompt_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .collect();
+
+    // 统计各目录词段在多少个子项目中出现，区分唯一段（admin/user/backend）与共享段（frontend/apps/packages）
+    let mut seg_freq: HashMap<String, usize> = HashMap::new();
+    let scope_segs: HashMap<String, Vec<String>> = scopes
+        .iter()
+        .map(|s| {
+            let mut segs = scope_segments(s);
+            segs.sort();
+            segs.dedup();
+            for g in &segs {
+                *seg_freq.entry(g.clone()).or_insert(0) += 1;
+            }
+            (s.clone(), segs)
+        })
+        .collect();
+
+    // 中英文角色映射：(作用域侧标识词, 任务提示词侧触发词, 权重)
+    const ROLE_RULES: &[(&[&str], &[&str], f64)] = &[
+        // 管理端 / 后台管理
+        (
+            &["admin", "manage", "manager", "console", "cms", "backoffice", "ops", "boss", "mis", "dashboard", "管理端", "管理后台", "后台", "运营端"],
+            &["管理端", "管理后台", "后台管理", "运营端", "运营后台", "控制台", "admin", "cms", "console", "backoffice", "manage"],
+            9.0,
+        ),
+        // 用户端 / C端 / 客户端 / 小程序 / H5
+        (
+            &["user", "client", "customer", "consumer", "portal", "storefront", "mall", "h5", "wap", "miniapp", "miniprogram", "mp", "wechat", "wx", "pc", "c-end", "用户端", "客户端", "小程序", "官网"],
+            &["用户端", "客户端", "c端", "小程序", "h5", "买家端", "商城端", "官网", "前台", "user", "client", "portal", "miniapp", "miniprogram", "wechat"],
+            9.0,
+        ),
+        // 移动端 App
+        (
+            &["mobile", "ios", "android", "flutter", "rn", "app", "移动端"],
+            &["移动端", "手机端", "ios", "android", "flutter", "mobile"],
+            8.5,
+        ),
+        // 后端 / 服务端 / API
+        (
+            &["backend", "back", "be", "server", "api", "service", "services", "gateway", "worker", "rpc", "core", "后端", "服务端"],
+            &["后端", "服务端", "接口", "数据库", "表结构", "迁移", "队列", "定时任务", "backend", "server", "api", "sql", "rpc", "grpc"],
+            8.5,
+        ),
+        // 泛前端（权重低于特定端，避免“管理端页面”误命中用户端）
+        (
+            &["frontend", "front", "fe", "web", "ui", "view", "client", "admin", "user", "h5", "miniapp", "前端"],
+            &["前端", "页面", "组件", "样式", "路由", "frontend", "web"],
+            3.5,
+        ),
+    ];
+
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    for scope in &scopes {
+        let mut s = 0.0_f64;
+        let scope_low = scope.to_lowercase();
+        let leaf = scope_low.rsplit('/').next().unwrap_or(&scope_low);
+        let segs = &scope_segs[scope];
+
+        // 1. 显式路径前缀命中（如 `backend/src/order.go`）
+        if prompt_low.contains(&format!("{scope_low}/")) || prompt_low.contains(&format!("{scope_low}\\")) {
+            s += 22.0;
+        } else if prompt_low.contains(&scope_low) && scope_low.chars().count() >= 3 {
+            s += 14.0;
+        }
+
+        // 2. 叶子目录名或目录词段命中（唯一词段高分，共享词段低分）
+        if leaf.len() >= 2 && prompt_has_word(&prompt_low, &prompt_words, leaf) {
+            s += 12.0;
+        }
+        for seg in segs {
+            if seg == leaf {
+                continue;
+            }
+            if prompt_has_word(&prompt_low, &prompt_sub_words, seg) {
+                let unique = seg_freq.get(seg).copied().unwrap_or(1) == 1;
+                s += if unique { 10.0 } else { 4.0 };
+            }
+        }
+
+        // 3. 收集该子项目规则/概览的标题与标签文本，既用于角色判定也用于直接词元匹配
+        let mut identity_text = scope_low.clone();
+        let mut identity_tokens: HashSet<String> = HashSet::new();
+        for e in docs.iter().filter(|e| e.scope == *scope && (e.policy == POLICY_PRIORITY || e.path.to_lowercase().ends_with("/overview.md"))) {
+            identity_text.push(' ');
+            identity_text.push_str(&e.title.to_lowercase());
+            for t in &e.tags {
+                identity_text.push(' ');
+                identity_text.push_str(&t.to_lowercase());
+            }
+            identity_tokens.extend(tokens(&format!("{} {}", e.title, e.tags.join(" "))));
+        }
+
+        // 角色同义词匹配
+        for (scope_kws, prompt_kws, weight) in ROLE_RULES {
+            let scope_matches_role = scope_kws.iter().any(|kw| {
+                if kw.is_ascii() {
+                    segs.iter().any(|g| g == kw) || identity_text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == *kw)
+                } else {
+                    identity_text.contains(kw)
+                }
+            });
+            if scope_matches_role && prompt_kws.iter().any(|kw| prompt_has_word(&prompt_low, &prompt_sub_words, kw)) {
+                s += *weight;
+            }
+        }
+
+        // 4. 规则/概览标题与标签直接命中（不含通用词）
+        let id_hits = want.iter().filter(|t| identity_tokens.contains(*t)).count();
+        if id_hits > 0 {
+            s += (id_hits.min(3) as f64) * 3.5;
+        }
+
+        if s > 0.0 {
+            scores.insert(scope.clone(), s);
+        }
+    }
+
+    let max_s = scores.values().copied().fold(0.0_f64, f64::max);
+    if max_s < 3.5 {
+        return HashMap::new();
+    }
+    let cutoff = (max_s * 0.55).max(3.5);
+    scores.retain(|_, v| *v >= cutoff);
+    scores
 }
 
-/// 与任务描述相关的条目，按分层权重排序：
+/// 与任务描述相关的条目，按分层权重与子项目作用域排序：
 /// - `search_only`（历史快照）严格排除，绝不注入；
-/// - `priority`（`AGENT_RULES` / `sop`）高权重注入（根 `AGENT_RULES` 与命中子项目的 `AGENT_RULES` 保底注入）；
+/// - `priority`（`AGENT_RULES` / `sop`）高权重注入：根 `AGENT_RULES` 与任务涉及子项目的 `AGENT_RULES` 保底优先注入，
+///   未涉及子项目的规则与 SOP 不串入；
 /// - `demoted`（变更流水）显著降权，不挤占规则与常规文档席位。
 pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
     if prompt.trim().is_empty() || limit == 0 {
@@ -706,6 +863,44 @@ pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
         })
         .collect();
 
+    // Pass 1：基于路径、目录段、中英文角色与规则标题识别任务显式涉及的子项目
+    let mut matched_scopes = detect_target_scopes(&docs, prompt, &want);
+
+    // 预计算每篇文档的词法匹配分
+    let lex_scores: Vec<(usize, usize, f64)> = docs
+        .iter()
+        .zip(&bags)
+        .map(|(_, (head, body))| {
+            let h: Vec<&String> = want.iter().filter(|t| head.contains(*t)).collect();
+            let b: Vec<&String> = want.iter().filter(|t| body.contains(*t)).collect();
+            let raw = h.iter().map(|t| 4.0 * idf[t]).sum::<f64>() + b.iter().map(|t| idf[t]).sum::<f64>();
+            (h.len(), b.len(), raw)
+        })
+        .collect();
+
+    // Pass 2：若任务未显式点名子项目（例如“排查 Redis 分布式锁死锁”），但某子项目业务文档强命中，则反推该子项目并拉起其规则入口
+    if matched_scopes.is_empty() {
+        let mut inferred: HashMap<String, f64> = HashMap::new();
+        for (e, &(hc, bc, raw)) in docs.iter().zip(&lex_scores) {
+            if !e.scope.is_empty() && e.policy != POLICY_DEMOTED && (hc > 0 || bc >= 3) && raw > 0.0 {
+                let entry_best = inferred.entry(e.scope.clone()).or_insert(0.0);
+                if raw > *entry_best {
+                    *entry_best = raw;
+                }
+            }
+        }
+        let best_inf = inferred.values().copied().fold(0.0_f64, f64::max);
+        if best_inf > 0.0 {
+            for (sc, val) in inferred {
+                if val >= best_inf * 0.65 {
+                    matched_scopes.insert(sc, val);
+                }
+            }
+        }
+    }
+
+    let has_scoped_target = !matched_scopes.is_empty();
+
     struct Cand {
         score: f64,
         topic_score: f64,
@@ -714,26 +909,29 @@ pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
     }
 
     let mut cands: Vec<Cand> = Vec::new();
-    for (e, (head, body)) in docs.into_iter().zip(&bags) {
-        let h: Vec<&String> = want.iter().filter(|t| head.contains(*t)).collect();
-        let b: Vec<&String> = want.iter().filter(|t| body.contains(*t)).collect();
-        let raw = h.iter().map(|t| 4.0 * idf[t]).sum::<f64>() + b.iter().map(|t| idf[t]).sum::<f64>();
-        let scope_hit = scope_matches_prompt(&e.scope, prompt);
-        let scope_bonus = if scope_hit { 2.5 } else { 0.0 };
+    for (e, &(hc, bc, raw)) in docs.into_iter().zip(&lex_scores) {
+        let scope_score = if e.scope.is_empty() { None } else { matched_scopes.get(&e.scope).copied() };
+        let scope_hit = scope_score.is_some();
+        let foreign_scope = has_scoped_target && !e.scope.is_empty() && !scope_hit;
+        let scope_bonus = if scope_hit { 3.0 } else { 0.0 };
         let w = f64::from(e.weight);
 
         let is_rule = e.policy == POLICY_PRIORITY && e.category == "rule";
         let is_sop = e.policy == POLICY_PRIORITY && e.category == "sop";
 
         if is_rule {
+            if foreign_scope {
+                // 已明确涉及其他子项目时，不串注入无关子项目的 AGENT_RULES
+                continue;
+            }
             // 根 AGENT_RULES 或命中子项目的 AGENT_RULES 保底高权重注入
             if e.scope.is_empty() || scope_hit {
-                let base = if scope_hit { 12.0 } else { 10.0 };
+                let base = if scope_hit { 12.0 + scope_score.unwrap_or(0.0) * 0.2 } else { 10.0 };
                 let score = base + (raw + scope_bonus) * w;
                 cands.push(Cand { score, topic_score: 0.0, guaranteed: true, entry: e });
                 continue;
             }
-            if !h.is_empty() || b.len() >= 2 {
+            if hc > 0 || bc >= 2 {
                 let score = raw * w;
                 cands.push(Cand { score, topic_score: score, guaranteed: false, entry: e });
             }
@@ -741,7 +939,11 @@ pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
         }
 
         if is_sop {
-            if !h.is_empty() || b.len() >= 2 || (scope_hit && !b.is_empty()) {
+            if foreign_scope {
+                // 不串注入无关子项目的 SOP
+                continue;
+            }
+            if hc > 0 || bc >= 2 || (scope_hit && bc >= 1) {
                 let score = (raw + scope_bonus) * w;
                 cands.push(Cand { score, topic_score: score, guaranteed: false, entry: e });
             }
@@ -749,7 +951,10 @@ pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
         }
 
         if e.policy == POLICY_DEMOTED {
-            if !h.is_empty() || b.len() >= 4 {
+            if foreign_scope {
+                continue;
+            }
+            if hc > 0 || bc >= 4 {
                 let score = (raw + scope_bonus * 0.4) * w;
                 cands.push(Cand { score, topic_score: score, guaranteed: false, entry: e });
             }
@@ -757,8 +962,9 @@ pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
         }
 
         // normal
-        if !h.is_empty() || b.len() >= 3 || (scope_hit && b.len() >= 2) {
-            let score = (raw + scope_bonus) * w;
+        if hc > 0 || bc >= 3 || (scope_hit && bc >= 2) {
+            let penalty = if foreign_scope { 0.35 } else { 1.0 };
+            let score = (raw + scope_bonus) * w * penalty;
             cands.push(Cand { score, topic_score: score, guaranteed: false, entry: e });
         }
     }
@@ -936,11 +1142,12 @@ pub fn retrieve_for_qa(root: &Path, question: &str, focus_path: Option<&str>, li
                 })
                 .collect();
 
+            let target_scopes = detect_target_scopes(&all, q, &want);
             let mut scored: Vec<(f64, &Entry)> = Vec::new();
             for (e, (head, body)) in all.iter().zip(&bags) {
                 let h: Vec<&String> = want.iter().filter(|t| head.contains(*t)).collect();
                 let b: Vec<&String> = want.iter().filter(|t| body.contains(*t)).collect();
-                let scope_hit = scope_matches_prompt(&e.scope, q);
+                let scope_hit = !e.scope.is_empty() && target_scopes.contains_key(&e.scope);
                 let qualified = match e.policy.as_str() {
                     POLICY_SEARCH_ONLY => !h.is_empty() || b.len() >= 3,
                     POLICY_DEMOTED => !h.is_empty() || b.len() >= 4,
@@ -1300,6 +1507,56 @@ mod tests {
         let rendered = render(&picked);
         assert!(rendered.contains("高权重"));
         assert!(rendered.contains("services/billing/.ai/AGENT_RULES.md"));
+    }
+
+    #[test]
+    fn subproject_dispatch_injects_matching_end_rules_and_sop_without_leaking_others() {
+        // 灵光类结构：项目根无 .ai/ 与 docs/，前端用户端、前端管理端、后端各有一套 .ai/ 与 docs/
+        let r = Repo::new();
+        r.put("frontend-user/.ai/AGENT_RULES.md", "# 灵光前端用户端规则\n\n面向 C 端用户的页面性能与小程序兼容红线。\n");
+        r.put("frontend-user/.ai/sop/release.md", "# 用户端发布 SOP\n\n用户端发版前必须完成首屏与小程序真机回归。\n");
+        r.put("frontend-admin/.ai/AGENT_RULES.md", "# 灵光前端管理端规则\n\n后台表格与权限控制必须接入统一 RBAC 校验。\n");
+        r.put("frontend-admin/.ai/sop/table-export.md", "# 管理端列表与导出 SOP\n\n管理端新增数据导出与权限筛选时的标准步骤。\n");
+        r.put("backend/.ai/AGENT_RULES.md", "# 灵光后端规则\n\n接口幂等、事务与数据库迁移必须遵循向后兼容原则。\n");
+        r.put("backend/.ai/sop/api-release.md", "# 后端接口发布 SOP\n\n接口上线前需执行 SQL 迁移检查与压测。\n");
+        r.put("backend/docs/pitfalls/redis-lock.md", "# Redis 分布式锁续期踩坑\n\n看门狗未开启导致长事务锁提前过期。\n");
+
+        // 1. 管理端任务：只注入管理端规则与 SOP，不串入用户端与后端规则
+        let admin_picked = relevant(&r.0, "管理端新增订单数据导出与权限筛选页面", 6);
+        let admin_paths: Vec<&str> = admin_picked.iter().map(|e| e.path.as_str()).collect();
+        assert!(admin_paths.contains(&"frontend-admin/.ai/AGENT_RULES.md"), "{admin_paths:?}");
+        assert!(admin_paths.contains(&"frontend-admin/.ai/sop/table-export.md"), "{admin_paths:?}");
+        assert!(!admin_paths.contains(&"frontend-user/.ai/AGENT_RULES.md"), "不应串入用户端规则: {admin_paths:?}");
+        assert!(!admin_paths.contains(&"backend/.ai/AGENT_RULES.md"), "不应串入后端规则: {admin_paths:?}");
+
+        // 2. 用户端任务：只注入用户端规则与 SOP
+        let user_picked = relevant(&r.0, "用户端发版前检查首屏渲染与小程序兼容", 6);
+        let user_paths: Vec<&str> = user_picked.iter().map(|e| e.path.as_str()).collect();
+        assert!(user_paths.contains(&"frontend-user/.ai/AGENT_RULES.md"), "{user_paths:?}");
+        assert!(user_paths.contains(&"frontend-user/.ai/sop/release.md"), "{user_paths:?}");
+        assert!(!user_paths.contains(&"frontend-admin/.ai/AGENT_RULES.md"), "{user_paths:?}");
+        assert!(!user_paths.contains(&"backend/.ai/AGENT_RULES.md"), "{user_paths:?}");
+
+        // 3. 后端任务（显式）：只注入后端规则与 SOP
+        let be_picked = relevant(&r.0, "后端新增退款接口并按上线流程做迁移检查", 6);
+        let be_paths: Vec<&str> = be_picked.iter().map(|e| e.path.as_str()).collect();
+        assert!(be_paths.contains(&"backend/.ai/AGENT_RULES.md"), "{be_paths:?}");
+        assert!(be_paths.contains(&"backend/.ai/sop/api-release.md"), "{be_paths:?}");
+        assert!(!be_paths.contains(&"frontend-admin/.ai/AGENT_RULES.md"), "{be_paths:?}");
+
+        // 4. 未点名“后端”，但内容命中后端踩坑文档 -> 反推并自动注入后端 AGENT_RULES
+        let inferred_picked = relevant(&r.0, "排查 Redis 分布式锁看门狗续期提前过期", 6);
+        let inf_paths: Vec<&str> = inferred_picked.iter().map(|e| e.path.as_str()).collect();
+        assert!(inf_paths.contains(&"backend/.ai/AGENT_RULES.md"), "{inf_paths:?}");
+        assert!(inf_paths.contains(&"backend/docs/pitfalls/redis-lock.md"), "{inf_paths:?}");
+        assert!(!inf_paths.contains(&"frontend-user/.ai/AGENT_RULES.md"), "{inf_paths:?}");
+
+        // 5. 跨端联调（用户端 + 后端）：注入两端规则，排除管理端
+        let cross_picked = relevant(&r.0, "用户端与后端联调登录接口", 6);
+        let cross_paths: Vec<&str> = cross_picked.iter().map(|e| e.path.as_str()).collect();
+        assert!(cross_paths.contains(&"frontend-user/.ai/AGENT_RULES.md"), "{cross_paths:?}");
+        assert!(cross_paths.contains(&"backend/.ai/AGENT_RULES.md"), "{cross_paths:?}");
+        assert!(!cross_paths.contains(&"frontend-admin/.ai/AGENT_RULES.md"), "{cross_paths:?}");
     }
 
     #[test]

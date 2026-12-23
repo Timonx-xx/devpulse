@@ -9,9 +9,10 @@ covers: ["crates/devpulse-runner/src/knowledge.rs", "crates/devpulse-runner/src/
 
 ## 多目录发现
 
-- 自动发现根目录 `docs/`、`.ai/` 以及深度 1～3 层的子项目 `<subproject>/.ai/`、`<subproject>/docs/`。
+- 递归发现项目根目录及深度 1～5 层子项目的 `docs/`、`.ai/`（兼容大小写与 `.ai/docs/` 嵌套目录），如前端用户端、前端管理端、后端各自维护的 `.ai/` 与 `docs/`。
 - 自动跳过 `node_modules`、`target`、`dist`、`build`、`.git`、`vendor` 等依赖/构建目录以及符号链接。
-- 条目路径统一使用相对仓库根路径（如 `.ai/AGENT_RULES.md`、`apps/web/.ai/sop/release.md`、`docs/contracts/order.md`），并向下兼容历史不带 `docs/` 前缀的读取路径。
+- 只要项目根或任意子项目存在 `.ai/` 或 `docs/`，即视为已有知识库结构，不再提示缺少骨架或自动在根目录补骨架。
+- 条目路径统一使用相对仓库根路径（如 `.ai/AGENT_RULES.md`、`frontend-admin/.ai/AGENT_RULES.md`、`backend/.ai/sop/deploy.md`、`docs/contracts/order.md`），并向下兼容历史不带 `docs/` 前缀的读取路径。
 
 ## 骨架自动创建
 
@@ -56,6 +57,7 @@ verified: 1a2b3c4d5e6f
 | 变更流水（`demoted`） | `CHANGELOG.md`、`changes/`、`logs/`、`worklog/`、`变更流水` 等 | 显著降权（0.25x），不挤占规则与常规文档席位 | 参与（适当降权） |
 | 历史快照（`search_only`） | `snapshots/`、`prd-snapshots/`、`archive/`、`history/`、`历史快照` 或 `inject: false` | **严格不注入** | 参与 |
 
+- 派活按任务涉及的子项目精准注入：结合显式路径前缀、子项目目录词段、中英文端角色（如管理端/用户端/后端/前端）与规则标题/业务文档命中识别目标子项目，优先注入对应子项目的 `AGENT_RULES` 与 `sop`，不向无关子项目串注入规则。
 - 按分层权重与任务描述的词语重合度挑选，最多 6 篇，每篇最多 1600 字；没有明显相关条目且无保底规则时不附带。
 - 随首条消息、追问和新上下文发送，同一线程内不重复；运行中的纠偏和临时会话不附带。
 - 待更新的条目会注明哪些代码改过，提醒 AI 先核对。

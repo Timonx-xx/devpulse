@@ -94,8 +94,8 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         const want = select ?? cur;
         return (
           matchEntryPath(list, want) ??
-          list.find((e) => e.path === ".ai/AGENT_RULES.md")?.path ??
-          list.find((e) => e.path === "docs/overview.md")?.path ??
+          list.find((e) => e.policy === "priority" && e.category === "rule")?.path ??
+          list.find((e) => e.path.toLowerCase().endsWith("/overview.md"))?.path ??
           list[0]?.path ??
           null
         );
@@ -168,15 +168,8 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const pick = async (path: string) => { if (path !== sel && (await leave())) setSel(path); };
   const act = async (f: () => Promise<unknown>) => { setBusy(true); try { await f(); } catch (e) { toastError(e); } finally { setBusy(false); } };
 
-  const missingItems = docs
-    ? [
-        !docs.has_agent_rules && ".ai/AGENT_RULES.md",
-        !docs.has_sop && ".ai/sop 模板",
-        !docs.has_overview && "docs/overview.md",
-        !docs.has_changelog && "docs/CHANGELOG.md",
-        !docs.has_agents_md && "AGENTS.md",
-      ].filter(Boolean)
-    : [];
+  // 仅当项目根及全部子项目均不存在 .ai/ 或 docs/ 时提示骨架缺失；任一存在即不再催补根骨架
+  const missingItems: string[] = [];
 
   const row = (e: KbEntry) => {
     const pm = POLICY_META[e.policy] ?? POLICY_META.normal;
