@@ -29,8 +29,9 @@ pub const POLICY_NORMAL: &str = "normal";
 pub const POLICY_DEMOTED: &str = "demoted";
 pub const POLICY_SEARCH_ONLY: &str = "search_only";
 const QA_EXCERPT: usize = 2400;
-const QA_TOTAL_BUDGET: usize = 16_000;
+const QA_TOTAL_BUDGET: usize = 24_000;
 const QA_CATALOG_LIMIT: usize = 40;
+const QA_MANUAL_LIMIT: usize = 20;
 
 type Res<T> = std::result::Result<T, String>;
 
@@ -1036,11 +1037,137 @@ pub fn render(entries: &[Entry]) -> String {
 
 pub fn qa_reason_label(reason: &str) -> &'static str {
     match reason {
+        "manual" => "手动添加",
         "focus" => "当前阅读",
         "search" => "检索命中",
         "relevant" => "相关匹配",
+        "selected" => "已选文档",
         _ => "项目概览",
     }
+}
+
+/// 组装知识库目录清单与选定条目正文节选。
+fn render_qa_context(all: &[Entry], entries: &[Entry], reasons: &[&'static str], explicit_empty: bool) -> QaContext {
+    let total_entries = all.len();
+    let citations: Vec<QaCitation> = entries
+        .iter()
+        .zip(reasons)
+        .map(|(e, r)| QaCitation {
+            path: e.path.clone(),
+            title: e.title.clone(),
+            category: e.category.clone(),
+            policy: e.policy.clone(),
+            stale: e.freshness.state == "stale",
+            reason: (*r).into(),
+        })
+        .collect();
+
+    let mut out = String::new();
+    if !explicit_empty || !entries.is_empty() {
+        out.push_str("## 项目知识库目录清单\n");
+        out.push_str(&format!("共发现 {total_entries} 篇知识库文档"));
+        if total_entries > QA_CATALOG_LIMIT {
+            out.push_str(&format!("（以下列出前 {QA_CATALOG_LIMIT} 篇）"));
+        }
+        out.push_str("：\n");
+        for e in all.iter().take(QA_CATALOG_LIMIT) {
+            let sum = if e.summary.is_empty() { String::new() } else { format!(" — {}", e.summary) };
+            out.push_str(&format!("- [{}] {}（`{}`）{sum}\n", category_label(&e.category), e.title, e.path));
+        }
+    }
+
+    if !entries.is_empty() {
+        out.push_str("\n## 附带的知识库上下文\n");
+        let per_doc_cap = (QA_TOTAL_BUDGET / entries.len().max(1)).clamp(800, QA_EXCERPT);
+        let mut used_chars = 0usize;
+        for (e, r) in entries.iter().zip(reasons) {
+            if used_chars >= QA_TOTAL_BUDGET {
+                break;
+            }
+            let remain = QA_TOTAL_BUDGET - used_chars;
+            let cap = per_doc_cap.min(remain);
+            out.push_str(&format!(
+                "\n### [{} · {}] {}（`{}`）\n",
+                category_label(&e.category),
+                qa_reason_label(r),
+                e.title,
+                e.path
+            ));
+            if e.freshness.state == "stale" {
+                out.push_str(&format!(
+                    "⚠ 该文档可能已过期：写成后关联代码有改动（{}），引用前请结合当前代码核对。\n",
+                    e.freshness.changed.iter().take(6).cloned().collect::<Vec<_>>().join("、")
+                ));
+            }
+            let body = e.body.trim();
+            let take_str: String = body.chars().take(cap).collect();
+            used_chars += take_str.chars().count();
+            out.push_str(&take_str);
+            if body.chars().count() > cap {
+                out.push_str(&format!("\n……（节选，全文见 `{}`）", e.path));
+            }
+            out.push('\n');
+        }
+    } else if explicit_empty {
+        out.push_str("\n（用户本次清空了附带文档清单，未附带任何文档正文；请仅围绕用户问题作答或按需只读查阅仓库。）\n");
+    }
+
+    QaContext { total_entries, citations, context_markdown: out }
+}
+
+/// 严格按用户发送前编辑后的文档路径清单组装问答上下文（仅允许匹配已发现的知识库条目，杜绝越界路径）。
+/// - `selected_paths` 为空切片时，不附带任何文档正文，返回空 `citations`；
+/// - `manual_paths` 用于标识用户手动勾选添加的文档（标注为 `manual`）。
+pub fn retrieve_for_qa_selected(
+    root: &Path,
+    selected_paths: &[String],
+    focus_path: Option<&str>,
+    manual_paths: &[String],
+) -> QaContext {
+    let (roots, all) = load_with_roots(root);
+    if all.is_empty() {
+        return QaContext { total_entries: 0, citations: Vec::new(), context_markdown: String::new() };
+    }
+    let norm = |p: &str| p.trim().replace('\\', "/");
+    let focus_norm = focus_path.map(norm).filter(|s| !s.is_empty());
+    let manual_set: HashSet<String> = manual_paths.iter().map(|p| norm(p)).filter(|s| !s.is_empty()).collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut reasons: Vec<&'static str> = Vec::new();
+    for raw in selected_paths {
+        if entries.len() >= QA_MANUAL_LIMIT {
+            break;
+        }
+        let want = norm(raw);
+        if want.is_empty() {
+            continue;
+        }
+        let Some(found) = all.iter().find(|e| e.path == want || e.path == format!("docs/{want}")) else {
+            continue;
+        };
+        if !seen.insert(found.path.clone()) {
+            continue;
+        }
+        let is_manual = manual_set.contains(&found.path) || manual_set.contains(&want);
+        let is_focus = focus_norm
+            .as_deref()
+            .is_some_and(|fp| found.path == fp || found.path == format!("docs/{fp}"));
+        let reason = if is_manual {
+            "manual"
+        } else if is_focus {
+            "focus"
+        } else {
+            "selected"
+        };
+        entries.push(found.clone());
+        reasons.push(reason);
+    }
+
+    if !entries.is_empty() {
+        mark_fresh(root, &roots, &mut entries);
+    }
+    render_qa_context(&all, &entries, &reasons, true)
 }
 
 /// 为“知识库问答”检索上下文：
@@ -1051,7 +1178,6 @@ pub fn qa_reason_label(reason: &str) -> &'static str {
 pub fn retrieve_for_qa(root: &Path, question: &str, focus_path: Option<&str>, limit: usize) -> QaContext {
     let limit = limit.clamp(1, 12);
     let (roots, all) = load_with_roots(root);
-    let total_entries = all.len();
     if all.is_empty() {
         return QaContext { total_entries: 0, citations: Vec::new(), context_markdown: String::new() };
     }
@@ -1214,67 +1340,7 @@ pub fn retrieve_for_qa(root: &Path, question: &str, focus_path: Option<&str>, li
     let reasons: Vec<&'static str> = picked.iter().map(|(_, r)| *r).collect();
     let mut entries: Vec<Entry> = picked.into_iter().map(|(e, _)| e).collect();
     mark_fresh(root, &roots, &mut entries);
-
-    let citations: Vec<QaCitation> = entries
-        .iter()
-        .zip(&reasons)
-        .map(|(e, r)| QaCitation {
-            path: e.path.clone(),
-            title: e.title.clone(),
-            category: e.category.clone(),
-            policy: e.policy.clone(),
-            stale: e.freshness.state == "stale",
-            reason: (*r).into(),
-        })
-        .collect();
-
-    // 渲染目录清单 + 选定条目正文节选
-    let mut out = String::new();
-    out.push_str("## 项目知识库目录清单\n");
-    out.push_str(&format!("共发现 {total_entries} 篇知识库文档"));
-    if total_entries > QA_CATALOG_LIMIT {
-        out.push_str(&format!("（以下列出前 {QA_CATALOG_LIMIT} 篇）"));
-    }
-    out.push_str("：\n");
-    for e in all.iter().take(QA_CATALOG_LIMIT) {
-        let sum = if e.summary.is_empty() { String::new() } else { format!(" — {}", e.summary) };
-        out.push_str(&format!("- [{}] {}（`{}`）{sum}\n", category_label(&e.category), e.title, e.path));
-    }
-
-    if !entries.is_empty() {
-        out.push_str("\n## 自动检索附带的知识库上下文\n");
-        let mut used_chars = 0usize;
-        for (e, r) in entries.iter().zip(&reasons) {
-            if used_chars >= QA_TOTAL_BUDGET {
-                break;
-            }
-            let remain = QA_TOTAL_BUDGET - used_chars;
-            let cap = QA_EXCERPT.min(remain);
-            out.push_str(&format!(
-                "\n### [{} · {}] {}（`{}`）\n",
-                category_label(&e.category),
-                qa_reason_label(r),
-                e.title,
-                e.path
-            ));
-            if e.freshness.state == "stale" {
-                out.push_str(&format!(
-                    "⚠ 该文档可能已过期：写成后关联代码有改动（{}），引用前请结合当前代码核对。\n",
-                    e.freshness.changed.iter().take(6).cloned().collect::<Vec<_>>().join("、")
-                ));
-            }
-            let body = e.body.trim();
-            let take_str: String = body.chars().take(cap).collect();
-            used_chars += take_str.chars().count();
-            out.push_str(&take_str);
-            if body.chars().count() > cap {
-                out.push_str(&format!("\n……（节选，全文见 `{}`）", e.path));
-            }
-            out.push('\n');
-        }
-    }
-
-    QaContext { total_entries, citations, context_markdown: out }
+    render_qa_context(&all, &entries, &reasons, false)
 }
 
 // ---------------------------------------------------------------- 写入
@@ -1655,5 +1721,30 @@ mod tests {
         // 3. 显式询问历史快照内容时可检索召回
         let snap = retrieve_for_qa(&r.0, "2024 旧版计费 批处理结算", None, 4);
         assert!(snap.citations.iter().any(|c| c.path == "docs/snapshots/2024-legacy-billing.md"));
+
+        // 4. 用户自定义附带清单：去重、忽略越界路径、保留手动标记、支持清空为 0 篇
+        let custom = retrieve_for_qa_selected(
+            &r.0,
+            &[
+                "docs/contracts/payment.md".into(),
+                "docs/contracts/payment.md".into(),
+                "../secret.md".into(),
+                "docs/overview.md".into(),
+            ],
+            Some("docs/overview.md"),
+            &["docs/contracts/payment.md".into()],
+        );
+        assert_eq!(custom.citations.len(), 2);
+        assert_eq!((custom.citations[0].path.as_str(), custom.citations[0].reason.as_str()), ("docs/contracts/payment.md", "manual"));
+        assert_eq!((custom.citations[1].path.as_str(), custom.citations[1].reason.as_str()), ("docs/overview.md", "focus"));
+        let body_section = custom.context_markdown.split("## 附带的知识库上下文").nth(1).unwrap_or("");
+        assert!(body_section.contains("微信支付回调"));
+        assert!(!body_section.contains("所有改动必须跑单测"));
+
+        let empty = retrieve_for_qa_selected(&r.0, &[], None, &[]);
+        assert!(empty.citations.is_empty());
+        assert_eq!(empty.total_entries, 4);
+        assert!(empty.context_markdown.contains("未附带任何文档正文"));
+        assert!(!empty.context_markdown.contains("这是订单与支付核心服务"));
     }
 }
