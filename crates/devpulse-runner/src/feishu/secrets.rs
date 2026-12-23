@@ -67,6 +67,8 @@ pub struct FeishuSecrets {
     #[serde(default)]
     pub app_secret: Option<String>,
     #[serde(default)]
+    pub bot_app_secret: Option<String>,
+    #[serde(default)]
     pub user_access_token: Option<String>,
     #[serde(default)]
     pub user_refresh_token: Option<String>,
@@ -78,6 +80,9 @@ impl Drop for FeishuSecrets {
     fn drop(&mut self) {
         self.hub_token.zeroize();
         if let Some(s) = self.app_secret.as_mut() {
+            s.zeroize();
+        }
+        if let Some(s) = self.bot_app_secret.as_mut() {
             s.zeroize();
         }
         if let Some(s) = self.user_access_token.as_mut() {
@@ -93,6 +98,7 @@ impl fmt::Debug for FeishuSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FeishuSecrets")
             .field("app_secret", &self.app_secret.as_ref().map(|_| "[REDACTED]"))
+            .field("bot_app_secret", &self.bot_app_secret.as_ref().map(|_| "[REDACTED]"))
             .field("user_access_token", &self.user_access_token.as_ref().map(|_| "[REDACTED]"))
             .field("user_refresh_token", &self.user_refresh_token.as_ref().map(|_| "[REDACTED]"))
             .field("token_expires_at", &self.token_expires_at)
@@ -172,7 +178,13 @@ impl SecretVault {
         let mut out = input.to_string();
         if let Ok(s) = self.load() {
             for secret in
-                [s.hub_token.as_deref(), s.app_secret.as_deref(), s.user_access_token.as_deref(), s.user_refresh_token.as_deref()]
+                [
+                    s.hub_token.as_deref(),
+                    s.app_secret.as_deref(),
+                    s.bot_app_secret.as_deref(),
+                    s.user_access_token.as_deref(),
+                    s.user_refresh_token.as_deref(),
+                ]
                     .into_iter()
                     .flatten()
             {
@@ -435,6 +447,7 @@ mod tests {
                 hub_token: None,
                 hub_url: None,
                 app_secret: Some(secret.into()),
+                bot_app_secret: None,
                 user_access_token: Some(tok.into()),
                 user_refresh_token: Some("ur-refresh-secret-999999".into()),
                 token_expires_at: Some(9_999_999),

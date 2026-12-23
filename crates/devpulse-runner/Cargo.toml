@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 devpulse-core = { version = "0.1.0", path = "../devpulse-core" }
+devpulse-feishu = { version = "0.1.0", path = "../devpulse-feishu" }
 base64 = "0.22"
 axum = "0.8.9"
 getrandom = "0.3"

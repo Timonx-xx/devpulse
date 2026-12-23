@@ -7,6 +7,7 @@
 //! 运行：`devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data`
 
 mod feishu;
+mod feishu_bot;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -81,6 +82,7 @@ const ONLINE_WINDOW_MS: i64 = 90_000;
 struct Hub {
     db: Arc<Mutex<Connection>>,
     cipher: feishu::HubSecretCipher,
+    bot: feishu_bot::HubFeishuBot,
     next_prune: Arc<std::sync::atomic::AtomicI64>,
 }
 
@@ -151,10 +153,20 @@ impl Hub {
         conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
         conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
         conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
+        feishu::ensure_feishu_bot_columns(&conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
         ensure_capsule_context_column(&conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
         ensure_invite_revoked_column(&conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
-        Ok(Self { db: Arc::new(Mutex::new(conn)), next_prune: Arc::default(), cipher })
+        Ok(Self {
+            db: Arc::new(Mutex::new(conn)),
+            next_prune: Arc::default(),
+            cipher,
+            bot: feishu_bot::HubFeishuBot::new(),
+        })
+    }
+
+    pub(crate) fn sync_feishu_ws(&self) {
+        self.bot.sync_connection(self);
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -449,6 +461,8 @@ async fn close_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     tx.execute("UPDATE invites SET revoked_at=?1 WHERE revoked_at IS NULL", [now])?;
     tx.execute("DELETE FROM feishu_oauth_states", [])?;
     tx.commit()?;
+    drop(db);
+    hub.bot.shutdown();
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1016,6 +1030,16 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/oauth/callback", post(feishu::oauth_callback))
         .route("/api/feishu/oauth/binding", get(feishu::get_binding).delete(feishu::delete_binding))
         .route("/api/feishu/events/callback", post(feishu::events_callback))
+        .route("/api/feishu/bot/status", get(feishu_bot::status))
+        .route("/api/feishu/bot/register/begin", post(feishu_bot::qr_register_begin))
+        .route("/api/feishu/bot/register/poll", post(feishu_bot::qr_register_poll))
+        .route("/api/feishu/bot/register/cancel", post(feishu_bot::qr_register_cancel))
+        .route("/api/feishu/bot/reconnect", post(feishu_bot::reconnect))
+        .route("/api/feishu/dispatches/pending", get(feishu_bot::pending_dispatches))
+        .route("/api/feishu/dispatches/{id}/claim", post(feishu_bot::claim_dispatch))
+        .route("/api/feishu/dispatches/{id}/result", post(feishu_bot::report_result))
+        .route("/api/feishu/dispatches/{id}/approval", post(feishu_bot::post_approval))
+        .route("/api/feishu/dispatches/{id}/approvals/{approval_id}", delete(feishu_bot::ack_approval))
         .layer(axum::middleware::from_fn_with_state(hub.clone(), team_guard))
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(hub)
@@ -1100,12 +1124,15 @@ async fn main() {
     }
     std::fs::create_dir_all(&data).expect("创建数据目录");
     let hub = Hub::open(&data.join("hub.db")).expect("打开数据库");
+    hub.sync_feishu_ws();
     let listener = tokio::net::TcpListener::bind(listen).await.expect("监听端口");
     println!("devpulse-hub {} 监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), data.display());
+    let hub_shutdown = hub.clone();
     axum::serve(listener, app(hub).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("服务异常退出");
+    hub_shutdown.bot.shutdown();
 }
 
 #[test]
@@ -1402,6 +1429,7 @@ mod tests {
                     clear_verification_token: false,
                     encrypt_key: None,
                     clear_encrypt_key: false,
+                    ..Default::default()
                 }),
             )
             .await
@@ -1421,6 +1449,7 @@ mod tests {
                 clear_verification_token: false,
                 encrypt_key: Some("ek_secret_456".into()),
                 clear_encrypt_key: false,
+                ..Default::default()
             }),
         )
         .await
@@ -1584,6 +1613,7 @@ mod tests {
                 clear_verification_token: false,
                 encrypt_key: Some(ek_val.into()),
                 clear_encrypt_key: false,
+                ..Default::default()
             }),
         )
         .await
@@ -1632,6 +1662,7 @@ mod tests {
                 clear_verification_token: false,
                 encrypt_key: None,
                 clear_encrypt_key: false,
+                ..Default::default()
             }),
         )
         .await
@@ -1690,6 +1721,7 @@ mod tests {
                 clear_verification_token: false,
                 encrypt_key: None,
                 clear_encrypt_key: true,
+                ..Default::default()
             }),
         )
         .await

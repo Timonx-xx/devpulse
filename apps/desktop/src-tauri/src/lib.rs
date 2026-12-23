@@ -7,7 +7,7 @@ mod sync;
 mod updater;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
@@ -790,13 +790,45 @@ pub fn run() {
             let store = Store::open(data_dir.join("devpulse.db")).map_err(|e| Box::new(std::io::Error::other(e.to_string())))?;
             let store = Arc::new(Mutex::new(store));
             let handle = app.handle().clone();
-            let engine = Engine::new(store, data_dir.clone(), Arc::new(move |e: EngineEvent| on_engine_event(&handle, e)));
+            let bot_slot: Arc<OnceLock<feishu::BotHandle>> = Arc::new(OnceLock::new());
+            let bridge_slot: Arc<OnceLock<Arc<hub::HubDispatchBridge>>> = Arc::new(OnceLock::new());
+            let bot_slot_ev = bot_slot.clone();
+            let bridge_slot_ev = bridge_slot.clone();
+            let engine = Engine::new(
+                store,
+                data_dir.clone(),
+                Arc::new(move |e: EngineEvent| {
+                    if let Some(bot) = bot_slot_ev.get() {
+                        bot.on_engine_event(&e);
+                    }
+                    if let Some(bridge) = bridge_slot_ev.get() {
+                        bridge.on_engine_event(&e);
+                    }
+                    on_engine_event(&handle, e);
+                }),
+            );
             let feishu_svc: feishu::Handle =
                 Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
+            let feishu_bot: feishu::BotHandle =
+                devpulse_runner::feishu::bot::FeishuBotService::new(engine.clone(), feishu_svc.vault());
+            let bot_emit_handle = app.handle().clone();
+            feishu_bot.set_status_callback(Arc::new(move |snap| {
+                let _ = bot_emit_handle.emit("dp-feishu-bot-status", snap);
+            }));
+            let _ = bot_slot.set(feishu_bot.clone());
+            let bot_boot = feishu_bot.clone();
+            tauri::async_runtime::spawn(async move {
+                bot_boot.sync_connection();
+            });
+            app.manage(feishu_bot);
+
             let hub = hub::HubClient::new(feishu_svc.vault());
             if hub.migrate(&mut engine.store().lock().unwrap_or_else(|e| e.into_inner())).is_err() {
                 eprintln!("团队令牌迁移失败，保留原记录，请检查本地凭据库");
             }
+            let hub_bridge = hub::HubDispatchBridge::new(engine.clone(), hub.clone());
+            let _ = bridge_slot.set(hub_bridge.clone());
+            hub_bridge.spawn_poll();
             hub::spawn_sync(engine.clone(), hub.clone());
             let github: sync::Handle = Arc::new(devpulse_runner::sync::GithubSync::new(engine.store().clone(), &data_dir));
             sync::spawn_loop(app.handle().clone(), github.clone());
@@ -902,6 +934,14 @@ pub fn run() {
             feishu::feishu_prepare_task_draft,
             feishu::feishu_set_item_status,
             feishu::feishu_mention_count,
+            feishu::feishu_bot_config,
+            feishu::feishu_bot_save_config,
+            feishu::feishu_bot_qr_begin,
+            feishu::feishu_bot_qr_poll,
+            feishu::feishu_bot_qr_cancel,
+            feishu::feishu_bot_pairing_code,
+            feishu::feishu_bot_unbind_owner,
+            feishu::feishu_bot_reconnect,
             pds::pds_mcp_config,
             pds::pds_mcp_save_config,
             pds::pds_mcp_test_connection,
@@ -916,6 +956,9 @@ pub fn run() {
         .expect("error while building DevPulse")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(bot) = app.try_state::<feishu::BotHandle>() {
+                    bot.shutdown();
+                }
                 if let Some(qa) = app.try_state::<Arc<kb_qa::KbQaService>>() {
                     let qa = qa.inner().clone();
                     tauri::async_runtime::block_on(async move { qa.stop_all().await });

@@ -34,7 +34,7 @@ const KEY_FILE: &str = ".hub-secret.key";
 const OAUTH_STATE_TTL_MS: i64 = 10 * 60_000;
 const HUB_OAUTH_SCOPES: &str = "docx:document:readonly bitable:app:readonly sheets:spreadsheet:readonly drive:drive:readonly wiki:wiki:readonly contact:user.base:readonly";
 
-const AAD_APP_SECRET: &str = "app_secret";
+pub(crate) const AAD_APP_SECRET: &str = "app_secret";
 const AAD_VERIFICATION_TOKEN: &str = "verification_token";
 const AAD_ENCRYPT_KEY: &str = "encrypt_key";
 
@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS feishu_config (
   app_secret_enc         TEXT,
   verification_token_enc TEXT,
   encrypt_key_enc        TEXT,
+  ws_enabled             INTEGER NOT NULL DEFAULT 0,
+  brand                  TEXT NOT NULL DEFAULT 'feishu',
   updated_by             TEXT,
   updated_at             INTEGER NOT NULL
 );
@@ -71,7 +73,65 @@ CREATE TABLE IF NOT EXISTS feishu_webhook_events (
   doc_token   TEXT,
   received_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS feishu_dispatches (
+  id              TEXT PRIMARY KEY,
+  target_user_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  claimed_device  TEXT,
+  sender_open_id  TEXT NOT NULL,
+  sender_name     TEXT,
+  chat_id         TEXT NOT NULL,
+  chat_type       TEXT NOT NULL,
+  chat_name       TEXT,
+  message_id      TEXT NOT NULL UNIQUE,
+  parent_id       TEXT,
+  parent_task_id  TEXT,
+  reply_card_id   TEXT,
+  project_hint    TEXT,
+  force_new       INTEGER NOT NULL DEFAULT 0,
+  prompt          TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'queued',
+  task_id         TEXT,
+  task_title      TEXT,
+  branch          TEXT,
+  agent           TEXT,
+  result_summary  TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feishu_dispatches_target ON feishu_dispatches(target_user_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feishu_dispatches_card ON feishu_dispatches(reply_card_id);
+CREATE TABLE IF NOT EXISTS feishu_dispatch_approvals (
+  token_allow        TEXT PRIMARY KEY,
+  token_deny         TEXT NOT NULL UNIQUE,
+  dispatch_id        TEXT NOT NULL REFERENCES feishu_dispatches(id) ON DELETE CASCADE,
+  approval_id        TEXT NOT NULL,
+  target_user_id     TEXT NOT NULL,
+  authorized_open_id TEXT NOT NULL,
+  task_title         TEXT NOT NULL,
+  action_desc        TEXT NOT NULL,
+  card_message_id    TEXT NOT NULL,
+  decision           TEXT,
+  decided_at         INTEGER,
+  created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feishu_approvals_dispatch ON feishu_dispatch_approvals(dispatch_id);
 "#;
+
+/// 旧库无损补列：为既有 `feishu_config` 补充 `ws_enabled` 与 `brand`。
+pub fn ensure_feishu_bot_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut st = conn.prepare("PRAGMA table_info(feishu_config)")?;
+    let cols: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !cols.iter().any(|c| c == "ws_enabled") {
+        conn.execute("ALTER TABLE feishu_config ADD COLUMN ws_enabled INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !cols.iter().any(|c| c == "brand") {
+        conn.execute("ALTER TABLE feishu_config ADD COLUMN brand TEXT NOT NULL DEFAULT 'feishu'", [])?;
+    }
+    Ok(())
+}
 
 struct MasterKey([u8; 32]);
 
@@ -210,18 +270,20 @@ impl HubSecretCipher {
 }
 
 #[derive(Default)]
-struct StoredFeishuConfig {
-    app_id: String,
-    app_secret_enc: Option<String>,
-    verification_token_enc: Option<String>,
-    encrypt_key_enc: Option<String>,
-    updated_by: Option<String>,
-    updated_by_name: Option<String>,
-    updated_at: Option<i64>,
+pub(crate) struct StoredFeishuConfig {
+    pub app_id: String,
+    pub app_secret_enc: Option<String>,
+    pub verification_token_enc: Option<String>,
+    pub encrypt_key_enc: Option<String>,
+    pub ws_enabled: bool,
+    pub brand: String,
+    pub updated_by: Option<String>,
+    pub updated_by_name: Option<String>,
+    pub updated_at: Option<i64>,
 }
 
 impl StoredFeishuConfig {
-    fn capabilities(&self) -> HubFeishuCapabilities {
+    pub(crate) fn capabilities(&self) -> HubFeishuCapabilities {
         let app_id_configured = !self.app_id.is_empty();
         let oauth_configured = app_id_configured && self.app_secret_enc.is_some();
         let callback_configured = self.verification_token_enc.is_some() || self.encrypt_key_enc.is_some();
@@ -237,10 +299,12 @@ impl StoredFeishuConfig {
             callback_configured,
             signature_enforced: self.encrypt_key_enc.is_some(),
             callback_path: FEISHU_CALLBACK_PATH.into(),
+            ws_enabled: self.ws_enabled && oauth_configured,
+            brand: if self.brand.is_empty() { "feishu".into() } else { self.brand.clone() },
         }
     }
 
-    fn view(&self, backend: &str) -> HubFeishuConfigView {
+    pub(crate) fn view(&self, backend: &str) -> HubFeishuConfigView {
         HubFeishuConfigView {
             app_id: self.app_id.clone(),
             has_app_secret: self.app_secret_enc.is_some(),
@@ -251,6 +315,8 @@ impl StoredFeishuConfig {
             updated_at: self.updated_at,
             updated_by: self.updated_by.clone(),
             updated_by_name: self.updated_by_name.clone(),
+            ws_enabled: self.ws_enabled,
+            brand: if self.brand.is_empty() { "feishu".into() } else { self.brand.clone() },
         }
     }
 }
@@ -280,13 +346,15 @@ impl fmt::Debug for RuntimeCallbackSecrets {
     }
 }
 
-fn load_stored_config(db: &Connection) -> rusqlite::Result<StoredFeishuConfig> {
+pub(crate) fn load_stored_config(db: &Connection) -> rusqlite::Result<StoredFeishuConfig> {
     let row = db
         .query_row(
             "SELECT c.app_id, c.app_secret_enc, c.verification_token_enc, c.encrypt_key_enc,
                     c.updated_by,
                     CASE WHEN c.updated_by IS NULL THEN NULL ELSE COALESCE(u.display_name, '已注销成员') END,
-                    c.updated_at
+                    c.updated_at,
+                    c.ws_enabled,
+                    c.brand
              FROM feishu_config c
              LEFT JOIN users u ON u.id = c.updated_by
              WHERE c.id = 1",
@@ -300,11 +368,16 @@ fn load_stored_config(db: &Connection) -> rusqlite::Result<StoredFeishuConfig> {
                     updated_by: r.get(4)?,
                     updated_by_name: r.get(5)?,
                     updated_at: Some(r.get(6)?),
+                    ws_enabled: r.get::<_, i64>(7)? != 0,
+                    brand: r.get::<_, String>(8)?,
                 })
             },
         )
         .optional()?;
-    Ok(row.unwrap_or_default())
+    Ok(row.unwrap_or_else(|| StoredFeishuConfig {
+        brand: "feishu".into(),
+        ..Default::default()
+    }))
 }
 
 fn load_callback_secrets(db: &Connection, cipher: &HubSecretCipher) -> Result<RuntimeCallbackSecrets, ApiError> {
@@ -350,7 +423,7 @@ pub async fn get_config(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct SaveHubFeishuConfigReq {
     #[serde(default)]
     pub app_id: Option<String>,
@@ -366,6 +439,10 @@ pub struct SaveHubFeishuConfigReq {
     pub encrypt_key: Option<String>,
     #[serde(default)]
     pub clear_encrypt_key: bool,
+    #[serde(default)]
+    pub ws_enabled: Option<bool>,
+    #[serde(default)]
+    pub brand: Option<String>,
 }
 
 fn validate_secret_input(label: &str, raw: &str) -> Result<String, ApiError> {
@@ -449,24 +526,44 @@ pub async fn save_config(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
         req.clear_encrypt_key,
     )?;
 
+    let ws_enabled = req.ws_enabled.unwrap_or(existing.ws_enabled);
+    let brand = req
+        .brand
+        .as_deref()
+        .map(|b| if b.trim().eq_ignore_ascii_case("lark") { "lark".to_string() } else { "feishu".to_string() })
+        .unwrap_or_else(|| if existing.brand.is_empty() { "feishu".into() } else { existing.brand.clone() });
+
     let now = now_ms();
     tx.execute(
-        "INSERT INTO feishu_config(id, app_id, app_secret_enc, verification_token_enc, encrypt_key_enc, updated_by, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO feishu_config(id, app_id, app_secret_enc, verification_token_enc, encrypt_key_enc, ws_enabled, brand, updated_by, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET
            app_id = excluded.app_id,
            app_secret_enc = excluded.app_secret_enc,
            verification_token_enc = excluded.verification_token_enc,
            encrypt_key_enc = excluded.encrypt_key_enc,
+           ws_enabled = excluded.ws_enabled,
+           brand = excluded.brand,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at",
-        params![app_id, app_secret_enc, verification_token_enc, encrypt_key_enc, actor.id, now],
+        params![
+            app_id,
+            app_secret_enc,
+            verification_token_enc,
+            encrypt_key_enc,
+            if ws_enabled { 1 } else { 0 },
+            brand,
+            actor.id,
+            now
+        ],
     )?;
 
     let stored = load_stored_config(&tx)?;
     let view = stored.view(hub.cipher.backend_name());
     let caps = stored.capabilities();
     tx.commit()?;
+    drop(conn);
+    hub.sync_feishu_ws();
     Ok(Json(json!({
         "ok": true,
         "config": view,
@@ -481,10 +578,12 @@ pub async fn delete_config(State(hub): State<Hub>, headers: HeaderMap) -> ApiRes
     let actor = hub.auth_db(&tx, &headers)?;
     require_admin(&actor)?;
     tx.execute("DELETE FROM feishu_config WHERE id = 1", [])?;
-    let empty = StoredFeishuConfig::default();
+    let empty = StoredFeishuConfig { brand: "feishu".into(), ..Default::default() };
     let view = empty.view(hub.cipher.backend_name());
     let caps = empty.capabilities();
     tx.commit()?;
+    drop(conn);
+    hub.sync_feishu_ws();
     Ok(Json(json!({
         "ok": true,
         "config": view,

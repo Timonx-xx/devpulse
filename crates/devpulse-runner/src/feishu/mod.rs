@@ -1,5 +1,6 @@
 //! 飞书文档绑定服务（个人版直连：安全凭据库 + 本地 OAuth 授权 + 轮询同步 + 一键转任务 + 知识库同步）。
 
+pub mod bot;
 pub mod parser;
 pub mod secrets;
 

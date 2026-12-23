@@ -1,0 +1,648 @@
+//! 飞书开放平台 Bot Open API 客户端：
+//! - `tenant_access_token` 提前 300s 刷新 + 令牌过期码（99991661/63/64）自动刷一次重试
+//! - 错误码精准分类（Unauthorized / RateLimited / NotAllowed / NotReady / Transient）
+//! - 机器人信息探测（`/bot/v3/info`）、长连接端点（`/callback/ws/endpoint`）
+//! - 卡片发送/引用回复/原位改卡（自动围栏分片）、GLANCE（👀）表情回应、群名与消息发送者查询
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroize;
+
+use crate::card::{CardOut, MAX_CARD_MARKDOWN_BYTES, build_card_json, split_markdown};
+use crate::{Brand, ChatKind, ChatPlace};
+
+const TOKEN_EXPIRED_CODES: &[i64] = &[99991661, 99991663, 99991664];
+const AUTH_FAILED_CODES: &[i64] = &[10003, 10014, 20001, 99991660, 99991665];
+const NOT_ALLOWED_CODES: &[i64] = &[99991672, 99991679, 99991668, 230027, 10012];
+const RATE_LIMITED_CODE: i64 = 99991400;
+const SENT_KEPT: usize = 4096;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FeishuApiError {
+    #[error("飞书应用凭据无效或已失效：{0}")]
+    Unauthorized(String),
+    #[error("飞书接口限流，需等待 {0:?} 后重试")]
+    RateLimited(Duration),
+    #[error("飞书应用权限不足或未就绪：{0}")]
+    NotAllowed(String),
+    #[error("飞书尚未开启长连接或应用未发布：{0}")]
+    NotReady(String),
+    #[error("飞书接口调用失败：{0}")]
+    Other(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotIdentity {
+    pub open_id: String,
+    pub app_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct WsClientConfig {
+    #[serde(rename = "PingInterval", default)]
+    pub ping_interval: Option<f64>,
+    #[serde(rename = "ReconnectInterval", default)]
+    pub reconnect_interval: Option<f64>,
+    #[serde(rename = "ReconnectNonce", default)]
+    pub reconnect_nonce: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WsEndpoint {
+    pub url: String,
+    pub service_id: i32,
+    pub client_config: WsClientConfig,
+}
+
+struct TokenCache {
+    token: String,
+    expires_at: Instant,
+}
+
+struct CredentialsInner {
+    app_id: String,
+    app_secret: String,
+}
+
+impl Drop for CredentialsInner {
+    fn drop(&mut self) {
+        self.app_secret.zeroize();
+    }
+}
+
+#[derive(Clone)]
+pub struct FeishuBotApi {
+    open_base: String,
+    brand: Brand,
+    creds: Arc<CredentialsInner>,
+    http: reqwest::Client,
+    token: Arc<tokio::sync::Mutex<Option<TokenCache>>>,
+    self_bot: Arc<Mutex<Option<BotIdentity>>>,
+    sent_ids: Arc<Mutex<(HashSet<String>, VecDeque<String>)>>,
+    chat_names: Arc<Mutex<HashMap<String, String>>>,
+    user_names: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl FeishuBotApi {
+    pub fn new(app_id: impl Into<String>, app_secret: impl Into<String>, brand: Brand) -> Self {
+        Self::with_base(app_id, app_secret, brand, brand.bases().0)
+    }
+
+    pub fn with_base(
+        app_id: impl Into<String>,
+        app_secret: impl Into<String>,
+        brand: Brand,
+        open_base: impl Into<String>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("feishu bot http client");
+        Self {
+            open_base: open_base.into().trim_end_matches('/').to_string(),
+            brand,
+            creds: Arc::new(CredentialsInner {
+                app_id: app_id.into(),
+                app_secret: app_secret.into(),
+            }),
+            http,
+            token: Arc::new(tokio::sync::Mutex::new(None)),
+            self_bot: Arc::new(Mutex::new(None)),
+            sent_ids: Arc::new(Mutex::new((HashSet::new(), VecDeque::new()))),
+            chat_names: Arc::new(Mutex::new(HashMap::new())),
+            user_names: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.creds.app_id
+    }
+
+    pub fn brand(&self) -> Brand {
+        self.brand
+    }
+
+    pub fn cached_bot(&self) -> Option<BotIdentity> {
+        self.self_bot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn cache_user_name(&self, open_id: &str, name: &str) {
+        if !open_id.is_empty() && !name.is_empty() {
+            self.user_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(open_id.to_string(), name.to_string());
+        }
+    }
+
+    pub fn cached_user_name(&self, open_id: &str) -> Option<String> {
+        self.user_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(open_id)
+            .cloned()
+    }
+
+    pub fn cache_chat_name(&self, chat_id: &str, name: &str) {
+        if !chat_id.is_empty() && !name.is_empty() {
+            self.chat_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(chat_id.to_string(), name.to_string());
+        }
+    }
+
+    pub fn remember_sent(&self, message_id: &str) {
+        if message_id.is_empty() {
+            return;
+        }
+        let mut g = self.sent_ids.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.insert(message_id.to_string()) {
+            g.1.push_back(message_id.to_string());
+            if g.1.len() > SENT_KEPT
+                && let Some(old) = g.1.pop_front()
+            {
+                g.0.remove(&old);
+            }
+        }
+    }
+
+    pub async fn is_our_message(&self, message_id: &str) -> bool {
+        if message_id.is_empty() {
+            return false;
+        }
+        if self
+            .sent_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .contains(message_id)
+        {
+            return true;
+        }
+        let path = format!("/open-apis/im/v1/messages/{}", url_encode_seg(message_id));
+        let Ok(v) = self.call_json(reqwest::Method::GET, &path, None).await else {
+            return false;
+        };
+        let sender = v.pointer("/items/0/sender");
+        let sender_type = sender.and_then(|s| s.get("sender_type")).and_then(Value::as_str);
+        let sender_id = sender.and_then(|s| s.get("id")).and_then(Value::as_str);
+        sender_type == Some("app") && sender_id == Some(self.creds.app_id.as_str())
+    }
+
+    pub async fn tenant_token(&self, force_refresh: bool) -> Result<String, FeishuApiError> {
+        let mut guard = self.token.lock().await;
+        if !force_refresh
+            && let Some(ref c) = *guard
+            && Instant::now() < c.expires_at
+        {
+            return Ok(c.token.clone());
+        }
+        let url = format!("{}/open-apis/auth/v3/tenant_access_token/internal", self.open_base);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({
+                "app_id": self.creds.app_id,
+                "app_secret": self.creds.app_secret,
+            }))
+            .send()
+            .await
+            .map_err(|e| FeishuApiError::Other(format!("获取 tenant_access_token 失败：{e}")))?;
+        let status = resp.status().as_u16();
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| FeishuApiError::Other(format!("解析 tenant_access_token 响应失败：{e}")))?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let msg = v.get("msg").and_then(Value::as_str).unwrap_or("");
+        let token = v.get("tenant_access_token").and_then(Value::as_str).unwrap_or("");
+        if code == 0 && !token.is_empty() {
+            let expire = v.get("expire").and_then(Value::as_u64).unwrap_or(7200).max(600);
+            let ttl = Duration::from_secs(expire.saturating_sub(300));
+            *guard = Some(TokenCache {
+                token: token.to_string(),
+                expires_at: Instant::now() + ttl,
+            });
+            return Ok(token.to_string());
+        }
+        if AUTH_FAILED_CODES.contains(&code) || status == 401 {
+            return Err(FeishuApiError::Unauthorized(format!("code {code}: {msg}")));
+        }
+        Err(FeishuApiError::Other(format!("HTTP {status}, code {code}: {msg}")))
+    }
+
+    /// 获取机器人身份（同时验证应用凭据与机器人能力是否已开启）。
+    pub async fn bot_info(&self) -> Result<BotIdentity, FeishuApiError> {
+        let v = self
+            .call_json(reqwest::Method::GET, "/open-apis/bot/v3/info", None)
+            .await
+            .map_err(|e| match e {
+                FeishuApiError::NotAllowed(m) => {
+                    FeishuApiError::NotReady(format!("飞书拒绝了该应用机器人（{m}），请确认应用已发布并开启机器人能力"))
+                }
+                other => other,
+            })?;
+        let bot = v.get("bot").unwrap_or(&v);
+        let open_id = bot
+            .get("open_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let app_name = bot
+            .get("app_name")
+            .and_then(Value::as_str)
+            .unwrap_or("DevPulse")
+            .to_string();
+        let info = BotIdentity { open_id, app_name };
+        *self.self_bot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
+        Ok(info)
+    }
+
+    /// 申请飞书 WebSocket 长连接 WSS 地址与心跳配置。
+    pub async fn ws_endpoint(&self) -> Result<WsEndpoint, FeishuApiError> {
+        let url = format!("{}/callback/ws/endpoint", self.open_base);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({
+                "AppID": self.creds.app_id,
+                "AppSecret": self.creds.app_secret,
+            }))
+            .send()
+            .await
+            .map_err(|e| FeishuApiError::Other(format!("请求长连接端点失败：{e}")))?;
+        let status = resp.status().as_u16();
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| FeishuApiError::Other(format!("解析长连接端点响应失败：{e}")))?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let msg = v.get("msg").and_then(Value::as_str).unwrap_or("");
+        let ws_url = v.pointer("/data/URL").and_then(Value::as_str).unwrap_or("");
+        if code == 0 && !ws_url.is_empty() {
+            let parsed = url::Url::parse(ws_url)
+                .map_err(|e| FeishuApiError::Other(format!("长连接 URL 非法：{e}")))?;
+            let service_id = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "service_id")
+                .and_then(|(_, v)| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            let client_config = v
+                .pointer("/data/ClientConfig")
+                .and_then(|c| serde_json::from_value::<WsClientConfig>(c.clone()).ok())
+                .unwrap_or_default();
+            return Ok(WsEndpoint {
+                url: ws_url.to_string(),
+                service_id,
+                client_config,
+            });
+        }
+        if AUTH_FAILED_CODES.contains(&code) || status == 401 {
+            return Err(FeishuApiError::Unauthorized(format!("code {code}: {msg}")));
+        }
+        if code == 0 || code == 1 || code == 1000040343 || status >= 500 {
+            return Err(FeishuApiError::Other(format!("长连接暂不可用（HTTP {status}, code {code}）")));
+        }
+        Err(FeishuApiError::NotReady(format!(
+            "飞书尚未为该应用开启长连接（code {code} {msg}），请确认应用已发布并在事件订阅中选择「使用长连接接收事件」"
+        )))
+    }
+
+    /// 发送卡片消息（超长自动按 20KB 围栏安全分段；首段优先引用回复 `reply_to`，若原消息已撤回自动降级直发）。
+    /// 返回含按钮的卡片 message_id，否则返回最后一张卡片的 message_id。
+    pub async fn send_card(
+        &self,
+        place: &ChatPlace,
+        reply_to: Option<&str>,
+        card: &CardOut,
+    ) -> Result<String, FeishuApiError> {
+        let parts = split_markdown(&card.markdown, MAX_CARD_MARKDOWN_BYTES);
+        let mut current_reply = reply_to.filter(|s| !s.is_empty()).map(str::to_string);
+        let mut last_id = String::new();
+        let mut button_id = String::new();
+
+        for (i, chunk) in parts.iter().enumerate() {
+            let mut part = card.clone();
+            part.markdown = chunk.clone();
+            if i > 0 {
+                part.title = None;
+            }
+            if i + 1 < parts.len() {
+                part.buttons.clear();
+            }
+            let content = build_card_json(&part, place);
+            let msg_id = self
+                .post_message(place, current_reply.as_deref(), "interactive", &content)
+                .await?;
+            current_reply = None;
+            last_id = msg_id.clone();
+            if !part.buttons.is_empty() {
+                button_id = msg_id;
+            }
+        }
+        Ok(if !button_id.is_empty() { button_id } else { last_id })
+    }
+
+    /// 原位更新已发送的卡片消息（`PATCH /open-apis/im/v1/messages/{message_id}`）。
+    pub async fn update_card(
+        &self,
+        place: &ChatPlace,
+        message_id: &str,
+        card: &CardOut,
+    ) -> Result<(), FeishuApiError> {
+        let mut single = card.clone();
+        let parts = split_markdown(&card.markdown, MAX_CARD_MARKDOWN_BYTES);
+        single.markdown = parts.into_iter().next().unwrap_or_default();
+        let content = build_card_json(&single, place);
+        let path = format!("/open-apis/im/v1/messages/{}", url_encode_seg(message_id));
+        let _ = self
+            .call_json(reqwest::Method::PATCH, &path, Some(json!({ "content": content })))
+            .await?;
+        Ok(())
+    }
+
+    /// 给用户消息加上 `GLANCE`（👀）表情回应，表示已受理。
+    pub async fn add_glance_reaction(&self, message_id: &str) -> Result<(), FeishuApiError> {
+        let path = format!("/open-apis/im/v1/messages/{}/reactions", url_encode_seg(message_id));
+        let _ = self
+            .call_json(
+                reqwest::Method::POST,
+                &path,
+                Some(json!({ "reaction_type": { "emoji_type": "GLANCE" } })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 查询群名称（带内存缓存）。
+    pub async fn resolve_chat_name(&self, chat_id: &str) -> Option<String> {
+        if chat_id.is_empty() {
+            return None;
+        }
+        if let Some(name) = self
+            .chat_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat_id)
+            .cloned()
+        {
+            return Some(name);
+        }
+        let path = format!("/open-apis/im/v1/chats/{}", url_encode_seg(chat_id));
+        let v = self.call_json(reqwest::Method::GET, &path, None).await.ok()?;
+        let name = v.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+        self.cache_chat_name(chat_id, &name);
+        Some(name)
+    }
+
+    /// 尝试从群成员列表缓存解析用户显示名。
+    pub async fn resolve_member_name(&self, chat_id: Option<&str>, open_id: &str) -> Option<String> {
+        if open_id.is_empty() {
+            return None;
+        }
+        if let Some(n) = self.cached_user_name(open_id) {
+            return Some(n);
+        }
+        let cid = chat_id.filter(|s| !s.is_empty())?;
+        let path = format!(
+            "/open-apis/im/v1/chats/{}/members?member_id_type=open_id&page_size=100",
+            url_encode_seg(cid)
+        );
+        let v = self.call_json(reqwest::Method::GET, &path, None).await.ok()?;
+        let items = v.get("items").and_then(Value::as_array)?;
+        for item in items {
+            if let (Some(mid), Some(name)) = (
+                item.get("member_id").and_then(Value::as_str),
+                item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                self.cache_user_name(mid, name);
+            }
+        }
+        self.cached_user_name(open_id)
+    }
+
+    async fn post_message(
+        &self,
+        place: &ChatPlace,
+        reply_to: Option<&str>,
+        msg_type: &str,
+        content: &str,
+    ) -> Result<String, FeishuApiError> {
+        let mut uuid_bytes = [0u8; 16];
+        let _ = getrandom::fill(&mut uuid_bytes);
+        let uuid = hex::encode(uuid_bytes);
+
+        if let Some(parent_id) = reply_to.filter(|s| !s.is_empty()) {
+            let path = format!("/open-apis/im/v1/messages/{}/reply", url_encode_seg(parent_id));
+            match self
+                .call_json(
+                    reqwest::Method::POST,
+                    &path,
+                    Some(json!({
+                        "msg_type": msg_type,
+                        "content": content,
+                        "uuid": uuid,
+                    })),
+                )
+                .await
+            {
+                Ok(v) => {
+                    let mid = v
+                        .get("message_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.remember_sent(&mid);
+                    return Ok(mid);
+                }
+                Err(FeishuApiError::Other(ref m))
+                | Err(FeishuApiError::NotAllowed(ref m))
+                    if m.contains("230011") || m.contains("231003") =>
+                {
+                    // 原消息已撤回或不存在：降级直发到原会话
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let id_type = match place.kind {
+            ChatKind::Dm if place.id.starts_with("oc_") => "chat_id",
+            ChatKind::Dm => "open_id",
+            ChatKind::Group => "chat_id",
+        };
+        let path = format!("/open-apis/im/v1/messages?receive_id_type={id_type}");
+        let v = self
+            .call_json(
+                reqwest::Method::POST,
+                &path,
+                Some(json!({
+                    "receive_id": place.id,
+                    "msg_type": msg_type,
+                    "content": content,
+                    "uuid": uuid,
+                })),
+            )
+            .await?;
+        let mid = v
+            .get("message_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        self.remember_sent(&mid);
+        Ok(mid)
+    }
+
+    pub async fn call_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, FeishuApiError> {
+        for attempt in 0..2 {
+            let token = self.tenant_token(attempt > 0).await?;
+            let url = format!("{}{path}", self.open_base);
+            let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
+            if let Some(ref b) = body {
+                req = req.json(b);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| FeishuApiError::Other(format!("{path} 请求失败：{e}")))?;
+            let status = resp.status().as_u16();
+            if status == 429 {
+                let secs = resp
+                    .headers()
+                    .get("x-ogw-ratelimit-reset")
+                    .or_else(|| resp.headers().get("retry-after"))
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 60);
+                return Err(FeishuApiError::RateLimited(Duration::from_secs(secs)));
+            }
+            let whole: Value = resp
+                .json()
+                .await
+                .map_err(|e| FeishuApiError::Other(format!("{path} 响应解析失败：{e}")))?;
+            let code = whole.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            let msg = whole.get("msg").and_then(Value::as_str).unwrap_or("");
+            if status < 300 && code == 0 {
+                if let Some(data) = whole.get("data")
+                    && !data.is_null()
+                {
+                    return Ok(data.clone());
+                }
+                return Ok(whole);
+            }
+            if TOKEN_EXPIRED_CODES.contains(&code) && attempt == 0 {
+                continue;
+            }
+            if code == RATE_LIMITED_CODE {
+                return Err(FeishuApiError::RateLimited(Duration::from_secs(1)));
+            }
+            if status == 401 || AUTH_FAILED_CODES.contains(&code) {
+                return Err(FeishuApiError::Unauthorized(format!("{path}: code {code}: {msg}")));
+            }
+            if NOT_ALLOWED_CODES.contains(&code) {
+                return Err(FeishuApiError::NotAllowed(format!("{path}: code {code}: {msg}")));
+            }
+            return Err(FeishuApiError::Other(format!("{path}: HTTP {status}, code {code}: {msg}")));
+        }
+        Err(FeishuApiError::Other(format!("{path}: token 重试失败")))
+    }
+}
+
+fn url_encode_seg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::Path,
+        http::HeaderMap,
+        routing::{get, patch, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn refreshes_expired_token_once_and_sends_and_updates_card() {
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let sent_cards = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let tc = token_calls.clone();
+        let sc = sent_cards.clone();
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(move || {
+                    let tc = tc.clone();
+                    async move {
+                        let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(json!({"code": 0, "tenant_access_token": format!("tok_{n}"), "expire": 7200}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer tok_1") {
+                        return Json(json!({"code": 99991663, "msg": "token expired"}));
+                    }
+                    Json(json!({"code": 0, "bot": {"open_id": "ou_bot_1", "app_name": "DevPulse Bot"}}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reply",
+                post(move |Path(_mid): Path<String>, Json(body): Json<Value>| {
+                    let sc = sc.clone();
+                    async move {
+                        sc.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {"message_id": "om_reply_1"}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}",
+                patch(|Path(_mid): Path<String>, Json(_body): Json<Value>| async move {
+                    Json(json!({"code": 0, "data": {}}))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = FeishuBotApi::with_base("cli_test", "sec_test", Brand::Feishu, format!("http://{addr}"));
+        let bot = api.bot_info().await.unwrap();
+        assert_eq!(bot.open_id, "ou_bot_1");
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+
+        let place = ChatPlace { id: "oc_chat1".into(), kind: ChatKind::Group, name: Some("研发群".into()) };
+        let card = crate::card::task_result_card("completed", "修复构建", Some("devpulse"), Some("devpulse/1234"), Some("codex"), "已完成");
+        let mid = api.send_card(&place, Some("om_user_1"), &card).await.unwrap();
+        assert_eq!(mid, "om_reply_1");
+        assert!(api.is_our_message("om_reply_1").await);
+        api.update_card(&place, &mid, &card).await.unwrap();
+        assert_eq!(sent_cards.lock().unwrap().len(), 1);
+
+        srv.abort();
+        let _ = srv.await;
+    }
+}

@@ -1,0 +1,431 @@
+import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  api,
+  timeAgo,
+  type BotConnectionState,
+  type BotStatusSnapshot,
+  type FeishuBotConfigView,
+  type FeishuBrand,
+  type FeishuRegistrationView,
+  type ProjectView,
+} from "../api";
+import { toast, toastError } from "../store";
+import { Group, Row } from "../components/Form";
+import { Icon } from "../components/Icon";
+import { confirmDialog } from "../components/Modals";
+import { Select } from "../components/Select";
+
+const STATE_LABEL: Record<BotConnectionState, { text: string; dot: string }> = {
+  connected: { text: "长连接已在线", dot: "dot-ok" },
+  connecting: { text: "正在建立长连接…", dot: "dot-warn" },
+  reconnecting: { text: "断线重连中…", dot: "dot-warn" },
+  not_ready: { text: "待应用发布或开启长连接", dot: "dot-warn" },
+  unauthorized: { text: "凭据无效，已停止重试", dot: "dot-bad" },
+  failed: { text: "连接失败，等待重试", dot: "dot-bad" },
+  disconnected: { text: "未启动", dot: "dot-n" },
+};
+
+const BRAND_OPTIONS = [
+  { value: "feishu", label: "飞书（国内版）" },
+  { value: "lark", label: "Lark（国际版）" },
+];
+
+/** 设置页：个人版飞书派活（扫码一步创建自建应用 + 本机 WebSocket 长连接收事件 + 卡片回复）。 */
+export function FeishuBotSection() {
+  const [cfg, setCfg] = useState<FeishuBotConfigView | null>(null);
+  const [projects, setProjects] = useState<ProjectView[]>([]);
+  const [enabled, setEnabled] = useState(false);
+  const [brand, setBrand] = useState<FeishuBrand>("feishu");
+  const [appId, setAppId] = useState("");
+  const [appSecret, setAppSecret] = useState("");
+  const [defaultProjectId, setDefaultProjectId] = useState("");
+  const [allowOthers, setAllowOthers] = useState(false);
+  const [qrAppName, setQrAppName] = useState("DevPulse 个人派活助手");
+  const [qr, setQr] = useState<FeishuRegistrationView | null>(null);
+  const [qrStatusText, setQrStatusText] = useState("");
+  const [showManual, setShowManual] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const pollTimer = useRef<number | null>(null);
+
+  const clearPoll = () => {
+    if (pollTimer.current !== null) {
+      window.clearTimeout(pollTimer.current);
+      pollTimer.current = null;
+    }
+  };
+
+  const load = async () => {
+    try {
+      const [c, ps] = await Promise.all([api.feishuBotConfig(), api.listProjects()]);
+      setCfg(c);
+      setProjects(ps.filter((p) => !!p.local_path));
+      setEnabled(c.enabled);
+      setBrand(c.brand);
+      setAppId(c.app_id);
+      setDefaultProjectId(c.default_project_id ?? "");
+      setAllowOthers(c.allow_others);
+    } catch (e) {
+      toastError(e, "读取飞书派活配置失败");
+    }
+  };
+
+  useEffect(() => {
+    load();
+    const un = listen<BotStatusSnapshot>("dp-feishu-bot-status", (ev) => {
+      setCfg((prev) => (prev ? { ...prev, status: ev.payload } : prev));
+    });
+    return () => {
+      clearPoll();
+      un.then((f) => f());
+    };
+  }, []);
+
+  const schedulePoll = (sessionId: string, secs: number) => {
+    clearPoll();
+    pollTimer.current = window.setTimeout(async () => {
+      try {
+        const res = await api.feishuBotQrPoll(sessionId);
+        if (res.status === "pending") {
+          setQrStatusText("等待手机飞书扫码确认创建应用…");
+          schedulePoll(sessionId, res.interval_secs ?? 5);
+        } else if (res.status === "completed") {
+          setQr(null);
+          setQrStatusText("");
+          toast("扫码建应用成功", res.message ?? "已自动启动本地飞书长连接", "success");
+          if (res.config) {
+            setCfg(res.config);
+            setEnabled(res.config.enabled);
+            setBrand(res.config.brand);
+            setAppId(res.config.app_id);
+          } else {
+            await load();
+          }
+        } else {
+          setQr(null);
+          setQrStatusText("");
+          toast("扫码创建未完成", res.message ?? res.status, res.status === "denied" ? "info" : "warn");
+        }
+      } catch (e) {
+        setQr(null);
+        setQrStatusText("");
+        toastError(e, "轮询扫码状态失败");
+      }
+    }, Math.max(2, secs) * 1000);
+  };
+
+  const beginQr = async () => {
+    setBusy(true);
+    try {
+      const reg = await api.feishuBotQrBegin({ brand, name: qrAppName });
+      setQr(reg);
+      setQrStatusText("请用手机飞书扫描下方二维码，一步创建自建应用并开通长连接权限");
+      schedulePoll(reg.session_id, reg.interval_secs);
+    } catch (e) {
+      toastError(e, "获取扫码建应用二维码失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancelQr = async () => {
+    clearPoll();
+    setQr(null);
+    setQrStatusText("");
+    await api.feishuBotQrCancel().catch(() => {});
+  };
+
+  const save = async (opts?: { clearSecret?: boolean; reuseDocApp?: boolean }) => {
+    setBusy(true);
+    try {
+      const next = await api.feishuBotSaveConfig({
+        enabled,
+        brand,
+        app_id: opts?.reuseDocApp ? null : appId,
+        app_secret: opts?.clearSecret || opts?.reuseDocApp ? null : (appSecret.trim() || null),
+        clear_secret: !!opts?.clearSecret,
+        reuse_doc_app: !!opts?.reuseDocApp,
+        default_project_id: defaultProjectId || null,
+        allow_others: allowOthers,
+      });
+      setCfg(next);
+      setAppId(next.app_id);
+      setAppSecret("");
+      toast("飞书派活配置已保存", next.enabled ? "本地长连接已按新配置同步" : "本地长连接已停止", "success");
+    } catch (e) {
+      toastError(e, "保存飞书派活配置失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const genPairing = async () => {
+    setBusy(true);
+    try {
+      const p = await api.feishuBotPairingCode();
+      setCfg((prev) => (prev ? { ...prev, pairing: p } : prev));
+      toast("已生成 6 位认领码", `请在飞书单聊机器人发送：${p.command_hint}`, "success");
+    } catch (e) {
+      toastError(e, "生成认领码失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unbindOwner = async () => {
+    const ok = await confirmDialog(
+      "解除飞书派活主人绑定",
+      <p>解除后，机器人将拒绝所有派活请求，直到通过扫码建应用或 6 位认领码重新绑定主人。</p>,
+      { okText: "解除绑定", danger: true },
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const next = await api.feishuBotUnbindOwner();
+      setCfg(next);
+      toast("已解除主人绑定", undefined, "info");
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reconnect = async () => {
+    setBusy(true);
+    try {
+      const st = await api.feishuBotReconnect();
+      setCfg((prev) => (prev ? { ...prev, status: st } : prev));
+      toast("已触发重连", "正在重新握手飞书本地长连接", "info");
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copy = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("已复制", label, "success");
+    } catch (e) {
+      toastError(e);
+    }
+  };
+
+  if (!cfg) return null;
+  const stMeta = STATE_LABEL[cfg.status.state] ?? STATE_LABEL.disconnected;
+  const projectOptions = [
+    { value: "", label: "自动选择首个本机项目（无项目时走临时会话）" },
+    ...projects.map((p) => ({ value: p.id, label: p.name })),
+  ];
+
+  return (
+    <Group
+      title="飞书派活（个人版本地长连接）"
+      note={`无需公网域名与回调 URL：本机通过 WebSocket 长连接直收群 @ / 单聊消息与卡片审批回调，任务在本机隔离工作区执行并以卡片 JSON 2.0 回复。凭据存于 ${cfg.storage_backend}。`}
+    >
+      <Row
+        label="长连接状态"
+        desc={
+          cfg.status.reason
+            ? cfg.status.reason
+            : cfg.status.bot_name
+              ? `机器人：${cfg.status.bot_name} · 已收事件 ${cfg.status.events_received} 条${cfg.status.connected_at ? ` · 连接于 ${timeAgo(cfg.status.connected_at)}` : ""}`
+              : "启用并配置应用凭据后自动建立本地长连接"
+        }
+      >
+        <span className={"dot " + stMeta.dot} />
+        <span>{stMeta.text}</span>
+        {cfg.enabled && cfg.app_id && cfg.has_app_secret && (
+          <button className="btn small" disabled={busy} onClick={reconnect}>
+            <Icon name="refresh" size={13} />重连
+          </button>
+        )}
+      </Row>
+
+      <Row
+        stack
+        label="一键扫码创建自建应用（推荐）"
+        desc="手机飞书扫码一步建应用、自动申请最小收发/长连接/卡片回调权限并绑定你为主人，无需手工填表"
+      >
+        <div className="feishu-secret-row">
+          <input
+            className="input"
+            aria-label="扫码创建的应用名称"
+            value={qrAppName}
+            onChange={(e) => setQrAppName(e.target.value)}
+            placeholder="DevPulse 个人派活助手"
+            disabled={!!qr}
+          />
+          <Select
+            label="飞书平台"
+            value={brand}
+            onChange={(v) => setBrand(v as FeishuBrand)}
+            options={BRAND_OPTIONS}
+          />
+          {!qr ? (
+            <button className="btn small primary" disabled={busy} onClick={beginQr}>
+              扫码创建应用
+            </button>
+          ) : (
+            <button className="btn small" onClick={cancelQr}>取消扫码</button>
+          )}
+        </div>
+
+        {qr && (
+          <div className="feishu-qr-box">
+            <div
+              className="feishu-qr-svg"
+              aria-label="飞书扫码创建应用二维码"
+              dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
+            />
+            <div className="feishu-qr-meta">
+              <b>{qrStatusText || "等待扫码…"}</b>
+              <p className="muted small">
+                扫码人将自动成为本机派活主人；若企业要求管理员审批，审批通过后本地长连接会自动连上并发送首条欢迎卡片。
+              </p>
+              <div className="feishu-secret-row">
+                <button className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
+                  <Icon name="external" size={13} />浏览器打开
+                </button>
+                <button className="btn small" onClick={() => copy(qr.qr_url, "扫码注册链接")}>
+                  <Icon name="copy" size={13} />复制链接
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </Row>
+
+      <label className="fr">
+        <div className="fr-t">
+          启用本机长连接派活
+          <small>支持单聊直接发消息、群聊 @机器人 或引用回复机器人卡片派活；支持 #项目名、/new、/stop、/projects、/tasks</small>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={enabled}
+          onChange={(e) => setEnabled(e.target.checked)}
+        />
+      </label>
+
+      <Row label="默认派活项目" desc="未在消息中写 #项目名 时默认落入的项目">
+        <Select
+          label="默认派活项目"
+          value={defaultProjectId}
+          onChange={setDefaultProjectId}
+          options={projectOptions}
+        />
+      </Row>
+
+      <Row
+        label="已绑定主人"
+        desc={
+          cfg.owner_open_id
+            ? `open_id：${cfg.owner_open_id}（审批按钮仅认主人）`
+            : "手动配置应用时，可生成 6 位认领码并在飞书单聊发送 pair <认领码>"
+        }
+      >
+        {cfg.owner_open_id ? (
+          <>
+            <span className="dot dot-ok" />
+            <b>{cfg.owner_name || cfg.owner_open_id}</b>
+            <button className="link danger" disabled={busy} onClick={unbindOwner}>解绑</button>
+          </>
+        ) : (
+          <button className="btn small" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={genPairing}>
+            生成 6 位认领码
+          </button>
+        )}
+      </Row>
+
+      {cfg.pairing && !cfg.owner_open_id && (
+        <Row label="待认领口令" desc="仅存内存、1 小时有效、输错 5 次锁定；请在飞书单聊发给机器人">
+          <code className="feishu-uri">{cfg.pairing.command_hint}</code>
+          <button className="btn small" onClick={() => copy(cfg.pairing!.command_hint, "认领口令")}>
+            <Icon name="copy" size={13} />复制
+          </button>
+        </Row>
+      )}
+
+      <label className="fr">
+        <div className="fr-t">
+          允许群内其他成员派活
+          <small>默认关闭（仅主人可派活）；即使开启，敏感命令/文件审批按钮仍仅认主人</small>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={allowOthers}
+          onChange={(e) => setAllowOthers(e.target.checked)}
+        />
+      </label>
+
+      <Row label="手动配置 / 备用凭据" desc="受限企业或国际版 Lark 可展开手动填写 App ID / App Secret 与查看批量导入权限清单">
+        <button className="btn small" aria-expanded={showManual} onClick={() => setShowManual(!showManual)}>
+          {showManual ? "收起手动配置" : "展开手动配置"}
+        </button>
+        <button className="btn small primary" disabled={busy} onClick={() => save()}>
+          {busy ? "保存中…" : "保存派活设置"}
+        </button>
+      </Row>
+
+      {showManual && (
+        <>
+          <Row stack label="机器人 App ID" desc="可与飞书文档使用同一自建应用，也可单独建应用">
+            <div className="feishu-secret-row">
+              <input
+                className="input"
+                aria-label="派活机器人 App ID"
+                value={appId}
+                onChange={(e) => setAppId(e.target.value)}
+                placeholder="cli_xxxxxxxxxxxxxxxx"
+              />
+              <button className="btn small" disabled={busy} onClick={() => save({ reuseDocApp: true })}>
+                复用文档应用
+              </button>
+            </div>
+          </Row>
+          <Row
+            stack
+            label="机器人 App Secret"
+            desc={cfg.has_app_secret ? "已加密保存于独立保险箱（留空保持不变）" : "粘贴 App Secret，保存后加密落盘"}
+          >
+            <div className="feishu-secret-row">
+              <input
+                className="input"
+                type="password"
+                aria-label="派活机器人 App Secret"
+                autoComplete="off"
+                value={appSecret}
+                onChange={(e) => setAppSecret(e.target.value)}
+                placeholder={cfg.has_app_secret ? "••••••••••••（已安全保存）" : "粘贴 App Secret"}
+              />
+              {cfg.has_app_secret && (
+                <button className="link danger" disabled={busy} onClick={() => save({ clearSecret: true })}>
+                  清除密钥
+                </button>
+              )}
+            </div>
+          </Row>
+          <Row stack label="手动建应用批量导入权限 JSON" desc="在飞书开放平台「权限管理 → 批量导入/导出权限」直接粘贴，事件与回调均选「使用长连接接收」">
+            <div className="feishu-secret-row">
+              <button
+                className="btn small"
+                onClick={() => copy(JSON.stringify(cfg.manual_guide.scopes_import_json, null, 2), "权限导入 JSON")}
+              >
+                <Icon name="copy" size={13} />复制权限 JSON
+              </button>
+              <span className="small muted">
+                事件：{cfg.manual_guide.events.join("、")} · 回调：{cfg.manual_guide.callbacks.join("、")}
+              </span>
+            </div>
+          </Row>
+        </>
+      )}
+    </Group>
+  );
+}

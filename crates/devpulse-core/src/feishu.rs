@@ -230,6 +230,10 @@ pub struct HubFeishuCapabilities {
     pub callback_configured: bool,
     pub signature_enforced: bool,
     pub callback_path: String,
+    #[serde(default)]
+    pub ws_enabled: bool,
+    #[serde(default)]
+    pub brand: String,
 }
 
 /// 团队版：Hub 飞书配置脱敏视图（管理员可见，绝不回显任何密钥明文）。
@@ -244,6 +248,10 @@ pub struct HubFeishuConfigView {
     pub updated_at: Option<i64>,
     pub updated_by: Option<String>,
     pub updated_by_name: Option<String>,
+    #[serde(default)]
+    pub ws_enabled: bool,
+    #[serde(default)]
+    pub brand: String,
 }
 
 /// 团队版：Hub 成员飞书身份绑定信息。

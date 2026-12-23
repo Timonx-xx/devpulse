@@ -4,6 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use devpulse_core::feishu::*;
+use devpulse_feishu::register::RegistrationView;
+use devpulse_feishu::{BotStatusSnapshot, Brand};
+use devpulse_runner::feishu::bot::{
+    FeishuBotConfigView, FeishuBotService, PairingCodeView, QrPollResponse, SaveFeishuBotConfig,
+};
 use devpulse_runner::feishu::{
     FeishuOAuthStart, FeishuService, FeishuSyncReport, FeishuTaskDraft, FeishuTestResult, SaveFeishuConfig,
 };
@@ -12,6 +17,7 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
 pub type Handle = Arc<FeishuService>;
+pub type BotHandle = Arc<FeishuBotService>;
 type CmdResult<T> = Result<T, String>;
 
 /// 后台本地轮询：按用户配置的间隔定期感知绑定文档的评论、`@提及` 与条目变更，并同步知识库。
@@ -190,4 +196,67 @@ pub fn feishu_set_item_status(
 #[tauri::command]
 pub fn feishu_mention_count(svc: State<'_, Handle>) -> CmdResult<i64> {
     svc.open_mention_count()
+}
+
+// ---------------------------------------------------------------- 个人版飞书机器人本地长连接派活
+
+#[tauri::command]
+pub fn feishu_bot_config(bot: State<'_, BotHandle>) -> CmdResult<FeishuBotConfigView> {
+    bot.config_view()
+}
+
+#[tauri::command]
+pub async fn feishu_bot_save_config(
+    app: tauri::AppHandle,
+    bot: State<'_, BotHandle>,
+    req: SaveFeishuBotConfig,
+) -> CmdResult<FeishuBotConfigView> {
+    let cfg = bot.inner().save_config(req)?;
+    let _ = app.emit("dp-feishu-bot-status", &cfg.status);
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn feishu_bot_qr_begin(
+    bot: State<'_, BotHandle>,
+    brand: Option<Brand>,
+    name: Option<String>,
+    desc: Option<String>,
+) -> CmdResult<RegistrationView> {
+    bot.begin_qr_register(brand, name, desc).await
+}
+
+#[tauri::command]
+pub async fn feishu_bot_qr_poll(
+    app: tauri::AppHandle,
+    bot: State<'_, BotHandle>,
+    session_id: String,
+) -> CmdResult<QrPollResponse> {
+    let res = bot.inner().poll_qr_register(&session_id).await?;
+    if let Some(ref cfg) = res.config {
+        let _ = app.emit("dp-feishu-bot-status", &cfg.status);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn feishu_bot_qr_cancel(bot: State<'_, BotHandle>) -> CmdResult<()> {
+    bot.cancel_qr_register();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn feishu_bot_pairing_code(bot: State<'_, BotHandle>) -> CmdResult<PairingCodeView> {
+    bot.generate_pairing_code()
+}
+
+#[tauri::command]
+pub fn feishu_bot_unbind_owner(bot: State<'_, BotHandle>) -> CmdResult<FeishuBotConfigView> {
+    bot.unbind_owner()
+}
+
+#[tauri::command]
+pub async fn feishu_bot_reconnect(bot: State<'_, BotHandle>) -> CmdResult<BotStatusSnapshot> {
+    bot.inner().sync_connection();
+    Ok(bot.status())
 }

@@ -852,6 +852,14 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .feishu-status-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .feishu-hint-warn { font-size: 11.5px; line-height: 1.5; color: var(--warn); }
 .feishu-hint-warn code { font-size: 11px; color: var(--l1); background: var(--fill); padding: 1px 4px; border-radius: 4px; }
+.feishu-qr-box { display: flex; align-items: flex-start; gap: 16px; padding: 12px; border-radius: var(--r-md); background: var(--win); border: .5px solid var(--edge); margin-top: 6px; flex-wrap: wrap; }
+.feishu-qr-svg { width: 176px; height: 176px; flex: none; padding: 8px; border-radius: var(--r-md); background: #ffffff; display: flex; align-items: center; justify-content: center; }
+.feishu-qr-svg svg { width: 100%; height: 100%; display: block; }
+.feishu-qr-meta { flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 8px; }
+.feishu-qr-meta p { margin: 0; line-height: 1.55; }
+.feishu-dispatch-list { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.feishu-dispatch-row { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: var(--r-md); background: var(--win); border: .5px solid var(--sep); font-size: 12px; }
+.feishu-dispatch-prompt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--l1); }
 .team-feishu-wrap { display: flex; flex-direction: column; gap: 14px; }
 .feishu-port { width: 104px !important; text-align: right; }
 .feishu-guide { padding: 4px 16px 14px; font-size: 12.5px; line-height: 1.65; color: var(--l2); }

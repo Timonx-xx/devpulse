@@ -1,12 +1,56 @@
 ---
 category: guide
-tags: ["飞书", "文档绑定", "OAuth", "知识库"]
-covers: ["crates/devpulse-core/src/feishu.rs", "crates/devpulse-runner/src/feishu/mod.rs", "crates/devpulse-hub/src/feishu.rs"]
+tags: ["飞书", "飞书派活", "长连接", "扫码建应用", "文档绑定", "OAuth", "知识库"]
+covers: ["crates/devpulse-feishu/src/lib.rs", "crates/devpulse-core/src/feishu.rs", "crates/devpulse-runner/src/feishu/bot.rs", "crates/devpulse-runner/src/feishu/mod.rs", "crates/devpulse-hub/src/feishu_bot.rs", "crates/devpulse-hub/src/feishu.rs"]
 ---
 
-# 飞书文档绑定与配置指南（个人版先行 · 团队版预留）
+# 飞书派活（长连接 + 扫码建应用）与文档绑定指南
 
-> 为项目绑定飞书 Buglist（多维表）、需求文档（云文档/知识库）或电子表格，自动感知文档评论、`@提及` 与条目变更，支持一键带原文上下文转成 DevPulse 派活任务，并把文档内容同步进项目知识库（`docs/feishu/`）。
+> 支持在飞书单聊或群聊中直接 `@机器人` 派活给 DevPulse（个人版本地长连接、团队版 Hub 中心长连接），一键扫码创建企业自建应用、免公网回调地址、受理加 `GLANCE`（👀）表情回应、执行结果与审批均以飞书卡片 JSON 2.0 呈现；同时支持为项目绑定飞书 Buglist（多维表）、需求文档（云文档/知识库）与电子表格。
+
+## 0. 飞书派活：扫码建应用 + 长连接收事件 + 卡片回消息
+
+### 0.1 个人版（本机直连长连接）
+无需部署任何服务器或配置公网 HTTPS 回调地址：
+1. 打开 DevPulse **「设置 → 飞书」**，在顶部 **「飞书派活（个人版本地长连接）」** 点击 **「扫码创建应用」**。
+2. 用手机飞书扫描本地生成的离线 SVG 二维码，一步完成自建应用创建并自动申请最小权限集合（不申请全量群消息 `im:message.group_msg`）、长连接事件（`im.message.receive_v1`、`im.chat.member.bot.added_v1`、`im.chat.member.bot.deleted_v1`）与卡片回调（`card.action.trigger`）。
+3. 扫码完成后 DevPulse 自动将 `App Secret` 加密写入 `.feishu-vault.enc`（ChaCha20-Poly1305 + Unix `0600`），绑定扫码人为主人并立即建立本机 WebSocket 长连接；连上后机器人会发首条欢迎卡片。
+4. 若所在企业受限或使用 Lark 国际版，可展开「手动配置」复制批量导入权限 JSON，填入 `App ID / App Secret` 并生成 6 位认领码（内存暂存、1 小时有效、错 5 次锁定），在单聊发送 `pair <6位码>` 完成认领。
+
+### 0.2 团队版（Hub 中心长连接）
+连接 `devpulse-hub` 后，管理员在 **「团队 → 飞书配置」** 或 **「设置 → 飞书」** 中：
+1. 点击 **「扫码创建团队应用」**（或复用已有团队应用并开启 **「启用 Hub 中心 WebSocket 长连接」**），保存后 Hub 立即建立唯一中心长连接，无需重启 Hub、无需公网反代回调 URL（原 HTTP 回调 `/api/feishu/events/callback` 仍保留作为备用）。
+2. 团队成员在 DevPulse 桌面端绑定自己的飞书身份后：
+   - **单聊机器人**：直接派活到本人在线的 DevPulse 桌面端；
+   - **群聊 `@机器人`**：默认派活给发消息本人，若同时 `@某已绑定成员` 则派活给该成员的桌面端；
+   - **执行驻留红线**：目标桌面端原子领取任务后在本机隔离 worktree 中调用本地 Agent 执行，**代码、对话与模型凭据绝不上传 Hub**，仅把执行摘要/审批请求回传给 Hub 渲染飞书卡片。
+
+### 0.3 群/单聊派活指令与卡片交互
+- **群聊触发**：`@机器人 任务描述` 或引用回复机器人历史卡片（引用回复自动续接对应任务线程，运行中走纠偏、空闲走追问）。
+- **单聊触发**：直接发消息即可派活。
+- **快捷指令**：
+  - `#项目名 任务描述` 或 `/project 项目名 任务描述`：指定本机项目；
+  - `/new 任务描述`：强制新建任务而不续接旧会话；
+  - `/projects`（个人版）/ `/tasks`：卡片列出本机项目或近期任务；
+  - `/stop`（个人版）：中止当前关联任务；
+  - `/help`：显示指令速查卡片。
+- **卡片回消息与审批**：
+  - 受理消息先回 `GLANCE`（👀）表情；
+  - 结果以 **卡片 JSON 2.0**（`update_multi: true`）回复，超 20KB 自动按代码块围栏安全分片发送；
+  - 任务需要命令/文件修改审批时，推送橙色审批卡片（按钮仅携带短不透明令牌），**仅应用主人（个人版）或执行成员本人（团队版）可点击批准/拒绝**，点后原位改卡并回传 toast。
+
+Hub 团队版飞书派活接口一览：
+
+| 接口 | 权限 | 用途 |
+| :--- | :--- | :--- |
+| `GET /api/feishu/bot/status` | 登录成员 | 查看中心长连接状态、手动权限 JSON 与最近派活记录 |
+| `POST /api/feishu/bot/register/begin` / `poll` / `cancel` | 仅管理员 | 扫码一步创建团队自建应用并加密落库、热启中心长连接 |
+| `POST /api/feishu/bot/reconnect` | 仅管理员 | 手动触发中心长连接重连 |
+| `GET /api/feishu/dispatches/pending` | 登录成员 | 成员桌面端拉取待领取的飞书派活与已决审批 |
+| `POST /api/feishu/dispatches/{id}/claim` | 登录成员 | 原子领取派活任务（防多设备双跑）并更新进展卡片 |
+| `POST /api/feishu/dispatches/{id}/result` | 登录成员 | 回传执行结果摘要，Hub 原位改卡或分片卡片回复 |
+| `POST /api/feishu/dispatches/{id}/approval` | 登录成员 | 上报审批请求，Hub 发出带短令牌按钮的橙色审批卡 |
+| `DELETE /api/feishu/dispatches/{id}/approvals/{approval_id}` | 登录成员 | 确认桌面端已消费飞书审批决定 |
 
 ## 1. 在飞书开放平台创建自建应用（约 3 分钟）
 
