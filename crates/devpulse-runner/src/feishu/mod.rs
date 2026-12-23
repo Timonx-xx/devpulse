@@ -3,6 +3,7 @@
 pub mod parser;
 pub mod secrets;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +30,7 @@ const META_OAUTH_PORT: &str = "feishu_oauth_port";
 const META_POLL_ENABLED: &str = "feishu_poll_enabled";
 const META_POLL_INTERVAL: &str = "feishu_poll_interval_secs";
 const META_IDENTITY: &str = "feishu_identity";
+const META_USER_NAMES: &str = "feishu_user_names";
 
 /// 保存飞书应用配置入参（`app_secret` 仅在用户主动填写时写入加密保险箱；`clear_secret` 清除）。
 #[derive(Debug, Clone, Deserialize)]
@@ -83,6 +85,7 @@ pub struct FeishuTaskDraft {
     pub prompt: String,
     pub source_url: String,
     pub binding_title: String,
+    pub table_name: Option<String>,
     pub item_type: FeishuItemType,
 }
 
@@ -523,6 +526,7 @@ impl FeishuService {
             prompt: build_task_prompt(&project.project.name, &binding, &item),
             source_url: item.source_url,
             binding_title: binding.title,
+            table_name: item.table_name,
             item_type: item.item_type,
         })
     }
@@ -544,6 +548,7 @@ impl FeishuService {
                 let safe = self.vault.redact(&raw_err);
                 let _ = self.lock_store().record_feishu_poll_state(
                     &binding.id,
+                    None,
                     None,
                     None,
                     None,
@@ -587,6 +592,14 @@ impl FeishuService {
         let token = self.active_bearer_token().await?;
         let my_open_id = cfg.identity.as_ref().map(|i| i.open_id.clone());
         let my_name = cfg.identity.as_ref().map(|i| i.name.clone());
+        let mut user_names = self.load_cached_user_names();
+        if let (Some(oid), Some(name)) = (my_open_id.as_deref(), my_name.as_deref())
+            && !oid.is_empty()
+            && !name.is_empty()
+        {
+            user_names.insert(oid.to_string(), name.to_string());
+        }
+        let mut unresolved_ids: HashSet<String> = HashSet::new();
 
         // 1. 若绑定的是知识库节点，先解析出底层文档类型与 token
         let (effective_type, effective_token, mut doc_title) = if binding.doc_type == FeishuDocType::Wiki {
@@ -595,32 +608,74 @@ impl FeishuService {
             (binding.doc_type, binding.doc_token.clone(), binding.title.clone())
         };
 
+        // 2. 先拉取文档评论（先收集其中出现的 open_id，待子表收割 + 通讯录批量补全人名后再解析）
+        let file_type = match effective_type {
+            FeishuDocType::Docx => "docx",
+            FeishuDocType::Bitable => "bitable",
+            FeishuDocType::Sheet => "sheet",
+            FeishuDocType::Wiki => "docx",
+        };
+        let raw_comments = self
+            .fetch_comments(&cfg.api_base, &token, &effective_token, file_type)
+            .await
+            .unwrap_or_default();
+        parser::collect_comment_open_ids(&raw_comments, &mut unresolved_ids);
+
         let mut extracted_items: Vec<UpsertFeishuItem> = Vec::new();
         let mut markdown_body = String::new();
         let mut resolved_table_id = binding.table_id.clone();
+        let mut sub_tables: Option<Vec<FeishuSubTable>> = None;
         let mut revision: Option<String> = None;
 
-        // 2. 按文档类型拉取正文与结构化条目
+        // 3. 按文档类型拉取全部子表/正文原始数据并收割人名
         match effective_type {
             FeishuDocType::Bitable => {
-                let (tid, title_opt, fields, records) = self
-                    .fetch_bitable(&cfg.api_base, &token, &effective_token, resolved_table_id.as_deref())
+                let (title_opt, fetched_tables) = self
+                    .fetch_bitable_all_tables(&cfg.api_base, &token, &effective_token, binding.table_id.as_deref())
                     .await?;
                 if let Some(t) = title_opt.filter(|s| !s.is_empty()) {
                     doc_title = t;
                 }
-                resolved_table_id = tid.clone();
-                let (mut bit_items, md) = parser::parse_bitable_records(
-                    binding,
-                    tid.as_deref(),
-                    my_open_id.as_deref(),
-                    my_name.as_deref(),
-                    &fields,
-                    &records,
-                );
-                extracted_items.append(&mut bit_items);
-                markdown_body = md;
-                revision = Some(format!("records:{}", records.len()));
+                for ft in &fetched_tables {
+                    parser::harvest_bitable_users(&ft.records, &mut user_names, &mut unresolved_ids);
+                }
+                self.resolve_missing_user_names(&cfg.api_base, &token, &mut user_names, &unresolved_ids)
+                    .await;
+
+                let mut sub_meta = Vec::new();
+                let mut md_sections = Vec::new();
+                let mut total_records = 0usize;
+                for ft in fetched_tables {
+                    let sub_kind = parser::infer_subtable_kind(&ft.name, binding.kind);
+                    let (mut bit_items, md) = parser::parse_bitable_records(
+                        binding,
+                        Some(&ft.table_id),
+                        Some(&ft.name),
+                        sub_kind,
+                        my_open_id.as_deref(),
+                        my_name.as_deref(),
+                        &user_names,
+                        &ft.fields,
+                        &ft.records,
+                    );
+                    total_records += bit_items.len();
+                    sub_meta.push(FeishuSubTable {
+                        table_id: ft.table_id,
+                        name: ft.name.clone(),
+                        kind: sub_kind,
+                        record_count: bit_items.len(),
+                    });
+                    if !md.trim().is_empty() {
+                        md_sections.push(format!("## {}\n\n{md}", ft.name));
+                    }
+                    extracted_items.append(&mut bit_items);
+                }
+                if resolved_table_id.is_none() {
+                    resolved_table_id = sub_meta.first().map(|t| t.table_id.clone());
+                }
+                markdown_body = md_sections.join("\n\n");
+                revision = Some(format!("tables:{}:records:{total_records}", sub_meta.len()));
+                sub_tables = Some(sub_meta);
             }
             FeishuDocType::Docx => {
                 let (title_opt, rev_opt, blocks) = self.fetch_docx(&cfg.api_base, &token, &effective_token).await?;
@@ -628,46 +683,72 @@ impl FeishuService {
                     doc_title = t;
                 }
                 revision = rev_opt;
+                parser::collect_docx_open_ids(&blocks, &mut unresolved_ids);
+                self.resolve_missing_user_names(&cfg.api_base, &token, &mut user_names, &unresolved_ids)
+                    .await;
                 let (mut doc_items, md) = parser::parse_docx_blocks(
                     binding,
                     my_open_id.as_deref(),
                     my_name.as_deref(),
+                    &user_names,
                     &blocks,
                 );
                 extracted_items.append(&mut doc_items);
                 markdown_body = md;
             }
             FeishuDocType::Sheet => {
-                let (sid, title_opt, values) = self
-                    .fetch_sheet(&cfg.api_base, &token, &effective_token, resolved_table_id.as_deref())
+                let (title_opt, sheets) = self
+                    .fetch_all_sheets(&cfg.api_base, &token, &effective_token, resolved_table_id.as_deref())
                     .await?;
                 if let Some(t) = title_opt.filter(|s| !s.is_empty()) {
                     doc_title = t;
                 }
-                resolved_table_id = sid;
-                let (mut sht_items, md) = parser::parse_sheet_values(binding, my_name.as_deref(), &values);
-                extracted_items.append(&mut sht_items);
-                markdown_body = md;
+                self.resolve_missing_user_names(&cfg.api_base, &token, &mut user_names, &unresolved_ids)
+                    .await;
+                let mut sub_meta = Vec::new();
+                let mut md_sections = Vec::new();
+                for sh in sheets {
+                    let sub_kind = parser::infer_subtable_kind(&sh.title, binding.kind);
+                    let (mut sht_items, md) = parser::parse_sheet_values(
+                        binding,
+                        Some(&sh.sheet_id),
+                        Some(&sh.title),
+                        my_name.as_deref(),
+                        &user_names,
+                        &sh.values,
+                    );
+                    sub_meta.push(FeishuSubTable {
+                        table_id: sh.sheet_id,
+                        name: sh.title.clone(),
+                        kind: sub_kind,
+                        record_count: sht_items.len(),
+                    });
+                    if !md.trim().is_empty() {
+                        md_sections.push(format!("## {}\n\n{md}", sh.title));
+                    }
+                    extracted_items.append(&mut sht_items);
+                }
+                if resolved_table_id.is_none() {
+                    resolved_table_id = sub_meta.first().map(|t| t.table_id.clone());
+                }
+                markdown_body = md_sections.join("\n\n");
+                sub_tables = Some(sub_meta);
             }
             FeishuDocType::Wiki => {}
         }
 
-        // 3. 拉取云文档评论与 @提及（评论接口对部分资源可能未开通或不支持，失败时不阻断正文与表格同步）
-        let file_type = match effective_type {
-            FeishuDocType::Docx => "docx",
-            FeishuDocType::Bitable => "bitable",
-            FeishuDocType::Sheet => "sheet",
-            FeishuDocType::Wiki => "docx",
-        };
-        if let Ok(comments) = self.fetch_comments(&cfg.api_base, &token, &effective_token, file_type).await {
+        // 解析评论（此时 user_names 已同时包含本人、多维表人员字段与通讯录批量解析结果）
+        if !raw_comments.is_empty() {
             let mut comment_items = parser::parse_comments(
                 binding,
                 my_open_id.as_deref(),
                 my_name.as_deref(),
-                &comments,
+                &user_names,
+                &raw_comments,
             );
             extracted_items.append(&mut comment_items);
         }
+        self.save_cached_user_names(&user_names);
 
         // 4. 写入 SQLite 并统计新增 / 变更 / 新 @提及
         let fetched_items = extracted_items.len();
@@ -710,6 +791,7 @@ impl FeishuService {
                 &binding.id,
                 Some(&doc_title),
                 resolved_table_id.as_deref(),
+                sub_tables.as_deref(),
                 kb_path.as_deref(),
                 revision.as_deref(),
                 kb_synced,
@@ -960,14 +1042,103 @@ impl FeishuService {
         Ok((obj_type, obj_token, title))
     }
 
-    async fn fetch_bitable(
+    fn load_cached_user_names(&self) -> HashMap<String, String> {
+        self.lock_store()
+            .meta_get(META_USER_NAMES)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<HashMap<String, String>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_cached_user_names(&self, names: &HashMap<String, String>) {
+        if names.is_empty() {
+            return;
+        }
+        // 限制缓存上限，防止无限增长
+        let trimmed: HashMap<&String, &String> = names.iter().take(500).collect();
+        if let Ok(encoded) = serde_json::to_string(&trimmed) {
+            let _ = self.lock_store().meta_set(META_USER_NAMES, Some(&encoded));
+        }
+    }
+
+    /// 批量解析尚未命中人名缓存的 `open_id`（优先 `/contact/v3/users/batch`，不足时回退单查，失败不阻断同步）。
+    async fn resolve_missing_user_names(
+        &self,
+        api_base: &str,
+        token: &str,
+        names: &mut HashMap<String, String>,
+        candidates: &HashSet<String>,
+    ) {
+        let missing: Vec<String> = candidates
+            .iter()
+            .filter(|id| id.starts_with("ou_") && !names.contains_key(*id))
+            .take(100)
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+
+        // 先尝试用 tenant_access_token（通常更有通讯录权限）或当前 token 批量查询
+        let lookup_token = self.tenant_access_token(false).await.unwrap_or_else(|_| token.to_string());
+        for chunk in missing.chunks(50) {
+            let mut url = format!("{api_base}/open-apis/contact/v3/users/batch?user_id_type=open_id");
+            for uid in chunk {
+                url.push_str(&format!("&user_ids={uid}"));
+            }
+            if let Ok(resp) = self.http.get(&url).bearer_auth(&lookup_token).send().await
+                && let Ok(v) = parse_feishu_json(resp).await
+                && let Some(items) = v.pointer("/data/items").and_then(Value::as_array)
+            {
+                for u in items {
+                    if let Some(oid) = u.get("open_id").and_then(Value::as_str)
+                        && let Some(name) = u
+                            .get("name")
+                            .or_else(|| u.get("en_name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        names.insert(oid.to_string(), name.to_string());
+                    }
+                }
+            }
+        }
+
+        // 对批量接口未返回或无权限的剩余少量 ID，尝试用当前用户 token 单查（最多 12 个）
+        let still_missing: Vec<String> = missing
+            .into_iter()
+            .filter(|id| !names.contains_key(id))
+            .take(12)
+            .collect();
+        for uid in still_missing {
+            let url = format!("{api_base}/open-apis/contact/v3/users/{uid}?user_id_type=open_id");
+            for tok in [token, &lookup_token] {
+                if let Ok(resp) = self.http.get(&url).bearer_auth(tok).send().await
+                    && let Ok(v) = parse_feishu_json(resp).await
+                    && let Some(name) = v
+                        .pointer("/data/user/name")
+                        .or_else(|| v.pointer("/data/user/en_name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    names.insert(uid.clone(), name.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    /// 枚举多维表格 Base 下的全部子表并逐表拉取字段与记录。
+    async fn fetch_bitable_all_tables(
         &self,
         api_base: &str,
         token: &str,
         app_token: &str,
-        table_id: Option<&str>,
-    ) -> Result<(Option<String>, Option<String>, Vec<String>, Vec<Value>), String> {
-        // 获取多维表名称（失败不阻断）
+        fallback_table_id: Option<&str>,
+    ) -> Result<(Option<String>, Vec<FetchedBitableTable>), String> {
         let mut title = None;
         if let Ok(resp) = self
             .http
@@ -980,76 +1151,143 @@ impl FeishuService {
             title = v.pointer("/data/app/name").and_then(Value::as_str).map(str::to_string);
         }
 
-        let tid = match table_id.filter(|t| !t.is_empty()) {
-            Some(t) => t.to_string(),
-            None => {
-                let resp = self
-                    .http
-                    .get(format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables?page_size=20"))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|e| format!("获取多维表数据表列表失败：{e}"))?;
-                let v = parse_feishu_json(resp).await?;
-                let first = v
-                    .pointer("/data/items/0")
-                    .ok_or_else(|| "多维表中没有可读取的数据表".to_string())?;
-                if title.is_none() {
-                    title = first.get("name").and_then(Value::as_str).map(str::to_string);
-                }
-                first
-                    .get("table_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "数据表缺少 table_id".to_string())?
-                    .to_string()
-            }
-        };
-
-        // 读取字段列表（确定展示列序）
-        let mut fields = Vec::new();
-        if let Ok(resp) = self
-            .http
-            .get(format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/fields?page_size=100"))
-            .bearer_auth(token)
-            .send()
-            .await
-            && let Ok(v) = parse_feishu_json(resp).await
-            && let Some(items) = v.pointer("/data/items").and_then(Value::as_array)
-        {
-            for f in items {
-                if let Some(n) = f.get("field_name").and_then(Value::as_str) {
-                    fields.push(n.to_string());
-                }
-            }
-        }
-
-        // 分页拉取记录（最多 3 页 / 300 条）
-        let mut records = Vec::new();
+        // 分页枚举 Base 全部子表（最多 5 页 / 500 张表）
+        let mut table_metas: Vec<(String, String)> = Vec::new();
         let mut page_token: Option<String> = None;
-        for _ in 0..3 {
-            let mut url = format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100&user_id_type=open_id");
+        for _ in 0..5 {
+            let mut url = format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables?page_size=100");
             if let Some(pt) = page_token.as_deref() {
                 url.push_str(&format!("&page_token={pt}"));
             }
-            let resp = self
-                .http
-                .get(&url)
-                .bearer_auth(token)
-                .send()
-                .await
-                .map_err(|e| format!("读取多维表记录失败：{e}"))?;
-            let v = parse_feishu_json(resp).await?;
-            if let Some(items) = v.pointer("/data/items").and_then(Value::as_array) {
-                records.extend(items.iter().cloned());
-            }
-            let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
-            page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-            if !has_more || page_token.is_none() {
-                break;
+            match self.http.get(&url).bearer_auth(token).send().await {
+                Ok(resp) => match parse_feishu_json(resp).await {
+                    Ok(v) => {
+                        if let Some(items) = v.pointer("/data/items").and_then(Value::as_array) {
+                            for t in items {
+                                if let Some(tid) = t.get("table_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                    let tname = t
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(tid)
+                                        .to_string();
+                                    if !table_metas.iter().any(|(id, _)| id == tid) {
+                                        table_metas.push((tid.to_string(), tname));
+                                    }
+                                }
+                            }
+                        }
+                        let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
+                        page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
+                        if !has_more || page_token.is_none() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if table_metas.is_empty() {
+                            if let Some(ftid) = fallback_table_id.filter(|s| !s.is_empty()) {
+                                table_metas.push((ftid.to_string(), "默认数据表".into()));
+                                break;
+                            }
+                            return Err(e);
+                        }
+                        break;
+                    }
+                },
+                Err(e) => {
+                    if table_metas.is_empty() {
+                        return Err(format!("获取多维表子表列表失败：{e}"));
+                    }
+                    break;
+                }
             }
         }
 
-        Ok((Some(tid), title, fields, records))
+        if table_metas.is_empty() {
+            if let Some(ftid) = fallback_table_id.filter(|s| !s.is_empty()) {
+                table_metas.push((ftid.to_string(), "默认数据表".into()));
+            } else {
+                return Err("多维表中没有可读取的数据表".into());
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut first_err: Option<String> = None;
+        for (tid, tname) in table_metas {
+            let mut fields = Vec::new();
+            if let Ok(resp) = self
+                .http
+                .get(format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/fields?page_size=100"))
+                .bearer_auth(token)
+                .send()
+                .await
+                && let Ok(v) = parse_feishu_json(resp).await
+                && let Some(items) = v.pointer("/data/items").and_then(Value::as_array)
+            {
+                for f in items {
+                    if let Some(n) = f.get("field_name").and_then(Value::as_str) {
+                        fields.push(n.to_string());
+                    }
+                }
+            }
+
+            let mut records = Vec::new();
+            let mut rec_page: Option<String> = None;
+            let mut table_failed = false;
+            for _ in 0..5 {
+                let mut url = format!(
+                    "{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100&user_id_type=open_id&automatic_fields=true"
+                );
+                if let Some(pt) = rec_page.as_deref() {
+                    url.push_str(&format!("&page_token={pt}"));
+                }
+                let resp = match self.http.get(&url).bearer_auth(token).send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("读取子表「{tname}」失败：{e}"));
+                        }
+                        table_failed = true;
+                        break;
+                    }
+                };
+                match parse_feishu_json(resp).await {
+                    Ok(v) => {
+                        if let Some(items) = v.pointer("/data/items").and_then(Value::as_array) {
+                            records.extend(items.iter().cloned());
+                        }
+                        let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
+                        rec_page = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
+                        if !has_more || rec_page.is_none() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("读取子表「{tname}」失败：{e}"));
+                        }
+                        table_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !table_failed || !records.is_empty() {
+                out.push(FetchedBitableTable {
+                    table_id: tid,
+                    name: tname,
+                    fields,
+                    records,
+                });
+            }
+        }
+
+        if out.is_empty()
+            && let Some(e) = first_err
+        {
+            return Err(e);
+        }
+        Ok((title, out))
     }
 
     async fn fetch_docx(
@@ -1101,13 +1339,13 @@ impl FeishuService {
         Ok((title, rev, blocks))
     }
 
-    async fn fetch_sheet(
+    async fn fetch_all_sheets(
         &self,
         api_base: &str,
         token: &str,
         sheet_token: &str,
-        sheet_id: Option<&str>,
-    ) -> Result<(Option<String>, Option<String>, Vec<Vec<Value>>), String> {
+        fallback_sheet_id: Option<&str>,
+    ) -> Result<(Option<String>, Vec<FetchedSheet>), String> {
         let mut title = None;
         if let Ok(resp) = self
             .http
@@ -1122,41 +1360,59 @@ impl FeishuService {
                 .and_then(Value::as_str)
                 .map(str::to_string);
         }
-        let sid = match sheet_id.filter(|s| !s.is_empty()) {
-            Some(s) => s.to_string(),
-            None => {
-                let resp = self
-                    .http
-                    .get(format!("{api_base}/open-apis/sheets/v3/spreadsheets/{sheet_token}/sheets/query"))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|e| format!("查询工作表列表失败：{e}"))?;
-                let v = parse_feishu_json(resp).await?;
-                v.pointer("/data/sheets/0/sheet_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "电子表格中未找到工作表".to_string())?
-                    .to_string()
-            }
-        };
-        let resp = self
+        let mut metas: Vec<(String, String)> = Vec::new();
+        if let Ok(resp) = self
             .http
-            .get(format!("{api_base}/open-apis/sheets/v2/spreadsheets/{sheet_token}/values/{sid}!A1:Z200"))
+            .get(format!("{api_base}/open-apis/sheets/v3/spreadsheets/{sheet_token}/sheets/query"))
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| format!("读取电子表格内容失败：{e}"))?;
-        let v = parse_feishu_json(resp).await?;
-        let rows: Vec<Vec<Value>> = v
-            .pointer("/data/valueRange/values")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|r| r.as_array().cloned().unwrap_or_default())
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok((Some(sid), title, rows))
+            && let Ok(v) = parse_feishu_json(resp).await
+            && let Some(arr) = v.pointer("/data/sheets").and_then(Value::as_array)
+        {
+            for s in arr {
+                if let Some(sid) = s.get("sheet_id").and_then(Value::as_str).filter(|x| !x.is_empty()) {
+                    let st = s
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .unwrap_or(sid)
+                        .to_string();
+                    metas.push((sid.to_string(), st));
+                }
+            }
+        }
+        if metas.is_empty() {
+            let sid = fallback_sheet_id
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "电子表格中未找到工作表".to_string())?;
+            metas.push((sid.to_string(), "工作表".into()));
+        }
+
+        let mut out = Vec::new();
+        for (sid, stitle) in metas.into_iter().take(12) {
+            if let Ok(resp) = self
+                .http
+                .get(format!("{api_base}/open-apis/sheets/v2/spreadsheets/{sheet_token}/values/{sid}!A1:Z200"))
+                .bearer_auth(token)
+                .send()
+                .await
+                && let Ok(v) = parse_feishu_json(resp).await
+            {
+                let rows: Vec<Vec<Value>> = v
+                    .pointer("/data/valueRange/values")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().map(|r| r.as_array().cloned().unwrap_or_default()).collect())
+                    .unwrap_or_default();
+                out.push(FetchedSheet {
+                    sheet_id: sid,
+                    title: stitle,
+                    values: rows,
+                });
+            }
+        }
+        Ok((title, out))
     }
 
     async fn fetch_comments(
@@ -1194,6 +1450,19 @@ impl FeishuService {
         }
         Ok(all)
     }
+}
+
+struct FetchedBitableTable {
+    table_id: String,
+    name: String,
+    fields: Vec<String>,
+    records: Vec<Value>,
+}
+
+struct FetchedSheet {
+    sheet_id: String,
+    title: String,
+    values: Vec<Vec<Value>>,
 }
 
 struct RawUserInfo {
@@ -1317,21 +1586,44 @@ mod tests {
                         json!({"code": 0, "access_token": "u-mock-user-token", "refresh_token": "ur-mock-refresh", "expires_in": 7200})
                     } else if path.starts_with("/open-apis/authen/v1/user_info") {
                         json!({"code": 0, "data": {"open_id": "ou_test_user", "union_id": "on_test_u", "tenant_key": "tk_1", "name": "测试研发"}})
+                    } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables?") || path == "/open-apis/bitable/v1/apps/AppMock1/tables" {
+                        json!({"code": 0, "data": {"has_more": false, "items": [
+                            {"table_id": "tblMock1", "name": "buglist 二期"},
+                            {"table_id": "tblMock2", "name": "需求list"}
+                        ]}})
                     } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock1/fields") {
-                        json!({"code": 0, "data": {"items": [{"field_name": "标题"}, {"field_name": "描述"}, {"field_name": "优先级"}, {"field_name": "负责人"}]}})
+                        json!({"code": 0, "data": {"items": [{"field_name": "标题"}, {"field_name": "描述"}, {"field_name": "优先级"}, {"field_name": "状态"}, {"field_name": "跟进人"}]}})
                     } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock1/records") {
                         json!({"code": 0, "data": {"has_more": false, "items": [{
                             "record_id": "rec_001",
                             "last_modified_time": 1735000000000i64,
                             "fields": {
                                 "标题": "支付页偶现重复扣款",
-                                "描述": "弱网连点提交未做幂等拦截",
+                                "描述": [{"type": "text", "text": "弱网连点提交未做幂等拦截 "}, {"type": "mention", "mentionType": "User", "token": "ou_test_user", "name": "测试研发"}],
                                 "优先级": "P0",
-                                "负责人": [{"id": "ou_test_user", "name": "测试研发"}]
+                                "状态": "待修复",
+                                "跟进人": [{"id": "ou_test_user", "name": "测试研发"}]
                             }
                         }]}})
+                    } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock2/fields") {
+                        json!({"code": 0, "data": {"items": [{"field_name": "需求名称"}, {"field_name": "说明"}, {"field_name": "状态"}, {"field_name": "跟进人"}]}})
+                    } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock2/records") {
+                        json!({"code": 0, "data": {"has_more": false, "items": [{
+                            "record_id": "rec_req_1",
+                            "last_modified_time": 1735000002000i64,
+                            "fields": {
+                                "需求名称": "支持导出退款对账单",
+                                "说明": "需要按天导出 CSV",
+                                "状态": "待开发",
+                                "跟进人": [{"id": "ou_other", "name": "王五"}]
+                            }
+                        }]}})
+                    } else if path.starts_with("/open-apis/contact/v3/users/batch") {
+                        json!({"code": 0, "data": {"items": [
+                            {"open_id": "ou_qa", "name": "质量同学"}
+                        ]}})
                     } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1") {
-                        json!({"code": 0, "data": {"app": {"name": "支付中心 Buglist"}}})
+                        json!({"code": 0, "data": {"app": {"name": "支付中心多维表"}}})
                     } else if path.starts_with("/open-apis/drive/v1/files/AppMock1/comments") {
                         json!({"code": 0, "data": {"has_more": false, "items": [{
                             "comment_id": "cmt_009",
@@ -1436,24 +1728,41 @@ mod tests {
             })
             .unwrap();
         let report = svc.sync_binding(&binding.id).await.unwrap();
-        assert_eq!(report.binding.title, "支付中心 Buglist");
-        assert_eq!(report.new_items, 2); // 1 条多维表 Bug + 1 条 @我 评论
-        assert_eq!(report.new_mentions.len(), 2);
+        assert_eq!(report.binding.title, "支付中心多维表");
+        assert_eq!(report.binding.tables.len(), 2);
+        assert_eq!(report.binding.tables[0].name, "buglist 二期");
+        assert_eq!(report.binding.tables[1].name, "需求list");
+        assert_eq!(report.new_items, 3); // 1 条二期 Bug + 1 条需求 + 1 条 @我 评论
+        assert_eq!(report.new_mentions.len(), 2); // Bug (@我+跟进人) + 评论 (@我)，需求(王五) 不误命中 @我
         assert!(report.kb_synced);
         let kb_path = report.kb_path.unwrap();
         assert!(repo_dir.join("docs").join(&kb_path).is_file());
 
-        // 5. 知识库可检索同步下来的飞书内容
+        // 5. 知识库可检索同步下来的多个子表内容
         let hits = knowledge::search(&repo_dir, "重复扣款");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, kb_path);
+        assert_eq!(knowledge::search(&repo_dir, "退款对账单").len(), 1);
 
-        // 6. Bug 条目一键生成带原文链接上下文的 DevPulse 任务草稿
+        // 6. 验证评论 @人名解析 & 多子表条目属性与完整上下文转任务
         let items = svc.list_items(Some(&project.project.id), None).unwrap();
-        let bug = items.iter().find(|i| i.source_kind == FeishuItemSource::Record).unwrap();
+        let comment = items.iter().find(|i| i.source_kind == FeishuItemSource::Mention).unwrap();
+        assert!(comment.title.contains("@测试研发"));
+        assert!(!comment.content.contains("ou_test_user"));
+        assert_eq!(comment.author_name.as_deref(), Some("质量同学"));
+
+        let req_item = items.iter().find(|i| i.table_id.as_deref() == Some("tblMock2")).unwrap();
+        assert!(!req_item.mentioned_me);
+        assert_eq!(req_item.table_name.as_deref(), Some("需求list"));
+        assert!(req_item.source_url.contains("table=tblMock2&record=rec_req_1"));
+
+        let bug = items.iter().find(|i| i.table_id.as_deref() == Some("tblMock1")).unwrap();
+        assert!(bug.mentioned_me);
         let draft = svc.prepare_task_draft(&bug.id).unwrap();
         assert_eq!(draft.title, "[Bug] 支付页偶现重复扣款");
-        assert!(draft.prompt.contains("record=rec_001"));
+        assert!(draft.prompt.contains("所属子表：buglist 二期"));
+        assert!(draft.prompt.contains("跟进人/负责人：测试研发"));
+        assert!(draft.prompt.contains("table=tblMock1&record=rec_001"));
         assert!(draft.prompt.contains("弱网连点提交未做幂等拦截"));
         assert!(draft.prompt.contains(&kb_path));
 

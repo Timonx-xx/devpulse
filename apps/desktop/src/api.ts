@@ -137,15 +137,21 @@ export interface FeishuConfigView {
 }
 export interface FeishuTestResult { ok: boolean; message: string; tenant_token_ok: boolean; user_bound: boolean }
 export interface FeishuOAuthStart { authorize_url: string; redirect_uri: string; state: string; expires_at: number }
+export interface FeishuSubTable {
+  table_id: string; name: string; kind: FeishuDocKind; record_count: number;
+}
 export interface FeishuBinding {
   id: string; project_id: string; doc_url: string; doc_type: FeishuDocType; doc_token: string;
   table_id: string | null; view_id: string | null; kind: FeishuDocKind; title: string;
+  tables: FeishuSubTable[];
   sync_to_kb: boolean; kb_path: string | null; poll_enabled: boolean;
   last_polled_at: number | null; last_synced_at: number | null; last_revision: string | null;
   last_error: string | null; created_at: number; updated_at: number;
 }
 export interface FeishuItem {
-  id: string; binding_id: string; project_id: string; source_kind: FeishuItemSource; external_id: string;
+  id: string; binding_id: string; project_id: string;
+  table_id: string | null; table_name: string | null;
+  source_kind: FeishuItemSource; external_id: string;
   item_type: FeishuItemType; title: string; content: string;
   author_name: string | null; author_open_id: string | null; mentioned_me: boolean;
   status: FeishuItemStatus; source_url: string; revision_hash: string; linked_task_id: string | null;
@@ -157,7 +163,7 @@ export interface FeishuSyncReport {
 }
 export interface FeishuTaskDraft {
   item_id: string; project_id: string; title: string; prompt: string;
-  source_url: string; binding_title: string; item_type: FeishuItemType;
+  source_url: string; binding_title: string; table_name: string | null; item_type: FeishuItemType;
 }
 export interface HubFeishuCapabilities {
   mode: string; app_id_configured: boolean; oauth_configured: boolean;

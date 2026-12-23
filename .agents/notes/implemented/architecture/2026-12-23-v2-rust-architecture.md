@@ -49,9 +49,9 @@ date: 2026-12-23
   hub 访问经 Rust 侧 reqwest(rustls) 代理（避免 webview 混合内容/CORS），路径限制 `/api/` 前缀。
 
 ## 飞书文档绑定契约（个人版先行、团队版预留）
-- 领域与本地存储：`devpulse-core::feishu` + 迁移 `0004`（`feishu_bindings`、`feishu_items` 均为本机表，不写 `change_log`，不随 GitHub 同步外传）。
+- 领域与本地存储：`devpulse-core::feishu` + 迁移 `0004`/`0005`（`feishu_bindings` 含 `tables_json`、`feishu_items` 含 `table_id`/`table_name`，均为本机表，不写 `change_log`，不随 GitHub 同步外传）。
 - 凭据隔离：`devpulse-runner::feishu::secrets::SecretVault` 使用纯 Rust SHA-256 CTR + HMAC-SHA256（Encrypt-then-MAC）将 `app_secret`、`user_access_token`、`user_refresh_token` 存于数据目录 `.feishu-vault.enc`（Unix 0600，主密钥 `.feishu-vault.key` 0600，析构 `zeroize`）；`SecretString` 的 Debug/Display 恒输出 `[REDACTED]`，所有错误回传前经 `vault.redact` 脱敏；绝不落 SQLite 或明文日志。
-- 个人版直连：`devpulse-runner::feishu::FeishuService` 支持本机回环 OAuth 授权（默认 `http://127.0.0.1:17879/feishu/oauth/callback`，180 秒超时、单次 state 校验，附手动粘贴回调 URL/授权码兜底）、后台本地轮询（解析 `docx` / `bitable` / `sheet` / `wiki` 节点、评论与 `@提及`、多维表与表格条目变更）、自动同步正文进项目知识库 `docs/feishu/*.md`（内容哈希去重，不无谓脏工作区），以及条目一键带原文链接上下文转 DevPulse 任务并回联 `linked_task_id`。
+- 个人版直连：`devpulse-runner::feishu::FeishuService` 支持本机回环 OAuth 授权（默认 `http://127.0.0.1:17879/feishu/oauth/callback`，180 秒超时、单次 state 校验，附手动粘贴回调 URL/授权码兜底）、后台本地轮询（枚举多维表 Base 全部子表与电子表格工作表、解析 `docx` / `bitable` / `sheet` / `wiki`、收割多维表人员映射并结合 `/contact/v3/users/batch` 解析 `@ou_...` 为真实人名、按绑定 `open_id` 精确识别评论/富文本 `@提及` 与跟进人指派）、自动同步全部子表正文进项目知识库 `docs/feishu/*.md`（内容哈希去重），以及条目按子表分组展示并一键带所属子表/状态/跟进人/原文链接完整上下文转 DevPulse 任务。
 - 团队版预留：`devpulse-hub` 新增 `feishu_member_bindings` / `feishu_oauth_states` / `feishu_webhook_events` 与 `/api/feishu/{capabilities,oauth/start,oauth/callback,oauth/binding,events/callback}`，支持 `url_verification`、`X-Lark-Signature` 验签、`event_id` 幂等去重与按绑定 `open_id` 路由进 `/api/events`；配置指南见 `docs/feishu-docs.md`。
 
 ## GitHub 私有仓同步契约

@@ -23,6 +23,21 @@ const KIND_LABEL: Record<FeishuDocKind, string> = { buglist: "Buglist", requirem
 const DOC_TYPE_LABEL: Record<FeishuDocType, string> = { bitable: "多维表", docx: "云文档", sheet: "表格", wiki: "知识库" };
 const ITEM_TYPE_LABEL: Record<FeishuItemType, string> = { bug: "Bug", requirement: "需求", mention: "@提及", comment: "评论" };
 
+const COMMENTS_KEY = "__comments__";
+const BODY_KEY = "__body__";
+
+function itemTableKey(it: FeishuItem): string {
+  if (it.table_id) return it.table_id;
+  if (it.source_kind === "comment" || it.source_kind === "mention" && it.table_name === "文档评论") return COMMENTS_KEY;
+  return BODY_KEY;
+}
+
+function itemTableLabel(it: FeishuItem): string {
+  if (it.table_name && it.table_name.trim()) return it.table_name;
+  if (it.source_kind === "comment" || it.source_kind === "mention") return "文档评论";
+  return "文档正文";
+}
+
 export function FeishuPage({ initialProject }: { initialProject?: string }) {
   const projects = useStore((s) => s.projects);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.feishuProject") ?? "");
@@ -30,9 +45,11 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   const [bindings, setBindings] = useState<FeishuBinding[]>([]);
   const [items, setItems] = useState<FeishuItem[]>([]);
   const [selBinding, setSelBinding] = useState<string>("");
+  const [selTable, setSelTable] = useState<string>("");
   const [typeFilter, setTypeFilter] = useState<"all" | "mention" | "bug" | "requirement" | "comment">("all");
-  const [statusFilter, setStatusFilter] = useState<FeishuItemStatus | "all">("open");
+  const [statusFilter, setStatusFilter] = useState<FeishuItemStatus>("open");
   const [query, setQuery] = useState("");
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
   const [modal, setModal] = useState<"add" | FeishuBinding | null>(null);
@@ -43,8 +60,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
 
   const load = async (targetPid = pid) => {
     try {
-      const c = await api.feishuConfig();
-      setCfg(c);
+      setCfg(await api.feishuConfig());
     } catch {
       /* 忽略 */
     }
@@ -67,6 +83,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   useEffect(() => {
     if (pid) localStorage.setItem("dp.feishuProject", pid);
     setSelBinding("");
+    setSelTable("");
     load(pid);
   }, [pid, projects.length]);
 
@@ -76,31 +93,155 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   }, [pid]);
 
   const bindingMap = useMemo(() => new Map(bindings.map((b) => [b.id, b])), [bindings]);
+  const activeBinding = selBinding ? bindingMap.get(selBinding) ?? null : null;
 
-  const filteredItems = useMemo(() => {
-    const q = query.trim().toLowerCase();
+  // 当前文档作用域下的条目（尚未按子表/类型过滤，用来算各子表与筛选计数）
+  const scopeItems = useMemo(() => {
     return items.filter((it) => {
       if (selBinding && it.binding_id !== selBinding) return false;
-      if (statusFilter !== "all" && it.status !== statusFilter) return false;
-      if (typeFilter === "mention" && !it.mentioned_me && it.item_type !== "mention") return false;
-      if (typeFilter !== "all" && typeFilter !== "mention" && it.item_type !== typeFilter) return false;
-      if (q && !(it.title.toLowerCase().includes(q) || it.content.toLowerCase().includes(q) || (it.author_name ?? "").toLowerCase().includes(q))) {
-        return false;
+      if (it.status !== statusFilter) return false;
+      return true;
+    });
+  }, [items, selBinding, statusFilter]);
+
+  // 当前选中的多维表/文档下的全部子表标签（支持切换与聚合）
+  const activeSubTabs = useMemo(() => {
+    if (!activeBinding) return [];
+    const tabs: { key: string; label: string; total: number; mentions: number }[] = [];
+    const seen = new Set<string>();
+    for (const t of activeBinding.tables ?? []) {
+      const list = scopeItems.filter((i) => i.table_id === t.table_id);
+      tabs.push({
+        key: t.table_id,
+        label: t.name,
+        total: list.length,
+        mentions: list.filter((i) => i.mentioned_me).length,
+      });
+      seen.add(t.table_id);
+    }
+    for (const it of scopeItems) {
+      const k = itemTableKey(it);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const list = scopeItems.filter((i) => itemTableKey(i) === k);
+      tabs.push({
+        key: k,
+        label: itemTableLabel(it),
+        total: list.length,
+        mentions: list.filter((i) => i.mentioned_me).length,
+      });
+    }
+    return tabs;
+  }, [activeBinding, scopeItems]);
+
+  // 子表过滤后的条目（用于计算 @我 / Bug / 需求 / 评论 徽标数）
+  const tableScopedItems = useMemo(() => {
+    if (!selTable) return scopeItems;
+    return scopeItems.filter((it) => itemTableKey(it) === selTable);
+  }, [scopeItems, selTable]);
+
+  // 最终展示的过滤后条目（@我严格按后端基于绑定 open_id 计算出的 mentioned_me 字段）
+  const filteredItems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return tableScopedItems.filter((it) => {
+      if (typeFilter === "mention" && !it.mentioned_me) return false;
+      if (typeFilter === "bug" && it.item_type !== "bug") return false;
+      if (typeFilter === "requirement" && it.item_type !== "requirement") return false;
+      if (typeFilter === "comment" && it.source_kind !== "comment" && it.item_type !== "comment" && it.item_type !== "mention") return false;
+      if (q) {
+        const meta = it.raw_meta ?? {};
+        const hay = [
+          it.title,
+          it.content,
+          it.table_name ?? "",
+          it.author_name ?? "",
+          String(meta.assignee ?? ""),
+          String(meta.reporter ?? ""),
+          String(meta.status ?? ""),
+          String(meta.priority ?? ""),
+          String(meta.module ?? ""),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [items, selBinding, statusFilter, typeFilter, query]);
+  }, [tableScopedItems, typeFilter, query]);
 
-  const mentionCount = useMemo(() => items.filter((i) => i.status === "open" && (i.mentioned_me || i.item_type === "mention")).length, [items]);
-  const openCount = useMemo(() => items.filter((i) => i.status === "open").length, [items]);
+  // 条目按「文档 + 子表」分组，含 @我 的子表优先置顶，其余按多维表原始子表顺序排列
+  const groupedItems = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        groupKey: string;
+        bindingId: string;
+        bindingTitle: string;
+        tableKey: string;
+        tableName: string;
+        order: number;
+        items: FeishuItem[];
+        mentions: number;
+      }
+    >();
+    for (const it of filteredItems) {
+      const b = bindingMap.get(it.binding_id);
+      const tKey = itemTableKey(it);
+      const tName = itemTableLabel(it);
+      const gKey = `${it.binding_id}::${tKey}`;
+      let g = map.get(gKey);
+      if (!g) {
+        const tblIdx = b?.tables?.findIndex((t) => t.table_id === tKey) ?? -1;
+        const order = tKey === COMMENTS_KEY ? 9999 : tblIdx >= 0 ? tblIdx : 5000;
+        g = {
+          groupKey: gKey,
+          bindingId: it.binding_id,
+          bindingTitle: b?.title ?? "飞书文档",
+          tableKey: tKey,
+          tableName: tName,
+          order,
+          items: [],
+          mentions: 0,
+        };
+        map.set(gKey, g);
+      }
+      g.items.push(it);
+      if (it.mentioned_me) g.mentions += 1;
+    }
+    return [...map.values()].sort((a, b) => {
+      if (a.mentions > 0 !== b.mentions > 0) return b.mentions - a.mentions;
+      if (a.bindingId === b.bindingId) return a.order - b.order;
+      return a.bindingTitle.localeCompare(b.bindingTitle);
+    });
+  }, [filteredItems, bindingMap]);
+
+  const counts = useMemo(
+    () => ({
+      all: tableScopedItems.length,
+      mention: tableScopedItems.filter((i) => i.mentioned_me).length,
+      bug: tableScopedItems.filter((i) => i.item_type === "bug").length,
+      requirement: tableScopedItems.filter((i) => i.item_type === "requirement").length,
+      comment: tableScopedItems.filter((i) => i.source_kind === "comment" || i.item_type === "comment" || i.item_type === "mention").length,
+    }),
+    [tableScopedItems],
+  );
+
+  const totalOpenAll = useMemo(() => items.filter((i) => i.status === "open").length, [items]);
+  const totalMentionsAll = useMemo(() => items.filter((i) => i.status === "open" && i.mentioned_me).length, [items]);
+
+  const selectScope = (bindingId: string, tableKey = "") => {
+    setSelBinding(bindingId);
+    setSelTable(tableKey);
+  };
 
   const syncOne = async (b: FeishuBinding) => {
     setSyncingId(b.id);
     try {
       const r = await api.feishuSyncBinding(b.id);
+      const tCount = r.binding.tables?.length ?? 0;
       toast(
         `已同步：${r.binding.title}`,
-        `共拉取 ${r.fetched_items} 条（新增 ${r.new_items}、变更 ${r.changed_items}）${r.kb_synced && r.kb_path ? ` · 已同步知识库 docs/${r.kb_path}` : ""}`,
+        `${tCount ? `扫描 ${tCount} 张子表，` : ""}拉取 ${r.fetched_items} 条（新增 ${r.new_items}、变更 ${r.changed_items}）${r.kb_synced && r.kb_path ? ` · 已写入 docs/${r.kb_path}` : ""}`,
         "success",
       );
       await load();
@@ -147,6 +288,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
           title: draft.title,
           sourceUrl: draft.source_url,
           bindingTitle: draft.binding_title,
+          tableName: draft.table_name,
           itemType: draft.item_type,
         },
       });
@@ -190,6 +332,11 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
           options={projects.map((p) => ({ value: p.id, label: p.name }))}
         />
         <div className="spacer" data-tauri-drag-region />
+        {cfg?.identity && (
+          <span className="small muted feishu-me-tag" title={`open_id: ${cfg.identity.open_id}`}>
+            <span className="dot dot-ok" />已绑定：{cfg.identity.name}
+          </span>
+        )}
         <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>
           <Icon name="gear" size={14} />飞书设置
         </button>
@@ -208,14 +355,14 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
       {!configured && (
         <div className="banner warn feishu-banner">
           <Icon name="alert" />
-          <span className="banner-t">尚未配置飞书自建应用 App ID / Secret。填写并完成 OAuth 授权后，即可轮询感知评论、@提及、Buglist/需求变更并同步到项目知识库。</span>
+          <span className="banner-t">尚未配置飞书自建应用 App ID / Secret。填写并完成 OAuth 授权后，即可轮询感知全部子表、评论与 @提及，并同步到项目知识库。</span>
           <button className="btn small primary" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>前往配置</button>
         </div>
       )}
       {configured && !cfg?.identity && (
         <div className="banner info feishu-banner">
           <Icon name="link" />
-          <span className="banner-t">尚未绑定飞书个人身份（OAuth）。建议完成授权以精准识别 @你 的评论与指派条目，并用个人权限读取私有文档。</span>
+          <span className="banner-t">尚未绑定飞书个人身份（OAuth）。建议完成授权以精准识别全部子表与评论中 @你 / 指派给你的条目。</span>
           <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>去授权</button>
         </div>
       )}
@@ -224,51 +371,101 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
         <div className="center muted">先在「新任务」中添加一个本地项目，再绑定项目关联的飞书文档</div>
       ) : (
         <div className="docs-body feishu-body">
+          {/* 左栏：已绑定文档与 Base 子表树 */}
           <div className="docs-nav feishu-nav">
             <div className="kb-top">
-              <div className="sec-h">
-                <span>已绑定文档</span>
-                <span className="sec-n">{bindings.length}</span>
+              <button
+                className={"feishu-all-btn" + (!selBinding ? " sel" : "")}
+                onClick={() => selectScope("", "")}
+              >
+                <Icon name="overview" size={14} />
+                <span>全部文档聚合</span>
                 <span className="spacer" />
-                {selBinding && <button className="link small" onClick={() => setSelBinding("")}>查看全部</button>}
-              </div>
+                {totalMentionsAll > 0 && <span className="feishu-m-badge">@{totalMentionsAll}</span>}
+                <span className="feishu-count">{totalOpenAll}</span>
+              </button>
             </div>
             <div className="kb-list">
               {bindings.length === 0 ? (
                 <div className="feishu-empty-side">
-                  <p className="muted small">当前项目尚未绑定飞书文档（支持 Buglist 多维表、需求云文档、电子表格、知识库链接）。</p>
+                  <p className="muted small">当前项目尚未绑定飞书文档（支持多维表 Base 自动枚举全部子表、云文档、电子表格、知识库）。</p>
                   <button className="btn small primary" onClick={() => setModal("add")}><Icon name="plus" size={13} />绑定第一篇文档</button>
                 </div>
               ) : (
                 bindings.map((b) => {
-                  const active = selBinding === b.id;
-                  const bItems = items.filter((i) => i.binding_id === b.id && i.status === "open").length;
+                  const isDocSelected = selBinding === b.id && !selTable;
+                  const bOpen = items.filter((i) => i.binding_id === b.id && i.status === "open");
+                  const bMentions = bOpen.filter((i) => i.mentioned_me).length;
+                  const commentOpen = bOpen.filter((i) => itemTableKey(i) === COMMENTS_KEY);
                   return (
-                    <div key={b.id} className={"feishu-bind-card" + (active ? " sel" : "")} onClick={() => setSelBinding(active ? "" : b.id)}>
-                      <div className="feishu-bind-top">
-                        <span className={"pill feishu-kind-" + b.kind}>{KIND_LABEL[b.kind]}</span>
-                        <span className="cap-tag">{DOC_TYPE_LABEL[b.doc_type]}</span>
-                        {bItems > 0 && <span className="feishu-count">{bItems}</span>}
-                        <span className="spacer" />
-                        <button className="btn icon ghost" title="立即同步" disabled={syncingId === b.id || !configured} onClick={(e) => { e.stopPropagation(); syncOne(b); }}>
-                          <Icon name="refresh" size={13} />
-                        </button>
+                    <div key={b.id} className="feishu-doc-group">
+                      <div className={"feishu-bind-card" + (isDocSelected ? " sel" : "")} onClick={() => selectScope(b.id, "")}>
+                        <div className="feishu-bind-top">
+                          <span className={"pill feishu-kind-" + b.kind}>{KIND_LABEL[b.kind]}</span>
+                          <span className="cap-tag">{DOC_TYPE_LABEL[b.doc_type]}</span>
+                          <span className="spacer" />
+                          {bMentions > 0 && <span className="feishu-m-badge" title="待处理的 @我 条目">@{bMentions}</span>}
+                          {bOpen.length > 0 && <span className="feishu-count">{bOpen.length}</span>}
+                          <button
+                            className="btn icon ghost"
+                            title="立即同步"
+                            disabled={syncingId === b.id || !configured}
+                            onClick={(e) => { e.stopPropagation(); syncOne(b); }}
+                          >
+                            <Icon name="refresh" size={13} />
+                          </button>
+                        </div>
+                        <div className="feishu-bind-title" title={b.title}>{b.title}</div>
+                        <div className="feishu-bind-meta">
+                          <span>{b.last_polled_at ? `轮询 ${timeAgo(b.last_polled_at)}` : "尚未同步"}</span>
+                          {b.tables?.length > 0 && <span>· {b.tables.length} 张子表</span>}
+                          {b.sync_to_kb && <span>· 知识库</span>}
+                        </div>
+                        {b.last_error && <div className="feishu-bind-err" title={b.last_error}>{b.last_error}</div>}
+                        <div className="feishu-bind-acts" onClick={(e) => e.stopPropagation()}>
+                          <button className="link small" onClick={() => openUrl(b.doc_url).catch(toastError)}>原文</button>
+                          {b.kb_path && (
+                            <button className="link small" onClick={() => actions.go({ kind: "docs", projectId: pid, path: b.kb_path! })}>知识库</button>
+                          )}
+                          <button className="link small" onClick={() => setModal(b)}>设置</button>
+                          <button className="link small danger" onClick={() => removeBinding(b)}>解绑</button>
+                        </div>
                       </div>
-                      <div className="feishu-bind-title" title={b.title}>{b.title}</div>
-                      <div className="feishu-bind-meta">
-                        <span>{b.last_polled_at ? `轮询 ${timeAgo(b.last_polled_at)}` : "尚未同步"}</span>
-                        {b.sync_to_kb && <span>· 知识库</span>}
-                        {!b.poll_enabled && <span>· 已暂停轮询</span>}
-                      </div>
-                      {b.last_error && <div className="feishu-bind-err" title={b.last_error}>{b.last_error}</div>}
-                      <div className="feishu-bind-acts" onClick={(e) => e.stopPropagation()}>
-                        <button className="link small" onClick={() => openUrl(b.doc_url).catch(toastError)}>原文</button>
-                        {b.kb_path && (
-                          <button className="link small" onClick={() => actions.go({ kind: "docs", projectId: pid, path: b.kb_path! })}>知识库</button>
-                        )}
-                        <button className="link small" onClick={() => setModal(b)}>设置</button>
-                        <button className="link small danger" onClick={() => removeBinding(b)}>解绑</button>
-                      </div>
+
+                      {/* 多维表 / 表格的全部子表树：支持一键切换单个子表或回到 Base 聚合 */}
+                      {(b.tables?.length > 0 || commentOpen.length > 0) && (
+                        <div className="feishu-subtable-tree">
+                          {(b.tables ?? []).map((t) => {
+                            const tOpen = bOpen.filter((i) => i.table_id === t.table_id);
+                            const tMentions = tOpen.filter((i) => i.mentioned_me).length;
+                            const active = selBinding === b.id && selTable === t.table_id;
+                            return (
+                              <button
+                                key={t.table_id}
+                                className={"feishu-sub-row" + (active ? " sel" : "")}
+                                onClick={() => selectScope(b.id, t.table_id)}
+                                title={`只看子表：${t.name}`}
+                              >
+                                <span className="feishu-sub-name">{t.name}</span>
+                                {tMentions > 0 && <span className="feishu-m-badge">@{tMentions}</span>}
+                                <span className="feishu-sub-n">{tOpen.length}</span>
+                              </button>
+                            );
+                          })}
+                          {commentOpen.length > 0 && (
+                            <button
+                              className={"feishu-sub-row" + (selBinding === b.id && selTable === COMMENTS_KEY ? " sel" : "")}
+                              onClick={() => selectScope(b.id, COMMENTS_KEY)}
+                            >
+                              <span className="feishu-sub-name">文档评论</span>
+                              {commentOpen.filter((i) => i.mentioned_me).length > 0 && (
+                                <span className="feishu-m-badge">@{commentOpen.filter((i) => i.mentioned_me).length}</span>
+                              )}
+                              <span className="feishu-sub-n">{commentOpen.length}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -276,18 +473,46 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
             </div>
           </div>
 
+          {/* 右栏：子表快捷切换条 + 筛选栏 + 按子表分组的条目卡片 */}
           <div className="feishu-main">
+            {/* 顶部视图定位 + 多子表快捷切换/聚合条 */}
+            {activeBinding && activeSubTabs.length > 1 && (
+              <div className="feishu-subbar">
+                <button
+                  className={"feishu-subtab" + (!selTable ? " on" : "")}
+                  onClick={() => setSelTable("")}
+                >
+                  全部子表聚合 <em>{scopeItems.length}</em>
+                </button>
+                {activeSubTabs.map((t) => (
+                  <button
+                    key={t.key}
+                    className={"feishu-subtab" + (selTable === t.key ? " on" : "")}
+                    onClick={() => setSelTable(selTable === t.key ? "" : t.key)}
+                  >
+                    <span>{t.label}</span>
+                    {t.mentions > 0 && <span className="feishu-m-badge">@{t.mentions}</span>}
+                    <em>{t.total}</em>
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="feishu-filters">
-              <div className="kb-chips" role="group" aria-label="条目类型">
+              <div className="kb-chips" role="group" aria-label="条目筛选">
                 {([
-                  ["all", "全部", openCount],
-                  ["mention", "@我", mentionCount],
-                  ["bug", "Bug", items.filter((i) => i.status === "open" && i.item_type === "bug").length],
-                  ["requirement", "需求", items.filter((i) => i.status === "open" && i.item_type === "requirement").length],
-                  ["comment", "评论", items.filter((i) => i.status === "open" && i.item_type === "comment").length],
+                  ["all", "全部", counts.all],
+                  ["mention", "@我", counts.mention],
+                  ["bug", "Bug", counts.bug],
+                  ["requirement", "需求", counts.requirement],
+                  ["comment", "评论", counts.comment],
                 ] as const).map(([k, label, n]) => (
-                  <button key={k} className={typeFilter === k ? "on" : ""} onClick={() => setTypeFilter(k)}>
-                    {label}{n > 0 && <em>{n}</em>}
+                  <button
+                    key={k}
+                    className={(typeFilter === k ? "on" : "") + (k === "mention" && n > 0 ? " feishu-chip-mention" : "")}
+                    onClick={() => setTypeFilter(k)}
+                  >
+                    {label}<em>{n}</em>
                   </button>
                 ))}
               </div>
@@ -299,54 +524,106 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
               </div>
               <label className="side-filter feishu-search">
                 <Icon name="search" size={14} />
-                <input placeholder="筛选条目" value={query} onChange={(e) => setQuery(e.target.value)} />
+                <input placeholder="搜索标题、子表、状态、跟进人" value={query} onChange={(e) => setQuery(e.target.value)} />
                 {query && <button aria-label="清空" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
               </label>
             </div>
 
             <div className="feishu-items">
-              {filteredItems.length === 0 ? (
+              {groupedItems.length === 0 ? (
                 <div className="center muted">
                   <Icon name="link" size={26} className="empty-i" />
-                  <p>{bindings.length === 0 ? "先在左侧绑定项目的飞书 Buglist 或需求文档" : "当前筛选下暂无条目，可点击右上角「同步全部」立即拉取"}</p>
+                  <p>
+                    {bindings.length === 0
+                      ? "先在左侧绑定项目的飞书 Buglist 或需求文档"
+                      : typeFilter === "mention"
+                        ? "当前视图下没有 @你 或指派给你的条目（点击「同步全部」可拉取全部子表最新数据）"
+                        : "当前筛选下暂无条目，可点击右上角「同步全部」刷新全部子表"}
+                  </p>
                 </div>
               ) : (
-                filteredItems.map((it) => {
-                  const b = bindingMap.get(it.binding_id);
-                  const meta = it.raw_meta ?? {};
+                groupedItems.map((group) => {
+                  const isFolded = !!collapsed[group.groupKey];
                   return (
-                    <article key={it.id} className={"feishu-item-card" + (it.mentioned_me ? " mention" : "")}>
-                      <header className="feishu-item-h">
-                        <span className={"pill feishu-type-" + it.item_type}>{ITEM_TYPE_LABEL[it.item_type]}</span>
-                        {it.mentioned_me && <span className="pill feishu-mention-pill">@我 / 指派给我</span>}
-                        {meta.priority && <span className="cap-tag">{String(meta.priority)}</span>}
-                        {meta.status && <span className="cap-tag">{String(meta.status)}</span>}
-                        {b && <span className="small muted clip">{b.title}</span>}
-                        <span className="spacer" />
-                        <time className="small muted">{timeAgo(it.source_updated_at || it.updated_at)}</time>
-                      </header>
-                      <h4 className="feishu-item-t">{it.title}</h4>
-                      {it.content && <p className="feishu-item-b">{it.content}</p>}
-                      <footer className="feishu-item-f">
-                        {it.author_name && <span className="small muted">相关人：{it.author_name}</span>}
-                        <button className="link small" onClick={() => openUrl(it.source_url).catch(toastError)}>
-                          <Icon name="external" size={12} /> 打开飞书原文
+                    <section key={group.groupKey} className="feishu-group">
+                      <header className="feishu-group-h">
+                        <button
+                          className="feishu-group-toggle"
+                          onClick={() => setCollapsed((c) => ({ ...c, [group.groupKey]: !c[group.groupKey] }))}
+                        >
+                          <Icon name={isFolded ? "chevron" : "chevronDown"} size={13} />
+                          <b>{group.tableName}</b>
+                          {!selBinding && <span className="small muted">· {group.bindingTitle}</span>}
+                          <span className="feishu-count">{group.items.length}</span>
+                          {group.mentions > 0 && <span className="feishu-m-badge">@我 {group.mentions}</span>}
                         </button>
                         <span className="spacer" />
-                        {it.linked_task_id ? (
-                          <button className="btn small" onClick={() => actions.go({ kind: "task", id: it.linked_task_id! })}>
-                            查看任务
-                          </button>
-                        ) : (
-                          <button className="btn small primary" onClick={() => convertToTask(it)}>
-                            <Icon name="spark" size={13} />一键转任务
+                        {selTable !== group.tableKey && (
+                          <button className="link small" onClick={() => selectScope(group.bindingId, group.tableKey)}>
+                            只看此子表
                           </button>
                         )}
-                        <button className="btn small" onClick={() => toggleDismiss(it)}>
-                          {it.status === "dismissed" ? "恢复" : "忽略"}
-                        </button>
-                      </footer>
-                    </article>
+                      </header>
+
+                      {!isFolded && (
+                        <div className="feishu-group-list">
+                          {group.items.map((it) => {
+                            const meta = it.raw_meta ?? {};
+                            const assignee = typeof meta.assignee === "string" && meta.assignee.trim() ? meta.assignee.trim() : null;
+                            const reporter = typeof meta.reporter === "string" && meta.reporter.trim() ? meta.reporter.trim() : null;
+                            const statusText = typeof meta.status === "string" && meta.status.trim() ? meta.status.trim() : null;
+                            const priorityText = typeof meta.priority === "string" && meta.priority.trim() ? meta.priority.trim() : null;
+                            const moduleText = typeof meta.module === "string" && meta.module.trim() ? meta.module.trim() : null;
+                            const mentionReason = typeof meta.mention_reason === "string" && meta.mention_reason.trim() ? meta.mention_reason.trim() : null;
+                            const subLabel = itemTableLabel(it);
+
+                            return (
+                              <article key={it.id} className={"feishu-item-card" + (it.mentioned_me ? " mention" : "")}>
+                                <header className="feishu-item-h">
+                                  <span className="pill feishu-table-pill" title="所属子表">{subLabel}</span>
+                                  <span className={"pill feishu-type-" + it.item_type}>{ITEM_TYPE_LABEL[it.item_type]}</span>
+                                  {it.mentioned_me && (
+                                    <span className="pill feishu-mention-pill">{mentionReason ? `@我 · ${mentionReason}` : "@我"}</span>
+                                  )}
+                                  {statusText && <span className="pill feishu-status-pill">{statusText}</span>}
+                                  {priorityText && <span className="cap-tag">{priorityText}</span>}
+                                  {moduleText && <span className="cap-tag">{moduleText}</span>}
+                                  <span className="spacer" />
+                                  <time className="small muted">{timeAgo(it.source_updated_at || it.updated_at)}</time>
+                                </header>
+                                <h4 className="feishu-item-t">{it.title}</h4>
+                                {it.content && <p className="feishu-item-b">{it.content}</p>}
+                                <div className="feishu-item-meta">
+                                  {assignee && <span><b>跟进人</b>：{assignee}</span>}
+                                  {reporter && <span><b>提出人</b>：{reporter}</span>}
+                                  {!assignee && !reporter && it.author_name && <span><b>相关人</b>：{it.author_name}</span>}
+                                  <span><b>子表</b>：{subLabel}</span>
+                                  {statusText && <span><b>状态</b>：{statusText}</span>}
+                                </div>
+                                <footer className="feishu-item-f">
+                                  <button className="link small" onClick={() => openUrl(it.source_url).catch(toastError)}>
+                                    <Icon name="external" size={12} /> 打开飞书原文
+                                  </button>
+                                  <span className="spacer" />
+                                  {it.linked_task_id ? (
+                                    <button className="btn small" onClick={() => actions.go({ kind: "task", id: it.linked_task_id! })}>
+                                      查看任务
+                                    </button>
+                                  ) : (
+                                    <button className="btn small primary" onClick={() => convertToTask(it)}>
+                                      <Icon name="spark" size={13} />一键转任务
+                                    </button>
+                                  )}
+                                  <button className="btn small" onClick={() => toggleDismiss(it)}>
+                                    {it.status === "dismissed" ? "恢复" : "忽略"}
+                                  </button>
+                                </footer>
+                              </article>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
                   );
                 })
               )}
@@ -420,7 +697,7 @@ function BindingDialog({
     >
       {!editing && (
         <label className="field">
-          飞书文档链接
+          飞书文档链接（多维表 Base 会自动枚举并同步全部子表）
           <input
             className="input"
             autoFocus
@@ -431,7 +708,7 @@ function BindingDialog({
         </label>
       )}
       <label className="field">
-        文档用途
+        默认文档用途（多维表子表会根据表名自动识别 Buglist / 需求）
         <div className="seg">
           {(["buglist", "requirement", "doc"] as FeishuDocKind[]).map((k) => (
             <button key={k} type="button" className={kind === k ? "on" : ""} onClick={() => setKind(k)}>
@@ -449,7 +726,7 @@ function BindingDialog({
         <input type="checkbox" className="switch" checked={syncToKb} onChange={(e) => setSyncToKb(e.target.checked)} />
       </label>
       <label className="fr">
-        <div className="fr-t">启用本地轮询感知<small>定时拉取评论、@提及与条目变更</small></div>
+        <div className="fr-t">启用本地轮询感知<small>定时拉取全部子表、评论、@提及与条目变更</small></div>
         <input type="checkbox" className="switch" checked={pollEnabled} onChange={(e) => setPollEnabled(e.target.checked)} />
       </label>
     </Dialog>

@@ -9,7 +9,7 @@ export type View =
       prompt?: string;
       baseRef?: string;
       fromCapsule?: { no: number; title: string; note?: string };
-      fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; itemType: string };
+      fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
     }
   | { kind: "task"; id: string }
   | { kind: "overview" }
