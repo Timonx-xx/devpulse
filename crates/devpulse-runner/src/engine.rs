@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
+use crate::kb_qa::{KbQaEvent, QaEmit};
 use crate::{attach, catalog, git, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
@@ -162,9 +163,17 @@ struct PendingApproval {
     turn_id: String,
 }
 
+struct QaThread {
+    qa_id: String,
+    engine_turn_id: Option<String>,
+    saw_delta: bool,
+    sink: QaEmit,
+}
+
 #[derive(Default)]
 struct Runtime {
     threads: HashMap<String, ThreadCtx>,
+    qa_threads: HashMap<String, QaThread>,
     approvals: HashMap<String, PendingApproval>,
     /// 引擎 turn id → 本地 turn id（历史回合晚到的通知也能落到正确回合）。
     turn_map: HashMap<String, String>,
@@ -214,7 +223,9 @@ impl Engine {
 
     pub fn has_active_turns(&self) -> bool {
         let rt = lock(&self.rt);
-        rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some()) || !rt.approvals.is_empty()
+        rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some())
+            || !rt.qa_threads.is_empty()
+            || !rt.approvals.is_empty()
     }
 
     pub async fn lock_workspace_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
@@ -252,7 +263,7 @@ impl Engine {
 
     fn is_idle(&self) -> bool {
         let rt = lock(&self.rt);
-        rt.threads.values().all(|t| t.active.is_none() && t.pending_turn.is_none())
+        rt.threads.values().all(|t| t.active.is_none() && t.pending_turn.is_none()) && rt.qa_threads.is_empty()
     }
 
     /// 配置变更（如 PDS MCP 开关、地址、令牌或白名单更新）后，若当前无运行中回合则回收空闲 app-server，
@@ -337,11 +348,18 @@ impl Engine {
             *guard = None;
             *lock(&self.server_mcp_fp) = None;
         }
-        let threads: Vec<ThreadCtx> = {
+        let (threads, qa_threads): (Vec<ThreadCtx>, Vec<QaThread>) = {
             let mut rt = lock(&self.rt);
             rt.approvals.clear();
-            rt.threads.drain().map(|(_, v)| v).collect()
+            (rt.threads.drain().map(|(_, v)| v).collect(), rt.qa_threads.drain().map(|(_, v)| v).collect())
         };
+        for q in qa_threads {
+            (q.sink)(KbQaEvent::Done {
+                qa_id: q.qa_id,
+                status: "failed".into(),
+                error: Some("codex 进程意外退出".into()),
+            });
+        }
         for t in threads {
             if let Some((_, turn_id)) = t.active.or(t.pending_turn.map(|p| (String::new(), p))) {
                 let _ = self.finish_turn(&t.task_id, &t.session_id, &turn_id, TurnStatus::Failed, Some(("agent_crashed", "codex 进程意外退出")));
@@ -911,7 +929,10 @@ impl Engine {
             return Ok(());
         }
         let Some(tid) = p.get("threadId").and_then(Value::as_str) else { return Ok(()) };
-        let Some((task_id, session_id)) = self.ctx_of(tid) else { return Ok(()) };
+        let Some((task_id, session_id)) = self.ctx_of(tid) else {
+            self.on_qa_notification(tid, method, p);
+            return Ok(());
+        };
         let engine_turn = p.get("turnId").and_then(Value::as_str).or_else(|| p.pointer("/turn/id").and_then(Value::as_str));
         match method {
             "turn/started" => {
@@ -1026,6 +1047,97 @@ impl Engine {
         Ok(())
     }
 
+    fn on_qa_notification(&self, tid: &str, method: &str, p: &Value) {
+        let engine_turn = p.get("turnId").and_then(Value::as_str).or_else(|| p.pointer("/turn/id").and_then(Value::as_str));
+        match method {
+            "turn/started" => {
+                if let Some(et) = engine_turn
+                    && let Some(q) = lock(&self.rt).qa_threads.get_mut(tid)
+                {
+                    q.engine_turn_id = Some(et.to_string());
+                }
+            }
+            "item/started" => {
+                let Some(item) = p.get("item") else { return };
+                let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(ty, "userMessage" | "agentMessage" | "reasoning") {
+                    return;
+                }
+                let text = match ty {
+                    "commandExecution" => "正在只读查阅项目文件…".to_string(),
+                    "mcpToolCall" => {
+                        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("工具");
+                        format!("正在调用 {tool}…")
+                    }
+                    "webSearch" => "正在检索资料…".to_string(),
+                    _ => "正在分析项目上下文…".to_string(),
+                };
+                let ev = lock(&self.rt)
+                    .qa_threads
+                    .get(tid)
+                    .map(|q| (q.sink.clone(), KbQaEvent::Status { qa_id: q.qa_id.clone(), text }));
+                if let Some((sink, ev)) = ev {
+                    sink(ev);
+                }
+            }
+            "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => {
+                let delta = p.get("delta").and_then(Value::as_str).unwrap_or("");
+                if delta.is_empty() {
+                    return;
+                }
+                let kind = if method == "item/agentMessage/delta" { "agent" } else { "reasoning" };
+                let ev = {
+                    let mut rt = lock(&self.rt);
+                    rt.qa_threads.get_mut(tid).map(|q| {
+                        if kind == "agent" {
+                            q.saw_delta = true;
+                        }
+                        (q.sink.clone(), KbQaEvent::Delta { qa_id: q.qa_id.clone(), kind: kind.into(), delta: delta.into() })
+                    })
+                };
+                if let Some((sink, ev)) = ev {
+                    sink(ev);
+                }
+            }
+            "item/completed" => {
+                let Some(item) = p.get("item") else { return };
+                if item.get("type").and_then(Value::as_str) != Some("agentMessage") {
+                    return;
+                }
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return;
+                }
+                let ev = {
+                    let mut rt = lock(&self.rt);
+                    rt.qa_threads.get_mut(tid).and_then(|q| {
+                        if q.saw_delta {
+                            return None;
+                        }
+                        q.saw_delta = true;
+                        Some((q.sink.clone(), KbQaEvent::Delta { qa_id: q.qa_id.clone(), kind: "agent".into(), delta: text.into() }))
+                    })
+                };
+                if let Some((sink, ev)) = ev {
+                    sink(ev);
+                }
+            }
+            "turn/completed" => {
+                let Some(q) = lock(&self.rt).qa_threads.remove(tid) else { return };
+                let turn = p.get("turn").cloned().unwrap_or(Value::Null);
+                let raw_status = turn.get("status").and_then(Value::as_str).unwrap_or("completed");
+                let err = turn.pointer("/error/message").and_then(Value::as_str).map(str::to_string);
+                let (status, error) = match raw_status {
+                    "failed" => ("failed".into(), Some(err.unwrap_or_else(|| "Codex 回合失败".into()))),
+                    "interrupted" => ("interrupted".into(), None),
+                    _ => ("completed".into(), None),
+                };
+                (q.sink)(KbQaEvent::Done { qa_id: q.qa_id, status, error });
+            }
+            _ => {}
+        }
+    }
+
     fn finish_turn(&self, task_id: &str, session_id: &str, turn_id: &str, status: TurnStatus, failure: Option<(&str, &str)>) -> Result<()> {
         let turn = lock(&self.store).finish_turn(turn_id, status, failure)?;
         let session = lock(&self.store).set_session_status(session_id, SessionStatus::Idle)?;
@@ -1082,6 +1194,79 @@ impl Engine {
             "请求额外权限".to_string()
         };
         self.emit(EngineEvent::Notify { task_id, title: "等待你的审批".into(), body: what, level: "warn".into() });
+    }
+
+    /// 在共享 `codex app-server` 上启动一次只读、临时的知识库问答回合，通过 `emit` 推送流式事件。
+    pub async fn start_kb_qa(
+        self: &Arc<Self>,
+        qa_id: String,
+        cwd: &Path,
+        system_prompt: &str,
+        user_prompt: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        emit: QaEmit,
+    ) -> Result<String> {
+        let server = self.server().await?;
+        let mut start_params = json!({
+            "cwd": cwd.to_string_lossy(),
+            "approvalPolicy": "never",
+            "sandbox": "read-only",
+            "developerInstructions": system_prompt,
+            "serviceName": "devpulse-kb-qa",
+            "ephemeral": true,
+        });
+        if let Some(ref m) = model {
+            start_params["model"] = json!(m);
+        }
+        let resp = server.request("thread/start", start_params).await?;
+        let tid = resp
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EngineError::Invalid("codex thread/start 未返回线程 ID".into()))?
+            .to_string();
+
+        lock(&self.rt).qa_threads.insert(
+            tid.clone(),
+            QaThread { qa_id: qa_id.clone(), engine_turn_id: None, saw_delta: false, sink: emit },
+        );
+
+        let mut turn_params = json!({
+            "threadId": tid,
+            "input": [text_input(user_prompt)],
+        });
+        if let Some(m) = model {
+            turn_params["model"] = json!(m);
+        }
+        if let Some(e) = effort {
+            turn_params["effort"] = json!(e);
+        }
+        match server.request("turn/start", turn_params).await {
+            Ok(r) => {
+                if let Some(eid) = r.pointer("/turn/id").and_then(Value::as_str)
+                    && let Some(q) = lock(&self.rt).qa_threads.get_mut(&tid)
+                {
+                    q.engine_turn_id = Some(eid.to_string());
+                }
+                Ok(tid)
+            }
+            Err(e) => {
+                lock(&self.rt).qa_threads.remove(&tid);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// 停止运行中的 Codex 知识库问答回合。
+    pub async fn stop_kb_qa(self: &Arc<Self>, thread_id: &str) -> Result<()> {
+        let removed = lock(&self.rt).qa_threads.remove(thread_id);
+        let Some(qa) = removed else { return Ok(()) };
+        if let Some(turn_id) = qa.engine_turn_id {
+            let server = self.server().await?;
+            let _ = server.request("turn/interrupt", json!({"threadId": thread_id, "turnId": turn_id})).await;
+        }
+        (qa.sink)(KbQaEvent::Done { qa_id: qa.qa_id, status: "interrupted".into(), error: None });
+        Ok(())
     }
 
     /// 活跃中的审批 id 集合（前端据此判断审批卡是否仍可操作）。
@@ -1297,6 +1482,42 @@ mod tests {
             })
             .unwrap();
         assert!(!e.instructions_for(Some("proj-a")).contains("PDS MCP"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_notifications_stream_deltas_status_and_completion() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-eng-qa-{}", ids::new_id()));
+        let e = Engine::new(store, dir.clone(), Arc::new(|_: EngineEvent| {}));
+        let received: Arc<Mutex<Vec<KbQaEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_buf = received.clone();
+        lock(&e.rt).qa_threads.insert(
+            "qa-th-1".into(),
+            QaThread {
+                qa_id: "qa-1".into(),
+                engine_turn_id: None,
+                saw_delta: false,
+                sink: Arc::new(move |ev| lock(&sink_buf).push(ev)),
+            },
+        );
+
+        e.on_notification("turn/started", &json!({"threadId": "qa-th-1", "turnId": "et-1"})).unwrap();
+        assert_eq!(lock(&e.rt).qa_threads["qa-th-1"].engine_turn_id.as_deref(), Some("et-1"));
+        e.on_notification("item/started", &json!({"threadId": "qa-th-1", "item": {"type": "commandExecution"}})).unwrap();
+        e.on_notification("item/reasoning/summaryTextDelta", &json!({"threadId": "qa-th-1", "delta": "分析结构"})).unwrap();
+        e.on_notification("item/agentMessage/delta", &json!({"threadId": "qa-th-1", "delta": "核心模块包括 "})).unwrap();
+        // 已有流式增量时，item/completed 不重复推送全文
+        e.on_notification("item/completed", &json!({"threadId": "qa-th-1", "item": {"type": "agentMessage", "text": "核心模块包括 core"}})).unwrap();
+        e.on_notification("turn/completed", &json!({"threadId": "qa-th-1", "turn": {"status": "completed"}})).unwrap();
+
+        assert!(!lock(&e.rt).qa_threads.contains_key("qa-th-1"));
+        let evs = lock(&received);
+        assert_eq!(evs.len(), 4);
+        assert!(matches!(&evs[0], KbQaEvent::Status { text, .. } if text.contains("只读查阅")));
+        assert!(matches!(&evs[1], KbQaEvent::Delta { kind, delta, .. } if kind == "reasoning" && delta == "分析结构"));
+        assert!(matches!(&evs[2], KbQaEvent::Delta { kind, delta, .. } if kind == "agent" && delta == "核心模块包括 "));
+        assert!(matches!(&evs[3], KbQaEvent::Done { status, error, .. } if status == "completed" && error.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

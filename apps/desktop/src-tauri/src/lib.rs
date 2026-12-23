@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, capsule, catalog, codex, git, knowledge, project, quota, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, capsule, catalog, codex, git, kb_qa, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State};
@@ -246,6 +246,65 @@ async fn kb_meta(st: State<'_, AppState>, id: String, path: String, category: St
 #[tauri::command]
 async fn kb_verify(st: State<'_, AppState>, id: String, path: String) -> CmdResult<()> {
     with_docs(&st, &id, move |r| knowledge::verify(r, &path)).await
+}
+
+#[derive(Deserialize)]
+struct KbQaAskReq {
+    project_id: String,
+    agent: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    question: String,
+    #[serde(default)]
+    focus_path: Option<String>,
+    #[serde(default)]
+    history: Vec<kb_qa::QaHistoryTurn>,
+}
+
+#[tauri::command]
+async fn kb_qa_agents() -> CmdResult<Vec<kb_qa::QaAgentInfo>> {
+    tauri::async_runtime::spawn_blocking(kb_qa::discover_agents).await.map_err(err)
+}
+
+#[tauri::command]
+async fn kb_qa_preview(st: State<'_, AppState>, id: String, question: String, focus_path: Option<String>) -> CmdResult<knowledge::QaContext> {
+    with_docs(&st, &id, move |r| Ok(knowledge::retrieve_for_qa(r, &question, focus_path.as_deref(), 8))).await
+}
+
+#[tauri::command]
+async fn kb_qa_ask(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    qa_svc: State<'_, Arc<kb_qa::KbQaService>>,
+    req: KbQaAskReq,
+) -> CmdResult<kb_qa::KbQaStartResult> {
+    let proj = store(&st).get_project(&req.project_id).map_err(err)?;
+    let root = proj.local_path.map(PathBuf::from).ok_or_else(|| "该项目在本机没有检出路径".to_string())?;
+    let emit: kb_qa::QaEmit = Arc::new(move |ev: kb_qa::KbQaEvent| {
+        let _ = app.emit("dp-kb-qa", ev);
+    });
+    qa_svc
+        .start(
+            kb_qa::KbQaRequest {
+                project_name: proj.project.name,
+                project_root: root,
+                agent: req.agent,
+                model: req.model,
+                effort: req.effort,
+                question: req.question,
+                focus_path: req.focus_path,
+                history: req.history,
+            },
+            emit,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn kb_qa_stop(qa_svc: State<'_, Arc<kb_qa::KbQaService>>, qa_id: String) -> CmdResult<()> {
+    qa_svc.stop(&qa_id).await
 }
 
 // ---------------------------------------------------------------- 任务 / 派活
@@ -611,6 +670,8 @@ pub fn run() {
             let feishu_svc: feishu::Handle = Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
             feishu::spawn_poll_loop(app.handle().clone(), feishu_svc.clone());
             app.manage(feishu_svc);
+            let qa_svc = Arc::new(kb_qa::KbQaService::new(engine.clone()));
+            app.manage(qa_svc);
             app.manage(updater::UpdaterState::new());
             app.manage(AppState {
                 engine,
@@ -642,6 +703,10 @@ pub fn run() {
             kb_save,
             kb_meta,
             kb_verify,
+            kb_qa_agents,
+            kb_qa_preview,
+            kb_qa_ask,
+            kb_qa_stop,
             codex_models,
             codex_quota,
             attach_inspect,
@@ -704,11 +769,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building DevPulse")
         .run(|app, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(st) = app.try_state::<AppState>()
-            {
-                let engine = st.engine.clone();
-                tauri::async_runtime::block_on(async move { engine.shutdown().await });
+            if let tauri::RunEvent::Exit = event {
+                if let Some(qa) = app.try_state::<Arc<kb_qa::KbQaService>>() {
+                    let qa = qa.inner().clone();
+                    tauri::async_runtime::block_on(async move { qa.stop_all().await });
+                }
+                if let Some(st) = app.try_state::<AppState>() {
+                    let engine = st.engine.clone();
+                    tauri::async_runtime::block_on(async move { engine.shutdown().await });
+                }
             }
         });
 }

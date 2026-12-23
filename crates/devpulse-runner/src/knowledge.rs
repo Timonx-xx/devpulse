@@ -28,6 +28,9 @@ pub const POLICY_PRIORITY: &str = "priority";
 pub const POLICY_NORMAL: &str = "normal";
 pub const POLICY_DEMOTED: &str = "demoted";
 pub const POLICY_SEARCH_ONLY: &str = "search_only";
+const QA_EXCERPT: usize = 2400;
+const QA_TOTAL_BUDGET: usize = 16_000;
+const QA_CATALOG_LIMIT: usize = 40;
 
 type Res<T> = std::result::Result<T, String>;
 
@@ -74,6 +77,24 @@ pub struct Hit {
     /// 命中行（1 起，相对整个文件）；仅标题或标签命中时为空
     pub line: Option<usize>,
     pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QaCitation {
+    pub path: String,
+    pub title: String,
+    pub category: String,
+    pub policy: String,
+    pub stale: bool,
+    /// `focus`（当前阅读）/ `search`（检索命中）/ `relevant`（相关匹配）/ `overview`（项目概览）
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QaContext {
+    pub total_entries: usize,
+    pub citations: Vec<QaCitation>,
+    pub context_markdown: String,
 }
 
 // ---------------------------------------------------------------- 文件头与分层判定
@@ -807,6 +828,248 @@ pub fn render(entries: &[Entry]) -> String {
     out
 }
 
+pub fn qa_reason_label(reason: &str) -> &'static str {
+    match reason {
+        "focus" => "当前阅读",
+        "search" => "检索命中",
+        "relevant" => "相关匹配",
+        _ => "项目概览",
+    }
+}
+
+/// 为“知识库问答”检索上下文：
+/// 1. 若指定了当前阅读文档（`focus_path`），优先附带；
+/// 2. 结合全文关键词命中与词元相关度（含历史快照显式命中）选出相关条目；
+/// 3. 若是总结/概览类泛问题导致主题命中较少，自动补充 `overview.md`、`AGENT_RULES.md` 与核心架构/契约/决策条目；
+/// 4. 附带一份轻量知识库目录清单，便于 agent 了解全貌并按需只读查阅。
+pub fn retrieve_for_qa(root: &Path, question: &str, focus_path: Option<&str>, limit: usize) -> QaContext {
+    let limit = limit.clamp(1, 12);
+    let (roots, all) = load_with_roots(root);
+    let total_entries = all.len();
+    if all.is_empty() {
+        return QaContext { total_entries: 0, citations: Vec::new(), context_markdown: String::new() };
+    }
+
+    let mut picked: Vec<(Entry, &'static str)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    fn push_entry(
+        picked: &mut Vec<(Entry, &'static str)>,
+        seen: &mut HashSet<String>,
+        limit: usize,
+        entry: &Entry,
+        reason: &'static str,
+    ) -> bool {
+        if picked.len() >= limit || !seen.insert(entry.path.clone()) {
+            return false;
+        }
+        picked.push((entry.clone(), reason));
+        true
+    }
+
+    // 1. 当前阅读文档
+    if let Some(fp) = focus_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = fp.replace('\\', "/");
+        if let Some(e) = all.iter().find(|e| e.path == norm || e.path == format!("docs/{norm}")) {
+            push_entry(&mut picked, &mut seen, limit, e, "focus");
+        }
+    }
+
+    let q = question.trim();
+    let mut topic_hits = 0usize;
+    if !q.is_empty() {
+        // 2. 精确多词检索命中（空格分隔）
+        let terms: Vec<String> = q.to_lowercase().split_whitespace().map(str::to_string).collect();
+        if !terms.is_empty() {
+            let mut exact: Vec<(f64, &Entry)> = Vec::new();
+            for e in &all {
+                let (title, tags, path, body) = (
+                    e.title.to_lowercase(),
+                    e.tags.join(" ").to_lowercase(),
+                    e.path.to_lowercase(),
+                    e.body.to_lowercase(),
+                );
+                let mut score = 0.0;
+                if !terms.iter().all(|t| {
+                    let n = body.matches(t.as_str()).count();
+                    let s = 8.0 * f64::from(u8::from(title.contains(t)))
+                        + 6.0 * f64::from(u8::from(tags.contains(t)))
+                        + 3.0 * f64::from(u8::from(path.contains(t)))
+                        + (n as f64).ln_1p();
+                    score += s;
+                    s > 0.0
+                }) {
+                    continue;
+                }
+                let boost = match e.policy.as_str() {
+                    POLICY_PRIORITY => 1.25,
+                    POLICY_DEMOTED => 0.60,
+                    POLICY_SEARCH_ONLY => 0.85,
+                    _ => 1.0,
+                };
+                exact.push((score * boost, e));
+            }
+            exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, e) in exact.into_iter().take(limit) {
+                if push_entry(&mut picked, &mut seen, limit, e, "search") {
+                    topic_hits += 1;
+                }
+            }
+        }
+
+        // 3. 词元 TF-IDF 相关度匹配（覆盖自然语言问句；历史快照仅在明确命中时纳入）
+        let want = tokens(q);
+        if !want.is_empty() && picked.len() < limit {
+            let bags: Vec<(HashSet<String>, HashSet<String>)> = all
+                .iter()
+                .map(|e| {
+                    (
+                        tokens(&format!("{} {} {} {} {}", e.title, e.tags.join(" "), e.path, e.covers.join(" "), e.scope)),
+                        tokens(&e.body),
+                    )
+                })
+                .collect();
+            let idf: HashMap<&String, f64> = want
+                .iter()
+                .map(|t| {
+                    let df = bags.iter().filter(|(h, b)| h.contains(t) || b.contains(t)).count();
+                    (t, (1.0 + all.len() as f64 / (1.0 + df as f64)).ln())
+                })
+                .collect();
+
+            let mut scored: Vec<(f64, &Entry)> = Vec::new();
+            for (e, (head, body)) in all.iter().zip(&bags) {
+                let h: Vec<&String> = want.iter().filter(|t| head.contains(*t)).collect();
+                let b: Vec<&String> = want.iter().filter(|t| body.contains(*t)).collect();
+                let scope_hit = scope_matches_prompt(&e.scope, q);
+                let qualified = match e.policy.as_str() {
+                    POLICY_SEARCH_ONLY => !h.is_empty() || b.len() >= 3,
+                    POLICY_DEMOTED => !h.is_empty() || b.len() >= 4,
+                    _ => !h.is_empty() || b.len() >= 2 || (scope_hit && !b.is_empty()),
+                };
+                if !qualified {
+                    continue;
+                }
+                let raw = h.iter().map(|t| 4.0 * idf[t]).sum::<f64>() + b.iter().map(|t| idf[t]).sum::<f64>();
+                let scope_bonus = if scope_hit { 2.5 } else { 0.0 };
+                let eff_weight = match e.policy.as_str() {
+                    POLICY_SEARCH_ONLY => 0.75,
+                    _ => f64::from(e.weight).max(0.25),
+                };
+                scored.push(((raw + scope_bonus) * eff_weight, e));
+            }
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let best = scored.first().map(|x| x.0).unwrap_or(0.0);
+            let floor = best * 0.25;
+            for (sc, e) in scored {
+                if sc < floor {
+                    break;
+                }
+                if push_entry(&mut picked, &mut seen, limit, e, "relevant") {
+                    topic_hits += 1;
+                }
+            }
+        }
+    }
+
+    // 4. 概览/总结兜底：当主题命中少于 3 篇时，补充项目概览、规则入口与核心文档
+    let overview_target = if topic_hits == 0 { limit.min(6) } else { limit.min(4) };
+    if picked.len() < overview_target {
+        let mut fallback: Vec<(u8, f32, i64, &Entry)> = all
+            .iter()
+            .filter(|e| e.policy != POLICY_SEARCH_ONLY && !seen.contains(&e.path))
+            .map(|e| {
+                let low = e.path.to_lowercase();
+                let tier = if low == "docs/overview.md" || low.ends_with("/overview.md") {
+                    0
+                } else if low == ".ai/agent_rules.md" || (e.policy == POLICY_PRIORITY && e.category == "rule" && e.scope.is_empty()) {
+                    1
+                } else if e.policy == POLICY_PRIORITY {
+                    2
+                } else if matches!(e.category.as_str(), "architecture" | "contract" | "decision") {
+                    3
+                } else if e.policy == POLICY_NORMAL {
+                    4
+                } else {
+                    5
+                };
+                (tier, e.weight, e.updated_at, e)
+            })
+            .collect();
+        fallback.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+        for (_, _, _, e) in fallback {
+            if picked.len() >= overview_target {
+                break;
+            }
+            push_entry(&mut picked, &mut seen, limit, e, "overview");
+        }
+    }
+
+    let reasons: Vec<&'static str> = picked.iter().map(|(_, r)| *r).collect();
+    let mut entries: Vec<Entry> = picked.into_iter().map(|(e, _)| e).collect();
+    mark_fresh(root, &roots, &mut entries);
+
+    let citations: Vec<QaCitation> = entries
+        .iter()
+        .zip(&reasons)
+        .map(|(e, r)| QaCitation {
+            path: e.path.clone(),
+            title: e.title.clone(),
+            category: e.category.clone(),
+            policy: e.policy.clone(),
+            stale: e.freshness.state == "stale",
+            reason: (*r).into(),
+        })
+        .collect();
+
+    // 渲染目录清单 + 选定条目正文节选
+    let mut out = String::new();
+    out.push_str("## 项目知识库目录清单\n");
+    out.push_str(&format!("共发现 {total_entries} 篇知识库文档"));
+    if total_entries > QA_CATALOG_LIMIT {
+        out.push_str(&format!("（以下列出前 {QA_CATALOG_LIMIT} 篇）"));
+    }
+    out.push_str("：\n");
+    for e in all.iter().take(QA_CATALOG_LIMIT) {
+        let sum = if e.summary.is_empty() { String::new() } else { format!(" — {}", e.summary) };
+        out.push_str(&format!("- [{}] {}（`{}`）{sum}\n", category_label(&e.category), e.title, e.path));
+    }
+
+    if !entries.is_empty() {
+        out.push_str("\n## 自动检索附带的知识库上下文\n");
+        let mut used_chars = 0usize;
+        for (e, r) in entries.iter().zip(&reasons) {
+            if used_chars >= QA_TOTAL_BUDGET {
+                break;
+            }
+            let remain = QA_TOTAL_BUDGET - used_chars;
+            let cap = QA_EXCERPT.min(remain);
+            out.push_str(&format!(
+                "\n### [{} · {}] {}（`{}`）\n",
+                category_label(&e.category),
+                qa_reason_label(r),
+                e.title,
+                e.path
+            ));
+            if e.freshness.state == "stale" {
+                out.push_str(&format!(
+                    "⚠ 该文档可能已过期：写成后关联代码有改动（{}），引用前请结合当前代码核对。\n",
+                    e.freshness.changed.iter().take(6).cloned().collect::<Vec<_>>().join("、")
+                ));
+            }
+            let body = e.body.trim();
+            let take_str: String = body.chars().take(cap).collect();
+            used_chars += take_str.chars().count();
+            out.push_str(&take_str);
+            if body.chars().count() > cap {
+                out.push_str(&format!("\n……（节选，全文见 `{}`）", e.path));
+            }
+            out.push('\n');
+        }
+    }
+
+    QaContext { total_entries, citations, context_markdown: out }
+}
+
 // ---------------------------------------------------------------- 写入
 
 /// 覆盖已有文档；目标必须真实位于已发现的知识库目录内。
@@ -1106,5 +1369,34 @@ mod tests {
         r.commit();
         git::run(&r.0, &["checkout", "-q", "main"]).unwrap();
         assert_eq!(affected(&r.0, "feat"), ["docs/a.md"]);
+    }
+
+    #[test]
+    fn retrieve_for_qa_handles_overview_focus_topic_and_snapshot() {
+        let r = Repo::new();
+        r.put("docs/overview.md", "# 项目速览\n\n这是订单与支付核心服务。\n");
+        r.put(".ai/AGENT_RULES.md", "# Agent 规则\n\n所有改动必须跑单测。\n");
+        r.put("docs/contracts/payment.md", "# 支付回调契约\n\n微信支付回调需验证签名并保证幂等。\n");
+        r.put("docs/snapshots/2024-legacy-billing.md", "# 2024 旧版计费快照\n\n旧版计费采用定时批处理结算。\n");
+
+        // 1. 泛问“总结项目信息”：自动补充 overview 与规则入口，不含历史快照
+        let sum = retrieve_for_qa(&r.0, "请总结项目信息与核心结构", None, 6);
+        assert_eq!(sum.total_entries, 4);
+        let sum_paths: Vec<&str> = sum.citations.iter().map(|c| c.path.as_str()).collect();
+        assert!(sum_paths.contains(&"docs/overview.md"));
+        assert!(sum_paths.contains(&".ai/AGENT_RULES.md"));
+        assert!(!sum_paths.contains(&"docs/snapshots/2024-legacy-billing.md"));
+        assert!(sum.context_markdown.contains("项目知识库目录清单"));
+        assert!(sum.context_markdown.contains("这是订单与支付核心服务"));
+
+        // 2. 指定当前阅读文档 + 针对性问题
+        let focused = retrieve_for_qa(&r.0, "支付回调如何验签幂等？", Some("docs/overview.md"), 4);
+        assert_eq!(focused.citations[0].path, "docs/overview.md");
+        assert_eq!(focused.citations[0].reason, "focus");
+        assert!(focused.citations.iter().any(|c| c.path == "docs/contracts/payment.md"));
+
+        // 3. 显式询问历史快照内容时可检索召回
+        let snap = retrieve_for_qa(&r.0, "2024 旧版计费 批处理结算", None, 4);
+        assert!(snap.citations.iter().any(|c| c.path == "docs/snapshots/2024-legacy-billing.md"));
     }
 }

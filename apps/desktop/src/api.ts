@@ -38,6 +38,22 @@ export interface KbEntry {
   freshness: { state: "fresh" | "stale" | "unlinked" | "unknown"; changed: string[] };
 }
 export interface KbHit { path: string; line: number | null; snippet: string }
+export interface KbQaCitation {
+  path: string; title: string; category: string; policy: string; stale: boolean;
+  reason: "focus" | "search" | "relevant" | "overview" | string;
+}
+export interface KbQaContext { total_entries: number; citations: KbQaCitation[]; context_markdown: string }
+export interface QaAgentInfo {
+  id: string; name: string; available: boolean; binary_path: string | null; detail: string; supports_model: boolean;
+}
+export interface KbQaStartResult {
+  qa_id: string; agent: string; model: string | null; citations: KbQaCitation[]; total_entries: number;
+}
+export type KbQaEvent =
+  | { type: "started"; qa_id: string; agent: string; model: string | null; citations: KbQaCitation[]; total_entries: number }
+  | { type: "status"; qa_id: string; text: string }
+  | { type: "delta"; qa_id: string; kind: "agent" | "reasoning" | string; delta: string }
+  | { type: "done"; qa_id: string; status: "completed" | "interrupted" | "failed" | string; error: string | null };
 
 /** 任务最新会话与最新回合摘要。 */
 export interface TaskBrief {
@@ -353,6 +369,14 @@ export const api = {
   kbSave: (id: string, path: string, content: string, expected: string) => invoke<void>("kb_save", { id, path, content, expected }),
   kbMeta: (id: string, path: string, m: { category: string; tags: string[]; covers: string[] }) => invoke<void>("kb_meta", { id, path, ...m }),
   kbVerify: (id: string, path: string) => invoke<void>("kb_verify", { id, path }),
+  kbQaAgents: () => invoke<QaAgentInfo[]>("kb_qa_agents"),
+  kbQaPreview: (id: string, question: string, focusPath?: string | null) =>
+    invoke<KbQaContext>("kb_qa_preview", { id, question, focusPath: focusPath ?? null }),
+  kbQaAsk: (req: {
+    project_id: string; agent: string; model?: string | null; effort?: string | null;
+    question: string; focus_path?: string | null; history?: { question: string; answer: string }[];
+  }) => invoke<KbQaStartResult>("kb_qa_ask", { req }),
+  kbQaStop: (qaId: string) => invoke<void>("kb_qa_stop", { qaId }),
   scaffoldDocs: (id: string) => invoke<string[]>("scaffold_docs", { id }),
   listTasks: () => invoke<Task[]>("list_tasks"),
   taskBriefs: () => invoke<TaskBrief[]>("task_briefs"),
@@ -425,6 +449,10 @@ export const api = {
 
 export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn> {
   return listen<EngineEvent>("dp-event", (ev) => cb(ev.payload));
+}
+
+export function onKbQaEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {
+  return listen<KbQaEvent>("dp-kb-qa", (ev) => cb(ev.payload));
 }
 
 export function errText(e: unknown): string {

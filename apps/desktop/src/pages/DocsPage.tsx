@@ -3,10 +3,12 @@ import { api, errText, timeAgo, type DocsState, type KbCategory, type KbEntry, t
 import { actions, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon, type IconName } from "../components/Icon";
+import { KbQaPanel } from "../components/KbQaPanel";
 import { Markdown } from "../components/Markdown";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
+import { layout } from "../layout";
 
 export const CATS: Record<KbCategory, { label: string; icon: IconName; hint: string }> = {
   rule: { label: "规则", icon: "shield", hint: "AGENT_RULES 规则入口，高权重注入" },
@@ -51,8 +53,15 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [tag, setTag] = useState("");
   const [form, setForm] = useState<"new" | "meta" | null>(null);
   const [busy, setBusy] = useState(false);
+  const [qaOpen, setQaOpen] = useState(false);
+  const [qaFocusTick, setQaFocusTick] = useState(0);
   const seq = useRef(0);
   const autoScaffolded = useRef(new Set<string>());
+
+  useEffect(() => {
+    layout.setPanel(qaOpen);
+    return () => layout.setPanel(false);
+  }, [qaOpen]);
 
   useEffect(() => {
     if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
@@ -112,6 +121,11 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   }, [pid, projects.length, settings?.auto_scaffold_kb]);
 
   const cur = entries.find((e) => e.path === sel);
+  const curProject = projects.find((p) => p.id === pid);
+  const askCurrentDoc = () => {
+    setQaOpen(true);
+    setQaFocusTick((n) => n + 1);
+  };
   useEffect(() => {
     let off = false;
     setDraft(null);
@@ -184,20 +198,41 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         <Select label="项目" icon="folder" value={pid} onChange={async (v) => { if (await leave()) { setSel(null); setPid(v); } }} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
         <div className="spacer" data-tauri-drag-region />
         <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(); }}><Icon name="refresh" /></button>
+        {pid && curProject && (
+          <button
+            className={"btn" + (qaOpen ? " primary" : "")}
+            title="选本机 Agent 自动带知识库检索上下文，流式查询总结项目信息或任意问题"
+            aria-pressed={qaOpen}
+            onClick={() => setQaOpen((v) => !v)}
+          >
+            <Icon name="spark" size={14} />问知识库
+          </button>
+        )}
         {docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
       </Toolbar>
       {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs ? (
-        <div className="center">
-          <Icon name="book" size={28} className="empty-i" />
-          <p>这个项目还没有 <code>.ai/</code> 与 <code>docs/</code> 目录</p>
-          <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
-          <div className="row gap">
-            <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建 .ai 与 docs 骨架", c.join("、"), "success"); await load(); })}>创建 .ai 与 docs 骨架</button>
-            <button className="btn" onClick={() => actions.go({ kind: "settings", pane: "prompt" })}>设置自动创建开关</button>
+        <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")}>
+          <div className="center">
+            <Icon name="book" size={28} className="empty-i" />
+            <p>这个项目还没有 <code>.ai/</code> 与 <code>docs/</code> 目录</p>
+            <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
+            <div className="row gap">
+              <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建 .ai 与 docs 骨架", c.join("、"), "success"); await load(); })}>创建 .ai 与 docs 骨架</button>
+              <button className="btn" onClick={() => setQaOpen(true)}><Icon name="spark" size={14} />直接问 Agent 总结项目</button>
+              <button className="btn" onClick={() => actions.go({ kind: "settings", pane: "prompt" })}>设置自动创建开关</button>
+            </div>
           </div>
+          {qaOpen && curProject && (
+            <KbQaPanel
+              projectId={pid}
+              projectName={curProject.name}
+              onSelectDoc={(p) => { pick(p); }}
+              onClose={() => setQaOpen(false)}
+            />
+          )}
         </div>
       ) : (
-        <div className="docs-body">
+        <div className={"docs-body" + (qaOpen ? " with-qa" : "")}>
           <div className="docs-nav">
             <div className="kb-top">
               <label className="side-filter">
@@ -253,6 +288,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                   <span className="kb-path">{cur.path} · {timeAgo(cur.updated_at)}</span>
                   <span className="spacer" />
                   {draft === null ? <>
+                    <button className="btn small" title="打开问答面板并附带当前文档" onClick={askCurrentDoc}><Icon name="spark" size={12} />问这篇</button>
                     <button className="btn small" onClick={() => setForm("meta")}>属性</button>
                     <button className="btn small" disabled={text === null} onClick={() => setDraft(text)}>编辑</button>
                   </> : <>
@@ -267,6 +303,16 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
               </article>
             )}
           </div>
+          {qaOpen && curProject && (
+            <KbQaPanel
+              projectId={pid}
+              projectName={curProject.name}
+              currentEntry={cur}
+              focusTick={qaFocusTick}
+              onSelectDoc={(p) => { pick(p); }}
+              onClose={() => setQaOpen(false)}
+            />
+          )}
         </div>
       )}
       {form && <EntryForm entry={form === "meta" ? cur : undefined} roots={docs?.kb_roots ?? []} defaultRoot={rootFilter} onClose={() => setForm(null)} onSubmit={async (m) => {

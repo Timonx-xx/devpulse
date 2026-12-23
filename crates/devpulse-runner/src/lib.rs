@@ -9,6 +9,7 @@ pub mod engine;
 pub mod env;
 pub mod feishu;
 pub mod git;
+pub mod kb_qa;
 pub mod knowledge;
 pub mod pds;
 pub mod project;
