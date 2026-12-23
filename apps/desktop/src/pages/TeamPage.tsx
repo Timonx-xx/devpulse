@@ -53,6 +53,7 @@ const TTL_PRESETS: { hours: number; label: string }[] = [
   { hours: 720, label: "30 天" },
 ];
 
+const CMD_DOCKER = "docker compose up -d --build";
 const CMD_BINARY = "devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data";
 const CMD_CARGO = "cargo run -p devpulse-hub -- --listen 0.0.0.0:7878 --data ./hub-data";
 
@@ -137,7 +138,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
   const hasSavedUrl = !!(initialUrl && initialUrl.trim() && initialUrl.trim() !== "http://");
   const [guide, setGuide] = useState<GuideMode>("join");
   const [joinTab, setJoinTab] = useState<"login" | "register">(hasSavedUrl ? "login" : "register");
-  const [cmdKind, setCmdKind] = useState<"binary" | "cargo">("binary");
+  const [cmdKind, setCmdKind] = useState<"docker" | "binary" | "cargo">("docker");
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const [url, setUrl] = useState(initialUrl ?? "http://");
@@ -193,7 +194,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
     }
   };
 
-  const cmdText = cmdKind === "binary" ? CMD_BINARY : CMD_CARGO;
+  const cmdText = cmdKind === "docker" ? CMD_DOCKER : cmdKind === "binary" ? CMD_BINARY : CMD_CARGO;
   const copyDeployCmd = async () => {
     const ok = await copyText(cmdText, "已复制启动命令", "粘贴到服务器终端运行即可");
     if (ok) {
@@ -424,6 +425,13 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                   <div className="seg">
                     <button
                       type="button"
+                      className={cmdKind === "docker" ? "on" : ""}
+                      onClick={() => setCmdKind("docker")}
+                    >
+                      Docker（推荐）
+                    </button>
+                    <button
+                      type="button"
                       className={cmdKind === "binary" ? "on" : ""}
                       onClick={() => setCmdKind("binary")}
                     >
@@ -448,8 +456,17 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                 </div>
 
                 <ul className="team-tips">
-                  <li><code>--listen 0.0.0.0:7878</code>：监听 7878 端口，记得在服务器防火墙放行该端口。</li>
-                  <li><code>--data ./hub-data</code>：数据保存目录，以后升级或重启保留这个目录就不会丢数据。</li>
+                  {cmdKind === "docker" ? (
+                    <>
+                      <li>在仓库根目录运行 <code>docker compose up -d --build</code>，会自动拉起 7878 端口并把 SQLite 数据持久化到 <code>/data</code> 卷，完整教程见 <code>docs/hub-deploy.md</code>。</li>
+                      <li>确保服务器防火墙放行 7878 端口（如改端口可在 <code>docker-compose.yml</code> 调整）。</li>
+                    </>
+                  ) : (
+                    <>
+                      <li><code>--listen 0.0.0.0:7878</code>：监听 7878 端口，记得在服务器防火墙放行该端口。</li>
+                      <li><code>--data ./hub-data</code>：数据保存目录，以后升级或重启保留这个目录就不会丢数据。</li>
+                    </>
+                  )}
                   <li>启动后把 <code>0.0.0.0</code> 换成服务器的局域网 IP 或域名，就是团队中心地址（例如 <code>http://192.168.1.10:7878</code>）。</li>
                 </ul>
               </div>
@@ -643,6 +660,30 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
       await load();
     } catch (e) {
       toastError(e);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const deleteMember = async (u: HubMember) => {
+    const ok = await confirmDialog(
+      `注销账号（${u.display_name}）`,
+      <>
+        <p>确认永久注销 <b>{u.display_name}</b>（@{u.username}）？</p>
+        <p className="muted small">
+          注销后会删除该账号、立刻让所有设备掉线、清空其同步的团队任务与飞书绑定，并作废对方发出的有效邀请码。此操作不可恢复；历史协作胶囊仍会保留并显示为「已注销成员」。
+        </p>
+      </>,
+      { okText: "确认注销", danger: true },
+    );
+    if (!ok) return;
+    setBusyId(u.id);
+    try {
+      await api.hub("DELETE", `/api/members/${u.id}`);
+      toast("已注销账号", `${u.display_name}（@${u.username}）`, "success");
+      await load();
+    } catch (e) {
+      toastError(e, "注销失败");
     } finally {
       setBusyId(null);
     }
@@ -856,6 +897,13 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                               }
                             >
                               {u.disabled ? "启用" : "停用"}
+                            </button>
+                            <button
+                              className="link small danger"
+                              disabled={rowBusy}
+                              onClick={() => deleteMember(u)}
+                            >
+                              注销
                             </button>
                           </>
                         )}

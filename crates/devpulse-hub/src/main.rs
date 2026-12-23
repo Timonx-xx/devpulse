@@ -24,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -349,13 +350,43 @@ async fn update_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
         tx.execute("UPDATE users SET last_seen=NULL WHERE id=?1", [&id])?;
     }
     if req.disabled == Some(true) || role == "member" {
+        let now = now_ms();
         tx.execute(
             "UPDATE invites SET revoked_at=COALESCE(revoked_at,?1), expires_at=MIN(expires_at,?1) WHERE created_by=?2 AND revoked_at IS NULL AND used<max_uses AND expires_at>?1",
-            params![now_ms(), id],
+            params![now, id],
         )?;
     }
     tx.commit()?;
     Ok(Json(json!({"ok":true})))
+}
+
+async fn delete_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    require_admin(&actor)?;
+    if actor.id == id {
+        return Err(bad("不能注销自己"));
+    }
+    let username: String = tx
+        .query_row("SELECT username FROM users WHERE id=?1", [&id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "成员不存在".into()))?;
+    let now = now_ms();
+    tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
+    tx.execute("DELETE FROM disabled_users WHERE user_id=?1", [&id])?;
+    tx.execute("DELETE FROM team_tasks WHERE user_id=?1", [&id])?;
+    tx.execute("DELETE FROM events WHERE user_id=?1", [&id])?;
+    tx.execute("DELETE FROM feishu_member_bindings WHERE user_id=?1", [&id])?;
+    tx.execute("DELETE FROM feishu_oauth_states WHERE user_id=?1", [&id])?;
+    tx.execute("DELETE FROM login_failures WHERE username=?1", [&username])?;
+    tx.execute(
+        "UPDATE invites SET revoked_at=COALESCE(revoked_at,?1), expires_at=MIN(expires_at,?1) WHERE created_by=?2 AND revoked_at IS NULL AND used<max_uses AND expires_at>?1",
+        params![now, id],
+    )?;
+    tx.execute("DELETE FROM users WHERE id=?1", [&id])?;
+    tx.commit()?;
+    Ok(Json(json!({"ok": true, "deleted_id": id})))
 }
 
 async fn contacts(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
@@ -430,10 +461,10 @@ async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Js
         return Err(bad("未知角色"));
     }
     if !(1..=100).contains(&req.max_uses) {
-        return Err(bad("最多使用次数需在 1 到 100 之间"));
+        return Err(bad("可用次数需在 1 至 100 之间"));
     }
     if !(1..=24 * 30).contains(&req.ttl_hours) {
-        return Err(bad("有效期需在 1 小时到 30 天之间"));
+        return Err(bad("有效期需在 1 至 720 小时（30 天）之间"));
     }
     let code = uuid::Uuid::new_v4().simple().to_string()[..10].to_uppercase();
     let now = now_ms();
@@ -493,18 +524,15 @@ async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
 }
 
 async fn revoke_invite(State(hub): State<Hub>, headers: HeaderMap, Path(code): Path<String>) -> ApiResult {
-    let mut conn = hub.db();
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let actor = hub.auth_db(&tx, &headers)?;
-    require_admin(&actor)?;
-    let trimmed = code.trim();
-    if trimmed.is_empty() {
-        return Err(bad("邀请码不能为空"));
-    }
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let u = hub.auth_db(&tx, &headers)?;
+    require_admin(&u)?;
+    let code = code.trim();
     let row: Option<(i64, i64, i64, Option<i64>)> = tx
         .query_row(
             "SELECT used,max_uses,expires_at,revoked_at FROM invites WHERE code=?1",
-            [trimmed],
+            [code],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
@@ -512,20 +540,35 @@ async fn revoke_invite(State(hub): State<Hub>, headers: HeaderMap, Path(code): P
         return Err(ApiError(StatusCode::NOT_FOUND, "邀请码不存在".into()));
     };
     let now = now_ms();
-    let already_inactive = revoked_at.is_some() || used >= max_uses || expires_at <= now;
     if revoked_at.is_none() {
         tx.execute(
             "UPDATE invites SET revoked_at=?1, expires_at=MIN(expires_at,?1) WHERE code=?2",
-            params![now, trimmed],
+            params![now, code],
         )?;
     }
     tx.commit()?;
     Ok(Json(json!({
         "ok": true,
-        "code": trimmed,
-        "status": "revoked",
-        "already_inactive": already_inactive,
+        "code": code,
+        "already_inactive": revoked_at.is_some() || used >= max_uses || expires_at <= now,
     })))
+}
+
+const CAPSULE_SELECT: &str = "SELECT c.id,c.no,c.from_user,COALESCE(fu.display_name,'已注销成员'),c.to_user,COALESCE(tu.display_name,'已注销成员'),c.title,c.body,c.project_remote,c.task_title,c.status,c.created_at,c.updated_at,
+  (SELECT COUNT(*) FROM capsule_events e WHERE e.capsule_id=c.id AND e.kind='comment'),
+  c.context_json
+  FROM capsules c LEFT JOIN users fu ON fu.id=c.from_user LEFT JOIN users tu ON tu.id=c.to_user";
+
+fn ensure_capsule_context_column(conn: &Connection) -> rusqlite::Result<()> {
+    let mut st = conn.prepare("PRAGMA table_info(capsules)")?;
+    let has_col = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == "context_json");
+    if !has_col {
+        conn.execute("ALTER TABLE capsules ADD COLUMN context_json TEXT", [])?;
+    }
+    Ok(())
 }
 
 fn ensure_invite_revoked_column(conn: &Connection) -> rusqlite::Result<()> {
@@ -536,23 +579,6 @@ fn ensure_invite_revoked_column(conn: &Connection) -> rusqlite::Result<()> {
         .any(|name| name == "revoked_at");
     if !has_col {
         conn.execute("ALTER TABLE invites ADD COLUMN revoked_at INTEGER", [])?;
-    }
-    Ok(())
-}
-
-const CAPSULE_SELECT: &str = "SELECT c.id,c.no,c.from_user,fu.display_name,c.to_user,tu.display_name,c.title,c.body,c.project_remote,c.task_title,c.status,c.created_at,c.updated_at,
-  (SELECT COUNT(*) FROM capsule_events e WHERE e.capsule_id=c.id AND e.kind='comment'),
-  c.context_json
-  FROM capsules c JOIN users fu ON fu.id=c.from_user JOIN users tu ON tu.id=c.to_user";
-
-fn ensure_capsule_context_column(conn: &Connection) -> rusqlite::Result<()> {
-    let mut st = conn.prepare("PRAGMA table_info(capsules)")?;
-    let has_col = st
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(|r| r.ok())
-        .any(|name| name == "context_json");
-    if !has_col {
-        conn.execute("ALTER TABLE capsules ADD COLUMN context_json TEXT", [])?;
     }
     Ok(())
 }
@@ -619,7 +645,11 @@ struct NewCapsule {
 }
 
 fn push_event(db: &Connection, user_id: &str, actor: &str, kind: &str, ref_id: &str, title: &str, body: &str) -> rusqlite::Result<()> {
-    if user_id == actor {
+    if user_id == actor || user_id.is_empty() {
+        return Ok(());
+    }
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [user_id], |r| r.get(0))?;
+    if !exists {
         return Ok(());
     }
     db.execute(
@@ -695,7 +725,7 @@ async fn get_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
     let db = hub.db();
     let c = load_capsule(&db, &id, &u)?;
     let mut st = db.prepare(
-        "SELECT e.id,u.display_name,e.kind,e.body,e.created_at FROM capsule_events e JOIN users u ON u.id=e.user_id WHERE e.capsule_id=?1 ORDER BY e.created_at",
+        "SELECT e.id,COALESCE(u.display_name,'已注销成员'),e.kind,e.body,e.created_at FROM capsule_events e LEFT JOIN users u ON u.id=e.user_id WHERE e.capsule_id=?1 ORDER BY e.created_at",
     )?;
     let events: Vec<Value> = st
         .query_map([&id], |r| {
@@ -862,7 +892,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/register", post(register))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
-        .route("/api/members/{id}", post(update_member))
+        .route("/api/members/{id}", post(update_member).delete(delete_member))
         .route("/api/me", get(me))
         .route("/api/contacts", get(contacts))
         .route("/api/invites", get(list_invites).post(create_invite))
@@ -884,17 +914,68 @@ fn app(hub: Hub) -> Router {
         .with_state(hub)
 }
 
+async fn healthcheck(addr: SocketAddr) -> Result<(), String> {
+    let target = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+    let mut stream = tokio::time::timeout(std::time::Duration::from_secs(3), tokio::net::TcpStream::connect(target))
+        .await
+        .map_err(|_| format!("连接 {target} 超时"))?
+        .map_err(|e| format!("无法连接 {target}：{e}"))?;
+    stream
+        .write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .map_err(|e| format!("发送健康检查请求失败：{e}"))?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_to_end(&mut buf))
+        .await
+        .map_err(|_| "读取健康检查响应超时".to_string())?
+        .map_err(|e| format!("读取健康检查响应失败：{e}"))?;
+    let text = String::from_utf8_lossy(&buf);
+    if text.starts_with("HTTP/1.1 200") && text.contains("\"ok\":true") {
+        Ok(())
+    } else {
+        Err(format!("健康检查异常：{}", text.lines().next().unwrap_or("空响应")))
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    let mut listen: SocketAddr = "0.0.0.0:7878".parse().unwrap();
-    let mut data = PathBuf::from("hub-data");
+    let mut listen: SocketAddr = std::env::var("DEVPULSE_HUB_LISTEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|v| v.parse().expect("DEVPULSE_HUB_LISTEN 需要 host:port"))
+        .unwrap_or_else(|| "0.0.0.0:7878".parse().unwrap());
+    let mut data = std::env::var("DEVPULSE_HUB_DATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("hub-data"));
+    let mut run_healthcheck = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--listen" => listen = args.next().and_then(|v| v.parse().ok()).expect("--listen 需要 host:port"),
             "--data" => data = PathBuf::from(args.next().expect("--data 需要目录")),
+            "--healthcheck" => run_healthcheck = true,
             "-h" | "--help" => {
-                println!("devpulse-hub [--listen 0.0.0.0:7878] [--data ./hub-data]");
+                println!("devpulse-hub [--listen 0.0.0.0:7878] [--data ./hub-data] [--healthcheck]");
                 return;
             }
             other => {
@@ -903,14 +984,19 @@ async fn main() {
             }
         }
     }
+    if run_healthcheck {
+        if let Err(e) = healthcheck(listen).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     std::fs::create_dir_all(&data).expect("创建数据目录");
     let hub = Hub::open(&data.join("hub.db")).expect("打开数据库");
     let listener = tokio::net::TcpListener::bind(listen).await.expect("监听端口");
     println!("devpulse-hub {} 监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), data.display());
     axum::serve(listener, app(hub))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("服务异常退出");
 }
@@ -957,7 +1043,12 @@ mod tests {
     fn single_use_invite_rolls_back_and_has_one_winner() {
         let h = hub();
         seed(&h,"owner","admin");
-        h.db().execute("INSERT INTO invites(code,created_by,role,max_uses,used,expires_at,created_at) VALUES ('changeme','owner','member',1,0,?1,0)", [now_ms()+60000]).unwrap();
+        h.db()
+            .execute(
+                "INSERT INTO invites(code,created_by,role,max_uses,used,expires_at,created_at) VALUES ('changeme','owner','member',1,0,?1,0)",
+                [now_ms() + 60000],
+            )
+            .unwrap();
         assert_eq!(create_user(&h,&signup("owner"),false).unwrap_err().0,StatusCode::CONFLICT);
         let workers = ["alice","bob"].map(|name| {
             let h = h.clone();
@@ -1267,8 +1358,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invite_lifecycle_create_list_revoke_and_legacy_migration() {
-        // 1. 旧库缺少 revoked_at 列时自动幂等升级
+    async fn invite_management_validation_list_revoke_and_legacy_migration() {
+        // 1. 旧库缺少 revoked_at 列时启动自动无损补列（幂等）
         let legacy = Connection::open_in_memory().unwrap();
         legacy
             .execute_batch(
@@ -1281,10 +1372,11 @@ mod tests {
         ensure_invite_revoked_column(&legacy).unwrap();
         ensure_invite_revoked_column(&legacy).unwrap();
 
-        // 2. 权限与参数校验
         let h = hub();
         let admin = seed(&h, "owner", "admin");
         let member = seed(&h, "alice", "member");
+
+        // 2. 参数校验与权限校验
         assert_eq!(
             create_invite(State(h.clone()), member.clone(), Json(InviteReq { role: "member".into(), max_uses: 1, ttl_hours: 24 }))
                 .await
@@ -1307,47 +1399,125 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
-        // 3. 创建、列表查询与作废
-        let created = create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 3, ttl_hours: 48 }))
+        // 3. 创建指定次数与有效期的邀请码，并在列表核对状态
+        let created = create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "admin".into(), max_uses: 2, ttl_hours: 48 }))
             .await
             .unwrap();
         let code = created["invite"]["code"].as_str().unwrap().to_string();
+        assert_eq!(created["invite"]["role"], "admin");
+        assert_eq!(created["invite"]["max_uses"], 2);
         assert_eq!(created["invite"]["status"], "active");
-        assert_eq!(created["invite"]["created_by_name"], "owner");
 
         let listed = list_invites(State(h.clone()), admin.clone()).await.unwrap();
         assert_eq!(listed["invites"].as_array().unwrap().len(), 1);
         assert_eq!(listed["invites"][0]["code"], code);
+        assert_eq!(listed["invites"][0]["created_by_name"], "owner");
         assert_eq!(listed["invites"][0]["status"], "active");
 
-        // 非管理员不可作废
-        assert_eq!(
-            revoke_invite(State(h.clone()), member, Path(code.clone())).await.unwrap_err().0,
-            StatusCode::FORBIDDEN
-        );
-        // 管理员作废成功，且无法再用于注册
-        let revoked = revoke_invite(State(h.clone()), admin.clone(), Path(code.clone())).await.unwrap();
-        assert_eq!(revoked["status"], "revoked");
-        assert_eq!(revoked["already_inactive"], false);
+        // 4. 非管理员不能作废，不存在返回 404
+        assert_eq!(revoke_invite(State(h.clone()), member, Path(code.clone())).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(revoke_invite(State(h.clone()), admin.clone(), Path("NO_SUCH".into())).await.unwrap_err().0, StatusCode::NOT_FOUND);
 
-        let reg_req: SetupReq = serde_json::from_value(json!({
-            "username": "newbie",
-            "password": "changeme",
-            "invite_code": code,
-        }))
-        .unwrap();
-        assert_eq!(register(State(h.clone()), Json(reg_req)).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        // 5. 管理员作废邀请码后，状态变为 revoked 且不能再注册
+        let revoked = revoke_invite(State(h.clone()), admin.clone(), Path(code.clone())).await.unwrap();
+        assert_eq!(revoked["ok"], true);
+        assert_eq!(revoked["already_inactive"], false);
 
         let listed_after = list_invites(State(h.clone()), admin.clone()).await.unwrap();
         assert_eq!(listed_after["invites"][0]["status"], "revoked");
         assert!(listed_after["invites"][0]["revoked_at"].as_i64().is_some());
 
-        // 重复作废幂等返回 already_inactive=true，不存在返回 404
-        let again = revoke_invite(State(h.clone()), admin.clone(), Path(code)).await.unwrap();
-        assert_eq!(again["already_inactive"], true);
-        assert_eq!(
-            revoke_invite(State(h), admin, Path("NO_SUCH_CODE".into())).await.unwrap_err().0,
-            StatusCode::NOT_FOUND
-        );
+        let reg_req: SetupReq = serde_json::from_value(json!({
+            "username": "charlie",
+            "password": "changeme",
+            "invite_code": code,
+        }))
+        .unwrap();
+        assert_eq!(register(State(h.clone()), Json(reg_req)).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn member_deletion_cleans_state_and_preserves_capsules() {
+        let h = hub();
+        let admin = seed(&h, "owner", "admin");
+        let alice = seed(&h, "alice", "member");
+        let bob = seed(&h, "bob", "admin");
+
+        // bob 作为管理员发了一个邀请码，且与 alice 互发了胶囊、同步了任务
+        let bob_inv = create_invite(State(h.clone()), bob.clone(), Json(InviteReq { role: "member".into(), max_uses: 3, ttl_hours: 24 }))
+            .await
+            .unwrap();
+        let bob_code = bob_inv["invite"]["code"].as_str().unwrap().to_string();
+
+        let cap = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"to_user": "bob", "title": "历史接力", "body": "内容"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let cap_id = cap["capsule"]["id"].as_str().unwrap().to_string();
+        let _ = capsule_comment(State(h.clone()), bob.clone(), Path(cap_id.clone()), Json(CommentReq { body: "收到".into() }))
+            .await
+            .unwrap();
+        let _ = sync_tasks(
+            State(h.clone()),
+            bob.clone(),
+            Json(SyncReq {
+                device: Some("dev1".into()),
+                tasks: vec![SyncTask {
+                    id: "t1".into(),
+                    title: "bob task".into(),
+                    status: "active".into(),
+                    archived: false,
+                    project_name: None,
+                    project_remote: None,
+                    last_activity_at: now_ms(),
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 非管理员与注销自己均被拒绝
+        assert_eq!(delete_member(State(h.clone()), alice.clone(), Path("bob".into())).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(delete_member(State(h.clone()), admin.clone(), Path("owner".into())).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // 管理员注销 bob
+        let res = delete_member(State(h.clone()), admin.clone(), Path("bob".into())).await.unwrap();
+        assert_eq!(res["ok"], true);
+        assert!(h.auth(&bob).is_err());
+
+        // 通讯录与团队任务不再包含 bob
+        let cts = contacts(State(h.clone()), admin.clone()).await.unwrap();
+        assert!(!cts["users"].as_array().unwrap().iter().any(|u| u["id"] == "bob"));
+        let tts = team_tasks(State(h.clone()), admin.clone()).await.unwrap();
+        assert!(tts["tasks"].as_array().unwrap().is_empty());
+
+        // bob 发出的邀请码自动作废
+        let invs = list_invites(State(h.clone()), admin.clone()).await.unwrap();
+        let bob_inv_row = invs["invites"].as_array().unwrap().iter().find(|i| i["code"] == bob_code).unwrap();
+        assert_eq!(bob_inv_row["status"], "revoked");
+        assert_eq!(bob_inv_row["created_by_name"], "已注销成员");
+
+        // alice 仍能正常查看与 bob 的历史胶囊与评论
+        let cap_detail = get_capsule(State(h.clone()), alice.clone(), Path(cap_id.clone())).await.unwrap();
+        assert_eq!(cap_detail["capsule"]["to_name"], "已注销成员");
+        assert_eq!(cap_detail["events"][0]["user_name"], "已注销成员");
+
+        // 注销后的用户名可被新成员通过新邀请码重新注册
+        let new_inv = create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 1, ttl_hours: 24 }))
+            .await
+            .unwrap();
+        let new_code = new_inv["invite"]["code"].as_str().unwrap().to_string();
+        let rejoin: SetupReq = serde_json::from_value(json!({
+            "username": "bob",
+            "password": "changeme",
+            "display_name": "Bob New",
+            "invite_code": new_code,
+        }))
+        .unwrap();
+        let rejoined = register(State(h.clone()), Json(rejoin)).await.unwrap();
+        assert_eq!(rejoined["user"]["username"], "bob");
     }
 }

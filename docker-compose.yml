@@ -1,0 +1,32 @@
+services:
+  devpulse-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: devpulse-hub
+    restart: unless-stopped
+    ports:
+      - "${DEVPULSE_HUB_PORT:-7878}:7878"
+    environment:
+      DEVPULSE_HUB_LISTEN: "0.0.0.0:7878"
+      DEVPULSE_HUB_DATA: "/data"
+      TZ: "${TZ:-Asia/Shanghai}"
+      # 团队版飞书回调与 OAuth 绑定（可选，默认不启用；建议放进宿主机 .env，切勿提交密钥）
+      # DEVPULSE_HUB_FEISHU_APP_ID: "${DEVPULSE_HUB_FEISHU_APP_ID:-}"
+      # DEVPULSE_HUB_FEISHU_APP_SECRET: "${DEVPULSE_HUB_FEISHU_APP_SECRET:-}"
+      # DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN: "${DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN:-}"
+      # DEVPULSE_HUB_FEISHU_ENCRYPT_KEY: "${DEVPULSE_HUB_FEISHU_ENCRYPT_KEY:-}"
+    volumes:
+      # 默认使用命名卷持久化 SQLite 数据（hub.db / WAL）；
+      # 若需挂载宿主机目录，请改为 ./hub-data:/data 并确保宿主机目录对 uid 10001 可写：
+      #   mkdir -p ./hub-data && chown -R 10001:10001 ./hub-data
+      - devpulse-hub-data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/devpulse-hub", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  devpulse-hub-data:

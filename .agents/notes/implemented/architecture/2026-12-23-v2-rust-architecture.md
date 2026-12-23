@@ -40,8 +40,9 @@ date: 2026-12-23
 - `devpulse-hub`：axum + SQLite 单二进制。argon2 密码，令牌 `dph_…` 以 sha256 存储；首个管理员 `/api/setup`，其余邀请码注册。
   - 首次初始化与注册在 SQLite IMMEDIATE 事务内复核，邀请码按未过期及剩余次数条件扣减，与建号、签发令牌同事务。
   - 登录按去空格、忽略大小写的用户名计数，60 秒固定窗口内失败 5 次后返回 429，成功清零。令牌自签发起 30 天失效，POST /api/logout 吊销当前令牌。旧库追加 disabled_users、login_failures 与索引。
-  - POST /api/members/{id} 仅管理员可管理他人，支持 role、disabled、revoke。停用、变更角色或主动吊销清除全部令牌，降级及停用使其发出的有效邀请码作废。
-  - 邀请码管理：`invites` 表含 `revoked_at` 列（旧库启动自动补列），`POST /api/invites` 校验 `max_uses ∈ [1,100]`、`ttl_hours ∈ [1,720]`，`GET /api/invites` 返回状态（`active`/`used_up`/`expired`/`revoked`）与创建人，`DELETE /api/invites/{code}` 与 `POST /api/invites/{code}/revoke` 支持管理员手动作废邀请码。
+  - POST /api/members/{id} 仅管理员可管理他人，支持 role、disabled、revoke；DELETE /api/members/{id} 仅管理员可永久注销他人（不可注销自己），同事务清理令牌、停用标记、团队任务、待投递事件、飞书绑定与登录失败计数并作废其签发的有效邀请码；历史胶囊通过 LEFT JOIN 保留并显示为「已注销成员」。停用、变更角色或主动吊销清除全部令牌，降级及停用使其发出的有效邀请码作废。
+  - 邀请码管理：`POST /api/invites`（校验 `role`、`max_uses` 1–100、`ttl_hours` 1–720）、`GET /api/invites`（返回 `active|used_up|expired|revoked` 状态、创建人名与作废时间）与 `DELETE /api/invites/{code}`（兼容 `POST /api/invites/{code}/revoke`）立即作废；旧库启动自动补齐 `invites.revoked_at` 列。
+  - 容器化部署：`Dockerfile` + `docker-compose.yml` + `.dockerignore`，支持 `DEVPULSE_HUB_LISTEN` / `DEVPULSE_HUB_DATA` 环境变量默认值、`--healthcheck` 轻量健康检查与 `SIGINT`/`SIGTERM` 优雅退出；教程见 `docs/hub-deploy.md`。
   - 胶囊仅收发双方可查看、回复。收件人 open → accepted / declined、accepted → done，发件人 done / declined → open。状态、历史与提醒同事务。
   - 胶囊支持结构化现场（`capsules.context_json`，旧库启动自动补列；`devpulse_core::capsule::CapsuleContext`）：发送端经 `capsule_collect_context` 自动采集项目/分支/最近提交/改动文件清单与限长 Diff 摘要/任务上下文，敏感文件（`.env`、私钥、凭据文件）仅提示跳过不读内容；列表接口返回轻量摘要，详情返回完整现场。接收端经 `capsule_prepare_restore`（支持按归一化远端跨 SSH/HTTPS 匹配项目、可选 best-effort fetch、基于 `NewTask.base_ref` 建隔离 worktree 不改主检出）一键恢复现场继续派活。
   - 胶囊编号 `#H-<no>` 全局递增；事件表按收件人投递，`/api/events?after=` 游标轮询（after<0 只取游标）。
