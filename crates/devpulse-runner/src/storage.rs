@@ -68,10 +68,37 @@ pub struct MigrationReport {
     pub warnings: Vec<String>,
 }
 
+/// 去除 Windows 扩展路径前缀（`\\?\D:\...` -> `D:\...`，`\\?\UNC\server\share` -> `\\server\share`），
+/// 避免 `std::fs::canonicalize` 在 Windows 上产生的前缀泄露到配置、数据库与 UI 展示。
+pub fn strip_verbatim_prefix(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC/") {
+            return format!("//{}", &rest[4..]);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}
+
+pub fn clean_path(path: &Path) -> PathBuf {
+    PathBuf::from(strip_verbatim_prefix(&path.to_string_lossy()))
+}
+
 /// 判断给定路径是否位于 Windows C 盘（兼容 `C:\...`、`c:/...`、`\\?\C:\...`）。
 pub fn is_windows_c_drive_path(raw: &str) -> bool {
-    let s = raw.trim();
-    let rest = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")).unwrap_or(s);
+    let rest = strip_verbatim_prefix(raw);
     let bytes = rest.as_bytes();
     if bytes.len() >= 2 && bytes[0].eq_ignore_ascii_case(&b'c') && bytes[1] == b':' {
         return bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/');
@@ -127,24 +154,25 @@ pub fn save_config(config_dir: &Path, cfg: &StorageConfig) -> Result<(), String>
 /// 解析启动时生效的数据目录：环境变量 `DEVPULSE_DATA_DIR` > `storage.json` > 应用默认目录。
 pub fn resolve_data_dir(config_dir: &Path, default_dir: &Path) -> ResolvedDataDir {
     let cfg = load_config(config_dir);
+    let default_clean = clean_path(default_dir);
     let configured_dir = cfg
         .data_dir
         .as_deref()
-        .map(str::trim)
+        .map(strip_verbatim_prefix)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     if let Some(env_val) = std::env::var_os("DEVPULSE_DATA_DIR").filter(|v| !v.is_empty()) {
         return ResolvedDataDir {
-            active_dir: PathBuf::from(env_val),
-            default_dir: default_dir.to_path_buf(),
+            active_dir: clean_path(&PathBuf::from(env_val)),
+            default_dir: default_clean,
             configured_dir,
             from_env: true,
         };
     }
-    let active_dir = configured_dir.clone().unwrap_or_else(|| default_dir.to_path_buf());
+    let active_dir = configured_dir.clone().unwrap_or_else(|| default_clean.clone());
     ResolvedDataDir {
         active_dir,
-        default_dir: default_dir.to_path_buf(),
+        default_dir: default_clean,
         configured_dir,
         from_env: false,
     }
@@ -213,12 +241,12 @@ fn dir_size(dir: &Path) -> (usize, u64) {
 
 pub fn storage_info(config_dir: &Path, default_dir: &Path, active_dir: &Path, from_env: bool) -> StorageInfo {
     let cfg = load_config(config_dir);
-    let data_dir_str = active_dir.to_string_lossy().into_owned();
+    let data_dir_str = strip_verbatim_prefix(&active_dir.to_string_lossy());
     let on_c_drive = is_windows_c_drive_path(&data_dir_str);
     StorageInfo {
         data_dir: data_dir_str,
-        default_dir: default_dir.to_string_lossy().into_owned(),
-        configured_dir: cfg.data_dir.filter(|s| !s.trim().is_empty()),
+        default_dir: strip_verbatim_prefix(&default_dir.to_string_lossy()),
+        configured_dir: cfg.data_dir.map(|s| strip_verbatim_prefix(&s)).filter(|s| !s.is_empty()),
         from_env,
         on_c_drive,
         should_prompt_location: !from_env && on_c_drive,
@@ -333,8 +361,10 @@ pub fn prepare_migration(
     }
     ensure_writable(target_dir)?;
 
-    let old_canon = old_dir.canonicalize().unwrap_or_else(|_| old_dir.to_path_buf());
-    let new_canon = target_dir.canonicalize().unwrap_or_else(|_| target_dir.to_path_buf());
+    let old_raw_canon = old_dir.canonicalize().unwrap_or_else(|_| old_dir.to_path_buf());
+    let new_raw_canon = target_dir.canonicalize().unwrap_or_else(|_| target_dir.to_path_buf());
+    let old_canon = clean_path(&old_raw_canon);
+    let new_canon = clean_path(&new_raw_canon);
     if old_canon == new_canon {
         return Err("新目录与当前数据目录相同，无需迁移".into());
     }
@@ -392,11 +422,13 @@ pub fn prepare_migration(
         rewritten_sessions = new_store
             .rewrite_data_dir_paths(&old_canon, &new_canon)
             .map_err(|e| format!("更新迁移后的工作区路径失败：{e}"))?;
-        // 同时兼容非 canonicalize 形式保存的旧路径（例如 macOS /var -> /private/var）
-        if old_dir != old_canon {
-            rewritten_sessions += new_store
-                .rewrite_data_dir_paths(old_dir, &new_canon)
-                .map_err(|e| format!("更新迁移后的工作区路径失败：{e}"))?;
+        // 同时兼容非 canonicalize 或带 Windows \\?\ 前缀保存的旧路径
+        for alt in [old_dir, old_raw_canon.as_path()] {
+            if alt != old_canon {
+                rewritten_sessions += new_store
+                    .rewrite_data_dir_paths(alt, &new_canon)
+                    .map_err(|e| format!("更新迁移后的工作区路径失败：{e}"))?;
+            }
         }
         let wt_dir = new_canon.join("worktrees");
         if wt_dir.is_dir() {
@@ -406,8 +438,8 @@ pub fn prepare_migration(
         }
     }
 
-    // 5. 持久化启动引导配置（切回默认目录时清空配置项）
-    let def_canon = default_dir.canonicalize().unwrap_or_else(|_| default_dir.to_path_buf());
+    // 5. 持久化启动引导配置（切回默认目录时清空配置项；路径已去除 Windows \\?\ 前缀）
+    let def_canon = clean_path(&default_dir.canonicalize().unwrap_or_else(|_| default_dir.to_path_buf()));
     let next_cfg = if new_canon == def_canon {
         StorageConfig { data_dir: None }
     } else {
@@ -460,6 +492,39 @@ mod tests {
     use super::*;
     use devpulse_core::model::{ItemKind, NewTask};
     use serde_json::json;
+
+    #[test]
+    fn strips_windows_extended_path_prefixes() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\D:\DevPulseData"), r"D:\DevPulseData");
+        assert_eq!(strip_verbatim_prefix(r"\\?\c:\Users\alice\AppData"), r"c:\Users\alice\AppData");
+        assert_eq!(strip_verbatim_prefix("//?/D:/DevPulseData"), "D:/DevPulseData");
+        assert_eq!(strip_verbatim_prefix(r"\\?\UNC\fileserver\share\DevPulse"), r"\\fileserver\share\DevPulse");
+        assert_eq!(strip_verbatim_prefix(r"\\?\unc\srv\dir"), r"\\srv\dir");
+        assert_eq!(strip_verbatim_prefix("//?/UNC/srv/dir"), "//srv/dir");
+        assert_eq!(strip_verbatim_prefix(r"D:\DevPulseData"), r"D:\DevPulseData");
+        assert_eq!(strip_verbatim_prefix("/Users/alice/devpulse"), "/Users/alice/devpulse");
+        // 非盘符 / 非 UNC 的设备路径保持原样
+        assert_eq!(strip_verbatim_prefix(r"\\?\Volume{1234}\"), r"\\?\Volume{1234}\");
+    }
+
+    #[test]
+    fn resolve_and_storage_info_strip_legacy_verbatim_prefix() {
+        let base = std::env::temp_dir().join(format!("dp-verb-{}", devpulse_core::ids::new_id()));
+        let cfg_dir = base.join("config");
+        save_config(&cfg_dir, &StorageConfig { data_dir: Some(r"\\?\D:\DevPulseData".into()) }).unwrap();
+
+        let resolved = resolve_data_dir(&cfg_dir, Path::new(r"\\?\C:\Users\a\AppData\Roaming\dp"));
+        assert_eq!(resolved.active_dir, PathBuf::from(r"D:\DevPulseData"));
+        assert_eq!(resolved.default_dir, PathBuf::from(r"C:\Users\a\AppData\Roaming\dp"));
+        assert_eq!(resolved.configured_dir, Some(PathBuf::from(r"D:\DevPulseData")));
+
+        let info = storage_info(&cfg_dir, Path::new(r"\\?\C:\Users\a\AppData\Roaming\dp"), Path::new(r"\\?\D:\DevPulseData"), false);
+        assert_eq!(info.data_dir, r"D:\DevPulseData");
+        assert_eq!(info.default_dir, r"C:\Users\a\AppData\Roaming\dp");
+        assert_eq!(info.configured_dir.as_deref(), Some(r"D:\DevPulseData"));
+        assert!(!info.on_c_drive);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn detects_windows_c_drive_variants() {
