@@ -28,6 +28,7 @@
 - 概览：待处理、链路图、用量统计（任务与 Token）、codex 额度。口径与边界见 [usage-and-quota.md](usage-and-quota.md)。
 - 外观：深浅双主题，默认跟随系统。
 - App 内更新：启动时自动检查 GitHub Release（仓库地址可在「设置 → 关于」配置，默认 `Timonx-xx/devpulse`），发现新版提示并支持一键下载、校验 SHA-256 与安装更新；关于页显示当前版本、更新源配置与手动检查更新按钮。
+- Agent 版本与一键升级：「设置 → Agent」自动扫描本机已安装 Agent 的当前版本、并发查询上游最新版本与更新状态，并按本机实际安装方式（npm / pnpm / bun / Homebrew / uv / pip / CLI 自更新）支持一键升级与升级日志查看。
 - 内置提示词：git 规范 + 文档规范 + 工作方式，派活时注入（可在设置追加团队规范）。
 
 - 多设备：可选用 GitHub 私有仓异步同步任务状态（不含标题与会话内容），见 [github-sync.md](github-sync.md)。

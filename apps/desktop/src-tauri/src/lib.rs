@@ -176,6 +176,19 @@ async fn agent_probe(st: State<'_, AppState>, agent_id: String) -> CmdResult<age
 }
 
 #[tauri::command]
+async fn agents_check_versions(
+    st: State<'_, AppState>,
+    agent_id: Option<String>,
+) -> CmdResult<Vec<agents::version::AgentVersionInfo>> {
+    st.engine.agents_check_versions(agent_id.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn agent_upgrade(st: State<'_, AppState>, agent_id: String) -> CmdResult<agents::version::AgentUpgradeResult> {
+    st.engine.agent_upgrade(&agent_id).await.map_err(err)
+}
+
+#[tauri::command]
 async fn agent_models(st: State<'_, AppState>, agent_id: String, refresh: bool) -> CmdResult<Vec<catalog::ModelInfo>> {
     st.engine.agent_models(&agent_id, refresh).await.map_err(err)
 }
@@ -807,6 +820,8 @@ pub fn run() {
             agents_remove,
             agents_enable_detected,
             agent_probe,
+            agents_check_versions,
+            agent_upgrade,
             agent_models,
             get_settings,
             save_settings,

@@ -243,6 +243,17 @@ impl Drop for DispatchGuard {
     }
 }
 
+struct AgentUpgradeGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    agent_id: String,
+}
+
+impl Drop for AgentUpgradeGuard {
+    fn drop(&mut self) {
+        lock(&self.set).remove(&self.agent_id);
+    }
+}
+
 pub struct Engine {
     workspace_gate: tokio::sync::RwLock<()>,
     store: Arc<Mutex<Store>>,
@@ -255,6 +266,7 @@ pub struct Engine {
     task_exit_notify: Arc<tokio::sync::Notify>,
     models: Mutex<HashMap<String, Vec<catalog::ModelInfo>>>,
     acp_sessions: tokio::sync::Mutex<HashMap<String, Arc<AcpSessionHandle>>>,
+    upgrading_agents: Arc<Mutex<HashSet<String>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -277,6 +289,7 @@ impl Engine {
             task_exit_notify: Arc::new(tokio::sync::Notify::new()),
             models: Mutex::new(HashMap::new()),
             acp_sessions: tokio::sync::Mutex::new(HashMap::new()),
+            upgrading_agents: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -527,6 +540,104 @@ impl Engine {
         let cfg = agents::resolve_config(&lock(&self.store), id)
             .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
         Ok(agents::probe_agent(&cfg).await)
+    }
+
+    /// 检查本机已安装 Agent（或指定单个 Agent）的本机版本、上游最新版本与可升级状态。
+    pub async fn agents_check_versions(&self, agent_id: Option<&str>) -> Result<Vec<agents::version::AgentVersionInfo>> {
+        if let Some(raw) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let key = raw.to_lowercase();
+            let cfg = agents::resolve_config(&lock(&self.store), &key)
+                .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{raw}")))?;
+            return Ok(vec![agents::version::check_one(&cfg).await]);
+        }
+        let configs = self.agents_list();
+        Ok(agents::version::check_all_installed(configs).await)
+    }
+
+    async fn has_active_turns_for_agent(&self, agent_id: &str) -> bool {
+        if agent_id == DEFAULT_ENGINE {
+            let rt = lock(&self.rt);
+            if rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some())
+                || !rt.qa_threads.is_empty()
+                || rt.approvals.values().any(|a| matches!(a.backend, ApprovalBackend::Codex))
+            {
+                return true;
+            }
+        }
+        let active_task_ids: Vec<String> = {
+            let rt = lock(&self.rt);
+            rt.active_tasks
+                .iter()
+                .chain(rt.dispatching_tasks.iter())
+                .cloned()
+                .collect()
+        };
+        if !active_task_ids.is_empty() {
+            let st = lock(&self.store);
+            for tid in active_task_ids {
+                if let Ok(detail) = st.task_detail(&tid)
+                    && detail.sessions.last().is_some_and(|s| s.engine == agent_id)
+                {
+                    return true;
+                }
+            }
+        }
+        let acp_list: Vec<Arc<AcpSessionHandle>> = {
+            let guard = self.acp_sessions.lock().await;
+            guard.values().filter(|h| h.agent_id == agent_id).cloned().collect()
+        };
+        acp_list.iter().any(|h| lock(&h.active_turn).is_some())
+    }
+
+    /// 一键升级指定 Agent CLI：校验并发锁与活跃回合，停止该 Agent 空闲常驻进程后执行升级并重读版本。
+    pub async fn agent_upgrade(&self, id: &str) -> Result<agents::version::AgentUpgradeResult> {
+        let key = id.trim().to_lowercase();
+        let cfg = agents::resolve_config(&lock(&self.store), &key)
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
+
+        {
+            let mut upgrading = lock(&self.upgrading_agents);
+            if !upgrading.insert(key.clone()) {
+                return Err(EngineError::Invalid(format!("{} 正在升级中，请稍候", cfg.name)));
+            }
+        }
+        let _guard = AgentUpgradeGuard {
+            set: self.upgrading_agents.clone(),
+            agent_id: key.clone(),
+        };
+
+        if self.has_active_turns_for_agent(&key).await {
+            return Err(EngineError::Invalid(format!(
+                "{} 当前有正在运行或等待审批的任务，请等待结束或停止后再升级",
+                cfg.name
+            )));
+        }
+
+        // 停止空闲常驻子进程，避免 Windows 可执行文件占用锁并让下次派活直接加载新版本
+        if cfg.driver == agents::DriverKind::CodexAppServer {
+            if let Some(srv) = self.server.lock().await.take() {
+                srv.shutdown().await;
+            }
+            *lock(&self.server_mcp_fp) = None;
+            lock(&self.rt).threads.clear();
+        } else if cfg.driver == agents::DriverKind::Acp {
+            let to_close: Vec<Arc<AcpSessionHandle>> = {
+                let mut map = self.acp_sessions.lock().await;
+                let keys: Vec<String> = map
+                    .iter()
+                    .filter(|(_, h)| h.agent_id == key)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            };
+            for h in to_close {
+                h.client.shutdown().await;
+            }
+        }
+
+        let res = agents::version::upgrade_agent(&cfg).await.map_err(EngineError::Invalid)?;
+        lock(&self.models).remove(&key);
+        Ok(res)
     }
 
     /// 选定默认 Agent：优先设置页指定，其次首个已启用 Agent，最后回退 `codex`。

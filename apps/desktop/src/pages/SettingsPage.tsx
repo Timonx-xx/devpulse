@@ -33,6 +33,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
   const [pane, setPane] = useState<Pane>(() => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : lastPane));
   const [s, setS] = useState<EngineSettings | null>(null);
   const hasUpdate = useStore((st) => Boolean(st.updateCheck?.has_update));
+  const hasAgentUpdate = useStore((st) => Object.values(st.agentVersions).some((v) => v.has_update));
   const saved = useRef("");
   useEffect(() => {
     api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
@@ -61,7 +62,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
       <div className="set">
         <nav className="set-nav" aria-label="设置分类">
           {PANES.map(([k, label, icon]) => (
-            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => { lastPane = k; setPane(k); }}><Icon name={icon} /><span className="nav-l">{label}</span>{k === "about" && hasUpdate && <span className="dot dot-w" />}</button>
+            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => { lastPane = k; setPane(k); }}><Icon name={icon} /><span className="nav-l">{label}</span>{((k === "about" && hasUpdate) || (k === "engine" && hasAgentUpdate)) && <span className="dot dot-w" />}</button>
           ))}
         </nav>
         <div className="set-body" key={pane}><div className="set-form"><h2>{PANES.find((p) => p[0] === pane)![1]}</h2>{view[pane]}</div></div>

@@ -165,6 +165,41 @@ export interface AgentProbe {
   elapsed_ms: number;
 }
 
+export type AgentUpdateStatus = "update_available" | "up_to_date" | "not_installed" | "unknown";
+
+export interface AgentVersionInfo {
+  id: string;
+  name: string;
+  found: boolean;
+  binary_path: string | null;
+  current_raw: string | null;
+  current_version: string | null;
+  latest_version: string | null;
+  has_update: boolean;
+  status: AgentUpdateStatus;
+  source_label: string | null;
+  release_url: string | null;
+  install_method: string | null;
+  can_upgrade: boolean;
+  upgrade_command: string | null;
+  error: string | null;
+  checked_at: number;
+}
+
+export interface AgentUpgradeResult {
+  id: string;
+  name: string;
+  ok: boolean;
+  command: string;
+  before_version: string | null;
+  after_version: string | null;
+  after_raw: string | null;
+  upgraded: boolean;
+  output: string;
+  error: string | null;
+  elapsed_ms: number;
+}
+
 export interface EngineSettings {
   mode: "supervised" | "auto" | "full_access";
   default_agent?: string | null;
@@ -453,6 +488,9 @@ export const api = {
   agentsRemove: (id: string) => invoke<AgentConfig[]>("agents_remove", { id }),
   agentsEnableDetected: () => invoke<AgentDiscovery[]>("agents_enable_detected"),
   agentProbe: (agentId: string) => invoke<AgentProbe>("agent_probe", { agentId }),
+  agentsCheckVersions: (agentId?: string | null) =>
+    invoke<AgentVersionInfo[]>("agents_check_versions", { agentId: agentId ?? null }),
+  agentUpgrade: (agentId: string) => invoke<AgentUpgradeResult>("agent_upgrade", { agentId }),
   agentModels: (agentId: string, refresh = false) => invoke<ModelInfo[]>("agent_models", { agentId, refresh }),
   attachInspect: (paths: string[]) => invoke<({ Ok: Attachment } | { Err: string })[]>("attach_inspect", { paths }),
   attachPaste: (name: string, data: string) => invoke<Attachment>("attach_paste", { name, data }),
