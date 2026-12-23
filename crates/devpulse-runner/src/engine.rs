@@ -849,7 +849,7 @@ impl Engine {
             .await
             .ok()
             .flatten()
-            .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → 执行引擎」检查路径或安装该 CLI", agent_cfg.name)))?;
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → Agent」检查路径或安装该 CLI", agent_cfg.name)))?;
 
         let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
         let handle = self.ensure_acp_session(task, session, agent_cfg, &bin, Path::new(&cwd), fresh).await?;
@@ -1378,7 +1378,7 @@ impl Engine {
             .await
             .ok()
             .flatten()
-            .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → 执行引擎」检查路径或安装该 CLI", agent_cfg.name)))?;
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → Agent」检查路径或安装该 CLI", agent_cfg.name)))?;
 
         let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
         let picked = if task.scratch || self.settings().knowledge_off {

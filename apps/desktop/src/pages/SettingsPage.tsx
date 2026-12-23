@@ -18,7 +18,7 @@ import { SyncSection } from "./SyncSection";
 type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "pds" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观", "overview"],
-  ["engine", "执行引擎", "terminal"],
+  ["engine", "Agent", "spark"],
   ["prompt", "规范与知识库", "book"],
   ["projects", "项目", "folder"],
   ["storage", "数据目录", "archive"],

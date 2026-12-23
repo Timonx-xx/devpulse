@@ -149,21 +149,24 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
         note="自动扫描登录 Shell PATH 与常见安装目录（参考 Hermesh 21 内置 + 原生 Codex/Claude/Grok + 统一 ACP 驱动）。所有 Agent 复用本机官方登录，DevPulse 不读取凭据文件。"
       >
         <Row
+          stack
           label="本机扫描概况"
           desc={`内置 21 个 + 自定义 ${discovered.filter((a) => !a.builtin).length} 个 · 本机发现 ${installedCount} 个已安装 · 当前启用 ${enabledList.length} 个`}
         >
-          <button className="btn small" disabled={scanning} onClick={() => runScan(false)}>
-            {scanning ? <><span className="spin" />扫描中…</> : <><Icon name="refresh" size={13} />重新扫描</>}
-          </button>
-          {unenabledFoundCount > 0 && (
-            <button className="btn small primary" disabled={enablingAll} onClick={enableAllDetected}>
-              {enablingAll ? "启用中…" : `一键启用已发现 (${unenabledFoundCount})`}
+          <div className="agent-scan-acts">
+            <button className="btn small" disabled={scanning} onClick={() => runScan(false)}>
+              {scanning ? <><span className="spin" />扫描中…</> : <><Icon name="refresh" size={13} />重新扫描</>}
             </button>
-          )}
-          <button className="btn small" onClick={() => setShowAdd((v) => !v)}>
-            <Icon name="plus" size={13} />
-            {showAdd ? "收起添加" : "添加自定义 Agent"}
-          </button>
+            {unenabledFoundCount > 0 && (
+              <button className="btn small primary" disabled={enablingAll} onClick={enableAllDetected}>
+                {enablingAll ? "启用中…" : `一键启用已发现 (${unenabledFoundCount})`}
+              </button>
+            )}
+            <button className="btn small" onClick={() => setShowAdd((v) => !v)}>
+              <Icon name="plus" size={13} />
+              {showAdd ? "收起添加" : "添加自定义 Agent"}
+            </button>
+          </div>
         </Row>
       </Group>
 

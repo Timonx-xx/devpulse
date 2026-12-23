@@ -237,7 +237,7 @@ export function NewTaskPage({
         {otherMissing && (
           <div className="banner warn">
             <Icon name="alert" />
-            <span className="banner-t">未检测到 {activeName} CLI（{activeDisc!.install_hint}）。可前往「设置 → 执行引擎」指定路径或扫描启用其他 Agent。</span>
+            <span className="banner-t">未检测到 {activeName} CLI（{activeDisc!.install_hint}）。可前往「设置 → Agent」指定路径或扫描启用其他 Agent。</span>
             <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>去设置</button>
           </div>
         )}
