@@ -286,14 +286,14 @@ function About() {
         )}
       </Group>
 
-      <Group title="更新源" note={`默认仓库为 ${cfg?.default_repo ?? "PengRunhAn/devpulse"}，支持填写 owner/repo 或 GitHub 仓库链接。`}>
+      <Group title="更新源" note={`默认仓库为 ${cfg?.default_repo ?? "Timonx-xx/devpulse"}，支持填写 owner/repo 或 GitHub 仓库链接。`}>
         <Row stack label="GitHub Release 仓库">
           <div className="update-repo-row">
             <input
               className="input"
               aria-label="GitHub Release 仓库"
               value={repoInput}
-              placeholder={cfg?.default_repo ?? "PengRunhAn/devpulse"}
+              placeholder={cfg?.default_repo ?? "Timonx-xx/devpulse"}
               onChange={(e) => setRepoInput(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !savingRepo && repoDirty) saveConfig(repoInput);

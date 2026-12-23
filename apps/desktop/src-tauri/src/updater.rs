@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::AppState;
 
-pub const DEFAULT_UPDATE_REPO: &str = "PengRunhAn/devpulse";
+pub const DEFAULT_UPDATE_REPO: &str = "Timonx-xx/devpulse";
 const META_REPO: &str = "update_repo";
 const META_PRERELEASE: &str = "update_include_prerelease";
 const META_DISMISSED_TAG: &str = "update_dismissed_tag";
@@ -224,7 +224,7 @@ pub fn normalize_repo(raw: &str) -> Result<String, String> {
 
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() < 2 {
-        return Err("仓库地址需包含 owner/repo，例如 PengRunhAn/devpulse".into());
+        return Err("仓库地址需包含 owner/repo，例如 Timonx-xx/devpulse".into());
     }
     let owner = parts[0];
     let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
@@ -1223,11 +1223,11 @@ mod tests {
     #[test]
     fn normalizes_repo_inputs() {
         assert_eq!(normalize_repo("").unwrap(), DEFAULT_UPDATE_REPO);
-        assert_eq!(normalize_repo("PengRunhAn/devpulse").unwrap(), "PengRunhAn/devpulse");
-        assert_eq!(normalize_repo("https://github.com/PengRunhAn/devpulse").unwrap(), "PengRunhAn/devpulse");
-        assert_eq!(normalize_repo("https://github.com/PengRunhAn/devpulse.git").unwrap(), "PengRunhAn/devpulse");
-        assert_eq!(normalize_repo("https://github.com/PengRunhAn/devpulse/releases/latest").unwrap(), "PengRunhAn/devpulse");
-        assert_eq!(normalize_repo("git@github.com:PengRunhAn/devpulse.git").unwrap(), "PengRunhAn/devpulse");
+        assert_eq!(normalize_repo("Timonx-xx/devpulse").unwrap(), "Timonx-xx/devpulse");
+        assert_eq!(normalize_repo("https://github.com/Timonx-xx/devpulse").unwrap(), "Timonx-xx/devpulse");
+        assert_eq!(normalize_repo("https://github.com/Timonx-xx/devpulse.git").unwrap(), "Timonx-xx/devpulse");
+        assert_eq!(normalize_repo("https://github.com/Timonx-xx/devpulse/releases/latest").unwrap(), "Timonx-xx/devpulse");
+        assert_eq!(normalize_repo("git@github.com:Timonx-xx/devpulse.git").unwrap(), "Timonx-xx/devpulse");
         assert_eq!(normalize_repo("github.com/org-1/app_2/").unwrap(), "org-1/app_2");
         assert!(normalize_repo("https://evil.example.com/a/b").is_err());
         assert!(normalize_repo("only-owner").is_err());
@@ -1253,21 +1253,21 @@ mod tests {
             GhAsset {
                 name: "DevPulse_0.2.0_x64-setup.exe".into(),
                 size: 4_100_223,
-                browser_download_url: "https://github.com/PengRunhAn/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_x64-setup.exe".into(),
+                browser_download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_x64-setup.exe".into(),
                 content_type: Some("application/x-msdownload".into()),
                 digest: Some("sha256:1fe10333b7c235415ca5bc4a48c3abe1f393a73c0ea470652d909e286f690b42".into()),
             },
             GhAsset {
                 name: "DevPulse_0.2.0_aarch64.dmg".into(),
                 size: 5_000_000,
-                browser_download_url: "https://github.com/PengRunhAn/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_aarch64.dmg".into(),
+                browser_download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_aarch64.dmg".into(),
                 content_type: None,
                 digest: None,
             },
             GhAsset {
                 name: "DevPulse_0.2.0_x64.dmg".into(),
                 size: 5_100_000,
-                browser_download_url: "https://github.com/PengRunhAn/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_x64.dmg".into(),
+                browser_download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_x64.dmg".into(),
                 content_type: None,
                 digest: None,
             },
@@ -1296,7 +1296,7 @@ mod tests {
                 tag_name: "v0.3.0".into(),
                 name: Some("Draft".into()),
                 body: None,
-                html_url: "https://github.com/PengRunhAn/devpulse/releases/tag/v0.3.0".into(),
+                html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.3.0".into(),
                 draft: true,
                 prerelease: false,
                 published_at: None,
@@ -1306,7 +1306,7 @@ mod tests {
                 tag_name: "v0.2.10-v2-rust.c85fcb3".into(),
                 name: Some("Pre".into()),
                 body: None,
-                html_url: "https://github.com/PengRunhAn/devpulse/releases/tag/v0.2.10-v2-rust.c85fcb3".into(),
+                html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.10-v2-rust.c85fcb3".into(),
                 draft: false,
                 prerelease: true,
                 published_at: Some("2026-12-23T05:53:23Z".into()),
@@ -1316,7 +1316,7 @@ mod tests {
                 tag_name: "v0.2.9".into(),
                 name: Some("Stable".into()),
                 body: None,
-                html_url: "https://github.com/PengRunhAn/devpulse/releases/tag/v0.2.9".into(),
+                html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.9".into(),
                 draft: false,
                 prerelease: false,
                 published_at: Some("2026-12-22T05:53:23Z".into()),
@@ -1342,7 +1342,7 @@ mod tests {
                 "tag_name": "v0.2.11-v2-rust.1234567",
                 "name": "DevPulse 0.2.11",
                 "body": format!("修复更新体验\n\nSHA-256\n{expected_sha}"),
-                "html_url": "https://github.com/PengRunhAn/devpulse/releases/tag/v0.2.11-v2-rust.1234567",
+                "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.11-v2-rust.1234567",
                 "draft": false,
                 "prerelease": true,
                 "published_at": "2026-12-23T07:00:00Z",
@@ -1367,7 +1367,7 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("GET /repos/PengRunhAn/devpulse/releases") {
+                if req.starts_with("GET /repos/Timonx-xx/devpulse/releases") {
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         srv_json.len(),
