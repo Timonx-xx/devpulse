@@ -189,6 +189,9 @@ fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
     let act = s.turn_activity(0).unwrap();
     assert_eq!(act.len(), 2);
     assert_eq!(act[0].project_id.as_deref(), Some(pid.as_str()));
+    assert_eq!(act[0].engine, "codex");
+    assert_eq!(act[0].exec_device, s.device_id());
+    assert_eq!(act[0].task_status, "active");
     assert!(s.turn_activity(now_ms() + 60_000).unwrap().is_empty());
 
     // 用量可覆盖写；没有采集到的回合为空；不产生同步变更

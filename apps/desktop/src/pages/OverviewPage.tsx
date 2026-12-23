@@ -9,14 +9,18 @@ import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
 import { Limits } from "../overview/Limits";
 import { effortLabel, modelName, useModels } from "../components/ModelPicker";
-import { Usage } from "../overview/Usage";
+import { Usage, USAGE_INITIAL_STATE, type UsageViewState } from "../overview/Usage";
 import { addProjectFlow } from "./NewTaskPage";
 
 const VIEWS = [["live", "实时"], ["usage", "用量"], ["limits", "额度"]] as const;
 
 export function OverviewPage() {
   const [view, setView] = useState<(typeof VIEWS)[number][0]>("live");
+  const [usageState, setUsageState] = useState<UsageViewState>(USAGE_INITIAL_STATE);
   const projects = useStore((s) => s.projects);
+  const agents = useStore((s) => s.agents);
+  const devices = useStore((s) => s.devices);
+  const localId = useStore((s) => s.deviceId);
   const today = (() => { const d = new Date(); return `${d.getMonth() + 1}月${d.getDate()}日 周${"日一二三四五六"[d.getDay()]}`; })();
   return (
     <div className="page">
@@ -29,7 +33,13 @@ export function OverviewPage() {
               {VIEWS.map(([k, label]) => <button key={k} role="tab" aria-selected={view === k} className={view === k ? "on" : ""} onClick={() => setView(k)}>{label}</button>)}
             </div>
           </header>
-          {view === "live" ? <LiveView /> : view === "usage" ? <Usage projects={projects} /> : <Limits />}
+          {view === "live" ? (
+            <LiveView />
+          ) : view === "usage" ? (
+            <Usage projects={projects} agents={agents} devices={devices} localId={localId} state={usageState} onChange={setUsageState} />
+          ) : (
+            <Limits />
+          )}
         </div>
       </div>
     </div>

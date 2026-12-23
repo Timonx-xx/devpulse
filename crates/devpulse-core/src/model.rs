@@ -224,6 +224,9 @@ pub struct TurnUsage {
 pub struct TurnActivity {
     pub task_id: String,
     pub project_id: Option<String>,
+    pub engine: String,
+    pub exec_device: String,
+    pub task_status: String,
     pub status: String,
     pub created_at: i64,
     pub started_at: Option<i64>,

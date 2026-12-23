@@ -368,6 +368,12 @@ async fn codex_quota(st: State<'_, AppState>) -> CmdResult<quota::Quota> {
     st.engine.quota().await.map_err(err)
 }
 
+/// 全量已启用 Agent 的额度卡片（Codex / Antigravity / Claude Code 等，只读白名单）。
+#[tauri::command]
+async fn agent_quotas(st: State<'_, AppState>) -> CmdResult<Vec<quota::AgentQuotaCard>> {
+    Ok(st.engine.agent_quotas().await)
+}
+
 #[tauri::command]
 async fn attach_inspect(paths: Vec<String>) -> Vec<Result<attach::Attachment, String>> {
     paths.iter().map(|p| attach::inspect(p)).collect()
@@ -785,6 +791,7 @@ pub fn run() {
             kb_qa_stop,
             codex_models,
             codex_quota,
+            agent_quotas,
             attach_inspect,
             attach_paste,
             attach_preview,

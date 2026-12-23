@@ -222,6 +222,8 @@ struct Runtime {
     active_tasks: HashSet<String>,
     /// Claude / Grok 流式 CLI 取消句柄（按 task_id）。
     stream_cancels: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    /// 流式执行中观测到的实时额度窗口（仅驻留内存，不落库、不同步）。
+    observed_limits: HashMap<String, (Vec<quota::AgentQuotaWindow>, i64)>,
 }
 
 pub struct Engine {
@@ -1017,16 +1019,28 @@ impl Engine {
                 {
                     engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                 }
-                if let Some(ref model_id) = at.model {
+                let acp_usage = res.as_ref().ok().and_then(|v| {
+                    let u = v.get("usage").filter(|x| x.is_object())?;
+                    let raw_input = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                    let cached = u.get("cachedReadTokens").or_else(|| u.get("cache_read_input_tokens")).or_else(|| u.get("cachedInputTokens")).and_then(Value::as_i64).unwrap_or(0);
+                    let cache_create = u.get("cachedWriteTokens").or_else(|| u.get("cache_creation_input_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                    let output = u.get("outputTokens").or_else(|| u.get("output_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                    let reasoning = u.get("thoughtTokens").or_else(|| u.get("reasoningTokens")).or_else(|| u.get("reasoning_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                    let input_total = raw_input + cached + cache_create;
+                    let total = u.get("totalTokens").or_else(|| u.get("total_tokens")).and_then(Value::as_i64).unwrap_or(input_total + output);
+                    (total > 0).then_some((input_total, cached, output, reasoning, total))
+                });
+                if acp_usage.is_some() || at.model.is_some() {
+                    let (input, cached, output, reasoning, total) = acp_usage.unwrap_or((0, 0, 0, 0, 0));
                     let usage = TurnUsage {
                         turn_id: at.turn_id.clone(),
-                        model: Some(model_id.clone()),
+                        model: at.model.clone(),
                         effort: None,
-                        input: 0,
-                        cached: 0,
-                        output: 0,
-                        reasoning: 0,
-                        total: 0,
+                        input,
+                        cached,
+                        output,
+                        reasoning,
+                        total,
                     };
                     let _ = lock(&engine.store).set_turn_usage(&usage);
                     engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage });
@@ -1505,6 +1519,7 @@ impl Engine {
         let engine = self.clone();
         let sess_id = session.id.clone();
         let turn_id = turn.id.clone();
+        let stream_agent_id = session.engine.clone();
         tokio::spawn(async move {
             let mut detected_model = model;
             let mut recorded_agent_msg = false;
@@ -1588,6 +1603,30 @@ impl Engine {
                     let _ = lock(&engine.store).set_turn_usage(&u);
                     engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage: u });
                 }
+                stream_cli::StreamCliEvent::RateLimit(w) => {
+                    let used = w.used_percent.clamp(0.0, 100.0);
+                    let win = quota::AgentQuotaWindow {
+                        group: w.group,
+                        minutes: w.minutes,
+                        used_percent: used,
+                        left_percent: (100.0 - used).round().clamp(0.0, 100.0) as i64,
+                        resets_at: w.resets_at,
+                    };
+                    {
+                        let mut rt = lock(&engine.rt);
+                        let entry = rt
+                            .observed_limits
+                            .entry(stream_agent_id.clone())
+                            .or_insert_with(|| (Vec::new(), 0));
+                        if let Some(slot) = entry.0.iter_mut().find(|x| x.group == win.group && x.minutes == win.minutes) {
+                            *slot = win;
+                        } else {
+                            entry.0.push(win);
+                        }
+                        entry.1 = devpulse_core::ids::now_ms();
+                    }
+                    engine.emit(EngineEvent::QuotaChanged);
+                }
             })
             .await;
 
@@ -1659,6 +1698,72 @@ impl Engine {
     pub async fn quota(self: &Arc<Self>) -> Result<quota::Quota> {
         let server = self.server().await?;
         Ok(quota::read(&server).await?)
+    }
+
+    /// 聚合本机所有已启用且已安装的 Agent 额度卡片（只读，绝不触碰凭据文件）。
+    pub async fn agent_quotas(self: &Arc<Self>) -> Vec<quota::AgentQuotaCard> {
+        let configs = agents::load_configs(&lock(&self.store));
+        let observed_map = lock(&self.rt).observed_limits.clone();
+
+        let mut targets = Vec::new();
+        for cfg in configs {
+            if !cfg.enabled {
+                continue;
+            }
+            let bin = agents::locate_binary(&cfg);
+            let is_codex = cfg.driver == DriverKind::CodexAppServer || cfg.id == DEFAULT_ENGINE;
+            if bin.is_none() && !is_codex && !observed_map.contains_key(&cfg.id) {
+                continue;
+            }
+            targets.push((cfg, bin));
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, (cfg, bin)) in targets.into_iter().enumerate() {
+            let eng = self.clone();
+            let observed = observed_map.get(&cfg.id).cloned();
+            join_set.spawn(async move {
+                let card = if cfg.driver == DriverKind::CodexAppServer || cfg.id == DEFAULT_ENGINE {
+                    let now = devpulse_core::ids::now_ms();
+                    match eng.quota().await {
+                        Ok(q) => quota::codex_to_card(&q, &cfg.name, now),
+                        Err(e) => {
+                            if bin.is_some() {
+                                quota::error_card(&cfg.id, &cfg.name, e.to_string())
+                            } else {
+                                quota::static_status_card(&cfg.id, &cfg.name, quota::QuotaStatus::NotYet)
+                            }
+                        }
+                    }
+                } else if cfg.id == "antigravity" {
+                    match bin {
+                        Some(b) => quota::read_agy_quota(&b, &cfg.name).await,
+                        None => quota::static_status_card(&cfg.id, &cfg.name, quota::QuotaStatus::NotYet),
+                    }
+                } else if cfg.id == "claude" {
+                    match bin {
+                        Some(b) => quota::read_claude_quota(&b, &cfg.name, observed).await,
+                        None => quota::static_status_card(&cfg.id, &cfg.name, quota::QuotaStatus::NotYet),
+                    }
+                } else if cfg.id == "gemini" {
+                    quota::static_status_card(&cfg.id, &cfg.name, quota::QuotaStatus::NoCompliantQuery)
+                } else {
+                    quota::static_status_card(&cfg.id, &cfg.name, quota::QuotaStatus::Unsupported)
+                };
+                (idx, card)
+            });
+        }
+
+        let mut indexed = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(item) = res {
+                indexed.push(item);
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let mut cards: Vec<quota::AgentQuotaCard> = indexed.into_iter().map(|(_, c)| c).collect();
+        quota::sort_cards(&mut cards);
+        cards
     }
 
     /// 本回合要显式指定的模型与强度（支持单轮覆盖 → Agent 默认 → 全局设置 → codex 默认）。

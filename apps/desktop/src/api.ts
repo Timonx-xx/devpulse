@@ -70,7 +70,40 @@ export interface Quota {
   plan: string | null; allowed: boolean | null; resets: number; fetched_at: number;
   limits: { id: string; name: string | null; windows: { used_percent: number; minutes: number | null; resets_at: number | null }[]; reached: string | null; credits_unlimited: boolean; credits: string | null }[];
 }
-export interface TurnActivity { task_id: string; project_id: string | null; status: Turn["status"]; created_at: number; started_at: number | null; ended_at: number | null; usage: TurnUsage | null }
+export interface AgentQuotaWindow {
+  group: string | null;
+  minutes: number;
+  used_percent: number;
+  left_percent: number;
+  resets_at: number | null;
+}
+export type QuotaStatus = "ok" | "stale" | "not_yet" | "no_compliant_query" | "unsupported" | "error";
+export interface AgentQuotaCard {
+  agent: string;
+  name: string;
+  plan: string | null;
+  allowed: boolean | null;
+  reached: string | null;
+  status: QuotaStatus;
+  error: string | null;
+  windows: AgentQuotaWindow[];
+  credits_unlimited: boolean;
+  credits: string | null;
+  resets: number;
+  observed_at: number | null;
+}
+export interface TurnActivity {
+  task_id: string;
+  project_id: string | null;
+  engine: string;
+  exec_device: string;
+  task_status: TaskStatus;
+  status: Turn["status"];
+  created_at: number;
+  started_at: number | null;
+  ended_at: number | null;
+  usage: TurnUsage | null;
+}
 export interface TaskDetail { task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
 export interface ProjectView {
   id: string; space_id: string; name: string; remote_url: string | null; created_at: number;
@@ -402,6 +435,7 @@ export const api = {
   codexProbe: () => invoke<CodexProbe>("codex_probe"),
   codexModels: (refresh = false) => invoke<ModelInfo[]>("codex_models", { refresh }),
   codexQuota: () => invoke<Quota>("codex_quota"),
+  agentQuotas: () => invoke<AgentQuotaCard[]>("agent_quotas"),
   agentsList: () => invoke<AgentConfig[]>("agents_list"),
   agentsScan: () => invoke<AgentDiscovery[]>("agents_scan"),
   agentsSave: (config: AgentConfig) => invoke<AgentConfig[]>("agents_save", { config }),

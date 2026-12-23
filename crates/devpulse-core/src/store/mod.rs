@@ -373,10 +373,10 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// `since_ms` 之后创建的回合（只含时间与结果）。
+    /// `since_ms` 之后创建的回合（只含时间、归属与结果）。
     pub fn turn_activity(&self, since_ms: i64) -> Result<Vec<TurnActivity>> {
         let mut st = self.conn.prepare(
-            &format!("SELECT k.id, k.project_id, t.status, t.created_at, t.started_at, t.ended_at, {USAGE_COLS}
+            &format!("SELECT k.id, k.project_id, s.engine, s.exec_device, k.status, t.status, t.created_at, t.started_at, t.ended_at, {USAGE_COLS}
              FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id LEFT JOIN turn_usage u ON u.turn_id=t.id
              WHERE t.created_at>=?1 AND k.deleted_at IS NULL ORDER BY t.created_at"),
         )?;
@@ -384,11 +384,14 @@ impl Store {
             Ok(TurnActivity {
                 task_id: r.get(0)?,
                 project_id: r.get(1)?,
-                status: r.get(2)?,
-                created_at: r.get(3)?,
-                started_at: r.get(4)?,
-                ended_at: r.get(5)?,
-                usage: usage_at(r, 6)?,
+                engine: r.get(2)?,
+                exec_device: r.get(3)?,
+                task_status: r.get(4)?,
+                status: r.get(5)?,
+                created_at: r.get(6)?,
+                started_at: r.get(7)?,
+                ended_at: r.get(8)?,
+                usage: usage_at(r, 9)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

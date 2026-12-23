@@ -34,6 +34,14 @@ pub struct StreamCliRequest {
     pub extra_env: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObservedRateWindow {
+    pub minutes: i64,
+    pub used_percent: f64,
+    pub resets_at: Option<i64>,
+    pub group: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamCliEvent {
     SessionId(String),
@@ -44,6 +52,7 @@ pub enum StreamCliEvent {
     ToolUse { id: String, name: String, input: Value },
     ToolResult { tool_use_id: String, content: String, is_error: bool },
     Usage { input: i64, cached: i64, output: i64, reasoning: i64, total: i64 },
+    RateLimit(ObservedRateWindow),
 }
 
 #[derive(Debug, Clone)]
@@ -418,6 +427,11 @@ pub fn process_json_event(
             }
             emit_usage(v.get("usage"), on_event);
         }
+        "rate_limit_event" => {
+            if let Some(w) = parse_rate_limit_event(v) {
+                on_event(StreamCliEvent::RateLimit(w));
+            }
+        }
         "error" => {
             let msg = v
                 .pointer("/error/message")
@@ -430,12 +444,57 @@ pub fn process_json_event(
     }
 }
 
+fn parse_rate_limit_event(v: &Value) -> Option<ObservedRateWindow> {
+    let info = v.get("rate_limit_info").or_else(|| v.get("rateLimitInfo")).unwrap_or(v);
+    let ty = info
+        .get("rateLimitType")
+        .or_else(|| info.get("rate_limit_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let minutes = match ty {
+        "five_hour" | "5h" => 300,
+        "seven_day" | "weekly" | "7d" => 10_080,
+        "seven_day_sonnet" | "seven_day_opus" | "seven_day_oauth_apps" => 10_080,
+        _ => info
+            .get("windowDurationMins")
+            .or_else(|| info.get("window_minutes"))
+            .and_then(Value::as_i64)?,
+    };
+    let used_percent = if let Some(u) = info.get("utilization").and_then(Value::as_f64) {
+        if u <= 1.0 { (u * 100.0).clamp(0.0, 100.0) } else { u.clamp(0.0, 100.0) }
+    } else if let Some(u) = info.get("usedPercent").or_else(|| info.get("used_percent")).and_then(Value::as_f64) {
+        u.clamp(0.0, 100.0)
+    } else if let Some(rem) = info.get("remaining_fraction").or_else(|| info.get("remainingFraction")).and_then(Value::as_f64) {
+        ((1.0 - rem) * 100.0).clamp(0.0, 100.0)
+    } else if info.get("status").and_then(Value::as_str) == Some("rejected") {
+        100.0
+    } else {
+        return None;
+    };
+    let resets_at = info
+        .get("resetsAt")
+        .or_else(|| info.get("resets_at"))
+        .and_then(Value::as_i64)
+        .map(|ts| if ts > 1_000_000_000_000 { ts } else { ts * 1000 });
+    let group = match ty {
+        "seven_day_sonnet" => Some("Sonnet".to_string()),
+        "seven_day_opus" => Some("Opus".to_string()),
+        _ => None,
+    };
+    Some(ObservedRateWindow { minutes, used_percent, resets_at, group })
+}
+
 fn emit_usage(u: Option<&Value>, on_event: &mut impl FnMut(StreamCliEvent)) {
     let Some(u) = u.filter(|x| x.is_object()) else { return };
-    let input = u.get("input_tokens").or_else(|| u.get("inputTokens")).and_then(Value::as_i64).unwrap_or(0);
-    let cached = u
+    let raw_input = u.get("input_tokens").or_else(|| u.get("inputTokens")).and_then(Value::as_i64).unwrap_or(0);
+    let cache_read = u
         .get("cache_read_input_tokens")
         .or_else(|| u.get("cachedInputTokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let cache_create = u
+        .get("cache_creation_input_tokens")
+        .or_else(|| u.get("cacheCreationInputTokens"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let output = u.get("output_tokens").or_else(|| u.get("outputTokens")).and_then(Value::as_i64).unwrap_or(0);
@@ -444,13 +503,14 @@ fn emit_usage(u: Option<&Value>, on_event: &mut impl FnMut(StreamCliEvent)) {
         .or_else(|| u.get("reasoningOutputTokens"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let input_total = raw_input + cache_read + cache_create;
     let total = u
         .get("total_tokens")
         .or_else(|| u.get("totalTokens"))
         .and_then(Value::as_i64)
-        .unwrap_or(input + cached + output);
+        .unwrap_or(input_total + output);
     if total > 0 {
-        on_event(StreamCliEvent::Usage { input: input + cached, cached, output, reasoning, total });
+        on_event(StreamCliEvent::Usage { input: input_total, cached: cache_read, output, reasoning, total });
     }
 }
 
@@ -483,7 +543,8 @@ mod tests {
             json!({"type": "system", "subtype": "init", "session_id": "sess-123", "model": "claude-sonnet-4-6"}),
             json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hello "}}}),
             json!({"type": "assistant", "message": {"model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "Hello world"}, {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}),
-            json!({"type": "result", "subtype": "success", "is_error": false, "result": "Hello world", "session_id": "sess-123", "usage": {"input_tokens": 100, "cache_read_input_tokens": 20, "output_tokens": 50}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "Hello world", "session_id": "sess-123", "usage": {"input_tokens": 100, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30, "output_tokens": 50}}),
+            json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1798029253}}),
         ];
         for ev in &seq {
             process_json_event(ev, "item-1", &mut sid, &mut final_text, &mut err, &mut |e| events.push(e));
@@ -493,6 +554,7 @@ mod tests {
         assert!(err.is_none());
         assert!(events.iter().any(|e| matches!(e, StreamCliEvent::Delta { text, .. } if text == "Hello ")));
         assert!(events.iter().any(|e| matches!(e, StreamCliEvent::ToolUse { name, .. } if name == "Bash")));
-        assert!(events.iter().any(|e| matches!(e, StreamCliEvent::Usage { total: 170, .. })));
+        assert!(events.iter().any(|e| matches!(e, StreamCliEvent::Usage { input: 150, cached: 20, output: 50, total: 200, .. })));
+        assert!(events.iter().any(|e| matches!(e, StreamCliEvent::RateLimit(w) if w.minutes == 300 && (w.used_percent - 42.0).abs() < 0.01 && w.resets_at == Some(1_798_029_253_000))));
     }
 }
