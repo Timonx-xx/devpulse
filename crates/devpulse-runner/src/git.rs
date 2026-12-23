@@ -177,6 +177,31 @@ pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
     Ok(files)
 }
 
+/// 工作区一瞥：当前分支、相对基线的改动汇总与最近一次提交（任务悬停卡片用，只读）。
+#[derive(Debug, Clone, Serialize)]
+pub struct Glance {
+    pub branch: Option<String>,
+    pub files: usize,
+    pub additions: i64,
+    pub deletions: i64,
+    /// 基线之后的提交数。
+    pub commits: i64,
+    /// 当前 HEAD；`commits` 为 0 时它就是基线侧的提交，不是任务产出。
+    pub last_commit: Option<CommitInfo>,
+}
+
+pub fn glance(cwd: &Path, base: &str) -> Result<Glance> {
+    let stat = diff_stat(cwd, base)?;
+    Ok(Glance {
+        branch: current_branch(cwd),
+        files: stat.len(),
+        additions: stat.iter().map(|f| f.additions).sum(),
+        deletions: stat.iter().map(|f| f.deletions).sum(),
+        commits: run(cwd, &["rev-list", "--count", &format!("{base}..HEAD")])?.parse().unwrap_or(0),
+        last_commit: log(cwd, Some("HEAD"), 1, true)?.pop(),
+    })
+}
+
 /// `a/{x => y}/b` 或 `x => y` 形式的重命名路径取新路径。
 fn normalize_rename(p: &str) -> String {
     if let (Some(l), Some(r)) = (p.find('{'), p.find('}')) {
@@ -639,7 +664,14 @@ mod tests {
         assert!(diff_file(&wt, &base, "new.txt").unwrap().contains("+x"));
         assert!(diff_file(&wt, &base, "a.txt").unwrap().contains("+two"));
 
+        let g = glance(&wt, &base).unwrap();
+        assert_eq!((g.files, g.additions, g.deletions, g.commits), (2, 3, 0, 0));
+        assert_eq!((g.branch.as_deref(), g.last_commit.unwrap().subject.as_str()), (Some("devpulse/s1"), "init"));
+
         commit_all(&wt, "feat: two").unwrap();
+        let g = glance(&wt, &base).unwrap();
+        assert_eq!((g.files, g.additions, g.commits), (2, 3, 1), "提交后仍相对基线统计");
+        assert_eq!(g.last_commit.unwrap().subject, "feat: two");
         let br = branches(p).unwrap();
         assert!(br.iter().any(|b| b.name == "devpulse/s1"));
         let r = merge(p, "devpulse/s1", None).unwrap();

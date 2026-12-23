@@ -37,9 +37,11 @@ export interface KbHit { path: string; line: number | null; snippet: string }
 
 /** 任务最新会话与最新回合摘要。 */
 export interface TaskBrief {
-  task_id: string; engine: string; exec_device: string; branch: string | null; turns: number;
+  task_id: string; engine: string; model: string | null; exec_device: string; branch: string | null; turns: number;
   turn_status: Turn["status"] | null; started_at: number | null; ended_at: number | null; failure_message: string | null;
 }
+/** 任务工作区一瞥；commits 为基线之后的提交数，为 0 时 last_commit 是基线侧提交。 */
+export interface TaskGlance { branch: string | null; files: number; additions: number; deletions: number; commits: number; last_commit: CommitInfo | null }
 /** 一个回合的 Token；cached 含在 input 内，reasoning 含在 output 内。 */
 export interface TurnUsage { turn_id: string; model: string | null; effort: string | null; input: number; cached: number; output: number; reasoning: number; total: number }
 export interface ModelInfo { id: string; name: string; description: string; efforts: { id: string; description: string }[]; default_effort: string | null; images: boolean; is_default: boolean }
@@ -211,6 +213,7 @@ export const api = {
   scaffoldDocs: (id: string) => invoke<string[]>("scaffold_docs", { id }),
   listTasks: () => invoke<Task[]>("list_tasks"),
   taskBriefs: () => invoke<TaskBrief[]>("task_briefs"),
+  taskGlance: (id: string) => invoke<TaskGlance | null>("task_glance", { id }),
   turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),
   createTask: (input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean; base_ref?: string | null }, prompt: string, attachments: string[] = []) =>

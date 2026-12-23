@@ -196,6 +196,9 @@ fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
     let u = TurnUsage { turn_id: t1.id.clone(), model: Some("m".into()), input: 10, cached: 4, output: 3, reasoning: 1, total: 13, ..Default::default() };
     s.set_turn_usage(&TurnUsage { total: 1, ..u.clone() }).unwrap();
     s.set_turn_usage(&u).unwrap();
+    // 摘要取最近一次记录到的模型；最新回合还没有用量时沿用上一回合，从未记录则为空
+    let model = |s: &Store, id: &str| s.task_briefs().unwrap().into_iter().find(|b| b.task_id == id).unwrap().model;
+    assert_eq!((model(&s, &a.task.id).as_deref(), model(&s, &empty.task.id)), (Some("m"), None));
     let act = s.turn_activity(0).unwrap();
     assert_eq!((act[0].usage.as_ref(), act[1].usage.as_ref()), (Some(&u), None));
     assert_eq!(s.task_detail(&a.task.id).unwrap().usage, vec![u]);

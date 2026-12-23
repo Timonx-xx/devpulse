@@ -263,7 +263,9 @@ impl Store {
         let mut st = self.conn.prepare(
             "SELECT s.task_id, s.engine, s.exec_device, s.branch,
                     (SELECT COUNT(*) FROM turns c JOIN sessions cs ON cs.id=c.session_id WHERE cs.task_id=s.task_id),
-                    t.status, t.started_at, t.ended_at, t.failure_message
+                    t.status, t.started_at, t.ended_at, t.failure_message,
+                    (SELECT u.model FROM turn_usage u JOIN turns m ON m.id=u.turn_id
+                     WHERE m.session_id=s.id AND u.model IS NOT NULL ORDER BY m.ordinal DESC LIMIT 1)
              FROM tasks k
              JOIN sessions s ON s.id=(SELECT id FROM sessions WHERE task_id=k.id AND deleted_at IS NULL
                                       ORDER BY created_at DESC, id DESC LIMIT 1)
@@ -281,6 +283,7 @@ impl Store {
                 started_at: r.get(6)?,
                 ended_at: r.get(7)?,
                 failure_message: r.get(8)?,
+                model: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

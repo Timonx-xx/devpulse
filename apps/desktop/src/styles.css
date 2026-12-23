@@ -216,6 +216,21 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .kv { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 7px 14px; margin: 0 0 14px; } .kv dt { color: var(--l2); } .kv dd { margin: 0; overflow-wrap: anywhere; }
 
 /* ---------- 浮层 ---------- */
+/* 任务悬停卡片：纯展示，不接收指针，避免挡住条目间移动 */
+.thc { position: fixed; z-index: 120; width: min(340px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: hidden; padding: 13px 15px 14px; border-radius: var(--r-lg); pointer-events: none; animation: pop .11s ease-out; }
+.thc-t { font-size: 14px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.thc-t, .thc-c, .thc-err { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .thc-t, .thc-err { -webkit-line-clamp: 3; }
+.thc-st { display: flex; align-items: center; gap: 7px; margin-top: 5px; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--l2); }
+.thc-st i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--c0); } .thc-st time { margin-left: auto; color: var(--l2); }
+.thc-st.run i { background: var(--accent); } .thc-st.warn i { background: var(--dot-w); } .thc-st.ok i { background: var(--dot-ok); } .thc-st.bad i { background: var(--danger); }
+.thc-st.run { color: var(--accent-fg); } .thc-st.warn { color: var(--warn); } .thc-st.ok { color: var(--ok); } .thc-st.bad { color: var(--danger); }
+.thc-err { margin-top: 6px; font-size: 12px; color: var(--l2); overflow-wrap: anywhere; }
+.thc dl { display: grid; gap: 7px; margin: 11px 0 0; padding-top: 11px; border-top: .5px solid var(--sep); font-size: 12.5px; line-height: 18px; }
+.thc dl > div { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 10px; }
+.thc dt { display: flex; align-items: center; gap: 6px; height: 18px; color: var(--l2); white-space: nowrap; }
+.thc dd { margin: 0; min-width: 0; overflow-wrap: anywhere; } .thc em { font-style: normal; color: var(--l2); } .thc dd > em:not(:first-child) { margin-left: 7px; }
+.thc small { display: block; margin-top: 1px; font-size: 11.5px; color: var(--l2); } .thc small code { margin-right: 7px; }
+.thc-n b { margin-left: 8px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .menu-scrim { position: fixed; inset: 0; z-index: 150; }
 .menu { position: fixed; min-width: 180px; max-width: 360px; max-height: min(420px, calc(100vh - 16px)); overflow-y: auto; padding: 5px; border-radius: 10px; animation: pop .11s ease-out; }
 @keyframes pop { from { opacity: 0; transform: translateY(-3px); } }

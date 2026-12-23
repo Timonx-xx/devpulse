@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
 import { actions, toast, toastError, useStore, type View } from "../store";
 import { clampSide, layout, sideHidden, SIDE, useLayout } from "../layout";
@@ -6,6 +7,7 @@ import { clock, useNow } from "../time";
 import { Icon, type IconName } from "./Icon";
 import { Menu, MenuItem } from "./Menu";
 import { confirmDialog, promptDialog } from "./Modals";
+import { HOVER_CARD_ID, TaskHoverCard, useHoverCard } from "./TaskHoverCard";
 import { SideToggle } from "./Toolbar";
 
 type Bucket = "pinned" | "attention" | "active" | "done" | "archived";
@@ -36,6 +38,11 @@ export function Sidebar() {
   const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at));
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
+  const hover = useHoverCard();
+  const gone = hidden && !peek;
+  useEffect(() => { if (gone) hover.hide(); }, [gone, hover.hide]);
+  // 条目换组或删除后原节点已移除，卡片随之消失
+  const hovered = hover.target?.el.isConnected ? tasks.find((t) => t.id === hover.target!.id) : undefined;
 
   const groups = useMemo(() => {
     const g: Record<Bucket, Task[]> = { pinned: [], attention: [], active: [], done: [], archived: [] };
@@ -59,14 +66,15 @@ export function Sidebar() {
   );
   const projectName = (id: string | null) => projects.find((p) => p.id === id)?.name;
 
-  /** 项目名；在其他设备上执行时附设备名 */
+  const placeOf = (t: Task) => (t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务");
+  /** 处理 agent + 项目名；在其他设备上执行时附设备名 */
   const whereOf = (t: Task) => {
     const d = briefs[t.id]?.exec_device;
-    return [t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务", d && d !== deviceId ? devices[d] ?? "其他设备" : null].filter(Boolean).join(" · ");
+    return [agentOf(briefs[t.id])?.name, placeOf(t), d && d !== deviceId ? devices[d] ?? "其他设备" : null].filter(Boolean).join(" · ");
   };
 
   return (
-    <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "")} inert={hidden && !peek}>
+    <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "")} inert={gone}>
       <div className="side-drag" data-tauri-drag-region>
         <span className="side-brand">DevPulse</span>
         <SideToggle />
@@ -91,7 +99,7 @@ export function Sidebar() {
           {filter && <button aria-label="清空筛选" onClick={() => setFilter("")}><Icon name="x" size={12} /></button>}
         </label>}
       </div>
-      <div className="side-scroll">
+      <div className="side-scroll" onScroll={hover.hide}>
         {ORDER.map((b) => {
           const list = groups[b];
           if (b === "archived" && !showArchived) return null;
@@ -110,13 +118,18 @@ export function Sidebar() {
                   className={"row" + (view.kind === "task" && view.id === t.id ? " sel" : "")}
                   role="button"
                   tabIndex={0}
-                  onClick={() => actions.go({ kind: "task", id: t.id })}
+                  aria-describedby={hovered?.id === t.id ? HOVER_CARD_ID : undefined}
+                  onClick={() => { hover.hide(); actions.go({ kind: "task", id: t.id }); }}
+                  onPointerEnter={(e) => { if (e.pointerType !== "touch" && !menu) hover.show(t.id, e.currentTarget); }}
+                  onPointerLeave={hover.leave}
+                  onKeyUp={(e) => { if (e.key === "Tab") hover.show(t.id, e.currentTarget, true); }}
+                  onBlur={hover.leave}
                   onKeyDown={(e) => { if (e.key === "Enter") actions.go({ kind: "task", id: t.id }); }}
                   onContextMenu={(e) => {
                     e.preventDefault();
+                    hover.hide();
                     setMenu({ task: t, x: e.clientX, y: e.clientY });
                   }}
-                  title={t.title}
                 >
                   <div className="row-main">
                     <div className="row-t">
@@ -147,6 +160,7 @@ export function Sidebar() {
       <div className="side-foot">
         {nav({ kind: "settings" }, "设置", "gear")}
       </div>
+      {hovered && <TaskHoverCard task={hovered} el={hover.target!.el} project={placeOf(hovered)} now={now} />}
       {menu && <TaskMenu {...menu} onClose={() => setMenu(null)} />}
     </aside>
   );

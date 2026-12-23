@@ -740,6 +740,23 @@ impl Engine {
         Ok(git::diff_stat(&cwd, &base)?)
     }
 
+    /// 任务工作区一瞥。会话不在本机执行、没有 git 基线或目录已释放时为空，不算错误。
+    pub fn glance(&self, task_id: &str) -> Result<Option<git::Glance>> {
+        let s = {
+            let store = lock(&self.store);
+            let s = store.current_session(task_id)?;
+            if s.exec_device != store.device_id() {
+                return Ok(None);
+            }
+            s
+        };
+        let (Some(cwd), Some(base)) = (s.cwd.map(PathBuf::from), s.base_commit) else { return Ok(None) };
+        if !cwd.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(git::glance(&cwd, &base)?))
+    }
+
     pub fn diff_file(&self, task_id: &str, path: &str) -> Result<String> {
         let (cwd, base) = self.session_cwd_base(task_id)?;
         Ok(git::diff_file(&cwd, &base, path)?)

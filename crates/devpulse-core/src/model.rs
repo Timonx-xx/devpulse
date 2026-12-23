@@ -189,6 +189,8 @@ pub struct Turn {
 pub struct TaskBrief {
     pub task_id: String,
     pub engine: String,
+    /// 最新会话里最近一次记录到的实际模型；未采集到（旧回合、其他设备同步来的任务）时为空。
+    pub model: Option<String>,
     pub exec_device: String,
     pub branch: Option<String>,
     pub turns: i64,

@@ -211,6 +211,8 @@ export const actions = {
         break;
       case "usage_updated":
         patchDetail(e.task_id, (d) => ({ ...d, usage: [...d.usage.filter((u) => u.turn_id !== e.usage.turn_id), e.usage] }));
+        // 模型随首个用量事件才确定，左栏据此显示处理 agent
+        if (e.usage.model && state.briefs[e.task_id]?.model !== e.usage.model) refreshBriefs();
         break;
       case "item_appended":
         patchDetail(e.task_id, (d) => (d.items.some((x) => x.id === e.item.id) ? d : { ...d, items: [...d.items, e.item] }));
