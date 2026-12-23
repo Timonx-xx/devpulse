@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, errText, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit } from "../api";
+import { api, errText, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon, type IconName } from "../components/Icon";
@@ -9,6 +9,8 @@ import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 
 export const CATS: Record<KbCategory, { label: string; icon: IconName; hint: string }> = {
+  rule: { label: "规则", icon: "shield", hint: "AGENT_RULES 规则入口，高权重注入" },
+  sop: { label: "SOP", icon: "checkCircle", hint: "标准作业程序与交付流程，高权重注入" },
   decision: { label: "决策", icon: "merge", hint: "为什么这么选，放弃了什么" },
   architecture: { label: "架构", icon: "overview", hint: "模块职责、结构与约束" },
   pitfall: { label: "踩坑", icon: "alert", hint: "现象、原因与如何避免" },
@@ -16,12 +18,25 @@ export const CATS: Record<KbCategory, { label: string; icon: IconName; hint: str
   guide: { label: "说明", icon: "file", hint: "其他文档" },
 };
 const CAT_KEYS = Object.keys(CATS) as KbCategory[];
+const POLICY_META: Record<KbPolicy, { label: string; short: string; cls: string; tip: string }> = {
+  priority: { label: "高权重注入", short: "高权重", cls: "priority", tip: "AGENT_RULES / SOP，派活时优先高权重注入" },
+  normal: { label: "常规注入", short: "", cls: "normal", tip: "按任务相关性注入" },
+  demoted: { label: "流水降权", short: "降权", cls: "demoted", tip: "变更流水类条目，派活与排序显著降权" },
+  search_only: { label: "仅检索", short: "仅检索", cls: "search-only", tip: "历史快照条目，仅参与全文检索，不参与派活注入" },
+};
 const FRESH = { fresh: "与代码一致", stale: "待更新", unlinked: "未关联代码", unknown: "无法比对" } as const;
 const body = (t: string) => t.replace(/^\uFEFF?---\r?\n(?=[^\n]*:)[\s\S]*?\r?\n---\r?\n/, "");
 const words = (s: string) => s.split(/[,，、\n]/).map((x) => x.trim()).filter(Boolean);
 
+function matchEntryPath(list: KbEntry[], want: string | null): string | null {
+  if (!want) return null;
+  const hit = list.find((e) => e.path === want || e.path === `docs/${want}`);
+  return hit ? hit.path : null;
+}
+
 export function DocsPage({ initialProject, initialPath }: { initialProject?: string; initialPath?: string }) {
   const projects = useStore((s) => s.projects);
+  const settings = useStore((s) => s.settings);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.docsProject") ?? "");
   const [docs, setDocs] = useState<DocsState | null>(null);
   const [entries, setEntries] = useState<KbEntry[]>([]);
@@ -31,11 +46,13 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [draft, setDraft] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<KbHit[] | null>(null);
-  const [cat, setCat] = useState<KbCategory | "stale" | "all">("all");
+  const [cat, setCat] = useState<KbCategory | "stale" | "priority" | "search_only" | "all">("all");
+  const [rootFilter, setRootFilter] = useState("");
   const [tag, setTag] = useState("");
   const [form, setForm] = useState<"new" | "meta" | null>(null);
   const [busy, setBusy] = useState(false);
   const seq = useRef(0);
+  const autoScaffolded = useRef(new Set<string>());
 
   useEffect(() => {
     if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
@@ -45,24 +62,54 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     if (!pid || !projects.some((p) => p.id === pid)) return;
     const n = ++seq.current;
     try {
-      const [d, list] = await Promise.all([api.projectDocs(pid), api.kbList(pid)]);
+      let [d, list] = await Promise.all([api.projectDocs(pid), api.kbList(pid)]);
       if (n !== seq.current) return;
+      // 若设置开启“自动创建骨架”且该项目无 docs/ 与 .ai/，自动补齐骨架一次
+      if (!d.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(pid)) {
+        autoScaffolded.current.add(pid);
+        try {
+          const created = await api.scaffoldDocs(pid);
+          if (created.length) {
+            toast("已自动创建 .ai 与 docs 骨架", created.join("、"), "success");
+            [d, list] = await Promise.all([api.projectDocs(pid), api.kbList(pid)]);
+            if (n !== seq.current) return;
+          }
+        } catch (e) {
+          toastError(e, "自动创建骨架失败");
+        }
+      }
       setDocs(d);
       setEntries(list);
       setError(null);
       setSel((cur) => {
         const want = select ?? cur;
-        return want && list.some((e) => e.path === want) ? want : list.find((e) => e.path === "overview.md")?.path ?? list[0]?.path ?? null;
+        return (
+          matchEntryPath(list, want) ??
+          list.find((e) => e.path === ".ai/AGENT_RULES.md")?.path ??
+          list.find((e) => e.path === "docs/overview.md")?.path ??
+          list[0]?.path ??
+          null
+        );
       });
     } catch (e) {
-      if (n === seq.current) { setDocs(null); setEntries([]); setError(errText(e)); }
+      if (n === seq.current) {
+        setDocs(null);
+        setEntries([]);
+        setError(errText(e));
+      }
     }
   };
+
   useEffect(() => {
     if (pid) localStorage.setItem("dp.docsProject", pid);
-    setDocs(null); setEntries([]); setTag(""); setCat("all"); setDraft(null);
+    setDocs(null);
+    setEntries([]);
+    setTag("");
+    setRootFilter("");
+    setCat("all");
+    setDraft(null);
     load();
-  }, [pid, projects.length]);
+  }, [pid, projects.length, settings?.auto_scaffold_kb]);
 
   const cur = entries.find((e) => e.path === sel);
   useEffect(() => {
@@ -85,22 +132,51 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     for (const e of entries) for (const t of e.tags) m.set(t, (m.get(t) ?? 0) + 1);
     return [...m].sort((a, b) => b[1] - a[1]);
   }, [entries]);
+  const rootCounts = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const e of entries) m.set(e.root, (m.get(e.root) ?? 0) + 1);
+    return m;
+  }, [entries]);
   const stale = entries.filter((e) => e.freshness.state === "stale").length;
+  const priorityCount = entries.filter((e) => e.policy === "priority").length;
+  const snapCount = entries.filter((e) => e.policy === "search_only").length;
   const snippet = new Map(hits?.map((h) => [h.path, h]));
   const order = hits ? (hits.map((h) => entries.find((e) => e.path === h.path)).filter(Boolean) as KbEntry[]) : entries;
-  const shown = order.filter((e) => (cat === "all" || (cat === "stale" ? e.freshness.state === "stale" : e.category === cat)) && (!tag || e.tags.includes(tag)));
+  const shown = order.filter((e) => {
+    const catOk =
+      cat === "all" ||
+      (cat === "stale" ? e.freshness.state === "stale" : cat === "priority" ? e.policy === "priority" : cat === "search_only" ? e.policy === "search_only" : e.category === cat);
+    return catOk && (!rootFilter || e.root === rootFilter) && (!tag || e.tags.includes(tag));
+  });
   const groups = CAT_KEYS.map((k) => [k, shown.filter((e) => e.category === k)] as const).filter(([, l]) => l.length);
 
   const leave = async () => draft === null || draft === text || confirmDialog("放弃未保存的修改？", <p>当前文档的改动还没有保存。</p>, { danger: true, okText: "放弃" });
   const pick = async (path: string) => { if (path !== sel && (await leave())) setSel(path); };
   const act = async (f: () => Promise<unknown>) => { setBusy(true); try { await f(); } catch (e) { toastError(e); } finally { setBusy(false); } };
 
-  const row = (e: KbEntry) => (
-    <button key={e.path} className={"kb-row" + (sel === e.path ? " sel" : "")} aria-current={sel === e.path || undefined} title={`docs/${e.path}`} onClick={() => pick(e.path)}>
-      <span className="kb-row-t"><b>{e.title}</b>{e.freshness.state === "stale" && <i className="dot dot-w" title="待更新" />}</span>
-      <small>{snippet.get(e.path)?.snippet || e.tags.join(" · ") || e.summary || e.path}</small>
-    </button>
-  );
+  const missingItems = docs
+    ? [
+        !docs.has_agent_rules && ".ai/AGENT_RULES.md",
+        !docs.has_sop && ".ai/sop 模板",
+        !docs.has_overview && "docs/overview.md",
+        !docs.has_changelog && "docs/CHANGELOG.md",
+        !docs.has_agents_md && "AGENTS.md",
+      ].filter(Boolean)
+    : [];
+
+  const row = (e: KbEntry) => {
+    const pm = POLICY_META[e.policy] ?? POLICY_META.normal;
+    return (
+      <button key={e.path} className={"kb-row" + (sel === e.path ? " sel" : "")} aria-current={sel === e.path || undefined} title={`${e.path}${pm.tip ? ` · ${pm.tip}` : ""}`} onClick={() => pick(e.path)}>
+        <span className="kb-row-t">
+          <b>{e.title}</b>
+          {pm.short && <em className={"kb-pol " + pm.cls}>{pm.short}</em>}
+          {e.freshness.state === "stale" && <i className="dot dot-w" title="待更新" />}
+        </span>
+        <small>{snippet.get(e.path)?.snippet || (e.scope ? `${e.scope} · ` : "") + (e.tags.join(" · ") || e.summary || e.path)}</small>
+      </button>
+    );
+  };
 
   return (
     <div className="page docspage">
@@ -108,14 +184,17 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         <Select label="项目" icon="folder" value={pid} onChange={async (v) => { if (await leave()) { setSel(null); setPid(v); } }} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
         <div className="spacer" data-tauri-drag-region />
         <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(); }}><Icon name="refresh" /></button>
-        {docs?.has_docs_dir && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
+        {docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
       </Toolbar>
-      {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : "先在“新任务”中添加项目"}</div> : !docs.has_docs_dir ? (
+      {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs ? (
         <div className="center">
           <Icon name="book" size={28} className="empty-i" />
-          <p>这个项目还没有 <code>docs/</code> 目录</p>
-          <p className="muted small">知识库的内容就是仓库里的 Markdown，随代码一起提交。先创建项目速览、变更记录和协作规范，之后可按模板补充决策、架构、踩坑和契约。</p>
-          <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建文档", c.join("、"), "success"); await load(); })}>创建 docs/</button>
+          <p>这个项目还没有 <code>.ai/</code> 与 <code>docs/</code> 目录</p>
+          <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
+          <div className="row gap">
+            <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建 .ai 与 docs 骨架", c.join("、"), "success"); await load(); })}>创建 .ai 与 docs 骨架</button>
+            <button className="btn" onClick={() => actions.go({ kind: "settings", pane: "prompt" })}>设置自动创建开关</button>
+          </div>
         </div>
       ) : (
         <div className="docs-body">
@@ -123,32 +202,55 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             <div className="kb-top">
               <label className="side-filter">
                 <Icon name="search" size={14} />
-                <input placeholder="搜索标题、标签和正文" aria-label="搜索知识库" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
+                <input placeholder="搜索标题、标签、路径和正文" aria-label="搜索知识库" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
                 {query && <button aria-label="清空搜索" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
               </label>
-              <div className="kb-chips" role="group" aria-label="分类">
-                {([["all", "全部", entries.length], ...(stale ? [["stale", "待更新", stale] as const] : []), ...CAT_KEYS.map((k) => [k, CATS[k].label, entries.filter((e) => e.category === k).length] as const).filter((x) => x[2])] as const).map(([k, label, n]) => (
+              <div className="kb-chips" role="group" aria-label="分类与策略">
+                {([
+                  ["all", "全部", entries.length],
+                  ...(priorityCount ? [["priority", "高权重", priorityCount] as const] : []),
+                  ...(stale ? [["stale", "待更新", stale] as const] : []),
+                  ...(snapCount ? [["search_only", "仅检索", snapCount] as const] : []),
+                  ...CAT_KEYS.map((k) => [k, CATS[k].label, entries.filter((e) => e.category === k).length] as const).filter((x) => x[2]),
+                ] as const).map(([k, label, n]) => (
                   <button key={k} className={cat === k ? "on" : ""} aria-pressed={cat === k} onClick={() => setCat(k)}>{label}<em>{n}</em></button>
                 ))}
               </div>
+              {docs.kb_roots.length > 1 && (
+                <Select
+                  label="目录"
+                  icon="folder"
+                  value={rootFilter}
+                  onChange={setRootFilter}
+                  options={[
+                    { value: "", label: `全部目录（${docs.kb_roots.length} 个）` },
+                    ...docs.kb_roots.map((r) => ({
+                      value: r.path,
+                      label: `${r.path}/`,
+                      hint: `${r.kind === "ai" ? "AI 规则" : "文档"} · ${rootCounts.get(r.path) ?? 0} 篇`,
+                    })),
+                  ]}
+                />
+              )}
               {tags.length > 0 && <Select label="标签" icon="tag" value={tag} onChange={setTag} options={[{ value: "", label: "全部标签" }, ...tags.map(([t, n]) => ({ value: t, label: t, hint: `${n} 篇` }))]} />}
             </div>
             <div className="kb-list">
               {shown.length === 0 && <p className="sec-empty">{query ? `没有找到“${query}”` : "没有符合条件的条目"}</p>}
               {hits ? shown.map(row) : groups.map(([k, l]) => <div key={k} className="sec"><div className="sec-h">{CATS[k].label}<span className="sec-n">{l.length}</span></div>{l.map(row)}</div>)}
-              {(!docs.has_overview || !docs.has_changelog || !docs.has_agents_md) && (
-                <p className="kb-miss">缺少 {[!docs.has_overview && "项目速览", !docs.has_changelog && "变更记录", !docs.has_agents_md && "AGENTS.md"].filter(Boolean).join("、")}
-                  <button className="link" onClick={() => act(async () => { await api.scaffoldDocs(pid); await load(); })}>补齐</button></p>
+              {missingItems.length > 0 && (
+                <p className="kb-miss">缺少 {missingItems.join("、")}
+                  <button className="link" onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已补齐骨架", c.join("、") || "无需新建", "success"); await load(); })}>补齐骨架</button></p>
               )}
             </div>
           </div>
           <div className="docs-content">
-            {!cur ? <p className="muted center">docs/ 里还没有文档，点右上角“新建条目”开始</p> : (
+            {!cur ? <p className="muted center">已发现的目录里还没有 Markdown 文档，点右上角“新建条目”开始</p> : (
               <article className="kb-doc">
                 <header className="kb-h">
                   <span className="pill">{CATS[cur.category].label}</span>
+                  <span className={"kb-pol " + (POLICY_META[cur.policy]?.cls ?? "normal")} title={POLICY_META[cur.policy]?.tip}>{POLICY_META[cur.policy]?.label ?? "常规"}</span>
                   {cur.tags.map((t) => <button key={t} className="kb-tag" onClick={() => setTag(tag === t ? "" : t)}>#{t}</button>)}
-                  <span className="kb-path">docs/{cur.path} · {timeAgo(cur.updated_at)}</span>
+                  <span className="kb-path">{cur.path} · {timeAgo(cur.updated_at)}</span>
                   <span className="spacer" />
                   {draft === null ? <>
                     <button className="btn small" onClick={() => setForm("meta")}>属性</button>
@@ -160,16 +262,16 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 </header>
                 {draft === null && <Fresh e={cur} busy={busy}
                   onVerify={() => act(async () => { await api.kbVerify(pid, cur.path); await load(); toast("已标记核对", "核对记录写在文档头部，记得随代码提交", "success"); })}
-                  onDispatch={() => actions.go({ kind: "new", projectId: pid, prompt: `docs/${cur.path} 写成之后，这些关联代码有改动：${cur.freshness.changed.join("、")}。请对照当前代码核对这篇文档，原位更新不一致的内容；如果没有不一致，说明核对结论即可，不要改代码。` })} />}
+                  onDispatch={() => actions.go({ kind: "new", projectId: pid, prompt: `${cur.path} 写成之后，这些关联代码有改动：${cur.freshness.changed.join("、")}。请对照当前代码核对这篇文档，原位更新不一致的内容；如果没有不一致，说明核对结论即可，不要改代码。` })} />}
                 {draft !== null ? <textarea className="kb-edit" aria-label="编辑文档" autoFocus spellCheck={false} value={draft} onChange={(e) => setDraft(e.target.value)} /> : text !== null && <Markdown text={body(text)} />}
               </article>
             )}
           </div>
         </div>
       )}
-      {form && <EntryForm entry={form === "meta" ? cur : undefined} onClose={() => setForm(null)} onSubmit={async (m) => {
+      {form && <EntryForm entry={form === "meta" ? cur : undefined} roots={docs?.kb_roots ?? []} defaultRoot={rootFilter} onClose={() => setForm(null)} onSubmit={async (m) => {
         if (form === "meta" && cur) { await api.kbMeta(pid, cur.path, m); await load(); }
-        else if (await leave()) { const p = await api.kbCreate(pid, m); setQuery(""); setCat("all"); setTag(""); await load(p); toast("已新建条目", `docs/${p}`, "success"); }
+        else if (await leave()) { const p = await api.kbCreate(pid, m); setQuery(""); setCat("all"); setTag(""); setRootFilter(""); await load(p); toast("已新建条目", p, "success"); }
         setForm(null);
       }} />}
     </div>
@@ -194,17 +296,30 @@ function Fresh({ e, busy, onVerify, onDispatch }: { e: KbEntry; busy: boolean; o
   );
 }
 
-function EntryForm({ entry, onClose, onSubmit }: { entry?: KbEntry; onClose: () => void; onSubmit: (m: { category: string; title: string; tags: string[]; covers: string[] }) => Promise<void> }) {
+function EntryForm({
+  entry,
+  roots,
+  defaultRoot,
+  onClose,
+  onSubmit,
+}: {
+  entry?: KbEntry;
+  roots: KbRoot[];
+  defaultRoot: string;
+  onClose: () => void;
+  onSubmit: (m: { category: string; title: string; tags: string[]; covers: string[]; target_root?: string | null }) => Promise<void>;
+}) {
   const [category, setCategory] = useState<KbCategory>(entry?.category ?? "decision");
   const [title, setTitle] = useState("");
   const [tags, setTags] = useState(entry?.tags.join("，") ?? "");
   const [covers, setCovers] = useState(entry?.covers.join("\n") ?? "");
+  const [targetRoot, setTargetRoot] = useState(defaultRoot);
   const [busy, setBusy] = useState(false);
   const ok = !!entry || !!title.trim();
   const submit = async () => {
     if (!ok || busy) return;
     setBusy(true);
-    try { await onSubmit({ category, title, tags: words(tags), covers: words(covers) }); } catch (e) { toastError(e); } finally { setBusy(false); }
+    try { await onSubmit({ category, title, tags: words(tags), covers: words(covers), target_root: targetRoot || null }); } catch (e) { toastError(e); } finally { setBusy(false); }
   };
   return (
     <Dialog title={entry ? `属性：${entry.title}` : "新建条目"} onClose={onClose} actions={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!ok || busy} onClick={submit}>{entry ? "保存" : "按模板创建"}</button></>}>
@@ -215,6 +330,20 @@ function EntryForm({ entry, onClose, onSubmit }: { entry?: KbEntry; onClose: () 
           </button>
         ))}
       </div>
+      {!entry && roots.length > 1 && (
+        <label className="field">保存目录
+          <Select
+            label="保存目录"
+            icon="folder"
+            value={targetRoot}
+            onChange={setTargetRoot}
+            options={[
+              { value: "", label: "自动（规则/SOP 存 .ai/，其余存 docs/）" },
+              ...roots.map((r) => ({ value: r.path, label: `${r.path}/`, hint: r.kind === "ai" ? "AI 规则目录" : "文档目录" })),
+            ]}
+          />
+        </label>
+      )}
       {!entry && <label className="field">标题<input className="input" autoFocus value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} placeholder="一句话说清结论或主题" /></label>}
       <label className="field">标签<input className="input" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="用逗号分隔，例如：登录，支付" /></label>
       <label className="field">关联代码<textarea className="input" rows={3} value={covers} onChange={(e) => setCovers(e.target.value)} placeholder={"每行一个文件或目录，例如：\nsrc/auth/session.ts"} /></label>

@@ -102,7 +102,7 @@ fn survives_lost_cache_and_wiped_remote() {
     let (a, b) = (lab.device("a"), lab.device("b"));
     let id = add_task(&a);
     sync(&a);
-    std::fs::remove_dir_all(a.dir.join("repo")).unwrap();
+    std::fs::remove_dir_all(a.dir.lock().unwrap().join("repo")).unwrap();
     assert_eq!(sync(&a).pushed, 0, "缓存丢失后以远端为准，不重复推送");
     git::run(Path::new(&lab.remote()), &["update-ref", "-d", "refs/heads/main"]).unwrap();
     assert_eq!(sync(&a).pushed, 3, "远端清空后自动全量重推");
@@ -119,7 +119,7 @@ fn segments_roll_over() {
     }
     let n = sync(&a).pushed;
     let me = lock(&a.store).device_id().to_string();
-    let log = a.dir.join("repo/devices").join(me).join("log");
+    let log = a.dir.lock().unwrap().join("repo/devices").join(me).join("log");
     assert_eq!(list(&log, false).unwrap().len(), 2);
     assert_eq!(sync(&b).applied, n);
     add_task(&a);

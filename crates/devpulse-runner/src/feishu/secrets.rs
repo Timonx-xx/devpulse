@@ -103,16 +103,25 @@ struct VaultEnvelope {
 }
 
 pub struct SecretVault {
-    dir: PathBuf,
+    dir: Mutex<PathBuf>,
     lock: Mutex<()>,
 }
 
 impl SecretVault {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
-            dir: data_dir.into(),
+            dir: Mutex::new(data_dir.into()),
             lock: Mutex::new(()),
         }
+    }
+
+    pub fn set_data_dir(&self, data_dir: impl Into<PathBuf>) {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        *self.dir.lock().unwrap_or_else(|e| e.into_inner()) = data_dir.into();
+    }
+
+    fn current_dir(&self) -> PathBuf {
+        self.dir.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -127,11 +136,11 @@ impl SecretVault {
     }
 
     fn vault_path(&self) -> PathBuf {
-        self.dir.join(VAULT_FILE)
+        self.current_dir().join(VAULT_FILE)
     }
 
     fn key_path(&self) -> PathBuf {
-        self.dir.join(KEY_FILE)
+        self.current_dir().join(KEY_FILE)
     }
 
     pub fn load(&self) -> Result<FeishuSecrets, String> {
@@ -216,7 +225,8 @@ impl SecretVault {
     }
 
     fn save_unlocked(&self, secrets: &FeishuSecrets) -> Result<(), String> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+        let dir = self.current_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
         let mut pt = serde_json::to_vec(secrets).map_err(|e| format!("序列化凭据失败：{e}"))?;
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| format!("生成随机数失败：{e}"))?;

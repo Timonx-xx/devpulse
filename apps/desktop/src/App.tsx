@@ -1,6 +1,6 @@
-import { useEffect, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, onEngineEvent } from "./api";
+import { api, onEngineEvent, type StorageInfo } from "./api";
 import { actions, dismissToast, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
@@ -23,8 +23,21 @@ export default function App() {
   const sideW = useLayout((l) => l.width);
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
+  const [storageWarn, setStorageWarn] = useState<StorageInfo | null>(null);
 
   useEffect(() => layout.endPeek(), [view]);
+
+  useEffect(() => {
+    const checkStorage = () => {
+      api.storageInfo().then((info) => {
+        const dismissed = localStorage.getItem("dp.dismissCDrive") === info.data_dir;
+        setStorageWarn(info.should_prompt_location && !dismissed ? info : null);
+      }).catch(() => {});
+    };
+    checkStorage();
+    window.addEventListener("dp-storage-changed", checkStorage);
+    return () => window.removeEventListener("dp-storage-changed", checkStorage);
+  }, []);
 
   useEffect(() => {
     actions.refresh().catch(() => {});
@@ -97,6 +110,16 @@ export default function App() {
       <Sidebar />
       <section className="content">
         {engineMessage && <div className="banner warn"><Icon name="alert" />{engineMessage}</div>}
+        {storageWarn && (
+          <div className="banner warn">
+            <Icon name="alert" />
+            <span className="banner-t">
+              当前数据目录位于 C 盘（<code>{storageWarn.data_dir}</code>），建议迁移到其他磁盘以节省系统盘空间。
+            </span>
+            <button className="btn small primary" onClick={() => actions.go({ kind: "settings", pane: "storage" })}>去设置迁移</button>
+            <button className="btn small" onClick={() => { localStorage.setItem("dp.dismissCDrive", storageWarn.data_dir); setStorageWarn(null); }}>暂不提示</button>
+          </div>
+        )}
         {page}
       </section>
       <SideResizer />

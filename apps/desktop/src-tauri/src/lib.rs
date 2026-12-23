@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, capsule, catalog, codex, git, knowledge, project, quota};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, capsule, catalog, codex, git, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State};
@@ -18,7 +18,9 @@ use tauri_plugin_notification::NotificationExt;
 
 pub struct AppState {
     engine: Arc<Engine>,
-    data_dir: PathBuf,
+    config_dir: PathBuf,
+    default_data_dir: PathBuf,
+    from_env: bool,
     hub: hub::HubClient,
 }
 
@@ -47,9 +49,81 @@ fn app_info(st: State<'_, AppState>) -> AppInfo {
     AppInfo {
         version: env!("CARGO_PKG_VERSION"),
         device_id: store(&st).device_id().to_string(),
-        data_dir: st.data_dir.to_string_lossy().into_owned(),
+        data_dir: st.engine.data_dir().to_string_lossy().into_owned(),
         os: std::env::consts::OS,
     }
+}
+
+#[tauri::command]
+async fn storage_info(st: State<'_, AppState>) -> CmdResult<storage::StorageInfo> {
+    let config_dir = st.config_dir.clone();
+    let default_dir = st.default_data_dir.clone();
+    let active_dir = st.engine.data_dir();
+    let from_env = st.from_env;
+    tauri::async_runtime::spawn_blocking(move || storage::storage_info(&config_dir, &default_dir, &active_dir, from_env))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn storage_migrate(
+    st: State<'_, AppState>,
+    sync_svc: State<'_, sync::Handle>,
+    feishu_svc: State<'_, feishu::Handle>,
+    target_dir: String,
+    migrate_existing: bool,
+    cleanup_old: bool,
+) -> CmdResult<storage::MigrationReport> {
+    if st.engine.has_active_turns() {
+        return Err("当前有任务正在运行或等待审批，请等待结束或停止后再迁移数据目录".into());
+    }
+    let _gate = st.engine.lock_workspace_exclusive().await;
+    if st.engine.has_active_turns() {
+        return Err("当前有任务正在运行或等待审批，请等待结束或停止后再迁移数据目录".into());
+    }
+    // 停止空闲 codex 进程，避免旧工作区或线程残留
+    st.engine.shutdown().await;
+
+    let engine = st.engine.clone();
+    let config_dir = st.config_dir.clone();
+    let default_dir = st.default_data_dir.clone();
+    let old_dir = engine.data_dir();
+    let from_env = st.from_env;
+    let target = PathBuf::from(target_dir.trim());
+    let sync_h = sync_svc.inner().clone();
+    let feishu_h = feishu_svc.inner().clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store_guard = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+        let (new_store, mut report) = storage::prepare_migration(
+            &store_guard,
+            &config_dir,
+            &default_dir,
+            &old_dir,
+            &target,
+            from_env,
+            migrate_existing,
+        )?;
+        let new_path = PathBuf::from(&report.new_dir);
+        let old_path = PathBuf::from(&report.old_dir);
+        // 替换内存中的 SQLite 连接并释放旧连接句柄（Windows 上清理旧文件前必须释放句柄）
+        let old_store = std::mem::replace(&mut *store_guard, new_store);
+        drop(old_store);
+        drop(store_guard);
+
+        engine.set_data_dir(new_path.clone());
+        sync_h.set_data_dir(&new_path);
+        feishu_h.set_data_dir(&new_path);
+
+        if cleanup_old && migrate_existing {
+            let clean_warns = storage::cleanup_old_artifacts(&old_path);
+            report.cleaned_old = clean_warns.is_empty();
+            report.warnings.extend(clean_warns);
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -88,7 +162,14 @@ fn add_project(st: State<'_, AppState>, path: String) -> CmdResult<ProjectView> 
     let root = git::toplevel(&p).unwrap_or(p);
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "项目".into());
     let remote = git::remote_url(&root);
-    store(&st).add_project(&name, &root.to_string_lossy(), remote.as_deref()).map_err(err)
+    let view = store(&st).add_project(&name, &root.to_string_lossy(), remote.as_deref()).map_err(err)?;
+    if st.engine.settings().auto_scaffold_kb {
+        let ds = project::docs_state(&root);
+        if !ds.has_docs_dir || !ds.has_ai_dir {
+            let _ = project::scaffold_docs(&root, &name);
+        }
+    }
+    Ok(view)
 }
 
 #[tauri::command]
@@ -138,12 +219,12 @@ async fn kb_search(st: State<'_, AppState>, id: String, query: String) -> CmdRes
 /// 预览：按这段描述派活会附带哪些条目。
 #[tauri::command]
 async fn kb_match(st: State<'_, AppState>, id: String, prompt: String) -> CmdResult<Vec<knowledge::Entry>> {
-    with_docs(&st, &id, move |r| Ok(knowledge::relevant(r, &prompt, 4))).await
+    with_docs(&st, &id, move |r| Ok(knowledge::relevant(r, &prompt, 6))).await
 }
 
 #[tauri::command]
-async fn kb_create(st: State<'_, AppState>, id: String, category: String, title: String, tags: Vec<String>, covers: Vec<String>) -> CmdResult<String> {
-    with_docs(&st, &id, move |r| knowledge::create(r, &category, &title, &tags, &covers)).await
+async fn kb_create(st: State<'_, AppState>, id: String, category: String, title: String, tags: Vec<String>, covers: Vec<String>, target_root: Option<String>) -> CmdResult<String> {
+    with_docs(&st, &id, move |r| knowledge::create_in(r, target_root.as_deref(), &category, &title, &tags, &covers)).await
 }
 
 #[tauri::command]
@@ -183,7 +264,7 @@ async fn attach_inspect(paths: Vec<String>) -> Vec<Result<attach::Attachment, St
 /// 粘贴的图片没有路径，先存进数据目录。
 #[tauri::command]
 async fn attach_paste(st: State<'_, AppState>, name: String, data: String) -> CmdResult<attach::Attachment> {
-    attach::stash(&st.data_dir, &name, &data)
+    attach::stash(&st.engine.data_dir(), &name, &data)
 }
 
 #[tauri::command]
@@ -507,9 +588,10 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let data_dir = std::env::var_os("DEVPULSE_DATA_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| app.path().app_data_dir().expect("app data dir"));
+            let default_data_dir = app.path().app_data_dir().expect("app data dir");
+            let config_dir = app.path().app_config_dir().unwrap_or_else(|_| default_data_dir.clone());
+            let resolved = storage::resolve_data_dir(&config_dir, &default_data_dir);
+            let data_dir = resolved.active_dir.clone();
             std::fs::create_dir_all(&data_dir)?;
             let store = Store::open(data_dir.join("devpulse.db")).map_err(|e| Box::new(std::io::Error::other(e.to_string())))?;
             let store = Arc::new(Mutex::new(store));
@@ -523,11 +605,19 @@ pub fn run() {
             let feishu_svc: feishu::Handle = Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
             feishu::spawn_poll_loop(app.handle().clone(), feishu_svc.clone());
             app.manage(feishu_svc);
-            app.manage(AppState { engine, data_dir, hub });
+            app.manage(AppState {
+                engine,
+                config_dir,
+                default_data_dir: resolved.default_dir,
+                from_env: resolved.from_env,
+                hub,
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            storage_info,
+            storage_migrate,
             codex_probe,
             get_settings,
             save_settings,

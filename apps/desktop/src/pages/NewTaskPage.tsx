@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type CodexProbe, type DocsState, type KbEntry } from "../api";
-import { actions, toast, toastError, useStore } from "../store";
+import { actions, getState, toast, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
+import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { ModelPicker, useModels } from "../components/ModelPicker";
@@ -15,9 +16,26 @@ export async function addProjectFlow(): Promise<string | null> {
   const dir = await open({ directory: true, multiple: false, title: "选择项目目录（git 仓库）" });
   if (!dir || Array.isArray(dir)) return null;
   try {
+    const settings = getState().settings ?? await api.getSettings().catch(() => null);
     const p = await api.addProject(dir);
     await actions.refreshProjects();
+    if (settings?.auto_scaffold_kb) {
+      toast("已添加项目", `${p.name}（已按设置自动检查并补齐 .ai 与 docs 骨架）`, "success");
+      return p.id;
+    }
     toast("已添加项目", p.name, "success");
+    const ds = await api.projectDocs(p.id).catch(() => null);
+    if (ds && (!ds.has_docs_dir || !ds.has_ai_dir)) {
+      const ok = await confirmDialog(
+        `为 ${p.name} 创建 .ai 与 docs 骨架？`,
+        <p>检测到该项目缺少 <code>.ai/</code> 或 <code>docs/</code> 目录。是否立即创建规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与文档骨架？（不会覆盖已有文件；也可在“设置 → 规范与知识库”开启自动创建）</p>,
+        { okText: "创建骨架" },
+      );
+      if (ok) {
+        const created = await api.scaffoldDocs(p.id);
+        if (created.length) toast("已创建 .ai 与 docs 骨架", created.join("、"), "success");
+      }
+    }
     return p.id;
   } catch (e) {
     toastError(e, "添加项目失败");
@@ -52,6 +70,7 @@ export function NewTaskPage({
   const settings = useStore((s) => s.settings);
   const att = useAttachments();
   const [docs, setDocs] = useState<DocsState | null>(null);
+  const autoScaffolded = useRef(new Set<string>());
 
   useEffect(() => {
     if (!probeCache) api.codexProbe().then((p) => { probeCache = p; setProbe(p); }).catch(() => {});
@@ -61,8 +80,26 @@ export function NewTaskPage({
   }, [projects, projectId]);
   useEffect(() => {
     setDocs(null);
-    if (projectId && !scratch) api.projectDocs(projectId).then(setDocs).catch(() => {});
-  }, [projectId, scratch]);
+    if (!projectId || scratch) return;
+    let off = false;
+    api.projectDocs(projectId).then(async (d) => {
+      if (off) return;
+      if (!d.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(projectId)) {
+        autoScaffolded.current.add(projectId);
+        try {
+          const created = await api.scaffoldDocs(projectId);
+          if (created.length) toast("已自动创建 .ai 与 docs 骨架", created.join("、"), "success");
+          const next = await api.projectDocs(projectId);
+          if (!off) setDocs(next);
+          return;
+        } catch {
+          /* 忽略自动创建失败，退回提示条 */
+        }
+      }
+      setDocs(d);
+    }).catch(() => {});
+    return () => { off = true; };
+  }, [projectId, scratch, settings?.auto_scaffold_kb]);
 
   // 输入停顿后预览会附带哪些知识库条目
   useEffect(() => {
@@ -155,17 +192,17 @@ export function NewTaskPage({
             <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
           </div>
         )}
-        {docs && !docs.has_docs_dir && (
+        {docs && (!docs.has_docs_dir || !docs.has_ai_dir) && (
           <div className="banner info">
             <Icon name="book" />
-            <span className="banner-t">该项目还没有 <code>docs/</code> 目录。创建后可作为知识库检索，派活时自动附带相关内容。</span>
+            <span className="banner-t">该项目缺少 {!docs.has_ai_dir && !docs.has_docs_dir ? <><code>.ai/</code> 与 <code>docs/</code></> : !docs.has_ai_dir ? <code>.ai/</code> : <code>docs/</code>} 目录。创建骨架可生成规则入口、SOP 模板与项目速览，派活时自动高权重注入规则与 SOP。</span>
             <button className="btn small" onClick={async () => {
               try {
                 const created = await api.scaffoldDocs(projectId);
-                toast("已创建文档骨架", created.join("、") || "无需新建", "success");
+                toast("已创建 .ai 与 docs 骨架", created.join("、") || "无需新建", "success");
                 setDocs(await api.projectDocs(projectId));
               } catch (e) { toastError(e); }
-            }}>创建 docs/</button>
+            }}>创建 .ai 与 docs 骨架</button>
           </div>
         )}
         {scratch && <p className="nt-note">临时会话在独立临时目录中运行，不进入同步；关闭即删除目录与记录，回合结束后可转为正式任务并保留文件。</p>}
@@ -184,7 +221,13 @@ export function NewTaskPage({
           />
           {kb.length > 0 && (
             <div className="kb-used"><Icon name="book" size={14} />将附带
-              {kb.map((e) => <span key={e.path} title={`docs/${e.path}${e.freshness.state === "stale" ? "（可能过期，会一并提醒 AI 核对）" : ""}`}>{e.freshness.state === "stale" && <i className="dot dot-w" />}{e.title}</span>)}
+              {kb.map((e) => (
+                <span key={e.path} title={`${e.path}${e.policy === "priority" ? "（高权重注入）" : e.policy === "demoted" ? "（变更流水降权）" : ""}${e.freshness.state === "stale" ? " · 可能过期" : ""}`}>
+                  {e.freshness.state === "stale" && <i className="dot dot-w" />}
+                  {e.policy === "priority" && <em className="kb-pol priority">高权重</em>}
+                  {e.title}
+                </span>
+              ))}
             </div>
           )}
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 看不了图片，请换一个模型或移除图片</p>}

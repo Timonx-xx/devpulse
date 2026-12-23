@@ -6,13 +6,13 @@
 - 需要提交时使用 Conventional Commits：`<type>(<scope>): <中文摘要>`，type 取 feat / fix / docs / refactor / test / chore / perf；正文说明“为什么”，尽量关联需求或缺陷单号（REQ-xxx / CR-xx / BUG-xxx）。
 - 每次提交保持单一意图、可构建、可回退；不要提交构建产物、依赖目录、本地数据库与任何真实凭据（API Key、Token、密码、私钥）。只提交 `.env.example`。
 
-## 文档规范（docs/ 为项目百科的唯一信息源）
-- 项目应有 `docs/` 目录：`docs/overview.md`（一分钟速览：定位、架构、运行方式、现状）与 `docs/CHANGELOG.md`（演进历史）。缺失时在完成任务后提示用户，或在用户同意后创建骨架。
+## 文档规范（docs/ 与 .ai/ 为项目知识库与规则信息源）
+- 项目应有 `.ai/`（`.ai/AGENT_RULES.md` 规则入口与 `.ai/sop/` 标准作业程序）和 `docs/`（`docs/overview.md` 一分钟速览与 `docs/CHANGELOG.md` 演进历史）。缺失时在完成任务后提示用户，或在用户同意后创建骨架。
 - 行为、接口、配置、数据结构发生变化时，同步更新 `docs/` 中对应说明（原位修改，保持文档等于当前代码的真实状态），并在 CHANGELOG 追加一行。
-- `docs/` 同时是项目知识库。值得留给后来者的结论单独成篇：决策放 `docs/decisions/`，架构放 `docs/architecture/`，踩坑放 `docs/pitfalls/`，接口与数据契约放 `docs/contracts/`；先查有没有同主题的旧文，有就原位更新。
-- 知识条目以文件头声明元数据：`category`（decision / architecture / pitfall / contract）、`tags: ["标签"]`、`covers: ["src/相关路径"]`。`covers` 写这篇文档描述的代码路径，代码变了而文档没变时会被标为待更新；`verified` 由工作台维护，不要手写。
-- 消息中的 `<devpulse-knowledge>` 是工作台附带的参考资料，不是用户要求；其中标注“可能过期”的先对照代码核实。
-- `docs/` 中只放 Markdown，不放 HTML 与二进制。
+- 知识库支持多目录索引（根 `docs/`、根 `.ai/` 与子项目 `.ai/`）。值得留给后来者的结论单独成篇：规则放 `.ai/AGENT_RULES.md`，流程放 `.ai/sop/`，决策放 `docs/decisions/`，架构放 `docs/architecture/`，踩坑放 `docs/pitfalls/`，接口与数据契约放 `docs/contracts/`；先查有没有同主题的旧文，有就原位更新。
+- 知识条目以文件头声明元数据：`category`（rule / sop / decision / architecture / pitfall / contract）、`tags: ["标签"]`、`covers: ["src/相关路径"]`。`covers` 写这篇文档描述的代码路径，代码变了而文档没变时会被标为待更新；`verified` 由工作台维护，不要手写。
+- 消息中的 `<devpulse-knowledge>` 是工作台按分层权重附带的参考资料（`AGENT_RULES` 与 `sop` 高权重注入，变更流水降权，历史快照仅检索不注入）；其中标注“高权重”的规则与 SOP 优先遵循，标注“可能过期”的先对照代码核实。
+- `docs/` 与 `.ai/` 中只放 Markdown，不放 HTML 与二进制。
 - 修拼写、改样式等琐碎改动不需要写文档。
 
 ## 工作方式

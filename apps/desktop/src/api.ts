@@ -27,10 +27,14 @@ export interface Turn {
 export interface TurnItem {
   id: string; session_id: string; turn_id: string; seq: number; kind: ItemKind; payload: any; created_at: number;
 }
-export type KbCategory = "decision" | "architecture" | "pitfall" | "contract" | "guide";
-/** 知识库条目（docs/ 下的一篇 Markdown）。 */
+export type KbCategory = "rule" | "sop" | "decision" | "architecture" | "pitfall" | "contract" | "guide";
+export type KbPolicy = "priority" | "normal" | "demoted" | "search_only";
+export interface KbRoot { path: string; kind: "docs" | "ai" | string; scope: string }
+/** 知识库条目（docs/ 与根/子项目 .ai/ 下的一篇 Markdown）。 */
 export interface KbEntry {
-  path: string; title: string; category: KbCategory; tags: string[]; covers: string[]; inferred: boolean; summary: string; updated_at: number; verified: string | null;
+  path: string; root: string; source_kind: string; scope: string;
+  title: string; category: KbCategory; policy: KbPolicy; weight: number;
+  tags: string[]; covers: string[]; inferred: boolean; summary: string; updated_at: number; verified: string | null;
   freshness: { state: "fresh" | "stale" | "unlinked" | "unknown"; changed: string[] };
 }
 export interface KbHit { path: string; line: number | null; snippet: string }
@@ -61,7 +65,14 @@ export interface CodexProbe {
   found: boolean; binary_path: string | null; native: boolean; version: string | null; app_server_ok: boolean;
   account_type: string | null; plan_type: string | null; logged_in: boolean; error: string | null; elapsed_ms: number;
 }
-export interface EngineSettings { mode: "supervised" | "auto" | "full_access"; model: string | null; effort: string | null; extra_instructions: string | null; knowledge_off: boolean }
+export interface EngineSettings {
+  mode: "supervised" | "auto" | "full_access";
+  model: string | null;
+  effort: string | null;
+  extra_instructions: string | null;
+  knowledge_off: boolean;
+  auto_scaffold_kb: boolean;
+}
 export interface BranchInfo {
   name: string; remote: boolean; current: boolean; upstream: string | null; ahead: number; behind: number;
   head: string; subject: string; committed_at: number; merged: boolean; checked_out: boolean;
@@ -74,7 +85,18 @@ export interface RepoStatus {
 export interface GitOverview { path: string; status: RepoStatus; branches: BranchInfo[]; commits: CommitInfo[] }
 export interface OpResult { needs_force: boolean; ok: boolean; message: string; undo_ref: string | null; conflicts: string[]; details?: string[] }
 export interface HookFinding { level: "warn" | "block"; rule: string; message: string }
-export interface DocsState { has_docs_dir: boolean; has_overview: boolean; has_changelog: boolean; has_agents_md: boolean; files: string[] }
+export interface DocsState {
+  has_docs_dir: boolean;
+  has_ai_dir: boolean;
+  has_kb_dirs: boolean;
+  has_overview: boolean;
+  has_changelog: boolean;
+  has_agents_md: boolean;
+  has_agent_rules: boolean;
+  has_sop: boolean;
+  kb_roots: KbRoot[];
+  files: string[];
+}
 export interface HubState { url: string | null; connected: boolean; user: any }
 export interface CapsuleProject { name: string; remote_url?: string | null }
 export interface CapsuleCommit { hash: string; short: string; author: string; committed_at: number; subject: string }
@@ -120,6 +142,35 @@ export interface SyncStatus {
 }
 export interface SyncReport { pushed: number; applied: number; kept_local: number; rejected: number; warnings: string[] }
 export interface AppInfo { version: string; device_id: string; data_dir: string; os: string }
+export interface DataDirUsage {
+  total_bytes: number;
+  total_files: number;
+  db_bytes: number;
+  worktrees_bytes: number;
+  attachments_bytes: number;
+  other_bytes: number;
+}
+export interface StorageInfo {
+  data_dir: string;
+  default_dir: string;
+  configured_dir: string | null;
+  from_env: boolean;
+  on_c_drive: boolean;
+  should_prompt_location: boolean;
+  suggested_dir: string | null;
+  usage: DataDirUsage;
+}
+export interface MigrationReport {
+  old_dir: string;
+  new_dir: string;
+  migrated: boolean;
+  cleaned_old: boolean;
+  copied_files: number;
+  copied_bytes: number;
+  rewritten_sessions: number;
+  repaired_worktrees: number;
+  warnings: string[];
+}
 
 export type FeishuDocType = "docx" | "bitable" | "sheet" | "wiki";
 export type FeishuDocKind = "buglist" | "requirement" | "doc";
@@ -189,6 +240,9 @@ export type EngineEvent =
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
+  storageInfo: () => invoke<StorageInfo>("storage_info"),
+  storageMigrate: (targetDir: string, migrateExisting: boolean, cleanupOld: boolean) =>
+    invoke<MigrationReport>("storage_migrate", { targetDir, migrateExisting, cleanupOld }),
   codexProbe: () => invoke<CodexProbe>("codex_probe"),
   codexModels: (refresh = false) => invoke<ModelInfo[]>("codex_models", { refresh }),
   codexQuota: () => invoke<Quota>("codex_quota"),
@@ -206,7 +260,8 @@ export const api = {
   kbList: (id: string) => invoke<KbEntry[]>("kb_list", { id }),
   kbSearch: (id: string, query: string) => invoke<KbHit[]>("kb_search", { id, query }),
   kbMatch: (id: string, prompt: string) => invoke<KbEntry[]>("kb_match", { id, prompt }),
-  kbCreate: (id: string, m: { category: string; title: string; tags: string[]; covers: string[] }) => invoke<string>("kb_create", { id, ...m }),
+  kbCreate: (id: string, m: { category: string; title: string; tags: string[]; covers: string[]; target_root?: string | null }) =>
+    invoke<string>("kb_create", { id, category: m.category, title: m.title, tags: m.tags, covers: m.covers, targetRoot: m.target_root ?? null }),
   kbSave: (id: string, path: string, content: string, expected: string) => invoke<void>("kb_save", { id, path, content, expected }),
   kbMeta: (id: string, path: string, m: { category: string; tags: string[]; covers: string[] }) => invoke<void>("kb_meta", { id, path, ...m }),
   kbVerify: (id: string, path: string) => invoke<void>("kb_verify", { id, path }),
