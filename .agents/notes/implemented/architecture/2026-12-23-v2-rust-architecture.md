@@ -54,6 +54,11 @@ date: 2026-12-23
 - 个人版直连：`devpulse-runner::feishu::FeishuService` 支持本机回环 OAuth 授权（默认 `http://127.0.0.1:17879/feishu/oauth/callback`，180 秒超时、单次 state 校验，附手动粘贴回调 URL/授权码兜底）、后台本地轮询（枚举多维表 Base 全部子表与电子表格工作表、解析 `docx` / `bitable` / `sheet` / `wiki`、收割多维表人员映射并结合 `/contact/v3/users/batch` 解析 `@ou_...` 为真实人名、按绑定 `open_id` 精确识别评论/富文本 `@提及` 与跟进人指派）、自动同步全部子表正文进项目知识库 `docs/feishu/*.md`（内容哈希去重），以及条目按子表分组展示并一键带所属子表/状态/跟进人/原文链接完整上下文转 DevPulse 任务。
 - 团队版预留：`devpulse-hub` 新增 `feishu_member_bindings` / `feishu_oauth_states` / `feishu_webhook_events` 与 `/api/feishu/{capabilities,oauth/start,oauth/callback,oauth/binding,events/callback}`，支持 `url_verification`、`X-Lark-Signature` 验签、`event_id` 幂等去重与按绑定 `open_id` 路由进 `/api/events`；配置指南见 `docs/feishu-docs.md`。
 
+## PDS MCP 可选只读数据源契约
+- 定位与零影响边界：`devpulse-runner::pds` 将 PDS 降级为可选只读 MCP 数据源插件，**绝不参与登录鉴权**；非敏感配置存于本地 `meta["pds_mcp_config"]`（不进 `change_log` 与多设备同步），默认关闭，关闭时对 `app-server` 参数、环境变量与提示词零影响。
+- 跨平台凭据隔离：Unix 默认走独立 Encrypt-then-MAC 保险箱（`.pds-vault.enc` / `.pds-vault.key`，0600，`zeroize`，支持切换环境变量）；Windows 强制走系统环境变量（默认 `DEVPULSE_PDS_MCP_TOKEN`，实时读取 User/Machine 注册表环境变量，绝不落盘），设置页提供一键打开 Windows 系统环境变量窗口（`rundll32.exe sysdm.cpl,EditEnvironmentVariables`）及变量名/值/PowerShell 命令复制助手。
+- 只读优先与派活注入：`probe_mcp_endpoint` 兼容 Streamable HTTP JSON 与 SSE 响应，按 MCP `annotations` 与动词分类过滤写/发布/鉴权工具；派活时通过 `AppServer::spawn_with_options` 注入 `-c mcp_servers.<name>.{enabled,url,bearer_token_env_var,enabled_tools}`（命令行绝不含令牌明文，令牌仅经子进程环境变量内存传递）与精简 `developerInstructions`；配置或环境变量变化后，空闲时按配置指纹平滑回收旧 `app-server`（`Arc::ptr_eq` 防止竞态误清），下次派活自动以新配置重启并 `thread/resume`。契约见 `docs/pds-mcp.md`。
+
 ## GitHub 私有仓同步契约
 - 领域层 `devpulse-core::sync`，传输层 `devpulse-runner::sync`，桌面壳每 120 秒一轮（失败指数退避）。教程见 `docs/github-sync.md`。
 - 导出是**结构化白名单**，不做自由文本脱敏：标题、提示词、回复、failure_message、remote_url、路径、自定义分支一律不出本机；

@@ -53,6 +53,25 @@ pub struct AppServer {
     child: Mutex<Child>,
 }
 
+/// `codex app-server` 启动附加选项（用于注入可选 MCP 插件配置与子进程环境变量）。
+#[derive(Default)]
+pub struct SpawnOptions {
+    /// 附加 CLI 参数（例如 `-c mcp_servers.pds.url=...`，绝不携带令牌明文）。
+    pub extra_args: Vec<String>,
+    /// 仅传给子进程的环境变量（例如 `DEVPULSE_PDS_MCP_TOKEN`）。
+    pub extra_env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for SpawnOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.extra_env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("SpawnOptions")
+            .field("extra_args", &self.extra_args)
+            .field("extra_env_keys", &keys)
+            .finish()
+    }
+}
+
 const REFUSED_SERVER_METHODS: &[&str] = &["account/chatgptAuthTokens/refresh", "attestation/generate"];
 
 impl AppServer {
@@ -61,14 +80,27 @@ impl AppServer {
         bin: &CodexBinary,
         cwd: Option<&Path>,
     ) -> Result<(Arc<AppServer>, Value, mpsc::UnboundedReceiver<Inbound>), RpcError> {
+        Self::spawn_with_options(bin, cwd, SpawnOptions::default()).await
+    }
+
+    /// 带可选附加参数与环境变量启动 `codex app-server`。
+    pub async fn spawn_with_options(
+        bin: &CodexBinary,
+        cwd: Option<&Path>,
+        opts: SpawnOptions,
+    ) -> Result<(Arc<AppServer>, Value, mpsc::UnboundedReceiver<Inbound>), RpcError> {
         let mut cmd = Command::new(&bin.path);
         cmd.arg("app-server")
+            .args(&opts.extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .env("PATH", bin.path_env());
         for (k, v) in &bin.env {
+            cmd.env(k, v);
+        }
+        for (k, v) in &opts.extra_env {
             cmd.env(k, v);
         }
         if let Some(c) = cwd {

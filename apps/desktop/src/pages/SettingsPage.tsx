@@ -9,12 +9,13 @@ import { confirmDialog } from "../components/Modals";
 import { Toolbar } from "../components/Toolbar";
 import { addProjectFlow } from "./NewTaskPage";
 import { FeishuSection } from "./FeishuSection";
+import { PdsSection } from "./PdsSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "engine" | "prompt" | "projects" | "feishu" | "sync" | "about";
+type Pane = "general" | "engine" | "prompt" | "projects" | "feishu" | "pds" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观", "overview"], ["engine", "执行引擎", "terminal"], ["prompt", "规范与知识库", "book"],
-  ["projects", "项目", "folder"], ["feishu", "飞书文档", "link"], ["sync", "多设备同步", "device"], ["about", "关于", "alert"],
+  ["projects", "项目", "folder"], ["feishu", "飞书文档", "link"], ["pds", "PDS MCP", "tool"], ["sync", "多设备同步", "device"], ["about", "关于", "alert"],
 ];
 let lastPane: Pane = "general";
 
@@ -38,6 +39,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
     feishu: <FeishuSection />,
+    pds: <PdsSection />,
     sync: <SyncSection />,
     about: <About />,
   };
