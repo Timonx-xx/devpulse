@@ -4,6 +4,7 @@ import { actions, toast, toastError, useStore } from "../store";
 import { setTheme, useTheme, type ThemePref } from "../theme";
 import { Group, Row } from "../components/Form";
 import { Icon, type IconName } from "../components/Icon";
+import { ModelPicker } from "../components/ModelPicker";
 import { confirmDialog } from "../components/Modals";
 import { Toolbar } from "../components/Toolbar";
 import { addProjectFlow } from "./NewTaskPage";
@@ -16,8 +17,8 @@ const PANES: [Pane, string, IconName][] = [
 ];
 let lastPane: Pane = "general";
 
-export function SettingsPage() {
-  const [pane, setPane] = useState<Pane>(lastPane);
+export function SettingsPage({ initial }: { initial?: string }) {
+  const [pane, setPane] = useState<Pane>(() => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : lastPane));
   const [s, setS] = useState<EngineSettings | null>(null);
   const saved = useRef("");
   useEffect(() => {
@@ -28,11 +29,11 @@ export function SettingsPage() {
     setS(next);
     const key = JSON.stringify(next);
     if (key === saved.current) return;
-    try { await api.saveSettings(next); saved.current = key; toast("已保存", "对之后的新会话生效", "success"); } catch (e) { toastError(e); }
+    try { await actions.saveSettings(next); saved.current = key; toast("已保存", "从下一次派活起生效", "success"); } catch (e) { toastError(e); }
   };
   const view: Record<Pane, ReactNode> = {
     general: <Look />,
-    engine: s && <Engine s={s} setS={setS} save={save} />,
+    engine: s && <Engine s={s} save={save} />,
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
     sync: <SyncSection />,
@@ -71,7 +72,7 @@ function Look() {
 
 interface Edit { s: EngineSettings; setS: (s: EngineSettings) => void; save: (s: EngineSettings) => void }
 
-function Engine({ s, setS, save }: Edit) {
+function Engine({ s, save }: Omit<Edit, "setS">) {
   const [probe, setProbe] = useState<CodexProbe | null>(null);
   const [probing, setProbing] = useState(false);
   const run = () => { setProbing(true); api.codexProbe().then(setProbe).catch(toastError).finally(() => setProbing(false)); };
@@ -105,9 +106,7 @@ function Engine({ s, setS, save }: Edit) {
         </div>
       </Group>
       <Group title="模型">
-        <Row label="默认模型" desc="留空则由 codex 决定">
-          <input className="input" aria-label="默认模型" value={s.model ?? ""} placeholder="由 codex 决定" onChange={(e) => setS({ ...s, model: e.target.value || null })} onBlur={() => save({ ...s, model: s.model?.trim() || null })} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
-        </Row>
+        <Row label="模型与推理强度" desc="列表来自 codex，也可以在输入框旁随时切换"><ModelPicker value={s} onChange={(v) => save({ ...s, ...v })} /></Row>
       </Group>
     </>
   );

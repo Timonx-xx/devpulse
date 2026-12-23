@@ -1,11 +1,13 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { api, timeAgo, type CodexProbe, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
-import { actions, toastError, useStore, type Live } from "../store";
+import { api, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
+import { actions, onPulse, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
 import { Avatar, STATUS_TEXT } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
+import { Limits } from "../overview/Limits";
+import { effortLabel, modelName, useModels } from "../components/ModelPicker";
 import { Usage } from "../overview/Usage";
 import { addProjectFlow } from "./NewTaskPage";
 
@@ -57,10 +59,13 @@ function LiveView() {
   const devices = useStore((s) => s.devices);
   const localId = useStore((s) => s.deviceId);
   const live = useStore((s) => s.live);
+  const settings = useStore((s) => s.settings);
+  const { models } = useModels();
   const [hub, setHub] = useState<HubState | null>(null);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [team, setTeam] = useState<any[]>([]);
   const [pick, setPick] = useState<Pick>(null);
+  useEffect(() => onPulse((p) => { if (p.kind === "sync") api.syncStatus().then(setSync).catch(() => {}); }), []);
   useEffect(() => {
     api.syncStatus().then(setSync).catch(() => {});
     api.hubState().then((h) => {
@@ -74,7 +79,7 @@ function LiveView() {
   const attention = tasks.filter((t) => t.status === "attention");
   const working = shown.filter((t) => t.status === "active");
   const done = shown.filter((t) => t.status === "done").slice(0, 5);
-  const now = useNow(working.length > 0);
+  const now = useNow(tasks.some((t) => t.status === "active"));
   const place = (t: Task) => {
     const b = briefs[t.id];
     return [t.scratch ? "临时会话" : projects.find((p) => p.id === t.project_id)?.name ?? "独立任务", b && devices[b.exec_device], b?.branch].filter(Boolean).join(" · ");
@@ -87,13 +92,6 @@ function LiveView() {
     const m = mates.get(t.user_id) ?? { id: t.user_id, name: t.display_name ?? "?", n: 0 };
     mates.set(t.user_id, { ...m, n: m.n + (t.status === "active" ? 1 : 0) });
   }
-  const mine = tasks.filter((t) => t.status === "active").length;
-  const say = (n: number) => (n ? `${n} 个进行中` : "空闲");
-  const people = [
-    { id: "me", name: (hub?.connected && hub.user?.display_name) || "我", sub: say(mine), active: mine > 0 },
-    ...[...mates.values()].sort((a, b) => b.n - a.n).map((m) => ({ id: m.id, name: m.name, sub: say(m.n), active: m.n > 0 })),
-  ];
-
   return (
     <>
       {attention.length > 0 && (
@@ -101,8 +99,8 @@ function LiveView() {
           {attention.map((t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} />)}
         </Section>
       )}
-      <LinkMap tasks={tasks} briefs={briefs} projects={projects} people={people} devices={devices} localId={localId}
-        hubNote={hub?.connected ? "团队中心已连接" : sync?.enabled ? "多设备同步已开启" : "数据只在本机"} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
+      <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"} mates={[...mates.values()].map((m) => ({ id: m.id, name: m.name, active: m.n })).sort((a, b) => b.active - a.active)}
+        devices={devices} localId={localId} hub={hub} sync={sync} model={settings?.model ? `${modelName(models, settings.model)}${settings.effort ? ` · ${effortLabel(settings.effort)}` : ""}` : "默认模型"} now={now} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
       <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新任务…</button>}>
         {working.length === 0 && <p className="ov-none">{pick ? "这条链路上没有进行中的任务" : "没有进行中的任务"}</p>}
         {working.map((t) => {
@@ -169,20 +167,6 @@ function AttentionRow({ t, b, place }: { t: Task; b?: TaskBrief; place: string }
       {ask && <><button className="btn" disabled={busy} onClick={() => answer("decline")}>拒绝</button><button className="btn primary" disabled={busy} onClick={() => answer("accept")}>允许一次</button></>}
       <button className="btn" onClick={() => actions.go({ kind: "task", id: t.id })}>打开</button>
     </div>
-  );
-}
-
-function Limits() {
-  const [p, setP] = useState<CodexProbe | null>(null);
-  useEffect(() => { api.codexProbe().then(setP).catch(() => {}); }, []);
-  return (
-    <section className="ov-card us-token">
-      <div>
-        <span className="us-ttl">codex{p?.plan_type ? ` · ${p.account_type === "chatgpt" ? "ChatGPT " : ""}${p.plan_type}` : ""}</span>
-        <div className="us-big"><b className="none">—</b></div>
-      </div>
-      <p>DevPulse 还没有接入额度查询，剩余额度请以 codex 官方显示为准。</p>
-    </section>
   );
 }
 

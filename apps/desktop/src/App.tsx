@@ -1,7 +1,7 @@
 import { useEffect, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, onEngineEvent } from "./api";
-import { actions, dismissToast, toast, useStore } from "./store";
+import { actions, dismissToast, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
 import { Sidebar, SideResizer } from "./components/Sidebar";
@@ -27,7 +27,7 @@ export default function App() {
   useEffect(() => {
     actions.refresh().catch(() => {});
     const un = onEngineEvent(actions.handle);
-    const unSync = listen("dp-sync", () => actions.onSynced().catch(() => {}));
+    const unSync = listen("dp-sync", () => { pulse({ kind: "sync" }); return actions.onSynced().catch(() => {}); });
     // 团队中心事件轮询：新胶囊 / 回复 / 状态变化提醒
 
     const poll = async () => {
@@ -74,7 +74,7 @@ export default function App() {
       page = <TeamPage />;
       break;
     case "settings":
-      page = <SettingsPage />;
+      page = <SettingsPage key={view.pane} initial={view.pane} />;
       break;
   }
 

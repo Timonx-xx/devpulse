@@ -40,8 +40,16 @@ export interface TaskBrief {
   task_id: string; engine: string; exec_device: string; branch: string | null; turns: number;
   turn_status: Turn["status"] | null; started_at: number | null; ended_at: number | null; failure_message: string | null;
 }
-export interface TurnActivity { task_id: string; project_id: string | null; status: Turn["status"]; created_at: number; started_at: number | null; ended_at: number | null }
-export interface TaskDetail { task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[] }
+/** 一个回合的 Token；cached 含在 input 内，reasoning 含在 output 内。 */
+export interface TurnUsage { turn_id: string; model: string | null; effort: string | null; input: number; cached: number; output: number; reasoning: number; total: number }
+export interface ModelInfo { id: string; name: string; description: string; efforts: { id: string; description: string }[]; default_effort: string | null; images: boolean; is_default: boolean }
+export interface Attachment { name: string; path: string; kind: "image" | "file"; size: number }
+export interface Quota {
+  plan: string | null; allowed: boolean | null; resets: number; fetched_at: number;
+  limits: { id: string; name: string | null; windows: { used_percent: number; minutes: number | null; resets_at: number | null }[]; reached: string | null; credits_unlimited: boolean; credits: string | null }[];
+}
+export interface TurnActivity { task_id: string; project_id: string | null; status: Turn["status"]; created_at: number; started_at: number | null; ended_at: number | null; usage: TurnUsage | null }
+export interface TaskDetail { task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
 export interface ProjectView {
   id: string; space_id: string; name: string; remote_url: string | null; created_at: number;
   updated_at: number; rev: number; local_path: string | null;
@@ -51,10 +59,10 @@ export interface CodexProbe {
   found: boolean; binary_path: string | null; native: boolean; version: string | null; app_server_ok: boolean;
   account_type: string | null; plan_type: string | null; logged_in: boolean; error: string | null; elapsed_ms: number;
 }
-export interface EngineSettings { mode: "supervised" | "auto" | "full_access"; model: string | null; extra_instructions: string | null; knowledge_off: boolean }
+export interface EngineSettings { mode: "supervised" | "auto" | "full_access"; model: string | null; effort: string | null; extra_instructions: string | null; knowledge_off: boolean }
 export interface BranchInfo {
   name: string; remote: boolean; current: boolean; upstream: string | null; ahead: number; behind: number;
-  head: string; subject: string; committed_at: number;
+  head: string; subject: string; committed_at: number; merged: boolean; checked_out: boolean;
 }
 export interface CommitInfo { hash: string; short: string; parents: string[]; author: string; committed_at: number; subject: string; refs: string[] }
 export interface RepoStatus {
@@ -78,6 +86,8 @@ export type EngineEvent =
   | { type: "task_removed"; task_id: string }
   | { type: "session_updated"; task_id: string; session: Session }
   | { type: "turn_updated"; task_id: string; turn: Turn }
+  | { type: "quota_changed" }
+  | { type: "usage_updated"; task_id: string; usage: TurnUsage }
   | { type: "item_appended"; task_id: string; item: TurnItem }
   | { type: "item_live"; task_id: string; turn_id: string; item: any }
   | { type: "delta"; task_id: string; turn_id: string; item_id: string; kind: string; delta: string }
@@ -89,6 +99,11 @@ export type EngineEvent =
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   codexProbe: () => invoke<CodexProbe>("codex_probe"),
+  codexModels: (refresh = false) => invoke<ModelInfo[]>("codex_models", { refresh }),
+  codexQuota: () => invoke<Quota>("codex_quota"),
+  attachInspect: (paths: string[]) => invoke<({ Ok: Attachment } | { Err: string })[]>("attach_inspect", { paths }),
+  attachPaste: (name: string, data: string) => invoke<Attachment>("attach_paste", { name, data }),
+  attachPreview: (path: string) => invoke<string>("attach_preview", { path }),
   getSettings: () => invoke<EngineSettings>("get_settings"),
   saveSettings: (settings: EngineSettings) => invoke<void>("save_settings", { settings }),
   basePrompt: () => invoke<string>("base_prompt"),
@@ -109,9 +124,9 @@ export const api = {
   taskBriefs: () => invoke<TaskBrief[]>("task_briefs"),
   turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),
-  createTask: (input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean }, prompt: string) =>
-    invoke<TaskDetail>("create_task", { input, prompt }),
-  dispatch: (taskId: string, text: string, intent?: string) => invoke<Turn>("dispatch", { taskId, input: { text, intent } }),
+  createTask: (input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean }, prompt: string, attachments: string[] = []) =>
+    invoke<TaskDetail>("create_task", { input, prompt, attachments }),
+  dispatch: (taskId: string, text: string, intent?: string, attachments: string[] = []) => invoke<Turn>("dispatch", { taskId, input: { text, intent, attachments } }),
   interrupt: (taskId: string) => invoke<void>("interrupt", { taskId }),
   respondApproval: (approvalId: string, decision: string) => invoke<void>("respond_approval", { approvalId, decision }),
   pendingApprovals: () => invoke<string[]>("pending_approvals"),
@@ -119,7 +134,7 @@ export const api = {
   deleteTask: (id: string) => invoke<string | null>("delete_task", { id }),
   diffStat: (taskId: string) => invoke<FileStat[]>("diff_stat", { taskId }),
   diffFile: (taskId: string, path: string) => invoke<string>("diff_file", { taskId, path }),
-  gitOverview: (target: string, rev?: string | null, limit?: number) => invoke<GitOverview>("git_overview", { target, rev, limit }),
+  gitOverview: (target: string, rev?: string | null, limit?: number, sessions = false) => invoke<GitOverview>("git_overview", { target, rev, limit, sessions }),
   gitPreMergeCheck: (target: string, branch: string) => invoke<HookFinding[]>("git_pre_merge_check", { target, branch }),
   gitOp: (target: string, op: Record<string, unknown>) => invoke<OpResult>("git_op", { target, op }),
   gitCommitDiff: (target: string, hash: string) => invoke<string>("git_commit_diff", { target, hash }),

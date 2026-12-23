@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type CodexProbe, type DocsState, type EngineSettings, type KbEntry } from "../api";
+import { api, type CodexProbe, type DocsState, type KbEntry } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
 import { Select } from "../components/Select";
-import { promptDialog } from "../components/Modals";
+import { AttachStrip, useAttachments } from "../components/Attach";
+import { ModelPicker, useModels } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
 
 let probeCache: CodexProbe | null = null;
@@ -32,11 +33,11 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
   const [kb, setKb] = useState<KbEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [probe, setProbe] = useState<CodexProbe | null>(probeCache);
-  const [settings, setSettings] = useState<EngineSettings | null>(null);
+  const settings = useStore((s) => s.settings);
+  const att = useAttachments();
   const [docs, setDocs] = useState<DocsState | null>(null);
 
   useEffect(() => {
-    api.getSettings().then(setSettings).catch(() => {});
     if (!probeCache) api.codexProbe().then((p) => { probeCache = p; setProbe(p); }).catch(() => {});
   }, []);
   useEffect(() => {
@@ -55,16 +56,12 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
     return () => { off = true; clearTimeout(t); };
   }, [prompt, projectId, scratch, settings?.knowledge_off]);
 
-  const pickModel = async (v: string) => {
-    if (!settings) return;
-    const model = v === "+" ? (await promptDialog("指定模型", settings.model ?? "", { body: <p className="muted">填写 codex 支持的模型名，对之后的新会话生效。</p> }))?.trim() : v;
-    if (model === undefined) return;
-    const next = { ...settings, model: model || null };
-    try { await api.saveSettings(next); setSettings(next); } catch (e) { toastError(e); }
-  };
+  const { models } = useModels();
+  const chosen = models?.find((m) => (settings?.model ? m.id === settings.model : m.is_default));
+  const noImage = !!chosen && !chosen.images && att.list.some((a) => a.kind === "image");
 
   const start = async () => {
-    if (!prompt.trim() || busy) return;
+    if (!prompt.trim() || busy || noImage) return;
     if (!scratch && !projectId) {
       toast("请先选择项目", "或切换为临时会话", "warn");
       return;
@@ -72,7 +69,7 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
     setBusy(true);
     try {
       localStorage.setItem("dp.lastProject", projectId);
-      const d = await api.createTask({ project_id: scratch ? null : projectId, scratch, in_place: inPlace }, prompt);
+      const d = await api.createTask({ project_id: scratch ? null : projectId, scratch, in_place: inPlace }, prompt, att.list.map((a) => a.path));
       await actions.refresh();
       actions.go({ kind: "task", id: d.task.id });
     } catch (e) {
@@ -91,7 +88,7 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
       <div className="nt-hero" data-tauri-drag-region>
         <h1 className="hero">
           {scratch ? "临时聊点什么？" : projects.length === 0 ? "先添加一个项目" : <>
-            要在<Select label="项目" value={projectId} onChange={setProjectId} options={projects.map((p) => ({ value: p.id, label: p.name }))} />里做什么？
+            要在<Select label="项目" value={projectId} onChange={async (v) => { const id = v === "+" ? await addProjectFlow() : v; if (id) setProjectId(id); }} options={[...projects.map((p) => ({ value: p.id, label: p.name })), { value: "+", label: "添加项目…" }]} />里做什么？
           </>}
         </h1>
         {!scratch && projects.length === 0 && <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}><Icon name="folder" size={14} />添加项目…</button>}
@@ -121,12 +118,14 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
           </div>
         )}
         {scratch && <p className="nt-note">临时会话在独立临时目录中运行，不进入同步；关闭即删除目录与记录，回合结束后可转为正式任务并保留文件。</p>}
-        <div className="nt-card glass">
+        <div className={"nt-card glass" + (att.over ? " over" : "")}>
+          <AttachStrip list={att.list} onRemove={att.remove} />
           <textarea
             className="nt-prompt"
             autoFocus
-            placeholder="描述任务，Ctrl/⌘ + Enter 开始"
+            placeholder="描述任务，可拖入图片或文件，Ctrl/⌘ + Enter 开始"
             value={prompt}
+            onPaste={att.onPaste}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
@@ -137,10 +136,11 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
               {kb.map((e) => <span key={e.path} title={`docs/${e.path}${e.freshness.state === "stale" ? "（可能过期，会一并提醒 AI 核对）" : ""}`}>{e.freshness.state === "stale" && <i className="dot dot-w" />}{e.title}</span>)}
             </div>
           )}
+          {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 看不了图片，请换一个模型或移除图片</p>}
           <div className="nt-bar">
+            <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
             {!scratch && (
               <>
-                <button className="btn icon ghost" title="添加项目…" aria-label="添加项目" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}><Icon name="plus" /></button>
                 <Select
                   label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
                   options={[
@@ -154,12 +154,8 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
               <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
             </label>
             <div className="spacer" />
-            <Select label="模型（保存后对新会话生效）" value={settings?.model ?? ""} onChange={pickModel} options={[
-              { value: "", label: "默认模型", hint: "由 codex 决定" },
-              ...(settings?.model ? [{ value: settings.model, label: settings.model }] : []),
-              { value: "+", label: "指定模型…" },
-            ]} />
-            <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim()} onClick={start}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
+            {settings && <ModelPicker value={settings} onChange={(v) => actions.saveSettings({ ...settings, ...v }).catch(toastError)} />}
+            <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={start}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
           </div>
         </div>
       </div>

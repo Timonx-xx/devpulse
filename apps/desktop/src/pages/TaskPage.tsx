@@ -1,12 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { api, type FileStat, type HookFinding, type TaskDetail, type Turn, type TurnItem, errText } from "../api";
+import { api, type FileStat, type HookFinding, type TaskDetail, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { startCapsuleFromTask } from "./TeamPage";
 import { layout } from "../layout";
+import { AttachStrip, useAttachments } from "../components/Attach";
+import { ModelPicker } from "../components/ModelPicker";
+import { fmtTok } from "../time";
 import { Icon } from "../components/Icon";
 import { Menu, MenuItem } from "../components/Menu";
 import { StatusIcon } from "../components/Status";
@@ -98,7 +101,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
               </div>
             )}
             {!foreign && detail.turns.map((t) => (
-              <TurnView key={t.id} turn={t} items={detail.items.filter((i) => i.turn_id === t.id)} pending={pending} taskId={task.id} live={live} />
+              <TurnView key={t.id} turn={t} items={detail.items.filter((i) => i.turn_id === t.id)} pending={pending} taskId={task.id} live={live} usage={detail.usage.find((u) => u.turn_id === t.id)} />
             ))}
             {!foreign && detail.turns.length === 0 && <div className="empty"><span className="shimmer">准备工作区…</span></div>}
           </div>
@@ -175,8 +178,8 @@ type Block = { kind: "single"; item: TurnItem } | { kind: "group"; items: TurnIt
 
 function groupItems(items: TurnItem[]): Block[] {
   const out: Block[] = [];
-  // “附带的知识”先于用户消息落库，显示时放到消息之后
-  const isKb = (i: TurnItem) => i.kind === "notice" && i.payload?.type === "knowledge";
+  // 附件与“附带的知识”先于用户消息落库，显示时放到消息之后
+  const isKb = (i: TurnItem) => i.kind === "notice" && (i.payload?.type === "knowledge" || i.payload?.type === "attachments");
   const at = items.findIndex((i) => i.kind === "user_message");
   if (at > 0 && items.slice(0, at).some(isKb)) items = [...items.slice(0, at).filter((i) => !isKb(i)), items[at], ...items.slice(0, at).filter(isKb), ...items.slice(at + 1)];
   for (const it of items) {
@@ -208,7 +211,7 @@ function groupSummary(items: TurnItem[]): string {
   return parts.join(" · ");
 }
 
-function TurnView({ turn, items, pending, taskId, live }: { turn: Turn; items: TurnItem[]; pending: Set<string>; taskId: string; live: ReturnType<typeof liveOf> }) {
+function TurnView({ turn, items, pending, taskId, live, usage }: { usage?: TurnUsage; turn: Turn; items: TurnItem[]; pending: Set<string>; taskId: string; live: ReturnType<typeof liveOf> }) {
   const hasUser = items.some((i) => i.kind === "user_message");
   const blocks = useMemo(() => groupItems(items), [items]);
   const resolved = useMemo(() => {
@@ -248,6 +251,7 @@ function TurnView({ turn, items, pending, taskId, live }: { turn: Turn; items: T
       {isLive && deltas.length === 0 && runningItems.length === 0 && <div className="working"><span className="shimmer">正在工作…</span></div>}
       <div className={"turn-foot " + turn.status}>
         {turn.status === "completed" && <><Icon name="check" size={12} />完成{dur !== null && ` · ${fmtDur(dur)}`}</>}
+        {usage && turn.ended_at && <span title={`输入 ${usage.input.toLocaleString()}（缓存 ${usage.cached.toLocaleString()}），输出 ${usage.output.toLocaleString()}（推理 ${usage.reasoning.toLocaleString()}）${usage.model ? `，${usage.model}` : ""}`}>· {fmtTok(usage.total)} Token</span>}
         {turn.status === "failed" && <><Icon name="x" size={12} />失败：{turn.failure_message ?? ""}</>}
         {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
       </div>
@@ -356,6 +360,7 @@ function ItemView({ item, pending, resolved }: { item: TurnItem; pending: Set<st
       return <div className="err-card"><Icon name="alert" /><span>{p?.error?.message ?? p?.message ?? JSON.stringify(p).slice(0, 400)}</span></div>;
     case "notice":
       if (p.type === "approvalResolved") return null;
+      if (p.type === "attachments") return <div className="att-msg"><AttachStrip list={p.files ?? []} /></div>;
       if (p.type === "knowledge") return <KbUsed entries={p.entries ?? []} />;
       return <div className="notice">{p.text ?? p.type}</div>;
     default:
@@ -413,6 +418,8 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
 function Composer({ taskId, running }: { taskId: string; running: boolean }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const settings = useStore((s) => s.settings);
+  const att = useAttachments();
   const dock = useRef<HTMLDivElement>(null);
   // 输入框悬浮在对话之上：把实时高度写给滚动区做底部留白
   useLayoutEffect(() => {
@@ -432,8 +439,9 @@ function Composer({ taskId, running }: { taskId: string; running: boolean }) {
     if (!t || busy) return;
     setBusy(true);
     try {
-      await api.dispatch(taskId, t, intent);
+      await api.dispatch(taskId, t, intent, att.list.map((a) => a.path));
       setText("");
+      att.clear();
     } catch (e) {
       toastError(e, "发送失败");
     } finally {
@@ -442,8 +450,10 @@ function Composer({ taskId, running }: { taskId: string; running: boolean }) {
   };
   return (
     <div className="cmp-dock" ref={dock}>
-      <div className="cmp glass">
+      <div className={"cmp glass" + (att.over ? " over" : "")}>
+        <AttachStrip list={att.list} onRemove={att.remove} />
         <textarea
+          onPaste={att.onPaste}
           value={text}
           placeholder={running ? "运行中：输入纠偏指令，Enter 发送（不打断当前回合）" : "继续追问或补充需求，Enter 发送，Shift+Enter 换行"}
           onChange={(e) => setText(e.target.value)}
@@ -456,8 +466,10 @@ function Composer({ taskId, running }: { taskId: string; running: boolean }) {
           rows={Math.min(8, Math.max(2, text.split("\n").length))}
         />
         <div className="cmp-bar">
+          <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
           <span className="hint">{running ? "纠偏会注入当前回合" : "追问会在同一会话中开启新回合"}</span>
           <div className="spacer" />
+          {settings && !running && <ModelPicker value={settings} onChange={(v) => actions.saveSettings({ ...settings, ...v }).catch(toastError)} />}
           {running && (
             <button className="btn send" title="停止" aria-label="停止" onClick={() => api.interrupt(taskId).catch(toastError)}>
               <Icon name="stop" size={14} />

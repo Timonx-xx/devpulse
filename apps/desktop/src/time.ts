@@ -15,6 +15,13 @@ export function span(ms: number): string {
   return `${(ms / 3_600_000).toFixed(1)} 小时`;
 }
 
+/** Token 数：9,876 / 3.7万 / 120万 / 1.2亿。 */
+export function fmtTok(n: number): string {
+  if (n < 10_000) return Math.round(n).toLocaleString();
+  if (n < 1e8) return `${(n / 1e4).toFixed(n < 1e6 ? 1 : 0).replace(/\.0$/, "")}万`;
+  return `${(n / 1e8).toFixed(1).replace(/\.0$/, "")}亿`;
+}
+
 /** 每秒刷新一次的当前时间；on 为 false 时不启动计时器。 */
 export function useNow(on: boolean): number {
   const [now, setNow] = useState(Date.now);

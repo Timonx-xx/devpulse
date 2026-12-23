@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type EngineEvent, type ProjectView, type Task, type TaskBrief, type TaskDetail, errText } from "./api";
+import { api, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, errText } from "./api";
 
 export type View =
   | { kind: "new"; projectId?: string; scratch?: boolean; prompt?: string }
@@ -8,7 +8,7 @@ export type View =
   | { kind: "git"; projectId?: string }
   | { kind: "docs"; projectId?: string; path?: string }
   | { kind: "team" }
-  | { kind: "settings" };
+  | { kind: "settings"; pane?: string };
 
 export interface Live {
   /** item_id → 流式文本 */
@@ -24,6 +24,7 @@ export interface Toast { id: number; title: string; body?: string; level: string
 interface State {
   tasks: Task[];
   briefs: Record<string, TaskBrief>;
+  settings: EngineSettings | null;
   /** 设备 ID → 显示名（本机与已同步设备） */
   devices: Record<string, string>;
   deviceId: string | null;
@@ -40,6 +41,7 @@ interface State {
 let state: State = {
   tasks: [],
   briefs: {},
+  settings: null,
   devices: {},
   deviceId: null,
   projects: [],
@@ -98,11 +100,20 @@ export function toastError(e: unknown, title = "操作失败") {
   toast(title, errText(e), "error");
 }
 
+/** 链路图的光点信号：start 派活、act 执行动作、say 回复、ask 请求确认、done 回合结束、sync 设备同步。 */
+export type Pulse = { kind: "start" | "act" | "say" | "ask" | "done"; task: string } | { kind: "sync" };
+const pulseSubs = new Set<(p: Pulse) => void>();
+export const onPulse = (f: (p: Pulse) => void) => { pulseSubs.add(f); return () => { pulseSubs.delete(f); }; };
+export const pulse = (p: Pulse) => pulseSubs.forEach((f) => f(p));
+
+const quotaSubs = new Set<() => void>();
+export const onQuota = (f: () => void) => { quotaSubs.add(f); return () => { quotaSubs.delete(f); }; };
+
 export const actions = {
   async refresh() {
     const [tasks, projects, pending] = await Promise.all([api.listTasks(), api.listProjects(), api.pendingApprovals()]);
     set({ tasks, projects, pendingApprovals: new Set(pending) });
-    await Promise.all([loadBriefs(), loadDevices()]);
+    await Promise.all([loadBriefs(), loadDevices(), api.getSettings().then((settings) => set({ settings })).catch(() => {})]);
   },
   /** 多设备同步完成：刷新列表并丢弃可能过期的详情缓存。 */
   async onSynced() {
@@ -111,6 +122,11 @@ export const actions = {
     const open = view.kind === "task" ? view.id : null;
     set((s) => ({ details: Object.fromEntries(Object.entries(s.details).filter(([id]) => id === open)) }));
     if (open && tasks.some((t) => t.id === open)) await actions.loadDetail(open);
+  },
+  async saveSettings(settings: EngineSettings) {
+    const prev = state.settings;
+    set({ settings });
+    try { await api.saveSettings(settings); } catch (e) { set({ settings: prev }); throw e; }
   },
   async refreshProjects() {
     set({ projects: await api.listProjects() });
@@ -132,6 +148,11 @@ export const actions = {
     }
   },
   handle(e: EngineEvent) {
+    if (e.type === "quota_changed") return quotaSubs.forEach((f) => f());
+    if (e.type === "item_live" || (e.type === "item_appended" && ["command", "file_change", "tool_call"].includes(e.item.kind)) || (e.type === "delta" && e.kind === "command")) pulse({ kind: "act", task: e.task_id });
+    else if (e.type === "delta" && e.kind === "agent") pulse({ kind: "say", task: e.task_id });
+    else if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask", task: e.task_id });
+    else if (e.type === "turn_updated") pulse({ kind: e.turn.ended_at ? "done" : "start", task: e.task_id });
     switch (e.type) {
       case "task_updated":
         refreshBriefs();
@@ -169,6 +190,9 @@ export const actions = {
         if (e.turn.ended_at) {
           patchLive(e.task_id, (l) => ({ ...l, deltas: {}, running: {}, plan: null, diffTick: l.diffTick + 1 }));
         }
+        break;
+      case "usage_updated":
+        patchDetail(e.task_id, (d) => ({ ...d, usage: [...d.usage.filter((u) => u.turn_id !== e.usage.turn_id), e.usage] }));
         break;
       case "item_appended":
         patchDetail(e.task_id, (d) => (d.items.some((x) => x.id === e.item.id) ? d : { ...d, items: [...d.items, e.item] }));

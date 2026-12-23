@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { api, timeAgo, type BranchInfo, type CommitInfo, type GitOverview, type HookFinding, errText } from "../api";
 import { toast, toastError, useStore } from "../store";
 import { confirmDialog, promptDialog } from "../components/Modals";
-import { Dialog } from "../components/Dialog";
+import { Menu, MenuItem, type Anchor } from "../components/Menu";
+import { Avatar } from "../components/Status";
 import { DiffView } from "../components/DiffView";
 import { addProjectFlow } from "./NewTaskPage";
 import { Icon } from "../components/Icon";
@@ -10,8 +11,9 @@ import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 
 const COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => `var(--g${n})`);
-const LANE_W = 14;
-const ROW_H = 30;
+const LANE_W = 15;
+const ROW_H = 34;
+const DAY_H = 30;
 
 interface GraphRow { lane: number; before: (string | null)[]; after: (string | null)[]; parentLanes: number[] }
 
@@ -53,24 +55,67 @@ function computeGraph(commits: CommitInfo[]): { rows: GraphRow[]; width: number 
   return { rows, width: Math.min(max, 12) * LANE_W + 8 };
 }
 
-function GraphCell({ row, width }: { row: GraphRow; width: number }) {
-  const x = (i: number) => 4 + i * LANE_W + LANE_W / 2;
-  const mid = ROW_H / 2;
+const laneX = (i: number) => 7 + i * LANE_W + LANE_W / 2;
+const stroke = (i: number) => ({ stroke: COLORS[i % COLORS.length], strokeWidth: 1.8, fill: "none", strokeLinecap: "round" as const });
+
+function GraphCell({ row, width, head, merge }: { row: GraphRow; width: number; head: boolean; merge: boolean }) {
+  const x = laneX, mid = ROW_H / 2, me = x(row.lane), color = COLORS[row.lane % COLORS.length];
   return (
-    <svg width={width} height={ROW_H} className="graph">
+    <svg width={width} height={ROW_H} className="graph" aria-hidden="true">
       {row.before.map((h, i) => h && (i !== row.lane && h === row.before[row.lane]
-        ? <path key={"b" + i} d={`M${x(i)} 0 C ${x(i)} ${mid}, ${x(row.lane)} 0, ${x(row.lane)} ${mid}`} stroke={COLORS[i % COLORS.length]} strokeWidth={1.6} fill="none" />
-        : <line key={"b" + i} x1={x(i)} y1={0} x2={x(i)} y2={mid} stroke={COLORS[i % COLORS.length]} strokeWidth={1.6} />))}
-      {row.after.map((h, i) =>
-        h && !row.parentLanes.includes(i) ? <line key={"a" + i} x1={x(i)} y1={mid} x2={x(i)} y2={ROW_H} stroke={COLORS[i % COLORS.length]} strokeWidth={1.6} /> : null,
-      )}
-      {row.parentLanes.map((l, i) => (
-        <path key={"p" + i} d={`M${x(row.lane)} ${mid} C ${x(row.lane)} ${ROW_H}, ${x(l)} ${mid}, ${x(l)} ${ROW_H}`} stroke={COLORS[l % COLORS.length]} strokeWidth={1.6} fill="none" />
-      ))}
-      <circle cx={x(row.lane)} cy={mid} r={4} fill={COLORS[row.lane % COLORS.length]} stroke="var(--win)" strokeWidth={2} />
+        ? <path key={"b" + i} d={`M${x(i)} 0C${x(i)} ${mid} ${me} ${mid * 0.3} ${me} ${mid}`} {...stroke(i)} />
+        : <path key={"b" + i} d={`M${x(i)} 0V${mid}`} {...stroke(i)} />))}
+      {row.after.map((h, i) => h && (!row.parentLanes.includes(i) || (i !== row.lane && row.before[i] === h)) ? <path key={"a" + i} d={`M${x(i)} ${mid}V${ROW_H}`} {...stroke(i)} /> : null)}
+      {row.parentLanes.map((l, i) => <path key={"p" + i} d={l === row.lane ? `M${me} ${mid}V${ROW_H}` : `M${me} ${mid}C${me} ${ROW_H * 0.86} ${x(l)} ${mid} ${x(l)} ${ROW_H}`} {...stroke(l)} />)}
+      {head && <circle cx={me} cy={mid} r={8} fill={color} opacity={0.22} />}
+      <circle cx={me} cy={mid} r={merge ? 3.4 : 4.6} fill={merge ? "var(--win)" : color} stroke={merge ? color : "var(--win)"} strokeWidth={merge ? 1.8 : 1.6} />
     </svg>
   );
 }
+
+/** 日期行也画出贯通的车道，图线不断开。 */
+const DayLanes = ({ lanes, width }: { lanes: (string | null)[]; width: number }) => (
+  <svg width={width} height={DAY_H} className="graph" aria-hidden="true">{lanes.map((h, i) => h && <path key={i} d={`M${laneX(i)} 0V${DAY_H}`} {...stroke(i)} />)}</svg>
+);
+
+const SESSION: [string, string][] = [["hermesh/", "Hermesh 会话"], ["devpulse/", "DevPulse 任务"], ["codex/", "Codex 会话"], ["claude/", "Claude 会话"]];
+const bare = (b: BranchInfo) => (b.remote ? b.name.slice(b.name.indexOf("/") + 1) : b.name);
+const sessionOf = (name: string) => SESSION.find(([p]) => name.startsWith(p))?.[0];
+interface Group { id: string; name: string; list: BranchInfo[]; session?: boolean; closed?: boolean }
+
+/** 分组：常用在前，同前缀两条以上单独成组，会话分支与远程分支默认折叠。 */
+function groupBranches(all: BranchInfo[]): Group[] {
+  const by = (a: BranchInfo, b: BranchInfo) => Number(b.current) - Number(a.current) || b.committed_at - a.committed_at;
+  const local = all.filter((b) => !b.remote).sort(by);
+  const names = new Set(local.map((b) => b.name));
+  const plain = local.filter((b) => b.current || !sessionOf(b.name));
+  const pre = (b: BranchInfo) => (b.current || !b.name.includes("/") ? "" : b.name.slice(0, b.name.indexOf("/") + 1));
+  const count = new Map<string, number>();
+  for (const b of plain) count.set(pre(b), (count.get(pre(b)) ?? 0) + 1);
+  const common = plain.filter((b) => !pre(b) || count.get(pre(b))! < 2);
+  const out: Group[] = [{ id: "common", name: "分支", list: common }];
+  for (const [p, n] of [...count].sort()) if (p && n >= 2) out.push({ id: p, name: p, list: plain.filter((b) => pre(b) === p) });
+  for (const [p, name] of SESSION) out.push({ id: p, name, session: true, closed: true, list: local.filter((b) => !b.current && b.name.startsWith(p)) });
+  out.push({ id: "remote", name: "仅在远程", closed: true, list: all.filter((b) => b.remote && !names.has(bare(b)) && !b.name.endsWith("/HEAD")).sort(by) });
+  return out.filter((g) => g.list.length);
+}
+
+/** 本地与同名远程合成一枚；会话分支与标签各有样式。 */
+function mergeRefs(refs: string[], remotes: Set<string>) {
+  const isRemote = (r: string) => remotes.has(r) || r.startsWith("origin/");
+  const list = refs.map((r) => r.replace("HEAD -> ", "")).filter((r) => r !== "HEAD" && !r.endsWith("/HEAD"));
+  const local = list.filter((r) => !isRemote(r));
+  return [
+    ...local.map((r) => (r.startsWith("tag: ") ? { name: r.slice(5), cls: " tag", icon: "tag" as const, both: false } : { name: r, cls: sessionOf(r) ? " remote" : "", icon: "branch" as const, both: list.some((x) => isRemote(x) && x.slice(x.indexOf("/") + 1) === r) })),
+    ...list.filter((r) => isRemote(r) && !local.includes(r.slice(r.indexOf("/") + 1))).map((r) => ({ name: r, cls: " remote", icon: "branch" as const, both: false })),
+  ];
+}
+function dayName(ms: number) {
+  const d = new Date(ms), t = new Date();
+  const n = Math.round((new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime() - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / 86400000);
+  return n === 0 ? "今天" : n === 1 ? "昨天" : `${d.getFullYear() === t.getFullYear() ? "" : `${d.getFullYear()}年`}${d.getMonth() + 1}月${d.getDate()}日`;
+}
+const hm = (ms: number) => new Date(ms).toTimeString().slice(0, 5);
 
 export function GitPage({ initialProject }: { initialProject?: string }) {
   const projects = useStore((s) => s.projects);
@@ -81,7 +126,12 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const [rev, setRev] = useState<string>("");
   const [lastUndo, setLastUndo] = useState<{ ref: string; label: string; target: string; restore: boolean } | null>(null);
   const [showCommit, setShowCommit] = useState<CommitInfo | null>(null);
-  const [showRemote, setShowRemote] = useState(false);
+  const [sessions, setSessions] = useState(false);
+  const [q, setQ] = useState("");
+  const [flip, setFlip] = useState<Record<string, boolean>>({});
+  const [all, setAll] = useState<Record<string, boolean>>({});
+  const [files, setFiles] = useState(false);
+  const seq = useRef(0);
 
   useEffect(() => {
     if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
@@ -89,10 +139,14 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const target = `project:${pid}`;
   const load = async () => {
     if (!pid) return;
+    const n = ++seq.current;
     try {
-      setOv(await api.gitOverview(target, rev || null, 400));
+      const o = await api.gitOverview(target, rev || null, 400, sessions);
+      if (n !== seq.current) return;
+      setOv(o);
       setError(null);
     } catch (e) {
+      if (n !== seq.current) return;
       setOv(null);
       setError(errText(e));
     }
@@ -100,7 +154,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   useEffect(() => {
     localStorage.setItem("dp.gitProject", pid);
     load();
-  }, [pid, rev]);
+  }, [pid, rev, sessions]);
 
   const run = async (label: string, op: Record<string, unknown>) => {
     setBusy(true);
@@ -149,17 +203,28 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
 
   const graph = useMemo(() => computeGraph(ov?.commits ?? []), [ov]);
   const st = ov?.status;
-  const local = ov?.branches.filter((b) => !b.remote) ?? [];
-  const remote = ov?.branches.filter((b) => b.remote) ?? [];
-  const remoteNames = new Set(remote.map((b) => b.name));
+  const groups = useMemo(() => groupBranches(ov?.branches ?? []), [ov]);
+  const remoteNames = useMemo(() => new Set(ov?.branches.filter((b) => b.remote).map((b) => b.name)), [ov]);
+  const needle = q.trim().toLowerCase();
+  const shown = groups.map((g) => ({ ...g, list: needle ? g.list.filter((b) => (b.name + " " + b.subject).toLowerCase().includes(needle)) : g.list })).filter((g) => g.list.length);
+  const nSessions = groups.filter((g) => g.session).reduce((n, g) => n + g.list.length, 0);
+  const changes = st?.files.length ?? 0;
+  const pickProject = (id: string) => { setOv(null); setRev(""); setQ(""); setShowCommit(null); setPid(id); };
+  const commitAll = async () => {
+    const m = await promptDialog("提交全部改动", "", { body: <p className="muted">git add -A 后提交到 {st?.branch}。格式：feat(scope): 中文摘要</p> });
+    if (m) run("提交", { op: "commit", message: m });
+  };
+  const remove = async (b: BranchInfo) => {
+    if (await confirmDialog(`删除分支 ${b.name}`, <p>删除前会记录撤销点，可恢复。未合并的分支需强制删除。</p>, { danger: true, okText: "删除" })) run(`删除 ${b.name}`, { op: "delete_branch", branch: b.name, force: false });
+  };
 
   return (
     <div className="page gitpage">
       <Toolbar title="代码与分支">
-        <Select label="项目" icon="folder" value={pid} onChange={setPid} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
+        <Select label="项目" icon="folder" value={pid} onChange={pickProject} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
         <div className="spacer" data-tauri-drag-region />
         <button className="btn small" disabled={busy || !ov} onClick={() => run("获取远程", { op: "fetch" })}>获取</button>
-        <button className="btn small" disabled={busy || !ov} onClick={() => run("拉取", { op: "pull" })}><Icon name="arrowDown" size={14} />拉取</button>
+        <button className="btn small" disabled={busy || !ov} onClick={() => run("拉取", { op: "pull" })}><Icon name="arrowDown" size={14} />拉取{!!st?.behind && <em className="num">{st.behind}</em>}</button>
         <button
           className="btn small"
           disabled={busy || !ov}
@@ -167,7 +232,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
             if (await confirmDialog("推送到远程", <p>将当前分支 <code>{st?.branch}</code> 推送到 origin（git push -u）。</p>, { okText: "推送" })) run("推送", { op: "push" });
           }}
         >
-          <Icon name="arrowUp" size={14} />推送
+          <Icon name="arrowUp" size={14} />推送{!!st?.ahead && <em className="num">{st.ahead}</em>}
         </button>
         <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={load}><Icon name="refresh" /></button>
       </Toolbar>
@@ -182,39 +247,29 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       ) : !ov ? (
         <div className="center muted">加载中…</div>
       ) : (
-        <div className="git-body">
-          <div className="git-side">
-            <div className="git-status">
-              <div className="git-head"><Icon name="branch" /><b>{st?.branch ?? "（游离 HEAD）"}</b></div>
-              <div className="muted small">
-                {st?.upstream ? `${st.upstream} · ↑${st.ahead} ↓${st.behind}` : "无上游分支"}
-              </div>
-              <div className="git-counts">
-                <span><b>{st?.staged}</b>暂存</span><span><b>{st?.unstaged}</b>未暂存</span><span><b>{st?.untracked}</b>未跟踪</span>
-              </div>
-              {st?.merging && (
-                <div className="banner warn small">
-                  <span className="banner-t">合并进行中{st.conflicted.length ? `，冲突：${st.conflicted.join(", ")}` : ""}</span>
-                  <button className="btn small" onClick={() => run("中止合并", { op: "merge_abort" })}>中止合并</button>
-                </div>
-              )}
-              {(st?.staged ?? 0) + (st?.unstaged ?? 0) + (st?.untracked ?? 0) > 0 && !st?.merging && (
-                <button
-                  className="btn small"
-                  onClick={async () => {
-                    const m = await promptDialog("提交全部改动", "", { body: <p className="muted">git add -A 后提交到 {st?.branch}。格式：feat(scope): 中文摘要</p> });
-                    if (m) run("提交", { op: "commit", message: m });
-                  }}
-                >
-                  提交全部改动…
-                </button>
-              )}
-              {st?.merging && (st?.conflicted.length ?? 0) === 0 && (
-                <button className="btn small primary" onClick={async () => { const m = await promptDialog("完成合并提交", "Merge"); if (m) run("完成合并", { op: "commit", message: m }); }}>完成合并提交</button>
-              )}
+        <>
+          <div className="gs">
+            <span className="gs-i"><Icon name="branch" size={18} /></span>
+            <div className="gs-t">
+              <b title={st?.branch ?? ""}>{st?.branch ?? "游离 HEAD"}</b>
+              <small>{!st?.upstream ? "没有上游分支" : <>{st.upstream} · {st.ahead || st.behind ? [st.ahead && `领先 ${st.ahead}`, st.behind && `落后 ${st.behind}`].filter(Boolean).join("，") : "已同步"}</>}</small>
             </div>
+            <div className="spacer" />
+            {changes > 0 ? (
+              <button className="gs-c" aria-expanded={files} onClick={() => setFiles(!files)}><b>{changes}</b> 个文件有改动<Icon name="chevron" size={12} className="chev" /></button>
+            ) : <span className="gs-ok"><Icon name="checkCircle" size={14} />工作区干净</span>}
+            {changes > 0 && !st?.merging && <button className="btn small" disabled={busy} onClick={commitAll}>提交全部…</button>}
+          </div>
+          {files && changes > 0 && <div className="gs-files">{st!.files.map(([c, f]) => { const k = c.trim()[0] ?? "M"; return <div key={f} title={f}><span className={`st st-${k === "?" ? "A" : k}`}>{k === "?" ? "新" : k}</span><span>{f}</span></div>; })}</div>}
+          {st?.merging && (
+            <div className="banner warn small gs-b">
+              <span className="banner-t">合并进行中{st.conflicted.length ? `，冲突：${st.conflicted.join(", ")}` : "，冲突已全部解决"}</span>
+              <button className="btn small" onClick={() => run("中止合并", { op: "merge_abort" })}>中止合并</button>
+              {st.conflicted.length === 0 && <button className="btn small primary" onClick={async () => { const m = await promptDialog("完成合并提交", "Merge"); if (m) run("完成合并", { op: "commit", message: m }); }}>完成合并提交</button>}
+            </div>
+          )}
             {lastUndo?.target === target && (
-              <div className="banner info small">
+              <div className="banner info small gs-b">
                 <span className="banner-t">{lastUndo.label} 可撤销</span>
                 <button
                   className="btn small"
@@ -232,89 +287,127 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
                 <button className="link small" onClick={() => setLastUndo(null)}>忽略</button>
               </div>
             )}
-            <div className="sec-h">
-              本地分支 <span className="sec-n">{local.length}</span>
-              <div className="spacer" />
-              <button
-                className="btn icon ghost mini"
-                title="新建分支"
-                aria-label="新建分支"
-                onClick={async () => {
-                  const n = await promptDialog("新建分支（基于当前 HEAD）", "feat/");
-                  if (n) run("新建分支", { op: "create_branch", name: n });
-                }}
-              >
-                <Icon name="plus" size={14} />
-              </button>
+          <div className="git-body">
+            <div className="git-side">
+              <div className="gb-top">
+                <label className="gb-q"><Icon name="search" size={13} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="筛选分支" aria-label="筛选分支" />{q && <button aria-label="清除" onClick={() => setQ("")}><Icon name="x" size={11} /></button>}</label>
+                <button className="btn icon ghost" title="新建分支" aria-label="新建分支" onClick={async () => { const n = await promptDialog("新建分支（基于当前 HEAD）", "feat/"); if (n) run("新建分支", { op: "create_branch", name: n }); }}><Icon name="plus" /></button>
+              </div>
+              <button className={"gb-all" + (rev ? "" : " on")} aria-pressed={!rev} onClick={() => setRev("")}><Icon name="merge" size={14} />全部提交</button>
+              {shown.map((g) => {
+                const open = needle ? true : flip[g.id] ? !!g.closed : !g.closed;
+                const cap = needle || all[g.id] ? Infinity : 30;
+                return (
+                  <section key={g.id}>
+                    <button className="sec-h clickable" aria-expanded={open} onClick={() => setFlip({ ...flip, [g.id]: !flip[g.id] })}><Icon name="chevron" size={11} className="chev" />{g.name}<span className="sec-n">{g.list.length}</span></button>
+                    {open && g.list.slice(0, cap).map((b) => (
+                      <BranchRow key={b.name} b={b} prefix={g.id.endsWith("/") ? g.id : ""} session={!!g.session} on={rev === b.name} busy={busy} onView={() => setRev(b.name)}
+                        onCheckout={() => run(`切换到 ${b.name}`, { op: "checkout", branch: b.name })} onMerge={() => merge(b)} onDelete={b.remote ? undefined : () => remove(b)} />
+                    ))}
+                    {open && g.list.length > cap && <button className="link small" onClick={() => setAll({ ...all, [g.id]: true })}>再显示 {g.list.length - cap} 条</button>}
+                  </section>
+                );
+              })}
+              {shown.length === 0 && <p className="muted small pad">没有匹配的分支</p>}
             </div>
-            {local.map((b) => <BranchRow key={b.name} b={b} busy={busy} onView={() => setRev(b.name)} onCheckout={() => run(`切换到 ${b.name}`, { op: "checkout", branch: b.name })} onMerge={() => merge(b)} onDelete={async () => {
-              if (await confirmDialog(`删除分支 ${b.name}`, <p>删除前会记录撤销点，可恢复。未合并的分支需强制删除。</p>, { danger: true, okText: "删除" })) run(`删除 ${b.name}`, { op: "delete_branch", branch: b.name, force: false });
-            }} />)}
-            <button className="sec-h clickable" aria-expanded={showRemote} onClick={() => setShowRemote(!showRemote)}>
-              远程分支 <span className="sec-n">{remote.length}</span><Icon name="chevron" size={12} className="chev" />
-            </button>
-            {showRemote && remote.map((b) => <BranchRow key={b.name} b={b} busy={busy} onView={() => setRev(b.name)} onCheckout={() => run(`检出 ${b.name}`, { op: "checkout", branch: b.name })} onMerge={() => merge(b)} />)}
+            <div className="git-log">
+              <div className="git-log-h">
+                <b title={rev}>{rev || "全部提交"}</b><span>{ov.commits.length}{ov.commits.length >= 400 ? "+" : ""} 条</span>
+                <div className="spacer" />
+                {!rev && nSessions > 0 && <label className="gl-s">含 {nSessions} 条会话分支<input type="checkbox" className="switch" checked={sessions} onChange={(e) => setSessions(e.target.checked)} /></label>}
+              </div>
+              <div className="git-rows">
+                {ov.commits.map((c, i) => {
+                  const day = dayName(c.committed_at);
+                  const refs = mergeRefs(c.refs, remoteNames);
+                  return (
+                    <Fragment key={c.hash}>
+                      {(i === 0 || day !== dayName(ov.commits[i - 1].committed_at)) && <div className="git-day"><DayLanes lanes={i ? graph.rows[i].before : []} width={graph.width} /><span>{day}</span></div>}
+                      <button className={"git-row" + (c.parents.length > 1 ? " mg" : "") + (showCommit?.hash === c.hash ? " on" : "")} onClick={() => setShowCommit(c)}>
+                        <GraphCell row={graph.rows[i]} width={graph.width} head={c.hash === st?.head} merge={c.parents.length > 1} />
+                        <span className="git-subj">
+                          {refs.slice(0, 2).map((r) => <span key={r.name} className={"ref" + r.cls + (r.name === st?.branch ? " cur" : "")} title={r.name + (r.both ? "，与远程一致" : "")}><Icon name={r.icon} size={10} /><i>{r.name}</i>{r.both && <Icon name="check" size={10} />}</span>)}
+                          {refs.length > 2 && <span className="ref remote" title={refs.slice(2).map((r) => r.name).join("\n")}>+{refs.length - 2}</span>}
+                          <span>{c.subject}</span>
+                        </span>
+                        <span className="git-who"><Avatar name={c.author} /><i>{c.author}</i></span>
+                        <time title={new Date(c.committed_at).toLocaleString()}>{hm(c.committed_at)}</time>
+                        <code className="git-hash">{c.short}</code>
+                      </button>
+                    </Fragment>
+                  );
+                })}
+                {ov.commits.length === 0 && <p className="muted pad">还没有提交</p>}
+              </div>
+            </div>
+            {showCommit && <CommitPanel key={showCommit.hash} target={target} commit={showCommit} onClose={() => setShowCommit(null)} />}
           </div>
-          <div className="git-log">
-            <div className="git-log-h">
-              <span>{rev ? <>提交：<code>{rev}</code> <button className="link small" onClick={() => setRev("")}>显示全部分支</button></> : "全部分支提交"}</span>
-              <span className="muted small">{ov.commits.length} 条</span>
-            </div>
-            <div className="git-rows">
-              {ov.commits.map((c, i) => (
-                <div key={c.hash} className="git-row" onClick={() => setShowCommit(c)}>
-                  <GraphCell row={graph.rows[i]} width={graph.width} />
-                  <div className="git-subj">
-                    {c.refs.map((r) => <span key={r} className={"ref" + (r.startsWith("tag:") ? " tag" : remoteNames.has(r) || r.startsWith("origin/") ? " remote" : "")}>{r.replace("tag: ", "")}</span>)}
-                    {c.subject}
-                  </div>
-                  <div className="git-meta muted small">{c.author}</div>
-                  <div className="git-meta muted small">{timeAgo(c.committed_at)}</div>
-                  <code className="git-hash">{c.short}</code>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-      {showCommit && <CommitDialog target={target} commit={showCommit} onClose={() => setShowCommit(null)} />}
-    </div>
-  );
-}
-
-function BranchRow({ b, busy, onView, onCheckout, onMerge, onDelete }: { b: BranchInfo; busy: boolean; onView: () => void; onCheckout: () => void; onMerge: () => void; onDelete?: () => void }) {
-  return (
-    <div className={"branch" + (b.current ? " cur" : "")}>
-      <button className="branch-n" onClick={onView} title={b.subject}>
-        <Icon name={b.current ? "check" : "branch"} size={14} />
-        <span>{b.name}</span>
-        {(b.ahead > 0 || b.behind > 0) && <small>↑{b.ahead} ↓{b.behind}</small>}
-      </button>
-      {!b.current && (
-        <span className="branch-a">
-          <button className="btn icon ghost mini" title="切换到该分支" aria-label={`切换到 ${b.name}`} disabled={busy} onClick={onCheckout}><Icon name="swap" size={14} /></button>
-          <button className="btn icon ghost mini" title="合并到当前分支" aria-label={`合并 ${b.name} 到当前分支`} disabled={busy} onClick={onMerge}><Icon name="merge" size={14} /></button>
-          {onDelete && <button className="btn icon ghost mini danger" title="删除分支" aria-label={`删除 ${b.name}`} disabled={busy} onClick={onDelete}><Icon name="trash" size={14} /></button>}
-        </span>
-      )}
-    </div>
-  );
-}
-
-function CommitDialog({ target, commit, onClose }: { target: string; commit: CommitInfo; onClose: () => void }) {
-  const [text, setText] = useState<string | null>(null);
-  useEffect(() => {
-    api.gitCommitDiff(target, commit.hash).then(setText).catch((e) => setText(errText(e)));
-  }, [commit.hash]);
-  const idx = text?.indexOf("\ndiff --git") ?? -1;
-  return (
-    <Dialog title={`${commit.short} ${commit.subject}`} onClose={onClose} wide>
-      {text === null ? <p className="muted">加载中…</p> : (
-        <>
-          <pre className="out">{idx > 0 ? text.slice(0, idx) : text}</pre>
-          {idx > 0 && <DiffView diff={text.slice(idx + 1)} />}
         </>
       )}
-    </Dialog>
+    </div>
+  );
+}
+
+function BranchRow({ b, prefix, session, on, busy, onView, onCheckout, onMerge, onDelete }: { b: BranchInfo; prefix: string; session: boolean; on: boolean; busy: boolean; onView: () => void; onCheckout: () => void; onMerge: () => void; onDelete?: () => void }) {
+  const [menu, setMenu] = useState<Anchor | null>(null);
+  const short = b.name.slice(prefix.length);
+  const act = (f: () => void) => () => { setMenu(null); f(); };
+  const more = (e: MouseEvent<HTMLElement>) => { e.preventDefault(); setMenu(e.type === "contextmenu" ? { x: e.clientX, y: e.clientY } : { el: e.currentTarget, align: "right" }); };
+  return (
+    <div className={"br" + (on ? " on" : "") + (b.current ? " cur" : "") + (session ? " two" : "") + (menu ? " open" : "")} onContextMenu={more}>
+      <button className="br-n" aria-pressed={on} onClick={onView} title={`${b.name}\n${b.subject}`}>
+        {!session && <Icon name={b.current ? "check" : "branch"} size={13} />}
+        <span className="br-t"><b>{session ? b.subject : short}</b>{session && <small>{timeAgo(b.committed_at)} · {short}</small>}</span>
+        {(b.ahead > 0 || b.behind > 0) && <small className="br-ab">{b.ahead > 0 && `↑${b.ahead}`}{b.behind > 0 && ` ↓${b.behind}`}</small>}
+        {b.checked_out && !b.current ? <em title="正被另一个工作树使用，不能切换或删除">使用中</em> : b.merged && !b.current ? <em className="ok" title="提交已全部包含在当前分支里">已合并</em> : null}
+      </button>
+      {!b.current && <button className="btn icon ghost mini br-m" aria-label={`${b.name} 的操作`} onClick={more}><Icon name="more" size={14} /></button>}
+      {menu && (
+        <Menu anchor={menu} onClose={() => setMenu(null)}>
+          {!b.current && <MenuItem icon="swap" disabled={busy || b.checked_out} onClick={act(onCheckout)}>切换到此分支</MenuItem>}
+          {!b.current && <MenuItem icon="merge" disabled={busy || b.merged} onClick={act(onMerge)}>合并到当前分支…</MenuItem>}
+          <MenuItem icon="copy" onClick={act(() => navigator.clipboard.writeText(b.name).then(() => toast("已复制分支名"), toastError))}>复制分支名</MenuItem>
+          {onDelete && !b.current && <><hr /><MenuItem icon="trash" danger disabled={busy || b.checked_out} onClick={act(onDelete)}>删除分支…</MenuItem></>}
+        </Menu>
+      )}
+    </div>
+  );
+}
+
+function CommitPanel({ target, commit: c, onClose }: { target: string; commit: CommitInfo; onClose: () => void }) {
+  const [text, setText] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    let off = false;
+    api.gitCommitDiff(target, c.hash).then((t) => !off && setText(t)).catch((e) => !off && setError(errText(e)));
+    const key = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector(".menu-scrim, .dialog") && onClose();
+    window.addEventListener("keydown", key);
+    ref.current?.focus({ preventScroll: true });
+    return () => { off = true; window.removeEventListener("keydown", key); };
+  }, []);
+  const at = text === null ? -1 : text.startsWith("diff --git") ? 0 : text.indexOf("\ndiff --git");
+  const diffs = at < 0 ? [] : text!.slice(at).trim().split(/\n(?=diff --git )/);
+  return (
+    <aside ref={ref} className="cp" tabIndex={-1} aria-label="提交详情">
+      <div className="cp-h">
+        <div><h2>{c.subject}</h2><p><Avatar name={c.author} />{c.author} · {new Date(c.committed_at).toLocaleString()}</p></div>
+        <button className="btn icon ghost" aria-label="关闭" title="关闭" onClick={onClose}><Icon name="x" /></button>
+      </div>
+      <div className="cp-b">
+        <div className="cp-m"><button title="复制完整提交号" onClick={() => navigator.clipboard.writeText(c.hash).then(() => toast("已复制提交号"), toastError)}><code>{c.short}</code><Icon name="copy" size={12} /></button>{diffs.length > 0 && <span>{diffs.length} 个文件</span>}{c.parents.length > 1 && <span>合并提交</span>}</div>
+        {error ? <p className="bad">{error}</p> : text === null ? <p className="muted">加载中…</p> : diffs.length === 0 ? <pre className="out">{text}</pre> : diffs.map((d, i) => {
+          const name = /^diff --git .* "?b\/(.*?)"?$/m.exec(d)?.[1] ?? "文件";
+          const body = d.indexOf("\n@@");
+          const add = (d.match(/^\+(?!\+\+ )/gm) ?? []).length, del = (d.match(/^-(?!-- )/gm) ?? []).length;
+          return (
+            <details key={i} open={diffs.length <= 6 && d.length < 40_000}>
+              <summary><Icon name="chevron" size={11} className="chev" /><span title={name}>{name}</span><b className="add">+{add}</b><b className="del">−{del}</b></summary>
+              {body < 0 ? <p className="muted small pad">没有文本差异（二进制、重命名或权限变化）</p> : <DiffView diff={d.slice(body + 1)} />}
+            </details>
+          );
+        })}
+      </div>
+    </aside>
   );
 }
