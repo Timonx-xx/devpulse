@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::appserver::{AppServer, Inbound, RpcError};
 use crate::codex::{self, CodexBinary};
-use crate::{git, knowledge, project};
+use crate::{attach, catalog, git, knowledge, project};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -43,6 +43,7 @@ pub enum EngineEvent {
     TaskRemoved { task_id: String },
     SessionUpdated { task_id: String, session: Session },
     TurnUpdated { task_id: String, turn: Turn },
+    UsageUpdated { task_id: String, usage: TurnUsage },
     ItemAppended { task_id: String, item: TurnItem },
     /// 进行中条目（如正在执行的命令），完成后由 `ItemAppended` 取代。
     ItemLive { task_id: String, turn_id: String, item: Value },
@@ -98,6 +99,9 @@ pub struct EngineSettings {
     pub mode: RuntimeMode,
     #[serde(default)]
     pub model: Option<String>,
+    /// 推理强度；与 `model` 一起选定，都为空时跟随 codex 默认。
+    #[serde(default)]
+    pub effort: Option<String>,
     /// 追加到内置提示词后的个人/团队规范。
     #[serde(default)]
     pub extra_instructions: Option<String>,
@@ -112,6 +116,15 @@ pub struct DispatchInput {
     /// `auto`（默认：运行中纠偏、空闲追问）/ `follow_up` / `steer` / `fresh_context`
     #[serde(default)]
     pub intent: Option<String>,
+    /// 附件的本机路径
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+impl From<String> for DispatchInput {
+    fn from(text: String) -> Self {
+        Self { text, ..Default::default() }
+    }
 }
 
 struct ThreadCtx {
@@ -124,6 +137,13 @@ struct ThreadCtx {
     plan: Option<Value>,
     /// 本线程已附带过的知识库条目，追问时不重复。
     knowledge: HashSet<String>,
+    /// 当前生效的模型与推理强度（线程启动返回或随回合指定）。
+    model: Option<String>,
+    effort: Option<String>,
+    /// 曾随回合指定过模型：改回“默认”时需显式还原。
+    overridden: bool,
+    /// 本地回合 id → 该回合开始前线程的累计用量。
+    usage_base: HashMap<String, [i64; 5]>,
 }
 
 struct PendingApproval {
@@ -150,6 +170,7 @@ pub struct Engine {
     sink: Arc<dyn EventSink>,
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     rt: Arc<Mutex<Runtime>>,
+    models: Mutex<Option<Vec<catalog::ModelInfo>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -158,7 +179,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
-        Arc::new(Self { workspace_gate: Default::default(), store, data_dir, sink, server: tokio::sync::Mutex::new(None), rt: Arc::new(Mutex::new(Runtime::default())) })
+        attach::clear_inbox(&data_dir);
+        Arc::new(Self { workspace_gate: Default::default(), store, data_dir, sink, server: tokio::sync::Mutex::new(None), rt: Arc::new(Mutex::new(Runtime::default())), models: Mutex::new(None) })
     }
 
     pub fn store(&self) -> &Arc<Mutex<Store>> {
@@ -246,8 +268,9 @@ impl Engine {
     // ------------------------------------------------------------ 任务入口
 
     /// 新建任务并派发首轮。
-    pub async fn create_task(self: &Arc<Self>, input: NewTask, prompt: String) -> Result<TaskDetail> {
-        if prompt.trim().is_empty() {
+    pub async fn create_task(self: &Arc<Self>, input: NewTask, first: impl Into<DispatchInput>) -> Result<TaskDetail> {
+        let first: DispatchInput = first.into();
+        if first.text.trim().is_empty() {
             return Err(EngineError::Invalid("请输入任务内容".into()));
         }
         let mut input = input;
@@ -257,7 +280,7 @@ impl Engine {
         let detail = lock(&self.store).create_task(&input)?;
         let task_id = detail.task.id.clone();
         if input.title.is_none() {
-            let _ = lock(&self.store).rename_task(&task_id, &auto_title(&prompt), TitleSource::Auto);
+            let _ = lock(&self.store).rename_task(&task_id, &auto_title(&first.text), TitleSource::Auto);
         }
         let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
         if let Err(e) = self.prepare_workspace(&detail.task, &session) {
@@ -266,7 +289,7 @@ impl Engine {
             return Err(e);
         }
         self.emit_task(&task_id);
-        self.dispatch(&task_id, DispatchInput { text: prompt, intent: Some("start".into()) }).await?;
+        self.dispatch(&task_id, DispatchInput { intent: Some("start".into()), ..first }).await?;
         Ok(lock(&self.store).task_detail(&task_id)?)
     }
 
@@ -332,6 +355,7 @@ impl Engine {
             "developerInstructions": self.instructions(),
             "serviceName": "devpulse",
         });
+        let explicit = settings.model.as_deref().is_some_and(|m| !m.is_empty());
         if let Some(m) = settings.model.filter(|m| !m.is_empty()) {
             params["model"] = json!(m);
         }
@@ -361,7 +385,9 @@ impl Engine {
         }
         lock(&self.rt).threads.insert(
             tid.clone(),
-            ThreadCtx { session_id: session.id.clone(), task_id: session.task_id.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new() },
+            ThreadCtx { session_id: session.id.clone(), task_id: session.task_id.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
+                model: resp.get("model").and_then(Value::as_str).map(str::to_string), effort: resp.get("reasoningEffort").and_then(Value::as_str).map(str::to_string),
+                overridden: explicit, usage_base: HashMap::new() },
         );
         Ok(tid)
     }
@@ -391,10 +417,12 @@ impl Engine {
         if let Some((tid, (engine_turn, local_turn))) = active.clone()
             && (intent == "auto" || intent == "steer")
         {
+            let files = self.collect_attachments(task_id, input.attachments.clone()).await?;
+            let mut inputs = vec![text_input(&text)];
+            inputs.extend(attach::inputs(&files));
             let server = self.server().await?;
-            server
-                .request("turn/steer", json!({"threadId": tid, "expectedTurnId": engine_turn, "input": [text_input(&text)]}))
-                .await?;
+            server.request("turn/steer", json!({"threadId": tid, "expectedTurnId": engine_turn, "input": inputs})).await?;
+            self.record_attachments(task_id, &local_turn, &files);
             return Ok(lock(&self.store).get_turn(&local_turn)?);
         }
         if active.is_some() && !fresh {
@@ -405,7 +433,9 @@ impl Engine {
             let _ = server.request("turn/interrupt", json!({"threadId": tid, "turnId": engine_turn})).await;
         }
 
+        let files = self.collect_attachments(task_id, input.attachments.clone()).await?;
         let tid = self.ensure_thread(&session, fresh).await?;
+        let (model, effort) = self.turn_model(&tid).await;
         let ti = match intent {
             "start" => TurnIntent::Start,
             "fresh_context" => TurnIntent::FreshContext,
@@ -417,6 +447,7 @@ impl Engine {
         }
         let picked = if task.scratch { Vec::new() } else { self.pick_knowledge(&session, &tid, &text).await };
         let mut inputs = vec![text_input(&text)];
+        inputs.extend(attach::inputs(&files));
         if !picked.is_empty() {
             inputs.push(text_input(&knowledge::render(&picked)));
         }
@@ -432,10 +463,16 @@ impl Engine {
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
         self.emit_task(task_id);
 
+        self.record_attachments(task_id, &turn.id, &files);
+        let mut params = json!({"threadId": tid, "input": inputs, "clientUserMessageId": turn.id});
+        if let Some(m) = &model {
+            params["model"] = json!(m);
+        }
+        if let Some(e) = &effort {
+            params["effort"] = json!(e);
+        }
         let server = self.server().await?;
-        let res = server
-            .request("turn/start", json!({"threadId": tid, "input": inputs, "clientUserMessageId": turn.id}))
-            .await;
+        let res = server.request("turn/start", params).await;
         match res {
             Ok(r) => {
                 if let Some(eid) = r.pointer("/turn/id").and_then(Value::as_str) {
@@ -450,6 +487,75 @@ impl Engine {
                 Err(e.into())
             }
         }
+    }
+
+    /// codex 当前可用的模型；`refresh` 时重新拉取。
+    pub async fn models(self: &Arc<Self>, refresh: bool) -> Result<Vec<catalog::ModelInfo>> {
+        if !refresh && let Some(m) = lock(&self.models).clone() {
+            return Ok(m);
+        }
+        let server = self.server().await?;
+        let list = catalog::list(&server).await?;
+        *lock(&self.models) = Some(list.clone());
+        Ok(list)
+    }
+
+    /// 本回合要显式指定的模型与强度。设置为“默认”且线程从未指定过时不传，由 codex 决定。
+    async fn turn_model(self: &Arc<Self>, tid: &str) -> (Option<String>, Option<String>) {
+        let s = self.settings();
+        let chosen = s.model.filter(|m| !m.is_empty());
+        let restore = chosen.is_none() && lock(&self.rt).threads.get(tid).is_some_and(|t| t.overridden);
+        let (model, effort) = if restore {
+            match self.models(false).await.ok().and_then(|l| l.into_iter().find(|m| m.is_default)) {
+                Some(d) => (Some(d.id), d.default_effort),
+                None => (None, None),
+            }
+        } else if chosen.is_some() {
+            (chosen, s.effort.filter(|e| !e.is_empty()))
+        } else {
+            (None, None)
+        };
+        if let Some(m) = &model
+            && let Some(t) = lock(&self.rt).threads.get_mut(tid)
+        {
+            t.model = Some(m.clone());
+            if effort.is_some() {
+                t.effort = effort.clone();
+            }
+            t.overridden = !restore;
+        }
+        (model, effort)
+    }
+
+    async fn collect_attachments(&self, task_id: &str, paths: Vec<String>) -> Result<Vec<attach::Attachment>> {
+        let (dir, id) = (self.data_dir.clone(), task_id.to_string());
+        tokio::task::spawn_blocking(move || attach::collect(&dir, &id, &paths)).await.map_err(|e| EngineError::Invalid(e.to_string()))?.map_err(EngineError::Invalid)
+    }
+
+    fn record_attachments(&self, task_id: &str, turn_id: &str, files: &[attach::Attachment]) {
+        if !files.is_empty()
+            && let Ok(Some(item)) = lock(&self.store).append_item(turn_id, ItemKind::Notice, None, &json!({"type": "attachments", "files": files}))
+        {
+            self.emit(EngineEvent::ItemAppended { task_id: task_id.into(), item });
+        }
+    }
+
+    /// 由线程累计用量推出本回合用量。累计值可重复、可漏收，结果不受影响。
+    fn on_usage(&self, task_id: &str, tid: &str, p: &Value) -> Result<()> {
+        // 恢复线程时会补发旧回合的用量：只认已绑定的回合，绝不落到等待中的新回合上
+        let Some(turn_id) = p.get("turnId").and_then(Value::as_str).and_then(|t| lock(&self.rt).turn_map.get(t).cloned()) else { return Ok(()) };
+        let (Some(total), Some(last)) = (p.pointer("/tokenUsage/total").map(breakdown), p.pointer("/tokenUsage/last").map(breakdown)) else { return Ok(()) };
+        let usage = {
+            let mut rt = lock(&self.rt);
+            let Some(t) = rt.threads.get_mut(tid) else { return Ok(()) };
+            let first = std::array::from_fn(|i| (total[i] - last[i]).max(0));
+            let base = *t.usage_base.entry(turn_id.clone()).or_insert(first);
+            let d: [i64; 5] = std::array::from_fn(|i| (total[i] - base[i]).max(0));
+            TurnUsage { turn_id, model: t.model.clone(), effort: t.effort.clone(), input: d[0], cached: d[1], output: d[2], reasoning: d[3], total: d[4] }
+        };
+        lock(&self.store).set_turn_usage(&usage)?;
+        self.emit(EngineEvent::UsageUpdated { task_id: task_id.into(), usage });
+        Ok(())
     }
 
     /// 挑选与本次消息相关、且本线程尚未附带过的知识库条目（读执行目录里的 docs/，与代码同版本）。
@@ -607,6 +713,7 @@ impl Engine {
             }
         }
         lock(&self.store).delete_task(task_id)?;
+        let _ = std::fs::remove_dir_all(attach::task_dir(&self.data_dir, task_id));
         self.emit(EngineEvent::TaskRemoved { task_id: task_id.into() });
         Ok(kept)
     }
@@ -714,6 +821,7 @@ impl Engine {
                     self.emit(EngineEvent::DiffUpdated { task_id, turn_id });
                 }
             }
+            "thread/tokenUsage/updated" => self.on_usage(&task_id, tid, p)?,
             "turn/plan/updated" => {
                 if let Some(turn_id) = self.local_turn(tid, engine_turn) {
                     if let Some(t) = lock(&self.rt).threads.get_mut(tid) {
@@ -858,13 +966,18 @@ fn text_input(text: &str) -> Value {
     json!({"type": "text", "text": text, "text_elements": []})
 }
 
+/// [输入, 缓存命中, 输出, 推理, 合计]
+fn breakdown(v: &Value) -> [i64; 5] {
+    ["inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"].map(|k| v.get(k).and_then(Value::as_i64).unwrap_or(0))
+}
+
 /// 去掉体积大且前端用不到的字段（命令输出截断到 64KB；附带的知识库正文另有留痕，不随用户消息落库）。
 fn compact_item(item: &Value) -> Value {
     let mut v = item.clone();
     if item.get("type").and_then(Value::as_str) == Some("userMessage")
         && let Some(c) = v.get_mut("content").and_then(Value::as_array_mut)
     {
-        c.retain(|x| !x.get("text").and_then(Value::as_str).is_some_and(|t| t.starts_with(knowledge::INJECT_TAG)));
+        c.retain(|x| !x.get("text").and_then(Value::as_str).is_some_and(|t| t.starts_with(knowledge::INJECT_TAG) || t.starts_with(attach::FILES_TAG)));
     }
     if let Some(out) = v.get_mut("aggregatedOutput")
         && let Some(s) = out.as_str()
@@ -927,6 +1040,46 @@ mod tests {
     fn injected_knowledge_is_not_stored_with_user_message() {
         let it = json!({"type": "userMessage", "content": [text_input("修登录"), text_input(&knowledge::render(&[]))]});
         assert_eq!(compact_item(&it)["content"], json!([text_input("修登录")]));
+    }
+
+    #[test]
+    fn usage_is_per_turn_and_ignores_replays() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let e = Engine::new(store.clone(), std::env::temp_dir().join(format!("dp-usage-{}", ids::new_id())), Arc::new(|_: EngineEvent| {}));
+        let (sid, task) = {
+            let mut s = lock(&store);
+            let d = s.create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+            (d.sessions[0].id.clone(), d.task.id)
+        };
+        let begin = |engine_turn: &str| {
+            let t = lock(&store).start_turn(&sid, TurnIntent::FollowUp, "x").unwrap();
+            lock(&e.rt).turn_map.insert(engine_turn.into(), t.id.clone());
+            t.id
+        };
+        lock(&e.rt).threads.insert("th".into(), ThreadCtx {
+            session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
+            model: Some("m".into()), effort: None, overridden: false, usage_base: HashMap::new(),
+        });
+        let send = |turn: &str, total: i64, last: i64| {
+            let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
+            e.on_notification("thread/tokenUsage/updated", &json!({"threadId": "th", "turnId": turn, "tokenUsage": {"total": b(total), "last": b(last)}})).unwrap();
+        };
+        let total = |id: &str| lock(&store).task_detail(&task).unwrap().usage.iter().find(|u| u.turn_id == id).map(|u| u.total);
+        let a = begin("ea");
+        send("ea", 100, 100);
+        send("ea", 250, 150);
+        send("ea", 250, 150);
+        assert_eq!(total(&a), Some(250));
+        lock(&store).finish_turn(&a, TurnStatus::Completed, None).unwrap();
+        // 新回合等待绑定时补发的旧用量不得计入
+        let b = lock(&store).start_turn(&sid, TurnIntent::FollowUp, "y").unwrap().id;
+        lock(&e.rt).threads.get_mut("th").unwrap().pending_turn = Some(b.clone());
+        send("unknown-old", 250, 150);
+        assert_eq!(total(&b), None);
+        assert_eq!(lock(&e.rt).threads["th"].pending_turn.as_deref(), Some(b.as_str()));
+        e.bind_turn("th", "eb");
+        send("eb", 330, 80);
+        assert_eq!((total(&a), total(&b)), (Some(250), Some(80)));
     }
 
     #[test]

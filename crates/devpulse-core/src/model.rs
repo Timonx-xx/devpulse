@@ -198,6 +198,19 @@ pub struct TaskBrief {
     pub failure_message: Option<String>,
 }
 
+/// 一个回合消耗的 Token。`cached` 含在 `input` 内，`reasoning` 含在 `output` 内。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TurnUsage {
+    pub turn_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub input: i64,
+    pub cached: i64,
+    pub output: i64,
+    pub reasoning: i64,
+    pub total: i64,
+}
+
 /// 单个回合的时间与结果，供活动统计按本地日期归集。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TurnActivity {
@@ -207,6 +220,8 @@ pub struct TurnActivity {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub ended_at: Option<i64>,
+    /// 没有采集到（旧回合、其他设备同步来的回合）时为空，不等于 0。
+    pub usage: Option<TurnUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -260,4 +275,6 @@ pub struct TaskDetail {
     pub sessions: Vec<Session>,
     pub turns: Vec<Turn>,
     pub items: Vec<TurnItem>,
+    #[serde(default)]
+    pub usage: Vec<TurnUsage>,
 }

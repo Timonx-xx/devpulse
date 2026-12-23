@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use devpulse_core::Store;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, codex, git, knowledge, project};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, catalog, codex, git, knowledge, project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State};
@@ -161,6 +161,28 @@ async fn kb_verify(st: State<'_, AppState>, id: String, path: String) -> CmdResu
 
 // ---------------------------------------------------------------- 任务 / 派活
 
+/// codex 可用模型与各自支持的推理强度。
+#[tauri::command]
+async fn codex_models(st: State<'_, AppState>, refresh: bool) -> CmdResult<Vec<catalog::ModelInfo>> {
+    st.engine.models(refresh).await.map_err(err)
+}
+
+#[tauri::command]
+async fn attach_inspect(paths: Vec<String>) -> Vec<Result<attach::Attachment, String>> {
+    paths.iter().map(|p| attach::inspect(p)).collect()
+}
+
+/// 粘贴的图片没有路径，先存进数据目录。
+#[tauri::command]
+async fn attach_paste(st: State<'_, AppState>, name: String, data: String) -> CmdResult<attach::Attachment> {
+    attach::stash(&st.data_dir, &name, &data)
+}
+
+#[tauri::command]
+async fn attach_preview(path: String) -> CmdResult<String> {
+    tauri::async_runtime::spawn_blocking(move || attach::preview(&path)).await.map_err(err)?
+}
+
 #[tauri::command]
 fn list_tasks(st: State<'_, AppState>) -> CmdResult<Vec<Task>> {
     store(&st).list_tasks().map_err(err)
@@ -182,8 +204,8 @@ fn task_detail(st: State<'_, AppState>, id: String) -> CmdResult<TaskDetail> {
 }
 
 #[tauri::command]
-async fn create_task(st: State<'_, AppState>, input: NewTask, prompt: String) -> CmdResult<TaskDetail> {
-    st.engine.create_task(input, prompt).await.map_err(err)
+async fn create_task(st: State<'_, AppState>, input: NewTask, prompt: String, attachments: Option<Vec<String>>) -> CmdResult<TaskDetail> {
+    st.engine.create_task(input, DispatchInput { text: prompt, attachments: attachments.unwrap_or_default(), intent: None }).await.map_err(err)
 }
 
 #[tauri::command]
@@ -268,7 +290,7 @@ struct GitOverview {
 }
 
 #[tauri::command]
-async fn git_overview(st: State<'_, AppState>, target: String, rev: Option<String>, limit: Option<usize>) -> CmdResult<GitOverview> {
+async fn git_overview(st: State<'_, AppState>, target: String, rev: Option<String>, limit: Option<usize>, sessions: Option<bool>) -> CmdResult<GitOverview> {
     let repo = repo_of(&st, &target)?;
     tauri::async_runtime::spawn_blocking(move || -> CmdResult<GitOverview> {
         if !git::is_repo(&repo) {
@@ -278,7 +300,7 @@ async fn git_overview(st: State<'_, AppState>, target: String, rev: Option<Strin
             path: repo.to_string_lossy().into_owned(),
             status: git::status(&repo).map_err(err)?,
             branches: git::branches(&repo).map_err(err)?,
-            commits: git::log(&repo, rev.as_deref(), limit.unwrap_or(300)).map_err(err)?,
+            commits: git::log(&repo, rev.as_deref(), limit.unwrap_or(300), sessions.unwrap_or(false)).map_err(err)?,
         })
     })
     .await
@@ -448,6 +470,10 @@ pub fn run() {
             kb_save,
             kb_meta,
             kb_verify,
+            codex_models,
+            attach_inspect,
+            attach_paste,
+            attach_preview,
             list_tasks,
             task_briefs,
             turn_activity,

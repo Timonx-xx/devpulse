@@ -288,9 +288,9 @@ impl Store {
     /// `since_ms` 之后创建的回合（只含时间与结果）。
     pub fn turn_activity(&self, since_ms: i64) -> Result<Vec<TurnActivity>> {
         let mut st = self.conn.prepare(
-            "SELECT k.id, k.project_id, t.status, t.created_at, t.started_at, t.ended_at
-             FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id
-             WHERE t.created_at>=?1 AND k.deleted_at IS NULL ORDER BY t.created_at",
+            &format!("SELECT k.id, k.project_id, t.status, t.created_at, t.started_at, t.ended_at, {USAGE_COLS}
+             FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id LEFT JOIN turn_usage u ON u.turn_id=t.id
+             WHERE t.created_at>=?1 AND k.deleted_at IS NULL ORDER BY t.created_at"),
         )?;
         let rows = st.query_map([since_ms], |r| {
             Ok(TurnActivity {
@@ -300,9 +300,20 @@ impl Store {
                 created_at: r.get(3)?,
                 started_at: r.get(4)?,
                 ended_at: r.get(5)?,
+                usage: usage_at(r, 6)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// 写入（覆盖）某回合的 Token 用量。
+    pub fn set_turn_usage(&mut self, u: &TurnUsage) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO turn_usage(turn_id,model,effort,input,cached,output,reasoning,total,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(turn_id) DO UPDATE SET model=?2,effort=?3,input=?4,cached=?5,output=?6,reasoning=?7,total=?8,updated_at=?9",
+            params![u.turn_id, u.model, u.effort, u.input, u.cached, u.output, u.reasoning, u.total, now_ms()],
+        )?;
+        Ok(())
     }
 
     /// 仅本机执行的任务（团队动态按设备上报，不重复上报其他设备同步来的任务）。
@@ -321,6 +332,7 @@ impl Store {
         let sessions = self.sessions_of(task_id)?;
         let mut turns = Vec::new();
         let mut items = Vec::new();
+        let mut usage = Vec::new();
         for s in &sessions {
             let mut st = self.conn.prepare(&format!("{TURN_SELECT} WHERE session_id=?1 ORDER BY ordinal"))?;
             turns.extend(st.query_map([&s.id], turn_from_row)?.collect::<std::result::Result<Vec<_>, _>>()?);
@@ -328,8 +340,10 @@ impl Store {
                 "SELECT id,session_id,turn_id,seq,kind,payload,created_at FROM turn_items WHERE session_id=?1 ORDER BY seq",
             )?;
             items.extend(si.query_map([&s.id], item_from_row)?.collect::<std::result::Result<Vec<_>, _>>()?);
+            let mut su = self.conn.prepare(&format!("SELECT {USAGE_COLS} FROM turn_usage u JOIN turns t ON t.id=u.turn_id WHERE t.session_id=?1"))?;
+            usage.extend(su.query_map([&s.id], |r| usage_at(r, 0))?.collect::<std::result::Result<Vec<_>, _>>()?.into_iter().flatten());
         }
-        Ok(TaskDetail { task, sessions, turns, items })
+        Ok(TaskDetail { task, sessions, turns, items, usage })
     }
 
     pub fn rename_task(&mut self, id: &str, title: &str, source: TitleSource) -> Result<Task> {
@@ -795,6 +809,23 @@ fn session_ctx(tx: &Transaction, session_id: &str) -> Result<SessionCtx> {
     )
     .optional()?
     .ok_or_else(|| StoreError::NotFound(format!("session {session_id}")))
+}
+
+const USAGE_COLS: &str = "u.turn_id,u.model,u.effort,u.input,u.cached,u.output,u.reasoning,u.total";
+
+/// 从第 `at` 列起读取用量；左连接未命中时为空。
+fn usage_at(r: &Row, at: usize) -> rusqlite::Result<Option<TurnUsage>> {
+    let Some(turn_id) = r.get(at)? else { return Ok(None) };
+    Ok(Some(TurnUsage {
+        turn_id,
+        model: r.get(at + 1)?,
+        effort: r.get(at + 2)?,
+        input: r.get(at + 3)?,
+        cached: r.get(at + 4)?,
+        output: r.get(at + 5)?,
+        reasoning: r.get(at + 6)?,
+        total: r.get(at + 7)?,
+    }))
 }
 
 fn bad_enum(col: usize, v: String) -> rusqlite::Error {

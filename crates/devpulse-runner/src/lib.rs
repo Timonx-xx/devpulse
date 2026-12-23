@@ -1,6 +1,8 @@
 //! DevPulse v2 执行侧：本机 codex 定位与 app-server 客户端、派活引擎、git 操作与项目规范。
 
 pub mod appserver;
+pub mod attach;
+pub mod catalog;
 pub mod codex;
 pub mod engine;
 pub mod env;

@@ -191,8 +191,24 @@ fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
     assert_eq!(act[0].project_id.as_deref(), Some(pid.as_str()));
     assert!(s.turn_activity(now_ms() + 60_000).unwrap().is_empty());
 
+    // 用量可覆盖写；没有采集到的回合为空；不产生同步变更
+    let seq = s.changes_since(0, 1000).unwrap().len();
+    let u = TurnUsage { turn_id: t1.id.clone(), model: Some("m".into()), input: 10, cached: 4, output: 3, reasoning: 1, total: 13, ..Default::default() };
+    s.set_turn_usage(&TurnUsage { total: 1, ..u.clone() }).unwrap();
+    s.set_turn_usage(&u).unwrap();
+    let act = s.turn_activity(0).unwrap();
+    assert_eq!((act[0].usage.as_ref(), act[1].usage.as_ref()), (Some(&u), None));
+    assert_eq!(s.task_detail(&a.task.id).unwrap().usage, vec![u]);
+    assert_eq!(s.changes_since(0, 1000).unwrap().len(), seq);
+    // 临时会话关闭即净场，用量一并清除
+    let st = s.start_turn(&empty.sessions[0].id, TurnIntent::Start, "x").unwrap();
+    s.set_turn_usage(&TurnUsage { turn_id: st.id.clone(), ..Default::default() }).unwrap();
+    s.finish_turn(&st.id, TurnStatus::Completed, None).unwrap();
+    s.delete_task(&empty.task.id).unwrap();
+    assert_eq!(s.turn_activity(0).unwrap().len(), 2);
+
     s.finish_turn(&t2.id, TurnStatus::Completed, None).unwrap();
     s.delete_task(&a.task.id).unwrap();
     assert!(s.turn_activity(0).unwrap().is_empty());
-    assert_eq!(s.task_briefs().unwrap().len(), 1);
+    assert!(s.task_briefs().unwrap().is_empty());
 }

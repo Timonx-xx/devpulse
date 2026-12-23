@@ -138,4 +138,18 @@ CREATE TABLE sync_peers (
 "#,
     // 0002 —— 跨设备识别同一仓库的单向标识（由其他设备同步而来的项目没有 remote_url）
     "ALTER TABLE projects ADD COLUMN repo_key TEXT;",
+    // 0003 —— 回合 Token 用量（引擎事件采集，只留本机，不进变更日志、不参与同步）
+    r#"
+CREATE TABLE turn_usage (
+  turn_id    TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+  model      TEXT,
+  effort     TEXT,
+  input      INTEGER NOT NULL,
+  cached     INTEGER NOT NULL,
+  output     INTEGER NOT NULL,
+  reasoning  INTEGER NOT NULL,
+  total      INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+"#,
 ];

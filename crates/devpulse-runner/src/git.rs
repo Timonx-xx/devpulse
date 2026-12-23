@@ -202,15 +202,27 @@ pub struct BranchInfo {
     pub head: String,
     pub subject: String,
     pub committed_at: i64,
+    /// 提交已全部包含在当前 HEAD 中。
+    pub merged: bool,
+    /// 正被某个工作树检出（含主检出）。
+    pub checked_out: bool,
 }
 
+/// 由工具为每次会话自动建立的分支：数量多、生命周期短，提交图与列表默认收起。
+pub const SESSION_PREFIXES: &[&str] = &["hermesh/", "devpulse/", "codex/", "claude/"];
+
 pub fn branches(repo: &Path) -> Result<Vec<BranchInfo>> {
-    let fmt = "%(refname)%09%(refname:short)%09%(HEAD)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(objectname:short)%09%(committerdate:unix)%09%(contents:subject)";
+    let fmt = "%(refname)%09%(refname:short)%09%(HEAD)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(objectname:short)%09%(committerdate:unix)%09%(worktreepath)%09%(contents:subject)";
     let out = run(repo, &["for-each-ref", &format!("--format={fmt}"), "refs/heads", "refs/remotes"])?;
+    let merged: std::collections::HashSet<String> = run(repo, &["for-each-ref", "--merged=HEAD", "--format=%(refname)", "refs/heads", "refs/remotes"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
     let mut v = Vec::new();
     for line in out.lines() {
-        let p: Vec<&str> = line.splitn(8, '\t').collect();
-        if p.len() < 8 || p[0].ends_with("/HEAD") {
+        let p: Vec<&str> = line.splitn(9, '\t').collect();
+        if p.len() < 9 || p[0].ends_with("/HEAD") {
             continue;
         }
         let (mut ahead, mut behind) = (0, 0);
@@ -230,7 +242,9 @@ pub fn branches(repo: &Path) -> Result<Vec<BranchInfo>> {
             behind,
             head: p[5].to_string(),
             committed_at: p[6].parse::<i64>().unwrap_or(0) * 1000,
-            subject: p[7].to_string(),
+            merged: merged.contains(p[0]),
+            checked_out: !p[7].is_empty(),
+            subject: p[8].to_string(),
         });
     }
     Ok(v)
@@ -248,13 +262,27 @@ pub struct CommitInfo {
     pub refs: Vec<String>,
 }
 
-/// 提交列表（拓扑序，含父提交，供前端绘制提交图）。`rev` 为空时取全部分支。
-pub fn log(repo: &Path, rev: Option<&str>, limit: usize) -> Result<Vec<CommitInfo>> {
+/// 提交列表（拓扑序，含父提交，供前端绘制提交图）。`rev` 为空时取当前 HEAD、全部分支与标签；
+/// `sessions` 为假时略去会话分支。只看分支与标签，不含工具写在其他命名空间下的内部引用。
+pub fn log(repo: &Path, rev: Option<&str>, limit: usize, sessions: bool) -> Result<Vec<CommitInfo>> {
     let n = format!("-n{}", limit.clamp(1, 2000));
-    let mut args = vec!["log", "--topo-order", "--format=%H%x09%P%x09%an%x09%ct%x09%D%x09%s", &n];
+    let hide: Vec<(String, String)> = SESSION_PREFIXES.iter().map(|p| (format!("--exclude={p}*"), format!("--exclude=*/{p}*"))).collect();
+    let mut args = vec!["log", "--topo-order", "--decorate-refs=refs/heads", "--decorate-refs=refs/remotes", "--decorate-refs=refs/tags", "--format=%H%x09%P%x09%an%x09%ct%x09%D%x09%s", &n];
     match rev {
-        Some(r) if !r.is_empty() => args.push(r),
-        _ => args.push("--all"),
+        Some(r) if !r.is_empty() && !r.starts_with('-') => args.push(r),
+        _ => {
+            if !sessions {
+                args.extend(hide.iter().map(|h| h.0.as_str()));
+            }
+            args.push("--branches");
+            if !sessions {
+                args.extend(hide.iter().map(|h| h.1.as_str()));
+            }
+            args.extend(["--remotes", "--tags"]);
+            if head_commit(repo).is_some() {
+                args.push("HEAD");
+            }
+        }
     }
     let out = run(repo, &args)?;
     Ok(out
@@ -601,7 +629,7 @@ mod tests {
         let r = merge(p, "devpulse/s1", None).unwrap();
         assert!(r.ok);
         assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\ntwo\n");
-        let commits = log(p, None, 10).unwrap();
+        let commits = log(p, None, 10, true).unwrap();
         assert_eq!(commits[0].parents.len(), 2, "no-ff 合并提交");
         undo_to(p, r.undo_ref.as_deref().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\n");

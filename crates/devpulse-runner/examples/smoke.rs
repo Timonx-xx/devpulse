@@ -29,9 +29,35 @@ async fn main() {
         engine.save_settings(&devpulse_runner::EngineSettings { mode: devpulse_runner::RuntimeMode::Supervised, ..Default::default() }).unwrap();
     }
     let p = store.lock().unwrap().add_project("demo", &repo.to_string_lossy(), None).unwrap();
+    if std::env::var("DP_SMOKE_MODE").as_deref() == Ok("attach") {
+        // 图片（橙色方块）+ 文本附件 + 指定模型与强度 + 用量
+        let models = engine.models(false).await.expect("models");
+        println!("models: {:?}", models.iter().map(|m| (&m.id, m.efforts.len(), m.is_default)).collect::<Vec<_>>());
+        let pick = models.iter().find(|m| !m.is_default && m.images).unwrap_or(&models[0]);
+        engine.save_settings(&devpulse_runner::EngineSettings { model: Some(pick.id.clone()), effort: Some("low".into()), ..Default::default() }).unwrap();
+        let img = devpulse_runner::attach::stash(&root.join("data"), "色块.png", "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgEsItucy+Cb2GwAstOXouAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAwKX5gfFaZ4bdfwAAAABJRU5ErkJggg==").unwrap();
+        let txt = root.join("口令 表.txt");
+        std::fs::write(&txt, "口令：qingzhu-9034\n").unwrap();
+        let input = DispatchInput { text: "只回复一行：图片的主色调，以及附件文本里的口令。".into(), attachments: vec![img.path, txt.to_string_lossy().into_owned()], ..Default::default() };
+        let d = engine.create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, input).await.expect("create_task");
+        wait_turn(&mut rx, &engine).await;
+        // 改回默认模型后再追问一轮
+        engine.save_settings(&Default::default()).unwrap();
+        engine.dispatch(&d.task.id, "只回复：好".to_string().into()).await.expect("follow-up");
+        wait_turn(&mut rx, &engine).await;
+        let d = store.lock().unwrap().task_detail(&d.task.id).unwrap();
+        for it in &d.items {
+            println!("  #{} {:?} {}", it.seq, it.kind, it.payload.to_string().chars().take(420).collect::<String>());
+        }
+        for u in &d.usage {
+            println!("usage {:?} {:?} in={} cached={} out={} reasoning={} total={}", u.model, u.effort, u.input, u.cached, u.output, u.reasoning, u.total);
+        }
+        engine.shutdown().await;
+        return;
+    }
     if kb {
         let d = engine
-            .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "不要读取任何文件、不要运行命令，直接回复：本项目约定的问候语是什么？".into())
+            .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "不要读取任何文件、不要运行命令，直接回复：本项目约定的问候语是什么？".to_string())
             .await
             .expect("create_task");
         wait_turn(&mut rx, &engine).await;
@@ -42,7 +68,7 @@ async fn main() {
         return;
     }
     let detail = engine
-        .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "在仓库根目录创建 hello.txt，内容为一行 hi。不要提交。完成后用一句话回复。".into())
+        .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "在仓库根目录创建 hello.txt，内容为一行 hi。不要提交。完成后用一句话回复。".to_string())
         .await
         .expect("create_task");
     let task_id = detail.task.id.clone();
@@ -50,7 +76,7 @@ async fn main() {
         // 等到首个进行中条目再纠偏
         loop {
             if let Some(EngineEvent::ItemLive { .. }) | Some(EngineEvent::ItemAppended { .. }) = rx.recv().await {
-                let t = engine.dispatch(&task_id, DispatchInput { text: "补充要求：再额外创建 steer.txt，内容为一行 ok。".into(), intent: None }).await.expect("steer");
+                let t = engine.dispatch(&task_id, DispatchInput { text: "补充要求：再额外创建 steer.txt，内容为一行 ok。".into(), ..Default::default() }).await.expect("steer");
                 println!("steered into turn {}", t.ordinal);
                 break;
             }
@@ -62,7 +88,7 @@ async fn main() {
     }
     wait_turn(&mut rx, &engine).await;
     if supervised { engine.shutdown().await; return; }
-    engine.dispatch(&task_id, DispatchInput { text: "再追加一行 bye 到 hello.txt，一句话回复".into(), intent: None }).await.expect("follow-up");
+    engine.dispatch(&task_id, DispatchInput { text: "再追加一行 bye 到 hello.txt，一句话回复".into(), ..Default::default() }).await.expect("follow-up");
     wait_turn(&mut rx, &engine).await;
     let d = store.lock().unwrap().task_detail(&task_id).unwrap();
     println!("task={} status={:?} turns={} items={}", d.task.title, d.task.status, d.turns.len(), d.items.len());
