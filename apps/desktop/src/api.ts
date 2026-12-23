@@ -14,7 +14,7 @@ export interface Task {
 }
 export interface Session {
   id: string; task_id: string; engine: string; engine_thread_id: string | null; exec_device: string;
-  workspace_mode: "worktree" | "in_place" | "scratch_dir"; cwd: string | null; branch: string | null;
+  workspace_mode: "worktree" | "in_place" | "scratch_dir" | "empty_dir"; cwd: string | null; branch: string | null;
   base_commit: string | null; status: "idle" | "running" | "waiting_input" | "crashed" | "closed";
   created_at: number; updated_at: number; rev: number;
 }
@@ -727,6 +727,7 @@ export const api = {
   listProjects: () => invoke<ProjectView[]>("list_projects"),
   addProject: (path: string, spaceId?: string | null) => invoke<ProjectView>("add_project", { path, spaceId: spaceId ?? null }),
   bindProjectPath: (projectId: string, path: string) => invoke<ProjectView>("bind_project_path", { projectId, path }),
+  unbindProjectPath: (projectId: string) => invoke<ProjectView>("unbind_project_path", { projectId }),
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
   projectDocs: (id: string, extraProjectIds?: string[]) =>
     invoke<DocsState>("project_docs", { id, extraProjectIds: extraProjectIds ?? null }),

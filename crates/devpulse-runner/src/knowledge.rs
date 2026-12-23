@@ -1002,9 +1002,10 @@ fn relevant_from_entries(
 
     let mut cands: Vec<Cand> = Vec::new();
     for (e, &(hc, bc, raw)) in docs.into_iter().zip(&lex_scores) {
-        let scope_score = if e.scope.is_empty() { None } else { matched_scopes.get(&e.scope).copied() };
+        let is_team_global = e.source_kind == "team";
+        let scope_score = if e.scope.is_empty() || is_team_global { None } else { matched_scopes.get(&e.scope).copied() };
         let scope_hit = scope_score.is_some();
-        let foreign_scope = has_scoped_target && !e.scope.is_empty() && !scope_hit;
+        let foreign_scope = has_scoped_target && !e.scope.is_empty() && !is_team_global && !scope_hit;
         let scope_bonus = if scope_hit { 3.0 } else { 0.0 };
         let w = f64::from(e.weight);
 
@@ -1016,8 +1017,8 @@ fn relevant_from_entries(
                 // 已明确涉及其他子项目时，不串注入无关子项目的 AGENT_RULES
                 continue;
             }
-            // 根 AGENT_RULES 或命中子项目的 AGENT_RULES 保底高权重注入
-            if e.scope.is_empty() || scope_hit {
+            // 根 AGENT_RULES、团队公共层规则或命中子项目的 AGENT_RULES 保底高权重注入
+            if e.scope.is_empty() || is_team_global || scope_hit {
                 let base = if scope_hit { 12.0 + scope_score.unwrap_or(0.0) * 0.2 } else { 10.0 };
                 let score = base + (raw + scope_bonus) * w;
                 cands.push(Cand { score, topic_score: 0.0, guaranteed: true, entry: e });
@@ -1920,6 +1921,137 @@ pub struct KbOverlay {
     pub path_prefix: String,
 }
 
+/// 团队中心共享知识库镜像根目录（`<data_dir>/hub-kb/<space_id>`）。
+pub fn hub_kb_mirror_root(data_dir: &Path, space_id: &str) -> PathBuf {
+    data_dir.join("hub-kb").join(space_id)
+}
+
+/// 团队公共层共享知识库目录（`<data_dir>/hub-kb/<space_id>/_team`）。
+pub fn hub_kb_team_dir(data_dir: &Path, space_id: &str) -> PathBuf {
+    hub_kb_mirror_root(data_dir, space_id).join("_team")
+}
+
+/// 团队项目共享知识库目录（`<data_dir>/hub-kb/<space_id>/<hub_project_id>`）。
+pub fn hub_kb_project_dir(data_dir: &Path, space_id: &str, hub_project_id: &str) -> PathBuf {
+    hub_kb_mirror_root(data_dir, space_id).join(hub_project_id)
+}
+
+/// 本机项目级辅助知识库目录（`<data_dir>/project-kb/<project_id>`），用于免仓库项目的飞书同步文档镜像。
+pub fn project_local_kb_dir(data_dir: &Path, project_id: &str) -> PathBuf {
+    data_dir.join("project-kb").join(project_id)
+}
+
+/// 解析后的项目知识库上下文（融合可选本机仓库、团队共享层、个人飞书同步镜像与 Apifox 接口摘要）。
+pub struct ProjectKbContext {
+    pub local_root: Option<PathBuf>,
+    pub overlays: Vec<KbOverlay>,
+    pub cwd: PathBuf,
+    pub project_name: String,
+}
+
+/// 统一构建项目知识库检索上下文：无论项目是否绑定本机代码目录，均可融合团队共享知识库、飞书镜像与 Apifox 摘要。
+pub fn context_for_project(
+    data_dir: &Path,
+    store: &devpulse_core::Store,
+    project_id: &str,
+    extra_project_ids: &[String],
+) -> Res<ProjectKbContext> {
+    let proj = store.get_project(project_id).map_err(|e| e.to_string())?;
+    let local_root = proj
+        .local_path
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let mut overlays = Vec::new();
+    let space_is_team = store
+        .get_space(&proj.project.space_id)
+        .ok()
+        .is_some_and(|sp| sp.kind == devpulse_core::model::SpaceKind::Team);
+
+    let mut fallback_cwd = local_root.clone();
+    if space_is_team {
+        let team_dir = hub_kb_team_dir(data_dir, &proj.project.space_id);
+        overlays.push(KbOverlay {
+            dir: team_dir,
+            root_label: "@team".into(),
+            source_kind: "team".into(),
+            scope: "团队公共层".into(),
+            path_prefix: String::new(),
+        });
+        if let Some(ref hpid) = proj.project.hub_project_id {
+            let pdir = hub_kb_project_dir(data_dir, &proj.project.space_id, hpid);
+            if fallback_cwd.is_none() {
+                let _ = std::fs::create_dir_all(&pdir);
+                fallback_cwd = Some(pdir.clone());
+            }
+            overlays.push(KbOverlay {
+                dir: pdir,
+                root_label: "@hub".into(),
+                source_kind: "hub".into(),
+                scope: String::new(),
+                path_prefix: String::new(),
+            });
+        }
+        // 跨授权项目参考（严格限定在同一 Team Space 内，禁止跨团队串数据）
+        for raw_extra in extra_project_ids {
+            let epid = raw_extra.trim();
+            if epid.is_empty() || epid == project_id {
+                continue;
+            }
+            if let Ok(ep) = store.get_project(epid)
+                && ep.project.space_id == proj.project.space_id
+                && let Some(ref ehpid) = ep.project.hub_project_id
+            {
+                let edir = hub_kb_project_dir(data_dir, &ep.project.space_id, ehpid);
+                let label = format!("@ref/{}", ep.project.name);
+                overlays.push(KbOverlay {
+                    dir: edir,
+                    root_label: label.clone(),
+                    source_kind: "hub".into(),
+                    scope: ep.project.name.clone(),
+                    path_prefix: format!("{label}/"),
+                });
+            }
+        }
+    }
+
+    // 本机项目级飞书同步镜像（免仓库时 FeishuService 同步写入 `<data_dir>/project-kb/<project_id>/docs/feishu/*.md`）
+    let local_kb_dir = project_local_kb_dir(data_dir, project_id);
+    if local_kb_dir.is_dir() {
+        overlays.push(KbOverlay {
+            dir: local_kb_dir.clone(),
+            root_label: "@feishu".into(),
+            source_kind: "feishu".into(),
+            scope: String::new(),
+            path_prefix: String::new(),
+        });
+        if fallback_cwd.is_none() {
+            fallback_cwd = Some(local_kb_dir);
+        }
+    }
+
+    // 项目级 Apifox 摘要（按逻辑 project_id 索引，免仓库项目也能导入并在检索/问答/派活中命中）
+    overlays.push(KbOverlay {
+        dir: PathBuf::new(),
+        root_label: "@apifox".into(),
+        source_kind: "apifox_project".into(),
+        scope: project_id.to_string(),
+        path_prefix: String::new(),
+    });
+
+    let cwd = fallback_cwd.unwrap_or_else(|| {
+        let d = hub_kb_mirror_root(data_dir, &proj.project.space_id);
+        let _ = std::fs::create_dir_all(&d);
+        d
+    });
+    Ok(ProjectKbContext {
+        local_root,
+        overlays,
+        cwd,
+        project_name: proj.project.name,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncableKbDoc {
     pub path: String,
@@ -2048,6 +2180,24 @@ fn load_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> (Vec
     let mut seen_roots: HashSet<String> = roots.iter().map(|r| r.path.clone()).collect();
 
     for ov in overlays {
+        if ov.source_kind == "apifox_project" {
+            if let Some(snapshot) = crate::apifox::load_by_project_id(&ov.scope) {
+                let kr = KbRoot { path: "@apifox".into(), kind: "apifox".into(), scope: String::new() };
+                if seen_roots.insert("@apifox".to_string()) {
+                    roots.push(kr.clone());
+                }
+                let base_dir = local_root.unwrap_or_else(|| Path::new("."));
+                for (path, body) in snapshot.docs {
+                    if !seen_paths.insert(path.clone()) {
+                        continue;
+                    }
+                    let mut e = parse(base_dir, &kr, path, &body, snapshot.updated);
+                    e.freshness = Freshness { state: "unlinked".into(), changed: Vec::new() };
+                    entries.push(e);
+                }
+            }
+            continue;
+        }
         if !ov.dir.is_dir() {
             continue;
         }
@@ -2135,18 +2285,32 @@ pub fn docs_state_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay
     st
 }
 
-/// 融合读取文档正文（本机优先，未命中则从授权共享镜像读取，防路径穿越）。
+/// 融合读取文档正文（本机优先，未命中则从授权共享镜像与项目级 Apifox 摘要读取，防路径穿越）。
 pub fn read_doc_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay], rel: &str) -> Res<String> {
     if let Some(root) = local_root
         && let Ok(text) = project::read_doc(root, rel)
     {
         return Ok(text);
     }
+    if rel.starts_with("@apifox/") {
+        for ov in overlays {
+            if ov.source_kind == "apifox_project"
+                && let Some(mut snap) = crate::apifox::load_by_project_id(&ov.scope)
+                && let Some(doc) = snap.docs.remove(rel)
+            {
+                return Ok(doc);
+            }
+        }
+        return Err("接口已移除".into());
+    }
     let clean = rel.trim().replace('\\', "/").trim_start_matches('/').to_string();
     if clean.is_empty() || clean.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
         return Err("文档路径非法".into());
     }
     for ov in overlays {
+        if ov.source_kind == "apifox_project" {
+            continue;
+        }
         let sub = if ov.path_prefix.is_empty() {
             clean.as_str()
         } else if let Some(rest) = clean.strip_prefix(&ov.path_prefix) {

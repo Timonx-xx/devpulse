@@ -104,6 +104,7 @@ struct PendingOAuth {
 
 pub struct FeishuService {
     store: Arc<Mutex<Store>>,
+    data_dir: std::sync::RwLock<PathBuf>,
     vault: Arc<SecretVault>,
     refresh_gate: tokio::sync::Mutex<()>,
     http: reqwest::Client,
@@ -113,9 +114,11 @@ pub struct FeishuService {
 
 impl FeishuService {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: impl Into<PathBuf>) -> Self {
+        let dir = data_dir.into();
         Self {
             store,
-            vault: Arc::new(SecretVault::new(data_dir)),
+            vault: Arc::new(SecretVault::new(dir.clone())),
+            data_dir: std::sync::RwLock::new(dir),
             refresh_gate: Default::default(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
@@ -131,7 +134,13 @@ impl FeishuService {
     }
 
     pub fn set_data_dir(&self, data_dir: impl Into<PathBuf>) {
-        self.vault.set_data_dir(data_dir);
+        let dir = data_dir.into();
+        self.vault.set_data_dir(dir.clone());
+        *self.data_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    fn current_data_dir(&self) -> PathBuf {
+        self.data_dir.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -785,16 +794,25 @@ impl FeishuService {
             }
         }
 
-        // 5. 按需同步进项目知识库（docs/feishu/*.md）
+        // 5. 按需同步进项目知识库（已绑本地仓写入 `<repo>/docs/feishu/*.md`；免仓库项目写入 `<data_dir>/project-kb/<project_id>/docs/feishu/*.md`）
         let mut kb_path: Option<String> = None;
         let mut kb_synced = false;
-        if binding.sync_to_kb
-            && let Some(root) = project_root
-            && root.is_dir()
-        {
-            let (rel, written) = parser::sync_to_knowledge_base(root, binding, &doc_title, &markdown_body, now_ms())?;
-            kb_path = Some(rel);
-            kb_synced = written || binding.kb_path.is_none();
+        if binding.sync_to_kb {
+            let fallback_root = if project_root.is_some_and(std::path::Path::is_dir) {
+                None
+            } else {
+                let dir = crate::knowledge::project_local_kb_dir(&self.current_data_dir(), &binding.project_id);
+                std::fs::create_dir_all(&dir).map_err(|e| format!("创建项目飞书镜像目录失败：{e}"))?;
+                Some(dir)
+            };
+            let target_root = project_root
+                .filter(|p| p.is_dir())
+                .or(fallback_root.as_deref());
+            if let Some(root) = target_root {
+                let (rel, written) = parser::sync_to_knowledge_base(root, binding, &doc_title, &markdown_body, now_ms())?;
+                kb_path = Some(rel);
+                kb_synced = written || binding.kb_path.is_none();
+            }
         }
 
         let updated = self

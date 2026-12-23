@@ -86,8 +86,9 @@ pub fn task_dir(data_dir: &Path, task_id: &str) -> PathBuf {
     data_dir.join("attachments").join(task_id)
 }
 
-/// 复制到任务的附件目录。任何一个失败则整体放弃，不留半份。
-pub fn collect(data_dir: &Path, task_id: &str, paths: &[String]) -> Res<Vec<Attachment>> {
+/// 复制到指定附件根目录（如普通任务的 `attachments/<任务>`，或免仓库任务的 `<空工作区>/attachments`）。
+/// 任何一个失败则整体放弃，不留半份。
+pub fn collect_into(root_dir: &Path, paths: &[String]) -> Res<Vec<Attachment>> {
     if paths.len() > MAX_COUNT {
         return Err(format!("一次最多添加 {MAX_COUNT} 个附件"));
     }
@@ -95,7 +96,7 @@ pub fn collect(data_dir: &Path, task_id: &str, paths: &[String]) -> Res<Vec<Atta
         return Ok(vec![]);
     }
     let checked = paths.iter().map(|p| inspect(p)).collect::<Res<Vec<_>>>()?;
-    let base = task_dir(data_dir, task_id).join(new_id());
+    let base = root_dir.join(new_id());
     let mut out = Vec::new();
     for (i, a) in checked.into_iter().enumerate() {
         let dir = base.join(i.to_string());
@@ -107,6 +108,11 @@ pub fn collect(data_dir: &Path, task_id: &str, paths: &[String]) -> Res<Vec<Atta
         out.push(Attachment { path: dst.to_string_lossy().into_owned(), ..a });
     }
     Ok(out)
+}
+
+/// 复制到任务的附件目录。任何一个失败则整体放弃，不留半份。
+pub fn collect(data_dir: &Path, task_id: &str, paths: &[String]) -> Res<Vec<Attachment>> {
+    collect_into(&task_dir(data_dir, task_id), paths)
 }
 
 /// 缩略图用的 data URL，仅限图像文件。

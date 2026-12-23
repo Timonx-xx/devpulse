@@ -171,19 +171,79 @@ function Prompt({ s, setS, save }: Edit) {
 
 function Projects() {
   const projects = useStore((s) => s.projects);
+  const spaces = useStore((s) => s.spaces);
+  const spaceName = (sid: string) => spaces.find((x) => x.id === sid)?.name;
+  const teamProjects = projects.filter((p) => !!p.hub_project_id);
+  const localProjects = projects.filter((p) => !p.hub_project_id);
+
+  const bindCheckout = async (id: string, name: string) => {
+    const dir = await open({ directory: true, multiple: false, title: `为「${name}」绑定本地代码目录（开发可选）` });
+    if (!dir || Array.isArray(dir)) return;
+    try {
+      await api.bindProjectPath(id, dir);
+      await actions.refreshProjects();
+      toast("已绑定本地代码目录", `${name} → ${dir}`, "success");
+    } catch (e) {
+      toastError(e, "绑定目录失败");
+    }
+  };
+
+  const unbindCheckout = async (id: string, name: string) => {
+    const ok = await confirmDialog(
+      `解绑「${name}」的本地代码目录`,
+      <p>仅解除本机目录映射，不会删除本地文件、中心团队项目或历史任务；解绑后恢复免仓库模式。</p>,
+      { okText: "解绑本地目录" },
+    );
+    if (!ok) return;
+    try {
+      await api.unbindProjectPath(id);
+      await actions.refreshProjects();
+      toast("已切回免仓库模式", name, "info");
+    } catch (e) {
+      toastError(e, "解绑目录失败");
+    }
+  };
+
   return (
-    <Group note="移除只取消登记，不会删除任何文件。">
-      {projects.map((p) => (
-        <Row key={p.id} label={p.name} desc={<span className="clip" title={p.remote_url ?? undefined}>{p.local_path ?? "本机没有检出"}</span>}>
-          <button className="link danger" onClick={async () => {
-            if (await confirmDialog(`移除项目 ${p.name}`, <p>只从 DevPulse 移除登记，不删除任何文件。</p>, { danger: true, okText: "移除" })) {
-              try { await api.removeProject(p.id); await actions.refreshProjects(); } catch (e) { toastError(e); }
-            }
-          }}>移除</button>
-        </Row>
-      ))}
-      <Row label={projects.length ? "添加项目" : "还没有项目"} desc="选择本机的 git 仓库目录"><button className="btn small" onClick={addProjectFlow}>选择目录…</button></Row>
-    </Group>
+    <>
+      {teamProjects.length > 0 && (
+        <Group
+          title="团队项目（来自团队中心 · 免仓库可用）"
+          note="非开发成员无需绑定本地 Git 仓库，直接选项目即可提单、看认领池与查共享知识库；开发人员可按需绑定本地代码目录。"
+        >
+          {teamProjects.map((p) => (
+            <Row
+              key={p.id}
+              label={`${p.name}${spaceName(p.space_id) ? ` · ${spaceName(p.space_id)}` : ""}`}
+              desc={
+                <span className="clip" title={p.local_path ?? p.remote_url ?? undefined}>
+                  {p.local_path ? `已绑本地代码（开发模式）：${p.local_path}` : "免仓库模式（未绑定本地代码目录）"}
+                </span>
+              }
+            >
+              <button className="btn small" onClick={() => bindCheckout(p.id, p.name)}>
+                {p.local_path ? "改绑本地目录…" : "绑定本地目录（开发可选）…"}
+              </button>
+              {p.local_path && (
+                <button className="link" onClick={() => unbindCheckout(p.id, p.name)}>解绑</button>
+              )}
+            </Row>
+          ))}
+        </Group>
+      )}
+      <Group title={teamProjects.length ? "个人空间本地项目" : undefined} note="移除只取消登记，不会删除任何文件。">
+        {localProjects.map((p) => (
+          <Row key={p.id} label={p.name} desc={<span className="clip" title={p.remote_url ?? undefined}>{p.local_path ?? "本机没有检出"}</span>}>
+            <button className="link danger" onClick={async () => {
+              if (await confirmDialog(`移除项目 ${p.name}`, <p>只从 DevPulse 移除登记，不删除任何文件。</p>, { danger: true, okText: "移除" })) {
+                try { await api.removeProject(p.id); await actions.refreshProjects(); } catch (e) { toastError(e); }
+              }
+            }}>移除</button>
+          </Row>
+        ))}
+        <Row label={localProjects.length ? "添加本地仓库项目" : "还没有本地项目"} desc="选择本机的 git 仓库目录（用于个人空间）"><button className="btn small" onClick={addProjectFlow}>选择目录…</button></Row>
+      </Group>
+    </>
   );
 }
 

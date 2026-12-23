@@ -355,6 +355,11 @@ async fn bind_project_path(st: State<'_, AppState>, project_id: String, path: St
 }
 
 #[tauri::command]
+fn unbind_project_path(st: State<'_, AppState>, project_id: String) -> CmdResult<ProjectView> {
+    store(&st).unbind_project_checkout(&project_id).map_err(err)
+}
+
+#[tauri::command]
 fn remove_project(st: State<'_, AppState>, id: String) -> CmdResult<()> {
     store(&st).remove_project(&id).map_err(err)
 }
@@ -364,78 +369,15 @@ fn project_root(st: &AppState, id: &str) -> CmdResult<PathBuf> {
     p.local_path.map(PathBuf::from).ok_or_else(|| "该项目在本机没有检出路径".into())
 }
 
-/// 解析某项目对应的本机路径（可选，未克隆团队项目为 None）与团队共享知识库镜像叠加层（支持跨授权项目参考）。
+/// 解析某项目对应的本机路径（可选，免仓库团队项目为 None）与团队共享知识库 / 飞书镜像 / Apifox 叠加层。
 fn kb_context_for_project(
     st: &AppState,
     id: &str,
     extra_project_ids: &[String],
 ) -> CmdResult<(Option<PathBuf>, Vec<knowledge::KbOverlay>, PathBuf, String)> {
     let s = store(st);
-    let proj = s.get_project(id).map_err(err)?;
-    let local_root = proj
-        .local_path
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
-    let data_dir = st.engine.data_dir();
-    let mut overlays = Vec::new();
-    let space_is_team = s
-        .get_space(&proj.project.space_id)
-        .ok()
-        .is_some_and(|sp| sp.kind == devpulse_core::model::SpaceKind::Team);
-
-    let mut fallback_cwd = local_root.clone();
-    if space_is_team {
-        let team_dir = hub::kb_team_dir(&data_dir, &proj.project.space_id);
-        overlays.push(knowledge::KbOverlay {
-            dir: team_dir,
-            root_label: "@team".into(),
-            source_kind: "team".into(),
-            scope: "团队公共层".into(),
-            path_prefix: String::new(),
-        });
-        if let Some(ref hpid) = proj.project.hub_project_id {
-            let pdir = hub::kb_project_dir(&data_dir, &proj.project.space_id, hpid);
-            if fallback_cwd.is_none() {
-                let _ = std::fs::create_dir_all(&pdir);
-                fallback_cwd = Some(pdir.clone());
-            }
-            overlays.push(knowledge::KbOverlay {
-                dir: pdir,
-                root_label: "@hub".into(),
-                source_kind: "hub".into(),
-                scope: String::new(),
-                path_prefix: String::new(),
-            });
-        }
-        // 跨授权项目参考（严格限定在同一 Team Space 内，禁止跨团队串数据）
-        for raw_extra in extra_project_ids {
-            let epid = raw_extra.trim();
-            if epid.is_empty() || epid == id {
-                continue;
-            }
-            if let Ok(ep) = s.get_project(epid)
-                && ep.project.space_id == proj.project.space_id
-                && let Some(ref ehpid) = ep.project.hub_project_id
-            {
-                let edir = hub::kb_project_dir(&data_dir, &ep.project.space_id, ehpid);
-                let label = format!("@ref/{}", ep.project.name);
-                overlays.push(knowledge::KbOverlay {
-                    dir: edir,
-                    root_label: label.clone(),
-                    source_kind: "hub".into(),
-                    scope: ep.project.name.clone(),
-                    path_prefix: format!("{label}/"),
-                });
-            }
-        }
-    }
-    let cwd = fallback_cwd.unwrap_or_else(|| {
-        let d = hub::kb_mirror_root(&data_dir, &proj.project.space_id);
-        let _ = std::fs::create_dir_all(&d);
-        d
-    });
-    Ok((local_root, overlays, cwd, proj.project.name))
+    let ctx = knowledge::context_for_project(&st.engine.data_dir(), &s, id, extra_project_ids)?;
+    Ok((ctx.local_root, ctx.overlays, ctx.cwd, ctx.project_name))
 }
 
 #[tauri::command]
@@ -473,8 +415,13 @@ async fn with_docs<T: Send + 'static>(st: &AppState, id: &str, f: impl FnOnce(&s
 
 #[tauri::command]
 async fn kb_apifox(st: State<'_, AppState>, id: String, project: Option<String>) -> CmdResult<usize> {
-    let root = project_root(&st, &id)?;
-    devpulse_runner::apifox::update(&root, project).await
+    let local_root = store(&st)
+        .get_project(&id)
+        .map_err(err)?
+        .local_path
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    devpulse_runner::apifox::update_for(local_root.as_deref(), &id, project).await
 }
 
 #[tauri::command]
@@ -1033,14 +980,30 @@ struct CapsuleRestorePreview {
     prompt: String,
 }
 
-/// 接收方一键恢复现场预检：定位本地/远端分支或提交（不修改主检出），并生成结构化续接提示词。
+/// 接收方一键恢复现场预检：已绑仓库时定位本地/远端分支或提交（不修改主检出）；免仓库项目在空工作区基于共享知识库/飞书/Apifox 继续。
 #[tauri::command]
 async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq) -> CmdResult<CapsuleRestorePreview> {
-    let root = project_root(&st, &req.project_id)?;
+    let local_root = store(&st)
+        .get_project(&req.project_id)
+        .map_err(err)?
+        .local_path
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
     tauri::async_runtime::spawn_blocking(move || {
-        let branch = req.context.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.branch.as_deref());
-        let head = req.context.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.head_commit.as_deref());
-        let plan = capsule::prepare_restore(&root, branch, head, req.fetch);
+        let plan = if let Some(root) = local_root {
+            let branch = req.context.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.branch.as_deref());
+            let head = req.context.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.head_commit.as_deref());
+            capsule::prepare_restore(&root, branch, head, req.fetch)
+        } else {
+            capsule::RestorePlan {
+                matched_ref: None,
+                matched_commit: None,
+                current_branch: None,
+                fetched: false,
+                exact_commit: false,
+                note: "当前项目为免仓库模式（未绑定本地代码目录），将在本机空工作区结合共享知识库、飞书文档与 Apifox 接口摘要继续分析".into(),
+            }
+        };
         let prompt = capsule::build_restore_prompt(
             req.capsule_no,
             &req.title,
@@ -1254,6 +1217,7 @@ pub fn run() {
             list_projects,
             add_project,
             bind_project_path,
+            unbind_project_path,
             remove_project,
             project_docs,
             read_doc,

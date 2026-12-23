@@ -887,7 +887,9 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
 
 #[derive(Deserialize)]
 struct NewCapsule {
-    to_user: String,
+    /// 接收人用户 ID；为空时直接提交到所选团队项目的「待认领池」（非开发提单/免指定研发）。
+    #[serde(default)]
+    to_user: Option<String>,
     title: String,
     #[serde(default)]
     body: String,
@@ -922,9 +924,21 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     if title.is_empty() {
         return Err(bad("标题不能为空"));
     }
-    let to_exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND id NOT IN (SELECT user_id FROM disabled_users))", [&req.to_user], |r| r.get(0))?;
-    if !to_exists || req.to_user == u.id {
-        return Err(bad("请选择其他已启用成员"));
+    let to_user = req
+        .to_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref target) = to_user {
+        let to_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND id NOT IN (SELECT user_id FROM disabled_users))",
+            [target],
+            |r| r.get(0),
+        )?;
+        if !to_exists || target == &u.id {
+            return Err(bad("请选择其他已启用成员"));
+        }
     }
     let mut context = req.context;
     let context_json = match context.as_mut() {
@@ -958,26 +972,38 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
             None => None,
         },
     };
+    if to_user.is_none() && resolved_project_id.is_none() {
+        return Err(bad("提交到待认领池需先选择所属团队项目"));
+    }
     if let Some(ref pid) = resolved_project_id {
         if !projects::can_access_project(&db, &u.id, pid)? {
             return Err(ApiError(StatusCode::FORBIDDEN, "无权在该项目发起协作胶囊".into()));
         }
-        if !projects::can_access_project(&db, &req.to_user, pid)? {
+        if let Some(ref target) = to_user
+            && !projects::can_access_project(&db, target, pid)?
+        {
             return Err(ApiError(StatusCode::FORBIDDEN, "接收人没有该项目的访问权限".into()));
         }
     }
     let no: i64 = db.query_row("SELECT COALESCE(MAX(no),0)+1 FROM capsules", [], |r| r.get(0))?;
     let id = new_id();
     let now = now_ms();
+    let initial_status = if to_user.is_some() { "open" } else { "pool" };
     db.execute(
-        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'open',?11,?11)",
-        params![id, no, u.id, req.to_user, title, req.body, resolved_project_id, remote, task_title, context_json, now],
+        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+        params![id, no, u.id, to_user, title, req.body, resolved_project_id, remote, task_title, context_json, initial_status, now],
     )?;
-    let seq = push_event(&db, &req.to_user, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?;
+    let seq = if let Some(ref target) = to_user {
+        push_event(&db, target, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?
+    } else {
+        None
+    };
     let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
     db.commit()?;
-    if let Some(seq) = seq {
-        hub.stream.notify_user_event(&req.to_user, seq);
+    if let (Some(target), Some(seq)) = (to_user.as_deref(), seq) {
+        hub.stream.notify_user_event(target, seq);
+    } else if let Some(ref pid) = resolved_project_id {
+        hub.stream.notify_projects(vec![pid.clone()], "capsules.updated", &u.id);
     }
     Ok(Json(json!({"capsule": c})))
 }
@@ -2501,5 +2527,75 @@ mod tests {
         drop(db);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_dev_can_submit_capsule_directly_to_project_pool() {
+        let h = hub();
+        let admin = seed(&h, "admin", "admin");
+        let pm = seed(&h, "pm", "member");
+        let dev = seed(&h, "dev", "member");
+
+        let p = projects::create_project(
+            State(h.clone()),
+            admin.clone(),
+            Json(projects::CreateProjectReq {
+                name: "商城系统".into(),
+                slug: Some("mall".into()),
+                remote_url: None,
+                visibility: Some("private".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let pid = p["project"]["id"].as_str().unwrap().to_string();
+        for uid in ["pm", "dev"] {
+            let _ = projects::upsert_project_member(
+                State(h.clone()),
+                admin.clone(),
+                Path(pid.clone()),
+                Json(projects::AddProjectMemberReq { user_id: uid.into(), project_role: Some("developer".into()) }),
+            )
+            .await
+            .unwrap();
+        }
+
+        // 不指定接收人且未选项目被拒绝
+        let err = create_capsule(
+            State(h.clone()),
+            pm.clone(),
+            Json(serde_json::from_value(json!({"title": "无项目提单"})).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // 选定中心团队项目后，不指定具体接收人即可直投项目待认领池
+        let created = create_capsule(
+            State(h.clone()),
+            pm.clone(),
+            Json(serde_json::from_value(json!({
+                "to_user": null,
+                "project_id": pid,
+                "title": "下单页优惠券叠加异常",
+                "body": "满减与新人券同时勾选时价格未重算"
+            })).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["capsule"]["status"], "pool");
+        assert!(created["capsule"]["to_user"].is_null());
+
+        // 研发可在项目待认领池看到该提单
+        let pool = list_capsules(
+            State(h.clone()),
+            dev.clone(),
+            Query(BoxQuery { b: Some("pool".into()), project_id: Some(pid) }),
+        )
+        .await
+        .unwrap();
+        let items = pool["capsules"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "下单页优惠券叠加异常");
     }
 }

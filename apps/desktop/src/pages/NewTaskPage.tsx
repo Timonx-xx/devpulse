@@ -63,7 +63,12 @@ export function NewTaskPage({
 }) {
   const spaceProjects = useStore(scopedProjectsOf);
   const activeSpace = useStore(activeSpaceOf);
-  const projects = useMemo(() => spaceProjects.filter((p) => !!p.local_path), [spaceProjects]);
+  const inTeam = activeSpace?.kind === "team";
+  // 团队空间拆开「中心团队项目」与「本地检出」：免仓库成员可直接选用全部已授权中心项目；个人空间仍只列本地项目
+  const projects = useMemo(
+    () => (inTeam ? spaceProjects : spaceProjects.filter((p) => !!p.local_path)),
+    [spaceProjects, inTeam],
+  );
   const agents = useStore((s) => s.agents);
   const discovered = useStore((s) => s.discoveredAgents);
   const settings = useStore((s) => s.settings);
@@ -116,9 +121,25 @@ export function NewTaskPage({
     if (projects.length && !projects.some((p) => p.id === projectId)) setProjectId(projects[0].id);
   }, [projects, projectId]);
 
+  const selectedProject = useMemo(() => projects.find((p) => p.id === projectId) ?? null, [projects, projectId]);
+  const hasLocalRepo = !!selectedProject?.local_path;
+
+  const bindOptionalCheckout = async () => {
+    if (!selectedProject) return;
+    const dir = await open({ directory: true, multiple: false, title: `为「${selectedProject.name}」绑定本地代码目录（开发可选）` });
+    if (!dir || Array.isArray(dir)) return;
+    try {
+      await api.bindProjectPath(selectedProject.id, dir);
+      await actions.refreshProjects();
+      toast("已绑定本地代码目录", `${selectedProject.name} → ${dir}`, "success");
+    } catch (e) {
+      toastError(e, "绑定目录失败");
+    }
+  };
+
   useEffect(() => {
     setDocs(null);
-    if (!projectId || scratch) return;
+    if (!projectId || scratch || !hasLocalRepo) return;
     let off = false;
     api.projectDocs(projectId).then(async (d) => {
       if (off) return;
@@ -137,7 +158,7 @@ export function NewTaskPage({
       setDocs(d);
     }).catch(() => {});
     return () => { off = true; };
-  }, [projectId, scratch, settings?.auto_scaffold_kb]);
+  }, [projectId, scratch, hasLocalRepo, settings?.auto_scaffold_kb]);
 
   // 输入停顿后预览会附带哪些知识库条目
   useEffect(() => {
@@ -188,8 +209,8 @@ export function NewTaskPage({
           project_id: scratch ? null : projectId,
           space_id: activeSpace?.id ?? null,
           scratch,
-          in_place: inPlace,
-          base_ref: !scratch && !inPlace ? baseRef : null,
+          in_place: hasLocalRepo ? inPlace : false,
+          base_ref: !scratch && hasLocalRepo && !inPlace ? baseRef : null,
           engine: agentId,
         },
         prompt,
@@ -218,11 +239,35 @@ export function NewTaskPage({
       <Toolbar />
       <div className="nt-hero" data-tauri-drag-region>
         <h1 className="hero">
-          {scratch ? "临时聊点什么？" : projects.length === 0 ? "先添加一个项目" : <>
-            要在<Select label="项目" value={projectId} onChange={async (v) => { const id = v === "+" ? await addProjectFlow() : v; if (id) setProjectId(id); }} options={[...projects.map((p) => ({ value: p.id, label: p.name })), { value: "+", label: "添加项目…" }]} />里做什么？
+          {scratch ? "临时聊点什么？" : projects.length === 0 ? (inTeam ? "还没有可用的团队项目" : "先添加一个项目") : <>
+            要在<Select
+              label="项目"
+              value={projectId}
+              onChange={async (v) => { const id = v === "+" ? await addProjectFlow() : v; if (id) setProjectId(id); }}
+              options={[
+                ...projects.map((p) => ({
+                  value: p.id,
+                  label: p.name,
+                  hint: p.local_path ? "已绑本地代码仓库" : "免仓库模式（共享知识库 / 飞书 / Apifox）",
+                })),
+                ...(!inTeam ? [{ value: "+", label: "添加项目…" }] : []),
+              ]}
+            />里做什么？
           </>}
         </h1>
-        {!scratch && projects.length === 0 && <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}><Icon name="folder" size={14} />添加项目…</button>}
+        {!scratch && projects.length === 0 && (
+          inTeam ? (
+            <div className="row gap">
+              <button className="btn primary" onClick={() => actions.go({ kind: "team" })}><Icon name="team" size={14} />前往团队项目</button>
+              <button className="btn" onClick={() => setScratch(true)}>先开临时会话</button>
+            </div>
+          ) : (
+            <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}><Icon name="folder" size={14} />添加项目…</button>
+          )
+        )}
+        {!scratch && projects.length === 0 && inTeam && (
+          <p className="nt-note">加入团队后无需本地 Git 仓库；请联系管理员在「团队管理 → 项目」中为你授权项目即可直接提单、派活与查阅共享知识库。</p>
+        )}
         {agentId === "codex" && probe && !codexBad && (
           <p className="nt-note"><span className="dot dot-ok" />Codex {probe.version?.replace("codex-cli ", "")} · {probe.account_type === "chatgpt" ? `ChatGPT ${probe.plan_type ?? ""}` : probe.account_type} · 复用本机官方登录</p>
         )}
@@ -268,7 +313,17 @@ export function NewTaskPage({
             <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
           </div>
         )}
-        {docs && !docs.has_kb_dirs && (
+        {!scratch && selectedProject && !hasLocalRepo && (
+          <div className="banner info">
+            <Icon name="book" />
+            <span className="banner-t">
+              <b>免仓库协作模式</b>：无需本地 Git 仓库即可针对「{selectedProject.name}」派活、梳理需求或提单。Agent 将依托<b>共享知识库、飞书文档与 Apifox 接口摘要</b>辅助粗定位，附件保存在本机空工作区。
+            </span>
+            <button className="btn small" onClick={() => actions.go({ kind: "docs", projectId: selectedProject.id })}>共享知识库</button>
+            <button className="btn small ghost" title="仅开发人员需要改代码/审阅 Diff 时使用" onClick={bindOptionalCheckout}>绑定本地目录（开发可选）</button>
+          </div>
+        )}
+        {hasLocalRepo && docs && !docs.has_kb_dirs && (
           <div className="banner info">
             <Icon name="book" />
             <span className="banner-t">该项目及子目录均未发现 <code>.ai/</code> 或 <code>docs/</code> 目录。创建骨架可生成规则入口、SOP 模板与项目速览，派活时自动高权重注入规则与 SOP。</span>
@@ -309,7 +364,7 @@ export function NewTaskPage({
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 看不了图片，请换一个模型或移除图片</p>}
           <div className="nt-bar">
             <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
-            {!scratch && (
+            {!scratch && hasLocalRepo && (
               <Select
                 label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
                 options={[
@@ -317,6 +372,11 @@ export function NewTaskPage({
                   { value: "in_place", label: "直接改项目目录", hint: "改动立即出现在项目目录里" },
                 ]}
               />
+            )}
+            {!scratch && selectedProject && !hasLocalRepo && (
+              <span className="chip" title="无需本地 Git 仓库，附件与草稿保存在本机空工作区；Agent 基于共享知识库 / 飞书 / Apifox 粗定位">
+                <Icon name="folder" size={13} />空工作区（免仓库）
+              </span>
             )}
             <label className="chip">
               <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话

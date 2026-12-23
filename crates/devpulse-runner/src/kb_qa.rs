@@ -301,7 +301,13 @@ impl KbQaService {
         });
 
         if agent == "codex" {
-            let prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, false);
+            let mut prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, false);
+            if req.local_root.is_none() {
+                prompt = format!(
+                    "注：当前项目「{}」为免仓库模式（未绑定本地 Git 代码目录），请基于共享知识库、飞书文档与 Apifox 接口摘要作答与粗定位，不要假装读取或编造本地源码路径。\n\n{prompt}",
+                    req.project_name
+                );
+            }
             wrapped_emit(KbQaEvent::Started {
                 qa_id: qa_id.clone(),
                 agent: agent.clone(),
@@ -339,7 +345,13 @@ impl KbQaService {
                 _ => unreachable!(),
             };
             let include_system = agent != "claude";
-            let prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, include_system);
+            let mut prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, include_system);
+            if req.local_root.is_none() {
+                prompt = format!(
+                    "注：当前项目「{}」为免仓库模式（未绑定本地 Git 代码目录），请基于共享知识库、飞书文档与 Apifox 接口摘要作答与粗定位，不要假装读取或编造本地源码路径。\n\n{prompt}",
+                    req.project_name
+                );
+            }
             wrapped_emit(KbQaEvent::Started {
                 qa_id: qa_id.clone(),
                 agent: agent.clone(),

@@ -322,9 +322,9 @@ function Connect({
               <div className="team-mode-top">
                 <span className="team-mode-ic"><Icon name="team" size={16} /></span>
                 <b>加入已有团队</b>
-                <span className="pill">同事已搭好</span>
+                <span className="pill">免仓库可用</span>
               </div>
-              <p>找管理员要「中心地址」和「邀请码」，即可加入该团队并在左上角空间切换器随时切换。</p>
+              <p>填「中心地址」和「邀请码」即可加入；非开发同事无需本地 Git 仓库，直接选中心项目即可提单、看认领池与查共享知识库。</p>
             </button>
 
             <button
@@ -725,7 +725,7 @@ function TeamHome({
   };
 
   const bindLocalFolder = async (hp: HubProject) => {
-    const dir = await open({ directory: true, multiple: false, title: `为项目「${hp.name}」绑定本机目录` });
+    const dir = await open({ directory: true, multiple: false, title: `为项目「${hp.name}」绑定本地代码目录（开发可选）` });
     if (!dir || Array.isArray(dir)) return;
     try {
       let local = spaceProjects.find((p) => p.hub_project_id === hp.id);
@@ -734,14 +734,32 @@ function TeamHome({
         local = synced.find((p) => p.hub_project_id === hp.id);
       }
       if (!local) {
-        toast("你不在该项目成员列表中", "加入项目后再绑定本机目录", "warn");
+        toast("你不在该项目成员列表中", "加入项目后再绑定本地代码目录", "warn");
         return;
       }
       await api.bindProjectPath(local.id, dir);
       await actions.refreshProjects();
-      toast("已绑定本机仓库目录", `${hp.name} → ${dir}`, "success");
+      toast("已绑定本地代码目录", `${hp.name} → ${dir}`, "success");
     } catch (e) {
       toastError(e, "绑定目录失败");
+    }
+  };
+
+  const unbindLocalFolder = async (hp: HubProject) => {
+    const local = spaceProjects.find((p) => p.hub_project_id === hp.id);
+    if (!local?.local_path) return;
+    const ok = await confirmDialog(
+      `解绑「${hp.name}」的本地代码目录`,
+      <p>仅解除本机目录映射，不会删除本地文件、团队项目或历史任务；解绑后自动切回免仓库协作模式。</p>,
+      { okText: "解绑本地目录" },
+    );
+    if (!ok) return;
+    try {
+      await api.unbindProjectPath(local.id);
+      await actions.refreshProjects();
+      toast("已切回免仓库模式", `已解除 ${hp.name} 的本地目录绑定`, "info");
+    } catch (e) {
+      toastError(e, "解绑目录失败");
     }
   };
 
@@ -967,9 +985,15 @@ function TeamHome({
         <div className="team-wrap">
           {tab === "projects" && (
             <>
+              <div className="banner info" style={{ marginBottom: 12 }}>
+                <Icon name="book" />
+                <span className="banner-t">
+                  <b>团队项目与本地仓库已拆开</b>：加入团队并获得项目授权后，产品/测试/运营等非开发成员<b>无需本地 Git 仓库</b>，直接选中心项目即可提单、看待认领池、查共享知识库与派活分析（附件存本机空工作区）；开发人员可在各项目下方展开「高级：本地代码目录」按需绑定。
+                </span>
+              </div>
               <div className="team-bar">
                 <span className="muted small">
-                  共 {hubProjects.length} 个团队项目 · 资产按项目硬隔离，非项目成员无法读写私有项目胶囊与任务
+                  共 {hubProjects.length} 个团队项目 · 资产按项目硬隔离，非项目成员无法读写私有项目胶囊与知识库
                 </span>
                 <div className="spacer" />
                 {isAdmin && (
@@ -987,7 +1011,7 @@ function TeamHome({
                   <Icon name="folder" size={26} className="empty-i" />
                   <span>暂无有权限的团队项目</span>
                   <span className="muted small">
-                    {isAdmin ? "点击右上角「新建项目」创建团队项目并分配成员。" : "请联系团队管理员将你加入对应项目组。"}
+                    {isAdmin ? "点击右上角「新建项目」创建团队项目并分配成员。" : "请联系团队管理员将你加入对应项目组（无需本地 Git 仓库）。"}
                   </span>
                 </div>
               ) : (
@@ -997,75 +1021,112 @@ function TeamHome({
                     const canManage = isAdmin || hp.my_role === "maintainer";
                     const canUse = hp.is_member || hp.visibility === "team";
                     return (
-                      <div key={hp.id} className="team-proj-item">
-                        <div className="team-proj-main">
-                          <div className="team-proj-head">
-                            <Icon name="folder" size={15} />
-                            <b>{hp.name}</b>
-                            <code className="team-proj-slug">#{hp.slug}</code>
-                            <span className={"pill " + (hp.visibility === "team" ? "team-st-ok" : "")}>
-                              {hp.visibility === "team" ? "全团队可见" : "私有隔离"}
-                            </span>
-                            {hp.my_role === "maintainer" && <span className="pill team-pill-admin">维护者</span>}
-                            {!canUse && <span className="pill team-st-muted">未加入</span>}
+                      <div key={hp.id} className="team-proj-item team-proj-stack">
+                        <div className="team-proj-top">
+                          <div className="team-proj-main">
+                            <div className="team-proj-head">
+                              <Icon name="folder" size={15} />
+                              <b>{hp.name}</b>
+                              <code className="team-proj-slug">#{hp.slug}</code>
+                              <span className={"pill " + (hp.visibility === "team" ? "team-st-ok" : "")}>
+                                {hp.visibility === "team" ? "全团队可见" : "私有隔离"}
+                              </span>
+                              {hp.my_role === "maintainer" && <span className="pill team-pill-admin">维护者</span>}
+                              {!canUse && <span className="pill team-st-muted">未加入</span>}
+                              {canUse && (
+                                <span className={"pill " + (local?.local_path ? "team-st-ok" : "")}>
+                                  {local?.local_path ? "已绑本地代码" : "免仓库模式"}
+                                </span>
+                              )}
+                            </div>
+                            <div className="team-proj-meta muted small">
+                              <span>{hp.member_count} 位成员</span>
+                              {local?.local_path ? (
+                                <span className="ok" title={local.local_path}>本地代码目录：{local.local_path}</span>
+                              ) : canUse ? (
+                                <span>免本地仓库：可直接提单、看待认领池、查共享知识库与派活粗定位</span>
+                              ) : null}
+                              {hp.sanitized_remote && <span title={hp.sanitized_remote}>{hp.sanitized_remote}</span>}
+                            </div>
                           </div>
-                          <div className="team-proj-meta muted small">
-                            <span>{hp.member_count} 位成员</span>
-                            {hp.sanitized_remote && <span title={hp.sanitized_remote}>{hp.sanitized_remote}</span>}
-                            {local?.local_path ? (
-                              <span className="ok" title={local.local_path}>本机已绑定：{local.local_path}</span>
-                            ) : canUse ? (
-                              <span>本机未绑定目录（仍可浏览胶囊与动态）</span>
-                            ) : null}
+                          <div className="team-proj-acts">
+                            {canUse && local && (
+                              <button
+                                className="btn small primary"
+                                onClick={() => actions.go({ kind: "new", projectId: local.id })}
+                              >
+                                <Icon name="plus" size={13} />{local.local_path ? "派活" : "派活 / 提单"}
+                              </button>
+                            )}
+                            {canUse && local && (
+                              <button
+                                className="btn small"
+                                onClick={() => actions.go({ kind: "docs", projectId: local.id })}
+                              >
+                                <Icon name="book" size={13} />共享知识库
+                              </button>
+                            )}
+                            {(canUse || isAdmin) && (
+                              <button className="btn small" onClick={() => setFeishuModalProj(hp)}>
+                                <Icon name="file" size={13} />飞书源
+                              </button>
+                            )}
+                            {(canUse || isAdmin) && (
+                              <button className="btn small" onClick={() => setMembersModalProj(hp)}>
+                                <Icon name="team" size={13} />{canManage ? "成员权限" : "查看成员"}
+                              </button>
+                            )}
+                            {isAdmin && (
+                              <button
+                                className="link small danger"
+                                onClick={async () => {
+                                  const ok = await confirmDialog(
+                                    `归档项目「${hp.name}」`,
+                                    <p>归档后该项目将从活跃项目列表隐藏，成员无法再向其同步任务或发起新胶囊。</p>,
+                                    { okText: "归档", danger: true },
+                                  );
+                                  if (!ok) return;
+                                  try {
+                                    await api.hub("DELETE", `/api/projects/${hp.id}`, undefined, spaceId);
+                                    toast("已归档项目", hp.name, "info");
+                                    await load(true);
+                                  } catch (e) {
+                                    toastError(e, "归档失败");
+                                  }
+                                }}
+                              >
+                                归档
+                              </button>
+                            )}
                           </div>
                         </div>
-                        <div className="team-proj-acts">
-                          {canUse && local?.local_path && (
-                            <button
-                              className="btn small"
-                              onClick={() => actions.go({ kind: "new", projectId: local.id })}
-                            >
-                              <Icon name="plus" size={13} />派活
-                            </button>
-                          )}
-                          {canUse && (
-                            <button className="btn small" onClick={() => bindLocalFolder(hp)}>
-                              <Icon name="folder" size={13} />{local?.local_path ? "改绑目录" : "绑定本机目录"}
-                            </button>
-                          )}
-                          {(canUse || isAdmin) && (
-                            <button className="btn small" onClick={() => setFeishuModalProj(hp)}>
-                              <Icon name="file" size={13} />飞书源
-                            </button>
-                          )}
-                          {(canUse || isAdmin) && (
-                            <button className="btn small" onClick={() => setMembersModalProj(hp)}>
-                              <Icon name="team" size={13} />{canManage ? "成员权限" : "查看成员"}
-                            </button>
-                          )}
-                          {isAdmin && (
-                            <button
-                              className="link small danger"
-                              onClick={async () => {
-                                const ok = await confirmDialog(
-                                  `归档项目「${hp.name}」`,
-                                  <p>归档后该项目将从活跃项目列表隐藏，成员无法再向其同步任务或发起新胶囊。</p>,
-                                  { okText: "归档", danger: true },
-                                );
-                                if (!ok) return;
-                                try {
-                                  await api.hub("DELETE", `/api/projects/${hp.id}`, undefined, spaceId);
-                                  toast("已归档项目", hp.name, "info");
-                                  await load(true);
-                                } catch (e) {
-                                  toastError(e, "归档失败");
-                                }
-                              }}
-                            >
-                              归档
-                            </button>
-                          )}
-                        </div>
+                        {canUse && (
+                          <details className="team-proj-adv">
+                            <summary>
+                              <span>高级：本地代码目录绑定（开发人员可选）</span>
+                              <span className="muted small">
+                                {local?.local_path ? "已绑定 · 可改绑或解绑" : "非开发成员无需设置"}
+                              </span>
+                            </summary>
+                            <div className="team-proj-adv-body">
+                              <span className="muted small">
+                                {local?.local_path
+                                  ? `当前绑定目录：${local.local_path}（用于隔离 worktree 改代码、Git 分支与 Diff 审阅）`
+                                  : "仅开发人员需要改代码、跑测试或审阅 Diff 时绑定本机 Git 仓库目录；不绑定时默认使用本机空工作区 + 共享知识库 / 飞书 / Apifox 粗定位。"}
+                              </span>
+                              <div className="row-flex">
+                                <button className="btn small" onClick={() => bindLocalFolder(hp)}>
+                                  <Icon name="folder" size={13} />{local?.local_path ? "更换本地目录…" : "绑定本地代码目录…"}
+                                </button>
+                                {local?.local_path && (
+                                  <button className="btn small ghost" onClick={() => unbindLocalFolder(hp)}>
+                                    解绑并切回免仓库
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </details>
+                        )}
                       </div>
                     );
                   })}
@@ -1545,7 +1606,7 @@ function NewProjectDialog({
         <input className="input" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="留空自动生成，如 order-service" />
       </label>
       <label className="field">
-        Git 远端地址（选填，用于成员桌面端自动匹配本机仓库）
+        Git 远端地址（选填；非开发成员免仓库，仅用于开发人员自动匹配本机代码目录）
         <input className="input" value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} placeholder="https://git.company.com/org/repo.git" />
       </label>
       <div className="field">

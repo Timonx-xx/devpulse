@@ -705,22 +705,33 @@ impl Engine {
                 let base = git::head_commit(&dir);
                 (dir, None, base)
             }
+            WorkspaceMode::EmptyDir => {
+                let dir = self.data_dir().join("workspaces").join(&task.id);
+                std::fs::create_dir_all(&dir).map_err(|e| EngineError::Invalid(format!("创建空工作区失败：{e}")))?;
+                (dir, None, None)
+            }
             mode => {
                 let pid = task.project_id.as_deref().ok_or_else(|| EngineError::Invalid("任务未关联项目".into()))?;
                 let proj = lock(&self.store).get_project(pid)?;
-                let root = PathBuf::from(proj.local_path.ok_or_else(|| EngineError::Invalid("该项目在本机没有检出路径".into()))?);
-                if !root.is_dir() {
-                    return Err(EngineError::Invalid(format!("项目目录不存在：{}", root.display())));
-                }
-                if mode == WorkspaceMode::InPlace || !git::is_repo(&root) {
-                    let base = git::head_commit(&root);
-                    (root.clone(), git::current_branch(&root), base)
+                if let Some(lp) = proj.local_path.filter(|s| !s.trim().is_empty()) {
+                    let root = PathBuf::from(lp);
+                    if !root.is_dir() {
+                        return Err(EngineError::Invalid(format!("项目目录不存在：{}", root.display())));
+                    }
+                    if mode == WorkspaceMode::InPlace || !git::is_repo(&root) {
+                        let base = git::head_commit(&root);
+                        (root.clone(), git::current_branch(&root), base)
+                    } else {
+                        let slug = slugify(&proj.project.name);
+                        let dir = self.data_dir().join("worktrees").join(format!("{slug}-{short}"));
+                        let branch = format!("devpulse/{short}");
+                        let base = git::add_worktree_from(&root, &dir, &branch, base_ref)?;
+                        (dir, Some(branch), Some(base))
+                    }
                 } else {
-                    let slug = slugify(&proj.project.name);
-                    let dir = self.data_dir().join("worktrees").join(format!("{slug}-{short}"));
-                    let branch = format!("devpulse/{short}");
-                    let base = git::add_worktree_from(&root, &dir, &branch, base_ref)?;
-                    (dir, Some(branch), Some(base))
+                    let dir = self.data_dir().join("workspaces").join(&task.id);
+                    std::fs::create_dir_all(&dir).map_err(|e| EngineError::Invalid(format!("创建空工作区失败：{e}")))?;
+                    (dir, None, None)
                 }
             }
         };
@@ -735,6 +746,18 @@ impl Engine {
             Some(extra) => format!("{}\n\n## 个人/团队补充规范\n{}", project::BASE_PROMPT, extra),
             None => project::BASE_PROMPT.to_string(),
         };
+        if let Some(pid) = project_id
+            && let Ok(proj) = lock(&self.store).get_project(pid)
+            && proj.local_path.as_deref().is_none_or(|p| p.trim().is_empty())
+        {
+            out.push_str(&format!(
+                "\n\n## 无本地代码仓库协作模式（重要）\n\
+                 - 当前关联的团队项目为「{}」，本机未绑定代码仓库，工作目录是本机空工作区（仅存放本次任务附件与你生成的分析/提单草稿），不含项目源码。\n\
+                 - 请勿假装读取了本地源码，也不要编造不存在的文件行号或代码修改；请基于本轮附带的团队共享知识库（`@team` / `@hub`）、飞书文档/条目上下文、Apifox 接口摘要以及空工作区中的附件，完成问题粗定位（模块/页面/接口/责任边界）、需求或缺陷梳理、复现步骤整理、提单描述或排查建议。\n\
+                 - 如需研发精确定位并改代码，请输出清晰的模块/接口线索与验收要点，方便用户发协作胶囊或转交研发。",
+                proj.project.name
+            ));
+        }
         if let Some(pds_hint) = self.pds.developer_instructions_for(project_id) {
             out.push_str("\n\n");
             out.push_str(&pds_hint);
@@ -965,7 +988,7 @@ impl Engine {
         if fresh {
             let _ = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "notice", "text": "已开启新上下文（保留工作区与改动）"}));
         }
-        let picked = if task.scratch { Vec::new() } else { self.pick_knowledge(session, &tid, &text).await };
+        let picked = if task.scratch { Vec::new() } else { self.pick_knowledge(task, session, Some(&tid), &text).await };
         let mut inputs = vec![text_input(&text)];
         inputs.extend(attach::inputs(&files));
         if !picked.is_empty() {
@@ -1114,15 +1137,7 @@ impl Engine {
         let picked = if task.scratch {
             Vec::new()
         } else {
-            let cwd_path = PathBuf::from(&cwd);
-            let q = text.clone();
-            if self.settings().knowledge_off {
-                Vec::new()
-            } else {
-                tokio::task::spawn_blocking(move || knowledge::relevant(&cwd_path, &q, 6))
-                    .await
-                    .unwrap_or_default()
-            }
+            self.pick_knowledge(task, session, None, &text).await
         };
         if !picked.is_empty() {
             let entries: Vec<Value> = picked
@@ -1612,14 +1627,10 @@ impl Engine {
             .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → Agent」检查路径或安装该 CLI", agent_cfg.name)))?;
 
         let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
-        let picked = if task.scratch || self.settings().knowledge_off {
+        let picked = if task.scratch {
             Vec::new()
         } else {
-            let cwd_p = PathBuf::from(&cwd);
-            let q = text.clone();
-            tokio::task::spawn_blocking(move || knowledge::relevant(&cwd_p, &q, 6))
-                .await
-                .unwrap_or_default()
+            self.pick_knowledge(task, session, None, &text).await
         };
 
         let ti = match intent {
@@ -2024,8 +2035,19 @@ impl Engine {
     }
 
     async fn collect_attachments(&self, task_id: &str, paths: Vec<String>) -> Result<Vec<attach::Attachment>> {
+        let empty_dir_target = lock(&self.store)
+            .current_session(task_id)
+            .ok()
+            .filter(|s| s.workspace_mode == WorkspaceMode::EmptyDir)
+            .and_then(|s| s.cwd.map(|c| PathBuf::from(c).join("attachments")));
         let (dir, id) = (self.data_dir(), task_id.to_string());
-        tokio::task::spawn_blocking(move || attach::collect(&dir, &id, &paths)).await.map_err(|e| EngineError::Invalid(e.to_string()))?.map_err(EngineError::Invalid)
+        tokio::task::spawn_blocking(move || match empty_dir_target {
+            Some(target) => attach::collect_into(&target, &paths),
+            None => attach::collect(&dir, &id, &paths),
+        })
+        .await
+        .map_err(|e| EngineError::Invalid(e.to_string()))?
+        .map_err(EngineError::Invalid)
     }
 
     fn record_attachments(&self, task_id: &str, turn_id: &str, files: &[attach::Attachment]) {
@@ -2054,14 +2076,42 @@ impl Engine {
         Ok(())
     }
 
-    /// 挑选与本次消息相关、且本线程尚未附带过的知识库条目（读执行目录里的 docs/ 与 .ai/，与代码同版本）。
-    async fn pick_knowledge(&self, session: &Session, tid: &str, text: &str) -> Vec<knowledge::Entry> {
-        let Some(cwd) = session.cwd.clone().filter(|_| !self.settings().knowledge_off) else { return Vec::new() };
+    /// 挑选与本次消息相关的知识库条目：
+    /// - 已绑本地仓库：读取执行目录里的 `docs/`、`.ai/`，并叠加团队共享知识库、飞书镜像与 Apifox 摘要；
+    /// - 免仓库模式（`EmptyDir`）：不要求本地代码目录，直接基于团队共享知识库、飞书镜像与 Apifox 摘要进行粗定位检索。
+    async fn pick_knowledge(&self, task: &Task, session: &Session, tid: Option<&str>, text: &str) -> Vec<knowledge::Entry> {
+        if self.settings().knowledge_off {
+            return Vec::new();
+        }
+        let local_root = if session.workspace_mode == WorkspaceMode::EmptyDir {
+            None
+        } else {
+            session.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir())
+        };
+        let overlays = if let Some(pid) = task.project_id.as_deref() {
+            let st = lock(&self.store);
+            knowledge::context_for_project(&self.data_dir(), &st, pid, &[])
+                .map(|c| c.overlays)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if local_root.is_none() && overlays.is_empty() {
+            return Vec::new();
+        }
         let text = text.to_string();
-        let found = tokio::task::spawn_blocking(move || knowledge::relevant(Path::new(&cwd), &text, 6)).await.unwrap_or_default();
-        let rt = lock(&self.rt);
-        let seen = rt.threads.get(tid).map(|t| &t.knowledge);
-        found.into_iter().filter(|e| !seen.is_some_and(|s| s.contains(&e.path))).collect()
+        let found = tokio::task::spawn_blocking(move || {
+            knowledge::relevant_with_overlays(local_root.as_deref(), &overlays, &text, 6)
+        })
+        .await
+        .unwrap_or_default();
+        if let Some(tid) = tid {
+            let rt = lock(&self.rt);
+            let seen = rt.threads.get(tid).map(|t| &t.knowledge);
+            found.into_iter().filter(|e| !seen.is_some_and(|s| s.contains(&e.path))).collect()
+        } else {
+            found
+        }
     }
 
     /// 在步骤流里留痕：这一轮附带了哪些条目。
@@ -2298,6 +2348,11 @@ impl Engine {
                             Ok(true) => {}
                             _ => kept = Some(format!("工作区有未提交改动，已保留目录：{}", cwd.display())),
                         }
+                    }
+                }
+                WorkspaceMode::EmptyDir => {
+                    if cwd == self.data_dir().join("workspaces").join(task_id) {
+                        let _ = std::fs::remove_dir_all(&cwd);
                     }
                 }
                 WorkspaceMode::InPlace => {}
@@ -3294,6 +3349,96 @@ for line in sys.stdin:
             DispatchInput { text: "switch".into(), agent: Some("claude".into()), ..Default::default() },
         ));
         assert!(err2.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unbound_team_project_empty_workspace_attachments_and_shared_kb_context() {
+        let dir = std::env::temp_dir().join(format!("dp-norepo-{}", ids::new_id()));
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let (space_id, proj_id) = {
+            let mut st = lock(&store);
+            let sp = st.upsert_team_space("https://hub.example.com", Some("t-1"), "测试团队").unwrap();
+            let p = st.upsert_hub_project(&sp.id, "hp-pay", "支付中心", None, None).unwrap();
+            assert!(p.local_path.is_none());
+            (sp.id, p.project.id)
+        };
+
+        // 写入团队公共层、项目共享知识库镜像与免仓库飞书镜像
+        let team_dir = knowledge::hub_kb_team_dir(&data_dir, &space_id);
+        std::fs::create_dir_all(&team_dir).unwrap();
+        std::fs::write(
+            team_dir.join("AGENT_RULES.md"),
+            "---\ncategory: rule\n---\n# 团队协作总规范\n\n统一使用错误码 E1000-E9999。\n",
+        )
+        .unwrap();
+        let hub_proj_dir = knowledge::hub_kb_project_dir(&data_dir, &space_id, "hp-pay");
+        std::fs::create_dir_all(&hub_proj_dir).unwrap();
+        std::fs::write(
+            hub_proj_dir.join("pay-callback.md"),
+            "---\ncategory: architecture\ntags: [支付, 回调]\n---\n# 支付回调架构\n\n回调网关由 `services/pay-gateway` 负责幂等验签。\n",
+        )
+        .unwrap();
+        let feishu_mirror = knowledge::project_local_kb_dir(&data_dir, &proj_id).join("docs/feishu");
+        std::fs::create_dir_all(&feishu_mirror).unwrap();
+        std::fs::write(
+            feishu_mirror.join("buglist.md"),
+            "---\ncategory: guide\ntags: [飞书, Buglist]\n---\n# 支付缺陷单\n\n优惠券退款回调偶发超时 504。\n",
+        )
+        .unwrap();
+
+        let engine = Engine::new(store.clone(), data_dir.clone(), Arc::new(|_: EngineEvent| {}));
+        let detail = lock(&store)
+            .create_task(&NewTask {
+                title: Some("排查支付回调超时".into()),
+                project_id: Some(proj_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(detail.sessions[0].workspace_mode, WorkspaceMode::EmptyDir);
+
+        // 1. prepare_workspace 创建本机空工作区，不要求本地 git 仓库
+        engine.prepare_workspace(&detail.task, &detail.sessions[0], None).unwrap();
+        let sess = lock(&store).current_session(&detail.task.id).unwrap();
+        let cwd = PathBuf::from(sess.cwd.as_deref().unwrap());
+        assert_eq!(cwd, data_dir.join("workspaces").join(&detail.task.id));
+        assert!(cwd.is_dir());
+        assert!(sess.branch.is_none());
+        assert!(sess.base_commit.is_none());
+
+        // 2. 附件直接落入本机空工作区的 attachments/
+        let src_file = dir.join("screenshot.txt");
+        std::fs::write(&src_file, "504 gateway timeout log").unwrap();
+        let copied = engine
+            .collect_attachments(&detail.task.id, vec![src_file.to_string_lossy().into_owned()])
+            .await
+            .unwrap();
+        assert_eq!(copied.len(), 1);
+        assert!(
+            Path::new(&copied[0].path).starts_with(cwd.join("attachments")),
+            "附件应存放在本机空工作区内：{}",
+            copied[0].path
+        );
+
+        // 3. instructions_for 注入免仓库协作与粗定位引导
+        let instr = engine.instructions_for(Some(&proj_id));
+        assert!(instr.contains("无本地代码仓库协作模式"));
+        assert!(instr.contains("支付中心"));
+
+        // 4. pick_knowledge 在免仓库模式下仍命中团队共享知识库 + 项目共享知识库 + 飞书镜像
+        let picked = engine
+            .pick_knowledge(&detail.task, &sess, None, "支付回调偶发超时 504 该找哪个模块")
+            .await;
+        assert!(picked.iter().any(|e| e.path.contains("AGENT_RULES.md")), "应命中团队公共层规则");
+        assert!(picked.iter().any(|e| e.path.contains("pay-callback.md")), "应命中项目共享知识库");
+        assert!(picked.iter().any(|e| e.path.contains("buglist.md")), "应命中项目飞书镜像");
+
+        // 5. 删除任务时清理本机空工作区
+        engine.delete_task(&detail.task.id).await.unwrap();
+        assert!(!cwd.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

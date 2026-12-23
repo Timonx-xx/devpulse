@@ -329,7 +329,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
           value={pid}
           onChange={setPid}
           placeholder="还没有项目"
-          options={projects.map((p) => ({ value: p.id, label: p.name }))}
+          options={projects.map((p) => ({ value: p.id, label: p.local_path ? p.name : `${p.name}（免仓库）` }))}
         />
         <div className="spacer" data-tauri-drag-region />
         {cfg?.identity && (
@@ -722,7 +722,7 @@ function BindingDialog({
         <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="留空自动读取飞书标题" />
       </label>
       <label className="fr">
-        <div className="fr-t">同步文档正文进项目知识库<small>自动写入 <code>docs/feishu/</code>，支持全文检索与派活自动附带</small></div>
+        <div className="fr-t">同步文档正文进项目知识库<small>已绑仓库写入 <code>docs/feishu/</code>，免仓库项目自动镜像至本机知识库，支持检索与派活粗定位</small></div>
         <input type="checkbox" className="switch" checked={syncToKb} onChange={(e) => setSyncToKb(e.target.checked)} />
       </label>
       <label className="fr">

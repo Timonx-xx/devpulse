@@ -445,6 +445,16 @@ impl Store {
         self.get_project(project_id)
     }
 
+    /// 解除已有项目在本机的可选代码目录绑定（保留逻辑项目、团队映射与历史任务，切回免仓库模式）。
+    pub fn unbind_project_checkout(&mut self, project_id: &str) -> Result<ProjectView> {
+        self.get_project(project_id)?;
+        self.conn.execute(
+            "DELETE FROM project_checkouts WHERE project_id=?1 AND device_id=?2",
+            params![project_id, self.device_id],
+        )?;
+        self.get_project(project_id)
+    }
+
     /// 清理团队空间中已无权访问或已归档的远端项目：无本地任务则软删，有本地任务则解绑 `hub_project_id` 停止上报。
     pub fn detach_stale_hub_projects(&mut self, space_id: &str, active_hub_ids: &[String]) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -538,14 +548,16 @@ impl Store {
 
     /// 新建任务及其首个会话（会话驻留本机执行）。工作目录由调用方准备好后经 [`Store::set_session_workspace`] 回填。
     pub fn create_task(&mut self, input: &NewTask) -> Result<TaskDetail> {
-        let space_id = if let Some(pid) = &input.project_id {
-            self.get_project(pid)?.project.space_id
+        let (space_id, has_local_checkout) = if let Some(pid) = &input.project_id {
+            let proj = self.get_project(pid)?;
+            let has_local = proj.local_path.as_deref().is_some_and(|p| !p.trim().is_empty());
+            (proj.project.space_id, has_local)
         } else if !input.scratch {
             return Err(StoreError::Invalid("非临时会话必须选择项目".into()));
         } else if let Some(sid) = input.space_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            self.get_space(sid)?.id
+            (self.get_space(sid)?.id, false)
         } else {
-            self.local_space_id.clone()
+            (self.local_space_id.clone(), false)
         };
         let tx = self.conn.transaction()?;
         let now = now_ms();
@@ -561,6 +573,8 @@ impl Store {
         )?;
         let mode = if input.scratch {
             WorkspaceMode::ScratchDir
+        } else if !has_local_checkout {
+            WorkspaceMode::EmptyDir
         } else if input.in_place {
             WorkspaceMode::InPlace
         } else {

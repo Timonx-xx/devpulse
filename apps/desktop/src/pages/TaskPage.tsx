@@ -74,7 +74,13 @@ export function TaskPage({ taskId }: { taskId: string }) {
           {task.scratch ? "临时会话" : project?.name ?? "独立任务"}
           {session.branch && <><i /><code>{session.branch}</code></>}
           <i />
-          {session.workspace_mode === "worktree" ? "隔离工作区" : session.workspace_mode === "in_place" ? (project ? "直接改项目目录" : "独立目录") : "临时目录"}
+          {session.workspace_mode === "worktree"
+            ? "隔离工作区"
+            : session.workspace_mode === "empty_dir"
+              ? "空工作区（免仓库）"
+              : session.workspace_mode === "in_place"
+                ? (project ? "直接改项目目录" : "独立目录")
+                : "临时目录"}
         </div>
         <div className="spacer" data-tauri-drag-region />
         {running && !foreign && (
@@ -92,7 +98,16 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </button>
         )}
         <MoreMenu detail={detail} />
-        {!foreign && (
+        {!foreign && session.workspace_mode === "empty_dir" && session.cwd && (
+          <button
+            className="btn small"
+            title="打开本机空工作区目录（查看附件与草稿）"
+            onClick={() => openPath(session.cwd!).catch(toastError)}
+          >
+            <Icon name="folder" size={14} />空工作区
+          </button>
+        )}
+        {!foreign && session.workspace_mode !== "empty_dir" && (
           <button className={"btn small" + (panel ? " on" : "")} aria-pressed={panel} onClick={() => setPanel(!panel)} title="改动面板">
             <Icon name="diff" size={14} />改动
           </button>

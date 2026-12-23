@@ -14,7 +14,7 @@ use crate::git;
 const CONFIG_FILE: &str = "storage.json";
 
 /// 已知的 DevPulse 数据目录子项（迁移与可选清理均只针对此白名单，绝不误删目录内其他无关文件）。
-const KNOWN_DIRS: &[&str] = &["attachments", "scratch", "tasks", "worktrees", "sync"];
+const KNOWN_DIRS: &[&str] = &["attachments", "scratch", "tasks", "workspaces", "worktrees", "sync", "hub-kb", "project-kb"];
 const KNOWN_VAULT_FILES: &[&str] = &[".feishu-vault.enc", ".feishu-vault.key"];
 const KNOWN_DB_FILES: &[&str] = &["devpulse.db", "devpulse.db-wal", "devpulse.db-shm"];
 

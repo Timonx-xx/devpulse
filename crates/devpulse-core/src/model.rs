@@ -58,8 +58,8 @@ pub fn valid_engine_id(s: &str) -> bool {
 }
 
 str_enum!(
-    /// 工作区模式：隔离 worktree / 直接改项目目录 / 临时隔离目录（临时会话）。
-    WorkspaceMode { Worktree => "worktree", InPlace => "in_place", ScratchDir => "scratch_dir" }
+    /// 工作区模式：隔离 worktree / 直接改项目目录 / 临时隔离目录（临时会话）/ 本机空工作区（免仓库团队项目）。
+    WorkspaceMode { Worktree => "worktree", InPlace => "in_place", ScratchDir => "scratch_dir", EmptyDir => "empty_dir" }
 );
 
 str_enum!(

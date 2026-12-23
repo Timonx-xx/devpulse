@@ -29,10 +29,10 @@ pub struct TaskCollectSeed {
     pub base_commit: Option<String>,
 }
 
-/// 项目侧结构化现场采集输入。
+/// 项目侧结构化现场采集输入（`root` 为 `None` 表示免仓库团队项目）。
 pub struct ProjectCollectSeed {
     pub project: CapsuleProject,
-    pub root: PathBuf,
+    pub root: Option<PathBuf>,
 }
 
 /// 从本地 Store 提取任务元数据与上下文（不做磁盘/git I/O）。
@@ -117,13 +117,12 @@ pub fn seed_from_task(store: &Store, task_id: &str) -> Result<TaskCollectSeed, S
     })
 }
 
-/// 从本地 Store 提取项目主检出信息。
+/// 从本地 Store 提取项目信息（免仓库团队项目 `root` 为 `None`，仍可附带项目元数据发起胶囊）。
 pub fn seed_from_project(store: &Store, project_id: &str) -> Result<ProjectCollectSeed, String> {
     let p = store.get_project(project_id).map_err(|e| e.to_string())?;
-    let root = p.local_path.map(PathBuf::from).ok_or_else(|| "该项目在本机没有检出路径".to_string())?;
     Ok(ProjectCollectSeed {
         project: CapsuleProject { name: p.project.name, remote_url: p.project.remote_url },
-        root,
+        root: p.local_path.map(PathBuf::from),
     })
 }
 
@@ -147,12 +146,11 @@ pub fn collect_task_context(seed: TaskCollectSeed) -> CapsuleContext {
     ctx
 }
 
-/// 结合项目主检出采集完整结构化现场。
+/// 结合项目主检出采集完整结构化现场（免仓库项目仅保留项目信息，不采集 Git Diff）。
 pub fn collect_project_context(seed: ProjectCollectSeed) -> CapsuleContext {
-    let (git_ctx, diff_ctx) = if seed.root.is_dir() && git::is_repo(&seed.root) {
-        collect_git_and_diff(&seed.root, None, None)
-    } else {
-        (None, None)
+    let (git_ctx, diff_ctx) = match seed.root.as_deref() {
+        Some(root) if root.is_dir() && git::is_repo(root) => collect_git_and_diff(root, None, None),
+        _ => (None, None),
     };
     let mut ctx = CapsuleContext {
         version: CAPSULE_CONTEXT_VERSION,
@@ -589,7 +587,7 @@ mod tests {
                 name: "demo".into(),
                 remote_url: Some("https://changeme:changeme@example.org/org/demo.git".into()),
             },
-            root: p.to_path_buf(),
+            root: Some(p.to_path_buf()),
         };
         let mut ctx = collect_project_context(seed);
         // 用任务基线重采一次，验证同时包含已提交与未提交变更

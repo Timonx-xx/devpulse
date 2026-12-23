@@ -17,10 +17,14 @@ pub(crate) struct Snapshot {
     pub docs: BTreeMap<String, String>,
 }
 
-fn cache(root: &Path) -> Result<PathBuf, String> {
-    let dir = env::home_dir()
+fn cache_dir() -> Result<PathBuf, String> {
+    Ok(env::home_dir()
         .ok_or("无法定位用户目录")?
-        .join(".devpulse/apifox");
+        .join(".devpulse/apifox"))
+}
+
+fn cache(root: &Path) -> Result<PathBuf, String> {
+    let dir = cache_dir()?;
     let repo = git::run(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -33,11 +37,29 @@ fn cache(root: &Path) -> Result<PathBuf, String> {
     ))))
 }
 
+/// 按逻辑项目 ID 定位缓存文件（免仓库团队项目也可导入与复用 Apifox 接口摘要）。
+fn cache_by_project_id(project_id: &str) -> Result<PathBuf, String> {
+    let clean = project_id.trim();
+    if clean.is_empty() {
+        return Err("无效的项目 ID".into());
+    }
+    let dir = cache_dir()?;
+    let key = format!("project:{clean}");
+    Ok(dir.join(hex::encode(Sha256::digest(key.as_bytes()))))
+}
+
 pub(crate) fn load(root: &Path) -> Option<Snapshot> {
     if !env::home_dir()?.join(".devpulse/apifox").is_dir() {
         return None;
     }
     serde_json::from_slice(&fs::read(cache(root).ok()?).ok()?).ok()
+}
+
+pub(crate) fn load_by_project_id(project_id: &str) -> Option<Snapshot> {
+    if !env::home_dir()?.join(".devpulse/apifox").is_dir() {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(cache_by_project_id(project_id).ok()?).ok()?).ok()
 }
 
 // Keep a field allowlist. Never persist examples, headers' values or authentication settings.
@@ -135,8 +157,7 @@ fn convert(project: &str, spec: &Value) -> Result<Snapshot, String> {
     })
 }
 
-pub async fn update(root: &Path, project: Option<String>) -> Result<usize, String> {
-    let file = cache(root)?;
+async fn update_file(file: PathBuf, project: Option<String>) -> Result<usize, String> {
     let Some(id) = project else {
         match fs::remove_file(file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
@@ -191,6 +212,26 @@ pub async fn update(root: &Path, project: Option<String>) -> Result<usize, Strin
     serde_json::to_writer(tmp.as_file(), &snap).map_err(|e| e.to_string())?;
     tmp.persist(file).map_err(|e| e.to_string())?;
     Ok(snap.docs.len())
+}
+
+pub async fn update(root: &Path, project: Option<String>) -> Result<usize, String> {
+    let file = cache(root)?;
+    update_file(file, project).await
+}
+
+/// 支持免仓库（按 `project_id` 缓存）与已绑本地仓库（按 git common dir 缓存）的统一 Apifox 刷新/清除入口。
+pub async fn update_for(local_root: Option<&Path>, project_id: &str, project: Option<String>) -> Result<usize, String> {
+    if let Some(root) = local_root {
+        if project.is_none()
+            && let Ok(pf) = cache_by_project_id(project_id)
+        {
+            let _ = fs::remove_file(pf);
+        }
+        update(root, project).await
+    } else {
+        let file = cache_by_project_id(project_id)?;
+        update_file(file, project).await
+    }
 }
 
 #[cfg(all(test, unix))]

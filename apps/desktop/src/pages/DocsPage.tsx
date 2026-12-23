@@ -281,7 +281,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           placeholder="还没有项目"
           options={projects.map((p) => ({
             value: p.id,
-            label: p.local_path ? p.name : `${p.name}（云端共享）`,
+            label: p.local_path ? p.name : `${p.name}（免仓库 · 云端共享）`,
           }))}
         />
         <div className="spacer" data-tauri-drag-region />
@@ -312,7 +312,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           </button>
         )}
         {curProject?.local_path && docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
-        {pid && curProject?.local_path && <button className="btn" onClick={async () => { if (await leave()) setApifox(imported ?? ""); }}>Apifox{imported ? " · 已启用" : ""}</button>}
+        {pid && <button className="btn" onClick={async () => { if (await leave()) setApifox(imported ?? ""); }}>Apifox{imported ? " · 已启用" : ""}</button>}
       </Toolbar>
       {apifox !== null && <Dialog title="Apifox 接口文档" onClose={() => { if (!busy) setApifox(null); }} actions={<>
         {imported && <button className="btn" disabled={busy} onClick={() => act(async () => {
@@ -324,20 +324,38 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           await load(); toast("已导入 Apifox 接口", count + " 条", "success");
         })}>{busy ? "处理中…" : imported ? "刷新并替换" : "启用并导入"}</button>
       </>}>
-        <p>请先安装并登录 apifox-cli。手动导入主分支接口，保存在本机，供此仓库的知识库检索、问答和派活按需引用。命中的内容会发送给所选模型。</p>
+        <p>请先安装并登录 apifox-cli。手动导入主分支接口摘要保存在本机，供当前项目的知识库检索、问答和免仓库/有仓派活按需引用（无需本地 Git 仓库）。命中的内容会发送给所选模型。</p>
         <label>Apifox 项目 ID <input disabled={busy} value={apifox} onChange={e => setApifox(e.target.value.trim())} /></label>
       </Dialog>}
-      {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported ? (
+      {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported ? (
         <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")}>
           <div className="center">
             <Icon name="book" size={28} className="empty-i" />
-            <p>这个项目还没有 <code>.ai/</code> 与 <code>docs/</code> 目录</p>
-            <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
-            <div className="row gap">
-              <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建 .ai 与 docs 骨架", c.join("、"), "success"); await load(); })}>创建 .ai 与 docs 骨架</button>
-              <button className="btn" onClick={() => setQaOpen(true)}><Icon name="spark" size={14} />直接问 Agent 总结项目</button>
-              <button className="btn" onClick={() => actions.go({ kind: "settings", pane: "prompt" })}>设置自动创建开关</button>
-            </div>
+            {curProject?.local_path ? (
+              <>
+                <p>这个项目还没有 <code>.ai/</code> 与 <code>docs/</code> 目录</p>
+                <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
+                <div className="row gap">
+                  <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建 .ai 与 docs 骨架", c.join("、"), "success"); await load(); })}>创建 .ai 与 docs 骨架</button>
+                  <button className="btn" onClick={() => setQaOpen(true)}><Icon name="spark" size={14} />直接问 Agent 总结项目</button>
+                  <button className="btn" onClick={() => actions.go({ kind: "settings", pane: "prompt" })}>设置自动创建开关</button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p>项目「{curProject?.name}」暂未同步到共享知识库条目</p>
+                <p className="muted small">你当前处于免仓库协作模式（无需本地 Git 仓库）。可拉取团队最新共享镜像、导入 Apifox 接口摘要，或前往「飞书文档」绑定项目文档；开发者提交 <code>docs/</code> / <code>.ai/</code> 并点击「同步中心」后，全员即可免仓库查阅与提问。</p>
+                <div className="row gap">
+                  {activeTeam?.connected && (
+                    <button className="btn primary" disabled={syncingHub} onClick={syncWithHub}>
+                      <Icon name="refresh" size={14} />{syncingHub ? "拉取中…" : "拉取团队共享镜像"}
+                    </button>
+                  )}
+                  <button className="btn" onClick={() => setApifox(imported ?? "")}>导入 Apifox 接口</button>
+                  <button className="btn" onClick={() => actions.go({ kind: "feishu", projectId: pid })}>去飞书文档</button>
+                </div>
+              </>
+            )}
           </div>
           {qaOpen && curProject && (
             <KbQaPanel

@@ -327,3 +327,42 @@ fn multi_team_spaces_and_hub_project_auto_checkout_isolation() {
     assert_eq!(s.hub_cursor_get(&team_a.id).unwrap(), None);
     assert_eq!(s.hub_cursor_get(&team_b.id).unwrap(), Some(7));
 }
+
+#[test]
+fn unbound_team_project_uses_empty_dir_and_supports_optional_bind_unbind() {
+    let mut s = Store::open_in_memory().unwrap();
+    let team = s.upsert_team_space("https://hub.example.com", Some("team-1"), "产品研发组").unwrap();
+    let proj = s
+        .upsert_hub_project(&team.id, "hp-orders", "订单中心", Some("https://git.example.com/org/orders.git"), None)
+        .unwrap();
+    assert!(proj.local_path.is_none());
+
+    // 未绑本地仓库时创建任务自动使用 EmptyDir
+    let d1 = s
+        .create_task(&NewTask {
+            title: Some("排查下单超时".into()),
+            project_id: Some(proj.project.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(d1.task.space_id, team.id);
+    assert_eq!(d1.sessions[0].workspace_mode, WorkspaceMode::EmptyDir);
+
+    // 可选绑定本地代码目录后创建任务恢复 Worktree，解绑后恢复 EmptyDir 且不丢失项目与历史任务
+    let bound = s.bind_project_checkout(&proj.project.id, "/tmp/orders-repo").unwrap();
+    assert_eq!(bound.local_path.as_deref(), Some("/tmp/orders-repo"));
+    let d2 = s
+        .create_task(&NewTask {
+            title: Some("修代码".into()),
+            project_id: Some(proj.project.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(d2.sessions[0].workspace_mode, WorkspaceMode::Worktree);
+
+    let unbound = s.unbind_project_checkout(&proj.project.id).unwrap();
+    assert!(unbound.local_path.is_none());
+    assert_eq!(unbound.project.hub_project_id.as_deref(), Some("hp-orders"));
+    assert!(s.get_task(&d1.task.id).is_ok());
+    assert!(s.get_task(&d2.task.id).is_ok());
+}

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { api, timeAgo, type BranchInfo, type CommitInfo, type GitOverview, type HookFinding, errText } from "../api";
-import { scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { Menu, MenuItem, type Anchor } from "../components/Menu";
 import { Avatar } from "../components/Status";
@@ -121,6 +121,7 @@ const hm = (ms: number) => new Date(ms).toTimeString().slice(0, 5);
 
 export function GitPage({ initialProject }: { initialProject?: string }) {
   const allSpaceProjects = useStore(scopedProjectsOf);
+  const activeTeam = useStore(activeTeamOf);
   const projects = useMemo(() => allSpaceProjects.filter((p) => !!p.local_path), [allSpaceProjects]);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.gitProject") ?? "");
   const [ov, setOv] = useState<GitOverview | null>(null);
@@ -244,8 +245,18 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       {projects.length === 0 ? (
         <div className="center">
           <Icon name="branch" size={28} className="empty-i" />
-          <p className="muted">还没有绑定仓库</p>
-          <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setPid(id); }}>添加项目…</button>
+          {activeTeam && allSpaceProjects.length > 0 ? (
+            <>
+              <p>当前团队项目均处于免仓库模式</p>
+              <p className="muted small">「代码与分支」仅面向需要改代码与审阅分支的开发人员；非开发成员无需绑定本地仓库。如需查看提交图，请在「团队管理 → 项目」展开「高级：本地代码目录绑定」。</p>
+              <button className="btn primary" onClick={() => actions.go({ kind: "team" })}>前往团队项目设置…</button>
+            </>
+          ) : (
+            <>
+              <p className="muted">还没有绑定本地 Git 仓库</p>
+              <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setPid(id); }}>添加本地仓库…</button>
+            </>
+          )}
         </div>
       ) : error ? (
         <div className="center muted"><Icon name="alert" size={24} className="empty-i" />{error}</div>

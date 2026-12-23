@@ -1025,6 +1025,14 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .team-share-bar { display: flex; align-items: center; gap: 6px; padding: 8px 20px 0; color: var(--l2); }
 .team-proj-list { display: flex; flex-direction: column; }
 .team-proj-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-bottom: .5px solid var(--sep); }
+.team-proj-item.team-proj-stack { flex-direction: column; align-items: stretch; gap: 8px; }
+.team-proj-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.team-proj-adv { border-top: .5px dashed var(--sep); padding-top: 7px; }
+.team-proj-adv > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; font-size: 12px; color: var(--l2); user-select: none; list-style: none; }
+.team-proj-adv > summary::-webkit-details-marker { display: none; }
+.team-proj-adv > summary::before { content: "▸ "; font-size: 11px; color: var(--l3); }
+.team-proj-adv[open] > summary::before { content: "▾ "; }
+.team-proj-adv-body { margin-top: 8px; padding: 8px 10px; border-radius: 7px; background: var(--fill2); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .team-proj-item:last-child { border-bottom: 0; }
 .team-proj-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .team-proj-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }

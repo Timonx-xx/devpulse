@@ -154,13 +154,17 @@ function formatCapsuleMarkdown(tag: string, title: string, body: string, ctx: Ca
 
 function matchLocalProject(projects: ProjectView[], remote: string | null, projectName?: string | null): ProjectView | null {
   if (remote) {
-    const byRemote = projects.find((p) => p.local_path && sameRemoteUrl(p.remote_url, remote));
-    if (byRemote) return byRemote;
+    const byRemoteLocal = projects.find((p) => p.local_path && sameRemoteUrl(p.remote_url, remote));
+    if (byRemoteLocal) return byRemoteLocal;
+    const byRemoteAny = projects.find((p) => sameRemoteUrl(p.remote_url, remote));
+    if (byRemoteAny) return byRemoteAny;
   }
   const name = projectName?.trim().toLowerCase();
   if (name) {
-    const byName = projects.find((p) => p.local_path && p.name.trim().toLowerCase() === name);
-    if (byName) return byName;
+    const byNameLocal = projects.find((p) => p.local_path && p.name.trim().toLowerCase() === name);
+    if (byNameLocal) return byNameLocal;
+    const byNameAny = projects.find((p) => p.name.trim().toLowerCase() === name);
+    if (byNameAny) return byNameAny;
   }
   return null;
 }
@@ -332,6 +336,7 @@ export function CapsulesPage() {
       if (andDispatch) {
         const localProj =
           (c.project_id ? projects.find((p) => p.local_path && p.hub_project_id === c.project_id) : null) ??
+          (c.project_id ? projects.find((p) => p.hub_project_id === c.project_id) : null) ??
           matchLocalProject(projects, c.project_remote, c.project_name);
         actions.go({
           kind: "new",
@@ -383,7 +388,7 @@ export function CapsulesPage() {
           </button>
         )}
         <button className="btn primary small" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
-          <Icon name="plus" size={14} />{connected ? "发起胶囊" : "打包现场"}
+          <Icon name="plus" size={14} />{connected ? "提单 / 发胶囊" : "打包现场"}
         </button>
       </Toolbar>
 
@@ -574,10 +579,10 @@ export function CapsulesPage() {
           hubProjects={hubProjects}
           contacts={contacts.filter((u) => !u.disabled && u.id !== activeTeam?.user?.id)}
           onClose={() => setDraft(null)}
-          onSentHub={() => {
+          onSentHub={(targetBox) => {
             setDraft(null);
-            setBox("outbox");
-            loadHub("outbox", projectFilter);
+            setBox(targetBox);
+            loadHub(targetBox, projectFilter);
           }}
           onSavedLocal={(entry) => {
             const saved = addLocalCapsule(entry);
@@ -639,17 +644,18 @@ function NewCapsuleDialog({
   hubProjects: HubProject[];
   contacts: any[];
   onClose: () => void;
-  onSentHub: () => void;
+  onSentHub: (targetBox: "pool" | "outbox") => void;
   onSavedLocal: (entry: Omit<LocalCapsule, "id" | "no" | "created_at" | "updated_at">) => void;
 }) {
   const localTasks = useStore(scopedTasksOf);
   const localProjects = useStore(scopedProjectsOf);
   const deviceId = useStore((s) => s.deviceId);
 
-  const canSendTeam = connected && contacts.length > 0;
+  const POOL_SENTINEL = "__pool__";
+  const canSendTeam = connected && (contacts.length > 0 || hubProjects.length > 0);
   const [targetMode, setTargetMode] = useState<"team" | "local">(canSendTeam || draft.to ? "team" : "local");
   const [modeTouched, setModeTouched] = useState(false);
-  const [to, setTo] = useState(draft.to ?? contacts[0]?.id ?? "");
+  const [to, setTo] = useState(draft.to ?? (hubProjects.length > 0 ? POOL_SENTINEL : contacts[0]?.id ?? ""));
   const [hubProjectId, setHubProjectId] = useState<string>(hubProjects[0]?.id ?? "");
 
   useEffect(() => {
@@ -657,12 +663,24 @@ function NewCapsuleDialog({
   }, [canSendTeam, modeTouched]);
 
   useEffect(() => {
-    if (contacts.length === 0) return;
+    if (hubProjects.length > 0 && !hubProjectId) setHubProjectId(hubProjects[0].id);
+  }, [hubProjects, hubProjectId]);
+
+  useEffect(() => {
+    if (to === POOL_SENTINEL) {
+      if (hubProjects.length === 0 && contacts.length > 0) setTo(contacts[0].id);
+      return;
+    }
     if (!contacts.some((u) => u.id === to)) {
-      const preferred = draft.to && contacts.some((u) => u.id === draft.to) ? draft.to : contacts[0]?.id ?? "";
+      const preferred =
+        draft.to && contacts.some((u) => u.id === draft.to)
+          ? draft.to
+          : hubProjects.length > 0
+            ? POOL_SENTINEL
+            : contacts[0]?.id ?? "";
       setTo(preferred);
     }
-  }, [contacts, to, draft.to]);
+  }, [contacts, hubProjects.length, to, draft.to]);
 
   const defaultSource = useMemo(() => {
     if (draft.preloaded_context) return "";
@@ -685,7 +703,7 @@ function NewCapsuleDialog({
 
   const sourceOptions = useMemo(() => {
     const opts: { value: string; label: string; hint?: string }[] = [
-      { value: "", label: draft.preloaded_context ? "沿用已打包现场" : "不附带现场（仅纯文本）" },
+      { value: "", label: draft.preloaded_context ? "沿用已打包现场" : "不附带代码现场（免仓库提单 / 纯文本）" },
     ];
     for (const t of localTasks) {
       if (t.scratch || t.archived_at) continue;
@@ -694,15 +712,14 @@ function NewCapsuleDialog({
       opts.push({
         value: `task:${t.id}`,
         label: `任务：${t.title}`,
-        hint: proj ? `${proj.name} · 采集任务上下文 + 分支/提交/Diff` : "采集任务上下文",
+        hint: proj ? `${proj.name} · 采集任务上下文${proj.local_path ? " + 分支/提交/Diff" : "（免仓库）"}` : "采集任务上下文",
       });
     }
     for (const p of localProjects) {
-      if (!p.local_path) continue;
       opts.push({
         value: `project:${p.id}`,
         label: `项目：${p.name}`,
-        hint: "采集主检出分支、最近提交与未提交改动",
+        hint: p.local_path ? "采集主检出分支、最近提交与未提交改动" : "免仓库团队项目（仅附带项目信息）",
       });
     }
     return opts;
@@ -768,11 +785,16 @@ function NewCapsuleDialog({
       return;
     }
 
-    if (!to) return;
+    const toPool = to === POOL_SENTINEL;
+    if (!toPool && !to) return;
+    if (toPool && !hubProjectId) {
+      toast("请选择所属团队项目", "提交到待认领池需关联一个中心团队项目", "warn");
+      return;
+    }
     setSending(true);
     try {
       await api.hub("POST", "/api/capsules", {
-        to_user: to,
+        to_user: toPool ? null : to,
         title: title.trim(),
         body,
         project_id: hubProjectId || null,
@@ -780,8 +802,12 @@ function NewCapsuleDialog({
         task_title: taskTitle,
         context: effectiveContext,
       }, spaceId);
-      toast("胶囊已发出", effectiveContext ? `${title.trim()}（已附带结构化现场）` : title.trim(), "success");
-      onSentHub();
+      toast(
+        toPool ? "已提交到项目待认领池" : "胶囊已发出",
+        effectiveContext ? `${title.trim()}（已附带结构化现场）` : title.trim(),
+        "success",
+      );
+      onSentHub(toPool ? "pool" : "outbox");
     } catch (e) {
       toastError(e, "发送失败");
     } finally {
@@ -789,18 +815,23 @@ function NewCapsuleDialog({
     }
   };
 
-  const canSubmit = !!title.trim() && !collecting && !sending && (targetMode === "local" || !!to);
+  const toPool = to === POOL_SENTINEL;
+  const canSubmit =
+    !!title.trim() &&
+    !collecting &&
+    !sending &&
+    (targetMode === "local" || (toPool ? !!hubProjectId : !!to));
 
   return (
     <Dialog
-      title={targetMode === "team" ? "发起协作胶囊" : "打包本机现场胶囊"}
+      title={targetMode === "team" ? "提单 / 发起协作胶囊" : "打包本机现场胶囊"}
       wide
       onClose={onClose}
       actions={
         <>
           <button className="btn" onClick={onClose}>取消</button>
           <button className="btn primary" disabled={!canSubmit} onClick={submit}>
-            {sending ? "发送中…" : targetMode === "team" ? (effectiveContext ? "打包现场并发出" : "发出") : "保存结构化快照"}
+            {sending ? "发送中…" : targetMode === "team" ? (toPool ? "提交到待认领池" : effectiveContext ? "打包现场并发出" : "发出") : "保存结构化快照"}
           </button>
         </>
       }
@@ -808,36 +839,46 @@ function NewCapsuleDialog({
       {connected && (
         <div className="row-flex" style={{ marginBottom: 10 }}>
           <div className="seg">
-            <button className={targetMode === "team" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("team"); }}>发给同事（#H）</button>
+            <button className={targetMode === "team" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("team"); }}>团队提单 / 发给同事（#H）</button>
             <button className={targetMode === "local" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("local"); }}>仅存本机快照（#L）</button>
           </div>
         </div>
       )}
 
       <div className={targetMode === "team" ? "cap-form-row" : ""}>
-        {targetMode === "team" && (
-          <div className="field">
-            接收人
-            <Select block label="接收人" value={to} onChange={setTo} placeholder="通讯录里还没有其他成员" options={contacts.map((u) => ({ value: u.id, label: `${u.display_name}（@${u.username}）` }))} />
-          </div>
-        )}
         {targetMode === "team" && hubProjects.length > 0 && (
           <div className="field">
-            所属项目（按项目隔离）
+            所属团队项目（免本地仓库可选）
             <Select
               block
-              label="所属项目"
+              label="所属团队项目"
               value={hubProjectId}
               onChange={setHubProjectId}
               options={[
-                { value: "", label: "不绑定具体项目" },
+                ...(toPool ? [] : [{ value: "", label: "不绑定具体项目" }]),
                 ...hubProjects.map((p) => ({ value: p.id, label: p.name })),
               ]}
             />
           </div>
         )}
+        {targetMode === "team" && (
+          <div className="field">
+            指派对象
+            <Select
+              block
+              label="指派对象"
+              value={to}
+              onChange={setTo}
+              placeholder="选择待认领池或具体成员"
+              options={[
+                ...(hubProjects.length > 0 ? [{ value: POOL_SENTINEL, label: "项目待认领池（不指定人，由研发认领）" }] : []),
+                ...contacts.map((u) => ({ value: u.id, label: `${u.display_name}（@${u.username}）` })),
+              ]}
+            />
+          </div>
+        )}
         <div className="field">
-          自动附带现场
+          附带现场（可选）
           <div className="row-flex">
             <Select block label="自动附带现场" value={source} onChange={setSource} options={sourceOptions} />
             {source && (
@@ -911,7 +952,11 @@ function RestorePanel({
   const [fetchBeforeRestore, setFetchBeforeRestore] = useState(tagPrefix === "H");
   const [restoring, setRestoring] = useState<"direct" | "edit" | null>(null);
 
-  const localProjectOptions = projects.filter((p) => p.local_path).map((p) => ({ value: p.id, label: p.name }));
+  const localProjectOptions = projects.map((p) => ({
+    value: p.id,
+    label: p.local_path ? p.name : `${p.name}（免仓库）`,
+  }));
+  const targetHasRepo = !!targetProject?.local_path;
 
   const restoreAndContinue = async (mode: "direct" | "edit") => {
     if (!targetProject || restoring) return;
@@ -924,7 +969,7 @@ function RestorePanel({
         body,
         from_name: fromName,
         context,
-        fetch: fetchBeforeRestore && !!context?.git?.branch,
+        fetch: fetchBeforeRestore && targetHasRepo && !!context?.git?.branch,
       });
 
       if (onBeforeDispatch) await onBeforeDispatch().catch(() => {});
@@ -936,7 +981,7 @@ function RestorePanel({
             project_id: targetProject.id,
             scratch: false,
             in_place: false,
-            base_ref: preview.plan.matched_ref,
+            base_ref: targetHasRepo ? preview.plan.matched_ref : null,
           },
           preview.prompt,
         );
@@ -951,7 +996,7 @@ function RestorePanel({
           kind: "new",
           projectId: targetProject.id,
           prompt: preview.prompt,
-          baseRef: preview.plan.matched_ref ?? undefined,
+          baseRef: targetHasRepo ? (preview.plan.matched_ref ?? undefined) : undefined,
           fromCapsule: { no: capsuleNo, title, note: preview.plan.note },
         });
       }
@@ -966,9 +1011,9 @@ function RestorePanel({
     <div className="cap-restore-box">
       <div className="cap-restore-h">
         <Icon name="spark" size={15} />
-        <b>一键恢复现场继续派活</b>
+        <b>{targetHasRepo ? "一键恢复现场继续派活" : "一键接续分析与派活"}</b>
         <div className="spacer" />
-        {context?.git?.branch && targetProject && (
+        {context?.git?.branch && targetProject && targetHasRepo && (
           <label className="chip small">
             <input type="checkbox" className="switch" checked={fetchBeforeRestore} onChange={(e) => setFetchBeforeRestore(e.target.checked)} /> 先 fetch 远端分支
           </label>
@@ -977,14 +1022,22 @@ function RestorePanel({
       {targetProject ? (
         <>
           <p className="muted small cap-restore-desc">
-            将在本机项目 <b>{targetProject.name}</b> 创建隔离工作区
-            {context?.git?.branch ? <>（优先定位 <code>{context.git.branch}</code>，不改动当前主检出）</> : "（基于当前 HEAD）"}
-            ，自动载入结构化现场上下文并接续派活。
+            {targetHasRepo ? (
+              <>
+                将在本机项目 <b>{targetProject.name}</b> 创建隔离工作区
+                {context?.git?.branch ? <>（优先定位 <code>{context.git.branch}</code>，不改动当前主检出）</> : "（基于当前 HEAD）"}
+                ，自动载入结构化现场上下文并接续派活。
+              </>
+            ) : (
+              <>
+                将在本机空工作区关联中心项目 <b>{targetProject.name}</b> 继续分析（免本地 Git 仓库，Agent 将结合共享知识库、飞书与 Apifox 粗定位；开发人员如需改代码可按需绑定本地目录）。
+              </>
+            )}
           </p>
           <div className="row-flex">
             <button className="btn primary small" disabled={restoring !== null} onClick={() => restoreAndContinue("direct")}>
               {restoring === "direct" ? <span className="spin" /> : <Icon name="relay" size={14} />}
-              一键恢复并立即派活
+              {targetHasRepo ? "一键恢复并立即派活" : "在空工作区立即派活"}
             </button>
             <button className="btn small" disabled={restoring !== null} onClick={() => restoreAndContinue("edit")}>
               {restoring === "edit" ? <span className="spin" /> : <Icon name="compose" size={14} />}
@@ -999,11 +1052,11 @@ function RestorePanel({
         </>
       ) : (
         <div className="row-flex">
-          <span className="muted small">本机尚未匹配到该项目仓库：</span>
+          <span className="muted small">暂未匹配到目标项目：</span>
           {localProjectOptions.length > 0 && (
-            <Select label="选择本机项目" value={manualProjectId} onChange={setManualProjectId} placeholder="选择已有项目…" options={localProjectOptions} />
+            <Select label="选择项目" value={manualProjectId} onChange={setManualProjectId} placeholder="选择已有项目…" options={localProjectOptions} />
           )}
-          <button className="btn primary small" onClick={onBindProject}><Icon name="folder" size={14} />绑定本机项目目录…</button>
+          <button className="btn small" onClick={onBindProject}><Icon name="folder" size={14} />绑定本地目录（开发可选）…</button>
         </div>
       )}
     </div>
@@ -1126,8 +1179,10 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   const matchedProject = useMemo(() => {
     if (!c) return null;
     if (c.project_id) {
-      const byHubId = projects.find((p) => p.local_path && p.hub_project_id === c.project_id);
-      if (byHubId) return byHubId;
+      const byHubLocal = projects.find((p) => p.local_path && p.hub_project_id === c.project_id);
+      if (byHubLocal) return byHubLocal;
+      const byHubAny = projects.find((p) => p.hub_project_id === c.project_id);
+      if (byHubAny) return byHubAny;
     }
     return matchLocalProject(projects, remote, c.context?.project?.name ?? c.project_name);
   }, [projects, c, remote]);

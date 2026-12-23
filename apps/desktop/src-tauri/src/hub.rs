@@ -56,16 +56,12 @@ fn user_meta_key(space_id: &str) -> String {
     format!("hub_user:{space_id}")
 }
 
-pub fn kb_mirror_root(data_dir: &Path, space_id: &str) -> PathBuf {
-    data_dir.join("hub-kb").join(space_id)
-}
-
 pub fn kb_team_dir(data_dir: &Path, space_id: &str) -> PathBuf {
-    kb_mirror_root(data_dir, space_id).join("_team")
+    knowledge::hub_kb_team_dir(data_dir, space_id)
 }
 
 pub fn kb_project_dir(data_dir: &Path, space_id: &str, hub_project_id: &str) -> PathBuf {
-    kb_mirror_root(data_dir, space_id).join(hub_project_id)
+    knowledge::hub_kb_project_dir(data_dir, space_id, hub_project_id)
 }
 
 impl HubClient {
@@ -1444,8 +1440,7 @@ impl HubDispatchBridge {
                     .find(|p| p.project.hub_project_id.as_deref() == Some(hpid.as_str()))
                     .cloned()
                 {
-                    Some(p) if p.local_path.is_some() => Ok(Some(p)),
-                    Some(p) => Err(format!("项目 `{}` 在本机尚未绑定检出目录，请先在团队项目页绑定本机仓库目录", p.project.name)),
+                    Some(p) => Ok(Some(p)),
                     None => Err("本机尚未同步该项目，请刷新团队项目后重试".into()),
                 }
             } else {

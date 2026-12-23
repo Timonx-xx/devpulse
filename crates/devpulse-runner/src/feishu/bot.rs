@@ -1257,7 +1257,7 @@ pub fn parse_bot_command(raw: &str) -> BotCommand {
     }
 }
 
-/// 按显式提示或默认项目解析本地项目（只选有本地检出路径的项目）。
+/// 按显式提示或默认项目解析可用项目（本机已检出项目，或免仓库的中心团队项目）。
 pub fn resolve_project(
     projects: &[ProjectView],
     hint: Option<&str>,
@@ -1265,7 +1265,10 @@ pub fn resolve_project(
 ) -> Result<Option<ProjectView>, String> {
     let local_projects: Vec<&ProjectView> = projects
         .iter()
-        .filter(|p| p.local_path.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .filter(|p| {
+            p.local_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || p.project.hub_project_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        })
         .collect();
 
     if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
