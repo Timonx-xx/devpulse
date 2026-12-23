@@ -49,7 +49,7 @@ fn app_info(st: State<'_, AppState>) -> AppInfo {
     AppInfo {
         version: env!("CARGO_PKG_VERSION"),
         device_id: store(&st).device_id().to_string(),
-        data_dir: st.engine.data_dir().to_string_lossy().into_owned(),
+        data_dir: storage::strip_verbatim_prefix(&st.engine.data_dir().to_string_lossy()),
         os: std::env::consts::OS,
     }
 }

@@ -1014,14 +1014,32 @@ fn item_from_row(r: &Row) -> rusqlite::Result<TurnItem> {
     })
 }
 
+fn strip_win_verbatim(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest;
+        }
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest;
+        }
+    }
+    s
+}
+
 fn rebase_path(raw: &str, old_dir: &Path, new_dir: &Path) -> Option<String> {
-    let p = Path::new(raw);
-    if let Ok(rel) = p.strip_prefix(old_dir) {
+    let raw_clean = strip_win_verbatim(raw);
+    let old_str = old_dir.to_string_lossy();
+    let old_clean = Path::new(strip_win_verbatim(&old_str));
+    let p = Path::new(raw_clean);
+    if let Ok(rel) = p.strip_prefix(old_clean) {
         return Some(new_dir.join(rel).to_string_lossy().into_owned());
     }
     // 兼容斜杠风格差异（例如 Windows 混合 `/` 与 `\`）
-    let norm_raw = raw.replace('\\', "/");
-    let norm_old = old_dir.to_string_lossy().replace('\\', "/");
+    let norm_raw = raw_clean.replace('\\', "/");
+    let norm_old = old_clean.to_string_lossy().replace('\\', "/");
     let norm_old = norm_old.trim_end_matches('/');
     if norm_raw == norm_old {
         return Some(new_dir.to_string_lossy().into_owned());
