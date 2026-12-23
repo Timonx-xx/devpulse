@@ -163,7 +163,7 @@ Default container behavior:
     ```bash
     mkdir -p ./hub-data && sudo chown -R 10001:10001 ./hub-data
     ```
-- Optional Team Feishu webhook/OAuth variables (`DEVPULSE_HUB_FEISHU_APP_ID`, `DEVPULSE_HUB_FEISHU_APP_SECRET`, `DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN`, `DEVPULSE_HUB_FEISHU_ENCRYPT_KEY`) can be supplied via a host `.env` file.
+- Optional Team Feishu integration (App ID, App Secret, Verification Token, Encrypt Key) is configured directly inside DevPulse by Hub admins (**Team → Feishu Config** or **Settings → Feishu Docs**), stored encrypted (Encrypt-then-MAC) in `/data/hub.db` with the master key in `/data/.hub-secret.key` (`0600`) — no environment variables required.
 
 ### 2. Standalone `docker build` & `docker run`
 

@@ -221,7 +221,7 @@ pub struct ParsedFeishuUrl {
     pub view_id: Option<String>,
 }
 
-/// 团队版预留：Hub 飞书能力声明。
+/// 团队版：Hub 飞书能力声明。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HubFeishuCapabilities {
     pub mode: String,
@@ -232,7 +232,21 @@ pub struct HubFeishuCapabilities {
     pub callback_path: String,
 }
 
-/// 团队版预留：Hub 成员飞书身份绑定信息。
+/// 团队版：Hub 飞书配置脱敏视图（管理员可见，绝不回显任何密钥明文）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HubFeishuConfigView {
+    pub app_id: String,
+    pub has_app_secret: bool,
+    pub has_verification_token: bool,
+    pub has_encrypt_key: bool,
+    pub storage_backend: String,
+    pub callback_path: String,
+    pub updated_at: Option<i64>,
+    pub updated_by: Option<String>,
+    pub updated_by_name: Option<String>,
+}
+
+/// 团队版：Hub 成员飞书身份绑定信息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HubFeishuMemberBinding {
     pub user_id: String,

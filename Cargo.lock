@@ -816,15 +816,19 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "base64 0.22.1",
  "devpulse-core",
+ "getrandom 0.3.4",
  "password-hash",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tokio",
  "tower-http 0.7.1",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

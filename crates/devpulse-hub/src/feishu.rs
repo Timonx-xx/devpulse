@@ -1,25 +1,53 @@
-//! 团队版预留：DevPulse Hub 飞书事件回调与成员 OAuth 身份绑定接口。
+//! 团队版 DevPulse Hub 飞书配置安全存储、事件回调与成员 OAuth 身份绑定接口。
 //!
-//! 环境变量（均可选，未配置时接口处于 `reserved` 预留态，绝不回显任何密钥）：
-//! - `DEVPULSE_HUB_FEISHU_APP_ID`
-//! - `DEVPULSE_HUB_FEISHU_APP_SECRET`
-//! - `DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN`
-//! - `DEVPULSE_HUB_FEISHU_ENCRYPT_KEY`
+//! 凭据存储设计（不再依赖环境变量）：
+//! - 管理员通过 `GET/PUT/DELETE /api/feishu/config` 在 DevPulse 内在线配置
+//!   App ID / App Secret / Verification Token / Encrypt Key，保存后立即生效，无需重启 Hub；
+//! - `app_secret`、`verification_token`、`encrypt_key` 经纯 Rust Encrypt-then-MAC
+//!   （SHA-256 CTR + RFC 2104 HMAC-SHA256，字段级域分离密钥 + 随机 16 字节 nonce）加密后存入
+//!   `hub.db` 的 `feishu_config` 表；
+//! - 32 字节主密钥存于 Hub 数据目录 `.hub-secret.key`（Unix 强制 `0600` 权限，内存销毁 `zeroize`）；
+//! - 对外任何接口、Debug 输出与错误文案均绝不回显明文密钥。
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use devpulse_core::feishu::{HubFeishuCapabilities, HubFeishuMemberBinding};
+use base64::Engine as _;
+use devpulse_core::feishu::{HubFeishuCapabilities, HubFeishuConfigView, HubFeishuMemberBinding};
 use devpulse_core::ids::now_ms;
-use rusqlite::{OptionalExtension, params};
-use serde::Deserialize;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
-use crate::{ApiError, ApiResult, Hub, bad, push_event};
+use crate::{ApiError, ApiResult, Hub, bad, push_event, require_admin};
+
+pub const FEISHU_CALLBACK_PATH: &str = "/api/feishu/events/callback";
+const KEY_FILE: &str = ".hub-secret.key";
+const OAUTH_STATE_TTL_MS: i64 = 10 * 60_000;
+const HUB_OAUTH_SCOPES: &str = "docx:document:readonly bitable:app:readonly sheets:spreadsheet:readonly drive:drive:readonly wiki:wiki:readonly contact:user.base:readonly";
+
+const AAD_APP_SECRET: &str = "app_secret";
+const AAD_VERIFICATION_TOKEN: &str = "verification_token";
+const AAD_ENCRYPT_KEY: &str = "encrypt_key";
 
 pub const FEISHU_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS feishu_config (
+  id                     INTEGER PRIMARY KEY CHECK (id = 1),
+  app_id                 TEXT NOT NULL DEFAULT '',
+  app_secret_enc         TEXT,
+  verification_token_enc TEXT,
+  encrypt_key_enc        TEXT,
+  updated_by             TEXT,
+  updated_at             INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS feishu_member_bindings (
   user_id     TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   open_id     TEXT NOT NULL UNIQUE,
@@ -45,32 +73,158 @@ CREATE TABLE IF NOT EXISTS feishu_webhook_events (
 );
 "#;
 
-const OAUTH_STATE_TTL_MS: i64 = 10 * 60_000;
-const HUB_OAUTH_SCOPES: &str = "docx:document:readonly bitable:app:readonly sheets:spreadsheet:readonly drive:drive:readonly wiki:wiki:readonly contact:user.base:readonly";
+struct MasterKey([u8; 32]);
 
-#[derive(Clone, Default)]
-pub struct HubFeishuEnv {
-    pub app_id: Option<String>,
-    pub app_secret_set: bool,
-    pub verification_token: Option<String>,
-    pub encrypt_key: Option<String>,
+impl Drop for MasterKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
-impl HubFeishuEnv {
-    pub fn from_env() -> Self {
-        let non_empty = |k: &str| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        Self {
-            app_id: non_empty("DEVPULSE_HUB_FEISHU_APP_ID"),
-            app_secret_set: non_empty("DEVPULSE_HUB_FEISHU_APP_SECRET").is_some(),
-            verification_token: non_empty("DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN"),
-            encrypt_key: non_empty("DEVPULSE_HUB_FEISHU_ENCRYPT_KEY"),
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Hub 数据库敏感字段加密器（Encrypt-then-MAC：SHA-256 CTR + HMAC-SHA256）。
+#[derive(Clone)]
+pub struct HubSecretCipher {
+    master: Arc<MasterKey>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CipherEnvelope {
+    v: u8,
+    nonce: String,
+    ciphertext: String,
+    mac: String,
+}
+
+impl HubSecretCipher {
+    /// 根据 SQLite 数据库路径初始化加密器：
+    /// - 磁盘数据库：读取或原子生成同目录 `.hub-secret.key`（Unix 0600）；
+    /// - `:memory:` 测试数据库：生成进程内临时随机主密钥。
+    pub fn for_db_path(db_path: &Path) -> Result<Self, String> {
+        let raw_str = db_path.to_string_lossy();
+        if raw_str.is_empty() || raw_str == ":memory:" {
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).map_err(|e| format!("生成 Hub 主密钥失败：{e}"))?;
+            return Ok(Self { master: Arc::new(MasterKey(key)) });
+        }
+        let dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let key_path = dir.join(KEY_FILE);
+        let key = if key_path.exists() {
+            let mut text = std::fs::read_to_string(&key_path).map_err(|e| format!("读取 Hub 密钥文件失败：{e}"))?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(text.trim())
+                .map_err(|_| "Hub 密钥文件格式已损坏".to_string())?;
+            text.zeroize();
+            if decoded.len() != 32 {
+                return Err("Hub 密钥文件长度异常".into());
+            }
+            let mut buf = [0u8; 32];
+            buf.copy_from_slice(&decoded);
+            buf
+        } else {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Hub 数据目录失败：{e}"))?;
+            let mut buf = [0u8; 32];
+            getrandom::fill(&mut buf).map_err(|e| format!("生成 Hub 主密钥失败：{e}"))?;
+            let mut encoded = base64::engine::general_purpose::STANDARD.encode(buf);
+            write_private(&key_path, encoded.as_bytes())?;
+            encoded.zeroize();
+            buf
+        };
+        Ok(Self { master: Arc::new(MasterKey(key)) })
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        #[cfg(unix)]
+        {
+            "sqlite_encrypted_0600"
+        }
+        #[cfg(not(unix))]
+        {
+            "sqlite_encrypted"
         }
     }
 
-    pub fn capabilities(&self) -> HubFeishuCapabilities {
-        let app_id_configured = self.app_id.is_some();
-        let oauth_configured = app_id_configured && self.app_secret_set;
-        let callback_configured = self.verification_token.is_some() || self.encrypt_key.is_some();
+    pub fn encrypt(&self, field: &str, plaintext: &str) -> Result<String, String> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| format!("生成随机数失败：{e}"))?;
+        let (mut enc_key, mut mac_key) = derive_subkeys(&self.master.0, field);
+        let ct = xor_keystream(&enc_key, &nonce, plaintext.as_bytes());
+        enc_key.zeroize();
+        let mac = compute_mac(&mac_key, 1, field, &nonce, &ct);
+        mac_key.zeroize();
+        let env = CipherEnvelope {
+            v: 1,
+            nonce: base64::engine::general_purpose::STANDARD.encode(nonce),
+            ciphertext: base64::engine::general_purpose::STANDARD.encode(&ct),
+            mac: base64::engine::general_purpose::STANDARD.encode(mac),
+        };
+        serde_json::to_string(&env).map_err(|e| format!("编码密文信封失败：{e}"))
+    }
+
+    pub fn decrypt(&self, field: &str, encoded: &str) -> Result<String, String> {
+        let env: CipherEnvelope =
+            serde_json::from_str(encoded).map_err(|_| "Hub 飞书密文格式已损坏，请管理员重新保存配置".to_string())?;
+        if env.v != 1 {
+            return Err("不支持的 Hub 飞书密文版本".into());
+        }
+        let nonce = base64::engine::general_purpose::STANDARD
+            .decode(&env.nonce)
+            .map_err(|_| "Hub 飞书密文 nonce 已损坏".to_string())?;
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(&env.ciphertext)
+            .map_err(|_| "Hub 飞书密文内容已损坏".to_string())?;
+        let mac = base64::engine::general_purpose::STANDARD
+            .decode(&env.mac)
+            .map_err(|_| "Hub 飞书密文校验码已损坏".to_string())?;
+        if nonce.len() != 16 || mac.len() != 32 {
+            return Err("Hub 飞书密文校验字段长度异常".into());
+        }
+        let (mut enc_key, mut mac_key) = derive_subkeys(&self.master.0, field);
+        let expected = compute_mac(&mac_key, env.v, field, &nonce, &ct);
+        let mac_ok = bool::from(expected.ct_eq(mac.as_slice()));
+        mac_key.zeroize();
+        if !mac_ok {
+            enc_key.zeroize();
+            return Err("Hub 飞书密钥完整性校验失败，请管理员重新保存配置".into());
+        }
+        let pt = xor_keystream(&enc_key, &nonce, &ct);
+        enc_key.zeroize();
+        match String::from_utf8(pt) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let mut bytes = e.into_bytes();
+                bytes.zeroize();
+                Err("Hub 飞书密钥解码失败，请管理员重新保存配置".into())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StoredFeishuConfig {
+    app_id: String,
+    app_secret_enc: Option<String>,
+    verification_token_enc: Option<String>,
+    encrypt_key_enc: Option<String>,
+    updated_by: Option<String>,
+    updated_by_name: Option<String>,
+    updated_at: Option<i64>,
+}
+
+impl StoredFeishuConfig {
+    fn capabilities(&self) -> HubFeishuCapabilities {
+        let app_id_configured = !self.app_id.is_empty();
+        let oauth_configured = app_id_configured && self.app_secret_enc.is_some();
+        let callback_configured = self.verification_token_enc.is_some() || self.encrypt_key_enc.is_some();
         let mode = if oauth_configured || callback_configured {
             "configured"
         } else {
@@ -81,20 +235,266 @@ impl HubFeishuEnv {
             app_id_configured,
             oauth_configured,
             callback_configured,
-            signature_enforced: self.encrypt_key.is_some(),
-            callback_path: "/api/feishu/events/callback".into(),
+            signature_enforced: self.encrypt_key_enc.is_some(),
+            callback_path: FEISHU_CALLBACK_PATH.into(),
+        }
+    }
+
+    fn view(&self, backend: &str) -> HubFeishuConfigView {
+        HubFeishuConfigView {
+            app_id: self.app_id.clone(),
+            has_app_secret: self.app_secret_enc.is_some(),
+            has_verification_token: self.verification_token_enc.is_some(),
+            has_encrypt_key: self.encrypt_key_enc.is_some(),
+            storage_backend: backend.into(),
+            callback_path: FEISHU_CALLBACK_PATH.into(),
+            updated_at: self.updated_at,
+            updated_by: self.updated_by.clone(),
+            updated_by_name: self.updated_by_name.clone(),
         }
     }
 }
 
+struct RuntimeCallbackSecrets {
+    verification_token: Option<String>,
+    encrypt_key: Option<String>,
+}
+
+impl Drop for RuntimeCallbackSecrets {
+    fn drop(&mut self) {
+        if let Some(s) = self.verification_token.as_mut() {
+            s.zeroize();
+        }
+        if let Some(s) = self.encrypt_key.as_mut() {
+            s.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for RuntimeCallbackSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeCallbackSecrets")
+            .field("verification_token", &self.verification_token.as_ref().map(|_| "[REDACTED]"))
+            .field("encrypt_key", &self.encrypt_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+fn load_stored_config(db: &Connection) -> rusqlite::Result<StoredFeishuConfig> {
+    let row = db
+        .query_row(
+            "SELECT c.app_id, c.app_secret_enc, c.verification_token_enc, c.encrypt_key_enc,
+                    c.updated_by,
+                    CASE WHEN c.updated_by IS NULL THEN NULL ELSE COALESCE(u.display_name, '已注销成员') END,
+                    c.updated_at
+             FROM feishu_config c
+             LEFT JOIN users u ON u.id = c.updated_by
+             WHERE c.id = 1",
+            [],
+            |r| {
+                Ok(StoredFeishuConfig {
+                    app_id: r.get(0)?,
+                    app_secret_enc: r.get(1)?,
+                    verification_token_enc: r.get(2)?,
+                    encrypt_key_enc: r.get(3)?,
+                    updated_by: r.get(4)?,
+                    updated_by_name: r.get(5)?,
+                    updated_at: Some(r.get(6)?),
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.unwrap_or_default())
+}
+
+fn load_callback_secrets(db: &Connection, cipher: &HubSecretCipher) -> Result<RuntimeCallbackSecrets, ApiError> {
+    let stored = load_stored_config(db)?;
+    let verification_token = match stored.verification_token_enc.as_deref() {
+        Some(enc) => Some(
+            cipher
+                .decrypt(AAD_VERIFICATION_TOKEN, enc)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?,
+        ),
+        None => None,
+    };
+    let encrypt_key = match stored.encrypt_key_enc.as_deref() {
+        Some(enc) => Some(
+            cipher
+                .decrypt(AAD_ENCRYPT_KEY, enc)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?,
+        ),
+        None => None,
+    };
+    Ok(RuntimeCallbackSecrets {
+        verification_token,
+        encrypt_key,
+    })
+}
+
 pub async fn capabilities(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    hub.auth(&headers)?;
-    Ok(Json(json!({ "feishu": hub.feishu_env.capabilities() })))
+    let db = hub.db();
+    hub.auth_db(&db, &headers)?;
+    let stored = load_stored_config(&db)?;
+    Ok(Json(json!({ "feishu": stored.capabilities() })))
+}
+
+/// 管理员查看当前团队版飞书配置（脱敏视图，绝不返回明文密钥）。
+pub async fn get_config(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let db = hub.db();
+    let actor = hub.auth_db(&db, &headers)?;
+    require_admin(&actor)?;
+    let stored = load_stored_config(&db)?;
+    Ok(Json(json!({
+        "config": stored.view(hub.cipher.backend_name()),
+        "capabilities": stored.capabilities(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SaveHubFeishuConfigReq {
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub app_secret: Option<String>,
+    #[serde(default)]
+    pub clear_app_secret: bool,
+    #[serde(default)]
+    pub verification_token: Option<String>,
+    #[serde(default)]
+    pub clear_verification_token: bool,
+    #[serde(default)]
+    pub encrypt_key: Option<String>,
+    #[serde(default)]
+    pub clear_encrypt_key: bool,
+}
+
+fn validate_secret_input(label: &str, raw: &str) -> Result<String, ApiError> {
+    let v = raw.trim();
+    if v.len() > 512 {
+        return Err(bad(&format!("{label} 长度超出限制（最多 512 字符）")));
+    }
+    if v.chars().any(|c| c.is_control()) {
+        return Err(bad(&format!("{label} 不能包含换行或控制字符")));
+    }
+    Ok(v.to_string())
+}
+
+fn resolve_secret_column(
+    cipher: &HubSecretCipher,
+    field_aad: &str,
+    label: &str,
+    existing: Option<String>,
+    incoming: Option<&str>,
+    clear: bool,
+) -> Result<Option<String>, ApiError> {
+    if clear {
+        return Ok(None);
+    }
+    if let Some(raw) = incoming {
+        let mut clean = validate_secret_input(label, raw)?;
+        if !clean.is_empty() {
+            let enc = cipher
+                .encrypt(field_aad, &clean)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            clean.zeroize();
+            return Ok(Some(enc));
+        }
+    }
+    Ok(existing)
+}
+
+/// 管理员保存团队版飞书配置（敏感字段加密落盘至 Hub SQLite，立即生效）。
+pub async fn save_config(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<SaveHubFeishuConfigReq>) -> ApiResult {
+    let mut conn = hub.db();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    require_admin(&actor)?;
+
+    let existing = load_stored_config(&tx)?;
+    let app_id = match req.app_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if trimmed.len() < 4 || trimmed.len() > 128 || !trimmed.chars().all(|c| c.is_ascii_graphic()) {
+                    return Err(bad("App ID 格式非法（需 4-128 位可见 ASCII 字符，如 cli_xxxxxxxx）"));
+                }
+            }
+            trimmed.to_string()
+        }
+        None => existing.app_id,
+    };
+
+    let app_secret_enc = resolve_secret_column(
+        &hub.cipher,
+        AAD_APP_SECRET,
+        "App Secret",
+        existing.app_secret_enc,
+        req.app_secret.as_deref(),
+        req.clear_app_secret,
+    )?;
+    let verification_token_enc = resolve_secret_column(
+        &hub.cipher,
+        AAD_VERIFICATION_TOKEN,
+        "Verification Token",
+        existing.verification_token_enc,
+        req.verification_token.as_deref(),
+        req.clear_verification_token,
+    )?;
+    let encrypt_key_enc = resolve_secret_column(
+        &hub.cipher,
+        AAD_ENCRYPT_KEY,
+        "Encrypt Key",
+        existing.encrypt_key_enc,
+        req.encrypt_key.as_deref(),
+        req.clear_encrypt_key,
+    )?;
+
+    let now = now_ms();
+    tx.execute(
+        "INSERT INTO feishu_config(id, app_id, app_secret_enc, verification_token_enc, encrypt_key_enc, updated_by, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+           app_id = excluded.app_id,
+           app_secret_enc = excluded.app_secret_enc,
+           verification_token_enc = excluded.verification_token_enc,
+           encrypt_key_enc = excluded.encrypt_key_enc,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at",
+        params![app_id, app_secret_enc, verification_token_enc, encrypt_key_enc, actor.id, now],
+    )?;
+
+    let stored = load_stored_config(&tx)?;
+    let view = stored.view(hub.cipher.backend_name());
+    let caps = stored.capabilities();
+    tx.commit()?;
+    Ok(Json(json!({
+        "ok": true,
+        "config": view,
+        "capabilities": caps,
+    })))
+}
+
+/// 管理员清空团队版飞书配置。
+pub async fn delete_config(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let mut conn = hub.db();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    require_admin(&actor)?;
+    tx.execute("DELETE FROM feishu_config WHERE id = 1", [])?;
+    let empty = StoredFeishuConfig::default();
+    let view = empty.view(hub.cipher.backend_name());
+    let caps = empty.capabilities();
+    tx.commit()?;
+    Ok(Json(json!({
+        "ok": true,
+        "config": view,
+        "capabilities": caps,
+    })))
 }
 
 pub async fn get_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    let u = hub.auth(&headers)?;
     let db = hub.db();
+    let u = hub.auth_db(&db, &headers)?;
     let binding: Option<HubFeishuMemberBinding> = db
         .query_row(
             "SELECT user_id,open_id,union_id,tenant_key,feishu_name,avatar_url,bound_at,updated_at
@@ -114,15 +514,16 @@ pub async fn get_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResul
             },
         )
         .optional()?;
+    let caps = load_stored_config(&db)?.capabilities();
     Ok(Json(json!({
         "binding": binding,
-        "capabilities": hub.feishu_env.capabilities(),
+        "capabilities": caps,
     })))
 }
 
 pub async fn delete_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    let u = hub.auth(&headers)?;
     let db = hub.db();
+    let u = hub.auth_db(&db, &headers)?;
     db.execute("DELETE FROM feishu_member_bindings WHERE user_id=?1", [&u.id])?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -133,7 +534,6 @@ pub struct StartOAuthReq {
 }
 
 pub async fn oauth_start(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<StartOAuthReq>) -> ApiResult {
-    let u = hub.auth(&headers)?;
     let redir = req.redirect_uri.trim();
     if !(redir.starts_with("http://") || redir.starts_with("https://")) {
         return Err(bad("redirect_uri 需以 http:// 或 https:// 开头"));
@@ -141,18 +541,20 @@ pub async fn oauth_start(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
     let state = format!("{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let now = now_ms();
     let expires_at = now + OAUTH_STATE_TTL_MS;
-    {
+    let stored = {
         let db = hub.db();
+        let u = hub.auth_db(&db, &headers)?;
         db.execute("DELETE FROM feishu_oauth_states WHERE expires_at<=?1", [now])?;
         db.execute(
             "INSERT INTO feishu_oauth_states(state,user_id,redirect_uri,expires_at,created_at) VALUES (?1,?2,?3,?4,?5)",
             params![state, u.id, redir, expires_at, now],
         )?;
-    }
-    let authorize_url = hub.feishu_env.app_id.as_deref().map(|app_id| {
+        load_stored_config(&db)?
+    };
+    let authorize_url = (!stored.app_id.is_empty()).then(|| {
         format!(
             "https://accounts.feishu.cn/open-apis/authen/v1/authorize?client_id={}&redirect_uri={}&response_type=code&state={}&scope={}",
-            url_encode(app_id),
+            url_encode(&stored.app_id),
             url_encode(redir),
             url_encode(&state),
             url_encode(HUB_OAUTH_SCOPES),
@@ -163,7 +565,7 @@ pub async fn oauth_start(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
         "expires_at": expires_at,
         "authorize_url": authorize_url,
         "reserved": authorize_url.is_none(),
-        "capabilities": hub.feishu_env.capabilities(),
+        "capabilities": stored.capabilities(),
     })))
 }
 
@@ -233,15 +635,21 @@ pub async fn oauth_callback(State(hub): State<Hub>, headers: HeaderMap, Json(req
     Ok(Json(json!({ "ok": true, "binding": binding })))
 }
 
-/// 团队版预留：飞书开放平台事件订阅 2.0 中心回调接口。
+/// 飞书开放平台事件订阅 2.0 中心回调接口。
 ///
+/// - 实时读取 Hub 数据库中管理员配置的 Verification Token 与 Encrypt Key（解密失败时 fail-closed）；
 /// - 支持 `url_verification` 挑战应答；
-/// - 若配置了 `DEVPULSE_HUB_FEISHU_ENCRYPT_KEY`，强制校验 `X-Lark-Signature`；
+/// - 若配置了 Encrypt Key，强制校验 `X-Lark-Signature`；
 /// - 按 `header.event_id` 幂等去重；
 /// - 将事件中提及/涉及的 `open_id` 路由给已绑定的 Hub 成员事件流 (`/api/events`)。
 pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let secrets = {
+        let db = hub.db();
+        load_callback_secrets(&db, &hub.cipher)?
+    };
+
     // 1. 签名校验（配置了 encrypt_key 时强制开启）
-    if let Some(ref key) = hub.feishu_env.encrypt_key {
+    if let Some(ref key) = secrets.encrypt_key {
         let ts = headers
             .get("x-lark-request-timestamp")
             .and_then(|v| v.to_str().ok())
@@ -263,7 +671,7 @@ pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: B
 
     // 2. URL 校验挑战
     if payload.get("type").and_then(Value::as_str) == Some("url_verification") {
-        if let Some(ref expected) = hub.feishu_env.verification_token {
+        if let Some(ref expected) = secrets.verification_token {
             let got = payload.get("token").and_then(Value::as_str).unwrap_or("");
             if !ct_eq(got.as_bytes(), expected.as_bytes()) {
                 return Err(ApiError(StatusCode::UNAUTHORIZED, "verification token 不匹配".into()));
@@ -278,7 +686,7 @@ pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: B
 
     // 3. v2 事件信封校验与幂等处理
     let header = payload.get("header").ok_or_else(|| bad("缺少飞书事件 header"))?;
-    if let Some(ref expected) = hub.feishu_env.verification_token {
+    if let Some(ref expected) = secrets.verification_token {
         let got = header.get("token").and_then(Value::as_str).unwrap_or("");
         if !ct_eq(got.as_bytes(), expected.as_bytes()) {
             return Err(ApiError(StatusCode::UNAUTHORIZED, "事件 verification token 不匹配".into()));
@@ -379,14 +787,98 @@ pub fn verify_lark_signature(timestamp: &str, nonce: &str, encrypt_key: &str, bo
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    bool::from(a.ct_eq(b))
+}
+
+fn derive_subkeys(master: &[u8; 32], field: &str) -> ([u8; 32], [u8; 32]) {
+    let enc = Sha256::new()
+        .chain_update(b"devpulse-hub-secret-enc-v1:")
+        .chain_update(field.as_bytes())
+        .chain_update(b":")
+        .chain_update(master)
+        .finalize();
+    let mac = Sha256::new()
+        .chain_update(b"devpulse-hub-secret-mac-v1:")
+        .chain_update(field.as_bytes())
+        .chain_update(b":")
+        .chain_update(master)
+        .finalize();
+    let mut e = [0u8; 32];
+    let mut m = [0u8; 32];
+    e.copy_from_slice(&enc);
+    m.copy_from_slice(&mac);
+    (e, m)
+}
+
+fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (idx, chunk) in data.chunks(32).enumerate() {
+        let block = Sha256::new()
+            .chain_update(enc_key)
+            .chain_update(nonce)
+            .chain_update((idx as u64).to_be_bytes())
+            .finalize();
+        for (b, k) in chunk.iter().zip(block.iter()) {
+            out.push(b ^ k);
+        }
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    out
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
     }
-    diff == 0
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    k_block.zeroize();
+    let inner = Sha256::new().chain_update(ipad).chain_update(msg).finalize();
+    let outer = Sha256::new().chain_update(opad).chain_update(inner).finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer);
+    out
+}
+
+fn compute_mac(mac_key: &[u8; 32], version: u8, field: &str, nonce: &[u8], ct: &[u8]) -> [u8; 32] {
+    let fb = field.as_bytes();
+    let mut msg = Vec::with_capacity(1 + 4 + fb.len() + nonce.len() + ct.len());
+    msg.push(version);
+    msg.extend_from_slice(&(fb.len() as u32).to_be_bytes());
+    msg.extend_from_slice(fb);
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(ct);
+    hmac_sha256(mac_key, &msg)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("写入 Hub 密钥文件失败：{e}"))?;
+        f.write_all(bytes).map_err(|e| format!("写入 Hub 密钥文件失败：{e}"))?;
+        f.sync_all().map_err(|e| format!("落盘 Hub 密钥文件失败：{e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, bytes).map_err(|e| format!("写入 Hub 密钥文件失败：{e}"))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("替换 Hub 密钥文件失败：{e}"))
 }
 
 fn url_encode(s: &str) -> String {

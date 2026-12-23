@@ -79,7 +79,7 @@ const ONLINE_WINDOW_MS: i64 = 90_000;
 #[derive(Clone)]
 struct Hub {
     db: Arc<Mutex<Connection>>,
-    feishu_env: feishu::HubFeishuEnv,
+    cipher: feishu::HubSecretCipher,
 }
 
 #[derive(Debug)]
@@ -134,19 +134,20 @@ fn random_token() -> String {
 }
 
 impl Hub {
-    fn open(path: &std::path::Path) -> rusqlite::Result<Self> {
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(ACCESS_SCHEMA)?;
-        conn.execute_batch(feishu::FEISHU_SCHEMA)?;
-        ensure_capsule_context_column(&conn)?;
-        ensure_invite_revoked_column(&conn)?;
-        devpulse_core::remote::scrub_stored_remotes(&conn, true)?;
+    fn open(path: &std::path::Path) -> Result<Self, String> {
+        let cipher = feishu::HubSecretCipher::for_db_path(path)?;
+        let conn = Connection::open(path).map_err(|e| format!("打开数据库失败：{e}"))?;
+        conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| format!("设置 WAL 失败：{e}"))?;
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(|e| format!("启用外键失败：{e}"))?;
+        conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
+        conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
+        conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
+        ensure_capsule_context_column(&conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
+        ensure_invite_revoked_column(&conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
+        devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
-            feishu_env: feishu::HubFeishuEnv::from_env(),
+            cipher,
         })
     }
 
@@ -906,6 +907,13 @@ fn app(hub: Hub) -> Router {
         .route("/api/tasks", get(team_tasks))
         .route("/api/events", get(events))
         .route("/api/feishu/capabilities", get(feishu::capabilities))
+        .route(
+            "/api/feishu/config",
+            get(feishu::get_config)
+                .put(feishu::save_config)
+                .post(feishu::save_config)
+                .delete(feishu::delete_config),
+        )
         .route("/api/feishu/oauth/start", post(feishu::oauth_start))
         .route("/api/feishu/oauth/callback", post(feishu::oauth_callback))
         .route("/api/feishu/oauth/binding", get(feishu::get_binding).delete(feishu::delete_binding))
@@ -1204,15 +1212,60 @@ mod tests {
 
     #[tokio::test]
     async fn team_feishu_oauth_binding_and_webhook_callback_reserved_flow() {
-        let mut h = hub();
-        h.feishu_env = feishu::HubFeishuEnv {
-            app_id: Some("cli_hub_001".into()),
-            app_secret_set: true,
-            verification_token: Some("vt_secret_123".into()),
-            encrypt_key: Some("ek_secret_456".into()),
-        };
+        let h = hub();
+        let admin = seed(&h, "owner", "admin");
         let alice = seed(&h, "alice", "member");
         let bob = seed(&h, "bob", "member");
+
+        // 0. 未配置时默认 reserved；仅管理员可读写配置
+        let init_caps = feishu::capabilities(State(h.clone()), alice.clone()).await.unwrap();
+        assert_eq!(init_caps["feishu"]["mode"], "reserved");
+        assert_eq!(feishu::get_config(State(h.clone()), alice.clone()).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            feishu::save_config(
+                State(h.clone()),
+                alice.clone(),
+                Json(feishu::SaveHubFeishuConfigReq {
+                    app_id: Some("cli_hub_001".into()),
+                    app_secret: None,
+                    clear_app_secret: false,
+                    verification_token: None,
+                    clear_verification_token: false,
+                    encrypt_key: None,
+                    clear_encrypt_key: false,
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let saved = feishu::save_config(
+            State(h.clone()),
+            admin.clone(),
+            Json(feishu::SaveHubFeishuConfigReq {
+                app_id: Some("cli_hub_001".into()),
+                app_secret: Some("sec_hub_secret_001".into()),
+                clear_app_secret: false,
+                verification_token: Some("vt_secret_123".into()),
+                clear_verification_token: false,
+                encrypt_key: Some("ek_secret_456".into()),
+                clear_encrypt_key: false,
+            }),
+        )
+        .await
+        .unwrap();
+        // 返回体绝不回显明文密钥
+        let saved_json = saved.0.to_string();
+        assert!(!saved_json.contains("sec_hub_secret_001"));
+        assert!(!saved_json.contains("vt_secret_123"));
+        assert!(!saved_json.contains("ek_secret_456"));
+        assert_eq!(saved["config"]["app_id"], "cli_hub_001");
+        assert_eq!(saved["config"]["has_app_secret"], true);
+        assert_eq!(saved["config"]["has_verification_token"], true);
+        assert_eq!(saved["config"]["has_encrypt_key"], true);
+        assert_eq!(saved["config"]["callback_path"], "/api/feishu/events/callback");
 
         // 1. 能力声明与成员 OAuth state 签发 + 绑定
         let caps = feishu::capabilities(State(h.clone()), alice.clone()).await.unwrap();
@@ -1355,6 +1408,151 @@ mod tests {
         let evs = events(State(h.clone()), alice, Query(AfterQuery { after: Some(0) })).await.unwrap();
         assert_eq!(evs["events"].as_array().unwrap().len(), 1);
         assert_eq!(evs["events"][0]["kind"], "feishu_doc_event");
+    }
+
+    #[tokio::test]
+    async fn hub_feishu_config_db_encryption_persistence_tamper_and_clear() {
+        let dir = std::env::temp_dir().join(format!("dp-hub-feishu-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("hub.db");
+
+        // 1. 磁盘 Hub 保存 4 项飞书配置
+        let h1 = Hub::open(&db_path).unwrap();
+        let admin_hdr = seed(&h1, "admin1", "admin");
+        let secret_val = "hub_app_secret_super_9988";
+        let vt_val = "hub_vt_token_7766";
+        let ek_val = "hub_encrypt_key_5544";
+
+        let _ = feishu::save_config(
+            State(h1.clone()),
+            admin_hdr.clone(),
+            Json(feishu::SaveHubFeishuConfigReq {
+                app_id: Some("cli_disk_888".into()),
+                app_secret: Some(secret_val.into()),
+                clear_app_secret: false,
+                verification_token: Some(vt_val.into()),
+                clear_verification_token: false,
+                encrypt_key: Some(ek_val.into()),
+                clear_encrypt_key: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 数据库原始密文中绝不出现明文
+        let (raw_secret, raw_vt, raw_ek): (String, String, String) = h1
+            .db()
+            .query_row(
+                "SELECT app_secret_enc, verification_token_enc, encrypt_key_enc FROM feishu_config WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(!raw_secret.contains(secret_val));
+        assert!(!raw_vt.contains(vt_val));
+        assert!(!raw_ek.contains(ek_val));
+
+        // Unix 上主密钥文件为 0600 权限
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(".hub-secret.key")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 2. 重启 Hub（重新从磁盘打开）仍能正确读取配置并验签回调
+        drop(h1);
+        let h2 = Hub::open(&db_path).unwrap();
+        let cfg_view = feishu::get_config(State(h2.clone()), admin_hdr.clone()).await.unwrap();
+        assert_eq!(cfg_view["config"]["app_id"], "cli_disk_888");
+        assert_eq!(cfg_view["config"]["has_app_secret"], true);
+        assert_eq!(cfg_view["config"]["has_verification_token"], true);
+        assert_eq!(cfg_view["config"]["has_encrypt_key"], true);
+        assert_eq!(cfg_view["config"]["updated_by_name"], "admin1");
+
+        // 局部更新：只改 app_id 且留空密钥时，既有密钥保持不变
+        let partial = feishu::save_config(
+            State(h2.clone()),
+            admin_hdr.clone(),
+            Json(feishu::SaveHubFeishuConfigReq {
+                app_id: Some("cli_disk_999".into()),
+                app_secret: None,
+                clear_app_secret: false,
+                verification_token: Some("   ".into()),
+                clear_verification_token: false,
+                encrypt_key: None,
+                clear_encrypt_key: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial["config"]["app_id"], "cli_disk_999");
+        assert_eq!(partial["config"]["has_app_secret"], true);
+        assert_eq!(partial["config"]["has_verification_token"], true);
+        assert_eq!(partial["config"]["has_encrypt_key"], true);
+
+        // 重启后验签与 token 仍有效
+        let body = serde_json::to_vec(&json!({
+            "type": "url_verification",
+            "token": vt_val,
+            "challenge": "ok_after_restart"
+        }))
+        .unwrap();
+        let ts = "1735000100";
+        let nonce = "n999";
+        let mut hasher = Sha256::new();
+        hasher.update(ts.as_bytes());
+        hasher.update(nonce.as_bytes());
+        hasher.update(ek_val.as_bytes());
+        hasher.update(&body);
+        let sig: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let mut hm = HeaderMap::new();
+        hm.insert("x-lark-request-timestamp", ts.parse().unwrap());
+        hm.insert("x-lark-request-nonce", nonce.parse().unwrap());
+        hm.insert("x-lark-signature", sig.parse().unwrap());
+        let res = feishu::events_callback(State(h2.clone()), hm, axum::body::Bytes::from(body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(res["challenge"], "ok_after_restart");
+
+        // 3. 跨列替换密文触发 MAC 域分离失败（fail-closed 返回 500）
+        h2.db()
+            .execute("UPDATE feishu_config SET encrypt_key_enc = app_secret_enc WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(
+            feishu::events_callback(State(h2.clone()), HeaderMap::new(), axum::body::Bytes::from(body))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // 4. 清除单个字段与清空全部配置
+        let cleared_ek = feishu::save_config(
+            State(h2.clone()),
+            admin_hdr.clone(),
+            Json(feishu::SaveHubFeishuConfigReq {
+                app_id: None,
+                app_secret: None,
+                clear_app_secret: false,
+                verification_token: None,
+                clear_verification_token: false,
+                encrypt_key: None,
+                clear_encrypt_key: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared_ek["config"]["has_encrypt_key"], false);
+        assert_eq!(cleared_ek["capabilities"]["signature_enforced"], false);
+
+        let deleted = feishu::delete_config(State(h2.clone()), admin_hdr).await.unwrap();
+        assert_eq!(deleted["config"]["app_id"], "");
+        assert_eq!(deleted["config"]["has_app_secret"], false);
+        assert_eq!(deleted["capabilities"]["mode"], "reserved");
+
+        drop(h2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

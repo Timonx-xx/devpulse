@@ -7,6 +7,7 @@ import { Avatar } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { startCapsuleToUser } from "./CapsulesPage";
 import { TeamTaskRow } from "./OverviewPage";
+import { TeamFeishuSection } from "./TeamFeishuSection";
 
 export { startCapsuleFromTask } from "./CapsulesPage";
 
@@ -572,7 +573,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
 
 function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boolean) => void }) {
   const isAdmin = hub.user?.role === "admin";
-  const [tab, setTab] = useState<"contacts" | "invites" | "tasks">("contacts");
+  const [tab, setTab] = useState<"contacts" | "invites" | "feishu" | "tasks">("contacts");
   const [contacts, setContacts] = useState<HubMember[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
   const [invites, setInvites] = useState<HubInvite[]>([]);
@@ -752,6 +753,11 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
           {isAdmin && (
             <button className={tab === "invites" ? "on" : ""} onClick={() => setTab("invites")}>
               邀请码{inviteView.active > 0 ? ` (${inviteView.active})` : ""}
+            </button>
+          )}
+          {isAdmin && (
+            <button className={tab === "feishu" ? "on" : ""} onClick={() => setTab("feishu")}>
+              飞书配置
             </button>
           )}
           <button className={tab === "tasks" ? "on" : ""} onClick={() => setTab("tasks")}>
@@ -1212,6 +1218,12 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
                 </div>
               )}
             </>
+          )}
+
+          {tab === "feishu" && isAdmin && (
+            <div className="team-feishu-wrap">
+              <TeamFeishuSection hub={hub} onAuthExpired={() => onLogout(true)} />
+            </div>
           )}
 
           {tab === "tasks" && (

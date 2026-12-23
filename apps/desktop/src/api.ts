@@ -280,6 +280,17 @@ export interface HubFeishuCapabilities {
   mode: string; app_id_configured: boolean; oauth_configured: boolean;
   callback_configured: boolean; signature_enforced: boolean; callback_path: string;
 }
+export interface HubFeishuConfigView {
+  app_id: string;
+  has_app_secret: boolean;
+  has_verification_token: boolean;
+  has_encrypt_key: boolean;
+  storage_backend: string;
+  callback_path: string;
+  updated_at: number | null;
+  updated_by: string | null;
+  updated_by_name: string | null;
+}
 
 export type PdsCredentialMode = "vault" | "env_var";
 export interface PdsToolInfo {

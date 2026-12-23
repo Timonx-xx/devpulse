@@ -161,7 +161,7 @@ curl -s http://127.0.0.1:7878/api/health
     ```bash
     mkdir -p ./hub-data && sudo chown -R 10001:10001 ./hub-data
     ```
-- 如需开启团队版飞书事件回调与成员 OAuth 绑定，可在宿主机 `.env` 中按需配置 `DEVPULSE_HUB_FEISHU_APP_ID`、`DEVPULSE_HUB_FEISHU_APP_SECRET`、`DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN`、`DEVPULSE_HUB_FEISHU_ENCRYPT_KEY`。
+- 团队版飞书配置（App ID / App Secret / Verification Token / Encrypt Key）由管理员在 DevPulse 客户端 **「团队 → 飞书配置」** 或 **「设置 → 飞书文档」** 在线填写，Hub 以 Encrypt-then-MAC 加密存入 `/data/hub.db`（主密钥位于 `/data/.hub-secret.key`，`0600` 权限），不再依赖环境变量，页面直接提供可复制的飞书开放平台回调地址。
 
 ### 2. 单容器 `docker build` & `docker run`
 

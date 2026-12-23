@@ -23,7 +23,7 @@
 - 代码与分支：提交图（默认不含会话分支）、分支按前缀分组、领先落后、切换/合并/删除/撤销点、fetch/pull/push。
 - 项目知识库：自动发现项目根 `docs/`、根 `.ai/` 与子项目 `.ai/`，支持全文检索、分层权重派活注入（`AGENT_RULES`/`sop` 高权重注入、变更流水降权、历史快照只检索）、按设置开关自动创建 `.ai` 与 `docs` 骨架、站内编辑与保鲜比对。约定见 [knowledge-base.md](knowledge-base.md)。
 - 数据目录配置与迁移：设置页支持修改本机数据保存目录（Windows 若位于 C 盘主动提示迁移到非 C 盘），迁移时通过 SQLite `VACUUM INTO` 一致备份、自动修正库内路径与 `git worktree repair` 并支持热切换与可选安全清理原目录。
-- 飞书文档绑定（个人版先行、团队版预留）：设置中加密保存飞书自建应用 App ID/Secret 并通过本地 OAuth 绑定身份；按项目绑定 Buglist/需求/云文档/知识库链接，本地定时轮询感知评论、`@提及` 与条目变更，支持一键带原文链接上下文转 DevPulse 任务，并同步文档正文到项目知识库 `docs/feishu/`；Hub 预留中心事件回调与成员 OAuth 绑定接口。配置步骤见 [feishu-docs.md](feishu-docs.md)。
+- 飞书文档绑定（个人版 + 团队版 Hub 配置）：个人版在设置中加密保存飞书自建应用 App ID/Secret 并通过本地 OAuth 绑定身份，按项目绑定 Buglist/需求/云文档/知识库链接并同步进 `docs/feishu/`；团队版管理员可在「团队 → 飞书配置」或「设置 → 飞书文档」在线配置 App ID/Secret/Verification Token/Encrypt Key（Encrypt-then-MAC 加密存 Hub 数据库，不再依赖环境变量），页面直接展示可复制的回调地址供填写飞书开放平台。配置步骤见 [feishu-docs.md](feishu-docs.md)。
 - PDS MCP（可选只读数据源插件）：PDS 不参与登录鉴权，默认关闭、对无 PDS 团队零影响；可在「设置 → PDS MCP」配置地址与令牌（macOS/Linux 走 0600 加密保险箱，Windows 走系统环境变量并提供一键打开系统环境变量设置及变量名/值复制助手），派活时按只读优先策略把项目/成员/错误日志等只读 MCP 工具注入 agent。契约见 [pds-mcp.md](pds-mcp.md)。
 - 概览：待处理、链路图、用量统计（任务与 Token）、codex 额度。口径与边界见 [usage-and-quota.md](usage-and-quota.md)。
 - 外观：深浅双主题，默认跟随系统。

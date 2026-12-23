@@ -65,12 +65,8 @@ docker build \
 | `DEVPULSE_HUB_DATA` | `/data`（裸机默认 `./hub-data`） | SQLite 数据目录（CLI `--data` 优先级更高） |
 | `DEVPULSE_HUB_PORT` | `7878` | `docker-compose.yml` 宿主机映射端口 |
 | `TZ` | `Asia/Shanghai` | 容器时区 |
-| `DEVPULSE_HUB_FEISHU_APP_ID` | 空 | 可选：团队版飞书应用 App ID |
-| `DEVPULSE_HUB_FEISHU_APP_SECRET` | 空 | 可选：团队版飞书应用 App Secret |
-| `DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN` | 空 | 可选：飞书事件回调校验 Token |
-| `DEVPULSE_HUB_FEISHU_ENCRYPT_KEY` | 空 | 可选：飞书事件回调签名密钥 |
 
-> 如需启用飞书团队回调环境变量，请写入服务器本地 `.env` 并取消 `docker-compose.yml` 中对应行的注释，**切勿将真实密钥提交到 Git**。
+> 团队版飞书配置（App ID / App Secret / Verification Token / Encrypt Key）不再通过环境变量配置，而是由管理员在 DevPulse 客户端 **「团队 → 飞书配置」** 或 **「设置 → 飞书文档」** 在线填写，Hub 以 Encrypt-then-MAC 加密存入 `/data/hub.db`（主密钥位于 `/data/.hub-secret.key`，Unix `0600` 权限），保存后立即生效。
 
 ---
 
@@ -139,6 +135,12 @@ server {
 - **停用 / 启用**：停用后立即踢下线、拒绝登录与接收胶囊、从团队任务隐藏并作废其签发的有效邀请码；后续可随时点击 **启用** 恢复账号。
 - **吊销令牌**：保持账号启用，但强制该成员所有已登录设备重新认证。
 - **注销**：永久删除该成员账号，并清理其登录令牌、同步任务、待投递提醒与飞书绑定，同时作废其签发的有效邀请码（操作不可恢复；历史 `#H-xx` 协作胶囊完整保留，对方名字显示为「已注销成员」；原用户名可重新注册）。
+
+### 4.4 团队飞书配置（团队 → 飞书配置 / 设置 → 飞书文档）
+管理员可直接在客户端内配置团队版飞书应用：
+- 在表单中填写 **App ID**、**App Secret**、**Verification Token** 与 **Encrypt Key**（留空保持已存密钥不变，支持单项清除或一键清空），敏感字段经 Encrypt-then-MAC 加密存入 `/data/hub.db`，绝不回显明文，立即生效无需重启 Hub。
+- 页面直接展示并支持一键复制 **事件订阅回调地址**（`<Hub地址>/api/feishu/events/callback`）与 **OAuth 重定向参考地址**，供直接填写到飞书开放平台。
+- 备份数据时保留整个 `/data` 目录（同时包含 `hub.db` 与 `.hub-secret.key`）即可完整迁移已加密的飞书配置。
 
 ---
 

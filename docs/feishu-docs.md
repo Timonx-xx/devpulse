@@ -43,23 +43,21 @@ covers: ["crates/devpulse-core/src/feishu.rs", "crates/devpulse-runner/src/feish
    - 本地轮询默认每 5 分钟执行一次（可在设置调整为 1–30 分钟），感知到新的 `@我` 评论或指派记录时会在侧栏红点与系统通知提醒。
    - 点击任意 Bug / 需求 / 评论 / `@提及` 卡片上的「一键转任务」，自动携带所属子表、飞书状态、优先级、跟进人/提出人、原文直达链接和字段明细进入派活页，创建任务后自动回联该条目状态。
 
-## 3. 团队版预留（DevPulse Hub）
+## 3. 团队版配置（DevPulse Hub）
 
-团队部署 `devpulse-hub` 后，中心已预留以下接口（不配置环境变量时默认处于 `reserved` 预留态，不影响个人版使用）：
+团队部署 `devpulse-hub` 后，管理员可直接在 DevPulse 桌面端 **「团队 → 飞书配置」** 或 **「设置 → 飞书文档」** 在线配置团队版飞书凭证（**不再依赖环境变量**，保存后立即生效、无需重启 Hub）：
 
-| 接口 | 用途 |
-| :--- | :--- |
-| `GET /api/feishu/capabilities` | 查询中心飞书模式（`reserved` / `configured`）与回调路径 |
-| `POST /api/feishu/oauth/start` | 签发单次 OAuth `state`（10 分钟过期）并返回授权地址 |
-| `POST /api/feishu/oauth/callback` | 校验并消费 `state`，建立 Hub 成员 `user_id ↔ open_id` 唯一绑定 |
-| `GET / DELETE /api/feishu/oauth/binding` | 查看或解绑当前成员的团队飞书身份 |
-| `POST /api/feishu/events/callback` | 飞书事件订阅 2.0 回调（支持 `url_verification` 挑战、`X-Lark-Signature` 验签、`event_id` 幂等去重，并将 `@提及` 路由到成员 `/api/events`） |
+1. 填写团队飞书自建应用的 **App ID**、**App Secret**、**Verification Token** 与 **Encrypt Key** 并点击「保存团队飞书配置」。
+2. **安全存储边界**：`App Secret`、`Verification Token` 与 `Encrypt Key` 在 Hub 端采用 Encrypt-then-MAC（SHA-256 CTR + RFC 2104 HMAC-SHA256，按字段域分离密钥 + 随机 16 字节 nonce）加密存入 `hub.db` 的 `feishu_config` 表；32 字节主密钥保存于 Hub 数据目录的 `.hub-secret.key`（Unix 强制 `0600` 权限）。所有接口仅返回脱敏状态，绝不回显明文密钥。
+3. 在配置页一键复制展示的 **事件订阅回调地址**（`<Hub地址>/api/feishu/events/callback`），粘贴到飞书开放平台 **「事件与回调 → 事件配置 → 请求地址」**（如 Hub 前置了公网 HTTPS 反代域名，替换为公网域名即可，路径保持不变）。
 
-团队管理员在启动 `devpulse-hub` 时配置以下环境变量即可激活中心校验：
+Hub 团队版飞书接口一览：
 
-```bash
-DEVPULSE_HUB_FEISHU_APP_ID=cli_...
-DEVPULSE_HUB_FEISHU_APP_SECRET=...
-DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN=...
-DEVPULSE_HUB_FEISHU_ENCRYPT_KEY=...
-```
+| 接口 | 权限 | 用途 |
+| :--- | :--- | :--- |
+| `GET /api/feishu/capabilities` | 登录成员 | 查询中心飞书模式（`reserved` / `configured`）与回调路径 |
+| `GET / PUT / DELETE /api/feishu/config` | 仅管理员 | 查看脱敏配置视图、加密保存/局部更新或清空团队飞书 4 项配置 |
+| `POST /api/feishu/oauth/start` | 登录成员 | 签发单次 OAuth `state`（10 分钟过期）并返回授权地址 |
+| `POST /api/feishu/oauth/callback` | 登录成员 | 校验并消费 `state`，建立 Hub 成员 `user_id ↔ open_id` 唯一绑定 |
+| `GET / DELETE /api/feishu/oauth/binding` | 登录成员 | 查看或解绑当前成员的团队飞书身份 |
+| `POST /api/feishu/events/callback` | 飞书回调 | 事件订阅 2.0 回调（实时读取库内加密 Token/Key，支持 `url_verification` 挑战、`X-Lark-Signature` 验签、`event_id` 幂等去重，并将 `@提及` 路由到成员 `/api/events`） |

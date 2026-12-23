@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, timeAgo, type FeishuConfigView, type FeishuOAuthStart, type HubFeishuCapabilities } from "../api";
+import { api, timeAgo, type FeishuConfigView, type FeishuOAuthStart } from "../api";
 import { toast, toastError } from "../store";
 import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
+import { TeamFeishuSection } from "./TeamFeishuSection";
 
 const INTERVALS = [
   { value: "60", label: "每 1 分钟" },
@@ -16,7 +17,7 @@ const INTERVALS = [
   { value: "1800", label: "每 30 分钟" },
 ];
 
-/** 设置页：飞书自建应用（安全存储）+ OAuth 身份绑定 + 团队版预留状态。 */
+/** 设置页：飞书自建应用（安全存储）+ OAuth 身份绑定 + 团队版飞书配置（DevPulse Hub）。 */
 export function FeishuSection() {
   const [cfg, setCfg] = useState<FeishuConfigView | null>(null);
   const [appId, setAppId] = useState("");
@@ -28,8 +29,6 @@ export function FeishuSection() {
   const [oauthFlow, setOauthFlow] = useState<FeishuOAuthStart | null>(null);
   const [manualCode, setManualCode] = useState("");
   const [showGuide, setShowGuide] = useState(false);
-  const [hubCaps, setHubCaps] = useState<HubFeishuCapabilities | null>(null);
-  const [hubConnected, setHubConnected] = useState(false);
 
   const load = async () => {
     try {
@@ -41,18 +40,6 @@ export function FeishuSection() {
       setPollInterval(String(c.poll_interval_secs));
     } catch (e) {
       toastError(e, "读取飞书配置失败");
-    }
-    try {
-      const h = await api.hubState();
-      setHubConnected(h.connected);
-      if (h.connected) {
-        const res = await api.hub<{ feishu: HubFeishuCapabilities }>("GET", "/api/feishu/capabilities");
-        setHubCaps(res.feishu);
-      } else {
-        setHubCaps(null);
-      }
-    } catch {
-      setHubCaps(null);
     }
   };
 
@@ -247,19 +234,7 @@ export function FeishuSection() {
         )}
       </Group>
 
-      <Group title="团队版接口预留（DevPulse Hub）" note="个人版零服务器本地直连；接入团队中心时，Hub 已预留飞书事件订阅 2.0 回调与成员 OAuth 绑定接口，配置环境变量即可启用。">
-        <Row label="中心状态" desc={hubConnected ? `事件回调路径：${hubCaps?.callback_path ?? "/api/feishu/events/callback"}` : "当前为单人模式（未连接团队中心）"}>
-          <span className={"dot " + (hubCaps?.mode === "configured" ? "dot-ok" : "dot-n")} />
-          <span>{!hubConnected ? "单人直连" : hubCaps?.mode === "configured" ? "已配置团队飞书" : "接口已预留"}</span>
-        </Row>
-        {hubConnected && hubCaps && (
-          <Row label="预留能力">
-            <span className="small muted">
-              成员 OAuth：{hubCaps.oauth_configured ? "已就绪" : "待配环境变量"} · 回调验签：{hubCaps.signature_enforced ? "已开启" : "预留"}
-            </span>
-          </Row>
-        )}
-      </Group>
+      <TeamFeishuSection />
 
       <Group title="飞书开放平台建应用速查">
         <Row label="配置步骤与权限清单" desc="完整图文说明见仓库 docs/feishu-docs.md">
