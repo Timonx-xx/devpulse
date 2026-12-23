@@ -7,7 +7,7 @@
 //! - 步骤流：`item/completed` 落库（只追加），delta / 进行中条目 / 计划 / 聚合 diff 只推实时事件。
 //! - 审批：命令执行 / 文件修改审批请求落成 `approval_request` 条目并置任务“待处理”，用户决定后回包。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::appserver::{AppServer, Inbound, RpcError};
 use crate::codex::{self, CodexBinary};
-use crate::{git, project};
+use crate::{git, knowledge, project};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -101,6 +101,9 @@ pub struct EngineSettings {
     /// 追加到内置提示词后的个人/团队规范。
     #[serde(default)]
     pub extra_instructions: Option<String>,
+    /// 关闭“派活时附带相关知识库条目”（默认开启）。
+    #[serde(default)]
+    pub knowledge_off: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -119,6 +122,8 @@ struct ThreadCtx {
     /// (引擎 turn id, 本地 turn id)
     active: Option<(String, String)>,
     plan: Option<Value>,
+    /// 本线程已附带过的知识库条目，追问时不重复。
+    knowledge: HashSet<String>,
 }
 
 struct PendingApproval {
@@ -356,7 +361,7 @@ impl Engine {
         }
         lock(&self.rt).threads.insert(
             tid.clone(),
-            ThreadCtx { session_id: session.id.clone(), task_id: session.task_id.clone(), pending_turn: None, active: None, plan: None },
+            ThreadCtx { session_id: session.id.clone(), task_id: session.task_id.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new() },
         );
         Ok(tid)
     }
@@ -410,6 +415,11 @@ impl Engine {
         if fresh {
             let _ = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "notice", "text": "已开启新上下文（保留工作区与改动）"}));
         }
+        let picked = if task.scratch { Vec::new() } else { self.pick_knowledge(&session, &tid, &text).await };
+        let mut inputs = vec![text_input(&text)];
+        if !picked.is_empty() {
+            inputs.push(text_input(&knowledge::render(&picked)));
+        }
         {
             let mut rt = lock(&self.rt);
             if let Some(t) = rt.threads.get_mut(&tid) {
@@ -424,13 +434,14 @@ impl Engine {
 
         let server = self.server().await?;
         let res = server
-            .request("turn/start", json!({"threadId": tid, "input": [text_input(&text)], "clientUserMessageId": turn.id}))
+            .request("turn/start", json!({"threadId": tid, "input": inputs, "clientUserMessageId": turn.id}))
             .await;
         match res {
             Ok(r) => {
                 if let Some(eid) = r.pointer("/turn/id").and_then(Value::as_str) {
                     self.bind_turn(&tid, eid);
                 }
+                self.record_knowledge(task_id, &tid, &turn.id, &picked);
                 Ok(lock(&self.store).get_turn(&turn.id)?)
             }
             Err(e) => {
@@ -438,6 +449,31 @@ impl Engine {
                 self.finish_turn(task_id, &session.id, &turn.id, TurnStatus::Failed, Some(("dispatch_failed", &e.to_string())))?;
                 Err(e.into())
             }
+        }
+    }
+
+    /// 挑选与本次消息相关、且本线程尚未附带过的知识库条目（读执行目录里的 docs/，与代码同版本）。
+    async fn pick_knowledge(&self, session: &Session, tid: &str, text: &str) -> Vec<knowledge::Entry> {
+        let Some(cwd) = session.cwd.clone().filter(|_| !self.settings().knowledge_off) else { return Vec::new() };
+        let text = text.to_string();
+        let found = tokio::task::spawn_blocking(move || knowledge::relevant(Path::new(&cwd), &text, 4)).await.unwrap_or_default();
+        let rt = lock(&self.rt);
+        let seen = rt.threads.get(tid).map(|t| &t.knowledge);
+        found.into_iter().filter(|e| !seen.is_some_and(|s| s.contains(&e.path))).collect()
+    }
+
+    /// 在步骤流里留痕：这一轮附带了哪些条目。
+    fn record_knowledge(&self, task_id: &str, tid: &str, turn_id: &str, picked: &[knowledge::Entry]) {
+        if picked.is_empty() {
+            return;
+        }
+        if let Some(t) = lock(&self.rt).threads.get_mut(tid) {
+            t.knowledge.extend(picked.iter().map(|e| e.path.clone()));
+        }
+        let entries: Vec<Value> = picked.iter().map(|e| json!({"path": e.path, "title": e.title, "category": e.category, "stale": e.freshness.state == "stale"})).collect();
+        let item = lock(&self.store).append_item(turn_id, ItemKind::Notice, None, &json!({"type": "knowledge", "entries": entries}));
+        if let Ok(Some(item)) = item {
+            self.emit(EngineEvent::ItemAppended { task_id: task_id.into(), item });
         }
     }
 
@@ -822,9 +858,14 @@ fn text_input(text: &str) -> Value {
     json!({"type": "text", "text": text, "text_elements": []})
 }
 
-/// 去掉体积大且前端用不到的字段（命令输出截断到 64KB）。
+/// 去掉体积大且前端用不到的字段（命令输出截断到 64KB；附带的知识库正文另有留痕，不随用户消息落库）。
 fn compact_item(item: &Value) -> Value {
     let mut v = item.clone();
+    if item.get("type").and_then(Value::as_str) == Some("userMessage")
+        && let Some(c) = v.get_mut("content").and_then(Value::as_array_mut)
+    {
+        c.retain(|x| !x.get("text").and_then(Value::as_str).is_some_and(|t| t.starts_with(knowledge::INJECT_TAG)));
+    }
     if let Some(out) = v.get_mut("aggregatedOutput")
         && let Some(s) = out.as_str()
         && s.len() > 65536
@@ -880,6 +921,12 @@ mod tests {
         engine.delete_task(id).await.unwrap();
         assert_eq!(std::fs::read_to_string(dst.join("note")).unwrap(), "keep");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn injected_knowledge_is_not_stored_with_user_message() {
+        let it = json!({"type": "userMessage", "content": [text_input("修登录"), text_input(&knowledge::render(&[]))]});
+        assert_eq!(compact_item(&it)["content"], json!([text_input("修登录")]));
     }
 
     #[test]

@@ -184,6 +184,31 @@ pub struct Turn {
     pub rev: i64,
 }
 
+/// 任务一行摘要：最新会话与最新回合（任务栏、概览用，不含任何会话内容）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskBrief {
+    pub task_id: String,
+    pub engine: String,
+    pub exec_device: String,
+    pub branch: Option<String>,
+    pub turns: i64,
+    pub turn_status: Option<String>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub failure_message: Option<String>,
+}
+
+/// 单个回合的时间与结果，供活动统计按本地日期归集。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnActivity {
+    pub task_id: String,
+    pub project_id: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TurnItem {
     pub id: String,

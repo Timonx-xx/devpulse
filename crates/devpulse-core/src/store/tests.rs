@@ -166,3 +166,33 @@ fn project_remote_clean_on_insert_and_reopen() {
     let reopened = Store::init(s.conn).unwrap();
     assert_eq!(reopened.get_project(&p.project.id).unwrap().project.remote_url.as_deref(), Some(expected));
 }
+
+#[test]
+fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
+    let (mut s, pid) = store_with_project();
+    let a = s.create_task(&NewTask { project_id: Some(pid.clone()), ..Default::default() }).unwrap();
+    let sid = a.sessions[0].id.clone();
+    let t1 = s.start_turn(&sid, TurnIntent::Start, "one").unwrap();
+    s.finish_turn(&t1.id, TurnStatus::Completed, None).unwrap();
+    let t2 = s.start_turn(&sid, TurnIntent::FollowUp, "two").unwrap();
+    let empty = s.create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+
+    let briefs = s.task_briefs().unwrap();
+    assert_eq!(briefs.len(), 2);
+    let b = briefs.iter().find(|b| b.task_id == a.task.id).unwrap();
+    assert_eq!((b.turns, b.turn_status.as_deref()), (2, Some("running")));
+    assert_eq!(b.exec_device, s.device_id());
+    assert!(b.ended_at.is_none());
+    let e = briefs.iter().find(|b| b.task_id == empty.task.id).unwrap();
+    assert_eq!((e.turns, e.turn_status.as_deref()), (0, None));
+
+    let act = s.turn_activity(0).unwrap();
+    assert_eq!(act.len(), 2);
+    assert_eq!(act[0].project_id.as_deref(), Some(pid.as_str()));
+    assert!(s.turn_activity(now_ms() + 60_000).unwrap().is_empty());
+
+    s.finish_turn(&t2.id, TurnStatus::Completed, None).unwrap();
+    s.delete_task(&a.task.id).unwrap();
+    assert!(s.turn_activity(0).unwrap().is_empty());
+    assert_eq!(s.task_briefs().unwrap().len(), 1);
+}

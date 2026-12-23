@@ -13,6 +13,11 @@ async fn main() {
     std::fs::create_dir_all(&repo).unwrap();
     git::run(&repo, &["init", "-q", "-b", "main"]).unwrap();
     std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+    let kb = std::env::var("DP_SMOKE_MODE").as_deref() == Ok("knowledge");
+    if kb {
+        devpulse_runner::knowledge::create(&repo, "contract", "问候语生成约定", &["问候语".into()], &["README.md".into()]).unwrap();
+        std::fs::write(repo.join("docs/contracts/问候语生成约定.md"), "---\ncategory: contract\ntags: [\"问候语\"]\ncovers: [\"README.md\"]\n---\n# 问候语生成约定\n\n问候语一律写成 `nihao-7421`。\n").unwrap();
+    }
     git::run(&repo, &["add", "."]).unwrap();
     git::run(&repo, &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init"]).unwrap();
 
@@ -24,6 +29,18 @@ async fn main() {
         engine.save_settings(&devpulse_runner::EngineSettings { mode: devpulse_runner::RuntimeMode::Supervised, ..Default::default() }).unwrap();
     }
     let p = store.lock().unwrap().add_project("demo", &repo.to_string_lossy(), None).unwrap();
+    if kb {
+        let d = engine
+            .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "不要读取任何文件、不要运行命令，直接回复：本项目约定的问候语是什么？".into())
+            .await
+            .expect("create_task");
+        wait_turn(&mut rx, &engine).await;
+        for it in &store.lock().unwrap().task_detail(&d.task.id).unwrap().items {
+            println!("  #{} {:?} {}", it.seq, it.kind, it.payload.to_string().chars().take(300).collect::<String>());
+        }
+        engine.shutdown().await;
+        return;
+    }
     let detail = engine
         .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "在仓库根目录创建 hello.txt，内容为一行 hi。不要提交。完成后用一句话回复。".into())
         .await

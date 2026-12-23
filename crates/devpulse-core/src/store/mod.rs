@@ -257,6 +257,54 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// 每个任务的最新会话 + 最新回合摘要。
+    pub fn task_briefs(&self) -> Result<Vec<TaskBrief>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.task_id, s.engine, s.exec_device, s.branch,
+                    (SELECT COUNT(*) FROM turns c JOIN sessions cs ON cs.id=c.session_id WHERE cs.task_id=s.task_id),
+                    t.status, t.started_at, t.ended_at, t.failure_message
+             FROM tasks k
+             JOIN sessions s ON s.id=(SELECT id FROM sessions WHERE task_id=k.id AND deleted_at IS NULL
+                                      ORDER BY created_at DESC, id DESC LIMIT 1)
+             LEFT JOIN turns t ON t.id=(SELECT id FROM turns WHERE session_id=s.id ORDER BY ordinal DESC LIMIT 1)
+             WHERE k.deleted_at IS NULL",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(TaskBrief {
+                task_id: r.get(0)?,
+                engine: r.get(1)?,
+                exec_device: r.get(2)?,
+                branch: r.get(3)?,
+                turns: r.get(4)?,
+                turn_status: r.get(5)?,
+                started_at: r.get(6)?,
+                ended_at: r.get(7)?,
+                failure_message: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// `since_ms` 之后创建的回合（只含时间与结果）。
+    pub fn turn_activity(&self, since_ms: i64) -> Result<Vec<TurnActivity>> {
+        let mut st = self.conn.prepare(
+            "SELECT k.id, k.project_id, t.status, t.created_at, t.started_at, t.ended_at
+             FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id
+             WHERE t.created_at>=?1 AND k.deleted_at IS NULL ORDER BY t.created_at",
+        )?;
+        let rows = st.query_map([since_ms], |r| {
+            Ok(TurnActivity {
+                task_id: r.get(0)?,
+                project_id: r.get(1)?,
+                status: r.get(2)?,
+                created_at: r.get(3)?,
+                started_at: r.get(4)?,
+                ended_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// 仅本机执行的任务（团队动态按设备上报，不重复上报其他设备同步来的任务）。
     pub fn list_local_tasks(&self) -> Result<Vec<Task>> {
         let mut stmt = self.conn.prepare(&format!(

@@ -50,12 +50,22 @@ fn collect_md(base: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
     }
 }
 
-/// 读取 docs/ 下的 Markdown（拒绝越界路径）。
-pub fn read_doc(root: &Path, rel: &str) -> std::io::Result<String> {
+/// docs/ 下已存在文档的真实路径；越界路径与指向 docs/ 之外的符号链接一律拒绝。
+pub fn doc_path(root: &Path, rel: &str) -> std::io::Result<PathBuf> {
     if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') || !rel.to_ascii_lowercase().ends_with(".md") {
         return Err(std::io::Error::other("非法文档路径"));
     }
-    std::fs::read_to_string(root.join("docs").join(rel))
+    let docs = root.join("docs").canonicalize()?;
+    let p = docs.join(rel).canonicalize()?;
+    if !p.starts_with(&docs) {
+        return Err(std::io::Error::other("非法文档路径"));
+    }
+    Ok(p)
+}
+
+/// 读取 docs/ 下的 Markdown。
+pub fn read_doc(root: &Path, rel: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(doc_path(root, rel)?)
 }
 
 /// 创建 docs/ 骨架（只补缺失文件，不覆盖已有内容）。返回新建的文件列表。
@@ -139,6 +149,15 @@ pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
         out.push(HookFinding { level: "warn".into(), rule: "docs-missing".into(), message: "项目缺少 docs/ 目录（强建议创建：项目百科与大屏以 docs 为信息源）".into() });
     } else if code_changed && !docs_changed {
         out.push(HookFinding { level: "warn".into(), rule: "docs-sync".into(), message: "代码有改动但 docs/ 未更新，请确认是否需要同步文档".into() });
+    }
+    let stale = crate::knowledge::affected(repo, branch);
+    if !stale.is_empty() {
+        let more = if stale.len() > 5 { format!(" 等 {} 篇", stale.len()) } else { String::new() };
+        out.push(HookFinding {
+            level: "warn".into(),
+            rule: "docs-stale".into(),
+            message: format!("改动触及这些文档的关联代码，但文档没有一起更新：{}{more}", stale.iter().take(5).cloned().collect::<Vec<_>>().join("、")),
+        });
     }
     // 项目自定义钩子：.devpulse/hooks/pre-merge(.sh|.ps1|.cmd)，非零退出视为阻断
     for name in ["pre-merge", "pre-merge.sh", "pre-merge.cmd", "pre-merge.ps1"] {
