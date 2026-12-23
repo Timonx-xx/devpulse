@@ -80,6 +80,7 @@ export function Sidebar() {
           {nav({ kind: "overview" }, "概览", "overview", groups.attention.length > 0)}
           {nav({ kind: "git" }, "代码与分支", "branch")}
           {nav({ kind: "docs" }, "项目知识库", "book")}
+          {nav({ kind: "capsules" }, "协作胶囊", "relay")}
           {nav({ kind: "team" }, "团队", "team")}
         </div>
         {!searching ? <div className="side-label">任务</div> : <label className="side-filter">

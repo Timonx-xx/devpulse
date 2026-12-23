@@ -5,7 +5,7 @@ import { actions, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
 import { confirmDialog, promptDialog } from "../components/Modals";
-import { startCapsuleFromTask } from "./TeamPage";
+import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { ModelPicker } from "../components/ModelPicker";
@@ -75,6 +75,15 @@ export function TaskPage({ taskId }: { taskId: string }) {
         {running && !foreign && (
           <button className="btn small" onClick={() => api.interrupt(task.id).catch(toastError)}>
             <Icon name="stop" size={12} />停止
+          </button>
+        )}
+        {!task.scratch && !foreign && (
+          <button
+            className="btn small"
+            title="打包当前任务的分支、提交、改动 Diff 与上下文为结构化胶囊"
+            onClick={() => startCapsuleFromTask(detail, project?.remote_url ?? null)}
+          >
+            <Icon name="relay" size={14} />胶囊
           </button>
         )}
         <MoreMenu detail={detail} />

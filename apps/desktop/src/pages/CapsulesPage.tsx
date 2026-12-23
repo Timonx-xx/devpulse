@@ -1,0 +1,1002 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  api,
+  errText,
+  sameRemoteUrl,
+  timeAgo,
+  type CapsuleContext,
+  type CapsuleItem,
+  type HubState,
+  type ProjectView,
+  type TaskDetail,
+} from "../api";
+import { actions, toast, toastError, useStore } from "../store";
+import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard";
+import { Dialog } from "../components/Dialog";
+import { Icon } from "../components/Icon";
+import { confirmDialog } from "../components/Modals";
+import { Select } from "../components/Select";
+import { Toolbar } from "../components/Toolbar";
+import { addProjectFlow } from "./NewTaskPage";
+
+export interface CapsuleDraft {
+  title: string;
+  body: string;
+  project_remote: string | null;
+  task_title: string | null;
+  source_target?: string | null;
+  preloaded_context?: CapsuleContext | null;
+  to?: string;
+}
+
+interface LocalCapsule {
+  id: string;
+  no: number;
+  title: string;
+  body: string;
+  project_remote: string | null;
+  task_title: string | null;
+  context: CapsuleContext | null;
+  created_at: number;
+  updated_at: number;
+}
+
+const LOCAL_KEY = "dp.localCapsules.v1";
+const LOCAL_MAX = 50;
+const STATUS_LABEL: Record<string, string> = { open: "待接收", accepted: "处理中", done: "已完成", declined: "已退回" };
+
+let pendingDraft: CapsuleDraft | null = null;
+
+/** 从任务发起接力胶囊：直接跳到左栏一级入口「协作胶囊」并自动采集该任务的结构化现场。 */
+export function startCapsuleFromTask(detail: TaskDetail, projectRemote: string | null) {
+  pendingDraft = {
+    title: `接力：${detail.task.title}`,
+    body: "",
+    project_remote: projectRemote,
+    task_title: detail.task.title,
+    source_target: `task:${detail.task.id}`,
+  };
+  actions.go({ kind: "capsules" });
+}
+
+/** 从团队通讯录向指定成员发起协作胶囊。 */
+export function startCapsuleToUser(userId: string) {
+  pendingDraft = {
+    title: "",
+    body: "",
+    project_remote: null,
+    task_title: null,
+    to: userId,
+  };
+  actions.go({ kind: "capsules" });
+}
+
+function loadLocalCapsules(): LocalCapsule[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalCapsules(list: LocalCapsule[]) {
+  try {
+    localStorage.setItem(LOCAL_KEY, JSON.stringify(list.slice(0, LOCAL_MAX)));
+  } catch {
+    /* 空间不足时静默保留内存态 */
+  }
+}
+
+function formatCapsuleMarkdown(tag: string, title: string, body: string, ctx: CapsuleContext | null): string {
+  const lines: string[] = [`# 协作胶囊 ${tag}：${title}`];
+  if (body.trim()) {
+    lines.push("", "## 交接说明", body.trim());
+  }
+  if (ctx?.project || ctx?.git) {
+    lines.push("", "## 项目与分支现场");
+    if (ctx.project?.name) lines.push(`- 项目：${ctx.project.name}${ctx.project.remote_url ? ` (${ctx.project.remote_url})` : ""}`);
+    if (ctx.git?.branch) lines.push(`- 分支：\`${ctx.git.branch}\`${ctx.git.head_commit ? ` @ \`${ctx.git.head_commit.slice(0, 8)}\`` : ""}`);
+    if (ctx.git?.dirty) lines.push(`- 工作区：含未提交改动（暂存 ${ctx.git.staged ?? 0} / 未暂存 ${ctx.git.unstaged ?? 0} / 未跟踪 ${ctx.git.untracked ?? 0}）`);
+  }
+  if (ctx?.git?.recent_commits?.length) {
+    lines.push("", "## 最近提交");
+    for (const cm of ctx.git.recent_commits) {
+      lines.push(`- \`${cm.short}\` ${cm.subject}（${cm.author}）`);
+    }
+  }
+  if (ctx?.diff && ctx.diff.total_files > 0) {
+    lines.push("", `## 改动文件清单（${ctx.diff.total_files} 个文件，+${ctx.diff.additions} / -${ctx.diff.deletions}）`);
+    for (const f of ctx.diff.files ?? []) {
+      lines.push(f.binary ? `- \`[${f.status}]\` \`${f.path}\`（二进制）` : `- \`[${f.status}]\` \`${f.path}\` (+${f.additions} / -${f.deletions})`);
+    }
+    if (ctx.diff.skipped_sensitive?.length) {
+      lines.push(`- 已跳过敏感文件内容：${ctx.diff.skipped_sensitive.join("、")}`);
+    }
+    if (ctx.diff.summary) {
+      lines.push("", "### Diff 摘要", "```diff", ctx.diff.summary, "```");
+    }
+  }
+  if (ctx?.task) {
+    lines.push("", "## 任务上下文", `- 原任务：${ctx.task.title}${ctx.task.turns ? `（${ctx.task.turns} 轮）` : ""}`);
+    if (ctx.task.goal) lines.push("", "### 原任务目标", ctx.task.goal);
+    if (ctx.task.last_summary) lines.push("", "### 最近进展摘要", ctx.task.last_summary);
+    if (ctx.task.plan?.length) {
+      lines.push("", "### 待办计划");
+      for (const s of ctx.task.plan) {
+        const mark = s.status === "completed" ? "[x]" : s.status === "inProgress" ? "[-]" : "[ ]";
+        lines.push(`- ${mark} ${s.step}`);
+      }
+    }
+    if (ctx.task.failure) lines.push("", "### 上次中断/失败", ctx.task.failure);
+  }
+  return lines.join("\n");
+}
+
+function matchLocalProject(projects: ProjectView[], remote: string | null, projectName?: string | null): ProjectView | null {
+  if (remote) {
+    const byRemote = projects.find((p) => p.local_path && sameRemoteUrl(p.remote_url, remote));
+    if (byRemote) return byRemote;
+  }
+  const name = projectName?.trim().toLowerCase();
+  if (name) {
+    const byName = projects.find((p) => p.local_path && p.name.trim().toLowerCase() === name);
+    if (byName) return byName;
+  }
+  return null;
+}
+
+export function CapsulesPage() {
+  const [hub, setHub] = useState<HubState | null>(null);
+  const [box, setBox] = useState<"inbox" | "outbox" | "local">("local");
+  const [hubCapsules, setHubCapsules] = useState<CapsuleItem[]>([]);
+  const [contacts, setContacts] = useState<any[]>([]);
+  const [localCapsules, setLocalCapsules] = useState<LocalCapsule[]>(() => loadLocalCapsules());
+  const [draft, setDraft] = useState<CapsuleDraft | null>(() => {
+    const d = pendingDraft;
+    pendingDraft = null;
+    return d;
+  });
+  const [openHubId, setOpenHubId] = useState<string | null>(null);
+  const [openLocalId, setOpenLocalId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const tasks = useStore((s) => s.tasks);
+  const projects = useStore((s) => s.projects);
+  const deviceId = useStore((s) => s.deviceId);
+
+  const connected = !!hub?.connected;
+
+  useEffect(() => {
+    api.hubState().then((h) => {
+      setHub(h);
+      if (h.connected) setBox((cur) => (cur === "local" ? "inbox" : cur));
+    }).catch(() => setHub({ url: null, connected: false, user: null }));
+  }, []);
+
+  const loadHub = async (targetBox = box) => {
+    if (!connected || targetBox === "local") return;
+    try {
+      const [c, u] = await Promise.all([
+        api.hub("GET", `/api/capsules?box=${targetBox}`),
+        api.hub("GET", "/api/contacts"),
+      ]);
+      setHubCapsules(c.capsules ?? []);
+      setContacts(u.users ?? []);
+      setError(null);
+    } catch (e) {
+      const latest = await api.hubState().catch(() => null);
+      if (latest && !latest.connected) {
+        setHub(latest);
+        setBox("local");
+        toast("团队登录已失效", "已切换到本机快照模式", "info");
+        return;
+      }
+      setError(errText(e));
+    }
+  };
+
+  useEffect(() => {
+    if (!connected) return;
+    api.hub("GET", "/api/contacts").then((u) => setContacts(u.users ?? [])).catch(() => {});
+  }, [connected]);
+
+  useEffect(() => {
+    if (!connected || box === "local") return;
+    loadHub(box);
+    const t = setInterval(() => loadHub(box), 5000);
+    return () => clearInterval(t);
+  }, [connected, box]);
+
+  const addLocalCapsule = (entry: Omit<LocalCapsule, "id" | "no" | "created_at" | "updated_at">) => {
+    const now = Date.now();
+    const nextNo = localCapsules.reduce((m, c) => Math.max(m, c.no), 0) + 1;
+    const item: LocalCapsule = {
+      ...entry,
+      id: `local-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      no: nextNo,
+      created_at: now,
+      updated_at: now,
+    };
+    const next = [item, ...localCapsules].slice(0, LOCAL_MAX);
+    setLocalCapsules(next);
+    saveLocalCapsules(next);
+    return item;
+  };
+
+  const deleteLocalCapsule = (id: string) => {
+    const next = localCapsules.filter((c) => c.id !== id);
+    setLocalCapsules(next);
+    saveLocalCapsules(next);
+    if (openLocalId === id) setOpenLocalId(null);
+  };
+
+  const quickSources = useMemo(() => {
+    const out: { target: string; label: string; sub: string; title: string; remote: string | null }[] = [];
+    for (const t of tasks) {
+      if (t.scratch || t.archived_at) continue;
+      if (deviceId && t.origin_device && t.origin_device !== deviceId) continue;
+      const p = projects.find((x) => x.id === t.project_id);
+      out.push({
+        target: `task:${t.id}`,
+        label: t.title,
+        sub: p ? `任务 · ${p.name}` : "任务",
+        title: `接力：${t.title}`,
+        remote: p?.remote_url ?? null,
+      });
+      if (out.length >= 3) break;
+    }
+    if (out.length < 3) {
+      for (const p of projects) {
+        if (!p.local_path) continue;
+        out.push({
+          target: `project:${p.id}`,
+          label: p.name,
+          sub: "项目主检出",
+          title: `接力：${p.name}`,
+          remote: p.remote_url,
+        });
+        if (out.length >= 3) break;
+      }
+    }
+    return out;
+  }, [tasks, projects, deviceId]);
+
+  const activeLocal = useMemo(() => localCapsules.find((c) => c.id === openLocalId) ?? null, [localCapsules, openLocalId]);
+
+  return (
+    <div className="page">
+      <Toolbar title="协作胶囊">
+        <div className="seg">
+          {connected && (
+            <>
+              <button className={box === "inbox" ? "on" : ""} onClick={() => setBox("inbox")}>收到的</button>
+              <button className={box === "outbox" ? "on" : ""} onClick={() => setBox("outbox")}>发出的</button>
+            </>
+          )}
+          <button className={box === "local" ? "on" : ""} onClick={() => setBox("local")}>
+            本机快照{localCapsules.length > 0 ? ` (${localCapsules.length})` : ""}
+          </button>
+        </div>
+        <div className="spacer" data-tauri-drag-region />
+        {connected ? (
+          <button className="btn small ghost" title="前往团队中心" onClick={() => actions.go({ kind: "team" })}>
+            <span className="dot dot-ok" />{hub?.user?.display_name}
+          </button>
+        ) : (
+          <button className="btn small" onClick={() => actions.go({ kind: "team" })}>
+            <Icon name="team" size={14} />连接团队中心…
+          </button>
+        )}
+        <button className="btn primary small" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
+          <Icon name="plus" size={14} />{connected ? "发起胶囊" : "打包现场"}
+        </button>
+      </Toolbar>
+
+      {error && <div className="banner warn"><Icon name="alert" />{error}</div>}
+
+      <div className="page-body narrow">
+        {!connected && (
+          <div className="banner info">
+            <Icon name="relay" />
+            <span className="banner-t">
+              当前为单人模式：可随时将本机项目/任务打包为<b>结构化现场卡片</b>（分支、最近提交、改动 Diff 与任务上下文），支持一键恢复派活或复制 Markdown；连接团队中心后可直接发给同事。
+            </span>
+          </div>
+        )}
+
+        {box !== "local" && connected && (
+          <>
+            {hubCapsules.length === 0 && (
+              <div className="empty">
+                <Icon name="relay" size={26} className="empty-i" />
+                {box === "inbox" ? "暂无收到的协作胶囊。" : "暂无发出的协作胶囊。"}点右上角「发起胶囊」可自动打包项目、分支、最近提交、改动 Diff 与任务上下文。
+              </div>
+            )}
+            {hubCapsules.map((c) => {
+              const previewText = (c.body || c.context?.task?.last_summary || c.context?.task?.goal || "").replace(/\s+/g, " ").trim();
+              return (
+                <button key={c.id} className="capsule-card" onClick={() => setOpenHubId(c.id)}>
+                  <div className="cap-card-top">
+                    <span className="cap-no">#H-{c.no}</span>
+                    <span className="cap-t">{c.title}</span>
+                    <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
+                  </div>
+                  <CapsuleMetaPills context={c.context} projectRemote={c.project_remote} />
+                  {previewText && <div className="cap-preview">{previewText}</div>}
+                  <div className="cap-card-foot">
+                    <span className="muted small">
+                      {box === "inbox" ? `来自 ${c.from_name}` : `给 ${c.to_name}`} · {timeAgo(c.updated_at)}
+                      {c.comments ? ` · ${c.comments} 条回复` : ""}
+                    </span>
+                    {box === "inbox" && ["open", "accepted"].includes(c.status) && c.context && (
+                      <span className="cap-ready-hint"><Icon name="spark" size={11} />含结构化现场 · 可一键恢复</span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </>
+        )}
+
+        {box === "local" && (
+          <>
+            {quickSources.length > 0 && (
+              <div className="cap-quick-bar">
+                <span className="muted small">快速打包当前现场：</span>
+                {quickSources.map((q) => (
+                  <button
+                    key={q.target}
+                    className="btn small"
+                    onClick={() =>
+                      setDraft({
+                        title: q.title,
+                        body: "",
+                        project_remote: q.remote,
+                        task_title: q.target.startsWith("task:") ? q.label : null,
+                        source_target: q.target,
+                      })
+                    }
+                  >
+                    <Icon name={q.target.startsWith("task:") ? "spark" : "folder"} size={13} />
+                    {q.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {localCapsules.length === 0 && (
+              <div className="empty">
+                <Icon name="relay" size={26} className="empty-i" />
+                暂无本机现场快照。点击上方快速打包或右上角「{connected ? "发起胶囊" : "打包现场"}」，自动采集项目、分支、最近提交、改动文件清单与 Diff 摘要、任务上下文。
+              </div>
+            )}
+
+            {localCapsules.map((c) => {
+              const previewText = (c.body || c.context?.task?.last_summary || c.context?.task?.goal || "").replace(/\s+/g, " ").trim();
+              return (
+                <button key={c.id} className="capsule-card" onClick={() => setOpenLocalId(c.id)}>
+                  <div className="cap-card-top">
+                    <span className="cap-no">#L-{c.no}</span>
+                    <span className="cap-t">{c.title}</span>
+                    <span className="cap-st accepted">本机快照</span>
+                  </div>
+                  <CapsuleMetaPills context={c.context} projectRemote={c.project_remote} />
+                  {previewText && <div className="cap-preview">{previewText}</div>}
+                  <div className="cap-card-foot">
+                    <span className="muted small">保存于 {timeAgo(c.updated_at)}</span>
+                    <span className="cap-ready-hint"><Icon name="spark" size={11} />查看结构化卡片 · 一键恢复派活</span>
+                  </div>
+                </button>
+              );
+            })}
+          </>
+        )}
+      </div>
+
+      {draft && (
+        <NewCapsuleDialog
+          draft={draft}
+          connected={connected}
+          contacts={contacts.filter((u) => !u.disabled && u.id !== hub?.user?.id)}
+          onClose={() => setDraft(null)}
+          onSentHub={() => {
+            setDraft(null);
+            setBox("outbox");
+            loadHub("outbox");
+          }}
+          onSavedLocal={(entry) => {
+            const saved = addLocalCapsule(entry);
+            setDraft(null);
+            setBox("local");
+            setOpenLocalId(saved.id);
+          }}
+        />
+      )}
+
+      {openHubId && (
+        <HubCapsuleView
+          id={openHubId}
+          me={hub?.user}
+          onClose={() => {
+            setOpenHubId(null);
+            loadHub();
+          }}
+        />
+      )}
+
+      {activeLocal && (
+        <LocalCapsuleView
+          capsule={activeLocal}
+          connected={connected}
+          onClose={() => setOpenLocalId(null)}
+          onDelete={() => deleteLocalCapsule(activeLocal.id)}
+          onSendToTeam={() => {
+            setOpenLocalId(null);
+            setDraft({
+              title: activeLocal.title,
+              body: activeLocal.body,
+              project_remote: activeLocal.project_remote,
+              task_title: activeLocal.task_title,
+              source_target: null,
+              preloaded_context: activeLocal.context,
+            });
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function NewCapsuleDialog({
+  draft,
+  connected,
+  contacts,
+  onClose,
+  onSentHub,
+  onSavedLocal,
+}: {
+  draft: CapsuleDraft;
+  connected: boolean;
+  contacts: any[];
+  onClose: () => void;
+  onSentHub: () => void;
+  onSavedLocal: (entry: Omit<LocalCapsule, "id" | "no" | "created_at" | "updated_at">) => void;
+}) {
+  const localTasks = useStore((s) => s.tasks);
+  const localProjects = useStore((s) => s.projects);
+  const deviceId = useStore((s) => s.deviceId);
+
+  const canSendTeam = connected && contacts.length > 0;
+  const [targetMode, setTargetMode] = useState<"team" | "local">(canSendTeam || draft.to ? "team" : "local");
+  const [modeTouched, setModeTouched] = useState(false);
+  const [to, setTo] = useState(draft.to ?? contacts[0]?.id ?? "");
+
+  useEffect(() => {
+    if (!modeTouched && canSendTeam) setTargetMode("team");
+  }, [canSendTeam, modeTouched]);
+
+  useEffect(() => {
+    if (contacts.length === 0) return;
+    if (!contacts.some((u) => u.id === to)) {
+      const preferred = draft.to && contacts.some((u) => u.id === draft.to) ? draft.to : contacts[0]?.id ?? "";
+      setTo(preferred);
+    }
+  }, [contacts, to, draft.to]);
+
+  const defaultSource = useMemo(() => {
+    if (draft.preloaded_context) return "";
+    if (draft.source_target !== undefined) return draft.source_target ?? "";
+    const recentTask = localTasks.find((t) => !t.scratch && !t.archived_at && (!deviceId || !t.origin_device || t.origin_device === deviceId));
+    if (recentTask) return `task:${recentTask.id}`;
+    const firstProj = localProjects.find((p) => p.local_path);
+    return firstProj ? `project:${firstProj.id}` : "";
+  }, [draft.preloaded_context, draft.source_target, localTasks, localProjects, deviceId]);
+
+  const [source, setSource] = useState<string>(defaultSource);
+  const [title, setTitle] = useState(draft.title);
+  const [titleTouched, setTitleTouched] = useState(!!draft.title.trim());
+  const [body, setBody] = useState(draft.body);
+  const [includeDiff, setIncludeDiff] = useState(true);
+  const [context, setContext] = useState<CapsuleContext | null>(draft.preloaded_context ?? null);
+  const [collecting, setCollecting] = useState(false);
+  const [collectErr, setCollectErr] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const sourceOptions = useMemo(() => {
+    const opts: { value: string; label: string; hint?: string }[] = [
+      { value: "", label: draft.preloaded_context ? "沿用已打包现场" : "不附带现场（仅纯文本）" },
+    ];
+    for (const t of localTasks) {
+      if (t.scratch || t.archived_at) continue;
+      if (deviceId && t.origin_device && t.origin_device !== deviceId) continue;
+      const proj = localProjects.find((p) => p.id === t.project_id);
+      opts.push({
+        value: `task:${t.id}`,
+        label: `任务：${t.title}`,
+        hint: proj ? `${proj.name} · 采集任务上下文 + 分支/提交/Diff` : "采集任务上下文",
+      });
+    }
+    for (const p of localProjects) {
+      if (!p.local_path) continue;
+      opts.push({
+        value: `project:${p.id}`,
+        label: `项目：${p.name}`,
+        hint: "采集主检出分支、最近提交与未提交改动",
+      });
+    }
+    return opts;
+  }, [localTasks, localProjects, deviceId, draft.preloaded_context]);
+
+  const collect = async (target: string) => {
+    if (!target) {
+      setContext(draft.preloaded_context ?? null);
+      setCollectErr(null);
+      return;
+    }
+    setCollecting(true);
+    setCollectErr(null);
+    try {
+      const ctx = await api.capsuleCollectContext(target);
+      setContext(ctx);
+      if (!titleTouched) {
+        if (ctx.task?.title) setTitle(`接力：${ctx.task.title}`);
+        else if (ctx.project?.name) setTitle(`接力：${ctx.project.name}${ctx.git?.branch ? ` (${ctx.git.branch})` : ""}`);
+      }
+    } catch (e) {
+      setContext(null);
+      setCollectErr(errText(e));
+    } finally {
+      setCollecting(false);
+    }
+  };
+
+  useEffect(() => {
+    collect(source);
+  }, [source]);
+
+  const effectiveContext = useMemo<CapsuleContext | null>(() => {
+    if (!context) return null;
+    if (includeDiff || !context.diff) return context;
+    return { ...context, diff: { ...context.diff, summary: "", has_summary: false } };
+  }, [context, includeDiff]);
+
+  const submit = async () => {
+    if (sending || !title.trim()) return;
+    const remote = effectiveContext?.project?.remote_url ?? draft.project_remote ?? null;
+    const taskTitle = effectiveContext?.task?.title ?? draft.task_title ?? null;
+
+    if (targetMode === "local") {
+      onSavedLocal({
+        title: title.trim(),
+        body,
+        project_remote: remote,
+        task_title: taskTitle,
+        context: effectiveContext,
+      });
+      toast("本机现场胶囊已保存", title.trim(), "success");
+      return;
+    }
+
+    if (!to) return;
+    setSending(true);
+    try {
+      await api.hub("POST", "/api/capsules", {
+        to_user: to,
+        title: title.trim(),
+        body,
+        project_remote: remote,
+        task_title: taskTitle,
+        context: effectiveContext,
+      });
+      toast("胶囊已发出", effectiveContext ? `${title.trim()}（已附带结构化现场）` : title.trim(), "success");
+      onSentHub();
+    } catch (e) {
+      toastError(e, "发送失败");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const canSubmit = !!title.trim() && !collecting && !sending && (targetMode === "local" || !!to);
+
+  return (
+    <Dialog
+      title={targetMode === "team" ? "发起协作胶囊" : "打包本机现场胶囊"}
+      wide
+      onClose={onClose}
+      actions={
+        <>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn primary" disabled={!canSubmit} onClick={submit}>
+            {sending ? "发送中…" : targetMode === "team" ? (effectiveContext ? "打包现场并发出" : "发出") : "保存结构化快照"}
+          </button>
+        </>
+      }
+    >
+      {connected && (
+        <div className="row-flex" style={{ marginBottom: 10 }}>
+          <div className="seg">
+            <button className={targetMode === "team" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("team"); }}>发给同事（#H）</button>
+            <button className={targetMode === "local" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("local"); }}>仅存本机快照（#L）</button>
+          </div>
+        </div>
+      )}
+
+      <div className={targetMode === "team" ? "cap-form-row" : ""}>
+        {targetMode === "team" && (
+          <div className="field">
+            接收人
+            <Select block label="接收人" value={to} onChange={setTo} placeholder="通讯录里还没有其他成员" options={contacts.map((u) => ({ value: u.id, label: `${u.display_name}（@${u.username}）` }))} />
+          </div>
+        )}
+        <div className="field">
+          自动附带现场
+          <div className="row-flex">
+            <Select block label="自动附带现场" value={source} onChange={setSource} options={sourceOptions} />
+            {source && (
+              <button type="button" className="btn icon ghost" title="重新采集现场" disabled={collecting} onClick={() => collect(source)}>
+                <Icon name="refresh" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <label className="field">
+        标题
+        <input className="input" value={title} onChange={(e) => { setTitle(e.target.value); setTitleTouched(true); }} placeholder="简明说明交接目标，如：接力修复登录鉴权超时" />
+      </label>
+      <label className="field">
+        交接说明（需要继续做什么、验收点或注意事项）
+        <textarea className="input" rows={3} value={body} onChange={(e) => setBody(e.target.value)} placeholder="补充接力诉求；项目、分支、提交、改动文件与任务进展会自动打包在下方现场卡片中" />
+      </label>
+
+      {collecting && <div className="cap-loading"><span className="spin" />正在采集项目、分支、最近提交、改动 Diff 与任务上下文…</div>}
+      {collectErr && <div className="banner warn"><Icon name="alert" />现场采集失败：{collectErr}</div>}
+
+      {effectiveContext && (
+        <div className="cap-preview-box">
+          <div className="row-flex">
+            <span className="small muted">将自动附带以下结构化现场（敏感文件如 .env / 密钥内容已自动跳过）：</span>
+            <div className="spacer" />
+            {context?.diff?.has_summary && (
+              <label className="chip small">
+                <input type="checkbox" className="switch" checked={includeDiff} onChange={(e) => setIncludeDiff(e.target.checked)} /> 含 Diff 摘要
+              </label>
+            )}
+          </div>
+          <CapsuleContextCard context={effectiveContext} compact />
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+/** 复用的接收方一键恢复现场面板（Hub 胶囊与本机快照共用）。 */
+function RestorePanel({
+  capsuleNo,
+  tagPrefix,
+  title,
+  body,
+  fromName,
+  context,
+  targetProject,
+  manualProjectId,
+  setManualProjectId,
+  onBindProject,
+  onBeforeDispatch,
+  onClose,
+}: {
+  capsuleNo: number;
+  tagPrefix: "H" | "L";
+  title: string;
+  body: string;
+  fromName: string;
+  context: CapsuleContext | null;
+  targetProject: ProjectView | null;
+  manualProjectId: string;
+  setManualProjectId: (id: string) => void;
+  onBindProject: () => void;
+  onBeforeDispatch?: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const projects = useStore((s) => s.projects);
+  const [fetchBeforeRestore, setFetchBeforeRestore] = useState(tagPrefix === "H");
+  const [restoring, setRestoring] = useState<"direct" | "edit" | null>(null);
+
+  const localProjectOptions = projects.filter((p) => p.local_path).map((p) => ({ value: p.id, label: p.name }));
+
+  const restoreAndContinue = async (mode: "direct" | "edit") => {
+    if (!targetProject || restoring) return;
+    setRestoring(mode);
+    try {
+      const preview = await api.capsulePrepareRestore({
+        project_id: targetProject.id,
+        capsule_no: capsuleNo,
+        title,
+        body,
+        from_name: fromName,
+        context,
+        fetch: fetchBeforeRestore && !!context?.git?.branch,
+      });
+
+      if (onBeforeDispatch) await onBeforeDispatch().catch(() => {});
+
+      if (mode === "direct") {
+        const d = await api.createTask(
+          {
+            title: `#${tagPrefix}-${capsuleNo} ${title}`,
+            project_id: targetProject.id,
+            scratch: false,
+            in_place: false,
+            base_ref: preview.plan.matched_ref,
+          },
+          preview.prompt,
+        );
+        await actions.refresh();
+        toast(`已恢复 #${tagPrefix}-${capsuleNo} 现场并派活`, preview.plan.note, "success", d.task.id);
+        onClose();
+        actions.go({ kind: "task", id: d.task.id });
+      } else {
+        toast(`已准备 #${tagPrefix}-${capsuleNo} 恢复现场`, preview.plan.note, "info");
+        onClose();
+        actions.go({
+          kind: "new",
+          projectId: targetProject.id,
+          prompt: preview.prompt,
+          baseRef: preview.plan.matched_ref ?? undefined,
+          fromCapsule: { no: capsuleNo, title, note: preview.plan.note },
+        });
+      }
+    } catch (e) {
+      toastError(e, "恢复现场失败");
+    } finally {
+      setRestoring(null);
+    }
+  };
+
+  return (
+    <div className="cap-restore-box">
+      <div className="cap-restore-h">
+        <Icon name="spark" size={15} />
+        <b>一键恢复现场继续派活</b>
+        <div className="spacer" />
+        {context?.git?.branch && targetProject && (
+          <label className="chip small">
+            <input type="checkbox" className="switch" checked={fetchBeforeRestore} onChange={(e) => setFetchBeforeRestore(e.target.checked)} /> 先 fetch 远端分支
+          </label>
+        )}
+      </div>
+      {targetProject ? (
+        <>
+          <p className="muted small cap-restore-desc">
+            将在本机项目 <b>{targetProject.name}</b> 创建隔离工作区
+            {context?.git?.branch ? <>（优先定位 <code>{context.git.branch}</code>，不改动当前主检出）</> : "（基于当前 HEAD）"}
+            ，自动载入结构化现场上下文并接续派活。
+          </p>
+          <div className="row-flex">
+            <button className="btn primary small" disabled={restoring !== null} onClick={() => restoreAndContinue("direct")}>
+              {restoring === "direct" ? <span className="spin" /> : <Icon name="relay" size={14} />}
+              一键恢复并立即派活
+            </button>
+            <button className="btn small" disabled={restoring !== null} onClick={() => restoreAndContinue("edit")}>
+              {restoring === "edit" ? <span className="spin" /> : <Icon name="compose" size={14} />}
+              带入派活页微调…
+            </button>
+            {localProjectOptions.length > 1 && (
+              <div className="cap-proj-pick">
+                <Select label="切换目标项目" value={targetProject.id} onChange={setManualProjectId} options={localProjectOptions} />
+              </div>
+            )}
+          </div>
+        </>
+      ) : (
+        <div className="row-flex">
+          <span className="muted small">本机尚未匹配到该项目仓库：</span>
+          {localProjectOptions.length > 0 && (
+            <Select label="选择本机项目" value={manualProjectId} onChange={setManualProjectId} placeholder="选择已有项目…" options={localProjectOptions} />
+          )}
+          <button className="btn primary small" onClick={onBindProject}><Icon name="folder" size={14} />绑定本机项目目录…</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LocalCapsuleView({
+  capsule: c,
+  connected,
+  onClose,
+  onDelete,
+  onSendToTeam,
+}: {
+  capsule: LocalCapsule;
+  connected: boolean;
+  onClose: () => void;
+  onDelete: () => void;
+  onSendToTeam: () => void;
+}) {
+  const projects = useStore((s) => s.projects);
+  const [manualProjectId, setManualProjectId] = useState("");
+  const remote = c.context?.project?.remote_url ?? c.project_remote ?? null;
+  const matchedProject = useMemo(() => matchLocalProject(projects, remote, c.context?.project?.name), [projects, remote, c.context?.project?.name]);
+  const targetProject = manualProjectId ? (projects.find((p) => p.id === manualProjectId) ?? matchedProject) : matchedProject;
+
+  const bindLocalProject = async () => {
+    const pid = await addProjectFlow();
+    if (pid) setManualProjectId(pid);
+  };
+
+  return (
+    <Dialog title={`#L-${c.no} ${c.title}`} onClose={onClose} wide>
+      <div className="cap-detail-meta">
+        <span className="cap-st accepted">本机快照</span>
+        <span className="muted small">保存于 {new Date(c.created_at).toLocaleString()}</span>
+        <div className="spacer" />
+        <button
+          className="btn small"
+          onClick={() => {
+            const md = formatCapsuleMarkdown(`#L-${c.no}`, c.title, c.body, c.context);
+            navigator.clipboard.writeText(md).then(() => toast("已复制结构化 Markdown", "可直接粘贴发给同事或用于外部协作", "success")).catch(toastError);
+          }}
+        >
+          <Icon name="copy" size={13} />复制 Markdown
+        </button>
+        {connected && (
+          <button className="btn small" onClick={onSendToTeam}>
+            <Icon name="relay" size={13} />发给同事…
+          </button>
+        )}
+        <button
+          className="btn small danger"
+          onClick={async () => {
+            if (await confirmDialog("删除本机快照", <p>确认删除 #L-{c.no}「{c.title}」？</p>, { danger: true, okText: "删除" })) onDelete();
+          }}
+        >
+          <Icon name="trash" size={13} />删除
+        </button>
+      </div>
+
+      {c.body.trim() && (
+        <div className="cap-note-box">
+          <div className="cap-block-l">交接说明</div>
+          <pre className="capsule-body">{c.body}</pre>
+        </div>
+      )}
+
+      <CapsuleContextCard
+        context={c.context}
+        projectRemote={c.project_remote}
+        localProject={targetProject}
+        onBindProject={bindLocalProject}
+      />
+
+      <RestorePanel
+        capsuleNo={c.no}
+        tagPrefix="L"
+        title={c.title}
+        body={c.body}
+        fromName="本机快照"
+        context={c.context}
+        targetProject={targetProject}
+        manualProjectId={manualProjectId}
+        setManualProjectId={setManualProjectId}
+        onBindProject={bindLocalProject}
+        onClose={onClose}
+      />
+    </Dialog>
+  );
+}
+
+function HubCapsuleView({ id, me, onClose }: { id: string; me: any; onClose: () => void }) {
+  const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
+  const [reply, setReply] = useState("");
+  const [manualProjectId, setManualProjectId] = useState<string>("");
+  const projects = useStore((s) => s.projects);
+
+  const load = () => api.hub("GET", `/api/capsules/${id}`).then(setData).catch((e) => toastError(e));
+  useEffect(() => {
+    load();
+  }, [id]);
+
+  const c = data?.capsule ?? null;
+  const remote = c?.context?.project?.remote_url ?? c?.project_remote ?? null;
+  const matchedProject = useMemo(
+    () => (c ? matchLocalProject(projects, remote, c.context?.project?.name) : null),
+    [projects, c, remote],
+  );
+  const targetProject = manualProjectId ? (projects.find((p) => p.id === manualProjectId) ?? matchedProject) : matchedProject;
+
+  if (!data || !c) return null;
+  const isReceiver = c.to_user === me?.id;
+  const canRestore = isReceiver && ["open", "accepted"].includes(c.status);
+
+  const setStatus = async (status: string) => {
+    try { await api.hub("POST", `/api/capsules/${id}/status`, { status }); load(); } catch (e) { toastError(e); }
+  };
+
+  const bindLocalProject = async () => {
+    const pid = await addProjectFlow();
+    if (pid) setManualProjectId(pid);
+  };
+
+  return (
+    <Dialog title={`#H-${c.no} ${c.title}`} onClose={onClose} wide>
+      <div className="cap-detail-meta">
+        <span><b>{c.from_name}</b> → <b>{c.to_name}</b></span>
+        <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
+        <span className="muted small">{new Date(c.created_at).toLocaleString()}</span>
+        <div className="spacer" />
+        <button
+          className="btn small"
+          onClick={() => {
+            const md = formatCapsuleMarkdown(`#H-${c.no}`, c.title, c.body, c.context ?? null);
+            navigator.clipboard.writeText(md).then(() => toast("已复制结构化 Markdown", undefined, "success")).catch(toastError);
+          }}
+        >
+          <Icon name="copy" size={13} />复制 Markdown
+        </button>
+      </div>
+
+      {c.body.trim() && (
+        <div className="cap-note-box">
+          <div className="cap-block-l">交接说明</div>
+          <pre className="capsule-body">{c.body}</pre>
+        </div>
+      )}
+
+      <CapsuleContextCard
+        context={c.context}
+        projectRemote={c.project_remote}
+        localProject={targetProject}
+        onBindProject={canRestore ? bindLocalProject : undefined}
+      />
+
+      {canRestore && (
+        <RestorePanel
+          capsuleNo={c.no}
+          tagPrefix="H"
+          title={c.title}
+          body={c.body}
+          fromName={c.from_name}
+          context={c.context ?? null}
+          targetProject={targetProject}
+          manualProjectId={manualProjectId}
+          setManualProjectId={setManualProjectId}
+          onBindProject={bindLocalProject}
+          onBeforeDispatch={c.status === "open" ? async () => { await api.hub("POST", `/api/capsules/${id}/status`, { status: "accepted" }); } : undefined}
+          onClose={onClose}
+        />
+      )}
+
+      <div className="row-flex cap-status-bar">
+        {isReceiver && c.status === "open" && (
+          <>
+            <button className="btn small" onClick={() => setStatus("accepted")}>仅标记接收</button>
+            <button className="btn small" onClick={() => setStatus("declined")}>退回</button>
+          </>
+        )}
+        {isReceiver && c.status === "accepted" && <button className="btn primary small" onClick={() => setStatus("done")}>标记完成</button>}
+        {c.from_user === me?.id && ["done", "declined"].includes(c.status) && <button className="btn small" onClick={() => setStatus("open")}>重新打开</button>}
+      </div>
+
+      <div className="cap-events">
+        {(data.events ?? []).map((e: any) => (
+          <div key={e.id} className="cap-ev">
+            <b>{e.user_name}</b> <span className="muted small">{timeAgo(e.created_at)}</span>
+            <div>{e.kind === "status" ? `将状态改为「${STATUS_LABEL[e.body] ?? e.body}」` : e.body}</div>
+          </div>
+        ))}
+      </div>
+      <div className="row-flex">
+        <input className="input block" placeholder="回复，Enter 发送" value={reply} onChange={(e) => setReply(e.target.value)} onKeyDown={async (e) => {
+          if (e.key === "Enter" && reply.trim()) {
+            try { await api.hub("POST", `/api/capsules/${id}/comments`, { body: reply }); setReply(""); load(); } catch (err) { toastError(err); }
+          }
+        }} />
+      </div>
+    </Dialog>
+  );
+}

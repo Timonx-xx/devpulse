@@ -506,6 +506,8 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .cap-restore-desc { margin: 0; line-height: 1.5; }
 .cap-proj-pick { margin-left: auto; }
 .cap-status-bar { margin-top: 4px; }
+.cap-quick-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0 10px; }
+.cap-quick-bar .btn { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cap-events { margin: 16px 0; } .cap-ev { padding: 9px 0; border-top: 1px solid var(--sep); }
 .contact { display: flex; align-items: center; gap: 4px; padding: 8px 12px; } .contact-t { margin-left: 8px; min-width: 0; line-height: 1.4; } .contact-t span { display: block; } .list + .card { margin-top: 16px; }
 .invite { padding: 7px 0; border-top: 1px solid var(--sep); color: var(--l2); font-size: .94em; } .invite code { color: var(--l1); }

@@ -10,6 +10,7 @@ import { NewTaskPage } from "./pages/NewTaskPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { GitPage } from "./pages/GitPage";
 import { DocsPage } from "./pages/DocsPage";
+import { CapsulesPage } from "./pages/CapsulesPage";
 import { TeamPage } from "./pages/TeamPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { ModalHost } from "./components/Modals";
@@ -69,6 +70,9 @@ export default function App() {
       break;
     case "docs":
       page = <DocsPage key={`${view.projectId}-${view.path}`} initialProject={view.projectId} initialPath={view.path} />;
+      break;
+    case "capsules":
+      page = <CapsulesPage />;
       break;
     case "team":
       page = <TeamPage />;

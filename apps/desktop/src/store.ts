@@ -7,6 +7,7 @@ export type View =
   | { kind: "overview" }
   | { kind: "git"; projectId?: string }
   | { kind: "docs"; projectId?: string; path?: string }
+  | { kind: "capsules" }
   | { kind: "team" }
   | { kind: "settings"; pane?: string };
 
