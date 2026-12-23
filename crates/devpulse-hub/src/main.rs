@@ -17,7 +17,7 @@ use argon2::Argon2;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use devpulse_core::ids::{new_id, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS tokens (
 );
 CREATE TABLE IF NOT EXISTS invites (
   code TEXT PRIMARY KEY, created_by TEXT NOT NULL, role TEXT NOT NULL, max_uses INTEGER NOT NULL,
-  used INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+  used INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  revoked_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS capsules (
   id TEXT PRIMARY KEY, no INTEGER NOT NULL UNIQUE, from_user TEXT NOT NULL, to_user TEXT NOT NULL,
@@ -140,6 +141,7 @@ impl Hub {
         conn.execute_batch(ACCESS_SCHEMA)?;
         conn.execute_batch(feishu::FEISHU_SCHEMA)?;
         ensure_capsule_context_column(&conn)?;
+        ensure_invite_revoked_column(&conn)?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true)?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
@@ -226,9 +228,9 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
         }
         "admin".into()
     } else {
-        db.query_row("UPDATE invites SET used=used+1 WHERE code=?1 AND used<max_uses AND expires_at>?2 RETURNING role",
+        db.query_row("UPDATE invites SET used=used+1 WHERE code=?1 AND revoked_at IS NULL AND used<max_uses AND expires_at>?2 RETURNING role",
             params![req.invite_code.trim(), now_ms()], |r| r.get(0)).optional()?
-            .ok_or_else(|| bad("邀请码无效、已用完或已过期"))?
+            .ok_or_else(|| bad("邀请码无效、已作废、已用完或已过期"))?
     };
     let id = new_id();
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE username=?1)", [&username], |r| r.get(0))?;
@@ -259,9 +261,14 @@ async fn setup(State(hub): State<Hub>, Json(req): Json<SetupReq>) -> ApiResult {
 }
 
 async fn register(State(hub): State<Hub>, Json(req): Json<SetupReq>) -> ApiResult {
-    let valid: bool = hub.db().query_row("SELECT EXISTS(SELECT 1 FROM invites WHERE code=?1 AND used<max_uses AND expires_at>?2)",
-        params![req.invite_code.trim(), now_ms()], |r| r.get(0))?;
-    if !valid { return Err(bad("邀请码无效、已用完或已过期")); }
+    let valid: bool = hub.db().query_row(
+        "SELECT EXISTS(SELECT 1 FROM invites WHERE code=?1 AND revoked_at IS NULL AND used<max_uses AND expires_at>?2)",
+        params![req.invite_code.trim(), now_ms()],
+        |r| r.get(0),
+    )?;
+    if !valid {
+        return Err(bad("邀请码无效、已作废、已用完或已过期"));
+    }
     create_user(&hub, &req, false)
 }
 
@@ -342,7 +349,10 @@ async fn update_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
         tx.execute("UPDATE users SET last_seen=NULL WHERE id=?1", [&id])?;
     }
     if req.disabled == Some(true) || role == "member" {
-        tx.execute("UPDATE invites SET expires_at=MIN(expires_at,?1) WHERE created_by=?2", params![now_ms(),id])?;
+        tx.execute(
+            "UPDATE invites SET revoked_at=COALESCE(revoked_at,?1), expires_at=MIN(expires_at,?1) WHERE created_by=?2 AND revoked_at IS NULL AND used<max_uses AND expires_at>?1",
+            params![now_ms(), id],
+        )?;
     }
     tx.commit()?;
     Ok(Json(json!({"ok":true})))
@@ -400,6 +410,18 @@ fn require_admin(u: &User) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn invite_status(used: i64, max_uses: i64, expires_at: i64, revoked_at: Option<i64>, now: i64) -> &'static str {
+    if revoked_at.is_some() {
+        "revoked"
+    } else if used >= max_uses {
+        "used_up"
+    } else if expires_at <= now {
+        "expired"
+    } else {
+        "active"
+    }
+}
+
 async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<InviteReq>) -> ApiResult {
     let db = hub.db();
     let u = hub.auth_db(&db, &headers)?;
@@ -407,27 +429,115 @@ async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Js
     if !["admin", "member"].contains(&req.role.as_str()) {
         return Err(bad("未知角色"));
     }
+    if !(1..=100).contains(&req.max_uses) {
+        return Err(bad("最多使用次数需在 1 到 100 之间"));
+    }
+    if !(1..=24 * 30).contains(&req.ttl_hours) {
+        return Err(bad("有效期需在 1 小时到 30 天之间"));
+    }
     let code = uuid::Uuid::new_v4().simple().to_string()[..10].to_uppercase();
     let now = now_ms();
-    let expires = now + req.ttl_hours.clamp(1, 24 * 30) * 3_600_000;
+    let expires = now + req.ttl_hours * 3_600_000;
     db.execute(
-        "INSERT INTO invites(code,created_by,role,max_uses,expires_at,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![code, u.id, req.role, req.max_uses.clamp(1, 100), expires, now],
+        "INSERT INTO invites(code,created_by,role,max_uses,expires_at,created_at,revoked_at) VALUES (?1,?2,?3,?4,?5,?6,NULL)",
+        params![code, u.id, req.role, req.max_uses, expires, now],
     )?;
-    Ok(Json(json!({"invite": {"code": code, "role": req.role, "max_uses": req.max_uses.clamp(1,100), "used": 0, "expires_at": expires}})))
+    Ok(Json(json!({
+        "invite": {
+            "code": code,
+            "role": req.role,
+            "max_uses": req.max_uses,
+            "used": 0,
+            "expires_at": expires,
+            "created_at": now,
+            "created_by": u.id,
+            "created_by_name": u.display_name,
+            "revoked_at": Value::Null,
+            "status": "active",
+        }
+    })))
 }
 
 async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let db = hub.db();
     let u = hub.auth_db(&db, &headers)?;
     require_admin(&u)?;
-    let mut st = db.prepare("SELECT code,role,max_uses,used,expires_at FROM invites ORDER BY created_at DESC LIMIT 50")?;
+    let now = now_ms();
+    let mut st = db.prepare(
+        "SELECT i.code,i.role,i.max_uses,i.used,i.expires_at,i.created_at,i.created_by,COALESCE(u.display_name,'已注销成员'),i.revoked_at
+         FROM invites i LEFT JOIN users u ON u.id=i.created_by
+         ORDER BY i.created_at DESC LIMIT 100",
+    )?;
     let v: Vec<Value> = st
         .query_map([], |r| {
-            Ok(json!({"code": r.get::<_, String>(0)?, "role": r.get::<_, String>(1)?, "max_uses": r.get::<_, i64>(2)?, "used": r.get::<_, i64>(3)?, "expires_at": r.get::<_, i64>(4)?}))
+            let max_uses: i64 = r.get(2)?;
+            let used: i64 = r.get(3)?;
+            let expires_at: i64 = r.get(4)?;
+            let revoked_at: Option<i64> = r.get(8)?;
+            let status = invite_status(used, max_uses, expires_at, revoked_at, now);
+            Ok(json!({
+                "code": r.get::<_, String>(0)?,
+                "role": r.get::<_, String>(1)?,
+                "max_uses": max_uses,
+                "used": used,
+                "expires_at": expires_at,
+                "created_at": r.get::<_, i64>(5)?,
+                "created_by": r.get::<_, String>(6)?,
+                "created_by_name": r.get::<_, String>(7)?,
+                "revoked_at": revoked_at,
+                "status": status,
+            }))
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(json!({"invites": v})))
+}
+
+async fn revoke_invite(State(hub): State<Hub>, headers: HeaderMap, Path(code): Path<String>) -> ApiResult {
+    let mut conn = hub.db();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    require_admin(&actor)?;
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return Err(bad("邀请码不能为空"));
+    }
+    let row: Option<(i64, i64, i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT used,max_uses,expires_at,revoked_at FROM invites WHERE code=?1",
+            [trimmed],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((used, max_uses, expires_at, revoked_at)) = row else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "邀请码不存在".into()));
+    };
+    let now = now_ms();
+    let already_inactive = revoked_at.is_some() || used >= max_uses || expires_at <= now;
+    if revoked_at.is_none() {
+        tx.execute(
+            "UPDATE invites SET revoked_at=?1, expires_at=MIN(expires_at,?1) WHERE code=?2",
+            params![now, trimmed],
+        )?;
+    }
+    tx.commit()?;
+    Ok(Json(json!({
+        "ok": true,
+        "code": trimmed,
+        "status": "revoked",
+        "already_inactive": already_inactive,
+    })))
+}
+
+fn ensure_invite_revoked_column(conn: &Connection) -> rusqlite::Result<()> {
+    let mut st = conn.prepare("PRAGMA table_info(invites)")?;
+    let has_col = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == "revoked_at");
+    if !has_col {
+        conn.execute("ALTER TABLE invites ADD COLUMN revoked_at INTEGER", [])?;
+    }
+    Ok(())
 }
 
 const CAPSULE_SELECT: &str = "SELECT c.id,c.no,c.from_user,fu.display_name,c.to_user,tu.display_name,c.title,c.body,c.project_remote,c.task_title,c.status,c.created_at,c.updated_at,
@@ -756,6 +866,8 @@ fn app(hub: Hub) -> Router {
         .route("/api/me", get(me))
         .route("/api/contacts", get(contacts))
         .route("/api/invites", get(list_invites).post(create_invite))
+        .route("/api/invites/{code}", delete(revoke_invite))
+        .route("/api/invites/{code}/revoke", post(revoke_invite))
         .route("/api/capsules", get(list_capsules).post(create_capsule))
         .route("/api/capsules/{id}", get(get_capsule))
         .route("/api/capsules/{id}/status", post(capsule_status))
@@ -845,7 +957,7 @@ mod tests {
     fn single_use_invite_rolls_back_and_has_one_winner() {
         let h = hub();
         seed(&h,"owner","admin");
-        h.db().execute("INSERT INTO invites VALUES ('changeme','owner','member',1,0,?1,0)", [now_ms()+60000]).unwrap();
+        h.db().execute("INSERT INTO invites(code,created_by,role,max_uses,used,expires_at,created_at) VALUES ('changeme','owner','member',1,0,?1,0)", [now_ms()+60000]).unwrap();
         assert_eq!(create_user(&h,&signup("owner"),false).unwrap_err().0,StatusCode::CONFLICT);
         let workers = ["alice","bob"].map(|name| {
             let h = h.clone();
@@ -1152,5 +1264,90 @@ mod tests {
         let evs = events(State(h.clone()), alice, Query(AfterQuery { after: Some(0) })).await.unwrap();
         assert_eq!(evs["events"].as_array().unwrap().len(), 1);
         assert_eq!(evs["events"][0]["kind"], "feishu_doc_event");
+    }
+
+    #[tokio::test]
+    async fn invite_lifecycle_create_list_revoke_and_legacy_migration() {
+        // 1. 旧库缺少 revoked_at 列时自动幂等升级
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE invites (
+                   code TEXT PRIMARY KEY, created_by TEXT NOT NULL, role TEXT NOT NULL, max_uses INTEGER NOT NULL,
+                   used INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        ensure_invite_revoked_column(&legacy).unwrap();
+        ensure_invite_revoked_column(&legacy).unwrap();
+
+        // 2. 权限与参数校验
+        let h = hub();
+        let admin = seed(&h, "owner", "admin");
+        let member = seed(&h, "alice", "member");
+        assert_eq!(
+            create_invite(State(h.clone()), member.clone(), Json(InviteReq { role: "member".into(), max_uses: 1, ttl_hours: 24 }))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 0, ttl_hours: 24 }))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 5, ttl_hours: 1000 }))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // 3. 创建、列表查询与作废
+        let created = create_invite(State(h.clone()), admin.clone(), Json(InviteReq { role: "member".into(), max_uses: 3, ttl_hours: 48 }))
+            .await
+            .unwrap();
+        let code = created["invite"]["code"].as_str().unwrap().to_string();
+        assert_eq!(created["invite"]["status"], "active");
+        assert_eq!(created["invite"]["created_by_name"], "owner");
+
+        let listed = list_invites(State(h.clone()), admin.clone()).await.unwrap();
+        assert_eq!(listed["invites"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["invites"][0]["code"], code);
+        assert_eq!(listed["invites"][0]["status"], "active");
+
+        // 非管理员不可作废
+        assert_eq!(
+            revoke_invite(State(h.clone()), member, Path(code.clone())).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        // 管理员作废成功，且无法再用于注册
+        let revoked = revoke_invite(State(h.clone()), admin.clone(), Path(code.clone())).await.unwrap();
+        assert_eq!(revoked["status"], "revoked");
+        assert_eq!(revoked["already_inactive"], false);
+
+        let reg_req: SetupReq = serde_json::from_value(json!({
+            "username": "newbie",
+            "password": "changeme",
+            "invite_code": code,
+        }))
+        .unwrap();
+        assert_eq!(register(State(h.clone()), Json(reg_req)).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        let listed_after = list_invites(State(h.clone()), admin.clone()).await.unwrap();
+        assert_eq!(listed_after["invites"][0]["status"], "revoked");
+        assert!(listed_after["invites"][0]["revoked_at"].as_i64().is_some());
+
+        // 重复作废幂等返回 already_inactive=true，不存在返回 404
+        let again = revoke_invite(State(h.clone()), admin.clone(), Path(code)).await.unwrap();
+        assert_eq!(again["already_inactive"], true);
+        assert_eq!(
+            revoke_invite(State(h), admin, Path("NO_SUCH_CODE".into())).await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
     }
 }
