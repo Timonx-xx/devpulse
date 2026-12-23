@@ -26,8 +26,13 @@ cd apps/desktop && pnpm tauri build --bundles app,dmg
 ```
 
 ## 团队中心
+Docker Compose 部署（推荐，完整教程见 [hub-deploy.md](hub-deploy.md)）：
+```bash
+docker compose up -d --build
+```
+裸机单二进制运行：
 ```bash
 cargo build -p devpulse-hub --release
 ./target/release/devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data
 ```
-首次在桌面端“团队 → 初始化中心”创建管理员，再在“通讯录”生成邀请码给同事。
+首次在桌面端「团队 → 初始化中心」创建管理员，再在「团队 → 邀请码」生成邀请码给同事，或在「通讯录」管理成员。

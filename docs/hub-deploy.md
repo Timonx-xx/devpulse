@@ -1,0 +1,178 @@
+# DevPulse Hub 部署与管理教程
+
+DevPulse Hub 是 DevPulse v2 的自托管团队中心（单 Rust 二进制 + SQLite WAL），提供账号与权限、邀请码、通讯录在线状态、`#H-xx` 协作胶囊接力与团队任务动态同步。
+
+Hub **不存储代码、不存储会话内容、不代理个人模型订阅**，仅保存账号、邀请码、协作胶囊与任务元数据。
+
+---
+
+## 1. Docker Compose 快速部署（推荐）
+
+前置要求：服务器已安装 Docker Engine 24+ 与 Docker Compose v2（`docker compose version`）。
+
+### 1.1 拉取代码并启动
+在仓库根目录（`v2-rust` 分支）执行：
+
+```bash
+docker compose up -d --build
+```
+
+默认配置：
+- 监听地址：容器内 `0.0.0.0:7878`，映射到宿主机 `7878` 端口（可通过 `DEVPULSE_HUB_PORT` 调整）。
+- 数据持久化：挂载命名卷 `devpulse-hub-data` 到容器内 `/data`，数据库文件为 `/data/hub.db`（WAL 模式）。
+- 运行身份：容器内以非 root 用户 `devpulse`（UID/GID `10001`）运行，并支持 `SIGTERM` 优雅退出。
+- 健康检查：容器内置 `/usr/local/bin/devpulse-hub --healthcheck`，每 30 秒探测 `GET /api/health`。
+
+### 1.2 验证服务就绪
+```bash
+docker compose ps
+curl -s http://127.0.0.1:7878/api/health
+```
+
+正常返回示例（首次部署 `initialized` 为 `false`）：
+```json
+{"initialized":false,"ok":true,"service":"devpulse-hub","version":"0.1.0"}
+```
+
+### 1.3 常用自定义项
+
+#### 修改对外端口或使用宿主机目录挂载
+通过环境变量调整宿主机端口：
+```bash
+DEVPULSE_HUB_PORT=17878 docker compose up -d
+```
+
+若偏好将 SQLite 数据直接落在宿主机目录（例如 `./hub-data`），先设置目录归属，再把 `docker-compose.yml` 中的 `devpulse-hub-data:/data` 改为 `./hub-data:/data`：
+```bash
+mkdir -p ./hub-data
+sudo chown -R 10001:10001 ./hub-data
+docker compose up -d
+```
+
+#### 构建镜像源 / 指定 Rust 镜像
+`Dockerfile` 默认基于 `rust:1-bookworm`（需 Rust 1.95+）与 `debian:bookworm-slim`，内网或镜像加速环境可通过 `--build-arg` 覆盖：
+```bash
+docker build \
+  --build-arg RUST_IMAGE=rust:1-bookworm \
+  --build-arg RUNTIME_IMAGE=debian:bookworm-slim \
+  -t devpulse-hub:local .
+```
+
+#### 环境变量一览
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DEVPULSE_HUB_LISTEN` | `0.0.0.0:7878` | 监听地址与端口（CLI `--listen` 优先级更高） |
+| `DEVPULSE_HUB_DATA` | `/data`（裸机默认 `./hub-data`） | SQLite 数据目录（CLI `--data` 优先级更高） |
+| `DEVPULSE_HUB_PORT` | `7878` | `docker-compose.yml` 宿主机映射端口 |
+| `TZ` | `Asia/Shanghai` | 容器时区 |
+| `DEVPULSE_HUB_FEISHU_APP_ID` | 空 | 可选：团队版飞书应用 App ID |
+| `DEVPULSE_HUB_FEISHU_APP_SECRET` | 空 | 可选：团队版飞书应用 App Secret |
+| `DEVPULSE_HUB_FEISHU_VERIFICATION_TOKEN` | 空 | 可选：飞书事件回调校验 Token |
+| `DEVPULSE_HUB_FEISHU_ENCRYPT_KEY` | 空 | 可选：飞书事件回调签名密钥 |
+
+> 如需启用飞书团队回调环境变量，请写入服务器本地 `.env` 并取消 `docker-compose.yml` 中对应行的注释，**切勿将真实密钥提交到 Git**。
+
+---
+
+## 2. 二进制裸机部署（可选）
+
+如果服务器不方便运行 Docker，可直接编译单二进制：
+
+```bash
+cargo build -p devpulse-hub --release
+./target/release/devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data
+```
+
+可配合 `systemd` 托管（收到 `SIGTERM` 会自动优雅退出并完成连接收尾）。
+
+---
+
+## 3. HTTPS 反向代理（公网 / 跨网段推荐）
+
+局域网内可直接填写 `http://<服务器IP>:7878`；若经公网访问，建议前置 Nginx / Caddy 提供 HTTPS，并将 Hub 仅绑定到本机（如 `127.0.0.1:7878:7878`）。
+
+Caddy 示例（自动签发证书）：
+```caddyfile
+hub.example.com {
+    reverse_proxy 127.0.0.1:7878
+}
+```
+
+Nginx 示例：
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name hub.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:7878;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+---
+
+## 4. 首次初始化与管理员日常管理
+
+所有管理操作均可直接在 DevPulse 桌面端完成，无需登录服务器操作数据库。
+
+### 4.1 首次初始化（创建首个管理员）
+1. 打开 DevPulse 桌面端，进入左侧 **团队** 页。
+2. 切换到 **初始化中心** 标签。
+3. 填写团队中心地址（如 `http://192.168.1.10:7878` 或 `https://hub.example.com`）、用户名、显示名和密码（至少 6 位），点击 **连接**。
+4. 首位初始化用户自动获得 **管理员** 角色；此后 `/api/setup` 自动锁定，其他成员只能通过邀请码注册。
+
+### 4.2 邀请码管理（团队 → 邀请码）
+管理员登录后，顶栏会出现 **邀请码** 标签页（或在「通讯录」右上角点 **管理邀请码**）：
+- **生成邀请码**：选择分配角色（普通成员 / 管理员）、设置可用次数（`1–100`，支持 1/5/10 快捷预设）与有效期（`1–720` 小时即最长 30 天，支持 1 小时/24 小时/3 天/7 天/30 天快捷预设），点击生成后自动复制到剪贴板。
+- **邀请码列表**：查看全部邀请码及其状态（`有效` / `已用完` / `已过期` / `已作废`）、已用次数、创建人与有效期，支持按状态筛选及一键复制。
+- **作废邀请码**：对不再需要的有效邀请码点击 **作废**，确认后立即失效，无法再用于注册。
+
+新成员在桌面端 **团队 → 邀请码加入** 输入团队中心地址、邀请码、用户名、显示名和密码即可加入。
+
+### 4.3 成员管理（团队 → 通讯录）
+管理员在通讯录中可对其他成员直接执行以下操作（不允许修改或注销自己）：
+- **角色调整（设为管理员 / 改为成员）**：立即生效并强制该成员所有设备重新登录；降级为普通成员时，其此前签发的有效邀请码自动作废。
+- **停用 / 启用**：停用后立即踢下线、拒绝登录与接收胶囊、从团队任务隐藏并作废其签发的有效邀请码；后续可随时点击 **启用** 恢复账号。
+- **吊销令牌**：保持账号启用，但强制该成员所有已登录设备重新认证。
+- **注销**：永久删除该成员账号，并清理其登录令牌、同步任务、待投递提醒与飞书绑定，同时作废其签发的有效邀请码（操作不可恢复；历史 `#H-xx` 协作胶囊完整保留，对方名字显示为「已注销成员」；原用户名可重新注册）。
+
+---
+
+## 5. 升级与备份
+
+### 备份数据库
+SQLite 使用 WAL 模式，建议在容器停止时备份，或使用 `sqlite3` 在线热备（避免直接拷走不完整的 `-wal` 文件）：
+
+```bash
+# 方式 A：短暂停机备份命名卷
+docker compose stop devpulse-hub
+docker run --rm \
+  -v "$(basename "$PWD")_devpulse-hub-data:/data:ro" \
+  -v "$PWD/backups:/backup" \
+  debian:bookworm-slim \
+  tar czf "/backup/hub-$(date +%Y%m%d-%H%M%S).tar.gz" -C /data .
+docker compose start devpulse-hub
+```
+
+### 升级版本
+```bash
+git pull
+docker compose up -d --build
+```
+Hub 启动时会自动对旧版 `hub.db` 执行无损兼容补列（如 `capsules.context_json`、`invites.revoked_at`），无需手工执行迁移脚本。
+
+---
+
+## 6. 常见问题
+
+| 现象 | 排查与处理 |
+| --- | --- |
+| 容器启动报 `Permission denied` 无法写入 `/data` | 使用宿主机目录挂载时，执行 `sudo chown -R 10001:10001 ./hub-data`（容器以 UID `10001` 运行） |
+| 桌面端提示「无法连接团队中心」 | 确认服务器防火墙已放行 `7878` 端口，并在宿主机 `curl http://127.0.0.1:7878/api/health` 验证 |
+| 登录连续失败后提示 429 | 同一用户名 60 秒固定窗口内最多允许失败 5 次，等待窗口结束即可重试 |
+| 成员被误停用 | 管理员在 **团队 → 通讯录** 点击该成员行的 **启用**，成员重新登录即可 |
+| 全部管理员忘记密码 | 在宿主机备份 `hub.db` 后如需重置，清空 `/data/hub.db*` 重启容器再重新初始化 |
