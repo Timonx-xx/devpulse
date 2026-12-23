@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, errText } from "./api";
+import { api, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
 
 export type View =
   | {
@@ -47,6 +47,12 @@ interface State {
   toasts: Toast[];
   engineMessage: string | null;
   feishuMentions: number;
+  updateCheck: UpdateCheckResult | null;
+  updateChecking: boolean;
+  updateError: string | null;
+  updateInstalling: boolean;
+  updateProgress: UpdateProgress | null;
+  updateBannerHidden: boolean;
 }
 
 let state: State = {
@@ -64,6 +70,12 @@ let state: State = {
   toasts: [],
   engineMessage: null,
   feishuMentions: 0,
+  updateCheck: null,
+  updateChecking: false,
+  updateError: null,
+  updateInstalling: false,
+  updateProgress: null,
+  updateBannerHidden: false,
 };
 const subs = new Set<() => void>();
 
@@ -134,6 +146,69 @@ export const actions = {
   },
   async refreshFeishuMentions() {
     try { set({ feishuMentions: await api.feishuMentionCount() }); } catch { /* 静默 */ }
+  },
+  setUpdateProgress(updateProgress: UpdateProgress | null) {
+    set({ updateProgress });
+  },
+  async checkUpdate(silent = false): Promise<UpdateCheckResult | null> {
+    if (state.updateChecking) return state.updateCheck;
+    set({ updateChecking: true, updateError: null });
+    try {
+      const res = await api.updateCheck();
+      set({
+        updateCheck: res,
+        updateChecking: false,
+        updateError: null,
+        updateBannerHidden: silent ? state.updateBannerHidden : false,
+      });
+      if (!silent) {
+        if (res.has_update && res.latest) {
+          toast("发现新版本", `${res.latest.tag_name} 已可更新`, "info");
+        } else {
+          toast("已是最新版本", `当前为 DevPulse ${res.current_version}`, "success");
+        }
+      }
+      return res;
+    } catch (e) {
+      const msg = errText(e);
+      set({ updateChecking: false, updateError: msg });
+      if (!silent) toastError(e, "检查更新失败");
+      return null;
+    }
+  },
+  async installUpdate() {
+    if (state.updateInstalling) return;
+    set({
+      updateInstalling: true,
+      updateProgress: { stage: "checking", downloaded: 0, total: null, percent: null, message: "正在准备下载更新…" },
+    });
+    try {
+      const res = await api.updateDownloadInstall();
+      toast("更新已就绪", res.message, "success");
+      set({
+        updateInstalling: false,
+        updateProgress: {
+          stage: "ready",
+          downloaded: state.updateProgress?.total ?? 0,
+          total: state.updateProgress?.total ?? null,
+          percent: 100,
+          message: res.message,
+        },
+      });
+    } catch (e) {
+      toastError(e, "安装更新失败");
+      set({ updateInstalling: false, updateProgress: null });
+    }
+  },
+  async dismissUpdate(persist = false) {
+    const tag = state.updateCheck?.latest?.tag_name;
+    set((s) => ({
+      updateBannerHidden: true,
+      updateCheck: persist && s.updateCheck ? { ...s.updateCheck, dismissed: true } : s.updateCheck,
+    }));
+    if (persist && tag) {
+      await api.updateDismiss(tag).catch(() => {});
+    }
   },
   /** 多设备同步完成：刷新列表并丢弃可能过期的详情缓存。 */
   async onSynced() {

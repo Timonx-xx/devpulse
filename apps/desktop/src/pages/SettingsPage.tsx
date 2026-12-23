@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type AppInfo, type CodexProbe, type EngineSettings, type MigrationReport, type StorageInfo } from "../api";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { api, formatBytes, timeAgo, type AppInfo, type CodexProbe, type EngineSettings, type MigrationReport, type StorageInfo, type UpdateConfig } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { setTheme, useTheme, type ThemePref } from "../theme";
 import { Group, Row } from "../components/Form";
 import { Icon, type IconName } from "../components/Icon";
+import { Markdown } from "../components/Markdown";
 import { ModelPicker } from "../components/ModelPicker";
 import { confirmDialog } from "../components/Modals";
 import { Toolbar } from "../components/Toolbar";
@@ -27,16 +29,10 @@ const PANES: [Pane, string, IconName][] = [
 ];
 let lastPane: Pane = "general";
 
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
 export function SettingsPage({ initial }: { initial?: string }) {
   const [pane, setPane] = useState<Pane>(() => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : lastPane));
   const [s, setS] = useState<EngineSettings | null>(null);
+  const hasUpdate = useStore((st) => Boolean(st.updateCheck?.has_update));
   const saved = useRef("");
   useEffect(() => {
     api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
@@ -65,7 +61,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
       <div className="set">
         <nav className="set-nav" aria-label="设置分类">
           {PANES.map(([k, label, icon]) => (
-            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => { lastPane = k; setPane(k); }}><Icon name={icon} /><span className="nav-l">{label}</span></button>
+            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => { lastPane = k; setPane(k); }}><Icon name={icon} /><span className="nav-l">{label}</span>{k === "about" && hasUpdate && <span className="dot dot-w" />}</button>
           ))}
         </nav>
         <div className="set-body" key={pane}><div className="set-form"><h2>{PANES.find((p) => p[0] === pane)![1]}</h2>{view[pane]}</div></div>
@@ -317,15 +313,177 @@ function Storage() {
 
 function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   const [info, setInfo] = useState<AppInfo | null>(null);
-  useEffect(() => { api.appInfo().then(setInfo).catch(toastError); }, []);
+  const [cfg, setCfg] = useState<UpdateConfig | null>(null);
+  const [repoInput, setRepoInput] = useState("");
+  const [savingRepo, setSavingRepo] = useState(false);
+  const [showNotes, setShowNotes] = useState(false);
+
+  const check = useStore((s) => s.updateCheck);
+  const checking = useStore((s) => s.updateChecking);
+  const checkErr = useStore((s) => s.updateError);
+  const installing = useStore((s) => s.updateInstalling);
+  const progress = useStore((s) => s.updateProgress);
+
+  useEffect(() => {
+    api.appInfo().then(setInfo).catch(toastError);
+    api.updateConfig().then((c) => {
+      setCfg(c);
+      setRepoInput(c.repo);
+    }).catch(toastError);
+  }, []);
+
+  const saveConfig = async (nextRepo: string, nextPre?: boolean) => {
+    setSavingRepo(true);
+    try {
+      const updated = await api.updateSaveConfig({
+        repo: nextRepo,
+        include_prerelease: nextPre ?? cfg?.include_prerelease,
+      });
+      setCfg(updated);
+      setRepoInput(updated.repo);
+      toast("更新源已保存", updated.repo, "success");
+      await actions.checkUpdate(false);
+    } catch (e) {
+      toastError(e, "保存更新源失败");
+    } finally {
+      setSavingRepo(false);
+    }
+  };
+
+  const latest = check?.latest ?? null;
+  const pct = progress?.percent != null ? Math.round(progress.percent) : null;
+  const versionLabel = info
+    ? `DevPulse ${info.version}${info.build_tag ? ` (${info.build_tag})` : info.build_commit ? ` (${info.build_commit})` : ""}`
+    : "—";
+
+  const statusText = checking
+    ? "正在检查 GitHub Release…"
+    : checkErr
+      ? <span className="bad">{checkErr}</span>
+      : !check
+        ? "尚未检查"
+        : check.has_update && latest
+          ? <><span className="dot dot-w" />发现新版本 {latest.tag_name}</>
+          : <><span className="dot dot-ok" />已是最新版本</>;
+
+  const statusDesc = check
+    ? `上次检查：${timeAgo(check.checked_at)} · 仓库 ${check.repo}`
+    : cfg
+      ? `将从 GitHub Release（${cfg.repo}）检查更新`
+      : undefined;
+
+  const repoDirty = cfg != null && repoInput.trim() !== cfg.repo;
+  const isCustomRepo = cfg != null && cfg.repo !== cfg.default_repo;
+
   return (
-    <Group note="数据保存在本机。连接团队中心后只同步任务状态摘要，代码与会话内容留在执行设备上。">
-      <Row label="版本">{info ? `DevPulse ${info.version}` : "—"}</Row>
-      <Row label="数据目录">
-        <code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code>
-        <button className="btn small" onClick={onOpenStorage}>更改/迁移…</button>
-      </Row>
-      <Row label="设备 ID"><code className="clip" title={info?.device_id}>{info?.device_id ?? "—"}</code></Row>
-    </Group>
+    <>
+      <Group title="版本与更新">
+        <Row label="当前版本" desc={statusDesc}>
+          <span>{versionLabel}</span>
+          <button className="btn small" disabled={checking || installing} onClick={() => actions.checkUpdate(false)}>
+            {checking ? <><span className="spin" />检查中…</> : "检查更新"}
+          </button>
+        </Row>
+        <Row label="更新状态">
+          {statusText}
+        </Row>
+        {check?.has_update && latest && (
+          <div className="fr stack update-card">
+            <div className="update-card-h">
+              <div className="update-line">
+                <strong>{latest.name || latest.tag_name}</strong>
+                <span className="pill">{latest.tag_name}</span>
+                {latest.prerelease && <span className="pill s-attention">预发布</span>}
+              </div>
+              <div className="update-actions">
+                {latest.asset ? (
+                  <button className="btn small primary" disabled={installing} onClick={() => actions.installUpdate()}>
+                    {installing ? "更新中…" : "一键下载并安装更新"}
+                  </button>
+                ) : (
+                  <button className="btn small primary" onClick={() => openUrl(latest.html_url).catch(toastError)}>
+                    <Icon name="external" size={14} />前往发布页下载
+                  </button>
+                )}
+                <button className="btn small" onClick={() => setShowNotes((v) => !v)}>
+                  {showNotes ? "收起说明" : "更新说明"}
+                </button>
+                <button className="link" onClick={() => openUrl(latest.html_url).catch(toastError)}>
+                  GitHub Release
+                </button>
+              </div>
+            </div>
+            <small className="muted">
+              {latest.asset
+                ? `匹配安装包：${latest.asset.name}（${formatBytes(latest.asset.size)}${latest.asset.sha256 ? " · 自动校验 SHA-256" : ""}）`
+                : "该版本暂未附带当前系统架构的安装包，请点击“前往发布页下载”。"}
+            </small>
+            {installing && progress && (
+              <div className="update-prog-wrap">
+                <div className="update-prog">
+                  <i style={{ width: `${pct ?? 18}%` }} />
+                </div>
+                <small className="muted">
+                  {progress.message}
+                  {pct != null ? ` ${pct}%` : ""}
+                  {progress.total ? `（${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}）` : ""}
+                </small>
+              </div>
+            )}
+            {showNotes && (
+              <div className="update-notes compact">
+                <Markdown text={latest.body?.trim() || "该版本未提供文字更新说明。"} />
+              </div>
+            )}
+          </div>
+        )}
+      </Group>
+
+      <Group title="更新源" note={`默认仓库为 ${cfg?.default_repo ?? "Timonx-xx/devpulse"}，支持填写 owner/repo 或 GitHub 仓库链接。`}>
+        <Row stack label="GitHub Release 仓库">
+          <div className="update-repo-row">
+            <input
+              className="input"
+              aria-label="GitHub Release 仓库"
+              value={repoInput}
+              placeholder={cfg?.default_repo ?? "Timonx-xx/devpulse"}
+              onChange={(e) => setRepoInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !savingRepo && repoDirty) saveConfig(repoInput);
+              }}
+            />
+            <button className="btn small primary" disabled={savingRepo || !repoDirty} onClick={() => saveConfig(repoInput)}>
+              {savingRepo ? "保存中…" : "保存"}
+            </button>
+            {isCustomRepo && (
+              <button className="btn small" disabled={savingRepo} onClick={() => saveConfig(cfg.default_repo)}>
+                恢复默认
+              </button>
+            )}
+          </div>
+        </Row>
+        <label className="fr">
+          <div className="fr-t">
+            接收预发布版本（Pre-release）
+            <small>当前 v2-rust 测试包以预发布形式发布，关闭后仅检查正式版</small>
+          </div>
+          <input
+            type="checkbox"
+            className="switch"
+            disabled={savingRepo || !cfg}
+            checked={cfg?.include_prerelease ?? true}
+            onChange={(e) => cfg && saveConfig(cfg.repo, e.target.checked)}
+          />
+        </label>
+      </Group>
+
+      <Group title="本机信息" note="数据保存在本机。连接团队中心后只同步任务状态摘要，代码与会话内容留在执行设备上。">
+        <Row label="数据目录">
+          <code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code>
+          <button className="btn small" onClick={onOpenStorage}>更改/迁移…</button>
+        </Row>
+        <Row label="设备 ID"><code className="clip" title={info?.device_id}>{info?.device_id ?? "—"}</code></Row>
+      </Group>
+    </>
   );
 }

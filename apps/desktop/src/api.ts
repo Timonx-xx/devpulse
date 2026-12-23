@@ -141,7 +141,14 @@ export interface SyncStatus {
   devices: Record<string, { seq: number; name: string; last_push_at: number }>;
 }
 export interface SyncReport { pushed: number; applied: number; kept_local: number; rejected: number; warnings: string[] }
-export interface AppInfo { version: string; device_id: string; data_dir: string; os: string }
+export interface AppInfo {
+  version: string;
+  build_tag?: string | null;
+  build_commit?: string | null;
+  device_id: string;
+  data_dir: string;
+  os: string;
+}
 export interface DataDirUsage {
   total_bytes: number;
   total_files: number;
@@ -170,6 +177,57 @@ export interface MigrationReport {
   rewritten_sessions: number;
   repaired_worktrees: number;
   warnings: string[];
+}
+
+export interface UpdateConfig {
+  repo: string;
+  default_repo: string;
+  include_prerelease: boolean;
+  dismissed_tag: string | null;
+}
+export interface UpdateAsset {
+  name: string;
+  size: number;
+  download_url: string;
+  content_type: string | null;
+  sha256: string | null;
+}
+export interface ReleaseInfo {
+  tag_name: string;
+  version: string;
+  name: string;
+  body: string;
+  html_url: string;
+  published_at: string | null;
+  prerelease: boolean;
+  asset: UpdateAsset | null;
+}
+export interface UpdateCheckResult {
+  current_version: string;
+  current_tag: string | null;
+  current_commit: string | null;
+  repo: string;
+  include_prerelease: boolean;
+  has_update: boolean;
+  dismissed: boolean;
+  checked_at: number;
+  latest: ReleaseInfo | null;
+}
+export interface UpdateProgress {
+  stage: "checking" | "downloading" | "verifying" | "installing" | "ready" | "error" | string;
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  message: string;
+}
+export interface InstallUpdateResult {
+  tag_name: string;
+  file_path: string;
+  sha256: string;
+  verified: boolean;
+  action: "installer_launched" | "relaunching" | "opened" | string;
+  message: string;
+  should_exit: boolean;
 }
 
 export type FeishuDocType = "docx" | "bitable" | "sheet" | "wiki";
@@ -353,6 +411,11 @@ export const api = {
   }) => invoke<PdsMcpConfigView>("pds_mcp_save_config", { req }),
   pdsMcpTestConnection: () => invoke<PdsTestResult>("pds_mcp_test_connection"),
   pdsMcpOpenEnvSettings: () => invoke<string>("pds_mcp_open_env_settings"),
+  updateConfig: () => invoke<UpdateConfig>("update_config"),
+  updateSaveConfig: (req: { repo: string; include_prerelease?: boolean }) => invoke<UpdateConfig>("update_save_config", { req }),
+  updateDismiss: (tag?: string | null) => invoke<void>("update_dismiss", { tag: tag ?? null }),
+  updateCheck: () => invoke<UpdateCheckResult>("update_check"),
+  updateDownloadInstall: () => invoke<InstallUpdateResult>("update_download_install"),
 };
 
 export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn> {
@@ -396,6 +459,18 @@ export function sameRemoteUrl(a?: string | null, b?: string | null): boolean {
   const cb = canonicalRemote(b);
   if (ca && cb) return ca === cb;
   return a.trim() === b.trim();
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx++;
+  }
+  return `${value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
 }
 
 export function timeAgo(ms: number): string {

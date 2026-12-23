@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, onEngineEvent, type StorageInfo } from "./api";
+import { api, onEngineEvent, type StorageInfo, type UpdateProgress } from "./api";
 import { actions, dismissToast, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
@@ -15,6 +15,7 @@ import { FeishuPage } from "./pages/FeishuPage";
 import { TeamPage } from "./pages/TeamPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { ModalHost } from "./components/Modals";
+import { UpdateBanner } from "./components/UpdateBanner";
 
 export default function App() {
   const view = useStore((s) => s.view);
@@ -47,6 +48,13 @@ export default function App() {
     const unFeishuNotify = listen<{ title: string; body?: string }>("dp-feishu-notify", (ev) => {
       toast(ev.payload.title, ev.payload.body, "info");
     });
+    const unUpdateProgress = listen<UpdateProgress>("dp-update-progress", (ev) => {
+      actions.setUpdateProgress(ev.payload);
+    });
+    // 启动后异步检查一次 GitHub Release 更新，网络不可达时静默忽略
+    const updateTimer = setTimeout(() => {
+      actions.checkUpdate(true).catch(() => {});
+    }, 1500);
     // 团队中心事件轮询：新胶囊 / 回复 / 状态变化提醒
 
     const poll = async () => {
@@ -70,6 +78,8 @@ export default function App() {
       unSync.then((f) => f());
       unFeishu.then((f) => f());
       unFeishuNotify.then((f) => f());
+      unUpdateProgress.then((f) => f());
+      clearTimeout(updateTimer);
       clearInterval(timer);
     };
   }, []);
@@ -120,6 +130,7 @@ export default function App() {
             <button className="btn small" onClick={() => { localStorage.setItem("dp.dismissCDrive", storageWarn.data_dir); setStorageWarn(null); }}>暂不提示</button>
           </div>
         )}
+        <UpdateBanner />
         {page}
       </section>
       <SideResizer />
