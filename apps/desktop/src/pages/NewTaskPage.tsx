@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type CodexProbe, type DocsState, type KbEntry } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
@@ -30,12 +31,14 @@ export function NewTaskPage({
   initialPrompt,
   initialBaseRef,
   fromCapsule,
+  fromFeishu,
 }: {
   initialProject?: string;
   initialScratch?: boolean;
   initialPrompt?: string;
   initialBaseRef?: string;
   fromCapsule?: { no: number; title: string; note?: string };
+  fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; itemType: string };
 }) {
   const projects = useStore((s) => s.projects);
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
@@ -84,7 +87,7 @@ export function NewTaskPage({
       localStorage.setItem("dp.lastProject", projectId);
       const d = await api.createTask(
         {
-          title: fromCapsule ? `#H-${fromCapsule.no} ${fromCapsule.title}` : null,
+          title: fromCapsule ? `#H-${fromCapsule.no} ${fromCapsule.title}` : fromFeishu ? fromFeishu.title : null,
           project_id: scratch ? null : projectId,
           scratch,
           in_place: inPlace,
@@ -93,6 +96,9 @@ export function NewTaskPage({
         prompt,
         att.list.map((a) => a.path),
       );
+      if (fromFeishu) {
+        await api.feishuSetItemStatus(fromFeishu.itemId, "converted", d.task.id).catch(() => {});
+      }
       await actions.refresh();
       actions.go({ kind: "task", id: d.task.id });
     } catch (e) {
@@ -136,6 +142,15 @@ export function NewTaskPage({
               {fromCapsule.note && <span className="muted"> — {fromCapsule.note}</span>}
             </span>
             {baseRef && !inPlace && <button className="btn small" onClick={() => setBaseRef(null)}>改用当前 HEAD</button>}
+          </div>
+        )}
+        {fromFeishu && (
+          <div className="banner info">
+            <Icon name="link" />
+            <span className="banner-t">
+              来自飞书文档 <b>{fromFeishu.bindingTitle}</b> · {fromFeishu.title}（已自动附带原文链接与上下文，创建任务后自动关联状态）
+            </span>
+            <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
           </div>
         )}
         {docs && !docs.has_docs_dir && (

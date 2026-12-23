@@ -11,6 +11,7 @@ import { OverviewPage } from "./pages/OverviewPage";
 import { GitPage } from "./pages/GitPage";
 import { DocsPage } from "./pages/DocsPage";
 import { CapsulesPage } from "./pages/CapsulesPage";
+import { FeishuPage } from "./pages/FeishuPage";
 import { TeamPage } from "./pages/TeamPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { ModalHost } from "./components/Modals";
@@ -29,6 +30,10 @@ export default function App() {
     actions.refresh().catch(() => {});
     const un = onEngineEvent(actions.handle);
     const unSync = listen("dp-sync", () => { pulse({ kind: "sync" }); return actions.onSynced().catch(() => {}); });
+    const unFeishu = listen("dp-feishu-updated", () => actions.refreshFeishuMentions());
+    const unFeishuNotify = listen<{ title: string; body?: string }>("dp-feishu-notify", (ev) => {
+      toast(ev.payload.title, ev.payload.body, "info");
+    });
     // 团队中心事件轮询：新胶囊 / 回复 / 状态变化提醒
 
     const poll = async () => {
@@ -50,6 +55,8 @@ export default function App() {
     return () => {
       un.then((f) => f());
       unSync.then((f) => f());
+      unFeishu.then((f) => f());
+      unFeishuNotify.then((f) => f());
       clearInterval(timer);
     };
   }, []);
@@ -60,7 +67,7 @@ export default function App() {
       page = <TaskPage key={view.id} taskId={view.id} />;
       break;
     case "new":
-      page = <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.baseRef}-${view.fromCapsule?.no}-${view.prompt?.slice(0, 32)}`} initialPrompt={view.prompt} initialProject={view.projectId} initialScratch={view.scratch} initialBaseRef={view.baseRef} fromCapsule={view.fromCapsule} />;
+      page = <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.baseRef}-${view.fromCapsule?.no}-${view.fromFeishu?.itemId}-${view.prompt?.slice(0, 32)}`} initialPrompt={view.prompt} initialProject={view.projectId} initialScratch={view.scratch} initialBaseRef={view.baseRef} fromCapsule={view.fromCapsule} fromFeishu={view.fromFeishu} />;
       break;
     case "overview":
       page = <OverviewPage />;
@@ -73,6 +80,9 @@ export default function App() {
       break;
     case "capsules":
       page = <CapsulesPage />;
+      break;
+    case "feishu":
+      page = <FeishuPage key={view.projectId} initialProject={view.projectId} />;
       break;
     case "team":
       page = <TeamPage />;

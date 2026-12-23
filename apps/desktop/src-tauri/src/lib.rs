@@ -1,5 +1,6 @@
 //! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
+mod feishu;
 mod hub;
 mod sync;
 
@@ -512,6 +513,9 @@ pub fn run() {
             let github: sync::Handle = Arc::new(devpulse_runner::sync::GithubSync::new(engine.store().clone(), &data_dir));
             sync::spawn_loop(app.handle().clone(), github.clone());
             app.manage(github);
+            let feishu_svc: feishu::Handle = Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
+            feishu::spawn_poll_loop(app.handle().clone(), feishu_svc.clone());
+            app.manage(feishu_svc);
             app.manage(AppState { engine, data_dir, hub });
             Ok(())
         })
@@ -566,6 +570,22 @@ pub fn run() {
             sync::sync_configure,
             sync::sync_disable,
             sync::sync_now,
+            feishu::feishu_config,
+            feishu::feishu_save_config,
+            feishu::feishu_test_connection,
+            feishu::feishu_oauth_start,
+            feishu::feishu_oauth_complete,
+            feishu::feishu_oauth_unbind,
+            feishu::feishu_list_bindings,
+            feishu::feishu_add_binding,
+            feishu::feishu_update_binding,
+            feishu::feishu_remove_binding,
+            feishu::feishu_list_items,
+            feishu::feishu_sync_binding,
+            feishu::feishu_sync_all,
+            feishu::feishu_prepare_task_draft,
+            feishu::feishu_set_item_status,
+            feishu::feishu_mention_count,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DevPulse")

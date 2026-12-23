@@ -6,6 +6,8 @@
 //!
 //! 运行：`devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data`
 
+mod feishu;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -75,6 +77,7 @@ const ONLINE_WINDOW_MS: i64 = 90_000;
 #[derive(Clone)]
 struct Hub {
     db: Arc<Mutex<Connection>>,
+    feishu_env: feishu::HubFeishuEnv,
 }
 
 #[derive(Debug)]
@@ -135,9 +138,13 @@ impl Hub {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(ACCESS_SCHEMA)?;
+        conn.execute_batch(feishu::FEISHU_SCHEMA)?;
         ensure_capsule_context_column(&conn)?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true)?;
-        Ok(Self { db: Arc::new(Mutex::new(conn)) })
+        Ok(Self {
+            db: Arc::new(Mutex::new(conn)),
+            feishu_env: feishu::HubFeishuEnv::from_env(),
+        })
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -345,13 +352,22 @@ async fn contacts(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     hub.auth(&headers)?;
     let db = hub.db();
     let now = now_ms();
-    let mut st = db.prepare("SELECT id,username,display_name,role,last_seen,id IN (SELECT user_id FROM disabled_users) FROM users ORDER BY display_name COLLATE NOCASE")?;
+    let mut st = db.prepare(
+        "SELECT u.id,u.username,u.display_name,u.role,u.last_seen,
+                u.id IN (SELECT user_id FROM disabled_users),
+                fb.feishu_name
+         FROM users u
+         LEFT JOIN feishu_member_bindings fb ON fb.user_id=u.id
+         ORDER BY u.display_name COLLATE NOCASE",
+    )?;
     let users: Vec<Value> = st
         .query_map([], |r| {
             let last: Option<i64> = r.get(4)?;
+            let feishu_name: Option<String> = r.get(6)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?, "username": r.get::<_, String>(1)?, "display_name": r.get::<_, String>(2)?,
                 "role": r.get::<_, String>(3)?, "disabled": r.get::<_,bool>(5)?, "last_seen": last, "online": last.is_some_and(|l| now - l < ONLINE_WINDOW_MS),
+                "feishu_bound": feishu_name.is_some(), "feishu_name": feishu_name,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -747,6 +763,11 @@ fn app(hub: Hub) -> Router {
         .route("/api/tasks/sync", post(sync_tasks))
         .route("/api/tasks", get(team_tasks))
         .route("/api/events", get(events))
+        .route("/api/feishu/capabilities", get(feishu::capabilities))
+        .route("/api/feishu/oauth/start", post(feishu::oauth_start))
+        .route("/api/feishu/oauth/callback", post(feishu::oauth_callback))
+        .route("/api/feishu/oauth/binding", get(feishu::get_binding).delete(feishu::delete_binding))
+        .route("/api/feishu/events/callback", post(feishu::events_callback))
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(hub)
 }
@@ -976,5 +997,160 @@ mod tests {
         // 详情返回完整结构（包含 diff.summary）
         let detail = get_capsule(State(h.clone()), receiver, Path(id)).await.unwrap();
         assert!(detail["capsule"]["context"]["diff"]["summary"].as_str().unwrap().contains("+hello"));
+    }
+
+    #[tokio::test]
+    async fn team_feishu_oauth_binding_and_webhook_callback_reserved_flow() {
+        let mut h = hub();
+        h.feishu_env = feishu::HubFeishuEnv {
+            app_id: Some("cli_hub_001".into()),
+            app_secret_set: true,
+            verification_token: Some("vt_secret_123".into()),
+            encrypt_key: Some("ek_secret_456".into()),
+        };
+        let alice = seed(&h, "alice", "member");
+        let bob = seed(&h, "bob", "member");
+
+        // 1. 能力声明与成员 OAuth state 签发 + 绑定
+        let caps = feishu::capabilities(State(h.clone()), alice.clone()).await.unwrap();
+        assert_eq!(caps["feishu"]["mode"], "configured");
+        let started = feishu::oauth_start(
+            State(h.clone()),
+            alice.clone(),
+            Json(feishu::StartOAuthReq { redirect_uri: "http://127.0.0.1:17879/cb".into() }),
+        )
+        .await
+        .unwrap();
+        let st = started["state"].as_str().unwrap().to_string();
+        assert!(started["authorize_url"].as_str().unwrap().contains("cli_hub_001"));
+
+        let bound = feishu::oauth_callback(
+            State(h.clone()),
+            alice.clone(),
+            Json(feishu::CompleteOAuthReq {
+                state: st.clone(),
+                open_id: "ou_alice_99".into(),
+                union_id: Some("on_a".into()),
+                tenant_key: Some("tk_1".into()),
+                feishu_name: "爱丽丝".into(),
+                avatar_url: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound["binding"]["open_id"], "ou_alice_99");
+
+        // 单次消费防重放 & 防止他人抢绑同一 open_id
+        assert!(feishu::oauth_callback(
+            State(h.clone()),
+            alice.clone(),
+            Json(feishu::CompleteOAuthReq {
+                state: st,
+                open_id: "ou_alice_99".into(),
+                union_id: None,
+                tenant_key: None,
+                feishu_name: "爱丽丝".into(),
+                avatar_url: None,
+            }),
+        )
+        .await
+        .is_err());
+
+        let bob_start = feishu::oauth_start(
+            State(h.clone()),
+            bob.clone(),
+            Json(feishu::StartOAuthReq { redirect_uri: "http://127.0.0.1:17879/cb".into() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            feishu::oauth_callback(
+                State(h.clone()),
+                bob.clone(),
+                Json(feishu::CompleteOAuthReq {
+                    state: bob_start["state"].as_str().unwrap().into(),
+                    open_id: "ou_alice_99".into(),
+                    union_id: None,
+                    tenant_key: None,
+                    feishu_name: "冒充".into(),
+                    avatar_url: None,
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+
+        // 2. Webhook 签名与 URL challenge 验证
+        let challenge_body = serde_json::to_vec(&json!({
+            "type": "url_verification",
+            "token": "vt_secret_123",
+            "challenge": "ch_xyz_789"
+        }))
+        .unwrap();
+        // 缺签名被拒
+        assert_eq!(
+            feishu::events_callback(State(h.clone()), HeaderMap::new(), axum::body::Bytes::from(challenge_body.clone()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let sign_headers = |body: &[u8]| {
+            let ts = "1735000000";
+            let nonce = "n123";
+            let mut hasher = Sha256::new();
+            hasher.update(ts.as_bytes());
+            hasher.update(nonce.as_bytes());
+            hasher.update(b"ek_secret_456");
+            hasher.update(body);
+            let sig: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            let mut hm = HeaderMap::new();
+            hm.insert("x-lark-request-timestamp", ts.parse().unwrap());
+            hm.insert("x-lark-request-nonce", nonce.parse().unwrap());
+            hm.insert("x-lark-signature", sig.parse().unwrap());
+            hm
+        };
+
+        let ch_res = feishu::events_callback(State(h.clone()), sign_headers(&challenge_body), axum::body::Bytes::from(challenge_body))
+            .await
+            .unwrap();
+        assert_eq!(ch_res["challenge"], "ch_xyz_789");
+
+        // 3. 推送文档 @提及事件：幂等去重 + 精确路由到已绑定成员的 /api/events
+        let ev_body = serde_json::to_vec(&json!({
+            "schema": "2.0",
+            "header": {
+                "event_id": "evt_10001",
+                "event_type": "drive.file.edit_v1",
+                "token": "vt_secret_123"
+            },
+            "event": {
+                "file_token": "DocTok88",
+                "title": "登录 Buglist",
+                "summary": "QA 在文档中 @ 了你",
+                "mentioned_open_ids": ["ou_alice_99"]
+            }
+        }))
+        .unwrap();
+        let r1 = feishu::events_callback(State(h.clone()), sign_headers(&ev_body), axum::body::Bytes::from(ev_body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(r1["routed"], 1);
+        assert_eq!(r1["duplicate"], false);
+
+        // 重复投递同一 event_id 幂等忽略
+        let r2 = feishu::events_callback(State(h.clone()), sign_headers(&ev_body), axum::body::Bytes::from(ev_body))
+            .await
+            .unwrap();
+        assert_eq!(r2["duplicate"], true);
+        assert_eq!(r2["routed"], 0);
+
+        // 成员事件流收到该通知
+        let evs = events(State(h.clone()), alice, Query(AfterQuery { after: Some(0) })).await.unwrap();
+        assert_eq!(evs["events"].as_array().unwrap().len(), 1);
+        assert_eq!(evs["events"][0]["kind"], "feishu_doc_event");
     }
 }

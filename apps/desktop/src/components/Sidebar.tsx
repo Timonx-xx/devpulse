@@ -32,6 +32,7 @@ export function Sidebar() {
   const briefs = useStore((s) => s.briefs);
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
+  const feishuMentions = useStore((s) => s.feishuMentions);
   const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at));
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
@@ -81,6 +82,7 @@ export function Sidebar() {
           {nav({ kind: "git" }, "代码与分支", "branch")}
           {nav({ kind: "docs" }, "项目知识库", "book")}
           {nav({ kind: "capsules" }, "协作胶囊", "relay")}
+          {nav({ kind: "feishu" }, "飞书文档", "link", feishuMentions > 0)}
           {nav({ kind: "team" }, "团队", "team")}
         </div>
         {!searching ? <div className="side-label">任务</div> : <label className="side-filter">

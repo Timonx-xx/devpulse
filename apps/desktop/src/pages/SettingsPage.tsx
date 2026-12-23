@@ -8,12 +8,13 @@ import { ModelPicker } from "../components/ModelPicker";
 import { confirmDialog } from "../components/Modals";
 import { Toolbar } from "../components/Toolbar";
 import { addProjectFlow } from "./NewTaskPage";
+import { FeishuSection } from "./FeishuSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "engine" | "prompt" | "projects" | "sync" | "about";
+type Pane = "general" | "engine" | "prompt" | "projects" | "feishu" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观", "overview"], ["engine", "执行引擎", "terminal"], ["prompt", "规范与知识库", "book"],
-  ["projects", "项目", "folder"], ["sync", "多设备同步", "device"], ["about", "关于", "alert"],
+  ["projects", "项目", "folder"], ["feishu", "飞书文档", "link"], ["sync", "多设备同步", "device"], ["about", "关于", "alert"],
 ];
 let lastPane: Pane = "general";
 
@@ -36,6 +37,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
     engine: s && <Engine s={s} save={save} />,
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
+    feishu: <FeishuSection />,
     sync: <SyncSection />,
     about: <About />,
   };

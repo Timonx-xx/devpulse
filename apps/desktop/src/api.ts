@@ -119,6 +119,51 @@ export interface SyncStatus {
 export interface SyncReport { pushed: number; applied: number; kept_local: number; rejected: number; warnings: string[] }
 export interface AppInfo { version: string; device_id: string; data_dir: string; os: string }
 
+export type FeishuDocType = "docx" | "bitable" | "sheet" | "wiki";
+export type FeishuDocKind = "buglist" | "requirement" | "doc";
+export type FeishuItemSource = "comment" | "mention" | "record" | "section";
+export type FeishuItemType = "bug" | "requirement" | "comment" | "mention";
+export type FeishuItemStatus = "open" | "converted" | "dismissed";
+
+export interface FeishuIdentity {
+  open_id: string; union_id: string | null; tenant_key: string | null;
+  name: string; avatar_url: string | null; bound_at: number;
+  token_expires_at: number | null; has_refresh_token: boolean;
+}
+export interface FeishuConfigView {
+  app_id: string; has_app_secret: boolean; api_base: string; oauth_port: number;
+  redirect_uri: string; poll_enabled: boolean; poll_interval_secs: number;
+  storage_backend: string; identity: FeishuIdentity | null;
+}
+export interface FeishuTestResult { ok: boolean; message: string; tenant_token_ok: boolean; user_bound: boolean }
+export interface FeishuOAuthStart { authorize_url: string; redirect_uri: string; state: string; expires_at: number }
+export interface FeishuBinding {
+  id: string; project_id: string; doc_url: string; doc_type: FeishuDocType; doc_token: string;
+  table_id: string | null; view_id: string | null; kind: FeishuDocKind; title: string;
+  sync_to_kb: boolean; kb_path: string | null; poll_enabled: boolean;
+  last_polled_at: number | null; last_synced_at: number | null; last_revision: string | null;
+  last_error: string | null; created_at: number; updated_at: number;
+}
+export interface FeishuItem {
+  id: string; binding_id: string; project_id: string; source_kind: FeishuItemSource; external_id: string;
+  item_type: FeishuItemType; title: string; content: string;
+  author_name: string | null; author_open_id: string | null; mentioned_me: boolean;
+  status: FeishuItemStatus; source_url: string; revision_hash: string; linked_task_id: string | null;
+  raw_meta: Record<string, any> | null; source_updated_at: number; first_seen_at: number; updated_at: number;
+}
+export interface FeishuSyncReport {
+  binding: FeishuBinding; fetched_items: number; new_items: number; changed_items: number;
+  new_mentions: FeishuItem[]; kb_synced: boolean; kb_path: string | null;
+}
+export interface FeishuTaskDraft {
+  item_id: string; project_id: string; title: string; prompt: string;
+  source_url: string; binding_title: string; item_type: FeishuItemType;
+}
+export interface HubFeishuCapabilities {
+  mode: string; app_id_configured: boolean; oauth_configured: boolean;
+  callback_configured: boolean; signature_enforced: boolean; callback_path: string;
+}
+
 export type EngineEvent =
   | { type: "task_updated"; task: Task }
   | { type: "task_removed"; task_id: string }
@@ -189,6 +234,30 @@ export const api = {
     project_id: string; capsule_no: number; title: string; body: string; from_name: string;
     context?: CapsuleContext | null; fetch?: boolean;
   }) => invoke<CapsuleRestorePreview>("capsule_prepare_restore", { req }),
+  feishuConfig: () => invoke<FeishuConfigView>("feishu_config"),
+  feishuSaveConfig: (req: {
+    app_id: string; app_secret?: string | null; clear_secret?: boolean;
+    api_base?: string | null; oauth_port?: number | null;
+    poll_enabled?: boolean | null; poll_interval_secs?: number | null;
+  }) => invoke<FeishuConfigView>("feishu_save_config", { req }),
+  feishuTestConnection: () => invoke<FeishuTestResult>("feishu_test_connection"),
+  feishuOAuthStart: () => invoke<FeishuOAuthStart>("feishu_oauth_start"),
+  feishuOAuthComplete: (input: string) => invoke<FeishuIdentity>("feishu_oauth_complete", { input }),
+  feishuOAuthUnbind: () => invoke<void>("feishu_oauth_unbind"),
+  feishuListBindings: (projectId?: string | null) => invoke<FeishuBinding[]>("feishu_list_bindings", { projectId: projectId ?? null }),
+  feishuAddBinding: (input: { project_id: string; doc_url: string; kind: FeishuDocKind; title?: string | null; sync_to_kb?: boolean; poll_enabled?: boolean }) =>
+    invoke<FeishuBinding>("feishu_add_binding", { input }),
+  feishuUpdateBinding: (id: string, patch: { title?: string | null; kind?: FeishuDocKind | null; sync_to_kb?: boolean | null; poll_enabled?: boolean | null }) =>
+    invoke<FeishuBinding>("feishu_update_binding", { id, ...patch }),
+  feishuRemoveBinding: (id: string) => invoke<void>("feishu_remove_binding", { id }),
+  feishuListItems: (projectId?: string | null, bindingId?: string | null) =>
+    invoke<FeishuItem[]>("feishu_list_items", { projectId: projectId ?? null, bindingId: bindingId ?? null }),
+  feishuSyncBinding: (id: string) => invoke<FeishuSyncReport>("feishu_sync_binding", { id }),
+  feishuSyncAll: () => invoke<FeishuSyncReport[]>("feishu_sync_all"),
+  feishuPrepareTaskDraft: (itemId: string) => invoke<FeishuTaskDraft>("feishu_prepare_task_draft", { itemId }),
+  feishuSetItemStatus: (id: string, status: FeishuItemStatus, linkedTaskId?: string | null) =>
+    invoke<FeishuItem>("feishu_set_item_status", { id, status, linkedTaskId: linkedTaskId ?? null }),
+  feishuMentionCount: () => invoke<number>("feishu_mention_count"),
 };
 
 export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn> {
