@@ -9,6 +9,7 @@
 
 pub mod acp;
 pub mod stream_cli;
+pub mod version;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1078,7 +1079,7 @@ fn first_clean_line(raw: &str) -> Option<String> {
         .map(|s| s.chars().take(120).collect())
 }
 
-fn read_cli_version(bin: &Path, timeout: Duration) -> Option<String> {
+pub(crate) fn read_cli_version(bin: &Path, timeout: Duration) -> Option<String> {
     let (ok, text) = run_short_cli(bin, &["--version"], timeout)?;
     if !ok && text.trim().is_empty() {
         return None;
@@ -1086,7 +1087,7 @@ fn read_cli_version(bin: &Path, timeout: Duration) -> Option<String> {
     first_clean_line(&text)
 }
 
-fn run_short_cli(bin: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+pub(crate) fn run_short_cli(bin: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
     let mut cmd = std::process::Command::new(bin);
     cmd.args(args)
         .env("PATH", tool_path())

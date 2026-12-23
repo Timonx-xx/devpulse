@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type AgentConfig, type AgentDiscovery, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
 
 export type View =
   | {
@@ -37,6 +37,9 @@ interface State {
   settings: EngineSettings | null;
   agents: AgentConfig[];
   discoveredAgents: AgentDiscovery[];
+  agentVersions: Record<string, AgentVersionInfo>;
+  agentVersionsChecking: boolean;
+  agentUpgrading: Record<string, boolean>;
   /** 设备 ID → 显示名（本机与已同步设备） */
   devices: Record<string, string>;
   deviceId: string | null;
@@ -63,6 +66,9 @@ let state: State = {
   settings: null,
   agents: [],
   discoveredAgents: [],
+  agentVersions: {},
+  agentVersionsChecking: false,
+  agentUpgrading: {},
   devices: {},
   deviceId: null,
   projects: [],
@@ -163,6 +169,80 @@ export const actions = {
     const agents = await api.agentsList().catch(() => state.agents);
     set({ discoveredAgents, agents });
     return discoveredAgents;
+  },
+  async checkAgentVersions(silent = false, agentId?: string): Promise<AgentVersionInfo[]> {
+    if (!agentId && state.agentVersionsChecking) {
+      return Object.values(state.agentVersions);
+    }
+    if (!agentId) set({ agentVersionsChecking: true });
+    try {
+      const list = await api.agentsCheckVersions(agentId);
+      set((s) => {
+        const next = { ...s.agentVersions };
+        for (const item of list) next[item.id] = item;
+        return {
+          agentVersions: next,
+          agentVersionsChecking: agentId ? s.agentVersionsChecking : false,
+        };
+      });
+      if (!silent) {
+        if (agentId) {
+          const item = list[0];
+          if (item?.has_update && item.latest_version) {
+            toast(`${item.name} 发现新版本`, `当前 v${item.current_version ?? "?"} → 最新 v${item.latest_version}`, "info");
+          } else if (item?.status === "up_to_date") {
+            toast(`${item.name} 已是最新`, item.current_version ? `当前 v${item.current_version}` : undefined, "success");
+          } else if (item) {
+            toast(`${item.name} 版本检查完成`, item.error ?? "暂无可用版本源", "info");
+          }
+        } else {
+          const updatable = list.filter((x) => x.has_update).length;
+          const checked = list.filter((x) => x.found).length;
+          if (updatable > 0) {
+            toast("发现可升级的 Agent", `已检查 ${checked} 个已安装 Agent，其中 ${updatable} 个有新版本`, "info");
+          } else {
+            toast("Agent 版本检查完成", `已检查 ${checked} 个已安装 Agent，暂未发现可升级版本`, "success");
+          }
+        }
+      }
+      return list;
+    } catch (e) {
+      if (!agentId) set({ agentVersionsChecking: false });
+      if (!silent) toastError(e, "检查 Agent 版本失败");
+      return [];
+    }
+  },
+  async upgradeAgent(agentId: string): Promise<AgentUpgradeResult> {
+    set((s) => ({ agentUpgrading: { ...s.agentUpgrading, [agentId]: true } }));
+    try {
+      const res = await api.agentUpgrade(agentId);
+      await actions.scanAgents().catch(() => {});
+      await actions.checkAgentVersions(true, agentId).catch(() => {});
+      if (res.ok) {
+        if (res.upgraded) {
+          toast(
+            `${res.name} 升级成功`,
+            `${res.before_version ? `v${res.before_version}` : "旧版"} → ${res.after_version ? `v${res.after_version}` : "新版"}`,
+            "success",
+          );
+        } else {
+          toast(
+            `${res.name} 升级完成`,
+            res.after_version ? `当前版本 v${res.after_version}` : "命令执行完成",
+            "success",
+          );
+        }
+      } else {
+        toast(`${res.name} 升级失败`, res.error ?? "请查看升级日志", "error");
+      }
+      return res;
+    } finally {
+      set((s) => {
+        const next = { ...s.agentUpgrading };
+        delete next[agentId];
+        return { agentUpgrading: next };
+      });
+    }
   },
   async refreshFeishuMentions() {
     try { set({ feishuMentions: await api.feishuMentionCount() }); } catch { /* 静默 */ }
