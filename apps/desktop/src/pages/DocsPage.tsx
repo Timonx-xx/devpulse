@@ -51,6 +51,8 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [cat, setCat] = useState<KbCategory | "stale" | "priority" | "search_only" | "all">("all");
   const [rootFilter, setRootFilter] = useState("");
   const [tag, setTag] = useState("");
+  const [apifox, setApifox] = useState<string | null>(null);
+  const imported = entries.find(e => e.source_kind === "apifox")?.path.split("/")[1];
   const [form, setForm] = useState<"new" | "meta" | null>(null);
   const [busy, setBusy] = useState(false);
   const [qaOpen, setQaOpen] = useState(false);
@@ -202,8 +204,22 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           </button>
         )}
         {docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
+        {pid && <button className="btn" onClick={async () => { if (await leave()) setApifox(imported ?? ""); }}>Apifox{imported ? " · 已启用" : ""}</button>}
       </Toolbar>
-      {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs ? (
+      {apifox !== null && <Dialog title="Apifox 接口文档" onClose={() => { if (!busy) setApifox(null); }} actions={<>
+        {imported && <button className="btn" disabled={busy} onClick={() => act(async () => {
+          await api.kbApifox(pid, null); setApifox(null); await load();
+        })}>关闭并清除接口</button>}
+        <button className="btn primary" disabled={busy || !/^[0-9]{1,20}$/.test(apifox)} onClick={() => act(async () => {
+          const count = await api.kbApifox(pid, apifox);
+          setApifox(null); setQuery(""); setCat("all"); setTag(""); setRootFilter("");
+          await load(); toast("已导入 Apifox 接口", count + " 条", "success");
+        })}>{busy ? "处理中…" : imported ? "刷新并替换" : "启用并导入"}</button>
+      </>}>
+        <p>请先安装并登录 apifox-cli。手动导入主分支接口，保存在本机，供此仓库的知识库检索、问答和派活按需引用。命中的内容会发送给所选模型。</p>
+        <label>Apifox 项目 ID <input disabled={busy} value={apifox} onChange={e => setApifox(e.target.value.trim())} /></label>
+      </Dialog>}
+      {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported ? (
         <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")}>
           <div className="center">
             <Icon name="book" size={28} className="empty-i" />
@@ -283,14 +299,14 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                   <span className="spacer" />
                   {draft === null ? <>
                     <button className="btn small" title="打开问答面板并附带当前文档" onClick={askCurrentDoc}><Icon name="spark" size={12} />问这篇</button>
-                    <button className="btn small" onClick={() => setForm("meta")}>属性</button>
-                    <button className="btn small" disabled={text === null} onClick={() => setDraft(text)}>编辑</button>
+                    {cur.source_kind !== "apifox" && <><button className="btn small" onClick={() => setForm("meta")}>属性</button>
+                    <button className="btn small" disabled={text === null} onClick={() => setDraft(text)}>编辑</button></>}
                   </> : <>
                     <button className="btn small" onClick={async () => { if (await leave()) setDraft(null); }}>取消</button>
                     <button className="btn small primary" disabled={busy || draft === text} onClick={() => act(async () => { await api.kbSave(pid, cur.path, draft, text ?? ""); setText(draft); setDraft(null); await load(); })}>保存</button>
                   </>}
                 </header>
-                {draft === null && <Fresh e={cur} busy={busy}
+                {draft === null && cur.source_kind !== "apifox" && <Fresh e={cur} busy={busy}
                   onVerify={() => act(async () => { await api.kbVerify(pid, cur.path); await load(); toast("已标记核对", "核对记录写在文档头部，记得随代码提交", "success"); })}
                   onDispatch={() => actions.go({ kind: "new", projectId: pid, prompt: `${cur.path} 写成之后，这些关联代码有改动：${cur.freshness.changed.join("、")}。请对照当前代码核对这篇文档，原位更新不一致的内容；如果没有不一致，说明核对结论即可，不要改代码。` })} />}
                 {draft !== null ? <textarea className="kb-edit" aria-label="编辑文档" autoFocus spellCheck={false} value={draft} onChange={(e) => setDraft(e.target.value)} /> : text !== null && <Markdown text={body(text)} />}

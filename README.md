@@ -247,6 +247,10 @@ For conflict resolution rules and device recovery steps, see [`docs/github-sync.
 
 ---
 
+## Acknowledgments
+
+Thanks to the [Hermesh](https://github.com/hermeshai/hermesh) contributors for the design inspiration behind task dispatch and multi-agent workflows. DevPulse implements these interactions independently and does not copy Hermesh artwork, logos or branding. Hermesh is licensed under [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). This attribution applies to Hermesh only. See [NOTICE](NOTICE).
+
 ## License
 
 Open-source license to be finalized prior to public release (currently marked `UNLICENSED` in [`Cargo.toml`](Cargo.toml); add a root `LICENSE` file such as MIT or Apache-2.0 and update `workspace.package.license` when publishing).

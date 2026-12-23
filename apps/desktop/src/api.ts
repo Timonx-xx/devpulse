@@ -465,6 +465,7 @@ export const api = {
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
   projectDocs: (id: string) => invoke<DocsState>("project_docs", { id }),
   readDoc: (id: string, path: string) => invoke<string>("read_doc", { id, path }),
+  kbApifox: (id: string, project: string | null) => invoke<number>("kb_apifox", { id, project }),
   kbList: (id: string) => invoke<KbEntry[]>("kb_list", { id }),
   kbSearch: (id: string, query: string) => invoke<KbHit[]>("kb_search", { id, query }),
   kbMatch: (id: string, prompt: string) => invoke<KbEntry[]>("kb_match", { id, prompt }),

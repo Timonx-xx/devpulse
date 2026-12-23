@@ -131,8 +131,9 @@ export function TeamPage() {
   return hub.connected ? (
     <TeamHome
       hub={hub}
-      onLogout={async (expired) => {
+      onLogout={async (expired, completed) => {
         if (!expired) await api.hubLogout().catch((e) => toastError(e));
+        else if (completed) toast(completed, "本机项目与对话已保留", "success");
         else toast("团队登录已失效", "请重新登录", "info");
         localStorage.removeItem("dp.hubCursor");
         setHub(await api.hubState());
@@ -589,7 +590,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
   );
 }
 
-function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boolean) => void }) {
+function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boolean, completed?: string) => void }) {
   const [shareTasks, setShareTasks] = useState(hub.share_tasks);
   const isAdmin = hub.user?.role === "admin";
   const [tab, setTab] = useState<"contacts" | "invites" | "feishu" | "tasks">("contacts");
@@ -805,6 +806,20 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
         >
           断开
         </button>
+        {(["leave", "close"] as const).map((action) => {
+          const close = action === "close";
+          if (close && !isAdmin) return null;
+          const title = close ? "关闭团队" : "退出团队";
+          return <button key={action} className="btn small danger" onClick={async () => {
+            if (!await confirmDialog(title, <p>{close
+              ? "所有成员将无法再登录此中心，邀请码全部失效。历史数据保留，无法通过客户端恢复。"
+              : "将注销你的团队账号并清除共享任务、飞书绑定和你发出的有效邀请。历史胶囊保留，重新加入需要邀请码。"}本机项目和对话不受影响。</p>, { danger: true, okText: title })) return;
+            try {
+              await api.hub("POST", "/api/team/" + action);
+              onLogout(true, close ? "团队已关闭" : "已退出团队");
+            } catch (e) { toastError(e); }
+          }}>{title}</button>;
+        })}
       </Toolbar>
 
       <HttpWarning url={hub.url ?? ""} />

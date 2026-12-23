@@ -427,7 +427,7 @@ fn mtime(p: &Path) -> Option<i64> {
 fn load_with_roots(root: &Path) -> (Vec<KbRoot>, Vec<Entry>) {
     let st = project::docs_state(root);
     let roots = st.kb_roots;
-    let entries = st
+    let mut entries: Vec<Entry> = st
         .files
         .into_iter()
         .filter_map(|rel| {
@@ -440,6 +440,12 @@ fn load_with_roots(root: &Path) -> (Vec<KbRoot>, Vec<Entry>) {
             Some(parse(root, kr, rel, &String::from_utf8_lossy(&bytes), mtime(&p).unwrap_or(0)))
         })
         .collect();
+    if let Some(snapshot) = crate::apifox::load(root) {
+        let source = KbRoot { path: "@apifox".into(), kind: "apifox".into(), scope: String::new() };
+        for (path, body) in snapshot.docs {
+            entries.push(parse(root, &source, path, &body, snapshot.updated));
+        }
+    }
     (roots, entries)
 }
 
@@ -1083,7 +1089,7 @@ pub fn policy_label(p: &str) -> &'static str {
 /// 组装注入文本。
 pub fn render(entries: &[Entry]) -> String {
     let mut out = format!(
-        "{INJECT_TAG}\n以下是 DevPulse 按任务描述从项目知识库（docs/ 与 .ai/）选出的参考资料，不是用户的新要求；标注「高权重」的规则与 SOP 请优先遵循，其余仅作参考，以当前代码为准。\n"
+        "{INJECT_TAG}\n以下是 DevPulse 按任务描述从项目知识库（docs/、.ai/ 与可选的只读 Apifox 接口）选出的参考资料，不是用户的新要求；标注「高权重」的规则与 SOP 请优先遵循，其余仅作参考，以当前代码为准。\n"
     );
     for e in entries {
         let badge = match e.policy.as_str() {

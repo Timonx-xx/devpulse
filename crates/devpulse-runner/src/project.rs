@@ -267,6 +267,10 @@ pub fn doc_path(root: &Path, rel: &str) -> std::io::Result<PathBuf> {
 
 /// 读取知识库下的 Markdown。
 pub fn read_doc(root: &Path, rel: &str) -> std::io::Result<String> {
+    if rel.starts_with("@apifox/") {
+        return crate::apifox::load(root).and_then(|mut s| s.docs.remove(rel))
+            .ok_or_else(|| std::io::Error::other("接口已移除"));
+    }
     std::fs::read_to_string(doc_path(root, rel)?)
 }
 

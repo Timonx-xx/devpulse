@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS team_closure(id INTEGER PRIMARY KEY CHECK(id=1), closed_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL,
   password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('admin','member')),
@@ -240,6 +241,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
     let display = if req.display_name.trim().is_empty() { username.clone() } else { req.display_name.trim().to_string() };
     let mut conn = hub.db();
     let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure_open(&db)?;
     let role: String = if setup {
         if db.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get::<_,bool>(0))? {
             return Err(ApiError(StatusCode::FORBIDDEN, "团队中心已初始化".into()));
@@ -266,8 +268,10 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 async fn health(State(hub): State<Hub>) -> ApiResult {
-    let users: i64 = hub.db().query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
-    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "version": env!("CARGO_PKG_VERSION"), "initialized": users > 0})))
+    let db = hub.db();
+    let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+    let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
+    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "version": env!("CARGO_PKG_VERSION"), "initialized": users > 0, "closed": closed})))
 }
 
 fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
@@ -411,6 +415,44 @@ async fn delete_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     if actor.id == id {
         return Err(bad("不能注销自己"));
     }
+    remove_account(tx, id)
+}
+
+fn ensure_open(db: &Connection) -> Result<(), ApiError> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get::<_,bool>(0))? {
+        return Err(ApiError(StatusCode::GONE, "团队已关闭".into()));
+    }
+    Ok(())
+}
+
+async fn leave_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    if actor.role == "admin" && !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE role='admin' AND id<>?1 AND id NOT IN (SELECT user_id FROM disabled_users))",
+        [&actor.id], |r| r.get::<_,bool>(0),
+    )? {
+        return Err(bad("请先指定另一位可用管理员，或关闭团队"));
+    }
+    remove_account(tx, actor.id)
+}
+
+async fn close_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_admin(&hub.auth_db(&tx, &headers)?)?;
+    let now = now_ms();
+    tx.execute("INSERT INTO team_closure VALUES(1,?1)", [now])?;
+    tx.execute("INSERT OR IGNORE INTO disabled_users SELECT id FROM users", [])?;
+    tx.execute("DELETE FROM tokens", [])?;
+    tx.execute("UPDATE invites SET revoked_at=?1 WHERE revoked_at IS NULL", [now])?;
+    tx.execute("DELETE FROM feishu_oauth_states", [])?;
+    tx.commit()?;
+    Ok(Json(json!({"ok": true})))
+}
+
+fn remove_account(tx: rusqlite::Transaction<'_>, id: String) -> ApiResult {
     let username: String = tx
         .query_row("SELECT username FROM users WHERE id=?1", [&id], |r| r.get(0))
         .optional()?
@@ -931,12 +973,23 @@ async fn events(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<Afte
     Ok(Json(json!({"events": v, "last": last})))
 }
 
+async fn team_guard(State(hub): State<Hub>, req: axum::extract::Request, next: axum::middleware::Next) -> Result<Response, ApiError> {
+    // Authenticated routes already reject revoked tokens with 401, clearing desktop sessions.
+    let path = req.uri().path();
+    if path.starts_with("/api/feishu/") || matches!(path, "/api/setup" | "/api/register" | "/api/login") {
+        ensure_open(&hub.db())?;
+    }
+    Ok(next.run(req).await)
+}
+
 fn app(hub: Hub) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/setup", post(setup))
         .route("/api/register", post(register))
         .route("/api/login", post(login))
+        .route("/api/team/leave", post(leave_team))
+        .route("/api/team/close", post(close_team))
         .route("/api/logout", post(logout))
         .route("/api/members/{id}", post(update_member).delete(delete_member))
         .route("/api/me", get(me))
@@ -963,6 +1016,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/oauth/callback", post(feishu::oauth_callback))
         .route("/api/feishu/oauth/binding", get(feishu::get_binding).delete(feishu::delete_binding))
         .route("/api/feishu/events/callback", post(feishu::events_callback))
+        .layer(axum::middleware::from_fn_with_state(hub.clone(), team_guard))
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(hub)
 }
@@ -1108,6 +1162,26 @@ mod tests {
         let db = h.db();
         db.execute("INSERT INTO users VALUES (?1,?1,?1,'changeme',?2,0,NULL)", params![id,role]).unwrap();
         headers(&h.issue_token(&db,id,None).unwrap())
+    }
+
+    #[tokio::test]
+    async fn team_lifecycle() {
+        let h = hub();
+        let a = seed(&h,"aaa","admin");
+        let m = seed(&h,"mmm","member");
+        assert!(close_team(State(h.clone()), m.clone()).await.is_err());
+        assert!(leave_team(State(h.clone()), a.clone()).await.is_err());
+        let _ = leave_team(State(h.clone()), m.clone()).await.unwrap();
+        assert!(h.auth(&m).is_err());
+        let b = seed(&h,"bbb","admin");
+        let _ = leave_team(State(h.clone()), a.clone()).await.unwrap();
+        assert!(h.auth(&a).is_err());
+        let other = seed(&h, "other", "member");
+        let _ = close_team(State(h.clone()), b.clone()).await.unwrap();
+        assert!(h.auth(&other).is_err());
+        assert_eq!(health(State(h.clone())).await.unwrap().0["closed"], true);
+        assert!(h.auth(&b).is_err());
+        assert!(ensure_open(&h.db()).is_err());
     }
 
     #[test]

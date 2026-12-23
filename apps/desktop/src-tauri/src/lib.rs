@@ -277,6 +277,12 @@ async fn with_docs<T: Send + 'static>(st: &AppState, id: &str, f: impl FnOnce(&s
 }
 
 #[tauri::command]
+async fn kb_apifox(st: State<'_, AppState>, id: String, project: Option<String>) -> CmdResult<usize> {
+    let root = project_root(&st, &id)?;
+    devpulse_runner::apifox::update(&root, project).await
+}
+
+#[tauri::command]
 async fn kb_list(st: State<'_, AppState>, id: String) -> CmdResult<Vec<knowledge::Entry>> {
     with_docs(&st, &id, |r| Ok(knowledge::list(r))).await
 }
@@ -677,7 +683,8 @@ async fn hub_request(st: State<'_, AppState>, method: String, path: String, body
     };
     let (Some(url), Some(token)) = (url, token) else { return Err("尚未连接团队中心".into()) };
     let result = st.hub.request(&url, &token, &method, &path, body).await;
-    if result.as_ref().is_err_and(|e| e == hub::EXPIRED) {
+    if result.as_ref().is_err_and(|e| e == hub::EXPIRED)
+        || (result.is_ok() && method == "POST" && matches!(path.as_str(), "/api/team/leave" | "/api/team/close")) {
         let mut s = store(&st);
         if st.hub.token(&s)?.as_ref() == Some(&token) {
             st.hub.set_token(&mut s, None, None)?;
@@ -817,6 +824,7 @@ pub fn run() {
             project_docs,
             read_doc,
             scaffold_docs,
+            kb_apifox,
             kb_list,
             kb_search,
             kb_match,

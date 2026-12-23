@@ -245,6 +245,10 @@ docker run -d \
 
 ---
 
+## 致谢
+
+感谢 [Hermesh](https://github.com/hermeshai/hermesh) 社区。DevPulse 在任务派发和多 Agent 协作方面借鉴了其交互设计，独立实现相关功能，未复制 Hermesh 的视觉素材、标志或品牌形象。Hermesh 采用 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) 许可证，此归属说明仅适用于 Hermesh，详见 [NOTICE](NOTICE)。
+
 ## 许可证
 
 开源许可证待公开发布前最终选定（当前 [`Cargo.toml`](Cargo.toml) 暂标为 `UNLICENSED`；正式开源发布时请在仓库根目录补充 `LICENSE` 文件并同步更新 `workspace.package.license`，如 MIT 或 Apache-2.0）。
