@@ -1,0 +1,26 @@
+[package]
+name = "devpulse-feishu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "DevPulse 飞书自建应用扫码创建、WebSocket 长连接收事件、卡片 JSON 2.0 回复与派活协议库"
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+futures-util = "0.3"
+getrandom = "0.3"
+hex = "0.4"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+url = "2.5"
+zeroize = "1.9"
+
+[dev-dependencies]
+axum = "0.8.9"

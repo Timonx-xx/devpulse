@@ -3,11 +3,14 @@
 //! 只同步任务元数据（标题 / 状态 / 项目远端 / 最近活跃），不上传代码、会话内容与本机路径
 //! （“同步状态、执行驻留、不搬资产”）。
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use devpulse_core::Store;
-use devpulse_runner::{Engine, feishu::secrets::SecretVault};
+use devpulse_core::model::{ItemKind, NewTask, TurnStatus};
+use devpulse_runner::feishu::bot::resolve_project;
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, feishu::secrets::SecretVault};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -234,6 +237,448 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
             }
         }
     });
+}
+
+struct ActiveHubDispatch {
+    dispatch_id: String,
+    hub_url: String,
+    hub_token: String,
+    project_name: Option<String>,
+    latest_reply: String,
+}
+
+/// 团队版飞书派活本地桥接器：
+/// - 轮询 Hub `GET /api/feishu/dispatches/pending` 领取派发给本人的团队飞书任务；
+/// - 在本机隔离工作区调用 `Engine` 执行（零代码上传 Hub）；
+/// - 监听 `EngineEvent` 把审批请求与执行结果摘要回传给 Hub，由 Hub 更新/回复飞书卡片。
+pub struct HubDispatchBridge {
+    engine: Arc<Engine>,
+    hub: HubClient,
+    active: Mutex<HashMap<String, ActiveHubDispatch>>,
+    inflight_dispatches: Mutex<HashSet<String>>,
+    applied_approvals: Mutex<HashSet<String>>,
+}
+
+impl HubDispatchBridge {
+    pub fn new(engine: Arc<Engine>, hub: HubClient) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            hub,
+            active: Mutex::new(HashMap::new()),
+            inflight_dispatches: Mutex::new(HashSet::new()),
+            applied_approvals: Mutex::new(HashSet::new()),
+        })
+    }
+
+    pub fn on_engine_event(self: &Arc<Self>, event: &EngineEvent) {
+        match event {
+            EngineEvent::ItemAppended { task_id, item } => {
+                if item.kind == ItemKind::AgentMessage {
+                    if let Some(text) = item.payload.get("text").and_then(Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(a) = g.get_mut(task_id) {
+                            a.latest_reply = text.to_string();
+                        }
+                    }
+                } else if item.kind == ItemKind::ApprovalRequest {
+                    let approval_id = item
+                        .payload
+                        .get("approvalId")
+                        .or_else(|| item.payload.get("approval_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if approval_id.is_empty() {
+                        return;
+                    }
+                    let target = {
+                        let g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                        g.get(task_id)
+                            .map(|a| (a.dispatch_id.clone(), a.hub_url.clone(), a.hub_token.clone()))
+                    };
+                    let Some((dispatch_id, url, token)) = target else {
+                        return;
+                    };
+                    let task_title = self
+                        .engine
+                        .store()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_task(task_id)
+                        .map(|t| t.title)
+                        .ok();
+                    let action_desc = describe_hub_approval(&item.payload);
+                    let hub = self.hub.clone();
+                    tokio::spawn(async move {
+                        let _ = hub
+                            .request(
+                                &url,
+                                &token,
+                                "POST",
+                                &format!("/api/feishu/dispatches/{dispatch_id}/approval"),
+                                Some(json!({
+                                    "approval_id": approval_id,
+                                    "task_title": task_title,
+                                    "action_desc": action_desc,
+                                })),
+                            )
+                            .await;
+                    });
+                }
+            }
+            EngineEvent::TurnUpdated { task_id, turn } => {
+                if !matches!(
+                    turn.status,
+                    TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
+                ) {
+                    return;
+                }
+                let entry = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(task_id);
+                let Some(entry) = entry else {
+                    return;
+                };
+                self.inflight_dispatches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&entry.dispatch_id);
+
+                let (task_title, branch, agent, fallback_reply) = {
+                    let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = s.task_detail(task_id).ok();
+                    let title = detail.as_ref().map(|d| d.task.title.clone());
+                    let sess = detail.as_ref().and_then(|d| d.sessions.last());
+                    let branch = sess.and_then(|x| x.branch.clone());
+                    let agent = sess.map(|x| x.engine.clone());
+                    let msg = detail
+                        .as_ref()
+                        .and_then(|d| {
+                            d.items
+                                .iter()
+                                .rev()
+                                .find(|i| i.turn_id == turn.id && i.kind == ItemKind::AgentMessage)
+                                .and_then(|i| i.payload.get("text").and_then(Value::as_str))
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    (title, branch, agent, msg)
+                };
+
+                let summary = if !entry.latest_reply.trim().is_empty() {
+                    entry.latest_reply
+                } else if !fallback_reply.trim().is_empty() {
+                    fallback_reply
+                } else if let Some(ref fm) = turn.failure_message {
+                    format!("错误信息：{fm}")
+                } else {
+                    String::new()
+                };
+
+                let hub = self.hub.clone();
+                let tid = task_id.clone();
+                let st = turn.status.as_str().to_string();
+                tokio::spawn(async move {
+                    let _ = hub
+                        .request(
+                            &entry.hub_url,
+                            &entry.hub_token,
+                            "POST",
+                            &format!("/api/feishu/dispatches/{}/result", entry.dispatch_id),
+                            Some(json!({
+                                "status": st,
+                                "task_id": tid,
+                                "task_title": task_title,
+                                "project_name": entry.project_name,
+                                "branch": branch,
+                                "agent": agent,
+                                "summary": summary,
+                            })),
+                        )
+                        .await;
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn spawn_poll(self: Arc<Self>) {
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            loop {
+                self.poll_once().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+
+    async fn poll_once(&self) {
+        let (url, token, device_id) = {
+            let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            let (Some(url), Some(token)) = (s.meta_get("hub_url").ok().flatten(), self.hub.token(&s).ok().flatten()) else {
+                return;
+            };
+            (url, token, s.device_id().to_string())
+        };
+
+        let Ok(resp) = self
+            .hub
+            .request(&url, &token, "GET", "/api/feishu/dispatches/pending", None)
+            .await
+        else {
+            return;
+        };
+
+        // 1. 先消费飞书卡片上已决定的审批按钮
+        if let Some(arr) = resp.get("decided_approvals").and_then(Value::as_array) {
+            for item in arr {
+                let (Some(did), Some(aid), Some(dec)) = (
+                    item.get("dispatch_id").and_then(Value::as_str),
+                    item.get("approval_id").and_then(Value::as_str),
+                    item.get("decision").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if !self
+                    .applied_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(aid.to_string())
+                {
+                    continue;
+                }
+                let _ = self.engine.respond_approval(aid, dec).await;
+                let _ = self
+                    .hub
+                    .request(
+                        &url,
+                        &token,
+                        "DELETE",
+                        &format!("/api/feishu/dispatches/{did}/approvals/{aid}"),
+                        None,
+                    )
+                    .await;
+            }
+        }
+
+        // 2. 领取待执行的团队飞书派活任务
+        let Some(dispatches) = resp.get("dispatches").and_then(Value::as_array) else {
+            return;
+        };
+        for item in dispatches {
+            let Some(did) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            if !self
+                .inflight_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(did.clone())
+            {
+                continue;
+            }
+            let prompt = item.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+            let project_hint = item.get("project_hint").and_then(Value::as_str).map(str::to_string);
+            let parent_task_id = item.get("parent_task_id").and_then(Value::as_str).map(str::to_string);
+            let force_new = item.get("force_new").and_then(Value::as_bool).unwrap_or(false);
+            let sender_name = item.get("sender_name").and_then(Value::as_str).unwrap_or("飞书成员");
+            let chat_type = item.get("chat_type").and_then(Value::as_str).unwrap_or("dm");
+            let chat_name = item.get("chat_name").and_then(Value::as_str);
+
+            let prefix = if chat_type == "group" {
+                format!("[团队飞书群「{}」· 来自 {sender_name}]", chat_name.unwrap_or("飞书群"))
+            } else {
+                format!("[团队飞书单聊 · 来自 {sender_name}]")
+            };
+            let full_prompt = format!("{prefix}\n{prompt}");
+            let title_preview = make_hub_task_title(&prompt);
+
+            let (projects, default_pid) = {
+                let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                let ps = s.list_projects().unwrap_or_default();
+                let dp = s.meta_get("feishu_bot_default_project_id").ok().flatten();
+                (ps, dp)
+            };
+
+            let resolved_proj = match resolve_project(&projects, project_hint.as_deref(), default_pid.as_deref()) {
+                Ok(p) => p,
+                Err(err_msg) => {
+                    // 先领取再立即回传项目不匹配错误卡片
+                    let _ = self
+                        .hub
+                        .request(
+                            &url,
+                            &token,
+                            "POST",
+                            &format!("/api/feishu/dispatches/{did}/claim"),
+                            Some(json!({ "device": device_id, "task_title": title_preview })),
+                        )
+                        .await;
+                    let _ = self
+                        .hub
+                        .request(
+                            &url,
+                            &token,
+                            "POST",
+                            &format!("/api/feishu/dispatches/{did}/result"),
+                            Some(json!({ "status": "failed", "task_title": title_preview, "summary": err_msg })),
+                        )
+                        .await;
+                    self.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&did);
+                    continue;
+                }
+            };
+
+            let proj_name = resolved_proj.as_ref().map(|p| p.project.name.clone());
+            // 先原子领取，避免多设备双跑
+            let claim_res = self
+                .hub
+                .request(
+                    &url,
+                    &token,
+                    "POST",
+                    &format!("/api/feishu/dispatches/{did}/claim"),
+                    Some(json!({
+                        "device": device_id,
+                        "task_title": title_preview,
+                        "project_name": proj_name,
+                    })),
+                )
+                .await;
+            if claim_res.is_err() {
+                self.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&did);
+                continue;
+            }
+
+            // 续接原任务或创建新任务
+            let can_reuse = !force_new
+                && project_hint.is_none()
+                && parent_task_id.as_deref().is_some_and(|tid| {
+                    self.engine
+                        .store()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_task(tid)
+                        .is_ok_and(|t| t.archived_at.is_none())
+                });
+
+            if can_reuse && let Some(tid) = parent_task_id {
+                self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    tid.clone(),
+                    ActiveHubDispatch {
+                        dispatch_id: did.clone(),
+                        hub_url: url.clone(),
+                        hub_token: token.clone(),
+                        project_name: proj_name.clone(),
+                        latest_reply: String::new(),
+                    },
+                );
+                if let Err(e) = self
+                    .engine
+                    .dispatch(
+                        &tid,
+                        DispatchInput {
+                            text: full_prompt,
+                            intent: Some("auto".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+                    self.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&did);
+                    let _ = self
+                        .hub
+                        .request(
+                            &url,
+                            &token,
+                            "POST",
+                            &format!("/api/feishu/dispatches/{did}/result"),
+                            Some(json!({ "status": "failed", "task_id": tid, "task_title": title_preview, "summary": format!("续接任务失败：{e}") })),
+                        )
+                        .await;
+                }
+                continue;
+            }
+
+            let new_task = NewTask {
+                title: Some(title_preview.clone()),
+                project_id: resolved_proj.as_ref().map(|p| p.project.id.clone()),
+                scratch: resolved_proj.is_none(),
+                in_place: false,
+                base_ref: None,
+                engine: None,
+            };
+            match self.engine.create_task(new_task, full_prompt).await {
+                Ok(detail) => {
+                    self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        detail.task.id,
+                        ActiveHubDispatch {
+                            dispatch_id: did,
+                            hub_url: url.clone(),
+                            hub_token: token.clone(),
+                            project_name: proj_name,
+                            latest_reply: String::new(),
+                        },
+                    );
+                }
+                Err(e) => {
+                    self.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&did);
+                    let _ = self
+                        .hub
+                        .request(
+                            &url,
+                            &token,
+                            "POST",
+                            &format!("/api/feishu/dispatches/{did}/result"),
+                            Some(json!({ "status": "failed", "task_title": title_preview, "summary": format!("创建任务失败：{e}") })),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+fn make_hub_task_title(prompt: &str) -> String {
+    let clean: String = prompt
+        .lines()
+        .next()
+        .unwrap_or(prompt)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "[团队飞书] 派活任务".into()
+    } else {
+        format!("[团队飞书] {clean}")
+    }
+}
+
+fn describe_hub_approval(payload: &Value) -> String {
+    let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = payload.get("params").unwrap_or(payload);
+    if method.contains("commandExecution") {
+        let cmd = params.get("command").and_then(Value::as_str).unwrap_or("执行命令");
+        format!("请求执行命令：\n```sh\n{cmd}\n```")
+    } else if method.contains("fileChange") {
+        let reason = params.get("reason").and_then(Value::as_str).unwrap_or("修改工作区文件");
+        format!("请求修改文件：{reason}")
+    } else {
+        let summary = params
+            .get("title")
+            .or_else(|| params.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("请求执行敏感操作");
+        format!("请求额外权限：{summary}")
+    }
 }
 
 #[test]

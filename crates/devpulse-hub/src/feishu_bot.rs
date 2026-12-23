@@ -1,0 +1,1282 @@
+//! 团队版 DevPulse Hub 飞书中心长连接与派活引擎：
+//! - 管理员扫码一步创建团队自建应用（无需配置公网回调 URL / AES 密钥）或复用已有应用开启中心长连接
+//! - Hub 维护唯一中心 WebSocket 长连接，接收群聊 `@机器人` / 单聊消息与卡片审批回调
+//! - 按 `feishu_member_bindings` 路由到对应团队成员的在线桌面端本地执行（零代码上传 Hub）
+//! - 受理加 `GLANCE`（👀）并回发蓝色进展卡，桌面端回传结果后自动原位改卡 / 围栏分片发卡片，并支持卡片按钮审批
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use devpulse_core::ids::{new_id, now_ms};
+use devpulse_feishu::api::FeishuBotApi;
+use devpulse_feishu::card::{CardOut, CardTemplate, approval_card, task_result_card};
+use devpulse_feishu::register::{
+    PollOutcome, RegisterConfig, RegistrationSession, begin_registration, manual_setup_guide,
+    poll_registration_once,
+};
+use devpulse_feishu::ws::{BoxFuture, EventHandler, InboundCardAction, InboundEvent, InboundMessage, run_long_connection};
+use devpulse_feishu::{BotStatusSnapshot, Brand, ChatKind, ChatPlace};
+use rusqlite::{OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::feishu::{AAD_APP_SECRET, load_stored_config};
+use crate::{ApiError, ApiResult, Hub, bad, push_event, require_admin};
+
+const MAX_EVENT_AGE_MS: i64 = 24 * 3600 * 1000;
+
+struct HubBotInner {
+    shutdown_tx: Option<watch::Sender<bool>>,
+    status_rx: watch::Receiver<BotStatusSnapshot>,
+    api: Option<FeishuBotApi>,
+    qr_session: Option<(String, RegistrationSession)>,
+    pending_welcome_open_id: Option<String>,
+}
+
+/// 挂载在 `Hub` 上的中心长连接状态机。
+#[derive(Clone)]
+pub struct HubFeishuBot {
+    http: reqwest::Client,
+    inner: Arc<Mutex<HubBotInner>>,
+}
+
+impl HubFeishuBot {
+    pub fn new() -> Self {
+        let (_tx, rx) = watch::channel(BotStatusSnapshot::default());
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .expect("hub feishu bot http client"),
+            inner: Arc::new(Mutex::new(HubBotInner {
+                shutdown_tx: None,
+                status_rx: rx,
+                api: None,
+                qr_session: None,
+                pending_welcome_open_id: None,
+            })),
+        }
+    }
+
+    pub fn status(&self) -> BotStatusSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status_rx
+            .borrow()
+            .clone()
+    }
+
+    pub fn current_api(&self) -> Option<FeishuBotApi> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .api
+            .clone()
+    }
+
+    pub fn shutdown(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = g.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        g.api = None;
+    }
+
+    /// 按数据库当前配置热启停中心 WebSocket 长连接（非 tokio 运行时上下文调用安全跳过）。
+    pub fn sync_connection(&self, hub: &Hub) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = g.shutdown_tx.take() {
+                let _ = tx.send(true);
+            }
+            g.api = None;
+        }
+
+        let (ws_enabled, app_id, app_secret, brand) = {
+            let db = hub.db();
+            let Ok(stored) = load_stored_config(&db) else {
+                return;
+            };
+            let secret = stored
+                .app_secret_enc
+                .as_deref()
+                .and_then(|enc| hub.cipher.decrypt(AAD_APP_SECRET, enc).ok());
+            (stored.ws_enabled, stored.app_id, secret, Brand::parse(&stored.brand))
+        };
+
+        if !ws_enabled || app_id.trim().is_empty() || app_secret.as_deref().is_none_or(str::is_empty) {
+            let (_tx, rx) = watch::channel(BotStatusSnapshot {
+                brand,
+                ..Default::default()
+            });
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).status_rx = rx;
+            return;
+        }
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        let api = FeishuBotApi::new(app_id, app_secret.unwrap_or_default(), brand);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (status_tx, status_rx) = watch::channel(BotStatusSnapshot {
+            brand,
+            ..Default::default()
+        });
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutdown_tx = Some(shutdown_tx);
+            g.status_rx = status_rx;
+            g.api = Some(api.clone());
+        }
+
+        let handler: Arc<dyn EventHandler> = Arc::new(HubBotHandler {
+            hub: hub.clone(),
+            api: api.clone(),
+        });
+        handle.spawn(run_long_connection(api, handler, status_tx, shutdown_rx));
+    }
+}
+
+struct HubBotHandler {
+    hub: Hub,
+    api: FeishuBotApi,
+}
+
+impl EventHandler for HubBotHandler {
+    fn on_connected(&self, _bot_open_id: &str, _bot_name: &str) -> BoxFuture<'_, ()> {
+        let hub = self.hub.clone();
+        let api = self.api.clone();
+        Box::pin(async move {
+            let welcome = hub
+                .bot
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending_welcome_open_id
+                .take();
+            if let Some(oid) = welcome {
+                let place = ChatPlace { id: oid, kind: ChatKind::Dm, name: None };
+                let card = CardOut {
+                    title: Some("DevPulse 团队中心长连接已就绪".into()),
+                    template: CardTemplate::Green,
+                    markdown: "团队飞书自建应用已通过扫码创建并建立中心长连接！\n\n- 成员在 DevPulse 绑定飞书后即可在单聊直接派活\n- 拉入团队群后 `@机器人`（或 `@机器人 @成员`）即可精准派活给在线成员设备\n- 发送 `/help` 查看全部指令".into(),
+                    ..Default::default()
+                };
+                let _ = api.send_card(&place, None, &card).await;
+            }
+        })
+    }
+
+    fn on_event(&self, event: InboundEvent) -> BoxFuture<'_, Option<Value>> {
+        let hub = self.hub.clone();
+        let api = self.api.clone();
+        Box::pin(async move {
+            match event {
+                InboundEvent::Message(msg) => {
+                    handle_hub_message(&hub, &api, msg).await;
+                    None
+                }
+                InboundEvent::CardAction(action) => handle_hub_card_action(&hub, &api, action).await,
+                InboundEvent::BotAdded { .. } | InboundEvent::BotDeleted { .. } => None,
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------- REST 接口
+
+pub async fn status(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    let stored = load_stored_config(&db)?;
+    let mut st = db.prepare(
+        "SELECT d.id, d.target_user_id, COALESCE(u.display_name, '已注销成员'), d.sender_name,
+                d.chat_type, d.chat_name, d.project_hint, d.prompt, d.status, d.task_title,
+                d.branch, d.created_at, d.updated_at
+         FROM feishu_dispatches d
+         LEFT JOIN users u ON u.id = d.target_user_id
+         WHERE (?1 = 'admin' OR d.target_user_id = ?2)
+         ORDER BY d.created_at DESC
+         LIMIT 20",
+    )?;
+    let dispatches: Vec<Value> = st
+        .query_map(params![user.role, user.id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "target_user_id": r.get::<_, String>(1)?,
+                "target_user_name": r.get::<_, String>(2)?,
+                "sender_name": r.get::<_, Option<String>>(3)?,
+                "chat_type": r.get::<_, String>(4)?,
+                "chat_name": r.get::<_, Option<String>>(5)?,
+                "project_hint": r.get::<_, Option<String>>(6)?,
+                "prompt": r.get::<_, String>(7)?,
+                "status": r.get::<_, String>(8)?,
+                "task_title": r.get::<_, Option<String>>(9)?,
+                "branch": r.get::<_, Option<String>>(10)?,
+                "created_at": r.get::<_, i64>(11)?,
+                "updated_at": r.get::<_, i64>(12)?,
+            }))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(json!({
+        "status": hub.bot.status(),
+        "ws_enabled": stored.ws_enabled,
+        "brand": stored.brand,
+        "capabilities": stored.capabilities(),
+        "manual_guide": manual_setup_guide(),
+        "dispatches": dispatches,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct BeginQrReq {
+    #[serde(default)]
+    pub brand: Option<Brand>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub desc: Option<String>,
+}
+
+pub async fn qr_register_begin(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<BeginQrReq>,
+) -> ApiResult {
+    let actor = {
+        let db = hub.db();
+        let u = hub.auth_db(&db, &headers)?;
+        require_admin(&u)?;
+        u
+    };
+    let cfg = RegisterConfig {
+        brand: req.brand.unwrap_or(Brand::Feishu),
+        accounts_base: None,
+        name: req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DevPulse 团队派活助手")
+            .to_string(),
+        desc: req
+            .desc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DevPulse 团队中心飞书长连接派活与卡片回复机器人")
+            .to_string(),
+    };
+    let sess = begin_registration(&hub.bot.http, cfg)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    let view = sess.view();
+    hub.bot
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .qr_session = Some((actor.id, sess));
+    Ok(Json(json!({ "registration": view })))
+}
+
+#[derive(Deserialize)]
+pub struct PollQrReq {
+    pub session_id: String,
+}
+
+pub async fn qr_register_poll(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<PollQrReq>,
+) -> ApiResult {
+    let actor = {
+        let db = hub.db();
+        let u = hub.auth_db(&db, &headers)?;
+        require_admin(&u)?;
+        u
+    };
+
+    let mut sess = {
+        let mut g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match g.qr_session.take() {
+            Some((uid, s)) if uid == actor.id && s.session_id == req.session_id => s,
+            Some(other) => {
+                g.qr_session = Some(other);
+                return Err(bad("扫码会话无效或已更换，请重新生成二维码"));
+            }
+            None => return Err(bad("没有进行中的扫码会话")),
+        }
+    };
+
+    match poll_registration_once(&hub.bot.http, &mut sess).await {
+        PollOutcome::Pending { interval_secs, brand } => {
+            hub.bot
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .qr_session = Some((actor.id, sess));
+            Ok(Json(json!({
+                "status": "pending",
+                "interval_secs": interval_secs,
+                "brand": brand,
+            })))
+        }
+        PollOutcome::Completed(creds) => {
+            let app_secret_enc = hub
+                .cipher
+                .encrypt(AAD_APP_SECRET, &creds.app_secret)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let now = now_ms();
+            let (view, caps) = {
+                let mut conn = hub.db();
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let existing = load_stored_config(&tx)?;
+                tx.execute(
+                    "INSERT INTO feishu_config(id, app_id, app_secret_enc, verification_token_enc, encrypt_key_enc, ws_enabled, brand, updated_by, updated_at)
+                     VALUES (1, ?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                       app_id = excluded.app_id,
+                       app_secret_enc = excluded.app_secret_enc,
+                       ws_enabled = 1,
+                       brand = excluded.brand,
+                       updated_by = excluded.updated_by,
+                       updated_at = excluded.updated_at",
+                    params![
+                        creds.app_id,
+                        app_secret_enc,
+                        existing.verification_token_enc,
+                        existing.encrypt_key_enc,
+                        creds.brand.as_str(),
+                        actor.id,
+                        now
+                    ],
+                )?;
+
+                // 若扫码人返回了 open_id 且尚未被其他成员占用，顺带绑定到扫码管理员账号
+                if let Some(ref oid) = creds.owner_open_id {
+                    let taken: Option<String> = tx
+                        .query_row("SELECT user_id FROM feishu_member_bindings WHERE open_id=?1", [oid], |r| r.get(0))
+                        .optional()?;
+                    if taken.is_none() || taken.as_deref() == Some(actor.id.as_str()) {
+                        let fname = creds.owner_name.as_deref().unwrap_or(&actor.display_name);
+                        tx.execute(
+                            "INSERT INTO feishu_member_bindings(user_id,open_id,union_id,tenant_key,feishu_name,avatar_url,bound_at,updated_at)
+                             VALUES (?1,?2,NULL,NULL,?3,NULL,?4,?4)
+                             ON CONFLICT(user_id) DO UPDATE SET open_id=excluded.open_id, feishu_name=excluded.feishu_name, updated_at=excluded.updated_at",
+                            params![actor.id, oid, fname, now],
+                        )?;
+                    }
+                }
+                let stored = load_stored_config(&tx)?;
+                let v = stored.view(hub.cipher.backend_name());
+                let c = stored.capabilities();
+                tx.commit()?;
+                (v, c)
+            };
+
+            if let Some(oid) = creds.owner_open_id {
+                hub.bot
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_welcome_open_id = Some(oid);
+            }
+            hub.sync_feishu_ws();
+            Ok(Json(json!({
+                "status": "completed",
+                "brand": creds.brand,
+                "message": "团队飞书自建应用已创建并启动中心长连接",
+                "config": view,
+                "capabilities": caps,
+            })))
+        }
+        PollOutcome::Expired => Ok(Json(json!({
+            "status": "expired",
+            "message": "二维码已过期，请重新生成",
+        }))),
+        PollOutcome::Denied => Ok(Json(json!({
+            "status": "denied",
+            "message": "扫码操作已取消",
+        }))),
+        PollOutcome::Error(msg) => Ok(Json(json!({
+            "status": "error",
+            "message": msg,
+        }))),
+    }
+}
+
+pub async fn qr_register_cancel(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let db = hub.db();
+    let actor = hub.auth_db(&db, &headers)?;
+    require_admin(&actor)?;
+    hub.bot
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .qr_session = None;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn reconnect(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    {
+        let db = hub.db();
+        let actor = hub.auth_db(&db, &headers)?;
+        require_admin(&actor)?;
+    }
+    hub.sync_feishu_ws();
+    Ok(Json(json!({ "ok": true, "status": hub.bot.status() })))
+}
+
+/// 桌面端拉取派发给当前登录成员的待领取飞书任务及已决审批。
+pub async fn pending_dispatches(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    let mut st = db.prepare(
+        "SELECT id, sender_open_id, sender_name, chat_id, chat_type, chat_name,
+                message_id, parent_id, parent_task_id, project_hint, force_new, prompt, created_at
+         FROM feishu_dispatches
+         WHERE target_user_id = ?1 AND status = 'queued'
+         ORDER BY created_at ASC
+         LIMIT 20",
+    )?;
+    let dispatches: Vec<Value> = st
+        .query_map([&user.id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "sender_open_id": r.get::<_, String>(1)?,
+                "sender_name": r.get::<_, Option<String>>(2)?,
+                "chat_id": r.get::<_, String>(3)?,
+                "chat_type": r.get::<_, String>(4)?,
+                "chat_name": r.get::<_, Option<String>>(5)?,
+                "message_id": r.get::<_, String>(6)?,
+                "parent_id": r.get::<_, Option<String>>(7)?,
+                "parent_task_id": r.get::<_, Option<String>>(8)?,
+                "project_hint": r.get::<_, Option<String>>(9)?,
+                "force_new": r.get::<_, i64>(10)? != 0,
+                "prompt": r.get::<_, String>(11)?,
+                "created_at": r.get::<_, i64>(12)?,
+            }))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let mut ast = db.prepare(
+        "SELECT dispatch_id, approval_id, decision, decided_at
+         FROM feishu_dispatch_approvals
+         WHERE target_user_id = ?1 AND decision IS NOT NULL
+         ORDER BY decided_at ASC
+         LIMIT 50",
+    )?;
+    let decided_approvals: Vec<Value> = ast
+        .query_map([&user.id], |r| {
+            Ok(json!({
+                "dispatch_id": r.get::<_, String>(0)?,
+                "approval_id": r.get::<_, String>(1)?,
+                "decision": r.get::<_, String>(2)?,
+                "decided_at": r.get::<_, i64>(3)?,
+            }))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    Ok(Json(json!({
+        "dispatches": dispatches,
+        "decided_approvals": decided_approvals,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ClaimDispatchReq {
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_title: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+}
+
+/// 成员设备原子领取飞书派活任务（防止多设备重复执行）。
+pub async fn claim_dispatch(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ClaimDispatchReq>,
+) -> ApiResult {
+    let (user_name, chat_id, chat_type, reply_card_id, prompt) = {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let user = hub.auth_db(&tx, &headers)?;
+        let row: Option<(String, String, String, Option<String>, String, String)> = tx
+            .query_row(
+                "SELECT target_user_id, chat_id, chat_type, reply_card_id, prompt, status
+                 FROM feishu_dispatches WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((target_uid, chat_id, chat_type, reply_card_id, prompt, status)) = row else {
+            return Err(ApiError(StatusCode::NOT_FOUND, "派活任务不存在".into()));
+        };
+        if target_uid != user.id {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权领取他人派活任务".into()));
+        }
+        if status != "queued" {
+            return Err(ApiError(StatusCode::CONFLICT, "该派活任务已被其他设备领取".into()));
+        }
+        let now = now_ms();
+        tx.execute(
+            "UPDATE feishu_dispatches
+             SET status='running', claimed_device=?1, task_id=?2, task_title=?3, updated_at=?4
+             WHERE id=?5 AND status='queued'",
+            params![req.device, req.task_id, req.task_title, now, id],
+        )?;
+        tx.commit()?;
+        (user.display_name, chat_id, chat_type, reply_card_id, prompt)
+    };
+
+    if let (Some(api), Some(card_mid)) = (hub.bot.current_api(), reply_card_id.filter(|s| !s.is_empty())) {
+        let place = ChatPlace {
+            id: chat_id,
+            kind: ChatKind::parse(&chat_type),
+            name: None,
+        };
+        let proj = req
+            .project_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|p| format!(" · 项目 `{p}`"))
+            .unwrap_or_default();
+        let card = CardOut {
+            title: Some(format!("执行中 · {user_name}{proj}")),
+            template: CardTemplate::Blue,
+            markdown: format!(
+                "{}\n\n<font color='grey'>{} 的桌面端已领取并在本机隔离工作区执行中…</font>",
+                truncate_preview(&prompt, 160),
+                user_name
+            ),
+            ..Default::default()
+        };
+        let _ = api.update_card(&place, &card_mid, &card).await;
+    }
+
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+#[derive(Deserialize)]
+pub struct DispatchResultReq {
+    pub status: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_title: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// 成员设备回传本地执行摘要 -> Hub 通过飞书卡片 JSON 2.0 通知原群/单聊。
+pub async fn report_result(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DispatchResultReq>,
+) -> ApiResult {
+    if !matches!(req.status.as_str(), "completed" | "failed" | "interrupted") {
+        return Err(bad("未知结束状态"));
+    }
+
+    let (chat_id, chat_type, message_id, reply_card_id, fallback_title) = {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let user = hub.auth_db(&tx, &headers)?;
+        let row: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT target_user_id, chat_id, chat_type, message_id, reply_card_id, task_title
+                 FROM feishu_dispatches WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((target_uid, chat_id, chat_type, message_id, reply_card_id, existing_title)) = row else {
+            return Err(ApiError(StatusCode::NOT_FOUND, "派活任务不存在".into()));
+        };
+        if target_uid != user.id {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权更新他人派活任务".into()));
+        }
+        let now = now_ms();
+        let title = req
+            .task_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(existing_title.as_deref())
+            .unwrap_or("DevPulse 任务")
+            .to_string();
+        tx.execute(
+            "UPDATE feishu_dispatches
+             SET status=?1, task_id=COALESCE(?2, task_id), task_title=?3, branch=?4, agent=?5,
+                 result_summary=?6, updated_at=?7
+             WHERE id=?8",
+            params![
+                req.status,
+                req.task_id,
+                title,
+                req.branch,
+                req.agent,
+                req.summary,
+                now,
+                id
+            ],
+        )?;
+        // 任务结束后清理已决审批记录
+        tx.execute("DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1", [&id])?;
+        tx.commit()?;
+        (chat_id, chat_type, message_id, reply_card_id, title)
+    };
+
+    let mut card_replied = false;
+    if let Some(api) = hub.bot.current_api() {
+        let place = ChatPlace {
+            id: chat_id,
+            kind: ChatKind::parse(&chat_type),
+            name: None,
+        };
+        let card = task_result_card(
+            &req.status,
+            &fallback_title,
+            req.project_name.as_deref(),
+            req.branch.as_deref(),
+            req.agent.as_deref(),
+            &req.summary,
+        );
+        // 短结果优先原位更新进展卡；超长结果分片引用回复原消息
+        if card.markdown.len() <= devpulse_feishu::card::MAX_CARD_MARKDOWN_BYTES
+            && let Some(card_mid) = reply_card_id.as_deref().filter(|s| !s.is_empty())
+            && api.update_card(&place, card_mid, &card).await.is_ok()
+        {
+            card_replied = true;
+        }
+        if !card_replied
+            && let Ok(new_mid) = api.send_card(&place, Some(&message_id), &card).await
+        {
+            let _ = hub.db().execute(
+                "UPDATE feishu_dispatches SET reply_card_id=?1 WHERE id=?2",
+                params![new_mid, id],
+            );
+            card_replied = true;
+        }
+    }
+
+    Ok(Json(json!({ "ok": true, "card_replied": card_replied })))
+}
+
+#[derive(Deserialize)]
+pub struct DispatchApprovalReq {
+    pub approval_id: String,
+    #[serde(default)]
+    pub task_title: Option<String>,
+    pub action_desc: String,
+}
+
+/// 成员设备上报审批请求 -> Hub 向原飞书会话发出橙色审批卡片（仅执行成员本人可点）。
+pub async fn post_approval(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DispatchApprovalReq>,
+) -> ApiResult {
+    let (user_id, authorized_open_id, chat_id, chat_type, message_id, task_title) = {
+        let db = hub.db();
+        let user = hub.auth_db(&db, &headers)?;
+        let row: Option<(String, String, String, String, Option<String>)> = db
+            .query_row(
+                "SELECT target_user_id, chat_id, chat_type, message_id, task_title
+                 FROM feishu_dispatches WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((target_uid, chat_id, chat_type, message_id, existing_title)) = row else {
+            return Err(ApiError(StatusCode::NOT_FOUND, "派活任务不存在".into()));
+        };
+        if target_uid != user.id {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权操作他人派活任务".into()));
+        }
+        let open_id: String = db
+            .query_row(
+                "SELECT open_id FROM feishu_member_bindings WHERE user_id=?1",
+                [&user.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let title = req
+            .task_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(existing_title.as_deref())
+            .unwrap_or("DevPulse 任务")
+            .to_string();
+        (user.id, open_id, chat_id, chat_type, message_id, title)
+    };
+
+    let Some(api) = hub.bot.current_api() else {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "中心飞书长连接未启动".into()));
+    };
+    let allow_tok = random_token("hapv");
+    let deny_tok = random_token("hdny");
+    let place = ChatPlace {
+        id: chat_id,
+        kind: ChatKind::parse(&chat_type),
+        name: None,
+    };
+    let card = approval_card(&task_title, &req.action_desc, allow_tok.clone(), deny_tok.clone());
+    let card_mid = api
+        .send_card(&place, Some(&message_id), &card)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("发送飞书审批卡片失败：{e}")))?;
+
+    hub.db().execute(
+        "INSERT INTO feishu_dispatch_approvals
+         (token_allow, token_deny, dispatch_id, approval_id, target_user_id, authorized_open_id, task_title, action_desc, card_message_id, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            allow_tok,
+            deny_tok,
+            id,
+            req.approval_id,
+            user_id,
+            authorized_open_id,
+            task_title,
+            req.action_desc,
+            card_mid,
+            now_ms()
+        ],
+    )?;
+
+    Ok(Json(json!({ "ok": true, "card_message_id": card_mid })))
+}
+
+/// 确认桌面端已消费审批决定（删除已处理审批行）。
+pub async fn ack_approval(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path((id, approval_id)): Path<(String, String)>,
+) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    db.execute(
+        "DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1 AND approval_id=?2 AND target_user_id=?3",
+        params![id, approval_id, user.id],
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------- 长连接消息与卡片回调处理
+
+async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) {
+    if msg.from_self || now_ms().saturating_sub(msg.create_time_ms) > MAX_EVENT_AGE_MS {
+        return;
+    }
+    if msg.place.kind == ChatKind::Group && !msg.mentions_bot && !msg.reply_to_bot {
+        return;
+    }
+
+    // 幂等去重
+    {
+        let db = hub.db();
+        let dedup_id = if !msg.event_id.is_empty() {
+            msg.event_id.as_str()
+        } else {
+            msg.message_id.as_str()
+        };
+        let inserted = db
+            .execute(
+                "INSERT OR IGNORE INTO feishu_webhook_events(event_id,event_type,doc_token,received_at) VALUES (?1,'im.message.receive_v1',?2,?3)",
+                params![dedup_id, msg.message_id, now_ms()],
+            )
+            .unwrap_or(0);
+        if inserted == 0 {
+            return;
+        }
+    }
+
+    let trimmed = msg.text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "/help" | "help" | "帮助") {
+        let card = CardOut {
+            title: Some("DevPulse 团队飞书派活指南".into()),
+            template: CardTemplate::Blue,
+            markdown: [
+                "- **单聊直接发消息**：派活给你自己已绑定飞书的 DevPulse 桌面端",
+                "- **群聊 `@机器人 任务描述`**：派活给发消息本人，或 `@机器人 @某成员 任务描述` 派活给指定已绑定成员",
+                "- **指定项目**：`#项目名 任务描述` 或 `/new #项目名 任务描述`",
+                "- **引用回复机器人卡片**：自动续接同一任务线程",
+                "- **查询进度**：`/tasks` 查看你当前在团队中心同步的任务状态",
+            ]
+            .join("\n"),
+            ..Default::default()
+        };
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    }
+
+    // 解析目标成员与续接任务上下文
+    let resolved = resolve_team_target(hub, &msg);
+    let Some((target_uid, target_name, parent_task_id)) = resolved else {
+        let card = CardOut {
+            title: Some("尚未绑定团队飞书账号".into()),
+            template: CardTemplate::Orange,
+            markdown: "未找到已绑定该飞书账号的 DevPulse 团队成员。请先在 DevPulse 桌面端连接团队中心并完成飞书身份绑定（或在群内同时 `@已绑定成员`）。".into(),
+            ..Default::default()
+        };
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    };
+
+    if matches!(lower.as_str(), "/tasks" | "任务列表") {
+        let body = {
+            let db = hub.db();
+            let st = db.prepare(
+                "SELECT title, status, project_name FROM team_tasks
+                 WHERE user_id=?1 AND archived=0
+                 ORDER BY last_activity_at DESC LIMIT 8",
+            );
+            match st {
+                Ok(mut stmt) => {
+                    let rows: Vec<String> = stmt
+                        .query_map([&target_uid], |r| {
+                            let title: String = r.get(0)?;
+                            let status: String = r.get(1)?;
+                            let proj: Option<String> = r.get(2)?;
+                            let p = proj.map(|s| format!("（{s}）")).unwrap_or_default();
+                            Ok(format!("- [{status}] {title}{p}"))
+                        })
+                        .ok()
+                        .map(|it| it.filter_map(Result::ok).collect())
+                        .unwrap_or_default();
+                    if rows.is_empty() {
+                        format!("{target_name} 当前暂无同步中的活跃任务。")
+                    } else {
+                        rows.join("\n")
+                    }
+                }
+                Err(_) => "读取任务列表失败".into(),
+            }
+        };
+        let card = CardOut {
+            title: Some(format!("{target_name} 的团队任务")),
+            template: CardTemplate::Blue,
+            markdown: body,
+            ..Default::default()
+        };
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    }
+
+    let (project_hint, force_new, prompt) = parse_team_prompt(trimmed);
+    if prompt.is_empty() {
+        let card = CardOut {
+            title: Some("请输入任务描述".into()),
+            template: CardTemplate::Grey,
+            markdown: "发送 `/help` 查看团队飞书派活指令。".into(),
+            muted: true,
+            ..Default::default()
+        };
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    }
+
+    let _ = api.add_glance_reaction(&msg.message_id).await;
+
+    let dispatch_id = new_id();
+    let sender_display = msg
+        .sender_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("飞书成员");
+    let proj_label = project_hint
+        .as_deref()
+        .map(|p| format!(" · 项目 `{p}`"))
+        .unwrap_or_default();
+    let initial_card = CardOut {
+        title: Some(format!("已受理 · 派给 {target_name}{proj_label}")),
+        template: CardTemplate::Blue,
+        markdown: format!(
+            "{}\n\n<font color='grey'>发起人：{sender_display} · 等待 {target_name} 的 DevPulse 桌面端领取执行…</font>",
+            truncate_preview(&prompt, 180)
+        ),
+        ..Default::default()
+    };
+    let reply_card_id = api
+        .send_card(&msg.place, Some(&msg.message_id), &initial_card)
+        .await
+        .ok();
+
+    let now = now_ms();
+    let db = hub.db();
+    let inserted = db
+        .execute(
+            "INSERT OR IGNORE INTO feishu_dispatches
+             (id, target_user_id, sender_open_id, sender_name, chat_id, chat_type, chat_name,
+              message_id, parent_id, parent_task_id, reply_card_id, project_hint, force_new, prompt,
+              status, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'queued',?15,?15)",
+            params![
+                dispatch_id,
+                target_uid,
+                msg.sender_open_id,
+                msg.sender_name,
+                msg.place.id,
+                msg.place.kind.as_str(),
+                msg.place.name,
+                msg.message_id,
+                msg.parent_id,
+                if force_new { None } else { parent_task_id },
+                reply_card_id,
+                project_hint,
+                if force_new { 1 } else { 0 },
+                prompt,
+                now
+            ],
+        )
+        .unwrap_or(0);
+    if inserted > 0 {
+        let _ = push_event(
+            &db,
+            &target_uid,
+            "feishu-bot",
+            "feishu_dispatch",
+            &dispatch_id,
+            &format!("飞书新派活（来自 {sender_display}）"),
+            &truncate_preview(&prompt, 120),
+        );
+    }
+}
+
+async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
+    let row: Option<(String, String, String, String, String, String, String, Option<String>, bool)> = {
+        let db = hub.db();
+        db.query_row(
+            "SELECT token_allow, dispatch_id, approval_id, target_user_id, authorized_open_id,
+                    task_title, action_desc, decision, (token_allow = ?1)
+             FROM feishu_dispatch_approvals
+             WHERE token_allow = ?1 OR token_deny = ?1",
+            [&action.token],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get::<_, i64>(8)? != 0,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
+
+    let Some((token_allow, dispatch_id, approval_id, target_uid, authorized_open_id, task_title, action_desc, existing_decision, is_allow)) = row else {
+        return Some(json!({"toast": {"type": "info", "content": "该审批操作已过期或已处理"}}));
+    };
+
+    if existing_decision.is_some() {
+        return Some(json!({"toast": {"type": "info", "content": "该审批已完成，无需重复点击"}}));
+    }
+    if !authorized_open_id.is_empty() && authorized_open_id != action.operator_open_id {
+        return Some(json!({"toast": {"type": "warning", "content": "仅任务执行成员本人可审批"}}));
+    }
+
+    let decision = if is_allow { "accept" } else { "decline" };
+    let label = if is_allow { "已允许执行" } else { "已拒绝" };
+    let now = now_ms();
+    {
+        let db = hub.db();
+        let _ = db.execute(
+            "UPDATE feishu_dispatch_approvals SET decision=?1, decided_at=?2 WHERE token_allow=?3 AND decision IS NULL",
+            params![decision, now, token_allow],
+        );
+        let _ = push_event(
+            &db,
+            &target_uid,
+            "feishu-bot",
+            "feishu_approval_decision",
+            &dispatch_id,
+            &format!("飞书审批{label}"),
+            &approval_id,
+        );
+    }
+
+    let updated = CardOut {
+        title: Some(format!("{label} · {task_title}")),
+        template: if is_allow { CardTemplate::Green } else { CardTemplate::Grey },
+        markdown: format!("{action_desc}\n\n<font color='grey'>处理结果：{label}（已通知桌面端继续执行）</font>"),
+        buttons: Vec::new(),
+        muted: !is_allow,
+    };
+    let _ = api.update_card(&action.place, &action.message_id, &updated).await;
+
+    Some(json!({"toast": {"type": "success", "content": label}}))
+}
+
+fn resolve_team_target(hub: &Hub, msg: &InboundMessage) -> Option<(String, String, Option<String>)> {
+    let db = hub.db();
+
+    // 1. 引用回复机器人历史卡片 -> 优先回到同一执行成员与原任务
+    if let Some(ref pid) = msg.parent_id
+        && let Ok(Some((uid, name, task_id))) = db
+            .query_row(
+                "SELECT d.target_user_id, u.display_name, d.task_id
+                 FROM feishu_dispatches d
+                 JOIN users u ON u.id = d.target_user_id
+                 WHERE d.reply_card_id = ?1 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+                [pid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+            )
+            .optional()
+    {
+        return Some((uid, name, task_id));
+    }
+
+    // 2. 群聊中除机器人外还 @ 了某位已绑定成员 -> 派活给该成员
+    if msg.place.kind == ChatKind::Group {
+        for m in &msg.other_mentions {
+            if let Ok(Some((uid, name))) = lookup_bound_member(&db, &m.open_id) {
+                return Some((uid, name, None));
+            }
+        }
+    }
+
+    // 3. 回落到发消息本人（单聊或群聊只 @ 机器人）
+    lookup_bound_member(&db, &msg.sender_open_id)
+        .ok()
+        .flatten()
+        .map(|(uid, name)| (uid, name, None))
+}
+
+fn lookup_bound_member(db: &rusqlite::Connection, open_id: &str) -> rusqlite::Result<Option<(String, String)>> {
+    if open_id.is_empty() {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT b.user_id, u.display_name
+         FROM feishu_member_bindings b
+         JOIN users u ON u.id = b.user_id
+         WHERE b.open_id = ?1 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+        [open_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+fn parse_team_prompt(raw: &str) -> (Option<String>, bool, String) {
+    let mut rest = raw.trim();
+    let mut force_new = false;
+    let mut project_hint = None;
+    if let Some(after) = rest.strip_prefix("/new").filter(|s| s.is_empty() || s.starts_with(char::is_whitespace)) {
+        force_new = true;
+        rest = after.trim_start();
+    }
+    if let Some(after) = rest.strip_prefix("/project ").or_else(|| rest.strip_prefix("/p ")) {
+        let mut parts = after.trim_start().splitn(2, char::is_whitespace);
+        if let Some(p) = parts.next().filter(|s| !s.is_empty()) {
+            project_hint = Some(p.to_string());
+            rest = parts.next().unwrap_or("").trim_start();
+        }
+    } else if let Some(after) = rest.strip_prefix('#') {
+        let mut parts = after.splitn(2, char::is_whitespace);
+        if let Some(p) = parts.next().filter(|s| !s.is_empty()) {
+            project_hint = Some(p.to_string());
+            rest = parts.next().unwrap_or("").trim_start();
+        }
+    }
+    (project_hint, force_new, rest.trim().to_string())
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let mut chars = s.trim().chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn random_token(prefix: &str) -> String {
+    let mut b = [0u8; 8];
+    let _ = getrandom::fill(&mut b);
+    format!("{prefix}_{}", hex::encode(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devpulse_feishu::ws::MentionInfo;
+
+    fn make_hub_with_members() -> (Hub, HeaderMap, HeaderMap) {
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let db = hub.db();
+        db.execute("INSERT INTO users VALUES ('u_admin','admin','管理员','hash','admin',0,NULL)", []).unwrap();
+        db.execute("INSERT INTO users VALUES ('u_bob','bob','小博','hash','member',0,NULL)", []).unwrap();
+        db.execute(
+            "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('u_admin','ou_admin','管理员',1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('u_bob','ou_bob','小博',1,1)",
+            [],
+        )
+        .unwrap();
+        let t_admin = hub.issue_token(&db, "u_admin", None).unwrap();
+        let t_bob = hub.issue_token(&db, "u_bob", None).unwrap();
+        drop(db);
+        let mk = |tok: String| {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            h
+        };
+        (hub, mk(t_admin), mk(t_bob))
+    }
+
+    #[tokio::test]
+    async fn team_group_mention_routes_to_bound_member_claims_once_and_enforces_approval_owner() {
+        let (hub, _admin_h, bob_h) = make_hub_with_members();
+        let api = FeishuBotApi::with_base("cli_team", "sec_team", Brand::Feishu, "http://127.0.0.1:9");
+
+        // 群里管理员 @机器人 @小博 派活
+        let msg = InboundMessage {
+            event_id: "ev_team_1".into(),
+            message_id: "om_team_1".into(),
+            parent_id: None,
+            place: ChatPlace { id: "oc_team_grp".into(), kind: ChatKind::Group, name: Some("研发群".into()) },
+            sender_open_id: "ou_admin".into(),
+            sender_name: Some("管理员".into()),
+            sender_type: "user".into(),
+            from_self: false,
+            text: "#devpulse 修复飞书派活单测".into(),
+            mentions_bot: true,
+            reply_to_bot: false,
+            other_mentions: vec![MentionInfo {
+                key: "@_user_2".into(),
+                open_id: "ou_bob".into(),
+                name: "小博".into(),
+            }],
+            create_time_ms: now_ms(),
+        };
+        handle_hub_message(&hub, &api, msg).await;
+
+        // 小博桌面端拉取待执行任务
+        let pend = pending_dispatches(State(hub.clone()), bob_h.clone()).await.unwrap();
+        let list = pend["dispatches"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let did = list[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(list[0]["project_hint"], "devpulse");
+        assert_eq!(list[0]["prompt"], "修复飞书派活单测");
+
+        // 小博设备 1 领取成功，设备 2 重复领取返回 409 CONFLICT
+        let claim_req = ClaimDispatchReq {
+            device: Some("mac-1".into()),
+            task_id: Some("task_local_1".into()),
+            task_title: Some("修复飞书派活单测".into()),
+            project_name: Some("devpulse".into()),
+        };
+        let _ = claim_dispatch(State(hub.clone()), bob_h.clone(), Path(did.clone()), Json(claim_req))
+            .await
+            .unwrap();
+        let dup = claim_dispatch(
+            State(hub.clone()),
+            bob_h.clone(),
+            Path(did.clone()),
+            Json(ClaimDispatchReq::default()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup.0, StatusCode::CONFLICT);
+
+        // 插入一条审批记录：非本人点击被拒绝，本人点击通过并落盘
+        hub.db()
+            .execute(
+                "INSERT INTO feishu_dispatch_approvals
+                 (token_allow, token_deny, dispatch_id, approval_id, target_user_id, authorized_open_id, task_title, action_desc, card_message_id, created_at)
+                 VALUES ('tok_ok','tok_no',?1,'ap_1','u_bob','ou_bob','修复','执行 cargo test','om_c1',1)",
+                [&did],
+            )
+            .unwrap();
+
+        let outsider_click = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_c1".into(),
+                operator_open_id: "ou_admin".into(),
+                operator_name: Some("管理员".into()),
+                message_id: "om_c1".into(),
+                place: ChatPlace { id: "oc_team_grp".into(), kind: ChatKind::Group, name: None },
+                token: "tok_ok".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(outsider_click["toast"]["content"].as_str().unwrap().contains("仅任务执行成员本人"));
+
+        let bob_click = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_c2".into(),
+                operator_open_id: "ou_bob".into(),
+                operator_name: Some("小博".into()),
+                message_id: "om_c1".into(),
+                place: ChatPlace { id: "oc_team_grp".into(), kind: ChatKind::Group, name: None },
+                token: "tok_ok".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bob_click["toast"]["content"], "已允许执行");
+
+        let pend2 = pending_dispatches(State(hub.clone()), bob_h.clone()).await.unwrap();
+        assert_eq!(pend2["decided_approvals"][0]["decision"], "accept");
+
+        // 回传执行结果并清理审批
+        let _ = report_result(
+            State(hub.clone()),
+            bob_h.clone(),
+            Path(did.clone()),
+            Json(DispatchResultReq {
+                status: "completed".into(),
+                task_id: Some("task_local_1".into()),
+                task_title: Some("修复飞书派活单测".into()),
+                project_name: Some("devpulse".into()),
+                branch: Some("devpulse/abc".into()),
+                agent: Some("codex".into()),
+                summary: "全部测试已通过".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let st: String = hub
+            .db()
+            .query_row("SELECT status FROM feishu_dispatches WHERE id=?1", [&did], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st, "completed");
+    }
+}

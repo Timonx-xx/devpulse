@@ -390,6 +390,7 @@ export interface FeishuTaskDraft {
 export interface HubFeishuCapabilities {
   mode: string; app_id_configured: boolean; oauth_configured: boolean;
   callback_configured: boolean; signature_enforced: boolean; callback_path: string;
+  ws_enabled?: boolean; brand?: FeishuBrand;
 }
 export interface HubFeishuConfigView {
   app_id: string;
@@ -401,6 +402,83 @@ export interface HubFeishuConfigView {
   updated_at: number | null;
   updated_by: string | null;
   updated_by_name: string | null;
+  ws_enabled?: boolean;
+  brand?: FeishuBrand;
+}
+
+export type FeishuBrand = "feishu" | "lark";
+export type BotConnectionState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "not_ready"
+  | "unauthorized"
+  | "failed";
+export interface BotStatusSnapshot {
+  state: BotConnectionState;
+  reason: string | null;
+  brand: FeishuBrand;
+  bot_open_id: string | null;
+  bot_name: string | null;
+  connected_at: number | null;
+  last_event_at: number | null;
+  events_received: number;
+  reconnects: number;
+}
+export interface FeishuManualSetupGuide {
+  scopes_import_json: Record<string, any>;
+  events: string[];
+  callbacks: string[];
+}
+export interface FeishuPairingCodeView {
+  code: string;
+  expires_at: number;
+  command_hint: string;
+}
+export interface FeishuBotConfigView {
+  enabled: boolean;
+  app_id: string;
+  has_app_secret: boolean;
+  brand: FeishuBrand;
+  owner_open_id: string | null;
+  owner_name: string | null;
+  default_project_id: string | null;
+  allow_others: boolean;
+  storage_backend: string;
+  status: BotStatusSnapshot;
+  pairing: FeishuPairingCodeView | null;
+  manual_guide: FeishuManualSetupGuide;
+}
+export interface FeishuRegistrationView {
+  session_id: string;
+  qr_url: string;
+  qr_svg: string;
+  expires_at: number;
+  interval_secs: number;
+  brand: FeishuBrand;
+}
+export interface FeishuQrPollResponse {
+  status: "pending" | "completed" | "expired" | "denied" | "error";
+  interval_secs?: number | null;
+  brand?: FeishuBrand | null;
+  message?: string | null;
+  config?: FeishuBotConfigView | null;
+}
+export interface HubFeishuDispatchSummary {
+  id: string;
+  target_user_id: string;
+  target_user_name: string;
+  sender_name: string | null;
+  chat_type: string;
+  chat_name: string | null;
+  project_hint: string | null;
+  prompt: string;
+  status: string;
+  task_title: string | null;
+  branch: string | null;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface PdsToolInfo {
@@ -564,6 +642,29 @@ export const api = {
   feishuSetItemStatus: (id: string, status: FeishuItemStatus, linkedTaskId?: string | null) =>
     invoke<FeishuItem>("feishu_set_item_status", { id, status, linkedTaskId: linkedTaskId ?? null }),
   feishuMentionCount: () => invoke<number>("feishu_mention_count"),
+  feishuBotConfig: () => invoke<FeishuBotConfigView>("feishu_bot_config"),
+  feishuBotSaveConfig: (req: {
+    enabled?: boolean | null;
+    app_id?: string | null;
+    app_secret?: string | null;
+    clear_secret?: boolean;
+    reuse_doc_app?: boolean;
+    brand?: FeishuBrand | null;
+    default_project_id?: string | null;
+    allow_others?: boolean | null;
+  }) => invoke<FeishuBotConfigView>("feishu_bot_save_config", { req }),
+  feishuBotQrBegin: (opts?: { brand?: FeishuBrand; name?: string; desc?: string }) =>
+    invoke<FeishuRegistrationView>("feishu_bot_qr_begin", {
+      brand: opts?.brand ?? null,
+      name: opts?.name ?? null,
+      desc: opts?.desc ?? null,
+    }),
+  feishuBotQrPoll: (sessionId: string) =>
+    invoke<FeishuQrPollResponse>("feishu_bot_qr_poll", { sessionId }),
+  feishuBotQrCancel: () => invoke<void>("feishu_bot_qr_cancel"),
+  feishuBotPairingCode: () => invoke<FeishuPairingCodeView>("feishu_bot_pairing_code"),
+  feishuBotUnbindOwner: () => invoke<FeishuBotConfigView>("feishu_bot_unbind_owner"),
+  feishuBotReconnect: () => invoke<BotStatusSnapshot>("feishu_bot_reconnect"),
   pdsMcpConfig: () => invoke<PdsMcpConfigView>("pds_mcp_config"),
   pdsMcpSaveConfig: (req: {
     enabled?: boolean; url?: string; token_env_var?: string; enabled_project_ids?: string[];

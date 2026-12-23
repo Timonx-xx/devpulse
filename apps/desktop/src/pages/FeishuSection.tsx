@@ -7,6 +7,7 @@ import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
+import { FeishuBotSection } from "./FeishuBotSection";
 import { TeamFeishuSection } from "./TeamFeishuSection";
 
 const INTERVALS = [
@@ -149,6 +150,8 @@ export function FeishuSection() {
 
   return (
     <>
+      <FeishuBotSection />
+
       <Group
         title="飞书自建应用（个人版直连）"
         note={`App Secret 与 OAuth 令牌采用 Encrypt-then-MAC 独立加密存储（${cfg.storage_backend}），绝不写入 devpulse.db、不进多设备同步、不落明文日志。`}

@@ -1,19 +1,49 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
   errText,
   timeAgo,
+  type BotConnectionState,
+  type BotStatusSnapshot,
+  type FeishuBrand,
+  type FeishuManualSetupGuide,
+  type FeishuRegistrationView,
   type HubFeishuCapabilities,
   type HubFeishuConfigView,
+  type HubFeishuDispatchSummary,
   type HubState,
 } from "../api";
 import { actions, toast, toastError } from "../store";
 import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
+import { Select } from "../components/Select";
 
 const DEFAULT_OAUTH_REDIRECT = "http://127.0.0.1:17879/feishu/oauth/callback";
+
+const BOT_STATE_LABEL: Record<BotConnectionState, { text: string; dot: string }> = {
+  connected: { text: "中心长连接已在线", dot: "dot-ok" },
+  connecting: { text: "正在建立中心长连接…", dot: "dot-warn" },
+  reconnecting: { text: "中心长连接重连中…", dot: "dot-warn" },
+  not_ready: { text: "待应用发布或开启长连接", dot: "dot-warn" },
+  unauthorized: { text: "凭据无效，已停止重试", dot: "dot-bad" },
+  failed: { text: "连接失败，等待重试", dot: "dot-bad" },
+  disconnected: { text: "未启动", dot: "dot-n" },
+};
+
+const BRAND_OPTIONS = [
+  { value: "feishu", label: "飞书（国内版）" },
+  { value: "lark", label: "Lark（国际版）" },
+];
+
+const DISPATCH_STATUS_LABEL: Record<string, string> = {
+  queued: "待领取",
+  running: "执行中",
+  completed: "已完成",
+  failed: "失败",
+  interrupted: "已停止",
+};
 
 function isLocalOrHttpUrl(raw: string): boolean {
   const s = raw.trim().toLowerCase();
@@ -58,8 +88,42 @@ export function TeamFeishuSection({
   const [appSecret, setAppSecret] = useState("");
   const [verificationToken, setVerificationToken] = useState("");
   const [encryptKey, setEncryptKey] = useState("");
+  const [wsEnabled, setWsEnabled] = useState(false);
+  const [brand, setBrand] = useState<FeishuBrand>("feishu");
+  const [botStatus, setBotStatus] = useState<BotStatusSnapshot | null>(null);
+  const [manualGuide, setManualGuide] = useState<FeishuManualSetupGuide | null>(null);
+  const [dispatches, setDispatches] = useState<HubFeishuDispatchSummary[]>([]);
+  const [qrAppName, setQrAppName] = useState("DevPulse 团队派活助手");
+  const [qr, setQr] = useState<FeishuRegistrationView | null>(null);
+  const [qrStatusText, setQrStatusText] = useState("");
   const [busy, setBusy] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+  const pollTimer = useRef<number | null>(null);
+
+  const clearPoll = () => {
+    if (pollTimer.current !== null) {
+      window.clearTimeout(pollTimer.current);
+      pollTimer.current = null;
+    }
+  };
+
+  const loadBotStatus = async () => {
+    try {
+      const st = await api.hub<{
+        status: BotStatusSnapshot;
+        ws_enabled: boolean;
+        brand: FeishuBrand;
+        manual_guide?: FeishuManualSetupGuide;
+        dispatches?: HubFeishuDispatchSummary[];
+      }>("GET", "/api/feishu/bot/status");
+      setBotStatus(st.status);
+      setManualGuide(st.manual_guide ?? null);
+      setDispatches(st.dispatches ?? []);
+    } catch {
+      setBotStatus(null);
+      setDispatches([]);
+    }
+  };
 
   const load = async () => {
     setLoading(true);
@@ -71,6 +135,8 @@ export function TeamFeishuSection({
       if (!h.connected) {
         setCaps(null);
         setCfg(null);
+        setBotStatus(null);
+        setDispatches([]);
         return;
       }
       const isAdmin = h.user?.role === "admin";
@@ -83,6 +149,9 @@ export function TeamFeishuSection({
           setCfg(res.config);
           setCaps(res.capabilities);
           setAppId(res.config.app_id ?? "");
+          setWsEnabled(!!res.config.ws_enabled);
+          setBrand((res.config.brand as FeishuBrand) || "feishu");
+          await loadBotStatus();
           return;
         } catch (e) {
           const msg = errText(e);
@@ -100,6 +169,9 @@ export function TeamFeishuSection({
       const capRes = await api.hub<{ feishu: HubFeishuCapabilities }>("GET", "/api/feishu/capabilities");
       setCaps(capRes.feishu);
       setCfg(null);
+      setWsEnabled(!!capRes.feishu.ws_enabled);
+      setBrand((capRes.feishu.brand as FeishuBrand) || "feishu");
+      await loadBotStatus();
     } catch (e) {
       if (!(await api.hubState()).connected) {
         onAuthExpired?.();
@@ -117,8 +189,82 @@ export function TeamFeishuSection({
       load();
     };
     window.addEventListener("dp-hub-feishu-updated", onUpdated);
-    return () => window.removeEventListener("dp-hub-feishu-updated", onUpdated);
+    return () => {
+      clearPoll();
+      window.removeEventListener("dp-hub-feishu-updated", onUpdated);
+    };
   }, [externalHub?.connected, externalHub?.url, externalHub?.user?.role]);
+
+  const scheduleQrPoll = (sessionId: string, secs: number) => {
+    clearPoll();
+    pollTimer.current = window.setTimeout(async () => {
+      try {
+        const res = await api.hub<{
+          status: string;
+          interval_secs?: number;
+          message?: string;
+          config?: HubFeishuConfigView;
+          capabilities?: HubFeishuCapabilities;
+        }>("POST", "/api/feishu/bot/register/poll", { session_id: sessionId });
+        if (res.status === "pending") {
+          setQrStatusText("等待手机飞书扫码确认创建团队自建应用…");
+          scheduleQrPoll(sessionId, res.interval_secs ?? 5);
+        } else if (res.status === "completed") {
+          setQr(null);
+          setQrStatusText("");
+          toast("团队扫码建应用成功", res.message ?? "Hub 已加密保存并启动中心长连接", "success");
+          window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
+          await load();
+        } else {
+          setQr(null);
+          setQrStatusText("");
+          toast("团队扫码未完成", res.message ?? res.status, res.status === "denied" ? "info" : "warn");
+        }
+      } catch (e) {
+        setQr(null);
+        setQrStatusText("");
+        toastError(e, "轮询团队扫码状态失败");
+      }
+    }, Math.max(2, secs) * 1000);
+  };
+
+  const beginHubQr = async () => {
+    setBusy(true);
+    try {
+      const res = await api.hub<{ registration: FeishuRegistrationView }>(
+        "POST",
+        "/api/feishu/bot/register/begin",
+        { brand, name: qrAppName },
+      );
+      setQr(res.registration);
+      setQrStatusText("请用管理员手机飞书扫码，一步创建团队自建应用并自动启动 Hub 中心长连接");
+      scheduleQrPoll(res.registration.session_id, res.registration.interval_secs);
+    } catch (e) {
+      toastError(e, "获取团队扫码建应用二维码失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancelHubQr = async () => {
+    clearPoll();
+    setQr(null);
+    setQrStatusText("");
+    await api.hub("POST", "/api/feishu/bot/register/cancel").catch(() => {});
+  };
+
+  const reconnectHubWs = async () => {
+    setBusy(true);
+    try {
+      const res = await api.hub<{ status: BotStatusSnapshot }>("POST", "/api/feishu/bot/reconnect");
+      setBotStatus(res.status);
+      toast("已触发中心长连接重连", "Hub 正在重新握手飞书长连接", "info");
+    } catch (e) {
+      toastError(e, "触发重连失败");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const copy = async (text: string, label: string) => {
     try {
@@ -145,6 +291,8 @@ export function TeamFeishuSection({
             app_secret: appSecret.trim() || null,
             verification_token: verificationToken.trim() || null,
             encrypt_key: encryptKey.trim() || null,
+            ws_enabled: wsEnabled,
+            brand,
           };
 
       const res = await api.hub<{ ok: boolean; config: HubFeishuConfigView; capabilities: HubFeishuCapabilities }>(
@@ -155,6 +303,9 @@ export function TeamFeishuSection({
       setCfg(res.config);
       setCaps(res.capabilities);
       setAppId(res.config.app_id ?? "");
+      setWsEnabled(!!res.config.ws_enabled);
+      setBrand((res.config.brand as FeishuBrand) || "feishu");
+      await loadBotStatus();
       if (!clearField) {
         setAppSecret("");
         setVerificationToken("");
@@ -245,7 +396,10 @@ export function TeamFeishuSection({
     (appId.trim() !== (cfg?.app_id ?? "") ||
       appSecret.trim().length > 0 ||
       verificationToken.trim().length > 0 ||
-      encryptKey.trim().length > 0);
+      encryptKey.trim().length > 0 ||
+      wsEnabled !== Boolean(cfg?.ws_enabled) ||
+      brand !== ((cfg?.brand as FeishuBrand) || "feishu"));
+  const wsMeta = BOT_STATE_LABEL[botStatus?.state ?? "disconnected"] ?? BOT_STATE_LABEL.disconnected;
 
   return (
     <>
@@ -306,8 +460,131 @@ export function TeamFeishuSection({
         </Row>
 
         <Row
+          label="中心长连接派活（推荐 · 免公网回调）"
+          desc={
+            botStatus?.reason
+              ? botStatus.reason
+              : botStatus?.bot_name
+                ? `机器人：${botStatus.bot_name} · 已收事件 ${botStatus.events_received} 条${botStatus.connected_at ? ` · 连接于 ${timeAgo(botStatus.connected_at)}` : ""}`
+                : "Hub 维护唯一中心 WebSocket 长连接，群聊 @机器人（可指定 @成员）或单聊派活后由成员桌面端本地执行并用卡片回复"
+          }
+        >
+          <span className={"dot " + wsMeta.dot} />
+          <span>{wsMeta.text}</span>
+          {isAdmin && caps?.ws_enabled && (
+            <button type="button" className="btn small" disabled={busy} onClick={reconnectHubWs}>
+              <Icon name="refresh" size={13} />重连
+            </button>
+          )}
+        </Row>
+
+        {isAdmin && cfg && !legacyHub && (
+          <>
+            <Row
+              stack
+              label="管理员一键扫码创建团队自建应用"
+              desc="扫码一步建应用、自动开通长连接与卡片回调权限、加密存入 Hub 数据库并立即上线中心长连接"
+            >
+              <div className="feishu-secret-row">
+                <input
+                  className="input"
+                  aria-label="团队扫码应用名称"
+                  value={qrAppName}
+                  onChange={(e) => setQrAppName(e.target.value)}
+                  placeholder="DevPulse 团队派活助手"
+                  disabled={!!qr}
+                />
+                <Select
+                  label="团队飞书平台"
+                  value={brand}
+                  onChange={(v) => setBrand(v as FeishuBrand)}
+                  options={BRAND_OPTIONS}
+                />
+                {!qr ? (
+                  <button type="button" className="btn small primary" disabled={busy} onClick={beginHubQr}>
+                    扫码创建团队应用
+                  </button>
+                ) : (
+                  <button type="button" className="btn small" onClick={cancelHubQr}>
+                    取消扫码
+                  </button>
+                )}
+              </div>
+              {qr && (
+                <div className="feishu-qr-box">
+                  <div
+                    className="feishu-qr-svg"
+                    aria-label="团队飞书扫码创建应用二维码"
+                    dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
+                  />
+                  <div className="feishu-qr-meta">
+                    <b>{qrStatusText || "等待管理员扫码…"}</b>
+                    <p className="muted small">
+                      扫码后 App Secret 将直接由 Hub 加密落库，同时自动绑定扫码管理员的飞书 open_id 并启动中心长连接。
+                    </p>
+                    <div className="feishu-secret-row">
+                      <button type="button" className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
+                        <Icon name="external" size={13} />浏览器打开
+                      </button>
+                      <button type="button" className="btn small" onClick={() => copy(qr.qr_url, "团队扫码注册链接")}>
+                        <Icon name="copy" size={13} />复制链接
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </Row>
+
+            <label className="fr">
+              <div className="fr-t">
+                启用 Hub 中心 WebSocket 长连接
+                <small>开启后无需公网 HTTPS 反代和 AES 回调加密配置，Hub 实时收事件并把派活路由到已绑定成员的在线桌面端</small>
+              </div>
+              <input
+                type="checkbox"
+                className="switch"
+                checked={wsEnabled}
+                onChange={(e) => setWsEnabled(e.target.checked)}
+              />
+            </label>
+          </>
+        )}
+
+        {dispatches.length > 0 && (
+          <Row stack label="最近团队飞书派活记录" desc="任务在目标成员本机隔离工作区执行，Hub 仅同步状态摘要与卡片回传">
+            <div className="feishu-dispatch-list">
+              {dispatches.slice(0, 6).map((d) => (
+                <div className="feishu-dispatch-row" key={d.id}>
+                  <span className={"pill " + (d.status === "completed" ? "team-st-ok" : d.status === "failed" ? "team-st-warn" : "team-st-muted")}>
+                    {DISPATCH_STATUS_LABEL[d.status] ?? d.status}
+                  </span>
+                  <span className="muted">
+                    {d.sender_name || "成员"} → <b>{d.target_user_name}</b>
+                    {d.project_hint ? ` #${d.project_hint}` : ""}
+                  </span>
+                  <span className="feishu-dispatch-prompt" title={d.prompt}>{d.prompt}</span>
+                  <span className="muted small">{timeAgo(d.updated_at)}</span>
+                </div>
+              ))}
+            </div>
+          </Row>
+        )}
+
+        {manualGuide && isAdmin && (
+          <Row label="手动建应用权限 JSON" desc="受限企业或国际版 Lark 手动建应用时可批量导入，事件与回调均选「使用长连接接收」">
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => copy(JSON.stringify(manualGuide.scopes_import_json, null, 2), "团队权限导入 JSON")}
+            >
+              <Icon name="copy" size={13} />复制权限 JSON
+            </button>
+          </Row>
+        )}
+
+        <Row
           stack
-          label="事件订阅回调地址（填飞书开放平台）"
+          label="HTTP 事件订阅回调地址（可选备用）"
           desc="复制到飞书开放平台「事件与回调 → 事件配置 → 请求地址」（支持 url_verification 挑战、Token 校验与 X-Lark-Signature 验签）"
         >
           <div className="feishu-callback-row">
