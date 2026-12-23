@@ -75,9 +75,25 @@ pub fn remote_url(path: &Path) -> Option<String> {
     run(path, &["remote", "get-url", "origin"]).ok().map(|url| devpulse_core::remote::sanitize_remote(&url)).filter(|s| !s.is_empty())
 }
 
-/// 新建隔离 worktree：`git worktree add -b <branch> <dir> HEAD`。返回基线提交。
+/// 新建隔离 worktree：`git worktree add -b <branch> <dir> <base_ref|HEAD>`。返回基线提交。
 pub fn add_worktree(repo: &Path, dir: &Path, branch: &str) -> Result<String> {
-    let base = head_commit(repo).ok_or_else(|| GitError::Invalid("仓库还没有任何提交，无法创建隔离工作区；请先提交一次或改用“直接改项目目录”".into()))?;
+    add_worktree_from(repo, dir, branch, None)
+}
+
+/// 基于指定引用（分支 / `origin/<branch>` / 提交哈希，空则用 `HEAD`）新建隔离 worktree。返回解析后的基线提交哈希。
+pub fn add_worktree_from(repo: &Path, dir: &Path, branch: &str, base_ref: Option<&str>) -> Result<String> {
+    let target = base_ref.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(r) = target {
+        valid_ref_name(r)?;
+    }
+    let base = match target {
+        Some(r) => run(repo, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]).map_err(|_| {
+            GitError::Invalid(format!("无法定位基准引用 {r}，请先获取远端或改用当前分支"))
+        })?,
+        None => head_commit(repo).ok_or_else(|| {
+            GitError::Invalid("仓库还没有任何提交，无法创建隔离工作区；请先提交一次或改用“直接改项目目录”".into())
+        })?,
+    };
     if let Some(p) = dir.parent() {
         std::fs::create_dir_all(p)?;
     }
@@ -371,7 +387,7 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
     Ok(s)
 }
 
-fn valid_ref_name(name: &str) -> Result<()> {
+pub(crate) fn valid_ref_name(name: &str) -> Result<()> {
     if name.is_empty() || name.starts_with('-') || name.contains("..") || name.chars().any(|c| c.is_whitespace() || "~^:?*[\\".contains(c)) {
         return Err(GitError::Invalid(format!("非法分支名：{name}")));
     }

@@ -285,7 +285,7 @@ impl Engine {
             let _ = lock(&self.store).rename_task(&task_id, &auto_title(&first.text), TitleSource::Auto);
         }
         let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
-        if let Err(e) = self.prepare_workspace(&detail.task, &session) {
+        if let Err(e) = self.prepare_workspace(&detail.task, &session, input.base_ref.as_deref()) {
             let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
             self.emit_task(&task_id);
             return Err(e);
@@ -295,7 +295,7 @@ impl Engine {
         Ok(lock(&self.store).task_detail(&task_id)?)
     }
 
-    fn prepare_workspace(&self, task: &Task, session: &Session) -> Result<()> {
+    fn prepare_workspace(&self, task: &Task, session: &Session, base_ref: Option<&str>) -> Result<()> {
         let short: String = task.id.chars().rev().take(8).collect::<String>().chars().rev().collect();
         let (cwd, branch, base) = match session.workspace_mode {
             WorkspaceMode::ScratchDir => {
@@ -321,7 +321,7 @@ impl Engine {
                     let slug = slugify(&proj.project.name);
                     let dir = self.data_dir.join("worktrees").join(format!("{slug}-{short}"));
                     let branch = format!("devpulse/{short}");
-                    let base = git::add_worktree(&root, &dir, &branch)?;
+                    let base = git::add_worktree_from(&root, &dir, &branch, base_ref)?;
                     (dir, Some(branch), Some(base))
                 }
             }
@@ -1030,7 +1030,7 @@ mod tests {
         let src = root.join("scratch").join(id);
         let dst = root.join("tasks").join(id);
         let engine = Engine::new(Arc::new(Mutex::new(store)), root.clone(), Arc::new(|_| {}));
-        engine.prepare_workspace(&sc.task, &sc.sessions[0]).unwrap();
+        engine.prepare_workspace(&sc.task, &sc.sessions[0], None).unwrap();
         lock(engine.store()).set_session_thread(&sc.sessions[0].id, "temporary").unwrap();
         std::fs::write(src.join("note"), "keep").unwrap();
         assert!(engine.promote_scratch(id, Some("missing")).await.is_err());

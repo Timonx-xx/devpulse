@@ -24,11 +24,24 @@ export async function addProjectFlow(): Promise<string | null> {
   }
 }
 
-export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: { initialProject?: string; initialScratch?: boolean; initialPrompt?: string }) {
+export function NewTaskPage({
+  initialProject,
+  initialScratch,
+  initialPrompt,
+  initialBaseRef,
+  fromCapsule,
+}: {
+  initialProject?: string;
+  initialScratch?: boolean;
+  initialPrompt?: string;
+  initialBaseRef?: string;
+  fromCapsule?: { no: number; title: string; note?: string };
+}) {
   const projects = useStore((s) => s.projects);
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
   const [scratch, setScratch] = useState(!!initialScratch);
   const [inPlace, setInPlace] = useState(false);
+  const [baseRef, setBaseRef] = useState<string | null>(initialBaseRef ?? null);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [kb, setKb] = useState<KbEntry[]>([]);
   const [busy, setBusy] = useState(false);
@@ -69,7 +82,17 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
     setBusy(true);
     try {
       localStorage.setItem("dp.lastProject", projectId);
-      const d = await api.createTask({ project_id: scratch ? null : projectId, scratch, in_place: inPlace }, prompt, att.list.map((a) => a.path));
+      const d = await api.createTask(
+        {
+          title: fromCapsule ? `#H-${fromCapsule.no} ${fromCapsule.title}` : null,
+          project_id: scratch ? null : projectId,
+          scratch,
+          in_place: inPlace,
+          base_ref: !scratch && !inPlace ? baseRef : null,
+        },
+        prompt,
+        att.list.map((a) => a.path),
+      );
       await actions.refresh();
       actions.go({ kind: "task", id: d.task.id });
     } catch (e) {
@@ -102,6 +125,17 @@ export function NewTaskPage({ initialProject, initialScratch, initialPrompt }: {
             <Icon name="alert" />
             <span className="banner-t">{!probe!.found ? "未检测到 codex。请安装：npm i -g @openai/codex，然后在终端执行 codex login。" : !probe!.logged_in ? "codex 未登录：请在终端执行 codex login（DevPulse 复用本机官方登录，不读取凭据）。" : `codex app-server 不可用：${probe!.error ?? ""}`}</span>
             <button className="btn small" onClick={() => { probeCache = null; setProbe(null); api.codexProbe().then((p) => { probeCache = p; setProbe(p); }); }}>重新检测</button>
+          </div>
+        )}
+        {fromCapsule && (
+          <div className="banner info">
+            <Icon name="relay" />
+            <span className="banner-t">
+              正在接续胶囊 <b>#H-{fromCapsule.no}</b> {fromCapsule.title}
+              {baseRef && !inPlace && <> · 隔离工作区基准：<code>{baseRef.length > 12 && /^[0-9a-f]+$/i.test(baseRef) ? baseRef.slice(0, 8) : baseRef}</code></>}
+              {fromCapsule.note && <span className="muted"> — {fromCapsule.note}</span>}
+            </span>
+            {baseRef && !inPlace && <button className="btn small" onClick={() => setBaseRef(null)}>改用当前 HEAD</button>}
           </div>
         )}
         {docs && !docs.has_docs_dir && (

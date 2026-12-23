@@ -2,6 +2,7 @@
 
 pub mod appserver;
 pub mod attach;
+pub mod capsule;
 pub mod catalog;
 pub mod codex;
 pub mod engine;

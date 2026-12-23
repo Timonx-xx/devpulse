@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { api, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, errText } from "./api";
 
 export type View =
-  | { kind: "new"; projectId?: string; scratch?: boolean; prompt?: string }
+  | { kind: "new"; projectId?: string; scratch?: boolean; prompt?: string; baseRef?: string; fromCapsule?: { no: number; title: string; note?: string } }
   | { kind: "task"; id: string }
   | { kind: "overview" }
   | { kind: "git"; projectId?: string }

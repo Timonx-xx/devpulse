@@ -59,7 +59,7 @@ export default function App() {
       page = <TaskPage key={view.id} taskId={view.id} />;
       break;
     case "new":
-      page = <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.prompt}`} initialPrompt={view.prompt} initialProject={view.projectId} initialScratch={view.scratch} />;
+      page = <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.baseRef}-${view.fromCapsule?.no}-${view.prompt?.slice(0, 32)}`} initialPrompt={view.prompt} initialProject={view.projectId} initialScratch={view.scratch} initialBaseRef={view.baseRef} fromCapsule={view.fromCapsule} />;
       break;
     case "overview":
       page = <OverviewPage />;

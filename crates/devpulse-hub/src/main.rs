@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS invites (
 );
 CREATE TABLE IF NOT EXISTS capsules (
   id TEXT PRIMARY KEY, no INTEGER NOT NULL UNIQUE, from_user TEXT NOT NULL, to_user TEXT NOT NULL,
-  title TEXT NOT NULL, body TEXT NOT NULL, project_remote TEXT, task_title TEXT,
+  title TEXT NOT NULL, body TEXT NOT NULL, project_remote TEXT, task_title TEXT, context_json TEXT,
   status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS capsule_events (
@@ -135,6 +135,7 @@ impl Hub {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(ACCESS_SCHEMA)?;
+        ensure_capsule_context_column(&conn)?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true)?;
         Ok(Self { db: Arc::new(Mutex::new(conn)) })
     }
@@ -414,15 +415,49 @@ async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
 }
 
 const CAPSULE_SELECT: &str = "SELECT c.id,c.no,c.from_user,fu.display_name,c.to_user,tu.display_name,c.title,c.body,c.project_remote,c.task_title,c.status,c.created_at,c.updated_at,
-  (SELECT COUNT(*) FROM capsule_events e WHERE e.capsule_id=c.id AND e.kind='comment')
+  (SELECT COUNT(*) FROM capsule_events e WHERE e.capsule_id=c.id AND e.kind='comment'),
+  c.context_json
   FROM capsules c JOIN users fu ON fu.id=c.from_user JOIN users tu ON tu.id=c.to_user";
 
+fn ensure_capsule_context_column(conn: &Connection) -> rusqlite::Result<()> {
+    let mut st = conn.prepare("PRAGMA table_info(capsules)")?;
+    let has_col = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == "context_json");
+    if !has_col {
+        conn.execute("ALTER TABLE capsules ADD COLUMN context_json TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn parse_capsule_context(raw: Option<String>, lite: bool) -> Value {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Value::Null;
+    };
+    let Ok(mut ctx) = serde_json::from_str::<devpulse_core::capsule::CapsuleContext>(&s) else {
+        return Value::Null;
+    };
+    ctx.sanitize();
+    let out = if lite { ctx.for_list() } else { ctx };
+    serde_json::to_value(out).unwrap_or(Value::Null)
+}
+
 fn capsule_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    capsule_row_mode(r, false)
+}
+
+fn capsule_row_lite(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    capsule_row_mode(r, true)
+}
+
+fn capsule_row_mode(r: &rusqlite::Row, lite: bool) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, String>(0)?, "no": r.get::<_, i64>(1)?, "from_user": r.get::<_, String>(2)?, "from_name": r.get::<_, String>(3)?,
         "to_user": r.get::<_, String>(4)?, "to_name": r.get::<_, String>(5)?, "title": r.get::<_, String>(6)?, "body": r.get::<_, String>(7)?,
         "project_remote": r.get::<_, Option<String>>(8)?.as_deref().map(devpulse_core::remote::sanitize_remote), "task_title": r.get::<_, Option<String>>(9)?, "status": r.get::<_, String>(10)?,
         "created_at": r.get::<_, i64>(11)?, "updated_at": r.get::<_, i64>(12)?, "comments": r.get::<_, i64>(13)?,
+        "context": parse_capsule_context(r.get::<_, Option<String>>(14)?, lite),
     }))
 }
 
@@ -441,7 +476,7 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
     };
     let db = hub.db();
     let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE {filter} ORDER BY c.updated_at DESC LIMIT 200"))?;
-    let v: Vec<Value> = st.query_map([&u.id], capsule_row)?.collect::<Result<_, _>>()?;
+    let v: Vec<Value> = st.query_map([&u.id], capsule_row_lite)?.collect::<Result<_, _>>()?;
     Ok(Json(json!({"capsules": v})))
 }
 
@@ -453,6 +488,8 @@ struct NewCapsule {
     body: String,
     project_remote: Option<String>,
     task_title: Option<String>,
+    #[serde(default)]
+    context: Option<devpulse_core::capsule::CapsuleContext>,
 }
 
 fn push_event(db: &Connection, user_id: &str, actor: &str, kind: &str, ref_id: &str, title: &str, body: &str) -> rusqlite::Result<()> {
@@ -478,12 +515,37 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     if !to_exists || req.to_user == u.id {
         return Err(bad("请选择其他已启用成员"));
     }
+    let mut context = req.context;
+    let context_json = match context.as_mut() {
+        Some(ctx) => {
+            ctx.sanitize();
+            let serialized = serde_json::to_string(ctx).map_err(|_| bad("结构化现场序列化失败"))?;
+            if serialized.len() > devpulse_core::capsule::MAX_CONTEXT_JSON_BYTES {
+                return Err(bad("胶囊结构化现场体积超限"));
+            }
+            Some(serialized)
+        }
+        None => None,
+    };
+    let remote = req
+        .project_remote
+        .as_deref()
+        .or_else(|| context.as_ref().and_then(|c| c.project.as_ref()).and_then(|p| p.remote_url.as_deref()))
+        .map(devpulse_core::remote::sanitize_remote)
+        .filter(|s| !s.is_empty());
+    let task_title = req
+        .task_title
+        .as_deref()
+        .or_else(|| context.as_ref().and_then(|c| c.task.as_ref()).map(|t| t.title.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let no: i64 = db.query_row("SELECT COALESCE(MAX(no),0)+1 FROM capsules", [], |r| r.get(0))?;
     let id = new_id();
     let now = now_ms();
     db.execute(
-        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_remote,task_title,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'open',?9,?9)",
-        params![id, no, u.id, req.to_user, title, req.body, req.project_remote.as_deref().map(devpulse_core::remote::sanitize_remote), req.task_title, now],
+        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_remote,task_title,context_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'open',?10,?10)",
+        params![id, no, u.id, req.to_user, title, req.body, remote, task_title, context_json, now],
     )?;
     push_event(&db, &req.to_user, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?;
     let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
@@ -834,5 +896,85 @@ mod tests {
         assert!(change(receiver.clone(),"accepted").await.is_ok());
         assert!(change(sender,"done").await.is_err());
         assert!(change(receiver,"done").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn structured_capsule_context_roundtrip_and_legacy_migration() {
+        // 1. 验证旧库缺 context_json 列时自动无损升级
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE capsules (
+                   id TEXT PRIMARY KEY, no INTEGER NOT NULL UNIQUE, from_user TEXT NOT NULL, to_user TEXT NOT NULL,
+                   title TEXT NOT NULL, body TEXT NOT NULL, project_remote TEXT, task_title TEXT,
+                   status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        ensure_capsule_context_column(&legacy).unwrap();
+        ensure_capsule_context_column(&legacy).unwrap(); // 幂等
+
+        // 2. 创建携带结构化现场的胶囊并核对脱敏、列表轻量视图与详情完整视图
+        let h = hub();
+        let sender = seed(&h, "alice", "member");
+        let receiver = seed(&h, "bob", "member");
+        let req: NewCapsule = serde_json::from_value(json!({
+            "to_user": "bob",
+            "title": "接力结构化现场",
+            "body": "请继续补完 UI 卡片",
+            "context": {
+                "version": 1,
+                "project": { "name": "devpulse", "remote_url": "https://changeme:changeme@example.org/org/devpulse.git" },
+                "git": {
+                    "branch": "v2-rust",
+                    "head_commit": "abcdef1234567890",
+                    "dirty": true,
+                    "staged": 1,
+                    "unstaged": 2,
+                    "untracked": 0,
+                    "recent_commits": [
+                        { "hash": "abcdef1234567890", "short": "abcdef12", "author": "Alice", "committed_at": 1000, "subject": "feat: add capsule context" }
+                    ]
+                },
+                "diff": {
+                    "total_files": 2,
+                    "additions": 42,
+                    "deletions": 5,
+                    "files": [
+                        { "path": "crates/devpulse-hub/src/main.rs", "status": "M", "additions": 40, "deletions": 5, "binary": false },
+                        { "path": "crates/devpulse-core/src/capsule.rs", "status": "A", "additions": 2, "deletions": 0, "binary": false }
+                    ],
+                    "summary": "diff --git a/a.rs b/a.rs\n+hello\n"
+                },
+                "task": {
+                    "title": "升级胶囊结构化现场",
+                    "status": "active",
+                    "workspace_mode": "worktree",
+                    "turns": 3,
+                    "goal": "实现胶囊自动打包现场",
+                    "last_summary": "后端已完成"
+                }
+            }
+        }))
+        .unwrap();
+
+        let created = create_capsule(State(h.clone()), sender.clone(), Json(req)).await.unwrap();
+        let cap = &created["capsule"];
+        let id = cap["id"].as_str().unwrap().to_string();
+        assert_eq!(cap["project_remote"], "https://example.org/org/devpulse.git");
+        assert_eq!(cap["task_title"], "升级胶囊结构化现场");
+        assert_eq!(cap["context"]["project"]["remote_url"], "https://example.org/org/devpulse.git");
+        assert!(cap["context"]["diff"]["summary"].as_str().unwrap().contains("+hello"));
+
+        // 列表返回轻量结构（无长 diff.summary，但保留 has_summary 与计数）
+        let listed = list_capsules(State(h.clone()), receiver.clone(), Query(BoxQuery { b: Some("inbox".into()) })).await.unwrap();
+        let row = &listed["capsules"][0];
+        assert_eq!(row["context"]["diff"]["total_files"], 2);
+        assert_eq!(row["context"]["diff"]["has_summary"], true);
+        assert!(row["context"]["diff"].get("summary").is_none());
+
+        // 详情返回完整结构（包含 diff.summary）
+        let detail = get_capsule(State(h.clone()), receiver, Path(id)).await.unwrap();
+        assert!(detail["capsule"]["context"]["diff"]["summary"].as_str().unwrap().contains("+hello"));
     }
 }

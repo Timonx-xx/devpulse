@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use devpulse_core::Store;
+use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, catalog, codex, git, knowledge, project, quota};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, capsule, catalog, codex, git, knowledge, project, quota};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State};
@@ -423,6 +424,63 @@ async fn hub_request(st: State<'_, AppState>, method: String, path: String, body
     result
 }
 
+/// 采集指定任务（`task:<id>`）或项目（`project:<id>`）的结构化现场，用于发起协作胶囊时自动附带。
+#[tauri::command]
+async fn capsule_collect_context(st: State<'_, AppState>, target: String) -> CmdResult<CapsuleContext> {
+    if let Some(id) = target.strip_prefix("task:") {
+        let seed = capsule::seed_from_task(&store(&st), id)?;
+        return tauri::async_runtime::spawn_blocking(move || capsule::collect_task_context(seed)).await.map_err(err);
+    }
+    if let Some(id) = target.strip_prefix("project:") {
+        let seed = capsule::seed_from_project(&store(&st), id)?;
+        return tauri::async_runtime::spawn_blocking(move || capsule::collect_project_context(seed)).await.map_err(err);
+    }
+    Err("未知现场采集目标".into())
+}
+
+#[derive(Deserialize)]
+struct CapsuleRestoreReq {
+    project_id: String,
+    capsule_no: i64,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    from_name: String,
+    #[serde(default)]
+    context: Option<CapsuleContext>,
+    #[serde(default)]
+    fetch: bool,
+}
+
+#[derive(Serialize)]
+struct CapsuleRestorePreview {
+    plan: capsule::RestorePlan,
+    prompt: String,
+}
+
+/// 接收方一键恢复现场预检：定位本地/远端分支或提交（不修改主检出），并生成结构化续接提示词。
+#[tauri::command]
+async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq) -> CmdResult<CapsuleRestorePreview> {
+    let root = project_root(&st, &req.project_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let branch = req.context.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.branch.as_deref());
+        let head = req.context.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.head_commit.as_deref());
+        let plan = capsule::prepare_restore(&root, branch, head, req.fetch);
+        let prompt = capsule::build_restore_prompt(
+            req.capsule_no,
+            &req.title,
+            &req.body,
+            if req.from_name.trim().is_empty() { "同事" } else { req.from_name.trim() },
+            req.context.as_ref(),
+            Some(&plan),
+        );
+        CapsuleRestorePreview { plan, prompt }
+    })
+    .await
+    .map_err(err)
+}
+
 // ---------------------------------------------------------------- 启动
 
 fn on_engine_event(app: &tauri::AppHandle, e: EngineEvent) {
@@ -502,6 +560,8 @@ pub fn run() {
             hub_auth,
             hub_logout,
             hub_request,
+            capsule_collect_context,
+            capsule_prepare_restore,
             sync::sync_status,
             sync::sync_configure,
             sync::sync_disable,

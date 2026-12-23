@@ -42,6 +42,7 @@ date: 2026-12-23
   - 登录按去空格、忽略大小写的用户名计数，60 秒固定窗口内失败 5 次后返回 429，成功清零。令牌自签发起 30 天失效，POST /api/logout 吊销当前令牌。旧库追加 disabled_users、login_failures 与索引。
   - POST /api/members/{id} 仅管理员可管理他人，支持 role、disabled、revoke。停用、变更角色或主动吊销清除全部令牌，降级及停用使其发出的邀请码过期。
   - 胶囊仅收发双方可查看、回复。收件人 open → accepted / declined、accepted → done，发件人 done / declined → open。状态、历史与提醒同事务。
+  - 胶囊支持结构化现场（`capsules.context_json`，旧库启动自动补列；`devpulse_core::capsule::CapsuleContext`）：发送端经 `capsule_collect_context` 自动采集项目/分支/最近提交/改动文件清单与限长 Diff 摘要/任务上下文，敏感文件（`.env`、私钥、凭据文件）仅提示跳过不读内容；列表接口返回轻量摘要，详情返回完整现场。接收端经 `capsule_prepare_restore`（支持按归一化远端跨 SSH/HTTPS 匹配项目、可选 best-effort fetch、基于 `NewTask.base_ref` 建隔离 worktree 不改主检出）一键恢复现场继续派活。
   - 胶囊编号 `#H-<no>` 全局递增；事件表按收件人投递，`/api/events?after=` 游标轮询（after<0 只取游标）。
   `/api/tasks/sync` 按 (user, device) 全量快照，仅元数据。项目远端在本机入库、任务和胶囊发送、Hub 写入及返回时统一清除 userinfo，启动时清理旧记录。
 - 桌面壳：Tauri 2，命令层见 `apps/desktop/src-tauri/src/lib.rs`；引擎事件经 `dp-event` 推给 UI；窗口失焦时发系统通知。

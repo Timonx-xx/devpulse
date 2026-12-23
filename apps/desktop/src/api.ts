@@ -74,6 +74,44 @@ export interface OpResult { needs_force: boolean; ok: boolean; message: string; 
 export interface HookFinding { level: "warn" | "block"; rule: string; message: string }
 export interface DocsState { has_docs_dir: boolean; has_overview: boolean; has_changelog: boolean; has_agents_md: boolean; files: string[] }
 export interface HubState { url: string | null; connected: boolean; user: any }
+export interface CapsuleProject { name: string; remote_url?: string | null }
+export interface CapsuleCommit { hash: string; short: string; author: string; committed_at: number; subject: string }
+export interface CapsuleGit {
+  branch?: string | null; head_commit?: string | null; base_commit?: string | null;
+  dirty?: boolean; staged?: number; unstaged?: number; untracked?: number;
+  recent_commits?: CapsuleCommit[];
+}
+export interface CapsuleFile { path: string; status: string; additions: number; deletions: number; binary?: boolean }
+export interface CapsuleDiff {
+  total_files: number; additions: number; deletions: number;
+  files?: CapsuleFile[]; omitted_files?: number; summary?: string;
+  truncated?: boolean; has_summary?: boolean; skipped_sensitive?: string[];
+}
+export interface CapsulePlanStep { step: string; status: string }
+export interface CapsuleTask {
+  title: string; status?: string | null; workspace_mode?: string | null; turns?: number;
+  goal?: string | null; last_prompt?: string | null; last_summary?: string | null;
+  plan?: CapsulePlanStep[]; failure?: string | null;
+}
+export interface CapsuleContext {
+  version?: number;
+  project?: CapsuleProject | null;
+  git?: CapsuleGit | null;
+  diff?: CapsuleDiff | null;
+  task?: CapsuleTask | null;
+}
+export interface CapsuleItem {
+  id: string; no: number; from_user: string; from_name: string; to_user: string; to_name: string;
+  title: string; body: string; project_remote: string | null; task_title: string | null;
+  status: "open" | "accepted" | "done" | "declined" | string;
+  created_at: number; updated_at: number; comments: number;
+  context?: CapsuleContext | null;
+}
+export interface RestorePlan {
+  matched_ref: string | null; matched_commit: string | null; current_branch: string | null;
+  fetched: boolean; exact_commit: boolean; note: string;
+}
+export interface CapsuleRestorePreview { plan: RestorePlan; prompt: string }
 export interface SyncStatus {
   enabled: boolean; target: string | null; device_name: string; last_ok_at: number | null; last_error: string | null;
   devices: Record<string, { seq: number; name: string; last_push_at: number }>;
@@ -124,7 +162,7 @@ export const api = {
   taskBriefs: () => invoke<TaskBrief[]>("task_briefs"),
   turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),
-  createTask: (input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean }, prompt: string, attachments: string[] = []) =>
+  createTask: (input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean; base_ref?: string | null }, prompt: string, attachments: string[] = []) =>
     invoke<TaskDetail>("create_task", { input, prompt, attachments }),
   dispatch: (taskId: string, text: string, intent?: string, attachments: string[] = []) => invoke<Turn>("dispatch", { taskId, input: { text, intent, attachments } }),
   interrupt: (taskId: string) => invoke<void>("interrupt", { taskId }),
@@ -146,6 +184,11 @@ export const api = {
   hubAuth: (url: string, kind: string, body: Record<string, unknown>) => invoke<HubState>("hub_auth", { url, kind, body }),
   hubLogout: () => invoke<void>("hub_logout"),
   hub: <T = any>(method: string, path: string, body?: unknown) => invoke<T>("hub_request", { method, path, body }),
+  capsuleCollectContext: (target: string) => invoke<CapsuleContext>("capsule_collect_context", { target }),
+  capsulePrepareRestore: (req: {
+    project_id: string; capsule_no: number; title: string; body: string; from_name: string;
+    context?: CapsuleContext | null; fetch?: boolean;
+  }) => invoke<CapsuleRestorePreview>("capsule_prepare_restore", { req }),
 };
 
 export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn> {
@@ -156,6 +199,39 @@ export function errText(e: unknown): string {
   if (typeof e === "string") return e;
   if (e && typeof e === "object" && "message" in e) return String((e as any).message);
   return JSON.stringify(e);
+}
+
+/** 归一化仓库远端地址（忽略协议、用户名、.git、尾斜杠与大小写），使 SSH 与 HTTPS 能匹配同一项目。 */
+export function canonicalRemote(raw?: string | null): string | null {
+  if (!raw) return null;
+  let s = raw.trim().replace(/\/+$/, "");
+  if (!s) return null;
+  const scheme = s.indexOf("://");
+  let body = "";
+  if (scheme >= 0) {
+    const rest = s.slice(scheme + 3);
+    const slash = rest.search(/[/?#]/);
+    const authEnd = slash >= 0 ? slash : rest.length;
+    const at = rest.lastIndexOf("@", authEnd - 1);
+    body = at >= 0 ? rest.slice(at + 1) : rest;
+  } else {
+    const colon = s.indexOf(":");
+    if (colon <= 1 || s.slice(0, colon).includes("/") || s.slice(0, colon).includes("\\")) return null;
+    const hostPart = s.slice(0, colon);
+    const at = hostPart.lastIndexOf("@");
+    const host = at >= 0 ? hostPart.slice(at + 1) : hostPart;
+    body = `${host}/${s.slice(colon + 1)}`;
+  }
+  const lower = body.replace(/\/+$/, "").toLowerCase().replace(/\.git$/, "").replace(/\/+$/, "");
+  return lower || null;
+}
+
+export function sameRemoteUrl(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const ca = canonicalRemote(a);
+  const cb = canonicalRemote(b);
+  if (ca && cb) return ca === cb;
+  return a.trim() === b.trim();
 }
 
 export function timeAgo(ms: number): string {

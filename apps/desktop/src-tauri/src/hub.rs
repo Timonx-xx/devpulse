@@ -74,6 +74,9 @@ fn sanitize_payload(body: &mut Value) {
         if let Some(Value::String(remote)) = item.get_mut("project_remote") {
             *remote = devpulse_core::remote::sanitize_remote(remote);
         }
+        if let Some(Value::String(remote)) = item.pointer_mut("/context/project/remote_url") {
+            *remote = devpulse_core::remote::sanitize_remote(remote);
+        }
     }
     clean(body);
     if let Some(tasks) = body.get_mut("tasks").and_then(Value::as_array_mut) {
@@ -141,11 +144,12 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
 #[test]
 fn strips_remote_credentials_from_capsule_and_sync() {
     let raw = "https://changeme:changeme@example.org/project";
-    let mut capsule = json!({"project_remote":raw});
-    let mut sync = json!({"tasks":[capsule.clone(), {"project_remote":null}]});
+    let mut capsule = json!({"project_remote":raw, "context":{"project":{"name":"demo","remote_url":raw}}});
+    let mut sync = json!({"tasks":[{"project_remote":raw}, {"project_remote":null}]});
     sanitize_payload(&mut capsule);
     sanitize_payload(&mut sync);
     assert_eq!(capsule["project_remote"], "https://example.org/project");
-    assert_eq!(sync["tasks"][0], capsule);
+    assert_eq!(capsule["context"]["project"]["remote_url"], "https://example.org/project");
+    assert_eq!(sync["tasks"][0]["project_remote"], "https://example.org/project");
     assert!(sync["tasks"][1]["project_remote"].is_null());
 }

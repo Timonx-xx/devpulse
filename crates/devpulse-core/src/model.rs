@@ -266,6 +266,9 @@ pub struct NewTask {
     /// 隔离 worktree（默认）或直接改项目目录；临时会话强制 `ScratchDir`。
     #[serde(default)]
     pub in_place: bool,
+    /// 可选：隔离 worktree 的基准引用（分支名 / `origin/<branch>` / commit SHA）；为空时用当前 HEAD。
+    #[serde(default)]
+    pub base_ref: Option<String>,
 }
 
 /// 任务详情视图（任务 + 当前会话 + 回合 + 条目）。
