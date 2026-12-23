@@ -25,7 +25,6 @@ export default function App() {
   useEffect(() => layout.endPeek(), [view]);
 
   useEffect(() => {
-    document.documentElement.dataset.os = navigator.userAgent.includes("Windows") ? "windows" : navigator.userAgent.includes("Mac") ? "mac" : "linux";
     actions.refresh().catch(() => {});
     const un = onEngineEvent(actions.handle);
     const unSync = listen("dp-sync", () => actions.onSynced().catch(() => {}));
@@ -60,7 +59,7 @@ export default function App() {
       page = <TaskPage key={view.id} taskId={view.id} />;
       break;
     case "new":
-      page = <NewTaskPage key={`${view.projectId}-${view.scratch}`} initialProject={view.projectId} initialScratch={view.scratch} />;
+      page = <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.prompt}`} initialPrompt={view.prompt} initialProject={view.projectId} initialScratch={view.scratch} />;
       break;
     case "overview":
       page = <OverviewPage />;
@@ -69,7 +68,7 @@ export default function App() {
       page = <GitPage initialProject={view.projectId} />;
       break;
     case "docs":
-      page = <DocsPage initialProject={view.projectId} />;
+      page = <DocsPage key={`${view.projectId}-${view.path}`} initialProject={view.projectId} initialPath={view.path} />;
       break;
     case "team":
       page = <TeamPage />;

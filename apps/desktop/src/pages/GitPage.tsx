@@ -9,7 +9,7 @@ import { Icon } from "../components/Icon";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 
-const COLORS = ["#7f95ff", "#4cc38a", "#e2a04f", "#bd8cf2", "#ee7c86", "#4bb8cc", "#b9a37c"];
+const COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => `var(--g${n})`);
 const LANE_W = 14;
 const ROW_H = 30;
 

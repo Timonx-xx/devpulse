@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use devpulse_core::Store;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, codex, git, project};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, codex, git, knowledge, project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State};
@@ -115,11 +115,65 @@ fn scaffold_docs(st: State<'_, AppState>, id: String) -> CmdResult<Vec<String>> 
     project::scaffold_docs(&project_root(&st, &id)?, &name).map_err(err)
 }
 
+// ---------------------------------------------------------------- 知识库
+
+/// 在阻塞线程里操作项目的 docs/（读文件与调用 git）。
+async fn with_docs<T: Send + 'static>(st: &AppState, id: &str, f: impl FnOnce(&std::path::Path) -> CmdResult<T> + Send + 'static) -> CmdResult<T> {
+    let root = project_root(st, id)?;
+    tauri::async_runtime::spawn_blocking(move || f(&root)).await.map_err(err)?
+}
+
+#[tauri::command]
+async fn kb_list(st: State<'_, AppState>, id: String) -> CmdResult<Vec<knowledge::Entry>> {
+    with_docs(&st, &id, |r| Ok(knowledge::list(r))).await
+}
+
+#[tauri::command]
+async fn kb_search(st: State<'_, AppState>, id: String, query: String) -> CmdResult<Vec<knowledge::Hit>> {
+    with_docs(&st, &id, move |r| Ok(knowledge::search(r, &query))).await
+}
+
+/// 预览：按这段描述派活会附带哪些条目。
+#[tauri::command]
+async fn kb_match(st: State<'_, AppState>, id: String, prompt: String) -> CmdResult<Vec<knowledge::Entry>> {
+    with_docs(&st, &id, move |r| Ok(knowledge::relevant(r, &prompt, 4))).await
+}
+
+#[tauri::command]
+async fn kb_create(st: State<'_, AppState>, id: String, category: String, title: String, tags: Vec<String>, covers: Vec<String>) -> CmdResult<String> {
+    with_docs(&st, &id, move |r| knowledge::create(r, &category, &title, &tags, &covers)).await
+}
+
+#[tauri::command]
+async fn kb_save(st: State<'_, AppState>, id: String, path: String, content: String, expected: String) -> CmdResult<()> {
+    with_docs(&st, &id, move |r| knowledge::save(r, &path, &content, &expected)).await
+}
+
+#[tauri::command]
+async fn kb_meta(st: State<'_, AppState>, id: String, path: String, category: String, tags: Vec<String>, covers: Vec<String>) -> CmdResult<()> {
+    with_docs(&st, &id, move |r| knowledge::set_meta(r, &path, &category, &tags, &covers)).await
+}
+
+#[tauri::command]
+async fn kb_verify(st: State<'_, AppState>, id: String, path: String) -> CmdResult<()> {
+    with_docs(&st, &id, move |r| knowledge::verify(r, &path)).await
+}
+
 // ---------------------------------------------------------------- 任务 / 派活
 
 #[tauri::command]
 fn list_tasks(st: State<'_, AppState>) -> CmdResult<Vec<Task>> {
     store(&st).list_tasks().map_err(err)
+}
+
+#[tauri::command]
+fn task_briefs(st: State<'_, AppState>) -> CmdResult<Vec<TaskBrief>> {
+    store(&st).task_briefs().map_err(err)
+}
+
+#[tauri::command]
+fn turn_activity(st: State<'_, AppState>, since: i64) -> CmdResult<Vec<TurnActivity>> {
+    store(&st).turn_activity(since).map_err(err)
 }
 
 #[tauri::command]
@@ -387,7 +441,16 @@ pub fn run() {
             project_docs,
             read_doc,
             scaffold_docs,
+            kb_list,
+            kb_search,
+            kb_match,
+            kb_create,
+            kb_save,
+            kb_meta,
+            kb_verify,
             list_tasks,
+            task_briefs,
+            turn_activity,
             task_detail,
             create_task,
             dispatch,

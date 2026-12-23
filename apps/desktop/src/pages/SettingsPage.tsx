@@ -1,110 +1,167 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type AppInfo, type CodexProbe, type EngineSettings } from "../api";
-import { toast, toastError, useStore, actions } from "../store";
+import { actions, toast, toastError, useStore } from "../store";
+import { setTheme, useTheme, type ThemePref } from "../theme";
+import { Group, Row } from "../components/Form";
+import { Icon, type IconName } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
+import { Toolbar } from "../components/Toolbar";
 import { addProjectFlow } from "./NewTaskPage";
 import { SyncSection } from "./SyncSection";
-import { Icon } from "../components/Icon";
-import { Toolbar } from "../components/Toolbar";
+
+type Pane = "general" | "engine" | "prompt" | "projects" | "sync" | "about";
+const PANES: [Pane, string, IconName][] = [
+  ["general", "外观", "overview"], ["engine", "执行引擎", "terminal"], ["prompt", "规范与知识库", "book"],
+  ["projects", "项目", "folder"], ["sync", "多设备同步", "device"], ["about", "关于", "alert"],
+];
+let lastPane: Pane = "general";
 
 export function SettingsPage() {
-  const projects = useStore((s) => s.projects);
-  const [info, setInfo] = useState<AppInfo | null>(null);
-  const [probe, setProbe] = useState<CodexProbe | null>(null);
-  const [probing, setProbing] = useState(false);
+  const [pane, setPane] = useState<Pane>(lastPane);
   const [s, setS] = useState<EngineSettings | null>(null);
-  const [prompt, setPrompt] = useState("");
-  const [showPrompt, setShowPrompt] = useState(false);
-
-  const runProbe = () => {
-    setProbing(true);
-    api.codexProbe().then(setProbe).finally(() => setProbing(false));
-  };
+  const saved = useRef("");
   useEffect(() => {
-    api.appInfo().then(setInfo);
-    api.getSettings().then(setS);
-    api.basePrompt().then(setPrompt);
-    runProbe();
+    api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
   }, []);
-
+  /** 只在内容真的变化时写入。 */
   const save = async (next: EngineSettings) => {
     setS(next);
-    try { await api.saveSettings(next); toast("已保存", "新会话生效", "success"); } catch (e) { toastError(e); }
+    const key = JSON.stringify(next);
+    if (key === saved.current) return;
+    try { await api.saveSettings(next); saved.current = key; toast("已保存", "对之后的新会话生效", "success"); } catch (e) { toastError(e); }
   };
-
+  const view: Record<Pane, ReactNode> = {
+    general: <Look />,
+    engine: s && <Engine s={s} setS={setS} save={save} />,
+    prompt: s && <Prompt s={s} setS={setS} save={save} />,
+    projects: <Projects />,
+    sync: <SyncSection />,
+    about: <About />,
+  };
   return (
     <div className="page">
       <Toolbar title="设置" />
-      <div className="page-body narrow">
-        <h3>执行引擎（codex）</h3>
-        <div className="card">
-          {probing ? <p className="muted">检测中…</p> : probe && (
-            <dl className="kv">
-              <dt>状态</dt><dd>{probe.found && probe.app_server_ok && probe.logged_in ? <span className="pill s-done">可用</span> : <span className="bad">{probe.error ?? (probe.found ? "未登录" : "未安装")}</span>}</dd>
-              <dt>版本</dt><dd>{probe.version ?? "—"}</dd>
-              <dt>路径</dt><dd><code className="small">{probe.binary_path ?? "—"}</code>{probe.native ? "（原生二进制）" : ""}</dd>
-              <dt>账号</dt><dd>{probe.account_type ?? "—"} {probe.plan_type ?? ""}（复用本机官方登录，不读取凭据）</dd>
-            </dl>
-          )}
-          <button className="btn small" onClick={runProbe}>重新检测</button>
-        </div>
-        {s && (
-          <>
-            <h3>权限档位</h3>
-            <div className="card radios">
-              {([
-                ["supervised", "严格监督", "命令与改动执行前都需你审批"],
-                ["auto", "自动（推荐）", "工作区内自动执行，越界（联网、写工作区外）时请求审批"],
-                ["full_access", "完全放开", "不审批、不沙箱。仅在可信环境使用"],
-              ] as const).map(([v, label, desc]) => (
-                <label key={v} className={"radio" + (s.mode === v ? " on" : "")}>
-                  <input type="radio" checked={s.mode === v} onChange={() => save({ ...s, mode: v })} />
-                  <span><b>{label}</b><small>{desc}</small></span>
-                </label>
-              ))}
-              <label className="field">模型（留空使用 codex 默认）
-                <input className="input" value={s.model ?? ""} placeholder="例如 gpt-5.5-codex" onChange={(e) => setS({ ...s, model: e.target.value || null })} onBlur={() => save(s)} />
-              </label>
-            </div>
-            <h3>内置提示词与团队规范</h3>
-            <div className="card">
-              <p className="muted small">每次派活自动注入：Git 规范、文档规范（docs/ 为百科信息源）与工作方式；项目内 AGENTS.md 由 codex 自动读取且优先。</p>
-              <button className="btn small" onClick={() => setShowPrompt(!showPrompt)}>{showPrompt ? "收起内置提示词" : "查看内置提示词"}</button>
-              {showPrompt && <pre className="out">{prompt}</pre>}
-              <label className="field">补充规范（追加到内置提示词之后）
-                <textarea className="input" rows={5} value={s.extra_instructions ?? ""} onChange={(e) => setS({ ...s, extra_instructions: e.target.value || null })} onBlur={() => save(s)} placeholder="例如：所有接口变更需同步 contracts/；测试命令 pnpm test" />
-              </label>
-            </div>
-          </>
-        )}
-        <h3>项目</h3>
-        <div className="card">
-          {projects.map((p) => (
-            <div key={p.id} className="proj-row">
-              <Icon name="folder" />
-              <div className="proj-t"><b>{p.name}</b><div className="muted small">{p.local_path}{p.remote_url ? ` · ${p.remote_url}` : ""}</div></div>
-              <button className="link small danger" onClick={async () => {
-                if (await confirmDialog(`移除项目 ${p.name}`, <p>只从 DevPulse 移除登记，不删除任何文件。</p>, { danger: true, okText: "移除" })) {
-                  try { await api.removeProject(p.id); actions.refreshProjects(); } catch (e) { toastError(e); }
-                }
-              }}>移除</button>
-            </div>
+      <div className="set">
+        <nav className="set-nav" aria-label="设置分类">
+          {PANES.map(([k, label, icon]) => (
+            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => { lastPane = k; setPane(k); }}><Icon name={icon} /><span className="nav-l">{label}</span></button>
           ))}
-          <button className="btn small" onClick={addProjectFlow}><Icon name="plus" size={14} />添加项目…</button>
-        </div>
-        <SyncSection />
-        <h3>关于</h3>
-        <div className="card">
-          {info && (
-            <dl className="kv">
-              <dt>版本</dt><dd>DevPulse {info.version}（{info.os}）</dd>
-              <dt>设备 ID</dt><dd><code className="small">{info.device_id}</code></dd>
-              <dt>数据目录</dt><dd><code className="small">{info.data_dir}</code></dd>
-            </dl>
-          )}
-          <p className="muted small">单人模式零中心：数据只在本机 SQLite。连接团队中心后仅同步任务状态摘要，代码与会话内容驻留执行设备。</p>
-        </div>
+        </nav>
+        <div className="set-body" key={pane}><div className="set-form"><h2>{PANES.find((p) => p[0] === pane)![1]}</h2>{view[pane]}</div></div>
       </div>
     </div>
+  );
+}
+
+function Look() {
+  const theme = useTheme();
+  return (
+    <Group note="选“跟随系统”时，会随系统的深浅色自动切换。">
+      <div className="looks" role="radiogroup" aria-label="主题">
+        {([["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]] as [ThemePref, string][]).map(([v, label]) => (
+          <button key={v} role="radio" aria-checked={theme === v} className={"look" + (theme === v ? " on" : "")} onClick={() => setTheme(v)}>
+            <span className={"look-s " + v} aria-hidden="true">{(v === "system" ? ["light", "dark"] : [v]).map((t) => <span key={t} className={"look-w " + t}><i /><u /><u /><b /></span>)}</span>
+            {label}
+          </button>
+        ))}
+      </div>
+    </Group>
+  );
+}
+
+interface Edit { s: EngineSettings; setS: (s: EngineSettings) => void; save: (s: EngineSettings) => void }
+
+function Engine({ s, setS, save }: Edit) {
+  const [probe, setProbe] = useState<CodexProbe | null>(null);
+  const [probing, setProbing] = useState(false);
+  const run = () => { setProbing(true); api.codexProbe().then(setProbe).catch(toastError).finally(() => setProbing(false)); };
+  useEffect(run, []);
+  const ok = probe?.found && probe.app_server_ok && probe.logged_in;
+  return (
+    <>
+      <Group title="codex" note="直接使用本机 codex 的官方登录，DevPulse 不读取也不保存凭据。">
+        <Row label="状态" desc={!probing && probe && !ok ? probe.error ?? (probe.found ? "在终端执行 codex login 后重新检测" : "执行 npm i -g @openai/codex 安装后重新检测") : undefined}>
+          {probing ? "检测中…" : probe && <><span className={"dot " + (ok ? "dot-ok" : "dot-w")} />{ok ? "可用" : probe.found ? "未登录或不可用" : "未安装"}</>}
+          <button className="btn small" disabled={probing} onClick={run}>重新检测</button>
+        </Row>
+        {probe?.found && <>
+          <Row label="账号">{probe.account_type === "chatgpt" ? "ChatGPT" : probe.account_type ?? "—"} {probe.plan_type ?? ""}</Row>
+          <Row label="版本">{probe.version?.replace("codex-cli ", "") ?? "—"}</Row>
+          <Row label="位置"><code className="clip" title={probe.binary_path ?? ""}>{probe.binary_path ?? "—"}</code></Row>
+        </>}
+      </Group>
+      <Group title="权限" note="对之后的新会话生效。">
+        <div role="radiogroup" aria-label="权限">
+          {([
+            ["supervised", "严格监督", "每条命令和每次改动都先问你"],
+            ["auto", "自动", "工作区内自动执行，联网或写到工作区外时先问你"],
+            ["full_access", "完全放开", "不询问也不隔离，只在可信环境使用"],
+          ] as const).map(([v, label, desc]) => (
+            <label key={v} className="fr pick">
+              <div className="fr-t">{label}<small>{desc}</small></div>
+              <input type="radio" name="mode" checked={s.mode === v} onChange={() => save({ ...s, mode: v })} />
+            </label>
+          ))}
+        </div>
+      </Group>
+      <Group title="模型">
+        <Row label="默认模型" desc="留空则由 codex 决定">
+          <input className="input" aria-label="默认模型" value={s.model ?? ""} placeholder="由 codex 决定" onChange={(e) => setS({ ...s, model: e.target.value || null })} onBlur={() => save({ ...s, model: s.model?.trim() || null })} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
+        </Row>
+      </Group>
+    </>
+  );
+}
+
+function Prompt({ s, setS, save }: Edit) {
+  const [text, setText] = useState("");
+  const [show, setShow] = useState(false);
+  useEffect(() => { api.basePrompt().then(setText).catch(() => {}); }, []);
+  return (
+    <>
+      <Group title="知识库">
+        <label className="fr">
+          <div className="fr-t">派活时附带相关条目<small>按任务描述从项目 docs/ 挑选最多 4 篇，随消息发给 codex</small></div>
+          <input type="checkbox" className="switch" checked={!s.knowledge_off} onChange={(e) => save({ ...s, knowledge_off: !e.target.checked })} />
+        </label>
+      </Group>
+      <Group title="规范" note="项目自己的 AGENTS.md 由 codex 自动读取，优先于这里的内容。">
+        <Row label="内置规范" desc="Git、文档与工作方式，每次派活自动带上"><button className="btn small" aria-expanded={show} onClick={() => setShow(!show)}>{show ? "收起" : "查看"}</button></Row>
+        {show && <pre className="out fr-pre">{text}</pre>}
+        <Row stack label="补充规范" desc="接在内置规范之后">
+          <textarea className="input" aria-label="补充规范" rows={5} value={s.extra_instructions ?? ""} onChange={(e) => setS({ ...s, extra_instructions: e.target.value || null })} onBlur={() => save(s)} placeholder="例如：接口变更要同步 docs/contracts；测试用 pnpm test" />
+        </Row>
+      </Group>
+    </>
+  );
+}
+
+function Projects() {
+  const projects = useStore((s) => s.projects);
+  return (
+    <Group note="移除只取消登记，不会删除任何文件。">
+      {projects.map((p) => (
+        <Row key={p.id} label={p.name} desc={<span className="clip" title={p.remote_url ?? undefined}>{p.local_path ?? "本机没有检出"}</span>}>
+          <button className="link danger" onClick={async () => {
+            if (await confirmDialog(`移除项目 ${p.name}`, <p>只从 DevPulse 移除登记，不删除任何文件。</p>, { danger: true, okText: "移除" })) {
+              try { await api.removeProject(p.id); await actions.refreshProjects(); } catch (e) { toastError(e); }
+            }
+          }}>移除</button>
+        </Row>
+      ))}
+      <Row label={projects.length ? "添加项目" : "还没有项目"} desc="选择本机的 git 仓库目录"><button className="btn small" onClick={addProjectFlow}>选择目录…</button></Row>
+    </Group>
+  );
+}
+
+function About() {
+  const [info, setInfo] = useState<AppInfo | null>(null);
+  useEffect(() => { api.appInfo().then(setInfo).catch(toastError); }, []);
+  return (
+    <Group note="数据保存在本机。连接团队中心后只同步任务状态摘要，代码与会话内容留在执行设备上。">
+      <Row label="版本">{info ? `DevPulse ${info.version}` : "—"}</Row>
+      <Row label="数据目录"><code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code></Row>
+      <Row label="设备 ID"><code className="clip" title={info?.device_id}>{info?.device_id ?? "—"}</code></Row>
+    </Group>
   );
 }

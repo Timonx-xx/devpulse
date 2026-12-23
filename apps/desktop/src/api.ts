@@ -27,6 +27,20 @@ export interface Turn {
 export interface TurnItem {
   id: string; session_id: string; turn_id: string; seq: number; kind: ItemKind; payload: any; created_at: number;
 }
+export type KbCategory = "decision" | "architecture" | "pitfall" | "contract" | "guide";
+/** 知识库条目（docs/ 下的一篇 Markdown）。 */
+export interface KbEntry {
+  path: string; title: string; category: KbCategory; tags: string[]; covers: string[]; inferred: boolean; summary: string; updated_at: number; verified: string | null;
+  freshness: { state: "fresh" | "stale" | "unlinked" | "unknown"; changed: string[] };
+}
+export interface KbHit { path: string; line: number | null; snippet: string }
+
+/** 任务最新会话与最新回合摘要。 */
+export interface TaskBrief {
+  task_id: string; engine: string; exec_device: string; branch: string | null; turns: number;
+  turn_status: Turn["status"] | null; started_at: number | null; ended_at: number | null; failure_message: string | null;
+}
+export interface TurnActivity { task_id: string; project_id: string | null; status: Turn["status"]; created_at: number; started_at: number | null; ended_at: number | null }
 export interface TaskDetail { task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[] }
 export interface ProjectView {
   id: string; space_id: string; name: string; remote_url: string | null; created_at: number;
@@ -37,7 +51,7 @@ export interface CodexProbe {
   found: boolean; binary_path: string | null; native: boolean; version: string | null; app_server_ok: boolean;
   account_type: string | null; plan_type: string | null; logged_in: boolean; error: string | null; elapsed_ms: number;
 }
-export interface EngineSettings { mode: "supervised" | "auto" | "full_access"; model: string | null; extra_instructions: string | null }
+export interface EngineSettings { mode: "supervised" | "auto" | "full_access"; model: string | null; extra_instructions: string | null; knowledge_off: boolean }
 export interface BranchInfo {
   name: string; remote: boolean; current: boolean; upstream: string | null; ahead: number; behind: number;
   head: string; subject: string; committed_at: number;
@@ -83,8 +97,17 @@ export const api = {
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
   projectDocs: (id: string) => invoke<DocsState>("project_docs", { id }),
   readDoc: (id: string, path: string) => invoke<string>("read_doc", { id, path }),
+  kbList: (id: string) => invoke<KbEntry[]>("kb_list", { id }),
+  kbSearch: (id: string, query: string) => invoke<KbHit[]>("kb_search", { id, query }),
+  kbMatch: (id: string, prompt: string) => invoke<KbEntry[]>("kb_match", { id, prompt }),
+  kbCreate: (id: string, m: { category: string; title: string; tags: string[]; covers: string[] }) => invoke<string>("kb_create", { id, ...m }),
+  kbSave: (id: string, path: string, content: string, expected: string) => invoke<void>("kb_save", { id, path, content, expected }),
+  kbMeta: (id: string, path: string, m: { category: string; tags: string[]; covers: string[] }) => invoke<void>("kb_meta", { id, path, ...m }),
+  kbVerify: (id: string, path: string) => invoke<void>("kb_verify", { id, path }),
   scaffoldDocs: (id: string) => invoke<string[]>("scaffold_docs", { id }),
   listTasks: () => invoke<Task[]>("list_tasks"),
+  taskBriefs: () => invoke<TaskBrief[]>("task_briefs"),
+  turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),
   createTask: (input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean }, prompt: string) =>
     invoke<TaskDetail>("create_task", { input, prompt }),
@@ -125,5 +148,9 @@ export function timeAgo(ms: number): string {
   if (d < 60_000) return "刚刚";
   if (d < 3_600_000) return `${Math.floor(d / 60_000)} 分钟前`;
   if (d < 86_400_000) return `${Math.floor(d / 3_600_000)} 小时前`;
-  return `${Math.floor(d / 86_400_000)} 天前`;
+  const days = Math.floor(d / 86_400_000);
+  if (days === 1) return "昨天";
+  if (days < 7) return `${days} 天前`;
+  const at = new Date(ms);
+  return `${at.getFullYear() === new Date().getFullYear() ? "" : `${at.getFullYear()}年`}${at.getMonth() + 1}月${at.getDate()}日`;
 }

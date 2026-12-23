@@ -1,12 +1,12 @@
 import { useSyncExternalStore } from "react";
-import { api, type EngineEvent, type ProjectView, type Task, type TaskDetail, errText } from "./api";
+import { api, type EngineEvent, type ProjectView, type Task, type TaskBrief, type TaskDetail, errText } from "./api";
 
 export type View =
-  | { kind: "new"; projectId?: string; scratch?: boolean }
+  | { kind: "new"; projectId?: string; scratch?: boolean; prompt?: string }
   | { kind: "task"; id: string }
   | { kind: "overview" }
   | { kind: "git"; projectId?: string }
-  | { kind: "docs"; projectId?: string }
+  | { kind: "docs"; projectId?: string; path?: string }
   | { kind: "team" }
   | { kind: "settings" };
 
@@ -23,6 +23,10 @@ export interface Toast { id: number; title: string; body?: string; level: string
 
 interface State {
   tasks: Task[];
+  briefs: Record<string, TaskBrief>;
+  /** 设备 ID → 显示名（本机与已同步设备） */
+  devices: Record<string, string>;
+  deviceId: string | null;
   projects: ProjectView[];
   view: View;
   details: Record<string, TaskDetail>;
@@ -35,6 +39,9 @@ interface State {
 
 let state: State = {
   tasks: [],
+  briefs: {},
+  devices: {},
+  deviceId: null,
   projects: [],
   view: { kind: "new" },
   details: {},
@@ -95,6 +102,7 @@ export const actions = {
   async refresh() {
     const [tasks, projects, pending] = await Promise.all([api.listTasks(), api.listProjects(), api.pendingApprovals()]);
     set({ tasks, projects, pendingApprovals: new Set(pending) });
+    await Promise.all([loadBriefs(), loadDevices()]);
   },
   /** 多设备同步完成：刷新列表并丢弃可能过期的详情缓存。 */
   async onSynced() {
@@ -126,6 +134,7 @@ export const actions = {
   handle(e: EngineEvent) {
     switch (e.type) {
       case "task_updated":
+        refreshBriefs();
         set((s) => {
           const d = s.details[e.task.id];
           return { tasks: upsertTask(s.tasks, e.task), details: d ? { ...s.details, [e.task.id]: { ...d, task: e.task } } : s.details };
@@ -156,6 +165,7 @@ export const actions = {
           else turns[i] = e.turn;
           return { ...d, turns };
         });
+        refreshBriefs();
         if (e.turn.ended_at) {
           patchLive(e.task_id, (l) => ({ ...l, deltas: {}, running: {}, plan: null, diffTick: l.diffTick + 1 }));
         }
@@ -207,6 +217,34 @@ export const actions = {
     }
   },
 };
+
+async function loadBriefs() {
+  try {
+    const list = await api.taskBriefs();
+    set({ briefs: Object.fromEntries(list.map((b) => [b.task_id, b])) });
+  } catch {
+    /* 摘要只影响次要信息，失败时保留旧值 */
+  }
+}
+
+async function loadDevices() {
+  try {
+    const [info, sync] = await Promise.all([api.appInfo(), api.syncStatus().catch(() => null)]);
+    const self = sync?.device_name || (info.os === "macos" ? "这台 Mac" : info.os === "windows" ? "这台电脑" : "本机");
+    const devices: Record<string, string> = { [info.device_id]: self };
+    for (const [id, d] of Object.entries(sync?.devices ?? {})) if (id !== info.device_id) devices[id] = d.name || "其他设备";
+    set({ devices, deviceId: info.device_id });
+  } catch {
+    /* 同上 */
+  }
+}
+
+let briefTimer: ReturnType<typeof setTimeout> | undefined;
+/** 事件密集时合并刷新。 */
+function refreshBriefs() {
+  clearTimeout(briefTimer);
+  briefTimer = setTimeout(loadBriefs, 150);
+}
 
 function patchDetail(id: string, f: (d: TaskDetail) => TaskDetail) {
   set((s) => (s.details[id] ? { details: { ...s.details, [id]: f(s.details[id]) } } : {}));

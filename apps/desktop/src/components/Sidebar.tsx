@@ -2,13 +2,14 @@ import { useMemo, useState } from "react";
 import { api, timeAgo, type Task } from "../api";
 import { actions, toast, toastError, useStore, type View } from "../store";
 import { clampSide, layout, sideHidden, SIDE, useLayout } from "../layout";
+import { clock, useNow } from "../time";
 import { Icon, type IconName } from "./Icon";
 import { Menu, MenuItem } from "./Menu";
 import { confirmDialog, promptDialog } from "./Modals";
 import { SideToggle } from "./Toolbar";
 
 type Bucket = "pinned" | "attention" | "active" | "done" | "archived";
-const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", attention: "待处理", active: "进行中", done: "已完成", archived: "已归档" };
+const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", attention: "待处理", active: "进行中", done: "已结束", archived: "已归档" };
 const ORDER: Bucket[] = ["pinned", "attention", "active", "done", "archived"];
 const DONE_LIMIT = 8;
 
@@ -27,6 +28,11 @@ export function Sidebar() {
   const [doneExpanded, setDoneExpanded] = useState(false);
   const [menu, setMenu] = useState<{ task: Task; x: number; y: number } | null>(null);
   const [filter, setFilter] = useState("");
+  const [searching, setSearching] = useState(false);
+  const briefs = useStore((s) => s.briefs);
+  const devices = useStore((s) => s.devices);
+  const deviceId = useStore((s) => s.deviceId);
+  const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at));
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
 
@@ -42,7 +48,7 @@ export function Sidebar() {
     return g;
   }, [tasks, filter]);
 
-  const isSel = (v: View) => JSON.stringify(v) === JSON.stringify(view);
+  const isSel = (v: View) => v.kind === view.kind;
   const nav = (v: View, label: string, icon: IconName, dot?: boolean) => (
     <button className={"nav" + (isSel(v) ? " sel" : "")} aria-current={isSel(v) ? "page" : undefined} onClick={() => actions.go(v)}>
       <Icon name={icon} />
@@ -52,28 +58,34 @@ export function Sidebar() {
   );
   const projectName = (id: string | null) => projects.find((p) => p.id === id)?.name;
 
+  /** 项目名；在其他设备上执行时附设备名 */
+  const whereOf = (t: Task) => {
+    const d = briefs[t.id]?.exec_device;
+    return [t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务", d && d !== deviceId ? devices[d] ?? "其他设备" : null].filter(Boolean).join(" · ");
+  };
+
   return (
     <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "")} inert={hidden && !peek}>
       <div className="side-drag" data-tauri-drag-region>
-        <span className="side-brand" data-tauri-drag-region>DevPulse</span>
         <SideToggle />
+        <button className={"btn icon ghost side-search" + (searching ? " on" : "")} title="筛选任务" aria-label="筛选任务" aria-expanded={searching} onClick={() => { setFilter(""); setSearching(!searching); }}><Icon name="search" /></button>
       </div>
       <div className="side-top">
         <div className="nav-list">
           <button className={"nav" + (view.kind === "new" ? " sel" : "")} onClick={() => actions.go({ kind: "new" })}>
-            <Icon name="compose" />
+            <Icon name="plus" />
             <span className="nav-l">新任务</span>
           </button>
           {nav({ kind: "overview" }, "概览", "overview", groups.attention.length > 0)}
           {nav({ kind: "git" }, "代码与分支", "branch")}
-          {nav({ kind: "docs" }, "项目百科", "book")}
+          {nav({ kind: "docs" }, "项目知识库", "book")}
           {nav({ kind: "team" }, "团队", "team")}
         </div>
-        <label className="side-filter">
+        {!searching ? <div className="side-label">任务</div> : <label className="side-filter">
           <Icon name="search" size={14} />
-          <input placeholder="筛选任务" aria-label="筛选任务" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <input autoFocus placeholder="筛选任务" aria-label="筛选任务" value={filter} onKeyDown={(e) => { if (e.key === "Escape") { setFilter(""); setSearching(false); } }} onChange={(e) => setFilter(e.target.value)} />
           {filter && <button aria-label="清空筛选" onClick={() => setFilter("")}><Icon name="x" size={12} /></button>}
-        </label>
+        </label>}
       </div>
       <div className="side-scroll">
         {ORDER.map((b) => {
@@ -104,15 +116,15 @@ export function Sidebar() {
                 >
                   <div className="row-main">
                     <div className="row-t">
-                      {t.scratch && <span className="tag">临时</span>}
                       {t.title}
                     </div>
-                    <div className="row-s">{t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务"} · {timeAgo(t.last_activity_at)}</div>
+                    <div className="row-s">{whereOf(t)}</div>
                   </div>
                   <div className="row-ind">
                     {t.status === "active" && !t.archived_at && <span className="run-dots"><i /><i /><i /></span>}
                     {t.status === "attention" && <span className="dot dot-w" />}
                     {t.status !== "attention" && unread[t.id] && <span className="dot dot-u" />}
+                    <time>{t.status === "active" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>
                   </div>
                 </div>
               ))}

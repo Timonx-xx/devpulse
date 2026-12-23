@@ -175,6 +175,10 @@ type Block = { kind: "single"; item: TurnItem } | { kind: "group"; items: TurnIt
 
 function groupItems(items: TurnItem[]): Block[] {
   const out: Block[] = [];
+  // “附带的知识”先于用户消息落库，显示时放到消息之后
+  const isKb = (i: TurnItem) => i.kind === "notice" && i.payload?.type === "knowledge";
+  const at = items.findIndex((i) => i.kind === "user_message");
+  if (at > 0 && items.slice(0, at).some(isKb)) items = [...items.slice(0, at).filter((i) => !isKb(i)), items[at], ...items.slice(0, at).filter(isKb), ...items.slice(at + 1)];
   for (const it of items) {
     if (TOOLISH.has(it.kind)) {
       const last = out[out.length - 1];
@@ -352,10 +356,21 @@ function ItemView({ item, pending, resolved }: { item: TurnItem; pending: Set<st
       return <div className="err-card"><Icon name="alert" /><span>{p?.error?.message ?? p?.message ?? JSON.stringify(p).slice(0, 400)}</span></div>;
     case "notice":
       if (p.type === "approvalResolved") return null;
+      if (p.type === "knowledge") return <KbUsed entries={p.entries ?? []} />;
       return <div className="notice">{p.text ?? p.type}</div>;
     default:
       return null;
   }
+}
+
+/** 本轮附带的知识库条目，点开可跳转原文。 */
+function KbUsed({ entries }: { entries: { path: string; title: string; stale: boolean }[] }) {
+  const pid = useStore((s) => (s.view.kind === "task" ? s.tasks.find((t) => t.id === (s.view as { id: string }).id)?.project_id : null));
+  return (
+    <div className="kb-used"><Icon name="book" size={14} />附带知识
+      {entries.map((e) => <button key={e.path} title={e.stale ? "这篇可能过期" : `docs/${e.path}`} onClick={() => actions.go({ kind: "docs", projectId: pid ?? undefined, path: e.path })}>{e.stale && <i className="dot dot-w" />}{e.title}</button>)}
+    </div>
+  );
 }
 
 const DECISION_LABEL: Record<string, string> = { accept: "已允许一次", acceptForSession: "已允许（本会话）", decline: "已拒绝", cancel: "已取消" };
