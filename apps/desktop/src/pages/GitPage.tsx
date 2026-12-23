@@ -170,9 +170,15 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   };
   const undoLast = async () => {
     if (!undo) return;
+    const beforeShort = undo.before ? undo.before.slice(0, 8) : null;
+    const afterShort = undo.after ? undo.after.slice(0, 8) : null;
+    const branchLabel = undo.branch ? <>分支 <code>{undo.branch}</code></> : "当前分支";
+    const shaDetail = beforeShort
+      ? <>（{afterShort ? <><code>{afterShort}</code> → </> : null}<code>{beforeShort}</code>）</>
+      : null;
     const ok = undo.restore
-      ? await confirmDialog("恢复分支", <p>将按删除时的提交重建分支，当前分支与工作区保持不变。</p>, { okText: "恢复" })
-      : await confirmDialog("撤销操作", <p>将执行 <code>git reset --hard</code> 回到“{undo.label}”之前的状态，期间的工作区改动会丢失。</p>, { danger: true, okText: "撤销" });
+      ? await confirmDialog("恢复分支", <p>将按删除时的提交重建{branchLabel}{beforeShort ? <>（<code>{beforeShort}</code>）</> : null}，当前分支与工作区保持不变。</p>, { okText: "恢复" })
+      : await confirmDialog("撤销操作", <p>将对{branchLabel}执行 <code>git reset --hard</code> 回到“{undo.label}”之前的状态{shaDetail}，期间的工作区改动会丢失。</p>, { danger: true, okText: "撤销" });
     if (ok) run("撤销", { op: "undo", undo_ref: undo.ref });
   };
   /** 结果条里已带撤销按钮时，不再单独显示撤销提示。 */

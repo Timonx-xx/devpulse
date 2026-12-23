@@ -196,14 +196,14 @@ export const actions = {
       return null;
     }
   },
-  async installUpdate() {
+  async installUpdate(allowUnverified = false) {
     if (state.updateInstalling) return;
     set({
       updateInstalling: true,
       updateProgress: { stage: "checking", downloaded: 0, total: null, percent: null, message: "正在准备下载更新…" },
     });
     try {
-      const res = await api.updateDownloadInstall();
+      const res = await api.updateDownloadInstall(allowUnverified);
       toast("更新已就绪", res.message, "success");
       set({
         updateInstalling: false,

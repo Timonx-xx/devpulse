@@ -354,10 +354,30 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
                 <strong>{latest.name || latest.tag_name}</strong>
                 <span className="pill">{latest.tag_name}</span>
                 {latest.prerelease && <span className="pill s-attention">预发布</span>}
+                {latest.asset && !latest.asset.sha256 && <span className="pill s-attention">未提供 SHA-256 校验值</span>}
               </div>
               <div className="update-actions">
                 {latest.asset ? (
-                  <button className="btn small primary" disabled={installing} onClick={() => actions.installUpdate()}>
+                  <button
+                    className="btn small primary"
+                    disabled={installing}
+                    onClick={async () => {
+                      if (!latest.asset) return;
+                      if (!latest.asset.sha256) {
+                        const ok = await confirmDialog(
+                          "未提供 SHA-256 校验值",
+                          <p>
+                            该安装包（<code>{latest.asset.name}</code>）未提供 SHA-256 校验值，无法自动校验下载文件完整性。请确认信任该发布源后再继续安装。
+                          </p>,
+                          { danger: true, okText: "确认并继续安装" },
+                        );
+                        if (!ok) return;
+                        actions.installUpdate(true);
+                        return;
+                      }
+                      actions.installUpdate(false);
+                    }}
+                  >
                     {installing ? "更新中…" : "一键下载并安装更新"}
                   </button>
                 ) : (
@@ -375,7 +395,7 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
             </div>
             <small className="muted">
               {latest.asset
-                ? `匹配安装包：${latest.asset.name}（${formatBytes(latest.asset.size)}${latest.asset.sha256 ? " · 自动校验 SHA-256" : ""}）`
+                ? `匹配安装包：${latest.asset.name}（${formatBytes(latest.asset.size)}${latest.asset.sha256 ? " · 自动校验 SHA-256" : " · 未提供 SHA-256 校验值"}）`
                 : "该版本暂未附带当前系统架构的安装包，请点击“前往发布页下载”。"}
             </small>
             {installing && progress && (

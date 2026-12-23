@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errText, timeAgo, type AgentQuotaCard, type AgentQuotaWindow } from "../api";
 import { Icon } from "../components/Icon";
 import { onQuota } from "../store";
@@ -102,21 +102,42 @@ export function Limits() {
   const [cards, setCards] = useState<AgentQuotaCard[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const inFlightRef = useRef(false);
+  const pendingRef = useRef(false);
+  const mountedRef = useRef(true);
   const now = useNow(true);
 
   const load = () => {
+    if (inFlightRef.current) {
+      pendingRef.current = true;
+      return;
+    }
+    inFlightRef.current = true;
     setBusy(true);
     api
       .agentQuotas()
       .then((list) => {
+        if (!mountedRef.current) return;
         setCards(list);
         setError(null);
       })
-      .catch((e) => setError(errText(e)))
-      .finally(() => setBusy(false));
+      .catch((e) => {
+        if (!mountedRef.current) return;
+        setError(errText(e));
+      })
+      .finally(() => {
+        inFlightRef.current = false;
+        if (!mountedRef.current) return;
+        setBusy(false);
+        if (pendingRef.current) {
+            pendingRef.current = false;
+            load();
+        }
+      });
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     load();
     const timer = setInterval(() => {
       if (!document.hidden) load();
@@ -129,6 +150,7 @@ export function Limits() {
       }, 5000);
     });
     return () => {
+      mountedRef.current = false;
       clearInterval(timer);
       clearTimeout(soon);
       off();

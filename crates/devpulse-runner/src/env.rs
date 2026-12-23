@@ -34,6 +34,45 @@ pub fn quiet_tokio(cmd: &mut tokio::process::Command) -> &mut tokio::process::Co
     cmd
 }
 
+/// 将 tokio 子进程放入独立进程组（Unix）便于中断时整棵进程树一起回收。
+pub fn isolate_process_group(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+/// 终止子进程及其派生出的整棵子进程树，避免中断或删除任务后残留孙进程。
+pub async fn kill_process_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            let pgid = format!("-{pid}");
+            let _ = tokio::process::Command::new("kill")
+                .args(["-9", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        #[cfg(windows)]
+        {
+            let mut killer = tokio::process::Command::new("taskkill");
+            killer
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            quiet_tokio(&mut killer);
+            let _ = killer.status().await;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }

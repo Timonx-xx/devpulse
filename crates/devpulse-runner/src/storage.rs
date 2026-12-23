@@ -61,11 +61,26 @@ pub struct MigrationReport {
     pub new_dir: String,
     pub migrated: bool,
     pub cleaned_old: bool,
+    /// 本次迁移是否存在降级/未完全校验的符号链接等，若为 false 则禁止自动清理旧目录。
+    pub can_cleanup_old: bool,
     pub copied_files: usize,
     pub copied_bytes: u64,
     pub rewritten_sessions: usize,
     pub repaired_worktrees: usize,
     pub warnings: Vec<String>,
+}
+
+/// 通过前置校验后的迁移计划（允许调用方仅在 `VACUUM INTO` 瞬间持有 `Store` 锁，文件树拷贝期间释放锁）。
+#[derive(Debug, Clone)]
+pub struct MigrationPlan {
+    pub config_dir: PathBuf,
+    pub default_dir: PathBuf,
+    pub old_dir: PathBuf,
+    pub old_raw_canon: PathBuf,
+    pub old_canon: PathBuf,
+    pub new_canon: PathBuf,
+    pub dst_db: PathBuf,
+    pub migrate_existing: bool,
 }
 
 /// 去除 Windows 扩展路径前缀（`\\?\D:\...` -> `D:\...`，`\\?\UNC\server\share` -> `\\server\share`），
@@ -278,32 +293,124 @@ fn copy_file_checked(src: &Path, dst: &Path, private_0600: bool) -> Result<u64, 
     Ok(bytes)
 }
 
-fn copy_tree(src: &Path, dst: &Path, skip_inbox: bool) -> Result<(usize, u64), String> {
+#[derive(Default)]
+struct CopyStats {
+    files: usize,
+    symlinks: usize,
+    bytes: u64,
+    degraded_symlinks: usize,
+    warnings: Vec<String>,
+}
+
+fn copy_tree(src: &Path, dst: &Path, skip_inbox: bool) -> Result<CopyStats, String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("创建目录失败 {}：{e}", dst.display()))?;
-    let mut files = 0usize;
-    let mut bytes = 0u64;
+    let mut stats = CopyStats::default();
     let rd = std::fs::read_dir(src).map_err(|e| format!("读取目录失败 {}：{e}", src.display()))?;
-    for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
-        }
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("遍历目录失败 {}：{e}", src.display()))?;
         let name = entry.file_name();
         if skip_inbox && name == "inbox" {
             continue;
         }
         let s = entry.path();
         let d = dst.join(&name);
-        if ft.is_dir() {
-            let (f, b) = copy_tree(&s, &d, false)?;
-            files += f;
-            bytes += b;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("读取文件类型失败 {}：{e}", s.display()))?;
+        if ft.is_symlink() {
+            let target = std::fs::read_link(&s).map_err(|e| format!("读取符号链接失败 {}：{e}", s.display()))?;
+            #[cfg(unix)]
+            {
+                if d.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(&d);
+                }
+                std::os::unix::fs::symlink(&target, &d)
+                    .map_err(|e| format!("创建符号链接失败 {} -> {}：{e}", d.display(), target.display()))?;
+                stats.symlinks += 1;
+            }
+            #[cfg(windows)]
+            {
+                let link_res = if std::fs::metadata(&s).map(|m| m.is_dir()).unwrap_or(false) {
+                    std::os::windows::fs::symlink_dir(&target, &d)
+                } else {
+                    std::os::windows::fs::symlink_file(&target, &d)
+                };
+                match link_res {
+                    Ok(()) => {
+                        stats.symlinks += 1;
+                    }
+                    Err(e) => {
+                        // Windows 无符号链接权限时降级处理：文件则尝试复制目标，同时标记不可清理旧目录。
+                        if std::fs::metadata(&s).map(|m| m.is_file()).unwrap_or(false) {
+                            stats.bytes += copy_file_checked(&s, &d, false)?;
+                            stats.files += 1;
+                        }
+                        stats.degraded_symlinks += 1;
+                        stats.warnings.push(format!(
+                            "符号链接 {} 无法原样重建（{e}），已保留旧目录不自动清理",
+                            s.display()
+                        ));
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                stats.degraded_symlinks += 1;
+                stats.warnings.push(format!("平台不支持重建符号链接 {}，已保留旧目录", s.display()));
+            }
+        } else if ft.is_dir() {
+            let sub = copy_tree(&s, &d, false)?;
+            stats.files += sub.files;
+            stats.symlinks += sub.symlinks;
+            stats.bytes += sub.bytes;
+            stats.degraded_symlinks += sub.degraded_symlinks;
+            stats.warnings.extend(sub.warnings);
         } else if ft.is_file() {
-            bytes += copy_file_checked(&s, &d, false)?;
-            files += 1;
+            stats.bytes += copy_file_checked(&s, &d, false)?;
+            stats.files += 1;
+        } else {
+            return Err(format!("迁移遇到不支持的特殊文件类型：{}", s.display()));
         }
     }
-    Ok((files, bytes))
+    Ok(stats)
+}
+
+/// 严格统计目录内普通文件与符号链接总数（禁止吞错），用于迁移后清单核验。
+fn count_tree_strict(dir: &Path, skip_inbox: bool) -> Result<(usize, usize), String> {
+    let mut files = 0usize;
+    let mut symlinks = 0usize;
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("校验读取目录失败 {}：{e}", dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("校验遍历目录失败 {}：{e}", dir.display()))?;
+        if skip_inbox && entry.file_name() == "inbox" {
+            continue;
+        }
+        let s = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("校验读取文件类型失败 {}：{e}", s.display()))?;
+        if ft.is_symlink() {
+            symlinks += 1;
+        } else if ft.is_dir() {
+            let (f, l) = count_tree_strict(&s, false)?;
+            files += f;
+            symlinks += l;
+        } else if ft.is_file() {
+            files += 1;
+        } else {
+            return Err(format!("校验遇到不支持的特殊文件类型：{}", s.display()));
+        }
+    }
+    Ok((files, symlinks))
+}
+
+/// 清理中途失败时本次新建的半成品 `devpulse.db`（及 wal/shm），保障用户可原地重试。
+fn rollback_dst_db(dst_db: &Path) {
+    let _ = std::fs::remove_file(dst_db);
+    if let Some(parent) = dst_db.parent() {
+        let _ = std::fs::remove_file(parent.join("devpulse.db-wal"));
+        let _ = std::fs::remove_file(parent.join("devpulse.db-shm"));
+    }
 }
 
 /// 尝试修复迁移后的 git worktree 双向链接；失败不中断迁移，仅记警告。
@@ -336,19 +443,15 @@ fn repair_migrated_worktrees(worktrees_dir: &Path) -> (usize, Vec<String>) {
     (repaired, warnings)
 }
 
-/// 准备迁移或切换数据目录：
-/// - 在不破坏旧目录的前提下，生成并校验新目录的 `Store` 与文件副本；
-/// - 持久化 `storage.json`；
-/// - 返回已打开并校验通过的新 `Store` 与迁移报告（调用方随后再热切换内存句柄并按需调用 `cleanup_old_artifacts`）。
-pub fn prepare_migration(
-    store: &Store,
+/// 阶段 1：前置校验目标目录与迁移参数（无需持 `Store` 锁）。
+pub fn plan_migration(
     config_dir: &Path,
     default_dir: &Path,
     old_dir: &Path,
     target_dir: &Path,
     from_env: bool,
     migrate_existing: bool,
-) -> Result<(Store, MigrationReport), String> {
+) -> Result<MigrationPlan, String> {
     if from_env {
         return Err("当前通过环境变量 DEVPULSE_DATA_DIR 指定数据目录，请先取消该环境变量后再在设置页修改".into());
     }
@@ -372,97 +475,168 @@ pub fn prepare_migration(
         return Err("新数据目录不能与当前数据目录互相包含".into());
     }
 
-    let mut copied_files = 0usize;
-    let mut copied_bytes = 0u64;
-    let mut rewritten_sessions = 0usize;
-    let mut repaired_worktrees = 0usize;
-    let mut warnings = Vec::new();
     let dst_db = new_canon.join("devpulse.db");
+    if migrate_existing && dst_db.exists() {
+        return Err("目标目录已存在 devpulse.db，请更换空目录，或取消勾选「迁移现有数据」以直接切换到该目录".into());
+    }
 
-    if migrate_existing {
-        if dst_db.exists() {
-            return Err("目标目录已存在 devpulse.db，请更换空目录，或取消勾选「迁移现有数据」以直接切换到该目录".into());
-        }
-        // 1. 通过 SQLite VACUUM INTO 生成完整一致的新库文件
-        store
-            .backup_to(&dst_db)
-            .map_err(|e| format!("备份本地数据库到新目录失败：{e}"))?;
-        if let Ok(m) = std::fs::metadata(&dst_db) {
+    Ok(MigrationPlan {
+        config_dir: config_dir.to_path_buf(),
+        default_dir: default_dir.to_path_buf(),
+        old_dir: old_dir.to_path_buf(),
+        old_raw_canon,
+        old_canon,
+        new_canon,
+        dst_db,
+        migrate_existing,
+    })
+}
+
+/// 阶段 2：仅在需要迁移现有数据时，短时持有 `Store` 锁执行 SQLite `VACUUM INTO` 一致性备份。
+pub fn backup_store_for_migration(store: &Store, plan: &MigrationPlan) -> Result<u64, String> {
+    if !plan.migrate_existing {
+        return Ok(0);
+    }
+    store
+        .backup_to(&plan.dst_db)
+        .map_err(|e| {
+            rollback_dst_db(&plan.dst_db);
+            format!("备份本地数据库到新目录失败：{e}")
+        })?;
+    Ok(std::fs::metadata(&plan.dst_db).map(|m| m.len()).unwrap_or(0))
+}
+
+/// 阶段 3：脱离旧 `Store` 锁复制保险箱与目录树、清单核验、打开并改写新库与持久化配置；
+/// 若任一步失败，自动回滚本次新建的半成品 `dst_db` 以保障原目标可重试。
+pub fn complete_migration_after_backup(plan: &MigrationPlan, db_bytes: u64) -> Result<(Store, MigrationReport), String> {
+    let run = || -> Result<(Store, MigrationReport), String> {
+        let mut copied_files = 0usize;
+        let mut copied_bytes = 0u64;
+        let mut rewritten_sessions = 0usize;
+        let mut repaired_worktrees = 0usize;
+        let mut warnings = Vec::new();
+        let mut can_cleanup_old = true;
+
+        if plan.migrate_existing {
             copied_files += 1;
-            copied_bytes += m.len();
-        }
+            copied_bytes += db_bytes;
 
-        // 2. 复制加密凭据保险箱（Unix 强制 0600 权限）
-        for f in KNOWN_VAULT_FILES {
-            let src = old_canon.join(f);
-            if src.is_file() {
-                copied_bytes += copy_file_checked(&src, &new_canon.join(f), true)?;
-                copied_files += 1;
+            // 2. 复制加密凭据保险箱（Unix 强制 0600 权限）
+            for f in KNOWN_VAULT_FILES {
+                let src = plan.old_canon.join(f);
+                if src.is_file() {
+                    copied_bytes += copy_file_checked(&src, &plan.new_canon.join(f), true)?;
+                    copied_files += 1;
+                }
+            }
+
+            // 3. 复制已知子目录（严格错误传播 + 保留符号链接 + 源/目标清单核验）
+            for d in KNOWN_DIRS {
+                let src = plan.old_canon.join(d);
+                if src.is_dir() {
+                    let skip_inbox = *d == "attachments";
+                    let expected = count_tree_strict(&src, skip_inbox)?;
+                    let dst = plan.new_canon.join(d);
+                    let st = copy_tree(&src, &dst, skip_inbox)?;
+                    copied_files += st.files + st.symlinks;
+                    copied_bytes += st.bytes;
+                    warnings.extend(st.warnings);
+                    if st.degraded_symlinks > 0 {
+                        can_cleanup_old = false;
+                    } else {
+                        let actual = count_tree_strict(&dst, false)?;
+                        if actual != expected {
+                            return Err(format!(
+                                "迁移目录 {d} 文件校验不一致（源 {} 文件/{} 软链，目标 {} 文件/{} 软链），已中止迁移",
+                                expected.0, expected.1, actual.0, actual.1
+                            ));
+                        }
+                    }
+                }
             }
         }
 
-        // 3. 复制已知子目录（attachments 跳过瞬时 inbox）
-        for d in KNOWN_DIRS {
-            let src = old_canon.join(d);
-            if src.is_dir() {
-                let (f, b) = copy_tree(&src, &new_canon.join(d), *d == "attachments")?;
-                copied_files += f;
-                copied_bytes += b;
+        // 4. 打开并校验目标库
+        let mut new_store = Store::open(&plan.dst_db).map_err(|e| format!("打开目标目录数据库失败：{e}"))?;
+        new_store
+            .verify_integrity()
+            .map_err(|e| format!("目标目录数据库校验失败：{e}"))?;
+
+        if plan.migrate_existing {
+            rewritten_sessions = new_store
+                .rewrite_data_dir_paths(&plan.old_canon, &plan.new_canon)
+                .map_err(|e| format!("更新迁移后的工作区路径失败：{e}"))?;
+            // 同时兼容非 canonicalize 或带 Windows \\?\ 前缀保存的旧路径
+            for alt in [plan.old_dir.as_path(), plan.old_raw_canon.as_path()] {
+                if alt != plan.old_canon {
+                    rewritten_sessions += new_store
+                        .rewrite_data_dir_paths(alt, &plan.new_canon)
+                        .map_err(|e| format!("更新迁移后的工作区路径失败：{e}"))?;
+                }
+            }
+            let wt_dir = plan.new_canon.join("worktrees");
+            if wt_dir.is_dir() {
+                let (rep, w) = repair_migrated_worktrees(&wt_dir);
+                repaired_worktrees = rep;
+                warnings.extend(w);
             }
         }
-    }
 
-    // 4. 打开并校验目标库
-    let mut new_store = Store::open(&dst_db).map_err(|e| format!("打开目标目录数据库失败：{e}"))?;
-    new_store
-        .verify_integrity()
-        .map_err(|e| format!("目标目录数据库校验失败：{e}"))?;
-
-    if migrate_existing {
-        rewritten_sessions = new_store
-            .rewrite_data_dir_paths(&old_canon, &new_canon)
-            .map_err(|e| format!("更新迁移后的工作区路径失败：{e}"))?;
-        // 同时兼容非 canonicalize 或带 Windows \\?\ 前缀保存的旧路径
-        for alt in [old_dir, old_raw_canon.as_path()] {
-            if alt != old_canon {
-                rewritten_sessions += new_store
-                    .rewrite_data_dir_paths(alt, &new_canon)
-                    .map_err(|e| format!("更新迁移后的工作区路径失败：{e}"))?;
+        // 5. 持久化启动引导配置（切回默认目录时清空配置项；路径已去除 Windows \\?\ 前缀）
+        let def_canon = clean_path(&plan.default_dir.canonicalize().unwrap_or_else(|_| plan.default_dir.clone()));
+        let next_cfg = if plan.new_canon == def_canon {
+            StorageConfig { data_dir: None }
+        } else {
+            StorageConfig {
+                data_dir: Some(plan.new_canon.to_string_lossy().into_owned()),
             }
-        }
-        let wt_dir = new_canon.join("worktrees");
-        if wt_dir.is_dir() {
-            let (rep, w) = repair_migrated_worktrees(&wt_dir);
-            repaired_worktrees = rep;
-            warnings.extend(w);
-        }
-    }
+        };
+        save_config(&plan.config_dir, &next_cfg)?;
 
-    // 5. 持久化启动引导配置（切回默认目录时清空配置项；路径已去除 Windows \\?\ 前缀）
-    let def_canon = clean_path(&default_dir.canonicalize().unwrap_or_else(|_| default_dir.to_path_buf()));
-    let next_cfg = if new_canon == def_canon {
-        StorageConfig { data_dir: None }
-    } else {
-        StorageConfig {
-            data_dir: Some(new_canon.to_string_lossy().into_owned()),
-        }
+        Ok((
+            new_store,
+            MigrationReport {
+                old_dir: plan.old_canon.to_string_lossy().into_owned(),
+                new_dir: plan.new_canon.to_string_lossy().into_owned(),
+                migrated: plan.migrate_existing,
+                cleaned_old: false,
+                can_cleanup_old,
+                copied_files,
+                copied_bytes,
+                rewritten_sessions,
+                repaired_worktrees,
+                warnings,
+            },
+        ))
     };
-    save_config(config_dir, &next_cfg)?;
 
-    Ok((
-        new_store,
-        MigrationReport {
-            old_dir: old_canon.to_string_lossy().into_owned(),
-            new_dir: new_canon.to_string_lossy().into_owned(),
-            migrated: migrate_existing,
-            cleaned_old: false,
-            copied_files,
-            copied_bytes,
-            rewritten_sessions,
-            repaired_worktrees,
-            warnings,
-        },
-    ))
+    match run() {
+        Ok(res) => Ok(res),
+        Err(e) => {
+            if plan.migrate_existing {
+                rollback_dst_db(&plan.dst_db);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 准备迁移或切换数据目录：
+/// - 在不破坏旧目录的前提下，生成并校验新目录的 `Store` 与文件副本；
+/// - 持久化 `storage.json`；
+/// - 返回已打开并校验通过的新 `Store` 与迁移报告（调用方随后再热切换内存句柄并按需调用 `cleanup_old_artifacts`）。
+pub fn prepare_migration(
+    store: &Store,
+    config_dir: &Path,
+    default_dir: &Path,
+    old_dir: &Path,
+    target_dir: &Path,
+    from_env: bool,
+    migrate_existing: bool,
+) -> Result<(Store, MigrationReport), String> {
+    let plan = plan_migration(config_dir, default_dir, old_dir, target_dir, from_env, migrate_existing)?;
+    let db_bytes = backup_store_for_migration(store, &plan)?;
+    complete_migration_after_backup(&plan, db_bytes)
 }
 
 /// 仅清理旧目录中由 DevPulse 管理的已知文件与目录（必须在旧 SQLite 连接已关闭/切换后调用）。
@@ -604,6 +778,47 @@ mod tests {
         assert!(old_canon.join("keep-unrelated.txt").is_file());
 
         drop(new_store);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_preserves_symlinks_and_rolls_back_db_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("dp-mig-sym-{}", devpulse_core::ids::new_id()));
+        let cfg_dir = base.join("config");
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_canon = old_dir.canonicalize().unwrap();
+
+        let store = Store::open(old_canon.join("devpulse.db")).unwrap();
+        let scratch = old_canon.join("scratch").join("t1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("real.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink("real.txt", scratch.join("link.txt")).unwrap();
+
+        // 1. 制造一个不可读子目录触发拷贝报错，验证不吞错且自动清理半成品 devpulse.db，允许原地重试
+        let blocked = scratch.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("x"), "1").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = prepare_migration(&store, &cfg_dir, &old_canon, &old_canon, &new_dir, false, true);
+        assert!(err.is_err(), "不可读子目录必须中断迁移");
+        assert!(!new_dir.join("devpulse.db").exists(), "失败后必须回滚半成品 devpulse.db");
+
+        // 恢复权限后原地重试成功，且符号链接原样保留
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (new_store, report) = prepare_migration(&store, &cfg_dir, &old_canon, &old_canon, &new_dir, false, true).unwrap();
+        assert!(report.can_cleanup_old);
+        let migrated_link = new_dir.join("scratch").join("t1").join("link.txt");
+        assert!(migrated_link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&migrated_link).unwrap(), PathBuf::from("real.txt"));
+
+        drop(new_store);
+        drop(store);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -19,7 +19,14 @@ export interface GitRun {
   raw?: string;
   undoRef?: string | null;
 }
-export interface GitUndo { ref: string; label: string; restore: boolean }
+export interface GitUndo {
+  ref: string;
+  label: string;
+  restore: boolean;
+  branch?: string | null;
+  before?: string | null;
+  after?: string | null;
+}
 interface Repo { run?: GitRun; undo?: GitUndo; /** 每次操作结束加一，页面据此重新读取。 */ tick: number }
 
 const EMPTY: Repo = { tick: 0 };
@@ -54,7 +61,19 @@ export async function runGit(target: string, label: string, args: GitOpArgs, pro
     r = await api.gitOp(target, args);
     if (!r.needs_force) {
       if (args.op === "undo" && r.ok) undo = undefined;
-      if (r.undo_ref) undo = { ref: r.undo_ref, label, restore: args.op === "delete_branch" };
+      if (r.ok && !undo?.restore && (args.op === "checkout" || args.op === "commit" || args.op === "merge_abort")) {
+        undo = undefined;
+      }
+      if (r.undo_ref) {
+        undo = {
+          ref: r.undo_ref,
+          label,
+          restore: args.op === "delete_branch",
+          branch: r.undo_branch ?? null,
+          before: r.undo_before ?? null,
+          after: r.undo_after ?? null,
+        };
+      }
       end = { ...base, phase: r.ok ? "ok" : "warn", message: r.message, details: r.ok ? r.details ?? [] : r.conflicts, undoRef: r.undo_ref };
     }
   } catch (e) {

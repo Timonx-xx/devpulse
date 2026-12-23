@@ -100,31 +100,34 @@ async fn storage_migrate(
     let feishu_h = feishu_svc.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut store_guard = engine.store().lock().unwrap_or_else(|e| e.into_inner());
-        let (new_store, mut report) = storage::prepare_migration(
-            &store_guard,
-            &config_dir,
-            &default_dir,
-            &old_dir,
-            &target,
-            from_env,
-            migrate_existing,
-        )?;
+        // 阶段 1：前置校验（不持 Store 锁）
+        let plan = storage::plan_migration(&config_dir, &default_dir, &old_dir, &target, from_env, migrate_existing)?;
+        // 阶段 2：仅在 SQLite VACUUM INTO 瞬间持 Store 锁，拷贝大体积 worktrees/ 期间释放锁免阻塞 UI 只读查询
+        let db_bytes = {
+            let store_guard = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            storage::backup_store_for_migration(&store_guard, &plan)?
+        };
+        // 阶段 3：脱离 Store 锁拷贝目录树、清单核验、校验新库、改写路径与持久化配置
+        let (new_store, mut report) = storage::complete_migration_after_backup(&plan, db_bytes)?;
         let new_path = PathBuf::from(&report.new_dir);
         let old_path = PathBuf::from(&report.old_dir);
-        // 替换内存中的 SQLite 连接并释放旧连接句柄（Windows 上清理旧文件前必须释放句柄）
-        let old_store = std::mem::replace(&mut *store_guard, new_store);
-        drop(old_store);
-        drop(store_guard);
+        // 阶段 4：短时持锁替换内存中的 SQLite 连接并释放旧连接句柄（Windows 上清理旧文件前必须释放句柄）
+        {
+            let mut store_guard = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            let old_store = std::mem::replace(&mut *store_guard, new_store);
+            drop(old_store);
+        }
 
         engine.set_data_dir(new_path.clone());
         sync_h.set_data_dir(&new_path);
         feishu_h.set_data_dir(&new_path);
 
-        if cleanup_old && migrate_existing {
+        if cleanup_old && migrate_existing && report.can_cleanup_old {
             let clean_warns = storage::cleanup_old_artifacts(&old_path);
             report.cleaned_old = clean_warns.is_empty();
             report.warnings.extend(clean_warns);
+        } else if cleanup_old && migrate_existing && !report.can_cleanup_old {
+            report.warnings.push("存在降级迁移的符号链接，已保留旧数据目录未自动清理".into());
         }
         Ok(report)
     })
@@ -200,23 +203,34 @@ fn list_projects(st: State<'_, AppState>) -> CmdResult<Vec<ProjectView>> {
 }
 
 #[tauri::command]
-fn add_project(st: State<'_, AppState>, path: String) -> CmdResult<ProjectView> {
-    let p = PathBuf::from(&path);
-    if !p.is_dir() {
-        return Err(format!("目录不存在：{path}"));
-    }
-    let root = git::toplevel(&p).unwrap_or(p);
-    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "项目".into());
-    let remote = git::remote_url(&root);
-    let view = store(&st).add_project(&name, &root.to_string_lossy(), remote.as_deref()).map_err(err)?;
-    if st.engine.settings().auto_scaffold_kb {
-        let ds = project::docs_state(&root);
-        // 项目根或任意子项目已存在 .ai/ 或 docs/ 时不再自动创建骨架
-        if !ds.has_kb_dirs {
-            let _ = project::scaffold_docs(&root, &name);
+async fn add_project(st: State<'_, AppState>, path: String) -> CmdResult<ProjectView> {
+    let engine = st.engine.clone();
+    let auto_scaffold = engine.settings().auto_scaffold_kb;
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.is_dir() {
+            return Err(format!("目录不存在：{path}"));
         }
-    }
-    Ok(view)
+        let root = git::toplevel(&p).unwrap_or(p);
+        let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "项目".into());
+        let remote = git::remote_url(&root);
+        let view = engine
+            .store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_project(&name, &root.to_string_lossy(), remote.as_deref())
+            .map_err(err)?;
+        if auto_scaffold {
+            let ds = project::docs_state(&root);
+            // 项目根或任意子项目已存在 .ai/ 或 docs/ 时不再自动创建骨架
+            if !ds.has_kb_dirs {
+                let _ = project::scaffold_docs(&root, &name);
+            }
+        }
+        Ok(view)
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -230,19 +244,28 @@ fn project_root(st: &AppState, id: &str) -> CmdResult<PathBuf> {
 }
 
 #[tauri::command]
-fn project_docs(st: State<'_, AppState>, id: String) -> CmdResult<project::DocsState> {
-    Ok(project::docs_state(&project_root(&st, &id)?))
+async fn project_docs(st: State<'_, AppState>, id: String) -> CmdResult<project::DocsState> {
+    let root = project_root(&st, &id)?;
+    tauri::async_runtime::spawn_blocking(move || Ok(project::docs_state(&root)))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
-fn read_doc(st: State<'_, AppState>, id: String, path: String) -> CmdResult<String> {
-    project::read_doc(&project_root(&st, &id)?, &path).map_err(err)
+async fn read_doc(st: State<'_, AppState>, id: String, path: String) -> CmdResult<String> {
+    let root = project_root(&st, &id)?;
+    tauri::async_runtime::spawn_blocking(move || project::read_doc(&root, &path).map_err(err))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
-fn scaffold_docs(st: State<'_, AppState>, id: String) -> CmdResult<Vec<String>> {
+async fn scaffold_docs(st: State<'_, AppState>, id: String) -> CmdResult<Vec<String>> {
     let name = store(&st).get_project(&id).map_err(err)?.project.name;
-    project::scaffold_docs(&project_root(&st, &id)?, &name).map_err(err)
+    let root = project_root(&st, &id)?;
+    tauri::async_runtime::spawn_blocking(move || project::scaffold_docs(&root, &name).map_err(err))
+        .await
+        .map_err(err)?
 }
 
 // ---------------------------------------------------------------- 知识库
@@ -486,8 +509,11 @@ async fn delete_task(st: State<'_, AppState>, id: String) -> CmdResult<Option<St
 }
 
 #[tauri::command]
-fn diff_stat(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<git::FileStat>> {
-    st.engine.diff_stat(&task_id).map_err(err)
+async fn diff_stat(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<git::FileStat>> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.diff_stat(&task_id).map_err(err))
+        .await
+        .map_err(err)?
 }
 
 /// 悬停卡片用：要跑多条 git 命令，放到阻塞线程池，不占主线程。
@@ -498,8 +524,11 @@ async fn task_glance(st: State<'_, AppState>, id: String) -> CmdResult<Option<gi
 }
 
 #[tauri::command]
-fn diff_file(st: State<'_, AppState>, task_id: String, path: String) -> CmdResult<String> {
-    st.engine.diff_file(&task_id, &path).map_err(err)
+async fn diff_file(st: State<'_, AppState>, task_id: String, path: String) -> CmdResult<String> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.diff_file(&task_id, &path).map_err(err))
+        .await
+        .map_err(err)?
 }
 
 // ---------------------------------------------------------------- Git 面板

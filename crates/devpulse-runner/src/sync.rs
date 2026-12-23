@@ -105,9 +105,45 @@ fn parse_target(url: &str) -> Result<String> {
     if ok(owner) && ok(repo) { Ok(format!("{owner}/{repo}")) } else { Err(bad()) }
 }
 
-/// 用不带任何用户配置的匿名 git 探测仓库；能读到说明是公开仓。网络失败时返回 false（无法判定）。
-fn is_public(dir: &Path, slug: &str) -> bool {
-    let Some(bin) = find_tool("git") else { return false };
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PublicProbe {
+    Public,
+    PrivateOrAuthRequired,
+    Unreachable(String),
+}
+
+fn classify_probe_output(success: bool, stderr: &str) -> PublicProbe {
+    if success {
+        return PublicProbe::Public;
+    }
+    let low = stderr.to_ascii_lowercase();
+    let auth_denied = [
+        "authentication failed",
+        "could not read username",
+        "terminal prompts disabled",
+        "repository not found",
+        "not found",
+        "returned error: 401",
+        "returned error: 403",
+        "returned error: 404",
+        "access denied",
+        "invalid username",
+        "support for password authentication was removed",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if auth_denied {
+        PublicProbe::PrivateOrAuthRequired
+    } else {
+        PublicProbe::Unreachable(stderr.trim().chars().take(240).collect())
+    }
+}
+
+/// 用不带任何用户配置的匿名 git 探测仓库，区分公开仓、私有鉴权拒绝与网络不通。
+fn probe_public(dir: &Path, slug: &str) -> PublicProbe {
+    let Some(bin) = find_tool("git") else {
+        return PublicProbe::Unreachable("未找到 git".into());
+    };
     let empty_home = dir.join("anonymous-home");
     let _ = std::fs::create_dir_all(&empty_home);
     let mut cmd = std::process::Command::new(bin);
@@ -122,10 +158,14 @@ fn is_public(dir: &Path, slug: &str) -> bool {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env("SSH_ASKPASS", "")
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    quiet_std(&mut cmd).status().is_ok_and(|s| s.success())
+        .stderr(Stdio::piped());
+    match quiet_std(&mut cmd).output() {
+        Ok(out) => classify_probe_output(out.status.success(), &String::from_utf8_lossy(&out.stderr)),
+        Err(e) => PublicProbe::Unreachable(e.to_string()),
+    }
 }
 
 impl GithubSync {
@@ -151,12 +191,12 @@ impl GithubSync {
         })
     }
 
-    /// 校验地址与私有性、确认系统 git 可访问后启用。
+    /// 校验地址与私有性、确认系统 git 可访问后启用。首次启用要求匿名 HTTPS 探测明确返回鉴权拒绝。
     pub fn configure(&self, url: &str, name: &str) -> Result<()> {
         let url = url.trim();
         let slug = parse_target(url)?;
         let _g = lock(&self.gate);
-        self.ensure_private(&slug)?;
+        self.ensure_private(&slug, true)?;
         git::run(&self.scratch_dir()?, &["ls-remote", "--quiet", url])?;
         self.enable(url, name)
     }
@@ -211,7 +251,7 @@ impl GithubSync {
             let Some((count, head)) = self.write_own_log(&repo)? else { return Ok(report) };
             // 每次外发前复核，防止仓库中途被改为公开
             if let Ok(slug) = parse_target(target) {
-                self.ensure_private(&slug)?;
+                self.ensure_private(&slug, false)?;
             }
             match git::run(&repo, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]) {
                 Ok(_) => {
@@ -232,11 +272,21 @@ impl GithubSync {
         Err(SyncError::Invalid("多台设备同时推送，本轮多次重试未成功，稍后会自动再试".into()))
     }
 
-    fn ensure_private(&self, slug: &str) -> Result<()> {
-        if is_public(&self.scratch_dir()?, slug) {
-            return Err(SyncError::Invalid("该 GitHub 仓库是公开的，已拒绝同步；请改为 Private 后重试".into()));
+    fn ensure_private(&self, slug: &str, strict: bool) -> Result<()> {
+        match probe_public(&self.scratch_dir()?, slug) {
+            PublicProbe::Public => Err(SyncError::Invalid("该 GitHub 仓库是公开的，已拒绝同步；请改为 Private 后重试".into())),
+            PublicProbe::PrivateOrAuthRequired => Ok(()),
+            PublicProbe::Unreachable(reason) => {
+                if strict {
+                    let detail = if reason.is_empty() { String::new() } else { format!("（{reason}）") };
+                    Err(SyncError::Invalid(format!(
+                        "无法通过匿名 HTTPS 校验该仓库是否为私有仓{detail}，为避免误推到公开仓已暂停启用，请检查 HTTPS 网络连接后重试"
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
         }
-        Ok(())
     }
 
     fn scratch_dir(&self) -> Result<PathBuf> {

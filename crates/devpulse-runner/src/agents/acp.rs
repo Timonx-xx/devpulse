@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::catalog::ModelInfo;
-use crate::env::{quiet_tokio, tool_path};
+use crate::env::{isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -39,10 +39,12 @@ pub enum AcpError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum AcpInbound {
     Notification { method: String, params: Value },
     Request { id: Value, method: String, params: Value },
+    /// 排空栅栏：确保此前入队的通知（如末尾 chunk）在响应结算前全部消费完毕。
+    Fence(oneshot::Sender<()>),
     Exited,
 }
 
@@ -53,12 +55,24 @@ pub struct AcpProbeInfo {
     pub capabilities: Vec<String>,
 }
 
-type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, (i64, String)>>>>>;
+type Pending = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value, (i64, String)>>>>>;
+
+struct PendingGuard {
+    pending: Pending,
+    id: i64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
 
 pub struct AcpClient {
     stdin: Mutex<ChildStdin>,
     next_id: AtomicI64,
     pending: Pending,
+    inbound_tx: mpsc::UnboundedSender<AcpInbound>,
     child: Mutex<Child>,
     pub init: Value,
 }
@@ -84,16 +98,18 @@ impl AcpClient {
             cmd.current_dir(c);
         }
         quiet_tokio(&mut cmd);
+        isolate_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(AcpError::Spawn)?;
         let stdin = child.stdin.take().ok_or(AcpError::Closed)?;
         let stdout = child.stdout.take().ok_or(AcpError::Closed)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
 
         let client = Arc::new(Self {
             stdin: Mutex::new(stdin),
             next_id: AtomicI64::new(1),
             pending: pending.clone(),
+            inbound_tx: tx.clone(),
             child: Mutex::new(child),
             init: Value::Null,
         });
@@ -116,7 +132,8 @@ impl AcpClient {
                     }
                     (None, Some(id)) => {
                         let Some(id) = id.as_i64() else { continue };
-                        if let Some(waiter) = pending_reader.lock().await.remove(&id) {
+                        let waiter = pending_reader.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                        if let Some(waiter) = waiter {
                             let res = if let Some(err) = msg.get("error") {
                                 Err((
                                     err.get("code").and_then(Value::as_i64).unwrap_or(-1),
@@ -131,7 +148,7 @@ impl AcpClient {
                     _ => {}
                 }
             }
-            pending_reader.lock().await.clear();
+            pending_reader.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let _ = tx.send(AcpInbound::Exited);
         });
 
@@ -172,20 +189,41 @@ impl AcpClient {
         self.request_timeout(method, params, Duration::from_secs(600)).await
     }
 
+    /// 无固定短超时的 ACP 请求（适用于长时间运行的 `session/prompt`，由进程存活与 `session/cancel` 控制生命周期）。
+    pub async fn request_unbounded(&self, method: &str, params: Value) -> Result<Value, AcpError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        let _guard = PendingGuard { pending: self.pending.clone(), id };
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.write(&msg).await?;
+        match rx.await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err((code, message))) => Err(AcpError::Remote { method: method.into(), code, message }),
+            Err(_) => Err(AcpError::Closed),
+        }
+    }
+
     pub async fn request_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, AcpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        let _guard = PendingGuard { pending: self.pending.clone(), id };
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.write(&msg).await?;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err((code, message)))) => Err(AcpError::Remote { method: method.into(), code, message }),
             Ok(Err(_)) => Err(AcpError::Closed),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(AcpError::Timeout(method.into()))
-            }
+            Err(_) => Err(AcpError::Timeout(method.into())),
+        }
+    }
+
+    /// 向 `AcpInbound` 队列投递栅栏并等待消费，确保所有先发通知（如末尾流式文本块）已处理完毕。
+    pub async fn drain_inbound(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.inbound_tx.send(AcpInbound::Fence(tx)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
         }
     }
 
@@ -202,7 +240,8 @@ impl AcpClient {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.child.lock().await.kill().await;
+        let mut child = self.child.lock().await;
+        kill_process_tree(&mut child).await;
     }
 
     pub fn supports_http_mcp(&self) -> bool {
@@ -425,5 +464,17 @@ mod tests {
             permission_response(&params, "cancel"),
             json!({"outcome": {"outcome": "cancelled"}})
         );
+    }
+
+    #[test]
+    fn pending_guard_cleans_up_on_drop() {
+        let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
+        let (tx, _rx) = oneshot::channel();
+        pending.lock().unwrap().insert(42, tx);
+        {
+            let _g = PendingGuard { pending: pending.clone(), id: 42 };
+            assert!(pending.lock().unwrap().contains_key(&42));
+        }
+        assert!(!pending.lock().unwrap().contains_key(&42));
     }
 }

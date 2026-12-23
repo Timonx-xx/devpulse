@@ -776,21 +776,27 @@ async fn download_asset(
     drop(writer);
 
     let actual_sha = hex::encode(hasher.finalize());
-    on_progress(UpdateProgress {
-        stage: "verifying".into(),
-        downloaded,
-        total: total.or(Some(downloaded)),
-        percent: Some(100.0),
-        message: "正在校验安装包完整性…".into(),
-    });
-
     let verified = if let Some(expected) = asset.sha256.as_deref() {
+        on_progress(UpdateProgress {
+            stage: "verifying".into(),
+            downloaded,
+            total: total.or(Some(downloaded)),
+            percent: Some(100.0),
+            message: "正在校验安装包 SHA-256 完整性…".into(),
+        });
         if !actual_sha.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(&part_path);
             return Err("安装包 SHA-256 校验不匹配，已中止安装".into());
         }
         true
     } else {
+        on_progress(UpdateProgress {
+            stage: "verifying".into(),
+            downloaded,
+            total: total.or(Some(downloaded)),
+            percent: Some(100.0),
+            message: "该安装包未提供 SHA-256 校验值，已跳过完整性校验".into(),
+        });
         false
     };
 
@@ -896,6 +902,32 @@ fn parse_hdiutil_mount_point(plist_xml: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn parse_hdiutil_dev_entry(plist_xml: &str) -> Option<String> {
+    let marker = "<key>dev-entry</key>";
+    let idx = plist_xml.find(marker)?;
+    let rest = &plist_xml[idx + marker.len()..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")?;
+    let dev = rest[start..start + end].trim();
+    if dev.is_empty() { None } else { Some(dev.to_string()) }
+}
+
+#[cfg(target_os = "macos")]
+fn detach_hdiutil(target: &std::ffi::OsStr) {
+    let ok = std::process::Command::new("hdiutil")
+        .args(["detach", "-quiet"])
+        .arg(target)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", "-force", "-quiet"])
+            .arg(target)
+            .status();
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn try_replace_macos_dmg(dmg_path: &Path) -> Result<Option<LaunchOutcome>, String> {
     let Some(target_app) = current_macos_app_bundle() else {
         return Ok(None);
@@ -910,8 +942,9 @@ fn try_replace_macos_dmg(dmg_path: &Path) -> Result<Option<LaunchOutcome>, Strin
     }
     let _ = fs::remove_file(&probe);
 
+    // 注意：绝不能传 `-quiet`，否则 hdiutil 会抑制 `-plist` 输出为空导致挂载点解析失败。
     let out = std::process::Command::new("hdiutil")
-        .args(["attach", "-nobrowse", "-quiet", "-plist"])
+        .args(["attach", "-nobrowse", "-plist"])
         .arg(dmg_path)
         .output()
         .map_err(|e| format!("挂载 DMG 失败：{e}"))?;
@@ -920,6 +953,9 @@ fn try_replace_macos_dmg(dmg_path: &Path) -> Result<Option<LaunchOutcome>, Strin
     }
     let plist = String::from_utf8_lossy(&out.stdout);
     let Some(mount_point) = parse_hdiutil_mount_point(&plist) else {
+        if let Some(dev) = parse_hdiutil_dev_entry(&plist) {
+            detach_hdiutil(std::ffi::OsStr::new(&dev));
+        }
         return Ok(None);
     };
 
@@ -932,20 +968,27 @@ fn try_replace_macos_dmg(dmg_path: &Path) -> Result<Option<LaunchOutcome>, Strin
                 .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
         });
     let Some(source_app) = source_app else {
-        let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mount_point).status();
+        detach_hdiutil(mount_point.as_os_str());
         return Ok(None);
     };
 
     let staged_app = parent_dir.join(format!(".DevPulse-update-{}.app", std::process::id()));
     let _ = fs::remove_dir_all(&staged_app);
-    let copy_status = std::process::Command::new("ditto")
+    let copy_status = match std::process::Command::new("ditto")
         .arg(&source_app)
         .arg(&staged_app)
         .status()
-        .map_err(|e| format!("复制新版本应用失败：{e}"))?;
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staged_app);
+            detach_hdiutil(mount_point.as_os_str());
+            return Err(format!("复制新版本应用失败：{e}"));
+        }
+    };
     if !copy_status.success() {
         let _ = fs::remove_dir_all(&staged_app);
-        let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mount_point).status();
+        detach_hdiutil(mount_point.as_os_str());
         return Ok(None);
     }
 
@@ -968,10 +1011,10 @@ if mv "$TARGET" "$BACKUP"; then
     mv "$BACKUP" "$TARGET"
   fi
 fi
-hdiutil detach -quiet "$MOUNT" >/dev/null 2>&1 || true
+hdiutil detach -quiet "$MOUNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MOUNT" >/dev/null 2>&1 || true
 open -a "$TARGET" >/dev/null 2>&1 || true
 "#;
-    std::process::Command::new("/bin/sh")
+    if let Err(e) = std::process::Command::new("/bin/sh")
         .args(["-c", script, "devpulse-updater"])
         .arg(&pid)
         .arg(&target_app)
@@ -981,7 +1024,11 @@ open -a "$TARGET" >/dev/null 2>&1 || true
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("启动更新替换脚本失败：{e}"))?;
+    {
+        let _ = fs::remove_dir_all(&staged_app);
+        detach_hdiutil(mount_point.as_os_str());
+        return Err(format!("启动更新替换脚本失败：{e}"));
+    }
 
     Ok(Some(LaunchOutcome {
         action: "relaunching",
@@ -1113,6 +1160,7 @@ pub async fn update_download_install(
     app: tauri::AppHandle,
     st: State<'_, AppState>,
     updater: State<'_, UpdaterState>,
+    allow_unverified: Option<bool>,
 ) -> CmdResult<InstallUpdateResult> {
     let _guard = updater
         .install_lock
@@ -1157,6 +1205,10 @@ pub async fn update_download_install(
             std::env::consts::ARCH
         )
     })?;
+
+    if asset.sha256.is_none() && !allow_unverified.unwrap_or(false) {
+        return Err("该安装包未提供 SHA-256 校验值，无法校验文件完整性；请先确认后再安装".into());
+    }
 
     let data_dir = st.engine.data_dir();
     let (file_path, sha256, verified) = match download_asset(&updater.http, &data_dir, &latest.tag_name, &asset, false, emit_progress).await {
@@ -1363,7 +1415,7 @@ mod tests {
         let srv_payload = payload.clone();
         let srv_json = releases_json.clone();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let Ok((mut sock, _)) = listener.accept().await else { break };
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -1432,7 +1484,29 @@ mod tests {
         let err = download_asset(&http, &tmp, &rel.tag_name, &bad_asset, true, |_| {}).await;
         assert!(err.is_err());
 
+        // 验证缺失 SHA-256 时不输出“正在校验完整性”误导文案且 verified=false
+        let mut unverified_asset = asset.clone();
+        unverified_asset.name = "DevPulse_noshacheck_x64-setup.exe".into();
+        unverified_asset.sha256 = None;
+        let mut msgs = Vec::new();
+        let (_, _, verified_flag) = download_asset(&http, &tmp, &rel.tag_name, &unverified_asset, true, |p| {
+            msgs.push(p.message);
+        })
+        .await
+        .unwrap();
+        assert!(!verified_flag);
+        assert!(msgs.iter().any(|m| m.contains("未提供 SHA-256")));
+        assert!(!msgs.iter().any(|m| m.contains("正在校验安装包 SHA-256")));
+
         let _ = fs::remove_dir_all(&tmp);
         server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parses_hdiutil_plist_mount_and_dev_entry() {
+        let plist = r#"<plist><dict><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk5s1</string><key>mount-point</key><string>/Volumes/DevPulse 0.2.16</string></dict></array></dict></plist>"#;
+        assert_eq!(parse_hdiutil_mount_point(plist), Some(PathBuf::from("/Volumes/DevPulse 0.2.16")));
+        assert_eq!(parse_hdiutil_dev_entry(plist).as_deref(), Some("/dev/disk5s1"));
     }
 }

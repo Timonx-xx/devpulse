@@ -185,3 +185,20 @@ fn unreachable_remote_reports_error_and_keeps_changes() {
     a.disable().unwrap();
     assert!(a.sync_now().unwrap().is_none());
 }
+
+#[test]
+fn public_probe_distinguishes_auth_denied_from_network_error() {
+    assert_eq!(classify_probe_output(true, ""), PublicProbe::Public);
+    assert_eq!(
+        classify_probe_output(false, "fatal: could not read Username for 'https://github.com': terminal prompts disabled"),
+        PublicProbe::PrivateOrAuthRequired
+    );
+    assert_eq!(
+        classify_probe_output(false, "remote: Repository not found.\nfatal: repository 'https://github.com/a/b.git/' not found"),
+        PublicProbe::PrivateOrAuthRequired
+    );
+    assert!(matches!(
+        classify_probe_output(false, "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com"),
+        PublicProbe::Unreachable(_)
+    ));
+}

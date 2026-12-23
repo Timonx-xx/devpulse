@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use crate::agents::DriverKind;
 use crate::engine::RuntimeMode;
-use crate::env::{quiet_tokio, tool_path};
+use crate::env::{isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
 #[derive(Debug, Clone)]
 pub struct StreamCliRequest {
@@ -149,6 +149,7 @@ pub async fn run_turn(
     }
 
     quiet_tokio(&mut cmd);
+    isolate_process_group(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -177,7 +178,7 @@ pub async fn run_turn(
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill().await;
+            kill_process_tree(&mut child).await;
             return StreamCliOutcome {
                 session_id: None,
                 final_text: None,
@@ -213,7 +214,7 @@ pub async fn run_turn(
         tokio::select! {
             _ = &mut cancel_rx => {
                 interrupted = true;
-                let _ = child.kill().await;
+                kill_process_tree(&mut child).await;
                 break;
             }
             line_res = lines.next_line() => {
@@ -556,5 +557,62 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, StreamCliEvent::ToolUse { name, .. } if name == "Bash")));
         assert!(events.iter().any(|e| matches!(e, StreamCliEvent::Usage { input: 150, cached: 20, output: 50, total: 200, .. })));
         assert!(events.iter().any(|e| matches!(e, StreamCliEvent::RateLimit(w) if w.minutes == 300 && (w.used_percent - 42.0).abs() < 0.01 && w.resets_at == Some(1_798_029_253_000))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_kills_process_group_including_grandchild() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("dp-pgkill-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("spawn-grandchild.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > {:?}\nwait\n",
+                pid_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&script, perm).unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        let req = StreamCliRequest {
+            driver: DriverKind::ClaudeStream,
+            binary: script,
+            extra_args: vec![],
+            cwd: dir.clone(),
+            prompt: "hi".into(),
+            system_append: None,
+            resume_session_id: None,
+            model: None,
+            effort: None,
+            mode: RuntimeMode::Auto,
+            extra_env: vec![],
+        };
+        let handle = tokio::spawn(async move { run_turn(req, rx, |_| {}).await });
+        for _ in 0..50 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let gpid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(!gpid.is_empty());
+        let _ = tx.send(());
+        let outcome = handle.await.unwrap();
+        assert!(outcome.interrupted);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &gpid])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "孙进程 {gpid} 必须随进程组一起回收");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

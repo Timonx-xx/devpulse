@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
 use regex::Regex;
@@ -68,6 +68,9 @@ pub struct Entry {
     pub updated_at: i64,
     pub verified: Option<String>,
     pub freshness: Freshness,
+    /// 文件头所占行数，供全文检索直接换算行号而无需二次读盘。
+    #[serde(skip)]
+    head_lines: usize,
     #[serde(skip)]
     body: String,
 }
@@ -100,8 +103,8 @@ pub struct QaContext {
 
 // ---------------------------------------------------------------- 文件头与分层判定
 
-/// 拆出文件头与正文。只有首行是 `---`、能找到结尾、且内容像键值对时才认作文件头。
-fn split(text: &str) -> (Vec<&str>, &str) {
+/// 拆出文件头与正文，并返回文件头占用的行数（无有效文件头时为 0）。
+fn split_with_lines(text: &str) -> (Vec<&str>, &str, usize) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut pos = 0;
     let mut head = Vec::new();
@@ -110,17 +113,27 @@ fn split(text: &str) -> (Vec<&str>, &str) {
         let line = raw.trim_end_matches(['\n', '\r']);
         if i == 0 {
             if line != "---" {
-                return (Vec::new(), text);
+                return (Vec::new(), text, 0);
             }
         } else if line == "---" {
-            return if head.iter().any(|l: &&str| l.contains(':')) { (head, &text[pos..]) } else { (Vec::new(), text) };
+            return if head.iter().any(|l: &&str| l.contains(':')) {
+                (head, &text[pos..], i + 1)
+            } else {
+                (Vec::new(), text, 0)
+            };
         } else if i > 80 {
             break;
         } else {
             head.push(line);
         }
     }
-    (Vec::new(), text)
+    (Vec::new(), text, 0)
+}
+
+#[cfg(test)]
+fn split(text: &str) -> (Vec<&str>, &str) {
+    let (h, b, _) = split_with_lines(text);
+    (h, b)
 }
 
 fn unquote(s: &str) -> String {
@@ -311,7 +324,7 @@ fn clean(list: &[String]) -> Vec<String> {
 
 /// 覆盖给定键，其余键与正文逐字保留。
 fn with_fields(text: &str, fields: &[(&str, String)]) -> String {
-    let (head, body) = split(text);
+    let (head, body, _) = split_with_lines(text);
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = Vec::new();
     let mut skipping = false;
@@ -347,7 +360,7 @@ fn parse(root: &Path, kr: &KbRoot, full_rel: String, text: &str, updated_at: i64
     let rel_in_root = full_rel
         .strip_prefix(&format!("{}/", kr.path))
         .unwrap_or(&full_rel);
-    let (head, body) = split(text);
+    let (head, body, head_lines) = split_with_lines(text);
     let title = body
         .lines()
         .find_map(|l| l.strip_prefix("# "))
@@ -402,6 +415,7 @@ fn parse(root: &Path, kr: &KbRoot, full_rel: String, text: &str, updated_at: i64
         summary,
         updated_at,
         freshness: Freshness::default(),
+        head_lines,
         body: body.to_string(),
     }
 }
@@ -481,8 +495,63 @@ fn is_hash(s: &str) -> bool {
     (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// 按基准提交缓存 `git diff --name-only` 结果，避免共享同一基准提交的多条知识库文档重复起 git 进程。
+#[derive(Default)]
+struct DiffCache {
+    /// `commit` → 自该提交以来变更的完整相对路径集合（用于非 glob 关联路径内存过滤）。
+    by_commit: Mutex<HashMap<String, Option<Vec<String>>>>,
+    /// `(commit, covers)` → 带 glob 语法路径的定向 diff 缓存。
+    by_glob: Mutex<HashMap<(String, Vec<String>), Option<HashSet<String>>>>,
+}
+
+fn has_glob_chars(p: &str) -> bool {
+    p.contains(['*', '?', '['])
+}
+
+fn cover_matches(file: &str, cover: &str) -> bool {
+    let c = cover.trim_end_matches('/');
+    file == c || (file.len() > c.len() && file.starts_with(c) && file.as_bytes()[c.len()] == b'/')
+}
+
+fn changed_since_cached(root: &Path, commit: &str, covers: &[String], cache: Option<&DiffCache>) -> Option<HashSet<String>> {
+    if !is_hash(commit) && commit != "HEAD" {
+        return None;
+    }
+    let Some(cache) = cache else {
+        return changed_since(root, commit, covers);
+    };
+    if covers.iter().any(|c| has_glob_chars(c)) {
+        let key = (commit.to_string(), covers.to_vec());
+        if let Some(hit) = cache.by_glob.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            return hit;
+        }
+        let val = changed_since(root, commit, covers);
+        cache.by_glob.lock().unwrap_or_else(|e| e.into_inner()).insert(key, val.clone());
+        return val;
+    }
+    let all_changed = {
+        let cached = cache.by_commit.lock().unwrap_or_else(|e| e.into_inner()).get(commit).cloned();
+        match cached {
+            Some(v) => v,
+            None => {
+                let computed = git::run(root, &["-c", "core.quotepath=off", "diff", "--name-only", "--relative", commit, "--"])
+                    .ok()
+                    .map(|out| out.lines().filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<_>>());
+                cache.by_commit.lock().unwrap_or_else(|e| e.into_inner()).insert(commit.to_string(), computed.clone());
+                computed
+            }
+        }
+    }?;
+    Some(
+        all_changed
+            .into_iter()
+            .filter(|f| covers.iter().any(|c| cover_matches(f, c)))
+            .collect(),
+    )
+}
+
 fn changed_since(root: &Path, commit: &str, covers: &[String]) -> Option<HashSet<String>> {
-    if !is_hash(commit) {
+    if !is_hash(commit) && commit != "HEAD" {
         return None;
     }
     let mut args = vec!["-c", "core.quotepath=off", "diff", "--name-only", "--relative", commit, "--"];
@@ -490,7 +559,7 @@ fn changed_since(root: &Path, commit: &str, covers: &[String]) -> Option<HashSet
     Some(git::run(root, &args).ok()?.lines().map(str::to_string).collect())
 }
 
-fn freshness(root: &Path, e: &Entry, g: Option<&GitView>) -> Freshness {
+fn freshness(root: &Path, e: &Entry, g: Option<&GitView>, cache: Option<&DiffCache>) -> Freshness {
     let of = |state: &str, changed: Vec<String>| Freshness { state: state.into(), changed };
     if e.covers.is_empty() {
         return of("unlinked", vec![]);
@@ -503,12 +572,18 @@ fn freshness(root: &Path, e: &Entry, g: Option<&GitView>) -> Freshness {
         return of("stale", gone);
     }
     // 两个基准：人工核对时的提交、文档自身最近一次提交。对任一基准无改动即视为新鲜
-    let bases: Vec<HashSet<String>> = [e.verified.as_ref(), g.last.get(&e.path)].into_iter().flatten().filter_map(|c| changed_since(root, c, &covers)).collect();
+    let bases: Vec<HashSet<String>> = [e.verified.as_ref(), g.last.get(&e.path)]
+        .into_iter()
+        .flatten()
+        .filter_map(|c| changed_since_cached(root, c, &covers, cache))
+        .collect();
     let dirty = g.dirty.contains(&e.path);
     let mut changed: Vec<String> = match bases.split_first() {
         Some((a, rest)) => a.iter().filter(|f| rest.iter().all(|b| b.contains(*f))).cloned().collect(),
         // 新文档尚未提交：只看工作区里的改动
-        None if dirty => match changed_since(root, "HEAD", &covers).or_else(|| git::head_commit(root).and_then(|h| changed_since(root, &h, &covers))) {
+        None if dirty => match changed_since_cached(root, "HEAD", &covers, cache)
+            .or_else(|| git::head_commit(root).and_then(|h| changed_since_cached(root, &h, &covers, cache)))
+        {
             Some(s) => s.into_iter().collect(),
             None => return of("unknown", vec![]),
         },
@@ -525,11 +600,13 @@ fn freshness(root: &Path, e: &Entry, g: Option<&GitView>) -> Freshness {
 
 fn mark_fresh(root: &Path, roots: &[KbRoot], entries: &mut [Entry]) {
     let g = git_view(root, roots);
+    let cache = DiffCache::default();
     let size = entries.len().div_ceil(6).max(1);
     std::thread::scope(|s| {
         for part in entries.chunks_mut(size) {
             let g = g.as_ref();
-            s.spawn(move || part.iter_mut().for_each(|e| e.freshness = freshness(root, e, g)));
+            let cache = &cache;
+            s.spawn(move || part.iter_mut().for_each(|e| e.freshness = freshness(root, e, g, Some(cache))));
         }
     });
 }
@@ -621,11 +698,8 @@ pub fn search(root: &Path, query: &str) -> Vec<Hit> {
             .map(|(i, l)| (terms.iter().filter(|t| l.to_lowercase().contains(t.as_str())).count(), i, l))
             .filter(|x| x.0 > 0)
             .max_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
-        let offset = std::fs::read_to_string(root.join(&e.path))
-            .map(|t| t.lines().count().saturating_sub(e.body.lines().count()))
-            .unwrap_or(0);
         let (line, snippet) = match best {
-            Some((_, i, l)) => (Some(i + 1 + offset), around(l.trim(), &terms)),
+            Some((_, i, l)) => (Some(i + 1 + e.head_lines), around(l.trim(), &terms)),
             None => (None, e.summary.clone()),
         };
         hits.push((score, Hit { path: e.path, line, snippet }));
@@ -1659,6 +1733,20 @@ mod tests {
         assert_eq!(r.state("docs/a.md").state, "fresh");
         std::fs::remove_file(r.0.join("src/a.rs")).unwrap();
         assert_eq!(r.state("docs/a.md").state, "stale");
+    }
+
+    #[test]
+    fn search_computes_line_number_from_head_lines() {
+        let r = Repo::new();
+        r.put(
+            "docs/guide.md",
+            "---\ncategory: guide\ntags: [auth]\n---\n# 标题\n\n第一段\n命中关键字_UNIQUE_TOKEN\n",
+        );
+        let hits = search(&r.0, "UNIQUE_TOKEN");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "docs/guide.md");
+        // 前 4 行是 front matter，第 5 行 `# 标题`，第 6 行空行，第 7 行 `第一段`，第 8 行命中
+        assert_eq!(hits[0].line, Some(8));
     }
 
     #[test]

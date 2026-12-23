@@ -109,6 +109,8 @@ pub struct ImportStats {
 enum Outcome {
     Applied,
     KeptLocal,
+    /// 父实体（项目 / 任务 / 会话）尚未到达：本轮延迟，不越过对应设备的拉取游标。
+    MissingParent,
     Rejected,
 }
 
@@ -302,33 +304,59 @@ impl Store {
     // ---------------------------------------------------------------- 导入
 
     /// 合并对端记录，并在同一事务内推进各设备的拉取游标。
+    /// 若某设备的记录因缺少跨设备父实体暂不能落地，该设备的拉取游标停留在首条缺父记录之前以便下次重放补齐。
     pub fn import_batches(&mut self, peer_id: &str, batches: &[DeviceBatch]) -> Result<ImportStats> {
         let mut peer =
             self.sync_peer(peer_id)?.ok_or_else(|| StoreError::NotFound(format!("sync peer {peer_id}")))?;
         let mut stats = ImportStats::default();
         let mut all: Vec<(&DeviceBatch, &SyncRecord)> = Vec::new();
+        let mut max_seen: BTreeMap<String, i64> = BTreeMap::new();
         for b in batches.iter().filter(|b| b.device_id != self.device_id && valid_id(&b.device_id)) {
             let cur = peer.devices.entry(b.device_id.clone()).or_default();
             cur.name = b.name.clone();
             cur.last_push_at = b.last_push_at;
-            all.extend(b.records.iter().filter(|r| r.seq > cur.seq).map(|r| (b, r)));
-            cur.seq = b.records.iter().map(|r| r.seq).fold(cur.seq, i64::max);
+            let prev_seq = cur.seq;
+            all.extend(b.records.iter().filter(|r| r.seq > prev_seq).map(|r| (b, r)));
+            let hi = b.records.iter().map(|r| r.seq).fold(prev_seq, i64::max);
+            max_seen
+                .entry(b.device_id.clone())
+                .and_modify(|m| *m = (*m).max(hi))
+                .or_insert(hi);
         }
         // 父实体先行：一次拉取是仓库的一致快照，跨设备的父子依赖靠分层顺序满足
-        all.sort_by_key(|(_, r)| match r.data {
-            SyncData::Project { .. } => 0,
-            SyncData::Task { .. } => 1,
-            SyncData::Session { .. } => 2,
-            SyncData::Turn { .. } => 3,
+        all.sort_by_key(|(_, r)| {
+            let layer = match r.data {
+                SyncData::Project { .. } => 0,
+                SyncData::Task { .. } => 1,
+                SyncData::Session { .. } => 2,
+                SyncData::Turn { .. } => 3,
+            };
+            (layer, r.seq)
         });
         let me = self.device_id.clone();
         let space = self.local_space_id.clone();
+        let mut first_missing: BTreeMap<String, i64> = BTreeMap::new();
         let tx = self.conn.transaction()?;
         for (batch, rec) in all {
             match import_one(&tx, &me, &space, batch, rec)? {
                 Outcome::Applied => stats.applied += 1,
                 Outcome::KeptLocal => stats.kept_local += 1,
+                Outcome::MissingParent => {
+                    stats.rejected += 1;
+                    first_missing
+                        .entry(batch.device_id.clone())
+                        .and_modify(|m| *m = (*m).min(rec.seq))
+                        .or_insert(rec.seq);
+                }
                 Outcome::Rejected => stats.rejected += 1,
+            }
+        }
+        for (dev_id, hi) in max_seen {
+            if let Some(cur) = peer.devices.get_mut(&dev_id) {
+                cur.seq = match first_missing.get(&dev_id) {
+                    Some(&missing_seq) => cur.seq.max(missing_seq.saturating_sub(1)),
+                    None => cur.seq.max(hi),
+                };
             }
         }
         tx.execute(
@@ -391,7 +419,7 @@ fn import_one(tx: &Transaction, me: &str, space: &str, batch: &DeviceBatch, rec:
             if let Some(pid) = project_id
                 && !exists(tx, "SELECT 1 FROM projects WHERE id=?1", [pid])?
             {
-                return Ok(Outcome::Rejected);
+                return Ok(Outcome::MissingParent);
             }
             // 删除只能由执行设备发起，避免他机删掉本机正在运行的任务与工作区登记
             let runs_here = "SELECT 1 FROM sessions WHERE task_id=?1 AND exec_device=?2";
@@ -425,8 +453,11 @@ fn import_one(tx: &Transaction, me: &str, space: &str, batch: &DeviceBatch, rec:
                 "SELECT 1 FROM sessions WHERE id=?1 AND (exec_device<>?2 OR task_id<>?3)",
                 params![rec.id, source, task_id],
             )?;
-            if exec_device != source || owner_changed || !exists(tx, "SELECT 1 FROM tasks WHERE id=?1", [task_id])? {
+            if exec_device != source || owner_changed {
                 return Ok(Outcome::Rejected);
+            }
+            if !exists(tx, "SELECT 1 FROM tasks WHERE id=?1", [task_id])? {
+                return Ok(Outcome::MissingParent);
             }
             tx.execute(
                 "INSERT INTO sessions(id,task_id,engine,exec_device,workspace_mode,branch,status,created_at,updated_at,
@@ -442,6 +473,9 @@ fn import_one(tx: &Transaction, me: &str, space: &str, batch: &DeviceBatch, rec:
             )?;
         }
         SyncData::Turn { session_id, ordinal, intent, status, failure_kind, started_at, ended_at } => {
+            if !exists(tx, "SELECT 1 FROM sessions WHERE id=?1", [session_id])? {
+                return Ok(Outcome::MissingParent);
+            }
             let owned = exists(
                 tx,
                 "SELECT 1 FROM sessions WHERE id=?1 AND exec_device=?2",

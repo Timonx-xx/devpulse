@@ -445,7 +445,7 @@ pub fn sort_cards(cards: &mut [AgentQuotaCard]) {
 /// 无额外依赖解析 RFC 3339 UTC/偏移时间戳（如 `2026-12-28T09:43:40Z`）为毫秒 Unix 时间戳。
 pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let s = s.trim();
-    if s.len() < 20 {
+    if !s.is_ascii() || s.len() < 20 {
         return None;
     }
     let b = s.as_bytes();
@@ -579,6 +579,9 @@ mod tests {
         assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_rfc3339_ms("1970-01-01T08:00:00+08:00"), Some(0));
         assert_eq!(parse_rfc3339_ms("2026-12-23T12:34:13.25Z"), Some(1_798_029_253_250));
+        // 多字节 UTF-8 异常输入绝不触发字节切片 Panic
+        assert_eq!(parse_rfc3339_ms("2026-12-23T12:34:13中文"), None);
+        assert_eq!(parse_rfc3339_ms("2026-12-23T12:34:13+08:中文"), None);
     }
 
     #[test]

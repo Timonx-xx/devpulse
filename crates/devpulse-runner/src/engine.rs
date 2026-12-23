@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -200,6 +201,7 @@ struct AcpSessionHandle {
     acp_session_id: String,
     client: Arc<acp::AcpClient>,
     uses_config_options: bool,
+    instructions_sent: AtomicBool,
     model: Mutex<Option<String>>,
     active_turn: Mutex<Option<AcpActiveTurn>>,
 }
@@ -218,12 +220,27 @@ struct Runtime {
     approvals: HashMap<String, PendingApproval>,
     /// 引擎 turn id → 本地 turn id（历史回合晚到的通知也能落到正确回合）。
     turn_map: HashMap<String, String>,
+    /// 正在进入 `dispatch` 的任务占位集合，防止跨 `.await` 连点并发双跑。
+    dispatching_tasks: HashSet<String>,
     /// 活跃中的非 Codex 任务集合（ACP / Claude / Grok）。
     active_tasks: HashSet<String>,
     /// Claude / Grok 流式 CLI 取消句柄（按 task_id）。
     stream_cancels: HashMap<String, tokio::sync::oneshot::Sender<()>>,
     /// 流式执行中观测到的实时额度窗口（仅驻留内存，不落库、不同步）。
     observed_limits: HashMap<String, (Vec<quota::AgentQuotaWindow>, i64)>,
+}
+
+struct DispatchGuard {
+    rt: Arc<Mutex<Runtime>>,
+    notify: Arc<tokio::sync::Notify>,
+    task_id: String,
+}
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        lock(&self.rt).dispatching_tasks.remove(&self.task_id);
+        self.notify.notify_waiters();
+    }
 }
 
 pub struct Engine {
@@ -235,6 +252,7 @@ pub struct Engine {
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     server_mcp_fp: Mutex<Option<String>>,
     rt: Arc<Mutex<Runtime>>,
+    task_exit_notify: Arc<tokio::sync::Notify>,
     models: Mutex<HashMap<String, Vec<catalog::ModelInfo>>>,
     acp_sessions: tokio::sync::Mutex<HashMap<String, Arc<AcpSessionHandle>>>,
 }
@@ -256,6 +274,7 @@ impl Engine {
             server: tokio::sync::Mutex::new(None),
             server_mcp_fp: Mutex::new(None),
             rt: Arc::new(Mutex::new(Runtime::default())),
+            task_exit_notify: Arc::new(tokio::sync::Notify::new()),
             models: Mutex::new(HashMap::new()),
             acp_sessions: tokio::sync::Mutex::new(HashMap::new()),
         })
@@ -276,6 +295,7 @@ impl Engine {
             || !rt.qa_threads.is_empty()
             || !rt.approvals.is_empty()
             || !rt.active_tasks.is_empty()
+            || !rt.dispatching_tasks.is_empty()
     }
 
     pub async fn lock_workspace_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
@@ -316,6 +336,15 @@ impl Engine {
         rt.threads.values().all(|t| t.active.is_none() && t.pending_turn.is_none())
             && rt.qa_threads.is_empty()
             && rt.active_tasks.is_empty()
+            && rt.dispatching_tasks.is_empty()
+    }
+
+    fn task_is_running(&self, task_id: &str) -> bool {
+        let rt = lock(&self.rt);
+        rt.active_tasks.contains(task_id)
+            || rt.stream_cancels.contains_key(task_id)
+            || rt.dispatching_tasks.contains(task_id)
+            || rt.threads.values().any(|t| t.task_id == task_id && (t.active.is_some() || t.pending_turn.is_some()))
     }
 
     /// 配置变更（如 PDS MCP 开关、地址、令牌或白名单更新）后，若当前无运行中回合则回收空闲 app-server，
@@ -330,7 +359,11 @@ impl Engine {
                 return;
             }
             *lock(&self.server_mcp_fp) = None;
-            lock(&self.rt).threads.clear();
+            {
+                let mut rt = lock(&self.rt);
+                rt.threads.clear();
+                rt.turn_map.clear();
+            }
             guard.take()
         };
         if let Some(s) = old {
@@ -349,7 +382,11 @@ impl Engine {
             }
             // 环境变量已变更且当前无运行中回合：平滑回收旧进程，使新派活读到最新环境变量
             if let Some(old) = guard.take() {
-                lock(&self.rt).threads.clear();
+                {
+                    let mut rt = lock(&self.rt);
+                    rt.threads.clear();
+                    rt.turn_map.clear();
+                }
                 *lock(&self.server_mcp_fp) = None;
                 old.shutdown().await;
             }
@@ -403,8 +440,10 @@ impl Engine {
         let (threads, qa_threads): (Vec<ThreadCtx>, Vec<QaThread>) = {
             let mut rt = lock(&self.rt);
             rt.approvals.clear();
+            rt.turn_map.clear();
             (rt.threads.drain().map(|(_, v)| v).collect(), rt.qa_threads.drain().map(|(_, v)| v).collect())
         };
+        self.task_exit_notify.notify_waiters();
         for q in qa_threads {
             (q.sink)(KbQaEvent::Done {
                 qa_id: q.qa_id,
@@ -434,8 +473,12 @@ impl Engine {
         let cancels: Vec<tokio::sync::oneshot::Sender<()>> = {
             let mut rt = lock(&self.rt);
             rt.active_tasks.clear();
+            rt.turn_map.clear();
+            rt.threads.clear();
+            rt.approvals.clear();
             rt.stream_cancels.drain().map(|(_, tx)| tx).collect()
         };
+        self.task_exit_notify.notify_waiters();
         for tx in cancels {
             let _ = tx.send(());
         }
@@ -696,22 +739,55 @@ impl Engine {
             .unwrap_or_else(|| session.engine.clone());
 
         let switched_agent = target_agent != session.engine;
-        if switched_agent {
-            let busy_non_codex = lock(&self.rt).active_tasks.contains(task_id);
-            let busy_codex = session
-                .engine_thread_id
-                .as_ref()
-                .is_some_and(|tid| lock(&self.rt).threads.get(tid).is_some_and(|t| t.active.is_some()));
-            if busy_non_codex || busy_codex {
-                return Err(EngineError::Invalid("当前回合仍在运行，请先停止后再切换 Agent".into()));
+        let agent_cfg = agents::resolve_config(&lock(&self.store), &target_agent)
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent 配置：{target_agent}")))?;
+        let intent = input.intent.as_deref().unwrap_or("auto");
+
+        // 原子查忙并占位，彻底封死跨 .await 连点或切换 Agent 导致的并发双跑。
+        let _dispatch_guard = {
+            let mut rt = lock(&self.rt);
+            if rt.dispatching_tasks.contains(task_id) {
+                return Err(EngineError::Invalid("当前任务正在派发中，请稍候".into()));
             }
+            let busy_non_codex = rt.active_tasks.contains(task_id);
+            let codex_ctx = session.engine_thread_id.as_deref().and_then(|tid| rt.threads.get(tid));
+            let busy_codex_active = codex_ctx.is_some_and(|t| t.active.is_some());
+            let busy_codex_pending = codex_ctx.is_some_and(|t| t.pending_turn.is_some());
+
+            if switched_agent {
+                if busy_non_codex || busy_codex_active || busy_codex_pending {
+                    return Err(EngineError::Invalid("当前回合仍在运行，请先停止后再切换 Agent".into()));
+                }
+            } else {
+                match agent_cfg.driver {
+                    DriverKind::CodexAppServer => {
+                        if busy_non_codex || busy_codex_pending {
+                            return Err(EngineError::Invalid("当前回合正在启动或运行中，请稍候".into()));
+                        }
+                        if busy_codex_active && !matches!(intent, "auto" | "steer" | "fresh_context") {
+                            return Err(EngineError::Invalid("当前回合仍在运行，请先停止或使用纠偏".into()));
+                        }
+                    }
+                    DriverKind::Acp | DriverKind::ClaudeStream | DriverKind::GrokStream => {
+                        if busy_non_codex || busy_codex_active || busy_codex_pending {
+                            return Err(EngineError::Invalid(format!("{} 当前回合仍在运行，请先停止后再发送", agent_cfg.name)));
+                        }
+                    }
+                }
+            }
+            rt.dispatching_tasks.insert(task_id.to_string());
+            DispatchGuard {
+                rt: self.rt.clone(),
+                notify: self.task_exit_notify.clone(),
+                task_id: task_id.to_string(),
+            }
+        };
+
+        if switched_agent {
             let new_sess = lock(&self.store).add_session_for_agent(task_id, &target_agent)?;
             self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session: new_sess.clone() });
             session = new_sess;
         }
-
-        let agent_cfg = agents::resolve_config(&lock(&self.store), &session.engine)
-            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent 配置：{}", session.engine)))?;
 
         match agent_cfg.driver {
             DriverKind::CodexAppServer => self.dispatch_codex(&task, &session, &agent_cfg, input, switched_agent).await,
@@ -964,6 +1040,13 @@ impl Engine {
             full_text.push_str("\n\n");
             full_text.push_str(&knowledge::render(&picked));
         }
+        if !handle.instructions_sent.swap(true, Ordering::SeqCst) {
+            let project_id = if task.scratch { None } else { task.project_id.as_deref() };
+            let instr = self.instructions_for(project_id);
+            if !instr.trim().is_empty() {
+                full_text = format!("{instr}\n\n---\n\n{full_text}");
+            }
+        }
         prompt_blocks.push(json!({"type": "text", "text": full_text}));
 
         let effective_model = lock(&handle.model).clone().or(desired_model);
@@ -993,10 +1076,31 @@ impl Engine {
         tokio::spawn(async move {
             let res = handle_bg
                 .client
-                .request("session/prompt", json!({"sessionId": acp_sid, "prompt": prompt_blocks}))
+                .request_unbounded("session/prompt", json!({"sessionId": acp_sid, "prompt": prompt_blocks}))
                 .await;
+            if res.is_err() {
+                // 异常提前结束回合时，先尝试发送取消通知并终止子进程，避免 Agent 在后台继续修改工作区。
+                let _ = handle_bg
+                    .client
+                    .notify("session/cancel", json!({"sessionId": acp_sid}))
+                    .await;
+                let removed = {
+                    let mut map = engine.acp_sessions.lock().await;
+                    if map.get(&sess_id).is_some_and(|cur| Arc::ptr_eq(cur, &handle_bg)) {
+                        map.remove(&sess_id)
+                    } else {
+                        None
+                    }
+                };
+                if removed.is_some() {
+                    handle_bg.client.shutdown().await;
+                }
+            }
+            // 通过同一 inbound 队列排空栅栏，确保所有末尾流式 chunk 先落入 active_turn 再结算。
+            handle_bg.client.drain_inbound().await;
             let finished_turn = lock(&handle_bg.active_turn).take();
             lock(&engine.rt).active_tasks.remove(&task_id);
+            engine.task_exit_notify.notify_waiters();
 
             if let Some(at) = finished_turn {
                 if !at.reasoning_text.trim().is_empty()
@@ -1110,6 +1214,7 @@ impl Engine {
             None
         };
 
+        let was_resumed = resumed.is_some();
         let (acp_sid, sess_resp) = match resumed {
             Some(pair) => pair,
             None => {
@@ -1165,6 +1270,7 @@ impl Engine {
             acp_session_id: acp_sid,
             client: client.clone(),
             uses_config_options,
+            instructions_sent: AtomicBool::new(was_resumed),
             model: Mutex::new(initial_model),
             active_turn: Mutex::new(None),
         });
@@ -1183,10 +1289,19 @@ impl Engine {
                     acp::AcpInbound::Request { id, method, params } => {
                         me.on_acp_request(&h_loop, id, &method, params).await;
                     }
+                    acp::AcpInbound::Fence(ack) => {
+                        let _ = ack.send(());
+                    }
                     acp::AcpInbound::Exited => {
-                        me.acp_sessions.lock().await.remove(&h_loop.session_id);
+                        {
+                            let mut map = me.acp_sessions.lock().await;
+                            if map.get(&h_loop.session_id).is_some_and(|cur| Arc::ptr_eq(cur, &h_loop)) {
+                                map.remove(&h_loop.session_id);
+                            }
+                        }
                         if let Some(at) = lock(&h_loop.active_turn).take() {
                             lock(&me.rt).active_tasks.remove(&h_loop.task_id);
+                            me.task_exit_notify.notify_waiters();
                             let _ = me.finish_turn(
                                 &h_loop.task_id,
                                 &h_loop.session_id,
@@ -1635,6 +1750,7 @@ impl Engine {
                 rt.active_tasks.remove(&task_id);
                 rt.stream_cancels.remove(&task_id);
             }
+            engine.task_exit_notify.notify_waiters();
             if let Some(sid) = outcome.session_id
                 && let Ok(s) = lock(&engine.store).set_session_thread(&sess_id, &sid)
             {
@@ -1881,7 +1997,55 @@ impl Engine {
         Some(local)
     }
 
+    async fn cancel_pending_approvals(&self, task_id: &str) {
+        let drained: Vec<(String, PendingApproval)> = {
+            let mut rt = lock(&self.rt);
+            let keys: Vec<String> = rt
+                .approvals
+                .iter()
+                .filter(|(_, a)| a.task_id == task_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| rt.approvals.remove(&k).map(|v| (k, v)))
+                .collect()
+        };
+        if drained.is_empty() {
+            return;
+        }
+        let codex_server = self.server.lock().await.clone();
+        for (approval_id, pending) in drained {
+            match pending.backend {
+                ApprovalBackend::Codex => {
+                    if let Some(ref server) = codex_server {
+                        let result = if pending.method == "item/permissions/requestApproval" {
+                            permissions_response(&pending.params, "cancel")
+                        } else {
+                            json!({"decision": "cancel"})
+                        };
+                        let _ = server.respond(pending.rpc_id, result).await;
+                    }
+                }
+                ApprovalBackend::Acp(client) => {
+                    let result = acp::permission_response(&pending.params, "cancel");
+                    let _ = client.respond(pending.rpc_id, result).await;
+                }
+            }
+            if let Ok(Some(item)) = lock(&self.store).append_item(
+                &pending.turn_id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "approvalResolved", "approvalId": approval_id, "decision": "cancel"}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: pending.task_id.clone(), item });
+            }
+        }
+    }
+
     pub async fn interrupt(self: &Arc<Self>, task_id: &str) -> Result<()> {
+        // 先回复并清理该任务挂起的全部审批，避免 ACP / Codex 进程卡死在等待回包上。
+        self.cancel_pending_approvals(task_id).await;
+
         // 1) Claude / Grok 流式 CLI
         if let Some(tx) = lock(&self.rt).stream_cancels.remove(task_id) {
             let _ = tx.send(());
@@ -1990,13 +2154,20 @@ impl Engine {
 
     /// 关闭 / 删除任务：临时会话彻底净场（删目录），普通任务写墓碑；隔离 worktree 无未提交改动时释放。
     pub async fn delete_task(self: &Arc<Self>, task_id: &str) -> Result<Option<String>> {
-        let _guard = self.workspace_gate.read().await;
+        let _guard = self.workspace_gate.write().await;
         lock(&self.store).ensure_local_exec(task_id)?;
         let _ = self.interrupt(task_id).await;
         let (task, sessions) = {
             let st = lock(&self.store);
             (st.get_task(task_id)?, st.sessions_of(task_id)?)
         };
+        // 等待该任务活跃子进程响应中断退出；超时后强制终止 ACP 进程树，避免删目录时仍被写入。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while self.task_is_running(task_id) && tokio::time::Instant::now() < deadline {
+            let notified = self.task_exit_notify.notified();
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _ = tokio::time::timeout(remain.min(Duration::from_millis(100)), notified).await;
+        }
         let mut kept = None;
         for s in &sessions {
             if let Some(tid) = &s.engine_thread_id {
@@ -2005,6 +2176,14 @@ impl Engine {
             if let Some(acp_h) = self.acp_sessions.lock().await.remove(&s.id) {
                 acp_h.client.shutdown().await;
             }
+        }
+        let hard_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while self.task_is_running(task_id) && tokio::time::Instant::now() < hard_deadline {
+            let notified = self.task_exit_notify.notified();
+            let remain = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _ = tokio::time::timeout(remain.min(Duration::from_millis(100)), notified).await;
+        }
+        for s in &sessions {
             let Some(cwd) = s.cwd.as_deref().map(PathBuf::from) else { continue };
             match s.workspace_mode {
                 WorkspaceMode::ScratchDir => {
@@ -2317,6 +2496,7 @@ impl Engine {
         };
         let task = lock(&self.store).set_task_status(task_id, task_status)?;
         lock(&self.rt).approvals.retain(|_, a| a.turn_id != turn_id);
+        self.task_exit_notify.notify_waiters();
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session });
         let (title, level) = match status {
@@ -2856,6 +3036,167 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
         assert!(d2.usage.iter().any(|u| u.model.as_deref() == Some("claude-opus-4-6") && u.total == 65));
 
         engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_concurrent_dispatch_guard_instructions_and_interrupt_approval() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dp-acp-guard-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompt_dump = dir.join("prompt.txt");
+        let approval_cancel_dump = dir.join("cancel.txt");
+
+        let acp_script = dir.join("mock-acp-slow.py");
+        std::fs::write(
+            &acp_script,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json, time
+prompt_dump = {prompt_dump:?}
+cancel_dump = {approval_cancel_dump:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentInfo":{{"name":"mock-slow"}},"agentCapabilities":{{}}}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"acp-s-slow"}}}}), flush=True)
+    elif m == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        with open(prompt_dump, "w") as f:
+            f.write(txt)
+        if "WAIT_APPROVAL" in txt:
+            # 发起权限审批反向请求，等待宿主回复后再返回 cancelled
+            print(json.dumps({{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{{"toolCall":{{"title":"rm -rf tmp","kind":"execute"}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}), flush=True)
+            reply = json.loads(sys.stdin.readline())
+            with open(cancel_dump, "w") as f:
+                f.write(json.dumps(reply))
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"cancelled"}}}}), flush=True)
+        else:
+            time.sleep(0.15)
+            # 连续输出末尾 chunk 与 prompt 响应，验证排空栅栏保序不丢字
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-s-slow","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"tail-chunk-ok"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                prompt_dump = prompt_dump.to_string_lossy(),
+                approval_cancel_dump = approval_cancel_dump.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&acp_script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&acp_script, perm).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+        engine
+            .agents_save(AgentConfig {
+                id: "mock-slow".into(),
+                name: "Mock Slow".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::Acp,
+                command: Some(acp_script.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: None,
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+
+        let created = engine
+            .create_task(
+                NewTask { scratch: true, engine: Some("mock-slow".into()), ..Default::default() },
+                DispatchInput { text: "first turn".into(), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        let tid = created.task.id.clone();
+
+        // 运行中再次派发必须被原子拦截（H-1）
+        let dup = engine.dispatch(&tid, DispatchInput { text: "second dup".into(), ..Default::default() }).await;
+        assert!(dup.is_err());
+
+        for _ in 0..80 {
+            if !engine.has_active_turns() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let d = lock(&store).task_detail(&tid).unwrap();
+        // 验证 M-9：末尾 chunk 完整保留 + 首轮注入了内置规范
+        assert!(d.items.iter().any(|i| i.kind == ItemKind::AgentMessage && i.payload["text"] == "tail-chunk-ok"));
+        let dumped_prompt = std::fs::read_to_string(&prompt_dump).unwrap();
+        assert!(dumped_prompt.contains("first turn") && dumped_prompt.len() > 50, "首轮应前置注入内置提示词");
+
+        // 验证 M-8：挂起审批时调用 interrupt 自动回复 cancelled，不卡死且能正常退出
+        engine.dispatch(&tid, DispatchInput { text: "WAIT_APPROVAL".into(), ..Default::default() }).await.unwrap();
+        for _ in 0..60 {
+            if !engine.pending_approvals().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!engine.pending_approvals().is_empty());
+        engine.interrupt(&tid).await.unwrap();
+        assert!(engine.pending_approvals().is_empty());
+        for _ in 0..60 {
+            if !engine.has_active_turns() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cancel_reply = std::fs::read_to_string(&approval_cancel_dump).unwrap();
+        assert!(cancel_reply.contains("cancelled"), "{cancel_reply}");
+
+        // 验证 L-8：shutdown 清空 turn_map
+        lock(&engine.rt).turn_map.insert("stale-et".into(), "stale-lt".into());
+        engine.shutdown().await;
+        assert!(lock(&engine.rt).turn_map.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_pending_turn_blocks_switch_and_duplicate_dispatch() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-pending-{}", ids::new_id()));
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(|_: EngineEvent| {}));
+        let detail = lock(&store).create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+        let tid = detail.task.id.clone();
+        let sid = detail.sessions[0].id.clone();
+        lock(&store).set_session_thread(&sid, "codex-th-1").unwrap();
+        lock(&engine.rt).threads.insert(
+            "codex-th-1".into(),
+            ThreadCtx {
+                session_id: sid,
+                task_id: tid.clone(),
+                pending_turn: Some("local-turn-1".into()),
+                active: None,
+                plan: None,
+                knowledge: HashSet::new(),
+                model: None,
+                effort: None,
+                overridden: false,
+                usage_base: HashMap::new(),
+                pds_fp: None,
+            },
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err1 = rt.block_on(engine.dispatch(&tid, DispatchInput { text: "again".into(), ..Default::default() }));
+        assert!(err1.is_err());
+        let err2 = rt.block_on(engine.dispatch(
+            &tid,
+            DispatchInput { text: "switch".into(), agent: Some("claude".into()), ..Default::default() },
+        ));
+        assert!(err2.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -65,13 +65,25 @@ pub fn run(cwd: &Path, args: &[&str]) -> Result<String> {
 
 fn run_raw(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut cmd = std::process::Command::new(git_bin()?);
-    cmd.args(args)
+    cmd.args(["-c", "core.quotepath=false"])
+        .args(args)
         .current_dir(cwd)
         .env("PATH", tool_path())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
     Ok(quiet_std(&mut cmd).output()?)
+}
+
+fn run_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = run_raw(cwd, args)?;
+    if !out.status.success() {
+        return Err(GitError::Failed {
+            args: args.join(" "),
+            stderr: sanitize_stderr(&String::from_utf8_lossy(&out.stderr)),
+        });
+    }
+    Ok(out.stdout)
 }
 
 pub fn is_repo(path: &Path) -> bool {
@@ -156,41 +168,66 @@ pub struct FileStat {
     pub binary: bool,
 }
 
-/// 工作区相对基线（含未提交与未跟踪）的文件统计。
+/// 工作区相对基线（含未提交与未跟踪）的文件统计。使用 `-z` NUL 分隔解析，兼容中文与含空格路径。
 pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
     let mut files: Vec<FileStat> = Vec::new();
-    let names = run(cwd, &["diff", "--name-status", "-M", base, "--"])?;
-    for line in names.lines() {
-        let mut parts = line.split('\t');
-        let st = parts.next().unwrap_or("");
-        let path = parts.last().unwrap_or("").to_string();
+    let names_raw = run_bytes(cwd, &["diff", "--name-status", "-z", "-M", base, "--"])?;
+    let mut parts = names_raw.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(st_b) = parts.next() {
+        let st = String::from_utf8_lossy(st_b);
+        let code = st.chars().next().unwrap_or('M');
+        let path = if matches!(code, 'R' | 'C') {
+            let _old = parts.next();
+            let Some(new_b) = parts.next() else { break };
+            String::from_utf8_lossy(new_b).into_owned()
+        } else {
+            let Some(p_b) = parts.next() else { break };
+            String::from_utf8_lossy(p_b).into_owned()
+        };
         if path.is_empty() {
             continue;
         }
-        files.push(FileStat { path, status: st.chars().next().unwrap_or('M').to_string(), additions: 0, deletions: 0, binary: false });
+        files.push(FileStat { path, status: code.to_string(), additions: 0, deletions: 0, binary: false });
     }
-    let nums = run(cwd, &["diff", "--numstat", "-M", base, "--"])?;
-    for line in nums.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 3 {
+
+    let nums_raw = run_bytes(cwd, &["diff", "--numstat", "-z", "-M", base, "--"])?;
+    let mut toks = nums_raw.split(|&b| b == 0);
+    while let Some(tok_b) = toks.next() {
+        if tok_b.is_empty() {
             continue;
         }
-        let path = normalize_rename(parts[2]);
+        let tok = String::from_utf8_lossy(tok_b);
+        let segs: Vec<&str> = tok.splitn(3, '\t').collect();
+        if segs.len() < 3 {
+            continue;
+        }
+        let path = if segs[2].is_empty() {
+            // `-z` 重命名/复制：`<add>\t<del>\t\0<old>\0<new>\0`
+            let _old = toks.next();
+            match toks.next() {
+                Some(new_b) => String::from_utf8_lossy(new_b).into_owned(),
+                None => continue,
+            }
+        } else {
+            segs[2].to_string()
+        };
         if let Some(f) = files.iter_mut().find(|f| f.path == path) {
-            f.binary = parts[0] == "-";
-            f.additions = parts[0].parse().unwrap_or(0);
-            f.deletions = parts[1].parse().unwrap_or(0);
+            f.binary = segs[0] == "-";
+            f.additions = segs[0].parse().unwrap_or(0);
+            f.deletions = segs[1].parse().unwrap_or(0);
         }
     }
-    let untracked = run(cwd, &["ls-files", "--others", "--exclude-standard"])?;
-    for path in untracked.lines().filter(|l| !l.is_empty()) {
-        let full = cwd.join(path);
+
+    let untracked_raw = run_bytes(cwd, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for path_b in untracked_raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let path = String::from_utf8_lossy(path_b).into_owned();
+        let full = cwd.join(&path);
         let (adds, binary) = match std::fs::read(&full) {
             Ok(b) if b.contains(&0) => (0, true),
             Ok(b) => (String::from_utf8_lossy(&b).lines().count() as i64, false),
             Err(_) => (0, false),
         };
-        files.push(FileStat { path: path.to_string(), status: "?".into(), additions: adds, deletions: 0, binary });
+        files.push(FileStat { path, status: "?".into(), additions: adds, deletions: 0, binary });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
@@ -219,16 +256,6 @@ pub fn glance(cwd: &Path, base: &str) -> Result<Glance> {
         commits: run(cwd, &["rev-list", "--count", &format!("{base}..HEAD")])?.parse().unwrap_or(0),
         last_commit: log(cwd, Some("HEAD"), 1, true)?.pop(),
     })
-}
-
-/// `a/{x => y}/b` 或 `x => y` 形式的重命名路径取新路径。
-fn normalize_rename(p: &str) -> String {
-    if let (Some(l), Some(r)) = (p.find('{'), p.find('}')) {
-        let inner = &p[l + 1..r];
-        let new = inner.split(" => ").last().unwrap_or(inner);
-        return format!("{}{}{}", &p[..l], new, &p[r + 1..]).replace("//", "/");
-    }
-    p.split(" => ").last().unwrap_or(p).to_string()
 }
 
 /// 单文件 unified diff（未跟踪文件以新增文件形式呈现）。
@@ -379,7 +406,7 @@ pub struct RepoStatus {
 }
 
 pub fn status(repo: &Path) -> Result<RepoStatus> {
-    let out = run(repo, &["status", "--porcelain=v2", "--branch"])?;
+    let raw = run_bytes(repo, &["status", "--porcelain=v2", "--branch", "-z"])?;
     let mut s = RepoStatus {
         branch: None,
         head: None,
@@ -393,7 +420,9 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         merging: false,
         files: vec![],
     };
-    for line in out.lines() {
+    let mut tokens = raw.split(|&b| b == 0).filter(|t| !t.is_empty());
+    while let Some(tok_b) = tokens.next() {
+        let line = String::from_utf8_lossy(tok_b);
         if let Some(v) = line.strip_prefix("# branch.head ") {
             s.branch = (v != "(detached)").then(|| v.to_string());
         } else if let Some(v) = line.strip_prefix("# branch.oid ") {
@@ -408,7 +437,8 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
                     s.behind = n.parse().unwrap_or(0);
                 }
             }
-        } else if let Some(rest) = line.strip_prefix("1 ").or_else(|| line.strip_prefix("2 ")) {
+        } else if let Some(rest) = line.strip_prefix("1 ") {
+            // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
             let xy: Vec<char> = rest.chars().take(2).collect();
             if xy.first().is_some_and(|c| *c != '.') {
                 s.staged += 1;
@@ -416,10 +446,23 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
             if xy.get(1).is_some_and(|c| *c != '.') {
                 s.unstaged += 1;
             }
-            let path = rest.rsplit(' ').next().unwrap_or("").split('\t').next().unwrap_or("").to_string();
+            let path = rest.splitn(8, ' ').nth(7).unwrap_or("").to_string();
+            s.files.push((xy.iter().collect(), path));
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0`
+            let xy: Vec<char> = rest.chars().take(2).collect();
+            if xy.first().is_some_and(|c| *c != '.') {
+                s.staged += 1;
+            }
+            if xy.get(1).is_some_and(|c| *c != '.') {
+                s.unstaged += 1;
+            }
+            let path = rest.splitn(9, ' ').nth(8).unwrap_or("").to_string();
+            let _orig_path = tokens.next();
             s.files.push((xy.iter().collect(), path));
         } else if let Some(rest) = line.strip_prefix("u ") {
-            let path = rest.rsplit(' ').next().unwrap_or("").to_string();
+            // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+            let path = rest.splitn(10, ' ').nth(9).unwrap_or("").to_string();
             s.conflicted.push(path.clone());
             s.files.push(("UU".into(), path));
         } else if let Some(p) = line.strip_prefix("? ") {
@@ -438,12 +481,46 @@ pub(crate) fn valid_ref_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// 写撤销点：`refs/devpulse/undo/<ms>` → 当前 HEAD。返回引用名。
+const UNDO_PREFIX: &str = "refs/devpulse/undo/";
+const UNDO_AFTER_PREFIX: &str = "refs/devpulse/undo-after/";
+
+fn parse_undo_ref(undo_ref: &str) -> Option<(&str, Option<&str>)> {
+    let rest = undo_ref.strip_prefix(UNDO_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.split_once('/') {
+        Some((ms, branch)) if !ms.is_empty() && !branch.is_empty() => Some((ms, Some(branch))),
+        Some(_) => None,
+        None => Some((rest, None)),
+    }
+}
+
+/// 写撤销点：`refs/devpulse/undo/<ms>/<branch>`（游离 HEAD 时无分支后缀）→ 当前 HEAD。返回引用名。
 pub fn create_undo_point(repo: &Path, label: &str) -> Result<String> {
     let head = head_commit(repo).ok_or_else(|| GitError::Invalid("仓库没有提交".into()))?;
-    let name = format!("refs/devpulse/undo/{}", devpulse_core::ids::now_ms());
+    let ms = devpulse_core::ids::now_ms();
+    let name = match current_branch(repo) {
+        Some(branch) => format!("{UNDO_PREFIX}{ms}/{branch}"),
+        None => format!("{UNDO_PREFIX}{ms}"),
+    };
     run(repo, &["update-ref", "-m", label, &name, &head])?;
     Ok(name)
+}
+
+/// 记录操作完成后的预期 HEAD，撤销时核对当前 HEAD 未被后续提交推进。
+fn record_undo_after(repo: &Path, undo_ref: &str, after_head: &str) {
+    if let Some((ms, _)) = parse_undo_ref(undo_ref) {
+        let after_ref = format!("{UNDO_AFTER_PREFIX}{ms}");
+        let _ = run(repo, &["update-ref", &after_ref, after_head]);
+    }
+}
+
+fn drop_undo_point(repo: &Path, undo_ref: &str) {
+    let _ = run(repo, &["update-ref", "-d", undo_ref]);
+    if let Some((ms, _)) = parse_undo_ref(undo_ref) {
+        let _ = run(repo, &["update-ref", "-d", &format!("{UNDO_AFTER_PREFIX}{ms}")]);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -452,6 +529,15 @@ pub struct OpResult {
     pub message: String,
     /// 可撤销的操作返回撤销点。
     pub undo_ref: Option<String>,
+    /// 撤销点绑定的分支名（用于前端二次确认展示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_branch: Option<String>,
+    /// 撤销目标提交 SHA（操作前 HEAD）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_before: Option<String>,
+    /// 操作完成后的预期 HEAD SHA。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_after: Option<String>,
     pub conflicts: Vec<String>,
     /// 删除未合并分支时为 true：需用户二次确认后以强制方式删除。
     #[serde(default)]
@@ -465,7 +551,17 @@ const MAX_DETAILS: usize = 20;
 
 impl OpResult {
     fn done(message: impl Into<String>) -> Self {
-        Self { ok: true, message: message.into(), undo_ref: None, conflicts: vec![], needs_force: false, details: vec![] }
+        Self {
+            ok: true,
+            message: message.into(),
+            undo_ref: None,
+            undo_branch: None,
+            undo_before: None,
+            undo_after: None,
+            conflicts: vec![],
+            needs_force: false,
+            details: vec![],
+        }
     }
 }
 
@@ -577,15 +673,24 @@ pub fn merge(repo: &Path, branch: &str, message: Option<&str>) -> Result<OpResul
         return Err(GitError::Invalid("工作区有未提交改动，请先提交后再合并".into()));
     }
     ensure_source_clean(repo, branch)?;
+    let before_head = head_commit(repo);
+    let undo_branch = current_branch(repo);
     let undo = create_undo_point(repo, &format!("before merge {branch}"))?;
     let msg = message.map(str::to_string).unwrap_or_else(|| format!("Merge branch '{branch}'"));
     let out = run_raw(repo, &["merge", "--no-ff", "-m", &msg, branch])?;
     if out.status.success() {
+        let after_head = head_commit(repo);
+        if let Some(ref ah) = after_head {
+            record_undo_after(repo, &undo, ah);
+        }
         let (_, details) = commits_between(repo, &undo, "HEAD");
         return Ok(OpResult {
             ok: true,
             message: String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("合并完成").to_string(),
             undo_ref: Some(undo),
+            undo_branch,
+            undo_before: before_head,
+            undo_after: after_head,
             conflicts: vec![],
             needs_force: false,
             details,
@@ -593,8 +698,23 @@ pub fn merge(repo: &Path, branch: &str, message: Option<&str>) -> Result<OpResul
     }
     let st = status(repo)?;
     if st.merging || !st.conflicted.is_empty() {
-        return Ok(OpResult { ok: false, message: "合并产生冲突，请解决后提交，或中止合并".into(), undo_ref: Some(undo), conflicts: st.conflicted, needs_force: false, details: vec![] });
+        let after_head = head_commit(repo);
+        if let Some(ref ah) = after_head {
+            record_undo_after(repo, &undo, ah);
+        }
+        return Ok(OpResult {
+            ok: false,
+            message: "合并产生冲突，请解决后提交，或中止合并".into(),
+            undo_ref: Some(undo),
+            undo_branch,
+            undo_before: before_head,
+            undo_after: after_head,
+            conflicts: st.conflicted,
+            needs_force: false,
+            details: vec![],
+        });
     }
+    drop_undo_point(repo, &undo);
     Err(GitError::Failed { args: format!("merge {branch}"), stderr: sanitize_stderr(&String::from_utf8_lossy(&out.stderr)) })
 }
 
@@ -631,7 +751,7 @@ pub fn merge_abort(repo: &Path) -> Result<OpResult> {
     Ok(OpResult::done("已中止合并"))
 }
 
-/// 删除仅重建分支，合并和拉取的撤销会 reset，调用方需二次确认。
+/// 删除仅重建分支；合并和拉取的撤销强校验当前分支与预期 HEAD，严禁跨分支或覆盖后续提交。
 pub fn undo_to(repo: &Path, undo_ref: &str) -> Result<OpResult> {
     if let Some(rest) = undo_ref.strip_prefix(RESTORE_PREFIX) {
         // 删除分支的撤销：只重建分支，绝不触碰当前分支与工作区
@@ -645,13 +765,38 @@ pub fn undo_to(repo: &Path, undo_ref: &str) -> Result<OpResult> {
         let _ = run(repo, &["update-ref", "-d", undo_ref]);
         return Ok(OpResult::done(format!("已恢复分支 {name}（{}）", &target[..8.min(target.len())])));
     }
-    if !undo_ref.starts_with("refs/devpulse/undo/") {
+    let Some((ms, expected_branch)) = parse_undo_ref(undo_ref) else {
         return Err(GitError::Invalid("只能回到 DevPulse 创建的撤销点".into()));
+    };
+    let cur_branch = current_branch(repo);
+    if let Some(exp_b) = expected_branch {
+        if cur_branch.as_deref() != Some(exp_b) {
+            let cur_desc = cur_branch.as_deref().unwrap_or("游离 HEAD");
+            return Err(GitError::Invalid(format!(
+                "无法撤销：该撤销点属于分支 {exp_b}，当前位于 {cur_desc}，已阻止跨分支重置"
+            )));
+        }
     }
     let target = run(repo, &["rev-parse", "--verify", undo_ref])?;
+    let after_ref = format!("{UNDO_AFTER_PREFIX}{ms}");
+    if let Ok(expected_after) = run(repo, &["rev-parse", "--verify", &after_ref]) {
+        let cur_head = head_commit(repo).unwrap_or_default();
+        if cur_head != expected_after {
+            let cur_short = &cur_head[..8.min(cur_head.len())];
+            let exp_short = &expected_after[..8.min(expected_after.len())];
+            return Err(GitError::Invalid(format!(
+                "无法撤销：当前分支在操作之后已有新提交（当前 {cur_short}，预期 {exp_short}），为避免丢失提交已阻止重置"
+            )));
+        }
+    }
     let _ = run(repo, &["merge", "--abort"]);
     run(repo, &["reset", "--hard", &target])?;
-    Ok(OpResult::done(format!("已撤销到 {}", &target[..8.min(target.len())])))
+    drop_undo_point(repo, undo_ref);
+    let label = match cur_branch {
+        Some(b) => format!("已将分支 {b} 撤销到 {}", &target[..8.min(target.len())]),
+        None => format!("已撤销到 {}", &target[..8.min(target.len())]),
+    };
+    Ok(OpResult::done(label))
 }
 
 pub fn commit_all(repo: &Path, message: &str) -> Result<OpResult> {
@@ -686,6 +831,9 @@ pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<OpResult>
                 ok: false,
                 message: format!("分支 {branch} 尚未合并，强制删除后其独有提交将失去该分支引用。"),
                 undo_ref: None,
+                undo_branch: None,
+                undo_before: None,
+                undo_after: None,
                 conflicts: vec![],
                 needs_force: true,
                 details: vec![],
@@ -697,6 +845,9 @@ pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<OpResult>
         ok: true,
         message: format!("已删除分支 {branch}（{}，可撤销恢复）", &tip[..8.min(tip.len())]),
         undo_ref: Some(name),
+        undo_branch: Some(branch.to_string()),
+        undo_before: Some(tip),
+        undo_after: None,
         conflicts: vec![],
         needs_force: false,
         details: vec![],
@@ -744,23 +895,33 @@ pub fn push(repo: &Path, branch: Option<&str>) -> Result<OpResult> {
 }
 
 pub fn pull(repo: &Path) -> Result<OpResult> {
+    let before_head = head_commit(repo);
+    let undo_branch = current_branch(repo);
     let undo = create_undo_point(repo, "before pull")?;
-    let drop_undo = || {
-        let _ = run(repo, &["update-ref", "-d", &undo]);
-    };
     if let Err(e) = run(repo, &["pull", "--ff-only"]) {
-        drop_undo();
+        drop_undo_point(repo, &undo);
         return Err(e);
     }
     let (n, details) = commits_between(repo, &undo, "HEAD");
     if n == 0 {
         // 没有变化就不留撤销点，免得界面提示“可撤销”
-        drop_undo();
+        drop_undo_point(repo, &undo);
         return Ok(OpResult::done("已是最新，没有新提交"));
+    }
+    let after_head = head_commit(repo);
+    if let Some(ref ah) = after_head {
+        record_undo_after(repo, &undo, ah);
     }
     let files = run(repo, &["diff", "--name-only", &undo, "HEAD"]).map(|s| s.lines().count()).unwrap_or(0);
     let summary = if files > 0 { format!("更新了 {n} 个提交，涉及 {files} 个文件") } else { format!("更新了 {n} 个提交") };
-    Ok(OpResult { undo_ref: Some(undo), details, ..OpResult::done(summary) })
+    Ok(OpResult {
+        undo_ref: Some(undo),
+        undo_branch,
+        undo_before: before_head,
+        undo_after: after_head,
+        details,
+        ..OpResult::done(summary)
+    })
 }
 
 #[cfg(test)]
@@ -951,6 +1112,72 @@ mod tests {
         assert!(dirty_worktree_of(p, "devpulse/s2").unwrap().is_none());
         assert!(merge(p, "devpulse/s2", None).unwrap().ok);
         assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\nuncommitted\n");
+    }
+
+    #[test]
+    fn undo_rejects_cross_branch_and_subsequent_commits() {
+        let repo = init_repo();
+        let p = repo.path();
+        create_branch(p, "feat", None).unwrap();
+        checkout(p, "feat").unwrap();
+        std::fs::write(p.join("f.txt"), "feat\n").unwrap();
+        commit_all(p, "feat: add f").unwrap();
+
+        checkout(p, "main").unwrap();
+        let merged = merge(p, "feat", None).unwrap();
+        assert!(merged.ok);
+        let undo_ref = merged.undo_ref.clone().unwrap();
+        assert_eq!(merged.undo_branch.as_deref(), Some("main"));
+        assert!(merged.undo_before.is_some() && merged.undo_after.is_some());
+
+        // 切到其他分支后必须拒绝撤销，绝不重置 feat
+        checkout(p, "feat").unwrap();
+        let feat_head = head_commit(p).unwrap();
+        let err = undo_to(p, &undo_ref).unwrap_err().to_string();
+        assert!(err.contains("属于分支 main"), "{err}");
+        assert_eq!(head_commit(p).unwrap(), feat_head);
+
+        // 切回 main 并新增提交后必须拒绝撤销，避免丢失新提交
+        checkout(p, "main").unwrap();
+        std::fs::write(p.join("after.txt"), "keep\n").unwrap();
+        commit_all(p, "feat: after merge").unwrap();
+        let main_after = head_commit(p).unwrap();
+        let err2 = undo_to(p, &undo_ref).unwrap_err().to_string();
+        assert!(err2.contains("已有新提交"), "{err2}");
+        assert_eq!(head_commit(p).unwrap(), main_after);
+    }
+
+    #[test]
+    fn handles_chinese_and_space_paths_in_status_and_diff() {
+        let repo = init_repo();
+        let p = repo.path();
+        let base = head_commit(p).unwrap();
+        let tracked_name = "文档 目录/测试 文件.txt";
+        std::fs::create_dir_all(p.join("文档 目录")).unwrap();
+        std::fs::write(p.join(tracked_name), "第一行\n").unwrap();
+        commit_all(p, "feat: 中文带空格文件").unwrap();
+
+        // 修改已跟踪中文带空格文件 + 新增未跟踪中文带空格文件
+        std::fs::write(p.join(tracked_name), "第一行\n第二行\n").unwrap();
+        let untracked_name = "说明 稿/新增 笔记.md";
+        std::fs::create_dir_all(p.join("说明 稿")).unwrap();
+        std::fs::write(p.join(untracked_name), "一\n二\n三\n").unwrap();
+
+        let st = status(p).unwrap();
+        assert!(st.files.iter().any(|(_, path)| path == tracked_name), "{:?}", st.files);
+        assert!(st.files.iter().any(|(_, path)| path == "说明 稿/"), "{:?}", st.files);
+
+        let stats = diff_stat(p, &base).unwrap();
+        let t_stat = stats.iter().find(|f| f.path == tracked_name).expect("tracked Chinese path");
+        assert_eq!(t_stat.additions, 2);
+        let u_stat = stats.iter().find(|f| f.path == untracked_name).expect("untracked Chinese path");
+        assert_eq!(u_stat.status, "?");
+        assert_eq!(u_stat.additions, 3);
+
+        let d = diff_file(p, &base, tracked_name).unwrap();
+        assert!(d.contains("+第二行"), "{d}");
+        let du = diff_file(p, &base, untracked_name).unwrap();
+        assert!(du.contains("+三"), "{du}");
     }
 
     /// 极简临时目录（避免额外依赖）。

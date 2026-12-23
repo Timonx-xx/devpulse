@@ -105,38 +105,68 @@ async fn parse(resp: reqwest::Response) -> Result<Value, String> {
     Ok(v)
 }
 
-/// 后台每 20 秒把本机非临时任务的状态摘要推送到团队中心。
+const MAX_SYNC_TASKS: usize = 500;
+
+fn build_sync_body(s: &Store) -> Result<Value, String> {
+    let projects = s.list_projects().map_err(|e| e.to_string())?;
+    let local_tasks = s.list_local_tasks().map_err(|e| e.to_string())?;
+    let tasks: Vec<Value> = local_tasks
+        .into_iter()
+        .filter(|t| !t.scratch && t.archived_at.is_none())
+        .take(MAX_SYNC_TASKS)
+        .map(|t| {
+            let p = t.project_id.as_ref().and_then(|pid| projects.iter().find(|p| &p.project.id == pid));
+            json!({
+                "id": t.id,
+                "title": t.title,
+                "status": t.status,
+                "archived": false,
+                "project_name": p.map(|p| p.project.name.clone()),
+                "project_remote": p.and_then(|p| p.project.remote_url.clone()),
+                "last_activity_at": t.last_activity_at,
+            })
+        })
+        .collect();
+    Ok(json!({"device": s.device_id(), "tasks": tasks}))
+}
+
+fn payload_fingerprint(url: &str, body: &Value) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(url.as_bytes());
+    h.update(b"\0");
+    h.update(serde_json::to_vec(body).unwrap_or_default());
+    h.finalize().into()
+}
+
+/// 后台每 20 秒把本机非临时、未归档任务的状态摘要推送到团队中心（读库失败跳过不误清空，无变化跳过重推）。
 pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
     tauri::async_runtime::spawn(async move {
+        let mut last_sent: Option<[u8; 32]> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
             let payload = {
                 let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
-                let (Some(url), Some(token)) = (s.meta_get("hub_url").ok().flatten(), s.meta_get("hub_token").ok().flatten()) else { continue };
-                let projects = s.list_projects().unwrap_or_default();
-                let tasks: Vec<Value> = s
-                    .list_local_tasks()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|t| !t.scratch)
-                    .take(200)
-                    .map(|t| {
-                        let p = t.project_id.as_ref().and_then(|pid| projects.iter().find(|p| &p.project.id == pid));
-                        json!({
-                            "id": t.id,
-                            "title": t.title,
-                            "status": t.status,
-                            "archived": t.archived_at.is_some(),
-                            "project_name": p.map(|p| p.project.name.clone()),
-                            "project_remote": p.and_then(|p| p.project.remote_url.clone()),
-                            "last_activity_at": t.last_activity_at,
-                        })
-                    })
-                    .collect();
-                (url, token, json!({"device": s.device_id(), "tasks": tasks}))
+                let (Some(url), Some(token)) = (s.meta_get("hub_url").ok().flatten(), s.meta_get("hub_token").ok().flatten()) else {
+                    last_sent = None;
+                    continue;
+                };
+                match build_sync_body(&s) {
+                    Ok(body) => (url, token, body),
+                    Err(e) => {
+                        eprintln!("[hub-sync] skip tick due to local store read error: {e}");
+                        continue;
+                    }
+                }
             };
             let (url, token, body) = payload;
-            let _ = hub.request(&url, &token, "POST", "/api/tasks/sync", Some(body)).await;
+            let fp = payload_fingerprint(&url, &body);
+            if last_sent == Some(fp) {
+                continue;
+            }
+            if hub.request(&url, &token, "POST", "/api/tasks/sync", Some(body)).await.is_ok() {
+                last_sent = Some(fp);
+            }
         }
     });
 }
@@ -152,4 +182,32 @@ fn strips_remote_credentials_from_capsule_and_sync() {
     assert_eq!(capsule["context"]["project"]["remote_url"], "https://example.org/project");
     assert_eq!(sync["tasks"][0]["project_remote"], "https://example.org/project");
     assert!(sync["tasks"][1]["project_remote"].is_null());
+}
+
+#[test]
+fn sync_body_filters_archived_and_scratch_and_fingerprints_changes() {
+    use devpulse_core::model::NewTask;
+    let mut store = Store::open_in_memory().unwrap();
+    let p = store.add_project("demo", "/tmp/demo", Some("https://example.org/demo.git")).unwrap();
+    let t_active = store
+        .create_task(&NewTask { title: Some("active".into()), project_id: Some(p.project.id.clone()), ..Default::default() })
+        .unwrap();
+    let t_arch = store
+        .create_task(&NewTask { title: Some("archived".into()), project_id: Some(p.project.id.clone()), ..Default::default() })
+        .unwrap();
+    store.set_task_archived(&t_arch.task.id, true).unwrap();
+    let _t_scratch = store.create_task(&NewTask { scratch: true, title: Some("tmp".into()), ..Default::default() }).unwrap();
+
+    let body1 = build_sync_body(&store).unwrap();
+    let tasks = body1["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], t_active.task.id);
+
+    let fp1 = payload_fingerprint("https://hub.example", &body1);
+    let fp2 = payload_fingerprint("https://hub.example", &build_sync_body(&store).unwrap());
+    assert_eq!(fp1, fp2);
+
+    store.set_task_status(&t_active.task.id, devpulse_core::model::TaskStatus::Done).unwrap();
+    let fp3 = payload_fingerprint("https://hub.example", &build_sync_body(&store).unwrap());
+    assert_ne!(fp1, fp3);
 }

@@ -348,6 +348,11 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
             </label>
           ))}
         </div>
+        {s.mode === "supervised" && (
+          <p className="hint" style={{ marginTop: 8 }}>
+            提示：单向流式 CLI（Claude / Grok）无交互审批卡，受限操作将由 CLI 直接拒绝；如需交互式审批，请选择 Codex 或 ACP 协议 Agent。
+          </p>
+        )}
       </Group>
     </>
   );

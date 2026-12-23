@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::codex::CodexBinary;
-use crate::env::{quiet_tokio, tool_path};
+use crate::env::{isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
@@ -44,7 +44,18 @@ pub enum Inbound {
     Exited,
 }
 
-type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, (i64, String)>>>>>;
+type Pending = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value, (i64, String)>>>>>;
+
+struct PendingGuard {
+    pending: Pending,
+    id: i64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
 
 pub struct AppServer {
     stdin: Mutex<ChildStdin>,
@@ -107,11 +118,12 @@ impl AppServer {
             cmd.current_dir(c);
         }
         quiet_tokio(&mut cmd);
+        isolate_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(RpcError::Spawn)?;
         let stdin = child.stdin.take().ok_or(RpcError::Closed)?;
         let stdout = child.stdout.take().ok_or(RpcError::Closed)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
         let server = Arc::new(AppServer {
             stdin: Mutex::new(stdin),
             next_id: AtomicI64::new(1),
@@ -143,7 +155,8 @@ impl AppServer {
                     }
                     (None, Some(id)) => {
                         let Some(id) = id.as_i64() else { continue };
-                        if let Some(waiter) = pending.lock().await.remove(&id) {
+                        let waiter = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                        if let Some(waiter) = waiter {
                             let res = if let Some(err) = msg.get("error") {
                                 Err((
                                     err.get("code").and_then(Value::as_i64).unwrap_or(-1),
@@ -158,7 +171,7 @@ impl AppServer {
                     _ => {}
                 }
             }
-            pending.lock().await.clear();
+            pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let _ = tx.send(Inbound::Exited);
         });
 
@@ -192,7 +205,8 @@ impl AppServer {
     pub async fn request_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        let _guard = PendingGuard { pending: self.pending.clone(), id };
         let mut msg = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if !params.is_null() {
             msg["params"] = params;
@@ -202,10 +216,7 @@ impl AppServer {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err((code, message)))) => Err(RpcError::Remote { method: method.into(), code, message }),
             Ok(Err(_)) => Err(RpcError::Closed),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(RpcError::Timeout(method.into()))
-            }
+            Err(_) => Err(RpcError::Timeout(method.into())),
         }
     }
 
@@ -226,7 +237,8 @@ impl AppServer {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.child.lock().await.kill().await;
+        let mut child = self.child.lock().await;
+        kill_process_tree(&mut child).await;
     }
 }
 

@@ -196,3 +196,30 @@ fn restart_converges_only_local_sessions_and_logs_it() {
     drop(b);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn missing_parent_defers_cursor_until_parent_arrives() {
+    let (mut a, mut b, mut c) = (dev(), dev(), dev());
+    // A 创建项目，B 拉取到项目后在其下创建任务
+    let p = a.add_project("demo", "/work/a/demo", Some(REPO)).unwrap();
+    pull(&mut b, &a);
+    let task_b = b
+        .create_task(&NewTask { project_id: Some(p.project.id.clone()), ..Default::default() })
+        .unwrap();
+
+    // C 先只拉取 B 的记录（此时 A 尚未推送，C 缺少父项目）
+    let st1 = pull(&mut c, &b);
+    assert_eq!(st1.applied, 0);
+    assert!(st1.rejected >= 1);
+    assert!(c.get_task(&task_b.task.id).is_err());
+    let cursor_before = c.sync_peer(P).unwrap().unwrap().devices[b.device_id()].seq;
+    let b_max_seq = b.export_since(0).unwrap().iter().map(|r| r.seq).max().unwrap();
+    assert!(cursor_before < b_max_seq, "缺父记录时游标不得越过该 seq");
+
+    // 随后 A 推送到达 C，C 再次拉取 B 时自动补齐该任务与会话
+    pull(&mut c, &a);
+    let st2 = pull(&mut c, &b);
+    assert_eq!(st2.applied, 2);
+    assert!(c.get_task(&task_b.task.id).is_ok());
+    assert_eq!(c.sync_peer(P).unwrap().unwrap().devices[b.device_id()].seq, b_max_seq);
+}

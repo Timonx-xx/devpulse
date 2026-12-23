@@ -184,7 +184,17 @@ export interface RepoStatus {
   staged: number; unstaged: number; untracked: number; conflicted: string[]; merging: boolean; files: [string, string][];
 }
 export interface GitOverview { path: string; status: RepoStatus; branches: BranchInfo[]; commits: CommitInfo[] }
-export interface OpResult { needs_force: boolean; ok: boolean; message: string; undo_ref: string | null; conflicts: string[]; details?: string[] }
+export interface OpResult {
+  needs_force: boolean;
+  ok: boolean;
+  message: string;
+  undo_ref: string | null;
+  undo_branch?: string | null;
+  undo_before?: string | null;
+  undo_after?: string | null;
+  conflicts: string[];
+  details?: string[];
+}
 export interface HookFinding { level: "warn" | "block"; rule: string; message: string }
 export interface DocsState {
   has_docs_dir: boolean;
@@ -563,7 +573,8 @@ export const api = {
   updateSaveConfig: (req: { repo: string; include_prerelease?: boolean }) => invoke<UpdateConfig>("update_save_config", { req }),
   updateDismiss: (tag?: string | null) => invoke<void>("update_dismiss", { tag: tag ?? null }),
   updateCheck: () => invoke<UpdateCheckResult>("update_check"),
-  updateDownloadInstall: () => invoke<InstallUpdateResult>("update_download_install"),
+  updateDownloadInstall: (allowUnverified = false) =>
+    invoke<InstallUpdateResult>("update_download_install", { allowUnverified }),
 };
 
 export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn> {
