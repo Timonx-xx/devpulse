@@ -1,6 +1,17 @@
-import { useEffect, useState } from "react";
-import { api, timeAgo, type HubState } from "../api";
+import { useEffect, useState, type ReactNode } from "react";
+import { api, timeAgo, type HubState, type Task } from "../api";
 import { actions, useStore } from "../store";
+import { Avatar, STATUS_TEXT, StatusIcon } from "../components/Status";
+import { Toolbar } from "../components/Toolbar";
+
+function Section({ title, count, empty, children }: { title: string; count: number; empty: string; children: ReactNode }) {
+  return (
+    <section className="group">
+      <h3>{title}{count > 0 && <span className="sec-n">{count}</span>}</h3>
+      <div className="list">{count === 0 ? <p className="list-empty">{empty}</p> : children}</div>
+    </section>
+  );
+}
 
 export function OverviewPage() {
   const tasks = useStore((s) => s.tasks);
@@ -16,42 +27,51 @@ export function OverviewPage() {
   const live = tasks.filter((t) => !t.archived_at);
   const attention = live.filter((t) => t.status === "attention");
   const working = live.filter((t) => t.status === "active");
-  const done = live.filter((t) => t.status === "done").slice(0, 5);
+  const allDone = live.filter((t) => t.status === "done");
+  const done = allDone.slice(0, 5);
   const pname = (id: string | null) => projects.find((p) => p.id === id)?.name ?? "独立任务";
-  const Row = ({ t }: { t: (typeof tasks)[number] }) => (
-    <button className="ov-row" onClick={() => actions.go({ kind: "task", id: t.id })}>
-      <span className="ov-t">{t.title}</span>
-      <span className="muted small">{t.scratch ? "临时会话" : pname(t.project_id)} · {timeAgo(t.last_activity_at)}</span>
+  const row = (t: Task) => (
+    <button key={t.id} className="list-row" onClick={() => actions.go({ kind: "task", id: t.id })}>
+      <StatusIcon status={t.status} />
+      <span className="list-t">{t.title}</span>
+      <span className="list-m">{t.scratch ? "临时会话" : pname(t.project_id)}</span>
+      <span className="list-time">{timeAgo(t.last_activity_at)}</span>
     </button>
+  );
+  const stat = (n: number, label: string, cls = "") => (
+    <div className={"stat " + cls}><span>{label}</span><b>{n}</b></div>
   );
   return (
     <div className="page">
-      <div className="ctool" data-tauri-drag-region><div className="ctool-title">概览</div></div>
+      <Toolbar title="概览" />
       <div className="page-body narrow">
         <div className="stats">
-          <div className="stat"><b>{working.length}</b><span>进行中</span></div>
-          <div className="stat warn"><b>{attention.length}</b><span>待处理</span></div>
-          <div className="stat"><b>{live.filter((t) => t.status === "done").length}</b><span>已完成</span></div>
-          <div className="stat"><b>{projects.length}</b><span>项目</span></div>
+          {stat(attention.length, "待处理", attention.length ? "warn" : "")}
+          {stat(working.length, "进行中")}
+          {stat(allDone.length, "已完成")}
+          {stat(projects.length, "项目")}
         </div>
-        <h3>待处理</h3>
-        {attention.length === 0 ? <p className="muted">没有等你处理的事项</p> : attention.map((t) => <Row key={t.id} t={t} />)}
-        <h3>进行中</h3>
-        {working.length === 0 ? <p className="muted">没有运行中的任务</p> : working.map((t) => <Row key={t.id} t={t} />)}
-        <h3>最近完成</h3>
-        {done.length === 0 ? <p className="muted">—</p> : done.map((t) => <Row key={t.id} t={t} />)}
+        <Section title="待处理" count={attention.length} empty="没有等你处理的事项">{attention.map(row)}</Section>
+        <Section title="进行中" count={working.length} empty="没有运行中的任务">{working.map(row)}</Section>
+        <Section title="最近完成" count={done.length} empty="还没有完成的任务">{done.map(row)}</Section>
         {hub?.connected && (
-          <>
-            <h3>团队动态</h3>
-            {team.length === 0 ? <p className="muted">团队成员暂无同步的任务</p> : team.slice(0, 12).map((t: any) => (
-              <div key={t.user_id + t.id} className="ov-row static">
-                <span className="ov-t">{t.title}</span>
-                <span className="muted small">{t.display_name} · {t.project_name ?? ""} · {t.status === "active" ? "进行中" : t.status === "attention" ? "待处理" : "已完成"} · {timeAgo(t.last_activity_at)}</span>
-              </div>
-            ))}
-          </>
+          <Section title="团队动态" count={Math.min(team.length, 12)} empty="团队成员暂无同步的任务">
+            {team.slice(0, 12).map((t: any) => <TeamTaskRow key={t.user_id + t.id} t={t} />)}
+          </Section>
         )}
       </div>
+    </div>
+  );
+}
+
+export function TeamTaskRow({ t }: { t: any }) {
+  return (
+    <div className="list-row static">
+      <Avatar name={t.display_name ?? "?"} />
+      <span className="list-t">{t.title}</span>
+      <span className="list-m">{t.display_name} · {t.project_name ?? "—"}</span>
+      <span className={"pill s-" + t.status}>{STATUS_TEXT[t.status as Task["status"]] ?? STATUS_TEXT.done}</span>
+      <span className="list-time">{timeAgo(t.last_activity_at)}</span>
     </div>
   );
 }

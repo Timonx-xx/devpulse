@@ -1,7 +1,20 @@
 import { useEffect, useState } from "react";
 import { api, type DocsState, errText } from "../api";
 import { toast, toastError, useStore } from "../store";
+import { Icon } from "../components/Icon";
 import { Markdown } from "../components/Markdown";
+import { Select } from "../components/Select";
+import { Toolbar } from "../components/Toolbar";
+
+/** 按所在目录分组（根目录在前，保持原有顺序）。 */
+function groupByDir(files: string[]): [string, string[]][] {
+  const m = new Map<string, string[]>([["", []]]);
+  for (const f of files) {
+    const dir = f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "";
+    m.set(dir, [...(m.get(dir) ?? []), f]);
+  }
+  return [...m].filter(([, l]) => l.length > 0);
+}
 
 export function DocsPage({ initialProject }: { initialProject?: string }) {
   const projects = useStore((s) => s.projects);
@@ -30,16 +43,14 @@ export function DocsPage({ initialProject }: { initialProject?: string }) {
 
   return (
     <div className="page docspage">
-      <div className="ctool" data-tauri-drag-region>
-        <div className="ctool-title">项目百科</div>
-        <select value={pid} onChange={(e) => setPid(e.target.value)}>
-          {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>
+      <Toolbar title="项目百科">
+        <Select label="项目" icon="folder" value={pid} onChange={setPid} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
         <div className="spacer" data-tauri-drag-region />
-        <button className="btn small" onClick={load}>刷新</button>
-      </div>
+        <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={load}><Icon name="refresh" /></button>
+      </Toolbar>
       {!docs ? <div className="center muted">{projects.length ? "加载中…" : "先在“新任务”中添加项目"}</div> : !docs.has_docs_dir ? (
         <div className="center">
+          <Icon name="book" size={28} className="empty-i" />
           <p>该项目没有 <code>docs/</code> 目录。</p>
           <p className="muted small">强建议：docs/overview.md（一分钟速览）+ docs/CHANGELOG.md（演进历史）+ AGENTS.md（协作规范），百科与概览以此为信息源。</p>
           <button className="btn primary" onClick={async () => {
@@ -49,12 +60,19 @@ export function DocsPage({ initialProject }: { initialProject?: string }) {
       ) : (
         <div className="docs-body">
           <div className="docs-nav">
-            {docs.files.map((f) => (
-              <button key={f} className={"doc-link" + (sel === f ? " sel" : "")} onClick={() => setSel(f)}>{f.replace(/\.md$/i, "")}</button>
+            {groupByDir(docs.files).map(([dir, files]) => (
+              <div key={dir} className="sec">
+                {dir && <div className="sec-h">{dir}</div>}
+                {files.map((f) => (
+                  <button key={f} className={"doc-link" + (sel === f ? " sel" : "")} title={f} onClick={() => setSel(f)}>
+                    <Icon name="file" /><span>{f.slice(dir ? dir.length + 1 : 0).replace(/\.md$/i, "")}</span>
+                  </button>
+                ))}
+              </div>
             ))}
             {(!docs.has_overview || !docs.has_changelog || !docs.has_agents_md) && (
               <div className="banner info small">
-                缺少：{[!docs.has_overview && "overview.md", !docs.has_changelog && "CHANGELOG.md", !docs.has_agents_md && "AGENTS.md"].filter(Boolean).join("、")}
+                <span className="banner-t">缺少：{[!docs.has_overview && "overview.md", !docs.has_changelog && "CHANGELOG.md", !docs.has_agents_md && "AGENTS.md"].filter(Boolean).join("、")}</span>
                 <button className="btn small" onClick={async () => { try { await api.scaffoldDocs(pid); load(); } catch (e) { toastError(e); } }}>补齐</button>
               </div>
             )}

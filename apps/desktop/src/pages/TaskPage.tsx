@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api, type FileStat, type HookFinding, type TaskDetail, type Turn, type TurnItem, errText } from "../api";
 import { actions, liveOf, toast, toastError, useStore } from "../store";
@@ -6,6 +6,11 @@ import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { startCapsuleFromTask } from "./TeamPage";
+import { layout } from "../layout";
+import { Icon } from "../components/Icon";
+import { Menu, MenuItem } from "../components/Menu";
+import { StatusIcon } from "../components/Status";
+import { Toolbar } from "../components/Toolbar";
 
 const TOOLISH = new Set(["command", "tool_call", "file_change", "reasoning"]);
 
@@ -25,6 +30,12 @@ export function TaskPage({ taskId }: { taskId: string }) {
     if (!detail) actions.loadDetail(taskId);
   }, [taskId, detail]);
 
+  // 改动面板打开时左栏按需让位
+  useEffect(() => {
+    layout.setPanel(panel);
+    return () => layout.setPanel(false);
+  }, [panel]);
+
   const session = detail?.sessions[detail.sessions.length - 1];
   const running = session?.status === "running" || session?.status === "waiting_input";
   const project = projects.find((p) => p.id === detail?.task.project_id);
@@ -34,7 +45,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [detail?.items.length, live, detail?.turns.length]);
 
-  if (!detail || !session) return <div className="center muted">加载中…</div>;
+  if (!detail || !session) return <div className="page"><Toolbar /><div className="center muted">加载中…</div></div>;
   const task = detail.task;
 
   const rename = async () => {
@@ -45,30 +56,31 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const foreign = deviceId !== null && session.exec_device !== deviceId;
   return (
     <div className={"taskpage" + (panel ? " with-panel" : "")}>
-      <div className="ctool" data-tauri-drag-region>
+      <Toolbar>
+        <StatusIcon status={task.status} />
         <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
           {task.scratch && <span className="tag">临时</span>}
           {task.title}
         </div>
         <div className="crumb">
           {task.scratch ? "临时会话" : project?.name ?? "独立任务"}
-          {session.branch && <> · <code>{session.branch}</code></>}
-          {" · "}
+          {session.branch && <><i /><code>{session.branch}</code></>}
+          <i />
           {session.workspace_mode === "worktree" ? "隔离工作区" : session.workspace_mode === "in_place" ? (project ? "直接改项目目录" : "独立目录") : "临时目录"}
         </div>
         <div className="spacer" data-tauri-drag-region />
         {running && !foreign && (
           <button className="btn small" onClick={() => api.interrupt(task.id).catch(toastError)}>
-            ■ 停止
+            <Icon name="stop" size={12} />停止
           </button>
         )}
         <MoreMenu detail={detail} />
         {!foreign && (
-          <button className={"btn small" + (panel ? " on" : "")} onClick={() => setPanel(!panel)} title="改动面板">
-            ± 改动
+          <button className={"btn small" + (panel ? " on" : "")} aria-pressed={panel} onClick={() => setPanel(!panel)} title="改动面板">
+            <Icon name="diff" size={14} />改动
           </button>
         )}
-      </div>
+      </Toolbar>
       <div className="task-body">
         <div
           className="cscroll"
@@ -80,14 +92,15 @@ export function TaskPage({ taskId }: { taskId: string }) {
         >
           <div className="thread">
             {foreign && (
-              <div className="muted center pad">
+              <div className="empty">
+                <Icon name="device" size={26} className="empty-i" />
                 该任务在其他设备上执行，这里只同步状态（{detail.turns.length} 个回合，{running ? "运行中" : "未在运行"}）；对话与改动请到执行设备查看。
               </div>
             )}
             {!foreign && detail.turns.map((t) => (
               <TurnView key={t.id} turn={t} items={detail.items.filter((i) => i.turn_id === t.id)} pending={pending} taskId={task.id} live={live} />
             ))}
-            {!foreign && detail.turns.length === 0 && <div className="muted center pad">准备工作区…</div>}
+            {!foreign && detail.turns.length === 0 && <div className="empty"><span className="shimmer">准备工作区…</span></div>}
           </div>
         </div>
         {!foreign && <Composer taskId={task.id} running={running} />}
@@ -99,6 +112,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
 function MoreMenu({ detail }: { detail: TaskDetail }) {
   const [open, setOpen] = useState(false);
+  const btn = useRef<HTMLButtonElement>(null);
   const task = detail.task;
   const session = detail.sessions[detail.sessions.length - 1];
   const projects = useStore((s) => s.projects);
@@ -111,29 +125,28 @@ function MoreMenu({ detail }: { detail: TaskDetail }) {
     }
   };
   return (
-    <div className="more">
-      <button className="btn small" onClick={() => setOpen(!open)}>
-        ⋯
+    <>
+      <button ref={btn} className="btn icon ghost" aria-label="更多操作" title="更多操作" aria-haspopup="menu" onClick={() => setOpen(true)}>
+        <Icon name="more" />
       </button>
       {open && (
-        <div className="menu-scrim" onMouseDown={() => setOpen(false)}>
-          <div className="menu right" onMouseDown={(e) => e.stopPropagation()}>
-            {session.cwd && <button onClick={act(() => openPath(session.cwd!))}>打开工作目录</button>}
-            {session.cwd && <button onClick={act(() => navigator.clipboard.writeText(session.cwd!))}>复制工作目录路径</button>}
-            {session.branch && <button onClick={act(() => navigator.clipboard.writeText(session.branch!))}>复制分支名</button>}
-            <button
+        <Menu anchor={{ el: btn.current!, align: "right" }} onClose={() => setOpen(false)}>
+            {session.cwd && <MenuItem icon="folder" onClick={act(() => openPath(session.cwd!))}>打开工作目录</MenuItem>}
+            {session.cwd && <MenuItem icon="copy" onClick={act(() => navigator.clipboard.writeText(session.cwd!))}>复制工作目录路径</MenuItem>}
+            {session.branch && <MenuItem icon="branch" onClick={act(() => navigator.clipboard.writeText(session.branch!))}>复制分支名</MenuItem>}
+            <MenuItem icon="spark"
               onClick={act(async () => {
                 const text = await promptDialog("新上下文", "", { body: <p className="muted">保留工作区与改动，开启全新对话上下文。输入首条消息：</p>, multiline: true });
                 if (text) await api.dispatch(task.id, text, "fresh_context");
               })}
             >
               新上下文继续…
-            </button>
+            </MenuItem>
             {!task.scratch && (
-              <button onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>发起接力胶囊…</button>
+              <MenuItem icon="relay" onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>发起接力胶囊…</MenuItem>
             )}
             {task.scratch && (
-              <button
+              <MenuItem icon="checkCircle"
                 disabled={session?.status === "running" || session?.status === "waiting_input"}
                 onClick={act(async () => {
                   await api.updateTask(task.id, { op: "promote", project_id: null });
@@ -141,17 +154,16 @@ function MoreMenu({ detail }: { detail: TaskDetail }) {
                 })}
               >
                 转为正式任务
-              </button>
+              </MenuItem>
             )}
             {!task.archived_at ? (
-              <button onClick={act(() => api.updateTask(task.id, { op: "archive", archived: true }))}>归档</button>
+              <MenuItem icon="archive" onClick={act(() => api.updateTask(task.id, { op: "archive", archived: true }))}>归档</MenuItem>
             ) : (
-              <button onClick={act(() => api.updateTask(task.id, { op: "archive", archived: false }))}>取消归档</button>
+              <MenuItem icon="archive" onClick={act(() => api.updateTask(task.id, { op: "archive", archived: false }))}>取消归档</MenuItem>
             )}
-          </div>
-        </div>
+        </Menu>
       )}
-    </div>
+    </>
   );
 }
 
@@ -215,7 +227,7 @@ function TurnView({ turn, items, pending, taskId, live }: { turn: Turn; items: T
         <div className="tool-live">
           {runningItems.map((it: any) => (
             <div key={it.id} className="live-row">
-              <span className="spin" /> {it.type === "commandExecution" ? <code>{shortCmd(it.command)}</code> : it.type === "fileChange" ? "正在修改文件…" : `${it.type}…`}
+              <span className="spin" />{it.type === "commandExecution" ? <code>{shortCmd(it.command)}</code> : it.type === "fileChange" ? "正在修改文件…" : `${it.type}…`}
             </div>
           ))}
         </div>
@@ -231,9 +243,9 @@ function TurnView({ turn, items, pending, taskId, live }: { turn: Turn; items: T
         )}
       {isLive && deltas.length === 0 && runningItems.length === 0 && <div className="working"><span className="shimmer">正在工作…</span></div>}
       <div className={"turn-foot " + turn.status}>
-        {turn.status === "completed" && `✓ 完成${dur !== null ? ` · ${fmtDur(dur)}` : ""}`}
-        {turn.status === "failed" && `✕ 失败：${turn.failure_message ?? ""}`}
-        {turn.status === "interrupted" && `■ 已停止${turn.failure_message ? `：${turn.failure_message}` : ""}`}
+        {turn.status === "completed" && <><Icon name="check" size={12} />完成{dur !== null && ` · ${fmtDur(dur)}`}</>}
+        {turn.status === "failed" && <><Icon name="x" size={12} />失败：{turn.failure_message ?? ""}</>}
+        {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
       </div>
       <span className="hidden">{taskId}</span>
     </div>
@@ -253,8 +265,8 @@ function ToolGroup({ items }: { items: TurnItem[] }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="tgroup">
-      <button className="tgroup-h" onClick={() => setOpen(!open)}>
-        <span className="chev">{open ? "▾" : "▸"}</span> {groupSummary(items)}
+      <button className="tgroup-h" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name="chevron" size={12} className="chev" />{groupSummary(items)}
       </button>
       {open && <div className="tgroup-b">{items.map((i) => <ToolItem key={i.id} item={i} />)}</div>}
     </div>
@@ -270,8 +282,8 @@ function ToolItem({ item }: { item: TurnItem }) {
     return (
       <div className="titem">
         <button className="titem-h" onClick={() => setOpen(!open)}>
-          <span className={failed ? "bad" : "ok"}>{failed ? "✕" : "✓"}</span> <code>{shortCmd(p.command)}</code>
-          {p.durationMs != null && <span className="muted small"> {Math.round(p.durationMs / 100) / 10}s</span>}
+          <Icon name={failed ? "x" : "terminal"} size={14} className={failed ? "bad" : ""} /><code>{shortCmd(p.command)}</code>
+          {p.durationMs != null && <span className="titem-m">{Math.round(p.durationMs / 100) / 10}s</span>}
         </button>
         {open && <pre className="out">{p.aggregatedOutput || "（无输出）"}</pre>}
       </div>
@@ -283,7 +295,7 @@ function ToolItem({ item }: { item: TurnItem }) {
         {(p.changes ?? []).map((c: any) => (
           <details key={c.path}>
             <summary>
-              <span className="ok">✎</span> {c.kind?.type === "add" ? "新增" : c.kind?.type === "delete" ? "删除" : "修改"} <code>{c.path}</code>
+              <Icon name="pencil" size={14} />{c.kind?.type === "add" ? "新增" : c.kind?.type === "delete" ? "删除" : "修改"}<code>{c.path}</code>
             </summary>
             <DiffView diff={c.diff ?? ""} />
           </details>
@@ -295,7 +307,7 @@ function ToolItem({ item }: { item: TurnItem }) {
   return (
     <div className="titem">
       <button className="titem-h" onClick={() => setOpen(!open)}>
-        <span className="ok">⚙</span> {label}
+        <Icon name={p.type === "webSearch" ? "search" : "tool"} size={14} /><span>{label}</span>
       </button>
       {open && <pre className="out">{JSON.stringify(p, null, 2).slice(0, 8000)}</pre>}
     </div>
@@ -308,8 +320,8 @@ function PlanView({ plan }: { plan: any[] }) {
     <div className="todo">
       {plan.map((s, i) => (
         <div key={i} className={"todo-i " + s.status}>
-          <span className="todo-mark">{s.status === "completed" ? "✓" : s.status === "inProgress" ? "◐" : "○"}</span>
-          {s.step}
+          <span className="todo-mark">{s.status === "inProgress" ? <span className="spin" /> : <Icon name={s.status === "completed" ? "checkCircle" : "circle"} />}</span>
+          <span>{s.step}</span>
         </div>
       ))}
     </div>
@@ -337,7 +349,7 @@ function ItemView({ item, pending, resolved }: { item: TurnItem; pending: Set<st
     case "approval_request":
       return <ApprovalCard payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
     case "error":
-      return <div className="err-card">⚠ {p?.error?.message ?? p?.message ?? JSON.stringify(p).slice(0, 400)}</div>;
+      return <div className="err-card"><Icon name="alert" /><span>{p?.error?.message ?? p?.message ?? JSON.stringify(p).slice(0, 400)}</span></div>;
     case "notice":
       if (p.type === "approvalResolved") return null;
       return <div className="notice">{p.text ?? p.type}</div>;
@@ -365,7 +377,7 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   };
   return (
     <div className={"approval" + (active ? " active" : "")}>
-      <div className="approval-h">{isCmd ? "请求执行命令" : payload.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限"}</div>
+      <div className="approval-h"><Icon name="shield" />{isCmd ? "请求执行命令" : payload.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限"}</div>
       {isCmd && <pre className="out">{params.command}</pre>}
       {isPermissions && <pre className="out">{JSON.stringify(params.permissions ?? {}, null, 2)}</pre>}
       {params.reason && <div className="muted small">原因：{params.reason}</div>}
@@ -386,6 +398,20 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
 function Composer({ taskId, running }: { taskId: string; running: boolean }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const dock = useRef<HTMLDivElement>(null);
+  // 输入框悬浮在对话之上：把实时高度写给滚动区做底部留白
+  useLayoutEffect(() => {
+    const el = dock.current!;
+    const body = el.parentElement!;
+    const ro = new ResizeObserver(() => {
+      const sc = body.querySelector<HTMLElement>(".cscroll");
+      const atEnd = sc && sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80;
+      body.style.setProperty("--dock-h", `${el.offsetHeight}px`);
+      if (sc && atEnd) sc.scrollTop = sc.scrollHeight;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const send = async (intent?: string) => {
     const t = text.trim();
     if (!t || busy) return;
@@ -400,8 +426,8 @@ function Composer({ taskId, running }: { taskId: string; running: boolean }) {
     }
   };
   return (
-    <div className="cmp-dock">
-      <div className="cmp">
+    <div className="cmp-dock" ref={dock}>
+      <div className="cmp glass">
         <textarea
           value={text}
           placeholder={running ? "运行中：输入纠偏指令，Enter 发送（不打断当前回合）" : "继续追问或补充需求，Enter 发送，Shift+Enter 换行"}
@@ -415,15 +441,15 @@ function Composer({ taskId, running }: { taskId: string; running: boolean }) {
           rows={Math.min(8, Math.max(2, text.split("\n").length))}
         />
         <div className="cmp-bar">
-          <span className="muted small">{running ? "纠偏会注入当前回合" : "追问会在同一会话中开启新回合"}</span>
+          <span className="hint">{running ? "纠偏会注入当前回合" : "追问会在同一会话中开启新回合"}</span>
           <div className="spacer" />
           {running && (
-            <button className="btn small" onClick={() => api.interrupt(taskId).catch(toastError)}>
-              停止
+            <button className="btn send" title="停止" aria-label="停止" onClick={() => api.interrupt(taskId).catch(toastError)}>
+              <Icon name="stop" size={14} />
             </button>
           )}
-          <button className="btn primary small" disabled={!text.trim() || busy} onClick={() => send()}>
-            {running ? "纠偏" : "发送"}
+          <button className="btn primary send" title={running ? "纠偏" : "发送"} aria-label={running ? "纠偏" : "发送"} disabled={!text.trim() || busy} onClick={() => send()}>
+            <Icon name="arrowUp" />
           </button>
         </div>
       </div>
@@ -480,7 +506,7 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
           {findings.length > 0 && (
             <ul className="findings">
               {findings.map((f, i) => (
-                <li key={i} className={f.level}>{f.level === "block" ? "⛔" : "⚠"} {f.message}</li>
+                <li key={i} className={f.level}><Icon name={f.level === "block" ? "x" : "alert"} size={14} />{f.message}</li>
               ))}
             </ul>
           )}
@@ -504,13 +530,13 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
         <b>改动</b>
         {files && <span className="muted small">{files.length} 个文件 <span className="add">+{total[0]}</span> <span className="del">-{total[1]}</span></span>}
         <div className="spacer" />
-        <button className="btn small" onClick={load}>刷新</button>
-        <button className="btn small" onClick={onClose}>✕</button>
+        <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={load}><Icon name="refresh" /></button>
+        <button className="btn icon ghost" title="关闭" aria-label="关闭改动面板" onClick={onClose}><Icon name="x" /></button>
       </div>
       {session.workspace_mode !== "in_place" && (
         <div className="sp-actions">
-          <button className="btn small" disabled={!files?.length} onClick={commit}>提交改动</button>
-          {session.workspace_mode === "worktree" && <button className="btn small" onClick={merge}>合并到主检出…</button>}
+          <button className="btn small" disabled={!files?.length} onClick={commit}><Icon name="check" size={14} />提交改动</button>
+          {session.workspace_mode === "worktree" && <button className="btn small" onClick={merge}><Icon name="merge" size={14} />合并到主检出…</button>}
         </div>
       )}
       {error && <div className="muted pad">{error}</div>}

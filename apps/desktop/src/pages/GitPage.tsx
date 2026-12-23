@@ -5,8 +5,11 @@ import { confirmDialog, promptDialog } from "../components/Modals";
 import { Dialog } from "../components/Dialog";
 import { DiffView } from "../components/DiffView";
 import { addProjectFlow } from "./NewTaskPage";
+import { Icon } from "../components/Icon";
+import { Select } from "../components/Select";
+import { Toolbar } from "../components/Toolbar";
 
-const COLORS = ["#4a66ff", "#17924f", "#d0700a", "#b04ad6", "#d7333f", "#0e9bb0", "#8a6d3b"];
+const COLORS = ["#7f95ff", "#4cc38a", "#e2a04f", "#bd8cf2", "#ee7c86", "#4bb8cc", "#b9a37c"];
 const LANE_W = 14;
 const ROW_H = 30;
 
@@ -55,14 +58,16 @@ function GraphCell({ row, width }: { row: GraphRow; width: number }) {
   const mid = ROW_H / 2;
   return (
     <svg width={width} height={ROW_H} className="graph">
-      {row.before.map((h, i) => h && <line key={"b" + i} x1={x(i)} y1={0} x2={x(i)} y2={mid} stroke={COLORS[i % COLORS.length]} strokeWidth={2} />)}
+      {row.before.map((h, i) => h && (i !== row.lane && h === row.before[row.lane]
+        ? <path key={"b" + i} d={`M${x(i)} 0 C ${x(i)} ${mid}, ${x(row.lane)} 0, ${x(row.lane)} ${mid}`} stroke={COLORS[i % COLORS.length]} strokeWidth={1.6} fill="none" />
+        : <line key={"b" + i} x1={x(i)} y1={0} x2={x(i)} y2={mid} stroke={COLORS[i % COLORS.length]} strokeWidth={1.6} />))}
       {row.after.map((h, i) =>
-        h && !row.parentLanes.includes(i) ? <line key={"a" + i} x1={x(i)} y1={mid} x2={x(i)} y2={ROW_H} stroke={COLORS[i % COLORS.length]} strokeWidth={2} /> : null,
+        h && !row.parentLanes.includes(i) ? <line key={"a" + i} x1={x(i)} y1={mid} x2={x(i)} y2={ROW_H} stroke={COLORS[i % COLORS.length]} strokeWidth={1.6} /> : null,
       )}
       {row.parentLanes.map((l, i) => (
-        <path key={"p" + i} d={`M${x(row.lane)} ${mid} C ${x(row.lane)} ${ROW_H}, ${x(l)} ${mid}, ${x(l)} ${ROW_H}`} stroke={COLORS[l % COLORS.length]} strokeWidth={2} fill="none" />
+        <path key={"p" + i} d={`M${x(row.lane)} ${mid} C ${x(row.lane)} ${ROW_H}, ${x(l)} ${mid}, ${x(l)} ${ROW_H}`} stroke={COLORS[l % COLORS.length]} strokeWidth={1.6} fill="none" />
       ))}
-      <circle cx={x(row.lane)} cy={mid} r={4.5} fill={COLORS[row.lane % COLORS.length]} stroke="var(--win)" strokeWidth={1.5} />
+      <circle cx={x(row.lane)} cy={mid} r={4} fill={COLORS[row.lane % COLORS.length]} stroke="var(--win)" strokeWidth={2} />
     </svg>
   );
 }
@@ -132,9 +137,9 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       <div>
         <p>执行 <code>git merge --no-ff {b.name}</code>。合并前自动创建撤销点，完成后可一键撤销。</p>
         {findings.length > 0 ? (
-          <ul className="findings">{findings.map((f, i) => <li key={i} className={f.level}>{f.level === "block" ? "⛔" : "⚠"} {f.message}</li>)}</ul>
+          <ul className="findings">{findings.map((f, i) => <li key={i} className={f.level}><Icon name={f.level === "block" ? "x" : "alert"} size={14} />{f.message}</li>)}</ul>
         ) : (
-          <p className="ok">✓ 合并前钩子检查通过</p>
+          <p className="ok iconline"><Icon name="checkCircle" />合并前钩子检查通过</p>
         )}
       </div>,
       { okText: blocked ? "仍然合并" : "合并", danger: blocked },
@@ -146,17 +151,15 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const st = ov?.status;
   const local = ov?.branches.filter((b) => !b.remote) ?? [];
   const remote = ov?.branches.filter((b) => b.remote) ?? [];
+  const remoteNames = new Set(remote.map((b) => b.name));
 
   return (
     <div className="page gitpage">
-      <div className="ctool" data-tauri-drag-region>
-        <div className="ctool-title">代码与分支</div>
-        <select value={pid} onChange={(e) => setPid(e.target.value)}>
-          {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>
+      <Toolbar title="代码与分支">
+        <Select label="项目" icon="folder" value={pid} onChange={setPid} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
         <div className="spacer" data-tauri-drag-region />
         <button className="btn small" disabled={busy || !ov} onClick={() => run("获取远程", { op: "fetch" })}>获取</button>
-        <button className="btn small" disabled={busy || !ov} onClick={() => run("拉取", { op: "pull" })}>拉取</button>
+        <button className="btn small" disabled={busy || !ov} onClick={() => run("拉取", { op: "pull" })}><Icon name="arrowDown" size={14} />拉取</button>
         <button
           className="btn small"
           disabled={busy || !ov}
@@ -164,33 +167,34 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
             if (await confirmDialog("推送到远程", <p>将当前分支 <code>{st?.branch}</code> 推送到 origin（git push -u）。</p>, { okText: "推送" })) run("推送", { op: "push" });
           }}
         >
-          推送
+          <Icon name="arrowUp" size={14} />推送
         </button>
-        <button className="btn small" onClick={load}>刷新</button>
-      </div>
+        <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={load}><Icon name="refresh" /></button>
+      </Toolbar>
       {projects.length === 0 ? (
         <div className="center">
+          <Icon name="branch" size={28} className="empty-i" />
           <p className="muted">还没有绑定仓库</p>
           <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setPid(id); }}>添加项目…</button>
         </div>
       ) : error ? (
-        <div className="pad muted">{error}</div>
+        <div className="center muted"><Icon name="alert" size={24} className="empty-i" />{error}</div>
       ) : !ov ? (
         <div className="center muted">加载中…</div>
       ) : (
         <div className="git-body">
           <div className="git-side">
             <div className="git-status">
-              <div><b>{st?.branch ?? "（游离 HEAD）"}</b></div>
+              <div className="git-head"><Icon name="branch" /><b>{st?.branch ?? "（游离 HEAD）"}</b></div>
               <div className="muted small">
                 {st?.upstream ? `${st.upstream} · ↑${st.ahead} ↓${st.behind}` : "无上游分支"}
               </div>
-              <div className="muted small">
-                暂存 {st?.staged} · 未暂存 {st?.unstaged} · 未跟踪 {st?.untracked}
+              <div className="git-counts">
+                <span><b>{st?.staged}</b>暂存</span><span><b>{st?.unstaged}</b>未暂存</span><span><b>{st?.untracked}</b>未跟踪</span>
               </div>
               {st?.merging && (
                 <div className="banner warn small">
-                  合并进行中{st.conflicted.length ? `，冲突：${st.conflicted.join(", ")}` : ""}
+                  <span className="banner-t">合并进行中{st.conflicted.length ? `，冲突：${st.conflicted.join(", ")}` : ""}</span>
                   <button className="btn small" onClick={() => run("中止合并", { op: "merge_abort" })}>中止合并</button>
                 </div>
               )}
@@ -211,7 +215,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
             </div>
             {lastUndo?.target === target && (
               <div className="banner info small">
-                {lastUndo.label} 可撤销
+                <span className="banner-t">{lastUndo.label} 可撤销</span>
                 <button
                   className="btn small"
                   onClick={async () => {
@@ -232,21 +236,23 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
               本地分支 <span className="sec-n">{local.length}</span>
               <div className="spacer" />
               <button
-                className="link small"
+                className="btn icon ghost mini"
+                title="新建分支"
+                aria-label="新建分支"
                 onClick={async () => {
                   const n = await promptDialog("新建分支（基于当前 HEAD）", "feat/");
                   if (n) run("新建分支", { op: "create_branch", name: n });
                 }}
               >
-                ＋新建
+                <Icon name="plus" size={14} />
               </button>
             </div>
             {local.map((b) => <BranchRow key={b.name} b={b} busy={busy} onView={() => setRev(b.name)} onCheckout={() => run(`切换到 ${b.name}`, { op: "checkout", branch: b.name })} onMerge={() => merge(b)} onDelete={async () => {
               if (await confirmDialog(`删除分支 ${b.name}`, <p>删除前会记录撤销点，可恢复。未合并的分支需强制删除。</p>, { danger: true, okText: "删除" })) run(`删除 ${b.name}`, { op: "delete_branch", branch: b.name, force: false });
             }} />)}
-            <div className="sec-h clickable" onClick={() => setShowRemote(!showRemote)}>
-              远程分支 <span className="sec-n">{remote.length}</span> <span className="chev">{showRemote ? "▾" : "▸"}</span>
-            </div>
+            <button className="sec-h clickable" aria-expanded={showRemote} onClick={() => setShowRemote(!showRemote)}>
+              远程分支 <span className="sec-n">{remote.length}</span><Icon name="chevron" size={12} className="chev" />
+            </button>
             {showRemote && remote.map((b) => <BranchRow key={b.name} b={b} busy={busy} onView={() => setRev(b.name)} onCheckout={() => run(`检出 ${b.name}`, { op: "checkout", branch: b.name })} onMerge={() => merge(b)} />)}
           </div>
           <div className="git-log">
@@ -259,7 +265,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
                 <div key={c.hash} className="git-row" onClick={() => setShowCommit(c)}>
                   <GraphCell row={graph.rows[i]} width={graph.width} />
                   <div className="git-subj">
-                    {c.refs.map((r) => <span key={r} className={"ref" + (r.startsWith("tag:") ? " tag" : r.includes("/") && !r.startsWith("devpulse/") ? " remote" : "")}>{r.replace("tag: ", "🏷 ")}</span>)}
+                    {c.refs.map((r) => <span key={r} className={"ref" + (r.startsWith("tag:") ? " tag" : remoteNames.has(r) || r.startsWith("origin/") ? " remote" : "")}>{r.replace("tag: ", "")}</span>)}
                     {c.subject}
                   </div>
                   <div className="git-meta muted small">{c.author}</div>
@@ -280,15 +286,15 @@ function BranchRow({ b, busy, onView, onCheckout, onMerge, onDelete }: { b: Bran
   return (
     <div className={"branch" + (b.current ? " cur" : "")}>
       <button className="branch-n" onClick={onView} title={b.subject}>
-        {b.current && "● "}
-        {b.name}
-        {(b.ahead > 0 || b.behind > 0) && <span className="muted small"> ↑{b.ahead} ↓{b.behind}</span>}
+        <Icon name={b.current ? "check" : "branch"} size={14} />
+        <span>{b.name}</span>
+        {(b.ahead > 0 || b.behind > 0) && <small>↑{b.ahead} ↓{b.behind}</small>}
       </button>
       {!b.current && (
         <span className="branch-a">
-          <button className="link small" disabled={busy} onClick={onCheckout}>切换</button>
-          <button className="link small" disabled={busy} onClick={onMerge}>合并到当前</button>
-          {onDelete && <button className="link small danger" disabled={busy} onClick={onDelete}>删除</button>}
+          <button className="btn icon ghost mini" title="切换到该分支" aria-label={`切换到 ${b.name}`} disabled={busy} onClick={onCheckout}><Icon name="swap" size={14} /></button>
+          <button className="btn icon ghost mini" title="合并到当前分支" aria-label={`合并 ${b.name} 到当前分支`} disabled={busy} onClick={onMerge}><Icon name="merge" size={14} /></button>
+          {onDelete && <button className="btn icon ghost mini danger" title="删除分支" aria-label={`删除 ${b.name}`} disabled={busy} onClick={onDelete}><Icon name="trash" size={14} /></button>}
         </span>
       )}
     </div>

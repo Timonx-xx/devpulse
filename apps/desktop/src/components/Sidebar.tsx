@@ -1,7 +1,11 @@
 import { useMemo, useState } from "react";
-import { api, type Task } from "../api";
+import { api, timeAgo, type Task } from "../api";
 import { actions, toast, toastError, useStore, type View } from "../store";
+import { clampSide, layout, sideHidden, SIDE, useLayout } from "../layout";
+import { Icon, type IconName } from "./Icon";
+import { Menu, MenuItem } from "./Menu";
 import { confirmDialog, promptDialog } from "./Modals";
+import { SideToggle } from "./Toolbar";
 
 type Bucket = "pinned" | "attention" | "active" | "done" | "archived";
 const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", attention: "待处理", active: "进行中", done: "已完成", archived: "已归档" };
@@ -23,6 +27,8 @@ export function Sidebar() {
   const [doneExpanded, setDoneExpanded] = useState(false);
   const [menu, setMenu] = useState<{ task: Task; x: number; y: number } | null>(null);
   const [filter, setFilter] = useState("");
+  const hidden = useLayout(sideHidden);
+  const peek = useLayout((l) => l.peek);
 
   const groups = useMemo(() => {
     const g: Record<Bucket, Task[]> = { pinned: [], attention: [], active: [], done: [], archived: [] };
@@ -37,29 +43,37 @@ export function Sidebar() {
   }, [tasks, filter]);
 
   const isSel = (v: View) => JSON.stringify(v) === JSON.stringify(view);
-  const nav = (v: View, label: string, icon: string, dot?: boolean) => (
-    <button className={"nav" + (isSel(v) ? " sel" : "")} onClick={() => actions.go(v)}>
-      <span className="nav-i">{icon}</span>
-      {label}
+  const nav = (v: View, label: string, icon: IconName, dot?: boolean) => (
+    <button className={"nav" + (isSel(v) ? " sel" : "")} aria-current={isSel(v) ? "page" : undefined} onClick={() => actions.go(v)}>
+      <Icon name={icon} />
+      <span className="nav-l">{label}</span>
       {dot && <span className="dot dot-w" />}
     </button>
   );
   const projectName = (id: string | null) => projects.find((p) => p.id === id)?.name;
 
   return (
-    <aside className="side">
-      <div className="side-drag" data-tauri-drag-region />
+    <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "")} inert={hidden && !peek}>
+      <div className="side-drag" data-tauri-drag-region>
+        <span className="side-brand" data-tauri-drag-region>DevPulse</span>
+        <SideToggle />
+      </div>
       <div className="side-top">
-        <button className="btn primary block" onClick={() => actions.go({ kind: "new" })}>
-          ＋ 新任务
-        </button>
         <div className="nav-list">
-          {nav({ kind: "overview" }, "概览", "◎", groups.attention.length > 0)}
-          {nav({ kind: "git" }, "代码与分支", "⑂")}
-          {nav({ kind: "docs" }, "项目百科", "▤")}
-          {nav({ kind: "team" }, "团队", "☷")}
+          <button className={"nav" + (view.kind === "new" ? " sel" : "")} onClick={() => actions.go({ kind: "new" })}>
+            <Icon name="compose" />
+            <span className="nav-l">新任务</span>
+          </button>
+          {nav({ kind: "overview" }, "概览", "overview", groups.attention.length > 0)}
+          {nav({ kind: "git" }, "代码与分支", "branch")}
+          {nav({ kind: "docs" }, "项目百科", "book")}
+          {nav({ kind: "team" }, "团队", "team")}
         </div>
-        <input className="side-filter" placeholder="筛选任务…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <label className="side-filter">
+          <Icon name="search" size={14} />
+          <input placeholder="筛选任务" aria-label="筛选任务" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          {filter && <button aria-label="清空筛选" onClick={() => setFilter("")}><Icon name="x" size={12} /></button>}
+        </label>
       </div>
       <div className="side-scroll">
         {ORDER.map((b) => {
@@ -78,7 +92,10 @@ export function Sidebar() {
                 <div
                   key={t.id}
                   className={"row" + (view.kind === "task" && view.id === t.id ? " sel" : "")}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => actions.go({ kind: "task", id: t.id })}
+                  onKeyDown={(e) => { if (e.key === "Enter") actions.go({ kind: "task", id: t.id }); }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setMenu({ task: t, x: e.clientX, y: e.clientY });
@@ -90,7 +107,7 @@ export function Sidebar() {
                       {t.scratch && <span className="tag">临时</span>}
                       {t.title}
                     </div>
-                    <div className="row-s">{t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务"}</div>
+                    <div className="row-s">{t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务"} · {timeAgo(t.last_activity_at)}</div>
                   </div>
                   <div className="row-ind">
                     {t.status === "active" && !t.archived_at && <span className="run-dots"><i /><i /><i /></span>}
@@ -100,19 +117,19 @@ export function Sidebar() {
                 </div>
               ))}
               {b === "done" && list.length > DONE_LIMIT && (
-                <button className="link small" onClick={() => setDoneExpanded(!doneExpanded)}>
+                <button className="side-more" onClick={() => setDoneExpanded(!doneExpanded)}>
                   {doneExpanded ? "收起" : `显示更多（${list.length - DONE_LIMIT}）`}
                 </button>
               )}
             </div>
           );
         })}
-        <button className="link small pad" onClick={() => setShowArchived(!showArchived)}>
+        <button className="side-more" onClick={() => setShowArchived(!showArchived)}>
           {showArchived ? "隐藏已归档" : "显示已归档"}
         </button>
       </div>
       <div className="side-foot">
-        {nav({ kind: "settings" }, "设置", "⚙")}
+        {nav({ kind: "settings" }, "设置", "gear")}
       </div>
       {menu && <TaskMenu {...menu} onClose={() => setMenu(null)} />}
     </aside>
@@ -129,19 +146,20 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
     }
   };
   return (
-    <div className="menu-scrim" onMouseDown={onClose}>
-      <div className="menu" style={{ left: x, top: y }} onMouseDown={(e) => e.stopPropagation()}>
-        <button onClick={run(() => api.updateTask(task.id, { op: "pin", pinned: !task.pinned }))}>{task.pinned ? "取消置顶" : "置顶"}</button>
-        <button
+    <Menu anchor={{ x, y }} onClose={onClose}>
+        <MenuItem icon="pin" onClick={run(() => api.updateTask(task.id, { op: "pin", pinned: !task.pinned }))}>{task.pinned ? "取消置顶" : "置顶"}</MenuItem>
+        <MenuItem
+          icon="pencil"
           onClick={run(async () => {
             const title = await promptDialog("重命名任务", task.title);
             if (title) await api.updateTask(task.id, { op: "rename", title });
           })}
         >
           重命名
-        </button>
-        {task.status !== "done" && <button onClick={run(() => api.updateTask(task.id, { op: "status", status: "done" }))}>标记完成</button>}
-        <button
+        </MenuItem>
+        {task.status !== "done" && <MenuItem icon="checkCircle" onClick={run(() => api.updateTask(task.id, { op: "status", status: "done" }))}>标记完成</MenuItem>}
+        <MenuItem
+          icon="archive"
           onClick={run(async () => {
             await api.updateTask(task.id, { op: "archive", archived: !task.archived_at });
             if (!task.archived_at) {
@@ -150,10 +168,11 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
           })}
         >
           {task.archived_at ? "取消归档" : "归档"}
-        </button>
+        </MenuItem>
         <hr />
-        <button
-          className="danger"
+        <MenuItem
+          icon="trash"
+          danger
           onClick={run(async () => {
             const msg = task.scratch ? "关闭临时会话将删除其临时目录与全部记录，确定？" : "删除任务？隔离工作区若无未提交改动会一并释放（分支保留）。";
             if (!(await confirmDialog(task.scratch ? "关闭临时会话" : "删除任务", msg, { danger: true, okText: task.scratch ? "关闭并清理" : "删除" }))) return;
@@ -162,8 +181,47 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
           })}
         >
           {task.scratch ? "关闭并清理" : "删除"}
-        </button>
-      </div>
-    </div>
+        </MenuItem>
+    </Menu>
+  );
+}
+
+/** 左栏拖拽手柄：拖动时只改 CSS 变量，松手才提交；双击还原，方向键微调。 */
+export function SideResizer() {
+  const width = useLayout((l) => l.width);
+  const hidden = useLayout(sideHidden);
+  if (hidden) return null;
+  return (
+    <div
+      className="side-resizer" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" tabIndex={0}
+      aria-valuenow={width} aria-valuemin={SIDE.min} aria-valuemax={SIDE.max}
+      onDoubleClick={() => layout.setWidth(SIDE.def)}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 32 : 16;
+        if (e.key === "ArrowLeft") layout.setWidth(width - step);
+        else if (e.key === "ArrowRight") layout.setWidth(width + step);
+        else if (e.key === "Home") layout.setWidth(SIDE.min);
+        else if (e.key === "End") layout.setWidth(SIDE.max);
+      }}
+      onPointerDown={(e) => {
+        const el = e.currentTarget;
+        const root = el.parentElement!;
+        const x0 = e.clientX;
+        let next = width;
+        el.setPointerCapture(e.pointerId);
+        root.classList.add("resizing");
+        const move = (ev: PointerEvent) => {
+          next = clampSide(width + ev.clientX - x0);
+          root.style.setProperty("--side-w", `${next}px`);
+        };
+        const end = () => {
+          el.removeEventListener("pointermove", move);
+          root.classList.remove("resizing");
+          if (next !== width) layout.setWidth(next);
+        };
+        el.addEventListener("pointermove", move);
+        el.addEventListener("lostpointercapture", end, { once: true });
+      }}
+    />
   );
 }

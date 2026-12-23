@@ -43,7 +43,7 @@ export function SyncSection() {
               <dd>{Object.entries(st.devices).map(([id, d]) => <div key={id}>{d.name || id}<span className="muted small"> · 推送于 {timeAgo(d.last_push_at)}</span></div>)}
                 {Object.keys(st.devices).length === 0 && <span className="muted">暂无</span>}</dd>
             </dl>
-            {st.last_error && <p className="small">最近一次失败：{st.last_error}</p>}
+            {st.last_error && <p className="small bad">最近一次失败：{st.last_error}</p>}
             <button className="btn small" disabled={busy} onClick={() => run(syncNow)}>{busy ? "同步中…" : "立即同步"}</button>{" "}
             <button className="link small danger" disabled={busy} onClick={async () => {
               if (await confirmDialog("停用多设备同步", <p>仅停用本机同步；远端仓库和已同步的任务状态都会保留。</p>, { danger: true, okText: "停用" })) run(api.syncDisable);
@@ -52,12 +52,12 @@ export function SyncSection() {
         ) : (
           <>
             <label className="field">私有仓库地址
-              <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="git@github.com:<owner>/devpulse-sync.git" />
+              <input className="input" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="git@github.com:<owner>/devpulse-sync.git" />
             </label>
             <label className="field">本机名称（会显示在其他设备上）
-              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：书房主机" />
+              <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：书房主机" />
             </label>
-            <button className="btn small" disabled={busy || !url.trim()} onClick={() => run(async () => { await api.syncConfigure(url, name); await syncNow(); })}>
+            <button className="btn small primary" disabled={busy || !url.trim()} onClick={() => run(async () => { await api.syncConfigure(url, name); await syncNow(); })}>
               {busy ? "正在验证…" : "启用同步"}
             </button>
           </>

@@ -80,7 +80,11 @@ let toastSeq = 1;
 export function toast(title: string, body?: string, level = "info", taskId?: string) {
   const id = toastSeq++;
   set((s) => ({ toasts: [...s.toasts, { id, title, body, level, taskId }].slice(-4) }));
-  setTimeout(() => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), level === "error" ? 9000 : 5000);
+  setTimeout(() => dismissToast(id), level === "error" ? 9000 : 5000);
+}
+
+export function dismissToast(id: number) {
+  set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
 }
 
 export function toastError(e: unknown, title = "操作失败") {

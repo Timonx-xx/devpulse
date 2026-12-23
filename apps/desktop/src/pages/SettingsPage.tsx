@@ -4,6 +4,8 @@ import { toast, toastError, useStore, actions } from "../store";
 import { confirmDialog } from "../components/Modals";
 import { addProjectFlow } from "./NewTaskPage";
 import { SyncSection } from "./SyncSection";
+import { Icon } from "../components/Icon";
+import { Toolbar } from "../components/Toolbar";
 
 export function SettingsPage() {
   const projects = useStore((s) => s.projects);
@@ -32,13 +34,13 @@ export function SettingsPage() {
 
   return (
     <div className="page">
-      <div className="ctool" data-tauri-drag-region><div className="ctool-title">设置</div></div>
+      <Toolbar title="设置" />
       <div className="page-body narrow">
         <h3>执行引擎（codex）</h3>
         <div className="card">
           {probing ? <p className="muted">检测中…</p> : probe && (
             <dl className="kv">
-              <dt>状态</dt><dd>{probe.found && probe.app_server_ok && probe.logged_in ? <span className="ok">✓ 可用</span> : <span className="bad">✕ {probe.error ?? (probe.found ? "未登录" : "未安装")}</span>}</dd>
+              <dt>状态</dt><dd>{probe.found && probe.app_server_ok && probe.logged_in ? <span className="pill s-done">可用</span> : <span className="bad">{probe.error ?? (probe.found ? "未登录" : "未安装")}</span>}</dd>
               <dt>版本</dt><dd>{probe.version ?? "—"}</dd>
               <dt>路径</dt><dd><code className="small">{probe.binary_path ?? "—"}</code>{probe.native ? "（原生二进制）" : ""}</dd>
               <dt>账号</dt><dd>{probe.account_type ?? "—"} {probe.plan_type ?? ""}（复用本机官方登录，不读取凭据）</dd>
@@ -49,15 +51,15 @@ export function SettingsPage() {
         {s && (
           <>
             <h3>权限档位</h3>
-            <div className="card">
+            <div className="card radios">
               {([
                 ["supervised", "严格监督", "命令与改动执行前都需你审批"],
                 ["auto", "自动（推荐）", "工作区内自动执行，越界（联网、写工作区外）时请求审批"],
                 ["full_access", "完全放开", "不审批、不沙箱。仅在可信环境使用"],
               ] as const).map(([v, label, desc]) => (
-                <label key={v} className="radio">
+                <label key={v} className={"radio" + (s.mode === v ? " on" : "")}>
                   <input type="radio" checked={s.mode === v} onChange={() => save({ ...s, mode: v })} />
-                  <b>{label}</b> <span className="muted small">{desc}</span>
+                  <span><b>{label}</b><small>{desc}</small></span>
                 </label>
               ))}
               <label className="field">模型（留空使用 codex 默认）
@@ -67,7 +69,7 @@ export function SettingsPage() {
             <h3>内置提示词与团队规范</h3>
             <div className="card">
               <p className="muted small">每次派活自动注入：Git 规范、文档规范（docs/ 为百科信息源）与工作方式；项目内 AGENTS.md 由 codex 自动读取且优先。</p>
-              <button className="link small" onClick={() => setShowPrompt(!showPrompt)}>{showPrompt ? "收起内置提示词" : "查看内置提示词"}</button>
+              <button className="btn small" onClick={() => setShowPrompt(!showPrompt)}>{showPrompt ? "收起内置提示词" : "查看内置提示词"}</button>
               {showPrompt && <pre className="out">{prompt}</pre>}
               <label className="field">补充规范（追加到内置提示词之后）
                 <textarea className="input" rows={5} value={s.extra_instructions ?? ""} onChange={(e) => setS({ ...s, extra_instructions: e.target.value || null })} onBlur={() => save(s)} placeholder="例如：所有接口变更需同步 contracts/；测试命令 pnpm test" />
@@ -79,7 +81,8 @@ export function SettingsPage() {
         <div className="card">
           {projects.map((p) => (
             <div key={p.id} className="proj-row">
-              <div><b>{p.name}</b><div className="muted small">{p.local_path}{p.remote_url ? ` · ${p.remote_url}` : ""}</div></div>
+              <Icon name="folder" />
+              <div className="proj-t"><b>{p.name}</b><div className="muted small">{p.local_path}{p.remote_url ? ` · ${p.remote_url}` : ""}</div></div>
               <button className="link small danger" onClick={async () => {
                 if (await confirmDialog(`移除项目 ${p.name}`, <p>只从 DevPulse 移除登记，不删除任何文件。</p>, { danger: true, okText: "移除" })) {
                   try { await api.removeProject(p.id); actions.refreshProjects(); } catch (e) { toastError(e); }
@@ -87,7 +90,7 @@ export function SettingsPage() {
               }}>移除</button>
             </div>
           ))}
-          <button className="btn small" onClick={addProjectFlow}>添加项目…</button>
+          <button className="btn small" onClick={addProjectFlow}><Icon name="plus" size={14} />添加项目…</button>
         </div>
         <SyncSection />
         <h3>关于</h3>

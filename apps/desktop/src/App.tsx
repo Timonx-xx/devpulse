@@ -1,8 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, onEngineEvent } from "./api";
-import { actions, toast, useStore } from "./store";
-import { Sidebar } from "./components/Sidebar";
+import { actions, dismissToast, toast, useStore } from "./store";
+import { layout, sideHidden, useLayout } from "./layout";
+import { Icon } from "./components/Icon";
+import { Sidebar, SideResizer } from "./components/Sidebar";
 import { TaskPage } from "./pages/TaskPage";
 import { NewTaskPage } from "./pages/NewTaskPage";
 import { OverviewPage } from "./pages/OverviewPage";
@@ -16,6 +18,11 @@ export default function App() {
   const view = useStore((s) => s.view);
   const toasts = useStore((s) => s.toasts);
   const engineMessage = useStore((s) => s.engineMessage);
+  const sideW = useLayout((l) => l.width);
+  const hidden = useLayout(sideHidden);
+  const peek = useLayout((l) => l.peek);
+
+  useEffect(() => layout.endPeek(), [view]);
 
   useEffect(() => {
     document.documentElement.dataset.os = navigator.userAgent.includes("Windows") ? "windows" : navigator.userAgent.includes("Mac") ? "mac" : "linux";
@@ -73,18 +80,23 @@ export default function App() {
   }
 
   return (
-    <div className="mainwrap">
+    <div className={"mainwrap" + (hidden ? " no-side" : "")} style={{ "--side-w": `${sideW}px` } as CSSProperties}>
       <Sidebar />
       <section className="content">
-        {engineMessage && <div className="banner warn">{engineMessage}</div>}
+        {engineMessage && <div className="banner warn"><Icon name="alert" />{engineMessage}</div>}
         {page}
       </section>
+      <SideResizer />
+      {hidden && peek && <div className="peek-scrim" onMouseDown={layout.endPeek} />}
       <ModalHost />
       <div className="toasts">
         {toasts.map((t) => (
-          <div key={t.id} className={"toast " + t.level} onClick={() => t.taskId && actions.go({ kind: "task", id: t.taskId })}>
-            <div className="toast-t">{t.title}</div>
-            {t.body && <div className="toast-b">{t.body}</div>}
+          <div key={t.id} role="status" className={"toast glass " + t.level} title={t.taskId ? "打开任务" : "点击关闭"} onClick={() => { dismissToast(t.id); if (t.taskId) actions.go({ kind: "task", id: t.taskId }); }}>
+            <Icon name={t.level === "success" ? "checkCircle" : "alert"} />
+            <div>
+              <div className="toast-t">{t.title}</div>
+              {t.body && <div className="toast-b">{t.body}</div>}
+            </div>
           </div>
         ))}
       </div>

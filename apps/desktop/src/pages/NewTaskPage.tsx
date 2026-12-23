@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, type CodexProbe, type DocsState } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
+import { Icon } from "../components/Icon";
+import { Select } from "../components/Select";
+import { Toolbar } from "../components/Toolbar";
 
 let probeCache: CodexProbe | null = null;
 
@@ -64,20 +67,21 @@ export function NewTaskPage({ initialProject, initialScratch }: { initialProject
 
   return (
     <div className="page newtask">
-      <div className="ctool" data-tauri-drag-region><div className="ctool-title">新任务</div></div>
-      <div className="newtask-body">
+      <Toolbar />
+      <div className="newtask-body" data-tauri-drag-region>
         <h1 className="hero">要做什么？</h1>
         {codexBad && (
           <div className="banner warn">
-            {!probe!.found ? "未检测到 codex。请安装：npm i -g @openai/codex，然后在终端执行 codex login。" : !probe!.logged_in ? "codex 未登录：请在终端执行 codex login（DevPulse 复用本机官方登录，不读取凭据）。" : `codex app-server 不可用：${probe!.error ?? ""}`}
-            <button className="link" onClick={() => { probeCache = null; setProbe(null); api.codexProbe().then((p) => { probeCache = p; setProbe(p); }); }}>重新检测</button>
+            <Icon name="alert" />
+            <span className="banner-t">{!probe!.found ? "未检测到 codex。请安装：npm i -g @openai/codex，然后在终端执行 codex login。" : !probe!.logged_in ? "codex 未登录：请在终端执行 codex login（DevPulse 复用本机官方登录，不读取凭据）。" : `codex app-server 不可用：${probe!.error ?? ""}`}</span>
+            <button className="btn small" onClick={() => { probeCache = null; setProbe(null); api.codexProbe().then((p) => { probeCache = p; setProbe(p); }); }}>重新检测</button>
           </div>
         )}
-        <div className="nt-card">
+        <div className="nt-card glass">
           <textarea
             className="nt-prompt"
             autoFocus
-            placeholder="描述任务，例如：修复登录页在 Safari 下白屏的问题，并补一条回归测试。Ctrl/⌘+Enter 开始"
+            placeholder="描述任务，例如：修复登录页在 Safari 下白屏的问题，并补一条回归测试。"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
@@ -85,32 +89,32 @@ export function NewTaskPage({ initialProject, initialScratch }: { initialProject
             }}
           />
           <div className="nt-bar">
-            <label className="chip">
-              <input type="checkbox" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
-            </label>
             {!scratch && (
               <>
-                <select value={projectId} onChange={(e) => setProjectId(e.target.value)}>
-                  {projects.length === 0 && <option value="">（还没有项目）</option>}
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
-                <button className="btn small" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}>添加项目…</button>
-                <select value={inPlace ? "in_place" : "worktree"} onChange={(e) => setInPlace(e.target.value === "in_place")}>
-                  <option value="worktree">隔离工作区（新分支）</option>
-                  <option value="in_place">直接改项目目录</option>
-                </select>
+                <Select label="项目" icon="folder" value={projectId} onChange={setProjectId} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
+                <button className="btn icon ghost" title="添加项目…" aria-label="添加项目" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}><Icon name="plus" /></button>
+                <Select
+                  label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
+                  options={[
+                    { value: "worktree", label: "隔离工作区", hint: "在新分支中改动，不影响当前检出" },
+                    { value: "in_place", label: "直接改项目目录", hint: "改动立即出现在项目目录里" },
+                  ]}
+                />
               </>
             )}
+            <label className="chip">
+              <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
+            </label>
             <div className="spacer" />
-            <button className="btn primary" disabled={busy || !prompt.trim()} onClick={start}>{busy ? "启动中…" : "开始"}</button>
+            <span className="hint">Ctrl/⌘ Enter</span>
+            <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim()} onClick={start}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
           </div>
         </div>
-        {scratch && <p className="muted small">临时会话在独立临时目录中运行，不进入同步；关闭即删除目录与记录，回合结束后可转为正式任务并保留文件。</p>}
+        {scratch && <p className="nt-note">临时会话在独立临时目录中运行，不进入同步；关闭即删除目录与记录，回合结束后可转为正式任务并保留文件。</p>}
         {docs && !docs.has_docs_dir && (
           <div className="banner info">
-            该项目还没有 <code>docs/</code> 目录。强建议创建：项目百科与概览以 docs 为信息源，派活时 AI 也会按规范维护文档。
+            <Icon name="book" />
+            <span className="banner-t">该项目还没有 <code>docs/</code> 目录。强建议创建：项目百科与概览以 docs 为信息源，派活时 AI 也会按规范维护文档。</span>
             <button className="btn small" onClick={async () => {
               try {
                 const created = await api.scaffoldDocs(projectId);
@@ -121,7 +125,7 @@ export function NewTaskPage({ initialProject, initialScratch }: { initialProject
           </div>
         )}
         {probe && !codexBad && (
-          <p className="muted small">codex {probe.version?.replace("codex-cli ", "")} · {probe.account_type === "chatgpt" ? `ChatGPT ${probe.plan_type ?? ""}` : probe.account_type} · 复用本机官方登录</p>
+          <p className="nt-note"><span className="dot dot-ok" />codex {probe.version?.replace("codex-cli ", "")} · {probe.account_type === "chatgpt" ? `ChatGPT ${probe.plan_type ?? ""}` : probe.account_type} · 复用本机官方登录</p>
         )}
       </div>
     </div>

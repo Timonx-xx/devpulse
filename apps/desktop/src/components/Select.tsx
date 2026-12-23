@@ -1,0 +1,38 @@
+import { useRef, useState } from "react";
+import { Icon, type IconName } from "./Icon";
+import { Menu } from "./Menu";
+
+export interface Option { value: string; label: string; hint?: string }
+
+/** 与深色主题一致的下拉选择，替代系统原生 select。 */
+export function Select({ value, options, onChange, icon, placeholder = "请选择", block, label }: {
+  value: string; options: Option[]; onChange: (v: string) => void; icon?: IconName; placeholder?: string; block?: boolean; label: string;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const cur = options.find((o) => o.value === value);
+  return (
+    <>
+      <button
+        ref={ref} type="button" className={"select" + (block ? " block" : "") + (open ? " open" : "")} disabled={options.length === 0}
+        aria-haspopup="listbox" aria-expanded={open} aria-label={`${label}：${cur?.label ?? placeholder}`} title={label}
+        onClick={(e) => { e.preventDefault(); setOpen(true); }}
+        onKeyDown={(e) => { if (e.key === "ArrowDown") { e.preventDefault(); setOpen(true); } }}
+      >
+        {icon && <Icon name={icon} />}
+        <span className="select-v">{cur?.label ?? placeholder}</span>
+        <Icon name="chevronDown" size={12} className="select-c" />
+      </button>
+      {open && (
+        <Menu role="listbox" anchor={{ el: ref.current!, minWidth: ref.current!.offsetWidth }} onClose={() => setOpen(false)}>
+          {options.map((o) => (
+            <button key={o.value} type="button" role="option" aria-selected={o.value === value} onClick={() => { setOpen(false); onChange(o.value); }}>
+              <Icon name="check" className={o.value === value ? "" : "invisible"} />
+              <span>{o.label}{o.hint && <small>{o.hint}</small>}</span>
+            </button>
+          ))}
+        </Menu>
+      )}
+    </>
+  );
+}

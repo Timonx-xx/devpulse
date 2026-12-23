@@ -1,0 +1,55 @@
+import { useSyncExternalStore } from "react";
+
+/** 左栏布局状态：宽度可拖、可收起；窗口变窄时自动让位，手动呼出时悬浮覆盖。 */
+export const SIDE = { min: 200, max: 420, def: 288 } as const;
+const NARROW = 820;
+/** 改动面板打开时，左栏需要更宽的窗口才能并存。 */
+const NARROW_WITH_PANEL = 1080;
+
+interface Layout { width: number; collapsed: boolean; panel: boolean; peek: boolean; win: number }
+
+export const clampSide = (w: number) => Math.round(Math.min(SIDE.max, Math.max(SIDE.min, w)));
+
+let st: Layout = {
+  width: clampSide(Number(localStorage.getItem("dp.sideWidth")) || SIDE.def),
+  collapsed: localStorage.getItem("dp.sideCollapsed") === "1",
+  panel: false,
+  peek: false,
+  win: window.innerWidth,
+};
+const subs = new Set<() => void>();
+function set(p: Partial<Layout>) {
+  st = { ...st, ...p };
+  subs.forEach((f) => f());
+}
+
+const cramped = (l: Layout) => l.win < (l.panel ? NARROW_WITH_PANEL : NARROW);
+export const sideHidden = (l: Layout) => l.collapsed || cramped(l);
+
+window.addEventListener("resize", () => {
+  set({ win: window.innerWidth });
+  if (st.peek && !sideHidden(st)) set({ peek: false });
+});
+
+export function useLayout<T>(sel: (l: Layout) => T): T {
+  return useSyncExternalStore((cb) => (subs.add(cb), () => subs.delete(cb)), () => sel(st));
+}
+
+export const layout = {
+  setWidth(w: number) {
+    const width = clampSide(w);
+    localStorage.setItem("dp.sideWidth", String(width));
+    set({ width });
+  },
+  toggleSide() {
+    if (cramped(st)) return set({ peek: !st.peek });
+    localStorage.setItem("dp.sideCollapsed", st.collapsed ? "0" : "1");
+    set({ collapsed: !st.collapsed, peek: false });
+  },
+  endPeek() {
+    if (st.peek) set({ peek: false });
+  },
+  setPanel(panel: boolean) {
+    if (st.panel !== panel) set({ panel, peek: false });
+  },
+};

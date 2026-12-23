@@ -48,7 +48,7 @@ function ConfirmView({ req }: { req: Extract<Req, { kind: "confirm" }> }) {
       actions={
         <>
           <button className="btn" onClick={() => done(false)}>取消</button>
-          <button className={"btn " + (req.danger ? "danger" : "primary")} autoFocus onClick={() => done(true)}>{req.okText ?? "确定"}</button>
+          <button className={"btn primary" + (req.danger ? " danger" : "")} autoFocus onClick={() => done(true)}>{req.okText ?? "确定"}</button>
         </>
       }
     >
@@ -78,7 +78,7 @@ function PromptView({ req }: { req: Extract<Req, { kind: "prompt" }> }) {
       {req.multiline ? (
         <textarea className="input" rows={5} autoFocus value={v} onChange={(e) => setV(e.target.value)} />
       ) : (
-        <input className="input" autoFocus value={v} onChange={(e) => setV(e.target.value)} onKeyDown={(e) => e.key === "Enter" && done(v)} />
+        <input className="input block" autoFocus value={v} onChange={(e) => setV(e.target.value)} onKeyDown={(e) => e.key === "Enter" && done(v)} />
       )}
     </Dialog>
   );
