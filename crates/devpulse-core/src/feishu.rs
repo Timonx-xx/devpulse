@@ -1,0 +1,549 @@
+//! 飞书文档绑定与条目领域模型（个人版先行、团队版预留）。
+//!
+//! - 凭据边界：本模块绝不承载、序列化或返回任何明文 `app_secret`、`access_token`、`refresh_token`；
+//!   对外配置视图仅暴露 `has_app_secret` 与 `token_expires_at` 等非敏感状态。
+//! - 支持的飞书链接类型：云文档 (`docx`/`docs`)、多维表格 (`base` -> `bitable`)、
+//!   电子表格 (`sheets` -> `sheet`)、知识库节点 (`wiki`)。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+macro_rules! feishu_enum {
+    ($(#[$m:meta])* $name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub fn as_str(&self) -> &'static str {
+                match self { $(Self::$variant => $s),+ }
+            }
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
+}
+
+feishu_enum!(
+    /// 飞书文档底层资源类型。
+    FeishuDocType {
+        Docx => "docx",
+        Bitable => "bitable",
+        Sheet => "sheet",
+        Wiki => "wiki",
+    }
+);
+
+feishu_enum!(
+    /// 项目中该绑定文档的业务分类。
+    FeishuDocKind {
+        Buglist => "buglist",
+        Requirement => "requirement",
+        Doc => "doc",
+    }
+);
+
+feishu_enum!(
+    /// 轮询感知条目的来源类型。
+    FeishuItemSource {
+        Comment => "comment",
+        Mention => "mention",
+        Record => "record",
+        Section => "section",
+    }
+);
+
+feishu_enum!(
+    /// 面向研发展示的条目标签类型。
+    FeishuItemType {
+        Bug => "bug",
+        Requirement => "requirement",
+        Comment => "comment",
+        Mention => "mention",
+    }
+);
+
+feishu_enum!(
+    /// 条目流转状态。
+    FeishuItemStatus {
+        Open => "open",
+        Converted => "converted",
+        Dismissed => "dismissed",
+    }
+);
+
+/// 已绑定的飞书个人身份（不含任何 Token 明文）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeishuIdentity {
+    pub open_id: String,
+    pub union_id: Option<String>,
+    pub tenant_key: Option<String>,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub bound_at: i64,
+    pub token_expires_at: Option<i64>,
+    pub has_refresh_token: bool,
+}
+
+/// 面向 UI 的脱敏配置视图。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeishuConfigView {
+    pub app_id: String,
+    pub has_app_secret: bool,
+    pub api_base: String,
+    pub oauth_port: u16,
+    pub redirect_uri: String,
+    pub poll_enabled: bool,
+    pub poll_interval_secs: u64,
+    pub storage_backend: String,
+    pub identity: Option<FeishuIdentity>,
+}
+
+/// 项目级飞书文档绑定记录。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeishuBinding {
+    pub id: String,
+    pub project_id: String,
+    pub doc_url: String,
+    pub doc_type: FeishuDocType,
+    pub doc_token: String,
+    pub table_id: Option<String>,
+    pub view_id: Option<String>,
+    pub kind: FeishuDocKind,
+    pub title: String,
+    pub sync_to_kb: bool,
+    pub kb_path: Option<String>,
+    pub poll_enabled: bool,
+    pub last_polled_at: Option<i64>,
+    pub last_synced_at: Option<i64>,
+    pub last_revision: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 新建绑定入参。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewFeishuBinding {
+    pub project_id: String,
+    pub doc_url: String,
+    pub kind: FeishuDocKind,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default = "default_true")]
+    pub sync_to_kb: bool,
+    #[serde(default = "default_true")]
+    pub poll_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 轮询感知到的飞书文档条目（评论 / `@提及` / Buglist 或需求记录 / 待办章节）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeishuItem {
+    pub id: String,
+    pub binding_id: String,
+    pub project_id: String,
+    pub source_kind: FeishuItemSource,
+    pub external_id: String,
+    pub item_type: FeishuItemType,
+    pub title: String,
+    pub content: String,
+    pub author_name: Option<String>,
+    pub author_open_id: Option<String>,
+    pub mentioned_me: bool,
+    pub status: FeishuItemStatus,
+    pub source_url: String,
+    pub revision_hash: String,
+    pub linked_task_id: Option<String>,
+    pub raw_meta: Option<Value>,
+    pub source_updated_at: i64,
+    pub first_seen_at: i64,
+    pub updated_at: i64,
+}
+
+/// 轮询写入条目的入参。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertFeishuItem {
+    pub binding_id: String,
+    pub project_id: String,
+    pub source_kind: FeishuItemSource,
+    pub external_id: String,
+    pub item_type: FeishuItemType,
+    pub title: String,
+    pub content: String,
+    pub author_name: Option<String>,
+    pub author_open_id: Option<String>,
+    pub mentioned_me: bool,
+    pub source_url: String,
+    pub revision_hash: String,
+    pub raw_meta: Option<Value>,
+    pub source_updated_at: i64,
+}
+
+/// 单条 upsert 结果（用于判定是否发送新增或变更通知）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpsertItemOutcome {
+    pub item: FeishuItem,
+    pub is_new: bool,
+    pub content_changed: bool,
+}
+
+/// 解析后的飞书文档坐标。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedFeishuUrl {
+    pub normalized_url: String,
+    pub doc_type: FeishuDocType,
+    pub doc_token: String,
+    pub table_id: Option<String>,
+    pub view_id: Option<String>,
+}
+
+/// 团队版预留：Hub 飞书能力声明。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HubFeishuCapabilities {
+    pub mode: String,
+    pub app_id_configured: bool,
+    pub oauth_configured: bool,
+    pub callback_configured: bool,
+    pub signature_enforced: bool,
+    pub callback_path: String,
+}
+
+/// 团队版预留：Hub 成员飞书身份绑定信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HubFeishuMemberBinding {
+    pub user_id: String,
+    pub open_id: String,
+    pub union_id: Option<String>,
+    pub tenant_key: Option<String>,
+    pub feishu_name: String,
+    pub avatar_url: Option<String>,
+    pub bound_at: i64,
+    pub updated_at: i64,
+}
+
+/// 解析飞书 / Lark 文档链接。
+///
+/// 支持：
+/// - `https://<tenant>.feishu.cn/docx/<token>`（及旧版 `/docs/<token>`）
+/// - `https://<tenant>.feishu.cn/base/<app_token>?table=<tbl>&view=<vew>`
+/// - `https://<tenant>.feishu.cn/sheets/<sheet_token>?sheet=<sheet_id>`
+/// - `https://<tenant>.feishu.cn/wiki/<node_token>`
+/// 以及 `larksuite.com` / `larkoffice.com` 域名。
+pub fn parse_feishu_url(raw: &str) -> Result<ParsedFeishuUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请填写飞书文档链接".into());
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (scheme, rest) = without_frag
+        .split_once("://")
+        .ok_or_else(|| "飞书文档链接需以 https:// 开头".to_string())?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Err("飞书文档链接仅支持 http/https 协议".into());
+    }
+    let (base_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+    let (host_port, path) = base_part
+        .split_once('/')
+        .ok_or_else(|| "飞书文档链接缺少文档路径".to_string())?;
+    let host = host_port
+        .rsplit('@')
+        .next()
+        .unwrap_or(host_port)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let is_feishu_host = host == "feishu.cn"
+        || host.ends_with(".feishu.cn")
+        || host == "larksuite.com"
+        || host.ends_with(".larksuite.com")
+        || host == "larkoffice.com"
+        || host.ends_with(".larkoffice.com");
+    if !is_feishu_host {
+        return Err("仅支持 feishu.cn / larkoffice.com / larksuite.com 飞书文档链接".into());
+    }
+
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // 兼容 `/drive/folder/...` 之外可能带租户前缀的路径：定位类型段与紧随其后的 token
+    let mut found: Option<(FeishuDocType, &str)> = None;
+    for win in segments.windows(2) {
+        let doc_type = match win[0].to_ascii_lowercase().as_str() {
+            "docx" | "docs" => Some(FeishuDocType::Docx),
+            "base" => Some(FeishuDocType::Bitable),
+            "sheets" => Some(FeishuDocType::Sheet),
+            "wiki" => Some(FeishuDocType::Wiki),
+            _ => None,
+        };
+        if let Some(dt) = doc_type {
+            found = Some((dt, win[1]));
+            break;
+        }
+    }
+
+    let (doc_type, token) = found.ok_or_else(|| {
+        "未识别的飞书链接类型，支持云文档(/docx/)、多维表(/base/)、表格(/sheets/)、知识库(/wiki/)".to_string()
+    })?;
+    if token.len() < 4 || !token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+        return Err("飞书文档 Token 格式非法".into());
+    }
+
+    let mut table_id: Option<String> = None;
+    let mut view_id: Option<String> = None;
+    for pair in query_part.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            let v = v.trim();
+            if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+                continue;
+            }
+            match k {
+                "table" if doc_type == FeishuDocType::Bitable || doc_type == FeishuDocType::Wiki => {
+                    table_id = Some(v.to_string());
+                }
+                "sheet" if doc_type == FeishuDocType::Sheet => {
+                    table_id = Some(v.to_string());
+                }
+                "view" => {
+                    view_id = Some(v.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let kind_seg = match doc_type {
+        FeishuDocType::Docx => "docx",
+        FeishuDocType::Bitable => "base",
+        FeishuDocType::Sheet => "sheets",
+        FeishuDocType::Wiki => "wiki",
+    };
+    let mut normalized = format!("https://{host}/{kind_seg}/{token}");
+    let mut qp: Vec<String> = Vec::new();
+    if let Some(ref tid) = table_id {
+        let key = if doc_type == FeishuDocType::Sheet { "sheet" } else { "table" };
+        qp.push(format!("{key}={tid}"));
+    }
+    if let Some(ref vid) = view_id {
+        qp.push(format!("view={vid}"));
+    }
+    if !qp.is_empty() {
+        normalized.push('?');
+        normalized.push_str(&qp.join("&"));
+    }
+
+    Ok(ParsedFeishuUrl {
+        normalized_url: normalized,
+        doc_type,
+        doc_token: token.to_string(),
+        table_id,
+        view_id,
+    })
+}
+
+/// 拼装条目直达飞书原文链接（附带记录/评论/锚点定位参数）。
+pub fn build_item_source_url(
+    doc_url: &str,
+    doc_type: FeishuDocType,
+    table_id: Option<&str>,
+    source_kind: FeishuItemSource,
+    external_id: &str,
+) -> String {
+    let base = doc_url.trim().split('#').next().unwrap_or(doc_url.trim());
+    let sep = if base.contains('?') { '&' } else { '?' };
+    match source_kind {
+        FeishuItemSource::Comment | FeishuItemSource::Mention => {
+            if external_id.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}{sep}comment_id={external_id}")
+            }
+        }
+        FeishuItemSource::Record if doc_type == FeishuDocType::Bitable => {
+            if let Some(tid) = table_id.filter(|t| !t.is_empty()) {
+                if base.contains("table=") {
+                    format!("{base}&record={external_id}")
+                } else {
+                    format!("{base}{sep}table={tid}&record={external_id}")
+                }
+            } else {
+                format!("{base}{sep}record={external_id}")
+            }
+        }
+        FeishuItemSource::Section if !external_id.is_empty() => format!("{base}#{external_id}"),
+        _ => base.to_string(),
+    }
+}
+
+/// 生成一键转 DevPulse 任务的默认标题。
+pub fn build_task_title(item: &FeishuItem) -> String {
+    let prefix = match item.item_type {
+        FeishuItemType::Bug => "[Bug]",
+        FeishuItemType::Requirement => "[需求]",
+        FeishuItemType::Mention => "[飞书@提及]",
+        FeishuItemType::Comment => "[飞书评论]",
+    };
+    let clean: String = item
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        format!("{prefix} 飞书文档条目")
+    } else {
+        format!("{prefix} {clean}")
+    }
+}
+
+/// 生成一键转 DevPulse 任务的结构化提示词（完整携带原文链接与上下文）。
+pub fn build_task_prompt(project_name: &str, binding: &FeishuBinding, item: &FeishuItem) -> String {
+    let type_label = match item.item_type {
+        FeishuItemType::Bug => "Bug / 缺陷",
+        FeishuItemType::Requirement => "需求",
+        FeishuItemType::Mention => "文档 @提及",
+        FeishuItemType::Comment => "文档评论",
+    };
+    let mut lines = vec![
+        format!("请处理来自飞书文档的{type_label}条目（项目：{project_name}）："),
+        String::new(),
+        format!("### {}", item.title.trim()),
+        String::new(),
+        format!("- 来源文档：{}（{}）", binding.title, binding.kind.as_str()),
+        format!("- 原文链接：{}", item.source_url),
+    ];
+    if let Some(author) = item.author_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("- 提出/提及人：{author}"));
+    }
+    if item.mentioned_me {
+        lines.push("- 标记：飞书中直接 @ 了你 / 指派给你".into());
+    }
+    if let Some(meta) = item.raw_meta.as_ref().and_then(Value::as_object) {
+        let mut extras = Vec::new();
+        for (k, label) in [
+            ("priority", "优先级"),
+            ("status", "飞书状态"),
+            ("assignee", "负责人"),
+            ("module", "模块"),
+        ] {
+            if let Some(v) = meta.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                extras.push(format!("{label}：{v}"));
+            }
+        }
+        if !extras.is_empty() {
+            lines.push(format!("- 属性：{}", extras.join(" · ")));
+        }
+    }
+    if let Some(kb_path) = binding.kb_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("- 同步知识库：`docs/{kb_path}`"));
+    }
+    let body = item.content.trim();
+    if !body.is_empty() {
+        lines.push(String::new());
+        lines.push("#### 原文内容".into());
+        lines.push(body.chars().take(4000).collect());
+    }
+    lines.push(String::new());
+    lines.push("请先核对相关代码与上下文，定位根因或设计实现方案，完成修改并补充必要测试；完成后简明总结改动与验证结果。".into());
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_all_feishu_url_kinds() {
+        let docx = parse_feishu_url("https://acme.feishu.cn/docx/AbCdEf123456?from=from_copylink#part").unwrap();
+        assert_eq!(docx.doc_type, FeishuDocType::Docx);
+        assert_eq!(docx.doc_token, "AbCdEf123456");
+        assert_eq!(docx.normalized_url, "https://acme.feishu.cn/docx/AbCdEf123456");
+
+        let base = parse_feishu_url("https://my.feishu.cn/base/AppToken99?table=tbl123&view=vew456").unwrap();
+        assert_eq!(base.doc_type, FeishuDocType::Bitable);
+        assert_eq!(base.doc_token, "AppToken99");
+        assert_eq!(base.table_id.as_deref(), Some("tbl123"));
+        assert_eq!(base.view_id.as_deref(), Some("vew456"));
+        assert_eq!(base.normalized_url, "https://my.feishu.cn/base/AppToken99?table=tbl123&view=vew456");
+
+        let sheet = parse_feishu_url("https://team.larkoffice.com/sheets/ShtTok12?sheet=abc123").unwrap();
+        assert_eq!(sheet.doc_type, FeishuDocType::Sheet);
+        assert_eq!(sheet.table_id.as_deref(), Some("abc123"));
+
+        let wiki = parse_feishu_url("https://acme.larksuite.com/wiki/WikNode88").unwrap();
+        assert_eq!(wiki.doc_type, FeishuDocType::Wiki);
+        assert_eq!(wiki.doc_token, "WikNode88");
+
+        assert!(parse_feishu_url("https://github.com/owner/repo").is_err());
+        assert!(parse_feishu_url("javascript:alert(1)").is_err());
+        assert!(parse_feishu_url("https://acme.feishu.cn/drive/folder/fld123").is_err());
+    }
+
+    #[test]
+    fn builds_source_url_and_task_prompt_with_context() {
+        let url = build_item_source_url(
+            "https://acme.feishu.cn/base/App1?table=tbl1",
+            FeishuDocType::Bitable,
+            Some("tbl1"),
+            FeishuItemSource::Record,
+            "rec99",
+        );
+        assert_eq!(url, "https://acme.feishu.cn/base/App1?table=tbl1&record=rec99");
+
+        let binding = FeishuBinding {
+            id: "b1".into(),
+            project_id: "p1".into(),
+            doc_url: "https://acme.feishu.cn/base/App1?table=tbl1".into(),
+            doc_type: FeishuDocType::Bitable,
+            doc_token: "App1".into(),
+            table_id: Some("tbl1".into()),
+            view_id: None,
+            kind: FeishuDocKind::Buglist,
+            title: "登录模块 Buglist".into(),
+            sync_to_kb: true,
+            kb_path: Some("feishu/buglist-app1.md".into()),
+            poll_enabled: true,
+            last_polled_at: None,
+            last_synced_at: None,
+            last_revision: None,
+            last_error: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let item = FeishuItem {
+            id: "i1".into(),
+            binding_id: "b1".into(),
+            project_id: "p1".into(),
+            source_kind: FeishuItemSource::Record,
+            external_id: "rec99".into(),
+            item_type: FeishuItemType::Bug,
+            title: "Safari 登录后白屏".into(),
+            content: "无痕模式下点击登录后控制台报 Storage quota error".into(),
+            author_name: Some("张三".into()),
+            author_open_id: Some("ou_1".into()),
+            mentioned_me: true,
+            status: FeishuItemStatus::Open,
+            source_url: url.clone(),
+            revision_hash: "h1".into(),
+            linked_task_id: None,
+            raw_meta: Some(json!({"priority": "P0", "status": "待修复"})),
+            source_updated_at: 100,
+            first_seen_at: 100,
+            updated_at: 100,
+        };
+        assert_eq!(build_task_title(&item), "[Bug] Safari 登录后白屏");
+        let prompt = build_task_prompt("devpulse", &binding, &item);
+        assert!(prompt.contains(&url));
+        assert!(prompt.contains("优先级：P0"));
+        assert!(prompt.contains("docs/feishu/buglist-app1.md"));
+        assert!(prompt.contains("Storage quota error"));
+    }
+}

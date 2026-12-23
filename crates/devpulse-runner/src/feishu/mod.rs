@@ -1,0 +1,1463 @@
+//! 飞书文档绑定服务（个人版直连：安全凭据库 + 本地 OAuth 授权 + 轮询同步 + 一键转任务 + 知识库同步）。
+
+pub mod parser;
+pub mod secrets;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use devpulse_core::Store;
+use devpulse_core::feishu::*;
+use devpulse_core::ids::now_ms;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+use self::secrets::SecretVault;
+
+const DEFAULT_API_BASE: &str = "https://open.feishu.cn";
+const DEFAULT_OAUTH_PORT: u16 = 17879;
+const DEFAULT_POLL_INTERVAL_SECS: u64 = 300;
+const OAUTH_SCOPES: &str = "docx:document:readonly bitable:app:readonly sheets:spreadsheet:readonly drive:drive:readonly wiki:wiki:readonly contact:user.base:readonly offline_access";
+
+const META_APP_ID: &str = "feishu_app_id";
+const META_API_BASE: &str = "feishu_api_base";
+const META_OAUTH_PORT: &str = "feishu_oauth_port";
+const META_POLL_ENABLED: &str = "feishu_poll_enabled";
+const META_POLL_INTERVAL: &str = "feishu_poll_interval_secs";
+const META_IDENTITY: &str = "feishu_identity";
+
+/// 保存飞书应用配置入参（`app_secret` 仅在用户主动填写时写入加密保险箱；`clear_secret` 清除）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveFeishuConfig {
+    pub app_id: String,
+    #[serde(default)]
+    pub app_secret: Option<String>,
+    #[serde(default)]
+    pub clear_secret: bool,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub oauth_port: Option<u16>,
+    #[serde(default)]
+    pub poll_enabled: Option<bool>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FeishuTestResult {
+    pub ok: bool,
+    pub message: String,
+    pub tenant_token_ok: bool,
+    pub user_bound: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FeishuOAuthStart {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub state: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FeishuSyncReport {
+    pub binding: FeishuBinding,
+    pub fetched_items: usize,
+    pub new_items: usize,
+    pub changed_items: usize,
+    pub new_mentions: Vec<FeishuItem>,
+    pub kb_synced: bool,
+    pub kb_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FeishuTaskDraft {
+    pub item_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub prompt: String,
+    pub source_url: String,
+    pub binding_title: String,
+    pub item_type: FeishuItemType,
+}
+
+struct TenantTokenCache {
+    token: String,
+    expires_at: i64,
+}
+
+struct PendingOAuth {
+    state: String,
+    redirect_uri: String,
+    expires_at: i64,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+pub struct FeishuService {
+    store: Arc<Mutex<Store>>,
+    vault: SecretVault,
+    http: reqwest::Client,
+    tenant_cache: Mutex<Option<TenantTokenCache>>,
+    pending_oauth: Mutex<Option<PendingOAuth>>,
+}
+
+impl FeishuService {
+    pub fn new(store: Arc<Mutex<Store>>, data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            store,
+            vault: SecretVault::new(data_dir),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .expect("feishu http client"),
+            tenant_cache: Mutex::new(None),
+            pending_oauth: Mutex::new(None),
+        }
+    }
+
+    fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 返回脱敏配置视图（绝不含 App Secret / OAuth Token 明文）。
+    pub fn config_view(&self) -> Result<FeishuConfigView, String> {
+        let s = self.lock_store();
+        let app_id = s.meta_get(META_APP_ID).map_err(|e| e.to_string())?.unwrap_or_default();
+        let api_base = s
+            .meta_get(META_API_BASE)
+            .map_err(|e| e.to_string())?
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_API_BASE.to_string());
+        let oauth_port = s
+            .meta_get(META_OAUTH_PORT)
+            .map_err(|e| e.to_string())?
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|p| *p >= 1024)
+            .unwrap_or(DEFAULT_OAUTH_PORT);
+        let poll_enabled = s
+            .meta_get(META_POLL_ENABLED)
+            .map_err(|e| e.to_string())?
+            .map(|v| v != "0" && v != "false")
+            .unwrap_or(true);
+        let poll_interval_secs = s
+            .meta_get(META_POLL_INTERVAL)
+            .map_err(|e| e.to_string())?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
+            .clamp(60, 3600);
+        let mut identity = s
+            .meta_get(META_IDENTITY)
+            .map_err(|e| e.to_string())?
+            .and_then(|raw| serde_json::from_str::<FeishuIdentity>(&raw).ok());
+        drop(s);
+
+        let sec = self.vault.load().unwrap_or_default();
+        if let Some(id) = identity.as_mut() {
+            id.token_expires_at = sec.token_expires_at;
+            id.has_refresh_token = sec.user_refresh_token.as_deref().is_some_and(|t| !t.is_empty());
+        }
+
+        Ok(FeishuConfigView {
+            app_id,
+            has_app_secret: sec.app_secret.as_deref().is_some_and(|v| !v.is_empty()),
+            redirect_uri: format!("http://127.0.0.1:{oauth_port}/feishu/oauth/callback"),
+            api_base,
+            oauth_port,
+            poll_enabled,
+            poll_interval_secs,
+            storage_backend: self.vault.backend_name().to_string(),
+            identity,
+        })
+    }
+
+    pub fn save_config(&self, req: SaveFeishuConfig) -> Result<FeishuConfigView, String> {
+        let app_id = req.app_id.trim().to_string();
+        let api_base = normalize_api_base(req.api_base.as_deref().unwrap_or(DEFAULT_API_BASE))?;
+        let oauth_port = req.oauth_port.unwrap_or(DEFAULT_OAUTH_PORT);
+        if oauth_port < 1024 {
+            return Err("本地 OAuth 回调端口需在 1024–65535 之间".into());
+        }
+        let poll_interval = req.poll_interval_secs.unwrap_or(DEFAULT_POLL_INTERVAL_SECS).clamp(60, 3600);
+
+        {
+            let mut s = self.lock_store();
+            s.meta_set(META_APP_ID, (!app_id.is_empty()).then_some(app_id.as_str()))
+                .map_err(|e| e.to_string())?;
+            s.meta_set(META_API_BASE, Some(&api_base)).map_err(|e| e.to_string())?;
+            s.meta_set(META_OAUTH_PORT, Some(&oauth_port.to_string())).map_err(|e| e.to_string())?;
+            if let Some(en) = req.poll_enabled {
+                s.meta_set(META_POLL_ENABLED, Some(if en { "1" } else { "0" }))
+                    .map_err(|e| e.to_string())?;
+            }
+            s.meta_set(META_POLL_INTERVAL, Some(&poll_interval.to_string()))
+                .map_err(|e| e.to_string())?;
+        }
+
+        if req.clear_secret {
+            self.vault.update(|sec| {
+                sec.app_secret = None;
+            })?;
+        } else if let Some(secret) = req.app_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.vault.update(|sec| {
+                sec.app_secret = Some(secret.to_string());
+            })?;
+        }
+        *self.tenant_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.config_view()
+    }
+
+    pub async fn test_connection(&self) -> Result<FeishuTestResult, String> {
+        let cfg = self.config_view()?;
+        if cfg.app_id.is_empty() || !cfg.has_app_secret {
+            return Err("请先填写并保存飞书自建应用的 App ID 和 App Secret".into());
+        }
+        let _ = self.tenant_access_token(true).await?;
+        let user_bound = cfg.identity.is_some();
+        Ok(FeishuTestResult {
+            ok: true,
+            message: if user_bound {
+                "应用凭据有效，已获取 tenant_access_token 且已绑定飞书身份".into()
+            } else {
+                "应用凭据有效，已获取 tenant_access_token（建议继续完成 OAuth 身份绑定以读取个人权限文档与 @提及）".into()
+            },
+            tenant_token_ok: true,
+            user_bound,
+        })
+    }
+
+    /// 启动本地回环 OAuth 回调监听并生成飞书授权页 URL。
+    /// `on_done` 在回调完成后通知上层（如桌面端发送 Tauri 事件）。
+    pub async fn start_oauth(
+        self: &Arc<Self>,
+        on_done: Option<Arc<dyn Fn(Result<FeishuIdentity, String>) + Send + Sync>>,
+    ) -> Result<FeishuOAuthStart, String> {
+        let cfg = self.config_view()?;
+        if cfg.app_id.is_empty() || !cfg.has_app_secret {
+            return Err("请先填写并保存飞书自建应用的 App ID 和 App Secret".into());
+        }
+
+        // 停止上一个未完成的监听，释放端口
+        if let Some(mut prev) = self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && let Some(tx) = prev.cancel.take()
+        {
+            let _ = tx.send(());
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", cfg.oauth_port))
+            .await
+            .map_err(|e| format!("无法监听本地 OAuth 回调端口 {}：{e}（可在设置更换端口）", cfg.oauth_port))?;
+        let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let redirect_uri = format!("http://127.0.0.1:{actual_port}/feishu/oauth/callback");
+
+        let mut rand_bytes = [0u8; 16];
+        getrandom::fill(&mut rand_bytes).map_err(|e| format!("生成 state 失败：{e}"))?;
+        let state = hex::encode(rand_bytes);
+        let expires_at = now_ms() + 180_000;
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+
+        *self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingOAuth {
+            state: state.clone(),
+            redirect_uri: redirect_uri.clone(),
+            expires_at,
+            cancel: Some(cancel_tx),
+        });
+
+        let authorize_url = build_authorize_url(&cfg.api_base, &cfg.app_id, &redirect_uri, &state);
+        let svc = Arc::clone(self);
+        let expected_state = state.clone();
+
+        tokio::spawn(async move {
+            let accept_fut = async {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    let n = match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => continue,
+                    };
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    if !target.starts_with("/feishu/oauth/callback") {
+                        let _ = write_http_html(&mut stream, 404, "Not Found", "路径不存在").await;
+                        continue;
+                    }
+                    let parsed = url::Url::parse(&format!("http://127.0.0.1{target}"));
+                    let (code, got_state, err_desc) = match parsed {
+                        Ok(u) => {
+                            let mut code = None;
+                            let mut st = None;
+                            let mut err = None;
+                            for (k, v) in u.query_pairs() {
+                                match k.as_ref() {
+                                    "code" => code = Some(v.into_owned()),
+                                    "state" => st = Some(v.into_owned()),
+                                    "error" | "error_description" => err = Some(v.into_owned()),
+                                    _ => {}
+                                }
+                            }
+                            (code, st, err)
+                        }
+                        Err(_) => (None, None, Some("回调参数解析失败".into())),
+                    };
+
+                    if let Some(e) = err_desc {
+                        let _ = write_http_html(&mut stream, 400, "授权取消", &format!("飞书返回错误：{e}")).await;
+                        if let Some(cb) = &on_done {
+                            cb(Err(format!("飞书授权未完成：{e}")));
+                        }
+                        break;
+                    }
+                    let (Some(code), Some(got_state)) = (code, got_state) else {
+                        let _ = write_http_html(&mut stream, 400, "缺少参数", "缺少 code 或 state 参数").await;
+                        continue;
+                    };
+                    if got_state != expected_state {
+                        let _ = write_http_html(&mut stream, 400, "校验失败", "OAuth state 不匹配，请回到 DevPulse 重新发起授权").await;
+                        if let Some(cb) = &on_done {
+                            cb(Err("OAuth state 校验失败".into()));
+                        }
+                        break;
+                    }
+                    match svc.complete_oauth_code_inner(&code, Some(&got_state), false).await {
+                        Ok(id) => {
+                            let _ = write_http_html(
+                                &mut stream,
+                                200,
+                                "授权成功",
+                                &format!("已绑定飞书身份：{}，现在可以关闭此页面返回 DevPulse。", html_escape(&id.name)),
+                            )
+                            .await;
+                            if let Some(cb) = &on_done {
+                                cb(Ok(id));
+                            }
+                        }
+                        Err(e) => {
+                            let safe = svc.vault.redact(&e);
+                            let _ = write_http_html(&mut stream, 500, "绑定失败", &html_escape(&safe)).await;
+                            if let Some(cb) = &on_done {
+                                cb(Err(safe));
+                            }
+                        }
+                    }
+                    break;
+                }
+            };
+
+            tokio::select! {
+                _ = accept_fut => {}
+                Ok(()) = &mut cancel_rx => {}
+                _ = tokio::time::sleep(Duration::from_secs(180)) => {}
+            }
+            let mut guard = svc.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|p| p.state == expected_state) {
+                *guard = None;
+            }
+        });
+
+        Ok(FeishuOAuthStart {
+            authorize_url,
+            redirect_uri,
+            state,
+            expires_at,
+        })
+    }
+
+    /// 完成 OAuth 授权码换取 Token 与用户信息（支持回调自动触发或手动粘贴完整回调链接/授权码）。
+    pub async fn complete_oauth_code(&self, raw_input: &str, expected_state: Option<&str>) -> Result<FeishuIdentity, String> {
+        self.complete_oauth_code_inner(raw_input, expected_state, true).await
+    }
+
+    async fn complete_oauth_code_inner(
+        &self,
+        raw_input: &str,
+        expected_state: Option<&str>,
+        cancel_listener: bool,
+    ) -> Result<FeishuIdentity, String> {
+        let (code, input_state) = extract_code_and_state(raw_input)?;
+        let pending_redirect = {
+            let mut g = self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = g.as_ref() {
+                if now_ms() > p.expires_at {
+                    *g = None;
+                    return Err("本次授权会话已过期，请重新点击「打开飞书授权」".into());
+                }
+                if let Some(st) = expected_state.or(input_state.as_deref())
+                    && st != p.state
+                {
+                    return Err("OAuth state 校验不通过，请重新发起授权".into());
+                }
+                let redir = p.redirect_uri.clone();
+                if let Some(mut old) = g.take()
+                    && cancel_listener
+                    && let Some(tx) = old.cancel.take()
+                {
+                    let _ = tx.send(());
+                }
+                Some(redir)
+            } else {
+                None
+            }
+        };
+
+        let cfg = self.config_view()?;
+        let sec = self.vault.load()?;
+        let app_secret = sec
+            .app_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "尚未配置 App Secret".to_string())?;
+        let redirect_uri = pending_redirect.unwrap_or(cfg.redirect_uri.clone());
+
+        // 优先使用飞书 OAuth v2 `/open-apis/authen/v2/oauth/token`，不兼容时回退 v1 oidc
+        let (access_token, refresh_token, expires_in) = self
+            .exchange_oauth_token(&cfg.api_base, &cfg.app_id, app_secret, &code, &redirect_uri)
+            .await
+            .map_err(|e| self.vault.redact(&e))?;
+
+        let user = self
+            .fetch_user_info(&cfg.api_base, &access_token)
+            .await
+            .map_err(|e| self.vault.redact(&e))?;
+
+        let now = now_ms();
+        let expires_at = now + (expires_in.max(60) * 1000);
+        self.vault.update(|s| {
+            s.user_access_token = Some(access_token);
+            s.user_refresh_token = refresh_token.clone();
+            s.token_expires_at = Some(expires_at);
+        })?;
+
+        let identity = FeishuIdentity {
+            open_id: user.open_id,
+            union_id: user.union_id,
+            tenant_key: user.tenant_key,
+            name: user.name,
+            avatar_url: user.avatar_url,
+            bound_at: now,
+            token_expires_at: Some(expires_at),
+            has_refresh_token: refresh_token.is_some(),
+        };
+        let encoded = serde_json::to_string(&identity).map_err(|e| e.to_string())?;
+        self.lock_store()
+            .meta_set(META_IDENTITY, Some(&encoded))
+            .map_err(|e| e.to_string())?;
+
+        Ok(identity)
+    }
+
+    pub fn unbind_oauth(&self) -> Result<(), String> {
+        self.vault.update(|s| {
+            s.user_access_token = None;
+            s.user_refresh_token = None;
+            s.token_expires_at = None;
+        })?;
+        self.lock_store()
+            .meta_set(META_IDENTITY, None)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- 文档绑定与条目操作
+
+    pub fn list_bindings(&self, project_id: Option<&str>) -> Result<Vec<FeishuBinding>, String> {
+        self.lock_store().list_feishu_bindings(project_id).map_err(|e| e.to_string())
+    }
+
+    pub fn add_binding(&self, input: NewFeishuBinding) -> Result<FeishuBinding, String> {
+        self.lock_store().add_feishu_binding(input).map_err(|e| e.to_string())
+    }
+
+    pub fn update_binding(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        kind: Option<FeishuDocKind>,
+        sync_to_kb: Option<bool>,
+        poll_enabled: Option<bool>,
+    ) -> Result<FeishuBinding, String> {
+        self.lock_store()
+            .update_feishu_binding_opts(id, title, kind, sync_to_kb, poll_enabled)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn remove_binding(&self, id: &str) -> Result<(), String> {
+        self.lock_store().remove_feishu_binding(id).map_err(|e| e.to_string())
+    }
+
+    pub fn list_items(&self, project_id: Option<&str>, binding_id: Option<&str>) -> Result<Vec<FeishuItem>, String> {
+        self.lock_store()
+            .list_feishu_items(project_id, binding_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_item_status(&self, id: &str, status: FeishuItemStatus, linked_task_id: Option<&str>) -> Result<FeishuItem, String> {
+        self.lock_store()
+            .set_feishu_item_status(id, status, linked_task_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn open_mention_count(&self) -> Result<i64, String> {
+        self.lock_store().count_open_feishu_mentions().map_err(|e| e.to_string())
+    }
+
+    pub fn prepare_task_draft(&self, item_id: &str) -> Result<FeishuTaskDraft, String> {
+        let s = self.lock_store();
+        let item = s.get_feishu_item(item_id).map_err(|e| e.to_string())?;
+        let binding = s.get_feishu_binding(&item.binding_id).map_err(|e| e.to_string())?;
+        let project = s.get_project(&item.project_id).map_err(|e| e.to_string())?;
+        Ok(FeishuTaskDraft {
+            item_id: item.id.clone(),
+            project_id: item.project_id.clone(),
+            title: build_task_title(&item),
+            prompt: build_task_prompt(&project.project.name, &binding, &item),
+            source_url: item.source_url,
+            binding_title: binding.title,
+            item_type: item.item_type,
+        })
+    }
+
+    // ---------------------------------------------------------------- 轮询与知识库同步
+
+    pub async fn sync_binding(&self, binding_id: &str) -> Result<FeishuSyncReport, String> {
+        let (binding, project_root) = {
+            let s = self.lock_store();
+            let b = s.get_feishu_binding(binding_id).map_err(|e| e.to_string())?;
+            let p = s.get_project(&b.project_id).map_err(|e| e.to_string())?;
+            (b, p.local_path.map(PathBuf::from))
+        };
+
+        let result = self.sync_binding_inner(&binding, project_root.as_deref()).await;
+        match result {
+            Ok(report) => Ok(report),
+            Err(raw_err) => {
+                let safe = self.vault.redact(&raw_err);
+                let _ = self.lock_store().record_feishu_poll_state(
+                    &binding.id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Some(&safe),
+                );
+                Err(safe)
+            }
+        }
+    }
+
+    pub async fn poll_all_enabled(&self) -> Result<Vec<FeishuSyncReport>, String> {
+        let cfg = self.config_view()?;
+        if !cfg.poll_enabled || cfg.app_id.is_empty() || !cfg.has_app_secret {
+            return Ok(Vec::new());
+        }
+        let bindings: Vec<FeishuBinding> = self
+            .list_bindings(None)?
+            .into_iter()
+            .filter(|b| b.poll_enabled)
+            .collect();
+        let mut reports = Vec::new();
+        for b in bindings {
+            if let Ok(r) = self.sync_binding(&b.id).await {
+                reports.push(r);
+            }
+        }
+        Ok(reports)
+    }
+
+    async fn sync_binding_inner(
+        &self,
+        binding: &FeishuBinding,
+        project_root: Option<&std::path::Path>,
+    ) -> Result<FeishuSyncReport, String> {
+        let cfg = self.config_view()?;
+        if cfg.app_id.is_empty() || !cfg.has_app_secret {
+            return Err("请先在「设置 → 飞书文档」填写 App ID 和 App Secret".into());
+        }
+        let token = self.active_bearer_token().await?;
+        let my_open_id = cfg.identity.as_ref().map(|i| i.open_id.clone());
+        let my_name = cfg.identity.as_ref().map(|i| i.name.clone());
+
+        // 1. 若绑定的是知识库节点，先解析出底层文档类型与 token
+        let (effective_type, effective_token, mut doc_title) = if binding.doc_type == FeishuDocType::Wiki {
+            self.resolve_wiki_node(&cfg.api_base, &token, &binding.doc_token).await?
+        } else {
+            (binding.doc_type, binding.doc_token.clone(), binding.title.clone())
+        };
+
+        let mut extracted_items: Vec<UpsertFeishuItem> = Vec::new();
+        let mut markdown_body = String::new();
+        let mut resolved_table_id = binding.table_id.clone();
+        let mut revision: Option<String> = None;
+
+        // 2. 按文档类型拉取正文与结构化条目
+        match effective_type {
+            FeishuDocType::Bitable => {
+                let (tid, title_opt, fields, records) = self
+                    .fetch_bitable(&cfg.api_base, &token, &effective_token, resolved_table_id.as_deref())
+                    .await?;
+                if let Some(t) = title_opt.filter(|s| !s.is_empty()) {
+                    doc_title = t;
+                }
+                resolved_table_id = tid.clone();
+                let (mut bit_items, md) = parser::parse_bitable_records(
+                    binding,
+                    tid.as_deref(),
+                    my_open_id.as_deref(),
+                    my_name.as_deref(),
+                    &fields,
+                    &records,
+                );
+                extracted_items.append(&mut bit_items);
+                markdown_body = md;
+                revision = Some(format!("records:{}", records.len()));
+            }
+            FeishuDocType::Docx => {
+                let (title_opt, rev_opt, blocks) = self.fetch_docx(&cfg.api_base, &token, &effective_token).await?;
+                if let Some(t) = title_opt.filter(|s| !s.is_empty()) {
+                    doc_title = t;
+                }
+                revision = rev_opt;
+                let (mut doc_items, md) = parser::parse_docx_blocks(
+                    binding,
+                    my_open_id.as_deref(),
+                    my_name.as_deref(),
+                    &blocks,
+                );
+                extracted_items.append(&mut doc_items);
+                markdown_body = md;
+            }
+            FeishuDocType::Sheet => {
+                let (sid, title_opt, values) = self
+                    .fetch_sheet(&cfg.api_base, &token, &effective_token, resolved_table_id.as_deref())
+                    .await?;
+                if let Some(t) = title_opt.filter(|s| !s.is_empty()) {
+                    doc_title = t;
+                }
+                resolved_table_id = sid;
+                let (mut sht_items, md) = parser::parse_sheet_values(binding, my_name.as_deref(), &values);
+                extracted_items.append(&mut sht_items);
+                markdown_body = md;
+            }
+            FeishuDocType::Wiki => {}
+        }
+
+        // 3. 拉取云文档评论与 @提及（评论接口对部分资源可能未开通或不支持，失败时不阻断正文与表格同步）
+        let file_type = match effective_type {
+            FeishuDocType::Docx => "docx",
+            FeishuDocType::Bitable => "bitable",
+            FeishuDocType::Sheet => "sheet",
+            FeishuDocType::Wiki => "docx",
+        };
+        if let Ok(comments) = self.fetch_comments(&cfg.api_base, &token, &effective_token, file_type).await {
+            let mut comment_items = parser::parse_comments(
+                binding,
+                my_open_id.as_deref(),
+                my_name.as_deref(),
+                &comments,
+            );
+            extracted_items.append(&mut comment_items);
+        }
+
+        // 4. 写入 SQLite 并统计新增 / 变更 / 新 @提及
+        let fetched_items = extracted_items.len();
+        let mut new_items = 0usize;
+        let mut changed_items = 0usize;
+        let mut new_mentions = Vec::new();
+        {
+            let mut s = self.lock_store();
+            for item in extracted_items {
+                let outcome = s.upsert_feishu_item(item).map_err(|e| e.to_string())?;
+                if outcome.is_new {
+                    new_items += 1;
+                    if outcome.item.mentioned_me {
+                        new_mentions.push(outcome.item);
+                    }
+                } else if outcome.content_changed {
+                    changed_items += 1;
+                    if outcome.item.mentioned_me {
+                        new_mentions.push(outcome.item);
+                    }
+                }
+            }
+        }
+
+        // 5. 按需同步进项目知识库（docs/feishu/*.md）
+        let mut kb_path: Option<String> = None;
+        let mut kb_synced = false;
+        if binding.sync_to_kb
+            && let Some(root) = project_root
+            && root.is_dir()
+        {
+            let (rel, written) = parser::sync_to_knowledge_base(root, binding, &doc_title, &markdown_body, now_ms())?;
+            kb_path = Some(rel);
+            kb_synced = written || binding.kb_path.is_none();
+        }
+
+        let updated = self
+            .lock_store()
+            .record_feishu_poll_state(
+                &binding.id,
+                Some(&doc_title),
+                resolved_table_id.as_deref(),
+                kb_path.as_deref(),
+                revision.as_deref(),
+                kb_synced,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+
+        Ok(FeishuSyncReport {
+            binding: updated,
+            fetched_items,
+            new_items,
+            changed_items,
+            new_mentions,
+            kb_synced,
+            kb_path,
+        })
+    }
+
+    // ---------------------------------------------------------------- Feishu HTTP 调用层
+
+    async fn active_bearer_token(&self) -> Result<String, String> {
+        let sec = self.vault.load().unwrap_or_default();
+        if let Some(tok) = sec.user_access_token.as_deref().filter(|s| !s.is_empty()) {
+            let needs_refresh = sec.token_expires_at.is_some_and(|exp| exp - now_ms() < 300_000);
+            if !needs_refresh {
+                return Ok(tok.to_string());
+            }
+            if let Some(rt) = sec.user_refresh_token.as_deref().filter(|s| !s.is_empty())
+                && let Ok(fresh) = self.refresh_user_token(rt).await
+            {
+                return Ok(fresh);
+            }
+            if sec.token_expires_at.is_none_or(|exp| exp > now_ms()) {
+                return Ok(tok.to_string());
+            }
+        }
+        self.tenant_access_token(false).await
+    }
+
+    async fn tenant_access_token(&self, force_refresh: bool) -> Result<String, String> {
+        if !force_refresh
+            && let Some(c) = self.tenant_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && c.expires_at - now_ms() > 120_000
+        {
+            return Ok(c.token.clone());
+        }
+        let cfg = self.config_view()?;
+        let sec = self.vault.load()?;
+        let app_secret = sec
+            .app_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "未配置 App Secret".to_string())?;
+        let url = format!("{}/open-apis/auth/v3/tenant_access_token/internal", cfg.api_base);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({"app_id": cfg.app_id, "app_secret": app_secret}))
+            .send()
+            .await
+            .map_err(|e| format!("连接飞书接口失败：{e}"))?;
+        let v: Value = parse_feishu_json(resp).await?;
+        let token = v
+            .get("tenant_access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "飞书未返回 tenant_access_token".to_string())?
+            .to_string();
+        let expire = v.get("expire").and_then(Value::as_i64).unwrap_or(7200);
+        *self.tenant_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(TenantTokenCache {
+            token: token.clone(),
+            expires_at: now_ms() + expire * 1000,
+        });
+        Ok(token)
+    }
+
+    async fn exchange_oauth_token(
+        &self,
+        api_base: &str,
+        app_id: &str,
+        app_secret: &str,
+        code: &str,
+        redirect_uri: &str,
+    ) -> Result<(String, Option<String>, i64), String> {
+        let v2_url = format!("{api_base}/open-apis/authen/v2/oauth/token");
+        let resp = self
+            .http
+            .post(&v2_url)
+            .json(&json!({
+                "grant_type": "authorization_code",
+                "client_id": app_id,
+                "client_secret": app_secret,
+                "code": code,
+                "redirect_uri": redirect_uri,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("请求飞书 OAuth Token 失败：{e}"))?;
+        if resp.status().is_success() {
+            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            if v.get("code").and_then(Value::as_i64).unwrap_or(0) == 0
+                && let Some(at) = v
+                    .get("access_token")
+                    .or_else(|| v.pointer("/data/access_token"))
+                    .and_then(Value::as_str)
+            {
+                let rt = v
+                    .get("refresh_token")
+                    .or_else(|| v.pointer("/data/refresh_token"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let exp = v
+                    .get("expires_in")
+                    .or_else(|| v.pointer("/data/expires_in"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(7200);
+                return Ok((at.to_string(), rt, exp));
+            }
+        }
+
+        // 回退 v1 oidc/access_token
+        let app_tok = self.tenant_access_token(false).await?;
+        let v1_url = format!("{api_base}/open-apis/authen/v1/oidc/access_token");
+        let resp = self
+            .http
+            .post(&v1_url)
+            .bearer_auth(&app_tok)
+            .json(&json!({"grant_type": "authorization_code", "code": code}))
+            .send()
+            .await
+            .map_err(|e| format!("请求飞书 OIDC Token 失败：{e}"))?;
+        let v = parse_feishu_json(resp).await?;
+        let data = v.get("data").unwrap_or(&v);
+        let at = data
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "飞书 OAuth 未返回 access_token".to_string())?
+            .to_string();
+        let rt = data.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+        let exp = data.get("expires_in").and_then(Value::as_i64).unwrap_or(7200);
+        Ok((at, rt, exp))
+    }
+
+    async fn refresh_user_token(&self, refresh_token: &str) -> Result<String, String> {
+        let cfg = self.config_view()?;
+        let sec = self.vault.load()?;
+        let app_secret = sec
+            .app_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "缺少 App Secret".to_string())?;
+        let url = format!("{}/open-apis/authen/v2/oauth/token", cfg.api_base);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({
+                "grant_type": "refresh_token",
+                "client_id": cfg.app_id,
+                "client_secret": app_secret,
+                "refresh_token": refresh_token,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("刷新用户令牌失败：{e}"))?;
+        let v = parse_feishu_json(resp).await?;
+        let data = v.get("data").unwrap_or(&v);
+        let at = data
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "刷新令牌响应缺少 access_token".to_string())?
+            .to_string();
+        let next_rt = data
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| Some(refresh_token.to_string()));
+        let exp = data.get("expires_in").and_then(Value::as_i64).unwrap_or(7200);
+        let expires_at = now_ms() + exp * 1000;
+        self.vault.update(|s| {
+            s.user_access_token = Some(at.clone());
+            s.user_refresh_token = next_rt;
+            s.token_expires_at = Some(expires_at);
+        })?;
+        Ok(at)
+    }
+
+    async fn fetch_user_info(&self, api_base: &str, user_access_token: &str) -> Result<RawUserInfo, String> {
+        let url = format!("{api_base}/open-apis/authen/v1/user_info");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(user_access_token)
+            .send()
+            .await
+            .map_err(|e| format!("获取飞书用户信息失败：{e}"))?;
+        let v = parse_feishu_json(resp).await?;
+        let d = v.get("data").unwrap_or(&v);
+        let open_id = d
+            .get("open_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "飞书用户信息缺少 open_id".to_string())?
+            .to_string();
+        let name = d
+            .get("name")
+            .or_else(|| d.get("en_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("飞书用户")
+            .to_string();
+        Ok(RawUserInfo {
+            open_id,
+            union_id: d.get("union_id").and_then(Value::as_str).map(str::to_string),
+            tenant_key: d.get("tenant_key").and_then(Value::as_str).map(str::to_string),
+            name,
+            avatar_url: d
+                .get("avatar_thumb")
+                .or_else(|| d.get("avatar_url"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+
+    async fn resolve_wiki_node(&self, api_base: &str, token: &str, node_token: &str) -> Result<(FeishuDocType, String, String), String> {
+        let url = format!("{api_base}/open-apis/wiki/v2/spaces/get_node?token={node_token}");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("解析飞书知识库节点失败：{e}"))?;
+        let v = parse_feishu_json(resp).await?;
+        let node = v.pointer("/data/node").ok_or_else(|| "知识库节点响应为空".to_string())?;
+        let obj_type = match node.get("obj_type").and_then(Value::as_str).unwrap_or("docx") {
+            "bitable" => FeishuDocType::Bitable,
+            "sheet" => FeishuDocType::Sheet,
+            _ => FeishuDocType::Docx,
+        };
+        let obj_token = node
+            .get("obj_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "知识库节点缺少 obj_token".to_string())?
+            .to_string();
+        let title = node
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("飞书知识库文档")
+            .to_string();
+        Ok((obj_type, obj_token, title))
+    }
+
+    async fn fetch_bitable(
+        &self,
+        api_base: &str,
+        token: &str,
+        app_token: &str,
+        table_id: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>, Vec<String>, Vec<Value>), String> {
+        // 获取多维表名称（失败不阻断）
+        let mut title = None;
+        if let Ok(resp) = self
+            .http
+            .get(format!("{api_base}/open-apis/bitable/v1/apps/{app_token}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            && let Ok(v) = parse_feishu_json(resp).await
+        {
+            title = v.pointer("/data/app/name").and_then(Value::as_str).map(str::to_string);
+        }
+
+        let tid = match table_id.filter(|t| !t.is_empty()) {
+            Some(t) => t.to_string(),
+            None => {
+                let resp = self
+                    .http
+                    .get(format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables?page_size=20"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .map_err(|e| format!("获取多维表数据表列表失败：{e}"))?;
+                let v = parse_feishu_json(resp).await?;
+                let first = v
+                    .pointer("/data/items/0")
+                    .ok_or_else(|| "多维表中没有可读取的数据表".to_string())?;
+                if title.is_none() {
+                    title = first.get("name").and_then(Value::as_str).map(str::to_string);
+                }
+                first
+                    .get("table_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "数据表缺少 table_id".to_string())?
+                    .to_string()
+            }
+        };
+
+        // 读取字段列表（确定展示列序）
+        let mut fields = Vec::new();
+        if let Ok(resp) = self
+            .http
+            .get(format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/fields?page_size=100"))
+            .bearer_auth(token)
+            .send()
+            .await
+            && let Ok(v) = parse_feishu_json(resp).await
+            && let Some(items) = v.pointer("/data/items").and_then(Value::as_array)
+        {
+            for f in items {
+                if let Some(n) = f.get("field_name").and_then(Value::as_str) {
+                    fields.push(n.to_string());
+                }
+            }
+        }
+
+        // 分页拉取记录（最多 3 页 / 300 条）
+        let mut records = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..3 {
+            let mut url = format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100&user_id_type=open_id");
+            if let Some(pt) = page_token.as_deref() {
+                url.push_str(&format!("&page_token={pt}"));
+            }
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| format!("读取多维表记录失败：{e}"))?;
+            let v = parse_feishu_json(resp).await?;
+            if let Some(items) = v.pointer("/data/items").and_then(Value::as_array) {
+                records.extend(items.iter().cloned());
+            }
+            let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
+            page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
+            if !has_more || page_token.is_none() {
+                break;
+            }
+        }
+
+        Ok((Some(tid), title, fields, records))
+    }
+
+    async fn fetch_docx(
+        &self,
+        api_base: &str,
+        token: &str,
+        document_id: &str,
+    ) -> Result<(Option<String>, Option<String>, Vec<Value>), String> {
+        let meta_resp = self
+            .http
+            .get(format!("{api_base}/open-apis/docx/v1/documents/{document_id}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("读取云文档元信息失败：{e}"))?;
+        let meta = parse_feishu_json(meta_resp).await?;
+        let title = meta
+            .pointer("/data/document/title")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let rev = meta
+            .pointer("/data/document/revision_id")
+            .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)));
+
+        let mut blocks = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..5 {
+            let mut url = format!("{api_base}/open-apis/docx/v1/documents/{document_id}/blocks?page_size=200&user_id_type=open_id");
+            if let Some(pt) = page_token.as_deref() {
+                url.push_str(&format!("&page_token={pt}"));
+            }
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| format!("读取云文档内容块失败：{e}"))?;
+            let v = parse_feishu_json(resp).await?;
+            if let Some(items) = v.pointer("/data/items").and_then(Value::as_array) {
+                blocks.extend(items.iter().cloned());
+            }
+            let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
+            page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
+            if !has_more || page_token.is_none() {
+                break;
+            }
+        }
+        Ok((title, rev, blocks))
+    }
+
+    async fn fetch_sheet(
+        &self,
+        api_base: &str,
+        token: &str,
+        sheet_token: &str,
+        sheet_id: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>, Vec<Vec<Value>>), String> {
+        let mut title = None;
+        if let Ok(resp) = self
+            .http
+            .get(format!("{api_base}/open-apis/sheets/v3/spreadsheets/{sheet_token}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            && let Ok(v) = parse_feishu_json(resp).await
+        {
+            title = v
+                .pointer("/data/spreadsheet/title")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        let sid = match sheet_id.filter(|s| !s.is_empty()) {
+            Some(s) => s.to_string(),
+            None => {
+                let resp = self
+                    .http
+                    .get(format!("{api_base}/open-apis/sheets/v3/spreadsheets/{sheet_token}/sheets/query"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .map_err(|e| format!("查询工作表列表失败：{e}"))?;
+                let v = parse_feishu_json(resp).await?;
+                v.pointer("/data/sheets/0/sheet_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "电子表格中未找到工作表".to_string())?
+                    .to_string()
+            }
+        };
+        let resp = self
+            .http
+            .get(format!("{api_base}/open-apis/sheets/v2/spreadsheets/{sheet_token}/values/{sid}!A1:Z200"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("读取电子表格内容失败：{e}"))?;
+        let v = parse_feishu_json(resp).await?;
+        let rows: Vec<Vec<Value>> = v
+            .pointer("/data/valueRange/values")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|r| r.as_array().cloned().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((Some(sid), title, rows))
+    }
+
+    async fn fetch_comments(
+        &self,
+        api_base: &str,
+        token: &str,
+        file_token: &str,
+        file_type: &str,
+    ) -> Result<Vec<Value>, String> {
+        let mut all = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..5 {
+            let mut url = format!(
+                "{api_base}/open-apis/drive/v1/files/{file_token}/comments?file_type={file_type}&is_whole=false&user_id_type=open_id&page_size=50"
+            );
+            if let Some(pt) = page_token.as_deref() {
+                url.push_str(&format!("&page_token={pt}"));
+            }
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| format!("拉取文档评论失败：{e}"))?;
+            let v = parse_feishu_json(resp).await?;
+            if let Some(items) = v.pointer("/data/items").and_then(Value::as_array) {
+                all.extend(items.iter().cloned());
+            }
+            let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
+            page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
+            if !has_more || page_token.is_none() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+}
+
+struct RawUserInfo {
+    open_id: String,
+    union_id: Option<String>,
+    tenant_key: Option<String>,
+    name: String,
+    avatar_url: Option<String>,
+}
+
+fn normalize_api_base(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let u = url::Url::parse(trimmed).map_err(|_| "飞书 API 基址格式非法".to_string())?;
+    if !matches!(u.scheme(), "https" | "http") {
+        return Err("飞书 API 基址仅支持 http/https".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_authorize_url(api_base: &str, app_id: &str, redirect_uri: &str, state: &str) -> String {
+    let accounts_base = if api_base.eq_ignore_ascii_case("https://open.feishu.cn") {
+        "https://accounts.feishu.cn".to_string()
+    } else if api_base.eq_ignore_ascii_case("https://open.larksuite.com") {
+        "https://accounts.larksuite.com".to_string()
+    } else if api_base.eq_ignore_ascii_case("https://open.larkoffice.com") {
+        "https://accounts.larkoffice.com".to_string()
+    } else {
+        api_base.to_string()
+    };
+    let mut u = url::Url::parse(&format!("{accounts_base}/open-apis/authen/v1/authorize"))
+        .expect("valid authorize url");
+    u.query_pairs_mut()
+        .append_pair("client_id", app_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("state", state)
+        .append_pair("scope", OAUTH_SCOPES);
+    u.to_string()
+}
+
+fn extract_code_and_state(raw: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请填写授权码或完整回调链接".into());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let u = url::Url::parse(trimmed).map_err(|_| "回调链接格式无效".to_string())?;
+        let mut code = None;
+        let mut state = None;
+        for (k, v) in u.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let c = code.filter(|s| !s.is_empty()).ok_or_else(|| "回调链接中未包含 code 参数".to_string())?;
+        return Ok((c, state));
+    }
+    Ok((trimmed.to_string(), None))
+}
+
+async fn parse_feishu_json(resp: reqwest::Response) -> Result<Value, String> {
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = v.get("msg").and_then(Value::as_str).unwrap_or("请求失败");
+        return Err(format!("飞书接口 HTTP {status}：{msg}"));
+    }
+    let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = v.get("msg").and_then(Value::as_str).unwrap_or("未知错误");
+        return Err(format!("飞书接口错误 ({code})：{msg}"));
+    }
+    Ok(v)
+}
+
+async fn write_http_html(stream: &mut tokio::net::TcpStream, status: u16, title: &str, msg: &str) -> std::io::Result<()> {
+    let body = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{title} - DevPulse</title>\
+         <style>body{{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#16171a;color:#eee;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}\
+         .card{{background:#23252b;border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:28px 32px;max-width:460px;line-height:1.6}}h1{{font-size:18px;margin:0 0 10px}}</style></head>\
+         <body><div class=\"card\"><h1>{title}</h1><p>{msg}</p></div></body></html>"
+    );
+    let resp = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::knowledge;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_mock_feishu_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let body = if path.starts_with("/open-apis/auth/v3/tenant_access_token") {
+                        json!({"code": 0, "tenant_access_token": "t-mock-tenant-token", "expire": 7200})
+                    } else if path.starts_with("/open-apis/authen/v2/oauth/token") {
+                        json!({"code": 0, "access_token": "u-mock-user-token", "refresh_token": "ur-mock-refresh", "expires_in": 7200})
+                    } else if path.starts_with("/open-apis/authen/v1/user_info") {
+                        json!({"code": 0, "data": {"open_id": "ou_test_user", "union_id": "on_test_u", "tenant_key": "tk_1", "name": "测试研发"}})
+                    } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock1/fields") {
+                        json!({"code": 0, "data": {"items": [{"field_name": "标题"}, {"field_name": "描述"}, {"field_name": "优先级"}, {"field_name": "负责人"}]}})
+                    } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock1/records") {
+                        json!({"code": 0, "data": {"has_more": false, "items": [{
+                            "record_id": "rec_001",
+                            "last_modified_time": 1735000000000i64,
+                            "fields": {
+                                "标题": "支付页偶现重复扣款",
+                                "描述": "弱网连点提交未做幂等拦截",
+                                "优先级": "P0",
+                                "负责人": [{"id": "ou_test_user", "name": "测试研发"}]
+                            }
+                        }]}})
+                    } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1") {
+                        json!({"code": 0, "data": {"app": {"name": "支付中心 Buglist"}}})
+                    } else if path.starts_with("/open-apis/drive/v1/files/AppMock1/comments") {
+                        json!({"code": 0, "data": {"has_more": false, "items": [{
+                            "comment_id": "cmt_009",
+                            "user_id": "ou_qa",
+                            "quote": "支付页偶现重复扣款",
+                            "update_time": 1735000010,
+                            "is_solved": false,
+                            "reply_list": {"replies": [{
+                                "user_id": "ou_qa",
+                                "content": {"elements": [
+                                    {"type": "person", "person": {"user_id": "ou_test_user"}},
+                                    {"type": "text_run", "text_run": {"text": " 今天发版前必须修完"}}
+                                ]}
+                            }]}
+                        }]}})
+                    } else {
+                        json!({"code": 404, "msg": format!("unexpected path {path}")})
+                    };
+                    let bytes = serde_json::to_vec(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(&bytes).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn full_personal_flow_oauth_poll_task_draft_and_kb_sync() {
+        let (api_base, server) = spawn_mock_feishu_server().await;
+        let data_dir = std::env::temp_dir().join(format!("dp-feishu-svc-{}", devpulse_core::ids::new_id()));
+        let repo_dir = data_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let project = store
+            .lock()
+            .unwrap()
+            .add_project("pay-web", &repo_dir.to_string_lossy(), None)
+            .unwrap();
+        let svc = Arc::new(FeishuService::new(store.clone(), &data_dir));
+
+        // 1. 保存 App ID/Secret（安全加密落盘）并校验脱敏视图
+        let cfg = svc
+            .save_config(SaveFeishuConfig {
+                app_id: "cli_mock_123".into(),
+                app_secret: Some("sec_mock_secret_xyz".into()),
+                clear_secret: false,
+                api_base: Some(api_base.clone()),
+                oauth_port: Some(0),
+                poll_enabled: Some(true),
+                poll_interval_secs: Some(120),
+            })
+            .unwrap_err();
+        assert!(cfg.contains("1024"));
+
+        // 选用可用高位端口
+        let free_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let cfg = svc
+            .save_config(SaveFeishuConfig {
+                app_id: "cli_mock_123".into(),
+                app_secret: Some("sec_mock_secret_xyz".into()),
+                clear_secret: false,
+                api_base: Some(api_base),
+                oauth_port: Some(free_port),
+                poll_enabled: Some(true),
+                poll_interval_secs: Some(120),
+            })
+            .unwrap();
+        assert!(cfg.has_app_secret);
+        assert!(cfg.identity.is_none());
+
+        // 2. 测试应用连接
+        let test_res = svc.test_connection().await.unwrap();
+        assert!(test_res.ok && test_res.tenant_token_ok);
+
+        // 3. 发起本地 OAuth 并模拟浏览器回调
+        let start = svc.start_oauth(None).await.unwrap();
+        assert!(start.authorize_url.contains("client_id=cli_mock_123"));
+        let cb_url = format!("{}?code=mock_auth_code&state={}", start.redirect_uri, start.state);
+        let cb_resp = reqwest::get(&cb_url).await.unwrap();
+        assert!(cb_resp.status().is_success());
+        let body = cb_resp.text().await.unwrap();
+        assert!(body.contains("测试研发"));
+
+        let cfg2 = svc.config_view().unwrap();
+        assert_eq!(cfg2.identity.as_ref().unwrap().open_id, "ou_test_user");
+
+        // 4. 项目级绑定 Buglist 多维表并执行轮询同步
+        let binding = svc
+            .add_binding(NewFeishuBinding {
+                project_id: project.project.id.clone(),
+                doc_url: "https://acme.feishu.cn/base/AppMock1?table=tblMock1".into(),
+                kind: FeishuDocKind::Buglist,
+                title: None,
+                sync_to_kb: true,
+                poll_enabled: true,
+            })
+            .unwrap();
+        let report = svc.sync_binding(&binding.id).await.unwrap();
+        assert_eq!(report.binding.title, "支付中心 Buglist");
+        assert_eq!(report.new_items, 2); // 1 条多维表 Bug + 1 条 @我 评论
+        assert_eq!(report.new_mentions.len(), 2);
+        assert!(report.kb_synced);
+        let kb_path = report.kb_path.unwrap();
+        assert!(repo_dir.join("docs").join(&kb_path).is_file());
+
+        // 5. 知识库可检索同步下来的飞书内容
+        let hits = knowledge::search(&repo_dir, "重复扣款");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, kb_path);
+
+        // 6. Bug 条目一键生成带原文链接上下文的 DevPulse 任务草稿
+        let items = svc.list_items(Some(&project.project.id), None).unwrap();
+        let bug = items.iter().find(|i| i.source_kind == FeishuItemSource::Record).unwrap();
+        let draft = svc.prepare_task_draft(&bug.id).unwrap();
+        assert_eq!(draft.title, "[Bug] 支付页偶现重复扣款");
+        assert!(draft.prompt.contains("record=rec_001"));
+        assert!(draft.prompt.contains("弱网连点提交未做幂等拦截"));
+        assert!(draft.prompt.contains(&kb_path));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}

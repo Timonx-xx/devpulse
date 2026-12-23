@@ -2,11 +2,20 @@ import { useSyncExternalStore } from "react";
 import { api, type EngineEvent, type ProjectView, type Task, type EngineSettings, type TaskBrief, type TaskDetail, errText } from "./api";
 
 export type View =
-  | { kind: "new"; projectId?: string; scratch?: boolean; prompt?: string; baseRef?: string; fromCapsule?: { no: number; title: string; note?: string } }
+  | {
+      kind: "new";
+      projectId?: string;
+      scratch?: boolean;
+      prompt?: string;
+      baseRef?: string;
+      fromCapsule?: { no: number; title: string; note?: string };
+      fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; itemType: string };
+    }
   | { kind: "task"; id: string }
   | { kind: "overview" }
   | { kind: "git"; projectId?: string }
   | { kind: "docs"; projectId?: string; path?: string }
+  | { kind: "feishu"; projectId?: string }
   | { kind: "team" }
   | { kind: "settings"; pane?: string };
 
@@ -36,6 +45,7 @@ interface State {
   pendingApprovals: Set<string>;
   toasts: Toast[];
   engineMessage: string | null;
+  feishuMentions: number;
 }
 
 let state: State = {
@@ -52,6 +62,7 @@ let state: State = {
   pendingApprovals: new Set(),
   toasts: [],
   engineMessage: null,
+  feishuMentions: 0,
 };
 const subs = new Set<() => void>();
 
@@ -113,7 +124,15 @@ export const actions = {
   async refresh() {
     const [tasks, projects, pending] = await Promise.all([api.listTasks(), api.listProjects(), api.pendingApprovals()]);
     set({ tasks, projects, pendingApprovals: new Set(pending) });
-    await Promise.all([loadBriefs(), loadDevices(), api.getSettings().then((settings) => set({ settings })).catch(() => {})]);
+    await Promise.all([
+      loadBriefs(),
+      loadDevices(),
+      api.getSettings().then((settings) => set({ settings })).catch(() => {}),
+      api.feishuMentionCount().then((feishuMentions) => set({ feishuMentions })).catch(() => {}),
+    ]);
+  },
+  async refreshFeishuMentions() {
+    try { set({ feishuMentions: await api.feishuMentionCount() }); } catch { /* 静默 */ }
   },
   /** 多设备同步完成：刷新列表并丢弃可能过期的详情缓存。 */
   async onSynced() {

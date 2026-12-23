@@ -152,4 +152,54 @@ CREATE TABLE turn_usage (
   updated_at INTEGER NOT NULL
 );
 "#,
+    // 0004 —— 项目级飞书文档绑定与轮询条目（本机表，不进变更日志、不存密钥与 OAuth Token）
+    r#"
+CREATE TABLE feishu_bindings (
+  id              TEXT PRIMARY KEY,
+  project_id      TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  doc_url         TEXT NOT NULL,
+  doc_type        TEXT NOT NULL CHECK (doc_type IN ('docx','bitable','sheet','wiki')),
+  doc_token       TEXT NOT NULL,
+  table_id        TEXT NOT NULL DEFAULT '',
+  view_id         TEXT,
+  kind            TEXT NOT NULL CHECK (kind IN ('buglist','requirement','doc')),
+  title           TEXT NOT NULL,
+  sync_to_kb      INTEGER NOT NULL DEFAULT 1,
+  kb_path         TEXT,
+  poll_enabled    INTEGER NOT NULL DEFAULT 1,
+  last_polled_at  INTEGER,
+  last_synced_at  INTEGER,
+  last_revision   TEXT,
+  last_error      TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  UNIQUE (project_id, doc_token, table_id)
+);
+CREATE INDEX idx_feishu_bindings_project ON feishu_bindings(project_id);
+
+CREATE TABLE feishu_items (
+  id                TEXT PRIMARY KEY,
+  binding_id        TEXT NOT NULL REFERENCES feishu_bindings(id) ON DELETE CASCADE,
+  project_id        TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_kind       TEXT NOT NULL CHECK (source_kind IN ('comment','mention','record','section')),
+  external_id       TEXT NOT NULL,
+  item_type         TEXT NOT NULL CHECK (item_type IN ('bug','requirement','comment','mention')),
+  title             TEXT NOT NULL,
+  content           TEXT NOT NULL,
+  author_name       TEXT,
+  author_open_id    TEXT,
+  mentioned_me      INTEGER NOT NULL DEFAULT 0,
+  status            TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','converted','dismissed')),
+  source_url        TEXT NOT NULL,
+  revision_hash     TEXT NOT NULL,
+  linked_task_id    TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  raw_meta          TEXT,
+  source_updated_at INTEGER NOT NULL,
+  first_seen_at     INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  UNIQUE (binding_id, source_kind, external_id)
+);
+CREATE INDEX idx_feishu_items_project ON feishu_items(project_id, status, updated_at DESC);
+CREATE INDEX idx_feishu_items_binding ON feishu_items(binding_id, updated_at DESC);
+"#,
 ];

@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod codex;
 pub mod engine;
 pub mod env;
+pub mod feishu;
 pub mod git;
 pub mod knowledge;
 pub mod project;
