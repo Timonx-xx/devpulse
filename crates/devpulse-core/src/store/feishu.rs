@@ -7,10 +7,10 @@ use crate::ids::{new_id, now_ms};
 use crate::store::{Result, Store, StoreError};
 
 const BINDING_SELECT: &str = "SELECT id,project_id,doc_url,doc_type,doc_token,table_id,view_id,kind,title,
-  sync_to_kb,kb_path,poll_enabled,last_polled_at,last_synced_at,last_revision,last_error,created_at,updated_at
+  sync_to_kb,kb_path,poll_enabled,last_polled_at,last_synced_at,last_revision,last_error,created_at,updated_at,tables_json
   FROM feishu_bindings";
 
-const ITEM_SELECT: &str = "SELECT id,binding_id,project_id,source_kind,external_id,item_type,title,content,
+const ITEM_SELECT: &str = "SELECT id,binding_id,project_id,table_id,table_name,source_kind,external_id,item_type,title,content,
   author_name,author_open_id,mentioned_me,status,source_url,revision_hash,linked_task_id,raw_meta,
   source_updated_at,first_seen_at,updated_at
   FROM feishu_items";
@@ -25,6 +25,11 @@ fn binding_from_row(r: &Row) -> rusqlite::Result<FeishuBinding> {
     let kind_s: String = r.get(7)?;
     let kind = FeishuDocKind::parse(&kind_s).ok_or_else(|| bad_col(7, kind_s))?;
     let table_raw: String = r.get(5)?;
+    let tables_raw: Option<String> = r.get(18)?;
+    let tables: Vec<FeishuSubTable> = tables_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
     Ok(FeishuBinding {
         id: r.get(0)?,
         project_id: r.get(1)?,
@@ -35,6 +40,7 @@ fn binding_from_row(r: &Row) -> rusqlite::Result<FeishuBinding> {
         view_id: r.get(6)?,
         kind,
         title: r.get(8)?,
+        tables,
         sync_to_kb: r.get::<_, i64>(9)? != 0,
         kb_path: r.get(10)?,
         poll_enabled: r.get::<_, i64>(11)? != 0,
@@ -48,33 +54,35 @@ fn binding_from_row(r: &Row) -> rusqlite::Result<FeishuBinding> {
 }
 
 fn item_from_row(r: &Row) -> rusqlite::Result<FeishuItem> {
-    let sk_s: String = r.get(3)?;
-    let source_kind = FeishuItemSource::parse(&sk_s).ok_or_else(|| bad_col(3, sk_s))?;
-    let it_s: String = r.get(5)?;
-    let item_type = FeishuItemType::parse(&it_s).ok_or_else(|| bad_col(5, it_s))?;
-    let st_s: String = r.get(11)?;
-    let status = FeishuItemStatus::parse(&st_s).ok_or_else(|| bad_col(11, st_s))?;
-    let raw_meta: Option<String> = r.get(15)?;
+    let sk_s: String = r.get(5)?;
+    let source_kind = FeishuItemSource::parse(&sk_s).ok_or_else(|| bad_col(5, sk_s))?;
+    let it_s: String = r.get(7)?;
+    let item_type = FeishuItemType::parse(&it_s).ok_or_else(|| bad_col(7, it_s))?;
+    let st_s: String = r.get(13)?;
+    let status = FeishuItemStatus::parse(&st_s).ok_or_else(|| bad_col(13, st_s))?;
+    let raw_meta: Option<String> = r.get(17)?;
     Ok(FeishuItem {
         id: r.get(0)?,
         binding_id: r.get(1)?,
         project_id: r.get(2)?,
+        table_id: r.get(3)?,
+        table_name: r.get(4)?,
         source_kind,
-        external_id: r.get(4)?,
+        external_id: r.get(6)?,
         item_type,
-        title: r.get(6)?,
-        content: r.get(7)?,
-        author_name: r.get(8)?,
-        author_open_id: r.get(9)?,
-        mentioned_me: r.get::<_, i64>(10)? != 0,
+        title: r.get(8)?,
+        content: r.get(9)?,
+        author_name: r.get(10)?,
+        author_open_id: r.get(11)?,
+        mentioned_me: r.get::<_, i64>(12)? != 0,
         status,
-        source_url: r.get(12)?,
-        revision_hash: r.get(13)?,
-        linked_task_id: r.get(14)?,
+        source_url: r.get(14)?,
+        revision_hash: r.get(15)?,
+        linked_task_id: r.get(16)?,
         raw_meta: raw_meta.and_then(|s| serde_json::from_str(&s).ok()),
-        source_updated_at: r.get(16)?,
-        first_seen_at: r.get(17)?,
-        updated_at: r.get(18)?,
+        source_updated_at: r.get(18)?,
+        first_seen_at: r.get(19)?,
+        updated_at: r.get(20)?,
     })
 }
 
@@ -194,11 +202,13 @@ impl Store {
         self.get_feishu_binding(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_feishu_poll_state(
         &mut self,
         id: &str,
         title: Option<&str>,
         table_id: Option<&str>,
+        tables: Option<&[FeishuSubTable]>,
         kb_path: Option<&str>,
         revision: Option<&str>,
         synced_kb: bool,
@@ -213,12 +223,16 @@ impl Store {
             .map(str::to_string)
             .or(cur.table_id)
             .unwrap_or_default();
+        let next_tables_json = match tables {
+            Some(list) => Some(serde_json::to_string(list)?),
+            None => (!cur.tables.is_empty()).then(|| serde_json::to_string(&cur.tables)).transpose()?,
+        };
         let next_kb = kb_path.map(str::to_string).or(cur.kb_path);
         let next_rev = revision.map(str::to_string).or(cur.last_revision);
         let next_synced = if synced_kb { Some(now) } else { cur.last_synced_at };
         self.conn.execute(
-            "UPDATE feishu_bindings SET title=?1,table_id=?2,kb_path=?3,last_polled_at=?4,last_synced_at=?5,last_revision=?6,last_error=?7,updated_at=?4 WHERE id=?8",
-            params![next_title, next_table, next_kb, now, next_synced, next_rev, last_error, id],
+            "UPDATE feishu_bindings SET title=?1,table_id=?2,tables_json=?3,kb_path=?4,last_polled_at=?5,last_synced_at=?6,last_revision=?7,last_error=?8,updated_at=?5 WHERE id=?9",
+            params![next_title, next_table, next_tables_json, next_kb, now, next_synced, next_rev, last_error, id],
         )?;
         self.get_feishu_binding(id)
     }
@@ -235,7 +249,7 @@ impl Store {
     pub fn upsert_feishu_item(&mut self, input: UpsertFeishuItem) -> Result<UpsertItemOutcome> {
         let now = now_ms();
         let raw_meta = input.raw_meta.as_ref().and_then(|v| serde_json::to_string(v).ok());
-        let existing: Option<(String, String, String)> = self
+        let mut existing: Option<(String, String, String)> = self
             .conn
             .query_row(
                 "SELECT id, revision_hash, status FROM feishu_items WHERE binding_id=?1 AND source_kind=?2 AND external_id=?3",
@@ -244,15 +258,37 @@ impl Store {
             )
             .optional()?;
 
+        // 兼容升级：旧版多维表记录 external_id 不含 `table_id:` 前缀，平滑原地迁移避免重复行
+        if existing.is_none()
+            && input.source_kind == FeishuItemSource::Record
+            && let Some((_, legacy_rec_id)) = input.external_id.rsplit_once(':')
+            && let Some((lid, lhash, lstatus)) = self
+                .conn
+                .query_row(
+                    "SELECT id, revision_hash, status FROM feishu_items WHERE binding_id=?1 AND source_kind='record' AND external_id=?2 AND table_id IS NULL",
+                    params![input.binding_id, legacy_rec_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+        {
+            self.conn.execute(
+                "UPDATE feishu_items SET external_id=?1 WHERE id=?2",
+                params![input.external_id, lid],
+            )?;
+            existing = Some((lid, lhash, lstatus));
+        }
+
         if let Some((id, old_hash, old_status)) = existing {
             let changed = old_hash != input.revision_hash;
             if changed {
                 let next_status = if old_status == "dismissed" { "open" } else { old_status.as_str() };
                 self.conn.execute(
-                    "UPDATE feishu_items SET item_type=?1,title=?2,content=?3,author_name=?4,author_open_id=?5,
-                     mentioned_me=?6,status=?7,source_url=?8,revision_hash=?9,raw_meta=?10,source_updated_at=?11,updated_at=?12
-                     WHERE id=?13",
+                    "UPDATE feishu_items SET table_id=?1,table_name=?2,item_type=?3,title=?4,content=?5,author_name=?6,author_open_id=?7,
+                     mentioned_me=?8,status=?9,source_url=?10,revision_hash=?11,raw_meta=?12,source_updated_at=?13,updated_at=?14
+                     WHERE id=?15",
                     params![
+                        input.table_id,
+                        input.table_name,
                         input.item_type.as_str(),
                         input.title,
                         input.content,
@@ -279,14 +315,16 @@ impl Store {
 
         let id = new_id();
         self.conn.execute(
-            "INSERT INTO feishu_items(id,binding_id,project_id,source_kind,external_id,item_type,title,content,
+            "INSERT INTO feishu_items(id,binding_id,project_id,table_id,table_name,source_kind,external_id,item_type,title,content,
              author_name,author_open_id,mentioned_me,status,source_url,revision_hash,raw_meta,
              source_updated_at,first_seen_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'open',?12,?13,?14,?15,?16,?16)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'open',?14,?15,?16,?17,?18,?18)",
             params![
                 id,
                 input.binding_id,
                 input.project_id,
+                input.table_id,
+                input.table_name,
                 input.source_kind.as_str(),
                 input.external_id,
                 input.item_type.as_str(),
@@ -321,19 +359,19 @@ impl Store {
         let mut out = Vec::new();
         match (project_id, binding_id) {
             (_, Some(bid)) => {
-                let mut st = self.conn.prepare(&format!("{ITEM_SELECT} WHERE binding_id=?1 ORDER BY mentioned_me DESC, updated_at DESC LIMIT 300"))?;
+                let mut st = self.conn.prepare(&format!("{ITEM_SELECT} WHERE binding_id=?1 ORDER BY mentioned_me DESC, source_updated_at DESC, updated_at DESC LIMIT 1000"))?;
                 for row in st.query_map([bid], item_from_row)? {
                     out.push(row?);
                 }
             }
             (Some(pid), None) => {
-                let mut st = self.conn.prepare(&format!("{ITEM_SELECT} WHERE project_id=?1 ORDER BY mentioned_me DESC, updated_at DESC LIMIT 300"))?;
+                let mut st = self.conn.prepare(&format!("{ITEM_SELECT} WHERE project_id=?1 ORDER BY mentioned_me DESC, source_updated_at DESC, updated_at DESC LIMIT 1000"))?;
                 for row in st.query_map([pid], item_from_row)? {
                     out.push(row?);
                 }
             }
             (None, None) => {
-                let mut st = self.conn.prepare(&format!("{ITEM_SELECT} ORDER BY mentioned_me DESC, updated_at DESC LIMIT 300"))?;
+                let mut st = self.conn.prepare(&format!("{ITEM_SELECT} ORDER BY mentioned_me DESC, source_updated_at DESC, updated_at DESC LIMIT 1000"))?;
                 for row in st.query_map([], item_from_row)? {
                     out.push(row?);
                 }
@@ -407,8 +445,10 @@ mod tests {
             .upsert_feishu_item(UpsertFeishuItem {
                 binding_id: b.id.clone(),
                 project_id: p.project.id.clone(),
+                table_id: Some("tbl01".into()),
+                table_name: Some("buglist 二期".into()),
                 source_kind: FeishuItemSource::Record,
-                external_id: "rec_1".into(),
+                external_id: "tbl01:rec_1".into(),
                 item_type: FeishuItemType::Bug,
                 title: "登录超时".into(),
                 content: "重试一次后恢复".into(),
@@ -422,6 +462,7 @@ mod tests {
             })
             .unwrap();
         assert!(r1.is_new && !r1.content_changed);
+        assert_eq!(r1.item.table_name.as_deref(), Some("buglist 二期"));
         assert_eq!(s.count_open_feishu_mentions().unwrap(), 1);
 
         // 同哈希幂等
@@ -429,8 +470,10 @@ mod tests {
             .upsert_feishu_item(UpsertFeishuItem {
                 binding_id: b.id.clone(),
                 project_id: p.project.id.clone(),
+                table_id: Some("tbl01".into()),
+                table_name: Some("buglist 二期".into()),
                 source_kind: FeishuItemSource::Record,
-                external_id: "rec_1".into(),
+                external_id: "tbl01:rec_1".into(),
                 item_type: FeishuItemType::Bug,
                 title: "登录超时".into(),
                 content: "重试一次后恢复".into(),
@@ -451,8 +494,10 @@ mod tests {
             .upsert_feishu_item(UpsertFeishuItem {
                 binding_id: b.id.clone(),
                 project_id: p.project.id.clone(),
+                table_id: Some("tbl01".into()),
+                table_name: Some("buglist 二期".into()),
                 source_kind: FeishuItemSource::Record,
-                external_id: "rec_1".into(),
+                external_id: "tbl01:rec_1".into(),
                 item_type: FeishuItemType::Bug,
                 title: "登录超时（必现）".into(),
                 content: "补充复现步骤".into(),

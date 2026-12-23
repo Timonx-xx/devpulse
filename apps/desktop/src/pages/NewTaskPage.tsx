@@ -38,7 +38,7 @@ export function NewTaskPage({
   initialPrompt?: string;
   initialBaseRef?: string;
   fromCapsule?: { no: number; title: string; note?: string };
-  fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; itemType: string };
+  fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
 }) {
   const projects = useStore((s) => s.projects);
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
@@ -148,7 +148,9 @@ export function NewTaskPage({
           <div className="banner info">
             <Icon name="link" />
             <span className="banner-t">
-              来自飞书文档 <b>{fromFeishu.bindingTitle}</b> · {fromFeishu.title}（已自动附带原文链接与上下文，创建任务后自动关联状态）
+              来自飞书文档 <b>{fromFeishu.bindingTitle}</b>
+              {fromFeishu.tableName && <> · 子表 <b>{fromFeishu.tableName}</b></>}
+              {" · "}{fromFeishu.title}（已自动附带原文链接与完整字段上下文，创建任务后自动关联状态）
             </span>
             <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
           </div>
