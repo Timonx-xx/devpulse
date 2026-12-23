@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use devpulse_core::model::*;
 use devpulse_core::{Store, StoreError, ids};
@@ -110,6 +110,9 @@ pub struct EngineSettings {
     /// 关闭“派活时附带相关知识库条目”（默认开启）。
     #[serde(default)]
     pub knowledge_off: bool,
+    /// 添加新项目或打开缺少 `.ai` / `docs` 目录的项目时，自动创建 `.ai`（规则入口+SOP 模板）与 `docs` 骨架（默认关闭，需用户开启）。
+    #[serde(default)]
+    pub auto_scaffold_kb: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -168,7 +171,7 @@ struct Runtime {
 pub struct Engine {
     workspace_gate: tokio::sync::RwLock<()>,
     store: Arc<Mutex<Store>>,
-    data_dir: PathBuf,
+    data_dir: RwLock<PathBuf>,
     sink: Arc<dyn EventSink>,
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     rt: Arc<Mutex<Runtime>>,
@@ -182,7 +185,33 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
         attach::clear_inbox(&data_dir);
-        Arc::new(Self { workspace_gate: Default::default(), store, data_dir, sink, server: tokio::sync::Mutex::new(None), rt: Arc::new(Mutex::new(Runtime::default())), models: Mutex::new(None) })
+        Arc::new(Self {
+            workspace_gate: Default::default(),
+            store,
+            data_dir: RwLock::new(data_dir),
+            sink,
+            server: tokio::sync::Mutex::new(None),
+            rt: Arc::new(Mutex::new(Runtime::default())),
+            models: Mutex::new(None),
+        })
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        attach::clear_inbox(&dir);
+        *self.data_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    pub fn has_active_turns(&self) -> bool {
+        let rt = lock(&self.rt);
+        rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some()) || !rt.approvals.is_empty()
+    }
+
+    pub async fn lock_workspace_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.workspace_gate.write().await
     }
 
     pub fn store(&self) -> &Arc<Mutex<Store>> {
@@ -299,7 +328,7 @@ impl Engine {
         let short: String = task.id.chars().rev().take(8).collect::<String>().chars().rev().collect();
         let (cwd, branch, base) = match session.workspace_mode {
             WorkspaceMode::ScratchDir => {
-                let dir = self.data_dir.join("scratch").join(&task.id);
+                let dir = self.data_dir().join("scratch").join(&task.id);
                 std::fs::create_dir_all(&dir).map_err(|e| EngineError::Invalid(format!("创建临时目录失败：{e}")))?;
                 // 初始化为 git 仓库，便于 Diff 审阅
                 let _ = git::run(&dir, &["init", "-q"]);
@@ -319,7 +348,7 @@ impl Engine {
                     (root.clone(), git::current_branch(&root), base)
                 } else {
                     let slug = slugify(&proj.project.name);
-                    let dir = self.data_dir.join("worktrees").join(format!("{slug}-{short}"));
+                    let dir = self.data_dir().join("worktrees").join(format!("{slug}-{short}"));
                     let branch = format!("devpulse/{short}");
                     let base = git::add_worktree_from(&root, &dir, &branch, base_ref)?;
                     (dir, Some(branch), Some(base))
@@ -536,7 +565,7 @@ impl Engine {
     }
 
     async fn collect_attachments(&self, task_id: &str, paths: Vec<String>) -> Result<Vec<attach::Attachment>> {
-        let (dir, id) = (self.data_dir.clone(), task_id.to_string());
+        let (dir, id) = (self.data_dir(), task_id.to_string());
         tokio::task::spawn_blocking(move || attach::collect(&dir, &id, &paths)).await.map_err(|e| EngineError::Invalid(e.to_string()))?.map_err(EngineError::Invalid)
     }
 
@@ -566,11 +595,11 @@ impl Engine {
         Ok(())
     }
 
-    /// 挑选与本次消息相关、且本线程尚未附带过的知识库条目（读执行目录里的 docs/，与代码同版本）。
+    /// 挑选与本次消息相关、且本线程尚未附带过的知识库条目（读执行目录里的 docs/ 与 .ai/，与代码同版本）。
     async fn pick_knowledge(&self, session: &Session, tid: &str, text: &str) -> Vec<knowledge::Entry> {
         let Some(cwd) = session.cwd.clone().filter(|_| !self.settings().knowledge_off) else { return Vec::new() };
         let text = text.to_string();
-        let found = tokio::task::spawn_blocking(move || knowledge::relevant(Path::new(&cwd), &text, 4)).await.unwrap_or_default();
+        let found = tokio::task::spawn_blocking(move || knowledge::relevant(Path::new(&cwd), &text, 6)).await.unwrap_or_default();
         let rt = lock(&self.rt);
         let seen = rt.threads.get(tid).map(|t| &t.knowledge);
         found.into_iter().filter(|e| !seen.is_some_and(|s| s.contains(&e.path))).collect()
@@ -655,15 +684,16 @@ impl Engine {
         let mut store = lock(&self.store);
         let task = store.get_task(id)?;
         let session = store.current_session(id)?;
-        let src = self.data_dir.join("scratch").join(&task.id);
-        let dst = self.data_dir.join("tasks").join(&task.id);
+        let data_dir = self.data_dir();
+        let src = data_dir.join("scratch").join(&task.id);
+        let dst = data_dir.join("tasks").join(&task.id);
         if !task.scratch || session.workspace_mode != WorkspaceMode::ScratchDir
             || session.cwd.as_deref().map(Path::new) != Some(src.as_path())
             || !src.is_dir() || src.is_symlink() || dst.symlink_metadata().is_ok() {
             return Err(EngineError::Invalid("临时目录不可用或目标目录已存在".into()));
         }
         store.ensure_task_idle(id)?;
-        std::fs::create_dir_all(self.data_dir.join("tasks"))
+        std::fs::create_dir_all(data_dir.join("tasks"))
             .and_then(|_| std::fs::rename(&src, &dst))
             .map_err(|e| EngineError::Invalid(format!("迁移临时目录失败：{e}")))?;
         let task = match store.promote_scratch(id, project_id, &dst.to_string_lossy()) {
@@ -702,7 +732,7 @@ impl Engine {
             match s.workspace_mode {
                 WorkspaceMode::ScratchDir => {
                     // 旧版本转正只更新了任务标记，仍可能留下 scratch_dir。
-                    if task.scratch && cwd == self.data_dir.join("scratch").join(task_id) {
+                    if task.scratch && cwd == self.data_dir().join("scratch").join(task_id) {
                         let _ = std::fs::remove_dir_all(&cwd);
                     } else {
                         kept = Some(format!("已保留工作目录：{}", cwd.display()));
@@ -721,7 +751,7 @@ impl Engine {
             }
         }
         lock(&self.store).delete_task(task_id)?;
-        let _ = std::fs::remove_dir_all(attach::task_dir(&self.data_dir, task_id));
+        let _ = std::fs::remove_dir_all(attach::task_dir(&self.data_dir(), task_id));
         self.emit(EngineEvent::TaskRemoved { task_id: task_id.into() });
         Ok(kept)
     }

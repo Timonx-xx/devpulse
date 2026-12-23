@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type AppInfo, type CodexProbe, type EngineSettings } from "../api";
+import { open } from "@tauri-apps/plugin-dialog";
+import { api, type AppInfo, type CodexProbe, type EngineSettings, type MigrationReport, type StorageInfo } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { setTheme, useTheme, type ThemePref } from "../theme";
 import { Group, Row } from "../components/Form";
@@ -11,12 +12,25 @@ import { addProjectFlow } from "./NewTaskPage";
 import { FeishuSection } from "./FeishuSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "engine" | "prompt" | "projects" | "feishu" | "sync" | "about";
+type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
-  ["general", "外观", "overview"], ["engine", "执行引擎", "terminal"], ["prompt", "规范与知识库", "book"],
-  ["projects", "项目", "folder"], ["feishu", "飞书文档", "link"], ["sync", "多设备同步", "device"], ["about", "关于", "alert"],
+  ["general", "外观", "overview"],
+  ["engine", "执行引擎", "terminal"],
+  ["prompt", "规范与知识库", "book"],
+  ["projects", "项目", "folder"],
+  ["storage", "数据目录", "archive"],
+  ["feishu", "飞书文档", "link"],
+  ["sync", "多设备同步", "device"],
+  ["about", "关于", "alert"],
 ];
 let lastPane: Pane = "general";
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 export function SettingsPage({ initial }: { initial?: string }) {
   const [pane, setPane] = useState<Pane>(() => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : lastPane));
@@ -30,16 +44,17 @@ export function SettingsPage({ initial }: { initial?: string }) {
     setS(next);
     const key = JSON.stringify(next);
     if (key === saved.current) return;
-    try { await actions.saveSettings(next); saved.current = key; toast("已保存", "从下一次派活起生效", "success"); } catch (e) { toastError(e); }
+    try { await actions.saveSettings(next); saved.current = key; toast("已保存", "配置已更新并生效", "success"); } catch (e) { toastError(e); }
   };
   const view: Record<Pane, ReactNode> = {
     general: <Look />,
     engine: s && <Engine s={s} save={save} />,
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
+    storage: <Storage />,
     feishu: <FeishuSection />,
     sync: <SyncSection />,
-    about: <About />,
+    about: <About onOpenStorage={() => { lastPane = "storage"; setPane("storage"); }} />,
   };
   return (
     <div className="page">
@@ -120,10 +135,14 @@ function Prompt({ s, setS, save }: Edit) {
   useEffect(() => { api.basePrompt().then(setText).catch(() => {}); }, []);
   return (
     <>
-      <Group title="知识库">
+      <Group title="知识库" note="支持自动发现项目根 docs/、根 .ai/ 与子项目 .ai/；不会覆盖已有文件。">
         <label className="fr">
-          <div className="fr-t">派活时附带相关条目<small>按任务描述从项目 docs/ 挑选最多 4 篇，随消息发给 codex</small></div>
+          <div className="fr-t">派活时附带相关条目<small>AGENT_RULES 与 SOP 高权重注入，变更流水降权，历史快照仅检索不注入（最多 6 篇）</small></div>
           <input type="checkbox" className="switch" checked={!s.knowledge_off} onChange={(e) => save({ ...s, knowledge_off: !e.target.checked })} />
+        </label>
+        <label className="fr">
+          <div className="fr-t">新项目或无目录时自动创建 .ai 与 docs 骨架<small>开启后，添加项目或打开缺少 .ai/、docs/ 的项目时自动补齐规则入口（AGENT_RULES.md）、SOP 模板与文档骨架</small></div>
+          <input type="checkbox" className="switch" checked={!!s.auto_scaffold_kb} onChange={(e) => save({ ...s, auto_scaffold_kb: e.target.checked })} />
         </label>
       </Group>
       <Group title="规范" note="项目自己的 AGENTS.md 由 codex 自动读取，优先于这里的内容。">
@@ -155,13 +174,154 @@ function Projects() {
   );
 }
 
-function About() {
+function Storage() {
+  const [info, setInfo] = useState<StorageInfo | null>(null);
+  const [target, setTarget] = useState("");
+  const [migrateExisting, setMigrateExisting] = useState(true);
+  const [cleanupOld, setCleanupOld] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<MigrationReport | null>(null);
+
+  const load = () => api.storageInfo().then(setInfo).catch(toastError);
+  useEffect(() => { load(); }, []);
+
+  const chooseDir = async () => {
+    const dir = await open({ directory: true, multiple: false, title: "选择新的数据保存目录" });
+    if (dir && !Array.isArray(dir)) setTarget(dir);
+  };
+
+  const apply = async () => {
+    const dest = target.trim();
+    if (!dest || !info || busy) return;
+    const ok = await confirmDialog(
+      migrateExisting ? "确认迁移数据目录？" : "确认切换数据目录？",
+      <div>
+        <p>目标位置：<code>{dest}</code></p>
+        <p className="muted small">
+          {migrateExisting
+            ? `将安全备份本地 SQLite 数据库、隔离工作区、附件与加密凭据库到新目录并校验完整性${cleanupOld ? "；校验通过后清理原目录中的 DevPulse 数据" : "；原目录文件将保留作为备份"}。`
+            : "不搬移现有数据，直接切换到目标目录的本地库（如不存在将初始化新库）。"}
+        </p>
+      </div>,
+      { okText: migrateExisting ? "开始迁移" : "切换目录" },
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const r = await api.storageMigrate(dest, migrateExisting, migrateExisting && cleanupOld);
+      setReport(r);
+      setTarget("");
+      await load();
+      await actions.refresh();
+      window.dispatchEvent(new CustomEvent("dp-storage-changed"));
+      toast(
+        r.migrated ? "数据目录已迁移并生效" : "已切换数据目录",
+        r.migrated ? `共迁移 ${r.copied_files} 个文件（${formatBytes(r.copied_bytes)}）` : r.new_dir,
+        "success",
+      );
+    } catch (e) {
+      toastError(e, "数据目录操作失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sourceLabel = !info ? "—" : info.from_env ? "环境变量（DEVPULSE_DATA_DIR）" : info.configured_dir ? "自定义目录" : "默认目录";
+
+  return (
+    <>
+      {info?.on_c_drive && (
+        <div className="banner warn set-banner">
+          <Icon name="alert" />
+          <span className="banner-t">
+            <b>当前数据目录位于 Windows C 盘</b>：隔离工作区（worktrees）、附件与本地数据库会持续占用系统盘空间，建议迁移到其他磁盘
+            {info.suggested_dir ? <>（推荐 <code>{info.suggested_dir}</code>）</> : ""}。
+          </span>
+          {info.suggested_dir && !info.from_env && (
+            <button className="btn small primary" onClick={() => setTarget(info.suggested_dir!)}>填入推荐目录</button>
+          )}
+        </div>
+      )}
+      {info?.from_env && (
+        <div className="banner set-banner">
+          <Icon name="alert" />
+          <span className="banner-t">当前由环境变量 <code>DEVPULSE_DATA_DIR</code> 指定保存位置，如需在设置页切换，请先移除该环境变量并重启应用。</span>
+        </div>
+      )}
+      <Group title="当前保存位置" note="本地数据库、隔离工作区、任务附件与加密凭据保险箱均存放在数据目录内；代码仓库主检出不受影响。">
+        <Row label="生效目录"><code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code></Row>
+        <Row label="配置来源"><span className="pill">{sourceLabel}</span></Row>
+        {info && (
+          <Row label="空间占用" desc={`数据库 ${formatBytes(info.usage.db_bytes)} · 工作区 ${formatBytes(info.usage.worktrees_bytes)} · 附件 ${formatBytes(info.usage.attachments_bytes)} · 其余 ${formatBytes(info.usage.other_bytes)}`}>
+            <b>{formatBytes(info.usage.total_bytes)}</b>
+            <span className="muted small">（{info.usage.total_files} 个文件）</span>
+          </Row>
+        )}
+      </Group>
+
+      <Group title="修改与迁移" note="迁移前会校验无正在运行的任务，使用 SQLite VACUUM INTO 一致备份并自动修正库内路径与 git worktree 关联。">
+        <Row stack label="新数据目录" desc={info?.on_c_drive ? "建议选择 D 盘等非系统盘路径" : "可选择空目录（迁移现有数据）或已有的 DevPulse 数据目录（仅切换）"}>
+          <div className="row gap">
+            <input
+              className="input"
+              style={{ flex: 1 }}
+              disabled={busy || !!info?.from_env}
+              value={target}
+              onChange={(e) => setTarget(e.target.value)}
+              placeholder={info?.suggested_dir ?? "输入或选择绝对路径"}
+            />
+            <button className="btn" disabled={busy || !!info?.from_env} onClick={chooseDir}>选择目录…</button>
+          </div>
+        </Row>
+        <label className="fr">
+          <div className="fr-t">迁移现有数据到新目录<small>拷贝数据库、工作区、附件与飞书加密凭据并自动修正路径；取消勾选则仅切换目录</small></div>
+          <input type="checkbox" className="switch" disabled={busy || !!info?.from_env} checked={migrateExisting} onChange={(e) => setMigrateExisting(e.target.checked)} />
+        </label>
+        {migrateExisting && (
+          <label className="fr">
+            <div className="fr-t">迁移校验通过后清理原目录<small>仅删除原目录中 DevPulse 自身的库与缓存，绝不删除目录内其他无关文件</small></div>
+            <input type="checkbox" className="switch" disabled={busy || !!info?.from_env} checked={cleanupOld} onChange={(e) => setCleanupOld(e.target.checked)} />
+          </label>
+        )}
+        <Row label="执行" desc={info?.configured_dir && info.default_dir !== info.data_dir ? `默认目录：${info.default_dir}` : undefined}>
+          {info?.configured_dir && !info.from_env && (
+            <button className="btn small" disabled={busy} onClick={() => setTarget(info.default_dir)}>填入默认目录</button>
+          )}
+          <button className="btn primary" disabled={busy || !!info?.from_env || !target.trim()} onClick={apply}>
+            {busy ? "正在处理…" : migrateExisting ? "迁移并切换" : "切换目录"}
+          </button>
+        </Row>
+      </Group>
+
+      {report && (
+        <Group title="最近一次迁移结果">
+          <Row label="新目录"><code className="clip" title={report.new_dir}>{report.new_dir}</code></Row>
+          <Row label="迁移明细">
+            {report.migrated
+              ? `复制 ${report.copied_files} 个文件（${formatBytes(report.copied_bytes)}），修正 ${report.rewritten_sessions} 个会话路径${report.repaired_worktrees ? `，修复 ${report.repaired_worktrees} 个 worktree` : ""}${report.cleaned_old ? "，已清理原目录" : "，原目录已保留备份"}`
+              : "已直接切换到目标目录"}
+          </Row>
+          {report.warnings.length > 0 && (
+            <Row stack label="提示">
+              <pre className="out fr-pre">{report.warnings.join("\n")}</pre>
+            </Row>
+          )}
+        </Group>
+      )}
+    </>
+  );
+}
+
+function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   const [info, setInfo] = useState<AppInfo | null>(null);
   useEffect(() => { api.appInfo().then(setInfo).catch(toastError); }, []);
   return (
     <Group note="数据保存在本机。连接团队中心后只同步任务状态摘要，代码与会话内容留在执行设备上。">
       <Row label="版本">{info ? `DevPulse ${info.version}` : "—"}</Row>
-      <Row label="数据目录"><code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code></Row>
+      <Row label="数据目录">
+        <code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code>
+        <button className="btn small" onClick={onOpenStorage}>更改/迁移…</button>
+      </Row>
       <Row label="设备 ID"><code className="clip" title={info?.device_id}>{info?.device_id ?? "—"}</code></Row>
     </Group>
   );

@@ -1111,7 +1111,7 @@ mod tests {
         assert!(!written2);
         let hits = knowledge::search(&repo, "17879 冲突");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, rel);
+        assert_eq!(hits[0].path, format!("docs/{rel}"));
 
         // 4. 云文档 blocks 中 @ou_me 解析为人名
         let doc_b = sample_binding(FeishuDocKind::Requirement, FeishuDocType::Docx);

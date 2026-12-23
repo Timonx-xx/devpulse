@@ -1,11 +1,28 @@
 ---
 category: contract
-tags: ["知识库", "派活"]
-covers: ["crates/devpulse-runner/src/knowledge.rs", "crates/devpulse-runner/src/prompts/base.md"]
+tags: ["知识库", "派活", "多目录", ".ai"]
+covers: ["crates/devpulse-runner/src/knowledge.rs", "crates/devpulse-runner/src/project.rs", "crates/devpulse-runner/src/prompts/base.md"]
 ---
 # 项目知识库约定
 
-知识库就是项目仓库里的 `docs/`：每篇 Markdown 是一个条目，随代码一起提交和评审。DevPulse 不另存副本，也不上传内容。
+知识库自动发现项目仓库内的 `docs/` 与根/子项目 `.ai/` 目录：每篇 Markdown 是一个条目，随代码一起提交和评审。DevPulse 不另存副本，也不上传内容。
+
+## 多目录发现
+
+- 自动发现根目录 `docs/`、`.ai/` 以及深度 1～3 层的子项目 `<subproject>/.ai/`、`<subproject>/docs/`。
+- 自动跳过 `node_modules`、`target`、`dist`、`build`、`.git`、`vendor` 等依赖/构建目录以及符号链接。
+- 条目路径统一使用相对仓库根路径（如 `.ai/AGENT_RULES.md`、`apps/web/.ai/sop/release.md`、`docs/contracts/order.md`），并向下兼容历史不带 `docs/` 前缀的读取路径。
+
+## 骨架自动创建
+
+- 骨架包含：
+  - `.ai/AGENT_RULES.md`（规则入口）
+  - `.ai/sop/feature-delivery.md`（SOP 模板）
+  - `docs/overview.md`（项目速览）
+  - `docs/CHANGELOG.md`（变更记录）
+  - `AGENTS.md`（根协作规范入口）
+- 创建时只补缺失文件，绝不覆盖已有内容。
+- 在“设置 → 规范与知识库”中可控制 **「新项目或无目录时自动创建 .ai 与 docs 骨架」**（默认关闭，需用户开启征得同意；关闭时添加项目或进入知识库页仍可手动确认一键补齐）。
 
 ## 文件头
 
@@ -22,12 +39,28 @@ verified: 1a2b3c4d5e6f
 
 | 字段 | 含义 |
 | --- | --- |
-| category | `decision` 决策、`architecture` 架构、`pitfall` 踩坑、`contract` 契约，其余归为说明。没写时按所在目录推断（`decisions/`、`architecture/`、`pitfalls/`、`contracts/`） |
+| category | `rule` 规则、`sop` 标准作业程序、`decision` 决策、`architecture` 架构、`pitfall` 踩坑、`contract` 契约，其余归为 `guide` 说明。没写时按文件名与目录推断（`AGENT_RULES.md`、`sop/`、`decisions/`、`architecture/`、`pitfalls/`、`contracts/`） |
+| policy / tier | 可选显式覆盖派活策略：`priority` / `normal` / `demoted` / `search_only`（或 `inject: false`、`search_only: true`） |
 | tags | 标签 |
 | covers | 这篇文档描述的代码：文件、目录或通配路径，相对仓库根目录 |
 | verified | 最近一次人工核对时的提交，由“内容仍正确”按钮写入，不要手写 |
 
-没写 `covers` 时，正文里用反引号写出、且真实存在的文件路径会被当作关联代码。
+没写 `covers` 时，非流水/非快照条目正文里用反引号写出、且真实存在的文件路径会被当作关联代码。
+
+## 分层权重与派活注入
+
+| 层级 | 识别规则 | 派活注入策略 | 全文检索 |
+| --- | --- | --- | --- |
+| 高权重（`priority`） | `AGENT_RULES.md` / `agent-rules.md`、`sop/` 目录或 `category: rule \| sop` | 高权重优先注入；根 `AGENT_RULES` 与命中子项目的 `AGENT_RULES` 保底注入 | 参与（优先排序） |
+| 常规（`normal`） | `decision`、`architecture`、`pitfall`、`contract`、`guide` | 按任务描述相关性注入 | 参与 |
+| 变更流水（`demoted`） | `CHANGELOG.md`、`changes/`、`logs/`、`worklog/`、`变更流水` 等 | 显著降权（0.25x），不挤占规则与常规文档席位 | 参与（适当降权） |
+| 历史快照（`search_only`） | `snapshots/`、`prd-snapshots/`、`archive/`、`history/`、`历史快照` 或 `inject: false` | **严格不注入** | 参与 |
+
+- 按分层权重与任务描述的词语重合度挑选，最多 6 篇，每篇最多 1600 字；没有明显相关条目且无保底规则时不附带。
+- 随首条消息、追问和新上下文发送，同一线程内不重复；运行中的纠偏和临时会话不附带。
+- 待更新的条目会注明哪些代码改过，提醒 AI 先核对。
+- 会话里会显示附带了哪些条目。可在“设置 → 规范与知识库”关闭。
+- 读取的是任务工作目录里的 `docs/` 与 `.ai/`；使用隔离工作区时，未提交的文档不会被附带。
 
 ## 保鲜状态
 
@@ -38,16 +71,8 @@ verified: 1a2b3c4d5e6f
 | 未关联代码 | 没有可比对的路径 |
 | 无法比对 | 不是 git 仓库，或文档还没有提交记录 |
 
-它只说明“代码动过而文档没动”，不判断内容对错。合并分支前，若改动触及某篇文档声明的 `covers` 而文档没有一起更新，也会提示。
-
-## 派活时附带
-
-- 按任务描述与标题、标签、路径、正文的词语重合度挑选，最多 4 篇，每篇最多 1600 字；没有明显相关的就不附带。
-- 随首条消息、追问和新上下文发送，同一线程内不重复；运行中的纠偏和临时会话不附带。
-- 待更新的条目会注明哪些代码改过，提醒 AI 先核对。
-- 会话里会显示附带了哪些条目。可在“设置 → 规范与知识库”关闭。
-- 读取的是任务工作目录里的 `docs/`；使用隔离工作区时，未提交的文档不会被附带。
+保鲜比对覆盖所有已发现的 `docs/` 与 `.ai/` 目录。合并分支前，若改动触及某篇非快照文档声明的 `covers` 而文档没有一起更新，也会提示。
 
 ## 检索
 
-空格分隔的词要全部出现，标题和标签命中排在前面。每次直接扫描文件，不建索引；单文件超过 512 KB 或目录深于 5 层的不参与。
+空格分隔的词要全部出现，标题和标签命中排在前面，并结合分层权重排序。每次直接扫描文件，不建外置索引；单文件超过 512 KB 或目录深于 5 层的不参与。

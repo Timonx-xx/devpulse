@@ -123,6 +123,10 @@ impl FeishuService {
         }
     }
 
+    pub fn set_data_dir(&self, data_dir: impl Into<PathBuf>) {
+        self.vault.set_data_dir(data_dir);
+    }
+
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1741,7 +1745,7 @@ mod tests {
         // 5. 知识库可检索同步下来的多个子表内容
         let hits = knowledge::search(&repo_dir, "重复扣款");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, kb_path);
+        assert_eq!(hits[0].path, format!("docs/{kb_path}"));
         assert_eq!(knowledge::search(&repo_dir, "退款对账单").len(), 1);
 
         // 6. 验证评论 @人名解析 & 多子表条目属性与完整上下文转任务

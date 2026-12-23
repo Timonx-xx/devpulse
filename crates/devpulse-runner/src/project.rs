@@ -1,4 +1,4 @@
-//! 项目规范：docs/ 骨架引导、项目文档读取（百科信息源）、合并前钩子检查。
+//! 项目规范：多目录知识库发现（`docs/` 与子项目 `.ai/`）、`.ai` + `docs` 骨架引导、文档安全读写、合并前钩子检查。
 
 use std::path::{Path, PathBuf};
 
@@ -10,84 +10,302 @@ use crate::git;
 /// 内置派活提示词（git 规范 + 文档规范 + 工作方式），作为 codex `developerInstructions` 注入。
 pub const BASE_PROMPT: &str = include_str!("prompts/base.md");
 
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "vendor",
+    "third_party",
+    ".gradle",
+    ".idea",
+    ".vscode",
+    ".turbo",
+    ".cache",
+    ".devpulse",
+    "worktrees",
+    "Pods",
+    "DerivedData",
+    "tmp",
+    "temp",
+    "bower_components",
+];
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct KbRoot {
+    /// 相对仓库根目录的路径，如 `docs`、`.ai`、`apps/web/.ai`、`packages/api/docs`
+    pub path: String,
+    /// `docs` 或 `ai`
+    pub kind: String,
+    /// 归属作用域：根目录为空，子项目为其相对路径（如 `apps/web`）
+    pub scope: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DocsState {
     pub has_docs_dir: bool,
+    pub has_ai_dir: bool,
+    pub has_kb_dirs: bool,
     pub has_overview: bool,
     pub has_changelog: bool,
     pub has_agents_md: bool,
+    pub has_agent_rules: bool,
+    pub has_sop: bool,
+    pub kb_roots: Vec<KbRoot>,
+    /// 全部已发现知识目录下的 Markdown 文件（相对仓库根，如 `docs/overview.md`、`.ai/AGENT_RULES.md`）
     pub files: Vec<String>,
 }
 
+/// 自动发现项目内全部 `docs/` 与 `.ai/` 目录（含根目录及深度 1..=3 的子项目）。
+/// 跳过依赖/构建目录与符号链接，不递归进入已识别的知识库目录内部查找嵌套根。
+pub fn discover_kb_roots(root: &Path) -> Vec<KbRoot> {
+    let mut out = Vec::new();
+    walk_kb_roots(root, root, 0, &mut out);
+    out.sort_by(|a, b| {
+        fn rank(r: &KbRoot) -> (usize, &str, usize) {
+            let top = if r.scope.is_empty() { 0 } else { 1 };
+            let kind_rank = if r.kind == "ai" { 0 } else { 1 };
+            (top, r.scope.as_str(), kind_rank)
+        }
+        rank(a).cmp(&rank(b)).then_with(|| a.path.cmp(&b.path))
+    });
+    out
+}
+
+fn walk_kb_roots(root: &Path, dir: &Path, depth: usize, out: &mut Vec<KbRoot>) {
+    if depth > 3 || out.len() >= 64 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "docs" || name == ".ai" {
+            let p = entry.path();
+            if let Ok(rel) = p.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let scope = rel
+                    .parent()
+                    .map(|par| par.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let kind = if name == ".ai" { "ai" } else { "docs" };
+                out.push(KbRoot {
+                    path: rel_str,
+                    kind: kind.to_string(),
+                    scope,
+                });
+            }
+            continue;
+        }
+        if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        subdirs.push((name, entry.path()));
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, sub) in subdirs {
+        walk_kb_roots(root, &sub, depth + 1, out);
+    }
+}
+
 pub fn docs_state(root: &Path) -> DocsState {
-    let docs = root.join("docs");
+    let kb_roots = discover_kb_roots(root);
     let mut files = Vec::new();
-    collect_md(&docs, &docs, &mut files, 0);
+    for kr in &kb_roots {
+        let base = root.join(&kr.path);
+        collect_md(root, &base, &mut files, 0);
+    }
     files.sort();
+    files.dedup();
+
+    let docs = root.join("docs");
+    let ai = root.join(".ai");
+    let has_docs_dir = docs.is_dir();
+    let has_ai_dir = ai.is_dir();
+    let has_kb_dirs = !kb_roots.is_empty();
+    let has_agent_rules = files.iter().any(|f| {
+        let low = f.to_lowercase();
+        low == ".ai/agent_rules.md"
+            || low.ends_with("/.ai/agent_rules.md")
+            || low == ".ai/agent-rules.md"
+            || low.ends_with("/.ai/agent-rules.md")
+    });
+    let has_sop = files.iter().any(|f| {
+        let low = f.to_lowercase();
+        let name = low.rsplit('/').next().unwrap_or(&low);
+        low.contains("/sop/") || name.starts_with("sop-") || name.starts_with("sop_") || name == "sop.md"
+    });
+
     DocsState {
-        has_docs_dir: docs.is_dir(),
+        has_docs_dir,
+        has_ai_dir,
+        has_kb_dirs,
         has_overview: docs.join("overview.md").is_file(),
         has_changelog: docs.join("CHANGELOG.md").is_file(),
         has_agents_md: root.join("AGENTS.md").is_file() || root.join("CLAUDE.md").is_file(),
+        has_agent_rules,
+        has_sop,
+        kb_roots,
         files,
     }
 }
 
-fn collect_md(base: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
-    if depth > 4 || out.len() > 500 {
+fn collect_md(repo_root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
+    if depth > 4 || out.len() >= 1000 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = e.path();
-        if p.is_dir() {
-            collect_md(base, &p, out, depth + 1);
-        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md"))
-            && let Ok(rel) = p.strip_prefix(base)
+        if ft.is_dir() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name != ".git" && name != "node_modules" && name != "target" {
+                collect_md(repo_root, &p, out, depth + 1);
+            }
+        } else if ft.is_file()
+            && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md"))
+            && let Ok(rel) = p.strip_prefix(repo_root)
         {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
 }
 
-/// docs/ 下已存在文档的真实路径；越界路径与指向 docs/ 之外的符号链接一律拒绝。
-pub fn doc_path(root: &Path, rel: &str) -> std::io::Result<PathBuf> {
-    if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') || !rel.to_ascii_lowercase().ends_with(".md") {
-        return Err(std::io::Error::other("非法文档路径"));
-    }
-    let docs = root.join("docs").canonicalize()?;
-    let p = docs.join(rel).canonicalize()?;
-    if !p.starts_with(&docs) {
-        return Err(std::io::Error::other("非法文档路径"));
-    }
-    Ok(p)
+fn is_safe_md_rel(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    !norm.is_empty()
+        && !norm.starts_with('/')
+        && !norm.split('/').any(|s| s == ".." || s.is_empty())
+        && norm.to_ascii_lowercase().ends_with(".md")
 }
 
-/// 读取 docs/ 下的 Markdown。
+/// 知识库目录下已存在文档的真实路径（支持仓库相对路径 `docs/...` / `.ai/...` / `<subproj>/.ai/...`，
+/// 并向下兼容历史 `docs/` 相对路径）；越界路径与指向知识库目录之外的符号链接一律拒绝。
+pub fn doc_path(root: &Path, rel: &str) -> std::io::Result<PathBuf> {
+    if !is_safe_md_rel(rel) {
+        return Err(std::io::Error::other("非法文档路径"));
+    }
+    let norm = rel.replace('\\', "/");
+    let roots = discover_kb_roots(root);
+
+    // 1. 仓库相对路径命中已发现的知识库目录
+    for kr in &roots {
+        let prefix = format!("{}/", kr.path);
+        if norm.starts_with(&prefix) {
+            let base = root.join(&kr.path).canonicalize()?;
+            let p = root.join(&norm).canonicalize()?;
+            if !p.starts_with(&base) {
+                return Err(std::io::Error::other("非法文档路径"));
+            }
+            return Ok(p);
+        }
+    }
+
+    // 2. 向下兼容：不带 `docs/` 前缀的旧路径（例如 `overview.md`、`feishu/xxx.md`）
+    let docs_dir = root.join("docs");
+    if docs_dir.is_dir() {
+        let base = docs_dir.canonicalize()?;
+        let p = base.join(&norm).canonicalize()?;
+        if !p.starts_with(&base) {
+            return Err(std::io::Error::other("非法文档路径"));
+        }
+        return Ok(p);
+    }
+
+    Err(std::io::Error::other("非法文档路径"))
+}
+
+/// 读取知识库下的 Markdown。
 pub fn read_doc(root: &Path, rel: &str) -> std::io::Result<String> {
     std::fs::read_to_string(doc_path(root, rel)?)
 }
 
-/// 创建 docs/ 骨架（只补缺失文件，不覆盖已有内容）。返回新建的文件列表。
+/// 校验一个知识库目录路径是否安全合法（必须是 `docs`、`.ai`，或仓库内的 `<subproj>/docs` / `<subproj>/.ai`）。
+pub fn validate_kb_root(root: &Path, kb_root: &str) -> std::io::Result<PathBuf> {
+    let norm = kb_root.trim().trim_matches('/').replace('\\', "/");
+    if norm.is_empty() || norm.split('/').any(|s| s == ".." || s.is_empty()) {
+        return Err(std::io::Error::other("非法知识库目录"));
+    }
+    let leaf = norm.rsplit('/').next().unwrap_or("");
+    if leaf != "docs" && leaf != ".ai" {
+        return Err(std::io::Error::other("知识库目录必须以 docs 或 .ai 结尾"));
+    }
+    let repo_canon = root.canonicalize()?;
+    let target = root.join(&norm);
+    if target.exists() {
+        let target_canon = target.canonicalize()?;
+        if !target_canon.starts_with(&repo_canon) {
+            return Err(std::io::Error::other("知识库目录越出项目边界"));
+        }
+        return Ok(target_canon);
+    }
+    // 允许尚未创建的根目录 `docs` 或 `.ai`（以及已存在子项目下的 `docs`/`.ai`）
+    let parent = target.parent().unwrap_or(root);
+    let parent_canon = parent.canonicalize()?;
+    if !parent_canon.starts_with(&repo_canon) {
+        return Err(std::io::Error::other("知识库目录越出项目边界"));
+    }
+    Ok(parent_canon.join(leaf))
+}
+
+/// 创建 `.ai/` 与 `docs/` 骨架（只补缺失文件，绝不覆盖已有内容）。
+/// 包含：`.ai/AGENT_RULES.md`（规则入口）、`.ai/sop/feature-delivery.md`（SOP 模板）、
+/// `docs/overview.md`、`docs/CHANGELOG.md`、`AGENTS.md`。返回新建的文件列表。
 pub fn scaffold_docs(root: &Path, project_name: &str) -> std::io::Result<Vec<String>> {
     let mut created = Vec::new();
     let docs = root.join("docs");
+    let ai_sop = root.join(".ai").join("sop");
     std::fs::create_dir_all(&docs)?;
-    let files: [(PathBuf, String); 3] = [
+    std::fs::create_dir_all(&ai_sop)?;
+
+    let files: [(PathBuf, String); 5] = [
+        (
+            root.join(".ai").join("AGENT_RULES.md"),
+            format!(
+                "---\ncategory: rule\ntags: [\"规则\", \"入口\"]\n---\n# {project_name} Agent 规则入口（AGENT_RULES）\n\n> 本文件为高权重规则入口，派活时自动优先注入。保持简洁、可执行，避免堆积过程流水。\n\n## 架构与边界红线\n\n- （列出不可破坏的核心边界、依赖方向、安全与凭据约束）\n\n## 改动与验证约定\n\n- 修改代码前先阅读相关模块与 `docs/overview.md`。\n- 完成改动后必须运行本项目的构建与测试命令并如实报告结果。\n- 接口、配置或数据结构变化时，原位同步更新 `docs/` 对应条目。\n\n## 标准作业程序（SOP）索引\n\n- 功能开发与交付：[feature-delivery.md](sop/feature-delivery.md)\n- （按需补充发布、排障、数据迁移等 SOP 到 `.ai/sop/`）\n\n## 知识库分层约定\n\n- 高权重派活注入：`.ai/AGENT_RULES.md`、`.ai/sop/`\n- 常规知识：`docs/decisions/`、`docs/architecture/`、`docs/pitfalls/`、`docs/contracts/`\n- 变更流水（降权）：`docs/CHANGELOG.md`、`changes/`\n- 历史快照（仅检索不注入）：`docs/snapshots/`、`docs/archive/`\n"
+            ),
+        ),
+        (
+            ai_sop.join("feature-delivery.md"),
+            format!(
+                "---\ncategory: sop\ntags: [\"SOP\", \"交付\", \"模板\"]\n---\n# {project_name} 功能交付标准作业程序（SOP）\n\n> SOP 条目会在匹配任务时高权重注入。请按项目实际命令与流程替换占位说明。\n\n## 适用场景\n\n- 新增功能、接口调整或较复杂缺陷修复的标准研发闭环。\n\n## 前置检查\n\n1. 确认当前分支与工作区干净，拉取最新主干变更。\n2. 阅读 `.ai/AGENT_RULES.md` 及目标模块的关联文档。\n\n## 标准步骤\n\n1. **范围澄清**：明确改动边界、输入输出契约与边界条件。\n2. **最小实现**：遵循既有目录结构与编码规范，不做无关重构。\n3. **补齐测试**：覆盖正常路径、边界与异常回归。\n4. **同步文档**：如有契约或配置变化，原位更新 `docs/` 并在 `docs/CHANGELOG.md` 追加记录。\n\n## 验证清单\n\n- [ ] 单元测试 / 集成测试全部通过\n- [ ] 构建无新增警告或错误\n- [ ] 未提交任何密钥、Token 或本地临时产物\n\n## 异常与回滚\n\n- 若验证失败或线上回归，优先使用 `git revert` 回退对应提交，并记录踩坑文档到 `docs/pitfalls/`。\n"
+            ),
+        ),
         (
             docs.join("overview.md"),
             format!(
                 "# {project_name} 项目速览\n\n> 一分钟读懂本项目：定位、架构、怎么跑、现状。行为变化时原位更新本文。\n\n## 定位\n\n（这个项目解决什么问题、给谁用）\n\n## 架构\n\n（主要模块与依赖关系）\n\n## 本地运行\n\n```bash\n# 安装依赖 / 启动 / 测试命令\n```\n\n## 现状\n\n（已完成能力、进行中事项、已知问题）\n"
             ),
         ),
-        (docs.join("CHANGELOG.md"), "# 变更记录\n\n## 未发布\n\n- 初始化项目文档骨架\n".to_string()),
+        (
+            docs.join("CHANGELOG.md"),
+            "# 变更记录\n\n## 未发布\n\n- 初始化 `.ai/` 与 `docs/` 知识库骨架\n".to_string(),
+        ),
         (
             root.join("AGENTS.md"),
             format!(
-                "# {project_name} 协作规范（AGENTS.md）\n\n面向在本仓库工作的开发者与 AI Coding Agent。\n\n## 动手前必读\n\n- docs/overview.md\n\n## Git\n\n- 提交信息使用 Conventional Commits：`<type>(<scope>): <中文摘要>`。\n- 不提交真实凭据，只提交 `.env.example`。\n\n## 文档\n\n- 行为、接口、配置变化时同步更新 docs/，并在 docs/CHANGELOG.md 追加记录。\n\n## 常用命令\n\n- 构建：\n- 测试：\n"
+                "# {project_name} 协作规范（AGENTS.md）\n\n面向在本仓库工作的开发者与 AI Coding Agent。\n\n## 动手前必读\n\n- `.ai/AGENT_RULES.md`（高权重规则入口）\n- `.ai/sop/`（标准作业程序模板与流程）\n- `docs/overview.md`（项目现状速览）\n\n## Git\n\n- 提交信息使用 Conventional Commits：`<type>(<scope>): <中文摘要>`。\n- 不提交真实凭据，只提交 `.env.example`。\n\n## 文档\n\n- 行为、接口、配置变化时同步更新 `docs/`，并在 `docs/CHANGELOG.md` 追加记录。\n\n## 常用命令\n\n- 构建：\n- 测试：\n"
             ),
         ),
     ];
+
     for (path, content) in files {
         if !path.exists() {
             std::fs::write(&path, content)?;
@@ -120,7 +338,11 @@ fn hook_output(stdout: &[u8], stderr: &[u8]) -> String {
 
 const SECRET_PATTERN: &str = r"(-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})";
 
-/// 合并 `branch` 到当前分支前的钩子检查：提交信息规范、疑似密钥、docs 同步、项目自定义钩子。
+fn is_kb_file(f: &str) -> bool {
+    f.starts_with("docs/") || f.starts_with(".ai/") || f.contains("/docs/") || f.contains("/.ai/")
+}
+
+/// 合并 `branch` 到当前分支前的钩子检查：提交信息规范、疑似密钥、docs/.ai 同步、项目自定义钩子。
 pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
     let mut out = Vec::new();
     let range = format!("HEAD..{branch}");
@@ -143,12 +365,13 @@ pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
         out.push(HookFinding { level: "block".into(), rule: "secret".into(), message: "新增代码中疑似包含明文密钥或私钥".into() });
     }
     let files = git::run(repo, &["diff", "--name-only", &format!("HEAD...{branch}")]).unwrap_or_default();
-    let code_changed = files.lines().any(|f| !f.starts_with("docs/") && !f.ends_with(".md"));
-    let docs_changed = files.lines().any(|f| f.starts_with("docs/"));
-    if !repo.join("docs").is_dir() {
-        out.push(HookFinding { level: "warn".into(), rule: "docs-missing".into(), message: "项目缺少 docs/ 目录（强建议创建：项目百科与大屏以 docs 为信息源）".into() });
+    let code_changed = files.lines().any(|f| !is_kb_file(f) && !f.ends_with(".md"));
+    let docs_changed = files.lines().any(is_kb_file);
+    let state = docs_state(repo);
+    if !state.has_kb_dirs {
+        out.push(HookFinding { level: "warn".into(), rule: "docs-missing".into(), message: "项目缺少 .ai/ 与 docs/ 目录（建议创建骨架作为知识库与规则入口）".into() });
     } else if code_changed && !docs_changed {
-        out.push(HookFinding { level: "warn".into(), rule: "docs-sync".into(), message: "代码有改动但 docs/ 未更新，请确认是否需要同步文档".into() });
+        out.push(HookFinding { level: "warn".into(), rule: "docs-sync".into(), message: "代码有改动但 docs/ 或 .ai/ 未更新，请确认是否需要同步文档".into() });
     }
     let stale = crate::knowledge::affected(repo, branch);
     if !stale.is_empty() {
@@ -202,6 +425,45 @@ mod tests {
         assert_eq!(hook_output(b"3 errors", b""), "3 errors");
         assert_eq!(hook_output(b"details", b"lint failed\n"), "lint failed\ndetails");
         assert_eq!(hook_output(b"", b""), "（无输出）");
+    }
+
+    #[test]
+    fn discovers_docs_and_subproject_ai_while_skipping_deps() {
+        let dir = std::env::temp_dir().join(format!("dp-disc-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.join(".ai/sop")).unwrap();
+        std::fs::create_dir_all(dir.join("apps/web/.ai/sop")).unwrap();
+        std::fs::create_dir_all(dir.join("services/pay/docs")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg/docs")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug/.ai")).unwrap();
+
+        let roots = discover_kb_roots(&dir);
+        let paths: Vec<&str> = roots.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec![".ai", "docs", "apps/web/.ai", "services/pay/docs"]);
+        assert_eq!(roots[2].kind, "ai");
+        assert_eq!(roots[2].scope, "apps/web");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scaffold_creates_ai_and_docs_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("dp-scaf-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/overview.md"), "# 已有内容\n").unwrap();
+
+        let created = scaffold_docs(&dir, "测试项目").unwrap();
+        assert!(created.contains(&".ai/AGENT_RULES.md".to_string()));
+        assert!(created.contains(&".ai/sop/feature-delivery.md".to_string()));
+        assert!(created.contains(&"docs/CHANGELOG.md".to_string()));
+        assert!(created.contains(&"AGENTS.md".to_string()));
+        assert!(!created.contains(&"docs/overview.md".to_string()));
+        assert_eq!(std::fs::read_to_string(dir.join("docs/overview.md")).unwrap(), "# 已有内容\n");
+
+        let st = docs_state(&dir);
+        assert!(st.has_docs_dir && st.has_ai_dir && st.has_agent_rules && st.has_sop);
+        // 再次调用幂等
+        assert!(scaffold_docs(&dir, "测试项目").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -380,9 +380,10 @@ function ItemView({ item, pending, resolved }: { item: TurnItem; pending: Set<st
 /** 本轮附带的知识库条目，点开可跳转原文。 */
 function KbUsed({ entries }: { entries: { path: string; title: string; stale: boolean }[] }) {
   const pid = useStore((s) => (s.view.kind === "task" ? s.tasks.find((t) => t.id === (s.view as { id: string }).id)?.project_id : null));
+  const labelPath = (p: string) => (p.startsWith("docs/") || p.startsWith(".ai/") || p.includes("/.ai/") || p.includes("/docs/") ? p : `docs/${p}`);
   return (
     <div className="kb-used"><Icon name="book" size={14} />附带知识
-      {entries.map((e) => <button key={e.path} title={e.stale ? "这篇可能过期" : `docs/${e.path}`} onClick={() => actions.go({ kind: "docs", projectId: pid ?? undefined, path: e.path })}>{e.stale && <i className="dot dot-w" />}{e.title}</button>)}
+      {entries.map((e) => <button key={e.path} title={e.stale ? `${labelPath(e.path)}（这篇可能过期）` : labelPath(e.path)} onClick={() => actions.go({ kind: "docs", projectId: pid ?? undefined, path: e.path })}>{e.stale && <i className="dot dot-w" />}{e.title}</button>)}
     </div>
   );
 }

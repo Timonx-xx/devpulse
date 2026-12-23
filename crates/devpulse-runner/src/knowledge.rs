@@ -1,7 +1,11 @@
-//! 项目知识库：以仓库 `docs/` 的 Markdown 为唯一存储，元数据写在文件头（front matter）。
+//! 项目知识库：自动发现项目内 `docs/` 与根/子项目 `.ai/` 的 Markdown，元数据写在文件头（front matter）。
 //!
-//! - 检索：即时扫描，不建索引，文件怎么改都不会与索引脱节；
-//! - 派活注入：按任务描述挑选相关条目，附在首条消息之后；
+//! - 多目录发现：根 `docs/`、根 `.ai/` 与子项目 `<subproj>/.ai/`、`<subproj>/docs/`，即时扫描不建外置索引；
+//! - 分层注入策略：
+//!   - `priority`：`AGENT_RULES` / `sop` 高权重派活注入；
+//!   - `normal`：决策 / 架构 / 踩坑 / 契约 / 说明常规注入；
+//!   - `demoted`：变更流水（`CHANGELOG.md`、`changes/`、`logs/`、`worklog/` 等）降权；
+//!   - `search_only`：历史快照（`snapshots/`、`archive/`、`history/`、`prd-snapshots/` 等）只检索不注入；
 //! - 保鲜：文档之后，其关联代码（`covers`，或正文里用反引号写出的文件路径）又有改动，即标为“待更新”。
 
 use std::collections::{HashMap, HashSet};
@@ -13,12 +17,17 @@ use regex::Regex;
 use serde::Serialize;
 
 use crate::git;
-use crate::project;
+use crate::project::{self, KbRoot};
 
 /// 注入块的起始标记；引擎回显用户消息时据此剔除，不在会话里重复展示。
 pub const INJECT_TAG: &str = "<devpulse-knowledge>";
 const MAX_FILE: u64 = 512 * 1024;
 const EXCERPT: usize = 1600;
+
+pub const POLICY_PRIORITY: &str = "priority";
+pub const POLICY_NORMAL: &str = "normal";
+pub const POLICY_DEMOTED: &str = "demoted";
+pub const POLICY_SEARCH_ONLY: &str = "search_only";
 
 type Res<T> = std::result::Result<T, String>;
 
@@ -32,11 +41,21 @@ pub struct Freshness {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry {
-    /// 相对 docs/ 的路径
+    /// 相对仓库根的路径（如 `docs/overview.md`、`.ai/AGENT_RULES.md`、`apps/web/.ai/sop/release.md`）
     pub path: String,
+    /// 所属知识库根目录（如 `docs`、`.ai`、`apps/web/.ai`）
+    pub root: String,
+    /// 来源类型：`docs` 或 `ai`
+    pub source_kind: String,
+    /// 归属作用域：根目录为空，子项目为其相对路径（如 `apps/web`）
+    pub scope: String,
     pub title: String,
-    /// decision / architecture / pitfall / contract / guide
+    /// rule / sop / decision / architecture / pitfall / contract / guide
     pub category: String,
+    /// `priority`（高权重注入）/ `normal`（常规）/ `demoted`（变更流水降权）/ `search_only`（历史快照只检索）
+    pub policy: String,
+    /// 派活权重系数
+    pub weight: f32,
     pub tags: Vec<String>,
     pub covers: Vec<String>,
     /// covers 由正文推断而来（文件头未声明）
@@ -57,7 +76,7 @@ pub struct Hit {
     pub snippet: String,
 }
 
-// ---------------------------------------------------------------- 文件头
+// ---------------------------------------------------------------- 文件头与分层判定
 
 /// 拆出文件头与正文。只有首行是 `---`、能找到结尾、且内容像键值对时才认作文件头。
 fn split(text: &str) -> (Vec<&str>, &str) {
@@ -100,16 +119,153 @@ fn field(head: &[&str], key: &str) -> Vec<String> {
     list.into_iter().filter(|s| !s.is_empty()).collect()
 }
 
-fn category_of(head: &[&str], rel: &str) -> &'static str {
+fn is_agent_rules_filename(file_name_low: &str) -> bool {
+    file_name_low == "agent_rules.md"
+        || file_name_low == "agent-rules.md"
+        || file_name_low == "rules.md"
+        || file_name_low.starts_with("agent_rules-")
+        || file_name_low.starts_with("agent_rules_")
+        || file_name_low.starts_with("agent-rules-")
+}
+
+fn is_sop_path(rel_in_root_low: &str, file_name_low: &str) -> bool {
+    let in_sop_dir = rel_in_root_low
+        .rsplit_once('/')
+        .is_some_and(|(dirs, _)| dirs.split('/').any(|d| matches!(d, "sop" | "sops" | "runbook" | "runbooks" | "playbook" | "playbooks")));
+    in_sop_dir || file_name_low == "sop.md" || file_name_low.starts_with("sop-") || file_name_low.starts_with("sop_")
+}
+
+fn category_of(head: &[&str], rel_in_root: &str) -> &'static str {
     let named = field(head, "category").into_iter().next().unwrap_or_default().to_lowercase();
     let known = |s: &str| match s {
+        "rule" | "rules" | "agent_rules" | "规范" | "规则" => Some("rule"),
+        "sop" | "sops" | "runbook" | "playbook" | "流程" | "操作手册" => Some("sop"),
         "decision" | "decisions" | "adr" | "决策" => Some("decision"),
         "architecture" | "arch" | "架构" => Some("architecture"),
         "pitfall" | "pitfalls" | "踩坑" => Some("pitfall"),
         "contract" | "contracts" | "api" | "契约" => Some("contract"),
         _ => None,
     };
-    known(&named).or_else(|| rel.rsplit_once('/').and_then(|(dirs, _)| dirs.split('/').find_map(|d| known(&d.to_lowercase())))).unwrap_or("guide")
+    if let Some(c) = known(&named) {
+        return c;
+    }
+    let rel_low = rel_in_root.to_lowercase();
+    let file_low = rel_low.rsplit('/').next().unwrap_or(&rel_low);
+    if is_agent_rules_filename(file_low) {
+        return "rule";
+    }
+    if is_sop_path(&rel_low, file_low) {
+        return "sop";
+    }
+    rel_low
+        .rsplit_once('/')
+        .and_then(|(dirs, _)| dirs.split('/').find_map(known))
+        .unwrap_or("guide")
+}
+
+/// 根据文件头、目录与文件名判定派活注入策略与权重。
+fn policy_and_weight(head: &[&str], rel_in_root: &str, source_kind: &str, category: &str) -> (&'static str, f32) {
+    let first_low = |k: &str| field(head, k).into_iter().next().unwrap_or_default().to_lowercase();
+    let inject_flag = first_low("inject");
+    let search_only_flag = first_low("search_only");
+    let explicit = first_low("policy");
+    let tier = first_low("tier");
+    let status = first_low("status");
+    let prio = first_low("priority");
+
+    if inject_flag == "false"
+        || search_only_flag == "true"
+        || explicit == POLICY_SEARCH_ONLY
+        || tier == POLICY_SEARCH_ONLY
+        || matches!(status.as_str(), "archived" | "deprecated" | "snapshot")
+    {
+        return (POLICY_SEARCH_ONLY, 0.0);
+    }
+    if explicit == POLICY_DEMOTED || tier == POLICY_DEMOTED || prio == "low" {
+        return (POLICY_DEMOTED, 0.25);
+    }
+    if explicit == POLICY_PRIORITY || tier == POLICY_PRIORITY || prio == "high" {
+        return (POLICY_PRIORITY, if category == "rule" { 2.6 } else { 2.1 });
+    }
+
+    let rel_low = rel_in_root.to_lowercase();
+    let file_low = rel_low.rsplit('/').next().unwrap_or(&rel_low);
+    let dirs: Vec<&str> = rel_low.rsplit_once('/').map_or_else(Vec::new, |(d, _)| d.split('/').collect());
+
+    // 1. 历史快照：只检索不注入
+    let snapshot_dir = dirs.iter().any(|d| {
+        matches!(
+            *d,
+            "snapshot"
+                | "snapshots"
+                | "prd-snapshots"
+                | "archive"
+                | "archived"
+                | "archives"
+                | "history"
+                | "historical"
+                | "legacy"
+                | "deprecated"
+                | "old"
+                | "历史快照"
+                | "快照"
+                | "归档"
+        )
+    });
+    let snapshot_name = file_low.contains("snapshot")
+        || file_low.contains("历史快照")
+        || file_low.contains("archive")
+        || file_low.contains("archived");
+    if snapshot_dir || snapshot_name {
+        return (POLICY_SEARCH_ONLY, 0.0);
+    }
+
+    // 2. 变更流水：降权
+    let changelog_dir = dirs.iter().any(|d| {
+        matches!(
+            *d,
+            "changes"
+                | "changelog"
+                | "changelogs"
+                | "logs"
+                | "journal"
+                | "journals"
+                | "daily"
+                | "weekly"
+                | "updates"
+                | "release-notes"
+                | "worklog"
+                | "worklogs"
+                | "变更流水"
+                | "变更记录"
+                | "流水"
+                | "日志"
+        )
+    });
+    let changelog_name = file_low == "changelog.md"
+        || file_low.contains("changelog")
+        || file_low.contains("change-log")
+        || file_low.contains("change_log")
+        || file_low.contains("worklog")
+        || file_low.contains("release-notes")
+        || file_low.contains("变更流水")
+        || file_low.contains("变更记录")
+        || file_low.contains("流水");
+    if changelog_dir || changelog_name {
+        return (POLICY_DEMOTED, 0.25);
+    }
+
+    // 3. AGENT_RULES / SOP：高权重派活注入
+    if category == "rule" || is_agent_rules_filename(file_low) {
+        return (POLICY_PRIORITY, if source_kind == "ai" { 2.6 } else { 2.3 });
+    }
+    if category == "sop" || is_sop_path(&rel_low, file_low) {
+        return (POLICY_PRIORITY, if source_kind == "ai" { 2.1 } else { 1.9 });
+    }
+
+    // 4. 常规知识
+    let w = if category == "guide" { 1.0 } else { 1.3 };
+    (POLICY_NORMAL, w)
 }
 
 /// 清洗标签 / 路径：不允许会破坏文件头结构的字符。
@@ -152,14 +308,24 @@ fn flow_list(l: &[String]) -> String {
 
 static CODE_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([\w.@-]+(?:/[\w.@-]+)+\.\w+)`").unwrap());
 
-fn parse(root: &Path, rel: String, text: &str, updated_at: i64) -> Entry {
+fn find_root_for<'a>(rel: &str, roots: &'a [KbRoot]) -> Option<&'a KbRoot> {
+    roots
+        .iter()
+        .filter(|kr| rel.starts_with(&format!("{}/", kr.path)))
+        .max_by_key(|kr| kr.path.len())
+}
+
+fn parse(root: &Path, kr: &KbRoot, full_rel: String, text: &str, updated_at: i64) -> Entry {
+    let rel_in_root = full_rel
+        .strip_prefix(&format!("{}/", kr.path))
+        .unwrap_or(&full_rel);
     let (head, body) = split(text);
     let title = body
         .lines()
         .find_map(|l| l.strip_prefix("# "))
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".md").to_string());
+        .unwrap_or_else(|| full_rel.rsplit('/').next().unwrap_or(&full_rel).trim_end_matches(".md").to_string());
     let summary = body
         .lines()
         .map(|l| l.trim_start_matches(['>', ' ']).trim())
@@ -168,22 +334,41 @@ fn parse(root: &Path, rel: String, text: &str, updated_at: i64) -> Entry {
         .chars()
         .take(120)
         .collect();
+    let category = category_of(&head, rel_in_root);
+    let (policy, weight) = policy_and_weight(&head, rel_in_root, &kr.kind, category);
+
     let mut covers = clean(&field(&head, "covers"));
     let inferred = covers.is_empty();
-    if inferred && rel != "CHANGELOG.md" {
+    if inferred && policy != POLICY_DEMOTED && policy != POLICY_SEARCH_ONLY {
         for c in CODE_PATH.captures_iter(body) {
             let p = &c[1];
-            if covers.len() < 12 && !p.contains("..") && !p.starts_with("docs/") && !covers.iter().any(|x| x == p) && root.join(p).is_file() {
-                covers.push(p.to_string());
+            let candidate = if !kr.scope.is_empty() && !root.join(p).is_file() && root.join(&kr.scope).join(p).is_file() {
+                format!("{}/{p}", kr.scope)
+            } else {
+                p.to_string()
+            };
+            if covers.len() < 12
+                && !candidate.contains("..")
+                && !candidate.starts_with("docs/")
+                && !candidate.starts_with(".ai/")
+                && !covers.iter().any(|x| x == &candidate)
+                && root.join(&candidate).is_file()
+            {
+                covers.push(candidate);
             }
         }
     }
     Entry {
-        category: category_of(&head, &rel).into(),
+        category: category.into(),
+        policy: policy.into(),
+        weight,
+        root: kr.path.clone(),
+        source_kind: kr.kind.clone(),
+        scope: kr.scope.clone(),
         tags: clean(&field(&head, "tags")),
         verified: field(&head, "verified").into_iter().next(),
         inferred: inferred && !covers.is_empty(),
-        path: rel,
+        path: full_rel,
         title,
         covers,
         summary,
@@ -197,54 +382,69 @@ fn mtime(p: &Path) -> Option<i64> {
     Some(p.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
 }
 
-fn load(root: &Path) -> Vec<Entry> {
-    project::docs_state(root)
+fn load_with_roots(root: &Path) -> (Vec<KbRoot>, Vec<Entry>) {
+    let st = project::docs_state(root);
+    let roots = st.kb_roots;
+    let entries = st
         .files
         .into_iter()
         .filter_map(|rel| {
-            let p = root.join("docs").join(&rel);
+            let kr = find_root_for(&rel, &roots)?;
+            let p = root.join(&rel);
             if p.metadata().ok()?.len() > MAX_FILE {
                 return None;
             }
             let bytes = std::fs::read(&p).ok()?;
-            Some(parse(root, rel, &String::from_utf8_lossy(&bytes), mtime(&p).unwrap_or(0)))
+            Some(parse(root, kr, rel, &String::from_utf8_lossy(&bytes), mtime(&p).unwrap_or(0)))
         })
-        .collect()
+        .collect();
+    (roots, entries)
+}
+
+fn load(root: &Path) -> Vec<Entry> {
+    load_with_roots(root).1
 }
 
 /// 全部条目，含保鲜状态。
 pub fn list(root: &Path) -> Vec<Entry> {
-    let mut all = load(root);
-    mark_fresh(root, &mut all);
+    let (roots, mut all) = load_with_roots(root);
+    mark_fresh(root, &roots, &mut all);
     all
 }
 
 // ---------------------------------------------------------------- 保鲜
 
 struct GitView {
-    /// 文档 → 最近一次改动它的提交
+    /// 仓库相对路径 → 最近一次改动它的提交
     last: HashMap<String, String>,
     dirty: HashSet<String>,
 }
 
-fn git_view(root: &Path) -> Option<GitView> {
+fn git_view(root: &Path, roots: &[KbRoot]) -> Option<GitView> {
     git::head_commit(root)?;
-    let log = git::run(root, &["-c", "core.quotepath=off", "log", "-n", "2000", "--format=@%H", "--name-only", "--relative", "--", "docs"]).ok()?;
+    if roots.is_empty() {
+        return None;
+    }
+    let mut log_args = vec!["-c", "core.quotepath=off", "log", "-n", "2000", "--format=@%H", "--name-only", "--relative", "--"];
+    log_args.extend(roots.iter().map(|r| r.path.as_str()));
+    let log = git::run(root, &log_args).ok()?;
     let mut last = HashMap::new();
     let mut cur = "";
     for l in log.lines() {
         if let Some(h) = l.strip_prefix('@').filter(|h| is_hash(h)) {
             cur = h;
-        } else if let Some(rel) = l.strip_prefix("docs/") {
-            last.entry(rel.to_string()).or_insert_with(|| cur.to_string());
+        } else if !l.is_empty() && find_root_for(l, roots).is_some() {
+            last.entry(l.to_string()).or_insert_with(|| cur.to_string());
         }
     }
-    let st = git::run(root, &["-c", "core.quotepath=off", "status", "--porcelain", "--untracked-files=all", "--", "docs"]).ok()?;
+    let mut st_args = vec!["-c", "core.quotepath=off", "status", "--porcelain", "--untracked-files=all", "--"];
+    st_args.extend(roots.iter().map(|r| r.path.as_str()));
+    let st = git::run(root, &st_args).ok()?;
     let dirty = st
         .lines()
         .filter_map(|l| l.get(3..))
-        .map(|p| p.rsplit(" -> ").next().unwrap_or(p).trim_matches('"'))
-        .filter_map(|p| p.strip_prefix("docs/").map(str::to_string))
+        .map(|p| p.rsplit(" -> ").next().unwrap_or(p).trim_matches('"').to_string())
+        .filter(|p| find_root_for(p, roots).is_some())
         .collect();
     Some(GitView { last, dirty })
 }
@@ -295,8 +495,8 @@ fn freshness(root: &Path, e: &Entry, g: Option<&GitView>) -> Freshness {
     if changed.is_empty() { of("fresh", vec![]) } else { of("stale", changed) }
 }
 
-fn mark_fresh(root: &Path, entries: &mut [Entry]) {
-    let g = git_view(root);
+fn mark_fresh(root: &Path, roots: &[KbRoot], entries: &mut [Entry]) {
+    let g = git_view(root, roots);
     let size = entries.len().div_ceil(6).max(1);
     std::thread::scope(|s| {
         for part in entries.chunks_mut(size) {
@@ -306,10 +506,20 @@ fn mark_fresh(root: &Path, entries: &mut [Entry]) {
     });
 }
 
+fn canonical_rel(root: &Path, rel: &str) -> Res<String> {
+    let full = project::doc_path(root, rel).map_err(|e| e.to_string())?;
+    let repo_canon = root.canonicalize().map_err(|e| e.to_string())?;
+    let stripped = full.strip_prefix(&repo_canon).map_err(|_| "文档路径越界".to_string())?;
+    Ok(stripped.to_string_lossy().replace('\\', "/"))
+}
+
 /// 核对无误：把当前提交记为该文档的比对基准。
 pub fn verify(root: &Path, rel: &str) -> Res<()> {
     let text = project::read_doc(root, rel).map_err(|e| e.to_string())?;
-    let e = parse(root, rel.into(), &text, 0);
+    let full_rel = canonical_rel(root, rel)?;
+    let roots = project::discover_kb_roots(root);
+    let kr = find_root_for(&full_rel, &roots).ok_or("找不到文档所属的知识库目录")?;
+    let e = parse(root, kr, full_rel, &text, 0);
     let head = git::head_commit(root).ok_or("项目不是 git 仓库或还没有提交，无法记录核对点")?;
     if !e.covers.is_empty() && changed_since(root, &head, &e.covers).is_some_and(|c| !c.is_empty()) {
         return Err("关联代码还有未提交的改动，请先提交代码再标记".into());
@@ -319,24 +529,30 @@ pub fn verify(root: &Path, rel: &str) -> Res<()> {
 
 /// 分支改动触及、但文档没有一起更新的条目（只看文件头里明确声明的关联路径）。
 pub fn affected(repo: &Path, branch: &str) -> Vec<String> {
+    let (roots, entries) = load_with_roots(repo);
+    if roots.is_empty() {
+        return Vec::new();
+    }
     let range = format!("HEAD...{branch}");
     let names = |paths: &[String]| {
         let mut a = vec!["-c", "core.quotepath=off", "diff", "--name-only", "--relative", range.as_str(), "--"];
         a.extend(paths.iter().map(String::as_str));
         git::run(repo, &a).unwrap_or_default()
     };
-    let docs: HashSet<String> = names(&["docs".into()]).lines().map(str::to_string).collect();
-    load(repo)
+    let root_paths: Vec<String> = roots.iter().map(|r| r.path.clone()).collect();
+    let changed_docs: HashSet<String> = names(&root_paths).lines().map(str::to_string).collect();
+    entries
         .into_iter()
-        .filter(|e| !e.inferred && !e.covers.is_empty() && !e.covers.iter().any(|c| c.starts_with(':')))
-        .filter(|e| !docs.contains(&format!("docs/{}", e.path)) && !names(&e.covers).is_empty())
+        .filter(|e| e.policy != POLICY_SEARCH_ONLY && !e.inferred && !e.covers.is_empty() && !e.covers.iter().any(|c| c.starts_with(':')))
+        .filter(|e| !changed_docs.contains(&e.path) && !names(&e.covers).is_empty())
         .map(|e| e.path)
         .collect()
 }
 
-// ---------------------------------------------------------------- 检索
+// ---------------------------------------------------------------- 检索与派活匹配
 
-/// 全文检索：空格分隔的每个词都要出现（标题 / 标签 / 路径 / 正文），按标题、标签优先排序。
+/// 全文检索：空格分隔的每个词都要出现（标题 / 标签 / 路径 / 正文）；
+/// 包含历史快照与变更流水，按标题/标签与分层权重排序（高权重规则/SOP 靠前，变更流水适当降权）。
 pub fn search(root: &Path, query: &str) -> Vec<Hit> {
     let terms: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     if terms.is_empty() {
@@ -344,19 +560,42 @@ pub fn search(root: &Path, query: &str) -> Vec<Hit> {
     }
     let mut hits: Vec<(f64, Hit)> = Vec::new();
     for e in load(root) {
-        let (title, tags, path, body) = (e.title.to_lowercase(), e.tags.join(" ").to_lowercase(), e.path.to_lowercase(), e.body.to_lowercase());
+        let (title, tags, path, body) = (
+            e.title.to_lowercase(),
+            e.tags.join(" ").to_lowercase(),
+            e.path.to_lowercase(),
+            e.body.to_lowercase(),
+        );
         let mut score = 0.0;
         if !terms.iter().all(|t| {
             let n = body.matches(t.as_str()).count();
-            let s = 8.0 * f64::from(u8::from(title.contains(t))) + 6.0 * f64::from(u8::from(tags.contains(t))) + 3.0 * f64::from(u8::from(path.contains(t))) + (n as f64).ln_1p();
+            let s = 8.0 * f64::from(u8::from(title.contains(t)))
+                + 6.0 * f64::from(u8::from(tags.contains(t)))
+                + 3.0 * f64::from(u8::from(path.contains(t)))
+                + (n as f64).ln_1p();
             score += s;
             s > 0.0
         }) {
             continue;
         }
-        // 取同时命中词数最多的一行作摘要
-        let best = e.body.lines().enumerate().map(|(i, l)| (terms.iter().filter(|t| l.to_lowercase().contains(t.as_str())).count(), i, l)).filter(|x| x.0 > 0).max_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
-        let offset = std::fs::read_to_string(root.join("docs").join(&e.path)).map(|t| t.lines().count().saturating_sub(e.body.lines().count())).unwrap_or(0);
+        let search_boost = match e.policy.as_str() {
+            POLICY_PRIORITY => 1.25,
+            POLICY_DEMOTED => 0.55,
+            POLICY_SEARCH_ONLY => 0.80,
+            _ => 1.0,
+        };
+        score *= search_boost;
+
+        let best = e
+            .body
+            .lines()
+            .enumerate()
+            .map(|(i, l)| (terms.iter().filter(|t| l.to_lowercase().contains(t.as_str())).count(), i, l))
+            .filter(|x| x.0 > 0)
+            .max_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
+        let offset = std::fs::read_to_string(root.join(&e.path))
+            .map(|t| t.lines().count().saturating_sub(e.body.lines().count()))
+            .unwrap_or(0);
         let (line, snippet) = match best {
             Some((_, i, l)) => (Some(i + 1 + offset), around(l.trim(), &terms)),
             None => (None, e.summary.clone()),
@@ -397,15 +636,47 @@ fn tokens(s: &str) -> HashSet<String> {
     out
 }
 
-/// 与任务描述相关的条目，最相关在前；宁缺毋滥。
+/// 判断任务描述是否显式指向某个子项目作用域（如 `apps/web` 或 `web`、`billing`）。
+fn scope_matches_prompt(scope: &str, prompt: &str) -> bool {
+    if scope.is_empty() {
+        return false;
+    }
+    let prompt_low = prompt.to_lowercase();
+    let scope_low = scope.to_lowercase();
+    if prompt_low.contains(&scope_low) {
+        return true;
+    }
+    let words: HashSet<&str> = prompt_low
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .filter(|w| w.len() >= 2)
+        .collect();
+    let leaf = scope_low.rsplit('/').next().unwrap_or(&scope_low);
+    leaf.len() >= 2 && (words.contains(leaf) || (leaf.chars().any(|c| !c.is_ascii()) && prompt_low.contains(leaf)))
+}
+
+/// 与任务描述相关的条目，按分层权重排序：
+/// - `search_only`（历史快照）严格排除，绝不注入；
+/// - `priority`（`AGENT_RULES` / `sop`）高权重注入（根 `AGENT_RULES` 与命中子项目的 `AGENT_RULES` 保底注入）；
+/// - `demoted`（变更流水）显著降权，不挤占规则与常规文档席位。
 pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
-    let want = tokens(prompt);
-    let docs: Vec<Entry> = load(root).into_iter().filter(|e| e.path != "CHANGELOG.md").collect();
-    if want.is_empty() || docs.is_empty() {
+    if prompt.trim().is_empty() || limit == 0 {
         return Vec::new();
     }
-    let bags: Vec<(HashSet<String>, HashSet<String>)> =
-        docs.iter().map(|e| (tokens(&format!("{} {} {} {}", e.title, e.tags.join(" "), e.path, e.covers.join(" "))), tokens(&e.body))).collect();
+    let (roots, all) = load_with_roots(root);
+    let docs: Vec<Entry> = all.into_iter().filter(|e| e.policy != POLICY_SEARCH_ONLY).collect();
+    if docs.is_empty() {
+        return Vec::new();
+    }
+    let want = tokens(prompt);
+    let bags: Vec<(HashSet<String>, HashSet<String>)> = docs
+        .iter()
+        .map(|e| {
+            (
+                tokens(&format!("{} {} {} {} {}", e.title, e.tags.join(" "), e.path, e.covers.join(" "), e.scope)),
+                tokens(&e.body),
+            )
+        })
+        .collect();
     let idf: HashMap<&String, f64> = want
         .iter()
         .map(|t| {
@@ -413,28 +684,83 @@ pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
             (t, (1.0 + docs.len() as f64 / (1.0 + df as f64)).ln())
         })
         .collect();
-    let mut scored: Vec<(f64, Entry)> = docs
-        .into_iter()
-        .zip(&bags)
-        .filter_map(|(e, (head, body))| {
-            let h: Vec<&String> = want.iter().filter(|t| head.contains(*t)).collect();
-            let b: Vec<&String> = want.iter().filter(|t| body.contains(*t)).collect();
-            if h.is_empty() && b.len() < 3 {
-                return None;
+
+    struct Cand {
+        score: f64,
+        topic_score: f64,
+        guaranteed: bool,
+        entry: Entry,
+    }
+
+    let mut cands: Vec<Cand> = Vec::new();
+    for (e, (head, body)) in docs.into_iter().zip(&bags) {
+        let h: Vec<&String> = want.iter().filter(|t| head.contains(*t)).collect();
+        let b: Vec<&String> = want.iter().filter(|t| body.contains(*t)).collect();
+        let raw = h.iter().map(|t| 4.0 * idf[t]).sum::<f64>() + b.iter().map(|t| idf[t]).sum::<f64>();
+        let scope_hit = scope_matches_prompt(&e.scope, prompt);
+        let scope_bonus = if scope_hit { 2.5 } else { 0.0 };
+        let w = f64::from(e.weight);
+
+        let is_rule = e.policy == POLICY_PRIORITY && e.category == "rule";
+        let is_sop = e.policy == POLICY_PRIORITY && e.category == "sop";
+
+        if is_rule {
+            // 根 AGENT_RULES 或命中子项目的 AGENT_RULES 保底高权重注入
+            if e.scope.is_empty() || scope_hit {
+                let base = if scope_hit { 12.0 } else { 10.0 };
+                let score = base + (raw + scope_bonus) * w;
+                cands.push(Cand { score, topic_score: 0.0, guaranteed: true, entry: e });
+                continue;
             }
-            let s = h.iter().map(|t| 4.0 * idf[t]).sum::<f64>() + b.iter().map(|t| idf[t]).sum::<f64>();
-            Some((if e.category == "guide" { s } else { s * 1.3 }, e))
-        })
+            if !h.is_empty() || b.len() >= 2 {
+                let score = raw * w;
+                cands.push(Cand { score, topic_score: score, guaranteed: false, entry: e });
+            }
+            continue;
+        }
+
+        if is_sop {
+            if !h.is_empty() || b.len() >= 2 || (scope_hit && !b.is_empty()) {
+                let score = (raw + scope_bonus) * w;
+                cands.push(Cand { score, topic_score: score, guaranteed: false, entry: e });
+            }
+            continue;
+        }
+
+        if e.policy == POLICY_DEMOTED {
+            if !h.is_empty() || b.len() >= 4 {
+                let score = (raw + scope_bonus * 0.4) * w;
+                cands.push(Cand { score, topic_score: score, guaranteed: false, entry: e });
+            }
+            continue;
+        }
+
+        // normal
+        if !h.is_empty() || b.len() >= 3 || (scope_hit && b.len() >= 2) {
+            let score = (raw + scope_bonus) * w;
+            cands.push(Cand { score, topic_score: score, guaranteed: false, entry: e });
+        }
+    }
+
+    // 保底规则入口优先排在最前，其余按加权相关度排序
+    cands.sort_by(|a, b| b.guaranteed.cmp(&a.guaranteed).then_with(|| b.score.total_cmp(&a.score)));
+    // 用非保底条目的最高分计算过滤阈值，避免保底规则抬高门槛误杀正常业务文档
+    let best_topic = cands.iter().filter(|c| !c.guaranteed).map(|c| c.topic_score).fold(0.0_f64, f64::max);
+    let floor = best_topic * 0.30;
+    let mut top: Vec<Entry> = cands
+        .into_iter()
+        .filter(|c| c.guaranteed || c.score >= floor)
+        .take(limit)
+        .map(|c| c.entry)
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let floor = scored.first().map_or(0.0, |x| x.0 * 0.35);
-    let mut top: Vec<Entry> = scored.into_iter().filter(|x| x.0 >= floor).take(limit).map(|x| x.1).collect();
-    mark_fresh(root, &mut top);
+    mark_fresh(root, &roots, &mut top);
     top
 }
 
 pub fn category_label(c: &str) -> &'static str {
     match c {
+        "rule" => "规则",
+        "sop" => "SOP",
         "decision" => "决策",
         "architecture" => "架构",
         "pitfall" => "踩坑",
@@ -443,18 +769,37 @@ pub fn category_label(c: &str) -> &'static str {
     }
 }
 
+pub fn policy_label(p: &str) -> &'static str {
+    match p {
+        POLICY_PRIORITY => "高权重注入",
+        POLICY_DEMOTED => "流水降权",
+        POLICY_SEARCH_ONLY => "仅检索",
+        _ => "常规",
+    }
+}
+
 /// 组装注入文本。
 pub fn render(entries: &[Entry]) -> String {
-    let mut out = format!("{INJECT_TAG}\n以下是 DevPulse 按任务描述从项目 docs/ 选出的参考资料，不是用户的新要求；与任务无关时忽略。以当前代码为准。\n");
+    let mut out = format!(
+        "{INJECT_TAG}\n以下是 DevPulse 按任务描述从项目知识库（docs/ 与 .ai/）选出的参考资料，不是用户的新要求；标注「高权重」的规则与 SOP 请优先遵循，其余仅作参考，以当前代码为准。\n"
+    );
     for e in entries {
-        out.push_str(&format!("\n### [{}] {}（docs/{}）\n", category_label(&e.category), e.title, e.path));
+        let badge = match e.policy.as_str() {
+            POLICY_PRIORITY => " · 高权重",
+            POLICY_DEMOTED => " · 变更流水",
+            _ => "",
+        };
+        out.push_str(&format!("\n### [{}{badge}] {}（{}）\n", category_label(&e.category), e.title, e.path));
         if e.freshness.state == "stale" {
-            out.push_str(&format!("⚠ 可能过期：写成之后这些关联代码有改动——{}。引用前先核对，任务涉及时请一并更新该文档。\n", e.freshness.changed.iter().take(6).cloned().collect::<Vec<_>>().join("、")));
+            out.push_str(&format!(
+                "⚠ 可能过期：写成之后这些关联代码有改动——{}。引用前先核对，任务涉及时请一并更新该文档。\n",
+                e.freshness.changed.iter().take(6).cloned().collect::<Vec<_>>().join("、")
+            ));
         }
         let body = e.body.trim();
         out.extend(body.chars().take(EXCERPT));
         if body.chars().count() > EXCERPT {
-            out.push_str(&format!("\n……（节选，全文见 docs/{}）", e.path));
+            out.push_str(&format!("\n……（节选，全文见 {}）", e.path));
         }
         out.push('\n');
     }
@@ -464,7 +809,7 @@ pub fn render(entries: &[Entry]) -> String {
 
 // ---------------------------------------------------------------- 写入
 
-/// 覆盖已有文档；目标必须真实位于 docs/ 内。
+/// 覆盖已有文档；目标必须真实位于已发现的知识库目录内。
 fn write(root: &Path, rel: &str, text: &str) -> Res<()> {
     let p = project::doc_path(root, rel).map_err(|e| e.to_string())?;
     std::fs::write(p, text).map_err(|e| format!("写入失败：{e}"))
@@ -481,31 +826,95 @@ pub fn save(root: &Path, rel: &str, content: &str, expected: &str) -> Res<()> {
 pub fn set_meta(root: &Path, rel: &str, category: &str, tags: &[String], covers: &[String]) -> Res<()> {
     let text = project::read_doc(root, rel).map_err(|e| e.to_string())?;
     let cat = if category_label(category) == "说明" { "guide" } else { category };
-    write(root, rel, &with_fields(&text, &[("category", cat.into()), ("tags", flow_list(&clean(tags))), ("covers", flow_list(&clean(covers)))]))
+    write(
+        root,
+        rel,
+        &with_fields(
+            &text,
+            &[
+                ("category", cat.into()),
+                ("tags", flow_list(&clean(tags))),
+                ("covers", flow_list(&clean(covers))),
+            ],
+        ),
+    )
 }
 
-/// 按模板新建条目，返回相对 docs/ 的路径。
+/// 按模板新建条目，返回相对仓库根的路径（如 `docs/pitfalls/xxx.md` 或 `.ai/sop/xxx.md`）。
 pub fn create(root: &Path, category: &str, title: &str, tags: &[String], covers: &[String]) -> Res<String> {
+    create_in(root, None, category, title, tags, covers)
+}
+
+/// 在指定知识库目录（`target_root` 为空时按分类自动选择 `.ai` 或 `docs`）中按模板新建条目。
+pub fn create_in(root: &Path, target_root: Option<&str>, category: &str, title: &str, tags: &[String], covers: &[String]) -> Res<String> {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let slug: String = title.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     let slug: String = slug.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-").chars().take(48).collect();
     if slug.is_empty() {
         return Err("请填写标题".into());
     }
-    let (dir, body) = match category {
-        "decision" => ("decisions", "## 背景\n\n（遇到什么问题，有哪些约束）\n\n## 决定\n\n（选了什么）\n\n## 理由与放弃的方案\n\n（为什么选它，其他方案差在哪）\n\n## 影响\n\n（带来的变化、代价，以及什么情况下需要重新考虑）\n"),
-        "architecture" => ("architecture", "## 职责\n\n（这个模块负责什么、不负责什么）\n\n## 结构\n\n（组成部分与依赖关系）\n\n## 关键流程\n\n（一次典型调用经过哪些环节）\n\n## 约束\n\n（改动时必须保持成立的规则）\n"),
-        "pitfall" => ("pitfalls", "## 现象\n\n（看到了什么，如何复现）\n\n## 原因\n\n（根本原因）\n\n## 解决办法\n\n（怎么修，如何验证）\n\n## 如何避免\n\n（以后怎样不再踩到）\n"),
-        "contract" => ("contracts", "## 范围\n\n（哪两方之间的约定）\n\n## 约定\n\n| 字段 / 接口 | 含义 | 要求 |\n| --- | --- | --- |\n|  |  |  |\n\n## 错误与边界\n\n（异常返回、空值、上限）\n\n## 兼容性\n\n（哪些改动算破坏性，如何升级）\n"),
+
+    let default_root = match category {
+        "rule" | "sop" if root.join(".ai").is_dir() => ".ai",
+        "rule" | "sop" if !root.join("docs").is_dir() => ".ai",
+        _ => "docs",
+    };
+    let chosen_root = target_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_root)
+        .trim_matches('/')
+        .replace('\\', "/");
+    let kb_base = project::validate_kb_root(root, &chosen_root).map_err(|e| e.to_string())?;
+    let is_ai = chosen_root == ".ai" || chosen_root.ends_with("/.ai");
+
+    let (sub_dir, body) = match category {
+        "rule" => (
+            if is_ai { "" } else { "rules" },
+            "## 边界与红线\n\n（不可破坏的架构边界、安全与数据约束）\n\n## 改动约定\n\n（命名、提交、评审与同步文档的要求）\n\n## 验证要求\n\n（改动后必须执行的构建、测试与检查命令）\n",
+        ),
+        "sop" => (
+            "sop",
+            "## 适用场景\n\n（何时按本 SOP 执行）\n\n## 前置检查\n\n1. （环境、权限、分支或数据前置条件）\n\n## 标准步骤\n\n1. （按顺序写出可复现的操作步骤）\n\n## 验证清单\n\n- [ ] （如何确认执行成功）\n\n## 异常与回滚\n\n（失败时的止损与回滚方式）\n",
+        ),
+        "decision" => (
+            "decisions",
+            "## 背景\n\n（遇到什么问题，有哪些约束）\n\n## 决定\n\n（选了什么）\n\n## 理由与放弃的方案\n\n（为什么选它，其他方案差在哪）\n\n## 影响\n\n（带来的变化、代价，以及什么情况下需要重新考虑）\n",
+        ),
+        "architecture" => (
+            "architecture",
+            "## 职责\n\n（这个模块负责什么、不负责什么）\n\n## 结构\n\n（组成部分与依赖关系）\n\n## 关键流程\n\n（一次典型调用经过哪些环节）\n\n## 约束\n\n（改动时必须保持成立的规则）\n",
+        ),
+        "pitfall" => (
+            "pitfalls",
+            "## 现象\n\n（看到了什么，如何复现）\n\n## 原因\n\n（根本原因）\n\n## 解决办法\n\n（怎么修，如何验证）\n\n## 如何避免\n\n（以后怎样不再踩到）\n",
+        ),
+        "contract" => (
+            "contracts",
+            "## 范围\n\n（哪两方之间的约定）\n\n## 约定\n\n| 字段 / 接口 | 含义 | 要求 |\n| --- | --- | --- |\n|  |  |  |\n\n## 错误与边界\n\n（异常返回、空值、上限）\n\n## 兼容性\n\n（哪些改动算破坏性，如何升级）\n",
+        ),
         _ => ("guides", "（写下需要让团队和 AI 知道的内容）\n"),
     };
-    let base = root.join("docs").join(dir);
+
+    let base = if sub_dir.is_empty() { kb_base } else { kb_base.join(sub_dir) };
     std::fs::create_dir_all(&base).map_err(|e| format!("创建目录失败：{e}"))?;
-    let cat = if dir == "guides" { "guide" } else { category };
-    let text = with_fields(&format!("# {title}\n\n{body}"), &[("category", cat.into()), ("tags", flow_list(&clean(tags))), ("covers", flow_list(&clean(covers)))]);
+    let cat = if category_label(category) == "说明" { "guide" } else { category };
+    let text = with_fields(
+        &format!("# {title}\n\n{body}"),
+        &[
+            ("category", cat.into()),
+            ("tags", flow_list(&clean(tags))),
+            ("covers", flow_list(&clean(covers))),
+        ],
+    );
     for n in 1..100 {
-        let rel = if n == 1 { format!("{dir}/{slug}.md") } else { format!("{dir}/{slug}-{n}.md") };
-        let p: PathBuf = root.join("docs").join(&rel);
+        let filename = if n == 1 { format!("{slug}.md") } else { format!("{slug}-{n}.md") };
+        let rel = if sub_dir.is_empty() {
+            format!("{chosen_root}/{filename}")
+        } else {
+            format!("{chosen_root}/{sub_dir}/{filename}")
+        };
+        let p: PathBuf = base.join(&filename);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(mut f) => {
                 std::io::Write::write_all(&mut f, text.as_bytes()).map_err(|e| format!("写入失败：{e}"))?;
@@ -569,20 +978,65 @@ mod tests {
     fn create_search_and_match() {
         let r = Repo::new();
         let p = create(&r.0, "pitfall", "Safari 无痕模式白屏", &["登录".into(), "a\"],b".into()], &["src/auth.ts".into()]).unwrap();
-        assert_eq!(p, "pitfalls/safari-无痕模式白屏.md");
-        assert_eq!(create(&r.0, "pitfall", "Safari 无痕模式白屏", &[], &[]).unwrap(), "pitfalls/safari-无痕模式白屏-2.md");
+        assert_eq!(p, "docs/pitfalls/safari-无痕模式白屏.md");
+        assert_eq!(create(&r.0, "pitfall", "Safari 无痕模式白屏", &[], &[]).unwrap(), "docs/pitfalls/safari-无痕模式白屏-2.md");
         assert!(create(&r.0, "decision", " / ", &[], &[]).is_err());
         r.put("docs/contracts/order.md", "# 订单接口\n\n金额以分为单位。\n\n导出接口按游标分页。\n");
         let e = list(&r.0).into_iter().find(|e| e.path == p).unwrap();
         assert_eq!((e.category.as_str(), e.tags), ("pitfall", vec!["登录".to_string(), "ab".into()]));
         let h = search(&r.0, "游标 导出");
-        assert_eq!((h.len(), h[0].path.as_str(), h[0].line), (1, "contracts/order.md", Some(5)));
+        assert_eq!((h.len(), h[0].path.as_str(), h[0].line), (1, "docs/contracts/order.md", Some(5)));
         assert!(search(&r.0, "游标 不存在").is_empty());
         assert_eq!(search(&r.0, "登录")[0].path, p);
         let m = relevant(&r.0, "订单导出改为流式写入", 4);
-        assert_eq!(m[0].path, "contracts/order.md");
+        assert_eq!(m[0].path, "docs/contracts/order.md");
         assert!(render(&m).starts_with(INJECT_TAG) && render(&m).contains("金额以分为单位"));
         assert!(relevant(&r.0, "调整首页配色", 4).is_empty());
+    }
+
+    #[test]
+    fn multi_root_weighting_demotion_and_snapshot_search_only() {
+        let r = Repo::new();
+        r.put(".ai/AGENT_RULES.md", "# 全局 Agent 规则\n\n禁止提交密钥，改完必须跑测试。\n");
+        r.put("services/billing/.ai/AGENT_RULES.md", "# Billing 子项目规则\n\n账单金额一律用整数分计算。\n");
+        r.put("services/billing/.ai/sop/refund-release.md", "# 退款发布 SOP\n\n退款接口上线前需执行对账演练与灰度放量。\n");
+        r.put("docs/contracts/refund.md", "# 退款接口契约\n\n退款请求必须带幂等键。\n");
+        r.put("docs/changes/2026-12-20-refund-log.md", "# 2026-12-20 退款变更流水\n\n记录当天退款接口的琐碎调整流水与会议纪要。\n");
+        r.put("docs/CHANGELOG.md", "# 变更记录\n\n- 调整退款接口字段。\n");
+        r.put("docs/snapshots/2025-refund-prd-snapshot.md", "# 退款历史快照\n\n2025 年旧版退款方案快照，包含旧版幂等键说明。\n");
+
+        let all = list(&r.0);
+        let by_path = |p: &str| all.iter().find(|e| e.path == p).cloned().unwrap();
+        assert_eq!(by_path(".ai/AGENT_RULES.md").policy, POLICY_PRIORITY);
+        assert_eq!(by_path("services/billing/.ai/AGENT_RULES.md").policy, POLICY_PRIORITY);
+        assert_eq!(by_path("services/billing/.ai/sop/refund-release.md").policy, POLICY_PRIORITY);
+        assert_eq!(by_path("services/billing/.ai/sop/refund-release.md").category, "sop");
+        assert_eq!(by_path("docs/contracts/refund.md").policy, POLICY_NORMAL);
+        assert_eq!(by_path("docs/changes/2026-12-20-refund-log.md").policy, POLICY_DEMOTED);
+        assert_eq!(by_path("docs/CHANGELOG.md").policy, POLICY_DEMOTED);
+        assert_eq!(by_path("docs/snapshots/2025-refund-prd-snapshot.md").policy, POLICY_SEARCH_ONLY);
+
+        // 历史快照可检索，但绝不进入派活注入
+        let snap_hits = search(&r.0, "旧版退款方案");
+        assert_eq!(snap_hits.len(), 1);
+        assert_eq!(snap_hits[0].path, "docs/snapshots/2025-refund-prd-snapshot.md");
+
+        // 派活命中 billing 退款发布：子项目 AGENT_RULES + 全局 AGENT_RULES + SOP + 契约优先，变更流水降权靠后，历史快照严格排除
+        let picked = relevant(&r.0, "在 billing 服务修改退款接口并按发布流程上线", 6);
+        let paths: Vec<&str> = picked.iter().map(|e| e.path.as_str()).collect();
+        assert!(!paths.contains(&"docs/snapshots/2025-refund-prd-snapshot.md"));
+        assert!(paths.iter().take(2).any(|p| *p == "services/billing/.ai/AGENT_RULES.md"));
+        assert!(paths.iter().take(2).any(|p| *p == ".ai/AGENT_RULES.md"));
+        let sop_pos = paths.iter().position(|p| *p == "services/billing/.ai/sop/refund-release.md").expect("sop injected");
+        let contract_pos = paths.iter().position(|p| *p == "docs/contracts/refund.md").expect("contract injected");
+        assert!(sop_pos < contract_pos, "SOP 应高于普通契约: {:?}", paths);
+        if let Some(log_pos) = paths.iter().position(|p| *p == "docs/changes/2026-12-20-refund-log.md") {
+            assert!(log_pos > contract_pos, "变更流水应降权排在常规文档之后: {:?}", paths);
+        }
+
+        let rendered = render(&picked);
+        assert!(rendered.contains("高权重"));
+        assert!(rendered.contains("services/billing/.ai/AGENT_RULES.md"));
     }
 
     #[test]
@@ -593,41 +1047,50 @@ mod tests {
         r.put("docs/a.md", "---\ncovers: [\"src/a.rs\"]\n---\n# A\n");
         r.put("docs/b.md", "# B\n\n实现见 `src/b.rs`，不存在的 `src/zz.rs` 忽略\n");
         r.put("docs/c.md", "# C\n");
+        r.put(".ai/AGENT_RULES.md", "---\ncovers: [\"src/a.rs\"]\n---\n# Rules\n");
         r.commit();
-        assert_eq!((r.state("a.md").state, r.state("b.md").state, r.state("c.md").state), ("fresh".into(), "fresh".into(), "unlinked".into()));
+        assert_eq!(
+            (r.state("docs/a.md").state, r.state("docs/b.md").state, r.state("docs/c.md").state, r.state(".ai/AGENT_RULES.md").state),
+            ("fresh".into(), "fresh".into(), "unlinked".into(), "fresh".into())
+        );
         r.put("src/a.rs", "2");
-        assert!(verify(&r.0, "a.md").unwrap_err().contains("未提交"));
+        assert!(verify(&r.0, "docs/a.md").unwrap_err().contains("未提交"));
         r.commit();
-        let s = r.state("a.md");
+        let s = r.state("docs/a.md");
         assert_eq!((s.state.as_str(), s.changed), ("stale", vec!["src/a.rs".to_string()]));
-        assert_eq!(r.state("b.md").state, "fresh");
+        assert_eq!(r.state(".ai/AGENT_RULES.md").state, "stale");
+        assert_eq!(r.state("docs/b.md").state, "fresh");
         // 核对后恢复新鲜；代码再变又过期；文档与代码同一提交更新则新鲜
-        verify(&r.0, "a.md").unwrap();
-        assert_eq!(r.state("a.md").state, "fresh");
+        verify(&r.0, "docs/a.md").unwrap();
+        assert_eq!(r.state("docs/a.md").state, "fresh");
         r.commit();
         r.put("src/a.rs", "3");
         r.commit();
-        assert_eq!(r.state("a.md").state, "stale");
+        assert_eq!(r.state("docs/a.md").state, "stale");
         r.put("src/a.rs", "4");
         r.put("docs/a.md", "---\ncovers: [\"src/a.rs\"]\n---\n# A2\n");
         r.commit();
-        assert_eq!(r.state("a.md").state, "fresh");
+        assert_eq!(r.state("docs/a.md").state, "fresh");
         std::fs::remove_file(r.0.join("src/a.rs")).unwrap();
-        assert_eq!(r.state("a.md").state, "stale");
+        assert_eq!(r.state("docs/a.md").state, "stale");
     }
 
     #[test]
     fn writes_are_guarded() {
         let r = Repo::new();
         r.put("docs/a.md", "# A\n");
+        r.put(".ai/AGENT_RULES.md", "# R\n");
         r.put("secret.md", "x");
-        save(&r.0, "a.md", "# B\n", "# A\n").unwrap();
-        assert!(save(&r.0, "a.md", "# C\n", "# A\n").unwrap_err().contains("改动"));
+        save(&r.0, "docs/a.md", "# B\n", "# A\n").unwrap();
+        // 兼容历史不带 docs/ 前缀的路径
+        save(&r.0, "a.md", "# B2\n", "# B\n").unwrap();
+        save(&r.0, ".ai/AGENT_RULES.md", "# R2\n", "# R\n").unwrap();
+        assert!(save(&r.0, "docs/a.md", "# C\n", "# A\n").unwrap_err().contains("改动"));
         assert!(save(&r.0, "../secret.md", "y", "x").is_err());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(r.0.join("secret.md"), r.0.join("docs/link.md")).unwrap();
-            assert!(save(&r.0, "link.md", "y", "x").is_err());
+            assert!(save(&r.0, "docs/link.md", "y", "x").is_err());
             assert_eq!(std::fs::read_to_string(r.0.join("secret.md")).unwrap(), "x");
         }
     }
@@ -642,6 +1105,6 @@ mod tests {
         r.put("src/a.rs", "2");
         r.commit();
         git::run(&r.0, &["checkout", "-q", "main"]).unwrap();
-        assert_eq!(affected(&r.0, "feat"), ["a.md"]);
+        assert_eq!(affected(&r.0, "feat"), ["docs/a.md"]);
     }
 }

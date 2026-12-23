@@ -74,7 +74,7 @@ struct DeviceFile {
 
 pub struct GithubSync {
     store: Arc<Mutex<Store>>,
-    dir: PathBuf,
+    dir: Mutex<PathBuf>,
     /// 同一时刻只允许一次同步操作本地克隆。
     gate: Mutex<()>,
 }
@@ -130,7 +130,12 @@ fn is_public(dir: &Path, slug: &str) -> bool {
 
 impl GithubSync {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: &Path) -> Self {
-        Self { store, dir: data_dir.join("sync"), gate: Mutex::new(()) }
+        Self { store, dir: Mutex::new(data_dir.join("sync")), gate: Mutex::new(()) }
+    }
+
+    pub fn set_data_dir(&self, data_dir: &Path) {
+        let _g = lock(&self.gate);
+        *lock(&self.dir) = data_dir.join("sync");
     }
 
     pub fn status(&self) -> Result<SyncStatus> {
@@ -173,8 +178,9 @@ impl GithubSync {
             s.remove_sync_peer(PEER)?;
             s.meta_set(META_LAST_ERROR, None)?;
         }
-        if self.dir.exists() {
-            std::fs::remove_dir_all(&self.dir)?;
+        let dir = lock(&self.dir).clone();
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
         }
         Ok(())
     }
@@ -234,8 +240,9 @@ impl GithubSync {
     }
 
     fn scratch_dir(&self) -> Result<PathBuf> {
-        std::fs::create_dir_all(&self.dir)?;
-        Ok(self.dir.clone())
+        let dir = lock(&self.dir).clone();
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     fn prepare_clone(&self, target: &str) -> Result<PathBuf> {

@@ -12,6 +12,7 @@ pub mod git;
 pub mod knowledge;
 pub mod project;
 pub mod quota;
+pub mod storage;
 pub mod sync;
 
 pub use engine::{DispatchInput, Engine, EngineEvent, EngineSettings, EventSink, RuntimeMode};

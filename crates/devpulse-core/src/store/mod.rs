@@ -117,6 +117,81 @@ impl Store {
         Ok(self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 
+    /// 将当前数据库（含 WAL）一致地备份到目标单文件，原库保持只读不受破坏。
+    pub fn backup_to(&self, dst: &Path) -> Result<()> {
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let dst_str = dst.to_string_lossy().into_owned();
+        self.conn.execute("VACUUM INTO ?1", params![dst_str])?;
+        Ok(())
+    }
+
+    /// 执行 SQLite 完整性校验。
+    pub fn verify_integrity(&self) -> Result<()> {
+        let res: String = self.conn.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
+        if res.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid(format!("数据库完整性校验失败：{res}")))
+        }
+    }
+
+    /// 迁移数据目录后，批量改写库内指向旧数据目录的路径前缀（`sessions.cwd` 与附件通知路径）。
+    /// 返回改写的会话数量。
+    pub fn rewrite_data_dir_paths(&mut self, old_dir: &Path, new_dir: &Path) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut sessions_to_update: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, cwd FROM sessions WHERE cwd IS NOT NULL")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, cwd) = row?;
+                if let Some(next) = rebase_path(&cwd, old_dir, new_dir) {
+                    sessions_to_update.push((id, next));
+                }
+            }
+        }
+        let updated_sessions = sessions_to_update.len();
+        for (id, next_cwd) in sessions_to_update {
+            tx.execute("UPDATE sessions SET cwd=?1 WHERE id=?2", params![next_cwd, id])?;
+        }
+
+        // 同步改写附件通知条目中记录的附件路径，确保迁移后仍可预览历史附件
+        let mut items_to_update: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, payload FROM turn_items WHERE kind='notice' AND payload LIKE '%\"attachments\"%'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, raw) = row?;
+                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && v.get("type").and_then(|t| t.as_str()) == Some("attachments")
+                    && let Some(files) = v.get_mut("files").and_then(|f| f.as_array_mut())
+                {
+                    let mut changed = false;
+                    for f in files.iter_mut() {
+                        if let Some(p) = f.get("path").and_then(|x| x.as_str())
+                            && let Some(next) = rebase_path(p, old_dir, new_dir)
+                        {
+                            f["path"] = serde_json::Value::String(next);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        items_to_update.push((id, v.to_string()));
+                    }
+                }
+            }
+        }
+        for (id, payload) in items_to_update {
+            tx.execute("UPDATE turn_items SET payload=?1 WHERE id=?2", params![payload, id])?;
+        }
+
+        tx.commit()?;
+        Ok(updated_sessions)
+    }
+
     // ---------------------------------------------------------------- projects
 
     /// 登记本机项目（按本机路径去重）。
@@ -937,6 +1012,24 @@ fn item_from_row(r: &Row) -> rusqlite::Result<TurnItem> {
         payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
         created_at: r.get(6)?,
     })
+}
+
+fn rebase_path(raw: &str, old_dir: &Path, new_dir: &Path) -> Option<String> {
+    let p = Path::new(raw);
+    if let Ok(rel) = p.strip_prefix(old_dir) {
+        return Some(new_dir.join(rel).to_string_lossy().into_owned());
+    }
+    // 兼容斜杠风格差异（例如 Windows 混合 `/` 与 `\`）
+    let norm_raw = raw.replace('\\', "/");
+    let norm_old = old_dir.to_string_lossy().replace('\\', "/");
+    let norm_old = norm_old.trim_end_matches('/');
+    if norm_raw == norm_old {
+        return Some(new_dir.to_string_lossy().into_owned());
+    }
+    if let Some(rest) = norm_raw.strip_prefix(&format!("{norm_old}/")) {
+        return Some(new_dir.join(rest).to_string_lossy().into_owned());
+    }
+    None
 }
 
 #[cfg(test)]
