@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, formatBytes, timeAgo, type AppInfo, type EngineSettings, type MigrationReport, type StorageInfo, type UpdateConfig } from "../api";
+import { api, formatBytes, timeAgo, type AppInfo, type CloseBehavior, type EngineSettings, type MigrationReport, type StorageInfo, type UpdateConfig } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { setTheme, useTheme, type ThemePref } from "../theme";
 import { Group, Row } from "../components/Form";
 import { Icon, type IconName } from "../components/Icon";
 import { Markdown } from "../components/Markdown";
 import { confirmDialog } from "../components/Modals";
+import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
 import { addProjectFlow } from "./NewTaskPage";
@@ -17,7 +18,7 @@ import { SyncSection } from "./SyncSection";
 
 type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "feishu_docs" | "pds" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
-  ["general", "外观", "overview"],
+  ["general", "外观与常规", "overview"],
   ["engine", "Agent", "spark"],
   ["prompt", "规范与知识库", "book"],
   ["projects", "项目", "folder"],
@@ -73,19 +74,69 @@ export function SettingsPage({ initial }: { initial?: string }) {
   );
 }
 
+const CLOSE_BEHAVIOR_OPTIONS: { value: CloseBehavior; label: string; hint: string }[] = [
+  { value: "ask", label: "每次询问（默认首次询问）", hint: "点击右上角关闭按钮时弹窗选择" },
+  { value: "minimize", label: "最小化到系统托盘", hint: "隐藏到托盘，后台继续执行任务并接收通知" },
+  { value: "quit", label: "直接退出程序", hint: "关闭主窗口时立即停止后台服务并退出" },
+];
+
 function Look() {
   const theme = useTheme();
+  const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("ask");
+  const [savingClose, setSavingClose] = useState(false);
+
+  useEffect(() => {
+    api.getCloseBehavior().then(setCloseBehavior).catch(() => {});
+    const onChanged = (ev: Event) => {
+      const val = (ev as CustomEvent<CloseBehavior>).detail;
+      if (val === "ask" || val === "minimize" || val === "quit") setCloseBehavior(val);
+    };
+    window.addEventListener("dp-close-behavior-changed", onChanged);
+    return () => window.removeEventListener("dp-close-behavior-changed", onChanged);
+  }, []);
+
+  const updateCloseBehavior = async (next: string) => {
+    const val = next as CloseBehavior;
+    setCloseBehavior(val);
+    setSavingClose(true);
+    try {
+      const saved = await api.setCloseBehavior(val);
+      setCloseBehavior(saved);
+      toast("已保存", "关闭主窗口行为已更新", "success");
+    } catch (e) {
+      toastError(e, "保存关闭行为失败");
+      api.getCloseBehavior().then(setCloseBehavior).catch(() => {});
+    } finally {
+      setSavingClose(false);
+    }
+  };
+
   return (
-    <Group note="选“跟随系统”时，会随系统的深浅色自动切换。">
-      <div className="looks" role="radiogroup" aria-label="主题">
-        {([["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]] as [ThemePref, string][]).map(([v, label]) => (
-          <button key={v} role="radio" aria-checked={theme === v} className={"look" + (theme === v ? " on" : "")} onClick={() => setTheme(v)}>
-            <span className={"look-s " + v} aria-hidden="true">{(v === "system" ? ["light", "dark"] : [v]).map((t) => <span key={t} className={"look-w " + t}><i /><u /><u /><b /></span>)}</span>
-            {label}
-          </button>
-        ))}
-      </div>
-    </Group>
+    <>
+      <Group title="主题" note="选“跟随系统”时，会随系统的深浅色自动切换。">
+        <div className="looks" role="radiogroup" aria-label="主题">
+          {([["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]] as [ThemePref, string][]).map(([v, label]) => (
+            <button key={v} role="radio" aria-checked={theme === v} className={"look" + (theme === v ? " on" : "")} onClick={() => setTheme(v)}>
+              <span className={"look-s " + v} aria-hidden="true">{(v === "system" ? ["light", "dark"] : [v]).map((t) => <span key={t} className={"look-w " + t}><i /><u /><u /><b /></span>)}</span>
+              {label}
+            </button>
+          ))}
+        </div>
+      </Group>
+      <Group
+        title="关闭主窗口"
+        note="选择“最小化到系统托盘”后，任务执行、团队实时通知与飞书长连接会在后台保持运行；点击系统托盘图标或右键菜单可随时恢复窗口或彻底退出。"
+      >
+        <Row label="点击右上角关闭按钮时" desc={savingClose ? "正在保存…" : "可随时在此切换默认关闭动作"}>
+          <Select
+            label="关闭主窗口行为"
+            value={closeBehavior}
+            onChange={updateCloseBehavior}
+            options={CLOSE_BEHAVIOR_OPTIONS}
+          />
+        </Row>
+      </Group>
+    </>
   );
 }
 

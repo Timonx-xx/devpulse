@@ -690,8 +690,15 @@ export type EngineEvent =
   | { type: "notify"; task_id: string; title: string; body: string; level: string }
   | { type: "engine_status"; running: boolean; message: string | null };
 
+export type CloseBehavior = "ask" | "minimize" | "quit";
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
+  desktopFrontendReady: () => invoke<void>("desktop_frontend_ready"),
+  getCloseBehavior: () => invoke<CloseBehavior>("get_close_behavior"),
+  setCloseBehavior: (behavior: CloseBehavior) => invoke<CloseBehavior>("set_close_behavior", { behavior }),
+  confirmWindowClose: (action: "minimize" | "quit", remember: boolean) =>
+    invoke<void>("confirm_window_close", { action, remember }),
   storageInfo: () => invoke<StorageInfo>("storage_info"),
   storageMigrate: (targetDir: string, migrateExisting: boolean, cleanupOld: boolean) =>
     invoke<MigrationReport>("storage_migrate", { targetDir, migrateExisting, cleanupOld }),

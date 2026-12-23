@@ -1019,7 +1019,7 @@ async fn get_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
 
 /// 原子认领项目待认领池事项（SQLite IMMEDIATE 事务防并发双抢，败者严格返回 409 CONFLICT）。
 async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    let (user, project_id, capsule, source_meta) = {
+    let (user, project_id, capsule, source_meta, notify_owner) = {
         let mut conn = hub.db();
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let u = hub.auth_db(&db, &headers)?;
@@ -1053,10 +1053,26 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
         )?;
         let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
         let sm = c["source_meta"].clone();
+        let from_user = c["from_user"].as_str().unwrap_or("").to_string();
+        let cap_title = c["title"].as_str().unwrap_or("");
+        let cap_no = c["no"].as_i64().unwrap_or(0);
+        let notify_owner = push_event(
+            &db,
+            &from_user,
+            &u.id,
+            "capsule_status",
+            &id,
+            &format!("#H-{cap_no} 已被认领"),
+            &format!("{} 认领了：{}", u.display_name, cap_title),
+        )?
+        .map(|seq| (from_user, seq));
         db.commit()?;
-        (u, project_id, c, sm)
+        (u, project_id, c, sm, notify_owner)
     };
 
+    if let Some((owner_id, seq)) = notify_owner {
+        hub.stream.notify_user_event(&owner_id, seq);
+    }
     if let Some(pid) = project_id {
         hub.stream.notify_projects(vec![pid], "capsules.updated", &user.id);
     }

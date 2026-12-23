@@ -13,8 +13,7 @@ use devpulse_runner::feishu::{
     FeishuOAuthStart, FeishuService, FeishuSyncReport, FeishuTaskDraft, FeishuTestResult, SaveFeishuConfig,
 };
 use serde_json::json;
-use tauri::{Emitter, Manager, State};
-use tauri_plugin_notification::NotificationExt;
+use tauri::{Emitter, State};
 
 pub type Handle = Arc<FeishuService>;
 pub type BotHandle = Arc<FeishuBotService>;
@@ -59,10 +58,7 @@ pub fn spawn_poll_loop(app: tauri::AppHandle, svc: Handle) {
                         "body": first.title,
                         "project_id": first.project_id,
                     }));
-                    let focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
-                    if !focused {
-                        let _ = app.notification().builder().title(&title).body(&first.title).show();
-                    }
+                    crate::notify::send_system_notification(&app, &title, &first.title);
                 }
             }
 

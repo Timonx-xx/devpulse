@@ -5,8 +5,12 @@ export type ThemePref = "system" | "light" | "dark";
 const KEY = "dp.theme";
 const mq = window.matchMedia("(prefers-color-scheme: dark)");
 const read = (): ThemePref => {
-  const v = localStorage.getItem(KEY);
-  return v === "light" || v === "dark" ? v : "system";
+  try {
+    const v = localStorage.getItem(KEY);
+    return v === "light" || v === "dark" ? v : "system";
+  } catch {
+    return "system";
+  }
 };
 let pref = read();
 const subs = new Set<() => void>();
@@ -35,7 +39,7 @@ function syncWindow() {
 
 export function setTheme(p: ThemePref) {
   pref = p;
-  localStorage.setItem(KEY, p);
+  try { localStorage.setItem(KEY, p); } catch { /* 忽略 */ }
   syncWindow();
   paint();
   subs.forEach((f) => f());

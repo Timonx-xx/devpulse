@@ -88,7 +88,10 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   );
 
   useEffect(() => {
-    setExtraProjectIds((cur) => cur.filter((id) => id !== pid && siblingHubProjects.some((p) => p.id === id)));
+    setExtraProjectIds((cur) => {
+      const next = cur.filter((id) => id !== pid && siblingHubProjects.some((p) => p.id === id));
+      return next.length === cur.length ? cur : next;
+    });
   }, [pid, siblingHubProjects]);
 
   useEffect(() => {

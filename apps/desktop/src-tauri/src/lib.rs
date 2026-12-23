@@ -2,11 +2,13 @@
 
 mod feishu;
 mod hub;
+mod notify;
 mod pds;
 mod sync;
 mod updater;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use devpulse_core::Store;
@@ -15,8 +17,11 @@ use devpulse_core::model::*;
 use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, git, kb_qa, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
-use tauri_plugin_notification::NotificationExt;
+
+const META_CLOSE_BEHAVIOR: &str = "desktop_close_behavior";
 
 pub struct AppState {
     engine: Arc<Engine>,
@@ -26,6 +31,29 @@ pub struct AppState {
     hub: hub::HubClient,
     hub_sync: Arc<hub::HubSyncScheduler>,
     hub_streams: Arc<hub::HubStreamManager>,
+    allow_close: Arc<AtomicBool>,
+    frontend_ready: Arc<AtomicBool>,
+}
+
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn normalize_close_behavior(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("minimize") => "minimize",
+        Some("quit") => "quit",
+        _ => "ask",
+    }
+}
+
+fn read_close_behavior(st: &AppState) -> &'static str {
+    let raw = store(st).meta_get(META_CLOSE_BEHAVIOR).ok().flatten();
+    normalize_close_behavior(raw.as_deref())
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -208,6 +236,54 @@ fn save_settings(st: State<'_, AppState>, settings: EngineSettings) -> CmdResult
 #[tauri::command]
 fn base_prompt() -> &'static str {
     project::BASE_PROMPT
+}
+
+#[tauri::command]
+fn desktop_frontend_ready(st: State<'_, AppState>) {
+    st.frontend_ready.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn get_close_behavior(st: State<'_, AppState>) -> String {
+    read_close_behavior(&st).to_string()
+}
+
+#[tauri::command]
+fn set_close_behavior(st: State<'_, AppState>, behavior: String) -> CmdResult<String> {
+    let clean = match behavior.trim() {
+        "ask" => "ask",
+        "minimize" => "minimize",
+        "quit" => "quit",
+        _ => return Err("不支持的关闭行为选项".into()),
+    };
+    store(&st).meta_set(META_CLOSE_BEHAVIOR, Some(clean)).map_err(err)?;
+    Ok(clean.to_string())
+}
+
+#[tauri::command]
+fn confirm_window_close(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    action: String,
+    remember: bool,
+) -> CmdResult<()> {
+    let clean = match action.trim() {
+        "minimize" => "minimize",
+        "quit" => "quit",
+        _ => return Err("未知的关闭动作".into()),
+    };
+    if remember {
+        store(&st).meta_set(META_CLOSE_BEHAVIOR, Some(clean)).map_err(err)?;
+    }
+    if clean == "minimize" {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.hide();
+        }
+    } else {
+        st.allow_close.store(true, Ordering::SeqCst);
+        app.exit(0);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 空间与项目
@@ -983,12 +1059,47 @@ async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq
 
 fn on_engine_event(app: &tauri::AppHandle, e: EngineEvent) {
     if let EngineEvent::Notify { title, body, .. } = &e {
-        let focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
-        if !focused {
-            let _ = app.notification().builder().title(title).body(body).show();
-        }
+        notify::send_system_notification(app, title, body);
     }
     let _ = app.emit("dp-event", e);
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "tray_show", "显示 DevPulse", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 DevPulse", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .tooltip("DevPulse")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_show" => show_main_window(app),
+            "tray_quit" => {
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.allow_close.store(true, Ordering::SeqCst);
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => show_main_window(tray.app_handle()),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _ = builder.build(app)?;
+    Ok(())
 }
 
 pub fn run() {
@@ -1002,6 +1113,10 @@ pub fn run() {
             let resolved = storage::resolve_data_dir(&config_dir, &default_data_dir);
             let data_dir = resolved.active_dir.clone();
             std::fs::create_dir_all(&data_dir)?;
+            notify::init(app.handle(), &config_dir);
+            if let Err(e) = setup_tray(app) {
+                eprintln!("[tray] 初始化系统托盘失败：{e}");
+            }
             let store = Store::open(data_dir.join("devpulse.db")).map_err(|e| Box::new(std::io::Error::other(e.to_string())))?;
             let store = Arc::new(Mutex::new(store));
             let handle = app.handle().clone();
@@ -1069,11 +1184,56 @@ pub fn run() {
                 hub,
                 hub_sync,
                 hub_streams,
+                allow_close: Arc::new(AtomicBool::new(false)),
+                frontend_ready: Arc::new(AtomicBool::new(false)),
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let Some(st) = app.try_state::<AppState>() else {
+                    return;
+                };
+                if st.allow_close.load(Ordering::SeqCst) {
+                    return;
+                }
+                match read_close_behavior(&st) {
+                    "minimize" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    "quit" => {
+                        api.prevent_close();
+                        st.allow_close.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
+                    _ => {
+                        // 若前端尚未就绪（例如极端启动异常），不阻断用户直接关闭程序
+                        if !st.frontend_ready.load(Ordering::SeqCst) {
+                            api.prevent_close();
+                            st.allow_close.store(true, Ordering::SeqCst);
+                            app.exit(0);
+                            return;
+                        }
+                        api.prevent_close();
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        let _ = window.emit("dp-close-requested", ());
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            desktop_frontend_ready,
+            get_close_behavior,
+            set_close_behavior,
+            confirm_window_close,
             storage_info,
             storage_migrate,
             codex_probe,
@@ -1186,6 +1346,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building DevPulse")
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
+                show_main_window(app);
+            }
             if let tauri::RunEvent::Exit = event {
                 if let Some(bot) = app.try_state::<feishu::BotHandle>() {
                     bot.shutdown();
@@ -1205,4 +1369,18 @@ pub fn run() {
 #[allow(dead_code)]
 fn _json_used() -> Value {
     json!(null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_close_behavior;
+
+    #[test]
+    fn close_behavior_normalization_defaults_to_ask() {
+        assert_eq!(normalize_close_behavior(None), "ask");
+        assert_eq!(normalize_close_behavior(Some("")), "ask");
+        assert_eq!(normalize_close_behavior(Some("unknown")), "ask");
+        assert_eq!(normalize_close_behavior(Some("minimize")), "minimize");
+        assert_eq!(normalize_close_behavior(Some(" quit ")), "quit");
+    }
 }

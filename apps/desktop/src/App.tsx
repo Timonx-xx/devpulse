@@ -4,6 +4,7 @@ import { api, onEngineEvent, onHubEvent, type StorageInfo, type UpdateProgress }
 import { actions, dismissToast, getState, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
+import { Dialog } from "./components/Dialog";
 import { Sidebar, SideResizer } from "./components/Sidebar";
 import { TaskPage } from "./pages/TaskPage";
 import { NewTaskPage } from "./pages/NewTaskPage";
@@ -25,6 +26,9 @@ export default function App() {
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
   const [storageWarn, setStorageWarn] = useState<StorageInfo | null>(null);
+  const [closePromptOpen, setClosePromptOpen] = useState(false);
+  const [closeRemember, setCloseRemember] = useState(true);
+  const [closeBusy, setCloseBusy] = useState(false);
 
   useEffect(() => layout.endPeek(), [view]);
 
@@ -41,8 +45,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    api.desktopFrontendReady().catch(() => {});
     actions.refresh().catch(() => {});
     const un = onEngineEvent(actions.handle);
+    const unClose = listen("dp-close-requested", () => {
+      setCloseRemember(true);
+      setClosePromptOpen(true);
+    });
     const unSync = listen("dp-sync", () => { pulse({ kind: "sync" }); return actions.onSynced().catch(() => {}); });
     const unFeishu = listen("dp-feishu-updated", () => actions.refreshFeishuMentions());
     const unFeishuNotify = listen<{ title: string; body?: string }>("dp-feishu-notify", (ev) => {
@@ -69,6 +78,7 @@ export default function App() {
     });
     return () => {
       un.then((f) => f());
+      unClose.then((f) => f());
       unSync.then((f) => f());
       unFeishu.then((f) => f());
       unFeishuNotify.then((f) => f());
@@ -130,6 +140,60 @@ export default function App() {
       <SideResizer />
       {hidden && peek && <div className="peek-scrim" onMouseDown={layout.endPeek} />}
       <ModalHost />
+      {closePromptOpen && (
+        <Dialog
+          title="关闭 DevPulse"
+          onClose={() => { if (!closeBusy) setClosePromptOpen(false); }}
+          actions={
+            <>
+              <button className="btn" disabled={closeBusy} onClick={() => setClosePromptOpen(false)}>取消</button>
+              <button
+                className="btn"
+                disabled={closeBusy}
+                onClick={async () => {
+                  setCloseBusy(true);
+                  try {
+                    if (closeRemember) {
+                      window.dispatchEvent(new CustomEvent("dp-close-behavior-changed", { detail: "quit" }));
+                    }
+                    await api.confirmWindowClose("quit", closeRemember);
+                  } finally {
+                    setCloseBusy(false);
+                    setClosePromptOpen(false);
+                  }
+                }}
+              >
+                直接退出
+              </button>
+              <button
+                className="btn primary"
+                autoFocus
+                disabled={closeBusy}
+                onClick={async () => {
+                  setCloseBusy(true);
+                  try {
+                    if (closeRemember) {
+                      window.dispatchEvent(new CustomEvent("dp-close-behavior-changed", { detail: "minimize" }));
+                    }
+                    await api.confirmWindowClose("minimize", closeRemember);
+                  } finally {
+                    setCloseBusy(false);
+                    setClosePromptOpen(false);
+                  }
+                }}
+              >
+                最小化到托盘
+              </button>
+            </>
+          }
+        >
+          <p>点击关闭按钮时，希望最小化到系统托盘继续在后台运行（保持任务、飞书连接与系统通知），还是直接退出程序？</p>
+          <label className="small" style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12, cursor: "pointer" }}>
+            <input type="checkbox" checked={closeRemember} onChange={(e) => setCloseRemember(e.target.checked)} />
+            记住我的选择，以后不再询问（可随时在「设置 → 外观与常规」中修改）
+          </label>
+        </Dialog>
+      )}
       <div className="toasts">
         {toasts.map((t) => (
           <div key={t.id} role="status" className={"toast glass " + t.level} title={t.taskId ? "打开任务" : "点击关闭"} onClick={() => { dismissToast(t.id); if (t.taskId) actions.go({ kind: "task", id: t.taskId }); }}>

@@ -1116,6 +1116,17 @@ impl HubStreamManager {
                     "event": ev,
                 }),
             );
+            if crate::notify::should_notify_hub_event(kind)
+                && let Some(ev_title) = ev.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                let ev_body = ev.get("body").and_then(Value::as_str).unwrap_or("");
+                let notif_title = if space_name.trim().is_empty() {
+                    ev_title.to_string()
+                } else {
+                    format!("[{space_name}] {ev_title}")
+                };
+                crate::notify::send_system_notification(&self.app, &notif_title, ev_body);
+            }
         }
     }
 

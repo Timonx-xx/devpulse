@@ -10,9 +10,16 @@ interface Layout { width: number; collapsed: boolean; panel: boolean; peek: bool
 
 export const clampSide = (w: number) => Math.round(Math.min(SIDE.max, Math.max(SIDE.min, w)));
 
+function safeGet(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function safeSet(key: string, val: string) {
+  try { localStorage.setItem(key, val); } catch { /* 忽略 */ }
+}
+
 let st: Layout = {
-  width: clampSide(Number(localStorage.getItem("dp.sideWidth")) || SIDE.def),
-  collapsed: localStorage.getItem("dp.sideCollapsed") === "1",
+  width: clampSide(Number(safeGet("dp.sideWidth")) || SIDE.def),
+  collapsed: safeGet("dp.sideCollapsed") === "1",
   panel: false,
   peek: false,
   win: window.innerWidth,
@@ -38,12 +45,12 @@ export function useLayout<T>(sel: (l: Layout) => T): T {
 export const layout = {
   setWidth(w: number) {
     const width = clampSide(w);
-    localStorage.setItem("dp.sideWidth", String(width));
+    safeSet("dp.sideWidth", String(width));
     set({ width });
   },
   toggleSide() {
     if (cramped(st)) return set({ peek: !st.peek });
-    localStorage.setItem("dp.sideCollapsed", st.collapsed ? "0" : "1");
+    safeSet("dp.sideCollapsed", st.collapsed ? "0" : "1");
     set({ collapsed: !st.collapsed, peek: false });
   },
   endPeek() {

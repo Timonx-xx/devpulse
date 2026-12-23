@@ -63,6 +63,22 @@ interface State {
   updateBannerHidden: boolean;
 }
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
 let state: State = {
   tasks: [],
   briefs: {},
@@ -76,7 +92,7 @@ let state: State = {
   deviceId: null,
   spaces: [],
   hubSpaces: [],
-  activeSpaceId: localStorage.getItem("dp.activeSpaceId"),
+  activeSpaceId: safeStorageGet("dp.activeSpaceId"),
   projects: [],
   view: { kind: "new" },
   details: {},
@@ -131,16 +147,30 @@ export function activeTeamOf(s: State): HubSpaceState | null {
   return s.hubSpaces.find((h) => h.space_id === sp.id) ?? null;
 }
 
+let scopedProjectsCache: { projects: ProjectView[]; spaceId: string | undefined; value: ProjectView[] } | null = null;
+
 export function scopedProjectsOf(s: State): ProjectView[] {
   const sp = activeSpaceOf(s);
-  if (!sp) return s.projects;
-  return s.projects.filter((p) => p.space_id === sp.id);
+  const spaceId = sp?.id;
+  if (scopedProjectsCache && scopedProjectsCache.projects === s.projects && scopedProjectsCache.spaceId === spaceId) {
+    return scopedProjectsCache.value;
+  }
+  const value = sp ? s.projects.filter((p) => p.space_id === sp.id) : s.projects;
+  scopedProjectsCache = { projects: s.projects, spaceId, value };
+  return value;
 }
+
+let scopedTasksCache: { tasks: Task[]; spaceId: string | undefined; value: Task[] } | null = null;
 
 export function scopedTasksOf(s: State): Task[] {
   const sp = activeSpaceOf(s);
-  if (!sp) return s.tasks;
-  return s.tasks.filter((t) => t.space_id === sp.id);
+  const spaceId = sp?.id;
+  if (scopedTasksCache && scopedTasksCache.tasks === s.tasks && scopedTasksCache.spaceId === spaceId) {
+    return scopedTasksCache.value;
+  }
+  const value = sp ? s.tasks.filter((t) => t.space_id === sp.id) : s.tasks;
+  scopedTasksCache = { tasks: s.tasks, spaceId, value };
+  return value;
 }
 
 function resolveActiveSpaceId(spaces: Space[], current: string | null): string | null {
@@ -194,7 +224,7 @@ export const actions = {
       api.hubSpaces().catch(() => state.hubSpaces),
     ]);
     const activeSpaceId = resolveActiveSpaceId(spaces, state.activeSpaceId);
-    if (activeSpaceId) localStorage.setItem("dp.activeSpaceId", activeSpaceId);
+    if (activeSpaceId) safeStorageSet("dp.activeSpaceId", activeSpaceId);
     const activeSpace = spaces.find((sp) => sp.id === activeSpaceId);
     let nextView = state.view;
     if (
@@ -219,7 +249,7 @@ export const actions = {
       api.listProjects(),
     ]);
     const activeSpaceId = resolveActiveSpaceId(spaces, state.activeSpaceId);
-    if (activeSpaceId) localStorage.setItem("dp.activeSpaceId", activeSpaceId);
+    if (activeSpaceId) safeStorageSet("dp.activeSpaceId", activeSpaceId);
     const activeSpace = spaces.find((sp) => sp.id === activeSpaceId);
     let nextView = state.view;
     if (
@@ -234,7 +264,7 @@ export const actions = {
   selectSpace(spaceId: string, nextViewOverride?: View) {
     const target = state.spaces.find((sp) => sp.id === spaceId);
     if (!target) return;
-    localStorage.setItem("dp.activeSpaceId", spaceId);
+    safeStorageSet("dp.activeSpaceId", spaceId);
     let view = nextViewOverride ?? state.view;
     if (target.kind === "local") {
       if (view.kind === "capsules" || (view.kind === "team" && !view.connect)) {
