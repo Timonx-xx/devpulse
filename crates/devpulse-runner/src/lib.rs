@@ -1,5 +1,6 @@
-//! DevPulse v2 执行侧：本机 codex 定位与 app-server 客户端、派活引擎、git 操作与项目规范。
+//! DevPulse v2 执行侧：多 Agent 发现与驱动（原生 Codex/Claude/Grok + 统一 ACP）、派活引擎、git 操作与项目规范。
 
+pub mod agents;
 pub mod appserver;
 pub mod attach;
 pub mod capsule;

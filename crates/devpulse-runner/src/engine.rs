@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use devpulse_core::model::*;
 use devpulse_core::{Store, StoreError, ids};
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::{attach, catalog, git, knowledge, pds, project, quota};
@@ -99,9 +101,12 @@ impl RuntimeMode {
 pub struct EngineSettings {
     #[serde(default)]
     pub mode: RuntimeMode,
+    /// 默认执行的 Agent ID（如 `codex`、`claude`、`antigravity`、`grok`、`opencode` 等）；为空时取首个已启用 Agent。
+    #[serde(default)]
+    pub default_agent: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    /// 推理强度；与 `model` 一起选定，都为空时跟随 codex 默认。
+    /// 推理强度；与 `model` 一起选定，都为空时跟随 Agent 默认。
     #[serde(default)]
     pub effort: Option<String>,
     /// 追加到内置提示词后的个人/团队规范。
@@ -124,6 +129,15 @@ pub struct DispatchInput {
     /// 附件的本机路径
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// 可选：指定本轮派活使用的 Agent ID（若与当前会话不同，将在同一工作区切换至该 Agent 的新会话）。
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// 可选：指定本轮模型（留空时沿用 Agent 默认配置或全局设置）。
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 可选：指定本轮推理强度。
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 impl From<String> for DispatchInput {
@@ -153,6 +167,11 @@ struct ThreadCtx {
     pds_fp: Option<String>,
 }
 
+enum ApprovalBackend {
+    Codex,
+    Acp(Arc<acp::AcpClient>),
+}
+
 struct PendingApproval {
     rpc_id: Value,
     method: String,
@@ -160,6 +179,28 @@ struct PendingApproval {
     params: Value,
     task_id: String,
     turn_id: String,
+    backend: ApprovalBackend,
+}
+
+struct AcpActiveTurn {
+    turn_id: String,
+    agent_text: String,
+    reasoning_text: String,
+    agent_delta_id: String,
+    think_delta_id: String,
+    model: Option<String>,
+    tool_titles: HashMap<String, String>,
+}
+
+struct AcpSessionHandle {
+    agent_id: String,
+    task_id: String,
+    session_id: String,
+    acp_session_id: String,
+    client: Arc<acp::AcpClient>,
+    uses_config_options: bool,
+    model: Mutex<Option<String>>,
+    active_turn: Mutex<Option<AcpActiveTurn>>,
 }
 
 #[derive(Default)]
@@ -168,6 +209,10 @@ struct Runtime {
     approvals: HashMap<String, PendingApproval>,
     /// 引擎 turn id → 本地 turn id（历史回合晚到的通知也能落到正确回合）。
     turn_map: HashMap<String, String>,
+    /// 活跃中的非 Codex 任务集合（ACP / Claude / Grok）。
+    active_tasks: HashSet<String>,
+    /// Claude / Grok 流式 CLI 取消句柄（按 task_id）。
+    stream_cancels: HashMap<String, tokio::sync::oneshot::Sender<()>>,
 }
 
 pub struct Engine {
@@ -179,7 +224,8 @@ pub struct Engine {
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     server_mcp_fp: Mutex<Option<String>>,
     rt: Arc<Mutex<Runtime>>,
-    models: Mutex<Option<Vec<catalog::ModelInfo>>>,
+    models: Mutex<HashMap<String, Vec<catalog::ModelInfo>>>,
+    acp_sessions: tokio::sync::Mutex<HashMap<String, Arc<AcpSessionHandle>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -199,7 +245,8 @@ impl Engine {
             server: tokio::sync::Mutex::new(None),
             server_mcp_fp: Mutex::new(None),
             rt: Arc::new(Mutex::new(Runtime::default())),
-            models: Mutex::new(None),
+            models: Mutex::new(HashMap::new()),
+            acp_sessions: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -214,7 +261,9 @@ impl Engine {
 
     pub fn has_active_turns(&self) -> bool {
         let rt = lock(&self.rt);
-        rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some()) || !rt.approvals.is_empty()
+        rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some())
+            || !rt.approvals.is_empty()
+            || !rt.active_tasks.is_empty()
     }
 
     pub async fn lock_workspace_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
@@ -252,7 +301,7 @@ impl Engine {
 
     fn is_idle(&self) -> bool {
         let rt = lock(&self.rt);
-        rt.threads.values().all(|t| t.active.is_none() && t.pending_turn.is_none())
+        rt.threads.values().all(|t| t.active.is_none() && t.pending_turn.is_none()) && rt.active_tasks.is_empty()
     }
 
     /// 配置变更（如 PDS MCP 开关、地址、令牌或白名单更新）后，若当前无运行中回合则回收空闲 app-server，
@@ -354,13 +403,92 @@ impl Engine {
         if let Some(s) = self.server.lock().await.take() {
             s.shutdown().await;
         }
+        let acp_list: Vec<Arc<AcpSessionHandle>> = {
+            let mut map = self.acp_sessions.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for h in acp_list {
+            h.client.shutdown().await;
+        }
+        let cancels: Vec<tokio::sync::oneshot::Sender<()>> = {
+            let mut rt = lock(&self.rt);
+            rt.active_tasks.clear();
+            rt.stream_cancels.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in cancels {
+            let _ = tx.send(());
+        }
+    }
+
+    // ------------------------------------------------------------ 多 Agent 发现、配置与探活
+
+    pub fn agents_list(&self) -> Vec<AgentConfig> {
+        agents::load_configs(&lock(&self.store))
+    }
+
+    pub async fn agents_scan(&self) -> Vec<agents::AgentDiscovery> {
+        let configs = self.agents_list();
+        agents::scan_all(configs).await
+    }
+
+    pub fn agents_save(&self, cfg: AgentConfig) -> Result<Vec<AgentConfig>> {
+        let id = cfg.id.trim().to_lowercase();
+        let list = agents::upsert_config(&mut lock(&self.store), cfg).map_err(EngineError::Invalid)?;
+        lock(&self.models).remove(&id);
+        Ok(list)
+    }
+
+    pub fn agents_toggle(&self, id: &str, enabled: bool) -> Result<Vec<AgentConfig>> {
+        let list = agents::set_enabled(&mut lock(&self.store), id, enabled).map_err(EngineError::Invalid)?;
+        Ok(list)
+    }
+
+    pub fn agents_remove(&self, id: &str) -> Result<Vec<AgentConfig>> {
+        let key = id.trim().to_lowercase();
+        let list = agents::remove_custom(&mut lock(&self.store), &key).map_err(EngineError::Invalid)?;
+        lock(&self.models).remove(&key);
+        Ok(list)
+    }
+
+    /// 扫描本机并一键启用所有已发现安装的 Agent。
+    pub async fn agents_enable_detected(&self) -> Result<Vec<agents::AgentDiscovery>> {
+        let scanned = self.agents_scan().await;
+        {
+            let mut st = lock(&self.store);
+            for d in &scanned {
+                if d.found && !d.enabled {
+                    let _ = agents::set_enabled(&mut st, &d.id, true);
+                }
+            }
+        }
+        Ok(self.agents_scan().await)
+    }
+
+    pub async fn agent_probe(&self, id: &str) -> Result<agents::AgentProbe> {
+        let cfg = agents::resolve_config(&lock(&self.store), id)
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
+        Ok(agents::probe_agent(&cfg).await)
+    }
+
+    /// 选定默认 Agent：优先设置页指定，其次首个已启用 Agent，最后回退 `codex`。
+    fn resolve_default_agent(&self) -> String {
+        let list = self.agents_list();
+        if let Some(pref) = self.settings().default_agent.filter(|s| !s.trim().is_empty())
+            && list.iter().any(|a| a.id == pref && a.enabled)
+        {
+            return pref;
+        }
+        list.into_iter()
+            .find(|a| a.enabled)
+            .map(|a| a.id)
+            .unwrap_or_else(|| DEFAULT_ENGINE.to_string())
     }
 
     // ------------------------------------------------------------ 任务入口
 
     /// 新建任务并派发首轮。
     pub async fn create_task(self: &Arc<Self>, input: NewTask, first: impl Into<DispatchInput>) -> Result<TaskDetail> {
-        let first: DispatchInput = first.into();
+        let mut first: DispatchInput = first.into();
         if first.text.trim().is_empty() {
             return Err(EngineError::Invalid("请输入任务内容".into()));
         }
@@ -368,6 +496,17 @@ impl Engine {
         if input.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
             input.title = None;
         }
+        let chosen_agent = input
+            .engine
+            .as_deref()
+            .or(first.agent.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| self.resolve_default_agent());
+        input.engine = Some(chosen_agent.clone());
+        first.agent = Some(chosen_agent);
+
         let detail = lock(&self.store).create_task(&input)?;
         let task_id = detail.task.id.clone();
         if input.title.is_none() {
@@ -512,7 +651,7 @@ impl Engine {
         Ok(tid)
     }
 
-    /// 派发消息：首轮 / 追问 / 纠偏 / 新上下文。
+    /// 派发消息：首轮 / 追问 / 纠偏 / 新上下文；支持任意已配置 Agent（Codex / Claude / Grok / ACP）与自由切换。
     pub async fn dispatch(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
         let _guard = self.workspace_gate.read().await;
         let text = input.text.trim().to_string();
@@ -520,12 +659,58 @@ impl Engine {
             return Err(EngineError::Invalid("消息不能为空".into()));
         }
         lock(&self.store).ensure_local_exec(task_id)?;
-        let session = lock(&self.store).current_session(task_id)?;
+        let mut session = lock(&self.store).current_session(task_id)?;
         let task = lock(&self.store).get_task(task_id)?;
         if task.archived_at.is_some() {
             let t = lock(&self.store).set_task_archived(task_id, false)?;
             self.emit(EngineEvent::TaskUpdated { task: t });
         }
+
+        let target_agent = input
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| session.engine.clone());
+
+        let switched_agent = target_agent != session.engine;
+        if switched_agent {
+            let busy_non_codex = lock(&self.rt).active_tasks.contains(task_id);
+            let busy_codex = session
+                .engine_thread_id
+                .as_ref()
+                .is_some_and(|tid| lock(&self.rt).threads.get(tid).is_some_and(|t| t.active.is_some()));
+            if busy_non_codex || busy_codex {
+                return Err(EngineError::Invalid("当前回合仍在运行，请先停止后再切换 Agent".into()));
+            }
+            let new_sess = lock(&self.store).add_session_for_agent(task_id, &target_agent)?;
+            self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session: new_sess.clone() });
+            session = new_sess;
+        }
+
+        let agent_cfg = agents::resolve_config(&lock(&self.store), &session.engine)
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent 配置：{}", session.engine)))?;
+
+        match agent_cfg.driver {
+            DriverKind::CodexAppServer => self.dispatch_codex(&task, &session, &agent_cfg, input, switched_agent).await,
+            DriverKind::Acp => self.dispatch_acp(&task, &session, &agent_cfg, input, switched_agent).await,
+            DriverKind::ClaudeStream | DriverKind::GrokStream => {
+                self.dispatch_stream_cli(&task, &session, &agent_cfg, input, switched_agent).await
+            }
+        }
+    }
+
+    async fn dispatch_codex(
+        self: &Arc<Self>,
+        task: &Task,
+        session: &Session,
+        agent_cfg: &AgentConfig,
+        input: DispatchInput,
+        switched_agent: bool,
+    ) -> Result<Turn> {
+        let task_id = task.id.as_str();
+        let text = input.text.trim().to_string();
         let intent = input.intent.as_deref().unwrap_or("auto");
         let fresh = intent == "fresh_context";
         let active = session
@@ -554,18 +739,28 @@ impl Engine {
         }
 
         let files = self.collect_attachments(task_id, input.attachments.clone()).await?;
-        let tid = self.ensure_thread(&session, fresh).await?;
-        let (model, effort) = self.turn_model(&tid).await;
+        let tid = self.ensure_thread(session, fresh).await?;
+        let (model, effort) = self
+            .turn_model_with_override(&tid, input.model.as_deref(), input.effort.as_deref(), agent_cfg)
+            .await;
         let ti = match intent {
             "start" => TurnIntent::Start,
             "fresh_context" => TurnIntent::FreshContext,
             _ => TurnIntent::FollowUp,
         };
         let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        if switched_agent {
+            let _ = lock(&self.store).append_item(
+                &turn.id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": format!("已切换执行 Agent 为 {}（保留当前工作区与改动）", agent_cfg.name)}),
+            );
+        }
         if fresh {
             let _ = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "notice", "text": "已开启新上下文（保留工作区与改动）"}));
         }
-        let picked = if task.scratch { Vec::new() } else { self.pick_knowledge(&session, &tid, &text).await };
+        let picked = if task.scratch { Vec::new() } else { self.pick_knowledge(session, &tid, &text).await };
         let mut inputs = vec![text_input(&text)];
         inputs.extend(attach::inputs(&files));
         if !picked.is_empty() {
@@ -609,15 +804,836 @@ impl Engine {
         }
     }
 
-    /// codex 当前可用的模型；`refresh` 时重新拉取。
-    pub async fn models(self: &Arc<Self>, refresh: bool) -> Result<Vec<catalog::ModelInfo>> {
-        if !refresh && let Some(m) = lock(&self.models).clone() {
+    async fn dispatch_acp(
+        self: &Arc<Self>,
+        task: &Task,
+        session: &Session,
+        agent_cfg: &AgentConfig,
+        input: DispatchInput,
+        switched_agent: bool,
+    ) -> Result<Turn> {
+        let task_id = task.id.clone();
+        let text = input.text.trim().to_string();
+        let intent = input.intent.as_deref().unwrap_or("auto");
+        let fresh = intent == "fresh_context";
+
+        if lock(&self.rt).active_tasks.contains(&task_id) {
+            return Err(EngineError::Invalid(format!("{} 当前回合仍在运行，请先停止后再发送", agent_cfg.name)));
+        }
+
+        let cwd = session
+            .cwd
+            .clone()
+            .ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
+        let cfg_clone = agent_cfg.clone();
+        let bin = tokio::task::spawn_blocking(move || agents::locate_binary(&cfg_clone))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → 执行引擎」检查路径或安装该 CLI", agent_cfg.name)))?;
+
+        let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
+        let handle = self.ensure_acp_session(task, session, agent_cfg, &bin, Path::new(&cwd), fresh).await?;
+
+        let desired_model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| agent_cfg.default_model.clone());
+        if let Some(ref m) = desired_model {
+            let current = lock(&handle.model).clone();
+            if current.as_deref() != Some(m.as_str()) {
+                let res = if handle.uses_config_options {
+                    handle
+                        .client
+                        .request_timeout(
+                            "session/set_config_option",
+                            json!({"sessionId": handle.acp_session_id, "configId": "model", "value": m}),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                } else {
+                    handle
+                        .client
+                        .request_timeout(
+                            "session/set_model",
+                            json!({"sessionId": handle.acp_session_id, "modelId": m}),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                };
+                if res.is_ok() {
+                    *lock(&handle.model) = Some(m.clone());
+                }
+            }
+        }
+
+        let ti = match intent {
+            "start" => TurnIntent::Start,
+            "fresh_context" => TurnIntent::FreshContext,
+            _ => TurnIntent::FollowUp,
+        };
+        let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        if switched_agent {
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn.id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": format!("已切换执行 Agent 为 {}（保留当前工作区与改动）", agent_cfg.name)}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+        }
+        if fresh {
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn.id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": "已开启新上下文（保留工作区与改动）"}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+        }
+        if let Ok(Some(it)) = lock(&self.store).append_item(
+            &turn.id,
+            ItemKind::UserMessage,
+            None,
+            &json!({"type": "userMessage", "content": [text_input(&text)]}),
+        ) {
+            self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+        }
+        self.record_attachments(&task_id, &turn.id, &files);
+
+        let picked = if task.scratch {
+            Vec::new()
+        } else {
+            let cwd_path = PathBuf::from(&cwd);
+            let q = text.clone();
+            if self.settings().knowledge_off {
+                Vec::new()
+            } else {
+                tokio::task::spawn_blocking(move || knowledge::relevant(&cwd_path, &q, 6))
+                    .await
+                    .unwrap_or_default()
+            }
+        };
+        if !picked.is_empty() {
+            let entries: Vec<Value> = picked
+                .iter()
+                .map(|e| json!({"path": e.path, "title": e.title, "category": e.category, "stale": e.freshness.state == "stale"}))
+                .collect();
+            if let Ok(Some(item)) = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "knowledge", "entries": entries})) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item });
+            }
+        }
+
+        let mut prompt_blocks: Vec<Value> = Vec::new();
+        let mut full_text = text.clone();
+        if !files.is_empty() {
+            let file_note = files
+                .iter()
+                .map(|f| format!("- {} ({})", f.name, f.path))
+                .collect::<Vec<_>>()
+                .join("\n");
+            full_text.push_str(&format!("\n\n附带文件：\n{file_note}"));
+        }
+        if !picked.is_empty() {
+            full_text.push_str("\n\n");
+            full_text.push_str(&knowledge::render(&picked));
+        }
+        prompt_blocks.push(json!({"type": "text", "text": full_text}));
+
+        let effective_model = lock(&handle.model).clone().or(desired_model);
+        {
+            let mut active = lock(&handle.active_turn);
+            *active = Some(AcpActiveTurn {
+                turn_id: turn.id.clone(),
+                agent_text: String::new(),
+                reasoning_text: String::new(),
+                agent_delta_id: format!("acp-msg-{}", turn.id),
+                think_delta_id: format!("acp-think-{}", turn.id),
+                model: effective_model.clone(),
+                tool_titles: HashMap::new(),
+            });
+        }
+        lock(&self.rt).active_tasks.insert(task_id.clone());
+        let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
+        self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
+        self.emit(EngineEvent::TurnUpdated { task_id: task_id.clone(), turn: turn.clone() });
+        self.emit_task(&task_id);
+
+        let engine = self.clone();
+        let sess_id = session.id.clone();
+        let turn_id = turn.id.clone();
+        let acp_sid = handle.acp_session_id.clone();
+        let handle_bg = handle.clone();
+        tokio::spawn(async move {
+            let res = handle_bg
+                .client
+                .request("session/prompt", json!({"sessionId": acp_sid, "prompt": prompt_blocks}))
+                .await;
+            let finished_turn = lock(&handle_bg.active_turn).take();
+            lock(&engine.rt).active_tasks.remove(&task_id);
+
+            if let Some(at) = finished_turn {
+                if !at.reasoning_text.trim().is_empty()
+                    && let Ok(Some(it)) = lock(&engine.store).append_item(
+                        &at.turn_id,
+                        ItemKind::Reasoning,
+                        None,
+                        &json!({"type": "reasoning", "summary": [at.reasoning_text]}),
+                    )
+                {
+                    engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                }
+                if !at.agent_text.trim().is_empty()
+                    && let Ok(Some(it)) = lock(&engine.store).append_item(
+                        &at.turn_id,
+                        ItemKind::AgentMessage,
+                        None,
+                        &json!({"type": "agentMessage", "text": at.agent_text}),
+                    )
+                {
+                    engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                }
+                if let Some(ref model_id) = at.model {
+                    let usage = TurnUsage {
+                        turn_id: at.turn_id.clone(),
+                        model: Some(model_id.clone()),
+                        effort: None,
+                        input: 0,
+                        cached: 0,
+                        output: 0,
+                        reasoning: 0,
+                        total: 0,
+                    };
+                    let _ = lock(&engine.store).set_turn_usage(&usage);
+                    engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage });
+                }
+            }
+
+            engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+            match res {
+                Ok(v) => {
+                    let stop = v.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
+                    let st = if stop == "cancelled" { TurnStatus::Interrupted } else { TurnStatus::Completed };
+                    let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, st, None);
+                }
+                Err(e) => {
+                    let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Failed, Some(("acp_error", &e.to_string())));
+                }
+            }
+        });
+
+        Ok(turn)
+    }
+
+    async fn ensure_acp_session(
+        self: &Arc<Self>,
+        task: &Task,
+        session: &Session,
+        agent_cfg: &AgentConfig,
+        bin: &Path,
+        cwd: &Path,
+        fresh: bool,
+    ) -> Result<Arc<AcpSessionHandle>> {
+        if !fresh
+            && let Some(existing) = self.acp_sessions.lock().await.get(&session.id).cloned()
+            && existing.agent_id == agent_cfg.id
+        {
+            return Ok(existing);
+        }
+        if let Some(old) = self.acp_sessions.lock().await.remove(&session.id) {
+            old.client.shutdown().await;
+        }
+
+        let (extra_env_raw, _) = self.pds.server_env();
+        let extra_env: Vec<(String, String)> = extra_env_raw
+            .into_iter()
+            .map(|(k, v)| (k, v.expose().to_string()))
+            .collect();
+        let args = agent_cfg.effective_args();
+        let (client, mut rx) = acp::AcpClient::spawn(bin, &args, Some(cwd), &extra_env)
+            .await
+            .map_err(|e| EngineError::Invalid(e.to_string()))?;
+
+        let mcp_servers = Value::Array(Vec::new());
+        let resumed = if !task.scratch
+            && !fresh
+            && let Some(ref prev_sid) = session.engine_thread_id
+        {
+            client
+                .request_timeout(
+                    "session/load",
+                    json!({"sessionId": prev_sid, "cwd": cwd.to_string_lossy(), "mcpServers": mcp_servers}),
+                    Duration::from_secs(15),
+                )
+                .await
+                .ok()
+                .map(|r| (prev_sid.clone(), r))
+        } else {
+            None
+        };
+
+        let (acp_sid, sess_resp) = match resumed {
+            Some(pair) => pair,
+            None => {
+                let r = client
+                    .request_timeout(
+                        "session/new",
+                        json!({"cwd": cwd.to_string_lossy(), "mcpServers": []}),
+                        Duration::from_secs(20),
+                    )
+                    .await
+                    .map_err(|e| EngineError::Invalid(e.to_string()))?;
+                let sid = r
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| EngineError::Invalid("ACP session/new 未返回 sessionId".into()))?
+                    .to_string();
+                (sid, r)
+            }
+        };
+
+        let uses_config_options = sess_resp
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|o| {
+                    o.get("category").and_then(Value::as_str) == Some("model")
+                        || o.get("id").and_then(Value::as_str) == Some("model")
+                })
+            });
+        let initial_model = sess_resp
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                sess_resp.get("configOptions").and_then(Value::as_array).and_then(|arr| {
+                    arr.iter().find_map(|o| {
+                        let is_m = o.get("category").and_then(Value::as_str) == Some("model")
+                            || o.get("id").and_then(Value::as_str) == Some("model");
+                        if is_m { o.get("currentValue").and_then(Value::as_str).map(str::to_string) } else { None }
+                    })
+                })
+            });
+
+        if session.engine_thread_id.as_deref() != Some(&acp_sid) {
+            let s = lock(&self.store).set_session_thread(&session.id, &acp_sid)?;
+            self.emit(EngineEvent::SessionUpdated { task_id: session.task_id.clone(), session: s });
+        }
+
+        let handle = Arc::new(AcpSessionHandle {
+            agent_id: agent_cfg.id.clone(),
+            task_id: session.task_id.clone(),
+            session_id: session.id.clone(),
+            acp_session_id: acp_sid,
+            client: client.clone(),
+            uses_config_options,
+            model: Mutex::new(initial_model),
+            active_turn: Mutex::new(None),
+        });
+        self.acp_sessions.lock().await.insert(session.id.clone(), handle.clone());
+
+        let me = self.clone();
+        let h_loop = handle.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    acp::AcpInbound::Notification { method, params } => {
+                        if method == "session/update" {
+                            me.on_acp_update(&h_loop, &params);
+                        }
+                    }
+                    acp::AcpInbound::Request { id, method, params } => {
+                        me.on_acp_request(&h_loop, id, &method, params).await;
+                    }
+                    acp::AcpInbound::Exited => {
+                        me.acp_sessions.lock().await.remove(&h_loop.session_id);
+                        if let Some(at) = lock(&h_loop.active_turn).take() {
+                            lock(&me.rt).active_tasks.remove(&h_loop.task_id);
+                            let _ = me.finish_turn(
+                                &h_loop.task_id,
+                                &h_loop.session_id,
+                                &at.turn_id,
+                                TurnStatus::Failed,
+                                Some(("agent_crashed", "ACP Agent 进程意外退出")),
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(handle)
+    }
+
+    fn on_acp_update(&self, h: &AcpSessionHandle, params: &Value) {
+        let Some(upd) = params.get("update") else { return };
+        let kind = upd.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "agent_message_chunk" => {
+                let text = upd.pointer("/content/text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return;
+                }
+                let mut guard = lock(&h.active_turn);
+                if let Some(at) = guard.as_mut() {
+                    at.agent_text.push_str(text);
+                    let turn_id = at.turn_id.clone();
+                    let item_id = at.agent_delta_id.clone();
+                    drop(guard);
+                    self.emit(EngineEvent::Delta {
+                        task_id: h.task_id.clone(),
+                        turn_id,
+                        item_id,
+                        kind: "agent".into(),
+                        delta: text.to_string(),
+                    });
+                }
+            }
+            "agent_thought_chunk" => {
+                let text = upd.pointer("/content/text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return;
+                }
+                let mut guard = lock(&h.active_turn);
+                if let Some(at) = guard.as_mut() {
+                    at.reasoning_text.push_str(text);
+                    let turn_id = at.turn_id.clone();
+                    let item_id = at.think_delta_id.clone();
+                    drop(guard);
+                    self.emit(EngineEvent::Delta {
+                        task_id: h.task_id.clone(),
+                        turn_id,
+                        item_id,
+                        kind: "reasoning".into(),
+                        delta: text.to_string(),
+                    });
+                }
+            }
+            "tool_call" | "tool_call_update" => {
+                let call_id = upd.get("toolCallId").and_then(Value::as_str).unwrap_or("").to_string();
+                let title = upd.get("title").and_then(Value::as_str).map(str::to_string);
+                let status = upd.get("status").and_then(Value::as_str).unwrap_or("in_progress");
+                let mut guard = lock(&h.active_turn);
+                let Some(at) = guard.as_mut() else { return };
+                let turn_id = at.turn_id.clone();
+                if let Some(t) = title.clone() {
+                    at.tool_titles.insert(call_id.clone(), t);
+                }
+                let resolved_title = title.or_else(|| at.tool_titles.get(&call_id).cloned()).unwrap_or_else(|| "tool".into());
+                drop(guard);
+
+                if matches!(status, "completed" | "failed") {
+                    let payload = json!({
+                        "id": call_id,
+                        "type": resolved_title,
+                        "status": status,
+                        "kind": upd.get("kind"),
+                        "rawInput": upd.get("rawInput"),
+                        "rawOutput": upd.get("rawOutput"),
+                    });
+                    if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ToolCall, Some(&call_id), &payload) {
+                        self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
+                    }
+                    if upd.get("kind").and_then(Value::as_str) == Some("edit") {
+                        self.emit(EngineEvent::DiffUpdated { task_id: h.task_id.clone(), turn_id });
+                    }
+                } else {
+                    self.emit(EngineEvent::ItemLive {
+                        task_id: h.task_id.clone(),
+                        turn_id,
+                        item: json!({"id": call_id, "type": resolved_title}),
+                    });
+                }
+            }
+            "plan" => {
+                let turn_id = lock(&h.active_turn).as_ref().map(|a| a.turn_id.clone());
+                if let Some(turn_id) = turn_id
+                    && let Some(entries) = upd.get("entries").and_then(Value::as_array)
+                {
+                    let plan: Vec<Value> = entries
+                        .iter()
+                        .map(|e| {
+                            let st = match e.get("status").and_then(Value::as_str).unwrap_or("pending") {
+                                "in_progress" => "inProgress",
+                                other => other,
+                            };
+                            json!({"step": e.get("content").and_then(Value::as_str).unwrap_or(""), "status": st})
+                        })
+                        .collect();
+                    self.emit(EngineEvent::PlanUpdated {
+                        task_id: h.task_id.clone(),
+                        turn_id,
+                        plan: json!({"plan": plan}),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_acp_request(&self, h: &AcpSessionHandle, id: Value, method: &str, params: Value) {
+        if method != "session/request_permission" {
+            let _ = h.client.respond_error(id, -32601, "DevPulse 暂不支持该 ACP 反向请求").await;
+            return;
+        }
+        // 完全放开模式下自动批准
+        if self.settings().mode == RuntimeMode::FullAccess {
+            let _ = h.client.respond(id, acp::permission_response(&params, "acceptForSession")).await;
+            return;
+        }
+        let Some(turn_id) = lock(&h.active_turn).as_ref().map(|a| a.turn_id.clone()) else {
+            let _ = h.client.respond(id, acp::permission_response(&params, "cancel")).await;
+            return;
+        };
+        let approval_id = ids::new_id();
+        lock(&self.rt).approvals.insert(
+            approval_id.clone(),
+            PendingApproval {
+                rpc_id: id,
+                method: method.to_string(),
+                params: params.clone(),
+                task_id: h.task_id.clone(),
+                turn_id: turn_id.clone(),
+                backend: ApprovalBackend::Acp(h.client.clone()),
+            },
+        );
+        let title = params
+            .pointer("/toolCall/title")
+            .and_then(Value::as_str)
+            .unwrap_or("请求执行受限操作");
+        let payload = json!({
+            "type": "approvalRequest",
+            "approvalId": approval_id,
+            "method": method,
+            "params": {
+                "command": title,
+                "reason": params.pointer("/toolCall/kind").and_then(Value::as_str).unwrap_or("ACP 权限审批"),
+                "raw": params,
+            }
+        });
+        if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
+            self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
+        }
+        if let Ok(s) = lock(&self.store).set_session_status(&h.session_id, SessionStatus::WaitingInput) {
+            self.emit(EngineEvent::SessionUpdated { task_id: h.task_id.clone(), session: s });
+        }
+        let _ = lock(&self.store).set_task_status(&h.task_id, TaskStatus::Attention);
+        self.emit_task(&h.task_id);
+        self.emit(EngineEvent::Notify {
+            task_id: h.task_id.clone(),
+            title: "等待你的审批".into(),
+            body: format!("{}：{}", h.agent_id, title),
+            level: "warn".into(),
+        });
+    }
+
+    async fn dispatch_stream_cli(
+        self: &Arc<Self>,
+        task: &Task,
+        session: &Session,
+        agent_cfg: &AgentConfig,
+        input: DispatchInput,
+        switched_agent: bool,
+    ) -> Result<Turn> {
+        let task_id = task.id.clone();
+        let text = input.text.trim().to_string();
+        let intent = input.intent.as_deref().unwrap_or("auto");
+        let fresh = intent == "fresh_context";
+
+        if lock(&self.rt).active_tasks.contains(&task_id) {
+            return Err(EngineError::Invalid(format!("{} 当前回合仍在运行，请先停止后再发送", agent_cfg.name)));
+        }
+
+        let cwd = session
+            .cwd
+            .clone()
+            .ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
+        let cfg_clone = agent_cfg.clone();
+        let bin = tokio::task::spawn_blocking(move || agents::locate_binary(&cfg_clone))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → 执行引擎」检查路径或安装该 CLI", agent_cfg.name)))?;
+
+        let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
+        let picked = if task.scratch || self.settings().knowledge_off {
+            Vec::new()
+        } else {
+            let cwd_p = PathBuf::from(&cwd);
+            let q = text.clone();
+            tokio::task::spawn_blocking(move || knowledge::relevant(&cwd_p, &q, 6))
+                .await
+                .unwrap_or_default()
+        };
+
+        let ti = match intent {
+            "start" => TurnIntent::Start,
+            "fresh_context" => TurnIntent::FreshContext,
+            _ => TurnIntent::FollowUp,
+        };
+        let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        if switched_agent {
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn.id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": format!("已切换执行 Agent 为 {}（保留当前工作区与改动）", agent_cfg.name)}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+        }
+        if fresh {
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn.id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": "已开启新上下文（保留工作区与改动）"}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+        }
+        if let Ok(Some(it)) = lock(&self.store).append_item(
+            &turn.id,
+            ItemKind::UserMessage,
+            None,
+            &json!({"type": "userMessage", "content": [text_input(&text)]}),
+        ) {
+            self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+        }
+        self.record_attachments(&task_id, &turn.id, &files);
+        if !picked.is_empty() {
+            let entries: Vec<Value> = picked
+                .iter()
+                .map(|e| json!({"path": e.path, "title": e.title, "category": e.category, "stale": e.freshness.state == "stale"}))
+                .collect();
+            if let Ok(Some(it)) = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "knowledge", "entries": entries})) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+        }
+
+        let mut prompt_text = text.clone();
+        if !files.is_empty() {
+            let file_note = files
+                .iter()
+                .map(|f| format!("- {} ({})", f.name, f.path))
+                .collect::<Vec<_>>()
+                .join("\n");
+            prompt_text.push_str(&format!("\n\n附带文件：\n{file_note}"));
+        }
+        if !picked.is_empty() {
+            prompt_text.push_str("\n\n");
+            prompt_text.push_str(&knowledge::render(&picked));
+        }
+
+        let model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| agent_cfg.default_model.clone());
+        let effort = input
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| agent_cfg.default_effort.clone());
+        let project_id = if task.scratch { None } else { task.project_id.as_deref() };
+        let system_append = if session.engine_thread_id.is_none() || fresh {
+            Some(self.instructions_for(project_id))
+        } else {
+            None
+        };
+        let resume_session_id = if fresh { None } else { session.engine_thread_id.clone() };
+        let (extra_env_raw, _) = self.pds.server_env();
+        let extra_env: Vec<(String, String)> = extra_env_raw
+            .into_iter()
+            .map(|(k, v)| (k, v.expose().to_string()))
+            .collect();
+
+        let req = stream_cli::StreamCliRequest {
+            driver: agent_cfg.driver,
+            binary: bin,
+            extra_args: agent_cfg.args.clone(),
+            cwd: PathBuf::from(&cwd),
+            prompt: prompt_text,
+            system_append,
+            resume_session_id,
+            model: model.clone(),
+            effort: effort.clone(),
+            mode: self.settings().mode,
+            extra_env,
+        };
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut rt = lock(&self.rt);
+            rt.active_tasks.insert(task_id.clone());
+            rt.stream_cancels.insert(task_id.clone(), cancel_tx);
+        }
+        let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
+        self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
+        self.emit(EngineEvent::TurnUpdated { task_id: task_id.clone(), turn: turn.clone() });
+        self.emit_task(&task_id);
+
+        let engine = self.clone();
+        let sess_id = session.id.clone();
+        let turn_id = turn.id.clone();
+        tokio::spawn(async move {
+            let mut detected_model = model;
+            let mut recorded_agent_msg = false;
+            let outcome = stream_cli::run_turn(req, cancel_rx, |ev| match ev {
+                stream_cli::StreamCliEvent::SessionId(sid) => {
+                    if let Ok(s) = lock(&engine.store).set_session_thread(&sess_id, &sid) {
+                        engine.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
+                    }
+                }
+                stream_cli::StreamCliEvent::Model(m) => {
+                    detected_model = Some(m);
+                }
+                stream_cli::StreamCliEvent::Delta { item_id, kind, text } => {
+                    engine.emit(EngineEvent::Delta {
+                        task_id: task_id.clone(),
+                        turn_id: turn_id.clone(),
+                        item_id,
+                        kind,
+                        delta: text,
+                    });
+                }
+                stream_cli::StreamCliEvent::Reasoning(r) => {
+                    if let Ok(Some(it)) = lock(&engine.store).append_item(
+                        &turn_id,
+                        ItemKind::Reasoning,
+                        None,
+                        &json!({"type": "reasoning", "summary": [r]}),
+                    ) {
+                        engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                    }
+                }
+                stream_cli::StreamCliEvent::AgentText(t) => {
+                    recorded_agent_msg = true;
+                    if let Ok(Some(it)) = lock(&engine.store).append_item(
+                        &turn_id,
+                        ItemKind::AgentMessage,
+                        None,
+                        &json!({"type": "agentMessage", "text": t}),
+                    ) {
+                        engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                    }
+                }
+                stream_cli::StreamCliEvent::ToolUse { id, name, input } => {
+                    let kind = match stream_cli::classify_tool_name(&name) {
+                        "command" => ItemKind::Command,
+                        "file_change" => ItemKind::FileChange,
+                        _ => ItemKind::ToolCall,
+                    };
+                    let payload = if kind == ItemKind::Command {
+                        json!({"id": id, "type": "commandExecution", "command": input.get("command").and_then(Value::as_str).unwrap_or(&name), "input": input})
+                    } else if kind == ItemKind::FileChange {
+                        let path = input
+                            .get("file_path")
+                            .or_else(|| input.get("path"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("file");
+                        json!({"id": id, "type": "fileChange", "changes": [{"path": path, "kind": {"type": "edit"}, "diff": ""}]})
+                    } else {
+                        json!({"id": id, "type": name, "input": input})
+                    };
+                    let eid = if id.is_empty() { None } else { Some(id.as_str()) };
+                    if let Ok(Some(it)) = lock(&engine.store).append_item(&turn_id, kind, eid, &payload) {
+                        engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                    }
+                    if kind == ItemKind::FileChange {
+                        engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+                    }
+                }
+                stream_cli::StreamCliEvent::ToolResult { .. } => {}
+                stream_cli::StreamCliEvent::Usage { input, cached, output, reasoning, total } => {
+                    let u = TurnUsage {
+                        turn_id: turn_id.clone(),
+                        model: detected_model.clone(),
+                        effort: effort.clone(),
+                        input,
+                        cached,
+                        output,
+                        reasoning,
+                        total,
+                    };
+                    let _ = lock(&engine.store).set_turn_usage(&u);
+                    engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage: u });
+                }
+            })
+            .await;
+
+            {
+                let mut rt = lock(&engine.rt);
+                rt.active_tasks.remove(&task_id);
+                rt.stream_cancels.remove(&task_id);
+            }
+            if let Some(sid) = outcome.session_id
+                && let Ok(s) = lock(&engine.store).set_session_thread(&sess_id, &sid)
+            {
+                engine.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
+            }
+            if !recorded_agent_msg
+                && let Some(ref txt) = outcome.final_text
+                && !txt.trim().is_empty()
+                && let Ok(Some(it)) = lock(&engine.store).append_item(
+                    &turn_id,
+                    ItemKind::AgentMessage,
+                    None,
+                    &json!({"type": "agentMessage", "text": txt}),
+                )
+            {
+                engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+            engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+
+            if outcome.interrupted {
+                let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Interrupted, None);
+            } else if let Some(err_msg) = outcome.error {
+                let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Failed, Some(("cli_error", &err_msg)));
+            } else {
+                let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Completed, None);
+            }
+        });
+
+        Ok(turn)
+    }
+
+    /// 指定 Agent 当前可用的模型；`refresh` 时重新拉取。
+    pub async fn agent_models(self: &Arc<Self>, agent_id: &str, refresh: bool) -> Result<Vec<catalog::ModelInfo>> {
+        let key = agent_id.trim().to_lowercase();
+        let key = if key.is_empty() { DEFAULT_ENGINE.to_string() } else { key };
+        if !refresh
+            && let Some(m) = lock(&self.models).get(&key).cloned()
+        {
             return Ok(m);
         }
-        let server = self.server().await?;
-        let list = catalog::list(&server).await?;
-        *lock(&self.models) = Some(list.clone());
+        let cfg = agents::resolve_config(&lock(&self.store), &key)
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{key}")))?;
+        let list = if cfg.driver == DriverKind::CodexAppServer {
+            let server = self.server().await?;
+            catalog::list(&server).await?
+        } else {
+            agents::list_models_for_agent(&cfg, None)
+                .await
+                .map_err(EngineError::Invalid)?
+        };
+        lock(&self.models).insert(key, list.clone());
         Ok(list)
+    }
+
+    /// codex 当前可用的模型；`refresh` 时重新拉取（向后兼容接口）。
+    pub async fn models(self: &Arc<Self>, refresh: bool) -> Result<Vec<catalog::ModelInfo>> {
+        self.agent_models(DEFAULT_ENGINE, refresh).await
     }
 
     /// 额度状态（凭据面边界见 `quota` 模块说明）。
@@ -626,10 +1642,27 @@ impl Engine {
         Ok(quota::read(&server).await?)
     }
 
-    /// 本回合要显式指定的模型与强度。设置为“默认”且线程从未指定过时不传，由 codex 决定。
-    async fn turn_model(self: &Arc<Self>, tid: &str) -> (Option<String>, Option<String>) {
+    /// 本回合要显式指定的模型与强度（支持单轮覆盖 → Agent 默认 → 全局设置 → codex 默认）。
+    async fn turn_model_with_override(
+        self: &Arc<Self>,
+        tid: &str,
+        override_model: Option<&str>,
+        override_effort: Option<&str>,
+        agent_cfg: &AgentConfig,
+    ) -> (Option<String>, Option<String>) {
         let s = self.settings();
-        let chosen = s.model.filter(|m| !m.is_empty());
+        let chosen = override_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .or_else(|| agent_cfg.default_model.clone())
+            .or_else(|| s.model.filter(|m| !m.is_empty()));
+        let chosen_effort = override_effort
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+            .or_else(|| agent_cfg.default_effort.clone())
+            .or_else(|| s.effort.filter(|e| !e.is_empty()));
         let restore = chosen.is_none() && lock(&self.rt).threads.get(tid).is_some_and(|t| t.overridden);
         let (model, effort) = if restore {
             match self.models(false).await.ok().and_then(|l| l.into_iter().find(|m| m.is_default)) {
@@ -637,7 +1670,7 @@ impl Engine {
                 None => (None, None),
             }
         } else if chosen.is_some() {
-            (chosen, s.effort.filter(|e| !e.is_empty()))
+            (chosen, chosen_effort)
         } else {
             (None, None)
         };
@@ -725,7 +1758,21 @@ impl Engine {
     }
 
     pub async fn interrupt(self: &Arc<Self>, task_id: &str) -> Result<()> {
+        // 1) Claude / Grok 流式 CLI
+        if let Some(tx) = lock(&self.rt).stream_cancels.remove(task_id) {
+            let _ = tx.send(());
+            return Ok(());
+        }
         let session = lock(&self.store).current_session(task_id)?;
+        // 2) ACP 会话
+        if let Some(acp_h) = self.acp_sessions.lock().await.get(&session.id).cloned() {
+            let _ = acp_h
+                .client
+                .notify("session/cancel", json!({"sessionId": acp_h.acp_session_id}))
+                .await;
+            return Ok(());
+        }
+        // 3) Codex 原生线程
         let Some(tid) = session.engine_thread_id.clone() else { return Ok(()) };
         let active = lock(&self.rt).threads.get(&tid).and_then(|t| t.active.clone());
         if let Some((engine_turn, _)) = active {
@@ -740,14 +1787,28 @@ impl Engine {
         if !["accept", "acceptForSession", "decline", "cancel"].contains(&decision) {
             return Err(EngineError::Invalid("未知审批决定".into()));
         }
-        let pending = lock(&self.rt).approvals.remove(approval_id).ok_or_else(|| EngineError::Invalid("审批请求已失效（可能 codex 已重启）".into()))?;
-        let server = self.server().await?;
-        let result = if pending.method == "item/permissions/requestApproval" {
-            permissions_response(&pending.params, decision)
-        } else {
-            json!({"decision": decision})
-        };
-        server.respond(pending.rpc_id, result).await?;
+        let pending = lock(&self.rt)
+            .approvals
+            .remove(approval_id)
+            .ok_or_else(|| EngineError::Invalid("审批请求已失效（可能引擎已重启）".into()))?;
+        match pending.backend {
+            ApprovalBackend::Codex => {
+                let server = self.server().await?;
+                let result = if pending.method == "item/permissions/requestApproval" {
+                    permissions_response(&pending.params, decision)
+                } else {
+                    json!({"decision": decision})
+                };
+                server.respond(pending.rpc_id, result).await?;
+            }
+            ApprovalBackend::Acp(client) => {
+                let result = acp::permission_response(&pending.params, decision);
+                client
+                    .respond(pending.rpc_id, result)
+                    .await
+                    .map_err(|e| EngineError::Invalid(e.to_string()))?;
+            }
+        }
         if let Ok(Some(item)) = lock(&self.store).append_item(
             &pending.turn_id,
             ItemKind::Notice,
@@ -816,6 +1877,9 @@ impl Engine {
         for s in &sessions {
             if let Some(tid) = &s.engine_thread_id {
                 lock(&self.rt).threads.remove(tid);
+            }
+            if let Some(acp_h) = self.acp_sessions.lock().await.remove(&s.id) {
+                acp_h.client.shutdown().await;
             }
             let Some(cwd) = s.cwd.as_deref().map(PathBuf::from) else { continue };
             match s.workspace_mode {
@@ -1064,7 +2128,17 @@ impl Engine {
             return;
         };
         let approval_id = ids::new_id();
-        lock(&self.rt).approvals.insert(approval_id.clone(), PendingApproval { rpc_id: id, method: method.into(), params: params.clone(), task_id: task_id.clone(), turn_id: turn_id.clone() });
+        lock(&self.rt).approvals.insert(
+            approval_id.clone(),
+            PendingApproval {
+                rpc_id: id,
+                method: method.into(),
+                params: params.clone(),
+                task_id: task_id.clone(),
+                turn_id: turn_id.clone(),
+                backend: ApprovalBackend::Codex,
+            },
+        );
         let payload = json!({"type": "approvalRequest", "approvalId": approval_id, "method": method, "params": params});
         if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
             self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
@@ -1297,6 +2371,164 @@ mod tests {
             })
             .unwrap();
         assert!(!e.instructions_for(Some("proj-a")).contains("PDS MCP"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn multi_agent_acp_and_stream_cli_dispatch_and_switch_work() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dp-multi-agent-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) Mock ACP Agent 脚本（支持 initialize / session/new / session/set_model / session/prompt）
+        let acp_script = dir.join("mock-acp.py");
+        std::fs::write(
+            &acp_script,
+            r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp","title":"Mock ACP"},"agentCapabilities":{"loadSession":True,"promptCapabilities":{"image":True}}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "session/new":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-s-1","models":{"currentModelId":"mock-m1","availableModels":[{"modelId":"mock-m1","name":"Mock M1"},{"modelId":"mock-m2","name":"Mock M2"}]}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "session/set_model":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{}}
+        print(json.dumps(resp), flush=True)
+    elif m == "session/prompt":
+        upd = {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP reply ok"}}}}
+        print(json.dumps(upd), flush=True)
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}
+        print(json.dumps(resp), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&acp_script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&acp_script, perm).unwrap();
+
+        // 2) Mock Claude Stream-JSON CLI 脚本（支持 --model / --resume）
+        let claude_script = dir.join("mock-claude.py");
+        std::fs::write(
+            &claude_script,
+            r#"#!/usr/bin/env python3
+import sys, json
+_ = sys.stdin.read()
+args = sys.argv[1:]
+model = args[args.index("--model")+1] if "--model" in args else "claude-sonnet-4-6"
+print(json.dumps({"type":"system","subtype":"init","session_id":"cl-sess-1","model":model}), flush=True)
+print(json.dumps({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude ok"}}}), flush=True)
+print(json.dumps({"type":"assistant","message":{"model":model,"content":[{"type":"text","text":f"Claude reply with {model}"}]}}), flush=True)
+print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":f"Claude reply with {model}","session_id":"cl-sess-1","usage":{"input_tokens":42,"cache_read_input_tokens":8,"output_tokens":15}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut perm2 = std::fs::metadata(&claude_script).unwrap().permissions();
+        perm2.set_mode(0o755);
+        std::fs::set_permissions(&claude_script, perm2).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+
+        // 注册自定义 ACP 与自定义 Claude Stream Agent
+        engine
+            .agents_save(AgentConfig {
+                id: "mock-acp".into(),
+                name: "Mock ACP".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::Acp,
+                command: Some(acp_script.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: Some("mock-m2".into()),
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+        engine
+            .agents_save(AgentConfig {
+                id: "mock-claude".into(),
+                name: "Mock Claude".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::ClaudeStream,
+                command: Some(claude_script.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: None,
+                default_effort: None,
+                custom_models: vec!["claude-opus-4-6".into()],
+            })
+            .unwrap();
+
+        // ACP 探活与动态模型枚举
+        let probe = engine.agent_probe("mock-acp").await.unwrap();
+        assert!(probe.ok && probe.found);
+        let models = engine.agent_models("mock-acp", true).await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().any(|m| m.id == "mock-m2" && m.is_default));
+
+        // 用 mock-acp 创建临时任务并执行首轮
+        let created = engine
+            .create_task(
+                NewTask { scratch: true, engine: Some("mock-acp".into()), ..Default::default() },
+                DispatchInput { text: "hello acp".into(), model: Some("mock-m2".into()), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        let tid = created.task.id.clone();
+
+        // 等待首轮完成
+        for _ in 0..80 {
+            if !engine.has_active_turns() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let d1 = lock(&store).task_detail(&tid).unwrap();
+        assert_eq!(d1.sessions.len(), 1);
+        assert_eq!(d1.sessions[0].engine, "mock-acp");
+        assert_eq!(d1.turns[0].status, TurnStatus::Completed);
+        assert!(d1.items.iter().any(|i| i.kind == ItemKind::AgentMessage && i.payload["text"] == "ACP reply ok"));
+
+        // 同一任务自由切换 Agent 为 mock-claude 并指定模型 claude-opus-4-6
+        engine
+            .dispatch(
+                &tid,
+                DispatchInput {
+                    text: "continue with claude".into(),
+                    agent: Some("mock-claude".into()),
+                    model: Some("claude-opus-4-6".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..80 {
+            if !engine.has_active_turns() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let d2 = lock(&store).task_detail(&tid).unwrap();
+        assert_eq!(d2.sessions.len(), 2);
+        assert_eq!(d2.sessions[1].engine, "mock-claude");
+        assert_eq!(d2.sessions[1].cwd, d2.sessions[0].cwd);
+        assert_eq!(d2.sessions[1].engine_thread_id.as_deref(), Some("cl-sess-1"));
+        assert!(d2.items.iter().any(|i| i.kind == ItemKind::AgentMessage && i.payload["text"] == "Claude reply with claude-opus-4-6"));
+        assert!(d2.usage.iter().any(|u| u.model.as_deref() == Some("claude-opus-4-6") && u.total == 65));
+
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

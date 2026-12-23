@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, capsule, catalog, codex, git, knowledge, project, quota, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, git, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State};
@@ -135,6 +135,46 @@ async fn storage_migrate(
 #[tauri::command]
 async fn codex_probe() -> codex::CodexProbe {
     codex::probe().await
+}
+
+#[tauri::command]
+fn agents_list(st: State<'_, AppState>) -> Vec<agents::AgentConfig> {
+    st.engine.agents_list()
+}
+
+#[tauri::command]
+async fn agents_scan(st: State<'_, AppState>) -> CmdResult<Vec<agents::AgentDiscovery>> {
+    Ok(st.engine.agents_scan().await)
+}
+
+#[tauri::command]
+fn agents_save(st: State<'_, AppState>, config: agents::AgentConfig) -> CmdResult<Vec<agents::AgentConfig>> {
+    st.engine.agents_save(config).map_err(err)
+}
+
+#[tauri::command]
+fn agents_toggle(st: State<'_, AppState>, id: String, enabled: bool) -> CmdResult<Vec<agents::AgentConfig>> {
+    st.engine.agents_toggle(&id, enabled).map_err(err)
+}
+
+#[tauri::command]
+fn agents_remove(st: State<'_, AppState>, id: String) -> CmdResult<Vec<agents::AgentConfig>> {
+    st.engine.agents_remove(&id).map_err(err)
+}
+
+#[tauri::command]
+async fn agents_enable_detected(st: State<'_, AppState>) -> CmdResult<Vec<agents::AgentDiscovery>> {
+    st.engine.agents_enable_detected().await.map_err(err)
+}
+
+#[tauri::command]
+async fn agent_probe(st: State<'_, AppState>, agent_id: String) -> CmdResult<agents::AgentProbe> {
+    st.engine.agent_probe(&agent_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn agent_models(st: State<'_, AppState>, agent_id: String, refresh: bool) -> CmdResult<Vec<catalog::ModelInfo>> {
+    st.engine.agent_models(&agent_id, refresh).await.map_err(err)
 }
 
 #[tauri::command]
@@ -299,8 +339,29 @@ fn task_detail(st: State<'_, AppState>, id: String) -> CmdResult<TaskDetail> {
 }
 
 #[tauri::command]
-async fn create_task(st: State<'_, AppState>, input: NewTask, prompt: String, attachments: Option<Vec<String>>) -> CmdResult<TaskDetail> {
-    st.engine.create_task(input, DispatchInput { text: prompt, attachments: attachments.unwrap_or_default(), intent: None }).await.map_err(err)
+async fn create_task(
+    st: State<'_, AppState>,
+    input: NewTask,
+    prompt: String,
+    attachments: Option<Vec<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> CmdResult<TaskDetail> {
+    let agent = input.engine.clone();
+    st.engine
+        .create_task(
+            input,
+            DispatchInput {
+                text: prompt,
+                attachments: attachments.unwrap_or_default(),
+                intent: None,
+                agent,
+                model,
+                effort,
+            },
+        )
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -626,6 +687,14 @@ pub fn run() {
             storage_info,
             storage_migrate,
             codex_probe,
+            agents_list,
+            agents_scan,
+            agents_save,
+            agents_toggle,
+            agents_remove,
+            agents_enable_detected,
+            agent_probe,
+            agent_models,
             get_settings,
             save_settings,
             base_prompt,

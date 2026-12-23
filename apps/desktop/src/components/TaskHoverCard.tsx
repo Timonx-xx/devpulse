@@ -82,9 +82,10 @@ function useGlance(id: string, local: boolean, stamp: string) {
 
 export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTMLElement; project: string; now: number }) {
   const brief = useStore((s) => s.briefs[task.id]);
+  const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
-  const { models } = useModels();
+  const { models } = useModels(brief?.engine ?? "codex");
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -101,7 +102,7 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
   });
 
   const [status, tone] = statusOf(task, brief, now);
-  const agent = agentOf(brief);
+  const agent = agentOf(brief, agents);
   const model = modelName(models, brief?.model);
   const branch = glance?.branch ?? brief?.branch;
   const commit = glance?.last_commit;

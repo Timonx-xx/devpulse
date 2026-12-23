@@ -1,10 +1,11 @@
-//! 本机工具环境探测（移植自 v1 `agent/doctor.go` 思路）。
+//! 本机工具环境探测（移植自 v1 `agent/doctor.go` 并参考 Hermesh 多 Agent CLI 扫描机制）。
 //!
-//! GUI 启动（Finder / 开始菜单）时进程拿不到用户登录 Shell 的 PATH（nvm、Homebrew、npm 全局目录），
-//! 因此首次使用时合并：当前 PATH + 登录 Shell PATH（Unix）/ 注册表 User+Machine PATH（Windows）+ 常见目录。
+//! GUI 启动（Finder / 开始菜单）时进程拿不到用户登录 Shell 的 PATH（nvm、Homebrew、npm/pnpm/bun/cargo 全局目录、
+//! 以及各 Agent 独立安装目录），因此合并：当前 PATH + 登录 Shell PATH（Unix）/ 注册表 User+Machine PATH（Windows）
+//! + 常见工具链与 Agent 安装目录。
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 
@@ -42,6 +43,11 @@ pub fn tool_path() -> &'static OsString {
     TOOL_PATH.get_or_init(compute_tool_path)
 }
 
+/// 列出扫描目录（当前 PATH + 登录 Shell PATH + 常见工具与 Agent 安装目录）。
+pub fn scan_dirs() -> Vec<PathBuf> {
+    std::env::split_paths(tool_path()).collect()
+}
+
 fn compute_tool_path() -> OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let push_all = |s: &OsString, dirs: &mut Vec<PathBuf>| {
@@ -70,23 +76,102 @@ fn extra_dirs() -> Vec<PathBuf> {
     let home = home_dir();
     if cfg!(windows) {
         if let Some(a) = std::env::var_os("APPDATA") {
-            v.push(PathBuf::from(a).join("npm"));
+            let a = PathBuf::from(a);
+            v.push(a.join("npm"));
+            v.push(a.join("Python").join("Scripts"));
         }
         if let Some(l) = std::env::var_os("LOCALAPPDATA") {
             let l = PathBuf::from(l);
             v.push(l.join("Programs").join("Git").join("cmd"));
+            v.push(l.join("Programs").join("nodejs"));
+            v.push(l.join("Programs").join("Antigravity").join("bin"));
+            v.push(l.join("Programs").join("cursor").join("resources").join("app").join("bin"));
             v.push(l.join("pnpm"));
+            v.push(l.join("Volta").join("bin"));
+            v.push(l.join("mise").join("shims"));
+            v.push(l.join("Microsoft").join("WinGet").join("Links"));
+        }
+        if let Some(h) = &home {
+            for rel in [
+                ".local\\bin",
+                ".cargo\\bin",
+                ".bun\\bin",
+                ".deno\\bin",
+                ".claude\\local",
+                ".claude\\bin",
+                ".codex\\bin",
+                ".opencode\\bin",
+                ".antigravity\\bin",
+                ".grok\\bin",
+                ".gemini\\bin",
+                ".kiro\\bin",
+                ".goose\\bin",
+                "scoop\\shims",
+                "go\\bin",
+            ] {
+                v.push(h.join(rel));
+            }
         }
         v.push(PathBuf::from(r"C:\Program Files\Git\cmd"));
         v.push(PathBuf::from(r"C:\Program Files\nodejs"));
     } else {
         v.push(PathBuf::from("/opt/homebrew/bin"));
+        v.push(PathBuf::from("/opt/homebrew/sbin"));
         v.push(PathBuf::from("/usr/local/bin"));
+        v.push(PathBuf::from("/usr/bin"));
+        if cfg!(target_os = "macos") {
+            v.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"));
+            v.push(PathBuf::from("/Applications/Cursor.app/Contents/Resources/app/resources/app/bin"));
+            v.push(PathBuf::from("/Applications/Claude.app/Contents/MacOS"));
+            v.push(PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin"));
+        }
         if let Some(h) = &home {
-            v.push(h.join(".local/bin"));
-            v.push(h.join(".cargo/bin"));
-            v.push(h.join(".npm-global/bin"));
-            v.push(h.join("Library/pnpm"));
+            for rel in [
+                ".local/bin",
+                ".cargo/bin",
+                ".npm-global/bin",
+                ".npm/bin",
+                ".pnpm",
+                "Library/pnpm",
+                ".local/share/pnpm",
+                ".volta/bin",
+                ".asdf/shims",
+                ".mise/shims",
+                ".bun/bin",
+                ".deno/bin",
+                ".fnm/current/bin",
+                "go/bin",
+                // Agent 专属常见安装目录
+                ".claude/local",
+                ".claude/bin",
+                ".codex/bin",
+                ".opencode/bin",
+                ".antigravity/bin",
+                ".gemini/bin",
+                ".grok/bin",
+                ".cursor/bin",
+                ".kiro/bin",
+                ".amp/bin",
+                ".goose/bin",
+                ".kimi/bin",
+                ".qwen/bin",
+                ".droid/bin",
+                ".factory/bin",
+                ".augment/bin",
+                ".codebuddy/bin",
+                ".junie/bin",
+                ".aider/bin",
+            ] {
+                v.push(h.join(rel));
+            }
+            // nvm 安装的各版本 node/bin（按目录名倒序优先最新版）
+            let nvm_dir = h.join(".nvm/versions/node");
+            if let Ok(rd) = std::fs::read_dir(&nvm_dir) {
+                let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("bin")).filter(|p| p.is_dir()).collect();
+                vers.sort();
+                vers.reverse();
+                v.extend(vers);
+            }
         }
     }
     v
@@ -142,4 +227,92 @@ fn login_shell_path() -> Option<OsString> {
 /// 在合并 PATH 中查找可执行文件。
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     which::which_in(name, Some(tool_path()), std::env::current_dir().unwrap_or_default()).ok()
+}
+
+/// 展开以 `~/` 开头的路径。
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(h) = home_dir()
+    {
+        return h.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// 按顺序查找可执行文件：显式覆盖路径/命令 → 候选命令名（合并 PATH + 常见目录）→ `$HOME` 下额外相对路径。
+pub fn find_tool_with_extras(names: &[&str], extra_home_rel: &[&str], override_cmd: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = override_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = expand_tilde(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+        if let Some(found) = find_tool(raw) {
+            return Some(found);
+        }
+        return None;
+    }
+    for name in names {
+        if let Some(found) = find_tool(name) {
+            return Some(found);
+        }
+    }
+    if let Some(h) = home_dir() {
+        for rel in extra_home_rel {
+            let p = h.join(rel);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+            #[cfg(windows)]
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = p.with_extension(ext);
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tilde_resolves_home_when_present() {
+        let p = expand_tilde("~/bin/my-agent");
+        if let Some(h) = home_dir() {
+            assert_eq!(p, h.join("bin/my-agent"));
+        }
+        assert_eq!(expand_tilde("/usr/local/bin/tool"), PathBuf::from("/usr/local/bin/tool"));
+    }
+
+    #[test]
+    fn find_tool_with_override_file() {
+        let dir = std::env::temp_dir().join(format!("dp-env-test-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-agent");
+        std::fs::write(&fake, "#!/bin/sh\necho 1.0\n").unwrap();
+        let found = find_tool_with_extras(&["nonexistent-xyz-agent"], &[], Some(&fake.to_string_lossy()));
+        assert_eq!(found, Some(fake));
+        let missing = find_tool_with_extras(&["nonexistent-xyz-agent"], &[], Some("/no/such/agent/bin"));
+        assert!(missing.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

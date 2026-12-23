@@ -215,3 +215,35 @@ fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
     assert!(s.turn_activity(0).unwrap().is_empty());
     assert!(s.task_briefs().unwrap().is_empty());
 }
+
+#[test]
+fn multi_agent_task_creation_and_session_switching() {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = s.add_project("demo", "/tmp/demo", None).unwrap();
+    let d = s
+        .create_task(&NewTask {
+            title: Some("多 Agent 协作".into()),
+            project_id: Some(p.project.id.clone()),
+            engine: Some("claude".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(d.sessions.len(), 1);
+    assert_eq!(d.sessions[0].engine, "claude");
+    s.set_session_workspace(&d.sessions[0].id, "/tmp/wt-1", Some("devpulse/abc"), Some("deadbeef")).unwrap();
+
+    // 切换到 antigravity：保留工作目录、分支与基线，并新增会话
+    let s2 = s.add_session_for_agent(&d.task.id, "antigravity").unwrap();
+    assert_eq!(s2.engine, "antigravity");
+    assert_eq!(s2.cwd.as_deref(), Some("/tmp/wt-1"));
+    assert_eq!(s2.branch.as_deref(), Some("devpulse/abc"));
+    assert_eq!(s2.base_commit.as_deref(), Some("deadbeef"));
+
+    // 最新摘要反映切换后的 Agent
+    let brief = s.task_briefs().unwrap().into_iter().find(|b| b.task_id == d.task.id).unwrap();
+    assert_eq!(brief.engine, "antigravity");
+    assert_eq!(s.sessions_of(&d.task.id).unwrap().len(), 2);
+
+    // 非法 Agent ID 被拒绝
+    assert!(s.add_session_for_agent(&d.task.id, "Bad Agent!").is_err());
+}

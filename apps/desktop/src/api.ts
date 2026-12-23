@@ -65,8 +65,60 @@ export interface CodexProbe {
   found: boolean; binary_path: string | null; native: boolean; version: string | null; app_server_ok: boolean;
   account_type: string | null; plan_type: string | null; logged_in: boolean; error: string | null; elapsed_ms: number;
 }
+export type AgentDriver = "codex_app_server" | "claude_stream" | "grok_stream" | "acp";
+
+export interface AgentConfig {
+  id: string;
+  name: string;
+  vendor: string;
+  builtin: boolean;
+  enabled: boolean;
+  driver: AgentDriver;
+  command: string | null;
+  args: string[];
+  default_model: string | null;
+  default_effort: string | null;
+  custom_models: string[];
+}
+
+export interface AgentDiscovery {
+  id: string;
+  name: string;
+  vendor: string;
+  driver: AgentDriver;
+  driver_label: string;
+  builtin: boolean;
+  enabled: boolean;
+  found: boolean;
+  binary_path: string | null;
+  command: string | null;
+  args: string[];
+  version: string | null;
+  install_hint: string;
+  login_hint: string;
+  default_model: string | null;
+  default_effort: string | null;
+  custom_models: string[];
+}
+
+export interface AgentProbe {
+  id: string;
+  name: string;
+  driver: AgentDriver;
+  found: boolean;
+  ok: boolean;
+  binary_path: string | null;
+  version: string | null;
+  account_summary: string | null;
+  protocol_info: string | null;
+  capabilities: string[];
+  error: string | null;
+  elapsed_ms: number;
+}
+
 export interface EngineSettings {
   mode: "supervised" | "auto" | "full_access";
+  default_agent?: string | null;
   model: string | null;
   effort: string | null;
   extra_instructions: string | null;
@@ -334,6 +386,14 @@ export const api = {
   codexProbe: () => invoke<CodexProbe>("codex_probe"),
   codexModels: (refresh = false) => invoke<ModelInfo[]>("codex_models", { refresh }),
   codexQuota: () => invoke<Quota>("codex_quota"),
+  agentsList: () => invoke<AgentConfig[]>("agents_list"),
+  agentsScan: () => invoke<AgentDiscovery[]>("agents_scan"),
+  agentsSave: (config: AgentConfig) => invoke<AgentConfig[]>("agents_save", { config }),
+  agentsToggle: (id: string, enabled: boolean) => invoke<AgentConfig[]>("agents_toggle", { id, enabled }),
+  agentsRemove: (id: string) => invoke<AgentConfig[]>("agents_remove", { id }),
+  agentsEnableDetected: () => invoke<AgentDiscovery[]>("agents_enable_detected"),
+  agentProbe: (agentId: string) => invoke<AgentProbe>("agent_probe", { agentId }),
+  agentModels: (agentId: string, refresh = false) => invoke<ModelInfo[]>("agent_models", { agentId, refresh }),
   attachInspect: (paths: string[]) => invoke<({ Ok: Attachment } | { Err: string })[]>("attach_inspect", { paths }),
   attachPaste: (name: string, data: string) => invoke<Attachment>("attach_paste", { name, data }),
   attachPreview: (path: string) => invoke<string>("attach_preview", { path }),
@@ -359,9 +419,32 @@ export const api = {
   taskGlance: (id: string) => invoke<TaskGlance | null>("task_glance", { id }),
   turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),
-  createTask: (input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean; base_ref?: string | null }, prompt: string, attachments: string[] = []) =>
-    invoke<TaskDetail>("create_task", { input, prompt, attachments }),
-  dispatch: (taskId: string, text: string, intent?: string, attachments: string[] = []) => invoke<Turn>("dispatch", { taskId, input: { text, intent, attachments } }),
+  createTask: (
+    input: { title?: string | null; project_id?: string | null; scratch?: boolean; in_place?: boolean; base_ref?: string | null; engine?: string | null },
+    prompt: string,
+    attachments: string[] = [],
+    model?: string | null,
+    effort?: string | null,
+  ) =>
+    invoke<TaskDetail>("create_task", { input, prompt, attachments, model: model ?? null, effort: effort ?? null }),
+  dispatch: (
+    taskId: string,
+    text: string,
+    intent?: string,
+    attachments: string[] = [],
+    opts?: { agent?: string | null; model?: string | null; effort?: string | null },
+  ) =>
+    invoke<Turn>("dispatch", {
+      taskId,
+      input: {
+        text,
+        intent,
+        attachments,
+        agent: opts?.agent ?? null,
+        model: opts?.model ?? null,
+        effort: opts?.effort ?? null,
+      },
+    }),
   interrupt: (taskId: string) => invoke<void>("interrupt", { taskId }),
   respondApproval: (approvalId: string, decision: string) => invoke<void>("respond_approval", { approvalId, decision }),
   pendingApprovals: () => invoke<string[]>("pending_approvals"),
