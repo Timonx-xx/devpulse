@@ -140,7 +140,7 @@ export type HubEventPayload =
   | {
       kind: "signal";
       space_id: string;
-      topic: "tasks.updated" | "projects.updated" | "contacts.updated" | "kb.updated" | string;
+      topic: "tasks.updated" | "projects.updated" | "contacts.updated" | "capsules.updated" | "kb.updated" | string;
       project_ids: string[];
       actor_id: string;
     }
@@ -351,13 +351,52 @@ export interface CapsuleContext {
   diff?: CapsuleDiff | null;
   task?: CapsuleTask | null;
 }
+export interface CapsuleSourceMeta {
+  binding_id?: string;
+  binding_title?: string;
+  app_token?: string;
+  table_id?: string;
+  table_name?: string;
+  record_id?: string;
+  assignee_name?: string;
+  assignee_open_ids?: string[];
+  assignee_unbound?: boolean;
+  reporter_name?: string;
+  priority?: string;
+  feishu_status?: string;
+  last_writeback?: { attempted?: boolean; ok?: boolean; stage?: string; error?: string; at?: number };
+}
 export interface CapsuleItem {
-  id: string; no: number; from_user: string; from_name: string; to_user: string; to_name: string;
+  id: string; no: number; from_user: string; from_name: string; to_user: string | null; to_name: string | null;
   title: string; body: string; project_id?: string | null; project_name?: string | null;
   project_remote: string | null; task_title: string | null;
-  status: "open" | "accepted" | "done" | "declined" | string;
+  status: "pool" | "open" | "accepted" | "done" | "declined" | string;
+  source_kind?: "manual" | "feishu_record" | "feishu_mention" | string;
+  source_ref?: string | null;
+  source_url?: string | null;
+  source_meta?: CapsuleSourceMeta | null;
+  claimed_at?: number | null;
   created_at: number; updated_at: number; comments: number;
   context?: CapsuleContext | null;
+}
+export interface HubFeishuBinding {
+  id: string;
+  project_id: string;
+  doc_url: string;
+  doc_type: FeishuDocType;
+  doc_token: string;
+  table_id: string | null;
+  view_id: string | null;
+  kind: FeishuDocKind;
+  title: string;
+  intake_form_url: string | null;
+  writeback_enabled: boolean;
+  poll_enabled: boolean;
+  last_synced_at: number | null;
+  last_error: string | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
 }
 export interface RestorePlan {
   matched_ref: string | null; matched_commit: string | null; current_branch: string | null;

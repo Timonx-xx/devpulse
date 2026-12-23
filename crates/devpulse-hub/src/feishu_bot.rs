@@ -79,6 +79,14 @@ impl HubFeishuBot {
             .clone()
     }
 
+    #[cfg(test)]
+    pub fn set_api_for_test(&self, api: FeishuBotApi) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .api = Some(api);
+    }
+
     pub fn shutdown(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = g.shutdown_tx.take() {
@@ -796,6 +804,11 @@ pub async fn ack_approval(
 
 // ---------------------------------------------------------------- 长连接消息与卡片回调处理
 
+#[cfg(test)]
+pub(crate) async fn handle_hub_message_for_test(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) {
+    handle_hub_message(hub, api, msg).await;
+}
+
 async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) {
     if msg.from_self || now_ms().saturating_sub(msg.create_time_ms) > MAX_EVENT_AGE_MS {
         return;
@@ -827,9 +840,10 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
     let lower = trimmed.to_ascii_lowercase();
     if matches!(lower.as_str(), "/help" | "help" | "帮助") {
         let card = CardOut {
-            title: Some("DevPulse 团队飞书派活指南".into()),
+            title: Some("DevPulse 团队飞书派活与提单指南".into()),
             template: CardTemplate::Blue,
             markdown: [
+                "- **非开发提单（无需 DevPulse 账号）**：`@机器人 #项目名 提单 <问题描述>`（也支持 `报bug` / `需求` / `/intake`；同时 `@某成员` 可直接指派，未 `@` 则进入项目待认领池）",
                 "- **单聊直接发消息**：派活给你自己已绑定飞书的 DevPulse 桌面端",
                 "- **群聊 `@机器人 任务描述`**：派活给发消息本人，或 `@机器人 @某成员 任务描述` 派活给指定已绑定成员",
                 "- **指定项目**：`#项目名 任务描述` 或 `/new #项目名 任务描述`",
@@ -840,6 +854,12 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
             ..Default::default()
         };
         let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    }
+
+    // M3 非开发提单流：优先于成员身份校验，产品/测试/运营无需 DevPulse 账号即可提单入飞书多维表与待认领池
+    if let Some(intake) = crate::feishu_sync::parse_intake_command(trimmed) {
+        handle_intake_message(hub, api, &msg, &intake).await;
         return;
     }
 
@@ -1008,6 +1028,119 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
     drop(db);
     if let Some(seq) = seq {
         hub.stream.notify_user_event(&target_uid, seq);
+    }
+}
+
+async fn handle_intake_message(
+    hub: &Hub,
+    api: &FeishuBotApi,
+    msg: &InboundMessage,
+    intake: &crate::feishu_sync::ParsedIntake,
+) {
+    let reporter_name = msg
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| None);
+    let reporter_name = match reporter_name {
+        Some(n) => n,
+        None => api
+            .resolve_member_name(Some(&msg.place.id), &msg.sender_open_id)
+            .await
+            .unwrap_or_else(|| "飞书提单人".into()),
+    };
+    let assignee = msg.other_mentions.first();
+    let assignee_oid = assignee.map(|m| m.open_id.as_str());
+    let assignee_name = assignee.map(|m| m.name.as_str());
+
+    match crate::feishu_sync::create_intake_from_feishu(
+        hub,
+        api,
+        intake,
+        &msg.sender_open_id,
+        &reporter_name,
+        assignee_oid,
+        assignee_name,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            let _ = api.add_glance_reaction(&msg.message_id).await;
+            let route_line = match outcome.assigned_to_name {
+                Some(ref name) => format!("已定向指派给 **{name}**（`#H-{}`）", outcome.capsule_no),
+                None => format!("已进入项目 **{}** 待认领池（`#H-{}`）", outcome.project_name, outcome.capsule_no),
+            };
+            let card = CardOut {
+                title: Some(format!("提单已入库 · #H-{} · {}", outcome.capsule_no, outcome.project_name)),
+                template: CardTemplate::Green,
+                markdown: format!(
+                    "**{}**\n\n- 流转状态：{route_line}\n- 提单人：{reporter_name}\n- 飞书源记录：[点击查看原多维表记录]({})",
+                    outcome.title, outcome.source_url
+                ),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
+        Err(crate::feishu_sync::IntakeError::MissingDescription) => {
+            let card = CardOut {
+                title: Some("请补充提单描述".into()),
+                template: CardTemplate::Orange,
+                markdown: "格式示例：`@机器人 #项目名 提单 支付回调偶发超时，需要加幂等重试`".into(),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
+        Err(crate::feishu_sync::IntakeError::ProjectNotFound { hint, available }) => {
+            let hint_msg = match hint {
+                Some(h) => format!("未找到项目 `#{h}`。"),
+                None => "团队内存在多个项目，请使用 `#项目标识` 指定要提单的项目。".into(),
+            };
+            let list = if available.is_empty() {
+                "当前团队暂无活跃项目。".into()
+            } else {
+                format!("可用项目：{}", available.join("、"))
+            };
+            let card = CardOut {
+                title: Some("请指定有效项目".into()),
+                template: CardTemplate::Orange,
+                markdown: format!("{hint_msg}\n\n{list}\n\n示例：`@机器人 #项目标识 提单 问题描述`"),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
+        Err(crate::feishu_sync::IntakeError::NoBitableBinding { project_name }) => {
+            let card = CardOut {
+                title: Some(format!("项目 `{project_name}` 尚未绑定飞书多维表")),
+                template: CardTemplate::Orange,
+                markdown: format!(
+                    "请项目管理员先在 DevPulse「团队 → 项目 → 飞书源」为 **{project_name}** 绑定一个飞书多维表，之后群内提单将自动写入该多维表并进入研发待认领池。"
+                ),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
+        Err(crate::feishu_sync::IntakeError::ReadOnlyFallback { project_name, form_url }) => {
+            let card = CardOut {
+                title: Some(format!("请通过飞书收集表向 `{project_name}` 提单")),
+                template: CardTemplate::Orange,
+                markdown: format!(
+                    "当前团队飞书应用尚未开通多维表写入权限（只读模式），请直接点击下方入口填写，提交后 DevPulse 将自动同步至研发待认领池：\n\n[打开 {project_name} 飞书收集表 / 多维表]({form_url})"
+                ),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
+        Err(crate::feishu_sync::IntakeError::Failed(reason)) => {
+            let card = CardOut {
+                title: Some("提单写入飞书失败".into()),
+                template: CardTemplate::Red,
+                markdown: format!("写入飞书源记录失败：{reason}"),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
     }
 }
 

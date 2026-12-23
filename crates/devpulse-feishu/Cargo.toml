@@ -8,14 +8,17 @@ description = "DevPulse 飞书自建应用扫码创建、WebSocket 长连接收�
 
 [dependencies]
 base64 = "0.22"
+devpulse-core = { version = "0.1.0", path = "../devpulse-core" }
 flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.3"
 hex = "0.4"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }

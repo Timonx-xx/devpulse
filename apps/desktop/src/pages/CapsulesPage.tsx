@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
   errText,
@@ -15,7 +16,7 @@ import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastErr
 import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
-import { confirmDialog } from "../components/Modals";
+import { confirmDialog, promptDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 import { addProjectFlow } from "./NewTaskPage";
@@ -44,7 +45,22 @@ interface LocalCapsule {
 
 const LOCAL_KEY = "dp.localCapsules.v1";
 const LOCAL_MAX = 50;
-const STATUS_LABEL: Record<string, string> = { open: "待接收", accepted: "处理中", done: "已完成", declined: "已退回" };
+const STATUS_LABEL: Record<string, string> = { pool: "待认领", open: "待接收", accepted: "处理中", done: "已完成", declined: "已退回" };
+
+function sourceLabel(kind?: string): string | null {
+  if (kind === "feishu_record") return "飞书多维表";
+  if (kind === "feishu_mention") return "飞书评论";
+  return null;
+}
+
+function buildClaimDispatchPrompt(c: CapsuleItem): string {
+  const lines = [`处理协作胶囊 #H-${c.no}：${c.title}`];
+  if (c.source_url) lines.push(`飞书原文：${c.source_url}`);
+  if (c.source_meta?.priority) lines.push(`优先级：${c.source_meta.priority}`);
+  if (c.source_meta?.reporter_name) lines.push(`提出人：${c.source_meta.reporter_name}`);
+  if (c.body?.trim()) lines.push("", c.body.trim());
+  return lines.join("\n");
+}
 
 let pendingDraft: CapsuleDraft | null = null;
 
@@ -153,8 +169,10 @@ export function CapsulesPage() {
   const activeTeam = useStore(activeTeamOf);
   const spaceId = activeTeam?.space_id ?? null;
   const connected = !!activeTeam?.connected;
-  const [box, setBox] = useState<"inbox" | "outbox" | "local">(connected ? "inbox" : "local");
+  const [box, setBox] = useState<"pool" | "inbox" | "outbox" | "local">(connected ? "inbox" : "local");
   const [hubCapsules, setHubCapsules] = useState<CapsuleItem[]>([]);
+  const [poolCount, setPoolCount] = useState<number>(0);
+  const [claimingId, setClaimingId] = useState<string | null>(null);
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [projectFilter, setProjectFilter] = useState<string>("");
   const [contacts, setContacts] = useState<any[]>([]);
@@ -182,12 +200,17 @@ export function CapsulesPage() {
     if (!connected || !spaceId || targetBox === "local") return;
     try {
       const q = targetProjectId ? `&project_id=${encodeURIComponent(targetProjectId)}` : "";
-      const [c, u, p] = await Promise.all([
+      const [c, poolRes, u, p] = await Promise.all([
         api.hub("GET", `/api/capsules?box=${targetBox}${q}`, undefined, spaceId),
+        targetBox === "pool"
+          ? Promise.resolve(null)
+          : api.hub("GET", `/api/capsules?box=pool${q}`, undefined, spaceId).catch(() => ({ capsules: [] })),
         api.hub("GET", "/api/contacts", undefined, spaceId),
         api.hub("GET", "/api/projects", undefined, spaceId).catch(() => ({ projects: [] })),
       ]);
-      setHubCapsules(c.capsules ?? []);
+      const list: CapsuleItem[] = c.capsules ?? [];
+      setHubCapsules(list);
+      setPoolCount(targetBox === "pool" ? list.length : (poolRes?.capsules?.length ?? 0));
       setContacts(u.users ?? []);
       setHubProjects(p.projects ?? []);
       setError(null);
@@ -226,7 +249,7 @@ export function CapsulesPage() {
       if (ev.space_id !== spaceId) return;
       if (
         (ev.kind === "event" && ev.event.kind.startsWith("capsule")) ||
-        (ev.kind === "signal" && ev.topic === "projects.updated") ||
+        (ev.kind === "signal" && (ev.topic === "projects.updated" || ev.topic === "capsules.updated")) ||
         (ev.kind === "stream_status" && ev.mode === "sse")
       ) {
         schedule();
@@ -292,6 +315,44 @@ export function CapsulesPage() {
     return out;
   }, [tasks, projects, deviceId]);
 
+  const claimPoolItem = async (c: CapsuleItem, andDispatch: boolean) => {
+    if (!spaceId || claimingId) return;
+    setClaimingId(c.id);
+    try {
+      const res = await api.hub("POST", `/api/capsules/${c.id}/claim`, {}, spaceId);
+      const wb = res?.writeback;
+      const wbMsg =
+        wb?.attempted && wb?.ok
+          ? "并已回写飞书负责人与状态"
+          : wb?.attempted && !wb?.ok
+            ? `（飞书回写未成功：${wb.error ?? "权限不足"}）`
+            : undefined;
+      toast(`已认领 #H-${c.no}`, wbMsg ?? c.title, "success");
+      await loadHub(box, projectFilter);
+      if (andDispatch) {
+        const localProj =
+          (c.project_id ? projects.find((p) => p.local_path && p.hub_project_id === c.project_id) : null) ??
+          matchLocalProject(projects, c.project_remote, c.project_name);
+        actions.go({
+          kind: "new",
+          projectId: localProj?.id,
+          prompt: buildClaimDispatchPrompt(c),
+          fromCapsule: { no: c.no, title: c.title, note: c.source_url ? "来自飞书待认领池" : "来自项目待认领池" },
+        });
+      }
+    } catch (e) {
+      const txt = errText(e);
+      if (txt.includes("409") || txt.includes("已被他人认领")) {
+        toast("手慢一步", "该事项刚刚已被其他成员认领，已刷新待认领池", "warn");
+        await loadHub(box, projectFilter);
+      } else {
+        toastError(e, "认领失败");
+      }
+    } finally {
+      setClaimingId(null);
+    }
+  };
+
   const activeLocal = useMemo(() => localCapsules.find((c) => c.id === openLocalId) ?? null, [localCapsules, openLocalId]);
 
   return (
@@ -300,6 +361,9 @@ export function CapsulesPage() {
         <div className="seg">
           {connected && (
             <>
+              <button className={box === "pool" ? "on" : ""} onClick={() => setBox("pool")}>
+                待认领池{poolCount > 0 ? ` (${poolCount})` : ""}
+              </button>
               <button className={box === "inbox" ? "on" : ""} onClick={() => setBox("inbox")}>收到的</button>
               <button className={box === "outbox" ? "on" : ""} onClick={() => setBox("outbox")}>发出的</button>
             </>
@@ -361,16 +425,37 @@ export function CapsulesPage() {
             {hubCapsules.length === 0 && (
               <div className="empty">
                 <Icon name="relay" size={26} className="empty-i" />
-                {box === "inbox" ? "暂无收到的协作胶囊。" : "暂无发出的协作胶囊。"}点右上角「发起胶囊」可自动打包项目、分支、最近提交、改动 Diff 与任务上下文。
+                {box === "pool"
+                  ? "当前项目范围暂无待认领事项。项目管理员在「团队 → 项目 → 飞书源」绑定多维表或云文档后，未指派的缺陷/需求会自动进入这里供成员认领。"
+                  : box === "inbox"
+                    ? "暂无收到的协作胶囊。"
+                    : "暂无发出的协作胶囊。"}
               </div>
             )}
             {hubCapsules.map((c) => {
               const previewText = (c.body || c.context?.task?.last_summary || c.context?.task?.goal || "").replace(/\s+/g, " ").trim();
+              const srcTag = sourceLabel(c.source_kind);
+              const meta = c.source_meta;
               return (
-                <button key={c.id} className="capsule-card" onClick={() => setOpenHubId(c.id)}>
+                <div
+                  key={c.id}
+                  role="button"
+                  tabIndex={0}
+                  className="capsule-card"
+                  onClick={() => setOpenHubId(c.id)}
+                  onKeyDown={(e) => e.key === "Enter" && setOpenHubId(c.id)}
+                >
                   <div className="cap-card-top">
                     <span className="cap-no">#H-{c.no}</span>
                     {c.project_name && <span className="pill">{c.project_name}</span>}
+                    {srcTag && <span className="pill">{srcTag}</span>}
+                    {meta?.priority && <span className="pill">{meta.priority}</span>}
+                    {meta?.feishu_status && <span className="pill">{meta.feishu_status}</span>}
+                    {meta?.assignee_unbound && meta.assignee_name && (
+                      <span className="pill team-st-warn" title="飞书原指派人尚未绑定 DevPulse 或不在本项目成员中">
+                        原指派：{meta.assignee_name}（未绑定）
+                      </span>
+                    )}
                     <span className="cap-t">{c.title}</span>
                     <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
                   </div>
@@ -378,14 +463,49 @@ export function CapsulesPage() {
                   {previewText && <div className="cap-preview">{previewText}</div>}
                   <div className="cap-card-foot">
                     <span className="muted small">
-                      {box === "inbox" ? `来自 ${c.from_name}` : `给 ${c.to_name}`} · {timeAgo(c.updated_at)}
+                      {box === "pool"
+                        ? `${meta?.reporter_name ? `提出人 ${meta.reporter_name}` : c.from_name} · ${timeAgo(c.updated_at)}`
+                        : box === "inbox"
+                          ? `来自 ${c.from_name} · ${timeAgo(c.updated_at)}`
+                          : `给 ${c.to_name ?? "待认领池"} · ${timeAgo(c.updated_at)}`}
                       {c.comments ? ` · ${c.comments} 条回复` : ""}
                     </span>
-                    {box === "inbox" && ["open", "accepted"].includes(c.status) && c.context && (
-                      <span className="cap-ready-hint"><Icon name="spark" size={11} />含结构化现场 · 可一键恢复</span>
-                    )}
+                    <div className="row-flex" onClick={(e) => e.stopPropagation()}>
+                      {c.source_url && (
+                        <button
+                          type="button"
+                          className="link small"
+                          onClick={() => openUrl(c.source_url!).catch(toastError)}
+                        >
+                          飞书原文
+                        </button>
+                      )}
+                      {box === "pool" && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn small"
+                            disabled={claimingId === c.id}
+                            onClick={() => claimPoolItem(c, false)}
+                          >
+                            {claimingId === c.id ? "认领中…" : "认领"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn primary small"
+                            disabled={claimingId === c.id}
+                            onClick={() => claimPoolItem(c, true)}
+                          >
+                            认领并派活
+                          </button>
+                        </>
+                      )}
+                      {box === "inbox" && ["open", "accepted"].includes(c.status) && c.context && (
+                        <span className="cap-ready-hint"><Icon name="spark" size={11} />含结构化现场 · 可一键恢复</span>
+                      )}
+                    </div>
                   </div>
-                </button>
+                </div>
               );
             })}
           </>
@@ -978,6 +1098,7 @@ function LocalCapsuleView({
 function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: string | null; me: any; onClose: () => void }) {
   const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
   const [reply, setReply] = useState("");
+  const [claiming, setClaiming] = useState(false);
   const [manualProjectId, setManualProjectId] = useState<string>("");
   const projects = useStore(scopedProjectsOf);
 
@@ -986,7 +1107,11 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
     load();
     if (!spaceId) return;
     const un = onHubEvent((ev) => {
-      if (ev.space_id === spaceId && ev.kind === "event" && ev.event.ref_id === id) {
+      if (
+        ev.space_id === spaceId &&
+        ((ev.kind === "event" && ev.event.ref_id === id) ||
+          (ev.kind === "signal" && ev.topic === "capsules.updated"))
+      ) {
         load();
       }
     });
@@ -1008,11 +1133,63 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   const targetProject = manualProjectId ? (projects.find((p) => p.id === manualProjectId) ?? matchedProject) : matchedProject;
 
   if (!data || !c) return null;
+  const isPool = c.status === "pool" && !c.to_user;
   const isReceiver = c.to_user === me?.id;
   const canRestore = isReceiver && ["open", "accepted"].includes(c.status);
+  const srcTag = sourceLabel(c.source_kind);
+  const meta = c.source_meta;
 
   const setStatus = async (status: string) => {
-    try { await api.hub("POST", `/api/capsules/${id}/status`, { status }, spaceId); load(); } catch (e) { toastError(e); }
+    let note: string | undefined;
+    if (status === "done" && c.source_kind && c.source_kind !== "manual") {
+      const input = await promptDialog("完成说明（可选，开启回写时将同步到飞书多维表）", "");
+      if (input === null) return;
+      if (input.trim()) note = input.trim();
+    }
+    try {
+      const res = await api.hub("POST", `/api/capsules/${id}/status`, { status, note }, spaceId);
+      const wb = res?.writeback;
+      if (wb?.attempted) {
+        toast(
+          wb.ok ? "已完成并回写飞书" : "已完成（飞书回写失败）",
+          wb.ok ? "飞书多维表状态已更新为「待验收」" : wb.error,
+          wb.ok ? "success" : "warn",
+        );
+      }
+      load();
+    } catch (e) {
+      toastError(e);
+    }
+  };
+
+  const claimHere = async (andDispatch: boolean) => {
+    if (!spaceId || claiming) return;
+    setClaiming(true);
+    try {
+      const res = await api.hub("POST", `/api/capsules/${id}/claim`, {}, spaceId);
+      const wb = res?.writeback;
+      toast(
+        `已认领 #H-${c.no}`,
+        wb?.attempted && wb?.ok ? "已回写飞书负责人与状态" : c.title,
+        "success",
+      );
+      if (andDispatch) {
+        onClose();
+        actions.go({
+          kind: "new",
+          projectId: targetProject?.id,
+          prompt: buildClaimDispatchPrompt(c),
+          fromCapsule: { no: c.no, title: c.title, note: "来自项目待认领池" },
+        });
+      } else {
+        load();
+      }
+    } catch (e) {
+      toastError(e, "认领失败");
+      load();
+    } finally {
+      setClaiming(false);
+    }
   };
 
   const bindLocalProject = async () => {
@@ -1023,10 +1200,19 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   return (
     <Dialog title={`#H-${c.no} ${c.title}`} onClose={onClose} wide>
       <div className="cap-detail-meta">
-        <span><b>{c.from_name}</b> → <b>{c.to_name}</b></span>
+        <span><b>{c.from_name}</b> → <b>{c.to_name ?? "待认领池"}</b></span>
+        {c.project_name && <span className="pill">{c.project_name}</span>}
+        {srcTag && <span className="pill">{srcTag}</span>}
+        {meta?.priority && <span className="pill">{meta.priority}</span>}
+        {meta?.feishu_status && <span className="pill">{meta.feishu_status}</span>}
         <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
         <span className="muted small">{new Date(c.created_at).toLocaleString()}</span>
         <div className="spacer" />
+        {c.source_url && (
+          <button className="btn small" onClick={() => openUrl(c.source_url!).catch(toastError)}>
+            打开飞书原文
+          </button>
+        )}
         <button
           className="btn small"
           onClick={() => {
@@ -1038,9 +1224,16 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
         </button>
       </div>
 
+      {meta?.assignee_unbound && meta.assignee_name && (
+        <div className="banner warn">
+          <Icon name="alert" />
+          飞书源头原指派人「{meta.assignee_name}」尚未在团队中心绑定飞书或不在本项目成员列表中，已暂落待认领池防止漏单；认领前请确认是否与原指派人冲突。
+        </div>
+      )}
+
       {c.body.trim() && (
         <div className="cap-note-box">
-          <div className="cap-block-l">交接说明</div>
+          <div className="cap-block-l">{srcTag ? "飞书源头详情" : "交接说明"}</div>
           <pre className="capsule-body">{c.body}</pre>
         </div>
       )}
@@ -1070,6 +1263,16 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       )}
 
       <div className="row-flex cap-status-bar">
+        {isPool && (
+          <>
+            <button className="btn small" disabled={claiming} onClick={() => claimHere(false)}>
+              {claiming ? "认领中…" : "认领此事项"}
+            </button>
+            <button className="btn primary small" disabled={claiming} onClick={() => claimHere(true)}>
+              认领并派活
+            </button>
+          </>
+        )}
         {isReceiver && c.status === "open" && (
           <>
             <button className="btn small" onClick={() => setStatus("accepted")}>仅标记接收</button>

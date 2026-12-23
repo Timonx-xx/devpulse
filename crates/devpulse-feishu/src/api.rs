@@ -426,6 +426,120 @@ impl FeishuBotApi {
         self.cached_user_name(open_id)
     }
 
+    // ---------------------------------------------------------------- 多维表与云文档读写（M3 源头同步与提单回写）
+
+    /// 解析 Wiki 节点为底层 `(obj_type, obj_token)`（如 `bitable` / `docx`）。
+    pub async fn resolve_wiki_node(&self, node_token: &str) -> Result<(String, String), FeishuApiError> {
+        let path = format!("/open-apis/wiki/v2/spaces/get_node?token={}", url_encode_seg(node_token));
+        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
+        let node = v.get("node").unwrap_or(&v);
+        let obj_type = node.get("obj_type").and_then(Value::as_str).unwrap_or("").to_string();
+        let obj_token = node.get("obj_token").and_then(Value::as_str).unwrap_or("").to_string();
+        if obj_token.is_empty() {
+            return Err(FeishuApiError::Other("Wiki 节点缺少 obj_token".into()));
+        }
+        Ok((obj_type, obj_token))
+    }
+
+    /// 枚举多维表格下的全部子表 `(table_id, name)`。
+    pub async fn list_bitable_tables(&self, app_token: &str) -> Result<Vec<(String, String)>, FeishuApiError> {
+        let path = format!(
+            "/open-apis/bitable/v1/apps/{}/tables?page_size=100",
+            url_encode_seg(app_token)
+        );
+        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
+        let mut out = Vec::new();
+        if let Some(items) = v.get("items").and_then(Value::as_array) {
+            for t in items {
+                if let Some(tid) = t.get("table_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    let name = t.get("name").and_then(Value::as_str).unwrap_or(tid).to_string();
+                    out.push((tid.to_string(), name));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 获取多维表子表的字段定义列表。
+    pub async fn list_bitable_fields(&self, app_token: &str, table_id: &str) -> Result<Vec<Value>, FeishuApiError> {
+        let path = format!(
+            "/open-apis/bitable/v1/apps/{}/tables/{}/fields?page_size=100",
+            url_encode_seg(app_token),
+            url_encode_seg(table_id)
+        );
+        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
+        Ok(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
+    /// 拉取多维表子表记录（最多 200 条）。
+    pub async fn list_bitable_records(&self, app_token: &str, table_id: &str) -> Result<Vec<Value>, FeishuApiError> {
+        let path = format!(
+            "/open-apis/bitable/v1/apps/{}/tables/{}/records?page_size=200&user_id_type=open_id",
+            url_encode_seg(app_token),
+            url_encode_seg(table_id)
+        );
+        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
+        Ok(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
+    /// 向多维表子表新增一条源记录（非开发群 `@机器人 #项目 提单` 写飞书源头），返回新建的 `record_id`。
+    pub async fn create_bitable_record(
+        &self,
+        app_token: &str,
+        table_id: &str,
+        fields: Value,
+    ) -> Result<String, FeishuApiError> {
+        let path = format!(
+            "/open-apis/bitable/v1/apps/{}/tables/{}/records?user_id_type=open_id",
+            url_encode_seg(app_token),
+            url_encode_seg(table_id)
+        );
+        let v = self
+            .call_json(reqwest::Method::POST, &path, Some(json!({ "fields": fields })))
+            .await?;
+        let rid = v
+            .pointer("/record/record_id")
+            .or_else(|| v.get("record_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if rid.is_empty() {
+            return Err(FeishuApiError::Other("飞书未返回新建记录 record_id".into()));
+        }
+        Ok(rid)
+    }
+
+    /// 回写多维表记录字段（认领时回写负责人/处理中、完成时回写待验收与处理摘要）。
+    pub async fn update_bitable_record(
+        &self,
+        app_token: &str,
+        table_id: &str,
+        record_id: &str,
+        fields: Value,
+    ) -> Result<(), FeishuApiError> {
+        let path = format!(
+            "/open-apis/bitable/v1/apps/{}/tables/{}/records/{}?user_id_type=open_id",
+            url_encode_seg(app_token),
+            url_encode_seg(table_id),
+            url_encode_seg(record_id)
+        );
+        let _ = self
+            .call_json(reqwest::Method::PUT, &path, Some(json!({ "fields": fields })))
+            .await?;
+        Ok(())
+    }
+
+    /// 拉取云文档/多维表评论列表。
+    pub async fn list_drive_comments(&self, file_token: &str, file_type: &str) -> Result<Vec<Value>, FeishuApiError> {
+        let path = format!(
+            "/open-apis/drive/v1/files/{}/comments?file_type={}&page_size=100&user_id_type=open_id",
+            url_encode_seg(file_token),
+            url_encode_seg(file_type)
+        );
+        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
+        Ok(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
     async fn post_message(
         &self,
         place: &ChatPlace,

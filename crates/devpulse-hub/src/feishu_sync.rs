@@ -1,0 +1,2151 @@
+//! Hub 项目级飞书源头绑定、幂等同步（定向胶囊 / 待认领池）、非开发提单写回与双向状态回写（M3）。
+//!
+//! 铁律：飞书文档（多维表负责人字段、文档评论 `@`）是业务指派与认领的唯一真相源；
+//! Hub 仅把飞书源头事项幂等同步为 `#H-xx` 定向胶囊（`status='open'`）或项目待认领池（`status='pool', to_user IS NULL`），
+//! 并支持非开发成员在飞书群 `@机器人 #项目 提单` 先写飞书多维表源记录再生成胶囊/池项，以及可选的认领/完成回写飞书。
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use devpulse_core::feishu::{FeishuDocKind, FeishuDocType, FeishuItemSource, build_item_source_url, parse_feishu_url};
+use devpulse_core::ids::{new_id, now_ms};
+use devpulse_feishu::api::{FeishuApiError, FeishuBotApi};
+use devpulse_feishu::parser::{
+    BitableSchemaHint, HubFeishuSourceItem, collect_comment_open_ids, harvest_bitable_users,
+    parse_hub_bitable_records, parse_hub_comments,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::{ApiError, ApiResult, Hub, bad, projects, push_event};
+
+pub const HUB_FEISHU_SYNC_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS hub_feishu_bindings (
+  id                TEXT PRIMARY KEY,
+  project_id        TEXT NOT NULL REFERENCES hub_projects(id) ON DELETE CASCADE,
+  doc_url           TEXT NOT NULL,
+  doc_type          TEXT NOT NULL CHECK (doc_type IN ('bitable','docx','sheet','wiki')),
+  doc_token         TEXT NOT NULL,
+  table_id          TEXT NOT NULL DEFAULT '',
+  view_id           TEXT,
+  kind              TEXT NOT NULL DEFAULT 'buglist' CHECK (kind IN ('buglist','requirement','doc')),
+  title             TEXT NOT NULL,
+  intake_form_url   TEXT,
+  writeback_enabled INTEGER NOT NULL DEFAULT 0,
+  poll_enabled      INTEGER NOT NULL DEFAULT 1,
+  last_synced_at    INTEGER,
+  last_error        TEXT,
+  created_by        TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  UNIQUE(project_id, doc_token, table_id)
+);
+CREATE INDEX IF NOT EXISTS idx_hub_feishu_bindings_project ON hub_feishu_bindings(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_hub_feishu_bindings_token ON hub_feishu_bindings(doc_token);
+"#;
+
+const POLL_INTERVAL_SECS: u64 = 120;
+
+/// M3 数据库迁移：
+/// 1. 创建项目级 `hub_feishu_bindings`；
+/// 2. 无损将旧版 `capsules.to_user TEXT NOT NULL` 重建为可空，并补齐 `source_kind / source_ref / source_url / source_meta_json / claimed_at`。
+pub fn ensure_m3_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(HUB_FEISHU_SYNC_SCHEMA)?;
+
+    let (to_user_not_null, existing_cols) = {
+        let mut st = conn.prepare("PRAGMA table_info(capsules)")?;
+        let mut not_null = false;
+        let mut cols = HashSet::new();
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?))
+        })?;
+        for row in rows.flatten() {
+            if row.0 == "to_user" && row.1 != 0 {
+                not_null = true;
+            }
+            cols.insert(row.0);
+        }
+        (not_null, cols)
+    };
+
+    if to_user_not_null {
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        let rebuild = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE capsules_m3_new (
+                   id               TEXT PRIMARY KEY,
+                   no               INTEGER NOT NULL UNIQUE,
+                   from_user        TEXT NOT NULL,
+                   to_user          TEXT,
+                   title            TEXT NOT NULL,
+                   body             TEXT NOT NULL,
+                   project_id       TEXT REFERENCES hub_projects(id),
+                   project_remote   TEXT,
+                   task_title       TEXT,
+                   context_json     TEXT,
+                   status           TEXT NOT NULL DEFAULT 'open',
+                   source_kind      TEXT NOT NULL DEFAULT 'manual',
+                   source_ref       TEXT,
+                   source_url       TEXT,
+                   source_meta_json TEXT,
+                   claimed_at       INTEGER,
+                   created_at       INTEGER NOT NULL,
+                   updated_at       INTEGER NOT NULL
+                 );",
+            )?;
+            let col_or_null = |name: &str, default_expr: &str| -> String {
+                if existing_cols.contains(name) {
+                    name.to_string()
+                } else {
+                    default_expr.to_string()
+                }
+            };
+            let copy_sql = format!(
+                "INSERT INTO capsules_m3_new (
+                   id, no, from_user, to_user, title, body, project_id, project_remote, task_title,
+                   context_json, status, source_kind, source_ref, source_url, source_meta_json,
+                   claimed_at, created_at, updated_at
+                 )
+                 SELECT
+                   id, no, from_user, to_user, title, body, {}, {}, {},
+                   {}, status, {}, {}, {}, {},
+                   {}, created_at, updated_at
+                 FROM capsules",
+                col_or_null("project_id", "NULL"),
+                col_or_null("project_remote", "NULL"),
+                col_or_null("task_title", "NULL"),
+                col_or_null("context_json", "NULL"),
+                col_or_null("source_kind", "'manual'"),
+                col_or_null("source_ref", "NULL"),
+                col_or_null("source_url", "NULL"),
+                col_or_null("source_meta_json", "NULL"),
+                col_or_null("claimed_at", "NULL"),
+            );
+            tx.execute(&copy_sql, [])?;
+            tx.execute_batch(
+                "DROP TABLE capsules;
+                 ALTER TABLE capsules_m3_new RENAME TO capsules;",
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        let _ = conn.pragma_update(None, "foreign_keys", "ON");
+        rebuild?;
+    } else {
+        for (col, ddl) in [
+            ("source_kind", "ALTER TABLE capsules ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'manual'"),
+            ("source_ref", "ALTER TABLE capsules ADD COLUMN source_ref TEXT"),
+            ("source_url", "ALTER TABLE capsules ADD COLUMN source_url TEXT"),
+            ("source_meta_json", "ALTER TABLE capsules ADD COLUMN source_meta_json TEXT"),
+            ("claimed_at", "ALTER TABLE capsules ADD COLUMN claimed_at INTEGER"),
+        ] {
+            if !existing_cols.contains(col) {
+                conn.execute(ddl, [])?;
+            }
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_capsules_project ON capsules(project_id, updated_at DESC);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_capsules_source_ref ON capsules(project_id, source_ref) WHERE source_ref IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_capsules_pool ON capsules(project_id, status, updated_at DESC);",
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct BindingRecord {
+    pub id: String,
+    pub project_id: String,
+    pub doc_url: String,
+    pub doc_type: String,
+    pub doc_token: String,
+    pub table_id: String,
+    pub view_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub intake_form_url: Option<String>,
+    pub writeback_enabled: bool,
+    pub poll_enabled: bool,
+    pub last_synced_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl BindingRecord {
+    fn from_row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            doc_url: r.get(2)?,
+            doc_type: r.get(3)?,
+            doc_token: r.get(4)?,
+            table_id: r.get(5)?,
+            view_id: r.get(6)?,
+            kind: r.get(7)?,
+            title: r.get(8)?,
+            intake_form_url: r.get(9)?,
+            writeback_enabled: r.get::<_, i64>(10)? != 0,
+            poll_enabled: r.get::<_, i64>(11)? != 0,
+            last_synced_at: r.get(12)?,
+            last_error: r.get(13)?,
+            created_by: r.get(14)?,
+            created_at: r.get(15)?,
+            updated_at: r.get(16)?,
+        })
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "project_id": self.project_id,
+            "doc_url": self.doc_url,
+            "doc_type": self.doc_type,
+            "doc_token": self.doc_token,
+            "table_id": if self.table_id.is_empty() { Value::Null } else { json!(self.table_id) },
+            "view_id": self.view_id,
+            "kind": self.kind,
+            "title": self.title,
+            "intake_form_url": self.intake_form_url,
+            "writeback_enabled": self.writeback_enabled,
+            "poll_enabled": self.poll_enabled,
+            "last_synced_at": self.last_synced_at,
+            "last_error": self.last_error,
+            "created_by": self.created_by,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        })
+    }
+}
+
+const BINDING_SELECT: &str = "
+SELECT id, project_id, doc_url, doc_type, doc_token, table_id, view_id, kind, title,
+       intake_form_url, writeback_enabled, poll_enabled, last_synced_at, last_error,
+       created_by, created_at, updated_at
+FROM hub_feishu_bindings
+";
+
+fn load_binding(db: &Connection, id: &str) -> rusqlite::Result<Option<BindingRecord>> {
+    db.query_row(
+        &format!("{BINDING_SELECT} WHERE id=?1"),
+        [id],
+        BindingRecord::from_row,
+    )
+    .optional()
+}
+
+// ---------------------------------------------------------------- REST 接口
+
+pub async fn list_bindings(State(hub): State<Hub>, headers: HeaderMap, Path(project_id): Path<String>) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    if user.role != "admin" && !projects::can_access_project(&db, &user.id, &project_id)? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "无权查看该项目飞书源配置".into()));
+    }
+    let mut st = db.prepare(&format!("{BINDING_SELECT} WHERE project_id=?1 ORDER BY created_at DESC"))?;
+    let bindings: Vec<Value> = st
+        .query_map([&project_id], |r| BindingRecord::from_row(r).map(|b| b.json()))?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(json!({ "bindings": bindings })))
+}
+
+#[derive(Deserialize)]
+pub struct CreateBindingReq {
+    pub doc_url: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub intake_form_url: Option<String>,
+    #[serde(default)]
+    pub writeback_enabled: bool,
+    #[serde(default = "default_true")]
+    pub poll_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn validate_optional_url(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !(s.starts_with("https://") || s.starts_with("http://")) || s.len() > 1024 {
+        return Err(bad("收集表链接需为合法的 http/https 地址"));
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub async fn create_binding(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(req): Json<CreateBindingReq>,
+) -> ApiResult {
+    let parsed = parse_feishu_url(&req.doc_url).map_err(|e| bad(&e))?;
+    let kind = req
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(FeishuDocKind::parse)
+        .unwrap_or_else(|| match parsed.doc_type {
+            FeishuDocType::Bitable | FeishuDocType::Sheet => FeishuDocKind::Buglist,
+            FeishuDocType::Docx | FeishuDocType::Wiki => FeishuDocKind::Doc,
+        });
+    let intake_form_url = validate_optional_url(req.intake_form_url.as_deref())?;
+    let default_title = match parsed.doc_type {
+        FeishuDocType::Bitable => format!("飞书多维表 {}", &parsed.doc_token[..parsed.doc_token.len().min(8)]),
+        FeishuDocType::Docx => format!("飞书云文档 {}", &parsed.doc_token[..parsed.doc_token.len().min(8)]),
+        FeishuDocType::Sheet => format!("飞书表格 {}", &parsed.doc_token[..parsed.doc_token.len().min(8)]),
+        FeishuDocType::Wiki => format!("飞书知识库 {}", &parsed.doc_token[..parsed.doc_token.len().min(8)]),
+    };
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_title)
+        .to_string();
+    let table_id = parsed.table_id.unwrap_or_default();
+
+    let mut conn = hub.db();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    if !projects::can_manage_project(&tx, &actor, &project_id)? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员或项目维护者可绑定项目飞书源".into()));
+    }
+    let dup: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub_feishu_bindings WHERE project_id=?1 AND doc_token=?2 AND table_id=?3)",
+        params![project_id, parsed.doc_token, table_id],
+        |r| r.get(0),
+    )?;
+    if dup {
+        return Err(ApiError(StatusCode::CONFLICT, "该项目已绑定相同的飞书文档/子表".into()));
+    }
+    let id = new_id();
+    let now = now_ms();
+    tx.execute(
+        "INSERT INTO hub_feishu_bindings
+         (id, project_id, doc_url, doc_type, doc_token, table_id, view_id, kind, title,
+          intake_form_url, writeback_enabled, poll_enabled, created_by, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+        params![
+            id,
+            project_id,
+            parsed.normalized_url,
+            parsed.doc_type.as_str(),
+            parsed.doc_token,
+            table_id,
+            parsed.view_id,
+            kind.as_str(),
+            title,
+            intake_form_url,
+            if req.writeback_enabled { 1 } else { 0 },
+            if req.poll_enabled { 1 } else { 0 },
+            actor.id,
+            now
+        ],
+    )?;
+    let saved = load_binding(&tx, &id)?.ok_or_else(|| bad("读取新建绑定失败"))?;
+    tx.commit()?;
+    hub.stream.notify_projects(vec![project_id], "projects.updated", &actor.id);
+    Ok(Json(json!({ "binding": saved.json() })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct UpdateBindingReq {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub intake_form_url: Option<String>,
+    #[serde(default)]
+    pub clear_intake_form_url: bool,
+    #[serde(default)]
+    pub writeback_enabled: Option<bool>,
+    #[serde(default)]
+    pub poll_enabled: Option<bool>,
+}
+
+pub async fn update_binding(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path((project_id, bid)): Path<(String, String)>,
+    Json(req): Json<UpdateBindingReq>,
+) -> ApiResult {
+    let mut conn = hub.db();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    if !projects::can_manage_project(&tx, &actor, &project_id)? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员或项目维护者可修改飞书源配置".into()));
+    }
+    let Some(cur) = load_binding(&tx, &bid)? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "飞书源绑定不存在".into()));
+    };
+    if cur.project_id != project_id {
+        return Err(ApiError(StatusCode::NOT_FOUND, "飞书源绑定不属于该项目".into()));
+    }
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(cur.title);
+    let kind = req
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(FeishuDocKind::parse)
+        .map(|k| k.as_str().to_string())
+        .unwrap_or(cur.kind);
+    let intake_form_url = if req.clear_intake_form_url {
+        None
+    } else if req.intake_form_url.is_some() {
+        validate_optional_url(req.intake_form_url.as_deref())?
+    } else {
+        cur.intake_form_url
+    };
+    let writeback = req.writeback_enabled.unwrap_or(cur.writeback_enabled);
+    let poll = req.poll_enabled.unwrap_or(cur.poll_enabled);
+    let now = now_ms();
+    tx.execute(
+        "UPDATE hub_feishu_bindings
+         SET title=?1, kind=?2, intake_form_url=?3, writeback_enabled=?4, poll_enabled=?5, updated_at=?6
+         WHERE id=?7",
+        params![
+            title,
+            kind,
+            intake_form_url,
+            if writeback { 1 } else { 0 },
+            if poll { 1 } else { 0 },
+            now,
+            bid
+        ],
+    )?;
+    let saved = load_binding(&tx, &bid)?.ok_or_else(|| bad("读取绑定失败"))?;
+    tx.commit()?;
+    hub.stream.notify_projects(vec![project_id], "projects.updated", &actor.id);
+    Ok(Json(json!({ "binding": saved.json() })))
+}
+
+pub async fn delete_binding(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path((project_id, bid)): Path<(String, String)>,
+) -> ApiResult {
+    let mut conn = hub.db();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    if !projects::can_manage_project(&tx, &actor, &project_id)? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员或项目维护者可解绑飞书源".into()));
+    }
+    let n = tx.execute(
+        "DELETE FROM hub_feishu_bindings WHERE id=?1 AND project_id=?2",
+        params![bid, project_id],
+    )?;
+    if n == 0 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "飞书源绑定不存在".into()));
+    }
+    tx.commit()?;
+    hub.stream.notify_projects(vec![project_id], "projects.updated", &actor.id);
+    Ok(Json(json!({ "ok": true, "deleted_id": bid })))
+}
+
+pub async fn sync_binding_now(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path((project_id, bid)): Path<(String, String)>,
+) -> ApiResult {
+    let binding = {
+        let db = hub.db();
+        let user = hub.auth_db(&db, &headers)?;
+        if user.role != "admin" && !projects::can_access_project(&db, &user.id, &project_id)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权同步该项目飞书源".into()));
+        }
+        let b = load_binding(&db, &bid)?
+            .filter(|b| b.project_id == project_id)
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "飞书源绑定不存在".into()))?;
+        b
+    };
+    let api = hub
+        .feishu_api()
+        .ok_or_else(|| ApiError(StatusCode::SERVICE_UNAVAILABLE, "团队中心尚未配置飞书应用凭据".into()))?;
+    let summary = sync_binding_with_api(&hub, &binding, &api).await?;
+    Ok(Json(json!({ "ok": true, "summary": summary })))
+}
+
+// ---------------------------------------------------------------- 核心幂等同步状态机
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncSummary {
+    pub fetched_items: usize,
+    pub created_directed: usize,
+    pub created_pool: usize,
+    pub reassigned: usize,
+    pub returned_to_pool: usize,
+    pub handover_notified: usize,
+    pub closed: usize,
+    pub updated: usize,
+    pub skipped_closed: usize,
+    pub last_capsule_id: Option<String>,
+    pub last_capsule_no: Option<i64>,
+}
+
+/// 从飞书 Open API 拉取指定绑定源并幂等写入项目胶囊 / 待认领池。
+pub async fn sync_binding_with_api(
+    hub: &Hub,
+    binding: &BindingRecord,
+    api: &FeishuBotApi,
+) -> Result<SyncSummary, ApiError> {
+    let res = fetch_binding_source_items(hub, binding, api).await;
+    match res {
+        Ok((resolved_app_token, items)) => {
+            let summary = apply_source_items(
+                hub,
+                &binding.project_id,
+                &binding.id,
+                &binding.title,
+                &resolved_app_token,
+                &items,
+            )?;
+            let now = now_ms();
+            let _ = hub.db().execute(
+                "UPDATE hub_feishu_bindings SET last_synced_at=?1, last_error=NULL, updated_at=?1 WHERE id=?2",
+                params![now, binding.id],
+            );
+            Ok(summary)
+        }
+        Err(err) => {
+            let now = now_ms();
+            let _ = hub.db().execute(
+                "UPDATE hub_feishu_bindings SET last_error=?1, updated_at=?2 WHERE id=?3",
+                params![err.1, now, binding.id],
+            );
+            Err(err)
+        }
+    }
+}
+
+async fn fetch_binding_source_items(
+    hub: &Hub,
+    binding: &BindingRecord,
+    api: &FeishuBotApi,
+) -> Result<(String, Vec<HubFeishuSourceItem>), ApiError> {
+    let mut doc_type = FeishuDocType::parse(&binding.doc_type).unwrap_or(FeishuDocType::Docx);
+    let mut token = binding.doc_token.clone();
+
+    if doc_type == FeishuDocType::Wiki {
+        let (obj_type, obj_token) = api
+            .resolve_wiki_node(&token)
+            .await
+            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("解析飞书 Wiki 节点失败：{e}")))?;
+        token = obj_token;
+        doc_type = match obj_type.as_str() {
+            "bitable" => FeishuDocType::Bitable,
+            "sheet" => FeishuDocType::Sheet,
+            _ => FeishuDocType::Docx,
+        };
+    }
+
+    // 预加载 Hub 成员飞书名字映射
+    let mut user_names: HashMap<String, String> = {
+        let db = hub.db();
+        let mut out = HashMap::new();
+        if let Ok(mut st) = db.prepare("SELECT open_id, feishu_name FROM feishu_member_bindings")
+            && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (oid, name) in rows.flatten() {
+                out.insert(oid, name);
+            }
+        }
+        out
+    };
+
+    let mut items = Vec::new();
+    match doc_type {
+        FeishuDocType::Bitable => {
+            let tables: Vec<(String, String)> = if !binding.table_id.is_empty() {
+                vec![(binding.table_id.clone(), binding.title.clone())]
+            } else {
+                api.list_bitable_tables(&token)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("读取多维表子表列表失败：{e}")))?
+            };
+            for (tid, tname) in tables {
+                let fields = api.list_bitable_fields(&token, &tid).await.unwrap_or_default();
+                let field_names: Vec<String> = fields
+                    .iter()
+                    .filter_map(|f| f.get("field_name").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                let records = api
+                    .list_bitable_records(&token, &tid)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("读取多维表记录失败：{e}")))?;
+                let mut unresolved = HashSet::new();
+                harvest_bitable_users(&records, &mut user_names, &mut unresolved);
+                items.extend(parse_hub_bitable_records(
+                    &binding.doc_url,
+                    &token,
+                    &tid,
+                    Some(&tname),
+                    &field_names,
+                    &records,
+                    &user_names,
+                ));
+            }
+            if let Ok(comments) = api.list_drive_comments(&token, "bitable").await {
+                let mut oids = HashSet::new();
+                collect_comment_open_ids(&comments, &mut oids);
+                for oid in oids {
+                    if !user_names.contains_key(&oid)
+                        && let Some(n) = api.resolve_member_name(None, &oid).await
+                    {
+                        user_names.insert(oid, n);
+                    }
+                }
+                items.extend(parse_hub_comments(
+                    &binding.doc_url,
+                    FeishuDocType::Bitable,
+                    &token,
+                    &comments,
+                    &user_names,
+                ));
+            }
+        }
+        FeishuDocType::Docx | FeishuDocType::Sheet | FeishuDocType::Wiki => {
+            let file_type = match doc_type {
+                FeishuDocType::Sheet => "sheet",
+                _ => "docx",
+            };
+            let comments = api
+                .list_drive_comments(&token, file_type)
+                .await
+                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("读取飞书文档评论失败：{e}")))?;
+            let mut oids = HashSet::new();
+            collect_comment_open_ids(&comments, &mut oids);
+            for oid in oids {
+                if !user_names.contains_key(&oid)
+                    && let Some(n) = api.resolve_member_name(None, &oid).await
+                {
+                    user_names.insert(oid, n);
+                }
+            }
+            items.extend(parse_hub_comments(
+                &binding.doc_url,
+                doc_type,
+                &token,
+                &comments,
+                &user_names,
+            ));
+        }
+    }
+
+    Ok((token, items))
+}
+
+fn resolve_authorized_assignee(
+    db: &Connection,
+    project_id: &str,
+    open_ids: &[String],
+) -> rusqlite::Result<Option<(String, String, String)>> {
+    for oid in open_ids {
+        let hit: Option<(String, String)> = db
+            .query_row(
+                "SELECT b.user_id, u.display_name
+                 FROM feishu_member_bindings b
+                 JOIN users u ON u.id = b.user_id
+                 WHERE b.open_id = ?1 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+                [oid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((uid, name)) = hit
+            && projects::can_access_project(db, &uid, project_id)?
+        {
+            return Ok(Some((uid, name, oid.clone())));
+        }
+    }
+    Ok(None)
+}
+
+fn build_source_meta(
+    binding_id: &str,
+    binding_title: &str,
+    app_token: &str,
+    item: &HubFeishuSourceItem,
+    assignee_unbound: bool,
+    existing_meta_raw: Option<&str>,
+) -> Value {
+    let mut obj = Map::new();
+    // 保留已有扩展字段（例如完结备注、已通知的交接人、最近一次回写状态）
+    if let Some(raw) = existing_meta_raw
+        && let Ok(Value::Object(prev)) = serde_json::from_str::<Value>(raw)
+    {
+        for keep in ["resolution_note", "handover_notified_to", "last_writeback"] {
+            if let Some(v) = prev.get(keep) {
+                obj.insert(keep.to_string(), v.clone());
+            }
+        }
+    }
+    obj.insert("binding_id".into(), json!(binding_id));
+    obj.insert("binding_title".into(), json!(binding_title));
+    obj.insert("app_token".into(), json!(app_token));
+    if let Some(ref tid) = item.table_id {
+        obj.insert("table_id".into(), json!(tid));
+    }
+    if let Some(ref tn) = item.table_name {
+        obj.insert("table_name".into(), json!(tn));
+    }
+    if let Some(ref rid) = item.record_id {
+        obj.insert("record_id".into(), json!(rid));
+    }
+    if let Some(ref an) = item.assignee_name {
+        obj.insert("assignee_name".into(), json!(an));
+    }
+    if !item.assignee_open_ids.is_empty() {
+        obj.insert("assignee_open_ids".into(), json!(item.assignee_open_ids));
+    }
+    obj.insert("assignee_unbound".into(), json!(assignee_unbound));
+    if let Some(ref rn) = item.reporter_name {
+        obj.insert("reporter_name".into(), json!(rn));
+    }
+    if let Some(ref prio) = item.priority {
+        obj.insert("priority".into(), json!(prio));
+    }
+    if let Some(ref st) = item.feishu_status {
+        obj.insert("feishu_status".into(), json!(st));
+    }
+    Value::Object(obj)
+}
+
+/// 将解析出的飞书源头事项幂等同步到 `capsules`（定向胶囊 / 待认领池 / 改派 / 退池 / 关闭收敛）。
+pub fn apply_source_items(
+    hub: &Hub,
+    project_id: &str,
+    binding_id: &str,
+    binding_title: &str,
+    app_token: &str,
+    items: &[HubFeishuSourceItem],
+) -> Result<SyncSummary, ApiError> {
+    let mut summary = SyncSummary {
+        fetched_items: items.len(),
+        ..Default::default()
+    };
+    let mut user_notifications: Vec<(String, i64)> = Vec::new();
+    let mut project_dirty = false;
+
+    let mut conn = hub.db();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = now_ms();
+
+    for item in items {
+        let resolved_assignee = resolve_authorized_assignee(&tx, project_id, &item.assignee_open_ids)?;
+        let has_feishu_assignee = !item.assignee_open_ids.is_empty()
+            || item.assignee_name.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let assignee_unbound = has_feishu_assignee && resolved_assignee.is_none();
+
+        let existing: Option<(String, i64, Option<String>, String, String, String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT id, no, to_user, status, title, body, source_url, source_meta_json
+                 FROM capsules
+                 WHERE project_id=?1 AND source_ref=?2",
+                params![project_id, item.source_ref],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        match existing {
+            None => {
+                if item.is_closed {
+                    summary.skipped_closed += 1;
+                    continue;
+                }
+                let meta_val = build_source_meta(binding_id, binding_title, app_token, item, assignee_unbound, None);
+                let meta_json = serde_json::to_string(&meta_val).unwrap_or_default();
+                let no: i64 = tx.query_row("SELECT COALESCE(MAX(no),0)+1 FROM capsules", [], |r| r.get(0))?;
+                let id = new_id();
+
+                if let Some((uid, _uname, _oid)) = resolved_assignee {
+                    tx.execute(
+                        "INSERT INTO capsules
+                         (id, no, from_user, to_user, title, body, project_id, status,
+                          source_kind, source_ref, source_url, source_meta_json, created_at, updated_at)
+                         VALUES (?1,?2,'feishu-sync',?3,?4,?5,?6,'open',?7,?8,?9,?10,?11,?11)",
+                        params![
+                            id,
+                            no,
+                            uid,
+                            item.title,
+                            item.body,
+                            project_id,
+                            item.source_kind,
+                            item.source_ref,
+                            item.source_url,
+                            meta_json,
+                            now
+                        ],
+                    )?;
+                    if let Some(seq) = push_event(
+                        &tx,
+                        &uid,
+                        "feishu-sync",
+                        "capsule",
+                        &id,
+                        &format!("#H-{no} 飞书指派给你"),
+                        &item.title,
+                    )? {
+                        user_notifications.push((uid, seq));
+                    }
+                    summary.created_directed += 1;
+                } else {
+                    tx.execute(
+                        "INSERT INTO capsules
+                         (id, no, from_user, to_user, title, body, project_id, status,
+                          source_kind, source_ref, source_url, source_meta_json, created_at, updated_at)
+                         VALUES (?1,?2,'feishu-sync',NULL,?3,?4,?5,'pool',?6,?7,?8,?9,?10,?10)",
+                        params![
+                            id,
+                            no,
+                            item.title,
+                            item.body,
+                            project_id,
+                            item.source_kind,
+                            item.source_ref,
+                            item.source_url,
+                            meta_json,
+                            now
+                        ],
+                    )?;
+                    summary.created_pool += 1;
+                }
+                project_dirty = true;
+                summary.last_capsule_id = Some(id);
+                summary.last_capsule_no = Some(no);
+            }
+            Some((cap_id, cap_no, cur_to, cur_status, cur_title, cur_body, cur_url, cur_meta_raw)) => {
+                let mut meta_val = build_source_meta(
+                    binding_id,
+                    binding_title,
+                    app_token,
+                    item,
+                    assignee_unbound,
+                    cur_meta_raw.as_deref(),
+                );
+                let mut meta_json = serde_json::to_string(&meta_val).unwrap_or_default();
+                let content_changed = cur_title != item.title
+                    || cur_body != item.body
+                    || cur_url.as_deref() != Some(item.source_url.as_str())
+                    || cur_meta_raw.as_deref() != Some(meta_json.as_str());
+
+                if item.is_closed {
+                    if cur_status != "done" {
+                        tx.execute(
+                            "UPDATE capsules SET status='done', title=?1, body=?2, source_url=?3, source_meta_json=?4, updated_at=?5 WHERE id=?6",
+                            params![item.title, item.body, item.source_url, meta_json, now, cap_id],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,'feishu-sync','status','飞书源头已关闭，自动收敛完成',?3)",
+                            params![new_id(), cap_id, now],
+                        )?;
+                        if let Some(ref uid) = cur_to
+                            && let Some(seq) = push_event(
+                                &tx,
+                                uid,
+                                "feishu-sync",
+                                "capsule_status",
+                                &cap_id,
+                                &format!("#H-{cap_no} 飞书源头已关闭"),
+                                &item.title,
+                            )?
+                        {
+                            user_notifications.push((uid.clone(), seq));
+                        }
+                        project_dirty = true;
+                        summary.closed += 1;
+                    } else if content_changed {
+                        tx.execute(
+                            "UPDATE capsules SET title=?1, body=?2, source_url=?3, source_meta_json=?4 WHERE id=?5",
+                            params![item.title, item.body, item.source_url, meta_json, cap_id],
+                        )?;
+                        summary.updated += 1;
+                    }
+                } else {
+                    match cur_status.as_str() {
+                        "pool" => {
+                            if let Some((new_uid, new_name, _)) = resolved_assignee {
+                                tx.execute(
+                                    "UPDATE capsules SET to_user=?1, status='open', title=?2, body=?3, source_url=?4, source_meta_json=?5, updated_at=?6 WHERE id=?7",
+                                    params![new_uid, item.title, item.body, item.source_url, meta_json, now, cap_id],
+                                )?;
+                                tx.execute(
+                                    "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,'feishu-sync','status',?3,?4)",
+                                    params![new_id(), cap_id, format!("飞书源头已指派给 {new_name}"), now],
+                                )?;
+                                if let Some(seq) = push_event(
+                                    &tx,
+                                    &new_uid,
+                                    "feishu-sync",
+                                    "capsule",
+                                    &cap_id,
+                                    &format!("#H-{cap_no} 飞书指派给你"),
+                                    &item.title,
+                                )? {
+                                    user_notifications.push((new_uid, seq));
+                                }
+                                project_dirty = true;
+                                summary.reassigned += 1;
+                            } else if content_changed {
+                                tx.execute(
+                                    "UPDATE capsules SET title=?1, body=?2, source_url=?3, source_meta_json=?4, updated_at=?5 WHERE id=?6",
+                                    params![item.title, item.body, item.source_url, meta_json, now, cap_id],
+                                )?;
+                                project_dirty = true;
+                                summary.updated += 1;
+                            }
+                        }
+                        "open" => {
+                            if let Some((new_uid, new_name, _)) = resolved_assignee {
+                                if cur_to.as_deref() != Some(new_uid.as_str()) {
+                                    tx.execute(
+                                        "UPDATE capsules SET to_user=?1, title=?2, body=?3, source_url=?4, source_meta_json=?5, updated_at=?6 WHERE id=?7",
+                                        params![new_uid, item.title, item.body, item.source_url, meta_json, now, cap_id],
+                                    )?;
+                                    tx.execute(
+                                        "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,'feishu-sync','status',?3,?4)",
+                                        params![new_id(), cap_id, format!("飞书改派给 {new_name}"), now],
+                                    )?;
+                                    if let Some(seq) = push_event(
+                                        &tx,
+                                        &new_uid,
+                                        "feishu-sync",
+                                        "capsule",
+                                        &cap_id,
+                                        &format!("#H-{cap_no} 飞书改派给你"),
+                                        &item.title,
+                                    )? {
+                                        user_notifications.push((new_uid, seq));
+                                    }
+                                    if let Some(ref old_uid) = cur_to
+                                        && let Some(seq) = push_event(
+                                            &tx,
+                                            old_uid,
+                                            "feishu-sync",
+                                            "capsule_status",
+                                            &cap_id,
+                                            &format!("#H-{cap_no} 已改派给 {new_name}"),
+                                            &item.title,
+                                        )?
+                                    {
+                                        user_notifications.push((old_uid.clone(), seq));
+                                    }
+                                    project_dirty = true;
+                                    summary.reassigned += 1;
+                                } else if content_changed {
+                                    tx.execute(
+                                        "UPDATE capsules SET title=?1, body=?2, source_url=?3, source_meta_json=?4, updated_at=?5 WHERE id=?6",
+                                        params![item.title, item.body, item.source_url, meta_json, now, cap_id],
+                                    )?;
+                                    summary.updated += 1;
+                                }
+                            } else {
+                                // 飞书清空负责人（或改为未绑定人）且尚未认领 -> 退回待认领池
+                                tx.execute(
+                                    "UPDATE capsules SET to_user=NULL, status='pool', title=?1, body=?2, source_url=?3, source_meta_json=?4, updated_at=?5 WHERE id=?6",
+                                    params![item.title, item.body, item.source_url, meta_json, now, cap_id],
+                                )?;
+                                tx.execute(
+                                    "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,'feishu-sync','status','飞书源头负责人已清空，退回待认领池',?3)",
+                                    params![new_id(), cap_id, now],
+                                )?;
+                                if let Some(ref old_uid) = cur_to
+                                    && let Some(seq) = push_event(
+                                        &tx,
+                                        old_uid,
+                                        "feishu-sync",
+                                        "capsule_status",
+                                        &cap_id,
+                                        &format!("#H-{cap_no} 已退回待认领池"),
+                                        &item.title,
+                                    )?
+                                {
+                                    user_notifications.push((old_uid.clone(), seq));
+                                }
+                                project_dirty = true;
+                                summary.returned_to_pool += 1;
+                            }
+                        }
+                        "accepted" => {
+                            // 已接手进行中的任务绝不强行抢夺；若飞书改派给他人，追加交接评论并双向提醒（同目标幂等去重）
+                            if let Some((new_uid, new_name, _)) = resolved_assignee
+                                && cur_to.as_deref() != Some(new_uid.as_str())
+                            {
+                                let prev_notified = meta_val
+                                    .get("handover_notified_to")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if prev_notified != new_uid {
+                                    if let Some(obj) = meta_val.as_object_mut() {
+                                        obj.insert("handover_notified_to".into(), json!(new_uid));
+                                    }
+                                    meta_json = serde_json::to_string(&meta_val).unwrap_or_default();
+                                    let note = format!("飞书源头负责人已变更为 {new_name}（当前由原认领人处理中，请确认交接）");
+                                    tx.execute(
+                                        "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,'feishu-sync','comment',?3,?4)",
+                                        params![new_id(), cap_id, note, now],
+                                    )?;
+                                    tx.execute(
+                                        "UPDATE capsules SET title=?1, body=?2, source_url=?3, source_meta_json=?4, updated_at=?5 WHERE id=?6",
+                                        params![item.title, item.body, item.source_url, meta_json, now, cap_id],
+                                    )?;
+                                    if let Some(ref old_uid) = cur_to
+                                        && let Some(seq) = push_event(
+                                            &tx,
+                                            old_uid,
+                                            "feishu-sync",
+                                            "capsule_comment",
+                                            &cap_id,
+                                            &format!("#H-{cap_no} 飞书改派交接提醒"),
+                                            &note,
+                                        )?
+                                    {
+                                        user_notifications.push((old_uid.clone(), seq));
+                                    }
+                                    if let Some(seq) = push_event(
+                                        &tx,
+                                        &new_uid,
+                                        "feishu-sync",
+                                        "capsule_comment",
+                                        &cap_id,
+                                        &format!("#H-{cap_no} 飞书指派交接提醒"),
+                                        &note,
+                                    )? {
+                                        user_notifications.push((new_uid, seq));
+                                    }
+                                    project_dirty = true;
+                                    summary.handover_notified += 1;
+                                }
+                            } else if content_changed {
+                                tx.execute(
+                                    "UPDATE capsules SET title=?1, body=?2, source_url=?3, source_meta_json=?4, updated_at=?5 WHERE id=?6",
+                                    params![item.title, item.body, item.source_url, meta_json, now, cap_id],
+                                )?;
+                                summary.updated += 1;
+                            }
+                        }
+                        _ => {
+                            if content_changed {
+                                tx.execute(
+                                    "UPDATE capsules SET title=?1, body=?2, source_url=?3, source_meta_json=?4 WHERE id=?5",
+                                    params![item.title, item.body, item.source_url, meta_json, cap_id],
+                                )?;
+                                summary.updated += 1;
+                            }
+                        }
+                    }
+                }
+                summary.last_capsule_id = Some(cap_id);
+                summary.last_capsule_no = Some(cap_no);
+            }
+        }
+    }
+
+    tx.commit()?;
+    drop(conn);
+
+    for (uid, seq) in user_notifications {
+        hub.stream.notify_user_event(&uid, seq);
+    }
+    if project_dirty {
+        hub.stream
+            .notify_projects(vec![project_id.to_string()], "capsules.updated", "feishu-sync");
+    }
+
+    Ok(summary)
+}
+
+// ---------------------------------------------------------------- 可选回写飞书多维表
+
+struct WritebackTarget {
+    app_token: String,
+    table_id: String,
+    record_id: String,
+}
+
+fn resolve_writeback_target(db: &Connection, source_meta: &Value) -> rusqlite::Result<Option<WritebackTarget>> {
+    let binding_id = source_meta.get("binding_id").and_then(Value::as_str).unwrap_or("");
+    let table_id = source_meta.get("table_id").and_then(Value::as_str).unwrap_or("");
+    let record_id = source_meta.get("record_id").and_then(Value::as_str).unwrap_or("");
+    if binding_id.is_empty() || table_id.is_empty() || record_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(binding) = load_binding(db, binding_id)? else {
+        return Ok(None);
+    };
+    if !binding.writeback_enabled {
+        return Ok(None);
+    }
+    let app_token = source_meta
+        .get("app_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&binding.doc_token)
+        .to_string();
+    Ok(Some(WritebackTarget {
+        app_token,
+        table_id: table_id.to_string(),
+        record_id: record_id.to_string(),
+    }))
+}
+
+/// 认领池项后按项目开关回写飞书多维表（负责人 + 状态「处理中」），绝不阻塞或回滚本地认领。
+pub async fn maybe_writeback_claim(
+    hub: &Hub,
+    capsule_id: &str,
+    source_meta: &Value,
+    claimer_uid: &str,
+    claimer_name: &str,
+) -> Value {
+    let (target, claimer_open_id) = {
+        let db = hub.db();
+        let target = resolve_writeback_target(&db, source_meta).ok().flatten();
+        let oid: Option<String> = db
+            .query_row(
+                "SELECT open_id FROM feishu_member_bindings WHERE user_id=?1",
+                [claimer_uid],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        (target, oid)
+    };
+    let Some(target) = target else {
+        return json!({ "attempted": false });
+    };
+    let Some(api) = hub.feishu_api() else {
+        return json!({ "attempted": false, "reason": "未配置飞书应用" });
+    };
+
+    let res = perform_claim_writeback(
+        &api,
+        &target.app_token,
+        &target.table_id,
+        &target.record_id,
+        claimer_open_id.as_deref(),
+        claimer_name,
+    )
+    .await;
+
+    let report = match res {
+        Ok(()) => json!({ "attempted": true, "ok": true, "stage": "claim", "at": now_ms() }),
+        Err(msg) => json!({ "attempted": true, "ok": false, "stage": "claim", "error": msg, "at": now_ms() }),
+    };
+    record_last_writeback(hub, capsule_id, &report);
+    report
+}
+
+async fn perform_claim_writeback(
+    api: &FeishuBotApi,
+    app_token: &str,
+    table_id: &str,
+    record_id: &str,
+    claimer_open_id: Option<&str>,
+    claimer_name: &str,
+) -> Result<(), String> {
+    let fields_def = api
+        .list_bitable_fields(app_token, table_id)
+        .await
+        .map_err(|e| format!("读取多维表字段失败：{e}"))?;
+    let hint = BitableSchemaHint::from_fields(&fields_def);
+    let mut patch = Map::new();
+    if let Some((col, ftype)) = hint.assignee_field {
+        if ftype == 11 {
+            if let Some(oid) = claimer_open_id {
+                patch.insert(col, json!([{ "id": oid }]));
+            }
+        } else {
+            patch.insert(col, json!(claimer_name));
+        }
+    }
+    if let Some(col) = hint.status_field {
+        patch.insert(col, json!("处理中"));
+    }
+    if patch.is_empty() {
+        return Err("多维表缺少可回写的负责人/状态列".into());
+    }
+    api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
+        .await
+        .map_err(|e| format!("回写多维表失败：{e}"))
+}
+
+/// 胶囊标记 `done` 后按项目开关回写飞书多维表（状态「待验收」+ 可选解决说明）。
+pub async fn maybe_writeback_done(
+    hub: &Hub,
+    capsule_id: &str,
+    source_meta: &Value,
+    note: Option<&str>,
+) -> Value {
+    let target = {
+        let db = hub.db();
+        resolve_writeback_target(&db, source_meta).ok().flatten()
+    };
+    let Some(target) = target else {
+        return json!({ "attempted": false });
+    };
+    let Some(api) = hub.feishu_api() else {
+        return json!({ "attempted": false, "reason": "未配置飞书应用" });
+    };
+
+    let res = perform_done_writeback(
+        &api,
+        &target.app_token,
+        &target.table_id,
+        &target.record_id,
+        note,
+    )
+    .await;
+
+    let report = match res {
+        Ok(()) => json!({ "attempted": true, "ok": true, "stage": "done", "at": now_ms() }),
+        Err(msg) => json!({ "attempted": true, "ok": false, "stage": "done", "error": msg, "at": now_ms() }),
+    };
+    record_last_writeback(hub, capsule_id, &report);
+    report
+}
+
+async fn perform_done_writeback(
+    api: &FeishuBotApi,
+    app_token: &str,
+    table_id: &str,
+    record_id: &str,
+    note: Option<&str>,
+) -> Result<(), String> {
+    let fields_def = api
+        .list_bitable_fields(app_token, table_id)
+        .await
+        .map_err(|e| format!("读取多维表字段失败：{e}"))?;
+    let hint = BitableSchemaHint::from_fields(&fields_def);
+    let mut patch = Map::new();
+    if let Some(col) = hint.status_field {
+        patch.insert(col, json!("待验收"));
+    }
+    if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(col) = hint.note_field
+    {
+        patch.insert(col, json!(n));
+    }
+    if patch.is_empty() {
+        return Err("多维表缺少可回写的状态/备注列".into());
+    }
+    api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
+        .await
+        .map_err(|e| format!("回写多维表完成状态失败：{e}"))
+}
+
+fn record_last_writeback(hub: &Hub, capsule_id: &str, report: &Value) {
+    let db = hub.db();
+    let existing: Option<String> = db
+        .query_row("SELECT source_meta_json FROM capsules WHERE id=?1", [capsule_id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let mut obj = existing
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("last_writeback".into(), report.clone());
+    if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
+        let _ = db.execute(
+            "UPDATE capsules SET source_meta_json=?1 WHERE id=?2",
+            params![encoded, capsule_id],
+        );
+    }
+}
+
+// ---------------------------------------------------------------- 非开发提单流（写飞书源头 -> 同步入池/定向）
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedIntake {
+    pub project_hint: Option<String>,
+    pub kind_hint: &'static str,
+    pub text: String,
+}
+
+/// 解析非开发飞书群提单指令：
+/// - `#项目 提单 <描述>` / `#项目 报bug <描述>` / `#项目 需求 <描述>` / `#项目 /intake <描述>`
+/// - `提单 #项目 <描述>` / `/intake #项目 <描述>` / `报bug #项目 <描述>` / `需求 #项目 <描述>`
+/// - `提单 <描述>` / `/intake <描述>`
+fn strip_intake_kw(s: &str) -> Option<(&'static str, &str)> {
+    let low = s.to_lowercase();
+    for (prefix, kind) in [
+        ("/intake", "buglist"),
+        ("提单", "buglist"),
+        ("报bug", "buglist"),
+        ("提bug", "buglist"),
+        ("缺陷", "buglist"),
+        ("报缺陷", "buglist"),
+        ("提需求", "requirement"),
+        ("需求", "requirement"),
+    ] {
+        if low.starts_with(prefix) {
+            let rest = &s[prefix.len()..];
+            if rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('：')
+                || rest.starts_with(':')
+            {
+                return Some((
+                    kind,
+                    rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：'),
+                ));
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_intake_command(raw: &str) -> Option<ParsedIntake> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 形式 1：`#项目 提单 <描述>`
+    if let Some(after_hash) = trimmed.strip_prefix('#') {
+        let mut parts = after_hash.splitn(2, char::is_whitespace);
+        let proj = parts.next().map(str::trim).filter(|s| !s.is_empty())?;
+        let rest = parts.next().unwrap_or("").trim();
+        if let Some((kind, desc)) = strip_intake_kw(rest) {
+            return Some(ParsedIntake {
+                project_hint: Some(proj.to_string()),
+                kind_hint: kind,
+                text: desc.trim().to_string(),
+            });
+        }
+        return None;
+    }
+
+    // 形式 2：`提单 [#项目] <描述>`
+    let (kind, after_kw) = strip_intake_kw(trimmed)?;
+    if let Some(after_hash) = after_kw.strip_prefix('#') {
+        let mut parts = after_hash.splitn(2, char::is_whitespace);
+        let proj = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        let desc = parts.next().unwrap_or("").trim();
+        return Some(ParsedIntake {
+            project_hint: proj.map(str::to_string),
+            kind_hint: kind,
+            text: desc.to_string(),
+        });
+    }
+    Some(ParsedIntake {
+        project_hint: None,
+        kind_hint: kind,
+        text: after_kw.trim().to_string(),
+    })
+}
+
+#[derive(Debug)]
+pub struct IntakeOutcome {
+    pub capsule_no: i64,
+    pub project_name: String,
+    pub assigned_to_name: Option<String>,
+    pub source_url: String,
+    pub title: String,
+}
+
+#[derive(Debug)]
+pub enum IntakeError {
+    MissingDescription,
+    ProjectNotFound { hint: Option<String>, available: Vec<String> },
+    NoBitableBinding { project_name: String },
+    ReadOnlyFallback { project_name: String, form_url: String },
+    Failed(String),
+}
+
+/// 非开发群提单：先向项目绑定的飞书多维表写入正式源记录，再走同一条同步管线生成 `#H-xx` 胶囊或待认领池项。
+#[allow(clippy::too_many_arguments)]
+pub async fn create_intake_from_feishu(
+    hub: &Hub,
+    api: &FeishuBotApi,
+    parsed: &ParsedIntake,
+    reporter_open_id: &str,
+    reporter_name: &str,
+    assignee_open_id: Option<&str>,
+    assignee_name: Option<&str>,
+) -> Result<IntakeOutcome, IntakeError> {
+    if parsed.text.trim().is_empty() {
+        return Err(IntakeError::MissingDescription);
+    }
+
+    let (project_id, project_name, binding) = {
+        let db = hub.db();
+        let (pid, pname) = if let Some(ref hint) = parsed.project_hint {
+            match projects::find_project_by_hint(&db, hint).ok().flatten() {
+                Some(hit) => hit,
+                None => {
+                    let available = list_active_project_slugs(&db);
+                    return Err(IntakeError::ProjectNotFound {
+                        hint: Some(hint.clone()),
+                        available,
+                    });
+                }
+            }
+        } else {
+            // 未显式指定 #项目 时：若团队内恰有 1 个已绑定飞书多维表的活跃项目则自动选用
+            let mut st = db
+                .prepare(
+                    "SELECT DISTINCT p.id, p.name
+                     FROM hub_projects p
+                     JOIN hub_feishu_bindings b ON b.project_id = p.id
+                     WHERE p.archived_at IS NULL AND b.doc_type IN ('bitable','wiki')
+                     ORDER BY p.created_at ASC",
+                )
+                .map_err(|e| IntakeError::Failed(e.to_string()))?;
+            let hits: Vec<(String, String)> = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| IntakeError::Failed(e.to_string()))?
+                .filter_map(Result::ok)
+                .collect();
+            if hits.len() == 1 {
+                hits.into_iter().next().unwrap()
+            } else {
+                let available = list_active_project_slugs(&db);
+                return Err(IntakeError::ProjectNotFound { hint: None, available });
+            }
+        };
+
+        let mut st = db
+            .prepare(&format!(
+                "{BINDING_SELECT} WHERE project_id=?1 AND doc_type IN ('bitable','wiki')
+                 ORDER BY (kind=?2) DESC, created_at ASC LIMIT 1"
+            ))
+            .map_err(|e| IntakeError::Failed(e.to_string()))?;
+        let binding = st
+            .query_row(params![pid, parsed.kind_hint], BindingRecord::from_row)
+            .optional()
+            .map_err(|e| IntakeError::Failed(e.to_string()))?;
+        let Some(binding) = binding else {
+            return Err(IntakeError::NoBitableBinding { project_name: pname });
+        };
+        (pid, pname, binding)
+    };
+
+    let app_token = if binding.doc_type == "wiki" {
+        match api.resolve_wiki_node(&binding.doc_token).await {
+            Ok((obj_type, obj_token)) if obj_type == "bitable" => obj_token,
+            Ok(_) => {
+                return Err(IntakeError::NoBitableBinding { project_name });
+            }
+            Err(FeishuApiError::NotAllowed(_)) => {
+                return Err(IntakeError::ReadOnlyFallback {
+                    project_name,
+                    form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
+                });
+            }
+            Err(e) => return Err(IntakeError::Failed(format!("解析项目飞书知识库节点失败：{e}"))),
+        }
+    } else {
+        binding.doc_token.clone()
+    };
+
+    let (table_id, table_name) = if !binding.table_id.is_empty() {
+        (binding.table_id.clone(), binding.title.clone())
+    } else {
+        match api.list_bitable_tables(&app_token).await {
+            Ok(tables) => match tables.into_iter().next() {
+                Some(first) => first,
+                None => return Err(IntakeError::Failed("项目飞书多维表下没有子表".into())),
+            },
+            Err(FeishuApiError::NotAllowed(_)) => {
+                return Err(IntakeError::ReadOnlyFallback {
+                    project_name,
+                    form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
+                });
+            }
+            Err(e) => return Err(IntakeError::Failed(format!("读取多维表子表失败：{e}"))),
+        }
+    };
+
+    let fields_def = match api.list_bitable_fields(&app_token, &table_id).await {
+        Ok(f) => f,
+        Err(FeishuApiError::NotAllowed(_)) => {
+            return Err(IntakeError::ReadOnlyFallback {
+                project_name,
+                form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
+            });
+        }
+        Err(e) => return Err(IntakeError::Failed(format!("读取多维表字段失败：{e}"))),
+    };
+    let hint = BitableSchemaHint::from_fields(&fields_def);
+
+    let mut lines = parsed.text.lines().map(str::trim).filter(|s| !s.is_empty());
+    let first_line = lines.next().unwrap_or(parsed.text.trim());
+    let title: String = first_line.chars().take(72).collect();
+    let description = parsed.text.trim().to_string();
+
+    let mut fields = Map::new();
+    let title_col = hint.title_field.unwrap_or_else(|| "标题".into());
+    fields.insert(title_col, json!(title));
+    if let Some(desc_col) = hint.desc_field {
+        fields.insert(desc_col, json!(description));
+    }
+    if let Some(status_col) = hint.status_field {
+        fields.insert(status_col, json!("待处理"));
+    }
+    if let Some((rep_col, ftype)) = hint.reporter_field {
+        if ftype == 11 && !reporter_open_id.is_empty() {
+            fields.insert(rep_col, json!([{ "id": reporter_open_id }]));
+        } else if !reporter_name.is_empty() {
+            fields.insert(rep_col, json!(reporter_name));
+        }
+    }
+    if let Some((ass_col, ftype)) = hint.assignee_field
+        && let Some(aoid) = assignee_open_id.filter(|s| !s.is_empty())
+    {
+        if ftype == 11 {
+            fields.insert(ass_col, json!([{ "id": aoid }]));
+        } else if let Some(aname) = assignee_name.filter(|s| !s.is_empty()) {
+            fields.insert(ass_col, json!(aname));
+        }
+    }
+
+    let record_id = match api
+        .create_bitable_record(&app_token, &table_id, Value::Object(fields))
+        .await
+    {
+        Ok(rid) => rid,
+        Err(FeishuApiError::NotAllowed(_)) => {
+            return Err(IntakeError::ReadOnlyFallback {
+                project_name,
+                form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
+            });
+        }
+        Err(e) => return Err(IntakeError::Failed(format!("写入飞书多维表失败：{e}"))),
+    };
+
+    let ext_id = format!("{table_id}:{record_id}");
+    let source_url = build_item_source_url(
+        &binding.doc_url,
+        FeishuDocType::Bitable,
+        Some(&table_id),
+        FeishuItemSource::Record,
+        &ext_id,
+    );
+    let source_item = HubFeishuSourceItem {
+        source_kind: "feishu_record".into(),
+        source_ref: format!("{app_token}:{table_id}:{record_id}"),
+        source_url: source_url.clone(),
+        title: title.clone(),
+        body: format!("{description}\n\n- 提出人：{reporter_name}\n- 状态：待处理"),
+        table_id: Some(table_id),
+        table_name: Some(table_name),
+        record_id: Some(record_id.clone()),
+        assignee_open_ids: assignee_open_id
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        assignee_name: assignee_name.map(str::to_string),
+        reporter_name: (!reporter_name.is_empty()).then(|| reporter_name.to_string()),
+        priority: None,
+        feishu_status: Some("待处理".into()),
+        is_closed: false,
+    };
+
+    let summary = apply_source_items(
+        hub,
+        &project_id,
+        &binding.id,
+        &binding.title,
+        &app_token,
+        &[source_item],
+    )
+    .map_err(|e| IntakeError::Failed(e.1))?;
+
+    let capsule_id = summary.last_capsule_id.unwrap_or_default();
+    let capsule_no = summary.last_capsule_no.unwrap_or(0);
+    let assigned_to_name = {
+        let db = hub.db();
+        db.query_row(
+            "SELECT u.display_name FROM capsules c JOIN users u ON u.id = c.to_user WHERE c.id=?1",
+            [&capsule_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
+
+    Ok(IntakeOutcome {
+        capsule_no,
+        project_name,
+        assigned_to_name,
+        source_url,
+        title,
+    })
+}
+
+fn list_active_project_slugs(db: &Connection) -> Vec<String> {
+    let Ok(mut st) = db.prepare("SELECT slug, name FROM hub_projects WHERE archived_at IS NULL ORDER BY created_at ASC LIMIT 10") else {
+        return Vec::new();
+    };
+    st.query_map([], |r| Ok(format!("`#{}`（{}）", r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()
+        .map(|it| it.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- Webhook 触发与 2 分钟兜底轮询
+
+/// 收到飞书文档/多维表事件回调时，异步触发对应 `doc_token` 的项目源同步。
+pub fn trigger_sync_for_doc_token(hub: Hub, doc_token: String) {
+    if doc_token.is_empty() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let Some(api) = hub.feishu_api() else {
+            return;
+        };
+        let bindings: Vec<BindingRecord> = {
+            let db = hub.db();
+            let Ok(mut st) = db.prepare(&format!("{BINDING_SELECT} WHERE doc_token=?1")) else {
+                return;
+            };
+            st.query_map([&doc_token], BindingRecord::from_row)
+                .ok()
+                .map(|it| it.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        };
+        for b in bindings {
+            let _ = sync_binding_with_api(&hub, &b, &api).await;
+        }
+    });
+}
+
+/// 启动 2 分钟定时兜底轮询任务，同步所有 `poll_enabled=1` 的活跃项目飞书源。
+pub fn spawn_poll_loop(hub: Hub) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(POLL_INTERVAL_SECS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await; // 跳过启动即刻触发
+        loop {
+            tick.tick().await;
+            let Some(api) = hub.feishu_api() else {
+                continue;
+            };
+            let bindings: Vec<BindingRecord> = {
+                let db = hub.db();
+                let closed: bool = db
+                    .query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))
+                    .unwrap_or(false);
+                if closed {
+                    break;
+                }
+                let Ok(mut st) = db.prepare(&format!(
+                    "{BINDING_SELECT} WHERE poll_enabled=1 AND project_id IN (SELECT id FROM hub_projects WHERE archived_at IS NULL)"
+                )) else {
+                    continue;
+                };
+                st.query_map([], BindingRecord::from_row)
+                    .ok()
+                    .map(|it| it.filter_map(Result::ok).collect())
+                    .unwrap_or_default()
+            };
+            for b in bindings {
+                let _ = sync_binding_with_api(&hub, &b, &api).await;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        extract::Path as AxumPath,
+        http::HeaderMap,
+        routing::{get, post, put},
+    };
+    use devpulse_feishu::ws::InboundMessage;
+    use devpulse_feishu::{Brand, ChatKind, ChatPlace};
+    use std::sync::{Arc, Mutex};
+
+    fn auth_header(tok: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+        h
+    }
+
+    fn setup_team_with_project() -> (Hub, String, HeaderMap, HeaderMap, HeaderMap) {
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let db = hub.db();
+        db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
+        db.execute("INSERT INTO users VALUES ('alice','alice','爱丽丝','h','member',2,NULL)", []).unwrap();
+        db.execute("INSERT INTO users VALUES ('bob','bob','小博','h','member',3,NULL)", []).unwrap();
+        db.execute("INSERT INTO users VALUES ('charlie','charlie','局外人','h','member',4,NULL)", []).unwrap();
+        db.execute(
+            "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('alice','ou_alice','爱丽丝',1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('bob','ou_bob','小博',1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('charlie','ou_charlie','局外人',1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('proj_pay','pay','支付网关','private','owner',1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO hub_project_members VALUES ('proj_pay','owner','maintainer',1)", []).unwrap();
+        db.execute("INSERT INTO hub_project_members VALUES ('proj_pay','alice','developer',1)", []).unwrap();
+        db.execute("INSERT INTO hub_project_members VALUES ('proj_pay','bob','developer',1)", []).unwrap();
+        let t_alice = hub.issue_token(&db, "alice", None).unwrap();
+        let t_bob = hub.issue_token(&db, "bob", None).unwrap();
+        let t_charlie = hub.issue_token(&db, "charlie", None).unwrap();
+        drop(db);
+        (hub, "proj_pay".into(), auth_header(&t_alice), auth_header(&t_bob), auth_header(&t_charlie))
+    }
+
+    #[test]
+    fn legacy_capsules_not_null_to_user_migrates_losslessly_for_pool() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER);
+             CREATE TABLE invites (code TEXT PRIMARY KEY, created_by TEXT NOT NULL, role TEXT NOT NULL, max_uses INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
+             CREATE TABLE team_tasks (user_id TEXT NOT NULL, id TEXT NOT NULL, device TEXT, title TEXT NOT NULL, status TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, project_name TEXT, project_remote TEXT, last_activity_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (user_id, id));
+             CREATE TABLE feishu_dispatches (id TEXT PRIMARY KEY, target_user_id TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE capsules (
+               id TEXT PRIMARY KEY, no INTEGER NOT NULL UNIQUE, from_user TEXT NOT NULL, to_user TEXT NOT NULL,
+               title TEXT NOT NULL, body TEXT NOT NULL, project_remote TEXT, task_title TEXT, context_json TEXT,
+               status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE capsule_events (
+               id TEXT PRIMARY KEY, capsule_id TEXT NOT NULL REFERENCES capsules(id), user_id TEXT NOT NULL,
+               kind TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL
+             );
+             INSERT INTO users VALUES ('u1','alice','Alice','h','admin',1,NULL);
+             INSERT INTO users VALUES ('u2','bob','Bob','h','member',1,NULL);
+             INSERT INTO capsules VALUES ('cap_old',1,'u1','u2','历史胶囊','正文',NULL,NULL,NULL,'open',100,100);
+             INSERT INTO capsule_events VALUES ('ev_old','cap_old','u1','comment','老评论',101);",
+        )
+        .unwrap();
+
+        projects::ensure_project_migrations(&conn).unwrap();
+        ensure_m3_migrations(&mut conn).unwrap();
+        ensure_m3_migrations(&mut conn).unwrap(); // 幂等
+
+        // 历史胶囊与评论完整保留
+        let old_title: String = conn.query_row("SELECT title FROM capsules WHERE id='cap_old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old_title, "历史胶囊");
+        let old_ev: String = conn.query_row("SELECT body FROM capsule_events WHERE id='ev_old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old_ev, "老评论");
+
+        // 新插入 to_user=NULL, status='pool' 必须成功
+        conn.execute(
+            "INSERT INTO capsules(id,no,from_user,to_user,title,body,status,source_kind,source_ref,created_at,updated_at)
+             VALUES ('cap_pool',2,'feishu-sync',NULL,'待认领缺陷','','pool','feishu_record','app:tbl:rec1',200,200)",
+            [],
+        )
+        .unwrap();
+
+        let fk_violations: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk_violations, 0);
+    }
+
+    #[test]
+    fn feishu_source_sync_idempotent_assign_reassign_clear_and_close() {
+        let (hub, pid, _alice_h, _bob_h, _charlie_h) = setup_team_with_project();
+
+        let mk_item = |rec: &str, title: &str, open_ids: Vec<&str>, assignee_name: Option<&str>, closed: bool| HubFeishuSourceItem {
+            source_kind: "feishu_record".into(),
+            source_ref: format!("App1:tbl1:{rec}"),
+            source_url: format!("https://acme.feishu.cn/base/App1?table=tbl1&record={rec}"),
+            title: title.into(),
+            body: "详情".into(),
+            table_id: Some("tbl1".into()),
+            table_name: Some("缺陷单".into()),
+            record_id: Some(rec.into()),
+            assignee_open_ids: open_ids.into_iter().map(str::to_string).collect(),
+            assignee_name: assignee_name.map(str::to_string),
+            reporter_name: Some("产品小美".into()),
+            priority: Some("P1".into()),
+            feishu_status: Some(if closed { "已解决" } else { "待修复" }.into()),
+            is_closed: closed,
+        };
+
+        // 1. 首次同步：无负责人入池、未绑定/非项目成员入池（保留原名+未绑定标记）、已绑定项目成员直发定向胶囊、已关闭历史跳过
+        let batch1 = vec![
+            mk_item("r_pool", "无负责人 Bug", vec![], None, false),
+            mk_item("r_unbound", "未绑定研发 Bug", vec!["ou_stranger"], Some("外包张三"), false),
+            mk_item("r_unauth", "非项目成员 Bug", vec!["ou_charlie"], Some("局外人"), false),
+            mk_item("r_alice", "指派给爱丽丝", vec!["ou_alice"], Some("爱丽丝"), false),
+            mk_item("r_hist_closed", "历史已关闭", vec![], None, true),
+        ];
+        let s1 = apply_source_items(&hub, &pid, "bind_1", "支付缺陷表", "App1", &batch1).unwrap();
+        assert_eq!(s1.created_pool, 3);
+        assert_eq!(s1.created_directed, 1);
+        assert_eq!(s1.skipped_closed, 1);
+
+        // 校验未绑定与无权成员的 assignee_unbound=true 标记
+        {
+            let db = hub.db();
+            let meta_raw: String = db
+                .query_row("SELECT source_meta_json FROM capsules WHERE source_ref='App1:tbl1:r_unbound'", [], |r| r.get(0))
+                .unwrap();
+            let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+            assert_eq!(meta["assignee_unbound"], true);
+            assert_eq!(meta["assignee_name"], "外包张三");
+        }
+
+        // 2. 相同数据二次同步：严格幂等，零重复写
+        let s2 = apply_source_items(&hub, &pid, "bind_1", "支付缺陷表", "App1", &batch1).unwrap();
+        assert_eq!(s2.created_pool, 0);
+        assert_eq!(s2.created_directed, 0);
+        assert_eq!(s2.updated, 0);
+        assert_eq!(s2.reassigned, 0);
+
+        // 3. 飞书源头更新：
+        // - r_pool 补填负责人 Bob -> pool 升级为 open
+        // - r_alice 未接手状态下改派给 Bob -> 直接改派
+        let batch3 = vec![
+            mk_item("r_pool", "无负责人 Bug", vec!["ou_bob"], Some("小博"), false),
+            mk_item("r_alice", "指派给爱丽丝", vec!["ou_bob"], Some("小博"), false),
+        ];
+        let s3 = apply_source_items(&hub, &pid, "bind_1", "支付缺陷表", "App1", &batch3).unwrap();
+        assert_eq!(s3.reassigned, 2);
+        {
+            let db = hub.db();
+            let (to_u, st): (Option<String>, String) = db
+                .query_row("SELECT to_user, status FROM capsules WHERE source_ref='App1:tbl1:r_pool'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(to_u.as_deref(), Some("bob"));
+            assert_eq!(st, "open");
+        }
+
+        // 4. 飞书清空 r_pool（仍 open）负责人 -> 退回 pool；
+        //    先将 r_alice 置为 accepted（Bob 处理中），飞书改派给 Alice -> 不抢夺、保留 accepted、追加一条交接评论
+        hub.db()
+            .execute("UPDATE capsules SET status='accepted' WHERE source_ref='App1:tbl1:r_alice'", [])
+            .unwrap();
+        let batch4 = vec![
+            mk_item("r_pool", "无负责人 Bug", vec![], None, false),
+            mk_item("r_alice", "指派给爱丽丝", vec!["ou_alice"], Some("爱丽丝"), false),
+        ];
+        let s4 = apply_source_items(&hub, &pid, "bind_1", "支付缺陷表", "App1", &batch4).unwrap();
+        assert_eq!(s4.returned_to_pool, 1);
+        assert_eq!(s4.handover_notified, 1);
+        // 再次同步同一改派不重复刷交接评论
+        let s4_dup = apply_source_items(&hub, &pid, "bind_1", "支付缺陷表", "App1", &batch4).unwrap();
+        assert_eq!(s4_dup.handover_notified, 0);
+        {
+            let db = hub.db();
+            let (to_pool, st_pool): (Option<String>, String) = db
+                .query_row("SELECT to_user, status FROM capsules WHERE source_ref='App1:tbl1:r_pool'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert!(to_pool.is_none());
+            assert_eq!(st_pool, "pool");
+            let (to_acc, st_acc): (Option<String>, String) = db
+                .query_row("SELECT to_user, status FROM capsules WHERE source_ref='App1:tbl1:r_alice'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(to_acc.as_deref(), Some("bob"));
+            assert_eq!(st_acc, "accepted");
+        }
+
+        // 5. 飞书状态变为已解决 -> 自动收敛为 done
+        let batch5 = vec![mk_item("r_alice", "指派给爱丽丝", vec!["ou_alice"], Some("爱丽丝"), true)];
+        let s5 = apply_source_items(&hub, &pid, "bind_1", "支付缺陷表", "App1", &batch5).unwrap();
+        assert_eq!(s5.closed, 1);
+        let st_done: String = hub
+            .db()
+            .query_row("SELECT status FROM capsules WHERE source_ref='App1:tbl1:r_alice'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st_done, "done");
+    }
+
+    #[tokio::test]
+    async fn concurrent_pool_claim_strictly_one_winner_and_one_409_conflict() {
+        let (hub, pid, alice_h, bob_h, charlie_h) = setup_team_with_project();
+        let item = HubFeishuSourceItem {
+            source_kind: "feishu_record".into(),
+            source_ref: "App1:tbl1:r_race".into(),
+            source_url: "https://acme.feishu.cn/base/App1?table=tbl1&record=r_race".into(),
+            title: "高并发抢单测试".into(),
+            body: "只允许一人认领成功".into(),
+            table_id: Some("tbl1".into()),
+            table_name: Some("缺陷单".into()),
+            record_id: Some("r_race".into()),
+            assignee_open_ids: vec![],
+            assignee_name: None,
+            reporter_name: Some("测试".into()),
+            priority: Some("P0".into()),
+            feishu_status: Some("待处理".into()),
+            is_closed: false,
+        };
+        let summary = apply_source_items(&hub, &pid, "bind_1", "缺陷单", "App1", &[item]).unwrap();
+        let cap_id = summary.last_capsule_id.unwrap();
+
+        // 非项目成员 Charlie 访问待认领池与认领均被 403 拦截
+        let list_forbid = crate::list_capsules(
+            State(hub.clone()),
+            charlie_h.clone(),
+            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()) }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(list_forbid.0, StatusCode::FORBIDDEN);
+        let claim_forbid = crate::claim_capsule(State(hub.clone()), charlie_h, Path(cap_id.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(claim_forbid.0, StatusCode::FORBIDDEN);
+
+        // Alice 与 Bob 并发双抢同一池项 -> 严格 1 胜 1 个 409 CONFLICT
+        let h1 = hub.clone();
+        let h2 = hub.clone();
+        let id1 = cap_id.clone();
+        let id2 = cap_id.clone();
+        let t1 = tokio::spawn(async move { crate::claim_capsule(State(h1), alice_h, Path(id1)).await });
+        let t2 = tokio::spawn(async move { crate::claim_capsule(State(h2), bob_h, Path(id2)).await });
+        let (r1, r2) = tokio::join!(t1, t2);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        match (r1, r2) {
+            (Ok(win), Err(lose)) | (Err(lose), Ok(win)) => {
+                assert_eq!(win["capsule"]["status"], "accepted");
+                assert!(win["capsule"]["claimed_at"].as_i64().is_some());
+                assert_eq!(lose.0, StatusCode::CONFLICT);
+            }
+            other => panic!("期望严格 1 胜 1 败(409)，实际：{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_dev_intake_writes_feishu_bitable_and_claim_done_writeback_roundtrip() {
+        assert_eq!(
+            parse_intake_command("#pay 提单 支付宝回调超时"),
+            Some(ParsedIntake { project_hint: Some("pay".into()), kind_hint: "buglist", text: "支付宝回调超时".into() })
+        );
+        assert_eq!(
+            parse_intake_command("报bug #pay 订单号重复"),
+            Some(ParsedIntake { project_hint: Some("pay".into()), kind_hint: "buglist", text: "订单号重复".into() })
+        );
+
+        let created_records = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let updated_records = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sent_cards = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let readonly_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let cr = created_records.clone();
+        let ur = updated_records.clone();
+        let sc = sent_cards.clone();
+        let ro = readonly_mode.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code": 0, "tenant_access_token": "tok_mock", "expire": 7200})) }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"field_name": "标题", "type": 1},
+                                {"field_name": "描述", "type": 1},
+                                {"field_name": "状态", "type": 3},
+                                {"field_name": "负责人", "type": 11},
+                                {"field_name": "提出人", "type": 1},
+                                {"field_name": "处理说明", "type": 1}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records",
+                post(move |Json(body): Json<Value>| {
+                    let cr = cr.clone();
+                    let ro = ro.clone();
+                    async move {
+                        if ro.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Json(json!({"code": 99991672, "msg": "no write permission"}));
+                        }
+                        cr.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {"record": {"record_id": "rec_intake_1"}}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records/{rid}",
+                put(move |AxumPath((_app, _tbl, rid)): AxumPath<(String, String, String)>, Json(body): Json<Value>| {
+                    let ur = ur.clone();
+                    async move {
+                        ur.lock().unwrap().push(json!({"record_id": rid, "body": body}));
+                        Json(json!({"code": 0, "data": {"record": {"record_id": rid}}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reactions",
+                post(|| async { Json(json!({"code": 0, "data": {"reaction_id": "rx_1"}})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reply",
+                post(move |Json(body): Json<Value>| {
+                    let sc = sc.clone();
+                    async move {
+                        sc.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {"message_id": "om_receipt_1"}}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let (hub, pid, alice_h, _bob_h, _charlie_h) = setup_team_with_project();
+        let api = FeishuBotApi::with_base("cli_mock", "sec_mock", Brand::Feishu, format!("http://{addr}"));
+        hub.bot.set_api_for_test(api.clone());
+
+        // 为支付网关项目绑定飞书多维表并开启回写 + 配置只读降级收集表链接
+        let now = now_ms();
+        hub.db()
+            .execute(
+                "INSERT INTO hub_feishu_bindings
+                 (id, project_id, doc_url, doc_type, doc_token, table_id, kind, title, intake_form_url, writeback_enabled, poll_enabled, created_by, created_at, updated_at)
+                 VALUES ('bind_pay',?1,'https://acme.feishu.cn/base/AppPay?table=tblPay','bitable','AppPay','tblPay','buglist','支付缺陷表','https://acme.feishu.cn/share/base/form/shrcnPay',1,1,'owner',?2,?2)",
+                params![pid, now],
+            )
+            .unwrap();
+
+        // 1. 非开发（无 DevPulse 账号！）在飞书群 @机器人 #pay 提单
+        let non_dev_msg = InboundMessage {
+            event_id: "ev_pm_1".into(),
+            message_id: "om_pm_1".into(),
+            parent_id: None,
+            place: ChatPlace { id: "oc_biz".into(), kind: ChatKind::Group, name: Some("产品反馈群".into()) },
+            sender_open_id: "ou_pm_no_account".into(),
+            sender_name: Some("产品小美".into()),
+            sender_type: "user".into(),
+            from_self: false,
+            text: "#pay 提单 支付宝回调偶发 500 导致重复扣款".into(),
+            mentions_bot: true,
+            reply_to_bot: false,
+            other_mentions: vec![],
+            create_time_ms: now_ms(),
+        };
+        crate::feishu_bot::handle_hub_message_for_test(&hub, &api, non_dev_msg).await;
+
+        // 验证先写入飞书多维表
+        {
+            let recs = created_records.lock().unwrap();
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0]["fields"]["标题"], "支付宝回调偶发 500 导致重复扣款");
+            assert_eq!(recs[0]["fields"]["状态"], "待处理");
+            assert_eq!(recs[0]["fields"]["提出人"], "产品小美");
+        }
+        // 验证群里收到绿色回执卡片
+        assert_eq!(sent_cards.lock().unwrap().len(), 1);
+
+        // 2. 研发 Alice 查看项目待认领池 -> 看到刚入库的 #H-1
+        let pool = crate::list_capsules(
+            State(hub.clone()),
+            alice_h.clone(),
+            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()) }),
+        )
+        .await
+        .unwrap();
+        let list = pool["capsules"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let cap_id = list[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(list[0]["status"], "pool");
+        assert!(list[0]["to_user"].is_null());
+
+        // 3. Alice 原子认领 -> 触发回写飞书（负责人=[ou_alice] + 状态=处理中）
+        let claimed = crate::claim_capsule(State(hub.clone()), alice_h.clone(), Path(cap_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(claimed["writeback"]["ok"], true);
+        {
+            let ups = updated_records.lock().unwrap();
+            assert_eq!(ups.len(), 1);
+            assert_eq!(ups[0]["record_id"], "rec_intake_1");
+            assert_eq!(ups[0]["body"]["fields"]["负责人"][0]["id"], "ou_alice");
+            assert_eq!(ups[0]["body"]["fields"]["状态"], "处理中");
+        }
+
+        // 4. Alice 标记完成并填写解决说明 -> 触发回写飞书（状态=待验收 + 处理说明）
+        let done_res = crate::capsule_status(
+            State(hub.clone()),
+            alice_h,
+            Path(cap_id),
+            Json(crate::StatusReq {
+                status: "done".into(),
+                note: Some("已加分布式幂等锁并回归通过".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done_res["writeback"]["ok"], true);
+        {
+            let ups = updated_records.lock().unwrap();
+            assert_eq!(ups.len(), 2);
+            assert_eq!(ups[1]["body"]["fields"]["状态"], "待验收");
+            assert_eq!(ups[1]["body"]["fields"]["处理说明"], "已加分布式幂等锁并回归通过");
+        }
+
+        // 5. 只读应用权限降级：返回收集表链接（ReadOnlyFallback）
+        readonly_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ro_intake = parse_intake_command("#pay 提单 测试只读降级").unwrap();
+        let err = create_intake_from_feishu(&hub, &api, &ro_intake, "ou_pm_2", "测试同学", None, None)
+            .await
+            .unwrap_err();
+        match err {
+            IntakeError::ReadOnlyFallback { form_url, .. } => {
+                assert_eq!(form_url, "https://acme.feishu.cn/share/base/form/shrcnPay");
+            }
+            other => panic!("期望 ReadOnlyFallback，实际：{other:?}"),
+        }
+
+        srv.abort();
+        let _ = srv.await;
+    }
+}

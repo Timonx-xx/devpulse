@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
   errText,
   onHubEvent,
   timeAgo,
+  type FeishuDocKind,
+  type HubFeishuBinding,
   type HubProject,
   type HubProjectMember,
   type HubSpaceState,
@@ -591,9 +594,10 @@ function TeamHome({
   const [refreshing, setRefreshing] = useState(false);
   const [streamMode, setStreamMode] = useState<HubStreamStatus["mode"]>("reconnecting");
 
-  // 项目新建与成员弹窗
+  // 项目新建、成员与飞书源弹窗
   const [showNewProj, setShowNewProj] = useState(false);
   const [membersModalProj, setMembersModalProj] = useState<HubProject | null>(null);
+  const [feishuModalProj, setFeishuModalProj] = useState<HubProject | null>(null);
 
   // 邀请码生成表单状态（含预授权项目）
   const [inviteRole, setInviteRole] = useState<"member" | "admin">("member");
@@ -1045,6 +1049,11 @@ function TeamHome({
                             </button>
                           )}
                           {(canUse || isAdmin) && (
+                            <button className="btn small" onClick={() => setFeishuModalProj(hp)}>
+                              <Icon name="file" size={13} />飞书源
+                            </button>
+                          )}
+                          {(canUse || isAdmin) && (
                             <button className="btn small" onClick={() => setMembersModalProj(hp)}>
                               <Icon name="team" size={13} />{canManage ? "成员权限" : "查看成员"}
                             </button>
@@ -1477,6 +1486,15 @@ function TeamHome({
           }}
         />
       )}
+
+      {feishuModalProj && (
+        <ProjectFeishuBindingsDialog
+          spaceId={spaceId}
+          project={feishuModalProj}
+          canManage={isAdmin || feishuModalProj.my_role === "maintainer"}
+          onClose={() => setFeishuModalProj(null)}
+        />
+      )}
     </div>
   );
 }
@@ -1704,6 +1722,258 @@ function ProjectMembersDialog({
                   </button>
                 </div>
               )}
+            </div>
+          ))}
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+function ProjectFeishuBindingsDialog({
+  spaceId,
+  project,
+  canManage,
+  onClose,
+}: {
+  spaceId: string;
+  project: HubProject;
+  canManage: boolean;
+  onClose: () => void;
+}) {
+  const [bindings, setBindings] = useState<HubFeishuBinding[]>([]);
+  const [docUrl, setDocUrl] = useState("");
+  const [kind, setKind] = useState<FeishuDocKind>("buglist");
+  const [title, setTitle] = useState("");
+  const [intakeFormUrl, setIntakeFormUrl] = useState("");
+  const [writeback, setWriteback] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+
+  const loadBindings = async () => {
+    try {
+      const r = await api.hub("GET", `/api/projects/${project.id}/feishu-bindings`, undefined, spaceId);
+      setBindings(r.bindings ?? []);
+    } catch (e) {
+      toastError(e, "读取项目飞书源失败");
+    }
+  };
+
+  useEffect(() => {
+    loadBindings();
+  }, [project.id]);
+
+  const addBinding = async () => {
+    if (!docUrl.trim() || busy) return;
+    setBusy(true);
+    try {
+      await api.hub(
+        "POST",
+        `/api/projects/${project.id}/feishu-bindings`,
+        {
+          doc_url: docUrl.trim(),
+          kind,
+          title: title.trim() || null,
+          intake_form_url: intakeFormUrl.trim() || null,
+          writeback_enabled: writeback,
+          poll_enabled: true,
+        },
+        spaceId,
+      );
+      setDocUrl("");
+      setTitle("");
+      setIntakeFormUrl("");
+      toast("已绑定项目飞书源", "点击「立即同步」即可将未指派事项拉入项目待认领池", "success");
+      await loadBindings();
+    } catch (e) {
+      toastError(e, "绑定飞书源失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const syncNow = async (b: HubFeishuBinding) => {
+    if (syncingId) return;
+    setSyncingId(b.id);
+    try {
+      const r = await api.hub("POST", `/api/projects/${project.id}/feishu-bindings/${b.id}/sync`, {}, spaceId);
+      const s = r.summary ?? {};
+      toast(
+        `同步完成 · ${b.title}`,
+        `拉取 ${s.fetched_items ?? 0} 条：定向 +${s.created_directed ?? 0}，入待认领池 +${s.created_pool ?? 0}，改派 ${s.reassigned ?? 0}，关闭收敛 ${s.closed ?? 0}`,
+        "success",
+      );
+      await loadBindings();
+    } catch (e) {
+      toastError(e, "同步飞书源失败");
+      await loadBindings();
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const toggleWriteback = async (b: HubFeishuBinding) => {
+    setBusy(true);
+    try {
+      await api.hub(
+        "PUT",
+        `/api/projects/${project.id}/feishu-bindings/${b.id}`,
+        { writeback_enabled: !b.writeback_enabled },
+        spaceId,
+      );
+      toast(b.writeback_enabled ? "已关闭状态回写" : "已开启认领/完成回写飞书", b.title, "info");
+      await loadBindings();
+    } catch (e) {
+      toastError(e, "更新回写开关失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeBinding = async (b: HubFeishuBinding) => {
+    const ok = await confirmDialog(`解绑飞书源「${b.title}」`, <p>解绑后不再同步该文档新增事项，已生成的历史胶囊保留。</p>, {
+      okText: "解绑",
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await api.hub("DELETE", `/api/projects/${project.id}/feishu-bindings/${b.id}`, undefined, spaceId);
+      toast("已解绑飞书源", b.title, "info");
+      await loadBindings();
+    } catch (e) {
+      toastError(e, "解绑失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const intakeGuide = [
+    `【${project.name} 非开发提单指引（无需 DevPulse 账号）】`,
+    `1. 飞书群内直接发送：@机器人 #${project.slug} 提单 <问题描述>（同时 @某研发 可直接指派，未 @ 则进入项目待认领池）`,
+    ...bindings
+      .filter((b) => b.intake_form_url)
+      .map((b) => `2. 飞书收集表直填（${b.title}）：${b.intake_form_url}`),
+  ].join("\n");
+
+  return (
+    <Dialog
+      title={`项目飞书源与提单流 · ${project.name}`}
+      wide
+      onClose={onClose}
+      actions={
+        <>
+          <button
+            className="btn small"
+            onClick={() => copyText(intakeGuide, "已复制非开发提单指引", "可直接发给产品 / 测试 / 运营群")}
+          >
+            <Icon name="copy" size={13} />复制非开发提单指引
+          </button>
+          <div className="spacer" />
+          <button className="btn" onClick={onClose}>完成</button>
+        </>
+      }
+    >
+      <div className="banner info" style={{ marginBottom: 12 }}>
+        <Icon name="file" />
+        <span className="banner-t">
+          飞书多维表/文档是业务指派唯一真相源：已填负责人直发 <b>#H 胶囊</b>，未填或未绑定负责人自动进入项目 <b>待认领池</b>；非开发同事无需 DevPulse 账号，在群里发 <code>@机器人 #{project.slug} 提单 &lt;描述&gt;</code> 即可先写飞书多维表再同步入池。
+        </span>
+      </div>
+
+      {canManage && (
+        <div className="card" style={{ padding: 12, marginBottom: 12 }}>
+          <div className="team-form-grid">
+            <label className="field">
+              <span>飞书文档 / 多维表链接</span>
+              <input
+                className="input"
+                value={docUrl}
+                onChange={(e) => setDocUrl(e.target.value)}
+                placeholder="https://xxx.feishu.cn/base/... 或 /docx/... 或 /wiki/..."
+              />
+            </label>
+            <label className="field">
+              <span>类型</span>
+              <Select
+                block
+                label="类型"
+                value={kind}
+                onChange={(v) => setKind(v as FeishuDocKind)}
+                options={[
+                  { value: "buglist", label: "缺陷单 (buglist)" },
+                  { value: "requirement", label: "需求池 (requirement)" },
+                  { value: "doc", label: "云文档评论 (doc)" },
+                ]}
+              />
+            </label>
+          </div>
+          <div className="team-form-grid" style={{ marginTop: 8 }}>
+            <label className="field">
+              <span>自定义名称（选填）</span>
+              <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="如：支付网关缺陷单" />
+            </label>
+            <label className="field">
+              <span>飞书收集表链接（选填，只读权限降级指引）</span>
+              <input
+                className="input"
+                value={intakeFormUrl}
+                onChange={(e) => setIntakeFormUrl(e.target.value)}
+                placeholder="https://xxx.feishu.cn/share/base/form/..."
+              />
+            </label>
+          </div>
+          <div className="row-flex" style={{ marginTop: 10 }}>
+            <label className="small">
+              <input type="checkbox" checked={writeback} onChange={(e) => setWriteback(e.target.checked)} />{" "}
+              开启认领/完成状态回写飞书多维表（需应用具备多维表写权限）
+            </label>
+            <div className="spacer" />
+            <button className="btn primary small" disabled={busy || !docUrl.trim()} onClick={addBinding}>
+              <Icon name="plus" size={13} />绑定飞书源
+            </button>
+          </div>
+        </div>
+      )}
+
+      {bindings.length === 0 ? (
+        <p className="muted small">该项目尚未绑定飞书多维表或云文档。</p>
+      ) : (
+        <div className="list">
+          {bindings.map((b) => (
+            <div key={b.id} className="team-proj-item">
+              <div className="team-proj-main">
+                <div className="team-proj-head">
+                  <Icon name="file" size={14} />
+                  <b>{b.title}</b>
+                  <span className="pill">{b.doc_type}</span>
+                  <span className="pill">{b.kind}</span>
+                  {b.writeback_enabled && <span className="pill team-st-ok">已开回写</span>}
+                </div>
+                <div className="team-proj-meta muted small">
+                  <span>{b.last_synced_at ? `上次同步：${timeAgo(b.last_synced_at)}` : "尚未同步"}</span>
+                  {b.last_error && <span className="err">{b.last_error}</span>}
+                </div>
+              </div>
+              <div className="team-proj-acts">
+                <button className="link small" onClick={() => openUrl(b.doc_url).catch(toastError)}>原文</button>
+                {b.intake_form_url && (
+                  <button className="link small" onClick={() => openUrl(b.intake_form_url!).catch(toastError)}>收集表</button>
+                )}
+                <button className="btn small" disabled={syncingId === b.id} onClick={() => syncNow(b)}>
+                  <Icon name="refresh" size={12} />{syncingId === b.id ? "同步中…" : "立即同步"}
+                </button>
+                {canManage && (
+                  <>
+                    <button className="btn small" disabled={busy} onClick={() => toggleWriteback(b)}>
+                      {b.writeback_enabled ? "关回写" : "开回写"}
+                    </button>
+                    <button className="link small danger" disabled={busy} onClick={() => removeBinding(b)}>
+                      解绑
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           ))}
         </div>

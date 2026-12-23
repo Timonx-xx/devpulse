@@ -971,6 +971,9 @@ pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: B
     for (uid, seq) in pushed {
         hub.stream.notify_user_event(&uid, seq);
     }
+    if let Some(tok) = doc_token.filter(|s| !s.is_empty()) {
+        crate::feishu_sync::trigger_sync_for_doc_token(hub.clone(), tok.to_string());
+    }
     Ok(Json(json!({ "ok": true, "duplicate": false, "routed": routed })))
 }
 
