@@ -123,6 +123,35 @@ export interface HubSpaceState {
   share_tasks: boolean;
   user: any;
 }
+export interface HubStreamStatus {
+  space_id: string;
+  mode: "sse" | "polling" | "reconnecting" | "disconnected" | "expired" | string;
+  connected: boolean;
+  last_seq: number;
+  error: string | null;
+}
+export type HubEventPayload =
+  | {
+      kind: "event";
+      space_id: string;
+      space_name: string;
+      event: { seq: number; kind: string; ref_id: string | null; title: string; body: string; created_at: number };
+    }
+  | {
+      kind: "signal";
+      space_id: string;
+      topic: "tasks.updated" | "projects.updated" | "contacts.updated" | "kb.updated" | string;
+      project_ids: string[];
+      actor_id: string;
+    }
+  | {
+      kind: "stream_status";
+      space_id: string;
+      mode: HubStreamStatus["mode"];
+      connected: boolean;
+      last_seq: number;
+      error: string | null;
+    };
 export interface HubProject {
   id: string;
   slug: string;
@@ -703,6 +732,7 @@ export const api = {
   syncDisable: () => invoke<void>("sync_disable"),
   syncNow: () => invoke<SyncReport | null>("sync_now"),
   hubSpaces: () => invoke<HubSpaceState[]>("hub_spaces"),
+  hubStreamStatus: () => invoke<HubStreamStatus[]>("hub_stream_status"),
   hubShareTasks: (enabled: boolean, spaceId?: string | null) =>
     invoke<void>("hub_share_tasks", { enabled, spaceId: spaceId ?? null }),
   hubState: (spaceId?: string | null) => invoke<HubState>("hub_state", { spaceId: spaceId ?? null }),
@@ -785,6 +815,10 @@ export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn>
 
 export function onKbQaEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {
   return listen<KbQaEvent>("dp-kb-qa", (ev) => cb(ev.payload));
+}
+
+export function onHubEvent(cb: (e: HubEventPayload) => void): Promise<UnlistenFn> {
+  return listen<HubEventPayload>("dp-hub-event", (ev) => cb(ev.payload));
 }
 
 export function errText(e: unknown): string {

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   api,
   errText,
+  onHubEvent,
   sameRemoteUrl,
   timeAgo,
   type CapsuleContext,
@@ -216,8 +217,25 @@ export function CapsulesPage() {
   useEffect(() => {
     if (!connected || !spaceId || box === "local") return;
     loadHub(box, projectFilter);
-    const t = setInterval(() => loadHub(box, projectFilter), 5000);
-    return () => clearInterval(t);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => loadHub(box, projectFilter), 150);
+    };
+    const un = onHubEvent((ev) => {
+      if (ev.space_id !== spaceId) return;
+      if (
+        (ev.kind === "event" && ev.event.kind.startsWith("capsule")) ||
+        (ev.kind === "signal" && ev.topic === "projects.updated") ||
+        (ev.kind === "stream_status" && ev.mode === "sse")
+      ) {
+        schedule();
+      }
+    });
+    return () => {
+      clearTimeout(timer);
+      un.then((f) => f());
+    };
   }, [connected, spaceId, box, projectFilter]);
 
   const addLocalCapsule = (entry: Omit<LocalCapsule, "id" | "no" | "created_at" | "updated_at">) => {
@@ -966,6 +984,15 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   const load = () => api.hub("GET", `/api/capsules/${id}`, undefined, spaceId).then(setData).catch((e) => toastError(e));
   useEffect(() => {
     load();
+    if (!spaceId) return;
+    const un = onHubEvent((ev) => {
+      if (ev.space_id === spaceId && ev.kind === "event" && ev.event.ref_id === id) {
+        load();
+      }
+    });
+    return () => {
+      un.then((f) => f());
+    };
   }, [id, spaceId]);
 
   const c = data?.capsule ?? null;

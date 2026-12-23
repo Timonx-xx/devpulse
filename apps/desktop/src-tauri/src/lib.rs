@@ -24,6 +24,8 @@ pub struct AppState {
     default_data_dir: PathBuf,
     from_env: bool,
     hub: hub::HubClient,
+    hub_sync: Arc<hub::HubSyncScheduler>,
+    hub_streams: Arc<hub::HubStreamManager>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -549,12 +551,16 @@ async fn update_task(app: tauri::AppHandle, st: State<'_, AppState>, id: String,
     }
     .map_err(err)?;
     let _ = app.emit("dp-event", EngineEvent::TaskUpdated { task: t.clone() });
+    st.hub_sync.trigger(Some(&t.space_id));
     Ok(t)
 }
 
 #[tauri::command]
 async fn delete_task(st: State<'_, AppState>, id: String) -> CmdResult<Option<String>> {
-    st.engine.delete_task(&id).await.map_err(err)
+    let space_id = store(&st).get_task(&id).ok().map(|t| t.space_id);
+    let res = st.engine.delete_task(&id).await.map_err(err)?;
+    st.hub_sync.trigger(space_id.as_deref());
+    Ok(res)
 }
 
 #[tauri::command]
@@ -685,12 +691,24 @@ fn hub_spaces(st: State<'_, AppState>) -> Vec<hub::HubSpaceState> {
 }
 
 #[tauri::command]
+fn hub_stream_status(st: State<'_, AppState>) -> Vec<hub::HubStreamStatus> {
+    st.hub_streams.statuses()
+}
+
+#[tauri::command]
 fn hub_share_tasks(st: State<'_, AppState>, enabled: bool, space_id: Option<String>) -> CmdResult<()> {
-    let mut s = store(&st);
-    let Some(sid) = st.hub.resolve_space_id(&s, space_id.as_deref()) else {
-        return Err("尚未连接团队中心".into());
+    let sid = {
+        let mut s = store(&st);
+        let Some(sid) = st.hub.resolve_space_id(&s, space_id.as_deref()) else {
+            return Err("尚未连接团队中心".into());
+        };
+        st.hub.set_share_tasks(&mut s, &sid, enabled)?;
+        sid
     };
-    st.hub.set_share_tasks(&mut s, &sid, enabled)
+    if enabled {
+        st.hub_sync.trigger(Some(&sid));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -723,10 +741,13 @@ async fn hub_auth(st: State<'_, AppState>, url: String, kind: String, body: Valu
             .map_err(err)?;
         st.hub
             .set_session(&mut s, &sp.id, Some(&clean_url), Some(&res.token), Some(&res.user))?;
+        let _ = s.hub_cursor_clear(&sp.id);
         let _ = s.meta_set("hub_active_space_id", Some(&sp.id));
         sp
     };
     let _ = st.hub.sync_space_projects(&st.engine, &space.id).await;
+    st.hub_streams.reconcile_now();
+    st.hub_sync.trigger(Some(&space.id));
     let s = store(&st);
     st.hub
         .list_spaces(&s)
@@ -744,11 +765,13 @@ async fn hub_logout(st: State<'_, AppState>, space_id: Option<String>, remove_sp
         };
         let cred = st.hub.token_for(&s, &sid)?;
         st.hub.set_session(&mut s, &sid, None, None, None)?;
+        let _ = s.hub_cursor_clear(&sid);
         if remove_space.unwrap_or(false) {
             let _ = s.remove_team_space(&sid);
         }
         (sid, cred)
     };
+    st.hub_streams.reconcile_now();
     if let Some((url, token)) = cred {
         st.hub
             .request(&url, &token, "POST", "/api/logout", None)
@@ -789,10 +812,13 @@ async fn hub_request(
         let mut s = store(&st);
         if st.hub.token_for(&s, &sid)?.as_ref().map(|(_, t)| t) == Some(&token) {
             st.hub.set_session(&mut s, &sid, None, None, None)?;
+            let _ = s.hub_cursor_clear(&sid);
             if is_team_exit {
                 let _ = s.remove_team_space(&sid);
             }
         }
+        drop(s);
+        st.hub_streams.reconcile_now();
     } else if result.is_ok() && method.eq_ignore_ascii_case("PUT") && path == "/api/team" {
         if let Some(new_name) = result.as_ref().ok().and_then(|v| v.get("name")).and_then(Value::as_str) {
             let mut s = store(&st);
@@ -887,8 +913,10 @@ pub fn run() {
             let handle = app.handle().clone();
             let bot_slot: Arc<OnceLock<feishu::BotHandle>> = Arc::new(OnceLock::new());
             let bridge_slot: Arc<OnceLock<Arc<hub::HubDispatchBridge>>> = Arc::new(OnceLock::new());
+            let sync_slot: Arc<OnceLock<Arc<hub::HubSyncScheduler>>> = Arc::new(OnceLock::new());
             let bot_slot_ev = bot_slot.clone();
             let bridge_slot_ev = bridge_slot.clone();
+            let sync_slot_ev = sync_slot.clone();
             let engine = Engine::new(
                 store,
                 data_dir.clone(),
@@ -898,6 +926,18 @@ pub fn run() {
                     }
                     if let Some(bridge) = bridge_slot_ev.get() {
                         bridge.on_engine_event(&e);
+                    }
+                    if let Some(sched) = sync_slot_ev.get() {
+                        match &e {
+                            EngineEvent::TaskUpdated { task } => sched.trigger(Some(&task.space_id)),
+                            EngineEvent::TaskRemoved { .. } => sched.trigger(None),
+                            EngineEvent::TurnUpdated { turn, .. }
+                                if turn.started_at.is_some() || turn.ended_at.is_some() =>
+                            {
+                                sched.trigger(None);
+                            }
+                            _ => {}
+                        }
                     }
                     on_engine_event(&handle, e);
                 }),
@@ -923,8 +963,17 @@ pub fn run() {
             }
             let hub_bridge = hub::HubDispatchBridge::new(engine.clone(), hub.clone());
             let _ = bridge_slot.set(hub_bridge.clone());
-            hub_bridge.spawn_poll();
-            hub::spawn_sync(engine.clone(), hub.clone());
+            hub_bridge.clone().spawn_poll();
+            let hub_sync = hub::HubSyncScheduler::new(engine.clone(), hub.clone());
+            let _ = sync_slot.set(hub_sync.clone());
+            hub_sync.clone().spawn();
+            let hub_streams = hub::HubStreamManager::new(
+                app.handle().clone(),
+                engine.clone(),
+                hub.clone(),
+                hub_bridge,
+            );
+            hub_streams.clone().spawn();
             let github: sync::Handle = Arc::new(devpulse_runner::sync::GithubSync::new(engine.store().clone(), &data_dir));
             sync::spawn_loop(app.handle().clone(), github.clone());
             app.manage(github);
@@ -939,6 +988,8 @@ pub fn run() {
                 default_data_dir: resolved.default_dir,
                 from_env: resolved.from_env,
                 hub,
+                hub_sync,
+                hub_streams,
             });
             Ok(())
         })
@@ -1005,6 +1056,7 @@ pub fn run() {
             git_op,
             git_commit_diff,
             hub_spaces,
+            hub_stream_status,
             hub_state,
             hub_share_tasks,
             hub_auth,

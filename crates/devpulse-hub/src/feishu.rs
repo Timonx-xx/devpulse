@@ -950,6 +950,7 @@ pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: B
         .unwrap_or(doc_token.unwrap_or("文档有新变更，请在 DevPulse 同步查看"));
 
     let mut routed = 0usize;
+    let mut pushed = Vec::new();
     for oid in &target_open_ids {
         let user_id: Option<String> = tx
             .query_row(
@@ -960,11 +961,16 @@ pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: B
             )
             .optional()?;
         if let Some(uid) = user_id {
-            push_event(&tx, &uid, "feishu-webhook", "feishu_doc_event", doc_token.unwrap_or(event_id), &title, summary)?;
+            if let Some(seq) = push_event(&tx, &uid, "feishu-webhook", "feishu_doc_event", doc_token.unwrap_or(event_id), &title, summary)? {
+                pushed.push((uid, seq));
+            }
             routed += 1;
         }
     }
     tx.commit()?;
+    for (uid, seq) in pushed {
+        hub.stream.notify_user_event(&uid, seq);
+    }
     Ok(Json(json!({ "ok": true, "duplicate": false, "routed": routed })))
 }
 

@@ -316,4 +316,14 @@ fn multi_team_spaces_and_hub_project_auto_checkout_isolation() {
     let after_detach = s.get_project(&hub_a_proj.project.id).unwrap();
     assert!(after_detach.project.hub_project_id.is_none());
     assert!(s.get_task(&t_a.task.id).is_ok());
+
+    // sync_peers 持久化按 space_id 隔离的 Hub SSE 游标
+    assert_eq!(s.hub_cursor_get(&team_a.id).unwrap(), None);
+    s.hub_cursor_set(&team_a.id, "https://hub-a.example.com", 42).unwrap();
+    s.hub_cursor_set(&team_b.id, "https://hub-b.example.com", 7).unwrap();
+    assert_eq!(s.hub_cursor_get(&team_a.id).unwrap(), Some(42));
+    assert_eq!(s.hub_cursor_get(&team_b.id).unwrap(), Some(7));
+    s.hub_cursor_clear(&team_a.id).unwrap();
+    assert_eq!(s.hub_cursor_get(&team_a.id).unwrap(), None);
+    assert_eq!(s.hub_cursor_get(&team_b.id).unwrap(), Some(7));
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, onEngineEvent, type StorageInfo, type UpdateProgress } from "./api";
-import { actions, dismissToast, toast, useStore, pulse } from "./store";
+import { api, onEngineEvent, onHubEvent, type StorageInfo, type UpdateProgress } from "./api";
+import { actions, dismissToast, getState, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
 import { Sidebar, SideResizer } from "./components/Sidebar";
@@ -55,43 +55,26 @@ export default function App() {
     const updateTimer = setTimeout(() => {
       actions.checkUpdate(true).catch(() => {});
     }, 1500);
-    // 多团队中心事件轮询：独立按 space_id 维护游标，互不串流
-    const poll = async () => {
-      try {
-        const list = await api.hubSpaces();
-        const connected = list.filter((h) => h.connected);
-        for (const sp of connected) {
-          try {
-            const key = `dp.hubCursor.${sp.space_id}`;
-            const cursor = Number(localStorage.getItem(key) ?? "-1");
-            const r = await api.hub("GET", `/api/events?after=${cursor}`, undefined, sp.space_id);
-            for (const e of r.events ?? []) {
-              if (cursor >= 0) {
-                const prefix = connected.length > 1 ? `[${sp.name}] ` : "";
-                toast(`${prefix}${e.title}`, e.body, "info");
-              }
-            }
-            if (typeof r.last === "number") {
-              localStorage.setItem(key, String(r.last));
-            }
-          } catch {
-            /* 单个中心不可达时不影响其他中心 */
-          }
-        }
-      } catch {
-        /* 中心不可达时静默 */
+    // 订阅 Rust HubPool 实时 SSE 事件流（取代原 8 秒多中心轮询）
+    const unHub = onHubEvent((ev) => {
+      if (ev.kind === "event") {
+        const multiTeam = getState().hubSpaces.filter((h) => h.connected).length > 1;
+        const prefix = multiTeam && ev.space_name ? `[${ev.space_name}] ` : "";
+        toast(`${prefix}${ev.event.title}`, ev.event.body, "info");
+      } else if (ev.kind === "signal" && ev.topic === "projects.updated") {
+        actions.refreshProjects().catch(() => {});
+      } else if (ev.kind === "stream_status" && ev.mode === "expired") {
+        actions.refreshSpaces().catch(() => {});
       }
-    };
-    poll();
-    const timer = setInterval(poll, 8000);
+    });
     return () => {
       un.then((f) => f());
       unSync.then((f) => f());
       unFeishu.then((f) => f());
       unFeishuNotify.then((f) => f());
       unUpdateProgress.then((f) => f());
+      unHub.then((f) => f());
       clearTimeout(updateTimer);
-      clearInterval(timer);
     };
   }, []);
 

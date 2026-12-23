@@ -9,6 +9,7 @@
 mod feishu;
 mod feishu_bot;
 mod projects;
+mod stream;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -84,6 +85,7 @@ struct Hub {
     db: Arc<Mutex<Connection>>,
     cipher: feishu::HubSecretCipher,
     bot: feishu_bot::HubFeishuBot,
+    stream: stream::StreamBus,
     next_prune: Arc<std::sync::atomic::AtomicI64>,
 }
 
@@ -164,6 +166,7 @@ impl Hub {
             next_prune: Arc::default(),
             cipher,
             bot: feishu_bot::HubFeishuBot::new(),
+            stream: stream::StreamBus::new(),
         })
     }
 
@@ -307,6 +310,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
     let token = hub.issue_token(&db, &id, req.device.as_deref())?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
     db.commit()?;
+    hub.stream.notify_team("contacts.updated", &id);
     let user = User { id, username, display_name: display, role };
     Ok(Json(json!({"token": token, "user": user.json(), "team_id": team_id, "team_name": team_name})))
 }
@@ -452,7 +456,12 @@ async fn update_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
             params![now, id],
         )?;
     }
+    let disconnect = req.disabled == Some(true) || role != old || req.revoke;
     tx.commit()?;
+    if disconnect {
+        hub.stream.disconnect_user(&id);
+    }
+    hub.stream.notify_team("contacts.updated", &actor.id);
     Ok(Json(json!({"ok":true})))
 }
 
@@ -464,7 +473,10 @@ async fn delete_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     if actor.id == id {
         return Err(bad("不能注销自己"));
     }
-    remove_account(tx, id)
+    let res = remove_account(tx, id.clone())?;
+    hub.stream.disconnect_user(&id);
+    hub.stream.notify_team("contacts.updated", &actor.id);
+    Ok(res)
 }
 
 fn ensure_open(db: &Connection) -> Result<(), ApiError> {
@@ -484,7 +496,11 @@ async fn leave_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     )? {
         return Err(bad("请先指定另一位可用管理员，或关闭团队"));
     }
-    remove_account(tx, actor.id)
+    let uid = actor.id.clone();
+    let res = remove_account(tx, actor.id)?;
+    hub.stream.disconnect_user(&uid);
+    hub.stream.notify_team("contacts.updated", &uid);
+    Ok(res)
 }
 
 async fn close_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
@@ -500,6 +516,7 @@ async fn close_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     tx.commit()?;
     drop(db);
     hub.bot.shutdown();
+    hub.stream.disconnect_all();
     Ok(Json(json!({"ok": true})))
 }
 
@@ -825,19 +842,19 @@ struct NewCapsule {
     context: Option<devpulse_core::capsule::CapsuleContext>,
 }
 
-fn push_event(db: &Connection, user_id: &str, actor: &str, kind: &str, ref_id: &str, title: &str, body: &str) -> rusqlite::Result<()> {
+fn push_event(db: &Connection, user_id: &str, actor: &str, kind: &str, ref_id: &str, title: &str, body: &str) -> rusqlite::Result<Option<i64>> {
     if user_id == actor || user_id.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [user_id], |r| r.get(0))?;
     if !exists {
-        return Ok(());
+        return Ok(None);
     }
     db.execute(
         "INSERT INTO events(user_id,actor_id,kind,ref_id,title,body,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![user_id, actor, kind, ref_id, title, body.chars().take(200).collect::<String>(), now_ms()],
     )?;
-    Ok(())
+    Ok(Some(db.last_insert_rowid()))
 }
 
 async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<NewCapsule>) -> ApiResult {
@@ -899,9 +916,12 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
         "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'open',?11,?11)",
         params![id, no, u.id, req.to_user, title, req.body, resolved_project_id, remote, task_title, context_json, now],
     )?;
-    push_event(&db, &req.to_user, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?;
+    let seq = push_event(&db, &req.to_user, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?;
     let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
     db.commit()?;
+    if let Some(seq) = seq {
+        hub.stream.notify_user_event(&req.to_user, seq);
+    }
     Ok(Json(json!({"capsule": c})))
 }
 
@@ -970,8 +990,11 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         "declined" => "已退回",
         _ => "重新打开",
     };
-    push_event(&db, &other, &u.id, "capsule_status", &id, &format!("#H-{} {label}", c["no"]), &format!("{}：{}", u.display_name, c["title"].as_str().unwrap_or("")))?;
+    let seq = push_event(&db, &other, &u.id, "capsule_status", &id, &format!("#H-{} {label}", c["no"]), &format!("{}：{}", u.display_name, c["title"].as_str().unwrap_or("")))?;
     db.commit()?;
+    if let Some(seq) = seq {
+        hub.stream.notify_user_event(&other, seq);
+    }
     Ok(Json(json!({"ok": true})))
 }
 
@@ -995,10 +1018,16 @@ async fn capsule_comment(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
         params![new_id(), id, u.id, body, now],
     )?;
     db.execute("UPDATE capsules SET updated_at=?1 WHERE id=?2", params![now, id])?;
+    let mut pushed = Vec::new();
     for target in [c["to_user"].as_str(), c["from_user"].as_str()].into_iter().flatten() {
-        push_event(&db, target, &u.id, "capsule_comment", &id, &format!("#H-{} 新回复", c["no"]), &format!("{}：{body}", u.display_name))?;
+        if let Some(seq) = push_event(&db, target, &u.id, "capsule_comment", &id, &format!("#H-{} 新回复", c["no"]), &format!("{}：{body}", u.display_name))? {
+            pushed.push((target.to_string(), seq));
+        }
     }
     db.commit()?;
+    for (target, seq) in pushed {
+        hub.stream.notify_user_event(&target, seq);
+    }
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1062,9 +1091,20 @@ async fn sync_tasks(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
         resolved.push((t, pid, clean_remote));
     }
 
+    // 收集该设备旧任务与新任务涉及的 project_id，仅通知对应项目已授权在线成员
+    let mut affected_projects: std::collections::BTreeSet<String> = {
+        let mut st = tx.prepare("SELECT DISTINCT project_id FROM team_tasks WHERE user_id=?1 AND device IS ?2 AND project_id IS NOT NULL")?;
+        st.query_map(params![u.id, req.device], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+
     // 本设备的快照为全量：先删本设备旧行再写入（已删除任务随之消失）
     tx.execute("DELETE FROM team_tasks WHERE user_id=?1 AND device IS ?2", params![u.id, req.device])?;
     for (t, pid, clean_remote) in resolved {
+        if let Some(ref p) = pid {
+            affected_projects.insert(p.clone());
+        }
         tx.execute(
             "INSERT INTO team_tasks(user_id,id,device,title,status,archived,project_id,project_name,project_remote,last_activity_at,updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
@@ -1074,6 +1114,9 @@ async fn sync_tasks(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
         )?;
     }
     tx.commit()?;
+    if !affected_projects.is_empty() {
+        hub.stream.notify_projects(affected_projects.into_iter().collect(), "tasks.updated", &u.id);
+    }
     Ok(Json(json!({"ok": true, "count": req.tasks.len()})))
 }
 
@@ -1184,6 +1227,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/tasks/sync", post(sync_tasks))
         .route("/api/tasks", get(team_tasks))
         .route("/api/events", get(events))
+        .route("/api/stream", get(stream::sse_stream))
         .route("/api/feishu/capabilities", get(feishu::capabilities))
         .route(
             "/api/feishu/config",

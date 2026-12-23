@@ -1,0 +1,645 @@
+//! Hub 实时事件流（M2：`GET /api/stream?after=<seq>`）。
+//!
+//! 设计要点：
+//! - 纯 HTTP SSE（`axum::response::sse::Sse`）+ `tokio::sync::broadcast` 内存唤醒，天然穿透 Nginx/Caddy 反代；
+//! - 双通道按项目权限过滤投递：
+//!   1. 持久化定向事件（`events` 表带单调自增 `seq`）：先订阅再从 SQLite 补发断线期间漏事件，严格按 `seq` 递增且零重复；
+//!   2. 瞬态项目动态信号（`tasks.updated` / `projects.updated` / `contacts.updated` / `kb.updated`）：
+//!      按 `projects::can_access_project` 过滤，无权项目的信号绝不下发；
+//! - 25 秒心跳保活（同时刷新在线态与校验令牌是否已吊销/停用/关闭团队）。
+
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::IntoResponse;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use devpulse_core::ids::now_ms;
+use futures_core::Stream;
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::{ApiError, Hub, bearer, ensure_open, projects, sha};
+
+const HEARTBEAT_SECS: u64 = 25;
+const BACKFILL_PAGE: i64 = 100;
+
+#[derive(Clone, Debug)]
+pub enum BroadcastSignal {
+    /// 有新的持久化定向事件落库，唤醒目标用户连接增量拉取。
+    UserEvent { user_id: String, seq: i64 },
+    /// 瞬态项目或团队动态信号；`project_ids` 非空时仅向具备对应项目权限的连接推送。
+    ProjectSignal {
+        project_ids: Vec<String>,
+        topic: &'static str,
+        actor_id: String,
+    },
+    /// 吊销令牌 / 停用 / 注销 / 关闭团队时主动踢断对应连接。
+    Disconnect { user_id: Option<String> },
+}
+
+#[derive(Clone)]
+pub struct StreamBus {
+    tx: broadcast::Sender<BroadcastSignal>,
+}
+
+impl StreamBus {
+    pub fn new() -> Self {
+        let (tx, _rx) = broadcast::channel(1024);
+        Self { tx }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<BroadcastSignal> {
+        self.tx.subscribe()
+    }
+
+    pub fn notify_user_event(&self, user_id: &str, seq: i64) {
+        let _ = self.tx.send(BroadcastSignal::UserEvent {
+            user_id: user_id.to_string(),
+            seq,
+        });
+    }
+
+    pub fn notify_projects(&self, project_ids: Vec<String>, topic: &'static str, actor_id: &str) {
+        let _ = self.tx.send(BroadcastSignal::ProjectSignal {
+            project_ids,
+            topic,
+            actor_id: actor_id.to_string(),
+        });
+    }
+
+    pub fn notify_team(&self, topic: &'static str, actor_id: &str) {
+        let _ = self.tx.send(BroadcastSignal::ProjectSignal {
+            project_ids: Vec::new(),
+            topic,
+            actor_id: actor_id.to_string(),
+        });
+    }
+
+    pub fn disconnect_user(&self, user_id: &str) {
+        let _ = self.tx.send(BroadcastSignal::Disconnect {
+            user_id: Some(user_id.to_string()),
+        });
+    }
+
+    pub fn disconnect_all(&self) {
+        let _ = self.tx.send(BroadcastSignal::Disconnect { user_id: None });
+    }
+}
+
+struct MpscEventStream {
+    rx: mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for MpscEventStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct StreamQuery {
+    pub after: Option<i64>,
+}
+
+fn fetch_events_page(db: &rusqlite::Connection, user_id: &str, after: i64) -> rusqlite::Result<Vec<(i64, Value)>> {
+    let mut st = db.prepare(
+        "SELECT seq,kind,ref_id,title,body,created_at FROM events
+         WHERE user_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3",
+    )?;
+    let rows = st.query_map(params![user_id, after, BACKFILL_PAGE], |r| {
+        let seq: i64 = r.get(0)?;
+        let v = json!({
+            "seq": seq,
+            "kind": r.get::<_, String>(1)?,
+            "ref_id": r.get::<_, Option<String>>(2)?,
+            "title": r.get::<_, String>(3)?,
+            "body": r.get::<_, String>(4)?,
+            "created_at": r.get::<_, i64>(5)?,
+        });
+        Ok((seq, v))
+    })?;
+    rows.collect()
+}
+
+fn token_still_active(db: &rusqlite::Connection, token_hash: &str, user_id: &str) -> bool {
+    if ensure_open(db).is_err() {
+        return false;
+    }
+    let cutoff = now_ms() - crate::TOKEN_TTL;
+    db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM tokens t JOIN users u ON u.id=t.user_id
+           WHERE t.token_hash=?1 AND u.id=?2 AND t.created_at>?3
+             AND u.id NOT IN (SELECT user_id FROM disabled_users)
+         )",
+        params![token_hash, user_id, cutoff],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn filter_authorized_projects(db: &rusqlite::Connection, user_id: &str, project_ids: &[String]) -> Vec<String> {
+    project_ids
+        .iter()
+        .filter(|pid| projects::can_access_project(db, user_id, pid).unwrap_or(false))
+        .cloned()
+        .collect()
+}
+
+async fn flush_pending_events(
+    hub: &Hub,
+    user_id: &str,
+    last_seq: &mut i64,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> bool {
+    loop {
+        let batch = {
+            let db = hub.db();
+            fetch_events_page(&db, user_id, *last_seq).unwrap_or_default()
+        };
+        if batch.is_empty() {
+            return true;
+        }
+        let count = batch.len() as i64;
+        for (seq, payload) in batch {
+            if seq <= *last_seq {
+                continue;
+            }
+            let ev = Event::default()
+                .event("event")
+                .id(seq.to_string())
+                .data(payload.to_string());
+            if tx.send(Ok(ev)).await.is_err() {
+                return false;
+            }
+            *last_seq = seq;
+        }
+        if count < BACKFILL_PAGE {
+            return true;
+        }
+    }
+}
+
+/// `GET /api/stream?after=<seq>`：实时 SSE 推送流（支持 `Last-Event-ID` 头与 `?after=` 游标续传）。
+pub async fn sse_stream(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Query(q): Query<StreamQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw_token = bearer(&headers)?.to_string();
+    let token_hash = sha(&raw_token);
+    let (user, team_id, max_seq) = {
+        let db = hub.db();
+        ensure_open(&db)?;
+        let u = hub.auth_db(&db, &headers)?;
+        let (tid, _) = projects::load_team_meta(&db)?;
+        let max_seq: i64 = db.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM events WHERE user_id=?1",
+            [&u.id],
+            |r| r.get(0),
+        )?;
+        (u, tid, max_seq)
+    };
+
+    let after = q.after.or_else(|| {
+        headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+    }).unwrap_or(-1);
+
+    // 关键顺序：先订阅内存广播再回填 SQLite，避免回填窗口漏事件。
+    let mut bus_rx = hub.stream.subscribe();
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let hub_bg = hub.clone();
+    let uid = user.id.clone();
+
+    tokio::spawn(async move {
+        let (mut last_seq, reset) = if after < 0 || after > max_seq {
+            (max_seq, true)
+        } else {
+            (after, false)
+        };
+
+        // 1. 断线续传：先补发 (after, max_seq] 离线期间全部事件
+        if !reset && !flush_pending_events(&hub_bg, &uid, &mut last_seq, &tx).await {
+            return;
+        }
+
+        // 2. 发送 ready 帧确认当前已对齐游标
+        let ready = Event::default()
+            .event("ready")
+            .id(last_seq.to_string())
+            .data(json!({ "cursor": last_seq, "team_id": team_id, "reset": reset }).to_string());
+        if tx.send(Ok(ready)).await.is_err() {
+            return;
+        }
+
+        // 通知同团队在线连接刷新在线状态点
+        hub_bg.stream.notify_team("contacts.updated", &uid);
+
+        let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await; // 跳过首拍
+
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = tick.tick() => {
+                    let active = {
+                        let db = hub_bg.db();
+                        if token_still_active(&db, &token_hash, &uid) {
+                            let now = now_ms();
+                            let _ = db.execute("UPDATE tokens SET last_seen=?1 WHERE token_hash=?2", params![now, token_hash]);
+                            let _ = db.execute("UPDATE users SET last_seen=?1 WHERE id=?2", params![now, uid]);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !active {
+                        break;
+                    }
+                    // 定期检查一次防止极端情况下的漏推
+                    if !flush_pending_events(&hub_bg, &uid, &mut last_seq, &tx).await {
+                        break;
+                    }
+                }
+                recv = bus_rx.recv() => {
+                    match recv {
+                        Ok(BroadcastSignal::UserEvent { user_id, seq }) => {
+                            if user_id != uid || seq <= last_seq {
+                                continue;
+                            }
+                            if !flush_pending_events(&hub_bg, &uid, &mut last_seq, &tx).await {
+                                break;
+                            }
+                        }
+                        Ok(BroadcastSignal::ProjectSignal { project_ids, topic, actor_id }) => {
+                            let (still_ok, allowed_projects) = {
+                                let db = hub_bg.db();
+                                if !token_still_active(&db, &token_hash, &uid) {
+                                    (false, Vec::new())
+                                } else if project_ids.is_empty() {
+                                    (true, Vec::new())
+                                } else {
+                                    (true, filter_authorized_projects(&db, &uid, &project_ids))
+                                }
+                            };
+                            if !still_ok {
+                                break;
+                            }
+                            // 项目级信号：若当前用户无权访问任何受影响项目则彻底静默不推送
+                            if !project_ids.is_empty() && allowed_projects.is_empty() {
+                                continue;
+                            }
+                            if topic == "contacts.updated" && actor_id == uid {
+                                continue;
+                            }
+                            let ev = Event::default()
+                                .event("signal")
+                                .data(json!({
+                                    "topic": topic,
+                                    "project_ids": allowed_projects,
+                                    "actor_id": actor_id,
+                                }).to_string());
+                            if tx.send(Ok(ev)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(BroadcastSignal::Disconnect { user_id }) => {
+                            if user_id.is_none() || user_id.as_deref() == Some(uid.as_str()) {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !flush_pending_events(&hub_bg, &uid, &mut last_seq, &tx).await {
+                                break;
+                            }
+                            let ev = Event::default()
+                                .event("signal")
+                                .data(json!({ "topic": "tasks.updated", "project_ids": [], "actor_id": "" }).to_string());
+                            if tx.send(Ok(ev)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let sse = Sse::new(MpscEventStream { rx }).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(HEARTBEAT_SECS))
+            .text("ping"),
+    );
+
+    let mut resp = sse.into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-transform"));
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[derive(Debug)]
+    struct ParsedFrame {
+        event: String,
+        id: Option<String>,
+        data: Value,
+    }
+
+    async fn read_sse_frame(resp: &mut reqwest::Response, buf: &mut String) -> Option<ParsedFrame> {
+        loop {
+            if let Some(pos) = buf.find("\n\n") {
+                let raw = buf[..pos].to_string();
+                buf.drain(..pos + 2);
+                let mut event = String::new();
+                let mut id = None;
+                let mut data_lines = Vec::new();
+                for line in raw.lines() {
+                    let line = line.trim_end_matches('\r');
+                    if line.is_empty() || line.starts_with(':') {
+                        continue;
+                    }
+                    if let Some(v) = line.strip_prefix("event:") {
+                        event = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("id:") {
+                        id = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        data_lines.push(v.trim());
+                    }
+                }
+                if event.is_empty() && data_lines.is_empty() {
+                    continue;
+                }
+                let joined = data_lines.join("\n");
+                let data = serde_json::from_str(&joined).unwrap_or(Value::String(joined));
+                return Some(ParsedFrame { event, id, data });
+            }
+            let chunk = resp.chunk().await.ok()??;
+            let text = String::from_utf8_lossy(&chunk).replace("\r\n", "\n");
+            buf.push_str(&text);
+        }
+    }
+
+    async fn start_test_hub() -> (Hub, String, tokio::task::JoinHandle<()>) {
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = hub.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::app(h).into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+        });
+        (hub, format!("http://{addr}"), task)
+    }
+
+    #[tokio::test]
+    async fn sse_pushes_realtime_events_under_1s_and_isolates_project_signals() {
+        let (hub, base, server) = start_test_hub().await;
+        let (tok_admin, tok_alice, tok_bob, pa_id) = {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('alice','alice','爱丽丝','h','member',2,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('bob','bob','小博','h','member',3,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('pa','proj-a','项目A','private','owner',1,1)",
+                [],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('pb','proj-b','项目B','private','owner',1,1)",
+                [],
+            ).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('pa','owner','maintainer',1)", []).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('pa','alice','developer',1)", []).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('pb','bob','developer',1)", []).unwrap();
+            (
+                hub.issue_token(&db, "owner", None).unwrap(),
+                hub.issue_token(&db, "alice", None).unwrap(),
+                hub.issue_token(&db, "bob", None).unwrap(),
+                "pa".to_string(),
+            )
+        };
+
+        let client = reqwest::Client::new();
+        let mut resp_alice = client
+            .get(format!("{base}/api/stream?after=-1"))
+            .bearer_auth(&tok_alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_alice.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp_alice.headers().get("x-accel-buffering").and_then(|v| v.to_str().ok()),
+            Some("no")
+        );
+        let mut buf_alice = String::new();
+        let ready_a = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp_alice, &mut buf_alice))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready_a.event, "ready");
+        assert_eq!(ready_a.data["cursor"], 0);
+
+        let mut resp_bob = client
+            .get(format!("{base}/api/stream?after=-1"))
+            .bearer_auth(&tok_bob)
+            .send()
+            .await
+            .unwrap();
+        let mut buf_bob = String::new();
+        let ready_b = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp_bob, &mut buf_bob))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready_b.event, "ready");
+        // 消费 bob 上线时推送给 Alice 的 contacts.updated（Bob 自己不收自回声）
+        let _ = tokio::time::timeout(Duration::from_millis(300), read_sse_frame(&mut resp_alice, &mut buf_alice)).await;
+
+        // 1. owner 在项目 A 同步任务 -> Alice < 1s 收到 tasks.updated，Bob 无权项目 A 完全收不到
+        let t0 = Instant::now();
+        let sync_res = client
+            .post(format!("{base}/api/tasks/sync"))
+            .bearer_auth(&tok_admin)
+            .json(&json!({
+                "device": "mac-owner",
+                "tasks": [{
+                    "id": "task-1",
+                    "title": "SSE 实测任务",
+                    "status": "active",
+                    "archived": false,
+                    "project_id": pa_id,
+                    "project_name": "项目A",
+                    "last_activity_at": now_ms()
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_res.status(), reqwest::StatusCode::OK);
+
+        let sig_a = tokio::time::timeout(Duration::from_secs(1), read_sse_frame(&mut resp_alice, &mut buf_alice))
+            .await
+            .expect("Alice 应在 1s 内收到项目任务信号")
+            .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(sig_a.event, "signal");
+        assert_eq!(sig_a.data["topic"], "tasks.updated");
+        assert_eq!(sig_a.data["project_ids"], json!(["pa"]));
+
+        // Bob 在 250ms 内绝不应收到项目 A 的任何信号
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), read_sse_frame(&mut resp_bob, &mut buf_bob))
+                .await
+                .is_err()
+        );
+
+        // 2. owner 在项目 A 给 Alice 发胶囊 -> Alice < 1s 收到持久化 event（带 seq）
+        let t1 = Instant::now();
+        let cap_res = client
+            .post(format!("{base}/api/capsules"))
+            .bearer_auth(&tok_admin)
+            .json(&json!({
+                "to_user": "alice",
+                "project_id": "pa",
+                "title": "实时推送胶囊",
+                "body": "请查收"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cap_res.status(), reqwest::StatusCode::OK);
+
+        let ev_a = tokio::time::timeout(Duration::from_secs(1), read_sse_frame(&mut resp_alice, &mut buf_alice))
+            .await
+            .expect("Alice 应在 1s 内收到胶囊事件")
+            .unwrap();
+        assert!(t1.elapsed() < Duration::from_secs(1));
+        assert_eq!(ev_a.event, "event");
+        assert_eq!(ev_a.data["kind"], "capsule");
+        assert_eq!(ev_a.id.as_deref(), Some("1"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_reconnect_backfills_offline_events_100pct_zero_dups_and_drops_revoked() {
+        let (hub, base, server) = start_test_hub().await;
+        let (tok_admin, tok_alice) = {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('alice','alice','爱丽丝','h','member',2,NULL)", []).unwrap();
+            (
+                hub.issue_token(&db, "owner", None).unwrap(),
+                hub.issue_token(&db, "alice", None).unwrap(),
+            )
+        };
+
+        let client = reqwest::Client::new();
+        // 首次连接建立 cursor = 0，随后模拟断网断开
+        {
+            let mut resp = client
+                .get(format!("{base}/api/stream?after=-1"))
+                .bearer_auth(&tok_alice)
+                .send()
+                .await
+                .unwrap();
+            let mut buf = String::new();
+            let f = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp, &mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(f.event, "ready");
+            assert_eq!(f.data["cursor"], 0);
+        }
+
+        // 离线期间产生 3 条持久化事件
+        for i in 1..=3 {
+            let r = client
+                .post(format!("{base}/api/capsules"))
+                .bearer_auth(&tok_admin)
+                .json(&json!({ "to_user": "alice", "title": format!("离线胶囊-{i}"), "body": "" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
+        }
+
+        // 重连携带 after=0 -> 100% 按序补齐 seq 1, 2, 3 后收到 ready(cursor=3)
+        let mut resp = client
+            .get(format!("{base}/api/stream?after=0"))
+            .bearer_auth(&tok_alice)
+            .send()
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        let mut seqs = Vec::new();
+        for _ in 0..3 {
+            let f = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp, &mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(f.event, "event");
+            seqs.push(f.data["seq"].as_i64().unwrap());
+        }
+        assert_eq!(seqs, vec![1, 2, 3]);
+
+        let ready = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp, &mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.event, "ready");
+        assert_eq!(ready.data["cursor"], 3);
+
+        // 重连在线后再发第 4 条，紧接着实时收到 seq=4 且零重复
+        let r4 = client
+            .post(format!("{base}/api/capsules"))
+            .bearer_auth(&tok_admin)
+            .json(&json!({ "to_user": "alice", "title": "在线胶囊-4", "body": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), reqwest::StatusCode::OK);
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(1), read_sse_frame(&mut resp, &mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if f.event == "event" {
+                assert_eq!(f.data["seq"], 4);
+                break;
+            }
+        }
+
+        // 管理员强制下线 Alice -> SSE 流应立即优雅断开
+        let rev = client
+            .post(format!("{base}/api/members/alice"))
+            .bearer_auth(&tok_admin)
+            .json(&json!({ "revoke": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), reqwest::StatusCode::OK);
+        let closed = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp, &mut buf))
+            .await
+            .expect("强制下线后连接应迅速关闭");
+        assert!(closed.is_none());
+
+        server.abort();
+    }
+}

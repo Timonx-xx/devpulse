@@ -990,8 +990,8 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
             ],
         )
         .unwrap_or(0);
-    if inserted > 0 {
-        let _ = push_event(
+    let seq = if inserted > 0 {
+        push_event(
             &db,
             &target_uid,
             "feishu-bot",
@@ -999,7 +999,15 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
             &dispatch_id,
             &format!("飞书新派活（来自 {sender_display}）"),
             &truncate_preview(&prompt, 120),
-        );
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    drop(db);
+    if let Some(seq) = seq {
+        hub.stream.notify_user_event(&target_uid, seq);
     }
 }
 
@@ -1045,13 +1053,13 @@ async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCa
     let decision = if is_allow { "accept" } else { "decline" };
     let label = if is_allow { "已允许执行" } else { "已拒绝" };
     let now = now_ms();
-    {
+    let seq = {
         let db = hub.db();
         let _ = db.execute(
             "UPDATE feishu_dispatch_approvals SET decision=?1, decided_at=?2 WHERE token_allow=?3 AND decision IS NULL",
             params![decision, now, token_allow],
         );
-        let _ = push_event(
+        push_event(
             &db,
             &target_uid,
             "feishu-bot",
@@ -1059,7 +1067,12 @@ async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCa
             &dispatch_id,
             &format!("飞书审批{label}"),
             &approval_id,
-        );
+        )
+        .ok()
+        .flatten()
+    };
+    if let Some(seq) = seq {
+        hub.stream.notify_user_event(&target_uid, seq);
     }
 
     let updated = CardOut {

@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { agentDisplayName } from "../agent";
-import { api, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
+import { api, onHubEvent, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
 import { actions, activeTeamOf, onPulse, scopedProjectsOf, scopedTasksOf, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
 import { Avatar, STATUS_TEXT } from "../components/Status";
@@ -97,11 +97,30 @@ function LiveView() {
   }, []);
   useEffect(() => {
     setPick(null);
-    if (activeTeam?.connected) {
-      api.hub("GET", "/api/tasks", undefined, activeTeam.space_id).then((r) => setTeam(r.tasks ?? [])).catch(() => setTeam([]));
-    } else {
+    if (!activeTeam?.connected) {
       setTeam([]);
+      return;
     }
+    const sid = activeTeam.space_id;
+    const fetchTeam = () => {
+      api.hub("GET", "/api/tasks", undefined, sid).then((r) => setTeam(r.tasks ?? [])).catch(() => {});
+    };
+    fetchTeam();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const un = onHubEvent((ev) => {
+      if (
+        ev.space_id === sid &&
+        ((ev.kind === "signal" && (ev.topic === "tasks.updated" || ev.topic === "projects.updated")) ||
+          (ev.kind === "stream_status" && ev.mode === "sse"))
+      ) {
+        clearTimeout(timer);
+        timer = setTimeout(fetchTeam, 150);
+      }
+    });
+    return () => {
+      clearTimeout(timer);
+      un.then((f) => f());
+    };
   }, [activeTeam?.space_id, activeTeam?.connected]);
 
   const tasks = allTasks.filter((t) => !t.archived_at);

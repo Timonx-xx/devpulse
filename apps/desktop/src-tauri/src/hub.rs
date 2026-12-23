@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use devpulse_core::Store;
 use devpulse_core::model::{ItemKind, NewTask, ProjectView, SpaceKind, TurnStatus};
@@ -16,6 +16,8 @@ use devpulse_runner::feishu::secrets::{HubSessionSecret, SecretVault};
 use devpulse_runner::{DispatchInput, Engine, EngineEvent};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Notify, watch};
 
 #[derive(Clone)]
 pub struct HubClient {
@@ -439,24 +441,82 @@ fn payload_fingerprint(space_id: &str, url: &str, body: &Value) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// 后台多中心连接池同步循环：
-/// 每 20 秒遍历每个已连接的 Team Space，严格按空间与授权 `hub_project_id` 分流上报任务摘要，
-/// 并定期刷新项目授权列表（零跨团队/跨项目串流）。
-pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
-    tauri::async_runtime::spawn(async move {
+/// 本地任务状态变更 500ms 防抖即时同步调度器（取代原 20 秒高频盲轮询）。
+///
+/// 收到 `trigger` 后在 500ms 窗口内合并同一批状态变更，立即按 `(space_id, hub_project_id)` 推送；
+/// 每 60 秒保留一次低频兜底巡检，确保网络恢复或远端项目授权变更后自动对齐。
+pub struct HubSyncScheduler {
+    engine: Arc<Engine>,
+    hub: HubClient,
+    dirty: Mutex<HashSet<String>>,
+    notify: Notify,
+}
+
+const SYNC_DEBOUNCE_MS: u64 = 500;
+const SYNC_SAFETY_SECS: u64 = 60;
+
+impl HubSyncScheduler {
+    pub fn new(engine: Arc<Engine>, hub: HubClient) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            hub,
+            dirty: Mutex::new(HashSet::new()),
+            notify: Notify::new(),
+        })
+    }
+
+    /// 标记某个团队空间（或 `None` 表示全部已连接团队空间）有任务状态变化，触发 500ms 防抖同步。
+    pub fn trigger(&self, space_id: Option<&str>) {
+        let mut g = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        match space_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => {
+                g.insert(sid.to_string());
+            }
+            None => {
+                g.insert("*".to_string());
+            }
+        }
+        drop(g);
+        self.notify.notify_one();
+    }
+
+    pub fn spawn(self: Arc<Self>) {
+        tauri::async_runtime::spawn(async move {
+            self.run_loop(Duration::from_millis(SYNC_DEBOUNCE_MS), Duration::from_secs(SYNC_SAFETY_SECS))
+                .await;
+        });
+    }
+
+    async fn run_loop(&self, debounce: Duration, safety: Duration) {
         let mut last_sent: HashMap<String, [u8; 32]> = HashMap::new();
-        let mut tick: u64 = 0;
+        let mut last_proj_sync: HashMap<String, Instant> = HashMap::new();
+        // 启动后很快做一次初始同步
+        self.trigger(None);
+
         loop {
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            tick = tick.wrapping_add(1);
+            let triggered = tokio::select! {
+                _ = self.notify.notified() => {
+                    // 500ms 防抖窗口：吸收短时间内的连续任务/回合状态更新
+                    tokio::time::sleep(debounce).await;
+                    true
+                }
+                _ = tokio::time::sleep(safety) => false,
+            };
+
+            let requested: HashSet<String> = {
+                let mut g = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *g)
+            };
+            let sync_all = !triggered || requested.contains("*") || requested.is_empty();
 
             let connected_spaces: Vec<(String, String, String, bool)> = {
-                let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
-                hub.list_spaces(&s)
+                let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                self.hub
+                    .list_spaces(&s)
                     .into_iter()
                     .filter(|sp| sp.connected)
                     .filter_map(|sp| {
-                        let (url, token) = hub.token_for(&s, &sp.space_id).ok().flatten()?;
+                        let (url, token) = self.hub.token_for(&s, &sp.space_id).ok().flatten()?;
                         Some((sp.space_id, url, token, sp.share_tasks))
                     })
                     .collect()
@@ -464,18 +524,26 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
 
             let live_ids: HashSet<String> = connected_spaces.iter().map(|x| x.0.clone()).collect();
             last_sent.retain(|k, _| live_ids.contains(k));
+            last_proj_sync.retain(|k, _| live_ids.contains(k));
 
             for (space_id, url, token, share) in connected_spaces {
-                // 每 3 个周期（约 60 秒）顺带同步一次最新项目授权清单
-                if tick % 3 == 1 {
-                    let _ = hub.sync_space_projects(&engine, &space_id).await;
+                if !sync_all && !requested.contains(&space_id) {
+                    continue;
+                }
+                // 首次或超过 120s 的安全巡检周期顺带刷新项目授权列表
+                let need_proj = last_proj_sync
+                    .get(&space_id)
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
+                if need_proj {
+                    let _ = self.hub.sync_space_projects(&self.engine, &space_id).await;
+                    last_proj_sync.insert(space_id.clone(), Instant::now());
                 }
                 if !share {
                     last_sent.remove(&space_id);
                     continue;
                 }
                 let body = {
-                    let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                    let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
                     match build_sync_body_for_space(&s, &space_id) {
                         Ok(b) => b,
                         Err(e) => {
@@ -488,7 +556,8 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
                 if last_sent.get(&space_id) == Some(&fp) {
                     continue;
                 }
-                if hub
+                if self
+                    .hub
                     .request(&url, &token, "POST", "/api/tasks/sync", Some(body))
                     .await
                     .is_ok()
@@ -497,7 +566,467 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
                 }
             }
         }
-    });
+    }
+}
+
+/// 每个团队空间的 SSE 实时流连接状态。
+#[derive(Serialize, Clone, Debug)]
+pub struct HubStreamStatus {
+    pub space_id: String,
+    /// `sse` | `polling` | `reconnecting` | `disconnected` | `expired`
+    pub mode: String,
+    pub connected: bool,
+    pub last_seq: i64,
+    pub error: Option<String>,
+}
+
+/// 增量 SSE 帧解析器（兼容 `\r\n` / `\n`、多行 `data:`、`:` 心跳注释与跨 chunk UTF-8 分片）。
+#[derive(Default)]
+struct SseFrameParser {
+    buf: String,
+    event: String,
+    id: Option<String>,
+    data_lines: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SseFrame {
+    event: String,
+    id: Option<String>,
+    data: String,
+}
+
+impl SseFrameParser {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
+        self.buf.push_str(&String::from_utf8_lossy(bytes));
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.find('\n') {
+            let line = self.buf[..pos].trim_end_matches('\r').to_string();
+            self.buf.drain(..pos + 1);
+            if line.is_empty() {
+                if !self.event.is_empty() || !self.data_lines.is_empty() {
+                    let event = if self.event.is_empty() {
+                        "message".to_string()
+                    } else {
+                        std::mem::take(&mut self.event)
+                    };
+                    let id = self.id.take();
+                    let data = std::mem::take(&mut self.data_lines).join("\n");
+                    out.push(SseFrame { event, id, data });
+                } else {
+                    self.id = None;
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                // 心跳注释帧（如 `:ping`）
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("event:") {
+                self.event = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("id:") {
+                self.id = Some(rest.trim().to_string());
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                let d = rest.strip_prefix(' ').unwrap_or(rest);
+                self.data_lines.push(d.to_string());
+            }
+        }
+        out
+    }
+}
+
+/// 多中心 SSE 实时订阅管理器（`HubPool` 实时通道）：
+/// - 为每个已连接 Team Space 维护独立 SSE 长连接（`GET /api/stream?after=<seq>`）；
+/// - 按 `sync_peers` 持久化游标续传，断网指数退避重连，100% 补漏且零重复；
+/// - 极端反代缓冲或旧版 Hub（404）时自动降级 `/api/events` 轮询并定期探测恢复 SSE；
+/// - 收到 `feishu_dispatch` / `feishu_approval_decision` 毫秒级唤醒 `HubDispatchBridge`；
+/// - 统一转发 `dp-hub-event` 给前端以实时刷新团队任务、胶囊与通讯录。
+pub struct HubStreamManager {
+    app: AppHandle,
+    engine: Arc<Engine>,
+    hub: HubClient,
+    stream_http: reqwest::Client,
+    dispatch_bridge: Arc<HubDispatchBridge>,
+    reconcile: Notify,
+    statuses: Mutex<HashMap<String, HubStreamStatus>>,
+}
+
+impl HubStreamManager {
+    pub fn new(
+        app: AppHandle,
+        engine: Arc<Engine>,
+        hub: HubClient,
+        dispatch_bridge: Arc<HubDispatchBridge>,
+    ) -> Arc<Self> {
+        let stream_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(65))
+            .build()
+            .expect("sse http client");
+        Arc::new(Self {
+            app,
+            engine,
+            hub,
+            stream_http,
+            dispatch_bridge,
+            reconcile: Notify::new(),
+            statuses: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn reconcile_now(&self) {
+        self.reconcile.notify_one();
+    }
+
+    pub fn statuses(&self) -> Vec<HubStreamStatus> {
+        let g = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        g.values().cloned().collect()
+    }
+
+    fn set_status(&self, status: HubStreamStatus) {
+        let payload = json!({
+            "kind": "stream_status",
+            "space_id": status.space_id,
+            "mode": status.mode,
+            "connected": status.connected,
+            "last_seq": status.last_seq,
+            "error": status.error,
+        });
+        self.statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(status.space_id.clone(), status);
+        let _ = self.app.emit("dp-hub-event", payload);
+    }
+
+    pub fn spawn(self: Arc<Self>) {
+        tauri::async_runtime::spawn(async move {
+            let mut workers: HashMap<String, (String, String, watch::Sender<bool>)> = HashMap::new();
+            loop {
+                let desired: HashMap<String, (String, String, String)> = {
+                    let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                    self.hub
+                        .list_spaces(&s)
+                        .into_iter()
+                        .filter(|sp| sp.connected)
+                        .filter_map(|sp| {
+                            let (url, token) = self.hub.token_for(&s, &sp.space_id).ok().flatten()?;
+                            Some((sp.space_id, (sp.name, url, token)))
+                        })
+                        .collect()
+                };
+
+                // 停止已断开或凭据变更的旧 worker
+                let to_stop: Vec<String> = workers
+                    .iter()
+                    .filter(|(sid, (url, tok, _))| {
+                        desired
+                            .get(*sid)
+                            .is_none_or(|(_, d_url, d_tok)| d_url != url || d_tok != tok)
+                    })
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                for sid in to_stop {
+                    if let Some((_, _, stop_tx)) = workers.remove(&sid) {
+                        let _ = stop_tx.send(true);
+                    }
+                    self.statuses.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
+                }
+
+                // 启动新上线团队空间的独立 SSE worker
+                for (sid, (name, url, token)) in desired {
+                    if workers.contains_key(&sid) {
+                        continue;
+                    }
+                    let (stop_tx, stop_rx) = watch::channel(false);
+                    workers.insert(sid.clone(), (url.clone(), token.clone(), stop_tx));
+                    let mgr = self.clone();
+                    tauri::async_runtime::spawn(async move {
+                        mgr.run_space_worker(sid, name, url, token, stop_rx).await;
+                    });
+                }
+
+                tokio::select! {
+                    _ = self.reconcile.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                }
+            }
+        });
+    }
+
+    async fn run_space_worker(
+        self: Arc<Self>,
+        space_id: String,
+        space_name: String,
+        url: String,
+        token: String,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let mut last_seq: i64 = {
+            let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            s.hub_cursor_get(&space_id).ok().flatten().unwrap_or(-1)
+        };
+        let mut backoff_secs: u64 = 1;
+        let mut consecutive_sse_failures: u32 = 0;
+
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            if consecutive_sse_failures >= 3 {
+                // 轮询降级模式：极端反代缓冲或旧版 Hub 时每 10 秒拉取 `/api/events`，60 秒后自动重新探测 SSE
+                self.set_status(HubStreamStatus {
+                    space_id: space_id.clone(),
+                    mode: "polling".into(),
+                    connected: true,
+                    last_seq: last_seq.max(0),
+                    error: Some("实时流暂不可用，已自动降级为轮询同步".into()),
+                });
+                let probe_deadline = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < probe_deadline && !*stop_rx.borrow() {
+                    match self
+                        .hub
+                        .request(&url, &token, "GET", &format!("/api/events?after={last_seq}"), None)
+                        .await
+                    {
+                        Ok(r) => {
+                            let prev_cursor = last_seq;
+                            if let Some(arr) = r.get("events").and_then(Value::as_array) {
+                                for ev in arr {
+                                    self.handle_persistent_event(&space_id, &space_name, &url, &mut last_seq, ev, prev_cursor >= 0);
+                                }
+                            }
+                            if let Some(next_last) = r.get("last").and_then(Value::as_i64)
+                                && next_last > last_seq
+                            {
+                                last_seq = next_last;
+                                self.persist_cursor(&space_id, &url, last_seq);
+                            }
+                            self.dispatch_bridge.wake();
+                        }
+                        Err(e) if e == EXPIRED => {
+                            self.handle_expired(&space_id, &token);
+                            return;
+                        }
+                        Err(_) => {}
+                    }
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    }
+                }
+                consecutive_sse_failures = 0;
+                continue;
+            }
+
+            self.set_status(HubStreamStatus {
+                space_id: space_id.clone(),
+                mode: "reconnecting".into(),
+                connected: false,
+                last_seq: last_seq.max(0),
+                error: None,
+            });
+
+            let stream_url = format!("{url}/api/stream?after={last_seq}");
+            let req_fut = self
+                .stream_http
+                .get(&stream_url)
+                .bearer_auth(&token)
+                .header("accept", "text/event-stream")
+                .send();
+
+            let resp = tokio::select! {
+                _ = stop_rx.changed() => break,
+                r = req_fut => r,
+            };
+
+            let mut resp = match resp {
+                Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                    self.handle_expired(&space_id, &token);
+                    return;
+                }
+                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+                    // 旧版 Hub 不支持 /api/stream，直接进入轮询降级
+                    consecutive_sse_failures = 3;
+                    continue;
+                }
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    consecutive_sse_failures += 1;
+                    self.set_status(HubStreamStatus {
+                        space_id: space_id.clone(),
+                        mode: "reconnecting".into(),
+                        connected: false,
+                        last_seq: last_seq.max(0),
+                        error: Some(format!("团队流返回 {}", r.status())),
+                    });
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    continue;
+                }
+                Err(e) => {
+                    consecutive_sse_failures += 1;
+                    self.set_status(HubStreamStatus {
+                        space_id: space_id.clone(),
+                        mode: "reconnecting".into(),
+                        connected: false,
+                        last_seq: last_seq.max(0),
+                        error: Some(format!("连接中断：{e}")),
+                    });
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    continue;
+                }
+            };
+
+            let mut parser = SseFrameParser::default();
+            let mut got_ready = false;
+            loop {
+                let chunk = tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    c = resp.chunk() => c,
+                };
+                match chunk {
+                    Ok(Some(bytes)) => {
+                        for frame in parser.push_bytes(&bytes) {
+                            match frame.event.as_str() {
+                                "ready" => {
+                                    got_ready = true;
+                                    backoff_secs = 1;
+                                    consecutive_sse_failures = 0;
+                                    if let Ok(v) = serde_json::from_str::<Value>(&frame.data)
+                                        && let Some(c) = v.get("cursor").and_then(Value::as_i64)
+                                    {
+                                        last_seq = c;
+                                        self.persist_cursor(&space_id, &url, last_seq);
+                                    }
+                                    self.set_status(HubStreamStatus {
+                                        space_id: space_id.clone(),
+                                        mode: "sse".into(),
+                                        connected: true,
+                                        last_seq: last_seq.max(0),
+                                        error: None,
+                                    });
+                                    // 上线/重连后立刻唤醒一次派活桥接器，清理离线积压的飞书派活
+                                    self.dispatch_bridge.wake();
+                                }
+                                "event" => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                                        self.handle_persistent_event(&space_id, &space_name, &url, &mut last_seq, &v, true);
+                                    }
+                                }
+                                "signal" => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                                        let topic = v.get("topic").and_then(Value::as_str).unwrap_or("");
+                                        if topic == "projects.updated" {
+                                            let hub = self.hub.clone();
+                                            let engine = self.engine.clone();
+                                            let sid = space_id.clone();
+                                            tauri::async_runtime::spawn(async move {
+                                                let _ = hub.sync_space_projects(&engine, &sid).await;
+                                            });
+                                        }
+                                        let _ = self.app.emit(
+                                            "dp-hub-event",
+                                            json!({
+                                                "kind": "signal",
+                                                "space_id": space_id,
+                                                "topic": topic,
+                                                "project_ids": v.get("project_ids").cloned().unwrap_or_else(|| json!([])),
+                                                "actor_id": v.get("actor_id").and_then(Value::as_str).unwrap_or(""),
+                                            }),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        if !got_ready {
+                            consecutive_sse_failures += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if *stop_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            }
+            backoff_secs = (backoff_secs * 2).min(30);
+        }
+    }
+
+    fn persist_cursor(&self, space_id: &str, url: &str, seq: i64) {
+        if seq < 0 {
+            return;
+        }
+        let mut s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.hub_cursor_set(space_id, url, seq);
+    }
+
+    fn handle_persistent_event(
+        &self,
+        space_id: &str,
+        space_name: &str,
+        url: &str,
+        last_seq: &mut i64,
+        ev: &Value,
+        emit_toast: bool,
+    ) {
+        let Some(seq) = ev.get("seq").and_then(Value::as_i64) else {
+            return;
+        };
+        if seq <= *last_seq {
+            return;
+        }
+        *last_seq = seq;
+        self.persist_cursor(space_id, url, seq);
+
+        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "feishu_dispatch" | "feishu_approval_decision") {
+            self.dispatch_bridge.wake();
+        }
+        if emit_toast {
+            let _ = self.app.emit(
+                "dp-hub-event",
+                json!({
+                    "kind": "event",
+                    "space_id": space_id,
+                    "space_name": space_name,
+                    "event": ev,
+                }),
+            );
+        }
+    }
+
+    fn handle_expired(&self, space_id: &str, expected_token: &str) {
+        {
+            let mut s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            if self.hub.token_for(&s, space_id).ok().flatten().as_ref().map(|(_, t)| t.as_str()) == Some(expected_token) {
+                let _ = self.hub.set_session(&mut s, space_id, None, None, None);
+            }
+        }
+        self.set_status(HubStreamStatus {
+            space_id: space_id.to_string(),
+            mode: "expired".into(),
+            connected: false,
+            last_seq: 0,
+            error: Some(EXPIRED.into()),
+        });
+    }
 }
 
 struct ActiveHubDispatch {
@@ -516,6 +1045,7 @@ struct ActiveHubDispatch {
 pub struct HubDispatchBridge {
     engine: Arc<Engine>,
     hub: HubClient,
+    wake: Notify,
     active: Mutex<HashMap<String, ActiveHubDispatch>>,
     inflight_dispatches: Mutex<HashSet<String>>,
     applied_approvals: Mutex<HashSet<String>>,
@@ -526,10 +1056,16 @@ impl HubDispatchBridge {
         Arc::new(Self {
             engine,
             hub,
+            wake: Notify::new(),
             active: Mutex::new(HashMap::new()),
             inflight_dispatches: Mutex::new(HashSet::new()),
             applied_approvals: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// 由 SSE 流收到 `feishu_dispatch` / `feishu_approval_decision` 时毫秒级唤醒领取。
+    pub fn wake(&self) {
+        self.wake.notify_one();
     }
 
     pub fn on_engine_event(self: &Arc<Self>, event: &EngineEvent) {
@@ -670,10 +1206,14 @@ impl HubDispatchBridge {
 
     pub fn spawn_poll(self: Arc<Self>) {
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(6)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             loop {
                 self.poll_all_spaces().await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                // 由 SSE 实时唤醒，60 秒仅作极低频安全兜底（干掉原 5 秒高频空转轮询）
+                tokio::select! {
+                    _ = self.wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                }
             }
         });
     }
@@ -1085,4 +1625,89 @@ fn dual_hub_isolation_never_mixes_tasks_across_spaces() {
     assert_ne!(fp1, fp2);
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sse_frame_parser_handles_chunked_frames_crlf_comments_and_multiline_data() {
+    let mut p = SseFrameParser::default();
+    assert!(p.push_bytes(b":ping\r\n\r\nevent: ready\r\nid: 5\r\ndata: {\"cursor\":").is_empty());
+    let f1 = p.push_bytes(b"5}\r\n\r\nevent: signal\ndata: line1\ndata: line2\n\n");
+    assert_eq!(f1.len(), 2);
+    assert_eq!(f1[0], SseFrame { event: "ready".into(), id: Some("5".into()), data: r#"{"cursor":5}"#.into() });
+    assert_eq!(f1[1], SseFrame { event: "signal".into(), id: None, data: "line1\nline2".into() });
+}
+
+#[tokio::test]
+async fn sync_scheduler_debounces_burst_into_single_push_under_1s() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits_c = hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /api/tasks/sync") {
+                    hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    r#"{"ok":true,"count":1}"#
+                } else {
+                    r#"{"projects":[{"id":"hp-1","name":"核心仓"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut store = Store::open_in_memory().unwrap();
+    let url = format!("http://{addr}");
+    let team = store.upsert_team_space(&url, Some("tid-1"), "测试团队").unwrap();
+    let pa = store.upsert_hub_project(&team.id, "hp-1", "核心仓", None, None).unwrap();
+    let t1 = store
+        .create_task(&NewTask { title: Some("实时同步测试".into()), project_id: Some(pa.project.id.clone()), ..Default::default() })
+        .unwrap();
+
+    let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
+    hub.set_session(&mut store, &team.id, Some(&url), Some("tok-1"), None).unwrap();
+
+    let engine = Engine::new(Arc::new(Mutex::new(store)), dir.clone(), Arc::new(|_| {}));
+    let sched = HubSyncScheduler::new(engine.clone(), hub);
+    let sched_bg = sched.clone();
+    let runner = tokio::spawn(async move {
+        sched_bg.run_loop(Duration::from_millis(120), Duration::from_secs(60)).await;
+    });
+
+    // 等初始同步完成
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(before, 1);
+
+    // 连续 5 次突发状态修改，应在单次防抖窗口内合并成 1 次 POST /api/tasks/sync 且总耗时 < 1s
+    let started = Instant::now();
+    {
+        let mut s = engine.store().lock().unwrap();
+        s.set_task_status(&t1.task.id, devpulse_core::model::TaskStatus::Done).unwrap();
+    }
+    for _ in 0..5 {
+        sched.trigger(Some(&team.id));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before + 1);
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    runner.abort();
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

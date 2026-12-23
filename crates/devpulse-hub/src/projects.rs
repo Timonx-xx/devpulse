@@ -429,6 +429,7 @@ pub async fn create_project(
         project_row_json,
     )?;
     tx.commit()?;
+    hub.stream.notify_team("projects.updated", &actor.id);
     Ok(Json(json!({ "project": proj })))
 }
 
@@ -514,6 +515,7 @@ pub async fn update_project(
         project_row_json,
     )?;
     tx.commit()?;
+    hub.stream.notify_team("projects.updated", &actor.id);
     Ok(Json(json!({ "project": proj })))
 }
 
@@ -531,6 +533,7 @@ pub async fn delete_project(State(hub): State<Hub>, headers: HeaderMap, Path(id)
         return Err(ApiError(StatusCode::NOT_FOUND, "项目不存在".into()));
     }
     tx.commit()?;
+    hub.stream.notify_team("projects.updated", &actor.id);
     Ok(Json(json!({ "ok": true, "archived_id": id })))
 }
 
@@ -614,6 +617,7 @@ pub async fn upsert_project_member(
         params![id, req.user_id, role, now],
     )?;
     tx.commit()?;
+    hub.stream.notify_team("projects.updated", &actor.id);
     Ok(Json(json!({ "ok": true, "project_id": id, "user_id": req.user_id, "project_role": role })))
 }
 
@@ -636,5 +640,6 @@ pub async fn remove_project_member(
         return Err(ApiError(StatusCode::NOT_FOUND, "该成员不在此项目中".into()));
     }
     tx.commit()?;
+    hub.stream.notify_team("projects.updated", &actor.id);
     Ok(Json(json!({ "ok": true })))
 }

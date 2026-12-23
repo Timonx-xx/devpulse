@@ -1086,6 +1086,42 @@ impl Store {
 
     // ---------------------------------------------------------------- sync
 
+    /// 读取指定团队空间持久化的 Hub SSE/事件游标（存于 `sync_peers`）。
+    pub fn hub_cursor_get(&self, space_id: &str) -> Result<Option<i64>> {
+        let key = format!("hub:{space_id}");
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT pull_cursor FROM sync_peers WHERE id=?1 AND kind='hub'",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+    }
+
+    /// 持久化指定团队空间的 Hub 事件游标。
+    pub fn hub_cursor_set(&mut self, space_id: &str, hub_url: &str, seq: i64) -> Result<()> {
+        let key = format!("hub:{space_id}");
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO sync_peers(id,kind,target,push_cursor,pull_cursor,updated_at)
+             VALUES (?1,'hub',?2,0,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET target=excluded.target, pull_cursor=excluded.pull_cursor, updated_at=excluded.updated_at",
+            params![key, hub_url, seq.to_string(), now],
+        )?;
+        Ok(())
+    }
+
+    /// 清除指定团队空间的 Hub 事件游标（断开/退团/换号时重置）。
+    pub fn hub_cursor_clear(&mut self, space_id: &str) -> Result<()> {
+        let key = format!("hub:{space_id}");
+        self.conn
+            .execute("DELETE FROM sync_peers WHERE id=?1 AND kind='hub'", [&key])?;
+        Ok(())
+    }
+
     /// 读取本地增量变更（游标 `after_seq` 之后，至多 `limit` 条）。
     pub fn changes_since(&self, after_seq: i64, limit: i64) -> Result<Vec<Change>> {
         let mut st = self.conn.prepare(

@@ -3,11 +3,13 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   api,
   errText,
+  onHubEvent,
   timeAgo,
   type HubProject,
   type HubProjectMember,
   type HubSpaceState,
   type HubState,
+  type HubStreamStatus,
 } from "../api";
 import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
@@ -587,6 +589,7 @@ function TeamHome({
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [streamMode, setStreamMode] = useState<HubStreamStatus["mode"]>("reconnecting");
 
   // 项目新建与成员弹窗
   const [showNewProj, setShowNewProj] = useState(false);
@@ -636,8 +639,49 @@ function TeamHome({
 
   useEffect(() => {
     load(false, taskProjectFilter);
-    const timer = setInterval(() => load(false, taskProjectFilter), 5000);
-    return () => clearInterval(timer);
+    api.hubStreamStatus()
+      .then((list) => {
+        const hit = list.find((s) => s.space_id === spaceId);
+        if (hit) setStreamMode(hit.mode);
+      })
+      .catch(() => {});
+
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleRefresh = () => {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        load(false, taskProjectFilter);
+      }, 150);
+    };
+
+    const un = onHubEvent((ev) => {
+      if (ev.space_id !== spaceId) return;
+      if (ev.kind === "stream_status") {
+        setStreamMode(ev.mode);
+        if (ev.mode === "expired") {
+          onLogout(true);
+        } else if (ev.mode === "sse") {
+          scheduleRefresh();
+        }
+        return;
+      }
+      if (
+        ev.kind === "signal" &&
+        ["tasks.updated", "projects.updated", "contacts.updated"].includes(ev.topic)
+      ) {
+        scheduleRefresh();
+      } else if (ev.kind === "event") {
+        scheduleRefresh();
+      }
+    });
+
+    // SSE 正常工作时不再高频轮询；仅保留 60 秒低频兜底防止极端代理丢包
+    const fallbackTimer = setInterval(() => load(false, taskProjectFilter), 60_000);
+    return () => {
+      clearTimeout(debounceTimer);
+      clearInterval(fallbackTimer);
+      un.then((f) => f());
+    };
   }, [spaceId, taskProjectFilter]);
 
   const now = Date.now();
@@ -834,6 +878,18 @@ function TeamHome({
           {team.user?.display_name}{isAdmin ? "（管理员）" : ""}
           <i />
           {team.url.replace(/^https?:\/\//, "")}
+        </span>
+        <span
+          className={"pill " + (streamMode === "sse" ? "team-st-ok" : streamMode === "polling" ? "team-st-warn" : "team-st-muted")}
+          title={
+            streamMode === "sse"
+              ? "SSE 实时推送已连接（新事件与任务状态变更秒级同步）"
+              : streamMode === "polling"
+                ? "SSE 不可用，已自动降级为轮询同步"
+                : "正在建立实时推送连接…"
+          }
+        >
+          {streamMode === "sse" ? "实时推送" : streamMode === "polling" ? "轮询降级" : "连接中"}
         </span>
         {isAdmin && (
           <button className="btn icon mini ghost" title="重命名团队" onClick={renameTeam}>
