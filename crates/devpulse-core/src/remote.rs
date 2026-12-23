@@ -1,16 +1,31 @@
 //! Git 远端仅用于项目匹配，保留路径中的 @，去除 authority 中的身份信息。
 pub fn sanitize_remote(raw: &str) -> String {
-    let raw = raw.trim();
-    let start = raw.find("://").map_or(0, |i| i + 3);
-    let rest = &raw[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    if let Some(at) = rest[..end].rfind('@') {
-        // 无 scheme 的 scp 写法只处理 user@host:path，避免改写普通文件名。
-        if start > 0 || rest[at + 1..end].contains(':') {
-            return format!("{}{}", &raw[..start], &rest[at + 1..]);
-        }
+    let raw = raw.split(['?', '#']).next().unwrap_or_default().trim();
+    if raw.contains('\\') || raw.chars().any(char::is_control) {
+        return String::new();
     }
-    raw.to_owned()
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "ssh" | "git" | "git+ssh" | "ssh+git") {
+            return String::new();
+        }
+        let Some((authority, path)) = rest.split_once('/') else { return String::new() };
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        if host.is_empty() || host.contains(char::is_whitespace) {
+            return String::new();
+        }
+        return format!("{scheme}://{host}/{path}");
+    }
+    let Some((authority, path)) = raw.split_once(':') else { return String::new() };
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if authority.contains('/')
+        || host.len() <= 1
+        || matches!(host, ".." | "file")
+        || !host.chars().all(|c| c.is_alphanumeric() || ".-_".contains(c))
+        || path.is_empty()
+    {
+        return String::new();
+    }
+    format!("{host}:{path}")
 }
 
 /// 归一化仓库远端标识（忽略协议、用户名、`.git`、尾斜杠与大小写），用于跨设备/SSH 与 HTTPS 匹配同一项目。
@@ -39,7 +54,7 @@ pub fn canonical_remote(raw: &str) -> Option<String> {
 pub fn same_remote(a: &str, b: &str) -> bool {
     match (canonical_remote(a), canonical_remote(b)) {
         (Some(x), Some(y)) => x == y,
-        _ => sanitize_remote(a) == sanitize_remote(b),
+        _ => false,
     }
 }
 
@@ -52,7 +67,7 @@ pub fn scrub_stored_remotes(conn: &rusqlite::Connection, hub: bool) -> rusqlite:
     };
     let tx = conn.unchecked_transaction()?;
     for (table, column) in tables {
-        let mut stmt = tx.prepare(&format!("SELECT rowid, {column} FROM {table} WHERE instr({column}, '@') > 0"))?;
+        let mut stmt = tx.prepare(&format!("SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"))?;
         let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
         let mut update = tx.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"))?;
         for row in rows {
@@ -78,7 +93,13 @@ mod tests {
             ("ssh://changeme@[::1]:22/a", "ssh://[::1]:22/a"),
             ("changeme@example.org:a/b.git", "example.org:a/b.git"),
             ("https://example.org/a@b.git", "https://example.org/a@b.git"),
-            ("/tmp/a@b", "/tmp/a@b"),
+            ("/tmp/a@b", ""),
+            ("file:///Users/private/repo", ""),
+            ("../local.git", ""),
+            (r"C:\work\repo", ""),
+            (r"\\server\share", ""),
+            ("https://private/repo.git?token=test#frag", "https://private/repo.git"),
+            ("git@gitlab:team/repo#ref", "gitlab:team/repo"),
         ] {
             assert_eq!(sanitize_remote(raw), expected);
             assert_eq!(sanitize_remote(expected), expected);
@@ -87,6 +108,7 @@ mod tests {
 
     #[test]
     fn canonical_remote_matches_ssh_and_https() {
+        assert!(!same_remote("/tmp/a", "/tmp/b"));
         assert!(same_remote("git@github.com:Team/DevPulse.git", "https://changeme@github.com/team/devpulse"));
         assert!(same_remote("ssh://git@gitlab.example.org/group/app.git", "https://gitlab.example.org/group/app/"));
         assert!(!same_remote("https://github.com/team/a.git", "https://github.com/team/b.git"));

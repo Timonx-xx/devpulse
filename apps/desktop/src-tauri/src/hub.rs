@@ -7,32 +7,63 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use devpulse_core::Store;
-use devpulse_runner::Engine;
+use devpulse_runner::{Engine, feishu::secrets::SecretVault};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 #[derive(Clone)]
 pub struct HubClient {
     http: reqwest::Client,
+    vault: Arc<SecretVault>,
 }
 
 #[derive(Serialize)]
 pub struct HubState {
     pub url: Option<String>,
     pub connected: bool,
+    pub share_tasks: bool,
     pub user: Option<Value>,
 }
 
 impl HubClient {
-    pub fn new() -> Self {
-        Self { http: reqwest::Client::builder().timeout(Duration::from_secs(20)).build().expect("http client") }
+    pub fn token(&self, s: &Store) -> Result<Option<String>, String> {
+        let url = s.meta_get("hub_url").map_err(|e| e.to_string())?;
+        let v = self.vault.load()?;
+        Ok(if v.hub_url == url && url.is_some() { v.hub_token.clone() } else { None })
+    }
+
+    pub fn set_token(&self, s: &mut Store, url: Option<&str>, token: Option<&str>) -> Result<(), String> {
+        self.vault.update(|v| {
+            v.hub_token = token.map(str::to_owned);
+            v.hub_url = url.map(str::to_owned);
+        })?;
+        s.meta_set("hub_token", None).map_err(|e| e.to_string())
+    }
+
+    pub fn migrate(&self, s: &mut Store) -> Result<(), String> {
+        if let Some(token) = s.meta_get("hub_token").map_err(|e| e.to_string())? {
+            let url = s.meta_get("hub_url").map_err(|e| e.to_string())?;
+            self.set_token(s, url.as_deref(), Some(&token))?;
+        }
+        Ok(())
+    }
+
+    pub fn new(vault: Arc<SecretVault>) -> Self {
+        Self {
+            vault,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(20))
+                .build()
+                .expect("http client"),
+        }
     }
 
     pub fn state(&self, s: &Store) -> HubState {
         let url = s.meta_get("hub_url").ok().flatten();
-        let token = s.meta_get("hub_token").ok().flatten();
+        let token = self.token(s).ok().flatten();
         let user = s.meta_get("hub_user").ok().flatten().and_then(|u| serde_json::from_str(&u).ok());
-        HubState { url, connected: token.is_some(), user }
+        HubState { url, connected: token.is_some(), user, share_tasks: sharing(s) }
     }
 
     /// `kind`：`setup`（首个管理员）/ `login` / `register`（邀请码）。
@@ -71,6 +102,12 @@ pub const EXPIRED: &str = "团队登录已失效，请重新登录";
 
 fn sanitize_payload(body: &mut Value) {
     fn clean(item: &mut Value) {
+        if let Some(Value::String(title)) = item.get_mut("title") {
+            *title = devpulse_runner::project::safe_title(title);
+        }
+        if let Some(Value::String(title)) = item.pointer_mut("/context/task/title") {
+            *title = devpulse_runner::project::safe_title(title);
+        }
         if let Some(Value::String(remote)) = item.get_mut("project_remote") {
             *remote = devpulse_core::remote::sanitize_remote(remote);
         }
@@ -82,6 +119,30 @@ fn sanitize_payload(body: &mut Value) {
     if let Some(tasks) = body.get_mut("tasks").and_then(Value::as_array_mut) {
         tasks.iter_mut().for_each(clean);
     }
+}
+
+#[test]
+fn migrate_legacy_hub_session_and_bind_to_origin() {
+    let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
+    let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
+    let mut s = Store::open_in_memory().unwrap();
+    s.meta_set("hub_url", Some("https://one")).unwrap();
+    s.meta_set("hub_token", Some("legacy")).unwrap();
+    hub.migrate(&mut s).unwrap();
+    assert_eq!(s.meta_get("hub_token").unwrap(), None);
+    assert_eq!(hub.token(&s).unwrap().as_deref(), Some("legacy"));
+    assert!(sharing(&s));
+    s.meta_set("hub_share_tasks", Some("0")).unwrap();
+    assert!(!sharing(&s));
+    s.meta_set("hub_url", Some("https://other")).unwrap();
+    assert!(hub.token(&s).unwrap().is_none());
+    hub.set_token(&mut s, None, None).unwrap();
+    assert!(hub.vault.load().unwrap().hub_token.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn sharing(s: &Store) -> bool {
+    s.meta_get("hub_share_tasks").is_ok_and(|v| v.is_none_or(|v| v == "1"))
 }
 
 fn normalize(url: &str) -> Result<String, String> {
@@ -147,7 +208,11 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
             tokio::time::sleep(Duration::from_secs(20)).await;
             let payload = {
                 let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
-                let (Some(url), Some(token)) = (s.meta_get("hub_url").ok().flatten(), s.meta_get("hub_token").ok().flatten()) else {
+                if !sharing(&s) {
+                    last_sent = None;
+                    continue;
+                }
+                let (Some(url), Some(token)) = (s.meta_get("hub_url").ok().flatten(), hub.token(&s).ok().flatten()) else {
                     last_sent = None;
                     continue;
                 };
@@ -175,11 +240,12 @@ pub fn spawn_sync(engine: Arc<Engine>, hub: HubClient) {
 fn strips_remote_credentials_from_capsule_and_sync() {
     let raw = "https://changeme:changeme@example.org/project";
     let mut capsule = json!({"project_remote":raw, "context":{"project":{"name":"demo","remote_url":raw}}});
-    let mut sync = json!({"tasks":[{"project_remote":raw}, {"project_remote":null}]});
+    let mut sync = json!({"tasks":[{"title":"Bearer private-example","project_remote":raw}, {"project_remote":null}]});
     sanitize_payload(&mut capsule);
     sanitize_payload(&mut sync);
     assert_eq!(capsule["project_remote"], "https://example.org/project");
     assert_eq!(capsule["context"]["project"]["remote_url"], "https://example.org/project");
+    assert_eq!(sync["tasks"][0]["title"], "[REDACTED]");
     assert_eq!(sync["tasks"][0]["project_remote"], "https://example.org/project");
     assert!(sync["tasks"][1]["project_remote"].is_null());
 }

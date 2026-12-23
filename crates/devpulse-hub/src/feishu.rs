@@ -570,13 +570,21 @@ pub async fn oauth_start(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompleteOAuthReq {
     pub state: String,
+    pub code: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Identity {
+    #[serde(default)]
     pub open_id: String,
     #[serde(default)]
     pub union_id: Option<String>,
     #[serde(default)]
     pub tenant_key: Option<String>,
+    #[serde(rename = "name")]
     pub feishu_name: String,
     #[serde(default)]
     pub avatar_url: Option<String>,
@@ -584,6 +592,79 @@ pub struct CompleteOAuthReq {
 
 /// 团队成员 OAuth 身份绑定提交（校验单次 state 并建立 user_id <-> open_id 唯一映射）。
 pub async fn oauth_callback(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<CompleteOAuthReq>) -> ApiResult {
+    complete(hub, headers, req, exchange).await
+}
+
+async fn exchange(app: String, secret: String, redirect: String, code: String) -> Result<Identity, ApiError> {
+    exchange_at("https://open.feishu.cn/open-apis/authen", app, secret, redirect, code).await
+}
+
+async fn exchange_at(base: &str, app: String, secret: String, redirect: String, code: String) -> Result<Identity, ApiError> {
+    let failed = || ApiError(StatusCode::BAD_GATEWAY, "飞书授权失败，请重新授权".into());
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| failed())?;
+    let token: Value = client
+        .post(format!("{base}/v2/oauth/token"))
+        .json(&json!({"client_id":app,"client_secret":secret,"redirect_uri":redirect,
+                      "grant_type":"authorization_code","code":code}))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| failed())?
+        .json()
+        .await
+        .map_err(|_| failed())?;
+    if token.get("code").is_some_and(|v| v != 0) {
+        return Err(failed());
+    }
+    let bearer = token["access_token"].as_str().filter(|s| !s.is_empty()).ok_or_else(failed)?;
+    let mut info: Value = client
+        .get(format!("{base}/v1/user_info"))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| failed())?
+        .json()
+        .await
+        .map_err(|_| failed())?;
+    if info["code"] != 0 {
+        return Err(failed());
+    }
+    serde_json::from_value(info["data"].take()).map_err(|_| failed())
+}
+
+pub(super) async fn complete<F: std::future::Future<Output = Result<Identity, ApiError>>>(
+    hub: Hub,
+    headers: HeaderMap,
+    input: CompleteOAuthReq,
+    fetch: impl FnOnce(String, String, String, String) -> F,
+) -> ApiResult {
+    if input.code.trim().is_empty() {
+        return Err(bad("缺少飞书授权码"));
+    }
+    let (cfg, secret, redirect, owner) = {
+        let db = hub.db();
+        let user = hub.auth_db(&db, &headers)?;
+        let cfg = load_stored_config(&db)?;
+        let secret = hub
+            .cipher
+            .decrypt(AAD_APP_SECRET, cfg.app_secret_enc.as_deref().ok_or_else(|| bad("未配置飞书应用"))?)
+            .map_err(|_| bad("飞书应用配置不可用"))?;
+        let redirect: String = db
+            .query_row(
+                "DELETE FROM feishu_oauth_states WHERE state=?1 AND user_id=?2 AND expires_at>?3 RETURNING redirect_uri",
+                params![input.state.trim(), user.id, now_ms()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| bad("OAuth state 无效或已过期"))?;
+        (cfg, secret, redirect, user.id)
+    };
+    let req = fetch(cfg.app_id.clone(), secret, redirect, input.code).await?;
     let mut conn = hub.db();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let u = hub.auth_db(&tx, &headers)?;
@@ -596,15 +677,9 @@ pub async fn oauth_callback(State(hub): State<Hub>, headers: HeaderMap, Json(req
         return Err(bad("飞书昵称不能为空"));
     }
     let now = now_ms();
-    let owner: Option<String> = tx
-        .query_row(
-            "DELETE FROM feishu_oauth_states WHERE state=?1 AND expires_at>?2 RETURNING user_id",
-            params![req.state.trim(), now],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if owner.as_deref() != Some(u.id.as_str()) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "OAuth state 无效或已过期".into()));
+    let current = load_stored_config(&tx)?;
+    if u.id != owner || cfg.app_id != current.app_id || cfg.app_secret_enc != current.app_secret_enc {
+        return Err(bad("授权期间配置已改变，请重试"));
     }
     let taken_by: Option<String> = tx
         .query_row("SELECT user_id FROM feishu_member_bindings WHERE open_id=?1", [open_id], |r| r.get(0))
@@ -648,6 +723,9 @@ pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: B
         load_callback_secrets(&db, &hub.cipher)?
     };
 
+    if secrets.encrypt_key.is_none() && secrets.verification_token.is_none() {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "未配置飞书回调凭据".into()));
+    }
     // 1. 签名校验（配置了 encrypt_key 时强制开启）
     if let Some(ref key) = secrets.encrypt_key {
         let ts = headers
@@ -668,6 +746,21 @@ pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: B
     }
 
     let payload: Value = serde_json::from_slice(&body).map_err(|_| bad("回调 JSON 解析失败"))?;
+
+    let payload = if let Some(key) = &secrets.encrypt_key {
+        use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+        let invalid = || bad("飞书回调密文无效");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload["encrypt"].as_str().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        let (iv, ciphertext) = bytes.split_at_checked(16).ok_or_else(invalid)?;
+        let plain = cbc::Decryptor::<aes::Aes256>::new(&Sha256::digest(key), iv.into())
+            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+            .map_err(|_| invalid())?;
+        serde_json::from_slice(&plain).map_err(|_| invalid())?
+    } else {
+        payload
+    };
 
     // 2. URL 校验挑战
     if payload.get("type").and_then(Value::as_str) == Some("url_verification") {
@@ -891,4 +984,43 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[tokio::test]
+async fn oauth_exchanges_code_before_reading_identity() {
+    use axum::{
+        Router,
+        routing::{get, post},
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route(
+            "/v2/oauth/token",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(
+                    body,
+                    json!({"client_id":"app","client_secret":"secret","redirect_uri":"https://example.org/cb",
+                "grant_type":"authorization_code","code":"once"})
+                );
+                Json(json!({"code":0,"access_token":"issued"}))
+            }),
+        )
+        .route(
+            "/v1/user_info",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer issued");
+                Json(json!({"code":0,"data":{"open_id":"ou_verified","name":"成员"}}))
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let identity =
+        exchange_at(&format!("http://{addr}"), "app".into(), "secret".into(), "https://example.org/cb".into(), "once".into())
+            .await
+            .unwrap();
+    assert_eq!(identity.open_id, "ou_verified");
+    server.abort();
+    let _ = server.await;
 }

@@ -369,7 +369,36 @@ fn hook_output(stdout: &[u8], stderr: &[u8]) -> String {
     joined.chars().take(600).collect()
 }
 
-const SECRET_PATTERN: &str = r"(-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})";
+const SECRET_PATTERN: &str = r"(-----BEGIN (?:(?:RSA|EC|OPENSSH|DSA|PGP|ENCRYPTED) )?PRIVATE KEY(?: BLOCK)?-----|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|dph_[A-Za-z0-9_-]{12,})";
+
+pub fn safe_title(title: &str) -> String {
+    static SENSITIVE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(&format!(r"{SECRET_PATTERN}|(?i:[a-z][a-z0-9+.-]*://[^/\s]*(?:@|…$)|(?:password|passwd|token|api[_-]?key|secret)\s*[:=]\s*\S+|(?:bearer|basic)\s+\S+|(?:sk-(?:proj-|ant-)|github_pat_|ghp_|dph_)\S*)")).unwrap()
+    });
+    let clean = SENSITIVE.replace_all(title, "[REDACTED]");
+    crate::feishu::secrets::redact_patterns(&clean)
+}
+
+#[test]
+fn protects_credentials_and_blocks_failed_diff() {
+    let tail = "a".repeat(24);
+    let pattern = Regex::new(SECRET_PATTERN).unwrap();
+    for sample in [
+        ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+        format!("sk-proj-{tail}"),
+        format!("sk-ant-{tail}"),
+        format!("github_pat_{tail}"),
+    ] {
+        assert!(pattern.is_match(&sample));
+        assert_eq!(safe_title(&sample), "[REDACTED]");
+    }
+    assert!(!safe_title("https://user:private@internal/a?token=private").contains("private"));
+    assert!(
+        pre_merge_check(Path::new("/nonexistent-devpulse-test"), "missing")
+            .iter()
+            .any(|f| f.rule == "secret" && f.level == "block")
+    );
+}
 
 fn is_kb_file(f: &str) -> bool {
     let low = f.to_lowercase();
@@ -393,9 +422,16 @@ pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
             message: format!("{} 条提交信息不符合 Conventional Commits，例如：{}", bad.len(), bad[0]),
         });
     }
-    let diff = git::run(repo, &["diff", "-U0", &format!("HEAD...{branch}")]).unwrap_or_default();
+    let Ok(diff) = git::run(repo, &["diff", "--no-ext-diff", "-U0", &format!("HEAD...{branch}")]) else {
+        out.push(HookFinding {
+            level: "block".into(),
+            rule: "secret".into(),
+            message: "无法读取合并差异，凭据检查未完成".into(),
+        });
+        return out;
+    };
     let secret = Regex::new(SECRET_PATTERN).unwrap();
-    if diff.lines().any(|l| l.starts_with('+') && !l.starts_with("+++") && secret.is_match(l)) {
+    if diff.lines().any(|l| l.starts_with('+') && secret.is_match(l)) {
         out.push(HookFinding { level: "block".into(), rule: "secret".into(), message: "新增代码中疑似包含明文密钥或私钥".into() });
     }
     let files = git::run(repo, &["diff", "--name-only", &format!("HEAD...{branch}")]).unwrap_or_default();

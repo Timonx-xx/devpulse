@@ -32,7 +32,7 @@ covers: ["crates/devpulse-core/src/feishu.rs", "crates/devpulse-runner/src/feish
 
 1. 打开「设置 → 飞书文档」：
    - 填写 **App ID** 与 **App Secret** 并点击「保存配置」。
-   - **安全边界**：App Secret、OAuth `access_token` 与 `refresh_token` 均以 Encrypt-then-MAC 独立加密存储在数据目录的 `.feishu-vault.enc`（Unix 强制 `0600` 权限），绝不进入 `devpulse.db`、不进入 GitHub 多设备同步、不落明文日志。
+   - **安全边界**：App Secret、OAuth `access_token` 与 `refresh_token` 与本机 Hub 登录令牌均以 ChaCha20-Poly1305 加密存储在数据目录的 `.feishu-vault.enc`（Unix 强制 `0600` 权限），绝不进入 `devpulse.db`、不进入 GitHub 多设备同步、不落明文日志。
    - 点击「测试连接」验证应用凭证有效。
 2. 点击「打开飞书授权」：
    - DevPulse 会在本机临时监听回环回调端口并在浏览器打开飞书授权页；确认授权后自动回跳完成身份绑定（若浏览器被策略拦截，可复制授权链接或手动粘贴回跳 URL / 授权码）。
@@ -58,6 +58,9 @@ Hub 团队版飞书接口一览：
 | `GET /api/feishu/capabilities` | 登录成员 | 查询中心飞书模式（`reserved` / `configured`）与回调路径 |
 | `GET / PUT / DELETE /api/feishu/config` | 仅管理员 | 查看脱敏配置视图、加密保存/局部更新或清空团队飞书 4 项配置 |
 | `POST /api/feishu/oauth/start` | 登录成员 | 签发单次 OAuth `state`（10 分钟过期）并返回授权地址 |
-| `POST /api/feishu/oauth/callback` | 登录成员 | 校验并消费 `state`，建立 Hub 成员 `user_id ↔ open_id` 唯一绑定 |
+| `POST /api/feishu/oauth/callback` | 登录成员 | 仅接收 `state` 和 `code`。Hub 消费当前成员的一次性状态，向飞书换取身份，建立 Hub 成员 `user_id ↔ open_id` 唯一绑定 |
 | `GET / DELETE /api/feishu/oauth/binding` | 登录成员 | 查看或解绑当前成员的团队飞书身份 |
-| `POST /api/feishu/events/callback` | 飞书回调 | 事件订阅 2.0 回调（实时读取库内加密 Token/Key，支持 `url_verification` 挑战、`X-Lark-Signature` 验签、`event_id` 幂等去重，并将 `@提及` 路由到成员 `/api/events`） |
+| `POST /api/feishu/events/callback` | 飞书回调 | 事件订阅 2.0 回调（未配置 Token 和 Key 时拒绝请求，配置 Key 后先验签再解密 AES-256-CBC 信封，支持 `url_verification` 挑战、`X-Lark-Signature` 验签、`event_id` 幂等去重，并将 `@提及` 路由到成员 `/api/events`） |
+
+
+个人版同步遇到超过 5 页的正文或多维表、超过 12 张工作表或单表超出 200 行 × 26 列时会报告超限。评论读取失败会在绑定条目显示警告。旧版本地保险箱在首次成功读取后升级，升级前请备份数据目录，旧版客户端不能读取新格式。

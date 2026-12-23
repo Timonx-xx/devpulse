@@ -373,8 +373,8 @@ impl Engine {
 
     async fn server(self: &Arc<Self>) -> Result<Arc<AppServer>> {
         let mut guard = self.server.lock().await;
-        // 仅向子进程透传最新的环境变量值（不注册全局 MCP；是否注入 MCP 由各项目线程单独控制）
-        let (extra_env, desired_fp) = self.pds.server_env();
+        // 环境变量名变更时回收空闲进程，以便清除新指定的变量。令牌不传给共享进程。
+        let desired_fp = Some(self.pds.load_config().normalized_env_var());
         if let Some(s) = guard.as_ref() {
             let current_fp = lock(&self.server_mcp_fp).clone();
             if current_fp == desired_fp || !self.is_idle() {
@@ -391,15 +391,10 @@ impl Engine {
                 old.shutdown().await;
             }
         }
-        let bin: CodexBinary = tokio::task::spawn_blocking(codex::locate)
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| EngineError::Invalid("未找到 codex：请先安装（npm i -g @openai/codex）并在终端执行 codex login".into()))?;
-        let opts = SpawnOptions {
-            extra_args: Vec::new(),
-            extra_env: extra_env.into_iter().map(|(k, v)| (k, v.expose().to_string())).collect(),
-        };
+        let bin: CodexBinary = tokio::task::spawn_blocking(codex::locate).await.ok().flatten().ok_or_else(|| {
+            EngineError::Invalid("未找到 codex：请先安装（npm i -g @openai/codex）并在终端执行 codex login".into())
+        })?;
+        let opts = SpawnOptions { extra_args: Vec::new(), extra_env: Vec::new() };
         let (server, _init, rx) = AppServer::spawn_with_options(&bin, None, opts).await?;
         *lock(&self.server_mcp_fp) = desired_fp;
         *guard = Some(server.clone());
@@ -641,9 +636,7 @@ impl Engine {
         let task = lock(&self.store).get_task(&session.task_id)?;
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
         // 仅对已启用 PDS 的项目在首次派活前做一次快速只读工具探测；未启用项目零探测、零注入。
-        if self.pds.prepare_for_project(project_id).is_some_and(|i| i.needs_discovery) {
-            self.pds.discover_best_effort().await;
-        }
+        self.pds.discover_best_effort(project_id).await;
         let pds_inj = self.pds.prepare_for_project(project_id);
         let desired_pds_fp = pds_inj.as_ref().map(|i| i.fingerprint.clone());
 
@@ -667,7 +660,11 @@ impl Engine {
             "serviceName": "devpulse",
         });
         if let Some(ref inj) = pds_inj {
-            params["config"] = inj.thread_config.clone();
+            params["config"] = self
+                .pds
+                .thread_config(project_id.unwrap_or_default(), inj)
+                .await
+                .ok_or_else(|| EngineError::Invalid("无法启动 PDS 只读连接".into()))?;
         }
         let explicit = settings.model.as_deref().is_some_and(|m| !m.is_empty());
         if let Some(m) = settings.model.filter(|m| !m.is_empty()) {
@@ -1186,15 +1183,9 @@ impl Engine {
             old.client.shutdown().await;
         }
 
-        let (extra_env_raw, _) = self.pds.server_env();
-        let extra_env: Vec<(String, String)> = extra_env_raw
-            .into_iter()
-            .map(|(k, v)| (k, v.expose().to_string()))
-            .collect();
         let args = agent_cfg.effective_args();
-        let (client, mut rx) = acp::AcpClient::spawn(bin, &args, Some(cwd), &extra_env)
-            .await
-            .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let (client, mut rx) =
+            acp::AcpClient::spawn(bin, &args, Some(cwd), &[]).await.map_err(|e| EngineError::Invalid(e.to_string()))?;
 
         let mcp_servers = Value::Array(Vec::new());
         let resumed = if !task.scratch
@@ -1600,11 +1591,6 @@ impl Engine {
             None
         };
         let resume_session_id = if fresh { None } else { session.engine_thread_id.clone() };
-        let (extra_env_raw, _) = self.pds.server_env();
-        let extra_env: Vec<(String, String)> = extra_env_raw
-            .into_iter()
-            .map(|(k, v)| (k, v.expose().to_string()))
-            .collect();
 
         let req = stream_cli::StreamCliRequest {
             driver: agent_cfg.driver,
@@ -1617,7 +1603,7 @@ impl Engine {
             model: model.clone(),
             effort: effort.clone(),
             mode: self.settings().mode,
-            extra_env,
+            extra_env: Vec::new(),
         };
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -2685,6 +2671,7 @@ fn compact_item(item: &Value) -> Value {
 /// 由首条消息生成任务标题。
 pub fn auto_title(prompt: &str) -> String {
     let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("新任务");
+    let line = crate::project::safe_title(line);
     let t: String = line.chars().take(40).collect();
     if line.chars().count() > 40 { format!("{t}…") } else { t }
 }
@@ -2778,6 +2765,7 @@ mod tests {
     #[test]
     fn titles_and_slugs() {
         assert_eq!(auto_title("\n  修复登录页白屏\n细节……"), "修复登录页白屏");
+        assert!(!auto_title(&format!("修复 https://u:{}@host", "x".repeat(90))).contains("xxx"));
         assert!(auto_title(&"长".repeat(50)).ends_with('…'));
         assert_eq!(slugify("My App!"), "my-app");
         assert_eq!(slugify("研发平台"), "project");
@@ -2822,11 +2810,9 @@ mod tests {
                 enabled_project_ids: Some(vec!["proj-a".into()]),
             })
             .unwrap();
-        // 已启用项目注入
-        let instr_a = e.instructions_for(Some("proj-a"));
-        assert!(instr_a.contains("PDS MCP"));
-        assert!(instr_a.contains("只读优先"));
-        assert!(e.pds().prepare_for_project(Some("proj-a")).is_some());
+        // 探测成功前不注入工具或指引
+        assert!(!e.instructions_for(Some("proj-a")).contains("PDS MCP"));
+        assert!(e.pds().prepare_for_project(Some("proj-a")).is_none());
 
         // 未启用项目与临时会话零注入
         assert!(!e.instructions_for(Some("proj-b")).contains("PDS MCP"));

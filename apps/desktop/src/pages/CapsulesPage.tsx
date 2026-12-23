@@ -172,7 +172,7 @@ export function CapsulesPage() {
     api.hubState().then((h) => {
       setHub(h);
       if (h.connected) setBox((cur) => (cur === "local" ? "inbox" : cur));
-    }).catch(() => setHub({ url: null, connected: false, user: null }));
+    }).catch(() => setHub({ url: null, connected: false, user: null, share_tasks: false }));
   }, []);
 
   const loadHub = async (targetBox = box) => {

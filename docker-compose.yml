@@ -10,6 +10,7 @@ services:
     environment:
       DEVPULSE_HUB_LISTEN: "0.0.0.0:7878"
       DEVPULSE_HUB_DATA: "/data"
+      DEVPULSE_HUB_SETUP_TOKEN: "${DEVPULSE_HUB_SETUP_TOKEN:-}"
       TZ: "${TZ:-Asia/Shanghai}"
       # 团队版飞书配置（App ID / App Secret / Verification Token / Encrypt Key）
       # 已改为管理员在 DevPulse 客户端内在线配置并加密存入 /data/hub.db（密钥文件 /data/.hub-secret.key），无需配置环境变量。

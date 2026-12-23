@@ -386,25 +386,8 @@ pub enum ParsedChunk {
     Error(String),
 }
 
-async fn run_cli_qa(
-    qa_id: String,
-    agent: String,
-    bin: PathBuf,
-    cwd: PathBuf,
-    prompt: String,
-    mut cancel_rx: oneshot::Receiver<()>,
-    emit: QaEmit,
-) {
-    let mut cmd = Command::new(&bin);
-    cmd.current_dir(&cwd)
-        .env("PATH", tool_path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    quiet_tokio(&mut cmd);
-
-    match agent.as_str() {
+fn readonly_args(cmd: &mut Command, agent: &str) {
+    match agent {
         "claude" => {
             cmd.args([
                 "-p",
@@ -424,13 +407,45 @@ async fn run_cli_qa(
             ]);
         }
         "opencode" => {
-            cmd.args(["run", "--format", "json", "--archived"]);
+            cmd.env("OPENCODE_CONFIG_CONTENT", r#"{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","bash":"deny","edit":"deny","write":"deny","task":"deny"}}"#);
+            cmd.args(["run", "--agent", "plan", "--format", "json", "--archived"]);
         }
         "gemini" => {
-            cmd.args(["-p", "", "--output-format", "stream-json"]);
+            cmd.args(["-p", "", "--approval-mode", "plan", "--sandbox", "--output-format", "stream-json"]);
         }
         _ => {}
     }
+}
+
+#[test]
+fn qa_requires_plan_mode() {
+    for (agent, flag) in [("gemini", "--approval-mode"), ("opencode", "--agent")] {
+        let mut cmd = Command::new("unused");
+        readonly_args(&mut cmd, agent);
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(args.windows(2).any(|w| w[0] == flag && w[1] == "plan"));
+    }
+}
+
+async fn run_cli_qa(
+    qa_id: String,
+    agent: String,
+    bin: PathBuf,
+    cwd: PathBuf,
+    prompt: String,
+    mut cancel_rx: oneshot::Receiver<()>,
+    emit: QaEmit,
+) {
+    let mut cmd = Command::new(&bin);
+    cmd.current_dir(&cwd)
+        .env("PATH", tool_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    quiet_tokio(&mut cmd);
+
+    readonly_args(&mut cmd, &agent);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,

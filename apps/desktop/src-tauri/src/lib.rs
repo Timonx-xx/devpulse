@@ -631,6 +631,11 @@ async fn git_commit_diff(st: State<'_, AppState>, target: String, hash: String) 
 // ---------------------------------------------------------------- 团队中心（hub）
 
 #[tauri::command]
+fn hub_share_tasks(st: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
+    store(&st).meta_set("hub_share_tasks", Some(if enabled { "1" } else { "0" })).map_err(err)
+}
+
+#[tauri::command]
 fn hub_state(st: State<'_, AppState>) -> hub::HubState {
     st.hub.state(&store(&st))
 }
@@ -640,8 +645,9 @@ async fn hub_auth(st: State<'_, AppState>, url: String, kind: String, body: Valu
     let device = store(&st).device_id().to_string();
     let (token, user) = st.hub.auth(&url, &kind, body, &device).await?;
     let mut s = store(&st);
-    s.meta_set("hub_url", Some(url.trim_end_matches('/'))).map_err(err)?;
-    s.meta_set("hub_token", Some(&token)).map_err(err)?;
+    let url = url.trim().trim_end_matches('/');
+    st.hub.set_token(&mut s, Some(url), Some(&token))?;
+    s.meta_set("hub_url", Some(url)).map_err(err)?;
     s.meta_set("hub_user", Some(&user.to_string())).map_err(err)?;
     Ok(st.hub.state(&s))
 }
@@ -651,8 +657,8 @@ async fn hub_logout(st: State<'_, AppState>) -> CmdResult<()> {
     let (url, token) = {
         let mut s = store(&st);
         let url = s.meta_get("hub_url").map_err(err)?;
-        let token = s.meta_get("hub_token").map_err(err)?;
-        s.meta_set("hub_token", None).map_err(err)?;
+        let token = st.hub.token(&s)?;
+        st.hub.set_token(&mut s, None, None)?;
         s.meta_set("hub_user", None).map_err(err)?;
         (url, token)
     };
@@ -667,14 +673,14 @@ async fn hub_logout(st: State<'_, AppState>) -> CmdResult<()> {
 async fn hub_request(st: State<'_, AppState>, method: String, path: String, body: Option<Value>) -> CmdResult<Value> {
     let (url, token) = {
         let s = store(&st);
-        (s.meta_get("hub_url").ok().flatten(), s.meta_get("hub_token").ok().flatten())
+        (s.meta_get("hub_url").ok().flatten(), st.hub.token(&s)?)
     };
     let (Some(url), Some(token)) = (url, token) else { return Err("尚未连接团队中心".into()) };
     let result = st.hub.request(&url, &token, &method, &path, body).await;
     if result.as_ref().is_err_and(|e| e == hub::EXPIRED) {
         let mut s = store(&st);
-        if s.meta_get("hub_token").map_err(err)?.as_ref() == Some(&token) {
-            s.meta_set("hub_token", None).map_err(err)?;
+        if st.hub.token(&s)?.as_ref() == Some(&token) {
+            st.hub.set_token(&mut s, None, None)?;
             s.meta_set("hub_user", None).map_err(err)?;
         }
     }
@@ -765,12 +771,16 @@ pub fn run() {
             let store = Arc::new(Mutex::new(store));
             let handle = app.handle().clone();
             let engine = Engine::new(store, data_dir.clone(), Arc::new(move |e: EngineEvent| on_engine_event(&handle, e)));
-            let hub = hub::HubClient::new();
+            let feishu_svc: feishu::Handle =
+                Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
+            let hub = hub::HubClient::new(feishu_svc.vault());
+            if hub.migrate(&mut engine.store().lock().unwrap_or_else(|e| e.into_inner())).is_err() {
+                eprintln!("团队令牌迁移失败，保留原记录，请检查本地凭据库");
+            }
             hub::spawn_sync(engine.clone(), hub.clone());
             let github: sync::Handle = Arc::new(devpulse_runner::sync::GithubSync::new(engine.store().clone(), &data_dir));
             sync::spawn_loop(app.handle().clone(), github.clone());
             app.manage(github);
-            let feishu_svc: feishu::Handle = Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
             feishu::spawn_poll_loop(app.handle().clone(), feishu_svc.clone());
             app.manage(feishu_svc);
             let qa_svc = Arc::new(kb_qa::KbQaService::new(engine.clone()));
@@ -843,6 +853,7 @@ pub fn run() {
             git_op,
             git_commit_diff,
             hub_state,
+            hub_share_tasks,
             hub_auth,
             hub_logout,
             hub_request,

@@ -105,6 +105,16 @@ async function copyText(text: string, okTitle: string, okBody?: string): Promise
   }
 }
 
+function HttpWarning({ url }: { url: string }) {
+  try {
+    const { protocol, hostname } = new URL(url);
+    if (protocol === "http:" && !["localhost", "[::1]"].includes(hostname) && !/^127[.]\d+[.]\d+[.]\d+$/.test(hostname)) {
+      return <div className="banner warn">HTTP 会明文传输密码和令牌，建议使用 HTTPS。</div>;
+    }
+  } catch { /* 地址尚未填完 */ }
+  return null;
+}
+
 export function TeamPage() {
   const [hub, setHub] = useState<HubState | null>(null);
   useEffect(() => {
@@ -143,7 +153,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const [url, setUrl] = useState(initialUrl ?? "http://");
-  const [f, setF] = useState({ username: "", password: "", display_name: "", invite_code: "" });
+  const [f, setF] = useState({ username: "", password: "", display_name: "", invite_code: "", setup_token: "" });
   const [busy, setBusy] = useState(false);
 
   const validateAndSubmit = async (authKind: "login" | "register" | "setup") => {
@@ -177,6 +187,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
         password: f.password,
         display_name: f.display_name.trim(),
         invite_code: f.invite_code.trim(),
+        setup_token: authKind === "setup" ? f.setup_token : undefined,
       };
       const state = await api.hubAuth(cleanUrl, authKind, payload);
       localStorage.removeItem("dp.hubCursor");
@@ -345,6 +356,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                   <small className="team-field-hint">向搭好中心的同事或管理员索取，需以 http:// 或 https:// 开头。</small>
                 </label>
 
+                <HttpWarning url={url} />
                 {joinTab === "register" && (
                   <label className="field">
                     <span>邀请码</span>
@@ -494,6 +506,12 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
                     />
                   </label>
 
+                  <HttpWarning url={url} />
+                  <label className="field">
+                    <span>初始化口令（服务器设置后必填）</span>
+                    <input className="input" type="password" value={f.setup_token}
+                      onChange={(e) => setF({ ...f, setup_token: e.target.value })} />
+                  </label>
                   <div className="team-form-grid">
                     <label className="field">
                       <span>管理员用户名</span>
@@ -572,6 +590,7 @@ function Connect({ initialUrl, onDone }: { initialUrl: string | null; onDone: (h
 }
 
 function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boolean) => void }) {
+  const [shareTasks, setShareTasks] = useState(hub.share_tasks);
   const isAdmin = hub.user?.role === "admin";
   const [tab, setTab] = useState<"contacts" | "invites" | "feishu" | "tasks">("contacts");
   const [contacts, setContacts] = useState<HubMember[]>([]);
@@ -788,6 +807,13 @@ function TeamHome({ hub, onLogout }: { hub: HubState; onLogout: (expired?: boole
         </button>
       </Toolbar>
 
+      <HttpWarning url={hub.url ?? ""} />
+      <label className="small">
+        <input type="checkbox" checked={shareTasks} onChange={async (event) => {
+          const enabled = event.target.checked;
+          try { await api.hubShareTasks(enabled); setShareTasks(enabled); } catch (e) { toastError(e); }
+        }} /> 向团队动态同步本机任务标题和状态（关闭后保留已同步记录）
+      </label>
       {error && (
         <div className="banner warn">
           <Icon name="alert" />

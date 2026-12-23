@@ -103,7 +103,8 @@ struct PendingOAuth {
 
 pub struct FeishuService {
     store: Arc<Mutex<Store>>,
-    vault: SecretVault,
+    vault: Arc<SecretVault>,
+    refresh_gate: tokio::sync::Mutex<()>,
     http: reqwest::Client,
     tenant_cache: Mutex<Option<TenantTokenCache>>,
     pending_oauth: Mutex<Option<PendingOAuth>>,
@@ -113,7 +114,8 @@ impl FeishuService {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: impl Into<PathBuf>) -> Self {
         Self {
             store,
-            vault: SecretVault::new(data_dir),
+            vault: Arc::new(SecretVault::new(data_dir)),
+            refresh_gate: Default::default(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
@@ -121,6 +123,10 @@ impl FeishuService {
             tenant_cache: Mutex::new(None),
             pending_oauth: Mutex::new(None),
         }
+    }
+
+    pub fn vault(&self) -> Arc<SecretVault> {
+        self.vault.clone()
     }
 
     pub fn set_data_dir(&self, data_dir: impl Into<PathBuf>) {
@@ -619,10 +625,11 @@ impl FeishuService {
             FeishuDocType::Sheet => "sheet",
             FeishuDocType::Wiki => "docx",
         };
-        let raw_comments = self
-            .fetch_comments(&cfg.api_base, &token, &effective_token, file_type)
-            .await
-            .unwrap_or_default();
+        let mut warnings = Vec::new();
+        let raw_comments = self.fetch_comments(&cfg.api_base, &token, &effective_token, file_type).await.unwrap_or_else(|e| {
+            warnings.push(format!("评论同步不完整：{}", self.vault.redact(&e)));
+            Vec::new()
+        });
         parser::collect_comment_open_ids(&raw_comments, &mut unresolved_ids);
 
         let mut extracted_items: Vec<UpsertFeishuItem> = Vec::new();
@@ -799,7 +806,7 @@ impl FeishuService {
                 kb_path.as_deref(),
                 revision.as_deref(),
                 kb_synced,
-                None,
+                (!warnings.is_empty()).then_some(warnings.join("；")).as_deref(),
             )
             .map_err(|e| e.to_string())?;
 
@@ -817,7 +824,8 @@ impl FeishuService {
     // ---------------------------------------------------------------- Feishu HTTP 调用层
 
     async fn active_bearer_token(&self) -> Result<String, String> {
-        let sec = self.vault.load().unwrap_or_default();
+        let _guard = self.refresh_gate.lock().await;
+        let sec = self.vault.load()?;
         if let Some(tok) = sec.user_access_token.as_deref().filter(|s| !s.is_empty()) {
             let needs_refresh = sec.token_expires_at.is_some_and(|exp| exp - now_ms() < 300_000);
             if !needs_refresh {
@@ -973,11 +981,19 @@ impl FeishuService {
             .or_else(|| Some(refresh_token.to_string()));
         let exp = data.get("expires_in").and_then(Value::as_i64).unwrap_or(7200);
         let expires_at = now_ms() + exp * 1000;
+        let mut applied = false;
         self.vault.update(|s| {
+            if s.user_refresh_token.as_deref() != Some(refresh_token) {
+                return;
+            }
+            applied = true;
             s.user_access_token = Some(at.clone());
             s.user_refresh_token = next_rt;
             s.token_expires_at = Some(expires_at);
         })?;
+        if !applied {
+            return Err("飞书账号已变更".into());
+        }
         Ok(at)
     }
 
@@ -1158,7 +1174,7 @@ impl FeishuService {
         // 分页枚举 Base 全部子表（最多 5 页 / 500 张表）
         let mut table_metas: Vec<(String, String)> = Vec::new();
         let mut page_token: Option<String> = None;
-        for _ in 0..5 {
+        for page in 0..5 {
             let mut url = format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables?page_size=100");
             if let Some(pt) = page_token.as_deref() {
                 url.push_str(&format!("&page_token={pt}"));
@@ -1184,7 +1200,7 @@ impl FeishuService {
                         }
                         let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
                         page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-                        if !has_more || page_token.is_none() {
+                        if !next_page(page, has_more, page_token.as_deref())? {
                             break;
                         }
                     }
@@ -1239,7 +1255,7 @@ impl FeishuService {
             let mut records = Vec::new();
             let mut rec_page: Option<String> = None;
             let mut table_failed = false;
-            for _ in 0..5 {
+            for page in 0..5 {
                 let mut url = format!(
                     "{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100&user_id_type=open_id&automatic_fields=true"
                 );
@@ -1263,7 +1279,7 @@ impl FeishuService {
                         }
                         let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
                         rec_page = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-                        if !has_more || rec_page.is_none() {
+                        if !next_page(page, has_more, rec_page.as_deref())? {
                             break;
                         }
                     }
@@ -1286,9 +1302,7 @@ impl FeishuService {
             }
         }
 
-        if out.is_empty()
-            && let Some(e) = first_err
-        {
+        if let Some(e) = first_err {
             return Err(e);
         }
         Ok((title, out))
@@ -1318,7 +1332,7 @@ impl FeishuService {
 
         let mut blocks = Vec::new();
         let mut page_token: Option<String> = None;
-        for _ in 0..5 {
+        for page in 0..5 {
             let mut url = format!("{api_base}/open-apis/docx/v1/documents/{document_id}/blocks?page_size=200&user_id_type=open_id");
             if let Some(pt) = page_token.as_deref() {
                 url.push_str(&format!("&page_token={pt}"));
@@ -1336,7 +1350,7 @@ impl FeishuService {
             }
             let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
             page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-            if !has_more || page_token.is_none() {
+            if !next_page(page, has_more, page_token.as_deref())? {
                 break;
             }
         }
@@ -1395,10 +1409,13 @@ impl FeishuService {
         }
 
         let mut out = Vec::new();
-        for (sid, stitle) in metas.into_iter().take(12) {
+        if metas.len() > 12 {
+            return Err("飞书工作表超过 12 张同步上限".into());
+        }
+        for (sid, stitle) in metas {
             if let Ok(resp) = self
                 .http
-                .get(format!("{api_base}/open-apis/sheets/v2/spreadsheets/{sheet_token}/values/{sid}!A1:Z200"))
+                .get(format!("{api_base}/open-apis/sheets/v2/spreadsheets/{sheet_token}/values/{sid}!A1:AA201"))
                 .bearer_auth(token)
                 .send()
                 .await
@@ -1409,11 +1426,20 @@ impl FeishuService {
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().map(|r| r.as_array().cloned().unwrap_or_default()).collect())
                     .unwrap_or_default();
+                if rows
+                    .iter()
+                    .enumerate()
+                    .any(|(i, row)| row.iter().enumerate().any(|(j, v)| (i >= 200 || j >= 26) && !v.is_null() && v != ""))
+                {
+                    return Err("飞书工作表超过 200 行或 26 列同步上限".into());
+                }
                 out.push(FetchedSheet {
                     sheet_id: sid,
                     title: stitle,
                     values: rows,
                 });
+            } else {
+                return Err(format!("读取工作表「{stitle}」失败，请检查权限和网络"));
             }
         }
         Ok((title, out))
@@ -1428,7 +1454,7 @@ impl FeishuService {
     ) -> Result<Vec<Value>, String> {
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
-        for _ in 0..5 {
+        for page in 0..5 {
             let mut url = format!(
                 "{api_base}/open-apis/drive/v1/files/{file_token}/comments?file_type={file_type}&is_whole=false&user_id_type=open_id&page_size=50"
             );
@@ -1448,12 +1474,32 @@ impl FeishuService {
             }
             let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
             page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-            if !has_more || page_token.is_none() {
+            if !next_page(page, has_more, page_token.as_deref())? {
                 break;
             }
         }
         Ok(all)
     }
+}
+
+fn next_page(page: usize, more: bool, cursor: Option<&str>) -> Result<bool, String> {
+    if !more {
+        return Ok(false);
+    }
+    if page >= 4 {
+        return Err("飞书数据超过 5 页同步上限，请缩小范围后重试".into());
+    }
+    if cursor.is_none_or(str::is_empty) {
+        return Err("飞书分页缺少游标".into());
+    }
+    Ok(true)
+}
+
+#[test]
+fn pagination_never_reports_truncated_success() {
+    assert_eq!(next_page(4, false, None), Ok(false));
+    assert!(next_page(4, true, Some("more")).is_err());
+    assert!(next_page(1, true, None).is_err());
 }
 
 struct FetchedBitableTable {
@@ -1572,11 +1618,14 @@ mod tests {
     use crate::knowledge;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn spawn_mock_feishu_server() -> (String, tokio::task::JoinHandle<()>) {
+    async fn spawn_mock_feishu_server() -> (String, tokio::task::JoinHandle<()>, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = count.clone();
         let handle = tokio::spawn(async move {
             loop {
+                let counter = counter.clone();
                 let Ok((mut s, _)) = listener.accept().await else { break };
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 16384];
@@ -1587,6 +1636,7 @@ mod tests {
                     let body = if path.starts_with("/open-apis/auth/v3/tenant_access_token") {
                         json!({"code": 0, "tenant_access_token": "t-mock-tenant-token", "expire": 7200})
                     } else if path.starts_with("/open-apis/authen/v2/oauth/token") {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         json!({"code": 0, "access_token": "u-mock-user-token", "refresh_token": "ur-mock-refresh", "expires_in": 7200})
                     } else if path.starts_with("/open-apis/authen/v1/user_info") {
                         json!({"code": 0, "data": {"open_id": "ou_test_user", "union_id": "on_test_u", "tenant_key": "tk_1", "name": "测试研发"}})
@@ -1656,12 +1706,12 @@ mod tests {
                 });
             }
         });
-        (format!("http://{addr}"), handle)
+        (format!("http://{addr}"), handle, count)
     }
 
     #[tokio::test]
     async fn full_personal_flow_oauth_poll_task_draft_and_kb_sync() {
-        let (api_base, server) = spawn_mock_feishu_server().await;
+        let (api_base, server, token_calls) = spawn_mock_feishu_server().await;
         let data_dir = std::env::temp_dir().join(format!("dp-feishu-svc-{}", devpulse_core::ids::new_id()));
         let repo_dir = data_dir.join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
@@ -1719,6 +1769,12 @@ mod tests {
 
         let cfg2 = svc.config_view().unwrap();
         assert_eq!(cfg2.identity.as_ref().unwrap().open_id, "ou_test_user");
+
+        svc.vault.update(|v| v.token_expires_at = Some(0)).unwrap();
+        let (first, second) = tokio::join!(svc.active_bearer_token(), svc.active_bearer_token());
+        assert_eq!(first.unwrap(), second.unwrap());
+        // 一次授权和一次刷新。第二个调用方必须复用新令牌。
+        assert_eq!(token_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // 4. 项目级绑定 Buglist 多维表并执行轮询同步
         let binding = svc

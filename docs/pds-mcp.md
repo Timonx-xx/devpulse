@@ -37,6 +37,7 @@ covers: ["crates/devpulse-runner/src/pds/mod.rs", "crates/devpulse-runner/src/pd
 
 ## 4. 派活注入机制
 
-1. 共享 `codex app-server` 进程不全局注册 `mcp_servers.pds`，仅在存在启用项目且环境变量有值时透传该环境变量给子进程（确保 Windows 注册表 / macOS 登录 Shell 新建的变量立即可见）。
-2. 为已启用项目启动或续接线程（`thread/start` / `thread/resume`）时，在单线程参数中传入 `config.mcp_servers.pds`（含 `url`、`bearer_token_env_var`、`enabled_tools`）与精简只读指引 `developerInstructions`。
-3. 勾选或取消某个项目的 PDS 后，线程指纹（`pds_fp`）变化会在下次派活时自动重新 `thread/resume` 应用最新配置。
+1. Runner 启动 Agent 子进程时清除默认及已配置的令牌环境变量。共享 `codex app-server` 不持有 PDS 令牌。
+2. 首次探测失败、没有工具或白名单为空时，线程不加载 PDS，仍可处理本地任务。已启用的项目使用独立的本机回环地址和随机路径。线程配置只包含本机地址、只读 `enabled_tools` 和超时选项。
+3. Runner 在每次转发前重新检查项目开关、上游地址、变量名及只读工具列表，仅对发往 PDS 的请求添加认证头。关闭项目授权后，旧连接的后续请求也会被拒绝。
+4. 连接测试只更新探测结果。探测期间地址或变量名改变时丢弃旧结果，保留最新的项目选择。

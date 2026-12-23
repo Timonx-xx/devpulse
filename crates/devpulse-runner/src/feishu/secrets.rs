@@ -1,9 +1,9 @@
-//! 飞书凭据安全存储（Encrypt-then-MAC 加密保险箱 + 0600 权限 + 零明文日志脱敏）。
+//! 飞书凭据安全存储（ChaCha20-Poly1305 加密保险箱 + 0600 权限 + 零明文日志脱敏）。
 //!
 //! 约束：
 //! - `app_secret`、`user_access_token`、`user_refresh_token` 绝不写入 SQLite `devpulse.db`，
 //!   绝不进入 `change_log` 或 GitHub 同步，绝不通过 Debug/Display/错误文本回显。
-//! - 静态落盘采用纯 Rust SHA-256 CTR + HMAC-SHA256（Encrypt-then-MAC），兼顾 macOS 与 Windows
+//! - 静态落盘采用纯 Rust ChaCha20-Poly1305（兼容读取 v1），兼顾 macOS 与 Windows
 //!   交叉编译；密钥文件与密文文件在 Unix 上强制 0600 权限，内存销毁时调用 `zeroize`。
 
 use std::fmt;
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use base64::Engine as _;
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::Aead};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -60,6 +61,10 @@ impl fmt::Display for SecretString {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct FeishuSecrets {
     #[serde(default)]
+    pub hub_token: Option<String>,
+    #[serde(default)]
+    pub hub_url: Option<String>,
+    #[serde(default)]
     pub app_secret: Option<String>,
     #[serde(default)]
     pub user_access_token: Option<String>,
@@ -71,6 +76,7 @@ pub struct FeishuSecrets {
 
 impl Drop for FeishuSecrets {
     fn drop(&mut self) {
+        self.hub_token.zeroize();
         if let Some(s) = self.app_secret.as_mut() {
             s.zeroize();
         }
@@ -155,7 +161,7 @@ impl SecretVault {
 
     pub fn update(&self, f: impl FnOnce(&mut FeishuSecrets)) -> Result<FeishuSecrets, String> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = self.load_unlocked().unwrap_or_default();
+        let mut s = self.load_unlocked()?;
         f(&mut s);
         self.save_unlocked(&s)?;
         Ok(s)
@@ -165,13 +171,10 @@ impl SecretVault {
     pub fn redact(&self, input: &str) -> String {
         let mut out = input.to_string();
         if let Ok(s) = self.load() {
-            for secret in [
-                s.app_secret.as_deref(),
-                s.user_access_token.as_deref(),
-                s.user_refresh_token.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
+            for secret in
+                [s.hub_token.as_deref(), s.app_secret.as_deref(), s.user_access_token.as_deref(), s.user_refresh_token.as_deref()]
+                    .into_iter()
+                    .flatten()
             {
                 if secret.len() >= 6 {
                     out = out.replace(secret, "[REDACTED]");
@@ -187,8 +190,9 @@ impl SecretVault {
             return Ok(FeishuSecrets::default());
         }
         let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取飞书凭据库失败：{e}"))?;
-        let env: VaultEnvelope = serde_json::from_str(&raw).map_err(|_| "飞书凭据库格式已损坏，请重新保存 App Secret".to_string())?;
-        if env.v != 1 {
+        let env: VaultEnvelope =
+            serde_json::from_str(&raw).map_err(|_| "飞书凭据库格式已损坏，请重新保存 App Secret".to_string())?;
+        if !matches!(env.v, 1 | 2) {
             return Err("不支持的飞书凭据库版本".into());
         }
         let nonce = base64::engine::general_purpose::STANDARD
@@ -197,6 +201,19 @@ impl SecretVault {
         let ct = base64::engine::general_purpose::STANDARD
             .decode(&env.ciphertext)
             .map_err(|_| "飞书凭据库密文损坏".to_string())?;
+        if env.v == 2 {
+            if nonce.len() != 12 || !env.mac.is_empty() {
+                return Err("保险箱格式异常".into());
+            }
+            let key = zeroize::Zeroizing::new(self.read_or_create_key(false)?);
+            let plain = zeroize::Zeroizing::new(
+                ChaCha20Poly1305::new((&*key).into())
+                    .decrypt(nonce.as_slice().into(), ct.as_slice())
+                    .map_err(|_| "保险箱完整性校验失败")?,
+            );
+            return serde_json::from_slice(&plain).map_err(|_| "保险箱内容解析失败".into());
+        }
+        // v1 is read-only. Upgrade atomically only after successful authentication and parsing.
         let mac = base64::engine::general_purpose::STANDARD
             .decode(&env.mac)
             .map_err(|_| "飞书凭据库校验码损坏".to_string())?;
@@ -221,32 +238,24 @@ impl SecretVault {
         let res = serde_json::from_slice::<FeishuSecrets>(&pt)
             .map_err(|_| "飞书凭据库内容解析失败".to_string());
         pt.zeroize();
-        res
+        let secrets = res?;
+        self.save_unlocked(&secrets)?;
+        Ok(secrets)
     }
 
     fn save_unlocked(&self, secrets: &FeishuSecrets) -> Result<(), String> {
         let dir = self.current_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
-        let mut pt = serde_json::to_vec(secrets).map_err(|e| format!("序列化凭据失败：{e}"))?;
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|e| format!("生成随机数失败：{e}"))?;
-
-        let mut master = self.read_or_create_key(true)?;
-        let (mut enc_key, mut mac_key) = derive_subkeys(&master);
-        master.zeroize();
-
-        let ct = xor_keystream(&enc_key, &nonce, &pt);
-        pt.zeroize();
-        enc_key.zeroize();
-
-        let mac = compute_mac(&mac_key, 1, &nonce, &ct);
-        mac_key.zeroize();
-
+        let pt = zeroize::Zeroizing::new(serde_json::to_vec(secrets).map_err(|_| "序列化凭据失败")?);
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|_| "生成随机数失败")?;
+        let key = zeroize::Zeroizing::new(self.read_or_create_key(true)?);
+        let ct = ChaCha20Poly1305::new((&*key).into()).encrypt((&nonce).into(), pt.as_slice()).map_err(|_| "保险箱加密失败")?;
         let env = VaultEnvelope {
-            v: 1,
+            v: 2,
             nonce: base64::engine::general_purpose::STANDARD.encode(nonce),
-            ciphertext: base64::engine::general_purpose::STANDARD.encode(&ct),
-            mac: base64::engine::general_purpose::STANDARD.encode(mac),
+            ciphertext: base64::engine::general_purpose::STANDARD.encode(ct),
+            mac: String::new(),
         };
         let body = serde_json::to_vec(&env).map_err(|e| format!("编码凭据库失败：{e}"))?;
         write_private(&self.vault_path(), &body)
@@ -391,6 +400,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upgrades_authenticated_v1_and_preserves_fields() {
+        let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = SecretVault::new(&dir);
+        let (enc, mac) = derive_subkeys(&vault.read_or_create_key(true).unwrap());
+        let nonce = [42; 16];
+        let ct = xor_keystream(&enc, &nonce, br#"{"app_secret":"legacy"}"#);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let old = VaultEnvelope {
+            v: 1,
+            nonce: b64.encode(nonce),
+            ciphertext: b64.encode(&ct),
+            mac: b64.encode(compute_mac(&mac, 1, &nonce, &ct)),
+        };
+        write_private(&vault.vault_path(), &serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(vault.load().unwrap().app_secret.as_deref(), Some("legacy"));
+        assert_eq!(serde_json::from_slice::<VaultEnvelope>(&std::fs::read(vault.vault_path()).unwrap()).unwrap().v, 2);
+        vault.update(|v| v.hub_token = Some("private-value".into())).unwrap();
+        assert_eq!(vault.load().unwrap().app_secret.as_deref(), Some("legacy"));
+        assert!(!std::fs::read_to_string(vault.vault_path()).unwrap().contains("private-value"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn vault_encrypts_at_rest_detects_tamper_and_redacts_logs() {
         let dir = std::env::temp_dir().join(format!("dp-feishu-vault-{}", devpulse_core::ids::new_id()));
         let vault = SecretVault::new(&dir);
@@ -399,6 +432,8 @@ mod tests {
 
         vault
             .save(&FeishuSecrets {
+                hub_token: None,
+                hub_url: None,
                 app_secret: Some(secret.into()),
                 user_access_token: Some(tok.into()),
                 user_refresh_token: Some("ur-refresh-secret-999999".into()),
@@ -437,6 +472,7 @@ mod tests {
         tampered["ciphertext"] = serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(raw_ct));
         std::fs::write(dir.join(VAULT_FILE), serde_json::to_vec(&tampered).unwrap()).unwrap();
         assert!(vault.load().is_err());
+        assert!(vault.update(|v| v.hub_token = None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

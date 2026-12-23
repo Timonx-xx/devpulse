@@ -17,6 +17,9 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 为 std 子进程统一设置“不弹窗”。
 pub fn quiet_std(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    for name in PROTECTED_ENV.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        cmd.env_remove(name);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -27,6 +30,9 @@ pub fn quiet_std(cmd: &mut std::process::Command) -> &mut std::process::Command 
 
 /// 为 tokio 子进程统一设置“不弹窗”。
 pub fn quiet_tokio(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    for name in PROTECTED_ENV.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        cmd.env_remove(name);
+    }
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -353,5 +359,25 @@ mod tests {
         let missing = find_tool_with_extras(&["nonexistent-xyz-agent"], &[], Some("/no/such/agent/bin"));
         assert!(missing.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// Keep previously configured names protected for the lifetime of the desktop process.
+static PROTECTED_ENV: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new([crate::pds::secrets::DEFAULT_TOKEN_ENV_VAR.to_owned()].into()));
+
+pub(crate) fn protect_token(name: String) {
+    if crate::pds::secrets::is_valid_env_var_name(&name) {
+        PROTECTED_ENV.lock().unwrap_or_else(|e| e.into_inner()).insert(name);
+    }
+}
+
+#[test]
+fn agent_environment_excludes_pds() {
+    protect_token("TEST_PDS_CUSTOM".into());
+    let mut cmd = tokio::process::Command::new("unused");
+    quiet_tokio(&mut cmd);
+    for key in ["TEST_PDS_CUSTOM", "DEVPULSE_PDS_MCP_TOKEN"] {
+        assert!(cmd.as_std().get_envs().any(|(k, v)| k == key && v.is_none()));
     }
 }

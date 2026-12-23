@@ -80,6 +80,7 @@ const ONLINE_WINDOW_MS: i64 = 90_000;
 struct Hub {
     db: Arc<Mutex<Connection>>,
     cipher: feishu::HubSecretCipher,
+    next_prune: Arc<std::sync::atomic::AtomicI64>,
 }
 
 #[derive(Debug)]
@@ -133,6 +134,13 @@ fn random_token() -> String {
     format!("dph_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
+fn prune_events(db: &Connection, now: i64) -> rusqlite::Result<()> {
+    let cutoff = now - 30 * 86_400_000;
+    db.execute("DELETE FROM events WHERE created_at < ?1", [cutoff])?;
+    db.execute("DELETE FROM feishu_webhook_events WHERE received_at < ?1", [cutoff])?;
+    Ok(())
+}
+
 impl Hub {
     fn open(path: &std::path::Path) -> Result<Self, String> {
         let cipher = feishu::HubSecretCipher::for_db_path(path)?;
@@ -145,14 +153,20 @@ impl Hub {
         ensure_capsule_context_column(&conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
         ensure_invite_revoked_column(&conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
-        Ok(Self {
-            db: Arc::new(Mutex::new(conn)),
-            cipher,
-        })
+        Ok(Self { db: Arc::new(Mutex::new(conn)), next_prune: Arc::default(), cipher })
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(|e| e.into_inner())
+        use std::sync::atomic::Ordering;
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        if self.next_prune.load(Ordering::Relaxed) <= now {
+            self.next_prune.store(now + 3_600_000, Ordering::Relaxed);
+            if prune_events(&db, now).is_err() {
+                eprintln!("清理过期团队事件失败");
+            }
+        }
+        db
     }
 
     fn auth(&self, headers: &HeaderMap) -> Result<User, ApiError> {
@@ -216,6 +230,8 @@ struct SetupReq {
     device: Option<String>,
     #[serde(default)]
     invite_code: String,
+    #[serde(default)]
+    setup_token: String,
 }
 
 fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, ApiError> {
@@ -254,12 +270,20 @@ async fn health(State(hub): State<Hub>) -> ApiResult {
     Ok(Json(json!({"ok": true, "service": "devpulse-hub", "version": env!("CARGO_PKG_VERSION"), "initialized": users > 0})))
 }
 
+fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    expected.filter(|s| !s.is_empty()).is_none_or(|secret| bool::from(secret.as_bytes().ct_eq(supplied.as_bytes())))
+}
+
 async fn setup(State(hub): State<Hub>, Json(req): Json<SetupReq>) -> ApiResult {
     let users: i64 = hub.db().query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     if users > 0 {
         return Err(ApiError(StatusCode::FORBIDDEN, "团队中心已初始化，请登录或使用邀请码加入".into()));
     }
-    create_user(&hub, &req, true)
+    if !valid_setup_token(std::env::var("DEVPULSE_HUB_SETUP_TOKEN").ok().as_deref(), &req.setup_token) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "初始化口令无效".into()));
+    }
+    tokio::task::spawn_blocking(move || create_user(&hub, &req, true)).await.map_err(|_| bad("初始化失败"))?
 }
 
 async fn register(State(hub): State<Hub>, Json(req): Json<SetupReq>) -> ApiResult {
@@ -271,7 +295,7 @@ async fn register(State(hub): State<Hub>, Json(req): Json<SetupReq>) -> ApiResul
     if !valid {
         return Err(bad("邀请码无效、已作废、已用完或已过期"));
     }
-    create_user(&hub, &req, false)
+    tokio::task::spawn_blocking(move || create_user(&hub, &req, false)).await.map_err(|_| bad("注册失败"))?
 }
 
 #[derive(Deserialize)]
@@ -281,28 +305,46 @@ struct LoginReq {
     device: Option<String>,
 }
 
-async fn login(State(hub): State<Hub>, Json(req): Json<LoginReq>) -> ApiResult {
-    let db = hub.db();
-    let name = valid_username(&req.username)?;
-    let now = now_ms();
-    db.execute("DELETE FROM login_failures WHERE until_ms<=?1", [now])?;
-    let attempts: i64 = db.query_row("INSERT INTO login_failures VALUES (?1,1,?2)
-        ON CONFLICT(username) DO UPDATE SET attempts=attempts+1 RETURNING attempts",
-        params![name, now+LOGIN_WINDOW], |r| r.get(0))?;
-    if attempts > 5 {
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "登录尝试过多，请稍后重试".into()));
-    }
-    let row = db
-        .query_row(
-            "SELECT id,username,display_name,role,password_hash FROM users WHERE username=?1 AND id NOT IN (SELECT user_id FROM disabled_users)",
-            [req.username.trim()],
-            |r| Ok((User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? }, r.get::<_, String>(4)?)),
-        )
-        .optional()?;
+async fn login(
+    State(hub): State<Hub>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(req): Json<LoginReq>,
+) -> ApiResult {
+    let name = format!("{}:{}", valid_username(&req.username)?, peer.ip());
     let denied = || ApiError(StatusCode::UNAUTHORIZED, "用户名或密码错误".into());
-    let (user, hash) = row.ok_or_else(denied)?;
-    let parsed = PasswordHash::new(&hash).map_err(|_| denied())?;
-    Argon2::default().verify_password(req.password.as_bytes(), &parsed).map_err(|_| denied())?;
+    let (id, hash): (String, String) = {
+        let db = hub.db();
+        let now = now_ms();
+        db.execute("DELETE FROM login_failures WHERE until_ms<=?1", [now])?;
+        let attempts: i64 = db.query_row(
+            "INSERT INTO login_failures VALUES (?1,1,?2)
+            ON CONFLICT(username) DO UPDATE SET attempts=attempts+1 RETURNING attempts",
+            params![name, now + LOGIN_WINDOW],
+            |r| r.get(0),
+        )?;
+        if attempts > 5 {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "登录尝试过多，请稍后重试".into()));
+        }
+        db.query_row(
+            "SELECT id,password_hash FROM users WHERE username=?1 AND id NOT IN (SELECT user_id FROM disabled_users)",
+            [req.username.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(denied)?
+    };
+    let checked = tokio::task::spawn_blocking(move || {
+        let parsed = PasswordHash::new(&hash).map_err(|_| denied())?;
+        Argon2::default().verify_password(req.password.as_bytes(), &parsed).map_err(|_| denied())?;
+        Ok::<_, ApiError>(hash)
+    })
+    .await
+    .map_err(|_| denied())??;
+    // 校验期间可能发生停用、注销或角色变更。
+    let db = hub.db();
+    let user = db.query_row("SELECT id,username,display_name,role FROM users WHERE id=?1 AND password_hash=?2 AND id NOT IN (SELECT user_id FROM disabled_users)",
+        params![id,checked], |r| Ok(User { id:r.get(0)?,username:r.get(1)?,display_name:r.get(2)?,role:r.get(3)? }))
+        .optional()?.ok_or_else(denied)?;
     db.execute("DELETE FROM login_failures WHERE username=?1", [&name])?;
     let token = hub.issue_token(&db, &user.id, req.device.as_deref())?;
     Ok(Json(json!({"token": token, "user": user.json()})))
@@ -380,7 +422,10 @@ async fn delete_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     tx.execute("DELETE FROM events WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM feishu_member_bindings WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM feishu_oauth_states WHERE user_id=?1", [&id])?;
-    tx.execute("DELETE FROM login_failures WHERE username=?1", [&username])?;
+    tx.execute(
+        "DELETE FROM login_failures WHERE username=?1 OR substr(username,1,length(?1)+1)=?1||':' COLLATE NOCASE",
+        [&username],
+    )?;
     tx.execute(
         "UPDATE invites SET revoked_at=COALESCE(revoked_at,?1), expires_at=MIN(expires_at,?1) WHERE created_by=?2 AND revoked_at IS NULL AND used<max_uses AND expires_at>?1",
         params![now, id],
@@ -1003,7 +1048,7 @@ async fn main() {
     let hub = Hub::open(&data.join("hub.db")).expect("打开数据库");
     let listener = tokio::net::TcpListener::bind(listen).await.expect("监听端口");
     println!("devpulse-hub {} 监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), data.display());
-    axum::serve(listener, app(hub))
+    axum::serve(listener, app(hub).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("服务异常退出");
@@ -1029,6 +1074,24 @@ mod tests {
 
     fn hub() -> Hub {
         Hub::open(std::path::Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn setup_and_event_retention() {
+        assert!(valid_setup_token(None, ""));
+        assert!(!valid_setup_token(Some("required"), ""));
+        assert!(valid_setup_token(Some("required"), "required"));
+        let h = hub();
+        let db = h.db();
+        for ts in [0, now_ms()] {
+            db.execute("INSERT INTO events(user_id,actor_id,kind,title,body,created_at) VALUES('a','b','k','t','b',?1)", [ts])
+                .unwrap();
+            db.execute("INSERT INTO feishu_webhook_events(event_id,event_type,received_at) VALUES(?1,'t',?1)", [ts]).unwrap();
+        }
+        prune_events(&db, now_ms()).unwrap();
+        for table in ["events", "feishu_webhook_events"] {
+            assert_eq!(db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
     }
 
     fn signup(name: &str) -> SetupReq {
@@ -1095,15 +1158,30 @@ mod tests {
     #[tokio::test]
     async fn throttle_case_insensitive_and_reset() {
         let h = hub();
-        let attempt = |name: &str| login(State(h.clone()), Json(LoginReq {
-            username:name.into(),password:"changeme".into(),device:None
-        }));
+        let attempt = |name: &str| {
+            login(
+                State(h.clone()),
+                axum::extract::ConnectInfo("127.0.0.1:1".parse().unwrap()),
+                Json(LoginReq { username: name.into(), password: "changeme".into(), device: None }),
+            )
+        };
         for _ in 0..5 {
             assert_eq!(attempt("Alice").await.unwrap_err().0,StatusCode::UNAUTHORIZED);
         }
-        assert_eq!(attempt(" alice ").await.unwrap_err().0,StatusCode::TOO_MANY_REQUESTS);
-        h.db().execute("UPDATE login_failures SET until_ms=0",[]).unwrap();
-        let _ = create_user(&h,&signup("alice"),true).unwrap();
+        assert_eq!(attempt(" alice ").await.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            login(
+                State(h.clone()),
+                axum::extract::ConnectInfo("127.0.0.2:1".parse().unwrap()),
+                Json(LoginReq { username: "alice".into(), password: "wrong".into(), device: None })
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        h.db().execute("UPDATE login_failures SET until_ms=0", []).unwrap();
+        let _ = create_user(&h, &signup("alice"), true).unwrap();
         let _ = attempt("alice").await.unwrap();
         assert_eq!(h.db().query_row("SELECT COUNT(*) FROM login_failures",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
@@ -1210,6 +1288,16 @@ mod tests {
         assert!(detail["capsule"]["context"]["diff"]["summary"].as_str().unwrap().contains("+hello"));
     }
 
+    fn encrypted(key: &str, body: &[u8]) -> Vec<u8> {
+        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        use base64::Engine as _;
+        let iv = [42u8; 16];
+        let mut bytes = iv.to_vec();
+        bytes
+            .extend(cbc::Encryptor::<aes::Aes256>::new(&Sha256::digest(key), (&iv).into()).encrypt_padded_vec_mut::<Pkcs7>(body));
+        serde_json::to_vec(&json!({"encrypt":base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap()
+    }
+
     #[tokio::test]
     async fn team_feishu_oauth_binding_and_webhook_callback_reserved_flow() {
         let h = hub();
@@ -1217,6 +1305,13 @@ mod tests {
         let alice = seed(&h, "alice", "member");
         let bob = seed(&h, "bob", "member");
 
+        assert_eq!(
+            feishu::events_callback(State(h.clone()), HeaderMap::new(), axum::body::Bytes::from_static(b"{}"))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         // 0. 未配置时默认 reserved；仅管理员可读写配置
         let init_caps = feishu::capabilities(State(h.clone()), alice.clone()).await.unwrap();
         assert_eq!(init_caps["feishu"]["mode"], "reserved");
@@ -1280,63 +1375,36 @@ mod tests {
         let st = started["state"].as_str().unwrap().to_string();
         assert!(started["authorize_url"].as_str().unwrap().contains("cli_hub_001"));
 
-        let bound = feishu::oauth_callback(
-            State(h.clone()),
-            alice.clone(),
-            Json(feishu::CompleteOAuthReq {
-                state: st.clone(),
-                open_id: "ou_alice_99".into(),
-                union_id: Some("on_a".into()),
-                tenant_key: Some("tk_1".into()),
-                feishu_name: "爱丽丝".into(),
-                avatar_url: None,
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(bound["binding"]["open_id"], "ou_alice_99");
-
-        // 单次消费防重放 & 防止他人抢绑同一 open_id
-        assert!(feishu::oauth_callback(
-            State(h.clone()),
-            alice.clone(),
-            Json(feishu::CompleteOAuthReq {
-                state: st,
-                open_id: "ou_alice_99".into(),
-                union_id: None,
-                tenant_key: None,
-                feishu_name: "爱丽丝".into(),
-                avatar_url: None,
-            }),
-        )
-        .await
-        .is_err());
-
-        let bob_start = feishu::oauth_start(
+        assert!(
+            serde_json::from_value::<feishu::CompleteOAuthReq>(json!({
+                "state":st, "open_id":"ou_forged", "code":"x"
+            }))
+            .is_err()
+        );
+        let finish = |headers, state| {
+            feishu::complete(
+                h.clone(),
+                headers,
+                feishu::CompleteOAuthReq { state, code: "test-code".into() },
+                |app, _, redirect, code| async move {
+                    assert_eq!(app, "cli_hub_001");
+                    assert_eq!(redirect, "http://127.0.0.1:17879/cb");
+                    assert_eq!(code, "test-code");
+                    Ok(serde_json::from_value(json!({"open_id":"ou_alice_99","name":"爱丽丝"})).unwrap())
+                },
+            )
+        };
+        assert!(finish(bob.clone(), st.clone()).await.is_err());
+        assert_eq!(finish(alice.clone(), st.clone()).await.unwrap()["binding"]["open_id"], "ou_alice_99");
+        assert!(finish(alice.clone(), st).await.is_err());
+        let other = feishu::oauth_start(
             State(h.clone()),
             bob.clone(),
             Json(feishu::StartOAuthReq { redirect_uri: "http://127.0.0.1:17879/cb".into() }),
         )
         .await
         .unwrap();
-        assert_eq!(
-            feishu::oauth_callback(
-                State(h.clone()),
-                bob.clone(),
-                Json(feishu::CompleteOAuthReq {
-                    state: bob_start["state"].as_str().unwrap().into(),
-                    open_id: "ou_alice_99".into(),
-                    union_id: None,
-                    tenant_key: None,
-                    feishu_name: "冒充".into(),
-                    avatar_url: None,
-                }),
-            )
-            .await
-            .unwrap_err()
-            .0,
-            StatusCode::CONFLICT
-        );
+        assert_eq!(finish(bob, other["state"].as_str().unwrap().into()).await.unwrap_err().0, StatusCode::CONFLICT);
 
         // 2. Webhook 签名与 URL challenge 验证
         let challenge_body = serde_json::to_vec(&json!({
@@ -1370,9 +1438,16 @@ mod tests {
             hm
         };
 
-        let ch_res = feishu::events_callback(State(h.clone()), sign_headers(&challenge_body), axum::body::Bytes::from(challenge_body))
-            .await
-            .unwrap();
+        assert!(
+            feishu::events_callback(State(h.clone()), sign_headers(&challenge_body), challenge_body.clone().into())
+                .await
+                .is_err()
+        );
+        let challenge_body = encrypted("ek_secret_456", &challenge_body);
+        let ch_res =
+            feishu::events_callback(State(h.clone()), sign_headers(&challenge_body), axum::body::Bytes::from(challenge_body))
+                .await
+                .unwrap();
         assert_eq!(ch_res["challenge"], "ch_xyz_789");
 
         // 3. 推送文档 @提及事件：幂等去重 + 精确路由到已绑定成员的 /api/events
@@ -1391,6 +1466,7 @@ mod tests {
             }
         }))
         .unwrap();
+        let ev_body = encrypted("ek_secret_456", &ev_body);
         let r1 = feishu::events_callback(State(h.clone()), sign_headers(&ev_body), axum::body::Bytes::from(ev_body.clone()))
             .await
             .unwrap();
@@ -1498,6 +1574,7 @@ mod tests {
             "challenge": "ok_after_restart"
         }))
         .unwrap();
+        let body = encrypted(ek_val, &body);
         let ts = "1735000100";
         let nonce = "n999";
         let mut hasher = Sha256::new();

@@ -1,7 +1,7 @@
 ---
 title: DevPulse v2 全 Rust 架构与派活/同步契约
 status: implemented
-related_tickets: [v2-rust, B1, B2, B3, B4]
+related_tickets: [v2-rust, B1, B2, B3, B4, H-5, H-6, H-7, H-8, M-4, M-5, M-6, M-10, M-12, L-1, L-5, L-6, L-8]
 date: 2026-12-23
 ---
 
@@ -43,7 +43,8 @@ date: 2026-12-23
   - `project`：内置提示词 `prompts/base.md`（git/文档规范）作为 developerInstructions 注入；docs 骨架；合并前钩子
     （Conventional Commits、疑似密钥=block、docs 未同步、`.devpulse/hooks/pre-merge*` 自定义钩子非零=block）。
   - `kb_qa`：项目知识库只读多 Agent 流式问答。`knowledge::retrieve_for_qa` 融合当前阅读文档、全文关键词命中、词元 TF-IDF 相关度与项目概览兜底并附带知识库目录清单，`retrieve_for_qa_selected` 支持发送前严格按用户编辑后的 `selected_paths`（可逐个删除默认条目、自由搜索勾选任意知识库条目或清空为 0 篇，路径仅限已发现知识库条目）组装正文上下文；支持探测本机 `codex`（复用共享 `app-server` 的 `read-only` + `ephemeral` 线程并支持选模型/推理强度）、`claude`（`stream-json` 只读工具白名单）、`opencode` 与 `gemini`，经 Tauri 事件 `dp-kb-qa` 实时流式推送正文/思考增量与状态，支持随时中止且不污染任务栏。
-- `devpulse-hub`：axum + SQLite 单二进制。argon2 密码，令牌 `dph_…` 以 sha256 存储；首个管理员 `/api/setup`，其余邀请码注册。
+- 团队页允许停止本机任务上报，自动标题和出站标题在本机脱敏。知识库问答中 OpenCode 限制为计划模式和只读工具，Gemini 启用计划模式与沙箱。
+- `devpulse-hub`：axum + SQLite 单二进制。argon2 密码，令牌 `dph_…` 以 sha256 存储；首个管理员 `/api/setup`，其余邀请码注册。支持可选初始化口令 `DEVPULSE_HUB_SETUP_TOKEN`，登录按连接 IP 与用户名限流，Argon2 在阻塞线程池中执行，通知与飞书去重事件保留 30 天。
   - 首次初始化与注册在 SQLite IMMEDIATE 事务内复核，邀请码按未过期及剩余次数条件扣减，与建号、签发令牌同事务。
   - 登录按去空格、忽略大小写的用户名计数，60 秒固定窗口内失败 5 次后返回 429，成功清零。令牌自签发起 30 天失效，POST /api/logout 吊销当前令牌。旧库追加 disabled_users、login_failures 与索引。
   - POST /api/members/{id} 仅管理员可管理他人，支持 role、disabled、revoke；DELETE /api/members/{id} 仅管理员可永久注销他人（不可注销自己），同事务清理令牌、停用标记、团队任务、待投递事件、飞书绑定与登录失败计数并作废其签发的有效邀请码；历史胶囊通过 LEFT JOIN 保留并显示为「已注销成员」。停用、变更角色或主动吊销清除全部令牌，降级及停用使其发出的有效邀请码作废。
@@ -52,20 +53,20 @@ date: 2026-12-23
   - 胶囊仅收发双方可查看、回复。收件人 open → accepted / declined、accepted → done，发件人 done / declined → open。状态、历史与提醒同事务。
   - 胶囊支持结构化现场（`capsules.context_json`，旧库启动自动补列；`devpulse_core::capsule::CapsuleContext`）：发送端经 `capsule_collect_context` 自动采集项目/分支/最近提交/改动文件清单与限长 Diff 摘要/任务上下文，敏感文件（`.env`、私钥、凭据文件）仅提示跳过不读内容；列表接口返回轻量摘要，详情返回完整现场。接收端经 `capsule_prepare_restore`（支持按归一化远端跨 SSH/HTTPS 匹配项目、可选 best-effort fetch、基于 `NewTask.base_ref` 建隔离 worktree 不改主检出）一键恢复现场继续派活。
   - 胶囊编号 `#H-<no>` 全局递增；事件表按收件人投递，`/api/events?after=` 游标轮询（after<0 只取游标）。
-  `/api/tasks/sync` 按 (user, device) 全量快照，仅元数据。项目远端在本机入库、任务和胶囊发送、Hub 写入及返回时统一清除 userinfo，启动时清理旧记录。
+  `/api/tasks/sync` 按 (user, device) 全量快照，仅元数据。项目远端在本机入库、任务和胶囊发送、Hub 写入及返回时统一拒绝本地路径并清除 userinfo、查询串与片段，启动时清理旧记录。
 - 桌面壳：Tauri 2，命令层见 `apps/desktop/src-tauri/src/lib.rs`；引擎事件经 `dp-event` 推给 UI；窗口失焦时发系统通知。
   hub 访问经 Rust 侧 reqwest(rustls) 代理（避免 webview 混合内容/CORS），路径限制 `/api/` 前缀。
 
 ## 飞书文档绑定契约（个人版先行、团队版预留）
 - 领域与本地存储：`devpulse-core::feishu` + 迁移 `0004`/`0005`（`feishu_bindings` 含 `tables_json`、`feishu_items` 含 `table_id`/`table_name`，均为本机表，不写 `change_log`，不随 GitHub 同步外传）。
-- 凭据隔离：`devpulse-runner::feishu::secrets::SecretVault` 使用纯 Rust SHA-256 CTR + HMAC-SHA256（Encrypt-then-MAC）将 `app_secret`、`user_access_token`、`user_refresh_token` 存于数据目录 `.feishu-vault.enc`（Unix 0600，主密钥 `.feishu-vault.key` 0600，析构 `zeroize`）；`SecretString` 的 Debug/Display 恒输出 `[REDACTED]`，所有错误回传前经 `vault.redact` 脱敏；绝不落 SQLite 或明文日志。
+- 凭据隔离：`devpulse-runner::feishu::secrets::SecretVault` 使用 ChaCha20-Poly1305（v1 验证通过后自动升级）将按中心地址绑定的 Hub 令牌、 `app_secret`、`user_access_token`、`user_refresh_token` 存于数据目录 `.feishu-vault.enc`（Unix 0600，主密钥 `.feishu-vault.key` 0600，析构 `zeroize`）；`SecretString` 的 Debug/Display 恒输出 `[REDACTED]`，所有错误回传前经 `vault.redact` 脱敏；绝不落 SQLite 或明文日志。
 - 个人版直连：`devpulse-runner::feishu::FeishuService` 支持本机回环 OAuth 授权（默认 `http://127.0.0.1:17879/feishu/oauth/callback`，180 秒超时、单次 state 校验，附手动粘贴回调 URL/授权码兜底）、后台本地轮询（枚举多维表 Base 全部子表与电子表格工作表、解析 `docx` / `bitable` / `sheet` / `wiki`、收割多维表人员映射并结合 `/contact/v3/users/batch` 解析 `@ou_...` 为真实人名、按绑定 `open_id` 精确识别评论/富文本 `@提及` 与跟进人指派）、自动同步全部子表正文进项目知识库 `docs/feishu/*.md`（内容哈希去重），以及条目按子表分组展示并一键带所属子表/状态/跟进人/原文链接完整上下文转 DevPulse 任务。
-- 团队版预留：`devpulse-hub` 新增 `feishu_member_bindings` / `feishu_oauth_states` / `feishu_webhook_events` 与 `/api/feishu/{capabilities,oauth/start,oauth/callback,oauth/binding,events/callback}`，支持 `url_verification`、`X-Lark-Signature` 验签、`event_id` 幂等去重与按绑定 `open_id` 路由进 `/api/events`；配置指南见 `docs/feishu-docs.md`。
+- 团队版预留：`devpulse-hub` 新增 `feishu_member_bindings` / `feishu_oauth_states` / `feishu_webhook_events` 与 `/api/feishu/{capabilities,oauth/start,oauth/callback,oauth/binding,events/callback}`，凭一次性 state 与 code 向飞书换取用户身份。回调未配置凭据时拒绝，支持 `url_verification`、`X-Lark-Signature` 验签后 AES-256-CBC 解密、`event_id` 幂等去重与按绑定 `open_id` 路由进 `/api/events`；配置指南见 `docs/feishu-docs.md`。
 
 ## PDS MCP 可选只读数据源契约
 - 定位与按项目隔离：`devpulse-runner::pds` 将 PDS 降级为可选只读 MCP 数据源插件，**绝不参与登录鉴权**；配置存于本地 `meta["pds_mcp_config"]`（不进 `change_log` 与同步），默认关闭开关，开启后仅需填 PDS 地址、环境变量名（默认 `DEVPULSE_PDS_MCP_TOKEN`）与 `enabled_project_ids`。
 - 环境变量凭据：令牌统一走操作系统环境变量，绝不落 SQLite 或磁盘文件；Windows 实时读取 User/Machine 注册表并提供一键打开系统环境变量窗口（`rundll32.exe sysdm.cpl,EditEnvironmentVariables`），Unix 回退读取登录 Shell 环境变量；设置页提供不落盘的变量名/值/命令复制助手。
-- 线程级只读注入：共享 `codex app-server` 不注册全局 PDS MCP，仅在有启用项目时透传环境变量；`Engine::ensure_thread` 仅对 `enabled_project_ids` 内的项目线程传入 `config.mcp_servers.pds`（含 `bearer_token_env_var` 与经 `probe_mcp_endpoint` 只读分类过滤的 `enabled_tools`）及只读指引 `developerInstructions`，未启用项目与临时会话零探测、零注入；线程按 `pds_fp` 感知项目开关变更并自动 `thread/resume`。契约见 `docs/pds-mcp.md`。
+- 线程级只读注入仅在项目授权有效且有非空只读工具列表时启用。Runner 按项目分配回环 MCP 地址，逐次核对授权与白名单并附加上游凭据。共享 Codex、ACP 和 Stream CLI 不透传 PDS 令牌。探测按地址和变量名匹配后仅合并探测字段。详见 `docs/pds-mcp.md`。
 
 ## GitHub 私有仓同步契约
 - 领域层 `devpulse-core::sync`，传输层 `devpulse-runner::sync`，桌面壳每 120 秒一轮（失败指数退避）。教程见 `docs/github-sync.md`。

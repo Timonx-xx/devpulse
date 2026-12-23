@@ -208,7 +208,7 @@ export interface DocsState {
   kb_roots: KbRoot[];
   files: string[];
 }
-export interface HubState { url: string | null; connected: boolean; user: any }
+export interface HubState { share_tasks: boolean; url: string | null; connected: boolean; user: any }
 export interface CapsuleProject { name: string; remote_url?: string | null }
 export interface CapsuleCommit { hash: string; short: string; author: string; committed_at: number; subject: string }
 export interface CapsuleGit {
@@ -530,6 +530,7 @@ export const api = {
   syncConfigure: (url: string, name: string) => invoke<void>("sync_configure", { url, name }),
   syncDisable: () => invoke<void>("sync_disable"),
   syncNow: () => invoke<SyncReport | null>("sync_now"),
+  hubShareTasks: (enabled: boolean) => invoke<void>("hub_share_tasks", { enabled }),
   hubState: () => invoke<HubState>("hub_state"),
   hubAuth: (url: string, kind: string, body: Record<string, unknown>) => invoke<HubState>("hub_auth", { url, kind, body }),
   hubLogout: () => invoke<void>("hub_logout"),
