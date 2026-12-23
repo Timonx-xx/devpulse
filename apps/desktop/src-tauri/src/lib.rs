@@ -2,6 +2,7 @@
 
 mod feishu;
 mod hub;
+mod pds;
 mod sync;
 
 use std::path::PathBuf;
@@ -684,6 +685,10 @@ pub fn run() {
             feishu::feishu_prepare_task_draft,
             feishu::feishu_set_item_status,
             feishu::feishu_mention_count,
+            pds::pds_mcp_config,
+            pds::pds_mcp_save_config,
+            pds::pds_mcp_test_connection,
+            pds::pds_mcp_open_env_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DevPulse")

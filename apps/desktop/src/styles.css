@@ -707,6 +707,22 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .feishu-item-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 9px; border-radius: var(--r-sm); background: var(--fill); font-size: 12px; color: var(--l2); }
 .feishu-item-meta b { font-weight: 500; color: var(--l3); }
 
+/* ---------- PDS MCP 插件设置 ---------- */
+.pds-short-input { width: 150px !important; }
+.pds-env-input { width: 220px !important; font-family: var(--mono); font-size: 12px; }
+.pds-btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pds-tool-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+.pds-tool-item { display: flex; align-items: flex-start; gap: 9px; padding: 7px 9px; border-radius: var(--r-sm); background: var(--fill); }
+.pds-tool-item.blocked { opacity: .62; }
+.pds-tool-item input { margin-top: 3px; flex: none; }
+.pds-tool-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.pds-tool-main small { font-size: 11.5px; color: var(--l2); line-height: 1.45; overflow-wrap: anywhere; }
+.pds-tool-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.pds-tool-head code { font-size: 12px; color: var(--l1); }
+.pds-pill { font-size: 11px; line-height: 1.5; padding: 0 6px; border-radius: 999px; }
+.pds-pill.ro { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+.pds-pill.rw { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
+
 @media (max-width: 860px) { .us-main { grid-template-columns: minmax(0, 1fr); gap: 21px; } }
 @media (max-width: 760px) { .set { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); } .set-nav { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px 13px 8px; } .set-nav .nav { width: auto; margin: 0; } .set-body { padding: 10px 21px 34px; } .kb-cats { grid-template-columns: repeat(2, 1fr); } .git-body { grid-template-columns: 220px minmax(0, 1fr); } .docs-body { grid-template-columns: 232px minmax(0, 1fr); } .docs-content { padding: 16px 21px 48px; } .hint { display: none; } .team-modes { grid-template-columns: minmax(0, 1fr); } .team-form-grid { grid-template-columns: minmax(0, 1fr); } .team-inv-row { grid-template-columns: minmax(0, 1fr); gap: 6px; } .team-inv-item { flex-direction: column; align-items: flex-start; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; } }

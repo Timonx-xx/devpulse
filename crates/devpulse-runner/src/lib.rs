@@ -10,6 +10,7 @@ pub mod env;
 pub mod feishu;
 pub mod git;
 pub mod knowledge;
+pub mod pds;
 pub mod project;
 pub mod quota;
 pub mod storage;

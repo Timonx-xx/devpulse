@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::appserver::{AppServer, Inbound, RpcError};
+use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
-use crate::{attach, catalog, git, knowledge, project, quota};
+use crate::{attach, catalog, git, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -173,7 +173,9 @@ pub struct Engine {
     store: Arc<Mutex<Store>>,
     data_dir: RwLock<PathBuf>,
     sink: Arc<dyn EventSink>,
+    pds: Arc<pds::PdsMcpService>,
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
+    server_mcp_fp: Mutex<Option<String>>,
     rt: Arc<Mutex<Runtime>>,
     models: Mutex<Option<Vec<catalog::ModelInfo>>>,
 }
@@ -185,12 +187,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
         attach::clear_inbox(&data_dir);
+        let pds = Arc::new(pds::PdsMcpService::new(store.clone(), &data_dir));
         Arc::new(Self {
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
             sink,
+            pds,
             server: tokio::sync::Mutex::new(None),
+            server_mcp_fp: Mutex::new(None),
             rt: Arc::new(Mutex::new(Runtime::default())),
             models: Mutex::new(None),
         })
@@ -202,6 +207,7 @@ impl Engine {
 
     pub fn set_data_dir(&self, dir: PathBuf) {
         attach::clear_inbox(&dir);
+        self.pds.set_data_dir(&dir);
         *self.data_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
     }
 
@@ -216,6 +222,10 @@ impl Engine {
 
     pub fn store(&self) -> &Arc<Mutex<Store>> {
         &self.store
+    }
+
+    pub fn pds(&self) -> &Arc<pds::PdsMcpService> {
+        &self.pds
     }
 
     pub fn settings(&self) -> EngineSettings {
@@ -239,26 +249,76 @@ impl Engine {
 
     // ------------------------------------------------------------ app-server 生命周期
 
+    fn is_idle(&self) -> bool {
+        let rt = lock(&self.rt);
+        rt.threads.values().all(|t| t.active.is_none() && t.pending_turn.is_none())
+    }
+
+    /// 配置变更（如 PDS MCP 开关、地址、令牌或白名单更新）后，若当前无运行中回合则回收空闲 app-server，
+    /// 下次派活时自动以最新 MCP 注入参数重启并 `thread/resume` 续接。
+    pub async fn recycle_if_idle(&self) {
+        if !self.is_idle() {
+            return;
+        }
+        let old = {
+            let mut guard = self.server.lock().await;
+            if !self.is_idle() {
+                return;
+            }
+            *lock(&self.server_mcp_fp) = None;
+            lock(&self.rt).threads.clear();
+            guard.take()
+        };
+        if let Some(s) = old {
+            s.shutdown().await;
+        }
+    }
+
     async fn server(self: &Arc<Self>) -> Result<Arc<AppServer>> {
+        // 首次启用只读优先且尚未探测过工具时，快速探测一次以构建精确的 enabled_tools 白名单；
+        // 未启用 PDS MCP 时此判断为纯本地零开销。
+        if self.pds.prepare_injection().is_some_and(|i| i.needs_discovery) {
+            self.pds.discover_best_effort().await;
+        }
         let mut guard = self.server.lock().await;
+        let inj = self.pds.prepare_injection();
+        let desired_fp = inj.as_ref().map(|i| i.fingerprint.clone());
         if let Some(s) = guard.as_ref() {
-            return Ok(s.clone());
+            let current_fp = lock(&self.server_mcp_fp).clone();
+            if current_fp == desired_fp || !self.is_idle() {
+                return Ok(s.clone());
+            }
+            // MCP 配置或环境变量已变更且当前无运行中回合：平滑回收旧进程，使新派活立即生效
+            if let Some(old) = guard.take() {
+                lock(&self.rt).threads.clear();
+                *lock(&self.server_mcp_fp) = None;
+                old.shutdown().await;
+            }
         }
         let bin: CodexBinary = tokio::task::spawn_blocking(codex::locate)
             .await
             .ok()
             .flatten()
             .ok_or_else(|| EngineError::Invalid("未找到 codex：请先安装（npm i -g @openai/codex）并在终端执行 codex login".into()))?;
-        let (server, _init, rx) = AppServer::spawn(&bin, None).await?;
+        let opts = match inj {
+            Some(i) => SpawnOptions {
+                extra_args: i.cli_config_args,
+                extra_env: i.env.into_iter().map(|(k, v)| (k, v.expose().to_string())).collect(),
+            },
+            None => SpawnOptions::default(),
+        };
+        let (server, _init, rx) = AppServer::spawn_with_options(&bin, None, opts).await?;
+        *lock(&self.server_mcp_fp) = desired_fp;
         *guard = Some(server.clone());
         drop(guard);
         let me = self.clone();
-        tokio::spawn(async move { me.inbound_loop(rx).await });
+        let watched = server.clone();
+        tokio::spawn(async move { me.inbound_loop(watched, rx).await });
         self.emit(EngineEvent::EngineStatus { running: true, message: None });
         Ok(server)
     }
 
-    async fn inbound_loop(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Inbound>) {
+    async fn inbound_loop(self: Arc<Self>, watched: Arc<AppServer>, mut rx: mpsc::UnboundedReceiver<Inbound>) {
         while let Some(msg) = rx.recv().await {
             match msg {
                 Inbound::Notification { method, params } => {
@@ -268,15 +328,22 @@ impl Engine {
                 }
                 Inbound::Request { id, method, params } => self.on_server_request(id, &method, params).await,
                 Inbound::Exited => {
-                    self.on_exited().await;
+                    self.on_exited(&watched).await;
                     break;
                 }
             }
         }
     }
 
-    async fn on_exited(&self) {
-        *self.server.lock().await = None;
+    async fn on_exited(&self, exited: &Arc<AppServer>) {
+        {
+            let mut guard = self.server.lock().await;
+            if !guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, exited)) {
+                return;
+            }
+            *guard = None;
+            *lock(&self.server_mcp_fp) = None;
+        }
         let threads: Vec<ThreadCtx> = {
             let mut rt = lock(&self.rt);
             rt.approvals.clear();
@@ -362,10 +429,15 @@ impl Engine {
 
     fn instructions(&self) -> String {
         let s = self.settings();
-        match s.extra_instructions.filter(|x| !x.trim().is_empty()) {
+        let mut out = match s.extra_instructions.filter(|x| !x.trim().is_empty()) {
             Some(extra) => format!("{}\n\n## 个人/团队补充规范\n{}", project::BASE_PROMPT, extra),
             None => project::BASE_PROMPT.to_string(),
+        };
+        if let Some(pds_hint) = self.pds.developer_instructions() {
+            out.push_str("\n\n");
+            out.push_str(&pds_hint);
         }
+        out
     }
 
     /// 确保会话已绑定到一个已加载的引擎线程，返回 thread id。
@@ -1167,5 +1239,39 @@ mod tests {
         assert_eq!(RuntimeMode::Auto.approval(), "on-request");
         assert_eq!(RuntimeMode::FullAccess.sandbox(), "danger-full-access");
         assert_eq!(RuntimeMode::Supervised.approval(), "untrusted");
+    }
+
+    #[test]
+    fn pds_mcp_instructions_injected_only_when_enabled() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-eng-pds-{}", ids::new_id()));
+        let e = Engine::new(store, dir.clone(), Arc::new(|_: EngineEvent| {}));
+
+        // 未启用时零影响
+        assert!(!e.instructions().contains("PDS MCP"));
+        assert!(e.pds().prepare_injection().is_none());
+
+        // 启用后注入只读优先说明
+        e.pds()
+            .save_config(pds::SavePdsMcpConfig {
+                enabled: Some(true),
+                url: Some("https://pds.example.internal/mcp".into()),
+                read_only_only: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let instr = e.instructions();
+        assert!(instr.contains("PDS MCP"));
+        assert!(instr.contains("只读优先"));
+
+        // 关闭后立即恢复零影响
+        e.pds()
+            .save_config(pds::SavePdsMcpConfig {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!e.instructions().contains("PDS MCP"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

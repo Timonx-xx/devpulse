@@ -223,6 +223,28 @@ export interface HubFeishuCapabilities {
   callback_configured: boolean; signature_enforced: boolean; callback_path: string;
 }
 
+export type PdsCredentialMode = "vault" | "env_var";
+export interface PdsToolInfo {
+  name: string; description: string; read_only: boolean; reason: string;
+}
+export interface PdsReadonlyRef {
+  scope: string; legacy_endpoint: string; summary: string;
+}
+export interface PdsMcpConfigView {
+  enabled: boolean; url: string; server_name: string;
+  credential_mode: PdsCredentialMode; windows_env_only: boolean;
+  token_env_var: string; has_vault_token: boolean; env_var_present: boolean; token_ready: boolean;
+  storage_backend: string; read_only_only: boolean;
+  allowed_tools: string[]; discovered_tools: PdsToolInfo[]; effective_tools: string[] | null;
+  last_checked_at: number | null; last_error: string | null;
+  readonly_contract_refs: PdsReadonlyRef[];
+}
+export interface PdsTestResult {
+  ok: boolean; message: string;
+  server_name: string | null; server_version: string | null; protocol_version: string | null;
+  latency_ms: number; tools: PdsToolInfo[]; readonly_count: number; filtered_write_count: number;
+}
+
 export type EngineEvent =
   | { type: "task_updated"; task: Task }
   | { type: "task_removed"; task_id: string }
@@ -322,6 +344,15 @@ export const api = {
   feishuSetItemStatus: (id: string, status: FeishuItemStatus, linkedTaskId?: string | null) =>
     invoke<FeishuItem>("feishu_set_item_status", { id, status, linkedTaskId: linkedTaskId ?? null }),
   feishuMentionCount: () => invoke<number>("feishu_mention_count"),
+  pdsMcpConfig: () => invoke<PdsMcpConfigView>("pds_mcp_config"),
+  pdsMcpSaveConfig: (req: {
+    enabled?: boolean; url?: string; server_name?: string;
+    credential_mode?: PdsCredentialMode; token_env_var?: string;
+    token?: string | null; clear_token?: boolean;
+    read_only_only?: boolean; allowed_tools?: string[];
+  }) => invoke<PdsMcpConfigView>("pds_mcp_save_config", { req }),
+  pdsMcpTestConnection: () => invoke<PdsTestResult>("pds_mcp_test_connection"),
+  pdsMcpOpenEnvSettings: () => invoke<string>("pds_mcp_open_env_settings"),
 };
 
 export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn> {

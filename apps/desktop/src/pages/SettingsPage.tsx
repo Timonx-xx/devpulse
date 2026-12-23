@@ -10,9 +10,10 @@ import { confirmDialog } from "../components/Modals";
 import { Toolbar } from "../components/Toolbar";
 import { addProjectFlow } from "./NewTaskPage";
 import { FeishuSection } from "./FeishuSection";
+import { PdsSection } from "./PdsSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "sync" | "about";
+type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "pds" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观", "overview"],
   ["engine", "执行引擎", "terminal"],
@@ -20,6 +21,7 @@ const PANES: [Pane, string, IconName][] = [
   ["projects", "项目", "folder"],
   ["storage", "数据目录", "archive"],
   ["feishu", "飞书文档", "link"],
+  ["pds", "PDS MCP", "tool"],
   ["sync", "多设备同步", "device"],
   ["about", "关于", "alert"],
 ];
@@ -53,6 +55,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
     projects: <Projects />,
     storage: <Storage />,
     feishu: <FeishuSection />,
+    pds: <PdsSection />,
     sync: <SyncSection />,
     about: <About onOpenStorage={() => { lastPane = "storage"; setPane("storage"); }} />,
   };
