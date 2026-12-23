@@ -100,8 +100,8 @@ export function toastError(e: unknown, title = "操作失败") {
   toast(title, errText(e), "error");
 }
 
-/** 链路图的光点信号：start 派活、act 执行动作、say 回复、ask 请求确认、done 回合结束、sync 设备同步。 */
-export type Pulse = { kind: "start" | "act" | "say" | "ask" | "done"; task: string } | { kind: "sync" };
+/** 链路图的一次性流光：ask 请求确认、done 回合结束、sync 设备同步。 */
+export type Pulse = { kind: "ask" | "done" | "sync" };
 const pulseSubs = new Set<(p: Pulse) => void>();
 export const onPulse = (f: (p: Pulse) => void) => { pulseSubs.add(f); return () => { pulseSubs.delete(f); }; };
 export const pulse = (p: Pulse) => pulseSubs.forEach((f) => f(p));
@@ -149,10 +149,8 @@ export const actions = {
   },
   handle(e: EngineEvent) {
     if (e.type === "quota_changed") return quotaSubs.forEach((f) => f());
-    if (e.type === "item_live" || (e.type === "item_appended" && ["command", "file_change", "tool_call"].includes(e.item.kind)) || (e.type === "delta" && e.kind === "command")) pulse({ kind: "act", task: e.task_id });
-    else if (e.type === "delta" && e.kind === "agent") pulse({ kind: "say", task: e.task_id });
-    else if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask", task: e.task_id });
-    else if (e.type === "turn_updated") pulse({ kind: e.turn.ended_at ? "done" : "start", task: e.task_id });
+    if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask" });
+    else if (e.type === "turn_updated" && e.turn.ended_at) pulse({ kind: "done" });
     switch (e.type) {
       case "task_updated":
         refreshBriefs();

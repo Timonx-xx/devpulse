@@ -4,6 +4,7 @@ import { actions, onPulse } from "../store";
 import { Icon } from "../components/Icon";
 import { Avatar } from "../components/Status";
 import { clock } from "../time";
+import { LAP, fly } from "./comets";
 
 export type Pick = { kind: "device" | "project"; id: string } | null;
 export interface Mate { id: string; name: string; active: number }
@@ -17,39 +18,12 @@ const HUB = CX + 73, SYNC = CX + CW - 73, NW = 146, ROW = 48, TASKS = 3, SIDE = 
 const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
 const flat = (x1: number, y1: number, x2: number, y2: number) => { const m = (x1 + x2) / 2; return `M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${x2} ${y2}`; };
 
-/** 沿连线放出一个带拖尾的光点。 */
-function fly(layer: SVGGElement, path: SVGPathElement, cls: string, back: boolean) {
-  const len = path.getTotalLength();
-  const dots = [0, 1, 2, 3].map((i) => {
-    const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-    c.setAttribute("r", String(3 - i * 0.55));
-    c.setAttribute("class", `lm-dot ${cls}`);
-    layer.append(c);
-    return c;
-  });
-  const t0 = performance.now(), dur = 620 + len * 1.6;
-  const step = (now: number) => {
-    const t = (now - t0) / dur;
-    if (t > 1.2 || !layer.isConnected) return dots.forEach((d) => d.remove());
-    dots.forEach((d, i) => {
-      const k = Math.min(1, Math.max(0, t - i * 0.035));
-      const e = k < 0.5 ? 2 * k * k : 1 - (2 - 2 * k) ** 2 / 2;
-      const p = path.getPointAtLength((back ? 1 - e : e) * len);
-      d.setAttribute("cx", String(p.x));
-      d.setAttribute("cy", String(p.y));
-      d.style.opacity = String((k <= 0 || k >= 1 ? 0 : 1) * (1 - i * 0.24));
-    });
-    requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
-}
-
 export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, hub, sync, model, now, pick, onPick, onAddProject }: {
   tasks: Task[]; briefs: Record<string, TaskBrief>; projects: ProjectView[]; me: string; mates: Mate[]; devices: Record<string, string>; localId: string | null;
   hub: HubState | null; sync: SyncStatus | null; model: string; now: number; pick: Pick; onPick: (p: Pick) => void; onAddProject: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const layer = useRef<SVGGElement>(null);
+  const layer = useRef<HTMLDivElement>(null);
   const paths = useRef(new Map<string, SVGPathElement>());
   const [scale, setScale] = useState(1);
   useLayoutEffect(() => {
@@ -58,24 +32,24 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
     return () => ro.disconnect();
   }, []);
 
-  // 真实事件驱动：执行命令或改文件 → 流向项目；回复与审批 → 流回给我；同步完成 → 流向其他设备
+  // 一次性的流光只留给三件事：需要确认、回合结束（都回到我这里）、同步完成（流向其他设备）
   useEffect(() => {
     const last = new Map<string, number>();
-    const send = (key: string, cls: string, back = false) => {
-      const p = paths.current.get(key);
+    const send = (key: string, tone: string, back = false) => {
+      const path = paths.current.get(key);
       const t = performance.now();
-      if (!p || !layer.current || calm.matches || document.hidden || t - (last.get(key) ?? 0) < 240) return;
+      if (!path || !layer.current || calm.matches || document.hidden || t - (last.get(key) ?? -LAP) < 1500) return;
       last.set(key, t);
-      fly(layer.current, p, cls, back);
+      fly(layer.current, { path, tone, back }, [0, 1], 1100 + path.getTotalLength() * 4, false);
     };
-    return onPulse((e) => {
-      if (e.kind === "sync") {
-        send("sync", "ok");
-        setTimeout(() => paths.current.forEach((_, k) => k.startsWith("o:") && send(k, "ok")), 700);
-      } else if (e.kind === "act") send("t:" + e.task, "");
-      else if (e.kind === "start") { send("me", ""); setTimeout(() => send("t:" + e.task, ""), 700); }
-      else send("me", e.kind === "ask" ? "ask" : e.kind === "done" ? "ok" : "", true);
+    let later: ReturnType<typeof setTimeout> | undefined;
+    const off = onPulse((e) => {
+      if (e.kind !== "sync") return send("me", e.kind === "ask" ? "ask" : "", true);
+      send("sync", "");
+      clearTimeout(later);
+      later = setTimeout(() => paths.current.forEach((_, k) => k.startsWith("o:") && send(k, "")), 1300);
     });
+    return () => { off(); clearTimeout(later); };
   }, []);
 
   const devOf = (t: Task) => briefs[t.id]?.exec_device;
@@ -103,7 +77,7 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
   const O = others.slice(0, 3), M = mates.slice(0, 3);
 
   // 布局
-  const cardH = 92 + Math.max(1, rows.length) * 31 + (busy.length > TASKS ? 20 : 0) + 7;
+  const cardH = 92 + rows.length * 31 + (busy.length > TASKS ? 20 : 0) + 7;
   const topH = Math.max(cardH, Math.max(1, P.length) * ROW, 110);
   const cy = topH / 2, cardY = cy - cardH / 2;
   const rowY = (i: number) => cardY + 92 + i * 31 + 15;
@@ -119,7 +93,7 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
   const litTask = (t: Task) => !pick || (pick.kind === "project" ? t.project_id === pick.id : pick.id === localId);
   type E = { key: string; d: string; cls: string; lit: boolean };
   const edges: E[] = [
-    { key: "me", d: flat(L, cy, CX, cy), cls: asking ? "ask" : running ? "on" : "", lit: !pick || litDev(localId) },
+    { key: "me", d: flat(L, cy, CX, cy), cls: running ? "on" : asking ? "ask" : "", lit: !pick || litDev(localId) },
     ...P.flatMap((p, i): E[] => (rows.some((t) => t.project_id === p.id) || !score.get(p.id)!.local ? [] : [{ key: "p:" + p.id, d: flat(CX + CW, cardY + 70, RX, pY(i)), cls: "", lit: litProj(p.id) && litDev(localId) }])),
     ...rows.flatMap((t, i): E[] => { const k = P.findIndex((p) => p.id === t.project_id); return k < 0 ? [] : [{ key: "t:" + t.id, d: flat(CX + CW, rowY(i), RX, pY(k)), cls: t.status === "attention" ? "ask" : "on", lit: litTask(t) }]; }),
     { key: "hub", d: `M${HUB} ${cardY + cardH}V${ly - 23}`, cls: "meta" + (hubOn ? "" : " off"), lit: !pick },
@@ -127,6 +101,20 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
     ...M.map((m, i) => ({ key: "m:" + m.id, d: flat(HUB - NW / 2, ly, L, sideY(i, M.length)), cls: "meta", lit: !pick })),
     ...O.map((o, i) => ({ key: "o:" + o.id, d: flat(SYNC + NW / 2, ly, RX, sideY(i, O.length)), cls: "meta", lit: litDev(o.id) })),
   ];
+  // 执行中的连线循环流光；路径或状态不变时不重建
+  const flying = edges.filter((e) => e.cls === "on" && e.lit);
+  const flights = flying.map((e) => e.key + e.d).join("|");
+  useEffect(() => {
+    if (!layer.current || calm.matches) return;
+    const out = flying.filter((e) => e.key !== "me");
+    const clear = flying.flatMap((e) => {
+      const path = paths.current.get(e.key);
+      if (!path) return [];
+      const at = e.key === "me" ? 0 : 0.44 + out.indexOf(e) * 0.07;
+      return [fly(layer.current!, { path, tone: "" }, [at, at + 0.4], LAP, true)];
+    });
+    return () => clear.forEach((f) => f());
+  }, [flights]);
   const toggle = (kind: "device" | "project", id: string) => onPick(pick?.id === id ? null : { kind, id });
   const at = (left: number, y: number, width: number, height: number) => ({ left, top: y - height / 2, width, height });
   const dim = (ok: boolean) => (ok ? "" : " dim");
@@ -138,9 +126,8 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
         <div className="lmap-stage" style={{ width: W, height: H, transform: `translateX(-50%) scale(${scale})` }}>
           <svg width={W} height={H} aria-hidden="true">
             {edges.map((e) => <path key={e.key} ref={(el) => { if (el) paths.current.set(e.key, el); else paths.current.delete(e.key); }} d={e.d} className={`lm-edge ${e.cls}${dim(e.lit)}`} />)}
-            {edges.filter((e) => (e.cls === "on" || e.cls === "ask") && e.lit).map((e) => <path key={"f" + e.key} d={e.d} className={`lm-flow ${e.cls}`} />)}
-            <g ref={layer} />
           </svg>
+          <div className="lm-comets" ref={layer} aria-hidden="true" />
 
           <div className={"lm-node" + dim(!pick || litDev(localId))} style={at(0, cy, L, 46)}>
             <Avatar name={me} /><span className="lm-t"><b>{me}</b><small className={asking ? "warn" : ""}>{asking ? `${asking} 件等你处理` : running ? "已派活" : "随时可派活"}</small></span>
@@ -151,12 +138,11 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
               <span className="lm-ic"><Icon name="device" size={18} /></span><span className="lm-t"><b>{(localId && devices[localId]) || "本机"}</b><small>本机 · 代码与会话都留在这里</small></span>
             </button>
             <div className="lm-agent"><span className="lm-beat"><Icon name="terminal" size={14} /></span><b>codex</b><small>{model}</small><em>{running ? `${running} 个执行中` : asking ? "等待确认" : "空闲"}</em></div>
-            {rows.length === 0 && <button className="lm-task idle" onClick={() => actions.go({ kind: "new" })}><Icon name="plus" size={13} /><b>派一个新任务</b></button>}
             {rows.map((t) => {
               const s = briefs[t.id]?.started_at;
               return (
                 <button key={t.id} className={"lm-task" + dim(litTask(t))} title={t.title} onClick={() => actions.go({ kind: "task", id: t.id })}>
-                  {t.status === "attention" ? <span className="dot dot-w" /> : <span className="lm-eq"><i /><i /><i /></span>}<b>{t.title}</b><small>{t.status === "attention" ? "等你" : s ? clock(now - s) : ""}</small>
+                  {t.status === "attention" ? <span className="dot dot-w" /> : <span className="lm-live" />}<b>{t.title}</b><small>{t.status === "attention" ? "等你" : s ? clock(now - s) : ""}</small>
                 </button>
               );
             })}
@@ -167,7 +153,7 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
             const s = score.get(p.id)!;
             return (
               <button key={p.id} className={"lm-node p" + (pick?.id === p.id ? " pin" : "") + dim(litProj(p.id))} aria-pressed={pick?.id === p.id} title={`只看 ${p.name} 的任务`} style={at(RX, pY(i), RW, 38)} onClick={() => toggle("project", p.id)}>
-                <Icon name="folder" size={17} /><span className="lm-t"><b>{p.name}</b></span>{s.active > 0 && <span className="lm-eq"><i /><i /><i /></span>}<small title={`${s.n} 个任务${s.active ? `，${s.active} 个进行中` : ""}`}>{s.active || s.n || ""}</small>
+                <Icon name="folder" size={17} /><span className="lm-t"><b>{p.name}</b></span>{s.active > 0 && <span className="lm-live" />}<small title={`${s.n} 个任务${s.active ? `，${s.active} 个进行中` : ""}`}>{s.active || s.n || ""}</small>
               </button>
             );
           })}
