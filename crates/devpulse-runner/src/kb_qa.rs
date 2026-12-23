@@ -1,0 +1,836 @@
+//! 项目知识库问答（多 Agent 只读流式执行）。
+//!
+//! - 自动探测本机可用 CLI Agent（Codex / Claude Code / OpenCode / Gemini CLI），完全复用本机官方登录，不读不存任何凭据；
+//! - 每次问答自动调用 `knowledge::retrieve_for_qa` 拼装知识库检索上下文与目录清单；
+//! - `codex` 复用 `Engine` 共享 `codex app-server`（只读沙箱 `read-only` + `approvalPolicy: never` + `ephemeral: true`）；
+//! - `claude` / `opencode` / `gemini` 通过受控异步子进程逐行解析流式 JSON 输出并实时推送 `KbQaEvent::Delta`，支持随时停止。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+
+use devpulse_core::ids;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+use crate::codex;
+use crate::engine::Engine;
+use crate::env::{find_tool, home_dir, quiet_tokio, tool_path};
+use crate::knowledge;
+
+pub const QA_SYSTEM_PROMPT: &str = "\
+你是 DevPulse 的项目知识库问答助手。请基于附带的项目知识库检索上下文与项目仓库事实回答用户问题。\n\
+要求：\n\
+1. 严格只读：不得修改、创建或删除项目中的任何文件，也不得执行有副作用的命令。\n\
+2. 优先依据附带的知识库条目作答；若知识库未覆盖细节或条目标注「可能过期」，请只读查阅仓库对应文件核实后再回答。\n\
+3. 回答结构清晰、使用 Markdown 排版，并用反引号标明引用的文档或代码路径（如 `docs/overview.md`、`src/main.rs`）。\n\
+4. 遇到未在知识库和代码中找到的信息，请如实说明，不要臆造。";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QaAgentInfo {
+    /// `codex` / `claude` / `opencode` / `gemini`
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub binary_path: Option<String>,
+    pub detail: String,
+    pub supports_model: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QaHistoryTurn {
+    pub question: String,
+    pub answer: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct KbQaRequest {
+    pub project_name: String,
+    pub project_root: PathBuf,
+    pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub question: String,
+    pub focus_path: Option<String>,
+    pub history: Vec<QaHistoryTurn>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KbQaStartResult {
+    pub qa_id: String,
+    pub agent: String,
+    pub model: Option<String>,
+    pub citations: Vec<knowledge::QaCitation>,
+    pub total_entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum KbQaEvent {
+    Started {
+        qa_id: String,
+        agent: String,
+        model: Option<String>,
+        citations: Vec<knowledge::QaCitation>,
+        total_entries: usize,
+    },
+    Status {
+        qa_id: String,
+        text: String,
+    },
+    Delta {
+        qa_id: String,
+        /// `agent`（正文回复）或 `reasoning`（思考摘要）
+        kind: String,
+        delta: String,
+    },
+    Done {
+        qa_id: String,
+        /// `completed` / `interrupted` / `failed`
+        status: String,
+        error: Option<String>,
+    },
+}
+
+pub type QaEmit = Arc<dyn Fn(KbQaEvent) + Send + Sync>;
+
+fn locate_cli(env_var: &str, name: &str, extra_home_rel: &[&str]) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env_var).map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    if let Some(p) = find_tool(name) {
+        return Some(p);
+    }
+    if let Some(h) = home_dir() {
+        for rel in extra_home_rel {
+            let cand = h.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// 探测本机可用的问答 Agent（仅检查二进制路径，不读取任何凭据）。
+pub fn discover_agents() -> Vec<QaAgentInfo> {
+    let codex_bin = codex::locate().map(|b| b.path);
+    let claude_bin = locate_cli("DEVPULSE_CLAUDE_BIN", "claude", &[".local/bin/claude", ".claude/local/claude"]);
+    let opencode_bin = locate_cli("DEVPULSE_OPENCODE_BIN", "opencode", &[".local/bin/opencode", ".opencode/bin/opencode"]);
+    let gemini_bin = locate_cli("DEVPULSE_GEMINI_BIN", "gemini", &[".local/bin/gemini"]);
+
+    let fmt_path = |p: &Option<PathBuf>| p.as_ref().map(|x| x.to_string_lossy().into_owned());
+    vec![
+        QaAgentInfo {
+            id: "codex".into(),
+            name: "Codex".into(),
+            available: codex_bin.is_some(),
+            binary_path: fmt_path(&codex_bin),
+            detail: if codex_bin.is_some() {
+                "复用本机 Codex 登录（只读沙箱，支持选模型与推理强度）".into()
+            } else {
+                "未检测到 codex 命令（npm i -g @openai/codex）".into()
+            },
+            supports_model: true,
+        },
+        QaAgentInfo {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            available: claude_bin.is_some(),
+            binary_path: fmt_path(&claude_bin),
+            detail: if claude_bin.is_some() {
+                "复用本机 Claude Code 登录（只读工具 + 流式输出）".into()
+            } else {
+                "未检测到 claude 命令".into()
+            },
+            supports_model: false,
+        },
+        QaAgentInfo {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            available: opencode_bin.is_some(),
+            binary_path: fmt_path(&opencode_bin),
+            detail: if opencode_bin.is_some() {
+                "复用本机 OpenCode CLI（JSON 流式输出）".into()
+            } else {
+                "未检测到 opencode 命令".into()
+            },
+            supports_model: false,
+        },
+        QaAgentInfo {
+            id: "gemini".into(),
+            name: "Gemini CLI".into(),
+            available: gemini_bin.is_some(),
+            binary_path: fmt_path(&gemini_bin),
+            detail: if gemini_bin.is_some() {
+                "复用本机 Gemini CLI（stream-json 流式输出）".into()
+            } else {
+                "未检测到 gemini 命令".into()
+            },
+            supports_model: false,
+        },
+    ]
+}
+
+/// 组装发送给 Agent 的问答提示词（包含项目名、历史追问、自动检索知识库上下文与用户问题）。
+pub fn build_qa_prompt(project_name: &str, question: &str, ctx: &knowledge::QaContext, history: &[QaHistoryTurn], include_system: bool) -> String {
+    let mut out = String::new();
+    if include_system {
+        out.push_str(QA_SYSTEM_PROMPT);
+        out.push_str("\n\n---\n\n");
+    }
+    out.push_str(&format!("当前项目：{project_name}\n\n"));
+    if !ctx.context_markdown.trim().is_empty() {
+        out.push_str(ctx.context_markdown.trim());
+        out.push_str("\n\n");
+    } else {
+        out.push_str("（当前项目暂未建立 `docs/` 或 `.ai/` 知识库条目，请直接只读查阅项目仓库文件作答。）\n\n");
+    }
+
+    let recent: Vec<&QaHistoryTurn> = history
+        .iter()
+        .filter(|h| !h.question.trim().is_empty() && !h.answer.trim().is_empty())
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if !recent.is_empty() {
+        out.push_str("## 最近问答记录（供理解追问上下文）\n");
+        for (idx, turn) in recent.iter().enumerate() {
+            let q: String = turn.question.trim().chars().take(300).collect();
+            let a: String = turn.answer.trim().chars().take(1200).collect();
+            out.push_str(&format!("Q{}: {q}\nA{}: {a}\n\n", idx + 1, idx + 1));
+        }
+    }
+
+    out.push_str("## 用户问题\n");
+    out.push_str(question.trim());
+    out.push('\n');
+    out
+}
+
+enum ActiveQa {
+    Codex { thread_id: String },
+    Process { cancel: oneshot::Sender<()> },
+}
+
+pub struct KbQaService {
+    engine: Arc<Engine>,
+    active: Arc<Mutex<HashMap<String, ActiveQa>>>,
+}
+
+impl KbQaService {
+    pub fn new(engine: Arc<Engine>) -> Self {
+        Self { engine, active: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    pub async fn start(&self, req: KbQaRequest, emit: QaEmit) -> Result<KbQaStartResult, String> {
+        let question = req.question.trim().to_string();
+        if question.is_empty() {
+            return Err("请输入想查询的问题".into());
+        }
+        if !req.project_root.is_dir() {
+            return Err(format!("项目目录不存在：{}", req.project_root.display()));
+        }
+        let agent = req.agent.trim().to_lowercase();
+        let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+        if !matches!(agent.as_str(), "codex" | "claude" | "opencode" | "gemini") {
+            return Err(format!("不支持的 Agent：{agent}"));
+        }
+
+        let root_for_kb = req.project_root.clone();
+        let q_for_kb = question.clone();
+        let focus_for_kb = req.focus_path.clone();
+        let ctx = tokio::task::spawn_blocking(move || knowledge::retrieve_for_qa(&root_for_kb, &q_for_kb, focus_for_kb.as_deref(), 8))
+            .await
+            .map_err(|e| format!("检索知识库失败：{e}"))?;
+
+        let qa_id = ids::new_id();
+        let model = req.model.filter(|m| !m.trim().is_empty());
+        let effort = req.effort.filter(|e| !e.trim().is_empty());
+
+        let result = KbQaStartResult {
+            qa_id: qa_id.clone(),
+            agent: agent.clone(),
+            model: model.clone(),
+            citations: ctx.citations.clone(),
+            total_entries: ctx.total_entries,
+        };
+
+        // 包装 emit：在 Done 时自动从 active 集合清理
+        let active_ref = self.active.clone();
+        let cleanup_id = qa_id.clone();
+        let wrapped_emit: QaEmit = Arc::new(move |ev: KbQaEvent| {
+            if matches!(ev, KbQaEvent::Done { .. }) {
+                let _ = active_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&cleanup_id);
+            }
+            emit(ev);
+        });
+
+        if agent == "codex" {
+            let prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, false);
+            wrapped_emit(KbQaEvent::Started {
+                qa_id: qa_id.clone(),
+                agent: agent.clone(),
+                model: model.clone(),
+                citations: ctx.citations.clone(),
+                total_entries: ctx.total_entries,
+            });
+            wrapped_emit(KbQaEvent::Status { qa_id: qa_id.clone(), text: "正在连接 Codex 只读会话…".into() });
+            match self
+                .engine
+                .start_kb_qa(qa_id.clone(), &req.project_root, QA_SYSTEM_PROMPT, &prompt, model, effort, wrapped_emit.clone())
+                .await
+            {
+                Ok(thread_id) => {
+                    self.active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(qa_id, ActiveQa::Codex { thread_id });
+                    Ok(result)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    wrapped_emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(msg.clone()) });
+                    Err(msg)
+                }
+            }
+        } else {
+            let bin = match agent.as_str() {
+                "claude" => locate_cli("DEVPULSE_CLAUDE_BIN", "claude", &[".local/bin/claude", ".claude/local/claude"])
+                    .ok_or_else(|| "未检测到 claude 命令，请先安装并登录 Claude Code".to_string())?,
+                "opencode" => locate_cli("DEVPULSE_OPENCODE_BIN", "opencode", &[".local/bin/opencode", ".opencode/bin/opencode"])
+                    .ok_or_else(|| "未检测到 opencode 命令，请先安装 OpenCode CLI".to_string())?,
+                "gemini" => locate_cli("DEVPULSE_GEMINI_BIN", "gemini", &[".local/bin/gemini"])
+                    .ok_or_else(|| "未检测到 gemini 命令，请先安装 Gemini CLI".to_string())?,
+                _ => unreachable!(),
+            };
+            let include_system = agent != "claude";
+            let prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, include_system);
+            wrapped_emit(KbQaEvent::Started {
+                qa_id: qa_id.clone(),
+                agent: agent.clone(),
+                model: None,
+                citations: ctx.citations.clone(),
+                total_entries: ctx.total_entries,
+            });
+            let status_label = match agent.as_str() {
+                "claude" => "正在启动 Claude Code（只读模式）…",
+                "opencode" => "正在启动 OpenCode…",
+                _ => "正在启动 Gemini CLI…",
+            };
+            wrapped_emit(KbQaEvent::Status { qa_id: qa_id.clone(), text: status_label.into() });
+
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            self.active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(qa_id.clone(), ActiveQa::Process { cancel: cancel_tx });
+
+            let cwd = req.project_root;
+            tokio::spawn(async move {
+                run_cli_qa(qa_id, agent, bin, cwd, prompt, cancel_rx, wrapped_emit).await;
+            });
+            Ok(result)
+        }
+    }
+
+    pub async fn stop(&self, qa_id: &str) -> Result<(), String> {
+        let entry = self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(qa_id);
+        match entry {
+            Some(ActiveQa::Codex { thread_id }) => self.engine.stop_kb_qa(&thread_id).await.map_err(|e| e.to_string()),
+            Some(ActiveQa::Process { cancel }) => {
+                let _ = cancel.send(());
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub async fn stop_all(&self) {
+        let entries: Vec<ActiveQa> = self.active.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, v)| v).collect();
+        for e in entries {
+            match e {
+                ActiveQa::Codex { thread_id } => {
+                    let _ = self.engine.stop_kb_qa(&thread_id).await;
+                }
+                ActiveQa::Process { cancel } => {
+                    let _ = cancel.send(());
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- CLI Agent 流式执行与解析
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedChunk {
+    Delta { kind: &'static str, text: String },
+    Status(String),
+    Error(String),
+}
+
+async fn run_cli_qa(
+    qa_id: String,
+    agent: String,
+    bin: PathBuf,
+    cwd: PathBuf,
+    prompt: String,
+    mut cancel_rx: oneshot::Receiver<()>,
+    emit: QaEmit,
+) {
+    let mut cmd = Command::new(&bin);
+    cmd.current_dir(&cwd)
+        .env("PATH", tool_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    quiet_tokio(&mut cmd);
+
+    match agent.as_str() {
+        "claude" => {
+            cmd.args([
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--no-session-persistence",
+                "--permission-mode",
+                "dontAsk",
+                "--allowedTools",
+                "Read,Glob,Grep",
+                "--disallowedTools",
+                "Edit,Write,NotebookEdit,Bash",
+                "--append-system-prompt",
+                QA_SYSTEM_PROMPT,
+            ]);
+        }
+        "opencode" => {
+            cmd.args(["run", "--format", "json", "--archived"]);
+        }
+        "gemini" => {
+            cmd.args(["-p", "", "--output-format", "stream-json"]);
+        }
+        _ => {}
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(format!("启动 {agent} 失败：{e}")) });
+            return;
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill().await;
+            emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(format!("{agent} 标准输出不可用")) });
+            return;
+        }
+    };
+    let stderr_handle = child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            let mut acc = String::new();
+            while let Ok(Some(l)) = lines.next_line().await {
+                if acc.len() < 4096 {
+                    if !acc.is_empty() {
+                        acc.push('\n');
+                    }
+                    acc.push_str(&l);
+                }
+            }
+            acc
+        })
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut saw_delta = false;
+    let mut last_error: Option<String> = None;
+    let mut interrupted = false;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                interrupted = true;
+                let _ = child.kill().await;
+                break;
+            }
+            next = lines.next_line() => {
+                match next {
+                    Ok(Some(line)) => {
+                        let chunks = match agent.as_str() {
+                            "claude" => parse_claude_line(&line, &mut saw_delta),
+                            "opencode" => parse_opencode_line(&line, &mut saw_delta),
+                            "gemini" => parse_gemini_line(&line, &mut saw_delta),
+                            _ => Vec::new(),
+                        };
+                        for ch in chunks {
+                            match ch {
+                                ParsedChunk::Delta { kind, text } if !text.is_empty() => {
+                                    emit(KbQaEvent::Delta { qa_id: qa_id.clone(), kind: kind.into(), delta: text });
+                                }
+                                ParsedChunk::Status(text) if !text.is_empty() => {
+                                    emit(KbQaEvent::Status { qa_id: qa_id.clone(), text });
+                                }
+                                ParsedChunk::Error(err) if !err.is_empty() => {
+                                    last_error = Some(err);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        last_error = Some(format!("读取 {agent} 输出失败：{e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if interrupted {
+        emit(KbQaEvent::Done { qa_id, status: "interrupted".into(), error: None });
+        return;
+    }
+
+    let exit_status = child.wait().await.ok();
+    let stderr_text = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if let Some(err) = last_error {
+        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(err) });
+        return;
+    }
+
+    if !exit_status.is_some_and(|s| s.success()) {
+        let detail = stderr_text.trim();
+        let msg = if !detail.is_empty() {
+            format!("{agent} 执行失败：{detail}")
+        } else {
+            format!("{agent} 异常退出（状态码 {:?}）", exit_status.and_then(|s| s.code()))
+        };
+        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(msg) });
+        return;
+    }
+
+    emit(KbQaEvent::Done { qa_id, status: "completed".into(), error: None });
+}
+
+/// 解析 Claude Code `--output-format stream-json --verbose --include-partial-messages` 单行事件。
+pub fn parse_claude_line(line: &str, saw_delta: &mut bool) -> Vec<ParsedChunk> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut out = Vec::new();
+    match ty {
+        "stream_event" => {
+            if let Some(ev) = v.get("event") {
+                match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "content_block_delta" => {
+                        if let Some(delta) = ev.get("delta") {
+                            match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "text_delta" => {
+                                    if let Some(t) = delta.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                        *saw_delta = true;
+                                        out.push(ParsedChunk::Delta { kind: "agent", text: t.into() });
+                                    }
+                                }
+                                "thinking_delta" => {
+                                    if let Some(t) = delta.get("thinking").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                        out.push(ParsedChunk::Delta { kind: "reasoning", text: t.into() });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "content_block_start" => {
+                        if ev.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use")
+                            && let Some(name) = ev.pointer("/content_block/name").and_then(Value::as_str)
+                        {
+                            out.push(ParsedChunk::Status(format!("正在调用 {name} 查阅项目…")));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "assistant" => {
+            if !*saw_delta
+                && let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array)
+            {
+                let mut text = String::new();
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(t) = b.get("text").and_then(Value::as_str)
+                    {
+                        text.push_str(t);
+                    }
+                }
+                if !text.is_empty() {
+                    *saw_delta = true;
+                    out.push(ParsedChunk::Delta { kind: "agent", text });
+                }
+            }
+        }
+        "result" => {
+            let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                || v.get("subtype").and_then(Value::as_str).is_some_and(|s| s.starts_with("error"));
+            if is_err {
+                let msg = v
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.pointer("/errors/0").and_then(Value::as_str))
+                    .unwrap_or("Claude Code 返回错误")
+                    .to_string();
+                out.push(ParsedChunk::Error(msg));
+            } else if !*saw_delta
+                && let Some(res) = v.get("result").and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                *saw_delta = true;
+                out.push(ParsedChunk::Delta { kind: "agent", text: res.into() });
+            }
+        }
+        "error" => {
+            let msg = v
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("message").and_then(Value::as_str))
+                .unwrap_or("Claude Code 流式错误");
+            out.push(ParsedChunk::Error(msg.into()));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 解析 OpenCode `run --format json` 单行事件。
+pub fn parse_opencode_line(line: &str, saw_delta: &mut bool) -> Vec<ParsedChunk> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        *saw_delta = true;
+        return vec![ParsedChunk::Delta { kind: "agent", text: format!("{line}\n") }];
+    };
+    let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut out = Vec::new();
+    match ty {
+        "text" => {
+            if let Some(t) = v
+                .pointer("/part/text")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("text").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+            {
+                *saw_delta = true;
+                out.push(ParsedChunk::Delta { kind: "agent", text: t.into() });
+            }
+        }
+        "reasoning" => {
+            if let Some(t) = v
+                .pointer("/part/text")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("text").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+            {
+                out.push(ParsedChunk::Delta { kind: "reasoning", text: t.into() });
+            }
+        }
+        "message.part.updated" => {
+            if let Some(d) = v.pointer("/properties/delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let is_reason = v.pointer("/properties/part/type").and_then(Value::as_str) == Some("reasoning");
+                if !is_reason {
+                    *saw_delta = true;
+                }
+                out.push(ParsedChunk::Delta { kind: if is_reason { "reasoning" } else { "agent" }, text: d.into() });
+            }
+        }
+        "tool_use" => {
+            let tool = v.pointer("/part/tool").and_then(Value::as_str).unwrap_or("工具");
+            out.push(ParsedChunk::Status(format!("正在调用 {tool}…")));
+        }
+        "error" => {
+            let msg = v
+                .pointer("/error/data/message")
+                .and_then(Value::as_str)
+                .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
+                .or_else(|| v.get("message").and_then(Value::as_str))
+                .unwrap_or("OpenCode 返回错误");
+            out.push(ParsedChunk::Error(msg.into()));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 解析 Gemini CLI `--output-format stream-json` 单行事件。
+pub fn parse_gemini_line(line: &str, saw_delta: &mut bool) -> Vec<ParsedChunk> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut out = Vec::new();
+    match ty {
+        "message" => {
+            if v.get("role").and_then(Value::as_str) == Some("assistant")
+                && let Some(c) = v.get("content").and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                let is_delta = v.get("delta").and_then(Value::as_bool).unwrap_or(false);
+                if is_delta || !*saw_delta {
+                    *saw_delta = true;
+                    out.push(ParsedChunk::Delta { kind: "agent", text: c.into() });
+                }
+            }
+        }
+        "tool_use" => {
+            let tool = v.get("tool_name").and_then(Value::as_str).unwrap_or("工具");
+            out.push(ParsedChunk::Status(format!("正在调用 {tool}…")));
+        }
+        "error" => {
+            let msg = v.get("message").and_then(Value::as_str).unwrap_or("Gemini CLI 返回错误");
+            out.push(ParsedChunk::Error(msg.into()));
+        }
+        "result" => {
+            if v.get("status").and_then(Value::as_str) == Some("error") {
+                let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("Gemini CLI 执行失败");
+                out.push(ParsedChunk::Error(msg.into()));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 测试辅助：确保 Path 导入可用。
+#[allow(dead_code)]
+fn _path_used(p: &Path) -> &Path {
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::knowledge::{QaCitation, QaContext};
+
+    #[test]
+    fn discover_agents_lists_canonical_engines() {
+        let list = discover_agents();
+        let ids: Vec<&str> = list.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["codex", "claude", "opencode", "gemini"]);
+        assert!(list[0].supports_model);
+        assert!(!list[1].supports_model);
+    }
+
+    #[test]
+    fn claude_stream_json_parses_deltas_thinking_tools_and_fallback() {
+        let mut saw = false;
+        let c1 = parse_claude_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Read"}}}"#,
+            &mut saw,
+        );
+        assert_eq!(c1, vec![ParsedChunk::Status("正在调用 Read 查阅项目…".into())]);
+        let c2 = parse_claude_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"先看概览"}}}"#,
+            &mut saw,
+        );
+        assert_eq!(c2, vec![ParsedChunk::Delta { kind: "reasoning", text: "先看概览".into() }]);
+        assert!(!saw);
+        let c3 = parse_claude_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"项目是 "}}}"#,
+            &mut saw,
+        );
+        assert_eq!(c3, vec![ParsedChunk::Delta { kind: "agent", text: "项目是 ".into() }]);
+        assert!(saw);
+        // 已有增量时，result 不重复输出正文
+        let c4 = parse_claude_line(r#"{"type":"result","is_error":false,"result":"项目是 DevPulse"}"#, &mut saw);
+        assert!(c4.is_empty());
+
+        // 未收到增量时，result 兜底输出
+        let mut saw2 = false;
+        let c5 = parse_claude_line(r#"{"type":"result","is_error":false,"result":"完整回答"}"#, &mut saw2);
+        assert_eq!(c5, vec![ParsedChunk::Delta { kind: "agent", text: "完整回答".into() }]);
+        let c6 = parse_claude_line(r#"{"type":"result","is_error":true,"result":"未登录"}"#, &mut saw2);
+        assert_eq!(c6, vec![ParsedChunk::Error("未登录".into())]);
+    }
+
+    #[test]
+    fn opencode_and_gemini_stream_parsers_handle_events() {
+        let mut saw = false;
+        assert_eq!(
+            parse_opencode_line(r#"{"type":"text","part":{"text":"你好"}}"#, &mut saw),
+            vec![ParsedChunk::Delta { kind: "agent", text: "你好".into() }]
+        );
+        assert_eq!(
+            parse_opencode_line(r#"{"type":"tool_use","part":{"tool":"grep"}}"#, &mut saw),
+            vec![ParsedChunk::Status("正在调用 grep…".into())]
+        );
+        assert_eq!(
+            parse_opencode_line(r#"{"type":"error","error":{"message":"auth failed"}}"#, &mut saw),
+            vec![ParsedChunk::Error("auth failed".into())]
+        );
+
+        let mut gsaw = false;
+        assert_eq!(
+            parse_gemini_line(r#"{"type":"message","role":"assistant","content":"第一段","delta":true}"#, &mut gsaw),
+            vec![ParsedChunk::Delta { kind: "agent", text: "第一段".into() }]
+        );
+        assert_eq!(
+            parse_gemini_line(r#"{"type":"result","status":"error","error":{"message":"quota"}}"#, &mut gsaw),
+            vec![ParsedChunk::Error("quota".into())]
+        );
+    }
+
+    #[test]
+    fn build_qa_prompt_includes_context_history_and_question() {
+        let ctx = QaContext {
+            total_entries: 1,
+            citations: vec![QaCitation {
+                path: "docs/overview.md".into(),
+                title: "项目速览".into(),
+                category: "guide".into(),
+                policy: "normal".into(),
+                stale: false,
+                reason: "overview".into(),
+            }],
+            context_markdown: "## 自动检索附带的知识库上下文\n内容A".into(),
+        };
+        let history = vec![QaHistoryTurn { question: "第一问".into(), answer: "第一答".into() }];
+        let p = build_qa_prompt("DevPulse", "第二问是什么？", &ctx, &history, true);
+        assert!(p.contains("严格只读"));
+        assert!(p.contains("当前项目：DevPulse"));
+        assert!(p.contains("内容A"));
+        assert!(p.contains("Q1: 第一问"));
+        assert!(p.contains("第二问是什么？"));
+    }
+}
