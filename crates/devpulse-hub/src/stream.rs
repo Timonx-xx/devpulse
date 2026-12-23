@@ -471,21 +471,19 @@ mod tests {
         // 消费 bob 上线时推送给 Alice 的 contacts.updated（Bob 自己不收自回声）
         let _ = tokio::time::timeout(Duration::from_millis(300), read_sse_frame(&mut resp_alice, &mut buf_alice)).await;
 
-        // 1. owner 在项目 A 同步任务 -> Alice < 1s 收到 tasks.updated，Bob 无权项目 A 完全收不到
+        // 1. owner 在项目 A 同步共享知识库 -> Alice < 1s 收到 kb.updated，Bob 无权项目 A 完全收不到
         let t0 = Instant::now();
         let sync_res = client
-            .post(format!("{base}/api/tasks/sync"))
+            .post(format!("{base}/api/kb/sync"))
             .bearer_auth(&tok_admin)
             .json(&json!({
-                "device": "mac-owner",
-                "tasks": [{
-                    "id": "task-1",
-                    "title": "SSE 实测任务",
-                    "status": "active",
-                    "archived": false,
-                    "project_id": pa_id,
-                    "project_name": "项目A",
-                    "last_activity_at": now_ms()
+                "project_id": pa_id,
+                "git_commit": "abc123",
+                "entries": [{
+                    "path": "docs/sse.md",
+                    "title": "SSE 实测知识词条",
+                    "category": "architecture",
+                    "content": "# SSE\n项目级隔离推送实测"
                 }]
             }))
             .send()
@@ -495,11 +493,11 @@ mod tests {
 
         let sig_a = tokio::time::timeout(Duration::from_secs(1), read_sse_frame(&mut resp_alice, &mut buf_alice))
             .await
-            .expect("Alice 应在 1s 内收到项目任务信号")
+            .expect("Alice 应在 1s 内收到项目知识库信号")
             .unwrap();
         assert!(t0.elapsed() < Duration::from_secs(1));
         assert_eq!(sig_a.event, "signal");
-        assert_eq!(sig_a.data["topic"], "tasks.updated");
+        assert_eq!(sig_a.data["topic"], "kb.updated");
         assert_eq!(sig_a.data["project_ids"], json!(["pa"]));
 
         // Bob 在 250ms 内绝不应收到项目 A 的任何信号

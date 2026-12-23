@@ -9,6 +9,7 @@
 mod feishu;
 mod feishu_bot;
 mod feishu_sync;
+mod kb;
 mod projects;
 mod stream;
 
@@ -164,6 +165,7 @@ impl Hub {
         ensure_invite_revoked_column(&conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
         projects::ensure_project_migrations(&conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
         feishu_sync::ensure_m3_migrations(&mut conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
+        kb::ensure_kb_migrations(&conn).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
@@ -1159,140 +1161,180 @@ async fn capsule_comment(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
     Ok(Json(json!({"ok": true})))
 }
 
-#[derive(Deserialize)]
-struct SyncReq {
-    device: Option<String>,
-    tasks: Vec<SyncTask>,
-}
-
-#[derive(Deserialize)]
-struct SyncTask {
-    id: String,
-    title: String,
-    status: String,
-    #[serde(default)]
-    archived: bool,
-    #[serde(default)]
-    project_id: Option<String>,
-    project_name: Option<String>,
-    project_remote: Option<String>,
-    last_activity_at: i64,
-}
-
-async fn sync_tasks(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<SyncReq>) -> ApiResult {
-    if req.tasks.len() > 500 {
-        return Err(bad("单次最多同步 500 条"));
-    }
-    let mut db = hub.db();
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let u = hub.auth_db(&tx, &headers)?;
-    let now = now_ms();
-    let has_projects = projects::has_any_active_projects(&tx)?;
-
-    // 先校验全部任务的 project_id 权限，任一越权直接 403 整批拒收
-    let mut resolved: Vec<(&SyncTask, Option<String>, Option<String>)> = Vec::with_capacity(req.tasks.len());
-    for t in &req.tasks {
-        let clean_remote = t.project_remote.as_deref().map(devpulse_core::remote::sanitize_remote).filter(|s| !s.is_empty());
-        let pid = if let Some(raw_pid) = t.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !projects::can_access_project(&tx, &u.id, raw_pid)? {
-                return Err(ApiError(StatusCode::FORBIDDEN, "无权向该项目同步任务".into()));
-            }
-            Some(raw_pid.to_string())
-        } else if let Some(ref rem) = clean_remote {
-            match projects::find_project_by_remote(&tx, rem)? {
-                Some(matched) => {
-                    if !projects::can_access_project(&tx, &u.id, &matched)? {
-                        return Err(ApiError(StatusCode::FORBIDDEN, "无权向该项目同步任务".into()));
-                    }
-                    Some(matched)
-                }
-                None if has_projects => {
-                    return Err(ApiError(StatusCode::FORBIDDEN, "任务所属项目未纳入当前团队，拒绝同步".into()));
-                }
-                None => None,
-            }
-        } else if has_projects {
-            return Err(ApiError(StatusCode::FORBIDDEN, "同步任务必须关联当前团队有权限的项目".into()));
-        } else {
-            None
-        };
-        resolved.push((t, pid, clean_remote));
-    }
-
-    // 收集该设备旧任务与新任务涉及的 project_id，仅通知对应项目已授权在线成员
-    let mut affected_projects: std::collections::BTreeSet<String> = {
-        let mut st = tx.prepare("SELECT DISTINCT project_id FROM team_tasks WHERE user_id=?1 AND device IS ?2 AND project_id IS NOT NULL")?;
-        st.query_map(params![u.id, req.device], |r| r.get::<_, String>(0))?
-            .filter_map(Result::ok)
-            .collect()
-    };
-
-    // 本设备的快照为全量：先删本设备旧行再写入（已删除任务随之消失）
-    tx.execute("DELETE FROM team_tasks WHERE user_id=?1 AND device IS ?2", params![u.id, req.device])?;
-    for (t, pid, clean_remote) in resolved {
-        if let Some(ref p) = pid {
-            affected_projects.insert(p.clone());
-        }
-        tx.execute(
-            "INSERT INTO team_tasks(user_id,id,device,title,status,archived,project_id,project_name,project_remote,last_activity_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-             ON CONFLICT(user_id,id) DO UPDATE SET device=excluded.device,title=excluded.title,status=excluded.status,archived=excluded.archived,
-               project_id=excluded.project_id,project_name=excluded.project_name,project_remote=excluded.project_remote,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at",
-            params![u.id, t.id, req.device, t.title, t.status, t.archived, pid, t.project_name, clean_remote, t.last_activity_at, now],
-        )?;
-    }
-    tx.commit()?;
-    if !affected_projects.is_empty() {
-        hub.stream.notify_projects(affected_projects.into_iter().collect(), "tasks.updated", &u.id);
-    }
-    Ok(Json(json!({"ok": true, "count": req.tasks.len()})))
-}
-
 #[derive(Deserialize, Default)]
-struct TasksQuery {
+struct ActivityQuery {
     #[serde(default)]
     project_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
-async fn team_tasks(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<TasksQuery>) -> ApiResult {
+/// 团队协作动态流：只汇总胶囊接力、待认领池认领、飞书提单与共享知识库沉淀等协作事件，
+/// 严禁监控或上报任何成员的本机个人任务标题与运行状态。
+async fn team_activity(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<ActivityQuery>) -> ApiResult {
     let u = hub.auth(&headers)?;
     let db = hub.db();
-    let row_map = |r: &rusqlite::Row| {
-        let hub_proj_name: Option<String> = r.get(10)?;
-        let raw_proj_name: Option<String> = r.get(5)?;
-        Ok(json!({
-            "user_id": r.get::<_, String>(0)?, "display_name": r.get::<_, String>(1)?, "id": r.get::<_, String>(2)?,
-            "title": r.get::<_, String>(3)?, "status": r.get::<_, String>(4)?,
-            "project_name": hub_proj_name.or(raw_proj_name),
-            "project_remote": r.get::<_, Option<String>>(6)?.as_deref().map(devpulse_core::remote::sanitize_remote),
-            "last_activity_at": r.get::<_, i64>(7)?, "device": r.get::<_, Option<String>>(8)?,
-            "project_id": r.get::<_, Option<String>>(9)?,
-        }))
-    };
-    let v: Vec<Value> = if let Some(pid) = q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !projects::can_access_project(&db, &u.id, pid)? {
-            return Err(ApiError(StatusCode::FORBIDDEN, "无权查看该项目团队动态".into()));
-        }
-        let mut st = db.prepare(
-            "SELECT t.user_id,u.display_name,t.id,t.title,t.status,t.project_name,t.project_remote,t.last_activity_at,t.device,t.project_id,hp.name
-             FROM team_tasks t JOIN users u ON u.id=t.user_id LEFT JOIN hub_projects hp ON hp.id=t.project_id
-             WHERE t.archived=0 AND u.id NOT IN (SELECT user_id FROM disabled_users) AND t.project_id=?1
-             ORDER BY t.last_activity_at DESC LIMIT 300",
-        )?;
-        st.query_map([pid], row_map)?.collect::<Result<_, _>>()?
+    let limit = q.limit.unwrap_or(40).clamp(1, 100);
+    let pid_filter = q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pid) = pid_filter
+        && !projects::can_access_project(&db, &u.id, pid)?
+    {
+        return Err(ApiError(StatusCode::FORBIDDEN, "无权查看该项目协作动态".into()));
+    }
+
+    let mut items: Vec<(i64, Value)> = Vec::new();
+
+    // 1. 协作胶囊 / 待认领池 / 飞书提单动态（按项目权限硬隔离）
+    let cap_access = if pid_filter.is_some() {
+        "c.project_id=?2"
     } else {
-        let mut st = db.prepare(
-            "SELECT t.user_id,u.display_name,t.id,t.title,t.status,t.project_name,t.project_remote,t.last_activity_at,t.device,t.project_id,hp.name
-             FROM team_tasks t JOIN users u ON u.id=t.user_id LEFT JOIN hub_projects hp ON hp.id=t.project_id
-             WHERE t.archived=0 AND u.id NOT IN (SELECT user_id FROM disabled_users)
-               AND ((t.project_id IS NULL AND t.user_id=?1)
-                    OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=t.project_id AND p.archived_at IS NULL
-                              AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))
-             ORDER BY t.last_activity_at DESC LIMIT 300",
-        )?;
-        st.query_map([&u.id], row_map)?.collect::<Result<_, _>>()?
+        "(c.project_id IS NULL AND (c.from_user=?1 OR c.to_user=?1)) OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1)))"
     };
-    Ok(Json(json!({"tasks": v})))
+    let cap_sql = format!(
+        "SELECT c.id, c.no, c.title, c.status, c.source_kind, c.project_id, hp.name,
+                CASE WHEN c.from_user='feishu-sync' THEN '飞书源同步' ELSE COALESCE(fu.display_name,'已注销成员') END,
+                CASE WHEN c.to_user IS NULL THEN NULL ELSE COALESCE(tu.display_name,'已注销成员') END,
+                c.claimed_at, c.updated_at, c.source_url
+         FROM capsules c
+         LEFT JOIN users fu ON fu.id=c.from_user
+         LEFT JOIN users tu ON tu.id=c.to_user
+         LEFT JOIN hub_projects hp ON hp.id=c.project_id
+         WHERE ({cap_access})
+         ORDER BY c.updated_at DESC LIMIT ?3"
+    );
+    let mut cap_st = db.prepare(&cap_sql)?;
+    let map_cap = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
+        let id: String = r.get(0)?;
+        let no: i64 = r.get(1)?;
+        let title: String = r.get(2)?;
+        let status: String = r.get(3)?;
+        let source_kind: String = r.get(4)?;
+        let project_id: Option<String> = r.get(5)?;
+        let project_name: Option<String> = r.get(6)?;
+        let from_name: String = r.get(7)?;
+        let to_name: Option<String> = r.get(8)?;
+        let claimed_at: Option<i64> = r.get(9)?;
+        let updated_at: i64 = r.get(10)?;
+        let source_url: Option<String> = r.get(11)?;
+        let kind = if status == "pool" {
+            if source_kind != "manual" { "intake" } else { "pool" }
+        } else if claimed_at.is_some() && status == "accepted" {
+            "claim"
+        } else {
+            "capsule"
+        };
+        let actor_name = match kind {
+            "claim" => to_name.clone().unwrap_or_else(|| from_name.clone()),
+            _ => from_name.clone(),
+        };
+        let summary = match status.as_str() {
+            "pool" => "进入待认领池".to_string(),
+            "open" => format!("指派给 {}", to_name.as_deref().unwrap_or("成员")),
+            "accepted" if claimed_at.is_some() => format!("{} 已认领处理", to_name.as_deref().unwrap_or("成员")),
+            "accepted" => format!("{} 已接收处理", to_name.as_deref().unwrap_or("成员")),
+            "done" => format!("{} 已完成", to_name.as_deref().unwrap_or("成员")),
+            "declined" => format!("{} 已退回", to_name.as_deref().unwrap_or("成员")),
+            _ => status.clone(),
+        };
+        Ok((
+            updated_at,
+            json!({
+                "id": format!("cap:{id}"),
+                "kind": kind,
+                "ref_id": id,
+                "badge": format!("#H-{no}"),
+                "title": title,
+                "summary": summary,
+                "status": status,
+                "actor_name": actor_name,
+                "project_id": project_id,
+                "project_name": project_name,
+                "source_url": source_url,
+                "at": updated_at,
+            }),
+        ))
+    };
+    if let Some(pid) = pid_filter {
+        let rows = cap_st.query_map(params![u.id, pid, limit as i64], map_cap)?;
+        for r in rows.flatten() {
+            items.push(r);
+        }
+    } else {
+        let rows = cap_st.query_map(params![u.id, "", limit as i64], map_cap)?;
+        for r in rows.flatten() {
+            items.push(r);
+        }
+    }
+
+    // 2. 共享知识库沉淀与同步动态（团队公共层 + 授权项目层）
+    let kb_where = if pid_filter.is_some() {
+        "(k.scope='project' AND k.project_id=?2)"
+    } else {
+        "(k.scope='team' OR (k.scope='project' AND EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=k.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1)))))"
+    };
+    let kb_sql = format!(
+        "SELECT k.id, k.scope, k.project_id, hp.name, k.path, k.source_kind, k.title, k.version,
+                CASE WHEN k.updated_by='feishu-sync' THEN '飞书源同步' ELSE COALESCE(u.display_name,'已注销成员') END,
+                k.updated_at, k.source_url
+         FROM hub_kb_entries k
+         LEFT JOIN hub_projects hp ON hp.id=k.project_id AND k.project_id<>''
+         LEFT JOIN users u ON u.id=k.updated_by
+         WHERE k.deleted_at IS NULL AND {kb_where}
+         ORDER BY k.updated_at DESC LIMIT ?3"
+    );
+    let mut kb_st = db.prepare(&kb_sql)?;
+    let map_kb = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
+        let id: String = r.get(0)?;
+        let scope: String = r.get(1)?;
+        let pid: String = r.get(2)?;
+        let pname: Option<String> = r.get(3)?;
+        let path: String = r.get(4)?;
+        let source_kind: String = r.get(5)?;
+        let title: String = r.get(6)?;
+        let version: i64 = r.get(7)?;
+        let actor: String = r.get(8)?;
+        let at: i64 = r.get(9)?;
+        let source_url: Option<String> = r.get(10)?;
+        let summary = match source_kind.as_str() {
+            "feishu" => format!("飞书文档沉淀（v{version}）· {path}"),
+            "capsule" => format!("胶囊沉淀词条（v{version}）· {path}"),
+            "repo_sync" => format!("仓库知识同步（v{version}）· {path}"),
+            _ => format!("{}更新知识词条（v{version}）· {path}", if scope == "team" { "团队公共层" } else { "" }),
+        };
+        Ok((
+            at,
+            json!({
+                "id": format!("kb:{id}"),
+                "kind": "kb",
+                "ref_id": id,
+                "badge": if scope == "team" { "团队规范" } else { "知识沉淀" },
+                "title": title,
+                "summary": summary,
+                "status": source_kind,
+                "actor_name": actor,
+                "project_id": if pid.is_empty() { Value::Null } else { json!(pid) },
+                "project_name": if scope == "team" { json!("团队公共层") } else { json!(pname) },
+                "source_url": source_url,
+                "at": at,
+            }),
+        ))
+    };
+    if let Some(pid) = pid_filter {
+        let rows = kb_st.query_map(params![u.id, pid, limit as i64], map_kb)?;
+        for r in rows.flatten() {
+            items.push(r);
+        }
+    } else {
+        let rows = kb_st.query_map(params![u.id, "", limit as i64], map_kb)?;
+        for r in rows.flatten() {
+            items.push(r);
+        }
+    }
+
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.truncate(limit);
+    let activity: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+    Ok(Json(json!({ "activity": activity })))
 }
 
 #[derive(Deserialize)]
@@ -1357,10 +1399,13 @@ fn app(hub: Hub) -> Router {
         .route("/api/capsules", get(list_capsules).post(create_capsule))
         .route("/api/capsules/{id}", get(get_capsule))
         .route("/api/capsules/{id}/claim", post(claim_capsule))
+        .route("/api/capsules/{id}/distill", post(kb::distill_capsule))
         .route("/api/capsules/{id}/status", post(capsule_status))
         .route("/api/capsules/{id}/comments", post(capsule_comment))
-        .route("/api/tasks/sync", post(sync_tasks))
-        .route("/api/tasks", get(team_tasks))
+        .route("/api/kb/entries", get(kb::list_entries).post(kb::upsert_entry))
+        .route("/api/kb/entries/{id}", get(kb::get_entry).delete(kb::delete_entry))
+        .route("/api/kb/sync", post(kb::sync_project_kb))
+        .route("/api/activity", get(team_activity))
         .route("/api/events", get(events))
         .route("/api/stream", get(stream::sse_stream))
         .route("/api/feishu/capabilities", get(feishu::capabilities))
@@ -2187,25 +2232,6 @@ mod tests {
         let _ = capsule_comment(State(h.clone()), bob.clone(), Path(cap_id.clone()), Json(CommentReq { body: "收到".into() }))
             .await
             .unwrap();
-        let _ = sync_tasks(
-            State(h.clone()),
-            bob.clone(),
-            Json(SyncReq {
-                device: Some("dev1".into()),
-                tasks: vec![SyncTask {
-                    id: "t1".into(),
-                    title: "bob task".into(),
-                    status: "active".into(),
-                    archived: false,
-                    project_id: None,
-                    project_name: None,
-                    project_remote: None,
-                    last_activity_at: now_ms(),
-                }],
-            }),
-        )
-        .await
-        .unwrap();
 
         // 非管理员与注销自己均被拒绝
         assert_eq!(delete_member(State(h.clone()), alice.clone(), Path("bob".into())).await.unwrap_err().0, StatusCode::FORBIDDEN);
@@ -2216,11 +2242,9 @@ mod tests {
         assert_eq!(res["ok"], true);
         assert!(h.auth(&bob).is_err());
 
-        // 通讯录与团队任务不再包含 bob
+        // 通讯录不再包含 bob
         let cts = contacts(State(h.clone()), admin.clone()).await.unwrap();
         assert!(!cts["users"].as_array().unwrap().iter().any(|u| u["id"] == "bob"));
-        let tts = team_tasks(State(h.clone()), admin.clone(), Query(TasksQuery::default())).await.unwrap();
-        assert!(tts["tasks"].as_array().unwrap().is_empty());
 
         // bob 发出的邀请码自动作废
         let invs = list_invites(State(h.clone()), admin.clone()).await.unwrap();
@@ -2353,105 +2377,14 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        // 2. 任务同步严格隔离：无权 project_id 与无 project_id 均返 403
+        // 2. 团队协作动态严格按项目隔离：非成员查询他项目动态返回 403
         assert_eq!(
-            sync_tasks(
-                State(h.clone()),
-                alice.clone(),
-                Json(SyncReq {
-                    device: Some("d1".into()),
-                    tasks: vec![SyncTask {
-                        id: "t-bad".into(),
-                        title: "越权任务".into(),
-                        status: "active".into(),
-                        archived: false,
-                        project_id: Some(pb_id.clone()),
-                        project_name: Some("财务中台".into()),
-                        project_remote: None,
-                        last_activity_at: now_ms(),
-                    }],
-                }),
-            )
-            .await
-            .unwrap_err()
-            .0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            sync_tasks(
-                State(h.clone()),
-                alice.clone(),
-                Json(SyncReq {
-                    device: Some("d1".into()),
-                    tasks: vec![SyncTask {
-                        id: "t-unmapped".into(),
-                        title: "私仓任务".into(),
-                        status: "active".into(),
-                        archived: false,
-                        project_id: None,
-                        project_name: Some("私仓".into()),
-                        project_remote: None,
-                        last_activity_at: now_ms(),
-                    }],
-                }),
-            )
-            .await
-            .unwrap_err()
-            .0,
-            StatusCode::FORBIDDEN
-        );
-
-        // 合法同步至各自授权项目
-        let _ = sync_tasks(
-            State(h.clone()),
-            alice.clone(),
-            Json(SyncReq {
-                device: Some("d1".into()),
-                tasks: vec![SyncTask {
-                    id: "t-a1".into(),
-                    title: "核心接口改造".into(),
-                    status: "active".into(),
-                    archived: false,
-                    project_id: Some(pa_id.clone()),
-                    project_name: Some("核心后端".into()),
-                    project_remote: None,
-                    last_activity_at: now_ms(),
-                }],
-            }),
-        )
-        .await
-        .unwrap();
-        let _ = sync_tasks(
-            State(h.clone()),
-            bob.clone(),
-            Json(SyncReq {
-                device: Some("d2".into()),
-                tasks: vec![SyncTask {
-                    id: "t-b1".into(),
-                    title: "财务对账".into(),
-                    status: "active".into(),
-                    archived: false,
-                    project_id: Some(pb_id.clone()),
-                    project_name: Some("财务中台".into()),
-                    project_remote: None,
-                    last_activity_at: now_ms(),
-                }],
-            }),
-        )
-        .await
-        .unwrap();
-
-        // Bob 查询 core-api 任务被 403；默认列表仅见 finance
-        assert_eq!(
-            team_tasks(State(h.clone()), bob.clone(), Query(TasksQuery { project_id: Some(pa_id.clone()) }))
+            team_activity(State(h.clone()), bob.clone(), Query(ActivityQuery { project_id: Some(pa_id.clone()), limit: None }))
                 .await
                 .unwrap_err()
                 .0,
             StatusCode::FORBIDDEN
         );
-        let bob_tasks = team_tasks(State(h.clone()), bob.clone(), Query(TasksQuery::default())).await.unwrap();
-        let bob_tids: Vec<&str> = bob_tasks["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
-        assert_eq!(bob_tids, vec!["t-b1"]);
 
         // 3. 胶囊严格隔离：接收人不在项目内返 403；移除项目成员后历史项目胶囊即刻不可读
         assert_eq!(

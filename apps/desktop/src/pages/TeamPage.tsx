@@ -13,6 +13,7 @@ import {
   type HubSpaceState,
   type HubState,
   type HubStreamStatus,
+  type TeamActivityItem,
 } from "../api";
 import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
@@ -22,7 +23,7 @@ import { Select } from "../components/Select";
 import { Avatar } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { startCapsuleToUser } from "./CapsulesPage";
-import { TeamTaskRow } from "./OverviewPage";
+import { TeamActivityRow } from "./OverviewPage";
 import { TeamFeishuSection } from "./TeamFeishuSection";
 
 export { startCapsuleFromTask } from "./CapsulesPage";
@@ -293,7 +294,7 @@ function Connect({
             </p>
             <div className="team-safe-note">
               <Icon name="shield" size={14} />
-              <span>只同步授权项目内的通讯录、任务标题与状态，绝不上传你的代码、对话记录和本机目录。</span>
+              <span>只同步授权项目内的通讯录、协作胶囊、待认领池与共享知识库，绝不上报个人任务状态、代码、对话记录和本机目录。</span>
             </div>
           </header>
 
@@ -577,17 +578,15 @@ function TeamHome({
     name: team.name,
     url: team.url,
     connected: team.connected,
-    share_tasks: team.share_tasks,
     user: team.user,
   };
   const spaceProjects = useStore(scopedProjectsOf);
-  const [shareTasks, setShareTasks] = useState(team.share_tasks);
   const isAdmin = team.user?.role === "admin";
-  const [tab, setTab] = useState<"projects" | "contacts" | "invites" | "feishu" | "tasks">("projects");
+  const [tab, setTab] = useState<"projects" | "contacts" | "invites" | "feishu" | "activity">("projects");
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [contacts, setContacts] = useState<HubMember[]>([]);
-  const [tasks, setTasks] = useState<any[]>([]);
-  const [taskProjectFilter, setTaskProjectFilter] = useState<string>("");
+  const [activity, setActivity] = useState<TeamActivityItem[]>([]);
+  const [activityProjectFilter, setActivityProjectFilter] = useState<string>("");
   const [invites, setInvites] = useState<HubInvite[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -611,25 +610,28 @@ function TeamHome({
   const parsedMaxUses = Number.parseInt(maxUsesText.trim(), 10);
   const validMaxUses = Number.isFinite(parsedMaxUses) && parsedMaxUses >= 1 && parsedMaxUses <= 100;
 
-  const load = async (manual = false, nextTaskProject = taskProjectFilter) => {
+  const load = async (manual = false, nextActivityProject = activityProjectFilter) => {
     if (manual) setRefreshing(true);
     try {
-      const taskUrl = nextTaskProject ? `/api/tasks?project_id=${encodeURIComponent(nextTaskProject)}` : "/api/tasks";
+      const actUrl = nextActivityProject
+        ? `/api/activity?project_id=${encodeURIComponent(nextActivityProject)}`
+        : "/api/activity";
       const projUrl = isAdmin ? "/api/projects?all=1" : "/api/projects";
-      const [p, u, t] = await Promise.all([
+      const [p, u, a] = await Promise.all([
         api.hub("GET", projUrl, undefined, spaceId).catch(() => ({ projects: [] })),
         api.hub("GET", "/api/contacts", undefined, spaceId),
-        api.hub("GET", taskUrl, undefined, spaceId),
+        api.hub("GET", actUrl, undefined, spaceId).catch(() => ({ activity: [] })),
       ]);
       setHubProjects(p.projects ?? []);
       setContacts(u.users ?? []);
-      setTasks(t.tasks ?? []);
+      setActivity(a.activity ?? []);
       if (isAdmin) {
         const inv = await api.hub("GET", "/api/invites", undefined, spaceId);
         setInvites(inv.invites ?? []);
       }
       if (manual) {
         await api.hubSyncProjects(spaceId).catch(() => {});
+        await api.hubKbPull(spaceId).catch(() => {});
         await actions.refreshProjects().catch(() => {});
       }
       setError(null);
@@ -642,7 +644,7 @@ function TeamHome({
   };
 
   useEffect(() => {
-    load(false, taskProjectFilter);
+    load(false, activityProjectFilter);
     api.hubStreamStatus()
       .then((list) => {
         const hit = list.find((s) => s.space_id === spaceId);
@@ -654,7 +656,7 @@ function TeamHome({
     const scheduleRefresh = () => {
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        load(false, taskProjectFilter);
+        load(false, activityProjectFilter);
       }, 150);
     };
 
@@ -671,7 +673,7 @@ function TeamHome({
       }
       if (
         ev.kind === "signal" &&
-        ["tasks.updated", "projects.updated", "contacts.updated"].includes(ev.topic)
+        ["capsules.updated", "kb.updated", "projects.updated", "contacts.updated"].includes(ev.topic)
       ) {
         scheduleRefresh();
       } else if (ev.kind === "event") {
@@ -680,13 +682,13 @@ function TeamHome({
     });
 
     // SSE 正常工作时不再高频轮询；仅保留 60 秒低频兜底防止极端代理丢包
-    const fallbackTimer = setInterval(() => load(false, taskProjectFilter), 60_000);
+    const fallbackTimer = setInterval(() => load(false, activityProjectFilter), 60_000);
     return () => {
       clearTimeout(debounceTimer);
       clearInterval(fallbackTimer);
       un.then((f) => f());
     };
-  }, [spaceId, taskProjectFilter]);
+  }, [spaceId, activityProjectFilter]);
 
   const now = Date.now();
   const memberStats = useMemo(() => {
@@ -870,8 +872,8 @@ function TeamHome({
               飞书配置
             </button>
           )}
-          <button className={tab === "tasks" ? "on" : ""} onClick={() => setTab("tasks")}>
-            团队任务
+          <button className={tab === "activity" ? "on" : ""} onClick={() => setTab("activity")}>
+            协作动态
           </button>
         </div>
         <button className="btn small" onClick={() => actions.go({ kind: "capsules" })}>
@@ -953,23 +955,6 @@ function TeamHome({
       </Toolbar>
 
       <HttpWarning url={team.url} />
-      <label className="small team-share-bar">
-        <input
-          type="checkbox"
-          checked={shareTasks}
-          onChange={async (event) => {
-            const enabled = event.target.checked;
-            try {
-              await api.hubShareTasks(enabled, spaceId);
-              setShareTasks(enabled);
-              await actions.refreshSpaces();
-            } catch (e) {
-              toastError(e);
-            }
-          }}
-        />{" "}
-        仅向当前团队同步已关联授权项目的任务标题和状态（个人空间私仓与其他团队任务绝不上报）
-      </label>
       {error && (
         <div className="banner warn">
           <Icon name="alert" />
@@ -1415,14 +1400,14 @@ function TeamHome({
             </div>
           )}
 
-          {tab === "tasks" && (
+          {tab === "activity" && (
             <>
               <div className="team-bar">
                 <div className="team-chips">
                   <button
                     type="button"
-                    className={"team-chip" + (taskProjectFilter === "" ? " on" : "")}
-                    onClick={() => setTaskProjectFilter("")}
+                    className={"team-chip" + (activityProjectFilter === "" ? " on" : "")}
+                    onClick={() => setActivityProjectFilter("")}
                   >
                     全部授权项目
                   </button>
@@ -1432,29 +1417,29 @@ function TeamHome({
                       <button
                         key={p.id}
                         type="button"
-                        className={"team-chip" + (taskProjectFilter === p.id ? " on" : "")}
-                        onClick={() => setTaskProjectFilter(p.id)}
+                        className={"team-chip" + (activityProjectFilter === p.id ? " on" : "")}
+                        onClick={() => setActivityProjectFilter(p.id)}
                       >
                         {p.name}
                       </button>
                     ))}
                 </div>
                 <div className="spacer" />
-                <button className="btn icon mini ghost" title="刷新团队任务" disabled={refreshing} onClick={() => load(true)}>
+                <button className="btn icon mini ghost" title="刷新协作动态" disabled={refreshing} onClick={() => load(true)}>
                   <Icon name="refresh" size={14} />
                 </button>
               </div>
 
-              {tasks.length === 0 ? (
+              {activity.length === 0 ? (
                 <div className="empty">
-                  <Icon name="team" size={26} className="empty-i" />
-                  <span>当前项目范围下暂无同步中的团队任务</span>
-                  <span className="muted small">成员仅同步其有权限的团队项目任务（私仓与其他团队任务绝不上报）。</span>
+                  <Icon name="relay" size={26} className="empty-i" />
+                  <span>当前项目范围下暂无团队协作动态</span>
+                  <span className="muted small">仅展示胶囊接力、待认领池认领、飞书提单与共享知识库沉淀事件，不监控个人本机任务。</span>
                 </div>
               ) : (
                 <div className="list">
-                  {tasks.map((t) => (
-                    <TeamTaskRow key={t.user_id + t.id} t={t} />
+                  {activity.map((item) => (
+                    <TeamActivityRow key={item.id} item={item} />
                   ))}
                 </div>
               )}

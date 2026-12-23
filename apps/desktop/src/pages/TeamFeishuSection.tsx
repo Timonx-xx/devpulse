@@ -101,6 +101,7 @@ export function TeamFeishuSection({
   const [qr, setQr] = useState<FeishuRegistrationView | null>(null);
   const [qrStatusText, setQrStatusText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const pollTimer = useRef<number | null>(null);
 
@@ -452,31 +453,14 @@ export function TeamFeishuSection({
           </Row>
         )}
 
-        <Row label="配置摘要">
-          <div className="feishu-status-pills">
-            <span className={"pill " + (caps?.app_id_configured ? "team-st-ok" : "team-st-muted")}>
-              App ID：{caps?.app_id_configured ? "已填" : "未填"}
-            </span>
-            <span className={"pill " + (cfg?.has_app_secret ?? caps?.oauth_configured ? "team-st-ok" : "team-st-muted")}>
-              App Secret：{cfg ? (cfg.has_app_secret ? "已加密存储" : "未填") : caps?.oauth_configured ? "已就绪" : "未填"}
-            </span>
-            <span className={"pill " + (cfg?.has_verification_token ? "team-st-ok" : "team-st-muted")}>
-              Verification Token：{cfg ? (cfg.has_verification_token ? "已加密存储" : "未填") : caps?.callback_configured ? "已配置" : "未填"}
-            </span>
-            <span className={"pill " + (caps?.signature_enforced ? "team-st-ok" : "team-st-muted")}>
-              Encrypt Key：{caps?.signature_enforced ? "已加密 · 强制验签" : "未填"}
-            </span>
-          </div>
-        </Row>
-
         <Row
-          label="中心长连接派活（推荐 · 免公网回调）"
+          label="中心长连接状态"
           desc={
             botStatus?.reason
               ? botStatus.reason
               : botStatus?.bot_name
                 ? `机器人：${botStatus.bot_name} · 已收事件 ${botStatus.events_received} 条${botStatus.connected_at ? ` · 连接于 ${timeAgo(botStatus.connected_at)}` : ""}`
-                : "Hub 维护唯一中心 WebSocket 长连接，群聊 @机器人（可指定 @成员）或单聊派活后由成员桌面端本地执行并用卡片回复"
+                : "扫码创建团队应用并开启开关后，Hub 自动建立中心长连接，支持群内提单与派活"
           }
         >
           <span className={"dot " + wsMeta.dot} />
@@ -490,10 +474,46 @@ export function TeamFeishuSection({
 
         {isAdmin && cfg && !legacyHub && (
           <>
+            <label className="fr">
+              <div className="fr-t">
+                启用团队飞书中心长连接
+                <small>开启后 Hub 实时接收群内提单与派活，无需配置公网域名或回调加密</small>
+              </div>
+              <input
+                type="checkbox"
+                className="switch"
+                disabled={busy}
+                checked={wsEnabled}
+                onChange={async (e) => {
+                  const nextVal = e.target.checked;
+                  setWsEnabled(nextVal);
+                  setBusy(true);
+                  try {
+                    const res = await api.hub<{ config: HubFeishuConfigView; capabilities: HubFeishuCapabilities }>(
+                      "PUT",
+                      "/api/feishu/config",
+                      { ws_enabled: nextVal, brand },
+                      spaceId,
+                    );
+                    setCfg(res.config);
+                    setCaps(res.capabilities);
+                    window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
+                    await loadBotStatus();
+                    toast(nextVal ? "已启用团队飞书连接" : "已关闭团队飞书连接", undefined, "success");
+                  } catch (err) {
+                    setWsEnabled(!nextVal);
+                    toastError(err, "切换团队飞书开关失败");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              />
+            </label>
+
             <Row
               stack
-              label="管理员一键扫码创建团队自建应用"
-              desc="扫码一步建应用、自动开通长连接与卡片回调权限、加密存入 Hub 数据库并立即上线中心长连接"
+              label="扫码创建并绑定团队应用（推荐）"
+              desc="管理员用手机飞书扫码一步建应用、自动开通长连接权限并加密存入 Hub"
             >
               <div className="feishu-secret-row">
                 <input
@@ -501,7 +521,7 @@ export function TeamFeishuSection({
                   aria-label="团队扫码应用名称"
                   value={qrAppName}
                   onChange={(e) => setQrAppName(e.target.value)}
-                  placeholder="DevPulse 团队派活助手"
+                  placeholder="DevPulse 团队助手"
                   disabled={!!qr}
                 />
                 <Select
@@ -512,7 +532,7 @@ export function TeamFeishuSection({
                 />
                 {!qr ? (
                   <button type="button" className="btn small primary" disabled={busy} onClick={beginHubQr}>
-                    扫码创建团队应用
+                    扫码创建并绑定
                   </button>
                 ) : (
                   <button type="button" className="btn small" onClick={cancelHubQr}>
@@ -530,7 +550,7 @@ export function TeamFeishuSection({
                   <div className="feishu-qr-meta">
                     <b>{qrStatusText || "等待管理员扫码…"}</b>
                     <p className="muted small">
-                      扫码后 App Secret 将直接由 Hub 加密落库，同时自动绑定扫码管理员的飞书 open_id 并启动中心长连接。
+                      扫码后 App Secret 将由 Hub 加密落库并自动上线中心长连接。
                     </p>
                     <div className="feishu-secret-row">
                       <button type="button" className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
@@ -544,272 +564,234 @@ export function TeamFeishuSection({
                 </div>
               )}
             </Row>
-
-            <label className="fr">
-              <div className="fr-t">
-                启用 Hub 中心 WebSocket 长连接
-                <small>开启后无需公网 HTTPS 反代和 AES 回调加密配置，Hub 实时收事件并把派活路由到已绑定成员的在线桌面端</small>
-              </div>
-              <input
-                type="checkbox"
-                className="switch"
-                checked={wsEnabled}
-                onChange={(e) => setWsEnabled(e.target.checked)}
-              />
-            </label>
-          </>
-        )}
-
-        {dispatches.length > 0 && (
-          <Row stack label="最近团队飞书派活记录" desc="任务在目标成员本机隔离工作区执行，Hub 仅同步状态摘要与卡片回传">
-            <div className="feishu-dispatch-list">
-              {dispatches.slice(0, 6).map((d) => (
-                <div className="feishu-dispatch-row" key={d.id}>
-                  <span className={"pill " + (d.status === "completed" ? "team-st-ok" : d.status === "failed" ? "team-st-warn" : "team-st-muted")}>
-                    {DISPATCH_STATUS_LABEL[d.status] ?? d.status}
-                  </span>
-                  <span className="muted">
-                    {d.sender_name || "成员"} → <b>{d.target_user_name}</b>
-                    {d.project_hint ? ` #${d.project_hint}` : ""}
-                  </span>
-                  <span className="feishu-dispatch-prompt" title={d.prompt}>{d.prompt}</span>
-                  <span className="muted small">{timeAgo(d.updated_at)}</span>
-                </div>
-              ))}
-            </div>
-          </Row>
-        )}
-
-        {manualGuide && isAdmin && (
-          <Row label="手动建应用权限 JSON" desc="受限企业或国际版 Lark 手动建应用时可批量导入，事件与回调均选「使用长连接接收」">
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => copy(JSON.stringify(manualGuide.scopes_import_json, null, 2), "团队权限导入 JSON")}
-            >
-              <Icon name="copy" size={13} />复制权限 JSON
-            </button>
-          </Row>
-        )}
-
-        <Row
-          stack
-          label="HTTP 事件订阅回调地址（可选备用）"
-          desc="复制到飞书开放平台「事件与回调 → 事件配置 → 请求地址」（支持 url_verification 挑战、Token 校验与 X-Lark-Signature 验签）"
-        >
-          <div className="feishu-callback-row">
-            <code className="feishu-callback-code" title={eventCallbackUrl}>{eventCallbackUrl}</code>
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => copy(eventCallbackUrl, "团队飞书事件回调地址")}
-            >
-              <Icon name="copy" size={13} />复制地址
-            </button>
-          </div>
-          {needsPublicHttpsHint && (
-            <small className="feishu-hint-warn">
-              提示：当前 Hub 地址为局域网或 HTTP；飞书开放平台要求事件回调地址公网 HTTPS 可达。若前置了域名反代，请将域名替换为公网 HTTPS 地址，路径保持 <code>{callbackPath}</code> 不变。
-            </small>
-          )}
-        </Row>
-
-        <Row
-          label="OAuth 重定向参考地址"
-          desc="填到飞书开放平台「安全设置 → 重定向 URL」（客户端本地 OAuth 回跳默认端口 17879）"
-        >
-          <code className="clip feishu-uri" title={DEFAULT_OAUTH_REDIRECT}>{DEFAULT_OAUTH_REDIRECT}</code>
-          <button
-            type="button"
-            className="btn small"
-            onClick={() => copy(DEFAULT_OAUTH_REDIRECT, "OAuth 重定向 URL")}
-          >
-            <Icon name="copy" size={13} />复制
-          </button>
-        </Row>
-
-        {isAdmin && cfg && !legacyHub && (
-          <>
-            <Row
-              stack
-              label="App ID"
-              desc="飞书开放平台「凭证与基础信息」中的 App ID（例如 cli_xxxxxxxx）"
-            >
-              <input
-                className="input"
-                aria-label="团队飞书 App ID"
-                value={appId}
-                onChange={(e) => setAppId(e.target.value)}
-                placeholder="cli_xxxxxxxxxxxxxxxx"
-              />
-            </Row>
-
-            <Row
-              stack
-              label="App Secret"
-              desc={
-                cfg.has_app_secret
-                  ? "已加密存入 Hub 数据库（绝不回显明文；留空保持不变，填入新值将加密覆盖）"
-                  : "飞书开放平台「凭证与基础信息」中的 App Secret"
-              }
-            >
-              <div className="feishu-secret-row">
-                <input
-                  className="input"
-                  type="password"
-                  aria-label="团队飞书 App Secret"
-                  autoComplete="off"
-                  value={appSecret}
-                  onChange={(e) => setAppSecret(e.target.value)}
-                  placeholder={cfg.has_app_secret ? "••••••••••••（已安全存储于 Hub 数据库）" : "粘贴 App Secret"}
-                />
-                {cfg.has_app_secret && (
-                  <button
-                    type="button"
-                    className="link danger"
-                    disabled={busy}
-                    onClick={() => save("app_secret")}
-                  >
-                    清除
-                  </button>
-                )}
-              </div>
-            </Row>
-
-            <Row
-              stack
-              label="Verification Token"
-              desc={
-                cfg.has_verification_token
-                  ? "已加密存入 Hub 数据库（留空保持不变，填入新值将加密覆盖）"
-                  : "飞书开放平台「事件与回调 → 加密策略」中的 Verification Token（校验事件来源）"
-              }
-            >
-              <div className="feishu-secret-row">
-                <input
-                  className="input"
-                  type="password"
-                  aria-label="团队飞书 Verification Token"
-                  autoComplete="off"
-                  value={verificationToken}
-                  onChange={(e) => setVerificationToken(e.target.value)}
-                  placeholder={
-                    cfg.has_verification_token
-                      ? "••••••••••••（已安全存储于 Hub 数据库）"
-                      : "粘贴 Verification Token"
-                  }
-                />
-                {cfg.has_verification_token && (
-                  <button
-                    type="button"
-                    className="link danger"
-                    disabled={busy}
-                    onClick={() => save("verification_token")}
-                  >
-                    清除
-                  </button>
-                )}
-              </div>
-            </Row>
-
-            <Row
-              stack
-              label="Encrypt Key"
-              desc={
-                cfg.has_encrypt_key
-                  ? "已加密存入 Hub 数据库，Hub 已强制校验 X-Lark-Signature（留空保持不变，填入新值将加密覆盖）"
-                  : "飞书开放平台「事件与回调 → 加密策略」中的 Encrypt Key（配置后强制开启回调签名校验）"
-              }
-            >
-              <div className="feishu-secret-row">
-                <input
-                  className="input"
-                  type="password"
-                  aria-label="团队飞书 Encrypt Key"
-                  autoComplete="off"
-                  value={encryptKey}
-                  onChange={(e) => setEncryptKey(e.target.value)}
-                  placeholder={
-                    cfg.has_encrypt_key
-                      ? "••••••••••••（已安全存储于 Hub 数据库）"
-                      : "粘贴 Encrypt Key（可选，推荐开启验签）"
-                  }
-                />
-                {cfg.has_encrypt_key && (
-                  <button
-                    type="button"
-                    className="link danger"
-                    disabled={busy}
-                    onClick={() => save("encrypt_key")}
-                  >
-                    清除
-                  </button>
-                )}
-              </div>
-            </Row>
-
-            <Row label="保存配置" desc="保存后 Hub 立即生效，无需重启服务或配置环境变量">
-              {hasAnyConfig && (
-                <button type="button" className="link danger" disabled={busy} onClick={clearAll}>
-                  清空全部
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn small primary"
-                disabled={busy || !dirty}
-                onClick={() => save()}
-              >
-                {busy ? "保存中…" : "保存团队飞书配置"}
-              </button>
-            </Row>
           </>
         )}
 
         {!isAdmin && (
           <Row
             label="管理权限"
-            desc="当前账号为普通成员；如需配置或修改团队飞书凭证，请联系团队管理员在「团队 → 飞书配置」或「设置 → 飞书文档」中操作。"
+            desc="当前账号为普通成员；如需扫码建应用或修改团队飞书绑定，请联系团队管理员操作。"
           >
             <span className="pill">仅管理员可编辑</span>
           </Row>
         )}
 
-        <Row label="飞书开放平台团队配置步骤" desc="先在上方保存 Verification Token / Encrypt Key，再到飞书填写回调地址">
+        <Row
+          label="高级设置（App ID / Secret / 回调 / 令牌）"
+          desc="手动配置企业应用凭证、HTTP 回调地址、Verification Token、Encrypt Key 与派活记录时展开"
+        >
           <button
             type="button"
             className="btn small"
-            aria-expanded={showGuide}
-            onClick={() => setShowGuide(!showGuide)}
+            aria-expanded={showAdvanced}
+            onClick={() => setShowAdvanced((v) => !v)}
           >
-            {showGuide ? "收起" : "查看步骤"}
+            {showAdvanced ? "收起高级设置" : "展开高级设置"}
           </button>
         </Row>
-        {showGuide && (
-          <div className="feishu-guide">
-            <ol>
-              <li>
-                登录{" "}
+
+        {showAdvanced && (
+          <>
+            <Row label="配置摘要">
+              <div className="feishu-status-pills">
+                <span className={"pill " + (caps?.app_id_configured ? "team-st-ok" : "team-st-muted")}>
+                  App ID：{caps?.app_id_configured ? "已填" : "未填"}
+                </span>
+                <span className={"pill " + (cfg?.has_app_secret ?? caps?.oauth_configured ? "team-st-ok" : "team-st-muted")}>
+                  App Secret：{cfg ? (cfg.has_app_secret ? "已加密存储" : "未填") : caps?.oauth_configured ? "已就绪" : "未填"}
+                </span>
+                <span className={"pill " + (cfg?.has_verification_token ? "team-st-ok" : "team-st-muted")}>
+                  Verification Token：{cfg ? (cfg.has_verification_token ? "已加密存储" : "未填") : caps?.callback_configured ? "已配置" : "未填"}
+                </span>
+                <span className={"pill " + (caps?.signature_enforced ? "team-st-ok" : "team-st-muted")}>
+                  Encrypt Key：{caps?.signature_enforced ? "已加密 · 强制验签" : "未填"}
+                </span>
+              </div>
+            </Row>
+
+            {dispatches.length > 0 && (
+              <Row stack label="最近团队飞书派活记录" desc="任务在目标成员本机隔离工作区执行，Hub 仅同步卡片回传">
+                <div className="feishu-dispatch-list">
+                  {dispatches.slice(0, 6).map((d) => (
+                    <div className="feishu-dispatch-row" key={d.id}>
+                      <span className={"pill " + (d.status === "completed" ? "team-st-ok" : d.status === "failed" ? "team-st-warn" : "team-st-muted")}>
+                        {DISPATCH_STATUS_LABEL[d.status] ?? d.status}
+                      </span>
+                      <span className="muted">
+                        {d.sender_name || "成员"} → <b>{d.target_user_name}</b>
+                        {d.project_hint ? ` #${d.project_hint}` : ""}
+                      </span>
+                      <span className="feishu-dispatch-prompt" title={d.prompt}>{d.prompt}</span>
+                      <span className="muted small">{timeAgo(d.updated_at)}</span>
+                    </div>
+                  ))}
+                </div>
+              </Row>
+            )}
+
+            {manualGuide && isAdmin && (
+              <Row label="手动建应用权限 JSON" desc="受限企业或国际版 Lark 手动建应用时可批量导入">
                 <button
                   type="button"
-                  className="link"
-                  onClick={() => openUrl("https://open.feishu.cn/app").catch(() => {})}
+                  className="btn small"
+                  onClick={() => copy(JSON.stringify(manualGuide.scopes_import_json, null, 2), "团队权限导入 JSON")}
                 >
-                  飞书开放平台
-                </button>{" "}
-                → 创建或打开团队企业自建应用 → 在「凭证与基础信息」复制 <b>App ID</b> 与 <b>App Secret</b> 填到上方。
-              </li>
-              <li>
-                进入「事件与回调 → 加密策略」→ 复制 <b>Verification Token</b> 与 <b>Encrypt Key</b> 填到上方，点击 <b>保存团队飞书配置</b>（Hub 加密落库并即时生效）。
-              </li>
-              <li>
-                进入「事件与回调 → 事件配置」→ 请求方式选「将事件发送至开发者服务器」→ 将上方回调地址 <code>{eventCallbackUrl}</code> 填入「请求地址」并保存验证。
-              </li>
-              <li>
-                进入「安全设置 → 重定向 URL」添加 <code>{DEFAULT_OAUTH_REDIRECT}</code>，并在「权限管理」开通文档/多维表/表格/知识库只读权限后发布版本即可生效。
-              </li>
-            </ol>
-          </div>
+                  <Icon name="copy" size={13} />复制权限 JSON
+                </button>
+              </Row>
+            )}
+
+            <Row
+              stack
+              label="HTTP 事件订阅回调地址（可选备用）"
+              desc="复制到飞书开放平台「事件与回调 → 事件配置 → 请求地址」"
+            >
+              <div className="feishu-callback-row">
+                <code className="feishu-callback-code" title={eventCallbackUrl}>{eventCallbackUrl}</code>
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => copy(eventCallbackUrl, "团队飞书事件回调地址")}
+                >
+                  <Icon name="copy" size={13} />复制地址
+                </button>
+              </div>
+              {needsPublicHttpsHint && (
+                <small className="feishu-hint-warn">
+                  提示：当前 Hub 地址为局域网或 HTTP；如启用 HTTP 回调，请替换为公网 HTTPS 域名并保留路径 <code>{callbackPath}</code>。
+                </small>
+              )}
+            </Row>
+
+            <Row
+              label="OAuth 重定向参考地址"
+              desc="填到飞书开放平台「安全设置 → 重定向 URL」"
+            >
+              <code className="clip feishu-uri" title={DEFAULT_OAUTH_REDIRECT}>{DEFAULT_OAUTH_REDIRECT}</code>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => copy(DEFAULT_OAUTH_REDIRECT, "OAuth 重定向 URL")}
+              >
+                <Icon name="copy" size={13} />复制
+              </button>
+            </Row>
+
+            {isAdmin && cfg && !legacyHub && (
+              <>
+                <Row stack label="App ID" desc="飞书开放平台「凭证与基础信息」中的 App ID">
+                  <input
+                    className="input"
+                    aria-label="团队飞书 App ID"
+                    value={appId}
+                    onChange={(e) => setAppId(e.target.value)}
+                    placeholder="cli_xxxxxxxxxxxxxxxx"
+                  />
+                </Row>
+
+                <Row
+                  stack
+                  label="App Secret"
+                  desc={cfg.has_app_secret ? "已加密存入 Hub 数据库（留空保持不变）" : "粘贴 App Secret"}
+                >
+                  <div className="feishu-secret-row">
+                    <input
+                      className="input"
+                      type="password"
+                      aria-label="团队飞书 App Secret"
+                      autoComplete="off"
+                      value={appSecret}
+                      onChange={(e) => setAppSecret(e.target.value)}
+                      placeholder={cfg.has_app_secret ? "••••••••••••（已安全存储于 Hub 数据库）" : "粘贴 App Secret"}
+                    />
+                    {cfg.has_app_secret && (
+                      <button type="button" className="link danger" disabled={busy} onClick={() => save("app_secret")}>
+                        清除
+                      </button>
+                    )}
+                  </div>
+                </Row>
+
+                <Row
+                  stack
+                  label="Verification Token"
+                  desc={cfg.has_verification_token ? "已加密存入 Hub 数据库（留空保持不变）" : "事件与回调中的 Verification Token"}
+                >
+                  <div className="feishu-secret-row">
+                    <input
+                      className="input"
+                      type="password"
+                      aria-label="团队飞书 Verification Token"
+                      autoComplete="off"
+                      value={verificationToken}
+                      onChange={(e) => setVerificationToken(e.target.value)}
+                      placeholder={cfg.has_verification_token ? "••••••••••••（已安全存储于 Hub 数据库）" : "粘贴 Verification Token"}
+                    />
+                    {cfg.has_verification_token && (
+                      <button type="button" className="link danger" disabled={busy} onClick={() => save("verification_token")}>
+                        清除
+                      </button>
+                    )}
+                  </div>
+                </Row>
+
+                <Row
+                  stack
+                  label="Encrypt Key"
+                  desc={cfg.has_encrypt_key ? "已加密存入 Hub 数据库，已强制校验签名" : "事件与回调中的 Encrypt Key（可选）"}
+                >
+                  <div className="feishu-secret-row">
+                    <input
+                      className="input"
+                      type="password"
+                      aria-label="团队飞书 Encrypt Key"
+                      autoComplete="off"
+                      value={encryptKey}
+                      onChange={(e) => setEncryptKey(e.target.value)}
+                      placeholder={cfg.has_encrypt_key ? "••••••••••••（已安全存储于 Hub 数据库）" : "粘贴 Encrypt Key（可选）"}
+                    />
+                    {cfg.has_encrypt_key && (
+                      <button type="button" className="link danger" disabled={busy} onClick={() => save("encrypt_key")}>
+                        清除
+                      </button>
+                    )}
+                  </div>
+                </Row>
+
+                <Row label="保存高级配置" desc="保存后 Hub 立即生效，无需重启服务">
+                  {hasAnyConfig && (
+                    <button type="button" className="link danger" disabled={busy} onClick={clearAll}>
+                      清空全部
+                    </button>
+                  )}
+                  <button type="button" className="btn small primary" disabled={busy || !dirty} onClick={() => save()}>
+                    {busy ? "保存中…" : "保存团队飞书配置"}
+                  </button>
+                </Row>
+              </>
+            )}
+
+            <Row label="手动配置步骤参考">
+              <button type="button" className="btn small" aria-expanded={showGuide} onClick={() => setShowGuide(!showGuide)}>
+                {showGuide ? "收起" : "查看步骤"}
+              </button>
+            </Row>
+            {showGuide && (
+              <div className="feishu-guide">
+                <ol>
+                  <li>
+                    登录{" "}
+                    <button type="button" className="link" onClick={() => openUrl("https://open.feishu.cn/app").catch(() => {})}>
+                      飞书开放平台
+                    </button>{" "}
+                    创建企业自建应用，复制 App ID / App Secret 填入上方。
+                  </li>
+                  <li>优先启用长连接；如使用 HTTP 回调，请配置 Verification Token / Encrypt Key 并将回调地址设为 <code>{eventCallbackUrl}</code>。</li>
+                  <li>在「安全设置 → 重定向 URL」添加 <code>{DEFAULT_OAUTH_REDIRECT}</code> 并发布版本生效。</li>
+                </ol>
+              </div>
+            )}
+          </>
         )}
       </Group>
     </>

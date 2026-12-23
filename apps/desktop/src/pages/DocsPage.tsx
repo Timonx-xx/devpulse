@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, errText, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
-import { actions, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { api, errText, onHubEvent, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
+import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon, type IconName } from "../components/Icon";
 import { KbQaPanel } from "../components/KbQaPanel";
@@ -36,11 +36,29 @@ function matchEntryPath(list: KbEntry[], want: string | null): string | null {
   return hit ? hit.path : null;
 }
 
+const SOURCE_BADGE: Record<string, string> = {
+  team: "团队公共层",
+  feishu: "飞书沉淀",
+  capsule: "胶囊沉淀",
+  hub: "云端共享",
+  apifox: "Apifox",
+};
+
+function isReadOnlyEntry(e: KbEntry): boolean {
+  return !["docs", "ai"].includes(e.source_kind);
+}
+
 export function DocsPage({ initialProject, initialPath }: { initialProject?: string; initialPath?: string }) {
+  const activeTeam = useStore(activeTeamOf);
+  const isTeamAdmin = activeTeam?.user?.role === "admin";
   const allSpaceProjects = useStore(scopedProjectsOf);
-  const projects = useMemo(() => allSpaceProjects.filter((p) => !!p.local_path), [allSpaceProjects]);
+  const projects = useMemo(
+    () => (activeTeam ? allSpaceProjects : allSpaceProjects.filter((p) => !!p.local_path)),
+    [allSpaceProjects, activeTeam],
+  );
   const settings = useStore((s) => s.settings);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.docsProject") ?? "");
+  const [extraProjectIds, setExtraProjectIds] = useState<string[]>([]);
   const [docs, setDocs] = useState<DocsState | null>(null);
   const [entries, setEntries] = useState<KbEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -54,12 +72,24 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [tag, setTag] = useState("");
   const [apifox, setApifox] = useState<string | null>(null);
   const imported = entries.find(e => e.source_kind === "apifox")?.path.split("/")[1];
-  const [form, setForm] = useState<"new" | "meta" | null>(null);
+  const [form, setForm] = useState<"new" | "meta" | "team_new" | null>(null);
+  const [syncingHub, setSyncingHub] = useState(false);
   const [busy, setBusy] = useState(false);
   const [qaOpen, setQaOpen] = useState(false);
   const [qaFocusTick, setQaFocusTick] = useState(0);
   const seq = useRef(0);
   const autoScaffolded = useRef(new Set<string>());
+
+  const extraKey = extraProjectIds.join(",");
+  const curProject = projects.find((p) => p.id === pid);
+  const siblingHubProjects = useMemo(
+    () => (activeTeam ? projects.filter((p) => p.id !== pid && !!p.hub_project_id) : []),
+    [activeTeam, projects, pid],
+  );
+
+  useEffect(() => {
+    setExtraProjectIds((cur) => cur.filter((id) => id !== pid && siblingHubProjects.some((p) => p.id === id)));
+  }, [pid, siblingHubProjects]);
 
   useEffect(() => {
     layout.setPanel(qaOpen);
@@ -70,20 +100,25 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
   }, [projects, pid]);
 
-  const load = async (select?: string) => {
+  const load = async (select?: string, pullFirst = false) => {
     if (!pid || !projects.some((p) => p.id === pid)) return;
     const n = ++seq.current;
     try {
-      let [d, list] = await Promise.all([api.projectDocs(pid), api.kbList(pid)]);
+      if (pullFirst && activeTeam?.connected) {
+        await api.hubKbPull(activeTeam.space_id).catch(() => {});
+      }
+      const extras = extraProjectIds.length ? extraProjectIds : undefined;
+      let [d, list] = await Promise.all([api.projectDocs(pid, extras), api.kbList(pid, extras)]);
       if (n !== seq.current) return;
-      // 若设置开启“自动创建骨架”且该项目无 docs/ 与 .ai/，自动补齐骨架一次
-      if (!d.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(pid)) {
+      const targetProj = projects.find((p) => p.id === pid);
+      // 仅对本机已检出且无目录的项目执行自动补齐骨架
+      if (targetProj?.local_path && !d.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(pid)) {
         autoScaffolded.current.add(pid);
         try {
           const created = await api.scaffoldDocs(pid);
           if (created.length) {
             toast("已自动创建 .ai 与 docs 骨架", created.join("、"), "success");
-            [d, list] = await Promise.all([api.projectDocs(pid), api.kbList(pid)]);
+            [d, list] = await Promise.all([api.projectDocs(pid, extras), api.kbList(pid, extras)]);
             if (n !== seq.current) return;
           }
         } catch (e) {
@@ -120,11 +155,49 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     setRootFilter("");
     setCat("all");
     setDraft(null);
-    load();
-  }, [pid, projects.length, settings?.auto_scaffold_kb]);
+    load(undefined, !!activeTeam?.connected);
+  }, [pid, projects.length, settings?.auto_scaffold_kb, extraKey, activeTeam?.space_id]);
+
+  // 监听 SSE kb.updated 信号，实时刷新两级共享知识库
+  useEffect(() => {
+    if (!activeTeam?.connected) return;
+    const sid = activeTeam.space_id;
+    const un = onHubEvent((ev) => {
+      if (ev.space_id === sid && ev.kind === "signal" && (ev.topic === "kb.updated" || ev.topic === "projects.updated")) {
+        load(undefined, false);
+      }
+    });
+    return () => {
+      un.then((f) => f());
+    };
+  }, [activeTeam?.space_id, activeTeam?.connected, pid, extraKey]);
+
+  const syncWithHub = async () => {
+    if (!activeTeam?.connected || syncingHub) return;
+    setSyncingHub(true);
+    try {
+      if (curProject?.local_path && curProject.hub_project_id) {
+        const res = await api.hubKbPush(curProject.id);
+        const r = res.report;
+        const blocked = r.blocked_sensitive ?? [];
+        toast(
+          "已同步共享知识库",
+          `新增 ${r.created} · 更新 ${r.updated} · 未变 ${r.unchanged}${blocked.length ? ` · 已拦截 ${blocked.length} 个敏感文件` : ""}`,
+          blocked.length ? "warn" : "success",
+        );
+      } else {
+        const r = await api.hubKbPull(activeTeam.space_id);
+        toast("已拉取团队共享知识库", `同步 ${r.pulled} 篇文档`, "success");
+      }
+      await load(undefined, false);
+    } catch (e) {
+      toastError(e, "同步共享知识库失败");
+    } finally {
+      setSyncingHub(false);
+    }
+  };
 
   const cur = entries.find((e) => e.path === sel);
-  const curProject = projects.find((p) => p.id === pid);
   const askCurrentDoc = () => {
     setQaOpen(true);
     setQaFocusTick((n) => n + 1);
@@ -133,16 +206,20 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     let off = false;
     setDraft(null);
     setText(null);
-    if (sel && pid) api.readDoc(pid, sel).then((t) => !off && setText(t)).catch((e) => !off && setText(`读取失败：${errText(e)}`));
+    if (sel && pid) {
+      const extras = extraProjectIds.length ? extraProjectIds : undefined;
+      api.readDoc(pid, sel, extras).then((t) => !off && setText(t)).catch((e) => !off && setText(`读取失败：${errText(e)}`));
+    }
     return () => { off = true; };
-  }, [sel, pid, cur?.updated_at]);
+  }, [sel, pid, cur?.updated_at, extraKey]);
 
   useEffect(() => {
     if (!query.trim() || !pid) return setHits(null);
     let off = false;
-    const t = setTimeout(() => api.kbSearch(pid, query).then((h) => !off && setHits(h)).catch(toastError), 160);
+    const extras = extraProjectIds.length ? extraProjectIds : undefined;
+    const t = setTimeout(() => api.kbSearch(pid, query, extras).then((h) => !off && setHits(h)).catch(toastError), 160);
     return () => { off = true; clearTimeout(t); };
-  }, [query, pid, entries]);
+  }, [query, pid, entries, extraKey]);
 
   const tags = useMemo(() => {
     const m = new Map<string, number>();
@@ -176,10 +253,12 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
 
   const row = (e: KbEntry) => {
     const pm = POLICY_META[e.policy] ?? POLICY_META.normal;
+    const srcBadge = SOURCE_BADGE[e.source_kind];
     return (
       <button key={e.path} className={"kb-row" + (sel === e.path ? " sel" : "")} aria-current={sel === e.path || undefined} title={`${e.path}${pm.tip ? ` · ${pm.tip}` : ""}`} onClick={() => pick(e.path)}>
         <span className="kb-row-t">
           <b>{e.title}</b>
+          {srcBadge && <em className="kb-pol normal">{srcBadge}</em>}
           {pm.short && <em className={"kb-pol " + pm.cls}>{pm.short}</em>}
           {e.freshness.state === "stale" && <i className="dot dot-w" title="待更新" />}
         </span>
@@ -190,10 +269,35 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
 
   return (
     <div className="page docspage">
-      <Toolbar title="项目知识库">
-        <Select label="项目" icon="folder" value={pid} onChange={async (v) => { if (await leave()) { setSel(null); setPid(v); } }} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
+      <Toolbar title={activeTeam ? "共享知识库" : "项目知识库"}>
+        <Select
+          label="项目"
+          icon="folder"
+          value={pid}
+          onChange={async (v) => { if (await leave()) { setSel(null); setPid(v); } }}
+          placeholder="还没有项目"
+          options={projects.map((p) => ({
+            value: p.id,
+            label: p.local_path ? p.name : `${p.name}（云端共享）`,
+          }))}
+        />
         <div className="spacer" data-tauri-drag-region />
-        <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(); }}><Icon name="refresh" /></button>
+        <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(undefined, !!activeTeam?.connected); }}><Icon name="refresh" /></button>
+        {activeTeam?.connected && (
+          <button
+            className="btn"
+            disabled={syncingHub}
+            title={curProject?.local_path && curProject.hub_project_id ? "将本机已提交的 docs/.ai 脱敏同步到团队中心并拉取最新镜像" : "拉取团队公共层与授权项目共享知识库"}
+            onClick={syncWithHub}
+          >
+            <Icon name="refresh" size={13} />{syncingHub ? "同步中…" : curProject?.local_path && curProject.hub_project_id ? "同步中心" : "拉取镜像"}
+          </button>
+        )}
+        {activeTeam?.connected && isTeamAdmin && (
+          <button className="btn" onClick={() => setForm("team_new")}>
+            <Icon name="plus" size={14} />团队规范
+          </button>
+        )}
         {pid && curProject && (
           <button
             className={"btn" + (qaOpen ? " primary" : "")}
@@ -204,8 +308,8 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             <Icon name="spark" size={14} />问知识库
           </button>
         )}
-        {docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
-        {pid && <button className="btn" onClick={async () => { if (await leave()) setApifox(imported ?? ""); }}>Apifox{imported ? " · 已启用" : ""}</button>}
+        {curProject?.local_path && docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
+        {pid && curProject?.local_path && <button className="btn" onClick={async () => { if (await leave()) setApifox(imported ?? ""); }}>Apifox{imported ? " · 已启用" : ""}</button>}
       </Toolbar>
       {apifox !== null && <Dialog title="Apifox 接口文档" onClose={() => { if (!busy) setApifox(null); }} actions={<>
         {imported && <button className="btn" disabled={busy} onClick={() => act(async () => {
@@ -279,6 +383,25 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 />
               )}
               {tags.length > 0 && <Select label="标签" icon="tag" value={tag} onChange={setTag} options={[{ value: "", label: "全部标签" }, ...tags.map(([t, n]) => ({ value: t, label: t, hint: `${n} 篇` }))]} />}
+              {siblingHubProjects.length > 0 && (
+                <div className="kb-chips" role="group" aria-label="跨项目参考">
+                  <span className="muted small" style={{ alignSelf: "center", marginRight: 4 }}>跨项目参考：</span>
+                  {siblingHubProjects.map((sp) => {
+                    const on = extraProjectIds.includes(sp.id);
+                    return (
+                      <button
+                        key={sp.id}
+                        className={on ? "on" : ""}
+                        aria-pressed={on}
+                        title={`勾选后将同步纳入「${sp.name}」的共享知识库用于检索与 AI 问答`}
+                        onClick={() => setExtraProjectIds((curIds) => (on ? curIds.filter((x) => x !== sp.id) : [...curIds, sp.id]))}
+                      >
+                        +{sp.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
             <div className="kb-list">
               {shown.length === 0 && <p className="sec-empty">{query ? `没有找到“${query}”` : "没有符合条件的条目"}</p>}
@@ -294,20 +417,21 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
               <article className="kb-doc">
                 <header className="kb-h">
                   <span className="pill">{CATS[cur.category].label}</span>
+                  {SOURCE_BADGE[cur.source_kind] && <span className="pill">{SOURCE_BADGE[cur.source_kind]}</span>}
                   <span className={"kb-pol " + (POLICY_META[cur.policy]?.cls ?? "normal")} title={POLICY_META[cur.policy]?.tip}>{POLICY_META[cur.policy]?.label ?? "常规"}</span>
                   {cur.tags.map((t) => <button key={t} className="kb-tag" onClick={() => setTag(tag === t ? "" : t)}>#{t}</button>)}
                   <span className="kb-path">{cur.path} · {timeAgo(cur.updated_at)}</span>
                   <span className="spacer" />
                   {draft === null ? <>
                     <button className="btn small" title="打开问答面板并附带当前文档" onClick={askCurrentDoc}><Icon name="spark" size={12} />问这篇</button>
-                    {cur.source_kind !== "apifox" && <><button className="btn small" onClick={() => setForm("meta")}>属性</button>
+                    {!isReadOnlyEntry(cur) && <><button className="btn small" onClick={() => setForm("meta")}>属性</button>
                     <button className="btn small" disabled={text === null} onClick={() => setDraft(text)}>编辑</button></>}
                   </> : <>
                     <button className="btn small" onClick={async () => { if (await leave()) setDraft(null); }}>取消</button>
                     <button className="btn small primary" disabled={busy || draft === text} onClick={() => act(async () => { await api.kbSave(pid, cur.path, draft, text ?? ""); setText(draft); setDraft(null); await load(); })}>保存</button>
                   </>}
                 </header>
-                {draft === null && cur.source_kind !== "apifox" && <Fresh e={cur} busy={busy}
+                {draft === null && !isReadOnlyEntry(cur) && <Fresh e={cur} busy={busy}
                   onVerify={() => act(async () => { await api.kbVerify(pid, cur.path); await load(); toast("已标记核对", "核对记录写在文档头部，记得随代码提交", "success"); })}
                   onDispatch={() => actions.go({ kind: "new", projectId: pid, prompt: `${cur.path} 写成之后，这些关联代码有改动：${cur.freshness.changed.join("、")}。请对照当前代码核对这篇文档，原位更新不一致的内容；如果没有不一致，说明核对结论即可，不要改代码。` })} />}
                 {draft !== null ? <textarea className="kb-edit" aria-label="编辑文档" autoFocus spellCheck={false} value={draft} onChange={(e) => setDraft(e.target.value)} /> : text !== null && <Markdown text={body(text)} />}
@@ -318,6 +442,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             <KbQaPanel
               projectId={pid}
               projectName={curProject.name}
+              extraProjectIds={extraProjectIds}
               entries={entries}
               currentEntry={cur}
               focusTick={qaFocusTick}
@@ -327,12 +452,117 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           )}
         </div>
       )}
-      {form && <EntryForm entry={form === "meta" ? cur : undefined} roots={docs?.kb_roots ?? []} defaultRoot={rootFilter} onClose={() => setForm(null)} onSubmit={async (m) => {
+      {(form === "new" || form === "meta") && <EntryForm entry={form === "meta" ? cur : undefined} roots={docs?.kb_roots ?? []} defaultRoot={rootFilter} onClose={() => setForm(null)} onSubmit={async (m) => {
         if (form === "meta" && cur) { await api.kbMeta(pid, cur.path, m); await load(); }
         else if (await leave()) { const p = await api.kbCreate(pid, m); setQuery(""); setCat("all"); setTag(""); setRootFilter(""); await load(p); toast("已新建条目", p, "success"); }
         setForm(null);
       }} />}
+      {form === "team_new" && activeTeam?.connected && (
+        <TeamKbDialog
+          spaceId={activeTeam.space_id}
+          onClose={() => setForm(null)}
+          onSaved={async (savedPath) => {
+            setForm(null);
+            await api.hubKbPull(activeTeam.space_id).catch(() => {});
+            await load(savedPath, false);
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function TeamKbDialog({
+  spaceId,
+  onClose,
+  onSaved,
+}: {
+  spaceId: string;
+  onClose: () => void;
+  onSaved: (path: string) => Promise<void>;
+}) {
+  const [title, setTitle] = useState("");
+  const [path, setPath] = useState("rules/team-guide.md");
+  const [category, setCategory] = useState<KbCategory>("rule");
+  const [tags, setTags] = useState("团队规范");
+  const [content, setContent] = useState("# 团队公共规范\n\n- ");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    if (!title.trim() || !path.trim() || !content.trim() || busy) return;
+    setBusy(true);
+    try {
+      const res = await api.hub(
+        "POST",
+        "/api/kb/entries",
+        {
+          scope: "team",
+          path: path.trim(),
+          title: title.trim(),
+          category,
+          policy: ["rule", "sop"].includes(category) ? "priority" : "normal",
+          tags: words(tags),
+          content,
+        },
+        spaceId,
+      );
+      toast("已发布团队公共规范", res?.entry?.path ?? path, "success");
+      await onSaved(res?.entry?.path ?? path);
+    } catch (e) {
+      toastError(e, "发布团队规范失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      title="发布团队公共规范（@team）"
+      wide
+      onClose={onClose}
+      actions={
+        <>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn primary" disabled={busy || !title.trim() || !content.trim()} onClick={submit}>
+            {busy ? "发布中…" : "发布至全团队"}
+          </button>
+        </>
+      }
+    >
+      <p className="muted small" style={{ marginBottom: 10 }}>
+        团队公共层对全团队成员只读可见，自动同步到本地镜像并参与规则权重注入与 AI 问答；系统会自动拦截疑似密钥内容。
+      </p>
+      <div className="team-form-grid">
+        <label className="field">
+          <span>标题</span>
+          <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="如：统一接口错误码规范" />
+        </label>
+        <label className="field">
+          <span>路径（自动归入 @team/）</span>
+          <input className="input" value={path} onChange={(e) => setPath(e.target.value)} placeholder="rules/error-codes.md" />
+        </label>
+      </div>
+      <div className="team-form-grid" style={{ marginTop: 8 }}>
+        <label className="field">
+          <span>分类</span>
+          <Select
+            block
+            label="分类"
+            value={category}
+            onChange={(v) => setCategory(v as KbCategory)}
+            options={CAT_KEYS.map((k) => ({ value: k, label: CATS[k].label }))}
+          />
+        </label>
+        <label className="field">
+          <span>标签</span>
+          <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="逗号分隔" />
+        </label>
+      </div>
+      <label className="field" style={{ marginTop: 8 }}>
+        <span>Markdown 正文</span>
+        <textarea className="input" rows={8} value={content} onChange={(e) => setContent(e.target.value)} />
+      </label>
+    </Dialog>
   );
 }
 

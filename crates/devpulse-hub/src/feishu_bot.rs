@@ -848,7 +848,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
                 "- **群聊 `@机器人 任务描述`**：派活给发消息本人，或 `@机器人 @某成员 任务描述` 派活给指定已绑定成员",
                 "- **指定项目**：`#项目名 任务描述` 或 `/new #项目名 任务描述`",
                 "- **引用回复机器人卡片**：自动续接同一任务线程",
-                "- **查询进度**：`/tasks` 查看你当前在团队中心同步的任务状态",
+                "- **查询待办胶囊**：`/pool` 或 `/tasks` 查看你的待处理协作胶囊与待认领池事项",
             ]
             .join("\n"),
             ..Default::default()
@@ -876,38 +876,50 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         return;
     };
 
-    if matches!(lower.as_str(), "/tasks" | "任务列表") {
+    if matches!(lower.as_str(), "/tasks" | "/pool" | "/capsules" | "任务列表" | "待认领") {
         let body = {
             let db = hub.db();
             let st = db.prepare(
-                "SELECT title, status, project_name FROM team_tasks
-                 WHERE user_id=?1 AND archived=0
-                 ORDER BY last_activity_at DESC LIMIT 8",
+                "SELECT c.no, c.title, c.status, hp.name
+                 FROM capsules c
+                 LEFT JOIN hub_projects hp ON hp.id = c.project_id
+                 WHERE (c.to_user=?1 AND c.status IN ('open','accepted'))
+                    OR (c.status='pool' AND c.to_user IS NULL
+                        AND EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL
+                                   AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))
+                 ORDER BY (c.to_user=?1) DESC, c.updated_at DESC LIMIT 8",
             );
             match st {
                 Ok(mut stmt) => {
                     let rows: Vec<String> = stmt
                         .query_map([&target_uid], |r| {
-                            let title: String = r.get(0)?;
-                            let status: String = r.get(1)?;
-                            let proj: Option<String> = r.get(2)?;
+                            let no: i64 = r.get(0)?;
+                            let title: String = r.get(1)?;
+                            let status: String = r.get(2)?;
+                            let proj: Option<String> = r.get(3)?;
                             let p = proj.map(|s| format!("（{s}）")).unwrap_or_default();
-                            Ok(format!("- [{status}] {title}{p}"))
+                            let st_lbl = match status.as_str() {
+                                "pool" => "待认领",
+                                "open" => "待接收",
+                                "accepted" => "处理中",
+                                _ => status.as_str(),
+                            };
+                            Ok(format!("- `#H-{no}` [{st_lbl}] {title}{p}"))
                         })
                         .ok()
                         .map(|it| it.filter_map(Result::ok).collect())
                         .unwrap_or_default();
                     if rows.is_empty() {
-                        format!("{target_name} 当前暂无同步中的活跃任务。")
+                        format!("{target_name} 当前暂无待处理的协作胶囊或待认领事项。")
                     } else {
                         rows.join("\n")
                     }
                 }
-                Err(_) => "读取任务列表失败".into(),
+                Err(_) => "读取协作事项失败".into(),
             }
         };
         let card = CardOut {
-            title: Some(format!("{target_name} 的团队任务")),
+            title: Some(format!("{target_name} 的协作胶囊与待认领池")),
             template: CardTemplate::Blue,
             markdown: body,
             ..Default::default()

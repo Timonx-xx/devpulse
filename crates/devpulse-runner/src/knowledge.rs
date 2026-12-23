@@ -922,6 +922,17 @@ pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
         return Vec::new();
     }
     let (roots, all) = load_with_roots(root);
+    relevant_from_entries(Some(root), &roots, all, prompt, limit)
+}
+
+/// 针对已合并好的条目列表执行分层权重 + 作用域匹配（供本机与 Hub 共享镜像共用）。
+fn relevant_from_entries(
+    local_root: Option<&Path>,
+    roots: &[KbRoot],
+    all: Vec<Entry>,
+    prompt: &str,
+    limit: usize,
+) -> Vec<Entry> {
     let docs: Vec<Entry> = all.into_iter().filter(|e| e.policy != POLICY_SEARCH_ONLY).collect();
     if docs.is_empty() {
         return Vec::new();
@@ -1061,7 +1072,9 @@ pub fn relevant(root: &Path, prompt: &str, limit: usize) -> Vec<Entry> {
         .take(limit)
         .map(|c| c.entry)
         .collect();
-    mark_fresh(root, &roots, &mut top);
+    if let Some(root) = local_root {
+        mark_fresh(root, roots, &mut top);
+    }
     top
 }
 
@@ -1841,4 +1854,618 @@ mod tests {
         assert!(empty.context_markdown.contains("未附带任何文档正文"));
         assert!(!empty.context_markdown.contains("这是订单与支付核心服务"));
     }
+
+    #[test]
+    fn committed_kb_sync_filters_secrets_and_overlays_work_without_local_clone() {
+        let r = Repo::new();
+        r.put("docs/overview.md", "# 正常概览\n本机已提交内容\n");
+        r.put("docs/secret-leak.md", "# 误提交凭据\ntoken = ghp_1234567890abcdef1234567890abcdef\n");
+        r.put(".ai/AGENT_RULES.md", "# 规则\n必须通过单测\n");
+        r.commit();
+        // 未提交草稿不应被推送
+        r.put("docs/wip.md", "# 未提交草稿\n尚未完成\n");
+
+        let (head, docs, blocked) = collect_committed_repo_kb(&r.0).unwrap();
+        assert!(head.is_some());
+        let paths: Vec<&str> = docs.iter().map(|d| d.path.as_str()).collect();
+        assert!(paths.contains(&"docs/overview.md"));
+        assert!(paths.contains(&".ai/AGENT_RULES.md"));
+        assert!(!paths.contains(&"docs/secret-leak.md"));
+        assert!(!paths.contains(&"docs/wip.md"));
+        assert_eq!(blocked.len(), 1);
+        assert!(blocked[0].contains("docs/secret-leak.md"));
+
+        // 构造 Hub 共享镜像目录（含 @team、@feishu 与与本机同路径的 docs/overview.md）
+        let mirror = tempfile::tempdir().unwrap();
+        let team_dir = mirror.path().join("_team");
+        let proj_dir = mirror.path().join("proj_1");
+        std::fs::create_dir_all(team_dir.join("@team/rules")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("docs")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("@feishu")).unwrap();
+        std::fs::write(team_dir.join("@team/rules/coding.md"), "---\ncategory: rule\n---\n# 团队规范\n统一错误码\n").unwrap();
+        std::fs::write(proj_dir.join("docs/overview.md"), "# 中心镜像概览\n远端旧版本\n").unwrap();
+        std::fs::write(proj_dir.join("@feishu/spec.md"), "---\ncategory: contract\n---\n# 飞书需求\n结算周期 T+1\n").unwrap();
+
+        let overlays = vec![
+            KbOverlay { dir: team_dir, root_label: "@team".into(), source_kind: "team".into(), scope: "团队公共层".into(), path_prefix: String::new() },
+            KbOverlay { dir: proj_dir, root_label: "@hub".into(), source_kind: "hub".into(), scope: String::new(), path_prefix: String::new() },
+        ];
+
+        // 1. 新成员未克隆本机仓库（local_root = None）：可完整检索与问答授权项目文档 + @team + @feishu
+        let remote_entries = list_with_overlays(None, &overlays);
+        assert_eq!(remote_entries.len(), 3);
+        let qa = retrieve_for_qa_with_overlays(None, &overlays, "结算周期 T+1", None, 4);
+        assert!(qa.citations.iter().any(|c| c.path == "@feishu/spec.md"));
+        assert!(read_doc_with_overlays(None, &overlays, "@feishu/spec.md").unwrap().contains("结算周期 T+1"));
+
+        // 2. 已克隆成员（local_root = Some(&r.0)）：本机 docs/overview.md 优先，同时自动合入 @team 与 @feishu
+        let merged = list_with_overlays(Some(&r.0), &overlays);
+        let ov_text = read_doc_with_overlays(Some(&r.0), &overlays, "docs/overview.md").unwrap();
+        assert!(ov_text.contains("本机已提交内容"));
+        assert!(!ov_text.contains("远端旧版本"));
+        assert!(merged.iter().any(|e| e.path == "@team/rules/coding.md"));
+        assert!(merged.iter().any(|e| e.path == "@feishu/spec.md"));
+    }
+}
+
+// ---------------------------------------------------------------- M4: 脱敏推送扫描 & 两级共享知识库镜像融合
+
+/// 共享知识库外部镜像叠加层（团队公共层 `@team` / 项目镜像 / 跨项目参考契约）。
+#[derive(Debug, Clone)]
+pub struct KbOverlay {
+    pub dir: PathBuf,
+    pub root_label: String,
+    pub source_kind: String,
+    pub scope: String,
+    pub path_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncableKbDoc {
+    pub path: String,
+    pub title: String,
+    pub category: String,
+    pub policy: String,
+    pub tags: Vec<String>,
+    pub content: String,
+}
+
+static CLIENT_SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    vec![
+        ("私钥 PEM 块", Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap()),
+        ("GitHub 访问令牌", Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap()),
+        ("GitHub Fine-Grained Token", Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").unwrap()),
+        ("AWS Access Key", Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap()),
+        ("OpenAI / Anthropic API Key", Regex::new(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b").unwrap()),
+        ("Slack Token", Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").unwrap()),
+        ("Bearer 令牌", Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._-]{24,}\b").unwrap()),
+        (
+            "硬编码敏感凭据赋值",
+            Regex::new(r#"(?i)\b(?:app_secret|client_secret|api_key|api_secret|access_token|private_key|db_password|password)\s*[:=]\s*["']?([A-Za-z0-9/+_=-]{16,})["']?"#).unwrap(),
+        ),
+    ]
+});
+
+/// 客户端推 Hub 前的敏感路径与密钥扫描门禁（命中即 100% 阻断不离机）。
+pub fn scan_secret_reason(path: &str, content: &str) -> Option<&'static str> {
+    if devpulse_core::capsule::is_sensitive_path(path) {
+        return Some("敏感凭据文件路径");
+    }
+    for (label, re) in CLIENT_SECRET_PATTERNS.iter() {
+        if let Some(m) = re.find(content) {
+            let low = m.as_str().to_lowercase();
+            if low.contains("changeme")
+                || low.contains("example")
+                || low.contains("placeholder")
+                || low.contains("your_")
+                || low.contains("xxxxxxxx")
+                || low.contains("<token>")
+                || low.contains("<secret>")
+            {
+                continue;
+            }
+            return Some(*label);
+        }
+    }
+    None
+}
+
+/// 采集项目当前分支已提交（`HEAD`）的 `docs/` 与 `.ai/` Markdown，经脱敏门禁过滤后返回 `(head_commit, docs, blocked)`。
+pub fn collect_committed_repo_kb(root: &Path) -> Res<(Option<String>, Vec<SyncableKbDoc>, Vec<String>)> {
+    let head = git::head_commit(root);
+    let st = project::docs_state(root);
+    let mut docs = Vec::new();
+    let mut blocked = Vec::new();
+
+    for rel in st.files {
+        let Some(kr) = find_root_for(&rel, &st.kb_roots) else {
+            continue;
+        };
+        // 仅同步已提交至 HEAD 的版本（杜绝把未提交草稿或未跟踪凭据推到团队中心）
+        let content = if head.is_some() {
+            match git::run(root, &["show", &format!("HEAD:{rel}")]) {
+                Ok(text) => text,
+                Err(_) => continue,
+            }
+        } else {
+            let p = root.join(&rel);
+            if p.metadata().ok().is_none_or(|m| m.len() > MAX_FILE) {
+                continue;
+            }
+            match std::fs::read_to_string(&p) {
+                Ok(text) => text,
+                Err(_) => continue,
+            }
+        };
+        if content.len() as u64 > MAX_FILE {
+            continue;
+        }
+        if let Some(reason) = scan_secret_reason(&rel, &content) {
+            blocked.push(format!("{rel}（{reason}）"));
+            continue;
+        }
+        let parsed = parse(root, kr, rel.clone(), &content, 0);
+        docs.push(SyncableKbDoc {
+            path: rel,
+            title: parsed.title,
+            category: parsed.category,
+            policy: parsed.policy,
+            tags: parsed.tags,
+            content,
+        });
+    }
+    Ok((head, docs, blocked))
+}
+
+fn walk_md_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let p = entry.path();
+        if p.is_dir() {
+            walk_md_files(base, &p, out);
+        } else if p.is_file()
+            && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && let Ok(rel) = p.strip_prefix(base)
+        {
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            if !norm.is_empty() {
+                out.push((norm, p));
+            }
+        }
+    }
+}
+
+fn load_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> (Vec<KbRoot>, Vec<Entry>) {
+    let (mut roots, mut entries) = match local_root {
+        Some(r) => load_with_roots(r),
+        None => (Vec::new(), Vec::new()),
+    };
+    let mut seen_paths: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
+    let mut seen_roots: HashSet<String> = roots.iter().map(|r| r.path.clone()).collect();
+
+    for ov in overlays {
+        if !ov.dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        walk_md_files(&ov.dir, &ov.dir, &mut files);
+        for (rel, full) in files {
+            if full.metadata().ok().is_none_or(|m| m.len() > MAX_FILE) {
+                continue;
+            }
+            let display_path = if ov.path_prefix.is_empty() {
+                rel.clone()
+            } else {
+                format!("{}{rel}", ov.path_prefix)
+            };
+            // 本机 Git 文件优先：若本机已有同路径文档则跳过镜像副本
+            if !seen_paths.insert(display_path.clone()) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&full) else {
+                continue;
+            };
+            let (root_path, source_kind) = if display_path.starts_with("@team/") {
+                ("@team".to_string(), "team".to_string())
+            } else if display_path.starts_with("@feishu/") {
+                ("@feishu".to_string(), "feishu".to_string())
+            } else if display_path.starts_with("@capsules/") {
+                ("@capsules".to_string(), "capsule".to_string())
+            } else {
+                (ov.root_label.clone(), ov.source_kind.clone())
+            };
+            let kr = KbRoot {
+                path: root_path.clone(),
+                kind: source_kind,
+                scope: ov.scope.clone(),
+            };
+            if seen_roots.insert(root_path) {
+                roots.push(kr.clone());
+            }
+            let mut e = parse(
+                local_root.unwrap_or(&ov.dir),
+                &kr,
+                display_path,
+                &String::from_utf8_lossy(&bytes),
+                mtime(&full).unwrap_or(0),
+            );
+            e.freshness = Freshness { state: "unlinked".into(), changed: Vec::new() };
+            entries.push(e);
+        }
+    }
+
+    (roots, entries)
+}
+
+/// 融合本机与团队共享镜像的知识库目录状态（支持未克隆本机仓库的团队项目）。
+pub fn docs_state_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> project::DocsState {
+    let mut st = match local_root {
+        Some(r) => project::docs_state(r),
+        None => project::DocsState {
+            has_docs_dir: false,
+            has_ai_dir: false,
+            has_kb_dirs: false,
+            has_overview: false,
+            has_changelog: false,
+            has_agents_md: false,
+            has_agent_rules: false,
+            has_sop: false,
+            kb_roots: Vec::new(),
+            files: Vec::new(),
+        },
+    };
+    let (roots, entries) = load_with_overlays(local_root, overlays);
+    for r in roots {
+        if !st.kb_roots.iter().any(|x| x.path == r.path) {
+            st.kb_roots.push(r);
+        }
+    }
+    for e in &entries {
+        if !st.files.contains(&e.path) {
+            st.files.push(e.path.clone());
+        }
+    }
+    if !entries.is_empty() {
+        st.has_kb_dirs = true;
+    }
+    st
+}
+
+/// 融合读取文档正文（本机优先，未命中则从授权共享镜像读取，防路径穿越）。
+pub fn read_doc_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay], rel: &str) -> Res<String> {
+    if let Some(root) = local_root
+        && let Ok(text) = project::read_doc(root, rel)
+    {
+        return Ok(text);
+    }
+    let clean = rel.trim().replace('\\', "/").trim_start_matches('/').to_string();
+    if clean.is_empty() || clean.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+        return Err("文档路径非法".into());
+    }
+    for ov in overlays {
+        let sub = if ov.path_prefix.is_empty() {
+            clean.as_str()
+        } else if let Some(rest) = clean.strip_prefix(&ov.path_prefix) {
+            rest
+        } else {
+            continue;
+        };
+        let p = ov.dir.join(sub);
+        if p.is_file() {
+            let canon_dir = ov.dir.canonicalize().map_err(|e| e.to_string())?;
+            let canon_p = p.canonicalize().map_err(|e| e.to_string())?;
+            if !canon_p.starts_with(&canon_dir) {
+                return Err("文档路径越界".into());
+            }
+            return std::fs::read_to_string(&canon_p).map_err(|e| format!("读取共享文档失败：{e}"));
+        }
+    }
+    Err(format!("找不到文档：{rel}"))
+}
+
+pub fn list_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> Vec<Entry> {
+    let (roots, mut all) = load_with_overlays(local_root, overlays);
+    if let Some(r) = local_root {
+        let local_roots = project::discover_kb_roots(r);
+        let mut local_part: Vec<Entry> = Vec::new();
+        let mut remote_part: Vec<Entry> = Vec::new();
+        for e in all {
+            if matches!(e.source_kind.as_str(), "docs" | "ai") {
+                local_part.push(e);
+            } else {
+                remote_part.push(e);
+            }
+        }
+        mark_fresh(r, &local_roots, &mut local_part);
+        all = local_part;
+        all.extend(remote_part);
+        let _ = roots;
+    }
+    all
+}
+
+pub fn search_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay], query: &str) -> Vec<Hit> {
+    let terms: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let (_, all) = load_with_overlays(local_root, overlays);
+    let mut hits: Vec<(f64, Hit)> = Vec::new();
+    for e in all {
+        let (title, tags, path, body) = (
+            e.title.to_lowercase(),
+            e.tags.join(" ").to_lowercase(),
+            e.path.to_lowercase(),
+            e.body.to_lowercase(),
+        );
+        let mut score = 0.0;
+        if !terms.iter().all(|t| {
+            let n = body.matches(t.as_str()).count();
+            let s = 8.0 * f64::from(u8::from(title.contains(t)))
+                + 6.0 * f64::from(u8::from(tags.contains(t)))
+                + 3.0 * f64::from(u8::from(path.contains(t)))
+                + (n as f64).ln_1p();
+            score += s;
+            s > 0.0
+        }) {
+            continue;
+        }
+        let search_boost = match e.policy.as_str() {
+            POLICY_PRIORITY => 1.25,
+            POLICY_DEMOTED => 0.55,
+            POLICY_SEARCH_ONLY => 0.80,
+            _ => 1.0,
+        };
+        score *= search_boost;
+        let best = e
+            .body
+            .lines()
+            .enumerate()
+            .map(|(i, l)| (terms.iter().filter(|t| l.to_lowercase().contains(t.as_str())).count(), i, l))
+            .filter(|x| x.0 > 0)
+            .max_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
+        let (line, snippet) = match best {
+            Some((_, i, l)) => (Some(i + 1 + e.head_lines), around(l.trim(), &terms)),
+            None => (None, e.summary.clone()),
+        };
+        hits.push((score, Hit { path: e.path, line, snippet }));
+    }
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    hits.into_iter().take(100).map(|h| h.1).collect()
+}
+
+pub fn relevant_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay], prompt: &str, limit: usize) -> Vec<Entry> {
+    if prompt.trim().is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let (roots, all) = load_with_overlays(local_root, overlays);
+    relevant_from_entries(local_root, &roots, all, prompt, limit)
+}
+
+pub fn retrieve_for_qa_selected_with_overlays(
+    local_root: Option<&Path>,
+    overlays: &[KbOverlay],
+    selected_paths: &[String],
+    focus_path: Option<&str>,
+    manual_paths: &[String],
+) -> QaContext {
+    let (roots, all) = load_with_overlays(local_root, overlays);
+    if all.is_empty() {
+        return QaContext { total_entries: 0, citations: Vec::new(), context_markdown: String::new() };
+    }
+    let norm = |p: &str| p.trim().replace('\\', "/");
+    let focus_norm = focus_path.map(norm).filter(|s| !s.is_empty());
+    let manual_set: HashSet<String> = manual_paths.iter().map(|p| norm(p)).filter(|s| !s.is_empty()).collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut reasons: Vec<&'static str> = Vec::new();
+    for raw in selected_paths {
+        if entries.len() >= QA_MANUAL_LIMIT {
+            break;
+        }
+        let want = norm(raw);
+        if want.is_empty() {
+            continue;
+        }
+        let Some(found) = all.iter().find(|e| e.path == want || e.path == format!("docs/{want}")) else {
+            continue;
+        };
+        if !seen.insert(found.path.clone()) {
+            continue;
+        }
+        let is_manual = manual_set.contains(&found.path) || manual_set.contains(&want);
+        let is_focus = focus_norm
+            .as_deref()
+            .is_some_and(|fp| found.path == fp || found.path == format!("docs/{fp}"));
+        let reason = if is_manual {
+            "manual"
+        } else if is_focus {
+            "focus"
+        } else {
+            "selected"
+        };
+        entries.push(found.clone());
+        reasons.push(reason);
+    }
+    if let Some(r) = local_root
+        && !entries.is_empty()
+    {
+        mark_fresh(r, &roots, &mut entries);
+    }
+    render_qa_context(&all, &entries, &reasons, true)
+}
+
+pub fn retrieve_for_qa_with_overlays(
+    local_root: Option<&Path>,
+    overlays: &[KbOverlay],
+    question: &str,
+    focus_path: Option<&str>,
+    limit: usize,
+) -> QaContext {
+    let limit = limit.clamp(1, 12);
+    let (roots, all) = load_with_overlays(local_root, overlays);
+    if all.is_empty() {
+        return QaContext { total_entries: 0, citations: Vec::new(), context_markdown: String::new() };
+    }
+    let mut picked: Vec<(Entry, &'static str)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    fn push_entry(
+        picked: &mut Vec<(Entry, &'static str)>,
+        seen: &mut HashSet<String>,
+        limit: usize,
+        entry: &Entry,
+        reason: &'static str,
+    ) -> bool {
+        if picked.len() >= limit || !seen.insert(entry.path.clone()) {
+            return false;
+        }
+        picked.push((entry.clone(), reason));
+        true
+    }
+
+    if let Some(fp) = focus_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = fp.replace('\\', "/");
+        if let Some(e) = all.iter().find(|e| e.path == norm || e.path == format!("docs/{norm}")) {
+            push_entry(&mut picked, &mut seen, limit, e, "focus");
+        }
+    }
+
+    let q = question.trim();
+    let mut topic_hits = 0usize;
+    if !q.is_empty() {
+        let terms: Vec<String> = q.to_lowercase().split_whitespace().map(str::to_string).collect();
+        if !terms.is_empty() {
+            let mut exact: Vec<(f64, &Entry)> = Vec::new();
+            for e in &all {
+                let (title, tags, path, body) = (
+                    e.title.to_lowercase(),
+                    e.tags.join(" ").to_lowercase(),
+                    e.path.to_lowercase(),
+                    e.body.to_lowercase(),
+                );
+                let mut score = 0.0;
+                if !terms.iter().all(|t| {
+                    let n = body.matches(t.as_str()).count();
+                    let s = 8.0 * f64::from(u8::from(title.contains(t)))
+                        + 6.0 * f64::from(u8::from(tags.contains(t)))
+                        + 3.0 * f64::from(u8::from(path.contains(t)))
+                        + (n as f64).ln_1p();
+                    score += s;
+                    s > 0.0
+                }) {
+                    continue;
+                }
+                let boost = match e.policy.as_str() {
+                    POLICY_PRIORITY => 1.25,
+                    POLICY_DEMOTED => 0.60,
+                    POLICY_SEARCH_ONLY => 0.85,
+                    _ => 1.0,
+                };
+                exact.push((score * boost, e));
+            }
+            exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, e) in exact.into_iter().take(limit) {
+                if push_entry(&mut picked, &mut seen, limit, e, "search") {
+                    topic_hits += 1;
+                }
+            }
+        }
+
+        let want = tokens(q);
+        if !want.is_empty() && picked.len() < limit {
+            let bags: Vec<(HashSet<String>, HashSet<String>)> = all
+                .iter()
+                .map(|e| {
+                    (
+                        tokens(&format!("{} {} {} {} {}", e.title, e.tags.join(" "), e.path, e.covers.join(" "), e.scope)),
+                        tokens(&e.body),
+                    )
+                })
+                .collect();
+            let idf: HashMap<&String, f64> = want
+                .iter()
+                .map(|t| {
+                    let df = bags.iter().filter(|(h, b)| h.contains(t) || b.contains(t)).count();
+                    (t, (1.0 + all.len() as f64 / (1.0 + df as f64)).ln())
+                })
+                .collect();
+            let target_scopes = detect_target_scopes(&all, q, &want);
+            let mut scored: Vec<(f64, &Entry)> = Vec::new();
+            for (e, (head, body)) in all.iter().zip(&bags) {
+                let h: Vec<&String> = want.iter().filter(|t| head.contains(*t)).collect();
+                let b: Vec<&String> = want.iter().filter(|t| body.contains(*t)).collect();
+                let scope_hit = !e.scope.is_empty() && target_scopes.contains_key(&e.scope);
+                let qualified = match e.policy.as_str() {
+                    POLICY_SEARCH_ONLY => !h.is_empty() || b.len() >= 3,
+                    POLICY_DEMOTED => !h.is_empty() || b.len() >= 4,
+                    _ => !h.is_empty() || b.len() >= 2 || (scope_hit && !b.is_empty()),
+                };
+                if !qualified {
+                    continue;
+                }
+                let raw = h.iter().map(|t| 4.0 * idf[t]).sum::<f64>() + b.iter().map(|t| idf[t]).sum::<f64>();
+                let scope_bonus = if scope_hit { 2.5 } else { 0.0 };
+                let eff_weight = match e.policy.as_str() {
+                    POLICY_SEARCH_ONLY => 0.75,
+                    _ => f64::from(e.weight).max(0.25),
+                };
+                scored.push(((raw + scope_bonus) * eff_weight, e));
+            }
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let best = scored.first().map(|x| x.0).unwrap_or(0.0);
+            let floor = best * 0.25;
+            for (sc, e) in scored {
+                if sc < floor {
+                    break;
+                }
+                if push_entry(&mut picked, &mut seen, limit, e, "relevant") {
+                    topic_hits += 1;
+                }
+            }
+        }
+    }
+
+    let overview_target = if topic_hits == 0 { limit.min(6) } else { limit.min(4) };
+    if picked.len() < overview_target {
+        let mut fallback: Vec<(u8, f32, i64, &Entry)> = all
+            .iter()
+            .filter(|e| e.policy != POLICY_SEARCH_ONLY && !seen.contains(&e.path))
+            .map(|e| {
+                let low = e.path.to_lowercase();
+                let tier = if low == "docs/overview.md" || low.ends_with("/overview.md") {
+                    0
+                } else if low == ".ai/agent_rules.md" || (e.policy == POLICY_PRIORITY && e.category == "rule" && e.scope.is_empty()) {
+                    1
+                } else if e.policy == POLICY_PRIORITY {
+                    2
+                } else if matches!(e.category.as_str(), "architecture" | "contract" | "decision") {
+                    3
+                } else if e.policy == POLICY_NORMAL {
+                    4
+                } else {
+                    5
+                };
+                (tier, e.weight, e.updated_at, e)
+            })
+            .collect();
+        fallback.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+        for (_, _, _, e) in fallback {
+            if picked.len() >= overview_target {
+                break;
+            }
+            push_entry(&mut picked, &mut seen, limit, e, "overview");
+        }
+    }
+
+    let reasons: Vec<&'static str> = picked.iter().map(|(_, r)| *r).collect();
+    let mut entries: Vec<Entry> = picked.into_iter().map(|(e, _)| e).collect();
+    if let Some(r) = local_root {
+        mark_fresh(r, &roots, &mut entries);
+    }
+    render_qa_context(&all, &entries, &reasons, false)
 }

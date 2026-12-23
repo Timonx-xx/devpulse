@@ -441,18 +441,63 @@ impl FeishuBotApi {
         Ok((obj_type, obj_token))
     }
 
-    /// 枚举多维表格下的全部子表 `(table_id, name)`。
+    /// 通用游标分页拉取器：自动沿 `has_more` + `page_token` 拉全页，带重复游标防死循环与 429 退避重试。
+    async fn paginate_items(&self, base_path: &str, max_pages: usize) -> Result<Vec<Value>, FeishuApiError> {
+        let mut all = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::<String>::new();
+        for page in 0..max_pages {
+            let path = match page_token.as_deref() {
+                Some(pt) => {
+                    let sep = if base_path.contains('?') { '&' } else { '?' };
+                    format!("{base_path}{sep}page_token={}", url_encode_seg(pt))
+                }
+                None => base_path.to_string(),
+            };
+            let v = match self.call_json(reqwest::Method::GET, &path, None).await {
+                Ok(v) => v,
+                Err(FeishuApiError::RateLimited(wait)) => {
+                    tokio::time::sleep(wait.min(Duration::from_secs(5))).await;
+                    self.call_json(reqwest::Method::GET, &path, None).await?
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(items) = v.get("items").and_then(Value::as_array) {
+                all.extend(items.iter().cloned());
+            }
+            let has_more = v.get("has_more").and_then(Value::as_bool).unwrap_or(false);
+            if !has_more {
+                break;
+            }
+            let Some(next_tok) = v
+                .get("page_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                break;
+            };
+            if !seen_tokens.insert(next_tok.clone()) || page + 1 >= max_pages {
+                break;
+            }
+            page_token = Some(next_tok);
+        }
+        Ok(all)
+    }
+
+    /// 枚举多维表格下的全部子表 `(table_id, name)`（完整游标分页）。
     pub async fn list_bitable_tables(&self, app_token: &str) -> Result<Vec<(String, String)>, FeishuApiError> {
         let path = format!(
             "/open-apis/bitable/v1/apps/{}/tables?page_size=100",
             url_encode_seg(app_token)
         );
-        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
+        let items = self.paginate_items(&path, 30).await?;
         let mut out = Vec::new();
-        if let Some(items) = v.get("items").and_then(Value::as_array) {
-            for t in items {
-                if let Some(tid) = t.get("table_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    let name = t.get("name").and_then(Value::as_str).unwrap_or(tid).to_string();
+        for t in items {
+            if let Some(tid) = t.get("table_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let name = t.get("name").and_then(Value::as_str).unwrap_or(tid).to_string();
+                if !out.iter().any(|(id, _)| id == tid) {
                     out.push((tid.to_string(), name));
                 }
             }
@@ -460,26 +505,24 @@ impl FeishuBotApi {
         Ok(out)
     }
 
-    /// 获取多维表子表的字段定义列表。
+    /// 获取多维表子表的全部字段定义列表（完整游标分页）。
     pub async fn list_bitable_fields(&self, app_token: &str, table_id: &str) -> Result<Vec<Value>, FeishuApiError> {
         let path = format!(
             "/open-apis/bitable/v1/apps/{}/tables/{}/fields?page_size=100",
             url_encode_seg(app_token),
             url_encode_seg(table_id)
         );
-        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
-        Ok(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
+        self.paginate_items(&path, 20).await
     }
 
-    /// 拉取多维表子表记录（最多 200 条）。
+    /// 拉取多维表子表全部记录（`page_size=500` 完整游标分页，突破单页/5页限制）。
     pub async fn list_bitable_records(&self, app_token: &str, table_id: &str) -> Result<Vec<Value>, FeishuApiError> {
         let path = format!(
-            "/open-apis/bitable/v1/apps/{}/tables/{}/records?page_size=200&user_id_type=open_id",
+            "/open-apis/bitable/v1/apps/{}/tables/{}/records?page_size=500&user_id_type=open_id&automatic_fields=true",
             url_encode_seg(app_token),
             url_encode_seg(table_id)
         );
-        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
-        Ok(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
+        self.paginate_items(&path, 100).await
     }
 
     /// 向多维表子表新增一条源记录（非开发群 `@机器人 #项目 提单` 写飞书源头），返回新建的 `record_id`。
@@ -529,15 +572,23 @@ impl FeishuBotApi {
         Ok(())
     }
 
-    /// 拉取云文档/多维表评论列表。
+    /// 拉取云文档/多维表全部评论列表（完整游标分页）。
     pub async fn list_drive_comments(&self, file_token: &str, file_type: &str) -> Result<Vec<Value>, FeishuApiError> {
         let path = format!(
             "/open-apis/drive/v1/files/{}/comments?file_type={}&page_size=100&user_id_type=open_id",
             url_encode_seg(file_token),
             url_encode_seg(file_type)
         );
-        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
-        Ok(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
+        self.paginate_items(&path, 50).await
+    }
+
+    /// 拉取飞书新版云文档（docx）全部内容块（`page_size=500` 完整游标分页），用于自动转 Markdown 沉淀至项目共享知识库。
+    pub async fn list_docx_blocks(&self, document_id: &str) -> Result<Vec<Value>, FeishuApiError> {
+        let path = format!(
+            "/open-apis/docx/v1/documents/{}/blocks?page_size=500&document_revision_id=-1&user_id_type=open_id",
+            url_encode_seg(document_id)
+        );
+        self.paginate_items(&path, 60).await
     }
 
     async fn post_message(

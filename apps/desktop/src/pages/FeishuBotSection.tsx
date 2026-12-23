@@ -3,7 +3,6 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
-  timeAgo,
   type BotConnectionState,
   type BotStatusSnapshot,
   type FeishuBotConfigView,
@@ -136,11 +135,12 @@ export function FeishuBotSection() {
     await api.feishuBotQrCancel().catch(() => {});
   };
 
-  const save = async (opts?: { clearSecret?: boolean; reuseDocApp?: boolean }) => {
+  const save = async (opts?: { clearSecret?: boolean; reuseDocApp?: boolean; enabledOverride?: boolean }) => {
     setBusy(true);
+    const nextEnabled = opts?.enabledOverride ?? enabled;
     try {
       const next = await api.feishuBotSaveConfig({
-        enabled,
+        enabled: nextEnabled,
         brand,
         app_id: opts?.reuseDocApp ? null : appId,
         app_secret: opts?.clearSecret || opts?.reuseDocApp ? null : (appSecret.trim() || null),
@@ -150,11 +150,12 @@ export function FeishuBotSection() {
         allow_others: allowOthers,
       });
       setCfg(next);
+      setEnabled(next.enabled);
       setAppId(next.app_id);
       setAppSecret("");
-      toast("飞书派活配置已保存", next.enabled ? "本地长连接已按新配置同步" : "本地长连接已停止", "success");
+      toast("飞书绑定设置已保存", next.enabled ? "本地长连接已启用" : "本地长连接已关闭", "success");
     } catch (e) {
-      toastError(e, "保存飞书派活配置失败");
+      toastError(e, "保存飞书配置失败");
     } finally {
       setBusy(false);
     }
@@ -223,17 +224,19 @@ export function FeishuBotSection() {
 
   return (
     <Group
-      title="飞书派活（个人版本地长连接）"
-      note={`无需公网域名与回调 URL：本机通过 WebSocket 长连接直收群 @ / 单聊消息与卡片审批回调，任务在本机隔离工作区执行并以卡片 JSON 2.0 回复。凭据存于 ${cfg.storage_backend}。`}
+      title="个人版飞书绑定"
+      note="手机飞书扫码一步创建自建应用并绑定本人账号，无需公网域名或手工填表；高级项默认折叠隐藏。"
     >
       <Row
-        label="长连接状态"
+        label="连接状态"
         desc={
           cfg.status.reason
             ? cfg.status.reason
             : cfg.status.bot_name
-              ? `机器人：${cfg.status.bot_name} · 已收事件 ${cfg.status.events_received} 条${cfg.status.connected_at ? ` · 连接于 ${timeAgo(cfg.status.connected_at)}` : ""}`
-              : "启用并配置应用凭据后自动建立本地长连接"
+              ? `机器人：${cfg.status.bot_name}${cfg.owner_name ? ` · 已绑定：${cfg.owner_name}` : ""} · 已收事件 ${cfg.status.events_received} 条`
+              : cfg.owner_name
+                ? `已绑定：${cfg.owner_name}`
+                : "扫码创建并开启开关后自动连接"
         }
       >
         <span className={"dot " + stMeta.dot} />
@@ -245,10 +248,28 @@ export function FeishuBotSection() {
         )}
       </Row>
 
+      <label className="fr">
+        <div className="fr-t">
+          启用个人版飞书连接
+          <small>开启后可在飞书单聊或群内 @机器人 派活到本机隔离工作区</small>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          disabled={busy}
+          checked={enabled}
+          onChange={(e) => {
+            const v = e.target.checked;
+            setEnabled(v);
+            save({ enabledOverride: v });
+          }}
+        />
+      </label>
+
       <Row
         stack
-        label="一键扫码创建自建应用（推荐）"
-        desc="手机飞书扫码一步建应用、自动申请最小收发/长连接/卡片回调权限并绑定你为主人，无需手工填表"
+        label="扫码创建并绑定（推荐）"
+        desc="用手机飞书扫码一步建应用、自动开通最小权限并绑定本人为唯一主人"
       >
         <div className="feishu-secret-row">
           <input
@@ -256,7 +277,7 @@ export function FeishuBotSection() {
             aria-label="扫码创建的应用名称"
             value={qrAppName}
             onChange={(e) => setQrAppName(e.target.value)}
-            placeholder="DevPulse 个人派活助手"
+            placeholder="DevPulse 个人助手"
             disabled={!!qr}
           />
           <Select
@@ -267,7 +288,7 @@ export function FeishuBotSection() {
           />
           {!qr ? (
             <button className="btn small primary" disabled={busy} onClick={beginQr}>
-              扫码创建应用
+              扫码创建并绑定
             </button>
           ) : (
             <button className="btn small" onClick={cancelQr}>取消扫码</button>
@@ -284,7 +305,7 @@ export function FeishuBotSection() {
             <div className="feishu-qr-meta">
               <b>{qrStatusText || "等待扫码…"}</b>
               <p className="muted small">
-                扫码人将自动成为本机派活主人；若企业要求管理员审批，审批通过后本地长连接会自动连上并发送首条欢迎卡片。
+                扫码人将自动绑定为本机主人；若企业要求审批，审批通过后长连接会自动上线。
               </p>
               <div className="feishu-secret-row">
                 <button className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
@@ -299,83 +320,67 @@ export function FeishuBotSection() {
         )}
       </Row>
 
-      <label className="fr">
-        <div className="fr-t">
-          启用本机长连接派活
-          <small>支持单聊直接发消息、群聊 @机器人 或引用回复机器人卡片派活；支持 #项目名、/new、/stop、/projects、/tasks</small>
-        </div>
-        <input
-          type="checkbox"
-          className="switch"
-          checked={enabled}
-          onChange={(e) => setEnabled(e.target.checked)}
-        />
-      </label>
-
-      <Row label="默认派活项目" desc="未在消息中写 #项目名 时默认落入的项目">
-        <Select
-          label="默认派活项目"
-          value={defaultProjectId}
-          onChange={setDefaultProjectId}
-          options={projectOptions}
-        />
-      </Row>
-
-      <Row
-        label="已绑定主人"
-        desc={
-          cfg.owner_open_id
-            ? `open_id：${cfg.owner_open_id}（审批按钮仅认主人）`
-            : "手动配置应用时，可生成 6 位认领码并在飞书单聊发送 pair <认领码>"
-        }
-      >
-        {cfg.owner_open_id ? (
-          <>
-            <span className="dot dot-ok" />
-            <b>{cfg.owner_name || cfg.owner_open_id}</b>
-            <button className="link danger" disabled={busy} onClick={unbindOwner}>解绑</button>
-          </>
-        ) : (
-          <button className="btn small" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={genPairing}>
-            生成 6 位认领码
-          </button>
-        )}
-      </Row>
-
-      {cfg.pairing && !cfg.owner_open_id && (
-        <Row label="待认领口令" desc="仅存内存、1 小时有效、输错 5 次锁定；请在飞书单聊发给机器人">
-          <code className="feishu-uri">{cfg.pairing.command_hint}</code>
-          <button className="btn small" onClick={() => copy(cfg.pairing!.command_hint, "认领口令")}>
-            <Icon name="copy" size={13} />复制
-          </button>
-        </Row>
-      )}
-
-      <label className="fr">
-        <div className="fr-t">
-          允许群内其他成员派活
-          <small>默认关闭（仅主人可派活）；即使开启，敏感命令/文件审批按钮仍仅认主人</small>
-        </div>
-        <input
-          type="checkbox"
-          className="switch"
-          checked={allowOthers}
-          onChange={(e) => setAllowOthers(e.target.checked)}
-        />
-      </label>
-
-      <Row label="手动配置 / 备用凭据" desc="受限企业或国际版 Lark 可展开手动填写 App ID / App Secret 与查看批量导入权限清单">
+      <Row label="高级设置（App ID / Secret / 派活策略）" desc="受限企业手动填凭据、认领码或调整默认项目时展开">
         <button className="btn small" aria-expanded={showManual} onClick={() => setShowManual(!showManual)}>
-          {showManual ? "收起手动配置" : "展开手动配置"}
-        </button>
-        <button className="btn small primary" disabled={busy} onClick={() => save()}>
-          {busy ? "保存中…" : "保存派活设置"}
+          {showManual ? "收起高级设置" : "展开高级设置"}
         </button>
       </Row>
 
       {showManual && (
         <>
-          <Row stack label="机器人 App ID" desc="可与飞书文档使用同一自建应用，也可单独建应用">
+          <Row label="默认派活项目" desc="未在消息中写 #项目名 时默认落入的项目">
+            <Select
+              label="默认派活项目"
+              value={defaultProjectId}
+              onChange={setDefaultProjectId}
+              options={projectOptions}
+            />
+          </Row>
+
+          <Row
+            label="已绑定主人"
+            desc={
+              cfg.owner_open_id
+                ? `open_id：${cfg.owner_open_id}（审批按钮仅认主人）`
+                : "手动配置应用时，可生成 6 位认领码并在飞书单聊发送 pair <认领码>"
+            }
+          >
+            {cfg.owner_open_id ? (
+              <>
+                <span className="dot dot-ok" />
+                <b>{cfg.owner_name || cfg.owner_open_id}</b>
+                <button className="link danger" disabled={busy} onClick={unbindOwner}>解绑</button>
+              </>
+            ) : (
+              <button className="btn small" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={genPairing}>
+                生成 6 位认领码
+              </button>
+            )}
+          </Row>
+
+          {cfg.pairing && !cfg.owner_open_id && (
+            <Row label="待认领口令" desc="仅存内存、1 小时有效、输错 5 次锁定；请在飞书单聊发给机器人">
+              <code className="feishu-uri">{cfg.pairing.command_hint}</code>
+              <button className="btn small" onClick={() => copy(cfg.pairing!.command_hint, "认领口令")}>
+                <Icon name="copy" size={13} />复制
+              </button>
+            </Row>
+          )}
+
+          <label className="fr">
+            <div className="fr-t">
+              允许群内其他成员派活
+              <small>默认关闭（仅主人可派活）；敏感命令/文件审批按钮仍仅认主人</small>
+            </div>
+            <input
+              type="checkbox"
+              className="switch"
+              checked={allowOthers}
+              onChange={(e) => setAllowOthers(e.target.checked)}
+            />
+          </label>
+
+          <Row stack label="机器人 App ID" desc="手工建应用或复用文档应用时填写">
             <div className="feishu-secret-row">
               <input
                 className="input"
@@ -419,9 +424,9 @@ export function FeishuBotSection() {
               >
                 <Icon name="copy" size={13} />复制权限 JSON
               </button>
-              <span className="small muted">
-                事件：{cfg.manual_guide.events.join("、")} · 回调：{cfg.manual_guide.callbacks.join("、")}
-              </span>
+              <button className="btn small primary" disabled={busy} onClick={() => save()}>
+                {busy ? "保存中…" : "保存高级设置"}
+              </button>
             </div>
           </Row>
         </>

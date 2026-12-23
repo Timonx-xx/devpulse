@@ -154,10 +154,6 @@ pub fn load_team_meta(db: &Connection) -> rusqlite::Result<(String, String)> {
     })
 }
 
-pub fn has_any_active_projects(db: &Connection) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM hub_projects WHERE archived_at IS NULL)", [], |r| r.get(0))
-}
-
 /// 资产访问硬边界：项目必须存在且未归档，并且为 `team` 可见或用户在 `hub_project_members` 中。
 /// 注意：即使是 Hub 管理员，也不自动获得未加入的 `private` 项目资产读写权。
 pub fn can_access_project(db: &Connection, user_id: &str, project_id: &str) -> rusqlite::Result<bool> {

@@ -10,12 +10,12 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use devpulse_core::feishu::{FeishuDocKind, FeishuDocType, FeishuItemSource, build_item_source_url, parse_feishu_url};
+use devpulse_core::feishu::{FeishuBinding, FeishuDocKind, FeishuDocType, FeishuItemSource, build_item_source_url, parse_feishu_url};
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_feishu::api::{FeishuApiError, FeishuBotApi};
 use devpulse_feishu::parser::{
-    BitableSchemaHint, HubFeishuSourceItem, collect_comment_open_ids, harvest_bitable_users,
-    parse_hub_bitable_records, parse_hub_comments,
+    BitableSchemaHint, HubFeishuSourceItem, collect_comment_open_ids, collect_docx_open_ids, harvest_bitable_users,
+    parse_docx_blocks, parse_hub_bitable_records, parse_hub_comments,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -504,7 +504,7 @@ pub struct SyncSummary {
     pub last_capsule_no: Option<i64>,
 }
 
-/// 从飞书 Open API 拉取指定绑定源并幂等写入项目胶囊 / 待认领池。
+/// 从飞书 Open API 拉取指定绑定源并幂等写入项目胶囊 / 待认领池，同时沉淀 `@feishu/*.md` 至项目共享知识库。
 pub async fn sync_binding_with_api(
     hub: &Hub,
     binding: &BindingRecord,
@@ -512,7 +512,7 @@ pub async fn sync_binding_with_api(
 ) -> Result<SyncSummary, ApiError> {
     let res = fetch_binding_source_items(hub, binding, api).await;
     match res {
-        Ok((resolved_app_token, items)) => {
+        Ok((resolved_app_token, items, kb_markdown)) => {
             let summary = apply_source_items(
                 hub,
                 &binding.project_id,
@@ -521,6 +521,17 @@ pub async fn sync_binding_with_api(
                 &resolved_app_token,
                 &items,
             )?;
+            if !kb_markdown.trim().is_empty() {
+                let _ = crate::kb::upsert_feishu_kb_digest(
+                    hub,
+                    &binding.project_id,
+                    &resolved_app_token,
+                    &binding.title,
+                    &binding.doc_url,
+                    &binding.kind,
+                    &kb_markdown,
+                );
+            }
             let now = now_ms();
             let _ = hub.db().execute(
                 "UPDATE hub_feishu_bindings SET last_synced_at=?1, last_error=NULL, updated_at=?1 WHERE id=?2",
@@ -543,7 +554,7 @@ async fn fetch_binding_source_items(
     hub: &Hub,
     binding: &BindingRecord,
     api: &FeishuBotApi,
-) -> Result<(String, Vec<HubFeishuSourceItem>), ApiError> {
+) -> Result<(String, Vec<HubFeishuSourceItem>, String), ApiError> {
     let mut doc_type = FeishuDocType::parse(&binding.doc_type).unwrap_or(FeishuDocType::Docx);
     let mut token = binding.doc_token.clone();
 
@@ -575,6 +586,7 @@ async fn fetch_binding_source_items(
     };
 
     let mut items = Vec::new();
+    let mut kb_sections: Vec<String> = Vec::new();
     match doc_type {
         FeishuDocType::Bitable => {
             let tables: Vec<(String, String)> = if !binding.table_id.is_empty() {
@@ -596,7 +608,7 @@ async fn fetch_binding_source_items(
                     .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("读取多维表记录失败：{e}")))?;
                 let mut unresolved = HashSet::new();
                 harvest_bitable_users(&records, &mut user_names, &mut unresolved);
-                items.extend(parse_hub_bitable_records(
+                let parsed_items = parse_hub_bitable_records(
                     &binding.doc_url,
                     &token,
                     &tid,
@@ -604,7 +616,22 @@ async fn fetch_binding_source_items(
                     &field_names,
                     &records,
                     &user_names,
-                ));
+                );
+                if !parsed_items.is_empty() {
+                    let mut md = format!("## 子表：{tname}\n\n| 标题 | 状态 | 负责人 | 优先级 |\n| --- | --- | --- | --- |\n");
+                    for it in parsed_items.iter().take(200) {
+                        let esc = |s: &str| s.replace('|', "\\|").replace('\n', " ");
+                        md.push_str(&format!(
+                            "| {} | {} | {} | {} |\n",
+                            esc(&it.title),
+                            esc(it.feishu_status.as_deref().unwrap_or("-")),
+                            esc(it.assignee_name.as_deref().unwrap_or("待认领")),
+                            esc(it.priority.as_deref().unwrap_or("-")),
+                        ));
+                    }
+                    kb_sections.push(md);
+                }
+                items.extend(parsed_items);
             }
             if let Ok(comments) = api.list_drive_comments(&token, "bitable").await {
                 let mut oids = HashSet::new();
@@ -626,6 +653,45 @@ async fn fetch_binding_source_items(
             }
         }
         FeishuDocType::Docx | FeishuDocType::Sheet | FeishuDocType::Wiki => {
+            if doc_type == FeishuDocType::Docx
+                && let Ok(blocks) = api.list_docx_blocks(&token).await
+                && !blocks.is_empty()
+            {
+                let mut oids = HashSet::new();
+                collect_docx_open_ids(&blocks, &mut oids);
+                for oid in oids {
+                    if !user_names.contains_key(&oid)
+                        && let Some(n) = api.resolve_member_name(None, &oid).await
+                    {
+                        user_names.insert(oid, n);
+                    }
+                }
+                let syn_binding = FeishuBinding {
+                    id: binding.id.clone(),
+                    project_id: binding.project_id.clone(),
+                    doc_url: binding.doc_url.clone(),
+                    doc_type: FeishuDocType::Docx,
+                    doc_token: token.clone(),
+                    table_id: None,
+                    view_id: None,
+                    kind: FeishuDocKind::parse(&binding.kind).unwrap_or(FeishuDocKind::Doc),
+                    title: binding.title.clone(),
+                    tables: Vec::new(),
+                    sync_to_kb: true,
+                    kb_path: None,
+                    poll_enabled: true,
+                    last_polled_at: None,
+                    last_synced_at: None,
+                    last_revision: None,
+                    last_error: None,
+                    created_at: binding.created_at,
+                    updated_at: binding.updated_at,
+                };
+                let (_doc_items, md) = parse_docx_blocks(&syn_binding, None, None, &user_names, &blocks);
+                if !md.trim().is_empty() {
+                    kb_sections.push(md);
+                }
+            }
             let file_type = match doc_type {
                 FeishuDocType::Sheet => "sheet",
                 _ => "docx",
@@ -653,7 +719,7 @@ async fn fetch_binding_source_items(
         }
     }
 
-    Ok((token, items))
+    Ok((token, items, kb_sections.join("\n\n")))
 }
 
 fn resolve_authorized_assignee(

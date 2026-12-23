@@ -1099,6 +1099,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
   const [reply, setReply] = useState("");
   const [claiming, setClaiming] = useState(false);
+  const [distilling, setDistilling] = useState(false);
   const [manualProjectId, setManualProjectId] = useState<string>("");
   const projects = useStore(scopedProjectsOf);
 
@@ -1192,6 +1193,28 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
     }
   };
 
+  const distillToKb = async () => {
+    if (!spaceId || distilling) return;
+    const summary = await promptDialog("沉淀为项目知识词条（可选补充排障结论/根因）", "");
+    if (summary === null) return;
+    setDistilling(true);
+    try {
+      const res = await api.hub(
+        "POST",
+        `/api/capsules/${id}/distill`,
+        { category: "pitfall", summary: summary.trim() || undefined },
+        spaceId,
+      );
+      await api.hubKbPull(spaceId, c.project_id ?? null).catch(() => {});
+      toast("已沉淀至项目共享知识库", res?.entry?.path ?? `@capsules/H-${c.no}.md`, "success");
+      load();
+    } catch (e) {
+      toastError(e, "沉淀知识词条失败");
+    } finally {
+      setDistilling(false);
+    }
+  };
+
   const bindLocalProject = async () => {
     const pid = await addProjectFlow();
     if (pid) setManualProjectId(pid);
@@ -1280,6 +1303,11 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
           </>
         )}
         {isReceiver && c.status === "accepted" && <button className="btn primary small" onClick={() => setStatus("done")}>标记完成</button>}
+        {c.project_id && ["accepted", "done"].includes(c.status) && (
+          <button className="btn small" disabled={distilling} onClick={distillToKb}>
+            <Icon name="book" size={13} />{distilling ? "沉淀中…" : "沉淀为知识词条"}
+          </button>
+        )}
         {c.from_user === me?.id && ["done", "declined"].includes(c.status) && <button className="btn small" onClick={() => setStatus("open")}>重新打开</button>}
       </div>
 

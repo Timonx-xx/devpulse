@@ -1172,13 +1172,14 @@ impl FeishuService {
             title = v.pointer("/data/app/name").and_then(Value::as_str).map(str::to_string);
         }
 
-        // 分页枚举 Base 全部子表（最多 5 页 / 500 张表）
+        // 完整分页枚举 Base 全部子表（支持任意多张子表，防游标死循环）
         let mut table_metas: Vec<(String, String)> = Vec::new();
         let mut page_token: Option<String> = None;
-        for page in 0..5 {
+        let mut seen_table_cursors: HashSet<String> = HashSet::new();
+        for page in 0..MAX_BITABLE_TABLE_PAGES {
             let mut url = format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables?page_size=100");
             if let Some(pt) = page_token.as_deref() {
-                url.push_str(&format!("&page_token={pt}"));
+                url.push_str(&format!("&page_token={}", url_encode(pt)));
             }
             match self.http.get(&url).bearer_auth(token).send().await {
                 Ok(resp) => match parse_feishu_json(resp).await {
@@ -1201,7 +1202,7 @@ impl FeishuService {
                         }
                         let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
                         page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-                        if !next_page(page, has_more, page_token.as_deref())? {
+                        if !next_page_bounded(page, MAX_BITABLE_TABLE_PAGES, has_more, page_token.as_deref(), &mut seen_table_cursors)? {
                             break;
                         }
                     }
@@ -1235,35 +1236,58 @@ impl FeishuService {
 
         let mut out = Vec::new();
         let mut first_err: Option<String> = None;
+        // 按子表逐表完整游标分页拉取（page_size=500，支持超大表与多子表，遇限流自动短暂退避重试）
         for (tid, tname) in table_metas {
             let mut fields = Vec::new();
-            if let Ok(resp) = self
-                .http
-                .get(format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/fields?page_size=100"))
-                .bearer_auth(token)
-                .send()
-                .await
-                && let Ok(v) = parse_feishu_json(resp).await
-                && let Some(items) = v.pointer("/data/items").and_then(Value::as_array)
-            {
-                for f in items {
-                    if let Some(n) = f.get("field_name").and_then(Value::as_str) {
-                        fields.push(n.to_string());
+            let mut field_page: Option<String> = None;
+            let mut seen_field_cursors: HashSet<String> = HashSet::new();
+            for page in 0..MAX_BITABLE_FIELD_PAGES {
+                let mut f_url = format!("{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/fields?page_size=100");
+                if let Some(pt) = field_page.as_deref() {
+                    f_url.push_str(&format!("&page_token={}", url_encode(pt)));
+                }
+                if let Ok(resp) = self.http.get(&f_url).bearer_auth(token).send().await
+                    && let Ok(v) = parse_feishu_json(resp).await
+                {
+                    if let Some(items) = v.pointer("/data/items").and_then(Value::as_array) {
+                        for f in items {
+                            if let Some(n) = f.get("field_name").and_then(Value::as_str) {
+                                fields.push(n.to_string());
+                            }
+                        }
                     }
+                    let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
+                    field_page = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
+                    if !matches!(
+                        next_page_bounded(page, MAX_BITABLE_FIELD_PAGES, has_more, field_page.as_deref(), &mut seen_field_cursors),
+                        Ok(true)
+                    ) {
+                        break;
+                    }
+                } else {
+                    break;
                 }
             }
 
             let mut records = Vec::new();
             let mut rec_page: Option<String> = None;
+            let mut seen_rec_cursors: HashSet<String> = HashSet::new();
             let mut table_failed = false;
-            for page in 0..5 {
+            for page in 0..MAX_BITABLE_RECORD_PAGES {
                 let mut url = format!(
-                    "{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100&user_id_type=open_id&automatic_fields=true"
+                    "{api_base}/open-apis/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=500&user_id_type=open_id&automatic_fields=true"
                 );
                 if let Some(pt) = rec_page.as_deref() {
-                    url.push_str(&format!("&page_token={pt}"));
+                    url.push_str(&format!("&page_token={}", url_encode(pt)));
                 }
-                let resp = match self.http.get(&url).bearer_auth(token).send().await {
+                let mut resp_res = self.http.get(&url).bearer_auth(token).send().await;
+                if let Ok(ref r) = resp_res
+                    && r.status().as_u16() == 429
+                {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    resp_res = self.http.get(&url).bearer_auth(token).send().await;
+                }
+                let resp = match resp_res {
                     Ok(r) => r,
                     Err(e) => {
                         if first_err.is_none() {
@@ -1280,7 +1304,13 @@ impl FeishuService {
                         }
                         let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
                         rec_page = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-                        if !next_page(page, has_more, rec_page.as_deref())? {
+                        if !next_page_bounded(
+                            page,
+                            MAX_BITABLE_RECORD_PAGES,
+                            has_more,
+                            rec_page.as_deref(),
+                            &mut seen_rec_cursors,
+                        )? {
                             break;
                         }
                     }
@@ -1333,10 +1363,11 @@ impl FeishuService {
 
         let mut blocks = Vec::new();
         let mut page_token: Option<String> = None;
-        for page in 0..5 {
-            let mut url = format!("{api_base}/open-apis/docx/v1/documents/{document_id}/blocks?page_size=200&user_id_type=open_id");
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        for page in 0..MAX_DOCX_BLOCK_PAGES {
+            let mut url = format!("{api_base}/open-apis/docx/v1/documents/{document_id}/blocks?page_size=500&user_id_type=open_id");
             if let Some(pt) = page_token.as_deref() {
-                url.push_str(&format!("&page_token={pt}"));
+                url.push_str(&format!("&page_token={}", url_encode(pt)));
             }
             let resp = self
                 .http
@@ -1351,7 +1382,7 @@ impl FeishuService {
             }
             let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
             page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-            if !next_page(page, has_more, page_token.as_deref())? {
+            if !next_page_bounded(page, MAX_DOCX_BLOCK_PAGES, has_more, page_token.as_deref(), &mut seen_cursors)? {
                 break;
             }
         }
@@ -1455,12 +1486,13 @@ impl FeishuService {
     ) -> Result<Vec<Value>, String> {
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
-        for page in 0..5 {
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        for page in 0..MAX_COMMENT_PAGES {
             let mut url = format!(
-                "{api_base}/open-apis/drive/v1/files/{file_token}/comments?file_type={file_type}&is_whole=false&user_id_type=open_id&page_size=50"
+                "{api_base}/open-apis/drive/v1/files/{file_token}/comments?file_type={file_type}&is_whole=false&user_id_type=open_id&page_size=100"
             );
             if let Some(pt) = page_token.as_deref() {
-                url.push_str(&format!("&page_token={pt}"));
+                url.push_str(&format!("&page_token={}", url_encode(pt)));
             }
             let resp = self
                 .http
@@ -1475,7 +1507,7 @@ impl FeishuService {
             }
             let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
             page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
-            if !next_page(page, has_more, page_token.as_deref())? {
+            if !next_page_bounded(page, MAX_COMMENT_PAGES, has_more, page_token.as_deref(), &mut seen_cursors)? {
                 break;
             }
         }
@@ -1483,24 +1515,125 @@ impl FeishuService {
     }
 }
 
-fn next_page(page: usize, more: bool, cursor: Option<&str>) -> Result<bool, String> {
+const MAX_BITABLE_TABLE_PAGES: usize = 30;
+const MAX_BITABLE_FIELD_PAGES: usize = 20;
+const MAX_BITABLE_RECORD_PAGES: usize = 100;
+const MAX_DOCX_BLOCK_PAGES: usize = 60;
+const MAX_COMMENT_PAGES: usize = 50;
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn next_page_bounded(
+    page: usize,
+    max_pages: usize,
+    more: bool,
+    cursor: Option<&str>,
+    seen: &mut HashSet<String>,
+) -> Result<bool, String> {
     if !more {
         return Ok(false);
     }
-    if page >= 4 {
-        return Err("飞书数据超过 5 页同步上限，请缩小范围后重试".into());
-    }
-    if cursor.is_none_or(str::is_empty) {
+    let Some(tok) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err("飞书分页缺少游标".into());
+    };
+    if !seen.insert(tok.to_string()) {
+        // 服务端返回重复游标时优雅结束，防止死循环
+        return Ok(false);
+    }
+    if page + 1 >= max_pages {
+        return Err(format!("飞书数据超过安全分页上限（{max_pages} 页）"));
     }
     Ok(true)
 }
 
 #[test]
-fn pagination_never_reports_truncated_success() {
-    assert_eq!(next_page(4, false, None), Ok(false));
-    assert!(next_page(4, true, Some("more")).is_err());
-    assert!(next_page(1, true, None).is_err());
+fn pagination_supports_over_5_pages_and_guards_cycles() {
+    let mut seen = HashSet::new();
+    for p in 0..8 {
+        let tok = format!("pt_{p}");
+        assert_eq!(next_page_bounded(p, MAX_BITABLE_RECORD_PAGES, true, Some(&tok), &mut seen), Ok(true));
+    }
+    // 重复游标不死循环、直接收敛结束
+    assert_eq!(next_page_bounded(8, MAX_BITABLE_RECORD_PAGES, true, Some("pt_3"), &mut seen), Ok(false));
+    // 缺失游标明确报错
+    assert!(next_page_bounded(1, MAX_BITABLE_RECORD_PAGES, true, None, &mut seen).is_err());
+    // 无更多页直接结束
+    assert_eq!(next_page_bounded(99, MAX_BITABLE_RECORD_PAGES, false, None, &mut seen), Ok(false));
+}
+
+#[tokio::test]
+async fn bitable_sync_handles_9_subtables_and_7_pages_without_5_page_error() {
+    use axum::{Router, extract::{Path as AxumPath, Query as AxumQuery}, routing::get};
+    #[derive(serde::Deserialize, Default)]
+    struct Pq {
+        #[serde(default)]
+        page_token: Option<String>,
+    }
+    let app = Router::new()
+        .route("/open-apis/bitable/v1/apps/{app}", get(|| async {
+            axum::Json(json!({"code": 0, "data": {"app": {"name": "灵光 Buglist"}}}))
+        }))
+        .route("/open-apis/bitable/v1/apps/{app}/tables", get(|| async {
+            let items: Vec<Value> = (1..=9)
+                .map(|i| json!({"table_id": format!("tbl_{i}"), "name": format!("子表{i}")}))
+                .collect();
+            axum::Json(json!({"code": 0, "data": {"has_more": false, "items": items}}))
+        }))
+        .route("/open-apis/bitable/v1/apps/{app}/tables/{tid}/fields", get(|| async {
+            axum::Json(json!({"code": 0, "data": {"has_more": false, "items": [{"field_name": "标题"}]}}))
+        }))
+        .route(
+            "/open-apis/bitable/v1/apps/{app}/tables/{tid}/records",
+            get(|AxumPath((_app, tid)): AxumPath<(String, String)>, AxumQuery(q): AxumQuery<Pq>| async move {
+                // 第 1 张子表模拟 7 页（突破旧 5 页上限），其余 8 张子表各 1 页
+                if tid == "tbl_1" {
+                    let cur: usize = q.page_token.as_deref().and_then(|s| s.strip_prefix("p")).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let has_more = cur < 6;
+                    let next = has_more.then(|| format!("p{}", cur + 1));
+                    return axum::Json(json!({
+                        "code": 0,
+                        "data": {
+                            "has_more": has_more,
+                            "page_token": next,
+                            "items": [{"record_id": format!("r_{tid}_{cur}"), "fields": {"标题": format!("缺陷 {cur}")}}]
+                        }
+                    }));
+                }
+                axum::Json(json!({
+                    "code": 0,
+                    "data": {
+                        "has_more": false,
+                        "items": [{"record_id": format!("r_{tid}_0"), "fields": {"标题": format!("{tid} 问题")}}]
+                    }
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let svc = FeishuService::new(store, dir.path().to_path_buf());
+    let (title, tables) = svc
+        .fetch_bitable_all_tables(&format!("http://{addr}"), "tok", "AppLG", None)
+        .await
+        .unwrap();
+    assert_eq!(title.as_deref(), Some("灵光 Buglist"));
+    assert_eq!(tables.len(), 9);
+    assert_eq!(tables[0].records.len(), 7);
+    assert_eq!(tables.iter().map(|t| t.records.len()).sum::<usize>(), 15);
+    srv.abort();
 }
 
 struct FetchedBitableTable {

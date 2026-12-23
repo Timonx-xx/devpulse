@@ -78,6 +78,7 @@ function loadSavedModel(): ModelChoice {
 export function KbQaPanel({
   projectId,
   projectName,
+  extraProjectIds = [],
   entries = [],
   currentEntry,
   focusTick,
@@ -86,6 +87,7 @@ export function KbQaPanel({
 }: {
   projectId: string;
   projectName: string;
+  extraProjectIds?: string[];
   entries?: KbEntry[];
   currentEntry?: KbEntry;
   focusTick?: number;
@@ -284,6 +286,7 @@ export function KbQaPanel({
   }, [messages]);
 
   // 实时预览默认推荐附带的知识库条目
+  const extraKey = extraProjectIds.join(",");
   const focusPath = includeCurrent && currentEntry ? currentEntry.path : null;
   useEffect(() => {
     if (!projectId) return;
@@ -291,7 +294,7 @@ export function KbQaPanel({
     const q = question.trim() || "项目概览";
     const t = setTimeout(() => {
       api
-        .kbQaPreview(projectId, q, focusPath)
+        .kbQaPreview(projectId, q, focusPath, extraProjectIds.length ? extraProjectIds : undefined)
         .then((ctx) => {
           if (off) return;
           previewQueryRef.current = question.trim();
@@ -303,7 +306,7 @@ export function KbQaPanel({
       off = true;
       clearTimeout(t);
     };
-  }, [projectId, question, focusPath, entries.length]);
+  }, [projectId, question, focusPath, entries.length, extraKey]);
 
   // 发送前可编辑的最终附带文档清单（默认推荐 - 用户删除 + 用户手动勾选）
   const entryByPath = useMemo(() => new Map(entries.map((e) => [e.path, e])), [entries]);
@@ -522,6 +525,7 @@ export function KbQaPanel({
     try {
       const res = await api.kbQaAsk({
         project_id: projectId,
+        extra_project_ids: extraProjectIds.length ? extraProjectIds : undefined,
         agent,
         model: chosenModel,
         effort: chosenEffort,

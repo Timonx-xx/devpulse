@@ -120,8 +120,28 @@ export interface HubSpaceState {
   name: string;
   url: string;
   connected: boolean;
-  share_tasks: boolean;
   user: any;
+}
+export interface TeamActivityItem {
+  id: string;
+  kind: "capsule" | "claim" | "intake" | "pool" | "kb" | string;
+  ref_id: string;
+  badge: string;
+  title: string;
+  summary: string;
+  status: string;
+  actor_name: string;
+  project_id: string | null;
+  project_name: string | null;
+  source_url: string | null;
+  at: number;
+}
+export interface HubKbSyncReport {
+  created: number;
+  updated: number;
+  unchanged: number;
+  pruned: number;
+  blocked_sensitive: string[];
 }
 export interface HubStreamStatus {
   space_id: string;
@@ -320,7 +340,6 @@ export interface HubState {
   space_id?: string | null;
   team_id?: string | null;
   name?: string | null;
-  share_tasks: boolean;
   url: string | null;
   connected: boolean;
   user: any;
@@ -702,11 +721,15 @@ export const api = {
   addProject: (path: string, spaceId?: string | null) => invoke<ProjectView>("add_project", { path, spaceId: spaceId ?? null }),
   bindProjectPath: (projectId: string, path: string) => invoke<ProjectView>("bind_project_path", { projectId, path }),
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
-  projectDocs: (id: string) => invoke<DocsState>("project_docs", { id }),
-  readDoc: (id: string, path: string) => invoke<string>("read_doc", { id, path }),
+  projectDocs: (id: string, extraProjectIds?: string[]) =>
+    invoke<DocsState>("project_docs", { id, extraProjectIds: extraProjectIds ?? null }),
+  readDoc: (id: string, path: string, extraProjectIds?: string[]) =>
+    invoke<string>("read_doc", { id, path, extraProjectIds: extraProjectIds ?? null }),
   kbApifox: (id: string, project: string | null) => invoke<number>("kb_apifox", { id, project }),
-  kbList: (id: string) => invoke<KbEntry[]>("kb_list", { id }),
-  kbSearch: (id: string, query: string) => invoke<KbHit[]>("kb_search", { id, query }),
+  kbList: (id: string, extraProjectIds?: string[]) =>
+    invoke<KbEntry[]>("kb_list", { id, extraProjectIds: extraProjectIds ?? null }),
+  kbSearch: (id: string, query: string, extraProjectIds?: string[]) =>
+    invoke<KbHit[]>("kb_search", { id, query, extraProjectIds: extraProjectIds ?? null }),
   kbMatch: (id: string, prompt: string) => invoke<KbEntry[]>("kb_match", { id, prompt }),
   kbCreate: (id: string, m: { category: string; title: string; tags: string[]; covers: string[]; target_root?: string | null }) =>
     invoke<string>("kb_create", { id, category: m.category, title: m.title, tags: m.tags, covers: m.covers, targetRoot: m.target_root ?? null }),
@@ -714,10 +737,10 @@ export const api = {
   kbMeta: (id: string, path: string, m: { category: string; tags: string[]; covers: string[] }) => invoke<void>("kb_meta", { id, path, ...m }),
   kbVerify: (id: string, path: string) => invoke<void>("kb_verify", { id, path }),
   kbQaAgents: () => invoke<QaAgentInfo[]>("kb_qa_agents"),
-  kbQaPreview: (id: string, question: string, focusPath?: string | null) =>
-    invoke<KbQaContext>("kb_qa_preview", { id, question, focusPath: focusPath ?? null }),
+  kbQaPreview: (id: string, question: string, focusPath?: string | null, extraProjectIds?: string[]) =>
+    invoke<KbQaContext>("kb_qa_preview", { id, question, focusPath: focusPath ?? null, extraProjectIds: extraProjectIds ?? null }),
   kbQaAsk: (req: {
-    project_id: string; agent: string; model?: string | null; effort?: string | null;
+    project_id: string; extra_project_ids?: string[]; agent: string; model?: string | null; effort?: string | null;
     question: string; focus_path?: string | null;
     selected_paths?: string[] | null; manual_paths?: string[];
     history?: { question: string; answer: string }[];
@@ -772,8 +795,10 @@ export const api = {
   syncNow: () => invoke<SyncReport | null>("sync_now"),
   hubSpaces: () => invoke<HubSpaceState[]>("hub_spaces"),
   hubStreamStatus: () => invoke<HubStreamStatus[]>("hub_stream_status"),
-  hubShareTasks: (enabled: boolean, spaceId?: string | null) =>
-    invoke<void>("hub_share_tasks", { enabled, spaceId: spaceId ?? null }),
+  hubKbPull: (spaceId: string, hubProjectId?: string | null) =>
+    invoke<{ ok?: boolean; pulled: number }>("hub_kb_pull", { spaceId, hubProjectId: hubProjectId ?? null }),
+  hubKbPush: (projectId: string) =>
+    invoke<{ ok: boolean; report: HubKbSyncReport }>("hub_kb_push", { projectId }),
   hubState: (spaceId?: string | null) => invoke<HubState>("hub_state", { spaceId: spaceId ?? null }),
   hubAuth: (url: string, kind: string, body: Record<string, unknown>) =>
     invoke<HubSpaceState>("hub_auth", { url, kind, body }),

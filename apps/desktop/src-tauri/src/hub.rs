@@ -1,11 +1,11 @@
 //! 自托管团队中心（devpulse-hub）多中心连接池（HubPool）：
 //! - 一人多团队：每个已连接 Team Space 独立维护 Hub URL、加密令牌（按 `space_id` 索引）、
-//!   任务同步开关、后台任务状态上报与飞书派活领取；
-//! - 项目资产硬隔离：任务状态同步严格按 `(space_id, hub_project_id)` 过滤，
-//!   个人空间私仓任务、未纳入团队项目的本机任务与其他团队项目任务绝不上报串流；
+//!   授权项目同步、两级共享知识库本地镜像（`hub-kb/<space_id>/`）与飞书派活领取；
+//! - 零任务监控：绝不上报或同步成员本机个人任务标题与状态，团队协同仅围绕胶囊、待认领池、飞书提单与共享知识库；
 //! - 零配置无损升级：启动时自动将旧单团队 `hub_url / hub_token` 迁移为独立 Team Space。
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use devpulse_core::Store;
 use devpulse_core::model::{ItemKind, NewTask, ProjectView, SpaceKind, TurnStatus};
 use devpulse_runner::feishu::bot::resolve_project;
 use devpulse_runner::feishu::secrets::{HubSessionSecret, SecretVault};
-use devpulse_runner::{DispatchInput, Engine, EngineEvent};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, knowledge};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
@@ -32,7 +32,6 @@ pub struct HubState {
     pub name: Option<String>,
     pub url: Option<String>,
     pub connected: bool,
-    pub share_tasks: bool,
     pub user: Option<Value>,
 }
 
@@ -43,7 +42,6 @@ pub struct HubSpaceState {
     pub name: String,
     pub url: String,
     pub connected: bool,
-    pub share_tasks: bool,
     pub user: Option<Value>,
 }
 
@@ -58,16 +56,16 @@ fn user_meta_key(space_id: &str) -> String {
     format!("hub_user:{space_id}")
 }
 
-fn share_meta_key(space_id: &str) -> String {
-    format!("hub_share_tasks:{space_id}")
+pub fn kb_mirror_root(data_dir: &Path, space_id: &str) -> PathBuf {
+    data_dir.join("hub-kb").join(space_id)
 }
 
-fn sharing_for(s: &Store, space_id: &str) -> bool {
-    s.meta_get(&share_meta_key(space_id))
-        .ok()
-        .flatten()
-        .or_else(|| s.meta_get("hub_share_tasks").ok().flatten())
-        .is_none_or(|v| v == "1")
+pub fn kb_team_dir(data_dir: &Path, space_id: &str) -> PathBuf {
+    kb_mirror_root(data_dir, space_id).join("_team")
+}
+
+pub fn kb_project_dir(data_dir: &Path, space_id: &str, hub_project_id: &str) -> PathBuf {
+    kb_mirror_root(data_dir, space_id).join(hub_project_id)
 }
 
 impl HubClient {
@@ -135,10 +133,7 @@ impl HubClient {
                 }
                 s.meta_set("hub_user", None).map_err(|e| e.to_string())?;
             }
-            if let Some(sh) = s.meta_get("hub_share_tasks").map_err(|e| e.to_string())? {
-                if s.meta_get(&share_meta_key(&space.id)).map_err(|e| e.to_string())?.is_none() {
-                    s.meta_set(&share_meta_key(&space.id), Some(&sh)).map_err(|e| e.to_string())?;
-                }
+            if s.meta_get("hub_share_tasks").map_err(|e| e.to_string())?.is_some() {
                 s.meta_set("hub_share_tasks", None).map_err(|e| e.to_string())?;
             }
             s.meta_set("hub_url", None).map_err(|e| e.to_string())?;
@@ -194,11 +189,6 @@ impl HubClient {
             .map_err(|e| e.to_string())
     }
 
-    pub fn set_share_tasks(&self, s: &mut Store, space_id: &str, enabled: bool) -> Result<(), String> {
-        s.meta_set(&share_meta_key(space_id), Some(if enabled { "1" } else { "0" }))
-            .map_err(|e| e.to_string())
-    }
-
     pub fn list_spaces(&self, s: &Store) -> Vec<HubSpaceState> {
         let spaces = s.list_spaces().unwrap_or_default();
         let vault = self.vault.load().ok();
@@ -227,7 +217,6 @@ impl HubClient {
                     name: sp.name,
                     url,
                     connected,
-                    share_tasks: sharing_for(s, &sp.id),
                     user,
                 })
             })
@@ -258,7 +247,6 @@ impl HubClient {
                 name: None,
                 url: None,
                 connected: false,
-                share_tasks: true,
                 user: None,
             };
         };
@@ -269,7 +257,6 @@ impl HubClient {
                 name: Some(sp.name),
                 url: Some(sp.url),
                 connected: sp.connected,
-                share_tasks: sp.share_tasks,
                 user: sp.user,
             },
             None => HubState {
@@ -278,7 +265,6 @@ impl HubClient {
                 name: None,
                 url: None,
                 connected: false,
-                share_tasks: true,
                 user: None,
             },
         }
@@ -399,52 +385,193 @@ async fn parse(resp: reqwest::Response) -> Result<Value, String> {
     Ok(v)
 }
 
-const MAX_SYNC_TASKS: usize = 500;
+impl HubClient {
+    /// 从 Hub 拉取授权的共享知识库条目，镜像写入 `<data_dir>/hub-kb/<space_id>/`（支持团队公共层与项目隔离层）。
+    pub async fn pull_space_kb(
+        &self,
+        engine: &Engine,
+        space_id: &str,
+        hub_project_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let Some((url, token)) = ({
+            let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            self.token_for(&s, space_id)?
+        }) else {
+            return Ok(json!({ "pulled": 0 }));
+        };
+        let path = match hub_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pid) => format!("/api/kb/entries?include_content=1&project_id={}", url_encode_q(pid)),
+            None => "/api/kb/entries?include_content=1".to_string(),
+        };
+        let resp = self.request(&url, &token, "GET", &path, None).await?;
+        let entries = resp
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let data_dir = engine.data_dir().to_path_buf();
+        let sid = space_id.to_string();
+        let target_pid = hub_project_id.map(str::to_string);
+        let written = tokio::task::spawn_blocking(move || write_kb_mirror(&data_dir, &sid, target_pid.as_deref(), &entries))
+            .await
+            .map_err(|e| e.to_string())??;
+        Ok(json!({ "ok": true, "pulled": written }))
+    }
 
-/// 严格按 `(space_id, hub_project_id)` 构建单个团队空间的任务同步载荷：
-/// 仅包含归属该团队空间、且已绑定有效 `hub_project_id` 的本机非临时、未归档任务；
-/// 个人空间任务、未纳入团队项目的本机任务与其他团队空间任务一律拦截不上报。
-fn build_sync_body_for_space(s: &Store, space_id: &str) -> Result<Value, String> {
-    let projects = s.list_projects_in_space(space_id).map_err(|e| e.to_string())?;
-    let local_tasks = s.list_local_tasks_in_space(space_id).map_err(|e| e.to_string())?;
-    let tasks: Vec<Value> = local_tasks
-        .into_iter()
-        .filter(|t| !t.scratch && t.archived_at.is_none() && t.space_id == space_id)
-        .filter_map(|t| {
-            let pid = t.project_id.as_ref()?;
-            let p = projects.iter().find(|p| &p.project.id == pid && p.project.space_id == space_id)?;
-            let hub_pid = p.project.hub_project_id.as_ref()?;
-            Some(json!({
-                "id": t.id,
-                "title": t.title,
-                "status": t.status,
-                "archived": false,
-                "project_id": hub_pid,
-                "project_name": p.project.name,
-                "project_remote": p.project.remote_url,
-                "last_activity_at": t.last_activity_at,
-            }))
-        })
-        .take(MAX_SYNC_TASKS)
-        .collect();
-    Ok(json!({"device": s.device_id(), "tasks": tasks}))
+    /// 将本机项目已提交至 `HEAD` 的 `docs/` 与 `.ai/` 经脱敏扫描后增量同步到团队中心，随后刷新本地共享镜像。
+    pub async fn push_project_kb(&self, engine: &Engine, local_project_id: &str) -> Result<Value, String> {
+        let (space_id, hub_project_id, local_path, url, token) = {
+            let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            let proj = s.get_project(local_project_id).map_err(|e| e.to_string())?;
+            let hpid = proj
+                .project
+                .hub_project_id
+                .clone()
+                .ok_or_else(|| "该项目未绑定团队项目，无法同步到团队共享知识库".to_string())?;
+            let lp = proj
+                .local_path
+                .map(PathBuf::from)
+                .ok_or_else(|| "该项目在本机尚未绑定检出目录".to_string())?;
+            let (url, token) = self
+                .token_for(&s, &proj.project.space_id)?
+                .ok_or_else(|| "当前团队未连接或令牌已失效".to_string())?;
+            (proj.project.space_id, hpid, lp, url, token)
+        };
+
+        let (git_commit, docs, client_blocked) =
+            tokio::task::spawn_blocking(move || knowledge::collect_committed_repo_kb(&local_path))
+                .await
+                .map_err(|e| e.to_string())??;
+
+        let resp = self
+            .request(
+                &url,
+                &token,
+                "POST",
+                "/api/kb/sync",
+                Some(json!({
+                    "project_id": hub_project_id,
+                    "git_commit": git_commit,
+                    "prune_repo_paths": true,
+                    "entries": docs,
+                })),
+            )
+            .await?;
+
+        let _ = self.pull_space_kb(engine, &space_id, Some(&hub_project_id)).await;
+
+        let mut report = resp.get("report").cloned().unwrap_or_else(|| json!({}));
+        let mut all_blocked = client_blocked;
+        if let Some(arr) = report.get("blocked_sensitive").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    all_blocked.push(s.to_string());
+                }
+            }
+        }
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("blocked_sensitive".into(), json!(all_blocked));
+        }
+        Ok(json!({ "ok": true, "report": report }))
+    }
 }
 
-fn payload_fingerprint(space_id: &str, url: &str, body: &Value) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(space_id.as_bytes());
-    h.update(b"\0");
-    h.update(url.as_bytes());
-    h.update(b"\0");
-    h.update(serde_json::to_vec(body).unwrap_or_default());
-    h.finalize().into()
+fn url_encode_q(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
-/// 本地任务状态变更 500ms 防抖即时同步调度器（取代原 20 秒高频盲轮询）。
-///
-/// 收到 `trigger` 后在 500ms 窗口内合并同一批状态变更，立即按 `(space_id, hub_project_id)` 推送；
-/// 每 60 秒保留一次低频兜底巡检，确保网络恢复或远端项目授权变更后自动对齐。
+fn sanitize_mirror_rel(raw: &str) -> Option<PathBuf> {
+    let clean = raw.trim().replace('\\', "/").trim_start_matches('/').to_string();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut pb = PathBuf::new();
+    for seg in clean.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') {
+            return None;
+        }
+        pb.push(seg);
+    }
+    Some(pb)
+}
+
+fn write_kb_mirror(
+    data_dir: &Path,
+    space_id: &str,
+    only_project_id: Option<&str>,
+    entries: &[Value],
+) -> Result<usize, String> {
+    let team_root = kb_team_dir(data_dir, space_id);
+    let mut expected_by_dir: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+    expected_by_dir.insert(team_root.clone(), HashSet::new());
+    if let Some(pid) = only_project_id {
+        expected_by_dir.insert(kb_project_dir(data_dir, space_id, pid), HashSet::new());
+    }
+
+    let mut written = 0usize;
+    for e in entries {
+        if !e["deleted_at"].is_null() {
+            continue;
+        }
+        let scope = e["scope"].as_str().unwrap_or("");
+        let path_str = e["path"].as_str().unwrap_or("");
+        let Some(rel) = sanitize_mirror_rel(path_str) else {
+            continue;
+        };
+        let Some(content) = e["content"].as_str() else {
+            continue;
+        };
+        let base_dir = if scope == "team" {
+            team_root.clone()
+        } else if let Some(pid) = e["project_id"].as_str().filter(|s| !s.is_empty()) {
+            kb_project_dir(data_dir, space_id, pid)
+        } else {
+            continue;
+        };
+        let full = base_dir.join(&rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("创建共享知识库镜像目录失败：{err}"))?;
+        }
+        let unchanged = std::fs::read_to_string(&full).ok().as_deref() == Some(content);
+        if !unchanged {
+            std::fs::write(&full, content).map_err(|err| format!("写入共享知识库镜像失败：{err}"))?;
+        }
+        expected_by_dir.entry(base_dir).or_default().insert(full);
+        written += 1;
+    }
+
+    for (dir, keep) in expected_by_dir {
+        if dir.is_dir() {
+            prune_stale_mirror_files(&dir, &keep);
+        }
+    }
+    Ok(written)
+}
+
+fn prune_stale_mirror_files(dir: &Path, keep: &HashSet<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            prune_stale_mirror_files(&p, keep);
+            let _ = std::fs::remove_dir(&p);
+        } else if p.is_file() && !keep.contains(&p) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// 团队项目与共享知识库镜像同步调度器（不上传任何本机个人任务标题或运行状态）。
 pub struct HubSyncScheduler {
     engine: Arc<Engine>,
     hub: HubClient,
@@ -452,8 +579,8 @@ pub struct HubSyncScheduler {
     notify: Notify,
 }
 
-const SYNC_DEBOUNCE_MS: u64 = 500;
-const SYNC_SAFETY_SECS: u64 = 60;
+const SYNC_DEBOUNCE_MS: u64 = 300;
+const SYNC_SAFETY_SECS: u64 = 120;
 
 impl HubSyncScheduler {
     pub fn new(engine: Arc<Engine>, hub: HubClient) -> Arc<Self> {
@@ -465,7 +592,7 @@ impl HubSyncScheduler {
         })
     }
 
-    /// 标记某个团队空间（或 `None` 表示全部已连接团队空间）有任务状态变化，触发 500ms 防抖同步。
+    /// 触发指定团队空间（或全部空间）刷新项目授权与共享知识库本地镜像。
     pub fn trigger(&self, space_id: Option<&str>) {
         let mut g = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         match space_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -488,15 +615,12 @@ impl HubSyncScheduler {
     }
 
     async fn run_loop(&self, debounce: Duration, safety: Duration) {
-        let mut last_sent: HashMap<String, [u8; 32]> = HashMap::new();
-        let mut last_proj_sync: HashMap<String, Instant> = HashMap::new();
-        // 启动后很快做一次初始同步
+        let mut last_sync: HashMap<String, Instant> = HashMap::new();
         self.trigger(None);
 
         loop {
             let triggered = tokio::select! {
                 _ = self.notify.notified() => {
-                    // 500ms 防抖窗口：吸收短时间内的连续任务/回合状态更新
                     tokio::time::sleep(debounce).await;
                     true
                 }
@@ -509,61 +633,26 @@ impl HubSyncScheduler {
             };
             let sync_all = !triggered || requested.contains("*") || requested.is_empty();
 
-            let connected_spaces: Vec<(String, String, String, bool)> = {
+            let connected_spaces: Vec<String> = {
                 let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
                 self.hub
                     .list_spaces(&s)
                     .into_iter()
                     .filter(|sp| sp.connected)
-                    .filter_map(|sp| {
-                        let (url, token) = self.hub.token_for(&s, &sp.space_id).ok().flatten()?;
-                        Some((sp.space_id, url, token, sp.share_tasks))
-                    })
+                    .map(|sp| sp.space_id)
                     .collect()
             };
 
-            let live_ids: HashSet<String> = connected_spaces.iter().map(|x| x.0.clone()).collect();
-            last_sent.retain(|k, _| live_ids.contains(k));
-            last_proj_sync.retain(|k, _| live_ids.contains(k));
+            let live_ids: HashSet<String> = connected_spaces.iter().cloned().collect();
+            last_sync.retain(|k, _| live_ids.contains(k));
 
-            for (space_id, url, token, share) in connected_spaces {
+            for space_id in connected_spaces {
                 if !sync_all && !requested.contains(&space_id) {
                     continue;
                 }
-                // 首次或超过 120s 的安全巡检周期顺带刷新项目授权列表
-                let need_proj = last_proj_sync
-                    .get(&space_id)
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
-                if need_proj {
-                    let _ = self.hub.sync_space_projects(&self.engine, &space_id).await;
-                    last_proj_sync.insert(space_id.clone(), Instant::now());
-                }
-                if !share {
-                    last_sent.remove(&space_id);
-                    continue;
-                }
-                let body = {
-                    let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
-                    match build_sync_body_for_space(&s, &space_id) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            eprintln!("[hub-sync] skip space {space_id} due to local store read error: {e}");
-                            continue;
-                        }
-                    }
-                };
-                let fp = payload_fingerprint(&space_id, &url, &body);
-                if last_sent.get(&space_id) == Some(&fp) {
-                    continue;
-                }
-                if self
-                    .hub
-                    .request(&url, &token, "POST", "/api/tasks/sync", Some(body))
-                    .await
-                    .is_ok()
-                {
-                    last_sent.insert(space_id, fp);
-                }
+                let _ = self.hub.sync_space_projects(&self.engine, &space_id).await;
+                let _ = self.hub.pull_space_kb(&self.engine, &space_id, None).await;
+                last_sync.insert(space_id, Instant::now());
             }
         }
     }
@@ -924,25 +1013,43 @@ impl HubStreamManager {
                                 }
                                 "signal" => {
                                     if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
-                                        let topic = v.get("topic").and_then(Value::as_str).unwrap_or("");
-                                        if topic == "projects.updated" {
+                                        let topic = v.get("topic").and_then(Value::as_str).unwrap_or("").to_string();
+                                        let project_ids = v.get("project_ids").cloned().unwrap_or_else(|| json!([]));
+                                        let actor_id = v.get("actor_id").and_then(Value::as_str).unwrap_or("").to_string();
+                                        if topic == "projects.updated" || topic == "kb.updated" {
                                             let hub = self.hub.clone();
                                             let engine = self.engine.clone();
+                                            let app = self.app.clone();
                                             let sid = space_id.clone();
+                                            let topic_c = topic.clone();
                                             tauri::async_runtime::spawn(async move {
-                                                let _ = hub.sync_space_projects(&engine, &sid).await;
+                                                if topic_c == "projects.updated" {
+                                                    let _ = hub.sync_space_projects(&engine, &sid).await;
+                                                }
+                                                let _ = hub.pull_space_kb(&engine, &sid, None).await;
+                                                let _ = app.emit(
+                                                    "dp-hub-event",
+                                                    json!({
+                                                        "kind": "signal",
+                                                        "space_id": sid,
+                                                        "topic": topic_c,
+                                                        "project_ids": project_ids,
+                                                        "actor_id": actor_id,
+                                                    }),
+                                                );
                                             });
+                                        } else {
+                                            let _ = self.app.emit(
+                                                "dp-hub-event",
+                                                json!({
+                                                    "kind": "signal",
+                                                    "space_id": space_id,
+                                                    "topic": topic,
+                                                    "project_ids": project_ids,
+                                                    "actor_id": actor_id,
+                                                }),
+                                            );
                                         }
-                                        let _ = self.app.emit(
-                                            "dp-hub-event",
-                                            json!({
-                                                "kind": "signal",
-                                                "space_id": space_id,
-                                                "topic": topic,
-                                                "project_ids": v.get("project_ids").cloned().unwrap_or_else(|| json!([])),
-                                                "actor_id": v.get("actor_id").and_then(Value::as_str).unwrap_or(""),
-                                            }),
-                                        );
                                     }
                                 }
                                 _ => {}
@@ -1523,25 +1630,22 @@ fn migrate_legacy_hub_session_and_bind_to_origin() {
     s.meta_set("hub_user", Some(r#"{"id":"u1","display_name":"Alice"}"#)).unwrap();
 
     hub.migrate(&mut s).unwrap();
-    // 旧字段均已无损迁移并清空
     assert_eq!(s.meta_get("hub_token").unwrap(), None);
     assert_eq!(s.meta_get("hub_url").unwrap(), None);
+    assert_eq!(s.meta_get("hub_share_tasks").unwrap(), None);
     let spaces = hub.list_spaces(&s);
     assert_eq!(spaces.len(), 1);
     assert!(spaces[0].connected);
-    assert!(!spaces[0].share_tasks);
     assert_eq!(spaces[0].url, "https://one");
     assert_eq!(spaces[0].user.as_ref().unwrap()["display_name"], "Alice");
 
     let sid = spaces[0].space_id.clone();
     assert_eq!(hub.token_for(&s, &sid).unwrap(), Some(("https://one".into(), "legacy".into())));
 
-    // 篡改空间 URL 触发 origin 校验拒绝复用旧令牌
     s.upsert_team_space("https://other", None, "other").unwrap();
     let other_id = hub.list_spaces(&s).into_iter().find(|x| x.url == "https://other").unwrap().space_id;
     assert!(hub.token_for(&s, &other_id).unwrap().is_none());
 
-    // 清除单空间令牌
     hub.set_session(&mut s, &sid, None, None, None).unwrap();
     assert!(hub.token_for(&s, &sid).unwrap().is_none());
     std::fs::remove_dir_all(dir).unwrap();
@@ -1562,67 +1666,34 @@ fn strips_remote_credentials_from_capsule_and_sync() {
 }
 
 #[test]
-fn dual_hub_isolation_never_mixes_tasks_across_spaces() {
+fn dual_hub_isolation_keeps_sessions_and_kb_mirrors_separated() {
     let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
     let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
     let mut store = Store::open_in_memory().unwrap();
 
-    // 个人空间私仓任务
-    let p_local = store.add_project("private-side", "/tmp/side", Some("https://git.local/side.git")).unwrap();
-    let _t_local = store
-        .create_task(&NewTask { title: Some("私仓任务".into()), project_id: Some(p_local.project.id.clone()), ..Default::default() })
-        .unwrap();
-
-    // 双团队 Hub 同时在线
     let team_a = store.upsert_team_space("https://hub-a.example", Some("tid-a"), "研发一组").unwrap();
     let team_b = store.upsert_team_space("https://hub-b.example", Some("tid-b"), "专项二组").unwrap();
     hub.set_session(&mut store, &team_a.id, Some("https://hub-a.example"), Some("tok-a"), None).unwrap();
     hub.set_session(&mut store, &team_b.id, Some("https://hub-b.example"), Some("tok-b"), None).unwrap();
 
-    let pa = store.upsert_hub_project(&team_a.id, "hp-a1", "项目A", Some("https://git.a/a.git"), None).unwrap();
-    let pb = store.upsert_hub_project(&team_b.id, "hp-b1", "项目B", Some("https://git.b/b.git"), None).unwrap();
-    // 团队 A 内未绑定 hub_project_id 的本机项目也不应同步
-    let pa_unmapped = store.add_project_in_space(&team_a.id, "未纳入项目", "/tmp/unmapped", None).unwrap();
+    let n_a = write_kb_mirror(
+        &dir,
+        &team_a.id,
+        None,
+        &[
+            json!({"scope":"team","path":"@team/rules.md","content":"# A组规范","deleted_at":null}),
+            json!({"scope":"project","project_id":"hp-a1","path":"@feishu/spec.md","content":"# A组飞书","deleted_at":null}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(n_a, 2);
+    assert!(kb_team_dir(&dir, &team_a.id).join("@team/rules.md").is_file());
+    assert!(kb_project_dir(&dir, &team_a.id, "hp-a1").join("@feishu/spec.md").is_file());
+    assert!(!kb_team_dir(&dir, &team_b.id).exists());
 
-    let t_a = store
-        .create_task(&NewTask { title: Some("A组任务".into()), project_id: Some(pa.project.id.clone()), ..Default::default() })
-        .unwrap();
-    let t_a_arch = store
-        .create_task(&NewTask { title: Some("A组已归档".into()), project_id: Some(pa.project.id.clone()), ..Default::default() })
-        .unwrap();
-    store.set_task_archived(&t_a_arch.task.id, true).unwrap();
-    let _t_a_unmapped = store
-        .create_task(&NewTask { title: Some("A组未映射".into()), project_id: Some(pa_unmapped.project.id.clone()), ..Default::default() })
-        .unwrap();
-    let _t_a_scratch = store
-        .create_task(&NewTask { title: Some("A组临时".into()), space_id: Some(team_a.id.clone()), scratch: true, ..Default::default() })
-        .unwrap();
-    let t_b = store
-        .create_task(&NewTask { title: Some("B组任务".into()), project_id: Some(pb.project.id.clone()), ..Default::default() })
-        .unwrap();
-
-    let body_a = build_sync_body_for_space(&store, &team_a.id).unwrap();
-    let tasks_a = body_a["tasks"].as_array().unwrap();
-    assert_eq!(tasks_a.len(), 1);
-    assert_eq!(tasks_a[0]["id"], t_a.task.id);
-    assert_eq!(tasks_a[0]["project_id"], "hp-a1");
-
-    let body_b = build_sync_body_for_space(&store, &team_b.id).unwrap();
-    let tasks_b = body_b["tasks"].as_array().unwrap();
-    assert_eq!(tasks_b.len(), 1);
-    assert_eq!(tasks_b[0]["id"], t_b.task.id);
-    assert_eq!(tasks_b[0]["project_id"], "hp-b1");
-
-    // 断开团队 A 不影响团队 B 会话
     hub.set_session(&mut store, &team_a.id, None, None, None).unwrap();
     assert!(hub.token_for(&store, &team_a.id).unwrap().is_none());
     assert_eq!(hub.token_for(&store, &team_b.id).unwrap(), Some(("https://hub-b.example".into(), "tok-b".into())));
-
-    // 变更状态指纹灵敏变化
-    let fp1 = payload_fingerprint(&team_b.id, "https://hub-b.example", &body_b);
-    store.set_task_status(&t_b.task.id, devpulse_core::model::TaskStatus::Done).unwrap();
-    let fp2 = payload_fingerprint(&team_b.id, "https://hub-b.example", &build_sync_body_for_space(&store, &team_b.id).unwrap());
-    assert_ne!(fp1, fp2);
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1638,25 +1709,31 @@ fn sse_frame_parser_handles_chunked_frames_crlf_comments_and_multiline_data() {
 }
 
 #[tokio::test]
-async fn sync_scheduler_debounces_burst_into_single_push_under_1s() {
+async fn sync_scheduler_pulls_projects_and_kb_without_pushing_local_tasks() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
     std::fs::create_dir_all(&dir).unwrap();
 
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let hits_srv = hits.clone();
+    let kb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task_push_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let kb_srv = kb_hits.clone();
+    let task_srv = task_push_hits.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let hits_c = hits_srv.clone();
+            let kb_c = kb_srv.clone();
+            let task_c = task_srv.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let body = if req.starts_with("POST /api/tasks/sync") {
-                    hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    r#"{"ok":true,"count":1}"#
+                    task_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    r#"{"error":"removed"}"#
+                } else if req.starts_with("GET /api/kb/entries") {
+                    kb_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    r##"{"entries":[{"scope":"team","path":"@team/rules.md","content":"# 团队规范","deleted_at":null}]}"##
                 } else {
                     r#"{"projects":[{"id":"hp-1","name":"核心仓"}]}"#
                 };
@@ -1674,8 +1751,8 @@ async fn sync_scheduler_debounces_burst_into_single_push_under_1s() {
     let url = format!("http://{addr}");
     let team = store.upsert_team_space(&url, Some("tid-1"), "测试团队").unwrap();
     let pa = store.upsert_hub_project(&team.id, "hp-1", "核心仓", None, None).unwrap();
-    let t1 = store
-        .create_task(&NewTask { title: Some("实时同步测试".into()), project_id: Some(pa.project.id.clone()), ..Default::default() })
+    let _t1 = store
+        .create_task(&NewTask { title: Some("私密本机任务".into()), project_id: Some(pa.project.id.clone()), ..Default::default() })
         .unwrap();
 
     let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
@@ -1685,27 +1762,13 @@ async fn sync_scheduler_debounces_burst_into_single_push_under_1s() {
     let sched = HubSyncScheduler::new(engine.clone(), hub);
     let sched_bg = sched.clone();
     let runner = tokio::spawn(async move {
-        sched_bg.run_loop(Duration::from_millis(120), Duration::from_secs(60)).await;
+        sched_bg.run_loop(Duration::from_millis(80), Duration::from_secs(60)).await;
     });
 
-    // 等初始同步完成
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let before = hits.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(before, 1);
-
-    // 连续 5 次突发状态修改，应在单次防抖窗口内合并成 1 次 POST /api/tasks/sync 且总耗时 < 1s
-    let started = Instant::now();
-    {
-        let mut s = engine.store().lock().unwrap();
-        s.set_task_status(&t1.task.id, devpulse_core::model::TaskStatus::Done).unwrap();
-    }
-    for _ in 0..5 {
-        sched.trigger(Some(&team.id));
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(260)).await;
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before + 1);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    assert_eq!(task_push_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(kb_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert!(kb_team_dir(&dir, &team.id).join("@team/rules.md").is_file());
 
     runner.abort();
     srv.abort();

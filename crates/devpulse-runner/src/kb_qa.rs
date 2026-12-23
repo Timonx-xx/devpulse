@@ -50,7 +50,12 @@ pub struct QaHistoryTurn {
 #[derive(Debug, Clone)]
 pub struct KbQaRequest {
     pub project_name: String,
+    /// Agent 只读工作目录（已克隆时为本机仓库根；未克隆团队项目时为本地共享知识库镜像目录）
     pub project_root: PathBuf,
+    /// 本机 Git 仓库根路径（未克隆时为 `None`，此时仅检索 `overlays` 共享镜像）
+    pub local_root: Option<PathBuf>,
+    /// 团队公共层 / 项目共享镜像 / 跨授权项目契约叠加层
+    pub overlays: Vec<knowledge::KbOverlay>,
     pub agent: String,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -248,14 +253,27 @@ impl KbQaService {
             return Err(format!("不支持的 Agent：{agent}"));
         }
 
-        let root_for_kb = req.project_root.clone();
+        let local_for_kb = req.local_root.clone();
+        let overlays_for_kb = req.overlays.clone();
         let q_for_kb = question.clone();
         let focus_for_kb = req.focus_path.clone();
         let selected_for_kb = req.selected_paths.clone();
         let manual_for_kb = req.manual_paths.clone();
         let ctx = tokio::task::spawn_blocking(move || match selected_for_kb {
-            Some(paths) => knowledge::retrieve_for_qa_selected(&root_for_kb, &paths, focus_for_kb.as_deref(), &manual_for_kb),
-            None => knowledge::retrieve_for_qa(&root_for_kb, &q_for_kb, focus_for_kb.as_deref(), 8),
+            Some(paths) => knowledge::retrieve_for_qa_selected_with_overlays(
+                local_for_kb.as_deref(),
+                &overlays_for_kb,
+                &paths,
+                focus_for_kb.as_deref(),
+                &manual_for_kb,
+            ),
+            None => knowledge::retrieve_for_qa_with_overlays(
+                local_for_kb.as_deref(),
+                &overlays_for_kb,
+                &q_for_kb,
+                focus_for_kb.as_deref(),
+                8,
+            ),
         })
         .await
         .map_err(|e| format!("检索知识库失败：{e}"))?;

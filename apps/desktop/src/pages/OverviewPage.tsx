@@ -1,9 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { agentDisplayName } from "../agent";
-import { api, onHubEvent, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
+import { api, onHubEvent, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief, type TeamActivityItem } from "../api";
 import { actions, activeTeamOf, onPulse, scopedProjectsOf, scopedTasksOf, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
-import { Avatar, STATUS_TEXT } from "../components/Status";
+import { Avatar } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
@@ -78,7 +78,7 @@ function LiveView() {
   const agentLabel = enabledAgents.length > 1 ? `${agentDisplayName(activeAgentId, agents)} +${enabledAgents.length - 1}` : agentDisplayName(activeAgentId, agents);
   const { models } = useModels(activeAgentId);
   const [sync, setSync] = useState<SyncStatus | null>(null);
-  const [team, setTeam] = useState<any[]>([]);
+  const [activity, setActivity] = useState<TeamActivityItem[]>([]);
   const [pick, setPick] = useState<Pick>(null);
   const hub: HubState | null = activeTeam
     ? {
@@ -87,7 +87,6 @@ function LiveView() {
         name: activeTeam.name,
         url: activeTeam.url,
         connected: activeTeam.connected,
-        share_tasks: activeTeam.share_tasks,
         user: activeTeam.user,
       }
     : null;
@@ -98,23 +97,24 @@ function LiveView() {
   useEffect(() => {
     setPick(null);
     if (!activeTeam?.connected) {
-      setTeam([]);
+      setActivity([]);
       return;
     }
     const sid = activeTeam.space_id;
-    const fetchTeam = () => {
-      api.hub("GET", "/api/tasks", undefined, sid).then((r) => setTeam(r.tasks ?? [])).catch(() => {});
+    const fetchActivity = () => {
+      api.hub("GET", "/api/activity?limit=12", undefined, sid).then((r) => setActivity(r.activity ?? [])).catch(() => {});
     };
-    fetchTeam();
+    fetchActivity();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const un = onHubEvent((ev) => {
       if (
         ev.space_id === sid &&
-        ((ev.kind === "signal" && (ev.topic === "tasks.updated" || ev.topic === "projects.updated")) ||
+        (ev.kind === "event" ||
+          (ev.kind === "signal" && ["capsules.updated", "kb.updated", "projects.updated"].includes(ev.topic)) ||
           (ev.kind === "stream_status" && ev.mode === "sse"))
       ) {
         clearTimeout(timer);
-        timer = setTimeout(fetchTeam, 150);
+        timer = setTimeout(fetchActivity, 150);
       }
     });
     return () => {
@@ -135,12 +135,6 @@ function LiveView() {
   };
   const open = (t: Task) => actions.go({ kind: "task", id: t.id });
 
-  const mates = new Map<string, { id: string; name: string; n: number }>();
-  for (const t of team) {
-    if (t.user_id === hub?.user?.id) continue;
-    const m = mates.get(t.user_id) ?? { id: t.user_id, name: t.display_name ?? "?", n: 0 };
-    mates.set(t.user_id, { ...m, n: m.n + (t.status === "active" ? 1 : 0) });
-  }
   return (
     <>
       {attention.length > 0 && (
@@ -148,7 +142,7 @@ function LiveView() {
           {attention.map((t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} />)}
         </Section>
       )}
-      <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"} mates={[...mates.values()].map((m) => ({ id: m.id, name: m.name, active: m.n })).sort((a, b) => b.active - a.active)}
+      <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"} mates={[]}
         devices={devices} localId={localId} hub={hub} sync={sync} agentLabel={agentLabel} model={settings?.model ? `${modelName(models, settings.model)}${settings.effort ? ` · ${effortLabel(settings.effort)}` : ""}` : "默认模型"} now={now} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
       <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新任务…</button>}>
         {working.length === 0 && <p className="ov-none">{pick ? "这条链路上没有进行中的任务" : "没有进行中的任务"}</p>}
@@ -178,8 +172,16 @@ function LiveView() {
         })}
       </Section>
       {hub?.connected && (
-        <Section title="团队动态" count={Math.min(team.length, 12)}>
-          {team.length === 0 ? <p className="ov-none">团队成员暂无同步的任务</p> : team.slice(0, 12).map((t) => <TeamTaskRow key={t.user_id + t.id} t={t} />)}
+        <Section
+          title="团队协作动态"
+          count={activity.length}
+          aside={<button className="link" onClick={() => actions.go({ kind: "capsules" })}>协作胶囊…</button>}
+        >
+          {activity.length === 0 ? (
+            <p className="ov-none">暂无协作动态（胶囊接力、待认领池认领、飞书提单与知识沉淀会实时出现在这里）</p>
+          ) : (
+            activity.map((a) => <TeamActivityRow key={a.id} item={a} />)
+          )}
         </Section>
       )}
     </>
@@ -219,13 +221,23 @@ function AttentionRow({ t, b, place }: { t: Task; b?: TaskBrief; place: string }
   );
 }
 
-export function TeamTaskRow({ t }: { t: any }) {
+export function TeamActivityRow({ item }: { item: TeamActivityItem }) {
+  const onClick = () => {
+    if (item.kind === "kb") actions.go({ kind: "docs" });
+    else actions.go({ kind: "capsules" });
+  };
   return (
-    <div className="lrow static">
-      <Avatar name={t.display_name ?? "?"} />
-      <span className="lrow-t"><b>{t.title}</b><small>{t.display_name} · {t.project_name ?? "—"}</small></span>
-      <span className={"pill s-" + t.status}>{STATUS_TEXT[t.status as Task["status"]] ?? STATUS_TEXT.done}</span>
-      <time>{timeAgo(t.last_activity_at)}</time>
-    </div>
+    <button type="button" className="lrow" onClick={onClick}>
+      <Avatar name={item.actor_name || "?"} />
+      <span className="lrow-t">
+        <b>{item.title}</b>
+        <small>
+          {item.actor_name} · {item.summary}
+          {item.project_name ? ` · ${item.project_name}` : ""}
+        </small>
+      </span>
+      <span className="pill">{item.badge}</span>
+      <time>{timeAgo(item.at)}</time>
+    </button>
   );
 }

@@ -288,18 +288,92 @@ fn project_root(st: &AppState, id: &str) -> CmdResult<PathBuf> {
     p.local_path.map(PathBuf::from).ok_or_else(|| "该项目在本机没有检出路径".into())
 }
 
+/// 解析某项目对应的本机路径（可选，未克隆团队项目为 None）与团队共享知识库镜像叠加层（支持跨授权项目参考）。
+fn kb_context_for_project(
+    st: &AppState,
+    id: &str,
+    extra_project_ids: &[String],
+) -> CmdResult<(Option<PathBuf>, Vec<knowledge::KbOverlay>, PathBuf, String)> {
+    let s = store(st);
+    let proj = s.get_project(id).map_err(err)?;
+    let local_root = proj
+        .local_path
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let data_dir = st.engine.data_dir();
+    let mut overlays = Vec::new();
+    let space_is_team = s
+        .get_space(&proj.project.space_id)
+        .ok()
+        .is_some_and(|sp| sp.kind == devpulse_core::model::SpaceKind::Team);
+
+    let mut fallback_cwd = local_root.clone();
+    if space_is_team {
+        let team_dir = hub::kb_team_dir(&data_dir, &proj.project.space_id);
+        overlays.push(knowledge::KbOverlay {
+            dir: team_dir,
+            root_label: "@team".into(),
+            source_kind: "team".into(),
+            scope: "团队公共层".into(),
+            path_prefix: String::new(),
+        });
+        if let Some(ref hpid) = proj.project.hub_project_id {
+            let pdir = hub::kb_project_dir(&data_dir, &proj.project.space_id, hpid);
+            if fallback_cwd.is_none() {
+                let _ = std::fs::create_dir_all(&pdir);
+                fallback_cwd = Some(pdir.clone());
+            }
+            overlays.push(knowledge::KbOverlay {
+                dir: pdir,
+                root_label: "@hub".into(),
+                source_kind: "hub".into(),
+                scope: String::new(),
+                path_prefix: String::new(),
+            });
+        }
+        // 跨授权项目参考（严格限定在同一 Team Space 内，禁止跨团队串数据）
+        for raw_extra in extra_project_ids {
+            let epid = raw_extra.trim();
+            if epid.is_empty() || epid == id {
+                continue;
+            }
+            if let Ok(ep) = s.get_project(epid)
+                && ep.project.space_id == proj.project.space_id
+                && let Some(ref ehpid) = ep.project.hub_project_id
+            {
+                let edir = hub::kb_project_dir(&data_dir, &ep.project.space_id, ehpid);
+                let label = format!("@ref/{}", ep.project.name);
+                overlays.push(knowledge::KbOverlay {
+                    dir: edir,
+                    root_label: label.clone(),
+                    source_kind: "hub".into(),
+                    scope: ep.project.name.clone(),
+                    path_prefix: format!("{label}/"),
+                });
+            }
+        }
+    }
+    let cwd = fallback_cwd.unwrap_or_else(|| {
+        let d = hub::kb_mirror_root(&data_dir, &proj.project.space_id);
+        let _ = std::fs::create_dir_all(&d);
+        d
+    });
+    Ok((local_root, overlays, cwd, proj.project.name))
+}
+
 #[tauri::command]
-async fn project_docs(st: State<'_, AppState>, id: String) -> CmdResult<project::DocsState> {
-    let root = project_root(&st, &id)?;
-    tauri::async_runtime::spawn_blocking(move || Ok(project::docs_state(&root)))
+async fn project_docs(st: State<'_, AppState>, id: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<project::DocsState> {
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+    tauri::async_runtime::spawn_blocking(move || Ok(knowledge::docs_state_with_overlays(local_root.as_deref(), &overlays)))
         .await
         .map_err(err)?
 }
 
 #[tauri::command]
-async fn read_doc(st: State<'_, AppState>, id: String, path: String) -> CmdResult<String> {
-    let root = project_root(&st, &id)?;
-    tauri::async_runtime::spawn_blocking(move || project::read_doc(&root, &path).map_err(err))
+async fn read_doc(st: State<'_, AppState>, id: String, path: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<String> {
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+    tauri::async_runtime::spawn_blocking(move || knowledge::read_doc_with_overlays(local_root.as_deref(), &overlays, &path))
         .await
         .map_err(err)?
 }
@@ -328,19 +402,28 @@ async fn kb_apifox(st: State<'_, AppState>, id: String, project: Option<String>)
 }
 
 #[tauri::command]
-async fn kb_list(st: State<'_, AppState>, id: String) -> CmdResult<Vec<knowledge::Entry>> {
-    with_docs(&st, &id, |r| Ok(knowledge::list(r))).await
+async fn kb_list(st: State<'_, AppState>, id: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<Vec<knowledge::Entry>> {
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+    tauri::async_runtime::spawn_blocking(move || Ok(knowledge::list_with_overlays(local_root.as_deref(), &overlays)))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
-async fn kb_search(st: State<'_, AppState>, id: String, query: String) -> CmdResult<Vec<knowledge::Hit>> {
-    with_docs(&st, &id, move |r| Ok(knowledge::search(r, &query))).await
+async fn kb_search(st: State<'_, AppState>, id: String, query: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<Vec<knowledge::Hit>> {
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+    tauri::async_runtime::spawn_blocking(move || Ok(knowledge::search_with_overlays(local_root.as_deref(), &overlays, &query)))
+        .await
+        .map_err(err)?
 }
 
-/// 预览：按这段描述派活会附带哪些条目。
+/// 预览：按这段描述派活会附带哪些条目（融合本机 + 团队公共规范 + 共享镜像）。
 #[tauri::command]
 async fn kb_match(st: State<'_, AppState>, id: String, prompt: String) -> CmdResult<Vec<knowledge::Entry>> {
-    with_docs(&st, &id, move |r| Ok(knowledge::relevant(r, &prompt, 6))).await
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &[])?;
+    tauri::async_runtime::spawn_blocking(move || Ok(knowledge::relevant_with_overlays(local_root.as_deref(), &overlays, &prompt, 6)))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
@@ -366,6 +449,8 @@ async fn kb_verify(st: State<'_, AppState>, id: String, path: String) -> CmdResu
 #[derive(Deserialize)]
 struct KbQaAskReq {
     project_id: String,
+    #[serde(default)]
+    extra_project_ids: Vec<String>,
     agent: String,
     #[serde(default)]
     model: Option<String>,
@@ -388,8 +473,25 @@ async fn kb_qa_agents() -> CmdResult<Vec<kb_qa::QaAgentInfo>> {
 }
 
 #[tauri::command]
-async fn kb_qa_preview(st: State<'_, AppState>, id: String, question: String, focus_path: Option<String>) -> CmdResult<knowledge::QaContext> {
-    with_docs(&st, &id, move |r| Ok(knowledge::retrieve_for_qa(r, &question, focus_path.as_deref(), 8))).await
+async fn kb_qa_preview(
+    st: State<'_, AppState>,
+    id: String,
+    question: String,
+    focus_path: Option<String>,
+    extra_project_ids: Option<Vec<String>>,
+) -> CmdResult<knowledge::QaContext> {
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(knowledge::retrieve_for_qa_with_overlays(
+            local_root.as_deref(),
+            &overlays,
+            &question,
+            focus_path.as_deref(),
+            8,
+        ))
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -399,16 +501,18 @@ async fn kb_qa_ask(
     qa_svc: State<'_, Arc<kb_qa::KbQaService>>,
     req: KbQaAskReq,
 ) -> CmdResult<kb_qa::KbQaStartResult> {
-    let proj = store(&st).get_project(&req.project_id).map_err(err)?;
-    let root = proj.local_path.map(PathBuf::from).ok_or_else(|| "该项目在本机没有检出路径".to_string())?;
+    let (local_root, overlays, cwd, project_name) =
+        kb_context_for_project(&st, &req.project_id, &req.extra_project_ids)?;
     let emit: kb_qa::QaEmit = Arc::new(move |ev: kb_qa::KbQaEvent| {
         let _ = app.emit("dp-kb-qa", ev);
     });
     qa_svc
         .start(
             kb_qa::KbQaRequest {
-                project_name: proj.project.name,
-                project_root: root,
+                project_name,
+                project_root: cwd,
+                local_root,
+                overlays,
                 agent: req.agent,
                 model: req.model,
                 effort: req.effort,
@@ -551,16 +655,12 @@ async fn update_task(app: tauri::AppHandle, st: State<'_, AppState>, id: String,
     }
     .map_err(err)?;
     let _ = app.emit("dp-event", EngineEvent::TaskUpdated { task: t.clone() });
-    st.hub_sync.trigger(Some(&t.space_id));
     Ok(t)
 }
 
 #[tauri::command]
 async fn delete_task(st: State<'_, AppState>, id: String) -> CmdResult<Option<String>> {
-    let space_id = store(&st).get_task(&id).ok().map(|t| t.space_id);
-    let res = st.engine.delete_task(&id).await.map_err(err)?;
-    st.hub_sync.trigger(space_id.as_deref());
-    Ok(res)
+    st.engine.delete_task(&id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -696,19 +796,13 @@ fn hub_stream_status(st: State<'_, AppState>) -> Vec<hub::HubStreamStatus> {
 }
 
 #[tauri::command]
-fn hub_share_tasks(st: State<'_, AppState>, enabled: bool, space_id: Option<String>) -> CmdResult<()> {
-    let sid = {
-        let mut s = store(&st);
-        let Some(sid) = st.hub.resolve_space_id(&s, space_id.as_deref()) else {
-            return Err("尚未连接团队中心".into());
-        };
-        st.hub.set_share_tasks(&mut s, &sid, enabled)?;
-        sid
-    };
-    if enabled {
-        st.hub_sync.trigger(Some(&sid));
-    }
-    Ok(())
+async fn hub_kb_pull(st: State<'_, AppState>, space_id: String, hub_project_id: Option<String>) -> CmdResult<Value> {
+    st.hub.pull_space_kb(&st.engine, &space_id, hub_project_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn hub_kb_push(st: State<'_, AppState>, project_id: String) -> CmdResult<Value> {
+    st.hub.push_project_kb(&st.engine, &project_id).await
 }
 
 #[tauri::command]
@@ -913,10 +1007,8 @@ pub fn run() {
             let handle = app.handle().clone();
             let bot_slot: Arc<OnceLock<feishu::BotHandle>> = Arc::new(OnceLock::new());
             let bridge_slot: Arc<OnceLock<Arc<hub::HubDispatchBridge>>> = Arc::new(OnceLock::new());
-            let sync_slot: Arc<OnceLock<Arc<hub::HubSyncScheduler>>> = Arc::new(OnceLock::new());
             let bot_slot_ev = bot_slot.clone();
             let bridge_slot_ev = bridge_slot.clone();
-            let sync_slot_ev = sync_slot.clone();
             let engine = Engine::new(
                 store,
                 data_dir.clone(),
@@ -926,18 +1018,6 @@ pub fn run() {
                     }
                     if let Some(bridge) = bridge_slot_ev.get() {
                         bridge.on_engine_event(&e);
-                    }
-                    if let Some(sched) = sync_slot_ev.get() {
-                        match &e {
-                            EngineEvent::TaskUpdated { task } => sched.trigger(Some(&task.space_id)),
-                            EngineEvent::TaskRemoved { .. } => sched.trigger(None),
-                            EngineEvent::TurnUpdated { turn, .. }
-                                if turn.started_at.is_some() || turn.ended_at.is_some() =>
-                            {
-                                sched.trigger(None);
-                            }
-                            _ => {}
-                        }
                     }
                     on_engine_event(&handle, e);
                 }),
@@ -965,7 +1045,6 @@ pub fn run() {
             let _ = bridge_slot.set(hub_bridge.clone());
             hub_bridge.clone().spawn_poll();
             let hub_sync = hub::HubSyncScheduler::new(engine.clone(), hub.clone());
-            let _ = sync_slot.set(hub_sync.clone());
             hub_sync.clone().spawn();
             let hub_streams = hub::HubStreamManager::new(
                 app.handle().clone(),
@@ -1057,8 +1136,9 @@ pub fn run() {
             git_commit_diff,
             hub_spaces,
             hub_stream_status,
+            hub_kb_pull,
+            hub_kb_push,
             hub_state,
-            hub_share_tasks,
             hub_auth,
             hub_logout,
             hub_sync_projects,
