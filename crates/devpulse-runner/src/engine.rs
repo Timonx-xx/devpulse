@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::appserver::{AppServer, Inbound, RpcError};
 use crate::codex::{self, CodexBinary};
-use crate::{attach, catalog, git, knowledge, project};
+use crate::{attach, catalog, git, knowledge, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -44,6 +44,8 @@ pub enum EngineEvent {
     SessionUpdated { task_id: String, session: Session },
     TurnUpdated { task_id: String, turn: Turn },
     UsageUpdated { task_id: String, usage: TurnUsage },
+    /// 额度有变化；不带内容，界面需要时再查询。
+    QuotaChanged,
     ItemAppended { task_id: String, item: TurnItem },
     /// 进行中条目（如正在执行的命令），完成后由 `ItemAppended` 取代。
     ItemLive { task_id: String, turn_id: String, item: Value },
@@ -500,6 +502,12 @@ impl Engine {
         Ok(list)
     }
 
+    /// 额度状态（凭据面边界见 `quota` 模块说明）。
+    pub async fn quota(self: &Arc<Self>) -> Result<quota::Quota> {
+        let server = self.server().await?;
+        Ok(quota::read(&server).await?)
+    }
+
     /// 本回合要显式指定的模型与强度。设置为“默认”且线程从未指定过时不传，由 codex 决定。
     async fn turn_model(self: &Arc<Self>, tid: &str) -> (Option<String>, Option<String>) {
         let s = self.settings();
@@ -762,6 +770,10 @@ impl Engine {
     }
 
     fn on_notification(&self, method: &str, p: &Value) -> Result<()> {
+        if method == "account/rateLimits/updated" {
+            self.emit(EngineEvent::QuotaChanged);
+            return Ok(());
+        }
         let Some(tid) = p.get("threadId").and_then(Value::as_str) else { return Ok(()) };
         let Some((task_id, session_id)) = self.ctx_of(tid) else { return Ok(()) };
         let engine_turn = p.get("turnId").and_then(Value::as_str).or_else(|| p.pointer("/turn/id").and_then(Value::as_str));

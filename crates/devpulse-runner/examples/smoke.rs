@@ -31,6 +31,7 @@ async fn main() {
     let p = store.lock().unwrap().add_project("demo", &repo.to_string_lossy(), None).unwrap();
     if std::env::var("DP_SMOKE_MODE").as_deref() == Ok("attach") {
         // 图片（橙色方块）+ 文本附件 + 指定模型与强度 + 用量
+        println!("quota windows: {:?}", engine.quota().await.expect("quota").limits.iter().map(|l| (&l.id, l.windows.len())).collect::<Vec<_>>());
         let models = engine.models(false).await.expect("models");
         println!("models: {:?}", models.iter().map(|m| (&m.id, m.efforts.len(), m.is_default)).collect::<Vec<_>>());
         let pick = models.iter().find(|m| !m.is_default && m.images).unwrap_or(&models[0]);

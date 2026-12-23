@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use devpulse_core::Store;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, catalog, codex, git, knowledge, project};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, attach, catalog, codex, git, knowledge, project, quota};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State};
@@ -165,6 +165,12 @@ async fn kb_verify(st: State<'_, AppState>, id: String, path: String) -> CmdResu
 #[tauri::command]
 async fn codex_models(st: State<'_, AppState>, refresh: bool) -> CmdResult<Vec<catalog::ModelInfo>> {
     st.engine.models(refresh).await.map_err(err)
+}
+
+/// codex 额度状态。【凭据面】只经官方 app-server 读取，字段白名单见 `quota` 模块。
+#[tauri::command]
+async fn codex_quota(st: State<'_, AppState>) -> CmdResult<quota::Quota> {
+    st.engine.quota().await.map_err(err)
 }
 
 #[tauri::command]
@@ -471,6 +477,7 @@ pub fn run() {
             kb_meta,
             kb_verify,
             codex_models,
+            codex_quota,
             attach_inspect,
             attach_paste,
             attach_preview,
