@@ -3,6 +3,7 @@
 mod feishu;
 mod hub;
 mod sync;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,8 @@ fn store(st: &AppState) -> std::sync::MutexGuard<'_, Store> {
 #[derive(Serialize)]
 struct AppInfo {
     version: &'static str,
+    build_tag: Option<&'static str>,
+    build_commit: Option<&'static str>,
     device_id: String,
     data_dir: String,
     os: &'static str,
@@ -46,6 +49,8 @@ struct AppInfo {
 fn app_info(st: State<'_, AppState>) -> AppInfo {
     AppInfo {
         version: env!("CARGO_PKG_VERSION"),
+        build_tag: updater::build_tag(),
+        build_commit: updater::build_commit(),
         device_id: store(&st).device_id().to_string(),
         data_dir: st.data_dir.to_string_lossy().into_owned(),
         os: std::env::consts::OS,
@@ -523,6 +528,7 @@ pub fn run() {
             let feishu_svc: feishu::Handle = Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
             feishu::spawn_poll_loop(app.handle().clone(), feishu_svc.clone());
             app.manage(feishu_svc);
+            app.manage(updater::UpdaterState::new());
             app.manage(AppState { engine, data_dir, hub });
             Ok(())
         })
@@ -594,6 +600,11 @@ pub fn run() {
             feishu::feishu_prepare_task_draft,
             feishu::feishu_set_item_status,
             feishu::feishu_mention_count,
+            updater::update_config,
+            updater::update_save_config,
+            updater::update_dismiss,
+            updater::update_check,
+            updater::update_download_install,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DevPulse")

@@ -35,6 +35,7 @@ export function Sidebar() {
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
   const feishuMentions = useStore((s) => s.feishuMentions);
+  const hasUpdate = useStore((s) => Boolean(s.updateCheck?.has_update));
   const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at));
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
@@ -158,7 +159,7 @@ export function Sidebar() {
         </button>
       </div>
       <div className="side-foot">
-        {nav({ kind: "settings" }, "设置", "gear")}
+        {nav({ kind: "settings" }, "设置", "gear", hasUpdate)}
       </div>
       {hovered && <TaskHoverCard task={hovered} el={hover.target!.el} project={placeOf(hovered)} now={now} />}
       {menu && <TaskMenu {...menu} onClose={() => setMenu(null)} />}

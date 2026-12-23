@@ -25,6 +25,7 @@
 - 飞书文档绑定（个人版先行、团队版预留）：设置中加密保存飞书自建应用 App ID/Secret 并通过本地 OAuth 绑定身份；按项目绑定 Buglist/需求/云文档/知识库链接，本地定时轮询感知评论、`@提及` 与条目变更，支持一键带原文链接上下文转 DevPulse 任务，并同步文档正文到项目知识库 `docs/feishu/`；Hub 预留中心事件回调与成员 OAuth 绑定接口。配置步骤见 [feishu-docs.md](feishu-docs.md)。
 - 概览：待处理、链路图、用量统计（任务与 Token）、codex 额度。口径与边界见 [usage-and-quota.md](usage-and-quota.md)。
 - 外观：深浅双主题，默认跟随系统。
+- App 内更新：启动时自动检查 GitHub Release（仓库地址可在「设置 → 关于」配置，默认 `PengRunhAn/devpulse`），发现新版提示并支持一键下载、校验 SHA-256 与安装更新；关于页显示当前版本、更新源配置与手动检查更新按钮。
 - 内置提示词：git 规范 + 文档规范 + 工作方式，派活时注入（可在设置追加团队规范）。
 
 - 多设备：可选用 GitHub 私有仓异步同步任务状态（不含标题与会话内容），见 [github-sync.md](github-sync.md)。
