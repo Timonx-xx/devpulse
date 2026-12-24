@@ -1107,7 +1107,8 @@ async fn handle_intake_message(
         Err(crate::feishu_sync::IntakeError::ProjectNotFound { hint, available }) => {
             let hint_msg = match hint {
                 Some(h) => format!("未找到项目 `#{h}`。"),
-                None => "团队内存在多个项目，请使用 `#项目标识` 指定要提单的项目。".into(),
+                None if available.is_empty() => "当前团队尚未配置可用于提单的项目，请先由管理员创建项目并绑定飞书多维表。".into(),
+                None => "未能自动确定目标项目，请使用 `#项目标识` 指定要提单的项目。".into(),
             };
             let list = if available.is_empty() {
                 "当前团队暂无活跃项目。".into()

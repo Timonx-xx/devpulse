@@ -542,6 +542,13 @@ mod tests {
             let db = hub.db();
             db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
             db.execute("INSERT INTO users VALUES ('alice','alice','爱丽丝','h','member',2,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('pa','proj-a','项目A','private','owner',1,1)",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('pa','owner','maintainer',1)", []).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('pa','alice','developer',1)", []).unwrap();
             (
                 hub.issue_token(&db, "owner", None).unwrap(),
                 hub.issue_token(&db, "alice", None).unwrap(),
@@ -571,7 +578,7 @@ mod tests {
             let r = client
                 .post(format!("{base}/api/capsules"))
                 .bearer_auth(&tok_admin)
-                .json(&json!({ "to_user": "alice", "title": format!("离线胶囊-{i}"), "body": "" }))
+                .json(&json!({ "to_user": "alice", "project_id": "pa", "title": format!("离线胶囊-{i}"), "body": "" }))
                 .send()
                 .await
                 .unwrap();
@@ -608,7 +615,7 @@ mod tests {
         let r4 = client
             .post(format!("{base}/api/capsules"))
             .bearer_auth(&tok_admin)
-            .json(&json!({ "to_user": "alice", "title": "在线胶囊-4", "body": "" }))
+            .json(&json!({ "to_user": "alice", "project_id": "pa", "title": "在线胶囊-4", "body": "" }))
             .send()
             .await
             .unwrap();

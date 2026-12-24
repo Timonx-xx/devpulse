@@ -47,6 +47,28 @@ const LOCAL_KEY = "dp.localCapsules.v1";
 const LOCAL_MAX = 50;
 const STATUS_LABEL: Record<string, string> = { pool: "待认领", open: "待接收", accepted: "处理中", done: "已完成", declined: "已退回" };
 
+function isLegacyDefaultProject(p: Pick<HubProject, "slug">): boolean {
+  return p.slug.trim().toLowerCase() === "default";
+}
+
+function loadLastHubProject(spaceId: string | null): string {
+  if (!spaceId) return "";
+  try {
+    return localStorage.getItem(`dp.lastHubProject.${spaceId}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveLastHubProject(spaceId: string | null, projectId: string) {
+  if (!spaceId || !projectId) return;
+  try {
+    localStorage.setItem(`dp.lastHubProject.${spaceId}`, projectId);
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
 function sourceLabel(kind?: string): string | null {
   if (kind === "feishu_record") return "飞书多维表";
   if (kind === "feishu_mention") return "飞书评论";
@@ -324,6 +346,12 @@ export function CapsulesPage() {
     setClaimingId(c.id);
     try {
       const res = await api.hub("POST", `/api/capsules/${c.id}/claim`, {}, spaceId);
+      if (c.project_id) {
+        const claimedProj = hubProjects.find((p) => p.id === c.project_id);
+        if (claimedProj && !isLegacyDefaultProject(claimedProj)) {
+          saveLastHubProject(spaceId, c.project_id);
+        }
+      }
       const wb = res?.writeback;
       const wbMsg =
         wb?.attempted && wb?.ok
@@ -357,6 +385,16 @@ export function CapsulesPage() {
       setClaimingId(null);
     }
   };
+
+  const recentHubProjectId = useMemo(() => {
+    const isValidTarget = (id: string | null | undefined): id is string =>
+      !!id && hubProjects.some((p) => p.id === id && !isLegacyDefaultProject(p));
+    if (isValidTarget(projectFilter)) return projectFilter;
+    const saved = loadLastHubProject(spaceId);
+    if (isValidTarget(saved)) return saved;
+    const fromHistory = hubCapsules.find((c) => isValidTarget(c.project_id));
+    return fromHistory?.project_id ?? "";
+  }, [hubProjects, projectFilter, spaceId, hubCapsules]);
 
   const activeLocal = useMemo(() => localCapsules.find((c) => c.id === openLocalId) ?? null, [localCapsules, openLocalId]);
 
@@ -577,6 +615,7 @@ export function CapsulesPage() {
           connected={connected}
           spaceId={spaceId}
           hubProjects={hubProjects}
+          recentProjectId={recentHubProjectId}
           contacts={contacts.filter((u) => !u.disabled && u.id !== activeTeam?.user?.id)}
           onClose={() => setDraft(null)}
           onSentHub={(targetBox) => {
@@ -633,6 +672,7 @@ function NewCapsuleDialog({
   connected,
   spaceId,
   hubProjects,
+  recentProjectId,
   contacts,
   onClose,
   onSentHub,
@@ -642,6 +682,7 @@ function NewCapsuleDialog({
   connected: boolean;
   spaceId: string | null;
   hubProjects: HubProject[];
+  recentProjectId: string;
   contacts: any[];
   onClose: () => void;
   onSentHub: (targetBox: "pool" | "outbox") => void;
@@ -651,20 +692,37 @@ function NewCapsuleDialog({
   const localProjects = useStore(scopedProjectsOf);
   const deviceId = useStore((s) => s.deviceId);
 
+  const orderedHubProjects = useMemo(
+    () => [
+      ...hubProjects.filter((p) => !isLegacyDefaultProject(p)),
+      ...hubProjects.filter((p) => isLegacyDefaultProject(p)),
+    ],
+    [hubProjects],
+  );
+  const isNonDefaultHubProject = (id: string | null | undefined) =>
+    !!id && hubProjects.some((p) => p.id === id && !isLegacyDefaultProject(p));
+
   const POOL_SENTINEL = "__pool__";
   const canSendTeam = connected && (contacts.length > 0 || hubProjects.length > 0);
   const [targetMode, setTargetMode] = useState<"team" | "local">(canSendTeam || draft.to ? "team" : "local");
   const [modeTouched, setModeTouched] = useState(false);
   const [to, setTo] = useState(draft.to ?? (hubProjects.length > 0 ? POOL_SENTINEL : contacts[0]?.id ?? ""));
-  const [hubProjectId, setHubProjectId] = useState<string>(hubProjects[0]?.id ?? "");
+  const [hubProjectId, setHubProjectId] = useState<string>(() =>
+    isNonDefaultHubProject(recentProjectId) ? recentProjectId : "",
+  );
+  const [projectTouched, setProjectTouched] = useState(false);
 
   useEffect(() => {
     if (!modeTouched && canSendTeam) setTargetMode("team");
   }, [canSendTeam, modeTouched]);
 
   useEffect(() => {
-    if (hubProjects.length > 0 && !hubProjectId) setHubProjectId(hubProjects[0].id);
-  }, [hubProjects, hubProjectId]);
+    if (!projectTouched && !hubProjectId && isNonDefaultHubProject(recentProjectId)) {
+      setHubProjectId(recentProjectId);
+    } else if (hubProjectId && !hubProjects.some((p) => p.id === hubProjectId)) {
+      setHubProjectId("");
+    }
+  }, [hubProjects, hubProjectId, projectTouched, recentProjectId]);
 
   useEffect(() => {
     if (to === POOL_SENTINEL) {
@@ -736,15 +794,17 @@ function NewCapsuleDialog({
     try {
       const ctx = await api.capsuleCollectContext(target);
       setContext(ctx);
-      if (target.startsWith("task:")) {
-        const tid = target.slice(5);
-        const t = localTasks.find((x) => x.id === tid);
-        const lp = t?.project_id ? localProjects.find((x) => x.id === t.project_id) : null;
-        if (lp?.hub_project_id) setHubProjectId(lp.hub_project_id);
-      } else if (target.startsWith("project:")) {
-        const pid = target.slice(8);
-        const lp = localProjects.find((x) => x.id === pid);
-        if (lp?.hub_project_id) setHubProjectId(lp.hub_project_id);
+      if (!projectTouched) {
+        if (target.startsWith("task:")) {
+          const tid = target.slice(5);
+          const t = localTasks.find((x) => x.id === tid);
+          const lp = t?.project_id ? localProjects.find((x) => x.id === t.project_id) : null;
+          if (lp?.hub_project_id && isNonDefaultHubProject(lp.hub_project_id)) setHubProjectId(lp.hub_project_id);
+        } else if (target.startsWith("project:")) {
+          const pid = target.slice(8);
+          const lp = localProjects.find((x) => x.id === pid);
+          if (lp?.hub_project_id && isNonDefaultHubProject(lp.hub_project_id)) setHubProjectId(lp.hub_project_id);
+        }
       }
       if (!titleTouched) {
         if (ctx.task?.title) setTitle(`接力：${ctx.task.title}`);
@@ -787,8 +847,8 @@ function NewCapsuleDialog({
 
     const toPool = to === POOL_SENTINEL;
     if (!toPool && !to) return;
-    if (toPool && !hubProjectId) {
-      toast("请选择所属团队项目", "提交到待认领池需关联一个中心团队项目", "warn");
+    if (!hubProjectId) {
+      toast("请选择所属团队项目", "发起团队协作胶囊或提单前需先选择所属项目", "warn");
       return;
     }
     setSending(true);
@@ -797,11 +857,15 @@ function NewCapsuleDialog({
         to_user: toPool ? null : to,
         title: title.trim(),
         body,
-        project_id: hubProjectId || null,
+        project_id: hubProjectId,
         project_remote: remote,
         task_title: taskTitle,
         context: effectiveContext,
       }, spaceId);
+      const chosenProj = hubProjects.find((p) => p.id === hubProjectId);
+      if (chosenProj && !isLegacyDefaultProject(chosenProj)) {
+        saveLastHubProject(spaceId, hubProjectId);
+      }
       toast(
         toPool ? "已提交到项目待认领池" : "胶囊已发出",
         effectiveContext ? `${title.trim()}（已附带结构化现场）` : title.trim(),
@@ -820,7 +884,7 @@ function NewCapsuleDialog({
     !!title.trim() &&
     !collecting &&
     !sending &&
-    (targetMode === "local" || (toPool ? !!hubProjectId : !!to));
+    (targetMode === "local" || (!!hubProjectId && (toPool || !!to)));
 
   return (
     <Dialog
@@ -845,19 +909,30 @@ function NewCapsuleDialog({
         </div>
       )}
 
+      {targetMode === "team" && hubProjects.length === 0 && (
+        <div className="banner warn" style={{ marginBottom: 10 }}>
+          <Icon name="alert" />
+          <span className="banner-t">当前团队暂无可用项目，请先由管理员在「团队 → 项目」中新建项目，或切换为「仅存本机快照（#L）」。</span>
+        </div>
+      )}
+
       <div className={targetMode === "team" ? "cap-form-row" : ""}>
         {targetMode === "team" && hubProjects.length > 0 && (
           <div className="field">
-            所属团队项目（免本地仓库可选）
+            所属团队项目（必选，免本地仓库可选）
             <Select
               block
               label="所属团队项目"
+              placeholder="请选择所属团队项目"
               value={hubProjectId}
-              onChange={setHubProjectId}
-              options={[
-                ...(toPool ? [] : [{ value: "", label: "不绑定具体项目" }]),
-                ...hubProjects.map((p) => ({ value: p.id, label: p.name })),
-              ]}
+              onChange={(v) => {
+                setProjectTouched(true);
+                setHubProjectId(v);
+              }}
+              options={orderedHubProjects.map((p) => ({
+                value: p.id,
+                label: isLegacyDefaultProject(p) ? `${p.name}（历史默认项目）` : p.name,
+              }))}
             />
           </div>
         )}

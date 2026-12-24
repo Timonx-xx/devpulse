@@ -500,7 +500,7 @@ function Connect({
                   <span className="team-step-no">2</span>
                   <div className="team-step-t">
                     <h3>初始化团队名称与首位管理员账号</h3>
-                    <p className="muted small">建好首个管理员账号后将自动创建默认项目并进入该团队空间。</p>
+                    <p className="muted small">建好首个管理员账号后进入团队空间，可在「项目」页按需创建团队项目。</p>
                   </div>
                 </div>
                 <div className="team-form">

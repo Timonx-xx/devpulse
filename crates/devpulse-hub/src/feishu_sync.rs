@@ -1482,26 +1482,48 @@ pub async fn create_intake_from_feishu(
                 }
             }
         } else {
-            // 未显式指定 #项目 时：若团队内恰有 1 个已绑定飞书多维表的活跃项目则自动选用
-            let mut st = db
-                .prepare(
-                    "SELECT DISTINCT p.id, p.name
-                     FROM hub_projects p
-                     JOIN hub_feishu_bindings b ON b.project_id = p.id
-                     WHERE p.archived_at IS NULL AND b.doc_type IN ('bitable','wiki')
-                     ORDER BY p.created_at ASC",
+            // 未显式指定 #项目 时：
+            // 1. 优先落提单人最近使用过的活跃非默认项目（已绑定飞书多维表/知识库，永不落入 #default）；
+            // 2. 否则若团队内恰有 1 个已绑定飞书多维表的活跃非默认项目则自动选用；
+            // 3. 否则要求显式使用 #项目标识 指定项目。
+            let recent_hit = if !reporter_open_id.is_empty() {
+                db.query_row(
+                    "SELECT user_id FROM feishu_member_bindings WHERE open_id=?1",
+                    [reporter_open_id],
+                    |r| r.get::<_, String>(0),
                 )
-                .map_err(|e| IntakeError::Failed(e.to_string()))?;
-            let hits: Vec<(String, String)> = st
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| IntakeError::Failed(e.to_string()))?
-                .filter_map(Result::ok)
-                .collect();
-            if hits.len() == 1 {
-                hits.into_iter().next().unwrap()
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|uid| projects::find_recent_feishu_intake_project_for_user(&db, &uid).ok().flatten())
             } else {
-                let available = list_active_project_slugs(&db);
-                return Err(IntakeError::ProjectNotFound { hint: None, available });
+                None
+            };
+            if let Some(hit) = recent_hit {
+                hit
+            } else {
+                let mut st = db
+                    .prepare(
+                        "SELECT DISTINCT p.id, p.name
+                         FROM hub_projects p
+                         JOIN hub_feishu_bindings b ON b.project_id = p.id
+                         WHERE p.archived_at IS NULL
+                           AND LOWER(p.slug) <> ?1
+                           AND b.doc_type IN ('bitable','wiki')
+                         ORDER BY p.created_at ASC",
+                    )
+                    .map_err(|e| IntakeError::Failed(e.to_string()))?;
+                let hits: Vec<(String, String)> = st
+                    .query_map([projects::LEGACY_DEFAULT_PROJECT_SLUG], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| IntakeError::Failed(e.to_string()))?
+                    .filter_map(Result::ok)
+                    .collect();
+                if hits.len() == 1 {
+                    hits.into_iter().next().unwrap()
+                } else {
+                    let available = list_active_project_slugs(&db);
+                    return Err(IntakeError::ProjectNotFound { hint: None, available });
+                }
             }
         };
 
@@ -1676,13 +1698,19 @@ pub async fn create_intake_from_feishu(
 }
 
 fn list_active_project_slugs(db: &Connection) -> Vec<String> {
-    let Ok(mut st) = db.prepare("SELECT slug, name FROM hub_projects WHERE archived_at IS NULL ORDER BY created_at ASC LIMIT 10") else {
+    let Ok(mut st) = db.prepare(
+        "SELECT slug, name FROM hub_projects
+         WHERE archived_at IS NULL AND LOWER(slug) <> ?1
+         ORDER BY created_at ASC LIMIT 10",
+    ) else {
         return Vec::new();
     };
-    st.query_map([], |r| Ok(format!("`#{}`（{}）", r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .ok()
-        .map(|it| it.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+    st.query_map([projects::LEGACY_DEFAULT_PROJECT_SLUG], |r| {
+        Ok(format!("`#{}`（{}）", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })
+    .ok()
+    .map(|it| it.filter_map(Result::ok).collect())
+    .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------- Webhook 触发与 2 分钟兜底轮询
@@ -2210,6 +2238,126 @@ mod tests {
             }
             other => panic!("期望 ReadOnlyFallback，实际：{other:?}"),
         }
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn unhinted_intake_never_lands_in_default_and_prefers_recent_user_project() {
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code": 0, "tenant_access_token": "tok_mock", "expire": 7200})) }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": { "items": [{"field_name": "标题", "type": 1}, {"field_name": "描述", "type": 1}] }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records",
+                post(|| async { Json(json!({"code": 0, "data": {"record": {"record_id": "rec_recent_1"}}})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let api = FeishuBotApi::with_base("cli_mock", "sec_mock", Brand::Feishu, format!("http://{addr}"));
+        let now = now_ms();
+        {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('alice','alice','爱丽丝','h','member',2,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('alice','ou_alice','爱丽丝',1,1)",
+                [],
+            )
+            .unwrap();
+            // 仅保留的有数据 #default 且绑了飞书多维表
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('p_def','default','默认项目','private','owner',1,1)",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('p_def','alice','developer',1)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_feishu_bindings(id,project_id,doc_url,doc_type,doc_token,table_id,kind,title,created_by,created_at,updated_at)
+                 VALUES ('b_def','p_def','https://acme.feishu.cn/base/AppDef','bitable','AppDef','tblDef','buglist','默认缺陷表','owner',?1,?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,created_at,updated_at)
+                 VALUES ('c_def',1,'alice',NULL,'历史默认项','','p_def','pool',?1,?1)",
+                [now],
+            )
+            .unwrap();
+        }
+
+        let unhinted = parse_intake_command("提单 支付按钮点击无响应").unwrap();
+        assert!(unhinted.project_hint.is_none());
+
+        // 1. 即使 #default 是唯一绑定飞书表的活跃项目且用户有其历史，未指定项目也绝不落入 #default
+        let err1 = create_intake_from_feishu(&hub, &api, &unhinted, "ou_alice", "爱丽丝", None, None)
+            .await
+            .unwrap_err();
+        match err1 {
+            IntakeError::ProjectNotFound { hint, available } => {
+                assert!(hint.is_none());
+                assert!(available.is_empty());
+            }
+            other => panic!("期望 ProjectNotFound（绝不落 #default），实际：{other:?}"),
+        }
+
+        // 2. 新增两个正常项目 #pay 与 #mall（均绑定飞书表）：
+        //    - 无最近正常项目的用户未指定 #项目 -> 要求指定项目（候选不含 #default）
+        {
+            let db = hub.db();
+            for (id, slug, name, app_tok) in [("p_pay", "pay", "支付网关", "AppPay"), ("p_mall", "mall", "商城系统", "AppMall")] {
+                db.execute(
+                    "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES (?1,?2,?3,'private','owner',10,10)",
+                    params![id, slug, name],
+                )
+                .unwrap();
+                db.execute("INSERT INTO hub_project_members VALUES (?1,'alice','developer',10)", [id]).unwrap();
+                db.execute(
+                    "INSERT INTO hub_feishu_bindings(id,project_id,doc_url,doc_type,doc_token,table_id,kind,title,created_by,created_at,updated_at)
+                     VALUES (?1,?2,?3,'bitable',?4,'tbl1','buglist',?5,'owner',?6,?6)",
+                    params![format!("b_{slug}"), id, format!("https://acme.feishu.cn/base/{app_tok}"), app_tok, name, now],
+                )
+                .unwrap();
+            }
+        }
+        let err2 = create_intake_from_feishu(&hub, &api, &unhinted, "ou_alice", "爱丽丝", None, None)
+            .await
+            .unwrap_err();
+        match err2 {
+            IntakeError::ProjectNotFound { hint, available } => {
+                assert!(hint.is_none());
+                assert_eq!(available.len(), 2);
+                assert!(available.iter().all(|s| !s.contains("#default")));
+            }
+            other => panic!("期望多项目未指定时要求选项目，实际：{other:?}"),
+        }
+
+        // 3. Alice 最近在 #mall 活动过 -> 未指定 #项目 提单自动落最近项目 #mall
+        hub.db()
+            .execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,created_at,updated_at)
+                 VALUES ('c_mall',2,'alice',NULL,'商城历史提单','','p_mall','pool',?1,?1)",
+                [now + 10],
+            )
+            .unwrap();
+        let outcome = create_intake_from_feishu(&hub, &api, &unhinted, "ou_alice", "爱丽丝", None, None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.project_name, "商城系统");
 
         srv.abort();
         let _ = srv.await;

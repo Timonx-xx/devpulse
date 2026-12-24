@@ -4,7 +4,7 @@
 //! - 稳定团队标识 `team_meta(team_id, name)`；
 //! - `hub_projects` 与 `hub_project_members(maintainer | developer)`；
 //! - 服务端项目访问与管理权限判定（非项目成员对 `private` 项目一律 403）；
-//! - 旧单团队库启动时自动生成默认项目并迁入已有成员与历史胶囊/任务/飞书派活。
+//! - 已有 Hub 升级时若历史 `#default` 默认项目为空自动归档隐藏，有数据则保留但不作为新内容默认落点。
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -18,7 +18,14 @@ use serde_json::{Value, json};
 
 use crate::{ApiError, ApiResult, Hub, User, bad, require_admin};
 
+pub const LEGACY_DEFAULT_PROJECT_SLUG: &str = "default";
+const MIGRATION_ARCHIVE_EMPTY_DEFAULT: &str = "archive_empty_default_project_v1";
+
 pub const PROJECTS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS hub_migrations (
+  name       TEXT PRIMARY KEY,
+  applied_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS team_meta (
   id         INTEGER PRIMARY KEY CHECK (id = 1),
   team_id    TEXT NOT NULL,
@@ -57,7 +64,7 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> rusqlite::Resu
     Ok(found)
 }
 
-/// 幂等升级项目相关表结构，并对旧单团队数据库自动生成默认项目平滑过渡。
+/// 幂等升级项目相关表结构；仅在升级前存在无归属历史记录（胶囊/任务/飞书派活）的旧单团队库时生成历史默认项目承接。
 pub fn ensure_project_migrations(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(PROJECTS_SCHEMA)?;
 
@@ -98,58 +105,91 @@ pub fn ensure_project_migrations(conn: &Connection) -> rusqlite::Result<()> {
         [],
     )?;
 
-    // 旧库平滑过渡：已有用户但尚无 hub_projects 时自动生成默认项目，全员入组并回填历史记录。
+    // 旧单团队库平滑过渡：仅在存在无 project_id 的历史记录时才生成历史默认项目承接，
+    // 新 Hub 初始化后（仅有用户、无项目且无遗留记录）重启不再自动创建 #default。
     let has_projects: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM hub_projects)", [], |r| r.get(0))?;
     let has_users: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))?;
     if !has_projects && has_users {
-        let creator: String = conn
-            .query_row(
-                "SELECT id FROM users ORDER BY (role='admin') DESC, created_at ASC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "system".into());
-        let pid = new_id();
-        conn.execute(
-            "INSERT INTO hub_projects(id,slug,name,repo_key,sanitized_remote,visibility,archived_at,created_by,created_at,updated_at)
-             VALUES (?1,'default','默认项目',NULL,NULL,'private',NULL,?2,?3,?3)",
-            params![pid, creator, now],
+        let has_legacy_data: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capsules WHERE project_id IS NULL)
+                 OR EXISTS(SELECT 1 FROM team_tasks WHERE project_id IS NULL)
+                 OR EXISTS(SELECT 1 FROM feishu_dispatches WHERE project_id IS NULL)",
+            [],
+            |r| r.get(0),
         )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO hub_project_members(project_id,user_id,project_role,added_at)
-             SELECT ?1, id, CASE WHEN role='admin' THEN 'maintainer' ELSE 'developer' END, ?2 FROM users",
-            params![pid, now],
-        )?;
-        conn.execute("UPDATE capsules SET project_id=?1 WHERE project_id IS NULL", [&pid])?;
-        conn.execute("UPDATE team_tasks SET project_id=?1 WHERE project_id IS NULL", [&pid])?;
-        conn.execute("UPDATE feishu_dispatches SET project_id=?1 WHERE project_id IS NULL", [&pid])?;
+        if has_legacy_data {
+            let creator: String = conn
+                .query_row(
+                    "SELECT id FROM users ORDER BY (role='admin') DESC, created_at ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "system".into());
+            let pid = new_id();
+            conn.execute(
+                "INSERT INTO hub_projects(id,slug,name,repo_key,sanitized_remote,visibility,archived_at,created_by,created_at,updated_at)
+                 VALUES (?1,?2,'默认项目',NULL,NULL,'private',NULL,?3,?4,?4)",
+                params![pid, LEGACY_DEFAULT_PROJECT_SLUG, creator, now],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO hub_project_members(project_id,user_id,project_role,added_at)
+                 SELECT ?1, id, CASE WHEN role='admin' THEN 'maintainer' ELSE 'developer' END, ?2 FROM users",
+                params![pid, now],
+            )?;
+            conn.execute("UPDATE capsules SET project_id=?1 WHERE project_id IS NULL", [&pid])?;
+            conn.execute("UPDATE team_tasks SET project_id=?1 WHERE project_id IS NULL", [&pid])?;
+            conn.execute("UPDATE feishu_dispatches SET project_id=?1 WHERE project_id IS NULL", [&pid])?;
+        }
     }
 
     Ok(())
 }
 
-pub fn ensure_default_project_on_setup(tx: &Connection, admin_id: &str, now: i64) -> rusqlite::Result<String> {
-    if let Some(existing) = tx
-        .query_row("SELECT id FROM hub_projects ORDER BY created_at ASC LIMIT 1", [], |r| r.get::<_, String>(0))
+/// 已有 Hub 升级时处理历史 `#default` 默认项目：
+/// - 若默认项目为空（无胶囊/提单、无飞书源绑定、无有效项目知识库数据）则自动归档隐藏；
+/// - 若已有数据则保留，但后续不作为新内容的默认落点。
+/// 幂等记录迁移标记，避免管理员后续手动取消归档后重启被重新归档。
+pub fn archive_empty_default_project(conn: &Connection) -> rusqlite::Result<bool> {
+    let applied: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub_migrations WHERE name=?1)",
+        [MIGRATION_ARCHIVE_EMPTY_DEFAULT],
+        |r| r.get(0),
+    )?;
+    if applied {
+        return Ok(false);
+    }
+
+    let now = now_ms();
+    let mut archived = false;
+    if let Some(pid) = conn
+        .query_row(
+            "SELECT id FROM hub_projects WHERE slug=?1 COLLATE NOCASE AND archived_at IS NULL LIMIT 1",
+            [LEGACY_DEFAULT_PROJECT_SLUG],
+            |r| r.get::<_, String>(0),
+        )
         .optional()?
     {
-        tx.execute(
-            "INSERT OR IGNORE INTO hub_project_members(project_id,user_id,project_role,added_at) VALUES (?1,?2,'maintainer',?3)",
-            params![existing, admin_id, now],
+        let has_data: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capsules WHERE project_id=?1)
+                 OR EXISTS(SELECT 1 FROM hub_feishu_bindings WHERE project_id=?1)
+                 OR EXISTS(SELECT 1 FROM hub_kb_entries WHERE scope='project' AND project_id=?1 AND deleted_at IS NULL)",
+            [&pid],
+            |r| r.get(0),
         )?;
-        return Ok(existing);
+        if !has_data {
+            conn.execute(
+                "UPDATE hub_projects SET archived_at=?1, updated_at=?1 WHERE id=?2 AND archived_at IS NULL",
+                params![now, pid],
+            )?;
+            archived = true;
+        }
     }
-    let pid = new_id();
-    tx.execute(
-        "INSERT INTO hub_projects(id,slug,name,repo_key,sanitized_remote,visibility,archived_at,created_by,created_at,updated_at)
-         VALUES (?1,'default','默认项目',NULL,NULL,'private',NULL,?2,?3,?3)",
-        params![pid, admin_id, now],
+
+    conn.execute(
+        "INSERT OR IGNORE INTO hub_migrations(name, applied_at) VALUES (?1, ?2)",
+        params![MIGRATION_ARCHIVE_EMPTY_DEFAULT, now],
     )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO hub_project_members(project_id,user_id,project_role,added_at) VALUES (?1,?2,'maintainer',?3)",
-        params![pid, admin_id, now],
-    )?;
-    Ok(pid)
+    Ok(archived)
 }
 
 pub fn load_team_meta(db: &Connection) -> rusqlite::Result<(String, String)> {
@@ -193,11 +233,79 @@ pub fn find_project_by_remote(db: &Connection, remote: &str) -> rusqlite::Result
         return Ok(None);
     };
     db.query_row(
-        "SELECT id FROM hub_projects WHERE repo_key=?1 AND archived_at IS NULL ORDER BY created_at ASC LIMIT 1",
-        [rk],
+        "SELECT id FROM hub_projects
+         WHERE repo_key=?1 AND archived_at IS NULL AND LOWER(slug)<>?2
+         ORDER BY created_at ASC LIMIT 1",
+        params![rk, LEGACY_DEFAULT_PROJECT_SLUG],
         |r| r.get(0),
     )
     .optional()
+}
+
+/// 查找用户最近使用过的活跃非默认项目（永不返回 `#default`）。
+/// 若指定 `peer_user_id`，要求发送方与接收方均具备该项目访问权限。
+pub fn find_recent_project_for_user(
+    db: &Connection,
+    user_id: &str,
+    peer_user_id: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    let mut st = db.prepare(
+        "SELECT u.project_id
+         FROM (
+           SELECT project_id, updated_at AS ts, no AS tie FROM capsules
+             WHERE project_id IS NOT NULL AND (from_user=?1 OR to_user=?1)
+           UNION ALL
+           SELECT project_id, updated_at AS ts, version AS tie FROM hub_kb_entries
+             WHERE scope='project' AND project_id<>'' AND updated_by=?1 AND deleted_at IS NULL
+           UNION ALL
+           SELECT project_id, updated_at AS ts, rowid AS tie FROM feishu_dispatches
+             WHERE project_id IS NOT NULL AND target_user_id=?1
+         ) u
+         JOIN hub_projects p ON p.id = u.project_id
+         WHERE p.archived_at IS NULL
+           AND LOWER(p.slug) <> ?2
+           AND (p.visibility='team'
+                OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))
+           AND (?3 IS NULL
+                OR p.visibility='team'
+                OR EXISTS(SELECT 1 FROM hub_project_members m2 WHERE m2.project_id=p.id AND m2.user_id=?3))
+         GROUP BY u.project_id
+         ORDER BY MAX(u.ts) DESC, MAX(u.tie) DESC
+         LIMIT 1",
+    )?;
+    st.query_row(params![user_id, LEGACY_DEFAULT_PROJECT_SLUG, peer_user_id], |r| r.get(0))
+        .optional()
+}
+
+/// 查找用户最近使用且绑定了飞书多维表/知识库的活跃非默认项目（永不返回 `#default`）。
+pub fn find_recent_feishu_intake_project_for_user(
+    db: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let mut st = db.prepare(
+        "SELECT p.id, p.name
+         FROM (
+           SELECT project_id, updated_at AS ts, no AS tie FROM capsules
+             WHERE project_id IS NOT NULL AND (from_user=?1 OR to_user=?1)
+           UNION ALL
+           SELECT project_id, updated_at AS ts, version AS tie FROM hub_kb_entries
+             WHERE scope='project' AND project_id<>'' AND updated_by=?1 AND deleted_at IS NULL
+           UNION ALL
+           SELECT project_id, updated_at AS ts, rowid AS tie FROM feishu_dispatches
+             WHERE project_id IS NOT NULL AND target_user_id=?1
+         ) u
+         JOIN hub_projects p ON p.id = u.project_id
+         WHERE p.archived_at IS NULL
+           AND LOWER(p.slug) <> ?2
+           AND (p.visibility='team'
+                OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))
+           AND EXISTS(SELECT 1 FROM hub_feishu_bindings b WHERE b.project_id=p.id AND b.doc_type IN ('bitable','wiki'))
+         GROUP BY p.id, p.name
+         ORDER BY MAX(u.ts) DESC, MAX(u.tie) DESC
+         LIMIT 1",
+    )?;
+    st.query_row(params![user_id, LEGACY_DEFAULT_PROJECT_SLUG], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
 }
 
 /// 按 `#项目名` / slug / name 匹配团队内未归档项目（精确优先，其次唯一前缀/包含）。
@@ -367,7 +475,9 @@ pub async fn list_projects(
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
-    let sql = format!("{PROJECT_SELECT_FOR_USER} {where_sql} ORDER BY p.archived_at IS NOT NULL ASC, p.created_at ASC");
+    let sql = format!(
+        "{PROJECT_SELECT_FOR_USER} {where_sql} ORDER BY p.archived_at IS NOT NULL ASC, (LOWER(p.slug) = '{LEGACY_DEFAULT_PROJECT_SLUG}') ASC, p.created_at ASC"
+    );
     let mut st = db.prepare(&sql)?;
     let projects: Vec<Value> = st
         .query_map([&user.id], project_row_json)?

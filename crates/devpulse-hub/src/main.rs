@@ -228,6 +228,7 @@ impl Hub {
         projects::ensure_project_migrations(&conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
         feishu_sync::ensure_m3_migrations(&mut conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
         kb::ensure_kb_migrations(&conn).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
+        projects::archive_empty_default_project(&conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
@@ -380,9 +381,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
         "INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![id, username, display, hash, role, now],
     )?;
-    if setup {
-        projects::ensure_default_project_on_setup(&db, &id, now)?;
-    } else {
+    if !setup {
         let proj_role = if role == "admin" { "maintainer" } else { "developer" };
         for pid in pre_projects {
             let active: bool = db.query_row(
@@ -1034,18 +1033,30 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
             None => None,
         },
     };
-    if to_user.is_none() && resolved_project_id.is_none() {
-        return Err(bad("提交到待认领池需先选择所属团队项目"));
+    let resolved_project_id = match resolved_project_id {
+        Some(pid) => Some(pid),
+        None => projects::find_recent_project_for_user(&db, &u.id, to_user.as_deref())?,
+    };
+    let Some(resolved_project_id) = resolved_project_id else {
+        let has_active_projects: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hub_projects WHERE archived_at IS NULL AND LOWER(slug) <> ?1)",
+            [projects::LEGACY_DEFAULT_PROJECT_SLUG],
+            |r| r.get(0),
+        )?;
+        let msg = if has_active_projects {
+            "请先选择所属团队项目"
+        } else {
+            "当前团队暂无可用项目，请先由管理员创建并选择所属团队项目"
+        };
+        return Err(bad(msg));
+    };
+    if !projects::can_access_project(&db, &u.id, &resolved_project_id)? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "无权在该项目发起协作胶囊".into()));
     }
-    if let Some(ref pid) = resolved_project_id {
-        if !projects::can_access_project(&db, &u.id, pid)? {
-            return Err(ApiError(StatusCode::FORBIDDEN, "无权在该项目发起协作胶囊".into()));
-        }
-        if let Some(ref target) = to_user
-            && !projects::can_access_project(&db, target, pid)?
-        {
-            return Err(ApiError(StatusCode::FORBIDDEN, "接收人没有该项目的访问权限".into()));
-        }
+    if let Some(ref target) = to_user
+        && !projects::can_access_project(&db, target, &resolved_project_id)?
+    {
+        return Err(ApiError(StatusCode::FORBIDDEN, "接收人没有该项目的访问权限".into()));
     }
     let no: i64 = db.query_row("SELECT COALESCE(MAX(no),0)+1 FROM capsules", [], |r| r.get(0))?;
     let id = new_id();
@@ -1053,7 +1064,7 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     let initial_status = if to_user.is_some() { "open" } else { "pool" };
     db.execute(
         "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
-        params![id, no, u.id, to_user, title, req.body, resolved_project_id, remote, task_title, context_json, initial_status, now],
+        params![id, no, u.id, to_user, title, req.body, &resolved_project_id, remote, task_title, context_json, initial_status, now],
     )?;
     let seq = if let Some(ref target) = to_user {
         push_event(&db, target, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?
@@ -1064,8 +1075,8 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     db.commit()?;
     if let (Some(target), Some(seq)) = (to_user.as_deref(), seq) {
         hub.stream.notify_user_event(target, seq);
-    } else if let Some(ref pid) = resolved_project_id {
-        hub.stream.notify_projects(vec![pid.clone()], "capsules.updated", &u.id);
+    } else {
+        hub.stream.notify_projects(vec![resolved_project_id], "capsules.updated", &u.id);
     }
     Ok(Json(json!({"capsule": c})))
 }
@@ -1782,13 +1793,32 @@ mod tests {
         assert_eq!(h.db().query_row("SELECT COUNT(*) FROM login_failures",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
 
+    fn seed_project(h: &Hub, id: &str, slug: &str, name: &str, members: &[&str]) {
+        let db = h.db();
+        let creator = members.first().copied().unwrap_or("owner");
+        db.execute(
+            "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES (?1,?2,?3,'private',?4,1,1)",
+            params![id, slug, name, creator],
+        )
+        .unwrap();
+        for (i, uid) in members.iter().enumerate() {
+            let role = if i == 0 { "maintainer" } else { "developer" };
+            db.execute(
+                "INSERT OR IGNORE INTO hub_project_members(project_id,user_id,project_role,added_at) VALUES (?1,?2,?3,1)",
+                params![id, uid, role],
+            )
+            .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn capsule_participants_and_transitions() {
         let h = hub();
         let outsider = seed(&h,"owner","admin");
         let sender = seed(&h,"alice","member");
         let receiver = seed(&h,"bob","member");
-        let req = serde_json::from_value(json!({"to_user":"bob","title":"demo"})).unwrap();
+        seed_project(&h, "proj_demo", "demo", "演示项目", &["alice", "bob"]);
+        let req = serde_json::from_value(json!({"to_user":"bob","project_id":"proj_demo","title":"demo"})).unwrap();
         let result = create_capsule(State(h.clone()),sender.clone(),Json(req)).await.unwrap();
         let id = result["capsule"]["id"].as_str().unwrap().to_owned();
         let change = |actor, status: &str| capsule_status(State(h.clone()),actor,Path(id.clone()),Json(StatusReq {status:status.into(), note: None}));
@@ -1824,8 +1854,10 @@ mod tests {
         let h = hub();
         let sender = seed(&h, "alice", "member");
         let receiver = seed(&h, "bob", "member");
+        seed_project(&h, "proj_dp", "devpulse", "DevPulse", &["alice", "bob"]);
         let req: NewCapsule = serde_json::from_value(json!({
             "to_user": "bob",
+            "project_id": "proj_dp",
             "title": "接力结构化现场",
             "body": "请继续补完 UI 卡片",
             "context": {
@@ -2325,10 +2357,11 @@ mod tests {
             .unwrap();
         let bob_code = bob_inv["invite"]["code"].as_str().unwrap().to_string();
 
+        seed_project(&h, "proj_mem", "member-test", "成员测试项目", &["owner", "alice", "bob"]);
         let cap = create_capsule(
             State(h.clone()),
             alice.clone(),
-            Json(serde_json::from_value(json!({"to_user": "bob", "title": "历史接力", "body": "内容"})).unwrap()),
+            Json(serde_json::from_value(json!({"to_user": "bob", "project_id": "proj_mem", "title": "历史接力", "body": "内容"})).unwrap()),
         )
         .await
         .unwrap();
@@ -2842,5 +2875,335 @@ mod tests {
         assert!(kb_nc_body["entries"][0]["content"].is_null());
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn new_hub_setup_does_not_create_default_project_even_after_reopen() {
+        let dir = std::env::temp_dir().join(format!("dp-hub-no-default-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("hub.db");
+
+        let tok = {
+            let h = Hub::open(&db_path).unwrap();
+            let res = create_user(&h, &signup("owner"), true).unwrap();
+            let cnt: i64 = h.db().query_row("SELECT COUNT(*) FROM hub_projects", [], |r| r.get(0)).unwrap();
+            assert_eq!(cnt, 0, "新 Hub 初始化不得自动创建默认项目");
+            res["token"].as_str().unwrap().to_string()
+        };
+
+        // 重启重新打开 DB 后依然不会偷偷生成 #default
+        let h2 = Hub::open(&db_path).unwrap();
+        let cnt2: i64 = h2.db().query_row("SELECT COUNT(*) FROM hub_projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt2, 0, "新 Hub 重启后不得回填创建 #default");
+        let list = projects::list_projects(
+            State(h2.clone()),
+            headers(&tok),
+            Query(projects::ListProjectsQuery { all: Some(true), include_archived: Some(true) }),
+        )
+        .await
+        .unwrap();
+        assert!(list["projects"].as_array().unwrap().is_empty());
+
+        drop(h2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upgrade_archives_empty_default_project_and_preserves_non_empty_default() {
+        // 辅助：构造升级前的 M1+ 已有 Hub DB（带 #default，尚未运行 archive_empty_default_project_v1）
+        let make_existing_hub_db = |tag: &str| -> (std::path::PathBuf, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!("dp-hub-upg-{tag}-{}", new_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("hub.db");
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(ACCESS_SCHEMA).unwrap();
+            conn.execute_batch(feishu::FEISHU_SCHEMA).unwrap();
+            feishu::ensure_feishu_bot_columns(&conn).unwrap();
+            ensure_capsule_context_column(&conn).unwrap();
+            ensure_invite_revoked_column(&conn).unwrap();
+            projects::ensure_project_migrations(&conn).unwrap();
+            feishu_sync::ensure_m3_migrations(&mut conn).unwrap();
+            kb::ensure_kb_migrations(&conn).unwrap();
+            conn.execute("INSERT INTO users VALUES ('u1','owner','管理员','hash','admin',10,NULL)", []).unwrap();
+            conn.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,archived_at,created_by,created_at,updated_at)
+                 VALUES ('p_def','default','默认项目','private',NULL,'u1',10,10)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO hub_project_members VALUES ('p_def','u1','maintainer',10)", []).unwrap();
+            (dir, db_path)
+        };
+
+        // 场景 A：空 #default 升级时自动归档隐藏；管理员手动恢复后重启不重复归档
+        {
+            let (dir, db_path) = make_existing_hub_db("empty");
+            let h = Hub::open(&db_path).unwrap();
+            let admin_tok = {
+                let db = h.db();
+                let archived_at: Option<i64> = db
+                    .query_row("SELECT archived_at FROM hub_projects WHERE id='p_def'", [], |r| r.get(0))
+                    .unwrap();
+                assert!(archived_at.is_some(), "空默认项目升级后应自动归档");
+                h.issue_token(&db, "u1", None).unwrap()
+            };
+            let admin_h = headers(&admin_tok);
+            let active = projects::list_projects(
+                State(h.clone()),
+                admin_h.clone(),
+                Query(projects::ListProjectsQuery { all: Some(true), include_archived: None }),
+            )
+            .await
+            .unwrap();
+            assert!(active["projects"].as_array().unwrap().is_empty());
+
+            let with_arch = projects::list_projects(
+                State(h.clone()),
+                admin_h.clone(),
+                Query(projects::ListProjectsQuery { all: Some(true), include_archived: Some(true) }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(with_arch["projects"].as_array().unwrap().len(), 1);
+
+            // 管理员手动取消归档后重启，不应被再次归档
+            let _ = projects::update_project(
+                State(h.clone()),
+                admin_h,
+                Path("p_def".into()),
+                Json(projects::UpdateProjectReq { archived: Some(false), ..Default::default() }),
+            )
+            .await
+            .unwrap();
+            drop(h);
+
+            let h2 = Hub::open(&db_path).unwrap();
+            let archived_after: Option<i64> = h2
+                .db()
+                .query_row("SELECT archived_at FROM hub_projects WHERE id='p_def'", [], |r| r.get(0))
+                .unwrap();
+            assert!(archived_after.is_none(), "管理员手动恢复后重启不应重新归档");
+            drop(h2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 场景 B：#default 有胶囊数据 -> 保留不归档
+        {
+            let (dir, db_path) = make_existing_hub_db("capsule");
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute(
+                    "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,created_at,updated_at)
+                     VALUES ('c1',1,'u1',NULL,'历史提单','','p_def','pool',100,100)",
+                    [],
+                )
+                .unwrap();
+            }
+            let h = Hub::open(&db_path).unwrap();
+            let arch: Option<i64> = h
+                .db()
+                .query_row("SELECT archived_at FROM hub_projects WHERE id='p_def'", [], |r| r.get(0))
+                .unwrap();
+            assert!(arch.is_none(), "有胶囊/提单数据时应保留 #default");
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 场景 C：#default 有知识库数据 -> 保留不归档
+        {
+            let (dir, db_path) = make_existing_hub_db("kb");
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute(
+                    "INSERT INTO hub_kb_entries(id,scope,project_id,path,source_kind,title,content,content_sha256,updated_by,created_at,updated_at)
+                     VALUES ('kb1','project','p_def','docs/a.md','manual','规范','正文','sha','u1',100,100)",
+                    [],
+                )
+                .unwrap();
+            }
+            let h = Hub::open(&db_path).unwrap();
+            let arch: Option<i64> = h
+                .db()
+                .query_row("SELECT archived_at FROM hub_projects WHERE id='p_def'", [], |r| r.get(0))
+                .unwrap();
+            assert!(arch.is_none(), "有知识库数据时应保留 #default");
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 场景 D：#default 有飞书提单源绑定 -> 保留不归档
+        {
+            let (dir, db_path) = make_existing_hub_db("feishu");
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute(
+                    "INSERT INTO hub_feishu_bindings(id,project_id,doc_url,doc_type,doc_token,table_id,kind,title,created_by,created_at,updated_at)
+                     VALUES ('b1','p_def','https://acme.feishu.cn/base/App1','bitable','App1','tbl1','buglist','缺陷表','u1',100,100)",
+                    [],
+                )
+                .unwrap();
+            }
+            let h = Hub::open(&db_path).unwrap();
+            let arch: Option<i64> = h
+                .db()
+                .query_row("SELECT archived_at FROM hub_projects WHERE id='p_def'", [], |r| r.get(0))
+                .unwrap();
+            assert!(arch.is_none(), "有飞书提单源绑定时应保留 #default");
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 场景 E：旧单团队库仅有用户、无历史胶囊/任务/派活记录 -> 不自动建 #default
+        {
+            let dir = std::env::temp_dir().join(format!("dp-hub-legacy-nodata-{}", new_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("hub.db");
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch(SCHEMA).unwrap();
+                conn.execute_batch(ACCESS_SCHEMA).unwrap();
+                conn.execute_batch(feishu::FEISHU_SCHEMA).unwrap();
+                conn.execute("INSERT INTO users VALUES ('u1','owner','管理员','hash','admin',10,NULL)", []).unwrap();
+            }
+            let h = Hub::open(&db_path).unwrap();
+            let cnt: i64 = h.db().query_row("SELECT COUNT(*) FROM hub_projects", [], |r| r.get(0)).unwrap();
+            assert_eq!(cnt, 0, "无遗留数据的旧库升级不应生成 #default");
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn unspecified_project_capsule_and_pool_never_fall_back_to_default_and_use_recent_or_require_selection() {
+        let h = hub();
+        let _owner = seed(&h, "owner", "admin");
+        let alice = seed(&h, "alice", "member");
+        let _bob = seed(&h, "bob", "member");
+        let pm = seed(&h, "pm", "member");
+
+        // 保留的有数据 #default（创建时间最早），外加两个正常项目 proj_a 与 proj_b
+        seed_project(&h, "p_def", "default", "默认项目", &["owner", "alice", "bob", "pm"]);
+        seed_project(&h, "proj_a", "alpha", "Alpha 业务", &["owner", "alice", "bob", "pm"]);
+        seed_project(&h, "proj_b", "beta", "Beta 业务", &["owner", "alice", "pm"]);
+        h.db()
+            .execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,created_at,updated_at)
+                 VALUES ('c_legacy',1,'alice','bob','历史默认项目胶囊','','p_def','open',100,100)",
+                [],
+            )
+            .unwrap();
+        h.db()
+            .execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,created_at,updated_at)
+                 VALUES ('c_legacy_pm',2,'pm',NULL,'历史默认项目提单','','p_def','pool',101,101)",
+                [],
+            )
+            .unwrap();
+
+        // 列表排序应将正常项目排在历史 #default 之前
+        let listed = projects::list_projects(
+            State(h.clone()),
+            alice.clone(),
+            Query(projects::ListProjectsQuery::default()),
+        )
+        .await
+        .unwrap();
+        let slugs: Vec<&str> = listed["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs.last().copied(), Some("default"));
+
+        // 1. 仅在 #default 有历史数据时，未指定项目的定向胶囊与待认领池提单都必须要求选项目（绝不落 #default）
+        let err_pool = create_capsule(
+            State(h.clone()),
+            pm.clone(),
+            Json(serde_json::from_value(json!({"title": "未选项目的提单"})).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_pool.0, StatusCode::BAD_REQUEST);
+
+        let err_dir = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"to_user": "bob", "title": "未选项目的胶囊"})).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_dir.0, StatusCode::BAD_REQUEST);
+
+        // 2. Alice 显式在 proj_a 发胶囊后，再次未指定项目发胶囊自动落用户最近项目 proj_a
+        let c_a = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"to_user": "bob", "project_id": "proj_a", "title": "明确发给 Alpha"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c_a["capsule"]["project_id"], "proj_a");
+
+        let c_recent_a = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"to_user": "bob", "title": "未指定项目应落 Alpha"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c_recent_a["capsule"]["project_id"], "proj_a");
+
+        // 3. Alice 在 proj_b（Bob 无权访问）提交待认领池提单后：
+        //    - 未指定项目的待认领池提单落最新项目 proj_b；
+        //    - 未指定项目且发给 Bob 的定向胶囊应落双方均有权的最近项目 proj_a（而非越权 403 或落 #default）
+        let _ = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"project_id": "proj_b", "title": "明确提单到 Beta"})).unwrap()),
+        )
+        .await
+        .unwrap();
+
+        let pool_recent_b = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"title": "未指定项目提单应落 Beta"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pool_recent_b["capsule"]["project_id"], "proj_b");
+        assert_eq!(pool_recent_b["capsule"]["status"], "pool");
+
+        let dir_to_bob = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"to_user": "bob", "title": "发给 Bob 应落双方可访问的 Alpha"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dir_to_bob["capsule"]["project_id"], "proj_a");
+
+        // 4. 显式指定保留的 #default 仍允许，但之后未指定项目的新内容仍不以 #default 为默认落点
+        let explicit_def = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"project_id": "p_def", "title": "显式补录历史默认项目"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit_def["capsule"]["project_id"], "p_def");
+
+        let after_def = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"title": "之后未指定项目仍不落默认项目"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_ne!(after_def["capsule"]["project_id"], "p_def");
+        // 最近一次非默认项目活动是上一步发给 Bob 落入的 proj_a
+        assert_eq!(after_def["capsule"]["project_id"], "proj_a");
     }
 }
