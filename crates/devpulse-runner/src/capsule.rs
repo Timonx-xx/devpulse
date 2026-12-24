@@ -13,12 +13,24 @@ use devpulse_core::model::*;
 use serde::{Deserialize, Serialize};
 
 use crate::git;
+use crate::knowledge;
 
 const RECENT_COMMIT_LIMIT: usize = 6;
 const DIFF_FILE_SNIPPET_LIMIT: usize = 20;
 const PER_FILE_DIFF_LINES: usize = 50;
 const PER_FILE_DIFF_CHARS: usize = 2_200;
 const TOTAL_DIFF_SUMMARY_BUDGET: usize = 12_000;
+const PROMPT_DIFF_SUMMARY_CHARS: usize = 6_000;
+
+pub const DEFAULT_DIFF_PAGE_LINES: usize = 120;
+pub const MIN_DIFF_PAGE_LINES: usize = 10;
+pub const MAX_DIFF_PAGE_LINES: usize = 250;
+pub const DEFAULT_DIFF_PAGE_CHARS: usize = 6_000;
+pub const MIN_DIFF_PAGE_CHARS: usize = 500;
+pub const MAX_DIFF_PAGE_CHARS: usize = 12_000;
+pub const DEFAULT_DIFF_PAGE_MAX_TOKENS: usize = 2_500;
+const MAX_SINGLE_DIFF_LINE_CHARS: usize = 400;
+const MAX_MULTI_FILE_DIFF_SCAN: usize = 60;
 
 /// 任务侧结构化现场采集输入（在锁内从 SQLite 读出，避免持锁执行 git CLI）。
 pub struct TaskCollectSeed {
@@ -412,7 +424,22 @@ pub fn prepare_restore(repo: &Path, branch: Option<&str>, head_commit: Option<&s
     }
 }
 
+fn short_ref(rev: &str, len: usize) -> String {
+    rev.trim().chars().take(len).collect()
+}
+
+/// 判断恢复现场时是否可省略内联 Diff 摘要（精确命中提交且发送端工作区无未提交改动）。
+pub fn should_omit_inline_diff(ctx: Option<&CapsuleContext>, plan: Option<&RestorePlan>) -> bool {
+    plan.is_some_and(|p| p.exact_commit)
+        && ctx.and_then(|c| c.git.as_ref()).is_some_and(|g| !g.dirty)
+}
+
 /// 生成供接收方一键派活的完整结构化续接提示词。
+///
+/// TS-06 节流策略：
+/// - 仅预塞交接摘要 + 改动文件清单；当接收端已精确命中原提交且发送端无未提交改动时，
+///   不预塞内联 Diff 正文，改为指引 Agent 按需分页调用 `read_incremental_diff`（或 `git diff`）。
+/// - 当发送端含未提交改动或接收端未精确命中原提交时，仍保留限长 Diff 摘要以免丢失现场。
 pub fn build_restore_prompt(
     capsule_no: i64,
     title: &str,
@@ -436,6 +463,8 @@ pub fn build_restore_prompt(
         out.push('\n');
     }
 
+    let omit_inline_diff = should_omit_inline_diff(ctx, plan);
+
     if let Some(c) = ctx {
         let mut meta = Vec::new();
         if let Some(proj) = &c.project {
@@ -446,8 +475,12 @@ pub fn build_restore_prompt(
                 meta.push(format!("原分支：{b}"));
             }
             if let Some(h) = &g.head_commit {
-                let short: String = h.chars().take(8).collect();
-                meta.push(format!("提交：{short}"));
+                meta.push(format!("提交：{}", short_ref(h, 8)));
+            }
+            if let Some(b) = &g.base_commit
+                && Some(b.as_str()) != g.head_commit.as_deref()
+            {
+                meta.push(format!("Diff 基线：{}", short_ref(b, 8)));
             }
             if g.dirty {
                 meta.push(format!("发件端工作区有未提交改动（暂存 {} / 未暂存 {} / 未跟踪 {}）", g.staged, g.unstaged, g.untracked));
@@ -518,20 +551,417 @@ pub fn build_restore_prompt(
             if !d.skipped_sensitive.is_empty() {
                 out.push_str(&format!("- 注：已跳过敏感文件内容（{}）\n", d.skipped_sensitive.join("、")));
             }
-            if !d.summary.is_empty() {
-                let snippet: String = d.summary.chars().take(6_000).collect();
+
+            let head_hint = c
+                .git
+                .as_ref()
+                .and_then(|g| g.head_commit.as_deref())
+                .or_else(|| plan.and_then(|p| p.matched_commit.as_deref()))
+                .map(|h| short_ref(h, 12));
+            let base_hint = c
+                .git
+                .as_ref()
+                .and_then(|g| g.base_commit.as_deref())
+                .filter(|b| Some(*b) != c.git.as_ref().and_then(|g| g.head_commit.as_deref()))
+                .map(|b| short_ref(b, 12));
+
+            if omit_inline_diff {
+                let head_disp = head_hint.as_deref().unwrap_or("HEAD");
+                out.push_str(&format!(
+                    "- 增量 Diff 已按需延迟加载（工作区已精确命中提交 `{head_disp}` 且发送端无未提交改动）。\n"
+                ));
+                if let Some(ref b) = base_hint {
+                    out.push_str(&format!(
+                        "- 如需查看具体改动，请按文件清单调用 `read_incremental_diff(base_ref=\"{b}\", head_ref=\"{head_disp}\", path=\"<文件路径>\")`（限大小分页；传 `stat_only=true` 可重查清单），或执行 `git diff {b}..{head_disp} -- <文件路径>`。\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "- 如需查看提交差异，请按需调用 `read_incremental_diff(head_ref=\"{head_disp}\", path=\"<文件路径>\")`（限大小分页），或执行 `git show --stat {head_disp}`。\n"
+                    ));
+                }
+            } else if !d.summary.is_empty() {
+                let summary_len = d.summary.chars().count();
+                let snippet: String = d.summary.chars().take(PROMPT_DIFF_SUMMARY_CHARS).collect();
                 out.push_str("\n### Diff 摘要\n```diff\n");
                 out.push_str(&snippet);
-                if d.summary.chars().count() > 6_000 || d.truncated {
+                if summary_len > PROMPT_DIFF_SUMMARY_CHARS || d.truncated {
                     out.push_str("\n…（更多差异已省略）");
                 }
                 out.push_str("\n```\n");
+                if (summary_len > PROMPT_DIFF_SUMMARY_CHARS || d.truncated)
+                    && let (Some(b), Some(h)) = (base_hint.as_deref(), plan.and_then(|p| p.matched_commit.as_deref()).map(|m| short_ref(m, 12)))
+                {
+                    out.push_str(&format!(
+                        "- 已提交部分的其余增量差异可按需调用 `read_incremental_diff(base_ref=\"{b}\", head_ref=\"{h}\", path=\"<文件路径>\")` 分页拉取。\n"
+                    ));
+                }
             }
         }
     }
 
     out.push_str("\n请先核对当前工作区代码与上述交接现场，确认现状后继续推进并完成目标。");
     out
+}
+
+/// Agent 按需拉取增量 Diff 的分页请求参数。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IncrementalDiffRequest {
+    /// 基线提交或引用（省略时：有未提交改动取 `HEAD`，否则取目标提交的父提交 `~1` 或空树）。
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    /// 目标提交或引用（省略时对比工作区，包含未提交与未跟踪文件）。
+    #[serde(default)]
+    pub head_ref: Option<String>,
+    /// 可选单文件相对路径（推荐按文件清单逐文件按需拉取）。
+    #[serde(default)]
+    pub path: Option<String>,
+    /// 仅返回改动文件清单与增删行统计，不返回 Diff 正文。
+    #[serde(default)]
+    pub stat_only: bool,
+    /// 起始行号（从 1 开始，默认 1）。
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    /// 单页最多返回行数（默认 120，范围 10..=250）。
+    #[serde(default)]
+    pub max_lines: Option<usize>,
+    /// 单页最大字符数硬上限（默认 6000，范围 500..=12000，同时受 Token 硬上限约束）。
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+}
+
+/// 分页增量 Diff 返回结果。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IncrementalDiffPage {
+    pub base_commit: String,
+    pub head_commit: Option<String>,
+    pub path: Option<String>,
+    pub stat_only: bool,
+    pub total_files: usize,
+    pub additions: i64,
+    pub deletions: i64,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub returned_chars: usize,
+    pub truncated: bool,
+    pub next_start_line: Option<usize>,
+    pub skipped_sensitive: Vec<String>,
+    pub estimated_tokens: usize,
+    pub rendered: String,
+}
+
+fn sanitize_diff_rel_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let clean = trimmed.strip_prefix("./").unwrap_or(&trimmed).trim().to_string();
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.starts_with('-')
+        || clean.contains('\0')
+        || clean.split('/').any(|seg| seg == "..")
+    {
+        return Err(format!("非法文件路径：`{raw}`"));
+    }
+    if is_sensitive_path(&clean) {
+        return Err(format!("已拒绝读取敏感文件 `{clean}` 的 Diff 内容"));
+    }
+    Ok(clean)
+}
+
+fn clamp_diff_line(line: &str) -> String {
+    let mut it = line.chars();
+    let out: String = it.by_ref().take(MAX_SINGLE_DIFF_LINE_CHARS).collect();
+    if it.next().is_some() {
+        format!("{out}…（单行超长已截断）")
+    } else {
+        out
+    }
+}
+
+fn format_next_call_hint(
+    base_short: &str,
+    head_short: Option<&str>,
+    path: Option<&str>,
+    stat_only: bool,
+    next_start: usize,
+) -> String {
+    let mut args = vec![format!("base_ref=\"{base_short}\"")];
+    if let Some(h) = head_short {
+        args.push(format!("head_ref=\"{h}\""));
+    }
+    if let Some(p) = path {
+        args.push(format!("path=\"{p}\""));
+    }
+    if stat_only {
+        args.push("stat_only=true".into());
+    }
+    args.push(format!("start_line={next_start}"));
+    format!("read_incremental_diff({})", args.join(", "))
+}
+
+/// 在本地 Git 工作区按需分页拉取增量 Diff（受行数、字符数与 Token 预算三重硬限，并跳过敏感文件）。
+pub fn read_incremental_diff(repo: &Path, req: &IncrementalDiffRequest) -> Result<IncrementalDiffPage, String> {
+    if !repo.is_dir() || !git::is_repo(repo) {
+        return Err("当前工作区不是有效的 Git 仓库，无法拉取增量 Diff".into());
+    }
+
+    let base_arg = req.base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let head_arg = req.head_ref.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let path_clean = match req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(sanitize_diff_rel_path(p)?),
+        None => None,
+    };
+
+    let (base_commit, head_commit) = match (base_arg, head_arg) {
+        (Some(b), Some(h)) => {
+            let base = git::resolve_commit_or_tree(repo, b).map_err(|e| e.to_string())?;
+            let head = git::resolve_commit(repo, h).map_err(|e| e.to_string())?;
+            (base, Some(head))
+        }
+        (Some(b), None) => {
+            let base = git::resolve_commit_or_tree(repo, b).map_err(|e| e.to_string())?;
+            (base, None)
+        }
+        (None, Some(h)) => {
+            let head = git::resolve_commit(repo, h).map_err(|e| e.to_string())?;
+            let base = git::resolve_commit(repo, &format!("{head}~1"))
+                .unwrap_or_else(|_| git::EMPTY_TREE_SHA.to_string());
+            (base, Some(head))
+        }
+        (None, None) => {
+            let st = git::status(repo).ok();
+            let dirty = st.as_ref().is_some_and(|s| s.staged + s.unstaged + s.untracked > 0);
+            let head = git::head_commit(repo).ok_or_else(|| "当前仓库尚无提交记录".to_string())?;
+            if dirty {
+                (head, None)
+            } else {
+                let base = git::resolve_commit(repo, "HEAD~1")
+                    .unwrap_or_else(|_| git::EMPTY_TREE_SHA.to_string());
+                (base, Some(head))
+            }
+        }
+    };
+
+    let stats = match head_commit.as_deref() {
+        Some(h) => git::diff_stat_range(repo, &base_commit, h).map_err(|e| e.to_string())?,
+        None => git::diff_stat(repo, &base_commit).map_err(|e| e.to_string())?,
+    };
+    let total_files = stats.len();
+    let additions: i64 = stats.iter().map(|f| f.additions).sum();
+    let deletions: i64 = stats.iter().map(|f| f.deletions).sum();
+    let skipped_sensitive: Vec<String> = stats
+        .iter()
+        .filter(|f| is_sensitive_path(&f.path))
+        .map(|f| f.path.clone())
+        .collect();
+
+    let base_short = short_ref(&base_commit, 12);
+    let head_short = head_commit.as_deref().map(|h| short_ref(h, 12));
+    let range_label = match head_short.as_deref() {
+        Some(h) => format!("{base_short}..{h}"),
+        None => format!("{base_short}..工作区"),
+    };
+
+    let mut header = format!(
+        "# 增量 Diff（`{range_label}`，共 {total_files} 个文件，+{additions} / -{deletions}）"
+    );
+    if let Some(ref p) = path_clean {
+        header.push_str(&format!(" · 文件 `{p}`"));
+    }
+    if req.stat_only {
+        header.push_str(" · 仅文件清单");
+    }
+    header.push('\n');
+    if !skipped_sensitive.is_empty() {
+        header.push_str(&format!(
+            "注：已自动跳过敏感文件内容（{}）\n",
+            skipped_sensitive.join("、")
+        ));
+    }
+
+    let mut omitted_multi_files = 0usize;
+    let all_lines: Vec<String> = if req.stat_only {
+        stats
+            .iter()
+            .filter(|f| match path_clean.as_deref() {
+                Some(p) => f.path == p || f.path.starts_with(&format!("{p}/")),
+                None => true,
+            })
+            .map(|f| {
+                if is_sensitive_path(&f.path) {
+                    format!("- [{}] `{}`（敏感文件，已禁止读取内容）", f.status, f.path)
+                } else if f.binary {
+                    format!("- [{}] `{}`（二进制）", f.status, f.path)
+                } else {
+                    format!("- [{}] `{}` (+{} / -{})", f.status, f.path, f.additions, f.deletions)
+                }
+            })
+            .collect()
+    } else if let Some(ref p) = path_clean {
+        if stats.iter().any(|f| f.path == *p && f.binary) {
+            vec![format!("二进制文件 `{p}`，已跳过文本 Diff。")]
+        } else {
+            let raw = match head_commit.as_deref() {
+                Some(h) => git::diff_file_range(repo, &base_commit, h, p).map_err(|e| e.to_string())?,
+                None => git::diff_file(repo, &base_commit, p).map_err(|e| e.to_string())?,
+            };
+            raw.lines().map(clamp_diff_line).collect()
+        }
+    } else {
+        let mut lines = Vec::new();
+        let mut scanned = 0usize;
+        for f in &stats {
+            if is_sensitive_path(&f.path) {
+                continue;
+            }
+            if scanned >= MAX_MULTI_FILE_DIFF_SCAN {
+                omitted_multi_files += 1;
+                continue;
+            }
+            scanned += 1;
+            if f.binary {
+                lines.push(format!("diff --git a/{0} b/{0} (binary file skipped)", f.path));
+                continue;
+            }
+            let raw = match head_commit.as_deref() {
+                Some(h) => git::diff_file_range(repo, &base_commit, h, &f.path),
+                None => git::diff_file(repo, &base_commit, &f.path),
+            };
+            if let Ok(text) = raw {
+                for l in text.lines() {
+                    lines.push(clamp_diff_line(l));
+                }
+            }
+        }
+        lines
+    };
+
+    let total_lines = all_lines.len();
+    let start = req.start_line.unwrap_or(1).max(1);
+    let max_lines = req
+        .max_lines
+        .unwrap_or(DEFAULT_DIFF_PAGE_LINES)
+        .clamp(MIN_DIFF_PAGE_LINES, MAX_DIFF_PAGE_LINES);
+    let max_chars = req
+        .max_chars
+        .unwrap_or(DEFAULT_DIFF_PAGE_CHARS)
+        .clamp(MIN_DIFF_PAGE_CHARS, MAX_DIFF_PAGE_CHARS);
+
+    if total_lines == 0 {
+        let rendered = format!("{header}\n指定范围内无文本差异。");
+        let estimated_tokens = knowledge::estimate_tokens(&rendered);
+        return Ok(IncrementalDiffPage {
+            base_commit,
+            head_commit,
+            path: path_clean,
+            stat_only: req.stat_only,
+            total_files,
+            additions,
+            deletions,
+            start_line: start,
+            end_line: 0,
+            total_lines: 0,
+            returned_chars: 0,
+            truncated: false,
+            next_start_line: None,
+            skipped_sensitive,
+            estimated_tokens,
+            rendered,
+        });
+    }
+
+    if start > total_lines {
+        let rendered = format!("{header}\n差异共 {total_lines} 行，请求起始行 L{start} 已超出末尾。");
+        let estimated_tokens = knowledge::estimate_tokens(&rendered);
+        return Ok(IncrementalDiffPage {
+            base_commit,
+            head_commit,
+            path: path_clean,
+            stat_only: req.stat_only,
+            total_files,
+            additions,
+            deletions,
+            start_line: start,
+            end_line: total_lines,
+            total_lines,
+            returned_chars: 0,
+            truncated: false,
+            next_start_line: None,
+            skipped_sensitive,
+            estimated_tokens,
+            rendered,
+        });
+    }
+
+    let mut body = String::new();
+    let mut body_chars = 0usize;
+    let mut used_tokens = knowledge::estimate_tokens(&header) + 64;
+    let mut end_line = start.saturating_sub(1);
+
+    for (offset, line) in all_lines.iter().skip(start - 1).take(max_lines).enumerate() {
+        let line_chars = line.chars().count() + usize::from(!body.is_empty());
+        let line_tokens = knowledge::estimate_tokens(line) + 1;
+        if offset > 0
+            && (body_chars + line_chars > max_chars || used_tokens + line_tokens > DEFAULT_DIFF_PAGE_MAX_TOKENS)
+        {
+            break;
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(line);
+        body_chars += line_chars;
+        used_tokens += line_tokens;
+        end_line = start + offset;
+    }
+
+    let has_more_lines = end_line < total_lines;
+    let truncated = has_more_lines || omitted_multi_files > 0;
+    let next_start_line = has_more_lines.then_some(end_line + 1);
+
+    let mut rendered = if req.stat_only {
+        format!("{header}\n{body}")
+    } else {
+        format!("{header}\n```diff\n{body}\n```")
+    };
+
+    if has_more_lines {
+        let next = end_line + 1;
+        let next_call = format_next_call_hint(
+            &base_short,
+            head_short.as_deref(),
+            path_clean.as_deref(),
+            req.stat_only,
+            next,
+        );
+        rendered.push_str(&format!(
+            "\n\n[已分页：第 L{start}-L{end_line} 行 / 共 {total_lines} 行（约 {used_tokens} tokens），继续拉取请调用 `{next_call}`]"
+        ));
+    }
+    if omitted_multi_files > 0 {
+        rendered.push_str(&format!(
+            "\n[另有 {omitted_multi_files} 个变更文件未展开，请先传 `stat_only=true` 查看清单，再按 `path` 逐文件拉取]"
+        ));
+    }
+
+    let estimated_tokens = knowledge::estimate_tokens(&rendered);
+    Ok(IncrementalDiffPage {
+        base_commit,
+        head_commit,
+        path: path_clean,
+        stat_only: req.stat_only,
+        total_files,
+        additions,
+        deletions,
+        start_line: start,
+        end_line,
+        total_lines,
+        returned_chars: body_chars,
+        truncated,
+        next_start_line,
+        skipped_sensitive,
+        estimated_tokens,
+        rendered,
+    })
 }
 
 #[cfg(test)]
@@ -698,5 +1128,253 @@ mod tests {
         assert_eq!(task.plan.len(), 2);
         assert_eq!(ctx.diff.as_ref().unwrap().total_files, 1);
         assert!(ctx.diff.as_ref().unwrap().summary.contains("v2"));
+    }
+
+    #[test]
+    fn restore_prompt_omits_inline_diff_on_exact_clean_commit_and_keeps_manifest() {
+        let repo = init_repo();
+        let p = repo.path();
+        let base = git::head_commit(p).unwrap();
+
+        git::create_branch(p, "feat/ts06", None).unwrap();
+        git::checkout(p, "feat/ts06").unwrap();
+        std::fs::write(p.join("app.rs"), "fn main() {\n    println!(\"unique_diff_marker_ts06\");\n}\n").unwrap();
+        std::fs::write(p.join("extra.rs"), "pub fn extra() -> usize { 7 }\n").unwrap();
+        git::commit_all(p, "feat: add extra module").unwrap();
+        let feat_head = git::head_commit(p).unwrap();
+
+        let (g, d) = collect_git_and_diff(p, Some(&base), Some("feat/ts06"));
+        let mut ctx = CapsuleContext {
+            version: CAPSULE_CONTEXT_VERSION,
+            project: Some(CapsuleProject { name: "demo".into(), remote_url: None }),
+            git: g,
+            diff: d,
+            task: None,
+        };
+        ctx.sanitize();
+        assert!(!ctx.git.as_ref().unwrap().dirty);
+        assert!(ctx.diff.as_ref().unwrap().summary.contains("unique_diff_marker_ts06"));
+
+        let plan = prepare_restore(p, Some("feat/ts06"), Some(&feat_head), false);
+        assert!(plan.exact_commit);
+        assert!(should_omit_inline_diff(Some(&ctx), Some(&plan)));
+
+        let prompt = build_restore_prompt(12, "验证 TS-06", "请审阅改动", "Alice", Some(&ctx), Some(&plan));
+        // 保留摘要与改动文件清单
+        assert!(prompt.contains("改动文件清单"), "{prompt}");
+        assert!(prompt.contains("`app.rs`"), "{prompt}");
+        assert!(prompt.contains("`extra.rs`"), "{prompt}");
+        assert!(prompt.contains("Diff 基线"), "{prompt}");
+        // 不再预塞内联 Diff 正文
+        assert!(!prompt.contains("### Diff 摘要"), "精确命中且干净时不应附带 Diff 摘要: {prompt}");
+        assert!(!prompt.contains("```diff"), "精确命中且干净时不应预塞 diff 代码块: {prompt}");
+        assert!(!prompt.contains("unique_diff_marker_ts06"), "不应泄露内联 Diff 正文: {prompt}");
+        // 附带按需拉取增量 Diff 指引
+        assert!(prompt.contains("read_incremental_diff("), "{prompt}");
+        assert!(prompt.contains(&base[..12]), "{prompt}");
+        assert!(prompt.contains(&feat_head[..12]), "{prompt}");
+    }
+
+    #[test]
+    fn restore_prompt_keeps_diff_summary_when_dirty_or_commit_not_exact() {
+        let repo = init_repo();
+        let p = repo.path();
+        let base = git::head_commit(p).unwrap();
+
+        std::fs::write(p.join("app.rs"), "fn main() { println!(\"committed_marker\"); }\n").unwrap();
+        git::commit_all(p, "feat: committed").unwrap();
+        let committed_head = git::head_commit(p).unwrap();
+
+        // 1) 未命中精确提交（如对方未推送）但发送端干净 -> 仍附现有 Diff 摘要
+        let (g_clean, d_clean) = collect_git_and_diff(p, Some(&base), Some("feat/unpushed"));
+        let ctx_clean = CapsuleContext {
+            version: CAPSULE_CONTEXT_VERSION,
+            project: None,
+            git: g_clean,
+            diff: d_clean,
+            task: None,
+        };
+        let miss_plan = prepare_restore(p, Some("feat/unpushed"), Some("0000000000000000000000000000000000000000"), false);
+        assert!(!miss_plan.exact_commit);
+        assert!(!should_omit_inline_diff(Some(&ctx_clean), Some(&miss_plan)));
+        let prompt_miss = build_restore_prompt(13, "未推送分支", "", "Bob", Some(&ctx_clean), Some(&miss_plan));
+        assert!(prompt_miss.contains("### Diff 摘要"), "{prompt_miss}");
+        assert!(prompt_miss.contains("committed_marker"), "{prompt_miss}");
+
+        // 2) plan 为 None -> 仍附现有 Diff 摘要
+        assert!(!should_omit_inline_diff(Some(&ctx_clean), None));
+        let prompt_no_plan = build_restore_prompt(14, "无恢复计划", "", "Bob", Some(&ctx_clean), None);
+        assert!(prompt_no_plan.contains("### Diff 摘要"), "{prompt_no_plan}");
+
+        // 3) 精确命中提交但发送端有未提交改动 -> 仍附现有 Diff 摘要
+        std::fs::write(p.join("wip.rs"), "pub fn wip_marker() {}\n").unwrap();
+        let (g_dirty, d_dirty) = collect_git_and_diff(p, Some(&base), Some("main"));
+        let ctx_dirty = CapsuleContext {
+            version: CAPSULE_CONTEXT_VERSION,
+            project: None,
+            git: g_dirty,
+            diff: d_dirty,
+            task: None,
+        };
+        assert!(ctx_dirty.git.as_ref().unwrap().dirty);
+        let exact_plan = prepare_restore(p, Some("main"), Some(&committed_head), false);
+        assert!(exact_plan.exact_commit);
+        assert!(!should_omit_inline_diff(Some(&ctx_dirty), Some(&exact_plan)));
+        let prompt_dirty = build_restore_prompt(15, "含未提交改动", "", "Bob", Some(&ctx_dirty), Some(&exact_plan));
+        assert!(prompt_dirty.contains("### Diff 摘要"), "{prompt_dirty}");
+        assert!(prompt_dirty.contains("wip_marker"), "{prompt_dirty}");
+    }
+
+    #[test]
+    fn read_incremental_diff_paginates_by_size_and_enforces_security() {
+        let repo = init_repo();
+        let p = repo.path();
+        let base = git::head_commit(p).unwrap();
+
+        let mut big = String::new();
+        for i in 1..=140 {
+            big.push_str(&format!("pub fn line_{i:03}() -> &'static str {{ \"payload_item_{i:03}_abcdefghijklmnopqrstuvwxyz\" }}\n"));
+        }
+        big.push_str(&format!("pub const MINIFIED: &str = \"{}\";\n", "x".repeat(900)));
+        std::fs::write(p.join("big.rs"), &big).unwrap();
+        std::fs::write(p.join("small.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        std::fs::write(p.join(".env"), "API_SECRET=changeme_secret_ts06\n").unwrap();
+        git::run(p, &["add", "."]).unwrap();
+        git::run(p, &["commit", "-qm", "feat: large diff"]).unwrap();
+        let head = git::head_commit(p).unwrap();
+
+        // 1) stat_only 返回文件清单并标注敏感文件，不含 Diff 正文
+        let stat_page = read_incremental_diff(
+            p,
+            &IncrementalDiffRequest {
+                base_ref: Some(base.clone()),
+                head_ref: Some(head.clone()),
+                stat_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stat_page.total_files, 3);
+        assert!(stat_page.rendered.contains("big.rs"));
+        assert!(stat_page.rendered.contains("small.rs"));
+        assert!(stat_page.rendered.contains("敏感文件"));
+        assert!(!stat_page.rendered.contains("```diff"));
+        assert!(!stat_page.rendered.contains("changeme_secret_ts06"));
+
+        // 2) 单文件按 max_chars + max_lines 严格分页，逐页翻完无遗漏无重叠
+        let mut cursor = 1usize;
+        let mut pages = 0usize;
+        let mut seen_minified_clamped = false;
+        let mut total_lines;
+        loop {
+            let page = read_incremental_diff(
+                p,
+                &IncrementalDiffRequest {
+                    base_ref: Some(base.clone()),
+                    head_ref: Some(head.clone()),
+                    path: Some("big.rs".into()),
+                    start_line: Some(cursor),
+                    max_lines: Some(35),
+                    max_chars: Some(900),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            pages += 1;
+            total_lines = page.total_lines;
+            assert_eq!(page.start_line, cursor);
+            assert!(page.end_line >= page.start_line);
+            assert!(page.end_line - page.start_line + 1 <= 35);
+            assert!(page.returned_chars <= 900 || page.end_line == page.start_line);
+            assert!(page.estimated_tokens <= DEFAULT_DIFF_PAGE_MAX_TOKENS + 120);
+            if page.rendered.contains("单行超长已截断") {
+                seen_minified_clamped = true;
+            }
+            if let Some(next) = page.next_start_line {
+                assert!(page.truncated);
+                assert_eq!(next, page.end_line + 1);
+                assert!(page.rendered.contains(&format!("start_line={next}")));
+                cursor = next;
+            } else {
+                assert!(!page.truncated);
+                assert_eq!(page.end_line, page.total_lines);
+                break;
+            }
+            assert!(pages < 40, "分页不应死循环");
+        }
+        assert!(pages >= 4, "大文件应拆分为多页，实际 {pages} 页（共 {total_lines} 行）");
+        assert!(seen_minified_clamped, "超长单行应被截断保护");
+
+        // 3) 多文件模式跳过敏感文件内容，且默认参数（干净仓库）回退 HEAD~1..HEAD
+        let multi = read_incremental_diff(p, &IncrementalDiffRequest::default()).unwrap();
+        assert_eq!(multi.base_commit, base);
+        assert_eq!(multi.head_commit.as_deref(), Some(head.as_str()));
+        assert!(multi.skipped_sensitive.iter().any(|s| s == ".env"));
+        assert!(!multi.rendered.contains("changeme_secret_ts06"));
+
+        // 4) 工作区脏改动时默认对比 HEAD..工作区（含未跟踪文件）
+        std::fs::write(p.join("untracked.rs"), "pub fn fresh_untracked() {}\n").unwrap();
+        let dirty_page = read_incremental_diff(p, &IncrementalDiffRequest::default()).unwrap();
+        assert_eq!(dirty_page.base_commit, head);
+        assert!(dirty_page.head_commit.is_none());
+        assert!(dirty_page.rendered.contains("fresh_untracked"));
+
+        // 5) 起始行超界优雅返回
+        let oob = read_incremental_diff(
+            p,
+            &IncrementalDiffRequest {
+                base_ref: Some(base.clone()),
+                head_ref: Some(head.clone()),
+                path: Some("small.rs".into()),
+                start_line: Some(9999),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!oob.truncated);
+        assert!(oob.next_start_line.is_none());
+        assert!(oob.rendered.contains("已超出末尾"));
+
+        // 6) 安全门禁：拒绝敏感文件、路径穿越与非法引用
+        assert!(
+            read_incremental_diff(
+                p,
+                &IncrementalDiffRequest {
+                    base_ref: Some(base.clone()),
+                    head_ref: Some(head.clone()),
+                    path: Some(".env".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        for bad_path in ["../etc/passwd", "/etc/passwd", "-p", "a/../../b"] {
+            assert!(
+                read_incremental_diff(
+                    p,
+                    &IncrementalDiffRequest {
+                        base_ref: Some(base.clone()),
+                        head_ref: Some(head.clone()),
+                        path: Some(bad_path.into()),
+                        ..Default::default()
+                    },
+                )
+                .is_err(),
+                "应拒绝非法路径 {bad_path}"
+            );
+        }
+        for bad_ref in ["--output=/tmp/evil", "HEAD..HEAD~1", "bad ref"] {
+            assert!(
+                read_incremental_diff(
+                    p,
+                    &IncrementalDiffRequest {
+                        base_ref: Some(bad_ref.into()),
+                        ..Default::default()
+                    },
+                )
+                .is_err(),
+                "应拒绝非法引用 {bad_ref}"
+            );
+        }
     }
 }

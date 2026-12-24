@@ -403,10 +403,57 @@ pub fn resolve_diff_base(
     effective
 }
 
-/// 工作区相对基线（含未提交与未跟踪）的文件统计。使用 `-z` NUL 分隔解析，兼容中文与含空格路径。
-pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
+/// Git 规范空树对象哈希（用于首个提交无父提交时的全量增量 Diff 兜底基线）。
+pub const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// 校验允许作为只读 Diff 基准/目标的修订表达式（允许提交哈希、分支、标签及 `~`/`^` 祖先写法，拒绝 `-` 选项注入与 `..` 范围拼接）。
+pub(crate) fn valid_rev_spec(rev: &str) -> Result<()> {
+    let r = rev.trim();
+    if r.is_empty()
+        || r.starts_with('-')
+        || r.contains("..")
+        || r.chars().any(|c| c.is_whitespace() || c.is_control() || ":?*[\\".contains(c))
+    {
+        return Err(GitError::Invalid(format!("非法提交引用：{rev}")));
+    }
+    Ok(())
+}
+
+/// 校验修订表达式并解析为规范提交哈希。
+pub fn resolve_commit(cwd: &Path, rev: &str) -> Result<String> {
+    valid_rev_spec(rev)?;
+    let r = rev.trim();
+    run(cwd, &["rev-parse", "--verify", &format!("{r}^{{commit}}")])
+        .map_err(|_| GitError::Invalid(format!("无法解析提交引用：{r}")))
+}
+
+/// 校验修订表达式并解析为提交或树对象哈希（支持空树基线）。
+pub fn resolve_commit_or_tree(cwd: &Path, rev: &str) -> Result<String> {
+    valid_rev_spec(rev)?;
+    let r = rev.trim();
+    if r == EMPTY_TREE_SHA {
+        return Ok(EMPTY_TREE_SHA.to_string());
+    }
+    run(cwd, &["rev-parse", "--verify", &format!("{r}^{{commit}}")])
+        .or_else(|_| run(cwd, &["rev-parse", "--verify", &format!("{r}^{{tree}}")]))
+        .map_err(|_| GitError::Invalid(format!("无法解析基线引用：{r}")))
+}
+
+fn validate_rel_diff_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.starts_with('-')
+        || path.contains('\0')
+        || path.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(GitError::Invalid("非法路径".into()));
+    }
+    Ok(())
+}
+
+fn parse_diff_stat_bytes(names_raw: &[u8], nums_raw: &[u8]) -> Vec<FileStat> {
     let mut files: Vec<FileStat> = Vec::new();
-    let names_raw = run_bytes(cwd, &["diff", "--no-ext-diff", "--relative", "--name-status", "-z", "-M", base, "--"])?;
     let mut parts = names_raw.split(|&b| b == 0).filter(|s| !s.is_empty());
     while let Some(st_b) = parts.next() {
         let st = String::from_utf8_lossy(st_b);
@@ -425,7 +472,6 @@ pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
         files.push(FileStat { path, status: code.to_string(), additions: 0, deletions: 0, binary: false });
     }
 
-    let nums_raw = run_bytes(cwd, &["diff", "--no-ext-diff", "--relative", "--numstat", "-z", "-M", base, "--"])?;
     let mut toks = nums_raw.split(|&b| b == 0);
     while let Some(tok_b) = toks.next() {
         if tok_b.is_empty() {
@@ -452,6 +498,14 @@ pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
             f.deletions = segs[1].parse().unwrap_or(0);
         }
     }
+    files
+}
+
+/// 工作区相对基线（含未提交与未跟踪）的文件统计。使用 `-z` NUL 分隔解析，兼容中文与含空格路径。
+pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
+    let names_raw = run_bytes(cwd, &["diff", "--no-ext-diff", "--relative", "--name-status", "-z", "-M", base, "--"])?;
+    let nums_raw = run_bytes(cwd, &["diff", "--no-ext-diff", "--relative", "--numstat", "-z", "-M", base, "--"])?;
+    let mut files = parse_diff_stat_bytes(&names_raw, &nums_raw);
 
     let seen: std::collections::HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
     let untracked_raw = run_bytes(cwd, &["ls-files", "--others", "--exclude-standard", "-z"])?;
@@ -468,6 +522,15 @@ pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
         };
         files.push(FileStat { path, status: "?".into(), additions: adds, deletions: 0, binary });
     }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// 两个提交/树对象（`base` → `head`）之间的文件变更统计，不包含工作区未提交改动。
+pub fn diff_stat_range(cwd: &Path, base: &str, head: &str) -> Result<Vec<FileStat>> {
+    let names_raw = run_bytes(cwd, &["diff", "--no-ext-diff", "--relative", "--name-status", "-z", "-M", base, head, "--"])?;
+    let nums_raw = run_bytes(cwd, &["diff", "--no-ext-diff", "--relative", "--numstat", "-z", "-M", base, head, "--"])?;
+    let mut files = parse_diff_stat_bytes(&names_raw, &nums_raw);
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
@@ -504,9 +567,7 @@ pub fn glance_with_context(cwd: &Path, base: &str, expected_branch: Option<&str>
 
 /// 单文件 unified diff（未跟踪文件以新增文件形式呈现）。
 pub fn diff_file(cwd: &Path, base: &str, path: &str) -> Result<String> {
-    if path.contains("..") {
-        return Err(GitError::Invalid("非法路径".into()));
-    }
+    validate_rel_diff_path(path)?;
     let tracked = run(cwd, &["ls-files", "--error-unmatch", "--", path]).is_ok()
         || run(cwd, &["cat-file", "-e", &format!("{base}:{path}")]).is_ok();
     if tracked {
@@ -536,6 +597,12 @@ pub fn working_diff_file(cwd: &Path, path: &str) -> Result<String> {
     }
     let out = run_raw(cwd, &["diff", "--no-ext-diff", "--no-index", "--", null_device(), path])?;
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// 两个提交/树对象（`base` → `head`）之间的单文件 unified diff。
+pub fn diff_file_range(cwd: &Path, base: &str, head: &str, path: &str) -> Result<String> {
+    validate_rel_diff_path(path)?;
+    run(cwd, &["diff", "--no-ext-diff", "--relative", "-M", base, head, "--", path])
 }
 
 fn null_device() -> &'static str {

@@ -1,8 +1,9 @@
-//! 按项目/会话隔离的只读知识库回环 MCP 服务（L2 按需检索与分页读取）。
+//! 按项目/会话隔离的只读知识库与增量 Diff 回环 MCP 服务（L2 按需检索与分页读取）。
 //!
-//! 暴露两个严格只读工具：
+//! 暴露三个严格只读工具：
 //! - `search_project_docs(query, category?, limit?)`：跨本机 `docs/`、`.ai/` 与共享叠加层词法检索，返回 Top-N 命中片段与行号（≤ 2,000 tokens）；
-//! - `read_project_doc(path, start_line?, max_lines?)`：安全只读分页读取文档，单次硬限 2,500 tokens，超限返回 `next_start_line`。
+//! - `read_project_doc(path, start_line?, max_lines?)`：安全只读分页读取文档，单次硬限 2,500 tokens，超限返回 `next_start_line`；
+//! - `read_incremental_diff(base_ref?, head_ref?, path?, stat_only?, start_line?, max_lines?, max_chars?)`：按需分页拉取增量 Git Diff（支持仅拉文件清单，自动跳过敏感文件并受行数/字符/Token 硬限）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
+use crate::capsule::{self, IncrementalDiffRequest};
 use crate::knowledge::{self, DEFAULT_L2_READ_MAX_TOKENS, KbOverlay};
 
 pub const KB_MCP_SERVER_NAME: &str = "devpulse_kb";
@@ -123,7 +125,7 @@ impl KbMcpService {
             "startup_timeout_sec": 10,
             "tool_timeout_sec": 20,
             "url": url,
-            "enabled_tools": ["search_project_docs", "read_project_doc"],
+            "enabled_tools": ["search_project_docs", "read_project_doc", "read_incremental_diff"],
         })
     }
 
@@ -195,6 +197,48 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["path"]
+            }
+        },
+        {
+            "name": "read_incremental_diff",
+            "description": "只读按需分页拉取当前 Git 工作区或指定提交区间的增量 Diff（自动跳过敏感文件，单页受行数/字符/Token 硬限，超限返回 next_start_line）。推荐先传 stat_only=true 看文件清单，再按 path 逐文件拉取。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_ref": {
+                        "type": "string",
+                        "description": "基线提交或分支引用（如胶囊给出的 Diff 基线或 HEAD~1；省略时自动取 HEAD 或 HEAD~1）"
+                    },
+                    "head_ref": {
+                        "type": "string",
+                        "description": "目标提交或分支引用（如 HEAD 或胶囊提交哈希；省略时对比工作区含未提交改动）"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "可选单文件相对路径（推荐按文件清单逐文件按需拉取）"
+                    },
+                    "stat_only": {
+                        "type": "boolean",
+                        "description": "仅返回改动文件清单与增删行统计，不返回 Diff 正文（默认 false）"
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "起始行号（从 1 开始，默认 1）",
+                        "minimum": 1
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "description": "单页最多返回行数（默认 120，范围 10-250）",
+                        "minimum": 10,
+                        "maximum": 250
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "单页最大字符数上限（默认 6000，范围 500-12000）",
+                        "minimum": 500,
+                        "maximum": 12000
+                    }
+                }
             }
         }
     ])
@@ -325,6 +369,24 @@ async fn execute_tool(state: &KbEndpointState, name: &str, args: &Value) -> Resu
             }
             Ok(res.rendered)
         }
+        "read_incremental_diff" => {
+            let Some(root) = local_root else {
+                return Err("当前任务未绑定本地 Git 工作区，无法拉取增量 Diff".into());
+            };
+            let req = IncrementalDiffRequest {
+                base_ref: args.get("base_ref").and_then(Value::as_str).map(str::to_string),
+                head_ref: args.get("head_ref").and_then(Value::as_str).map(str::to_string),
+                path: args.get("path").and_then(Value::as_str).map(str::to_string),
+                stat_only: args.get("stat_only").and_then(Value::as_bool).unwrap_or(false),
+                start_line: args.get("start_line").and_then(Value::as_u64).map(|n| n as usize),
+                max_lines: args.get("max_lines").and_then(Value::as_u64).map(|n| n as usize),
+                max_chars: args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize),
+            };
+            let page = tokio::task::spawn_blocking(move || capsule::read_incremental_diff(&root, &req))
+                .await
+                .map_err(|e| format!("拉取增量 Diff 失败：{e}"))??;
+            Ok(page.rendered)
+        }
         _ => Err(format!("不支持的只读知识工具：{name}")),
     }
 }
@@ -364,7 +426,8 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 3);
+        assert!(tools.iter().any(|t| t["name"] == "read_incremental_diff"));
 
         // search_project_docs
         let search_resp: Value = http
@@ -418,6 +481,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_resp["result"]["isError"], true);
+
+        svc.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kb_mcp_serves_paginated_incremental_diff_and_blocks_sensitive_files() {
+        let dir = std::env::temp_dir().join(format!("dp-kbmcp-diff-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::git::run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        crate::git::run(&dir, &["config", "user.email", "t@example.com"]).unwrap();
+        crate::git::run(&dir, &["config", "user.name", "Tester"]).unwrap();
+        std::fs::write(dir.join("mod.rs"), "pub fn init() {}\n").unwrap();
+        crate::git::run(&dir, &["add", "."]).unwrap();
+        crate::git::run(&dir, &["commit", "-qm", "chore: init"]).unwrap();
+        let base = crate::git::head_commit(&dir).unwrap();
+
+        let mut body = String::from("pub fn init() {}\n");
+        for i in 1..=90 {
+            body.push_str(&format!("pub fn step_{i:02}() -> usize {{ {i} }}\n"));
+        }
+        std::fs::write(dir.join("mod.rs"), &body).unwrap();
+        std::fs::write(dir.join(".env"), "TOKEN=changeme_mcp_secret\n").unwrap();
+        crate::git::run(&dir, &["add", "."]).unwrap();
+        crate::git::run(&dir, &["commit", "-qm", "feat: add steps"]).unwrap();
+        let head = crate::git::head_commit(&dir).unwrap();
+
+        let svc = KbMcpService::new();
+        let url = svc.ensure_endpoint("task-diff", Some(dir.clone()), Vec::new()).await.unwrap();
+        let http = reqwest::Client::new();
+
+        // 1) stat_only
+        let stat_resp: Value = http
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {
+                    "name": "read_incremental_diff",
+                    "arguments": { "base_ref": base, "head_ref": head, "stat_only": true }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stat_resp["result"]["isError"], false);
+        let stat_txt = stat_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(stat_txt.contains("mod.rs"), "{stat_txt}");
+        assert!(stat_txt.contains(".env"), "{stat_txt}");
+        assert!(!stat_txt.contains("changeme_mcp_secret"));
+
+        // 2) 分页拉取第 1 页与第 2 页
+        let p1_resp: Value = http
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "read_incremental_diff",
+                    "arguments": { "base_ref": base, "head_ref": head, "path": "mod.rs", "start_line": 1, "max_lines": 20, "max_chars": 800 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(p1_resp["result"]["isError"], false);
+        let p1_txt = p1_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(p1_txt.contains("[已分页：第 L1-"), "{p1_txt}");
+        assert!(p1_txt.contains("start_line="), "{p1_txt}");
+
+        let p2_resp: Value = http
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {
+                    "name": "read_incremental_diff",
+                    "arguments": { "base_ref": base, "head_ref": head, "path": "mod.rs", "start_line": 21, "max_lines": 20, "max_chars": 800 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(p2_resp["result"]["isError"], false);
+        let p2_txt = p2_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(p2_txt.contains("step_"), "{p2_txt}");
+        assert_ne!(p1_txt, p2_txt);
+
+        // 3) 敏感文件与路径穿越返回 isError=true
+        let sec_resp: Value = http
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": {
+                    "name": "read_incremental_diff",
+                    "arguments": { "base_ref": base, "head_ref": head, "path": ".env" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sec_resp["result"]["isError"], true);
+
+        // 4) 免仓库任务（local_root=None）返回友好错误
+        let empty_url = svc.ensure_endpoint("task-empty", None, Vec::new()).await.unwrap();
+        let no_repo_resp: Value = http
+            .post(&empty_url)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": { "name": "read_incremental_diff", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(no_repo_resp["result"]["isError"], true);
 
         svc.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
