@@ -16,6 +16,7 @@ use serde::Serialize;
 use crate::git;
 
 pub const MANAGED_MARKER: &str = "# DEVPULSE_MANAGED_PRE_COMMIT_V1";
+pub const MANAGED_COMMIT_MSG_MARKER: &str = "# DEVPULSE_MANAGED_COMMIT_MSG_V1";
 pub const CHAIN_WRAPPER_MARKER: &str = "# DEVPULSE_CHAIN_WRAPPER_V1";
 pub const CFG_ENABLED: &str = "devpulse.hookEnabled";
 pub const CFG_PREV_PATH: &str = "devpulse.hookPrevPath";
@@ -252,6 +253,103 @@ exit 0\n"
     )
 }
 
+fn render_commit_msg_script() -> String {
+    format!(
+        "#!/usr/bin/env sh\n\
+{MANAGED_COMMIT_MSG_MARKER}\n\
+# 由 DevPulse 自动安装：链式调用原有 commit-msg 钩子，并检测提交信息是否缺少 Agent 署名（只提醒、不阻断）。\n\
+# 兼容 macOS / Linux / Windows Git Bash（纯 POSIX sh + LF）。\n\
+\n\
+MSG_FILE=\"$1\"\n\
+REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n\
+GIT_COMMON_DIR=\"$(git rev-parse --git-common-dir 2>/dev/null || echo \".git\")\"\n\
+case \"$GIT_COMMON_DIR\" in\n\
+  /*|[A-Za-z]:/*|[A-Za-z]:\\\\*) ;;\n\
+  *) GIT_COMMON_DIR=\"$REPO_ROOT/$GIT_COMMON_DIR\" ;;\n\
+esac\n\
+\n\
+run_chained_hook() {{\n\
+  _hook=\"$1\"\n\
+  shift\n\
+  if [ -f \"$_hook\" ]; then\n\
+    if [ -x \"$_hook\" ]; then\n\
+      \"$_hook\" \"$@\"\n\
+      _rc=$?\n\
+    else\n\
+      sh \"$_hook\" \"$@\"\n\
+      _rc=$?\n\
+    fi\n\
+    if [ \"$_rc\" -ne 0 ]; then\n\
+      exit \"$_rc\"\n\
+    fi\n\
+  fi\n\
+}}\n\
+\n\
+# 1. 链式调用用户原有 commit-msg 钩子（保留原退出码，绝不覆盖）\n\
+if [ -f \"$REPO_ROOT/.githooks/commit-msg.user\" ]; then\n\
+  run_chained_hook \"$REPO_ROOT/.githooks/commit-msg.user\" \"$@\"\n\
+fi\n\
+\n\
+PREV_HOOKS_PATH=\"$(git config --local --get {CFG_PREV_PATH} 2>/dev/null || true)\"\n\
+if [ -n \"$PREV_HOOKS_PATH\" ] && [ \"$PREV_HOOKS_PATH\" != \".githooks\" ]; then\n\
+  case \"$PREV_HOOKS_PATH\" in\n\
+    /*|[A-Za-z]:/*|[A-Za-z]:\\\\*) _prev_dir=\"$PREV_HOOKS_PATH\" ;;\n\
+    *) _prev_dir=\"$REPO_ROOT/$PREV_HOOKS_PATH\" ;;\n\
+  esac\n\
+  run_chained_hook \"$_prev_dir/commit-msg\" \"$@\"\n\
+elif [ -f \"$GIT_COMMON_DIR/hooks/commit-msg\" ]; then\n\
+  run_chained_hook \"$GIT_COMMON_DIR/hooks/commit-msg\" \"$@\"\n\
+fi\n\
+\n\
+# 2. DevPulse 缺署名检测（仅提醒、绝不阻断提交）\n\
+HOOK_ENABLED=\"$(git config --local --get {CFG_ENABLED} 2>/dev/null || echo \"true\")\"\n\
+if [ \"$HOOK_ENABLED\" = \"false\" ] || [ -z \"$MSG_FILE\" ] || [ ! -f \"$MSG_FILE\" ]; then\n\
+  exit 0\n\
+fi\n\
+\n\
+HOOK_BIN=\"${{DEVPULSE_HOOK_BIN:-}}\"\n\
+if [ -z \"$HOOK_BIN\" ]; then\n\
+  HOOK_BIN=\"$(git config --local --get {CFG_BIN} 2>/dev/null || true)\"\n\
+fi\n\
+if [ -n \"$HOOK_BIN\" ] && [ ! -f \"$HOOK_BIN\" ] && [ -f \"${{HOOK_BIN}}.exe\" ]; then\n\
+  HOOK_BIN=\"${{HOOK_BIN}}.exe\"\n\
+fi\n\
+if [ -z \"$HOOK_BIN\" ] || [ ! -f \"$HOOK_BIN\" ]; then\n\
+  if command -v devpulse-hook >/dev/null 2>&1; then\n\
+    HOOK_BIN=\"$(command -v devpulse-hook)\"\n\
+  elif command -v devpulse-hook.exe >/dev/null 2>&1; then\n\
+    HOOK_BIN=\"$(command -v devpulse-hook.exe)\"\n\
+  else\n\
+    HOOK_BIN=\"\"\n\
+  fi\n\
+fi\n\
+\n\
+if [ -n \"$HOOK_BIN\" ]; then\n\
+  _base=\"$(basename \"$HOOK_BIN\")\"\n\
+  case \"$_base\" in\n\
+    devpulse-hook|devpulse-hook.exe)\n\
+      \"$HOOK_BIN\" commit-msg --repo \"$REPO_ROOT\" --file \"$MSG_FILE\" || true\n\
+      ;;\n\
+    *)\n\
+      \"$HOOK_BIN\" --git-hook commit-msg --repo \"$REPO_ROOT\" --file \"$MSG_FILE\" || true\n\
+      ;;\n\
+  esac\n\
+else\n\
+  # 无二进制兜底：轻量 POSIX 检测，同样仅提醒不阻断\n\
+  _first=\"$(grep -v '^[[:space:]]*#' \"$MSG_FILE\" | head -n 1 | tr '[:upper:]' '[:lower:]')\"\n\
+  case \"$_first\" in\n\
+    \"\"|\"merge \"*|\"revert \"*|\"fixup!\"*|\"squash!\"*|\"amend!\"*)\n\
+      exit 0\n\
+      ;;\n\
+  esac\n\
+  if ! grep -v '^[[:space:]]*#' \"$MSG_FILE\" | grep -iqE '^[[:space:]]*Co-authored-by:[[:space:]]*[^<>]+<[^<>[:space:]]+@[^<>[:space:]]+>[[:space:]]*$'; then\n\
+    echo \"[devpulse] 提示：本次提交信息未检测到 Agent 署名（Co-authored-by）。如由 AI Agent 协助完成，建议在末尾追加 Co-authored-by 尾行（仅提醒，不阻断提交）。\" >&2\n\
+  fi\n\
+fi\n\
+exit 0\n"
+    )
+}
+
 fn render_passthrough_wrapper(hook_name: &str) -> String {
     format!(
         "#!/usr/bin/env sh\n\
@@ -288,18 +386,20 @@ exit 0\n"
 
 fn collect_chained_targets(root: &Path, prev_hooks_path: Option<&str>) -> Vec<String> {
     let mut targets = Vec::new();
-    if root.join(HOOKS_DIR_REL).join("pre-commit.user").is_file() {
-        targets.push(".githooks/pre-commit.user".into());
-    }
-    if let Some(prev) = prev_hooks_path.filter(|p| *p != HOOKS_DIR_REL) {
-        let dir = resolve_rel_or_abs(root, prev);
-        if dir.join("pre-commit").is_file() {
-            targets.push(format!("{prev}/pre-commit"));
+    for hook in ["pre-commit", "commit-msg"] {
+        if root.join(HOOKS_DIR_REL).join(format!("{hook}.user")).is_file() {
+            targets.push(format!(".githooks/{hook}.user"));
         }
-    } else if let Some(git_hooks) = git_common_hooks_dir(root)
-        && is_active_hook_file(&git_hooks.join("pre-commit"))
-    {
-        targets.push(".git/hooks/pre-commit".into());
+        if let Some(prev) = prev_hooks_path.filter(|p| *p != HOOKS_DIR_REL) {
+            let dir = resolve_rel_or_abs(root, prev);
+            if dir.join(hook).is_file() {
+                targets.push(format!("{prev}/{hook}"));
+            }
+        } else if let Some(git_hooks) = git_common_hooks_dir(root)
+            && is_active_hook_file(&git_hooks.join(hook))
+        {
+            targets.push(format!(".git/hooks/{hook}"));
+        }
     }
     targets
 }
@@ -414,7 +514,24 @@ pub fn install_pre_commit_hook(
         }
     }
 
-    // 为原钩子目录中除 pre-commit 外的其他活跃钩子创建透传包装，避免切换 core.hooksPath 后失灵
+    // 保护已有非托管 .githooks/commit-msg（旧版 DevPulse 透传包装可直接无损升级）
+    let commit_msg = hooks_dir.join("commit-msg");
+    if commit_msg.is_file() {
+        let existing = std::fs::read_to_string(&commit_msg).unwrap_or_default();
+        if !existing.contains(MANAGED_COMMIT_MSG_MARKER) && !existing.contains(CHAIN_WRAPPER_MARKER) {
+            let user_backup = hooks_dir.join("commit-msg.user");
+            if user_backup.exists() {
+                return Err(
+                    ".githooks/commit-msg 与 .githooks/commit-msg.user 同时存在非托管脚本，请手动合并后再安装"
+                        .into(),
+                );
+            }
+            std::fs::rename(&commit_msg, &user_backup)
+                .map_err(|e| format!("保留原有 .githooks/commit-msg 失败：{e}"))?;
+        }
+    }
+
+    // 为原钩子目录中除 pre-commit / commit-msg 外的其他活跃钩子创建透传包装，避免切换 core.hooksPath 后失灵
     let source_dir = match prev_hooks_path.as_deref().filter(|p| p.trim_matches('/') != HOOKS_DIR_REL) {
         Some(prev) => Some(resolve_rel_or_abs(&root, prev)),
         None => git_common_hooks_dir(&root),
@@ -428,7 +545,7 @@ pub fn install_pre_commit_hook(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name == "pre-commit" || !is_active_hook_file(&path) {
+            if name == "pre-commit" || name == "commit-msg" || !is_active_hook_file(&path) {
                 continue;
             }
             let dest = hooks_dir.join(name);
@@ -441,11 +558,16 @@ pub fn install_pre_commit_hook(
         }
     }
 
-    // 写入 DevPulse 托管的 .githooks/pre-commit（强制 LF）
+    // 写入 DevPulse 托管的 .githooks/pre-commit 与 .githooks/commit-msg（强制 LF）
     let script = render_pre_commit_script();
     std::fs::write(&pre_commit, script.as_bytes())
         .map_err(|e| format!("写入 .githooks/pre-commit 失败：{e}"))?;
     set_executable(&pre_commit)?;
+
+    let commit_msg_script = render_commit_msg_script();
+    std::fs::write(&commit_msg, commit_msg_script.as_bytes())
+        .map_err(|e| format!("写入 .githooks/commit-msg 失败：{e}"))?;
+    set_executable(&commit_msg)?;
 
     git_config_local_set(&root, "core.hooksPath", HOOKS_DIR_REL)?;
     git_config_local_set(&root, CFG_ENABLED, "true")?;
@@ -478,6 +600,19 @@ pub fn uninstall_pre_commit_hook(repo: &Path, enforced_by_team: bool) -> Result<
             if user_backup.is_file() {
                 std::fs::rename(&user_backup, &pre_commit)
                     .map_err(|e| format!("还原原有 .githooks/pre-commit 失败：{e}"))?;
+            }
+        }
+    }
+
+    let commit_msg = hooks_dir.join("commit-msg");
+    let commit_msg_backup = hooks_dir.join("commit-msg.user");
+    if commit_msg.is_file() {
+        let content = std::fs::read_to_string(&commit_msg).unwrap_or_default();
+        if content.contains(MANAGED_COMMIT_MSG_MARKER) {
+            let _ = std::fs::remove_file(&commit_msg);
+            if commit_msg_backup.is_file() {
+                std::fs::rename(&commit_msg_backup, &commit_msg)
+                    .map_err(|e| format!("还原原有 .githooks/commit-msg 失败：{e}"))?;
             }
         }
     }
@@ -646,5 +781,44 @@ mod tests {
         assert!(!off.installed);
         assert_eq!(off.hooks_path.as_deref(), Some(".husky"));
         assert!(!p.join(".githooks").exists());
+    }
+
+    #[test]
+    fn commit_msg_hook_preserves_user_hook_and_warns_without_blocking_when_missing_coauthor() {
+        let repo = init_repo();
+        let p = repo.path();
+
+        // 预先存在用户自定义的 .githooks/commit-msg
+        std::fs::create_dir_all(p.join(".githooks")).unwrap();
+        let user_cm = "#!/usr/bin/env sh\necho user-cm-ran >> user-cm.log\n";
+        std::fs::write(p.join(".githooks/commit-msg"), user_cm).unwrap();
+        set_executable(&p.join(".githooks/commit-msg")).unwrap();
+
+        let st = install_pre_commit_hook(p, None, false).unwrap();
+        assert!(st.installed && st.enabled);
+        assert!(st.chained_targets.contains(&".githooks/commit-msg.user".to_string()));
+        let managed_cm = std::fs::read_to_string(p.join(".githooks/commit-msg")).unwrap();
+        assert!(!managed_cm.contains("\r\n"));
+        assert!(managed_cm.contains(MANAGED_COMMIT_MSG_MARKER));
+
+        // 缺失二进制时走 POSIX 兜底：无署名仅提醒不阻断，且链式调用原有 commit-msg
+        git_config_local_set(p, CFG_BIN, "/nonexistent/devpulse-hook-missing").unwrap();
+        std::fs::write(p.join("a.txt"), "cm-test\n").unwrap();
+        git::run(p, &["add", "a.txt"]).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["commit", "-m", "feat: missing coauthor"])
+            .current_dir(p)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "缺署名只提醒不阻断提交");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Co-authored-by"), "stderr={stderr}");
+        assert!(stderr.contains("不阻断"), "stderr={stderr}");
+        assert!(std::fs::read_to_string(p.join("user-cm.log")).unwrap().contains("user-cm-ran"));
+
+        // 卸载后无损还原用户原 .githooks/commit-msg
+        uninstall_pre_commit_hook(p, false).unwrap();
+        assert!(!p.join(".githooks/commit-msg.user").exists());
+        assert_eq!(std::fs::read_to_string(p.join(".githooks/commit-msg")).unwrap(), user_cm);
     }
 }

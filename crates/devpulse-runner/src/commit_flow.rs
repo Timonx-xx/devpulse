@@ -180,6 +180,14 @@ pub struct HookRunReport {
     pub cross_module_warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CommitMsgCheckReport {
+    /// `ok` / `skipped` / `warn`
+    pub action: String,
+    pub has_co_author: bool,
+    pub message: Option<String>,
+}
+
 // ------------------------------------------------------------------ 敏感文件识别
 
 /// 判断路径是否为敏感文件并返回中文告警原因（`.env.example` 等模板文件安全放行）。
@@ -2022,6 +2030,81 @@ pub fn staged_sensitive_files(repo: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Git `commit-msg` 钩子：检测提交信息是否缺少 Agent 署名（`Co-authored-by`）。
+///
+/// 铁律：仅提醒、绝不修改提交信息、绝不阻断提交。
+pub fn run_commit_msg_hook(repo: &Path, msg_file: &Path) -> CommitMsgCheckReport {
+    let root = git::toplevel(repo).unwrap_or_else(|_| repo.to_path_buf());
+    if git::is_repo(&root) {
+        if let Ok(val) = git::run(&root, &["config", "--local", "--get", "devpulse.hookEnabled"])
+            && val.trim().eq_ignore_ascii_case("false")
+        {
+            return CommitMsgCheckReport {
+                action: "skipped".into(),
+                has_co_author: false,
+                message: None,
+            };
+        }
+        if detect_in_progress_op(&root).is_some() {
+            return CommitMsgCheckReport {
+                action: "skipped".into(),
+                has_co_author: false,
+                message: None,
+            };
+        }
+    }
+
+    let Ok(raw) = std::fs::read_to_string(msg_file) else {
+        return CommitMsgCheckReport {
+            action: "skipped".into(),
+            has_co_author: false,
+            message: None,
+        };
+    };
+    let clean = coauthor::strip_git_comments(&raw);
+    if clean.is_empty() {
+        return CommitMsgCheckReport {
+            action: "skipped".into(),
+            has_co_author: false,
+            message: None,
+        };
+    }
+    let first_low = clean
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if first_low.starts_with("merge ")
+        || first_low.starts_with("revert ")
+        || first_low.starts_with("fixup!")
+        || first_low.starts_with("squash!")
+        || first_low.starts_with("amend!")
+    {
+        return CommitMsgCheckReport {
+            action: "skipped".into(),
+            has_co_author: false,
+            message: None,
+        };
+    }
+
+    if coauthor::has_co_authored_by(&clean) {
+        CommitMsgCheckReport {
+            action: "ok".into(),
+            has_co_author: true,
+            message: None,
+        }
+    } else {
+        CommitMsgCheckReport {
+            action: "warn".into(),
+            has_co_author: false,
+            message: Some(
+                "本次提交信息未检测到 Agent 署名（Co-authored-by）。如由 AI Agent 协助完成，建议在提交信息末尾添加 `Co-authored-by: <Agent 显示名/模型> <公开 noreply 邮箱或 @devpulse.local>`（仅提醒，不阻断提交）。".into(),
+            ),
+        }
+    }
+}
+
 /// 汇总项目端映射，供外部模块复用（按端统计文件数）。
 pub fn summarize_ends_map(ends: &[history::HistoryEnd], files: &[CommitFileItem]) -> BTreeMap<String, usize> {
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
@@ -2509,5 +2592,36 @@ mod tests {
         assert!(res3.co_author.is_none());
         let body3 = git::run(p, &["log", "-1", "--format=%B"]).unwrap();
         assert!(!body3.contains("Co-authored-by:"));
+    }
+
+    #[test]
+    fn commit_msg_hook_warns_only_when_co_author_missing_and_skips_merge() {
+        let repo = init_multi_end_repo();
+        let p = repo.path();
+        let msg_file = p.join(".git/COMMIT_EDITMSG");
+
+        // 1. 缺少署名 -> warn（仅提醒，不阻断）
+        std::fs::write(&msg_file, "feat(core): 仅含标题\n# comment\n").unwrap();
+        let r1 = run_commit_msg_hook(p, &msg_file);
+        assert_eq!(r1.action, "warn");
+        assert!(!r1.has_co_author);
+        assert!(r1.message.as_deref().unwrap().contains("Co-authored-by"));
+        assert!(r1.message.as_deref().unwrap().contains("不阻断"));
+
+        // 2. 带有效署名 -> ok
+        std::fs::write(
+            &msg_file,
+            "feat(core): 带署名提交\n\nCo-authored-by: Codex <noreply@openai.com>\n",
+        )
+        .unwrap();
+        let r2 = run_commit_msg_hook(p, &msg_file);
+        assert_eq!(r2.action, "ok");
+        assert!(r2.has_co_author);
+        assert!(r2.message.is_none());
+
+        // 3. Merge 提交 -> skipped
+        std::fs::write(&msg_file, "Merge branch 'feature/x' into main\n").unwrap();
+        let r3 = run_commit_msg_hook(p, &msg_file);
+        assert_eq!(r3.action, "skipped");
     }
 }

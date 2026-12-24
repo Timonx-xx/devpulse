@@ -659,7 +659,7 @@ export function CommitHooksSection() {
   return (
     <Group
       title="自动记录 Git 变更"
-      note="提交时自动生成变更记录，保留原有钩子，生成失败也能提交。"
+      note="提交时自动生成变更记录并检测缺失的 Agent 署名（缺署名仅提醒不阻断），保留原有钩子。"
     >
       <Row
         label="已绑定的 Git 仓库"

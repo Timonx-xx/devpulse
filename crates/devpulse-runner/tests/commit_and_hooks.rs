@@ -203,3 +203,47 @@ fn real_hook_binary_warns_on_cross_module_single_commit_without_blocking() {
     assert!(stderr.contains("[devpulse] 提示："), "应输出跨模块提示: {stderr}");
     assert!(stderr.contains("跨 2 个模块"), "应注明跨越模块数: {stderr}");
 }
+
+#[test]
+fn real_commit_msg_hook_warns_when_coauthor_missing_and_stays_silent_when_present() {
+    use std::process::Command;
+
+    let repo = init_demo_repo();
+    let p = repo.path();
+    let hook_bin = PathBuf::from(env!("CARGO_BIN_EXE_devpulse-hook"));
+    hooks::install_pre_commit_hook(p, Some(&hook_bin), false).unwrap();
+
+    // 1. CLI 提交缺少 Co-authored-by：只提醒不阻断（退出码 0 + stderr 提醒）
+    std::fs::write(p.join("apps/web/src/index.ts"), "export const v = 10;\n").unwrap();
+    git::run(p, &["add", "apps/web/src/index.ts"]).unwrap();
+    let out1 = Command::new("git")
+        .args(["commit", "-m", "feat(web): no coauthor"])
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "缺署名只提醒绝不阻断提交");
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(stderr1.contains("Co-authored-by"), "stderr1={stderr1}");
+    assert!(stderr1.contains("不阻断"), "stderr1={stderr1}");
+
+    // 2. CLI 提交附带有效 Co-authored-by：正常通过且不发缺署名提醒
+    std::fs::write(p.join("apps/web/src/index.ts"), "export const v = 11;\n").unwrap();
+    git::run(p, &["add", "apps/web/src/index.ts"]).unwrap();
+    let out2 = Command::new("git")
+        .args([
+            "commit",
+            "-m",
+            "feat(web): with coauthor",
+            "-m",
+            "Co-authored-by: Antigravity / Gemini Neon (High) <antigravity-neon@devpulse.local>",
+        ])
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("未检测到 Agent 署名"),
+        "已有署名不应再发缺署名提醒：stderr2={stderr2}"
+    );
+}
