@@ -68,6 +68,16 @@ pub struct KbQaRequest {
     pub history: Vec<QaHistoryTurn>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CustomPromptRequest {
+    pub project_root: PathBuf,
+    pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub system_prompt: String,
+    pub prompt: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct KbQaStartResult {
     pub qa_id: String,
@@ -374,9 +384,96 @@ impl KbQaService {
 
             let cwd = req.project_root;
             tokio::spawn(async move {
-                run_cli_qa(qa_id, agent, bin, cwd, prompt, cancel_rx, wrapped_emit).await;
+                run_cli_qa(qa_id, agent, bin, cwd, QA_SYSTEM_PROMPT.to_string(), prompt, cancel_rx, wrapped_emit).await;
             });
             Ok(result)
+        }
+    }
+
+    /// 复用同一套本机只读多 Agent 流式引擎执行自定义提示词任务（如项目历史演进记录总结）。
+    pub async fn start_custom(&self, req: CustomPromptRequest, emit: QaEmit) -> Result<String, String> {
+        if !req.project_root.is_dir() {
+            return Err(format!("项目目录不存在：{}", req.project_root.display()));
+        }
+        let agent = req.agent.trim().to_lowercase();
+        let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+        if !matches!(agent.as_str(), "codex" | "claude" | "opencode" | "gemini") {
+            return Err(format!("不支持的 Agent：{agent}"));
+        }
+        let qa_id = ids::new_id();
+        let model = req.model.filter(|m| !m.trim().is_empty());
+        let effort = req.effort.filter(|e| !e.trim().is_empty());
+
+        let active_ref = self.active.clone();
+        let cleanup_id = qa_id.clone();
+        let wrapped_emit: QaEmit = Arc::new(move |ev: KbQaEvent| {
+            if matches!(ev, KbQaEvent::Done { .. }) {
+                let _ = active_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&cleanup_id);
+            }
+            emit(ev);
+        });
+
+        wrapped_emit(KbQaEvent::Started {
+            qa_id: qa_id.clone(),
+            agent: agent.clone(),
+            model: if agent == "codex" { model.clone() } else { None },
+            citations: Vec::new(),
+            total_entries: 0,
+        });
+
+        if agent == "codex" {
+            wrapped_emit(KbQaEvent::Status { qa_id: qa_id.clone(), text: "正在连接 Codex 只读会话…".into() });
+            match self
+                .engine
+                .start_kb_qa(qa_id.clone(), &req.project_root, &req.system_prompt, &req.prompt, model, effort, wrapped_emit.clone())
+                .await
+            {
+                Ok(thread_id) => {
+                    self.active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(qa_id.clone(), ActiveQa::Codex { thread_id });
+                    Ok(qa_id)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    wrapped_emit(KbQaEvent::Done { qa_id: qa_id.clone(), status: "failed".into(), error: Some(msg.clone()) });
+                    Err(msg)
+                }
+            }
+        } else {
+            let bin = match agent.as_str() {
+                "claude" => locate_cli("DEVPULSE_CLAUDE_BIN", "claude", &[".local/bin/claude", ".claude/local/claude"])
+                    .ok_or_else(|| "未检测到 claude 命令，请先安装并登录 Claude Code".to_string())?,
+                "opencode" => locate_cli("DEVPULSE_OPENCODE_BIN", "opencode", &[".local/bin/opencode", ".opencode/bin/opencode"])
+                    .ok_or_else(|| "未检测到 opencode 命令，请先安装 OpenCode CLI".to_string())?,
+                "gemini" => locate_cli("DEVPULSE_GEMINI_BIN", "gemini", &[".local/bin/gemini"])
+                    .ok_or_else(|| "未检测到 gemini 命令，请先安装 Gemini CLI".to_string())?,
+                _ => unreachable!(),
+            };
+            let full_prompt = if agent == "claude" {
+                req.prompt
+            } else {
+                format!("{}\n\n---\n\n{}", req.system_prompt, req.prompt)
+            };
+            let status_label = match agent.as_str() {
+                "claude" => "正在启动 Claude Code（只读模式）…",
+                "opencode" => "正在启动 OpenCode…",
+                _ => "正在启动 Gemini CLI…",
+            };
+            wrapped_emit(KbQaEvent::Status { qa_id: qa_id.clone(), text: status_label.into() });
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            self.active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(qa_id.clone(), ActiveQa::Process { cancel: cancel_tx });
+            let id_out = qa_id.clone();
+            let sys = req.system_prompt;
+            let cwd = req.project_root;
+            tokio::spawn(async move {
+                run_cli_qa(qa_id, agent, bin, cwd, sys, full_prompt, cancel_rx, wrapped_emit).await;
+            });
+            Ok(id_out)
         }
     }
 
@@ -416,7 +513,7 @@ pub enum ParsedChunk {
     Error(String),
 }
 
-fn readonly_args(cmd: &mut Command, agent: &str) {
+fn readonly_args(cmd: &mut Command, agent: &str, system_prompt: &str) {
     match agent {
         "claude" => {
             cmd.args([
@@ -433,7 +530,7 @@ fn readonly_args(cmd: &mut Command, agent: &str) {
                 "--disallowedTools",
                 "Edit,Write,NotebookEdit,Bash",
                 "--append-system-prompt",
-                QA_SYSTEM_PROMPT,
+                system_prompt,
             ]);
         }
         "opencode" => {
@@ -451,7 +548,7 @@ fn readonly_args(cmd: &mut Command, agent: &str) {
 fn qa_requires_plan_mode() {
     for (agent, flag) in [("gemini", "--approval-mode"), ("opencode", "--agent")] {
         let mut cmd = Command::new("unused");
-        readonly_args(&mut cmd, agent);
+        readonly_args(&mut cmd, agent, QA_SYSTEM_PROMPT);
         let args: Vec<_> = cmd.as_std().get_args().collect();
         assert!(args.windows(2).any(|w| w[0] == flag && w[1] == "plan"));
     }
@@ -462,6 +559,7 @@ async fn run_cli_qa(
     agent: String,
     bin: PathBuf,
     cwd: PathBuf,
+    system_prompt: String,
     prompt: String,
     mut cancel_rx: oneshot::Receiver<()>,
     emit: QaEmit,
@@ -475,7 +573,7 @@ async fn run_cli_qa(
         .kill_on_drop(true);
     quiet_tokio(&mut cmd);
 
-    readonly_args(&mut cmd, &agent);
+    readonly_args(&mut cmd, &agent, &system_prompt);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,

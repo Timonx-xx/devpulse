@@ -370,6 +370,75 @@ export interface OpResult {
   details?: string[];
 }
 export interface HookFinding { level: "warn" | "block"; rule: string; message: string }
+export interface HistoryEnd {
+  id: string;
+  name: string;
+  paths: string[];
+  role: string;
+  auto: boolean;
+}
+export interface HistoryEndsConfig {
+  ends: HistoryEnd[];
+  custom: boolean;
+  detected: HistoryEnd[];
+  dirs: string[];
+}
+export interface HistoryTag {
+  name: string;
+  hash: string;
+  short: string;
+  committed_at: number;
+  subject: string;
+}
+export type HistoryImportance = "tag" | "milestone" | "normal";
+export interface HistoryCommit {
+  hash: string;
+  short: string;
+  parents: string[];
+  author: string;
+  authored_at: number;
+  committed_at: number;
+  subject: string;
+  tags: string[];
+  importance: HistoryImportance;
+  importance_reason: string | null;
+  commit_kind: string;
+  ends: string[];
+  cross_end: boolean;
+  end_file_counts: Record<string, number>;
+  unmatched_files: number;
+  file_count: number;
+  sample_files: string[];
+}
+export interface HistoryQuery {
+  rev?: string | null;
+  end_id?: string | null;
+  only_important?: boolean;
+  query?: string | null;
+  cursor?: number;
+  limit?: number;
+}
+export interface HistoryPage {
+  rev: string;
+  items: HistoryCommit[];
+  next_cursor: number | null;
+  has_more: boolean;
+  scanned: number;
+  total_commits: number | null;
+  tags: HistoryTag[];
+}
+export interface HistorySummarizeStartResult {
+  summary_id: string;
+  agent: string;
+  model: string | null;
+  commit_count: number;
+  title: string;
+}
+export interface HistoryWriteDocResult {
+  path: string;
+  title: string;
+  commit_count: number | null;
+}
 export interface DocsState {
   has_docs_dir: boolean;
   has_ai_dir: boolean;
@@ -800,6 +869,38 @@ export const api = {
     history?: { question: string; answer: string }[];
   }) => invoke<KbQaStartResult>("kb_qa_ask", { req }),
   kbQaStop: (qaId: string) => invoke<void>("kb_qa_stop", { qaId }),
+  projectHistoryEnds: (id: string) => invoke<HistoryEndsConfig>("project_history_ends", { id }),
+  projectHistorySaveEnds: (id: string, ends: HistoryEnd[] | null) =>
+    invoke<HistoryEndsConfig>("project_history_save_ends", { id, ends }),
+  projectHistoryPage: (id: string, query: HistoryQuery) =>
+    invoke<HistoryPage>("project_history_page", { id, query }),
+  projectHistoryBranches: (id: string) => invoke<BranchInfo[]>("project_history_branches", { id }),
+  projectHistorySummarizeStart: (req: {
+    project_id: string;
+    agent: string;
+    model?: string | null;
+    effort?: string | null;
+    rev?: string | null;
+    end_id?: string | null;
+    only_important?: boolean;
+    max_commits?: number | null;
+    title?: string | null;
+  }) => invoke<HistorySummarizeStartResult>("project_history_summarize_start", { req }),
+  projectHistorySummarizeStop: (summaryId: string) =>
+    invoke<void>("project_history_summarize_stop", { summaryId }),
+  projectHistoryWriteDoc: (req: {
+    project_id: string;
+    target_root?: string | null;
+    end_id?: string | null;
+    rev?: string | null;
+    only_important?: boolean;
+    max_commits?: number | null;
+    title?: string | null;
+    slug?: string | null;
+    tags?: string[];
+    content?: string | null;
+    overwrite?: boolean;
+  }) => invoke<HistoryWriteDocResult>("project_history_write_doc", { req }),
   scaffoldDocs: (id: string) => invoke<string[]>("scaffold_docs", { id }),
   listTasks: () => invoke<Task[]>("list_tasks"),
   taskBriefs: () => invoke<TaskBrief[]>("task_briefs"),
@@ -939,6 +1040,10 @@ export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn>
 
 export function onKbQaEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {
   return listen<KbQaEvent>("dp-kb-qa", (ev) => cb(ev.payload));
+}
+
+export function onHistorySummaryEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {
+  return listen<KbQaEvent>("dp-history-summary", (ev) => cb(ev.payload));
 }
 
 export function onHubEvent(cb: (e: HubEventPayload) => void): Promise<UnlistenFn> {

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, git, kb_qa, knowledge, project, quota, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, git, history, kb_qa, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::menu::{Menu, MenuItem};
@@ -554,6 +554,292 @@ async fn kb_qa_ask(
 #[tauri::command]
 async fn kb_qa_stop(qa_svc: State<'_, Arc<kb_qa::KbQaService>>, qa_id: String) -> CmdResult<()> {
     qa_svc.stop(&qa_id).await
+}
+
+// ---------------------------------------------------------------- 项目历史（按端时间线与演进总结）
+
+fn history_ends_meta_key(project_id: &str) -> String {
+    format!("project_history_ends:{project_id}")
+}
+
+fn load_saved_history_ends(st: &AppState, project_id: &str) -> Option<Vec<history::HistoryEnd>> {
+    let raw = store(st).meta_get(&history_ends_meta_key(project_id)).ok().flatten()?;
+    let parsed: Vec<history::HistoryEnd> = serde_json::from_str(&raw).ok()?;
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+#[tauri::command]
+async fn project_history_ends(st: State<'_, AppState>, id: String) -> CmdResult<history::HistoryEndsConfig> {
+    let root = project_root(&st, &id)?;
+    let saved = load_saved_history_ends(&st, &id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let detected = history::detect_ends(&root);
+        let dirs = history::list_repo_dirs(&root);
+        let (ends, custom) = match saved {
+            Some(list) => (list, true),
+            None => (detected.clone(), false),
+        };
+        Ok(history::HistoryEndsConfig { ends, custom, detected, dirs })
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn project_history_save_ends(
+    st: State<'_, AppState>,
+    id: String,
+    ends: Option<Vec<history::HistoryEnd>>,
+) -> CmdResult<history::HistoryEndsConfig> {
+    let root = project_root(&st, &id)?;
+    let key = history_ends_meta_key(&id);
+    let saved = match ends {
+        Some(raw) => {
+            let mut normalized = history::normalize_ends(raw)?;
+            for item in &mut normalized {
+                item.auto = false;
+            }
+            let json = serde_json::to_string(&normalized).map_err(err)?;
+            store(&st).meta_set(&key, Some(&json)).map_err(err)?;
+            Some(normalized)
+        }
+        None => {
+            store(&st).meta_set(&key, None).map_err(err)?;
+            None
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let detected = history::detect_ends(&root);
+        let dirs = history::list_repo_dirs(&root);
+        let (ends, custom) = match saved {
+            Some(list) => (list, true),
+            None => (detected.clone(), false),
+        };
+        Ok(history::HistoryEndsConfig { ends, custom, detected, dirs })
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn project_history_page(
+    st: State<'_, AppState>,
+    id: String,
+    query: history::HistoryQuery,
+) -> CmdResult<history::HistoryPage> {
+    let root = project_root(&st, &id)?;
+    let saved = load_saved_history_ends(&st, &id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let ends = saved.unwrap_or_else(|| history::detect_ends(&root));
+        history::load_page(&root, &ends, &query)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn project_history_branches(st: State<'_, AppState>, id: String) -> CmdResult<Vec<git::BranchInfo>> {
+    let root = project_root(&st, &id)?;
+    tauri::async_runtime::spawn_blocking(move || git::branches(&root).map_err(err))
+        .await
+        .map_err(err)?
+}
+
+#[derive(Deserialize)]
+struct HistorySummarizeStartReq {
+    project_id: String,
+    agent: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default)]
+    end_id: Option<String>,
+    #[serde(default)]
+    only_important: bool,
+    #[serde(default)]
+    max_commits: Option<usize>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HistorySummarizeStartResult {
+    summary_id: String,
+    agent: String,
+    model: Option<String>,
+    commit_count: usize,
+    title: String,
+}
+
+#[tauri::command]
+async fn project_history_summarize_start(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    qa_svc: State<'_, Arc<kb_qa::KbQaService>>,
+    req: HistorySummarizeStartReq,
+) -> CmdResult<HistorySummarizeStartResult> {
+    let project = store(&st).get_project(&req.project_id).map_err(err)?;
+    let root = project_root(&st, &req.project_id)?;
+    let saved = load_saved_history_ends(&st, &req.project_id);
+    let project_name = project.project.name.clone();
+    let spec = history::HistorySummarySpec {
+        rev: req.rev,
+        end_id: req.end_id,
+        only_important: req.only_important,
+        max_commits: req.max_commits,
+        title: req.title,
+    };
+    let root_for_build = root.clone();
+    let (prompt, commit_count, title) = tauri::async_runtime::spawn_blocking(move || {
+        let ends = saved.unwrap_or_else(|| history::detect_ends(&root_for_build));
+        history::build_summary_prompt(&project_name, &root_for_build, &ends, &spec)
+    })
+    .await
+    .map_err(err)??;
+
+    let emit: kb_qa::QaEmit = Arc::new(move |ev: kb_qa::KbQaEvent| {
+        let _ = app.emit("dp-history-summary", ev);
+    });
+    let agent = req.agent.trim().to_lowercase();
+    let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+    let model_out = if agent == "codex" { req.model.clone().filter(|m| !m.trim().is_empty()) } else { None };
+    let summary_id = qa_svc
+        .start_custom(
+            kb_qa::CustomPromptRequest {
+                project_root: root,
+                agent: agent.clone(),
+                model: req.model,
+                effort: req.effort,
+                system_prompt: history::HISTORY_SUMMARY_SYSTEM_PROMPT.to_string(),
+                prompt,
+            },
+            emit,
+        )
+        .await?;
+
+    Ok(HistorySummarizeStartResult { summary_id, agent, model: model_out, commit_count, title })
+}
+
+#[tauri::command]
+async fn project_history_summarize_stop(qa_svc: State<'_, Arc<kb_qa::KbQaService>>, summary_id: String) -> CmdResult<()> {
+    qa_svc.stop(&summary_id).await
+}
+
+#[derive(Deserialize)]
+struct HistoryWriteDocReq {
+    project_id: String,
+    #[serde(default)]
+    target_root: Option<String>,
+    #[serde(default)]
+    end_id: Option<String>,
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default)]
+    only_important: bool,
+    #[serde(default)]
+    max_commits: Option<usize>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    /// 非空时直接写入 Agent/用户生成的 Markdown；为空时免 Agent 确定性生成演进记录并写入。
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default = "default_true")]
+    overwrite: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+struct HistoryWriteDocResult {
+    path: String,
+    title: String,
+    commit_count: Option<usize>,
+}
+
+#[tauri::command]
+async fn project_history_write_doc(st: State<'_, AppState>, req: HistoryWriteDocReq) -> CmdResult<HistoryWriteDocResult> {
+    let project = store(&st).get_project(&req.project_id).map_err(err)?;
+    let root = project_root(&st, &req.project_id)?;
+    let saved = load_saved_history_ends(&st, &req.project_id);
+    let project_name = project.project.name.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ends = saved.unwrap_or_else(|| history::detect_ends(&root));
+        let (markdown, title, commit_count) = match req.content.filter(|s| !s.trim().is_empty()) {
+            Some(body) => {
+                let title = req
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{project_name} 项目演进记录"));
+                (body, title, None)
+            }
+            None => {
+                let spec = history::HistorySummarySpec {
+                    rev: req.rev,
+                    end_id: req.end_id.clone(),
+                    only_important: req.only_important,
+                    max_commits: req.max_commits,
+                    title: req.title.clone(),
+                };
+                let (md, count, t) = history::build_deterministic_evolution_md(&project_name, &root, &ends, &spec)?;
+                (md, t, Some(count))
+            }
+        };
+
+        let mut tags = vec!["项目历史".to_string(), "演进记录".to_string()];
+        if let Some(ref eid) = req.end_id
+            && let Some(end) = ends.iter().find(|e| e.id == *eid)
+            && !tags.contains(&end.name)
+        {
+            tags.push(end.name.clone());
+        }
+        for t in req.tags {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !tags.iter().any(|x| x == trimmed) {
+                tags.push(trimmed.to_string());
+            }
+        }
+
+        let slug = req
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match req.end_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None | Some(history::FILTER_ALL) => "evolution-all".to_string(),
+                Some(history::FILTER_CROSS) => "evolution-cross-end".to_string(),
+                Some(history::FILTER_ROOT) => "evolution-root".to_string(),
+                Some(eid) => format!("evolution-{eid}"),
+            });
+
+        // 严格写入 `guide`（参考文档）分类
+        let path = knowledge::write_generated_doc(
+            &root,
+            req.target_root.as_deref(),
+            "guides",
+            &slug,
+            "guide",
+            &title,
+            &tags,
+            &markdown,
+            req.overwrite,
+        )?;
+        Ok(HistoryWriteDocResult { path, title, commit_count })
+    })
+    .await
+    .map_err(err)?
 }
 
 // ---------------------------------------------------------------- 任务 / 派活
@@ -1242,6 +1528,13 @@ pub fn run() {
             kb_qa_preview,
             kb_qa_ask,
             kb_qa_stop,
+            project_history_ends,
+            project_history_save_ends,
+            project_history_page,
+            project_history_branches,
+            project_history_summarize_start,
+            project_history_summarize_stop,
+            project_history_write_doc,
             codex_models,
             codex_quota,
             agent_quotas,

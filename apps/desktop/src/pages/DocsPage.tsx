@@ -8,6 +8,7 @@ import { KbQaPanel } from "../components/KbQaPanel";
 import { MethodTag } from "../components/MethodTag";
 import { Markdown } from "../components/Markdown";
 import { confirmDialog } from "../components/Modals";
+import { ProjectHistoryPanel } from "../components/ProjectHistoryPanel";
 import { Select } from "../components/Select";
 import { Splitter, usePaneWidth } from "../components/Splitter";
 import { Toolbar } from "../components/Toolbar";
@@ -138,6 +139,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [busy, setBusy] = useState(false);
   const [qaOpen, setQaOpen] = useState(false);
   const [qaFocusTick, setQaFocusTick] = useState(0);
+  const [viewMode, setViewMode] = useState<"docs" | "history">("docs");
   const [navW, setNavW] = usePaneWidth("dp.kbNavWidth", NAV);
   const [qaW, setQaW] = usePaneWidth("dp.kbQaWidth", QA);
   const [groupPref, setGroupPref] = useState<GroupBy>(() => {
@@ -171,6 +173,10 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   useEffect(() => {
     if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
   }, [projects, pid]);
+
+  useEffect(() => {
+    if (viewMode === "history" && curProject && !curProject.local_path) setViewMode("docs");
+  }, [viewMode, curProject]);
 
   const load = async (select?: string, pullFirst = false) => {
     if (!pid || !projects.some((p) => p.id === pid)) return;
@@ -403,35 +409,59 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             label: p.local_path ? p.name : `${p.name}（免仓库 · 云端共享）`,
           }))}
         />
-        <div className="spacer" data-tauri-drag-region />
-        <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(undefined, !!activeTeam?.connected); }}><Icon name="refresh" /></button>
-        {activeTeam?.connected && (
-          <button
-            className="btn"
-            disabled={syncingHub}
-            title={curProject?.local_path && curProject.hub_project_id ? "将本机已提交的 docs/.ai 脱敏同步到团队中心并拉取最新镜像" : "拉取团队公共层与授权项目共享知识库"}
-            onClick={syncWithHub}
-          >
-            <Icon name="refresh" size={13} />{syncingHub ? "同步中…" : curProject?.local_path && curProject.hub_project_id ? "同步中心" : "拉取镜像"}
-          </button>
-        )}
-        {activeTeam?.connected && isTeamAdmin && (
-          <button className="btn" onClick={() => setForm("team_new")}>
-            <Icon name="plus" size={14} />团队规范
-          </button>
-        )}
         {pid && curProject && (
-          <button
-            className={"btn" + (qaOpen ? " primary" : "")}
-            title="选本机 Agent 自动带知识库检索上下文，流式查询总结项目信息或任意问题"
-            aria-pressed={qaOpen}
-            onClick={() => setQaOpen((v) => !v)}
-          >
-            <Icon name="spark" size={14} />问知识库
-          </button>
+          <div className="seg docs-mode-seg" role="group" aria-label="知识库视图">
+            <button
+              className={viewMode === "docs" ? "on" : ""}
+              aria-pressed={viewMode === "docs"}
+              onClick={() => setViewMode("docs")}
+            >
+              文档库
+            </button>
+            <button
+              className={viewMode === "history" ? "on" : ""}
+              aria-pressed={viewMode === "history"}
+              disabled={!curProject.local_path}
+              title={curProject.local_path ? "按端查看 Git 提交历史时间线，并可一键让 Agent 总结演进记录写入知识库" : "免仓库项目暂不支持读取本地 Git 提交历史"}
+              onClick={async () => { if (await leave()) setViewMode("history"); }}
+            >
+              <Icon name="clock" size={12} />项目历史
+            </button>
+          </div>
         )}
-        {curProject?.local_path && docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
-        {pid && <button className="btn" onClick={async () => { if (await leave()) setApifox(imported ?? ""); }}>Apifox{imported ? " · 已启用" : ""}</button>}
+        <div className="spacer" data-tauri-drag-region />
+        {viewMode === "docs" && (
+          <>
+            <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(undefined, !!activeTeam?.connected); }}><Icon name="refresh" /></button>
+            {activeTeam?.connected && (
+              <button
+                className="btn"
+                disabled={syncingHub}
+                title={curProject?.local_path && curProject.hub_project_id ? "将本机已提交的 docs/.ai 脱敏同步到团队中心并拉取最新镜像" : "拉取团队公共层与授权项目共享知识库"}
+                onClick={syncWithHub}
+              >
+                <Icon name="refresh" size={13} />{syncingHub ? "同步中…" : curProject?.local_path && curProject.hub_project_id ? "同步中心" : "拉取镜像"}
+              </button>
+            )}
+            {activeTeam?.connected && isTeamAdmin && (
+              <button className="btn" onClick={() => setForm("team_new")}>
+                <Icon name="plus" size={14} />团队规范
+              </button>
+            )}
+            {pid && curProject && (
+              <button
+                className={"btn" + (qaOpen ? " primary" : "")}
+                title="选本机 Agent 自动带知识库检索上下文，流式查询总结项目信息或任意问题"
+                aria-pressed={qaOpen}
+                onClick={() => setQaOpen((v) => !v)}
+              >
+                <Icon name="spark" size={14} />问知识库
+              </button>
+            )}
+            {curProject?.local_path && docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
+            {pid && <button className="btn" onClick={async () => { if (await leave()) setApifox(imported ?? ""); }}>Apifox{imported ? " · 已启用" : ""}</button>}
+          </>
+        )}
       </Toolbar>
       {apifox !== null && <Dialog title="Apifox 接口文档" onClose={() => { if (!busy) setApifox(null); }} actions={<>
         {imported && <button className="btn" disabled={busy} onClick={() => act(async () => {
@@ -446,7 +476,22 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         <p>请先安装并登录 apifox-cli。手动导入主分支接口摘要保存在本机，供当前项目的知识库检索、问答和免仓库/有仓派活按需引用（无需本地 Git 仓库）。命中的内容会发送给所选模型。</p>
         <label>Apifox 项目 ID <input disabled={busy} value={apifox} onChange={e => setApifox(e.target.value.trim())} /></label>
       </Dialog>}
-      {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported ? (
+      {viewMode === "history" && pid && curProject?.local_path ? (
+        <ProjectHistoryPanel
+          projectId={pid}
+          projectName={curProject.name}
+          kbRoots={docs?.kb_roots ?? []}
+          onDocWritten={async (writtenPath) => {
+            setViewMode("docs");
+            setQuery("");
+            setCat("all");
+            setAttrs([]);
+            setTag("");
+            setRootFilter("");
+            await load(writtenPath, false);
+          }}
+        />
+      ) : error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported ? (
         <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")} style={paneVars}>
           <div className="center">
             <Icon name="book" size={28} className="empty-i" />
@@ -456,6 +501,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规范入口（<code>.ai/AGENT_RULES.md</code>）、操作规程模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
                 <div className="row gap">
                   <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建 .ai 与 docs 骨架", c.join("、"), "success"); await load(); })}>创建 .ai 与 docs 骨架</button>
+                  <button className="btn" onClick={() => setViewMode("history")}><Icon name="clock" size={14} />查看项目历史</button>
                   <button className="btn" onClick={() => setQaOpen(true)}><Icon name="spark" size={14} />直接问 Agent 总结项目</button>
                   <button className="btn" onClick={() => actions.go({ kind: "settings", pane: "prompt" })}>设置自动创建开关</button>
                 </div>

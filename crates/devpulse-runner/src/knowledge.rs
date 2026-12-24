@@ -1611,6 +1611,131 @@ pub fn create_in(root: &Path, target_root: Option<&str>, category: &str, title: 
     Err("同名文档过多，请换一个标题".into())
 }
 
+/// 去除模型可能误包在最外层的 ```markdown ... ``` 代码围栏。
+fn strip_outer_markdown_fence(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("```markdown")
+        .or_else(|| trimmed.strip_prefix("```md"))
+        .or_else(|| trimmed.strip_prefix("```"))
+        && let Some((_, inner)) = rest.split_once('\n')
+        && let Some(stripped) = inner.trim_end().strip_suffix("```")
+    {
+        return stripped.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// 将生成好的 Markdown 正文（例如项目历史演进记录）写入指定知识库目录，自动标准化 front matter 与分类（默认 `guide` 参考文档）。
+pub fn write_generated_doc(
+    root: &Path,
+    target_root: Option<&str>,
+    sub_dir: &str,
+    slug_hint: &str,
+    category: &str,
+    title: &str,
+    tags: &[String],
+    raw_markdown: &str,
+    overwrite: bool,
+) -> Res<String> {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let raw_slug = if slug_hint.trim().is_empty() { &title } else { slug_hint };
+    let slug: String = raw_slug
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug: String = slug
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .take(56)
+        .collect();
+    if slug.is_empty() {
+        return Err("请填写有效的标题或文件名".into());
+    }
+
+    let sub = sub_dir.trim().trim_matches('/').replace('\\', "/");
+    if sub.split('/').any(|s| s == "..") {
+        return Err("非法子目录路径".into());
+    }
+
+    let chosen_root = target_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("docs")
+        .trim_matches('/')
+        .replace('\\', "/");
+    let kb_base = project::validate_kb_root(root, &chosen_root).map_err(|e| e.to_string())?;
+    let base = if sub.is_empty() { kb_base.clone() } else { kb_base.join(&sub) };
+    std::fs::create_dir_all(&base).map_err(|e| format!("创建目录失败：{e}"))?;
+    let base_canon = base.canonicalize().map_err(|e| format!("校验目录失败：{e}"))?;
+    let repo_canon = root.canonicalize().map_err(|e| format!("校验项目根目录失败：{e}"))?;
+    if !base_canon.starts_with(&repo_canon) {
+        return Err("写入目录越出项目边界".into());
+    }
+
+    let unfenced = strip_outer_markdown_fence(raw_markdown);
+    let (_, body_without_head, _) = split_with_lines(&unfenced);
+    let body_trimmed = body_without_head.trim();
+    if body_trimmed.is_empty() {
+        return Err("生成内容为空，无法写入知识库".into());
+    }
+    let body_with_h1 = if body_trimmed.starts_with("# ") || title.is_empty() {
+        format!("{body_trimmed}\n")
+    } else {
+        format!("# {title}\n\n{body_trimmed}\n")
+    };
+
+    let cat = known_category(category).unwrap_or("guide");
+    let text = with_fields(
+        &body_with_h1,
+        &[
+            ("category", cat.into()),
+            ("tags", flow_list(&clean(tags))),
+        ],
+    );
+
+    if overwrite {
+        let filename = format!("{slug}.md");
+        let p = base_canon.join(&filename);
+        if p.exists() {
+            let p_canon = p.canonicalize().map_err(|e| format!("校验目标文件失败：{e}"))?;
+            if !p_canon.starts_with(&base_canon) {
+                return Err("目标文件越出知识库边界".into());
+            }
+        }
+        std::fs::write(&p, text.as_bytes()).map_err(|e| format!("写入失败：{e}"))?;
+        let rel = if sub.is_empty() {
+            format!("{chosen_root}/{filename}")
+        } else {
+            format!("{chosen_root}/{sub}/{filename}")
+        };
+        return Ok(rel);
+    }
+
+    for n in 1..100 {
+        let filename = if n == 1 { format!("{slug}.md") } else { format!("{slug}-{n}.md") };
+        let rel = if sub.is_empty() {
+            format!("{chosen_root}/{filename}")
+        } else {
+            format!("{chosen_root}/{sub}/{filename}")
+        };
+        let p: PathBuf = base_canon.join(&filename);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => {
+                std::io::Write::write_all(&mut f, text.as_bytes()).map_err(|e| format!("写入失败：{e}"))?;
+                return Ok(rel);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("创建失败：{e}")),
+        }
+    }
+    Err("同名文档过多，请换一个标题".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
