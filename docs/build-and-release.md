@@ -26,7 +26,22 @@ Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验
 
 ---
 
-## 推荐一键打包命令（同步产出 updater 产物与 `latest.json`）
+## 推荐方式一：GitHub Actions 自动构建发布 Windows 版（优先）
+
+仓库已提供 `.github/workflows/release.yml`（每提交 CI 见 `.github/workflows/ci.yml`，完整基建与本机限流规范见 [ci-and-dev-infra.md](ci-and-dev-infra.md)）：
+- **触发条件**：推送 SemVer 标签（如 `git tag v0.2.29-v2-rust.<short_sha> && git push origin <tag>`，自动排除 `v1-*`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`。
+- **执行环境**：`windows-latest` 原生 MSVC 构建 NSIS 安装包（自动跳过 `cargo-xwin` 交叉编译，不占用 MacMini 磁盘与算力），生成 `.exe`、`.sig` 并自动合并/产出 `latest.json` 上传至对应 GitHub Release。
+- **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：
+  由仓库管理员在 GitHub 仓库 **Settings → Secrets and variables → Actions** 手动新增：
+  | Secret 名称 | 是否必填 | 填写内容 |
+  | :--- | :---: | :--- |
+  | `TAURI_SIGNING_PRIVATE_KEY` | 必填 | 本机 `~/.tauri/devpulse-updater.key` 的完整原文 |
+  | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 可选 | 私钥口令（无口令私钥留空即可） |
+  > 若未配置 `TAURI_SIGNING_PRIVATE_KEY`，流水线会在打包前立即报错中止，防止误发未签名包。若同一标签同时需要 macOS 产物，可在 MacMini 上执行 `pnpm release:mac` 后合并上传，或先发 macOS 再触发 Windows Actions（流水线会自动拉取已有 `latest.json` 并合并 `windows-x86_64` 条目）。
+
+---
+
+## 推荐方式二：本地一键打包命令（macOS 本地构建或离线兜底）
 
 `apps/desktop/scripts/release-build.mjs` 会自动完成：
 1. 读取 `DEVPULSE_RELEASE_TAG`（或 HEAD 精确标签）并通过 `--config '{"version":"..."}'` 注入一致版本号，确保 `.sig` 签名内嵌版本与 `latest.json` 严格一致；
