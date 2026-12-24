@@ -863,5 +863,63 @@ fn read_device(dir: &Path, id: &str, after: i64) -> Result<(DeviceBatch, Option<
     Ok((batch, None))
 }
 
+impl GithubSync {
+    /// 个人多设备同步二期（复用 `devpulse_core::replica::transport` 加密 CAS 与签名事件内核）：
+    /// 使用 `PersonalSyncKey` 将任务标题、个人草稿胶囊、规则片段与兼容 v1 记录端到端加密后写入私有仓 `v2-replica/`，
+    /// 远端仓全程零明文。
+    pub fn push_personal_v2_encrypted(
+        &self,
+        repo_dir: &Path,
+        personal_space_id: &str,
+        personal_key: &devpulse_core::replica::PersonalSyncKey,
+        device_kp: &devpulse_core::crypto::DeviceKeyPair,
+        payload: &devpulse_core::replica::PersonalSyncPayload,
+        prev_hashes: Vec<String>,
+        lamport_ts: u64,
+    ) -> Result<(devpulse_core::replica::SignedReplicaEvent, devpulse_core::crypto::EncryptedCasBlob)> {
+        let device_id = lock(&self.store).device_id().to_string();
+        let engine = devpulse_core::replica::PersonalSyncEngine::new(
+            personal_space_id.to_string(),
+            device_id,
+            personal_key.clone(),
+            device_kp.clone(),
+        );
+        let mut transport = devpulse_core::replica::GitEncryptedRepoTransport::new(repo_dir);
+        engine
+            .seal_and_push(&mut transport, prev_hashes, lamport_ts, payload)
+            .map_err(|e| SyncError::Invalid(format!("个人二期加密推送失败：{e}")))
+    }
+
+    /// 个人多设备同步二期拉取与验签解密（同时支持从同仓兼容读取一期 `SYNC_FORMAT=1` 设备日志）。
+    pub fn pull_personal_v2_encrypted(
+        &self,
+        repo_dir: &Path,
+        personal_space_id: &str,
+        personal_key: &devpulse_core::replica::PersonalSyncKey,
+        device_kp: &devpulse_core::crypto::DeviceKeyPair,
+        after_index: usize,
+        trusted_device_pubkeys: &std::collections::HashMap<String, String>,
+    ) -> Result<(
+        Vec<(devpulse_core::replica::SignedReplicaEvent, devpulse_core::replica::PersonalSyncPayload)>,
+        Vec<(String, Vec<SyncRecord>)>,
+    )> {
+        let device_id = lock(&self.store).device_id().to_string();
+        let engine = devpulse_core::replica::PersonalSyncEngine::new(
+            personal_space_id.to_string(),
+            device_id,
+            personal_key.clone(),
+            device_kp.clone(),
+        );
+        let transport = devpulse_core::replica::GitEncryptedRepoTransport::new(repo_dir);
+        let v2 = engine
+            .pull_and_open(&transport, after_index, trusted_device_pubkeys)
+            .map_err(|e| SyncError::Invalid(format!("个人二期加密拉取失败：{e}")))?;
+        let legacy_v1 = transport
+            .read_legacy_v1_records()
+            .map_err(|e| SyncError::Invalid(format!("读取兼容一期记录失败：{e}")))?;
+        Ok((v2, legacy_v1))
+    }
+}
+
 #[cfg(test)]
 mod tests;

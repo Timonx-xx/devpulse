@@ -2149,6 +2149,159 @@ pub async fn state_manifest(State(hub): State<Hub>, headers: HeaderMap) -> ApiRe
     })))
 }
 
+#[derive(Deserialize)]
+pub struct PersonalRelayPushReq {
+    pub stream_id: String,
+    pub events: Vec<SignedReplicaEvent>,
+    #[serde(default)]
+    pub blobs: Vec<EncryptedCasBlob>,
+}
+
+/// `POST /api/replica/personal/push`：个人多设备同步二期借团队 Hub 盲中继上传密文事件与 CAS 块。
+/// Hub 与团队管理员均无 `PersonalSyncKey`，全程 0 明文可见，仅做密文哈希校验与按 `user_id` 隔离存储。
+pub async fn personal_relay_push(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<PersonalRelayPushReq>,
+) -> ApiResult {
+    let user = hub.auth(&headers)?;
+    let stream_id = req.stream_id.trim();
+    if !stream_id.starts_with("personal:") {
+        return Err(bad("个人盲中继仅接受 personal:<id> 流"));
+    }
+    let db = hub.db();
+    let now = now_ms();
+    let mut stored_blobs = 0usize;
+    for blob in &req.blobs {
+        blob.verify_ciphertext_hash()
+            .map_err(|e| bad(&format!("个人密文块校验失败：{e}")))?;
+        db.execute(
+            "INSERT OR IGNORE INTO replica_personal_blobs(
+               user_id, cipher_sha256, plain_sha256, padded_cipher_len, ciphertext_b64, created_at
+             ) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                user.id,
+                blob.cipher_sha256,
+                blob.plain_sha256,
+                blob.padded_cipher_len as i64,
+                blob.ciphertext_b64,
+                now
+            ],
+        )?;
+        stored_blobs += 1;
+    }
+    let mut stored_events = 0usize;
+    for ev in &req.events {
+        let raw = serde_json::to_string(ev)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let n = db.execute(
+            "INSERT OR IGNORE INTO replica_personal_events(user_id, stream_id, event_hash, event_json, created_at)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![user.id, stream_id, ev.event_hash, raw, now],
+        )?;
+        stored_events += n;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "stored_events": stored_events,
+        "stored_blobs": stored_blobs,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct PersonalRelayPullQuery {
+    #[serde(default)]
+    pub after_seq: i64,
+    #[serde(default)]
+    pub stream_id: Option<String>,
+}
+
+/// `GET /api/replica/personal/pull`：仅返回当前登录成员自己的个人加密同步事件与密文块（跨成员 100% 隔离）。
+pub async fn personal_relay_pull(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Query(q): Query<PersonalRelayPullQuery>,
+) -> ApiResult {
+    let user = hub.auth(&headers)?;
+    let db = hub.db();
+
+    let mut events = Vec::new();
+    let mut next_seq = q.after_seq;
+    let mut needed = std::collections::BTreeSet::new();
+
+    if let Some(ref sid) = q.stream_id
+        && !sid.trim().is_empty()
+    {
+        let mut st = db.prepare(
+            "SELECT seq, event_json FROM replica_personal_events
+             WHERE user_id=?1 AND stream_id=?2 AND seq>?3 ORDER BY seq ASC LIMIT 200",
+        )?;
+        for row in st.query_map(params![user.id, sid.trim(), q.after_seq], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (seq, raw) = row?;
+            next_seq = seq;
+            let ev: SignedReplicaEvent = serde_json::from_str(&raw)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            for b in &ev.blob_refs {
+                needed.insert(b.cipher_sha256.clone());
+            }
+            events.push(ev);
+        }
+    } else {
+        let mut st = db.prepare(
+            "SELECT seq, event_json FROM replica_personal_events
+             WHERE user_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT 200",
+        )?;
+        for row in st.query_map(params![user.id, q.after_seq], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (seq, raw) = row?;
+            next_seq = seq;
+            let ev: SignedReplicaEvent = serde_json::from_str(&raw)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            for b in &ev.blob_refs {
+                needed.insert(b.cipher_sha256.clone());
+            }
+            events.push(ev);
+        }
+    }
+
+    let mut blobs = Vec::new();
+    for h in needed {
+        if let Some(row) = db
+            .query_row(
+                "SELECT plain_sha256, cipher_sha256, padded_cipher_len, ciphertext_b64
+                 FROM replica_personal_blobs WHERE user_id=?1 AND cipher_sha256=?2",
+                params![user.id, h],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as usize,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            blobs.push(EncryptedCasBlob {
+                plain_sha256: row.0,
+                cipher_sha256: row.1,
+                padded_cipher_len: row.2,
+                enc_tier: EncTier::Tek,
+                ciphertext_b64: row.3,
+            });
+        }
+    }
+
+    Ok(Json(json!({
+        "events": events,
+        "blobs": blobs,
+        "next_after_seq": next_seq,
+    })))
+}
+
 #[derive(Serialize)]
 #[allow(dead_code)]
 pub(crate) struct ReplicaHealthMeta {

@@ -17,6 +17,8 @@ mod recovery;
 mod replica;
 mod requirements;
 mod stream;
+#[cfg(test)]
+mod gameday_tests;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -2226,6 +2228,8 @@ fn app(hub: Hub) -> Router {
         .route("/api/replica/blobs/fetch", post(replica::fetch_blobs))
         .route("/api/replica/blobs/upload", post(replica::upload_blobs))
         .route("/api/replica/state-manifest", get(replica::state_manifest))
+        .route("/api/replica/personal/push", post(replica::personal_relay_push))
+        .route("/api/replica/personal/pull", get(replica::personal_relay_pull))
         .route("/api/replica/fencing-check", post(recovery::fencing_check))
         .route("/api/replica/offboard/rotate", post(recovery::offboard_rotate))
         .route("/api/recovery/status", get(recovery::recovery_status))

@@ -7,9 +7,11 @@
 
 pub mod envelope;
 pub mod events;
+pub mod gc;
 pub mod merge;
 pub mod recovery;
 pub mod store;
+pub mod transport;
 
 pub use envelope::{
     EncryptedStreamSnapshot, FullSnapshotBundle, HubFeishuVaultSecrets, HubVaultInnerPayload,
@@ -20,6 +22,11 @@ pub use envelope::{
 pub use events::{
     EventBlobRef, EventHeader, EventSigner, EventSignerKind, HUB_BRIDGE_ALLOWED_ENTITY_KINDS,
     HubReceipt, ReplicaSyncState, SignedReplicaEvent, enforce_hub_bridge_scope,
+};
+pub use gc::{
+    DEFAULT_REVISION_RETENTION_DAYS, DEFAULT_SOFT_QUOTA_BYTES, DEFAULT_TRIGGER_WATERMARK_PCT,
+    MAX_SOFT_QUOTA_BYTES, MIN_SOFT_QUOTA_BYTES, ReplicaGcPolicy, ReplicaGcReport,
+    mark_blob_superseded, prune_local_replica_blobs,
 };
 pub use merge::{
     CapsuleAliasTable, CapsuleClaimAttempt, CapsuleClaimConvergence, DagMergeResult,
@@ -34,3 +41,8 @@ pub use recovery::{
     unwrap_share_for_custodian, verify_epoch_cert_chain, wrap_share_for_custodian,
 };
 pub use store::{LocalReplicaStore, ReplicaStoreError};
+pub use transport::{
+    GitEncryptedRepoTransport, InMemoryBlindRelayTransport, PERSONAL_SYNC_V2_FORMAT,
+    PersonalDraftCapsule, PersonalSyncEngine, PersonalSyncKey, PersonalSyncPayload,
+    PromptRuleSnippet, ReplicaTransport,
+};
