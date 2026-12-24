@@ -33,6 +33,106 @@ fn git_bin() -> Result<PathBuf> {
     find_tool("git").ok_or(GitError::NotFound)
 }
 
+/// 本机 Git 可用性探测结果（首装漏斗自检与脱敏诊断共用）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GitProbe {
+    pub found: bool,
+    pub ok: bool,
+    pub version: Option<String>,
+    pub raw_output: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 从 `git --version` 输出中提取版本号（例如 `git version 2.47.1.windows.1` → `2.47.1`）。
+pub fn parse_git_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for token in trimmed.split_whitespace() {
+        let cleaned = token.trim_start_matches('v');
+        let mut parts = cleaned.split('.');
+        let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+        if let (Some(maj), Some(min)) = (major, minor) {
+            let patch = parts
+                .next()
+                .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u32>().ok());
+            return Some(match patch {
+                Some(p) => format!("{maj}.{min}.{p}"),
+                None => format!("{maj}.{min}"),
+            });
+        }
+    }
+    None
+}
+
+/// 探测本机 Git 是否已安装且可执行 `git --version`。
+pub fn probe() -> GitProbe {
+    let Some(bin) = find_tool("git") else {
+        return GitProbe {
+            found: false,
+            ok: false,
+            version: None,
+            raw_output: None,
+            error: Some("未检测到 Git，请先安装 Git 后重试".into()),
+        };
+    };
+    probe_binary(&bin)
+}
+
+pub(crate) fn probe_binary(bin: &Path) -> GitProbe {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version")
+        .env("PATH", tool_path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null());
+    match quiet_std(&mut cmd).output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = sanitize_stderr(&String::from_utf8_lossy(&out.stderr));
+            let combined = if !stdout.is_empty() { stdout.clone() } else { stderr.clone() };
+            let version = parse_git_version(&stdout).or_else(|| parse_git_version(&stderr));
+            if out.status.success() && version.is_some() {
+                GitProbe {
+                    found: true,
+                    ok: true,
+                    version,
+                    raw_output: Some(stdout),
+                    error: None,
+                }
+            } else {
+                let msg = if stderr.to_lowercase().contains("xcode-select")
+                    || stderr.to_lowercase().contains("command line developer tools")
+                {
+                    "macOS 命令行开发者工具尚未完成安装，请在终端运行 xcode-select --install 并同意协议".into()
+                } else if !combined.is_empty() {
+                    format!("Git 无法正常运行：{combined}")
+                } else {
+                    "Git 命令返回异常，请重新安装 Git".into()
+                };
+                GitProbe {
+                    found: true,
+                    ok: false,
+                    version,
+                    raw_output: if combined.is_empty() { None } else { Some(combined) },
+                    error: Some(msg),
+                }
+            }
+        }
+        Err(e) => GitProbe {
+            found: true,
+            ok: false,
+            version: None,
+            raw_output: None,
+            error: Some(format!("无法启动 Git：{e}")),
+        },
+    }
+}
+
 /// 去除 git 错误输出中可能带有的内联凭据（`scheme://user:pass@host` -> `scheme://host`）。
 fn sanitize_stderr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -1871,6 +1971,28 @@ mod tests {
         let gl_ip = glance_with_context(p, &in_place_base, Some(&main_branch), true).unwrap();
         assert_eq!(gl_ip.files, 1, "InPlace 切分支后只应计入当前未提交改动");
         assert_eq!(gl_ip.additions, 1);
+    }
+
+    #[test]
+    fn parses_git_versions_and_probes_missing_binary() {
+        assert_eq!(parse_git_version("git version 2.47.1"), Some("2.47.1".into()));
+        assert_eq!(
+            parse_git_version("git version 2.46.0.windows.1"),
+            Some("2.46.0".into())
+        );
+        assert_eq!(
+            parse_git_version("git version 2.39.5 (Apple Git-154)"),
+            Some("2.39.5".into())
+        );
+        assert_eq!(parse_git_version("not a version"), None);
+
+        let missing = probe_binary(Path::new("/nonexistent-devpulse-git-bin"));
+        assert!(!missing.ok);
+        assert!(missing.error.as_deref().unwrap_or("").contains("无法启动 Git"));
+
+        let live = probe();
+        assert!(live.found && live.ok, "测试环境应已安装 Git: {live:?}");
+        assert!(live.version.is_some());
     }
 
     /// 极简临时目录（避免额外依赖）。

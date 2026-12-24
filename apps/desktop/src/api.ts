@@ -1054,6 +1054,24 @@ export interface AppInfo {
   device_id: string;
   data_dir: string;
   os: string;
+  arch?: string;
+}
+export interface GitProbe {
+  found: boolean;
+  ok: boolean;
+  version: string | null;
+  raw_output: string | null;
+  error: string | null;
+}
+export interface PilotEnvCheck {
+  app_version: string;
+  build_tag?: string | null;
+  build_commit?: string | null;
+  os: string;
+  arch: string;
+  git: GitProbe;
+  data_dir_on_c_drive: boolean;
+  data_dir_source: "default" | "custom" | "env" | string;
 }
 export interface DataDirUsage {
   total_bytes: number;
@@ -1453,6 +1471,7 @@ export type CloseBehavior = "ask" | "minimize" | "quit";
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
+  pilotEnvCheck: () => invoke<PilotEnvCheck>("pilot_env_check"),
   desktopFrontendReady: () => invoke<void>("desktop_frontend_ready"),
   getCloseBehavior: () => invoke<CloseBehavior>("get_close_behavior"),
   setCloseBehavior: (behavior: CloseBehavior) => invoke<CloseBehavior>("set_close_behavior", { behavior }),

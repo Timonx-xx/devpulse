@@ -111,6 +111,19 @@ struct AppInfo {
     device_id: String,
     data_dir: String,
     os: &'static str,
+    arch: &'static str,
+}
+
+#[derive(Serialize)]
+struct PilotEnvCheck {
+    app_version: &'static str,
+    build_tag: Option<&'static str>,
+    build_commit: Option<&'static str>,
+    os: &'static str,
+    arch: &'static str,
+    git: git::GitProbe,
+    data_dir_on_c_drive: bool,
+    data_dir_source: &'static str,
 }
 
 #[tauri::command]
@@ -122,7 +135,39 @@ fn app_info(st: State<'_, AppState>) -> AppInfo {
         device_id: store(&st).device_id().to_string(),
         data_dir: storage::strip_verbatim_prefix(&st.engine.data_dir().to_string_lossy()),
         os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
     }
+}
+
+#[tauri::command]
+async fn pilot_env_check(st: State<'_, AppState>) -> CmdResult<PilotEnvCheck> {
+    let config_dir = st.config_dir.clone();
+    let default_dir = st.default_data_dir.clone();
+    let active_dir = st.engine.data_dir();
+    let from_env = st.from_env;
+    tauri::async_runtime::spawn_blocking(move || {
+        let git = git::probe();
+        let st_info = storage::storage_info(&config_dir, &default_dir, &active_dir, from_env);
+        let data_dir_source = if st_info.from_env {
+            "env"
+        } else if st_info.configured_dir.is_some() {
+            "custom"
+        } else {
+            "default"
+        };
+        PilotEnvCheck {
+            app_version: env!("DEVPULSE_VERSION"),
+            build_tag: updater::build_tag(),
+            build_commit: updater::build_commit(),
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            git,
+            data_dir_on_c_drive: st_info.on_c_drive,
+            data_dir_source,
+        }
+    })
+    .await
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -2947,6 +2992,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_info,
             diagnostics::export_diagnostics,
+            pilot_env_check,
             desktop_frontend_ready,
             get_close_behavior,
             set_close_behavior,
