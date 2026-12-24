@@ -13,6 +13,7 @@ import {
 import { actions, toast, toastError, useStore } from "../store";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
+import { MethodTag } from "./MethodTag";
 import { ModelPicker, useModels, modelName, type ModelChoice } from "./ModelPicker";
 import { Select } from "./Select";
 
@@ -46,7 +47,7 @@ const CAT_LABEL: Record<KbCategory, string> = {
   decision: "决策",
   architecture: "架构",
   pitfall: "踩坑",
-  contract: "契约",
+  contract: "接口",
   guide: "说明",
 };
 
@@ -914,7 +915,8 @@ export function KbQaPanel({
                         </span>
                         <span className="kbqa-picker-info">
                           <span className="kbqa-picker-t">
-                            <b>{e.title}</b>
+                            {e.api && <MethodTag method={e.api.method} />}
+                            <b>{e.api ? `${e.api.name} ${e.api.path}`.trim() : e.title}</b>
                             <i className="kbqa-picker-cat">{CAT_LABEL[e.category] ?? e.category}</i>
                             {isManual ? (
                               <i className="kbqa-picker-tag manual">手动</i>

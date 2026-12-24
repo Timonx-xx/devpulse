@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, localSpaceOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
-import { clampSide, layout, sideHidden, SIDE, useLayout } from "../layout";
+import { layout, sideHidden, SIDE, useLayout } from "../layout";
 import { clock, useNow } from "../time";
 import { Icon, type IconName } from "./Icon";
 import { Menu, MenuItem } from "./Menu";
 import { confirmDialog, promptDialog } from "./Modals";
 import { HOVER_CARD_ID, TaskHoverCard, useHoverCard } from "./TaskHoverCard";
+import { Splitter } from "./Splitter";
 import { SideToggle } from "./Toolbar";
 
 type Bucket = "pinned" | "attention" | "active" | "done" | "archived";
@@ -293,42 +294,10 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
   );
 }
 
-/** 左栏拖拽手柄：拖动时只改 CSS 变量，松手才提交；双击还原，方向键微调。 */
+/** 左栏拖拽手柄。 */
 export function SideResizer() {
   const width = useLayout((l) => l.width);
   const hidden = useLayout(sideHidden);
   if (hidden) return null;
-  return (
-    <div
-      className="side-resizer" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" tabIndex={0}
-      aria-valuenow={width} aria-valuemin={SIDE.min} aria-valuemax={SIDE.max}
-      onDoubleClick={() => layout.setWidth(SIDE.def)}
-      onKeyDown={(e) => {
-        const step = e.shiftKey ? 32 : 16;
-        if (e.key === "ArrowLeft") layout.setWidth(width - step);
-        else if (e.key === "ArrowRight") layout.setWidth(width + step);
-        else if (e.key === "Home") layout.setWidth(SIDE.min);
-        else if (e.key === "End") layout.setWidth(SIDE.max);
-      }}
-      onPointerDown={(e) => {
-        const el = e.currentTarget;
-        const root = el.parentElement!;
-        const x0 = e.clientX;
-        let next = width;
-        el.setPointerCapture(e.pointerId);
-        root.classList.add("resizing");
-        const move = (ev: PointerEvent) => {
-          next = clampSide(width + ev.clientX - x0);
-          root.style.setProperty("--side-w", `${next}px`);
-        };
-        const end = () => {
-          el.removeEventListener("pointermove", move);
-          root.classList.remove("resizing");
-          if (next !== width) layout.setWidth(next);
-        };
-        el.addEventListener("pointermove", move);
-        el.addEventListener("lostpointercapture", end, { once: true });
-      }}
-    />
-  );
+  return <Splitter label="调整侧栏宽度" cssVar="--side-w" size={SIDE} width={width} onCommit={layout.setWidth} />;
 }

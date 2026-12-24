@@ -31,11 +31,14 @@ export type KbCategory = "rule" | "sop" | "decision" | "architecture" | "pitfall
 export type KbPolicy = "priority" | "normal" | "demoted" | "search_only";
 export interface KbRoot { path: string; kind: "docs" | "ai" | string; scope: string }
 /** 知识库条目（docs/ 与根/子项目 .ai/ 下的一篇 Markdown）。 */
+/** Apifox 接口条目的结构化信息；`module` 以 `/` 开头表示按路径推断。 */
+export interface KbApi { method: string; path: string; name: string; module: string }
 export interface KbEntry {
   path: string; root: string; source_kind: string; scope: string;
   title: string; category: KbCategory; policy: KbPolicy; weight: number;
   tags: string[]; covers: string[]; inferred: boolean; summary: string; updated_at: number; verified: string | null;
   freshness: { state: "fresh" | "stale" | "unlinked" | "unknown"; changed: string[] };
+  api: KbApi | null;
 }
 export interface KbHit { path: string; line: number | null; snippet: string }
 export interface KbQaCitation {

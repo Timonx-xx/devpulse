@@ -98,14 +98,25 @@ fn convert(project: &str, spec: &Value) -> Result<Snapshot, String> {
             if !op.is_object() {
                 continue;
             }
-            let title = format!(
-                "{} {} {}",
-                method.to_uppercase(),
-                path,
-                line(&op["summary"])
-            );
+            let name = [&op["summary"], &op["description"], &op["operationId"]]
+                .into_iter()
+                .map(line)
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            let title = format!("{} {path} {name}", method.to_uppercase());
+            // Apifox 导出的目录在 `x-apifox-folder`，标准 OpenAPI 用首个 tag。
+            let module = [&op["x-apifox-folder"], &op["tags"][0]]
+                .into_iter()
+                .map(|v| line(v).replace(['"', '\''], ""))
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            let (module_head, module_text) = if module.is_empty() {
+                Default::default()
+            } else {
+                (format!("api_module: \"{module}\"\n"), format!(" · 模块 {module}"))
+            };
             let mut body = format!(
-                "---\ncategory: contract\ntags: [Apifox, 接口]\n---\n# {title}\n\nApifox 项目 {project} · {}\n",
+                "---\ncategory: contract\ntags: [Apifox, 接口]\n{module_head}---\n# {title}\n\nApifox 项目 {project} · {}{module_text}\n",
                 line(&op["operationId"])
             );
             for params in [&item["parameters"], &op["parameters"]] {
@@ -249,7 +260,7 @@ mod tests {
             fs::write(&cli,r#"#!/bin/sh
 [ "$1" = export ] && [ "$3" = 123 ] || exit 1
 cat > "$9" <<'EOF'
-{"paths":{"/orders":{"get":{"summary":"订单查询","parameters":[{"name":"orderId","in":"query","example":"private-value"}],"responses":{"200":{"description":"ok"}}}}}}
+{"paths":{"/orders":{"get":{"summary":"订单查询","tags":["交易/订单"],"parameters":[{"name":"orderId","in":"query","example":"private-value"}],"responses":{"200":{"description":"ok"}}}}}}
 EOF
 "#).unwrap();
             fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
@@ -268,6 +279,9 @@ EOF
         assert!(knowledge::list(root).is_empty());
         assert_eq!(update(root, Some("123".into())).await.unwrap(), 1);
         assert!(update(root, Some("456".into())).await.is_err());
+        let api = knowledge::list(root)[0].api.clone().unwrap();
+        assert_eq!((api.method.as_str(), api.path.as_str()), ("GET", "/orders"));
+        assert_eq!((api.name.as_str(), api.module.as_str()), ("订单查询", "交易/订单"));
         let hits = knowledge::search(root, "orderId");
         assert_eq!(hits.len(), 1);
         let picked = knowledge::relevant(root, "订单查询 /orders", 6);

@@ -43,6 +43,18 @@ pub struct Freshness {
     pub changed: Vec<String>,
 }
 
+/// 接口条目的结构化信息，供列表与详情直接展示。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ApiInfo {
+    /// 大写 HTTP 方法
+    pub method: String,
+    pub path: String,
+    /// 接口名称；导出数据里没有时为空
+    pub name: String,
+    /// 所属模块：优先取 Apifox 目录/标签，缺失时按路径前缀推断（以 `/` 开头）
+    pub module: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry {
     /// 相对仓库根的路径（如 `docs/overview.md`、`.ai/AGENT_RULES.md`、`apps/web/.ai/sop/release.md`）
@@ -68,6 +80,8 @@ pub struct Entry {
     pub updated_at: i64,
     pub verified: Option<String>,
     pub freshness: Freshness,
+    /// 仅 Apifox 导入的接口条目有值
+    pub api: Option<ApiInfo>,
     /// 文件头所占行数，供全文检索直接换算行号而无需二次读盘。
     #[serde(skip)]
     head_lines: usize,
@@ -184,7 +198,7 @@ fn category_of(head: &[&str], rel_in_root: &str, source_kind: &str) -> &'static 
         "decision" | "decisions" | "adr" | "决策" => Some("decision"),
         "architecture" | "arch" | "架构" => Some("architecture"),
         "pitfall" | "pitfalls" | "踩坑" => Some("pitfall"),
-        "contract" | "contracts" | "api" | "契约" => Some("contract"),
+        "contract" | "contracts" | "api" | "接口" | "契约" => Some("contract"),
         _ => None,
     };
     if let Some(c) = known(&named) {
@@ -356,6 +370,40 @@ fn find_root_for<'a>(rel: &str, roots: &'a [KbRoot]) -> Option<&'a KbRoot> {
         .max_by_key(|kr| kr.path.len())
 }
 
+/// 从接口路径推断模块：取前两段静态路径（略过 `api`、`v1` 等前缀计数），不含末段动作名。
+fn module_from_path(path: &str) -> String {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let is_prefix = |s: &str| {
+        s.eq_ignore_ascii_case("api")
+            || s.strip_prefix(['v', 'V']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut out: Vec<&str> = Vec::new();
+    let mut named = 0;
+    for (i, s) in segs.iter().enumerate() {
+        if named == 2 || s.contains('{') || (named > 0 && i + 1 == segs.len()) {
+            break;
+        }
+        named += usize::from(!is_prefix(s));
+        out.push(s);
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// 接口标题固定为「方法 路径 名称」；旧缓存没有 `api_module` 时按路径推断。
+fn api_info(head: &[&str], title: &str) -> Option<ApiInfo> {
+    let (method, rest) = title.split_once(' ')?;
+    let (path, name) = rest.split_once(' ').unwrap_or((rest, ""));
+    if !path.starts_with('/') || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    Some(ApiInfo {
+        method: method.into(),
+        path: path.into(),
+        name: name.trim().into(),
+        module: field(head, "api_module").into_iter().next().unwrap_or_else(|| module_from_path(path)),
+    })
+}
+
 fn parse(root: &Path, kr: &KbRoot, full_rel: String, text: &str, updated_at: i64) -> Entry {
     let rel_in_root = full_rel
         .strip_prefix(&format!("{}/", kr.path))
@@ -400,6 +448,7 @@ fn parse(root: &Path, kr: &KbRoot, full_rel: String, text: &str, updated_at: i64
         }
     }
     Entry {
+        api: if kr.kind == "apifox" { api_info(&head, &title) } else { None },
         category: category.into(),
         policy: policy.into(),
         weight,
@@ -1086,7 +1135,7 @@ pub fn category_label(c: &str) -> &'static str {
         "decision" => "决策",
         "architecture" => "架构",
         "pitfall" => "踩坑",
-        "contract" => "契约",
+        "contract" => "接口",
         _ => "说明",
     }
 }
@@ -1602,6 +1651,20 @@ mod tests {
         // 正文里的分隔线不是文件头
         assert!(split("---\n\n正文\n\n---\n").0.is_empty());
         assert_eq!(split("# a\n---\n").1, "# a\n---\n");
+    }
+
+    #[test]
+    fn api_info_parses_title_and_infers_module() {
+        let a = api_info(&["api_module: \"地图/标注\""], "DELETE /manage/map/{id} 删除 地图标注").unwrap();
+        assert_eq!((a.method.as_str(), a.path.as_str()), ("DELETE", "/manage/map/{id}"));
+        assert_eq!((a.name.as_str(), a.module.as_str()), ("删除 地图标注", "地图/标注"));
+        // 旧缓存：没有模块字段，也可能没有名称
+        let b = api_info(&[], "GET /manage/map/list").unwrap();
+        assert_eq!((b.name.as_str(), b.module.as_str()), ("", "/manage/map"));
+        assert!(api_info(&[], "支付回调说明 /pay").is_none());
+        for (path, want) in [("/orders", "/orders"), ("/orders/{id}", "/orders"), ("/api/v1/orders/list", "/api/v1/orders"), ("/manage/login", "/manage"), ("/", "/")] {
+            assert_eq!(module_from_path(path), want, "{path}");
+        }
     }
 
     #[test]

@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api, errText, onHubEvent, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon, type IconName } from "../components/Icon";
 import { KbQaPanel } from "../components/KbQaPanel";
+import { MethodTag } from "../components/MethodTag";
 import { Markdown } from "../components/Markdown";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
+import { Splitter, usePaneWidth } from "../components/Splitter";
 import { Toolbar } from "../components/Toolbar";
 import { layout } from "../layout";
 
@@ -16,7 +18,7 @@ export const CATS: Record<KbCategory, { label: string; icon: IconName; hint: str
   decision: { label: "决策", icon: "merge", hint: "为什么这么选，放弃了什么" },
   architecture: { label: "架构", icon: "overview", hint: "模块职责、结构与约束" },
   pitfall: { label: "踩坑", icon: "alert", hint: "现象、原因与如何避免" },
-  contract: { label: "契约", icon: "swap", hint: "接口、数据与兼容约定" },
+  contract: { label: "接口", icon: "swap", hint: "接口、数据与兼容约定" },
   guide: { label: "说明", icon: "file", hint: "其他文档" },
 };
 const CAT_KEYS = Object.keys(CATS) as KbCategory[];
@@ -43,6 +45,54 @@ const SOURCE_BADGE: Record<string, string> = {
   hub: "云端共享",
   apifox: "Apifox",
 };
+
+const NAV = { min: 220, max: 560, def: 296 };
+const QA = { min: 320, max: 720, def: 390 };
+/** 与 styles.css 中 --kb-nav / --kb-qa 的百分比上限一致，保证正文始终可见。 */
+const navLimit = (el: HTMLElement) => el.clientWidth * 0.4;
+const qaLimit = (el: HTMLElement) => el.clientWidth * (window.matchMedia("(max-width: 1080px)").matches ? 0.88 : 0.42);
+
+type GroupBy = "cat" | "dir" | "mod";
+interface Group { key: string; label: string; items: KbEntry[]; subs?: Group[] }
+/** 接口多于此数时，各模块默认收起。 */
+const MODULES_OPEN_MAX = 60;
+
+function groupOf(list: KbEntry[], prefix: string, of: (e: KbEntry) => string): Group[] {
+  const m = new Map<string, KbEntry[]>();
+  for (const e of list) {
+    const k = of(e);
+    const l = m.get(k);
+    if (l) l.push(e);
+    else m.set(k, [e]);
+  }
+  return [...m].sort((a, b) => a[0].localeCompare(b[0], "zh")).map(([k, items]) => ({ key: prefix + k, label: k, items }));
+}
+/** 含接口的分组再按模块分一层，其余条目直接列出。 */
+function withModules(g: Group): Group {
+  const apis = g.items.filter((e) => e.api);
+  if (!apis.length) return g;
+  return { ...g, items: g.items.filter((e) => !e.api), subs: groupOf(apis, "mod:", (e) => e.api!.module) };
+}
+function buildGroups(list: KbEntry[], by: GroupBy): Group[] {
+  if (by === "dir") return groupOf(list, "dir:", (e) => e.path.slice(0, Math.max(0, e.path.lastIndexOf("/"))) || "/").map(withModules);
+  if (by === "mod") {
+    const rest = list.filter((e) => !e.api);
+    return [
+      ...groupOf(list.filter((e) => e.api), "mod:", (e) => e.api!.module),
+      ...(rest.length ? [{ key: "rest", label: "其他文档", items: rest }] : []),
+    ];
+  }
+  return CAT_KEYS.map((k) => ({ key: `cat:${k}`, label: CATS[k].label, items: list.filter((e) => e.category === k) })).filter((g) => g.items.length).map(withModules);
+}
+const sizeOf = (g: Group): number => g.items.length + (g.subs?.reduce((n, s) => n + s.items.length, 0) ?? 0);
+
+type Folds = Record<string, boolean>;
+function readFolds(pid: string): Folds {
+  try {
+    const v = JSON.parse(localStorage.getItem(`dp.kbFold.${pid}`) ?? "{}");
+    return v && typeof v === "object" ? v : {};
+  } catch { return {}; }
+}
 
 function isReadOnlyEntry(e: KbEntry): boolean {
   return !["docs", "ai"].includes(e.source_kind);
@@ -77,6 +127,14 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [busy, setBusy] = useState(false);
   const [qaOpen, setQaOpen] = useState(false);
   const [qaFocusTick, setQaFocusTick] = useState(0);
+  const [navW, setNavW] = usePaneWidth("dp.kbNavWidth", NAV);
+  const [qaW, setQaW] = usePaneWidth("dp.kbQaWidth", QA);
+  const [groupPref, setGroupPref] = useState<GroupBy>(() => {
+    const v = localStorage.getItem("dp.kbGroup");
+    return v === "dir" || v === "mod" ? v : "cat";
+  });
+  /** 用户手动展开/收起过的分组（true = 收起），按项目记住。 */
+  const [folds, setFolds] = useState<Folds>(() => readFolds(pid));
   const seq = useRef(0);
   const autoScaffolded = useRef(new Set<string>());
 
@@ -152,6 +210,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
 
   useEffect(() => {
     if (pid) localStorage.setItem("dp.docsProject", pid);
+    setFolds(readFolds(pid));
     setDocs(null);
     setEntries([]);
     setTag("");
@@ -245,16 +304,45 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
       (cat === "stale" ? e.freshness.state === "stale" : cat === "priority" ? e.policy === "priority" : cat === "search_only" ? e.policy === "search_only" : e.category === cat);
     return catOk && (!rootFilter || e.root === rootFilter) && (!tag || e.tags.includes(tag));
   });
-  const groups = CAT_KEYS.map((k) => [k, shown.filter((e) => e.category === k)] as const).filter(([, l]) => l.length);
+  const apiCount = entries.filter((e) => e.api).length;
+  const groupBy: GroupBy = groupPref === "mod" && !apiCount ? "cat" : groupPref;
+  const groups = buildGroups(shown, groupBy);
+  // 已用分类标签筛到单一分类时，不再套一层同名分组
+  const soloCat = groupBy === "cat" && groups.length === 1 && groups[0].key === `cat:${cat}`;
+  const folded = (key: string) => folds[key] ?? (key.startsWith("mod:") && apiCount > MODULES_OPEN_MAX);
+  const saveFolds = (patch: Folds) => {
+    const next = { ...folds, ...patch };
+    setFolds(next);
+    try { localStorage.setItem(`dp.kbFold.${pid}`, JSON.stringify(next)); } catch { /* 忽略 */ }
+  };
+  const foldKeys = groups.flatMap((g) => [...(soloCat ? [] : [g.key]), ...(g.subs?.map((s) => s.key) ?? [])]);
+  const anyOpen = foldKeys.some((k) => !folded(k));
 
   const leave = async () => draft === null || draft === text || confirmDialog("放弃未保存的修改？", <p>当前文档的改动还没有保存。</p>, { danger: true, okText: "放弃" });
   const pick = async (path: string) => { if (path !== sel && (await leave())) setSel(path); };
+  /** 从问答等列表外部跳转时，展开目标所在分组。 */
+  const reveal = (path: string) => {
+    const open: Folds = {};
+    for (const g of buildGroups(entries.filter((e) => e.path === path), groupBy)) for (const k of [g.key, ...(g.subs?.map((s) => s.key) ?? [])]) if (folded(k)) open[k] = false;
+    if (Object.keys(open).length) saveFolds(open);
+    pick(path);
+  };
   const act = async (f: () => Promise<unknown>) => { setBusy(true); try { await f(); } catch (e) { toastError(e); } finally { setBusy(false); } };
 
   // 仅当项目根及全部子项目均不存在 .ai/ 或 docs/ 时提示骨架缺失；任一存在即不再催补根骨架
   const missingItems: string[] = [];
 
   const row = (e: KbEntry) => {
+    if (e.api) {
+      const { method, path, name, module } = e.api;
+      return (
+        <button key={e.path} className={"kb-row kb-api" + (sel === e.path ? " sel" : "")} aria-current={sel === e.path || undefined} title={`${method} ${path}${name ? `\n${name}` : ""}\n模块：${module}`} onClick={() => pick(e.path)}>
+          <span className="kb-row-t"><MethodTag method={method} /><b className={name ? "" : "mono"}>{name || path}</b></span>
+          {name && <span className="kb-api-p">{path}</span>}
+          {hits && <small>{module}</small>}
+        </button>
+      );
+    }
     const pm = POLICY_META[e.policy] ?? POLICY_META.normal;
     const srcBadge = SOURCE_BADGE[e.source_kind];
     return (
@@ -269,6 +357,23 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
       </button>
     );
   };
+
+  const group = (g: Group, sub = false) => {
+    const bare = soloCat && !sub;
+    const closed = !bare && folded(g.key);
+    return (
+      <div key={g.key} className={sub ? "kb-sub" : "sec"}>
+        {!bare && (
+          <button className="sec-h clickable kb-gh" aria-expanded={!closed} title={g.label} onClick={() => saveFolds({ [g.key]: !closed })}>
+            <Icon name="chevron" size={11} className="chev" /><span className="kb-gh-t">{g.label}</span><span className="sec-n">{sizeOf(g)}</span>
+          </button>
+        )}
+        {!closed && <>{g.items.map(row)}{g.subs?.map((s) => group(s, true))}</>}
+      </div>
+    );
+  };
+  const paneVars = { "--kb-nav-w": `${navW}px`, "--kb-qa-w": `${qaW}px` } as CSSProperties;
+  const qaSplitter = <Splitter className="kb-split-qa" label="调整问答面板宽度" cssVar="--kb-qa-w" edge="right" size={QA} width={qaW} onCommit={setQaW} limit={qaLimit} />;
 
   return (
     <div className="page docspage">
@@ -328,7 +433,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         <label>Apifox 项目 ID <input disabled={busy} value={apifox} onChange={e => setApifox(e.target.value.trim())} /></label>
       </Dialog>}
       {error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported ? (
-        <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")}>
+        <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")} style={paneVars}>
           <div className="center">
             <Icon name="book" size={28} className="empty-i" />
             {curProject?.local_path ? (
@@ -362,13 +467,14 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
               projectId={pid}
               projectName={curProject.name}
               entries={entries}
-              onSelectDoc={(p) => { pick(p); }}
+              onSelectDoc={reveal}
               onClose={() => setQaOpen(false)}
             />
           )}
+          {qaOpen && curProject && qaSplitter}
         </div>
       ) : (
-        <div className={"docs-body" + (qaOpen ? " with-qa" : "")}>
+        <div className={"docs-body" + (qaOpen ? " with-qa" : "")} style={paneVars}>
           <div className="docs-nav">
             <div className="kb-top">
               <label className="side-filter">
@@ -424,9 +530,21 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 </div>
               )}
             </div>
+            {!hits && shown.length > 0 && (
+              <div className="kb-group">
+                <span>分组</span>
+                <div className="seg" role="group" aria-label="分组方式">
+                  {([["cat", "分类"], ["dir", "目录"], ...(apiCount ? [["mod", "接口模块"] as const] : [])] as const).map(([k, label]) => (
+                    <button key={k} className={groupBy === k ? "on" : ""} aria-pressed={groupBy === k} onClick={() => { setGroupPref(k); try { localStorage.setItem("dp.kbGroup", k); } catch { /* 忽略 */ } }}>{label}</button>
+                  ))}
+                </div>
+                <span className="spacer" />
+                {foldKeys.length > 0 && <button className="link" onClick={() => saveFolds(Object.fromEntries(foldKeys.map((k) => [k, anyOpen])))}>{anyOpen ? "全部收起" : "全部展开"}</button>}
+              </div>
+            )}
             <div className="kb-list">
               {shown.length === 0 && <p className="sec-empty">{query ? `没有找到“${query}”` : "没有符合条件的条目"}</p>}
-              {hits ? shown.map(row) : groups.map(([k, l]) => <div key={k} className="sec"><div className="sec-h">{CATS[k].label}<span className="sec-n">{l.length}</span></div>{l.map(row)}</div>)}
+              {hits ? shown.map(row) : groups.map((g) => group(g))}
               {missingItems.length > 0 && (
                 <p className="kb-miss">缺少 {missingItems.join("、")}
                   <button className="link" onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已补齐骨架", c.join("、") || "无需新建", "success"); await load(); })}>补齐骨架</button></p>
@@ -441,7 +559,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                   {SOURCE_BADGE[cur.source_kind] && <span className="pill">{SOURCE_BADGE[cur.source_kind]}</span>}
                   <span className={"kb-pol " + (POLICY_META[cur.policy]?.cls ?? "normal")} title={POLICY_META[cur.policy]?.tip}>{POLICY_META[cur.policy]?.label ?? "常规"}</span>
                   {cur.tags.map((t) => <button key={t} className="kb-tag" onClick={() => setTag(tag === t ? "" : t)}>#{t}</button>)}
-                  <span className="kb-path">{cur.path} · {timeAgo(cur.updated_at)}</span>
+                  <span className="kb-path">{cur.api ? "导入于" : `${cur.path} ·`} {timeAgo(cur.updated_at)}</span>
                   <span className="spacer" />
                   {draft === null ? <>
                     <button className="btn small" title="打开问答面板并附带当前文档" onClick={askCurrentDoc}><Icon name="spark" size={12} />问这篇</button>
@@ -452,10 +570,17 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                     <button className="btn small primary" disabled={busy || draft === text} onClick={() => act(async () => { await api.kbSave(pid, cur.path, draft, text ?? ""); setText(draft); setDraft(null); await load(); })}>保存</button>
                   </>}
                 </header>
+                {cur.api && (
+                  <div className="kb-api-h">
+                    <h1>{cur.api.name || cur.api.path}</h1>
+                    <p><MethodTag method={cur.api.method} /><code>{cur.api.path}</code></p>
+                    <p className="muted small">所属模块：{cur.api.module}</p>
+                  </div>
+                )}
                 {draft === null && !isReadOnlyEntry(cur) && <Fresh e={cur} busy={busy}
                   onVerify={() => act(async () => { await api.kbVerify(pid, cur.path); await load(); toast("已标记核对", "核对记录写在文档头部，记得随代码提交", "success"); })}
                   onDispatch={() => actions.go({ kind: "new", projectId: pid, prompt: `${cur.path} 写成之后，这些关联代码有改动：${cur.freshness.changed.join("、")}。请对照当前代码核对这篇文档，原位更新不一致的内容；如果没有不一致，说明核对结论即可，不要改代码。` })} />}
-                {draft !== null ? <textarea className="kb-edit" aria-label="编辑文档" autoFocus spellCheck={false} value={draft} onChange={(e) => setDraft(e.target.value)} /> : text !== null && <Markdown text={body(text)} />}
+                {draft !== null ? <textarea className="kb-edit" aria-label="编辑文档" autoFocus spellCheck={false} value={draft} onChange={(e) => setDraft(e.target.value)} /> : text !== null && <Markdown text={cur.api ? body(text).replace(/^\s*# .*\n/, "") : body(text)} />}
               </article>
             )}
           </div>
@@ -467,10 +592,12 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
               entries={entries}
               currentEntry={cur}
               focusTick={qaFocusTick}
-              onSelectDoc={(p) => { pick(p); }}
+              onSelectDoc={reveal}
               onClose={() => setQaOpen(false)}
             />
           )}
+          <Splitter className="kb-split-nav" label="调整条目列表宽度" cssVar="--kb-nav-w" size={NAV} width={navW} onCommit={setNavW} limit={navLimit} />
+          {qaOpen && curProject && qaSplitter}
         </div>
       )}
       {(form === "new" || form === "meta") && <EntryForm entry={form === "meta" ? cur : undefined} roots={docs?.kb_roots ?? []} defaultRoot={rootFilter} onClose={() => setForm(null)} onSubmit={async (m) => {
