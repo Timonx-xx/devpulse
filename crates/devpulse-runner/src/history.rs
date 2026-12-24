@@ -167,12 +167,23 @@ pub struct HistoryEnd {
     pub auto: bool,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HistoryMilestoneRule {
+    pub id: String,
+    pub label: String,
+    /// `tag` | `milestone`
+    pub level: String,
+    pub condition: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEndsConfig {
     pub ends: Vec<HistoryEnd>,
     pub custom: bool,
     pub detected: Vec<HistoryEnd>,
     pub dirs: Vec<String>,
+    pub milestone_rules: Vec<HistoryMilestoneRule>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -185,11 +196,19 @@ pub struct HistoryTag {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HistoryAuthor {
+    pub name: String,
+    pub email: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct HistoryCommit {
     pub hash: String,
     pub short: String,
     pub parents: Vec<String>,
     pub author: String,
+    pub author_email: String,
     pub authored_at: i64,
     pub committed_at: i64,
     pub subject: String,
@@ -197,6 +216,8 @@ pub struct HistoryCommit {
     /// `tag`（版本标签）/ `milestone`（里程碑式重要提交）/ `normal`（普通提交）
     pub importance: String,
     pub importance_reason: Option<String>,
+    /// 命中版本标签或里程碑时的具体判定依据说明（含实际命中的类型/端/文件数/关键词等）
+    pub importance_detail: Option<String>,
     /// `feat` / `fix` / `refactor` / `docs` / `perf` / `test` / `style` / `chore` / `merge` / `other`
     pub commit_kind: String,
     /// 命中的端 ID（按配置端顺序排列）
@@ -224,7 +245,10 @@ pub struct HistoryQuery {
     /// 仅显示版本标签与里程碑重要提交
     #[serde(default)]
     pub only_important: bool,
-    /// 关键词筛选（匹配标题、作者、标签、哈希或样本路径）
+    /// 按提交人筛选（支持 `Name <email>`、邮箱或作者名）
+    #[serde(default)]
+    pub author: Option<String>,
+    /// 关键词筛选（匹配标题、作者、邮箱、标签、哈希或样本路径）
     #[serde(default)]
     pub query: Option<String>,
     /// 分页游标（当前流偏移）
@@ -247,6 +271,8 @@ pub struct HistoryPage {
     pub total_commits: Option<usize>,
     /// 仓库版本标签速览（仅首页返回以减少分页负载）
     pub tags: Vec<HistoryTag>,
+    /// 当前分支提交人列表（按提交数降序，仅首页返回以减少分页负载）
+    pub authors: Vec<HistoryAuthor>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -756,6 +782,72 @@ pub fn attribute_commit(
     (matched_ends, counts, cross_end, unmatched, sample_files)
 }
 
+/// 返回版本标签与里程碑的完整判定规则说明（按优先级顺序，供前端悬停提示与「判定规则」面板直接展示）。
+pub fn milestone_rules() -> Vec<HistoryMilestoneRule> {
+    vec![
+        HistoryMilestoneRule {
+            id: "tag".into(),
+            label: "版本标签".into(),
+            level: "tag".into(),
+            condition: "提交关联任意 Git Tag（refs/tags/*）".into(),
+            detail: "最高优先级：只要提交上打有 Git 版本标签（如 v1.0.0），即标记为版本标签并在顶部速览条展示。".into(),
+        },
+        HistoryMilestoneRule {
+            id: "init".into(),
+            label: "仓库初始化".into(),
+            level: "milestone".into(),
+            condition: "无父提交（parents = 0）".into(),
+            detail: "仓库首个根提交，用于标示项目演进起点。".into(),
+        },
+        HistoryMilestoneRule {
+            id: "breaking".into(),
+            label: "破坏性变更".into(),
+            level: "milestone".into(),
+            condition: "标题含 !:（如 feat!:/refactor(api)!:）或 BREAKING CHANGE".into(),
+            detail: "Conventional Commits 破坏性变更标记，提示可能影响接口兼容、数据结构或部署方式。".into(),
+        },
+        HistoryMilestoneRule {
+            id: "phase_keyword".into(),
+            label: "阶段/版本里程碑".into(),
+            level: "milestone".into(),
+            condition: "标题命中 release / milestone / phase N / M1~M9 / vX.Y(.Z) / 发版 / 正式发布 / 里程碑 / 阶段N".into(),
+            detail: "当提交信息明确包含版本号或阶段交付关键词时自动归入里程碑。".into(),
+        },
+        HistoryMilestoneRule {
+            id: "merge".into(),
+            label: "分支合并".into(),
+            level: "milestone".into(),
+            condition: "Merge Commit（父提交数 ≥ 2）".into(),
+            detail: "通过 --diff-merges=first-parent 统计合入改动文件并归属到对应端。".into(),
+        },
+        HistoryMilestoneRule {
+            id: "cross_end_feat".into(),
+            label: "跨端重要特性".into(),
+            level: "milestone".into(),
+            condition: "提交类型为 feat 或 refactor，且同时改动 ≥ 2 个已配置端".into(),
+            detail: "提交标题以 feat:/refactor:（可带作用域）开头，且改动文件按最长路径前缀命中至少 2 个端（可在「端映射」中调整各端目录）。".into(),
+        },
+        HistoryMilestoneRule {
+            id: "large_change".into(),
+            label: "大型功能/重构".into(),
+            level: "milestone".into(),
+            condition: "提交类型为 feat 或 refactor，且单次改动文件数 ≥ 10".into(),
+            detail: "即使只涉及单个端，只要类型为 feat/refactor 且变动文件达到 10 个及以上，即视为重要功能或重构里程碑。".into(),
+        },
+    ]
+}
+
+fn milestone_keyword_match(subject: &str) -> Option<String> {
+    static MILESTONE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[\s(\[【:/-])(?:release|milestone|phase[\s_-]*\d+|m[1-9]\b|v\d+\.\d+(?:\.\d+)?)(?:$|[\s)\]】:,./-])|发版|正式发布|里程碑|阶段[一二三四五六七八九十0-9]").unwrap()
+    });
+    MILESTONE_RE.find(subject).map(|m| {
+        m.as_str()
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '【' | '】' | ':' | '/' | '-' | ',' | '.'))
+            .to_string()
+    })
+}
+
 /// 识别 Conventional Commits 类型及是否破坏性变更，并判定提交重要性级别。
 pub fn classify_importance(
     subject: &str,
@@ -766,9 +858,6 @@ pub fn classify_importance(
 ) -> (&'static str, Option<String>, &'static str) {
     static CONV: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"^(feat|fix|refactor|docs|perf|test|style|chore|build|ci|revert|merge)(?:\([^)]+\))?(!)?:\s*").unwrap()
-    });
-    static MILESTONE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[\s(\[【:/-])(?:release|milestone|phase[\s_-]*\d+|m[1-9]\b|v\d+\.\d+(?:\.\d+)?)(?:$|[\s)\]】:,./-])|发版|正式发布|里程碑|阶段[一二三四五六七八九十0-9]").unwrap()
     });
 
     let trimmed = subject.trim();
@@ -802,7 +891,7 @@ pub fn classify_importance(
     if breaking || low.contains("breaking change") {
         return ("milestone", Some("破坏性变更".into()), commit_kind);
     }
-    if MILESTONE_RE.is_match(trimmed) {
+    if milestone_keyword_match(trimmed).is_some() {
         return ("milestone", Some("阶段/版本里程碑".into()), commit_kind);
     }
     if parents.len() > 1 {
@@ -817,14 +906,70 @@ pub fn classify_importance(
     ("normal", None, commit_kind)
 }
 
+fn build_importance_detail(
+    reason: Option<&str>,
+    commit_kind: &str,
+    subject: &str,
+    parents: &[String],
+    tags: &[String],
+    matched_end_names: &[String],
+    file_count: usize,
+) -> Option<String> {
+    let reason = reason?;
+    let detail = match reason {
+        "版本标签" => format!(
+            "命中规则「版本标签」：关联 Git 标签 {}（带 Git Tag 的提交按最高优先级归入版本标签）。",
+            tags.join("、")
+        ),
+        "仓库初始化" => "命中规则「仓库初始化」：此提交无父提交（parents = 0），为仓库首个根提交。".to_string(),
+        "破坏性变更" => {
+            if subject.to_lowercase().contains("breaking change") {
+                "命中规则「破坏性变更」：提交标题包含 BREAKING CHANGE 标记。".to_string()
+            } else {
+                format!("命中规则「破坏性变更」：提交标题带 Conventional Commits 破坏性前缀（{commit_kind}!:）。")
+            }
+        }
+        "阶段/版本里程碑" => {
+            let kw = milestone_keyword_match(subject.trim()).filter(|s| !s.is_empty());
+            match kw {
+                Some(k) => format!(
+                    "命中规则「阶段/版本里程碑」：提交标题包含关键词「{k}」（匹配 release / milestone / phase N / M1~M9 / vX.Y / 发版 / 里程碑 / 阶段等）。"
+                ),
+                None => "命中规则「阶段/版本里程碑」：提交标题命中版本/阶段关键词。".to_string(),
+            }
+        }
+        "分支合并" => format!(
+            "命中规则「分支合并」：此提交为 Merge Commit（{} 个父提交），本次合入涉及 {} 个文件。",
+            parents.len(),
+            file_count
+        ),
+        "跨端重要特性" => {
+            let ends_desc = if matched_end_names.is_empty() {
+                "多个已配置端".to_string()
+            } else {
+                format!("{} 个端（{}）", matched_end_names.len(), matched_end_names.join("、"))
+            };
+            format!(
+                "命中规则「跨端重要特性」：提交类型为 {commit_kind}（规则：feat / refactor）且同时改动了 {ends_desc}，共改动 {file_count} 个文件。"
+            )
+        }
+        "大型功能/重构" => format!(
+            "命中规则「大型功能/重构」：提交类型为 {commit_kind}（规则：feat / refactor）且单次改动 {file_count} 个文件（达到 ≥ 10 个文件阈值）。"
+        ),
+        other => format!("命中规则「{other}」。"),
+    };
+    Some(detail)
+}
+
 // ------------------------------------------------------------------ Git 历史读取与分页
 
-const LOG_FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%at%x1f%ct%x1f%D%x1f%s";
+const LOG_FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ct%x1f%D%x1f%s";
 
 struct RawCommit {
     hash: String,
     parents: Vec<String>,
     author: String,
+    author_email: String,
     authored_at: i64,
     committed_at: i64,
     tags: Vec<String>,
@@ -854,8 +999,8 @@ fn parse_raw_log(out: &str) -> Vec<RawCommit> {
         }
         let mut lines = rec.lines();
         let Some(header) = lines.next() else { continue };
-        let parts: Vec<&str> = header.splitn(7, '\x1f').collect();
-        if parts.len() < 7 {
+        let parts: Vec<&str> = header.splitn(8, '\x1f').collect();
+        if parts.len() < 8 {
             continue;
         }
         let hash = parts[0].trim().to_string();
@@ -864,10 +1009,11 @@ fn parse_raw_log(out: &str) -> Vec<RawCommit> {
         }
         let parents = parts[1].split_whitespace().map(str::to_string).collect();
         let author = parts[2].to_string();
-        let authored_at = parts[3].parse::<i64>().unwrap_or(0) * 1000;
-        let committed_at = parts[4].parse::<i64>().unwrap_or(0) * 1000;
-        let tags = parse_tags_from_decorate(parts[5]);
-        let subject = parts[6].to_string();
+        let author_email = parts[3].trim().to_string();
+        let authored_at = parts[4].parse::<i64>().unwrap_or(0) * 1000;
+        let committed_at = parts[5].parse::<i64>().unwrap_or(0) * 1000;
+        let tags = parse_tags_from_decorate(parts[6]);
+        let subject = parts[7].to_string();
         let mut files: Vec<String> = Vec::new();
         for line in lines {
             let f = line.trim();
@@ -875,7 +1021,17 @@ fn parse_raw_log(out: &str) -> Vec<RawCommit> {
                 files.push(f.to_string());
             }
         }
-        commits.push(RawCommit { hash, parents, author, authored_at, committed_at, tags, subject, files });
+        commits.push(RawCommit {
+            hash,
+            parents,
+            author,
+            author_email,
+            authored_at,
+            committed_at,
+            tags,
+            subject,
+            files,
+        });
     }
     commits
 }
@@ -926,17 +1082,37 @@ fn to_history_commit(raw: RawCommit, ends: &[HistoryEnd]) -> HistoryCommit {
         attribute_commit(ends, &raw.files);
     let (importance, importance_reason, commit_kind) =
         classify_importance(&raw.subject, &raw.parents, &raw.tags, cross_end, file_count);
+    let matched_end_names: Vec<String> = matched_ends
+        .iter()
+        .map(|eid| {
+            ends.iter()
+                .find(|e| e.id == *eid)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| eid.clone())
+        })
+        .collect();
+    let importance_detail = build_importance_detail(
+        importance_reason.as_deref(),
+        commit_kind,
+        &raw.subject,
+        &raw.parents,
+        &raw.tags,
+        &matched_end_names,
+        file_count,
+    );
     HistoryCommit {
         short: raw.hash.chars().take(8).collect(),
         hash: raw.hash,
         parents: raw.parents,
         author: raw.author,
+        author_email: raw.author_email,
         authored_at: raw.authored_at,
         committed_at: raw.committed_at,
         subject: raw.subject,
         tags: raw.tags,
         importance: importance.into(),
         importance_reason,
+        importance_detail,
         commit_kind: commit_kind.into(),
         ends: matched_ends,
         cross_end,
@@ -947,14 +1123,27 @@ fn to_history_commit(raw: RawCommit, ends: &[HistoryEnd]) -> HistoryCommit {
     }
 }
 
+fn matches_author(c: &HistoryCommit, author_filter: Option<&str>) -> bool {
+    let Some(af) = author_filter else { return true };
+    let af_low = af.to_lowercase();
+    if af_low.contains('<') && af_low.ends_with('>') {
+        let full = format!("{} <{}>", c.author, c.author_email).to_lowercase();
+        full == af_low
+    } else {
+        c.author.to_lowercase().contains(&af_low)
+            || c.author_email.to_lowercase().contains(&af_low)
+    }
+}
+
 fn matches_query(c: &HistoryCommit, q_terms: &[String]) -> bool {
     if q_terms.is_empty() {
         return true;
     }
     let hay = format!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {}",
         c.subject.to_lowercase(),
         c.author.to_lowercase(),
+        c.author_email.to_lowercase(),
         c.hash.to_lowercase(),
         c.tags.join(" ").to_lowercase(),
         c.sample_files.join(" ").to_lowercase(),
@@ -962,8 +1151,17 @@ fn matches_query(c: &HistoryCommit, q_terms: &[String]) -> bool {
     q_terms.iter().all(|t| hay.contains(t.as_str()))
 }
 
-fn matches_filters(c: &HistoryCommit, end_filter: &str, only_important: bool, q_terms: &[String]) -> bool {
+fn matches_filters(
+    c: &HistoryCommit,
+    end_filter: &str,
+    only_important: bool,
+    author_filter: Option<&str>,
+    q_terms: &[String],
+) -> bool {
     if only_important && c.importance == "normal" {
+        return false;
+    }
+    if !matches_author(c, author_filter) {
         return false;
     }
     let end_ok = match end_filter {
@@ -973,6 +1171,38 @@ fn matches_filters(c: &HistoryCommit, end_filter: &str, only_important: bool, q_
         eid => c.ends.iter().any(|x| x == eid),
     };
     end_ok && matches_query(c, q_terms)
+}
+
+/// 列出指定分支上的提交人列表（按提交数降序，最多 `limit` 位）。
+pub fn list_authors(repo: &Path, rev: &str, limit: usize) -> Vec<HistoryAuthor> {
+    let Ok(out) = git::run(repo, &["shortlog", "-sne", rev]) else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (cnt_str, ident) = trimmed.split_once('\t')?;
+            let count = cnt_str.trim().parse::<usize>().ok()?;
+            let ident = ident.trim();
+            let (name, email) = if let Some((n, rest)) = ident.rsplit_once('<') {
+                if let Some(em) = rest.strip_suffix('>') {
+                    (n.trim().to_string(), em.trim().to_string())
+                } else {
+                    (ident.to_string(), String::new())
+                }
+            } else {
+                (ident.to_string(), String::new())
+            };
+            if name.is_empty() && email.is_empty() {
+                return None;
+            }
+            Some(HistoryAuthor { name, email, count })
+        })
+        .take(limit)
+        .collect()
 }
 
 /// 列出仓库版本标签（按提交时间倒序，最多 40 个）。
@@ -1029,12 +1259,21 @@ pub fn load_page(repo: &Path, ends: &[HistoryEnd], query: &HistoryQuery) -> Resu
             scanned: 0,
             total_commits: Some(0),
             tags: Vec::new(),
+            authors: Vec::new(),
         });
     }
 
     let rev = resolve_rev(repo, query.rev.as_deref())?;
     let limit = query.limit.unwrap_or(60).clamp(10, 200);
     let end_filter = query.end_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(FILTER_ALL);
+    let author_filter_clean: Option<String> = query
+        .author
+        .as_deref()
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let author_filter = author_filter_clean.as_deref();
+    let author_flag = author_filter.map(|a| format!("--author={a}"));
     let q_terms: Vec<String> = query
         .query
         .as_deref()
@@ -1061,8 +1300,13 @@ pub fn load_page(repo: &Path, ends: &[HistoryEnd], query: &HistoryQuery) -> Resu
     };
 
     let tags = if query.cursor == 0 { list_tags(repo, 40) } else { Vec::new() };
+    let authors = if query.cursor == 0 { list_authors(repo, &rev, 100) } else { Vec::new() };
     let total_commits = if query.cursor == 0 {
-        let mut count_args: Vec<&str> = vec!["rev-list", "--count", &rev];
+        let mut count_args: Vec<&str> = vec!["rev-list", "--count"];
+        if let Some(ref af) = author_flag {
+            count_args.extend(["-i", "-F", af.as_str()]);
+        }
+        count_args.push(&rev);
         if let Some(ref ps) = end_pathspecs {
             count_args.push("--");
             count_args.extend(ps.iter().map(String::as_str));
@@ -1087,7 +1331,11 @@ pub fn load_page(repo: &Path, ends: &[HistoryEnd], query: &HistoryQuery) -> Resu
         let n_arg = format!("-n{take}");
 
         let raw_batch: Vec<RawCommit> = if let Some(ref ps) = end_pathspecs {
-            let mut h_args: Vec<&str> = vec!["log", "--date-order", "--format=%H", &skip_arg, &n_arg, &rev, "--"];
+            let mut h_args: Vec<&str> = vec!["log", "--date-order", "--format=%H"];
+            if let Some(ref af) = author_flag {
+                h_args.extend(["-i", "-F", af.as_str()]);
+            }
+            h_args.extend([skip_arg.as_str(), n_arg.as_str(), rev.as_str(), "--"]);
             h_args.extend(ps.iter().map(String::as_str));
             let out = git::run(repo, &h_args).map_err(|e| e.to_string())?;
             let hashes: Vec<String> = out.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
@@ -1102,7 +1350,12 @@ pub fn load_page(repo: &Path, ends: &[HistoryEnd], query: &HistoryQuery) -> Resu
             }
             batch
         } else {
-            let batch = run_log_with_files(repo, &[&skip_arg, &n_arg, &rev])?;
+            let mut extra: Vec<&str> = Vec::new();
+            if let Some(ref af) = author_flag {
+                extra.extend(["-i", "-F", af.as_str()]);
+            }
+            extra.extend([skip_arg.as_str(), n_arg.as_str(), rev.as_str()]);
+            let batch = run_log_with_files(repo, &extra)?;
             if batch.len() < take {
                 exhausted = true;
             }
@@ -1119,7 +1372,7 @@ pub fn load_page(repo: &Path, ends: &[HistoryEnd], query: &HistoryQuery) -> Resu
         for raw in raw_batch {
             consumed += 1;
             let hc = to_history_commit(raw, ends);
-            if matches_filters(&hc, end_filter, query.only_important, &q_terms) {
+            if matches_filters(&hc, end_filter, query.only_important, author_filter, &q_terms) {
                 items.push(hc);
                 if items.len() >= limit {
                     break;
@@ -1156,6 +1409,7 @@ pub fn load_page(repo: &Path, ends: &[HistoryEnd], query: &HistoryQuery) -> Resu
         scanned,
         total_commits,
         tags,
+        authors,
     })
 }
 
@@ -1218,6 +1472,7 @@ fn collect_for_summary(repo: &Path, ends: &[HistoryEnd], spec: &HistorySummarySp
                 rev: spec.rev.clone(),
                 end_id: spec.end_id.clone(),
                 only_important: spec.only_important,
+                author: None,
                 query: None,
                 cursor,
                 limit: Some((want - all.len()).min(200)),
@@ -1468,13 +1723,16 @@ mod tests {
             std::fs::write(full, text).unwrap();
         }
         fn commit(&self, msg: &str, ts_secs: i64) -> String {
+            self.commit_as(msg, ts_secs, "Dev", "dev@example.com")
+        }
+        fn commit_as(&self, msg: &str, ts_secs: i64, name: &str, email: &str) -> String {
             git::run(&self.0, &["add", "-A"]).unwrap();
             let date = format!("{ts_secs} +0800");
             let mut cmd = std::process::Command::new("git");
             cmd.current_dir(&self.0)
                 .env("GIT_AUTHOR_DATE", &date)
                 .env("GIT_COMMITTER_DATE", &date)
-                .args(["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-qm", msg]);
+                .args(["-c", &format!("user.name={name}"), "-c", &format!("user.email={email}"), "commit", "-qm", msg]);
             let out = cmd.output().unwrap();
             assert!(out.status.success(), "commit failed: {}", String::from_utf8_lossy(&out.stderr));
             git::head_commit(&self.0).unwrap()
@@ -1858,5 +2116,90 @@ mod tests {
         let t2 = std::fs::read_to_string(r.0.join(&p2)).unwrap();
         assert!(t2.contains("# 演进记录"));
         assert!(t2.contains("正文无一级标题"));
+    }
+
+    #[test]
+    fn author_email_and_author_filtering_work_with_shortlog() {
+        let r = TempRepo::new();
+        r.put("frontend/package.json", "{}");
+        r.put("backend/go.mod", "module be\n");
+        r.commit_as("chore: init", 1_760_000_000, "Alice", "alice@team.dev");
+        r.put("frontend/a.ts", "1");
+        r.commit_as("feat(fe): 首页重构", 1_760_010_000, "Bob", "bob@team.dev");
+        r.put("backend/b.go", "package be\n");
+        r.commit_as("fix(be): 修复分页", 1_760_020_000, "Alice", "alice@team.dev");
+
+        let ends = detect_ends(&r.0);
+        let page = load_page(&r.0, &ends, &HistoryQuery::default()).unwrap();
+        assert_eq!(page.authors.len(), 2);
+        assert_eq!(page.authors[0].name, "Alice");
+        assert_eq!(page.authors[0].email, "alice@team.dev");
+        assert_eq!(page.authors[0].count, 2);
+        assert_eq!(page.authors[1].name, "Bob");
+        assert_eq!(page.authors[1].email, "bob@team.dev");
+        assert_eq!(page.authors[1].count, 1);
+
+        let bob_commit = page.items.iter().find(|c| c.author == "Bob").unwrap();
+        assert_eq!(bob_commit.author_email, "bob@team.dev");
+
+        // 精确按 Name <email> 筛选
+        let only_bob = load_page(
+            &r.0,
+            &ends,
+            &HistoryQuery { author: Some("Bob <bob@team.dev>".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(only_bob.items.len(), 1);
+        assert_eq!(only_bob.total_commits, Some(1));
+        assert_eq!(only_bob.items[0].author_email, "bob@team.dev");
+        // 即使按人筛选，首页仍返回全分支提交人列表方便切换
+        assert_eq!(only_bob.authors.len(), 2);
+
+        // 按邮箱关键词筛选
+        let only_alice = load_page(
+            &r.0,
+            &ends,
+            &HistoryQuery { author: Some("alice@team.dev".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(only_alice.items.len(), 2);
+        assert!(only_alice.items.iter().all(|c| c.author == "Alice"));
+    }
+
+    #[test]
+    fn milestone_rules_and_importance_detail_explain_exact_basis() {
+        let rules = milestone_rules();
+        assert_eq!(rules.len(), 7);
+        assert!(rules.iter().any(|r| r.label == "跨端重要特性" && r.condition.contains("feat") && r.condition.contains("2")));
+        assert!(rules.iter().any(|r| r.label == "大型功能/重构" && r.condition.contains("10")));
+
+        let r = TempRepo::new();
+        r.put("frontend/package.json", "{}");
+        r.put("backend/go.mod", "module be\n");
+        r.commit("chore: init", 1_760_000_000);
+
+        // 跨端重要特性
+        r.put("frontend/x.ts", "1");
+        r.put("backend/x.go", "package be\n");
+        let cross_h = r.commit("feat(sync): 跨端同步状态", 1_760_010_000);
+
+        // 大型功能/重构（单端 ≥10 文件）
+        for i in 0..10 {
+            r.put(&format!("frontend/f{i}.ts"), "export const v = 1;");
+        }
+        let large_h = r.commit("refactor(fe): 批量重构组件", 1_760_020_000);
+
+        let ends = detect_ends(&r.0);
+        let page = load_page(&r.0, &ends, &HistoryQuery::default()).unwrap();
+
+        let cross = page.items.iter().find(|c| c.hash == cross_h).unwrap();
+        assert_eq!(cross.importance_reason.as_deref(), Some("跨端重要特性"));
+        let cd = cross.importance_detail.as_deref().unwrap();
+        assert!(cd.contains("feat") && cd.contains("2 个端") && cd.contains("前端") && cd.contains("后端"), "detail={cd}");
+
+        let large = page.items.iter().find(|c| c.hash == large_h).unwrap();
+        assert_eq!(large.importance_reason.as_deref(), Some("大型功能/重构"));
+        let ld = large.importance_detail.as_deref().unwrap();
+        assert!(ld.contains("refactor") && ld.contains("10 个文件"), "detail={ld}");
     }
 }

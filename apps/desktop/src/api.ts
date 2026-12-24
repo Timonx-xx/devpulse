@@ -416,11 +416,19 @@ export interface HistoryEnd {
   role: string;
   auto: boolean;
 }
+export interface HistoryMilestoneRule {
+  id: string;
+  label: string;
+  level: "tag" | "milestone" | string;
+  condition: string;
+  detail: string;
+}
 export interface HistoryEndsConfig {
   ends: HistoryEnd[];
   custom: boolean;
   detected: HistoryEnd[];
   dirs: string[];
+  milestone_rules?: HistoryMilestoneRule[];
 }
 export interface HistoryTag {
   name: string;
@@ -429,18 +437,25 @@ export interface HistoryTag {
   committed_at: number;
   subject: string;
 }
+export interface HistoryAuthor {
+  name: string;
+  email: string;
+  count: number;
+}
 export type HistoryImportance = "tag" | "milestone" | "normal";
 export interface HistoryCommit {
   hash: string;
   short: string;
   parents: string[];
   author: string;
+  author_email?: string;
   authored_at: number;
   committed_at: number;
   subject: string;
   tags: string[];
   importance: HistoryImportance;
   importance_reason: string | null;
+  importance_detail?: string | null;
   commit_kind: string;
   ends: string[];
   cross_end: boolean;
@@ -453,6 +468,7 @@ export interface HistoryQuery {
   rev?: string | null;
   end_id?: string | null;
   only_important?: boolean;
+  author?: string | null;
   query?: string | null;
   cursor?: number;
   limit?: number;
@@ -465,6 +481,7 @@ export interface HistoryPage {
   scanned: number;
   total_commits: number | null;
   tags: HistoryTag[];
+  authors?: HistoryAuthor[];
 }
 export interface HistorySummarizeStartResult {
   summary_id: string;

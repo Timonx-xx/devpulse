@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   api,
   errText,
   onHistorySummaryEvent,
   timeAgo,
   type BranchInfo,
+  type HistoryAuthor,
   type HistoryCommit,
   type HistoryEnd,
   type HistoryEndsConfig,
+  type HistoryMilestoneRule,
   type HistoryTag,
   type KbQaEvent,
   type KbRoot,
@@ -85,6 +88,137 @@ function groupKeyOf(ms: number, mode: "month" | "day"): { key: string; label: st
   return { key: `${y}-${m}`, label: `${y} 年 ${m} 月` };
 }
 
+const FALLBACK_MILESTONE_RULES: HistoryMilestoneRule[] = [
+  {
+    id: "tag",
+    label: "版本标签",
+    level: "tag",
+    condition: "提交关联任意 Git Tag（refs/tags/*）",
+    detail: "最高优先级：只要提交上打有 Git 版本标签（如 v1.0.0），即标记为版本标签并在顶部速览条展示。",
+  },
+  {
+    id: "init",
+    label: "仓库初始化",
+    level: "milestone",
+    condition: "无父提交（parents = 0）",
+    detail: "仓库首个根提交，用于标示项目演进起点。",
+  },
+  {
+    id: "breaking",
+    label: "破坏性变更",
+    level: "milestone",
+    condition: "标题含 !:（如 feat!:/refactor(api)!:）或 BREAKING CHANGE",
+    detail: "Conventional Commits 破坏性变更标记，提示可能影响接口兼容、数据结构或部署方式。",
+  },
+  {
+    id: "phase_keyword",
+    label: "阶段/版本里程碑",
+    level: "milestone",
+    condition: "标题命中 release / milestone / phase N / M1~M9 / vX.Y(.Z) / 发版 / 正式发布 / 里程碑 / 阶段N",
+    detail: "当提交信息明确包含版本号或阶段交付关键词时自动归入里程碑。",
+  },
+  {
+    id: "merge",
+    label: "分支合并",
+    level: "milestone",
+    condition: "Merge Commit（父提交数 ≥ 2）",
+    detail: "通过 --diff-merges=first-parent 统计合入改动文件并归属到对应端。",
+  },
+  {
+    id: "cross_end_feat",
+    label: "跨端重要特性",
+    level: "milestone",
+    condition: "提交类型为 feat 或 refactor，且同时改动 ≥ 2 个已配置端",
+    detail: "提交标题以 feat:/refactor:（可带作用域）开头，且改动文件按最长路径前缀命中至少 2 个端（可在「端映射」中调整各端目录）。",
+  },
+  {
+    id: "large_change",
+    label: "大型功能/重构",
+    level: "milestone",
+    condition: "提交类型为 feat 或 refactor，且单次改动文件数 ≥ 10",
+    detail: "即使只涉及单个端，只要类型为 feat/refactor 且变动文件达到 10 个及以上，即视为重要功能或重构里程碑。",
+  },
+];
+
+function authorFilterValue(name: string, email?: string): string {
+  const n = name.trim();
+  const em = (email ?? "").trim();
+  if (n && em) return `${n} <${em}>`;
+  return em || n;
+}
+
+function fallbackImportanceDetail(c: HistoryCommit, endMap: Map<string, HistoryEnd>): string {
+  const reason = c.importance_reason ?? "";
+  const endNames = c.ends.map((eid) => endMap.get(eid)?.name ?? eid);
+  switch (reason) {
+    case "版本标签":
+      return `命中规则「版本标签」：关联 Git 标签 ${c.tags.join("、")}。`;
+    case "仓库初始化":
+      return "命中规则「仓库初始化」：此提交无父提交（parents = 0），为仓库首个根提交。";
+    case "破坏性变更":
+      return "命中规则「破坏性变更」：提交标题含 !: 破坏性前缀或 BREAKING CHANGE。";
+    case "阶段/版本里程碑":
+      return "命中规则「阶段/版本里程碑」：提交标题命中版本/阶段关键词（release / milestone / phase / M1~M9 / vX.Y / 发版 / 里程碑 / 阶段等）。";
+    case "分支合并":
+      return `命中规则「分支合并」：此提交有 ${c.parents.length} 个父提交（Merge Commit），涉及 ${c.file_count} 个文件。`;
+    case "跨端重要特性":
+      return `命中规则「跨端重要特性」：提交类型为 ${c.commit_kind}（规则：feat / refactor）且同时改动了 ${endNames.length} 个端（${endNames.join("、")}），共 ${c.file_count} 个文件。`;
+    case "大型功能/重构":
+      return `命中规则「大型功能/重构」：提交类型为 ${c.commit_kind}（规则：feat / refactor）且单次改动 ${c.file_count} 个文件（达到 ≥ 10 个文件阈值）。`;
+    default:
+      return reason ? `命中规则「${reason}」。` : "";
+  }
+}
+
+interface TipPayload {
+  el: HTMLElement;
+  title: string;
+  body: string;
+  mono?: string;
+  footer?: string;
+}
+
+/** 轻量悬浮提示（Portal 到 body，避免被 .hist-item 的 content-visibility 裁剪）。 */
+function HistFloatingTip({ tip }: { tip: TipPayload | null }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!tip || !ref.current) {
+      setPos(null);
+      return;
+    }
+    const anchor = tip.el.getBoundingClientRect();
+    const box = ref.current.getBoundingClientRect();
+    const pad = 10;
+    let left = anchor.left;
+    if (left + box.width > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - pad - box.width);
+    }
+    let top = anchor.top - box.height - 8;
+    if (top < pad) {
+      top = Math.min(window.innerHeight - pad - box.height, anchor.bottom + 8);
+    }
+    setPos({ left, top });
+  }, [tip]);
+
+  if (!tip) return null;
+  return createPortal(
+    <div
+      ref={ref}
+      role="tooltip"
+      className="hist-tip glass"
+      style={pos ? { left: pos.left, top: pos.top } : { left: 0, top: 0, visibility: "hidden" }}
+    >
+      <div className="hist-tip-title">{tip.title}</div>
+      {tip.mono && <div className="hist-tip-mono">{tip.mono}</div>}
+      {tip.body && <div className="hist-tip-body">{tip.body}</div>}
+      {tip.footer && <div className="hist-tip-foot">{tip.footer}</div>}
+    </div>,
+    document.body,
+  );
+}
+
 export function ProjectHistoryPanel({
   projectId,
   projectName,
@@ -100,6 +234,7 @@ export function ProjectHistoryPanel({
   const [branches, setBranches] = useState<BranchInfo[]>([]);
   const [rev, setRev] = useState<string>("");
   const [endFilter, setEndFilter] = useState<string>("all");
+  const [authorFilter, setAuthorFilter] = useState<string>("");
   const [onlyImportant, setOnlyImportant] = useState<boolean>(false);
   const [groupMode, setGroupMode] = useState<"month" | "day">("month");
   const [queryInput, setQueryInput] = useState<string>("");
@@ -107,6 +242,7 @@ export function ProjectHistoryPanel({
 
   const [items, setItems] = useState<HistoryCommit[]>([]);
   const [tags, setTags] = useState<HistoryTag[]>([]);
+  const [authors, setAuthors] = useState<HistoryAuthor[]>([]);
   const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState<boolean>(false);
   const [scannedTotal, setScannedTotal] = useState<number>(0);
@@ -118,10 +254,29 @@ export function ProjectHistoryPanel({
   const [expanded, setExpanded] = useState<string | null>(null);
   const [diffModal, setDiffModal] = useState<{ commit: HistoryCommit; diff: string | null; error?: string } | null>(null);
   const [mappingOpen, setMappingOpen] = useState<boolean>(false);
+  const [rulesOpen, setRulesOpen] = useState<boolean>(false);
   const [summaryOpen, setSummaryOpen] = useState<boolean>(false);
   const [reloadTick, setReloadTick] = useState<number>(0);
+  const [tip, setTip] = useState<TipPayload | null>(null);
 
   const reqSeq = useRef(0);
+  const tipTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const tipOpenRef = useRef(false);
+  tipOpenRef.current = !!tip;
+
+  const showTip = useCallback((el: HTMLElement, title: string, body: string, opts?: { mono?: string; footer?: string }) => {
+    clearTimeout(tipTimer.current);
+    const payload: TipPayload = { el, title, body, mono: opts?.mono, footer: opts?.footer };
+    if (tipOpenRef.current) setTip(payload);
+    else tipTimer.current = setTimeout(() => setTip(payload), 120);
+  }, []);
+
+  const hideTip = useCallback(() => {
+    clearTimeout(tipTimer.current);
+    setTip(null);
+  }, []);
+
+  useEffect(() => () => clearTimeout(tipTimer.current), []);
 
   // 搜索输入防抖，避免大仓库频繁触发 git 扫描
   useEffect(() => {
@@ -136,13 +291,16 @@ export function ProjectHistoryPanel({
     setBranches([]);
     setRev("");
     setEndFilter("all");
+    setAuthorFilter("");
     setOnlyImportant(false);
     setQueryInput("");
     setQuery("");
     setItems([]);
     setTags([]);
+    setAuthors([]);
     setExpanded(null);
     setError(null);
+    hideTip();
 
     Promise.all([
       api.projectHistoryEnds(projectId),
@@ -157,7 +315,7 @@ export function ProjectHistoryPanel({
         if (!off) setError(errText(e));
       });
     return () => { off = true; };
-  }, [projectId]);
+  }, [projectId, hideTip]);
 
   // 首屏/筛选条件变化时加载第一页
   useEffect(() => {
@@ -170,6 +328,7 @@ export function ProjectHistoryPanel({
         rev: rev || null,
         end_id: endFilter,
         only_important: onlyImportant,
+        author: authorFilter || null,
         query: query || null,
         cursor: 0,
         limit: PAGE_SIZE,
@@ -178,6 +337,7 @@ export function ProjectHistoryPanel({
         if (seq !== reqSeq.current) return;
         setItems(page.items);
         setTags(page.tags);
+        if (page.authors) setAuthors(page.authors);
         setNextCursor(page.next_cursor);
         setHasMore(page.has_more);
         setScannedTotal(page.scanned);
@@ -193,7 +353,7 @@ export function ProjectHistoryPanel({
       .finally(() => {
         if (seq === reqSeq.current) setLoading(false);
       });
-  }, [projectId, endsCfg, rev, endFilter, onlyImportant, query, reloadTick]);
+  }, [projectId, endsCfg, rev, endFilter, authorFilter, onlyImportant, query, reloadTick]);
 
   // 增量分页加载下一页
   const loadMore = async () => {
@@ -205,6 +365,7 @@ export function ProjectHistoryPanel({
         rev: rev || null,
         end_id: endFilter,
         only_important: onlyImportant,
+        author: authorFilter || null,
         query: query || null,
         cursor: nextCursor,
         limit: PAGE_SIZE,
@@ -233,6 +394,11 @@ export function ProjectHistoryPanel({
     for (const e of endsCfg?.ends ?? []) m.set(e.id, e);
     return m;
   }, [endsCfg]);
+
+  const milestoneRules = useMemo(
+    () => (endsCfg?.milestone_rules?.length ? endsCfg.milestone_rules : FALLBACK_MILESTONE_RULES),
+    [endsCfg],
+  );
 
   // 按月或按天分组时间线
   const groups = useMemo(() => {
@@ -265,12 +431,27 @@ export function ProjectHistoryPanel({
   const openDiff = async (commit: HistoryCommit) => {
     setDiffModal({ commit, diff: null });
     try {
-      const diff = await api.gitCommitDiff(projectId, commit.hash);
+      const diff = await api.gitCommitDiff(`project:${projectId}`, commit.hash);
       setDiffModal({ commit, diff });
     } catch (e) {
       setDiffModal({ commit, diff: null, error: errText(e) });
     }
   };
+
+  const authorOptions = useMemo(() => {
+    const opts = [
+      { value: "", label: "全部提交人" },
+      ...authors.map((a) => ({
+        value: authorFilterValue(a.name, a.email),
+        label: a.name || a.email,
+        hint: a.email ? `${a.email} · ${a.count}` : `${a.count} 次`,
+      })),
+    ];
+    if (authorFilter && !opts.some((o) => o.value === authorFilter)) {
+      opts.push({ value: authorFilter, label: authorFilter.replace(/\s*<[^>]*>$/, ""), hint: "当前筛选" });
+    }
+    return opts;
+  }, [authors, authorFilter]);
 
   const localBranches = useMemo(() => branches.filter((b) => !b.remote), [branches]);
   const currentBranch = useMemo(() => localBranches.find((b) => b.current)?.name ?? "HEAD", [localBranches]);
@@ -333,6 +514,14 @@ export function ProjectHistoryPanel({
               端映射{endsCfg?.custom ? " · 已自定义" : ""}
             </button>
             <button
+              className="btn small"
+              title="查看版本标签、里程碑与跨端归属的判定规则"
+              onClick={() => setRulesOpen(true)}
+            >
+              <Icon name="info" size={12} />
+              判定规则
+            </button>
+            <button
               className="btn small primary"
               title="由本机 Agent 或直接整理当前范围的提交为演进记录并写入知识库（参考文档分类）"
               onClick={() => setSummaryOpen(true)}
@@ -379,10 +568,20 @@ export function ProjectHistoryPanel({
             />
           )}
 
+          {authors.length > 0 && (
+            <Select
+              label="提交人"
+              icon="user"
+              value={authorFilter}
+              onChange={setAuthorFilter}
+              options={authorOptions}
+            />
+          )}
+
           <label className="side-filter hist-search">
             <Icon name="search" size={13} />
             <input
-              placeholder="搜索提交、作者、标签或路径"
+              placeholder="搜索提交、作者、邮箱、标签或路径"
               aria-label="搜索项目历史"
               value={queryInput}
               onChange={(e) => setQueryInput(e.target.value)}
@@ -434,7 +633,7 @@ export function ProjectHistoryPanel({
         )}
       </div>
 
-      <div className="hist-scroll">
+      <div className="hist-scroll" onScroll={hideTip}>
         {error ? (
           <div className="center muted">{error}</div>
         ) : loading && items.length === 0 ? (
@@ -443,7 +642,7 @@ export function ProjectHistoryPanel({
           <div className="center">
             <Icon name="clock" size={26} className="empty-i" />
             <p className="muted">
-              {query || onlyImportant || endFilter !== "all"
+              {query || onlyImportant || endFilter !== "all" || authorFilter
                 ? "当前筛选窗口内没有匹配的提交"
                 : "这个仓库还没有提交记录"}
             </p>
@@ -471,6 +670,9 @@ export function ProjectHistoryPanel({
                   {g.commits.map((c) => {
                     const isOpen = expanded === c.hash;
                     const kind = KIND_LABEL[c.commit_kind];
+                    const impDetail = c.importance_detail || fallbackImportanceDetail(c, endMap);
+                    const authorVal = authorFilterValue(c.author, c.author_email);
+                    const isAuthorActive = !!authorFilter && authorFilter === authorVal;
                     return (
                       <div key={c.hash} className={`hist-item imp-${c.importance}${isOpen ? " open" : ""}`}>
                         <span className="hist-node" aria-hidden="true" />
@@ -484,13 +686,34 @@ export function ProjectHistoryPanel({
                             <div className="hist-row-main">
                               <div className="hist-row-head">
                                 {c.tags.map((t) => (
-                                  <span key={t} className="hist-badge tag">
+                                  <span
+                                    key={t}
+                                    className="hist-badge tag has-tip"
+                                    aria-label={`版本标签 ${t}：${impDetail}`}
+                                    onMouseEnter={(e) =>
+                                      showTip(e.currentTarget, `版本标签 · ${t}`, impDetail, {
+                                        footer: "点击右上角「判定规则」可查看全部判定标准",
+                                      })
+                                    }
+                                    onMouseLeave={hideTip}
+                                  >
                                     <Icon name="tag" size={10} />
                                     {t}
                                   </span>
                                 ))}
                                 {c.importance === "milestone" && c.importance_reason && (
-                                  <span className="hist-badge milestone">{c.importance_reason}</span>
+                                  <span
+                                    className="hist-badge milestone has-tip"
+                                    aria-label={`里程碑 ${c.importance_reason}：${impDetail}`}
+                                    onMouseEnter={(e) =>
+                                      showTip(e.currentTarget, `里程碑 · ${c.importance_reason}`, impDetail, {
+                                        footer: "点击右上角「判定规则」可查看全部 7 条判定标准",
+                                      })
+                                    }
+                                    onMouseLeave={hideTip}
+                                  >
+                                    {c.importance_reason}
+                                  </span>
                                 )}
                                 {c.importance === "normal" && kind && (
                                   <span className={"hist-kind kind-" + kind}>{kind}</span>
@@ -517,14 +740,38 @@ export function ProjectHistoryPanel({
                                   <span className="hist-end-tag role-other">仓库公共</span>
                                 )}
                                 {c.cross_end && (
-                                  <span className="hist-badge cross" title="本次提交同时改动了多个端，在涉及的各端筛选下都会显示">
+                                  <span
+                                    className="hist-badge cross has-tip"
+                                    onMouseEnter={(e) => {
+                                      const names = c.ends.map((eid) => endMap.get(eid)?.name ?? eid).join("、");
+                                      showTip(
+                                        e.currentTarget,
+                                        "跨端改动",
+                                        `本次提交同时改动了 ${c.ends.length} 个端（${names}），共 ${c.file_count} 个文件；在涉及的各端筛选下都会显示。`,
+                                      );
+                                    }}
+                                    onMouseLeave={hideTip}
+                                  >
                                     <Icon name="swap" size={10} />
                                     跨端
                                   </span>
                                 )}
                                 <span className="hist-sub-sep" />
                                 <code className="hist-sha">{c.short}</code>
-                                <span className="hist-author">{c.author}</span>
+                                <span
+                                  className={"hist-author has-tip" + (isAuthorActive ? " active" : "")}
+                                  aria-label={`提交人：${c.author}${c.author_email ? ` <${c.author_email}>` : ""}`}
+                                  onMouseEnter={(e) =>
+                                    showTip(e.currentTarget, c.author, "", {
+                                      mono: c.author_email ? c.author_email : "未记录提交邮箱",
+                                      footer: "展开提交或使用上方「提交人」下拉框可按此人筛选",
+                                    })
+                                  }
+                                  onMouseLeave={hideTip}
+                                >
+                                  <Icon name="user" size={10} />
+                                  {c.author}
+                                </span>
                                 <span className="hist-time" title={fmtDateTime(c.committed_at)}>
                                   {timeAgo(c.committed_at)}
                                 </span>
@@ -538,9 +785,17 @@ export function ProjectHistoryPanel({
                             <div className="hist-detail">
                               <div className="hist-detail-bar">
                                 <span className="muted small">
-                                  提交 <code>{c.hash}</code> · {fmtDateTime(c.committed_at)}
+                                  提交 <code>{c.hash}</code> · {c.author}
+                                  {c.author_email ? <> <code>&lt;{c.author_email}&gt;</code></> : null} · {fmtDateTime(c.committed_at)}
                                 </span>
                                 <span className="spacer" />
+                                <button
+                                  className={"btn small" + (isAuthorActive ? " primary" : "")}
+                                  onClick={() => setAuthorFilter(isAuthorActive ? "" : authorVal)}
+                                >
+                                  <Icon name="user" size={11} />
+                                  {isAuthorActive ? "取消按此人筛选" : "只看此提交人"}
+                                </button>
                                 <button
                                   className="btn small"
                                   onClick={() => {
@@ -556,6 +811,13 @@ export function ProjectHistoryPanel({
                                   查看 Diff
                                 </button>
                               </div>
+
+                              {c.importance !== "normal" && impDetail && (
+                                <div className="hist-detail-basis">
+                                  <Icon name="info" size={12} />
+                                  <span>{impDetail}</span>
+                                </div>
+                              )}
 
                               {Object.keys(c.end_file_counts).length > 0 && (
                                 <div className="hist-detail-counts">
@@ -614,16 +876,28 @@ export function ProjectHistoryPanel({
           wide
           onClose={() => setDiffModal(null)}
           actions={
-            <button className="btn" onClick={() => setDiffModal(null)}>
-              关闭
-            </button>
+            <>
+              {diffModal.error && (
+                <button className="btn" onClick={() => openDiff(diffModal.commit)}>
+                  <Icon name="refresh" size={12} />
+                  重试
+                </button>
+              )}
+              <button className="btn" onClick={() => setDiffModal(null)}>
+                关闭
+              </button>
+            </>
           }
         >
           <p className="muted small" style={{ marginBottom: 10 }}>
-            {diffModal.commit.subject} — {diffModal.commit.author} · {fmtDateTime(diffModal.commit.committed_at)}
+            {diffModal.commit.subject} — {diffModal.commit.author}
+            {diffModal.commit.author_email ? ` <${diffModal.commit.author_email}>` : ""} · {fmtDateTime(diffModal.commit.committed_at)}
           </p>
           {diffModal.error ? (
-            <div className="banner warn">{diffModal.error}</div>
+            <div className="banner warn">
+              <Icon name="alert" size={14} />
+              <span>{diffModal.error}</span>
+            </div>
           ) : diffModal.diff === null ? (
             <div className="muted pad">正在加载 Diff…</div>
           ) : (
@@ -639,6 +913,10 @@ export function ProjectHistoryPanel({
           projectId={projectId}
           config={endsCfg}
           onClose={() => setMappingOpen(false)}
+          onOpenRules={() => {
+            setMappingOpen(false);
+            setRulesOpen(true);
+          }}
           onSaved={(nextCfg) => {
             setEndsCfg(nextCfg);
             if (endFilter !== "all" && endFilter !== "__cross__" && endFilter !== "__root__" && !nextCfg.ends.some((e) => e.id === endFilter)) {
@@ -646,6 +924,22 @@ export function ProjectHistoryPanel({
             }
             setMappingOpen(false);
           }}
+        />
+      )}
+
+      {rulesOpen && (
+        <MilestoneRulesDialog
+          rules={milestoneRules}
+          ends={ends}
+          onClose={() => setRulesOpen(false)}
+          onOpenMapping={
+            endsCfg
+              ? () => {
+                  setRulesOpen(false);
+                  setMappingOpen(true);
+                }
+              : undefined
+          }
         />
       )}
 
@@ -665,7 +959,81 @@ export function ProjectHistoryPanel({
           }}
         />
       )}
+
+      <HistFloatingTip tip={tip} />
     </div>
+  );
+}
+
+// ---------------------------------------------------------------- 里程碑与跨端判定规则弹窗
+
+function MilestoneRulesDialog({
+  rules,
+  ends,
+  onClose,
+  onOpenMapping,
+}: {
+  rules: HistoryMilestoneRule[];
+  ends: HistoryEnd[];
+  onClose: () => void;
+  onOpenMapping?: () => void;
+}) {
+  return (
+    <Dialog
+      title="里程碑与跨端判定规则"
+      wide
+      onClose={onClose}
+      actions={
+        <>
+          {onOpenMapping && (
+            <button className="btn" onClick={onOpenMapping}>
+              <Icon name="gear" size={12} />
+              调整端映射
+            </button>
+          )}
+          <span className="spacer" />
+          <button className="btn primary" onClick={onClose}>
+            知道了
+          </button>
+        </>
+      }
+    >
+      <p className="muted small" style={{ marginBottom: 12 }}>
+        每条提交按以下<strong>优先级从上到下</strong>判定一次，命中首条规则即赋予对应标签（其余为普通提交，在「版本与里程碑」模式下隐藏）。
+        将鼠标悬停在时间线上的任意里程碑标签上，也可查看该提交具体命中的条件与数值。
+      </p>
+
+      <div className="hist-rules-list">
+        {rules.map((r, idx) => (
+          <div key={r.id} className="hist-rule-row">
+            <div className="hist-rule-head">
+              <span className="hist-rule-ord">#{idx + 1}</span>
+              <span className={"hist-badge " + (r.level === "tag" ? "tag" : "milestone")}>
+                {r.level === "tag" && <Icon name="tag" size={10} />}
+                {r.label}
+              </span>
+              <span className="hist-rule-cond">{r.condition}</span>
+            </div>
+            <p className="hist-rule-desc">{r.detail}</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="hist-rules-extra">
+        <h4>端归属与跨端规则</h4>
+        <ul>
+          <li>
+            <strong>最长路径前缀归端</strong>：每条提交改动的每个文件按最长匹配前缀归属到端（避免嵌套目录重复计数）；未命中任何配置端的文件归入「仓库公共」。
+          </li>
+          <li>
+            <strong>跨端标记</strong>：单次提交同时命中 <strong>≥ 2 个已配置端</strong> 时自动标记「跨端」，并在涉及的每个端筛选下都会显示。
+            {ends.length > 0 && (
+              <> 当前项目已配置 {ends.length} 个端：{ends.map((e) => e.name).join("、")}。</>
+            )}
+          </li>
+        </ul>
+      </div>
+    </Dialog>
   );
 }
 
@@ -683,11 +1051,13 @@ function EndMappingDialog({
   projectId,
   config,
   onClose,
+  onOpenRules,
   onSaved,
 }: {
   projectId: string;
   config: HistoryEndsConfig;
   onClose: () => void;
+  onOpenRules: () => void;
   onSaved: (cfg: HistoryEndsConfig) => void;
 }) {
   const [rows, setRows] = useState<EditableEnd[]>(() =>
@@ -776,6 +1146,10 @@ function EndMappingDialog({
               恢复自动探测
             </button>
           )}
+          <button className="btn" disabled={busy} onClick={onOpenRules}>
+            <Icon name="info" size={12} />
+            判定规则
+          </button>
           <span className="spacer" />
           <button className="btn" disabled={busy} onClick={onClose}>
             取消

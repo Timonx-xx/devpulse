@@ -366,9 +366,68 @@ fn remove_project(st: State<'_, AppState>, id: String) -> CmdResult<()> {
     store(&st).remove_project(&id).map_err(err)
 }
 
+fn find_project_by_id_or_hub(s: &Store, raw_id: &str) -> Option<ProjectView> {
+    let id = raw_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if let Ok(p) = s.get_project(id) {
+        return Some(p);
+    }
+    let Ok(list) = s.list_projects() else {
+        return None;
+    };
+    let mut matches: Vec<ProjectView> = list
+        .into_iter()
+        .filter(|p| p.project.hub_project_id.as_deref() == Some(id))
+        .collect();
+    // 多个空间若映射同一 hub_project_id，优先返回已绑定本机代码目录的那条
+    matches.sort_by_key(|p| p.local_path.as_deref().map(str::trim).filter(|x| !x.is_empty()).is_none());
+    matches.into_iter().next()
+}
+
+fn resolve_project_checkout(s: &Store, id: &str) -> CmdResult<PathBuf> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("未指定项目，请先在左上角选择一个已绑定本地代码目录的项目后重试".into());
+    }
+    let Some(p) = find_project_by_id_or_hub(s, id) else {
+        return Err(format!(
+            "未找到对应项目（{id}），请刷新项目列表或重新选择已绑定本地代码目录的项目"
+        ));
+    };
+    let Some(raw_path) = p.local_path.as_deref().map(str::trim).filter(|x| !x.is_empty()) else {
+        return Err(format!(
+            "项目「{}」尚未在本机绑定本地代码目录，请前往「团队管理 → 项目」或「新任务 → 项目」点击「绑定本地目录」后再试",
+            p.project.name
+        ));
+    };
+    let path = PathBuf::from(raw_path);
+    if !path.is_dir() {
+        return Err(format!(
+            "项目「{}」绑定的本地代码目录不存在或已被移动（{}），请重新绑定有效的本地代码目录",
+            p.project.name, raw_path
+        ));
+    }
+    Ok(path)
+}
+
+fn resolve_project_git_repo(s: &Store, id: &str) -> CmdResult<PathBuf> {
+    let path = resolve_project_checkout(s, id)?;
+    if git::is_repo(&path) {
+        return Ok(git::toplevel(&path).unwrap_or(path));
+    }
+    let name = find_project_by_id_or_hub(s, id)
+        .map(|p| p.project.name)
+        .unwrap_or_else(|| id.trim().to_string());
+    Err(format!(
+        "项目「{name}」绑定的本地目录不是有效的 Git 仓库（{}），请检查该目录或重新绑定 Git 仓库目录",
+        path.display()
+    ))
+}
+
 fn project_root(st: &AppState, id: &str) -> CmdResult<PathBuf> {
-    let p = store(st).get_project(id).map_err(err)?;
-    p.local_path.map(PathBuf::from).ok_or_else(|| "该项目在本机没有检出路径".into())
+    resolve_project_checkout(&store(st), id)
 }
 
 /// 解析某项目对应的本机路径（可选，免仓库团队项目为 None）与团队共享知识库 / 飞书镜像 / Apifox 叠加层。
@@ -631,7 +690,13 @@ async fn project_history_ends(st: State<'_, AppState>, id: String) -> CmdResult<
             Some(list) => (list, true),
             None => (detected.clone(), false),
         };
-        Ok(history::HistoryEndsConfig { ends, custom, detected, dirs })
+        Ok(history::HistoryEndsConfig {
+            ends,
+            custom,
+            detected,
+            dirs,
+            milestone_rules: history::milestone_rules(),
+        })
     })
     .await
     .map_err(err)?
@@ -667,7 +732,13 @@ async fn project_history_save_ends(
             Some(list) => (list, true),
             None => (detected.clone(), false),
         };
-        Ok(history::HistoryEndsConfig { ends, custom, detected, dirs })
+        Ok(history::HistoryEndsConfig {
+            ends,
+            custom,
+            detected,
+            dirs,
+            milestone_rules: history::milestone_rules(),
+        })
     })
     .await
     .map_err(err)?
@@ -1109,16 +1180,55 @@ async fn diff_file(st: State<'_, AppState>, task_id: String, path: String) -> Cm
 
 // ---------------------------------------------------------------- Git 面板
 
-/// 目标仓库：`project:<id>`（项目主检出）或 `task:<id>`（任务工作区）。
+/// 解析仓库目标为本机 Git 目录：
+/// - `project:<id>` / `hub:<id>` / `hub_project:<id>`：解析本地或团队项目绑定的本地代码目录；
+/// - `task:<id>`：解析任务当前工作区目录；
+/// - 裸 `<id>`：兼容直接传入项目 ID / 团队 hub_project_id（优先按项目解析，其次按任务解析）。
+fn resolve_repo_target(s: &Store, target: &str) -> CmdResult<PathBuf> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("未指定仓库目标，请先选择一个已绑定本地代码目录的项目后重试".into());
+    }
+    if let Some(id) = trimmed
+        .strip_prefix("project:")
+        .or_else(|| trimmed.strip_prefix("hub:"))
+        .or_else(|| trimmed.strip_prefix("hub_project:"))
+    {
+        return resolve_project_git_repo(s, id);
+    }
+    if let Some(id) = trimmed.strip_prefix("task:") {
+        let sess = s.current_session(id).map_err(|_| {
+            format!("未找到对应任务会话（{id}），请刷新任务列表或切换到项目主仓库查看 Diff")
+        })?;
+        let Some(cwd) = sess.cwd.as_deref().map(str::trim).filter(|x| !x.is_empty()) else {
+            return Err("该任务工作区尚未就绪或已释放，请先恢复工作区或切换到项目主仓库查看 Diff".into());
+        };
+        let p = PathBuf::from(cwd);
+        if !p.is_dir() {
+            return Err(format!("任务工作区目录已不存在（{cwd}），请恢复工作区或切换到项目主仓库查看 Diff"));
+        }
+        return Ok(p);
+    }
+    // 兼容共享知识库/历史面板等直接传 projectId 或 hub_project_id 的场景
+    if find_project_by_id_or_hub(s, trimmed).is_some() {
+        return resolve_project_git_repo(s, trimmed);
+    }
+    if let Ok(sess) = s.current_session(trimmed) {
+        if let Some(cwd) = sess.cwd.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            let p = PathBuf::from(cwd);
+            if p.is_dir() {
+                return Ok(p);
+            }
+        }
+    }
+    Err(format!(
+        "无法解析仓库目标（{trimmed}）：未找到对应的本地/团队项目或任务工作区。请确认该项目已在本机「项目 / 团队管理」中绑定本地 Git 代码目录后重试"
+    ))
+}
+
+/// 目标仓库：`project:<id>`（项目主检出）、`task:<id>`（任务工作区）或兼容直接传入项目 ID。
 fn repo_of(st: &AppState, target: &str) -> CmdResult<PathBuf> {
-    if let Some(id) = target.strip_prefix("project:") {
-        return project_root(st, id);
-    }
-    if let Some(id) = target.strip_prefix("task:") {
-        let s = store(st).current_session(id).map_err(err)?;
-        return s.cwd.map(PathBuf::from).ok_or_else(|| "任务工作区未就绪".into());
-    }
-    Err("未知仓库目标".into())
+    resolve_repo_target(&store(st), target)
 }
 
 #[derive(Serialize)]
@@ -1196,12 +1306,25 @@ async fn git_op(st: State<'_, AppState>, target: String, op: GitOp) -> CmdResult
 #[tauri::command]
 async fn git_commit_diff(st: State<'_, AppState>, target: String, hash: String) -> CmdResult<String> {
     let repo = repo_of(&st, &target)?;
-    if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("非法提交".into());
+    let hash = hash.trim().to_string();
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("提交哈希格式无效（{hash}），请刷新项目历史后重试"));
     }
-    tauri::async_runtime::spawn_blocking(move || git::run(&repo, &["show", "--stat", "--patch", "--format=%H%n%an <%ae>%n%ci%n%n%B", &hash]).map_err(err))
-        .await
-        .map_err(err)?
+    tauri::async_runtime::spawn_blocking(move || {
+        git::run(&repo, &["show", "--stat", "--patch", "--format=%H%n%an <%ae>%n%ci%n%n%B", &hash]).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("bad object") || msg.contains("unknown revision") {
+                format!(
+                    "在本地仓库（{}）中未找到提交 {hash}，请先在项目目录执行 git fetch / 拉取最新代码后重试（{msg}）",
+                    repo.display()
+                )
+            } else {
+                format!("读取提交 {hash} 的 Diff 失败（目录：{}）：{msg}", repo.display())
+            }
+        })
+    })
+    .await
+    .map_err(err)?
 }
 
 // ---------------------------------------------------------------- 团队中心（hub 多中心连接池）
@@ -1754,7 +1877,24 @@ fn _json_used() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_close_behavior;
+    use super::{normalize_close_behavior, resolve_repo_target};
+    use devpulse_core::store::Store;
+    use devpulse_runner::git;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("{prefix}-{}", devpulse_core::ids::new_id()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p.canonicalize().unwrap())
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn close_behavior_normalization_defaults_to_ask() {
@@ -1763,5 +1903,73 @@ mod tests {
         assert_eq!(normalize_close_behavior(Some("unknown")), "ask");
         assert_eq!(normalize_close_behavior(Some("minimize")), "minimize");
         assert_eq!(normalize_close_behavior(Some(" quit ")), "quit");
+    }
+
+    #[test]
+    fn resolve_repo_target_handles_team_project_and_actionable_errors() {
+        let dir = TempDir::new("dp-repo-target");
+        let repo_dir = dir.0.join("team-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        git::run(&repo_dir, &["init", "-q", "-b", "main"]).unwrap();
+
+        let non_git_dir = dir.0.join("plain-folder");
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+
+        let mut store = Store::open(dir.0.join("test.db")).unwrap();
+        let space = store.upsert_team_space("https://hub.example.com", Some("team-1"), "测试团队").unwrap();
+
+        // 1. 团队项目（已绑定本地 Git 目录）：支持 project:<id>、裸 <id>、hub_project_id
+        let team_proj = store
+            .upsert_hub_project(&space.id, "hp-100", "共享项目A", Some("https://git.example.com/a.git"), None)
+            .unwrap();
+        store
+            .bind_project_checkout(&team_proj.project.id, &repo_dir.to_string_lossy())
+            .unwrap();
+
+        let expected = repo_dir.canonicalize().unwrap();
+        assert_eq!(
+            resolve_repo_target(&store, &format!("project:{}", team_proj.project.id))
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            resolve_repo_target(&store, &team_proj.project.id)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            resolve_repo_target(&store, "project:hp-100").unwrap().canonicalize().unwrap(),
+            expected
+        );
+        assert_eq!(
+            resolve_repo_target(&store, "hp-100").unwrap().canonicalize().unwrap(),
+            expected
+        );
+
+        // 2. 未绑定本地代码目录的团队项目：返回可操作提示
+        let unbound = store
+            .upsert_hub_project(&space.id, "hp-200", "免仓项目B", None, None)
+            .unwrap();
+        let err_unbound = resolve_repo_target(&store, &format!("project:{}", unbound.project.id)).unwrap_err();
+        assert!(err_unbound.contains("免仓项目B") && err_unbound.contains("绑定本地"), "err={err_unbound}");
+
+        // 3. 绑定了非 Git 目录的项目：返回可操作提示
+        let non_git = store
+            .upsert_hub_project(&space.id, "hp-300", "普通目录C", None, None)
+            .unwrap();
+        store
+            .bind_project_checkout(&non_git.project.id, &non_git_dir.to_string_lossy())
+            .unwrap();
+        let err_non_git = resolve_repo_target(&store, &format!("project:{}", non_git.project.id)).unwrap_err();
+        assert!(err_non_git.contains("普通目录C") && err_non_git.contains("Git 仓库"), "err={err_non_git}");
+
+        // 4. 未知目标：返回可操作提示，绝不只报「未知仓库目标」
+        let err_unknown = resolve_repo_target(&store, "does-not-exist").unwrap_err();
+        assert_ne!(err_unknown, "未知仓库目标");
+        assert!(err_unknown.contains("绑定本地") && err_unknown.contains("does-not-exist"), "err={err_unknown}");
     }
 }
