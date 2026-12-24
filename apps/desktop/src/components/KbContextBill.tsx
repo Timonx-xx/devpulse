@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type KbEntry, type KnowledgeManifest, type KnowledgeManifestItem, type TaskProfile, type TurnUsage } from "../api";
+import { api, type KbEntry, type KnowledgeManifest, type KnowledgeManifestItem, type RuleResolutionEntry, type TaskProfile, type TurnUsage } from "../api";
 import { actions } from "../store";
 import { ATTR_LABEL } from "../kbLabels";
 import { Icon } from "./Icon";
@@ -58,6 +58,7 @@ export function KbContextBill({
   onChangePrefs,
   taskProfileOverride = null,
   onChangeProfile,
+  onFlipSlot,
   turnUsage = null,
   hintText,
 }: {
@@ -72,6 +73,7 @@ export function KbContextBill({
   onChangePrefs?: (nextPinned: string[], nextExcluded: string[]) => void;
   taskProfileOverride?: TaskProfile | null;
   onChangeProfile?: (nextProfile: TaskProfile | null) => void;
+  onFlipSlot?: (slot: string, nextSide: "native" | "devpulse") => void;
   turnUsage?: TurnUsage | null;
   hintText?: string;
 }) {
@@ -187,6 +189,11 @@ export function KbContextBill({
   const totalEstimatedTok = manifest.injected_tokens + sysTok + toolTok;
   const dedupSaved = manifest.native_dedup_saved_tokens ?? 0;
   const dedupPaths = manifest.native_dedup_paths ?? [];
+  const resolutions: RuleResolutionEntry[] = manifest.resolutions ?? [];
+  const conflictResolutions = resolutions.filter((r) => r.kind !== "dedup_skipped");
+  const nativeTax = manifest.native_tax;
+  const nativeTotalTok = manifest.native_prefix_estimated_tokens ?? nativeTax?.total_tokens ?? 0;
+  const showNativeTax = Boolean(nativeTax && (nativeTotalTok > 0 || nativeTax.has_unknown_mcp));
   const nonCachedActual = turnUsage ? Math.max(0, turnUsage.input - turnUsage.cached) : null;
   const canManualAdd = !!(editable && projectId && onChangePrefs);
   const hasFooterActions = canManualAdd || !!onChangeProfile;
@@ -207,6 +214,11 @@ export function KbContextBill({
         >
           <Icon name="book" size={13} className="kb-bill-ico" />
           <span className="kb-bill-summary">{summaryText}</span>
+          {conflictResolutions.length > 0 && (
+            <span className="kb-badge warn" title="展开查看生效与让位的规则明细">
+              {conflictResolutions.length} 项规则冲突已裁决
+            </span>
+          )}
           {expandedList.length > 0 && (
             <span className="kb-bill-tail accent">· 按需查阅 {expandedList.length} 篇</span>
           )}
@@ -266,8 +278,70 @@ export function KbContextBill({
             )}
             {manifest.guardrail_count > 0 && <span>含避坑提醒 {manifest.guardrail_count} 篇</span>}
             {manifest.l0_degraded_count > 0 && <span className="warn">超长改为按需读取 {manifest.l0_degraded_count} 篇</span>}
+            {showNativeTax && nativeTax && (
+              <span className="kb-bill-native-tax">
+                本机自带（估算）：约 <b>{formatTokenBrief(nativeTotalTok)}</b> token
+                （规则 ~{formatTokenBrief(nativeTax.rules_tokens)} · Skills 目录 ~{formatTokenBrief(nativeTax.skills_dir_tokens)} · 外部工具 {nativeTax.has_unknown_mcp ? `约 ${formatTokenBrief(nativeTax.mcp_schema_tokens)}（部分未知）` : `~${formatTokenBrief(nativeTax.mcp_schema_tokens)}`}）
+              </span>
+            )}
             {hintText && <span className="muted">{hintText}</span>}
           </div>
+
+          {nativeTax?.recommend_slim && (
+            <div className="kb-bill-slim-tip">
+              <span>
+                本机全局已加载 {nativeTax.skills_count} 个 Skills 与 {nativeTax.mcp_count} 个外部服务（固定前缀约 {formatTokenBrief(nativeTax.skills_dir_tokens + nativeTax.mcp_schema_tokens)} token），可按项目精简。
+              </span>
+              <button
+                type="button"
+                className="link small"
+                onClick={() => actions.go({ kind: "settings", pane: "engine" })}
+              >
+                前往设置 →
+              </button>
+            </div>
+          )}
+
+          {resolutions.length > 0 && (
+            <div className="kb-bill-sub kb-bill-resolutions">
+              <div className="kb-bill-sub-h">规则与工具裁决明细（{resolutions.length} 项）</div>
+              <div className="kb-res-list">
+                {resolutions.map((r, idx) => {
+                  const badgeKind =
+                    r.kind === "dedup_skipped"
+                      ? { cls: "ok", text: "已去重" }
+                      : r.kind === "readonly_suspended"
+                        ? { cls: "l0", text: "阶段挂起" }
+                        : { cls: "warn", text: "优先级覆盖" };
+                  const nextFlipSide: "native" | "devpulse" =
+                    r.winner_layer === "devpulse_team" ? "native" : "devpulse";
+                  const flipLabel =
+                    r.winner_layer === "devpulse_team" ? "本次改用本机规则" : "本次改用工作台规范";
+                  return (
+                    <div key={`${r.slot}-${idx}`} className="kb-res-row">
+                      <span className={"kb-badge " + badgeKind.cls}>{badgeKind.text}</span>
+                      <span className="kb-res-text">
+                        <b>{r.winner_label}</b>
+                        <span className="muted"> ← 已覆盖：{r.overridden_label}</span>
+                        {r.saved_tokens > 0 && (
+                          <span className="ok">（省约 {formatTokenBrief(r.saved_tokens)} token）</span>
+                        )}
+                      </span>
+                      {editable && r.overridable && onFlipSlot && (
+                        <button
+                          type="button"
+                          className="kb-bill-link-act kb-res-flip"
+                          onClick={() => onFlipSlot(r.slot, nextFlipSide)}
+                        >
+                          {r.flipped ? "已改用 · 切回" : flipLabel}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {items.length > 0 ? (
             <div className="kb-bill-list">

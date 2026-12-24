@@ -1742,3 +1742,29 @@ button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--ac
 @media (max-width: 760px) {
   .pilot-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* 规则冲突显性化账单与原生税 */
+.kb-bill-native-tax { color: var(--l2); font-size: 12px; }
+.kb-bill-slim-tip { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: var(--r-sm); background: var(--fill); font-size: 12px; color: var(--l2); margin-top: 6px; }
+.kb-res-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.kb-res-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; padding: 5px 8px; border-radius: var(--r-sm); background: var(--fill); }
+.kb-res-text { flex: 1; min-width: 180px; line-height: 1.45; }
+.kb-res-flip { flex-shrink: 0; }
+.kb-badge.ok { background: color-mix(in srgb, var(--ok, #16a34a) 15%, transparent); color: var(--ok, #16a34a); }
+
+/* 设置-Agent 只读规则与 Skills/MCP 透视抽屉 */
+.agent-inspector { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--sep); display: flex; flex-direction: column; gap: 8px; }
+.agent-inspector-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; font-size: 12px; }
+.agent-inspector-tabs { display: flex; gap: 4px; }
+.agent-inspector-tabs button { padding: 4px 10px; border-radius: var(--r-sm); border: 1px solid transparent; background: transparent; color: var(--l2); font-size: 12px; cursor: pointer; }
+.agent-inspector-tabs button.on { background: var(--fill); color: var(--l1); border-color: var(--sep); font-weight: 500; }
+.agent-inspector-scope { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.agent-inspector-list { display: flex; flex-direction: column; gap: 6px; }
+.agent-inspector-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: var(--r-sm); background: var(--fill); font-size: 12px; }
+.agent-inspector-row.is-dim { opacity: 0.68; }
+.agent-inspector-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.agent-inspector-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.agent-inspector-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--l2); font-size: 11px; }
+.agent-inspector-acts { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.agent-rule-preview { margin: 6px 0 0; max-height: 220px; overflow: auto; font-size: 11px; }
+.agent-inspector-note { font-size: 11px; color: var(--l2); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

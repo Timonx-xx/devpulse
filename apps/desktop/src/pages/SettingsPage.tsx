@@ -595,7 +595,25 @@ function Prompt({ s, setS, save }: Edit) {
           </div>
         </Row>
       </Group>
-      <Group title="规范" note="Codex 优先遵循项目的 AGENTS.md。">
+      <Group title="规范" note="安全红线与只读分析硬约束永不降级；其余规范按下方规则策略处理。">
+        <Row label="规则冲突处理方式" desc="可在「设置 → Agent」按项目单独覆盖">
+          <Select
+            label="规则冲突处理方式"
+            value={s.rule_arbitration_mode ?? "trust_native"}
+            onChange={(v) =>
+              save({
+                ...s,
+                rule_arbitration_mode:
+                  v === "devpulse_first" || v === "granular" ? v : "trust_native",
+              })
+            }
+            options={[
+              { value: "trust_native", label: "信任本机规则（默认）", hint: "项目与本机个人规则优先，工作台默认约定自动让位" },
+              { value: "devpulse_first", label: "DevPulse 优先", hint: "团队规范与工作台受控连接器优先，压制重复扩展" },
+              { value: "granular", label: "逐项自定义", hint: "按项目与槽位精细控制 Skills、外部工具与规则优先级" },
+            ]}
+          />
+        </Row>
         <Row label="内置规范" desc="每次任务都参考 Git 和文档规范"><button className="btn small" aria-expanded={show} onClick={() => setShow(!show)}>{show ? "收起" : "查看"}</button></Row>
         {show && <pre className="out fr-pre">{text}</pre>}
         <Row stack label="补充规范" desc="适用于所有新任务">

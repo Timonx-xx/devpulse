@@ -118,6 +118,7 @@ export function NewTaskPage({
   const [pinnedKb, setPinnedKb] = useState<string[]>([]);
   const [excludedKb, setExcludedKb] = useState<string[]>([]);
   const [taskProfileOverride, setTaskProfileOverride] = useState<TaskProfile | null>(null);
+  const [slotOverrides, setSlotOverrides] = useState<Record<string, string>>({});
   const [reqDraft, setReqDraft] = useState<DraftRequirementValue | null>(null);
   const [reqModalOpen, setReqModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -266,14 +267,15 @@ export function NewTaskPage({
     return () => { off = true; };
   }, [projectId, scratch, hasLocalRepo, settings?.auto_scaffold_kb]);
 
-  // 切换项目时重置手动增删清单与改档偏好
+  // 切换项目时重置手动增删清单、改档与槽位改判偏好
   useEffect(() => {
     setPinnedKb([]);
     setExcludedKb([]);
     setTaskProfileOverride(null);
+    setSlotOverrides({});
   }, [projectId]);
 
-  // 预览 L0-L3 分级上下文账单（Agent 三级 × 任务五档 + 手动增删 + 改档胶囊）
+  // 预览 L0-L3 分级上下文账单（Agent 三级 × 任务五档 + 手动增删 + 改档胶囊 + 冲突显性化）
   useEffect(() => {
     if (scratch || !projectId || settings?.knowledge_off) {
       setKbPlan(null);
@@ -291,6 +293,7 @@ export function NewTaskPage({
             taskProfile: taskProfileOverride ?? "auto",
             hasRequirementLink: !!reqDraft,
             isCapsuleRelay: !!fromCapsule,
+            slotOverrides,
           })
           .then((m) => !off && setKbPlan(m))
           .catch(() => !off && setKbPlan(null)),
@@ -300,7 +303,7 @@ export function NewTaskPage({
       off = true;
       clearTimeout(t);
     };
-  }, [prompt, projectId, scratch, settings?.knowledge_off, pinnedKb, excludedKb, agentId, readOnly, taskProfileOverride, reqDraft, fromCapsule]);
+  }, [prompt, projectId, scratch, settings?.knowledge_off, pinnedKb, excludedKb, agentId, readOnly, taskProfileOverride, reqDraft, fromCapsule, slotOverrides]);
 
   const { models } = useModels(agentId);
   const chosen = models?.find((m) => (modelChoice.model ? m.id === modelChoice.model : m.is_default));
@@ -358,6 +361,7 @@ export function NewTaskPage({
           pinned_kb: pinnedKb,
           excluded_kb: excludedKb,
           task_profile: taskProfileOverride,
+          slot_overrides: slotOverrides,
         },
       );
       if (fromFeishu) {
@@ -659,6 +663,9 @@ export function NewTaskPage({
                 compact
                 taskProfileOverride={taskProfileOverride}
                 onChangeProfile={setTaskProfileOverride}
+                onFlipSlot={(slot, nextSide) =>
+                  setSlotOverrides((prev) => ({ ...prev, [slot]: nextSide }))
+                }
                 onChangePrefs={(nextPinned, nextExcluded) => {
                   setPinnedKb(nextPinned);
                   setExcludedKb(nextExcluded);

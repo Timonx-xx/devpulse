@@ -282,3 +282,99 @@ test("零注入时显示「需要时再查阅项目资料」，支持高级恢�
   });
   expect(onChangePrefs).toHaveBeenCalledWith(["docs/guide.md"], []);
 });
+
+test("展示原生税、规则冲突裁决明细与派活前一键改判按钮，且不出现禁用术语", async () => {
+  const onFlipSlot = vi.fn();
+  const manifest: KnowledgeManifest = {
+    total_kb_entries: 10,
+    l0_count: 1,
+    l0_tokens: 320,
+    l0_degraded_count: 0,
+    l1_count: 0,
+    l1_tokens: 0,
+    guardrail_count: 0,
+    injected_count: 1,
+    injected_tokens: 320,
+    full_corpus_tokens: 4000,
+    saved_percent: 92,
+    l0_budget: 800,
+    l1_budget: 400,
+    total_budget: 1200,
+    skipped_low_relevance: 9,
+    items: [],
+    task_profile: "standard_edit",
+    system_prompt_tokens: 330,
+    mcp_schema_tokens: 0,
+    arbitration_mode: "trust_native",
+    native_prefix_estimated_tokens: 5200,
+    native_tax: {
+      rules_tokens: 800,
+      skills_dir_tokens: 3200,
+      mcp_schema_tokens: 1200,
+      total_tokens: 5200,
+      rules_count: 2,
+      skills_count: 12,
+      mcp_count: 2,
+      has_unknown_mcp: true,
+      recommend_slim: true,
+    },
+    resolutions: [
+      {
+        slot: "commit_convention",
+        kind: "conflict_overridden",
+        winner_layer: "P3_project",
+        winner_label: "AGENTS.md 第 5 行（要求英文提交格式）",
+        overridden_label: "DevPulse 默认约定：中文提交格式（已自动让位）",
+        saved_tokens: 0,
+        overridable: true,
+        flipped: false,
+      },
+      {
+        slot: "git_push_safety",
+        kind: "conflict_overridden",
+        winner_layer: "P1_safety",
+        winner_label: "安全红线：禁止未经确认自动推送远端",
+        overridden_label: "~/.codex/AGENTS.md 第 2 行可能要求自动推送",
+        saved_tokens: 0,
+        overridable: false,
+        flipped: false,
+      },
+    ],
+  };
+
+  await act(async () => {
+    root.render(
+      <KbContextBill
+        projectId="proj-1"
+        manifest={manifest}
+        editable
+        compact
+        onFlipSlot={onFlipSlot}
+      />,
+    );
+  });
+
+  // 折叠态显示冲突裁决计数胶囊，不泄术语
+  const collapsed = container.textContent ?? "";
+  expect(collapsed).toContain("2 项规则冲突已裁决");
+  expect(collapsed).not.toMatch(FORBIDDEN_JARGON);
+
+  // 展开详情：可见原生税（含部分未知提示）、温和精简提醒、两条裁决明细与仅对软裁决可见的一键翻转按钮
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>(".kb-bill-head")!.click();
+  });
+  const expanded = container.textContent ?? "";
+  expect(expanded).toContain("本机自带（估算）：约 5.2k token");
+  expect(expanded).toContain("部分未知");
+  expect(expanded).toContain("可按项目精简");
+  expect(expanded).toContain("AGENTS.md 第 5 行（要求英文提交格式）");
+  expect(expanded).toContain("安全红线：禁止未经确认自动推送远端");
+  expect(expanded).not.toMatch(FORBIDDEN_JARGON);
+
+  const flipBtns = container.querySelectorAll<HTMLButtonElement>(".kb-res-flip");
+  expect(flipBtns).toHaveLength(1);
+  await act(async () => {
+    flipBtns[0].click();
+  });
+  expect(onFlipSlot).toHaveBeenCalledWith("commit_convention", "devpulse");
+});

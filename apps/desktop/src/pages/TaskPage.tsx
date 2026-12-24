@@ -122,6 +122,25 @@ export function TaskPage({ taskId }: { taskId: string }) {
     return () => observer.disconnect();
   }, [detail?.items.length, live, detail?.turns.length]);
 
+  // 汇总最新回合只读阶段临时挂起的规则与外部写工具数（联动展示在只读分析横幅）
+  const suspendedSummary = useMemo(() => {
+    if (!detail || !inAnalysisPhase) return null;
+    const lastT = detail.turns[detail.turns.length - 1];
+    if (!lastT) return null;
+    const kbItem = [...detail.items]
+      .reverse()
+      .find((i) => i.turn_id === lastT.id && i.kind === "notice" && i.payload?.type === "knowledge");
+    const manifest: KnowledgeManifest | null = kbPreviewOverride ?? kbItem?.payload?.manifest ?? null;
+    const list = (manifest?.resolutions ?? []).filter((r) => r.kind === "readonly_suspended");
+    if (list.length === 0) return null;
+    const rules = list.filter((r) => r.slot === "phase_write_lock").length;
+    const tools = list.filter((r) => r.slot === "mcp_collision").length;
+    const parts: string[] = [];
+    if (rules > 0) parts.push(`${rules} 条自动改码规则`);
+    if (tools > 0) parts.push(`${tools} 个未确认只读外部工具`);
+    return parts.length > 0 ? `已临时挂起 ${parts.join("与")}，点击「开始执行」后自动恢复。` : null;
+  }, [detail, inAnalysisPhase, kbPreviewOverride]);
+
   if (!detail || !session) return <div className="page"><Toolbar /><div className="center muted">加载中…</div></div>;
   const task = detail.task;
   const lastTurn = detail.turns[detail.turns.length - 1];
@@ -287,6 +306,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             <Icon name="shield" />
             <span className="banner-t">
               <b>只读分析阶段（尚未修改代码）</b>：如需补充页面、按钮或验收口径请在下方直接回复；确认方案无误后点击「开始执行」进入改代码阶段。
+              {suspendedSummary && <> <span className="muted">{suspendedSummary}</span></>}
             </span>
             <button className="btn small primary" disabled={confirmingExec} onClick={handleConfirmExecute}>
               {confirmingExec ? "启动中…" : "开始执行"}

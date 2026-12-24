@@ -93,6 +93,115 @@ export interface KnowledgeManifestItem {
 }
 export type ExplorerTier = "native_explorer" | "guided_explorer" | "repo_free";
 export type TaskProfile = "locate" | "small_edit" | "standard_edit" | "knowledge_qa" | "requirement_split";
+export type RuleArbitrationMode = "trust_native" | "devpulse_first" | "granular";
+
+export interface RuleResolutionEntry {
+  slot: string;
+  kind: "dedup_skipped" | "conflict_overridden" | "readonly_suspended" | string;
+  winner_layer: string;
+  winner_label: string;
+  winner_source_path?: string | null;
+  overridden_label: string;
+  overridden_source_path?: string | null;
+  saved_tokens: number;
+  overridable: boolean;
+  flipped?: boolean;
+}
+
+export interface NativeTaxSummary {
+  rules_tokens: number;
+  skills_dir_tokens: number;
+  mcp_schema_tokens: number;
+  total_tokens: number;
+  rules_count: number;
+  skills_count: number;
+  mcp_count: number;
+  has_unknown_mcp: boolean;
+  recommend_slim: boolean;
+}
+
+export interface AgentCapabilityTier {
+  tier: "hard_isolation" | "soft_suppression" | "readonly_only" | string;
+  badge: string;
+  can_toggle_skills: boolean;
+  can_toggle_mcp: boolean;
+  note: string;
+}
+
+export interface NativeRuleItem {
+  path: string;
+  raw_path: string;
+  layer: "user_global" | "project_root" | "project_subdir" | "plugin" | string;
+  trigger: "always_on" | "on_demand" | string;
+  bytes: number;
+  estimated_tokens: number;
+  modified_ms: number;
+  truncation_warning?: string | null;
+  actually_loaded: boolean;
+  content_hash: string;
+}
+
+export interface NativeSkillItem {
+  name: string;
+  description: string;
+  path: string;
+  raw_path: string;
+  source: "project_dir" | "project_manifest" | "user_global" | "plugin_bundled" | "shadowed" | string;
+  shadowed_by?: string | null;
+  dir_tokens: number;
+  body_tokens: number;
+  native_enabled: boolean;
+  effective_enabled: boolean;
+  overridden: boolean;
+}
+
+export interface NativeMcpView {
+  name: string;
+  source: string;
+  source_path: string;
+  transport: "http" | "stdio" | "unknown" | string;
+  sanitized_target: string;
+  target_key: string;
+  env_keys: string[];
+  header_keys: string[];
+  tools_count?: number | null;
+  tools_unknown: boolean;
+  confirmed_readonly: boolean;
+  estimated_schema_tokens: number;
+  native_enabled: boolean;
+  effective_enabled: boolean;
+  overridden: boolean;
+}
+
+export interface AgentNativeProfile {
+  agent_id: string;
+  project_id?: string | null;
+  watch_fingerprint: string;
+  capability: AgentCapabilityTier;
+  rules: NativeRuleItem[];
+  skills: NativeSkillItem[];
+  mcps: NativeMcpView[];
+  stale_override_skills?: string[];
+  stale_override_mcps?: string[];
+  total_rules_tokens: number;
+  total_skills_dir_tokens: number;
+  total_mcp_schema_tokens: number;
+  has_unknown_mcp_tools: boolean;
+  scanned_at_ms: number;
+}
+
+export interface AgentOverrideScope {
+  disabled_skills: string[];
+  disabled_mcps: string[];
+  readonly_marked_mcps: string[];
+  arbitration_mode?: RuleArbitrationMode | null;
+  slot_overrides: Record<string, string>;
+}
+
+export interface AgentExtensionOverrides {
+  global: Record<string, AgentOverrideScope>;
+  projects: Record<string, Record<string, AgentOverrideScope>>;
+}
 
 export interface KnowledgeManifest {
   total_kb_entries: number;
@@ -121,11 +230,17 @@ export interface KnowledgeManifest {
   native_dedup_paths?: string[];
   native_dedup_saved_tokens?: number;
   l1_hit_paths?: string[];
+  arbitration_mode?: RuleArbitrationMode;
+  native_prefix_estimated_tokens?: number;
+  native_tax?: NativeTaxSummary;
+  resolutions?: RuleResolutionEntry[];
+  disabled_native_extensions?: string[];
 }
 export interface TaskKbPrefs {
   pinned: string[];
   excluded: string[];
   task_profile?: TaskProfile | null;
+  slot_overrides?: Record<string, string>;
 }
 export interface KbQaCitation {
   path: string; title: string; category: string; policy: string; stale: boolean;
@@ -485,6 +600,7 @@ export interface EngineSettings {
   readonly_wrap_up_calls: number;
   readonly_stop_calls: number;
   task_timeout_mins: number;
+  rule_arbitration_mode?: RuleArbitrationMode;
 }
 export type AutoArchiveStatus = "ready" | "upcoming" | "protected";
 export interface AutoArchiveCandidate {
@@ -1486,7 +1602,28 @@ export const api = {
   codexQuota: () => invoke<Quota>("codex_quota"),
   agentQuotas: () => invoke<AgentQuotaCard[]>("agent_quotas"),
   agentsList: () => invoke<AgentConfig[]>("agents_list"),
-  agentsScan: () => invoke<AgentDiscovery[]>("agents_scan"),
+  agentsScan: (forceRefresh = false) => invoke<AgentDiscovery[]>("agents_scan", { forceRefresh }),
+  agentProfileInspect: (agentId: string, projectId?: string | null, forceRefresh = false) =>
+    invoke<AgentNativeProfile>("agent_profile_inspect", {
+      agentId,
+      projectId: projectId ?? null,
+      forceRefresh,
+    }),
+  agentRulePreview: (agentId: string, rawPath: string, projectId?: string | null) =>
+    invoke<string>("agent_rule_preview", {
+      agentId,
+      rawPath,
+      projectId: projectId ?? null,
+    }),
+  agentExtensionOverridesGet: () => invoke<AgentExtensionOverrides>("agent_extension_overrides_get"),
+  agentExtensionOverridesSave: (agentId: string, projectId: string | null, scope: AgentOverrideScope) =>
+    invoke<AgentExtensionOverrides>("agent_extension_overrides_save", { agentId, projectId, scope }),
+  openRuleInEditor: (agentId: string, rawPath: string, projectId?: string | null) =>
+    invoke<void>("open_rule_in_editor", {
+      agentId,
+      rawPath,
+      projectId: projectId ?? null,
+    }),
   agentsSave: (config: AgentConfig) => invoke<AgentConfig[]>("agents_save", { config }),
   agentsToggle: (id: string, enabled: boolean) => invoke<AgentConfig[]>("agents_toggle", { id, enabled }),
   agentsRemove: (id: string) => invoke<AgentConfig[]>("agents_remove", { id }),
@@ -1538,6 +1675,7 @@ export const api = {
       taskProfile?: TaskProfile | "auto" | null;
       hasRequirementLink?: boolean;
       isCapsuleRelay?: boolean;
+      slotOverrides?: Record<string, string> | null;
     },
   ) =>
     invoke<KnowledgeManifest>("kb_plan", {
@@ -1551,10 +1689,23 @@ export const api = {
       taskProfile: opts?.taskProfile ?? null,
       hasRequirementLink: opts?.hasRequirementLink ?? null,
       isCapsuleRelay: opts?.isCapsuleRelay ?? null,
+      slotOverrides: opts?.slotOverrides ?? null,
     }),
   taskKbPrefsGet: (taskId: string) => invoke<TaskKbPrefs>("task_kb_prefs_get", { taskId }),
-  taskKbPrefsSet: (taskId: string, pinned: string[], excluded: string[], taskProfile?: TaskProfile | "auto" | null) =>
-    invoke<TaskKbPrefs>("task_kb_prefs_set", { taskId, pinned, excluded, taskProfile: taskProfile ?? null }),
+  taskKbPrefsSet: (
+    taskId: string,
+    pinned: string[],
+    excluded: string[],
+    taskProfile?: TaskProfile | "auto" | null,
+    slotOverrides?: Record<string, string> | null,
+  ) =>
+    invoke<TaskKbPrefs>("task_kb_prefs_set", {
+      taskId,
+      pinned,
+      excluded,
+      taskProfile: taskProfile ?? null,
+      slotOverrides: slotOverrides ?? null,
+    }),
   kbCreate: (id: string, m: { category: string; title: string; tags: string[]; covers: string[]; target_root?: string | null }) =>
     invoke<string>("kb_create", { id, category: m.category, title: m.title, tags: m.tags, covers: m.covers, targetRoot: m.target_root ?? null }),
   kbSave: (id: string, path: string, content: string, expected: string) => invoke<void>("kb_save", { id, path, content, expected }),
@@ -1622,7 +1773,13 @@ export const api = {
     attachments: string[] = [],
     model?: string | null,
     effort?: string | null,
-    opts?: { read_only?: boolean; pinned_kb?: string[]; excluded_kb?: string[]; task_profile?: TaskProfile | null },
+    opts?: {
+      read_only?: boolean;
+      pinned_kb?: string[];
+      excluded_kb?: string[];
+      task_profile?: TaskProfile | null;
+      slot_overrides?: Record<string, string>;
+    },
   ) =>
     invoke<TaskDetail>("create_task", {
       input,
@@ -1634,6 +1791,7 @@ export const api = {
       pinnedKb: opts?.pinned_kb ?? null,
       excludedKb: opts?.excluded_kb ?? null,
       taskProfile: opts?.task_profile ?? null,
+      slotOverrides: opts?.slot_overrides && Object.keys(opts.slot_overrides).length > 0 ? opts.slot_overrides : null,
     }),
   dispatch: (
     taskId: string,

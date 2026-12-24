@@ -256,8 +256,112 @@ fn agents_list(st: State<'_, AppState>) -> Vec<agents::AgentConfig> {
 }
 
 #[tauri::command]
-async fn agents_scan(st: State<'_, AppState>) -> CmdResult<Vec<agents::AgentDiscovery>> {
-    Ok(st.engine.agents_scan().await)
+async fn agents_scan(st: State<'_, AppState>, force_refresh: Option<bool>) -> CmdResult<Vec<agents::AgentDiscovery>> {
+    Ok(st.engine.agents_scan_cached(force_refresh.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+async fn agent_profile_inspect(
+    st: State<'_, AppState>,
+    agent_id: String,
+    project_id: Option<String>,
+    force_refresh: Option<bool>,
+) -> CmdResult<agents::discovery_cache::AgentNativeProfile> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .agent_profile_inspect(&agent_id, project_id.as_deref(), force_refresh.unwrap_or(false))
+            .map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn agent_rule_preview(
+    st: State<'_, AppState>,
+    agent_id: String,
+    raw_path: String,
+    project_id: Option<String>,
+) -> CmdResult<String> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .agent_rule_preview(&agent_id, &raw_path, project_id.as_deref())
+            .map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+fn agent_extension_overrides_get(
+    st: State<'_, AppState>,
+) -> agents::discovery_cache::AgentExtensionOverrides {
+    st.engine.agent_extension_overrides_get()
+}
+
+#[tauri::command]
+fn agent_extension_overrides_save(
+    st: State<'_, AppState>,
+    agent_id: String,
+    project_id: Option<String>,
+    scope: agents::discovery_cache::AgentOverrideScope,
+) -> CmdResult<agents::discovery_cache::AgentExtensionOverrides> {
+    st.engine
+        .agent_extension_overrides_save(&agent_id, project_id.as_deref(), scope)
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn open_rule_in_editor(
+    st: State<'_, AppState>,
+    agent_id: String,
+    raw_path: String,
+    project_id: Option<String>,
+) -> CmdResult<()> {
+    // 严格校验路径属于该 Agent 的只读规则白名单，绝不允许打开任意文件
+    let engine = st.engine.clone();
+    let validated = tauri::async_runtime::spawn_blocking(move || {
+        let profile = engine
+            .agent_profile_inspect(&agent_id, project_id.as_deref(), false)
+            .map_err(err)?;
+        let want = agents::discovery_cache::normalize_path_key(&raw_path);
+        profile
+            .rules
+            .into_iter()
+            .find(|r| {
+                agents::discovery_cache::normalize_path_key(&r.raw_path) == want
+                    || agents::discovery_cache::normalize_path_key(&r.path) == want
+            })
+            .map(|r| r.raw_path)
+            .ok_or_else(|| "该路径不在当前 Agent 的规则白名单中".to_string())
+    })
+    .await
+    .map_err(err)??;
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&validated)
+            .spawn()
+            .map_err(err)?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", &validated]);
+        devpulse_runner::env::quiet_std(&mut cmd);
+        cmd.spawn().map_err(err)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()
+            .map_err(err)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -836,6 +940,7 @@ async fn kb_plan(
     task_profile: Option<String>,
     has_requirement_link: Option<bool>,
     is_capsule_relay: Option<bool>,
+    slot_overrides: Option<std::collections::BTreeMap<String, String>>,
 ) -> CmdResult<knowledge::KnowledgeManifest> {
     let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &[])?;
     let budget = st.engine.knowledge_budget();
@@ -902,6 +1007,28 @@ async fn kb_plan(
     let system_prompt_tokens =
         knowledge::estimate_tokens(&st.engine.instructions_for(Some(&id))) + phase_tok;
 
+    let parsed_native =
+        st.engine
+            .agent_profile_context(&agent_id, Some(&id), local_root.as_deref(), false);
+    let scope_ov = st
+        .engine
+        .agent_extension_overrides_get()
+        .effective_for(&agent_id, Some(&id));
+    let effective_mode = scope_ov
+        .arbitration_mode
+        .as_deref()
+        .and_then(agents::dedup::RuleArbitrationMode::parse)
+        .unwrap_or_else(|| st.engine.settings().rule_arbitration_mode);
+    let mut merged_slots = scope_ov.slot_overrides;
+    for (k, v) in prefs.slot_overrides {
+        merged_slots.insert(k, v);
+    }
+    if let Some(extra_slots) = slot_overrides {
+        for (k, v) in extra_slots {
+            merged_slots.insert(k, v);
+        }
+    }
+
     let inj_ctx = knowledge::InjectionContext {
         agent_id,
         agent_tier: effective_tier,
@@ -912,6 +1039,9 @@ async fn kb_plan(
         kb_mcp_mounted,
         mcp_mounted,
         system_prompt_tokens,
+        native_context: Some(parsed_native),
+        arbitration_mode: effective_mode,
+        slot_overrides: merged_slots,
         ..Default::default()
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -1438,6 +1568,7 @@ fn task_detail(st: State<'_, AppState>, id: String) -> CmdResult<TaskDetail> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn create_task(
     st: State<'_, AppState>,
     input: NewTask,
@@ -1449,6 +1580,7 @@ async fn create_task(
     pinned_kb: Option<Vec<String>>,
     excluded_kb: Option<Vec<String>>,
     task_profile: Option<String>,
+    slot_overrides: Option<std::collections::BTreeMap<String, String>>,
 ) -> CmdResult<TaskDetail> {
     let agent = input.engine.clone();
     let parsed_profile = task_profile
@@ -1469,6 +1601,7 @@ async fn create_task(
                 pinned_kb,
                 excluded_kb,
                 task_profile: parsed_profile,
+                slot_overrides,
             },
         )
         .await
@@ -3006,6 +3139,11 @@ pub fn run() {
             codex_probe,
             agents_list,
             agents_scan,
+            agent_profile_inspect,
+            agent_rule_preview,
+            agent_extension_overrides_get,
+            agent_extension_overrides_save,
+            open_rule_in_editor,
             agents_save,
             agents_toggle,
             agents_remove,
