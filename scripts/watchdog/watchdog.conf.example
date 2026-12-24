@@ -1,0 +1,77 @@
+# DevPulse MacMini 性能与可用性看门狗配置示例
+# 安装脚本会将其复制到 ~/.config/devpulse-watchdog/watchdog.env（若已存在则保留原文件）
+# 注意：严禁在此文件或仓库中写入任何明文凭据/私钥。
+
+# === 二进制全路径（launchd / 非交互 SSH 的 PATH 不含 Homebrew，必须写死） ===
+WATCHDOG_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+WATCHDOG_MO_BIN="/opt/homebrew/bin/mo"
+# Mole 仅允许 clean 与 optimize，代码层硬禁止 purge
+WATCHDOG_MOLE_SUBCOMMANDS="clean,optimize"
+WATCHDOG_HERMESH_BIN="/Applications/Hermesh.app/Contents/Helpers/hermesh"
+WATCHDOG_TAILSCALE_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+# === 通知渠道 ===
+# 主渠道：经现有 Hermesh 消息通道发给 Muse（留空可禁用）
+WATCHDOG_NOTIFY_HERMESH_TO="Muse"
+# 本机兜底：macOS 通知中心
+WATCHDOG_ENABLE_OSASCRIPT_NOTIFY="1"
+# 可选外部 Webhook（如飞书机器人/Bark，需时自行在 ~/.config/devpulse-watchdog/watchdog.env 填写）
+WATCHDOG_WEBHOOK_URL=""
+# 同类告警冷却时间（秒，默认 30 分钟；状态恢复时立即推送）
+WATCHDOG_ALERT_COOLDOWN_SEC="1800"
+
+# === 磁盘与清理阈值 ===
+# 根分区可用低于 30 GiB 告警并触发自动清理（对齐 docs/ci-and-dev-infra.md）
+WATCHDOG_DISK_WARN_GIB="30"
+# 根分区可用低于 15 GiB 紧急告警并立即暂停新编译
+WATCHDOG_DISK_CRIT_GIB="15"
+# 所有 worktree target/ 总量告警线（GiB）
+WATCHDOG_TARGET_WARN_GIB="15"
+# 已归档会话 worktree target/ 达到该值即触发自动清理（GiB）
+WATCHDOG_ARCHIVED_TARGET_CLEAN_GIB="5"
+# 旧 checkpoint 可清理数量触发阈值
+WATCHDOG_CHECKPOINT_CLEAN_MIN="30"
+WATCHDOG_CHECKPOINT_ORPHAN_DAYS="7"
+WATCHDOG_CHECKPOINT_ACTIVE_MAX_DAYS="14"
+WATCHDOG_CHECKPOINT_ACTIVE_KEEP_LATEST="2"
+# Mole 调用冷却与超时（秒）
+WATCHDOG_MOLE_COOLDOWN_SEC="3600"
+WATCHDOG_MOLE_TIMEOUT_SEC="180"
+
+# === 负载与内存持续超载保护 ===
+# 按核数比例计算：12 核机器 1m >= 12.0 或 5m >= 10.2 视为超载
+WATCHDOG_LOAD_WARN_RATIO="0.85"
+WATCHDOG_LOAD_CRIT_RATIO="1.00"
+WATCHDOG_LOAD_RECOVER_RATIO="0.60"
+WATCHDOG_MEM_FREE_WARN_PCT="20"
+WATCHDOG_MEM_FREE_CRIT_PCT="12"
+WATCHDOG_MEM_FREE_RECOVER_PCT="25"
+# 连续 2 轮（约 6 分钟）超载后降 cargo jobs=1 并写 compile-pause.flag 暂停新编译
+WATCHDOG_OVERLOAD_TICKS="2"
+# 连续 2 轮回落至恢复线后自动还原原 cargo jobs 并解除暂停
+WATCHDOG_RECOVER_TICKS="2"
+WATCHDOG_THROTTLE_CARGO_JOBS="1"
+# compile-pause.flag 自动过期兜底（秒，防看门狗停摆时死锁新编译）
+WATCHDOG_PAUSE_TTL_SEC="1800"
+
+# === 服务自检与自恢复 ===
+WATCHDOG_HERMESH_SERVICE_LABEL="com.hermesh.app.daemon"
+WATCHDOG_HERMESH_APP_PATH="/Applications/Hermesh.app"
+WATCHDOG_SSH_HOST="127.0.0.1"
+WATCHDOG_SSH_PORT="22"
+# 仅在用户主动配置过单条免密 sudoers 时生效；否则立即失败告警，绝不阻塞等密码
+WATCHDOG_SSH_TRY_SUDO_N="1"
+WATCHDOG_CHECK_TAILSCALE="1"
+WATCHDOG_TAILSCALE_APP_PATH="/Applications/Tailscale.app"
+# 重启限流：10 分钟内同一服务最多自动重启 2 次
+WATCHDOG_RESTART_WINDOW_SEC="600"
+WATCHDOG_MAX_RESTARTS_PER_WINDOW="2"
+
+# === 路径与目录 ===
+WATCHDOG_LOG_DIR="$HOME/Library/Logs/devpulse-watchdog"
+WATCHDOG_STATE_DIR="$HOME/.local/state/devpulse-watchdog"
+WATCHDOG_CARGO_CONFIG="$HOME/.cargo/config.toml"
+WATCHDOG_HERMESH_DIR="$HOME/Library/Application Support/Hermesh"
+WATCHDOG_DEV_ROOT="$HOME/dev"
+# 留空自动扫描 WATCHDOG_DEV_ROOT 下的 Git 仓库；如需指定多个请用冒号分隔
+WATCHDOG_GIT_REPOS=""
