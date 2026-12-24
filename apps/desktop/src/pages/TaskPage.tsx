@@ -1,4 +1,4 @@
-import { CommandBody } from "../components/CodeBlock";
+import { CommandBody, outputPreview } from "../components/CodeBlock";
 import { SessionSummary } from "../components/SessionSummary";
 import { SessionInfo } from "../components/SessionInfo";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -533,7 +533,7 @@ function TurnView({
       {isLive &&
         deltas.map(([id, d]) =>
           d.kind === "agent" ? (
-            <div key={id} className="msg agent"><Markdown text={d.text} /></div>
+            <div key={id} className="msg agent"><Markdown inThread text={d.text} /></div>
           ) : d.kind === "reasoning" ? (
             <div key={id} className="think muted">{d.text}</div>
           ) : null,
@@ -619,7 +619,7 @@ function ToolItem({ item }: { item: TurnItem }) {
       <button className="titem-h" aria-expanded={open} onClick={() => setOpen(!open)}>
         <Icon name={p.type === "webSearch" ? "search" : "tool"} size={14} /><span>{label}</span>
       </button>
-      {open && <pre className="out">{JSON.stringify(p, null, 2).slice(0, 8000)}</pre>}
+      {open && <pre className="out">{outputPreview(JSON.stringify(p, null, 2))}</pre>}
     </div>
   );
 }
@@ -682,12 +682,12 @@ function ItemView({
     case "agent_message":
       return (
         <div className="msg agent">
-          <Markdown text={p.text ?? ""} />
+          <Markdown inThread text={p.text ?? ""} />
         </div>
       );
     case "todo":
       if (p.type === "planSnapshot") return <PlanView plan={p.plan ?? []} />;
-      return <div className="msg agent"><Markdown text={p.text ?? ""} /></div>;
+      return <div className="msg agent"><Markdown inThread text={p.text ?? ""} /></div>;
     case "approval_request":
       return <ApprovalCard payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
     case "error":
