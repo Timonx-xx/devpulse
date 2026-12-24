@@ -1,3 +1,4 @@
+import { CommandBody } from "../components/CodeBlock";
 import { SessionSummary } from "../components/SessionSummary";
 import { SessionInfo } from "../components/SessionInfo";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -590,11 +591,11 @@ function ToolItem({ item }: { item: TurnItem }) {
     const failed = p.exitCode !== undefined && p.exitCode !== null && p.exitCode !== 0;
     return (
       <div className="titem">
-        <button className="titem-h" onClick={() => setOpen(!open)}>
+        <button className="titem-h" aria-expanded={open} onClick={() => setOpen(!open)}>
           <Icon name={failed ? "x" : "terminal"} size={14} className={failed ? "bad" : ""} /><code>{shortCmd(p.command)}</code>
           {p.durationMs != null && <span className="titem-m">{Math.round(p.durationMs / 100) / 10}s</span>}
         </button>
-        {open && <pre className="out">{p.aggregatedOutput || "（无输出）"}</pre>}
+        {open && <CommandBody command={p.command ?? ""} output={p.aggregatedOutput} />}
       </div>
     );
   }
@@ -615,7 +616,7 @@ function ToolItem({ item }: { item: TurnItem }) {
   const label = p.type === "mcpToolCall" ? `${p.server}.${p.tool}` : p.type === "webSearch" ? `搜索：${p.query ?? ""}` : p.type;
   return (
     <div className="titem">
-      <button className="titem-h" onClick={() => setOpen(!open)}>
+      <button className="titem-h" aria-expanded={open} onClick={() => setOpen(!open)}>
         <Icon name={p.type === "webSearch" ? "search" : "tool"} size={14} /><span>{label}</span>
       </button>
       {open && <pre className="out">{JSON.stringify(p, null, 2).slice(0, 8000)}</pre>}

@@ -1622,3 +1622,22 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .report-git details div { padding-block: 4px; border-top: 1px solid var(--sep); }
 .report-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(84px,1fr)); margin: 12px 0; padding: 10px 13px; background: var(--code); border-radius: 9px; color: var(--l2); gap: 6px; }
 .report-metrics b { display: block; font-size: 15px; color: var(--l1); font-weight: 550; }
+.thread .msg.agent { color: var(--l1); line-height: 1.75; }
+.thread .md :not(pre) > code { color: var(--accent-fg); background: var(--accent-bg); }
+.thread .md blockquote { padding: 5px 15px; border-left: 3px solid var(--accent-fg); border-radius: 0 8px 8px 0; background: var(--code); }
+.thread .md blockquote p { margin: .35em 0; }
+.thread .md table { width: fit-content; max-width: 100%; border: 1px solid var(--edge); border-radius: 9px; }
+.thread .md :is(th,td) { padding: 8px 14px; }
+.thread .md th { background: var(--fill2); color: var(--l1); font-weight: 600; }
+.thread .md tbody tr:nth-child(even) { background: var(--fill); }
+.snippet { margin: 12px 0; border: 1px solid var(--sep); background: var(--code); border-radius: 11px; overflow: hidden; }
+.snippet-head { display: flex; justify-content: space-between; align-items: center; padding: 5px 12px; font-size: 12px; color: var(--l2); background: var(--fill); }
+.snippet-head button { border: none; color: inherit; background: transparent; padding: 3px; }
+.snippet-head button:hover { color: var(--accent-fg); }
+.snippet pre { margin: 0; padding: 12px 15px; overflow: auto; line-height: 1.6; white-space: pre; max-height: 450px; }
+.snippet .hljs-keyword, .snippet .hljs-selector-tag { color: var(--g4); }
+.snippet .hljs-string, .snippet .hljs-addition { color: var(--add-fg); }
+.snippet .hljs-title, .snippet .hljs-built_in, .snippet .hljs-attr { color: var(--accent-fg); }
+.snippet .hljs-number, .snippet .hljs-literal, .snippet .hljs-variable { color: var(--warn); }
+.snippet .hljs-comment { color: var(--l2); }
+.snippet .hljs-deletion { color: var(--del-fg); }
