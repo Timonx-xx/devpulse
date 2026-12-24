@@ -969,6 +969,7 @@ impl FeishuService {
     pub async fn write_requirement_to_bitable(
         &self,
         binding_id: &str,
+        intent: (&devpulse_core::store::bitable::Operation, usize),
         item: &devpulse_core::requirements::RequirementDraftItem,
         batch_title: &str,
         source_title: &str,
@@ -1021,7 +1022,7 @@ impl FeishuService {
 
         let reporter_oid = cfg.identity.as_ref().map(|i| i.open_id.as_str());
         let reporter_name = cfg.identity.as_ref().map(|i| i.name.as_str());
-        let fields_val = devpulse_feishu::parser::build_requirement_bitable_fields(
+        let mut fields_val = devpulse_feishu::parser::build_requirement_bitable_fields(
             &hint,
             item,
             batch_title,
@@ -1034,26 +1035,82 @@ impl FeishuService {
             item.assignee_name.as_deref(),
         );
 
-        let create_url = format!(
-            "{}/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records?user_id_type=open_id",
+        let write = self
+            .lock_store()
+            .prepare_write(intent.0, intent.1, &[binding_id, &cfg.app_id, &app_token, &table_id])
+            .map_err(|e| e.to_string())?;
+        let records_url = format!(
+            "{}/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records",
             cfg.api_base
         );
-        let c_resp = self
-            .http
-            .post(&create_url)
-            .bearer_auth(&token)
-            .json(&json!({ "fields": fields_val }))
-            .send()
-            .await
-            .map_err(|e| format!("写入多维表记录失败：{e}"))?;
-        let c_json = parse_feishu_json(c_resp).await?;
-        let record_id = c_json
-            .pointer("/data/record/record_id")
-            .or_else(|| c_json.pointer("/data/record_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "飞书未返回新建记录 record_id".to_string())?
-            .to_string();
+        let mut existing = write.record.clone();
+        if write.retry && existing.is_none() {
+            let mut cursor = String::new();
+            let mut seen = HashSet::new();
+            loop {
+                let mut request = self
+                    .http
+                    .get(&records_url)
+                    .bearer_auth(&token)
+                    .query(&[("page_size", "500")]);
+                if !cursor.is_empty() {
+                    request = request.query(&[("page_token", &cursor)]);
+                }
+                let page = parse_feishu_json(request.send().await.map_err(|e| e.without_url().to_string())?).await?;
+                let rows = page
+                    .pointer("/data/items")
+                    .and_then(Value::as_array)
+                    .ok_or("无法核对已有记录")?;
+                if let Some(id) = devpulse_feishu::api::find_bitable_record(rows, &write.token)? {
+                    if existing.as_ref().is_some_and(|prev| prev != &id) {
+                        return Err("重复写入标识，请核对多维表".into());
+                    }
+                    existing = Some(id);
+                }
+                if page.pointer("/data/has_more").and_then(Value::as_bool) == Some(false) {
+                    break;
+                }
+                cursor = page
+                    .pointer("/data/page_token")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if cursor.is_empty() || !seen.insert(cursor.clone()) || seen.len() >= MAX_BITABLE_RECORD_PAGES {
+                    return Err("多维表分页不完整，未重复提交".into());
+                }
+            }
+        }
+        let record_id = if let Some(id) = existing {
+            id
+        } else {
+            let column = hint
+                .desc_field
+                .as_deref()
+                .or(hint.title_field.as_deref())
+                .unwrap_or("标题");
+            devpulse_feishu::api::mark_bitable_fields(&mut fields_val, column, &write.token)?;
+            let create_url = format!("{records_url}?user_id_type=open_id&client_token={}", write.token);
+            let c_resp = self
+                .http
+                .post(&create_url)
+                .bearer_auth(&token)
+                .json(&json!({ "fields": fields_val }))
+                .send()
+                .await
+                .map_err(|e| format!("写入多维表记录失败：{}", e.without_url()))?;
+            let c_json = parse_feishu_json(c_resp).await?;
+            let record_id = c_json
+                .pointer("/data/record/record_id")
+                .or_else(|| c_json.pointer("/data/record_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "飞书未返回新建记录 record_id".to_string())?
+                .to_string();
+            record_id
+        };
+        self.lock_store()
+            .save_write(&write, &record_id)
+            .map_err(|e| e.to_string())?;
         let record_url = build_item_source_url(
             &binding.doc_url,
             FeishuDocType::Bitable,
@@ -2076,9 +2133,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = count.clone();
+        let row = Arc::new(Mutex::new(None::<String>));
         let handle = tokio::spawn(async move {
             loop {
                 let counter = counter.clone();
+                let row = row.clone();
                 let Ok((mut s, _)) = listener.accept().await else { break };
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 16384];
@@ -2101,6 +2160,14 @@ mod tests {
                     } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock1/fields") {
                         json!({"code": 0, "data": {"items": [{"field_name": "标题"}, {"field_name": "描述"}, {"field_name": "优先级"}, {"field_name": "状态"}, {"field_name": "跟进人"}]}})
                     } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock1/records") {
+                        if first.starts_with("POST ") {
+                            let marker = path.split_once("client_token=").unwrap().1;
+                            assert!(row.lock().unwrap().replace(marker.to_string()).is_none());
+                            json!({"code":0,"data":{}})
+                        } else if let Some(marker) = row.lock().unwrap().clone() {
+                            json!({"code":0,"data":{"has_more":false,"items":[{"record_id":"rec_resume",
+                                "fields":{"描述":format!("内容\n[DevPulse:{marker}]")}}]}})
+                        } else {
                         json!({"code": 0, "data": {"has_more": false, "items": [{
                             "record_id": "rec_001",
                             "last_modified_time": 1735000000000i64,
@@ -2112,6 +2179,7 @@ mod tests {
                                 "跟进人": [{"id": "ou_test_user", "name": "测试研发"}]
                             }
                         }]}})
+                        }
                     } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock2/fields") {
                         json!({"code": 0, "data": {"items": [{"field_name": "需求名称"}, {"field_name": "说明"}, {"field_name": "状态"}, {"field_name": "跟进人"}]}})
                     } else if path.starts_with("/open-apis/bitable/v1/apps/AppMock1/tables/tblMock2/records") {
@@ -2278,6 +2346,18 @@ mod tests {
         assert!(draft.prompt.contains("table=tblMock1&record=rec_001"));
         assert!(draft.prompt.contains("弱网连点提交未做幂等拦截"));
         assert!(draft.prompt.contains(&kb_path));
+
+        // 个人模式也必须能找回已写入、未收到回执的记录，不重复 POST。
+        let item = serde_json::from_value(json!({"code":"R1","title":"个人重试"})).unwrap();
+        let (op, _) = svc
+            .lock_store()
+            .begin_confirmation(&project.project.id, None, &item)
+            .unwrap();
+        let write = || svc.write_requirement_to_bitable(&binding.id, (&op, 0), &item, "批次", "来源", None);
+        assert!(write().await.unwrap_err().contains("record_id"));
+        let recovered = write().await.unwrap();
+        assert_eq!(recovered.0, "rec_resume");
+        assert_eq!(write().await.unwrap(), recovered);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&data_dir);

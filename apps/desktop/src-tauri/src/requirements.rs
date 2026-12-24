@@ -188,8 +188,10 @@ pub fn req_merge_items(
     merge_draft_items(&items, &indices)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct ConfirmLocalReq {
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     pub project_id: String,
     pub batch_title: String,
     pub source_kind: RequirementSourceKind,
@@ -224,14 +226,27 @@ pub async fn req_confirm_local(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    if req.items.iter().any(|item| item.title.trim().is_empty()) {
+        return Err("需求条目标题不能为空".into());
+    }
+    if req.batch_title.trim().is_empty() {
+        return Err("批次标题不能为空".into());
+    }
+    let (op, saved) = store(&st)
+        .begin_confirmation(&req.project_id, req.idempotency_key.as_deref(), &req)
+        .map_err(err)?;
+    if let Some(raw) = saved {
+        return serde_json::from_str(&raw).map_err(err);
+    }
     let mut inserts = Vec::with_capacity(req.items.len());
-    for item in req.items {
+    for (ordinal, item) in req.items.into_iter().enumerate() {
         let (bid, rid, url, bstatus, berr) = if req.write_bitable
             && let Some(ref target_bid) = binding_id
         {
             match feishu_svc
                 .write_requirement_to_bitable(
                     target_bid,
+                    (&op, ordinal),
                     &item,
                     &req.batch_title,
                     &req.source_title,
@@ -240,7 +255,7 @@ pub async fn req_confirm_local(
                 .await
             {
                 Ok((rid, url)) => (Some(target_bid.clone()), Some(rid), Some(url), "written".to_string(), None),
-                Err(e) => (Some(target_bid.clone()), None, None, "failed".to_string(), Some(e)),
+                Err(e) => return Err(format!("多维表写入未确认，请保持内容不变重试，已保留进度：{e}")),
             }
         } else {
             (None, None, None, "skipped".to_string(), None)
@@ -263,7 +278,7 @@ pub async fn req_confirm_local(
     }
 
     let mut s = store(&st);
-    s.insert_confirmed_requirement_batch(ConfirmedRequirementBatchInsert {
+    s.confirm_requirement_batch(ConfirmedRequirementBatchInsert {
         project_id: req.project_id,
         title: req.batch_title,
         source_kind: req.source_kind,
@@ -273,7 +288,7 @@ pub async fn req_confirm_local(
         agent: req.agent,
         target_binding_id: binding_id,
         items: inserts,
-    })
+    }, Some(&op))
     .map_err(err)
 }
 

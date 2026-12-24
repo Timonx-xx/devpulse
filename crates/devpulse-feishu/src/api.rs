@@ -33,6 +33,62 @@ const SENT_KEPT: usize = 4096;
 
 pub type SendErrorCallback = Arc<dyn Fn(Option<(String, i64)>) + Send + Sync>;
 
+/// 记录定位符不含用户输入或凭据。没有描述列时使用标题列。
+pub fn mark_bitable_fields(fields: &mut Value, column: &str, token: &str) -> Result<(), String> {
+    let text = fields
+        .get_mut(column)
+        .and_then(|v| match v {
+            Value::String(text) => Some(text),
+            _ => None,
+        })
+        .ok_or("缺少可写的多维表文本列")?;
+    text.push_str(&format!("\n[DevPulse:{token}]"));
+    Ok(())
+}
+
+/// 飞书文本可能以字符串或富文本片段返回。只匹配完整标识，不按标题猜测。
+pub fn record_has_marker(record: &Value, matches: impl Fn(&str) -> bool) -> bool {
+    record["fields"].as_object().is_some_and(|fields| {
+        fields.values().any(|value| {
+            let joined;
+            let text = match value {
+                Value::String(t) => t.as_str(),
+                Value::Array(parts) => {
+                    joined = parts.iter().filter_map(|p| p["text"].as_str()).collect::<String>();
+                    &joined
+                }
+                _ => return false,
+            };
+            text.lines().any(|line| {
+                line.trim()
+                    .strip_prefix("[DevPulse:")
+                    .and_then(|id| id.strip_suffix(']'))
+                    .is_some_and(&matches)
+            })
+        })
+    })
+}
+
+pub fn find_bitable_record(records: &[Value], token: &str) -> Result<Option<String>, String> {
+    let mut found = None;
+    for record in records {
+        if !record["fields"].is_object() {
+            return Err("多维表记录缺少字段，无法核对".into());
+        }
+        if record_has_marker(record, |id| id == token) {
+            let id = record["record_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("匹配记录缺少 record_id")?;
+            if found.as_deref().is_some_and(|prev| prev != id) {
+                return Err("多条记录含相同写入标识，请人工核对".into());
+            }
+            found = Some(id.to_owned());
+        }
+    }
+    Ok(found)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FeishuApiError {
     #[error("飞书应用凭据无效或已失效：{0}")]
@@ -553,6 +609,10 @@ impl FeishuBotApi {
 
     /// 通用游标分页拉取器：自动沿 `has_more` + `page_token` 拉全页，带重复游标防死循环与 429 退避重试。
     async fn paginate_items(&self, base_path: &str, max_pages: usize) -> Result<Vec<Value>, FeishuApiError> {
+        self.read_pages(base_path, max_pages, false).await
+    }
+
+    async fn read_pages(&self, base_path: &str, max_pages: usize, strict: bool) -> Result<Vec<Value>, FeishuApiError> {
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
         let mut seen_tokens = std::collections::HashSet::<String>::new();
@@ -572,6 +632,9 @@ impl FeishuBotApi {
                 }
                 Err(e) => return Err(e),
             };
+            if strict && (!v["items"].is_array() || !v["has_more"].is_boolean()) {
+                return Err(FeishuApiError::Other("核对记录时分页响应不完整".into()));
+            }
             if let Some(items) = v.get("items").and_then(Value::as_array) {
                 all.extend(items.iter().cloned());
             }
@@ -586,9 +649,15 @@ impl FeishuBotApi {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
             else {
+                if strict {
+                    return Err(FeishuApiError::Other("核对记录时缺少分页游标".into()));
+                }
                 break;
             };
             if !seen_tokens.insert(next_tok.clone()) || page + 1 >= max_pages {
+                if strict {
+                    return Err(FeishuApiError::Other("核对记录时分页未完成".into()));
+                }
                 break;
             }
             page_token = Some(next_tok);
@@ -640,12 +709,33 @@ impl FeishuBotApi {
         &self,
         app_token: &str,
         table_id: &str,
-        fields: Value,
+        mut fields: Value,
+        column: &str,
+        write: &devpulse_core::store::bitable::Write,
     ) -> Result<String, FeishuApiError> {
+        if let Some(id) = &write.record {
+            return Ok(id.clone());
+        }
+        if write.retry {
+            let path = format!(
+                "/open-apis/bitable/v1/apps/{}/tables/{}/records?page_size=500",
+                url_encode_seg(app_token),
+                url_encode_seg(table_id)
+            );
+            let records = self
+                .read_pages(&path, 100, true)
+                .await
+                .map_err(|e| FeishuApiError::Other(format!("无法核对已写记录：{e}")))?;
+            if let Some(id) = find_bitable_record(&records, &write.token).map_err(FeishuApiError::Other)? {
+                return Ok(id);
+            }
+        }
+        mark_bitable_fields(&mut fields, column, &write.token).map_err(FeishuApiError::Other)?;
         let path = format!(
-            "/open-apis/bitable/v1/apps/{}/tables/{}/records?user_id_type=open_id",
+            "/open-apis/bitable/v1/apps/{}/tables/{}/records?user_id_type=open_id&client_token={}",
             url_encode_seg(app_token),
-            url_encode_seg(table_id)
+            url_encode_seg(table_id),
+            write.token
         );
         let v = self
             .call_json(reqwest::Method::POST, &path, Some(json!({ "fields": fields })))
@@ -881,6 +971,19 @@ mod tests {
         routing::{get, patch, post},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn marker_recovery_rejects_duplicates_and_ignores_similar_titles() {
+        let rows = json!([
+            {"record_id":"other","fields":{"标题":"同名 [DevPulse:t2]"}},
+            {"record_id":"found","fields":{"描述":[{"text":"同名\n[DevPulse:"},{"text":"t]"}]}},
+            {"record_id":"duplicate","fields":{"描述":"[DevPulse:t]"}}
+        ]);
+        let rows = rows.as_array().unwrap();
+        assert!(find_bitable_record(&rows[..1], "t").unwrap().is_none());
+        assert_eq!(find_bitable_record(&rows[..2], "t").unwrap().as_deref(), Some("found"));
+        assert!(find_bitable_record(rows, "t").is_err());
+    }
 
     #[tokio::test]
     async fn refreshes_expired_token_once_and_sends_and_updates_card() {

@@ -1382,6 +1382,7 @@ export const api = {
   reqMergeItems: (items: RequirementDraftItem[], indices: number[]) =>
     invoke<RequirementDraftItem[]>("req_merge_items", { items, indices }),
   reqConfirmLocal: (req: {
+    idempotency_key?: string;
     project_id: string;
     batch_title: string;
     source_kind: RequirementSourceKind;

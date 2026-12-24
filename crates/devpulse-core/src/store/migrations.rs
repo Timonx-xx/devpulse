@@ -364,4 +364,6 @@ ALTER TABLE turn_usage ADD COLUMN last_context INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE turn_usage ADD COLUMN peak_context INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE turn_usage ADD COLUMN context_window INTEGER;
 "#,
+    // 0012 —— 飞书写入意图与逐条回执，仅本机使用
+    super::bitable::SCHEMA,
 ];

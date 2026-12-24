@@ -1039,26 +1039,37 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         return;
     }
 
-    // 幂等去重
-    {
-        let db = hub.db();
-        let dedup_id = if !msg.event_id.is_empty() {
-            msg.event_id.as_str()
-        } else {
-            msg.message_id.as_str()
-        };
-        let inserted = db
-            .execute(
-                "INSERT OR IGNORE INTO feishu_webhook_events(event_id,event_type,doc_token,received_at) VALUES (?1,'im.message.receive_v1',?2,?3)",
-                params![dedup_id, msg.message_id, now_ms()],
+    let trimmed = msg.text.trim();
+    let dedup_id = if !msg.event_id.is_empty() {
+        &msg.event_id
+    } else {
+        &msg.message_id
+    };
+    let mark_received = || {
+        hub.db().execute(
+        "INSERT OR IGNORE INTO feishu_webhook_events(event_id,event_type,doc_token,received_at) VALUES (?1,'im.message.receive_v1',?2,?3)",
+        params![dedup_id, msg.message_id, now_ms()],
+    ).unwrap_or(0)
+    };
+    // 提单有独立的持久化意图，成功后再确认事件，允许中断后重投。
+    if let Some(intake) = crate::feishu_sync::parse_intake_command(trimmed) {
+        let seen = hub
+            .db()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM feishu_webhook_events WHERE event_id=?1)",
+                [dedup_id],
+                |r| r.get::<_, bool>(0),
             )
-            .unwrap_or(0);
-        if inserted == 0 {
-            return;
+            .unwrap_or(true);
+        if !seen && handle_intake_message(hub, api, &msg, &intake).await {
+            mark_received();
         }
+        return;
+    }
+    if mark_received() == 0 {
+        return;
     }
 
-    let trimmed = msg.text.trim();
     let lower = trimmed.to_ascii_lowercase();
     if matches!(lower.as_str(), "/help" | "help" | "帮助") {
         let card = CardOut {
@@ -1076,12 +1087,6 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
             ..Default::default()
         };
         let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
-        return;
-    }
-
-    // M3 非开发提单流：优先于成员身份校验，产品/测试/运营无需 DevPulse 账号即可提单入飞书多维表与待认领池
-    if let Some(intake) = crate::feishu_sync::parse_intake_command(trimmed) {
-        handle_intake_message(hub, api, &msg, &intake).await;
         return;
     }
 
@@ -1295,7 +1300,7 @@ async fn handle_intake_message(
     api: &FeishuBotApi,
     msg: &InboundMessage,
     intake: &crate::feishu_sync::ParsedIntake,
-) {
+) -> bool {
     let reporter_name = msg
         .sender_name
         .as_deref()
@@ -1318,6 +1323,11 @@ async fn handle_intake_message(
         hub,
         api,
         intake,
+        if msg.message_id.is_empty() {
+            &msg.event_id
+        } else {
+            &msg.message_id
+        },
         &msg.sender_open_id,
         &reporter_name,
         assignee_oid,
@@ -1422,8 +1432,10 @@ async fn handle_intake_message(
                 ..Default::default()
             };
             let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+            return false;
         }
     }
+    true
 }
 
 pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {

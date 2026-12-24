@@ -10,6 +10,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use devpulse_core::feishu::{FeishuBinding, FeishuDocKind, FeishuDocType, FeishuItemSource, build_item_source_url, parse_feishu_url};
+use devpulse_core::store::bitable::Operation;
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_core::requirements::{
     RequirementDispatchMode, RequirementDraftItem, RequirementSourceKind, format_requirement_body, normalize_priority,
@@ -73,11 +74,14 @@ CREATE INDEX IF NOT EXISTS idx_hub_req_items_project ON hub_requirement_items(pr
 "#;
 
 pub fn ensure_requirement_migrations(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(devpulse_core::store::bitable::SCHEMA)?;
     conn.execute_batch(HUB_REQUIREMENTS_SCHEMA)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 pub struct DispatchRequirementsReq {
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     pub batch_title: String,
     pub source_kind: RequirementSourceKind,
     pub source_title: String,
@@ -165,7 +169,8 @@ pub(crate) async fn dispatch_requirements_with_api(
     }
 
     // 阶段 1：鉴权、校验项目权限、定向接收人资格与可选飞书多维表绑定（不持锁跑网络 IO）
-    let (user, reporter_open_id, target_binding, mut prepared) = {
+    let payload = serde_json::to_value(&req).map_err(|_| bad("需求内容无法编码"))?;
+    let (user, reporter_open_id, target_binding, mut prepared, operation) = {
         let db = hub.db();
         let u = hub.auth_db(&db, headers)?;
         if !projects::can_access_project(&db, &u.id, project_id)? {
@@ -275,7 +280,17 @@ pub(crate) async fn dispatch_requirements_with_api(
             None
         };
 
-        (u, reporter_oid, binding, prepared)
+        let (op, reply) = Operation::begin(
+            &db,
+            &["dispatch", project_id, &u.id],
+            req.idempotency_key.as_deref(),
+            &payload,
+        )
+        .map_err(operation_error)?;
+        if let Some(raw) = reply {
+            return Ok(Json(serde_json::from_str(&raw).map_err(|_| bad("无法读取已提交批次"))?));
+        }
+        (u, reporter_oid, binding, prepared, op)
     };
 
     // 阶段 2：按需写入飞书多维表（每条记录独立容错，权限不足降级为 readonly_fallback，不阻塞胶囊创建）
@@ -310,8 +325,14 @@ pub(crate) async fn dispatch_requirements_with_api(
         }
     }
 
+    if bitable_target.is_none() && operation.started(&hub.db())? {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "原多维表暂不可用，请恢复绑定后重试，已保留写入进度".into(),
+        ));
+    }
     if let (Some(api), Some(target)) = (api, bitable_target.as_ref()) {
-        for p in &mut prepared {
+        for (ordinal, p) in prepared.iter_mut().enumerate() {
             let status_label = match p.dispatch_mode {
                 RequirementDispatchMode::Directed => "待处理",
                 RequirementDispatchMode::Pool => "待认领",
@@ -328,11 +349,25 @@ pub(crate) async fn dispatch_requirements_with_api(
                 p.assignee_open_id.as_deref(),
                 p.assignee_name.as_deref(),
             );
+            let write = operation
+                .prepare(
+                    &hub.db(),
+                    ordinal,
+                    &[api.app_id(), &target.binding.id, &target.app_token, &target.table_id],
+                )
+                .map_err(operation_error)?;
+            let column = target
+                .hint
+                .desc_field
+                .as_deref()
+                .or(target.hint.title_field.as_deref())
+                .unwrap_or("标题");
             match api
-                .create_bitable_record(&target.app_token, &target.table_id, fields)
+                .create_bitable_record(&target.app_token, &target.table_id, fields, column, &write)
                 .await
             {
                 Ok(rid) => {
+                    write.save(&hub.db(), &rid).map_err(operation_error)?;
                     let ext_id = format!("{}:{rid}", target.table_id);
                     let url = build_item_source_url(
                         &target.binding.doc_url,
@@ -351,8 +386,10 @@ pub(crate) async fn dispatch_requirements_with_api(
                     p.bitable_error = Some(format!("飞书应用缺少多维表写权限（已降级仅发胶囊）：{e}"));
                 }
                 Err(e) => {
-                    p.bitable_status = "failed".into();
-                    p.bitable_error = Some(format!("写入飞书多维表失败：{e}"));
+                    return Err(ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        format!("多维表写入未确认，请保持内容不变重试，已保留进度：{e}"),
+                    ));
                 }
             }
         }
@@ -364,7 +401,7 @@ pub(crate) async fn dispatch_requirements_with_api(
     let mut user_notifications: Vec<(String, i64)> = Vec::new();
     let target_binding_id = bitable_target.as_ref().map(|t| t.binding.id.clone());
 
-    let response_items: Vec<Value> = {
+    let response = {
         let mut conn = hub.db();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
@@ -551,8 +588,40 @@ pub(crate) async fn dispatch_requirements_with_api(
             }));
         }
 
+        let written_bitable = prepared.iter().filter(|p| p.bitable_status == "written").count();
+        let directed_count = prepared
+            .iter()
+            .filter(|p| p.dispatch_mode == RequirementDispatchMode::Directed && p.assignee_user_id.is_some())
+            .count();
+        let pool_count = prepared.len().saturating_sub(directed_count);
+
+        let response = json!({
+            "batch": {
+                "id": batch_id,
+                "project_id": project_id,
+                "title": batch_title,
+                "source_kind": req.source_kind.as_str(),
+                "source_title": source_title,
+                "source_url": source_url,
+                "binding_id": target_binding_id,
+                "created_by": user.id,
+                "created_by_name": user.display_name,
+                "confirmed_at": now,
+                "created_at": now,
+                "updated_at": now,
+                "items": out_items,
+            },
+            "summary": {
+                "total": prepared.len(),
+                "directed": directed_count,
+                "pool": pool_count,
+                "bitable_written": written_bitable,
+                "bitable_notice": bitable_notice,
+            }
+        });
+        operation.finish(&tx, &response).map_err(operation_error)?;
         tx.commit()?;
-        out_items
+        response
     };
 
     for (uid, seq) in user_notifications {
@@ -561,37 +630,14 @@ pub(crate) async fn dispatch_requirements_with_api(
     hub.stream
         .notify_projects(vec![project_id.to_string()], "capsules.updated", &user.id);
 
-    let written_bitable = prepared.iter().filter(|p| p.bitable_status == "written").count();
-    let directed_count = prepared
-        .iter()
-        .filter(|p| p.dispatch_mode == RequirementDispatchMode::Directed && p.assignee_user_id.is_some())
-        .count();
-    let pool_count = prepared.len().saturating_sub(directed_count);
+    Ok(Json(response))
+}
 
-    Ok(Json(json!({
-        "batch": {
-            "id": batch_id,
-            "project_id": project_id,
-            "title": batch_title,
-            "source_kind": req.source_kind.as_str(),
-            "source_title": source_title,
-            "source_url": source_url,
-            "binding_id": target_binding_id,
-            "created_by": user.id,
-            "created_by_name": user.display_name,
-            "confirmed_at": now,
-            "created_at": now,
-            "updated_at": now,
-            "items": response_items,
-        },
-        "summary": {
-            "total": prepared.len(),
-            "directed": directed_count,
-            "pool": pool_count,
-            "bitable_written": written_bitable,
-            "bitable_notice": bitable_notice,
-        }
-    })))
+fn operation_error(e: devpulse_core::StoreError) -> ApiError {
+    match e {
+        devpulse_core::StoreError::Invalid(msg) => ApiError(StatusCode::CONFLICT, msg),
+        _ => ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("无法保存分发进度：{e}")),
+    }
 }
 
 async fn resolve_bitable_target(
@@ -1042,6 +1088,7 @@ mod tests {
         let created_records: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let updated_records: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let cr_srv = created_records.clone();
+        let list_srv = created_records.clone();
         let ur_srv = updated_records.clone();
 
         let mock_feishu = Router::new()
@@ -1075,13 +1122,26 @@ mod tests {
             )
             .route(
                 "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records",
-                post(move |Json(body): Json<Value>| {
+                post(move |axum::extract::Query(query): axum::extract::Query<HashMap<String,String>>, Json(body): Json<Value>| {
+                    assert_eq!(uuid::Uuid::parse_str(&query["client_token"]).unwrap().get_version_num(), 4);
+                    assert!(body["fields"]["描述"].as_str().unwrap().contains(&query["client_token"]));
                     let cr_srv = cr_srv.clone();
                     async move {
                         let mut g = cr_srv.lock().unwrap();
                         let idx = g.len() + 1;
                         g.push(body);
+                        // 第二行飞书已落库，但响应中丢失 record_id。
+                        if idx == 2 { return Json(json!({"code":0,"data":{}})); }
                         Json(json!({"code": 0, "data": {"record": {"record_id": format!("rec_req_{idx}")}}}))
+                    }
+                }).get(move |axum::extract::Query(query): axum::extract::Query<HashMap<String,String>>| {
+                    let rows = list_srv.clone();
+                    async move {
+                        let next = query.contains_key("page_token");
+                        let index = usize::from(next);
+                        let fields = rows.lock().unwrap()[index]["fields"].clone();
+                        Json(json!({"code":0,"data":{"items":[{"record_id":format!("rec_req_{}",index+1),"fields":fields}],
+                            "has_more":!next, "page_token":"next"}}))
                     }
                 }),
             )
@@ -1107,6 +1167,7 @@ mod tests {
             &h_out,
             &pid,
             DispatchRequirementsReq {
+                idempotency_key: None,
                 batch_title: "越权批次".into(),
                 source_kind: RequirementSourceKind::LocalFile,
                 source_title: "prd.md".into(),
@@ -1136,55 +1197,109 @@ mod tests {
         assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
 
         // 正常分发：REQ-01 定向给爱丽丝，REQ-02 进入项目待认领池
-        let Json(res) = dispatch_requirements_with_api(
-            &hub,
-            &h_pm,
-            &pid,
-            DispatchRequirementsReq {
-                batch_title: "需求流程①拆解批次".into(),
-                source_kind: RequirementSourceKind::LocalFile,
-                source_title: "prd-v2.md".into(),
-                source_url: None,
-                binding_id: Some("bind_req".into()),
-                write_bitable: true,
-                writeback_enabled: true,
-                items: vec![
-                    RequirementDraftItem {
-                        code: "REQ-01".into(),
-                        title: "本机只读拆解".into(),
-                        description: "使用本机 Agent 拆解".into(),
-                        acceptance_criteria: vec!["不上传原文到 Hub".into()],
-                        source_quote: "拆解在本机执行，原文与代码不上传 hub".into(),
-                        source_anchor: Some("§1".into()),
-                        suggested_end: "桌面端".into(),
-                        suggested_module: "requirements".into(),
-                        priority: "P0".into(),
-                        dispatch_mode: RequirementDispatchMode::Directed,
-                        assignee_user_id: Some("alice".into()),
-                        assignee_name: Some("爱丽丝".into()),
-                        assignee_open_id: None,
-                    },
-                    RequirementDraftItem {
-                        code: "REQ-02".into(),
-                        title: "多维表状态回写".into(),
-                        description: "认领与完成自动回写".into(),
-                        acceptance_criteria: vec!["认领回写处理中".into(), "完成回写待验收".into()],
-                        source_quote: "映射为定向胶囊或待认领池、状态回写".into(),
-                        source_anchor: Some("§2".into()),
-                        suggested_end: "Hub 后端".into(),
-                        suggested_module: "feishu_sync".into(),
-                        priority: "P1".into(),
-                        dispatch_mode: RequirementDispatchMode::Pool,
-                        assignee_user_id: None,
-                        assignee_name: None,
-                        assignee_open_id: None,
-                    },
-                ],
-            },
-            Some(&api),
-        )
-        .await
-        .unwrap();
+        let request = DispatchRequirementsReq {
+            idempotency_key: Some("dispatch-replay".into()),
+            batch_title: "需求流程①拆解批次".into(),
+            source_kind: RequirementSourceKind::LocalFile,
+            source_title: "prd-v2.md".into(),
+            source_url: None,
+            binding_id: Some("bind_req".into()),
+            write_bitable: true,
+            writeback_enabled: true,
+            items: vec![
+                RequirementDraftItem {
+                    code: "REQ-01".into(),
+                    title: "本机只读拆解".into(),
+                    description: "使用本机 Agent 拆解".into(),
+                    acceptance_criteria: vec!["不上传原文到 Hub".into()],
+                    source_quote: "拆解在本机执行，原文与代码不上传 hub".into(),
+                    source_anchor: Some("§1".into()),
+                    suggested_end: "桌面端".into(),
+                    suggested_module: "requirements".into(),
+                    priority: "P0".into(),
+                    dispatch_mode: RequirementDispatchMode::Directed,
+                    assignee_user_id: Some("alice".into()),
+                    assignee_name: Some("爱丽丝".into()),
+                    assignee_open_id: None,
+                },
+                RequirementDraftItem {
+                    code: "REQ-02".into(),
+                    title: "多维表状态回写".into(),
+                    description: "认领与完成自动回写".into(),
+                    acceptance_criteria: vec!["认领回写处理中".into(), "完成回写待验收".into()],
+                    source_quote: "映射为定向胶囊或待认领池、状态回写".into(),
+                    source_anchor: Some("§2".into()),
+                    suggested_end: "Hub 后端".into(),
+                    suggested_module: "feishu_sync".into(),
+                    priority: "P1".into(),
+                    dispatch_mode: RequirementDispatchMode::Pool,
+                    assignee_user_id: None,
+                    assignee_name: None,
+                    assignee_open_id: None,
+                },
+            ],
+        };
+        let send = || dispatch_requirements_with_api(&hub, &h_pm, &pid, request.clone(), Some(&api));
+        let (first, concurrent) = tokio::join!(send(), send());
+        assert_eq!(first.unwrap_err().0, StatusCode::BAD_GATEWAY);
+        assert_eq!(concurrent.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(created_records.lock().unwrap().len(), 2);
+        assert_eq!(
+            hub.db()
+                .query_row(
+                    "SELECT count(*) FROM bitable_writes WHERE record_id IS NOT NULL",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        let binding = feishu_sync::load_binding(&hub.db(), "bind_req").unwrap().unwrap();
+        let polled = feishu_sync::sync_binding_with_api(&hub, &binding, &api).await.unwrap();
+        assert_eq!(
+            polled.created_directed + polled.created_pool,
+            0,
+            "轮询不得抢占尚未提交的记录"
+        );
+        // 恢复丢失的第二条回执后再注入 SQLite 事务失败，第三次无需访问多维表记录。
+        hub.db()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_once BEFORE INSERT ON hub_requirement_items
+            BEGIN SELECT RAISE(ABORT,'failure after external write'); END;",
+            )
+            .unwrap();
+        assert_eq!(send().await.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            hub.db()
+                .query_row("SELECT count(*) FROM capsules", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        hub.db().execute_batch("DROP TRIGGER fail_once").unwrap();
+        let Json(res) = send().await.unwrap();
+        assert_eq!(send().await.unwrap().0, res);
+        assert_eq!(
+            hub.db()
+                .query_row("SELECT count(*) FROM hub_requirement_batches", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            hub.db()
+                .query_row("SELECT count(*) FROM capsules", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let mut changed = request.clone();
+        changed.batch_title = "其他内容".into();
+        assert_eq!(
+            dispatch_requirements_with_api(&hub, &h_pm, &pid, changed, Some(&api))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
 
         assert_eq!(res["summary"]["total"], 2);
         assert_eq!(res["summary"]["directed"], 1);
@@ -1321,6 +1436,7 @@ mod tests {
             &h_pm,
             &pid,
             DispatchRequirementsReq {
+                idempotency_key: None,
                 batch_title: "只读降级测试".into(),
                 source_kind: RequirementSourceKind::FeishuDoc,
                 source_title: "需求PRD".into(),

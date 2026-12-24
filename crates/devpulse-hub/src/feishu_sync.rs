@@ -628,10 +628,24 @@ async fn fetch_binding_source_items(
                     .iter()
                     .filter_map(|f| f.get("field_name").and_then(Value::as_str).map(str::to_string))
                     .collect();
-                let records = api
+                let mut records = api
                     .list_bitable_records(&token, &tid)
                     .await
                     .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("读取多维表记录失败：{e}")))?;
+                // 分发事务提交之前，由发起方负责创建胶囊，轮询不得抢占 source_ref。
+                let pending = {
+                    let db = hub.db();
+                    let mut stmt = db.prepare(
+                        "SELECT client_token FROM bitable_writes JOIN bitable_operations USING(operation)
+                        WHERE response IS NULL",
+                    )?;
+                    stmt.query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<HashSet<_>, _>>()?
+                };
+                if !pending.is_empty() {
+                    records
+                        .retain(|record| !devpulse_feishu::api::record_has_marker(record, |id| pending.contains(id)));
+                }
                 let mut unresolved = HashSet::new();
                 harvest_bitable_users(&records, &mut user_names, &mut unresolved);
                 let parsed_items = parse_hub_bitable_records(
@@ -1488,7 +1502,7 @@ pub fn parse_intake_command(raw: &str) -> Option<ParsedIntake> {
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct IntakeOutcome {
     pub capsule_id: String,
     pub capsule_no: i64,
@@ -1513,6 +1527,7 @@ pub async fn create_intake_from_feishu(
     hub: &Hub,
     api: &FeishuBotApi,
     parsed: &ParsedIntake,
+    message_id: &str,
     reporter_open_id: &str,
     reporter_name: &str,
     assignee_open_id: Option<&str>,
@@ -1522,6 +1537,17 @@ pub async fn create_intake_from_feishu(
         return Err(IntakeError::MissingDescription);
     }
 
+    let fail = |e: devpulse_core::StoreError| IntakeError::Failed(e.to_string());
+    let (operation, previous) = devpulse_core::store::bitable::Operation::begin(
+        &hub.db(),
+        &["intake", reporter_open_id],
+        Some(message_id),
+        &(&parsed.project_hint, parsed.kind_hint, &parsed.text, assignee_open_id),
+    )
+    .map_err(fail)?;
+    if let Some(raw) = previous {
+        return serde_json::from_str(&raw).map_err(|e| IntakeError::Failed(e.to_string()));
+    }
     let (project_id, project_name, binding) = {
         let db = hub.db();
         let (pid, pname) = if let Some(ref hint) = parsed.project_hint {
@@ -1652,6 +1678,7 @@ pub async fn create_intake_from_feishu(
 
     let mut fields = Map::new();
     let title_col = hint.title_field.unwrap_or_else(|| "标题".into());
+    let marker_column = hint.desc_field.clone().unwrap_or_else(|| title_col.clone());
     fields.insert(title_col, json!(title));
     if let Some(desc_col) = hint.desc_field {
         fields.insert(desc_col, json!(description));
@@ -1676,8 +1703,15 @@ pub async fn create_intake_from_feishu(
         }
     }
 
+    let write = operation
+        .prepare(
+            &hub.db(),
+            0,
+            &[&project_id, api.app_id(), &binding.id, &app_token, &table_id],
+        )
+        .map_err(fail)?;
     let record_id = match api
-        .create_bitable_record(&app_token, &table_id, Value::Object(fields))
+        .create_bitable_record(&app_token, &table_id, Value::Object(fields), &marker_column, &write)
         .await
     {
         Ok(rid) => rid,
@@ -1690,6 +1724,7 @@ pub async fn create_intake_from_feishu(
         Err(e) => return Err(IntakeError::Failed(format!("写入飞书多维表失败：{e}"))),
     };
 
+    write.save(&hub.db(), &record_id).map_err(fail)?;
     let ext_id = format!("{table_id}:{record_id}");
     let source_url = build_item_source_url(
         &binding.doc_url,
@@ -1762,14 +1797,16 @@ pub async fn create_intake_from_feishu(
         .flatten()
     };
 
-    Ok(IntakeOutcome {
+    let outcome = IntakeOutcome {
         capsule_id,
         capsule_no,
         project_name,
         assigned_to_name,
         source_url,
         title,
-    })
+    };
+    operation.finish(&hub.db(), &outcome).map_err(fail)?;
+    Ok(outcome)
 }
 
 fn list_active_project_slugs(db: &Connection) -> Vec<String> {
@@ -2241,6 +2278,7 @@ mod tests {
             other_mentions: vec![],
             create_time_ms: now_ms(),
         };
+        crate::feishu_bot::handle_hub_message_for_test(&hub, &api, non_dev_msg.clone()).await;
         crate::feishu_bot::handle_hub_message_for_test(&hub, &api, non_dev_msg).await;
 
         // 验证先写入飞书多维表
@@ -2304,7 +2342,7 @@ mod tests {
         // 5. 只读应用权限降级：返回收集表链接（ReadOnlyFallback）
         readonly_mode.store(true, std::sync::atomic::Ordering::SeqCst);
         let ro_intake = parse_intake_command("#pay 提单 测试只读降级").unwrap();
-        let err = create_intake_from_feishu(&hub, &api, &ro_intake, "ou_pm_2", "测试同学", None, None)
+        let err = create_intake_from_feishu(&hub, &api, &ro_intake, "msg-ro_intake", "ou_pm_2", "测试同学", None, None)
             .await
             .unwrap_err();
         match err {
@@ -2379,7 +2417,7 @@ mod tests {
         assert!(unhinted.project_hint.is_none());
 
         // 1. 即使 #default 是唯一绑定飞书表的活跃项目且用户有其历史，未指定项目也绝不落入 #default
-        let err1 = create_intake_from_feishu(&hub, &api, &unhinted, "ou_alice", "爱丽丝", None, None)
+        let err1 = create_intake_from_feishu(&hub, &api, &unhinted, "msg-unhinted", "ou_alice", "爱丽丝", None, None)
             .await
             .unwrap_err();
         match err1 {
@@ -2409,7 +2447,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let err2 = create_intake_from_feishu(&hub, &api, &unhinted, "ou_alice", "爱丽丝", None, None)
+        let err2 = create_intake_from_feishu(&hub, &api, &unhinted, "msg-unhinted", "ou_alice", "爱丽丝", None, None)
             .await
             .unwrap_err();
         match err2 {
@@ -2429,7 +2467,7 @@ mod tests {
                 [now + 10],
             )
             .unwrap();
-        let outcome = create_intake_from_feishu(&hub, &api, &unhinted, "ou_alice", "爱丽丝", None, None)
+        let outcome = create_intake_from_feishu(&hub, &api, &unhinted, "msg-unhinted", "ou_alice", "爱丽丝", None, None)
             .await
             .unwrap();
         assert_eq!(outcome.project_name, "商城系统");

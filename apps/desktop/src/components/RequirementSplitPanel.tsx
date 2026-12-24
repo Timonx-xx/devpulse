@@ -1,3 +1,4 @@
+import { confirmOnce } from "../requirementSubmission";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -586,21 +587,17 @@ export function RequirementSplitPanel({
     try {
       const finalBatchTitle = batchTitle.trim() || `${doc.source_title} · 需求拆解`;
       if (isTeam && hubProjectId && spaceId) {
-        const res = await api.hub(
-          "POST",
-          `/api/projects/${hubProjectId}/requirements/dispatch`,
-          {
-            batch_title: finalBatchTitle,
-            source_kind: doc.source_kind,
-            source_title: doc.source_title,
-            source_url: doc.source_url,
-            binding_id: writeBitable && targetBindingId ? targetBindingId : null,
-            write_bitable: writeBitable && Boolean(targetBindingId),
-            writeback_enabled: writebackEnabled,
-            items: cleanItems,
-          },
-          spaceId,
-        );
+        const path = `/api/projects/${hubProjectId}/requirements/dispatch`;
+        const res = await confirmOnce([spaceId, path], {
+          batch_title: finalBatchTitle,
+          source_kind: doc.source_kind,
+          source_title: doc.source_title,
+          source_url: doc.source_url,
+          binding_id: writeBitable && targetBindingId ? targetBindingId : null,
+          write_bitable: writeBitable && Boolean(targetBindingId),
+          writeback_enabled: writebackEnabled,
+          items: cleanItems,
+        }, (body) => api.hub("POST", path, body, spaceId));
         setLastDispatchSummary(res.summary);
         setStage("dispatched");
         setPanelTab("batches");
@@ -610,7 +607,7 @@ export function RequirementSplitPanel({
           "success",
         );
       } else {
-        const batch = await api.reqConfirmLocal({
+        const batch = await confirmOnce(["local", projectId], {
           project_id: projectId,
           batch_title: finalBatchTitle,
           source_kind: doc.source_kind,
@@ -621,7 +618,7 @@ export function RequirementSplitPanel({
           target_binding_id: writeBitable && targetBindingId ? targetBindingId : null,
           write_bitable: writeBitable && Boolean(targetBindingId),
           items: cleanItems,
-        });
+        }, api.reqConfirmLocal);
         const written = batch.items.filter((i) => i.bitable_status === "written").length;
         setLastDispatchSummary({
           total: batch.items.length,

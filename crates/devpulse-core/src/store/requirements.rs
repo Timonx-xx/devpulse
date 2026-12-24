@@ -64,6 +64,14 @@ impl Store {
         &mut self,
         input: ConfirmedRequirementBatchInsert,
     ) -> Result<RequirementBatch> {
+        self.confirm_requirement_batch(input, None)
+    }
+
+    pub fn confirm_requirement_batch(
+        &mut self,
+        input: ConfirmedRequirementBatchInsert,
+        operation: Option<&super::bitable::Operation>,
+    ) -> Result<RequirementBatch> {
         let _ = self.get_project(&input.project_id)?;
         let title = input.title.trim();
         if title.is_empty() {
@@ -148,9 +156,7 @@ impl Store {
             let rec = tx.query_row(&format!("{ITEM_SELECT} WHERE id=?1"), [&item_id], item_from_row)?;
             records.push(rec);
         }
-        tx.commit()?;
-
-        Ok(RequirementBatch {
+        let batch = RequirementBatch {
             id: batch_id,
             project_id: input.project_id,
             title: title.to_string(),
@@ -164,7 +170,12 @@ impl Store {
             created_at: now,
             updated_at: now,
             items: records,
-        })
+        };
+        if let Some(op) = operation {
+            op.finish(&tx, &batch)?;
+        }
+        tx.commit()?;
+        Ok(batch)
     }
 
     /// 列出指定项目的已确认需求拆解批次（按确认时间倒序）。
@@ -259,8 +270,9 @@ mod tests {
         let pid = p.project.id.clone();
         assert!(s.list_requirement_batches(&pid).unwrap().is_empty());
 
+        let (operation, _) = s.begin_confirmation(&pid, Some("submit"), &"payload").unwrap();
         let batch = s
-            .insert_confirmed_requirement_batch(ConfirmedRequirementBatchInsert {
+            .confirm_requirement_batch(ConfirmedRequirementBatchInsert {
                 project_id: pid.clone(),
                 title: "需求流程①拆解".into(),
                 source_kind: RequirementSourceKind::LocalFile,
@@ -294,8 +306,14 @@ mod tests {
                     capsule_no: None,
                     status: "open".into(),
                 }],
-            })
+            },Some(&operation))
             .unwrap();
+        drop(operation);
+        let (_, reply) = s.begin_confirmation(&pid, Some("submit"), &"payload").unwrap();
+        assert_eq!(
+            serde_json::from_str::<RequirementBatch>(&reply.unwrap()).unwrap(),
+            batch
+        );
         assert_eq!(batch.items.len(), 1);
         assert_eq!(batch.items[0].code, "REQ-01");
         assert_eq!(batch.items[0].acceptance_criteria.len(), 2);
