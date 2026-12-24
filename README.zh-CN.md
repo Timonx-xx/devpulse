@@ -99,6 +99,8 @@
 
 ### 方式一：下载安装包（macOS & Windows）
 
+第一次安装按 [首装引导](docs/getting-started.md) 做即可（含 Windows SmartScreen 放行、选择 ChatGPT / Gemini / Grok / OpenCode、邀请码加入团队、飞书扫码与可用范围发布）。
+
 前往 [**GitHub Releases**](https://github.com/Timonx-xx/devpulse/releases) 下载对应平台安装包：
 
 - **macOS**：`DevPulse_<版本>_aarch64.dmg`（Apple Silicon）或 `DevPulse_<版本>_x64.dmg`（Intel）。
@@ -236,6 +238,7 @@ docker run -d \
 
 ### 进阶文档
 
+- [`docs/getting-started.md`](docs/getting-started.md) — 首装引导：下载安装、SmartScreen 放行、选择 Agent、邀请码加入团队、飞书扫码与可用范围
 - [`docs/overview.md`](docs/overview.md) — 一分钟项目速览与当前能力现状
 - [`docs/build-and-release.md`](docs/build-and-release.md) — macOS 打包、Windows 交叉编译（`cargo-xwin`）与 Hub 编译说明
 - [`docs/knowledge-base.md`](docs/knowledge-base.md) — 项目知识库文件头约定、`covers` 代码保鲜规则与派活注入机制

@@ -101,6 +101,8 @@ Every machine running the DevPulse desktop workbench needs:
 
 ### Option A: Prebuilt Installers (macOS & Windows)
 
+First-time setup (SmartScreen, picking ChatGPT / Gemini / Grok / OpenCode, invite codes, and Feishu binding) is in the Chinese guide: [docs/getting-started.md](docs/getting-started.md).
+
 Download the latest installer from [**GitHub Releases**](https://github.com/Timonx-xx/devpulse/releases):
 
 - **macOS**: `DevPulse_<version>_aarch64.dmg` (Apple Silicon) or `DevPulse_<version>_x64.dmg` (Intel).
@@ -238,6 +240,7 @@ For conflict resolution rules and device recovery steps, see [`docs/github-sync.
 
 ### Documentation
 
+- [`docs/getting-started.md`](docs/getting-started.md) — First-run guide (Chinese): install, SmartScreen, agent choice, team invite code, Feishu QR and availability scope
 - [`docs/overview.md`](docs/overview.md) — 1-minute architectural overview & current status
 - [`docs/build-and-release.md`](docs/build-and-release.md) — macOS packaging, Windows cross-compilation (`cargo-xwin`), and Hub build commands
 - [`docs/knowledge-base.md`](docs/knowledge-base.md) — Repo-native `docs/` frontmatter contract, `covers` freshness rules, and dispatch attachment
