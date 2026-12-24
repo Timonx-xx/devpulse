@@ -12,10 +12,11 @@ import {
   type FeishuItemStatus,
   type FeishuItemType,
 } from "../api";
-import { actions, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
+import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 
@@ -39,8 +40,11 @@ function itemTableLabel(it: FeishuItem): string {
 }
 
 export function FeishuPage({ initialProject }: { initialProject?: string }) {
+  const activeTeam = useStore(activeTeamOf);
   const projects = useStore(scopedProjectsOf);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.feishuProject") ?? "");
+  const [pageMode, setPageMode] = useState<"docs" | "requirements">("docs");
+  const [reqSeedDoc, setReqSeedDoc] = useState<{ url: string; title: string } | null>(null);
   const [cfg, setCfg] = useState<FeishuConfigView | null>(null);
   const [bindings, setBindings] = useState<FeishuBinding[]>([]);
   const [items, setItems] = useState<FeishuItem[]>([]);
@@ -319,6 +323,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   };
 
   const configured = !!cfg?.app_id && !!cfg?.has_app_secret;
+  const curProject = useMemo(() => projects.find((p) => p.id === pid) ?? null, [projects, pid]);
 
   return (
     <div className="page feishu-page">
@@ -331,6 +336,24 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
           placeholder="还没有项目"
           options={projects.map((p) => ({ value: p.id, label: p.local_path ? p.name : `${p.name}（免仓库）` }))}
         />
+        {pid && (
+          <div className="seg" role="group" aria-label="飞书工作区视图">
+            <button
+              className={pageMode === "docs" ? "on" : ""}
+              aria-pressed={pageMode === "docs"}
+              onClick={() => setPageMode("docs")}
+            >
+              绑定与条目
+            </button>
+            <button
+              className={pageMode === "requirements" ? "on" : ""}
+              aria-pressed={pageMode === "requirements"}
+              onClick={() => setPageMode("requirements")}
+            >
+              <Icon name="spark" size={12} />需求拆解分发
+            </button>
+          </div>
+        )}
         <div className="spacer" data-tauri-drag-region />
         {cfg?.identity && (
           <span className="small muted feishu-me-tag" title={`open_id: ${cfg.identity.open_id}`}>
@@ -340,19 +363,31 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
         <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>
           <Icon name="gear" size={14} />飞书设置
         </button>
-        {bindings.length > 0 && (
+        {pageMode === "docs" && bindings.length > 0 && (
           <button className="btn small" disabled={syncingAll || !configured} onClick={syncAll}>
             <Icon name="refresh" size={14} />{syncingAll ? "同步中…" : "同步全部"}
           </button>
         )}
-        {pid && (
+        {pageMode === "docs" && pid && (
           <button className="btn primary" onClick={() => setModal("add")}>
             <Icon name="plus" size={14} />绑定文档
           </button>
         )}
       </Toolbar>
 
-      {!configured && (
+      {pageMode === "requirements" && pid && curProject ? (
+        <RequirementSplitPanel
+          key={`${pid}:${reqSeedDoc?.url ?? ""}`}
+          projectId={pid}
+          projectName={curProject.name}
+          hubProjectId={activeTeam?.connected ? curProject.hub_project_id ?? null : null}
+          spaceId={activeTeam?.connected ? activeTeam.space_id : null}
+          initialFeishuUrl={reqSeedDoc?.url ?? null}
+          initialFeishuTitle={reqSeedDoc?.title ?? null}
+        />
+      ) : (
+        <>
+          {!configured && (
         <div className="banner warn feishu-banner">
           <Icon name="alert" />
           <span className="banner-t">尚未配置飞书自建应用 App ID / Secret。填写并完成 OAuth 授权后，即可轮询感知全部子表、评论与 @提及，并同步到项目知识库。</span>
@@ -423,6 +458,15 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
                         </div>
                         {b.last_error && <div className="feishu-bind-err" title={b.last_error}>{b.last_error}</div>}
                         <div className="feishu-bind-acts" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            className="link small"
+                            onClick={() => {
+                              setReqSeedDoc({ url: b.doc_url, title: b.title });
+                              setPageMode("requirements");
+                            }}
+                          >
+                            拆解需求
+                          </button>
                           <button className="link small" onClick={() => openUrl(b.doc_url).catch(toastError)}>原文</button>
                           {b.kb_path && (
                             <button className="link small" onClick={() => actions.go({ kind: "docs", projectId: pid, path: b.kb_path! })}>知识库</button>
@@ -630,6 +674,8 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
 
       {modal && pid && (

@@ -932,7 +932,7 @@ pub fn parse_sheet_values(
 
 // ---------------------------------------------------------------- M3: Hub 团队源头同步与写回辅助
 
-/// 多维表列结构提示（用于 Hub 建源记录与认领/完成状态回写）。
+/// 多维表列结构提示（用于 Hub 建源记录、需求拆解写入与认领/完成状态回写）。
 #[derive(Debug, Clone, Default)]
 pub struct BitableSchemaHint {
     pub title_field: Option<String>,
@@ -943,6 +943,10 @@ pub struct BitableSchemaHint {
     pub reporter_field: Option<(String, i64)>,
     pub priority_field: Option<String>,
     pub note_field: Option<String>,
+    pub code_field: Option<String>,
+    pub acceptance_field: Option<String>,
+    pub source_field: Option<String>,
+    pub module_field: Option<String>,
 }
 
 impl BitableSchemaHint {
@@ -984,6 +988,18 @@ impl BitableSchemaHint {
         let note_field = match_col(&refs, &["处理说明", "解决说明", "修复说明", "备注", "进展", "结论", "resolution", "note"])
             .filter(|c| Some(*c) != desc_field.as_deref() && Some(*c) != title_field.as_deref())
             .map(str::to_string);
+        let code_field = match_col(&refs, &["编号", "需求编号", "条目编号", "单号", "req_id", "code"])
+            .filter(|c| Some(*c) != title_field.as_deref())
+            .map(str::to_string);
+        let acceptance_field = match_col(&refs, &["验收标准", "验收条件", "验收", "acceptance", "criteria"])
+            .filter(|c| Some(*c) != title_field.as_deref() && Some(*c) != desc_field.as_deref())
+            .map(str::to_string);
+        let source_field = match_col(&refs, &["原文溯源", "需求来源", "原文", "来源", "source", "reference"])
+            .filter(|c| Some(*c) != title_field.as_deref() && Some(*c) != desc_field.as_deref())
+            .map(str::to_string);
+        let module_field = match_col(&refs, &["端与模块", "建议端与模块", "建议模块", "归属模块", "模块", "业务端", "module", "component", "end"])
+            .filter(|c| Some(*c) != title_field.as_deref() && Some(*c) != desc_field.as_deref())
+            .map(str::to_string);
 
         Self {
             title_field,
@@ -993,8 +1009,116 @@ impl BitableSchemaHint {
             reporter_field,
             priority_field,
             note_field,
+            code_field,
+            acceptance_field,
+            source_field,
+            module_field,
         }
     }
+}
+
+/// 按多维表实有列结构构造需求拆解单条目的写入字段（无专用列时自动将编号/验收/溯源/端与模块收敛入描述列，绝不丢信息）。
+#[allow(clippy::too_many_arguments)]
+pub fn build_requirement_bitable_fields(
+    hint: &BitableSchemaHint,
+    item: &devpulse_core::requirements::RequirementDraftItem,
+    batch_title: &str,
+    source_title: &str,
+    source_url: Option<&str>,
+    status_label: &str,
+    reporter_open_id: Option<&str>,
+    reporter_name: Option<&str>,
+    assignee_open_id: Option<&str>,
+    assignee_name: Option<&str>,
+) -> Value {
+    let mut fields = Map::new();
+    let code = item.code.trim();
+    let raw_title = item.title.trim();
+    let title_col = hint.title_field.clone().unwrap_or_else(|| "标题".into());
+    if let Some(ref code_col) = hint.code_field {
+        fields.insert(code_col.clone(), json!(code));
+        fields.insert(title_col, json!(raw_title));
+    } else if !code.is_empty() && !raw_title.starts_with(code) && !raw_title.starts_with(&format!("[{code}]")) {
+        fields.insert(title_col, json!(format!("[{code}] {raw_title}")));
+    } else {
+        fields.insert(title_col, json!(raw_title));
+    }
+
+    let structured_body =
+        devpulse_core::requirements::format_requirement_body(item, batch_title, source_title, source_url);
+    if let Some(ref desc_col) = hint.desc_field {
+        fields.insert(desc_col.clone(), json!(structured_body));
+    }
+    if let Some(ref ac_col) = hint.acceptance_field {
+        let joined = item
+            .acceptance_criteria
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.is_empty() {
+            fields.insert(ac_col.clone(), json!(joined));
+        }
+    }
+    if let Some(ref src_col) = hint.source_field {
+        let mut src_parts = Vec::new();
+        if let Some(a) = item.source_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            src_parts.push(a.to_string());
+        }
+        if !item.source_quote.trim().is_empty() {
+            src_parts.push(item.source_quote.trim().to_string());
+        }
+        if let Some(u) = source_url.map(str::trim).filter(|s| !s.is_empty()) {
+            src_parts.push(u.to_string());
+        }
+        if !src_parts.is_empty() {
+            fields.insert(src_col.clone(), json!(src_parts.join("\n")));
+        }
+    }
+    if let Some(ref mod_col) = hint.module_field {
+        let end = item.suggested_end.trim();
+        let module = item.suggested_module.trim();
+        let val = match (end.is_empty(), module.is_empty()) {
+            (false, false) => format!("{end} / {module}"),
+            (false, true) => end.to_string(),
+            (true, false) => module.to_string(),
+            (true, true) => String::new(),
+        };
+        if !val.is_empty() {
+            fields.insert(mod_col.clone(), json!(val));
+        }
+    }
+    if let Some(ref prio_col) = hint.priority_field {
+        fields.insert(
+            prio_col.clone(),
+            json!(devpulse_core::requirements::normalize_priority(&item.priority)),
+        );
+    }
+    if let Some(ref status_col) = hint.status_field {
+        fields.insert(status_col.clone(), json!(status_label));
+    }
+    if let Some((ref rep_col, ftype)) = hint.reporter_field {
+        if ftype == 11 {
+            if let Some(oid) = reporter_open_id.filter(|s| !s.is_empty()) {
+                fields.insert(rep_col.clone(), json!([{ "id": oid }]));
+            }
+        } else if let Some(name) = reporter_name.filter(|s| !s.is_empty()) {
+            fields.insert(rep_col.clone(), json!(name));
+        }
+    }
+    if let Some((ref ass_col, ftype)) = hint.assignee_field {
+        if ftype == 11 {
+            if let Some(oid) = assignee_open_id.filter(|s| !s.is_empty()) {
+                fields.insert(ass_col.clone(), json!([{ "id": oid }]));
+            }
+        } else if let Some(name) = assignee_name.filter(|s| !s.is_empty()) {
+            fields.insert(ass_col.clone(), json!(name));
+        }
+    }
+    Value::Object(fields)
 }
 
 /// 面向 Hub 团队协同解析出的单条飞书源头事项（多维表记录或云文档评论）。
@@ -1326,5 +1450,83 @@ mod tests {
         assert!(items[1].assignee_open_ids.is_empty());
         assert!(!items[1].is_closed);
         assert!(items[2].is_closed);
+    }
+
+    #[test]
+    fn requirement_bitable_fields_detect_standard_columns_and_fallback() {
+        let fields = vec![
+            json!({"field_name": "编号", "type": 1}),
+            json!({"field_name": "标题", "type": 1}),
+            json!({"field_name": "描述", "type": 1}),
+            json!({"field_name": "验收标准", "type": 1}),
+            json!({"field_name": "原文溯源", "type": 1}),
+            json!({"field_name": "建议端与模块", "type": 1}),
+            json!({"field_name": "状态", "type": 3}),
+            json!({"field_name": "优先级", "type": 3}),
+            json!({"field_name": "负责人", "type": 11}),
+        ];
+        let hint = BitableSchemaHint::from_fields(&fields);
+        assert_eq!(hint.code_field.as_deref(), Some("编号"));
+        assert_eq!(hint.acceptance_field.as_deref(), Some("验收标准"));
+        assert_eq!(hint.source_field.as_deref(), Some("原文溯源"));
+        assert_eq!(hint.module_field.as_deref(), Some("建议端与模块"));
+
+        let item = devpulse_core::requirements::RequirementDraftItem {
+            code: "REQ-01".into(),
+            title: "支持本地文档导入".into(),
+            description: "导入 md/docx".into(),
+            acceptance_criteria: vec!["可解析标题".into(), "保留原文摘录".into()],
+            source_quote: "原文：支持导入本地文件".into(),
+            source_anchor: Some("§1.1".into()),
+            suggested_end: "桌面端".into(),
+            suggested_module: "requirements".into(),
+            priority: "P0".into(),
+            dispatch_mode: devpulse_core::requirements::RequirementDispatchMode::Directed,
+            assignee_user_id: Some("u1".into()),
+            assignee_name: Some("张三".into()),
+            assignee_open_id: Some("ou_zhang".into()),
+        };
+        let payload = build_requirement_bitable_fields(
+            &hint,
+            &item,
+            "需求批次A",
+            "prd.md",
+            Some("https://acme.feishu.cn/docx/Doc1"),
+            "待处理",
+            Some("ou_pm"),
+            Some("产品经理"),
+            Some("ou_zhang"),
+            Some("张三"),
+        );
+        assert_eq!(payload["编号"], "REQ-01");
+        assert_eq!(payload["标题"], "支持本地文档导入");
+        assert_eq!(payload["建议端与模块"], "桌面端 / requirements");
+        assert_eq!(payload["状态"], "待处理");
+        assert_eq!(payload["优先级"], "P0");
+        assert_eq!(payload["负责人"], json!([{"id": "ou_zhang"}]));
+        assert!(payload["验收标准"].as_str().unwrap().contains("1. 可解析标题"));
+        assert!(payload["原文溯源"].as_str().unwrap().contains("§1.1"));
+
+        // 精简多维表（无编号/验收/溯源专列）时，编号自动拼入标题，其余信息完整写入描述列
+        let minimal_hint = BitableSchemaHint::from_fields(&[
+            json!({"field_name": "标题", "type": 1}),
+            json!({"field_name": "描述", "type": 1}),
+            json!({"field_name": "状态", "type": 3}),
+        ]);
+        let min_payload = build_requirement_bitable_fields(
+            &minimal_hint,
+            &item,
+            "需求批次A",
+            "prd.md",
+            None,
+            "待处理",
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(min_payload["标题"], "[REQ-01] 支持本地文档导入");
+        assert!(min_payload["描述"].as_str().unwrap().contains("### 验收标准"));
+        assert!(min_payload["描述"].as_str().unwrap().contains("### 原文溯源"));
     }
 }

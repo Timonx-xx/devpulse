@@ -264,4 +264,54 @@ CREATE TABLE sync_project_aliases (
 );
 CREATE INDEX idx_sync_project_aliases_canonical ON sync_project_aliases(canonical_id);
 "#,
+    // 0009 —— 本机已确认需求拆解批次与条目（仅在人工确认闸通过后落库，不进 change_log）
+    r#"
+CREATE TABLE requirement_batches (
+  id                TEXT PRIMARY KEY,
+  project_id        TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title             TEXT NOT NULL,
+  source_kind       TEXT NOT NULL CHECK (source_kind IN ('local_file','feishu_doc')),
+  source_title      TEXT NOT NULL,
+  source_ref        TEXT,
+  source_url        TEXT,
+  agent             TEXT,
+  target_binding_id TEXT,
+  confirmed_at      INTEGER NOT NULL,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+CREATE INDEX idx_req_batches_project ON requirement_batches(project_id, confirmed_at DESC);
+
+CREATE TABLE requirement_items (
+  id                       TEXT PRIMARY KEY,
+  batch_id                 TEXT NOT NULL REFERENCES requirement_batches(id) ON DELETE CASCADE,
+  project_id               TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  code                     TEXT NOT NULL,
+  title                    TEXT NOT NULL,
+  description              TEXT NOT NULL DEFAULT '',
+  acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  source_quote             TEXT NOT NULL DEFAULT '',
+  source_anchor            TEXT,
+  suggested_end            TEXT NOT NULL DEFAULT '',
+  suggested_module         TEXT NOT NULL DEFAULT '',
+  priority                 TEXT NOT NULL DEFAULT 'P1',
+  dispatch_mode            TEXT NOT NULL DEFAULT 'pool' CHECK (dispatch_mode IN ('pool','directed')),
+  assignee_user_id         TEXT,
+  assignee_name            TEXT,
+  bitable_binding_id       TEXT,
+  bitable_record_id        TEXT,
+  bitable_url              TEXT,
+  bitable_status           TEXT NOT NULL DEFAULT 'skipped',
+  bitable_error            TEXT,
+  capsule_id               TEXT,
+  capsule_no               INTEGER,
+  linked_task_id           TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  status                   TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('pool','open','accepted','done','declined')),
+  writeback_status         TEXT,
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL
+);
+CREATE INDEX idx_req_items_batch ON requirement_items(batch_id, code ASC);
+CREATE INDEX idx_req_items_project ON requirement_items(project_id, updated_at DESC);
+"#,
 ];

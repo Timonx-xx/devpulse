@@ -23,6 +23,7 @@ pub mod knowledge;
 pub mod pds;
 pub mod project;
 pub mod quota;
+pub mod requirements;
 pub mod storage;
 pub mod sync;
 

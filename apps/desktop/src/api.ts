@@ -1310,6 +1310,55 @@ export const api = {
   feishuBotPairingCode: () => invoke<FeishuPairingCodeView>("feishu_bot_pairing_code"),
   feishuBotUnbindOwner: () => invoke<FeishuBotConfigView>("feishu_bot_unbind_owner"),
   feishuBotReconnect: () => invoke<BotStatusSnapshot>("feishu_bot_reconnect"),
+  reqImportLocalFile: (path: string) => invoke<ImportedRequirementDoc>("req_import_local_file", { path }),
+  reqImportFeishuDoc: (url: string) => invoke<ImportedRequirementDoc>("req_import_feishu_doc", { url }),
+  reqProjectEnds: (projectId: string) =>
+    invoke<{ id: string; name: string; paths: string[] }[]>("req_project_ends", { projectId }),
+  reqDecomposeStart: (req: {
+    project_id: string;
+    doc: ImportedRequirementDoc;
+    mode: "agent" | "deterministic";
+    agent?: string;
+    model?: string | null;
+    effort?: string | null;
+    extra_instructions?: string | null;
+  }) => invoke<ReqDecomposeStartResult>("req_decompose_start", { req }),
+  reqDecomposeStop: (runId: string) => invoke<void>("req_decompose_stop", { runId }),
+  reqParseOutput: (raw: string, sourceTitle: string, sourceUrl?: string | null) =>
+    invoke<DecompositionResult>("req_parse_output", {
+      raw,
+      sourceTitle,
+      sourceUrl: sourceUrl ?? null,
+    }),
+  reqMergeItems: (items: RequirementDraftItem[], indices: number[]) =>
+    invoke<RequirementDraftItem[]>("req_merge_items", { items, indices }),
+  reqConfirmLocal: (req: {
+    project_id: string;
+    batch_title: string;
+    source_kind: RequirementSourceKind;
+    source_title: string;
+    source_ref?: string | null;
+    source_url?: string | null;
+    agent?: string | null;
+    target_binding_id?: string | null;
+    write_bitable: boolean;
+    items: RequirementDraftItem[];
+  }) => invoke<RequirementBatch>("req_confirm_local", { req }),
+  reqListLocalBatches: (projectId: string) => invoke<RequirementBatch[]>("req_list_local_batches", { projectId }),
+  reqUpdateLocalItemStatus: (
+    itemId: string,
+    status: string,
+    linkedTaskId?: string | null,
+    note?: string | null,
+    writeback = true,
+  ) =>
+    invoke<RequirementRecord>("req_update_local_item_status", {
+      itemId,
+      status,
+      linkedTaskId: linkedTaskId ?? null,
+      note: note ?? null,
+      writeback,
+    }),
   pdsMcpConfig: () => invoke<PdsMcpConfigView>("pds_mcp_config"),
   pdsMcpSaveConfig: (req: {
     enabled?: boolean; url?: string; token_env_var?: string; enabled_project_ids?: string[];
@@ -1338,6 +1387,144 @@ export const api = {
     invoke<InstallUpdateResult>("update_download_install", { allowUnverified }),
 };
 
+export type RequirementSourceKind = "local_file" | "feishu_doc";
+export type RequirementDispatchMode = "pool" | "directed";
+
+export interface ImportedRequirementDoc {
+  source_kind: RequirementSourceKind;
+  source_title: string;
+  source_ref: string;
+  source_url: string | null;
+  content: string;
+  char_count: number;
+  truncated: boolean;
+  warnings: string[];
+}
+
+export interface RequirementDraftItem {
+  code: string;
+  title: string;
+  description: string;
+  acceptance_criteria: string[];
+  source_quote: string;
+  source_anchor: string | null;
+  suggested_end: string;
+  suggested_module: string;
+  priority: "P0" | "P1" | "P2" | "P3" | string;
+  dispatch_mode: RequirementDispatchMode;
+  assignee_user_id: string | null;
+  assignee_name: string | null;
+  assignee_open_id: string | null;
+}
+
+export interface DecompositionResult {
+  summary: string;
+  items: RequirementDraftItem[];
+  warnings: string[];
+}
+
+export interface ReqDecomposeStartResult {
+  run_id: string;
+  mode: "agent" | "deterministic" | string;
+  agent: string | null;
+  model: string | null;
+  detected_ends: { id: string; name: string; paths: string[] }[];
+  immediate: DecompositionResult | null;
+}
+
+export interface RequirementRecord {
+  id: string;
+  batch_id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  description: string;
+  acceptance_criteria: string[];
+  source_quote: string;
+  source_anchor: string | null;
+  suggested_end: string;
+  suggested_module: string;
+  priority: string;
+  dispatch_mode: RequirementDispatchMode;
+  assignee_user_id: string | null;
+  assignee_name: string | null;
+  bitable_binding_id: string | null;
+  bitable_record_id: string | null;
+  bitable_url: string | null;
+  bitable_status: string;
+  bitable_error: string | null;
+  capsule_id: string | null;
+  capsule_no: number | null;
+  linked_task_id: string | null;
+  status: string;
+  writeback_status: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RequirementBatch {
+  id: string;
+  project_id: string;
+  title: string;
+  source_kind: RequirementSourceKind;
+  source_title: string;
+  source_ref: string | null;
+  source_url: string | null;
+  agent: string | null;
+  target_binding_id: string | null;
+  confirmed_at: number;
+  created_at: number;
+  updated_at: number;
+  items: RequirementRecord[];
+}
+
+export interface HubRequirementItem {
+  id: string;
+  batch_id: string;
+  code: string;
+  title: string;
+  description: string;
+  acceptance_criteria: string[];
+  source_quote: string;
+  source_anchor: string | null;
+  suggested_end: string;
+  suggested_module: string;
+  priority: string;
+  dispatch_mode: RequirementDispatchMode;
+  assignee_user_id: string | null;
+  assignee_name?: string | null;
+  bitable_record_id: string | null;
+  bitable_url: string | null;
+  bitable_status: string;
+  bitable_error: string | null;
+  capsule_id: string | null;
+  capsule_no: number | null;
+  capsule_status: string;
+  current_assignee_id: string | null;
+  current_assignee_name: string | null;
+  claimed_at?: number | null;
+  capsule_updated_at?: number | null;
+  last_writeback?: { attempted?: boolean; ok?: boolean; stage?: string; error?: string; reason?: string; at?: number } | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface HubRequirementBatch {
+  id: string;
+  project_id: string;
+  title: string;
+  source_kind: RequirementSourceKind;
+  source_title: string;
+  source_url: string | null;
+  binding_id: string | null;
+  created_by: string;
+  created_by_name: string;
+  confirmed_at: number;
+  created_at: number;
+  updated_at: number;
+  items: HubRequirementItem[];
+}
+
 export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn> {
   return listen<EngineEvent>("dp-event", (ev) => cb(ev.payload));
 }
@@ -1348,6 +1535,10 @@ export function onKbQaEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {
 
 export function onHistorySummaryEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {
   return listen<KbQaEvent>("dp-history-summary", (ev) => cb(ev.payload));
+}
+
+export function onReqDecomposeEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {
+  return listen<KbQaEvent>("dp-req-decompose", (ev) => cb(ev.payload));
 }
 
 export function onHubEvent(cb: (e: HubEventPayload) => void): Promise<UnlistenFn> {

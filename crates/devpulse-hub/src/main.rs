@@ -11,6 +11,7 @@ mod feishu_bot;
 mod feishu_sync;
 mod kb;
 mod projects;
+mod requirements;
 mod stream;
 
 use std::net::SocketAddr;
@@ -227,6 +228,7 @@ impl Hub {
         ensure_invite_revoked_column(&conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
         projects::ensure_project_migrations(&conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
         feishu_sync::ensure_m3_migrations(&mut conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
+        requirements::ensure_requirement_migrations(&conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
         kb::ensure_kb_migrations(&conn).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
         projects::archive_empty_default_project(&conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
@@ -1262,7 +1264,7 @@ struct StatusReq {
 
 async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<StatusReq>) -> ApiResult {
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let (actor_id, other, seq, project_id, source_meta) = {
+    let (actor_id, actor_name, other, seq, project_id, source_meta) = {
         let mut conn = hub.db();
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let u = hub.auth_db(&db, &headers)?;
@@ -1301,7 +1303,7 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         let pid = c["project_id"].as_str().map(str::to_string);
         let sm = c["source_meta"].clone();
         db.commit()?;
-        (u.id, other, seq, pid, sm)
+        (u.id, u.display_name, other, seq, pid, sm)
     };
     if let Some(seq) = seq {
         hub.stream.notify_user_event(&other, seq);
@@ -1311,6 +1313,8 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
     }
     let writeback = if req.status == "done" {
         feishu_sync::maybe_writeback_done(&hub, &id, &source_meta, note.as_deref()).await
+    } else if req.status == "accepted" {
+        feishu_sync::maybe_writeback_claim(&hub, &id, &source_meta, &actor_id, &actor_name).await
     } else {
         json!({"attempted": false})
     };
@@ -1579,6 +1583,13 @@ fn app(hub: Hub) -> Router {
             axum::routing::put(feishu_sync::update_binding).delete(feishu_sync::delete_binding),
         )
         .route("/api/projects/{id}/feishu-bindings/{bid}/sync", post(feishu_sync::sync_binding_now))
+        .route("/api/projects/{id}/feishu-doc-preview", post(requirements::preview_feishu_doc))
+        .route("/api/projects/{id}/requirements/dispatch", post(requirements::dispatch_requirements))
+        .route("/api/projects/{id}/requirements/batches", get(requirements::list_batches))
+        .route(
+            "/api/projects/{id}/requirements/items/{item_id}/writeback",
+            post(requirements::retry_item_writeback),
+        )
         .route("/api/logout", post(logout))
         .route("/api/members/{id}", post(update_member).delete(delete_member))
         .route("/api/me", get(me))

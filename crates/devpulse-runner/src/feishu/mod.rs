@@ -840,6 +840,307 @@ impl FeishuService {
         })
     }
 
+    // ---------------------------------------------------------------- 需求流程①：飞书文档直读与个人多维表写入/状态回写
+
+    /// 使用本机个人飞书凭证直接读取指定飞书文档链接为纯文本/Markdown（全程在本机执行，不经过 Hub）。
+    pub async fn fetch_document_markdown(&self, raw_url: &str) -> Result<crate::requirements::ImportedRequirementDoc, String> {
+        let parsed = parse_feishu_url(raw_url)?;
+        let cfg = self.config_view()?;
+        if cfg.app_id.is_empty() || !cfg.has_app_secret {
+            return Err("本机尚未配置个人飞书应用 App ID / Secret（可先在「设置 → 飞书文档」配置，或在团队空间使用团队飞书应用读取）".into());
+        }
+        let token = self.active_bearer_token().await?;
+        let mut user_names = self.load_cached_user_names();
+        let mut unresolved_ids: HashSet<String> = HashSet::new();
+
+        let (effective_type, effective_token, mut doc_title) = if parsed.doc_type == FeishuDocType::Wiki {
+            self.resolve_wiki_node(&cfg.api_base, &token, &parsed.doc_token).await?
+        } else {
+            (
+                parsed.doc_type,
+                parsed.doc_token.clone(),
+                format!("飞书文档 ({})", &parsed.doc_token[..parsed.doc_token.len().min(8)]),
+            )
+        };
+
+        let syn_binding = FeishuBinding {
+            id: "req-import".into(),
+            project_id: "req-import".into(),
+            doc_url: parsed.normalized_url.clone(),
+            doc_type: effective_type,
+            doc_token: effective_token.clone(),
+            table_id: parsed.table_id.clone(),
+            view_id: parsed.view_id.clone(),
+            kind: FeishuDocKind::Requirement,
+            title: doc_title.clone(),
+            tables: Vec::new(),
+            sync_to_kb: false,
+            kb_path: None,
+            poll_enabled: false,
+            last_polled_at: None,
+            last_synced_at: None,
+            last_revision: None,
+            last_error: None,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        };
+
+        let markdown = match effective_type {
+            FeishuDocType::Docx => {
+                let (title_opt, _rev, blocks) = self.fetch_docx(&cfg.api_base, &token, &effective_token).await?;
+                if let Some(t) = title_opt.filter(|s| !s.trim().is_empty()) {
+                    doc_title = t;
+                }
+                parser::collect_docx_open_ids(&blocks, &mut unresolved_ids);
+                self.resolve_missing_user_names(&cfg.api_base, &token, &mut user_names, &unresolved_ids)
+                    .await;
+                let (_items, md) = parser::parse_docx_blocks(&syn_binding, None, None, &user_names, &blocks);
+                md
+            }
+            FeishuDocType::Bitable => {
+                let (title_opt, tables) = self
+                    .fetch_bitable_all_tables(&cfg.api_base, &token, &effective_token, parsed.table_id.as_deref())
+                    .await?;
+                if let Some(t) = title_opt.filter(|s| !s.trim().is_empty()) {
+                    doc_title = t;
+                }
+                for ft in &tables {
+                    parser::harvest_bitable_users(&ft.records, &mut user_names, &mut unresolved_ids);
+                }
+                self.resolve_missing_user_names(&cfg.api_base, &token, &mut user_names, &unresolved_ids)
+                    .await;
+                let mut sections = Vec::new();
+                for ft in tables {
+                    let (_, md) = parser::parse_bitable_records(
+                        &syn_binding,
+                        Some(&ft.table_id),
+                        Some(&ft.name),
+                        FeishuDocKind::Requirement,
+                        None,
+                        None,
+                        &user_names,
+                        &ft.fields,
+                        &ft.records,
+                    );
+                    if !md.trim().is_empty() {
+                        sections.push(format!("## {}\n\n{md}", ft.name));
+                    }
+                }
+                sections.join("\n\n")
+            }
+            FeishuDocType::Sheet => {
+                let (title_opt, sheets) = self
+                    .fetch_all_sheets(&cfg.api_base, &token, &effective_token, parsed.table_id.as_deref())
+                    .await?;
+                if let Some(t) = title_opt.filter(|s| !s.trim().is_empty()) {
+                    doc_title = t;
+                }
+                let mut sections = Vec::new();
+                for sh in sheets {
+                    let (_, md) = parser::parse_sheet_values(
+                        &syn_binding,
+                        Some(&sh.sheet_id),
+                        Some(&sh.title),
+                        None,
+                        &user_names,
+                        &sh.values,
+                    );
+                    if !md.trim().is_empty() {
+                        sections.push(format!("## {}\n\n{md}", sh.title));
+                    }
+                }
+                sections.join("\n\n")
+            }
+            FeishuDocType::Wiki => String::new(),
+        };
+
+        self.save_cached_user_names(&user_names);
+        crate::requirements::build_imported_doc(
+            devpulse_core::requirements::RequirementSourceKind::FeishuDoc,
+            doc_title,
+            effective_token,
+            Some(parsed.normalized_url),
+            &markdown,
+            Vec::new(),
+        )
+    }
+
+    /// 个人模式：将人工确认后的单条需求写入指定的已绑定飞书多维表，返回 `(record_id, record_url)`。
+    pub async fn write_requirement_to_bitable(
+        &self,
+        binding_id: &str,
+        item: &devpulse_core::requirements::RequirementDraftItem,
+        batch_title: &str,
+        source_title: &str,
+        source_url: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let binding = self.lock_store().get_feishu_binding(binding_id).map_err(|e| e.to_string())?;
+        let cfg = self.config_view()?;
+        if cfg.app_id.is_empty() || !cfg.has_app_secret {
+            return Err("未配置个人飞书应用凭证".into());
+        }
+        let token = self.active_bearer_token().await?;
+        let (effective_type, app_token, _) = if binding.doc_type == FeishuDocType::Wiki {
+            self.resolve_wiki_node(&cfg.api_base, &token, &binding.doc_token).await?
+        } else {
+            (binding.doc_type, binding.doc_token.clone(), binding.title.clone())
+        };
+        if effective_type != FeishuDocType::Bitable {
+            return Err("所选绑定文档不是飞书多维表，无法写入记录".into());
+        }
+        let table_id = if let Some(tid) = binding.table_id.clone().filter(|s| !s.is_empty()) {
+            tid
+        } else if let Some(first) = binding.tables.first() {
+            first.table_id.clone()
+        } else {
+            let (_, tables) = self.fetch_bitable_all_tables(&cfg.api_base, &token, &app_token, None).await?;
+            tables
+                .first()
+                .map(|t| t.table_id.clone())
+                .ok_or_else(|| "多维表下没有可写入的子表".to_string())?
+        };
+
+        let fields_url = format!(
+            "{}/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/fields?page_size=100",
+            cfg.api_base
+        );
+        let f_resp = self
+            .http
+            .get(&fields_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| format!("读取多维表字段失败：{e}"))?;
+        let f_json = parse_feishu_json(f_resp).await?;
+        let field_defs = f_json
+            .pointer("/data/items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let hint = devpulse_feishu::parser::BitableSchemaHint::from_fields(&field_defs);
+
+        let reporter_oid = cfg.identity.as_ref().map(|i| i.open_id.as_str());
+        let reporter_name = cfg.identity.as_ref().map(|i| i.name.as_str());
+        let fields_val = devpulse_feishu::parser::build_requirement_bitable_fields(
+            &hint,
+            item,
+            batch_title,
+            source_title,
+            source_url,
+            "待处理",
+            reporter_oid,
+            reporter_name,
+            item.assignee_open_id.as_deref(),
+            item.assignee_name.as_deref(),
+        );
+
+        let create_url = format!(
+            "{}/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records?user_id_type=open_id",
+            cfg.api_base
+        );
+        let c_resp = self
+            .http
+            .post(&create_url)
+            .bearer_auth(&token)
+            .json(&json!({ "fields": fields_val }))
+            .send()
+            .await
+            .map_err(|e| format!("写入多维表记录失败：{e}"))?;
+        let c_json = parse_feishu_json(c_resp).await?;
+        let record_id = c_json
+            .pointer("/data/record/record_id")
+            .or_else(|| c_json.pointer("/data/record_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "飞书未返回新建记录 record_id".to_string())?
+            .to_string();
+        let record_url = build_item_source_url(
+            &binding.doc_url,
+            FeishuDocType::Bitable,
+            Some(&table_id),
+            FeishuItemSource::Record,
+            &format!("{table_id}:{record_id}"),
+        );
+        Ok((record_id, record_url))
+    }
+
+    /// 个人模式：将本地需求条目状态回写到绑定的飞书多维表。
+    pub async fn update_bitable_record_status(
+        &self,
+        binding_id: &str,
+        record_id: &str,
+        status_text: &str,
+        note: Option<&str>,
+    ) -> Result<(), String> {
+        let binding = self.lock_store().get_feishu_binding(binding_id).map_err(|e| e.to_string())?;
+        let cfg = self.config_view()?;
+        if cfg.app_id.is_empty() || !cfg.has_app_secret {
+            return Err("未配置个人飞书应用凭证".into());
+        }
+        let token = self.active_bearer_token().await?;
+        let (effective_type, app_token, _) = if binding.doc_type == FeishuDocType::Wiki {
+            self.resolve_wiki_node(&cfg.api_base, &token, &binding.doc_token).await?
+        } else {
+            (binding.doc_type, binding.doc_token.clone(), binding.title.clone())
+        };
+        if effective_type != FeishuDocType::Bitable {
+            return Err("目标绑定不是多维表".into());
+        }
+        let table_id = binding
+            .table_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| binding.tables.first().map(|t| t.table_id.clone()))
+            .ok_or_else(|| "多维表缺少子表 table_id".to_string())?;
+
+        let fields_url = format!(
+            "{}/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/fields?page_size=100",
+            cfg.api_base
+        );
+        let f_resp = self
+            .http
+            .get(&fields_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| format!("读取多维表字段失败：{e}"))?;
+        let f_json = parse_feishu_json(f_resp).await?;
+        let field_defs = f_json
+            .pointer("/data/items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let hint = devpulse_feishu::parser::BitableSchemaHint::from_fields(&field_defs);
+
+        let mut patch = serde_json::Map::new();
+        if let Some(col) = hint.status_field {
+            patch.insert(col, json!(status_text));
+        }
+        if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(col) = hint.note_field
+        {
+            patch.insert(col, json!(n));
+        }
+        if patch.is_empty() {
+            return Err("多维表缺少可回写的状态/备注列".into());
+        }
+
+        let put_url = format!(
+            "{}/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/{record_id}?user_id_type=open_id",
+            cfg.api_base
+        );
+        let resp = self
+            .http
+            .put(&put_url)
+            .bearer_auth(&token)
+            .json(&json!({ "fields": Value::Object(patch) }))
+            .send()
+            .await
+            .map_err(|e| format!("回写飞书多维表失败：{e}"))?;
+        let _ = parse_feishu_json(resp).await?;
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- Feishu HTTP 调用层
 
     async fn active_bearer_token(&self) -> Result<String, String> {

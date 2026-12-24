@@ -6,6 +6,7 @@ mod grafana;
 mod hub;
 mod notify;
 mod pds;
+mod requirements;
 mod sync;
 mod updater;
 
@@ -432,7 +433,7 @@ fn project_root(st: &AppState, id: &str) -> CmdResult<PathBuf> {
 }
 
 /// 解析某项目对应的本机路径（可选，免仓库团队项目为 None）与团队共享知识库 / 飞书镜像 / Apifox 叠加层。
-fn kb_context_for_project(
+pub(crate) fn kb_context_for_project(
     st: &AppState,
     id: &str,
     extra_project_ids: &[String],
@@ -689,7 +690,7 @@ fn history_ends_meta_key(project_id: &str) -> String {
     format!("project_history_ends:{project_id}")
 }
 
-fn load_saved_history_ends(st: &AppState, project_id: &str) -> Option<Vec<history::HistoryEnd>> {
+pub(crate) fn load_saved_history_ends(st: &AppState, project_id: &str) -> Option<Vec<history::HistoryEnd>> {
     let raw = store(st).meta_get(&history_ends_meta_key(project_id)).ok().flatten()?;
     let parsed: Vec<history::HistoryEnd> = serde_json::from_str(&raw).ok()?;
     (!parsed.is_empty()).then_some(parsed)
@@ -2168,6 +2169,16 @@ pub fn run() {
             feishu::feishu_bot_pairing_code,
             feishu::feishu_bot_unbind_owner,
             feishu::feishu_bot_reconnect,
+            requirements::req_import_local_file,
+            requirements::req_import_feishu_doc,
+            requirements::req_project_ends,
+            requirements::req_decompose_start,
+            requirements::req_decompose_stop,
+            requirements::req_parse_output,
+            requirements::req_merge_items,
+            requirements::req_confirm_local,
+            requirements::req_list_local_batches,
+            requirements::req_update_local_item_status,
             pds::pds_mcp_config,
             pds::pds_mcp_save_config,
             pds::pds_mcp_test_connection,

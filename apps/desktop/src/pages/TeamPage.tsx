@@ -20,6 +20,7 @@ import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { Menu, MenuItem } from "../components/Menu";
 import { confirmDialog, promptDialog } from "../components/Modals";
+import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Avatar } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
@@ -651,6 +652,7 @@ function TeamHome({
   const [showNewProj, setShowNewProj] = useState(false);
   const [membersModalProj, setMembersModalProj] = useState<HubProject | null>(null);
   const [feishuModalProj, setFeishuModalProj] = useState<HubProject | null>(null);
+  const [reqModalProj, setReqModalProj] = useState<{ hub: HubProject; localId: string } | null>(null);
 
   // 邀请码生成表单状态（含预授权项目）
   const [inviteRole, setInviteRole] = useState<"member" | "admin">("member");
@@ -1128,6 +1130,14 @@ function TeamHome({
                                 onClick={() => actions.go({ kind: "new", projectId: local.id })}
                               >
                                 <Icon name="plus" size={13} />{local.local_path ? "派活" : "派活 / 提单"}
+                              </button>
+                            )}
+                            {canUse && local && (
+                              <button
+                                className="btn small"
+                                onClick={() => setReqModalProj({ hub: hp, localId: local.id })}
+                              >
+                                <Icon name="spark" size={13} />需求拆解
                               </button>
                             )}
                             {canUse && local && (
@@ -1612,6 +1622,25 @@ function TeamHome({
           canManage={isAdmin || feishuModalProj.my_role === "maintainer"}
           onClose={() => setFeishuModalProj(null)}
         />
+      )}
+
+      {reqModalProj && (
+        <Dialog
+          title={`需求拆解分发 · ${reqModalProj.hub.name}`}
+          wide
+          onClose={() => setReqModalProj(null)}
+          actions={<button className="btn" onClick={() => setReqModalProj(null)}>关闭</button>}
+        >
+          <div className="req-modal-body">
+            <RequirementSplitPanel
+              projectId={reqModalProj.localId}
+              projectName={reqModalProj.hub.name}
+              hubProjectId={reqModalProj.hub.id}
+              spaceId={spaceId}
+              onClose={() => setReqModalProj(null)}
+            />
+          </div>
+        </Dialog>
       )}
     </div>
   );

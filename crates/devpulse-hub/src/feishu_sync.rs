@@ -232,10 +232,36 @@ SELECT id, project_id, doc_url, doc_type, doc_token, table_id, view_id, kind, ti
 FROM hub_feishu_bindings
 ";
 
-fn load_binding(db: &Connection, id: &str) -> rusqlite::Result<Option<BindingRecord>> {
+pub(crate) fn load_binding(db: &Connection, id: &str) -> rusqlite::Result<Option<BindingRecord>> {
     db.query_row(
         &format!("{BINDING_SELECT} WHERE id=?1"),
         [id],
+        BindingRecord::from_row,
+    )
+    .optional()
+}
+
+/// 解析项目目标飞书多维表绑定（优先显式 `binding_id`，否则优先 `kind='requirement'` 的多维表/知识库）。
+pub(crate) fn resolve_bitable_binding_for_project(
+    db: &Connection,
+    project_id: &str,
+    binding_id: Option<&str>,
+) -> rusqlite::Result<Option<BindingRecord>> {
+    if let Some(bid) = binding_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return db
+            .query_row(
+                &format!("{BINDING_SELECT} WHERE id=?1 AND project_id=?2 AND doc_type IN ('bitable','wiki')"),
+                params![bid, project_id],
+                BindingRecord::from_row,
+            )
+            .optional();
+    }
+    db.query_row(
+        &format!(
+            "{BINDING_SELECT} WHERE project_id=?1 AND doc_type IN ('bitable','wiki')
+             ORDER BY (kind='requirement') DESC, created_at ASC LIMIT 1"
+        ),
+        [project_id],
         BindingRecord::from_row,
     )
     .optional()
@@ -1171,7 +1197,11 @@ fn resolve_writeback_target(db: &Connection, source_meta: &Value) -> rusqlite::R
     let Some(binding) = load_binding(db, binding_id)? else {
         return Ok(None);
     };
-    if !binding.writeback_enabled {
+    let meta_writeback = source_meta
+        .get("writeback_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !binding.writeback_enabled && !meta_writeback {
         return Ok(None);
     }
     let app_token = source_meta
@@ -1187,9 +1217,21 @@ fn resolve_writeback_target(db: &Connection, source_meta: &Value) -> rusqlite::R
     }))
 }
 
-/// 认领池项后按项目开关回写飞书多维表（负责人 + 状态「处理中」），绝不阻塞或回滚本地认领。
+/// 认领池项或接手定向胶囊后按开关回写飞书多维表（负责人 + 状态「处理中」），绝不阻塞或回滚本地操作。
 pub async fn maybe_writeback_claim(
     hub: &Hub,
+    capsule_id: &str,
+    source_meta: &Value,
+    claimer_uid: &str,
+    claimer_name: &str,
+) -> Value {
+    let api = hub.feishu_api();
+    maybe_writeback_claim_with_api(hub, api.as_ref(), capsule_id, source_meta, claimer_uid, claimer_name).await
+}
+
+pub(crate) async fn maybe_writeback_claim_with_api(
+    hub: &Hub,
+    api: Option<&FeishuBotApi>,
     capsule_id: &str,
     source_meta: &Value,
     claimer_uid: &str,
@@ -1212,12 +1254,12 @@ pub async fn maybe_writeback_claim(
     let Some(target) = target else {
         return json!({ "attempted": false });
     };
-    let Some(api) = hub.feishu_api() else {
+    let Some(api) = api else {
         return json!({ "attempted": false, "reason": "未配置飞书应用" });
     };
 
     let res = perform_claim_writeback(
-        &api,
+        api,
         &target.app_token,
         &target.table_id,
         &target.record_id,
@@ -1268,9 +1310,20 @@ async fn perform_claim_writeback(
         .map_err(|e| format!("回写多维表失败：{e}"))
 }
 
-/// 胶囊标记 `done` 后按项目开关回写飞书多维表（状态「待验收」+ 可选解决说明）。
+/// 胶囊标记 `done` 后按开关回写飞书多维表（状态「待验收」+ 可选解决说明）。
 pub async fn maybe_writeback_done(
     hub: &Hub,
+    capsule_id: &str,
+    source_meta: &Value,
+    note: Option<&str>,
+) -> Value {
+    let api = hub.feishu_api();
+    maybe_writeback_done_with_api(hub, api.as_ref(), capsule_id, source_meta, note).await
+}
+
+pub(crate) async fn maybe_writeback_done_with_api(
+    hub: &Hub,
+    api: Option<&FeishuBotApi>,
     capsule_id: &str,
     source_meta: &Value,
     note: Option<&str>,
@@ -1282,12 +1335,12 @@ pub async fn maybe_writeback_done(
     let Some(target) = target else {
         return json!({ "attempted": false });
     };
-    let Some(api) = hub.feishu_api() else {
+    let Some(api) = api else {
         return json!({ "attempted": false, "reason": "未配置飞书应用" });
     };
 
     let res = perform_done_writeback(
-        &api,
+        api,
         &target.app_token,
         &target.table_id,
         &target.record_id,

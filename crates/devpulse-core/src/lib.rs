@@ -13,6 +13,7 @@ pub mod feishu;
 pub mod ids;
 pub mod model;
 pub mod remote;
+pub mod requirements;
 pub mod store;
 pub mod sync;
 

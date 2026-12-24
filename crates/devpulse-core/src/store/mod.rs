@@ -5,6 +5,7 @@
 
 mod feishu;
 pub mod migrations;
+mod requirements;
 
 use std::path::Path;
 

@@ -10,6 +10,7 @@ import { MethodTag } from "../components/MethodTag";
 import { Markdown } from "../components/Markdown";
 import { confirmDialog } from "../components/Modals";
 import { ProjectHistoryPanel } from "../components/ProjectHistoryPanel";
+import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Splitter, usePaneWidth } from "../components/Splitter";
 import { Toolbar } from "../components/Toolbar";
@@ -140,7 +141,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [busy, setBusy] = useState(false);
   const [qaOpen, setQaOpen] = useState(false);
   const [qaFocusTick, setQaFocusTick] = useState(0);
-  const [viewMode, setViewMode] = useState<"docs" | "history" | "health">("docs");
+  const [viewMode, setViewMode] = useState<"docs" | "history" | "health" | "requirements">("docs");
   const [navW, setNavW] = usePaneWidth("dp.kbNavWidth", NAV);
   const [qaW, setQaW] = usePaneWidth("dp.kbQaWidth", QA);
   const [groupPref, setGroupPref] = useState<GroupBy>(() => {
@@ -449,6 +450,14 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             >
               <Icon name="checkCircle" size={12} />健康度
             </button>
+            <button
+              className={viewMode === "requirements" ? "on" : ""}
+              aria-pressed={viewMode === "requirements"}
+              title="导入本地文件或飞书需求文档，在本机只读拆解并通过人工确认闸写入多维表与分发胶囊"
+              onClick={async () => { if (await leave()) setViewMode("requirements"); }}
+            >
+              <Icon name="spark" size={12} />需求拆解
+            </button>
           </div>
         )}
         <div className="spacer" data-tauri-drag-region />
@@ -499,7 +508,14 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         <p>请先安装并登录 apifox-cli。手动导入主分支接口摘要保存在本机，供当前项目的知识库检索、问答和免仓库/有仓派活按需引用（无需本地 Git 仓库）。命中的内容会发送给所选模型。</p>
         <label>Apifox 项目 ID <input disabled={busy} value={apifox} onChange={e => setApifox(e.target.value.trim())} /></label>
       </Dialog>}
-      {viewMode === "history" && pid && curProject?.local_path ? (
+      {viewMode === "requirements" && pid && curProject ? (
+        <RequirementSplitPanel
+          projectId={pid}
+          projectName={curProject.name}
+          hubProjectId={activeTeam?.connected ? curProject.hub_project_id ?? null : null}
+          spaceId={activeTeam?.connected ? activeTeam.space_id : null}
+        />
+      ) : viewMode === "history" && pid && curProject?.local_path ? (
         <ProjectHistoryPanel
           projectId={pid}
           projectName={curProject.name}
