@@ -810,7 +810,7 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   const latest = check?.latest ?? null;
   const pct = progress?.percent != null ? Math.round(progress.percent) : null;
   const versionLabel = info
-    ? `DevPulse ${info.version}${info.build_tag ? ` (${info.build_tag})` : info.build_commit ? ` (${info.build_commit})` : ""}`
+    ? `DevPulse ${info.build_tag ?? info.version}${!info.build_tag && info.build_commit ? ` (${info.build_commit})` : ""}`
     : "—";
 
   const statusText = checking

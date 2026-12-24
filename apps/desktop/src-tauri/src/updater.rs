@@ -52,7 +52,7 @@ fn build_http_client(allow_loopback: bool) -> Result<reqwest::Client, reqwest::E
         attempt.follow()
     });
     reqwest::Client::builder()
-        .user_agent(format!("DevPulse/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("DevPulse/{}", env!("DEVPULSE_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .redirect(policy)
         .build()
@@ -1146,7 +1146,7 @@ pub async fn update_check(st: State<'_, AppState>, updater: State<'_, UpdaterSta
         &updater.http,
         API_BASE,
         &cfg,
-        env!("CARGO_PKG_VERSION"),
+        env!("DEVPULSE_VERSION"),
         build_tag(),
         build_commit(),
         std::env::consts::OS,
@@ -1188,7 +1188,7 @@ pub async fn update_download_install(
         &updater.http,
         API_BASE,
         &cfg,
-        env!("CARGO_PKG_VERSION"),
+        env!("DEVPULSE_VERSION"),
         build_tag(),
         build_commit(),
         std::env::consts::OS,
@@ -1285,6 +1285,14 @@ mod tests {
         assert!(normalize_repo("https://evil.example.com/a/b").is_err());
         assert!(normalize_repo("only-owner").is_err());
         assert!(normalize_repo("../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn injected_version_tracks_release_tag_or_package() {
+        let expected = build_tag().filter(|tag| parse_semver(tag).is_some())
+            .map(|tag| tag.trim_start_matches(['v', 'V']))
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        assert_eq!(env!("DEVPULSE_VERSION"), expected);
     }
 
     #[test]

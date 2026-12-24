@@ -23,6 +23,8 @@ use tokio::sync::{Notify, watch};
 pub struct HubClient {
     http: reqwest::Client,
     vault: Arc<SecretVault>,
+    credentials: Arc<crate::hub_credentials::HubCredentials>,
+    migration_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -68,6 +70,8 @@ impl HubClient {
     pub fn new(vault: Arc<SecretVault>) -> Self {
         Self {
             vault,
+            credentials: Default::default(),
+            migration_pending: Default::default(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(20))
@@ -76,29 +80,27 @@ impl HubClient {
         }
     }
 
-    /// 零配置无损升级：将旧单团队 `meta.hub_token` / `vault.hub_token + hub_url` 迁移至多团队 `Space` 与 `hub_sessions`。
+    /// 先导入多团队凭据，再兼容旧单团队。凭据库不可用时保留旧值，下次启动重试。
     pub fn migrate(&self, s: &mut Store) -> Result<(), String> {
-        let legacy_meta_token = s.meta_get("hub_token").map_err(|e| e.to_string())?;
-        let legacy_meta_url = s.meta_get("hub_url").map_err(|e| e.to_string())?;
-        if let Some(token) = legacy_meta_token {
-            self.vault.update(|v| {
-                v.hub_token = Some(token);
-                if v.hub_url.is_none() {
-                    v.hub_url = legacy_meta_url.clone();
-                }
-            })?;
-            s.meta_set("hub_token", None).map_err(|e| e.to_string())?;
-        }
+        let result = self.import_sessions(s);
+        self.migration_pending.store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
+        result
+    }
 
+    fn import_sessions(&self, s: &mut Store) -> Result<(), String> {
         let v = self.vault.load()?;
-        let legacy_url = v
-            .hub_url
-            .clone()
-            .or(legacy_meta_url)
+        for (id, session) in &v.hub_sessions {
+            self.credentials.import(id, session)?;
+        }
+        let meta_token = s.meta_get("hub_token").map_err(|e| e.to_string())?;
+        let meta_url = s.meta_get("hub_url").map_err(|e| e.to_string())?;
+        let legacy_url = if meta_token.is_some() { meta_url } else { v.hub_url.clone().or(meta_url) }
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
-        let legacy_token = v.hub_token.clone().filter(|t| !t.is_empty());
-
+        let legacy_token = meta_token.as_ref().or(v.hub_token.as_ref()).filter(|t| !t.is_empty());
+        if legacy_token.is_some() && legacy_url.is_none() {
+            return Err("旧团队凭据缺少中心地址".into());
+        }
         if let Some(url) = legacy_url {
             let team_name = url
                 .strip_prefix("https://")
@@ -107,21 +109,13 @@ impl HubClient {
                 .to_string();
             let space = s.upsert_team_space(&url, None, &team_name).map_err(|e| e.to_string())?;
             if let Some(tok) = legacy_token {
-                self.vault.update(|sec| {
-                    sec.hub_sessions
-                        .entry(space.id.clone())
-                        .or_insert_with(|| HubSessionSecret {
-                            hub_url: url.clone(),
-                            hub_token: tok,
-                        });
-                    sec.hub_token = None;
-                    sec.hub_url = None;
+                self.credentials.import(&space.id, &HubSessionSecret {
+                    hub_url: url.clone(),
+                    hub_token: tok.clone(),
                 })?;
-            } else {
-                self.vault.update(|sec| {
-                    sec.hub_token = None;
-                    sec.hub_url = None;
-                })?;
+            }
+            if meta_token.is_some() {
+                s.meta_set("hub_token", None).map_err(|e| e.to_string())?;
             }
             if let Some(u) = s.meta_get("hub_user").map_err(|e| e.to_string())? {
                 if s.meta_get(&user_meta_key(&space.id)).map_err(|e| e.to_string())?.is_none() {
@@ -133,6 +127,13 @@ impl HubClient {
                 s.meta_set("hub_share_tasks", None).map_err(|e| e.to_string())?;
             }
             s.meta_set("hub_url", None).map_err(|e| e.to_string())?;
+        }
+        if !v.hub_sessions.is_empty() || v.hub_token.is_some() || v.hub_url.is_some() {
+            self.vault.update(|sec| {
+                sec.hub_sessions.clear();
+                sec.hub_token = None;
+                sec.hub_url = None;
+            })?;
         }
         Ok(())
     }
@@ -148,8 +149,7 @@ impl HubClient {
         let Some(url) = space.hub_url.as_deref().map(|u| u.trim().trim_end_matches('/')).filter(|u| !u.is_empty()) else {
             return Ok(None);
         };
-        let v = self.vault.load()?;
-        if let Some(sess) = v.hub_sessions.get(space_id)
+        if let Some(sess) = self.credentials.read(space_id)?
             && sess.hub_url.trim().trim_end_matches('/').eq_ignore_ascii_case(url)
             && !sess.hub_token.is_empty()
         {
@@ -166,20 +166,19 @@ impl HubClient {
         token: Option<&str>,
         user: Option<&Value>,
     ) -> Result<(), String> {
-        self.vault.update(|v| match (url, token) {
+        // 避免迁移中断后退出登录，残留的旧令牌在下次启动时又被导入。
+        if self.migration_pending.load(std::sync::atomic::Ordering::Relaxed) {
+            self.migrate(s)?;
+        }
+        match (url, token) {
             (Some(u), Some(t)) if !u.trim().is_empty() && !t.is_empty() => {
-                v.hub_sessions.insert(
-                    space_id.to_string(),
-                    HubSessionSecret {
-                        hub_url: u.trim().trim_end_matches('/').to_string(),
-                        hub_token: t.to_string(),
-                    },
-                );
+                self.credentials.write(space_id, &HubSessionSecret {
+                    hub_url: u.trim().trim_end_matches('/').to_string(),
+                    hub_token: t.to_string(),
+                })?;
             }
-            _ => {
-                v.hub_sessions.remove(space_id);
-            }
-        })?;
+            _ => self.credentials.delete(space_id)?,
+        }
         let user_str = user.filter(|u| !u.is_null()).map(Value::to_string);
         s.meta_set(&user_meta_key(space_id), user_str.as_deref())
             .map_err(|e| e.to_string())
@@ -187,7 +186,6 @@ impl HubClient {
 
     pub fn list_spaces(&self, s: &Store) -> Vec<HubSpaceState> {
         let spaces = s.list_spaces().unwrap_or_default();
-        let vault = self.vault.load().ok();
         spaces
             .into_iter()
             .filter(|sp| sp.kind == SpaceKind::Team)
@@ -196,9 +194,7 @@ impl HubClient {
                 if url.is_empty() {
                     return None;
                 }
-                let connected = vault
-                    .as_ref()
-                    .and_then(|v| v.hub_sessions.get(&sp.id))
+                let connected = self.credentials.read(&sp.id).ok().flatten()
                     .is_some_and(|sess| {
                         sess.hub_url.trim().trim_end_matches('/').eq_ignore_ascii_case(&url) && !sess.hub_token.is_empty()
                     });
@@ -1822,6 +1818,62 @@ fn describe_hub_approval(payload: &Value) -> String {
 }
 
 #[test]
+fn failed_import_keeps_plaintext_for_retry_and_never_falls_back_on_login() {
+    let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
+    let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
+    let mut s = Store::open_in_memory().unwrap();
+    let id = s.upsert_team_space("https://one", None, "one").unwrap().id;
+    s.meta_set("hub_url", Some("https://one")).unwrap();
+    s.meta_set("hub_token", Some("legacy")).unwrap();
+    hub.credentials.fail_next(&id);
+    assert!(!hub.migrate(&mut s).unwrap_err().contains("private"));
+    assert_eq!(s.meta_get("hub_token").unwrap().as_deref(), Some("legacy"));
+    assert!(hub.token_for(&s, &id).unwrap().is_none());
+    hub.migrate(&mut s).unwrap();
+    assert!(s.meta_get("hub_token").unwrap().is_none());
+    hub.credentials.fail_next(&id);
+    assert!(hub.set_session(&mut s, &id, Some("https://one"), Some("new"), None).is_err());
+    assert_eq!(hub.token_for(&s, &id).unwrap().unwrap().1, "legacy");
+    // Interrupted cleanup must not resurrect a logged-out session.
+    s.meta_set("hub_url", Some("https://one")).unwrap();
+    s.meta_set("hub_token", Some("legacy")).unwrap();
+    hub.credentials.fail_next(&id);
+    assert!(hub.migrate(&mut s).is_err());
+    hub.set_session(&mut s, &id, None, None, None).unwrap();
+    hub.migrate(&mut s).unwrap();
+    assert!(hub.token_for(&s, &id).unwrap().is_none());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn encrypted_sessions_migrate_once_without_touching_feishu_or_new_logins() {
+    let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
+    let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
+    let mut s = Store::open_in_memory().unwrap();
+    let id = s.upsert_team_space("https://one", None, "one").unwrap().id;
+    let seed = || hub.vault.update(|v| {
+        v.app_secret = Some("keep".into());
+        v.hub_sessions.insert(id.clone(), HubSessionSecret {
+            hub_url: "https://one".into(), hub_token: "old".into(),
+        });
+    }).unwrap();
+    seed();
+    hub.migrate(&mut s).unwrap();
+    assert_eq!(hub.token_for(&s, &id).unwrap().unwrap().1, "old");
+    hub.set_session(&mut s, &id, Some("https://one"), Some("new"), None).unwrap();
+    seed();
+    hub.migrate(&mut s).unwrap();
+    let v = hub.vault.load().unwrap();
+    assert!(v.hub_sessions.is_empty());
+    assert_eq!(v.app_secret.as_deref(), Some("keep"));
+    assert_eq!(hub.token_for(&s, &id).unwrap().unwrap().1, "new");
+    hub.set_session(&mut s, &id, None, None, None).unwrap();
+    hub.migrate(&mut s).unwrap();
+    assert!(hub.token_for(&s, &id).unwrap().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn migrate_legacy_hub_session_and_bind_to_origin() {
     let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
     let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
@@ -1850,7 +1902,7 @@ fn migrate_legacy_hub_session_and_bind_to_origin() {
 
     hub.set_session(&mut s, &sid, None, None, None).unwrap();
     assert!(hub.token_for(&s, &sid).unwrap().is_none());
-    std::fs::remove_dir_all(dir).unwrap();
+    assert!(!dir.exists());
 }
 
 #[test]

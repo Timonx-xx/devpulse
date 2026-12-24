@@ -11,9 +11,11 @@ name = "devpulse_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+semver = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+keyring = { version = "3.6.3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
 devpulse-core = { path = "../../../crates/devpulse-core" }
 devpulse-feishu = { path = "../../../crates/devpulse-feishu" }
 devpulse-runner = { path = "../../../crates/devpulse-runner" }
