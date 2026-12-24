@@ -6169,4 +6169,193 @@ mod tests {
         srv.abort();
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn f4_long_report_over_20kb_migrates_card_anchor_and_preserves_button_callback() {
+        use axum::{Router, extract::Path as AxumPath, routing::{patch, post}};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let patched_cards: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_cards: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seq = Arc::new(AtomicUsize::new(0));
+
+        let pc = patched_cards.clone();
+        let sc = sent_cards.clone();
+        let sq = seq.clone();
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code":0,"tenant_access_token":"t_f4","expire":7200})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}",
+                patch(move |AxumPath(mid): AxumPath<String>, Json(body): Json<Value>| {
+                    let pc = pc.clone();
+                    async move {
+                        let content = body["content"].as_str().unwrap_or("").to_string();
+                        pc.lock().unwrap().push((mid, content));
+                        Json(json!({"code": 0, "data": {}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reply",
+                post({
+                    let sc = sc.clone();
+                    let sq = sq.clone();
+                    move |Json(body): Json<Value>| {
+                        let sc = sc.clone();
+                        let sq = sq.clone();
+                        async move {
+                            let idx = sq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let new_mid = format!("om_chunk_{idx}");
+                            let content = body["content"].as_str().unwrap_or("").to_string();
+                            sc.lock().unwrap().push((new_mid.clone(), content));
+                            Json(json!({"code": 0, "data": {"message_id": new_mid}}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages",
+                post(move |Json(body): Json<Value>| {
+                    let sc = sc.clone();
+                    let sq = sq.clone();
+                    async move {
+                        let idx = sq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let new_mid = format!("om_chunk_{idx}");
+                        let content = body["content"].as_str().unwrap_or("").to_string();
+                        sc.lock().unwrap().push((new_mid.clone(), content));
+                        Json(json!({"code": 0, "data": {"message_id": new_mid}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let now = now_ms();
+        let alice_h = {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('alice','alice','爱丽丝','h','member',2,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at)
+                 VALUES ('p_long','pay','支付网关','team','owner',1,1)",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('p_long','alice','developer',1)", []).unwrap();
+            db.execute(
+                "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at)
+                 VALUES ('alice','ou_alice','爱丽丝',?1,?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,reporter_open_id,reporter_name,created_at,updated_at)
+                 VALUES ('cap_long',88,'feishu-sync','alice','超长报告锚点迁移','', 'p_long','accepted','ou_pm_long','产品小美',?1,?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_capsule_cards
+                 (capsule_id,project_id,chat_id,chat_type,source_message_id,card_message_id,reporter_open_id,reporter_name,card_stage,card_revision,active_dispatch_id,updated_at)
+                 VALUES ('cap_long','p_long','oc_long','group','om_src_long','om_old_card','ou_pm_long','产品小美','analyzing',2,'fd_long',?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_dispatches
+                 (id,target_user_id,sender_open_id,sender_name,reporter_open_id,chat_id,chat_type,message_id,reply_card_id,mode,prompt,status,capsule_id,created_at,updated_at)
+                 VALUES ('fd_long','alice','ou_pm_long','产品小美','ou_pm_long','oc_long','group','om_src_long','om_old_card','analysis','排查超长日志','running','cap_long',?1,?1)",
+                [now],
+            )
+            .unwrap();
+            let tok = hub.issue_token(&db, "alice", None).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            h
+        };
+
+        let api = FeishuBotApi::with_base("cli_f4", "sec_f4", Brand::Feishu, format!("http://{addr}"));
+        hub.bot.set_api_for_test(api.clone());
+
+        // 生成 >24KB 的分析报告，触发 >20KB 分片与主控卡片锚点迁移
+        let long_summary = (0..320)
+            .map(|i| format!("### 排查段落 #{i}\n- 文件 `crates/pay/src/handler_{i}.rs` 存在并发重试导致连接池耗尽风险。\n"))
+            .collect::<String>();
+        assert!(long_summary.len() > 24_000);
+
+        let _ = report_result(
+            State(hub.clone()),
+            alice_h,
+            AxumPath("fd_long".into()),
+            Json(DispatchResultReq {
+                status: "analysis_ready".into(),
+                task_id: Some("task_long_1".into()),
+                task_title: Some("超长报告锚点迁移".into()),
+                project_name: Some("支付网关".into()),
+                branch: Some("feat/long".into()),
+                agent: Some("codex".into()),
+                summary: long_summary,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 1. 旧卡 om_old_card 被原位更新为无按钮导航头
+        {
+            let patches = patched_cards.lock().unwrap();
+            assert_eq!(patches.len(), 1);
+            assert_eq!(patches[0].0, "om_old_card");
+            assert!(patches[0].1.contains("分片回复在下方"), "旧卡应更新为分片导航头");
+            assert!(!patches[0].1.contains("\"tag\":\"button\""), "旧卡不得残留交互按钮");
+        }
+
+        // 2. 分片已发送，且 feishu_capsule_cards / feishu_dispatches / feishu_dispatch_actions 均已迁移到新末片卡 ID
+        let last_chunk_mid = {
+            let sent = sent_cards.lock().unwrap();
+            assert!(sent.len() >= 2, "超 20KB 报告应拆分为多张分片卡片，实际={}", sent.len());
+            sent.last().unwrap().0.clone()
+        };
+        let (card_mid_in_db, disp_card_mid, act_card_mid, tok_cancel): (String, String, String, String) = {
+            let db = hub.db();
+            let cm: String = db
+                .query_row("SELECT card_message_id FROM feishu_capsule_cards WHERE capsule_id='cap_long'", [], |r| r.get(0))
+                .unwrap();
+            let dm: String = db
+                .query_row("SELECT reply_card_id FROM feishu_dispatches WHERE id='fd_long'", [], |r| r.get(0))
+                .unwrap();
+            let (am, tc): (String, String) = db
+                .query_row("SELECT card_message_id, token_cancel FROM feishu_dispatch_actions WHERE dispatch_id='fd_long'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            (cm, dm, am, tc)
+        };
+        assert_eq!(card_mid_in_db, last_chunk_mid);
+        assert_eq!(disp_card_mid, last_chunk_mid);
+        assert_eq!(act_card_mid, last_chunk_mid);
+
+        // 3. 未绑定原提单人点击新末片卡上的 [停止 / 取消] 按钮依然生效并灰化终态卡片
+        let stop_resp = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_long_stop".into(),
+                operator_open_id: "ou_pm_long".into(),
+                operator_name: Some("产品小美".into()),
+                message_id: last_chunk_mid,
+                place: ChatPlace { id: "oc_long".into(), kind: ChatKind::Group, name: None },
+                token: tok_cancel,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stop_resp["toast"]["type"], "info");
+        assert_eq!(stop_resp["card"]["data"]["header"]["template"], "grey");
+
+        srv.abort();
+        let _ = srv.await;
+    }
 }

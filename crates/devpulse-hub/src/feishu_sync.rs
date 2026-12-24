@@ -2156,6 +2156,7 @@ pub enum IntakeError {
 }
 
 /// 非开发群提单：先向项目绑定的飞书多维表写入正式源记录，再走同一条同步管线生成 `#H-xx` 胶囊或待认领池项。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_intake_from_feishu(
     hub: &Hub,

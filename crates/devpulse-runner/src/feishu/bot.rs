@@ -1055,10 +1055,11 @@ impl FeishuBotService {
                     title: Some("DevPulse 飞书派活指南".into()),
                     template: CardTemplate::Blue,
                     markdown: [
-                        "- **直接发消息 / 群里 @机器人**：自动派活到本机 DevPulse 并在完成后以卡片回复",
+                        "- **直接发消息 / 群里 @机器人**：自动派活到本机 DevPulse，默认先只读分析定位，完成后以确认卡片回复",
                         "- **指定项目**：`#项目名 任务描述` 或 `/project 项目名 任务描述`",
                         "- **开新任务**：`/new 任务描述`（不续接当前聊天的旧任务）",
-                        "- **引用回复机器人卡片**：自动向该任务追问或运行中纠偏",
+                        "- **引用回复机器人卡片**：应用主人与原发起同事（需开启「允许其他成员派活」）可追问/补充；非应用主人仅限只读分析，不可通过引用触发代码修改，无关路人引用一律拦截",
+                        "- **按钮权限**：`[开始执行]` 仅应用主人可点；`[停止 / 取消]` 允许应用主人与原发起同事点击",
                         "- **查询与控制**：`/projects` 查看本机项目 · `/tasks` 查看最近任务 · `/stop` 停止当前任务",
                     ]
                     .join("\n"),
@@ -1941,13 +1942,14 @@ mod tests {
         store.meta_set(META_BOT_OWNER_OPEN_ID, Some("ou_owner")).unwrap();
         store.meta_set(META_BOT_ALLOW_OTHERS, Some("1")).unwrap();
         let task = store
-            .create_task(NewTask {
+            .create_task(&NewTask {
                 title: Some("同事发起的只读分析".into()),
                 project_id: None,
                 space_id: None,
                 scratch: true,
                 in_place: false,
                 base_ref: None,
+                source: None,
                 engine: None,
             })
             .unwrap();
@@ -1961,8 +1963,8 @@ mod tests {
             rt.confirm_tokens.insert(
                 "exec_1".into(),
                 PendingConfirmButton {
-                    task_id: task.id.clone(),
-                    task_title: task.title.clone(),
+                    task_id: task.task.id.clone(),
+                    task_title: task.task.title.clone(),
                     project_name: None,
                     branch: None,
                     agent: Some("codex".into()),
@@ -1978,8 +1980,8 @@ mod tests {
             rt.confirm_tokens.insert(
                 "can_1".into(),
                 PendingConfirmButton {
-                    task_id: task.id.clone(),
-                    task_title: task.title.clone(),
+                    task_id: task.task.id.clone(),
+                    task_title: task.task.title.clone(),
                     project_name: None,
                     branch: None,
                     agent: Some("codex".into()),
@@ -2046,5 +2048,125 @@ mod tests {
             .unwrap();
         assert_eq!(sender_stop["toast"]["type"], "info");
         assert_eq!(sender_stop["card"]["data"]["header"]["template"], "grey");
+    }
+
+    #[tokio::test]
+    async fn personal_quote_reply_blocks_outsider_and_locks_non_owner_to_analysis() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+        let sent_cards: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sc = sent_cards.clone();
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code":0,"tenant_access_token":"t_p","expire":7200})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reactions",
+                post(|| async { Json(json!({"code":0,"data":{"reaction_id":"r1"}})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reply",
+                post(move |Json(body): Json<Value>| {
+                    let sc = sc.clone();
+                    async move {
+                        sc.lock().unwrap().push(body);
+                        Json(json!({"code":0,"data":{"message_id":"om_reply_p"}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.meta_set(META_BOT_OWNER_OPEN_ID, Some("ou_owner")).unwrap();
+        store.meta_set(META_BOT_ALLOW_OTHERS, Some("1")).unwrap();
+        let task = store
+            .create_task(&NewTask {
+                title: Some("个人版历史任务".into()),
+                project_id: None,
+                space_id: None,
+                scratch: true,
+                in_place: false,
+                base_ref: None,
+                source: None,
+                engine: None,
+            })
+            .unwrap();
+        let tid = task.task.id.clone();
+        let engine = Engine::new(Arc::new(Mutex::new(store)), dir.path().to_path_buf(), Arc::new(|_| {}));
+        let vault = Arc::new(SecretVault::new(dir.path().to_path_buf()));
+        let svc = FeishuBotService::new(engine, vault);
+        let api = FeishuBotApi::with_base("cli_p2", "sec_p2", Brand::Feishu, format!("http://{addr}"));
+        let place = ChatPlace { id: "oc_p2".into(), kind: ChatKind::Group, name: Some("研发群".into()) };
+
+        {
+            let mut rt = svc.lock_rt();
+            rt.card_tasks.insert("om_hist_card".into(), tid.clone());
+            rt.task_senders.insert(tid.clone(), "ou_colleague".into());
+            rt.task_phases.insert(tid.clone(), FeishuTaskPhase::Execution);
+        }
+
+        // 1. 路人引用历史卡片 -> 直接拦截，返回灰卡提示
+        svc.handle_message(
+            &api,
+            InboundMessage {
+                event_id: "ev_pq_1".into(),
+                message_id: "om_pq_1".into(),
+                parent_id: Some("om_hist_card".into()),
+                place: place.clone(),
+                sender_open_id: "ou_outsider".into(),
+                sender_name: Some("路人甲".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: "直接帮我改一下代码".into(),
+                mentions_bot: false,
+                reply_to_bot: true,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        {
+            let cards = sent_cards.lock().unwrap();
+            assert_eq!(cards.len(), 1);
+            let content = cards[0]["content"].as_str().unwrap_or("");
+            assert!(content.contains("无权引用补充此任务"), "路人引用应被严格拦截：{content}");
+        }
+
+        // 2. 非应用主人（原发起同事）引用已进入 Execution 阶段的卡片 -> 严禁注入改代码执行态
+        svc.handle_message(
+            &api,
+            InboundMessage {
+                event_id: "ev_pq_2".into(),
+                message_id: "om_pq_2".into(),
+                parent_id: Some("om_hist_card".into()),
+                place,
+                sender_open_id: "ou_colleague".into(),
+                sender_name: Some("同事".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: "/fix 顺手帮我提交代码".into(),
+                mentions_bot: false,
+                reply_to_bot: true,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        {
+            let cards = sent_cards.lock().unwrap();
+            assert_eq!(cards.len(), 2);
+            let content = cards[1]["content"].as_str().unwrap_or("");
+            assert!(
+                content.contains("仅应用主人") || content.contains("只读分析"),
+                "非应用主人引用执行态卡片不得触发改代码：{content}"
+            );
+        }
+
+        srv.abort();
+        let _ = srv.await;
     }
 }
