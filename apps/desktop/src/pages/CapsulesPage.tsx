@@ -45,7 +45,21 @@ interface LocalCapsule {
 
 const LOCAL_KEY = "dp.localCapsules.v1";
 const LOCAL_MAX = 50;
-const STATUS_LABEL: Record<string, string> = { pool: "待认领", open: "待接收", accepted: "处理中", done: "已完成", declined: "已退回" };
+const STATUS_LABEL: Record<string, string> = {
+  pool: "待认领",
+  open: "待接收",
+  accepted: "处理中",
+  done: "已完成",
+  declined: "已退回",
+  cancelled: "已取消",
+  stopped: "已停止",
+};
+
+function canDeletePoolCapsule(c: CapsuleItem, me: any): boolean {
+  if (c.status !== "pool" || c.to_user) return false;
+  if (!me) return false;
+  return me.role === "admin" || c.from_user === me.id;
+}
 
 function isLegacyDefaultProject(p: Pick<HubProject, "slug">): boolean {
   return p.slug.trim().toLowerCase() === "default";
@@ -199,6 +213,7 @@ export function CapsulesPage() {
   const [hubCapsules, setHubCapsules] = useState<CapsuleItem[]>([]);
   const [poolCount, setPoolCount] = useState<number>(0);
   const [claimingId, setClaimingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [projectFilter, setProjectFilter] = useState<string>("");
   const [contacts, setContacts] = useState<any[]>([]);
@@ -386,6 +401,28 @@ export function CapsulesPage() {
     }
   };
 
+  const deletePoolItem = async (c: CapsuleItem) => {
+    if (!spaceId || deletingId) return;
+    const ok = await confirmDialog(
+      "删除待认领任务",
+      <p>确认删除待认领任务 <b>#H-{c.no}「{c.title}」</b>？此操作不可撤销。</p>,
+      { danger: true, okText: "确认删除" },
+    );
+    if (!ok) return;
+    setDeletingId(c.id);
+    try {
+      await api.hub("DELETE", `/api/capsules/${c.id}`, undefined, spaceId);
+      toast(`已删除 #H-${c.no}`, c.title, "success");
+      if (openHubId === c.id) setOpenHubId(null);
+      await loadHub(box, projectFilter);
+    } catch (e) {
+      toastError(e, "删除失败");
+      await loadHub(box, projectFilter);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const recentHubProjectId = useMemo(() => {
     const isValidTarget = (id: string | null | undefined): id is string =>
       !!id && hubProjects.some((p) => p.id === id && !isLegacyDefaultProject(p));
@@ -528,7 +565,7 @@ export function CapsulesPage() {
                           <button
                             type="button"
                             className="btn small"
-                            disabled={claimingId === c.id}
+                            disabled={claimingId === c.id || deletingId === c.id}
                             onClick={() => claimPoolItem(c, false)}
                           >
                             {claimingId === c.id ? "认领中…" : "认领"}
@@ -536,12 +573,22 @@ export function CapsulesPage() {
                           <button
                             type="button"
                             className="btn primary small"
-                            disabled={claimingId === c.id}
+                            disabled={claimingId === c.id || deletingId === c.id}
                             onClick={() => claimPoolItem(c, true)}
                           >
                             认领并派活
                           </button>
                         </>
+                      )}
+                      {canDeletePoolCapsule(c, activeTeam?.user) && (
+                        <button
+                          type="button"
+                          className="btn small danger"
+                          disabled={deletingId === c.id || claimingId === c.id}
+                          onClick={() => deletePoolItem(c)}
+                        >
+                          <Icon name="trash" size={13} />{deletingId === c.id ? "删除中…" : "删除"}
+                        </button>
                       )}
                       {box === "inbox" && ["open", "accepted"].includes(c.status) && c.context && (
                         <span className="cap-ready-hint"><Icon name="spark" size={11} />含结构化现场 · 可一键恢复</span>
@@ -1227,6 +1274,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
   const [reply, setReply] = useState("");
   const [claiming, setClaiming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [distilling, setDistilling] = useState(false);
   const [manualProjectId, setManualProjectId] = useState<string>("");
   const projects = useStore(scopedProjectsOf);
@@ -1320,6 +1368,27 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       load();
     } finally {
       setClaiming(false);
+    }
+  };
+
+  const deleteHere = async () => {
+    if (!spaceId || deleting) return;
+    const ok = await confirmDialog(
+      "删除待认领任务",
+      <p>确认删除待认领任务 <b>#H-{c.no}「{c.title}」</b>？此操作不可撤销。</p>,
+      { danger: true, okText: "确认删除" },
+    );
+    if (!ok) return;
+    setDeleting(true);
+    try {
+      await api.hub("DELETE", `/api/capsules/${id}`, undefined, spaceId);
+      toast(`已删除 #H-${c.no}`, c.title, "success");
+      onClose();
+    } catch (e) {
+      toastError(e, "删除失败");
+      load();
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -1418,12 +1487,17 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       <div className="row-flex cap-status-bar">
         {isPool && (
           <>
-            <button className="btn small" disabled={claiming} onClick={() => claimHere(false)}>
+            <button className="btn small" disabled={claiming || deleting} onClick={() => claimHere(false)}>
               {claiming ? "认领中…" : "认领此事项"}
             </button>
-            <button className="btn primary small" disabled={claiming} onClick={() => claimHere(true)}>
+            <button className="btn primary small" disabled={claiming || deleting} onClick={() => claimHere(true)}>
               认领并派活
             </button>
+            {canDeletePoolCapsule(c, me) && (
+              <button className="btn small danger" disabled={deleting || claiming} onClick={deleteHere}>
+                <Icon name="trash" size={13} />{deleting ? "删除中…" : "删除"}
+              </button>
+            )}
           </>
         )}
         {isReceiver && c.status === "open" && (
@@ -1438,7 +1512,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
             <Icon name="book" size={13} />{distilling ? "沉淀中…" : "沉淀为知识词条"}
           </button>
         )}
-        {c.from_user === me?.id && ["done", "declined"].includes(c.status) && <button className="btn small" onClick={() => setStatus("open")}>重新打开</button>}
+        {c.from_user === me?.id && ["done", "declined", "cancelled"].includes(c.status) && <button className="btn small" onClick={() => setStatus("open")}>重新打开</button>}
       </div>
 
       <div className="cap-events">

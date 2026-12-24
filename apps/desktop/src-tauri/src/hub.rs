@@ -1212,6 +1212,45 @@ impl HubDispatchBridge {
         }
     }
 
+    /// 桌面端在只读分析阶段手动停止任务时，同步上报 Hub 更新飞书卡片与关联胶囊状态。
+    pub fn mark_task_stopped_from_desktop(&self, task_id: &str) {
+        let awaiting = self
+            .awaiting_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+        let Some(a) = awaiting else {
+            return;
+        };
+        let task_title = self
+            .engine
+            .store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_task(task_id)
+            .map(|t| t.title)
+            .ok();
+        let hub = self.hub.clone();
+        let tid = task_id.to_string();
+        tokio::spawn(async move {
+            let _ = hub
+                .request(
+                    &a.hub_url,
+                    &a.hub_token,
+                    "POST",
+                    &format!("/api/feishu/dispatches/{}/result", a.dispatch_id),
+                    Some(json!({
+                        "status": "cancelled",
+                        "task_id": tid,
+                        "task_title": task_title,
+                        "project_name": a.project_name,
+                        "summary": "已在 DevPulse 桌面端手动停止该任务。",
+                    })),
+                )
+                .await;
+        });
+    }
+
     /// 由 SSE 流收到 `feishu_dispatch` / `feishu_approval_decision` 时毫秒级唤醒领取。
     pub fn wake(&self) {
         self.wake.notify_one();
@@ -1453,24 +1492,85 @@ impl HubDispatchBridge {
                 let Some(did) = item.get("dispatch_id").and_then(Value::as_str) else {
                     continue;
                 };
-                if let Some(tid) = item.get("task_id").and_then(Value::as_str) {
-                    let _ = self.engine.interrupt(tid).await;
-                    let updated = self
-                        .engine
-                        .store()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .set_task_status(tid, TaskStatus::Stopped)
-                        .ok();
-                    if let Some(task) = updated {
-                        self.engine.emit_public(EngineEvent::TaskUpdated { task });
+                let resolved_tid = item
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let g = self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner());
+                        g.iter()
+                            .find(|(_, v)| v.dispatch_id == did)
+                            .map(|(tid, _)| tid.clone())
+                    })
+                    .or_else(|| {
+                        let g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                        g.iter()
+                            .find(|(_, v)| v.dispatch_id == did)
+                            .map(|(tid, _)| tid.clone())
+                    });
+
+                let mut ack_ready = true;
+                if let Some(tid) = resolved_tid {
+                    if let Some(active_entry) = self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid) {
+                        self.inflight_dispatches
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&active_entry.inflight_key);
                     }
-                    self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(tid);
+                    self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+                    if let Err(e) = self.engine.interrupt(&tid).await {
+                        eprintln!("[devpulse-desktop] 飞书取消动作 interrupt 失败 task={tid}: {e}");
+                    }
+                    let update_res = {
+                        let mut s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                        let updated_task = s.set_task_status(&tid, TaskStatus::Stopped);
+                        let notice_item = s.task_detail(&tid).ok().and_then(|d| {
+                            let turn = d.turns.last()?;
+                            s.append_item(
+                                &turn.id,
+                                ItemKind::Notice,
+                                Some(&format!("feishu_cancel:{did}")),
+                                &json!({
+                                    "type": "feishu_cancelled",
+                                    "text": "已在飞书分析卡片点击「停止 / 取消」，任务已同步停止。",
+                                }),
+                            )
+                            .ok()
+                            .flatten()
+                        });
+                        (updated_task, notice_item)
+                    };
+                    match update_res.0 {
+                        Ok(task) => {
+                            let title = task.title.clone();
+                            if let Some(item) = update_res.1 {
+                                self.engine.emit_public(EngineEvent::ItemAppended {
+                                    task_id: tid.clone(),
+                                    item,
+                                });
+                            }
+                            self.engine.emit_public(EngineEvent::TaskUpdated { task });
+                            self.engine.emit_public(EngineEvent::Notify {
+                                task_id: tid,
+                                level: "info".into(),
+                                title: "飞书卡片已停止任务".into(),
+                                body: title,
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!("[devpulse-desktop] 飞书取消动作更新任务状态失败 task={tid}: {e}");
+                            ack_ready = false;
+                        }
+                    }
                 }
-                let _ = self
-                    .hub
-                    .request(url, token, "DELETE", &format!("/api/feishu/dispatches/{did}/actions/ack"), None)
-                    .await;
+                if ack_ready {
+                    let _ = self
+                        .hub
+                        .request(url, token, "DELETE", &format!("/api/feishu/dispatches/{did}/actions/ack"), None)
+                        .await;
+                }
             }
         }
 
@@ -1873,6 +1973,90 @@ async fn sync_scheduler_pulls_projects_and_kb_without_pushing_local_tasks() {
     assert!(kb_team_dir(&dir, &team.id).join("@team/rules.md").is_file());
 
     runner.abort();
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dispatch_bridge_applies_feishu_cancel_action_and_stops_local_task() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ack_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ack_srv = ack_hits.clone();
+    let mut store = Store::open_in_memory().unwrap();
+    let team = store.upsert_team_space("http://127.0.0.1:0", Some("tid-c"), "测试团队").unwrap();
+    let task = store
+        .create_task(&NewTask {
+            title: Some("飞书待确认任务".into()),
+            space_id: Some(team.id.clone()),
+            scratch: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let task_id = task.task.id.clone();
+    let tid_srv = task_id.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let ack_c = ack_srv.clone();
+            let tid_c = tid_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("DELETE /api/feishu/dispatches/disp_1/actions/ack") {
+                    ack_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    json!({
+                        "dispatches": [],
+                        "decided_approvals": [],
+                        "decided_actions": [{
+                            "dispatch_id": "disp_1",
+                            "task_id": tid_c,
+                            "decision": "cancel",
+                            "decided_at": 123456
+                        }]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = format!("http://{addr}");
+    let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ev_sink = events.clone();
+    let engine = Engine::new(
+        Arc::new(Mutex::new(store)),
+        dir.clone(),
+        Arc::new(move |e| match e {
+            EngineEvent::TaskUpdated { task } => ev_sink.lock().unwrap().push(format!("task:{}", task.status.as_str())),
+            EngineEvent::Notify { title, .. } => ev_sink.lock().unwrap().push(format!("notify:{title}")),
+            _ => {}
+        }),
+    );
+    let bridge = HubDispatchBridge::new(engine.clone(), hub);
+    bridge.poll_space(&team.id, &url, "tok-1", "dev-1").await;
+
+    let final_task = engine.store().lock().unwrap().get_task(&task_id).unwrap();
+    assert_eq!(final_task.status, TaskStatus::Stopped);
+    assert_eq!(ack_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let emitted = events.lock().unwrap().clone();
+    assert!(emitted.iter().any(|e| e == "task:stopped"), "events={emitted:?}");
+    assert!(emitted.iter().any(|e| e.starts_with("notify:")), "events={emitted:?}");
+
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

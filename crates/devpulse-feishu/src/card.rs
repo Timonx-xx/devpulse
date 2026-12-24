@@ -59,18 +59,65 @@ pub struct CardOut {
 }
 
 /// 卡片按钮回调携带的精简载荷。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ButtonCallbackValue {
     pub t: String,
+    #[serde(default)]
     pub p: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dm: bool,
 }
 
-/// 构造飞书卡片 JSON 2.0 字符串（`update_multi: true`，支持后续原位改卡）。
-pub fn build_card_json(card: &CardOut, place: &ChatPlace) -> String {
+/// 容错解析飞书卡片按钮回传的 `action.value`：
+/// 兼容对象或 JSON 字符串，兼容 `dm` 为 bool / `"true"` / `"false"` / `1` / `0`，兼容缺省 `p`。
+pub fn parse_button_callback_value(raw: &Value) -> Result<ButtonCallbackValue, String> {
+    let owned;
+    let obj = match raw {
+        Value::Object(m) => m,
+        Value::String(s) => {
+            owned = serde_json::from_str::<Value>(s)
+                .map_err(|e| format!("按钮 value 字符串不是合法 JSON：{e}"))?;
+            owned
+                .as_object()
+                .ok_or_else(|| "按钮 value 解析后不是 JSON 对象".to_string())?
+        }
+        _ => return Err("按钮 value 必须是 JSON 对象".into()),
+    };
+    let token = obj
+        .get("t")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "按钮回调缺少有效令牌 t".to_string())?
+        .to_string();
+    let place_id = obj
+        .get("p")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let dm = match obj.get("dm") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Some(other) => return Err(format!("按钮回调 dm 字段类型非法：{other}")),
+    };
+    Ok(ButtonCallbackValue { t: token, p: place_id, dm })
+}
+
+/// 构造飞书卡片 JSON 2.0 `Value`（`update_multi: true`，超长正文自动按上限安全截断）。
+pub fn build_card_value(card: &CardOut, place: &ChatPlace) -> Value {
     let mut elements: Vec<Value> = Vec::new();
-    let trimmed = card.markdown.trim();
+    let clamped = if card.markdown.len() > MAX_CARD_MARKDOWN_BYTES {
+        split_markdown(&card.markdown, MAX_CARD_MARKDOWN_BYTES)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    } else {
+        card.markdown.clone()
+    };
+    let trimmed = clamped.trim();
     if !trimmed.is_empty() {
         let content = if card.muted && card.title.as_deref().is_none_or(str::is_empty) {
             format!("<font color='grey'>{trimmed}</font>")
@@ -145,7 +192,33 @@ pub fn build_card_json(card: &CardOut, place: &ChatPlace) -> String {
         });
     }
 
-    serde_json::to_string(&root).unwrap_or_else(|_| "{}".into())
+    root
+}
+
+/// 构造飞书卡片 JSON 2.0 字符串（`update_multi: true`，支持后续原位改卡）。
+pub fn build_card_json(card: &CardOut, place: &ChatPlace) -> String {
+    serde_json::to_string(&build_card_value(card, place)).unwrap_or_else(|_| "{}".into())
+}
+
+/// 构造 `card.action.trigger` 同步回调响应（弹出 toast，并可选立即原位刷新卡片 2.0 内容）。
+pub fn card_callback_response(
+    toast_type: &str,
+    toast_content: &str,
+    card: Option<(&CardOut, &ChatPlace)>,
+) -> Value {
+    let mut resp = json!({
+        "toast": {
+            "type": toast_type,
+            "content": toast_content,
+        }
+    });
+    if let Some((c, place)) = card {
+        resp["card"] = json!({
+            "type": "raw",
+            "data": build_card_value(c, place),
+        });
+    }
+    resp
 }
 
 /// 按字节上限切分 Markdown，保证 UTF-8 字符边界完整且代码块围栏（```` ``` ````）在每一段都正确闭合与续开。
@@ -231,9 +304,11 @@ pub fn task_result_card(
     let (badge, template) = match status {
         "completed" => ("任务完成", CardTemplate::Green),
         "failed" => ("任务失败", CardTemplate::Red),
-        "interrupted" | "cancelled" | "stopped" => ("任务已停止", CardTemplate::Grey),
+        "cancelled" => ("任务已取消", CardTemplate::Grey),
+        "interrupted" | "stopped" => ("任务已停止", CardTemplate::Grey),
         _ => ("任务进展", CardTemplate::Blue),
     };
+    let is_cancelled = status == "cancelled";
     let is_stopped = matches!(status, "interrupted" | "cancelled" | "stopped");
     let mut meta = Vec::new();
     if let Some(p) = project_name.filter(|s| !s.trim().is_empty()) {
@@ -254,12 +329,15 @@ pub fn task_result_card(
         md.push_str(match status {
             "completed" => "本轮执行已完成（无正文回复）。",
             "failed" => "执行失败，请在 DevPulse 桌面端查看详细日志。",
+            _ if is_cancelled => "任务已取消。",
             _ if is_stopped => "任务已手动停止。",
             _ => "本轮执行已结束。",
         });
     } else {
         md.push_str(body);
-        if is_stopped {
+        if is_cancelled {
+            md.push_str("\n\n<font color='grey'>（任务已取消）</font>");
+        } else if is_stopped {
             md.push_str("\n\n<font color='grey'>（任务已手动停止）</font>");
         }
     }
@@ -411,5 +489,36 @@ mod tests {
             assert_eq!(fence_count % 2, 0, "unclosed fence in chunk:\n{part}");
         }
         assert!(parts[1].starts_with("```rust\n"));
+    }
+
+    #[test]
+    fn parses_lenient_button_callback_values_and_builds_callback_response() {
+        let v1 = json!({"t": "hcan_1", "p": "ou_1", "dm": true});
+        let p1 = parse_button_callback_value(&v1).unwrap();
+        assert_eq!(p1, ButtonCallbackValue { t: "hcan_1".into(), p: "ou_1".into(), dm: true });
+
+        // 兼容飞书回传 dm 字符串与缺省 p
+        let v2 = json!({"t": "hcan_2", "dm": "true"});
+        let p2 = parse_button_callback_value(&v2).unwrap();
+        assert_eq!(p2, ButtonCallbackValue { t: "hcan_2".into(), p: String::new(), dm: true });
+
+        // 兼容 JSON 字符串形式 value
+        let v3 = json!(r#"{"t":"hcan_3","p":"oc_grp","dm":"0"}"#);
+        let p3 = parse_button_callback_value(&v3).unwrap();
+        assert_eq!(p3, ButtonCallbackValue { t: "hcan_3".into(), p: "oc_grp".into(), dm: false });
+
+        // 缺令牌必须显式报错
+        assert!(parse_button_callback_value(&json!({"p": "oc_grp"})).is_err());
+
+        let place = ChatPlace { id: "oc_grp".into(), kind: ChatKind::Group, name: None };
+        let cancelled = task_result_card("cancelled", "登录按钮无响应", Some("devpulse"), None, Some("codex"), "分析摘要");
+        let resp = card_callback_response("info", "已停止并取消任务", Some((&cancelled, &place)));
+        assert_eq!(resp["toast"]["type"], "info");
+        assert_eq!(resp["toast"]["content"], "已停止并取消任务");
+        assert_eq!(resp["card"]["type"], "raw");
+        assert_eq!(resp["card"]["data"]["schema"], "2.0");
+        assert_eq!(resp["card"]["data"]["header"]["template"], "grey");
+        assert!(resp["card"]["data"]["header"]["title"]["content"].as_str().unwrap().starts_with("任务已取消"));
+        assert_eq!(resp["card"]["data"]["body"]["elements"].as_array().unwrap().len(), 1);
     }
 }

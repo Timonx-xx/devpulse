@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS feishu_dispatches (
   branch          TEXT,
   agent           TEXT,
   result_summary  TEXT,
+  capsule_id      TEXT,
   created_at      INTEGER NOT NULL,
   updated_at      INTEGER NOT NULL
 );
@@ -156,6 +157,9 @@ pub fn ensure_feishu_bot_columns(conn: &Connection) -> rusqlite::Result<()> {
         .collect();
     if !dcols.iter().any(|c| c == "mode") {
         conn.execute("ALTER TABLE feishu_dispatches ADD COLUMN mode TEXT NOT NULL DEFAULT 'analysis'", [])?;
+    }
+    if !dcols.iter().any(|c| c == "capsule_id") {
+        conn.execute("ALTER TABLE feishu_dispatches ADD COLUMN capsule_id TEXT", [])?;
     }
     Ok(())
 }
@@ -920,6 +924,39 @@ pub async fn events_callback(State(hub): State<Hub>, headers: HeaderMap, body: B
         .get("event_type")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    if event_type == "card.action.trigger" {
+        let Some(api) = hub.feishu_api() else {
+            let msg = "团队中心尚未配置飞书应用，无法处理卡片回调".to_string();
+            eprintln!("[devpulse-hub] {msg}");
+            return Ok(Json(devpulse_feishu::card::card_callback_response("error", &msg, None)));
+        };
+        let raw_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        return match devpulse_feishu::ws::parse_ws_payload_checked(&api, &raw_bytes).await {
+            Ok(Some(devpulse_feishu::ws::InboundEvent::CardAction(action))) => {
+                let ans = crate::feishu_bot::handle_hub_card_action(&hub, &api, action)
+                    .await
+                    .unwrap_or_else(|| {
+                        let msg = "卡片回调未返回处理结果，请刷新状态后重试".to_string();
+                        eprintln!("[devpulse-hub] {msg}");
+                        api.record_callback_error(msg.clone());
+                        devpulse_feishu::card::card_callback_response("error", &msg, None)
+                    });
+                Ok(Json(ans))
+            }
+            Ok(_) => {
+                let msg = "未识别的飞书卡片回调内容".to_string();
+                eprintln!("[devpulse-hub] {msg}");
+                api.record_callback_error(msg.clone());
+                Ok(Json(devpulse_feishu::card::card_callback_response("error", &msg, None)))
+            }
+            Err(err) => {
+                let msg = format!("卡片回调解析失败：{err}");
+                eprintln!("[devpulse-hub] {msg}");
+                api.record_callback_error(msg.clone());
+                Ok(Json(devpulse_feishu::card::card_callback_response("error", &msg, None)))
+            }
+        };
+    }
     let event = payload.get("event").unwrap_or(&Value::Null);
     let doc_token = event
         .get("file_token")

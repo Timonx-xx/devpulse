@@ -172,6 +172,10 @@ impl FeishuBotApi {
             .clone()
     }
 
+    pub fn record_callback_error(&self, msg: String) {
+        self.record_send_error(msg);
+    }
+
     fn record_send_error(&self, msg: String) {
         let entry = (msg, now_ms());
         *self.last_send_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry.clone());

@@ -689,6 +689,14 @@ function ItemView({
           </div>
         );
       }
+      if (p.type === "feishu_cancelled") {
+        return (
+          <div className="notice">
+            <Icon name="stop" size={13} />
+            <span>{p.text ?? p.message ?? "已在飞书卡片中停止/取消任务"}</span>
+          </div>
+        );
+      }
       if (p.type === "compaction") {
         return (
           <div className="notice">

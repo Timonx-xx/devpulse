@@ -1437,6 +1437,7 @@ pub fn parse_intake_command(raw: &str) -> Option<ParsedIntake> {
 
 #[derive(Debug)]
 pub struct IntakeOutcome {
+    pub capsule_id: String,
     pub capsule_no: i64,
     pub project_name: String,
     pub assigned_to_name: Option<String>,
@@ -1676,6 +1677,26 @@ pub async fn create_intake_from_feishu(
 
     let capsule_id = summary.last_capsule_id.unwrap_or_default();
     let capsule_no = summary.last_capsule_no.unwrap_or(0);
+    if !capsule_id.is_empty() && !reporter_open_id.is_empty() {
+        let db = hub.db();
+        let existing: Option<String> = db
+            .query_row("SELECT source_meta_json FROM capsules WHERE id=?1", [&capsule_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        let mut obj = existing
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("reporter_open_id".into(), json!(reporter_open_id));
+        if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
+            let _ = db.execute(
+                "UPDATE capsules SET source_meta_json=?1 WHERE id=?2",
+                params![encoded, capsule_id],
+            );
+        }
+    }
     let assigned_to_name = {
         let db = hub.db();
         db.query_row(
@@ -1689,6 +1710,7 @@ pub async fn create_intake_from_feishu(
     };
 
     Ok(IntakeOutcome {
+        capsule_id,
         capsule_no,
         project_name,
         assigned_to_name,

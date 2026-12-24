@@ -1179,6 +1179,80 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     Ok(Json(json!({"ok": true, "capsule": capsule, "writeback": writeback})))
 }
 
+/// 删除待认领池中未被认领的胶囊任务：仅发起者或团队管理员可删，已认领任务禁止直接删除（需先释放）。
+async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let (actor_id, project_id, cap_no) = {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let u = hub.auth_db(&tx, &headers)?;
+        let row: Option<(i64, String, Option<String>, String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT no, from_user, to_user, status, project_id, source_meta_json FROM capsules WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((no, from_user, to_user, status, project_id, source_meta_json)) = row else {
+            return Err(ApiError(StatusCode::NOT_FOUND, "胶囊不存在".into()));
+        };
+        if u.role != "admin"
+            && let Some(ref pid) = project_id
+            && !projects::can_access_project(&tx, &u.id, pid)?
+        {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权访问该项目待认领池".into()));
+        }
+        let is_admin = u.role == "admin";
+        let is_initiator = from_user == u.id || {
+            source_meta_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|v| v.get("reporter_open_id").and_then(Value::as_str).map(str::to_string))
+                .is_some_and(|rep_oid| {
+                    tx.query_row(
+                        "SELECT open_id FROM feishu_member_bindings WHERE user_id=?1",
+                        [&u.id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                        == Some(rep_oid.as_str())
+                })
+        };
+        if !is_admin && !is_initiator {
+            return Err(ApiError(StatusCode::FORBIDDEN, "仅发起者或团队管理员可删除待认领任务".into()));
+        }
+        if status != "pool" || to_user.is_some() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "该任务已被认领或不再处于待认领状态，不可直接删除（如需删除请先释放回待认领池）".into(),
+            ));
+        }
+        tx.execute("DELETE FROM capsule_events WHERE capsule_id=?1", [&id])?;
+        tx.execute("UPDATE feishu_dispatches SET capsule_id=NULL WHERE capsule_id=?1", [&id])?;
+        let deleted = tx.execute(
+            "DELETE FROM capsules WHERE id=?1 AND status='pool' AND to_user IS NULL",
+            [&id],
+        )?;
+        if deleted == 0 {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "该任务刚刚已被他人认领或删除，请刷新列表".into(),
+            ));
+        }
+        tx.commit()?;
+        (u.id, project_id, no)
+    };
+
+    if let Some(pid) = project_id {
+        hub.stream.notify_projects(vec![pid], "capsules.updated", &actor_id);
+    } else {
+        hub.stream.notify_team("capsules.updated", &actor_id);
+    }
+    Ok(Json(json!({ "ok": true, "deleted_id": id, "no": cap_no })))
+}
+
 #[derive(Deserialize)]
 struct StatusReq {
     status: String,
@@ -1198,7 +1272,7 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         let c = load_capsule(&db, &id, &u)?;
         let allowed = match (c["status"].as_str(), req.status.as_str()) {
             (Some("open"), "accepted" | "declined") | (Some("accepted"), "done") => c["to_user"] == u.id,
-            (Some("done" | "declined"), "open") => c["from_user"] == u.id,
+            (Some("done" | "declined" | "cancelled"), "open") => c["from_user"] == u.id,
             _ => false,
         };
         if !allowed {
@@ -1349,6 +1423,7 @@ async fn team_activity(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
             "accepted" => format!("{} 已接收处理", to_name.as_deref().unwrap_or("成员")),
             "done" => format!("{} 已完成", to_name.as_deref().unwrap_or("成员")),
             "declined" => format!("{} 已退回", to_name.as_deref().unwrap_or("成员")),
+            "cancelled" => "已停止 / 取消".to_string(),
             _ => status.clone(),
         };
         Ok((
@@ -1512,7 +1587,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/invites/{code}", delete(revoke_invite))
         .route("/api/invites/{code}/revoke", post(revoke_invite))
         .route("/api/capsules", get(list_capsules).post(create_capsule))
-        .route("/api/capsules/{id}", get(get_capsule))
+        .route("/api/capsules/{id}", get(get_capsule).delete(delete_capsule))
         .route("/api/capsules/{id}/claim", post(claim_capsule))
         .route("/api/capsules/{id}/distill", post(kb::distill_capsule))
         .route("/api/capsules/{id}/status", post(capsule_status))
@@ -3206,5 +3281,91 @@ mod tests {
         assert_ne!(after_def["capsule"]["project_id"], "p_def");
         // 最近一次非默认项目活动是上一步发给 Bob 落入的 proj_a
         assert_eq!(after_def["capsule"]["project_id"], "proj_a");
+    }
+
+    #[tokio::test]
+    async fn pool_capsule_deletion_enforces_initiator_or_admin_and_unclaimed_guard() {
+        let h = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let auth = |tok: &str| {
+            let mut hm = HeaderMap::new();
+            hm.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            hm
+        };
+        let (admin, alice, bob) = {
+            let db = h.db();
+            db.execute("INSERT INTO users VALUES ('u_admin','admin','管理员','h','admin',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_alice','alice','爱丽丝','h','member',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_bob','bob','鲍勃','h','member',0,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,name,slug,visibility,created_by,created_at,updated_at)
+                 VALUES ('p1','主项目','main-app','team','u_admin',100,100)",
+                [],
+            )
+            .unwrap();
+            (
+                auth(&h.issue_token(&db, "u_admin", None).unwrap()),
+                auth(&h.issue_token(&db, "u_alice", None).unwrap()),
+                auth(&h.issue_token(&db, "u_bob", None).unwrap()),
+            )
+        };
+
+        // 1. Alice 发起一条未认领胶囊池任务 #1
+        let c1 = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"project_id": "p1", "title": "池任务一"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let id1 = c1["capsule"]["id"].as_str().unwrap().to_string();
+
+        // 非发起人且非管理员 Bob 删除 -> 403 FORBIDDEN
+        let err_bob = delete_capsule(State(h.clone()), bob.clone(), Path(id1.clone())).await.unwrap_err();
+        assert_eq!(err_bob.0, StatusCode::FORBIDDEN);
+
+        // 发起人 Alice 删除自己的未认领任务 -> 200 OK
+        let ok_alice = delete_capsule(State(h.clone()), alice.clone(), Path(id1.clone())).await.unwrap();
+        assert_eq!(ok_alice["ok"], true);
+        assert_eq!(ok_alice["deleted_id"], id1);
+
+        // 2. Alice 发起第二条未认领胶囊池任务 #2 -> 团队管理员可删
+        let c2 = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"project_id": "p1", "title": "池任务二"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let id2 = c2["capsule"]["id"].as_str().unwrap().to_string();
+        let ok_admin = delete_capsule(State(h.clone()), admin.clone(), Path(id2.clone())).await.unwrap();
+        assert_eq!(ok_admin["ok"], true);
+
+        // 3. Alice 发起第三条未认领任务 #3，Bob 认领后 -> 发起人与管理员均不可删除（409 CONFLICT）
+        let c3 = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"project_id": "p1", "title": "池任务三"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let id3 = c3["capsule"]["id"].as_str().unwrap().to_string();
+        let _ = claim_capsule(State(h.clone()), bob.clone(), Path(id3.clone())).await.unwrap();
+
+        let err_claimed_initiator = delete_capsule(State(h.clone()), alice.clone(), Path(id3.clone())).await.unwrap_err();
+        assert_eq!(err_claimed_initiator.0, StatusCode::CONFLICT);
+        let err_claimed_admin = delete_capsule(State(h.clone()), admin.clone(), Path(id3.clone())).await.unwrap_err();
+        assert_eq!(err_claimed_admin.0, StatusCode::CONFLICT);
+
+        // 4. 定向指派任务（非池项）同样不可通过池删除接口删除（409 CONFLICT）
+        let c4 = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({"project_id": "p1", "to_user": "u_bob", "title": "定向任务"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let id4 = c4["capsule"]["id"].as_str().unwrap().to_string();
+        let err_directed = delete_capsule(State(h.clone()), admin.clone(), Path(id4)).await.unwrap_err();
+        assert_eq!(err_directed.0, StatusCode::CONFLICT);
     }
 }

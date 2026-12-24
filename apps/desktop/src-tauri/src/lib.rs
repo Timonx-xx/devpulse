@@ -1049,7 +1049,14 @@ enum TaskUpdate {
 }
 
 #[tauri::command]
-async fn update_task(app: tauri::AppHandle, st: State<'_, AppState>, id: String, update: TaskUpdate) -> CmdResult<Task> {
+async fn update_task(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    bot: State<'_, feishu::BotHandle>,
+    id: String,
+    update: TaskUpdate,
+) -> CmdResult<Task> {
+    let stopped_now = matches!(update, TaskUpdate::Status { status: TaskStatus::Stopped });
     let t = match update {
         TaskUpdate::Rename { title } => store(&st).rename_task(&id, &title, TitleSource::User),
         TaskUpdate::Pin { pinned } => store(&st).set_task_pinned(&id, pinned),
@@ -1064,6 +1071,10 @@ async fn update_task(app: tauri::AppHandle, st: State<'_, AppState>, id: String,
         TaskUpdate::Promote { project_id } => return st.engine.promote_scratch(&id, project_id.as_deref()).await.map_err(err),
     }
     .map_err(err)?;
+    if stopped_now {
+        bot.mark_task_stopped_from_desktop(&id);
+        st.hub_bridge.mark_task_stopped_from_desktop(&id);
+    }
     let _ = app.emit("dp-event", EngineEvent::TaskUpdated { task: t.clone() });
     Ok(t)
 }

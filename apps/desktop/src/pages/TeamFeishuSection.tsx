@@ -45,6 +45,7 @@ const DISPATCH_STATUS_LABEL: Record<string, string> = {
   completed: "已完成",
   failed: "失败",
   interrupted: "已停止",
+  cancelled: "已取消",
 };
 
 function isLocalOrHttpUrl(raw: string): boolean {

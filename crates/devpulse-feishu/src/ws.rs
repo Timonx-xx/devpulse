@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::api::{FeishuApiError, FeishuBotApi, WsClientConfig};
-use crate::card::ButtonCallbackValue;
+use crate::card::{card_callback_response, parse_button_callback_value};
 use crate::proto::{PbFrame, decode_frame, encode_frame};
 use crate::{BotConnectionState, BotStatusSnapshot, ChatKind, ChatPlace, now_ms};
 
@@ -306,15 +306,46 @@ async fn connect_once(
                         };
 
                         let started = Instant::now();
-                        let answer = match parse_ws_payload(api, &payload).await {
-                            Some(ev) => {
+                        let is_card_frame = frame.header("type") == Some("card")
+                            || payload_is_card_action(&payload);
+                        let answer = match parse_ws_payload_checked(api, &payload).await {
+                            Ok(Some(ev)) => {
+                                let is_card_event = matches!(ev, InboundEvent::CardAction(_));
                                 status_tx.send_modify(|s| {
                                     s.last_event_at = Some(now_ms());
                                     s.events_received = s.events_received.saturating_add(1);
                                 });
-                                handler.on_event(ev).await
+                                match handler.on_event(ev).await {
+                                    Some(ans) => Some(ans),
+                                    None if is_card_event || is_card_frame => {
+                                        let msg = "卡片操作回调未返回处理结果，请刷新状态后重试".to_string();
+                                        eprintln!("[devpulse-feishu] {msg}");
+                                        api.record_callback_error(msg.clone());
+                                        Some(card_callback_response("error", &msg, None))
+                                    }
+                                    None => None,
+                                }
                             }
-                            None => None,
+                            Ok(None) => {
+                                if is_card_frame {
+                                    let msg = "收到未识别的卡片回调事件，请升级服务端或重新发起任务".to_string();
+                                    eprintln!("[devpulse-feishu] {msg}");
+                                    api.record_callback_error(msg.clone());
+                                    Some(card_callback_response("error", &msg, None))
+                                } else {
+                                    None
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("卡片回调解析失败：{err}");
+                                eprintln!("[devpulse-feishu] {msg}");
+                                api.record_callback_error(msg.clone());
+                                if is_card_frame {
+                                    Some(card_callback_response("error", &msg, None))
+                                } else {
+                                    None
+                                }
+                            }
                         };
                         let mut ack = json!({ "code": 200 });
                         if let Some(ans) = answer
@@ -354,25 +385,57 @@ fn rand_u64() -> u64 {
     u64::from_le_bytes(b)
 }
 
+fn payload_is_card_action(payload: &[u8]) -> bool {
+    let Ok(root) = serde_json::from_slice::<Value>(payload) else {
+        return false;
+    };
+    root.pointer("/header/event_type")
+        .and_then(Value::as_str)
+        == Some("card.action.trigger")
+        || root.pointer("/event/action").is_some()
+        || root.get("action").is_some()
+}
+
 /// 将飞书长连接事件 JSON 载荷解析为标准化 `InboundEvent`。
 pub async fn parse_ws_payload(api: &FeishuBotApi, payload: &[u8]) -> Option<InboundEvent> {
-    let root: Value = serde_json::from_slice(payload).ok()?;
-    let header = root.get("header")?;
-    let event_type = header.get("event_type").and_then(Value::as_str)?;
+    parse_ws_payload_checked(api, payload).await.ok().flatten()
+}
+
+/// 将飞书长连接事件 JSON 载荷解析为标准化 `InboundEvent`；卡片回调字段异常时返回明确错误原因，禁止静默丢弃。
+pub async fn parse_ws_payload_checked(api: &FeishuBotApi, payload: &[u8]) -> Result<Option<InboundEvent>, String> {
+    let root: Value = serde_json::from_slice(payload).map_err(|e| format!("事件 JSON 损坏：{e}"))?;
+    let header = root.get("header");
+    let event_type = header
+        .and_then(|h| h.get("event_type"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            if root.get("action").is_some() {
+                "card.action.trigger"
+            } else {
+                ""
+            }
+        });
+    if event_type.is_empty() {
+        return Ok(None);
+    }
     let event_id = header
-        .get("event_id")
+        .and_then(|h| h.get("event_id"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let event = root.get("event")?;
+    let event = root.get("event").unwrap_or(&root);
     let bot_open_id = api.cached_bot().map(|b| b.open_id).unwrap_or_default();
 
     match event_type {
         "im.message.receive_v1" => {
-            let msg = event.get("message")?;
-            let message_id = msg.get("message_id").and_then(Value::as_str)?.to_string();
+            let Some(msg) = event.get("message") else {
+                return Ok(None);
+            };
+            let Some(message_id) = msg.get("message_id").and_then(Value::as_str).map(str::to_string) else {
+                return Ok(None);
+            };
             if message_id.is_empty() {
-                return None;
+                return Ok(None);
             }
             let sender = event.get("sender");
             let sender_open_id = sender
@@ -448,7 +511,7 @@ pub async fn parse_ws_payload(api: &FeishuBotApi, payload: &[u8]) -> Option<Inbo
             let group_chat = (kind == ChatKind::Group).then_some(chat_id.as_str());
             let sender_name = api.resolve_member_name(group_chat, &sender_open_id).await;
 
-            Some(InboundEvent::Message(InboundMessage {
+            Ok(Some(InboundEvent::Message(InboundMessage {
                 event_id,
                 message_id,
                 parent_id,
@@ -462,10 +525,12 @@ pub async fn parse_ws_payload(api: &FeishuBotApi, payload: &[u8]) -> Option<Inbo
                 reply_to_bot,
                 other_mentions,
                 create_time_ms,
-            }))
+            })))
         }
         "im.chat.member.bot.added_v1" => {
-            let chat_id = event.get("chat_id").and_then(Value::as_str)?.to_string();
+            let Some(chat_id) = event.get("chat_id").and_then(Value::as_str).map(str::to_string) else {
+                return Ok(None);
+            };
             let chat_name = event.get("name").and_then(Value::as_str).map(str::to_string);
             if let Some(ref name) = chat_name {
                 api.cache_chat_name(&chat_id, name);
@@ -474,30 +539,41 @@ pub async fn parse_ws_payload(api: &FeishuBotApi, payload: &[u8]) -> Option<Inbo
                 .pointer("/operator_id/open_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            Some(InboundEvent::BotAdded { chat_id, chat_name, operator_open_id })
+            Ok(Some(InboundEvent::BotAdded { chat_id, chat_name, operator_open_id }))
         }
         "im.chat.member.bot.deleted_v1" => {
-            let chat_id = event.get("chat_id").and_then(Value::as_str)?.to_string();
+            let Some(chat_id) = event.get("chat_id").and_then(Value::as_str).map(str::to_string) else {
+                return Ok(None);
+            };
             let chat_name = event.get("name").and_then(Value::as_str).map(str::to_string);
-            Some(InboundEvent::BotDeleted { chat_id, chat_name })
+            Ok(Some(InboundEvent::BotDeleted { chat_id, chat_name }))
         }
         "card.action.trigger" => {
             let operator_open_id = event
                 .pointer("/operator/open_id")
-                .and_then(Value::as_str)?
+                .or_else(|| event.get("open_id"))
+                .or_else(|| event.pointer("/operator/user_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少操作人 open_id".to_string())?
                 .to_string();
-            let raw_val = event.pointer("/action/value")?;
-            let val: ButtonCallbackValue = serde_json::from_value(raw_val.clone()).ok()?;
-            if val.t.is_empty() {
-                return None;
-            }
+            let raw_val = event
+                .pointer("/action/value")
+                .ok_or_else(|| "缺少按钮回调 action.value".to_string())?;
+            let val = parse_button_callback_value(raw_val)?;
             let message_id = event
                 .pointer("/context/open_message_id")
+                .or_else(|| event.get("open_message_id"))
+                .or_else(|| event.get("message_id"))
+                .or_else(|| event.get("host_message_id"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
             let fallback_chat = event
                 .pointer("/context/open_chat_id")
+                .or_else(|| event.get("open_chat_id"))
+                .or_else(|| event.get("chat_id"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -511,18 +587,18 @@ pub async fn parse_ws_payload(api: &FeishuBotApi, payload: &[u8]) -> Option<Inbo
                 let cid = if !val.p.is_empty() { val.p } else { fallback_chat };
                 ChatPlace { id: cid, kind: ChatKind::Group, name: None }
             };
-            let group_chat = (place.kind == ChatKind::Group).then_some(place.id.as_str());
-            let operator_name = api.resolve_member_name(group_chat, &operator_open_id).await;
-            Some(InboundEvent::CardAction(InboundCardAction {
+            // 卡片回调须在 3 秒内回包，严禁在此发起阻塞 HTTP 查群成员请求，仅读本地缓存
+            let operator_name = api.cached_user_name(&operator_open_id);
+            Ok(Some(InboundEvent::CardAction(InboundCardAction {
                 event_id,
                 operator_open_id,
                 operator_name,
                 message_id,
                 place,
                 token: val.t,
-            }))
+            })))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -838,5 +914,111 @@ mod tests {
             .unwrap();
         let toast_json: Value = serde_json::from_slice(&toast_raw).unwrap();
         assert_eq!(toast_json["toast"]["content"], "已处理");
+    }
+
+    #[tokio::test]
+    async fn card_callback_parse_failure_and_string_dm_are_handled_without_silence() {
+        let api = FeishuBotApi::with_base("cli_err", "sec_err", Brand::Feishu, "http://127.0.0.1:9");
+        api.cache_user_name("ou_u1", "小周");
+
+        // 1. 兼容 dm="true" 与顶层 message_id/chat_id 字段
+        let ok_payload = serde_json::to_vec(&json!({
+            "header": {"event_id": "ev_dm_str", "event_type": "card.action.trigger"},
+            "event": {
+                "operator": {"open_id": "ou_u1"},
+                "action": {"value": {"t": "hcan_abc", "dm": "true"}},
+                "message_id": "om_top_1",
+                "chat_id": "oc_top_1"
+            }
+        }))
+        .unwrap();
+        let ev = parse_ws_payload_checked(&api, &ok_payload).await.unwrap().unwrap();
+        match ev {
+            InboundEvent::CardAction(act) => {
+                assert_eq!(act.token, "hcan_abc");
+                assert_eq!(act.message_id, "om_top_1");
+                assert_eq!(act.place.kind, ChatKind::Dm);
+                assert_eq!(act.place.id, "ou_u1");
+                assert_eq!(act.operator_name.as_deref(), Some("小周"));
+            }
+            other => panic!("expected CardAction, got {other:?}"),
+        }
+
+        // 2. 缺失令牌的坏卡片帧在长连接里必须回传 error toast 并记录 last_send_error（禁止静默）
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let acked = Arc::new(Mutex::new(Vec::<PbFrame>::new()));
+        let acked_srv = acked.clone();
+
+        let ws_task = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let bad_card = serde_json::to_vec(&json!({
+                "header": {"event_id": "ev_bad_1", "event_type": "card.action.trigger"},
+                "event": {
+                    "operator": {"open_id": "ou_u1"},
+                    "action": {"value": {"p": "oc_grp1"}}
+                }
+            }))
+            .unwrap();
+            let f = PbFrame {
+                seq: 1,
+                service: 7,
+                method: 1,
+                headers: vec![("type".into(), "card".into())],
+                payload: bad_card,
+                ..Default::default()
+            };
+            ws.send(WsMessage::Binary(encode_frame(&f).into())).await.unwrap();
+            if let Some(Ok(WsMessage::Binary(b))) = ws.next().await {
+                acked_srv.lock().unwrap().push(decode_frame(&b).unwrap());
+            }
+        });
+
+        let ws_url = format!("ws://{ws_addr}/ws?service_id=7");
+        let http_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code": 0, "tenant_access_token": "tok_ws", "expire": 7200})) }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|| async { Json(json!({"code": 0, "bot": {"open_id": "ou_bot1", "app_name": "DevPulse"}})) }),
+            )
+            .route(
+                "/callback/ws/endpoint",
+                post(move || {
+                    let ws_url = ws_url.clone();
+                    async move { Json(json!({"code": 0, "data": {"URL": ws_url}})) }
+                }),
+            );
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_srv = tokio::spawn(async move { axum::serve(http_listener, http_app).await.unwrap() });
+
+        let ws_api = FeishuBotApi::with_base("cli_2", "sec_2", Brand::Feishu, format!("http://{http_addr}"));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(CaptureHandler { events });
+        let (status_tx, _status_rx) = watch::channel(BotStatusSnapshot::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let runner = tokio::spawn(run_long_connection(ws_api.clone(), handler, status_tx, shutdown_rx));
+        ws_task.await.unwrap();
+        let _ = shutdown_tx.send(true);
+        let _ = runner.await;
+        http_srv.abort();
+        let _ = http_srv.await;
+
+        let frames = acked.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        let ack: Value = serde_json::from_slice(&frames[0].payload).unwrap();
+        assert_eq!(ack["code"], 200);
+        let data_raw = base64::engine::general_purpose::STANDARD
+            .decode(ack["data"].as_str().expect("坏卡片帧必须返回可见错误 toast"))
+            .unwrap();
+        let data_json: Value = serde_json::from_slice(&data_raw).unwrap();
+        assert_eq!(data_json["toast"]["type"], "error");
+        assert!(data_json["toast"]["content"].as_str().unwrap().contains("卡片回调解析失败"));
+        assert!(ws_api.last_send_error().is_some());
     }
 }

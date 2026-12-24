@@ -12,7 +12,7 @@ use devpulse_core::Store;
 use devpulse_core::ids::now_ms;
 use devpulse_core::model::{ItemKind, NewTask, ProjectView, TaskStatus, TurnStatus};
 use devpulse_feishu::api::FeishuBotApi;
-use devpulse_feishu::card::{CardOut, CardTemplate, analysis_result_card, approval_card, task_result_card};
+use devpulse_feishu::card::{CardOut, CardTemplate, analysis_result_card, approval_card, card_callback_response, task_result_card};
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
     ManualSetupGuide, PollOutcome, RegisterConfig, RegistrationSession, RegistrationView,
@@ -21,7 +21,7 @@ use devpulse_feishu::register::{
 use devpulse_feishu::ws::{BoxFuture, EventHandler, InboundCardAction, InboundEvent, InboundMessage, run_long_connection};
 use devpulse_feishu::{BotStatusSnapshot, Brand, ChatKind, ChatPlace};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::engine::{DispatchInput, Engine, EngineEvent};
@@ -139,6 +139,7 @@ struct PendingApprovalButton {
     decision: &'static str,
     owner_open_id: Option<String>,
     place: ChatPlace,
+    #[allow(dead_code)]
     card_message_id: String,
 }
 
@@ -655,6 +656,43 @@ impl FeishuBotService {
                     ..Default::default()
                 };
                 let _ = api.update_card(&place, &card_mid, &card).await;
+            });
+        }
+    }
+
+    /// 桌面端在只读分析阶段手动停止任务时，同步撤掉飞书分析卡片按钮并更新为已取消。
+    pub fn mark_task_stopped_from_desktop(self: &Arc<Self>, task_id: &str) {
+        let update_target = {
+            let mut rt = self.lock_rt();
+            rt.active_tasks.remove(task_id);
+            let mut found: Option<(FeishuBotApi, PendingConfirmButton)> = None;
+            let tokens_for_task: Vec<String> = rt
+                .confirm_tokens
+                .iter()
+                .filter(|(_, v)| v.task_id == task_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for tok in tokens_for_task {
+                if let Some(btn) = rt.confirm_tokens.remove(&tok)
+                    && found.is_none()
+                    && let Some(api) = rt.api.clone()
+                {
+                    found = Some((api, btn));
+                }
+            }
+            found
+        };
+        if let Some((api, btn)) = update_target {
+            tokio::spawn(async move {
+                let stopped = task_result_card(
+                    "cancelled",
+                    &btn.task_title,
+                    btn.project_name.as_deref(),
+                    btn.branch.as_deref(),
+                    btn.agent.as_deref(),
+                    &btn.summary,
+                );
+                let _ = api.update_card(&btn.place, &btn.card_message_id, &stopped).await;
             });
         }
     }
@@ -1362,7 +1400,7 @@ impl FeishuBotService {
                 if let Some(ref owner) = item.owner_open_id
                     && owner != &action.operator_open_id
                 {
-                    return Some(json!({"toast": {"type": "warning", "content": "等待应用主人确认"}}));
+                    return Some(card_callback_response("warning", "等待应用主人确认", None));
                 }
                 let tid = item.task_id.clone();
                 let chosen = rt.confirm_tokens.remove(&action.token);
@@ -1374,29 +1412,49 @@ impl FeishuBotService {
         };
         if let Some(btn) = confirm_hit {
             if btn.action == "cancel" {
-                let _ = self.engine.interrupt(&btn.task_id).await;
-                if let Ok(t) = self.lock_store().set_task_status(&btn.task_id, TaskStatus::Stopped) {
-                    self.engine.emit_public(EngineEvent::TaskUpdated { task: t });
+                self.lock_rt().active_tasks.remove(&btn.task_id);
+                if let Err(e) = self.engine.interrupt(&btn.task_id).await {
+                    eprintln!("[devpulse-runner] 飞书卡片停止任务 interrupt 告警：{e}");
+                }
+                match self.lock_store().set_task_status(&btn.task_id, TaskStatus::Stopped) {
+                    Ok(t) => {
+                        let title = t.title.clone();
+                        self.engine.emit_public(EngineEvent::TaskUpdated { task: t });
+                        self.engine.emit_public(EngineEvent::Notify {
+                            task_id: btn.task_id.clone(),
+                            level: "info".into(),
+                            title: "飞书卡片已停止任务".into(),
+                            body: title,
+                        });
+                    }
+                    Err(e) => {
+                        let msg = format!("停止本地任务失败：{e}");
+                        eprintln!("[devpulse-runner] {msg}");
+                        api.record_callback_error(msg.clone());
+                        return Some(card_callback_response("error", &msg, None));
+                    }
                 }
                 let stopped_card = task_result_card(
-                    "interrupted",
+                    "cancelled",
                     &btn.task_title,
                     btn.project_name.as_deref(),
                     btn.branch.as_deref(),
                     btn.agent.as_deref(),
                     &btn.summary,
                 );
-                let _ = api.update_card(&btn.place, &btn.card_message_id, &stopped_card).await;
-                return Some(json!({"toast": {"type": "info", "content": "已停止任务"}}));
+                return Some(card_callback_response(
+                    "info",
+                    "已停止并取消任务",
+                    Some((&stopped_card, &btn.place)),
+                ));
             }
-            // 用户点「开始执行」：切换为写模式执行阶段并原位改卡为执行中
+            // 用户点「开始执行」：切换为写模式执行阶段并通过回调响应立即原位改卡为执行中
             let running_card = CardOut {
                 title: Some(format!("执行中 · {}", btn.task_title)),
                 template: CardTemplate::Blue,
                 markdown: "已确认分析方案，正在本机隔离工作区实施代码修改与验证…".into(),
                 ..Default::default()
             };
-            let _ = api.update_card(&btn.place, &btn.card_message_id, &running_card).await;
             {
                 let mut rt = self.lock_rt();
                 rt.task_phases.insert(btn.task_id.clone(), FeishuTaskPhase::Execution);
@@ -1439,20 +1497,26 @@ impl FeishuBotService {
                     let _ = svc_api.update_card(&place, &card_mid, &err_card).await;
                 }
             });
-            return Some(json!({"toast": {"type": "success", "content": "已开始执行"}}));
+            return Some(card_callback_response(
+                "success",
+                "已开始执行",
+                Some((&running_card, &btn.place)),
+            ));
         }
 
         // 2. 常规命令/文件审批按钮
         let entry = {
             let mut rt = self.lock_rt();
             let Some(item) = rt.approval_tokens.get(&action.token) else {
-                return Some(json!({"toast": {"type": "info", "content": "该操作已过期或已处理"}}));
+                let msg = "该卡片操作已过期或已处理，请刷新状态或重新发起".to_string();
+                eprintln!("[devpulse-runner] 卡片回调未命中令牌 token={}", action.token);
+                return Some(card_callback_response("warning", &msg, None));
             };
             // 严格鉴权：审批仅允许应用主人点击
             if let Some(ref owner) = item.owner_open_id
                 && owner != &action.operator_open_id
             {
-                return Some(json!({"toast": {"type": "warning", "content": "等待应用主人批准"}}));
+                return Some(card_callback_response("warning", "等待应用主人批准", None));
             }
             let approval_id = item.approval_id.clone();
             let chosen = rt.approval_tokens.remove(&action.token)?;
@@ -1469,10 +1533,14 @@ impl FeishuBotService {
 
         let (toast_type, toast_msg, updated_tpl) = match res {
             Ok(()) => ("success", decision_label.to_string(), if entry.decision == "accept" { CardTemplate::Green } else { CardTemplate::Grey }),
-            Err(e) => ("error", format!("审批回传失败：{e}"), CardTemplate::Red),
+            Err(e) => {
+                let msg = format!("审批回传失败：{e}");
+                api.record_callback_error(msg.clone());
+                ("error", msg, CardTemplate::Red)
+            }
         };
 
-        // 原位改卡：移除按钮并落盘决定
+        // 原位改卡：通过回调响应立即移除按钮并落盘决定
         let updated_card = CardOut {
             title: Some(format!("{decision_label} · {}", entry.task_title)),
             template: updated_tpl,
@@ -1480,11 +1548,12 @@ impl FeishuBotService {
             buttons: Vec::new(),
             muted: entry.decision != "accept",
         };
-        let _ = api
-            .update_card(&entry.place, &entry.card_message_id, &updated_card)
-            .await;
 
-        Some(json!({"toast": {"type": toast_type, "content": toast_msg}}))
+        Some(card_callback_response(
+            toast_type,
+            &toast_msg,
+            Some((&updated_card, &entry.place)),
+        ))
     }
 }
 

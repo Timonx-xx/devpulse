@@ -12,7 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_feishu::api::FeishuBotApi;
-use devpulse_feishu::card::{CardOut, CardTemplate, analysis_result_card, approval_card, task_result_card};
+use devpulse_feishu::card::{CardOut, CardTemplate, analysis_result_card, approval_card, card_callback_response, task_result_card};
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
     PollOutcome, RegisterConfig, RegistrationSession, begin_registration, manual_setup_guide,
@@ -524,10 +524,11 @@ pub async fn pending_dispatches(State(hub): State<Hub>, headers: HeaderMap) -> A
         .collect::<Result<_, _>>()?;
 
     let mut act_st = db.prepare(
-        "SELECT dispatch_id, task_id, decision, decided_at
-         FROM feishu_dispatch_actions
-         WHERE target_user_id = ?1 AND decision = 'cancel'
-         ORDER BY decided_at ASC
+        "SELECT a.dispatch_id, COALESCE(a.task_id, d.task_id), a.decision, a.decided_at
+         FROM feishu_dispatch_actions a
+         LEFT JOIN feishu_dispatches d ON d.id = a.dispatch_id
+         WHERE a.target_user_id = ?1 AND a.decision = 'cancel'
+         ORDER BY a.decided_at ASC
          LIMIT 50",
     )?;
     let decided_actions: Vec<Value> = act_st
@@ -558,6 +559,8 @@ pub struct ClaimDispatchReq {
     pub task_title: Option<String>,
     #[serde(default)]
     pub project_name: Option<String>,
+    #[serde(default)]
+    pub capsule_id: Option<String>,
 }
 
 /// 成员设备原子领取飞书派活任务（防止多设备重复执行）。
@@ -571,15 +574,15 @@ pub async fn claim_dispatch(
         let mut conn = hub.db();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let user = hub.auth_db(&tx, &headers)?;
-        let row: Option<(String, String, String, Option<String>, String, String, String)> = tx
+        let row: Option<(String, String, String, Option<String>, String, String, String, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT target_user_id, chat_id, chat_type, reply_card_id, prompt, status, mode
+                "SELECT target_user_id, chat_id, chat_type, reply_card_id, prompt, status, mode, project_id, capsule_id
                  FROM feishu_dispatches WHERE id = ?1",
                 [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
             )
             .optional()?;
-        let Some((target_uid, chat_id, chat_type, reply_card_id, prompt, status, mode)) = row else {
+        let Some((target_uid, chat_id, chat_type, reply_card_id, prompt, status, mode, project_id, existing_capsule_id)) = row else {
             return Err(ApiError(StatusCode::NOT_FOUND, "派活任务不存在".into()));
         };
         if target_uid != user.id {
@@ -588,12 +591,15 @@ pub async fn claim_dispatch(
         if status != "queued" {
             return Err(ApiError(StatusCode::CONFLICT, "该派活任务已被其他设备领取".into()));
         }
+        let resolved_capsule = existing_capsule_id
+            .or_else(|| req.capsule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .or_else(|| resolve_linked_capsule_id(&tx, project_id.as_deref(), &[req.task_title.as_deref().unwrap_or(""), &prompt]));
         let now = now_ms();
         tx.execute(
             "UPDATE feishu_dispatches
-             SET status='running', claimed_device=?1, task_id=?2, task_title=?3, updated_at=?4
-             WHERE id=?5 AND status='queued'",
-            params![req.device, req.task_id, req.task_title, now, id],
+             SET status='running', claimed_device=?1, task_id=?2, task_title=?3, capsule_id=COALESCE(capsule_id, ?4), updated_at=?5
+             WHERE id=?6 AND status='queued'",
+            params![req.device, req.task_id, req.task_title, resolved_capsule, now, id],
         )?;
         tx.commit()?;
         (user.display_name, chat_id, chat_type, reply_card_id, prompt, mode)
@@ -668,26 +674,38 @@ pub async fn report_result(
         "completed" => "completed",
         "failed" => "failed",
         "interrupted" | "stopped" => "interrupted",
+        "cancelled" => "cancelled",
         "analysis_ready" => "analysis_ready",
         "needs_info" => "needs_info",
         _ => return Err(bad("未知结束状态")),
     };
     let is_analysis_done = matches!(norm_status, "analysis_ready" | "needs_info");
+    let is_stopped_or_cancelled = matches!(norm_status, "interrupted" | "cancelled");
     let db_status = if is_analysis_done { "awaiting_confirm" } else { norm_status };
+    let exec_tok = is_analysis_done.then(|| random_token("hexec"));
+    let cancel_tok = is_analysis_done.then(|| random_token("hcan"));
 
-    let (user_id, authorized_open_id, chat_id, chat_type, message_id, reply_card_id, fallback_title) = {
+    let (
+        user_id,
+        chat_id,
+        chat_type,
+        message_id,
+        reply_card_id,
+        fallback_title,
+        capsule_sync_notify,
+    ) = {
         let mut conn = hub.db();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let user = hub.auth_db(&tx, &headers)?;
-        let row: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
+        let row: Option<(String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, String)> = tx
             .query_row(
-                "SELECT target_user_id, chat_id, chat_type, message_id, reply_card_id, task_title
+                "SELECT target_user_id, chat_id, chat_type, message_id, reply_card_id, task_title, project_id, capsule_id, prompt
                  FROM feishu_dispatches WHERE id=?1",
                 [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
             )
             .optional()?;
-        let Some((target_uid, chat_id, chat_type, message_id, reply_card_id, existing_title)) = row else {
+        let Some((target_uid, chat_id, chat_type, message_id, reply_card_id, existing_title, project_id, existing_capsule_id, prompt)) = row else {
             return Err(ApiError(StatusCode::NOT_FOUND, "派活任务不存在".into()));
         };
         if target_uid != user.id {
@@ -705,11 +723,13 @@ pub async fn report_result(
             .or(existing_title.as_deref())
             .unwrap_or("DevPulse 任务")
             .to_string();
+        let linked_capsule_id = existing_capsule_id
+            .or_else(|| resolve_linked_capsule_id(&tx, project_id.as_deref(), &[&title, &prompt]));
         tx.execute(
             "UPDATE feishu_dispatches
              SET status=?1, task_id=COALESCE(?2, task_id), task_title=?3, branch=?4, agent=?5,
-                 result_summary=?6, updated_at=?7
-             WHERE id=?8",
+                 result_summary=?6, capsule_id=COALESCE(capsule_id, ?7), updated_at=?8
+             WHERE id=?9",
             params![
                 db_status,
                 req.task_id,
@@ -717,6 +737,7 @@ pub async fn report_result(
                 req.branch,
                 req.agent,
                 req.summary,
+                linked_capsule_id,
                 now,
                 id
             ],
@@ -724,14 +745,60 @@ pub async fn report_result(
         // 任务结束或新一轮分析完成时清理旧审批与旧确认按钮
         tx.execute("DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1", [&id])?;
         tx.execute("DELETE FROM feishu_dispatch_actions WHERE dispatch_id=?1", [&id])?;
+
+        // 分析完成：在同一事务中落盘确认动作令牌，避免发卡与落盘竞态或静默丢令牌
+        if let (Some(et), Some(ct)) = (exec_tok.as_deref(), cancel_tok.as_deref()) {
+            tx.execute(
+                "INSERT INTO feishu_dispatch_actions
+                 (token_execute, token_cancel, dispatch_id, task_id, target_user_id, authorized_open_id,
+                  task_title, project_name, branch, agent, summary, card_message_id, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    et,
+                    ct,
+                    id,
+                    req.task_id,
+                    user.id,
+                    open_id,
+                    title,
+                    req.project_name,
+                    req.branch,
+                    req.agent,
+                    req.summary,
+                    reply_card_id.as_deref().unwrap_or(""),
+                    now
+                ],
+            )?;
+        }
+
+        let cap_notify = if is_stopped_or_cancelled
+            && let Some(ref cid) = linked_capsule_id
+        {
+            sync_capsule_cancelled_in_tx(&tx, cid, &user.id, &user.display_name, "任务已手动停止，胶囊状态同步更新")?
+        } else {
+            None
+        };
+
         tx.commit()?;
-        (user.id, open_id, chat_id, chat_type, message_id, reply_card_id, title)
+        (user.id, chat_id, chat_type, message_id, reply_card_id, title, cap_notify)
     };
 
+    if let Some((cap_pid, user_notes)) = capsule_sync_notify {
+        for (uid, seq) in user_notes {
+            hub.stream.notify_user_event(&uid, seq);
+        }
+        if let Some(pid) = cap_pid {
+            hub.stream.notify_projects(vec![pid], "capsules.updated", &user_id);
+        } else {
+            hub.stream.notify_team("capsules.updated", &user_id);
+        }
+    }
+
     let mut card_replied = false;
+    let mut card_error: Option<String> = None;
     if is_analysis_done {
-        let exec_tok = random_token("hexec");
-        let cancel_tok = random_token("hcan");
+        let exec_tok = exec_tok.unwrap_or_default();
+        let cancel_tok = cancel_tok.unwrap_or_default();
         let needs_info = norm_status == "needs_info" || analysis_needs_more_info(&req.summary);
         let card = analysis_result_card(
             &fallback_title,
@@ -752,44 +819,41 @@ pub async fn report_result(
             };
             if card.markdown.len() <= devpulse_feishu::card::MAX_CARD_MARKDOWN_BYTES
                 && let Some(card_mid) = reply_card_id.as_deref().filter(|s| !s.is_empty())
-                && api.update_card(&place, card_mid, &card).await.is_ok()
             {
-                final_card_mid = card_mid.to_string();
-                card_replied = true;
+                match api.update_card(&place, card_mid, &card).await {
+                    Ok(()) => {
+                        final_card_mid = card_mid.to_string();
+                        card_replied = true;
+                    }
+                    Err(e) => {
+                        card_error = Some(e.to_string());
+                    }
+                }
             }
-            if !card_replied
-                && let Ok(new_mid) = api.send_card(&place, Some(&message_id), &card).await
-            {
-                final_card_mid = new_mid.clone();
-                let _ = hub.db().execute(
-                    "UPDATE feishu_dispatches SET reply_card_id=?1 WHERE id=?2",
-                    params![new_mid, id],
-                );
-                card_replied = true;
+            if !card_replied {
+                match api.send_card(&place, Some(&message_id), &card).await {
+                    Ok(new_mid) => {
+                        final_card_mid = new_mid.clone();
+                        let _ = hub.db().execute(
+                            "UPDATE feishu_dispatches SET reply_card_id=?1 WHERE id=?2",
+                            params![new_mid, id],
+                        );
+                        card_replied = true;
+                        card_error = None;
+                    }
+                    Err(e) => {
+                        card_error = Some(e.to_string());
+                    }
+                }
             }
         }
-        let _ = hub.db().execute(
-            "INSERT INTO feishu_dispatch_actions
-             (token_execute, token_cancel, dispatch_id, task_id, target_user_id, authorized_open_id,
-              task_title, project_name, branch, agent, summary, card_message_id, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
-                exec_tok,
-                cancel_tok,
-                id,
-                req.task_id,
-                user_id,
-                authorized_open_id,
-                fallback_title,
-                req.project_name,
-                req.branch,
-                req.agent,
-                req.summary,
-                final_card_mid,
-                now_ms()
-            ],
-        );
-        return Ok(Json(json!({ "ok": true, "card_replied": card_replied, "status": db_status })));
+        if !final_card_mid.is_empty() {
+            let _ = hub.db().execute(
+                "UPDATE feishu_dispatch_actions SET card_message_id=?1 WHERE token_execute=?2",
+                params![final_card_mid, exec_tok],
+            );
+        }
+        return Ok(Json(json!({ "ok": true, "card_replied": card_replied, "card_error": card_error, "status": db_status })));
     }
 
     if let Some(api) = hub.bot.current_api() {
@@ -809,22 +873,28 @@ pub async fn report_result(
         // 短结果优先原位更新进展卡；超长结果分片引用回复原消息
         if card.markdown.len() <= devpulse_feishu::card::MAX_CARD_MARKDOWN_BYTES
             && let Some(card_mid) = reply_card_id.as_deref().filter(|s| !s.is_empty())
-            && api.update_card(&place, card_mid, &card).await.is_ok()
         {
-            card_replied = true;
+            match api.update_card(&place, card_mid, &card).await {
+                Ok(()) => card_replied = true,
+                Err(e) => card_error = Some(e.to_string()),
+            }
         }
-        if !card_replied
-            && let Ok(new_mid) = api.send_card(&place, Some(&message_id), &card).await
-        {
-            let _ = hub.db().execute(
-                "UPDATE feishu_dispatches SET reply_card_id=?1 WHERE id=?2",
-                params![new_mid, id],
-            );
-            card_replied = true;
+        if !card_replied {
+            match api.send_card(&place, Some(&message_id), &card).await {
+                Ok(new_mid) => {
+                    let _ = hub.db().execute(
+                        "UPDATE feishu_dispatches SET reply_card_id=?1 WHERE id=?2",
+                        params![new_mid, id],
+                    );
+                    card_replied = true;
+                    card_error = None;
+                }
+                Err(e) => card_error = Some(e.to_string()),
+            }
         }
     }
 
-    Ok(Json(json!({ "ok": true, "card_replied": card_replied })))
+    Ok(Json(json!({ "ok": true, "card_replied": card_replied, "card_error": card_error })))
 }
 
 #[derive(Deserialize)]
@@ -1159,13 +1229,14 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
 
     let now = now_ms();
     let db = hub.db();
+    let linked_capsule_id = resolve_dispatch_capsule_id(&db, resolved_project_id.as_deref(), msg.parent_id.as_deref(), &prompt);
     let inserted = db
         .execute(
             "INSERT OR IGNORE INTO feishu_dispatches
              (id, target_user_id, sender_open_id, sender_name, chat_id, chat_type, chat_name,
               message_id, parent_id, parent_task_id, reply_card_id, project_id, project_hint, force_new, mode, prompt,
-              status, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'queued',?17,?17)",
+              capsule_id, status, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'queued',?18,?18)",
             params![
                 dispatch_id,
                 target_uid,
@@ -1183,6 +1254,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
                 if force_new { 1 } else { 0 },
                 dispatch_mode,
                 prompt,
+                linked_capsule_id,
                 now
             ],
         )
@@ -1258,7 +1330,29 @@ async fn handle_intake_message(
                 ),
                 ..Default::default()
             };
-            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+            if let Ok(card_mid) = api.send_card(&msg.place, Some(&msg.message_id), &card).await
+                && !outcome.capsule_id.is_empty()
+                && !card_mid.is_empty()
+            {
+                let db = hub.db();
+                let existing: Option<String> = db
+                    .query_row("SELECT source_meta_json FROM capsules WHERE id=?1", [&outcome.capsule_id], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten();
+                let mut obj = existing
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                obj.insert("intake_card_message_id".into(), json!(card_mid));
+                if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
+                    let _ = db.execute(
+                        "UPDATE capsules SET source_meta_json=?1 WHERE id=?2",
+                        params![encoded, outcome.capsule_id],
+                    );
+                }
+            }
         }
         Err(crate::feishu_sync::IntakeError::MissingDescription) => {
             let card = CardOut {
@@ -1322,32 +1416,40 @@ async fn handle_intake_message(
     }
 }
 
-async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
+pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
     let row: Option<(String, String, String, String, String, String, String, Option<String>, bool)> = {
         let db = hub.db();
-        db.query_row(
-            "SELECT token_allow, dispatch_id, approval_id, target_user_id, authorized_open_id,
-                    task_title, action_desc, decision, (token_allow = ?1)
-             FROM feishu_dispatch_approvals
-             WHERE token_allow = ?1 OR token_deny = ?1",
-            [&action.token],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get::<_, i64>(8)? != 0,
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT token_allow, dispatch_id, approval_id, target_user_id, authorized_open_id,
+                        task_title, action_desc, decision, (token_allow = ?1)
+                 FROM feishu_dispatch_approvals
+                 WHERE token_allow = ?1 OR token_deny = ?1",
+                [&action.token],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get::<_, i64>(8)? != 0,
+                    ))
+                },
+            )
+            .optional()
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("查询飞书审批记录失败：{e}");
+                eprintln!("[devpulse-hub] {msg}");
+                api.record_callback_error(msg.clone());
+                return Some(card_callback_response("error", &msg, None));
+            }
+        }
     };
 
     let Some((token_allow, dispatch_id, approval_id, target_uid, authorized_open_id, task_title, action_desc, existing_decision, is_allow)) = row else {
@@ -1355,33 +1457,52 @@ async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCa
     };
 
     if existing_decision.is_some() {
-        return Some(json!({"toast": {"type": "info", "content": "该审批已完成，无需重复点击"}}));
+        return Some(card_callback_response("info", "该审批已完成，无需重复点击", None));
     }
     if !authorized_open_id.is_empty() && authorized_open_id != action.operator_open_id {
-        return Some(json!({"toast": {"type": "warning", "content": "仅任务执行成员本人可审批"}}));
+        return Some(card_callback_response("warning", "仅任务执行成员本人可审批", None));
     }
 
     let decision = if is_allow { "accept" } else { "decline" };
     let label = if is_allow { "已允许执行" } else { "已拒绝" };
     let now = now_ms();
-    let seq = {
-        let db = hub.db();
-        let _ = db.execute(
-            "UPDATE feishu_dispatch_approvals SET decision=?1, decided_at=?2 WHERE token_allow=?3 AND decision IS NULL",
-            params![decision, now, token_allow],
-        );
-        push_event(
-            &db,
-            &target_uid,
-            "feishu-bot",
-            "feishu_approval_decision",
-            &dispatch_id,
-            &format!("飞书审批{label}"),
-            &approval_id,
-        )
-        .ok()
-        .flatten()
+    let (changed, seq) = {
+        let mut conn = hub.db();
+        let res: rusqlite::Result<(usize, Option<i64>)> = (|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let n = tx.execute(
+                "UPDATE feishu_dispatch_approvals SET decision=?1, decided_at=?2 WHERE token_allow=?3 AND decision IS NULL",
+                params![decision, now, token_allow],
+            )?;
+            let seq = if n > 0 {
+                push_event(
+                    &tx,
+                    &target_uid,
+                    "feishu-bot",
+                    "feishu_approval_decision",
+                    &dispatch_id,
+                    &format!("飞书审批{label}"),
+                    &approval_id,
+                )?
+            } else {
+                None
+            };
+            tx.commit()?;
+            Ok((n, seq))
+        })();
+        match res {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("保存审批决定失败：{e}");
+                eprintln!("[devpulse-hub] {msg}");
+                api.record_callback_error(msg.clone());
+                return Some(card_callback_response("error", &msg, None));
+            }
+        }
     };
+    if changed == 0 {
+        return Some(card_callback_response("info", "该审批已完成，无需重复点击", None));
+    }
     if let Some(seq) = seq {
         hub.stream.notify_user_event(&target_uid, seq);
     }
@@ -1393,9 +1514,8 @@ async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCa
         buttons: Vec::new(),
         muted: !is_allow,
     };
-    let _ = api.update_card(&action.place, &action.message_id, &updated).await;
 
-    Some(json!({"toast": {"type": "success", "content": label}}))
+    Some(card_callback_response("success", label, Some((&updated, &action.place))))
 }
 
 async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
@@ -1414,36 +1534,53 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         String,
         Option<String>,
         bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
     )> = {
         let db = hub.db();
-        db.query_row(
-            "SELECT token_execute, dispatch_id, task_id, target_user_id, authorized_open_id,
-                    task_title, project_name, branch, agent, summary, card_message_id, decision,
-                    (token_execute = ?1)
-             FROM feishu_dispatch_actions
-             WHERE token_execute = ?1 OR token_cancel = ?1",
-            [&action.token],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                    r.get(10)?,
-                    r.get(11)?,
-                    r.get::<_, i64>(12)? != 0,
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match db
+            .query_row(
+                "SELECT a.token_execute, a.dispatch_id, COALESCE(a.task_id, d.task_id), a.target_user_id, a.authorized_open_id,
+                        a.task_title, a.project_name, a.branch, a.agent, a.summary, a.card_message_id, a.decision,
+                        (a.token_execute = ?1), d.sender_open_id, d.project_id, d.capsule_id, COALESCE(d.prompt, '')
+                 FROM feishu_dispatch_actions a
+                 LEFT JOIN feishu_dispatches d ON d.id = a.dispatch_id
+                 WHERE a.token_execute = ?1 OR a.token_cancel = ?1",
+                [&action.token],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get::<_, i64>(12)? != 0,
+                        r.get(13)?,
+                        r.get(14)?,
+                        r.get(15)?,
+                        r.get(16)?,
+                    ))
+                },
+            )
+            .optional()
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("查询分析卡片操作失败：{e}");
+                eprintln!("[devpulse-hub] {msg}");
+                api.record_callback_error(msg.clone());
+                return Some(card_callback_response("error", &msg, None));
+            }
+        }
     };
 
     let Some((
@@ -1460,16 +1597,53 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         card_message_id,
         existing_decision,
         is_execute,
+        sender_open_id,
+        dispatch_project_id,
+        dispatch_capsule_id,
+        dispatch_prompt,
     )) = row
     else {
-        return Some(json!({"toast": {"type": "info", "content": "该操作已过期或已处理"}}));
+        let msg = "该卡片操作已过期或已处理，请刷新状态或重新发起".to_string();
+        eprintln!("[devpulse-hub] 卡片回调未命中令牌 token={} open_id={}", action.token, action.operator_open_id);
+        return Some(card_callback_response("warning", &msg, None));
     };
 
     if existing_decision.is_some() {
-        return Some(json!({"toast": {"type": "info", "content": "该确认已完成，无需重复点击"}}));
+        return Some(card_callback_response("info", "该操作已完成，无需重复点击", None));
     }
-    if !authorized_open_id.is_empty() && authorized_open_id != action.operator_open_id {
-        return Some(json!({"toast": {"type": "warning", "content": "仅任务执行成员本人可确认执行"}}));
+
+    // 鉴权：
+    // - 「开始执行」仅任务执行成员本人可点（未绑定 open_id 时放行）
+    // - 「停止 / 取消」允许任务执行成员、原派活发起人或团队管理员点击
+    let (actor_uid, actor_name, is_team_admin) = {
+        let db = hub.db();
+        lookup_bound_member_with_role(&db, &action.operator_open_id)
+            .ok()
+            .flatten()
+            .map(|(uid, name, role)| (uid, name, role == "admin"))
+            .unwrap_or_else(|| {
+                (
+                    target_uid.clone(),
+                    action.operator_name.clone().unwrap_or_else(|| "飞书成员".into()),
+                    false,
+                )
+            })
+    };
+
+    if is_execute {
+        if !authorized_open_id.is_empty() && authorized_open_id != action.operator_open_id {
+            return Some(card_callback_response("warning", "仅任务执行成员本人可确认执行", None));
+        }
+    } else {
+        let is_target = authorized_open_id.is_empty() || authorized_open_id == action.operator_open_id;
+        let is_sender = sender_open_id.as_deref().is_some_and(|s| !s.is_empty() && s == action.operator_open_id);
+        if !is_target && !is_sender && !is_team_admin {
+            return Some(card_callback_response(
+                "warning",
+                "仅任务发起人、执行成员或团队管理员可停止/取消",
+                None,
+            ));
+        }
     }
 
     let now = now_ms();
@@ -1480,72 +1654,130 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
     };
 
     if !is_execute {
-        let seq = {
-            let db = hub.db();
-            let _ = db.execute(
-                "UPDATE feishu_dispatch_actions SET decision='cancel', decided_at=?1 WHERE token_execute=?2 AND decision IS NULL",
-                params![now, token_execute],
-            );
-            let _ = db.execute(
-                "UPDATE feishu_dispatches SET status='interrupted', updated_at=?1 WHERE id=?2",
-                params![now, dispatch_id],
-            );
-            push_event(
-                &db,
-                &target_uid,
-                "feishu-bot",
-                "feishu_approval_decision",
-                &dispatch_id,
-                "飞书卡片已停止任务",
-                &task_title,
-            )
-            .ok()
-            .flatten()
+        let outcome = {
+            let mut conn = hub.db();
+            let res: rusqlite::Result<(usize, Option<i64>, Option<(Option<String>, Vec<(String, i64)>)>)> = (|| {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let changed = tx.execute(
+                    "UPDATE feishu_dispatch_actions SET decision='cancel', decided_at=?1 WHERE token_execute=?2 AND decision IS NULL",
+                    params![now, token_execute],
+                )?;
+                if changed == 0 {
+                    tx.commit()?;
+                    return Ok((0, None, None));
+                }
+                tx.execute(
+                    "UPDATE feishu_dispatches SET status='cancelled', updated_at=?1 WHERE id=?2",
+                    params![now, dispatch_id],
+                )?;
+                let seq = push_event(
+                    &tx,
+                    &target_uid,
+                    "feishu-bot",
+                    "feishu_approval_decision",
+                    &dispatch_id,
+                    "飞书卡片已停止/取消任务",
+                    &task_title,
+                )?;
+                let linked_capsule_id = dispatch_capsule_id.clone().or_else(|| {
+                    resolve_linked_capsule_id(&tx, dispatch_project_id.as_deref(), &[&task_title, &dispatch_prompt])
+                });
+                let cap_sync = if let Some(ref cid) = linked_capsule_id {
+                    sync_capsule_cancelled_in_tx(
+                        &tx,
+                        cid,
+                        &actor_uid,
+                        &actor_name,
+                        "已在飞书分析卡片点击停止/取消",
+                    )?
+                } else {
+                    None
+                };
+                tx.commit()?;
+                Ok((changed, seq, cap_sync))
+            })();
+            res
         };
+
+        let (changed, seq, cap_sync) = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("停止/取消任务落盘失败：{e}");
+                eprintln!("[devpulse-hub] {msg}");
+                api.record_callback_error(msg.clone());
+                return Some(card_callback_response("error", &msg, None));
+            }
+        };
+        if changed == 0 {
+            return Some(card_callback_response("info", "该操作已完成，无需重复点击", None));
+        }
         if let Some(seq) = seq {
             hub.stream.notify_user_event(&target_uid, seq);
         }
+        if let Some((cap_pid, user_notes)) = cap_sync {
+            for (uid, s) in user_notes {
+                hub.stream.notify_user_event(&uid, s);
+            }
+            if let Some(pid) = cap_pid {
+                hub.stream.notify_projects(vec![pid], "capsules.updated", &actor_uid);
+            } else {
+                hub.stream.notify_team("capsules.updated", &actor_uid);
+            }
+        }
+
         let stopped_card = task_result_card(
-            "interrupted",
+            "cancelled",
             &task_title,
             project_name.as_deref(),
             branch.as_deref(),
             agent.as_deref(),
             &summary,
         );
-        let _ = api.update_card(&action.place, &card_mid, &stopped_card).await;
-        return Some(json!({"toast": {"type": "info", "content": "已停止任务"}}));
+        return Some(card_callback_response(
+            "info",
+            "已停止并取消任务",
+            Some((&stopped_card, &action.place)),
+        ));
     }
 
-    // 确认开始执行：写入一条 mode='execute' 的续接派活，复用同一 task_id 与同一张飞书卡片
+    // 确认开始执行：写入一条 mode='execute' 的续接派活，复用同一 task_id、capsule_id 与同一张飞书卡片
     let exec_dispatch_id = new_id();
-    let seq = {
+    let outcome = {
         let mut conn = hub.db();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).ok();
-        if let Some(tx) = tx {
-            let _ = tx.execute(
+        let res: rusqlite::Result<(usize, Option<i64>)> = (|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
                 "UPDATE feishu_dispatch_actions SET decision='execute', decided_at=?1 WHERE token_execute=?2 AND decision IS NULL",
                 params![now, token_execute],
-            );
-            let orig: Option<(String, String, Option<String>, Option<String>, Option<String>)> = tx
+            )?;
+            if changed == 0 {
+                tx.commit()?;
+                return Ok((0, None));
+            }
+            let orig: Option<(String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT chat_id, chat_type, chat_name, project_id, project_hint FROM feishu_dispatches WHERE id=?1",
+                    "SELECT chat_id, chat_type, chat_name, project_id, project_hint, capsule_id FROM feishu_dispatches WHERE id=?1",
                     [&dispatch_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
-                .optional()
-                .ok()
-                .flatten();
-            let (chat_id, chat_type, chat_name, project_id, project_hint) = orig.unwrap_or_else(|| {
-                (action.place.id.clone(), action.place.kind.as_str().into(), action.place.name.clone(), None, None)
+                .optional()?;
+            let (chat_id, chat_type, chat_name, project_id, project_hint, capsule_id) = orig.unwrap_or_else(|| {
+                (
+                    action.place.id.clone(),
+                    action.place.kind.as_str().into(),
+                    action.place.name.clone(),
+                    dispatch_project_id.clone(),
+                    None,
+                    dispatch_capsule_id.clone(),
+                )
             });
             let synth_msg_id = format!("confirm_{exec_dispatch_id}");
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT INTO feishu_dispatches
                  (id, target_user_id, sender_open_id, sender_name, chat_id, chat_type, chat_name,
                   message_id, parent_id, parent_task_id, reply_card_id, project_id, project_hint, force_new, mode, prompt,
-                  status, task_title, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,'execute',?14,'queued',?15,?16,?16)",
+                  capsule_id, status, task_title, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,'execute',?14,?15,'queued',?16,?17,?17)",
                 params![
                     exec_dispatch_id,
                     target_uid,
@@ -1561,10 +1793,11 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                     project_id,
                     project_hint,
                     "用户已在飞书卡片点击「开始执行」确认分析方案，现在进入改代码阶段：请按确认方案实施修改并验证。",
+                    capsule_id,
                     task_title,
                     now
                 ],
-            );
+            )?;
             let s = push_event(
                 &tx,
                 &target_uid,
@@ -1573,15 +1806,24 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                 &exec_dispatch_id,
                 "飞书卡片已确认开始执行",
                 &task_title,
-            )
-            .ok()
-            .flatten();
-            let _ = tx.commit();
-            s
-        } else {
-            None
+            )?;
+            tx.commit()?;
+            Ok((changed, s))
+        })();
+        res
+    };
+    let (changed, seq) = match outcome {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("启动执行派活失败：{e}");
+            eprintln!("[devpulse-hub] {msg}");
+            api.record_callback_error(msg.clone());
+            return Some(card_callback_response("error", &msg, None));
         }
     };
+    if changed == 0 {
+        return Some(card_callback_response("info", "该操作已完成，无需重复点击", None));
+    }
     if let Some(seq) = seq {
         hub.stream.notify_user_event(&target_uid, seq);
     }
@@ -1592,8 +1834,170 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         markdown: "已确认分析方案，正在唤醒桌面端实施代码修改与验证…".into(),
         ..Default::default()
     };
-    let _ = api.update_card(&action.place, &card_mid, &running_card).await;
-    Some(json!({"toast": {"type": "success", "content": "已开始执行"}}))
+    Some(card_callback_response(
+        "success",
+        "已开始执行",
+        Some((&running_card, &action.place)),
+    ))
+}
+
+fn lookup_bound_member_with_role(
+    db: &rusqlite::Connection,
+    open_id: &str,
+) -> rusqlite::Result<Option<(String, String, String)>> {
+    if open_id.is_empty() {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT b.user_id, u.display_name, u.role
+         FROM feishu_member_bindings b
+         JOIN users u ON u.id = b.user_id
+         WHERE b.open_id = ?1 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+        [open_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+}
+
+/// 从文本中提取首个 `#H-<数字>` 或 `H-<数字>` 胶囊编号。
+fn extract_capsule_no(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_hash_h = i + 3 <= bytes.len()
+            && bytes[i] == b'#'
+            && matches!(bytes[i + 1], b'H' | b'h')
+            && bytes[i + 2] == b'-';
+        let is_plain_h = !is_hash_h
+            && i + 2 <= bytes.len()
+            && matches!(bytes[i], b'H' | b'h')
+            && bytes[i + 1] == b'-'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        if is_hash_h || is_plain_h {
+            let start = if is_hash_h { i + 3 } else { i + 2 };
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && let Ok(n) = text[start..end].parse::<i64>()
+                && n > 0
+            {
+                return Some(n);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn resolve_linked_capsule_id(
+    db: &rusqlite::Connection,
+    project_id: Option<&str>,
+    texts: &[&str],
+) -> Option<String> {
+    for text in texts {
+        if let Some(no) = extract_capsule_no(text) {
+            let found: Option<(String, Option<String>)> = db
+                .query_row("SELECT id, project_id FROM capsules WHERE no=?1", [no], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()
+                .ok()
+                .flatten();
+            if let Some((cid, cap_pid)) = found {
+                if project_id.is_none() || cap_pid.is_none() || cap_pid.as_deref() == project_id {
+                    return Some(cid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_dispatch_capsule_id(
+    db: &rusqlite::Connection,
+    project_id: Option<&str>,
+    parent_id: Option<&str>,
+    prompt: &str,
+) -> Option<String> {
+    if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
+        if let Ok(Some(cid)) = db
+            .query_row(
+                "SELECT capsule_id FROM feishu_dispatches WHERE reply_card_id=?1 AND capsule_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+                [pid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            return Some(cid);
+        }
+        let needle = format!("\"intake_card_message_id\":\"{pid}\"");
+        if let Ok(Some(cid)) = db
+            .query_row(
+                "SELECT id FROM capsules WHERE source_meta_json LIKE ?1 ORDER BY updated_at DESC LIMIT 1",
+                [format!("%{needle}%")],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            return Some(cid);
+        }
+    }
+    resolve_linked_capsule_id(db, project_id, &[prompt])
+}
+
+/// 在事务内同步将关联胶囊置为 `cancelled`，写入状态事件并生成待广播通知列表。
+fn sync_capsule_cancelled_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    capsule_id: &str,
+    actor_uid: &str,
+    actor_name: &str,
+    reason: &str,
+) -> rusqlite::Result<Option<(Option<String>, Vec<(String, i64)>)>> {
+    let row: Option<(i64, String, Option<String>, String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT no, from_user, to_user, title, status, project_id FROM capsules WHERE id=?1",
+            [capsule_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let Some((cap_no, from_user, to_user, cap_title, cur_status, project_id)) = row else {
+        return Ok(None);
+    };
+    if matches!(cur_status.as_str(), "done" | "cancelled") {
+        return Ok(None);
+    }
+    let now = now_ms();
+    tx.execute(
+        "UPDATE capsules SET status='cancelled', updated_at=?1 WHERE id=?2",
+        params![now, capsule_id],
+    )?;
+    tx.execute(
+        "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,?3,'status','cancelled',?4)",
+        params![new_id(), capsule_id, actor_uid, now],
+    )?;
+    if !reason.trim().is_empty() {
+        tx.execute(
+            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,?3,'comment',?4,?5)",
+            params![new_id(), capsule_id, actor_uid, reason, now],
+        )?;
+    }
+    let mut notes = Vec::new();
+    for target in [Some(from_user.as_str()), to_user.as_deref()].into_iter().flatten() {
+        if let Some(seq) = push_event(
+            tx,
+            target,
+            actor_uid,
+            "capsule_status",
+            capsule_id,
+            &format!("#H-{cap_no} 已取消"),
+            &format!("{actor_name}：{cap_title}"),
+        )? {
+            notes.push((target.to_string(), seq));
+        }
+    }
+    Ok(Some((project_id, notes)))
 }
 
 fn resolve_team_target(hub: &Hub, msg: &InboundMessage) -> Option<(String, String, Option<String>)> {
@@ -1758,6 +2162,7 @@ mod tests {
             task_id: Some("task_local_1".into()),
             task_title: Some("修复飞书派活单测".into()),
             project_name: Some("devpulse".into()),
+            ..Default::default()
         };
         let _ = claim_dispatch(State(hub.clone()), bob_h.clone(), Path(did.clone()), Json(claim_req))
             .await
@@ -1990,6 +2395,7 @@ mod tests {
                 task_id: Some("task_adm_1".into()),
                 task_title: Some("登录页按钮错位".into()),
                 project_name: Some("devpulse".into()),
+                ..Default::default()
             }),
         )
         .await
@@ -2078,5 +2484,237 @@ mod tests {
             .query_row("SELECT status FROM feishu_dispatches WHERE id=?1", [&exec_did], |r| r.get(0))
             .unwrap();
         assert_eq!(final_st, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn analysis_card_stop_updates_card_queues_desktop_cancel_and_syncs_capsule_pool() {
+        let (hub, admin_h, bob_h) = make_hub_with_members();
+        let api = FeishuBotApi::with_base("cli_team", "sec_team", Brand::Feishu, "http://127.0.0.1:9");
+
+        // 添加第三方无权限成员 Carol
+        {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('u_carol','carol','小卡','hash','member',0,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('u_carol','ou_carol','小卡',1,1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 创建项目和一条待认领池胶囊 #H-1
+        let created_proj = crate::projects::create_project(
+            State(hub.clone()),
+            admin_h.clone(),
+            Json(crate::projects::CreateProjectReq {
+                name: "DevPulse".into(),
+                slug: Some("devpulse".into()),
+                remote_url: None,
+                visibility: Some("team".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let pid = created_proj["project"]["id"].as_str().unwrap().to_string();
+
+        let cap = crate::create_capsule(
+            State(hub.clone()),
+            admin_h.clone(),
+            Json(serde_json::from_value(json!({
+                "project_id": pid,
+                "title": "登录页提交按钮无响应",
+                "body": "点击提交没有发请求"
+            })).unwrap()),
+        )
+        .await
+        .unwrap();
+        let cap_id = cap["capsule"]["id"].as_str().unwrap().to_string();
+        let cap_no = cap["capsule"]["no"].as_i64().unwrap();
+        assert_eq!(cap["capsule"]["status"], "pool");
+
+        // 群里管理员 @机器人 @小博 派活并引用 #H-1
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_stop_chain_1".into(),
+                message_id: "om_stop_chain_1".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_team_grp".into(), kind: ChatKind::Group, name: Some("研发群".into()) },
+                sender_open_id: "ou_admin".into(),
+                sender_name: Some("管理员".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: format!("#devpulse 先帮我分析 #H-{cap_no} 登录页按钮问题"),
+                mentions_bot: true,
+                reply_to_bot: false,
+                other_mentions: vec![MentionInfo {
+                    key: "@_user_2".into(),
+                    open_id: "ou_bob".into(),
+                    name: "小博".into(),
+                }],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+
+        let pend = pending_dispatches(State(hub.clone()), bob_h.clone()).await.unwrap();
+        let did = pend["dispatches"][0]["id"].as_str().unwrap().to_string();
+
+        // 小博桌面端领取并上报分析完成 -> 生成 token_cancel
+        let _ = claim_dispatch(
+            State(hub.clone()),
+            bob_h.clone(),
+            Path(did.clone()),
+            Json(ClaimDispatchReq {
+                device: Some("mac-bob".into()),
+                task_id: Some("task_bob_stop_1".into()),
+                task_title: Some(format!("#H-{cap_no} 登录页提交按钮无响应")),
+                project_name: Some("DevPulse".into()),
+                capsule_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = report_result(
+            State(hub.clone()),
+            bob_h.clone(),
+            Path(did.clone()),
+            Json(DispatchResultReq {
+                status: "analysis_ready".into(),
+                task_id: Some("task_bob_stop_1".into()),
+                task_title: Some(format!("#H-{cap_no} 登录页提交按钮无响应")),
+                project_name: Some("DevPulse".into()),
+                branch: Some("devpulse/stop1".into()),
+                agent: Some("codex".into()),
+                summary: "已定位 LoginForm.tsx 缺少 onClick 绑定。".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let tok_cancel: String = hub
+            .db()
+            .query_row("SELECT token_cancel FROM feishu_dispatch_actions WHERE dispatch_id=?1", [&did], |r| r.get(0))
+            .unwrap();
+
+        // 1. 无关成员 Carol 点击停止 -> 被拦截并给出可见 warning toast，任务与胶囊均不受影响
+        let deny = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_stop_deny".into(),
+                operator_open_id: "ou_carol".into(),
+                operator_name: Some("小卡".into()),
+                message_id: "om_card_stop".into(),
+                place: ChatPlace { id: "oc_team_grp".into(), kind: ChatKind::Group, name: None },
+                token: tok_cancel.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(deny["toast"]["type"], "warning");
+        assert!(deny["toast"]["content"].as_str().unwrap().contains("仅任务发起人"));
+
+        // 2. 订阅 SSE 流确认胶囊状态同步广播
+        let mut sse_rx = hub.stream.subscribe();
+
+        // 3. 执行成员小博点击「停止 / 取消」-> 立即返回更新后的 Card 2.0 卡片与 toast，派活置 cancelled，胶囊同步置 cancelled，桌面待拉取队列含 cancel 动作
+        let resp = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_stop_ok".into(),
+                operator_open_id: "ou_bob".into(),
+                operator_name: Some("小博".into()),
+                message_id: "om_card_stop".into(),
+                place: ChatPlace { id: "oc_team_grp".into(), kind: ChatKind::Group, name: None },
+                token: tok_cancel.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["toast"]["type"], "info");
+        assert!(resp["toast"]["content"].as_str().unwrap().contains("已停止"));
+        assert_eq!(resp["card"]["type"], "raw");
+        assert_eq!(resp["card"]["data"]["schema"], "2.0");
+        assert_eq!(resp["card"]["data"]["header"]["template"], "grey");
+        assert!(resp["card"]["data"]["header"]["title"]["content"].as_str().unwrap().starts_with("任务已取消"));
+        assert_eq!(resp["card"]["data"]["body"]["elements"].as_array().unwrap().len(), 1, "停止后按钮应全部移除");
+
+        let disp_status: String = hub
+            .db()
+            .query_row("SELECT status FROM feishu_dispatches WHERE id=?1", [&did], |r| r.get(0))
+            .unwrap();
+        assert_eq!(disp_status, "cancelled");
+
+        // 桌面端 pending_dispatches 收到 cancel 动作且携带 task_id
+        let pend_after = pending_dispatches(State(hub.clone()), bob_h.clone()).await.unwrap();
+        let acts = pend_after["decided_actions"].as_array().unwrap();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0]["dispatch_id"], did);
+        assert_eq!(acts[0]["task_id"], "task_bob_stop_1");
+        assert_eq!(acts[0]["decision"], "cancel");
+
+        // 胶囊池状态同步变为 cancelled，待认领池不再展示该条目
+        let cap_status: String = hub
+            .db()
+            .query_row("SELECT status FROM capsules WHERE id=?1", [&cap_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cap_status, "cancelled");
+
+        let pool_after = crate::list_capsules(
+            State(hub.clone()),
+            admin_h.clone(),
+            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()) }),
+        )
+        .await
+        .unwrap();
+        assert!(pool_after["capsules"].as_array().unwrap().is_empty());
+
+        // 验证 SSE 收到了 capsules.updated 信号
+        let mut saw_capsule_signal = false;
+        while let Ok(sig) = sse_rx.try_recv() {
+            if let crate::stream::BroadcastSignal::ProjectSignal { topic, .. } = sig
+                && topic == "capsules.updated"
+            {
+                saw_capsule_signal = true;
+            }
+        }
+        assert!(saw_capsule_signal, "停止卡片后应广播 capsules.updated 信号");
+
+        // 4. 重复点击与失效令牌均返回可见提示（禁止静默）
+        let dup = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_stop_dup".into(),
+                operator_open_id: "ou_bob".into(),
+                operator_name: Some("小博".into()),
+                message_id: "om_card_stop".into(),
+                place: ChatPlace { id: "oc_team_grp".into(), kind: ChatKind::Group, name: None },
+                token: tok_cancel,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dup["toast"]["type"], "info");
+
+        let missing = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_missing".into(),
+                operator_open_id: "ou_bob".into(),
+                operator_name: Some("小博".into()),
+                message_id: "om_card_stop".into(),
+                place: ChatPlace { id: "oc_team_grp".into(), kind: ChatKind::Group, name: None },
+                token: "hcan_nonexistent".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing["toast"]["type"], "warning");
+        assert!(missing["toast"]["content"].as_str().unwrap().contains("过期"));
     }
 }
