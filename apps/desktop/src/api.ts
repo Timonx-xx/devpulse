@@ -1382,6 +1382,7 @@ export const api = {
   setCloseBehavior: (behavior: CloseBehavior) => invoke<CloseBehavior>("set_close_behavior", { behavior }),
   confirmWindowClose: (action: "minimize" | "quit", remember: boolean) =>
     invoke<void>("confirm_window_close", { action, remember }),
+  exportDiagnostics: () => invoke<string>("export_diagnostics"),
   storageInfo: () => invoke<StorageInfo>("storage_info"),
   storageMigrate: (targetDir: string, migrateExisting: boolean, cleanupOld: boolean) =>
     invoke<MigrationReport>("storage_migrate", { targetDir, migrateExisting, cleanupOld }),

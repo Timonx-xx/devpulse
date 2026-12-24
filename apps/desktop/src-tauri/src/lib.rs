@@ -3,6 +3,7 @@
 mod archive;
 mod connectors;
 mod drift;
+mod diagnostics;
 mod feishu;
 mod grafana;
 mod hub;
@@ -2732,6 +2733,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            diagnostics::export_diagnostics,
             desktop_frontend_ready,
             get_close_behavior,
             set_close_behavior,

@@ -1122,6 +1122,11 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
       </Group>
 
       <Group title="本机信息" note="仅同步任务状态摘要，代码和会话内容保留在执行设备上。">
+        <Row label="诊断包" desc="仅含版本、系统类型和连接统计，不含日志、账号、路径或会话内容。">
+          <button className="btn small" onClick={() => api.exportDiagnostics()
+            .then((path) => toast("诊断包已保存", path, "success"))
+            .catch((e) => toastError(e, "导出失败"))}>导出脱敏诊断包</button>
+        </Row>
         <Row label="数据目录">
           <code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code>
           <button className="btn small" onClick={onOpenStorage}>更改/迁移…</button>
