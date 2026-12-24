@@ -1000,40 +1000,60 @@ fn merge_project_into(tx: &Transaction, me: &str, dup_id: &str, canon_id: &str, 
             .collect::<std::result::Result<_, _>>()?
     };
     for (bid, doc_token, table_id) in bindings {
-        let dup_binding = exists(
-            tx,
-            "SELECT 1 FROM feishu_bindings WHERE project_id=?1 AND doc_token=?2 AND table_id=?3",
-            params![canon_id, doc_token, table_id],
-        )?;
-        if dup_binding {
+        if let Some(target) = tx.query_row(
+            "SELECT id FROM feishu_bindings WHERE project_id=?1 AND doc_token=?2 AND table_id=?3",
+            params![canon_id, doc_token, table_id], |r| r.get::<_, String>(0),
+        ).optional()? {
+            // 删除旧绑定会级联删除条目。先迁移独有条目，再将重复条目的引用指向保留项。
+            tx.execute("UPDATE requirement_batches SET target_binding_id=?1 WHERE target_binding_id=?2", params![target, bid])?;
+            tx.execute("UPDATE requirement_items SET bitable_binding_id=?1 WHERE bitable_binding_id=?2", params![target, bid])?;
+            tx.execute("UPDATE OR IGNORE feishu_items SET binding_id=?1 WHERE binding_id=?2", params![target, bid])?;
+            tx.execute(
+                "UPDATE task_requirement_links SET feishu_item_id=dst.id
+                 FROM feishu_items src JOIN feishu_items dst USING(source_kind,external_id)
+                 WHERE src.binding_id=?2 AND dst.binding_id=?1 AND feishu_item_id=src.id",
+                params![target, bid],
+            )?;
+            tx.execute(
+                "UPDATE feishu_items AS dst SET linked_task_id=src.linked_task_id, status=src.status
+                 FROM feishu_items src WHERE src.binding_id=?2 AND dst.binding_id=?1
+                 AND dst.source_kind=src.source_kind AND dst.external_id=src.external_id
+                 AND dst.linked_task_id IS NULL AND src.linked_task_id IS NOT NULL",
+                params![target, bid],
+            )?;
             tx.execute("DELETE FROM feishu_bindings WHERE id=?1", [&bid])?;
         } else {
             tx.execute("UPDATE feishu_bindings SET project_id=?1 WHERE id=?2", params![canon_id, bid])?;
         }
     }
     tx.execute("UPDATE feishu_items SET project_id=?1 WHERE project_id=?2", params![canon_id, dup_id])?;
-    // 5. 迁移 PDS 连接器勾选的项目 ID
-    if let Some(raw) = tx
-        .query_row("SELECT value FROM meta WHERE key='pds_mcp_config'", [], |r| r.get::<_, String>(0))
-        .optional()?
-        && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(arr) = v.get_mut("enabled_project_ids").and_then(|x| x.as_array_mut())
-    {
-        let mut changed = false;
-        let mut has_canon = arr.iter().any(|x| x.as_str() == Some(canon_id));
-        arr.retain_mut(|x| {
-            if x.as_str() == Some(dup_id) {
-                changed = true;
-                if has_canon {
-                    return false;
+    // 5. 本机需求与审计记录不参与同步，但必须跟随项目归并。
+    for table in ["requirement_batches", "requirement_items", "task_drift_reports"] {
+        tx.execute(&format!("UPDATE {table} SET project_id=?1 WHERE project_id=?2"), params![canon_id, dup_id])?;
+    }
+    for key in ["pds_mcp_config", "grafana_loki_config"] {
+        if let Some(raw) = tx
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get::<_, String>(0))
+            .optional()?
+            && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(arr) = v.get_mut("enabled_project_ids").and_then(|x| x.as_array_mut())
+        {
+            let mut changed = false;
+            let mut has_canon = arr.iter().any(|x| x.as_str() == Some(canon_id));
+            arr.retain_mut(|x| {
+                if x.as_str() == Some(dup_id) {
+                    changed = true;
+                    if has_canon {
+                        return false;
+                    }
+                    *x = serde_json::Value::String(canon_id.to_string());
+                    has_canon = true;
                 }
-                *x = serde_json::Value::String(canon_id.to_string());
-                has_canon = true;
+                true
+            });
+            if changed {
+                tx.execute("UPDATE meta SET value=?1 WHERE key=?2", params![v.to_string(), key])?;
             }
-            true
-        });
-        if changed {
-            tx.execute("UPDATE meta SET value=?1 WHERE key='pds_mcp_config'", [v.to_string()])?;
         }
     }
     // 6. 写入项目别名映射并压缩传递链

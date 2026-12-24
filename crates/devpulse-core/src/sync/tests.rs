@@ -334,6 +334,29 @@ fn same_field_conflict_preserves_both_versions_and_manual_resolution_converges()
 }
 
 #[test]
+fn merging_duplicate_bindings_keeps_local_records_and_links() {
+    let mut db = dev();
+    let a = db.add_project("a", "/a", None).unwrap().project.id;
+    let b = db.add_project("b", "/b", None).unwrap().project.id;
+    let task = db.create_task(&NewTask { project_id: Some(b.clone()), ..Default::default() }).unwrap().task.id;
+    let me = db.device_id().to_owned();
+    let tx = db.conn.transaction().unwrap();
+    for (binding, pid) in [("a", &a), ("b", &b)] {
+        tx.execute("INSERT INTO feishu_bindings(id,project_id,doc_url,doc_type,doc_token,kind,title,created_at,updated_at)
+            VALUES (?1,?2,'url','bitable','doc','requirement','title',1,1)", params![binding,pid]).unwrap();
+    }
+    for (id, binding, pid, ext) in [("first","a",&a,"x"),("second","b",&b,"x"),("unique","b",&b,"y")] {
+        tx.execute("INSERT INTO feishu_items(id,binding_id,project_id,external_id,source_kind,item_type,title,content,source_url,
+            revision_hash,source_updated_at,first_seen_at,updated_at) VALUES (?1,?2,?3,?4,'record','requirement','title','','','',1,1,1)",
+            params![id,binding,pid,ext]).unwrap();
+    }
+    tx.execute("INSERT INTO task_requirement_links(task_id,feishu_item_id,created_at,updated_at) VALUES (?1,'second',1,1)", [&task]).unwrap();
+    merge_project_into(&tx, &me, &b, &a, "example/demo").unwrap();
+    assert_eq!(tx.query_row("SELECT count(*) FROM feishu_items WHERE project_id=?1 AND binding_id='a'", [&a], |r| r.get::<_,i64>(0)).unwrap(), 2);
+    assert_eq!(tx.query_row("SELECT feishu_item_id FROM task_requirement_links", [], |r| r.get::<_,String>(0)).unwrap(), "first");
+}
+
+#[test]
 fn two_devices_independently_added_same_repo_merge_into_one_project() {
     let (mut a, mut b) = (dev(), dev());
     // 两设备离线各自登记同一仓库（不同协议、大小写与后缀），并各自创建任务
@@ -351,6 +374,14 @@ fn two_devices_independently_added_same_repo_merge_into_one_project() {
 
     // B 端给项目挂一个 PDS 启用配置，验证合并时连带迁移
     b.meta_set("pds_mcp_config", Some(&json!({"enabled_project_ids": [pb.project.id]}).to_string())).unwrap();
+
+    b.meta_set("grafana_loki_config", Some(&json!({"enabled_project_ids": [pb.project.id]}).to_string())).unwrap();
+    b.conn.execute("INSERT INTO requirement_batches(id,project_id,title,source_kind,source_title,confirmed_at,created_at,updated_at)
+        VALUES ('batch',?1,'demo','local_file','spec',1,1,1)", [&pb.project.id]).unwrap();
+    b.conn.execute("INSERT INTO requirement_items(id,batch_id,project_id,code,title,created_at,updated_at)
+        VALUES ('item','batch',?1,'R1','demo',1,1)", [&pb.project.id]).unwrap();
+    b.conn.execute("INSERT INTO task_drift_reports(id,task_id,project_id,trigger,overall_status,created_at,updated_at)
+        VALUES ('report',?1,?2,'manual','inconclusive',1,1)", [&tb.task.id, &pb.project.id]).unwrap();
 
     // A 拉 B、B 拉 A
     let st_a = pull(&mut a, &b);
@@ -373,6 +404,12 @@ fn two_devices_independently_added_same_repo_merge_into_one_project() {
     assert_eq!(b.get_task(&ta.task.id).unwrap().project_id.as_deref(), Some(pa.project.id.as_str()));
     assert_eq!(b.get_task(&tb.task.id).unwrap().project_id.as_deref(), Some(pa.project.id.as_str()));
 
+    for table in ["requirement_batches", "requirement_items", "task_drift_reports"] {
+        let id: String = b.conn.query_row(&format!("SELECT project_id FROM {table}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(id, pa.project.id);
+    }
+    let grafana: serde_json::Value = serde_json::from_str(&b.meta_get("grafana_loki_config").unwrap().unwrap()).unwrap();
+    assert_eq!(grafana["enabled_project_ids"], json!([pa.project.id]));
     let pds_cfg: serde_json::Value = serde_json::from_str(&b.meta_get("pds_mcp_config").unwrap().unwrap()).unwrap();
     assert_eq!(pds_cfg["enabled_project_ids"], json!([pa.project.id]));
 }
