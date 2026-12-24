@@ -45,6 +45,15 @@ impl Brand {
             Self::Feishu => ("https://open.feishu.cn", "https://accounts.feishu.cn"),
         }
     }
+
+    /// 返回开放平台应用「版本管理与发布（可用范围）」直达链接；无 `app_id` 时回退到应用列表页。
+    pub fn app_console_url(&self, app_id: Option<&str>) -> String {
+        let base = self.bases().0;
+        match app_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => format!("{base}/app/{id}/version"),
+            None => format!("{base}/app"),
+        }
+    }
 }
 
 /// 飞书长连接运行态。
@@ -73,6 +82,11 @@ pub struct BotStatusSnapshot {
     pub last_event_at: Option<i64>,
     pub events_received: u64,
     pub reconnects: u64,
+    /// 最近一次拉群/发消息失败的可读错误提示（含可用范围排查指引与开放平台直达链接）；发送成功后自动清除。
+    #[serde(default)]
+    pub last_send_error: Option<String>,
+    #[serde(default)]
+    pub last_send_error_at: Option<i64>,
 }
 
 /// 聊天的场所类型（单聊 / 群聊）。
@@ -116,4 +130,23 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_console_version_url_for_feishu_and_lark() {
+        assert_eq!(
+            Brand::Feishu.app_console_url(Some("cli_abc123")),
+            "https://open.feishu.cn/app/cli_abc123/version"
+        );
+        assert_eq!(
+            Brand::Lark.app_console_url(Some("cli_xyz")),
+            "https://open.larksuite.com/app/cli_xyz/version"
+        );
+        assert_eq!(Brand::Feishu.app_console_url(None), "https://open.feishu.cn/app");
+        assert_eq!(Brand::Lark.app_console_url(Some("   ")), "https://open.larksuite.com/app");
+    }
 }

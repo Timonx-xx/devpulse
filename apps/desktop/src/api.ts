@@ -715,6 +715,8 @@ export interface BotStatusSnapshot {
   last_event_at: number | null;
   events_received: number;
   reconnects: number;
+  last_send_error?: string | null;
+  last_send_error_at?: number | null;
 }
 export interface FeishuManualSetupGuide {
   scopes_import_json: Record<string, any>;

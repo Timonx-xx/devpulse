@@ -415,7 +415,10 @@ impl FeishuBotService {
                     status: "completed".into(),
                     interval_secs: None,
                     brand: Some(creds.brand),
-                    message: Some("飞书自建应用已创建并自动启动本地长连接".into()),
+                    message: Some(
+                        "飞书自建应用已创建并启动本地长连接；扫码应用默认可用范围仅创建者，请按页面下一步清单在开放平台修改可用范围并发布版本后再拉群使用"
+                            .into(),
+                    ),
                     config: Some(self.config_view()?),
                 })
             }
@@ -517,6 +520,21 @@ impl FeishuBotService {
             brand: cfg.brand,
             ..Default::default()
         });
+        {
+            let stx = status_tx.clone();
+            api.set_send_error_callback(move |err| {
+                stx.send_modify(|s| match err {
+                    Some((msg, at)) => {
+                        s.last_send_error = Some(msg);
+                        s.last_send_error_at = Some(at);
+                    }
+                    None => {
+                        s.last_send_error = None;
+                        s.last_send_error_at = None;
+                    }
+                });
+            });
+        }
         {
             let mut rt = self.lock_rt();
             rt.shutdown_tx = Some(shutdown_tx);
@@ -1156,10 +1174,13 @@ impl EventHandler for LocalBotHandler {
                     kind: ChatKind::Dm,
                     name: None,
                 };
+                let console_url = api.app_console_url();
                 let card = CardOut {
                     title: Some("DevPulse 本地飞书长连接已就绪".into()),
                     template: CardTemplate::Green,
-                    markdown: "扫码建应用与长连接握手已完成！\n\n- 直接在此单聊发消息即可派活给本机 DevPulse\n- 把我拉进群后 `@我` 也可随时派活\n- 发送 `/help` 查看全部指令".into(),
+                    markdown: format!(
+                        "扫码建应用与长连接握手已完成！扫码创建的自建应用默认**可用范围仅创建者**，未开放前无法拉入群聊。\n\n**下一步清单（完成即可拉群使用）：**\n1. 前往开放平台将「可用范围」改为**全部成员**或**指定部门**并**发布版本**：[打开版本管理与发布]({console_url})\n2. 把机器人拉入目标飞书群\n3. 在群里 `@机器人 /help`（或直接 `@机器人` 派活）测试\n\n也可以直接在此单聊发消息派活给本机 DevPulse。"
+                    ),
                     ..Default::default()
                 };
                 let _ = api.send_card(&place, None, &card).await;

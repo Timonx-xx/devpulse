@@ -143,6 +143,21 @@ impl HubFeishuBot {
             ..Default::default()
         });
         {
+            let stx = status_tx.clone();
+            api.set_send_error_callback(move |err| {
+                stx.send_modify(|s| match err {
+                    Some((msg, at)) => {
+                        s.last_send_error = Some(msg);
+                        s.last_send_error_at = Some(at);
+                    }
+                    None => {
+                        s.last_send_error = None;
+                        s.last_send_error_at = None;
+                    }
+                });
+            });
+        }
+        {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.shutdown_tx = Some(shutdown_tx);
             g.status_rx = status_rx;
@@ -176,10 +191,13 @@ impl EventHandler for HubBotHandler {
                 .take();
             if let Some(oid) = welcome {
                 let place = ChatPlace { id: oid, kind: ChatKind::Dm, name: None };
+                let console_url = api.app_console_url();
                 let card = CardOut {
                     title: Some("DevPulse 团队中心长连接已就绪".into()),
                     template: CardTemplate::Green,
-                    markdown: "团队飞书自建应用已通过扫码创建并建立中心长连接！\n\n- 成员在 DevPulse 绑定飞书后即可在单聊直接派活\n- 拉入团队群后 `@机器人`（或 `@机器人 @成员`）即可精准派活给在线成员设备\n- 发送 `/help` 查看全部指令".into(),
+                    markdown: format!(
+                        "团队飞书自建应用已通过扫码创建并建立中心长连接！扫码创建的自建应用默认**可用范围仅创建者**，未开放前无法拉入团队群。\n\n**下一步清单（完成即可拉群使用）：**\n1. 前往开放平台将「可用范围」改为**全部成员**或**指定部门**并**发布版本**：[打开版本管理与发布]({console_url})\n2. 把机器人拉入目标团队飞书群\n3. 在群里 `@机器人 /help`（或 `@机器人 #项目名 提单 …`）测试"
+                    ),
                     ..Default::default()
                 };
                 let _ = api.send_card(&place, None, &card).await;
@@ -409,7 +427,7 @@ pub async fn qr_register_poll(
             Ok(Json(json!({
                 "status": "completed",
                 "brand": creds.brand,
-                "message": "团队飞书自建应用已创建并启动中心长连接",
+                "message": "团队飞书自建应用已创建并启动中心长连接；扫码应用默认可用范围仅创建者，请按页面下一步清单在开放平台修改可用范围并发布版本后再拉群使用",
                 "config": view,
                 "capabilities": caps,
             })))

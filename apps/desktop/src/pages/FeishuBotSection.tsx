@@ -12,6 +12,7 @@ import {
 } from "../api";
 import { toast, toastError } from "../store";
 import { Group, Row } from "../components/Form";
+import { FeishuBindGuide } from "../components/FeishuBindGuide";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
@@ -44,6 +45,7 @@ export function FeishuBotSection() {
   const [qrAppName, setQrAppName] = useState("DevPulse 个人派活助手");
   const [qr, setQr] = useState<FeishuRegistrationView | null>(null);
   const [qrStatusText, setQrStatusText] = useState("");
+  const [justBound, setJustBound] = useState(false);
   const [showManual, setShowManual] = useState(false);
   const [busy, setBusy] = useState(false);
   const pollTimer = useRef<number | null>(null);
@@ -92,6 +94,7 @@ export function FeishuBotSection() {
         } else if (res.status === "completed") {
           setQr(null);
           setQrStatusText("");
+          setJustBound(true);
           toast("扫码建应用成功", res.message ?? "已自动启动本地飞书长连接", "success");
           if (res.config) {
             setCfg(res.config);
@@ -153,6 +156,7 @@ export function FeishuBotSection() {
       setEnabled(next.enabled);
       setAppId(next.app_id);
       setAppSecret("");
+      if (opts?.clearSecret) setJustBound(false);
       toast("飞书绑定设置已保存", next.enabled ? "本地长连接已启用" : "本地长连接已关闭", "success");
     } catch (e) {
       toastError(e, "保存飞书配置失败");
@@ -305,7 +309,7 @@ export function FeishuBotSection() {
             <div className="feishu-qr-meta">
               <b>{qrStatusText || "等待扫码…"}</b>
               <p className="muted small">
-                扫码人将自动绑定为本机主人；若企业要求审批，审批通过后长连接会自动上线。
+                扫码人将自动绑定为本机主人；扫码创建的自建应用默认可用范围仅创建者，绑定后请按页面下一步清单在开放平台放开可用范围并发布版本。
               </p>
               <div className="feishu-secret-row">
                 <button className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
@@ -319,6 +323,17 @@ export function FeishuBotSection() {
           </div>
         )}
       </Row>
+
+      <FeishuBindGuide
+        scope="personal"
+        brand={cfg.brand}
+        appId={cfg.app_id}
+        botName={cfg.status.bot_name || qrAppName}
+        bound={Boolean(cfg.app_id && cfg.has_app_secret)}
+        justBound={justBound}
+        status={cfg.status}
+        onCopy={copy}
+      />
 
       <Row label="高级设置（App ID / Secret / 派活策略）" desc="受限企业手动填凭据、认领码或调整默认项目时展开">
         <button className="btn small" aria-expanded={showManual} onClick={() => setShowManual(!showManual)}>

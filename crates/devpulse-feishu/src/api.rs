@@ -13,13 +13,25 @@ use serde_json::{Value, json};
 use zeroize::Zeroize;
 
 use crate::card::{CardOut, MAX_CARD_MARKDOWN_BYTES, build_card_json, split_markdown};
-use crate::{Brand, ChatKind, ChatPlace};
+use crate::{Brand, ChatKind, ChatPlace, now_ms};
 
 const TOKEN_EXPIRED_CODES: &[i64] = &[99991661, 99991663, 99991664];
 const AUTH_FAILED_CODES: &[i64] = &[10003, 10014, 20001, 99991660, 99991665];
-const NOT_ALLOWED_CODES: &[i64] = &[99991672, 99991679, 99991668, 230027, 10012];
+/// 飞书应用权限不足、机器人不在群内、或目标用户/群超出应用「可用范围」的常见错误码：
+/// - 230002: 机器人不在群中（无法拉群或未入群）
+/// - 230006: 机器人能力未开启或版本未发布
+/// - 230013: 机器人对用户/群无可见性（典型「可用范围」仅创建者导致）
+/// - 230027 / 230028 / 232025: 权限不足、用户或群不在应用可用范围内
+/// - 99991672 / 99991679 / 99991668 / 10012: 应用权限或可用范围受限/未发版生效
+const NOT_ALLOWED_CODES: &[i64] = &[
+    99991672, 99991679, 99991668, 10012,
+    230002, 230006, 230013, 230027, 230028, 232025,
+];
+const AVAILABILITY_IM_CODES: &[i64] = &[230002, 230006, 230013, 230027, 230028, 232025, 10012];
 const RATE_LIMITED_CODE: i64 = 99991400;
 const SENT_KEPT: usize = 4096;
+
+pub type SendErrorCallback = Arc<dyn Fn(Option<(String, i64)>) + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FeishuApiError {
@@ -27,7 +39,7 @@ pub enum FeishuApiError {
     Unauthorized(String),
     #[error("飞书接口限流，需等待 {0:?} 后重试")]
     RateLimited(Duration),
-    #[error("飞书应用权限不足或未就绪：{0}")]
+    #[error("飞书应用权限不足或可用范围受限：{0}")]
     NotAllowed(String),
     #[error("飞书尚未开启长连接或应用未发布：{0}")]
     NotReady(String),
@@ -85,6 +97,8 @@ pub struct FeishuBotApi {
     sent_ids: Arc<Mutex<(HashSet<String>, VecDeque<String>)>>,
     chat_names: Arc<Mutex<HashMap<String, String>>>,
     user_names: Arc<Mutex<HashMap<String, String>>>,
+    last_send_error: Arc<Mutex<Option<(String, i64)>>>,
+    on_send_error: Arc<Mutex<Option<SendErrorCallback>>>,
 }
 
 impl FeishuBotApi {
@@ -115,6 +129,8 @@ impl FeishuBotApi {
             sent_ids: Arc::new(Mutex::new((HashSet::new(), VecDeque::new()))),
             chat_names: Arc::new(Mutex::new(HashMap::new())),
             user_names: Arc::new(Mutex::new(HashMap::new())),
+            last_send_error: Arc::new(Mutex::new(None)),
+            on_send_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -124,6 +140,58 @@ impl FeishuBotApi {
 
     pub fn brand(&self) -> Brand {
         self.brand
+    }
+
+    /// 返回当前应用在开放平台的「版本管理与发布（可用范围）」直达链接。
+    pub fn app_console_url(&self) -> String {
+        self.brand.app_console_url(Some(&self.creds.app_id))
+    }
+
+    /// 构造拉群/发消息失败时的可用范围排查提示（附开放平台直达链接）。
+    pub fn format_availability_error(&self, detail: &str) -> String {
+        let url = self.app_console_url();
+        if detail.contains("可用范围") && detail.contains(&url) {
+            return detail.to_string();
+        }
+        format!(
+            "拉群或发消息失败，疑似应用「可用范围」未开放（扫码创建默认仅创建者可用）或新版本未发布生效，请前往开放平台将可用范围改为全部成员/指定部门并发布版本：{url}（{detail}）"
+        )
+    }
+
+    pub fn set_send_error_callback<F>(&self, cb: F)
+    where
+        F: Fn(Option<(String, i64)>) + Send + Sync + 'static,
+    {
+        *self.on_send_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
+    }
+
+    pub fn last_send_error(&self) -> Option<(String, i64)> {
+        self.last_send_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_send_error(&self, msg: String) {
+        let entry = (msg, now_ms());
+        *self.last_send_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry.clone());
+        if let Some(cb) = self.on_send_error.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            cb(Some(entry));
+        }
+    }
+
+    fn clear_send_error(&self) {
+        let had = self
+            .last_send_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some();
+        if had
+            && let Some(cb) = self.on_send_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        {
+            cb(None);
+        }
     }
 
     pub fn cached_bot(&self) -> Option<BotIdentity> {
@@ -243,7 +311,7 @@ impl FeishuBotApi {
             .await
             .map_err(|e| match e {
                 FeishuApiError::NotAllowed(m) => {
-                    FeishuApiError::NotReady(format!("飞书拒绝了该应用机器人（{m}），请确认应用已发布并开启机器人能力"))
+                    FeishuApiError::NotReady(self.format_availability_error(&m))
                 }
                 other => other,
             })?;
@@ -309,7 +377,8 @@ impl FeishuBotApi {
             return Err(FeishuApiError::Other(format!("长连接暂不可用（HTTP {status}, code {code}）")));
         }
         Err(FeishuApiError::NotReady(format!(
-            "飞书尚未为该应用开启长连接（code {code} {msg}），请确认应用已发布并在事件订阅中选择「使用长连接接收事件」"
+            "飞书尚未为该应用开启长连接或版本未发布（code {code} {msg}），疑似可用范围未开放或未发布版本，请前往开放平台检查可用范围、开启长连接并发布版本：{}",
+            self.app_console_url()
         )))
     }
 
@@ -336,9 +405,20 @@ impl FeishuBotApi {
                 part.buttons.clear();
             }
             let content = build_card_json(&part, place);
-            let msg_id = self
+            let msg_id = match self
                 .post_message(place, current_reply.as_deref(), "interactive", &content)
-                .await?;
+                .await
+            {
+                Ok(id) => {
+                    self.clear_send_error();
+                    id
+                }
+                Err(e) => {
+                    let enriched = self.enrich_send_error(e);
+                    self.record_send_error(enriched.to_string());
+                    return Err(enriched);
+                }
+            };
             current_reply = None;
             last_id = msg_id.clone();
             if !part.buttons.is_empty() {
@@ -360,10 +440,36 @@ impl FeishuBotApi {
         single.markdown = parts.into_iter().next().unwrap_or_default();
         let content = build_card_json(&single, place);
         let path = format!("/open-apis/im/v1/messages/{}", url_encode_seg(message_id));
-        let _ = self
+        match self
             .call_json(reqwest::Method::PATCH, &path, Some(json!({ "content": content })))
-            .await?;
-        Ok(())
+            .await
+        {
+            Ok(_) => {
+                self.clear_send_error();
+                Ok(())
+            }
+            Err(e) => {
+                let enriched = self.enrich_send_error(e);
+                self.record_send_error(enriched.to_string());
+                Err(enriched)
+            }
+        }
+    }
+
+    fn enrich_send_error(&self, err: FeishuApiError) -> FeishuApiError {
+        match err {
+            FeishuApiError::Unauthorized(_) | FeishuApiError::RateLimited(_) => err,
+            FeishuApiError::NotAllowed(m) => {
+                FeishuApiError::NotAllowed(self.format_availability_error(&m))
+            }
+            FeishuApiError::NotReady(m) => {
+                FeishuApiError::NotReady(self.format_availability_error(&m))
+            }
+            FeishuApiError::Other(m) if m.contains("code ") || m.contains("HTTP ") => {
+                FeishuApiError::Other(self.format_availability_error(&m))
+            }
+            other => other,
+        }
     }
 
     /// 给用户消息加上 `GLANCE`（👀）表情回应，表示已受理。
@@ -714,13 +820,39 @@ impl FeishuBotApi {
             if status == 401 || AUTH_FAILED_CODES.contains(&code) {
                 return Err(FeishuApiError::Unauthorized(format!("{path}: code {code}: {msg}")));
             }
-            if NOT_ALLOWED_CODES.contains(&code) {
-                return Err(FeishuApiError::NotAllowed(format!("{path}: code {code}: {msg}")));
+            if NOT_ALLOWED_CODES.contains(&code)
+                || status == 403
+                || ((path.starts_with("/open-apis/im/") || path.starts_with("/open-apis/bot/"))
+                    && is_availability_msg(msg))
+            {
+                let detail = format!("{path}: code {code}: {msg}");
+                if path.starts_with("/open-apis/im/")
+                    || path.starts_with("/open-apis/bot/")
+                    || AVAILABILITY_IM_CODES.contains(&code)
+                {
+                    return Err(FeishuApiError::NotAllowed(
+                        self.format_availability_error(&detail),
+                    ));
+                }
+                return Err(FeishuApiError::NotAllowed(detail));
             }
             return Err(FeishuApiError::Other(format!("{path}: HTTP {status}, code {code}: {msg}")));
         }
         Err(FeishuApiError::Other(format!("{path}: token 重试失败")))
     }
+}
+
+fn is_availability_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("availability")
+        || lower.contains("visible")
+        || lower.contains("not in chat")
+        || lower.contains("not in the group")
+        || lower.contains("permission")
+        || lower.contains("no access")
+        || msg.contains("可用范围")
+        || msg.contains("不在群")
+        || msg.contains("无权限")
 }
 
 fn url_encode_seg(s: &str) -> String {
@@ -806,6 +938,67 @@ mod tests {
         assert!(api.is_our_message("om_reply_1").await);
         api.update_card(&place, &mid, &card).await.unwrap();
         assert_eq!(sent_cards.lock().unwrap().len(), 1);
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn send_card_failure_reports_availability_hint_and_console_url_then_clears_on_success() {
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let at_srv = attempt.clone();
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_ok", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages",
+                post(move || {
+                    let at_srv = at_srv.clone();
+                    async move {
+                        let n = at_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            Json(json!({"code": 230013, "msg": "Bot has NO availability to this user"}))
+                        } else {
+                            Json(json!({"code": 0, "data": {"message_id": "om_ok_2"}}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = FeishuBotApi::with_base("cli_scope_test", "sec_test", Brand::Feishu, format!("http://{addr}"));
+        let observed = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let obs_cb = observed.clone();
+        api.set_send_error_callback(move |err| {
+            obs_cb.lock().unwrap().push(err.map(|(m, _)| m));
+        });
+
+        let place = ChatPlace { id: "oc_chat_scope".into(), kind: ChatKind::Group, name: Some("研发群".into()) };
+        let card = CardOut { title: Some("测试".into()), markdown: "hello".into(), ..Default::default() };
+
+        let err = api.send_card(&place, None, &card).await.unwrap_err();
+        let err_str = err.to_string();
+        assert!(err_str.contains("疑似应用「可用范围」未开放"), "err={err_str}");
+        assert!(
+            err_str.contains("https://open.feishu.cn/app/cli_scope_test/version"),
+            "err={err_str}"
+        );
+        assert!(api.last_send_error().is_some());
+
+        let mid = api.send_card(&place, None, &card).await.unwrap();
+        assert_eq!(mid, "om_ok_2");
+        assert!(api.last_send_error().is_none());
+        let events = observed.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].as_deref().unwrap().contains("可用范围"));
+        assert!(events[1].is_none());
 
         srv.abort();
         let _ = srv.await;

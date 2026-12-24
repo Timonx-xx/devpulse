@@ -16,6 +16,7 @@ import {
 } from "../api";
 import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
 import { Group, Row } from "../components/Form";
+import { FeishuBindGuide } from "../components/FeishuBindGuide";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
@@ -100,6 +101,7 @@ export function TeamFeishuSection({
   const [qrAppName, setQrAppName] = useState("DevPulse 团队派活助手");
   const [qr, setQr] = useState<FeishuRegistrationView | null>(null);
   const [qrStatusText, setQrStatusText] = useState("");
+  const [justBound, setJustBound] = useState(false);
   const [busy, setBusy] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
@@ -219,9 +221,14 @@ export function TeamFeishuSection({
         } else if (res.status === "completed") {
           setQr(null);
           setQrStatusText("");
+          setJustBound(true);
           toast("团队扫码建应用成功", res.message ?? "Hub 已加密保存并启动中心长连接", "success");
           window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
           await load();
+          clearPoll();
+          pollTimer.current = window.setTimeout(() => {
+            loadBotStatus();
+          }, 2500);
         } else {
           setQr(null);
           setQrStatusText("");
@@ -367,6 +374,7 @@ export function TeamFeishuSection({
       setAppSecret("");
       setVerificationToken("");
       setEncryptKey("");
+      setJustBound(false);
       window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
       toast("已清空团队飞书配置", "Hub 已恢复未配置状态", "info");
     } catch (e) {
@@ -550,7 +558,7 @@ export function TeamFeishuSection({
                   <div className="feishu-qr-meta">
                     <b>{qrStatusText || "等待管理员扫码…"}</b>
                     <p className="muted small">
-                      扫码后 App Secret 将由 Hub 加密落库并自动上线中心长连接。
+                      扫码后 App Secret 将由 Hub 加密落库并自动上线中心长连接；扫码应用默认可用范围仅创建者，绑定后请按页面下一步清单在开放平台放开可用范围并发布版本。
                     </p>
                     <div className="feishu-secret-row">
                       <button type="button" className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
@@ -566,6 +574,18 @@ export function TeamFeishuSection({
             </Row>
           </>
         )}
+
+        <FeishuBindGuide
+          scope="team"
+          brand={brand}
+          appId={cfg?.app_id ?? appId}
+          botName={botStatus?.bot_name || qrAppName}
+          bound={Boolean((cfg?.app_id && cfg?.has_app_secret) || configured)}
+          justBound={justBound}
+          isAdmin={isAdmin}
+          status={botStatus}
+          onCopy={copy}
+        />
 
         {!isAdmin && (
           <Row
