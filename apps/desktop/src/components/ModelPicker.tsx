@@ -330,13 +330,13 @@ export function ModelPicker({
                       <small>{def ? `当前是 ${def.name}` : `由 ${agentLabel} 决定`}</small>
                     </span>
                   </button>
-                  {!models && loading && <p className="mp-err mp-sync"><span className="spin" />正在后台同步 {agentLabel} 模型列表…</p>}
+                  {!models && loading && <p className="mp-err mp-sync"><span className="spin" />正在加载 {agentLabel} 模型…</p>}
                   {value.model && !cur && (
                     <button type="button" role="option" aria-selected className="gone" onClick={() => setOpen(false)}>
                       <Icon name="check" />
                       <span>
                         {value.model}
-                        <small>手动指定或不在当前发现列表中</small>
+                        <small>手动指定的模型</small>
                       </span>
                     </button>
                   )}

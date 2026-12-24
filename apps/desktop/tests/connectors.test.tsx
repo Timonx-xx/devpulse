@@ -124,6 +124,8 @@ test("空状态不展示 PDS/Grafana/Apifox 预设卡片，仅提供添加连接
 
   const text = container.textContent ?? "";
   expect(text).toContain("尚未添加连接器");
+  expect(text).toContain("可连接远程服务或运行本机命令");
+  expect(text).not.toMatch(/挂载|预塞|MCP|Stdio/);
   expect(text).toContain("添加连接器");
   expect(text).not.toContain("PDS");
   expect(text).not.toContain("Grafana");

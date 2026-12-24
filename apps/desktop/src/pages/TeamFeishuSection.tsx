@@ -29,9 +29,9 @@ import { Select } from "../components/Select";
 const DEFAULT_OAUTH_REDIRECT = "http://127.0.0.1:17879/feishu/oauth/callback";
 
 const BOT_STATE_LABEL: Record<BotConnectionState, { text: string; dot: string }> = {
-  connected: { text: "中心长连接已在线", dot: "dot-ok" },
-  connecting: { text: "正在建立中心长连接…", dot: "dot-warn" },
-  reconnecting: { text: "中心长连接重连中…", dot: "dot-warn" },
+  connected: { text: "已连接", dot: "dot-ok" },
+  connecting: { text: "正在连接…", dot: "dot-warn" },
+  reconnecting: { text: "正在重连…", dot: "dot-warn" },
   not_ready: { text: "待应用发布或开启长连接", dot: "dot-warn" },
   unauthorized: { text: "凭据无效，已停止重试", dot: "dot-bad" },
   failed: { text: "连接失败，等待重试", dot: "dot-bad" },
@@ -279,9 +279,9 @@ export function TeamFeishuSection({
       const flow = await api.hubFeishuOAuthStart(spaceId);
       setOauthFlow(flow);
       await openUrl(flow.authorize_url).catch(() => {});
-      toast("已在浏览器打开飞书授权页", "可手机飞书扫码或直接同意，完成后自动回跳 DevPulse", "info");
+      toast("已在浏览器打开飞书授权页", "授权后自动返回 DevPulse", "info");
     } catch (e) {
-      toastError(e, "发起团队飞书 OAuth 授权失败");
+      toastError(e, "飞书授权失败");
     } finally {
       setMemberBusy(false);
     }
@@ -320,7 +320,7 @@ export function TeamFeishuSection({
     } catch (e) {
       const msg = errText(e);
       if (msg.includes("404") || msg.includes("Not Found")) {
-        toast("当前 Hub 版本暂不支持口令绑定", "请管理员升级并重启 devpulse-hub，或改用上方 OAuth 授权绑定", "warn");
+        toast("当前版本不支持绑定码", "请管理员升级团队中心，或改用飞书授权", "warn");
       } else {
         toastError(e, "生成团队绑定码失败");
       }
@@ -333,7 +333,7 @@ export function TeamFeishuSection({
     const ok = await confirmDialog(
       "解除本人团队飞书绑定",
       <p>
-        解绑后，你将无法通过 @团队机器人 派活到本机，认领飞书待认领池任务时也不会自动回写你的负责人身份；随时可重新绑定。
+        解绑后无法通过机器人启动本机任务，认领时也不会自动填写飞书负责人。
       </p>,
       { okText: "确认解绑", danger: true },
     );
@@ -371,7 +371,7 @@ export function TeamFeishuSection({
           setQr(null);
           setQrStatusText("");
           setJustBound(true);
-          toast("团队扫码建应用成功", res.message ?? "Hub 已加密保存并启动中心长连接", "success");
+          toast("团队扫码建应用成功", res.message ?? "团队中心已加密保存凭据并启动连接", "success");
           window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
           await load();
           clearPoll();
@@ -386,7 +386,7 @@ export function TeamFeishuSection({
       } catch (e) {
         setQr(null);
         setQrStatusText("");
-        toastError(e, "轮询团队扫码状态失败");
+        toastError(e, "查询扫码状态失败");
       }
     }, Math.max(2, secs) * 1000);
   };
@@ -401,7 +401,7 @@ export function TeamFeishuSection({
         spaceId,
       );
       setQr(res.registration);
-      setQrStatusText("请用管理员手机飞书扫码，一步创建团队自建应用并自动启动 Hub 中心长连接");
+      setQrStatusText("请管理员用手机飞书扫码创建团队应用");
       scheduleQrPoll(res.registration.session_id, res.registration.interval_secs);
     } catch (e) {
       toastError(e, "获取团队扫码建应用二维码失败");
@@ -422,7 +422,7 @@ export function TeamFeishuSection({
     try {
       const res = await api.hub<{ status: BotStatusSnapshot }>("POST", "/api/feishu/bot/reconnect", undefined, spaceId);
       setBotStatus(res.status);
-      toast("已触发中心长连接重连", "Hub 正在重新握手飞书长连接", "info");
+      toast("正在重连", "团队中心正在连接飞书", "info");
     } catch (e) {
       toastError(e, "触发重连失败");
     } finally {
@@ -485,8 +485,8 @@ export function TeamFeishuSection({
       toast(
         clearField ? labelMap[clearField] : "团队飞书配置已保存",
         clearField
-          ? "Hub 端已立即生效"
-          : "敏感凭据已加密存入 Hub 数据库并立即生效，无需重启 Hub",
+          ? "团队设置已生效"
+          : "凭据已加密保存并生效",
         "success",
       );
     } catch (e) {
@@ -504,7 +504,7 @@ export function TeamFeishuSection({
     const ok = await confirmDialog(
       "清空团队飞书配置",
       <p>
-        将从 Hub 数据库中删除团队版飞书的 App ID、App Secret、Verification Token 与 Encrypt Key，团队飞书回调与 OAuth 将恢复为未配置状态。成员本机已绑定的个人版飞书不受影响。
+        清除团队应用凭据后，飞书回调和授权将停用，个人绑定不受影响。
       </p>,
       { okText: "确认清空", danger: true },
     );
@@ -525,7 +525,7 @@ export function TeamFeishuSection({
       setEncryptKey("");
       setJustBound(false);
       window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
-      toast("已清空团队飞书配置", "Hub 已恢复未配置状态", "info");
+      toast("已清空团队飞书配置", "请重新配置后再连接", "info");
     } catch (e) {
       toastError(e, "清空配置失败");
     } finally {
@@ -537,9 +537,9 @@ export function TeamFeishuSection({
     return (
       <Group
         title="团队版飞书（DevPulse Hub）"
-        note="连接团队中心后，管理员可直接在 DevPulse 内配置团队飞书凭证（加密存入 Hub 数据库，不依赖环境变量），并在此获取回调地址填回飞书开放平台。"
+        note="连接团队中心后，管理员可配置飞书应用和回调地址。"
       >
-        <Row label="中心状态" desc="当前为单人模式（未连接团队中心）">
+        <Row label="中心状态" desc="尚未连接团队中心">
           <span className="dot dot-n" />
           <span>单人直连</span>
           <button className="btn small" onClick={() => actions.go({ kind: "team", connect: true })}>
@@ -572,17 +572,17 @@ export function TeamFeishuSection({
   return (
     <>
       <Group
-        title="我的团队飞书身份（本人 open_id）"
-        note="绑定本人飞书 open_id 后，可在飞书单聊或群里 @团队机器人 派活到本机隔离工作区；认领飞书待认领池任务时也会自动回写你为多维表负责人。"
+        title="我的飞书账号"
+        note="绑定后可通过机器人启动本机任务，认领时自动填写飞书负责人。"
       >
         <Row
           label="绑定状态"
           desc={
             myBinding
-              ? `open_id：${myBinding.open_id} · 绑定于 ${timeAgo(myBinding.bound_at)}`
+              ? `绑定于 ${timeAgo(myBinding.bound_at)}`
               : caps?.oauth_configured
-                ? "尚未绑定；请通过下方飞书扫码 / OAuth 或团队机器人单聊口令自助绑定"
-                : "团队管理员尚未配置团队飞书应用，配置完成后即可在此自助绑定"
+                ? "可发送绑定码或通过飞书授权绑定"
+                : "请联系管理员配置团队飞书应用"
           }
         >
           {myBinding ? (
@@ -619,8 +619,8 @@ export function TeamFeishuSection({
           <>
             <Row
               stack
-              label="方式一：团队机器人单聊绑定码（推荐 · 免配回调地址）"
-              desc="生成 6 位一次性绑定码（10 分钟有效），打开飞书单聊团队机器人发送即可自动绑定本人 open_id"
+              label="通过机器人绑定"
+              desc="请在 10 分钟内将绑定码发送给团队机器人"
             >
               <div className="feishu-secret-row">
                 <button
@@ -629,7 +629,7 @@ export function TeamFeishuSection({
                   disabled={memberBusy}
                   onClick={startMemberPairCode}
                 >
-                  {pairCode ? "重新生成 6 位绑定码" : myBinding ? "生成绑定码（换绑）" : "生成 6 位绑定码"}
+                  {pairCode ? "重新生成绑定码" : myBinding ? "生成绑定码（换绑）" : "生成绑定码"}
                 </button>
                 {pairCode && (
                   <>
@@ -647,9 +647,9 @@ export function TeamFeishuSection({
               {pairCode && (
                 <small className="muted">
                   请打开飞书单聊机器人「<b>{botStatus?.bot_name || pairCode.bot_name || "团队机器人"}</b>」并发送{" "}
-                  <code>{pairCode.command_hint}</code>；机器人确认后此处会自动更新为已绑定。
+                  <code>{pairCode.command_hint}</code>；绑定后此处会自动更新。
                   {botStatus && botStatus.state !== "connected" && (
-                    <>（当前中心长连接未在线，若机器人无响应请联系管理员检查长连接或改用下方 OAuth 绑定）</>
+                    <>（机器人离线，请联系管理员或改用飞书授权）</>
                   )}
                 </small>
               )}
@@ -657,8 +657,8 @@ export function TeamFeishuSection({
 
             <Row
               stack
-              label="方式二：飞书扫码 / OAuth 授权绑定"
-              desc="在浏览器打开飞书官方授权页（支持手机飞书扫码登录或直接同意），完成后自动回跳本机并绑定 open_id"
+              label="通过飞书授权"
+              desc="在浏览器完成授权后将自动绑定"
             >
               <div className="feishu-secret-row">
                 {!oauthFlow ? (
@@ -669,7 +669,7 @@ export function TeamFeishuSection({
                     onClick={startMemberOAuth}
                   >
                     <Icon name="external" size={13} />
-                    {myBinding ? "重新 OAuth 扫码绑定" : "飞书扫码 / OAuth 绑定"}
+                    {myBinding ? "重新授权" : "授权并绑定"}
                   </button>
                 ) : (
                   <>
@@ -701,7 +701,7 @@ export function TeamFeishuSection({
                       aria-label="飞书 OAuth 回调链接或授权码"
                       value={manualOAuthCode}
                       onChange={(e) => setManualOAuthCode(e.target.value)}
-                      placeholder="若浏览器未自动回跳，可粘贴完整回调 URL 或 code 授权码"
+                      placeholder="未自动返回时，请粘贴回调地址或授权码"
                     />
                     <button
                       type="button"
@@ -714,7 +714,7 @@ export function TeamFeishuSection({
                   </div>
                   <small className="muted">
                     提示：使用 OAuth 需管理员在飞书开放平台「安全设置 → 重定向 URL」添加{" "}
-                    <code>{oauthFlow.redirect_uri}</code>；如未配置可直接使用上方「6 位绑定码」。
+                    <code>{oauthFlow.redirect_uri}</code>；如未配置可直接使用上方绑定码。
                   </small>
                 </>
               )}
@@ -727,8 +727,8 @@ export function TeamFeishuSection({
         title="团队版飞书配置（DevPulse Hub）"
         note={
           cfg
-            ? `App Secret、Verification Token 与 Encrypt Key 在 Hub 端以 Encrypt-then-MAC 加密存入 Hub 数据库（${cfg.storage_backend}），不再依赖环境变量，保存后立即生效、绝不回显明文。`
-            : "团队中心统一管理团队版飞书应用凭证与事件回调，所有配置加密保存在 Hub 数据库中，不再依赖环境变量。"
+            ? `凭据由团队中心加密保存，保存后立即生效。`
+            : "团队中心统一管理应用凭据和事件回调。"
         }
       >
         <Row
@@ -756,20 +756,20 @@ export function TeamFeishuSection({
           <Row
             stack
             label="需要升级 Hub"
-            desc="当前连接的 devpulse-hub 版本不支持在线飞书配置接口（/api/feishu/config），请更新并重启团队中心容器或二进制。"
+            desc="当前版本不支持在线配置飞书，请升级并重启团队中心。"
           >
-            <span className="pill team-st-warn">Hub 版本较旧</span>
+            <span className="pill team-st-warn">团队中心版本较旧</span>
           </Row>
         )}
 
         <Row
-          label="中心长连接状态"
+          label="机器人连接状态"
           desc={
             botStatus?.reason
               ? botStatus.reason
               : botStatus?.bot_name
-                ? `机器人：${botStatus.bot_name} · 已收事件 ${botStatus.events_received} 条${botStatus.connected_at ? ` · 连接于 ${timeAgo(botStatus.connected_at)}` : ""}`
-                : "扫码创建团队应用并开启开关后，Hub 自动建立中心长连接，支持群内提单与派活"
+                ? `机器人：${botStatus.bot_name}${botStatus.connected_at ? ` · 连接于 ${timeAgo(botStatus.connected_at)}` : ""}`
+                : "创建应用后开启连接，即可接收群内任务"
           }
         >
           <span className={"dot " + wsMeta.dot} />
@@ -785,8 +785,8 @@ export function TeamFeishuSection({
           <>
             <label className="fr">
               <div className="fr-t">
-                启用团队飞书中心长连接
-                <small>开启后 Hub 实时接收群内提单与派活，无需配置公网域名或回调加密</small>
+                启用团队飞书连接
+                <small>实时接收群内提单和任务，无需公网地址</small>
               </div>
               <input
                 type="checkbox"
@@ -821,8 +821,8 @@ export function TeamFeishuSection({
 
             <Row
               stack
-              label="扫码创建并绑定团队应用（推荐）"
-              desc="管理员用手机飞书扫码一步建应用、自动开通长连接权限并加密存入 Hub"
+              label="扫码创建并绑定团队应用"
+              desc="请管理员使用手机飞书扫码授权"
             >
               <div className="feishu-secret-row">
                 <input
@@ -859,7 +859,7 @@ export function TeamFeishuSection({
                   <div className="feishu-qr-meta">
                     <b>{qrStatusText || "等待管理员扫码…"}</b>
                     <p className="muted small">
-                      扫码后 App Secret 将由 Hub 加密落库并自动上线中心长连接；扫码应用默认可用范围仅创建者，绑定后请按页面下一步清单在开放平台放开可用范围并发布版本。
+                      默认仅创建者可用，请在飞书开放平台调整可用范围并发布版本。
                     </p>
                     <div className="feishu-secret-row">
                       <button type="button" className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
@@ -891,7 +891,7 @@ export function TeamFeishuSection({
         {!isAdmin && (
           <Row
             label="管理权限"
-            desc="当前账号为普通成员；如需扫码建应用或修改团队飞书绑定，请联系团队管理员操作。"
+            desc="如需创建应用或更改绑定，请联系团队管理员。"
           >
             <span className="pill">仅管理员可编辑</span>
           </Row>
@@ -899,7 +899,7 @@ export function TeamFeishuSection({
 
         <Row
           label="高级设置（App ID / Secret / 回调 / 令牌）"
-          desc="手动配置企业应用凭证、HTTP 回调地址、Verification Token、Encrypt Key 与派活记录时展开"
+          desc="查看任务记录或手动配置应用凭据和回调地址"
         >
           <button
             type="button"
@@ -931,7 +931,7 @@ export function TeamFeishuSection({
             </Row>
 
             {dispatches.length > 0 && (
-              <Row stack label="最近团队飞书派活记录" desc="任务在目标成员本机隔离工作区执行，Hub 仅同步卡片回传">
+              <Row stack label="最近的飞书任务" desc="任务在成员本机执行，团队中心仅同步卡片状态">
                 <div className="feishu-dispatch-list">
                   {dispatches.slice(0, 6).map((d) => (
                     <div className="feishu-dispatch-row" key={d.id}>
@@ -979,7 +979,7 @@ export function TeamFeishuSection({
               </div>
               {needsPublicHttpsHint && (
                 <small className="feishu-hint-warn">
-                  提示：当前 Hub 地址为局域网或 HTTP；如启用 HTTP 回调，请替换为公网 HTTPS 域名并保留路径 <code>{callbackPath}</code>。
+                  使用 HTTP 回调时，请换用公网 HTTPS 域名并保留路径 <code>{callbackPath}</code>。
                 </small>
               )}
             </Row>
@@ -1013,7 +1013,7 @@ export function TeamFeishuSection({
                 <Row
                   stack
                   label="App Secret"
-                  desc={cfg.has_app_secret ? "已加密存入 Hub 数据库（留空保持不变）" : "粘贴 App Secret"}
+                  desc={cfg.has_app_secret ? "已加密保存，留空不变" : "粘贴 App Secret"}
                 >
                   <div className="feishu-secret-row">
                     <input
@@ -1023,7 +1023,7 @@ export function TeamFeishuSection({
                       autoComplete="off"
                       value={appSecret}
                       onChange={(e) => setAppSecret(e.target.value)}
-                      placeholder={cfg.has_app_secret ? "••••••••••••（已安全存储于 Hub 数据库）" : "粘贴 App Secret"}
+                      placeholder={cfg.has_app_secret ? "••••••••••••（已保存）" : "粘贴 App Secret"}
                     />
                     {cfg.has_app_secret && (
                       <button type="button" className="link danger" disabled={busy} onClick={() => save("app_secret")}>
@@ -1036,7 +1036,7 @@ export function TeamFeishuSection({
                 <Row
                   stack
                   label="Verification Token"
-                  desc={cfg.has_verification_token ? "已加密存入 Hub 数据库（留空保持不变）" : "事件与回调中的 Verification Token"}
+                  desc={cfg.has_verification_token ? "已加密保存，留空不变" : "事件与回调中的 Verification Token"}
                 >
                   <div className="feishu-secret-row">
                     <input
@@ -1046,7 +1046,7 @@ export function TeamFeishuSection({
                       autoComplete="off"
                       value={verificationToken}
                       onChange={(e) => setVerificationToken(e.target.value)}
-                      placeholder={cfg.has_verification_token ? "••••••••••••（已安全存储于 Hub 数据库）" : "粘贴 Verification Token"}
+                      placeholder={cfg.has_verification_token ? "••••••••••••（已保存）" : "粘贴 Verification Token"}
                     />
                     {cfg.has_verification_token && (
                       <button type="button" className="link danger" disabled={busy} onClick={() => save("verification_token")}>
@@ -1059,7 +1059,7 @@ export function TeamFeishuSection({
                 <Row
                   stack
                   label="Encrypt Key"
-                  desc={cfg.has_encrypt_key ? "已加密存入 Hub 数据库，已强制校验签名" : "事件与回调中的 Encrypt Key（可选）"}
+                  desc={cfg.has_encrypt_key ? "已加密保存并启用签名验证" : "事件与回调中的 Encrypt Key（可选）"}
                 >
                   <div className="feishu-secret-row">
                     <input
@@ -1069,7 +1069,7 @@ export function TeamFeishuSection({
                       autoComplete="off"
                       value={encryptKey}
                       onChange={(e) => setEncryptKey(e.target.value)}
-                      placeholder={cfg.has_encrypt_key ? "••••••••••••（已安全存储于 Hub 数据库）" : "粘贴 Encrypt Key（可选）"}
+                      placeholder={cfg.has_encrypt_key ? "••••••••••••（已保存）" : "粘贴 Encrypt Key（可选）"}
                     />
                     {cfg.has_encrypt_key && (
                       <button type="button" className="link danger" disabled={busy} onClick={() => save("encrypt_key")}>
@@ -1079,7 +1079,7 @@ export function TeamFeishuSection({
                   </div>
                 </Row>
 
-                <Row label="保存高级配置" desc="保存后 Hub 立即生效，无需重启服务">
+                <Row label="保存高级配置" desc="保存后立即生效">
                   {hasAnyConfig && (
                     <button type="button" className="link danger" disabled={busy} onClick={clearAll}>
                       清空全部

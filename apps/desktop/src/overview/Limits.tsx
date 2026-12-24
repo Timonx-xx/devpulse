@@ -177,7 +177,7 @@ export function Limits() {
     <section className="us" aria-label="额度">
       <div className="lim-bar">
         <span className="lim-bar-hint">
-          {error ? `最近一次刷新失败：${error}` : `已检测 ${cards.length} 个已启用 Agent`}
+          {error ? `最近一次刷新失败：${error}` : `已启用的 Agent`}
         </span>
         <button className="btn icon ghost" title="刷新额度" aria-label="刷新额度" disabled={busy} onClick={load}>
           <Icon name="refresh" />
@@ -185,7 +185,7 @@ export function Limits() {
       </div>
 
       {cards.length === 0 ? (
-        <div className="ov-card ov-empty">当前没有已启用且可用的 Agent，可在设置页扫描并启用</div>
+        <div className="ov-card ov-empty">请在设置中扫描并启用 Agent</div>
       ) : (
         <div className="us-stack">
           {cards.map((c) => (
@@ -195,7 +195,7 @@ export function Limits() {
       )}
 
       <div className="us-foot">
-        额度由各官方 CLI / App-Server 直接返回：打开此页时向本机 Codex、Antigravity 与 Claude Code 查询，运行任务时也会同步更新。DevPulse 仅只读展示，绝不读取凭据文件，也不落库或同步这些数据。
+        额度由本机 Agent 提供，仅在本机显示，不保存或同步。
       </div>
     </section>
   );
@@ -222,14 +222,14 @@ function QuotaCard({
 
   const emptyText =
     c.status === "no_compliant_query"
-      ? "暂无官方合规余量查询支持"
+      ? "暂不支持查询额度"
       : isStale
         ? "窗口已重置，下次查询或运行后更新"
         : c.status === "not_yet"
-          ? "还没有读到，用订阅账号登录或运行任务后显示"
+          ? "请登录订阅账号或运行任务后再查看"
           : c.status === "error"
             ? `查询失败：${c.error ?? "未知错误"}`
-            : "它没有提供额度信息";
+            : "暂无额度信息";
 
   return (
     <div className="ov-card lim" role="group" aria-label={c.name}>

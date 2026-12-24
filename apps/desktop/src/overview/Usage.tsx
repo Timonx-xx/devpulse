@@ -715,7 +715,7 @@ export function Usage({ projects, agents, devices, localId, state, onChange }: U
           unit={computed.tokenRecTurns > 0 ? "token" : ""}
           delta={
             computed.tokenRecTurns === 0
-              ? "尚无采集到的 Token 记录"
+              ? "暂无 Token 用量记录"
               : computed.tokenRecTurns < computed.turnsCount
                 ? `${computed.turnsCount} 轮中有 ${computed.tokenRecTurns} 轮有记录`
                 : formatDelta(computed.tokensDelta)
@@ -810,7 +810,7 @@ export function Usage({ projects, agents, devices, localId, state, onChange }: U
       </div>
 
       <div className="us-foot">
-        输入含各提供方的缓存读写。所有数字均来自本机真实记录，无记录时留空不补造。
+        仅统计本机记录，输入包括缓存读写。
       </div>
     </section>
   );

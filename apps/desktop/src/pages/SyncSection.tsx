@@ -70,7 +70,7 @@ export function SyncSection() {
         toast("已开启任务标题共享", queued > 0 ? `已将 ${queued} 个本机任务标题加入同步队列` : "后续同步将包含任务标题", "success");
         if (st?.enabled) await syncNow();
       } else {
-        toast("已关闭任务标题共享", "后续同步仅发送结构化状态，不再上传任务标题", "info");
+        toast("已关闭任务标题共享", "后续同步不再上传任务标题", "info");
       }
     });
   };
@@ -79,9 +79,9 @@ export function SyncSection() {
     await run(async () => {
       const r = await api.syncCompactNow();
       if (r.squashed_commits > 0) {
-        toast("同步仓历史已压缩", `合并 ${r.squashed_commits} 条旧提交，当前保留 ${r.after_commits} 条提交（含最近窗口）`, "success");
+        toast("同步仓历史已压缩", `已合并 ${r.squashed_commits} 条旧提交，保留 ${r.after_commits} 条`, "success");
       } else {
-        toast("暂无需压缩", `当前仅 ${r.before_commits} 条提交，未超出保留窗口`, "info");
+        toast("暂无需压缩", `无需压缩，当前有 ${r.before_commits} 条提交`, "info");
       }
     });
   };
@@ -89,7 +89,7 @@ export function SyncSection() {
   const resolveConflict = async (c: SyncConflict, resolution: ConflictResolution) => {
     await run(async () => {
       await api.syncResolveConflict(c.id, resolution);
-      toast("冲突已解决", "已应用所选版本；下一次同步将传播到其他设备", "success");
+      toast("冲突已解决", "已保留所选版本，下次同步时更新其他设备", "success");
       if (st?.enabled) await syncNow();
     });
   };
@@ -101,13 +101,13 @@ export function SyncSection() {
     }));
   };
 
-  const note = "默认只同步项目名与任务、会话、回合的状态；提示词、回复、代码、仓库地址和本机路径始终留在本机。同实体不同字段并发改动会自动合并，同字段冲突保留双版本供人工选择，跨设备同仓库项目按远端地址自动归并。步骤见 docs/github-sync.md。";
+  const note = "默认只同步项目名称和任务进度，代码、对话和本机路径留在本机。";
   if (!st) return null;
 
   const shareRow = (
     <Row
       label="共享任务标题"
-      desc="默认关闭（只同步结构化状态）；开启后任务标题会写入私有同步仓，便于其他设备直接辨认"
+      desc="将标题写入私有同步仓，方便在其他设备上辨认任务"
     >
       <input
         type="checkbox"
@@ -132,7 +132,7 @@ export function SyncSection() {
   const others = Object.entries(st.devices);
   const compactDesc = [
     st.history_commits !== null ? `当前约 ${st.history_commits} 条提交` : "尚未统计提交数",
-    `保留最近 ${st.keep_recent_commits} 条，满 ${st.compact_trigger_commits} 条自动定期压缩`,
+    `达到 ${st.compact_trigger_commits} 条后自动压缩，保留最近 ${st.keep_recent_commits} 条`,
     st.last_compact_at ? `上次压缩 ${timeAgo(st.last_compact_at)}` : null,
   ].filter(Boolean).join(" · ");
 
@@ -154,7 +154,7 @@ export function SyncSection() {
       {st.conflicts.length > 0 && (
         <Group
           title={`待人工选择冲突（${st.conflicts.length}）`}
-          note="同一实体的相同字段被多台设备并发修改为不同值，已保留本机与远端双版本，请选择最终保留版本。"
+          note="多台设备修改了同一项，请选择要保留的版本。"
         >
           <div className="sync-conflicts">
             {st.conflicts.map((c) => {

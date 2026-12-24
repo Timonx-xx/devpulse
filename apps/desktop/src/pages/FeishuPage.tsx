@@ -246,7 +246,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
       const tCount = r.binding.tables?.length ?? 0;
       toast(
         `已同步：${r.binding.title}`,
-        `${tCount ? `扫描 ${tCount} 张子表，` : ""}拉取 ${r.fetched_items} 条（新增 ${r.new_items}、变更 ${r.changed_items}）${r.kb_synced && r.kb_path ? ` · 已写入 docs/${r.kb_path}` : ""}`,
+        `${tCount ? `已同步 ${tCount} 张子表，` : ""}新增 ${r.new_items} 条，更新 ${r.changed_items} 条${r.kb_synced && r.kb_path ? ` · 已写入 docs/${r.kb_path}` : ""}`,
         "success",
       );
       await load();
@@ -298,7 +298,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
         },
       });
     } catch (e) {
-      toastError(e, "准备任务上下文失败");
+      toastError(e, "准备任务资料失败");
     }
   };
 
@@ -313,7 +313,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   };
 
   const removeBinding = async (b: FeishuBinding) => {
-    if (!(await confirmDialog(`解绑文档「${b.title}」`, <p>将移除本项目对该飞书文档的绑定与本地条目缓存，不会删除飞书原文档或知识库文件。</p>, { danger: true, okText: "解绑" }))) return;
+    if (!(await confirmDialog(`解绑文档「${b.title}」`, <p>解绑将清除本地条目缓存，保留飞书原文和知识库文件。</p>, { danger: true, okText: "解绑" }))) return;
     try {
       await api.feishuRemoveBinding(b.id);
       toast("已解绑文档", b.title, "info");
@@ -344,7 +344,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
               aria-pressed={pageMode === "docs"}
               onClick={() => setPageMode("docs")}
             >
-              绑定与条目
+              文档与条目
             </button>
             <button
               className={pageMode === "requirements" ? "on" : ""}
@@ -357,7 +357,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
         )}
         <div className="spacer" data-tauri-drag-region />
         {cfg?.identity && (
-          <span className="small muted feishu-me-tag" title={`已绑定：${cfg.identity.name}\nopen_id: ${cfg.identity.open_id}`}>
+          <span className="small muted feishu-me-tag" title={`已绑定：${cfg.identity.name}`}>
             <span className="dot dot-ok" /><span className="feishu-me-name">已绑定：{cfg.identity.name}</span>
           </span>
         )}
@@ -391,20 +391,20 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
           {!configured && (
         <div className="banner warn feishu-banner">
           <Icon name="alert" />
-          <span className="banner-t">尚未配置飞书自建应用 App ID / Secret。填写并完成 OAuth 授权后，即可轮询感知全部子表、评论与 @提及，并同步到项目知识库。</span>
+          <span className="banner-t">请先配置飞书应用并授权，再同步文档和评论。</span>
           <button className="btn small primary" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>前往配置</button>
         </div>
       )}
       {configured && !cfg?.identity && (
         <div className="banner info feishu-banner">
           <Icon name="link" />
-          <span className="banner-t">尚未绑定飞书个人身份（OAuth）。建议完成授权以精准识别全部子表与评论中 @你 / 指派给你的条目。</span>
+          <span className="banner-t">授权飞书账号后可查看提到你或指派给你的条目。</span>
           <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>去授权</button>
         </div>
       )}
 
       {!pid ? (
-        <div className="center muted">先在「新任务」中添加一个本地项目，再绑定项目关联的飞书文档</div>
+        <div className="center muted">请先在「新任务」中添加本地项目。</div>
       ) : (
         <div className="docs-body feishu-body">
           {/* 左栏：已绑定文档与 Base 子表树 */}
@@ -424,7 +424,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
             <div className="kb-list">
               {bindings.length === 0 ? (
                 <div className="feishu-empty-side">
-                  <p className="muted small">当前项目尚未绑定飞书文档（支持多维表 Base 自动枚举全部子表、云文档、电子表格、知识库）。</p>
+                  <p className="muted small">此项目还未绑定飞书文档，可添加多维表格、云文档、电子表格或知识库。</p>
                   <button className="btn small primary" onClick={() => setModal("add")}><Icon name="plus" size={13} />绑定第一篇文档</button>
                 </div>
               ) : (
@@ -453,7 +453,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
                         </div>
                         <div className="feishu-bind-title" title={b.title}>{b.title}</div>
                         <div className="feishu-bind-meta">
-                          <span>{b.last_polled_at ? `轮询 ${timeAgo(b.last_polled_at)}` : "尚未同步"}</span>
+                          <span>{b.last_polled_at ? `${timeAgo(b.last_polled_at)}检查` : "尚未同步"}</span>
                           {b.tables?.length > 0 && <span>· {b.tables.length} 张子表</span>}
                           {b.sync_to_kb && <span>· 知识库</span>}
                         </div>
@@ -580,10 +580,10 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
                   <b>{bindings.length === 0 ? "还没有绑定飞书文档" : "没有符合条件的条目"}</b>
                   <p>
                     {bindings.length === 0
-                      ? "绑定项目的飞书 Buglist 或需求文档后，条目会汇总到这里"
+                      ? "绑定飞书文档后，可在这里查看需求和缺陷"
                       : typeFilter === "mention"
-                        ? "当前视图下没有 @你 或指派给你的条目（点击「同步全部」可拉取全部子表最新数据）"
-                        : "当前筛选下暂无条目，可点击右上角「同步全部」刷新全部子表"}
+                        ? "暂无提到你或指派给你的条目"
+                        : "没有匹配的条目，请调整筛选或同步全部"}
                   </p>
                 </div>
               ) : (
@@ -656,7 +656,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
                                     </button>
                                   ) : (
                                     <button className="btn small primary" onClick={() => convertToTask(it)}>
-                                      <Icon name="spark" size={13} />一键转任务
+                                      <Icon name="spark" size={13} />转为任务
                                     </button>
                                   )}
                                   <button className="btn small" onClick={() => toggleDismiss(it)}>
@@ -744,7 +744,7 @@ function BindingDialog({
     >
       {!editing && (
         <label className="field">
-          飞书文档链接（多维表 Base 会自动枚举并同步全部子表）
+          飞书文档链接（多维表格将同步所有子表）
           <input
             className="input"
             autoFocus
@@ -755,7 +755,7 @@ function BindingDialog({
         </label>
       )}
       <label className="field">
-        默认文档用途（多维表子表会根据表名自动识别 Buglist / 需求）
+        默认用途（按子表名称识别缺陷或需求）
         <div className="seg">
           {(["buglist", "requirement", "doc"] as FeishuDocKind[]).map((k) => (
             <button key={k} type="button" className={kind === k ? "on" : ""} onClick={() => setKind(k)}>
@@ -765,15 +765,15 @@ function BindingDialog({
         </div>
       </label>
       <label className="field">
-        显示名称（可选，首次同步后自动更新为飞书文档标题）
+        显示名称（首次同步后使用文档标题）
         <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="留空自动读取飞书标题" />
       </label>
       <label className="fr">
-        <div className="fr-t">同步文档正文进项目知识库<small>已绑仓库写入 <code>docs/feishu/</code>，免仓库项目自动镜像至本机知识库，支持检索与派活粗定位</small></div>
+        <div className="fr-t">将正文同步到项目知识库<small>已绑定仓库时写入 <code>docs/feishu/</code>，否则保存在本机知识库</small></div>
         <input type="checkbox" className="switch" checked={syncToKb} onChange={(e) => setSyncToKb(e.target.checked)} />
       </label>
       <label className="fr">
-        <div className="fr-t">启用本地轮询感知<small>定时拉取全部子表、评论、@提及与条目变更</small></div>
+        <div className="fr-t">自动同步<small>定期检查子表、评论和提及</small></div>
         <input type="checkbox" className="switch" checked={pollEnabled} onChange={(e) => setPollEnabled(e.target.checked)} />
       </label>
     </Dialog>

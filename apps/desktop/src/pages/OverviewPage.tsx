@@ -145,8 +145,8 @@ function LiveView() {
       )}
       <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"} mates={[]}
         devices={devices} localId={localId} hub={hub} sync={sync} agentLabel={agentLabel} model={settings?.model ? `${modelName(models, settings.model)}${settings.effort ? ` · ${effortLabel(settings.effort)}` : ""}` : "默认模型"} now={now} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
-      <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新任务…</button>}>
-        {working.length === 0 && <p className="ov-none">{pick ? "这条链路上没有进行中的任务" : "没有进行中的任务"}</p>}
+      <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button>}>
+        {working.length === 0 && <p className="ov-none">{pick ? "当前筛选下没有进行中的任务" : "没有进行中的任务"}</p>}
         {working.map((t) => {
           const start = briefs[t.id]?.started_at;
           const step = stepOf(live[t.id]);
@@ -190,7 +190,7 @@ function LiveView() {
           aside={<button className="link" onClick={() => actions.go({ kind: "capsules" })}>协作胶囊…</button>}
         >
           {activity.length === 0 ? (
-            <p className="ov-none">暂无协作动态（胶囊接力、待认领池认领、飞书提单与知识沉淀会实时出现在这里）</p>
+            <p className="ov-none">暂无协作动态，团队认领任务或交接胶囊后会显示在这里。</p>
           ) : (
             activity.map((a) => <TeamActivityRow key={a.id} item={a} />)
           )}
@@ -228,7 +228,7 @@ function AttentionRow({ t, b, place }: { t: Task; b?: TaskBrief; place: string }
         <small>{failed ? `失败：${b?.failure_message ?? "未提供原因"}` : cmd ? <>请求执行 <code>{cmd}</code></> : ask ? (ask.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限") : `${place} · 等你处理`}</small>
       </span>
       {ask && <><button className="btn" disabled={busy} onClick={() => answer("decline")}>拒绝</button><button className="btn primary" disabled={busy} onClick={() => answer("accept")}>允许一次</button></>}
-      <button className="btn" onClick={() => actions.go({ kind: "task", id: t.id })}>打开</button>
+      <button className="btn" onClick={() => actions.go({ kind: "task", id: t.id })}>打开任务</button>
     </div>
   );
 }

@@ -32,7 +32,7 @@ export function FeishuSection() {
         <div className="banner info" style={{ marginBottom: 12 }}>
           <Icon name="team" />
           <span className="banner-t">
-            当前为团队空间「<b>{activeTeam.name}</b>」，此处仅管理该团队的飞书绑定。如需配置个人版飞书，请从左上角空间切换器切回「个人空间」。
+            当前为团队空间「<b>{activeTeam.name}</b>」，切换到个人空间可管理个人飞书账号。
           </span>
         </div>
         <TeamFeishuSection spaceId={activeTeam.space_id} />
@@ -45,7 +45,7 @@ export function FeishuSection() {
       <div className="banner info" style={{ marginBottom: 12 }}>
         <Icon name="device" />
         <span className="banner-t">
-          当前为「<b>个人空间</b>」，此处仅管理本机个人版飞书绑定。如需配置团队飞书，请先切换到对应团队空间。
+          当前为「<b>个人空间</b>」，切换到团队空间可管理团队飞书账号。
         </span>
       </div>
       <FeishuBotSection />
@@ -113,7 +113,7 @@ function PersonalFeishuAdvanced() {
       });
       setCfg(next);
       setAppSecret("");
-      toast("高级配置已保存", clearSecret ? "已清除本机加密存储的 App Secret" : "凭据已加密写入独立保险箱", "success");
+      toast("高级配置已保存", clearSecret ? "已清除本机加密存储的 App Secret" : "凭据已加密保存", "success");
     } catch (e) {
       toastError(e, "保存飞书配置失败");
     } finally {
@@ -139,7 +139,7 @@ function PersonalFeishuAdvanced() {
       const flow = await api.feishuOAuthStart();
       setOauthFlow(flow);
       await openUrl(flow.authorize_url).catch(() => {});
-      toast("已在浏览器打开飞书授权页", "完成同意后会自动回跳 DevPulse", "info");
+      toast("已在浏览器打开飞书授权页", "授权后自动返回 DevPulse", "info");
     } catch (e) {
       toastError(e, "发起 OAuth 授权失败");
     } finally {
@@ -181,7 +181,7 @@ function PersonalFeishuAdvanced() {
   const redirectPreview = `http://127.0.0.1:${Number(oauthPort) || cfg.oauth_port}/feishu/oauth/callback`;
 
   return (
-    <Group title="高级设置（个人文档应用 / OAuth / 回调）">
+    <Group title="高级设置 · 文档应用与授权">
       <Row
         label="手动凭证与 OAuth 授权"
         desc={
@@ -189,7 +189,7 @@ function PersonalFeishuAdvanced() {
             ? `已授权个人文档身份：${cfg.identity.name}（${cfg.app_id || "未填 App ID"}）`
             : cfg.app_id
               ? `已配置 App ID：${cfg.app_id}，默认折叠`
-              : "仅在需要独立配置飞书文档读取应用或手动填写 App ID / Secret / OAuth 回调时展开"
+              : "如需单独设置文档应用，请填写应用凭据和回调地址"
         }
       >
         <button className="btn small" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
@@ -205,7 +205,7 @@ function PersonalFeishuAdvanced() {
           <Row
             stack
             label="App Secret"
-            desc={cfg.has_app_secret ? `已加密保存（${cfg.storage_backend}；留空保持不变）` : "填写后加密落盘，绝不明文回显"}
+            desc={cfg.has_app_secret ? `已加密保存，留空不变` : "保存后加密"}
           >
             <div className="feishu-secret-row">
               <input
@@ -243,7 +243,7 @@ function PersonalFeishuAdvanced() {
               <button className="link danger" disabled={busy} onClick={unbind}>解绑</button>
             </Row>
           ) : (
-            <Row label="OAuth 身份绑定" desc="用于按本人权限读取私有飞书文档及精准识别 @我">
+            <Row label="OAuth 身份绑定" desc="按你的权限读取私有文档并识别提及">
               <button className="btn small primary" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={startOAuth}>
                 <Icon name="external" size={13} />打开飞书授权
               </button>
@@ -251,7 +251,7 @@ function PersonalFeishuAdvanced() {
           )}
 
           {oauthFlow && (
-            <Row stack label="等待浏览器回跳…" desc="若回调被拦截，可复制授权链接手动打开或粘贴回跳 URL / 授权码">
+            <Row stack label="等待授权…" desc="未自动返回时，可手动打开授权链接或粘贴回调地址">
               <div className="feishu-secret-row">
                 <button className="btn small" onClick={() => openUrl(oauthFlow.authorize_url).catch(() => {})}>重新打开浏览器</button>
                 <button className="btn small" onClick={() => copy(oauthFlow.authorize_url, "授权链接")}>复制授权链接</button>
@@ -324,14 +324,14 @@ export function FeishuDocsSettings() {
     return (
       <Group
         title={`团队飞书文档绑定 · ${activeTeam.name}`}
-        note="团队空间下飞书文档/多维表按项目隔离绑定，由团队中心统一拉取并同步到待认领池与项目共享知识库（支持无限分页多子表同步）。"
+        note="团队中心按项目同步飞书内容到待认领池和共享知识库。"
       >
-        <Row label="项目飞书源管理" desc="在团队「项目」页为每个项目绑定缺陷表、需求多维表或云文档">
+        <Row label="项目飞书源管理" desc="在团队项目中绑定多维表格或云文档">
           <button className="btn small primary" onClick={() => actions.go({ kind: "team" })}>
-            <Icon name="team" size={13} />前往团队项目配置…
+            <Icon name="team" size={13} />管理团队项目…
           </button>
         </Row>
-        <Row label="同步方式" desc="团队中心自动监听飞书文档变更事件，并每 2 分钟执行一次增量兜底同步">
+        <Row label="同步方式" desc="文档变更后自动同步，并定期检查更新">
           <span className="pill team-st-ok">中心自动同步</span>
         </Row>
       </Group>
@@ -341,17 +341,17 @@ export function FeishuDocsSettings() {
   return (
     <Group
       title="个人飞书文档同步"
-      note="此处仅管理本机飞书文档/多维表的同步频率与绑定入口；应用与飞书账号绑定已拆至左侧「飞书绑定」。"
+      note="在这里设置同步频率，账号授权请前往「飞书绑定」。"
     >
-      <Row label="文档与多维表绑定" desc="为本机项目绑定飞书 Buglist、需求多维表、云文档或知识库（支持多子表与超 5 页完整分页）">
+      <Row label="文档与多维表绑定" desc="为本机项目添加多维表格、云文档或知识库">
         <button className="btn small primary" onClick={() => actions.go({ kind: "feishu" })}>
           <Icon name="file" size={13} />管理文档绑定…
         </button>
       </Row>
       <label className="fr">
         <div className="fr-t">
-          启用后台本地文档轮询
-          <small>按周期自动检测已绑定文档的新评论、@提及、Buglist/需求变更并更新知识库</small>
+          自动同步文档
+          <small>定期检查评论、提及和条目变更并更新知识库</small>
         </div>
         <input
           type="checkbox"
@@ -361,9 +361,9 @@ export function FeishuDocsSettings() {
           onChange={(e) => savePoll(e.target.checked, pollInterval)}
         />
       </label>
-      <Row label="轮询间隔">
+      <Row label="同步间隔">
         <Select
-          label="轮询间隔"
+          label="同步间隔"
           value={pollInterval}
           onChange={(v) => savePoll(pollEnabled, v)}
           options={INTERVALS}

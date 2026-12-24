@@ -111,20 +111,20 @@ export function FeishuBindGuide({
             <Icon name="checkCircle" size={15} />
             <b>{justBound ? "绑定成功 · 下一步清单" : "绑定完成 · 下一步清单"}</b>
             <span className={"pill " + (justBound ? "team-st-ok" : "team-st-warn")}>
-              {justBound ? "已绑定，还差 3 步拉群生效" : "扫码应用默认仅创建者可用"}
+              {justBound ? "已绑定，请将机器人添加到群聊" : "扫码应用默认仅创建者可用"}
             </span>
           </div>
           <p className="feishu-next-lead">
-            扫码创建的企业自建应用默认<b>可用范围仅创建者</b>，未开放前机器人拉不进群。请按顺序完成以下 3 步：
+            请先将群成员加入应用的<b>可用范围</b>，再添加机器人。
           </p>
           <ol className="feishu-next-steps">
             <li>
               <div className="feishu-step-title">
-                <b>在{platformLabel}修改「可用范围」为全部成员/指定部门，并发布版本</b>
+                <b>设置应用可用范围并发布</b>
                 {scope === "team" && !isAdmin && <span className="pill">需管理员操作</span>}
               </div>
               <p className="feishu-step-desc">
-                进入「版本管理与发布 → 创建版本」，将可用范围调整为「全部成员」或「指定部门/成员」，提交并发布版本生效。
+                在「版本管理与发布」创建版本，选择全部成员或指定部门和成员后发布。
               </p>
               <div className="feishu-guide-actions">
                 <button type="button" className="btn small primary" onClick={openConsole}>
@@ -141,7 +141,7 @@ export function FeishuBindGuide({
                 <b>把机器人拉入群</b>
               </div>
               <p className="feishu-step-desc">
-                版本发布生效后，在目标飞书群右上角「群设置 → 群机器人 → 添加机器人」中搜索并添加「{botLabel}」。
+                在目标群的「群设置 → 群机器人 → 添加机器人」中添加「{botLabel}」。
               </p>
             </li>
             <li>
@@ -150,8 +150,8 @@ export function FeishuBindGuide({
               </div>
               <p className="feishu-step-desc">
                 {scope === "team"
-                  ? `在群里发送「@${botLabel} /help」或「@${botLabel} #项目名 提单 问题描述」，收到机器人卡片回复即验证通过。`
-                  : `在群里发送「@${botLabel} /help」或直接 @${botLabel} 派活，收到机器人卡片回复即验证通过。`}
+                  ? `在群里发送「@${botLabel} #项目名 提单 问题描述」或「@${botLabel} /help」测试。`
+                  : `在群里发送「@${botLabel} /help」，收到回复即可使用。`}
               </p>
             </li>
           </ol>

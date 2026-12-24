@@ -55,7 +55,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
       const list = await actions.scanAgents();
       if (!silent) {
         const foundCount = list.filter((a) => a.found).length;
-        toast("Agent 扫描完成", `已扫描 ${list.length} 项，发现本机已安装 ${foundCount} 个`, "success");
+        toast("Agent 扫描完成", `找到 ${foundCount} 个已安装的 Agent`, "success");
       }
       if (checkVersions) {
         void actions.checkAgentVersions(true);
@@ -165,7 +165,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
   const removeCustom = async (item: AgentDiscovery) => {
     const ok = await confirmDialog(
       `删除自定义 Agent「${item.name}」`,
-      <p>将从本机配置移除该自定义 Agent（不影响已有任务历史记录）。</p>,
+      <p>移除后仍保留历史任务。</p>,
       { danger: true, okText: "删除" },
     );
     if (!ok) return;
@@ -192,13 +192,13 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
   return (
     <>
       <Group
-        title="多 Agent 发现与管理"
-        note="自动扫描登录 Shell PATH 与常见安装目录（参考 Hermesh 21 内置 + 原生 Codex/Claude/Grok + 统一 ACP 驱动）。所有 Agent 复用本机官方登录，DevPulse 不读取凭据文件。"
+        title="管理 Agent"
+        note="自动查找本机安装的 Agent，使用已有登录状态。"
       >
         <Row
           stack
-          label="本机扫描概况"
-          desc={`内置 21 个 + 自定义 ${discovered.filter((a) => !a.builtin).length} 个 · 本机发现 ${installedCount} 个已安装 · 当前启用 ${enabledList.length} 个${updatableCount > 0 ? ` · ${updatableCount} 个可升级` : ""}`}
+          label="本机 Agent"
+          desc={`已安装 ${installedCount} 个 · 已启用 ${enabledList.length} 个${updatableCount > 0 ? ` · ${updatableCount} 个可升级` : ""}`}
         >
           <div className="agent-scan-acts">
             <button className="btn small" disabled={scanning} onClick={() => runScan(false, true)}>
@@ -213,7 +213,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
             </button>
             {unenabledFoundCount > 0 && (
               <button className="btn small primary" disabled={enablingAll} onClick={enableAllDetected}>
-                {enablingAll ? "启用中…" : `一键启用已发现 (${unenabledFoundCount})`}
+                {enablingAll ? "启用中…" : `全部启用 (${unenabledFoundCount})`}
               </button>
             )}
             <button className="btn small" onClick={() => setShowAdd((v) => !v)}>
@@ -234,9 +234,9 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
         />
       )}
 
-      <Group title={`已启用 Agent（${enabledList.length}）`} note="在「新任务」和「会话」输入框右下角可随时切换这里启用的任意 Agent 与模型。">
+      <Group title={`已启用 Agent（${enabledList.length}）`} note="可在输入框右下角切换 Agent 和模型。">
         {enabledList.length === 0 && (
-          <Row label="尚未启用任何 Agent" desc="请在下方发现列表中打开开关，或点击「一键启用已发现」。" />
+          <Row label="尚未启用任何 Agent" desc="扫描本机后，选择要启用的 Agent。" />
         )}
         {enabledList.map((item) => {
           const pr = probes[item.id];
@@ -269,7 +269,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                       title={ver.upgrade_command ? `执行：${ver.upgrade_command}` : undefined}
                       onClick={() => runUpgrade(item)}
                     >
-                      {isUpgrading ? <><span className="spin" />升级中…</> : "一键升级"}
+                      {isUpgrading ? <><span className="spin" />升级中…</> : "升级"}
                     </button>
                   )}
                   {item.found && ver?.has_update && !ver.can_upgrade && ver.release_url && (
@@ -433,7 +433,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
         })}
       </Group>
 
-      <Group title="发现扫描目录（21 个内置 Agent）" note="打开开关即可将该 Agent 加入派活可选列表；未安装的 CLI 可按提示安装后点击「重新扫描」。">
+      <Group title="可用 Agent" note="安装新 Agent 后，请重新扫描。">
         <div className="agent-filter-bar">
           <div className="seg" role="tablist" aria-label="Agent 过滤">
             <button
@@ -465,7 +465,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
         {catalogFiltered.length === 0 && (
           <Row
             label="没有匹配的 Agent"
-            desc={filterMode === "installed" ? "可切换到「全部内置」查看全部 21 个支持的 Agent 及安装方式。" : undefined}
+            desc={filterMode === "installed" ? "在「全部内置」中查看安装方式。" : undefined}
           />
         )}
         {catalogFiltered.map((item) => {
@@ -508,7 +508,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                     title={ver.upgrade_command ? `执行：${ver.upgrade_command}` : undefined}
                     onClick={() => runUpgrade(item)}
                   >
-                    {isUpgrading ? <><span className="spin" />升级中…</> : "一键升级"}
+                    {isUpgrading ? <><span className="spin" />升级中…</> : "升级"}
                   </button>
                 )}
                 <input
@@ -524,7 +524,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
         })}
       </Group>
 
-      <Group title="默认权限档位" note="对之后的新会话生效，自动映射至 Codex、Claude、Grok 与 ACP 审批策略。">
+      <Group title="默认权限" note="仅对新会话生效。">
         <div role="radiogroup" aria-label="权限">
           {([
             ["supervised", "严格监督", "每条命令和每次改动都先问你"],
@@ -542,7 +542,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
         </div>
         {s.mode === "supervised" && (
           <p className="hint" style={{ marginTop: 8 }}>
-            提示：单向流式 CLI（Claude / Grok）无交互审批卡，受限操作将由 CLI 直接拒绝；如需交互式审批，请选择 Codex 或 ACP 协议 Agent。
+            Claude 和 Grok 会直接拒绝受限操作，如需逐次审批，请使用 Codex 或支持审批的 ACP Agent。
           </p>
         )}
       </Group>
@@ -601,7 +601,7 @@ function EditAgentInline({ item, onSaved }: { item: AgentDiscovery; onSaved: () 
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
         </label>
         <label className="field">
-          <span>CLI 路径覆盖（留空自动扫描）</span>
+          <span>命令路径（留空自动查找）</span>
           <input
             className="input"
             value={command}
@@ -635,14 +635,14 @@ function EditAgentInline({ item, onSaved }: { item: AgentDiscovery; onSaved: () 
       </div>
       <div className="agent-edit-grid">
         <label className="field">
-          <span>上下文注入分级（ExplorerTier）</span>
+          <span>项目资料读取方式</span>
           <select
             className="input"
             value={explorerTier}
             onChange={(e) => setExplorerTier(e.target.value as ExplorerTier)}
           >
-            <option value="native_explorer">Tier-A 强探索（原生自加载规则 · 极简按需注入）</option>
-            <option value="guided_explorer">Tier-B 弱探索（提供项目地图与 kb_mcp 引导）</option>
+            <option value="native_explorer">由 Agent 自行查找</option>
+            <option value="guided_explorer">提供项目目录和检索指引</option>
           </select>
         </label>
         <label className="field">
@@ -722,7 +722,7 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void
   };
 
   return (
-    <Group title="添加自定义 Agent" note="支持任何实现 ACP（stdio JSON-RPC）协议的本机 CLI，或自定义路径的 Claude / Grok / Codex。">
+    <Group title="添加自定义 Agent" note="添加支持 ACP 的本机工具，或指定 Claude、Grok、Codex 的路径。">
       <div className="agent-add">
         <div className="agent-edit-grid">
           <label className="field">
@@ -766,14 +766,14 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void
           </label>
         </div>
         <label className="field">
-          <span>上下文注入分级（ExplorerTier）</span>
+          <span>项目资料读取方式</span>
           <select
             className="input"
             value={explorerTier}
             onChange={(e) => setExplorerTier(e.target.value as ExplorerTier)}
           >
-            <option value="guided_explorer">Tier-B 弱探索（默认：提供项目地图与 kb_mcp 引导）</option>
-            <option value="native_explorer">Tier-A 强探索（原生自加载规则 · 极简按需注入）</option>
+            <option value="guided_explorer">提供项目目录和检索指引</option>
+            <option value="native_explorer">由 Agent 自行查找</option>
           </select>
         </label>
         <div className="agent-edit-foot">

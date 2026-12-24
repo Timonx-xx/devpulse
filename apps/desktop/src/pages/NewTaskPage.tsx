@@ -17,7 +17,7 @@ import { projectOptions, validProjectId } from "../projects";
 let probeCache: CodexProbe | null = null;
 
 export async function addProjectFlow(): Promise<string | null> {
-  const dir = await open({ directory: true, multiple: false, title: "选择项目目录（git 仓库）" });
+  const dir = await open({ directory: true, multiple: false, title: "选择 Git 仓库" });
   if (!dir || Array.isArray(dir)) return null;
   try {
     const st = getState();
@@ -26,20 +26,20 @@ export async function addProjectFlow(): Promise<string | null> {
     const p = await api.addProject(dir, activeSpace?.id ?? null);
     await actions.refreshProjects();
     if (settings?.auto_scaffold_kb) {
-      toast("已添加项目", `${p.name}（已按设置自动检查并补齐 .ai 与 docs 骨架）`, "success");
+      toast("已添加项目", `${p.name}（已检查项目模板）`, "success");
       return p.id;
     }
     toast("已添加项目", p.name, "success");
     const ds = await api.projectDocs(p.id).catch(() => null);
     if (ds && !ds.has_kb_dirs) {
       const ok = await confirmDialog(
-        `为 ${p.name} 创建 .ai 与 docs 骨架？`,
-        <p>项目根目录与子项目目录均未发现 <code>.ai/</code> 或 <code>docs/</code>。是否立即创建规范入口（<code>.ai/AGENT_RULES.md</code>）、操作规程模板（<code>.ai/sop/</code>）与文档骨架？（不会覆盖已有文件；也可在“设置 → 规范与知识库”开启自动创建）</p>,
-        { okText: "创建骨架" },
+        `为 ${p.name} 创建项目模板？`,
+        <p>将在 <code>.ai/</code> 和 <code>docs/</code> 添加规范和文档模板，已有文件不会被覆盖。</p>,
+        { okText: "创建模板" },
       );
       if (ok) {
         const created = await api.scaffoldDocs(p.id);
-        if (created.length) toast("已创建 .ai 与 docs 骨架", created.join("、"), "success");
+        if (created.length) toast("已创建项目模板", created.join("、"), "success");
       }
     }
     return p.id;
@@ -135,7 +135,7 @@ export function NewTaskPage({
 
   const bindOptionalCheckout = async () => {
     if (!selectedProject) return;
-    const dir = await open({ directory: true, multiple: false, title: `为「${selectedProject.name}」绑定本地代码目录（开发可选）` });
+    const dir = await open({ directory: true, multiple: false, title: `为「${selectedProject.name}」选择本地目录` });
     if (!dir || Array.isArray(dir)) return;
     try {
       await api.bindProjectPath(selectedProject.id, dir);
@@ -156,7 +156,7 @@ export function NewTaskPage({
         autoScaffolded.current.add(projectId);
         try {
           const created = await api.scaffoldDocs(projectId);
-          if (created.length) toast("已自动创建 .ai 与 docs 骨架", created.join("、"), "success");
+          if (created.length) toast("已自动创建项目模板", created.join("、"), "success");
           const next = await api.projectDocs(projectId);
           if (!off) setDocs(next);
           return;
@@ -279,7 +279,7 @@ export function NewTaskPage({
       await actions.refresh();
       actions.go({ kind: "task", id: d.task.id });
     } catch (e) {
-      toastError(e, "派活失败");
+      toastError(e, "启动任务失败");
       actions.refresh().catch(() => {});
     } finally {
       setBusy(false);
@@ -294,7 +294,7 @@ export function NewTaskPage({
       <Toolbar />
       <div className="nt-hero" data-tauri-drag-region>
         <h1 className="hero">
-          {scratch ? "临时聊点什么？" : projects.length === 0 ? (inTeam ? "还没有可用的团队项目" : "先添加一个项目") : <>
+          {scratch ? "想聊什么？" : projects.length === 0 ? (inTeam ? "暂无可用的团队项目" : "先添加一个项目") : <>
             要在<Select
               label="项目"
               value={projectId}
@@ -310,27 +310,27 @@ export function NewTaskPage({
           inTeam ? (
             <div className="row gap">
               <button className="btn primary" onClick={() => actions.go({ kind: "team" })}><Icon name="team" size={14} />前往团队项目</button>
-              <button className="btn" onClick={() => setScratch(true)}>先开临时会话</button>
+              <button className="btn" onClick={() => setScratch(true)}>开始临时会话</button>
             </div>
           ) : (
             <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}><Icon name="folder" size={14} />添加项目…</button>
           )
         )}
         {!scratch && projects.length === 0 && inTeam && (
-          <p className="nt-note">加入团队后无需本地 Git 仓库；请联系管理员在「团队管理 → 项目」中为你授权项目即可直接提单、派活与查阅共享知识库。</p>
+          <p className="nt-note">请联系管理员授予项目访问权限，或先开始临时会话。</p>
         )}
         {agentId === "codex" && probe && !codexBad && (
-          <p className="nt-note"><span className="dot dot-ok" />Codex {probe.version?.replace("codex-cli ", "")} · {probe.account_type === "chatgpt" ? `ChatGPT ${probe.plan_type ?? ""}` : probe.account_type} · 复用本机官方登录</p>
+          <p className="nt-note"><span className="dot dot-ok" />Codex · {probe.account_type === "chatgpt" ? `ChatGPT ${probe.plan_type ?? ""}` : probe.account_type} · 使用本机账号</p>
         )}
         {agentId !== "codex" && activeDisc && activeDisc.found && (
-          <p className="nt-note"><span className="dot dot-ok" />{activeName}{activeDisc.version ? ` ${activeDisc.version}` : ""} · {activeDisc.driver_label} · 复用本机官方登录</p>
+          <p className="nt-note"><span className="dot dot-ok" />{activeName} · 使用本机账号</p>
         )}
       </div>
       <div className="nt-dock">
         {codexBad && (
           <div className="banner warn">
             <Icon name="alert" />
-            <span className="banner-t">{!probe!.found ? "未检测到 codex。请安装：npm i -g @openai/codex，或在右下角切换其他已安装的 Agent。" : !probe!.logged_in ? "codex 未登录：请在终端执行 codex login（DevPulse 复用本机官方登录，不读取凭据）。" : `codex app-server 不可用：${probe!.error ?? ""}`}</span>
+            <span className="banner-t">{!probe!.found ? "请运行 npm i -g @openai/codex 安装 Codex，或切换 Agent。" : !probe!.logged_in ? "请在终端运行 codex login 登录。" : `无法连接 Codex：${probe!.error ?? ""}`}</span>
             <button className="btn small" onClick={() => { probeCache = null; setProbe(null); api.codexProbe().then((p) => { probeCache = p; setProbe(p); }); }}>重新检测</button>
             <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>管理 Agent</button>
           </div>
@@ -338,7 +338,7 @@ export function NewTaskPage({
         {otherMissing && (
           <div className="banner warn">
             <Icon name="alert" />
-            <span className="banner-t">未检测到 {activeName} CLI（{activeDisc!.install_hint}）。可前往「设置 → Agent」指定路径或扫描启用其他 Agent。</span>
+            <span className="banner-t">未找到 {activeName}（{activeDisc!.install_hint}），请在设置中指定路径或切换 Agent。</span>
             <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>去设置</button>
           </div>
         )}
@@ -346,11 +346,11 @@ export function NewTaskPage({
           <div className="banner info">
             <Icon name="relay" />
             <span className="banner-t">
-              正在接续胶囊 <b>#H-{fromCapsule.no}</b> {fromCapsule.title}
-              {baseRef && !inPlace && <> · 隔离工作区基准：<code>{baseRef.length > 12 && /^[0-9a-f]+$/i.test(baseRef) ? baseRef.slice(0, 8) : baseRef}</code></>}
+              来自胶囊 <b>#H-{fromCapsule.no}</b> {fromCapsule.title}
+              {baseRef && !inPlace && <> · 起始版本：<code>{baseRef.length > 12 && /^[0-9a-f]+$/i.test(baseRef) ? baseRef.slice(0, 8) : baseRef}</code></>}
               {fromCapsule.note && <span className="muted"> — {fromCapsule.note}</span>}
             </span>
-            {baseRef && !inPlace && <button className="btn small" onClick={() => setBaseRef(null)}>改用当前 HEAD</button>}
+            {baseRef && !inPlace && <button className="btn small" onClick={() => setBaseRef(null)}>改用当前版本</button>}
           </div>
         )}
         {fromFeishu && (
@@ -359,7 +359,7 @@ export function NewTaskPage({
             <span className="banner-t">
               来自飞书文档 <b>{fromFeishu.bindingTitle}</b>
               {fromFeishu.tableName && <> · 子表 <b>{fromFeishu.tableName}</b></>}
-              {" · "}{fromFeishu.title}（已自动附带原文链接与完整字段上下文，创建任务后自动关联状态）
+              {" · "}{fromFeishu.title}（已附原文和字段，创建后自动关联任务状态）
             </span>
             <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
           </div>
@@ -368,32 +368,32 @@ export function NewTaskPage({
           <div className="banner info">
             <Icon name="book" />
             <span className="banner-t">
-              <b>免仓库协作模式</b>：无需本地 Git 仓库即可针对「{selectedProject.name}」派活、梳理需求或提单。Agent 将依托<b>共享知识库、飞书文档与 Apifox 接口摘要</b>辅助粗定位，附件保存在本机空工作区。
+              可参考「{selectedProject.name}」的共享资料分析需求，修改代码前请先绑定本地目录。
             </span>
             <button className="btn small" onClick={() => actions.go({ kind: "docs", projectId: selectedProject.id })}>共享知识库</button>
-            <button className="btn small ghost" title="仅开发人员需要改代码/审阅 Diff 时使用" onClick={bindOptionalCheckout}>绑定本地目录（开发可选）</button>
+            <button className="btn small ghost" title="修改代码或查看差异时需要" onClick={bindOptionalCheckout}>绑定本地目录</button>
           </div>
         )}
         {hasLocalRepo && docs && !docs.has_kb_dirs && (
           <div className="banner info">
             <Icon name="book" />
-            <span className="banner-t">该项目及子目录均未发现 <code>.ai/</code> 或 <code>docs/</code> 目录。创建骨架可生成规范入口、操作规程模板与项目速览，派活时自动优先注入规范与操作规程。</span>
+            <span className="banner-t">项目缺少规范和文档，可创建 <code>.ai/</code> 和 <code>docs/</code> 模板。</span>
             <button className="btn small" onClick={async () => {
               try {
                 const created = await api.scaffoldDocs(projectId);
-                toast("已创建 .ai 与 docs 骨架", created.join("、") || "无需新建", "success");
+                toast("已创建项目模板", created.join("、") || "无需新建", "success");
                 setDocs(await api.projectDocs(projectId));
               } catch (e) { toastError(e); }
-            }}>创建 .ai 与 docs 骨架</button>
+            }}>创建项目模板</button>
           </div>
         )}
-        {scratch && <p className="nt-note">临时会话在独立临时目录中运行，不进入同步；关闭即删除目录与记录，回合结束后可转为正式任务并保留文件。</p>}
+        {scratch && <p className="nt-note">临时会话不同步，关闭后会删除记录和文件，想保留请先转为正式任务。</p>}
         <div className={"nt-card glass" + (att.over ? " over" : "")}>
           <AttachStrip list={att.list} onRemove={att.remove} />
           <textarea
             className="nt-prompt"
             autoFocus
-            placeholder="描述任务，可拖入图片或文件，Ctrl/⌘ + Enter 开始"
+            placeholder="描述任务（可拖入附件），按 Ctrl/⌘ + Enter 开始"
             value={prompt}
             onPaste={att.onPaste}
             onChange={(e) => setPrompt(e.target.value)}
@@ -432,7 +432,7 @@ export function NewTaskPage({
               <button type="button" className="link small" onClick={() => setReqDraft(null)}>移除</button>
             </div>
           )}
-          {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 看不了图片，请换一个模型或移除图片</p>}
+          {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
           <div className="nt-bar">
             <div className="bar-start">
               <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
@@ -440,7 +440,7 @@ export function NewTaskPage({
                 <button
                   type="button"
                   className={"btn small" + (reqDraft ? " on" : "")}
-                  title="关联需求条目与验收标准（来自需求拆解或手动填写），供提交/合并前偏离检测使用"
+                  title="关联需求和验收标准，提交或合并前检查改动"
                   onClick={() => setReqModalOpen(true)}
                 >
                   <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
@@ -450,17 +450,17 @@ export function NewTaskPage({
                 <Select
                   label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
                   options={[
-                    { value: "worktree", label: "隔离工作区", hint: "在新分支中改动，不影响当前检出" },
-                    { value: "in_place", label: "直接改项目目录", hint: "改动立即出现在项目目录里" },
+                    { value: "worktree", label: "隔离工作区", hint: "在新分支修改，不影响当前目录" },
+                    { value: "in_place", label: "直接改项目目录", hint: "改动直接写入当前目录" },
                   ]}
                 />
               )}
               {!scratch && selectedProject && !hasLocalRepo && (
-                <span className="chip" title="无需本地 Git 仓库，附件与草稿保存在本机空工作区；Agent 基于共享知识库 / 飞书 / Apifox 粗定位">
-                  <Icon name="folder" size={13} />空工作区（免仓库）
+                <span className="chip" title="附件和草稿保存在本机，可参考项目共享资料">
+                  <Icon name="folder" size={13} />未绑定仓库
                 </span>
               )}
-              <label className="chip" title="开启后首轮仅做只读分析定位，禁止修改文件；确认后再点击「开始执行」">
+              <label className="chip" title="只分析，不修改文件，点击「开始执行」后再改动">
                 <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先只读分析
               </label>
               <label className="chip">

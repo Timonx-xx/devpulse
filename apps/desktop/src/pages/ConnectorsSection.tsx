@@ -21,12 +21,12 @@ import { groupProjects, groupSelection } from "../projects";
 const DOT = { ok: "dot-ok", warn: "dot-w", off: "dot-off" } as const;
 
 const TRANSPORT_OPTIONS: Option[] = [
-  { value: "mcp_http", label: "MCP 服务地址（HTTP）", hint: "Streamable HTTP 远程端点（http:// 或 https://）" },
-  { value: "mcp_stdio", label: "MCP 本地命令（Stdio）", hint: "通过本机命令与参数按需拉起 MCP 服务" },
+  { value: "mcp_http", label: "MCP 服务地址（HTTP）", hint: "通过 HTTP 或 HTTPS 连接" },
+  { value: "mcp_stdio", label: "MCP 本地命令", hint: "通过本机命令启动" },
 ];
 
 const SCOPE_OPTIONS: Option[] = [
-  { value: "all", label: "全部项目", hint: "派活时按需挂载，不预塞上下文" },
+  { value: "all", label: "全部项目", hint: "任务需要时调用" },
   { value: "selected", label: "指定项目", hint: "仅对下方勾选的项目生效" },
 ];
 
@@ -198,7 +198,7 @@ export function ConnectorsSection() {
     const ok = await confirmDialog(
       `删除连接器「${c.name}」？`,
       <div>
-        <p>删除后该连接器将从列表移除，后续派活不再挂载。</p>
+        <p>删除后，新任务将无法使用此连接器。</p>
         {c.auth_mode === "keyring" && (
           <p className="muted small">已保存在系统凭据库中的令牌也会一并清除。</p>
         )}
@@ -283,12 +283,12 @@ export function ConnectorsSection() {
 
   if (connectors.length === 0) {
     return (
-      <Group note="派活时按适用项目范围按需挂载已启用的连接器，不预塞上下文；令牌不写入数据库或明文文件。">
+      <Group note="仅允许指定项目使用连接器，令牌不会以明文保存。">
         <div className="conn-empty">
           <span className="conn-empty-ic"><Icon name="tool" size={22} /></span>
           <b>尚未添加连接器</b>
           <p className="muted small">
-            可按需自定义添加 MCP 服务地址（HTTP）或本地命令（Stdio）连接器，凭据支持系统环境变量或 {backendLabel} 安全存储。
+            可连接远程服务或运行本机命令，令牌可存于 {backendLabel}。
           </p>
           <button className="btn primary" onClick={() => setMode({ kind: "create" })}>
             <Icon name="plus" size={14} />添加连接器
@@ -299,10 +299,10 @@ export function ConnectorsSection() {
   }
 
   return (
-    <Group note="仅展示已保存的连接器；派活时按适用项目范围按需挂载，不预塞上下文。">
+    <Group note="已启用的连接器仅在所选项目中可用。">
       <Row
         label={`已添加 ${connectors.length} 个连接器`}
-        desc={`凭据支持系统环境变量或 ${backendLabel}（不落明文、不进同步）`}
+        desc={`令牌可来自环境变量或 ${backendLabel}，不会同步`}
       >
         <button className="btn small primary" onClick={() => setMode({ kind: "create" })}>
           <Icon name="plus" size={13} />添加连接器
@@ -489,11 +489,11 @@ function ConnectorEditor({
       if (!url.trim()) return "请填写 Grafana 地址";
       return null;
     }
-    if (transport === "mcp_http" && !url.trim()) return "请填写 MCP 服务地址（http:// 或 https://）";
-    if (transport === "mcp_stdio" && !command.trim()) return "请填写本地 MCP 启动命令";
+    if (transport === "mcp_http" && !url.trim()) return "请输入以 http:// 或 https:// 开头的服务地址";
+    if (transport === "mcp_stdio" && !command.trim()) return "请输入本地启动命令";
     if (authMode === "env_var" && !tokenEnvVar.trim()) return "请填写环境变量名";
     if (authMode === "keyring" && transport === "mcp_stdio" && !tokenEnvVar.trim()) {
-      return "请填写注入给子进程的环境变量名（例如 MCP_TOKEN）";
+      return "请填写接收令牌的变量名，如 MCP_TOKEN";
     }
     return null;
   };
@@ -589,7 +589,7 @@ function ConnectorEditor({
   const authOptions: Option[] = [
     { value: "none", label: "无需鉴权", hint: "不附加令牌或额外环境变量" },
     { value: "env_var", label: "操作系统环境变量", hint: "仅保存变量名，令牌绝不落盘" },
-    { value: "keyring", label: `系统凭据库（${backendLabel}）`, hint: "令牌加密存于系统凭据库，绝不写 SQLite" },
+    { value: "keyring", label: `系统凭据库（${backendLabel}）`, hint: "令牌加密保存在系统凭据库" },
   ];
 
   const selectedIds = validProjectIds();
@@ -613,21 +613,21 @@ function ConnectorEditor({
         <b>{initial ? `编辑：${initial.name}` : "添加连接器"}</b>
       </div>
 
-      <Group title="基本配置" note="保存后才会出现在连接器列表；派活时按需调用，不预塞外部数据到上下文。">
-        <Row stack label="连接器名称" desc="用于在设置列表与派活指引中标识该外部服务">
+      <Group title="基本配置" note="保存后，所选项目可按需调用此服务。">
+        <Row stack label="连接器名称" desc="用于区分不同服务">
           <input
             className="input"
             aria-label="连接器名称"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="例如：内部工单 MCP、日志检索服务"
+            placeholder="例如：内部工单、日志检索"
           />
         </Row>
 
         <label className="fr">
           <div className="fr-t">
             启用连接器
-            <small>{enabled ? "保存后将按适用项目范围生效" : "已停用：派活时不挂载此连接器"}</small>
+            <small>{enabled ? "保存后将按适用项目范围生效" : "已停用，任务无法使用"}</small>
           </div>
           <input
             type="checkbox"
@@ -640,7 +640,7 @@ function ConnectorEditor({
 
         {!isLegacyGrafana && (
           <>
-            <Row label="连接类型" desc="选择远程 HTTP MCP 服务地址或本机 Stdio 命令">
+            <Row label="连接类型" desc="选择远程地址或本地命令">
               <Select
                 label="连接类型"
                 value={transport}
@@ -650,7 +650,7 @@ function ConnectorEditor({
             </Row>
 
             {transport === "mcp_http" ? (
-              <Row stack label="MCP 服务地址" desc="Streamable HTTP 端点（自动剥离 URL 中的内嵌账号密码）">
+              <Row stack label="MCP 服务地址" desc="自动移除地址中的账号和密码">
                 <input
                   className="input"
                   aria-label="MCP 服务地址"
@@ -685,13 +685,13 @@ function ConnectorEditor({
 
             <label className="fr">
               <div className="fr-t">
-                仅放行只读工具
-                <small>开启后按 MCP annotations 与工具命名自动过滤写/删除/发布类工具</small>
+                仅允许只读工具
+                <small>根据工具声明和名称过滤写入、删除和发布操作</small>
               </div>
               <input
                 type="checkbox"
                 className="switch"
-                aria-label="仅放行只读工具"
+                aria-label="仅允许只读工具"
                 checked={readonlyOnly}
                 onChange={(e) => setReadonlyOnly(e.target.checked)}
               />
@@ -704,7 +704,7 @@ function ConnectorEditor({
         <>
           <Group
             title="连接与系统凭据库"
-            note={`地址与只读令牌统一存于 ${backendLabel}，绝不写入 devpulse.db 或明文文件。`}
+            note={`地址和只读令牌保存在 ${backendLabel}。`}
           >
             <Row stack label="Grafana 地址" desc="支持 http:// 或 https://">
               <input
@@ -766,7 +766,7 @@ function ConnectorEditor({
                 />
               </Row>
             )}
-            <Row label="L2 检索限额（默认窗 / 最大窗 / 最大条数）" desc="分钟 / 分钟 / 条">
+            <Row label="日志查询范围" desc="分钟 / 分钟 / 条">
               <div className="pds-btn-row">
                 <input
                   className="input graf-num"
@@ -802,9 +802,9 @@ function ConnectorEditor({
       ) : (
         <Group
           title="凭据与鉴权"
-          note={`令牌可从操作系统环境变量读取，或加密存入 ${backendLabel}；绝不写入 SQLite 或明文磁盘文件，也不会暴露给 Agent 子进程。`}
+          note={`从环境变量读取令牌，或加密保存在 ${backendLabel}。`}
         >
-          <Row label="鉴权方式" desc="HTTP 走 Bearer 请求头；本地命令按变量名注入给该连接器子进程">
+          <Row label="鉴权方式" desc="远程服务使用 Bearer 令牌，本地命令使用环境变量">
             <Select
               label="鉴权方式"
               value={authMode}
@@ -815,7 +815,7 @@ function ConnectorEditor({
 
           {authMode === "env_var" && (
             <>
-              <Row label="环境变量名" desc="仅保存变量名（字母或下划线开头），绝不保存令牌明文">
+              <Row label="环境变量名" desc="变量名须以字母或下划线开头">
                 <input
                   className="input pds-env-input"
                   aria-label="环境变量名"
@@ -875,7 +875,7 @@ function ConnectorEditor({
           {authMode === "keyring" && (
             <>
               {transport === "mcp_stdio" && (
-                <Row label="子进程环境变量名" desc={`运行时从 ${backendLabel} 取出令牌，并通过该变量名仅注入此子进程`}>
+                <Row label="子进程环境变量名" desc={`仅此连接器可通过该变量读取令牌`}>
                   <input
                     className="input pds-env-input"
                     aria-label="子进程环境变量名"
@@ -885,7 +885,7 @@ function ConnectorEditor({
                   />
                 </Row>
               )}
-              <Row stack label="访问令牌" desc={`保存后加密写入 ${backendLabel}，绝不降级明文落盘`}>
+              <Row stack label="访问令牌" desc={`加密保存在 ${backendLabel}`}>
                 <div className="feishu-secret-row">
                   <input
                     className="input"
@@ -912,8 +912,8 @@ function ConnectorEditor({
         </Group>
       )}
 
-      <Group title="适用项目" note="可选择对全部项目按需可用，或限定仅对勾选的项目挂载。">
-        <Row label="项目范围" desc={projectScope === "all" ? "所有任务派活时按需可用" : `已选 ${selectedCount} / ${groups.length} 个项目`}>
+      <Group title="适用项目" note="选择可使用此连接器的项目。">
+        <Row label="项目范围" desc={projectScope === "all" ? "所有项目均可使用" : `已选 ${selectedCount} / ${groups.length} 个项目`}>
           <Select
             label="项目范围"
             value={projectScope}
@@ -925,7 +925,7 @@ function ConnectorEditor({
           <>
             <Row
               label={`已选 ${selectedCount} / ${groups.length} 个项目`}
-              desc={projects.length === 0 ? "尚未登记项目，请先在「项目」中添加本地仓库" : "勾选允许挂载该连接器的项目"}
+              desc={projects.length === 0 ? "尚未登记项目，请先在「项目」中添加本地仓库" : "选择适用项目"}
             >
               {projects.length > 0 && (
                 <>
@@ -952,7 +952,7 @@ function ConnectorEditor({
           desc={
             initial?.last_checked_at
               ? `上次测试：${timeAgo(initial.last_checked_at)}${initial.discovered_tools.length ? ` · 发现 ${initial.discovered_tools.length} 个工具` : ""}`
-              : "支持先保存并立即测试连通性与可用工具"
+              : "保存后可测试连接并查看可用工具"
           }
         >
           <div className="pds-btn-row">

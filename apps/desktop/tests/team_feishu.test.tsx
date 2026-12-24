@@ -57,7 +57,7 @@ const flush = () => act(async () => {
   await Promise.resolve();
 });
 
-test("普通成员在团队飞书页可见本人绑定入口，支持生成 6 位绑定码、发起 OAuth 及解绑", async () => {
+test("普通成员在团队飞书页可见本人绑定入口，支持生成绑定码、发起 OAuth 及解绑", async () => {
   let bound: any = null;
   vi.mocked(api.hub).mockImplementation(async (method, path) => {
     if (method === "GET" && path === "/api/feishu/capabilities") {
@@ -148,12 +148,12 @@ test("普通成员在团队飞书页可见本人绑定入口，支持生成 6 �
   await flush();
 
   // 1. 普通成员可见本人身份绑定区，初始未绑定
-  expect(container.textContent).toContain("我的团队飞书身份（本人 open_id）");
+  expect(container.textContent).toContain("我的飞书账号");
   expect(container.textContent).toContain("未绑定");
 
-  // 2. 点击生成 6 位绑定码 -> 显示「绑定 246810」
+  // 2. 点击生成绑定码 -> 显示「绑定 246810」
   const pairBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes("生成 6 位绑定码"),
+    b.textContent?.includes("生成绑定码"),
   )!;
   await act(async () => {
     pairBtn.click();
@@ -163,7 +163,7 @@ test("普通成员在团队飞书页可见本人绑定入口，支持生成 6 �
 
   // 3. 点击发起 OAuth 扫码/授权绑定，并通过手动提交授权码完成绑定
   const oauthBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes("飞书扫码 / OAuth 绑定"),
+    b.textContent?.includes("授权并绑定"),
   )!;
   await act(async () => {
     oauthBtn.click();
@@ -185,9 +185,10 @@ test("普通成员在团队飞书页可见本人绑定入口，支持生成 6 �
   });
   await flush();
 
-  // 4. 绑定成功后展示飞书昵称、open_id 与解绑按钮
+  // 4. 绑定成功后展示飞书昵称与解绑按钮，隐藏内部标识
   expect(container.textContent).toContain("李四");
-  expect(container.textContent).toContain("ou_li_999");
+  expect(container.textContent).not.toContain("ou_li_999");
+  expect(container.textContent).not.toContain("open_id");
 
   // 5. 点击解绑 -> 调用 DELETE /api/feishu/oauth/binding 并恢复未绑定
   const unbindBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "解绑")!;

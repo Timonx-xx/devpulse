@@ -274,7 +274,7 @@ function Connect({
             onClick={async () => {
               const ok = await confirmDialog(
                 `移除离线团队「${reconnectSpace.name}」`,
-                <p>仅从本机空间列表移除该团队入口，不会影响服务端数据，本机历史对话保留。</p>,
+                <p>仅移除本机入口，保留团队数据和本机对话。</p>,
                 { okText: "移除", danger: true },
               );
               if (!ok) return;
@@ -291,13 +291,13 @@ function Connect({
       <div className="page-body team-body">
         <div className="team-wrap">
           <header className="team-hero">
-            <h2>{reconnectSpace ? `重新登录「${reconnectSpace.name}」` : "连接团队中心（支持一人多团队）"}</h2>
+            <h2>{reconnectSpace ? `重新登录「${reconnectSpace.name}」` : "连接团队中心"}</h2>
             <p className="muted">
-              个人空间完全零中心离线使用；你可以按需加入一个或多个团队中心，各团队的项目、任务动态与协作胶囊彼此完全隔离。
+              可加入多个团队，各团队的项目、动态和胶囊互相独立。
             </p>
             <div className="team-safe-note">
               <Icon name="shield" size={14} />
-              <span>只同步授权项目内的通讯录、协作胶囊、待认领池与共享知识库，绝不上报个人任务状态、代码、对话记录和本机目录。</span>
+              <span>仅同步授权范围内的协作资料，个人任务、代码、对话和本机路径不会上传。</span>
             </div>
           </header>
 
@@ -313,7 +313,7 @@ function Connect({
                 <b>个人空间（零中心）</b>
                 <span className="pill s-done">无需服务器</span>
               </div>
-              <p>自己写代码直接在个人空间派活，数据全存本机 SQLite，完全隔离不向任何团队上报。</p>
+              <p>在本机运行任务，数据仅保存在本机。</p>
             </button>
 
             <button
@@ -325,9 +325,9 @@ function Connect({
               <div className="team-mode-top">
                 <span className="team-mode-ic"><Icon name="team" size={16} /></span>
                 <b>加入已有团队</b>
-                <span className="pill">免仓库可用</span>
+                <span className="pill">无需本地仓库</span>
               </div>
-              <p>填「中心地址」和「邀请码」即可加入；非开发同事无需本地 Git 仓库，直接选中心项目即可提单、看认领池与查共享知识库。</p>
+              <p>输入团队地址和邀请码即可加入，无需本地仓库。</p>
             </button>
 
             <button
@@ -341,7 +341,7 @@ function Connect({
                 <b>自己部署中心</b>
                 <span className="pill">首次搭建</span>
               </div>
-              <p>在公司内网或云服务器上跑一个单文件程序，按下面 3 步就能给全组搭好。</p>
+              <p>在内网或云服务器上部署团队中心。</p>
             </button>
           </section>
 
@@ -351,7 +351,7 @@ function Connect({
                 <div>
                   <h3>个人空间与团队空间彼此独立</h3>
                   <p className="muted small">
-                    不需要注册账号，也不依赖任何外部服务器；即使连接了多个团队，个人空间的项目与任务也绝不会上报到任何团队中心。
+                    无需注册，个人项目和任务不会同步到团队。
                   </p>
                 </div>
               </div>
@@ -370,8 +370,8 @@ function Connect({
                   <h3>加入已有团队</h3>
                   <p className="muted small">
                     {joinTab === "register"
-                      ? "第一次加入请先向管理员拿「团队中心地址」和「邀请码」，填完即自动注册并加入对应项目组。"
-                      : "已经有这个团队中心的账号？直接输入地址、用户名和密码即可连接。"}
+                      ? "请向管理员索取团队地址和邀请码。"
+                      : "已有账号？输入团队地址、用户名和密码。"}
                   </p>
                 </div>
                 <div className="seg">
@@ -401,7 +401,7 @@ function Connect({
                     onChange={(e) => setUrl(e.target.value)}
                     placeholder="例如 http://192.168.1.10:7878"
                   />
-                  <small className="team-field-hint">向搭好中心的同事或管理员索取，需以 http:// 或 https:// 开头。</small>
+                  <small className="team-field-hint">请输入以 http:// 或 https:// 开头的团队地址。</small>
                 </label>
 
                 <HttpWarning url={url} />
@@ -412,7 +412,7 @@ function Connect({
                       className="input team-mono-input"
                       value={f.invite_code}
                       onChange={(e) => setF({ ...f, invite_code: e.target.value })}
-                      placeholder="粘贴管理员发给你的邀请码，例如 A1B2C3D4E5"
+                      placeholder="粘贴管理员提供的邀请码"
                     />
                   </label>
                 )}
@@ -479,7 +479,7 @@ function Connect({
                   <div className="team-step-t">
                     <h3>在服务器上启动团队中心</h3>
                     <p className="muted small">
-                      单文件 Rust 二进制 + SQLite WAL，无需额外数据库中间件。
+                      无需单独安装数据库。
                     </p>
                   </div>
                   <div className="seg">
@@ -501,8 +501,8 @@ function Connect({
                 <div className="team-step-h">
                   <span className="team-step-no">2</span>
                   <div className="team-step-t">
-                    <h3>初始化团队名称与首位管理员账号</h3>
-                    <p className="muted small">建好首个管理员账号后进入团队空间，可在「项目」页按需创建团队项目。</p>
+                    <h3>创建团队和首位管理员账号</h3>
+                    <p className="muted small">创建后可在「项目」中添加团队项目。</p>
                   </div>
                 </div>
                 <div className="team-form">
@@ -571,8 +571,8 @@ type TeamTab = "projects" | "contacts" | "invites" | "feishu" | "activity";
 
 const STREAM_CONNECTING = { dot: "dot-off", label: "连接中", hint: "正在建立实时推送连接…" };
 const STREAM_VIEW: Record<string, typeof STREAM_CONNECTING | undefined> = {
-  sse: { dot: "dot-ok", label: "实时同步", hint: "实时推送已连接，新事件与状态变更秒级同步" },
-  polling: { dot: "dot-w", label: "轮询同步", hint: "实时推送不可用，已自动降级为轮询同步" },
+  sse: { dot: "dot-ok", label: "实时同步", hint: "已连接，自动同步团队动态" },
+  polling: { dot: "dot-w", label: "定期同步", hint: "实时连接中断，已改为定期同步" },
 };
 
 /** 团队顶栏右上角溢出菜单：低频与危险操作统一收在这里，危险项均二次确认。 */
@@ -786,7 +786,7 @@ function TeamHome({
   };
 
   const bindLocalFolder = async (hp: HubProject) => {
-    const dir = await open({ directory: true, multiple: false, title: `为项目「${hp.name}」绑定本地代码目录（开发可选）` });
+    const dir = await open({ directory: true, multiple: false, title: `为「${hp.name}」选择本地目录` });
     if (!dir || Array.isArray(dir)) return;
     try {
       let local = spaceProjects.find((p) => p.hub_project_id === hp.id);
@@ -811,14 +811,14 @@ function TeamHome({
     if (!local?.local_path) return;
     const ok = await confirmDialog(
       `解绑「${hp.name}」的本地代码目录`,
-      <p>仅解除本机目录映射，不会删除本地文件、团队项目或历史任务；解绑后自动切回免仓库协作模式。</p>,
+      <p>解绑后仍可使用团队项目，本地文件和历史任务都会保留。</p>,
       { okText: "解绑本地目录" },
     );
     if (!ok) return;
     try {
       await api.unbindProjectPath(local.id);
       await actions.refreshProjects();
-      toast("已切回免仓库模式", `已解除 ${hp.name} 的本地目录绑定`, "info");
+      toast("已解绑", `已解除 ${hp.name} 的本地目录绑定`, "info");
     } catch (e) {
       toastError(e, "解绑目录失败");
     }
@@ -846,8 +846,8 @@ function TeamHome({
       toast(
         nextRequired ? "已开启团队强制提交钩子" : "已取消强制要求",
         nextRequired
-          ? "成员不可关闭本团队项目的变更记录钩子，一键提交也将强制生成变更记录"
-          : "成员可在设置页自行决定是否启用提交钩子",
+          ? "团队项目提交时必须生成变更记录，成员无法关闭"
+          : "成员可自行选择是否记录变更",
         "success",
       );
     } catch (e) {
@@ -933,7 +933,7 @@ function TeamHome({
   const revokeInvite = async (inv: HubInvite) => {
     const ok = await confirmDialog(
       `作废邀请码 ${inv.code}`,
-      <p>作废后这个邀请码立刻失效，还没用它注册的同事将无法使用；已经加入团队的同事不受影响。</p>,
+      <p>作废后无法再使用该邀请码，已加入的成员不受影响。</p>,
       { okText: "确认作废", danger: true },
     );
     if (!ok) return;
@@ -953,7 +953,7 @@ function TeamHome({
   const disconnect = async () => {
     const ok = await confirmDialog(
       `断开「${team.name}」`,
-      <p>断开后仅退出当前团队登录，不影响其他已连接团队，也不影响本机项目与对话记录。</p>,
+      <p>仅退出当前团队，本机数据和其他团队不受影响。</p>,
       { okText: "断开", danger: true },
     );
     if (ok) onLogout(false, undefined, false);
@@ -1033,7 +1033,7 @@ function TeamHome({
               <div className="banner info" style={{ marginBottom: 12 }}>
                 <Icon name="book" />
                 <span className="banner-t">
-                  <b>团队项目与本地仓库已拆开</b>：加入团队并获得项目授权后，产品/测试/运营等非开发成员<b>无需本地 Git 仓库</b>，直接选中心项目即可提单、看待认领池、查共享知识库与派活分析（附件存本机空工作区）；开发人员可在各项目下方展开「高级：本地代码目录」按需绑定。
+                  提单、认领和查阅知识库无需本地仓库，修改代码时再绑定目录。
                 </span>
               </div>
               {isAdmin ? (
@@ -1041,17 +1041,17 @@ function TeamHome({
                   <div className="team-policy-t">
                     <div className="hook-title-row">
                       <Icon name="shield" size={14} />
-                      <b>强制团队成员开启 Git 提交变更记录钩子（pre-commit）</b>
+                      <b>提交时强制记录变更</b>
                       {team.require_commit_hook && <span className="kb-badge guard">强制生效中</span>}
                     </div>
                     <small className="muted">
-                      开启后策略同步至团队中心（Hub）：本团队项目成员不可关闭双轨 pre-commit 钩子，且一键提交强制生成按端变更记录随同一次提交入库。
+                      团队项目的每次提交都需附上变更记录，成员无法关闭。
                     </small>
                   </div>
                   <input
                     type="checkbox"
                     className="switch"
-                    aria-label="强制团队成员开启 Git 提交变更记录钩子"
+                    aria-label="提交时强制记录变更"
                     checked={!!team.require_commit_hook}
                     disabled={savingHookPolicy}
                     onChange={(e) => toggleTeamCommitHookPolicy(e.target.checked)}
@@ -1061,19 +1061,19 @@ function TeamHome({
                 <div className="banner warn small" style={{ marginBottom: 12 }}>
                   <Icon name="shield" size={14} />
                   <span className="banner-t">
-                    <b>团队管理员已开启强制提交变更记录策略</b>：本团队项目的双轨 pre-commit 钩子不可关闭。
+                    团队要求提交时记录变更，成员无法关闭。
                   </span>
                   <button
                     className="btn small"
                     onClick={() => actions.go({ kind: "settings", pane: "prompt" })}
                   >
-                    检查/一键安装钩子
+                    管理提交钩子
                   </button>
                 </div>
               ) : null}
               <div className="team-bar">
                 <span className="muted small">
-                  共 {hubProjects.length} 个团队项目 · 资产按项目硬隔离，非项目成员无法读写私有项目胶囊与知识库
+                  仅项目成员可访问私有项目的胶囊和知识库。
                 </span>
                 <div className="spacer" />
                 {isAdmin && (
@@ -1089,9 +1089,9 @@ function TeamHome({
               {hubProjects.length === 0 ? (
                 <div className="empty">
                   <Icon name="folder" size={26} className="empty-i" />
-                  <span>暂无有权限的团队项目</span>
+                  <span>暂无可访问的项目</span>
                   <span className="muted small">
-                    {isAdmin ? "点击上方「新建项目」创建团队项目并分配成员。" : "请联系团队管理员将你加入对应项目组（无需本地 Git 仓库）。"}
+                    {isAdmin ? "新建项目后即可添加成员。" : "请联系管理员将你加入项目。"}
                   </span>
                 </div>
               ) : (
@@ -1112,7 +1112,7 @@ function TeamHome({
                                 {hp.visibility === "team" ? "全团队可见" : "私有隔离"}
                               </span>
                               {hp.drift_policy === "block" && (
-                                <span className="pill team-st-danger" title="团队管理员已开启偏离检测强制阻断：存在需求偏离时禁止提交/合并">
+                                <span className="pill team-st-danger" title="改动偏离需求时，团队禁止提交或合并">
                                   偏离强制阻断
                                 </span>
                               )}
@@ -1120,14 +1120,14 @@ function TeamHome({
                               {!canUse && <span className="pill team-st-muted">未加入</span>}
                               {canUse && (
                                 <span className={"pill " + (local?.local_path ? "team-st-ok" : "")}>
-                                  {local?.local_path ? "已绑本地代码" : "免仓库模式"}
+                                  {local?.local_path ? "已绑定目录" : "未绑定目录"}
                                 </span>
                               )}
                             </div>
                             <div className="team-proj-meta muted small">
                               <span>{hp.member_count} 位成员</span>
                               {canUse && !local?.local_path && (
-                                <span>免本地仓库：可直接提单、看待认领池、查共享知识库与派活粗定位</span>
+                                <span>未绑定本地目录，可提单、认领和查看知识库</span>
                               )}
                             </div>
                             {(local?.local_path || hp.sanitized_remote) && (
@@ -1143,7 +1143,7 @@ function TeamHome({
                                 className="btn small primary"
                                 onClick={() => actions.go({ kind: "new", projectId: local.id })}
                               >
-                                <Icon name="plus" size={13} />{local.local_path ? "派活" : "派活 / 提单"}
+                                <Icon name="plus" size={13} />{local.local_path ? "新建任务" : "新建任务或提单"}
                               </button>
                             )}
                             {canUse && local && (
@@ -1176,7 +1176,7 @@ function TeamHome({
                             {isAdmin && (
                               <button
                                 className={"btn small" + (hp.drift_policy === "block" ? " danger" : "")}
-                                title="默认偏离时仅提示确认不硬阻断；管理员可按项目切换为强制阻断"
+                                title="默认需确认后继续，管理员可改为禁止提交和合并"
                                 onClick={async () => {
                                   const nextPolicy = hp.drift_policy === "block" ? "warn_confirm" : "block";
                                   try {
@@ -1198,7 +1198,7 @@ function TeamHome({
                                 }}
                               >
                                 <Icon name="shield" size={13} />
-                                {hp.drift_policy === "block" ? "解除强制阻断" : "偏离强制阻断"}
+                                {hp.drift_policy === "block" ? "改为提示确认" : "禁止偏离时提交"}
                               </button>
                             )}
                             {isAdmin && (
@@ -1207,7 +1207,7 @@ function TeamHome({
                                 onClick={async () => {
                                   const ok = await confirmDialog(
                                     `归档项目「${hp.name}」`,
-                                    <p>归档后该项目将从活跃项目列表隐藏，成员无法再向其同步任务或发起新胶囊。</p>,
+                                    <p>归档后项目将从活跃列表隐藏，成员无法再同步任务或发送新胶囊。</p>,
                                     { okText: "归档", danger: true },
                                   );
                                   if (!ok) return;
@@ -1228,7 +1228,7 @@ function TeamHome({
                         {canUse && (
                           <details className="team-proj-adv">
                             <summary>
-                              <span>高级：本地代码目录绑定（开发人员可选）</span>
+                              <span>本地代码目录（可选）</span>
                               <span className="muted small">
                                 {local?.local_path ? "已绑定 · 可改绑或解绑" : "非开发成员无需设置"}
                               </span>
@@ -1236,8 +1236,8 @@ function TeamHome({
                             <div className="team-proj-adv-body">
                               <span className="muted small">
                                 {local?.local_path
-                                  ? "已绑定的目录用于隔离 worktree 改代码、Git 分支与 Diff 审阅。"
-                                  : "仅开发人员需要改代码、跑测试或审阅 Diff 时绑定本机 Git 仓库目录；不绑定时默认使用本机空工作区 + 共享知识库 / 飞书 / Apifox 粗定位。"}
+                                  ? "可在此项目中修改代码、管理分支和查看差异。"
+                                  : "修改代码、运行测试或查看差异前，请绑定本机 Git 仓库。"}
                               </span>
                               <div className="row-flex">
                                 <button className="btn small" onClick={() => bindLocalFolder(hp)}>
@@ -1245,7 +1245,7 @@ function TeamHome({
                                 </button>
                                 {local?.local_path && (
                                   <button className="btn small ghost" onClick={() => unbindLocalFolder(hp)}>
-                                    解绑并切回免仓库
+                                    解绑本地目录
                                   </button>
                                 )}
                               </div>
@@ -1327,8 +1327,8 @@ function TeamHome({
                                       u,
                                       u.role === "admin" ? "改为普通成员" : "设为管理员",
                                       u.role === "admin"
-                                        ? "降级为普通成员后，对方将不能再管理成员和邀请码，并需要重新登录。"
-                                        : "设为管理员后，对方可以管理项目、成员和邀请码；角色变更后需要重新登录生效。",
+                                        ? "改为普通成员后，对方需重新登录，且无法再管理成员和邀请码。"
+                                        : "对方重新登录后可管理项目、成员和邀请码。",
                                       { role: u.role === "admin" ? "member" : "admin" },
                                     )
                                   }
@@ -1385,7 +1385,7 @@ function TeamHome({
                 <div className="team-panel-h">
                   <div>
                     <h3>生成新邀请码</h3>
-                    <p className="muted small">支持预授权指定项目组：同事用该邀请码注册后自动获得勾选项目的访问权限。</p>
+                    <p className="muted small">使用邀请码注册后，成员可直接访问勾选的项目。</p>
                   </div>
                 </div>
 
@@ -1490,9 +1490,9 @@ function TeamHome({
                       <button
                         type="button"
                         className="btn small primary"
-                        onClick={() => copyText(buildInviteShareText(team.url, freshInvite), "已复制给同事的邀请文案", "包含中心地址、邀请码和加入步骤")}
+                        onClick={() => copyText(buildInviteShareText(team.url, freshInvite), "已复制邀请信息", "包含中心地址、邀请码和加入步骤")}
                       >
-                        <Icon name="relay" size={13} />复制给同事的邀请文案
+                        <Icon name="relay" size={13} />复制邀请信息
                       </button>
                       <button type="button" className="btn icon mini ghost" title="收起" onClick={() => setFreshInvite(null)}>
                         <Icon name="x" size={13} />
@@ -1564,7 +1564,7 @@ function TeamHome({
                               <button
                                 type="button"
                                 className="link small"
-                                onClick={() => copyText(buildInviteShareText(team.url, inv), "已复制给同事的邀请文案")}
+                                onClick={() => copyText(buildInviteShareText(team.url, inv), "已复制邀请信息")}
                               >
                                 复制文案
                               </button>
@@ -1628,8 +1628,8 @@ function TeamHome({
               {activity.length === 0 ? (
                 <div className="empty">
                   <Icon name="relay" size={26} className="empty-i" />
-                  <span>当前项目范围下暂无团队协作动态</span>
-                  <span className="muted small">仅展示胶囊接力、待认领池认领、飞书提单与共享知识库沉淀事件，不监控个人本机任务。</span>
+                  <span>当前项目暂无协作动态</span>
+                  <span className="muted small">这里显示胶囊交接、任务认领、飞书提单和知识库更新。</span>
                 </div>
               ) : (
                 <div className="list">
@@ -1755,11 +1755,11 @@ function NewProjectDialog({
         <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 核心订单服务" />
       </label>
       <label className="field">
-        项目标识 slug（选填，用于飞书 #项目名 路由）
+        项目标识（选填，用于飞书 #项目名）
         <input className="input" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="留空自动生成，如 order-service" />
       </label>
       <label className="field">
-        Git 远端地址（选填；非开发成员免仓库，仅用于开发人员自动匹配本机代码目录）
+        Git 远端地址（选填，用于匹配本机仓库）
         <input className="input" value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} placeholder="https://git.company.com/org/repo.git" />
       </label>
       <div className="field">
@@ -1982,7 +1982,7 @@ function ProjectFeishuBindingsDialog({
       setDocUrl("");
       setTitle("");
       setIntakeFormUrl("");
-      toast("已绑定项目飞书源", "点击「立即同步」即可将未指派事项拉入项目待认领池", "success");
+      toast("已绑定项目飞书源", "点击「立即同步」导入未指派事项", "success");
       await loadBindings();
     } catch (e) {
       toastError(e, "绑定飞书源失败");
@@ -1999,7 +1999,7 @@ function ProjectFeishuBindingsDialog({
       const s = r.summary ?? {};
       toast(
         `同步完成 · ${b.title}`,
-        `拉取 ${s.fetched_items ?? 0} 条：定向 +${s.created_directed ?? 0}，入待认领池 +${s.created_pool ?? 0}，改派 ${s.reassigned ?? 0}，关闭收敛 ${s.closed ?? 0}`,
+        `已同步 ${s.fetched_items ?? 0} 条，其中 ${s.created_pool ?? 0} 条新增至待认领池`,
         "success",
       );
       await loadBindings();
@@ -2030,7 +2030,7 @@ function ProjectFeishuBindingsDialog({
   };
 
   const removeBinding = async (b: HubFeishuBinding) => {
-    const ok = await confirmDialog(`解绑飞书源「${b.title}」`, <p>解绑后不再同步该文档新增事项，已生成的历史胶囊保留。</p>, {
+    const ok = await confirmDialog(`解绑飞书源「${b.title}」`, <p>解绑后停止同步新事项，已有胶囊会保留。</p>, {
       okText: "解绑",
       danger: true,
     });
@@ -2076,7 +2076,7 @@ function ProjectFeishuBindingsDialog({
       <div className="banner info" style={{ marginBottom: 12 }}>
         <Icon name="file" />
         <span className="banner-t">
-          飞书多维表/文档是业务指派唯一真相源：已填负责人直发 <b>#H 胶囊</b>，未填或未绑定负责人自动进入项目 <b>待认领池</b>；非开发同事无需 DevPulse 账号，在群里发 <code>@机器人 #{project.slug} 提单 &lt;描述&gt;</code> 即可先写飞书多维表再同步入池。
+          按飞书负责人指派，无法匹配时转入待认领池。无需 DevPulse 账号即可在群里发送 <code>@机器人 #{project.slug} 提单 &lt;描述&gt;</code>。
         </span>
       </div>
 
@@ -2113,7 +2113,7 @@ function ProjectFeishuBindingsDialog({
               <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="如：支付网关缺陷单" />
             </label>
             <label className="field">
-              <span>飞书收集表链接（选填，只读权限降级指引）</span>
+              <span>飞书收集表链接（选填，无法写入时使用）</span>
               <input
                 className="input"
                 value={intakeFormUrl}
@@ -2125,7 +2125,7 @@ function ProjectFeishuBindingsDialog({
           <div className="row-flex" style={{ marginTop: 10 }}>
             <label className="small">
               <input type="checkbox" checked={writeback} onChange={(e) => setWriteback(e.target.checked)} />{" "}
-              开启认领/完成状态回写飞书多维表（需应用具备多维表写权限）
+              将认领和完成状态同步到飞书（需多维表格写权限）
             </label>
             <div className="spacer" />
             <button className="btn primary small" disabled={busy || !docUrl.trim()} onClick={addBinding}>
@@ -2136,7 +2136,7 @@ function ProjectFeishuBindingsDialog({
       )}
 
       {bindings.length === 0 ? (
-        <p className="muted small">该项目尚未绑定飞书多维表或云文档。</p>
+        <p className="muted small">此项目还未绑定飞书文档。</p>
       ) : (
         <div className="list">
           {bindings.map((b) => (

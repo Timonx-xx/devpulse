@@ -307,7 +307,7 @@ export function CapsulesPage() {
       if (latest && !latest.connected) {
         await actions.refreshSpaces().catch(() => {});
         setBox("local");
-        toast("团队登录已失效", "已切换到本机快照模式", "info");
+        toast("团队登录已失效", "已切换到本机快照", "info");
         return;
       }
       setError(errText(e));
@@ -417,7 +417,7 @@ export function CapsulesPage() {
       const wb = res?.writeback;
       const unboundAssignee = wb?.attempted && wb?.ok && wb?.assignee_skipped === "unbound";
       const wbMsg = unboundAssignee
-        ? "已回写飞书状态，但尚未绑定团队飞书身份，未填入负责人（请前往「团队 → 飞书」或「设置 → 飞书绑定」绑定）"
+        ? "已更新飞书状态，请绑定团队飞书账号后再填写负责人"
         : wb?.attempted && wb?.ok
           ? "并已回写飞书负责人与状态"
           : wb?.attempted && !wb?.ok
@@ -440,7 +440,7 @@ export function CapsulesPage() {
     } catch (e) {
       const txt = errText(e);
       if (txt.includes("409") || txt.includes("已被他人认领")) {
-        toast("手慢一步", "该事项刚刚已被其他成员认领，已刷新待认领池", "warn");
+        toast("已被认领", "已刷新待认领列表", "warn");
         await loadHub(box, projectFilter);
       } else {
         toastError(e, "认领失败");
@@ -516,7 +516,7 @@ export function CapsulesPage() {
           </button>
         )}
         <button className="btn primary small" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
-          <Icon name="plus" size={14} />{connected ? "提单 / 发胶囊" : "新建快照"}
+          <Icon name="plus" size={14} />{connected ? "提单或发送胶囊" : "新建快照"}
         </button>
       </Toolbar>
 
@@ -527,7 +527,7 @@ export function CapsulesPage() {
           <div className="banner info">
             <Icon name="relay" />
             <span className="banner-t">
-              当前为单人模式：可随时将本机项目/任务打包为<b>结构化现场卡片</b>（分支、最近提交、改动 Diff 与任务上下文），支持一键恢复派活或复制 Markdown；连接团队中心后可直接发给同事。
+              保存本机快照即可稍后继续任务，连接团队后还可将胶囊发给同事。
             </span>
           </div>
         )}
@@ -559,7 +559,7 @@ export function CapsulesPage() {
               <div className="empty">
                 <Icon name="relay" size={26} className="empty-i" />
                 {box === "pool"
-                  ? "当前项目范围暂无待认领事项。项目管理员在「团队 → 项目 → 飞书源」绑定多维表或云文档后，未指派的缺陷/需求会自动进入这里供成员认领。"
+                  ? "暂无待认领事项，管理员可在团队项目中绑定飞书文档来同步需求和缺陷。"
                   : box === "inbox"
                     ? "暂无收到的协作胶囊。"
                     : "暂无发出的协作胶囊。"}
@@ -585,7 +585,7 @@ export function CapsulesPage() {
                     {meta?.priority && <span className="pill">{meta.priority}</span>}
                     {meta?.feishu_status && <span className="pill">{meta.feishu_status}</span>}
                     {meta?.assignee_unbound && meta.assignee_name && (
-                      <span className="pill team-st-warn" title="飞书原指派人尚未绑定 DevPulse 或不在本项目成员中">
+                      <span className="pill team-st-warn" title="原负责人未绑定飞书或不在此项目中">
                         原指派：{meta.assignee_name}（未绑定）
                       </span>
                     )}
@@ -628,7 +628,7 @@ export function CapsulesPage() {
                         </button>
                       )}
                       {box === "inbox" && ["open", "accepted"].includes(c.status) && c.context && (
-                        <span className="cap-ready-hint"><Icon name="spark" size={11} />含结构化现场 · 可一键恢复</span>
+                        <span className="cap-ready-hint"><Icon name="spark" size={11} />可恢复任务</span>
                       )}
                     </div>
                   </div>
@@ -642,7 +642,7 @@ export function CapsulesPage() {
           <>
             {quickSources.length > 0 && (
               <div className="cap-quick-bar">
-                <span className="muted small">快速打包当前现场：</span>
+                <span className="muted small">从项目或任务创建快照</span>
                 {quickSources.map((q) => (
                   <button
                     key={q.target}
@@ -667,7 +667,7 @@ export function CapsulesPage() {
             {localCapsules.length === 0 && (
               <div className="empty">
                 <Icon name="relay" size={26} className="empty-i" />
-                暂无本机现场快照。点击上方快速打包或右上角「{connected ? "发起胶囊" : "打包现场"}」，自动采集项目、分支、最近提交、改动文件清单与 Diff 摘要、任务上下文。
+                暂无本机快照，保存项目或任务进度后可在这里继续。
               </div>
             )}
 
@@ -684,7 +684,7 @@ export function CapsulesPage() {
                   {previewText && <div className="cap-preview">{previewText}</div>}
                   <div className="cap-card-foot">
                     <span className="muted small">保存于 {timeAgo(c.updated_at)}</span>
-                    <span className="cap-ready-hint"><Icon name="spark" size={11} />查看结构化卡片 · 一键恢复派活</span>
+                    <span className="cap-ready-hint"><Icon name="spark" size={11} />查看快照并继续任务</span>
                   </div>
                 </button>
               );
@@ -846,7 +846,7 @@ function NewCapsuleDialog({
 
   const sourceOptions = useMemo(() => {
     const opts: { value: string; label: string; hint?: string }[] = [
-      { value: "", label: draft.preloaded_context ? "沿用已打包现场" : "不附带代码现场（免仓库提单 / 纯文本）" },
+      { value: "", label: draft.preloaded_context ? "保留已附内容" : "不附带代码" },
     ];
     for (const t of localTasks) {
       if (t.scratch || t.archived_at) continue;
@@ -855,14 +855,14 @@ function NewCapsuleDialog({
       opts.push({
         value: `task:${t.id}`,
         label: `任务：${t.title}`,
-        hint: proj ? `${proj.name} · 采集任务上下文${proj.local_path ? " + 分支/提交/Diff" : "（免仓库）"}` : "采集任务上下文",
+        hint: proj ? `${proj.name} · 附上任务进度${proj.local_path ? "和代码改动" : ""}` : "附上任务进度",
       });
     }
     for (const p of localProjects) {
       opts.push({
         value: `project:${p.id}`,
         label: `项目：${p.name}`,
-        hint: p.local_path ? "采集主检出分支、最近提交与未提交改动" : "免仓库团队项目（仅附带项目信息）",
+        hint: p.local_path ? "附上当前分支、最近提交和未提交改动" : "仅附项目信息",
       });
     }
     return opts;
@@ -940,14 +940,14 @@ function NewCapsuleDialog({
         task_title: taskTitle,
         context: effectiveContext,
       });
-      toast("本机现场胶囊已保存", title.trim(), "success");
+      toast("已保存本机快照", title.trim(), "success");
       return;
     }
 
     const toPool = to === POOL_SENTINEL;
     if (!toPool && !to) return;
     if (!hubProjectId) {
-      toast("请选择所属团队项目", "发起团队协作胶囊或提单前需先选择所属项目", "warn");
+      toast("请先选择团队项目", undefined, "warn");
       return;
     }
     setSending(true);
@@ -967,7 +967,7 @@ function NewCapsuleDialog({
       }
       toast(
         toPool ? "已提交到项目待认领池" : "胶囊已发出",
-        effectiveContext ? `${title.trim()}（已附带结构化现场）` : title.trim(),
+        effectiveContext ? `${title.trim()}（已附任务进度）` : title.trim(),
         "success",
       );
       onSentHub(toPool ? "pool" : "outbox");
@@ -987,14 +987,14 @@ function NewCapsuleDialog({
 
   return (
     <Dialog
-      title={targetMode === "team" ? "提单 / 发起协作胶囊" : "打包本机现场胶囊"}
+      title={targetMode === "team" ? "提单或发送胶囊" : "新建本机快照"}
       wide
       onClose={onClose}
       actions={
         <>
           <button className="btn" onClick={onClose}>取消</button>
           <button className="btn primary" disabled={!canSubmit} onClick={submit}>
-            {sending ? "发送中…" : targetMode === "team" ? (toPool ? "提交到待认领池" : effectiveContext ? "打包现场并发出" : "发出") : "保存结构化快照"}
+            {sending ? "发送中…" : targetMode === "team" ? (toPool ? "提交到待认领池" : effectiveContext ? "附上进度并发送" : "发送胶囊") : "保存快照"}
           </button>
         </>
       }
@@ -1002,8 +1002,8 @@ function NewCapsuleDialog({
       {connected && (
         <div className="row-flex" style={{ marginBottom: 10 }}>
           <div className="seg">
-            <button className={targetMode === "team" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("team"); }}>团队提单 / 发给同事（#H）</button>
-            <button className={targetMode === "local" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("local"); }}>仅存本机快照（#L）</button>
+            <button className={targetMode === "team" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("team"); }}>发送到团队</button>
+            <button className={targetMode === "local" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("local"); }}>仅存本机</button>
           </div>
         </div>
       )}
@@ -1011,14 +1011,14 @@ function NewCapsuleDialog({
       {targetMode === "team" && hubProjects.length === 0 && (
         <div className="banner warn" style={{ marginBottom: 10 }}>
           <Icon name="alert" />
-          <span className="banner-t">当前团队暂无可用项目，请先由管理员在「团队 → 项目」中新建项目，或切换为「仅存本机快照（#L）」。</span>
+          <span className="banner-t">请联系管理员创建团队项目，或改为保存本机快照。</span>
         </div>
       )}
 
       <div className={targetMode === "team" ? "cap-form-row" : ""}>
         {targetMode === "team" && hubProjects.length > 0 && (
           <div className="field">
-            所属团队项目（必选，免本地仓库可选）
+            团队项目（必选）
             <Select
               block
               label="所属团队项目"
@@ -1043,9 +1043,9 @@ function NewCapsuleDialog({
               label="指派对象"
               value={to}
               onChange={setTo}
-              placeholder="选择待认领池或具体成员"
+              placeholder="选择接收人或待认领池"
               options={[
-                ...(hubProjects.length > 0 ? [{ value: POOL_SENTINEL, label: "项目待认领池（不指定人，由研发认领）" }] : []),
+                ...(hubProjects.length > 0 ? [{ value: POOL_SENTINEL, label: "待认领池（由成员认领）" }] : []),
                 ...contacts.map((u) => ({ value: u.id, label: `${u.display_name}（@${u.username}）` })),
               ]}
             />
@@ -1066,20 +1066,20 @@ function NewCapsuleDialog({
 
       <label className="field">
         标题
-        <input className="input" value={title} onChange={(e) => { setTitle(e.target.value); setTitleTouched(true); }} placeholder="简明说明交接目标，如：接力修复登录鉴权超时" />
+        <input className="input" value={title} onChange={(e) => { setTitle(e.target.value); setTitleTouched(true); }} placeholder="例如：修复登录超时" />
       </label>
       <label className="field">
-        交接说明（需要继续做什么、验收点或注意事项）
-        <textarea className="input" rows={3} value={body} onChange={(e) => setBody(e.target.value)} placeholder="补充接力诉求；项目、分支、提交、改动文件与任务进展会自动打包在下方现场卡片中" />
+        交接说明
+        <textarea className="input" rows={3} value={body} onChange={(e) => setBody(e.target.value)} placeholder="说明下一步、验收标准或注意事项" />
       </label>
 
-      {collecting && <div className="cap-loading"><span className="spin" />正在采集项目、分支、最近提交、改动 Diff 与任务上下文…</div>}
+      {collecting && <div className="cap-loading"><span className="spin" />正在整理项目改动和任务进度…</div>}
       {collectErr && <div className="banner warn"><Icon name="alert" />现场采集失败：{collectErr}</div>}
 
       {effectiveContext && (
         <div className="cap-preview-box">
           <div className="row-flex">
-            <span className="small muted">将自动附带以下结构化现场（敏感文件如 .env / 密钥内容已自动跳过）：</span>
+            <span className="small muted">将附上以下内容，已跳过识别出的敏感文件。</span>
             <div className="spacer" />
             {context?.diff?.has_summary && (
               <label className="chip small">
@@ -1157,7 +1157,7 @@ function RestorePanel({
           preview.prompt,
         );
         await actions.refresh();
-        toast(`已恢复 #${tagPrefix}-${capsuleNo} 现场并派活`, preview.plan.note, "success", d.task.id);
+        toast(`已恢复 #${tagPrefix}-${capsuleNo} 并启动任务`, preview.plan.note, "success", d.task.id);
         onClose();
         actions.go({ kind: "task", id: d.task.id });
       } else {
@@ -1182,7 +1182,7 @@ function RestorePanel({
     <div className="cap-restore-box">
       <div className="cap-restore-h">
         <Icon name="spark" size={15} />
-        <b>{targetHasRepo ? "一键恢复现场继续派活" : "一键接续分析与派活"}</b>
+        <b>{targetHasRepo ? "恢复任务" : "继续分析"}</b>
         <div className="spacer" />
         {context?.git?.branch && targetProject && targetHasRepo && (
           <label className="chip small">
@@ -1196,23 +1196,23 @@ function RestorePanel({
             {targetHasRepo ? (
               <>
                 将在本机项目 <b>{targetProject.name}</b> 创建隔离工作区
-                {context?.git?.branch ? <>（优先定位 <code>{context.git.branch}</code>，不改动当前主检出）</> : "（基于当前 HEAD）"}
-                ，自动载入结构化现场上下文并接续派活。
+                {context?.git?.branch ? <>（优先定位 <code>{context.git.branch}</code>，不影响当前目录）</> : "（基于当前版本）"}
+                ，并根据胶囊内容继续任务。
               </>
             ) : (
               <>
-                将在本机空工作区关联中心项目 <b>{targetProject.name}</b> 继续分析（免本地 Git 仓库，Agent 将结合共享知识库、飞书与 Apifox 粗定位；开发人员如需改代码可按需绑定本地目录）。
+                将参考 <b>{targetProject.name}</b> 的共享资料继续分析，修改代码前需绑定本地目录。
               </>
             )}
           </p>
           <div className="row-flex">
             <button className="btn primary small" disabled={restoring !== null} onClick={() => restoreAndContinue("direct")}>
               {restoring === "direct" ? <span className="spin" /> : <Icon name="relay" size={14} />}
-              {targetHasRepo ? "一键恢复并立即派活" : "在空工作区立即派活"}
+              {targetHasRepo ? "恢复并启动任务" : "开始分析"}
             </button>
             <button className="btn small" disabled={restoring !== null} onClick={() => restoreAndContinue("edit")}>
               {restoring === "edit" ? <span className="spin" /> : <Icon name="compose" size={14} />}
-              带入派活页微调…
+              编辑后再启动…
             </button>
             {localProjectOptions.length > 1 && (
               <div className="cap-proj-pick">
@@ -1227,7 +1227,7 @@ function RestorePanel({
           {localProjectOptions.length > 0 && (
             <Select label="选择项目" value={manualProjectId} onChange={setManualProjectId} placeholder="选择已有项目…" options={localProjectOptions} />
           )}
-          <button className="btn small" onClick={onBindProject}><Icon name="folder" size={14} />绑定本地目录（开发可选）…</button>
+          <button className="btn small" onClick={onBindProject}><Icon name="folder" size={14} />绑定本地目录…</button>
         </div>
       )}
     </div>
@@ -1268,7 +1268,7 @@ function LocalCapsuleView({
           className="btn small"
           onClick={() => {
             const md = formatCapsuleMarkdown(`#L-${c.no}`, c.title, c.body, c.context);
-            navigator.clipboard.writeText(md).then(() => toast("已复制结构化 Markdown", "可直接粘贴发给同事或用于外部协作", "success")).catch(toastError);
+            navigator.clipboard.writeText(md).then(() => toast("已复制 Markdown", "可直接发给同事", "success")).catch(toastError);
           }}
         >
           <Icon name="copy" size={13} />复制 Markdown
@@ -1370,7 +1370,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   const setStatus = async (status: string) => {
     let note: string | undefined;
     if (status === "done" && c.source_kind && c.source_kind !== "manual") {
-      const input = await promptDialog("完成说明（可选，开启回写时将同步到飞书多维表）", "");
+      const input = await promptDialog("完成说明（可选，开启回写后同步到飞书）", "");
       if (input === null) return;
       if (input.trim()) note = input.trim();
     }
@@ -1400,7 +1400,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       toast(
         `已认领 #H-${c.no}`,
         unboundAssignee
-          ? "已回写飞书状态，但尚未绑定团队飞书身份，未填入负责人（请前往「团队 → 飞书」或「设置 → 飞书绑定」绑定）"
+          ? "已更新飞书状态，请绑定团队飞书账号后再填写负责人"
           : wb?.attempted && wb?.ok
             ? "已回写飞书负责人与状态"
             : c.title,
@@ -1448,7 +1448,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
 
   const distillToKb = async () => {
     if (!spaceId || distilling) return;
-    const summary = await promptDialog("沉淀为项目知识词条（可选补充排障结论/根因）", "");
+    const summary = await promptDialog("保存到项目知识库（可补充原因和解决方法）", "");
     if (summary === null) return;
     setDistilling(true);
     try {
@@ -1459,7 +1459,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
         spaceId,
       );
       await api.hubKbPull(spaceId, c.project_id ?? null).catch(() => {});
-      toast("已沉淀至项目共享知识库", res?.entry?.path ?? `@capsules/H-${c.no}.md`, "success");
+      toast("已保存到项目知识库", res?.entry?.path ?? `@capsules/H-${c.no}.md`, "success");
       load();
     } catch (e) {
       toastError(e, "沉淀知识词条失败");
@@ -1493,7 +1493,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
           className="btn small"
           onClick={() => {
             const md = formatCapsuleMarkdown(`#H-${c.no}`, c.title, c.body, c.context ?? null);
-            navigator.clipboard.writeText(md).then(() => toast("已复制结构化 Markdown", undefined, "success")).catch(toastError);
+            navigator.clipboard.writeText(md).then(() => toast("已复制 Markdown", undefined, "success")).catch(toastError);
           }}
         >
           <Icon name="copy" size={13} />复制 Markdown
@@ -1503,7 +1503,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       {meta?.assignee_unbound && meta.assignee_name && (
         <div className="banner warn">
           <Icon name="alert" />
-          飞书源头原指派人「{meta.assignee_name}」尚未在团队中心绑定飞书或不在本项目成员列表中，已暂落待认领池防止漏单；认领前请确认是否与原指派人冲突。
+          原负责人「{meta.assignee_name}」未绑定飞书或不在本项目中，认领前请先确认分工。
         </div>
       )}
 

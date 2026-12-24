@@ -121,7 +121,7 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
 
   return (
     <section className="lmap" aria-label="链路">
-      <div className="lmap-top"><b>链路</b>{pick ? <button className="link" onClick={() => onPick(null)}>显示全部</button> : <span className="lm-key"><i />执行<i className="meta" />只同步状态</span>}</div>
+      <div className="lmap-top"><b>任务分布</b>{pick ? <button className="link" onClick={() => onPick(null)}>显示全部</button> : <span className="lm-key"><i />执行<i className="meta" />只同步状态</span>}</div>
       <div className="lmap-box" ref={box} style={{ height: H * scale + 21 }}>
         <div className="lmap-stage" style={{ width: W, height: H, transform: `translateX(-50%) scale(${scale})` }}>
           <svg width={W} height={H} aria-hidden="true">
@@ -130,12 +130,12 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
           <div className="lm-comets" ref={layer} aria-hidden="true" />
 
           <div className={"lm-node" + dim(!pick || litDev(localId))} style={at(0, cy, L, 46)}>
-            <Avatar name={me} /><span className="lm-t"><b>{me}</b><small className={asking ? "warn" : ""}>{asking ? `${asking} 件等你处理` : running ? "已派活" : "随时可派活"}</small></span>
+            <Avatar name={me} /><span className="lm-t"><b>{me}</b><small className={asking ? "warn" : ""}>{asking ? `${asking} 件等你处理` : running ? "任务进行中" : "可新建任务"}</small></span>
           </div>
 
           <div className={"lm-card" + (running ? " run" : "") + (pick?.id === localId ? " pin" : "") + dim(litDev(localId))} style={{ left: CX, top: cardY, width: CW, height: cardH }}>
             <button className="lm-dev" aria-pressed={pick?.id === localId} title="只看本机执行的任务" onClick={() => localId && toggle("device", localId)}>
-              <span className="lm-ic"><Icon name="device" size={18} /></span><span className="lm-t"><b>{(localId && devices[localId]) || "本机"}</b><small>本机 · 代码与会话都留在这里</small></span>
+              <span className="lm-ic"><Icon name="device" size={18} /></span><span className="lm-t"><b>{(localId && devices[localId]) || "本机"}</b><small>代码和会话保留在本机</small></span>
             </button>
             <div className="lm-agent"><span className="lm-beat"><Icon name="terminal" size={14} /></span><b>{agentLabel}</b><small>{model}</small><em>{running ? `${running} 个执行中` : asking ? "等待确认" : "空闲"}</em></div>
             {rows.map((t) => {
@@ -161,7 +161,7 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
           {allP.length > P.length && <span className="lm-more" style={{ left: RX, width: RW, top: pY(P.length - 1) + 22 }}>还有 {allP.length - P.length} 个项目</span>}
 
           <button className={"lm-node" + (hubOn ? "" : " ghost") + dim(!pick)} style={at(HUB - NW / 2, ly, NW, 46)} onClick={() => actions.go({ kind: "team", connect: !hubOn })}>
-            <Icon name="team" size={17} /><span className="lm-t"><b>{hubOn && hub?.name ? hub.name : "团队中心"}</b><small>{hubOn ? "已连接" : "加入或部署团队"}</small></span>
+            <Icon name="team" size={17} /><span className="lm-t"><b>{hubOn && hub?.name ? hub.name : "团队中心"}</b><small>{hubOn ? "已连接" : "创建或加入团队"}</small></span>
           </button>
           <button className={"lm-node" + (syncOn ? "" : " ghost") + (sync?.last_error ? " bad" : "") + dim(!pick || pick.kind === "device")} style={at(SYNC - NW / 2, ly, NW, 46)} onClick={() => actions.go({ kind: "settings", pane: "sync" })}>
             <Icon name="refresh" size={16} /><span className="lm-t"><b>同步仓</b><small>{!syncOn ? "未启用，去设置" : sync?.last_error ? "上次同步失败" : sync?.last_ok_at ? `${new Date(sync.last_ok_at).toTimeString().slice(0, 5)} 已同步` : "等待首次同步"}</small></span>

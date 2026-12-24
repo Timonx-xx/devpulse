@@ -225,7 +225,7 @@ test("默认简化视图：只露开关+大白话+天数选择+折叠摘要，�
 
   // 1) 开关 + 一句大白话副文案，底部长说明已删除
   expect(text).toContain("开启会话自动归档");
-  expect(text).toContain("闲置超过 7 天的已完成会话自动收起，代码分支保留、随时可恢复；有未提交改动或进行中的不会动");
+  expect(text).toContain("已完成的会话闲置满 7 天后自动归档，保留分支，有未提交改动时跳过。");
   expect(group.querySelector(".fg-note")).toBeNull();
 
   // 2) 天数选择在默认视图可见，切换天数后大白话天数同步更新
@@ -247,7 +247,7 @@ test("默认简化视图：只露开关+大白话+天数选择+折叠摘要，�
     btn14.click();
   });
   expect(mockSaveSettings).toHaveBeenCalledWith(expect.objectContaining({ auto_archive_days: 14 }));
-  expect(group.textContent).toContain("闲置超过 14 天的已完成会话自动收起，代码分支保留、随时可恢复；有未提交改动或进行中的不会动");
+  expect(group.textContent).toContain("已完成的会话闲置满 14 天后自动归档，保留分支，有未提交改动时跳过。");
 });
 
 test("展开列表去术语：只显示任务标题+项目+几天后归档+「保留」按钮，点击保留可更新列表", async () => {
@@ -354,7 +354,7 @@ test("空状态与深浅主题渲染：无候选时不展示折叠列表，切�
   });
   expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
   group = findArchiveGroup();
-  expect(group.textContent).toContain("闲置超过 7 天的已完成会话自动收起，代码分支保留、随时可恢复；有未提交改动或进行中的不会动");
+  expect(group.textContent).toContain("已完成的会话闲置满 7 天后自动归档，保留分支，有未提交改动时跳过。");
 });
 
 test("formatArchiveWhen 倒计时大白话边界覆盖", () => {
@@ -364,4 +364,16 @@ test("formatArchiveWhen 倒计时大白话边界覆盖", () => {
   expect(formatArchiveWhen({ status: "upcoming", remaining_ms: 6 * MS_HOUR })).toBe("6 小时后归档");
   expect(formatArchiveWhen({ status: "upcoming", remaining_ms: 23.8 * MS_HOUR })).toBe("1 天后归档");
   expect(formatArchiveWhen({ status: "upcoming", remaining_ms: 3 * MS_DAY })).toBe("3 天后归档");
+});
+
+test("规范设置区分两类上限，并解释超时提醒", async () => {
+  await act(async () => { root.render(<SettingsPage initial="prompt" />); });
+  const form = container.querySelector(".set-form")!;
+  expect(form.textContent).toContain("自动引用项目资料");
+  expect(form.textContent).toContain("只提醒，不停止任务");
+  expect(form.textContent).not.toMatch(/Tier|注入|档位|MCP|L[012]|熔断/);
+  for (const [label, value] of [["核心内容", "800"], ["索引", "400"]]) {
+    const input = form.querySelector<HTMLInputElement>(`input[aria-label="${label} Token 上限"]`);
+    expect(input?.value).toBe(value);
+  }
 });

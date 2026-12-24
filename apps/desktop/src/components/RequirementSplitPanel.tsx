@@ -50,7 +50,7 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
 
 const BITABLE_META: Record<string, { label: string; cls: string }> = {
   written: { label: "已写多维表", cls: "ok" },
-  readonly_fallback: { label: "多维表只读降级", cls: "warn" },
+  readonly_fallback: { label: "多维表格仅可读", cls: "warn" },
   failed: { label: "多维表写入失败", cls: "danger" },
   skipped: { label: "仅分发胶囊", cls: "muted" },
 };
@@ -297,7 +297,7 @@ export function RequirementSplitPanel({
         setRunningId(null);
         if (ev.status === "completed") {
           const curDoc = docRef.current;
-          setStreamStatus("本机只读拆解完成，正在解析标准条目…");
+          setStreamStatus("拆解完成，正在整理需求…");
           api
             .reqParseOutput(
               streamTextRef.current,
@@ -311,7 +311,7 @@ export function RequirementSplitPanel({
               setBatchTitle(`${curDoc?.source_title ?? projectName} · 需求拆解`);
               setStage("review");
               setDecomposeError(null);
-              toast("本机拆解完成", `共 ${parsed.items.length} 条待确认需求，请在人工确认闸核对后落库分发`, "success");
+              toast("本机拆解完成", `请核对 ${parsed.items.length} 条需求后再分发`, "success");
             })
             .catch((e) => {
               setDecomposeError(errText(e));
@@ -332,7 +332,7 @@ export function RequirementSplitPanel({
     try {
       const picked = await open({
         multiple: false,
-        title: "选择需求文档（仅在本机读取，不上传 Hub）",
+        title: "选择本地需求文档",
         filters: [
           {
             name: "需求文档",
@@ -402,7 +402,7 @@ export function RequirementSplitPanel({
           imported = preview as ImportedRequirementDoc;
           imported.warnings = [
             ...(imported.warnings ?? []),
-            "通过团队飞书应用瞬时读取到本机（Hub 不留存原文，拆解仍在本机执行）",
+            "通过团队应用读取，团队中心不保留原文",
           ];
         } else {
           throw localErr;
@@ -433,7 +433,7 @@ export function RequirementSplitPanel({
     setStreamText("");
     setStreamReasoning("");
     streamTextRef.current = "";
-    setStreamStatus(mode === "deterministic" ? "正在本机执行结构拆解…" : "正在启动本机只读 Agent…");
+    setStreamStatus(mode === "deterministic" ? "正在按文档结构拆解…" : "正在启动 Agent…");
     setStage("decompose");
 
     try {
@@ -454,7 +454,7 @@ export function RequirementSplitPanel({
         setBatchTitle(`${doc.source_title} · 需求拆解`);
         setStage("review");
         setStreamStatus("");
-        toast("本机快速拆解完成", `共 ${res.immediate.items.length} 条待确认需求，未确认前不会落库`, "success");
+        toast("本机快速拆解完成", `请核对 ${res.immediate.items.length} 条需求后再分发`, "success");
       } else {
         setRunningId(res.run_id);
       }
@@ -512,7 +512,7 @@ export function RequirementSplitPanel({
       const merged = await api.reqMergeItems(drafts, selectedIdxs);
       setDrafts(merged);
       setSelectedIdxs([]);
-      toast("已合并选中条目", `合并后剩余 ${merged.length} 条，保留全部验收标准与原文溯源`, "success");
+      toast("已合并选中条目", `剩余 ${merged.length} 条，已保留验收标准和原文出处`, "success");
     } catch (e) {
       toastError(e, "合并失败");
     }
@@ -559,10 +559,10 @@ export function RequirementSplitPanel({
     const bitableName = bitableOptions.find((b) => b.id === targetBindingId)?.label;
 
     const ok = await confirmDialog(
-      "人工确认闸 · 确认落库并分发",
+      "确认分发需求",
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <p>
-          确认将以下 <b>{cleanItems.length}</b> 条已审核需求正式落库并分发？（原文全文与本地代码不会上传至 Hub）
+          确认保存并分发这 <b>{cleanItems.length}</b> 条需求？原文全文和本地代码不会上传到团队中心。
         </p>
         <ul className="small muted" style={{ margin: "4px 0 0 18px", padding: 0 }}>
           {writeBitable && bitableName ? (
@@ -575,11 +575,11 @@ export function RequirementSplitPanel({
               协作分发：<b>{directedCnt}</b> 条定向胶囊 + <b>{poolCnt}</b> 条进入项目待认领池
             </li>
           ) : (
-            <li>个人模式：落库到本机需求拆解批次，可逐条一键转任务并同步状态回写</li>
+            <li>需求将保存在本机，可逐条转为任务</li>
           )}
         </ul>
       </div>,
-      { okText: "确认落库并分发" },
+      { okText: "确认分发" },
     );
     if (!ok) return;
 
@@ -602,7 +602,7 @@ export function RequirementSplitPanel({
         setStage("dispatched");
         setPanelTab("batches");
         toast(
-          "需求已确认落库并分发",
+          "需求已分发",
           `共 ${res.summary.total} 条：定向 ${res.summary.directed} · 待认领池 ${res.summary.pool} · 多维表写入 ${res.summary.bitable_written}`,
           "success",
         );
@@ -628,11 +628,11 @@ export function RequirementSplitPanel({
         });
         setStage("dispatched");
         setPanelTab("batches");
-        toast("已确认落库本机需求批次", `共 ${batch.items.length} 条${written ? `，已写入多维表 ${written} 条` : ""}`, "success");
+        toast("需求已保存到本机", `共 ${batch.items.length} 条${written ? `，已写入多维表 ${written} 条` : ""}`, "success");
       }
       await loadBatches();
     } catch (e) {
-      toastError(e, "确认落库并分发失败");
+      toastError(e, "分发需求失败");
     } finally {
       setConfirming(false);
     }
@@ -691,10 +691,10 @@ export function RequirementSplitPanel({
   const stageIdx = stage === "import" ? 0 : stage === "decompose" ? 1 : stage === "review" ? 2 : 4;
   const steps = [
     { key: "import", label: "① 导入文档" },
-    { key: "decompose", label: "② 本机只读拆解" },
-    { key: "review", label: "③ 人工确认闸" },
+    { key: "decompose", label: "② 拆解需求" },
+    { key: "review", label: "③ 核对草稿" },
     { key: "dispatch", label: "④ 写多维表 & 分发" },
-    { key: "track", label: "⑤ 状态与回写" },
+    { key: "track", label: "⑤ 跟踪进度" },
   ];
 
   const availableAgentOptions = useMemo(() => {
@@ -721,8 +721,8 @@ export function RequirementSplitPanel({
           })}
         </div>
         <div className="req-top-right">
-          <span className="pill req-privacy-pill" title="需求导入与 Agent 拆解均在本机只读执行，原文与代码绝不上传 Hub">
-            <Icon name="shield" size={11} />本机只读 · 原文不上传 Hub
+          <span className="pill req-privacy-pill" title="在本机只读分析，不上传文档全文和代码">
+            <Icon name="shield" size={11} />本机只读分析
           </span>
           <div className="seg" role="group" aria-label="拆解视图切换">
             <button className={panelTab === "workflow" ? "on" : ""} onClick={() => setPanelTab("workflow")}>
@@ -779,7 +779,7 @@ export function RequirementSplitPanel({
                     label="已绑定飞书文档"
                     value={feishuImportChoices.some((c) => c.url === feishuUrl) ? feishuUrl : ""}
                     onChange={(v) => setFeishuUrl(v)}
-                    placeholder="从项目已绑定飞书文档快选…"
+                    placeholder="选择已绑定的文档…"
                     options={feishuImportChoices.map((c) => ({ value: c.url, label: c.label }))}
                   />
                 )}
@@ -788,7 +788,7 @@ export function RequirementSplitPanel({
                   style={{ flex: 1, minWidth: 220 }}
                   value={feishuUrl}
                   onChange={(e) => setFeishuUrl(e.target.value)}
-                  placeholder="粘贴飞书云文档 / 知识库 / 多维表链接（https://xxx.feishu.cn/docx/...）"
+                  placeholder="粘贴飞书云文档、知识库或多维表格链接"
                 />
                 <button className="btn primary small" disabled={importing || !feishuUrl.trim()} onClick={() => importFromFeishu()}>
                   <Icon name="link" size={13} />{importing ? "读取中…" : "拉取到本机"}
@@ -812,7 +812,7 @@ export function RequirementSplitPanel({
                   placeholder="粘贴 Markdown / 纯文本需求说明…"
                 />
                 <div className="row-flex">
-                  <button className="btn primary small" onClick={applyPastedDoc}>载入到本机拆解区</button>
+                  <button className="btn primary small" onClick={applyPastedDoc}>导入文本</button>
                   <button className="btn small ghost" onClick={() => setShowPaste(false)}>取消</button>
                 </div>
               </div>
@@ -821,7 +821,7 @@ export function RequirementSplitPanel({
             {doc && (
               <details className="req-doc-preview">
                 <summary>
-                  <span>原文预览（仅驻留本机，绝不上传 Hub）</span>
+                  <span>原文预览</span>
                   {doc.warnings.length > 0 && <span className="warn small"> · {doc.warnings.join("；")}</span>}
                 </summary>
                 <pre>{doc.content.slice(0, 4000)}{doc.content.length > 4000 ? "\n…（更多原文已折叠）" : ""}</pre>
@@ -833,19 +833,19 @@ export function RequirementSplitPanel({
           {doc && (
             <section className="req-card">
               <div className="req-card-head">
-                <b>② 本机只读拆解</b>
+                <b>② 拆解需求</b>
                 <div className="seg">
                   <button
                     className={decomposeMode === "agent" ? "on" : ""}
                     onClick={() => setDecomposeMode("agent")}
                   >
-                    本机 Agent 只读拆解
+                    使用本机 Agent
                   </button>
                   <button
                     className={decomposeMode === "deterministic" ? "on" : ""}
                     onClick={() => setDecomposeMode("deterministic")}
                   >
-                    快速结构拆解（免 Agent）
+                    按文档结构拆解
                   </button>
                 </div>
                 {detectedEnds.length > 0 && (
@@ -901,7 +901,7 @@ export function RequirementSplitPanel({
                   </button>
                 ) : (
                   <button className="btn primary small" onClick={() => startDecompose()}>
-                    <Icon name="spark" size={13} />{drafts.length > 0 ? "重新只读拆解" : "开始本机只读拆解"}
+                    <Icon name="spark" size={13} />{drafts.length > 0 ? "重新拆解" : "开始拆解"}
                   </button>
                 )}
               </div>
@@ -915,7 +915,7 @@ export function RequirementSplitPanel({
                       <button className="link small" onClick={reparseRawOutput}>重新解析为条目</button>
                     )}
                     {!runningId && decomposeError && (
-                      <button className="link small" onClick={() => startDecompose("deterministic")}>改用快速结构拆解</button>
+                      <button className="link small" onClick={() => startDecompose("deterministic")}>改按文档结构拆解</button>
                     )}
                   </div>
                   {decomposeError && <div className="banner warn" style={{ margin: "6px 0" }}><Icon name="alert" />{decomposeError}</div>}
@@ -927,7 +927,7 @@ export function RequirementSplitPanel({
                   )}
                   {streamText && (
                     <details open={Boolean(runningId || decomposeError)}>
-                      <summary className="muted small">本机 Agent 原始输出（{streamText.length} 字）</summary>
+                      <summary className="muted small">Agent 输出</summary>
                       <pre className="req-stream-pre">{streamText}</pre>
                     </details>
                   )}
@@ -942,7 +942,7 @@ export function RequirementSplitPanel({
               <div className="banner warn" style={{ marginBottom: 10 }}>
                 <Icon name="shield" />
                 <span className="banner-t">
-                  <b>人工确认闸（未确认不落库、不写飞书多维表、不分发胶囊）</b>：当前共 <b>{drafts.length}</b> 条草稿仅驻留本机内存，请逐条核对编号、标题、验收标准、原文溯源与建议端/模块，支持编辑、删改与多选合并。
+                  请核对 <b>{drafts.length}</b> 条草稿，确认后才会保存、写入飞书或发送胶囊。
                 </span>
               </div>
 
@@ -961,7 +961,7 @@ export function RequirementSplitPanel({
                   className="btn small"
                   disabled={selectedIdxs.length < 2}
                   onClick={mergeSelected}
-                  title="合并选中的 2 条及以上草稿，保留全部验收标准与原文溯源"
+                  title="合并后保留验收标准和原文出处"
                 >
                   <Icon name="merge" size={13} />合并选中条目 ({selectedIdxs.length})
                 </button>
@@ -975,7 +975,7 @@ export function RequirementSplitPanel({
                 <button
                   className="btn small ghost"
                   onClick={async () => {
-                    const ok = await confirmDialog("清空当前未确认草稿？", <p>草稿尚未落库，清空后需重新拆解。</p>, {
+                    const ok = await confirmDialog("清空当前未确认草稿？", <p>草稿尚未保存，清空后需重新拆解。</p>, {
                       danger: true,
                       okText: "清空草稿",
                     });
@@ -1126,7 +1126,7 @@ export function RequirementSplitPanel({
                           />
                         </label>
                         <label className="req-field">
-                          <span>原文溯源（摘录 + 定位）</span>
+                          <span>原文出处</span>
                           <input
                             className="input"
                             style={{ marginBottom: 4 }}
@@ -1203,7 +1203,7 @@ export function RequirementSplitPanel({
                             ))}
                           </select>
                         ) : (
-                          <span className="muted small">当前项目尚未绑定飞书多维表（将仅分发胶囊 / 本机落库）</span>
+                          <span className="muted small">未绑定多维表格，仅在 DevPulse 中保存或分发</span>
                         )
                       )}
                     </div>
@@ -1215,7 +1215,7 @@ export function RequirementSplitPanel({
                         checked={writebackEnabled}
                         onChange={(e) => setWritebackEnabled(e.target.checked)}
                       />
-                      认领 / 接手 / 完成后自动回写飞书多维表状态（处理中 / 待验收）
+                      认领、接手或完成后自动更新飞书状态
                     </label>
                   )}
                 </div>
@@ -1227,7 +1227,7 @@ export function RequirementSplitPanel({
                     onClick={confirmAndDispatch}
                   >
                     <Icon name="checkCircle" size={14} />
-                    {confirming ? "正在写入与分发…" : `确认落库并分发（${drafts.length} 条）`}
+                    {confirming ? "正在写入与分发…" : `确认分发（${drafts.length} 条）`}
                   </button>
                 </div>
               </div>
@@ -1262,8 +1262,8 @@ export function RequirementSplitPanel({
           <div className="req-batch-bar">
             <span className="muted small">
               {isTeam
-                ? "实时关联 Hub 协作胶囊与待认领池状态，认领 / 接手 / 完成后自动回写飞书多维表"
-                : "本机已确认落库的需求拆解批次，支持一键转任务与状态回写"}
+                ? "查看团队认领和处理进度，开启回写后自动更新飞书状态"
+                : "查看本机已确认的需求，可逐条转为任务"}
             </span>
             <div className="spacer" />
             <button className="btn small" disabled={loadingBatches} onClick={loadBatches}>
@@ -1278,8 +1278,8 @@ export function RequirementSplitPanel({
             hubBatches.length === 0 ? (
               <div className="empty">
                 <Icon name="file" size={24} className="empty-i" />
-                <span>暂无已确认分发的需求批次</span>
-                <span className="muted small">导入本地文件或飞书文档，在本机只读拆解并通过人工确认闸后即可在此追踪全流程状态。</span>
+                <span>暂无已分发的需求</span>
+                <span className="muted small">导入文档并确认分发后，可在这里跟踪进度。</span>
               </div>
             ) : (
               <div className="req-batches">
@@ -1355,7 +1355,7 @@ export function RequirementSplitPanel({
                                     disabled={retryingItemId === it.id}
                                     onClick={() => retryHubWriteback(it)}
                                   >
-                                    {retryingItemId === it.id ? "回写中…" : "同步回写"}
+                                    {retryingItemId === it.id ? "回写中…" : "重试同步"}
                                   </button>
                                 )}
                               </div>
@@ -1371,8 +1371,8 @@ export function RequirementSplitPanel({
           ) : localBatches.length === 0 ? (
             <div className="empty">
               <Icon name="file" size={24} className="empty-i" />
-              <span>暂无已确认的本机需求拆解批次</span>
-              <span className="muted small">点击上方「新建拆解」导入需求文档并在本机只读拆解。</span>
+              <span>暂无已保存的需求</span>
+              <span className="muted small">点击「新建拆解」导入需求文档。</span>
             </div>
           ) : (
             <div className="req-batches">

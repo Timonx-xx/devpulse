@@ -20,8 +20,8 @@ const MODE_LABEL: Record<string, string> = {
 
 const PROFILE_LABEL: Record<string, string> = {
   locate: "只读定位",
-  small_edit: "明确小改",
-  standard_edit: "常规改码",
+  small_edit: "小幅修改",
+  standard_edit: "常规开发",
   knowledge_qa: "知识问答",
   requirement_split: "需求拆解",
 };
@@ -29,8 +29,8 @@ const PROFILE_LABEL: Record<string, string> = {
 const PROFILE_OPTIONS: { value: "auto" | TaskProfile; label: string }[] = [
   { value: "auto", label: "自动识别" },
   { value: "locate", label: "只读定位" },
-  { value: "small_edit", label: "明确小改" },
-  { value: "standard_edit", label: "常规改码" },
+  { value: "small_edit", label: "小幅修改" },
+  { value: "standard_edit", label: "常规开发" },
   { value: "knowledge_qa", label: "知识问答" },
 ];
 
@@ -193,8 +193,8 @@ export function KbContextBill({
 
   const summaryText =
     manifest.injected_count > 0
-      ? `已按需准备项目知识 · 约 ${formatTokenBrief(manifest.injected_tokens)} token`
-      : "未预载知识，Agent 需要时自己查";
+      ? `已添加项目资料 · 约 ${formatTokenBrief(manifest.injected_tokens)} token`
+      : "需要时再查阅项目资料";
 
   return (
     <div className={"kb-bill" + (compact ? " compact" : "") + (open ? " open" : "")}>
@@ -219,7 +219,7 @@ export function KbContextBill({
             </span>
           )}
           {isOverridden && profileText && (
-            <span className="kb-badge mute" title="已手动指定知识加载档位">
+            <span className="kb-badge mute" title="已手动选择任务类型">
               手动·{profileText}
             </span>
           )}
@@ -246,7 +246,7 @@ export function KbContextBill({
             </span>
             {(sysTok > 0 || hasProfileInfo) && <span>系统指令约 {sysTok.toLocaleString()} token</span>}
             {(toolTok > 0 || hasProfileInfo) && (
-              <span>{toolTok > 0 ? `外置工具说明约 ${toolTok.toLocaleString()} token` : "未挂载外置工具（0 token）"}</span>
+              <span>{toolTok > 0 ? `外置工具说明约 ${toolTok.toLocaleString()} token` : "未使用外部工具"}</span>
             )}
             {nonCachedActual !== null && (
               <span className="accent">
@@ -255,12 +255,12 @@ export function KbContextBill({
             )}
             {dedupSaved > 0 && (
               <span className="ok">
-                Agent 原生已读 {dedupPaths.join("、")}，避免重复发送约 {dedupSaved.toLocaleString()} token
+                Agent 已读取 {dedupPaths.join("、")}，避免重复发送约 {dedupSaved.toLocaleString()} token
               </span>
             )}
             {hasProfileInfo && (
               <span>
-                当前策略：{profileText}
+                任务类型：{profileText}
                 {isOverridden ? "（手动指定）" : "（自动识别）"}
               </span>
             )}
@@ -312,7 +312,7 @@ export function KbContextBill({
               })}
             </div>
           ) : (
-            <div className="muted small">当前未预载知识文档，Agent 会直接看代码并在需要时自行查阅。</div>
+            <div className="muted small">Agent 会先查看代码，需要时再查阅文档。</div>
           )}
 
           {expandedList.length > 0 && (
@@ -354,7 +354,7 @@ export function KbContextBill({
               <div className="kb-bill-picker-bar">
                 <input
                   className="input small"
-                  placeholder="搜索标题、路径或标签以手动加入…"
+                  placeholder="搜索标题、路径或标签…"
                   value={query}
                   autoFocus
                   onChange={(e) => setQuery(e.target.value)}
@@ -411,9 +411,9 @@ export function KbContextBill({
           {onChangeProfile && advancedOpen && (
             <div className="kb-bill-adv">
               <label className="kb-bill-adv-field">
-                <span className="kb-bill-adv-label">知识加载档位</span>
+                <span className="kb-bill-adv-label">任务类型</span>
                 <select
-                  aria-label="切换上下文注入档位"
+                  aria-label="选择任务类型"
                   value={taskProfileOverride ?? "auto"}
                   onChange={(e) => {
                     const v = e.target.value;
@@ -432,7 +432,7 @@ export function KbContextBill({
                   恢复自动
                 </button>
               ) : (
-                <span className="kb-bill-adv-hint">默认按任务自动识别，一般无需手动调整</span>
+                <span className="kb-bill-adv-hint">按任务类型选择参考资料</span>
               )}
             </div>
           )}

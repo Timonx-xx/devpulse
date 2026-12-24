@@ -6,7 +6,7 @@ import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
 
 const TASK_STATUS_LABEL: Record<string, string> = { active: "进行中", attention: "待处理", stopped: "已停止", done: "已完成" };
-const WORKSPACE_LABEL: Record<string, string> = { worktree: "隔离工作区", in_place: "直接改项目目录", scratch_dir: "临时目录", empty_dir: "空工作区（免仓库）" };
+const WORKSPACE_LABEL: Record<string, string> = { worktree: "隔离工作区", in_place: "直接改项目目录", scratch_dir: "临时目录", empty_dir: "未绑定仓库" };
 
 function shortHash(h?: string | null): string {
   return h ? h.slice(0, 8) : "";
@@ -53,7 +53,7 @@ export function CapsuleMetaPills({ context, projectRemote }: { context?: Capsule
         </span>
       )}
       {commits > 0 && <span className="cap-pill">{commits} 条最近提交</span>}
-      {task && (task.turns ?? 0) > 0 && <span className="cap-pill"><Icon name="spark" size={12} />{task.turns} 轮上下文</span>}
+      {task && (task.turns ?? 0) > 0 && <span className="cap-pill"><Icon name="spark" size={12} />{task.turns} 轮对话</span>}
     </div>
   );
 }
@@ -97,7 +97,7 @@ export function CapsuleContextCard({
         <div className="cap-sec">
           <div className="cap-sec-h">
             <Icon name="folder" size={14} />
-            <b>项目与分支现场</b>
+            <b>项目与分支</b>
             <div className="spacer" />
             {localProject ? (
               <span className="cap-match ok"><span className="dot dot-ok" />本机项目：{localProject.name}</span>
@@ -188,7 +188,7 @@ export function CapsuleContextCard({
         <div className="cap-sec">
           <div className="cap-sec-h">
             <Icon name="diff" size={14} />
-            <b>改动文件与 Diff 摘要</b>
+            <b>文件改动摘要</b>
             <span className="muted small mono">
               {diff.total_files} 个文件 <span className="add">+{diff.additions}</span> <span className="del">-{diff.deletions}</span>
             </span>
@@ -226,7 +226,7 @@ export function CapsuleContextCard({
                 <div className="cap-files-more">
                   {files.length > visibleFiles.length ? (
                     <button type="button" className="link small" onClick={() => setShowAllFiles(true)}>
-                      显示全部 {files.length} 个已采集文件
+                      显示全部 {files.length} 个文件
                     </button>
                   ) : null}
                   {(diff.omitted_files ?? 0) > 0 && <span className="muted small">另有 {diff.omitted_files} 个文件未列入摘要</span>}
@@ -247,7 +247,7 @@ export function CapsuleContextCard({
         <div className="cap-sec">
           <div className="cap-sec-h">
             <Icon name="spark" size={14} />
-            <b>任务上下文</b>
+            <b>任务进度</b>
             {task.status && <span className="cap-tag">{TASK_STATUS_LABEL[task.status] ?? task.status}</span>}
             {task.workspace_mode && <span className="muted small">{WORKSPACE_LABEL[task.workspace_mode] ?? task.workspace_mode}</span>}
             {(task.turns ?? 0) > 0 && <span className="muted small">· {task.turns} 轮</span>}

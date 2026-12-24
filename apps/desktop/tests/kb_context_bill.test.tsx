@@ -123,7 +123,7 @@ test("有注入知识时默认仅一行大白话，无术语与数字噪音，�
 
   // 默认折叠态：仅一行大白话，不展示档位下拉、不展示任何术语或噪音
   const collapsedText = container.textContent ?? "";
-  expect(collapsedText).toContain("已按需准备项目知识 · 约 1.1k token");
+  expect(collapsedText).toContain("已添加项目资料 · 约 1.1k token");
   expect(collapsedText).not.toMatch(FORBIDDEN_JARGON);
   expect(collapsedText).not.toContain("718");
   expect(collapsedText).not.toContain("系统指令");
@@ -141,8 +141,8 @@ test("有注入知识时默认仅一行大白话，无术语与数字噪音，�
   expect(expandedText).toContain("项目知识 3 篇（约 1,120 / 上限 1,200 token）");
   expect(expandedText).toContain("系统指令约 340 token");
   expect(expandedText).toContain("外置工具说明约 260 token");
-  expect(expandedText).toContain("Agent 原生已读 AGENTS.md，避免重复发送约 300 token");
-  expect(expandedText).toContain("当前策略：常规改码（自动识别）");
+  expect(expandedText).toContain("Agent 已读取 AGENTS.md，避免重复发送约 300 token");
+  expect(expandedText).toContain("任务类型：常规开发（自动识别）");
   expect(expandedText).toContain("开发规范");
   expect(expandedText).toContain("核心");
   expect(expandedText).toContain("参考");
@@ -159,6 +159,8 @@ test("有注入知识时默认仅一行大白话，无术语与数字噪音，�
 
   const select = container.querySelector<HTMLSelectElement>("select")!;
   expect(select).toBeTruthy();
+  expect(select.getAttribute("aria-label")).toBe("选择任务类型");
+  expect(container.textContent).not.toMatch(/注入|档位/);
   expect(select.value).toBe("auto");
   await act(async () => {
     select.value = "locate";
@@ -167,7 +169,7 @@ test("有注入知识时默认仅一行大白话，无术语与数字噪音，�
   expect(onChangeProfile).toHaveBeenCalledWith("locate");
 });
 
-test("零注入时显示「未预载知识，Agent 需要时自己查」，支持高级恢复自动与手动添加知识库文档", async () => {
+test("零注入时显示「需要时再查阅项目资料」，支持高级恢复自动与手动添加知识库文档", async () => {
   const onChangeProfile = vi.fn();
   const onChangePrefs = vi.fn();
   vi.mocked(api.kbList).mockResolvedValueOnce([
@@ -238,7 +240,7 @@ test("零注入时显示「未预载知识，Agent 需要时自己查」，支�
   });
 
   const collapsedText = container.textContent ?? "";
-  expect(collapsedText).toContain("未预载知识，Agent 需要时自己查");
+  expect(collapsedText).toContain("需要时再查阅项目资料");
   expect(collapsedText).toContain("实耗约 4.5k token");
   expect(collapsedText).toContain("手动·只读定位");
   expect(collapsedText).not.toMatch(FORBIDDEN_JARGON);
@@ -248,7 +250,7 @@ test("零注入时显示「未预载知识，Agent 需要时自己查」，支�
     container.querySelector<HTMLButtonElement>(".kb-bill-head")!.click();
   });
   const expandedText = container.textContent ?? "";
-  expect(expandedText).toContain("未挂载外置工具（0 token）");
+  expect(expandedText).toContain("未使用外部工具");
   expect(expandedText).toContain(".ai/AGENT_RULES.md");
   expect(expandedText).toContain("本轮实测非缓存输入 4,500 token");
   expect(expandedText).not.toMatch(FORBIDDEN_JARGON);
