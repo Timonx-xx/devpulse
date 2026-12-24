@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
+import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 
 export type View =
   | {
@@ -654,9 +655,14 @@ async function loadBriefs() {
 async function loadDevices() {
   try {
     const [info, sync] = await Promise.all([api.appInfo(), api.syncStatus().catch(() => null)]);
-    const self = sync?.device_name || (info.os === "macos" ? "这台 Mac" : info.os === "windows" ? "这台电脑" : "本机");
+    const osFallback = info.os === "macos" ? "这台 Mac" : info.os === "windows" ? "这台电脑" : "本机";
+    const self = resolveLocalDeviceName([sync?.device_name, info.machine_name], info.device_id, osFallback);
     const devices: Record<string, string> = { [info.device_id]: self };
-    for (const [id, d] of Object.entries(sync?.devices ?? {})) if (id !== info.device_id) devices[id] = d.name || "其他设备";
+    for (const [id, d] of Object.entries(sync?.devices ?? {})) {
+      if (id === info.device_id) continue;
+      const remoteName = cleanDeviceName(d.name, id);
+      if (remoteName) devices[id] = remoteName;
+    }
     set({ devices, deviceId: info.device_id });
   } catch {
     /* 同上 */

@@ -343,3 +343,24 @@ fn end_to_end_same_repo_merge_title_switch_and_conflict_resolution() {
     assert_eq!(lock(&a.store).get_task(&ta).unwrap().status, TaskStatus::Attention);
     assert_eq!(lock(&b.store).get_task(&ta).unwrap().status, TaskStatus::Attention);
 }
+
+#[test]
+fn device_name_avoids_bare_id_placeholder_and_normalizes_hostname() {
+    assert_eq!(normalize_hostname("TimonxdeMac-Mini.local\n").as_deref(), Some("TimonxdeMac-Mini"));
+    assert_eq!(normalize_hostname("Timonx的Mac Mini").as_deref(), Some("Timonx的Mac Mini"));
+    assert_eq!(normalize_hostname("localhost.localdomain"), None);
+    assert_eq!(normalize_hostname("   \n"), None);
+    assert!(is_bare_device_placeholder("设备 67a1e0"));
+    assert!(!is_bare_device_placeholder("书房主机"));
+
+    let mut store = Store::open_in_memory().unwrap();
+    let default_name = device_name(&store).unwrap();
+    assert!(!default_name.is_empty());
+    assert!(
+        !is_bare_device_placeholder(&default_name),
+        "默认设备名不得回退成裸 ID 占位：{default_name}"
+    );
+
+    store.meta_set(META_NAME, Some("工位主机")).unwrap();
+    assert_eq!(device_name(&store).unwrap(), "工位主机");
+}

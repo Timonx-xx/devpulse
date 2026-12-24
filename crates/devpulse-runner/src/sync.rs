@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use devpulse_core::ids::now_ms;
 use devpulse_core::sync::{
@@ -680,7 +680,92 @@ fn git_commit_tree(
 }
 
 fn device_name(s: &Store) -> Result<String> {
-    Ok(s.meta_get(META_NAME)?.unwrap_or_else(|| format!("设备 {}", short(s.device_id()))))
+    if let Some(custom) = s.meta_get(META_NAME)? {
+        let clean = clean_machine_name(&custom);
+        if !clean.is_empty() && !is_bare_device_placeholder(&clean) {
+            return Ok(clean);
+        }
+    }
+    Ok(local_machine_name().unwrap_or_else(|| "本机".into()))
+}
+
+/// 获取本机可读机器名（带进程级缓存），用于概览与同步默认名；探测失败返回 `None`。
+pub fn local_machine_name() -> Option<String> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED.get_or_init(detect_local_machine_name).clone()
+}
+
+fn detect_local_machine_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        for args in [&["--get", "ComputerName"][..], &["--get", "LocalHostName"][..]] {
+            if let Some(name) = run_name_cmd("scutil", args) {
+                return Some(name);
+            }
+        }
+        if let Some(name) = std::env::var("HOSTNAME").ok().and_then(|v| normalize_hostname(&v)) {
+            return Some(name);
+        }
+        run_name_cmd("hostname", &[])
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for key in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Some(name) = std::env::var(key).ok().and_then(|v| normalize_hostname(&v)) {
+                return Some(name);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(name) = std::fs::read_to_string("/etc/hostname").ok().and_then(|v| normalize_hostname(&v)) {
+            return Some(name);
+        }
+        if let Some(name) = std::env::var("HOSTNAME").ok().and_then(|v| normalize_hostname(&v)) {
+            return Some(name);
+        }
+        run_name_cmd("hostname", &[])
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_name_cmd(bin: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = quiet_std(&mut cmd).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    normalize_hostname(&raw)
+}
+
+fn clean_machine_name(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_string()
+}
+
+fn normalize_hostname(raw: &str) -> Option<String> {
+    let cleaned = clean_machine_name(raw);
+    let stripped = cleaned
+        .strip_suffix(".local")
+        .or_else(|| cleaned.strip_suffix(".LOCAL"))
+        .or_else(|| cleaned.strip_suffix(".localdomain"))
+        .unwrap_or(&cleaned)
+        .trim();
+    if stripped.is_empty() || stripped.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+fn is_bare_device_placeholder(name: &str) -> bool {
+    let trimmed = name.trim();
+    let suffix = trimmed
+        .strip_prefix("设备 ")
+        .or_else(|| trimmed.strip_prefix("设备"))
+        .map(str::trim);
+    suffix.is_some_and(|rest| rest.len() >= 4 && rest.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// UUIDv7 前缀是时间，取末 6 位区分设备。

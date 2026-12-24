@@ -1168,6 +1168,7 @@ export interface AppInfo {
   build_tag?: string | null;
   build_commit?: string | null;
   device_id: string;
+  machine_name?: string | null;
   data_dir: string;
   os: string;
   arch?: string;
