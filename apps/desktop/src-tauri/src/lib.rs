@@ -1922,6 +1922,104 @@ async fn git_commit_execute(
 }
 
 #[tauri::command]
+async fn git_commit_execute_batch(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    target: String,
+    mut req: commit_flow::ExecuteCommitBatchReq,
+) -> CmdResult<commit_flow::ExecuteCommitBatchResult> {
+    let ctx = resolve_target_context(&st, &target)?;
+    if req.batches.is_empty() {
+        return Err("请至少勾选一个要提交的模块批次".into());
+    }
+    {
+        let settings = st.engine.settings();
+        let s = store(&st);
+        let summary = req
+            .batches
+            .iter()
+            .map(|b| b.message.trim())
+            .filter(|m| !m.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        drift::enforce_mandatory_gate(
+            &s,
+            &settings,
+            &target,
+            &ctx.repo,
+            "pre_commit",
+            (!summary.is_empty()).then_some(summary.as_str()),
+            None,
+        )?;
+    }
+    for batch in &mut req.batches {
+        if ctx.enforced_by_team {
+            batch.generate_changelog = true;
+        }
+        if batch.task_title.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            batch.task_title = ctx.task_title.clone();
+        }
+    }
+    let project_id = ctx.project_id.clone();
+    let task_id = ctx.task_id.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        commit_flow::execute_commit_batches(
+            &ctx.repo,
+            &ctx.project_name,
+            ctx.custom_ends.as_deref(),
+            req,
+        )
+    })
+    .await
+    .map_err(err)??;
+
+    if res.kb_refreshed {
+        if let Some(ref pid) = project_id {
+            st.kb_cache.invalidate_project(pid);
+        } else {
+            st.kb_cache.invalidate_all();
+        }
+        let last_cl = res.committed.iter().rev().find_map(|c| c.changelog_path.clone());
+        let scaffolded: Vec<String> = res
+            .committed
+            .iter()
+            .flat_map(|c| c.scaffolded_files.iter().cloned())
+            .collect();
+        let _ = app.emit(
+            "dp-kb-updated",
+            json!({
+                "project_id": project_id,
+                "changelog_path": last_cl,
+                "scaffolded_files": scaffolded,
+            }),
+        );
+    }
+    if let Some(tid) = task_id {
+        let _ = app.emit(
+            "dp-event",
+            EngineEvent::DiffUpdated {
+                task_id: tid,
+                turn_id: String::new(),
+            },
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn git_workspace_split_check(
+    st: State<'_, AppState>,
+    target: String,
+) -> CmdResult<commit_flow::CommitSplitAdvice> {
+    let ctx = resolve_target_context(&st, &target)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        commit_flow::inspect_workspace_split(&ctx.repo, ctx.custom_ends.as_deref())
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
 async fn git_working_diff_file(st: State<'_, AppState>, target: String, path: String) -> CmdResult<String> {
     let repo = repo_of(&st, &target)?;
     tauri::async_runtime::spawn_blocking(move || git::working_diff_file(&repo, &path).map_err(err))
@@ -2831,6 +2929,8 @@ pub fn run() {
             git_commit_diff,
             git_commit_prepare,
             git_commit_execute,
+            git_commit_execute_batch,
+            git_workspace_split_check,
             git_working_diff_file,
             git_push_info,
             git_safe_push,

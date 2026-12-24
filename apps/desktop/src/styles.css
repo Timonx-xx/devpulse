@@ -1332,6 +1332,23 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 /* ---------- 一键提交、安全推送与双轨 Git 钩子 ---------- */
 .banner.danger { background: color-mix(in srgb, var(--danger) 12%, var(--win2)); color: color-mix(in srgb, var(--danger) 86%, var(--l1)); border: .5px solid color-mix(in srgb, var(--danger) 28%, transparent); }
 .commit-flow { display: flex; flex-direction: column; gap: 14px; }
+.commit-mode-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.commit-mode-tabs { display: inline-flex; padding: 2px; border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); }
+.commit-mode-tab { border: 0; background: transparent; color: var(--l2); font-size: 12px; padding: 4px 10px; border-radius: calc(var(--r-md) - 2px); cursor: pointer; }
+.commit-mode-tab.on { background: var(--win); color: var(--l1); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .08); }
+.commit-group { display: flex; flex-direction: column; gap: 2px; padding-bottom: 4px; border-bottom: .5px solid var(--sep); }
+.commit-group:last-child { border-bottom: 0; padding-bottom: 0; }
+.commit-group-h { display: flex; align-items: center; gap: 8px; padding: 4px 7px; font-size: 12px; color: var(--l2); background: color-mix(in srgb, var(--fill) 60%, transparent); border-radius: 5px; }
+.commit-batch-list { display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
+.commit-batch-card { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); opacity: .72; }
+.commit-batch-card.on { opacity: 1; border-color: color-mix(in srgb, var(--accent) 42%, var(--sep)); }
+.commit-batch-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.commit-batch-msg { width: 100%; font-family: var(--mono); font-size: 12px; }
+.commit-batch-cl { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.commit-batch-files { display: flex; flex-direction: column; gap: 2px; max-height: 130px; overflow-y: auto; border-top: .5px solid var(--sep); padding-top: 5px; }
+.commit-done-list { display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow-y: auto; }
+.commit-done-row-h { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.split-commit-banner { margin: 8px 14px 0; }
 .commit-sensitive-alert { padding: 10px 12px; border-radius: var(--r-md); background: color-mix(in srgb, var(--danger) 11%, var(--win2)); border: 1px solid color-mix(in srgb, var(--danger) 36%, transparent); color: var(--l1); }
 .commit-sensitive-head { display: flex; align-items: center; gap: 7px; color: var(--danger); font-size: 13px; margin-bottom: 6px; }
 .commit-sensitive-alert ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }

@@ -25,6 +25,9 @@ fn main() {
                 );
             }
             let rep = devpulse_runner::commit_flow::run_pre_commit_hook(&target);
+            if let Some(warning) = rep.cross_module_warning {
+                eprintln!("[devpulse] 提示：{warning}");
+            }
             if rep.action == "written"
                 && let Some(p) = rep.changelog_path
             {

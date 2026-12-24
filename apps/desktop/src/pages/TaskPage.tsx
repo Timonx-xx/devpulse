@@ -4,7 +4,7 @@ import { SessionInfo } from "../components/SessionInfo";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
@@ -42,6 +42,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const [compacting, setCompacting] = useState(false);
   const [kbPrefs, setKbPrefs] = useState<TaskKbPrefs>({ pinned: [], excluded: [] });
   const [kbPreviewOverride, setKbPreviewOverride] = useState<KnowledgeManifest | null>(null);
+  const [splitAdvice, setSplitAdvice] = useState<CommitSplitAdvice | null>(null);
+  const [splitCommitOpen, setSplitCommitOpen] = useState(false);
+  const [splitCheckNonce, setSplitCheckNonce] = useState(0);
   useEffect(() => { api.appInfo().then((i) => setDeviceId(i.device_id)).catch(() => {}); }, []);
 
   useEffect(() => {
@@ -83,6 +86,29 @@ export function TaskPage({ taskId }: { taskId: string }) {
       (i) => i.turn_id === lastTurn.id && i.kind === "notice" && i.payload?.type === "phase" && i.payload?.read_only === true,
     );
   }, [detail]);
+
+  const foreignNow = deviceId !== null && !!session && session.exec_device !== deviceId;
+  const canGitWorkspace = !!session && (session.workspace_mode === "worktree" || session.workspace_mode === "in_place");
+
+  // 任务完成时检查工作区未提交改动是否跨多模块或文件数超阈值（只提示不阻断）
+  useEffect(() => {
+    if (!detail || !session || running || inAnalysisPhase || foreignNow || !canGitWorkspace || detail.task.status !== "done") {
+      setSplitAdvice(null);
+      return;
+    }
+    let alive = true;
+    api
+      .gitWorkspaceSplitCheck(`task:${taskId}`)
+      .then((adv) => {
+        if (alive) setSplitAdvice(adv.should_split ? adv : null);
+      })
+      .catch(() => {
+        if (alive) setSplitAdvice(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [taskId, detail?.task.status, running, inAnalysisPhase, foreignNow, canGitWorkspace, live.diffTick, splitCheckNonce]);
 
   useEffect(() => {
     const el = scroller.current;
@@ -270,6 +296,26 @@ export function TaskPage({ taskId }: { taskId: string }) {
             </button>
           </div>
         )}
+        {splitAdvice?.should_split && !running && !foreign && (
+          <div className="banner warn small split-commit-banner" role="status">
+            <Icon name="branch" size={14} />
+            <span className="banner-t">
+              <b>建议拆分提交</b>：{splitAdvice.reason}
+            </span>
+            <button
+              className="btn small primary"
+              onClick={() => setSplitCommitOpen(true)}
+            >
+              按模块拆分提交…
+            </button>
+            <button
+              className="btn small"
+              onClick={() => setPanel("changes")}
+            >
+              查看改动
+            </button>
+          </div>
+        )}
         <div
           className="cscroll"
           ref={scroller}
@@ -299,6 +345,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 kbPreviewOverride={idx === detail.turns.length - 1 ? kbPreviewOverride : null}
                 onChangeKbPrefs={task.project_id ? handleUpdateKbPrefs : undefined}
                 onCompact={handleCompact}
+                onOpenSplitCommit={canGitWorkspace && !foreign ? () => setSplitCommitOpen(true) : undefined}
                 compacting={compacting}
                 live={live}
                 usage={detail.usage.find((u) => u.turn_id === t.id)}
@@ -312,7 +359,24 @@ export function TaskPage({ taskId }: { taskId: string }) {
         {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} inAnalysisPhase={inAnalysisPhase} />}
       </div>
       {panel === "info" && <SessionInfo detail={detail} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
-      {panel === "changes" && !foreign && <ChangesPanel detail={detail} tick={live.diffTick} onClose={() => setPanel(null)} />}
+      {panel === "changes" && !foreign && (
+        <ChangesPanel
+          detail={detail}
+          tick={live.diffTick}
+          onClose={() => setPanel(null)}
+          onWorkspaceChanged={() => setSplitCheckNonce((n) => n + 1)}
+        />
+      )}
+      {splitCommitOpen && !foreign && (
+        <CommitDialog
+          target={`task:${task.id}`}
+          taskTitle={task.title}
+          initialMode="batch"
+          onClose={() => setSplitCommitOpen(false)}
+          onCommitted={() => setSplitCheckNonce((n) => n + 1)}
+          onPushed={() => setSplitCheckNonce((n) => n + 1)}
+        />
+      )}
     </div>
   );
 }
@@ -452,6 +516,7 @@ function TurnView({
   kbPreviewOverride,
   onChangeKbPrefs,
   onCompact,
+  onOpenSplitCommit,
   compacting,
   live,
   usage,
@@ -468,6 +533,7 @@ function TurnView({
   kbPreviewOverride: KnowledgeManifest | null;
   onChangeKbPrefs?: (pinned: string[], excluded: string[], nextProfile?: TaskProfile | null) => void;
   onCompact: () => void;
+  onOpenSplitCommit?: () => void;
   compacting: boolean;
   live: ReturnType<typeof liveOf>;
 }) {
@@ -515,6 +581,7 @@ function TurnView({
             kbPreviewOverride={kbPreviewOverride}
             onChangeKbPrefs={onChangeKbPrefs}
             onCompact={onCompact}
+            onOpenSplitCommit={onOpenSplitCommit}
             compacting={compacting}
             usage={usage}
           />
@@ -652,6 +719,7 @@ function ItemView({
   kbPreviewOverride,
   onChangeKbPrefs,
   onCompact,
+  onOpenSplitCommit,
   compacting,
   usage,
 }: {
@@ -668,6 +736,7 @@ function ItemView({
   kbPreviewOverride: KnowledgeManifest | null;
   onChangeKbPrefs?: (pinned: string[], excluded: string[], nextProfile?: TaskProfile | null) => void;
   onCompact: () => void;
+  onOpenSplitCommit?: () => void;
   compacting: boolean;
   usage?: TurnUsage;
 }) {
@@ -761,6 +830,19 @@ function ItemView({
             {isLastTurn && (
               <button className="btn small primary" disabled={running || compacting} onClick={onCompact}>
                 {compacting ? "压缩中…" : "结构化压缩（重注 L0/L1）"}
+              </button>
+            )}
+          </div>
+        );
+      }
+      if (p.type === "commit_split_hint") {
+        return (
+          <div className="banner warn small" role="status">
+            <Icon name="branch" size={14} />
+            <span className="banner-t">{p.text}</span>
+            {onOpenSplitCommit && (
+              <button className="btn small primary" onClick={onOpenSplitCommit}>
+                按模块拆分提交…
               </button>
             )}
           </div>
@@ -1018,7 +1100,17 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase }: { taskId:
   );
 }
 
-function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: number; onClose: () => void }) {
+function ChangesPanel({
+  detail,
+  tick,
+  onClose,
+  onWorkspaceChanged,
+}: {
+  detail: TaskDetail;
+  tick: number;
+  onClose: () => void;
+  onWorkspaceChanged?: () => void;
+}) {
   const [files, setFiles] = useState<FileStat[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sel, setSel] = useState<string | null>(null);
@@ -1110,8 +1202,14 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
           target={target}
           taskTitle={task.title}
           onClose={() => setCommitOpen(false)}
-          onCommitted={() => load()}
-          onPushed={() => load()}
+          onCommitted={() => {
+            load();
+            onWorkspaceChanged?.();
+          }}
+          onPushed={() => {
+            load();
+            onWorkspaceChanged?.();
+          }}
         />
       )}
       {pushOpen && (

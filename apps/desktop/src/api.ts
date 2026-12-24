@@ -551,7 +551,35 @@ export interface CommitFileItem {
   sensitive_reason: string | null;
   end_id: string | null;
   end_name: string | null;
+  module_key: string;
+  module_label: string;
   selected: boolean;
+}
+export interface CommitModuleGroup {
+  key: string;
+  label: string;
+  paths: string[];
+  safe_paths: string[];
+  file_count: number;
+  additions: number;
+  deletions: number;
+  suggested_message: string;
+  end_id: string | null;
+  end_name: string | null;
+  changelog_will_generate: boolean;
+  changelog_target: string | null;
+  changelog_end_label: string;
+  changelog_skip_reason: string | null;
+}
+export interface CommitSplitAdvice {
+  should_split: boolean;
+  cross_module: boolean;
+  over_file_threshold: boolean;
+  file_count: number;
+  file_threshold: number;
+  module_count: number;
+  modules: string[];
+  reason: string | null;
 }
 export interface ChangelogPlan {
   will_generate: boolean;
@@ -581,6 +609,9 @@ export interface CommitPreview {
   head: string | null;
   files: CommitFileItem[];
   sensitive_files: CommitFileItem[];
+  groups: CommitModuleGroup[];
+  workspace_split: CommitSplitAdvice;
+  selection_split: CommitSplitAdvice;
   total_files: number;
   selected_files: number;
   total_additions: number;
@@ -612,6 +643,20 @@ export interface ExecuteCommitResult {
   changelog_path: string | null;
   changelog_skipped_reason: string | null;
   scaffolded_files: string[];
+  kb_refreshed: boolean;
+  cross_module_warning: string | null;
+  remaining_files: number;
+  push_info: PushTargetInfo;
+}
+export interface ExecuteCommitBatchReq {
+  batches: ExecuteCommitReq[];
+}
+export interface ExecuteCommitBatchResult {
+  committed: ExecuteCommitResult[];
+  failed_index: number | null;
+  failed_message: string | null;
+  failed_error: string | null;
+  remaining_files: number;
   kb_refreshed: boolean;
   push_info: PushTargetInfo;
 }
@@ -1593,6 +1638,10 @@ export const api = {
     }),
   gitCommitExecute: (target: string, req: ExecuteCommitReq) =>
     invoke<ExecuteCommitResult>("git_commit_execute", { target, req }),
+  gitCommitExecuteBatch: (target: string, req: ExecuteCommitBatchReq) =>
+    invoke<ExecuteCommitBatchResult>("git_commit_execute_batch", { target, req }),
+  gitWorkspaceSplitCheck: (target: string) =>
+    invoke<CommitSplitAdvice>("git_workspace_split_check", { target }),
   gitWorkingDiffFile: (target: string, path: string) =>
     invoke<string>("git_working_diff_file", { target, path }),
   gitPushInfo: (target: string, branch?: string | null) =>
