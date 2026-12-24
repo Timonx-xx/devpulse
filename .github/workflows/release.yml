@@ -140,10 +140,11 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $outDir = "apps/desktop/dist-release/$tag"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $exists = $true
           gh release view "$tag" --repo "${{ github.repository }}" *> $null
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
-          if ($exists) {
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "新标签没有旧版清单，将生成新清单。"
+            exit 0
+          } else {
             Write-Host "[release] Release $tag 已存在，尝试拉取已有 latest.json 以便合并多平台条目..."
             gh release download "$tag" --repo "${{ github.repository }}" --pattern "latest.json" --dir "$outDir" --clobber *> $null
             if ($LASTEXITCODE -eq 0) {
@@ -213,5 +214,6 @@ jobs:
             if ($isPre) {
               $createArgs += "--prerelease"
             }
+            else { $createArgs += "--latest" }
             gh @createArgs
           }

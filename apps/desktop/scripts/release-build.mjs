@@ -12,6 +12,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_REPO,
@@ -103,9 +104,11 @@ function main() {
 
   const versionConfig = JSON.stringify({ version });
   const isNativeWin = isWin && process.platform === "win32";
+  // 直接传递 argv，避免 Windows cmd.exe 剥掉 --config JSON 的双引号。
+  const cli = createRequire(import.meta.url).resolve("@tauri-apps/cli/tauri.js");
   const tauriArgs = isWin
     ? [
-        "tauri",
+        cli,
         "build",
         ...(isNativeWin ? [] : ["--runner", "cargo-xwin"]),
         "--target",
@@ -115,16 +118,15 @@ function main() {
         "--config",
         versionConfig,
       ]
-    : ["tauri", "build", "--bundles", "app,dmg", "--config", versionConfig];
+    : [cli, "build", "--bundles", "app,dmg", "--config", versionConfig];
 
   console.log(
     `[devpulse-release] 开始构建 ${isWin ? (isNativeWin ? "Windows 原生 (NSIS)" : "Windows 交叉编译 (NSIS)") : "macOS (app,dmg)"} · 标签 ${tag}（version=${version}）`,
   );
-  const res = spawnSync("pnpm", tauriArgs, {
+  const res = spawnSync(process.execPath, tauriArgs, {
     cwd: desktopDir,
     env,
     stdio: "inherit",
-    shell: process.platform === "win32",
   });
   if (res.status !== 0) {
     process.exit(res.status ?? 1);
@@ -151,7 +153,7 @@ function main() {
   console.log(`\n[devpulse-release] 打包与签名校验清单已就绪：${manifestPath}`);
   console.log(`[devpulse-release] 已纳入平台：${Object.keys(manifest.platforms).join(", ")}`);
   console.log("[devpulse-release] 发布到 GitHub Release 示例：");
-  console.log(`  gh release create ${tag} ${releaseOutDir}/* --repo ${repo} --prerelease --title "DevPulse ${tag}"`);
+  console.log(`  gh release create ${tag} ${releaseOutDir}/* --repo ${repo} --latest --title "DevPulse ${tag}"`);
   console.log("[devpulse-release] 产物列表：");
   for (const f of stagedFiles) {
     console.log(`  - ${f}`);
