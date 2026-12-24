@@ -457,6 +457,7 @@ pub struct Engine {
     models: Mutex<HashMap<String, Vec<catalog::ModelInfo>>>,
     acp_sessions: tokio::sync::Mutex<HashMap<String, Arc<AcpSessionHandle>>>,
     upgrading_agents: Arc<Mutex<HashSet<String>>>,
+    profile_cache: Arc<agents::discovery_cache::AgentProfileCache>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -486,6 +487,7 @@ impl Engine {
             models: Mutex::new(HashMap::new()),
             acp_sessions: tokio::sync::Mutex::new(HashMap::new()),
             upgrading_agents: Arc::new(Mutex::new(HashSet::new())),
+            profile_cache: Arc::new(agents::discovery_cache::AgentProfileCache::new()),
         });
         let weak = Arc::downgrade(&engine);
         kb_mcp.set_expand_callback(Arc::new(move |task_id, path, title, tokens| {
@@ -1033,8 +1035,92 @@ impl Engine {
     }
 
     pub async fn agents_scan(&self) -> Vec<agents::AgentDiscovery> {
+        self.agents_scan_cached(false).await
+    }
+
+    pub async fn agents_scan_cached(&self, force_refresh: bool) -> Vec<agents::AgentDiscovery> {
         let configs = self.agents_list();
-        agents::scan_all(configs).await
+        let (list, _) = agents::discovery_cache::scan_all_cached(&self.store, configs, force_refresh).await;
+        list
+    }
+
+    pub fn agents_discoveries_hydrated(&self) -> Option<Vec<agents::AgentDiscovery>> {
+        let st = lock(&self.store);
+        let configs = agents::load_configs(&st);
+        agents::discovery_cache::hydrate_discoveries_from_cache(&st, configs)
+    }
+
+    pub fn agent_extension_overrides_get(&self) -> agents::discovery_cache::AgentExtensionOverrides {
+        agents::discovery_cache::AgentExtensionOverrides::load(&lock(&self.store))
+    }
+
+    pub fn agent_extension_overrides_save(
+        &self,
+        agent_id: &str,
+        project_id: Option<&str>,
+        scope: agents::discovery_cache::AgentOverrideScope,
+    ) -> Result<agents::discovery_cache::AgentExtensionOverrides> {
+        let mut st = lock(&self.store);
+        let mut ov = agents::discovery_cache::AgentExtensionOverrides::load(&st);
+        ov.set_scope(agent_id, project_id, scope);
+        ov.save(&mut st).map_err(EngineError::Invalid)?;
+        self.profile_cache.invalidate_all();
+        Ok(ov)
+    }
+
+    pub fn agent_profile_context(
+        &self,
+        agent_id: &str,
+        project_id: Option<&str>,
+        local_root: Option<&Path>,
+        force_refresh: bool,
+    ) -> agents::discovery_cache::ParsedNativeContext {
+        let (driver, overrides) = {
+            let st = lock(&self.store);
+            let drv = agents::resolve_config(&st, agent_id)
+                .map(|c| c.driver)
+                .unwrap_or(DriverKind::Acp);
+            let ov = agents::discovery_cache::AgentExtensionOverrides::load(&st);
+            (drv, ov)
+        };
+        self.profile_cache
+            .get_or_scan(agent_id, driver, project_id, local_root, &overrides, force_refresh)
+    }
+
+    pub fn agent_profile_inspect(
+        &self,
+        agent_id: &str,
+        project_id: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<agents::discovery_cache::AgentNativeProfile> {
+        let local_root = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| lock(&self.store).get_project(pid).ok())
+            .and_then(|p| p.local_path)
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        Ok(self
+            .agent_profile_context(agent_id, project_id, local_root.as_deref(), force_refresh)
+            .profile)
+    }
+
+    pub fn agent_rule_preview(
+        &self,
+        agent_id: &str,
+        raw_path: &str,
+        project_id: Option<&str>,
+    ) -> Result<String> {
+        let local_root = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| lock(&self.store).get_project(pid).ok())
+            .and_then(|p| p.local_path)
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let ctx = self.agent_profile_context(agent_id, project_id, local_root.as_deref(), false);
+        agents::discovery_cache::read_sanitized_rule_preview(&ctx, raw_path)
+            .map_err(EngineError::Invalid)
     }
 
     pub fn agents_save(&self, cfg: AgentConfig) -> Result<Vec<AgentConfig>> {
@@ -1441,7 +1527,23 @@ impl Engine {
         let kb_diff_only = kb_scoped.as_ref().is_some_and(|(_, d)| *d);
         let cwd = session.cwd.clone().ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
         let cwd_path = PathBuf::from(&cwd);
-        let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(&cwd_path));
+        let parsed_native = self.agent_profile_context(&agent_cfg.id, project_id, Some(&cwd_path), false);
+        let scope_ov = self
+            .agent_extension_overrides_get()
+            .effective_for(&agent_cfg.id, project_id);
+        let native_mcps = parsed_native.native_mcps.clone();
+        let disabled_skill_paths: Vec<String> = {
+            let mut paths: Vec<String> = parsed_native
+                .profile
+                .skills
+                .iter()
+                .filter(|s| s.overridden && !s.effective_enabled && !s.raw_path.is_empty())
+                .map(|s| s.raw_path.clone())
+                .collect();
+            paths.sort();
+            paths.dedup();
+            paths
+        };
         let existing_aliases = if fresh {
             BTreeMap::new()
         } else {
@@ -1546,7 +1648,19 @@ impl Engine {
         for srv in &ro_blocked_mcps {
             merged.disable_native_servers.insert(srv.clone());
         }
-        let desired_env_fp = format!("{}|ro_block={}", merged.fingerprint, ro_blocked_mcps.join(","));
+        // ARC-03/05：按全局+项目覆盖停用指定原生 MCP（零改写 ~/.codex/config.toml）
+        for srv in &scope_ov.disabled_mcps {
+            if parsed_native.profile.mcps.iter().any(|m| m.name == *srv) {
+                merged.disable_native_servers.insert(srv.clone());
+            }
+        }
+        let desired_env_fp = format!(
+            "{}|ro_block={}|ov_mcp={}|ov_sk={}",
+            merged.fingerprint,
+            ro_blocked_mcps.join(","),
+            scope_ov.disabled_mcps.join(","),
+            disabled_skill_paths.join(","),
+        );
 
         let server = self.server().await?;
         // TS-02：只读阶段说明移出 developerInstructions，沙箱策略随 turn/start 按回合切换，
@@ -1580,8 +1694,19 @@ impl Engine {
                 "ephemeral": task.scratch,
             });
             let mcp_servers = plan.to_codex_mcp_servers();
+            let mut cfg_obj = serde_json::Map::new();
             if !mcp_servers.is_empty() {
-                p["config"] = json!({ "mcp_servers": mcp_servers });
+                cfg_obj.insert("mcp_servers".into(), Value::Object(mcp_servers));
+            }
+            if !disabled_skill_paths.is_empty() {
+                let sk_cfg: Vec<Value> = disabled_skill_paths
+                    .iter()
+                    .map(|p| json!({ "path": p, "enabled": false }))
+                    .collect();
+                cfg_obj.insert("skills".into(), json!({ "config": sk_cfg }));
+            }
+            if !cfg_obj.is_empty() {
+                p["config"] = Value::Object(cfg_obj);
             }
             if let Some(ref m) = settings.model
                 && !m.is_empty()
@@ -1617,6 +1742,11 @@ impl Engine {
                     for srv in &ro_blocked_mcps {
                         merged.disable_native_servers.insert(srv.clone());
                     }
+                    for srv in &scope_ov.disabled_mcps {
+                        if parsed_native.profile.mcps.iter().any(|m| m.name == *srv) {
+                            merged.disable_native_servers.insert(srv.clone());
+                        }
+                    }
                     let retry_params = build_codex_params(&merged);
                     server.request("thread/start", retry_params).await.map_err(|retry_err| {
                         EngineError::Invalid(format!(
@@ -1627,7 +1757,13 @@ impl Engine {
                 Err(e) => return Err(e.into()),
             },
         };
-        let final_env_fp = format!("{}|ro_block={}", merged.fingerprint, ro_blocked_mcps.join(","));
+        let final_env_fp = format!(
+            "{}|ro_block={}|ov_mcp={}|ov_sk={}",
+            merged.fingerprint,
+            ro_blocked_mcps.join(","),
+            scope_ov.disabled_mcps.join(","),
+            disabled_skill_paths.join(","),
+        );
         let connectors_mounted: Vec<String> = merged
             .mounted_names()
             .into_iter()
@@ -2393,7 +2529,25 @@ impl Engine {
             None
         };
         let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
-        let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(cwd));
+        let parsed_native = self.agent_profile_context(&agent_cfg.id, project_id, Some(cwd), false);
+        let scope_ov = self
+            .agent_extension_overrides_get()
+            .effective_for(&agent_cfg.id, project_id);
+        let native_mcps = parsed_native.native_mcps.clone();
+        let active_disabled_skills: Vec<String> = parsed_native
+            .profile
+            .skills
+            .iter()
+            .filter(|s| s.overridden && !s.effective_enabled)
+            .map(|s| s.name.clone())
+            .collect();
+        let active_disabled_mcps: Vec<String> = parsed_native
+            .profile
+            .mcps
+            .iter()
+            .filter(|m| m.overridden && !m.effective_enabled)
+            .map(|m| m.name.clone())
+            .collect();
         let existing_aliases = if fresh {
             BTreeMap::new()
         } else {
@@ -2446,8 +2600,17 @@ impl Engine {
             0,
         );
         let readonly_blocked_mcps = agents::mcp_merge::collect_readonly_blocked_native_mcps(&native_mcps);
-        let disabled_native_mcps: Vec<String> = merged.disable_native_servers.iter().cloned().collect();
-        let desired_env_fp = format!("{}|dis={}", merged.fingerprint, disabled_native_mcps.join(","));
+        let mut disabled_set: std::collections::BTreeSet<String> = merged.disable_native_servers.clone();
+        for m in &active_disabled_mcps {
+            disabled_set.insert(m.clone());
+        }
+        let disabled_native_mcps: Vec<String> = disabled_set.into_iter().collect();
+        let desired_env_fp = format!(
+            "{}|dis={}|sk={}",
+            merged.fingerprint,
+            disabled_native_mcps.join(","),
+            active_disabled_skills.join(","),
+        );
 
         // D5 修复：ACP 会话复用条件同时比较 kb_mcp_url 与 agent_env_fp，防止知识来源变更后持失效地址
         if !fresh
@@ -2468,10 +2631,11 @@ impl Engine {
         let mut extra_env: Vec<(String, String)> = Vec::new();
         // Carbon ARC-03：OpenCode 通过 OPENCODE_CONFIG_CONTENT 子进程环境变量无损停用指定原生 MCP/Skill
         if agent_cfg.id == "opencode"
-            && let Some(oc_json) = agents::mcp_merge::build_opencode_config_content(&disabled_native_mcps, &[])
+            && let Some(oc_json) = agents::mcp_merge::build_opencode_config_content(&disabled_native_mcps, &active_disabled_skills)
         {
             extra_env.push(("OPENCODE_CONFIG_CONTENT".into(), oc_json));
         }
+        let _ = scope_ov;
         let (client, mut rx) =
             acp::AcpClient::spawn(bin, &args, Some(cwd), &extra_env).await.map_err(|e| EngineError::Invalid(e.to_string()))?;
 
@@ -3048,13 +3212,29 @@ impl Engine {
         };
         let resume_session_id = if fresh { None } else { session.engine_thread_id.clone() };
         let cwd_path = PathBuf::from(&cwd);
-        let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(&cwd_path));
+        let parsed_native = self.agent_profile_context(&agent_cfg.id, project_id, Some(&cwd_path), false);
+        let native_mcps = parsed_native.native_mcps.clone();
         let mut disabled_mcp_servers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         if read_only {
             for srv in agents::mcp_merge::collect_readonly_blocked_native_mcps(&native_mcps) {
                 disabled_mcp_servers.insert(srv);
             }
         }
+        for m in parsed_native.profile.mcps.iter().filter(|m| m.overridden && !m.effective_enabled) {
+            disabled_mcp_servers.insert(m.name.clone());
+        }
+        let disabled_skills: Vec<String> = {
+            let mut list: Vec<String> = parsed_native
+                .profile
+                .skills
+                .iter()
+                .filter(|s| s.overridden && !s.effective_enabled)
+                .map(|s| s.name.clone())
+                .collect();
+            list.sort();
+            list.dedup();
+            list
+        };
         let mcp_config_json = if agent_cfg.driver == DriverKind::ClaudeStream {
             let existing_aliases = if fresh {
                 BTreeMap::new()
@@ -3134,7 +3314,7 @@ impl Engine {
             read_only,
             mcp_config_json,
             disabled_mcp_servers: disabled_mcp_servers.into_iter().collect(),
-            disabled_skills: Vec::new(),
+            disabled_skills,
             extra_env: Vec::new(),
         };
 
