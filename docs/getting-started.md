@@ -1,12 +1,12 @@
 ---
 category: guide
-tags: ["安装", "首装", "SmartScreen", "Agent", "团队中心", "飞书"]
-covers: ["README.zh-CN.md", "apps/desktop/src/pages/TeamPage.tsx", "apps/desktop/src/pages/FeishuBotSection.tsx", "apps/desktop/src/components/FeishuBindGuide.tsx"]
+tags: ["安装", "首装", "SmartScreen", "Agent", "团队中心", "飞书", "反馈", "诊断"]
+covers: ["README.zh-CN.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/PilotChecklist.tsx", "apps/desktop/src/components/FeedbackDialog.tsx", "apps/desktop/src/pages/NewTaskPage.tsx", "apps/desktop/src/pages/TeamPage.tsx", "apps/desktop/src/pages/FeishuBotSection.tsx", "apps/desktop/src/components/FeishuBindGuide.tsx"]
 ---
 
 # 首装引导
 
-按顺序做完即可开始派活。个人使用不必部署团队中心；飞书绑定放在最后。
+按顺序做完即可开始派活。首次打开应用时，新任务页顶部会自动显示 **4 步「首装就绪检查」**（Git 环境 → 执行 Agent → 项目/工作区 → 首次成功派活），卡在哪一步会直接给出中文排查建议与一键操作。个人使用不必部署团队中心；飞书绑定放在最后。
 
 ## 1. 下载并安装
 
@@ -37,20 +37,23 @@ covers: ["README.zh-CN.md", "apps/desktop/src/pages/TeamPage.tsx", "apps/desktop
 
 ## 3. 首次启动，选一个已登录的 Agent
 
-打开 DevPulse。新建任务时，在执行 Agent 下拉里选本机已经登录的一个即可。**ChatGPT、Gemini、Grok、OpenCode 都可以**，不必改成某一种。
+打开 DevPulse。新任务页会自动检查 **Git 环境** 与本机已安装的 **执行 Agent**。在执行 Agent 下拉里选本机已经登录的一个即可，**Codex（ChatGPT）、Claude Code、Gemini、Grok、OpenCode 都可以**，不必改成某一种。
 
 选之前先在终端装好并登录对应命令（装哪一个用哪一个）：
 
 | 想用 | 安装并登录 |
 | --- | --- |
-| ChatGPT | `npm i -g @openai/codex`，然后 `codex login`。登录的是 ChatGPT 账号，应用里会显示 ChatGPT。 |
+| ChatGPT（Codex） | `npm i -g @openai/codex`，然后 `codex login`。登录的是 ChatGPT 账号，应用里会显示 Codex / ChatGPT。 |
+| Claude Code | `npm i -g @anthropic-ai/claude-code`（或官方安装脚本），然后 `claude login`。 |
 | Gemini | `npm i -g @google/gemini-cli`，然后按终端提示完成 `gemini` 登录。 |
 | Grok | 安装官方 Grok CLI（Mac 可用 `brew install grok`），然后 `grok login`。 |
 | OpenCode | `npm i -g opencode-ai`（Mac 也可用 `brew install anomalyco/tap/opencode`），然后 `opencode auth login`。 |
 
 DevPulse 只调用本机这些命令，不读取、不保存你的模型密钥。
 
-装完若下拉里没有它：打开 **设置 → Agent**，点扫描。仍没有时，确认该命令在新开的终端里能直接运行（Windows 需已写入用户 PATH）。
+装完若下拉里没有它：在首装检查卡点 **重新检测**，或打开 **设置 → Agent** 点扫描并开启对应开关。Windows 刚装完 CLI 仍扫不到时，请确认该命令在新开的终端里能直接运行（已写入用户 PATH），然后重启一次 DevPulse。
+
+> 想快速验证首条任务但手头暂无仓库时，可先勾选输入框下方的 **临时会话**，发一句测试消息即可完成首装闭环。
 
 ## 4. 连接团队中心（有邀请码时）
 
@@ -102,3 +105,21 @@ DevPulse 只调用本机这些命令，不读取、不保存你的模型密钥�
 **必须先连团队中心才能写代码吗？**
 
 不用。个人空间即可派活，数据在本机。团队中心和飞书都是可选项。
+
+**新建的空仓库派活时提示无法创建隔离工作区（`invalid reference: HEAD`）。**
+
+刚 `git init` 还没有任何提交的仓库无法切出隔离 worktree。点击报错提示里的 **改用「直接改项目目录」** 即可继续，或在仓库里先做一次初始提交（`git commit --allow-empty -m "chore: init"`）。
+
+**Mac 上提示未检测到 Git 或命令行开发者工具未安装。**
+
+在终端运行 `xcode-select --install` 并点击安装完成协议确认，随后回到 DevPulse 点 **重新检测**。
+
+## 7. 遇到卡点如何反馈（自动脱敏诊断）
+
+应用内任意位置都可快速反馈问题：
+
+- 点击左侧栏底部的 **反馈与诊断**，或在 **设置 → 关于 → 反馈与诊断** 中操作；首装检查或任务失败卡片里也自带直达按钮。
+- **一键复制诊断信息**：自动汇总 DevPulse 版本、系统与架构、Git 版本、Agent 探测状态与首装漏斗进度，粘贴发给群里即可排查。
+- **打开 GitHub Issue**：自动在浏览器打开预填了版本与环境信息的 Issue 页面。
+- **隐私脱敏保证**：诊断文本会自动隐藏本机路径用户名、项目名、代码内容、对话记录、API Key / Token 及内网地址。
+- 如果误收起了首装检查，可在 **设置 → 关于** 点击 **重新检查首装环境** 随时重新展开。
