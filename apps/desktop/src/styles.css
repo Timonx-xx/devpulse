@@ -1,71 +1,56 @@
-/* DevPulse 视觉系统：深浅双主题，默认跟随系统（theme.ts 写入 data-theme）。
-   层级靠实色填充与留白，发丝线只用于分栏和列表行；强调色只用于主操作、焦点与当前分支。 */
+@import "./palette.css";
+
 :root {
-  --win: #fff; --win2: #f4f4f7; --win3: #ebebf0; --side: #eff1f1; --side-sel: rgba(0,0,0,.075);
-  --l1: rgba(0,0,0,.86); --l2: rgba(0,0,0,.56); --l3: rgba(0,0,0,.45); --l4: rgba(0,0,0,.14);
-  --sep: rgba(0,0,0,.075); --edge: rgba(0,0,0,.12);
-  --fill: rgba(0,0,0,.045); --fill2: rgba(0,0,0,.075); --fill3: rgba(0,0,0,.12);
-  --accent: #3d5bff; --accent-h: #2f4df0; --accent-fg: #2d4ae6; --accent-bg: rgba(61,91,255,.1);
-  --ok: #17864a; --warn: #b86107; --danger: #d7333f; --danger-bg: #d7333f; --dot-w: #f0922b; --dot-ok: #3bb56e;
-  --btn: #fff; --btn-ring: 0 0 0 .5px rgba(0,0,0,.14), 0 1px 1.5px rgba(0,0,0,.08);
-  --seg: rgba(0,0,0,.075); --seg-on: #fff; --field: #fff; --field-bd: rgba(0,0,0,.16);
-  --glass: rgba(249,249,251,.82); --glass-bd: rgba(0,0,0,.1); --code: #f6f7fa; --scrim: rgba(0,0,0,.22);
-  --add-fg: #127443; --del-fg: #b0232f; --add-bg: rgba(23,146,79,.1); --del-bg: rgba(215,51,63,.08);
-  --bubble: var(--accent); --bubble-fg: #fff;
-  --live: #5f6b85; --comet: #3f58d8; --comet-glow: 28%; --node: #fff; --node-bd: rgba(0,0,0,.09); --node-hover: rgba(0,0,0,.28); --line: rgba(0,0,0,.13);
-  --hub: linear-gradient(#fff, #f3f4fa); --hub-sh: 0 0 0 .5px rgba(0,0,0,.08), 0 6px 22px rgba(60,70,130,.16);
-  --av-bg: 48% 90%; --av-fg: 42% 34%; --thumb: rgba(0,0,0,.2);
-  --c1: #5b6fe0; --c2: #1f9d8a; --c3: #c98a1e; --c4: #c2569b; --c0: #a3a6b0;
-  --us-a1: #5d6ee8; --us-a2: #4aa8dc; --orange: #e07b18;
-  --us-s1: #2a78d6; --us-s2: #eb6834; --us-s3: #1baf7a; --us-s4: #eda100; --us-s5: #e87ba4; --us-s6: #008300; --us-other: #a1a1a8;
-  --lim-bg-codex: rgba(42,120,214,.14); --lim-fg-codex: #2060b0;
-  --lim-bg-agy: rgba(93,110,232,.15); --lim-fg-agy: #3c4ec9;
-  --lim-bg-claude: rgba(235,104,52,.14); --lim-fg-claude: #c24b1c;
-  --lim-bg-gemini: rgba(27,175,122,.14); --lim-fg-gemini: #128058;
-  --lim-bg-grok: rgba(0,0,0,.09); --lim-fg-grok: #26262b;
-  --g1: #4c63e6; --g2: #17924f; --g3: #c27a12; --g4: #9156d6; --g5: #d14a58; --g6: #1888a3; --g7: #8a744a;
-  --shadow: 0 0 0 .5px var(--glass-bd), 0 10px 34px rgba(20,24,50,.13), 0 2px 6px rgba(20,24,50,.06);
-  --nt-bg: radial-gradient(90% 70% at 18% 100%, #e9efff, transparent 70%), radial-gradient(80% 70% at 88% 92%, #f1eaff, transparent 70%), linear-gradient(#fff, #fafaff);
+  color-scheme: light;
+  --win: var(--canvas); --win2: var(--surface); --win3: color-mix(in srgb,var(--ink) 9%,var(--canvas));
+  --side: var(--rail); --side-sel: color-mix(in srgb,var(--primary-text) 12%,transparent);
+  --l1: var(--ink); --l2: var(--secondary); --l3: var(--quiet); --l4: var(--stroke);
+  --sep: var(--rule); --edge: var(--stroke);
+  --fill: color-mix(in srgb,var(--ink) 5%,transparent); --fill2: color-mix(in srgb,var(--ink) 8%,transparent); --fill3: color-mix(in srgb,var(--ink) 13%,transparent);
+  --accent: var(--primary); --accent-h: var(--primary-hover); --accent-fg: var(--primary-text);
+  --accent-bg: color-mix(in srgb,var(--accent-fg) 11%,transparent);
+  --ok: var(--positive); --warn: var(--caution); --danger: var(--negative); --danger-bg: #ba354d;
+  --dot-w: var(--caution); --dot-ok: var(--positive);
+  --btn: var(--raised); --btn-ring: 0 0 0 1px var(--stroke);
+  --seg: var(--fill2); --seg-on: var(--raised); --field: var(--raised); --field-bd: var(--stroke);
+  --glass: color-mix(in srgb,var(--raised) 96%,transparent); --glass-bd: var(--stroke);
+  --code: var(--editor); --scrim: rgba(10,20,40,.32);
+  --add-fg: var(--positive); --del-fg: var(--negative);
+  --add-bg: color-mix(in srgb,var(--positive) 10%,transparent); --del-bg: color-mix(in srgb,var(--negative) 10%,transparent);
+  --bubble: color-mix(in srgb,var(--primary-text) 12%,var(--canvas)); --bubble-fg: var(--ink);
+  --live: var(--information); --comet: var(--primary-text); --comet-glow: 25%;
+  --node: var(--raised); --node-bd: var(--rule); --node-hover: var(--stroke); --line: var(--stroke);
+  --hub: var(--raised); --hub-sh: var(--btn-ring); --av-bg: 55% 91%; --av-fg: 42% 34%;
+  --thumb: color-mix(in srgb,var(--quiet) 45%,transparent);
+  --c0: var(--quiet); --c1: var(--series-1); --c2: var(--series-2); --c3: var(--series-3); --c4: var(--series-5);
+  --us-a1: var(--primary-text); --us-a2: var(--aqua); --orange: var(--apricot); --us-other: var(--quiet);
+  --us-s1: var(--information); --us-s2: var(--apricot); --us-s3: var(--positive);
+  --us-s4: var(--caution); --us-s5: var(--rose); --us-s6: var(--violet);
+  --g1: var(--series-1);
+  --g2: var(--series-2);
+  --g3: var(--series-3);
+  --g4: var(--series-4);
+  --g5: var(--series-5);
+  --g6: var(--series-6);
+  --g7: var(--series-7);
+  --g8: var(--series-8);
+  --lim-fg-codex: var(--agent-codex); --lim-bg-codex: color-mix(in srgb,var(--agent-codex) 12%,transparent);
+  --lim-fg-claude: var(--agent-claude); --lim-bg-claude: color-mix(in srgb,var(--agent-claude) 12%,transparent);
+  --lim-fg-agy: var(--agent-agy); --lim-bg-agy: color-mix(in srgb,var(--agent-agy) 12%,transparent);
+  --lim-fg-gemini: var(--positive); --lim-bg-gemini: color-mix(in srgb,var(--positive) 12%,transparent);
+  --lim-fg-grok: var(--agent-grok); --lim-bg-grok: color-mix(in srgb,var(--agent-grok) 12%,transparent);
+  --shadow: 0 0 0 1px var(--stroke), 0 5px 16px rgba(11,21,39,.09);
+  --sheet: var(--shadow); --lift: var(--btn-ring); --lift-f: var(--ring);
+  --nt-bg: linear-gradient(165deg,var(--canvas) 46%,var(--surface));
   --ease: cubic-bezier(.2,0,0,1);
   --ring: 0 0 0 1px var(--accent) inset, 0 0 0 3px var(--accent-bg);
-  --lift: 0 0 0 .5px rgba(0,0,0,.12), 0 .5px 1px rgba(0,0,0,.05), 0 2px 8px rgba(10,20,50,.06); --lift-f: 0 0 0 .5px rgba(0,0,0,.18), 0 .5px 1px rgba(0,0,0,.06), 0 4px 14px rgba(10,20,50,.1);
-  --sheet: 0 0 0 .5px var(--glass-bd), 0 20px 60px rgba(10,20,50,.26), 0 6px 18px rgba(10,20,50,.1);
   --side-w: 288px; --conv-w: 728px; --bar-h: 44px; --dock-h: 120px;
   --r-sm: 7px; --r-md: 8px; --r-lg: 12px; --r-xl: 14px;
   --fs: 13px;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, Menlo, "PingFang SC", "Microsoft YaHei UI", monospace;
-  color-scheme: light;
 }
-:root[data-theme="dark"] {
-  --win: #1e1e21; --win2: #29292d; --win3: #323237; --side: #25252a; --side-sel: rgba(255,255,255,.105);
-  --l1: rgba(255,255,255,.88); --l2: rgba(255,255,255,.58); --l3: rgba(255,255,255,.44); --l4: rgba(255,255,255,.14);
-  --sep: rgba(255,255,255,.09); --edge: rgba(255,255,255,.14);
-  --fill: rgba(255,255,255,.05); --fill2: rgba(255,255,255,.085); --fill3: rgba(255,255,255,.14);
-  --accent: #4a66ff; --accent-h: #5d76ff; --accent-fg: #8fa2ff; --accent-bg: rgba(91,121,255,.16);
-  --ok: #3fcf86; --warn: #ffab3d; --danger: #ff6670; --danger-bg: #d0404b; --dot-w: #ffab3d; --dot-ok: #3fcf86;
-  --btn: rgba(255,255,255,.12); --btn-ring: 0 0 0 .5px rgba(255,255,255,.08);
-  --seg: rgba(255,255,255,.085); --seg-on: rgba(255,255,255,.22); --field: rgba(255,255,255,.06); --field-bd: rgba(255,255,255,.16);
-  --glass: rgba(44,44,48,.82); --glass-bd: rgba(255,255,255,.12); --code: #18181b; --scrim: rgba(0,0,0,.4);
-  --add-fg: #5fe0a0; --del-fg: #ff8c94; --add-bg: rgba(63,207,134,.12); --del-bg: rgba(255,102,112,.11);
-  --live: #a7b1c7; --comet: #b6c3ff; --comet-glow: 60%; --node: #323237; --node-bd: rgba(255,255,255,.08); --node-hover: rgba(255,255,255,.3); --line: rgba(255,255,255,.14);
-  --hub: linear-gradient(#3d3d45, #313138); --hub-sh: 0 0 0 .5px rgba(255,255,255,.12), 0 8px 26px rgba(0,0,0,.4);
-  --av-bg: 22% 32%; --av-fg: 45% 84%; --thumb: rgba(255,255,255,.2);
-  --c1: #7f8cf0; --c2: #22a08c; --c3: #c08a2e; --c4: #cc62a6; --c0: #7d7f88;
-  --us-a1: #8290f2; --us-a2: #72bee8; --orange: #ffab3d;
-  --us-s1: #3987e5; --us-s2: #d95926; --us-s3: #199e70; --us-s4: #c98500; --us-s5: #d55181; --us-s6: #0ca30c; --us-other: #6e6e75;
-  --lim-bg-codex: rgba(57,135,229,.22); --lim-fg-codex: #84baff;
-  --lim-bg-agy: rgba(130,144,242,.22); --lim-fg-agy: #b3bcff;
-  --lim-bg-claude: rgba(217,89,38,.22); --lim-fg-claude: #ffa07a;
-  --lim-bg-gemini: rgba(25,158,112,.22); --lim-fg-gemini: #67ddb0;
-  --lim-bg-grok: rgba(255,255,255,.12); --lim-fg-grok: #e4e4ea;
-  --g1: #7f95ff; --g2: #4cc38a; --g3: #e2a04f; --g4: #bd8cf2; --g5: #ee7c86; --g6: #4bb8cc; --g7: #b9a37c;
-  --lift: 0 0 0 .5px rgba(255,255,255,.13), 0 .5px 1px rgba(0,0,0,.3), 0 2px 8px rgba(0,0,0,.16); --lift-f: 0 0 0 .5px rgba(255,255,255,.22), 0 .5px 1px rgba(0,0,0,.34), 0 4px 14px rgba(0,0,0,.24);
-  --sheet: 0 0 0 .5px var(--glass-bd), 0 20px 60px rgba(0,0,0,.55), 0 6px 18px rgba(0,0,0,.3);
-  --shadow: 0 0 0 .5px var(--glass-bd), 0 14px 40px rgba(0,0,0,.4), 0 2px 8px rgba(0,0,0,.25);
-  --nt-bg: radial-gradient(90% 70% at 18% 100%, rgba(72,98,210,.16), transparent 70%), radial-gradient(80% 70% at 88% 92%, rgba(124,82,200,.13), transparent 70%), var(--win);
-  color-scheme: dark;
-}
+:root[data-theme="dark"] { color-scheme: dark; --av-bg: 34% 25%; --av-fg: 65% 83%; }
 html[data-os="windows"] { --fs: 14px; --r-lg: 10px; --r-xl: 12px; }
 
 * { box-sizing: border-box; }
@@ -1578,10 +1563,14 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .source-person .avatar { width: 20px; height: 20px; font-size: 11px; }
 .agent-mark, .source-mark, .project-dot { display: inline-grid; place-items: center; margin-right: 5px; vertical-align: middle; }
 .agent-mark { width: 18px; height: 16px; border-radius: 5px; font: 650 10px var(--font); color: var(--accent-fg); background: color-mix(in srgb,currentColor 11%,transparent); }
-.agent-mark[data-engine="claude"], .source-mark.requirement { color: var(--warn); }
-.agent-mark[data-engine="opencode"], [data-state="已完成"] { color: var(--ok); }
-.agent-mark[data-engine="antigravity"], .source-mark.capsule { color: var(--g4); }
-.agent-mark[data-engine="grok"] { color: var(--l1); }
+.source-mark.requirement { color: var(--warn); }
+[data-state="已完成"] { color: var(--ok); }
+.source-mark.capsule { color: var(--g4); }
+.agent-mark[data-engine="codex"] { color: var(--agent-codex); }
+.agent-mark[data-engine="claude"] { color: var(--agent-claude); }
+.agent-mark[data-engine="antigravity"] { color: var(--agent-agy); }
+.agent-mark[data-engine="grok"] { color: var(--agent-grok); }
+.agent-mark[data-engine="opencode"] { color: var(--agent-opencode); }
 .project-dot { width: 7px; height: 7px; border-radius: 50%; }
 .source-mark.feishu, [data-state="进行中"] { color: var(--accent-fg); }
 [data-state="执行失败"] { color: var(--danger); }
@@ -1615,11 +1604,11 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .snippet-head button { border: none; color: inherit; background: transparent; padding: 3px; }
 .snippet-head button:hover { color: var(--accent-fg); }
 .snippet pre { margin: 0; padding: 12px 15px; overflow: auto; line-height: 1.6; white-space: pre; max-height: 450px; }
-.snippet .hljs-keyword, .snippet .hljs-selector-tag { color: var(--g4); }
-.snippet .hljs-string, .snippet .hljs-addition { color: var(--add-fg); }
-.snippet .hljs-title, .snippet .hljs-built_in, .snippet .hljs-attr { color: var(--accent-fg); }
-.snippet .hljs-number, .snippet .hljs-literal, .snippet .hljs-variable { color: var(--warn); }
-.snippet .hljs-comment { color: var(--l2); }
+.snippet .hljs-keyword, .snippet .hljs-selector-tag { color: var(--syntax-keyword); }
+.snippet .hljs-string, .snippet .hljs-addition { color: var(--syntax-string); }
+.snippet .hljs-title, .snippet .hljs-built_in, .snippet .hljs-attr { color: var(--syntax-call); }
+.snippet .hljs-number, .snippet .hljs-literal, .snippet .hljs-variable { color: var(--syntax-number); }
+.snippet .hljs-comment { color: var(--syntax-comment); }
 .snippet .hljs-deletion { color: var(--del-fg); }
 
 .preview-trigger { display: flex; align-items: center; gap: 9px; border: 0; background: none; padding: 0; min-width: 0; text-align: left; color: inherit; }
@@ -1657,3 +1646,29 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .route-hub small { margin: 5px 0 9px; }
 .lrow > .agent-mark { width: 28px; height: 26px; font-size: 12px; }
 @media (max-width: 700px) { .route-map { padding: 12px; overflow-x: auto; } .routes { min-width: 550px; } }
+
+/* 选中、提示和任务进度共用颜色，保留文字与图形提示。 */
+.side .nav.sel, .set-nav .nav.sel, .side .row.sel .row-t, .kb-row.sel, .seg button.on { color: var(--accent-fg); }
+.side .row.sel { box-shadow: inset 2px 0 var(--accent-fg); }
+.side .sec-h { color: var(--secondary); }
+.side .row-s { line-height: 19px; }
+.side .row-s .agent-mark { width: 16px; height: 14px; font-size: 9px; }
+.side .row-s .project-dot { width: 6px; height: 6px; }
+.side .nav .icon, .kb-gh .icon { color: var(--secondary); }
+.side .nav.sel .icon, .kb-h .icon { color: var(--accent-fg); }
+.task-light[aria-label="运行中"], .thc-st.run i { background: var(--information); }
+.thc-st.run, .source-mark.feishu { color: var(--information); }
+.thread .bubble { border: 1px solid color-mix(in srgb,var(--primary-text) 17%,transparent); border-bottom-right-radius: 6px; }
+.thread .bubble::selection { background: var(--fill3); }
+.session-info { background: var(--surface); }
+.session-info h3, .session-summary header strong, .ov-sec, .set-form h2 { color: var(--ink); }
+.session-info h3::before, .session-summary header strong::before { content: ""; display: inline-block; width: 3px; height: .9em; border-radius: 2px; background: var(--primary-text); margin-right: 7px; vertical-align: -1px; }
+.session-info section:nth-of-type(2) h3::before { background: var(--violet); }
+.session-info section:last-child h3::before { background: var(--aqua); }
+.fg-card, .card, .capsule-card, .ov-card, .session-summary { border: 1px solid var(--rule); box-shadow: none; }
+.fg-card, .session-summary, .ov-card.list { background: var(--raised); }
+.capsule-card:hover, .kb-row:hover { background: var(--accent-bg); }
+.btn.primary { color: var(--contrast); box-shadow: none; }
+.tag { background: var(--accent-bg); color: var(--primary-text); }
+.kb-attrs i, .capsule-card .tag { color: var(--aqua); }
+.route-hub { background: color-mix(in srgb,var(--primary-text) 6%,var(--raised)); }
