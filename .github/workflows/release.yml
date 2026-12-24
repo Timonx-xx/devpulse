@@ -1,0 +1,217 @@
+name: Release Windows Desktop
+
+# 触发方式：
+#   1. 推送 SemVer 发布标签（例如 v0.2.29 或 v0.2.29-v2-rust.abc1234），排除历史封存标签 v1-*
+#   2. 手动 workflow_dispatch（可指定已有 tag 与 prerelease 策略）
+#
+# 必需的 GitHub Repository Secrets（由仓库管理员在 GitHub Settings -> Secrets -> Actions 手动填入，
+# 严禁将真实私钥提交到仓库或经由 Agent / 日志输出）：
+#   - TAURI_SIGNING_PRIVATE_KEY          (必需) ~/.tauri/devpulse-updater.key 的完整内容
+#   - TAURI_SIGNING_PRIVATE_KEY_PASSWORD (可选) 私钥口令；无口令私钥留空即可
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "!v1-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布标签（SemVer，例如 v0.2.29 或 v0.2.29-v2-rust.abc1234）"
+        required: true
+        type: string
+      prerelease:
+        description: "是否标记为预发布版本（auto：仅含 -alpha/-beta/-rc/-pre/-dev 时标记）"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "false"
+          - "true"
+      notes:
+        description: "可选 Release 更新说明（留空则使用默认说明）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-win-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  release-windows:
+    name: Build Windows NSIS & Publish Release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if (-not ($tag -match '^[vV]\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$')) {
+            Write-Error "无效发布标签 '$tag'：必须满足 SemVer（例如 v0.2.29 或 v0.2.29-v2-rust.abc1234）。"
+            exit 1
+          }
+
+          $preInput = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.prerelease }}" } else { "auto" }
+          $isPre = if ($preInput -eq "true") {
+            "true"
+          } elseif ($preInput -eq "false") {
+            "false"
+          } elseif ($tag -match '-(alpha|beta|rc|pre|dev)(\.|$)') {
+            "true"
+          } else {
+            "false"
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "[release] tag=$tag prerelease=$isPre repo=${{ github.repository }}"
+
+      - name: Verify signing secret placeholder
+        shell: pwsh
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if ($env:HAS_SIGNING_KEY -ne "true") {
+            Write-Error @"
+          缺少 GitHub Repository Secret：TAURI_SIGNING_PRIVATE_KEY。
+          请由仓库管理员在 GitHub -> Settings -> Secrets and variables -> Actions 中手动添加：
+            1) TAURI_SIGNING_PRIVATE_KEY          = 本地 ~/.tauri/devpulse-updater.key 原文内容
+            2) TAURI_SIGNING_PRIVATE_KEY_PASSWORD = 私钥口令（无口令可不填）
+          详见仓库 docs/build-and-release.md（私钥绝不入库，也不经手 Agent）。
+          "@
+            exit 1
+          }
+          Write-Host "[release] 已检测到 TAURI_SIGNING_PRIVATE_KEY Secret。"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: devpulse-win-release
+
+      - name: Install frontend dependencies and run pre-release checks
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      - name: Download existing latest.json if release already has other platforms
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $outDir = "apps/desktop/dist-release/$tag"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $exists = $true
+          gh release view "$tag" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            Write-Host "[release] Release $tag 已存在，尝试拉取已有 latest.json 以便合并多平台条目..."
+            gh release download "$tag" --repo "${{ github.repository }}" --pattern "latest.json" --dir "$outDir" --clobber *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "[release] 已拉取已有 latest.json，将在构建后自动合并 windows-x86_64 条目。"
+            }
+          }
+
+      - name: Build signed Windows NSIS installer and generate updater manifest
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          DEVPULSE_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          DEVPULSE_UPDATE_REPO: ${{ github.repository }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $argsList = @("scripts/release-build.mjs", "--target", "win", "--repo", "${{ github.repository }}")
+          $notes = "${{ inputs.notes }}".Trim()
+          if ($notes) {
+            $argsList += @("--notes", $notes)
+          }
+          node @argsList
+
+      - name: Verify staged release artifacts and latest.json
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $outDir = "apps/desktop/dist-release/$tag"
+          $manifestPath = Join-Path $outDir "latest.json"
+          if (-not (Test-Path $manifestPath)) {
+            Write-Error "缺少 $manifestPath"
+            exit 1
+          }
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+          if (-not $manifest.platforms."windows-x86_64".signature) {
+            Write-Error "latest.json 缺少 windows-x86_64 签名条目"
+            exit 1
+          }
+          Write-Host "[release] 已校验 latest.json（version=$($manifest.version)，平台：$($manifest.platforms.PSObject.Properties.Name -join ', ')）"
+          Get-ChildItem $outDir | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Publish or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $isPre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $outDir = "apps/desktop/dist-release/$tag"
+          $files = @(Get-ChildItem -File $outDir | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) {
+            Write-Error "发布目录为空：$outDir"
+            exit 1
+          }
+
+          gh release view "$tag" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "[release] Release $tag 已存在，覆盖上传 Windows 产物与合并后的 latest.json..."
+            gh release upload "$tag" @files --repo "${{ github.repository }}" --clobber
+          } else {
+            Write-Host "[release] 创建新 Release $tag（prerelease=$isPre）..."
+            $createArgs = @("release", "create", "$tag") + $files + @(
+              "--repo", "${{ github.repository }}",
+              "--title", "DevPulse $tag",
+              "--generate-notes"
+            )
+            if ($isPre) {
+              $createArgs += "--prerelease"
+            }
+            gh @createArgs
+          }
