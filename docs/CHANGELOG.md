@@ -1,6 +1,8 @@
 # 变更记录
 
 ## 0.2.0（v2-rust，未发布）
+- 派活提示词增加输出纪律：结论先行，日志只贴关键行，Diff 先看 `--stat`，测试只报失败项，不复述大段代码。
+- PDS 等连接器的 `tools/call` 成功结果默认限制约 2000 token；列表截断时注明总条数与缩小范围的方式，错误信息与 `tools/list` 不截断。见 [pds-mcp.md](pds-mcp.md)。
 - 全 Rust 重写：core / runner / hub / Tauri 桌面壳 + React UI，v1 封存于 tag `v1-pds-final`。
 - 单人派活闭环：codex app-server 多轮、纠偏、审批、步骤流、Diff 审阅、临时会话。
 - 任务栏分桶、系统通知、概览页。

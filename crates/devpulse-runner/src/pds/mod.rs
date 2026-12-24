@@ -944,4 +944,131 @@ mod tests {
         server.abort();
         unsafe { std::env::remove_var(env_name) };
     }
+
+    #[tokio::test]
+    async fn relay_limits_tool_results_and_keeps_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let env_name = "DEVPULSE_PDS_LIMIT_TOKEN_UNIQUE";
+        let expected_tok = "pds_live_limit_tok_889900";
+        unsafe { std::env::set_var(env_name, expected_tok) };
+
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let authed = req.contains(&format!("authorization: Bearer {expected_tok}"))
+                    || req.contains(&format!("Authorization: Bearer {expected_tok}"));
+                if !authed {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+                let (ctype, payload) = if body.contains("\"initialize\"") {
+                    (
+                        "text/event-stream",
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"pds-mcp\",\"version\":\"2.1.0\"},\"capabilities\":{\"tools\":{}}}}\n\n".into(),
+                    )
+                } else if body.contains("\"notifications/initialized\"") {
+                    let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    continue;
+                } else if body.contains("\"tools/list\"") {
+                    (
+                        "application/json",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "result": { "tools": [
+                                {"name": "pds_list_projects", "description": "Read projects", "annotations": {"readOnlyHint": true}}
+                            ]}
+                        })
+                        .to_string(),
+                    )
+                } else if body.contains("\"mode\":\"error\"") {
+                    (
+                        "application/json",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "error": { "code": -32000, "message": "E".repeat(12_000) }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    let rows: Vec<_> = (0..400).map(|i| json!({"i": i, "log": "z".repeat(80)})).collect();
+                    (
+                        "application/json",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "result": {
+                                "content": [{ "type": "text", "text": serde_json::to_string(&rows).unwrap() }],
+                                "isError": false
+                            }
+                        })
+                        .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let svc = Arc::new(PdsMcpService::new(store));
+        svc.save_config(SavePdsMcpConfig {
+            enabled: Some(true),
+            url: Some(format!("http://{addr}/mcp")),
+            token_env_var: Some(env_name.into()),
+            enabled_project_ids: Some(vec!["proj-1".into()]),
+        })
+        .unwrap();
+        assert!(svc.test_connection().await.unwrap().ok);
+        let inj = svc.prepare_for_project(Some("proj-1")).unwrap();
+        let endpoint = svc.thread_config("proj-1", &inj).await.unwrap()["mcp_servers"]["pds"]["url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let big = svc
+            .http
+            .post(&endpoint)
+            .json(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pds_list_projects","arguments":{}}}))
+            .send()
+            .await
+            .unwrap();
+        assert!(big.status().is_success());
+        let v: Value = big.json().await.unwrap();
+        let inner: Value = serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["total"], 400);
+        assert!(inner["returned"].as_u64().unwrap() < 400);
+        assert!(inner["hint"].as_str().unwrap().contains("缩小查询范围"));
+        assert!(
+            crate::knowledge::estimate_tokens(v["result"]["content"][0]["text"].as_str().unwrap())
+                <= relay::CONNECTOR_RESULT_MAX_TOKENS
+        );
+
+        let err = svc
+            .http
+            .post(&endpoint)
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pds_list_projects","arguments":{"mode":"error"}}}))
+            .send()
+            .await
+            .unwrap();
+        let ev: Value = err.json().await.unwrap();
+        assert_eq!(ev["error"]["message"].as_str().unwrap().len(), 12_000);
+
+        server.abort();
+        unsafe { std::env::remove_var(env_name) };
+    }
 }

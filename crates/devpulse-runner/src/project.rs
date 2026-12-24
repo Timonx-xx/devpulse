@@ -384,6 +384,19 @@ pub fn safe_title(title: &str) -> String {
 }
 
 #[test]
+fn base_prompt_output_discipline_stays_within_150_tokens() {
+    let section = BASE_PROMPT
+        .split_once("## 输出纪律")
+        .map(|(_, rest)| format!("## 输出纪律{rest}"))
+        .expect("派活提示词应包含输出纪律");
+    for phrase in ["结论先行", "关键行", "git diff --stat", "失败项", "不要复述"] {
+        assert!(section.contains(phrase), "缺少「{phrase}」");
+    }
+    let tokens = crate::knowledge::estimate_tokens(&section);
+    assert!(tokens <= 150, "输出纪律增加了 {tokens} token，超过 150");
+}
+
+#[test]
 fn protects_credentials_and_blocks_failed_diff() {
     let tail = "a".repeat(24);
     let pattern = Regex::new(SECRET_PATTERN).unwrap();

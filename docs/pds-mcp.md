@@ -1,7 +1,7 @@
 ---
 category: contract
 tags: ["PDS", "MCP", "只读插件", "按项目启用", "环境变量"]
-covers: ["crates/devpulse-runner/src/pds/mod.rs", "crates/devpulse-runner/src/pds/secrets.rs", "apps/desktop/src-tauri/src/pds.rs", "apps/desktop/src/pages/PdsSection.tsx", "apps/desktop/src/pages/ConnectorsSection.tsx"]
+covers: ["crates/devpulse-runner/src/pds/mod.rs", "crates/devpulse-runner/src/pds/relay.rs", "crates/devpulse-runner/src/pds/secrets.rs", "apps/desktop/src-tauri/src/pds.rs", "apps/desktop/src/pages/PdsSection.tsx", "apps/desktop/src/pages/ConnectorsSection.tsx"]
 ---
 
 # PDS 可选只读 MCP 数据源插件（v2-rust）
@@ -43,3 +43,4 @@ covers: ["crates/devpulse-runner/src/pds/mod.rs", "crates/devpulse-runner/src/pd
 2. 首次探测失败、没有工具或白名单为空时，线程不加载 PDS，仍可处理本地任务。已启用的项目使用独立的本机回环地址和随机路径。线程配置只包含本机地址、只读 `enabled_tools` 和超时选项。
 3. Runner 在每次转发前重新检查项目开关、上游地址、变量名及只读工具列表，仅对发往 PDS 的请求添加认证头。关闭项目授权后，旧连接的后续请求也会被拒绝。
 4. 连接测试只更新探测结果。探测期间地址或变量名改变时丢弃旧结果，保留最新的项目选择。
+5. 只读工具的成功结果默认限制约 2000 token（PDS 以及同样走该中继的连接器响应）。超限时截断并保持 JSON 或 SSE 合法；列表注明总条数和本次返回条数，并提示缩小过滤、缩短时间窗口或使用 `limit` / `offset` / `cursor` / `page`。JSON-RPC `error`、`isError: true` 以及非成功 HTTP 正文不截断。`initialize` 与 `tools/list` 不截断。
