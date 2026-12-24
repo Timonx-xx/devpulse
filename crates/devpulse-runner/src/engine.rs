@@ -23,7 +23,7 @@ use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::kb_qa::{KbQaEvent, QaEmit, QaUsage};
-use crate::{attach, catalog, connectors, git, grafana, guardrail, kb_mcp, knowledge, pds, project, quota};
+use crate::{attach, catalog, commit_flow, connectors, git, grafana, guardrail, history, kb_mcp, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -4380,6 +4380,41 @@ impl Engine {
             _ => TaskStatus::Done,
         };
         let task = lock(&self.store).set_task_status(task_id, task_status)?;
+        if effective_status == TurnStatus::Completed
+            && !was_readonly
+            && matches!(session.workspace_mode, WorkspaceMode::Worktree | WorkspaceMode::InPlace)
+            && let Some(cwd) = session.cwd.as_deref()
+        {
+            let custom_ends = task.project_id.as_deref().and_then(|pid| {
+                let key = format!("project_history_ends:{pid}");
+                let raw = lock(&self.store).meta_get(&key).ok().flatten()?;
+                let parsed: Vec<history::HistoryEnd> = serde_json::from_str(&raw).ok()?;
+                (!parsed.is_empty()).then_some(parsed)
+            });
+            if let Ok(advice) = commit_flow::inspect_workspace_split(Path::new(cwd), custom_ends.as_deref())
+                && advice.should_split
+            {
+                let text = advice.reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "工作区未提交改动涉及 {} 个模块、共 {} 个文件，建议拆分提交（仅提示，不阻断）。",
+                        advice.module_count, advice.file_count
+                    )
+                });
+                let payload = json!({
+                    "type": "commit_split_hint",
+                    "cross_module": advice.cross_module,
+                    "over_file_threshold": advice.over_file_threshold,
+                    "file_count": advice.file_count,
+                    "file_threshold": advice.file_threshold,
+                    "module_count": advice.module_count,
+                    "modules": advice.modules,
+                    "text": text,
+                });
+                if let Ok(Some(item)) = lock(&self.store).append_item(turn_id, ItemKind::Notice, None, &payload) {
+                    self.emit(EngineEvent::ItemAppended { task_id: task_id.into(), item });
+                }
+            }
+        }
         self.task_exit_notify.notify_waiters();
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session });
@@ -6221,6 +6256,79 @@ elif "MODE_RO_LIMIT" in prompt:
         engine.finish_turn(&d.task.id, &sid, &t1.id, TurnStatus::Completed, None).unwrap();
         assert!(!lock(&engine.rt).turn_timeouts.contains_key(&t1.id));
         assert!(!lock(&engine.rt).turn_guards.contains_key(&t1.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_turn_emits_commit_split_hint_when_cross_module_or_over_threshold() {
+        let dir = std::env::temp_dir().join(format!("dp-split-finish-{}", ids::new_id()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src/auth")).unwrap();
+        std::fs::create_dir_all(repo.join("src/billing")).unwrap();
+        git::run(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        git::run(&repo, &["config", "user.email", "t@example.com"]).unwrap();
+        git::run(&repo, &["config", "user.name", "T"]).unwrap();
+        std::fs::write(repo.join("package.json"), "{}").unwrap();
+        std::fs::write(repo.join("src/auth/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(repo.join("src/billing/b.ts"), "export const b = 1;\n").unwrap();
+        git::run(&repo, &["add", "."]).unwrap();
+        git::run(&repo, &["commit", "-qm", "feat: init"]).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_| {}));
+        let proj = lock(&store).add_project("split-demo", &repo.to_string_lossy(), None).unwrap();
+        let d = lock(&store)
+            .create_task(&NewTask {
+                project_id: Some(proj.project.id.clone()),
+                in_place: true,
+                title: Some("测试拆分提示".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let sid = d.sessions[0].id.clone();
+        lock(&store)
+            .set_session_workspace(&sid, &repo.to_string_lossy(), Some("main"), None)
+            .unwrap();
+
+        // 1. 单模块少量未提交改动：不发出 commit_split_hint
+        std::fs::write(repo.join("src/auth/a.ts"), "export const a = 2;\n").unwrap();
+        let t1 = lock(&store).start_turn(&sid, TurnIntent::Start, "small change").unwrap();
+        engine.finish_turn(&d.task.id, &sid, &t1.id, TurnStatus::Completed, None).unwrap();
+        let det1 = lock(&store).task_detail(&d.task.id).unwrap();
+        assert!(
+            !det1.items.iter().any(|i| i.kind == ItemKind::Notice && i.payload["type"] == "commit_split_hint"),
+            "单模块少量改动不应弹出拆分提交提示"
+        );
+
+        // 2. 跨多模块未提交改动：完成时自动追加 commit_split_hint
+        std::fs::write(repo.join("src/billing/b.ts"), "export const b = 2;\n").unwrap();
+        let t2 = lock(&store).start_turn(&sid, TurnIntent::FollowUp, "cross module").unwrap();
+        engine.finish_turn(&d.task.id, &sid, &t2.id, TurnStatus::Completed, None).unwrap();
+        let det2 = lock(&store).task_detail(&d.task.id).unwrap();
+        let hint = det2
+            .items
+            .iter()
+            .find(|i| i.turn_id == t2.id && i.kind == ItemKind::Notice && i.payload["type"] == "commit_split_hint")
+            .expect("跨多模块未提交改动完成时应追加 commit_split_hint");
+        assert_eq!(hint.payload["cross_module"], true);
+        assert_eq!(hint.payload["module_count"], 2);
+
+        // 3. 单模块超文件阈值（> 8）：完成时同样追加 commit_split_hint
+        git::run(&repo, &["checkout", "--", "src/billing/b.ts"]).unwrap();
+        for i in 1..=commit_flow::SPLIT_COMMIT_FILE_THRESHOLD {
+            std::fs::write(repo.join(format!("src/auth/extra_{i}.ts")), format!("export const x{i} = {i};\n")).unwrap();
+        }
+        let t3 = lock(&store).start_turn(&sid, TurnIntent::FollowUp, "many files").unwrap();
+        engine.finish_turn(&d.task.id, &sid, &t3.id, TurnStatus::Completed, None).unwrap();
+        let det3 = lock(&store).task_detail(&d.task.id).unwrap();
+        let hint3 = det3
+            .items
+            .iter()
+            .find(|i| i.turn_id == t3.id && i.kind == ItemKind::Notice && i.payload["type"] == "commit_split_hint")
+            .expect("超文件阈值完成时应追加 commit_split_hint");
+        assert_eq!(hint3.payload["over_file_threshold"], true);
+        assert_eq!(hint3.payload["cross_module"], false);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,6 +42,9 @@ fn main() {
     }
 
     let report = commit_flow::run_pre_commit_hook(&target);
+    if let Some(warning) = report.cross_module_warning {
+        eprintln!("[devpulse] 提示：{warning}");
+    }
     match report.action.as_str() {
         "written" => {
             if let Some(p) = report.changelog_path {

@@ -19,6 +19,8 @@ use crate::{git, history, project};
 
 pub const ENV_CHANGELOG_WRITTEN: &str = "DEVPULSE_CHANGELOG_WRITTEN";
 pub const ENV_ONE_CLICK_COMMIT: &str = "DEVPULSE_ONE_CLICK_COMMIT";
+/// 工作区未提交业务改动文件数超过此阈值时提示拆分提交（仅提示，不阻断）。
+pub const SPLIT_COMMIT_FILE_THRESHOLD: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommitFileItem {
@@ -34,8 +36,46 @@ pub struct CommitFileItem {
     pub sensitive_reason: Option<String>,
     pub end_id: Option<String>,
     pub end_name: Option<String>,
+    /// 所属目录/模块分组键（用于按模块预分组与跨模块检测）。
+    pub module_key: String,
+    /// 所属目录/模块可读名称。
+    pub module_label: String,
     /// 默认勾选状态：敏感文件默认 `false`，普通文件默认 `true`。
     pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitModuleGroup {
+    pub key: String,
+    pub label: String,
+    pub paths: Vec<String>,
+    pub safe_paths: Vec<String>,
+    pub file_count: usize,
+    pub additions: i64,
+    pub deletions: i64,
+    pub suggested_message: String,
+    pub end_id: Option<String>,
+    pub end_name: Option<String>,
+    pub changelog_will_generate: bool,
+    pub changelog_target: Option<String>,
+    pub changelog_end_label: String,
+    pub changelog_skip_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitSplitAdvice {
+    /// 是否建议拆分提交（跨多模块或业务文件数超阈值）。
+    pub should_split: bool,
+    /// 是否跨多个业务模块/目录（`module_count >= 2`）。
+    pub cross_module: bool,
+    /// 业务改动文件数是否超过建议阈值（`file_count > file_threshold`）。
+    pub over_file_threshold: bool,
+    pub file_count: usize,
+    pub file_threshold: usize,
+    pub module_count: usize,
+    pub modules: Vec<String>,
+    /// 面向界面与 CLI 钩子的简明中文提示（只提示不阻断）。
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,6 +97,9 @@ pub struct CommitPreview {
     pub head: Option<String>,
     pub files: Vec<CommitFileItem>,
     pub sensitive_files: Vec<CommitFileItem>,
+    pub groups: Vec<CommitModuleGroup>,
+    pub workspace_split: CommitSplitAdvice,
+    pub selection_split: CommitSplitAdvice,
     pub total_files: usize,
     pub selected_files: usize,
     pub total_additions: i64,
@@ -98,6 +141,24 @@ pub struct ExecuteCommitResult {
     pub changelog_skipped_reason: Option<String>,
     pub scaffolded_files: Vec<String>,
     pub kb_refreshed: bool,
+    pub cross_module_warning: Option<String>,
+    pub remaining_files: usize,
+    pub push_info: git::PushTargetInfo,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecuteCommitBatchReq {
+    pub batches: Vec<ExecuteCommitReq>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecuteCommitBatchResult {
+    pub committed: Vec<ExecuteCommitResult>,
+    pub failed_index: Option<usize>,
+    pub failed_message: Option<String>,
+    pub failed_error: Option<String>,
+    pub remaining_files: usize,
+    pub kb_refreshed: bool,
     pub push_info: git::PushTargetInfo,
 }
 
@@ -108,6 +169,8 @@ pub struct HookRunReport {
     pub reason: Option<String>,
     pub changelog_path: Option<String>,
     pub scaffolded_files: Vec<String>,
+    /// 单次提交跨多模块时的非阻断提示。
+    pub cross_module_warning: Option<String>,
 }
 
 // ------------------------------------------------------------------ 敏感文件识别
@@ -443,6 +506,262 @@ fn file_end_of<'a>(ends: &'a [history::HistoryEnd], path: &str) -> Option<&'a hi
     ends.iter().find(|e| e.id == *first)
 }
 
+/// 识别文件所属的目录/模块分组键与可读名称。
+///
+/// 规则：
+/// - 若命中项目多端映射中的非根具体端（如 `apps/desktop`、`crates/devpulse-runner`、`backend`），直接按该端归组；
+/// - 若为单端仓库或仓库公共目录，按一级目录归组；位于 `src/`、`lib/`、`internal/` 等常见源码容器下时向下细分到二级子模块目录（如 `src/auth`）；
+/// - 仓库根文件归入 `root`（`仓库根 / 公共`）。
+pub fn classify_module(ends: &[history::HistoryEnd], path: &str) -> (String, String) {
+    let norm = path.trim().replace('\\', "/");
+    if let Some(end) = file_end_of(ends, &norm) {
+        let is_root_catchall = end.id.eq_ignore_ascii_case("main")
+            || end.id.eq_ignore_ascii_case("root")
+            || end.paths.is_empty()
+            || end.paths.iter().all(|p| {
+                let t = p.trim().trim_matches('/');
+                t.is_empty() || t == "."
+            });
+        if !is_root_catchall {
+            let label = if end.name.trim().is_empty() {
+                end.id.clone()
+            } else {
+                end.name.clone()
+            };
+            return (format!("end:{}", end.id), label);
+        }
+    }
+
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 3
+        && matches!(
+            segs[0].to_ascii_lowercase().as_str(),
+            "src"
+                | "lib"
+                | "app"
+                | "pkg"
+                | "internal"
+                | "cmd"
+                | "crates"
+                | "apps"
+                | "packages"
+                | "services"
+                | "modules"
+                | "code"
+                | "client"
+                | "server"
+                | "frontend"
+                | "backend"
+        )
+    {
+        let label = format!("{}/{}", segs[0], segs[1]);
+        return (format!("dir:{label}"), label);
+    }
+    if segs.len() >= 2 {
+        let label = segs[0].to_string();
+        return (format!("dir:{label}"), label);
+    }
+    ("root".into(), "仓库根 / 公共".into())
+}
+
+/// 轻量扫描工作区所有未提交文件路径（仅调用一次 `git status --porcelain=v2 -z`，不跑 diff 统计）。
+fn collect_working_paths_fast(repo: &Path) -> Result<Vec<String>, String> {
+    let raw = git::run_bytes(
+        repo,
+        &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut tokens = raw.split(|&b| b == 0).filter(|t| !t.is_empty());
+    while let Some(tok_b) = tokens.next() {
+        let line = String::from_utf8_lossy(tok_b);
+        let path = if let Some(rest) = line.strip_prefix("1 ") {
+            rest.splitn(8, ' ').nth(7).unwrap_or("").to_string()
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            let _orig = tokens.next();
+            rest.splitn(9, ' ').nth(8).unwrap_or("").to_string()
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            rest.splitn(10, ' ').nth(9).unwrap_or("").to_string()
+        } else if let Some(p) = line.strip_prefix("? ") {
+            p.to_string()
+        } else {
+            String::new()
+        };
+        if !path.is_empty() && seen.insert(path.clone()) {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn build_split_advice_from_pairs(
+    pairs: Vec<(String, String)>,
+    context_label: &str,
+) -> CommitSplitAdvice {
+    let file_count = pairs.len();
+    let mut by_key: BTreeMap<String, String> = BTreeMap::new();
+    for (k, label) in pairs {
+        by_key.entry(k).or_insert(label);
+    }
+    // 保证非 root 模块排在前面、root 垫后，列表顺序稳定可读
+    let mut modules: Vec<String> = by_key
+        .iter()
+        .filter(|(k, _)| k.as_str() != "root")
+        .map(|(_, v)| v.clone())
+        .collect();
+    if let Some(root_label) = by_key.get("root") {
+        modules.push(root_label.clone());
+    }
+    let module_count = modules.len();
+    let cross_module = module_count >= 2;
+    let over_file_threshold = file_count > SPLIT_COMMIT_FILE_THRESHOLD;
+    let should_split = cross_module || over_file_threshold;
+    let reason = if cross_module && over_file_threshold {
+        format!(
+            "{context_label}跨 {module_count} 个模块（{}），共 {file_count} 个文件（超过 {SPLIT_COMMIT_FILE_THRESHOLD} 个建议阈值），建议按模块拆分提交（仅提示，不阻断）。",
+            modules.join("、")
+        )
+    } else if cross_module {
+        format!(
+            "{context_label}跨 {module_count} 个模块（{}），建议按模块拆分提交（仅提示，不阻断）。",
+            modules.join("、")
+        )
+    } else if over_file_threshold {
+        format!(
+            "{context_label}包含 {file_count} 个未提交文件（超过 {SPLIT_COMMIT_FILE_THRESHOLD} 个建议阈值），建议按功能点拆分提交（仅提示，不阻断）。"
+        )
+    } else {
+        String::new()
+    };
+
+    CommitSplitAdvice {
+        should_split,
+        cross_module,
+        over_file_threshold,
+        file_count,
+        file_threshold: SPLIT_COMMIT_FILE_THRESHOLD,
+        module_count,
+        modules,
+        reason: (!reason.is_empty()).then_some(reason),
+    }
+}
+
+fn evaluate_split_advice(files: &[&CommitFileItem], context_label: &str) -> CommitSplitAdvice {
+    let pairs: Vec<(String, String)> = files
+        .iter()
+        .copied()
+        .filter(|f| !f.sensitive && !is_record_or_meta_file(&f.path))
+        .map(|f| (f.module_key.clone(), f.module_label.clone()))
+        .collect();
+    build_split_advice_from_pairs(pairs, context_label)
+}
+
+/// 任务完成时的快速工作区检查：判断是否跨多模块或文件数超阈值（仅提示，不阻断）。
+pub fn inspect_workspace_split(
+    repo: &Path,
+    custom_ends: Option<&[history::HistoryEnd]>,
+) -> Result<CommitSplitAdvice, String> {
+    if !git::is_repo(repo) {
+        return Ok(CommitSplitAdvice {
+            should_split: false,
+            cross_module: false,
+            over_file_threshold: false,
+            file_count: 0,
+            file_threshold: SPLIT_COMMIT_FILE_THRESHOLD,
+            module_count: 0,
+            modules: vec![],
+            reason: None,
+        });
+    }
+    let ends: Vec<history::HistoryEnd> = match custom_ends {
+        Some(list) if !list.is_empty() => list.to_vec(),
+        _ => history::detect_ends(repo),
+    };
+    let paths = collect_working_paths_fast(repo)?;
+    let pairs: Vec<(String, String)> = paths
+        .into_iter()
+        .filter(|p| sensitive_reason(p).is_none() && !is_record_or_meta_file(p))
+        .map(|p| classify_module(&ends, &p))
+        .collect();
+    Ok(build_split_advice_from_pairs(pairs, "工作区未提交改动"))
+}
+
+fn remaining_safe_file_count(repo: &Path) -> usize {
+    collect_working_paths_fast(repo)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| sensitive_reason(p).is_none())
+        .count()
+}
+
+/// 按目录/模块将工作区改动预分组，供一键提交弹窗分批勾选与每批独立提交信息/变更记录预览。
+fn build_module_groups(
+    repo: &Path,
+    ends: &[history::HistoryEnd],
+    files: &[CommitFileItem],
+    task_title: Option<&str>,
+    branch: Option<&str>,
+) -> Vec<CommitModuleGroup> {
+    let mut map: BTreeMap<String, Vec<&CommitFileItem>> = BTreeMap::new();
+    for f in files {
+        map.entry(f.module_key.clone()).or_default().push(f);
+    }
+    let group_count = map.len();
+    let mut keys: Vec<String> = map.keys().filter(|k| k.as_str() != "root").cloned().collect();
+    if map.contains_key("root") {
+        keys.push("root".into());
+    }
+
+    let mut groups = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(items) = map.get(&key) else { continue };
+        let label = items
+            .first()
+            .map(|f| f.module_label.clone())
+            .unwrap_or_else(|| key.clone());
+        let paths: Vec<String> = items.iter().map(|f| f.path.clone()).collect();
+        let safe_refs: Vec<&CommitFileItem> = items.iter().copied().filter(|f| !f.sensitive).collect();
+        let safe_paths: Vec<String> = safe_refs.iter().map(|f| f.path.clone()).collect();
+        let msg_refs: &[&CommitFileItem] = if safe_refs.is_empty() { items } else { &safe_refs };
+        // 单模块复用任务标题；多模块分批时按该组自身文件自动生成有区分度的提交信息
+        let group_title = if group_count == 1 { task_title } else { None };
+        let (suggested_message, _, _) = suggest_commit_message(ends, msg_refs, group_title);
+        let (cl_plan, _, _, _) = plan_changelog(
+            repo,
+            ends,
+            &safe_refs,
+            &suggested_message,
+            task_title,
+            branch,
+            false,
+        );
+        let additions: i64 = safe_refs.iter().map(|f| f.additions).sum();
+        let deletions: i64 = safe_refs.iter().map(|f| f.deletions).sum();
+        let end_id = items.iter().find_map(|f| f.end_id.clone());
+        let end_name = items.iter().find_map(|f| f.end_name.clone());
+
+        groups.push(CommitModuleGroup {
+            key,
+            label,
+            file_count: paths.len(),
+            paths,
+            safe_paths,
+            additions,
+            deletions,
+            suggested_message,
+            end_id,
+            end_name,
+            changelog_will_generate: cl_plan.will_generate,
+            changelog_target: cl_plan.target_path,
+            changelog_end_label: cl_plan.end_label,
+            changelog_skip_reason: cl_plan.skip_reason,
+        });
+    }
+    groups
+}
+
 // ------------------------------------------------------------------ Conventional Commit 生成
 
 fn compact_scope_id(end: &history::HistoryEnd) -> Option<String> {
@@ -491,6 +810,30 @@ fn infer_scopes(ends: &[history::HistoryEnd], files: &[&CommitFileItem]) -> Vec<
         {
             let same_top = files.iter().all(|f| f.path.starts_with(&format!("{top}/")));
             if same_top && !top.starts_with('.') && top.len() <= 24 {
+                // 若文件同属某个二层代码子目录（如 src/auth/*），优先取更精准的子模块名作 scope
+                let sub = files
+                    .iter()
+                    .filter_map(|f| {
+                        let mut it = f.path.split('/');
+                        let first = it.next()?;
+                        let second = it.next()?;
+                        it.next()?; // 至少 3 段
+                        matches!(
+                            first.to_ascii_lowercase().as_str(),
+                            "src" | "lib" | "app" | "pkg" | "internal" | "cmd"
+                        )
+                        .then_some(second)
+                    })
+                    .next();
+                if let Some(sub_dir) = sub
+                    && !sub_dir.starts_with('.')
+                    && sub_dir.len() <= 24
+                    && files
+                        .iter()
+                        .all(|f| f.path.starts_with(&format!("{top}/{sub_dir}/")))
+                {
+                    return vec![sub_dir.to_lowercase()];
+                }
                 return vec![top.to_lowercase()];
             }
         }
@@ -1160,6 +1503,7 @@ fn enrich_changes(
             let s_reason = sensitive_reason(&r.path);
             let sensitive = s_reason.is_some();
             let end = file_end_of(ends, &r.path);
+            let (module_key, module_label) = classify_module(ends, &r.path);
             let selected = match &selected_set {
                 Some(set) => set.contains(r.path.as_str()),
                 None => !sensitive,
@@ -1176,13 +1520,15 @@ fn enrich_changes(
                 sensitive_reason: s_reason.map(str::to_string),
                 end_id: end.map(|e| e.id.clone()),
                 end_name: end.map(|e| e.name.clone()),
+                module_key,
+                module_label,
                 selected,
             }
         })
         .collect()
 }
 
-/// 一键提交前预览：改动清单、diff 统计、敏感文件告警、自动生成的 commit message、变更记录落盘预览与推送目标信息。
+/// 一键提交前预览：改动清单、按目录/模块预分组、拆分建议、diff 统计、敏感文件告警、自动生成的 commit message、变更记录落盘预览与推送目标信息。
 pub fn prepare_commit(
     repo: &Path,
     _project_name: &str,
@@ -1200,6 +1546,7 @@ pub fn prepare_commit(
     let raw = collect_working_changes(repo)?;
     let files = enrich_changes(&ends, raw, selected_paths);
     let sensitive_files: Vec<CommitFileItem> = files.iter().filter(|f| f.sensitive).cloned().collect();
+    let all_refs: Vec<&CommitFileItem> = files.iter().collect();
     let active_refs: Vec<&CommitFileItem> = files.iter().filter(|f| f.selected).collect();
     let total_additions: i64 = active_refs.iter().map(|f| f.additions).sum();
     let total_deletions: i64 = active_refs.iter().map(|f| f.deletions).sum();
@@ -1207,6 +1554,9 @@ pub fn prepare_commit(
     let (suggested_message, inferred_type, inferred_scopes) =
         suggest_commit_message(&ends, &active_refs, task_title);
     let branch = git::current_branch(repo);
+    let groups = build_module_groups(repo, &ends, &files, task_title, branch.as_deref());
+    let workspace_split = evaluate_split_advice(&all_refs, "工作区未提交改动");
+    let selection_split = evaluate_split_advice(&active_refs, "本次单次提交");
     let (changelog, _, _, _) = plan_changelog(
         repo,
         &ends,
@@ -1229,6 +1579,9 @@ pub fn prepare_commit(
         total_deletions,
         files,
         sensitive_files,
+        groups,
+        workspace_split,
+        selection_split,
         suggested_message,
         inferred_type,
         inferred_scopes,
@@ -1391,10 +1744,14 @@ pub fn execute_commit(
         return Err(format!("Git 提交失败：{e}"));
     }
 
+    let selection_split = evaluate_split_advice(&selected_items, "本次单次提交");
+    let cross_module_warning = selection_split.cross_module.then_some(selection_split.reason).flatten();
+
     let commit_hash = git::head_commit(repo).unwrap_or_default();
     let short_hash: String = commit_hash.chars().take(8).collect();
     let push_info = git::push_target_info(repo, None).map_err(|e| e.to_string())?;
     let kb_refreshed = written.changelog_path.is_some() || !written.scaffolded_files.is_empty();
+    let remaining_files = remaining_safe_file_count(repo);
 
     Ok(ExecuteCommitResult {
         commit_hash,
@@ -1406,6 +1763,61 @@ pub fn execute_commit(
         changelog_path: written.changelog_path,
         changelog_skipped_reason: written.skipped_reason,
         scaffolded_files: written.scaffolded_files,
+        kb_refreshed,
+        cross_module_warning,
+        remaining_files,
+        push_info,
+    })
+}
+
+/// 按模块/目录分批执行一键提交：每批顺序创建独立提交并生成对应变更记录。
+/// 若中途某批失败，保留已完成批次，干净回滚失败批次并返回结构化结果。
+pub fn execute_commit_batches(
+    repo: &Path,
+    project_name: &str,
+    custom_ends: Option<&[history::HistoryEnd]>,
+    req: ExecuteCommitBatchReq,
+) -> Result<ExecuteCommitBatchResult, String> {
+    if !git::is_repo(repo) {
+        return Err("目标目录不是有效的 Git 仓库".into());
+    }
+    if req.batches.is_empty() {
+        return Err("请至少勾选一个要提交的模块批次".into());
+    }
+
+    let mut committed = Vec::new();
+    let mut kb_refreshed = false;
+    let mut failed_index = None;
+    let mut failed_message = None;
+    let mut failed_error = None;
+
+    for (idx, batch) in req.batches.into_iter().enumerate() {
+        let msg = batch.message.trim().to_string();
+        match execute_commit(repo, project_name, custom_ends, batch) {
+            Ok(res) => {
+                kb_refreshed |= res.kb_refreshed;
+                committed.push(res);
+            }
+            Err(e) => {
+                if committed.is_empty() {
+                    return Err(e);
+                }
+                failed_index = Some(idx);
+                failed_message = Some(msg);
+                failed_error = Some(e);
+                break;
+            }
+        }
+    }
+
+    let remaining_files = remaining_safe_file_count(repo);
+    let push_info = git::push_target_info(repo, None).map_err(|e| e.to_string())?;
+    Ok(ExecuteCommitBatchResult {
+        committed,
+        failed_index,
+        failed_message,
+        failed_error,
+        remaining_files,
         kb_refreshed,
         push_info,
     })
@@ -1444,6 +1856,7 @@ pub fn run_pre_commit_hook(repo: &Path) -> HookRunReport {
             reason: Some(format!("自动生成变更记录失败（已跳过，不阻断提交）：{e}")),
             changelog_path: None,
             scaffolded_files: vec![],
+            cross_module_warning: None,
         },
     }
 }
@@ -1457,6 +1870,7 @@ fn run_pre_commit_hook_inner(repo: &Path) -> Result<HookRunReport, String> {
             reason: Some("一键提交已处理变更记录，钩子自动跳过".into()),
             changelog_path: None,
             scaffolded_files: vec![],
+            cross_module_warning: None,
         });
     }
 
@@ -1467,6 +1881,7 @@ fn run_pre_commit_hook_inner(repo: &Path) -> Result<HookRunReport, String> {
             reason: Some("当前目录不是 Git 仓库".into()),
             changelog_path: None,
             scaffolded_files: vec![],
+            cross_module_warning: None,
         });
     }
 
@@ -1479,6 +1894,7 @@ fn run_pre_commit_hook_inner(repo: &Path) -> Result<HookRunReport, String> {
             reason: Some("当前仓库已关闭 DevPulse 提交记录钩子".into()),
             changelog_path: None,
             scaffolded_files: vec![],
+            cross_module_warning: None,
         });
     }
 
@@ -1488,6 +1904,7 @@ fn run_pre_commit_hook_inner(repo: &Path) -> Result<HookRunReport, String> {
             reason: Some(format!("当前处于 {op} 流程，自动跳过变更记录")),
             changelog_path: None,
             scaffolded_files: vec![],
+            cross_module_warning: None,
         });
     }
 
@@ -1498,28 +1915,34 @@ fn run_pre_commit_hook_inner(repo: &Path) -> Result<HookRunReport, String> {
             reason: Some("暂存区无改动".into()),
             changelog_path: None,
             scaffolded_files: vec![],
-        });
-    }
-
-    // 暂存区已包含 .ai/changes/ 记录（例如一键提交或人工已写入），跳过防重复
-    if raw.iter().any(|r| is_changelog_archive_path(&r.path)) {
-        return Ok(HookRunReport {
-            action: "skipped".into(),
-            reason: Some("暂存区已包含变更记录，跳过重复生成".into()),
-            changelog_path: None,
-            scaffolded_files: vec![],
+            cross_module_warning: None,
         });
     }
 
     let ends = history::detect_ends(&root);
     let items = enrich_changes(&ends, raw, None);
     let non_sensitive: Vec<&CommitFileItem> = items.iter().filter(|f| !f.sensitive).collect();
+    let staged_split = evaluate_split_advice(&non_sensitive, "本次提交");
+    let cross_module_warning = staged_split.cross_module.then_some(staged_split.reason).flatten();
+
+    // 暂存区已包含 .ai/changes/ 记录（例如一键提交或人工已写入），跳过防重复
+    if items.iter().any(|r| is_changelog_archive_path(&r.path)) {
+        return Ok(HookRunReport {
+            action: "skipped".into(),
+            reason: Some("暂存区已包含变更记录，跳过重复生成".into()),
+            changelog_path: None,
+            scaffolded_files: vec![],
+            cross_module_warning,
+        });
+    }
+
     if non_sensitive.is_empty() {
         return Ok(HookRunReport {
             action: "skipped".into(),
             reason: Some("暂存区仅含敏感文件，未写入变更记录".into()),
             changelog_path: None,
             scaffolded_files: vec![],
+            cross_module_warning: None,
         });
     }
 
@@ -1548,6 +1971,7 @@ fn run_pre_commit_hook_inner(repo: &Path) -> Result<HookRunReport, String> {
             reason: written.skipped_reason,
             changelog_path: None,
             scaffolded_files: vec![],
+            cross_module_warning,
         });
     }
 
@@ -1562,6 +1986,7 @@ fn run_pre_commit_hook_inner(repo: &Path) -> Result<HookRunReport, String> {
         reason: None,
         changelog_path: written.changelog_path,
         scaffolded_files: written.scaffolded_files,
+        cross_module_warning,
     })
 }
 
@@ -1811,5 +2236,171 @@ mod tests {
         std::fs::write(c.join("local_only.txt"), "local\n").unwrap();
         git::commit_all(c, "feat: local commit").unwrap();
         assert!(git::safe_push(c, Some("origin"), Some("main")).is_err());
+    }
+
+    #[test]
+    fn workspace_split_triggers_on_cross_module_and_file_threshold_without_blocking() {
+        let dir = TempDir::new("dp-split-single-end");
+        let p = dir.path();
+        git::run(p, &["init", "-q", "-b", "main"]).unwrap();
+        git::run(p, &["config", "user.email", "dev@example.com"]).unwrap();
+        git::run(p, &["config", "user.name", "Dev"]).unwrap();
+        std::fs::create_dir_all(p.join("src/auth")).unwrap();
+        std::fs::create_dir_all(p.join("src/billing")).unwrap();
+        std::fs::write(p.join("package.json"), "{}").unwrap();
+        std::fs::write(p.join("src/auth/login.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(p.join("src/billing/pay.ts"), "export const b = 1;\n").unwrap();
+        git::run(p, &["add", "."]).unwrap();
+        git::run(p, &["commit", "-qm", "feat: init"]).unwrap();
+
+        // 1. 单模块少量文件：不触发拆分提示
+        std::fs::write(p.join("src/auth/login.ts"), "export const a = 2;\n").unwrap();
+        let adv1 = inspect_workspace_split(p, None).unwrap();
+        assert!(!adv1.should_split && !adv1.cross_module && !adv1.over_file_threshold);
+        assert_eq!(adv1.module_count, 1);
+
+        // 2. 单模块文件数超过阈值（> 8）：触发超阈值提示
+        for i in 1..=SPLIT_COMMIT_FILE_THRESHOLD {
+            std::fs::write(p.join(format!("src/auth/f{i}.ts")), format!("export const v{i} = {i};\n")).unwrap();
+        }
+        let adv2 = inspect_workspace_split(p, None).unwrap();
+        assert!(adv2.should_split && adv2.over_file_threshold && !adv2.cross_module);
+        assert_eq!(adv2.file_count, SPLIT_COMMIT_FILE_THRESHOLD + 1);
+        assert!(adv2.reason.as_deref().unwrap().contains("建议阈值"));
+
+        // 3. 跨多模块（src/auth + src/billing）：预分组为 2 组，且单次跨模块提交只提示不阻断
+        for i in 1..=SPLIT_COMMIT_FILE_THRESHOLD {
+            let _ = std::fs::remove_file(p.join(format!("src/auth/f{i}.ts")));
+        }
+        std::fs::write(p.join("src/billing/pay.ts"), "export const b = 2;\n").unwrap();
+        let prev = prepare_commit(p, "单端演示", None, None, None).unwrap();
+        assert!(prev.workspace_split.should_split && prev.workspace_split.cross_module);
+        assert!(prev.selection_split.cross_module);
+        assert_eq!(prev.groups.len(), 2);
+        assert!(prev.groups.iter().any(|g| g.label == "src/auth"));
+        assert!(prev.groups.iter().any(|g| g.label == "src/billing"));
+
+        // 仅勾选单组时，selection_split 不再报跨模块
+        let auth_only = prepare_commit(p, "单端演示", None, None, Some(&["src/auth/login.ts".into()])).unwrap();
+        assert!(!auth_only.selection_split.cross_module);
+        assert!(auth_only.workspace_split.cross_module);
+
+        // 单提交跨模块仍然正常成功（只提示不阻断）
+        let res = execute_commit(
+            p,
+            "单端演示",
+            None,
+            ExecuteCommitReq {
+                message: "feat(auth,billing): 联调登录与计费".into(),
+                selected_paths: vec!["src/auth/login.ts".into(), "src/billing/pay.ts".into()],
+                generate_changelog: true,
+                allow_sensitive: false,
+                task_title: None,
+            },
+        )
+        .unwrap();
+        assert!(res.cross_module_warning.as_deref().unwrap().contains("跨 2 个模块"));
+        assert_eq!(res.remaining_files, 0);
+
+        // pre-commit 钩子对暂存跨模块提交也仅返回 cross_module_warning 不阻断
+        std::fs::write(p.join("src/auth/login.ts"), "export const a = 3;\n").unwrap();
+        std::fs::write(p.join("src/billing/pay.ts"), "export const b = 3;\n").unwrap();
+        git::run(p, &["add", "src/auth/login.ts", "src/billing/pay.ts"]).unwrap();
+        let hook_rep = run_pre_commit_hook(p);
+        assert_eq!(hook_rep.action, "written");
+        assert!(hook_rep.cross_module_warning.as_deref().unwrap().contains("跨 2 个模块"));
+    }
+
+    #[test]
+    fn execute_commit_batches_commits_each_module_with_dedicated_changelog() {
+        let repo = init_multi_end_repo();
+        let p = repo.path();
+
+        std::fs::write(p.join("apps/desktop/src/app.ts"), "export const a = 2;\n").unwrap();
+        std::fs::write(p.join("backend/src/main.go"), "package main\nfunc batch() {}\n").unwrap();
+        std::fs::write(p.join(".env"), "SECRET=do_not_commit\n").unwrap();
+
+        let prev = prepare_commit(p, "多端演示", Some("多端联合需求"), None, None).unwrap();
+        assert!(prev.workspace_split.cross_module);
+        let desktop_g = prev.groups.iter().find(|g| g.end_id.as_deref() == Some("desktop")).unwrap();
+        let backend_g = prev.groups.iter().find(|g| g.end_id.as_deref() == Some("backend")).unwrap();
+        assert!(desktop_g.changelog_target.as_deref().unwrap().starts_with(".ai/changes/desktop/"));
+        assert!(backend_g.changelog_target.as_deref().unwrap().starts_with(".ai/changes/backend/"));
+
+        // 先只提交第一批，确认 remaining_files = 1（不含敏感文件 .env）
+        let first = execute_commit_batches(
+            p,
+            "多端演示",
+            None,
+            ExecuteCommitBatchReq {
+                batches: vec![ExecuteCommitReq {
+                    message: desktop_g.suggested_message.clone(),
+                    selected_paths: desktop_g.safe_paths.clone(),
+                    generate_changelog: true,
+                    allow_sensitive: false,
+                    task_title: Some("多端联合需求".into()),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(first.committed.len(), 1);
+        assert!(first.failed_error.is_none());
+        assert_eq!(first.remaining_files, 1);
+        assert!(first.committed[0].changelog_path.as_deref().unwrap().starts_with(".ai/changes/desktop/"));
+        assert!(first.committed[0].cross_module_warning.is_none());
+
+        // 再提交第二批，生成 backend 端对应变更记录
+        let second = execute_commit_batches(
+            p,
+            "多端演示",
+            None,
+            ExecuteCommitBatchReq {
+                batches: vec![ExecuteCommitReq {
+                    message: backend_g.suggested_message.clone(),
+                    selected_paths: backend_g.safe_paths.clone(),
+                    generate_changelog: true,
+                    allow_sensitive: false,
+                    task_title: Some("多端联合需求".into()),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(second.committed.len(), 1);
+        assert_eq!(second.remaining_files, 0);
+        assert!(second.committed[0].changelog_path.as_deref().unwrap().starts_with(".ai/changes/backend/"));
+        assert!(p.join(".env").is_file(), "敏感文件必须保留在工作区且不入库");
+
+        // 一次批量提交两批，确认两批均生成独立提交与对应变更记录
+        std::fs::write(p.join("apps/desktop/src/app.ts"), "export const a = 3;\n").unwrap();
+        std::fs::write(p.join("backend/src/main.go"), "package main\nfunc batch2() {}\n").unwrap();
+        let both = execute_commit_batches(
+            p,
+            "多端演示",
+            None,
+            ExecuteCommitBatchReq {
+                batches: vec![
+                    ExecuteCommitReq {
+                        message: "feat(desktop): 桌面端批次二".into(),
+                        selected_paths: vec!["apps/desktop/src/app.ts".into()],
+                        generate_changelog: true,
+                        allow_sensitive: false,
+                        task_title: Some("多端联合需求".into()),
+                    },
+                    ExecuteCommitReq {
+                        message: "feat(backend): 后端批次二".into(),
+                        selected_paths: vec!["backend/src/main.go".into()],
+                        generate_changelog: true,
+                        allow_sensitive: false,
+                        task_title: Some("多端联合需求".into()),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(both.committed.len(), 2);
+        assert_ne!(both.committed[0].commit_hash, both.committed[1].commit_hash);
+        assert!(both.committed[0].changelog_path.as_deref().unwrap().starts_with(".ai/changes/desktop/"));
+        assert!(both.committed[1].changelog_path.as_deref().unwrap().starts_with(".ai/changes/backend/"));
+        assert_eq!(both.remaining_files, 0);
     }
 }

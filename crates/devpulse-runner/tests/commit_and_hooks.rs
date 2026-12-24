@@ -173,3 +173,31 @@ fn bash_handles_exe_suffix_desktop_fallback_and_spaced_unicode_paths() {
         assert_eq!(args.lines().collect::<Vec<_>>(), expected_args);
     }
 }
+
+#[test]
+fn real_hook_binary_warns_on_cross_module_single_commit_without_blocking() {
+    use std::process::Command;
+
+    let repo = init_demo_repo();
+    let p = repo.path();
+    let hook_bin = PathBuf::from(env!("CARGO_BIN_EXE_devpulse-hook"));
+    hooks::install_pre_commit_hook(p, Some(&hook_bin), false).unwrap();
+
+    std::fs::write(p.join("apps/web/src/index.ts"), "export const v = 9;\n").unwrap();
+    std::fs::write(p.join("services/api/src/server.go"), "package main\nfunc ping() {}\n").unwrap();
+    git::run(p, &["add", "apps/web/src/index.ts", "services/api/src/server.go"]).unwrap();
+
+    let out = Command::new("git")
+        .args(["commit", "-m", "feat(web,api): 跨模块联调"])
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "单提交跨模块只提示不阻断，stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("[devpulse] 提示："), "应输出跨模块提示: {stderr}");
+    assert!(stderr.contains("跨 2 个模块"), "应注明跨越模块数: {stderr}");
+}
