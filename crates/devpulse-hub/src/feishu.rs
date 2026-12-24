@@ -346,6 +346,7 @@ impl HubSecretCipher {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn export_master_key(&self) -> [u8; 32] {
         self.master.read().unwrap_or_else(|e| e.into_inner()).0
     }

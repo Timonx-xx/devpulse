@@ -135,7 +135,7 @@ async fn total_destruction_gameday_five_acts_ac1_through_ac7() {
     assert_eq!(st, StatusCode::OK);
     let invite_code = inv["invite"]["code"].as_str().unwrap().to_string();
 
-    let mut reg_member = |uname: &str, dname: &str| {
+    let reg_member = |uname: &str, dname: &str| {
         let url = url_a.clone();
         let code = invite_code.clone();
         let u = uname.to_string();
