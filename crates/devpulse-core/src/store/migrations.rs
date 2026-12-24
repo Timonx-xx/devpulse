@@ -357,4 +357,11 @@ CREATE TABLE IF NOT EXISTS task_drift_reports (
 CREATE INDEX IF NOT EXISTS idx_drift_reports_task ON task_drift_reports(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_drift_reports_project ON task_drift_reports(project_id, created_at DESC);
 "#,
+    // 0011 —— 回合 Token 用量补充调用次数、单次当前上下文占用、峰值上下文与真实窗口（TS-01）
+    r#"
+ALTER TABLE turn_usage ADD COLUMN calls INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turn_usage ADD COLUMN last_context INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turn_usage ADD COLUMN peak_context INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turn_usage ADD COLUMN context_window INTEGER;
+"#,
 ];

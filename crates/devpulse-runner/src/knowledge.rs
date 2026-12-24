@@ -3701,14 +3701,14 @@ pub fn read_doc_paginated_l2(
 
 // ---------------------------------------------------------------- L3 工具输出折叠与 75% 结构化摘要压缩
 
-/// 按模型名称估算上下文窗口上限（用于 75% L3 压缩阈值监测）。
+/// 按模型名称估算上下文窗口上限（仅在引擎未上报真实 `context_window` 时兜底使用）。
 pub fn model_context_window(model: Option<&str>) -> usize {
     let m = model.unwrap_or("").to_lowercase();
-    if m.contains("gemini-2.5") || m.contains("gemini-3") || m.contains("1m") {
+    if m.contains("gemini-2.5") || m.contains("gemini-3") || m.contains("gemini-4") || m.contains("1m") {
         1_000_000
-    } else if m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku") {
-        200_000
-    } else if m.contains("gpt-5") || m.contains("o3") || m.contains("o4") || m.contains("codex") {
+    } else if m.contains("gpt-5") || m.contains("codex") {
+        258_400
+    } else if m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku") || m.contains("o3") || m.contains("o4") || m.contains("grok") {
         200_000
     } else if m.contains("32k") || m.contains("qwen") || m.contains("deepseek") {
         64_000

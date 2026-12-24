@@ -112,8 +112,21 @@ export interface TaskBrief {
 }
 /** 任务工作区一瞥；commits 为基线之后的提交数，为 0 时 last_commit 是基线侧提交。 */
 export interface TaskGlance { branch: string | null; files: number; additions: number; deletions: number; commits: number; last_commit: CommitInfo | null }
-/** 一个回合的 Token；cached 含在 input 内，reasoning 含在 output 内。 */
-export interface TurnUsage { turn_id: string; model: string | null; effort: string | null; input: number; cached: number; output: number; reasoning: number; total: number }
+/** 一个回合的 Token；cached 含在 input 内，reasoning 含在 output 内；last_context/peak_context 为单次调用上下文占用（仅账单展示，不做闸门）。 */
+export interface TurnUsage {
+  turn_id: string;
+  model: string | null;
+  effort: string | null;
+  input: number;
+  cached: number;
+  output: number;
+  reasoning: number;
+  total: number;
+  calls?: number;
+  last_context?: number;
+  peak_context?: number;
+  context_window?: number | null;
+}
 export interface ModelInfo { id: string; name: string; description: string; efforts: { id: string; description: string }[]; default_effort: string | null; images: boolean; is_default: boolean }
 export interface Attachment { name: string; path: string; kind: "image" | "file"; size: number }
 export interface Quota {
@@ -358,6 +371,10 @@ export interface EngineSettings {
   auto_archive_enabled: boolean;
   auto_archive_days: number;
   drift_enforcement?: "warn_confirm" | "block";
+  stall_detection_enabled: boolean;
+  readonly_wrap_up_calls: number;
+  readonly_stop_calls: number;
+  task_timeout_mins: number;
 }
 export type AutoArchiveStatus = "ready" | "upcoming" | "protected";
 export interface AutoArchiveCandidate {

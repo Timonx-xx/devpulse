@@ -212,6 +212,8 @@ pub struct TaskBrief {
 }
 
 /// 一个回合消耗的 Token。`cached` 含在 `input` 内，`reasoning` 含在 `output` 内。
+/// `input`/`output`/`total` 为回合累计账单值；`last_context`/`peak_context` 为单次模型调用的上下文占用，
+/// `calls` 为本回合模型调用次数，`context_window` 为引擎上报的真实上下文窗口（未知时为空）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TurnUsage {
     pub turn_id: String,
@@ -222,6 +224,14 @@ pub struct TurnUsage {
     pub output: i64,
     pub reasoning: i64,
     pub total: i64,
+    #[serde(default)]
+    pub calls: i64,
+    #[serde(default)]
+    pub last_context: i64,
+    #[serde(default)]
+    pub peak_context: i64,
+    #[serde(default)]
+    pub context_window: Option<i64>,
 }
 
 /// 单个回合的时间与结果，供活动统计按本地日期归集。

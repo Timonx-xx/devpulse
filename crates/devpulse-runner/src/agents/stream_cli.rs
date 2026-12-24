@@ -55,7 +55,17 @@ pub enum StreamCliEvent {
     AgentText(String),
     ToolUse { id: String, name: String, input: Value },
     ToolResult { tool_use_id: String, content: String, is_error: bool },
-    Usage { input: i64, cached: i64, output: i64, reasoning: i64, total: i64 },
+    Usage {
+        input: i64,
+        cached: i64,
+        output: i64,
+        reasoning: i64,
+        total: i64,
+        /// `true` 表示回合末汇总累计值（如 `result.usage`）；`false` 表示单次模型调用的实时上下文占用（如 `assistant.message.usage`）。
+        is_cumulative: bool,
+        /// 引擎上报的真实上下文窗口（如 Claude `result.modelUsage.<model>.contextWindow`）。
+        context_window: Option<i64>,
+    },
     RateLimit(ObservedRateWindow),
 }
 
@@ -397,7 +407,7 @@ pub fn process_json_event(
                 *final_text = Some(t.to_string());
                 on_event(StreamCliEvent::AgentText(t.to_string()));
             }
-            emit_usage(v.pointer("/message/usage"), on_event);
+            emit_usage(v.pointer("/message/usage"), false, None, on_event);
         }
         "user" => {
             if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
@@ -440,7 +450,8 @@ pub fn process_json_event(
                     .unwrap_or("执行返回错误");
                 *stream_err = Some(err_msg.to_string());
             }
-            emit_usage(v.get("usage"), on_event);
+            let ctx_window = extract_model_context_window(v);
+            emit_usage(v.get("usage"), true, ctx_window, on_event);
         }
         "rate_limit_event" => {
             if let Some(w) = parse_rate_limit_event(v) {
@@ -499,7 +510,36 @@ fn parse_rate_limit_event(v: &Value) -> Option<ObservedRateWindow> {
     Some(ObservedRateWindow { minutes, used_percent, resets_at, group })
 }
 
-fn emit_usage(u: Option<&Value>, on_event: &mut impl FnMut(StreamCliEvent)) {
+fn extract_model_context_window(v: &Value) -> Option<i64> {
+    if let Some(w) = v
+        .get("context_window")
+        .or_else(|| v.get("contextWindow"))
+        .or_else(|| v.get("modelContextWindow"))
+        .and_then(Value::as_i64)
+        .filter(|&w| w > 0)
+    {
+        return Some(w);
+    }
+    // Claude stream-json `result.modelUsage.<model>.contextWindow`
+    v.get("modelUsage")
+        .and_then(Value::as_object)
+        .and_then(|map| {
+            map.values().find_map(|entry| {
+                entry
+                    .get("contextWindow")
+                    .or_else(|| entry.get("context_window"))
+                    .and_then(Value::as_i64)
+                    .filter(|&w| w > 0)
+            })
+        })
+}
+
+fn emit_usage(
+    u: Option<&Value>,
+    is_cumulative: bool,
+    context_window: Option<i64>,
+    on_event: &mut impl FnMut(StreamCliEvent),
+) {
     let Some(u) = u.filter(|x| x.is_object()) else { return };
     let raw_input = u.get("input_tokens").or_else(|| u.get("inputTokens")).and_then(Value::as_i64).unwrap_or(0);
     let cache_read = u
@@ -525,7 +565,15 @@ fn emit_usage(u: Option<&Value>, on_event: &mut impl FnMut(StreamCliEvent)) {
         .and_then(Value::as_i64)
         .unwrap_or(input_total + output);
     if total > 0 {
-        on_event(StreamCliEvent::Usage { input: input_total, cached: cache_read, output, reasoning, total });
+        on_event(StreamCliEvent::Usage {
+            input: input_total,
+            cached: cache_read,
+            output,
+            reasoning,
+            total,
+            is_cumulative,
+            context_window,
+        });
     }
 }
 
@@ -569,7 +617,17 @@ mod tests {
         assert!(err.is_none());
         assert!(events.iter().any(|e| matches!(e, StreamCliEvent::Delta { text, .. } if text == "Hello ")));
         assert!(events.iter().any(|e| matches!(e, StreamCliEvent::ToolUse { name, .. } if name == "Bash")));
-        assert!(events.iter().any(|e| matches!(e, StreamCliEvent::Usage { input: 150, cached: 20, output: 50, total: 200, .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamCliEvent::Usage {
+                input: 150,
+                cached: 20,
+                output: 50,
+                total: 200,
+                is_cumulative: true,
+                ..
+            }
+        )));
         assert!(events.iter().any(|e| matches!(e, StreamCliEvent::RateLimit(w) if w.minutes == 300 && (w.used_percent - 42.0).abs() < 0.01 && w.resets_at == Some(1_798_029_253_000))));
     }
 

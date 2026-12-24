@@ -23,7 +23,7 @@ use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::kb_qa::{KbQaEvent, QaEmit};
-use crate::{attach, catalog, git, grafana, kb_mcp, knowledge, pds, project, quota};
+use crate::{attach, catalog, git, grafana, guardrail, kb_mcp, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -97,6 +97,12 @@ impl RuntimeMode {
             _ => "workspace-write",
         }
     }
+    fn sandbox_policy(&self) -> Value {
+        match self {
+            Self::FullAccess => json!({"type": "dangerFullAccess"}),
+            _ => json!({"type": "workspaceWrite"}),
+        }
+    }
 }
 
 fn default_auto_archive_enabled() -> bool {
@@ -117,6 +123,22 @@ fn default_kb_l1_max_tokens() -> usize {
 
 fn default_drift_enforcement() -> String {
     devpulse_core::drift::DriftEnforcement::WarnConfirm.as_str().to_string()
+}
+
+fn default_stall_detection_enabled() -> bool {
+    true
+}
+
+fn default_readonly_wrap_up_calls() -> u32 {
+    guardrail::DEFAULT_READONLY_WRAP_UP_CALLS
+}
+
+fn default_readonly_stop_calls() -> u32 {
+    guardrail::DEFAULT_READONLY_STOP_CALLS
+}
+
+fn default_task_timeout_mins() -> u32 {
+    guardrail::DEFAULT_TASK_TIMEOUT_MINS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +178,18 @@ pub struct EngineSettings {
     /// 团队项目若管理员在 Hub 设为 `block`，以管理员强制策略优先。
     #[serde(default = "default_drift_enforcement")]
     pub drift_enforcement: String,
+    /// 行为熔断：无进展检测（连续同文件改后报错 / 同报错 / 工具打转）命中时暂停并询问用户（默认开启）。
+    #[serde(default = "default_stall_detection_enabled")]
+    pub stall_detection_enabled: bool,
+    /// 行为熔断：只读分析工具调用软上限（达到后要求收尾；默认 25，0 表示关闭）。
+    #[serde(default = "default_readonly_wrap_up_calls")]
+    pub readonly_wrap_up_calls: u32,
+    /// 行为熔断：只读分析工具调用硬上限（达到后停止并保留已有结论；默认 40，0 表示关闭）。
+    #[serde(default = "default_readonly_stop_calls")]
+    pub readonly_stop_calls: u32,
+    /// 行为熔断：单任务累计运行时长上限（分钟；超时仅提醒不强杀；默认 20，0 表示关闭）。
+    #[serde(default = "default_task_timeout_mins")]
+    pub task_timeout_mins: u32,
 }
 
 impl Default for EngineSettings {
@@ -173,6 +207,10 @@ impl Default for EngineSettings {
             auto_archive_enabled: true,
             auto_archive_days: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_DAYS,
             drift_enforcement: default_drift_enforcement(),
+            stall_detection_enabled: true,
+            readonly_wrap_up_calls: default_readonly_wrap_up_calls(),
+            readonly_stop_calls: default_readonly_stop_calls(),
+            task_timeout_mins: default_task_timeout_mins(),
         }
     }
 }
@@ -221,6 +259,15 @@ impl From<String> for DispatchInput {
     }
 }
 
+struct TurnUsageTrack {
+    base: [i64; 5],
+    last_total: [i64; 5],
+    calls: i64,
+    last_context: i64,
+    peak_context: i64,
+    context_window: Option<i64>,
+}
+
 struct ThreadCtx {
     session_id: String,
     task_id: String,
@@ -236,13 +283,13 @@ struct ThreadCtx {
     effort: Option<String>,
     /// 曾随回合指定过模型：改回“默认”时需显式还原。
     overridden: bool,
-    /// 本地回合 id → 该回合开始前线程的累计用量。
-    usage_base: HashMap<String, [i64; 5]>,
+    /// 本地回合 id → 该回合的用量跟踪（累计基线、调用次数、单次上下文与峰值）。
+    usage_track: HashMap<String, TurnUsageTrack>,
     /// 本线程当前生效的 PDS MCP 指纹（未启用项目为 `None`）。
     pds_fp: Option<String>,
     /// 本线程当前生效的 Grafana/Loki L2 MCP 指纹（未启用为 `None`）。
     grafana_fp: Option<String>,
-    /// 本线程当前是否处于只读分析沙箱。
+    /// 本线程当前生效的只读分析沙箱标记（仅控制按回合切换 `sandboxPolicy`，不改动系统提示词）。
     read_only: bool,
     /// 本线程是否已挂载 L2 知识库只读 MCP 端点。
     kb_mcp_url: Option<String>,
@@ -271,6 +318,8 @@ struct AcpActiveTurn {
     think_delta_id: String,
     model: Option<String>,
     tool_titles: HashMap<String, String>,
+    observed_tool_calls: HashSet<String>,
+    tool_call_count: u32,
     read_only: bool,
     cancel_requested: bool,
 }
@@ -318,6 +367,14 @@ struct Runtime {
     l2_expanded: HashMap<String, Vec<String>>,
     /// 流式执行中观测到的实时额度窗口（仅驻留内存，不落库、不同步）。
     observed_limits: HashMap<String, (Vec<quota::AgentQuotaWindow>, i64)>,
+    /// 每个活跃回合的行为熔断状态机（无进展检测 + 只读 25/40 次调用限制）。
+    turn_guards: HashMap<String, guardrail::TurnGuardState>,
+    /// 每个活跃回合的时长上限超时提醒定时器句柄（回合结束自动取消）。
+    turn_timeouts: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// 行为熔断主动触发暂停的本地回合（turn_id → (failure_kind, detail)），结算时任务置为待处理。
+    guardrail_paused_turns: HashMap<String, (String, String)>,
+    /// 非 Codex 会话当前生效的推理强度（session_id → effort），用于同会话追问保持强度不破坏缓存。
+    session_efforts: HashMap<String, String>,
 }
 
 struct DispatchGuard {
@@ -447,7 +504,29 @@ impl Engine {
         let b = knowledge::KnowledgeBudget::clamped(s.kb_l0_max_tokens, s.kb_l1_max_tokens);
         s.kb_l0_max_tokens = b.l0_max_tokens;
         s.kb_l1_max_tokens = b.l1_max_tokens;
+        let g = guardrail::GuardrailConfig {
+            stall_detection_enabled: s.stall_detection_enabled,
+            readonly_wrap_up_calls: s.readonly_wrap_up_calls,
+            readonly_stop_calls: s.readonly_stop_calls,
+            task_timeout_mins: s.task_timeout_mins,
+        }
+        .clamped();
+        s.stall_detection_enabled = g.stall_detection_enabled;
+        s.readonly_wrap_up_calls = g.readonly_wrap_up_calls;
+        s.readonly_stop_calls = g.readonly_stop_calls;
+        s.task_timeout_mins = g.task_timeout_mins;
         s
+    }
+
+    pub fn guardrail_config(&self) -> guardrail::GuardrailConfig {
+        let s = self.settings();
+        guardrail::GuardrailConfig {
+            stall_detection_enabled: s.stall_detection_enabled,
+            readonly_wrap_up_calls: s.readonly_wrap_up_calls,
+            readonly_stop_calls: s.readonly_stop_calls,
+            task_timeout_mins: s.task_timeout_mins,
+        }
+        .clamped()
     }
 
     pub fn knowledge_budget(&self) -> knowledge::KnowledgeBudget {
@@ -563,6 +642,17 @@ impl Engine {
         let b = knowledge::KnowledgeBudget::clamped(normalized.kb_l0_max_tokens, normalized.kb_l1_max_tokens);
         normalized.kb_l0_max_tokens = b.l0_max_tokens;
         normalized.kb_l1_max_tokens = b.l1_max_tokens;
+        let g = guardrail::GuardrailConfig {
+            stall_detection_enabled: normalized.stall_detection_enabled,
+            readonly_wrap_up_calls: normalized.readonly_wrap_up_calls,
+            readonly_stop_calls: normalized.readonly_stop_calls,
+            task_timeout_mins: normalized.task_timeout_mins,
+        }
+        .clamped();
+        normalized.stall_detection_enabled = g.stall_detection_enabled;
+        normalized.readonly_wrap_up_calls = g.readonly_wrap_up_calls;
+        normalized.readonly_stop_calls = g.readonly_stop_calls;
+        normalized.task_timeout_mins = g.task_timeout_mins;
         let v = serde_json::to_string(&normalized).map_err(StoreError::from)?;
         lock(&self.store).meta_set("engine_settings", Some(&v))?;
         Ok(())
@@ -742,6 +832,12 @@ impl Engine {
             rt.approvals.clear();
             rt.interrupt_requested.clear();
             rt.readonly_turns.clear();
+            rt.turn_guards.clear();
+            rt.guardrail_paused_turns.clear();
+            rt.session_efforts.clear();
+            for (_, h) in rt.turn_timeouts.drain() {
+                h.abort();
+            }
             rt.stream_cancels.drain().map(|(_, tx)| tx).collect()
         };
         self.task_exit_notify.notify_waiters();
@@ -1027,20 +1123,6 @@ impl Engine {
         out
     }
 
-const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分析定位（严禁修改任何文件）\n\
-- 本轮处于**只读分析与问题定位阶段**：严禁修改、新建、删除任何源码或配置文件，严禁执行写操作命令或 git commit/checkout/reset。\n\
-- 请先只读查阅项目代码结构、路由/页面/组件/接口与知识库，核实提单中提到的页面、按钮、功能或报错在当前项目中是否真实存在。\n\
-- 若信息不足（例如未说明具体是哪个页面/哪个按钮/哪个端，或项目中不存在对应页面/按钮/接口），请明确指出缺失或矛盾之处，并列出最多 3 个具体、可勾选或简短回答的追问问题，等待用户补充。\n\
-- 若定位清晰，请输出简洁结构化结论：① 问题定位（涉及文件与位置）② 拟改动方案 ③ 影响与验证点，最后提示用户确认无误后点击「开始执行」再进入改代码阶段。";
-
-    fn instructions_for_mode(&self, project_id: Option<&str>, read_only: bool) -> String {
-        let mut out = self.instructions_for(project_id);
-        if read_only {
-            out.push_str(Self::READ_ONLY_ANALYSIS_INSTRUCTIONS);
-        }
-        out
-    }
-
     async fn ensure_kb_mcp_url(&self, task: &Task, session: &Session) -> Option<String> {
         if task.scratch || self.settings().knowledge_off {
             return None;
@@ -1083,6 +1165,8 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         let kb_url = self.ensure_kb_mcp_url(&task, session).await;
 
         let server = self.server().await?;
+        // TS-02：只读阶段说明移出 developerInstructions，沙箱策略随 turn/start 按回合切换，
+        // 因此 read_only 变化不再重建/重开线程，保留 Prompt Cache 前缀。
         if !fresh
             && let Some(tid) = &session.engine_thread_id
             && lock(&self.rt)
@@ -1091,7 +1175,6 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                 .is_some_and(|t| {
                     t.pds_fp == desired_pds_fp
                         && t.grafana_fp == desired_grafana_fp
-                        && t.read_only == read_only
                         && t.kb_mcp_url == kb_url
                 })
         {
@@ -1105,7 +1188,7 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             "cwd": cwd,
             "approvalPolicy": approval_policy,
             "sandbox": sandbox_mode,
-            "developerInstructions": self.instructions_for_mode(project_id, read_only),
+            "developerInstructions": self.instructions_for(project_id),
             "serviceName": "devpulse",
         });
         let mut mcp_servers = serde_json::Map::new();
@@ -1182,7 +1265,7 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                 model: resp.get("model").and_then(Value::as_str).map(str::to_string),
                 effort: resp.get("reasoningEffort").and_then(Value::as_str).map(str::to_string),
                 overridden: explicit,
-                usage_base: HashMap::new(),
+                usage_track: HashMap::new(),
                 pds_fp: desired_pds_fp,
                 grafana_fp: desired_grafana_fp,
                 read_only,
@@ -1332,9 +1415,23 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         }
 
         let files = self.collect_attachments(task_id, input.attachments.clone()).await?;
+        let is_first_or_fresh = fresh || switched_agent || session.engine_thread_id.is_none();
+        let was_prev_read_only = !is_first_or_fresh
+            && lock(&self.store)
+                .session_last_turn_was_read_only(&session.id)
+                .unwrap_or(false);
         let tid = self.ensure_thread(session, fresh, read_only).await?;
+        let thread_was_read_only = lock(&self.rt).threads.get(&tid).is_some_and(|t| t.read_only);
         let (model, effort) = self
-            .turn_model_with_override(&tid, input.model.as_deref(), input.effort.as_deref(), agent_cfg)
+            .turn_model_with_override(
+                &tid,
+                input.model.as_deref(),
+                input.effort.as_deref(),
+                agent_cfg,
+                read_only,
+                was_prev_read_only,
+                is_first_or_fresh,
+            )
             .await;
         let ti = match intent {
             "start" => TurnIntent::Start,
@@ -1376,20 +1473,36 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         {
             inputs.push(text_input(&plan.rendered));
         }
+        // TS-02：阶段说明随每回合用户消息发送，避免污染系统提示词
+        if read_only {
+            inputs.push(text_input(&guardrail::format_read_only_phase_prompt()));
+        } else if was_prev_read_only || thread_was_read_only {
+            inputs.push(text_input(&guardrail::format_execution_resume_prompt()));
+        }
         {
             let mut rt = lock(&self.rt);
             if let Some(t) = rt.threads.get_mut(&tid) {
                 t.pending_turn = Some(turn.id.clone());
                 t.plan = None;
+                t.read_only = read_only;
             }
         }
+        self.begin_turn_guard(task_id, &session.id, &turn.id, read_only);
         let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session: s });
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
         self.emit_task(task_id);
 
         self.record_attachments(task_id, &turn.id, &files);
+        let settings = self.settings();
         let mut params = json!({"threadId": tid, "input": inputs, "clientUserMessageId": turn.id});
+        if read_only {
+            params["approvalPolicy"] = json!("never");
+            params["sandboxPolicy"] = json!({"type": "readOnly"});
+        } else if was_prev_read_only || thread_was_read_only {
+            params["approvalPolicy"] = json!(settings.mode.approval());
+            params["sandboxPolicy"] = settings.mode.sandbox_policy();
+        }
         if let Some(m) = &model {
             params["model"] = json!(m);
         }
@@ -1483,6 +1596,11 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             }
         }
 
+        let was_prev_read_only = !fresh
+            && !switched_agent
+            && lock(&self.store)
+                .session_last_turn_was_read_only(&session.id)
+                .unwrap_or(false);
         let ti = match intent {
             "start" => TurnIntent::Start,
             "fresh_context" => TurnIntent::FreshContext,
@@ -1555,14 +1673,20 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             full_text.push_str("\n\n");
             full_text.push_str(&plan.rendered);
         }
+        // TS-02：首轮只注入稳定系统规范（不含只读禁令）；阶段说明随每回合用户消息发送
         if !handle.instructions_sent.swap(true, Ordering::SeqCst) {
             let project_id = if task.scratch { None } else { task.project_id.as_deref() };
-            let instr = self.instructions_for_mode(project_id, read_only);
+            let instr = self.instructions_for(project_id);
             if !instr.trim().is_empty() {
                 full_text = format!("{instr}\n\n---\n\n{full_text}");
             }
-        } else if read_only {
-            full_text = format!("{}\n\n---\n\n{full_text}", Self::READ_ONLY_ANALYSIS_INSTRUCTIONS);
+        }
+        if read_only {
+            full_text.push_str("\n\n");
+            full_text.push_str(&guardrail::format_read_only_phase_prompt());
+        } else if was_prev_read_only {
+            full_text.push_str("\n\n");
+            full_text.push_str(&guardrail::format_execution_resume_prompt());
         }
         prompt_blocks.push(json!({"type": "text", "text": full_text}));
 
@@ -1577,11 +1701,14 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                 think_delta_id: format!("acp-think-{}", turn.id),
                 model: effective_model.clone(),
                 tool_titles: HashMap::new(),
+                observed_tool_calls: HashSet::new(),
+                tool_call_count: 0,
                 read_only,
                 cancel_requested: false,
             });
         }
         lock(&self.rt).active_tasks.insert(task_id.clone());
+        self.begin_turn_guard(&task_id, &session.id, &turn.id, read_only);
         let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.clone(), turn: turn.clone() });
@@ -1653,10 +1780,27 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                     let reasoning = u.get("thoughtTokens").or_else(|| u.get("reasoningTokens")).or_else(|| u.get("reasoning_tokens")).and_then(Value::as_i64).unwrap_or(0);
                     let input_total = raw_input + cached + cache_create;
                     let total = u.get("totalTokens").or_else(|| u.get("total_tokens")).and_then(Value::as_i64).unwrap_or(input_total + output);
-                    (total > 0).then_some((input_total, cached, output, reasoning, total))
+                    let explicit_last = u
+                        .get("lastInputTokens")
+                        .or_else(|| u.get("contextTokens"))
+                        .or_else(|| u.get("contextUsed"))
+                        .and_then(Value::as_i64)
+                        .filter(|&n| n > 0);
+                    let context_window = u
+                        .get("contextWindow")
+                        .or_else(|| u.get("context_window"))
+                        .or_else(|| u.get("modelContextWindow"))
+                        .and_then(Value::as_i64)
+                        .filter(|&w| w > 0);
+                    (total > 0).then_some((input_total, cached, output, reasoning, total, explicit_last, context_window))
                 });
                 if acp_usage.is_some() || at.model.is_some() {
-                    let (input, cached, output, reasoning, total) = acp_usage.unwrap_or((0, 0, 0, 0, 0));
+                    let (input, cached, output, reasoning, total, explicit_last, context_window) =
+                        acp_usage.unwrap_or((0, 0, 0, 0, 0, None, None));
+                    // ACP 只在回合末报一次汇总：若未发生工具调用（单次请求）或显式带单次上下文才记 last_context，
+                    // 避免把多次工具调用后的累计输入误当单次上下文触发 75% 提醒。
+                    let single_ctx = explicit_last.unwrap_or_else(|| if at.tool_call_count == 0 { input } else { 0 });
+                    let calls = if total > 0 { (at.tool_call_count as i64).saturating_add(1) } else { 0 };
                     let usage = TurnUsage {
                         turn_id: at.turn_id.clone(),
                         model: at.model.clone(),
@@ -1666,6 +1810,10 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                         output,
                         reasoning,
                         total,
+                        calls,
+                        last_context: single_ctx,
+                        peak_context: single_ctx,
+                        context_window,
                     };
                     let _ = lock(&engine.store).set_turn_usage(&usage);
                     engine.check_l3_threshold(&task_id, &sess_id, &at.turn_id, &usage);
@@ -1855,7 +2003,7 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         Ok(handle)
     }
 
-    fn on_acp_update(&self, h: &AcpSessionHandle, params: &Value) {
+    fn on_acp_update(self: &Arc<Self>, h: &AcpSessionHandle, params: &Value) {
         let Some(upd) = params.get("update") else { return };
         let kind = upd.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
         match kind {
@@ -1910,9 +2058,24 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                     at.tool_titles.insert(call_id.clone(), t);
                 }
                 let resolved_title = title.or_else(|| at.tool_titles.get(&call_id).cloned()).unwrap_or_else(|| "tool".into());
+                let is_terminal = matches!(status, "completed" | "failed");
+                let first_terminal = if is_terminal {
+                    let dedup_key = if call_id.is_empty() {
+                        format!("{}:{}", resolved_title, at.tool_call_count)
+                    } else {
+                        call_id.clone()
+                    };
+                    let inserted = at.observed_tool_calls.insert(dedup_key);
+                    if inserted {
+                        at.tool_call_count = at.tool_call_count.saturating_add(1);
+                    }
+                    inserted
+                } else {
+                    false
+                };
                 drop(guard);
 
-                if matches!(status, "completed" | "failed") {
+                if is_terminal {
                     let payload = json!({
                         "id": call_id,
                         "type": resolved_title,
@@ -1924,8 +2087,13 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                     if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ToolCall, Some(&call_id), &payload) {
                         self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
                     }
-                    if upd.get("kind").and_then(Value::as_str) == Some("edit") {
-                        self.emit(EngineEvent::DiffUpdated { task_id: h.task_id.clone(), turn_id });
+                    let tool_kind = upd.get("kind").and_then(Value::as_str).unwrap_or("");
+                    if tool_kind == "edit" {
+                        self.emit(EngineEvent::DiffUpdated { task_id: h.task_id.clone(), turn_id: turn_id.clone() });
+                    }
+                    if first_terminal {
+                        let obs = acp_tool_observation(tool_kind, &resolved_title, status, upd.get("rawInput"), upd.get("rawOutput"));
+                        self.observe_turn_guard(&h.task_id, &h.session_id, &turn_id, None, obs);
                     }
                 } else {
                     self.emit(EngineEvent::ItemLive {
@@ -2068,6 +2236,11 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             .flatten()
             .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → Agent」检查路径或安装该 CLI", agent_cfg.name)))?;
 
+        let is_first_or_fresh = fresh || switched_agent || session.engine_thread_id.is_none();
+        let was_prev_read_only = !is_first_or_fresh
+            && lock(&self.store)
+                .session_last_turn_was_read_only(&session.id)
+                .unwrap_or(false);
         let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
         let kb_plan = if task.scratch {
             None
@@ -2140,6 +2313,14 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             prompt_text.push_str("\n\n");
             prompt_text.push_str(&plan.rendered);
         }
+        // TS-02：只读阶段说明移出系统提示词，改为随每回合用户消息发送（避免 Claude 首轮固定系统提示导致“严禁修改”残留）
+        if read_only {
+            prompt_text.push_str("\n\n");
+            prompt_text.push_str(&guardrail::format_read_only_phase_prompt());
+        } else if was_prev_read_only {
+            prompt_text.push_str("\n\n");
+            prompt_text.push_str(&guardrail::format_execution_resume_prompt());
+        }
 
         let model = input
             .model
@@ -2148,16 +2329,24 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| agent_cfg.default_model.clone());
-        let effort = input
-            .effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| agent_cfg.default_effort.clone());
+        let prev_session_effort = lock(&self.rt).session_efforts.get(&session.id).cloned();
+        let supported_efforts = self.cached_supported_efforts(&agent_cfg.id, model.as_deref());
+        let effort = guardrail::resolve_turn_effort(
+            input.effort.as_deref(),
+            agent_cfg.default_effort.as_deref(),
+            prev_session_effort.as_deref(),
+            read_only,
+            was_prev_read_only,
+            is_first_or_fresh,
+            supported_efforts.as_deref(),
+        );
+        if let Some(ref e) = effort {
+            lock(&self.rt).session_efforts.insert(session.id.clone(), e.clone());
+        }
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
-        let system_append = if session.engine_thread_id.is_none() || fresh || read_only {
-            Some(self.instructions_for_mode(project_id, read_only))
+        // TS-02：仅首轮/新上下文注入稳定系统提示（不含只读禁令），绝不在后续续接时反复变更系统提示
+        let system_append = if session.engine_thread_id.is_none() || fresh {
+            Some(self.instructions_for(project_id))
         } else {
             None
         };
@@ -2203,6 +2392,7 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             rt.active_tasks.insert(task_id.clone());
             rt.stream_cancels.insert(task_id.clone(), cancel_tx);
         }
+        self.begin_turn_guard(&task_id, &session.id, &turn.id, read_only);
         let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.clone(), turn: turn.clone() });
@@ -2215,6 +2405,17 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         tokio::spawn(async move {
             let mut detected_model = model;
             let mut recorded_agent_msg = false;
+            let mut pending_tools: HashMap<String, (ItemKind, String, String)> = HashMap::new();
+            let mut calls: i64 = 0;
+            let mut cum_input: i64 = 0;
+            let mut cum_cached: i64 = 0;
+            let mut cum_output: i64 = 0;
+            let mut cum_reasoning: i64 = 0;
+            let mut cum_total: i64 = 0;
+            let mut last_context: i64 = 0;
+            let mut peak_context: i64 = 0;
+            let mut context_window: Option<i64> = None;
+
             let outcome = stream_cli::run_turn(req, cancel_rx, |ev| match ev {
                 stream_cli::StreamCliEvent::SessionId(sid) => {
                     if let Ok(s) = lock(&engine.store).set_session_thread(&sess_id, &sid) {
@@ -2260,15 +2461,22 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                         "file_change" => ItemKind::FileChange,
                         _ => ItemKind::ToolCall,
                     };
-                    let payload = if kind == ItemKind::Command {
-                        json!({"id": id, "type": "commandExecution", "command": input.get("command").and_then(Value::as_str).unwrap_or(&name), "input": input})
+                    let target = if kind == ItemKind::Command {
+                        input.get("command").and_then(Value::as_str).unwrap_or(&name).to_string()
                     } else if kind == ItemKind::FileChange {
-                        let path = input
+                        input
                             .get("file_path")
                             .or_else(|| input.get("path"))
                             .and_then(Value::as_str)
-                            .unwrap_or("file");
-                        json!({"id": id, "type": "fileChange", "changes": [{"path": path, "kind": {"type": "edit"}, "diff": ""}]})
+                            .unwrap_or("file")
+                            .to_string()
+                    } else {
+                        extract_tool_target(&input)
+                    };
+                    let payload = if kind == ItemKind::Command {
+                        json!({"id": id, "type": "commandExecution", "command": target, "input": input})
+                    } else if kind == ItemKind::FileChange {
+                        json!({"id": id, "type": "fileChange", "changes": [{"path": target, "kind": {"type": "edit"}, "diff": ""}]})
                     } else {
                         json!({"id": id, "type": name, "input": input})
                     };
@@ -2278,19 +2486,91 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                     }
                     if kind == ItemKind::FileChange {
                         engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+                        engine.observe_turn_guard(
+                            &task_id,
+                            &sess_id,
+                            &turn_id,
+                            None,
+                            guardrail::ToolObservation::FileChange { paths: vec![target] },
+                        );
+                    } else if id.is_empty() {
+                        let obs = if kind == ItemKind::Command {
+                            guardrail::ToolObservation::Command { command: target, exit_code: None, output_excerpt: String::new() }
+                        } else {
+                            guardrail::ToolObservation::ToolCall { name, target, is_error: false, error_excerpt: String::new() }
+                        };
+                        engine.observe_turn_guard(&task_id, &sess_id, &turn_id, None, obs);
+                    } else {
+                        pending_tools.insert(id, (kind, name, target));
                     }
                 }
-                stream_cli::StreamCliEvent::ToolResult { .. } => {}
-                stream_cli::StreamCliEvent::Usage { input, cached, output, reasoning, total } => {
+                stream_cli::StreamCliEvent::ToolResult { tool_use_id, content, is_error } => {
+                    if let Some((kind, name, target)) = pending_tools.remove(&tool_use_id) {
+                        let obs = if kind == ItemKind::Command {
+                            guardrail::ToolObservation::Command {
+                                command: target,
+                                exit_code: Some(if is_error { 1 } else { 0 }),
+                                output_excerpt: content,
+                            }
+                        } else {
+                            guardrail::ToolObservation::ToolCall {
+                                name,
+                                target,
+                                is_error,
+                                error_excerpt: if is_error { content } else { String::new() },
+                            }
+                        };
+                        engine.observe_turn_guard(&task_id, &sess_id, &turn_id, None, obs);
+                    }
+                }
+                stream_cli::StreamCliEvent::Usage {
+                    input,
+                    cached,
+                    output,
+                    reasoning,
+                    total,
+                    is_cumulative,
+                    context_window: reported_window,
+                } => {
+                    if let Some(w) = reported_window {
+                        context_window = Some(w);
+                    }
+                    if is_cumulative {
+                        // 回合末 `result.usage` 是累计账单值：更新账单合计，但绝不把累计 input 覆盖到单次上下文占用 last_context
+                        if calls == 0 {
+                            calls = 1;
+                            last_context = input;
+                            peak_context = peak_context.max(input);
+                        }
+                        cum_input = input;
+                        cum_cached = cached;
+                        cum_output = output;
+                        cum_reasoning = reasoning;
+                        cum_total = total;
+                    } else {
+                        // 逐条 `assistant.message.usage` 是单次模型调用的实时上下文占用
+                        calls += 1;
+                        last_context = input;
+                        peak_context = peak_context.max(input);
+                        cum_input += input;
+                        cum_cached += cached;
+                        cum_output += output;
+                        cum_reasoning += reasoning;
+                        cum_total += total;
+                    }
                     let u = TurnUsage {
                         turn_id: turn_id.clone(),
                         model: detected_model.clone(),
                         effort: effort.clone(),
-                        input,
-                        cached,
-                        output,
-                        reasoning,
-                        total,
+                        input: cum_input,
+                        cached: cum_cached,
+                        output: cum_output,
+                        reasoning: cum_reasoning,
+                        total: cum_total,
+                        calls,
+                        last_context,
+                        peak_context,
+                        context_window,
                     };
                     let _ = lock(&engine.store).set_turn_usage(&u);
                     engine.check_l3_threshold(&task_id, &sess_id, &turn_id, &u);
@@ -2461,13 +2741,41 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         cards
     }
 
-    /// 本回合要显式指定的模型与强度（支持单轮覆盖 → Agent 默认 → 全局设置 → codex 默认）。
+    fn cached_supported_efforts(&self, agent_id: &str, model_id: Option<&str>) -> Option<Vec<String>> {
+        let map = lock(&self.models);
+        if let Some(list) = map.get(agent_id) {
+            let m = match model_id {
+                Some(id) => list.iter().find(|x| x.id == id),
+                None => list.iter().find(|x| x.is_default).or_else(|| list.first()),
+            };
+            if let Some(m) = m {
+                return Some(m.efforts.iter().map(|e| e.id.clone()).collect());
+            }
+        }
+        if let Some(spec) = agents::builtin_spec(agent_id)
+            && !spec.default_models.is_empty()
+        {
+            let m = match model_id {
+                Some(id) => spec.default_models.iter().find(|x| x.id == id),
+                None => spec.default_models.iter().find(|x| x.is_default).or_else(|| spec.default_models.first()),
+            };
+            if let Some(m) = m {
+                return Some(m.efforts.iter().map(|e| (*e).to_string()).collect());
+            }
+        }
+        None
+    }
+
+    /// 本回合要显式指定的模型与强度（模型不降级换小模型；未手选强度时按阶段默认降推理强度：只读 `low`、新任务 `medium`、追问沿用保缓存）。
     async fn turn_model_with_override(
         self: &Arc<Self>,
         tid: &str,
         override_model: Option<&str>,
         override_effort: Option<&str>,
         agent_cfg: &AgentConfig,
+        read_only: bool,
+        was_prev_read_only: bool,
+        is_first_or_fresh: bool,
     ) -> (Option<String>, Option<String>) {
         let s = self.settings();
         let chosen = override_model
@@ -2476,31 +2784,47 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             .map(str::to_string)
             .or_else(|| agent_cfg.default_model.clone())
             .or_else(|| s.model.filter(|m| !m.is_empty()));
-        let chosen_effort = override_effort
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-            .map(str::to_string)
-            .or_else(|| agent_cfg.default_effort.clone())
+        let configured_effort = agent_cfg
+            .default_effort
+            .clone()
             .or_else(|| s.effort.filter(|e| !e.is_empty()));
-        let restore = chosen.is_none() && lock(&self.rt).threads.get(tid).is_some_and(|t| t.overridden);
-        let (model, effort) = if restore {
+        let (restore, thread_model, thread_effort) = {
+            let rt = lock(&self.rt);
+            let t = rt.threads.get(tid);
+            (
+                chosen.is_none() && t.is_some_and(|x| x.overridden),
+                t.and_then(|x| x.model.clone()),
+                t.and_then(|x| x.effort.clone()),
+            )
+        };
+        let (model, default_effort_from_restore) = if restore {
             match self.models(false).await.ok().and_then(|l| l.into_iter().find(|m| m.is_default)) {
                 Some(d) => (Some(d.id), d.default_effort),
                 None => (None, None),
             }
-        } else if chosen.is_some() {
-            (chosen, chosen_effort)
         } else {
-            (None, None)
+            (chosen, None)
         };
-        if let Some(m) = &model
-            && let Some(t) = lock(&self.rt).threads.get_mut(tid)
-        {
-            t.model = Some(m.clone());
-            if effort.is_some() {
-                t.effort = effort.clone();
+        let effective_model_id = model.as_deref().or(thread_model.as_deref());
+        let supported_efforts = self.cached_supported_efforts(&agent_cfg.id, effective_model_id);
+        let fallback_cfg_effort = configured_effort.or(default_effort_from_restore);
+        let effort = guardrail::resolve_turn_effort(
+            override_effort,
+            fallback_cfg_effort.as_deref(),
+            thread_effort.as_deref(),
+            read_only,
+            was_prev_read_only,
+            is_first_or_fresh,
+            supported_efforts.as_deref(),
+        );
+        if let Some(t) = lock(&self.rt).threads.get_mut(tid) {
+            if let Some(m) = &model {
+                t.model = Some(m.clone());
+                t.overridden = !restore;
             }
-            t.overridden = !restore;
+            if let Some(e) = &effort {
+                t.effort = Some(e.clone());
+            }
         }
         (model, effort)
     }
@@ -2529,19 +2853,54 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         }
     }
 
-    /// 由线程累计用量推出本回合用量。累计值可重复、可漏收，结果不受影响。
+    /// 由线程累计用量与最近一次调用用量推出本回合账单与当前上下文占用（TS-01）。
+    /// 累计值可重复、可漏收，结果不受影响；`last` 精确反映当前上下文占用，不与回合累计混淆。
     fn on_usage(&self, task_id: &str, tid: &str, p: &Value) -> Result<()> {
         // 恢复线程时会补发旧回合的用量：只认已绑定的回合，绝不落到等待中的新回合上
         let Some(turn_id) = p.get("turnId").and_then(Value::as_str).and_then(|t| lock(&self.rt).turn_map.get(t).cloned()) else { return Ok(()) };
         let (Some(total), Some(last)) = (p.pointer("/tokenUsage/total").map(breakdown), p.pointer("/tokenUsage/last").map(breakdown)) else { return Ok(()) };
+        let reported_window = p
+            .pointer("/tokenUsage/modelContextWindow")
+            .or_else(|| p.get("modelContextWindow"))
+            .and_then(Value::as_i64)
+            .filter(|&w| w > 0);
         let (usage, session_id) = {
             let mut rt = lock(&self.rt);
             let Some(t) = rt.threads.get_mut(tid) else { return Ok(()) };
-            let first = std::array::from_fn(|i| (total[i] - last[i]).max(0));
-            let base = *t.usage_base.entry(turn_id.clone()).or_insert(first);
-            let d: [i64; 5] = std::array::from_fn(|i| (total[i] - base[i]).max(0));
+            let first_base = std::array::from_fn(|i| (total[i] - last[i]).max(0));
+            let track = t.usage_track.entry(turn_id.clone()).or_insert_with(|| TurnUsageTrack {
+                base: first_base,
+                last_total: total,
+                calls: 1,
+                last_context: last[0].max(0),
+                peak_context: last[0].max(0),
+                context_window: reported_window,
+            });
+            if total != track.last_total {
+                track.calls = track.calls.saturating_add(1);
+                track.last_total = total;
+                track.last_context = last[0].max(0);
+                track.peak_context = track.peak_context.max(track.last_context);
+            }
+            if let Some(w) = reported_window {
+                track.context_window = Some(w);
+            }
+            let d: [i64; 5] = std::array::from_fn(|i| (total[i] - track.base[i]).max(0));
             (
-                TurnUsage { turn_id: turn_id.clone(), model: t.model.clone(), effort: t.effort.clone(), input: d[0], cached: d[1], output: d[2], reasoning: d[3], total: d[4] },
+                TurnUsage {
+                    turn_id: turn_id.clone(),
+                    model: t.model.clone(),
+                    effort: t.effort.clone(),
+                    input: d[0],
+                    cached: d[1],
+                    output: d[2],
+                    reasoning: d[3],
+                    total: d[4],
+                    calls: track.calls,
+                    last_context: track.last_context,
+                    peak_context: track.peak_context,
+                    context_window: track.context_window,
+                },
                 t.session_id.clone(),
             )
         };
@@ -2551,16 +2910,21 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         Ok(())
     }
 
-    /// L3 75% 阈值检测：当输入用量达到模型上下文窗口的 75% 时发出一则提醒，提示可一键结构化压缩并重注 L0/L1。
+    /// L3 75% 阈值检测（TS-01）：严格使用**单次调用当前上下文占用 (`last_context`)** 与**真实上下文窗口 (`context_window`)**
+    /// 判断占用比例，绝不使用整回合累计 `input`；仅做压缩提醒，绝不做 Token 闸门拦截。
     fn check_l3_threshold(&self, task_id: &str, session_id: &str, turn_id: &str, usage: &TurnUsage) {
-        if usage.input <= 0 {
+        let current_ctx = usage.last_context;
+        if current_ctx <= 0 {
             return;
         }
-        let window = knowledge::model_context_window(usage.model.as_deref()) as i64;
+        let window = usage
+            .context_window
+            .filter(|&w| w > 0)
+            .unwrap_or_else(|| knowledge::model_context_window(usage.model.as_deref()) as i64);
         if window <= 0 {
             return;
         }
-        let pct = ((usage.input * 100) / window).clamp(0, 100) as u8;
+        let pct = ((current_ctx * 100) / window).clamp(0, 100) as u8;
         if pct < knowledge::DEFAULT_L3_COMPACT_THRESHOLD_PCT {
             return;
         }
@@ -2577,9 +2941,12 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             &json!({
                 "type": "context_threshold",
                 "percent": pct,
-                "input_tokens": usage.input,
+                "context_tokens": current_ctx,
+                "input_tokens": current_ctx,
                 "window_tokens": window,
-                "text": format!("上下文占用已达 {pct}%（{}/{} tokens），建议点击「结构化压缩」开启新上下文并重注 L0/L1 核心规范", usage.input, window),
+                "cumulative_input": usage.input,
+                "calls": usage.calls,
+                "text": format!("当前上下文占用已达 {pct}%（{}/{} tokens），建议点击「结构化压缩」开启新上下文并重注 L0/L1 核心规范", current_ctx, window),
             }),
         ) {
             self.emit(EngineEvent::ItemAppended {
@@ -2662,16 +3029,20 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         }
         let budget = self.knowledge_budget();
         let prefs = self.task_kb_prefs_get(&task.id);
-        let already_sent: HashSet<String> = if fresh {
+        // TS-03：按已落库记录对所有 Agent（Codex / Claude / Grok / ACP）去重 L0/L1，跨重启不重发；
+        // 换 Agent（新 session）、fresh_context、压缩后或首次尚未建立引擎线程时自动重新注入。
+        let already_sent: HashSet<String> = if fresh || (tid.is_none() && session.engine_thread_id.is_none()) {
             HashSet::new()
-        } else if let Some(tid) = tid {
-            lock(&self.rt)
-                .threads
-                .get(tid)
-                .map(|t| t.knowledge.clone())
-                .unwrap_or_default()
         } else {
-            HashSet::new()
+            let mut set = lock(&self.store)
+                .session_injected_knowledge(&session.id)
+                .unwrap_or_default();
+            if let Some(tid) = tid
+                && let Some(t) = lock(&self.rt).threads.get(tid)
+            {
+                set.extend(t.knowledge.iter().cloned());
+            }
+            set
         };
         let text = text.to_string();
         let plan = tokio::task::spawn_blocking(move || {
@@ -3068,7 +3439,239 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         t.active.as_ref().map(|a| a.1.clone()).or_else(|| t.pending_turn.clone())
     }
 
-    fn on_notification(&self, method: &str, p: &Value) -> Result<()> {
+    /// 为新启动的回合初始化行为熔断状态机与单任务时长上限超时提醒定时器。
+    fn begin_turn_guard(self: &Arc<Self>, task_id: &str, session_id: &str, turn_id: &str, read_only: bool) {
+        self.begin_turn_guard_inner(task_id, session_id, turn_id, read_only, None);
+    }
+
+    fn begin_turn_guard_inner(
+        self: &Arc<Self>,
+        task_id: &str,
+        _session_id: &str,
+        turn_id: &str,
+        read_only: bool,
+        timeout_override_ms: Option<u64>,
+    ) {
+        let cfg = self.guardrail_config();
+        {
+            let mut rt = lock(&self.rt);
+            rt.turn_guards
+                .insert(turn_id.to_string(), guardrail::TurnGuardState::new(read_only, cfg));
+            if let Some(old) = rt.turn_timeouts.remove(turn_id) {
+                old.abort();
+            }
+        }
+        if cfg.task_timeout_mins == 0 && timeout_override_ms.is_none() {
+            return;
+        }
+        let prior_ms = lock(&self.store).task_prior_active_ms(task_id).unwrap_or(0);
+        let limit_ms = (cfg.task_timeout_mins.max(1) as i64) * 60_000;
+        let wait_ms = timeout_override_ms.unwrap_or_else(|| {
+            if prior_ms < limit_ms {
+                (limit_ms - prior_ms).max(1_000) as u64
+            } else {
+                // 历史已超限但用户主动续跑：给本轮一个完整的单次上限窗口后再提醒，避免一启动就刷屏
+                limit_ms as u64
+            }
+        });
+        let eng = self.clone();
+        let tid_task = task_id.to_string();
+        let tid_turn = turn_id.to_string();
+        let limit_mins = cfg.task_timeout_mins.max(1);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let still_running = lock(&eng.rt).turn_guards.contains_key(&tid_turn);
+            if !still_running {
+                return;
+            }
+            let elapsed_mins = ((prior_ms + wait_ms as i64) / 60_000).max(limit_mins as i64);
+            let msg = format!(
+                "任务累计运行时长已达上限（约 {elapsed_mins} 分钟 / 上限 {limit_mins} 分钟），请检查当前进展，按需纠偏或点击「停止」。"
+            );
+            if let Ok(Some(item)) = lock(&eng.store).append_item(
+                &tid_turn,
+                ItemKind::Notice,
+                None,
+                &json!({
+                    "type": "guardrail_timeout",
+                    "elapsed_mins": elapsed_mins,
+                    "limit_mins": limit_mins,
+                    "text": msg,
+                }),
+            ) {
+                eng.emit(EngineEvent::ItemAppended {
+                    task_id: tid_task.clone(),
+                    item,
+                });
+            }
+            eng.emit(EngineEvent::Notify {
+                task_id: tid_task,
+                title: "任务运行超时提醒".into(),
+                body: format!("累计运行已达 {elapsed_mins} 分钟（上限 {limit_mins} 分钟），请检查进展"),
+                level: "warn".into(),
+            });
+        });
+        lock(&self.rt).turn_timeouts.insert(turn_id.to_string(), handle);
+    }
+
+    /// 将工具/命令/文件事件喂入当前回合的行为熔断状态机，按需发出收尾纠偏、自动停止或无进展暂停询问。
+    fn observe_turn_guard(
+        self: &Arc<Self>,
+        task_id: &str,
+        _session_id: &str,
+        turn_id: &str,
+        codex_tid: Option<&str>,
+        obs: guardrail::ToolObservation,
+    ) {
+        let actions = {
+            let mut rt = lock(&self.rt);
+            let Some(guard) = rt.turn_guards.get_mut(turn_id) else {
+                return;
+            };
+            guard.observe(obs)
+        };
+        for act in actions {
+            match act {
+                guardrail::GuardrailAction::ReadOnlyWrapUp { tool_calls, limit } => {
+                    let can_steer = codex_tid.is_some();
+                    let text = if can_steer {
+                        format!(
+                            "只读分析已调用 {tool_calls} 次工具（达到 {limit} 次收尾线），已向 Agent 发送纠偏要求尽快收敛并输出定位结论（达到上限将自动停止）。"
+                        )
+                    } else {
+                        format!(
+                            "只读分析已调用 {tool_calls} 次工具（达到 {limit} 次收尾线），请留意收敛进度（达到硬上限将自动停止并保留已有分析过程）。"
+                        )
+                    };
+                    if let Ok(Some(item)) = lock(&self.store).append_item(
+                        turn_id,
+                        ItemKind::Notice,
+                        None,
+                        &json!({
+                            "type": "guardrail_notice",
+                            "reason": "readonly_wrap_up",
+                            "tool_calls": tool_calls,
+                            "limit": limit,
+                            "text": text,
+                        }),
+                    ) {
+                        self.emit(EngineEvent::ItemAppended {
+                            task_id: task_id.to_string(),
+                            item,
+                        });
+                    }
+                    self.emit(EngineEvent::Notify {
+                        task_id: task_id.to_string(),
+                        title: "只读分析提醒收尾".into(),
+                        body: format!("已调用 {tool_calls} 次只读工具，建议尽快收敛输出结论"),
+                        level: "info".into(),
+                    });
+                    if let Some(tid) = codex_tid {
+                        let active_et = lock(&self.rt)
+                            .threads
+                            .get(tid)
+                            .and_then(|t| t.active.as_ref().map(|a| a.0.clone()));
+                        if let Some(engine_turn) = active_et {
+                            let eng = self.clone();
+                            let tid_owned = tid.to_string();
+                            tokio::spawn(async move {
+                                if let Ok(server) = eng.server().await {
+                                    let _ = server
+                                        .request(
+                                            "turn/steer",
+                                            json!({
+                                                "threadId": tid_owned,
+                                                "expectedTurnId": engine_turn,
+                                                "input": [text_input(guardrail::READONLY_WRAP_UP_STEER_TEXT)],
+                                            }),
+                                        )
+                                        .await;
+                                }
+                            });
+                        }
+                    }
+                }
+                guardrail::GuardrailAction::ReadOnlyHardStop { tool_calls, limit } => {
+                    let detail = format!("只读分析已达到 {limit} 次工具调用上限（已调用 {tool_calls} 次）");
+                    let text = format!(
+                        "{detail}，已自动停止并保留已有分析线索。请查看上方过程后补充范围，或直接点击「开始执行」。"
+                    );
+                    if let Ok(Some(item)) = lock(&self.store).append_item(
+                        turn_id,
+                        ItemKind::Notice,
+                        None,
+                        &json!({
+                            "type": "guardrail_paused",
+                            "reason": "readonly_call_limit",
+                            "tool_calls": tool_calls,
+                            "limit": limit,
+                            "detail": detail,
+                            "text": text,
+                        }),
+                    ) {
+                        self.emit(EngineEvent::ItemAppended {
+                            task_id: task_id.to_string(),
+                            item,
+                        });
+                    }
+                    lock(&self.rt)
+                        .guardrail_paused_turns
+                        .insert(turn_id.to_string(), ("guardrail_readonly_limit".into(), detail.clone()));
+                    self.emit(EngineEvent::Notify {
+                        task_id: task_id.to_string(),
+                        title: "只读分析达上限 · 已停止".into(),
+                        body: detail,
+                        level: "warn".into(),
+                    });
+                    let eng = self.clone();
+                    let tid_task = task_id.to_string();
+                    tokio::spawn(async move {
+                        let _ = eng.interrupt(&tid_task).await;
+                    });
+                }
+                guardrail::GuardrailAction::StallPause { kind, detail } => {
+                    let text = format!(
+                        "检测到可能陷入无进展循环（{}：{}），已暂停执行并等待你的确认：请补充排查思路后继续，或点击停止结束任务。",
+                        kind.label(),
+                        detail
+                    );
+                    if let Ok(Some(item)) = lock(&self.store).append_item(
+                        turn_id,
+                        ItemKind::Notice,
+                        None,
+                        &json!({
+                            "type": "guardrail_paused",
+                            "reason": "stall_detected",
+                            "kind": kind.as_str(),
+                            "detail": detail,
+                            "text": text,
+                        }),
+                    ) {
+                        self.emit(EngineEvent::ItemAppended {
+                            task_id: task_id.to_string(),
+                            item,
+                        });
+                    }
+                    lock(&self.rt)
+                        .guardrail_paused_turns
+                        .insert(turn_id.to_string(), ("guardrail_stall".into(), detail.clone()));
+                    self.emit(EngineEvent::Notify {
+                        task_id: task_id.to_string(),
+                        title: "检测到无进展 · 已暂停询问".into(),
+                        body: detail,
+                        level: "warn".into(),
+                    });
+                    let eng = self.clone();
+                    let tid_task = task_id.to_string();
+                    tokio::spawn(async move {
+                        let _ = eng.interrupt(&tid_task).await;
+                    });
+                }
+            }
+        }
+    }
+
+    fn on_notification(self: &Arc<Self>, method: &str, p: &Value) -> Result<()> {
         if method == "account/rateLimits/updated" {
             self.emit(EngineEvent::QuotaChanged);
             return Ok(());
@@ -3139,7 +3742,10 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                     self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                 }
                 if kind == ItemKind::FileChange {
-                    self.emit(EngineEvent::DiffUpdated { task_id, turn_id });
+                    self.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+                }
+                if let Some(obs) = codex_item_observation(kind, item) {
+                    self.observe_turn_guard(&task_id, &session_id, &turn_id, Some(tid), obs);
                 }
             }
             "thread/tokenUsage/updated" => self.on_usage(&task_id, tid, p)?,
@@ -3296,22 +3902,32 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
     }
 
     fn finish_turn(&self, task_id: &str, session_id: &str, turn_id: &str, status: TurnStatus, failure: Option<(&str, &str)>) -> Result<()> {
-        let (was_readonly, forced_stop) = {
+        let (was_readonly, forced_stop, guardrail_pause) = {
             let mut rt = lock(&self.rt);
             let ro = rt.readonly_turns.remove(turn_id);
             let stopped = rt.interrupt_requested.remove(task_id);
+            rt.turn_guards.remove(turn_id);
+            if let Some(h) = rt.turn_timeouts.remove(turn_id) {
+                h.abort();
+            }
+            let paused = rt.guardrail_paused_turns.remove(turn_id);
             rt.approvals.retain(|_, a| a.turn_id != turn_id);
-            (ro, stopped)
+            (ro, stopped, paused)
         };
-        let effective_status = if forced_stop && status != TurnStatus::Failed {
+        let effective_status = if guardrail_pause.is_some() || (forced_stop && status != TurnStatus::Failed) {
             TurnStatus::Interrupted
         } else {
             status
         };
-        let turn = lock(&self.store).finish_turn(turn_id, effective_status, failure)?;
+        let effective_failure = match (&guardrail_pause, failure) {
+            (Some((fk, fm)), _) => Some((fk.as_str(), fm.as_str())),
+            (None, f) => f,
+        };
+        let turn = lock(&self.store).finish_turn(turn_id, effective_status, effective_failure)?;
         let session = lock(&self.store).set_session_status(session_id, SessionStatus::Idle)?;
         let task_status = match effective_status {
             TurnStatus::Failed => TaskStatus::Attention,
+            TurnStatus::Interrupted if guardrail_pause.is_some() => TaskStatus::Attention,
             TurnStatus::Interrupted => TaskStatus::Stopped,
             TurnStatus::Completed if was_readonly => TaskStatus::Attention,
             _ => TaskStatus::Done,
@@ -3324,14 +3940,17 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             TurnStatus::Completed if was_readonly => ("分析完成 · 待确认执行", "info"),
             TurnStatus::Completed => ("任务完成", "success"),
             TurnStatus::Failed => ("任务失败", "error"),
+            TurnStatus::Interrupted if guardrail_pause.is_some() => ("已暂停 · 等待你确认", "warn"),
             _ => ("任务已停止", "info"),
         };
-        let body = match failure {
+        let body = match effective_failure {
             Some((_, m)) => format!("{}：{}", task.title, m),
             None => task.title.clone(),
         };
         self.emit(EngineEvent::TaskUpdated { task });
-        self.emit(EngineEvent::Notify { task_id: task_id.into(), title: title.into(), body, level: level.into() });
+        if guardrail_pause.is_none() {
+            self.emit(EngineEvent::Notify { task_id: task_id.into(), title: title.into(), body, level: level.into() });
+        }
         Ok(())
     }
 
@@ -3486,13 +4105,19 @@ fn breakdown(v: &Value) -> [i64; 5] {
     ["inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"].map(|k| v.get(k).and_then(Value::as_i64).unwrap_or(0))
 }
 
-/// 去掉体积大且前端用不到的字段（命令输出截断到 64KB；附带的知识库正文另有留痕，不随用户消息落库）。
+/// 去掉体积大且前端用不到的字段（命令输出截断到 64KB；附带的知识库正文与阶段提示另有留痕，不随用户消息落库）。
 fn compact_item(item: &Value) -> Value {
     let mut v = item.clone();
     if item.get("type").and_then(Value::as_str) == Some("userMessage")
         && let Some(c) = v.get_mut("content").and_then(Value::as_array_mut)
     {
-        c.retain(|x| !x.get("text").and_then(Value::as_str).is_some_and(|t| t.starts_with(knowledge::INJECT_TAG) || t.starts_with(attach::FILES_TAG)));
+        c.retain(|x| {
+            !x.get("text").and_then(Value::as_str).is_some_and(|t| {
+                t.starts_with(knowledge::INJECT_TAG)
+                    || t.starts_with(attach::FILES_TAG)
+                    || t.starts_with(guardrail::PHASE_PROMPT_TAG)
+            })
+        });
     }
     if let Some(out) = v.get_mut("aggregatedOutput")
         && let Some(s) = out.as_str()
@@ -3507,6 +4132,118 @@ fn compact_item(item: &Value) -> Value {
         }
     }
     v
+}
+
+fn extract_tool_target(input: &Value) -> String {
+    for key in ["file_path", "path", "pattern", "query", "command", "url", "glob"] {
+        if let Some(s) = input.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().chars().take(120).collect();
+        }
+    }
+    if input.is_null() {
+        String::new()
+    } else {
+        input.to_string().chars().take(120).collect()
+    }
+}
+
+fn codex_item_observation(kind: ItemKind, item: &Value) -> Option<guardrail::ToolObservation> {
+    match kind {
+        ItemKind::Command => {
+            let command = item.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            let exit_code = item.get("exitCode").and_then(Value::as_i64);
+            let output_excerpt = item
+                .get("aggregatedOutput")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(2000)
+                .collect();
+            Some(guardrail::ToolObservation::Command { command, exit_code, output_excerpt })
+        }
+        ItemKind::FileChange => {
+            let paths: Vec<String> = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.get("path").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            Some(guardrail::ToolObservation::FileChange { paths })
+        }
+        ItemKind::ToolCall => {
+            let ty = item.get("type").and_then(Value::as_str).unwrap_or("tool");
+            let name = if ty == "mcpToolCall" {
+                format!(
+                    "{}.{}",
+                    item.get("server").and_then(Value::as_str).unwrap_or("mcp"),
+                    item.get("tool").and_then(Value::as_str).unwrap_or("call")
+                )
+            } else {
+                ty.to_string()
+            };
+            let target = item
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| item.get("arguments").map(extract_tool_target))
+                .unwrap_or_default();
+            let is_error = item.get("status").and_then(Value::as_str) == Some("failed")
+                || item.get("error").is_some_and(|e| !e.is_null());
+            let error_excerpt = item
+                .pointer("/error/message")
+                .or_else(|| item.get("error"))
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())))
+                .unwrap_or_default();
+            Some(guardrail::ToolObservation::ToolCall { name, target, is_error, error_excerpt })
+        }
+        _ => None,
+    }
+}
+
+fn acp_tool_observation(
+    tool_kind: &str,
+    title: &str,
+    status: &str,
+    raw_input: Option<&Value>,
+    raw_output: Option<&Value>,
+) -> guardrail::ToolObservation {
+    let is_error = status == "failed";
+    let excerpt = raw_output
+        .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+        .unwrap_or_default()
+        .chars()
+        .take(2000)
+        .collect::<String>();
+    if tool_kind == "edit" {
+        let mut paths = Vec::new();
+        if let Some(p) = raw_input.and_then(|i| i.get("file_path").or_else(|| i.get("path")).and_then(Value::as_str)) {
+            paths.push(p.to_string());
+        } else if !title.is_empty() {
+            paths.push(title.to_string());
+        }
+        return guardrail::ToolObservation::FileChange { paths };
+    }
+    if tool_kind == "execute" {
+        let cmd = raw_input
+            .and_then(|i| i.get("command").and_then(Value::as_str))
+            .unwrap_or(title)
+            .to_string();
+        return guardrail::ToolObservation::Command {
+            command: cmd,
+            exit_code: Some(if is_error { 1 } else { 0 }),
+            output_excerpt: excerpt,
+        };
+    }
+    let target = raw_input.map(extract_tool_target).unwrap_or_else(|| title.to_string());
+    guardrail::ToolObservation::ToolCall {
+        name: title.to_string(),
+        target,
+        is_error,
+        error_excerpt: if is_error { excerpt } else { String::new() },
+    }
 }
 
 /// 由首条消息生成任务标题。
@@ -3579,7 +4316,7 @@ mod tests {
         };
         lock(&e.rt).threads.insert("th".into(), ThreadCtx {
             session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-            model: Some("m".into()), effort: None, overridden: false, usage_base: HashMap::new(), pds_fp: None, grafana_fp: None, read_only: false, kb_mcp_url: None,
+            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, read_only: false, kb_mcp_url: None,
         });
         let send = |turn: &str, total: i64, last: i64| {
             let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
@@ -4068,7 +4805,7 @@ for line in sys.stdin:
                 model: None,
                 effort: None,
                 overridden: false,
-                usage_base: HashMap::new(),
+                usage_track: HashMap::new(),
                 pds_fp: None,
                 grafana_fp: None,
                 read_only: false,
@@ -4221,19 +4958,49 @@ for line in sys.stdin:
         assert_eq!(got.pinned, vec!["docs/a.md"]);
         assert_eq!(got.excluded, vec!["docs/b.md"]);
 
-        // 5. L3 75% 上下文阈值检测触发一次提示（去重不刷屏）
-        let u = devpulse_core::model::TurnUsage {
+        // 5. L3 75% 上下文阈值检测（TS-01）：累计 200 万但单次 3.8 万时不提醒；单次达真实窗口 75% 时提醒一次
+        let u_low_ctx = devpulse_core::model::TurnUsage {
             turn_id: t3.id.clone(),
             model: Some("claude-sonnet-4".into()),
             effort: None,
-            input: 160_000,
-            cached: 100_000,
-            output: 2_000,
+            input: 2_000_000,
+            cached: 1_900_000,
+            output: 12_000,
             reasoning: 0,
-            total: 162_000,
+            total: 2_012_000,
+            calls: 53,
+            last_context: 38_000,
+            peak_context: 45_000,
+            context_window: Some(258_400),
         };
-        engine.check_l3_threshold(&d1.task.id, &sid1, &t3.id, &u);
-        engine.check_l3_threshold(&d1.task.id, &sid1, &t3.id, &u);
+        engine.check_l3_threshold(&d1.task.id, &sid1, &t3.id, &u_low_ctx);
+        let detail_mid = lock(&store).task_detail(&d1.task.id).unwrap();
+        assert_eq!(
+            detail_mid
+                .items
+                .iter()
+                .filter(|i| i.kind == ItemKind::Notice && i.payload.get("type").and_then(Value::as_str) == Some("context_threshold"))
+                .count(),
+            0,
+            "累计 200 万、单次 3.8 万时绝不应误报 75% 阈值"
+        );
+
+        let u_high_ctx = devpulse_core::model::TurnUsage {
+            turn_id: t3.id.clone(),
+            model: Some("claude-sonnet-4".into()),
+            effort: None,
+            input: 2_200_000,
+            cached: 2_000_000,
+            output: 15_000,
+            reasoning: 0,
+            total: 2_215_000,
+            calls: 58,
+            last_context: 195_000,
+            peak_context: 195_000,
+            context_window: Some(258_400),
+        };
+        engine.check_l3_threshold(&d1.task.id, &sid1, &t3.id, &u_high_ctx);
+        engine.check_l3_threshold(&d1.task.id, &sid1, &t3.id, &u_high_ctx);
         let detail_after = lock(&store).task_detail(&d1.task.id).unwrap();
         let threshold_notices: Vec<_> = detail_after
             .items
@@ -4241,7 +5008,469 @@ for line in sys.stdin:
             .filter(|i| i.kind == ItemKind::Notice && i.payload.get("type").and_then(Value::as_str) == Some("context_threshold"))
             .collect();
         assert_eq!(threshold_notices.len(), 1);
+        assert_eq!(threshold_notices[0].payload["window_tokens"], json!(258_400));
+        assert_eq!(threshold_notices[0].payload["context_tokens"], json!(195_000));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ts01_codex_usage_tracks_calls_peak_and_real_window_without_false_alerts() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-ts01-codex-{}", ids::new_id()));
+        let e = Engine::new(store.clone(), dir.clone(), Arc::new(|_: EngineEvent| {}));
+        let (sid, task_id) = {
+            let mut s = lock(&store);
+            let d = s.create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+            (d.sessions[0].id.clone(), d.task.id)
+        };
+        let t1 = lock(&store).start_turn(&sid, TurnIntent::Start, "long work").unwrap();
+        lock(&e.rt).turn_map.insert("et-1".into(), t1.id.clone());
+        lock(&e.rt).threads.insert(
+            "th-ts01".into(),
+            ThreadCtx {
+                session_id: sid.clone(),
+                task_id: task_id.clone(),
+                pending_turn: None,
+                active: Some(("et-1".into(), t1.id.clone())),
+                plan: None,
+                knowledge: HashSet::new(),
+                model: Some("unknown-custom-model".into()),
+                effort: Some("medium".into()),
+                overridden: false,
+                usage_track: HashMap::new(),
+                pds_fp: None,
+                grafana_fp: None,
+                read_only: false,
+                kb_mcp_url: None,
+            },
+        );
+
+        let emit = |total_in: i64, last_in: i64| {
+            e.on_notification(
+                "thread/tokenUsage/updated",
+                &json!({
+                    "threadId": "th-ts01",
+                    "turnId": "et-1",
+                    "tokenUsage": {
+                        "modelContextWindow": 258_400,
+                        "total": {"inputTokens": total_in, "cachedInputTokens": total_in - 1_000, "outputTokens": 2_000, "reasoningOutputTokens": 500, "totalTokens": total_in + 2_000},
+                        "last": {"inputTokens": last_in, "cachedInputTokens": last_in - 500, "outputTokens": 200, "reasoningOutputTokens": 50, "totalTokens": last_in + 200}
+                    }
+                }),
+            )
+            .unwrap();
+        };
+
+        // 累计达 200 万，但单次占用 3.8 万（窗口 25.84 万）-> 不应触发提醒
+        emit(38_000, 38_000);
+        emit(1_000_000, 38_000);
+        emit(2_000_000, 38_000);
+        // 重复通知不重复计入 calls
+        emit(2_000_000, 38_000);
+
+        let d1 = lock(&store).task_detail(&task_id).unwrap();
+        let u1 = d1.usage.iter().find(|u| u.turn_id == t1.id).unwrap();
+        assert_eq!(u1.calls, 3);
+        assert_eq!(u1.last_context, 38_000);
+        assert_eq!(u1.peak_context, 38_000);
+        assert_eq!(u1.context_window, Some(258_400));
+        assert_eq!(u1.input, 2_000_000);
+        assert!(
+            !d1.items
+                .iter()
+                .any(|i| i.kind == ItemKind::Notice && i.payload["type"] == "context_threshold"),
+            "累计 200 万单次 3.8 万不应误报"
+        );
+
+        // 单次占用升至 195,000（75.4% of 258,400）-> 触发一次提醒，但不中断任务
+        emit(2_195_000, 195_000);
+        emit(2_400_000, 205_000);
+        let d2 = lock(&store).task_detail(&task_id).unwrap();
+        let u2 = d2.usage.iter().find(|u| u.turn_id == t1.id).unwrap();
+        assert_eq!(u2.calls, 5);
+        assert_eq!(u2.last_context, 205_000);
+        assert_eq!(u2.peak_context, 205_000);
+        let notices: Vec<_> = d2
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Notice && i.payload["type"] == "context_threshold")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].payload["window_tokens"], json!(258_400));
+        assert!(!lock(&e.rt).interrupt_requested.contains(&task_id), "Token 用量只做账单展示，绝不做闸门拦截");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ts01_ts02_ts03_claude_readonly_exec_dedup_and_effort_work_across_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dp-ts123-{}", ids::new_id()));
+        let repo_dir = dir.join("repo");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(repo_dir.join(".ai")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("docs")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            repo_dir.join(".ai/AGENT_RULES.md"),
+            "---\ncategory: rule\n---\n# 必读总规范\n\n所有接口返回统一错误码。\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("docs/auth.md"),
+            "---\ncategory: architecture\ntags: [登录, 认证]\n---\n# 登录模块架构\n\n登录入口在 src/auth.rs。\n",
+        )
+        .unwrap();
+
+        let log_file = dir.join("invocations.jsonl");
+        let claude_script = dir.join("mock-claude-ts.py");
+        std::fs::write(
+            &claude_script,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+log_file = {log_file:?}
+prompt = sys.stdin.read()
+args = sys.argv[1:]
+with open(log_file, "a") as f:
+    f.write(json.dumps({{"args": args, "prompt": prompt}}, ensure_ascii=False) + "\n")
+model = args[args.index("--model")+1] if "--model" in args else "claude-sonnet-4-6"
+print(json.dumps({{"type":"system","subtype":"init","session_id":"cl-ts-1","model":model}}), flush=True)
+# 连续 3 次单次调用（每次上下文 <= 40,000），但 result 累计 input 为 180,000（不应触发 75% 阈值）
+for ctx in [20000, 35000, 40000]:
+    print(json.dumps({{"type":"assistant","message":{{"model":model,"content":[{{"type":"text","text":"step"}}],"usage":{{"input_tokens":ctx,"cache_read_input_tokens":0,"output_tokens":50}}}}}}), flush=True)
+print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":"done","session_id":"cl-ts-1","usage":{{"input_tokens":180000,"cache_read_input_tokens":120000,"output_tokens":150}},"modelUsage":{{model:{{"contextWindow":200000}}}}}}), flush=True)
+"#,
+                log_file = log_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&claude_script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&claude_script, perm).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let proj = lock(&store)
+            .add_project("demo-ts", &repo_dir.to_string_lossy(), None)
+            .unwrap();
+        let engine = Engine::new(store.clone(), data_dir.clone(), Arc::new(|_: EngineEvent| {}));
+        engine
+            .agents_save(AgentConfig {
+                id: "claude".into(),
+                name: "Claude Code".into(),
+                vendor: "Anthropic".into(),
+                builtin: true,
+                enabled: true,
+                driver: DriverKind::ClaudeStream,
+                command: Some(claude_script.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: Some("claude-sonnet-4-6".into()),
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+
+        let wait_idle = |eng: Arc<Engine>| async move {
+            for _ in 0..100 {
+                if !eng.has_active_turns() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        // 第 1 轮：只读分析
+        let created = engine
+            .create_task(
+                NewTask {
+                    project_id: Some(proj.project.id.clone()),
+                    in_place: true,
+                    engine: Some("claude".into()),
+                    ..Default::default()
+                },
+                DispatchInput {
+                    text: "帮我排查登录认证问题".into(),
+                    read_only: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let tid = created.task.id.clone();
+        wait_idle(engine.clone()).await;
+
+        // 模拟应用重启：用同一个 SQLite Store 重建全新 Engine 实例（内存状态全清）
+        engine.shutdown().await;
+        let engine2 = Engine::new(store.clone(), data_dir.clone(), Arc::new(|_: EngineEvent| {}));
+
+        // 第 2 轮：点「开始执行」（read_only = false）
+        engine2
+            .dispatch(
+                &tid,
+                DispatchInput {
+                    text: "确认方案，开始执行修改登录模块".into(),
+                    read_only: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        wait_idle(engine2.clone()).await;
+
+        // 第 3 轮：再次切回只读分析（read_only = true）
+        engine2
+            .dispatch(
+                &tid,
+                DispatchInput {
+                    text: "只读复核刚才改动".into(),
+                    read_only: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        wait_idle(engine2.clone()).await;
+
+        // 第 4 轮：fresh_context -> 应重新注入 L0/L1
+        engine2
+            .dispatch(
+                &tid,
+                DispatchInput {
+                    text: "新上下文排查登录问题".into(),
+                    intent: Some("fresh_context".into()),
+                    read_only: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        wait_idle(engine2.clone()).await;
+
+        let raw_logs = std::fs::read_to_string(&log_file).unwrap();
+        let calls: Vec<Value> = raw_logs.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(calls.len(), 4);
+
+        let args_of = |i: usize| -> Vec<String> {
+            calls[i]["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+        };
+        let prompt_of = |i: usize| -> String { calls[i]["prompt"].as_str().unwrap().to_string() };
+
+        // 验证 TS-02：第 1 轮系统提示词不含“严禁修改任何文件”，只读说明在用户消息中，且沙箱参数严格生效
+        let a0 = args_of(0);
+        let sys_idx = a0.iter().position(|x| x == "--append-system-prompt").expect("首轮应带系统提示");
+        assert!(!a0[sys_idx + 1].contains("严禁修改任何文件"), "只读说明不得写入系统提示词");
+        assert!(a0.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(a0.windows(2).any(|w| w == ["--disallowedTools", "Edit,Write,NotebookEdit"]));
+        assert!(a0.windows(2).any(|w| w == ["--effort", "low"]), "只读分析默认降推理强度为 low");
+        assert!(a0.windows(2).any(|w| w == ["--model", "claude-sonnet-4-6"]), "不换小模型");
+        assert!(prompt_of(0).contains("只读分析定位"));
+        assert!(prompt_of(0).contains("必读总规范"), "首轮应注入 L0 规范");
+
+        // 验证 TS-02 + TS-03：第 2 轮（重启后开始执行）走 --resume、不带 --append-system-prompt、无 --disallowedTools、不重发 L0/L1、推理强度恢复 medium
+        let a1 = args_of(1);
+        assert!(a1.windows(2).any(|w| w == ["--resume", "cl-ts-1"]));
+        assert!(!a1.iter().any(|x| x == "--append-system-prompt"), "续接轮不得改写系统提示词");
+        assert!(!a1.iter().any(|x| x == "--disallowedTools"), "开始执行后应解除只读工具禁用");
+        assert!(a1.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+        assert!(a1.windows(2).any(|w| w == ["--effort", "medium"]), "切回执行后推理强度恢复 medium");
+        assert!(prompt_of(1).contains("已解除只读限制"));
+        assert!(!prompt_of(1).contains("必读总规范"), "TS-03：重启后追问不得重发已注入的 L0");
+        assert!(!prompt_of(1).contains("登录模块架构"), "TS-03：重启后追问不得重发已注入的 L1");
+
+        // 验证 TS-02：第 3 轮后续切回只读也有只读说明与只读沙箱
+        let a2 = args_of(2);
+        assert!(a2.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(a2.windows(2).any(|w| w == ["--disallowedTools", "Edit,Write,NotebookEdit"]));
+        assert!(prompt_of(2).contains("只读分析定位"));
+
+        // 验证 TS-03：第 4 轮 fresh_context 重新注入 L0/L1
+        assert!(prompt_of(3).contains("必读总规范"), "fresh_context 应重新注入 L0");
+
+        // 验证 TS-01：第 1 轮 result 累计 input 300k/180k 但单次仅 40k，calls=3、last_context=40000、不误报 75%
+        let detail = lock(&store).task_detail(&tid).unwrap();
+        let u0 = detail.usage.iter().find(|u| u.turn_id == detail.turns[0].id).unwrap();
+        assert_eq!(u0.calls, 3);
+        assert_eq!(u0.last_context, 40_000);
+        assert_eq!(u0.peak_context, 40_000);
+        assert_eq!(u0.context_window, Some(200_000));
+        assert!(
+            !detail
+                .items
+                .iter()
+                .any(|i| i.kind == ItemKind::Notice && i.payload["type"] == "context_threshold"),
+            "TS-01：result 累计值不得触发 75% 误报"
+        );
+
+        engine2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn behavioral_guardrails_pause_on_stall_and_stop_readonly_at_25_and_40() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dp-guardrail-e2e-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Mock Stream CLI：根据 prompt 模拟 (A) 连续同报错打转 或 (B) 只读分析 45 次工具调用
+        let script = dir.join("mock-claude-guard.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json, time
+prompt = sys.stdin.read()
+print(json.dumps({"type":"system","subtype":"init","session_id":"cl-g-1","model":"claude-sonnet-4-6"}), flush=True)
+if "MODE_STALL" in prompt:
+    for i in range(1, 10):
+        tid = f"t-err-{i}"
+        print(json.dumps({"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":tid,"name":"Bash","input":{"command":f"cargo test step_{i}"}}]}}), flush=True)
+        print(json.dumps({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tid,"is_error":True,"content":f"error[E0425]: cannot find value x at src/main.rs:{i}:5"}]}}), flush=True)
+        time.sleep(0.03)
+    time.sleep(2)
+elif "MODE_RO_LIMIT" in prompt:
+    print(json.dumps({"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"初步定位：入口在 src/router.rs"}]}}), flush=True)
+    for i in range(1, 50):
+        tid = f"t-ro-{i}"
+        print(json.dumps({"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":tid,"name":"Read","input":{"file_path":f"src/file_{i}.rs"}}]}}), flush=True)
+        print(json.dumps({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tid,"is_error":False,"content":"ok"}]}}), flush=True)
+        time.sleep(0.015)
+    time.sleep(2)
+"#,
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&script, perm).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+        engine
+            .agents_save(AgentConfig {
+                id: "claude".into(),
+                name: "Claude Code".into(),
+                vendor: "Anthropic".into(),
+                builtin: true,
+                enabled: true,
+                driver: DriverKind::ClaudeStream,
+                command: Some(script.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: Some("claude-sonnet-4-6".into()),
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+
+        let wait_idle = |eng: Arc<Engine>| async move {
+            for _ in 0..150 {
+                if !eng.has_active_turns() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+
+        // 场景 A：无进展检测（连续 3 次同报错）自动暂停并置任务为 Attention 询问用户
+        let d_stall = engine
+            .create_task(
+                NewTask { scratch: true, engine: Some("claude".into()), ..Default::default() },
+                DispatchInput { text: "MODE_STALL".into(), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        wait_idle(engine.clone()).await;
+        let after_stall = lock(&store).task_detail(&d_stall.task.id).unwrap();
+        assert_eq!(after_stall.task.status, TaskStatus::Attention, "无进展暂停应置为待处理询问用户");
+        assert_eq!(after_stall.turns[0].status, TurnStatus::Interrupted);
+        assert_eq!(after_stall.turns[0].failure_kind.as_deref(), Some("guardrail_stall"));
+        assert!(
+            after_stall
+                .items
+                .iter()
+                .any(|i| i.kind == ItemKind::Notice && i.payload["type"] == "guardrail_paused" && i.payload["reason"] == "stall_detected")
+        );
+
+        // 场景 B：只读分析 25 次要求收尾、40 次硬停并保留已有结论
+        let d_ro = engine
+            .create_task(
+                NewTask { scratch: true, engine: Some("claude".into()), ..Default::default() },
+                DispatchInput { text: "MODE_RO_LIMIT".into(), read_only: true, ..Default::default() },
+            )
+            .await
+            .unwrap();
+        wait_idle(engine.clone()).await;
+        let after_ro = lock(&store).task_detail(&d_ro.task.id).unwrap();
+        assert_eq!(after_ro.task.status, TaskStatus::Attention, "只读达 40 次停止应置为待处理供用户确认");
+        assert_eq!(after_ro.turns[0].status, TurnStatus::Interrupted);
+        assert_eq!(after_ro.turns[0].failure_kind.as_deref(), Some("guardrail_readonly_limit"));
+        assert!(
+            after_ro
+                .items
+                .iter()
+                .any(|i| i.kind == ItemKind::AgentMessage && i.payload["text"].as_str().is_some_and(|t| t.contains("src/router.rs"))),
+            "停止时必须保留已有分析结论"
+        );
+        assert!(
+            after_ro
+                .items
+                .iter()
+                .any(|i| i.kind == ItemKind::Notice && i.payload["type"] == "guardrail_notice" && i.payload["reason"] == "readonly_wrap_up" && i.payload["tool_calls"] == 25)
+        );
+        assert!(
+            after_ro
+                .items
+                .iter()
+                .any(|i| i.kind == ItemKind::Notice && i.payload["type"] == "guardrail_paused" && i.payload["reason"] == "readonly_call_limit" && i.payload["tool_calls"] == 40)
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn task_timeout_guardrail_notifies_without_interrupting_and_cleans_up_on_finish() {
+        let dir = std::env::temp_dir().join(format!("dp-timeout-{}", ids::new_id()));
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_buf = events.clone();
+        let engine = Engine::new(
+            store.clone(),
+            dir.clone(),
+            Arc::new(move |ev| lock(&ev_buf).push(ev)),
+        );
+
+        let d = lock(&store)
+            .create_task(&NewTask { scratch: true, ..Default::default() })
+            .unwrap();
+        let sid = d.sessions[0].id.clone();
+        let t1 = lock(&store).start_turn(&sid, TurnIntent::Start, "slow job").unwrap();
+        engine.begin_turn_guard_inner(&d.task.id, &sid, &t1.id, false, Some(30));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let detail = lock(&store).task_detail(&d.task.id).unwrap();
+        assert!(
+            detail
+                .items
+                .iter()
+                .any(|i| i.kind == ItemKind::Notice && i.payload["type"] == "guardrail_timeout"),
+            "超时后应追加 guardrail_timeout 提醒"
+        );
+        assert!(
+            !lock(&engine.rt).interrupt_requested.contains(&d.task.id),
+            "时长上限只发超时提醒，不强杀任务"
+        );
+        assert!(
+            lock(&events)
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Notify { title, .. } if title.contains("超时提醒")))
+        );
+
+        // 回合结束时自动清理定时器
+        engine.finish_turn(&d.task.id, &sid, &t1.id, TurnStatus::Completed, None).unwrap();
+        assert!(!lock(&engine.rt).turn_timeouts.contains_key(&t1.id));
+        assert!(!lock(&engine.rt).turn_guards.contains_key(&t1.id));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

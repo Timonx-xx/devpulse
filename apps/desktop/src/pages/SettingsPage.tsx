@@ -563,6 +563,58 @@ function Prompt({ s, setS, save }: Edit) {
           />
         </Row>
       </Group>
+      <Group title="行为熔断与运行保护" note="用行为熔断替代 Token 预算闸门：Token 仅用于账单与上下文占用展示，不做限额拦截；默认策略只按阶段降低推理强度，不自动换小模型。">
+        <label className="fr">
+          <div className="fr-t">无进展检测（自动暂停并询问）<small>连续多轮修改同一文件仍报错、连续出现相同报错或工具调用打转时暂停并等待你确认</small></div>
+          <input
+            type="checkbox"
+            className="switch"
+            checked={s.stall_detection_enabled ?? true}
+            onChange={(e) => save({ ...s, stall_detection_enabled: e.target.checked })}
+          />
+        </label>
+        <Row label="只读分析收尾 / 停止上限" desc="默认调用 25 次要求收尾、40 次停止并保留已有分析线索（填 0 关闭）">
+          <div className="archive-days-input">
+            <input
+              type="number"
+              className="input"
+              aria-label="只读分析收尾调用次数"
+              min={0}
+              max={200}
+              value={s.readonly_wrap_up_calls ?? 25}
+              onChange={(e) => setS({ ...s, readonly_wrap_up_calls: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
+              onBlur={() => save(s)}
+            />
+            <span className="muted small">/</span>
+            <input
+              type="number"
+              className="input"
+              aria-label="只读分析停止调用次数"
+              min={0}
+              max={200}
+              value={s.readonly_stop_calls ?? 40}
+              onChange={(e) => setS({ ...s, readonly_stop_calls: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
+              onBlur={() => save(s)}
+            />
+            <span className="muted small">次</span>
+          </div>
+        </Row>
+        <Row label="单任务时长上限（超时提醒）" desc="任务累计运行超过设定分钟数时发出超时提醒，不强杀任务（默认 20 分钟，0 表示关闭）">
+          <div className="archive-days-input">
+            <input
+              type="number"
+              className="input"
+              aria-label="单任务时长上限（分钟）"
+              min={0}
+              max={240}
+              value={s.task_timeout_mins ?? 20}
+              onChange={(e) => setS({ ...s, task_timeout_mins: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
+              onBlur={() => save(s)}
+            />
+            <span className="muted small">分钟</span>
+          </div>
+        </Row>
+      </Group>
       <Group title="规范" note="项目自己的 AGENTS.md 由 codex 自动读取，优先于这里的内容。">
         <Row label="内置规范" desc="Git、文档与工作方式，每次派活自动带上"><button className="btn small" aria-expanded={show} onClick={() => setShow(!show)}>{show ? "收起" : "查看"}</button></Row>
         {show && <pre className="out fr-pre">{text}</pre>}

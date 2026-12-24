@@ -724,11 +724,138 @@ impl Store {
     /// 写入（覆盖）某回合的 Token 用量。
     pub fn set_turn_usage(&mut self, u: &TurnUsage) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO turn_usage(turn_id,model,effort,input,cached,output,reasoning,total,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(turn_id) DO UPDATE SET model=?2,effort=?3,input=?4,cached=?5,output=?6,reasoning=?7,total=?8,updated_at=?9",
-            params![u.turn_id, u.model, u.effort, u.input, u.cached, u.output, u.reasoning, u.total, now_ms()],
+            "INSERT INTO turn_usage(turn_id,model,effort,input,cached,output,reasoning,total,calls,last_context,peak_context,context_window,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(turn_id) DO UPDATE SET
+               model=?2,effort=?3,input=?4,cached=?5,output=?6,reasoning=?7,total=?8,
+               calls=?9,last_context=?10,peak_context=?11,context_window=?12,updated_at=?13",
+            params![
+                u.turn_id,
+                u.model,
+                u.effort,
+                u.input,
+                u.cached,
+                u.output,
+                u.reasoning,
+                u.total,
+                u.calls,
+                u.last_context,
+                u.peak_context,
+                u.context_window,
+                now_ms()
+            ],
         )?;
         Ok(())
+    }
+
+    /// 统计某会话当前上下文中已落库注入过的知识库路径（跨重启与跨 Agent 通用，供 TS-03 去重）。
+    ///
+    /// 规则：
+    /// - 按回合顺序重放：遇到 `fresh_context` 回合先清空集合，再计入该回合新注入的条目；
+    /// - 遇到引擎内部 `contextCompaction` 通知条目后清空集合，使下一轮自动重注 L0/L1；
+    /// - 尚未产生任何回复/工具条目的失败回合（如 CLI 启动即报错）不计入已注入，避免误跳过。
+    pub fn session_injected_knowledge(&self, session_id: &str) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, intent, status FROM turns WHERE session_id=?1 ORDER BY ordinal ASC",
+        )?;
+        let turns: Vec<(String, String, String)> = st
+            .query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+
+        let mut item_st = self.conn.prepare(
+            "SELECT kind, payload FROM turn_items WHERE turn_id=?1 ORDER BY seq ASC",
+        )?;
+
+        let mut injected = std::collections::HashSet::new();
+        for (turn_id, intent, status) in turns {
+            if intent == TurnIntent::FreshContext.as_str() {
+                injected.clear();
+            }
+            let items: Vec<(String, String)> = item_st
+                .query_map([&turn_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+
+            let has_progress = items.iter().any(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "agent_message" | "reasoning" | "command" | "tool_call" | "file_change"
+                )
+            });
+            if status == TurnStatus::Failed.as_str() && !has_progress {
+                continue;
+            }
+            for (kind, raw) in items {
+                if kind != ItemKind::Notice.as_str() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                match v.get("type").and_then(|t| t.as_str()) {
+                    Some("contextCompaction") => {
+                        injected.clear();
+                    }
+                    Some("knowledge") => {
+                        if let Some(arr) = v.pointer("/manifest/items").and_then(|x| x.as_array()) {
+                            for it in arr {
+                                if let Some(p) = it.get("path").and_then(|x| x.as_str()) {
+                                    injected.insert(p.to_string());
+                                }
+                            }
+                        } else if let Some(arr) = v.get("entries").and_then(|x| x.as_array()) {
+                            for it in arr {
+                                if let Some(p) = it.get("path").and_then(|x| x.as_str()) {
+                                    injected.insert(p.to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(injected)
+    }
+
+    /// 判断某会话最近一个已结束回合是否处于只读分析阶段（用于从只读切回执行时补发解除说明）。
+    pub fn session_last_turn_was_read_only(&self, session_id: &str) -> Result<bool> {
+        let last_turn: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM turns WHERE session_id=?1 ORDER BY ordinal DESC LIMIT 1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(turn_id) = last_turn else {
+            return Ok(false);
+        };
+        let mut st = self.conn.prepare(
+            "SELECT payload FROM turn_items WHERE turn_id=?1 AND kind='notice'",
+        )?;
+        let rows = st.query_map([&turn_id], |r| r.get::<_, String>(0))?;
+        for raw in rows.flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && v.get("type").and_then(|t| t.as_str()) == Some("phase")
+                && v.get("read_only").and_then(|b| b.as_bool()) == Some(true)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 统计任务已完成历史回合的累计执行时长（毫秒，用于单任务时长上限超时提醒）。
+    pub fn task_prior_active_ms(&self, task_id: &str) -> Result<i64> {
+        let ms: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN t.started_at IS NOT NULL AND t.ended_at IS NOT NULL AND t.ended_at > t.started_at
+                                      THEN t.ended_at - t.started_at ELSE 0 END), 0)
+             FROM turns t JOIN sessions s ON s.id=t.session_id
+             WHERE s.task_id=?1 AND s.deleted_at IS NULL",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        Ok(ms.max(0))
     }
 
     /// 仅本机执行的任务（团队动态按设备上报，不重复上报其他设备同步来的任务；未归档优先排前）。
@@ -1327,7 +1454,7 @@ fn session_ctx(tx: &Transaction, session_id: &str) -> Result<SessionCtx> {
     .ok_or_else(|| StoreError::NotFound(format!("session {session_id}")))
 }
 
-const USAGE_COLS: &str = "u.turn_id,u.model,u.effort,u.input,u.cached,u.output,u.reasoning,u.total";
+const USAGE_COLS: &str = "u.turn_id,u.model,u.effort,u.input,u.cached,u.output,u.reasoning,u.total,u.calls,u.last_context,u.peak_context,u.context_window";
 
 /// 从第 `at` 列起读取用量；左连接未命中时为空。
 fn usage_at(r: &Row, at: usize) -> rusqlite::Result<Option<TurnUsage>> {
@@ -1341,6 +1468,10 @@ fn usage_at(r: &Row, at: usize) -> rusqlite::Result<Option<TurnUsage>> {
         output: r.get(at + 5)?,
         reasoning: r.get(at + 6)?,
         total: r.get(at + 7)?,
+        calls: r.get(at + 8)?,
+        last_context: r.get(at + 9)?,
+        peak_context: r.get(at + 10)?,
+        context_window: r.get(at + 11)?,
     }))
 }
 

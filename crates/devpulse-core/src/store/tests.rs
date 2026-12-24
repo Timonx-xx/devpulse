@@ -200,7 +200,20 @@ fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
 
     // 用量可覆盖写；没有采集到的回合为空；不产生同步变更
     let seq = s.changes_since(0, 1000).unwrap().len();
-    let u = TurnUsage { turn_id: t1.id.clone(), model: Some("m".into()), input: 10, cached: 4, output: 3, reasoning: 1, total: 13, ..Default::default() };
+    let u = TurnUsage {
+        turn_id: t1.id.clone(),
+        model: Some("m".into()),
+        input: 10,
+        cached: 4,
+        output: 3,
+        reasoning: 1,
+        total: 13,
+        calls: 3,
+        last_context: 4,
+        peak_context: 6,
+        context_window: Some(258_400),
+        ..Default::default()
+    };
     s.set_turn_usage(&TurnUsage { total: 1, ..u.clone() }).unwrap();
     s.set_turn_usage(&u).unwrap();
     // 摘要取最近一次记录到的模型；最新回合还没有用量时沿用上一回合，从未记录则为空
@@ -555,4 +568,76 @@ fn task_requirement_and_drift_report_lifecycle() {
     // 5. 解除绑定
     s.delete_task_requirement(&d.task.id).unwrap();
     assert!(s.get_task_requirement(&d.task.id).unwrap().is_none());
+}
+
+#[test]
+fn session_injected_knowledge_tracks_resets_and_ignores_early_failures() {
+    let (mut s, pid) = store_with_project();
+    let d = s.create_task(&NewTask { project_id: Some(pid), ..Default::default() }).unwrap();
+    let sid = d.sessions[0].id.clone();
+
+    // 1. 正常回合注入 a.md、b.md
+    let t1 = s.start_turn(&sid, TurnIntent::Start, "first").unwrap();
+    s.append_item(
+        &t1.id,
+        ItemKind::Notice,
+        None,
+        &json!({"type": "knowledge", "manifest": {"items": [{"path": ".ai/RULES.md"}, {"path": "docs/arch.md"}]}}),
+    )
+    .unwrap();
+    s.append_item(&t1.id, ItemKind::AgentMessage, None, &json!({"type": "agentMessage", "text": "ok"})).unwrap();
+    s.finish_turn(&t1.id, TurnStatus::Completed, None).unwrap();
+
+    let got1 = s.session_injected_knowledge(&sid).unwrap();
+    assert!(got1.contains(".ai/RULES.md") && got1.contains("docs/arch.md") && got1.len() == 2);
+
+    // 2. 启动即失败的回合（无任何回复/工具进度）不污染已注入记录
+    let t2 = s.start_turn(&sid, TurnIntent::FollowUp, "broken").unwrap();
+    s.append_item(
+        &t2.id,
+        ItemKind::Notice,
+        None,
+        &json!({"type": "knowledge", "manifest": {"items": [{"path": "docs/unseen.md"}]}}),
+    )
+    .unwrap();
+    s.finish_turn(&t2.id, TurnStatus::Failed, Some(("cli_error", "not found"))).unwrap();
+    assert!(!s.session_injected_knowledge(&sid).unwrap().contains("docs/unseen.md"));
+
+    // 3. 引擎内部 contextCompaction 清空已注入集合
+    let t3 = s.start_turn(&sid, TurnIntent::FollowUp, "compact").unwrap();
+    s.append_item(&t3.id, ItemKind::Notice, None, &json!({"type": "contextCompaction"})).unwrap();
+    s.finish_turn(&t3.id, TurnStatus::Completed, None).unwrap();
+    assert!(s.session_injected_knowledge(&sid).unwrap().is_empty());
+
+    // 4. fresh_context 回合清空旧集合并保留该回合新注入的条目（即便后置 compaction 通知也不清空）
+    let t4 = s.start_turn(&sid, TurnIntent::FreshContext, "fresh").unwrap();
+    s.append_item(
+        &t4.id,
+        ItemKind::Notice,
+        None,
+        &json!({"type": "knowledge", "manifest": {"items": [{"path": ".ai/RULES.md"}]}}),
+    )
+    .unwrap();
+    s.append_item(&t4.id, ItemKind::Notice, None, &json!({"type": "compaction", "text": "done"})).unwrap();
+    s.finish_turn(&t4.id, TurnStatus::Completed, None).unwrap();
+    let got4 = s.session_injected_knowledge(&sid).unwrap();
+    assert_eq!(got4.len(), 1);
+    assert!(got4.contains(".ai/RULES.md"));
+}
+
+#[test]
+fn session_last_turn_read_only_tracks_phase_transitions() {
+    let (mut s, pid) = store_with_project();
+    let d = s.create_task(&NewTask { project_id: Some(pid), ..Default::default() }).unwrap();
+    let sid = d.sessions[0].id.clone();
+    assert!(!s.session_last_turn_was_read_only(&sid).unwrap());
+
+    let t1 = s.start_turn(&sid, TurnIntent::Start, "analyze").unwrap();
+    s.append_item(&t1.id, ItemKind::Notice, None, &json!({"type": "phase", "read_only": true})).unwrap();
+    s.finish_turn(&t1.id, TurnStatus::Completed, None).unwrap();
+    assert!(s.session_last_turn_was_read_only(&sid).unwrap());
+
+    let t2 = s.start_turn(&sid, TurnIntent::FollowUp, "execute").unwrap();
+    s.finish_turn(&t2.id, TurnStatus::Completed, None).unwrap();
+    assert!(!s.session_last_turn_was_read_only(&sid).unwrap());
 }

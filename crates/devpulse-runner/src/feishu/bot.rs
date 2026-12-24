@@ -849,11 +849,28 @@ impl FeishuBotService {
                 let svc = Arc::clone(self);
                 let tid = task_id.clone();
 
-                // 只读分析完成：发出「待补充信息 / 分析完成 · 待确认执行」卡片并附「开始执行」按钮，绝不自动开修
-                if turn.status == TurnStatus::Completed && ctx.phase == FeishuTaskPhase::Analysis {
+                // 只读分析完成（或达到 40 次只读工具上限停下）：发出确认卡片并附「开始执行」按钮，保留已有线索
+                let is_readonly_limit_pause = turn.status == TurnStatus::Interrupted
+                    && turn.failure_kind.as_deref() == Some("guardrail_readonly_limit");
+                if (turn.status == TurnStatus::Completed || is_readonly_limit_pause)
+                    && ctx.phase == FeishuTaskPhase::Analysis
+                {
                     let exec_tok = random_token("exec");
                     let cancel_tok = random_token("can");
-                    let needs_info = analysis_needs_more_info(&summary);
+                    let summary = if is_readonly_limit_pause {
+                        let note = turn
+                            .failure_message
+                            .as_deref()
+                            .unwrap_or("只读分析已达到调用上限，已自动停止并保留已有分析线索");
+                        if summary.trim().is_empty() {
+                            format!("⚠️ {note}。\n\n请直接回复补充排查范围，或点击下方按钮决定后续操作。")
+                        } else {
+                            format!("⚠️ {note}。\n\n{summary}")
+                        }
+                    } else {
+                        summary
+                    };
+                    let needs_info = is_readonly_limit_pause || analysis_needs_more_info(&summary);
                     let card = analysis_result_card(
                         &task_title,
                         project_name.as_deref(),
@@ -913,14 +930,35 @@ impl FeishuBotService {
                     return;
                 }
 
-                let card = task_result_card(
-                    turn.status.as_str(),
-                    &task_title,
-                    project_name.as_deref(),
-                    branch.as_deref(),
-                    agent.as_deref(),
-                    &summary,
-                );
+                // 无进展熔断暂停：发橙色询问卡片，说明打转原因并等待用户补充思路或停止
+                let card = if turn.status == TurnStatus::Interrupted
+                    && turn.failure_kind.as_deref() == Some("guardrail_stall")
+                {
+                    let reason = turn
+                        .failure_message
+                        .as_deref()
+                        .unwrap_or("检测到可能陷入无进展循环");
+                    let mut md = format!("⚠️ **{reason}**\n\n已暂停执行并等待你的确认：请直接回复补充思路/指示，或在桌面端停止任务。");
+                    if !summary.trim().is_empty() {
+                        md.push_str("\n\n**暂停前已有进展：**\n");
+                        md.push_str(&summary);
+                    }
+                    CardOut {
+                        title: Some(format!("已暂停 · 等待确认 · {task_title}")),
+                        template: CardTemplate::Orange,
+                        markdown: md,
+                        ..Default::default()
+                    }
+                } else {
+                    task_result_card(
+                        turn.status.as_str(),
+                        &task_title,
+                        project_name.as_deref(),
+                        branch.as_deref(),
+                        agent.as_deref(),
+                        &summary,
+                    )
+                };
                 tokio::spawn(async move {
                     if card.markdown.len() <= devpulse_feishu::card::MAX_CARD_MARKDOWN_BYTES
                         && let Some(ref existing_mid) = ctx.progress_card_id

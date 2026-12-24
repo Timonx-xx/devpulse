@@ -15,6 +15,7 @@ pub mod env;
 pub mod feishu;
 pub mod git;
 pub mod grafana;
+pub mod guardrail;
 pub mod history;
 pub mod hooks;
 pub mod kb_health;

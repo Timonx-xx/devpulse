@@ -513,7 +513,19 @@ function TurnView({
       {isLive && deltas.length === 0 && runningItems.length === 0 && <div className="working"><span className="shimmer">正在工作…</span></div>}
       <div className={"turn-foot " + turn.status}>
         {turn.status === "completed" && <><Icon name="check" size={12} />完成{dur !== null && ` · ${fmtDur(dur)}`}</>}
-        {usage && turn.ended_at && <span title={`输入 ${usage.input.toLocaleString()}（缓存 ${usage.cached.toLocaleString()}），输出 ${usage.output.toLocaleString()}（推理 ${usage.reasoning.toLocaleString()}）${usage.model ? `，${usage.model}` : ""}`}>· {fmtTok(usage.total)} Token</span>}
+        {usage && turn.ended_at && (
+          <span
+            title={[
+              `累计输入 ${usage.input.toLocaleString()}（缓存 ${usage.cached.toLocaleString()}），输出 ${usage.output.toLocaleString()}（推理 ${usage.reasoning.toLocaleString()}）`,
+              usage.calls ? `调用 ${usage.calls} 次` : "",
+              usage.peak_context ? `峰值上下文 ${usage.peak_context.toLocaleString()}${usage.context_window ? ` / ${usage.context_window.toLocaleString()}` : ""}` : "",
+              usage.model ? `${usage.model}${usage.effort ? ` · ${usage.effort}` : ""}` : "",
+            ].filter(Boolean).join(" · ")}
+          >
+            · {fmtTok(usage.total)} Token
+            {usage.calls && usage.calls > 1 ? `（${usage.calls} 次${usage.peak_context ? ` · 峰值 ${fmtTok(usage.peak_context)}` : ""}）` : ""}
+          </span>
+        )}
         {turn.status === "failed" && <><Icon name="x" size={12} />失败：{turn.failure_message ?? ""}</>}
         {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
       </div>
@@ -709,6 +721,30 @@ function ItemView({
                 {compacting ? "压缩中…" : "结构化压缩（重注 L0/L1）"}
               </button>
             )}
+          </div>
+        );
+      }
+      if (p.type === "guardrail_paused") {
+        return (
+          <div className="banner warn small">
+            <Icon name="alert" size={14} />
+            <span className="banner-t">{p.text}</span>
+          </div>
+        );
+      }
+      if (p.type === "guardrail_timeout") {
+        return (
+          <div className="banner warn small">
+            <Icon name="clock" size={14} />
+            <span className="banner-t">{p.text}</span>
+          </div>
+        );
+      }
+      if (p.type === "guardrail_notice") {
+        return (
+          <div className="notice">
+            <Icon name="shield" size={13} />
+            <span>{p.text}</span>
           </div>
         );
       }

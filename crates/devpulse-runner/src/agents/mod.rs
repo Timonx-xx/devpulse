@@ -96,7 +96,7 @@ const CLAUDE_MODELS: &[StaticModel] = &[
         name: "Claude Opus 4.6",
         description: "深度架构分析与复杂重构",
         efforts: CLAUDE_EFFORTS,
-        default_effort: Some("high"),
+        default_effort: Some("medium"),
         images: true,
         is_default: false,
     },
