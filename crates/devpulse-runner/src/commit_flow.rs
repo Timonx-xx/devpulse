@@ -1240,7 +1240,7 @@ pub fn prepare_commit(
 
 fn stage_paths(repo: &Path, paths: &[String]) -> Result<(), String> {
     for chunk in paths.chunks(80) {
-        let mut args = vec!["add", "--"];
+        let mut args = vec!["--literal-pathspecs", "add", "--"];
         args.extend(chunk.iter().map(String::as_str));
         git::run(repo, &args).map_err(|e| format!("暂存改动失败：{e}"))?;
     }
@@ -1254,9 +1254,9 @@ fn unstage_paths(repo: &Path, paths: &[String]) -> Result<(), String> {
     let has_head = git::head_commit(repo).is_some();
     for chunk in paths.chunks(80) {
         let mut args = if has_head {
-            vec!["reset", "-q", "HEAD", "--"]
+            vec!["--literal-pathspecs", "reset", "-q", "HEAD", "--"]
         } else {
-            vec!["rm", "--cached", "-q", "--"]
+            vec!["--literal-pathspecs", "rm", "--cached", "-q", "--"]
         };
         args.extend(chunk.iter().map(String::as_str));
         git::run(repo, &args).map_err(|e| format!("移出未勾选的暂存文件失败：{e}"))?;
@@ -1643,6 +1643,16 @@ mod tests {
         ] {
             assert!(sensitive_reason(ok).is_none(), "expected safe: {ok}");
         }
+    }
+
+    #[test]
+    fn stage_only_literal_file_names() {
+        let repo = init_multi_end_repo();
+        let p = repo.path();
+        std::fs::write(p.join("config[1]"), "one").unwrap();
+        std::fs::write(p.join("config1"), "two").unwrap();
+        stage_paths(p, &["config[1]".into()]).unwrap();
+        assert_eq!(git::run(p, &["diff", "--cached", "--name-only"]).unwrap().trim(), "config[1]");
     }
 
     #[test]

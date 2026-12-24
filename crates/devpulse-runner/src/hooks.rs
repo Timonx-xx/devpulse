@@ -21,6 +21,7 @@ pub const CFG_ENABLED: &str = "devpulse.hookEnabled";
 pub const CFG_PREV_PATH: &str = "devpulse.hookPrevPath";
 pub const CFG_BIN: &str = "devpulse.hookBin";
 
+const ORIGINAL: &str = "devpulse.hookOriginalPath";
 const HOOKS_DIR_REL: &str = ".githooks";
 
 #[derive(Debug, Clone, Serialize)]
@@ -372,17 +373,29 @@ pub fn install_pre_commit_hook(
     let current_hooks_path = git_config_local_get(&root, "core.hooksPath");
     let mut prev_hooks_path = git_config_local_get(&root, CFG_PREV_PATH);
 
-    // 记录原有非 .githooks 的 core.hooksPath，避免丢失（例如 .husky）
-    if let Some(ref cur) = current_hooks_path
-        && cur.trim_matches('/') != HOOKS_DIR_REL
-        && prev_hooks_path.is_none()
-    {
-        git_config_local_set(&root, CFG_PREV_PATH, cur)?;
-        prev_hooks_path = Some(cur.clone());
-    }
-
     let hooks_dir = root.join(HOOKS_DIR_REL);
     std::fs::create_dir_all(&hooks_dir).map_err(|e| format!("创建 .githooks 目录失败：{e}"))?;
+    // ./、尾斜线、绝对路径或 Windows 盘符都可能指向托管目录，不能链到自身。
+    let same_dir = |p: &str| {
+        let target = resolve_rel_or_abs(&root, p);
+        target.canonicalize().is_ok_and(|path| Some(path) == hooks_dir.canonicalize().ok())
+    };
+    if prev_hooks_path.as_deref().is_some_and(same_dir) {
+        git_config_local_set(&root, ORIGINAL, prev_hooks_path.as_deref().unwrap())?;
+        git_config_local_unset(&root, CFG_PREV_PATH);
+        prev_hooks_path = None;
+    }
+    if let Some(cur) = &current_hooks_path
+        && prev_hooks_path.is_none()
+        && git_config_local_get(&root, ORIGINAL).is_none()
+    {
+        if same_dir(cur) {
+            git_config_local_set(&root, ORIGINAL, cur)?;
+        } else {
+            git_config_local_set(&root, CFG_PREV_PATH, cur)?;
+            prev_hooks_path = Some(cur.clone());
+        }
+    }
 
     // 保护已有非托管 .githooks/pre-commit
     let pre_commit = hooks_dir.join("pre-commit");
@@ -491,7 +504,7 @@ pub fn uninstall_pre_commit_hook(repo: &Path, enforced_by_team: bool) -> Result<
         }
     }
 
-    let prev = git_config_local_get(&root, CFG_PREV_PATH);
+    let prev = git_config_local_get(&root, ORIGINAL).or_else(|| git_config_local_get(&root, CFG_PREV_PATH));
     let cur = git_config_local_get(&root, "core.hooksPath");
     if cur.as_deref().map(|s| s.trim_matches('/')) == Some(HOOKS_DIR_REL) {
         if let Some(ref p) = prev {
@@ -501,6 +514,7 @@ pub fn uninstall_pre_commit_hook(repo: &Path, enforced_by_team: bool) -> Result<
         }
     }
     git_config_local_unset(&root, CFG_PREV_PATH);
+    git_config_local_unset(&root, ORIGINAL);
     git_config_local_set(&root, CFG_ENABLED, "false")?;
 
     inspect_hook(&root, false)
@@ -537,6 +551,20 @@ mod tests {
         git::run(p, &["add", "."]).unwrap();
         git::run(p, &["commit", "-qm", "init"]).unwrap();
         d
+    }
+
+    #[test]
+    fn equivalent_hooks_paths_never_chain_to_self_and_restore_after_reinstall() {
+        let repo = init_repo();
+        let p = repo.path();
+        for path in [".githooks", "./.githooks/", &to_posix_path(&p.join(".githooks"))] {
+            git_config_local_set(p, "core.hooksPath", path).unwrap();
+            for _ in 0..2 {
+                assert!(install_pre_commit_hook(p, None, false).unwrap().prev_hooks_path.is_none());
+            }
+            uninstall_pre_commit_hook(p, false).unwrap();
+            assert_eq!(git_config_local_get(p, "core.hooksPath").as_deref(), Some(path));
+        }
     }
 
     #[test]
