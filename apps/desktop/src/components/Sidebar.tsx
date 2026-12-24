@@ -119,6 +119,7 @@ export function Sidebar() {
           {nav({ kind: "git" }, "代码与分支", "branch")}
           {nav({ kind: "docs" }, "项目知识库", "book")}
           {nav({ kind: "feishu" }, "飞书文档", "link", feishuMentions > 0)}
+          {!inTeam && nav({ kind: "capsules" }, "本机快照", "relay")}
           {inTeam && (
             <>
               <div className="side-label side-label-team">团队协同</div>

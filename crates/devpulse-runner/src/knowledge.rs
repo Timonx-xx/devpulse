@@ -478,28 +478,50 @@ fn mtime(p: &Path) -> Option<i64> {
     Some(p.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
 }
 
-fn load_with_roots(root: &Path) -> (Vec<KbRoot>, Vec<Entry>) {
-    let st = project::docs_state(root);
-    let roots = st.kb_roots;
-    let mut entries: Vec<Entry> = st
-        .files
-        .into_iter()
-        .filter_map(|rel| {
-            let kr = find_root_for(&rel, &roots)?;
-            let p = root.join(&rel);
-            if p.metadata().ok()?.len() > MAX_FILE {
-                return None;
+fn parse_local_files(root: &Path, roots: &[KbRoot], files: &[String]) -> Vec<Entry> {
+    let parse_one = |rel: &String| -> Option<Entry> {
+        let kr = find_root_for(rel, roots)?;
+        let p = root.join(rel);
+        if p.metadata().ok()?.len() > MAX_FILE {
+            return None;
+        }
+        let bytes = std::fs::read(&p).ok()?;
+        Some(parse(root, kr, rel.clone(), &String::from_utf8_lossy(&bytes), mtime(&p).unwrap_or(0)))
+    };
+    if files.len() <= 32 {
+        return files.iter().filter_map(parse_one).collect();
+    }
+    let chunk = files.len().div_ceil(6).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| s.spawn(move || part.iter().filter_map(parse_one).collect::<Vec<_>>()))
+            .collect();
+        let mut out = Vec::with_capacity(files.len());
+        for h in handles {
+            if let Ok(mut v) = h.join() {
+                out.append(&mut v);
             }
-            let bytes = std::fs::read(&p).ok()?;
-            Some(parse(root, kr, rel, &String::from_utf8_lossy(&bytes), mtime(&p).unwrap_or(0)))
-        })
-        .collect();
+        }
+        out
+    })
+}
+
+fn load_with_state(root: &Path) -> (project::DocsState, Vec<KbRoot>, Vec<Entry>) {
+    let st = project::docs_state(root);
+    let roots = st.kb_roots.clone();
+    let mut entries = parse_local_files(root, &roots, &st.files);
     if let Some(snapshot) = crate::apifox::load(root) {
         let source = KbRoot { path: "@apifox".into(), kind: "apifox".into(), scope: String::new() };
         for (path, body) in snapshot.docs {
             entries.push(parse(root, &source, path, &body, snapshot.updated));
         }
     }
+    (st, roots, entries)
+}
+
+fn load_with_roots(root: &Path) -> (Vec<KbRoot>, Vec<Entry>) {
+    let (_, roots, entries) = load_with_state(root);
     (roots, entries)
 }
 
@@ -659,16 +681,73 @@ fn freshness(root: &Path, e: &Entry, g: Option<&GitView>, cache: Option<&DiffCac
 }
 
 fn mark_fresh(root: &Path, roots: &[KbRoot], entries: &mut [Entry]) {
+    mark_fresh_batched(root, roots, entries, entries.len().max(1), |_, _, _| {});
+}
+
+/// 分批计算本地文档保鲜状态（每批内部并行执行并共享一次 `git_view` 与 `DiffCache`），
+/// 每完成一批回调 `on_batch(processed, total, batch_updates)`，便于前端先展示首屏并实时推进进度。
+pub fn mark_fresh_batched<F>(
+    root: &Path,
+    roots: &[KbRoot],
+    entries: &mut [Entry],
+    batch_size: usize,
+    mut on_batch: F,
+) where
+    F: FnMut(usize, usize, &[(String, Freshness)]),
+{
+    let total = entries.len();
+    if total == 0 {
+        return;
+    }
     let g = git_view(root, roots);
     let cache = DiffCache::default();
-    let size = entries.len().div_ceil(6).max(1);
-    std::thread::scope(|s| {
-        for part in entries.chunks_mut(size) {
-            let g = g.as_ref();
-            let cache = &cache;
-            s.spawn(move || part.iter_mut().for_each(|e| e.freshness = freshness(root, e, g, Some(cache))));
+    let step = batch_size.max(1);
+    let mut processed = 0usize;
+    for batch in entries.chunks_mut(step) {
+        let size = batch.len().div_ceil(6).max(1);
+        std::thread::scope(|s| {
+            for part in batch.chunks_mut(size) {
+                let g = g.as_ref();
+                let cache = &cache;
+                s.spawn(move || part.iter_mut().for_each(|e| e.freshness = freshness(root, e, g, Some(cache))));
+            }
+        });
+        processed += batch.len();
+        let updates: Vec<(String, Freshness)> = batch.iter().map(|e| (e.path.clone(), e.freshness.clone())).collect();
+        on_batch(processed, total, &updates);
+    }
+}
+
+/// 仅对已加载的混合条目中的本地 `docs`/`ai` 文档执行分批保鲜计算；回调中的进度仅统计需要校验的本地文档数。
+pub fn refresh_freshness_batched<F>(
+    local_root: &Path,
+    entries: &mut [Entry],
+    batch_size: usize,
+    mut on_batch: F,
+) where
+    F: FnMut(usize, usize, &[(String, Freshness)]),
+{
+    let local_roots = project::discover_kb_roots(local_root);
+    let mut local_part: Vec<Entry> = Vec::new();
+    let mut remote_part: Vec<Entry> = Vec::new();
+    for e in entries.iter().cloned() {
+        if matches!(e.source_kind.as_str(), "docs" | "ai") {
+            local_part.push(e);
+        } else {
+            remote_part.push(e);
         }
+    }
+    mark_fresh_batched(local_root, &local_roots, &mut local_part, batch_size, |done, total, updates| {
+        on_batch(done, total, updates);
     });
+    let mut fresh_map: HashMap<String, Freshness> =
+        local_part.into_iter().map(|e| (e.path, e.freshness)).collect();
+    for e in entries.iter_mut() {
+        if let Some(f) = fresh_map.remove(&e.path) {
+            e.freshness = f;
+        }
+    }
+    let _ = remote_part;
 }
 
 fn canonical_rel(root: &Path, rel: &str) -> Res<String> {
@@ -2385,10 +2464,28 @@ fn walk_md_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
-fn load_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> (Vec<KbRoot>, Vec<Entry>) {
-    let (mut roots, mut entries) = match local_root {
-        Some(r) => load_with_roots(r),
-        None => (Vec::new(), Vec::new()),
+fn load_with_overlays_state(
+    local_root: Option<&Path>,
+    overlays: &[KbOverlay],
+) -> (project::DocsState, Vec<KbRoot>, Vec<Entry>) {
+    let (mut st, mut roots, mut entries) = match local_root {
+        Some(r) => load_with_state(r),
+        None => (
+            project::DocsState {
+                has_docs_dir: false,
+                has_ai_dir: false,
+                has_kb_dirs: false,
+                has_overview: false,
+                has_changelog: false,
+                has_agents_md: false,
+                has_agent_rules: false,
+                has_sop: false,
+                kb_roots: Vec::new(),
+                files: Vec::new(),
+            },
+            Vec::new(),
+            Vec::new(),
+        ),
     };
     let mut seen_paths: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
     let mut seen_roots: HashSet<String> = roots.iter().map(|r| r.path.clone()).collect();
@@ -2417,10 +2514,8 @@ fn load_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> (Vec
         }
         let mut files = Vec::new();
         walk_md_files(&ov.dir, &ov.dir, &mut files);
+        let mut candidates: Vec<(String, PathBuf, KbRoot)> = Vec::new();
         for (rel, full) in files {
-            if full.metadata().ok().is_none_or(|m| m.len() > MAX_FILE) {
-                continue;
-            }
             let display_path = if ov.path_prefix.is_empty() {
                 rel.clone()
             } else {
@@ -2430,9 +2525,6 @@ fn load_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> (Vec
             if !seen_paths.insert(display_path.clone()) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&full) else {
-                continue;
-            };
             let (root_path, source_kind) = if display_path.starts_with("@team/") {
                 ("@team".to_string(), "team".to_string())
             } else if display_path.starts_with("@feishu/") {
@@ -2450,53 +2542,90 @@ fn load_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> (Vec
             if seen_roots.insert(root_path) {
                 roots.push(kr.clone());
             }
+            candidates.push((display_path, full, kr));
+        }
+
+        let base_dir = local_root.unwrap_or(&ov.dir);
+        let parse_cand = |(display_path, full, kr): &(String, PathBuf, KbRoot)| -> Option<Entry> {
+            if full.metadata().ok()?.len() > MAX_FILE {
+                return None;
+            }
+            let bytes = std::fs::read(full).ok()?;
             let mut e = parse(
-                local_root.unwrap_or(&ov.dir),
-                &kr,
-                display_path,
+                base_dir,
+                kr,
+                display_path.clone(),
                 &String::from_utf8_lossy(&bytes),
-                mtime(&full).unwrap_or(0),
+                mtime(full).unwrap_or(0),
             );
             e.freshness = Freshness { state: "unlinked".into(), changed: Vec::new() };
-            entries.push(e);
+            Some(e)
+        };
+        if candidates.len() <= 32 {
+            for c in &candidates {
+                if let Some(e) = parse_cand(c) {
+                    entries.push(e);
+                }
+            }
+        } else {
+            let chunk = candidates.len().div_ceil(6).max(1);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = candidates
+                    .chunks(chunk)
+                    .map(|part| s.spawn(move || part.iter().filter_map(parse_cand).collect::<Vec<_>>()))
+                    .collect();
+                for h in handles {
+                    if let Ok(mut v) = h.join() {
+                        entries.append(&mut v);
+                    }
+                }
+            });
         }
     }
 
-    (roots, entries)
-}
-
-/// 融合本机与团队共享镜像的知识库目录状态（支持未克隆本机仓库的团队项目）。
-pub fn docs_state_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> project::DocsState {
-    let mut st = match local_root {
-        Some(r) => project::docs_state(r),
-        None => project::DocsState {
-            has_docs_dir: false,
-            has_ai_dir: false,
-            has_kb_dirs: false,
-            has_overview: false,
-            has_changelog: false,
-            has_agents_md: false,
-            has_agent_rules: false,
-            has_sop: false,
-            kb_roots: Vec::new(),
-            files: Vec::new(),
-        },
-    };
-    let (roots, entries) = load_with_overlays(local_root, overlays);
-    for r in roots {
-        if !st.kb_roots.iter().any(|x| x.path == r.path) {
-            st.kb_roots.push(r);
+    let mut existing_roots: HashSet<String> = st.kb_roots.iter().map(|r| r.path.clone()).collect();
+    for r in &roots {
+        if existing_roots.insert(r.path.clone()) {
+            st.kb_roots.push(r.clone());
         }
     }
+    let mut existing_files: HashSet<String> = st.files.iter().cloned().collect();
     for e in &entries {
-        if !st.files.contains(&e.path) {
+        if existing_files.insert(e.path.clone()) {
             st.files.push(e.path.clone());
         }
     }
     if !entries.is_empty() {
         st.has_kb_dirs = true;
     }
-    st
+
+    (st, roots, entries)
+}
+
+fn load_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> (Vec<KbRoot>, Vec<Entry>) {
+    let (_, roots, entries) = load_with_overlays_state(local_root, overlays);
+    (roots, entries)
+}
+
+/// 单次扫描快速生成目录状态与条目快照（不做阻塞式 `git diff` 保鲜校验，适合大知识库首屏秒出）。
+pub fn snapshot_fast_with_overlays(
+    local_root: Option<&Path>,
+    overlays: &[KbOverlay],
+) -> (project::DocsState, Vec<Entry>) {
+    let (st, _, mut entries) = load_with_overlays_state(local_root, overlays);
+    for e in &mut entries {
+        if !matches!(e.source_kind.as_str(), "docs" | "ai") || e.covers.is_empty() {
+            e.freshness = Freshness { state: "unlinked".into(), changed: Vec::new() };
+        } else {
+            e.freshness = Freshness { state: "unknown".into(), changed: Vec::new() };
+        }
+    }
+    (st, entries)
+}
+
+/// 融合本机与团队共享镜像的知识库目录状态（支持未克隆本机仓库的团队项目）。
+pub fn docs_state_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> project::DocsState {
+    load_with_overlays_state(local_root, overlays).0
 }
 
 /// 融合读取文档正文（本机优先，未命中则从授权共享镜像与项目级 Apifox 摘要读取，防路径穿越）。
@@ -4099,5 +4228,49 @@ mod layered_tests {
         assert!(summary.summary_markdown.contains("### 4. 失败尝试与排除路径"));
         assert_eq!(summary.folded_tool_outputs, 1);
         assert!(summary.estimated_tokens <= 1550);
+    }
+
+    #[test]
+    fn snapshot_fast_and_batched_freshness_match_full_list() {
+        let root = std::env::temp_dir().join(format!("dp-kb-batch-{}", devpulse_core::ids::new_id()));
+        let put = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let commit = |msg: &str| {
+            git::run(&root, &["add", "-A"]).unwrap();
+            git::run(&root, &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", msg]).unwrap();
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        git::run(&root, &["init", "-q", "-b", "main"]).unwrap();
+        put("src/a.rs", "v1");
+        put("src/b.rs", "v1");
+        put("docs/d1.md", "---\ncovers: [\"src/a.rs\"]\n---\n# D1\nbody\n");
+        put("docs/d2.md", "---\ncovers: [\"src/b.rs\"]\n---\n# D2\nbody\n");
+        put("docs/d3.md", "# D3\nunlinked\n");
+        commit("init");
+        put("src/a.rs", "v2");
+        commit("touch a");
+
+        let (st, mut fast) = snapshot_fast_with_overlays(Some(&root), &[]);
+        assert!(st.has_kb_dirs);
+        assert_eq!(fast.len(), 3);
+        assert_eq!(fast.iter().find(|e| e.path == "docs/d3.md").unwrap().freshness.state, "unlinked");
+        assert_eq!(fast.iter().find(|e| e.path == "docs/d1.md").unwrap().freshness.state, "unknown");
+
+        let mut progress = Vec::new();
+        refresh_freshness_batched(&root, &mut fast, 2, |done, total, updates| {
+            progress.push((done, total, updates.len()));
+        });
+        assert_eq!(progress, vec![(2, 3, 2), (3, 3, 1)]);
+
+        let full = list_with_overlays(Some(&root), &[]);
+        for e in &full {
+            let b = fast.iter().find(|x| x.path == e.path).unwrap();
+            assert_eq!(b.freshness.state, e.freshness.state, "path={}", e.path);
+            assert_eq!(b.freshness.changed, e.freshness.changed, "path={}", e.path);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

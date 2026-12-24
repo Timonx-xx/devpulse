@@ -1,5 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { api, errText, type KbCategory, type KbHealth } from "../api";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { api, errText, onKbProgress, type KbCategory, type KbHealth } from "../api";
+import { getCachedKbHealth, setCachedKbHealth } from "../kbCache";
 import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
 import { Icon } from "./Icon";
 
@@ -32,22 +33,80 @@ function Tile({ label, value, unit, sub, warn }: { label: string; value: ReactNo
   );
 }
 
-/** 知识库健康度：只呈现文档自身的状态，不含任何成员维度。`version` 变化时重新统计。 */
-export function KbHealthPanel({ projectId, version, onOpenDoc, onShowCategory }: {
-  projectId: string; version: unknown; onOpenDoc: (path: string) => void; onShowCategory: (c: KbCategory | "all", staleOnly: boolean) => void;
+/** 知识库健康度：只呈现文档自身的状态，不含任何成员维度。`version` 变化时重新统计；命中缓存先出已有统计并后台刷新。 */
+export function KbHealthPanel({
+  projectId,
+  version,
+  syncing = false,
+  progress = null,
+  onOpenDoc,
+  onShowCategory,
+}: {
+  projectId: string;
+  version: unknown;
+  syncing?: boolean;
+  progress?: { processed: number; total: number } | null;
+  onOpenDoc: (path: string) => void;
+  onShowCategory: (c: KbCategory | "all", staleOnly: boolean) => void;
 }) {
-  const [data, setData] = useState<KbHealth | null>(null);
+  const [data, setData] = useState<KbHealth | null>(() => getCachedKbHealth(projectId));
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [liveProgress, setLiveProgress] = useState<{ processed: number; total: number } | null>(progress);
+  const [tick, setTick] = useState(0);
+  const batchCounter = useRef(0);
 
-  useEffect(() => { setData(null); }, [projectId]);
+  useEffect(() => {
+    setLiveProgress(progress);
+  }, [progress?.processed, progress?.total]);
+
+  useEffect(() => {
+    setData(getCachedKbHealth(projectId));
+    setError(null);
+    batchCounter.current = 0;
+  }, [projectId]);
+
   useEffect(() => {
     let off = false;
     setError(null);
-    api.kbHealth(projectId).then((d) => !off && setData(d)).catch((e) => !off && setError(errText(e)));
+    setRefreshing(true);
+    api
+      .kbHealth(projectId)
+      .then((d) => {
+        if (off) return;
+        setCachedKbHealth(projectId, d);
+        setData(d);
+      })
+      .catch((e) => {
+        if (!off) setError(errText(e));
+      })
+      .finally(() => {
+        if (!off) setRefreshing(false);
+      });
     return () => { off = true; };
-  }, [projectId, version]);
+  }, [projectId, version, tick]);
 
-  if (error) return <div className="center muted">统计失败：{error}</div>;
+  useEffect(() => {
+    if (!projectId || typeof onKbProgress !== "function") return;
+    const un = onKbProgress((ev) => {
+      if (ev.project_id !== projectId || ev.extra_project_ids.length > 0) return;
+      if (ev.stage === "freshness") {
+        setLiveProgress(ev.freshness_ready ? null : { processed: ev.processed, total: ev.total });
+        batchCounter.current += 1;
+        if (ev.freshness_ready || batchCounter.current % 3 === 0) {
+          setTick((t) => t + 1);
+        }
+      } else if (ev.stage === "done" || ev.stage === "indexed") {
+        setLiveProgress(ev.freshness_ready ? null : ev.total > 0 ? { processed: ev.processed, total: ev.total } : null);
+        setTick((t) => t + 1);
+      }
+    });
+    return () => {
+      un.then((f) => f());
+    };
+  }, [projectId]);
+
+  if (error && !data) return <div className="center muted">统计失败：{error}</div>;
   if (!data) return <div className="center muted">统计中…</div>;
 
   const { total, stale, modules, refs } = data;
@@ -58,10 +117,36 @@ export function KbHealthPanel({ projectId, version, onOpenDoc, onShowCategory }:
   const maxCat = Math.max(1, ...cats.map((c) => c.count));
   const maxRef = Math.max(1, ...refs.map((r) => r.uses + r.links));
   const where = (paths: string[]) => paths.map((p) => (p === "." ? "整个仓库" : p)).join("、");
+  const activeProg = liveProgress && liveProgress.total > 0 ? liveProgress : null;
+  const showBanner = Boolean(error || refreshing || syncing || activeProg);
 
   return (
     <div className="kbh">
       <div className="kbh-in">
+        {showBanner && (
+          <div className={"kbh-status" + (error ? " warn" : "")} role="status" aria-live="polite">
+            {error ? (
+              <>
+                <Icon name="alert" size={13} />
+                <span>刷新统计失败（当前展示已有缓存）：{error}</span>
+              </>
+            ) : (
+              <>
+                <span className="spin" />
+                <span>
+                  {activeProg
+                    ? `后台分批校验代码保鲜度 ${activeProg.processed}/${activeProg.total}（${pct(activeProg.processed, activeProg.total)}%）…已先展示已有统计`
+                    : "正在后台刷新健康度统计…已先展示已有数据"}
+                </span>
+                {activeProg && (
+                  <span className="kb-prog-bar" aria-hidden="true">
+                    <i style={{ width: `${Math.min(100, pct(activeProg.processed, activeProg.total))}%` }} />
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+        )}
         <div className="kbh-tiles">
           <Tile label="文档" value={num(total)} unit="篇" sub={data.api_entries ? `另有 ${num(data.api_entries)} 条 Apifox 接口，不计入统计` : `${cats.filter((c) => c.count).length} 个分类`} />
           <Tile label={ATTR_LABEL.stale} value={comparable ? pct(stale, comparable) : "—"} unit={comparable ? "%" : undefined} warn={stale > 0}

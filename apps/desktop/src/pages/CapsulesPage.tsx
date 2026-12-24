@@ -190,21 +190,66 @@ function formatCapsuleMarkdown(tag: string, title: string, body: string, ctx: Ca
   return lines.join("\n");
 }
 
-function matchLocalProject(projects: ProjectView[], remote: string | null, projectName?: string | null): ProjectView | null {
+export function matchLocalProject(projects: ProjectView[], remote: string | null, projectName?: string | null): ProjectView | null {
   if (remote) {
     const byRemoteLocal = projects.find((p) => p.local_path && sameRemoteUrl(p.remote_url, remote));
     if (byRemoteLocal) return byRemoteLocal;
-    const byRemoteAny = projects.find((p) => sameRemoteUrl(p.remote_url, remote));
-    if (byRemoteAny) return byRemoteAny;
   }
   const name = projectName?.trim().toLowerCase();
   if (name) {
     const byNameLocal = projects.find((p) => p.local_path && p.name.trim().toLowerCase() === name);
     if (byNameLocal) return byNameLocal;
+  }
+  if (remote) {
+    const byRemoteAny = projects.find((p) => sameRemoteUrl(p.remote_url, remote));
+    if (byRemoteAny) return byRemoteAny;
+  }
+  if (name) {
     const byNameAny = projects.find((p) => p.name.trim().toLowerCase() === name);
     if (byNameAny) return byNameAny;
   }
   return null;
+}
+
+/** 解析创建胶囊预览卡片对应的本机已绑定项目（优先当前选中的任务/项目与团队项目，再按仓库地址/名称跨空间匹配有本机目录的项目）。 */
+export function resolvePreviewLocalProject(opts: {
+  source: string;
+  hubProjectId?: string;
+  tasks: { id: string; project_id: string | null }[];
+  scopedProjects: ProjectView[];
+  allProjects: ProjectView[];
+  context?: CapsuleContext | null;
+  fallbackRemote?: string | null;
+}): ProjectView | null {
+  const { source, hubProjectId, tasks, scopedProjects, allProjects, context, fallbackRemote } = opts;
+  const boundScoped = scopedProjects.filter((p) => !!p.local_path);
+  const boundAll = allProjects.filter((p) => !!p.local_path);
+  const findBoundById = (pid: string | null | undefined) => {
+    if (!pid) return null;
+    const direct = boundScoped.find((p) => p.id === pid) ?? boundAll.find((p) => p.id === pid);
+    if (direct) return direct;
+    const raw = scopedProjects.find((p) => p.id === pid) ?? allProjects.find((p) => p.id === pid);
+    if (!raw) return null;
+    return boundAll.find((p) => p.group_id === raw.id || (raw.group_id && p.id === raw.group_id)) ?? null;
+  };
+  if (source.startsWith("project:")) {
+    const hit = findBoundById(source.slice(8));
+    if (hit) return hit;
+  } else if (source.startsWith("task:")) {
+    const tid = source.slice(5);
+    const t = tasks.find((x) => x.id === tid);
+    const hit = findBoundById(t?.project_id);
+    if (hit) return hit;
+  }
+  if (hubProjectId) {
+    const byHub =
+      boundScoped.find((p) => p.hub_project_id === hubProjectId) ??
+      boundAll.find((p) => p.hub_project_id === hubProjectId);
+    if (byHub) return byHub;
+  }
+  const remote = context?.project?.remote_url ?? fallbackRemote ?? null;
+  const name = context?.project?.name ?? null;
+  return matchLocalProject(boundScoped, remote, name) ?? matchLocalProject(boundAll, remote, name);
 }
 
 export function CapsulesPage() {
@@ -441,7 +486,7 @@ export function CapsulesPage() {
 
   return (
     <div className="page">
-      <Toolbar title="协作胶囊">
+      <Toolbar title={activeTeam ? "协作胶囊" : "本机快照"}>
         <div className="seg">
           {connected && (
             <>
@@ -461,13 +506,17 @@ export function CapsulesPage() {
           <button className="btn small ghost" title="前往团队管理" onClick={() => actions.go({ kind: "team" })}>
             <span className="dot dot-ok" />{activeTeam?.name} · {activeTeam?.user?.display_name}
           </button>
-        ) : (
+        ) : activeTeam ? (
           <button className="btn small" onClick={() => actions.go({ kind: "team" })}>
             <Icon name="team" size={14} />重新连接团队…
           </button>
+        ) : (
+          <button className="btn small" onClick={() => actions.enterNewTeamConnect()}>
+            <Icon name="team" size={14} />加入团队…
+          </button>
         )}
         <button className="btn primary small" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
-          <Icon name="plus" size={14} />{connected ? "提单 / 发胶囊" : "打包现场"}
+          <Icon name="plus" size={14} />{connected ? "提单 / 发胶囊" : "新建快照"}
         </button>
       </Toolbar>
 
@@ -725,6 +774,7 @@ function NewCapsuleDialog({
 }) {
   const localTasks = useStore(scopedTasksOf);
   const localProjects = useStore(scopedProjectsOf);
+  const allProjects = useStore((s) => s.projects);
   const deviceId = useStore((s) => s.deviceId);
 
   const orderedHubProjects = useMemo(
@@ -862,6 +912,20 @@ function NewCapsuleDialog({
     if (includeDiff || !context.diff) return context;
     return { ...context, diff: { ...context.diff, summary: "", has_summary: false } };
   }, [context, includeDiff]);
+
+  const previewLocalProject = useMemo(
+    () =>
+      resolvePreviewLocalProject({
+        source,
+        hubProjectId,
+        tasks: localTasks,
+        scopedProjects: localProjects,
+        allProjects,
+        context: effectiveContext,
+        fallbackRemote: draft.project_remote,
+      }),
+    [source, hubProjectId, localTasks, localProjects, allProjects, effectiveContext, draft.project_remote],
+  );
 
   const submit = async () => {
     if (sending || !title.trim()) return;
@@ -1023,7 +1087,7 @@ function NewCapsuleDialog({
               </label>
             )}
           </div>
-          <CapsuleContextCard context={effectiveContext} compact />
+          <CapsuleContextCard context={effectiveContext} localProject={previewLocalProject} compact />
         </div>
       )}
     </Dialog>

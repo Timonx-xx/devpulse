@@ -161,8 +161,20 @@ pub fn compute(
     must_read_limit: usize,
 ) -> KbHealth {
     let all = knowledge::list_with_overlays(local_root, overlays);
-    let (apis, docs): (Vec<Entry>, Vec<Entry>) = all.into_iter().partition(|e| e.source_kind == "apifox");
-    let is_stale = |e: &&Entry| e.freshness.state == "stale";
+    compute_from_entries(local_root, &all, None, ends, uses, must_read_limit)
+}
+
+/// 基于已加载/缓存的知识库条目直接统计健康度，避免大项目重复读盘与重复执行 git 保鲜检查。
+pub fn compute_from_entries(
+    local_root: Option<&Path>,
+    all: &[Entry],
+    docs_files: Option<&[String]>,
+    ends: Option<&[HistoryEnd]>,
+    uses: &HashMap<String, usize>,
+    must_read_limit: usize,
+) -> KbHealth {
+    let (apis, docs): (Vec<&Entry>, Vec<&Entry>) = all.iter().partition(|e| e.source_kind == "apifox");
+    let is_stale = |e: &&&Entry| e.freshness.state == "stale";
     let state = |s: &str| docs.iter().filter(|e| e.freshness.state == s).count();
     let archival = |e: &Entry| e.policy == POLICY_DEMOTED || e.policy == POLICY_SEARCH_ONLY;
 
@@ -220,10 +232,21 @@ pub fn compute(
         })
         .collect();
     if let Some(root) = local_root {
-        for rel in project::docs_state(root).files {
-            if let Some(bytes) = root.join(&rel).metadata().ok().map(|m| m.len()).filter(|n| *n > knowledge::MAX_FILE) {
-                let title = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-                long_docs.push(LongDoc { path: rel, title, tokens: 0, limit: 0, bytes, reason: "skipped".into() });
+        let owned_files;
+        let files: &[String] = match docs_files {
+            Some(f) => f,
+            None => {
+                owned_files = project::docs_state(root).files;
+                &owned_files
+            }
+        };
+        for rel in files {
+            if rel.starts_with('@') {
+                continue;
+            }
+            if let Some(bytes) = root.join(rel).metadata().ok().map(|m| m.len()).filter(|n| *n > knowledge::MAX_FILE) {
+                let title = rel.rsplit('/').next().unwrap_or(rel).to_string();
+                long_docs.push(LongDoc { path: rel.clone(), title, tokens: 0, limit: 0, bytes, reason: "skipped".into() });
             }
         }
     }
@@ -293,6 +316,9 @@ mod tests {
         let long: Vec<_> = h.long_docs.iter().map(|l| (l.path.as_str(), l.reason.as_str())).collect();
         assert_eq!(long, [("docs/huge.md", "skipped"), ("docs/guide/长.md", "read")]);
         assert!(compute(None, &[], None, &uses, 2500).modules.is_none());
+        let cached = knowledge::list_with_overlays(Some(&root), &[]);
+        let h2 = compute_from_entries(Some(&root), &cached, None, Some(&ends), &uses, 2500);
+        assert_eq!((h2.total, h2.stale, h2.fresh, h2.unreferenced, h2.long_docs.len()), (h.total, h.stale, h.fresh, h.unreferenced, h.long_docs.len()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

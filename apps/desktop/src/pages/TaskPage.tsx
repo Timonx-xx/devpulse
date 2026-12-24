@@ -181,13 +181,17 @@ export function TaskPage({ taskId }: { taskId: string }) {
             <Icon name="stop" size={12} />停止
           </button>
         )}
-        {!task.scratch && !foreign && activeTeam?.connected && (
+        {!task.scratch && !foreign && (
           <button
             className="btn small"
-            title="打包当前任务的分支、提交、改动 Diff 与上下文为结构化胶囊"
+            title={
+              activeTeam?.connected
+                ? "打包当前任务的分支、提交、改动 Diff 与上下文为结构化胶囊"
+                : "打包当前任务的分支、提交、改动 Diff 与上下文为本机快照"
+            }
             onClick={() => startCapsuleFromTask(detail, project?.remote_url ?? null)}
           >
-            <Icon name="relay" size={14} />胶囊
+            <Icon name="relay" size={14} />{activeTeam?.connected ? "胶囊" : "快照"}
           </button>
         )}
         <MoreMenu detail={detail} running={running} onCompact={handleCompact} />
@@ -331,8 +335,10 @@ function MoreMenu({ detail, running, onCompact }: { detail: TaskDetail; running:
             >
               新上下文继续…
             </MenuItem>
-            {!task.scratch && activeTeam?.connected && (
-              <MenuItem icon="relay" onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>发起接力胶囊…</MenuItem>
+            {!task.scratch && (
+              <MenuItem icon="relay" onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>
+                {activeTeam?.connected ? "发起接力胶囊…" : "创建本机快照…"}
+              </MenuItem>
             )}
             {task.scratch && (
               <MenuItem icon="checkCircle"
@@ -948,25 +954,28 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase }: { taskId:
           rows={Math.min(8, Math.max(2, text.split("\n").length))}
         />
         <div className="cmp-bar">
-          <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
-          {!running && inAnalysisPhase && (
-            <label className="chip small" title="回复补充信息时保持只读分析，不修改文件；确认后点上方「开始执行」或取消勾选即可开修">
-              <input type="checkbox" className="switch" checked={keepReadOnly} onChange={(e) => setKeepReadOnly(e.target.checked)} />
-              继续只读分析
-            </label>
-          )}
-          <span className="hint">{running ? "纠偏会注入当前回合" : switched ? "将在同一工作区切换 Agent 继续" : inAnalysisPhase && keepReadOnly ? "回复将补充上下文并继续只读分析" : "追问会在同一会话中开启新回合"}</span>
-          <div className="spacer" />
-          {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
-          {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
-          {running && (
-            <button className="btn send" title="停止" aria-label="停止" onClick={() => api.interrupt(taskId).catch(toastError)}>
-              <Icon name="stop" size={14} />
+          <div className="bar-start">
+            <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
+            {!running && inAnalysisPhase && (
+              <label className="chip small" title="回复补充信息时保持只读分析，不修改文件；确认后点上方「开始执行」或取消勾选即可开修">
+                <input type="checkbox" className="switch" checked={keepReadOnly} onChange={(e) => setKeepReadOnly(e.target.checked)} />
+                继续只读分析
+              </label>
+            )}
+            <span className="hint">{running ? "纠偏会注入当前回合" : switched ? "将在同一工作区切换 Agent 继续" : inAnalysisPhase && keepReadOnly ? "回复将补充上下文并继续只读分析" : "追问会在同一会话中开启新回合"}</span>
+          </div>
+          <div className="bar-end">
+            {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
+            {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
+            {running && (
+              <button className="btn send" title="停止" aria-label="停止" onClick={() => api.interrupt(taskId).catch(toastError)}>
+                <Icon name="stop" size={14} />
+              </button>
+            )}
+            <button className="btn primary send" title={running ? "纠偏" : "发送"} aria-label={running ? "纠偏" : "发送"} disabled={!text.trim() || busy} onClick={() => send()}>
+              <Icon name="arrowUp" />
             </button>
-          )}
-          <button className="btn primary send" title={running ? "纠偏" : "发送"} aria-label={running ? "纠偏" : "发送"} disabled={!text.trim() || busy} onClick={() => send()}>
-            <Icon name="arrowUp" />
-          </button>
+          </div>
         </div>
       </div>
     </div>

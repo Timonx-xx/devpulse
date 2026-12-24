@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type CloseBehavior, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
+import { groupProjectHooks, normLocalPath } from "../projects";
 import { setTheme, useTheme, type ThemePref } from "../theme";
 import { Group, Row } from "../components/Form";
 import { Icon, type IconName } from "../components/Icon";
@@ -30,15 +31,19 @@ const PANES: [Pane, string, IconName][] = [
   ["sync", "多设备同步", "device"],
   ["about", "关于", "alert"],
 ];
-let lastPane: Pane = "general";
+const DEFAULT_PANE: Pane = PANES[0][0];
+const resolvePane = (initial?: string): Pane => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
 
 export function SettingsPage({ initial }: { initial?: string }) {
-  const [pane, setPane] = useState<Pane>(() => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : lastPane));
+  const [pane, setPane] = useState<Pane>(() => resolvePane(initial));
   const [s, setS] = useState<EngineSettings | null>(null);
   const hasUpdate = useStore((st) => Boolean(st.updateCheck?.has_update));
   const hasAgentUpdate = useStore((st) => Object.values(st.agentVersions).some((v) => v.has_update));
   const [hasSyncConflict, setHasSyncConflict] = useState(false);
   const saved = useRef("");
+  useEffect(() => {
+    setPane(resolvePane(initial));
+  }, [initial]);
   useEffect(() => {
     api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
     const checkSync = () => api.syncStatus().then((st) => setHasSyncConflict((st.conflicts?.length ?? 0) > 0)).catch(() => {});
@@ -58,12 +63,12 @@ export function SettingsPage({ initial }: { initial?: string }) {
     engine: s && <AgentsSection s={s} save={save} />,
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
-    storage: <Storage onOpenAutoArchive={() => { lastPane = "general"; setPane("general"); }} />,
+    storage: <Storage onOpenAutoArchive={() => setPane("general")} />,
     feishu: <FeishuSection />,
     feishu_docs: <FeishuDocsSettings />,
     connectors: <ConnectorsSection />,
     sync: <SyncSection />,
-    about: <About onOpenStorage={() => { lastPane = "storage"; setPane("storage"); }} />,
+    about: <About onOpenStorage={() => setPane("storage")} />,
   };
   return (
     <div className="page">
@@ -71,7 +76,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
       <div className="set">
         <nav className="set-nav" aria-label="设置分类">
           {PANES.map(([k, label, icon]) => (
-            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => { lastPane = k; setPane(k); }}><Icon name={icon} /><span className="nav-l">{label}</span>{((k === "about" && hasUpdate) || (k === "engine" && hasAgentUpdate) || (k === "sync" && hasSyncConflict)) && <span className="dot dot-w" />}</button>
+            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{((k === "about" && hasUpdate) || (k === "engine" && hasAgentUpdate) || (k === "sync" && hasSyncConflict)) && <span className="dot dot-w" />}</button>
           ))}
         </nav>
         <div className="set-body" key={pane}><div className="set-form"><h2>{PANES.find((p) => p[0] === pane)![1]}</h2>{view[pane]}</div></div>
@@ -626,10 +631,12 @@ function Prompt({ s, setS, save }: Edit) {
   );
 }
 
-function CommitHooksSection() {
+export function CommitHooksSection() {
+  const projects = useStore((st) => st.projects);
   const [items, setItems] = useState<ProjectHookStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const rows = useMemo(() => groupProjectHooks(items, projects), [items, projects]);
 
   const load = async () => {
     setLoading(true);
@@ -655,8 +662,14 @@ function CommitHooksSection() {
     setBusyId(item.project_id);
     try {
       const next = await api.gitHookSet(item.project_id, nextEnabled);
+      const memberSet = new Set(item.member_project_ids?.length ? item.member_project_ids : [item.project_id]);
+      const norm = normLocalPath(item.local_path);
       setItems((prev) =>
-        prev.map((x) => (x.project_id === item.project_id ? { ...x, status: next } : x)),
+        prev.map((x) =>
+          memberSet.has(x.project_id) || (norm && normLocalPath(x.local_path) === norm)
+            ? { ...x, status: next }
+            : x,
+        ),
       );
       toast(
         nextEnabled ? "已安装 pre-commit 钩子" : "已关闭并还原原钩子",
@@ -683,20 +696,23 @@ function CommitHooksSection() {
           <Icon name="refresh" size={13} />刷新状态
         </button>
       </Row>
-      {loading && items.length === 0 ? (
+      {loading && rows.length === 0 ? (
         <div className="muted small pad">正在检查各项目钩子状态…</div>
-      ) : items.length === 0 ? (
+      ) : rows.length === 0 ? (
         <div className="muted small pad">暂无已绑定本地 Git 仓库的项目</div>
       ) : (
-        items.map((item) => {
+        rows.map((item) => {
           const st = item.status;
           const busy = busyId === item.project_id;
+          const badges = item.badges?.length ? item.badges : item.is_team ? ["本地", "团队"] : ["本地"];
           return (
             <div key={item.project_id} className="fr hook-row">
               <div className="fr-t">
                 <div className="hook-title-row">
                   <span>{item.project_name}</span>
-                  <span className="kb-badge mute">{item.space_name}</span>
+                  {badges.map((b) => (
+                    <span key={b} className="opt-badge">{b}</span>
+                  ))}
                   {st.enforced_by_team && (
                     <span className="kb-badge guard">团队强制</span>
                   )}
@@ -708,8 +724,8 @@ function CommitHooksSection() {
                     <span className="kb-badge l1">未安装</span>
                   )}
                 </div>
-                <small>
-                  {st.message}
+                <small title={item.local_path}>
+                  {item.local_path} · {st.message}
                   {st.hooks_path ? ` · core.hooksPath=${st.hooks_path}` : ""}
                 </small>
               </div>

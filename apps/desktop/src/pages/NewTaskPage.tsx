@@ -421,41 +421,44 @@ export function NewTaskPage({
           )}
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 看不了图片，请换一个模型或移除图片</p>}
           <div className="nt-bar">
-            <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
-            {!scratch && (
-              <button
-                type="button"
-                className={"btn small" + (reqDraft ? " on" : "")}
-                title="关联需求条目与验收标准（来自需求拆解或手动填写），供提交/合并前偏离检测使用"
-                onClick={() => setReqModalOpen(true)}
-              >
-                <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
-              </button>
-            )}
-            {!scratch && hasLocalRepo && (
-              <Select
-                label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
-                options={[
-                  { value: "worktree", label: "隔离工作区", hint: "在新分支中改动，不影响当前检出" },
-                  { value: "in_place", label: "直接改项目目录", hint: "改动立即出现在项目目录里" },
-                ]}
-              />
-            )}
-            {!scratch && selectedProject && !hasLocalRepo && (
-              <span className="chip" title="无需本地 Git 仓库，附件与草稿保存在本机空工作区；Agent 基于共享知识库 / 飞书 / Apifox 粗定位">
-                <Icon name="folder" size={13} />空工作区（免仓库）
-              </span>
-            )}
-            <label className="chip" title="开启后首轮仅做只读分析定位，禁止修改文件；确认后再点击「开始执行」">
-              <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先只读分析
-            </label>
-            <label className="chip">
-              <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
-            </label>
-            <div className="spacer" />
-            <AgentPicker value={agentId} onChange={onSelectAgent} />
-            <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />
-            <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={start}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
+            <div className="bar-start">
+              <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
+              {!scratch && (
+                <button
+                  type="button"
+                  className={"btn small" + (reqDraft ? " on" : "")}
+                  title="关联需求条目与验收标准（来自需求拆解或手动填写），供提交/合并前偏离检测使用"
+                  onClick={() => setReqModalOpen(true)}
+                >
+                  <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
+                </button>
+              )}
+              {!scratch && hasLocalRepo && (
+                <Select
+                  label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
+                  options={[
+                    { value: "worktree", label: "隔离工作区", hint: "在新分支中改动，不影响当前检出" },
+                    { value: "in_place", label: "直接改项目目录", hint: "改动立即出现在项目目录里" },
+                  ]}
+                />
+              )}
+              {!scratch && selectedProject && !hasLocalRepo && (
+                <span className="chip" title="无需本地 Git 仓库，附件与草稿保存在本机空工作区；Agent 基于共享知识库 / 飞书 / Apifox 粗定位">
+                  <Icon name="folder" size={13} />空工作区（免仓库）
+                </span>
+              )}
+              <label className="chip" title="开启后首轮仅做只读分析定位，禁止修改文件；确认后再点击「开始执行」">
+                <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先只读分析
+              </label>
+              <label className="chip">
+                <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
+              </label>
+            </div>
+            <div className="bar-end">
+              <AgentPicker value={agentId} onChange={onSelectAgent} />
+              <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />
+              <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={start}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
+            </div>
           </div>
         </div>
       </div>

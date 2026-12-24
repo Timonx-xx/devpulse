@@ -19,37 +19,110 @@ const EFFORT: Record<string, string> = {
 export const effortLabel = (e: string | null | undefined) => (e ? EFFORT[e] ?? e : "");
 
 const cache = new Map<string, ModelInfo[]>();
+const inflight = new Map<string, Promise<ModelInfo[]>>();
+const MODEL_STORAGE_PREFIX = "dp.agentModels.";
 
-export function invalidateModelsCache(agentId?: string) {
-  if (agentId) cache.delete(agentId);
-  else cache.clear();
+function readStoredModels(agentId: string): ModelInfo[] | null {
+  try {
+    const raw = localStorage.getItem(MODEL_STORAGE_PREFIX + agentId);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
-/** 按 Agent ID 拉取并缓存可用模型目录；默认读取 `codex`。 */
+function writeStoredModels(agentId: string, list: ModelInfo[]) {
+  try {
+    if (list.length > 0) localStorage.setItem(MODEL_STORAGE_PREFIX + agentId, JSON.stringify(list));
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
+function cachedOrStoredModels(agentId: string): ModelInfo[] | null {
+  const mem = cache.get(agentId);
+  if (mem) return mem;
+  const disk = readStoredModels(agentId);
+  if (disk) cache.set(agentId, disk);
+  return disk;
+}
+
+export function fetchModelsCached(agentId: string, refresh = false): Promise<ModelInfo[]> {
+  const key = agentId || "codex";
+  if (!refresh) {
+    const pending = inflight.get(key);
+    if (pending) return pending;
+  }
+  const req = api
+    .agentModels(key, refresh)
+    .then((m) => {
+      cache.set(key, m);
+      writeStoredModels(key, m);
+      return m;
+    })
+    .finally(() => {
+      if (inflight.get(key) === req) inflight.delete(key);
+    });
+  inflight.set(key, req);
+  return req;
+}
+
+export function prefetchAgentModels(agentId: string) {
+  const key = agentId || "codex";
+  if (cache.has(key) || inflight.has(key)) return;
+  fetchModelsCached(key, false).catch(() => {});
+}
+
+export function invalidateModelsCache(agentId?: string) {
+  if (agentId) {
+    cache.delete(agentId);
+    try { localStorage.removeItem(MODEL_STORAGE_PREFIX + agentId); } catch { /* 忽略 */ }
+  } else {
+    cache.clear();
+  }
+}
+
+/** 按 Agent ID 拉取并缓存可用模型目录；命中本地缓存立即返回并静默后台更新，切 Agent 不闪「正在读取」。 */
 export function useModels(agentId = "codex") {
   const key = agentId || "codex";
-  const [models, setModels] = useState<ModelInfo[] | null>(() => cache.get(key) ?? null);
+  const [models, setModels] = useState<ModelInfo[] | null>(() => cachedOrStoredModels(key));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqSeq = useRef(0);
 
   const load = (refresh = false) => {
+    const seq = ++reqSeq.current;
     setError(null);
     setLoading(true);
-    api
-      .agentModels(key, refresh)
+    fetchModelsCached(key, refresh)
       .then((m) => {
-        cache.set(key, m);
-        setModels(m);
+        if (seq === reqSeq.current) setModels(m);
       })
-      .catch((e) => setError(errText(e)))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (seq === reqSeq.current && !cachedOrStoredModels(key)) setError(errText(e));
+      })
+      .finally(() => {
+        if (seq === reqSeq.current) setLoading(false);
+      });
   };
 
   useEffect(() => {
-    const hit = cache.get(key) ?? null;
+    const hit = cachedOrStoredModels(key);
     setModels(hit);
     setError(null);
-    if (!hit) load(false);
+    const seq = ++reqSeq.current;
+    if (!hit) {
+      load(false);
+    } else if (!inflight.has(key)) {
+      // 命中持久化缓存时，静默后台校验最新列表，不阻塞展示
+      fetchModelsCached(key, false)
+        .then((m) => {
+          if (seq === reqSeq.current) setModels(m);
+        })
+        .catch(() => {});
+    }
   }, [key]);
 
   return { models, loading, error, reload: () => load(true) };
@@ -90,6 +163,13 @@ export function AgentPicker({
   const current = list.find((a) => a.id === value) ?? agents.find((a) => a.id === value);
   const label = current?.name ?? agentDisplayName(value, agents);
 
+  useEffect(() => {
+    // 轻量后台预热其他已启用 Agent 的模型目录，切换时不再闪现「正在读取」
+    for (const a of list) {
+      if (a.id !== value) prefetchAgentModels(a.id);
+    }
+  }, [list.map((a) => a.id).join(","), value]);
+
   return (
     <>
       <button
@@ -101,7 +181,11 @@ export function AgentPicker({
         aria-expanded={open}
         aria-label={`执行 Agent：${label}`}
         title="切换执行 Agent"
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          // 打开 Agent 菜单时顺手预热已启用 Agent 的模型列表，切换后立即可用
+          for (const a of list) prefetchAgentModels(a.id);
+          setOpen(true);
+        }}
       >
         <Icon name="spark" size={13} />
         <span className="select-v">{label}</span>
@@ -222,15 +306,13 @@ export function ModelPicker({
                   {loading ? "读取中…" : "刷新"}
                 </button>
               </div>
-              {error ? (
+              {error && !models?.length ? (
                 <p className="mp-err">
                   读取模型列表失败：{error}
                   <button type="button" className="link" onClick={reload}>
                     重试
                   </button>
                 </p>
-              ) : !models && loading ? (
-                <p className="mp-err">正在读取…</p>
               ) : (
                 <div className="mp-list">
                   <button
@@ -248,6 +330,7 @@ export function ModelPicker({
                       <small>{def ? `当前是 ${def.name}` : `由 ${agentLabel} 决定`}</small>
                     </span>
                   </button>
+                  {!models && loading && <p className="mp-err mp-sync"><span className="spin" />正在后台同步 {agentLabel} 模型列表…</p>}
                   {value.model && !cur && (
                     <button type="button" role="option" aria-selected className="gone" onClick={() => setOpen(false)}>
                       <Icon name="check" />

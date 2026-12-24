@@ -1,4 +1,4 @@
-import type { ProjectView } from "./api";
+import type { ProjectHookStatus, ProjectView } from "./api";
 import type { Option } from "./components/Select";
 
 /** 选择器里的一个项目：可能同时含个人空间与团队空间的登记。 */
@@ -7,6 +7,13 @@ export interface ProjectGroup extends ProjectView {
 }
 
 const hasDir = (p: ProjectView) => !!p.local_path;
+
+export function normLocalPath(raw?: string | null): string | null {
+  if (!raw) return null;
+  const s = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!s) return null;
+  return /^[a-zA-Z]:/.test(s) ? s.toLowerCase() : s;
+}
 
 /**
  * 把跨空间的同一项目合并为一项；同一性由后端 `group_id` 判定，保留全部成员以免丢失任一侧绑定。
@@ -28,6 +35,70 @@ export function groupProjects(projects: ProjectView[]): ProjectGroup[] {
 
 export function projectBadges(p: ProjectView): string[] {
   return [...(hasDir(p) ? ["本地"] : []), ...(p.hub_project_id ? ["团队"] : [])];
+}
+
+/**
+ * 设置页 pre-commit 钩子列表的统一去重逻辑：
+ * 与 `groupProjects` 共用项目归组标识，并兜底按规范化本机目录合并同仓个人/团队两条记录，
+ * 保留团队名称、统一「本地 / 团队」徽标与团队强制策略。
+ */
+export function groupProjectHooks(items: ProjectHookStatus[], projects: ProjectView[]): ProjectHookStatus[] {
+  const projGroups = groupProjects(projects);
+  const groupByMember = new Map<string, ProjectGroup>();
+  for (const g of projGroups) {
+    groupByMember.set(g.id, g);
+    for (const m of g.members) groupByMember.set(m.id, g);
+  }
+
+  const buckets: ProjectHookStatus[][] = [];
+  const pathToBucket = new Map<string, number>();
+  const groupToBucket = new Map<string, number>();
+
+  for (const item of items) {
+    const norm = normLocalPath(item.local_path);
+    const pg = groupByMember.get(item.project_id);
+    const gKey = pg?.id;
+    let idx = norm ? pathToBucket.get(norm) : undefined;
+    if (idx === undefined && gKey) idx = groupToBucket.get(gKey);
+    if (idx === undefined) {
+      idx = buckets.length;
+      buckets.push([]);
+    }
+    if (norm) pathToBucket.set(norm, idx);
+    if (gKey) groupToBucket.set(gKey, idx);
+    buckets[idx].push(item);
+  }
+
+  return buckets.map((members) => {
+    const pg = members.map((m) => groupByMember.get(m.project_id)).find(Boolean);
+    const teamItem = members.find((m) => m.is_team);
+    const main = teamItem ?? members[0];
+    const isTeam = Boolean(teamItem || pg?.hub_project_id || members.some((m) => m.badges?.includes("团队")));
+    const enforced = members.some((m) => m.status.enforced_by_team);
+    const badges = pg
+      ? projectBadges({ ...pg, local_path: pg.local_path || main.local_path, hub_project_id: isTeam ? pg.hub_project_id || "team" : null })
+      : isTeam
+        ? ["本地", "团队"]
+        : ["本地"];
+    const memberIds = [
+      ...new Set([
+        ...members.flatMap((m) => (m.member_project_ids?.length ? m.member_project_ids : [m.project_id])),
+        ...(pg ? pg.members.map((m) => m.id) : []),
+      ]),
+    ];
+    return {
+      ...main,
+      project_name: pg?.name ?? main.project_name,
+      is_team: isTeam,
+      badges,
+      member_project_ids: memberIds,
+      status: {
+        ...main.status,
+        enforced_by_team: enforced,
+        can_disable: enforced ? false : main.status.can_disable,
+      },
+    };
+  });
 }
 
 /** 所有项目选择器共用的选项格式；重名时附上目录以便区分。 */

@@ -6,6 +6,7 @@ mod feishu;
 mod grafana;
 mod hub;
 mod hub_credentials;
+mod kb_cache;
 mod notify;
 mod pds;
 mod requirements;
@@ -37,6 +38,7 @@ pub struct AppState {
     hub_bridge: Arc<hub::HubDispatchBridge>,
     hub_sync: Arc<hub::HubSyncScheduler>,
     hub_streams: Arc<hub::HubStreamManager>,
+    kb_cache: Arc<kb_cache::KbCache>,
     allow_close: Arc<AtomicBool>,
     frontend_ready: Arc<AtomicBool>,
 }
@@ -472,7 +474,12 @@ pub(crate) fn kb_context_for_project(
 
 #[tauri::command]
 async fn project_docs(st: State<'_, AppState>, id: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<project::DocsState> {
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+    let extras = extra_project_ids.unwrap_or_default();
+    let key = kb_cache::normalize_key(&id, &extras);
+    if let Some(snap) = st.kb_cache.get_snapshot(&key) {
+        return Ok(snap.docs);
+    }
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &extras)?;
     tauri::async_runtime::spawn_blocking(move || Ok(knowledge::docs_state_with_overlays(local_root.as_deref(), &overlays)))
         .await
         .map_err(err)?
@@ -490,9 +497,13 @@ async fn read_doc(st: State<'_, AppState>, id: String, path: String, extra_proje
 async fn scaffold_docs(st: State<'_, AppState>, id: String) -> CmdResult<Vec<String>> {
     let name = store(&st).get_project(&id).map_err(err)?.project.name;
     let root = project_root(&st, &id)?;
-    tauri::async_runtime::spawn_blocking(move || project::scaffold_docs(&root, &name).map_err(err))
+    let created = tauri::async_runtime::spawn_blocking(move || project::scaffold_docs(&root, &name).map_err(err))
         .await
-        .map_err(err)?
+        .map_err(err)??;
+    if !created.is_empty() {
+        st.kb_cache.invalidate_project(&id);
+    }
+    Ok(created)
 }
 
 // ---------------------------------------------------------------- 知识库
@@ -511,30 +522,179 @@ async fn kb_apifox(st: State<'_, AppState>, id: String, project: Option<String>)
         .local_path
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
-    devpulse_runner::apifox::update_for(local_root.as_deref(), &id, project).await
+    let count = devpulse_runner::apifox::update_for(local_root.as_deref(), &id, project).await?;
+    st.kb_cache.invalidate_project(&id);
+    Ok(count)
+}
+
+/// 知识库首屏快照：命中内存缓存直接返回；冷启动单次快速扫描后立即返回，
+/// 本地关联代码的保鲜度校验与过期重扫按批次在后台异步推进（事件 `dp-kb-progress`）。
+#[tauri::command]
+async fn kb_snapshot(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    id: String,
+    extra_project_ids: Option<Vec<String>>,
+    refresh: Option<bool>,
+) -> CmdResult<kb_cache::KbSnapshotResponse> {
+    let extras = extra_project_ids.unwrap_or_default();
+    let key = kb_cache::normalize_key(&id, &extras);
+    let force_refresh = refresh.unwrap_or(false);
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &key.1)?;
+
+    if let Some(hit) = st.kb_cache.get_snapshot(&key) {
+        let expired = devpulse_core::ids::now_ms().saturating_sub(hit.updated_at) > kb_cache::SNAPSHOT_TTL_MS;
+        let need_rescan = force_refresh || expired;
+        let need_freshness = !hit.freshness_ready;
+        let mut refreshing = st.kb_cache.is_refreshing(&key);
+        if need_rescan || need_freshness {
+            let started = kb_cache::spawn_background_refresh(
+                app,
+                st.kb_cache.clone(),
+                key,
+                local_root,
+                overlays,
+                need_rescan,
+                force_refresh,
+            );
+            refreshing = refreshing || started;
+        }
+        return Ok(kb_cache::KbSnapshotResponse {
+            docs: hit.docs,
+            entries: hit.entries,
+            cached: true,
+            refreshing,
+            freshness_ready: hit.freshness_ready,
+            processed: hit.processed,
+            total: hit.total,
+        });
+    }
+
+    let root_bg = local_root.clone();
+    let overlays_bg = overlays.clone();
+    let (docs, entries) = tauri::async_runtime::spawn_blocking(move || {
+        knowledge::snapshot_fast_with_overlays(root_bg.as_deref(), &overlays_bg)
+    })
+    .await
+    .map_err(err)?;
+
+    let total = kb_cache::local_freshness_total(local_root.as_ref(), &entries);
+    let freshness_ready = total == 0;
+    let snap = st.kb_cache.put_snapshot(
+        &key,
+        docs,
+        entries,
+        freshness_ready,
+        if freshness_ready { total } else { 0 },
+        total,
+    );
+    let refreshing = if !freshness_ready {
+        kb_cache::spawn_background_refresh(app, st.kb_cache.clone(), key, local_root, overlays, false, false)
+    } else {
+        false
+    };
+
+    Ok(kb_cache::KbSnapshotResponse {
+        docs: snap.docs,
+        entries: snap.entries,
+        cached: false,
+        refreshing,
+        freshness_ready: snap.freshness_ready,
+        processed: snap.processed,
+        total: snap.total,
+    })
 }
 
 #[tauri::command]
 async fn kb_list(st: State<'_, AppState>, id: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<Vec<knowledge::Entry>> {
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+    let extras = extra_project_ids.unwrap_or_default();
+    let key = kb_cache::normalize_key(&id, &extras);
+    if let Some(snap) = st.kb_cache.get_snapshot(&key)
+        && snap.freshness_ready
+    {
+        return Ok(snap.entries);
+    }
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &key.1)?;
     tauri::async_runtime::spawn_blocking(move || Ok(knowledge::list_with_overlays(local_root.as_deref(), &overlays)))
         .await
         .map_err(err)?
 }
 
-/// 知识库健康度：只统计文档，不返回任何任务或成员信息。
+/// 知识库健康度：优先复用内存缓存条目快速统计（避免大项目重复读盘与 git diff），
+/// 保鲜度尚未就绪时先返回已有统计并在后台分批推进。
 #[tauri::command]
-async fn kb_health(st: State<'_, AppState>, id: String) -> CmdResult<kb_health_stats::KbHealth> {
+async fn kb_health(app: tauri::AppHandle, st: State<'_, AppState>, id: String) -> CmdResult<kb_health_stats::KbHealth> {
     let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &[])?;
     let uses = store(&st).kb_doc_uses(&id).map_err(err)?;
     let saved = load_saved_history_ends(&st, &id);
     let limit = st.engine.knowledge_budget().l0_max_tokens;
-    tauri::async_runtime::spawn_blocking(move || {
+    let key = kb_cache::normalize_key(&id, &[]);
+
+    let snap = match st.kb_cache.get_snapshot(&key) {
+        Some(existing) => {
+            if let Some(h) = st.kb_cache.get_health(&id, existing.rev) {
+                if !existing.freshness_ready {
+                    kb_cache::spawn_background_refresh(app, st.kb_cache.clone(), key, local_root, overlays, false, false);
+                }
+                return Ok(h);
+            }
+            if !existing.freshness_ready {
+                kb_cache::spawn_background_refresh(
+                    app.clone(),
+                    st.kb_cache.clone(),
+                    key.clone(),
+                    local_root.clone(),
+                    overlays.clone(),
+                    false,
+                    false,
+                );
+            }
+            existing
+        }
+        None => {
+            let root_bg = local_root.clone();
+            let overlays_bg = overlays.clone();
+            let (docs, entries) = tauri::async_runtime::spawn_blocking(move || {
+                knowledge::snapshot_fast_with_overlays(root_bg.as_deref(), &overlays_bg)
+            })
+            .await
+            .map_err(err)?;
+            let total = kb_cache::local_freshness_total(local_root.as_ref(), &entries);
+            let freshness_ready = total == 0;
+            let s = st.kb_cache.put_snapshot(
+                &key,
+                docs,
+                entries,
+                freshness_ready,
+                if freshness_ready { total } else { 0 },
+                total,
+            );
+            if !freshness_ready {
+                kb_cache::spawn_background_refresh(app, st.kb_cache.clone(), key, local_root.clone(), overlays, false, false);
+            }
+            s
+        }
+    };
+
+    let rev = snap.rev;
+    let entries = snap.entries;
+    let docs_files = snap.docs.files;
+    let health = tauri::async_runtime::spawn_blocking(move || {
         let ends = local_root.as_deref().map(|r| saved.unwrap_or_else(|| history::detect_ends(r)));
-        Ok(kb_health_stats::compute(local_root.as_deref(), &overlays, ends.as_deref(), &uses, limit))
+        Ok::<_, String>(kb_health_stats::compute_from_entries(
+            local_root.as_deref(),
+            &entries,
+            Some(&docs_files),
+            ends.as_deref(),
+            &uses,
+            limit,
+        ))
     })
     .await
-    .map_err(err)?
+    .map_err(err)??;
+
+    st.kb_cache.put_health(&id, rev, health.clone());
+    Ok(health)
 }
 
 #[tauri::command]
@@ -607,22 +767,30 @@ fn task_kb_prefs_set(
 
 #[tauri::command]
 async fn kb_create(st: State<'_, AppState>, id: String, category: String, title: String, tags: Vec<String>, covers: Vec<String>, target_root: Option<String>) -> CmdResult<String> {
-    with_docs(&st, &id, move |r| knowledge::create_in(r, target_root.as_deref(), &category, &title, &tags, &covers)).await
+    let res = with_docs(&st, &id, move |r| knowledge::create_in(r, target_root.as_deref(), &category, &title, &tags, &covers)).await?;
+    st.kb_cache.invalidate_project(&id);
+    Ok(res)
 }
 
 #[tauri::command]
 async fn kb_save(st: State<'_, AppState>, id: String, path: String, content: String, expected: String) -> CmdResult<()> {
-    with_docs(&st, &id, move |r| knowledge::save(r, &path, &content, &expected)).await
+    with_docs(&st, &id, move |r| knowledge::save(r, &path, &content, &expected)).await?;
+    st.kb_cache.invalidate_project(&id);
+    Ok(())
 }
 
 #[tauri::command]
 async fn kb_meta(st: State<'_, AppState>, id: String, path: String, category: String, tags: Vec<String>, covers: Vec<String>) -> CmdResult<()> {
-    with_docs(&st, &id, move |r| knowledge::set_meta(r, &path, &category, &tags, &covers)).await
+    with_docs(&st, &id, move |r| knowledge::set_meta(r, &path, &category, &tags, &covers)).await?;
+    st.kb_cache.invalidate_project(&id);
+    Ok(())
 }
 
 #[tauri::command]
 async fn kb_verify(st: State<'_, AppState>, id: String, path: String) -> CmdResult<()> {
-    with_docs(&st, &id, move |r| knowledge::verify(r, &path)).await
+    with_docs(&st, &id, move |r| knowledge::verify(r, &path)).await?;
+    st.kb_cache.invalidate_project(&id);
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -938,7 +1106,7 @@ async fn project_history_write_doc(st: State<'_, AppState>, req: HistoryWriteDoc
     let root = project_root(&st, &req.project_id)?;
     let saved = load_saved_history_ends(&st, &req.project_id);
     let project_name = project.project.name.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let ends = saved.unwrap_or_else(|| history::detect_ends(&root));
         let (markdown, title, commit_count) = match req.content.filter(|s| !s.trim().is_empty()) {
             Some(body) => {
@@ -1003,10 +1171,12 @@ async fn project_history_write_doc(st: State<'_, AppState>, req: HistoryWriteDoc
             &markdown,
             req.overwrite,
         )?;
-        Ok(HistoryWriteDocResult { path, title, commit_count })
+        Ok::<_, String>(HistoryWriteDocResult { path, title, commit_count })
     })
     .await
-    .map_err(err)?
+    .map_err(err)??;
+    st.kb_cache.invalidate_project(&req.project_id);
+    Ok(res)
 }
 
 // ---------------------------------------------------------------- 任务 / 派活
@@ -1459,9 +1629,26 @@ fn resolve_target_context(st: &AppState, target: &str) -> CmdResult<TargetContex
         }
     }
 
-    let enforced_by_team = space_id
+    let mut enforced_by_team = space_id
         .as_deref()
         .is_some_and(|sid| st.hub.is_commit_hook_enforced(&s, sid));
+    if !enforced_by_team && let Ok(all_projects) = s.list_projects() {
+        let target_norm = norm_hook_path(&repo);
+        let group_target = project_id
+            .as_deref()
+            .and_then(|pid| all_projects.iter().find(|p| p.project.id == pid))
+            .and_then(|p| p.group_id.clone());
+        enforced_by_team = all_projects.iter().any(|p| {
+            let same_dir = p
+                .local_path
+                .as_deref()
+                .map(std::path::Path::new)
+                .is_some_and(|lp| norm_hook_path(lp) == target_norm);
+            let same_group = group_target.as_deref() == Some(p.project.id.as_str())
+                || (project_id.is_some() && p.group_id == project_id);
+            (same_dir || same_group) && st.hub.is_commit_hook_enforced(&s, &p.project.space_id)
+        });
+    }
     let custom_ends = project_id
         .as_deref()
         .and_then(|pid| {
@@ -1569,6 +1756,11 @@ async fn git_commit_execute(
     .map_err(err)??;
 
     if res.kb_refreshed {
+        if let Some(ref pid) = project_id {
+            st.kb_cache.invalidate_project(pid);
+        } else {
+            st.kb_cache.invalidate_all();
+        }
         let _ = app.emit(
             "dp-kb-updated",
             json!({
@@ -1632,8 +1824,121 @@ struct ProjectHookStatus {
     space_id: String,
     space_name: String,
     is_team: bool,
+    badges: Vec<String>,
+    member_project_ids: Vec<String>,
     local_path: String,
     status: hooks::HookStatus,
+}
+
+#[derive(Debug, Clone)]
+struct HookCandidate {
+    project_id: String,
+    project_name: String,
+    group_id: Option<String>,
+    hub_project_id: Option<String>,
+    space_id: String,
+    space_name: String,
+    is_team: bool,
+    local_path: Option<PathBuf>,
+    enforced: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DedupedHookCandidate {
+    project_id: String,
+    project_name: String,
+    space_id: String,
+    space_name: String,
+    is_team: bool,
+    badges: Vec<String>,
+    member_project_ids: Vec<String>,
+    local_path: PathBuf,
+    enforced: bool,
+}
+
+fn norm_hook_path(p: &std::path::Path) -> String {
+    let raw = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let s = storage::strip_verbatim_prefix(&raw.to_string_lossy());
+    let s = s.trim().replace('\\', "/");
+    let s = s.trim_end_matches('/');
+    if s.as_bytes().get(1) == Some(&b':') {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// 与前端 `groupProjects` / `projectBadges` 保持一致的同项目/同目录去重：
+/// 同一本地目录或同一 `group_id` 的个人与团队登记合并为一条，优先使用团队名称与徽标，
+/// 且只要任一关联团队空间开启强制策略，合并后的条目即继承强制保护。
+fn dedupe_hook_candidates(all: Vec<HookCandidate>) -> Vec<DedupedHookCandidate> {
+    let by_id: std::collections::HashMap<String, HookCandidate> =
+        all.iter().cloned().map(|c| (c.project_id.clone(), c)).collect();
+
+    let with_dir: Vec<HookCandidate> = all.into_iter().filter(|c| c.local_path.is_some()).collect();
+    let mut groups: Vec<Vec<HookCandidate>> = Vec::new();
+    let mut path_to_group: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut key_to_group: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for c in with_dir {
+        let norm = norm_hook_path(c.local_path.as_deref().unwrap());
+        let gkey = c
+            .group_id
+            .as_deref()
+            .filter(|gid| by_id.contains_key(*gid))
+            .unwrap_or(&c.project_id)
+            .to_string();
+        let existing = path_to_group.get(&norm).copied().or_else(|| key_to_group.get(&gkey).copied());
+        let idx = match existing {
+            Some(i) => i,
+            None => {
+                groups.push(Vec::new());
+                groups.len() - 1
+            }
+        };
+        path_to_group.insert(norm, idx);
+        key_to_group.insert(gkey, idx);
+        key_to_group.insert(c.project_id.clone(), idx);
+        groups[idx].push(c);
+    }
+
+    groups
+        .into_iter()
+        .map(|members| {
+            // 若个人侧通过 group_id 关联到无本地路径的团队项目，也纳入名称、徽标与强制策略判定
+            let linked_team = members
+                .iter()
+                .find_map(|m| m.group_id.as_deref().and_then(|gid| by_id.get(gid)))
+                .filter(|t| !members.iter().any(|m| m.project_id == t.project_id));
+            let team_member = members
+                .iter()
+                .find(|m| m.is_team || m.hub_project_id.is_some());
+            // 优先使用有本地目录的团队成员作为操作主项；否则使用首个有目录成员
+            let main = team_member.unwrap_or(&members[0]);
+            let label_src = team_member.or(linked_team).unwrap_or(main);
+            let is_team = team_member.is_some() || linked_team.is_some_and(|t| t.is_team || t.hub_project_id.is_some());
+            let enforced = members.iter().any(|m| m.enforced) || linked_team.is_some_and(|t| t.enforced);
+            let mut member_project_ids: Vec<String> = members.iter().map(|m| m.project_id.clone()).collect();
+            if let Some(t) = linked_team {
+                member_project_ids.push(t.project_id.clone());
+            }
+            let mut badges = vec!["本地".to_string()];
+            if is_team {
+                badges.push("团队".to_string());
+            }
+            DedupedHookCandidate {
+                project_id: main.project_id.clone(),
+                project_name: label_src.project_name.clone(),
+                space_id: label_src.space_id.clone(),
+                space_name: label_src.space_name.clone(),
+                is_team,
+                badges,
+                member_project_ids,
+                local_path: main.local_path.clone().unwrap(),
+                enforced,
+            }
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -1661,49 +1966,56 @@ async fn git_hook_set(st: State<'_, AppState>, project_id: String, enabled: bool
 
 #[tauri::command]
 async fn git_hook_list_all(st: State<'_, AppState>) -> CmdResult<Vec<ProjectHookStatus>> {
-    let items: Vec<(String, String, String, String, bool, PathBuf, bool)> = {
+    let items: Vec<DedupedHookCandidate> = {
         let s = store(&st);
         let spaces = s.list_spaces().unwrap_or_default();
         let projects = s.list_projects().map_err(err)?;
-        projects
+        let candidates: Vec<HookCandidate> = projects
             .into_iter()
-            .filter_map(|p| {
-                let lp = p.local_path.as_deref().map(str::trim).filter(|x| !x.is_empty())?;
-                let path = PathBuf::from(lp);
-                if !path.is_dir() {
-                    return None;
-                }
+            .map(|p| {
+                let path = p
+                    .local_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|d| d.is_dir());
                 let sp = spaces.iter().find(|x| x.id == p.project.space_id);
                 let is_team = sp.is_some_and(|x| x.kind == SpaceKind::Team);
                 let space_name = sp.map(|x| x.name.clone()).unwrap_or_else(|| "个人空间".into());
                 let enforced = st.hub.is_commit_hook_enforced(&s, &p.project.space_id);
-                Some((
-                    p.project.id,
-                    p.project.name,
-                    p.project.space_id,
+                HookCandidate {
+                    project_id: p.project.id,
+                    project_name: p.project.name,
+                    group_id: p.group_id,
+                    hub_project_id: p.project.hub_project_id,
+                    space_id: p.project.space_id,
                     space_name,
                     is_team,
-                    path,
+                    local_path: path,
                     enforced,
-                ))
+                }
             })
-            .collect()
+            .collect();
+        dedupe_hook_candidates(candidates)
     };
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut out = Vec::new();
-        for (project_id, project_name, space_id, space_name, is_team, path, enforced) in items {
-            if !git::is_repo(&path) {
+        for item in items {
+            if !git::is_repo(&item.local_path) {
                 continue;
             }
-            if let Ok(status) = hooks::inspect_hook(&path, enforced) {
+            if let Ok(status) = hooks::inspect_hook(&item.local_path, item.enforced) {
                 out.push(ProjectHookStatus {
-                    project_id,
-                    project_name,
-                    space_id,
-                    space_name,
-                    is_team,
-                    local_path: path.to_string_lossy().into_owned(),
+                    project_id: item.project_id,
+                    project_name: item.project_name,
+                    space_id: item.space_id,
+                    space_name: item.space_name,
+                    is_team: item.is_team,
+                    badges: item.badges,
+                    member_project_ids: item.member_project_ids,
+                    local_path: item.local_path.to_string_lossy().into_owned(),
                     status,
                 });
             }
@@ -1728,12 +2040,18 @@ fn hub_stream_status(st: State<'_, AppState>) -> Vec<hub::HubStreamStatus> {
 
 #[tauri::command]
 async fn hub_kb_pull(st: State<'_, AppState>, space_id: String, hub_project_id: Option<String>) -> CmdResult<Value> {
-    st.hub.pull_space_kb(&st.engine, &space_id, hub_project_id.as_deref()).await
+    let res = st.hub.pull_space_kb(&st.engine, &space_id, hub_project_id.as_deref()).await?;
+    if res.get("changed").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        st.kb_cache.invalidate_all();
+    }
+    Ok(res)
 }
 
 #[tauri::command]
 async fn hub_kb_push(st: State<'_, AppState>, project_id: String) -> CmdResult<Value> {
-    st.hub.push_project_kb(&st.engine, &project_id).await
+    let res = st.hub.push_project_kb(&st.engine, &project_id).await?;
+    st.kb_cache.invalidate_project(&project_id);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2141,6 +2459,7 @@ pub fn run() {
                 hub_bridge,
                 hub_sync,
                 hub_streams,
+                kb_cache: kb_cache::KbCache::new(),
                 allow_close: Arc::new(AtomicBool::new(false)),
                 frontend_ready: Arc::new(AtomicBool::new(false)),
             });
@@ -2217,6 +2536,7 @@ pub fn run() {
             read_doc,
             scaffold_docs,
             kb_apifox,
+            kb_snapshot,
             kb_list,
             kb_health,
             kb_search,
@@ -2580,5 +2900,89 @@ mod tests {
         )
         .unwrap_err();
         assert!(blocked.contains("强制阻断") && blocked.contains("需求单号"), "blocked={blocked}");
+    }
+
+    #[test]
+    fn dedupe_hook_candidates_merges_same_dir_and_group_with_team_badges() {
+        let same_dir = std::env::temp_dir().join("dp-hook-same-dir");
+        let other_dir = std::env::temp_dir().join("dp-hook-other-dir");
+        let list = vec![
+            super::HookCandidate {
+                project_id: "mine".into(),
+                project_name: "mlbb_lingguang".into(),
+                group_id: Some("team".into()),
+                hub_project_id: None,
+                space_id: "sp_local".into(),
+                space_name: "个人空间".into(),
+                is_team: false,
+                local_path: Some(same_dir.clone()),
+                enforced: false,
+            },
+            super::HookCandidate {
+                project_id: "team".into(),
+                project_name: "沐瞳灵光".into(),
+                group_id: None,
+                hub_project_id: Some("hub_1".into()),
+                space_id: "sp_team".into(),
+                space_name: "沐瞳团队".into(),
+                is_team: true,
+                local_path: Some(same_dir.clone()),
+                enforced: true,
+            },
+            super::HookCandidate {
+                project_id: "solo".into(),
+                project_name: "only-local".into(),
+                group_id: None,
+                hub_project_id: None,
+                space_id: "sp_local".into(),
+                space_name: "个人空间".into(),
+                is_team: false,
+                local_path: Some(other_dir.clone()),
+                enforced: false,
+            },
+        ];
+        let out = super::dedupe_hook_candidates(list);
+        assert_eq!(out.len(), 2);
+        let merged = out.iter().find(|x| x.project_id == "team").unwrap();
+        assert_eq!(merged.project_name, "沐瞳灵光");
+        assert!(merged.is_team);
+        assert!(merged.enforced);
+        assert_eq!(merged.badges, vec!["本地", "团队"]);
+        assert_eq!(merged.member_project_ids, vec!["mine", "team"]);
+
+        let solo = out.iter().find(|x| x.project_id == "solo").unwrap();
+        assert_eq!(solo.badges, vec!["本地"]);
+        assert!(!solo.is_team);
+
+        // 即使团队项目未绑定本机目录，通过 group_id 关联的个人本地项目也会继承团队名称、徽标与强制策略
+        let linked = super::dedupe_hook_candidates(vec![
+            super::HookCandidate {
+                project_id: "mine2".into(),
+                project_name: "mlbb_lingguang".into(),
+                group_id: Some("team2".into()),
+                hub_project_id: None,
+                space_id: "sp_local".into(),
+                space_name: "个人空间".into(),
+                is_team: false,
+                local_path: Some(same_dir),
+                enforced: false,
+            },
+            super::HookCandidate {
+                project_id: "team2".into(),
+                project_name: "沐瞳灵光".into(),
+                group_id: None,
+                hub_project_id: Some("hub_2".into()),
+                space_id: "sp_team".into(),
+                space_name: "沐瞳团队".into(),
+                is_team: true,
+                local_path: None,
+                enforced: true,
+            },
+        ]);
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].project_id, "mine2");
+        assert_eq!(linked[0].project_name, "沐瞳灵光");
+        assert_eq!(linked[0].badges, vec!["本地", "团队"]);
+        assert!(linked[0].enforced);
     }
 }

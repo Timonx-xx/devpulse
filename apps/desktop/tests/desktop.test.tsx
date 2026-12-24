@@ -7,7 +7,7 @@ import { KbHealthPanel } from "../src/components/KbHealthPanel";
 import { confirmOnce } from "../src/requirementSubmission";
 import { api } from "../src/api";
 
-vi.mock("../src/api", () => ({ api: { kbHealth: vi.fn() }, errText: String }));
+vi.mock("../src/api", () => ({ api: { kbHealth: vi.fn() }, errText: String, onKbProgress: vi.fn(() => Promise.resolve(() => {})) }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;

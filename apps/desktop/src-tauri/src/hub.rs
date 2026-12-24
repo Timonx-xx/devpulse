@@ -494,10 +494,10 @@ impl HubClient {
         let data_dir = engine.data_dir().to_path_buf();
         let sid = space_id.to_string();
         let target_pid = hub_project_id.map(str::to_string);
-        let written = tokio::task::spawn_blocking(move || write_kb_mirror(&data_dir, &sid, target_pid.as_deref(), &entries))
+        let (written, changed) = tokio::task::spawn_blocking(move || write_kb_mirror(&data_dir, &sid, target_pid.as_deref(), &entries))
             .await
             .map_err(|e| e.to_string())??;
-        Ok(json!({ "ok": true, "pulled": written }))
+        Ok(json!({ "ok": true, "pulled": written, "changed": changed }))
     }
 
     /// 将本机项目已提交至 `HEAD` 的 `docs/` 与 `.ai/` 经脱敏扫描后增量同步到团队中心，随后刷新本地共享镜像。
@@ -887,7 +887,7 @@ fn write_kb_mirror(
     space_id: &str,
     only_project_id: Option<&str>,
     entries: &[Value],
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     let team_root = kb_team_dir(data_dir, space_id);
     let mut expected_by_dir: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
     expected_by_dir.insert(team_root.clone(), HashSet::new());
@@ -896,6 +896,7 @@ fn write_kb_mirror(
     }
 
     let mut written = 0usize;
+    let mut changed = 0usize;
     for e in entries {
         if !e["deleted_at"].is_null() {
             continue;
@@ -922,6 +923,7 @@ fn write_kb_mirror(
         let unchanged = std::fs::read_to_string(&full).ok().as_deref() == Some(content);
         if !unchanged {
             std::fs::write(&full, content).map_err(|err| format!("写入共享知识库镜像失败：{err}"))?;
+            changed += 1;
         }
         expected_by_dir.entry(base_dir).or_default().insert(full);
         written += 1;
@@ -929,25 +931,27 @@ fn write_kb_mirror(
 
     for (dir, keep) in expected_by_dir {
         if dir.is_dir() {
-            prune_stale_mirror_files(&dir, &keep);
+            changed += prune_stale_mirror_files(&dir, &keep);
         }
     }
-    Ok(written)
+    Ok((written, changed))
 }
 
-fn prune_stale_mirror_files(dir: &Path, keep: &HashSet<PathBuf>) {
+fn prune_stale_mirror_files(dir: &Path, keep: &HashSet<PathBuf>) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+        return 0;
     };
+    let mut removed = 0usize;
     for ent in rd.flatten() {
         let p = ent.path();
         if p.is_dir() {
-            prune_stale_mirror_files(&p, keep);
+            removed += prune_stale_mirror_files(&p, keep);
             let _ = std::fs::remove_dir(&p);
-        } else if p.is_file() && !keep.contains(&p) {
-            let _ = std::fs::remove_file(&p);
+        } else if p.is_file() && !keep.contains(&p) && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
         }
     }
+    removed
 }
 
 /// 团队项目与共享知识库镜像同步调度器（不上传任何本机个人任务标题或运行状态）。
@@ -2345,7 +2349,7 @@ fn dual_hub_isolation_keeps_sessions_and_kb_mirrors_separated() {
     hub.set_session(&mut store, &team_a.id, Some("https://hub-a.example"), Some("tok-a"), None).unwrap();
     hub.set_session(&mut store, &team_b.id, Some("https://hub-b.example"), Some("tok-b"), None).unwrap();
 
-    let n_a = write_kb_mirror(
+    let (n_a, changed_a) = write_kb_mirror(
         &dir,
         &team_a.id,
         None,
@@ -2355,7 +2359,7 @@ fn dual_hub_isolation_keeps_sessions_and_kb_mirrors_separated() {
         ],
     )
     .unwrap();
-    assert_eq!(n_a, 2);
+    assert_eq!((n_a, changed_a), (2, 2));
     assert!(kb_team_dir(&dir, &team_a.id).join("@team/rules.md").is_file());
     assert!(kb_project_dir(&dir, &team_a.id, "hp-a1").join("@feishu/spec.md").is_file());
     assert!(!kb_team_dir(&dir, &team_b.id).exists());

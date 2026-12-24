@@ -51,6 +51,31 @@ export interface KbHealth {
   long_docs: { path: string; title: string; tokens: number; limit: number; bytes: number; reason: "budget" | "read" | "skipped" }[];
 }
 export interface KbHit { path: string; line: number | null; snippet: string }
+export interface KbSnapshot {
+  docs: DocsState;
+  entries: KbEntry[];
+  cached: boolean;
+  refreshing: boolean;
+  freshness_ready: boolean;
+  processed: number;
+  total: number;
+}
+export interface KbFreshnessUpdate {
+  path: string;
+  freshness: KbEntry["freshness"];
+}
+export interface KbProgressEvent {
+  project_id: string;
+  extra_project_ids: string[];
+  stage: "indexed" | "freshness" | "done" | "error";
+  processed: number;
+  total: number;
+  freshness_ready: boolean;
+  docs?: DocsState;
+  entries?: KbEntry[];
+  updates?: KbFreshnessUpdate[];
+  message?: string;
+}
 export interface KnowledgeManifestItem {
   path: string;
   title: string;
@@ -536,6 +561,8 @@ export interface ProjectHookStatus {
   space_id: string;
   space_name: string;
   is_team: boolean;
+  badges?: string[];
+  member_project_ids?: string[];
   local_path: string;
   status: HookStatus;
 }
@@ -1139,6 +1166,8 @@ export const api = {
   readDoc: (id: string, path: string, extraProjectIds?: string[]) =>
     invoke<string>("read_doc", { id, path, extraProjectIds: extraProjectIds ?? null }),
   kbApifox: (id: string, project: string | null) => invoke<number>("kb_apifox", { id, project }),
+  kbSnapshot: (id: string, extraProjectIds?: string[], refresh = false) =>
+    invoke<KbSnapshot>("kb_snapshot", { id, extraProjectIds: extraProjectIds ?? null, refresh }),
   kbList: (id: string, extraProjectIds?: string[]) =>
     invoke<KbEntry[]>("kb_list", { id, extraProjectIds: extraProjectIds ?? null }),
   kbHealth: (id: string) => invoke<KbHealth>("kb_health", { id }),
@@ -1330,7 +1359,7 @@ export const api = {
   hubSpaces: () => invoke<HubSpaceState[]>("hub_spaces"),
   hubStreamStatus: () => invoke<HubStreamStatus[]>("hub_stream_status"),
   hubKbPull: (spaceId: string, hubProjectId?: string | null) =>
-    invoke<{ ok?: boolean; pulled: number }>("hub_kb_pull", { spaceId, hubProjectId: hubProjectId ?? null }),
+    invoke<{ ok?: boolean; pulled: number; changed?: number }>("hub_kb_pull", { spaceId, hubProjectId: hubProjectId ?? null }),
   hubKbPush: (projectId: string) =>
     invoke<{ ok: boolean; report: HubKbSyncReport }>("hub_kb_push", { projectId }),
   hubState: (spaceId?: string | null) => invoke<HubState>("hub_state", { spaceId: spaceId ?? null }),
@@ -1640,6 +1669,10 @@ export function onHubEvent(cb: (e: HubEventPayload) => void): Promise<UnlistenFn
 
 export function onKbUpdated(cb: (e: KbUpdatedEvent) => void): Promise<UnlistenFn> {
   return listen<KbUpdatedEvent>("dp-kb-updated", (ev) => cb(ev.payload));
+}
+
+export function onKbProgress(cb: (e: KbProgressEvent) => void): Promise<UnlistenFn> {
+  return listen<KbProgressEvent>("dp-kb-progress", (ev) => cb(ev.payload));
 }
 
 export interface AcceptanceCriterion {

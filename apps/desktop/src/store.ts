@@ -233,7 +233,7 @@ export const actions = {
     let nextView = state.view;
     if (
       activeSpace?.kind !== "team" &&
-      (nextView.kind === "capsules" || (nextView.kind === "team" && !nextView.connect))
+      nextView.kind === "team" && !nextView.connect
     ) {
       nextView = { kind: "overview" };
     }
@@ -258,7 +258,7 @@ export const actions = {
     let nextView = state.view;
     if (
       activeSpace?.kind !== "team" &&
-      (nextView.kind === "capsules" || (nextView.kind === "team" && !nextView.connect))
+      nextView.kind === "team" && !nextView.connect
     ) {
       nextView = { kind: "overview" };
     }
@@ -271,7 +271,7 @@ export const actions = {
     safeStorageSet("dp.activeSpaceId", spaceId);
     let view = nextViewOverride ?? state.view;
     if (target.kind === "local") {
-      if (view.kind === "capsules" || (view.kind === "team" && !view.connect)) {
+      if (view.kind === "team" && !view.connect) {
         view = { kind: "overview" };
       }
     } else if (view.kind === "team" && view.connect) {

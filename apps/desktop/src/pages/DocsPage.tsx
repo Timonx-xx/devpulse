@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, errText, onHubEvent, onKbUpdated, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
+import { api, errText, onHubEvent, onKbProgress, onKbUpdated, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { applyFreshnessUpdates, getCachedKbSnapshot, kbCacheKey, patchCachedKbFreshness, setCachedKbSnapshot } from "../kbCache";
 import { Dialog } from "../components/Dialog";
 import { FilterTabs } from "../components/FilterTabs";
 import { Icon, type IconName } from "../components/Icon";
@@ -139,6 +140,9 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const imported = entries.find(e => e.source_kind === "apifox")?.path.split("/")[1];
   const [form, setForm] = useState<"new" | "meta" | "team_new" | null>(null);
   const [syncingHub, setSyncingHub] = useState(false);
+  const [pullingHub, setPullingHub] = useState(false);
+  const [kbProgress, setKbProgress] = useState<{ processed: number; total: number; stage: "freshness" | "refresh" } | null>(null);
+  const [healthTick, setHealthTick] = useState(0);
   const [busy, setBusy] = useState(false);
   const [qaOpen, setQaOpen] = useState(false);
   const [qaFocusTick, setQaFocusTick] = useState(0);
@@ -181,34 +185,24 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     if (viewMode === "history" && curProject && !curProject.local_path) setViewMode("docs");
   }, [viewMode, curProject]);
 
-  const load = async (select?: string, pullFirst = false) => {
+  const load = async (select?: string, pullFirst = false, forceRefresh = false) => {
     if (!pid || !projects.some((p) => p.id === pid)) return;
     const n = ++seq.current;
-    try {
-      if (pullFirst && activeTeam?.connected) {
-        await api.hubKbPull(activeTeam.space_id).catch(() => {});
-      }
-      const extras = extraProjectIds.length ? extraProjectIds : undefined;
-      let [d, list] = await Promise.all([api.projectDocs(pid, extras), api.kbList(pid, extras)]);
-      if (n !== seq.current) return;
-      const targetProj = projects.find((p) => p.id === pid);
-      // 仅对本机已检出且无目录的项目执行自动补齐骨架
-      if (targetProj?.local_path && !d.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(pid)) {
-        autoScaffolded.current.add(pid);
-        try {
-          const created = await api.scaffoldDocs(pid);
-          if (created.length) {
-            toast("已自动创建 .ai 与 docs 骨架", created.join("、"), "success");
-            [d, list] = await Promise.all([api.projectDocs(pid, extras), api.kbList(pid, extras)]);
-            if (n !== seq.current) return;
-          }
-        } catch (e) {
-          toastError(e, "自动创建骨架失败");
-        }
-      }
+    const extras = extraProjectIds.length ? extraProjectIds : undefined;
+    const targetProj = projects.find((p) => p.id === pid);
+    const applyLoaded = (d: DocsState, list: KbEntry[], freshnessReady: boolean, processed: number, total: number, refreshing: boolean) => {
+      setCachedKbSnapshot(pid, extras, { docs: d, entries: list, freshness_ready: freshnessReady, processed, total });
       setDocs(d);
       setEntries(list);
       setError(null);
+      setHealthTick((t) => t + 1);
+      if (!freshnessReady && total > 0) {
+        setKbProgress({ stage: "freshness", processed, total });
+      } else if (refreshing) {
+        setKbProgress({ stage: "refresh", processed, total });
+      } else {
+        setKbProgress(null);
+      }
       setSel((cur) => {
         const want = select ?? cur;
         return (
@@ -219,11 +213,84 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           null
         );
       });
+    };
+
+    try {
+      // 首屏先加载本地缓存/快速快照（不等待远端 Hub 拉取与阻塞式 git diff），秒出已有数据
+      let snap = typeof api.kbSnapshot === "function"
+        ? await api.kbSnapshot(pid, extras, forceRefresh)
+        : await Promise.all([api.projectDocs(pid, extras), api.kbList(pid, extras)]).then(([d, list]) => ({
+            docs: d,
+            entries: list,
+            cached: false,
+            refreshing: false,
+            freshness_ready: true,
+            processed: list.length,
+            total: list.length,
+          }));
+      if (n !== seq.current) return;
+
+      // 仅对本机已检出且无目录的项目执行自动补齐骨架
+      if (targetProj?.local_path && !snap.docs.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(pid)) {
+        autoScaffolded.current.add(pid);
+        try {
+          const created = await api.scaffoldDocs(pid);
+          if (created.length) {
+            toast("已自动创建 .ai 与 docs 骨架", created.join("、"), "success");
+            snap = typeof api.kbSnapshot === "function"
+              ? await api.kbSnapshot(pid, extras, true)
+              : await Promise.all([api.projectDocs(pid, extras), api.kbList(pid, extras)]).then(([d, list]) => ({
+                  docs: d,
+                  entries: list,
+                  cached: false,
+                  refreshing: false,
+                  freshness_ready: true,
+                  processed: list.length,
+                  total: list.length,
+                }));
+            if (n !== seq.current) return;
+          }
+        } catch (e) {
+          toastError(e, "自动创建骨架失败");
+        }
+      }
+
+      applyLoaded(snap.docs, snap.entries, snap.freshness_ready, snap.processed, snap.total, snap.refreshing);
+
+      // 团队共享镜像拉取改为后台异步执行，仅当确有文件变化或首屏尚无镜像时静默重刷，不阻塞首屏
+      if (pullFirst && activeTeam?.connected) {
+        const sid = activeTeam.space_id;
+        const hubPid = extras ? null : (targetProj?.hub_project_id ?? null);
+        const hadDocs = snap.docs.has_kb_dirs || snap.entries.length > 0;
+        setPullingHub(true);
+        api
+          .hubKbPull(sid, hubPid)
+          .then((res) => {
+            if (n !== seq.current) return;
+            setPullingHub(false);
+            const changed = res?.changed ?? res?.pulled ?? 0;
+            if (changed > 0 || (!hadDocs && (res?.pulled ?? 0) > 0)) {
+              load(undefined, false, true);
+            }
+          })
+          .catch(() => {
+            if (n === seq.current) setPullingHub(false);
+          });
+      } else {
+        setPullingHub(false);
+      }
     } catch (e) {
       if (n === seq.current) {
-        setDocs(null);
-        setEntries([]);
-        setError(errText(e));
+        setPullingHub(false);
+        setKbProgress(null);
+        // 已有缓存数据时保留首屏内容，避免瞬时错误清空页面
+        if (!getCachedKbSnapshot(pid, extras)) {
+          setDocs(null);
+          setEntries([]);
+          setError(errText(e));
+        } else {
+          toastError(e, "刷新知识库失败");
+        }
       }
     }
   };
@@ -231,20 +298,70 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   useEffect(() => {
     if (pid) localStorage.setItem("dp.docsProject", pid);
     setFolds(readFolds(pid));
-    setDocs(null);
-    setEntries([]);
+    const extras = extraProjectIds.length ? extraProjectIds : undefined;
+    const cached = getCachedKbSnapshot(pid, extras);
+    if (cached) {
+      // 命中前端内存缓存：切回项目或重进页面 0ms 展示已有数据
+      setDocs(cached.docs);
+      setEntries(cached.entries);
+      setError(null);
+      setKbProgress(!cached.freshness_ready && cached.total > 0 ? { stage: "freshness", processed: cached.processed, total: cached.total } : null);
+      setSel((cur) => matchEntryPath(cached.entries, cur) ?? cached.entries[0]?.path ?? null);
+    } else {
+      setDocs(null);
+      setEntries([]);
+      setKbProgress(null);
+    }
     setTag("");
     setRootFilter("");
     setCat("all"); setAttrs([]);
     setDraft(null);
-    load(undefined, !!activeTeam?.connected);
+    load(undefined, !!activeTeam?.connected, false);
   }, [pid, projects.length, settings?.auto_scaffold_kb, extraKey, activeTeam?.space_id]);
+
+  // 订阅后台分批保鲜与增量重扫进度事件
+  useEffect(() => {
+    if (!pid || typeof onKbProgress !== "function") return;
+    const myKey = kbCacheKey(pid, extraProjectIds);
+    const un = onKbProgress((ev) => {
+      if (kbCacheKey(ev.project_id, ev.extra_project_ids) !== myKey) return;
+      if (ev.stage === "indexed" && ev.docs && ev.entries) {
+        setCachedKbSnapshot(pid, extraProjectIds, {
+          docs: ev.docs,
+          entries: ev.entries,
+          freshness_ready: ev.freshness_ready,
+          processed: ev.processed,
+          total: ev.total,
+        });
+        setDocs(ev.docs);
+        setEntries(ev.entries);
+        setError(null);
+        setHealthTick((t) => t + 1);
+        setKbProgress(!ev.freshness_ready && ev.total > 0 ? { stage: "freshness", processed: ev.processed, total: ev.total } : null);
+      } else if (ev.stage === "freshness") {
+        patchCachedKbFreshness(pid, extraProjectIds, ev.updates, ev.processed, ev.total, ev.freshness_ready);
+        if (ev.updates?.length) {
+          setEntries((prev) => applyFreshnessUpdates(prev, ev.updates));
+        }
+        setKbProgress(ev.freshness_ready ? null : { stage: "freshness", processed: ev.processed, total: ev.total });
+      } else if (ev.stage === "done") {
+        patchCachedKbFreshness(pid, extraProjectIds, undefined, ev.processed, ev.total, true);
+        setKbProgress(null);
+        setHealthTick((t) => t + 1);
+      } else if (ev.stage === "error") {
+        setKbProgress(null);
+      }
+    });
+    return () => {
+      un.then((f) => f());
+    };
+  }, [pid, extraKey]);
 
   // 监听一键提交落盘变更记录或骨架创建事件，自动刷新知识库索引
   useEffect(() => {
     const un = onKbUpdated((ev) => {
       if (!ev.project_id || ev.project_id === pid) {
-        load(undefined, false);
+        load(undefined, false, true);
       }
     });
     return () => {
@@ -258,7 +375,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     const sid = activeTeam.space_id;
     const un = onHubEvent((ev) => {
       if (ev.space_id === sid && ev.kind === "signal" && (ev.topic === "kb.updated" || ev.topic === "projects.updated")) {
-        load(undefined, false);
+        load(undefined, true, false);
       }
     });
     return () => {
@@ -459,10 +576,10 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           </div>
         )}
         <div className="spacer" data-tauri-drag-region />
-        {viewMode === "health" && <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={() => load(undefined, !!activeTeam?.connected)}><Icon name="refresh" /></button>}
+        {viewMode === "health" && <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={() => load(undefined, !!activeTeam?.connected, true)}><Icon name="refresh" /></button>}
         {viewMode === "docs" && (
           <>
-            <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(undefined, !!activeTeam?.connected); }}><Icon name="refresh" /></button>
+            <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(undefined, !!activeTeam?.connected, true); }}><Icon name="refresh" /></button>
             {activeTeam?.connected && (
               <button
                 className="btn"
@@ -506,6 +623,23 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         <p>请先安装并登录 apifox-cli。手动导入主分支接口摘要保存在本机，供当前项目的知识库检索、问答和免仓库/有仓派活按需引用（无需本地 Git 仓库）。命中的内容会发送给所选模型。</p>
         <label>Apifox 项目 ID <input disabled={busy} value={apifox} onChange={e => setApifox(e.target.value.trim())} /></label>
       </Dialog>}
+      {(pullingHub || kbProgress) && docs && (docs.has_kb_dirs || imported) && (
+        <div className="kb-prog" role="status" aria-live="polite">
+          <span className="spin" />
+          <span className="kb-prog-t">
+            {pullingHub
+              ? "正在后台同步团队共享镜像…已先展示已有数据"
+              : kbProgress?.stage === "freshness" && kbProgress.total > 0
+                ? `后台分批校验代码保鲜度 ${kbProgress.processed}/${kbProgress.total}（${Math.round((kbProgress.processed / kbProgress.total) * 100)}%）…已先展示全部文档`
+                : "正在后台刷新知识库索引…已先展示缓存数据"}
+          </span>
+          {kbProgress?.stage === "freshness" && kbProgress.total > 0 && (
+            <span className="kb-prog-bar" aria-hidden="true">
+              <i style={{ width: `${Math.min(100, Math.round((kbProgress.processed / kbProgress.total) * 100))}%` }} />
+            </span>
+          )}
+        </div>
+      )}
       {viewMode === "requirements" && pid && curProject ? (
         <RequirementSplitPanel
           projectId={pid}
@@ -525,10 +659,12 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             setAttrs([]);
             setTag("");
             setRootFilter("");
-            await load(writtenPath, false);
+            await load(writtenPath, false, true);
           }}
         />
-      ) : error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "加载中…" : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported ? (
+      ) : error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "正在读取本地知识库索引…" : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported && pullingHub ? (
+        <div className="center muted"><span className="spin" style={{ marginRight: 8 }} />正在首次拉取团队共享知识库…</div>
+      ) : !docs.has_kb_dirs && !imported ? (
         <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")} style={paneVars}>
           <div className="center">
             <Icon name="book" size={28} className="empty-i" />
@@ -573,7 +709,9 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
       ) : viewMode === "health" ? (
         <KbHealthPanel
           projectId={pid}
-          version={entries}
+          version={healthTick}
+          syncing={pullingHub || !!kbProgress}
+          progress={kbProgress?.stage === "freshness" ? kbProgress : null}
           onOpenDoc={(path) => { clearFilters(); setViewMode("docs"); reveal(path); }}
           onShowCategory={(c, staleOnly) => { clearFilters(); setCat(c); if (staleOnly) setAttrs(["stale"]); setViewMode("docs"); }}
         />
