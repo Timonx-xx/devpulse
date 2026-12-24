@@ -1,0 +1,238 @@
+import { useState } from "react";
+import {
+  type HumanErrorHint,
+  type PilotActionKind,
+  type PilotFunnelState,
+  type PilotStage,
+} from "../pilot";
+import { toast } from "../store";
+import { openFeedbackDialog } from "./FeedbackDialog";
+import { Icon } from "./Icon";
+
+export function HumanErrorCard({
+  hint,
+  stage,
+  compact = false,
+  onAction,
+  onDismiss,
+}: {
+  hint: HumanErrorHint;
+  stage: PilotStage;
+  compact?: boolean;
+  onAction?: (kind: PilotActionKind) => void;
+  onDismiss?: () => void;
+}) {
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
+
+  const copyCommand = async () => {
+    if (!hint.command) return;
+    try {
+      await navigator.clipboard.writeText(hint.command);
+      setCopiedCmd(true);
+      toast("已复制命令", hint.command, "success");
+      setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      toast("复制失败", "请手动选中命令复制", "warn");
+    }
+  };
+
+  const openFeedback = () => {
+    openFeedbackDialog({
+      stage,
+      category: stage === "git" || stage === "agent" ? "onboarding" : stage === "dispatch" ? "dispatch" : "bug",
+      title: `[${stage === "git" || stage === "agent" ? "首装" : "排障"}] ${hint.title}`,
+      hintSummary: hint.summary,
+      errorRaw: hint.raw,
+    });
+  };
+
+  return (
+    <div className={"pilot-err" + (compact ? " compact" : "")} role="alert">
+      <div className="pilot-err-h">
+        <Icon name="alert" size={14} className="pilot-err-ic" />
+        <strong>{hint.title}</strong>
+        <div className="spacer" />
+        {onDismiss && (
+          <button type="button" className="btn icon ghost small" aria-label="关闭提示" onClick={onDismiss}>
+            <Icon name="x" size={12} />
+          </button>
+        )}
+      </div>
+      <p className="pilot-err-sum">{hint.summary}</p>
+      {hint.steps.length > 0 && (
+        <ol className="pilot-err-steps">
+          {hint.steps.map((s, idx) => (
+            <li key={idx}>{s}</li>
+          ))}
+        </ol>
+      )}
+      {hint.command && (
+        <div className="pilot-cmd">
+          <code>{hint.command}</code>
+          <button type="button" className="btn small" onClick={copyCommand}>
+            <Icon name={copiedCmd ? "check" : "copy"} size={12} />
+            {copiedCmd ? "已复制" : "复制命令"}
+          </button>
+        </div>
+      )}
+      <div className="pilot-err-acts">
+        {hint.action === "use_in_place" && onAction && (
+          <button type="button" className="btn small primary" onClick={() => onAction("use_in_place")}>
+            改用「直接改项目目录」
+          </button>
+        )}
+        {hint.action === "open_agents" && onAction && (
+          <button type="button" className="btn small primary" onClick={() => onAction("open_agents")}>
+            检查 Agent 设置
+          </button>
+        )}
+        {hint.action === "recheck" && onAction && (
+          <button type="button" className="btn small primary" onClick={() => onAction("recheck")}>
+            重新检测
+          </button>
+        )}
+        {hint.action === "add_project" && onAction && (
+          <button type="button" className="btn small primary" onClick={() => onAction("add_project")}>
+            选择项目目录…
+          </button>
+        )}
+        <button type="button" className="btn small" onClick={openFeedback}>
+          <Icon name="info" size={13} />反馈与诊断
+        </button>
+        {hint.raw && (
+          <button
+            type="button"
+            className="link small"
+            aria-expanded={showRaw}
+            onClick={() => setShowRaw((v) => !v)}
+          >
+            {showRaw ? "隐藏原始报错" : "查看原始报错"}
+          </button>
+        )}
+      </div>
+      {showRaw && hint.raw && <pre className="out pilot-err-raw">{hint.raw}</pre>}
+    </div>
+  );
+}
+
+export function PilotChecklist({
+  funnel,
+  busy,
+  onAction,
+  onDismiss,
+}: {
+  funnel: PilotFunnelState;
+  busy?: boolean;
+  onAction: (kind: PilotActionKind) => void;
+  onDismiss?: () => void;
+}) {
+  const activeHintStep =
+    funnel.firstBlocker ??
+    funnel.steps.find((s) => s.status === "pending" && Boolean(s.hint)) ??
+    null;
+
+  return (
+    <section className="pilot-card" aria-label="首装到首次派活就绪检查">
+      <div className="pilot-head">
+        <div className="pilot-head-l">
+          <span className={"dot " + (funnel.hasBlocker ? "dot-w" : funnel.allReadyToDispatch ? "dot-ok" : "dot-off")} />
+          <strong>首装就绪检查</strong>
+          <span className="pill">{funnel.completedCount} / {funnel.totalCount}</span>
+          {funnel.allReadyToDispatch && !funnel.firstTaskSucceeded && (
+            <span className="muted small">环境已就绪，发送第一条任务即可完成验证</span>
+          )}
+        </div>
+        <div className="pilot-head-r">
+          <button
+            type="button"
+            className="btn small"
+            disabled={busy}
+            onClick={() => onAction("recheck")}
+          >
+            {busy ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={12} />重新检测</>}
+          </button>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => onAction("open_feedback")}
+          >
+            <Icon name="info" size={12} />反馈与诊断
+          </button>
+          {onDismiss && !funnel.hasBlocker && (
+            <button
+              type="button"
+              className="link small"
+              onClick={onDismiss}
+            >
+              收起
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="pilot-steps">
+        {funnel.steps.map((step, idx) => (
+          <div key={step.id} className={"pilot-step st-" + step.status}>
+            <div className="pilot-step-top">
+              <span className="pilot-step-mark">
+                {step.status === "done" ? (
+                  <Icon name="checkCircle" size={14} />
+                ) : step.status === "error" ? (
+                  <Icon name="alert" size={14} />
+                ) : step.status === "checking" ? (
+                  <span className="spin" />
+                ) : (
+                  <span className="pilot-step-num">{idx + 1}</span>
+                )}
+              </span>
+              <span className="pilot-step-title">{step.title}</span>
+            </div>
+            <div className="pilot-step-detail">{step.detail}</div>
+            {(step.primaryAction || step.secondaryAction) && step.status !== "done" && (
+              <div className="pilot-step-acts">
+                {step.primaryAction && (
+                  <button
+                    type="button"
+                    className={"btn small" + (step.status === "error" ? " primary" : "")}
+                    disabled={busy}
+                    onClick={() => onAction(step.primaryAction!.kind)}
+                  >
+                    {step.primaryAction.label}
+                  </button>
+                )}
+                {step.secondaryAction && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={busy}
+                    onClick={() => onAction(step.secondaryAction!.kind)}
+                  >
+                    {step.secondaryAction.label}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {activeHintStep?.hint && (
+        <HumanErrorCard
+          hint={activeHintStep.hint}
+          stage={
+            activeHintStep.id === "git"
+              ? "git"
+              : activeHintStep.id === "agent"
+                ? "agent"
+                : activeHintStep.id === "workspace"
+                  ? "project"
+                  : "dispatch"
+          }
+          compact
+          onAction={onAction}
+        />
+      )}
+    </section>
+  );
+}

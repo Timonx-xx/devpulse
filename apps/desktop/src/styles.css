@@ -1711,3 +1711,34 @@ button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--ac
 .fb-field { margin: 2px 0; }
 .fb-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .fb-pre { max-height: 200px; font-size: 11.5px; }
+
+/* ---------- 同事试点就绪：首装漏斗与每步失败人话提示 ---------- */
+.pilot-card { margin-bottom: 11px; padding: 12px 14px; border-radius: var(--r-lg); background: var(--win2); border: .5px solid var(--sep); display: flex; flex-direction: column; gap: 10px; }
+.pilot-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pilot-head-l, .pilot-head-r { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.pilot-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.pilot-step { padding: 9px 10px; border-radius: var(--r-md); background: var(--fill); border: .5px solid var(--sep); display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.pilot-step.st-done { border-color: color-mix(in srgb, var(--ok) 34%, var(--sep)); background: color-mix(in srgb, var(--ok) 6%, var(--fill)); }
+.pilot-step.st-error { border-color: color-mix(in srgb, var(--warn) 45%, var(--sep)); background: color-mix(in srgb, var(--warn) 9%, var(--fill)); }
+.pilot-step-top { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--l1); }
+.pilot-step-mark { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; }
+.pilot-step.st-done .pilot-step-mark { color: var(--ok); }
+.pilot-step.st-error .pilot-step-mark { color: var(--warn); }
+.pilot-step-num { display: inline-grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; background: var(--fill2); color: var(--l2); font-size: 10.5px; font-weight: 600; }
+.pilot-step-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pilot-step-detail { font-size: 11.5px; line-height: 1.45; color: var(--l2); overflow-wrap: anywhere; }
+.pilot-step-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 2px; }
+.pilot-err { padding: 10px 12px; border-radius: var(--r-md); background: color-mix(in srgb, var(--warn) 10%, var(--win2)); border: .5px solid color-mix(in srgb, var(--warn) 38%, var(--sep)); display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.pilot-err.compact { margin-bottom: 0; }
+.pilot-err-h { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--l1); }
+.pilot-err-ic { flex: none; color: var(--warn); }
+.pilot-err-sum { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--l1); }
+.pilot-err-steps { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.55; color: var(--l2); display: flex; flex-direction: column; gap: 2px; }
+.pilot-cmd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-radius: var(--r-sm); background: var(--code); font-size: 12px; }
+.pilot-cmd code { overflow-x: auto; white-space: nowrap; }
+.pilot-err-acts { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding-top: 2px; }
+.pilot-err-raw { margin: 2px 0 0; font-size: 11.5px; max-height: 140px; }
+.pilot-inline-err { margin-top: 8px; }
+@media (max-width: 760px) {
+  .pilot-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

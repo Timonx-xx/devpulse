@@ -20,6 +20,7 @@ import {
 import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { CopyLine } from "../components/CopyLine";
 import { Dialog } from "../components/Dialog";
+import { HumanErrorCard } from "../components/PilotChecklist";
 import { Icon } from "../components/Icon";
 import { Menu, MenuItem } from "../components/Menu";
 import { confirmDialog, promptDialog } from "../components/Modals";
@@ -27,6 +28,7 @@ import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Avatar } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
+import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
 import { TeamActivityRow } from "./OverviewPage";
 import { TeamFeishuSection } from "./TeamFeishuSection";
@@ -206,8 +208,10 @@ function Connect({
   const [url, setUrl] = useState(initialUrl ?? "http://");
   const [f, setF] = useState({ username: "", password: "", display_name: "", invite_code: "", setup_token: "", team_name: "" });
   const [busy, setBusy] = useState(false);
+  const [connectErr, setConnectErr] = useState<string | null>(null);
 
   const validateAndSubmit = async (authKind: "login" | "register" | "setup") => {
+    setConnectErr(null);
     const cleanUrl = url.trim().replace(/\/+$/, "");
     if (!cleanUrl || cleanUrl === "http://" || cleanUrl === "https://") {
       toast("请填写团队中心地址", "例如 http://192.168.1.10:7878 或公司内网域名", "warn");
@@ -251,7 +255,10 @@ function Connect({
             : "已连接团队中心";
       toast(okMsg, `${space.name}（${cleanUrl}）`, "success");
     } catch (e) {
-      toastError(e, authKind === "setup" ? "初始化失败" : authKind === "register" ? "加入失败" : "登录失败");
+      const raw = errText(e);
+      setConnectErr(raw);
+      const hint = humanizePilotError(raw, "team");
+      toast(authKind === "setup" ? "初始化失败" : authKind === "register" ? "加入失败" : "登录失败", hint.title, "error");
     } finally {
       setBusy(false);
     }
@@ -380,14 +387,14 @@ function Connect({
                   <button
                     type="button"
                     className={joinTab === "register" ? "on" : ""}
-                    onClick={() => setJoinTab("register")}
+                    onClick={() => { setConnectErr(null); setJoinTab("register"); }}
                   >
                     用邀请码加入
                   </button>
                   <button
                     type="button"
                     className={joinTab === "login" ? "on" : ""}
-                    onClick={() => setJoinTab("login")}
+                    onClick={() => { setConnectErr(null); setJoinTab("login"); }}
                   >
                     已有账号登录
                   </button>
@@ -453,6 +460,15 @@ function Connect({
                     placeholder="至少 6 位"
                   />
                 </label>
+
+                {connectErr && (
+                  <HumanErrorCard
+                    hint={humanizePilotError(connectErr, "team")}
+                    stage="team"
+                    compact
+                    onDismiss={() => setConnectErr(null)}
+                  />
+                )}
 
                 <div className="team-panel-acts">
                   <button
@@ -554,7 +570,16 @@ function Connect({
                       placeholder="至少 6 位，请妥善记住"
                     />
                   </label>
-                  <div className="team-panel-acts">
+                  {connectErr && (
+                  <HumanErrorCard
+                    hint={humanizePilotError(connectErr, "team")}
+                    stage="team"
+                    compact
+                    onDismiss={() => setConnectErr(null)}
+                  />
+                )}
+
+                <div className="team-panel-acts">
                     <button type="button" className="btn primary" disabled={busy} onClick={() => validateAndSubmit("setup")}>
                       {busy ? "正在初始化…" : "创建团队并连接"}
                     </button>

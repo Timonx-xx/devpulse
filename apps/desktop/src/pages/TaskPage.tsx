@@ -8,6 +8,8 @@ import { agentDisplayName } from "../agent";
 import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
+import { HumanErrorCard } from "../components/PilotChecklist";
+import { humanizePilotError } from "../pilot";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { promptDialog } from "../components/Modals";
@@ -625,6 +627,19 @@ function TurnView({
         {turn.status === "failed" && <><Icon name="x" size={12} />失败：{turn.failure_message ?? ""}</>}
         {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
       </div>
+      {turn.status === "failed" && turn.failure_message && (
+        <div className="pilot-inline-err">
+          <HumanErrorCard
+            hint={humanizePilotError(turn.failure_message, "dispatch")}
+            stage="dispatch"
+            compact
+            onAction={(kind) => {
+              if (kind === "open_agents") actions.go({ kind: "settings", pane: "engine" });
+              else if (kind === "open_team") actions.go({ kind: "team" });
+            }}
+          />
+        </div>
+      )}
       <span className="hidden">{taskId}</span>
     </div>
   );

@@ -811,7 +811,7 @@ function Projects() {
             }}>移除</button>
           </Row>
         ))}
-        <Row label={localProjects.length ? "添加本地项目" : "还没有本地项目"} desc="选择本机的 Git 仓库"><button className="btn small" onClick={addProjectFlow}>选择目录…</button></Row>
+        <Row label={localProjects.length ? "添加本地项目" : "还没有本地项目"} desc="选择本机的 Git 仓库"><button className="btn small" onClick={() => void addProjectFlow()}>选择目录…</button></Row>
       </Group>
     </>
   );

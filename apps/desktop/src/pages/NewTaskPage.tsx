@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CodexProbe, type DocsState, type KnowledgeManifest, type TaskProfile } from "../api";
+import { api, errText, type AgentProbe, type CodexProbe, type DocsState, type KnowledgeManifest, type PilotEnvCheck, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
+import { openFeedbackDialog } from "../components/FeedbackDialog";
+import { HumanErrorCard, PilotChecklist } from "../components/PilotChecklist";
 import { TaskRequirementModal, type DraftRequirementValue } from "../components/DriftWidgets";
 import { KbContextBill } from "../components/KbContextBill";
 import { confirmDialog } from "../components/Modals";
@@ -12,11 +14,22 @@ import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentPicker, ModelPicker, useModels, type ModelChoice } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
+import { buildPilotFunnel, humanizePilotError, type PilotActionKind, type PilotStage } from "../pilot";
 import { projectOptions, validProjectId } from "../projects";
 
 let probeCache: CodexProbe | null = null;
+let envCheckCache: PilotEnvCheck | null = null;
+const agentProbeCache: Record<string, AgentProbe> = {};
 
-export async function addProjectFlow(): Promise<string | null> {
+const PILOT_DISMISS_KEY = "dp.dismissPilotChecklist";
+
+export function resetPilotPageCaches() {
+  probeCache = null;
+  envCheckCache = null;
+  for (const k of Object.keys(agentProbeCache)) delete agentProbeCache[k];
+}
+
+export async function addProjectFlow(onError?: (raw: string) => void): Promise<string | null> {
   const dir = await open({ directory: true, multiple: false, title: "选择 Git 仓库" });
   if (!dir || Array.isArray(dir)) return null;
   try {
@@ -44,7 +57,10 @@ export async function addProjectFlow(): Promise<string | null> {
     }
     return p.id;
   } catch (e) {
-    toastError(e, "添加项目失败");
+    const raw = errText(e);
+    onError?.(raw);
+    const hint = humanizePilotError(raw, "project");
+    toast("添加项目失败", hint.summary, "error");
     return null;
   }
 }
@@ -75,6 +91,8 @@ export function NewTaskPage({
   const agents = useStore((s) => s.agents);
   const discovered = useStore((s) => s.discoveredAgents);
   const settings = useStore((s) => s.settings);
+  const allTasks = useStore((s) => s.tasks);
+  const briefs = useStore((s) => s.briefs);
 
   const enabledAgents = useMemo(() => agents.filter((a) => a.enabled), [agents]);
   const defaultAgentId = useMemo(() => {
@@ -104,12 +122,62 @@ export function NewTaskPage({
   const [reqModalOpen, setReqModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [probe, setProbe] = useState<CodexProbe | null>(probeCache);
+  const [otherProbe, setOtherProbe] = useState<AgentProbe | null>(() => agentProbeCache[defaultAgentId] ?? null);
+  const [agentProbing, setAgentProbing] = useState(false);
+  const [agentsScanning, setAgentsScanning] = useState(false);
+  const [envCheck, setEnvCheck] = useState<PilotEnvCheck | null>(envCheckCache);
+  const [envChecking, setEnvChecking] = useState(false);
+  const [envError, setEnvError] = useState<string | null>(null);
+  const [lastFailure, setLastFailure] = useState<{ stage: PilotStage; raw: string } | null>(null);
+  const [pilotDismissed, setPilotDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(PILOT_DISMISS_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [pilotForcedOpen, setPilotForcedOpen] = useState(false);
   const att = useAttachments();
   const [docs, setDocs] = useState<DocsState | null>(null);
   const autoScaffolded = useRef(new Set<string>());
 
   useEffect(() => {
-    if (discovered.length === 0) actions.scanAgents().catch(() => {});
+    const onReopen = () => {
+      setPilotDismissed(false);
+      setPilotForcedOpen(true);
+    };
+    window.addEventListener("dp-pilot-reopen", onReopen);
+    return () => window.removeEventListener("dp-pilot-reopen", onReopen);
+  }, []);
+
+  const runEnvCheck = async (force = false) => {
+    if (!force && envCheckCache) {
+      setEnvCheck(envCheckCache);
+      return;
+    }
+    if (!api.pilotEnvCheck) return;
+    setEnvChecking(true);
+    setEnvError(null);
+    try {
+      const res = await api.pilotEnvCheck();
+      envCheckCache = res;
+      setEnvCheck(res);
+    } catch (e) {
+      setEnvError(errText(e));
+    } finally {
+      setEnvChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    void runEnvCheck(false);
+  }, []);
+
+  useEffect(() => {
+    if (discovered.length === 0) {
+      setAgentsScanning(true);
+      actions.scanAgents().catch(() => {}).finally(() => setAgentsScanning(false));
+    }
   }, [discovered.length]);
 
   useEffect(() => {
@@ -121,10 +189,39 @@ export function NewTaskPage({
   }, [enabledAgents, agentId, defaultAgentId]);
 
   useEffect(() => {
-    if (agentId === "codex" && !probeCache) {
-      api.codexProbe().then((p) => { probeCache = p; setProbe(p); }).catch(() => {});
+    if (agentId === "codex") {
+      if (probeCache) {
+        setProbe(probeCache);
+        return;
+      }
+      setAgentProbing(true);
+      api.codexProbe()
+        .then((p) => { probeCache = p; setProbe(p); })
+        .catch(() => {})
+        .finally(() => setAgentProbing(false));
+      return;
     }
-  }, [agentId]);
+    const cached = agentProbeCache[agentId];
+    if (cached) {
+      setOtherProbe(cached);
+      return;
+    }
+    const disc = discovered.find((d) => d.id === agentId);
+    if (!disc?.found || !api.agentProbe) {
+      setOtherProbe(null);
+      return;
+    }
+    let off = false;
+    setAgentProbing(true);
+    api.agentProbe(agentId)
+      .then((p) => {
+        agentProbeCache[agentId] = p;
+        if (!off) setOtherProbe(p);
+      })
+      .catch(() => {})
+      .finally(() => { if (!off) setAgentProbing(false); });
+    return () => { off = true; };
+  }, [agentId, discovered]);
 
   useEffect(() => {
     setProjectId((cur) => validProjectId(projects, cur));
@@ -237,6 +334,7 @@ export function NewTaskPage({
       return;
     }
     setBusy(true);
+    setLastFailure(null);
     try {
       localStorage.setItem("dp.lastProject", projectId);
       localStorage.setItem("dp.lastAgent", agentId);
@@ -280,7 +378,15 @@ export function NewTaskPage({
       await actions.refresh();
       actions.go({ kind: "task", id: d.task.id });
     } catch (e) {
-      toastError(e, "启动任务失败");
+      const raw = errText(e);
+      setLastFailure({ stage: "dispatch", raw });
+      const hint = humanizePilotError(raw, "dispatch", {
+        os: envCheck?.os,
+        agentName: activeName,
+        installHint: activeDisc?.install_hint,
+        loginHint: activeDisc?.login_hint,
+      });
+      toast("启动任务失败", hint.title, "error");
       actions.refresh().catch(() => {});
     } finally {
       setBusy(false);
@@ -289,6 +395,130 @@ export function NewTaskPage({
 
   const codexBad = agentId === "codex" && probe && (!probe.found || !probe.app_server_ok || !probe.logged_in);
   const otherMissing = agentId !== "codex" && activeDisc && !activeDisc.found;
+
+  const funnel = useMemo(
+    () =>
+      buildPilotFunnel({
+        env: envCheck,
+        envChecking,
+        envError,
+        discoveredAgents: discovered,
+        agentsScanning,
+        selectedAgentId: agentId,
+        codexProbe: probe,
+        agentProbe: otherProbe,
+        agentProbing,
+        projects,
+        selectedProjectId: projectId,
+        inTeam,
+        scratch,
+        tasks: allTasks,
+        briefs,
+        lastFailure,
+      }),
+    [envCheck, envChecking, envError, discovered, agentsScanning, agentId, probe, otherProbe, agentProbing, projects, projectId, inTeam, scratch, allTasks, briefs, lastFailure],
+  );
+
+  const showPilotChecklist =
+    pilotForcedOpen ||
+    funnel.hasBlocker ||
+    (!funnel.firstTaskSucceeded && !pilotDismissed);
+
+  const lastFailureHint = useMemo(
+    () =>
+      lastFailure
+        ? humanizePilotError(lastFailure.raw, lastFailure.stage, {
+            os: envCheck?.os,
+            agentName: activeName,
+            installHint: activeDisc?.install_hint,
+            loginHint: activeDisc?.login_hint,
+          })
+        : null,
+    [lastFailure, envCheck?.os, activeName, activeDisc?.install_hint, activeDisc?.login_hint],
+  );
+
+  const recheckPilot = async () => {
+    setLastFailure(null);
+    envCheckCache = null;
+    probeCache = null;
+    delete agentProbeCache[agentId];
+    setProbe(null);
+    setOtherProbe(null);
+    setAgentsScanning(true);
+    setAgentProbing(true);
+    try {
+      await Promise.all([
+        runEnvCheck(true),
+        actions.scanAgents().catch(() => []),
+        agentId === "codex"
+          ? api.codexProbe().then((p) => { probeCache = p; setProbe(p); }).catch(() => {})
+          : api.agentProbe
+            ? api.agentProbe(agentId).then((p) => { agentProbeCache[agentId] = p; setOtherProbe(p); }).catch(() => {})
+            : Promise.resolve(),
+      ]);
+    } finally {
+      setAgentsScanning(false);
+      setAgentProbing(false);
+    }
+  };
+
+  const handlePilotAction = async (kind: PilotActionKind) => {
+    switch (kind) {
+      case "recheck":
+        await recheckPilot();
+        break;
+      case "open_agents":
+        actions.go({ kind: "settings", pane: "engine" });
+        break;
+      case "enable_agents":
+        try {
+          await api.agentsEnableDetected();
+          await actions.scanAgents();
+          toast("已启用本机发现的 Agent", "现在可以直接派活了", "success");
+        } catch (e) {
+          toastError(e, "启用 Agent 失败");
+        }
+        break;
+      case "add_project": {
+        const id = await addProjectFlow((raw) => setLastFailure({ stage: "project", raw }));
+        if (id) {
+          setLastFailure(null);
+          setProjectId(id);
+        }
+        break;
+      }
+      case "use_scratch":
+        setScratch(true);
+        setLastFailure(null);
+        break;
+      case "use_in_place":
+        setInPlace(true);
+        setLastFailure(null);
+        toast("已切换为「直接改项目目录」", "现在可以重新发送任务", "info");
+        break;
+      case "open_team":
+        actions.go({ kind: "team" });
+        break;
+      case "open_feedback":
+        openFeedbackDialog({
+          stage: lastFailure?.stage ?? (funnel.firstBlocker?.id === "git" ? "git" : funnel.firstBlocker?.id === "agent" ? "agent" : "dispatch"),
+          category: funnel.firstTaskSucceeded ? "dispatch" : "onboarding",
+          hintSummary: lastFailureHint?.summary ?? funnel.firstBlocker?.hint?.summary,
+          errorRaw: lastFailure?.raw ?? funnel.firstBlocker?.hint?.raw,
+        });
+        break;
+    }
+  };
+
+  const dismissPilot = () => {
+    setPilotDismissed(true);
+    setPilotForcedOpen(false);
+    try {
+      localStorage.setItem(PILOT_DISMISS_KEY, "1");
+    } catch {
+      /* 忽略受限存储 */
+    }
+  };
 
   return (
     <div className="page newtask">
@@ -299,7 +529,7 @@ export function NewTaskPage({
             要在<Select
               label="项目"
               value={projectId}
-              onChange={async (v) => { const id = v === "+" ? await addProjectFlow() : v; if (id) setProjectId(id); }}
+              onChange={async (v) => { const id = v === "+" ? await addProjectFlow((raw) => setLastFailure({ stage: "project", raw })) : v; if (id) { setLastFailure(null); setProjectId(id); } }}
               options={[
                 ...projectOptions(projects),
                 ...(!inTeam ? [{ value: "+", label: "添加项目…" }] : []),
@@ -314,7 +544,7 @@ export function NewTaskPage({
               <button className="btn" onClick={() => setScratch(true)}>开始临时会话</button>
             </div>
           ) : (
-            <button className="btn primary" onClick={async () => { const id = await addProjectFlow(); if (id) setProjectId(id); }}><Icon name="folder" size={14} />添加项目…</button>
+            <button className="btn primary" onClick={async () => { const id = await addProjectFlow((raw) => setLastFailure({ stage: "project", raw })); if (id) { setLastFailure(null); setProjectId(id); } }}><Icon name="folder" size={14} />添加项目…</button>
           )
         )}
         {!scratch && projects.length === 0 && inTeam && (
@@ -328,15 +558,31 @@ export function NewTaskPage({
         )}
       </div>
       <div className="nt-dock">
-        {codexBad && (
+        {showPilotChecklist && (
+          <PilotChecklist
+            funnel={funnel}
+            busy={envChecking || agentsScanning || agentProbing}
+            onAction={handlePilotAction}
+            onDismiss={dismissPilot}
+          />
+        )}
+        {lastFailure && lastFailureHint && (!showPilotChecklist || funnel.firstTaskSucceeded) && (
+          <HumanErrorCard
+            hint={lastFailureHint}
+            stage={lastFailure.stage}
+            onAction={handlePilotAction}
+            onDismiss={() => setLastFailure(null)}
+          />
+        )}
+        {!showPilotChecklist && codexBad && (
           <div className="banner warn">
             <Icon name="alert" />
             <span className="banner-t">{!probe!.found ? "请运行 npm i -g @openai/codex 安装 Codex，或切换 Agent。" : !probe!.logged_in ? "请在终端运行 codex login 登录。" : `无法连接 Codex：${probe!.error ?? ""}`}</span>
-            <button className="btn small" onClick={() => { probeCache = null; setProbe(null); api.codexProbe().then((p) => { probeCache = p; setProbe(p); }); }}>重新检测</button>
+            <button className="btn small" onClick={recheckPilot}>重新检测</button>
             <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>管理 Agent</button>
           </div>
         )}
-        {otherMissing && (
+        {!showPilotChecklist && otherMissing && (
           <div className="banner warn">
             <Icon name="alert" />
             <span className="banner-t">未找到 {activeName}（{activeDisc!.install_hint}），请在设置中指定路径或切换 Agent。</span>
