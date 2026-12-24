@@ -36,6 +36,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS capsule_receipts (
+  actor TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
+  capsule_id TEXT NOT NULL, PRIMARY KEY(actor,request_id)
+);
 CREATE TABLE IF NOT EXISTS team_closure(id INTEGER PRIMARY KEY CHECK(id=1), closed_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL,
@@ -1157,8 +1161,9 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct NewCapsule {
+    request_id: Option<String>,
     /// 接收人用户 ID；为空时直接提交到所选团队项目的「待认领池」（非开发提单/免指定研发）。
     #[serde(default)]
     to_user: Option<String>,
@@ -1227,6 +1232,19 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     let mut conn = hub.db();
     let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let u = hub.auth_db(&db, &headers)?;
+    let receipt = if let Some(key) = &req.request_id {
+        if uuid::Uuid::parse_str(key).is_err() { return Err(bad("无效请求编号")); }
+        let digest = sha(&serde_json::to_string(&req).map_err(|_| bad("无法序列化胶囊"))?);
+        let previous: Option<(String, String)> = db.query_row(
+            "SELECT digest,capsule_id FROM capsule_receipts WHERE actor=?1 AND request_id=?2",
+            params![u.id,key], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?;
+        if let Some((old, id)) = previous {
+            if old != digest { return Err(ApiError(StatusCode::CONFLICT, "请求编号已用于其他内容".into())); }
+            return Ok(Json(json!({"capsule": load_capsule(&db, &id, &u)?, "replayed": true})));
+        }
+        Some((key, digest))
+    } else { None };
     let title = req.title.trim();
     if title.is_empty() {
         return Err(bad("标题不能为空"));
@@ -1314,6 +1332,9 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
         "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,expires_at,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
         params![id, no, u.id, to_user, title, req.body, &resolved_project_id, remote, task_title, context_json, initial_status, expires_at, now],
     )?;
+    if let Some((key, digest)) = receipt {
+        db.execute("INSERT INTO capsule_receipts VALUES(?1,?2,?3,?4)", params![u.id,key,digest,id])?;
+    }
     let seq = if let Some(ref target) = to_user {
         push_event(&db, target, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?
     } else {
@@ -2835,6 +2856,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(register(State(h.clone()), Json(reg_req)).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn lost_ack_replays_without_duplicate_events() {
+        let h = hub();
+        let a = seed(&h,"aaa","admin");
+        seed(&h,"bbb","member");
+        seed_project(&h,"pp","pp","project",&["aaa","bbb"]);
+        let key = new_id();
+        let send = |title: &str| create_capsule(State(h.clone()), a.clone(), Json(serde_json::from_value(
+            json!({"title":title,"request_id":key,"project_id":"pp","to_user":"bbb"})
+        ).unwrap()));
+        let first = send("hello").await.unwrap();
+        let second = send("hello").await.unwrap();
+        assert_eq!(first["capsule"]["id"], second["capsule"]["id"]);
+        assert_eq!(second["replayed"], true);
+        assert_eq!(send("changed").await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(h.db().query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
     }
 
     #[tokio::test]

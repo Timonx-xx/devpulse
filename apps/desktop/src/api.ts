@@ -1637,6 +1637,8 @@ export const api = {
     invoke<void>("sync_resolve_conflict", { conflictId, resolution }),
   syncCompactNow: () => invoke<CompactReport>("sync_compact_now"),
   hubSpaces: () => invoke<HubSpaceState[]>("hub_spaces"),
+  capsuleQueue: (spaceId: string, discard?: string) =>
+    invoke<{ id: string; title: string; status: number | null }[]>("capsule_queue", { spaceId, discard }),
   hubStreamStatus: () => invoke<HubStreamStatus[]>("hub_stream_status"),
   hubKbPull: (spaceId: string, hubProjectId?: string | null, envKey?: string | null) =>
     invoke<{ ok?: boolean; pulled: number; changed?: number }>("hub_kb_pull", {

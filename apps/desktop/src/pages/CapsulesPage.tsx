@@ -260,6 +260,16 @@ export function CapsulesPage() {
   const spaceId = activeTeam?.space_id ?? null;
   const connected = !!activeTeam?.connected;
   const [box, setBox] = useState<"pool" | "inbox" | "outbox" | "local">(connected ? "inbox" : "local");
+  const [queue, setQueue] = useState<Awaited<ReturnType<typeof api.capsuleQueue>>>([]);
+  useEffect(() => {
+    setQueue([]);
+    if (!connected || !spaceId) return;
+    let live = true;
+    const refresh = () => api.capsuleQueue(spaceId).then(q => { if (live) setQueue(q); }).catch(() => {});
+    void refresh();
+    const timer = setInterval(refresh, 10000);
+    return () => { live = false; clearInterval(timer); };
+  }, [connected, spaceId, box]);
   const [hubCapsules, setHubCapsules] = useState<CapsuleItem[]>([]);
   const [poolCount, setPoolCount] = useState<number>(0);
   const [claimingId, setClaimingId] = useState<string | null>(null);
@@ -522,6 +532,12 @@ export function CapsulesPage() {
           <Icon name="plus" size={14} />{connected ? "提单或发送胶囊" : "新建快照"}
         </button>
       </Toolbar>
+      {connected && spaceId && queue.map(row => (
+        <div key={row.id} className="small muted">
+          {row.status ? `补发失败（HTTP ${row.status}），请重新创建` : "等待补发"} · {row.title}
+          {row.status && <button className="link small" onClick={() => api.capsuleQueue(spaceId, row.id).then(setQueue).catch(toastError)}>移除记录</button>}
+        </div>
+      ))}
 
       {error && <div className="banner warn"><Icon name="alert" />{error}</div>}
 
@@ -1028,7 +1044,8 @@ function NewCapsuleDialog({
       if (chosenProj && !isLegacyDefaultProject(chosenProj)) {
         saveLastHubProject(spaceId, hubProjectId);
       }
-      toast(
+      if (created?.queued) toast("胶囊已在本机排队", attachUnpushedPatch ? "恢复连接后只补发胶囊，Patch 附件未入队" : "恢复连接后自动补发，请勿重复提交", "info");
+      else toast(
         toPool ? "已提交到项目待认领池" : "胶囊已发出",
         trimNotices.length > 0
           ? `${title.trim()}（${trimNotices[0]}）`

@@ -109,3 +109,10 @@ date: 2026-12-23
 
 - 可选 Apifox CLI 导出至临时目录，仅缓存筛选后的只读摘要于用户目录 `.devpulse/apifox/`，按 Git 公共目录或非 Git 项目路径散列隔离。虚拟路径 `@apifox/` 复用知识库检索与相关性派活，不进入 Hub 或 Git。
 - Hub 的 POST /api/team/leave 在即时事务内检查可用管理员并复用账号注销清理。POST /api/team/close 仅管理员可用，写入单行 team_closure.closed_at 毫秒时间戳、停用全员、撤销令牌与邀请并关闭飞书入口。健康检查仍可读 closed，原数据目录不能重新初始化。
+
+## Hub 协议、恢复与离线发送
+
+- 匿名 health 返回 protocol_min / protocol_max。桌面协议 1 先检查范围，带 X-DevPulse-Protocol 调用业务接口和 SSE。缺少范围时要求先升级 Hub。兼容矩阵和冷恢复见 docs/hub-deploy.md。
+- Hub 使用 SQLite user_version 2，后续迁移须递增 upgrade::VERSION。已有文件库跨版本时先备份，迁移返回错误则恢复并退出。配套密钥需随卷另行保存。
+- POST /api/members/{id}/transfer 在即时事务内交换管理员与普通成员角色，撤销双方会话和原管理员有效邀请。离开或注销时未完认领回池、定向退回，历史归属保留。邀请在 expires_at 毫秒即失效。
+- 桌面发送团队胶囊时先写本机 meta，按空间与成员隔离，随 HubSyncScheduler 补发。POST /api/capsules 携带 request_id，Hub 在同一事务内保存成员请求回执、胶囊和通知。同键不同内容返回 409。Patch 附件与管理操作不排队。诊断包仅导出固定构建信息和连接统计。

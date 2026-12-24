@@ -2370,7 +2370,11 @@ async fn hub_request(
         };
         (sid, url, token)
     };
-    let result = st.hub.request(&url, &token, &method, &path, body).await;
+    let result = if path == "/api/capsules" && method.eq_ignore_ascii_case("POST") {
+        st.hub.submit(&st.engine, &sid, &token, body.unwrap_or_default()).await
+    } else {
+        st.hub.request(&url, &token, &method, &path, body).await
+    };
     let is_team_exit = result.is_ok()
         && method.eq_ignore_ascii_case("POST")
         && matches!(path.as_str(), "/api/team/leave" | "/api/team/close");
@@ -2854,6 +2858,7 @@ pub fn run() {
             hub_feishu_oauth_complete,
             hub_feishu_oauth_cancel,
             hub_request,
+            hub::outbox::capsule_queue,
             capsule_collect_context,
             capsule_prepare_restore,
             capsule_prepare_unpushed_patch,

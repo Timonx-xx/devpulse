@@ -4,6 +4,7 @@
 //! - 零任务监控：绝不上报或同步成员本机个人任务标题与状态，团队协同仅围绕胶囊、待认领池、飞书提单与共享知识库；
 //! - 零配置无损升级：启动时自动将旧单团队 `hub_url / hub_token` 迁移为独立 Team Space。
 
+pub mod outbox;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1487,6 +1488,7 @@ impl HubSyncScheduler {
                 if !sync_all && !requested.contains(&space_id) {
                     continue;
                 }
+                let _ = self.hub.replay(&self.engine, &space_id).await;
                 let _ = self.hub.sync_space_projects(&self.engine, &space_id).await;
                 let _ = self.hub.pull_space_kb(&self.engine, &space_id, None, None).await;
                 last_sync.insert(space_id, Instant::now());
