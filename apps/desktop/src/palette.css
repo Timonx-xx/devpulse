@@ -1,0 +1,28 @@
+/* 语义色板。基础面由浅至深，暗色由底向上提亮。正文和小字使用实色。 */
+:root {
+  --canvas: #fcfdff; --surface: #f2f5fa; --raised: #fff; --rail: #eaf0f7;
+  --ink: #202c40; --secondary: #52627a; --quiet: #64738b;
+  --rule: #dfe5ee; --stroke: #cdd6e4;
+  --primary: #4057bd; --primary-hover: #33499f; --primary-text: #394fae;
+  --positive: #11745a; --caution: #975611; --negative: #b9344d; --information: #11699a;
+  --violet: #7950b4; --aqua: #087782; --rose: #ac417d; --apricot: #ac4e27;
+  --editor: #eff3f9; --contrast: #ffffff;
+}
+:root[data-theme="dark"] {
+  --canvas: #171d29; --surface: #202838; --raised: #262f42; --rail: #121924;
+  --ink: #e2e9f7; --secondary: #b1bfd6; --quiet: #91a2be;
+  --rule: #303c51; --stroke: #405069;
+  --primary: #5266ca; --primary-hover: #485bb7; --primary-text: #a7b6ff;
+  --positive: #6dd6ae; --caution: #efbd73; --negative: #ff899d; --information: #81c9fa;
+  --violet: #c4a5ff; --aqua: #67d0d3; --rose: #ef9bc9; --apricot: #ffa483;
+  --editor: #101723;
+}
+:root {
+  --agent-codex: var(--information); --agent-claude: var(--apricot); --agent-agy: var(--violet);
+  --agent-grok: var(--ink); --agent-opencode: var(--aqua);
+  --syntax-keyword: var(--violet); --syntax-string: var(--positive); --syntax-call: var(--information);
+  --syntax-number: var(--apricot); --syntax-comment: var(--quiet);
+  --series-1: var(--primary-text); --series-2: var(--positive); --series-3: var(--caution);
+  --series-4: var(--violet); --series-5: var(--rose); --series-6: var(--aqua);
+  --series-7: var(--apricot); --series-8: var(--information);
+}
