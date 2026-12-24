@@ -3,6 +3,7 @@ import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, localSpaceOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
 import { layout, sideHidden, SIDE, useLayout } from "../layout";
+import { groupTasksByProject, isRunning, NO_PROJECT, taskGroupPrefs, useTaskGroupPrefs } from "../taskGroups";
 import { clock, useNow } from "../time";
 import { Icon, type IconName } from "./Icon";
 import { Menu, MenuItem } from "./Menu";
@@ -22,11 +23,18 @@ function bucketOf(t: Task): Bucket {
   return t.status;
 }
 
+/** 已完成条目默认只显示前几条，其余状态始终可见。 */
+function capDone(list: Task[], expanded: boolean): Task[] {
+  let done = 0;
+  return expanded ? list : list.filter((t) => t.status !== "done" || !!t.archived_at || ++done <= DONE_LIMIT);
+}
+
 export function Sidebar() {
   const tasks = useStore(scopedTasksOf);
   const view = useStore((s) => s.view);
   const unread = useStore((s) => s.unread);
   const projects = useStore(scopedProjectsOf);
+  const allProjects = useStore((s) => s.projects);
   const activeSpace = useStore(activeSpaceOf);
   const activeTeam = useStore(activeTeamOf);
   const localSpace = useStore(localSpaceOf);
@@ -34,7 +42,11 @@ export function Sidebar() {
   const [spaceMenuOpen, setSpaceMenuOpen] = useState(false);
   const spaceBtnRef = useRef<HTMLButtonElement>(null);
   const [showArchived, setShowArchived] = useState(false);
-  const [doneExpanded, setDoneExpanded] = useState(false);
+  /** 已展开全部「已完成」的分组：状态视图为 "done"，项目视图为项目键 */
+  const [doneExpanded, setDoneExpanded] = useState<ReadonlySet<string>>(new Set());
+  const { by, collapsed } = useTaskGroupPrefs();
+  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const groupBtnRef = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState<{ task: Task; x: number; y: number } | null>(null);
   const [filter, setFilter] = useState("");
   const [searching, setSearching] = useState(false);
@@ -53,17 +65,20 @@ export function Sidebar() {
   // 条目换组或删除后原节点已移除，卡片随之消失
   const hovered = hover.target?.el.isConnected ? tasks.find((t) => t.id === hover.target!.id) : undefined;
 
+  const query = filter.trim().toLowerCase();
+  const matched = useMemo(() => (query ? tasks.filter((t) => t.title.toLowerCase().includes(query)) : tasks), [tasks, query]);
   const groups = useMemo(() => {
     const g: Record<Bucket, Task[]> = { pinned: [], attention: [], active: [], stopped: [], done: [], archived: [] };
-    const f = filter.trim().toLowerCase();
-    for (const t of tasks) {
-      if (f && !t.title.toLowerCase().includes(f)) continue;
-      g[bucketOf(t)].push(t);
-    }
+    for (const t of matched) g[bucketOf(t)].push(t);
     // 进行中按创建时间（防心跳抖动），其余按最近活跃
     g.active.sort((a, b) => b.created_at - a.created_at);
     return g;
-  }, [tasks, filter]);
+  }, [matched]);
+  const spaceId = activeSpace?.id;
+  const projectGroups = useMemo(
+    () => (by === "project" ? groupTasksByProject(showArchived ? matched : matched.filter((t) => !t.archived_at), allProjects, spaceId) : []),
+    [by, matched, showArchived, allProjects, spaceId],
+  );
 
   const isSel = (v: View) => v.kind === view.kind && !(v.kind === "team" && view.kind === "team" && view.connect);
   const nav = (v: View, label: string, icon: IconName, dot?: boolean) => (
@@ -74,13 +89,58 @@ export function Sidebar() {
     </button>
   );
   const inTeam = activeSpace?.kind === "team";
-  const projectName = (id: string | null) => projects.find((p) => p.id === id)?.name;
+  const projectName = (id: string | null) => (projects.find((p) => p.id === id) ?? allProjects.find((p) => p.id === id))?.name;
 
   const placeOf = (t: Task) => (t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务");
-  /** 处理 agent + 项目名；在其他设备上执行时附设备名 */
-  const whereOf = (t: Task) => {
+  /** 处理 agent + 项目名；在其他设备上执行时附设备名。已按项目分组时不重复项目名 */
+  const whereOf = (t: Task, withPlace: boolean) => {
     const d = briefs[t.id]?.exec_device;
-    return [agentOf(briefs[t.id], agents)?.name, placeOf(t), d && d !== deviceId ? devices[d] ?? "其他设备" : null].filter(Boolean).join(" · ");
+    return [agentOf(briefs[t.id], agents)?.name, withPlace ? placeOf(t) : null, d && d !== deviceId ? devices[d] ?? "其他设备" : null].filter(Boolean).join(" · ") || "暂无会话";
+  };
+
+  const row = (t: Task, { tag, place = true, pin }: { tag?: string | false; place?: boolean; pin?: boolean }) => (
+    <div
+      key={t.id}
+      className={"row" + (view.kind === "task" && view.id === t.id ? " sel" : "")}
+      role="button"
+      tabIndex={0}
+      aria-describedby={hovered?.id === t.id ? HOVER_CARD_ID : undefined}
+      onClick={() => { hover.hide(); actions.go({ kind: "task", id: t.id }); }}
+      onPointerEnter={(e) => { if (e.pointerType !== "touch" && !menu) hover.show(t.id, e.currentTarget); }}
+      onPointerLeave={hover.leave}
+      onKeyUp={(e) => { if (e.key === "Tab") hover.show(t.id, e.currentTarget, true); }}
+      onBlur={hover.leave}
+      onKeyDown={(e) => { if (e.key === "Enter") actions.go({ kind: "task", id: t.id }); }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        hover.hide();
+        setMenu({ task: t, x: e.clientX, y: e.clientY });
+      }}
+    >
+      <div className="row-main">
+        <div className="row-t">
+          {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
+          {t.title}
+        </div>
+        <div className="row-s">{whereOf(t, place)}</div>
+      </div>
+      <div className="row-ind">
+        {isRunning(t) && <span className="run-dots"><i /><i /><i /></span>}
+        {t.status === "attention" && !(tag && t.archived_at) && <span className="dot dot-w" />}
+        {tag && (t.archived_at || (t.status !== "attention" && !unread[t.id])) && <span className="row-stop-tag">{tag}</span>}
+        {t.status !== "attention" && !(tag && t.archived_at) && unread[t.id] && <span className="dot dot-u" />}
+        <time>{t.status === "active" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>
+      </div>
+    </div>
+  );
+  const moreDone = (key: string, list: Task[]) => {
+    const extra = list.length - capDone(list, false).length;
+    const open = doneExpanded.has(key);
+    return extra > 0 && (
+      <button className="side-more" onClick={() => setDoneExpanded((s) => { const n = new Set(s); if (!n.delete(key)) n.add(key); return n; })}>
+        {open ? "收起" : `显示更多（${extra}）`}
+      </button>
+    );
   };
 
   return (
@@ -128,18 +188,44 @@ export function Sidebar() {
             </>
           )}
         </div>
-        {!searching ? <div className="side-label">任务</div> : <label className="side-filter">
-          <Icon name="search" size={14} />
-          <input autoFocus placeholder="筛选任务" aria-label="筛选任务" value={filter} onKeyDown={(e) => { if (e.key === "Escape") { setFilter(""); setSearching(false); } }} onChange={(e) => setFilter(e.target.value)} />
-          {filter && <button aria-label="清空筛选" onClick={() => setFilter("")}><Icon name="x" size={12} /></button>}
-        </label>}
+        <div className="side-tasks">
+          {!searching ? <div className="side-label">任务</div> : <label className="side-filter">
+            <Icon name="search" size={14} />
+            <input autoFocus placeholder="筛选任务" aria-label="筛选任务" value={filter} onKeyDown={(e) => { if (e.key === "Escape") { setFilter(""); setSearching(false); } }} onChange={(e) => setFilter(e.target.value)} />
+            {filter && <button aria-label="清空筛选" onClick={() => setFilter("")}><Icon name="x" size={12} /></button>}
+          </label>}
+          <button ref={groupBtnRef} className="btn icon ghost side-by" title={by === "project" ? "分组方式：按项目" : "分组方式：按状态"} aria-label="任务分组方式" aria-haspopup="menu" aria-expanded={groupMenuOpen} onClick={() => setGroupMenuOpen(true)}>
+            <Icon name={by === "project" ? "folder" : "list"} size={14} />
+          </button>
+        </div>
       </div>
       <div className="side-scroll" onScroll={hover.hide}>
-        {ORDER.map((b) => {
+        {by === "project" && projectGroups.length === 0 && <div className="sec-empty">{query ? "没有匹配的任务" : "暂无任务"}</div>}
+        {projectGroups.map((g) => {
+          // 筛选时展开全部命中的组，不改动记住的折叠状态
+          const open = !!query || !collapsed.has(g.key);
+          return (
+            <div key={g.key} className="sec sec-proj">
+              <button className="sec-h clickable" aria-expanded={open} disabled={!!query} title={[g.name, ...g.badges].join(" · ")} onClick={() => { hover.hide(); taskGroupPrefs.toggle(g.key); }}>
+                <Icon name="chevron" size={12} className="sec-chev" />
+                <span className="sec-name">{g.name}</span>
+                {g.badges.map((x) => <span key={x} className="opt-badge">{x}</span>)}
+                <span className="sec-stat">
+                  {!open && g.attention > 0 && <span className="dot dot-w" role="img" aria-label={`${g.attention} 个待处理`} title={`${g.attention} 个待处理`} />}
+                  {g.running > 0 && <span className="sec-run" role="img" aria-label={`${g.running} 个运行中`} title={`${g.running} 个运行中`}><span className="run-dots"><i /><i /><i /></span>{g.running}</span>}
+                  <span className="sec-n" title={`共 ${g.tasks.length} 个任务`}>{g.tasks.length}</span>
+                </span>
+              </button>
+              {open && capDone(g.tasks, doneExpanded.has(g.key)).map((t) => row(t, { tag: t.archived_at ? "已归档" : t.status === "stopped" && "已停止", place: g.key === NO_PROJECT, pin: t.pinned && !t.archived_at }))}
+              {open && moreDone(g.key, g.tasks)}
+            </div>
+          );
+        })}
+        {by === "status" && ORDER.map((b) => {
           const list = groups[b];
           if (b === "archived" && !showArchived) return null;
           if (list.length === 0 && b !== "active") return null;
-          const shown = b === "done" && !doneExpanded ? list.slice(0, DONE_LIMIT) : list;
+          const shown = b === "done" ? capDone(list, doneExpanded.has(b)) : list;
           return (
             <div key={b} className="sec">
               <div className="sec-h">
@@ -147,45 +233,8 @@ export function Sidebar() {
                 <span className="sec-n">{list.length || ""}</span>
               </div>
               {list.length === 0 && <div className="sec-empty">暂无运行中的任务</div>}
-              {shown.map((t) => (
-                <div
-                  key={t.id}
-                  className={"row" + (view.kind === "task" && view.id === t.id ? " sel" : "")}
-                  role="button"
-                  tabIndex={0}
-                  aria-describedby={hovered?.id === t.id ? HOVER_CARD_ID : undefined}
-                  onClick={() => { hover.hide(); actions.go({ kind: "task", id: t.id }); }}
-                  onPointerEnter={(e) => { if (e.pointerType !== "touch" && !menu) hover.show(t.id, e.currentTarget); }}
-                  onPointerLeave={hover.leave}
-                  onKeyUp={(e) => { if (e.key === "Tab") hover.show(t.id, e.currentTarget, true); }}
-                  onBlur={hover.leave}
-                  onKeyDown={(e) => { if (e.key === "Enter") actions.go({ kind: "task", id: t.id }); }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    hover.hide();
-                    setMenu({ task: t, x: e.clientX, y: e.clientY });
-                  }}
-                >
-                  <div className="row-main">
-                    <div className="row-t">
-                      {t.title}
-                    </div>
-                    <div className="row-s">{whereOf(t)}</div>
-                  </div>
-                  <div className="row-ind">
-                    {t.status === "active" && !t.archived_at && <span className="run-dots"><i /><i /><i /></span>}
-                    {t.status === "attention" && <span className="dot dot-w" />}
-                    {t.status === "stopped" && b === "pinned" && <span className="row-stop-tag">已停止</span>}
-                    {t.status !== "attention" && unread[t.id] && <span className="dot dot-u" />}
-                    <time>{t.status === "active" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>
-                  </div>
-                </div>
-              ))}
-              {b === "done" && list.length > DONE_LIMIT && (
-                <button className="side-more" onClick={() => setDoneExpanded(!doneExpanded)}>
-                  {doneExpanded ? "收起" : `显示更多（${list.length - DONE_LIMIT}）`}
-                </button>
-              )}
+              {shown.map((t) => row(t, { tag: b === "pinned" && t.status === "stopped" && "已停止" }))}
+              {b === "done" && moreDone(b, list)}
             </div>
           );
         })}
@@ -198,6 +247,13 @@ export function Sidebar() {
       </div>
       {hovered && <TaskHoverCard task={hovered} el={hover.target!.el} project={placeOf(hovered)} now={now} />}
       {menu && <TaskMenu {...menu} onClose={() => setMenu(null)} />}
+      {groupMenuOpen && groupBtnRef.current && (
+        <Menu anchor={{ el: groupBtnRef.current, align: "right" }} onClose={() => setGroupMenuOpen(false)}>
+          {([["status", "按状态分组"], ["project", "按项目分组"]] as const).map(([k, label]) => (
+            <MenuItem key={k} icon={by === k ? "check" : k === "project" ? "folder" : "list"} onClick={() => { setGroupMenuOpen(false); hover.hide(); taskGroupPrefs.setBy(k); }}>{label}</MenuItem>
+          ))}
+        </Menu>
+      )}
       {spaceMenuOpen && spaceBtnRef.current && (
         <Menu anchor={{ el: spaceBtnRef.current }} onClose={() => setSpaceMenuOpen(false)}>
           {localSpace && (
