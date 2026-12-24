@@ -13,6 +13,7 @@ mod kb;
 mod upgrade;
 mod patch_store;
 mod projects;
+mod recovery;
 mod replica;
 mod requirements;
 mod stream;
@@ -2219,6 +2220,15 @@ fn app(hub: Hub) -> Router {
         .route("/api/replica/vault", post(replica::upload_vault))
         .route("/api/replica/snapshot/build", post(replica::build_snapshot))
         .route("/api/replica/snapshot", get(replica::get_snapshot))
+        .route("/api/replica/fencing-check", post(recovery::fencing_check))
+        .route("/api/replica/offboard/rotate", post(recovery::offboard_rotate))
+        .route("/api/recovery/status", get(recovery::recovery_status))
+        .route("/api/recovery/init", post(recovery::recovery_init))
+        .route("/api/recovery/import-blobs", post(recovery::recovery_import_blobs))
+        .route("/api/recovery/import-events", post(recovery::recovery_import_events))
+        .route("/api/recovery/finalize", post(recovery::recovery_finalize))
+        .route("/api/auth/device-challenge", post(recovery::device_challenge))
+        .route("/api/auth/device-verify", post(recovery::device_verify))
         .route("/api/activity", get(team_activity))
         .route("/api/events", get(events))
         .route("/api/stream", get(stream::sse_stream))

@@ -6,6 +6,7 @@
 //! - [`store`]：本机 `team-replicas/<team_id>/` 零明文加密副本库、内存按需解密与密码学粉碎。
 
 pub mod envelope;
+pub mod recovery;
 pub mod store;
 
 pub use envelope::{
@@ -13,5 +14,12 @@ pub use envelope::{
     KeyDirectoryEntry, SealedHubVault, SnapshotBundleManifest, StreamTip, VaultKeyEnvelope,
     VaultKeyEnvelopeKind, VerificationReport, WrappedStreamKey, build_vault_aad,
     sanitize_l0_excluded_fields, verify_snapshot_bundle,
+};
+pub use recovery::{
+    ARGON2_PROD_M_KIB, ARGON2_PROD_P_COST, ARGON2_PROD_T_COST, OffboardingChecklist, RebindInvite,
+    RecoveryMasterCard, RecoveryRootKeys, RevocationReceipt, ShamirShare, TeamEpochCertificate,
+    WrappedCustodianShare, combine_secret_shamir, default_quorum_for_team_size,
+    derive_recovery_card_kek, derive_recovery_card_kek_unchecked_cost, split_secret_shamir,
+    unwrap_share_for_custodian, verify_epoch_cert_chain, wrap_share_for_custodian,
 };
 pub use store::{LocalReplicaStore, ReplicaStoreError};

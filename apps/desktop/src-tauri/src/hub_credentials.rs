@@ -71,6 +71,75 @@ impl HubCredentials {
         }
     }
 
+    /// 读取指定团队空间锁定在 OS Keychain 中的设备副本双密钥（Ed25519 + X25519）。
+    #[allow(dead_code)]
+    pub fn read_replica_device_key(
+        &self,
+        team_id: &str,
+    ) -> Result<Option<devpulse_core::crypto::StoredDeviceKeyPair>, String> {
+        let key = format!("replica_device:{team_id}");
+        match self.entry(&key)?.get_password() {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map(Some)
+                .map_err(|_| "副本设备密钥格式错误".into()),
+            Err(Error::NoEntry) => Ok(None),
+            Err(_) => Err(UNAVAILABLE.into()),
+        }
+    }
+
+    /// 写入指定团队空间的设备副本双密钥至 OS Keychain（严禁落盘明文）。
+    #[allow(dead_code)]
+    pub fn write_replica_device_key(
+        &self,
+        team_id: &str,
+        stored: &devpulse_core::crypto::StoredDeviceKeyPair,
+    ) -> Result<(), String> {
+        let key = format!("replica_device:{team_id}");
+        let raw = serde_json::to_string(stored).map_err(|_| "副本设备密钥编码失败")?;
+        self.entry(&key)?
+            .set_password(&raw)
+            .map_err(|_| UNAVAILABLE.into())
+    }
+
+    /// 读取托管于本机 OS Keychain 的加密 Shamir 恢复分片。
+    #[allow(dead_code)]
+    pub fn read_custodian_share(
+        &self,
+        team_id: &str,
+    ) -> Result<Option<devpulse_core::replica::WrappedCustodianShare>, String> {
+        let key = format!("replica_share:{team_id}");
+        match self.entry(&key)?.get_password() {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map(Some)
+                .map_err(|_| "托管恢复分片格式错误".into()),
+            Err(Error::NoEntry) => Ok(None),
+            Err(_) => Err(UNAVAILABLE.into()),
+        }
+    }
+
+    /// 写入托管于本机 OS Keychain 的加密 Shamir 恢复分片。
+    #[allow(dead_code)]
+    pub fn write_custodian_share(
+        &self,
+        team_id: &str,
+        share: &devpulse_core::replica::WrappedCustodianShare,
+    ) -> Result<(), String> {
+        let key = format!("replica_share:{team_id}");
+        let raw = serde_json::to_string(share).map_err(|_| "托管恢复分片编码失败")?;
+        self.entry(&key)?
+            .set_password(&raw)
+            .map_err(|_| UNAVAILABLE.into())
+    }
+
+    /// 收到管理员签名的离职吊销回执后，擦除 OS Keychain 中的会话令牌、设备副本密钥与托管分片。
+    #[allow(dead_code)]
+    pub fn crypto_shred_team(&self, space_id: &str, team_id: &str) -> Result<(), String> {
+        self.delete(space_id)?;
+        self.delete(&format!("replica_device:{team_id}"))?;
+        self.delete(&format!("replica_share:{team_id}"))?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn fail_next(&self, id: &str) {
         self.entry(id)

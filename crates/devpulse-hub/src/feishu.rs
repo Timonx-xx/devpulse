@@ -288,7 +288,6 @@ impl fmt::Debug for MasterKey {
 #[derive(Clone)]
 pub struct HubSecretCipher {
     master: Arc<std::sync::RwLock<MasterKey>>,
-    #[allow(dead_code)]
     key_path: Option<PathBuf>,
 }
 
@@ -352,7 +351,6 @@ impl HubSecretCipher {
     }
 
     /// 灾备重建时原子替换 `.hub-secret.key` 与内存主密钥（零重启即可无缝恢复既有飞书密文）。
-    #[allow(dead_code)]
     pub(crate) fn replace_master_key(&self, new_key: [u8; 32]) -> Result<(), String> {
         if let Some(ref key_path) = self.key_path {
             if let Some(parent) = key_path.parent() {
