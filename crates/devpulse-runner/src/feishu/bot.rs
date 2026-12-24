@@ -126,6 +126,7 @@ struct PendingConfirmButton {
     summary: String,
     action: &'static str, // "execute" | "cancel"
     owner_open_id: Option<String>,
+    sender_open_id: String,
     place: ChatPlace,
     anchor_message_id: String,
     card_message_id: String,
@@ -895,6 +896,12 @@ impl FeishuBotService {
                         };
                         if let Some(mid) = card_mid {
                             let mut rt = svc.lock_rt();
+                            let task_sender = rt
+                                .task_senders
+                                .get(&tid)
+                                .cloned()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| ctx.sender_open_id.clone());
                             rt.card_tasks.insert(mid.clone(), tid.clone());
                             rt.confirm_tokens.insert(
                                 exec_tok,
@@ -907,6 +914,7 @@ impl FeishuBotService {
                                     summary: summary.clone(),
                                     action: "execute",
                                     owner_open_id: owner_open_id.clone(),
+                                    sender_open_id: task_sender.clone(),
                                     place: ctx.place.clone(),
                                     anchor_message_id: ctx.anchor_message_id.clone(),
                                     card_message_id: mid.clone(),
@@ -923,6 +931,7 @@ impl FeishuBotService {
                                     summary,
                                     action: "cancel",
                                     owner_open_id,
+                                    sender_open_id: task_sender,
                                     place: ctx.place,
                                     anchor_message_id: ctx.anchor_message_id,
                                     card_message_id: mid,
@@ -1474,13 +1483,29 @@ impl FeishuBotService {
 
     async fn handle_card_action(&self, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
         // 1. 优先检查是否为只读分析确认卡片的「开始执行 / 取消」按钮
+        let allow_others = self
+            .lock_store()
+            .meta_get(META_BOT_ALLOW_OTHERS)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
         let confirm_hit = {
             let mut rt = self.lock_rt();
             if let Some(item) = rt.confirm_tokens.get(&action.token) {
-                if let Some(ref owner) = item.owner_open_id
-                    && owner != &action.operator_open_id
-                {
-                    return Some(card_callback_response("warning", "等待应用主人确认", None));
+                let is_owner = item
+                    .owner_open_id
+                    .as_deref()
+                    .is_none_or(|o| o == action.operator_open_id);
+                let is_sender = allow_others
+                    && !item.sender_open_id.is_empty()
+                    && item.sender_open_id == action.operator_open_id;
+                if item.action == "execute" {
+                    if !is_owner {
+                        return Some(card_callback_response("warning", "仅应用主人本人可确认修改代码", None));
+                    }
+                } else if !is_owner && !is_sender {
+                    return Some(card_callback_response("warning", "仅应用主人或该任务发起人可停止/取消", None));
                 }
                 let tid = item.task_id.clone();
                 let chosen = rt.confirm_tokens.remove(&action.token);
@@ -1907,5 +1932,119 @@ mod tests {
         assert_eq!(resolve_project(&list, None, Some("p2")).unwrap().unwrap().project.id, "p2");
         assert!(resolve_project(&list, Some("remote-only"), None).is_err());
         assert!(resolve_project(&list, Some("pulse"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn personal_allow_others_sender_can_stop_card_but_cannot_execute() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.meta_set(META_BOT_OWNER_OPEN_ID, Some("ou_owner")).unwrap();
+        store.meta_set(META_BOT_ALLOW_OTHERS, Some("1")).unwrap();
+        let task = store
+            .create_task(NewTask {
+                title: Some("同事发起的只读分析".into()),
+                project_id: None,
+                space_id: None,
+                scratch: true,
+                in_place: false,
+                base_ref: None,
+                engine: None,
+            })
+            .unwrap();
+        let engine = Engine::new(Arc::new(Mutex::new(store)), dir.path().to_path_buf(), Arc::new(|_| {}));
+        let vault = Arc::new(SecretVault::new(dir.path().to_path_buf()));
+        let svc = FeishuBotService::new(engine, vault);
+        let api = FeishuBotApi::with_base("cli_p", "sec_p", Brand::Feishu, "http://127.0.0.1:9");
+        let place = ChatPlace { id: "oc_p".into(), kind: ChatKind::Group, name: None };
+        {
+            let mut rt = svc.lock_rt();
+            rt.confirm_tokens.insert(
+                "exec_1".into(),
+                PendingConfirmButton {
+                    task_id: task.id.clone(),
+                    task_title: task.title.clone(),
+                    project_name: None,
+                    branch: None,
+                    agent: Some("codex".into()),
+                    summary: "定位摘要".into(),
+                    action: "execute",
+                    owner_open_id: Some("ou_owner".into()),
+                    sender_open_id: "ou_colleague".into(),
+                    place: place.clone(),
+                    anchor_message_id: "om_a".into(),
+                    card_message_id: "om_c".into(),
+                },
+            );
+            rt.confirm_tokens.insert(
+                "can_1".into(),
+                PendingConfirmButton {
+                    task_id: task.id.clone(),
+                    task_title: task.title.clone(),
+                    project_name: None,
+                    branch: None,
+                    agent: Some("codex".into()),
+                    summary: "定位摘要".into(),
+                    action: "cancel",
+                    owner_open_id: Some("ou_owner".into()),
+                    sender_open_id: "ou_colleague".into(),
+                    place: place.clone(),
+                    anchor_message_id: "om_a".into(),
+                    card_message_id: "om_c".into(),
+                },
+            );
+        }
+
+        // 1. 发起同事点击 [开始执行] -> 严格拦截
+        let exec_deny = svc
+            .handle_card_action(
+                &api,
+                InboundCardAction {
+                    event_id: "ev_p1".into(),
+                    operator_open_id: "ou_colleague".into(),
+                    operator_name: Some("同事".into()),
+                    message_id: "om_c".into(),
+                    place: place.clone(),
+                    token: "exec_1".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_deny["toast"]["type"], "warning");
+        assert!(exec_deny["toast"]["content"].as_str().unwrap().contains("应用主人"));
+
+        // 2. 无关路人点击 [停止 / 取消] -> 拦截
+        let stranger_deny = svc
+            .handle_card_action(
+                &api,
+                InboundCardAction {
+                    event_id: "ev_p2".into(),
+                    operator_open_id: "ou_stranger".into(),
+                    operator_name: Some("路人".into()),
+                    message_id: "om_c".into(),
+                    place: place.clone(),
+                    token: "can_1".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(stranger_deny["toast"]["type"], "warning");
+
+        // 3. allow_others=true 下原发起同事点击 [停止 / 取消] -> 放行并灰化卡片
+        let sender_stop = svc
+            .handle_card_action(
+                &api,
+                InboundCardAction {
+                    event_id: "ev_p3".into(),
+                    operator_open_id: "ou_colleague".into(),
+                    operator_name: Some("同事".into()),
+                    message_id: "om_c".into(),
+                    place,
+                    token: "can_1".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sender_stop["toast"]["type"], "info");
+        assert_eq!(sender_stop["card"]["data"]["header"]["template"], "grey");
     }
 }

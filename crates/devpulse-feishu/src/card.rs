@@ -363,6 +363,32 @@ pub fn analysis_result_card(
     execute_token: String,
     cancel_token: String,
 ) -> CardOut {
+    analysis_result_card_with_release(
+        task_title,
+        project_name,
+        branch,
+        agent,
+        summary,
+        needs_info,
+        execute_token,
+        None,
+        cancel_token,
+    )
+}
+
+/// 构造只读分析结果卡片（支持可选「释放回池」按钮，供团队版胶囊关联任务使用）。
+#[allow(clippy::too_many_arguments)]
+pub fn analysis_result_card_with_release(
+    task_title: &str,
+    project_name: Option<&str>,
+    branch: Option<&str>,
+    agent: Option<&str>,
+    summary: &str,
+    needs_info: bool,
+    execute_token: String,
+    release_token: Option<String>,
+    cancel_token: String,
+) -> CardOut {
     let (badge, template) = if needs_info {
         ("待补充信息", CardTemplate::Orange)
     } else {
@@ -388,29 +414,302 @@ pub fn analysis_result_card(
         md.push_str(body);
     }
     let foot = if needs_info {
-        "当前为只读分析阶段（未修改任何文件）。请直接**引用回复本卡片**补充缺失信息；若仍要按现有信息改动，可点击下方「开始执行」。"
+        "当前为只读分析阶段（未修改任何文件）。原提单人或执行人可直接**引用回复本卡片**补充缺失信息；若仍要按现有信息改动，仅执行人本人可点击下方「开始执行」。"
     } else {
-        "当前为只读分析阶段（未修改任何文件）。确认定位与方案无误后，点击下方「开始执行」进入改代码阶段；如需补充或调整，直接**引用回复本卡片**。"
+        "当前为只读分析阶段（未修改任何文件）。确认定位与方案无误后，由执行人本人点击下方「开始执行」进入改代码阶段；原提单人或执行人可直接**引用回复本卡片**补充信息。"
     };
     md.push_str(&format!("\n\n<font color='grey'>{foot}</font>"));
+
+    let mut buttons = vec![CardButton {
+        label: "开始执行".into(),
+        style: ButtonStyle::Primary,
+        token: execute_token,
+    }];
+    if let Some(rtok) = release_token.filter(|s| !s.is_empty()) {
+        buttons.push(CardButton {
+            label: "释放回池".into(),
+            style: ButtonStyle::Default,
+            token: rtok,
+        });
+    }
+    buttons.push(CardButton {
+        label: "停止 / 取消".into(),
+        style: ButtonStyle::Default,
+        token: cancel_token,
+    });
 
     CardOut {
         title: Some(format!("{badge} · {}", truncate_title(task_title, 40))),
         template,
         markdown: md,
+        buttons,
+        muted: false,
+    }
+}
+
+/// S1：待认领提单卡（Blue，按钮：认领并分析 / 仅认领 / 取消提单）。
+#[allow(clippy::too_many_arguments)]
+pub fn pool_intake_card(
+    capsule_no: i64,
+    project_name: &str,
+    title: &str,
+    preview: &str,
+    reporter_name: &str,
+    source_url: Option<&str>,
+    claim_analyze_token: String,
+    claim_only_token: String,
+    cancel_token: String,
+) -> CardOut {
+    let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
+    let p = preview.trim();
+    if !p.is_empty() && p != title.trim() {
+        lines.push(truncate_title(p, 240));
+    }
+    let mut meta = vec![format!("提单人：{reporter_name}")];
+    if let Some(url) = source_url.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("[查看飞书源记录]({url})"));
+    }
+    lines.push(format!("<font color='grey'>{}</font>", meta.join(" · ")));
+    lines.push("<font color='grey'>已入待认领池（未自动启动任何本机 Agent）。原提单人或项目成员可直接引用回复本卡补充信息。</font>".into());
+
+    CardOut {
+        title: Some(format!("待认领 · #H-{capsule_no} · {}", truncate_title(project_name, 24))),
+        template: CardTemplate::Blue,
+        markdown: lines.join("\n\n"),
         buttons: vec![
-            CardButton {
-                label: "开始执行".into(),
-                style: ButtonStyle::Primary,
-                token: execute_token,
-            },
-            CardButton {
-                label: "停止 / 取消".into(),
-                style: ButtonStyle::Default,
-                token: cancel_token,
-            },
+            CardButton { label: "认领并分析".into(), style: ButtonStyle::Primary, token: claim_analyze_token },
+            CardButton { label: "仅认领".into(), style: ButtonStyle::Default, token: claim_only_token },
+            CardButton { label: "取消提单".into(), style: ButtonStyle::Default, token: cancel_token },
         ],
         muted: false,
+    }
+}
+
+/// S2：定向待接手卡（Blue，按钮：接手并分析 / 仅接手 / 退回待认领池 / 取消提单）。
+#[allow(clippy::too_many_arguments)]
+pub fn directed_intake_card(
+    capsule_no: i64,
+    project_name: &str,
+    assignee_name: &str,
+    assignee_unbound: bool,
+    title: &str,
+    preview: &str,
+    reporter_name: &str,
+    source_url: Option<&str>,
+    accept_analyze_token: String,
+    accept_only_token: String,
+    return_pool_token: String,
+    cancel_token: String,
+) -> CardOut {
+    let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
+    let p = preview.trim();
+    if !p.is_empty() && p != title.trim() {
+        lines.push(truncate_title(p, 240));
+    }
+    let assign_hint = if assignee_unbound {
+        format!("主指派：**@{assignee_name}**（尚未绑定 DevPulse 飞书账号，请先在桌面端绑定飞书后点击接手，或由本人/提单人退回待认领池）")
+    } else {
+        format!("主指派：**@{assignee_name}**（接手按钮仅限本人点击，未点接手前不会自动唤醒本机 Agent）")
+    };
+    lines.push(assign_hint);
+    let mut meta = vec![format!("提单人：{reporter_name}")];
+    if let Some(url) = source_url.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("[查看飞书源记录]({url})"));
+    }
+    lines.push(format!("<font color='grey'>{}</font>", meta.join(" · ")));
+
+    CardOut {
+        title: Some(format!(
+            "待 @{assignee_name} 接手 · #H-{capsule_no} · {}",
+            truncate_title(project_name, 20)
+        )),
+        template: CardTemplate::Blue,
+        markdown: lines.join("\n\n"),
+        buttons: vec![
+            CardButton { label: "接手并分析".into(), style: ButtonStyle::Primary, token: accept_analyze_token },
+            CardButton { label: "仅接手".into(), style: ButtonStyle::Default, token: accept_only_token },
+            CardButton { label: "退回待认领池".into(), style: ButtonStyle::Default, token: return_pool_token },
+            CardButton { label: "取消提单".into(), style: ButtonStyle::Default, token: cancel_token },
+        ],
+        muted: false,
+    }
+}
+
+/// S3：已认领待启动卡（Blue，按钮：开始只读分析 / 释放回池 / 取消提单）。
+#[allow(clippy::too_many_arguments)]
+pub fn claimed_idle_card(
+    capsule_no: i64,
+    claimer_name: &str,
+    title: &str,
+    preview: &str,
+    source_url: Option<&str>,
+    start_analyze_token: String,
+    return_pool_token: String,
+    cancel_token: String,
+) -> CardOut {
+    let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
+    let p = preview.trim();
+    if !p.is_empty() && p != title.trim() {
+        lines.push(truncate_title(p, 200));
+    }
+    let mut meta = vec![format!("认领人：**{claimer_name}**（桌面端处理中，或点下方启动只读分析）")];
+    if let Some(url) = source_url.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("[查看飞书源记录]({url})"));
+    }
+    lines.push(format!("<font color='grey'>{}</font>", meta.join(" · ")));
+
+    CardOut {
+        title: Some(format!("处理中（已认领）· #H-{capsule_no} · {claimer_name}")),
+        template: CardTemplate::Blue,
+        markdown: lines.join("\n\n"),
+        buttons: vec![
+            CardButton { label: "开始只读分析".into(), style: ButtonStyle::Primary, token: start_analyze_token },
+            CardButton { label: "释放回池".into(), style: ButtonStyle::Default, token: return_pool_token },
+            CardButton { label: "取消提单".into(), style: ButtonStyle::Default, token: cancel_token },
+        ],
+        muted: false,
+    }
+}
+
+/// S4：只读分析中卡（Blue，按钮：停止 / 取消、释放回池）。
+pub fn analyzing_card(
+    capsule_no: i64,
+    executor_name: &str,
+    title: &str,
+    substate: &str,
+    cancel_token: String,
+    return_pool_token: String,
+) -> CardOut {
+    let md = format!(
+        "**{}**\n\n<font color='grey'>{substate}</font>",
+        truncate_title(title, 64)
+    );
+    CardOut {
+        title: Some(format!("只读分析中 · #H-{capsule_no} · {executor_name}")),
+        template: CardTemplate::Blue,
+        markdown: md,
+        buttons: vec![
+            CardButton { label: "停止 / 取消".into(), style: ButtonStyle::Default, token: cancel_token },
+            CardButton { label: "释放回池".into(), style: ButtonStyle::Default, token: return_pool_token },
+        ],
+        muted: false,
+    }
+}
+
+/// S6a：代码执行中卡（Blue，按钮：停止 / 取消）。
+pub fn executing_capsule_card(
+    capsule_no: i64,
+    executor_name: &str,
+    title: &str,
+    cancel_token: String,
+) -> CardOut {
+    let md = format!(
+        "**{}**\n\n<font color='grey'>已确认方案，正在 {executor_name} 本机隔离工作区修改代码并验证…</font>",
+        truncate_title(title, 64)
+    );
+    CardOut {
+        title: Some(format!("执行中 · #H-{capsule_no} · {executor_name}")),
+        template: CardTemplate::Blue,
+        markdown: md,
+        buttons: vec![CardButton {
+            label: "停止 / 取消".into(),
+            style: ButtonStyle::Default,
+            token: cancel_token,
+        }],
+        muted: false,
+    }
+}
+
+/// S7a：完成回执卡（Green，无按钮终态收敛）。
+#[allow(clippy::too_many_arguments)]
+pub fn done_capsule_card(
+    capsule_no: i64,
+    executor_name: &str,
+    project_name: Option<&str>,
+    branch: Option<&str>,
+    agent: Option<&str>,
+    summary: &str,
+    source_url: Option<&str>,
+) -> CardOut {
+    let mut meta = Vec::new();
+    if let Some(p) = project_name.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("项目：**{p}**"));
+    }
+    if let Some(b) = branch.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("分支：`{b}`"));
+    }
+    if let Some(a) = agent.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("Agent：`{a}`"));
+    }
+    let mut md = String::new();
+    if !meta.is_empty() {
+        md.push_str(&format!("<font color='grey'>{}</font>\n\n", meta.join(" · ")));
+    }
+    let body = summary.trim();
+    if body.is_empty() {
+        md.push_str("任务已完成，等待验收。");
+    } else {
+        md.push_str(body);
+    }
+    if let Some(url) = source_url.filter(|s| !s.trim().is_empty()) {
+        md.push_str(&format!("\n\n<font color='grey'>[查看飞书源记录]({url})</font>"));
+    }
+    CardOut {
+        title: Some(format!("已完成（待验收）· #H-{capsule_no} · {executor_name}")),
+        template: CardTemplate::Green,
+        markdown: md,
+        buttons: Vec::new(),
+        muted: false,
+    }
+}
+
+/// S7b：失败回执卡（Red，按钮：重试只读分析 / 释放回池）。
+pub fn failed_capsule_card(
+    capsule_no: i64,
+    executor_name: &str,
+    title: &str,
+    reason: &str,
+    retry_token: String,
+    return_pool_token: String,
+) -> CardOut {
+    let detail = if reason.trim().is_empty() {
+        "执行失败，请在 DevPulse 桌面端查看详细日志。"
+    } else {
+        reason.trim()
+    };
+    let md = format!("**{}**\n\n{detail}", truncate_title(title, 64));
+    CardOut {
+        title: Some(format!("执行失败 · #H-{capsule_no} · {executor_name}")),
+        template: CardTemplate::Red,
+        markdown: md,
+        buttons: vec![
+            CardButton { label: "重试只读分析".into(), style: ButtonStyle::Primary, token: retry_token },
+            CardButton { label: "释放回池".into(), style: ButtonStyle::Default, token: return_pool_token },
+        ],
+        muted: false,
+    }
+}
+
+/// S7c：已取消/已停止卡（Grey muted，无按钮终态收敛）。
+pub fn cancelled_capsule_card(
+    capsule_no: i64,
+    project_name: &str,
+    title: &str,
+    summary: &str,
+    actor_name: &str,
+) -> CardOut {
+    let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
+    let s = summary.trim();
+    if !s.is_empty() && s != title.trim() {
+        lines.push(truncate_title(s, 240));
+    }
+    lines.push(format!("<font color='grey'>已由 {actor_name} 取消</font>"));
+    CardOut {
+        title: Some(format!("已取消 · #H-{capsule_no} · {}", truncate_title(project_name, 24))),
+        template: CardTemplate::Grey,
+        markdown: lines.join("\n\n"),
+        buttons: Vec::new(),
+        muted: true,
     }
 }
 
@@ -520,5 +819,70 @@ mod tests {
         assert_eq!(resp["card"]["data"]["header"]["template"], "grey");
         assert!(resp["card"]["data"]["header"]["title"]["content"].as_str().unwrap().starts_with("任务已取消"));
         assert_eq!(resp["card"]["data"]["body"]["elements"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn builds_s1_to_s7_intake_lifecycle_cards_with_exact_colors_and_buttons() {
+        let place = ChatPlace { id: "oc_g".into(), kind: ChatKind::Group, name: None };
+        let s1 = pool_intake_card(
+            12,
+            "支付网关",
+            "结算页白屏",
+            "点击结算后接口 502",
+            "产品小美",
+            Some("https://acme.feishu.cn/base/App1"),
+            "hca_1".into(),
+            "hca_2".into(),
+            "hca_3".into(),
+        );
+        let j1 = build_card_value(&s1, &place);
+        assert_eq!(j1["header"]["template"], "blue");
+        assert!(j1["header"]["title"]["content"].as_str().unwrap().contains("待认领 · #H-12"));
+        assert_eq!(j1["body"]["elements"][1]["columns"].as_array().unwrap().len(), 3);
+
+        let s2 = directed_intake_card(
+            13,
+            "支付网关",
+            "小博",
+            false,
+            "导出报错",
+            "大表导出超时",
+            "产品小美",
+            None,
+            "hca_a1".into(),
+            "hca_a2".into(),
+            "hca_a3".into(),
+            "hca_a4".into(),
+        );
+        let j2 = build_card_value(&s2, &place);
+        assert_eq!(j2["header"]["template"], "blue");
+        assert!(j2["header"]["title"]["content"].as_str().unwrap().contains("待 @小博 接手 · #H-13"));
+        assert_eq!(j2["body"]["elements"][1]["columns"].as_array().unwrap().len(), 4);
+
+        let s3 = claimed_idle_card(12, "小博", "结算页白屏", "", None, "hca_s1".into(), "hca_s2".into(), "hca_s3".into());
+        assert_eq!(s3.buttons.len(), 3);
+
+        let s4 = analyzing_card(12, "小博", "结算页白屏", "分析中…", "hca_c".into(), "hca_r".into());
+        assert_eq!(s4.buttons.len(), 2);
+
+        let s5 = analysis_result_card_with_release(
+            "#H-12 结算页白屏",
+            Some("支付网关"),
+            Some("main"),
+            Some("codex"),
+            "定位完成",
+            false,
+            "hexec_1".into(),
+            Some("hca_rel".into()),
+            "hcan_1".into(),
+        );
+        assert_eq!(s5.buttons.len(), 3);
+        assert_eq!(s5.buttons[1].label, "释放回池");
+
+        let s7c = cancelled_capsule_card(12, "支付网关", "结算页白屏", "", "产品小美（飞书）");
+        let j7c = build_card_value(&s7c, &place);
+        assert_eq!(j7c["header"]["template"], "grey");
+        assert!(s7c.buttons.is_empty());
+        assert!(s7c.muted);
     }
 }

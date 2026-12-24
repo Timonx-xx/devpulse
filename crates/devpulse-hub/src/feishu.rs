@@ -232,6 +232,16 @@ pub fn ensure_feishu_intake_routing_migrations(conn: &Connection) -> rusqlite::R
          );
          CREATE INDEX IF NOT EXISTS idx_feishu_capsule_cards_mid ON feishu_capsule_cards(card_message_id);
          CREATE INDEX IF NOT EXISTS idx_feishu_capsule_cards_src ON feishu_capsule_cards(source_message_id);
+         CREATE TABLE IF NOT EXISTS feishu_capsule_card_tokens (
+           token               TEXT PRIMARY KEY,
+           capsule_id          TEXT NOT NULL REFERENCES capsules(id) ON DELETE CASCADE,
+           card_revision       INTEGER NOT NULL,
+           action_kind         TEXT NOT NULL,
+           consumed_at         INTEGER,
+           consumed_by_open_id TEXT,
+           created_at          INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_feishu_capsule_tokens_cap ON feishu_capsule_card_tokens(capsule_id, card_revision);
          CREATE TABLE IF NOT EXISTS hub_feishu_chat_projects (
            chat_id    TEXT PRIMARY KEY,
            project_id TEXT NOT NULL REFERENCES hub_projects(id) ON DELETE CASCADE,

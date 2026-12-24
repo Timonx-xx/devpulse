@@ -1393,7 +1393,7 @@ async fn get_capsule(
     let c = load_capsule_opts(&db, &id, &u, q.include_legacy.unwrap_or(false))?;
     let mut st = db.prepare(
         "SELECT e.id,
-                CASE WHEN e.user_id='feishu-sync' THEN '飞书源同步' ELSE COALESCE(u.display_name,'已注销成员') END,
+                COALESCE(NULLIF(e.actor_name, ''), CASE WHEN e.user_id='feishu-sync' THEN '飞书源同步' ELSE COALESCE(u.display_name,'已注销成员') END),
                 e.kind,e.body,e.created_at
          FROM capsule_events e LEFT JOIN users u ON u.id=e.user_id WHERE e.capsule_id=?1 ORDER BY e.created_at",
     )?;
