@@ -9,13 +9,18 @@
 1. **派活前必查磁盘余量**
    - 开工或派发编译/打包任务前，先执行 `df -h /` 检查根分区可用空间。
    - **警戒线**：可用空间 `< 30 GiB` 时暂停重构建，先清理已归档/已合并会话 worktree 的 `target/` 与旧缓存；`< 15 GiB` 时禁止任何本地编译。
-2. **MacMini 同时编译限流 2 路**
-   - 同一时刻 MacMini 上最多允许 **2 路** Rust/Tauri 编译任务并行（`ps aux | grep -E 'cargo|rustc'` 可查），避免多 worktree 并发吃满内存与磁盘 I/O。
+2. **MacMini 并发与优先级纪律**
+   - **同时编译限流 2 路**：同一时刻 MacMini 上最多允许 **2 路** Rust/Tauri 编译任务并行（`ps aux | grep -E 'cargo|rustc'` 可查），避免多 worktree 并发吃满内存与磁盘 I/O。
+   - **单路 Cargo 并行限 4**：MacMini 全局 `~/.cargo/config.toml` 配置 `[build] jobs = 4`（等效 `CARGO_BUILD_JOBS=4`），防止单路编译吃光全部 12 逻辑核。
+   - **Git 打包线程限 4**：MacMini 全局 `~/.gitconfig` 配置 `[pack] threads = 4`，避免 `git gc` / `repack` 在多 worktree 共享大 `.git` 时抢满 CPU。
+   - **本地低优先级包装**：本地确需执行 `cargo` 时，统一通过 `./scripts/cargo-lowprio.sh`（或软链 `~/.local/bin/cargo-lowprio`）以 `taskpolicy -c utility` + `nice -n 10` 运行；后台批量重构建可加 `DEVPULSE_CARGO_BG=1` 切换为 `taskpolicy -b`（纯后台/能效核 QoS）。
    - 常规改代码后的 `cargo clippy`、`cargo test`、前端 `pnpm test / build` **一律优先丢到 `ai-sandbox` 玩具机或 GitHub Actions**；MacMini 仅负责代码编辑、调度、UI 截图与必要的本地 macOS 打包。
-3. **`sccache` 共享编译缓存（跨 worktree 复用）**
+3. **`dev` / `test` 调试信息轻量化**
+   - 仓库根 `Cargo.toml` 已配置 `[profile.dev] debug = "line-tables-only"`（`[profile.test]` 自动继承），保留完整 panic/backtrace 文件行号与 `debug_assertions = true`（测试断言不受影响），同时显著缩小 DWARF 体积、降低链接内存峰值与磁盘写入；`[profile.release]` 独立不受影响。
+4. **`sccache` 共享编译缓存（跨 worktree 复用）**
    - 配合关闭 Cargo 增量编译（`incremental = false`），既显著提高跨 worktree 命中率，也避免每个 worktree 生成臃肿的 `target/debug/incremental/`。
    - 缓存上限强制写死在配置文件中，防止缓存无限膨胀。
-4. **会话完成即清 `target/`**
+5. **会话完成即清 `target/`**
    - 单个功能/修复会话收尾提交并通过验证后，**立即清理当前 worktree 的 `target/`**（`rm -rf target`），不要将 GB 级可再生构建产物遗留在历史 worktree 中。
 
 ---
@@ -40,9 +45,10 @@
   export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-20G}"
   exec /opt/homebrew/bin/sccache "$@"
   ```
-- Cargo 配置（`~/.cargo/config.toml`）：
+- Cargo 配置（`~/.cargo/config.toml`，修改前原文件已备份至 `~/.cargo/config.toml.bak-20261225`）：
   ```toml
   [build]
+  jobs = 4
   rustc-wrapper = "/Users/timonx/.local/bin/sccache-wrapper"
   incremental = false
 
@@ -50,8 +56,24 @@
   SCCACHE_DIR = "/Users/timonx/.cache/sccache"
   SCCACHE_CACHE_SIZE = "20G"
   ```
+- Git 全局打包线程配置（`~/.gitconfig`，原文件已备份至 `~/.gitconfig.bak-20261225`）：
+  ```ini
+  [pack]
+  	threads = 4
+  ```
+- 本地低优先级 Cargo 包装脚本：`./scripts/cargo-lowprio.sh`（本机亦可调用 `~/.local/bin/cargo-lowprio`）：
+  ```bash
+  # 默认温和降优（macOS: taskpolicy -c utility + nice -n 10；Linux: nice -n 10 + ionice -c 2 -n 7）
+  ./scripts/cargo-lowprio.sh check -p devpulse-core
 
-### `ai-sandbox` 玩具机（15 GiB 上限，纯用户级免 sudo）
+  # macOS 严格后台/能效核模式（不抢占交互 P 核）
+  DEVPULSE_CARGO_BG=1 ./scripts/cargo-lowprio.sh test -p devpulse-core
+
+  # 低内存保护模式（强制 jobs=1、codegen-units=1 并附带链接器省内存参数）
+  DEVPULSE_CARGO_LOW_MEM=1 ./scripts/cargo-lowprio.sh test -p devpulse-runner
+  ```
+
+### `ai-sandbox` 玩具机（2 核 / 8 GiB RAM · 15 GiB sccache 上限，纯用户级免 sudo）
 - 环境：`rustup`（stable + `clippy` + `rustfmt`）、`~/bin/sccache`、用户级 GNU GCC 工具链（`~/tools/c-toolchain` 软链至 `~/bin/{cc,gcc,ar,ld}`）、`pnpm`。
 - 配置文件：`~/.config/sccache/config`：
   ```toml
@@ -59,11 +81,15 @@
   dir = "/home/timonx/.cache/sccache"
   size = 16106127360
   ```
-- Cargo 配置（`~/.cargo/config.toml`）：
+- Cargo 配置（`~/.cargo/config.toml`，原文件已备份至 `~/.cargo/config.toml.bak-20261225`）：
   ```toml
   [build]
+  jobs = 2
   rustc-wrapper = "/home/timonx/bin/sccache"
   incremental = false
+
+  [profile.dev]
+  debug = "line-tables-only"
 
   [target.x86_64-unknown-linux-gnu]
   linker = "/home/timonx/bin/cc"
@@ -74,13 +100,20 @@
   CC = "/home/timonx/bin/cc"
   AR = "/home/timonx/bin/ar"
   ```
+- Git 全局打包线程：`~/.gitconfig` 设 `[pack] threads = 2`（匹配 2 核）。
+- 玩具机本地低优先级包装：`~/bin/cargo-lowprio`（与仓库 `scripts/cargo-lowprio.sh` 同源，默认 `nice -n 10` + `ionice -c 2 -n 7`，支持 `DEVPULSE_CARGO_LOW_MEM=1`）。
 - 随时查看命中率：`sccache --show-stats`（MacMini 上若在 Hermesh 会话内执行，用 `~/.local/bin/sccache-wrapper --show-stats`）。
+- 仓库 `.git` 大对象只读审计与空间治理参考：[git-blob-audit-2026-12-25.md](git-blob-audit-2026-12-25.md)。
 
 ---
 
 ## 3. 玩具机优先编译测试流水线（`scripts/sandbox-ci.sh`）
 
-脚本会自动检查 `ai-sandbox` 磁盘余量、用 `rsync` 同步当前工作树（含未提交改动，自动排除 `.git/`、`target/`、`node_modules/`、`*.key`、`.env`），在远端复用 `sccache` 跑完检查后回传逐阶段耗时、失败尾部日志、`sccache` 命中率与磁盘余量。
+脚本面向 `ai-sandbox`（2 核 / 8 GiB）内置四重防爆机保护：
+1. **串行排队锁（`flock`）**：远端使用 `~/.cache/devpulse-sandbox-ci.lock` 保证同一时刻仅跑 **1 个构建**，多 Agent/多 worktree 同时触发时自动排队并打印当前锁持有者（支持 `--lock-timeout <sec>` 与 `--no-wait`）。
+2. **后台低优先级**：所有 `cargo clippy` / `cargo test` / `pnpm` 阶段统一经 `nice -n 10`（可由 `--nice` 调整）与 `ionice -c 2 -n 7` 运行。
+3. **内存不足自适应降载**：编译前检测 `/proc/meminfo` 的 `MemAvailable`（默认阈值 `3072 MiB`，支持 `--low-mem-mb` 调整或 `--low-mem` 强制开启）。低于阈值时自动将 `jobs` 压到 `1`、导出 `CARGO_PROFILE_DEV_CODEGEN_UNITS=1` / `CARGO_PROFILE_TEST_CODEGEN_UNITS=1`，并按远端链接器类型追加低内存/单线程参数（`lld`/`mold` 加 `-Wl,--threads=1`；GNU `ld.bfd` 加 `-Wl,--no-keep-memory -Wl,--reduce-memory-overheads`；`gold` 加 `-Wl,--no-threads -Wl,--no-keep-memory`）。
+4. **轻量调试信息 + 共享 `sccache`**：配合仓库与玩具机 `debug = "line-tables-only"` 及 `sccache`，自动排除 `.git/`、`target/`、`node_modules/`、`*.key`、`.env`，并回传排锁耗时、低内存状态、逐阶段耗时、命中率与磁盘/内存余量。
 
 常用命令：
 ```bash
@@ -94,7 +127,11 @@
 # 3. 仅验证前端测试与构建
 ./scripts/sandbox-ci.sh --only-frontend
 
-# 4. 跑完后立刻清理远端本次工作区 target/（sccache 缓存保留）
+# 4. 强制低内存模式（jobs=1 + codegen-units=1 + 链接器省内存），或正忙时立即返回
+./scripts/sandbox-ci.sh -p devpulse-runner --only-rust --low-mem
+./scripts/sandbox-ci.sh -p devpulse-core --no-wait
+
+# 5. 跑完后立刻清理远端本次工作区 target/（sccache 缓存保留）
 ./scripts/sandbox-ci.sh --clean-target
 ```
 
