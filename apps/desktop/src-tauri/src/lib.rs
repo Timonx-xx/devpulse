@@ -1512,6 +1512,12 @@ async fn diff_stat(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<gi
 
 /// 悬停卡片用：要跑多条 git 命令，放到阻塞线程池，不占主线程。
 #[tauri::command]
+async fn task_report(st: State<'_, AppState>, id: String) -> CmdResult<git::TaskReport> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.task_report(&id).map_err(err)).await.map_err(err)?
+}
+
+#[tauri::command]
 async fn task_glance(st: State<'_, AppState>, id: String) -> CmdResult<Option<git::Glance>> {
     let engine = st.engine.clone();
     tauri::async_runtime::spawn_blocking(move || engine.glance(&id).map_err(err)).await.map_err(err)?
@@ -2800,6 +2806,7 @@ pub fn run() {
             list_tasks,
             task_briefs,
             task_glance,
+            task_report,
             turn_activity,
             task_detail,
             create_task,

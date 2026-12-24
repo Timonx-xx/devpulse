@@ -769,9 +769,31 @@ pub struct CommitInfo {
 /// 提交列表（拓扑序，含父提交，供前端绘制提交图）。`rev` 为空时取当前 HEAD、全部分支与标签；
 /// `sessions` 为假时略去会话分支。只看分支与标签，不含工具写在其他命名空间下的内部引用。
 pub fn log(repo: &Path, rev: Option<&str>, limit: usize, sessions: bool) -> Result<Vec<CommitInfo>> {
+    log_inner(repo, rev, limit, sessions, false)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskReport {
+    pub branch: Option<String>,
+    pub files: Vec<FileStat>,
+    pub commits: Vec<CommitInfo>,
+    pub truncated: bool,
+}
+
+pub fn task_report(repo: &Path, base: &str) -> Result<TaskReport> {
+    let mut commits = log_inner(repo, Some(&format!("{base}..HEAD")), 201, true, true)?;
+    let truncated = commits.len() > 200;
+    commits.truncate(200);
+    Ok(TaskReport { branch: current_branch(repo), files: diff_stat(repo, base)?, commits, truncated })
+}
+
+fn log_inner(repo: &Path, rev: Option<&str>, limit: usize, sessions: bool, no_merges: bool) -> Result<Vec<CommitInfo>> {
     let n = format!("-n{}", limit.clamp(1, 2000));
     let hide: Vec<(String, String)> = SESSION_PREFIXES.iter().map(|p| (format!("--exclude={p}*"), format!("--exclude=*/{p}*"))).collect();
     let mut args = vec!["log", "--topo-order", "--decorate-refs=refs/heads", "--decorate-refs=refs/remotes", "--decorate-refs=refs/tags", "--format=%H%x09%P%x09%an%x09%ct%x09%D%x09%s", &n];
+    if no_merges {
+        args.push("--no-merges");
+    }
     match rev {
         Some(r) if !r.is_empty() && !r.starts_with('-') => args.push(r),
         _ => {
@@ -1537,7 +1559,12 @@ mod tests {
         assert_eq!((g.files, g.additions, g.deletions, g.commits), (2, 3, 0, 0));
         assert_eq!((g.branch.as_deref(), g.last_commit.unwrap().subject.as_str()), (Some("devpulse/s1"), "init"));
 
+        assert!(task_report(&wt, &base).unwrap().commits.is_empty());
         commit_all(&wt, "feat: two").unwrap();
+        let report = task_report(&wt, &base).unwrap();
+        assert_eq!(report.commits.len(), 1);
+        assert_eq!(report.commits[0].subject, "feat: two");
+        assert_eq!(report.files.len(), 2);
         let g = glance(&wt, &base).unwrap();
         assert_eq!((g.files, g.additions, g.commits), (2, 3, 1), "提交后仍相对基线统计");
         assert_eq!(g.last_commit.unwrap().subject, "feat: two");

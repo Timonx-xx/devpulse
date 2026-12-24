@@ -118,3 +118,4 @@ date: 2026-12-23
 - 桌面发送团队胶囊时先写本机 meta，按空间与成员隔离，随 HubSyncScheduler 补发。POST /api/capsules 携带 request_id，Hub 在同一事务内保存成员请求回执、胶囊和通知。同键不同内容返回 409。Patch 附件与管理操作不排队。诊断包仅导出固定构建信息和连接统计。
 ### 桌面会话来源
 - 创建时将入口类别、可用的群名与发起人名写入本机 meta 的 `task_source:<task_id>`，随任务删除。仅 TaskDetail / TaskBrief 读取，不进入任务同步。飞书派活取 dispatch 或个人机器人消息，胶囊取 source_meta（需求批次优先），不从历史正文猜测姓名。
+- 桌面 task_report 仅在执行设备按改动面板有效基线统计工作区，含未提交文件，列出最近 200 条非合并提交。测试按已记录的命令退出状态统计。

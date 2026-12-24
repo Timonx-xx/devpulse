@@ -1,3 +1,4 @@
+import { SessionSummary } from "../components/SessionSummary";
 import { SessionInfo } from "../components/SessionInfo";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
@@ -85,6 +86,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
   useEffect(() => {
     const el = scroller.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
+    if (!el || typeof ResizeObserver === "undefined" || !el.firstElementChild) return;
+    const observer = new ResizeObserver(() => { if (stick.current) el.scrollTop = el.scrollHeight; });
+    observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
   }, [detail?.items.length, live, detail?.turns.length]);
 
   if (!detail || !session) return <div className="page"><Toolbar /><div className="center muted">加载中…</div></div>;
@@ -298,6 +303,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 usage={detail.usage.find((u) => u.turn_id === t.id)}
               />
             ))}
+            {deviceId === session.exec_device && !running && lastTurn && ["completed", "failed", "interrupted"].includes(lastTurn.status) &&
+              <SessionSummary key={task.id + lastTurn.id} detail={detail} tick={live.diffTick} />}
             {!foreign && detail.turns.length === 0 && <div className="empty"><span className="shimmer">准备工作区…</span></div>}
           </div>
         </div>

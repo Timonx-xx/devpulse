@@ -161,6 +161,7 @@ export interface TaskBrief {
   turn_status: Turn["status"] | null; started_at: number | null; ended_at: number | null; failure_message: string | null;
 }
 /** 任务工作区一瞥；commits 为基线之后的提交数，为 0 时 last_commit 是基线侧提交。 */
+export interface TaskReport { branch: string | null; files: FileStat[]; commits: CommitInfo[]; truncated: boolean }
 export interface TaskGlance { branch: string | null; files: number; additions: number; deletions: number; commits: number; last_commit: CommitInfo | null }
 /** 一个回合的 Token；cached 含在 input 内，reasoning 含在 output 内；last_context/peak_context 为单次调用上下文占用（仅账单展示，不做闸门）。 */
 export interface TurnUsage {
@@ -1518,6 +1519,7 @@ export const api = {
   scaffoldDocs: (id: string) => invoke<string[]>("scaffold_docs", { id }),
   listTasks: () => invoke<Task[]>("list_tasks"),
   taskBriefs: () => invoke<TaskBrief[]>("task_briefs"),
+  taskReport: (id: string) => invoke<TaskReport>("task_report", { id }),
   taskGlance: (id: string) => invoke<TaskGlance | null>("task_glance", { id }),
   turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),

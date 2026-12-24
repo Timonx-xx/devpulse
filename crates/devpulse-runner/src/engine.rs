@@ -3797,6 +3797,12 @@ impl Engine {
         Ok((cwd_path, effective))
     }
 
+    pub fn task_report(&self, task_id: &str) -> Result<git::TaskReport> {
+        lock(&self.store).ensure_local_exec(task_id)?;
+        let (cwd, base) = self.session_cwd_base(task_id)?;
+        Ok(git::task_report(&cwd, &base)?)
+    }
+
     pub fn diff_stat(&self, task_id: &str) -> Result<Vec<git::FileStat>> {
         let (cwd, base) = self.session_cwd_base(task_id)?;
         Ok(git::diff_stat(&cwd, &base)?)

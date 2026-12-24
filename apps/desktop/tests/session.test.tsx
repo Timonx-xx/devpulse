@@ -23,3 +23,13 @@ test("飞书来源只展示结构化姓名，缺失时不从正文补人名", ()
   expect(capsuleSource({source_meta:{req_batch_id:"r"},source_kind:"feishu_record"} as CapsuleItem).kind).toBe("requirement");
   expect(capsuleSource({from_name:"小陈"} as CapsuleItem).kind).toBe("capsule");
 });
+
+import { ReportFiles, testRuns } from "../src/components/SessionSummary";
+import type { TurnItem } from "../src/api";
+test("文件统计含二进制，测试命令区分失败与不明结果", () => {
+  const html = renderToStaticMarkup(<ReportFiles report={{ branch:"main", commits:[], truncated:false,
+    files:[{path:"a.rs", status:"M", additions:12,deletions:2,binary:false},{path:"b.png", status:"A", additions:0,deletions:0,binary:true}] }} />);
+  for (const text of ["2 个文件", "+12", "−2", "a.rs", "b.png", "二进制"]) expect(html).toContain(text);
+  expect(testRuns(["/bin/zsh -lc 'cargo test'", "cd ui && pnpm test", "echo pytest", "go test ./... | tail"].map((command,i) =>
+    ({ kind:"command", payload:{command, exitCode:i} } as TurnItem)))).toBe("通过 1 · 失败 1 · 未知 1");
+});
