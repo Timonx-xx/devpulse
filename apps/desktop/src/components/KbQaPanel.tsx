@@ -73,6 +73,7 @@ export function KbQaPanel({
   projectId,
   projectName,
   extraProjectIds = [],
+  envKey = null,
   entries = [],
   currentEntry,
   focusTick,
@@ -82,12 +83,14 @@ export function KbQaPanel({
   projectId: string;
   projectName: string;
   extraProjectIds?: string[];
+  envKey?: string | null;
   entries?: KbEntry[];
   currentEntry?: KbEntry;
   focusTick?: number;
   onSelectDoc: (path: string) => void;
   onClose: () => void;
 }) {
+  const scopeKey = envKey ? `${projectId}@${envKey}` : projectId;
   const settings = useStore((s) => s.settings);
   const { models } = useModels();
   const [agents, setAgents] = useState<QaAgentInfo[]>(agentsCache ?? []);
@@ -104,7 +107,7 @@ export function KbQaPanel({
   const [suppressAuto, setSuppressAuto] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
-  const [messages, setMessages] = useState<QaMessage[]>(() => historyByProject.get(projectId) ?? []);
+  const [messages, setMessages] = useState<QaMessage[]>(() => historyByProject.get(scopeKey) ?? []);
   const [activeQaId, setActiveQaId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
@@ -121,12 +124,12 @@ export function KbQaPanel({
   }, [activeQaId]);
 
   useEffect(() => {
-    historyByProject.set(projectId, messages);
-  }, [projectId, messages]);
+    historyByProject.set(scopeKey, messages);
+  }, [scopeKey, messages]);
 
-  // 切换项目时：停止旧项目未完成的流式问答，重置附带编辑状态并切换历史
+  // 切换项目或环境时：停止旧上下文未完成的流式问答，重置附带编辑状态并切换历史
   useEffect(() => {
-    setMessages(historyByProject.get(projectId) ?? []);
+    setMessages(historyByProject.get(scopeKey) ?? []);
     setPreview(null);
     previewQueryRef.current = "";
     setExcludedPaths(new Set());
@@ -141,7 +144,7 @@ export function KbQaPanel({
         activeQaRef.current = null;
       }
     };
-  }, [projectId]);
+  }, [scopeKey]);
 
   // 点击外部或按 Escape 关闭文档选择器
   useEffect(() => {
@@ -221,7 +224,7 @@ export function KbQaPanel({
         cur.model = ev.model;
         cur.citations = ev.citations;
         cur.totalEntries = ev.total_entries;
-        if (ev.thread_id) threadByProject.set(projectId, ev.thread_id);
+        if (ev.thread_id) threadByProject.set(scopeKey, ev.thread_id);
         break;
       case "status":
         cur.statusText = ev.text;
@@ -290,7 +293,7 @@ export function KbQaPanel({
     const q = question.trim() || "项目概览";
     const t = setTimeout(() => {
       api
-        .kbQaPreview(projectId, q, focusPath, extraProjectIds.length ? extraProjectIds : undefined)
+        .kbQaPreview(projectId, q, focusPath, extraProjectIds.length ? extraProjectIds : undefined, envKey)
         .then((ctx) => {
           if (off) return;
           previewQueryRef.current = question.trim();
@@ -302,7 +305,7 @@ export function KbQaPanel({
       off = true;
       clearTimeout(t);
     };
-  }, [projectId, question, focusPath, entries.length, extraKey]);
+  }, [projectId, question, focusPath, entries.length, extraKey, envKey]);
 
   // 发送前可编辑的最终附带文档清单（默认推荐 - 用户删除 + 用户手动勾选）
   const entryByPath = useMemo(() => new Map(entries.map((e) => [e.path, e])), [entries]);
@@ -522,6 +525,7 @@ export function KbQaPanel({
       const res = await api.kbQaAsk({
         project_id: projectId,
         extra_project_ids: extraProjectIds.length ? extraProjectIds : undefined,
+        env_key: envKey,
         agent,
         model: chosenModel,
         effort: chosenEffort,
@@ -530,10 +534,10 @@ export function KbQaPanel({
         selected_paths: selectedPaths,
         manual_paths: manualPaths,
         history,
-        thread_id: agent === "codex" && !isAttachmentEdited ? (threadByProject.get(projectId) ?? null) : null,
+        thread_id: agent === "codex" && !isAttachmentEdited ? (threadByProject.get(scopeKey) ?? null) : null,
       });
       if (res.thread_id) {
-        threadByProject.set(projectId, res.thread_id);
+        threadByProject.set(scopeKey, res.thread_id);
       }
       setActiveQaId(res.qa_id);
       setMessages((prev) => {
@@ -588,20 +592,20 @@ export function KbQaPanel({
   const clear = () => {
     if (isStreaming) stop();
     setMessages([]);
-    historyByProject.delete(projectId);
-    threadByProject.delete(projectId);
+    historyByProject.delete(scopeKey);
+    threadByProject.delete(scopeKey);
   };
 
   const changeAgent = (next: string) => {
     setAgent(next);
     localStorage.setItem("dp.kbQaAgent", next);
-    threadByProject.delete(projectId);
+    threadByProject.delete(scopeKey);
   };
 
   const changeModel = (next: ModelChoice) => {
     setModelChoice(next);
     localStorage.setItem("dp.kbQaModel", JSON.stringify(next));
-    threadByProject.delete(projectId);
+    threadByProject.delete(scopeKey);
   };
 
   const agentOptions = agents.map((a) => ({

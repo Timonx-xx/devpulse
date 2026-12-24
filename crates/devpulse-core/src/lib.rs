@@ -15,6 +15,7 @@ pub mod ids;
 pub mod model;
 pub mod remote;
 pub mod requirements;
+pub mod sanitize;
 pub mod store;
 pub mod sync;
 

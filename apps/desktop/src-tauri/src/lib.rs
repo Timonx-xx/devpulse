@@ -462,33 +462,54 @@ fn project_root(st: &AppState, id: &str) -> CmdResult<PathBuf> {
     resolve_project_checkout(&store(st), id)
 }
 
-/// 解析某项目对应的本机路径（可选，免仓库团队项目为 None）与团队共享知识库 / 飞书镜像 / Apifox 叠加层。
+/// 解析某项目对应的本机路径（可选，免仓库团队项目为 None）与团队共享知识库 / 飞书镜像 / Apifox 叠加层（支持 `env_key` 环境隔离）。
 pub(crate) fn kb_context_for_project(
     st: &AppState,
     id: &str,
     extra_project_ids: &[String],
 ) -> CmdResult<(Option<PathBuf>, Vec<knowledge::KbOverlay>, PathBuf, String)> {
+    kb_context_for_project_env(st, id, extra_project_ids, None)
+}
+
+pub(crate) fn kb_context_for_project_env(
+    st: &AppState,
+    id: &str,
+    extra_project_ids: &[String],
+    env_key: Option<&str>,
+) -> CmdResult<(Option<PathBuf>, Vec<knowledge::KbOverlay>, PathBuf, String)> {
     let s = store(st);
-    let ctx = knowledge::context_for_project(&st.engine.data_dir(), &s, id, extra_project_ids)?;
+    let ctx = knowledge::context_for_project_env(&st.engine.data_dir(), &s, id, extra_project_ids, env_key)?;
     Ok((ctx.local_root, ctx.overlays, ctx.cwd, ctx.project_name))
 }
 
 #[tauri::command]
-async fn project_docs(st: State<'_, AppState>, id: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<project::DocsState> {
+async fn project_docs(
+    st: State<'_, AppState>,
+    id: String,
+    extra_project_ids: Option<Vec<String>>,
+    env_key: Option<String>,
+) -> CmdResult<project::DocsState> {
     let extras = extra_project_ids.unwrap_or_default();
-    let key = kb_cache::normalize_key(&id, &extras);
+    let key = kb_cache::normalize_key(&id, &extras, env_key.as_deref());
     if let Some(snap) = st.kb_cache.get_snapshot(&key) {
         return Ok(snap.docs);
     }
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &extras)?;
+    let (local_root, overlays, _, _) = kb_context_for_project_env(&st, &id, &extras, env_key.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || Ok(knowledge::docs_state_with_overlays(local_root.as_deref(), &overlays)))
         .await
         .map_err(err)?
 }
 
 #[tauri::command]
-async fn read_doc(st: State<'_, AppState>, id: String, path: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<String> {
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+async fn read_doc(
+    st: State<'_, AppState>,
+    id: String,
+    path: String,
+    extra_project_ids: Option<Vec<String>>,
+    env_key: Option<String>,
+) -> CmdResult<String> {
+    let (local_root, overlays, _, _) =
+        kb_context_for_project_env(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]), env_key.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || knowledge::read_doc_with_overlays(local_root.as_deref(), &overlays, &path))
         .await
         .map_err(err)?
@@ -537,11 +558,12 @@ async fn kb_snapshot(
     id: String,
     extra_project_ids: Option<Vec<String>>,
     refresh: Option<bool>,
+    env_key: Option<String>,
 ) -> CmdResult<kb_cache::KbSnapshotResponse> {
     let extras = extra_project_ids.unwrap_or_default();
-    let key = kb_cache::normalize_key(&id, &extras);
+    let key = kb_cache::normalize_key(&id, &extras, env_key.as_deref());
     let force_refresh = refresh.unwrap_or(false);
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &key.1)?;
+    let (local_root, overlays, _, _) = kb_context_for_project_env(&st, &id, &key.1, key.2.as_deref())?;
 
     if let Some(hit) = st.kb_cache.get_snapshot(&key) {
         let expired = devpulse_core::ids::now_ms().saturating_sub(hit.updated_at) > kb_cache::SNAPSHOT_TTL_MS;
@@ -607,15 +629,20 @@ async fn kb_snapshot(
 }
 
 #[tauri::command]
-async fn kb_list(st: State<'_, AppState>, id: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<Vec<knowledge::Entry>> {
+async fn kb_list(
+    st: State<'_, AppState>,
+    id: String,
+    extra_project_ids: Option<Vec<String>>,
+    env_key: Option<String>,
+) -> CmdResult<Vec<knowledge::Entry>> {
     let extras = extra_project_ids.unwrap_or_default();
-    let key = kb_cache::normalize_key(&id, &extras);
+    let key = kb_cache::normalize_key(&id, &extras, env_key.as_deref());
     if let Some(snap) = st.kb_cache.get_snapshot(&key)
         && snap.freshness_ready
     {
         return Ok(snap.entries);
     }
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &key.1)?;
+    let (local_root, overlays, _, _) = kb_context_for_project_env(&st, &id, &key.1, key.2.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || Ok(knowledge::list_with_overlays(local_root.as_deref(), &overlays)))
         .await
         .map_err(err)?
@@ -624,12 +651,12 @@ async fn kb_list(st: State<'_, AppState>, id: String, extra_project_ids: Option<
 /// 知识库健康度：优先复用内存缓存条目快速统计（避免大项目重复读盘与 git diff），
 /// 保鲜度尚未就绪时先返回已有统计并在后台分批推进。
 #[tauri::command]
-async fn kb_health(app: tauri::AppHandle, st: State<'_, AppState>, id: String) -> CmdResult<kb_health_stats::KbHealth> {
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &[])?;
+async fn kb_health(app: tauri::AppHandle, st: State<'_, AppState>, id: String, env_key: Option<String>) -> CmdResult<kb_health_stats::KbHealth> {
+    let (local_root, overlays, _, _) = kb_context_for_project_env(&st, &id, &[], env_key.as_deref())?;
     let uses = store(&st).kb_doc_uses(&id).map_err(err)?;
     let saved = load_saved_history_ends(&st, &id);
     let limit = st.engine.knowledge_budget().l0_max_tokens;
-    let key = kb_cache::normalize_key(&id, &[]);
+    let key = kb_cache::normalize_key(&id, &[], env_key.as_deref());
 
     let snap = match st.kb_cache.get_snapshot(&key) {
         Some(existing) => {
@@ -699,8 +726,15 @@ async fn kb_health(app: tauri::AppHandle, st: State<'_, AppState>, id: String) -
 }
 
 #[tauri::command]
-async fn kb_search(st: State<'_, AppState>, id: String, query: String, extra_project_ids: Option<Vec<String>>) -> CmdResult<Vec<knowledge::Hit>> {
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+async fn kb_search(
+    st: State<'_, AppState>,
+    id: String,
+    query: String,
+    extra_project_ids: Option<Vec<String>>,
+    env_key: Option<String>,
+) -> CmdResult<Vec<knowledge::Hit>> {
+    let (local_root, overlays, _, _) =
+        kb_context_for_project_env(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]), env_key.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || Ok(knowledge::search_with_overlays(local_root.as_deref(), &overlays, &query)))
         .await
         .map_err(err)?
@@ -708,8 +742,8 @@ async fn kb_search(st: State<'_, AppState>, id: String, query: String, extra_pro
 
 /// 预览：按这段描述派活会附带哪些条目（融合本机 + 团队公共规范 + 共享镜像）。
 #[tauri::command]
-async fn kb_match(st: State<'_, AppState>, id: String, prompt: String) -> CmdResult<Vec<knowledge::Entry>> {
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &[])?;
+async fn kb_match(st: State<'_, AppState>, id: String, prompt: String, env_key: Option<String>) -> CmdResult<Vec<knowledge::Entry>> {
+    let (local_root, overlays, _, _) = kb_context_for_project_env(&st, &id, &[], env_key.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || Ok(knowledge::relevant_with_overlays(local_root.as_deref(), &overlays, &prompt, 6)))
         .await
         .map_err(err)?
@@ -883,6 +917,8 @@ struct KbQaAskReq {
     project_id: String,
     #[serde(default)]
     extra_project_ids: Vec<String>,
+    #[serde(default)]
+    env_key: Option<String>,
     agent: String,
     #[serde(default)]
     model: Option<String>,
@@ -913,8 +949,10 @@ async fn kb_qa_preview(
     question: String,
     focus_path: Option<String>,
     extra_project_ids: Option<Vec<String>>,
+    env_key: Option<String>,
 ) -> CmdResult<knowledge::QaContext> {
-    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]))?;
+    let (local_root, overlays, _, _) =
+        kb_context_for_project_env(&st, &id, extra_project_ids.as_deref().unwrap_or(&[]), env_key.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
         Ok(knowledge::retrieve_for_qa_with_overlays(
             local_root.as_deref(),
@@ -936,7 +974,7 @@ async fn kb_qa_ask(
     req: KbQaAskReq,
 ) -> CmdResult<kb_qa::KbQaStartResult> {
     let (local_root, overlays, cwd, project_name) =
-        kb_context_for_project(&st, &req.project_id, &req.extra_project_ids)?;
+        kb_context_for_project_env(&st, &req.project_id, &req.extra_project_ids, req.env_key.as_deref())?;
     let emit: kb_qa::QaEmit = Arc::new(move |ev: kb_qa::KbQaEvent| {
         let _ = app.emit("dp-kb-qa", ev);
     });
@@ -2133,8 +2171,16 @@ fn hub_stream_status(st: State<'_, AppState>) -> Vec<hub::HubStreamStatus> {
 }
 
 #[tauri::command]
-async fn hub_kb_pull(st: State<'_, AppState>, space_id: String, hub_project_id: Option<String>) -> CmdResult<Value> {
-    let res = st.hub.pull_space_kb(&st.engine, &space_id, hub_project_id.as_deref()).await?;
+async fn hub_kb_pull(
+    st: State<'_, AppState>,
+    space_id: String,
+    hub_project_id: Option<String>,
+    env_key: Option<String>,
+) -> CmdResult<Value> {
+    let res = st
+        .hub
+        .pull_space_kb(&st.engine, &space_id, hub_project_id.as_deref(), env_key.as_deref())
+        .await?;
     if res.get("changed").and_then(Value::as_u64).unwrap_or(0) > 0 {
         st.kb_cache.invalidate_all();
     }
@@ -2142,10 +2188,31 @@ async fn hub_kb_pull(st: State<'_, AppState>, space_id: String, hub_project_id: 
 }
 
 #[tauri::command]
-async fn hub_kb_push(st: State<'_, AppState>, project_id: String) -> CmdResult<Value> {
-    let res = st.hub.push_project_kb(&st.engine, &project_id).await?;
+async fn hub_kb_push(
+    st: State<'_, AppState>,
+    project_id: String,
+    env_key: Option<String>,
+    force_reset: Option<bool>,
+) -> CmdResult<Value> {
+    let res = st
+        .hub
+        .push_project_kb(&st.engine, &project_id, env_key.as_deref(), force_reset.unwrap_or(false))
+        .await?;
     st.kb_cache.invalidate_project(&project_id);
     Ok(res)
+}
+
+#[tauri::command]
+async fn hub_project_envs_guess(st: State<'_, AppState>, project_id: String) -> CmdResult<Value> {
+    st.hub.guess_project_envs(&st.engine, &project_id).await
+}
+
+#[tauri::command]
+async fn hub_project_local_branches(st: State<'_, AppState>, project_id: String) -> CmdResult<Vec<String>> {
+    let root = project_root(&st, &project_id)?;
+    tauri::async_runtime::spawn_blocking(move || git::list_remote_branches(&root).map_err(err))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
@@ -2710,6 +2777,8 @@ pub fn run() {
             hub_stream_status,
             hub_kb_pull,
             hub_kb_push,
+            hub_project_envs_guess,
+            hub_project_local_branches,
             hub_state,
             hub_auth,
             hub_logout,

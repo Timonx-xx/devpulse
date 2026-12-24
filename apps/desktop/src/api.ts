@@ -67,6 +67,7 @@ export interface KbFreshnessUpdate {
 export interface KbProgressEvent {
   project_id: string;
   extra_project_ids: string[];
+  env_key?: string | null;
   stage: "indexed" | "freshness" | "done" | "error";
   processed: number;
   total: number;
@@ -253,6 +254,32 @@ export interface HubKbSyncReport {
   unchanged: number;
   pruned: number;
   blocked_sensitive: string[];
+  envs?: { env_key: string; branch_name: string; head_commit: string; status: string }[];
+  skipped_non_ff?: { env_key: string; branch_name: string; expected_head?: string | null; reason: string }[];
+}
+export interface HubProjectEnv {
+  project_id: string;
+  env_key: string;
+  label: string;
+  branch_name: string;
+  state: "candidate" | "active";
+  is_default: boolean;
+  mapping_version: number;
+  sync_seq: number;
+  sort_order: number;
+  head_commit: string | null;
+  head_commit_at: number | null;
+  doc_count: number;
+  last_synced_at: number | null;
+  last_synced_by: string | null;
+  updated_at: number;
+}
+export interface HubProjectEnvsResponse {
+  project_id: string;
+  default_env_key: string;
+  can_manage: boolean;
+  active_envs: HubProjectEnv[];
+  candidate_envs: HubProjectEnv[];
 }
 export interface HubStreamStatus {
   space_id: string;
@@ -298,6 +325,8 @@ export interface HubProject {
   my_role: "maintainer" | "developer" | null;
   is_member: boolean;
   member_count: number;
+  default_env_key?: string;
+  active_env_count?: number;
 }
 export interface HubProjectMember {
   user_id: string;
@@ -1266,19 +1295,20 @@ export const api = {
   bindProjectPath: (projectId: string, path: string) => invoke<ProjectView>("bind_project_path", { projectId, path }),
   unbindProjectPath: (projectId: string) => invoke<ProjectView>("unbind_project_path", { projectId }),
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
-  projectDocs: (id: string, extraProjectIds?: string[]) =>
-    invoke<DocsState>("project_docs", { id, extraProjectIds: extraProjectIds ?? null }),
-  readDoc: (id: string, path: string, extraProjectIds?: string[]) =>
-    invoke<string>("read_doc", { id, path, extraProjectIds: extraProjectIds ?? null }),
+  projectDocs: (id: string, extraProjectIds?: string[], envKey?: string | null) =>
+    invoke<DocsState>("project_docs", { id, extraProjectIds: extraProjectIds ?? null, envKey: envKey ?? null }),
+  readDoc: (id: string, path: string, extraProjectIds?: string[], envKey?: string | null) =>
+    invoke<string>("read_doc", { id, path, extraProjectIds: extraProjectIds ?? null, envKey: envKey ?? null }),
   kbApifox: (id: string, project: string | null) => invoke<number>("kb_apifox", { id, project }),
-  kbSnapshot: (id: string, extraProjectIds?: string[], refresh = false) =>
-    invoke<KbSnapshot>("kb_snapshot", { id, extraProjectIds: extraProjectIds ?? null, refresh }),
-  kbList: (id: string, extraProjectIds?: string[]) =>
-    invoke<KbEntry[]>("kb_list", { id, extraProjectIds: extraProjectIds ?? null }),
-  kbHealth: (id: string) => invoke<KbHealth>("kb_health", { id }),
-  kbSearch: (id: string, query: string, extraProjectIds?: string[]) =>
-    invoke<KbHit[]>("kb_search", { id, query, extraProjectIds: extraProjectIds ?? null }),
-  kbMatch: (id: string, prompt: string) => invoke<KbEntry[]>("kb_match", { id, prompt }),
+  kbSnapshot: (id: string, extraProjectIds?: string[], refresh = false, envKey?: string | null) =>
+    invoke<KbSnapshot>("kb_snapshot", { id, extraProjectIds: extraProjectIds ?? null, refresh, envKey: envKey ?? null }),
+  kbList: (id: string, extraProjectIds?: string[], envKey?: string | null) =>
+    invoke<KbEntry[]>("kb_list", { id, extraProjectIds: extraProjectIds ?? null, envKey: envKey ?? null }),
+  kbHealth: (id: string, envKey?: string | null) => invoke<KbHealth>("kb_health", { id, envKey: envKey ?? null }),
+  kbSearch: (id: string, query: string, extraProjectIds?: string[], envKey?: string | null) =>
+    invoke<KbHit[]>("kb_search", { id, query, extraProjectIds: extraProjectIds ?? null, envKey: envKey ?? null }),
+  kbMatch: (id: string, prompt: string, envKey?: string | null) =>
+    invoke<KbEntry[]>("kb_match", { id, prompt, envKey: envKey ?? null }),
   kbPlan: (
     id: string,
     prompt: string,
@@ -1314,10 +1344,16 @@ export const api = {
   kbMeta: (id: string, path: string, m: { category: string; tags: string[]; covers: string[] }) => invoke<void>("kb_meta", { id, path, ...m }),
   kbVerify: (id: string, path: string) => invoke<void>("kb_verify", { id, path }),
   kbQaAgents: () => invoke<QaAgentInfo[]>("kb_qa_agents"),
-  kbQaPreview: (id: string, question: string, focusPath?: string | null, extraProjectIds?: string[]) =>
-    invoke<KbQaContext>("kb_qa_preview", { id, question, focusPath: focusPath ?? null, extraProjectIds: extraProjectIds ?? null }),
+  kbQaPreview: (id: string, question: string, focusPath?: string | null, extraProjectIds?: string[], envKey?: string | null) =>
+    invoke<KbQaContext>("kb_qa_preview", {
+      id,
+      question,
+      focusPath: focusPath ?? null,
+      extraProjectIds: extraProjectIds ?? null,
+      envKey: envKey ?? null,
+    }),
   kbQaAsk: (req: {
-    project_id: string; extra_project_ids?: string[]; agent: string; model?: string | null; effort?: string | null;
+    project_id: string; extra_project_ids?: string[]; env_key?: string | null; agent: string; model?: string | null; effort?: string | null;
     question: string; focus_path?: string | null;
     selected_paths?: string[] | null; manual_paths?: string[];
     history?: { question: string; answer: string }[];
@@ -1484,10 +1520,22 @@ export const api = {
   syncCompactNow: () => invoke<CompactReport>("sync_compact_now"),
   hubSpaces: () => invoke<HubSpaceState[]>("hub_spaces"),
   hubStreamStatus: () => invoke<HubStreamStatus[]>("hub_stream_status"),
-  hubKbPull: (spaceId: string, hubProjectId?: string | null) =>
-    invoke<{ ok?: boolean; pulled: number; changed?: number }>("hub_kb_pull", { spaceId, hubProjectId: hubProjectId ?? null }),
-  hubKbPush: (projectId: string) =>
-    invoke<{ ok: boolean; report: HubKbSyncReport }>("hub_kb_push", { projectId }),
+  hubKbPull: (spaceId: string, hubProjectId?: string | null, envKey?: string | null) =>
+    invoke<{ ok?: boolean; pulled: number; changed?: number }>("hub_kb_pull", {
+      spaceId,
+      hubProjectId: hubProjectId ?? null,
+      envKey: envKey ?? null,
+    }),
+  hubKbPush: (projectId: string, envKey?: string | null, forceReset = false) =>
+    invoke<{ ok: boolean; report: HubKbSyncReport }>("hub_kb_push", {
+      projectId,
+      envKey: envKey ?? null,
+      forceReset,
+    }),
+  hubProjectEnvsGuess: (projectId: string) =>
+    invoke<HubProjectEnvsResponse>("hub_project_envs_guess", { projectId }),
+  hubProjectLocalBranches: (projectId: string) =>
+    invoke<string[]>("hub_project_local_branches", { projectId }),
   hubState: (spaceId?: string | null) => invoke<HubState>("hub_state", { spaceId: spaceId ?? null }),
   hubAuth: (url: string, kind: string, body: Record<string, unknown>) =>
     invoke<HubSpaceState>("hub_auth", { url, kind, body }),

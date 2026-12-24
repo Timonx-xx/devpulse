@@ -17,9 +17,16 @@ use tauri::Emitter;
 pub const FRESHNESS_BATCH_SIZE: usize = 64;
 pub const SNAPSHOT_TTL_MS: i64 = 30_000;
 
-pub type CacheKey = (String, Vec<String>);
+pub type CacheKey = (String, Vec<String>, Option<String>);
 
-pub fn normalize_key(project_id: &str, extra_project_ids: &[String]) -> CacheKey {
+pub fn normalize_env_key(env_key: Option<&str>) -> Option<String> {
+    env_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+pub fn normalize_key(project_id: &str, extra_project_ids: &[String], env_key: Option<&str>) -> CacheKey {
     let mut extras: Vec<String> = extra_project_ids
         .iter()
         .map(|s| s.trim().to_string())
@@ -27,7 +34,7 @@ pub fn normalize_key(project_id: &str, extra_project_ids: &[String]) -> CacheKey
         .collect();
     extras.sort();
     extras.dedup();
-    (project_id.to_string(), extras)
+    (project_id.to_string(), extras, normalize_env_key(env_key))
 }
 
 #[derive(Clone)]
@@ -68,6 +75,8 @@ pub struct KbFreshnessUpdate {
 pub struct KbProgressEvent {
     pub project_id: String,
     pub extra_project_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_key: Option<String>,
     /// `"indexed"` | `"freshness"` | `"done"` | `"error"`
     pub stage: String,
     pub processed: usize,
@@ -148,7 +157,7 @@ impl KbCache {
         };
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.snapshots.insert(key.clone(), snap.clone());
-        if key.1.is_empty() {
+        if key.1.is_empty() && key.2.is_none() {
             g.health.remove(&key.0);
         }
         snap
@@ -212,7 +221,7 @@ impl KbCache {
             snap.freshness_ready = done;
             snap.rev = self.next_seq();
             snap.updated_at = now_ms();
-            if key.1.is_empty() {
+            if key.1.is_empty() && key.2.is_none() {
                 g.health.remove(&key.0);
             }
         }
@@ -239,7 +248,7 @@ impl KbCache {
             .snapshots
             .keys()
             .chain(g.in_flight.keys())
-            .filter(|(pid, extras)| pid == project_id || extras.iter().any(|x| x == project_id))
+            .filter(|(pid, extras, _)| pid == project_id || extras.iter().any(|x| x == project_id))
             .cloned()
             .collect();
         for k in keys {
@@ -305,6 +314,7 @@ pub fn spawn_background_refresh(
                     KbProgressEvent {
                         project_id: key_bg.0.clone(),
                         extra_project_ids: key_bg.1.clone(),
+                        env_key: key_bg.2.clone(),
                         stage: "indexed".into(),
                         processed: if ready { total } else { 0 },
                         total,
@@ -347,6 +357,7 @@ pub fn spawn_background_refresh(
                         KbProgressEvent {
                             project_id: key_bg.0.clone(),
                             extra_project_ids: key_bg.1.clone(),
+                            env_key: key_bg.2.clone(),
                             stage: "freshness".into(),
                             processed,
                             total,
@@ -367,6 +378,7 @@ pub fn spawn_background_refresh(
                     KbProgressEvent {
                         project_id: key_bg.0.clone(),
                         extra_project_ids: key_bg.1.clone(),
+                        env_key: key_bg.2.clone(),
                         stage: "done".into(),
                         processed: total,
                         total,
@@ -402,11 +414,11 @@ mod tests {
     #[test]
     fn cache_applies_batched_freshness_and_invalidates_health() {
         let cache = KbCache::new();
-        let key = normalize_key("p1", &["p2".into(), "p1".into(), "p2".into()]);
-        assert_eq!(key, ("p1".into(), vec!["p2".into()]));
+        let key = normalize_key("p1", &["p2".into(), "p1".into(), "p2".into()], Some("Prod"));
+        assert_eq!(key, ("p1".into(), vec!["p2".into()], Some("prod".into())));
 
         let (dir, docs, entries) = sample_snapshot();
-        let base_key = normalize_key("p1", &[]);
+        let base_key = normalize_key("p1", &[], None);
         let snap = cache.put_snapshot(&base_key, docs, entries, false, 0, 1);
         let h = kb_health_stats::compute_from_entries(None, &snap.entries, None, None, &HashMap::new(), 2500);
         cache.put_health("p1", snap.rev, h);
@@ -445,8 +457,8 @@ mod tests {
     fn invalidate_project_clears_primary_and_extra_snapshots() {
         let cache = KbCache::new();
         let (dir, docs, _) = sample_snapshot();
-        let k1 = normalize_key("p1", &[]);
-        let k2 = normalize_key("p2", &["p1".into()]);
+        let k1 = normalize_key("p1", &[], Some("prod"));
+        let k2 = normalize_key("p2", &["p1".into()], None);
         cache.put_snapshot(&k1, docs.clone(), vec![], true, 0, 0);
         cache.put_snapshot(&k2, docs, vec![], true, 0, 0);
         cache.invalidate_project("p1");

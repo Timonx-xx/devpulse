@@ -16,6 +16,7 @@ mod stream;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
@@ -85,9 +86,47 @@ const TOKEN_TTL: i64 = 30 * 86_400_000;
 const LOGIN_WINDOW: i64 = 60_000;
 const ONLINE_WINDOW_MS: i64 = 90_000;
 
+const READ_POOL_SIZE: usize = 4;
+
+#[derive(Clone)]
+struct ReadPool {
+    conns: Arc<Vec<Mutex<Connection>>>,
+    next: Arc<AtomicUsize>,
+}
+
+impl ReadPool {
+    fn open(path: &std::path::Path) -> Result<Option<Self>, String> {
+        let raw = path.to_string_lossy();
+        if raw == ":memory:" || raw.is_empty() {
+            return Ok(None);
+        }
+        let mut conns = Vec::with_capacity(READ_POOL_SIZE);
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        for _ in 0..READ_POOL_SIZE {
+            let conn = Connection::open_with_flags(path, flags)
+                .map_err(|e| format!("打开只读数据库连接失败：{e}"))?;
+            conn.pragma_update(None, "query_only", "ON")
+                .map_err(|e| format!("设置只读连接 query_only 失败：{e}"))?;
+            conn.pragma_update(None, "busy_timeout", 5000)
+                .map_err(|e| format!("设置只读连接 busy_timeout 失败：{e}"))?;
+            conns.push(Mutex::new(conn));
+        }
+        Ok(Some(Self {
+            conns: Arc::new(conns),
+            next: Arc::new(AtomicUsize::new(0)),
+        }))
+    }
+
+    fn acquire(&self) -> std::sync::MutexGuard<'_, Connection> {
+        let idx = self.next.fetch_add(1, AtomicOrdering::Relaxed) % self.conns.len();
+        self.conns[idx].lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[derive(Clone)]
 struct Hub {
     db: Arc<Mutex<Connection>>,
+    read_pool: Option<ReadPool>,
     cipher: feishu::HubSecretCipher,
     bot: feishu_bot::HubFeishuBot,
     stream: stream::StreamBus,
@@ -211,6 +250,7 @@ fn prune_events(db: &Connection, now: i64) -> rusqlite::Result<()> {
     let cutoff = now - 30 * 86_400_000;
     db.execute("DELETE FROM events WHERE created_at < ?1", [cutoff])?;
     db.execute("DELETE FROM feishu_webhook_events WHERE received_at < ?1", [cutoff])?;
+    let _ = kb::prune_kb_and_blobs(db, now);
     Ok(())
 }
 
@@ -220,6 +260,7 @@ impl Hub {
         let mut conn = Connection::open(path).map_err(|e| format!("打开数据库失败：{e}"))?;
         conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| format!("设置 WAL 失败：{e}"))?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(|e| format!("启用外键失败：{e}"))?;
+        conn.pragma_update(None, "busy_timeout", 5000).map_err(|e| format!("设置 busy_timeout 失败：{e}"))?;
         conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
         conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
         conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
@@ -229,11 +270,13 @@ impl Hub {
         projects::ensure_project_migrations(&conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
         feishu_sync::ensure_m3_migrations(&mut conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
         requirements::ensure_requirement_migrations(&conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
-        kb::ensure_kb_migrations(&conn).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
+        kb::ensure_kb_migrations(&mut conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
         projects::archive_empty_default_project(&conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
         devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
+        let read_pool = ReadPool::open(path)?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
+            read_pool,
             next_prune: Arc::default(),
             cipher,
             bot: feishu_bot::HubFeishuBot::new(),
@@ -281,8 +324,31 @@ impl Hub {
         db
     }
 
+    /// 获取只读连接（文件型 DB 走 4 连接只读池，避免大查询阻塞写锁；`:memory:` 回退到主连接）。
+    fn read_db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        if let Some(ref pool) = self.read_pool {
+            pool.acquire()
+        } else {
+            self.db.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
     fn auth(&self, headers: &HeaderMap) -> Result<User, ApiError> {
         self.auth_db(&self.db(), headers)
+    }
+
+    /// 仅校验令牌而不写入 `last_seen`，供只读连接池并发查询使用。
+    fn auth_readonly(&self, db: &Connection, headers: &HeaderMap) -> Result<User, ApiError> {
+        let token = bearer(headers)?;
+        let now = now_ms();
+        db.query_row(
+            "SELECT u.id,u.username,u.display_name,u.role FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?1
+             AND t.created_at>?2 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+            params![sha(token), now - TOKEN_TTL],
+            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? }),
+        )
+        .optional()?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "令牌无效或已失效，请重新登录".into()))
     }
 
     fn auth_db(&self, db: &Connection, headers: &HeaderMap) -> Result<User, ApiError> {
@@ -1579,6 +1645,9 @@ fn app(hub: Hub) -> Router {
         .route("/api/projects/{id}", axum::routing::put(projects::update_project).delete(projects::delete_project))
         .route("/api/projects/{id}/members", get(projects::list_project_members).post(projects::upsert_project_member))
         .route("/api/projects/{id}/members/{user_id}", delete(projects::remove_project_member))
+        .route("/api/projects/{id}/envs", get(kb::list_project_envs).put(kb::save_project_envs))
+        .route("/api/projects/{id}/envs/guess", post(kb::guess_project_envs))
+        .route("/api/projects/{id}/envs/{env_key}", delete(kb::delete_project_env))
         .route("/api/projects/{id}/feishu-bindings", get(feishu_sync::list_bindings).post(feishu_sync::create_binding))
         .route(
             "/api/projects/{id}/feishu-bindings/{bid}",
@@ -1607,6 +1676,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/capsules/{id}/comments", post(capsule_comment))
         .route("/api/kb/entries", get(kb::list_entries).post(kb::upsert_entry))
         .route("/api/kb/entries/{id}", get(kb::get_entry).delete(kb::delete_entry))
+        .route("/api/kb/blobs/batch", post(kb::batch_blobs))
         .route("/api/kb/sync", post(kb::sync_project_kb))
         .route("/api/activity", get(team_activity))
         .route("/api/events", get(events))
@@ -3056,7 +3126,7 @@ mod tests {
             ensure_invite_revoked_column(&conn).unwrap();
             projects::ensure_project_migrations(&conn).unwrap();
             feishu_sync::ensure_m3_migrations(&mut conn).unwrap();
-            kb::ensure_kb_migrations(&conn).unwrap();
+            kb::ensure_kb_migrations(&mut conn, &db_path).unwrap();
             conn.execute("INSERT INTO users VALUES ('u1','owner','管理员','hash','admin',10,NULL)", []).unwrap();
             conn.execute(
                 "INSERT INTO hub_projects(id,slug,name,visibility,archived_at,created_by,created_at,updated_at)
@@ -3148,8 +3218,13 @@ mod tests {
             {
                 let conn = Connection::open(&db_path).unwrap();
                 conn.execute(
-                    "INSERT INTO hub_kb_entries(id,scope,project_id,path,source_kind,title,content,content_sha256,updated_by,created_at,updated_at)
-                     VALUES ('kb1','project','p_def','docs/a.md','manual','规范','正文','sha','u1',100,100)",
+                    "INSERT OR IGNORE INTO hub_kb_blobs(content_sha256,content,byte_len,created_at) VALUES ('sha','正文',6,100)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO hub_kb_entries(id,scope,project_id,env_key,path,source_kind,title,content_sha256,updated_by,created_at,updated_at)
+                     VALUES ('kb1','project','p_def','','docs/a.md','manual','规范','sha','u1',100,100)",
                     [],
                 )
                 .unwrap();

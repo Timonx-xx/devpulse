@@ -34,17 +34,21 @@ CREATE TABLE IF NOT EXISTS team_meta (
   updated_at          INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS hub_projects (
-  id               TEXT PRIMARY KEY,
-  slug             TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  name             TEXT NOT NULL,
-  repo_key         TEXT,
-  sanitized_remote TEXT,
-  visibility       TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','team')),
-  drift_policy     TEXT NOT NULL DEFAULT 'warn_confirm' CHECK (drift_policy IN ('warn_confirm','block')),
-  archived_at      INTEGER,
-  created_by       TEXT NOT NULL,
-  created_at       INTEGER NOT NULL,
-  updated_at       INTEGER NOT NULL
+  id                    TEXT PRIMARY KEY,
+  slug                  TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  name                  TEXT NOT NULL,
+  repo_key              TEXT,
+  sanitized_remote      TEXT,
+  visibility            TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','team')),
+  drift_policy          TEXT NOT NULL DEFAULT 'warn_confirm' CHECK (drift_policy IN ('warn_confirm','block')),
+  default_env_key       TEXT NOT NULL DEFAULT '',
+  commit_url_template   TEXT,
+  allow_http_commit_url INTEGER NOT NULL DEFAULT 0,
+  impact_policy         TEXT NOT NULL DEFAULT 'manual' CHECK (impact_policy IN ('manual','rule_only','auto_on_intake')),
+  archived_at           INTEGER,
+  created_by            TEXT NOT NULL,
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_hub_projects_repo_key ON hub_projects(repo_key) WHERE repo_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS hub_project_members (
@@ -88,6 +92,30 @@ pub fn ensure_project_migrations(conn: &Connection) -> rusqlite::Result<()> {
     if !table_has_column(conn, "hub_projects", "drift_policy")? {
         conn.execute(
             "ALTER TABLE hub_projects ADD COLUMN drift_policy TEXT NOT NULL DEFAULT 'warn_confirm' CHECK (drift_policy IN ('warn_confirm','block'))",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "hub_projects", "default_env_key")? {
+        conn.execute(
+            "ALTER TABLE hub_projects ADD COLUMN default_env_key TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "hub_projects", "commit_url_template")? {
+        conn.execute(
+            "ALTER TABLE hub_projects ADD COLUMN commit_url_template TEXT",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "hub_projects", "allow_http_commit_url")? {
+        conn.execute(
+            "ALTER TABLE hub_projects ADD COLUMN allow_http_commit_url INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "hub_projects", "impact_policy")? {
+        conn.execute(
+            "ALTER TABLE hub_projects ADD COLUMN impact_policy TEXT NOT NULL DEFAULT 'manual' CHECK (impact_policy IN ('manual','rule_only','auto_on_intake'))",
             [],
         )?;
     }
@@ -236,6 +264,23 @@ pub fn can_access_project(db: &Connection, user_id: &str, project_id: &str) -> r
 pub fn can_manage_project(db: &Connection, user: &User, project_id: &str) -> rusqlite::Result<bool> {
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM hub_projects WHERE id=?1)", [project_id], |r| r.get(0))?;
     if !exists {
+        return Ok(false);
+    }
+    if user.role == "admin" {
+        return Ok(true);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub_project_members WHERE project_id=?1 AND user_id=?2 AND project_role='maintainer')",
+        params![project_id, user.id],
+        |r| r.get(0),
+    )
+}
+
+/// 项目资产级管理权限（H4 硬边界）：
+/// 仅「已加入该项目的团队管理员」或「项目维护者」可管理环境分支映射、强制重置快照、删除项目知识词条等；
+/// 未加入 `private` 项目的团队 `admin` 一律返回 `false`（403），杜绝绕过 `can_access_project`。
+pub fn can_manage_project_assets(db: &Connection, user: &User, project_id: &str) -> rusqlite::Result<bool> {
+    if !can_access_project(db, &user.id, project_id)? {
         return Ok(false);
     }
     if user.role == "admin" {
@@ -426,6 +471,11 @@ fn project_row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "my_role": my_role,
         "is_member": my_role.is_some(),
         "member_count": r.get::<_, i64>(12)?,
+        "default_env_key": r.get::<_, String>(13)?,
+        "active_env_count": r.get::<_, i64>(14)?,
+        "commit_url_template": r.get::<_, Option<String>>(15)?,
+        "allow_http_commit_url": r.get::<_, i64>(16)? != 0,
+        "impact_policy": r.get::<_, String>(17)?,
     }))
 }
 
@@ -434,7 +484,12 @@ SELECT p.id, p.slug, p.name, p.repo_key, p.sanitized_remote, p.visibility, p.dri
        p.created_by, p.created_at, p.updated_at,
        (SELECT m.project_role FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1),
        (SELECT COUNT(*) FROM hub_project_members m JOIN users u ON u.id=m.user_id
-        WHERE m.project_id=p.id AND u.id NOT IN (SELECT user_id FROM disabled_users))
+        WHERE m.project_id=p.id AND u.id NOT IN (SELECT user_id FROM disabled_users)),
+       p.default_env_key,
+       (SELECT COUNT(*) FROM hub_project_env_branches e WHERE e.project_id=p.id AND e.state='active'),
+       p.commit_url_template,
+       p.allow_http_commit_url,
+       p.impact_policy
 FROM hub_projects p
 ";
 

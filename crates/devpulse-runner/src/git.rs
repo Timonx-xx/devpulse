@@ -118,6 +118,90 @@ pub fn remote_url(path: &Path) -> Option<String> {
     run(path, &["remote", "get-url", "origin"]).ok().map(|url| devpulse_core::remote::sanitize_remote(&url)).filter(|s| !s.is_empty())
 }
 
+/// 枚举远端 `origin/*` 分支名（不含 `HEAD`）；若尚未配置远端则回退枚举本地分支名。
+pub fn list_remote_branches(repo: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Ok(raw) = run(repo, &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed == "origin" || trimmed == "origin/HEAD" {
+                continue;
+            }
+            let name = trimmed.strip_prefix("origin/").unwrap_or(trimmed);
+            if !name.is_empty() && name != "HEAD" && !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    if out.is_empty()
+        && let Ok(raw) = run(repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    {
+        for line in raw.lines() {
+            let name = line.trim();
+            if !name.is_empty() && !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 判断提交 `older` 是否为 `newer` 的祖先（用于快进校验，防非快进强推覆盖）。
+pub fn check_is_ancestor(repo: &Path, older: &str, newer: &str) -> Result<bool> {
+    let out = run_raw(repo, &["merge-base", "--is-ancestor", older.trim(), newer.trim()])?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Failed {
+            args: format!("merge-base --is-ancestor {older} {newer}"),
+            stderr: sanitize_stderr(&String::from_utf8_lossy(&out.stderr)),
+        }),
+    }
+}
+
+/// 零检出获取目标分支最新提交 SHA（40 位）与提交毫秒时间戳：
+/// 若仓库配置了 `origin`，先执行 `git fetch --no-tags origin <branch>` 并读取 `refs/remotes/origin/<branch>`；
+/// 若为无远端本地测试仓，则直接解析 `refs/heads/<branch>`。
+pub fn fetch_branch_head(repo: &Path, branch: &str) -> Result<(String, i64)> {
+    let br = branch.trim();
+    valid_ref_name(br)?;
+    let has_origin = run(repo, &["remote", "get-url", "origin"]).is_ok();
+    let target_ref = if has_origin {
+        let _ = run(repo, &["fetch", "--no-tags", "origin", br]);
+        let remote_ref = format!("refs/remotes/origin/{br}");
+        if run(repo, &["rev-parse", "--verify", "--quiet", &format!("{remote_ref}^{{commit}}")]).is_ok() {
+            remote_ref
+        } else {
+            format!("refs/heads/{br}")
+        }
+    } else {
+        format!("refs/heads/{br}")
+    };
+    let sha = run(repo, &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])?;
+    let secs: i64 = run(repo, &["show", "-s", "--format=%ct", &sha])
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    Ok((sha, secs.saturating_mul(1000)))
+}
+
+/// 零检出列出指定提交树中的所有相对文件路径。
+pub fn list_tree_paths(repo: &Path, commit_ref: &str) -> Result<Vec<String>> {
+    let raw = run(repo, &["ls-tree", "-r", "--name-only", commit_ref.trim()])?;
+    Ok(raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// 零检出读取指定提交中的单个文本文件内容。
+pub fn show_file_at_commit(repo: &Path, commit_ref: &str, rel_path: &str) -> Result<String> {
+    let bytes = run_bytes(repo, &["show", &format!("{}:{rel_path}", commit_ref.trim())])?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// 新建隔离 worktree：`git worktree add -b <branch> <dir> <base_ref|HEAD>`。返回基线提交。
 pub fn add_worktree(repo: &Path, dir: &Path, branch: &str) -> Result<String> {
     add_worktree_from(repo, dir, branch, None)

@@ -1,6 +1,9 @@
 # 变更记录
 
 ## 0.2.0（v2-rust，未发布）
+- 多分支环境知识快照与基础底座（P0+P1）：
+  - **P0 基础底座**：Hub 新增 SQLite 1 写 4 读连接池；`kb_env_blobs_v1` 升级前先 `wal_checkpoint(TRUNCATE)` + `VACUUM INTO '<db>.bak-kb-env-v1'` 一致性备份，显式关外键单事务将旧词条与全部 `hub_kb_revisions` 正文统一抽入 `hub_kb_blobs` 去重并核对行数与 `PRAGMA foreign_key_check`（绝不清零修订历史），配 30 天墓碑清理、单篇 20 版保留与 1 小时孤儿 Blob GC；`GET /api/kb/entries` 支持 `<= 200` 游标分页（默认不含正文）+ `POST /api/kb/blobs/batch`（`<= 50` 哈希 / `<= 4 MiB` + 成员权限隔离），拉取中断 0 误删本地既有镜像；新建 `devpulse-core::sanitize` 多行 PEM / 短密码 DSN & KV / JWT 专用脱敏管线；收紧 H4 隐私口径，未加入私有项目的团队管理员访问/删除其知识库与环境配置一律返回 `403`。
+  - **P1 环境分支快照**：新增 `hub_project_env_branches` 与项目级映射管理接口（`GET/PUT /api/projects/{id}/envs`、`POST .../envs/guess`、`DELETE .../envs/{env_key}`），自动猜测分支仅落 `candidate` 候选、管理员确认后激活并原子迁入旧单快照；单分支或未启用映射保持单快照且隐藏切换器；启用映射后 `POST /api/kb/sync` 拒绝旧版无分支客户端（`426 Upgrade Required`）并以 `mapping_version + expected_head -> new_head` CAS 原子防倒退（`409` 冲突，时间戳仅作展示不死锁，非快进强推跳过并支持管理员 `force_reset`）；`env_key` 贯穿同环境清理、游标查询、`_shared` / `envs/<env_key>` 本地镜像、搜索、问答与缓存键；知识库页为多环境项目（含免仓库成员）提供环境切换器，「团队 → 项目」新增「环境分支」配置弹窗。
 - 设置 →「关于」更新设置修正：更新源固定为 `Timonx-xx/devpulse`（仅只读展示，移除仓库输入框与保存/恢复默认按钮）；「接收预发布版本」默认关闭并将老配置中已开启的旧键重置为关闭，仅用户手动开启后生效；正式版通道优先读取 `/releases/latest` 元信息并保留 `releases/latest/download/latest.json` 直连兜底，确保正式版 Release（含带 `-v2-rust.<sha>` 后缀标签）默认可检出且不被误标为「预发布」。
 - 设置 →「连接器」改造为自定义模式：移除 PDS / Grafana / Apifox 等预设卡片，改为空状态 +「添加连接器」入口；支持自定义 MCP 服务地址（HTTP）与本地命令（Stdio）、无鉴权 / 环境变量名 / 系统凭据库令牌及适用项目范围，添加保存后进入列表并支持编辑、启停、删除与测试连接；已有已配置的旧版 PDS / Grafana 自动迁移为自定义条目继续可用，未配置的旧预设不再显示；派活按需挂载与输出限流逻辑不变。
 - 左栏任务列表可在「按状态」与「按项目」分组间切换：项目组显示任务数与运行中数，可折叠，本地与团队的同一项目归为一组并标注徽标，无项目任务归入「未关联项目」；分组方式与折叠状态会记住，个人与团队空间通用。

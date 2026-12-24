@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, errText, onHubEvent, onKbProgress, onKbUpdated, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
+import { api, errText, onHubEvent, onKbProgress, onKbUpdated, timeAgo, type DocsState, type HubProjectEnv, type HubProjectEnvsResponse, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { applyFreshnessUpdates, getCachedKbSnapshot, kbCacheKey, patchCachedKbFreshness, setCachedKbSnapshot } from "../kbCache";
 import { Dialog } from "../components/Dialog";
@@ -124,6 +124,8 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const settings = useStore((s) => s.settings);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.docsProject") ?? "");
   const [extraProjectIds, setExtraProjectIds] = useState<string[]>([]);
+  const [projectEnvs, setProjectEnvs] = useState<HubProjectEnvsResponse | null>(null);
+  const [selectedEnvKey, setSelectedEnvKey] = useState<string | null>(null);
   const [docs, setDocs] = useState<DocsState | null>(null);
   const [entries, setEntries] = useState<KbEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -160,10 +162,60 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
 
   const extraKey = extraProjectIds.join(",");
   const curProject = projects.find((p) => p.id === pid);
+  const activeEnvs: HubProjectEnv[] = projectEnvs?.active_envs ?? [];
+  const showEnvSwitcher = activeEnvs.length >= 2;
+  const effectiveEnvKey = useMemo<string | null>(() => {
+    if (activeEnvs.length === 0) return null;
+    if (selectedEnvKey && activeEnvs.some((e) => e.env_key === selectedEnvKey)) {
+      return selectedEnvKey;
+    }
+    if (!curProject?.local_path) {
+      return projectEnvs?.default_env_key || activeEnvs[0]?.env_key || null;
+    }
+    return null;
+  }, [activeEnvs, selectedEnvKey, curProject?.local_path, projectEnvs?.default_env_key]);
+  const envKeyParam = effectiveEnvKey ?? "";
   const siblingHubProjects = useMemo(
     () => (activeTeam ? projects.filter((p) => p.id !== pid && !!p.hub_project_id) : []),
     [activeTeam, projects, pid],
   );
+
+  // 加载当前团队项目已激活的环境分支映射（单分支或未启用时隐藏环境切换器）
+  useEffect(() => {
+    let off = false;
+    if (!activeTeam?.connected || !curProject?.hub_project_id) {
+      setProjectEnvs(null);
+      setSelectedEnvKey(null);
+      return;
+    }
+    const hpid = curProject.hub_project_id;
+    const savedKey = localStorage.getItem(`dp.kbEnv.${pid}`) || "";
+    api
+      .hub<HubProjectEnvsResponse>("GET", `/api/projects/${hpid}/envs`, undefined, activeTeam.space_id)
+      .then((res) => {
+        if (off) return;
+        setProjectEnvs(res);
+        const list = res.active_envs ?? [];
+        if (list.length === 0) {
+          setSelectedEnvKey(null);
+        } else if (savedKey && list.some((e) => e.env_key === savedKey)) {
+          setSelectedEnvKey(savedKey);
+        } else if (!curProject.local_path) {
+          setSelectedEnvKey(res.default_env_key || list[0]?.env_key || null);
+        } else {
+          setSelectedEnvKey(null);
+        }
+      })
+      .catch(() => {
+        if (!off) {
+          setProjectEnvs(null);
+          setSelectedEnvKey(null);
+        }
+      });
+    return () => {
+      off = true;
+    };
+  }, [activeTeam?.connected, activeTeam?.space_id, curProject?.hub_project_id, curProject?.local_path, pid]);
 
   useEffect(() => {
     setExtraProjectIds((cur) => {
@@ -190,8 +242,9 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     const n = ++seq.current;
     const extras = extraProjectIds.length ? extraProjectIds : undefined;
     const targetProj = projects.find((p) => p.id === pid);
+    const curEnv = effectiveEnvKey;
     const applyLoaded = (d: DocsState, list: KbEntry[], freshnessReady: boolean, processed: number, total: number, refreshing: boolean) => {
-      setCachedKbSnapshot(pid, extras, { docs: d, entries: list, freshness_ready: freshnessReady, processed, total });
+      setCachedKbSnapshot(pid, extras, { docs: d, entries: list, freshness_ready: freshnessReady, processed, total }, curEnv);
       setDocs(d);
       setEntries(list);
       setError(null);
@@ -218,8 +271,8 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     try {
       // 首屏先加载本地缓存/快速快照（不等待远端 Hub 拉取与阻塞式 git diff），秒出已有数据
       let snap = typeof api.kbSnapshot === "function"
-        ? await api.kbSnapshot(pid, extras, forceRefresh)
-        : await Promise.all([api.projectDocs(pid, extras), api.kbList(pid, extras)]).then(([d, list]) => ({
+        ? await api.kbSnapshot(pid, extras, forceRefresh, curEnv)
+        : await Promise.all([api.projectDocs(pid, extras, curEnv), api.kbList(pid, extras, curEnv)]).then(([d, list]) => ({
             docs: d,
             entries: list,
             cached: false,
@@ -230,16 +283,16 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           }));
       if (n !== seq.current) return;
 
-      // 仅对本机已检出且无目录的项目执行自动补齐骨架
-      if (targetProj?.local_path && !snap.docs.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(pid)) {
+      // 仅对本机已检出且无目录的项目执行自动补齐骨架（非远端环境快照视图）
+      if (!curEnv && targetProj?.local_path && !snap.docs.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(pid)) {
         autoScaffolded.current.add(pid);
         try {
           const created = await api.scaffoldDocs(pid);
           if (created.length) {
             toast("已自动创建 .ai 与 docs 骨架", created.join("、"), "success");
             snap = typeof api.kbSnapshot === "function"
-              ? await api.kbSnapshot(pid, extras, true)
-              : await Promise.all([api.projectDocs(pid, extras), api.kbList(pid, extras)]).then(([d, list]) => ({
+              ? await api.kbSnapshot(pid, extras, true, curEnv)
+              : await Promise.all([api.projectDocs(pid, extras, curEnv), api.kbList(pid, extras, curEnv)]).then(([d, list]) => ({
                   docs: d,
                   entries: list,
                   cached: false,
@@ -264,7 +317,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         const hadDocs = snap.docs.has_kb_dirs || snap.entries.length > 0;
         setPullingHub(true);
         api
-          .hubKbPull(sid, hubPid)
+          .hubKbPull(sid, hubPid, hubPid ? curEnv : null)
           .then((res) => {
             if (n !== seq.current) return;
             setPullingHub(false);
@@ -284,7 +337,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         setPullingHub(false);
         setKbProgress(null);
         // 已有缓存数据时保留首屏内容，避免瞬时错误清空页面
-        if (!getCachedKbSnapshot(pid, extras)) {
+        if (!getCachedKbSnapshot(pid, extras, curEnv)) {
           setDocs(null);
           setEntries([]);
           setError(errText(e));
@@ -299,7 +352,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     if (pid) localStorage.setItem("dp.docsProject", pid);
     setFolds(readFolds(pid));
     const extras = extraProjectIds.length ? extraProjectIds : undefined;
-    const cached = getCachedKbSnapshot(pid, extras);
+    const cached = getCachedKbSnapshot(pid, extras, effectiveEnvKey);
     if (cached) {
       // 命中前端内存缓存：切回项目或重进页面 0ms 展示已有数据
       setDocs(cached.docs);
@@ -317,35 +370,40 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     setCat("all"); setAttrs([]);
     setDraft(null);
     load(undefined, !!activeTeam?.connected, false);
-  }, [pid, projects.length, settings?.auto_scaffold_kb, extraKey, activeTeam?.space_id]);
+  }, [pid, projects.length, settings?.auto_scaffold_kb, extraKey, activeTeam?.space_id, envKeyParam]);
 
   // 订阅后台分批保鲜与增量重扫进度事件
   useEffect(() => {
     if (!pid || typeof onKbProgress !== "function") return;
-    const myKey = kbCacheKey(pid, extraProjectIds);
+    const myKey = kbCacheKey(pid, extraProjectIds, effectiveEnvKey);
     const un = onKbProgress((ev) => {
-      if (kbCacheKey(ev.project_id, ev.extra_project_ids) !== myKey) return;
+      if (kbCacheKey(ev.project_id, ev.extra_project_ids, ev.env_key ?? null) !== myKey) return;
       if (ev.stage === "indexed" && ev.docs && ev.entries) {
-        setCachedKbSnapshot(pid, extraProjectIds, {
-          docs: ev.docs,
-          entries: ev.entries,
-          freshness_ready: ev.freshness_ready,
-          processed: ev.processed,
-          total: ev.total,
-        });
+        setCachedKbSnapshot(
+          pid,
+          extraProjectIds,
+          {
+            docs: ev.docs,
+            entries: ev.entries,
+            freshness_ready: ev.freshness_ready,
+            processed: ev.processed,
+            total: ev.total,
+          },
+          effectiveEnvKey,
+        );
         setDocs(ev.docs);
         setEntries(ev.entries);
         setError(null);
         setHealthTick((t) => t + 1);
         setKbProgress(!ev.freshness_ready && ev.total > 0 ? { stage: "freshness", processed: ev.processed, total: ev.total } : null);
       } else if (ev.stage === "freshness") {
-        patchCachedKbFreshness(pid, extraProjectIds, ev.updates, ev.processed, ev.total, ev.freshness_ready);
+        patchCachedKbFreshness(pid, extraProjectIds, ev.updates, ev.processed, ev.total, ev.freshness_ready, effectiveEnvKey);
         if (ev.updates?.length) {
           setEntries((prev) => applyFreshnessUpdates(prev, ev.updates));
         }
         setKbProgress(ev.freshness_ready ? null : { stage: "freshness", processed: ev.processed, total: ev.total });
       } else if (ev.stage === "done") {
-        patchCachedKbFreshness(pid, extraProjectIds, undefined, ev.processed, ev.total, true);
+        patchCachedKbFreshness(pid, extraProjectIds, undefined, ev.processed, ev.total, true, effectiveEnvKey);
         setKbProgress(null);
         setHealthTick((t) => t + 1);
       } else if (ev.stage === "error") {
@@ -355,7 +413,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     return () => {
       un.then((f) => f());
     };
-  }, [pid, extraKey]);
+  }, [pid, extraKey, envKeyParam]);
 
   // 监听一键提交落盘变更记录或骨架创建事件，自动刷新知识库索引
   useEffect(() => {
@@ -388,19 +446,24 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     setSyncingHub(true);
     try {
       if (curProject?.local_path && curProject.hub_project_id) {
-        const res = await api.hubKbPush(curProject.id);
+        const res = await api.hubKbPush(curProject.id, effectiveEnvKey);
         const r = res.report;
         const blocked = r.blocked_sensitive ?? [];
+        const skipped = r.skipped_non_ff ?? [];
+        const extraWarn = [
+          blocked.length ? `已拦截 ${blocked.length} 个敏感文件` : "",
+          skipped.length ? `${skipped.length} 个环境非快进已跳过（请管理员在「团队 → 环境分支」核查）` : "",
+        ].filter(Boolean).join(" · ");
         toast(
           "已同步共享知识库",
-          `新增 ${r.created} · 更新 ${r.updated} · 未变 ${r.unchanged}${blocked.length ? ` · 已拦截 ${blocked.length} 个敏感文件` : ""}`,
-          blocked.length ? "warn" : "success",
+          `新增 ${r.created} · 更新 ${r.updated} · 未变 ${r.unchanged}${extraWarn ? ` · ${extraWarn}` : ""}`,
+          blocked.length || skipped.length ? "warn" : "success",
         );
       } else {
-        const r = await api.hubKbPull(activeTeam.space_id);
+        const r = await api.hubKbPull(activeTeam.space_id, curProject?.hub_project_id ?? null, effectiveEnvKey);
         toast("已拉取团队共享知识库", `同步 ${r.pulled} 篇文档`, "success");
       }
-      await load(undefined, false);
+      await load(undefined, false, true);
     } catch (e) {
       toastError(e, "同步共享知识库失败");
     } finally {
@@ -419,18 +482,18 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     setText(null);
     if (sel && pid) {
       const extras = extraProjectIds.length ? extraProjectIds : undefined;
-      api.readDoc(pid, sel, extras).then((t) => !off && setText(t)).catch((e) => !off && setText(`读取失败：${errText(e)}`));
+      api.readDoc(pid, sel, extras, effectiveEnvKey).then((t) => !off && setText(t)).catch((e) => !off && setText(`读取失败：${errText(e)}`));
     }
     return () => { off = true; };
-  }, [sel, pid, cur?.updated_at, extraKey]);
+  }, [sel, pid, cur?.updated_at, extraKey, envKeyParam]);
 
   useEffect(() => {
     if (!query.trim() || !pid) return setHits(null);
     let off = false;
     const extras = extraProjectIds.length ? extraProjectIds : undefined;
-    const t = setTimeout(() => api.kbSearch(pid, query, extras).then((h) => !off && setHits(h)).catch(toastError), 160);
+    const t = setTimeout(() => api.kbSearch(pid, query, extras, effectiveEnvKey).then((h) => !off && setHits(h)).catch(toastError), 160);
     return () => { off = true; clearTimeout(t); };
-  }, [query, pid, entries, extraKey]);
+  }, [query, pid, entries, extraKey, envKeyParam]);
 
   const tags = useMemo(() => {
     const m = new Map<string, number>();
@@ -575,6 +638,55 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             </button>
           </div>
         )}
+        {pid && curProject && viewMode === "docs" && showEnvSwitcher && (
+          <div className="seg docs-env-seg" role="group" aria-label="环境分支快照">
+            {curProject.local_path && (
+              <button
+                className={!effectiveEnvKey ? "on" : ""}
+                aria-pressed={!effectiveEnvKey}
+                title="优先阅读本机当前代码工作区文档"
+                onClick={async () => {
+                  if (await leave()) {
+                    setSelectedEnvKey(null);
+                    try { localStorage.removeItem(`dp.kbEnv.${pid}`); } catch { /* 忽略 */ }
+                  }
+                }}
+              >
+                本地
+              </button>
+            )}
+            {activeEnvs.map((env) => {
+              const on = effectiveEnvKey === env.env_key;
+              const shortSha = env.head_commit ? env.head_commit.slice(0, 7) : "待同步";
+              return (
+                <button
+                  key={env.env_key}
+                  className={on ? "on" : ""}
+                  aria-pressed={on}
+                  title={`环境 ${env.label} · 分支 ${env.branch_name} @ ${shortSha}（${env.doc_count} 篇）`}
+                  onClick={async () => {
+                    if (await leave()) {
+                      setSelectedEnvKey(env.env_key);
+                      try { localStorage.setItem(`dp.kbEnv.${pid}`, env.env_key); } catch { /* 忽略 */ }
+                    }
+                  }}
+                >
+                  {env.label}{env.is_default ? " · 基准" : ""}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {pid && curProject && viewMode === "docs" && activeEnvs.length === 1 && (
+          <span
+            className="muted small"
+            style={{ whiteSpace: "nowrap" }}
+            title={`单分支快照模式 · 分支 ${activeEnvs[0].branch_name}`}
+          >
+            {activeEnvs[0].branch_name}
+            {activeEnvs[0].head_commit ? ` @ ${activeEnvs[0].head_commit.slice(0, 7)}` : ""}
+          </span>
+        )}
         <div className="spacer" data-tauri-drag-region />
         {viewMode === "health" && <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={() => load(undefined, !!activeTeam?.connected, true)}><Icon name="refresh" /></button>}
         {viewMode === "docs" && (
@@ -699,6 +811,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             <KbQaPanel
               projectId={pid}
               projectName={curProject.name}
+              envKey={effectiveEnvKey}
               entries={entries}
               onSelectDoc={reveal}
               onClose={() => setQaOpen(false)}
@@ -829,6 +942,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
               projectId={pid}
               projectName={curProject.name}
               extraProjectIds={extraProjectIds}
+              envKey={effectiveEnvKey}
               entries={entries}
               currentEntry={cur}
               focusTick={qaFocusTick}

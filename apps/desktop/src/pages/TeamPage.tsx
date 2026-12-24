@@ -9,6 +9,8 @@ import {
   type FeishuDocKind,
   type HubFeishuBinding,
   type HubProject,
+  type HubProjectEnv,
+  type HubProjectEnvsResponse,
   type HubProjectMember,
   type HubSpaceState,
   type HubState,
@@ -649,9 +651,10 @@ function TeamHome({
   const [refreshing, setRefreshing] = useState(false);
   const [streamMode, setStreamMode] = useState<HubStreamStatus["mode"]>("reconnecting");
 
-  // 项目新建、成员与飞书源弹窗
+  // 项目新建、成员、环境分支与飞书源弹窗
   const [showNewProj, setShowNewProj] = useState(false);
   const [membersModalProj, setMembersModalProj] = useState<HubProject | null>(null);
+  const [envsModalProj, setEnvsModalProj] = useState<{ hub: HubProject; localId: string | null; hasLocal: boolean } | null>(null);
   const [feishuModalProj, setFeishuModalProj] = useState<HubProject | null>(null);
   const [reqModalProj, setReqModalProj] = useState<{ hub: HubProject; localId: string } | null>(null);
 
@@ -1162,6 +1165,22 @@ function TeamHome({
                                 <Icon name="book" size={13} />共享知识库
                               </button>
                             )}
+                            {canUse && (
+                              <button
+                                className="btn small"
+                                title="按项目配置环境分支知识快照映射（单分支可不启用）"
+                                onClick={() =>
+                                  setEnvsModalProj({
+                                    hub: hp,
+                                    localId: local?.id ?? null,
+                                    hasLocal: !!local?.local_path,
+                                  })
+                                }
+                              >
+                                <Icon name="branch" size={13} />
+                                环境分支{(hp.active_env_count ?? 0) > 0 ? ` (${hp.active_env_count})` : ""}
+                              </button>
+                            )}
                             {(canUse || isAdmin) && (
                               <button className="btn small" onClick={() => setFeishuModalProj(hp)}>
                                 <Icon name="file" size={13} />飞书源
@@ -1662,6 +1681,19 @@ function TeamHome({
           canManage={isAdmin || membersModalProj.my_role === "maintainer"}
           onClose={() => {
             setMembersModalProj(null);
+            load(true);
+          }}
+        />
+      )}
+
+      {envsModalProj && (
+        <ProjectEnvsDialog
+          spaceId={spaceId}
+          project={envsModalProj.hub}
+          localProjectId={envsModalProj.localId}
+          hasLocalRepo={envsModalProj.hasLocal}
+          onClose={() => {
+            setEnvsModalProj(null);
             load(true);
           }}
         />
@@ -2176,6 +2208,330 @@ function ProjectFeishuBindingsDialog({
             </div>
           ))}
         </div>
+      )}
+    </Dialog>
+  );
+}
+
+interface EnvDraftRow {
+  env_key: string;
+  label: string;
+  branch_name: string;
+  is_default: boolean;
+  head_commit?: string | null;
+  doc_count?: number;
+}
+
+function ProjectEnvsDialog({
+  spaceId,
+  project,
+  localProjectId,
+  hasLocalRepo,
+  onClose,
+}: {
+  spaceId: string;
+  project: HubProject;
+  localProjectId: string | null;
+  hasLocalRepo: boolean;
+  onClose: () => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [guessing, setGuessing] = useState(false);
+  const [resettingKey, setResettingKey] = useState<string | null>(null);
+  const [canManage, setCanManage] = useState(false);
+  const [candidates, setCandidates] = useState<HubProjectEnv[]>([]);
+  const [rows, setRows] = useState<EnvDraftRow[]>([]);
+  const [branches, setBranches] = useState<string[]>([]);
+
+  const loadEnvs = async () => {
+    setLoading(true);
+    try {
+      const res = await api.hub<HubProjectEnvsResponse>("GET", `/api/projects/${project.id}/envs`, undefined, spaceId);
+      setCanManage(!!res.can_manage);
+      setCandidates(res.candidate_envs ?? []);
+      setRows(
+        (res.active_envs ?? []).map((e) => ({
+          env_key: e.env_key,
+          label: e.label,
+          branch_name: e.branch_name,
+          is_default: e.is_default,
+          head_commit: e.head_commit,
+          doc_count: e.doc_count,
+        })),
+      );
+      if (localProjectId && hasLocalRepo) {
+        api.hubProjectLocalBranches(localProjectId).then(setBranches).catch(() => {});
+      }
+    } catch (e) {
+      toastError(e, "读取环境分支配置失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadEnvs();
+  }, [project.id, spaceId]);
+
+  const runGuess = async () => {
+    if (!localProjectId || !hasLocalRepo || guessing) return;
+    setGuessing(true);
+    try {
+      const res = await api.hubProjectEnvsGuess(localProjectId);
+      setCandidates(res.candidate_envs ?? []);
+      if ((res.candidate_envs ?? []).length === 0) {
+        toast("未发现新的候选环境分支", "当前分支名未匹配常见 prod/staging/test 约定，可手动添加行", "info");
+      } else {
+        toast("已生成待确认环境候选", `发现 ${res.candidate_envs.length} 条建议，请核对后点击「确认并启用」`, "success");
+      }
+    } catch (e) {
+      toastError(e, "自动猜测分支失败");
+    } finally {
+      setGuessing(false);
+    }
+  };
+
+  const adoptCandidates = () => {
+    if (candidates.length === 0) return;
+    setRows((prev) => {
+      const next = prev.slice();
+      const usedKeys = new Set(next.map((r) => r.env_key.trim().toLowerCase()));
+      const usedBranches = new Set(next.map((r) => r.branch_name.trim()));
+      for (const c of candidates) {
+        if (usedKeys.has(c.env_key.toLowerCase()) || usedBranches.has(c.branch_name)) continue;
+        usedKeys.add(c.env_key.toLowerCase());
+        usedBranches.add(c.branch_name);
+        next.push({
+          env_key: c.env_key,
+          label: c.label,
+          branch_name: c.branch_name,
+          is_default: false,
+        });
+      }
+      if (next.length > 0 && !next.some((r) => r.is_default)) {
+        const prodIdx = next.findIndex((r) => r.env_key === "prod");
+        next[prodIdx >= 0 ? prodIdx : 0].is_default = true;
+      }
+      return next;
+    });
+  };
+
+  const addRow = () => {
+    setRows((prev) => [
+      ...prev,
+      {
+        env_key: prev.length === 0 ? "prod" : prev.length === 1 ? "test" : "",
+        label: prev.length === 0 ? "生产" : prev.length === 1 ? "测试" : "",
+        branch_name: "",
+        is_default: prev.length === 0,
+      },
+    ]);
+  };
+
+  const setDefaultIdx = (idx: number) => {
+    setRows((prev) => prev.map((r, i) => ({ ...r, is_default: i === idx })));
+  };
+
+  const removeRow = (idx: number) => {
+    setRows((prev) => {
+      const next = prev.filter((_, i) => i !== idx);
+      if (next.length > 0 && !next.some((r) => r.is_default)) {
+        next[0].is_default = true;
+      }
+      return next;
+    });
+  };
+
+  const save = async () => {
+    if (!canManage || saving) return;
+    setSaving(true);
+    try {
+      const payload = rows.map((r, i) => ({
+        env_key: r.env_key.trim().toLowerCase(),
+        label: r.label.trim(),
+        branch_name: r.branch_name.trim(),
+        is_default: r.is_default,
+        sort_order: i,
+      }));
+      await api.hub(
+        "PUT",
+        `/api/projects/${project.id}/envs`,
+        { envs: payload, clear_candidates: true },
+        spaceId,
+      );
+      toast(
+        payload.length > 0 ? "已启用环境分支映射" : "已切回单快照模式",
+        payload.length >= 2
+          ? `共 ${payload.length} 个环境，成员可在知识库页切换查看`
+          : "单分支/未映射项目将自动隐藏环境切换器",
+        "success",
+      );
+      onClose();
+    } catch (e) {
+      toastError(e, "保存环境分支映射失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const forceResetSync = async (envKey: string) => {
+    if (!localProjectId || !hasLocalRepo || resettingKey) return;
+    const ok = await confirmDialog(
+      `强制重置环境「${envKey}」快照？`,
+      <p>将以本机远端分支当前提交强行覆盖中心该环境快照，用于远端分支发生强推改写后的管理员恢复。</p>,
+      { okText: "强制重置并同步", danger: true },
+    );
+    if (!ok) return;
+    setResettingKey(envKey);
+    try {
+      await api.hubKbPush(localProjectId, envKey, true);
+      toast("已强制重置并同步环境快照", envKey, "success");
+      await loadEnvs();
+    } catch (e) {
+      toastError(e, "强制重置同步失败");
+    } finally {
+      setResettingKey(null);
+    }
+  };
+
+  return (
+    <Dialog
+      title={`环境分支知识快照 · ${project.name}`}
+      wide
+      onClose={onClose}
+      actions={
+        <>
+          <button className="btn" onClick={onClose}>关闭</button>
+          {canManage && (
+            <button className="btn primary" disabled={saving || loading} onClick={save}>
+              {saving ? "保存中…" : rows.length > 0 ? "确认并启用环境映射" : "保存为单快照模式"}
+            </button>
+          )}
+        </>
+      }
+    >
+      <p className="muted small" style={{ marginBottom: 10 }}>
+        每环境对应一个独立分支；多环境共用同一分支发布时保留单行即可。仅激活 2 个及以上环境时，知识库页才显示环境切换器。
+      </p>
+
+      {loading ? (
+        <p className="muted">正在读取环境配置…</p>
+      ) : (
+        <>
+          {canManage && (
+            <div className="row-flex" style={{ gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+              {localProjectId && hasLocalRepo && (
+                <button className="btn small" disabled={guessing} onClick={runGuess}>
+                  <Icon name="spark" size={13} />{guessing ? "扫描中…" : "扫描本机分支自动猜测"}
+                </button>
+              )}
+              <button className="btn small" onClick={addRow}>
+                <Icon name="plus" size={13} />添加环境行
+              </button>
+            </div>
+          )}
+
+          {canManage && candidates.length > 0 && (
+            <div className="banner info small" style={{ marginBottom: 12 }}>
+              <Icon name="spark" size={14} />
+              <span className="banner-t">
+                <b>待确认自动猜测候选（未生效）</b>：
+                {candidates.map((c) => `${c.label}(${c.env_key} → ${c.branch_name})`).join("、")}
+              </span>
+              <button className="btn small primary" onClick={adoptCandidates}>
+                采纳候选
+              </button>
+            </div>
+          )}
+
+          {rows.length === 0 ? (
+            <div className="empty" style={{ padding: "18px 12px" }}>
+              <span>当前为单快照模式（未启用多环境隔离）</span>
+              <span className="muted small">
+                {canManage
+                  ? "单分支项目保持现状即可；如需区分测试/预发/生产分支文档，可点击上方自动猜测或手动添加。"
+                  : "管理员尚未为该项目启用多环境快照。"}
+              </span>
+            </div>
+          ) : (
+            <div className="list" style={{ gap: 8 }}>
+              <datalist id={`dp-branches-${project.id}`}>
+                {branches.map((b) => (
+                  <option key={b} value={b} />
+                ))}
+              </datalist>
+              {rows.map((r, idx) => (
+                <div
+                  key={`${idx}-${r.env_key}`}
+                  className="team-proj-item"
+                  style={{ display: "grid", gridTemplateColumns: "110px 110px 1fr auto auto", gap: 8, alignItems: "center" }}
+                >
+                  <input
+                    placeholder="标识如 prod"
+                    aria-label="环境标识"
+                    disabled={!canManage}
+                    value={r.env_key}
+                    onChange={(e) =>
+                      setRows((prev) => prev.map((x, i) => (i === idx ? { ...x, env_key: e.target.value } : x)))
+                    }
+                  />
+                  <input
+                    placeholder="名称如 生产"
+                    aria-label="环境名称"
+                    disabled={!canManage}
+                    value={r.label}
+                    onChange={(e) =>
+                      setRows((prev) => prev.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))
+                    }
+                  />
+                  <input
+                    placeholder="精确单分支名如 main"
+                    aria-label="绑定分支"
+                    list={`dp-branches-${project.id}`}
+                    disabled={!canManage}
+                    value={r.branch_name}
+                    onChange={(e) =>
+                      setRows((prev) => prev.map((x, i) => (i === idx ? { ...x, branch_name: e.target.value } : x)))
+                    }
+                  />
+                  <label className="small" style={{ display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
+                    <input
+                      type="radio"
+                      name={`def-env-${project.id}`}
+                      disabled={!canManage}
+                      checked={r.is_default}
+                      onChange={() => setDefaultIdx(idx)}
+                    />
+                    默认基准
+                  </label>
+                  <div className="row-flex" style={{ gap: 6 }}>
+                    {r.head_commit && (
+                      <code className="muted small" title={`当前快照 ${r.head_commit}（${r.doc_count ?? 0} 篇）`}>
+                        {r.head_commit.slice(0, 7)}
+                      </code>
+                    )}
+                    {canManage && localProjectId && hasLocalRepo && r.head_commit && (
+                      <button
+                        className="btn small"
+                        disabled={resettingKey === r.env_key}
+                        title="远端分支强推改写时由管理员执行强制重置覆盖"
+                        onClick={() => forceResetSync(r.env_key)}
+                      >
+                        {resettingKey === r.env_key ? "重置中…" : "强制重置"}
+                      </button>
+                    )}
+                    {canManage && (
+                      <button className="link small danger" onClick={() => removeRow(idx)}>
+                        移除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </Dialog>
   );

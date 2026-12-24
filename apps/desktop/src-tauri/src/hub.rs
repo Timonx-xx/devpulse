@@ -409,6 +409,10 @@ impl HubClient {
                     Some(dp),
                 );
             }
+            if let Some(def_env) = item.get("default_env_key").and_then(Value::as_str) {
+                let val = if def_env.trim().is_empty() { None } else { Some(def_env.trim()) };
+                let _ = s.meta_set(&knowledge::project_default_env_meta_key(hp_id), val);
+            }
             active_ids.push(hp_id.to_string());
         }
         s.detach_stale_hub_projects(space_id, &active_ids)
@@ -468,12 +472,14 @@ async fn parse(resp: reqwest::Response) -> Result<Value, String> {
 }
 
 impl HubClient {
-    /// 从 Hub 拉取授权的共享知识库条目，镜像写入 `<data_dir>/hub-kb/<space_id>/`（支持团队公共层与项目隔离层）。
+    /// 从 Hub 游标分页拉取授权的共享知识库条目（默认不含正文 + 按本地 SHA-256 差量批量拉取 Blob），
+    /// 仅在 `has_more == false` 且全部缺失 Blob 落盘后才按目录清理旧文件；任一页断网绝不误删本地既有镜像。
     pub async fn pull_space_kb(
         &self,
         engine: &Engine,
         space_id: &str,
         hub_project_id: Option<&str>,
+        env_key: Option<&str>,
     ) -> Result<Value, String> {
         let Some((url, token)) = ({
             let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
@@ -481,27 +487,165 @@ impl HubClient {
         }) else {
             return Ok(json!({ "pulled": 0 }));
         };
-        let path = match hub_project_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(pid) => format!("/api/kb/entries?include_content=true&project_id={}", url_encode_q(pid)),
-            None => "/api/kb/entries?include_content=true".to_string(),
-        };
-        let resp = self.request(&url, &token, "GET", &path, None).await?;
-        let entries = resp
-            .get("entries")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+
+        let pid_opt = hub_project_id.map(str::trim).filter(|s| !s.is_empty());
+        let env_opt = env_key.map(str::trim).filter(|s| !s.is_empty());
+
+        // 1. 游标翻页拉取全部元数据，任一页出错直接返回 Err，不动本地镜像
+        let mut all_entries: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            if pages > 200 {
+                return Err("知识库分页拉取页数超限，已中止以保护本地镜像".into());
+            }
+            let mut path = String::from("/api/kb/entries?include_content=false&limit=200");
+            if let Some(pid) = pid_opt {
+                path.push_str("&project_id=");
+                path.push_str(&url_encode_q(pid));
+            }
+            if let Some(ek) = env_opt {
+                path.push_str("&env_key=");
+                path.push_str(&url_encode_q(ek));
+            }
+            if let Some(ref cur) = cursor {
+                path.push_str("&cursor=");
+                path.push_str(&url_encode_q(cur));
+            }
+            let resp = self.request(&url, &token, "GET", &path, None).await?;
+            let batch = resp
+                .get("entries")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            all_entries.extend(batch);
+            let has_more = resp.get("has_more").and_then(Value::as_bool).unwrap_or(false);
+            if !has_more {
+                break;
+            }
+            let next_cur = resp
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if next_cur.is_none() || next_cur == cursor {
+                break;
+            }
+            cursor = next_cur;
+        }
+
+        // 2. 比对本地镜像 SHA-256，收集缺失或变更的 content_sha256
         let data_dir = engine.data_dir().to_path_buf();
         let sid = space_id.to_string();
-        let target_pid = hub_project_id.map(str::to_string);
-        let (written, changed) = tokio::task::spawn_blocking(move || write_kb_mirror(&data_dir, &sid, target_pid.as_deref(), &entries))
-            .await
-            .map_err(|e| e.to_string())??;
+        let entries_for_scan = all_entries.clone();
+        let missing_hashes: Vec<String> = tokio::task::spawn_blocking(move || {
+            collect_missing_blob_hashes(&data_dir, &sid, &entries_for_scan)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        // 3. 分批（<= 50）请求 POST /api/kb/blobs/batch 拉取缺失正文；任一批失败直接返回 Err，不动本地镜像
+        let mut blobs: HashMap<String, String> = HashMap::new();
+        let mut queue: Vec<String> = missing_hashes;
+        let mut rounds = 0usize;
+        while !queue.is_empty() {
+            rounds += 1;
+            if rounds > 500 {
+                return Err("批量拉取知识库正文轮次超限".into());
+            }
+            let take = queue.len().min(50);
+            let chunk: Vec<String> = queue.drain(..take).collect();
+            let resp = self
+                .request(&url, &token, "POST", "/api/kb/blobs/batch", Some(json!({ "hashes": chunk })))
+                .await?;
+            if let Some(map) = resp.get("blobs").and_then(Value::as_object) {
+                for (k, v) in map {
+                    if let Some(text) = v.as_str() {
+                        blobs.insert(k.clone(), text.to_string());
+                    }
+                }
+            }
+            if resp.get("truncated").and_then(Value::as_bool).unwrap_or(false)
+                && let Some(rem) = resp.get("remaining_hashes").and_then(Value::as_array)
+            {
+                let mut re_queued = Vec::new();
+                for r in rem {
+                    if let Some(h) = r.as_str()
+                        && !blobs.contains_key(h)
+                    {
+                        re_queued.push(h.to_string());
+                    }
+                }
+                if !re_queued.is_empty() {
+                    re_queued.extend(queue);
+                    queue = re_queued;
+                }
+            }
+        }
+
+        // 4. 全部页与缺失正文齐全后，原子落盘并仅清理本次完整覆盖的目录
+        let data_dir2 = engine.data_dir().to_path_buf();
+        let sid2 = space_id.to_string();
+        let target_pid = pid_opt.map(str::to_string);
+        let target_env = env_opt.map(str::to_string);
+        let (written, changed) = tokio::task::spawn_blocking(move || {
+            write_kb_mirror_with_blobs(
+                &data_dir2,
+                &sid2,
+                target_pid.as_deref(),
+                target_env.as_deref(),
+                &all_entries,
+                &blobs,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         Ok(json!({ "ok": true, "pulled": written, "changed": changed }))
     }
 
-    /// 将本机项目已提交至 `HEAD` 的 `docs/` 与 `.ai/` 经脱敏扫描后增量同步到团队中心，随后刷新本地共享镜像。
-    pub async fn push_project_kb(&self, engine: &Engine, local_project_id: &str) -> Result<Value, String> {
+    /// 扫描本机仓库远端分支名列表并提交至 Hub 自动生成待确认环境候选（不自动激活）。
+    pub async fn guess_project_envs(&self, engine: &Engine, local_project_id: &str) -> Result<Value, String> {
+        let (hub_project_id, local_path, url, token) = {
+            let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            let proj = s.get_project(local_project_id).map_err(|e| e.to_string())?;
+            let hpid = proj
+                .project
+                .hub_project_id
+                .clone()
+                .ok_or_else(|| "该项目未绑定团队项目".to_string())?;
+            let lp = proj
+                .local_path
+                .map(PathBuf::from)
+                .ok_or_else(|| "该项目尚未绑定本地代码目录，无法扫描分支".to_string())?;
+            let (url, token) = self
+                .token_for(&s, &proj.project.space_id)?
+                .ok_or_else(|| "当前团队未连接或令牌已失效".to_string())?;
+            (hpid, lp, url, token)
+        };
+        let branches = tokio::task::spawn_blocking(move || devpulse_runner::git::list_remote_branches(&local_path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        self.request(
+            &url,
+            &token,
+            "POST",
+            &format!("/api/projects/{hub_project_id}/envs/guess"),
+            Some(json!({ "branches": branches })),
+        )
+        .await
+    }
+
+    /// 将本机项目已提交的 `docs/` 与 `.ai/` 经脱敏扫描后按环境映射（CAS 快进）或单快照模式同步到团队中心，随后刷新本地共享镜像。
+    pub async fn push_project_kb(
+        &self,
+        engine: &Engine,
+        local_project_id: &str,
+        target_env_key: Option<&str>,
+        force_reset: bool,
+    ) -> Result<Value, String> {
         let (space_id, hub_project_id, local_path, url, token) = {
             let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
             let proj = s.get_project(local_project_id).map_err(|e| e.to_string())?;
@@ -520,41 +664,212 @@ impl HubClient {
             (proj.project.space_id, hpid, lp, url, token)
         };
 
-        let (git_commit, docs, client_blocked) =
-            tokio::task::spawn_blocking(move || knowledge::collect_committed_repo_kb(&local_path))
+        // 先查询该项目已激活的环境分支映射
+        let envs_resp = self
+            .request(&url, &token, "GET", &format!("/api/projects/{hub_project_id}/envs"), None)
+            .await
+            .unwrap_or_else(|_| json!({ "active_envs": [] }));
+        let active_envs = envs_resp
+            .get("active_envs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(def_env) = envs_resp.get("default_env_key").and_then(Value::as_str) {
+            let mut s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            let val = if def_env.trim().is_empty() { None } else { Some(def_env.trim()) };
+            let _ = s.meta_set(&knowledge::project_default_env_meta_key(&hub_project_id), val);
+        }
+
+        let mut total_created = 0usize;
+        let mut total_updated = 0usize;
+        let mut total_unchanged = 0usize;
+        let mut total_pruned = 0usize;
+        let mut all_blocked: Vec<String> = Vec::new();
+        let mut env_results: Vec<Value> = Vec::new();
+        let mut skipped_non_ff: Vec<Value> = Vec::new();
+
+        if active_envs.is_empty() {
+            // 单快照兼容模式（0 个已激活环境）
+            let lp = local_path.clone();
+            let (git_commit, docs, client_blocked) =
+                tokio::task::spawn_blocking(move || knowledge::collect_committed_repo_kb(&lp))
+                    .await
+                    .map_err(|e| e.to_string())??;
+            all_blocked.extend(client_blocked);
+            let all_paths: Vec<String> = docs.iter().map(|d| d.path.clone()).collect();
+            let chunks: Vec<&[knowledge::SyncableKbDoc]> = if docs.is_empty() {
+                vec![&[][..]]
+            } else {
+                docs.chunks(200).collect()
+            };
+            let total_chunks = chunks.len();
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let is_final = idx + 1 == total_chunks;
+                let resp = self
+                    .request(
+                        &url,
+                        &token,
+                        "POST",
+                        "/api/kb/sync",
+                        Some(json!({
+                            "project_id": hub_project_id,
+                            "git_commit": git_commit,
+                            "prune_repo_paths": true,
+                            "is_final_batch": is_final,
+                            "all_repo_paths": if is_final { Some(&all_paths) } else { None },
+                            "entries": chunk,
+                        })),
+                    )
+                    .await?;
+                if let Some(rep) = resp.get("report") {
+                    total_created += rep["created"].as_u64().unwrap_or(0) as usize;
+                    total_updated += rep["updated"].as_u64().unwrap_or(0) as usize;
+                    total_unchanged += rep["unchanged"].as_u64().unwrap_or(0) as usize;
+                    total_pruned += rep["pruned"].as_u64().unwrap_or(0) as usize;
+                    if let Some(arr) = rep.get("blocked_sensitive").and_then(Value::as_array) {
+                        for v in arr {
+                            if let Some(s) = v.as_str() {
+                                all_blocked.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // 多环境分支快照 CAS 快进模式
+            let filter_ek = target_env_key.map(str::trim).filter(|s| !s.is_empty());
+            for env_item in active_envs {
+                let Some(ek) = env_item.get("env_key").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(want) = filter_ek
+                    && !ek.eq_ignore_ascii_case(want)
+                {
+                    continue;
+                }
+                let Some(branch_name) = env_item.get("branch_name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mv = env_item.get("mapping_version").and_then(Value::as_i64).unwrap_or(1);
+                let expected_head = env_item
+                    .get("head_commit")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+
+                let lp = local_path.clone();
+                let br_owned = branch_name.to_string();
+                let exp_clone = expected_head.clone();
+                let fetch_and_collect = tokio::task::spawn_blocking(move || -> Result<Option<(String, i64, Vec<knowledge::SyncableKbDoc>, Vec<String>, bool)>, String> {
+                    let (new_head, commit_at) = devpulse_runner::git::fetch_branch_head(&lp, &br_owned)
+                        .map_err(|e| format!("拉取分支 `{br_owned}` 失败：{e}"))?;
+                    if !force_reset && exp_clone.as_deref() == Some(new_head.as_str()) {
+                        return Ok(Some((new_head, commit_at, Vec::new(), Vec::new(), true)));
+                    }
+                    if !force_reset
+                        && let Some(ref old_head) = exp_clone
+                    {
+                        let is_ff = devpulse_runner::git::check_is_ancestor(&lp, old_head, &new_head).unwrap_or(false);
+                        if !is_ff {
+                            return Ok(None);
+                        }
+                    }
+                    let (sha, ts, docs, blocked) = knowledge::collect_committed_repo_kb_at_ref(&lp, &new_head)?;
+                    Ok(Some((sha, ts, docs, blocked, false)))
+                })
                 .await
                 .map_err(|e| e.to_string())??;
 
-        let resp = self
-            .request(
-                &url,
-                &token,
-                "POST",
-                "/api/kb/sync",
-                Some(json!({
-                    "project_id": hub_project_id,
-                    "git_commit": git_commit,
-                    "prune_repo_paths": true,
-                    "entries": docs,
-                })),
-            )
-            .await?;
-
-        let _ = self.pull_space_kb(engine, &space_id, Some(&hub_project_id)).await;
-
-        let mut report = resp.get("report").cloned().unwrap_or_else(|| json!({}));
-        let mut all_blocked = client_blocked;
-        if let Some(arr) = report.get("blocked_sensitive").and_then(Value::as_array) {
-            for v in arr {
-                if let Some(s) = v.as_str() {
-                    all_blocked.push(s.to_string());
+                let Some((new_head, commit_at, docs, client_blocked, up_to_date)) = fetch_and_collect else {
+                    skipped_non_ff.push(json!({
+                        "env_key": ek,
+                        "branch_name": branch_name,
+                        "expected_head": expected_head,
+                        "reason": "远端分支发生非快进改写（可能强推），已跳过同步，请管理员核查后执行强制重置",
+                    }));
+                    continue;
+                };
+                if up_to_date {
+                    env_results.push(json!({
+                        "env_key": ek,
+                        "branch_name": branch_name,
+                        "head_commit": new_head,
+                        "status": "up_to_date",
+                    }));
+                    continue;
                 }
+
+                all_blocked.extend(client_blocked);
+                let all_paths: Vec<String> = docs.iter().map(|d| d.path.clone()).collect();
+                let chunks: Vec<&[knowledge::SyncableKbDoc]> = if docs.is_empty() {
+                    vec![&[][..]]
+                } else {
+                    docs.chunks(200).collect()
+                };
+                let total_chunks = chunks.len();
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let is_final = idx + 1 == total_chunks;
+                    let resp = self
+                        .request(
+                            &url,
+                            &token,
+                            "POST",
+                            "/api/kb/sync",
+                            Some(json!({
+                                "project_id": hub_project_id,
+                                "env_key": ek,
+                                "source_branch": branch_name,
+                                "mapping_version": mv,
+                                "expected_head": expected_head,
+                                "new_head": new_head,
+                                "commit_at": commit_at,
+                                "force_reset": force_reset,
+                                "prune_repo_paths": true,
+                                "is_final_batch": is_final,
+                                "all_repo_paths": if is_final { Some(&all_paths) } else { None },
+                                "entries": chunk,
+                            })),
+                        )
+                        .await?;
+                    if let Some(rep) = resp.get("report") {
+                        total_created += rep["created"].as_u64().unwrap_or(0) as usize;
+                        total_updated += rep["updated"].as_u64().unwrap_or(0) as usize;
+                        total_unchanged += rep["unchanged"].as_u64().unwrap_or(0) as usize;
+                        total_pruned += rep["pruned"].as_u64().unwrap_or(0) as usize;
+                        if let Some(arr) = rep.get("blocked_sensitive").and_then(Value::as_array) {
+                            for v in arr {
+                                if let Some(s) = v.as_str() {
+                                    all_blocked.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                env_results.push(json!({
+                    "env_key": ek,
+                    "branch_name": branch_name,
+                    "head_commit": new_head,
+                    "status": "synced",
+                }));
             }
         }
-        if let Some(obj) = report.as_object_mut() {
-            obj.insert("blocked_sensitive".into(), json!(all_blocked));
-        }
-        Ok(json!({ "ok": true, "report": report }))
+
+        let _ = self
+            .pull_space_kb(engine, &space_id, Some(&hub_project_id), target_env_key)
+            .await;
+
+        Ok(json!({
+            "ok": true,
+            "report": {
+                "created": total_created,
+                "updated": total_updated,
+                "unchanged": total_unchanged,
+                "pruned": total_pruned,
+                "blocked_sensitive": all_blocked,
+                "envs": env_results,
+                "skipped_non_ff": skipped_non_ff,
+            }
+        }))
     }
 
     pub fn cancel_feishu_oauth(&self) {
@@ -882,17 +1197,99 @@ fn sanitize_mirror_rel(raw: &str) -> Option<PathBuf> {
     Some(pb)
 }
 
+fn mirror_base_dir_for_entry(
+    data_dir: &Path,
+    space_id: &str,
+    scope: &str,
+    project_id: Option<&str>,
+    env_key: &str,
+) -> Option<PathBuf> {
+    if scope == "team" {
+        return Some(kb_team_dir(data_dir, space_id));
+    }
+    let pid = project_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let ek = env_key.trim();
+    if ek.is_empty() {
+        Some(knowledge::hub_kb_project_shared_dir(data_dir, space_id, pid))
+    } else if !ek.contains('/') && !ek.contains('\\') && ek != "." && ek != ".." {
+        Some(knowledge::hub_kb_project_env_dir(data_dir, space_id, pid, ek))
+    } else {
+        None
+    }
+}
+
+fn collect_missing_blob_hashes(data_dir: &Path, space_id: &str, entries: &[Value]) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for e in entries {
+        if !e["deleted_at"].is_null() {
+            continue;
+        }
+        // 已内联正文（兼容旧测试或直接携带 content 的响应）无需再拉 Blob
+        if e.get("content").and_then(Value::as_str).is_some() {
+            continue;
+        }
+        let Some(sha) = e.get("content_sha256").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let scope = e["scope"].as_str().unwrap_or("");
+        let pid = e["project_id"].as_str();
+        let ek = e["env_key"].as_str().unwrap_or("");
+        let path_str = e["path"].as_str().unwrap_or("");
+        let (Some(base_dir), Some(rel)) = (
+            mirror_base_dir_for_entry(data_dir, space_id, scope, pid, ek),
+            sanitize_mirror_rel(path_str),
+        ) else {
+            continue;
+        };
+        let full = base_dir.join(&rel);
+        let local_matches = std::fs::read(&full)
+            .ok()
+            .is_some_and(|bytes| devpulse_core::sanitize::sha256_hex(&bytes) == sha);
+        if !local_matches && seen.insert(sha.to_string()) {
+            missing.push(sha.to_string());
+        }
+    }
+    missing
+}
+
+#[cfg(test)]
 fn write_kb_mirror(
     data_dir: &Path,
     space_id: &str,
     only_project_id: Option<&str>,
     entries: &[Value],
 ) -> Result<(usize, usize), String> {
+    write_kb_mirror_with_blobs(data_dir, space_id, only_project_id, None, entries, &HashMap::new())
+}
+
+fn write_kb_mirror_with_blobs(
+    data_dir: &Path,
+    space_id: &str,
+    only_project_id: Option<&str>,
+    only_env_key: Option<&str>,
+    entries: &[Value],
+    blobs: &HashMap<String, String>,
+) -> Result<(usize, usize), String> {
     let team_root = kb_team_dir(data_dir, space_id);
     let mut expected_by_dir: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
     expected_by_dir.insert(team_root.clone(), HashSet::new());
+    let mut touched_projects: HashSet<String> = HashSet::new();
+
     if let Some(pid) = only_project_id {
-        expected_by_dir.insert(kb_project_dir(data_dir, space_id, pid), HashSet::new());
+        touched_projects.insert(pid.to_string());
+        expected_by_dir.insert(knowledge::hub_kb_project_shared_dir(data_dir, space_id, pid), HashSet::new());
+        if let Some(ek) = only_env_key.map(str::trim).filter(|s| !s.is_empty() && *s != "_shared") {
+            expected_by_dir.insert(knowledge::hub_kb_project_env_dir(data_dir, space_id, pid, ek), HashSet::new());
+        } else if only_env_key.is_none() {
+            // 全量拉取该项目时，纳入本地已有的所有 env 目录以便清理已移除的环境快照
+            for existing_env in knowledge::list_local_mirror_envs(data_dir, space_id, pid) {
+                expected_by_dir.insert(
+                    knowledge::hub_kb_project_env_dir(data_dir, space_id, pid, &existing_env),
+                    HashSet::new(),
+                );
+            }
+        }
     }
 
     let mut written = 0usize;
@@ -902,38 +1299,75 @@ fn write_kb_mirror(
             continue;
         }
         let scope = e["scope"].as_str().unwrap_or("");
+        let pid = e["project_id"].as_str();
+        let ek = e["env_key"].as_str().unwrap_or("");
         let path_str = e["path"].as_str().unwrap_or("");
         let Some(rel) = sanitize_mirror_rel(path_str) else {
             continue;
         };
-        let Some(content) = e["content"].as_str() else {
+        let Some(base_dir) = mirror_base_dir_for_entry(data_dir, space_id, scope, pid, ek) else {
             continue;
         };
-        let base_dir = if scope == "team" {
-            team_root.clone()
-        } else if let Some(pid) = e["project_id"].as_str().filter(|s| !s.is_empty()) {
-            kb_project_dir(data_dir, space_id, pid)
-        } else {
-            continue;
-        };
+        if let Some(p) = pid.filter(|s| !s.is_empty()) {
+            touched_projects.insert(p.to_string());
+        }
         let full = base_dir.join(&rel);
-        if let Some(parent) = full.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| format!("创建共享知识库镜像目录失败：{err}"))?;
+
+        let content_opt: Option<&str> = e.get("content").and_then(Value::as_str).or_else(|| {
+            e.get("content_sha256")
+                .and_then(Value::as_str)
+                .and_then(|h| blobs.get(h).map(String::as_str))
+        });
+
+        if let Some(content) = content_opt {
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| format!("创建共享知识库镜像目录失败：{err}"))?;
+            }
+            let unchanged = std::fs::read_to_string(&full).ok().as_deref() == Some(content);
+            if !unchanged {
+                std::fs::write(&full, content).map_err(|err| format!("写入共享知识库镜像失败：{err}"))?;
+                changed += 1;
+            }
+            expected_by_dir.entry(base_dir).or_default().insert(full);
+            written += 1;
+        } else if let Some(sha) = e.get("content_sha256").and_then(Value::as_str)
+            && std::fs::read(&full)
+                .ok()
+                .is_some_and(|bytes| devpulse_core::sanitize::sha256_hex(&bytes) == sha)
+        {
+            // 本地已有同 SHA 文件，保留并计入白名单避免被清理
+            expected_by_dir.entry(base_dir).or_default().insert(full);
+            written += 1;
         }
-        let unchanged = std::fs::read_to_string(&full).ok().as_deref() == Some(content);
-        if !unchanged {
-            std::fs::write(&full, content).map_err(|err| format!("写入共享知识库镜像失败：{err}"))?;
-            changed += 1;
-        }
-        expected_by_dir.entry(base_dir).or_default().insert(full);
-        written += 1;
     }
 
+    // 清理本次完整覆盖的目录中的陈旧文件（绝不触碰未请求的其他 env 目录）
     for (dir, keep) in expected_by_dir {
         if dir.is_dir() {
             changed += prune_stale_mirror_files(&dir, &keep);
         }
     }
+
+    // 清理旧版平铺结构遗留在 <proj>/ 根目录下的旧文件（仅保留 `_shared/` 与 `envs/`）
+    for pid in touched_projects {
+        let pdir = kb_project_dir(data_dir, space_id, &pid);
+        if let Ok(rd) = std::fs::read_dir(&pdir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str == "_shared" || name_str == "envs" {
+                    continue;
+                }
+                let p = ent.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else if p.is_file() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
     Ok((written, changed))
 }
 
@@ -1034,7 +1468,7 @@ impl HubSyncScheduler {
                     continue;
                 }
                 let _ = self.hub.sync_space_projects(&self.engine, &space_id).await;
-                let _ = self.hub.pull_space_kb(&self.engine, &space_id, None).await;
+                let _ = self.hub.pull_space_kb(&self.engine, &space_id, None, None).await;
                 last_sync.insert(space_id, Instant::now());
             }
         }
@@ -1409,7 +1843,7 @@ impl HubStreamManager {
                                                 if topic_c == "projects.updated" {
                                                     let _ = hub.sync_space_projects(&engine, &sid).await;
                                                 }
-                                                let _ = hub.pull_space_kb(&engine, &sid, None).await;
+                                                let _ = hub.pull_space_kb(&engine, &sid, None, None).await;
                                                 let _ = app.emit(
                                                     "dp-hub-event",
                                                     json!({
@@ -2361,8 +2795,42 @@ fn dual_hub_isolation_keeps_sessions_and_kb_mirrors_separated() {
     .unwrap();
     assert_eq!((n_a, changed_a), (2, 2));
     assert!(kb_team_dir(&dir, &team_a.id).join("@team/rules.md").is_file());
-    assert!(kb_project_dir(&dir, &team_a.id, "hp-a1").join("@feishu/spec.md").is_file());
+    assert!(knowledge::hub_kb_project_shared_dir(&dir, &team_a.id, "hp-a1").join("@feishu/spec.md").is_file());
     assert!(!kb_team_dir(&dir, &team_b.id).exists());
+
+    // P1: 分环境目录隔离：清理 test 环境不得误删 prod 或 _shared 文件
+    let (n_env, _) = write_kb_mirror_with_blobs(
+        &dir,
+        &team_a.id,
+        Some("hp-a1"),
+        None,
+        &[
+            json!({"scope":"project","project_id":"hp-a1","env_key":"prod","path":"docs/a.md","content":"# PROD","deleted_at":null}),
+            json!({"scope":"project","project_id":"hp-a1","env_key":"test","path":"docs/a.md","content":"# TEST","deleted_at":null}),
+            json!({"scope":"project","project_id":"hp-a1","env_key":"","path":"@feishu/spec.md","content":"# A组飞书","deleted_at":null}),
+        ],
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(n_env, 3);
+    assert!(knowledge::hub_kb_project_env_dir(&dir, &team_a.id, "hp-a1", "prod").join("docs/a.md").is_file());
+    assert!(knowledge::hub_kb_project_env_dir(&dir, &team_a.id, "hp-a1", "test").join("docs/a.md").is_file());
+
+    // 仅拉取并清理 test 环境（移除 docs/a.md），prod/docs/a.md 与 _shared/@feishu/spec.md 必须完好
+    let _ = write_kb_mirror_with_blobs(
+        &dir,
+        &team_a.id,
+        Some("hp-a1"),
+        Some("test"),
+        &[
+            json!({"scope":"project","project_id":"hp-a1","env_key":"","path":"@feishu/spec.md","content":"# A组飞书","deleted_at":null}),
+        ],
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert!(!knowledge::hub_kb_project_env_dir(&dir, &team_a.id, "hp-a1", "test").join("docs/a.md").exists());
+    assert!(knowledge::hub_kb_project_env_dir(&dir, &team_a.id, "hp-a1", "prod").join("docs/a.md").is_file());
+    assert!(knowledge::hub_kb_project_shared_dir(&dir, &team_a.id, "hp-a1").join("@feishu/spec.md").is_file());
 
     hub.set_session(&mut store, &team_a.id, None, None, None).unwrap();
     assert!(hub.token_for(&store, &team_a.id).unwrap().is_none());
@@ -2637,6 +3105,149 @@ async fn hub_feishu_oauth_loopback_and_manual_complete_flow() {
         .await
         .unwrap();
     assert_eq!(manual["open_id"], "ou_mem_123");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p0_paginated_kb_pull_650_docs_and_zero_prune_on_page2_failure() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = std::env::temp_dir().join(format!("dp-pull-page-{}", devpulse_core::ids::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 构造 650 篇元数据与正文哈希映射
+    let mut meta_items: Vec<Value> = Vec::with_capacity(650);
+    let mut blob_map: HashMap<String, String> = HashMap::new();
+    for i in 0..650 {
+        let body = format!("# 文档 {i}\n分页镜像正文 {i}");
+        let sha = devpulse_core::sanitize::sha256_hex(body.as_bytes());
+        blob_map.insert(sha.clone(), body);
+        meta_items.push(json!({
+            "id": format!("e{i:04}"),
+            "scope": "project",
+            "project_id": "hp-big",
+            "env_key": "prod",
+            "path": format!("docs/d-{i:04}.md"),
+            "content_sha256": sha,
+            "updated_at": 10000 - i as i64,
+            "deleted_at": null,
+        }));
+    }
+
+    let fail_page2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_srv = fail_page2.clone();
+    let meta_srv = Arc::new(meta_items);
+    let blobs_srv = Arc::new(blob_map);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let fail_flag = fail_srv.clone();
+            let meta = meta_srv.clone();
+            let blobs = blobs_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        let cl = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let first = req.lines().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if first.starts_with("GET /api/kb/entries") {
+                    let offset: usize = target
+                        .split("cursor=p")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if offset >= 200 && fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("500 Internal Server Error", r#"{"error":"simulated network drop"}"#.to_string())
+                    } else {
+                        let end = (offset + 200).min(meta.len());
+                        let has_more = end < meta.len();
+                        let next_cursor = if has_more { Some(format!("p{end}")) } else { None };
+                        (
+                            "200 OK",
+                            json!({
+                                "entries": &meta[offset..end],
+                                "has_more": has_more,
+                                "next_cursor": next_cursor,
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if first.starts_with("POST /api/kb/blobs/batch") {
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let v: Value = serde_json::from_str(body_str).unwrap_or_default();
+                    let mut out = serde_json::Map::new();
+                    if let Some(arr) = v["hashes"].as_array() {
+                        assert!(arr.len() <= 50, "每批哈希不得超过 50");
+                        for h in arr {
+                            if let Some(s) = h.as_str()
+                                && let Some(c) = blobs.get(s)
+                            {
+                                out.insert(s.to_string(), json!(c));
+                            }
+                        }
+                    }
+                    ("200 OK", json!({ "blobs": out, "truncated": false, "remaining_hashes": [] }).to_string())
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut store = Store::open_in_memory().unwrap();
+    let url = format!("http://{addr}");
+    let team = store.upsert_team_space(&url, Some("tid-big"), "大项目团队").unwrap();
+    let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
+    hub.set_session(&mut store, &team.id, Some(&url), Some("tok-big"), None).unwrap();
+    let engine = Engine::new(Arc::new(Mutex::new(store)), dir.clone(), Arc::new(|_| {}));
+
+    // 1. 正常游标分页拉取全部 650 篇，无截断
+    let ok_res = hub.pull_space_kb(&engine, &team.id, Some("hp-big"), Some("prod")).await.unwrap();
+    assert_eq!(ok_res["pulled"], 650);
+    let prod_dir = knowledge::hub_kb_project_env_dir(&dir, &team.id, "hp-big", "prod");
+    assert!(prod_dir.join("docs/d-0000.md").is_file());
+    assert!(prod_dir.join("docs/d-0649.md").is_file());
+
+    // 2. 模拟第 2 页断网报错 -> 本地 650 篇镜像 0 误删
+    fail_page2.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = hub.pull_space_kb(&engine, &team.id, Some("hp-big"), Some("prod")).await.unwrap_err();
+    assert!(err.contains("simulated network drop") || err.contains("500"), "{err}");
+    let mut existing_count = 0usize;
+    for ent in std::fs::read_dir(prod_dir.join("docs")).unwrap().flatten() {
+        if ent.path().is_file() {
+            existing_count += 1;
+        }
+    }
+    assert_eq!(existing_count, 650, "分页中途断网报错时，本地既有镜像必须 0 误删");
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);

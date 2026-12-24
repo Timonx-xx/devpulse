@@ -12,23 +12,34 @@ export interface CachedKbSnapshot {
 const snapshots = new Map<string, CachedKbSnapshot>();
 const healthCache = new Map<string, KbHealth>();
 
-export function kbCacheKey(projectId: string, extraProjectIds?: string[] | null): string {
+export function kbCacheKey(
+  projectId: string,
+  extraProjectIds?: string[] | null,
+  envKey?: string | null,
+): string {
   const extras = [...new Set((extraProjectIds ?? []).map((x) => x.trim()).filter((x) => x && x !== projectId))].sort();
-  return extras.length ? `${projectId}::${extras.join(",")}` : projectId;
+  const env = (envKey ?? "").trim().toLowerCase();
+  const base = extras.length ? `${projectId}::${extras.join(",")}` : projectId;
+  return env ? `${base}@${env}` : base;
 }
 
-export function getCachedKbSnapshot(projectId: string, extraProjectIds?: string[] | null): CachedKbSnapshot | null {
+export function getCachedKbSnapshot(
+  projectId: string,
+  extraProjectIds?: string[] | null,
+  envKey?: string | null,
+): CachedKbSnapshot | null {
   if (!projectId) return null;
-  return snapshots.get(kbCacheKey(projectId, extraProjectIds)) ?? null;
+  return snapshots.get(kbCacheKey(projectId, extraProjectIds, envKey)) ?? null;
 }
 
 export function setCachedKbSnapshot(
   projectId: string,
   extraProjectIds: string[] | null | undefined,
   snap: Omit<CachedKbSnapshot, "updatedAt">,
+  envKey?: string | null,
 ): CachedKbSnapshot {
   const entry: CachedKbSnapshot = { ...snap, updatedAt: Date.now() };
-  snapshots.set(kbCacheKey(projectId, extraProjectIds), entry);
+  snapshots.set(kbCacheKey(projectId, extraProjectIds, envKey), entry);
   return entry;
 }
 
@@ -52,8 +63,9 @@ export function patchCachedKbFreshness(
   processed: number,
   total: number,
   freshnessReady: boolean,
+  envKey?: string | null,
 ): CachedKbSnapshot | null {
-  const key = kbCacheKey(projectId, extraProjectIds);
+  const key = kbCacheKey(projectId, extraProjectIds, envKey);
   const cur = snapshots.get(key);
   if (!cur) return null;
   const next: CachedKbSnapshot = {

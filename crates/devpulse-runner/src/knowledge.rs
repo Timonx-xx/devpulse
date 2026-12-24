@@ -2274,6 +2274,53 @@ pub fn hub_kb_project_dir(data_dir: &Path, space_id: &str, hub_project_id: &str)
     hub_kb_mirror_root(data_dir, space_id).join(hub_project_id)
 }
 
+/// 团队项目跨环境共享层目录（`<data_dir>/hub-kb/<space_id>/<hub_project_id>/_shared`）。
+pub fn hub_kb_project_shared_dir(data_dir: &Path, space_id: &str, hub_project_id: &str) -> PathBuf {
+    hub_kb_project_dir(data_dir, space_id, hub_project_id).join("_shared")
+}
+
+/// 团队项目指定环境快照目录（`<data_dir>/hub-kb/<space_id>/<hub_project_id>/envs/<env_key>`）。
+pub fn hub_kb_project_env_dir(data_dir: &Path, space_id: &str, hub_project_id: &str, env_key: &str) -> PathBuf {
+    hub_kb_project_dir(data_dir, space_id, hub_project_id).join("envs").join(env_key)
+}
+
+/// 列出本地镜像目录中已拉取的环境标识（按字母排序）。
+pub fn list_local_mirror_envs(data_dir: &Path, space_id: &str, hub_project_id: &str) -> Vec<String> {
+    let envs_dir = hub_kb_project_dir(data_dir, space_id, hub_project_id).join("envs");
+    let Ok(rd) = std::fs::read_dir(&envs_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        if ent.path().is_dir() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if !name.is_empty() && !name.starts_with('.') {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 本地 SQLite `meta` 中记录的团队项目默认环境键名。
+pub fn project_default_env_meta_key(hub_project_id: &str) -> String {
+    format!("hub_project_default_env:{hub_project_id}")
+}
+
+fn sanitize_env_key_opt(raw: Option<&str>) -> Option<String> {
+    let k = raw.map(str::trim).filter(|s| !s.is_empty())?.to_ascii_lowercase();
+    if k.len() < 2
+        || k.len() > 24
+        || matches!(k.as_str(), "_team" | "_shared" | "envs" | "all" | "default" | "local")
+        || !k.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        || !k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+    {
+        return None;
+    }
+    Some(k)
+}
+
 /// 本机项目级辅助知识库目录（`<data_dir>/project-kb/<project_id>`），用于免仓库项目的飞书同步文档镜像。
 pub fn project_local_kb_dir(data_dir: &Path, project_id: &str) -> PathBuf {
     data_dir.join("project-kb").join(project_id)
@@ -2308,24 +2355,107 @@ pub struct ProjectKbContext {
     pub project_name: String,
 }
 
-/// 统一构建项目知识库检索上下文：无论项目是否绑定本机代码目录，均可融合团队共享知识库、飞书镜像与 Apifox 摘要。
+/// 统一构建项目知识库检索上下文（默认环境 / 本地工作区）。
 pub fn context_for_project(
     data_dir: &Path,
     store: &devpulse_core::Store,
     project_id: &str,
     extra_project_ids: &[String],
 ) -> Res<ProjectKbContext> {
+    context_for_project_env(data_dir, store, project_id, extra_project_ids, None)
+}
+
+/// 统一构建项目知识库检索上下文（贯穿 `env_key`）：
+/// - 当 `env_key` 显式指定为具体环境（如 `Some("prod")` / `Some("test")`）时，仅加载该环境镜像 `envs/<env_key>/`
+///   与跨环境 `_shared/` 及 `@team/`，且不以本机工作区文件遮蔽远端环境快照；
+/// - 当 `env_key` 为 `None` 时：有仓成员优先本机工作区并叠加 `_shared/` 与默认环境镜像；免仓库成员自动读取项目默认环境镜像与 `_shared/`。
+pub fn context_for_project_env(
+    data_dir: &Path,
+    store: &devpulse_core::Store,
+    project_id: &str,
+    extra_project_ids: &[String],
+    env_key: Option<&str>,
+) -> Res<ProjectKbContext> {
     let proj = store.get_project(project_id).map_err(|e| e.to_string())?;
-    let local_root = proj
+    let explicit_env = sanitize_env_key_opt(env_key);
+    let raw_local_root = proj
         .local_path
         .as_deref()
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
+    // 显式切换到某个 Hub 环境快照查看/检索/问答时，不让本地工作区文件覆盖目标环境快照
+    let local_root = if explicit_env.is_some() { None } else { raw_local_root };
     let mut overlays = Vec::new();
     let space_is_team = store
         .get_space(&proj.project.space_id)
         .ok()
         .is_some_and(|sp| sp.kind == devpulse_core::model::SpaceKind::Team);
+
+    let push_hub_project_overlays = |overlays: &mut Vec<KbOverlay>,
+                                     fallback_cwd: &mut Option<PathBuf>,
+                                     space_id: &str,
+                                     hpid: &str,
+                                     wanted_env: Option<&str>,
+                                     root_label: &str,
+                                     scope_label: &str,
+                                     path_prefix: &str| {
+        let pdir = hub_kb_project_dir(data_dir, space_id, hpid);
+        let shared_dir = hub_kb_project_shared_dir(data_dir, space_id, hpid);
+        let envs_root = pdir.join("envs");
+        let has_structured = shared_dir.is_dir() || envs_root.is_dir();
+
+        if has_structured {
+            let resolved_env = wanted_env
+                .map(str::to_string)
+                .or_else(|| {
+                    store
+                        .meta_get(&project_default_env_meta_key(hpid))
+                        .ok()
+                        .flatten()
+                        .and_then(|s| sanitize_env_key_opt(Some(&s)))
+                        .filter(|ek| hub_kb_project_env_dir(data_dir, space_id, hpid, ek).is_dir())
+                })
+                .or_else(|| list_local_mirror_envs(data_dir, space_id, hpid).into_iter().next());
+
+            if let Some(ref ek) = resolved_env {
+                let edir = hub_kb_project_env_dir(data_dir, space_id, hpid, ek);
+                if fallback_cwd.is_none() {
+                    let _ = std::fs::create_dir_all(&edir);
+                    *fallback_cwd = Some(edir.clone());
+                }
+                overlays.push(KbOverlay {
+                    dir: edir,
+                    root_label: root_label.to_string(),
+                    source_kind: "hub".into(),
+                    scope: scope_label.to_string(),
+                    path_prefix: path_prefix.to_string(),
+                });
+            }
+            if fallback_cwd.is_none() {
+                let _ = std::fs::create_dir_all(&shared_dir);
+                *fallback_cwd = Some(shared_dir.clone());
+            }
+            overlays.push(KbOverlay {
+                dir: shared_dir,
+                root_label: root_label.to_string(),
+                source_kind: "hub".into(),
+                scope: scope_label.to_string(),
+                path_prefix: path_prefix.to_string(),
+            });
+        } else {
+            if fallback_cwd.is_none() {
+                let _ = std::fs::create_dir_all(&pdir);
+                *fallback_cwd = Some(pdir.clone());
+            }
+            overlays.push(KbOverlay {
+                dir: pdir,
+                root_label: root_label.to_string(),
+                source_kind: "hub".into(),
+                scope: scope_label.to_string(),
+                path_prefix: path_prefix.to_string(),
+            });
+        }
+    };
 
     let mut fallback_cwd = local_root.clone();
     if space_is_team {
@@ -2338,20 +2468,18 @@ pub fn context_for_project(
             path_prefix: String::new(),
         });
         if let Some(ref hpid) = proj.project.hub_project_id {
-            let pdir = hub_kb_project_dir(data_dir, &proj.project.space_id, hpid);
-            if fallback_cwd.is_none() {
-                let _ = std::fs::create_dir_all(&pdir);
-                fallback_cwd = Some(pdir.clone());
-            }
-            overlays.push(KbOverlay {
-                dir: pdir,
-                root_label: "@hub".into(),
-                source_kind: "hub".into(),
-                scope: String::new(),
-                path_prefix: String::new(),
-            });
+            push_hub_project_overlays(
+                &mut overlays,
+                &mut fallback_cwd,
+                &proj.project.space_id,
+                hpid,
+                explicit_env.as_deref(),
+                "@hub",
+                "",
+                "",
+            );
         }
-        // 跨授权项目参考（严格限定在同一 Team Space 内，禁止跨团队串数据）
+        // 跨授权项目参考（严格限定在同一 Team Space 内，且只挂目标项目默认环境 + 共享层）
         for raw_extra in extra_project_ids {
             let epid = raw_extra.trim();
             if epid.is_empty() || epid == project_id {
@@ -2361,15 +2489,19 @@ pub fn context_for_project(
                 && ep.project.space_id == proj.project.space_id
                 && let Some(ref ehpid) = ep.project.hub_project_id
             {
-                let edir = hub_kb_project_dir(data_dir, &ep.project.space_id, ehpid);
                 let label = format!("@ref/{}", ep.project.name);
-                overlays.push(KbOverlay {
-                    dir: edir,
-                    root_label: label.clone(),
-                    source_kind: "hub".into(),
-                    scope: ep.project.name.clone(),
-                    path_prefix: format!("{label}/"),
-                });
+                let prefix = format!("{label}/");
+                let mut ignored_cwd = Some(PathBuf::new());
+                push_hub_project_overlays(
+                    &mut overlays,
+                    &mut ignored_cwd,
+                    &ep.project.space_id,
+                    ehpid,
+                    None,
+                    &label,
+                    &ep.project.name,
+                    &prefix,
+                );
             }
         }
     }
@@ -2464,47 +2596,107 @@ pub struct SyncableKbDoc {
     pub category: String,
     pub policy: String,
     pub tags: Vec<String>,
+    pub covers: Vec<String>,
     pub content: String,
 }
 
-static CLIENT_SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-    vec![
-        ("私钥 PEM 块", Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap()),
-        ("GitHub 访问令牌", Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap()),
-        ("GitHub Fine-Grained Token", Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").unwrap()),
-        ("AWS Access Key", Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap()),
-        ("OpenAI / Anthropic API Key", Regex::new(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b").unwrap()),
-        ("Slack Token", Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b").unwrap()),
-        ("Bearer 令牌", Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._-]{24,}\b").unwrap()),
-        (
-            "硬编码敏感凭据赋值",
-            Regex::new(r#"(?i)\b(?:app_secret|client_secret|api_key|api_secret|access_token|private_key|db_password|password)\s*[:=]\s*["']?([A-Za-z0-9/+_=-]{16,})["']?"#).unwrap(),
-        ),
-    ]
-});
-
-/// 客户端推 Hub 前的敏感路径与密钥扫描门禁（命中即 100% 阻断不离机）。
+/// 客户端推 Hub 前的敏感路径与密钥扫描门禁（复用 `devpulse-core::sanitize` 多行状态机与连接串扫描，命中即 100% 阻断不离机）。
 pub fn scan_secret_reason(path: &str, content: &str) -> Option<&'static str> {
-    if devpulse_core::capsule::is_sensitive_path(path) {
-        return Some("敏感凭据文件路径");
-    }
-    for (label, re) in CLIENT_SECRET_PATTERNS.iter() {
-        if let Some(m) = re.find(content) {
-            let low = m.as_str().to_lowercase();
-            if low.contains("changeme")
-                || low.contains("example")
-                || low.contains("placeholder")
-                || low.contains("your_")
-                || low.contains("xxxxxxxx")
-                || low.contains("<token>")
-                || low.contains("<secret>")
-            {
-                continue;
+    devpulse_core::sanitize::detect_secret_reason(path, content)
+}
+
+/// 从 `git ls-tree` 路径列表中零检出识别知识库根目录（`docs/` 与 `.ai/`，含深度 `<= 5` 的子项目）。
+fn discover_kb_roots_from_paths(paths: &[String]) -> Vec<KbRoot> {
+    const IGNORED: &[&str] = &[
+        ".git", "node_modules", "target", "dist", "build", "out", "coverage",
+        ".next", ".nuxt", ".output", ".venv", "venv", "__pycache__", "vendor",
+        "third_party", ".gradle", ".mvn", ".idea", ".vscode", ".turbo", ".cache",
+        ".devpulse", "worktrees", "Pods", "DerivedData", "tmp", "temp",
+    ];
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let segs: Vec<&str> = path.split('/').collect();
+        if segs.len() < 2 {
+            continue;
+        }
+        // 在前 6 层目录段中查找第一个 docs / .ai 目录段（跳过隐藏目录与构建目录）
+        for (idx, seg) in segs[..segs.len() - 1].iter().enumerate() {
+            if idx > 5 {
+                break;
             }
-            return Some(*label);
+            let is_docs = seg.eq_ignore_ascii_case("docs");
+            let is_ai = seg.eq_ignore_ascii_case(".ai");
+            if is_docs || is_ai {
+                let root_path = segs[..=idx].join("/");
+                if seen.insert(root_path.clone()) {
+                    let scope = if idx == 0 { String::new() } else { segs[..idx].join("/") };
+                    out.push(KbRoot {
+                        path: root_path,
+                        kind: if is_ai { "ai".into() } else { "docs".into() },
+                        scope,
+                    });
+                }
+                break;
+            }
+            if seg.starts_with('.') || IGNORED.contains(seg) {
+                break;
+            }
         }
     }
-    None
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// 零检出采集指定 Git 引用/提交（如 `origin/main`、`origin/test` 或 40 位 SHA）中的 `docs/` 与 `.ai/` Markdown，
+/// 经脱敏门禁过滤后返回 `(commit_sha, commit_at_ms, docs, blocked)`。
+pub fn collect_committed_repo_kb_at_ref(
+    root: &Path,
+    commit_ref: &str,
+) -> Res<(String, i64, Vec<SyncableKbDoc>, Vec<String>)> {
+    let sha = git::run(root, &["rev-parse", "--verify", &format!("{}^{{commit}}", commit_ref.trim())])
+        .map_err(|e| e.to_string())?;
+    let commit_at_ms: i64 = git::run(root, &["show", "-s", "--format=%ct", &sha])
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1000);
+
+    let all_paths = git::list_tree_paths(root, &sha).map_err(|e| e.to_string())?;
+    let kb_roots = discover_kb_roots_from_paths(&all_paths);
+
+    let mut docs = Vec::new();
+    let mut blocked = Vec::new();
+    for rel in all_paths {
+        if !rel.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        let Some(kr) = find_root_for(&rel, &kb_roots) else {
+            continue;
+        };
+        let content = match git::show_file_at_commit(root, &sha, &rel) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        if content.len() as u64 > MAX_FILE {
+            continue;
+        }
+        if let Some(reason) = scan_secret_reason(&rel, &content) {
+            blocked.push(format!("{rel}（{reason}）"));
+            continue;
+        }
+        let parsed = parse(root, kr, rel.clone(), &content, 0);
+        docs.push(SyncableKbDoc {
+            path: rel,
+            title: parsed.title,
+            category: parsed.category,
+            policy: parsed.policy,
+            tags: parsed.tags,
+            covers: parsed.covers,
+            content,
+        });
+    }
+    Ok((sha, commit_at_ms, docs, blocked))
 }
 
 /// 采集项目当前分支已提交（`HEAD`）的 `docs/` 与 `.ai/` Markdown，经脱敏门禁过滤后返回 `(head_commit, docs, blocked)`。
@@ -2548,6 +2740,7 @@ pub fn collect_committed_repo_kb(root: &Path) -> Res<(Option<String>, Vec<Syncab
             category: parsed.category,
             policy: parsed.policy,
             tags: parsed.tags,
+            covers: parsed.covers,
             content,
         });
     }
@@ -5672,6 +5865,91 @@ mod layered_tests {
             assert_eq!(b.freshness.state, e.freshness.state, "path={}", e.path);
             assert_eq!(b.freshness.changed, e.freshness.changed, "path={}", e.path);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_zero_checkout_branch_collection_and_env_key_isolation_in_list_search_qa() {
+        let root = std::env::temp_dir().join(format!("dp-kb-env-{}", devpulse_core::ids::new_id()));
+        let repo = root.join("repo");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let put = |rel: &str, text: &str| {
+            let p = repo.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let commit = |msg: &str| {
+            git::run(&repo, &["add", "-A"]).unwrap();
+            git::run(&repo, &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", msg]).unwrap();
+        };
+
+        // 1. 构造含 main 与 test 两个不同文档内容的仓库，并停留在 main 分支不检出 test
+        git::run(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        put("docs/arch.md", "# 生产架构\nprod_only_token_alpha\n");
+        commit("prod init");
+        git::run(&repo, &["checkout", "-qb", "test"]).unwrap();
+        put("docs/arch.md", "# 测试架构\ntest_only_token_beta\n");
+        put("docs/secret.md", "postgres://admin:shortpw@10.0.0.1/db\n");
+        commit("test docs");
+        git::run(&repo, &["checkout", "-q", "main"]).unwrap();
+
+        // 零检出采集 test 分支文档，工作区仍保持在 main
+        let (test_sha, _, test_docs, blocked) = collect_committed_repo_kb_at_ref(&repo, "test").unwrap();
+        assert_eq!(test_sha.len(), 40);
+        assert_eq!(git::current_branch(&repo).as_deref(), Some("main"));
+        assert_eq!(test_docs.len(), 1);
+        assert_eq!(test_docs[0].path, "docs/arch.md");
+        assert!(test_docs[0].content.contains("test_only_token_beta"));
+        assert_eq!(blocked.len(), 1, "短密码 DSN 必须在客户端出站前被拦截");
+
+        // 2. 验证 env_key 贯穿镜像/查询/搜索/问答（含免仓库项目）
+        let mut st = devpulse_core::Store::open_in_memory().unwrap();
+        let sp = st.upsert_team_space("https://hub.example", Some("t1"), "研发团队").unwrap();
+        let proj = st
+            .upsert_hub_project(&sp.id, "hp1", "支付中心", None, None)
+            .unwrap();
+        st.meta_set(&project_default_env_meta_key("hp1"), Some("prod")).unwrap();
+
+        let prod_dir = hub_kb_project_env_dir(&data_dir, &sp.id, "hp1", "prod");
+        let test_dir = hub_kb_project_env_dir(&data_dir, &sp.id, "hp1", "test");
+        let shared_dir = hub_kb_project_shared_dir(&data_dir, &sp.id, "hp1");
+        std::fs::create_dir_all(prod_dir.join("docs")).unwrap();
+        std::fs::create_dir_all(test_dir.join("docs")).unwrap();
+        std::fs::create_dir_all(shared_dir.join("@feishu")).unwrap();
+        std::fs::write(prod_dir.join("docs/arch.md"), "# 生产架构\nprod_only_token_alpha\n").unwrap();
+        std::fs::write(test_dir.join("docs/arch.md"), "# 测试架构\ntest_only_token_beta\n").unwrap();
+        std::fs::write(shared_dir.join("@feishu/spec.md"), "# 跨环境共享规格\nshared_gamma\n").unwrap();
+
+        // 默认环境应命中 prod + _shared，绝不串出 test
+        let ctx_default = context_for_project_env(&data_dir, &st, &proj.project.id, &[], None).unwrap();
+        assert!(ctx_default.local_root.is_none());
+        let prod_hits = search_with_overlays(ctx_default.local_root.as_deref(), &ctx_default.overlays, "prod_only_token_alpha");
+        assert_eq!(prod_hits.len(), 1);
+        let prod_no_leak = search_with_overlays(ctx_default.local_root.as_deref(), &ctx_default.overlays, "test_only_token_beta");
+        assert!(prod_no_leak.is_empty(), "prod 环境查询不得串出 test 内容");
+
+        // 切换到 test 环境：查询/阅读/问答均命中 test + _shared，绝不串出 prod
+        let ctx_test = context_for_project_env(&data_dir, &st, &proj.project.id, &[], Some("test")).unwrap();
+        let test_hits = search_with_overlays(ctx_test.local_root.as_deref(), &ctx_test.overlays, "test_only_token_beta");
+        assert_eq!(test_hits.len(), 1);
+        let test_no_leak = search_with_overlays(ctx_test.local_root.as_deref(), &ctx_test.overlays, "prod_only_token_alpha");
+        assert!(test_no_leak.is_empty(), "test 环境查询不得串出 prod 内容");
+        let test_shared = read_doc_with_overlays(ctx_test.local_root.as_deref(), &ctx_test.overlays, "@feishu/spec.md").unwrap();
+        assert!(test_shared.contains("shared_gamma"));
+        let qa = retrieve_for_qa_with_overlays(
+            ctx_test.local_root.as_deref(),
+            &ctx_test.overlays,
+            "test_only_token_beta",
+            None,
+            4,
+        );
+        assert!(qa.citations.iter().any(|c| c.path == "docs/arch.md"));
+        assert!(qa.context_markdown.contains("test_only_token_beta"));
+        assert!(!qa.context_markdown.contains("prod_only_token_alpha"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
