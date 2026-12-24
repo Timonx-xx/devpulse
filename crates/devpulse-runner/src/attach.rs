@@ -115,11 +115,30 @@ pub fn collect(data_dir: &Path, task_id: &str, paths: &[String]) -> Res<Vec<Atta
     collect_into(&task_dir(data_dir, task_id), paths)
 }
 
-/// 缩略图用的 data URL，仅限图像文件。
+/// 仅按文件头放行可预览媒体，不影响发送给模型时的图像/文件分类。
+fn preview_mime(bytes: &[u8]) -> Option<&'static str> {
+    image_mime(bytes).or(match bytes {
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => Some("audio/wav"),
+        [b'I', b'D', b'3', ..] | [0xff, 0xfb | 0xf3 | 0xf2, ..] => Some("audio/mpeg"),
+        [b'O', b'g', b'g', b'S', ..] => Some("audio/ogg"),
+        [_, _, _, _, b'f', b't', b'y', b'p', b'M', b'4', b'A', ..] => Some("audio/mp4"),
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => Some("video/mp4"),
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => Some("video/webm"),
+        _ => None,
+    })
+}
+
 pub fn preview(path: &str) -> Res<String> {
-    let a = inspect(path)?;
-    let mime = mime_of(Path::new(path)).filter(|_| a.kind == "image").ok_or("不是可预览的图片")?;
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    use std::io::Read;
+    if inspect(path)?.size > MAX_IMAGE {
+        return Err("仅支持预览 20 MB 以内的媒体".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(MAX_IMAGE + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_IMAGE {
+        return Err("文件超过预览限制".into());
+    }
+    let mime = preview_mime(&bytes).ok_or("不支持该媒体格式")?;
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }
 
@@ -137,6 +156,13 @@ pub fn inputs(list: &[Attachment]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_checks_media_headers() {
+        assert_eq!(preview_mime(b"RIFF0000WAVE"), Some("audio/wav"));
+        assert_eq!(preview_mime(b"0000ftypisom"), Some("video/mp4"));
+        assert_eq!(preview_mime(b"<html>"), None);
+    }
 
     #[test]
     fn collect_copies_and_builds_inputs() {

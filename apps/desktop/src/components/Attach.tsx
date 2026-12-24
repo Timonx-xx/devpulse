@@ -1,3 +1,4 @@
+import { Dialog } from "./Dialog";
 import { useEffect, useRef, useState, type ClipboardEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -60,29 +61,38 @@ export function useAttachments() {
   };
 }
 
-const thumbs = new Map<string, Promise<string | null>>();
-function Thumb({ path }: { path: string }) {
-  const [src, setSrc] = useState<string | null>(null);
+function AttachmentCard({ file, onRemove }: { file: Attachment; onRemove?: (path: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [src, setSrc] = useState<string>();
+  const [error, setError] = useState(false);
+  const image = file.kind === "image";
+  const media = image || /\.(mp4|m4a|webm|mov|wav|ogg|mp3)$/i.test(file.name);
+  const large = file.size > 20 * 1048576;
+  const load = image || open;
   useEffect(() => {
-    let off = false;
-    if (!thumbs.has(path)) thumbs.set(path, api.attachPreview(path).catch(() => null));
-    thumbs.get(path)!.then((s) => !off && setSrc(s));
-    return () => { off = true; };
-  }, [path]);
-  return src ? <img src={src} alt="" /> : <Icon name="image" />;
+    if (large || !load) return;
+    let active = true;
+    api.attachPreview(file.path).then(url => { if (active) setSrc(url); }, () => { if (active) setError(true); });
+    return () => { active = false; };
+  }, [file.path, large, load]);
+  const label = !media ? "文件" : large ? "超过 20 MB，无法预览" : error ? "预览不可用" : image ? "图片" : "音视频";
+  const body = <>
+    <span className="att-p">{image && src && !error ? <img src={src} alt="" onError={() => setError(true)} /> : <Icon name={image ? "image" : "file"} />}</span>
+    <span className="att-t"><b>{file.name}</b><small>{label} · {fmtSize(file.size)}</small></span>
+  </>;
+  return <div className={"att-i " + file.kind} title={file.name}>
+    {media && !large && !error ? <button className="preview-trigger" aria-label={"预览 " + file.name} onClick={() => setOpen(true)}>{body}</button> : body}
+    {onRemove && <button aria-label={`移除 ${file.name}`} onClick={() => onRemove(file.path)}><Icon name="x" size={11} /></button>}
+    {open && <Dialog wide title={file.name} onClose={() => { setOpen(false); if (!image) setSrc(undefined); }}>
+      <div className="media-preview">{error ? "文件已移除或当前设备不支持该格式" : !src ? "加载中…" :
+        src.startsWith("data:image/") ? <img src={src} alt={file.name} /> :
+        src.startsWith("data:audio/") ? <audio controls src={src} onError={() => setError(true)} /> :
+        <video controls playsInline src={src} onError={() => setError(true)} />}</div>
+    </Dialog>}
+  </div>;
 }
 
 export function AttachStrip({ list, onRemove }: { list: Attachment[]; onRemove?: (path: string) => void }) {
-  if (!list.length) return null;
-  return (
-    <div className="att">
-      {list.map((a) => (
-        <div key={a.path} className={"att-i " + a.kind} title={`${a.name} · ${fmtSize(a.size)}`}>
-          <span className="att-p">{a.kind === "image" ? <Thumb path={a.path} /> : <Icon name="file" />}</span>
-          <span className="att-t"><b>{a.name}</b><small>{a.kind === "image" ? "图片" : "文件"} · {fmtSize(a.size)}</small></span>
-          {onRemove && <button aria-label={`移除 ${a.name}`} onClick={() => onRemove(a.path)}><Icon name="x" size={11} /></button>}
-        </div>
-      ))}
-    </div>
-  );
+  return list.length ? <div className="att">{list.map(file =>
+    <AttachmentCard key={file.path} file={file} onRemove={onRemove} />)}</div> : null;
 }
