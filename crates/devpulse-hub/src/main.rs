@@ -483,7 +483,7 @@ async fn health(State(hub): State<Hub>) -> ApiResult {
     let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
-    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "version": env!("CARGO_PKG_VERSION"), "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
+    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "protocol_min": devpulse_core::protocol::MIN, "protocol_max": devpulse_core::protocol::CURRENT, "version": env!("CARGO_PKG_VERSION"), "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
 }
 
 fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
@@ -1841,6 +1841,11 @@ async fn events(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<Afte
 }
 
 async fn team_guard(State(hub): State<Hub>, req: axum::extract::Request, next: axum::middleware::Next) -> Result<Response, ApiError> {
+    use devpulse_core::protocol::{HEADER, MIN, CURRENT, check};
+    if let Some(raw) = req.headers().get(HEADER) {
+        let n = raw.to_str().ok().and_then(|s| s.parse().ok()).ok_or_else(|| bad("桌面协议格式无效"))?;
+        check(n, MIN, CURRENT).map_err(|e| ApiError(StatusCode::UPGRADE_REQUIRED, e.into()))?;
+    }
     // Authenticated routes already reject revoked tokens with 401, clearing desktop sessions.
     let path = req.uri().path();
     if path.starts_with("/api/feishu/") || matches!(path, "/api/setup" | "/api/register" | "/api/login") {

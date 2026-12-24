@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use devpulse_core::Store;
+use devpulse_core::{Store, protocol};
 use devpulse_core::model::{ItemKind, NewTask, ProjectView, SpaceKind, TaskStatus, TurnStatus};
 use devpulse_runner::feishu::bot::resolve_project;
 use devpulse_runner::feishu::secrets::{HubSessionSecret, SecretVault};
@@ -42,6 +42,7 @@ pub struct HubFeishuOAuthStart {
 
 #[derive(Clone)]
 pub struct HubClient {
+    checked: Arc<Mutex<HashMap<String, Instant>>>,
     http: reqwest::Client,
     vault: Arc<SecretVault>,
     credentials: Arc<crate::hub_credentials::HubCredentials>,
@@ -98,6 +99,7 @@ impl HubClient {
     pub fn new(vault: Arc<SecretVault>) -> Self {
         Self {
             vault,
+            checked: Default::default(),
             credentials: Default::default(),
             migration_pending: Default::default(),
             pending_oauth: Arc::new(Mutex::new(None)),
@@ -313,14 +315,31 @@ impl HubClient {
         }
     }
 
+    async fn handshake(&self, base: &str) -> Result<(), String> {
+        if self.checked.lock().unwrap().get(base).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return Ok(());
+        }
+        let resp = self.http.get(format!("{base}/api/health")).send().await.map_err(net_err)?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err("缺少协议握手，请先升级 Hub".into());
+        }
+        let v = parse(resp).await?;
+        let number = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        protocol::check(protocol::CURRENT, number("protocol_min"), number("protocol_max"))?;
+        if v["service"] != "devpulse-hub" { return Err("请检查团队中心地址".into()); }
+        self.checked.lock().unwrap().insert(base.into(), Instant::now());
+        Ok(())
+    }
+
     /// `kind`：`setup`（首个管理员）/ `login` / `register`（邀请码）。
     pub async fn auth(&self, url: &str, kind: &str, mut body: Value, device: &str) -> Result<HubAuthResult, String> {
         if !["setup", "login", "register"].contains(&kind) {
             return Err("未知鉴权方式".into());
         }
         let base = normalize(url)?;
+        self.handshake(&base).await?;
         body["device"] = json!(device);
-        let resp = self.http.post(format!("{base}/api/{kind}")).json(&body).send().await.map_err(net_err)?;
+        let resp = self.http.post(format!("{base}/api/{kind}")).header(protocol::HEADER, protocol::CURRENT).json(&body).send().await.map_err(net_err)?;
         let v = parse(resp).await?;
         let token = v.get("token").and_then(Value::as_str).ok_or("团队中心未返回令牌")?.to_string();
         let user = v.get("user").cloned().unwrap_or(Value::Null);
@@ -334,8 +353,9 @@ impl HubClient {
             return Err("非法路径".into());
         }
         let base = normalize(url)?;
+        self.handshake(&base).await?;
         let m = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| "非法方法")?;
-        let mut req = self.http.request(m, format!("{base}{path}")).bearer_auth(token);
+        let mut req = self.http.request(m, format!("{base}{path}")).header(protocol::HEADER, protocol::CURRENT).bearer_auth(token);
         let hook_update = body.as_ref().and_then(|v| v["require_commit_hook"].as_bool())
             .filter(|_| path == "/api/team" && method.eq_ignore_ascii_case("PUT"));
         let drift_update = body.as_ref().and_then(|v| v["drift_policy"].as_str())
@@ -1734,10 +1754,21 @@ impl HubStreamManager {
                 error: None,
             });
 
+            if let Err(error) = self.hub.handshake(&url).await {
+                self.set_status(HubStreamStatus {
+                    space_id: space_id.clone(), mode: "reconnecting".into(), connected: false,
+                    last_seq: last_seq.max(0), error: Some(error),
+                });
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                }
+            }
             let stream_url = format!("{url}/api/stream?after={last_seq}");
             let req_fut = self
                 .stream_http
                 .get(&stream_url)
+                .header(protocol::HEADER, protocol::CURRENT)
                 .bearer_auth(&token)
                 .header("accept", "text/event-stream")
                 .send();
@@ -2646,6 +2677,9 @@ fn describe_hub_approval(payload: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+const HEALTH: &str = r#"{"service":"devpulse-hub","protocol_min":1,"protocol_max":1}"#;
+
 #[tokio::test]
 async fn old_hub_never_confirms_unsupported_policy_or_dispatch() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2657,6 +2691,7 @@ async fn old_hub_never_confirms_unsupported_policy_or_dispatch() {
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        hub.checked.lock().unwrap().insert(url.clone(), Instant::now());
         let server = async {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0; 4096];
@@ -2869,7 +2904,7 @@ async fn sync_scheduler_pulls_projects_and_kb_without_pushing_local_tasks() {
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let body = if req.starts_with("POST /api/tasks/sync") {
+                let body = if req.starts_with("GET /api/health") { HEALTH } else if req.starts_with("POST /api/tasks/sync") {
                     task_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     r#"{"error":"removed"}"#
                 } else if req.starts_with("GET /api/kb/entries") {
@@ -2947,7 +2982,7 @@ async fn dispatch_bridge_applies_feishu_cancel_action_and_stops_local_task() {
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let body = if req.starts_with("DELETE /api/feishu/dispatches/disp_1/actions/ack") {
+                let body = if req.starts_with("GET /api/health") { HEALTH.to_owned() } else if req.starts_with("DELETE /api/feishu/dispatches/disp_1/actions/ack") {
                     ack_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     r#"{"ok":true}"#.to_string()
                 } else {
@@ -3028,7 +3063,7 @@ async fn hub_feishu_oauth_loopback_and_manual_complete_flow() {
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let body = if req.starts_with("POST /api/feishu/oauth/start") {
+                let body = if req.starts_with("GET /api/health") { HEALTH.to_owned() } else if req.starts_with("POST /api/feishu/oauth/start") {
                     json!({
                         "state": "st_hub_001",
                         "expires_at": devpulse_core::ids::now_ms() + 60_000,
@@ -3173,7 +3208,7 @@ async fn p0_paginated_kb_pull_650_docs_and_zero_prune_on_page2_failure() {
                 let req = String::from_utf8_lossy(&raw);
                 let first = req.lines().next().unwrap_or("");
                 let target = first.split_whitespace().nth(1).unwrap_or("/");
-                let (status, body) = if first.starts_with("GET /api/kb/entries") {
+                let (status, body) = if target == "/api/health" { ("200 OK", HEALTH.to_owned()) } else if first.starts_with("GET /api/kb/entries") {
                     let offset: usize = target
                         .split("cursor=p")
                         .nth(1)
