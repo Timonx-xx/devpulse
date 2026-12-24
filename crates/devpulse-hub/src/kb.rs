@@ -432,7 +432,7 @@ pub struct ListKbQuery {
     pub project_id: Option<String>,
     #[serde(default)]
     pub since: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::de_opt_bool")]
     pub include_content: Option<bool>,
 }
 

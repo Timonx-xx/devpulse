@@ -112,6 +112,68 @@ fn bad(msg: &str) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.into())
 }
 
+/// 兼容 query string 中的 `1/0/true/false/yes/no/on/off`（`serde_urlencoded` 默认仅接受 `true/false`）。
+pub(crate) fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptBoolVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptBoolVisitor {
+        type Value = Option<bool>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a boolean or boolean-like string (true/false/1/0/yes/no/on/off)")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            d.deserialize_any(self)
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            match v {
+                0 => Ok(Some(false)),
+                1 => Ok(Some(true)),
+                _ => Err(E::custom(format!("invalid boolean integer: {v}"))),
+            }
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            match v {
+                0 => Ok(Some(false)),
+                1 => Ok(Some(true)),
+                _ => Err(E::custom(format!("invalid boolean integer: {v}"))),
+            }
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "" => Ok(None),
+                "1" | "true" | "yes" | "on" => Ok(Some(true)),
+                "0" | "false" | "no" | "off" => Ok(Some(false)),
+                other => Err(E::custom(format!("invalid boolean value: {other}"))),
+            }
+        }
+    }
+
+    deserializer.deserialize_option(OptBoolVisitor)
+}
+
 type ApiResult = Result<Json<Value>, ApiError>;
 
 #[derive(Clone)]
@@ -2597,5 +2659,188 @@ mod tests {
         let items = pool["capsules"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["title"], "下单页优惠券叠加异常");
+    }
+
+    #[tokio::test]
+    async fn http_project_create_creator_membership_and_bool_query_params() {
+        let h = hub();
+        let admin_token = {
+            let db = h.db();
+            db.execute("INSERT INTO users VALUES ('admin1','admin1','管理员','changeme','admin',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('mem1','mem1','成员','changeme','member',0,NULL)", []).unwrap();
+            h.issue_token(&db, "admin1", None).unwrap()
+        };
+        let member_token = {
+            let db = h.db();
+            h.issue_token(&db, "mem1", None).unwrap()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app(h).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. 管理员创建私有项目：创建者应自动成为项目维护者成员
+        let created_resp = client
+            .post(format!("{base}/api/projects"))
+            .bearer_auth(&admin_token)
+            .json(&json!({
+                "name": "订单中心",
+                "slug": "order-hub",
+                "visibility": "private"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), reqwest::StatusCode::OK);
+        let created: Value = created_resp.json().await.unwrap();
+        let pid = created["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["project"]["my_role"], "maintainer");
+        assert_eq!(created["project"]["is_member"], true);
+        assert_eq!(created["project"]["member_count"], 1);
+
+        // 核对成员接口包含创建者（maintainer）
+        let mem_resp = client
+            .get(format!("{base}/api/projects/{pid}/members"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mem_resp.status(), reqwest::StatusCode::OK);
+        let mem_json: Value = mem_resp.json().await.unwrap();
+        let members = mem_json["members"].as_array().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0]["user_id"], "admin1");
+        assert_eq!(members[0]["project_role"], "maintainer");
+
+        // 2. 经真实 HTTP Query 反序列化校验 ?all=1 / ?all=true / ?all=0 / ?all=false / 无参数
+        for path in [
+            "/api/projects",
+            "/api/projects?all=1",
+            "/api/projects?all=true",
+            "/api/projects?all=0",
+            "/api/projects?all=false",
+        ] {
+            let r = client
+                .get(format!("{base}{path}"))
+                .bearer_auth(&admin_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK, "path={path}");
+            let body: Value = r.json().await.unwrap();
+            let list = body["projects"].as_array().unwrap();
+            assert_eq!(list.len(), 1, "path={path}");
+            assert_eq!(list[0]["id"], pid, "path={path}");
+            assert_eq!(list[0]["my_role"], "maintainer", "path={path}");
+            assert_eq!(list[0]["is_member"], true, "path={path}");
+        }
+
+        // 非管理员传 ?all=1 返回 200 但仍严格隔离未授权私有项目
+        let mem_list = client
+            .get(format!("{base}/api/projects?all=1"))
+            .bearer_auth(&member_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mem_list.status(), reqwest::StatusCode::OK);
+        let mem_body: Value = mem_list.json().await.unwrap();
+        assert!(mem_body["projects"].as_array().unwrap().is_empty());
+
+        // 非法布尔值仍返回 400
+        let bad_q = client
+            .get(format!("{base}/api/projects?all=invalid"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_q.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3. 归档后验证 include_archived=1 / true 均正常生效
+        let del = client
+            .delete(format!("{base}/api/projects/{pid}"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), reqwest::StatusCode::OK);
+
+        let active_only: Value = client
+            .get(format!("{base}/api/projects?all=1"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(active_only["projects"].as_array().unwrap().is_empty());
+
+        for path in [
+            "/api/projects?all=1&include_archived=1",
+            "/api/projects?all=true&include_archived=true",
+        ] {
+            let r = client
+                .get(format!("{base}{path}"))
+                .bearer_auth(&admin_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK, "path={path}");
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(body["projects"].as_array().unwrap().len(), 1, "path={path}");
+        }
+
+        // 4. 顺带回归 /api/kb/entries?include_content=1 / true / 0
+        let kb_put = client
+            .post(format!("{base}/api/kb/entries"))
+            .bearer_auth(&admin_token)
+            .json(&json!({
+                "scope": "team",
+                "path": "docs/rules.md",
+                "title": "研发规范",
+                "content": "# 团队规范正文"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kb_put.status(), reqwest::StatusCode::OK);
+
+        for path in [
+            "/api/kb/entries?include_content=1",
+            "/api/kb/entries?include_content=true",
+        ] {
+            let r = client
+                .get(format!("{base}{path}"))
+                .bearer_auth(&admin_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK, "path={path}");
+            let body: Value = r.json().await.unwrap();
+            let entries = body["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "path={path}");
+            assert_eq!(entries[0]["content"], "# 团队规范正文", "path={path}");
+        }
+
+        let kb_no_content = client
+            .get(format!("{base}/api/kb/entries?include_content=0"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kb_no_content.status(), reqwest::StatusCode::OK);
+        let kb_nc_body: Value = kb_no_content.json().await.unwrap();
+        assert!(kb_nc_body["entries"][0]["content"].is_null());
+
+        srv.abort();
     }
 }

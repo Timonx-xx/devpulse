@@ -396,8 +396,8 @@ impl HubClient {
             return Ok(json!({ "pulled": 0 }));
         };
         let path = match hub_project_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(pid) => format!("/api/kb/entries?include_content=1&project_id={}", url_encode_q(pid)),
-            None => "/api/kb/entries?include_content=1".to_string(),
+            Some(pid) => format!("/api/kb/entries?include_content=true&project_id={}", url_encode_q(pid)),
+            None => "/api/kb/entries?include_content=true".to_string(),
         };
         let resp = self.request(&url, &token, "GET", &path, None).await?;
         let entries = resp

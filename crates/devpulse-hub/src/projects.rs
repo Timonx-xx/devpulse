@@ -133,6 +133,10 @@ pub fn ensure_default_project_on_setup(tx: &Connection, admin_id: &str, now: i64
         .query_row("SELECT id FROM hub_projects ORDER BY created_at ASC LIMIT 1", [], |r| r.get::<_, String>(0))
         .optional()?
     {
+        tx.execute(
+            "INSERT OR IGNORE INTO hub_project_members(project_id,user_id,project_role,added_at) VALUES (?1,?2,'maintainer',?3)",
+            params![existing, admin_id, now],
+        )?;
         return Ok(existing);
     }
     let pid = new_id();
@@ -335,9 +339,9 @@ pub async fn update_team_meta(State(hub): State<Hub>, headers: HeaderMap, Json(r
 
 #[derive(Deserialize, Default)]
 pub struct ListProjectsQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::de_opt_bool")]
     pub all: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::de_opt_bool")]
     pub include_archived: Option<bool>,
 }
 

@@ -670,9 +670,9 @@ function TeamHome({
       const actUrl = nextActivityProject
         ? `/api/activity?project_id=${encodeURIComponent(nextActivityProject)}`
         : "/api/activity";
-      const projUrl = isAdmin ? "/api/projects?all=1" : "/api/projects";
+      const projUrl = isAdmin ? "/api/projects?all=true" : "/api/projects";
       const [p, u, a] = await Promise.all([
-        api.hub("GET", projUrl, undefined, spaceId).catch(() => ({ projects: [] })),
+        api.hub("GET", projUrl, undefined, spaceId),
         api.hub("GET", "/api/contacts", undefined, spaceId),
         api.hub("GET", actUrl, undefined, spaceId).catch(() => ({ activity: [] })),
       ]);
