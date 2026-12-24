@@ -1,6 +1,6 @@
 import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
-import { agentDisplayName } from "../agent";
+import { AgentMark, ProjectDot } from "../components/SessionInfo";
 import { api, onHubEvent, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief, type TeamActivityItem } from "../api";
 import { actions, activeTeamOf, onPulse, scopedProjectsOf, scopedTasksOf, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
@@ -76,7 +76,6 @@ function LiveView() {
   const agents = useStore((s) => s.agents);
   const enabledAgents = agents.filter((a) => a.enabled);
   const activeAgentId = (settings?.default_agent && enabledAgents.some((a) => a.id === settings.default_agent)) ? settings.default_agent : enabledAgents[0]?.id ?? "codex";
-  const agentLabel = enabledAgents.length > 1 ? `${agentDisplayName(activeAgentId, agents)} +${enabledAgents.length - 1}` : agentDisplayName(activeAgentId, agents);
   const { models } = useModels(activeAgentId);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);
@@ -140,22 +139,28 @@ function LiveView() {
 
   return (
     <>
+      {((hub && !hub.connected) || sync?.last_error) && <div className="route-banner"><Icon name="alert" />
+        {hub && !hub.connected ? "团队中心已离线，本机任务可以继续，团队动态暂时不会更新。" : "上次同步没有成功，其他设备的状态可能已过期。"}
+      </div>}
+      {attention.length > 0 && <div className="route-banner"><Icon name="shield" />有 {attention.length} 个任务需要你确认后才能继续。</div>}
       {attention.length > 0 && (
         <Section title="待处理" count={attention.length}>
           {attention.map((t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} />)}
         </Section>
       )}
-      <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"} mates={[]}
-        devices={devices} localId={localId} hub={hub} sync={sync} agentLabel={agentLabel} model={settings?.model ? `${modelName(models, settings.model)}${settings.effort ? ` · ${effortLabel(settings.effort)}` : ""}` : "默认模型"} now={now} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
+      <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"}
+        devices={devices} localId={localId} hub={hub} sync={sync} engines={enabledAgents.map(a => a.id)} model={settings?.model ? `${modelName(models, settings.model)}${settings.effort ? ` · ${effortLabel(settings.effort)}` : ""}` : "默认模型"} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
       <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button>}>
         {working.length === 0 && <p className="ov-none">{pick ? "当前筛选下没有进行中的任务" : "没有进行中的任务"}</p>}
         {working.map((t) => {
           const start = briefs[t.id]?.started_at;
-          const step = stepOf(live[t.id]);
+          const progress = live[t.id];
+          const step = stepOf(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
+            Object.values(progress?.deltas ?? {}).findLast(d => d.kind === "agent")?.text.slice(-70) || "执行中";
           return (
             <button key={t.id} className="lrow" onClick={() => open(t)}>
-              <span className="tile"><Icon name="terminal" /></span>
-              <span className="lrow-t"><b>{t.title}</b><small>{place(t)}{step && ` · ${step}`}</small></span>
+              <AgentMark engine={briefs[t.id]?.engine} />
+              <span className="lrow-t"><b>{t.title}</b><small><ProjectDot id={t.project_id} />{step} · {place(t)}</small></span>
               <time>{start ? clock(now - start) : ""}</time>
             </button>
           );

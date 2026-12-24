@@ -423,26 +423,6 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .tile { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--node); box-shadow: 0 0 0 .5px var(--node-bd); color: var(--l2); } .tile .icon { width: 14px; height: 14px; }
 .tile.warn { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); box-shadow: none; } .tile.bad { background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--danger); box-shadow: none; }
 /* 链路拓扑 */
-.lmap { background: var(--win2); border-radius: 14px; overflow: hidden; }
-.lmap-top { display: flex; align-items: center; justify-content: space-between; height: 48px; padding: 8px 15px 0 21px; } .lmap-top b { font-weight: 600; }
-.lmap-box { position: relative; margin: 6px 21px 0; }
-.lmap-stage { position: absolute; left: 50%; top: 0; transform-origin: 50% 0; } .lmap-stage > svg { position: absolute; inset: 0; overflow: visible; }
-.lm-edge { fill: none; stroke: var(--line); stroke-width: 1; transition: opacity .15s; } .lm-edge.on { stroke: color-mix(in srgb, var(--comet) 34%, transparent); stroke-width: 1.3; } .lm-edge.dim, .lm-node.dim { opacity: .14; } .lm-edge.ask { stroke: color-mix(in srgb, var(--dot-w) 60%, transparent); stroke-width: 1.3; } .lm-edge.meta { stroke-dasharray: 2 4; stroke-linecap: round; stroke: var(--l4); } .lm-edge.off { opacity: .5; }
-/* 流光：浅色下是深蓝的墨点，深色下是带微光的亮点 */
-.lm-comets { position: absolute; inset: 0; pointer-events: none; } .lm-comet { --c: var(--comet); } .lm-comet.ask { --c: var(--dot-w); } .lm-comet i { position: absolute; left: -2px; top: -2px; width: 4px; height: 4px; border-radius: 50%; background: var(--c); will-change: transform, opacity; } .lm-comet i:first-child { box-shadow: 0 0 7px 1px color-mix(in srgb, var(--c) var(--comet-glow), transparent); }
-.lm-key { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--l2); } .lm-key i { width: 18px; border-top: 1.5px solid color-mix(in srgb, var(--comet) 50%, transparent); } .lm-key i.meta { margin-left: 9px; border-top: 1.5px dotted var(--l3); }
-.lm-node .avatar { width: 26px; height: 26px; font-size: 11px; } .lm-node small.warn { color: var(--warn); } .lm-node.ghost { background: none; box-shadow: none; border: 1px dashed var(--l4); color: var(--l2); } .lm-node.ghost b { font-weight: 400; } .lm-node.bad small { color: var(--danger); } .lm-node.p > small { flex: none; }
-.lm-card { position: absolute; border-radius: 16px; background: var(--node); box-shadow: 0 0 0 .8px var(--node-bd) inset, 0 6px 22px rgba(0,0,0,.05); padding: 5px; transition: opacity .15s, box-shadow .2s; } .lm-card.dim { opacity: .25; } .lm-card.run { box-shadow: 0 0 0 1px color-mix(in srgb, var(--comet) 26%, var(--node-bd)) inset, 0 6px 22px rgba(0,0,0,.06); } .lm-card.pin { box-shadow: 0 0 0 1.5px var(--accent) inset; }
-.lm-dev, .lm-task { display: flex; align-items: center; width: 100%; border: 0; background: none; text-align: left; border-radius: 11px; } .lm-dev { gap: 10px; height: 46px; padding: 0 8px; } .lm-dev small { font-size: 10.5px; line-height: 14px; color: var(--l2); } .lm-dev:hover, .lm-task:hover { background: var(--fill); } .lm-dev b { font-weight: 600 !important; }
-.lm-agent { display: flex; align-items: center; gap: 8px; height: 36px; margin: 0 3px 1px; padding: 0 9px; border-radius: 9px; background: var(--fill); font-size: 12px; } .lm-agent b { font-weight: 600; } .lm-agent small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--l2); } .lm-agent em { flex: none; font-style: normal; font-size: 11px; color: var(--l2); } .lm-beat { display: grid; color: var(--l2); } .run .lm-beat, .run .lm-agent em { color: var(--accent-fg); }
-.lm-task { gap: 9px; height: 31px; padding: 0 12px; font-size: 12px; } .lm-task b { flex: 1; min-width: 0; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .lm-task small { flex: none; font-size: 11px; color: var(--l2); font-variant-numeric: tabular-nums; } .lm-task.dim { opacity: .3; } .lm-task .dot { margin: 0 3px; }
-.lm-live { position: relative; flex: none; width: 6px; height: 6px; margin: 0 3px; border-radius: 50%; background: var(--comet); } .lm-live::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--comet); animation: halo 2.6s ease-out infinite; } @keyframes halo { 0% { transform: scale(1); opacity: .4; } 70%, 100% { transform: scale(2.8); opacity: 0; } }
-.lm-rest { display: block; height: 20px; padding-left: 33px; font-size: 11px; color: var(--l3); }
-.lm-node { position: absolute; display: flex; align-items: center; gap: 10px; padding: 0 9px; border: 0; border-radius: 12px; background: var(--node); box-shadow: 0 0 0 .8px var(--node-bd) inset; text-align: left; transition: opacity .15s, box-shadow .12s; } .lm-node > .icon { color: var(--l2); } .lm-node.p { padding: 0 10px; gap: 8px; }
-button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-node.pin { box-shadow: 0 0 0 1.3px var(--accent) inset; }
-.lm-t { flex: 1; min-width: 0; } .lm-t b, .lm-t small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .lm-t b { font-size: 12.5px; font-weight: 500; line-height: 17px; } .lm-node small { font-size: 10.5px; line-height: 14px; color: var(--l2); font-variant-numeric: tabular-nums; }
-.lm-ic { position: relative; flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--fill); color: var(--l2); } .lm-ic i { position: absolute; right: -3px; bottom: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--dot-ok); border: 1.5px solid var(--node); }
-.lm-more { position: absolute; text-align: center; font-size: 11.5px; color: var(--l2); }
 /* 用量与额度（概览） */
 .us { display: flex; flex-direction: column; gap: 13px; }
 .us-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -1647,3 +1627,33 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .att-msg .image .att-p { width: 110px; height: 76px; }
 .media-preview { display: grid; place-items: center; min-height: 120px; }
 .media-preview :is(img, video, audio) { max-width: 100%; max-height: 68vh; }
+.route-map { margin-block: 18px; padding: 16px 20px 22px; background: var(--win2); border: 1px solid var(--sep); border-radius: 16px; }
+.route-map header, .route-banner { display:flex; align-items:center; gap: 10px; }
+.route-map header { justify-content: space-between; margin-bottom: 8px; }
+.route-map header span, .routes small { font-size: 12px; color: var(--l2); }
+.route-banner { padding: 10px 14px; border-radius: 10px; margin: 8px 0; background: color-mix(in srgb,var(--warn) 9%,transparent); }
+.route-banner .icon { color: var(--warn); }
+.routes { position: relative; background: radial-gradient(var(--sep) .8px,transparent 1px) center/16px 16px; }
+.routes svg:not(.icon) { position: absolute; width: 100%; height: 100%; fill: none; stroke: var(--edge); }
+.routes path { vector-effect: non-scaling-stroke; }
+.routes .offline { stroke-dasharray: 5 5; }
+.routes .waiting { stroke: var(--warn); }
+.routes .flow { stroke: var(--accent-fg); stroke-width: 1.6px; stroke-dasharray: 7 4 1 4; }
+@media (prefers-reduced-motion: no-preference) { .routes .flow { animation: route-shift 2s linear infinite; } }
+@keyframes route-shift { to { stroke-dashoffset: -32; } }
+.route-node, .route-hub { position: absolute; transform: translateY(-50%); background: var(--win); border-radius: 12px; border: 1px solid var(--edge); }
+.route-node { display: flex; align-items: center; right: 0; height: 54px; width: 27%; gap: 7px; padding: 0 12px; text-align: left; }
+.route-node.origin { left: 0; }
+.route-node .source-mark { width: 25px; height: 25px; border-radius: 8px; background: var(--fill); }
+.route-node > span:last-child { min-width: 0; flex: 1; }
+.route-node :is(b,small), .route-hub :is(b,small) { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.route-node small { margin-top: 3px; font-size: 11px; }
+.route-node button:hover, button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--accent-fg); }
+.presence { width: 7px; height: 7px; border-radius: 50%; background: var(--c0); flex: none; }
+.presence.online { background: var(--ok); }
+.route-hub { top: 50%; left: 38%; width: 24%; text-align: center; padding: 16px 7px; border-color: color-mix(in srgb,var(--accent) 32%,var(--edge)); }
+.route-hub .icon, .route-hub strong { color: var(--accent-fg); }
+.route-hub b { margin: 6px 0; font-size: 14px; }
+.route-hub small { margin: 5px 0 9px; }
+.lrow > .agent-mark { width: 28px; height: 26px; font-size: 12px; }
+@media (max-width: 700px) { .route-map { padding: 12px; overflow-x: auto; } .routes { min-width: 550px; } }

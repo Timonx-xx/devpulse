@@ -33,3 +33,11 @@ test("文件统计含二进制，测试命令区分失败与不明结果", () =>
   expect(testRuns(["/bin/zsh -lc 'cargo test'", "cd ui && pnpm test", "echo pytest", "go test ./... | tail"].map((command,i) =>
     ({ kind:"command", payload:{command, exitCode:i} } as TurnItem)))).toBe("通过 1 · 失败 1 · 未知 1");
 });
+
+import { linkCounts } from "../src/overview/LinkMap";
+test("链路汇总与概览使用同样的终态过滤", () => {
+  const tasks = ["done","stopped","active","attention","attention"].map((status,i) => ({id:String(i),status})) as import("../src/api").Task[];
+  const briefs = Object.fromEntries(tasks.map(t => [t.id,{turn_status:t.id==="4"?"failed":"waiting_input"}])) as Record<string,import("../src/api").TaskBrief>;
+  expect(linkCounts(tasks,briefs)).toMatchObject({running:1, waiting:1});
+  expect(linkCounts(tasks.slice(0,2),briefs).label).toBe("空闲");
+});
