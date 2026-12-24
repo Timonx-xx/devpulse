@@ -16,7 +16,6 @@ fn git_stdout(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=DEVPULSE_RELEASE_TAG");
-    println!("cargo:rerun-if-env-changed=DEVPULSE_UPDATE_REPO");
     if let Some(head_path) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) {
         println!("cargo:rerun-if-changed={head_path}");
     }

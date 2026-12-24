@@ -6,17 +6,31 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "../src/api";
 import { actions } from "../src/store";
 import { UpdateBanner } from "../src/components/UpdateBanner";
+import { About } from "../src/pages/SettingsPage";
 
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(() => Promise.resolve(() => {})) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(() => Promise.resolve()) }));
 vi.mock("../src/api", () => ({
   api: {
+    appInfo: vi.fn(() =>
+      Promise.resolve({
+        version: "0.2.35-v2-rust.3dd0566f",
+        build_tag: "v0.2.35-v2-rust.3dd0566f",
+        build_commit: "3dd0566",
+        data_dir: "/tmp/devpulse",
+        device_id: "dev-test",
+      }),
+    ),
     updateCheck: vi.fn(),
     updateConfig: vi.fn(),
+    updateSaveConfig: vi.fn(),
     updateDownloadInstall: vi.fn(),
     updateDismiss: vi.fn(() => Promise.resolve()),
   },
   errText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
   formatBytes: (n: number) => `${n} B`,
+  timeAgo: () => "刚刚",
 }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -102,6 +116,81 @@ test("发现签名更新时一键触发静默安装；失败时显示可读中�
   expect(openUrl).toHaveBeenCalledWith(releaseUrl);
 });
 
+test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入框与保存按钮），默认关闭预发布并仅在手动开启后切换", async () => {
+  const formalUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.36-v2-rust.726173c0";
+  vi.mocked(api.updateConfig).mockResolvedValueOnce({
+    repo: "Timonx-xx/devpulse",
+    default_repo: "Timonx-xx/devpulse",
+    include_prerelease: false,
+    dismissed_tag: null,
+    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+  });
+  vi.mocked(api.updateSaveConfig).mockResolvedValueOnce({
+    repo: "Timonx-xx/devpulse",
+    default_repo: "Timonx-xx/devpulse",
+    include_prerelease: true,
+    dismissed_tag: null,
+    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases",
+  });
+  vi.mocked(api.updateCheck).mockResolvedValue({
+    current_version: "0.2.35-v2-rust.3dd0566f",
+    current_tag: "v0.2.35-v2-rust.3dd0566f",
+    current_commit: "3dd0566",
+    repo: "Timonx-xx/devpulse",
+    include_prerelease: false,
+    has_update: true,
+    dismissed: false,
+    checked_at: Date.now(),
+    manual_download_url: formalUrl,
+    latest: {
+      tag_name: "v0.2.36-v2-rust.726173c0",
+      version: "0.2.36-v2-rust.726173c0",
+      name: "DevPulse v0.2.36 正式版",
+      body: "正式版更新说明",
+      html_url: formalUrl,
+      published_at: "2026-12-24T12:56:43Z",
+      prerelease: false,
+      asset: {
+        name: "DevPulse_0.2.36-v2-rust.726173c0_x64-setup.exe",
+        size: 5_242_880,
+        download_url: `${formalUrl}/DevPulse_0.2.36-v2-rust.726173c0_x64-setup.exe`,
+        target: "windows",
+        signed: true,
+      },
+    },
+  });
+
+  await act(async () => {
+    await actions.checkUpdate(true);
+    root.render(<About onOpenStorage={vi.fn()} />);
+  });
+
+  // 1. 固定展示官方更新源，移除仓库输入框与保存/恢复默认按钮
+  expect(container.textContent).toContain("Timonx-xx/devpulse");
+  expect(container.querySelector('input[aria-label="GitHub Release 仓库"]')).toBeNull();
+  expect(container.querySelector('input:not([type="checkbox"])')).toBeNull();
+  const buttonTexts = [...container.querySelectorAll("button")].map((b) => b.textContent?.trim());
+  expect(buttonTexts).not.toContain("保存");
+  expect(buttonTexts).not.toContain("恢复默认");
+
+  // 2. 正式版 Release 展示无「预发布」标签
+  expect(container.textContent).toContain("v0.2.36-v2-rust.726173c0");
+  expect(container.querySelector(".update-card .pill.s-attention")).toBeNull();
+
+  // 3. 接收预发布版本开关默认关闭，手动勾选后仅提交 include_prerelease: true 并重新检查
+  const sw = container.querySelector('input[type="checkbox"].switch') as HTMLInputElement;
+  expect(sw).toBeTruthy();
+  expect(sw.checked).toBe(false);
+
+  await act(async () => {
+    sw.click();
+    await Promise.resolve();
+  });
+
+  expect(api.updateSaveConfig).toHaveBeenCalledWith({ include_prerelease: true });
+  expect(sw.checked).toBe(true);
+});
+
 test("Release 暂未包含当前平台签名包时直接展示手动下载入口", async () => {
   const releaseUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.30-v2-rust.def5678";
   vi.mocked(api.updateCheck).mockResolvedValueOnce({
@@ -139,4 +228,79 @@ test("Release 暂未包含当前平台签名包时直接展示手动下载入口
     manualBtn!.click();
   });
   expect(openUrl).toHaveBeenCalledWith(releaseUrl);
+});
+
+test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入框与保存按钮），默认关闭预发布并仅在手动开启后切换", async () => {
+  const formalUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.36-v2-rust.726173c0";
+  vi.mocked(api.updateConfig).mockResolvedValueOnce({
+    repo: "Timonx-xx/devpulse",
+    default_repo: "Timonx-xx/devpulse",
+    include_prerelease: false,
+    dismissed_tag: null,
+    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+  });
+  vi.mocked(api.updateSaveConfig).mockResolvedValueOnce({
+    repo: "Timonx-xx/devpulse",
+    default_repo: "Timonx-xx/devpulse",
+    include_prerelease: true,
+    dismissed_tag: null,
+    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases",
+  });
+  vi.mocked(api.updateCheck).mockResolvedValue({
+    current_version: "0.2.35-v2-rust.3dd0566f",
+    current_tag: "v0.2.35-v2-rust.3dd0566f",
+    current_commit: "3dd0566",
+    repo: "Timonx-xx/devpulse",
+    include_prerelease: false,
+    has_update: true,
+    dismissed: false,
+    checked_at: Date.now(),
+    manual_download_url: formalUrl,
+    latest: {
+      tag_name: "v0.2.36-v2-rust.726173c0",
+      version: "0.2.36-v2-rust.726173c0",
+      name: "DevPulse v0.2.36 正式版",
+      body: "正式版更新说明",
+      html_url: formalUrl,
+      published_at: "2026-12-24T12:56:43Z",
+      prerelease: false,
+      asset: {
+        name: "DevPulse_0.2.36-v2-rust.726173c0_x64-setup.exe",
+        size: 5_242_880,
+        download_url: `${formalUrl}/DevPulse_0.2.36-v2-rust.726173c0_x64-setup.exe`,
+        target: "windows",
+        signed: true,
+      },
+    },
+  });
+
+  await act(async () => {
+    await actions.checkUpdate(true);
+    root.render(<About onOpenStorage={vi.fn()} />);
+  });
+
+  // 1. 固定展示官方更新源，移除仓库输入框与保存/恢复默认按钮
+  expect(container.textContent).toContain("Timonx-xx/devpulse");
+  expect(container.querySelector('input[aria-label="GitHub Release 仓库"]')).toBeNull();
+  expect(container.querySelector('input:not([type="checkbox"])')).toBeNull();
+  const buttonTexts = [...container.querySelectorAll("button")].map((b) => b.textContent?.trim());
+  expect(buttonTexts).not.toContain("保存");
+  expect(buttonTexts).not.toContain("恢复默认");
+
+  // 2. 正式版 Release 展示无「预发布」标签
+  expect(container.textContent).toContain("v0.2.36-v2-rust.726173c0");
+  expect(container.querySelector(".update-card .pill.s-attention")).toBeNull();
+
+  // 3. 接收预发布版本开关默认关闭，手动勾选后仅提交 include_prerelease: true 并重新检查
+  const sw = container.querySelector('input[type="checkbox"].switch') as HTMLInputElement;
+  expect(sw).toBeTruthy();
+  expect(sw.checked).toBe(false);
+
+  await act(async () => {
+    sw.click();
+    await Promise.resolve();
+  });
+
+  expect(api.updateSaveConfig).toHaveBeenCalledWith({ include_prerelease: true });
+  expect(sw.checked).toBe(true);
 });

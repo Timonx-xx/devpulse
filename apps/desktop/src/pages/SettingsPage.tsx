@@ -1016,11 +1016,10 @@ function Storage({ onOpenAutoArchive }: { onOpenAutoArchive: () => void }) {
   );
 }
 
-function About({ onOpenStorage }: { onOpenStorage: () => void }) {
+export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [cfg, setCfg] = useState<UpdateConfig | null>(null);
-  const [repoInput, setRepoInput] = useState("");
-  const [savingRepo, setSavingRepo] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
 
   const check = useStore((s) => s.updateCheck);
@@ -1033,27 +1032,26 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
 
   useEffect(() => {
     api.appInfo().then(setInfo).catch(toastError);
-    api.updateConfig().then((c) => {
-      setCfg(c);
-      setRepoInput(c.repo);
-    }).catch(toastError);
+    api.updateConfig().then(setCfg).catch(toastError);
   }, []);
 
-  const saveConfig = async (nextRepo: string, nextPre?: boolean) => {
-    setSavingRepo(true);
+  const togglePrerelease = async (nextPre: boolean) => {
+    setSaving(true);
     try {
       const updated = await api.updateSaveConfig({
-        repo: nextRepo,
-        include_prerelease: nextPre ?? cfg?.include_prerelease,
+        include_prerelease: nextPre,
       });
       setCfg(updated);
-      setRepoInput(updated.repo);
-      toast("更新源已保存", updated.repo, "success");
+      toast(
+        "更新设置已保存",
+        nextPre ? "已开启接收预发布版本" : "已切换为仅检查正式版",
+        "success",
+      );
       await actions.checkUpdate(false);
     } catch (e) {
-      toastError(e, "保存更新源失败");
+      toastError(e, "保存更新设置失败");
     } finally {
-      setSavingRepo(false);
+      setSaving(false);
     }
   };
 
@@ -1064,7 +1062,7 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
     check?.manual_download_url ??
     manualUrlState ??
     cfg?.manual_download_url ??
-    "https://github.com/Timonx-xx/devpulse/releases";
+    "https://github.com/Timonx-xx/devpulse/releases/latest";
   const versionLabel = info
     ? `DevPulse ${info.build_tag ?? info.version}${!info.build_tag && info.build_commit ? ` (${info.build_commit})` : ""}`
     : "—";
@@ -1087,13 +1085,10 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
           : <><span className="dot dot-ok" />已是最新版本</>;
 
   const statusDesc = check
-    ? `上次检查：${timeAgo(check.checked_at)} · 仓库 ${check.repo}`
+    ? `上次检查：${timeAgo(check.checked_at)} · 更新源 ${check.repo}`
     : cfg
       ? `将从 GitHub Release（${cfg.repo}）的 latest.json 检查签名更新`
       : undefined;
-
-  const repoDirty = cfg != null && repoInput.trim() !== cfg.repo;
-  const isCustomRepo = cfg != null && cfg.repo !== cfg.default_repo;
 
   return (
     <>
@@ -1107,6 +1102,22 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
         <Row label="更新状态">
           {statusText}
         </Row>
+        <Row label="更新源" desc="固定官方 GitHub Release 仓库，不可修改">
+          <code>{cfg?.repo ?? "Timonx-xx/devpulse"}</code>
+        </Row>
+        <label className="fr">
+          <div className="fr-t">
+            接收预发布版本（Pre-release）
+            <small>默认关闭，仅检查正式版 Release；手动开启后才会接收预发布测试包</small>
+          </div>
+          <input
+            type="checkbox"
+            className="switch"
+            disabled={saving || !cfg}
+            checked={cfg?.include_prerelease ?? false}
+            onChange={(e) => cfg && togglePrerelease(e.target.checked)}
+          />
+        </label>
         {check?.has_update && latest && (
           <div className="fr stack update-card">
             <div className="update-card-h">
@@ -1170,44 +1181,6 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
             )}
           </div>
         )}
-      </Group>
-
-      <Group title="更新源" note={`默认仓库为 ${cfg?.default_repo ?? "Timonx-xx/devpulse"}，支持填写 owner/repo 或 GitHub 仓库链接。`}>
-        <Row stack label="GitHub Release 仓库">
-          <div className="update-repo-row">
-            <input
-              className="input"
-              aria-label="GitHub Release 仓库"
-              value={repoInput}
-              placeholder={cfg?.default_repo ?? "Timonx-xx/devpulse"}
-              onChange={(e) => setRepoInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !savingRepo && repoDirty) saveConfig(repoInput);
-              }}
-            />
-            <button className="btn small primary" disabled={savingRepo || !repoDirty} onClick={() => saveConfig(repoInput)}>
-              {savingRepo ? "保存中…" : "保存"}
-            </button>
-            {isCustomRepo && (
-              <button className="btn small" disabled={savingRepo} onClick={() => saveConfig(cfg.default_repo)}>
-                恢复默认
-              </button>
-            )}
-          </div>
-        </Row>
-        <label className="fr">
-          <div className="fr-t">
-            接收预发布版本（Pre-release）
-            <small>当前 v2-rust 测试包以预发布形式发布，关闭后仅检查正式版</small>
-          </div>
-          <input
-            type="checkbox"
-            className="switch"
-            disabled={savingRepo || !cfg}
-            checked={cfg?.include_prerelease ?? true}
-            onChange={(e) => cfg && saveConfig(cfg.repo, e.target.checked)}
-          />
-        </label>
       </Group>
 
       <Group title="本机信息" note="数据保存在本机。连接团队中心后只同步任务状态摘要，代码与会话内容留在执行设备上。">

@@ -17,8 +17,9 @@ use url::Url;
 use crate::AppState;
 
 pub const DEFAULT_UPDATE_REPO: &str = "Timonx-xx/devpulse";
-const META_REPO: &str = "update_repo";
-const META_PRERELEASE: &str = "update_include_prerelease";
+const META_REPO_LEGACY: &str = "update_repo";
+const META_PRERELEASE_LEGACY: &str = "update_include_prerelease";
+const META_PRERELEASE: &str = "update_include_prerelease_v2";
 const META_DISMISSED_TAG: &str = "update_dismissed_tag";
 const API_BASE: &str = "https://api.github.com";
 const GITHUB_BASE: &str = "https://github.com";
@@ -89,7 +90,6 @@ pub struct UpdateConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SaveUpdateConfig {
-    pub repo: String,
     #[serde(default)]
     pub include_prerelease: Option<bool>,
 }
@@ -196,13 +196,6 @@ struct ResolvedSources {
     manual_download_url: String,
 }
 
-fn default_repo() -> String {
-    std::env::var("DEVPULSE_UPDATE_REPO")
-        .ok()
-        .and_then(|raw| normalize_repo(&raw).ok())
-        .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string())
-}
-
 pub fn releases_page_url(repo: &str, include_prerelease: bool, tag: Option<&str>) -> String {
     if let Some(t) = tag.map(str::trim).filter(|t| !t.is_empty()) {
         format!("{GITHUB_BASE}/{repo}/releases/tag/{t}")
@@ -222,20 +215,35 @@ pub fn stable_latest_json_url(github_base: &str, repo: &str) -> Result<Url, Stri
     Url::parse(&raw).map_err(|e| format!("更新清单地址无效：{e}"))
 }
 
-pub fn load_config(store: &Store) -> UpdateConfig {
-    let fallback = default_repo();
-    let repo = store
-        .meta_get(META_REPO)
+/// 清理旧版残留配置：
+/// - 更新源固定为 `Timonx-xx/devpulse`，移除旧版自定义 `update_repo`；
+/// - 旧版默认开启的 `update_include_prerelease` 不再沿用，重置为默认关闭，
+///   仅在新版由用户手动开启并写入 `update_include_prerelease_v2` 后才生效。
+pub fn migrate_legacy_config(store: &mut Store) {
+    let had_custom_repo = store
+        .meta_get(META_REPO_LEGACY)
         .ok()
         .flatten()
-        .and_then(|r| normalize_repo(&r).ok())
-        .unwrap_or_else(|| fallback.clone());
+        .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case(DEFAULT_UPDATE_REPO));
+    if store.meta_get(META_REPO_LEGACY).ok().flatten().is_some() {
+        let _ = store.meta_set(META_REPO_LEGACY, None);
+    }
+    if store.meta_get(META_PRERELEASE_LEGACY).ok().flatten().is_some() {
+        let _ = store.meta_set(META_PRERELEASE_LEGACY, None);
+    }
+    if had_custom_repo {
+        let _ = store.meta_set(META_DISMISSED_TAG, None);
+    }
+}
+
+pub fn load_config(store: &Store) -> UpdateConfig {
+    let repo = DEFAULT_UPDATE_REPO.to_string();
     let include_prerelease = store
         .meta_get(META_PRERELEASE)
         .ok()
         .flatten()
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true);
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let dismissed_tag = store
         .meta_get(META_DISMISSED_TAG)
         .ok()
@@ -243,57 +251,24 @@ pub fn load_config(store: &Store) -> UpdateConfig {
         .filter(|s| !s.trim().is_empty());
     let manual_download_url = releases_page_url(&repo, include_prerelease, None);
     UpdateConfig {
-        repo,
-        default_repo: fallback,
+        repo: repo.clone(),
+        default_repo: repo,
         include_prerelease,
         dismissed_tag,
         manual_download_url,
     }
 }
 
-/// 将用户输入的 `owner/repo`、HTTPS 或 SSH GitHub 地址规范为 `owner/repo`。
-pub fn normalize_repo(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(DEFAULT_UPDATE_REPO.to_string());
+pub fn save_config(store: &mut Store, req: &SaveUpdateConfig) -> CmdResult<UpdateConfig> {
+    migrate_legacy_config(store);
+    if let Some(inc) = req.include_prerelease {
+        store
+            .meta_set(META_PRERELEASE, Some(if inc { "1" } else { "0" }))
+            .map_err(|e| e.to_string())?;
+        // 切换正式版 / 预发布通道后清掉旧的忽略标记，避免漏报目标通道的新版本
+        store.meta_set(META_DISMISSED_TAG, None).map_err(|e| e.to_string())?;
     }
-    let path = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        rest.to_string()
-    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let parsed = Url::parse(trimmed)
-            .map_err(|_| "仓库地址格式无效，请输入 owner/repo 或 GitHub 仓库链接".to_string())?;
-        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-        if host != "github.com" && host != "www.github.com" {
-            return Err("仅支持 GitHub 仓库（github.com）或 owner/repo 格式".into());
-        }
-        parsed.path().trim_start_matches('/').to_string()
-    } else if let Some(rest) = trimmed
-        .strip_prefix("github.com/")
-        .or_else(|| trimmed.strip_prefix("www.github.com/"))
-    {
-        rest.to_string()
-    } else {
-        trimmed.trim_start_matches('/').to_string()
-    };
-
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 2 {
-        return Err("仓库地址需包含 owner/repo，例如 Timonx-xx/devpulse".into());
-    }
-    let owner = parts[0];
-    let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
-    if !is_valid_gh_segment(owner) || !is_valid_gh_segment(repo) {
-        return Err("仓库名称包含非法字符，仅允许字母、数字、点、横线与下划线".into());
-    }
-    Ok(format!("{owner}/{repo}"))
-}
-
-fn is_valid_gh_segment(s: &str) -> bool {
-    !s.is_empty()
-        && s != "."
-        && s != ".."
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    Ok(load_config(store))
 }
 
 fn is_allowed_url(url: &Url, allow_loopback: bool) -> bool {
@@ -565,6 +540,29 @@ async fn fetch_releases_opt(http: &reqwest::Client, api_base: &str, repo: &str) 
     resp.json::<Vec<GhRelease>>().await.ok()
 }
 
+async fn fetch_latest_stable_release_opt(
+    http: &reqwest::Client,
+    api_base: &str,
+    repo: &str,
+) -> Option<GhRelease> {
+    let url = format!("{}/repos/{}/releases/latest", api_base.trim_end_matches('/'), repo);
+    let resp = http
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<GhRelease>()
+        .await
+        .ok()
+        .filter(|r| !r.draft && !r.prerelease)
+}
+
 async fn resolve_manifest_sources(
     http: &reqwest::Client,
     api_base: &str,
@@ -578,26 +576,68 @@ async fn resolve_manifest_sources(
     let mut fallback_release = None;
     let mut manual_download_url = releases_page_url(&cfg.repo, cfg.include_prerelease, None);
 
-    if cfg.include_prerelease
-        && let Some(releases) = fetch_releases_opt(http, api_base, &cfg.repo).await
-    {
-        if let Some(latest_any) = pick_latest_release(&releases, true) {
-            manual_download_url = latest_any.html_url.clone();
-            let has_manifest = latest_any
-                .assets
-                .iter()
-                .any(|a| a.name.eq_ignore_ascii_case("latest.json"));
-            if !has_manifest {
-                fallback_release = Some(hint_from_release(latest_any));
+    if cfg.include_prerelease {
+        if let Some(releases) = fetch_releases_opt(http, api_base, &cfg.repo).await {
+            if let Some(latest_any) = pick_latest_release(&releases, true) {
+                manual_download_url = latest_any.html_url.clone();
+                let has_manifest = latest_any
+                    .assets
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case("latest.json"));
+                if !has_manifest {
+                    fallback_release = Some(hint_from_release(latest_any));
+                }
+            }
+            if let Some((rel, asset)) = pick_latest_manifest_release(&releases, true)
+                && let Ok(parsed) = Url::parse(&asset.browser_download_url)
+                && is_allowed_url(&parsed, allow_loopback)
+            {
+                endpoints.push(parsed);
+                manifest_hint = Some(hint_from_release(rel));
+                manual_download_url = rel.html_url.clone();
             }
         }
-        if let Some((rel, asset)) = pick_latest_manifest_release(&releases, true)
-            && let Ok(parsed) = Url::parse(&asset.browser_download_url)
-            && is_allowed_url(&parsed, allow_loopback)
-        {
-            endpoints.push(parsed);
-            manifest_hint = Some(hint_from_release(rel));
+    } else {
+        // 默认正式版通道：优先查询 `/releases/latest` 获取正式版元信息（不受上层预发布数量影响，
+        // 即使正式版未提供 latest.json 或缺少当前平台更新包，也能准确发现新版并回退手动下载）；
+        // 即使 GitHub API 限流（403），下方仍始终保留 `releases/latest/download/latest.json` 直连端点。
+        let stable_rel = fetch_latest_stable_release_opt(http, api_base, &cfg.repo).await;
+        if let Some(rel) = stable_rel.as_ref().filter(|r| parse_semver(&r.tag_name).is_some()) {
             manual_download_url = rel.html_url.clone();
+            if let Some(asset) = rel
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("latest.json"))
+                && let Ok(parsed) = Url::parse(&asset.browser_download_url)
+                && is_allowed_url(&parsed, allow_loopback)
+            {
+                endpoints.push(parsed);
+                manifest_hint = Some(hint_from_release(rel));
+            } else {
+                fallback_release = Some(hint_from_release(rel));
+            }
+        } else if stable_rel.is_some()
+            && let Some(releases) = fetch_releases_opt(http, api_base, &cfg.repo).await
+        {
+            // 若 `/releases/latest` 指向非三段式标签（如历史封存标签），回退从正式版列表按 SemVer 选取
+            if let Some(latest_stable) = pick_latest_release(&releases, false) {
+                manual_download_url = latest_stable.html_url.clone();
+                let has_manifest = latest_stable
+                    .assets
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case("latest.json"));
+                if !has_manifest {
+                    fallback_release = Some(hint_from_release(latest_stable));
+                }
+            }
+            if let Some((rel, asset)) = pick_latest_manifest_release(&releases, false)
+                && let Ok(parsed) = Url::parse(&asset.browser_download_url)
+                && is_allowed_url(&parsed, allow_loopback)
+            {
+                endpoints.push(parsed);
+                manifest_hint = Some(hint_from_release(rel));
+                manual_download_url = rel.html_url.clone();
+            }
         }
     }
 
@@ -679,6 +719,13 @@ pub fn format_updater_error(err: &UpdaterError, os: &str, arch: &str) -> String 
     }
 }
 
+fn resolve_prerelease_flag(matched_hint: Option<&ReleaseHint>) -> bool {
+    // 优先采用 GitHub Release 权威 `prerelease` 标记；
+    // 无元信息命中时必然来自 `/releases/latest/download/latest.json`（GitHub 保证为正式版），
+    // 不能因版本号含 `-v2-rust.<sha>` 而误判为预发布。
+    matched_hint.map(|h| h.prerelease).unwrap_or(false)
+}
+
 fn build_release_info(update: &Update, repo: &str, hint: Option<&ReleaseHint>) -> (ReleaseInfo, String, String, String, bool) {
     let (derived_tag, derived_html) = derive_release_meta_from_url(&update.download_url, repo, &update.version);
     let hint_matches = hint.is_some_and(|h| {
@@ -707,9 +754,7 @@ fn build_release_info(update: &Update, repo: &str, hint: Option<&ReleaseHint>) -
         .date
         .map(|d| d.to_string())
         .or_else(|| matched_hint.and_then(|h| h.published_at.clone()));
-    let prerelease = matched_hint
-        .map(|h| h.prerelease)
-        .unwrap_or_else(|| update.version.contains('-'));
+    let prerelease = resolve_prerelease_flag(matched_hint);
     let file_name = filename_from_url(&update.download_url);
     let size = matched_hint.and_then(|h| {
         h.asset_sizes
@@ -910,27 +955,15 @@ async fn check_with_plugin(
 
 #[tauri::command]
 pub fn update_config(st: State<'_, AppState>) -> UpdateConfig {
-    let s = st.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = st.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+    migrate_legacy_config(&mut s);
     load_config(&s)
 }
 
 #[tauri::command]
 pub fn update_save_config(st: State<'_, AppState>, req: SaveUpdateConfig) -> CmdResult<UpdateConfig> {
-    let normalized = normalize_repo(&req.repo)?;
     let mut s = st.engine.store().lock().unwrap_or_else(|e| e.into_inner());
-    let fallback = default_repo();
-    if normalized == fallback {
-        s.meta_set(META_REPO, None).map_err(|e| e.to_string())?;
-    } else {
-        s.meta_set(META_REPO, Some(&normalized)).map_err(|e| e.to_string())?;
-    }
-    if let Some(inc) = req.include_prerelease {
-        s.meta_set(META_PRERELEASE, Some(if inc { "1" } else { "0" }))
-            .map_err(|e| e.to_string())?;
-    }
-    // 切换仓库后清掉旧的忽略标记，避免漏报新仓库的更新
-    s.meta_set(META_DISMISSED_TAG, None).map_err(|e| e.to_string())?;
-    Ok(load_config(&s))
+    save_config(&mut s, &req)
 }
 
 #[tauri::command]
@@ -947,7 +980,8 @@ pub async fn update_check(
     updater: State<'_, UpdaterState>,
 ) -> CmdResult<UpdateCheckResult> {
     let cfg = {
-        let s = st.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = st.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+        migrate_legacy_config(&mut s);
         load_config(&s)
     };
     let (res, pending) = check_with_plugin(&app, &updater, &cfg).await?;
@@ -967,7 +1001,8 @@ pub async fn update_download_install(
         .map_err(|_| "更新正在进行中，请稍候".to_string())?;
 
     let cfg = {
-        let s = st.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = st.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+        migrate_legacy_config(&mut s);
         load_config(&s)
     };
 
@@ -1164,29 +1199,85 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn normalizes_repo_inputs() {
-        assert_eq!(normalize_repo("").unwrap(), DEFAULT_UPDATE_REPO);
-        assert_eq!(normalize_repo("Timonx-xx/devpulse").unwrap(), "Timonx-xx/devpulse");
+    fn config_locks_repo_and_defaults_prerelease_off_with_legacy_reset() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        // 1. 全新安装：固定仓库 Timonx-xx/devpulse，默认关闭预发布，手动下载指向 releases/latest
+        let fresh = load_config(&store);
+        assert_eq!(fresh.repo, DEFAULT_UPDATE_REPO);
+        assert_eq!(fresh.default_repo, DEFAULT_UPDATE_REPO);
+        assert!(!fresh.include_prerelease);
         assert_eq!(
-            normalize_repo("https://github.com/Timonx-xx/devpulse").unwrap(),
-            "Timonx-xx/devpulse"
+            fresh.manual_download_url,
+            "https://github.com/Timonx-xx/devpulse/releases/latest"
         );
+
+        // 2. 老配置曾开启预发布并改过自定义仓库：读取即强制回正且迁移清理旧键
+        store.meta_set(META_REPO_LEGACY, Some("evil/fork")).unwrap();
+        store.meta_set(META_PRERELEASE_LEGACY, Some("1")).unwrap();
+        store.meta_set(META_DISMISSED_TAG, Some("v0.2.28-v2-rust.d1d1827")).unwrap();
+
+        let before_migrate = load_config(&store);
+        assert_eq!(before_migrate.repo, DEFAULT_UPDATE_REPO);
+        assert!(!before_migrate.include_prerelease);
+
+        migrate_legacy_config(&mut store);
+        assert_eq!(store.meta_get(META_REPO_LEGACY).unwrap(), None);
+        assert_eq!(store.meta_get(META_PRERELEASE_LEGACY).unwrap(), None);
+        assert_eq!(store.meta_get(META_DISMISSED_TAG).unwrap(), None);
+
+        let after_migrate = load_config(&store);
+        assert_eq!(after_migrate.repo, DEFAULT_UPDATE_REPO);
+        assert!(!after_migrate.include_prerelease);
+
+        // 3. 即使反序列化旧格式载荷带了 repo 字段，保存时也会忽略 repo 且仅生效用户手动开启的预发布
+        let req_on: SaveUpdateConfig =
+            serde_json::from_str(r#"{"repo":"other/fork","include_prerelease":true}"#).unwrap();
+        let saved_on = save_config(&mut store, &req_on).unwrap();
+        assert_eq!(saved_on.repo, DEFAULT_UPDATE_REPO);
+        assert!(saved_on.include_prerelease);
         assert_eq!(
-            normalize_repo("https://github.com/Timonx-xx/devpulse.git").unwrap(),
-            "Timonx-xx/devpulse"
+            saved_on.manual_download_url,
+            "https://github.com/Timonx-xx/devpulse/releases"
         );
-        assert_eq!(
-            normalize_repo("https://github.com/Timonx-xx/devpulse/releases/latest").unwrap(),
-            "Timonx-xx/devpulse"
-        );
-        assert_eq!(
-            normalize_repo("git@github.com:Timonx-xx/devpulse.git").unwrap(),
-            "Timonx-xx/devpulse"
-        );
-        assert_eq!(normalize_repo("github.com/org-1/app_2/").unwrap(), "org-1/app_2");
-        assert!(normalize_repo("https://evil.example.com/a/b").is_err());
-        assert!(normalize_repo("only-owner").is_err());
-        assert!(normalize_repo("../etc/passwd").is_err());
+
+        // 重启后再次执行迁移与读取：用户手动开启的状态必须保留
+        migrate_legacy_config(&mut store);
+        let after_restart = load_config(&store);
+        assert_eq!(after_restart.repo, DEFAULT_UPDATE_REPO);
+        assert!(after_restart.include_prerelease);
+
+        // 4. 用户手动关闭后持久化为关闭
+        let saved_off = save_config(
+            &mut store,
+            &SaveUpdateConfig {
+                include_prerelease: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!saved_off.include_prerelease);
+        assert!(!load_config(&store).include_prerelease);
+    }
+
+    #[test]
+    fn formal_release_flag_is_not_mislabeled_when_tag_has_hyphen() {
+        // 无 hint（例如 GitHub API 限流直连 releases/latest/download/latest.json）时必须为正式版
+        assert!(!resolve_prerelease_flag(None));
+        let formal_hint = ReleaseHint {
+            tag_name: "v0.2.36-v2-rust.726173c0".into(),
+            name: "DevPulse v0.2.36".into(),
+            body: String::new(),
+            html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.36-v2-rust.726173c0".into(),
+            published_at: None,
+            prerelease: false,
+            asset_sizes: Vec::new(),
+        };
+        assert!(!resolve_prerelease_flag(Some(&formal_hint)));
+        let pre_hint = ReleaseHint {
+            prerelease: true,
+            ..formal_hint
+        };
+        assert!(resolve_prerelease_flag(Some(&pre_hint)));
     }
 
     #[test]
@@ -1222,6 +1313,20 @@ mod tests {
         ));
         assert!(!is_newer_release("0.2.10", None, None, "v0.2.10-v2-rust.c85fcb3"));
         assert!(is_newer_release("0.2.10", None, None, "v0.3.0"));
+        // 正式版带 -v2-rust.<sha> 后缀递增（实际 GitHub Release 格式）可正常检测到新版
+        assert!(is_newer_release(
+            "0.2.35-v2-rust.3dd0566f",
+            Some("v0.2.35-v2-rust.3dd0566f"),
+            Some("3dd0566"),
+            "0.2.36-v2-rust.726173c0"
+        ));
+        assert!(is_newer_release("0.2.0", None, Some("3dd0566"), "0.2.36-v2-rust.726173c0"));
+        assert!(!is_newer_release(
+            "0.2.36-v2-rust.726173c0",
+            Some("v0.2.36-v2-rust.726173c0"),
+            Some("726173c"),
+            "0.2.36-v2-rust.726173c0"
+        ));
         // 非三段式 tag（如 v1-pds-final）不应触发误报
         assert!(!is_newer_release("0.2.0", None, None, "v1-pds-final"));
     }
@@ -1311,25 +1416,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolves_prerelease_latest_json_and_handles_missing_manifest_or_api_limit() {
+    async fn resolves_stable_and_prerelease_latest_json_and_handles_missing_manifest_or_api_limit() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let manifest_url = format!("http://{addr}/releases/download/v0.2.29-v2-rust.1234567/latest.json");
+        let pre_manifest_url = format!("http://{addr}/releases/download/v0.2.37-v2-rust.1234567/latest.json");
+        let stable_manifest_url = format!("http://{addr}/releases/download/v0.2.36-v2-rust.726173c0/latest.json");
 
         let releases_with_manifest = serde_json::json!([
             {
-                "tag_name": "v0.2.29-v2-rust.1234567",
-                "name": "DevPulse 0.2.29",
+                "tag_name": "v0.2.37-v2-rust.1234567",
+                "name": "DevPulse 0.2.37 预发布",
                 "body": "支持 Tauri updater 静默更新",
-                "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.29-v2-rust.1234567",
+                "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.37-v2-rust.1234567",
                 "draft": false,
                 "prerelease": true,
+                "published_at": "2026-12-24T09:00:00Z",
+                "assets": [
+                    {
+                        "name": "latest.json",
+                        "size": 512,
+                        "browser_download_url": pre_manifest_url
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.2.36-v2-rust.726173c0",
+                "name": "DevPulse v0.2.36 正式版",
+                "body": "正式版发布",
+                "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.36-v2-rust.726173c0",
+                "draft": false,
+                "prerelease": false,
                 "published_at": "2026-12-24T08:00:00Z",
                 "assets": [
                     {
                         "name": "latest.json",
                         "size": 512,
-                        "browser_download_url": manifest_url
+                        "browser_download_url": stable_manifest_url
                     }
                 ]
             }
@@ -1356,17 +1478,73 @@ mod tests {
         ])
         .to_string();
 
+        let latest_stable_with_manifest = serde_json::json!({
+            "tag_name": "v0.2.36-v2-rust.726173c0",
+            "name": "DevPulse v0.2.36 正式版",
+            "body": "正式版发布",
+            "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.36-v2-rust.726173c0",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-24T08:00:00Z",
+            "assets": [
+                {
+                    "name": "latest.json",
+                    "size": 512,
+                    "browser_download_url": stable_manifest_url
+                }
+            ]
+        })
+        .to_string();
+
+        let latest_stable_without_manifest = serde_json::json!({
+            "tag_name": "v0.2.30-v2-rust.399b3c5",
+            "name": "DevPulse v0.2.30 正式版",
+            "body": "手工上传正式版",
+            "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.30-v2-rust.399b3c5",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-24T06:00:00Z",
+            "assets": [
+                {
+                    "name": "DevPulse_0.2.0_x64-setup.exe",
+                    "size": 4200000,
+                    "browser_download_url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.30-v2-rust.399b3c5/DevPulse_0.2.0_x64-setup.exe"
+                }
+            ]
+        })
+        .to_string();
+
+        let latest_non_semver = serde_json::json!({
+            "tag_name": "v1-pds-final",
+            "name": "v1 封存",
+            "body": "",
+            "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v1-pds-final",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-20T00:00:00Z",
+            "assets": []
+        })
+        .to_string();
+
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..8 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let (status, body) = if req.contains("/repos/with/manifest/releases") {
+                let (status, body) = if req.contains("/repos/Timonx-xx/devpulse/releases/latest") {
+                    ("200 OK", latest_stable_with_manifest.as_str())
+                } else if req.contains("/repos/stable/nomanifest/releases/latest") {
+                    ("200 OK", latest_stable_without_manifest.as_str())
+                } else if req.contains("/repos/stable/nonsemver/releases/latest") {
+                    ("200 OK", latest_non_semver.as_str())
+                } else if req.contains("/repos/stable/nonsemver/releases?") {
                     ("200 OK", releases_with_manifest.as_str())
-                } else if req.contains("/repos/without/manifest/releases") {
+                } else if req.contains("/repos/with/manifest/releases?") {
+                    ("200 OK", releases_with_manifest.as_str())
+                } else if req.contains("/repos/without/manifest/releases?") {
                     ("200 OK", releases_without_manifest.as_str())
                 } else {
                     ("403 Forbidden", "{}")
@@ -1381,72 +1559,135 @@ mod tests {
 
         let http = build_http_client(true).unwrap();
 
-        // 1. 预发布附带 latest.json：优先指向该 prerelease 的 latest.json，并保留 stable 回退
-        let cfg1 = UpdateConfig {
-            repo: "with/manifest".into(),
-            default_repo: DEFAULT_UPDATE_REPO.into(),
-            include_prerelease: true,
-            dismissed_tag: None,
-            manual_download_url: releases_page_url("with/manifest", true, None),
-        };
-        let res1 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg1, true)
-            .await
-            .unwrap();
-        assert_eq!(res1.endpoints.len(), 2);
-        assert_eq!(res1.endpoints[0].as_str(), manifest_url);
-        assert_eq!(
-            res1.endpoints[1].as_str(),
-            "https://github.com/with/manifest/releases/latest/download/latest.json"
-        );
-        assert_eq!(res1.manifest_hint.unwrap().tag_name, "v0.2.29-v2-rust.1234567");
-        assert!(res1.fallback_release.is_none());
-
-        // 2. 预发布暂未附带 latest.json：记录 fallback_release 以便前端给出手动下载入口
-        let cfg2 = UpdateConfig {
-            repo: "without/manifest".into(),
-            default_repo: DEFAULT_UPDATE_REPO.into(),
-            include_prerelease: true,
-            dismissed_tag: None,
-            manual_download_url: releases_page_url("without/manifest", true, None),
-        };
-        let res2 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg2, true)
-            .await
-            .unwrap();
-        assert_eq!(res2.endpoints.len(), 1);
-        assert_eq!(res2.fallback_release.unwrap().tag_name, "v0.2.28-v2-rust.abcdef0");
-
-        // 3. GitHub API 限流（403）：优雅回退到标准 releases/latest/download/latest.json
-        let cfg3 = UpdateConfig {
-            repo: "rate/limited".into(),
-            default_repo: DEFAULT_UPDATE_REPO.into(),
-            include_prerelease: true,
-            dismissed_tag: None,
-            manual_download_url: releases_page_url("rate/limited", true, None),
-        };
-        let res3 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg3, true)
-            .await
-            .unwrap();
-        assert_eq!(res3.endpoints.len(), 1);
-        assert_eq!(
-            res3.endpoints[0].as_str(),
-            "https://github.com/rate/limited/releases/latest/download/latest.json"
-        );
-
-        // 4. 关闭 prerelease 时不查 API，直连 releases/latest/download/latest.json
-        let cfg4 = UpdateConfig {
+        // 1. 默认正式版通道（include_prerelease = false）：命中正式版 Release 的 latest.json 与元信息（prerelease = false）
+        let cfg_stable = UpdateConfig {
             repo: DEFAULT_UPDATE_REPO.into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: false,
             dismissed_tag: None,
             manual_download_url: releases_page_url(DEFAULT_UPDATE_REPO, false, None),
         };
-        let res4 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg4, true)
+        let res_stable = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg_stable, true)
             .await
             .unwrap();
-        assert_eq!(res4.endpoints.len(), 1);
+        assert_eq!(res_stable.endpoints.len(), 2);
+        assert_eq!(res_stable.endpoints[0].as_str(), stable_manifest_url);
         assert_eq!(
-            res4.endpoints[0].as_str(),
+            res_stable.endpoints[1].as_str(),
             "https://github.com/Timonx-xx/devpulse/releases/latest/download/latest.json"
+        );
+        let hint = res_stable.manifest_hint.expect("stable manifest hint");
+        assert_eq!(hint.tag_name, "v0.2.36-v2-rust.726173c0");
+        assert!(!hint.prerelease);
+        assert!(res_stable.fallback_release.is_none());
+
+        // 2. 正式版暂未附带 latest.json：记录 fallback_release（prerelease = false）以回退手动下载
+        let cfg_stable_no_manifest = UpdateConfig {
+            repo: "stable/nomanifest".into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: false,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url("stable/nomanifest", false, None),
+        };
+        let res_no_manifest =
+            resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg_stable_no_manifest, true)
+                .await
+                .unwrap();
+        assert_eq!(res_no_manifest.endpoints.len(), 1);
+        let fb = res_no_manifest.fallback_release.expect("stable fallback");
+        assert_eq!(fb.tag_name, "v0.2.30-v2-rust.399b3c5");
+        assert!(!fb.prerelease);
+
+        // 3. 正式版通道下 `/releases/latest` 指向非 SemVer 标签时，从正式版列表中按 SemVer 挑选且不选预发布
+        let cfg_non_semver = UpdateConfig {
+            repo: "stable/nonsemver".into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: false,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url("stable/nonsemver", false, None),
+        };
+        let res_non_semver =
+            resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg_non_semver, true)
+                .await
+                .unwrap();
+        assert_eq!(res_non_semver.endpoints[0].as_str(), stable_manifest_url);
+        let hint_ns = res_non_semver.manifest_hint.expect("fallback formal hint");
+        assert_eq!(hint_ns.tag_name, "v0.2.36-v2-rust.726173c0");
+        assert!(!hint_ns.prerelease);
+
+        // 4. 正式版通道下 GitHub API 限流（403）：优雅回退直连 releases/latest/download/latest.json
+        let cfg_stable_403 = UpdateConfig {
+            repo: "rate/limited".into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: false,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url("rate/limited", false, None),
+        };
+        let res_stable_403 =
+            resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg_stable_403, true)
+                .await
+                .unwrap();
+        assert_eq!(res_stable_403.endpoints.len(), 1);
+        assert_eq!(
+            res_stable_403.endpoints[0].as_str(),
+            "https://github.com/rate/limited/releases/latest/download/latest.json"
+        );
+
+        // 5. 手动开启预发布且附带 latest.json：优先指向该 prerelease 的 latest.json，并保留 stable 回退
+        let cfg_pre = UpdateConfig {
+            repo: "with/manifest".into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: true,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url("with/manifest", true, None),
+        };
+        let res_pre = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg_pre, true)
+            .await
+            .unwrap();
+        assert_eq!(res_pre.endpoints.len(), 2);
+        assert_eq!(res_pre.endpoints[0].as_str(), pre_manifest_url);
+        assert_eq!(
+            res_pre.endpoints[1].as_str(),
+            "https://github.com/with/manifest/releases/latest/download/latest.json"
+        );
+        let pre_hint = res_pre.manifest_hint.expect("prerelease manifest hint");
+        assert_eq!(pre_hint.tag_name, "v0.2.37-v2-rust.1234567");
+        assert!(pre_hint.prerelease);
+        assert!(res_pre.fallback_release.is_none());
+
+        // 6. 手动开启预发布但暂未附带 latest.json：记录 fallback_release 以便前端给出手动下载入口
+        let cfg_pre_no_manifest = UpdateConfig {
+            repo: "without/manifest".into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: true,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url("without/manifest", true, None),
+        };
+        let res_pre_no_manifest =
+            resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg_pre_no_manifest, true)
+                .await
+                .unwrap();
+        assert_eq!(res_pre_no_manifest.endpoints.len(), 1);
+        assert_eq!(
+            res_pre_no_manifest.fallback_release.unwrap().tag_name,
+            "v0.2.28-v2-rust.abcdef0"
+        );
+
+        // 7. 预发布模式下 GitHub API 限流（403）：优雅回退到标准 releases/latest/download/latest.json
+        let cfg_pre_403 = UpdateConfig {
+            repo: "rate/limited".into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: true,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url("rate/limited", true, None),
+        };
+        let res_pre_403 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg_pre_403, true)
+            .await
+            .unwrap();
+        assert_eq!(res_pre_403.endpoints.len(), 1);
+        assert_eq!(
+            res_pre_403.endpoints[0].as_str(),
+            "https://github.com/rate/limited/releases/latest/download/latest.json"
         );
 
         server.abort();

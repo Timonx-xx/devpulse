@@ -67,10 +67,9 @@ DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:mac
 ```bash
 gh release create "$DEVPULSE_RELEASE_TAG" apps/desktop/dist-release/"$DEVPULSE_RELEASE_TAG"/* \
   --repo Timonx-xx/devpulse \
-  --prerelease \
   --title "DevPulse $DEVPULSE_RELEASE_TAG"
 ```
-> 正式版去掉 `--prerelease` 即可由 `https://github.com/Timonx-xx/devpulse/releases/latest/download/latest.json` 自动命中；客户端开启「接收预发布版本」时会自动优先读取最新附带 `latest.json` 的预发布清单。
+> 客户端更新源固定为 `Timonx-xx/devpulse` 且默认仅检查正式版 Release（去掉 `--prerelease` 即可被默认自动检查到）；若需发布预发布测试包可附加 `--prerelease`，用户需在「设置 → 关于」手动开启「接收预发布版本」后才会接收。
 
 ### 手动调用底层命令（备选）
 若不通过 `pnpm release:win` / `pnpm release:mac`，直接调用 `pnpm tauri build` 时必须传入私钥与版本号，并在构建后单独生成清单：

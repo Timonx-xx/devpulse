@@ -417,7 +417,7 @@ export const actions = {
       const fallbackUrl =
         state.updateManualUrl ??
         (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
-        "https://github.com/Timonx-xx/devpulse/releases";
+        "https://github.com/Timonx-xx/devpulse/releases/latest";
       set({ updateChecking: false, updateError: msg, updateManualUrl: fallbackUrl });
       if (!silent) toastError(e, "检查更新失败");
       return null;
@@ -453,7 +453,7 @@ export const actions = {
         state.updateCheck?.manual_download_url ??
         state.updateManualUrl ??
         (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
-        "https://github.com/Timonx-xx/devpulse/releases";
+        "https://github.com/Timonx-xx/devpulse/releases/latest";
       toastError(e, "应用内更新失败");
       set({
         updateInstalling: false,

@@ -29,7 +29,7 @@
 - 设置 →「连接器」：不再预设摆放 PDS / Grafana / Apifox 等卡片，默认空状态 +「添加连接器」入口；支持自定义添加 MCP 服务地址（HTTP）或本地命令（Stdio）连接器，配置名称、认证方式（无鉴权 / 操作系统环境变量名 / 系统凭据库加密令牌，绝不落明文或进 SQLite）与适用项目（全部或指定项目），保存后在列表管理（编辑 / 启停 / 删除 / 测试连接）；已有已配置的旧版 PDS / Grafana 自动迁移为自定义条目继续可用，未配置的旧预设不再出现；派活时按项目范围经本机回环按需挂载，不预塞上下文。
 - 概览：待处理、链路图、用量统计（任务与 Token）、codex 额度。口径与边界见 [usage-and-quota.md](usage-and-quota.md)。
 - 外观：深浅双主题，默认跟随系统。
-- App 内更新：基于 `tauri-plugin-updater` 检查 GitHub Release 上的 `latest.json`（仓库地址与是否接收预发布可在「设置 → 关于」配置，默认 `Timonx-xx/devpulse`），发现新版后一键下载、校验自生成 Ed25519 数字签名、静默安装并自动重启（数据目录保持不动）；更新失败时给出可读中文提示并回退到 GitHub Release 手动下载链接。
+- App 内更新：基于 `tauri-plugin-updater` 检查官方仓库 `Timonx-xx/devpulse` 的 GitHub Release `latest.json`（更新源固定不可改；默认关闭「接收预发布版本」，仅检查正式版 Release，可在「设置 → 关于」按需手动开启），发现新版后一键下载、校验自生成 Ed25519 数字签名、静默安装并自动重启（数据目录保持不动）；更新失败时给出可读中文提示并回退到 GitHub Release 手动下载链接。
 - Agent 版本与一键升级：「设置 → Agent」自动扫描本机已安装 Agent 的当前版本、并发查询上游最新版本与更新状态，并按本机实际安装方式（npm / pnpm / bun / Homebrew / uv / pip / CLI 自更新）支持一键升级与升级日志查看。
 - 内置提示词：git 规范 + 文档规范 + 工作方式，派活时注入（可在设置追加团队规范）。
 

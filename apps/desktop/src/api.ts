@@ -1636,7 +1636,7 @@ export const api = {
     invoke<ConnectorTestResult>("connectors_test_connection", { id }),
   connectorsOpenEnvSettings: () => invoke<string>("connectors_open_env_settings"),
   updateConfig: () => invoke<UpdateConfig>("update_config"),
-  updateSaveConfig: (req: { repo: string; include_prerelease?: boolean }) => invoke<UpdateConfig>("update_save_config", { req }),
+  updateSaveConfig: (req: { include_prerelease: boolean }) => invoke<UpdateConfig>("update_save_config", { req }),
   updateDismiss: (tag?: string | null) => invoke<void>("update_dismiss", { tag: tag ?? null }),
   updateCheck: () => invoke<UpdateCheckResult>("update_check"),
   updateDownloadInstall: () =>
