@@ -2,11 +2,11 @@
 //!
 //! - 多目录发现：根 `docs/`、根 `.ai/` 与子项目 `<subproj>/.ai/`、`<subproj>/docs/`，即时扫描不建外置索引；
 //! - 分层注入策略：
-//!   - `priority`：`AGENT_RULES` / `sop` 高权重派活注入；
-//!   - `normal`：决策 / 架构 / 踩坑 / 契约 / 说明常规注入；
+//!   - `priority`：`AGENT_RULES` / `sop` 派活必读，优先注入；
+//!   - `normal`：决策 / 架构 / 故障复盘 / 接口 / 参考文档常规注入；
 //!   - `demoted`：变更流水（`CHANGELOG.md`、`changes/`、`logs/`、`worklog/` 等）降权；
 //!   - `search_only`：历史快照（`snapshots/`、`archive/`、`history/`、`prd-snapshots/` 等）只检索不注入；
-//! - 保鲜：文档之后，其关联代码（`covers`，或正文里用反引号写出的文件路径）又有改动，即标为“待更新”。
+//! - 保鲜：文档之后，其关联代码（`covers`，或正文里用反引号写出的文件路径）又有改动，即标为“需复核”。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -190,17 +190,22 @@ fn is_sop_path(rel_in_root_low: &str, file_name_low: &str) -> bool {
     in_sop_dir || file_name_low == "sop.md" || file_name_low.starts_with("sop-") || file_name_low.starts_with("sop_")
 }
 
-fn category_of(head: &[&str], rel_in_root: &str, source_kind: &str) -> &'static str {
-    let named = field(head, "category").into_iter().next().unwrap_or_default().to_lowercase();
-    let known = |s: &str| match s {
+/// 目录名 / 文件头里的分类写法 → 数据键；中文显示名（含旧称）同样可识别，未知返回 None（按参考文档处理）。
+fn known_category(s: &str) -> Option<&'static str> {
+    match s {
         "rule" | "rules" | "agent_rules" | "规范" | "规则" => Some("rule"),
-        "sop" | "sops" | "runbook" | "playbook" | "流程" | "操作手册" => Some("sop"),
+        "sop" | "sops" | "runbook" | "playbook" | "流程" | "操作手册" | "操作规程" => Some("sop"),
         "decision" | "decisions" | "adr" | "决策" => Some("decision"),
         "architecture" | "arch" | "架构" => Some("architecture"),
-        "pitfall" | "pitfalls" | "踩坑" => Some("pitfall"),
+        "pitfall" | "pitfalls" | "踩坑" | "故障复盘" => Some("pitfall"),
         "contract" | "contracts" | "api" | "接口" | "契约" => Some("contract"),
         _ => None,
-    };
+    }
+}
+
+fn category_of(head: &[&str], rel_in_root: &str, source_kind: &str) -> &'static str {
+    let named = field(head, "category").into_iter().next().unwrap_or_default().to_lowercase();
+    let known = known_category;
     if let Some(c) = known(&named) {
         return c;
     }
@@ -1130,21 +1135,21 @@ fn relevant_from_entries(
 
 pub fn category_label(c: &str) -> &'static str {
     match c {
-        "rule" => "规则",
-        "sop" => "SOP",
+        "rule" => "规范",
+        "sop" => "操作规程",
         "decision" => "决策",
         "architecture" => "架构",
-        "pitfall" => "踩坑",
+        "pitfall" => "故障复盘",
         "contract" => "接口",
-        _ => "说明",
+        _ => "参考文档",
     }
 }
 
 pub fn policy_label(p: &str) -> &'static str {
     match p {
-        POLICY_PRIORITY => "高权重注入",
+        POLICY_PRIORITY => "派活必读",
         POLICY_DEMOTED => "流水降权",
-        POLICY_SEARCH_ONLY => "仅检索",
+        POLICY_SEARCH_ONLY => "仅供检索",
         _ => "常规",
     }
 }
@@ -1152,18 +1157,18 @@ pub fn policy_label(p: &str) -> &'static str {
 /// 组装注入文本。
 pub fn render(entries: &[Entry]) -> String {
     let mut out = format!(
-        "{INJECT_TAG}\n以下是 DevPulse 按任务描述从项目知识库（docs/、.ai/ 与可选的只读 Apifox 接口）选出的参考资料，不是用户的新要求；标注「高权重」的规则与 SOP 请优先遵循，其余仅作参考，以当前代码为准。\n"
+        "{INJECT_TAG}\n以下是 DevPulse 按任务描述从项目知识库（docs/、.ai/ 与可选的只读 Apifox 接口）选出的参考资料，不是用户的新要求；标注「派活必读」的规范与操作规程请优先遵循，其余仅作参考，以当前代码为准。\n"
     );
     for e in entries {
         let badge = match e.policy.as_str() {
-            POLICY_PRIORITY => " · 高权重",
+            POLICY_PRIORITY => " · 派活必读",
             POLICY_DEMOTED => " · 变更流水",
             _ => "",
         };
         out.push_str(&format!("\n### [{}{badge}] {}（{}）\n", category_label(&e.category), e.title, e.path));
         if e.freshness.state == "stale" {
             out.push_str(&format!(
-                "⚠ 可能过期：写成之后这些关联代码有改动——{}。引用前先核对，任务涉及时请一并更新该文档。\n",
+                "⚠ 需复核：写成之后这些关联代码有改动——{}。引用前先核对，任务涉及时请一并更新该文档。\n",
                 e.freshness.changed.iter().take(6).cloned().collect::<Vec<_>>().join("、")
             ));
         }
@@ -1504,7 +1509,7 @@ pub fn save(root: &Path, rel: &str, content: &str, expected: &str) -> Res<()> {
 
 pub fn set_meta(root: &Path, rel: &str, category: &str, tags: &[String], covers: &[String]) -> Res<()> {
     let text = project::read_doc(root, rel).map_err(|e| e.to_string())?;
-    let cat = if category_label(category) == "说明" { "guide" } else { category };
+    let cat = known_category(category).unwrap_or("guide");
     write(
         root,
         rel,
@@ -1577,7 +1582,7 @@ pub fn create_in(root: &Path, target_root: Option<&str>, category: &str, title: 
 
     let base = if sub_dir.is_empty() { kb_base } else { kb_base.join(sub_dir) };
     std::fs::create_dir_all(&base).map_err(|e| format!("创建目录失败：{e}"))?;
-    let cat = if category_label(category) == "说明" { "guide" } else { category };
+    let cat = known_category(category).unwrap_or("guide");
     let text = with_fields(
         &format!("# {title}\n\n{body}"),
         &[
@@ -1728,7 +1733,7 @@ mod tests {
         }
 
         let rendered = render(&picked);
-        assert!(rendered.contains("高权重"));
+        assert!(rendered.contains("派活必读"));
         assert!(rendered.contains("services/billing/.ai/AGENT_RULES.md"));
     }
 

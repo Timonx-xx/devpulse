@@ -17,8 +17,8 @@ covers: ["crates/devpulse-runner/src/knowledge.rs", "crates/devpulse-runner/src/
 ## 骨架自动创建
 
 - 骨架包含：
-  - `.ai/AGENT_RULES.md`（规则入口）
-  - `.ai/sop/feature-delivery.md`（SOP 模板）
+  - `.ai/AGENT_RULES.md`（规范入口）
+  - `.ai/sop/feature-delivery.md`（操作规程模板）
   - `docs/overview.md`（项目速览）
   - `docs/CHANGELOG.md`（变更记录）
   - `AGENTS.md`（根协作规范入口）
@@ -40,7 +40,7 @@ verified: 1a2b3c4d5e6f
 
 | 字段 | 含义 |
 | --- | --- |
-| category | `rule` 规则、`sop` 标准作业程序、`decision` 决策、`architecture` 架构、`pitfall` 踩坑、`contract` 接口（旧称契约），其余归为 `guide` 说明。没写时按文件名与目录推断（`AGENT_RULES.md`、`sop/`、`decisions/`、`architecture/`、`pitfalls/`、`contracts/`） |
+| category | `rule` 规范、`sop` 操作规程、`decision` 决策、`architecture` 架构、`pitfall` 故障复盘、`contract` 接口（旧称契约），其余归为 `guide` 参考文档。没写时按文件名与目录推断（`AGENT_RULES.md`、`sop/`、`decisions/`、`architecture/`、`pitfalls/`、`contracts/`） |
 | policy / tier | 可选显式覆盖派活策略：`priority` / `normal` / `demoted` / `search_only`（或 `inject: false`、`search_only: true`） |
 | tags | 标签 |
 | covers | 这篇文档描述的代码：文件、目录或通配路径，相对仓库根目录 |
@@ -52,7 +52,7 @@ verified: 1a2b3c4d5e6f
 
 | 层级 | 识别规则 | 派活注入策略 | 全文检索 |
 | --- | --- | --- | --- |
-| 高权重（`priority`） | `AGENT_RULES.md` / `agent-rules.md`、`sop/` 目录或 `category: rule \| sop` | 高权重优先注入；根 `AGENT_RULES` 与命中子项目的 `AGENT_RULES` 保底注入 | 参与（优先排序） |
+| 派活必读（`priority`） | `AGENT_RULES.md` / `agent-rules.md`、`sop/` 目录或 `category: rule \| sop` | 优先注入；根 `AGENT_RULES` 与命中子项目的 `AGENT_RULES` 保底注入 | 参与（优先排序） |
 | 常规（`normal`） | `decision`、`architecture`、`pitfall`、`contract`、`guide` | 按任务描述相关性注入 | 参与 |
 | 变更流水（`demoted`） | `CHANGELOG.md`、`changes/`、`logs/`、`worklog/`、`变更流水` 等 | 显著降权（0.25x），不挤占规则与常规文档席位 | 参与（适当降权） |
 | 历史快照（`search_only`） | `snapshots/`、`prd-snapshots/`、`archive/`、`history/`、`历史快照` 或 `inject: false` | **严格不注入** | 参与 |
@@ -60,7 +60,7 @@ verified: 1a2b3c4d5e6f
 - 派活按任务涉及的子项目精准注入：结合显式路径前缀、子项目目录词段、中英文端角色（如管理端/用户端/后端/前端）与规则标题/业务文档命中识别目标子项目，优先注入对应子项目的 `AGENT_RULES` 与 `sop`，不向无关子项目串注入规则。
 - 按分层权重与任务描述的词语重合度挑选，最多 6 篇，每篇最多 1600 字；没有明显相关条目且无保底规则时不附带。
 - 随首条消息、追问和新上下文发送，同一线程内不重复；运行中的纠偏和临时会话不附带。
-- 待更新的条目会注明哪些代码改过，提醒 AI 先核对。
+- 需复核的条目会注明哪些代码改过，提醒 AI 先核对。
 - 会话里会显示附带了哪些条目。可在“设置 → 规范与知识库”关闭。
 - 读取的是任务工作目录里的 `docs/` 与 `.ai/`；使用隔离工作区时，未提交的文档不会被附带。
 
@@ -69,7 +69,7 @@ verified: 1a2b3c4d5e6f
 | 状态 | 判断 |
 | --- | --- |
 | 与代码一致 | 文档最近一次提交（或 `verified`）之后，关联代码没有改动 |
-| 待更新 | 之后关联代码有改动（含未提交的改动），或关联路径已不存在 |
+| 需复核 | 之后关联代码有改动（含未提交的改动），或关联路径已不存在 |
 | 未关联代码 | 没有可比对的路径 |
 | 无法比对 | 不是 git 仓库，或文档还没有提交记录 |
 

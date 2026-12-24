@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { api, errText, onHubEvent, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
+import { FilterTabs } from "../components/FilterTabs";
 import { Icon, type IconName } from "../components/Icon";
 import { KbQaPanel } from "../components/KbQaPanel";
 import { MethodTag } from "../components/MethodTag";
@@ -10,25 +11,34 @@ import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { Splitter, usePaneWidth } from "../components/Splitter";
 import { Toolbar } from "../components/Toolbar";
+import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
 import { layout } from "../layout";
 
+/** 键序即页签、分组与表单中的展示顺序，常用在前。 */
 export const CATS: Record<KbCategory, { label: string; icon: IconName; hint: string }> = {
-  rule: { label: "规则", icon: "shield", hint: "AGENT_RULES 规则入口，高权重注入" },
-  sop: { label: "SOP", icon: "checkCircle", hint: "标准作业程序与交付流程，高权重注入" },
-  decision: { label: "决策", icon: "merge", hint: "为什么这么选，放弃了什么" },
-  architecture: { label: "架构", icon: "overview", hint: "模块职责、结构与约束" },
-  pitfall: { label: "踩坑", icon: "alert", hint: "现象、原因与如何避免" },
-  contract: { label: "接口", icon: "swap", hint: "接口、数据与兼容约定" },
-  guide: { label: "说明", icon: "file", hint: "其他文档" },
+  rule: { label: CAT_LABEL.rule, icon: "shield", hint: "AGENT_RULES 规范入口，派活必读" },
+  sop: { label: CAT_LABEL.sop, icon: "checkCircle", hint: "标准步骤与交付流程，派活必读" },
+  contract: { label: CAT_LABEL.contract, icon: "swap", hint: "接口、数据与兼容约定" },
+  guide: { label: CAT_LABEL.guide, icon: "file", hint: "其他文档" },
+  pitfall: { label: CAT_LABEL.pitfall, icon: "alert", hint: "现象、原因与如何避免" },
+  decision: { label: CAT_LABEL.decision, icon: "merge", hint: "为什么这么选，放弃了什么" },
+  architecture: { label: CAT_LABEL.architecture, icon: "overview", hint: "模块职责、结构与约束" },
 };
 const CAT_KEYS = Object.keys(CATS) as KbCategory[];
+/** 属性筛选：与类型相互独立，可多选，命中任一即显示。 */
+type Attr = "priority" | "stale" | "search_only";
+const ATTRS: { key: Attr; label: string; tip: string; test: (e: KbEntry) => boolean }[] = [
+  { key: "priority", label: ATTR_LABEL.priority, tip: "派活时优先注入的规范与操作规程", test: (e) => e.policy === "priority" },
+  { key: "stale", label: ATTR_LABEL.stale, tip: "关联代码在文档之后有改动", test: (e) => e.freshness.state === "stale" },
+  { key: "search_only", label: ATTR_LABEL.search_only, tip: "历史快照，只参与检索，不参与派活注入", test: (e) => e.policy === "search_only" },
+];
 const POLICY_META: Record<KbPolicy, { label: string; short: string; cls: string; tip: string }> = {
-  priority: { label: "高权重注入", short: "高权重", cls: "priority", tip: "AGENT_RULES / SOP，派活时优先高权重注入" },
+  priority: { label: ATTR_LABEL.priority, short: ATTR_LABEL.priority, cls: "priority", tip: "规范与操作规程，派活时优先注入" },
   normal: { label: "常规注入", short: "", cls: "normal", tip: "按任务相关性注入" },
   demoted: { label: "流水降权", short: "降权", cls: "demoted", tip: "变更流水类条目，派活与排序显著降权" },
-  search_only: { label: "仅检索", short: "仅检索", cls: "search-only", tip: "历史快照条目，仅参与全文检索，不参与派活注入" },
+  search_only: { label: ATTR_LABEL.search_only, short: ATTR_LABEL.search_only, cls: "search-only", tip: "历史快照条目，仅参与全文检索，不参与派活注入" },
 };
-const FRESH = { fresh: "与代码一致", stale: "待更新", unlinked: "未关联代码", unknown: "无法比对" } as const;
+const FRESH = { fresh: "与代码一致", stale: ATTR_LABEL.stale, unlinked: "未关联代码", unknown: "无法比对" } as const;
 const body = (t: string) => t.replace(/^\uFEFF?---\r?\n(?=[^\n]*:)[\s\S]*?\r?\n---\r?\n/, "");
 const words = (s: string) => s.split(/[,，、\n]/).map((x) => x.trim()).filter(Boolean);
 
@@ -117,7 +127,8 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [draft, setDraft] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<KbHit[] | null>(null);
-  const [cat, setCat] = useState<KbCategory | "stale" | "priority" | "search_only" | "all">("all");
+  const [cat, setCat] = useState<KbCategory | "all">("all");
+  const [attrs, setAttrs] = useState<Attr[]>([]);
   const [rootFilter, setRootFilter] = useState("");
   const [tag, setTag] = useState("");
   const [apifox, setApifox] = useState<string | null>(null);
@@ -215,7 +226,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     setEntries([]);
     setTag("");
     setRootFilter("");
-    setCat("all");
+    setCat("all"); setAttrs([]);
     setDraft(null);
     load(undefined, !!activeTeam?.connected);
   }, [pid, projects.length, settings?.auto_scaffold_kb, extraKey, activeTeam?.space_id]);
@@ -293,16 +304,19 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     for (const e of entries) m.set(e.root, (m.get(e.root) ?? 0) + 1);
     return m;
   }, [entries]);
-  const stale = entries.filter((e) => e.freshness.state === "stale").length;
-  const priorityCount = entries.filter((e) => e.policy === "priority").length;
-  const snapCount = entries.filter((e) => e.policy === "search_only").length;
+  const inCat = (e: KbEntry) => cat === "all" || e.category === cat;
+  const inAttrs = (e: KbEntry) => !attrs.length || ATTRS.some((a) => attrs.includes(a.key) && a.test(e));
+  // 两层计数互相联动：类型数按已选属性统计，属性数按当前类型统计
+  const attrPool = entries.filter(inAttrs);
+  const typeTabs = [
+    { key: "all" as const, label: "全部", count: attrPool.length },
+    ...CAT_KEYS.filter((k) => cat === k || entries.some((e) => e.category === k)).map((k) => ({ key: k, label: CATS[k].label, count: attrPool.filter((e) => e.category === k).length })),
+  ];
+  const attrBtns = ATTRS.filter((a) => attrs.includes(a.key) || entries.some(a.test)).map((a) => ({ ...a, count: entries.filter((e) => inCat(e) && a.test(e)).length }));
   const snippet = new Map(hits?.map((h) => [h.path, h]));
   const order = hits ? (hits.map((h) => entries.find((e) => e.path === h.path)).filter(Boolean) as KbEntry[]) : entries;
   const shown = order.filter((e) => {
-    const catOk =
-      cat === "all" ||
-      (cat === "stale" ? e.freshness.state === "stale" : cat === "priority" ? e.policy === "priority" : cat === "search_only" ? e.policy === "search_only" : e.category === cat);
-    return catOk && (!rootFilter || e.root === rootFilter) && (!tag || e.tags.includes(tag));
+    return inCat(e) && inAttrs(e) && (!rootFilter || e.root === rootFilter) && (!tag || e.tags.includes(tag));
   });
   const apiCount = entries.filter((e) => e.api).length;
   const groupBy: GroupBy = groupPref === "mod" && !apiCount ? "cat" : groupPref;
@@ -351,7 +365,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           <b>{e.title}</b>
           {srcBadge && <em className="kb-pol normal">{srcBadge}</em>}
           {pm.short && <em className={"kb-pol " + pm.cls}>{pm.short}</em>}
-          {e.freshness.state === "stale" && <i className="dot dot-w" title="待更新" />}
+          {e.freshness.state === "stale" && <i className="dot dot-w" title={ATTR_LABEL.stale} />}
         </span>
         <small>{snippet.get(e.path)?.snippet || (e.scope ? `${e.scope} · ` : "") + (e.tags.join(" · ") || e.summary || e.path)}</small>
       </button>
@@ -425,7 +439,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         })}>关闭并清除接口</button>}
         <button className="btn primary" disabled={busy || !/^[0-9]{1,20}$/.test(apifox)} onClick={() => act(async () => {
           const count = await api.kbApifox(pid, apifox);
-          setApifox(null); setQuery(""); setCat("all"); setTag(""); setRootFilter("");
+          setApifox(null); setQuery(""); setCat("all"); setAttrs([]); setTag(""); setRootFilter("");
           await load(); toast("已导入 Apifox 接口", count + " 条", "success");
         })}>{busy ? "处理中…" : imported ? "刷新并替换" : "启用并导入"}</button>
       </>}>
@@ -439,7 +453,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             {curProject?.local_path ? (
               <>
                 <p>这个项目还没有 <code>.ai/</code> 与 <code>docs/</code> 目录</p>
-                <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
+                <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规范入口（<code>.ai/AGENT_RULES.md</code>）、操作规程模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
                 <div className="row gap">
                   <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建 .ai 与 docs 骨架", c.join("、"), "success"); await load(); })}>创建 .ai 与 docs 骨架</button>
                   <button className="btn" onClick={() => setQaOpen(true)}><Icon name="spark" size={14} />直接问 Agent 总结项目</button>
@@ -482,17 +496,15 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 <input placeholder="搜索标题、标签、路径和正文" aria-label="搜索知识库" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
                 {query && <button aria-label="清空搜索" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
               </label>
-              <div className="kb-chips" role="group" aria-label="分类与策略">
-                {([
-                  ["all", "全部", entries.length],
-                  ...(priorityCount ? [["priority", "高权重", priorityCount] as const] : []),
-                  ...(stale ? [["stale", "待更新", stale] as const] : []),
-                  ...(snapCount ? [["search_only", "仅检索", snapCount] as const] : []),
-                  ...CAT_KEYS.map((k) => [k, CATS[k].label, entries.filter((e) => e.category === k).length] as const).filter((x) => x[2]),
-                ] as const).map(([k, label, n]) => (
-                  <button key={k} className={cat === k ? "on" : ""} aria-pressed={cat === k} onClick={() => setCat(k)}>{label}<em>{n}</em></button>
-                ))}
-              </div>
+              <FilterTabs label="类型" value={cat} items={typeTabs} onChange={setCat} />
+              {attrBtns.length > 0 && (
+                <div className="kb-attrs" role="group" aria-label="属性">
+                  {attrBtns.map((a) => {
+                    const on = attrs.includes(a.key);
+                    return <button key={a.key} className={on ? "on" : ""} aria-pressed={on} title={a.tip} onClick={() => setAttrs(on ? attrs.filter((x) => x !== a.key) : [...attrs, a.key])}><i>{on && <Icon name="check" size={9} />}</i>{a.label}<em>{a.count}</em></button>;
+                  })}
+                </div>
+              )}
               {docs.kb_roots.length > 1 && (
                 <Select
                   label="目录"
@@ -504,15 +516,15 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                     ...docs.kb_roots.map((r) => ({
                       value: r.path,
                       label: `${r.path}/`,
-                      hint: `${r.kind === "ai" ? "AI 规则" : "文档"} · ${rootCounts.get(r.path) ?? 0} 篇`,
+                      hint: `${r.kind === "ai" ? "AI 规范" : "文档"} · ${rootCounts.get(r.path) ?? 0} 篇`,
                     })),
                   ]}
                 />
               )}
               {tags.length > 0 && <Select label="标签" icon="tag" value={tag} onChange={setTag} options={[{ value: "", label: "全部标签" }, ...tags.map(([t, n]) => ({ value: t, label: t, hint: `${n} 篇` }))]} />}
               {siblingHubProjects.length > 0 && (
-                <div className="kb-chips" role="group" aria-label="跨项目参考">
-                  <span className="muted small" style={{ alignSelf: "center", marginRight: 4 }}>跨项目参考：</span>
+                <div className="kb-attrs" role="group" aria-label="跨项目参考">
+                  <span>参考项目</span>
                   {siblingHubProjects.map((sp) => {
                     const on = extraProjectIds.includes(sp.id);
                     return (
@@ -523,7 +535,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                         title={`勾选后将同步纳入「${sp.name}」的共享知识库用于检索与 AI 问答`}
                         onClick={() => setExtraProjectIds((curIds) => (on ? curIds.filter((x) => x !== sp.id) : [...curIds, sp.id]))}
                       >
-                        +{sp.name}
+                        <i>{on && <Icon name="check" size={9} />}</i>{sp.name}
                       </button>
                     );
                   })}
@@ -602,7 +614,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
       )}
       {(form === "new" || form === "meta") && <EntryForm entry={form === "meta" ? cur : undefined} roots={docs?.kb_roots ?? []} defaultRoot={rootFilter} onClose={() => setForm(null)} onSubmit={async (m) => {
         if (form === "meta" && cur) { await api.kbMeta(pid, cur.path, m); await load(); }
-        else if (await leave()) { const p = await api.kbCreate(pid, m); setQuery(""); setCat("all"); setTag(""); setRootFilter(""); await load(p); toast("已新建条目", p, "success"); }
+        else if (await leave()) { const p = await api.kbCreate(pid, m); setQuery(""); setCat("all"); setAttrs([]); setTag(""); setRootFilter(""); await load(p); toast("已新建条目", p, "success"); }
         setForm(null);
       }} />}
       {form === "team_new" && activeTeam?.connected && (
@@ -678,7 +690,7 @@ function TeamKbDialog({
       }
     >
       <p className="muted small" style={{ marginBottom: 10 }}>
-        团队公共层对全团队成员只读可见，自动同步到本地镜像并参与规则权重注入与 AI 问答；系统会自动拦截疑似密钥内容。
+        团队公共层对全团队成员只读可见，自动同步到本地镜像并参与派活注入与 AI 问答；系统会自动拦截疑似密钥内容。
       </p>
       <div className="team-form-grid">
         <label className="field">
@@ -714,7 +726,7 @@ function TeamKbDialog({
   );
 }
 
-/** 保鲜状态：一致时只占一行小字，待更新时给出原因与两种处理方式。 */
+/** 保鲜状态：一致时只占一行小字，需复核时给出原因与两种处理方式。 */
 function Fresh({ e, busy, onVerify, onDispatch }: { e: KbEntry; busy: boolean; onVerify: () => void; onDispatch: () => void }) {
   const f = e.freshness;
   if (f.state !== "stale") {
@@ -724,7 +736,7 @@ function Fresh({ e, busy, onVerify, onDispatch }: { e: KbEntry; busy: boolean; o
   return (
     <div className="banner warn kb-stale">
       <Icon name="alert" />
-      <span className="banner-t"><b>待更新</b> 文档之后，关联代码有改动{e.inferred && "（关联由正文中的路径推断）"}
+      <span className="banner-t"><b>{ATTR_LABEL.stale}</b> 文档之后，关联代码有改动{e.inferred && "（关联由正文中的路径推断）"}
         <small>{f.changed.slice(0, 5).map((c) => <code key={c}>{c}</code>)}{f.changed.length > 5 && ` 等 ${f.changed.length} 个文件`}</small></span>
       <button className="btn small" disabled={busy} onClick={onVerify}>内容仍正确</button>
       <button className="btn small primary" onClick={onDispatch}>派活更新…</button>
@@ -774,8 +786,8 @@ function EntryForm({
             value={targetRoot}
             onChange={setTargetRoot}
             options={[
-              { value: "", label: "自动（规则/SOP 存 .ai/，其余存 docs/）" },
-              ...roots.map((r) => ({ value: r.path, label: `${r.path}/`, hint: r.kind === "ai" ? "AI 规则目录" : "文档目录" })),
+              { value: "", label: "自动（规范/操作规程存 .ai/，其余存 docs/）" },
+              ...roots.map((r) => ({ value: r.path, label: `${r.path}/`, hint: r.kind === "ai" ? "AI 规范目录" : "文档目录" })),
             ]}
           />
         </label>
@@ -783,7 +795,7 @@ function EntryForm({
       {!entry && <label className="field">标题<input className="input" autoFocus value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} placeholder="一句话说清结论或主题" /></label>}
       <label className="field">标签<input className="input" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="用逗号分隔，例如：登录，支付" /></label>
       <label className="field">关联代码<textarea className="input" rows={3} value={covers} onChange={(e) => setCovers(e.target.value)} placeholder={"每行一个文件或目录，例如：\nsrc/auth/session.ts"} /></label>
-      <p className="muted small">关联代码改动而文档没有更新时，会标为待更新。</p>
+      <p className="muted small">关联代码改动而文档没有更新时，会标为{ATTR_LABEL.stale}。</p>
     </Dialog>
   );
 }

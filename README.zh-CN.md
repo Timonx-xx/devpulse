@@ -55,8 +55,8 @@
 
 ### 5. 随仓演进的项目知识库
 - **Git 仓库即唯一事实源**：直接读写项目仓库内的 `docs/`（以及 `.ai/` 等子目录）Markdown 文档，随代码一起提交与 Code Review，不引入黑盒外置向量库。
-- **四类模板与代码保鲜检测**：支持全文检索、标签过滤、站内编辑与 `决策 / 架构 / 踩坑 / 契约` 四类模板；通过文件头 `covers`（或正文反引号路径）追踪关联代码，代码变更而文档未更新时自动标记「待更新」，并在合并分支前提醒。
-- **派活自动按需注入**：发起任务或追问时按词项相关度自动挑选最多 4 篇相关文档附带给 AI（工程规范与 SOP 高权重优先，变更日志降权，历史归档仅检索不注入）。详见 [`docs/knowledge-base.md`](docs/knowledge-base.md)。
+- **四类模板与代码保鲜检测**：支持全文检索、标签过滤、站内编辑与 `决策 / 架构 / 故障复盘 / 接口` 四类模板；通过文件头 `covers`（或正文反引号路径）追踪关联代码，代码变更而文档未更新时自动标记「需复核」，并在合并分支前提醒。
+- **派活自动按需注入**：发起任务或追问时按词项相关度自动挑选最多 4 篇相关文档附带给 AI（规范与操作规程为派活必读，变更日志降权，历史归档仅供检索不注入）。详见 [`docs/knowledge-base.md`](docs/knowledge-base.md)。
 
 ### 6. 可视化 Git 与合并前规范门禁
 - **清爽的提交图与分支管理**：按日期分组展示提交图（默认折叠隐藏 `devpulse/*` 会话分支）、按前缀分组展示分支树与领先/落后计数；获取（Fetch）、拉取（Pull）、推送（Push）带顶部实时步骤耗时条、更新明细与失败一键重试。
@@ -79,7 +79,7 @@
 
 | 项目知识库与保鲜追踪 | 代码与分支 Git 面板 |
 | --- | --- |
-| _截图占位：`docs/screenshots/05-knowledge-base.png`_<br>随仓 `docs/` 全文检索、决策/架构/踩坑/契约四类模板与 `covers` 代码保鲜状态标记。<!-- <img src="docs/screenshots/05-knowledge-base.png" alt="项目知识库"> --> | _截图占位：`docs/screenshots/06-git-branches.png`_<br>日期分组提交图、分支前缀折叠、合并前钩子检查、撤销恢复点与拉取/推送进度明细。<!-- <img src="docs/screenshots/06-git-branches.png" alt="代码与分支 Git 面板"> --> |
+| _截图占位：`docs/screenshots/05-knowledge-base.png`_<br>随仓 `docs/` 全文检索、决策/架构/故障复盘/接口四类模板与 `covers` 代码保鲜状态标记。<!-- <img src="docs/screenshots/05-knowledge-base.png" alt="项目知识库"> --> | _截图占位：`docs/screenshots/06-git-branches.png`_<br>日期分组提交图、分支前缀折叠、合并前钩子检查、撤销恢复点与拉取/推送进度明细。<!-- <img src="docs/screenshots/06-git-branches.png" alt="代码与分支 Git 面板"> --> |
 
 ---
 

@@ -3,6 +3,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
 import { api, type FileStat, type HookFinding, type TaskDetail, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
+import { ATTR_LABEL } from "../kbLabels";
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
 import { confirmDialog, promptDialog } from "../components/Modals";
@@ -462,7 +463,7 @@ function KbUsed({ entries }: { entries: { path: string; title: string; stale: bo
   const labelPath = (p: string) => (p.startsWith("docs/") || p.startsWith(".ai/") || p.includes("/.ai/") || p.includes("/docs/") ? p : `docs/${p}`);
   return (
     <div className="kb-used"><Icon name="book" size={14} />附带知识
-      {entries.map((e) => <button key={e.path} title={e.stale ? `${labelPath(e.path)}（这篇可能过期）` : labelPath(e.path)} onClick={() => actions.go({ kind: "docs", projectId: pid ?? undefined, path: e.path })}>{e.stale && <i className="dot dot-w" />}{e.title}</button>)}
+      {entries.map((e) => <button key={e.path} title={e.stale ? `${labelPath(e.path)}（${ATTR_LABEL.stale}）` : labelPath(e.path)} onClick={() => actions.go({ kind: "docs", projectId: pid ?? undefined, path: e.path })}>{e.stale && <i className="dot dot-w" />}{e.title}</button>)}
     </div>
   );
 }

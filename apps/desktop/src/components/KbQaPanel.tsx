@@ -3,7 +3,6 @@ import {
   api,
   errText,
   onKbQaEvent,
-  type KbCategory,
   type KbEntry,
   type KbQaCitation,
   type KbQaContext,
@@ -11,6 +10,7 @@ import {
   type QaAgentInfo,
 } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
+import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
 import { MethodTag } from "./MethodTag";
@@ -39,16 +39,6 @@ const REASON_LABEL: Record<string, string> = {
   relevant: "相关",
   selected: "已选",
   overview: "概览",
-};
-
-const CAT_LABEL: Record<KbCategory, string> = {
-  rule: "规则",
-  sop: "SOP",
-  decision: "决策",
-  architecture: "架构",
-  pitfall: "踩坑",
-  contract: "接口",
-  guide: "说明",
 };
 
 const AGENT_LABEL: Record<string, string> = {
@@ -452,12 +442,12 @@ export function KbQaPanel({
         prompt: "请结合项目知识库和仓库结构，总结这个项目的定位、核心架构、主要模块与当前现状。",
       },
       {
-        label: "梳理规范与踩坑",
-        prompt: "请总结本项目最重要的规则（AGENT_RULES）、SOP 流程和历史踩坑注意事项。",
+        label: "梳理规范与故障复盘",
+        prompt: "请总结本项目最重要的规范（AGENT_RULES）、操作规程和历史故障复盘要点。",
       },
       {
-        label: "排查待更新文档",
-        prompt: "请结合知识库目录和可能过期的提示，梳理项目核心文档与代码现状的对应关系及建议核对的点。",
+        label: "排查需复核文档",
+        prompt: "请结合知识库目录和标注「需复核」的条目，梳理项目核心文档与代码现状的对应关系及建议核对的点。",
       },
     ];
     if (currentEntry) {
@@ -705,7 +695,7 @@ export function KbQaPanel({
                   {m.citations.map((c) => (
                     <button
                       key={c.path}
-                      title={`${c.path} · ${REASON_LABEL[c.reason] ?? c.reason}${c.stale ? "（可能过期）" : ""}`}
+                      title={`${c.path} · ${REASON_LABEL[c.reason] ?? c.reason}${c.stale ? `（${ATTR_LABEL.stale}）` : ""}`}
                       onClick={() => onSelectDoc(c.path)}
                     >
                       {c.stale && <i className="dot dot-w" />}
@@ -835,7 +825,7 @@ export function KbQaPanel({
                   key={c.path}
                   role="listitem"
                   className={"kbqa-att-chip" + (c.reason === "manual" ? " manual" : "")}
-                  title={`${c.path} · ${REASON_LABEL[c.reason] ?? c.reason}${c.stale ? "（可能过期）" : ""}`}
+                  title={`${c.path} · ${REASON_LABEL[c.reason] ?? c.reason}${c.stale ? `（${ATTR_LABEL.stale}）` : ""}`}
                 >
                   <button type="button" className="kbqa-att-open" onClick={() => onSelectDoc(c.path)}>
                     {c.stale && <i className="dot dot-w" />}
@@ -923,7 +913,7 @@ export function KbQaPanel({
                             ) : isAuto ? (
                               <i className="kbqa-picker-tag">默认</i>
                             ) : null}
-                            {e.freshness.state === "stale" && <i className="dot dot-w" title="可能过期" />}
+                            {e.freshness.state === "stale" && <i className="dot dot-w" title={ATTR_LABEL.stale} />}
                           </span>
                           <small>
                             {e.path}

@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
 import { api, type CodexProbe, type DocsState, type KbEntry } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { ATTR_LABEL } from "../kbLabels";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
@@ -31,7 +32,7 @@ export async function addProjectFlow(): Promise<string | null> {
     if (ds && !ds.has_kb_dirs) {
       const ok = await confirmDialog(
         `为 ${p.name} 创建 .ai 与 docs 骨架？`,
-        <p>项目根目录与子项目目录均未发现 <code>.ai/</code> 或 <code>docs/</code>。是否立即创建规则入口（<code>.ai/AGENT_RULES.md</code>）、SOP 模板（<code>.ai/sop/</code>）与文档骨架？（不会覆盖已有文件；也可在“设置 → 规范与知识库”开启自动创建）</p>,
+        <p>项目根目录与子项目目录均未发现 <code>.ai/</code> 或 <code>docs/</code>。是否立即创建规范入口（<code>.ai/AGENT_RULES.md</code>）、操作规程模板（<code>.ai/sop/</code>）与文档骨架？（不会覆盖已有文件；也可在“设置 → 规范与知识库”开启自动创建）</p>,
         { okText: "创建骨架" },
       );
       if (ok) {
@@ -326,7 +327,7 @@ export function NewTaskPage({
         {hasLocalRepo && docs && !docs.has_kb_dirs && (
           <div className="banner info">
             <Icon name="book" />
-            <span className="banner-t">该项目及子目录均未发现 <code>.ai/</code> 或 <code>docs/</code> 目录。创建骨架可生成规则入口、SOP 模板与项目速览，派活时自动高权重注入规则与 SOP。</span>
+            <span className="banner-t">该项目及子目录均未发现 <code>.ai/</code> 或 <code>docs/</code> 目录。创建骨架可生成规范入口、操作规程模板与项目速览，派活时自动优先注入规范与操作规程。</span>
             <button className="btn small" onClick={async () => {
               try {
                 const created = await api.scaffoldDocs(projectId);
@@ -353,9 +354,9 @@ export function NewTaskPage({
           {kb.length > 0 && (
             <div className="kb-used"><Icon name="book" size={14} />将附带
               {kb.map((e) => (
-                <span key={e.path} title={`${e.path}${e.scope ? ` · 子项目 ${e.scope}` : ""}${e.policy === "priority" ? "（高权重注入）" : e.policy === "demoted" ? "（变更流水降权）" : ""}${e.freshness.state === "stale" ? " · 可能过期" : ""}`}>
+                <span key={e.path} title={`${e.path}${e.scope ? ` · 子项目 ${e.scope}` : ""}${e.policy === "priority" ? `（${ATTR_LABEL.priority}）` : e.policy === "demoted" ? "（变更流水降权）" : ""}${e.freshness.state === "stale" ? ` · ${ATTR_LABEL.stale}` : ""}`}>
                   {e.freshness.state === "stale" && <i className="dot dot-w" />}
-                  {e.policy === "priority" && <em className="kb-pol priority">{e.scope ? e.scope.split("/").pop() : "高权重"}</em>}
+                  {e.policy === "priority" && <em className="kb-pol priority">{e.scope ? e.scope.split("/").pop() : ATTR_LABEL.priority}</em>}
                   {e.title}
                 </span>
               ))}

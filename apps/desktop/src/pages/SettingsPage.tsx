@@ -444,11 +444,11 @@ function Prompt({ s, setS, save }: Edit) {
     <>
       <Group title="知识库" note="支持自动发现项目根 docs/、根 .ai/ 与子项目 .ai/；不会覆盖已有文件。">
         <label className="fr">
-          <div className="fr-t">派活时附带相关条目<small>AGENT_RULES 与 SOP 高权重注入，变更流水降权，历史快照仅检索不注入（最多 6 篇）</small></div>
+          <div className="fr-t">派活时附带相关条目<small>规范（AGENT_RULES）与操作规程为派活必读，变更流水降权，历史快照仅供检索不注入（最多 6 篇）</small></div>
           <input type="checkbox" className="switch" checked={!s.knowledge_off} onChange={(e) => save({ ...s, knowledge_off: !e.target.checked })} />
         </label>
         <label className="fr">
-          <div className="fr-t">新项目或无目录时自动创建 .ai 与 docs 骨架<small>开启后，添加项目或打开缺少 .ai/、docs/ 的项目时自动补齐规则入口（AGENT_RULES.md）、SOP 模板与文档骨架</small></div>
+          <div className="fr-t">新项目或无目录时自动创建 .ai 与 docs 骨架<small>开启后，添加项目或打开缺少 .ai/、docs/ 的项目时自动补齐规范入口（AGENT_RULES.md）、操作规程模板与文档骨架</small></div>
           <input type="checkbox" className="switch" checked={!!s.auto_scaffold_kb} onChange={(e) => save({ ...s, auto_scaffold_kb: e.target.checked })} />
         </label>
       </Group>
