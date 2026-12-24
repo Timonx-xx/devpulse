@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "tsc -p tests && vitest run",
     "build": "tsc -b && vite build",
     "tauri": "tauri"
   },
@@ -23,7 +24,9 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^6.4.0",
+    "happy-dom": "21.0.4",
     "typescript": "^6",
-    "vite": "^8.4.5"
+    "vite": "^8.4.5",
+    "vitest": "5.1.2"
   }
 }

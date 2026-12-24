@@ -141,3 +141,35 @@ fn real_hook_binary_chains_user_hook_generates_changelog_and_deduplicates_with_o
         "用户原有钩子失败必须保留其非零退出码"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn bash_handles_exe_suffix_desktop_fallback_and_spaced_unicode_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let dir = TempDir::new("DevPulse Git 测试");
+    let p = dir.path();
+    git::run(p, &["init", "-q"]).unwrap();
+    hooks::install_pre_commit_hook(p, None, false).unwrap();
+    let hook = p.join(".githooks/pre-commit");
+    for (name, expected) in [
+        ("devpulse-hook", "pre-commit"),
+        ("DevPulse Desktop", "--git-hook pre-commit"),
+    ] {
+        let bin = p.join(format!("{name}.exe"));
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" > invoked.txt\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let result = Command::new("bash")
+            .arg("--posix")
+            .arg(&hook)
+            .current_dir(p)
+            .env("DEVPULSE_HOOK_BIN", p.join(name))
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let args = std::fs::read_to_string(p.join("invoked.txt")).unwrap();
+        let mut expected_args: Vec<&str> = expected.split_whitespace().collect();
+        expected_args.extend(["--repo", p.to_str().unwrap()]);
+        assert_eq!(args.lines().collect::<Vec<_>>(), expected_args);
+    }
+}

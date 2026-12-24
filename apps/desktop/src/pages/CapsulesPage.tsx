@@ -1,3 +1,4 @@
+import { ClaimButtons } from "../components/ClaimButtons";
 import { useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -561,24 +562,8 @@ export function CapsulesPage() {
                         </button>
                       )}
                       {box === "pool" && (
-                        <>
-                          <button
-                            type="button"
-                            className="btn small"
-                            disabled={claimingId === c.id || deletingId === c.id}
-                            onClick={() => claimPoolItem(c, false)}
-                          >
-                            {claimingId === c.id ? "认领中…" : "认领"}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn primary small"
-                            disabled={claimingId === c.id || deletingId === c.id}
-                            onClick={() => claimPoolItem(c, true)}
-                          >
-                            认领并让 Agent 开工
-                          </button>
-                        </>
+                        <ClaimButtons claiming={claimingId === c.id} deleting={deletingId === c.id}
+                          onClaim={(start) => claimPoolItem(c, start)} />
                       )}
                       {canDeletePoolCapsule(c, activeTeam?.user) && (
                         <button
