@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { agentOf } from "../agent";
-import { api, timeAgo, type Task, type TaskBrief, type TaskGlance } from "../api";
-import { useStore } from "../store";
+import { api, timeAgo, type Task, type TaskBrief, type TaskGlance, type TaskDetail } from "../api";
+import { liveOf, useStore } from "../store";
 import { clock } from "../time";
-import { Icon, type IconName } from "./Icon";
-import { modelName, useModels } from "./ModelPicker";
+import { taskSignal } from "../taskGroups";
 import { STATUS_TEXT } from "./Status";
 
 export const HOVER_CARD_ID = "task-hover-card";
@@ -54,13 +53,36 @@ function statusOf(t: Task, b: TaskBrief | undefined, now: number): [string, Tone
   if (t.archived_at) return ["已归档", "mute"];
   if (t.status === "stopped") return [STATUS_TEXT.stopped, "mute"];
   if (t.status === "done") return [STATUS_TEXT.done, "ok"];
-  switch (b?.turn_status) {
-    case "running": return [b.started_at ? `运行中 ${clock(now - b.started_at)}` : "运行中", "run"];
-    case "waiting_input": return ["等待确认", "warn"];
-    case "failed": return ["执行失败", "bad"];
-    case "interrupted": return [STATUS_TEXT.stopped, "mute"];
-  }
-  return [STATUS_TEXT[t.status], t.status === "attention" ? "warn" : "run"];
+  const signal = taskSignal(t, b);
+  if (signal === "运行中") return [b?.started_at ? `运行中 ${clock(now - b.started_at)}` : signal, "run"];
+  return [signal ?? STATUS_TEXT[t.status], signal === "执行失败" ? "bad" : "warn"];
+}
+
+function lastReply(detail: TaskDetail) {
+  const turn = detail.turns.at(-1);
+  const reply = detail.items.findLast((i) => i.turn_id === turn?.id && i.kind === "agent_message" && typeof i.payload?.text === "string");
+  return reply?.payload.text.trim().slice(0, 240) as string | undefined;
+}
+
+function useProgress(id: string, local: boolean, stamp: string) {
+  const live = useStore((s) => liveOf(s, id));
+  const detail = useStore((s) => s.details[id]);
+  const [reply, setReply] = useState<{ key: string; text?: string }>();
+  const key = id + ":" + stamp;
+  useEffect(() => {
+    if (!local || detail) return;
+    let active = true;
+    api.taskDetail(id).then((d) => {
+      if (active) setReply({ key, text: lastReply(d) });
+    }).catch(() => { /* 仍可显示工作区概况 */ });
+    return () => { active = false; };
+  }, [id, key, local, detail]);
+  if (!local) return;
+  const plan = live.plan?.plan;
+  const step = Array.isArray(plan) && plan.find((p) => p.status === "inProgress")?.step;
+  const stream = Object.values(live.deltas).findLast((d) => d.kind === "agent")?.text;
+  return (typeof step === "string" && step) || stream?.slice(-240) ||
+    (detail ? lastReply(detail) : reply?.key === key ? reply.text : undefined);
 }
 
 /** 上次读到的结果，再次悬停时先显示旧值再刷新，避免闪动。 */
@@ -86,12 +108,13 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
-  const { models } = useModels(brief?.engine ?? "codex");
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
   const local = !!brief && brief.exec_device === deviceId;
-  const { glance, failed } = useGlance(task.id, local, `${brief?.turns}-${brief?.turn_status}`);
+  const stamp = `${brief?.turns}-${brief?.turn_status}`;
+  const { glance, failed } = useGlance(task.id, local, stamp);
+  const progress = useProgress(task.id, local, stamp);
 
   // 内容异步到达会改变高度，每次渲染后按实际尺寸重新贴边
   useLayoutEffect(() => {
@@ -104,8 +127,8 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
 
   const [status, tone] = statusOf(task, brief, now);
   const agent = agentOf(brief, agents);
-  const model = modelName(models, brief?.model);
-  const branch = glance?.branch ?? brief?.branch;
+  const machine = brief ? devices[brief.exec_device] ?? (local ? "本机" : "其他设备") : "暂无会话";
+  const branch = (local && glance?.branch) || brief?.branch;
   const commit = glance?.last_commit;
   const pending = local && glance === undefined && !failed;
   const absent = !brief ? "暂无会话" : !local ? "仅在执行设备上可见" : pending ? "读取中…" : failed ? "读取失败" : "没有可用的 Git 工作区";
@@ -113,34 +136,18 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
   return createPortal(
     <div ref={ref} id={HOVER_CARD_ID} role="tooltip" className="thc glass" style={pos ?? { left: 0, top: 0, visibility: "hidden" }}>
       <div className="thc-t">{task.title}</div>
+      <div className="thc-place">{project} · {machine}</div>
       <div className={"thc-st " + tone}><i />{status}<time>{timeAgo(task.last_activity_at)}</time></div>
-      {brief?.turn_status === "failed" && brief.failure_message && <div className="thc-err">{brief.failure_message}</div>}
-      <dl>
-        <Line icon="folder" label="项目">{project}</Line>
-        <Line icon="spark" label="Agent">
-          {agent ? <><span>{agent.name}</span>{model && <em>{model}</em>}{agent.via && <em>经 {agent.via} 执行</em>}</> : <em>暂无会话</em>}
-        </Line>
-        {brief && !local && <Line icon="device" label="设备">{devices[brief.exec_device] ?? "其他设备"}</Line>}
-        <Line icon="branch" label="分支">{branch ? <code>{branch}</code> : <em>{pending ? "读取中…" : "无"}</em>}</Line>
-        <Line icon="diff" label="改动">
-          {!glance ? <em>{absent}</em> : glance.files === 0 ? <em>没有改动</em> : (
-            <span className="thc-n">{glance.files} 个文件<b className="add">+{glance.additions.toLocaleString()}</b><b className="del">−{glance.deletions.toLocaleString()}</b></span>
-          )}
-        </Line>
-        <Line icon="clock" label="最近提交">
-          {!glance ? <em>{absent}</em> : !commit ? <em>还没有提交</em> : (
-            <>
-              <span className="thc-c">{commit.subject}</span>
-              <small><code>{commit.short}</code>{timeAgo(commit.committed_at)}{glance.commits > 0 ? ` · 新增 ${glance.commits} 个提交` : " · 任务开始前的提交"}</small>
-            </>
-          )}
-        </Line>
-      </dl>
+      <div className="thc-progress">
+        {(tone === "bad" && brief?.failure_message) || progress ||
+          (local && glance && (glance.commits && commit ? commit.subject : glance.files ? `已修改 ${glance.files} 个文件` : "暂无工作区改动")) || absent}
+      </div>
+      {agent && <div className="thc-meta">{[agent.name, brief?.model, branch].filter(Boolean).join(" · ")}</div>}
+      {local && glance && <div className="thc-n">
+        {glance.files} 个文件<b className="add">+{glance.additions.toLocaleString()}</b><b className="del">−{glance.deletions.toLocaleString()}</b>
+        {glance.commits > 0 && <> · {glance.commits} 次提交</>}
+      </div>}
     </div>,
     document.body,
   );
-}
-
-function Line({ icon, label, children }: { icon: IconName; label: string; children: ReactNode }) {
-  return <div><dt><Icon name={icon} size={14} />{label}</dt><dd>{children}</dd></div>;
 }

@@ -6,11 +6,11 @@ import type { ProjectView, Space, Task } from "../src/api";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
-const { data } = vi.hoisted(() => ({ data: { tasks: [] as unknown[], projects: [] as unknown[], spaces: [] as unknown[] } }));
+const { data } = vi.hoisted(() => ({ data: { briefs: [] as unknown[], tasks: [] as unknown[], projects: [] as unknown[], spaces: [] as unknown[] } }));
 vi.mock("../src/api", async (orig) => {
   const known: Record<string, () => unknown> = {
     listTasks: () => data.tasks, listProjects: () => data.projects, listSpaces: () => data.spaces,
-    pendingApprovals: () => [], hubSpaces: () => [], taskBriefs: () => [], agentsList: () => [], feishuMentionCount: () => 0,
+    pendingApprovals: () => [], hubSpaces: () => [], taskBriefs: () => data.briefs, taskDetail: () => ({ turns: [{ id: "t" }], items: [{ turn_id: "t", kind: "agent_message", payload: { text: "正在验证构建" } }] }), agentsList: () => [], feishuMentionCount: () => 0,
     appInfo: () => ({ device_id: "d", os: "macos" }),
   };
   return {
@@ -72,6 +72,7 @@ const names = () => heads().map((h) => h.querySelector(".sec-name")!.textContent
 const rows = (name: string) => [...head(name).parentElement!.querySelectorAll(".row-t")].map((r) => r.textContent);
 
 beforeEach(() => {
+  data.briefs = [];
   localStorage.clear();
   container = document.createElement("div");
   document.body.append(container);
@@ -160,4 +161,48 @@ test("团队空间同样按项目分组，只含该空间任务；已完成超�
   expect(rows("沐瞳灵光")).toContain("待确认");
   await ui.click([...container.querySelectorAll(".sec-proj .side-more")][0]);
   expect(rows("沐瞳灵光")).toHaveLength(11);
+});
+
+test("Agent 与本地日期分组，顺序和元数据偏好在重启后保留", async () => {
+  const day = new Date(2026, 11, 24, 10).getTime();
+  const tasks = [task("早", null, day), task("晚", null, day + 100), task("昨日", null, day - 86400000)];
+  data.briefs = tasks.slice(0, 2).map((t) => ({ task_id: t.id, engine: "claude" }));
+  let ui = await open(tasks);
+  await ui.pick("按 Agent 分组");
+  expect(names()).toEqual(["Claude Code", "暂无会话"]);
+  expect(rows("Claude Code")).toEqual(["晚", "早"]);
+  await ui.pick("最早在前");
+  expect(rows("Claude Code")).toEqual(["早", "晚"]);
+  await ui.pick("按日期分组");
+  expect(names()).toEqual(["2026年12月23日", "2026年12月24日"]);
+  await ui.click(container.querySelector(".side-by"));
+  await ui.click(document.querySelector('[role="menuitemcheckbox"]'));
+  expect(container.querySelector(".row-s, .row-ind time")).toBeNull();
+  await ui.close();
+  ui = await open(tasks);
+  expect(rows("2026年12月24日")).toEqual(["早", "晚"]);
+  expect(container.querySelector(".row-s")).toBeNull();
+  await ui.pick("最新在前");
+  expect(rows("2026年12月24日")).toEqual(["晚", "早"]);
+});
+
+test("运行、审批、失败、未读各有唯一指示灯，悬浮摘要隔离其他设备", async () => {
+  const tasks = [task("运行", "solo", 4, { status: "active" }), task("审批", "solo", 3, { status: "attention" }),
+    task("失败", "solo", 2, { status: "attention" }), task("完成", "solo", 1)];
+  data.briefs = tasks.map((t, i) => ({ task_id: t.id, engine: "codex", exec_device: i === 3 ? "remote" : "d",
+    turn_status: ["running", "waiting_input", "failed", "completed"][i] }));
+  const ui = await open(tasks);
+  await ui.run(() => tasks.forEach((t) => ui.store.actions.handle({ type: "item_appended", task_id: t.id,
+    item: { id: t.id, session_id: "s", turn_id: "t", seq: 1, kind: "agent_message", payload: {}, created_at: 1 } })));
+  const row = (title: string) => [...container.querySelectorAll(".row")].find((el) => el.querySelector(".row-t")?.textContent === title)!;
+  expect(tasks.map((t) => row(t.id).querySelector(".task-light")?.getAttribute("aria-label")))
+    .toEqual(["运行中", "等待审批", "执行失败", "未读"]);
+  const hover = (title: string) => ui.run(() => row(title).dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true })));
+  await hover("运行");
+  const card = () => document.querySelector('[role="tooltip"]')?.textContent;
+  expect(card()).toContain("devpulse · 这台 Mac");
+  expect(card()).toContain("正在验证构建");
+  await hover("完成");
+  expect(card()).toContain("仅在执行设备上可见");
+  expect(card()).not.toContain("正在验证构建");
 });

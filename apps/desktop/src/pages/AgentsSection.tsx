@@ -39,9 +39,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
   const upgrading = useStore((st) => st.agentUpgrading);
   const [scanning, setScanning] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
-  const [enablingAll, setEnablingAll] = useState(false);
-  const [filterMode, setFilterMode] = useState<"installed" | "all">("installed");
-  const [query, setQuery] = useState("");
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [probes, setProbes] = useState<Record<string, AgentProbe>>({});
   const [probingId, setProbingId] = useState<string | null>(null);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, AgentUpgradeResult>>({});
@@ -74,11 +72,9 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
 
   const enabledList = useMemo(() => discovered.filter((a) => a.enabled), [discovered]);
   const installedCount = useMemo(() => discovered.filter((a) => a.found).length, [discovered]);
-  const unenabledFoundCount = useMemo(() => discovered.filter((a) => a.found && !a.enabled).length, [discovered]);
-  const updatableCount = useMemo(
-    () => discovered.filter((a) => a.found && versions[a.id]?.has_update).length,
-    [discovered, versions],
-  );
+  const catalog = useMemo(() => [...discovered].sort((a, b) =>
+    Number(b.enabled) - Number(a.enabled) || Number(b.found) - Number(a.found)
+  ), [discovered]);
 
   const checkOneVersion = async (id: string) => {
     setCheckingId(id);
@@ -107,20 +103,6 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
     return enabledList[0]?.id ?? "codex";
   }, [s.default_agent, enabledList]);
 
-  const catalogFiltered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return discovered.filter((a) => {
-      if (filterMode === "installed" && !a.found) return false;
-      if (!q) return true;
-      return (
-        a.name.toLowerCase().includes(q) ||
-        a.id.toLowerCase().includes(q) ||
-        a.vendor.toLowerCase().includes(q) ||
-        a.driver_label.toLowerCase().includes(q)
-      );
-    });
-  }, [discovered, filterMode, query]);
-
   const toggleAgent = async (item: AgentDiscovery, nextEnabled: boolean) => {
     try {
       await api.agentsToggle(item.id, nextEnabled);
@@ -128,20 +110,6 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
       toast(nextEnabled ? `已启用 ${item.name}` : `已停用 ${item.name}`, item.binary_path ?? undefined, "success");
     } catch (e) {
       toastError(e, "更新 Agent 状态失败");
-    }
-  };
-
-  const enableAllDetected = async () => {
-    setEnablingAll(true);
-    try {
-      const list = await api.agentsEnableDetected();
-      await actions.scanAgents();
-      const count = list.filter((a) => a.found && a.enabled).length;
-      toast("已启用本机发现的全部 Agent", `当前共启用 ${count} 个已安装 Agent`, "success");
-    } catch (e) {
-      toastError(e, "批量启用失败");
-    } finally {
-      setEnablingAll(false);
     }
   };
 
@@ -191,38 +159,16 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
 
   return (
     <>
-      <Group
-        title="管理 Agent"
-        note="自动查找本机安装的 Agent，使用已有登录状态。"
-      >
-        <Row
-          stack
-          label="本机 Agent"
-          desc={`已安装 ${installedCount} 个 · 已启用 ${enabledList.length} 个${updatableCount > 0 ? ` · ${updatableCount} 个可升级` : ""}`}
-        >
-          <div className="agent-scan-acts">
-            <button className="btn small" disabled={scanning} onClick={() => runScan(false, true)}>
-              {scanning ? <><span className="spin" />扫描中…</> : <><Icon name="refresh" size={13} />重新扫描</>}
-            </button>
-            <button
-              className="btn small"
-              disabled={versionsChecking || installedCount === 0}
-              onClick={() => actions.checkAgentVersions(false)}
-            >
-              {versionsChecking ? <><span className="spin" />检查版本中…</> : <><Icon name="arrowUp" size={13} />检查版本</>}
-            </button>
-            {unenabledFoundCount > 0 && (
-              <button className="btn small primary" disabled={enablingAll} onClick={enableAllDetected}>
-                {enablingAll ? "启用中…" : `全部启用 (${unenabledFoundCount})`}
-              </button>
-            )}
-            <button className="btn small" onClick={() => setShowAdd((v) => !v)}>
-              <Icon name="plus" size={13} />
-              {showAdd ? "收起添加" : "添加自定义 Agent"}
-            </button>
-          </div>
-        </Row>
-      </Group>
+      <div className="agent-scan-acts">
+        <span>已启用 {enabledList.length} · 已安装 {installedCount}</span>
+        <button className="btn small" disabled={scanning} onClick={() => runScan(false, true)}>
+          {scanning ? <><span className="spin" />扫描中…</> : <><Icon name="refresh" size={13} />重新扫描</>}
+        </button>
+        <button className="btn small" onClick={() => setShowAdd((v) => !v)}>
+          <Icon name="plus" size={13} />
+          {showAdd ? "收起添加" : "添加自定义 Agent"}
+        </button>
+      </div>
 
       {showAdd && (
         <AddCustomAgentForm
@@ -234,11 +180,10 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
         />
       )}
 
-      <Group title={`已启用 Agent（${enabledList.length}）`} note="可在输入框右下角切换 Agent 和模型。">
-        {enabledList.length === 0 && (
-          <Row label="尚未启用任何 Agent" desc="扫描本机后，选择要启用的 Agent。" />
-        )}
-        {enabledList.map((item) => {
+      <Group>
+        {!catalog.length && <Row label={scanning ? "正在扫描…" : "暂无 Agent"} />}
+        {catalog.map((item) => {
+          const open = expanded === item.id;
           const pr = probes[item.id];
           const ver: AgentVersionInfo | undefined = versions[item.id];
           const up = upgradeResults[item.id];
@@ -246,22 +191,34 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
           const isCheckingOne = checkingId === item.id || (versionsChecking && !ver && item.found);
           const isDef = item.id === effectiveDefaultAgent;
           const isEditing = editingId === item.id;
-          const localVerText = fmtVer(ver?.current_version) ?? item.version ?? "已检测";
+          const localVerText = fmtVer(ver?.current_version) ?? fmtVer(item.version) ?? "已安装";
           const latestVerText = fmtVer(ver?.latest_version);
           return (
             <div key={item.id} className="agent-card">
               <div className="agent-card-top">
-                <span className={"dot " + (pr ? (pr.ok ? "dot-ok" : "dot-w") : item.found ? "dot-ok" : "dot-w")} />
-                <div className="agent-card-title">
-                  <b>{item.name}</b>
-                  <span className="pill">{item.vendor || "自定义"}</span>
-                  <span className="pill">{item.driver_label}</span>
-                  {isDef && <span className="pill s-done">默认</span>}
-                  {!item.builtin && <span className="pill">自定义</span>}
-                  {ver?.has_update && <span className="pill s-attention">有更新</span>}
-                  {ver && !ver.has_update && ver.status === "up_to_date" && <span className="pill s-done">已是最新</span>}
-                </div>
+                <button className="agent-summary" aria-expanded={open} onClick={() => {
+                  setExpanded(open ? null : item.id);
+                  setEditingId(null);
+                }}>
+                  <Icon name="chevron" size={13} />
+                  <span className="agent-identity">
+                    <b>{item.name}</b>
+                    <span>{item.vendor || "自定义"}</span>
+                  </span>
+                  <span className="agent-version">
+                    {!item.found ? "未检测到" : isUpgrading ? "升级中…" : <>
+                      {localVerText}
+                      {isCheckingOne ? " · 检查中…" : ver?.has_update ? <strong>有更新</strong>
+                        : ver?.status === "up_to_date" ? " · 最新" : null}
+                    </>}
+                  </span>
+                </button>
+                <input type="checkbox" className="switch" aria-label={`启用 ${item.name}`}
+                  checked={item.enabled} onChange={(e) => toggleAgent(item, e.target.checked)} />
+              </div>
+              {open && <div className="agent-details">
                 <div className="agent-card-acts">
+                  <span className="muted">{item.driver_label}{isDef && item.enabled ? " · 默认" : ""}</span>
                   {item.found && ver?.can_upgrade && (ver.has_update || ver.status === "unknown") && (
                     <button
                       className={"btn small" + (ver.has_update ? " primary" : "")}
@@ -277,7 +234,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                       <Icon name="external" size={13} />查看新版
                     </button>
                   )}
-                  {!isDef && (
+                  {item.enabled && !isDef && (
                     <button className="btn small" onClick={() => setDefaultAgent(item.id)}>
                       设为默认
                     </button>
@@ -293,233 +250,123 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                       删除
                     </button>
                   )}
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    aria-label={`启用 ${item.name}`}
-                    checked={item.enabled}
-                    onChange={(e) => toggleAgent(item, e.target.checked)}
-                  />
                 </div>
-              </div>
-              {item.found ? (
-                <>
-                  <div className="agent-ver-bar">
-                    <span className="agent-ver-kv">
-                      <span className="muted">本机版本</span>
-                      <b>{localVerText}</b>
-                    </span>
-                    <span className="agent-ver-sep">·</span>
-                    <span className="agent-ver-kv">
-                      <span className="muted">最新版</span>
-                      {isCheckingOne ? (
-                        <span className="muted">检查中…</span>
-                      ) : latestVerText ? (
-                        ver?.release_url ? (
-                          <button
-                            type="button"
-                            className="link agent-ver-link"
-                            title={ver.source_label ?? ver.release_url}
-                            onClick={() => openUrl(ver.release_url!).catch(toastError)}
-                          >
-                            {latestVerText}
-                          </button>
+                {item.found ? (
+                  <>
+                    <div className="agent-ver-bar">
+                      <span className="agent-ver-kv">
+                        <span className="muted">最新版</span>
+                        {isCheckingOne ? (
+                          <span className="muted">检查中…</span>
+                        ) : latestVerText ? (
+                          ver?.release_url ? (
+                            <button
+                              type="button"
+                              className="link agent-ver-link"
+                              title={ver.source_label ?? ver.release_url}
+                              onClick={() => openUrl(ver.release_url!).catch(toastError)}
+                            >
+                              {latestVerText}
+                            </button>
+                          ) : (
+                            <b>{latestVerText}</b>
+                          )
                         ) : (
-                          <b>{latestVerText}</b>
-                        )
-                      ) : (
-                        <span className="muted">{ver?.error ?? "未检查"}</span>
-                      )}
-                    </span>
-                    <span className="agent-ver-sep">·</span>
-                    <span className="agent-ver-kv">
-                      {isCheckingOne ? (
-                        <span className="muted">检测中…</span>
-                      ) : ver?.has_update ? (
-                        <span className="agent-ver-up">发现新版本</span>
-                      ) : ver?.status === "up_to_date" ? (
-                        <span className="agent-ver-ok">已是最新</span>
-                      ) : (
-                        <span className="muted">更新状态未知</span>
-                      )}
-                    </span>
-                    {ver?.source_label && <span className="muted agent-ver-src">({ver.source_label})</span>}
-                    {ver?.upgrade_command && ver.has_update && (
-                      <code className="agent-ver-cmd" title={ver.upgrade_command}>{ver.upgrade_command}</code>
-                    )}
-                    <button
-                      type="button"
-                      className="link agent-ver-refresh"
-                      disabled={isCheckingOne || isUpgrading}
-                      onClick={() => checkOneVersion(item.id)}
-                    >
-                      {isCheckingOne ? "检查中…" : "检查"}
-                    </button>
-                  </div>
-                  <div className="agent-card-meta">
-                    {ver?.install_method && <span className="pill">{ver.install_method}</span>}
-                    <code className="clip" title={item.binary_path ?? ""}>{item.binary_path}</code>
-                  </div>
-                </>
-              ) : (
-                <div className="agent-card-meta">
-                  <span className="bad">未检测到 CLI：{item.install_hint}</span>
-                </div>
-              )}
-              {up && (
-                <div className={"agent-upgrade-res " + (up.ok ? "ok-box" : "warn-box")}>
-                  <div className="agent-upgrade-top">
-                    <span>
-                      {up.ok
-                        ? up.upgraded
-                          ? `升级成功：${fmtVer(up.before_version) ?? "旧版"} → ${fmtVer(up.after_version) ?? "新版"}`
-                          : `升级命令执行完成 · 当前版本 ${fmtVer(up.after_version) ?? "已检测"}`
-                        : `升级失败：${up.error ?? "请查看日志"}`}
-                    </span>
-                    <div className="agent-upgrade-acts">
-                      <code className="agent-ver-cmd" title={up.command}>{up.command}</code>
-                      <small className="muted">{up.elapsed_ms} ms</small>
-                      {up.output && (
-                        <button
-                          type="button"
-                          className="link"
-                          onClick={() => setExpandedLogs((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
-                        >
-                          {expandedLogs[item.id] ? "收起日志" : "查看日志"}
-                        </button>
+                          <span className="muted">{ver?.error ?? "未检查"}</span>
+                        )}
+                      </span>
+                      {ver?.source_label && <span className="muted agent-ver-src">({ver.source_label})</span>}
+                      {ver?.upgrade_command && ver.has_update && (
+                        <code className="agent-ver-cmd" title={ver.upgrade_command}>{ver.upgrade_command}</code>
                       )}
                       <button
                         type="button"
-                        className="link"
-                        onClick={() =>
-                          setUpgradeResults((prev) => {
-                            const next = { ...prev };
-                            delete next[item.id];
-                            return next;
-                          })
-                        }
+                        className="link agent-ver-refresh"
+                        disabled={isCheckingOne || isUpgrading}
+                        onClick={() => checkOneVersion(item.id)}
                       >
-                        关闭
+                        {isCheckingOne ? "检查中…" : "检查"}
                       </button>
                     </div>
-                  </div>
-                  {expandedLogs[item.id] && up.output && <pre className="out agent-upgrade-log">{up.output}</pre>}
-                </div>
-              )}
-              {pr && (
-                <div className={"agent-probe " + (pr.ok ? "ok-box" : "warn-box")}>
-                  <span>
-                    {pr.ok ? "连通正常" : "探测未通过"}
-                    {pr.protocol_info ? ` · ${pr.protocol_info}` : ""}
-                    {pr.account_summary ? ` · ${pr.account_summary}` : ""}
-                    {pr.capabilities.length > 0 ? ` · 支持：${pr.capabilities.join(" / ")}` : ""}
-                    {pr.error ? ` · ${pr.error}` : ""}
-                  </span>
-                  <small className="muted">{pr.elapsed_ms} ms</small>
-                </div>
-              )}
-              {isEditing && (
-                <EditAgentInline
-                  item={item}
-                  onSaved={async () => {
-                    setEditingId(null);
-                    invalidateModelsCache(item.id);
-                    await actions.scanAgents();
-                  }}
-                />
-              )}
-            </div>
-          );
-        })}
-      </Group>
-
-      <Group title="可用 Agent" note="安装新 Agent 后，请重新扫描。">
-        <div className="agent-filter-bar">
-          <div className="seg" role="tablist" aria-label="Agent 过滤">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === "installed"}
-              className={filterMode === "installed" ? "on" : ""}
-              onClick={() => setFilterMode("installed")}
-            >
-              本机已安装（{installedCount}）
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === "all"}
-              className={filterMode === "all" ? "on" : ""}
-              onClick={() => setFilterMode("all")}
-            >
-              全部内置（{discovered.length}）
-            </button>
-          </div>
-          <input
-            className="input agent-search"
-            placeholder="筛选名称 / 厂商 / 驱动…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
-        {catalogFiltered.length === 0 && (
-          <Row
-            label="没有匹配的 Agent"
-            desc={filterMode === "installed" ? "在「全部内置」中查看安装方式。" : undefined}
-          />
-        )}
-        {catalogFiltered.map((item) => {
-          const ver = versions[item.id];
-          const isUpgrading = Boolean(upgrading[item.id]);
-          const localVerText = fmtVer(ver?.current_version) ?? item.version;
-          const latestVerText = fmtVer(ver?.latest_version);
-          return (
-            <Row
-              key={item.id}
-              label={
-                <span className="agent-row-lbl">
-                  <span className={"dot " + (item.found ? "dot-ok" : "dot-off")} />
-                  <span>{item.name}</span>
-                  <span className="pill">{item.vendor}</span>
-                  <span className="pill">{item.driver_label}</span>
-                  {ver?.has_update && <span className="pill s-attention">有更新</span>}
-                  {ver && !ver.has_update && ver.status === "up_to_date" && <span className="pill s-done">已是最新</span>}
-                </span>
-              }
-              desc={
-                item.found ? (
-                  <span className="clip" title={item.binary_path ?? ""}>
-                    {localVerText ? `本机 ${localVerText}` : "已安装"}
-                    {latestVerText ? ` · 最新 ${latestVerText}` : ver?.error ? ` · ${ver.error}` : ""}
-                    {item.binary_path ? ` · ${item.binary_path}` : ""}
-                  </span>
+                    <div className="agent-card-meta">
+                      {ver?.install_method && <span className="pill">{ver.install_method}</span>}
+                      <code>{item.binary_path}</code>
+                    </div>
+                  </>
                 ) : (
-                  <span>
-                    未安装 · 安装：<code>{item.install_hint}</code> · 登录：<code>{item.login_hint}</code>
-                  </span>
-                )
-              }
-            >
-              <div className="agent-row-acts">
-                {item.found && ver?.can_upgrade && (ver.has_update || ver.status === "unknown") && (
-                  <button
-                    className={"btn small" + (ver.has_update ? " primary" : "")}
-                    disabled={isUpgrading}
-                    title={ver.upgrade_command ? `执行：${ver.upgrade_command}` : undefined}
-                    onClick={() => runUpgrade(item)}
-                  >
-                    {isUpgrading ? <><span className="spin" />升级中…</> : "升级"}
-                  </button>
+                  <div className="agent-card-meta">
+                    <span className="bad">安装：{item.install_hint} · 登录：{item.login_hint}</span>
+                  </div>
                 )}
-                <input
-                  type="checkbox"
-                  className="switch"
-                  aria-label={`启用 ${item.name}`}
-                  checked={item.enabled}
-                  onChange={(e) => toggleAgent(item, e.target.checked)}
-                />
-              </div>
-            </Row>
+                {up && (
+                  <div className={"agent-upgrade-res " + (up.ok ? "ok-box" : "warn-box")}>
+                    <div className="agent-upgrade-top">
+                      <span>
+                        {up.ok
+                          ? up.upgraded
+                            ? `升级成功：${fmtVer(up.before_version) ?? "旧版"} → ${fmtVer(up.after_version) ?? "新版"}`
+                            : `升级命令执行完成 · 当前版本 ${fmtVer(up.after_version) ?? "已检测"}`
+                          : `升级失败：${up.error ?? "请查看日志"}`}
+                      </span>
+                      <div className="agent-upgrade-acts">
+                        <code className="agent-ver-cmd" title={up.command}>{up.command}</code>
+                        <small className="muted">{up.elapsed_ms} ms</small>
+                        {up.output && (
+                          <button
+                            type="button"
+                            className="link"
+                            onClick={() => setExpandedLogs((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                          >
+                            {expandedLogs[item.id] ? "收起日志" : "查看日志"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="link"
+                          onClick={() =>
+                            setUpgradeResults((prev) => {
+                              const next = { ...prev };
+                              delete next[item.id];
+                              return next;
+                            })
+                          }
+                        >
+                          关闭
+                        </button>
+                      </div>
+                    </div>
+                    {expandedLogs[item.id] && up.output && <pre className="out agent-upgrade-log">{up.output}</pre>}
+                  </div>
+                )}
+                {pr && (
+                  <div className={"agent-probe " + (pr.ok ? "ok-box" : "warn-box")}>
+                    <span>
+                      {pr.ok ? "连通正常" : "探测未通过"}
+                      {pr.protocol_info ? ` · ${pr.protocol_info}` : ""}
+                      {pr.account_summary ? ` · ${pr.account_summary}` : ""}
+                      {pr.capabilities.length > 0 ? ` · 支持：${pr.capabilities.join(" / ")}` : ""}
+                      {pr.error ? ` · ${pr.error}` : ""}
+                    </span>
+                    <small className="muted">{pr.elapsed_ms} ms</small>
+                  </div>
+                )}
+                {isEditing && (
+                  <EditAgentInline
+                    item={item}
+                    onSaved={async () => {
+                      setEditingId(null);
+                      invalidateModelsCache(item.id);
+                      await actions.scanAgents();
+                    }}
+                  />
+                )}
+                <div className="agent-resources">
+                  {["全局规则", "Skills", "MCP"].map((name) =>
+                    <span key={name}>{name}<small>暂未开放</small></span>
+                  )}
+                </div>
+              </div>}
+            </div>
           );
         })}
       </Group>
