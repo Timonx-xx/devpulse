@@ -102,12 +102,12 @@ function main() {
   }
 
   const versionConfig = JSON.stringify({ version });
+  const isNativeWin = isWin && process.platform === "win32";
   const tauriArgs = isWin
     ? [
         "tauri",
         "build",
-        "--runner",
-        "cargo-xwin",
+        ...(isNativeWin ? [] : ["--runner", "cargo-xwin"]),
         "--target",
         "x86_64-pc-windows-msvc",
         "--bundles",
@@ -117,11 +117,14 @@ function main() {
       ]
     : ["tauri", "build", "--bundles", "app,dmg", "--config", versionConfig];
 
-  console.log(`[devpulse-release] 开始构建 ${isWin ? "Windows (NSIS)" : "macOS (app,dmg)"} · 标签 ${tag}（version=${version}）`);
+  console.log(
+    `[devpulse-release] 开始构建 ${isWin ? (isNativeWin ? "Windows 原生 (NSIS)" : "Windows 交叉编译 (NSIS)") : "macOS (app,dmg)"} · 标签 ${tag}（version=${version}）`,
+  );
   const res = spawnSync("pnpm", tauriArgs, {
     cwd: desktopDir,
     env,
     stdio: "inherit",
+    shell: process.platform === "win32",
   });
   if (res.status !== 0) {
     process.exit(res.status ?? 1);
