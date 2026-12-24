@@ -437,3 +437,122 @@ fn kb_doc_uses_counts_distinct_turns_and_skips_index_only() {
     assert_eq!((uses.len(), uses["docs/a.md"], uses["docs/b.md"], uses["docs/old.md"]), (3, 2, 1, 1));
     assert!(s.kb_doc_uses("other").unwrap().is_empty());
 }
+
+#[test]
+fn task_requirement_and_drift_report_lifecycle() {
+    use crate::drift::*;
+    use crate::ids::{new_id, now_ms};
+
+    let mut s = Store::open_in_memory().unwrap();
+    let p = s.add_project("demo", "/tmp/demo", Some("https://git.example.com/demo.git")).unwrap();
+    let d = s
+        .create_task(&NewTask {
+            title: Some("实现需求偏离检测".into()),
+            project_id: Some(p.project.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let sid = d.sessions[0].id.clone();
+    s.set_session_workspace(&sid, "/tmp/wt", Some("devpulse/req-101"), Some("abc1234"))
+        .unwrap();
+
+    // 1. 按分支反查任务
+    let matched = s.find_task_by_project_branch(&p.project.id, "devpulse/req-101").unwrap();
+    assert_eq!(matched.as_deref(), Some(d.task.id.as_str()));
+
+    // 2. 绑定需求条目与验收标准（自动标准化编号与路径）
+    let saved = s
+        .upsert_task_requirement(UpsertTaskRequirement {
+            task_id: d.task.id.clone(),
+            source: "breakdown".into(),
+            requirement_id: "REQ-101".into(),
+            requirement_title: "支持合并前偏离检测".into(),
+            requirement_summary: "覆盖确定性检查与 AI 只读审计".into(),
+            baseline_doc_path: Some("docs/requirements/req-101.md".into()),
+            baseline_hash: Some("hash-v1".into()),
+            baseline_snapshot: Some("基线内容 v1".into()),
+            feishu_item_id: None,
+            acceptance_criteria: vec![
+                AcceptanceCriterion { id: "".into(), text: "提交前校验单号".into(), required: true },
+                AcceptanceCriterion { id: "AC-2".into(), text: "生成逐条证据报告".into(), required: true },
+                AcceptanceCriterion { id: "".into(), text: "   ".into(), required: false },
+            ],
+            allowed_paths: vec!["./crates/devpulse-runner/".into(), "../escape".into(), "apps/desktop/src/".into()],
+            forbidden_paths: vec!["crates/devpulse-hub/".into()],
+        })
+        .unwrap();
+    assert_eq!(saved.source, "breakdown");
+    assert_eq!(saved.acceptance_criteria.len(), 2);
+    assert_eq!(saved.acceptance_criteria[0].id, "AC-1");
+    assert_eq!(saved.allowed_paths, vec!["crates/devpulse-runner/", "apps/desktop/src/"]);
+
+    // 3. 刷新基线哈希
+    let refreshed = s
+        .refresh_task_requirement_baseline(&d.task.id, "hash-v2", Some("基线内容 v2"))
+        .unwrap();
+    assert_eq!(refreshed.baseline_hash.as_deref(), Some("hash-v2"));
+    assert_eq!(refreshed.baseline_snapshot.as_deref(), Some("基线内容 v2"));
+
+    // 4. 保存偏离报告、更新用户决策与知识库路径
+    let now = now_ms();
+    let rep = DriftReport {
+        id: new_id(),
+        task_id: d.task.id.clone(),
+        project_id: Some(p.project.id.clone()),
+        trigger: "pre_merge".into(),
+        requirement_id: Some("REQ-101".into()),
+        requirement_title: Some("支持合并前偏离检测".into()),
+        target_branch: Some("v2-rust".into()),
+        base_commit: Some("abc1234".into()),
+        head_commit: Some("def5678".into()),
+        changed_files: vec!["crates/devpulse-runner/src/drift.rs".into()],
+        deterministic_checks: vec![DeterministicCheck {
+            rule: "requirement_id".into(),
+            label: "需求单号检查".into(),
+            status: "pass".into(),
+            message: "已包含 REQ-101".into(),
+            evidence: vec!["feat(drift): 实施偏离检测 (REQ-101)".into()],
+        }],
+        ai_audit: Some(AiAuditResult {
+            agent: "codex".into(),
+            model: Some("gpt-5".into()),
+            status: "completed".into(),
+            summary: "1 项偏离".into(),
+            items: vec![CriterionVerdict {
+                criterion_id: "AC-1".into(),
+                criterion_text: "提交前校验单号".into(),
+                verdict: "drifted".into(),
+                evidence: "未在提交入口调用".into(),
+                suggestion: Some("补充提交前弹窗".into()),
+            }],
+            extra_scope_findings: vec![],
+            error: None,
+        }),
+        overall_status: "drifted".into(),
+        enforcement_mode: "warn_confirm".into(),
+        user_action: "pending".into(),
+        user_note: None,
+        kb_doc_path: None,
+        created_at: now,
+        updated_at: now,
+    };
+    s.save_drift_report(&rep).unwrap();
+    let list = s.list_drift_reports(&d.task.id, 10).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].overall_status, "drifted");
+
+    let decided = s
+        .update_drift_report_decision(&rep.id, "proceeded_with_ack", Some("产品口头确认延后至下期"))
+        .unwrap();
+    assert_eq!(decided.user_action, "proceeded_with_ack");
+    assert_eq!(decided.user_note.as_deref(), Some("产品口头确认延后至下期"));
+
+    let with_kb = s
+        .set_drift_report_kb_path(&rep.id, "docs/guides/evolution-drift.md")
+        .unwrap();
+    assert_eq!(with_kb.kb_doc_path.as_deref(), Some("docs/guides/evolution-drift.md"));
+
+    // 5. 解除绑定
+    s.delete_task_requirement(&d.task.id).unwrap();
+    assert!(s.get_task_requirement(&d.task.id).unwrap().is_none());
+}

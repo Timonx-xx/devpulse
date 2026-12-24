@@ -3,6 +3,7 @@
 //! 单连接 + 外部互斥（调用方以 `Mutex<Store>` 持有）；所有写操作在事务内同时写业务行与
 //! `change_log`（临时会话除外），保证“状态 + 增量游标”原子一致。
 
+mod drift;
 mod feishu;
 pub mod migrations;
 mod requirements;

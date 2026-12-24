@@ -6,10 +6,11 @@ import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../s
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
-import { confirmDialog, promptDialog } from "../components/Modals";
+import { promptDialog } from "../components/Modals";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
 import { AttachStrip, useAttachments } from "../components/Attach";
+import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
 import { AgentPicker, ModelPicker, type ModelChoice } from "../components/ModelPicker";
 import { fmtTok } from "../time";
@@ -206,6 +207,13 @@ export function TaskPage({ taskId }: { taskId: string }) {
         )}
       </Toolbar>
       <div className="task-body">
+        {!task.scratch && (
+          <TaskRequirementBar
+            taskId={task.id}
+            projectId={task.project_id}
+            disabled={foreign}
+          />
+        )}
         {task.archived_at && (
           <div className="banner archive-banner">
             <Icon name="archive" />
@@ -468,6 +476,7 @@ function TurnView({
           <ItemView
             key={b.item.id}
             item={b.item}
+            taskId={taskId}
             pending={pending}
             resolved={resolved}
             projectId={projectId}
@@ -591,6 +600,7 @@ function PlanView({ plan }: { plan: any[] }) {
 
 function ItemView({
   item,
+  taskId,
   pending,
   resolved,
   projectId,
@@ -605,6 +615,7 @@ function ItemView({
   compacting,
 }: {
   item: TurnItem;
+  taskId: string;
   pending: Set<string>;
   resolved: Record<string, string>;
   projectId: string | null;
@@ -714,6 +725,42 @@ function ItemView({
           <div className="notice">
             <Icon name="spark" size={13} />
             <span>{p.text}</span>
+          </div>
+        );
+      }
+      if (p.type === "drift_report") {
+        const vm = VERDICT_META[p.overallStatus] ?? VERDICT_META.inconclusive;
+        const trig = p.trigger === "pre_commit" ? "提交前" : p.trigger === "pre_merge" ? "合并前" : "手动审计";
+        return (
+          <div className={`drift-timeline-card ${vm.cls}`}>
+            <Icon name="shield" size={14} />
+            <span className={`pill ${vm.cls}`}>偏离检测：{vm.label}</span>
+            <span className="pill">{trig}</span>
+            {p.requirementId && <code>{p.requirementId}</code>}
+            <span className="drift-tl-text">
+              {p.summary || (p.detDrifts > 0 ? `确定性检查发现 ${p.detDrifts} 项偏离` : `验收标准：符合 ${p.aiCompliant ?? 0} / 偏离 ${p.aiDrifted ?? 0} / 无法判断 ${p.aiInconclusive ?? 0}`)}
+            </span>
+            <div className="spacer" />
+            <button
+              type="button"
+              className="link small"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent("dp-drift-open-report", { detail: { taskId, reportId: p.reportId } }),
+                )
+              }
+            >
+              查看报告
+            </button>
+            {projectId && p.kbDocPath && (
+              <button
+                type="button"
+                className="link small"
+                onClick={() => actions.go({ kind: "docs", projectId, path: p.kbDocPath })}
+              >
+                演进记录
+              </button>
+            )}
           </div>
         );
       }
@@ -897,6 +944,11 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
   const [diff, setDiff] = useState<string>("");
   const [commitOpen, setCommitOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
+  const [preCommitOpen, setPreCommitOpen] = useState(false);
+  const [preMergeState, setPreMergeState] = useState<{
+    targetBranch: string;
+    findings: HookFinding[];
+  } | null>(null);
   const task = detail.task;
   const session = detail.sessions[detail.sessions.length - 1];
   const target = `task:${task.id}`;
@@ -916,34 +968,22 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
     if (sel) api.diffFile(task.id, sel).then(setDiff).catch((e) => setDiff(errText(e)));
   }, [sel, tick]);
 
-  const merge = async () => {
+  const openCommitGate = () => {
+    setPreCommitOpen(true);
+  };
+
+  const openMergeGate = async () => {
     if (!task.project_id || !session.branch) return;
     const projectTarget = `project:${task.project_id}`;
     try {
       const ov = await api.gitOverview(projectTarget, null, 1);
       const findings: HookFinding[] = await api.gitPreMergeCheck(projectTarget, session.branch);
-      const blocked = findings.some((f) => f.level === "block");
-      const ok = await confirmDialog(
-        `合并 ${session.branch} → ${ov.status.branch ?? "当前分支"}`,
-        <div>
-          <p>将在项目主检出目录执行 <code>git merge --no-ff {session.branch}</code>，合并前自动创建撤销点。</p>
-          {findings.length > 0 && (
-            <ul className="findings">
-              {findings.map((f, i) => (
-                <li key={i} className={f.level}><Icon name={f.level === "block" ? "x" : "alert"} size={14} />{f.message}</li>
-              ))}
-            </ul>
-          )}
-          {blocked && <p className="bad">存在阻断项，建议先处理再合并。</p>}
-        </div>,
-        { okText: blocked ? "仍然合并" : "合并", danger: blocked },
-      );
-      if (!ok) return;
-      const r = await api.gitOp(projectTarget, { op: "merge", branch: session.branch });
-      if (r.ok) toast("合并完成", r.message, "success");
-      else toast("合并冲突", `${r.message}：${r.conflicts.join(", ")}（可在“代码与分支”中中止或撤销）`, "warn");
+      setPreMergeState({
+        targetBranch: ov.status.branch ?? "当前分支",
+        findings,
+      });
     } catch (e) {
-      toastError(e, "合并失败");
+      toastError(e, "合并前检查失败");
     }
   };
 
@@ -961,8 +1001,9 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
       {canGitCommit && (
         <div className="sp-actions">
           <button className="btn small primary" onClick={() => setCommitOpen(true)}><Icon name="check" size={14} />一键提交…</button>
+          <button className="btn small" disabled={!files?.length} onClick={openCommitGate} title="提交前执行需求偏离确定性检查与 AI 只读 Diff 审计"><Icon name="shield" size={14} />偏离检后提交…</button>
           <button className="btn small" onClick={() => setPushOpen(true)} title="独立推送到远端（推送前确认远端与分支，禁止 force push）"><Icon name="arrowUp" size={14} />推送…</button>
-          {session.workspace_mode === "worktree" && <button className="btn small" onClick={merge}><Icon name="merge" size={14} />合并到主检出…</button>}
+          {session.workspace_mode === "worktree" && <button className="btn small" onClick={openMergeGate}><Icon name="merge" size={14} />合并到主检出…</button>}
         </div>
       )}
       {error && <div className="muted pad">{error}</div>}
@@ -997,6 +1038,37 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
           target={target}
           onClose={() => setPushOpen(false)}
           onPushed={() => load()}
+        />
+      )}
+      {preCommitOpen && (
+        <DriftPreActionDialog
+          mode="pre_commit"
+          taskId={task.id}
+          projectId={task.project_id}
+          branch={session.branch}
+          onProceed={async (msg) => {
+            const r = await api.gitOp(`task:${task.id}`, { op: "commit", message: msg ?? "" });
+            toast("已提交", r.message, "success");
+            load();
+          }}
+          onClose={() => setPreCommitOpen(false)}
+        />
+      )}
+      {preMergeState && task.project_id && session.branch && (
+        <DriftPreActionDialog
+          mode="pre_merge"
+          taskId={task.id}
+          projectId={task.project_id}
+          branch={session.branch}
+          targetBranch={preMergeState.targetBranch}
+          hookFindings={preMergeState.findings}
+          onProceed={async () => {
+            const projectTarget = `project:${task.project_id}`;
+            const r = await api.gitOp(projectTarget, { op: "merge", branch: session.branch });
+            if (r.ok) toast("合并完成", r.message, "success");
+            else toast("合并冲突", `${r.message}：${r.conflicts.join(", ")}（可在“代码与分支”中中止或撤销）`, "warn");
+          }}
+          onClose={() => setPreMergeState(null)}
         />
       )}
     </div>

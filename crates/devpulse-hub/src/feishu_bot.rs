@@ -2258,6 +2258,7 @@ mod tests {
                 slug: Some("secret-app".into()),
                 remote_url: None,
                 visibility: Some("private".into()),
+                drift_policy: None,
             }),
         )
         .await
@@ -2511,6 +2512,7 @@ mod tests {
                 slug: Some("devpulse".into()),
                 remote_url: None,
                 visibility: Some("team".into()),
+                drift_policy: None,
             }),
         )
         .await

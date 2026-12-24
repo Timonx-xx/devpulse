@@ -1105,6 +1105,11 @@ function TeamHome({
                               <span className={"pill " + (hp.visibility === "team" ? "team-st-ok" : "")}>
                                 {hp.visibility === "team" ? "全团队可见" : "私有隔离"}
                               </span>
+                              {hp.drift_policy === "block" && (
+                                <span className="pill team-st-danger" title="团队管理员已开启偏离检测强制阻断：存在需求偏离时禁止提交/合并">
+                                  偏离强制阻断
+                                </span>
+                              )}
                               {hp.my_role === "maintainer" && <span className="pill team-pill-admin">维护者</span>}
                               {!canUse && <span className="pill team-st-muted">未加入</span>}
                               {canUse && (
@@ -1156,6 +1161,34 @@ function TeamHome({
                             {(canUse || isAdmin) && (
                               <button className="btn small" onClick={() => setMembersModalProj(hp)}>
                                 <Icon name="team" size={13} />{canManage ? "成员权限" : "查看成员"}
+                              </button>
+                            )}
+                            {isAdmin && (
+                              <button
+                                className={"btn small" + (hp.drift_policy === "block" ? " danger" : "")}
+                                title="默认偏离时仅提示确认不硬阻断；管理员可按项目切换为强制阻断"
+                                onClick={async () => {
+                                  const nextPolicy = hp.drift_policy === "block" ? "warn_confirm" : "block";
+                                  try {
+                                    await api.hub(
+                                      "PATCH",
+                                      `/api/projects/${hp.id}`,
+                                      { drift_policy: nextPolicy },
+                                      spaceId,
+                                    );
+                                    toast(
+                                      nextPolicy === "block" ? "已启用偏离强制阻断" : "已切回偏离提示确认",
+                                      hp.name,
+                                      nextPolicy === "block" ? "warn" : "success",
+                                    );
+                                    await load(true);
+                                  } catch (e) {
+                                    toastError(e, "更新偏离策略失败");
+                                  }
+                                }}
+                              >
+                                <Icon name="shield" size={13} />
+                                {hp.drift_policy === "block" ? "解除强制阻断" : "偏离强制阻断"}
                               </button>
                             )}
                             {isAdmin && (

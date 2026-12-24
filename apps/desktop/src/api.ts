@@ -230,6 +230,7 @@ export interface HubProject {
   repo_key: string | null;
   sanitized_remote: string | null;
   visibility: "private" | "team";
+  drift_policy?: "warn_confirm" | "block";
   archived_at: number | null;
   created_by: string;
   created_at: number;
@@ -356,6 +357,7 @@ export interface EngineSettings {
   auto_scaffold_kb: boolean;
   auto_archive_enabled: boolean;
   auto_archive_days: number;
+  drift_enforcement?: "warn_confirm" | "block";
 }
 export type AutoArchiveStatus = "ready" | "upcoming" | "protected";
 export interface AutoArchiveCandidate {
@@ -1236,6 +1238,36 @@ export const api = {
   gitHookStatus: (projectId: string) => invoke<HookStatus>("git_hook_status", { projectId }),
   gitHookSet: (projectId: string, enabled: boolean) => invoke<HookStatus>("git_hook_set", { projectId, enabled }),
   gitHookListAll: () => invoke<ProjectHookStatus[]>("git_hook_list_all"),
+  driftCandidates: (projectId: string) => invoke<RequirementCandidate[]>("drift_candidates", { projectId }),
+  driftDocHash: (projectId: string, docPath: string) =>
+    invoke<{ path: string; hash: string; snapshot: string }>("drift_doc_hash", { projectId, docPath }),
+  driftTaskSpecGet: (taskId: string) => invoke<TaskRequirementSpec | null>("drift_task_spec_get", { taskId }),
+  driftTaskSpecSave: (input: UpsertTaskRequirement) =>
+    invoke<TaskRequirementSpec>("drift_task_spec_save", { input }),
+  driftTaskSpecDelete: (taskId: string) => invoke<void>("drift_task_spec_delete", { taskId }),
+  driftTaskSpecRefreshBaseline: (taskId: string) =>
+    invoke<TaskRequirementSpec>("drift_task_spec_refresh_baseline", { taskId }),
+  driftPolicyGet: (projectId?: string | null) =>
+    invoke<EffectiveDriftPolicy>("drift_policy_get", { projectId: projectId ?? null }),
+  driftFindTaskForBranch: (projectId: string, branch: string) =>
+    invoke<string | null>("drift_find_task_for_branch", { projectId, branch }),
+  driftReportsList: (taskId: string) => invoke<DriftReport[]>("drift_reports_list", { taskId }),
+  driftRunCheck: (req: DriftRunReq) => invoke<DriftReport>("drift_run_check", { req }),
+  driftCheckStop: (auditId: string) => invoke<void>("drift_check_stop", { auditId }),
+  driftRecordDecision: (reportId: string, userAction: string, userNote?: string | null) =>
+    invoke<DriftReport>("drift_record_decision", {
+      reportId,
+      userAction,
+      userNote: userNote ?? null,
+    }),
+  driftStartChangeFlow: (taskId: string, reportId: string, note?: string | null) =>
+    invoke<DriftChangeFlowResult>("drift_start_change_flow", {
+      taskId,
+      reportId,
+      note: note ?? null,
+    }),
+  driftSyncReportToKb: (reportId: string) =>
+    invoke<DriftReport>("drift_sync_report_to_kb", { reportId }),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncConfigure: (url: string, name: string) => invoke<void>("sync_configure", { url, name }),
   syncDisable: () => invoke<void>("sync_disable"),
@@ -1547,6 +1579,141 @@ export function onHubEvent(cb: (e: HubEventPayload) => void): Promise<UnlistenFn
 
 export function onKbUpdated(cb: (e: KbUpdatedEvent) => void): Promise<UnlistenFn> {
   return listen<KbUpdatedEvent>("dp-kb-updated", (ev) => cb(ev.payload));
+}
+
+export interface AcceptanceCriterion {
+  id: string;
+  text: string;
+  required: boolean;
+}
+
+export interface TaskRequirementSpec {
+  task_id: string;
+  source: "breakdown" | "manual" | "feishu" | string;
+  requirement_id: string;
+  requirement_title: string;
+  requirement_summary: string;
+  baseline_doc_path: string | null;
+  baseline_hash: string | null;
+  baseline_snapshot: string | null;
+  feishu_item_id: string | null;
+  acceptance_criteria: AcceptanceCriterion[];
+  allowed_paths: string[];
+  forbidden_paths: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UpsertTaskRequirement {
+  task_id: string;
+  source?: string;
+  requirement_id?: string;
+  requirement_title?: string;
+  requirement_summary?: string;
+  baseline_doc_path?: string | null;
+  baseline_hash?: string | null;
+  baseline_snapshot?: string | null;
+  feishu_item_id?: string | null;
+  acceptance_criteria?: AcceptanceCriterion[];
+  allowed_paths?: string[];
+  forbidden_paths?: string[];
+}
+
+export interface DeterministicCheck {
+  rule: "requirement_id" | "path_scope" | "baseline_hash" | string;
+  label: string;
+  status: "pass" | "drift" | "warn" | "skipped" | string;
+  message: string;
+  evidence: string[];
+}
+
+export interface CriterionVerdict {
+  criterion_id: string;
+  criterion_text: string;
+  verdict: "compliant" | "drifted" | "inconclusive" | string;
+  evidence: string;
+  suggestion: string | null;
+}
+
+export interface AiAuditResult {
+  agent: string;
+  model: string | null;
+  status: "completed" | "skipped" | "failed" | string;
+  summary: string;
+  items: CriterionVerdict[];
+  extra_scope_findings: string[];
+  error: string | null;
+}
+
+export interface DriftReport {
+  id: string;
+  task_id: string;
+  project_id: string | null;
+  trigger: "pre_commit" | "pre_merge" | "manual" | string;
+  requirement_id: string | null;
+  requirement_title: string | null;
+  target_branch: string | null;
+  base_commit: string | null;
+  head_commit: string | null;
+  changed_files: string[];
+  deterministic_checks: DeterministicCheck[];
+  ai_audit: AiAuditResult | null;
+  overall_status: "compliant" | "drifted" | "inconclusive" | string;
+  enforcement_mode: "warn_confirm" | "block" | string;
+  user_action: "pending" | "proceeded_with_ack" | "change_flow_started" | "blocked" | string;
+  user_note: string | null;
+  kb_doc_path: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RequirementCandidate {
+  source: "breakdown" | "feishu" | string;
+  requirement_id: string;
+  title: string;
+  summary: string;
+  doc_path: string | null;
+  baseline_hash: string | null;
+  feishu_item_id: string | null;
+  source_url: string | null;
+  acceptance_criteria: AcceptanceCriterion[];
+  allowed_paths: string[];
+}
+
+export interface EffectiveDriftPolicy {
+  mode: "warn_confirm" | "block" | string;
+  source: "hub_admin" | "local_setting" | "default" | string;
+  locked_by_admin: boolean;
+  reason: string;
+}
+
+export interface DriftRunReq {
+  task_id: string;
+  trigger?: "pre_commit" | "pre_merge" | "manual";
+  commit_message?: string | null;
+  branch?: string | null;
+  run_ai?: boolean;
+  agent?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  sync_kb?: boolean;
+}
+
+export interface DriftChangeFlowResult {
+  cr_doc_path: string | null;
+  baseline_doc_path: string | null;
+  report: DriftReport;
+}
+
+export interface DriftAuditStreamEvent {
+  task_id: string;
+  audit_id: string;
+  phase: "status" | "delta" | "done" | string;
+  text: string;
+}
+
+export function onDriftAuditEvent(cb: (e: DriftAuditStreamEvent) => void): Promise<UnlistenFn> {
+  return listen<DriftAuditStreamEvent>("dp-drift-audit", (ev) => cb(ev.payload));
 }
 
 export function errText(e: unknown): string {

@@ -1,6 +1,7 @@
 //! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
 mod archive;
+mod drift;
 mod feishu;
 mod grafana;
 mod hub;
@@ -1277,9 +1278,24 @@ async fn git_overview(st: State<'_, AppState>, target: String, rev: Option<Strin
 #[tauri::command]
 async fn git_pre_merge_check(st: State<'_, AppState>, target: String, branch: String) -> CmdResult<Vec<project::HookFinding>> {
     let repo = repo_of(&st, &target)?;
+    let settings = st.engine.settings();
+    let project_id = target
+        .trim()
+        .strip_prefix("project:")
+        .or_else(|| target.trim().strip_prefix("hub:"))
+        .or_else(|| target.trim().strip_prefix("hub_project:"))
+        .map(str::to_string);
+    let drift_findings = if let Some(pid) = project_id.as_deref() {
+        let s = store(&st);
+        drift::pre_merge_drift_findings(&s, &settings, pid, &repo, &branch)
+    } else {
+        Vec::new()
+    };
     tauri::async_runtime::spawn_blocking(move || {
         git::ensure_source_clean(&repo, &branch).map_err(err)?;
-        Ok(project::pre_merge_check(&repo, &branch))
+        let mut findings = project::pre_merge_check(&repo, &branch);
+        findings.extend(drift_findings);
+        Ok(findings)
     }).await.map_err(err)?
 }
 
@@ -1301,6 +1317,27 @@ enum GitOp {
 #[tauri::command]
 async fn git_op(st: State<'_, AppState>, target: String, op: GitOp) -> CmdResult<git::OpResult> {
     let repo = repo_of(&st, &target)?;
+    let settings = st.engine.settings();
+    // 管理员开启偏离强制阻断策略时，在执行 commit / merge 前做后端硬门禁兜底
+    match &op {
+        GitOp::Commit { message } => {
+            let s = store(&st);
+            drift::enforce_mandatory_gate(&s, &settings, &target, &repo, "pre_commit", Some(message), None)?;
+        }
+        GitOp::Merge { branch, message } => {
+            let s = store(&st);
+            drift::enforce_mandatory_gate(
+                &s,
+                &settings,
+                &target,
+                &repo,
+                "pre_merge",
+                message.as_deref(),
+                Some(branch),
+            )?;
+        }
+        _ => {}
+    }
     tauri::async_runtime::spawn_blocking(move || {
         match op {
             GitOp::Fetch => git::fetch(&repo),
@@ -1471,6 +1508,20 @@ async fn git_commit_execute(
     mut req: commit_flow::ExecuteCommitReq,
 ) -> CmdResult<commit_flow::ExecuteCommitResult> {
     let ctx = resolve_target_context(&st, &target)?;
+    // 管理员开启偏离强制阻断策略时，一键提交流程同样受后端硬门禁约束
+    {
+        let settings = st.engine.settings();
+        let s = store(&st);
+        drift::enforce_mandatory_gate(
+            &s,
+            &settings,
+            &target,
+            &ctx.repo,
+            "pre_commit",
+            Some(&req.message),
+            None,
+        )?;
+    }
     if ctx.enforced_by_team {
         // 团队管理员设强制时，成员通过一键提交也必须生成变更记录
         req.generate_changelog = true;
@@ -2127,6 +2178,20 @@ pub fn run() {
             git_hook_status,
             git_hook_set,
             git_hook_list_all,
+            drift::drift_candidates,
+            drift::drift_doc_hash,
+            drift::drift_task_spec_get,
+            drift::drift_task_spec_save,
+            drift::drift_task_spec_delete,
+            drift::drift_task_spec_refresh_baseline,
+            drift::drift_policy_get,
+            drift::drift_find_task_for_branch,
+            drift::drift_reports_list,
+            drift::drift_run_check,
+            drift::drift_check_stop,
+            drift::drift_record_decision,
+            drift::drift_start_change_flow,
+            drift::drift_sync_report_to_kb,
             hub_spaces,
             hub_stream_status,
             hub_kb_pull,
@@ -2316,5 +2381,101 @@ mod tests {
         let err_unknown = resolve_repo_target(&store, "does-not-exist").unwrap_err();
         assert_ne!(err_unknown, "未知仓库目标");
         assert!(err_unknown.contains("绑定本地") && err_unknown.contains("does-not-exist"), "err={err_unknown}");
+    }
+
+    #[test]
+    fn drift_policy_admin_override_and_mandatory_commit_gate() {
+        use devpulse_core::drift::{AcceptanceCriterion, UpsertTaskRequirement};
+        use devpulse_core::model::NewTask;
+        use devpulse_runner::EngineSettings;
+
+        let dir = TempDir::new("dp-drift-gate");
+        let repo_dir = dir.0.join("repo");
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        git::run(&repo_dir, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(repo_dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+        git::run(&repo_dir, &["add", "-A"]).unwrap();
+        git::run(
+            &repo_dir,
+            &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "feat: init"],
+        )
+        .unwrap();
+        let base = git::head_commit(&repo_dir).unwrap();
+
+        let mut store = Store::open(dir.0.join("test.db")).unwrap();
+        let proj = store
+            .add_project("demo", &repo_dir.to_string_lossy(), None)
+            .unwrap();
+        let detail = store
+            .create_task(&NewTask {
+                title: Some("需求偏离门禁测试".into()),
+                project_id: Some(proj.project.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_session_workspace(
+                &detail.sessions[0].id,
+                &repo_dir.to_string_lossy(),
+                Some("main"),
+                Some(&base),
+            )
+            .unwrap();
+        store
+            .upsert_task_requirement(UpsertTaskRequirement {
+                task_id: detail.task.id.clone(),
+                source: "manual".into(),
+                requirement_id: "REQ-909".into(),
+                requirement_title: "只允许改 src/".into(),
+                allowed_paths: vec!["src/".into()],
+                acceptance_criteria: vec![AcceptanceCriterion {
+                    id: "AC-1".into(),
+                    text: "仅修改 src 目录".into(),
+                    required: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 修改越界路径 docs/secret.txt
+        std::fs::create_dir_all(repo_dir.join("other")).unwrap();
+        std::fs::write(repo_dir.join("other/out.txt"), "drift\n").unwrap();
+
+        let settings = EngineSettings::default();
+        // 1. 默认 warn_confirm：不硬阻断
+        let pol_default = super::drift::resolve_effective_policy(&store, &settings, Some(&proj.project.id));
+        assert_eq!(pol_default.mode, "warn_confirm");
+        assert!(!pol_default.locked_by_admin);
+        assert!(
+            super::drift::enforce_mandatory_gate(
+                &store,
+                &settings,
+                &format!("task:{}", detail.task.id),
+                &repo_dir,
+                "pre_commit",
+                Some("feat: 无单号提交"),
+                None,
+            )
+            .is_ok()
+        );
+
+        // 2. 团队管理员在 Hub 设为 block：本地即使为 warn_confirm 也强制阻断
+        store
+            .meta_set(&super::drift::hub_drift_policy_meta_key(&proj.project.id), Some("block"))
+            .unwrap();
+        let pol_admin = super::drift::resolve_effective_policy(&store, &settings, Some(&proj.project.id));
+        assert_eq!(pol_admin.mode, "block");
+        assert!(pol_admin.locked_by_admin);
+        let blocked = super::drift::enforce_mandatory_gate(
+            &store,
+            &settings,
+            &format!("task:{}", detail.task.id),
+            &repo_dir,
+            "pre_commit",
+            Some("feat: 无单号提交"),
+            None,
+        )
+        .unwrap_err();
+        assert!(blocked.contains("强制阻断") && blocked.contains("需求单号"), "blocked={blocked}");
     }
 }

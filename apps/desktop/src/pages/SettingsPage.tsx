@@ -547,6 +547,22 @@ function Prompt({ s, setS, save }: Edit) {
         </label>
       </Group>
       <CommitHooksSection />
+      <Group
+        title="需求偏离检测策略"
+        note="提交前与合并前执行确定性检查（需求单号、改动路径越界、基线哈希变化）与 AI 只读 Diff 审计。默认偏离时提示走需求变更流程更新基线，需人工确认留痕（不静默放行也不硬阻断）；若团队管理员在团队项目设置了强制阻断，则以管理员策略为准。"
+      >
+        <Row label="本机默认处理策略" desc="个人空间项目与未设强制的团队项目生效">
+          <Select
+            label="偏离检测处理策略"
+            value={s.drift_enforcement === "block" ? "block" : "warn_confirm"}
+            onChange={(v) => save({ ...s, drift_enforcement: v === "block" ? "block" : "warn_confirm" })}
+            options={[
+              { value: "warn_confirm", label: "提示确认（推荐默认）", hint: "偏离时提示走需求变更流程，需勾选确认后才可继续，不静默放行也不硬阻断" },
+              { value: "block", label: "强制阻断", hint: "存在偏离时禁止直接提交或合并，需修复实现或更新基线后复测通过" },
+            ]}
+          />
+        </Row>
+      </Group>
       <Group title="规范" note="项目自己的 AGENTS.md 由 codex 自动读取，优先于这里的内容。">
         <Row label="内置规范" desc="Git、文档与工作方式，每次派活自动带上"><button className="btn small" aria-expanded={show} onClick={() => setShow(!show)}>{show ? "收起" : "查看"}</button></Row>
         {show && <pre className="out fr-pre">{text}</pre>}

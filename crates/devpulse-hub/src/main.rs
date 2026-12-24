@@ -2510,6 +2510,7 @@ mod tests {
                 slug: Some("core-api".into()),
                 remote_url: Some("https://git.example.com/org/core-api.git".into()),
                 visibility: Some("private".into()),
+                drift_policy: None,
             }),
         )
         .await
@@ -2524,6 +2525,7 @@ mod tests {
                 slug: Some("finance".into()),
                 remote_url: Some("https://git.example.com/org/finance.git".into()),
                 visibility: Some("private".into()),
+                drift_policy: None,
             }),
         )
         .await
@@ -2538,6 +2540,7 @@ mod tests {
                 slug: Some("shared".into()),
                 remote_url: None,
                 visibility: Some("team".into()),
+                drift_policy: None,
             }),
         )
         .await
@@ -2726,6 +2729,7 @@ mod tests {
                 slug: Some("mall".into()),
                 remote_url: None,
                 visibility: Some("private".into()),
+                drift_policy: None,
             }),
         )
         .await
@@ -3434,5 +3438,101 @@ mod tests {
         .unwrap();
         assert_eq!(off["name"], "研发团队");
         assert_eq!(off["require_commit_hook"], false);
+    }
+
+    #[tokio::test]
+    async fn project_drift_policy_defaults_warn_confirm_and_requires_admin_to_enforce() {
+        let h = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let auth = |tok: &str| {
+            let mut hm = HeaderMap::new();
+            hm.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            hm
+        };
+        let (admin, maintainer, member) = {
+            let db = h.db();
+            db.execute("INSERT INTO users VALUES ('u_admin','admin','管理员','h','admin',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_maint','maint','维护者','h','member',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_mem','mem','成员','h','member',0,NULL)", []).unwrap();
+            (
+                auth(&h.issue_token(&db, "u_admin", None).unwrap()),
+                auth(&h.issue_token(&db, "u_maint", None).unwrap()),
+                auth(&h.issue_token(&db, "u_mem", None).unwrap()),
+            )
+        };
+
+        // 创建项目默认 warn_confirm
+        let created = projects::create_project(
+            State(h.clone()),
+            admin.clone(),
+            Json(projects::CreateProjectReq {
+                name: "订单中心".into(),
+                slug: Some("order".into()),
+                remote_url: None,
+                visibility: Some("team".into()),
+                drift_policy: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let pid = created["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["project"]["drift_policy"], "warn_confirm");
+
+        // 设为项目 maintainer 的普通成员也不能修改 drift_policy -> 403
+        {
+            let db = h.db();
+            db.execute(
+                "INSERT INTO hub_project_members VALUES (?1,'u_maint','maintainer',100)",
+                [&pid],
+            )
+            .unwrap();
+        }
+        let err_maint = projects::update_project(
+            State(h.clone()),
+            maintainer.clone(),
+            Path(pid.clone()),
+            Json(projects::UpdateProjectReq {
+                drift_policy: Some("block".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_maint.0, StatusCode::FORBIDDEN);
+
+        let err_mem = projects::update_project(
+            State(h.clone()),
+            member.clone(),
+            Path(pid.clone()),
+            Json(projects::UpdateProjectReq {
+                drift_policy: Some("block".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_mem.0, StatusCode::FORBIDDEN);
+
+        // 管理员设为强制阻断 -> 200 且列表下发一致
+        let updated = projects::update_project(
+            State(h.clone()),
+            admin.clone(),
+            Path(pid.clone()),
+            Json(projects::UpdateProjectReq {
+                drift_policy: Some("block".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["project"]["drift_policy"], "block");
+
+        let listed = projects::list_projects(
+            State(h.clone()),
+            member.clone(),
+            Query(projects::ListProjectsQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["projects"][0]["drift_policy"], "block");
     }
 }

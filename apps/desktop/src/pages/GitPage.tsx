@@ -6,6 +6,7 @@ import { Menu, MenuItem, type Anchor } from "../components/Menu";
 import { Avatar } from "../components/Status";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
+import { DriftPreActionDialog } from "../components/DriftWidgets";
 import { addProjectFlow } from "./NewTaskPage";
 import { Icon, type IconName } from "../components/Icon";
 import { GitRunBar } from "../components/GitRunBar";
@@ -137,6 +138,12 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const [files, setFiles] = useState(false);
   const [commitOpen, setCommitOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
+  const [mergeGate, setMergeGate] = useState<{
+    taskId: string;
+    branch: BranchInfo;
+    targetBranch: string;
+    findings: HookFinding[];
+  } | null>(null);
   const seq = useRef(0);
 
   useEffect(() => {
@@ -196,6 +203,11 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       findings = await api.gitPreMergeCheck(target, b.name);
     } catch (e) {
       toastError(e, "合并前检查失败");
+      return;
+    }
+    const linkedTaskId = pid ? await api.driftFindTaskForBranch(pid, b.name).catch(() => null) : null;
+    if (linkedTaskId) {
+      setMergeGate({ taskId: linkedTaskId, branch: b, targetBranch: into, findings });
       return;
     }
     const blocked = findings.some((f) => f.level === "block");
@@ -358,6 +370,20 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
             />
           )}
         </>
+      )}
+      {mergeGate && (
+        <DriftPreActionDialog
+          mode="pre_merge"
+          taskId={mergeGate.taskId}
+          projectId={pid || null}
+          branch={mergeGate.branch.name}
+          targetBranch={mergeGate.targetBranch}
+          hookFindings={mergeGate.findings}
+          onProceed={async () => {
+            await run(`合并 ${mergeGate.branch.name}`, { op: "merge", branch: mergeGate.branch.name });
+          }}
+          onClose={() => setMergeGate(null)}
+        />
       )}
     </div>
   );

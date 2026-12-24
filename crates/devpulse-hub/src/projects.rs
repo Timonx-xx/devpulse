@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS hub_projects (
   repo_key         TEXT,
   sanitized_remote TEXT,
   visibility       TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','team')),
+  drift_policy     TEXT NOT NULL DEFAULT 'warn_confirm' CHECK (drift_policy IN ('warn_confirm','block')),
   archived_at      INTEGER,
   created_by       TEXT NOT NULL,
   created_at       INTEGER NOT NULL,
@@ -84,6 +85,12 @@ pub fn ensure_project_migrations(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
 
+    if !table_has_column(conn, "hub_projects", "drift_policy")? {
+        conn.execute(
+            "ALTER TABLE hub_projects ADD COLUMN drift_policy TEXT NOT NULL DEFAULT 'warn_confirm' CHECK (drift_policy IN ('warn_confirm','block'))",
+            [],
+        )?;
+    }
     if !table_has_column(conn, "invites", "project_ids_json")? {
         conn.execute("ALTER TABLE invites ADD COLUMN project_ids_json TEXT", [])?;
     }
@@ -403,7 +410,7 @@ fn clean_remote_and_key(raw: Option<&str>) -> (Option<String>, Option<String>) {
 }
 
 fn project_row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    let my_role: Option<String> = r.get(10)?;
+    let my_role: Option<String> = r.get(11)?;
     Ok(json!({
         "id": r.get::<_, String>(0)?,
         "slug": r.get::<_, String>(1)?,
@@ -411,18 +418,19 @@ fn project_row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "repo_key": r.get::<_, Option<String>>(3)?,
         "sanitized_remote": r.get::<_, Option<String>>(4)?,
         "visibility": r.get::<_, String>(5)?,
-        "archived_at": r.get::<_, Option<i64>>(6)?,
-        "created_by": r.get::<_, String>(7)?,
-        "created_at": r.get::<_, i64>(8)?,
-        "updated_at": r.get::<_, i64>(9)?,
+        "drift_policy": r.get::<_, String>(6)?,
+        "archived_at": r.get::<_, Option<i64>>(7)?,
+        "created_by": r.get::<_, String>(8)?,
+        "created_at": r.get::<_, i64>(9)?,
+        "updated_at": r.get::<_, i64>(10)?,
         "my_role": my_role,
         "is_member": my_role.is_some(),
-        "member_count": r.get::<_, i64>(11)?,
+        "member_count": r.get::<_, i64>(12)?,
     }))
 }
 
 const PROJECT_SELECT_FOR_USER: &str = "
-SELECT p.id, p.slug, p.name, p.repo_key, p.sanitized_remote, p.visibility, p.archived_at,
+SELECT p.id, p.slug, p.name, p.repo_key, p.sanitized_remote, p.visibility, p.drift_policy, p.archived_at,
        p.created_by, p.created_at, p.updated_at,
        (SELECT m.project_role FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1),
        (SELECT COUNT(*) FROM hub_project_members m JOIN users u ON u.id=m.user_id
@@ -541,6 +549,8 @@ pub struct CreateProjectReq {
     pub remote_url: Option<String>,
     #[serde(default)]
     pub visibility: Option<String>,
+    #[serde(default)]
+    pub drift_policy: Option<String>,
 }
 
 pub async fn create_project(
@@ -555,6 +565,10 @@ pub async fn create_project(
     let visibility = req.visibility.as_deref().unwrap_or("private").trim();
     if !matches!(visibility, "private" | "team") {
         return Err(bad("项目可见性仅支持 private 或 team"));
+    }
+    let drift_policy = req.drift_policy.as_deref().unwrap_or("warn_confirm").trim();
+    if !matches!(drift_policy, "warn_confirm" | "block") {
+        return Err(bad("偏离检测策略仅支持 warn_confirm 或 block"));
     }
     let slug = normalize_slug(req.slug.as_deref(), name)?;
     let (sanitized_remote, rk) = clean_remote_and_key(req.remote_url.as_deref());
@@ -572,9 +586,9 @@ pub async fn create_project(
     let id = new_id();
     let now = now_ms();
     tx.execute(
-        "INSERT INTO hub_projects(id,slug,name,repo_key,sanitized_remote,visibility,archived_at,created_by,created_at,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,NULL,?7,?8,?8)",
-        params![id, slug, name, rk, sanitized_remote, visibility, actor.id, now],
+        "INSERT INTO hub_projects(id,slug,name,repo_key,sanitized_remote,visibility,drift_policy,archived_at,created_by,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9,?9)",
+        params![id, slug, name, rk, sanitized_remote, visibility, drift_policy, actor.id, now],
     )?;
     tx.execute(
         "INSERT INTO hub_project_members(project_id,user_id,project_role,added_at) VALUES (?1,?2,'maintainer',?3)",
@@ -601,6 +615,8 @@ pub struct UpdateProjectReq {
     #[serde(default)]
     pub visibility: Option<String>,
     #[serde(default)]
+    pub drift_policy: Option<String>,
+    #[serde(default)]
     pub archived: Option<bool>,
 }
 
@@ -617,16 +633,25 @@ pub async fn update_project(
     if !exists {
         return Err(ApiError(StatusCode::NOT_FOUND, "项目不存在".into()));
     }
+    if req.drift_policy.is_some() && actor.role != "admin" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员可修改偏离检测强制策略".into()));
+    }
     if !can_manage_project(&tx, &actor, &id)? {
         return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员或项目维护者可修改项目".into()));
     }
 
-    let (cur_name, cur_remote, cur_rk, cur_vis, cur_arch): (String, Option<String>, Option<String>, String, Option<i64>) = tx
-        .query_row(
-            "SELECT name, sanitized_remote, repo_key, visibility, archived_at FROM hub_projects WHERE id=?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+    let (cur_name, cur_remote, cur_rk, cur_vis, cur_drift, cur_arch): (
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<i64>,
+    ) = tx.query_row(
+        "SELECT name, sanitized_remote, repo_key, visibility, drift_policy, archived_at FROM hub_projects WHERE id=?1",
+        [&id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
 
     let next_name = match req.name {
         Some(raw) => {
@@ -648,6 +673,16 @@ pub async fn update_project(
         }
         None => cur_vis,
     };
+    let next_drift = match req.drift_policy {
+        Some(v) => {
+            let t = v.trim();
+            if !matches!(t, "warn_confirm" | "block") {
+                return Err(bad("偏离检测策略仅支持 warn_confirm 或 block"));
+            }
+            t.to_string()
+        }
+        None => cur_drift,
+    };
     let (next_remote, next_rk) = if req.clear_remote {
         (None, None)
     } else if let Some(raw) = req.remote_url {
@@ -663,8 +698,8 @@ pub async fn update_project(
     };
 
     tx.execute(
-        "UPDATE hub_projects SET name=?1, sanitized_remote=?2, repo_key=?3, visibility=?4, archived_at=?5, updated_at=?6 WHERE id=?7",
-        params![next_name, next_remote, next_rk, next_vis, next_arch, now, id],
+        "UPDATE hub_projects SET name=?1, sanitized_remote=?2, repo_key=?3, visibility=?4, drift_policy=?5, archived_at=?6, updated_at=?7 WHERE id=?8",
+        params![next_name, next_remote, next_rk, next_vis, next_drift, next_arch, now, id],
     )?;
     let proj = tx.query_row(
         &format!("{PROJECT_SELECT_FOR_USER} WHERE p.id=?2"),

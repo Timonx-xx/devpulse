@@ -314,4 +314,47 @@ CREATE TABLE requirement_items (
 CREATE INDEX idx_req_items_batch ON requirement_items(batch_id, code ASC);
 CREATE INDEX idx_req_items_project ON requirement_items(project_id, updated_at DESC);
 "#,
+    // 0010 —— 需求流程②：任务需求条目/验收标准关联与偏离检测报告（本机表，不进 change_log）
+    r#"
+CREATE TABLE IF NOT EXISTS task_requirement_links (
+  task_id                  TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  source                   TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('breakdown','manual','feishu')),
+  requirement_id           TEXT NOT NULL DEFAULT '',
+  requirement_title        TEXT NOT NULL DEFAULT '',
+  requirement_summary      TEXT NOT NULL DEFAULT '',
+  baseline_doc_path        TEXT,
+  baseline_hash            TEXT,
+  baseline_snapshot        TEXT,
+  feishu_item_id           TEXT,
+  acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  allowed_paths_json       TEXT NOT NULL DEFAULT '[]',
+  forbidden_paths_json     TEXT NOT NULL DEFAULT '[]',
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_drift_reports (
+  id                 TEXT PRIMARY KEY,
+  task_id            TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  project_id         TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  trigger            TEXT NOT NULL CHECK (trigger IN ('pre_commit','pre_merge','manual')),
+  requirement_id     TEXT,
+  requirement_title  TEXT,
+  target_branch      TEXT,
+  base_commit        TEXT,
+  head_commit        TEXT,
+  changed_files_json TEXT NOT NULL DEFAULT '[]',
+  deterministic_json TEXT NOT NULL DEFAULT '[]',
+  ai_audit_json      TEXT,
+  overall_status     TEXT NOT NULL CHECK (overall_status IN ('compliant','drifted','inconclusive')),
+  enforcement_mode   TEXT NOT NULL DEFAULT 'warn_confirm' CHECK (enforcement_mode IN ('warn_confirm','block')),
+  user_action        TEXT NOT NULL DEFAULT 'pending' CHECK (user_action IN ('pending','proceeded_with_ack','change_flow_started','blocked')),
+  user_note          TEXT,
+  kb_doc_path        TEXT,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drift_reports_task ON task_drift_reports(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_drift_reports_project ON task_drift_reports(project_id, created_at DESC);
+"#,
 ];

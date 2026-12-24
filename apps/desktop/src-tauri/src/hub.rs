@@ -357,8 +357,15 @@ impl HubClient {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("未命名项目");
             let remote = item.get("sanitized_remote").and_then(Value::as_str);
             let rk = item.get("repo_key").and_then(Value::as_str);
-            s.upsert_hub_project(space_id, hp_id, name, remote, rk)
+            let pv = s
+                .upsert_hub_project(space_id, hp_id, name, remote, rk)
                 .map_err(|e| e.to_string())?;
+            if let Some(dp) = item.get("drift_policy").and_then(Value::as_str) {
+                let _ = s.meta_set(
+                    &crate::drift::hub_drift_policy_meta_key(&pv.project.id),
+                    Some(dp),
+                );
+            }
             active_ids.push(hp_id.to_string());
         }
         s.detach_stale_hub_projects(space_id, &active_ids)

@@ -5,6 +5,7 @@ import { agentDisplayName } from "../agent";
 import { api, type CodexProbe, type DocsState, type KnowledgeManifest } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
+import { TaskRequirementModal, type DraftRequirementValue } from "../components/DriftWidgets";
 import { KbContextBill } from "../components/KbContextBill";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
@@ -97,6 +98,8 @@ export function NewTaskPage({
   const [kbPlan, setKbPlan] = useState<KnowledgeManifest | null>(null);
   const [pinnedKb, setPinnedKb] = useState<string[]>([]);
   const [excludedKb, setExcludedKb] = useState<string[]>([]);
+  const [reqDraft, setReqDraft] = useState<DraftRequirementValue | null>(null);
+  const [reqModalOpen, setReqModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [probe, setProbe] = useState<CodexProbe | null>(probeCache);
   const att = useAttachments();
@@ -249,6 +252,18 @@ export function NewTaskPage({
       if (fromFeishu) {
         await api.feishuSetItemStatus(fromFeishu.itemId, "converted", d.task.id).catch(() => {});
       }
+      if (!scratch && reqDraft) {
+        await api.driftTaskSpecSave({ task_id: d.task.id, ...reqDraft }).catch(() => {});
+      } else if (!scratch && fromFeishu?.itemType === "requirement") {
+        await api
+          .driftTaskSpecSave({
+            task_id: d.task.id,
+            source: "feishu",
+            requirement_title: fromFeishu.title,
+            feishu_item_id: fromFeishu.itemId,
+          })
+          .catch(() => {});
+      }
       await actions.refresh();
       actions.go({ kind: "task", id: d.task.id });
     } catch (e) {
@@ -394,9 +409,32 @@ export function NewTaskPage({
               />
             </div>
           )}
+          {!scratch && reqDraft && (
+            <div className="nt-req-strip">
+              <Icon name="shield" size={13} />
+              <span className="pill">已关联需求</span>
+              {reqDraft.requirement_id && <code>{reqDraft.requirement_id}</code>}
+              <b>{reqDraft.requirement_title || "未命名需求"}</b>
+              <span className="muted small">验收 {reqDraft.acceptance_criteria.length} 条</span>
+              {reqDraft.allowed_paths.length > 0 && <span className="muted small">路径 {reqDraft.allowed_paths.length} 条</span>}
+              <div className="spacer" />
+              <button type="button" className="link small" onClick={() => setReqModalOpen(true)}>编辑</button>
+              <button type="button" className="link small" onClick={() => setReqDraft(null)}>移除</button>
+            </div>
+          )}
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 看不了图片，请换一个模型或移除图片</p>}
           <div className="nt-bar">
             <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
+            {!scratch && (
+              <button
+                type="button"
+                className={"btn small" + (reqDraft ? " on" : "")}
+                title="关联需求条目与验收标准（来自需求拆解或手动填写），供提交/合并前偏离检测使用"
+                onClick={() => setReqModalOpen(true)}
+              >
+                <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
+              </button>
+            )}
             {!scratch && hasLocalRepo && (
               <Select
                 label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
@@ -424,6 +462,16 @@ export function NewTaskPage({
           </div>
         </div>
       </div>
+      {reqModalOpen && (
+        <TaskRequirementModal
+          projectId={scratch ? null : projectId || null}
+          initial={reqDraft}
+          canDelete={!!reqDraft}
+          onSave={(val) => setReqDraft(val)}
+          onDelete={() => setReqDraft(null)}
+          onClose={() => setReqModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

@@ -115,6 +115,10 @@ fn default_kb_l1_max_tokens() -> usize {
     knowledge::DEFAULT_L1_TARGET_TOKENS
 }
 
+fn default_drift_enforcement() -> String {
+    devpulse_core::drift::DriftEnforcement::WarnConfirm.as_str().to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     #[serde(default)]
@@ -148,6 +152,10 @@ pub struct EngineSettings {
     /// 会话自动归档闲置天数（默认 7 天，范围 1..=365）。
     #[serde(default = "default_auto_archive_days")]
     pub auto_archive_days: u32,
+    /// 本机偏离检测默认策略：`warn_confirm`（默认，提示确认不静默放行也不硬阻断）/ `block`（强制阻断）。
+    /// 团队项目若管理员在 Hub 设为 `block`，以管理员强制策略优先。
+    #[serde(default = "default_drift_enforcement")]
+    pub drift_enforcement: String,
 }
 
 impl Default for EngineSettings {
@@ -164,6 +172,7 @@ impl Default for EngineSettings {
             auto_scaffold_kb: false,
             auto_archive_enabled: true,
             auto_archive_days: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_DAYS,
+            drift_enforcement: default_drift_enforcement(),
         }
     }
 }
