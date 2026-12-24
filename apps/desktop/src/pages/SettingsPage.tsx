@@ -10,6 +10,8 @@ import { Group, Row } from "../components/Form";
 import { Icon, type IconName } from "../components/Icon";
 import { Markdown } from "../components/Markdown";
 import { confirmDialog } from "../components/Modals";
+import { openFeedbackDialog } from "../components/FeedbackDialog";
+import { buildDiagnosticReport, buildGitHubIssueUrl, DEFAULT_FEEDBACK_REPO } from "../pilot";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
@@ -959,6 +961,11 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   const [cfg, setCfg] = useState<UpdateConfig | null>(null);
   const [saving, setSaving] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const discoveredAgents = useStore((s) => s.discoveredAgents ?? []);
+  const hubSpaces = useStore((s) => s.hubSpaces ?? []);
+  const projects = useStore((s) => s.projects ?? []);
+  const tasks = useStore((s) => s.tasks ?? []);
 
   const check = useStore((s) => s.updateCheck);
   const checking = useStore((s) => s.updateChecking);
@@ -1027,6 +1034,64 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
     : cfg
       ? `从 ${cfg.repo} 检查更新`
       : undefined;
+
+  const collectReport = async () => {
+    const [curInfo, env] = await Promise.all([
+      info ? Promise.resolve(info) : api.appInfo().catch(() => null),
+      api.pilotEnvCheck ? api.pilotEnvCheck().catch(() => null) : Promise.resolve(null),
+    ]);
+    return buildDiagnosticReport({
+      appInfo: curInfo,
+      env,
+      discoveredAgents,
+      hubSpaces,
+      projectCount: projects.length,
+      localProjectCount: projects.filter((p) => Boolean(p.local_path)).length,
+      taskCount: tasks.length,
+    });
+  };
+
+  const copyDiagnostic = async () => {
+    setDiagBusy(true);
+    try {
+      const report = await collectReport();
+      await navigator.clipboard.writeText(report.markdown);
+      toast("已复制脱敏诊断信息", "不含路径用户名、代码、对话或凭据，可直接发送排查", "success");
+    } catch (e) {
+      toastError(e, "复制诊断信息失败");
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const openIssue = async () => {
+    setDiagBusy(true);
+    try {
+      const report = await collectReport();
+      const { url, truncated } = buildGitHubIssueUrl(report, {
+        repo: cfg?.repo ?? DEFAULT_FEEDBACK_REPO,
+      });
+      if (truncated) {
+        await navigator.clipboard?.writeText(report.markdown).catch(() => {});
+      }
+      await openUrl(url);
+      toast("已打开 GitHub Issue", "已自动预填版本与脱敏环境信息", "success");
+    } catch (e) {
+      toastError(e, "打开 GitHub Issue 失败");
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const reopenOnboarding = () => {
+    try {
+      localStorage.removeItem("dp.dismissPilotChecklist");
+    } catch {
+      /* 忽略存储受限 */
+    }
+    window.dispatchEvent(new CustomEvent("dp-pilot-reopen"));
+    actions.go({ kind: "new" });
+  };
 
   return (
     <>
@@ -1119,6 +1184,25 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
             )}
           </div>
         )}
+      </Group>
+
+      <Group title="反馈与诊断" note="自动收集版本、系统与 Agent 探测状态，已脱敏不含路径用户名、项目源码、对话或凭据。">
+        <Row label="遇到问题或建议" desc="可先一键复制发给同事，或直接带环境信息提 Issue">
+          <button type="button" className="btn small" disabled={diagBusy} onClick={copyDiagnostic}>
+            <Icon name="copy" size={13} />复制诊断信息
+          </button>
+          <button type="button" className="btn small primary" disabled={diagBusy} onClick={openIssue}>
+            <Icon name="external" size={13} />打开 GitHub Issue
+          </button>
+          <button type="button" className="btn small" onClick={() => openFeedbackDialog()}>
+            详细反馈…
+          </button>
+        </Row>
+        <Row label="首装就绪检查" desc="重新展开首装到首次派活的 4 步漏斗检查">
+          <button type="button" className="btn small" onClick={reopenOnboarding}>
+            重新检查首装环境
+          </button>
+        </Row>
       </Group>
 
       <Group title="本机信息" note="仅同步任务状态摘要，代码和会话内容保留在执行设备上。">

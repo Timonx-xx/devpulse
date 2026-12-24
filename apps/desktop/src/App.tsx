@@ -16,6 +16,7 @@ import { FeishuPage } from "./pages/FeishuPage";
 import { TeamPage } from "./pages/TeamPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { ModalHost } from "./components/Modals";
+import { FeedbackHost } from "./components/FeedbackDialog";
 import { UpdateBanner } from "./components/UpdateBanner";
 
 export default function App() {
@@ -152,6 +153,7 @@ export default function App() {
       <SideResizer />
       {hidden && peek && <div className="peek-scrim" onMouseDown={layout.endPeek} />}
       <ModalHost />
+      <FeedbackHost />
       {closePromptOpen && (
         <Dialog
           title="关闭 DevPulse"

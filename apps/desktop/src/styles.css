@@ -1700,3 +1700,14 @@ button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--ac
 .route-hub > .icon { display: block; margin: 0 auto; }
 .route-map footer { margin-top: 8px; text-align: center; }
 .route-node.origin .source-mark { flex: none; }
+
+/* ---------- 同事试点就绪：反馈与环境诊断 ---------- */
+.fb-body { display: flex; flex-direction: column; gap: 10px; }
+.fb-safe-note { display: flex; align-items: flex-start; gap: 8px; padding: 8px 11px; border-radius: var(--r-md); background: color-mix(in srgb, var(--ok) 10%, transparent); color: var(--l1); font-size: 12px; line-height: 1.5; }
+.fb-safe-note .icon { flex: none; margin-top: 2px; color: var(--ok); }
+.fb-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.fb-cat { display: flex; flex-direction: column; gap: 6px; }
+.fb-lbl { font-size: 12px; color: var(--l2); }
+.fb-field { margin: 2px 0; }
+.fb-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.fb-pre { max-height: 200px; font-size: 11.5px; }

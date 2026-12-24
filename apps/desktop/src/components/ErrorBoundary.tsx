@@ -1,9 +1,21 @@
 import { Component, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
+import { DEFAULT_FEEDBACK_REPO, sanitizeDiagnosticText } from "../pilot";
 
 interface ErrorDetails {
   title: string;
   message: string;
   stack: string;
+}
+
+function crashIssueUrl(details: ErrorDetails): string {
+  const cleanMsg = sanitizeDiagnosticText(details.message).slice(0, 120);
+  const cleanStack = sanitizeDiagnosticText(details.stack).slice(0, 1200);
+  const params = new URLSearchParams({
+    title: `[崩溃反馈] ${cleanMsg || "启动或渲染异常"}`,
+    labels: "bug",
+    body: `### 崩溃现象\n界面触发启动兜底保护。\n\n### 脱敏错误摘要\n\`\`\`text\n${cleanStack}\n\`\`\`\n`,
+  });
+  return `https://github.com/${DEFAULT_FEEDBACK_REPO}/issues/new?${params.toString()}`;
 }
 
 const UI_RESET_KEYS = [
@@ -207,6 +219,13 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
             </button>
             <button type="button" style={STYLES.btn} onClick={this.copy}>
               复制错误信息
+            </button>
+            <button
+              type="button"
+              style={STYLES.btn}
+              onClick={() => window.open(crashIssueUrl(this.state.error!), "_blank", "noopener,noreferrer")}
+            >
+              提交 GitHub 反馈
             </button>
             {this.state.copied && <span style={STYLES.copied}>已复制到剪贴板</span>}
           </div>

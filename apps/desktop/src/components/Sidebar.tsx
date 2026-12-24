@@ -11,6 +11,7 @@ import { clock, useNow } from "../time";
 import { Icon, type IconName } from "./Icon";
 import { Menu, MenuItem } from "./Menu";
 import { confirmDialog, promptDialog } from "./Modals";
+import { openFeedbackDialog } from "./FeedbackDialog";
 import { HOVER_CARD_ID, TaskHoverCard, useHoverCard } from "./TaskHoverCard";
 import { Splitter } from "./Splitter";
 import { SideToggle } from "./Toolbar";
@@ -258,6 +259,10 @@ export function Sidebar() {
         </button>
       </div>
       <div className="side-foot">
+        <button type="button" className="nav" onClick={() => openFeedbackDialog()}>
+          <Icon name="info" />
+          <span className="nav-l">反馈与诊断</span>
+        </button>
         {nav({ kind: "settings" }, "设置", "gear", hasUpdate)}
       </div>
       {hovered && <TaskHoverCard task={hovered} el={hover.target!.el} project={placeOf(hovered)} now={now} />}
