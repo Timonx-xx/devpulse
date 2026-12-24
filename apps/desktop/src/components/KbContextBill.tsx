@@ -13,15 +13,9 @@ export interface L2ExpandedItem {
 
 const MODE_LABEL: Record<string, string> = {
   full: "全文",
-  partial_pointer: "节选+指针",
-  pointer_degraded: "超限降级指针",
-  index: "索引",
-};
-
-const TIER_LABEL: Record<string, string> = {
-  native_explorer: "Tier-A",
-  guided_explorer: "Tier-B",
-  repo_free: "免仓库",
+  partial_pointer: "节选",
+  pointer_degraded: "按需读取",
+  index: "摘要",
 };
 
 const PROFILE_LABEL: Record<string, string> = {
@@ -39,6 +33,14 @@ const PROFILE_OPTIONS: { value: "auto" | TaskProfile; label: string }[] = [
   { value: "standard_edit", label: "常规改码" },
   { value: "knowledge_qa", label: "知识问答" },
 ];
+
+export function formatTokenBrief(n: number): string {
+  const safe = Math.max(0, Math.round(n));
+  if (safe >= 1000) {
+    return `${(safe / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return String(safe);
+}
 
 function labelPath(p: string) {
   return p.startsWith("docs/") || p.startsWith(".ai/") || p.includes("/.ai/") || p.includes("/docs/") ? p : `docs/${p}`;
@@ -74,9 +76,16 @@ export function KbContextBill({
   hintText?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [query, setQuery] = useState("");
   const [allKb, setAllKb] = useState<KbEntry[] | null>(null);
+
+  useEffect(() => {
+    setAllKb(null);
+    setAdding(false);
+    setQuery("");
+  }, [projectId]);
 
   useEffect(() => {
     if (!adding || !projectId || allKb !== null) return;
@@ -85,7 +94,7 @@ export function KbContextBill({
     return () => { alive = false; };
   }, [adding, projectId, allKb]);
 
-  // 合并 manifest 中的 L2 展开路径与实时事件记录
+  // 合并 manifest 中的按需查阅路径与实时事件记录
   const expandedList = useMemo(() => {
     const map = new Map<string, L2ExpandedItem>();
     for (const p of manifest?.l2_expanded_paths ?? []) {
@@ -135,6 +144,17 @@ export function KbContextBill({
     onChangePrefs(pinned, excluded.filter((p) => p !== path));
   };
 
+  const toggleOpen = () => {
+    setOpen((prev) => {
+      if (prev) {
+        setAdvancedOpen(false);
+        setAdding(false);
+        setQuery("");
+      }
+      return !prev;
+    });
+  };
+
   // 兼容旧历史记录（无 manifest 字段）
   if (!manifest) {
     if (!legacyEntries?.length) return null;
@@ -160,16 +180,21 @@ export function KbContextBill({
     return null;
   }
 
-  const tierText = manifest.agent_tier ? (TIER_LABEL[manifest.agent_tier] ?? manifest.agent_tier) : "";
   const profileText = manifest.task_profile ? (PROFILE_LABEL[manifest.task_profile] ?? manifest.task_profile) : "";
   const isOverridden = !!(manifest.profile_overridden || taskProfileOverride);
   const sysTok = manifest.system_prompt_tokens ?? 0;
-  const mcpTok = manifest.mcp_schema_tokens ?? 0;
-  const overheadTok = sysTok + mcpTok;
-  const mcpList = manifest.mcp_mounted ?? [];
+  const toolTok = manifest.mcp_schema_tokens ?? 0;
+  const totalEstimatedTok = manifest.injected_tokens + sysTok + toolTok;
   const dedupSaved = manifest.native_dedup_saved_tokens ?? 0;
   const dedupPaths = manifest.native_dedup_paths ?? [];
   const nonCachedActual = turnUsage ? Math.max(0, turnUsage.input - turnUsage.cached) : null;
+  const canManualAdd = !!(editable && projectId && onChangePrefs);
+  const hasFooterActions = canManualAdd || !!onChangeProfile;
+
+  const summaryText =
+    manifest.injected_count > 0
+      ? `已按需准备项目知识 · 约 ${formatTokenBrief(manifest.injected_tokens)} token`
+      : "未预载知识，Agent 需要时自己查";
 
   return (
     <div className={"kb-bill" + (compact ? " compact" : "") + (open ? " open" : "")}>
@@ -178,120 +203,69 @@ export function KbContextBill({
           type="button"
           className="kb-bill-head"
           aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
+          onClick={toggleOpen}
         >
-          <Icon name="book" size={13} />
-          <span className="kb-bill-title">上下文账单</span>
-          {hasProfileInfo && !onChangeProfile && (
-            <span
-              className="kb-badge tier"
-              title={`Agent 分级：${tierText || "默认"} · 档位：${isOverridden ? "手动" : "自动识别"} ${profileText}`}
-            >
-              {tierText ? `${tierText} · ` : ""}{profileText}
-            </span>
-          )}
-          <span className="kb-bill-stat" title={`L0 ${manifest.l0_tokens}/${manifest.l0_budget} tok · L1 ${manifest.l1_tokens}/${manifest.l1_budget} tok · 首轮知识上限 ${manifest.total_budget} tok`}>
-            知识 L0+L1 约 <b>{manifest.injected_tokens.toLocaleString()}</b> tok
-            <span className="muted">（{manifest.injected_count} 篇）</span>
-          </span>
-          {(sysTok > 0 || mcpTok > 0 || hasProfileInfo) && (
-            <>
-              <span className="kb-bill-sep">·</span>
-              <span
-                className="kb-bill-stat"
-                title={`系统/阶段指令约 ${sysTok.toLocaleString()} tok · MCP（${mcpList.length ? mcpList.join("、") : "未挂载"}）约 ${mcpTok.toLocaleString()} tok`}
-              >
-                指令/MCP 约 <b>{overheadTok.toLocaleString()}</b> tok
-              </span>
-            </>
-          )}
-          {dedupSaved > 0 && (
-            <span className="kb-badge dedup" title={`已由 Agent 原生加载，跳过重复注入：${dedupPaths.join("、")}`}>
-              原生去重省 {dedupSaved.toLocaleString()} tok
-            </span>
+          <Icon name="book" size={13} className="kb-bill-ico" />
+          <span className="kb-bill-summary">{summaryText}</span>
+          {expandedList.length > 0 && (
+            <span className="kb-bill-tail accent">· 按需查阅 {expandedList.length} 篇</span>
           )}
           {nonCachedActual !== null && (
-            <>
-              <span className="kb-bill-sep">·</span>
-              <span
-                className="kb-bill-stat accent"
-                title={`本回合实测累计输入 ${turnUsage!.input.toLocaleString()}（缓存命中 ${turnUsage!.cached.toLocaleString()}），非缓存输入 ${nonCachedActual.toLocaleString()} tok`}
-              >
-                实测非缓存 <b>{nonCachedActual.toLocaleString()}</b> tok
-              </span>
-            </>
+            <span
+              className="kb-bill-tail accent"
+              title={`本回合累计输入 ${turnUsage!.input.toLocaleString()} token（缓存命中 ${turnUsage!.cached.toLocaleString()}）`}
+            >
+              · 实耗约 {formatTokenBrief(nonCachedActual)} token
+            </span>
           )}
-          {expandedList.length > 0 && (
-            <>
-              <span className="kb-bill-sep">·</span>
-              <span className="kb-bill-stat accent">按需展开 <b>{expandedList.length}</b> 篇</span>
-            </>
-          )}
-          {manifest.full_corpus_tokens > manifest.injected_tokens && manifest.saved_percent > 0 && (
-            <>
-              <span className="kb-bill-sep">·</span>
-              <span className="kb-bill-stat ok" title={`项目知识库全量约 ${manifest.full_corpus_tokens.toLocaleString()} tok（共 ${manifest.total_kb_entries} 篇）`}>
-                省 <b>{manifest.saved_percent}%</b>
-              </span>
-            </>
+          {isOverridden && profileText && (
+            <span className="kb-badge mute" title="已手动指定知识加载档位">
+              手动·{profileText}
+            </span>
           )}
           {excluded.length > 0 && <span className="kb-badge mute">已排除 {excluded.length}</span>}
           <span className="spacer" />
-          <Icon name="chevron" size={12} className={"kb-bill-chev" + (open ? " rot" : "")} />
+          <span className="kb-bill-toggle">
+            <span>{open ? "收起" : "详情"}</span>
+            <Icon name="chevron" size={11} className={"kb-bill-chev" + (open ? " rot" : "")} />
+          </span>
         </button>
-        {onChangeProfile && (
-          <label
-            className="kb-bill-profile"
-            title={`当前命中 ${tierText || "Agent"} × ${profileText || "自动"}；可一键改档并实时刷新上下文账单`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <span className="kb-bill-profile-prefix">
-              {taskProfileOverride ? "手动" : "自动"}
-              {tierText ? `·${tierText}` : ""}
-            </span>
-            <select
-              aria-label="切换上下文注入档位"
-              value={taskProfileOverride ?? "auto"}
-              onChange={(e) => {
-                const v = e.target.value;
-                onChangeProfile(v === "auto" ? null : (v as TaskProfile));
-              }}
-            >
-              {PROFILE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.value === "auto" && profileText ? `自动：${profileText}` : opt.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
       </div>
 
       {open && (
         <div className="kb-bill-body">
           <div className="kb-bill-meta">
-            {hasProfileInfo && (
-              <span>
-                档位：{tierText || "默认"} × {profileText}
-                {isOverridden ? "（手动）" : "（自动识别）"}
+            {(hasProfileInfo || sysTok > 0 || toolTok > 0) && (
+              <span className="kb-bill-total" title={`首轮上下文预估合计 ${totalEstimatedTok.toLocaleString()} token`}>
+                首轮上下文合计约 <b>{formatTokenBrief(totalEstimatedTok)}</b> token
               </span>
             )}
-            <span>L0 核心 {manifest.l0_tokens.toLocaleString()}/{manifest.l0_budget.toLocaleString()} tok</span>
-            <span>L1 索引 {manifest.l1_tokens.toLocaleString()}/{manifest.l1_budget.toLocaleString()} tok</span>
-            {(sysTok > 0 || hasProfileInfo) && <span>指令 ~{sysTok.toLocaleString()} tok</span>}
-            {hasProfileInfo && (
-              <span>
-                MCP：{mcpList.length ? `${mcpList.join("、")}（~${mcpTok} tok）` : "本地纯仓未挂载（0 tok）"}
+            <span>
+              项目知识 {manifest.injected_count} 篇（约 {manifest.injected_tokens.toLocaleString()}
+              {manifest.total_budget > 0 ? ` / 上限 ${manifest.total_budget.toLocaleString()}` : ""} token）
+            </span>
+            {(sysTok > 0 || hasProfileInfo) && <span>系统指令约 {sysTok.toLocaleString()} token</span>}
+            {(toolTok > 0 || hasProfileInfo) && (
+              <span>{toolTok > 0 ? `外置工具说明约 ${toolTok.toLocaleString()} token` : "未挂载外置工具（0 token）"}</span>
+            )}
+            {nonCachedActual !== null && (
+              <span className="accent">
+                本轮实测非缓存输入 {nonCachedActual.toLocaleString()} token（累计 {turnUsage!.input.toLocaleString()}，缓存命中 {turnUsage!.cached.toLocaleString()}）
               </span>
             )}
             {dedupSaved > 0 && (
               <span className="ok">
-                原生加载去重：{dedupPaths.join("、")}（省 ~{dedupSaved.toLocaleString()} tok）
+                Agent 原生已读 {dedupPaths.join("、")}，避免重复发送约 {dedupSaved.toLocaleString()} token
               </span>
             )}
-            {manifest.guardrail_count > 0 && <span>红黑榜/复盘命中 {manifest.guardrail_count} 篇</span>}
-            {manifest.l0_degraded_count > 0 && <span className="warn">L0 降级指针 {manifest.l0_degraded_count} 篇</span>}
-            {manifest.skipped_low_relevance > 0 && <span>跳过低相关 {manifest.skipped_low_relevance} 篇</span>}
+            {hasProfileInfo && (
+              <span>
+                当前策略：{profileText}
+                {isOverridden ? "（手动指定）" : "（自动识别）"}
+              </span>
+            )}
+            {manifest.guardrail_count > 0 && <span>含避坑提醒 {manifest.guardrail_count} 篇</span>}
+            {manifest.l0_degraded_count > 0 && <span className="warn">超长改为按需读取 {manifest.l0_degraded_count} 篇</span>}
             {hintText && <span className="muted">{hintText}</span>}
           </div>
 
@@ -302,12 +276,12 @@ export function KbContextBill({
                 return (
                   <div key={it.path} className={"kb-bill-row" + (isExcluded ? " is-excluded" : "")}>
                     <span className={"kb-badge " + (it.layer === "L0" ? "l0" : "l1")}>
-                      {it.layer}
+                      {it.layer === "L0" ? "核心" : "参考"}
                     </span>
                     <span className={"kb-badge " + (it.mode === "pointer_degraded" ? "warn" : "mute")}>
                       {MODE_LABEL[it.mode] ?? it.mode}
                     </span>
-                    {it.guardrail && <span className="kb-badge guard" title="故障复盘或已否决红黑榜（按相关性命中并纳入 L1 预算上限）">避坑</span>}
+                    {it.guardrail && <span className="kb-badge guard" title="故障复盘或历史踩坑提醒">避坑</span>}
                     {it.manual && <span className="kb-badge manual">手动</span>}
                     {it.stale && <span className="dot dot-w" title={ATTR_LABEL.stale} />}
                     <button
@@ -319,14 +293,14 @@ export function KbContextBill({
                       {it.title}
                     </button>
                     <code className="kb-bill-path">{it.path}</code>
-                    <span className="kb-bill-tok" title={`全文约 ${it.full_tokens.toLocaleString()} tok`}>
-                      ~{it.estimated_tokens} tok
+                    <span className="kb-bill-tok" title={`全文约 ${it.full_tokens.toLocaleString()} token`}>
+                      ~{formatTokenBrief(it.estimated_tokens)} token
                     </span>
                     {editable && onChangePrefs && !isExcluded && (
                       <button
                         type="button"
                         className="kb-bill-rm"
-                        title="从本任务知识注入中移除"
+                        title="从本任务知识中移除"
                         aria-label={`移除 ${it.title}`}
                         onClick={() => handleRemove(it.path)}
                       >
@@ -338,12 +312,12 @@ export function KbContextBill({
               })}
             </div>
           ) : (
-            <div className="muted small">当前档位首轮知识零注入（0 tok），Agent 将直接检索源码或在需要时按需读取文档。</div>
+            <div className="muted small">当前未预载知识文档，Agent 会直接看代码并在需要时自行查阅。</div>
           )}
 
           {expandedList.length > 0 && (
             <div className="kb-bill-sub">
-              <div className="kb-bill-sub-h">L2 按需展开 / 本地直读（{expandedList.length} 篇）</div>
+              <div className="kb-bill-sub-h">按需查阅（{expandedList.length} 篇）</div>
               <div className="kb-bill-chips">
                 {expandedList.map((e) => (
                   <button
@@ -354,7 +328,7 @@ export function KbContextBill({
                     onClick={() => actions.go({ kind: "docs", projectId: projectId ?? undefined, path: e.path })}
                   >
                     <span>{e.title || e.path.split("/").pop()}</span>
-                    {e.source === "local_read" ? <em>直读</em> : e.tokens ? <em>+{e.tokens} tok</em> : null}
+                    {e.source === "local_read" ? <em>直读</em> : e.tokens ? <em>+{formatTokenBrief(e.tokens)} token</em> : null}
                   </button>
                 ))}
               </div>
@@ -375,40 +349,90 @@ export function KbContextBill({
             </div>
           )}
 
-          {editable && projectId && onChangePrefs && (
-            <div className="kb-bill-add">
-              {!adding ? (
-                <button type="button" className="btn small ghost" onClick={() => setAdding(true)}>
-                  <Icon name="plus" size={12} />手动添加知识库文档…
+          {canManualAdd && adding && (
+            <div className="kb-bill-picker">
+              <div className="kb-bill-picker-bar">
+                <input
+                  className="input small"
+                  placeholder="搜索标题、路径或标签以手动加入…"
+                  value={query}
+                  autoFocus
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+                <button type="button" className="kb-bill-link-act" onClick={() => { setAdding(false); setQuery(""); }}>收起</button>
+              </div>
+              <div className="kb-bill-picker-list">
+                {allKb === null ? (
+                  <div className="muted small">加载项目知识库…</div>
+                ) : candidates.length === 0 ? (
+                  <div className="muted small">没有可添加的匹配文档</div>
+                ) : (
+                  candidates.map((c) => (
+                    <button key={c.path} type="button" className="kb-bill-pick-row" onClick={() => handleAdd(c.path)}>
+                      <Icon name="plus" size={11} />
+                      <span className="kb-bill-pick-t">{c.title}</span>
+                      <code>{c.path}</code>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {hasFooterActions && (
+            <div className="kb-bill-foot">
+              {canManualAdd ? (
+                <button
+                  type="button"
+                  className="kb-bill-link-act"
+                  onClick={() => setAdding((v) => !v)}
+                >
+                  <Icon name="plus" size={11} />
+                  {adding ? "收起文档选择" : "手动添加知识库文档"}
                 </button>
               ) : (
-                <div className="kb-bill-picker">
-                  <div className="kb-bill-picker-bar">
-                    <input
-                      className="input small"
-                      placeholder="搜索标题、路径或标签以手动加入…"
-                      value={query}
-                      autoFocus
-                      onChange={(e) => setQuery(e.target.value)}
-                    />
-                    <button type="button" className="btn small ghost" onClick={() => { setAdding(false); setQuery(""); }}>收起</button>
-                  </div>
-                  <div className="kb-bill-picker-list">
-                    {allKb === null ? (
-                      <div className="muted small">加载项目知识库…</div>
-                    ) : candidates.length === 0 ? (
-                      <div className="muted small">没有可添加的匹配文档</div>
-                    ) : (
-                      candidates.map((c) => (
-                        <button key={c.path} type="button" className="kb-bill-pick-row" onClick={() => handleAdd(c.path)}>
-                          <Icon name="plus" size={11} />
-                          <span className="kb-bill-pick-t">{c.title}</span>
-                          <code>{c.path}</code>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                </div>
+                <span />
+              )}
+              {onChangeProfile && (
+                <button
+                  type="button"
+                  className={"kb-bill-link-act kb-bill-adv-btn" + (advancedOpen ? " on" : "")}
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                >
+                  <span>高级</span>
+                  {taskProfileOverride && <i className="kb-bill-adv-dot" aria-hidden="true" />}
+                  <Icon name="chevron" size={10} className={"kb-bill-chev" + (advancedOpen ? " rot" : "")} />
+                </button>
+              )}
+            </div>
+          )}
+
+          {onChangeProfile && advancedOpen && (
+            <div className="kb-bill-adv">
+              <label className="kb-bill-adv-field">
+                <span className="kb-bill-adv-label">知识加载档位</span>
+                <select
+                  aria-label="切换上下文注入档位"
+                  value={taskProfileOverride ?? "auto"}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    onChangeProfile(v === "auto" ? null : (v as TaskProfile));
+                  }}
+                >
+                  {PROFILE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.value === "auto" && profileText ? `自动识别（当前：${profileText}）` : opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {taskProfileOverride ? (
+                <button type="button" className="kb-bill-link-act" onClick={() => onChangeProfile(null)}>
+                  恢复自动
+                </button>
+              ) : (
+                <span className="kb-bill-adv-hint">默认按任务自动识别，一般无需手动调整</span>
               )}
             </div>
           )}

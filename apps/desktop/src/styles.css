@@ -1273,30 +1273,33 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .banner.ok { background: color-mix(in srgb, var(--ok) 12%, var(--win2)); color: color-mix(in srgb, var(--ok) 80%, var(--l1)); }
 .banner.info { background: color-mix(in srgb, var(--accent) 10%, var(--win2)); color: var(--l1); }
 
-/* ---------- L0-L3 上下文账单与只读分析提示 ---------- */
-.nt-kb-wrap { padding: 4px 14px 6px; }
+/* ---------- 上下文知识摘要与详情账单 ---------- */
+.nt-kb-wrap { padding: 2px 14px 6px; }
 .turn-kb-wrap { margin: -6px 0 14px; }
-.kb-bill { border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); overflow: hidden; font-size: 12px; }
-.kb-bill.compact { background: color-mix(in srgb, var(--win2) 78%, transparent); }
-.kb-bill-head-row { display: flex; align-items: center; gap: 4px; }
-.kb-bill-head { flex: 1; min-width: 0; border: 0; background: none; padding: 6px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; text-align: left; color: var(--l2); cursor: pointer; }
+.kb-bill { border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); overflow: hidden; font-size: 12px; transition: background .15s, border-color .15s; }
+.kb-bill.compact:not(.open) { background: var(--fill); border-color: transparent; }
+.kb-bill.compact.open { background: color-mix(in srgb, var(--win2) 86%, transparent); border-color: var(--sep); }
+.kb-bill-head-row { display: flex; align-items: center; }
+.kb-bill-head { flex: 1; min-width: 0; border: 0; background: none; padding: 6px 10px; display: flex; align-items: center; gap: 6px; text-align: left; color: var(--l2); cursor: pointer; font-variant-numeric: tabular-nums; }
+.kb-bill.compact:not(.open) .kb-bill-head { padding: 5px 10px; }
 .kb-bill-head:hover { background: var(--fill); color: var(--l1); }
-.kb-bill-profile { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; padding: 2px 6px; border-radius: 999px; background: var(--fill2); border: .5px solid var(--sep); font-size: 11px; color: var(--l2); }
-.kb-bill-profile-prefix { color: var(--l3); white-space: nowrap; }
-.kb-bill-profile select { border: 0; background: transparent; color: var(--l1); font-size: 11px; font-weight: 500; cursor: pointer; outline: none; padding-right: 2px; }
-.kb-badge.tier { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-fg); }
-.kb-badge.dedup { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
-.kb-bill-meta .ok { color: var(--ok); }
-.kb-bill-title { font-weight: 500; color: var(--l1); }
-.kb-bill-stat b { font-weight: 600; color: var(--l1); font-variant-numeric: tabular-nums; }
-.kb-bill-stat.ok, .kb-bill-stat.ok b { color: var(--ok); }
-.kb-bill-stat.accent, .kb-bill-stat.accent b { color: var(--accent-fg); }
-.kb-bill-sep { color: var(--l3); }
+.kb-bill.compact:not(.open) .kb-bill-head:hover { background: var(--fill2); }
+.kb-bill-ico { color: var(--l3); flex: none; }
+.kb-bill-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--l2); }
+.kb-bill-head:hover .kb-bill-summary, .kb-bill.open .kb-bill-summary { color: var(--l1); }
+.kb-bill-tail { flex: none; font-size: 11.5px; color: var(--l2); white-space: nowrap; }
+.kb-bill-tail.accent { color: var(--accent-fg); }
+.kb-bill-toggle { flex: none; display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--l3); }
+.kb-bill-head:hover .kb-bill-toggle { color: var(--l2); }
 .kb-bill-chev { color: var(--l3); transition: transform .15s; flex: none; }
 .kb-bill-chev.rot { transform: rotate(90deg); }
-.kb-bill-body { padding: 8px 10px 10px; border-top: .5px solid var(--sep); display: flex; flex-direction: column; gap: 8px; }
-.kb-bill-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; color: var(--l2); font-variant-numeric: tabular-nums; }
+.kb-bill-body { padding: 8px 10px 9px; border-top: .5px solid var(--sep); display: flex; flex-direction: column; gap: 8px; }
+.kb-bill-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: var(--l2); font-variant-numeric: tabular-nums; }
+.kb-bill-meta .kb-bill-total { color: var(--l1); }
+.kb-bill-meta .kb-bill-total b { font-weight: 600; }
+.kb-bill-meta .ok { color: var(--ok); }
 .kb-bill-meta .warn { color: var(--warn); }
+.kb-bill-meta .accent { color: var(--accent-fg); }
 .kb-bill-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
 .kb-bill-row { display: flex; align-items: center; gap: 6px; min-height: 24px; padding: 2px 6px; border-radius: 6px; background: var(--fill); }
 .kb-bill-row.is-excluded { opacity: .5; text-decoration: line-through; }
@@ -1320,7 +1323,16 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .kb-bill-chip:hover { background: var(--fill3); }
 .kb-bill-chip em { font-style: normal; font-size: 10.5px; color: var(--l2); }
 .kb-bill-chip.excluded { cursor: default; background: var(--fill); color: var(--l2); }
-.kb-bill-add { display: flex; flex-direction: column; gap: 6px; }
+.kb-bill-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; border-top: .5px solid var(--sep); }
+.kb-bill-link-act { border: 0; background: none; padding: 2px 4px; border-radius: 5px; display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--l3); cursor: pointer; transition: color .12s, background .12s; }
+.kb-bill-link-act:hover, .kb-bill-link-act.on { color: var(--l1); background: var(--fill); }
+.kb-bill-adv-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); display: inline-block; }
+.kb-bill-adv { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 8px; border-radius: 6px; background: var(--fill); }
+.kb-bill-adv-field { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--l2); }
+.kb-bill-adv-label { white-space: nowrap; }
+.kb-bill-adv-field select { height: 24px; padding: 0 8px; border-radius: 6px; border: .5px solid var(--field-bd); background: var(--field); color: var(--l1); font-size: 11.5px; cursor: pointer; }
+.kb-bill-adv-field select:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent); outline-offset: 1px; }
+.kb-bill-adv-hint { font-size: 11px; color: var(--l3); }
 .kb-bill-picker { display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: 6px; background: var(--win); border: .5px solid var(--sep); }
 .kb-bill-picker-bar { display: flex; align-items: center; gap: 6px; }
 .kb-bill-picker-bar .input { flex: 1; height: 26px; font-size: 12px; }

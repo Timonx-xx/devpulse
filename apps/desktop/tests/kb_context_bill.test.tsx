@@ -2,13 +2,15 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { KbContextBill } from "../src/components/KbContextBill";
-import type { KnowledgeManifest, TurnUsage } from "../src/api";
+import { formatTokenBrief, KbContextBill } from "../src/components/KbContextBill";
+import { api, type KnowledgeManifest, type TurnUsage } from "../src/api";
 
 vi.mock("../src/api", () => ({
   api: { kbList: vi.fn(() => Promise.resolve([])) },
 }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+const FORBIDDEN_JARGON = /Tier-[AB]|\bL[012]\b|\bMCP\b|devpulse_kb|跳过低相关|省\s*\d+%/i;
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -25,8 +27,163 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-test("上下文账单展示档位胶囊、全口径开销、原生去重与实测非缓存输入，并支持一键改档", async () => {
+test("formatTokenBrief 格式化千级 token 为简洁 k 单位", () => {
+  expect(formatTokenBrief(0)).toBe("0");
+  expect(formatTokenBrief(480)).toBe("480");
+  expect(formatTokenBrief(1000)).toBe("1k");
+  expect(formatTokenBrief(1120)).toBe("1.1k");
+  expect(formatTokenBrief(4500)).toBe("4.5k");
+});
+
+test("有注入知识时默认仅一行大白话，无术语与数字噪音，展开才显示完整账单口径", async () => {
   const onChangeProfile = vi.fn();
+  const onChangePrefs = vi.fn();
+  const manifest: KnowledgeManifest = {
+    total_kb_entries: 721,
+    l0_count: 1,
+    l0_tokens: 680,
+    l0_degraded_count: 0,
+    l1_count: 2,
+    l1_tokens: 440,
+    guardrail_count: 1,
+    injected_count: 3,
+    injected_tokens: 1120,
+    full_corpus_tokens: 180000,
+    saved_percent: 99,
+    l0_budget: 800,
+    l1_budget: 400,
+    total_budget: 1200,
+    skipped_low_relevance: 718,
+    items: [
+      {
+        path: ".ai/AGENT_RULES.md",
+        title: "开发规范",
+        category: "rule",
+        policy: "always",
+        layer: "L0",
+        mode: "full",
+        guardrail: false,
+        manual: false,
+        stale: false,
+        estimated_tokens: 680,
+        full_tokens: 680,
+        summary: "核心开发红线",
+      },
+      {
+        path: "docs/rejected/old-cache.md",
+        title: "旧缓存方案踩坑",
+        category: "rejected",
+        policy: "on_demand",
+        layer: "L1",
+        mode: "partial_pointer",
+        guardrail: true,
+        manual: false,
+        stale: false,
+        estimated_tokens: 240,
+        full_tokens: 1200,
+        summary: "已否决方案",
+      },
+      {
+        path: "docs/arch.md",
+        title: "架构说明",
+        category: "arch",
+        policy: "on_demand",
+        layer: "L1",
+        mode: "index",
+        guardrail: false,
+        manual: false,
+        stale: false,
+        estimated_tokens: 200,
+        full_tokens: 900,
+        summary: "整体架构",
+      },
+    ],
+    agent_tier: "native_explorer",
+    task_profile: "standard_edit",
+    profile_overridden: false,
+    system_prompt_tokens: 340,
+    mcp_mounted: ["devpulse_kb"],
+    mcp_schema_tokens: 260,
+    native_dedup_paths: ["AGENTS.md"],
+    native_dedup_saved_tokens: 300,
+  };
+
+  await act(async () => {
+    root.render(
+      <KbContextBill
+        projectId="proj-1"
+        manifest={manifest}
+        editable
+        compact
+        onChangeProfile={onChangeProfile}
+        onChangePrefs={onChangePrefs}
+      />,
+    );
+  });
+
+  // 默认折叠态：仅一行大白话，不展示档位下拉、不展示任何术语或噪音
+  const collapsedText = container.textContent ?? "";
+  expect(collapsedText).toContain("已按需准备项目知识 · 约 1.1k token");
+  expect(collapsedText).not.toMatch(FORBIDDEN_JARGON);
+  expect(collapsedText).not.toContain("718");
+  expect(collapsedText).not.toContain("系统指令");
+  expect(container.querySelector("select")).toBeNull();
+  expect(container.querySelector(".kb-bill-body")).toBeNull();
+
+  // 展开详情：显示完整账单口径与文档清单，但档位下拉仍隐藏在「高级」内
+  const headBtn = container.querySelector<HTMLButtonElement>(".kb-bill-head")!;
+  await act(async () => {
+    headBtn.click();
+  });
+
+  const expandedText = container.textContent ?? "";
+  expect(expandedText).toContain("首轮上下文合计约 1.7k token");
+  expect(expandedText).toContain("项目知识 3 篇（约 1,120 / 上限 1,200 token）");
+  expect(expandedText).toContain("系统指令约 340 token");
+  expect(expandedText).toContain("外置工具说明约 260 token");
+  expect(expandedText).toContain("Agent 原生已读 AGENTS.md，避免重复发送约 300 token");
+  expect(expandedText).toContain("当前策略：常规改码（自动识别）");
+  expect(expandedText).toContain("开发规范");
+  expect(expandedText).toContain("核心");
+  expect(expandedText).toContain("参考");
+  expect(expandedText).not.toMatch(FORBIDDEN_JARGON);
+  expect(expandedText).not.toContain("718");
+  expect(container.querySelector("select")).toBeNull();
+
+  // 点击「高级」小入口才出现档位下拉，并支持手动改档
+  const advBtn = container.querySelector<HTMLButtonElement>(".kb-bill-adv-btn")!;
+  expect(advBtn.textContent).toContain("高级");
+  await act(async () => {
+    advBtn.click();
+  });
+
+  const select = container.querySelector<HTMLSelectElement>("select")!;
+  expect(select).toBeTruthy();
+  expect(select.value).toBe("auto");
+  await act(async () => {
+    select.value = "locate";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(onChangeProfile).toHaveBeenCalledWith("locate");
+});
+
+test("零注入时显示「未预载知识，Agent 需要时自己查」，支持高级恢复自动与手动添加知识库文档", async () => {
+  const onChangeProfile = vi.fn();
+  const onChangePrefs = vi.fn();
+  vi.mocked(api.kbList).mockResolvedValueOnce([
+    {
+      path: "docs/guide.md",
+      title: "部署指南",
+      category: "sop",
+      policy: "on_demand",
+      tags: ["deploy"],
+      stale: false,
+      summary: "上线步骤",
+      updated_at: 0,
+      tokens: 320,
+    } as never,
+  ]);
+
   const manifest: KnowledgeManifest = {
     total_kb_entries: 120,
     l0_count: 0,
@@ -46,7 +203,7 @@ test("上下文账单展示档位胶囊、全口径开销、原生去重与实�
     items: [],
     agent_tier: "native_explorer",
     task_profile: "locate",
-    profile_overridden: false,
+    profile_overridden: true,
     system_prompt_tokens: 340,
     mcp_mounted: [],
     mcp_schema_tokens: 0,
@@ -70,33 +227,56 @@ test("上下文账单展示档位胶囊、全口径开销、原生去重与实�
       <KbContextBill
         projectId="proj-1"
         manifest={manifest}
+        editable
+        compact
+        taskProfileOverride="locate"
         onChangeProfile={onChangeProfile}
+        onChangePrefs={onChangePrefs}
         turnUsage={turnUsage}
       />,
     );
   });
 
-  // 即便 0 篇注入（极简定位档），依然展示完整全口径账单
-  expect(container.textContent).toContain("知识 L0+L1 约 0 tok");
-  expect(container.textContent).toContain("指令/MCP 约 340 tok");
-  expect(container.textContent).toContain("原生去重省 480 tok");
-  expect(container.textContent).toContain("实测非缓存 4,500 tok");
+  const collapsedText = container.textContent ?? "";
+  expect(collapsedText).toContain("未预载知识，Agent 需要时自己查");
+  expect(collapsedText).toContain("实耗约 4.5k token");
+  expect(collapsedText).toContain("手动·只读定位");
+  expect(collapsedText).not.toMatch(FORBIDDEN_JARGON);
 
-  // 切换改档胶囊触发回调
-  const select = container.querySelector("select")!;
-  expect(select).toBeTruthy();
-  expect(select.value).toBe("auto");
+  // 展开详情：可见零注入说明、未挂载外置工具、本轮实测输入
   await act(async () => {
-    select.value = "standard_edit";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
+    container.querySelector<HTMLButtonElement>(".kb-bill-head")!.click();
   });
-  expect(onChangeProfile).toHaveBeenCalledWith("standard_edit");
+  const expandedText = container.textContent ?? "";
+  expect(expandedText).toContain("未挂载外置工具（0 token）");
+  expect(expandedText).toContain(".ai/AGENT_RULES.md");
+  expect(expandedText).toContain("本轮实测非缓存输入 4,500 token");
+  expect(expandedText).not.toMatch(FORBIDDEN_JARGON);
 
-  // 展开明细可见 MCP 未挂载与原生去重路径
-  const headBtn = container.querySelector<HTMLButtonElement>(".kb-bill-head")!;
+  // 高级面板内支持一键恢复自动
   await act(async () => {
-    headBtn.click();
+    container.querySelector<HTMLButtonElement>(".kb-bill-adv-btn")!.click();
   });
-  expect(container.textContent).toContain("本地纯仓未挂载（0 tok）");
-  expect(container.textContent).toContain(".ai/AGENT_RULES.md");
+  const resetBtn = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("恢复自动"))!;
+  expect(resetBtn).toBeTruthy();
+  await act(async () => {
+    resetBtn.click();
+  });
+  expect(onChangeProfile).toHaveBeenCalledWith(null);
+
+  // 弱化的「手动添加知识库文档」入口保留可用
+  const addBtn = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("手动添加知识库文档"))!;
+  expect(addBtn).toBeTruthy();
+  await act(async () => {
+    addBtn.click();
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  const pickRow = container.querySelector<HTMLButtonElement>(".kb-bill-pick-row")!;
+  expect(pickRow.textContent).toContain("部署指南");
+  await act(async () => {
+    pickRow.click();
+  });
+  expect(onChangePrefs).toHaveBeenCalledWith(["docs/guide.md"], []);
 });
