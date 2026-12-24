@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use crate::agents::DriverKind;
 use crate::engine::RuntimeMode;
-use crate::env::{isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
+use crate::env::{ProcessTreeGuard, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
 #[derive(Debug, Clone)]
 pub struct StreamCliRequest {
@@ -249,6 +249,7 @@ pub async fn run_turn(
             };
         }
     };
+    let mut pg_guard = ProcessTreeGuard::new(child.id());
 
     // 将 prompt 通过 stdin 写入，规避命令行长度限制与特殊字符转义问题
     if let Some(mut stdin) = child.stdin.take() {
@@ -260,6 +261,7 @@ pub async fn run_turn(
         Some(s) => s,
         None => {
             kill_process_tree(&mut child).await;
+            pg_guard.disarm();
             return StreamCliOutcome {
                 session_id: None,
                 final_text: None,
@@ -295,7 +297,11 @@ pub async fn run_turn(
         tokio::select! {
             _ = &mut cancel_rx => {
                 interrupted = true;
+                if let Some(ref h) = stderr_handle {
+                    h.abort();
+                }
                 kill_process_tree(&mut child).await;
+                pg_guard.disarm();
                 break;
             }
             line_res = lines.next_line() => {
@@ -330,10 +336,33 @@ pub async fn run_turn(
         }
     }
 
-    let status = child.wait().await.ok();
-    let stderr_text = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default().trim().to_string(),
-        None => String::new(),
+    drop(lines);
+    let status = if interrupted {
+        None
+    } else {
+        let st = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+        if st.is_none() {
+            kill_process_tree(&mut child).await;
+        }
+        pg_guard.disarm();
+        st
+    };
+    let stderr_text = if interrupted {
+        String::new()
+    } else {
+        match stderr_handle {
+            Some(h) => tokio::time::timeout(std::time::Duration::from_secs(2), h)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            None => String::new(),
+        }
     };
 
     if final_text.is_none() && !plain_buf.trim().is_empty() {

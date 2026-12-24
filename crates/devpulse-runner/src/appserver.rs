@@ -18,7 +18,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::codex::CodexBinary;
-use crate::env::{isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
+use crate::env::{ProcessTreeGuard, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
@@ -62,6 +62,7 @@ pub struct AppServer {
     next_id: AtomicI64,
     pending: Pending,
     child: Mutex<Child>,
+    process_guard: StdMutex<ProcessTreeGuard>,
 }
 
 /// `codex app-server` 启动附加选项（用于注入可选 MCP 插件配置与子进程环境变量）。
@@ -120,6 +121,7 @@ impl AppServer {
         quiet_tokio(&mut cmd);
         isolate_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(RpcError::Spawn)?;
+        let child_pid = child.id();
         let stdin = child.stdin.take().ok_or(RpcError::Closed)?;
         let stdout = child.stdout.take().ok_or(RpcError::Closed)?;
         let (tx, rx) = mpsc::unbounded_channel();
@@ -129,6 +131,7 @@ impl AppServer {
             next_id: AtomicI64::new(1),
             pending: pending.clone(),
             child: Mutex::new(child),
+            process_guard: StdMutex::new(ProcessTreeGuard::new(child_pid)),
         });
 
         let weak = Arc::downgrade(&server);
@@ -239,6 +242,7 @@ impl AppServer {
     pub async fn shutdown(&self) {
         let mut child = self.child.lock().await;
         kill_process_tree(&mut child).await;
+        self.process_guard.lock().unwrap_or_else(|e| e.into_inner()).disarm();
     }
 }
 

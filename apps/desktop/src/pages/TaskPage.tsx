@@ -48,6 +48,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const [splitAdvice, setSplitAdvice] = useState<CommitSplitAdvice | null>(null);
   const [splitCommitOpen, setSplitCommitOpen] = useState(false);
   const [splitCheckNonce, setSplitCheckNonce] = useState(0);
+  const [switchReq, setSwitchReq] = useState<{ agentId: string; prompt?: string; seq: number } | null>(null);
   useEffect(() => { api.appInfo().then((i) => setDeviceId(i.device_id)).catch(() => {}); }, []);
 
   useEffect(() => {
@@ -370,6 +371,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 onCompact={handleCompact}
                 onOpenSplitCommit={canGitWorkspace && !foreign ? () => setSplitCommitOpen(true) : undefined}
                 compacting={compacting}
+                onSwitchAgent={(nextAgentId, retryPrompt) => {
+                  setSwitchReq((prev) => ({ agentId: nextAgentId, prompt: retryPrompt, seq: (prev?.seq ?? 0) + 1 }));
+                  toast("已切换 Agent", `已切换为 ${agentDisplayName(nextAgentId, agents)}，点击发送即可在同一工作区继续`, "info");
+                }}
                 live={live}
                 usage={detail.usage.find((u) => u.turn_id === t.id)}
               />
@@ -379,7 +384,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             {!foreign && detail.turns.length === 0 && <div className="empty"><span className="shimmer">准备工作区…</span></div>}
           </div>
         </div>
-        {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} inAnalysisPhase={inAnalysisPhase} />}
+        {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} inAnalysisPhase={inAnalysisPhase} switchReq={switchReq} />}
       </div>
       {panel === "info" && <SessionInfo detail={detail} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
       {panel === "changes" && !foreign && (
@@ -541,6 +546,7 @@ function TurnView({
   onCompact,
   onOpenSplitCommit,
   compacting,
+  onSwitchAgent,
   live,
   usage,
 }: {
@@ -558,6 +564,7 @@ function TurnView({
   onCompact: () => void;
   onOpenSplitCommit?: () => void;
   compacting: boolean;
+  onSwitchAgent?: (agentId: string, retryPrompt?: string) => void;
   live: ReturnType<typeof liveOf>;
 }) {
   const hasUser = items.some((i) => i.kind === "user_message");
@@ -606,6 +613,7 @@ function TurnView({
             onCompact={onCompact}
             onOpenSplitCommit={onOpenSplitCommit}
             compacting={compacting}
+            onSwitchAgent={onSwitchAgent ? (aid) => onSwitchAgent(aid, turn.prompt) : undefined}
             usage={usage}
           />
         ),
@@ -757,6 +765,7 @@ function ItemView({
   onCompact,
   onOpenSplitCommit,
   compacting,
+  onSwitchAgent,
   usage,
 }: {
   item: TurnItem;
@@ -774,6 +783,7 @@ function ItemView({
   onCompact: () => void;
   onOpenSplitCommit?: () => void;
   compacting: boolean;
+  onSwitchAgent?: (agentId: string) => void;
   usage?: TurnUsage;
 }) {
   const p = item.payload;
@@ -880,6 +890,54 @@ function ItemView({
               <button className="btn small primary" onClick={onOpenSplitCommit}>
                 按模块拆分提交…
               </button>
+            )}
+          </div>
+        );
+      }
+      if (p.type === "quota_exhausted") {
+        const suggested: { id: string; name: string }[] = Array.isArray(p.suggestedAgents) ? p.suggestedAgents : [];
+        return (
+          <div className="banner warn quota-exhausted-card" role="alert" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Icon name="alert" size={15} />
+              <strong>{p.headline || `${p.agentName || p.agent || "当前 Agent"} 额度已耗尽`}</strong>
+              {p.resetHint && <span className="pill">{p.resetHint}</span>}
+            </div>
+            <div className="small">
+              {p.detail || "当前 Agent 触发用量或频率上限，建议切换其他 Agent 在同一工作区继续，已修改的代码与对话历史保持不变。"}
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+              {suggested.map((ag) => (
+                <button
+                  key={ag.id}
+                  type="button"
+                  className="btn small primary"
+                  disabled={running || !onSwitchAgent}
+                  onClick={() => onSwitchAgent?.(ag.id)}
+                >
+                  切换为 {ag.name} 继续
+                </button>
+              ))}
+              <button
+                type="button"
+                className={"btn small" + (suggested.length === 0 ? " primary" : "")}
+                onClick={() => actions.go({ kind: "settings", pane: "engine" })}
+              >
+                {suggested.length === 0 ? "去启用其他 Agent" : "管理 Agent"}
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => actions.go({ kind: "overview" })}
+              >
+                查看额度
+              </button>
+            </div>
+            {p.rawError && (
+              <details className="small muted">
+                <summary style={{ cursor: "pointer" }}>查看原始报错</summary>
+                <pre className="out" style={{ marginTop: 4 }}>{p.rawError}</pre>
+              </details>
             )}
           </div>
         );
@@ -1004,7 +1062,7 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   );
 }
 
-function Composer({ taskId, sessionEngine, running, inAnalysisPhase }: { taskId: string; sessionEngine: string; running: boolean; inAnalysisPhase: boolean }) {
+function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }: { taskId: string; sessionEngine: string; running: boolean; inAnalysisPhase: boolean; switchReq?: { agentId: string; prompt?: string; seq: number } | null }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [keepReadOnly, setKeepReadOnly] = useState(inAnalysisPhase);
@@ -1020,6 +1078,7 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase }: { taskId:
   });
   const att = useAttachments();
   const dock = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     setKeepReadOnly(inAnalysisPhase);
@@ -1033,6 +1092,20 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase }: { taskId:
       effort: cfg?.default_effort ?? (sessionEngine === "codex" ? settings?.effort ?? null : null),
     });
   }, [taskId, sessionEngine]);
+
+  useEffect(() => {
+    if (!switchReq) return;
+    setAgentId(switchReq.agentId);
+    const cfg = agents.find((a) => a.id === switchReq.agentId);
+    setModelChoice({
+      model: cfg?.default_model ?? (switchReq.agentId === "codex" ? settings?.model ?? null : null),
+      effort: cfg?.default_effort ?? (switchReq.agentId === "codex" ? settings?.effort ?? null : null),
+    });
+    if (switchReq.prompt && !text.trim()) {
+      setText(switchReq.prompt);
+    }
+    inputRef.current?.focus();
+  }, [switchReq?.seq]);
 
   // 输入框悬浮在对话之上：把实时高度写给滚动区做底部留白
   useLayoutEffect(() => {
@@ -1095,6 +1168,7 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase }: { taskId:
       <div className={"cmp glass" + (att.over ? " over" : "")}>
         <AttachStrip list={att.list} onRemove={att.remove} />
         <textarea
+          ref={inputRef}
           onPaste={att.onPaste}
           value={text}
           placeholder={running ? "运行中：输入纠偏指令，Enter 发送（不打断当前回合）" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求，Enter 发送，Shift+Enter 换行"}

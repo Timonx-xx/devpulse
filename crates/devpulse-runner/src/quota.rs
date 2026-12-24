@@ -442,6 +442,132 @@ pub fn sort_cards(cards: &mut [AgentQuotaCard]) {
     cards.sort_by_key(|c| c.windows.iter().map(|w| w.left_percent).min().unwrap_or(101));
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SuggestedAgent {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QuotaExhaustedInfo {
+    pub current_agent: String,
+    pub current_agent_name: String,
+    pub headline: String,
+    pub detail: String,
+    pub reset_hint: Option<String>,
+    pub raw_error: String,
+}
+
+fn extract_reset_hint(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    for needle in ["resets at ", "reset at ", "try again in ", "retry after ", "retry-after:", "重置时间", "恢复时间"] {
+        if let Some(pos) = lower.find(needle) {
+            let slice = raw.get(pos..).unwrap_or("");
+            let snippet: String = slice
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            if !snippet.is_empty() {
+                return Some(snippet);
+            }
+        }
+    }
+    None
+}
+
+/// 识别各 Agent（Codex / Claude / Antigravity / Gemini / Grok / OpenCode / ACP）因额度耗尽或触及用量上限导致的失败。
+/// 注意避免把普通代码报错（如行号含 429、变量名含 limit）误判为额度耗尽。
+pub fn detect_quota_exhaustion(agent_id: &str, agent_name: &str, err_msg: &str) -> Option<QuotaExhaustedInfo> {
+    let trimmed = err_msg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    const STRONG_PATTERNS: &[&str] = &[
+        "usage_limit_reached",
+        "rate_limit_exceeded",
+        "rate_limit_reached",
+        "insufficient_quota",
+        "quota_exceeded",
+        "quota exceeded",
+        "exceeded your current quota",
+        "resource_exhausted",
+        "hit your usage limit",
+        "hit your limit",
+        "usage cap reached",
+        "credit balance is too low",
+        "insufficient credits",
+        "credits exhausted",
+        "out of extra usage",
+        "billing hard limit",
+        "too many requests",
+        "ratelimitexceeded",
+        "额度已用完",
+        "额度耗尽",
+        "额度已耗尽",
+        "额度不足",
+        "配额已用尽",
+        "配额不足",
+        "达到用量上限",
+        "用量上限",
+        "触发限流",
+    ];
+
+    let is_strong = STRONG_PATTERNS.iter().any(|p| lower.contains(p));
+    let has_http_429_token = [
+        "http 429",
+        "http/1.1 429",
+        "http/2 429",
+        "status 429",
+        "status: 429",
+        "status=429",
+        "status_code: 429",
+        "statuscode 429",
+        "code 429",
+        "code: 429",
+        "error 429",
+        "429 too many",
+        "429 rate",
+        "429 resource",
+        "429 quota",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    let is_http_429 = has_http_429_token
+        || (lower.contains("429") && (lower.contains("rate") || lower.contains("quota") || lower.contains("too many")))
+        || (lower.contains("rate limit")
+            && (lower.contains("exceed") || lower.contains("reach") || lower.contains("hit") || lower.contains("limit")))
+        || (lower.contains("usage limit")
+            && (lower.contains("exceed") || lower.contains("reach") || lower.contains("hit") || lower.contains("reset")));
+
+    if !is_strong && !is_http_429 {
+        return None;
+    }
+
+    let display_name = if agent_name.trim().is_empty() { agent_id } else { agent_name.trim() };
+    let reset_hint = extract_reset_hint(trimmed);
+    let headline = format!("{display_name} 额度已耗尽（触发用量或频率上限）");
+    let detail = match &reset_hint {
+        Some(h) => format!("{display_name} 当前无法继续执行（{h}），建议切换其他 Agent 或更换模型继续。"),
+        None => format!("{display_name} 当前无法继续执行，建议切换其他已启用的 Agent 或更换模型继续。"),
+    };
+    let raw_error: String = trimmed.chars().take(400).collect();
+
+    Some(QuotaExhaustedInfo {
+        current_agent: agent_id.to_string(),
+        current_agent_name: display_name.to_string(),
+        headline,
+        detail,
+        reset_hint,
+        raw_error,
+    })
+}
+
 /// 无额外依赖解析 RFC 3339 UTC/偏移时间戳（如 `2026-12-28T09:43:40Z`）为毫秒 Unix 时间戳。
 pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let s = s.trim();
@@ -621,5 +747,26 @@ mod tests {
         assert_eq!(cards[0].agent, "codex");
         assert_eq!(cards[1].agent, "antigravity");
         assert_eq!(cards[2].agent, "grok");
+    }
+
+    #[test]
+    fn detects_quota_exhaustion_across_agents_without_false_positives() {
+        let codex = detect_quota_exhaustion("codex", "Codex", "You have hit your usage limit. Resets at 2026-12-25 09:00").unwrap();
+        assert_eq!(codex.current_agent, "codex");
+        assert!(codex.headline.contains("Codex") && codex.headline.contains("额度已耗尽"));
+        assert!(codex.reset_hint.as_deref().unwrap_or("").contains("Resets at"));
+
+        let claude = detect_quota_exhaustion("claude", "Claude Code", "API Error: credit balance is too low to access the Anthropic API").unwrap();
+        assert!(claude.headline.contains("Claude Code"));
+
+        let agy = detect_quota_exhaustion("antigravity", "Antigravity", "HTTP status 429: RESOURCE_EXHAUSTED quota exceeded").unwrap();
+        assert!(agy.headline.contains("Antigravity"));
+
+        let zh = detect_quota_exhaustion("grok", "Grok", "请求失败：当前账号额度已用完，请稍后再试").unwrap();
+        assert!(zh.headline.contains("Grok"));
+
+        // 普通编译错误（含行号 429 或普通报错）不应误判为额度耗尽
+        assert!(detect_quota_exhaustion("codex", "Codex", "error[E0308]: src/main.rs:429: mismatched types").is_none());
+        assert!(detect_quota_exhaustion("claude", "Claude Code", "command exited with code 1: cargo test failed").is_none());
     }
 }

@@ -2499,6 +2499,7 @@ impl Engine {
 
             let was_cancelled = finished_turn.as_ref().is_some_and(|at| at.cancel_requested)
                 || lock(&engine.rt).interrupt_requested.contains(&task_id);
+            let settled_here = finished_turn.is_some();
             if let Some(at) = finished_turn {
                 if !at.reasoning_text.trim().is_empty()
                     && let Ok(Some(it)) = lock(&engine.store).append_item(
@@ -2571,6 +2572,9 @@ impl Engine {
             }
 
             engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+            if !settled_here {
+                return;
+            }
             if was_cancelled {
                 let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Interrupted, None);
             } else {
@@ -2853,13 +2857,25 @@ impl Engine {
                         if let Some(at) = lock(&h_loop.active_turn).take() {
                             lock(&me.rt).active_tasks.remove(&h_loop.task_id);
                             me.task_exit_notify.notify_waiters();
-                            let _ = me.finish_turn(
-                                &h_loop.task_id,
-                                &h_loop.session_id,
-                                &at.turn_id,
-                                TurnStatus::Failed,
-                                Some(("agent_crashed", "ACP Agent 进程意外退出")),
-                            );
+                            let cancelled = at.cancel_requested
+                                || lock(&me.rt).interrupt_requested.contains(&h_loop.task_id);
+                            if cancelled {
+                                let _ = me.finish_turn(
+                                    &h_loop.task_id,
+                                    &h_loop.session_id,
+                                    &at.turn_id,
+                                    TurnStatus::Interrupted,
+                                    Some(("cancel_force_killed", "已强制清理未响应取消的 Agent 进程")),
+                                );
+                            } else {
+                                let _ = me.finish_turn(
+                                    &h_loop.task_id,
+                                    &h_loop.session_id,
+                                    &at.turn_id,
+                                    TurnStatus::Failed,
+                                    Some(("agent_crashed", "ACP Agent 进程意外退出")),
+                                );
+                            }
                         }
                         break;
                     }
@@ -4255,6 +4271,10 @@ impl Engine {
     }
 
     pub async fn interrupt(self: &Arc<Self>, task_id: &str) -> Result<()> {
+        self.interrupt_with_grace(task_id, Duration::from_secs(2)).await
+    }
+
+    pub(crate) async fn interrupt_with_grace(self: &Arc<Self>, task_id: &str, grace: Duration) -> Result<()> {
         lock(&self.rt).interrupt_requested.insert(task_id.to_string());
         // 先回复并清理该任务挂起的全部审批，避免 ACP / Codex 进程卡死在等待回包上。
         self.cancel_pending_approvals(task_id).await;
@@ -4265,18 +4285,71 @@ impl Engine {
             return Ok(());
         }
         let session = lock(&self.store).current_session(task_id)?;
-        // 2) ACP 会话
+        // 2) ACP 会话：先发 session/cancel 优雅取消，超时未退出则强制回收整棵子进程树并结算回合
         if let Some(acp_h) = self.acp_sessions.lock().await.get(&session.id).cloned() {
-            if let Some(at) = lock(&acp_h.active_turn).as_mut() {
-                at.cancel_requested = true;
-            }
+            let active_turn_id = {
+                let mut at_slot = lock(&acp_h.active_turn);
+                if let Some(at) = at_slot.as_mut() {
+                    at.cancel_requested = true;
+                    Some(at.turn_id.clone())
+                } else {
+                    None
+                }
+            };
             let _ = acp_h
                 .client
                 .notify("session/cancel", json!({"sessionId": acp_h.acp_session_id}))
                 .await;
+            if let Some(turn_id) = active_turn_id {
+                let engine = self.clone();
+                let task_id_owned = task_id.to_string();
+                let sess_id_owned = session.id.clone();
+                let handle_bg = acp_h.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(grace).await;
+                    let still_same_turn = lock(&handle_bg.active_turn)
+                        .as_ref()
+                        .is_some_and(|at| at.turn_id == turn_id);
+                    if !still_same_turn {
+                        return;
+                    }
+                    // 先原子认领 active_turn 结算权，再强杀 ACP 及其所有派生孙进程，避免 Exited 回调竞态改写为 Failed
+                    let cleared = {
+                        let mut at_slot = lock(&handle_bg.active_turn);
+                        if at_slot.as_ref().is_some_and(|at| at.turn_id == turn_id) {
+                            at_slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if cleared.is_none() {
+                        return;
+                    }
+                    let removed = {
+                        let mut map = engine.acp_sessions.lock().await;
+                        if map.get(&sess_id_owned).is_some_and(|cur| Arc::ptr_eq(cur, &handle_bg)) {
+                            map.remove(&sess_id_owned)
+                        } else {
+                            None
+                        }
+                    };
+                    if removed.is_some() {
+                        handle_bg.client.shutdown().await;
+                    }
+                    lock(&engine.rt).active_tasks.remove(&task_id_owned);
+                    engine.task_exit_notify.notify_waiters();
+                    let _ = engine.finish_turn(
+                        &task_id_owned,
+                        &sess_id_owned,
+                        &turn_id,
+                        TurnStatus::Interrupted,
+                        Some(("cancel_force_killed", "Agent 未响应取消，已强制清理残留进程")),
+                    );
+                });
+            }
             return Ok(());
         }
-        // 3) Codex 原生线程
+        // 3) Codex 原生线程：限超时发送 turn/interrupt；失败或超时后兜底结算，并在无其他活跃线程时回收卡死的 app-server 进程树
         let Some(tid) = session.engine_thread_id.clone() else { return Ok(()) };
         let (active, pending) = {
             let mut rt = lock(&self.rt);
@@ -4285,9 +4358,62 @@ impl Engine {
                 None => (None, None),
             }
         };
-        if let Some((engine_turn, _)) = active {
+        if let Some((engine_turn, local_turn_id)) = active {
             let server = self.server().await?;
-            server.request("turn/interrupt", json!({"threadId": tid, "turnId": engine_turn})).await?;
+            let rpc_res = server
+                .request_timeout(
+                    "turn/interrupt",
+                    json!({"threadId": tid, "turnId": engine_turn}),
+                    Duration::from_secs(5),
+                )
+                .await;
+            let engine = self.clone();
+            let task_id_owned = task_id.to_string();
+            let sess_id_owned = session.id.clone();
+            let tid_owned = tid.clone();
+            let wait_dur = if rpc_res.is_err() { Duration::from_millis(0) } else { grace.max(Duration::from_secs(3)) };
+            tokio::spawn(async move {
+                if !wait_dur.is_zero() {
+                    tokio::time::sleep(wait_dur).await;
+                }
+                let still_stuck = {
+                    let mut rt = lock(&engine.rt);
+                    let matched = rt
+                        .threads
+                        .get(&tid_owned)
+                        .and_then(|t| t.active.as_ref())
+                        .is_some_and(|(_, lt)| lt == &local_turn_id);
+                    if matched {
+                        if let Some(t) = rt.threads.get_mut(&tid_owned) {
+                            t.active = None;
+                            t.pending_turn = None;
+                        }
+                    }
+                    matched
+                };
+                if still_stuck {
+                    // 若当前无其他 Codex 活跃回合或问答线程，回收卡死的 app-server 进程树，避免残留子进程
+                    let can_recycle_server = {
+                        let rt = lock(&engine.rt);
+                        rt.qa_threads.is_empty()
+                            && !rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some())
+                    };
+                    if can_recycle_server {
+                        let srv = engine.server.lock().await.take();
+                        if let Some(s) = srv {
+                            s.shutdown().await;
+                        }
+                        lock(&engine.rt).threads.clear();
+                    }
+                    let _ = engine.finish_turn(
+                        &task_id_owned,
+                        &sess_id_owned,
+                        &local_turn_id,
+                        TurnStatus::Interrupted,
+                        Some(("cancel_force_killed", "Agent 未响应取消，已强制清理残留进程")),
+                    );
+                }
+            });
         } else if let Some(local_turn_id) = pending {
             // 回合尚未收到引擎 turnId 就被手动停止，直接结算为已停止
             let _ = self.finish_turn(task_id, &session.id, &local_turn_id, TurnStatus::Interrupted, None);
@@ -5020,6 +5146,39 @@ impl Engine {
         }
     }
 
+    fn suggest_alternative_agents(&self, current_agent_id: &str) -> Vec<quota::SuggestedAgent> {
+        let now = ids::now_ms();
+        let configs = {
+            let s = lock(&self.store);
+            agents::load_configs(&s)
+        };
+        let observed = lock(&self.rt).observed_limits.clone();
+        let mut healthy = Vec::new();
+        let mut fallback = Vec::new();
+        for cfg in configs {
+            if !cfg.enabled || cfg.id.eq_ignore_ascii_case(current_agent_id) {
+                continue;
+            }
+            let exhausted = observed.get(&cfg.id).is_some_and(|(wins, _)| {
+                !wins.is_empty()
+                    && wins
+                        .iter()
+                        .any(|w| w.used_percent >= 99.5 && w.resets_at.is_none_or(|ts| ts > now))
+            });
+            let item = quota::SuggestedAgent {
+                id: cfg.id,
+                name: cfg.name,
+            };
+            if exhausted {
+                fallback.push(item);
+            } else {
+                healthy.push(item);
+            }
+        }
+        healthy.extend(fallback);
+        healthy
+    }
+
     fn finish_turn(&self, task_id: &str, session_id: &str, turn_id: &str, status: TurnStatus, failure: Option<(&str, &str)>) -> Result<()> {
         let (was_readonly, forced_stop, guardrail_pause) = {
             let mut rt = lock(&self.rt);
@@ -5038,10 +5197,74 @@ impl Engine {
         } else {
             status
         };
-        let effective_failure = match (&guardrail_pause, failure) {
+        let raw_failure = match (&guardrail_pause, failure) {
             (Some((fk, fm)), _) => Some((fk.as_str(), fm.as_str())),
             (None, f) => f,
         };
+
+        // 识别 Agent 额度耗尽 / 触及用量上限：归类为 quota_exhausted、生成明确切换建议并写入步骤流提示卡
+        let mut quota_notice: Option<(quota::QuotaExhaustedInfo, Vec<quota::SuggestedAgent>, String)> = None;
+        if effective_status == TurnStatus::Failed
+            && let Some((_, fm)) = raw_failure
+        {
+            let (agent_id, agent_name) = {
+                let s = lock(&self.store);
+                let eng = s
+                    .sessions_of(task_id)
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|x| x.id == session_id))
+                    .map(|x| x.engine)
+                    .unwrap_or_else(|| DEFAULT_ENGINE.to_string());
+                let name = agents::resolve_config(&s, &eng)
+                    .map(|c| c.name)
+                    .unwrap_or_else(|| eng.clone());
+                (eng, name)
+            };
+            if let Some(qinfo) = quota::detect_quota_exhaustion(&agent_id, &agent_name, fm) {
+                let suggested = self.suggest_alternative_agents(&agent_id);
+                let readable_msg = if suggested.is_empty() {
+                    format!(
+                        "{}，建议在「设置 → Agent」启用其他 Agent 或更换模型后继续",
+                        qinfo.headline
+                    )
+                } else {
+                    let names: Vec<&str> = suggested.iter().take(3).map(|a| a.name.as_str()).collect();
+                    format!(
+                        "{}，建议切换为 {} 继续（工作区与上下文保持不变）",
+                        qinfo.headline,
+                        names.join(" / ")
+                    )
+                };
+                quota_notice = Some((qinfo, suggested, readable_msg));
+            }
+        }
+
+        let effective_failure = match (&quota_notice, raw_failure) {
+            (Some((_, _, msg)), _) => Some(("quota_exhausted", msg.as_str())),
+            (None, f) => f,
+        };
+
+        if let Some((ref qinfo, ref suggested, ref readable_msg)) = quota_notice {
+            let payload = json!({
+                "type": "quota_exhausted",
+                "agent": qinfo.current_agent,
+                "agentName": qinfo.current_agent_name,
+                "headline": qinfo.headline,
+                "detail": qinfo.detail,
+                "message": readable_msg,
+                "resetHint": qinfo.reset_hint,
+                "rawError": qinfo.raw_error,
+                "suggestedAgents": suggested,
+            });
+            if let Ok(Some(item)) = lock(&self.store).append_item(turn_id, ItemKind::Notice, None, &payload) {
+                self.emit(EngineEvent::ItemAppended {
+                    task_id: task_id.into(),
+                    item,
+                });
+            }
+            self.emit(EngineEvent::QuotaChanged);
+        }
+
         let turn = lock(&self.store).finish_turn(turn_id, effective_status, effective_failure)?;
         let session = lock(&self.store).set_session_status(session_id, SessionStatus::Idle)?;
         let task_status = match effective_status {
@@ -5093,6 +5316,7 @@ impl Engine {
         let (title, level) = match effective_status {
             TurnStatus::Completed if was_readonly => ("分析完成 · 待确认执行", "info"),
             TurnStatus::Completed => ("任务完成", "success"),
+            TurnStatus::Failed if quota_notice.is_some() => ("Agent 额度已耗尽 · 建议切换", "warn"),
             TurnStatus::Failed => ("任务失败", "error"),
             TurnStatus::Interrupted if guardrail_pause.is_some() => ("已暂停 · 等待你确认", "warn"),
             _ => ("任务已停止", "info"),
@@ -7053,6 +7277,179 @@ elif "MODE_RO_LIMIT" in prompt:
         let oc_instr = engine.instructions_for_agent(None, Some(&oc_cfg), None);
         assert!(oc_instr.contains("Co-authored-by: OpenCode Studio <opencode-team@devpulse.local>"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupt_force_kills_unresponsive_acp_process_tree_including_grandchild() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dp-acp-cancel-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("stub-hung-acp.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+pid_file = {pid_file:?}
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "hung"}}}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "acp-hung-1"}}}}), flush=True)
+    elif m == "session/prompt":
+        p = subprocess.Popen(["sleep", "30"])
+        with open(pid_file, "w") as f:
+            f.write(str(p.pid))
+        # 故意忽略 session/cancel 一直挂起
+        time.sleep(30)
+"#,
+                pid_file = pid_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&script, perm).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(|_| {}));
+        engine
+            .agents_save(AgentConfig {
+                id: "hung-acp".into(),
+                name: "Hung ACP".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::Acp,
+                explorer_tier: None,
+                command: Some(script.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: None,
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+
+        let detail = engine
+            .create_task(
+                NewTask {
+                    scratch: true,
+                    engine: Some("hung-acp".into()),
+                    ..Default::default()
+                },
+                DispatchInput::from("挂起测试".to_string()),
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..100 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let gpid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(!gpid.is_empty(), "mock ACP 应已派生 sleep 孙进程");
+
+        // 触发取消（宽限 120ms），验证即使 Agent 忽略 session/cancel 也会强杀整个进程树并结算回合
+        engine
+            .interrupt_with_grace(&detail.task.id, Duration::from_millis(120))
+            .await
+            .unwrap();
+
+        for _ in 0..80 {
+            if !engine.has_active_turns() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(!engine.has_active_turns(), "强制清理后任务不应再处于活跃状态");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &gpid])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "取消任务后残留孙进程 {gpid} 必须被彻底回收");
+
+        let after = lock(&store).task_detail(&detail.task.id).unwrap();
+        assert_eq!(after.turns[0].status, TurnStatus::Interrupted);
+        assert_eq!(after.task.status, TaskStatus::Stopped);
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finish_turn_marks_quota_exhausted_and_suggests_alternative_agents() {
+        let dir = std::env::temp_dir().join(format!("dp-quota-hint-{}", ids::new_id()));
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_buf = events.clone();
+        let engine = Engine::new(
+            store.clone(),
+            dir.clone(),
+            Arc::new(move |ev| lock(&ev_buf).push(ev)),
+        );
+
+        // 启用另一个备选 Agent（claude）
+        engine.agents_toggle("claude", true).unwrap();
+
+        let d = lock(&store)
+            .create_task(&NewTask {
+                scratch: true,
+                engine: Some("codex".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let sid = d.sessions[0].id.clone();
+        let t1 = lock(&store).start_turn(&sid, TurnIntent::Start, "实现登录").unwrap();
+
+        engine
+            .finish_turn(
+                &d.task.id,
+                &sid,
+                &t1.id,
+                TurnStatus::Failed,
+                Some(("engine_error", "HTTP 429 usage_limit_reached: You have hit your usage limit. Resets at 23:00")),
+            )
+            .unwrap();
+
+        let after = lock(&store).task_detail(&d.task.id).unwrap();
+        assert_eq!(after.turns[0].status, TurnStatus::Failed);
+        assert_eq!(after.turns[0].failure_kind.as_deref(), Some("quota_exhausted"));
+        let fmsg = after.turns[0].failure_message.as_deref().unwrap_or("");
+        assert!(fmsg.contains("额度已耗尽") && fmsg.contains("建议切换"), "fmsg={fmsg}");
+
+        let notice = after
+            .items
+            .iter()
+            .find(|i| i.kind == ItemKind::Notice && i.payload["type"] == "quota_exhausted")
+            .expect("应追加 quota_exhausted 提示卡片");
+        assert_eq!(notice.payload["agent"], "codex");
+        assert!(notice.payload["resetHint"].as_str().unwrap_or("").contains("Resets at"));
+        let suggested = notice.payload["suggestedAgents"].as_array().unwrap();
+        assert!(
+            suggested.iter().any(|a| a["id"] == "claude"),
+            "应推荐其他已启用的备选 Agent（claude），实际：{suggested:?}"
+        );
+        assert!(
+            !suggested.iter().any(|a| a["id"] == "codex"),
+            "不应推荐已耗尽的当前 Agent"
+        );
+        assert!(
+            lock(&events)
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Notify { title, .. } if title.contains("额度已耗尽"))),
+            "应触发额度耗尽系统通知"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

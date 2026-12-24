@@ -49,19 +49,103 @@ pub fn isolate_process_group(cmd: &mut tokio::process::Command) -> &mut tokio::p
     cmd
 }
 
+/// 同步回收指定 PID 及其派生出的整棵子进程树（用于 `Drop` 守卫与取消兜底，绝不留下残留孙进程）。
+pub fn kill_pid_tree_sync(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{pid}");
+        let pid_s = pid.to_string();
+        // 先按父 PID 清理可能另建进程组的直接子进程（避免父进程先退出导致子进程孤儿化）
+        let _ = std::process::Command::new("pkill")
+            .args(["-9", "-P", &pid_s])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // 使用 POSIX `-s <SIG> -- -<pgid>` 语法，兼容 macOS(BSD) 与 Linux(util-linux/procps)
+        for args in [
+            ["-s", "TERM", "--", pgid.as_str()],
+            ["-s", "KILL", "--", pgid.as_str()],
+            ["-s", "KILL", "--", pid_s.as_str()],
+        ] {
+            let _ = std::process::Command::new("kill")
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut killer = std::process::Command::new("taskkill");
+        killer
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        quiet_std(&mut killer);
+        let _ = killer.status();
+    }
+}
+
+/// RAII 进程树回收守卫：即使异步任务被取消或提前 drop，也会同步终止整个进程组/进程树。
+#[derive(Debug, Default)]
+pub struct ProcessTreeGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessTreeGuard {
+    pub fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_pid_tree_sync(pid);
+        }
+    }
+}
+
 /// 终止子进程及其派生出的整棵子进程树，避免中断或删除任务后残留孙进程。
 pub async fn kill_process_tree(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         #[cfg(unix)]
         {
             let pgid = format!("-{pid}");
-            let _ = tokio::process::Command::new("kill")
-                .args(["-9", &pgid])
+            let pid_s = pid.to_string();
+            let _ = tokio::process::Command::new("pkill")
+                .args(["-9", "-P", &pid_s])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
                 .await;
+            for args in [
+                ["-s", "KILL", "--", pgid.as_str()],
+                ["-s", "KILL", "--", pid_s.as_str()],
+            ] {
+                let _ = tokio::process::Command::new("kill")
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
         }
         #[cfg(windows)]
         {
@@ -76,7 +160,7 @@ pub async fn kill_process_tree(child: &mut tokio::process::Child) {
         }
     }
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -358,6 +442,52 @@ mod tests {
         assert_eq!(found, Some(fake));
         let missing = find_tool_with_extras(&["nonexistent-xyz-agent"], &[], Some("/no/such/agent/bin"));
         assert!(missing.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_tree_guard_kills_grandchild_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dp-guard-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("gc.pid");
+        let script = dir.join("spawn.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 30 &\necho $! > {:?}\nwait\n", pid_file.to_string_lossy()),
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&script, perm).unwrap();
+
+        let mut cmd = tokio::process::Command::new(&script);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        isolate_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let guard = ProcessTreeGuard::new(child.id());
+
+        for _ in 0..50 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let gpid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(!gpid.is_empty());
+
+        // 模拟调用方未显式 shutdown 直接 drop 守卫
+        drop(guard);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &gpid])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "ProcessTreeGuard drop 后孙进程 {gpid} 必须已被终止");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

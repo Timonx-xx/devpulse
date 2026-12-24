@@ -23,7 +23,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::catalog::ModelInfo;
-use crate::env::{isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
+use crate::env::{ProcessTreeGuard, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -74,6 +74,7 @@ pub struct AcpClient {
     pending: Pending,
     inbound_tx: mpsc::UnboundedSender<AcpInbound>,
     child: Mutex<Child>,
+    process_guard: StdMutex<ProcessTreeGuard>,
     pub init: Value,
 }
 
@@ -100,6 +101,7 @@ impl AcpClient {
         quiet_tokio(&mut cmd);
         isolate_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(AcpError::Spawn)?;
+        let child_pid = child.id();
         let stdin = child.stdin.take().ok_or(AcpError::Closed)?;
         let stdout = child.stdout.take().ok_or(AcpError::Closed)?;
         let (tx, rx) = mpsc::unbounded_channel();
@@ -111,6 +113,7 @@ impl AcpClient {
             pending: pending.clone(),
             inbound_tx: tx.clone(),
             child: Mutex::new(child),
+            process_guard: StdMutex::new(ProcessTreeGuard::new(child_pid)),
             init: Value::Null,
         });
 
@@ -239,9 +242,14 @@ impl AcpClient {
         self.write(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})).await
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.process_guard.lock().unwrap_or_else(|e| e.into_inner()).pid()
+    }
+
     pub async fn shutdown(&self) {
         let mut child = self.child.lock().await;
         kill_process_tree(&mut child).await;
+        self.process_guard.lock().unwrap_or_else(|e| e.into_inner()).disarm();
     }
 
     pub fn supports_http_mcp(&self) -> bool {
