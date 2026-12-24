@@ -711,6 +711,16 @@ pub async fn report_result(
         if target_uid != user.id {
             return Err(ApiError(StatusCode::FORBIDDEN, "无权更新他人派活任务".into()));
         }
+        // 迟到或重试的回报不能改写终态、清掉停止动作或重新生成确认按钮。
+        let current: String = tx.query_row("SELECT status FROM feishu_dispatches WHERE id=?1", [&id], |r| r.get(0))?;
+        if current == "queued" {
+            return Err(ApiError(StatusCode::CONFLICT, "请先领取派活任务再回报结果".into()));
+        }
+        if matches!(current.as_str(), "cancelled" | "completed" | "failed" | "interrupted")
+            || (current == "awaiting_confirm" && is_analysis_done)
+        {
+            return Ok(Json(json!({"ok":true, "ignored":current})));
+        }
         let open_id: String = tx
             .query_row("SELECT open_id FROM feishu_member_bindings WHERE user_id=?1", [&user.id], |r| r.get(0))
             .optional()?
@@ -1459,7 +1469,10 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
     if existing_decision.is_some() {
         return Some(card_callback_response("info", "该审批已完成，无需重复点击", None));
     }
-    if !authorized_open_id.is_empty() && authorized_open_id != action.operator_open_id {
+    if authorized_open_id.is_empty() || authorized_open_id != action.operator_open_id
+        || !lookup_bound_member_with_role(&hub.db(), &action.operator_open_id)
+            .ok().flatten().is_some_and(|(uid, _, _)| uid == target_uid)
+    {
         return Some(card_callback_response("warning", "仅任务执行成员本人可审批", None));
     }
 
@@ -1604,7 +1617,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
     )) = row
     else {
         let msg = "该卡片操作已过期或已处理，请刷新状态或重新发起".to_string();
-        eprintln!("[devpulse-hub] 卡片回调未命中令牌 token={} open_id={}", action.token, action.operator_open_id);
+        eprintln!("[devpulse-hub] 卡片回调未命中令牌");
         return Some(card_callback_response("warning", &msg, None));
     };
 
@@ -1612,30 +1625,18 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         return Some(card_callback_response("info", "该操作已完成，无需重复点击", None));
     }
 
-    // 鉴权：
-    // - 「开始执行」仅任务执行成员本人可点（未绑定 open_id 时放行）
-    // - 「停止 / 取消」允许任务执行成员、原派活发起人或团队管理员点击
-    let (actor_uid, actor_name, is_team_admin) = {
-        let db = hub.db();
-        lookup_bound_member_with_role(&db, &action.operator_open_id)
-            .ok()
-            .flatten()
-            .map(|(uid, name, role)| (uid, name, role == "admin"))
-            .unwrap_or_else(|| {
-                (
-                    target_uid.clone(),
-                    action.operator_name.clone().unwrap_or_else(|| "飞书成员".into()),
-                    false,
-                )
-            })
+    // 旧卡片只能由仍有效的绑定操作，不能在解绑后把点击者当成执行人。
+    let Some((actor_uid, actor_name, role)) = lookup_bound_member_with_role(&hub.db(), &action.operator_open_id)
+        .ok().flatten() else {
+        return Some(card_callback_response("warning", "请先绑定有效的团队成员账号", None));
     };
-
+    let is_target = actor_uid == target_uid && authorized_open_id == action.operator_open_id;
     if is_execute {
-        if !authorized_open_id.is_empty() && authorized_open_id != action.operator_open_id {
+        if !is_target {
             return Some(card_callback_response("warning", "仅任务执行成员本人可确认执行", None));
         }
     } else {
-        let is_target = authorized_open_id.is_empty() || authorized_open_id == action.operator_open_id;
+        let is_team_admin = role == "admin";
         let is_sender = sender_open_id.as_deref().is_some_and(|s| !s.is_empty() && s == action.operator_open_id);
         if !is_target && !is_sender && !is_team_admin {
             return Some(card_callback_response(
@@ -2187,6 +2188,7 @@ mod tests {
             )
             .unwrap();
 
+        hub.db().execute("UPDATE feishu_dispatch_approvals SET authorized_open_id='' WHERE approval_id='ap_1'", []).unwrap();
         let outsider_click = handle_hub_card_action(
             &hub,
             &api,
@@ -2203,6 +2205,7 @@ mod tests {
         .unwrap();
         assert!(outsider_click["toast"]["content"].as_str().unwrap().contains("仅任务执行成员本人"));
 
+        hub.db().execute("UPDATE feishu_dispatch_approvals SET authorized_open_id='ou_bob' WHERE approval_id='ap_1'", []).unwrap();
         let bob_click = handle_hub_card_action(
             &hub,
             &api,
@@ -2463,6 +2466,19 @@ mod tests {
         assert_eq!(exec_d["mode"], "execute");
         let exec_did = exec_d["id"].as_str().unwrap().to_string();
 
+        let premature = report_result(
+            State(hub.clone()), admin_h.clone(), Path(exec_did.clone()),
+            Json(DispatchResultReq {
+                status: "completed".into(), task_id: None, task_title: None,
+                project_name: None, branch: None, agent: None, summary: String::new(),
+            }),
+        ).await.unwrap_err();
+        assert_eq!(premature.0, StatusCode::CONFLICT);
+        let _ = claim_dispatch(
+            State(hub.clone()), admin_h.clone(), Path(exec_did.clone()),
+            Json(ClaimDispatchReq { device: Some("mac-admin".into()), ..Default::default() }),
+        ).await.unwrap();
+
         // 5. 手动停止回传 status="interrupted" -> Hub 状态为 interrupted（非 completed）
         let _ = report_result(
             State(hub.clone()),
@@ -2643,6 +2659,16 @@ mod tests {
         assert_eq!(resp["card"]["data"]["header"]["template"], "grey");
         assert!(resp["card"]["data"]["header"]["title"]["content"].as_str().unwrap().starts_with("任务已取消"));
         assert_eq!(resp["card"]["data"]["body"]["elements"].as_array().unwrap().len(), 1, "停止后按钮应全部移除");
+
+        let late = report_result(
+            State(hub.clone()), bob_h.clone(), Path(did.clone()),
+            Json(DispatchResultReq {
+                status: "analysis_ready".into(), task_id: Some("task_bob_stop_1".into()),
+                task_title: None, project_name: None, branch: None, agent: None,
+                summary: "迟到分析".into(),
+            }),
+        ).await.unwrap();
+        assert_eq!(late["ignored"], "cancelled");
 
         let disp_status: String = hub
             .db()

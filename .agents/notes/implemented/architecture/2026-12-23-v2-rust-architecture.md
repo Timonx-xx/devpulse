@@ -58,6 +58,11 @@ date: 2026-12-23
 - 桌面壳：Tauri 2，命令层见 `apps/desktop/src-tauri/src/lib.rs`；引擎事件经 `dp-event` 推给 UI；窗口失焦时发系统通知。
   hub 访问经 Rust 侧 reqwest(rustls) 代理（避免 webview 混合内容/CORS），路径限制 `/api/` 前缀。
 
+## 团队策略和派活回调
+- 桌面端通过 `PUT /api/projects/{id}` 更新偏离策略，通过 `PUT /api/team` 更新钩子策略。仅当 Hub 回显值与请求一致时提示成功。
+- 团队飞书审批和执行确认要求当前有效的执行人绑定与发卡身份一致。停止允许仍有绑定的执行人、发起人和管理员。桌面端领取成功后才能上报结果，终态忽略迟到回报。
+- Grafana 变更服务地址时须重新提供令牌或显式清除原令牌。
+
 ## 飞书文档绑定契约（个人版先行、团队版预留）
 - 领域与本地存储：`devpulse-core::feishu` + 迁移 `0004`/`0005`（`feishu_bindings` 含 `tables_json`、`feishu_items` 含 `table_id`/`table_name`，均为本机表，不写 `change_log`，不随 GitHub 同步外传）。
 - 桌面 Hub 令牌按 space_id 写入系统凭据库（Windows Credential Manager、macOS Keychain、Linux Secret Service），凭据内绑定中心地址。启动时迁移 SQLite 和旧飞书保险箱中的令牌，校验后清理旧值，系统库不可用时不回退写盘。
@@ -75,7 +80,7 @@ date: 2026-12-23
 - 导出是**结构化白名单**，不做自由文本脱敏：提示词、回复、failure_message、remote_url、路径、自定义分支一律不出本机；任务标题**默认不共享**，仅当本地 `meta["sync_share_task_titles"] = "1"` 时携带限长清洗后的 `title` 字段（`#[serde(default, skip_serializing_if = "Option::is_none")]` 向下兼容）。仓库只传归一化地址（忽略协议、用户名、默认端口、`.git`、尾斜杠与大小写）的 UUIDv5（`repo_key`）。
 - 布局 `devices/<设备ID>/{device.json,log/<首seq>.jsonl}`，每台设备只写自己的目录。记录 `seq` = 来源设备 `change_log.seq`，可选附带 `base_rev`/`base_origin` 以区分顺延更新与并发分支。
 - **三方行级/字段级冲突合并**：同实体不同字段（行）并发改动基于 `sync_bases` 自动合并并写回 `change_log` 传播；同字段（行）并发冲突按 `(已删除, rev, origin_device)` 收敛暂态值，同时将本机与远端双版本持久化至 `sync_conflicts`，由用户在设置页选择保留本机、采用远端或逐字段合并（`sync_resolve_conflict`）。会话/回合保持单写者，任务只能由执行设备删除。
-- **跨设备同仓项目识别合并**：两设备各自登记同一仓库（`repo_key` 一致）时，按不可变全序键 `(created_at, id)` 确定性选定规范项目，迁移检出路径、任务、飞书绑定与 PDS 启用项并写入 `sync_project_aliases`，后续任务引用自动改挂至规范项目。
+- **跨设备同仓项目识别合并**：两设备各自登记同一仓库（`repo_key` 一致）时，按不可变全序键 `(created_at, id)` 确定性选定规范项目，迁移检出路径、任务、飞书绑定及条目、需求批次及条目、偏离报告与 PDS/Grafana 启用项并写入 `sync_project_aliases`，后续任务引用自动改挂至规范项目。
 - **同步仓历史压缩**：提交数满 200 且距上次压缩 ≥ 24h 自动触发（亦支持 `sync_compact_now` 手动触发），用 `git commit-tree` 将窗口之前旧提交 squash 为单一根提交并逐条重放保留最近 50 条提交，强校验树对象一致后以 `--force-with-lease` 原子推送，并发写入时自动让步；其他设备经 `fetch + hard reset` 透明适配。
 - 推送进度以远端自己日志的末条 seq 为真相（`sync_peers.push_cursor` 仅作展示）；拉取游标按设备存于 `sync_peers.pull_cursor`(JSON)，与导入同事务。格式不兼容时递增 `SYNC_FORMAT`，旧客户端跳过该设备目录。仓库地址仅允许 github.com 两种规范写法，推送与压缩前匿名探测，公开仓拒绝。
 

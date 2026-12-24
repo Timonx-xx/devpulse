@@ -144,11 +144,11 @@ pub struct GrafanaConfigView {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 pub struct SaveGrafanaConfig {
     pub enabled: Option<bool>,
     pub url: Option<String>,
-    /// 传入非空字符串时写入系统凭据库；传 None 或空串时保留已有令牌（除非 `clear_token: true`）。
+    /// 传入非空字符串时写入系统凭据库；地址不变且传 None 或空串时保留已有令牌（除非 `clear_token: true`）。
     pub token: Option<String>,
     #[serde(default)]
     pub clear_token: bool,
@@ -334,6 +334,11 @@ impl GrafanaService {
             }
         }
 
+        if creds_dirty && creds.has_token() && !req.clear_token
+            && req.token.as_deref().is_none_or(|t| t.trim().is_empty())
+        {
+            return Err("Grafana 地址已更改，请重新输入新地址的只读令牌，或先清除旧令牌".into());
+        }
         if req.clear_token {
             if !creds.token.is_empty() {
                 creds.token.clear();
@@ -806,6 +811,13 @@ mod tests {
         assert!(saved.enabled);
         assert_eq!(saved.url, "https://grafana.internal");
         assert!(saved.token_configured);
+
+        for url in ["https://other.internal", "", "http://grafana.internal"] {
+            assert!(svc.save_config(SaveGrafanaConfig {
+                url: Some(url.into()), ..Default::default()
+            }).is_err());
+            assert_eq!(svc.config_view().url, saved.url);
+        }
 
         // SQLite meta 中绝不能出现地址或只读令牌明文
         let raw_meta = store.lock().unwrap().meta_get(META_GRAFANA_CONFIG).unwrap().unwrap();

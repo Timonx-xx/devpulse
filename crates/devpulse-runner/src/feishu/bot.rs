@@ -1547,7 +1547,7 @@ impl FeishuBotService {
             let mut rt = self.lock_rt();
             let Some(item) = rt.approval_tokens.get(&action.token) else {
                 let msg = "该卡片操作已过期或已处理，请刷新状态或重新发起".to_string();
-                eprintln!("[devpulse-runner] 卡片回调未命中令牌 token={}", action.token);
+                eprintln!("[devpulse-runner] 卡片回调未命中令牌");
                 return Some(card_callback_response("warning", &msg, None));
             };
             // 严格鉴权：审批仅允许应用主人点击

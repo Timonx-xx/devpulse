@@ -313,6 +313,11 @@ impl HubClient {
         let base = normalize(url)?;
         let m = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| "非法方法")?;
         let mut req = self.http.request(m, format!("{base}{path}")).bearer_auth(token);
+        let hook_update = body.as_ref().and_then(|v| v["require_commit_hook"].as_bool())
+            .filter(|_| path == "/api/team" && method.eq_ignore_ascii_case("PUT"));
+        let drift_update = body.as_ref().and_then(|v| v["drift_policy"].as_str())
+            .filter(|_| path.starts_with("/api/projects/") && method.eq_ignore_ascii_case("PUT"))
+            .map(str::to_owned);
         if let Some(mut b) = body {
             sanitize_payload(&mut b);
             req = req.json(&b);
@@ -321,7 +326,24 @@ impl HubClient {
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(EXPIRED.into());
         }
-        parse(response).await
+        let status = response.status();
+        if hook_update.is_some() && matches!(status.as_u16(), 404 | 405 | 422) {
+            return Err(format!("团队中心不支持提交钩子策略，请管理员升级 Hub 后重试（HTTP {status}）"));
+        }
+        if (path.contains("/requirements/") || path.ends_with("/feishu-doc-preview"))
+            && matches!(status.as_u16(), 404 | 405)
+        {
+            let detail = parse(response).await.unwrap_err();
+            return Err(format!("{detail}。请确认项目和需求仍存在，旧版 Hub 请先升级以支持需求拆解"));
+        }
+        let value = parse(response).await?;
+        if drift_update.is_some_and(|policy| value["project"]["drift_policy"] != policy) {
+            return Err("团队中心未确认偏离策略，请管理员升级 Hub 后重试".into());
+        }
+        if hook_update.is_some_and(|enabled| value["require_commit_hook"] != enabled) {
+            return Err("团队中心未确认钩子策略，请管理员升级 Hub 后重试".into());
+        }
+        Ok(value)
     }
 
     /// 从指定团队中心拉取当前成员有权限的项目列表，并同步至本地该团队空间（自动匹配本机已有 Git 检出）。
@@ -1670,7 +1692,7 @@ impl HubDispatchBridge {
             let resolved_proj = match resolved_proj {
                 Ok(p) => p,
                 Err(err_msg) => {
-                    let _ = self
+                    let claim = self
                         .hub
                         .request(
                             url,
@@ -1680,6 +1702,10 @@ impl HubDispatchBridge {
                             Some(json!({ "device": device_id, "task_title": title_preview })),
                         )
                         .await;
+                    if claim.is_err() {
+                        self.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&inflight_key);
+                        continue;
+                    }
                     let _ = self
                         .hub
                         .request(
@@ -1855,6 +1881,30 @@ fn describe_hub_approval(payload: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or("请求执行敏感操作");
         format!("请求额外权限：{summary}")
+    }
+}
+
+#[tokio::test]
+async fn old_hub_never_confirms_unsupported_policy_or_dispatch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let hub = HubClient::new(Arc::new(SecretVault::new(&std::env::temp_dir())));
+    for (path, body, response) in [
+        ("/api/team", json!({"require_commit_hook":true}), "422 Unprocessable Entity"),
+        ("/api/projects/p", json!({"drift_policy":"block"}), "200 OK"),
+        ("/api/projects/p/requirements/dispatch", json!({}), "404 Not Found"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            sock.read(&mut buf).await.unwrap();
+            let reply = format!("HTTP/1.1 {response}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let method = if path.ends_with("dispatch") { "POST" } else { "PUT" };
+        let (result, _) = tokio::join!(hub.request(&url, "test", method, path, Some(body)), server);
+        assert!(result.unwrap_err().contains("升级"));
     }
 }
 

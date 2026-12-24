@@ -3513,17 +3513,19 @@ mod tests {
         assert_eq!(err_mem.0, StatusCode::FORBIDDEN);
 
         // 管理员设为强制阻断 -> 200 且列表下发一致
-        let updated = projects::update_project(
-            State(h.clone()),
-            admin.clone(),
-            Path(pid.clone()),
-            Json(projects::UpdateProjectReq {
-                drift_policy: Some("block".into()),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = app(h.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let response = reqwest::Client::new()
+            .put(format!("http://{addr}/api/projects/{pid}"))
+            .headers(admin.clone())
+            .json(&json!({"drift_policy":"block"}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let updated: Value = response.json().await.unwrap();
+        server.abort();
+        let _ = server.await;
         assert_eq!(updated["project"]["drift_policy"], "block");
 
         let listed = projects::list_projects(

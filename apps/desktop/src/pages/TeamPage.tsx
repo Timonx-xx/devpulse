@@ -1171,7 +1171,7 @@ function TeamHome({
                                   const nextPolicy = hp.drift_policy === "block" ? "warn_confirm" : "block";
                                   try {
                                     await api.hub(
-                                      "PATCH",
+                                      "PUT",
                                       `/api/projects/${hp.id}`,
                                       { drift_policy: nextPolicy },
                                       spaceId,
