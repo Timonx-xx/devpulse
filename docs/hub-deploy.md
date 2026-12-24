@@ -201,3 +201,30 @@ Hub 启动时会自动对旧版 `hub.db` 执行无损兼容补列（如 `capsule
 2. 启动新版时，已有库跨 schema 版本会在首条迁移前通过 SQLite Backup API 写入同目录 `hub.db.pre-v版本-毫秒.bak`，包含已提交 WAL。备份失败停止启动。迁移报错自动恢复并退出。检查启动日志中的路径和回滚结果。已回滚可直接换回旧镜像。
 3. 进程异常中断或自动恢复失败时，先停止所有实例并另存故障卷。选择本次升级前的备份，用 `sqlite3 "$BACKUP" 'PRAGMA integrity_check;'` 确认返回 ok。新建空数据卷，复制该文件为 hub.db，恢复配套的 .hub-secret.key（权限 0600）及其他配置并保持服务账号属主。不要混入故障库的 -wal、-shm。也可直接恢复完整冷备卷。
 4. 挂载恢复卷并启动匹配的旧镜像。验证 /api/health 的 team_id、管理员登录、项目和飞书配置，再开放写入。恢复会丢弃备份之后的写入。备份含敏感数据，限制访问，验收后按保留策略清理。
+
+## 7. 团队全员完整加密副本与一键重建 Hub（Schema v4 · R0–R3）
+
+自 Schema `v4` 起，Hub 内置全员完整加密快照、三级信封分级解密（L1 公开授权数据 / L2 盲化私有项目与双人私密胶囊 / L3 `SealedHubVault` 飞书密钥与 Hub 权威延续根）、签名事件因果哈希链与空白 Hub 一键灾备重建能力（详见 [docs/plan-team-replica-recovery.md](plan-team-replica-recovery.md)）。
+
+### 7.1 Hub 迁移与部署顺序（强制先升级 Hub、再升级桌面端）
+
+1. **停服冷备原数据卷**：升级前停止旧 `devpulse-hub` 实例，完整备份 `/data` 目录（同时含 `hub.db`、`-wal`、`-shm` 与 `.hub-secret.key`）。
+2. **先部署新版 Hub（Schema v3 → v4 自动备份迁移）**：
+   - 启动新版 `devpulse-hub` 时，`upgrade.rs` 检测到 `PRAGMA user_version < 4` 会先通过 SQLite Backup API 在同目录生成 `hub.db.pre-v4-<ms>.bak`（Unix `0600`），再幂等追加 `replica_*` 全部新表（零改动既有业务表与飞书配置）；若任一迁移步骤报错将自动回滚至备份并退出。
+   - 验证 `GET /api/health` 返回 `ok: true`、`initialized: true` 且 `team_id` 与升级前一致。
+3. **再分批升级桌面端与初始化灾备根**：
+   - 未升级旧客户端继续兼容原有协议读写；新版客户端登录后自动通过 `POST /api/replica/devices/register` 上报本机 `(Ed25519, X25519)` 设备公钥（私钥锁入 OS Keychain）。
+   - 首位管理员在本地内存生成灾备根、分发 `M-of-N` Shamir 托管分片（<=5 人默认 `2-of-3`，>=6 人默认 `3-of-5`）并离线存档 256-bit 恢复主口令救援卡（`dp-recovery-v1:...`，强制 `Argon2id >= 256 MiB`），随后密封 L3 `SealedHubVault`（`POST /api/replica/vault`）并触发首次全量快照构建（`POST /api/replica/snapshot/build`）。
+   - 全体成员客户端随后经 `GET /api/replica/snapshot`、`POST /api/replica/handshake` 与 SSE `replica.stream_updated` 静默维护本机零明文加密副本（`<data_dir>/team-replicas/<team_id>/`，默认 1 GiB 软配额 / 85% 水位修剪 180 天前已淘汰中间修订）。
+
+### 7.2 整机损毁一键满血重建顺序
+
+1. 在全新空数据卷启动空白 `devpulse-hub` 容器，确认 `GET /api/recovery/status` 返回 `recovery_open: true`。
+2. 任意幸存成员（普通成员亦可）导出本机完整加密快照并完成四层完整性签名预检；经法定人数 `M-of-N` 分片或 256-bit 恢复主口令解封 L3 `SealedHubVault` 并验证管理员内层签名。
+3. 依次调用 `POST /api/recovery/init`（恢复 `.hub-secret.key` 与飞书配置、签发 `TeamEpochCertificate(epoch+1)` 并退役旧 Hub 签名子钥）→ `POST /api/recovery/import-blobs` → `POST /api/recovery/import-events` → `POST /api/recovery/finalize`（永久锁定恢复入口、自动重连飞书长连接并签发 `dp-rebind://...`）。
+4. 其余成员凭 `dp-rebind://...` 验签接入并通过 `/api/auth/device-{challenge,verify}` 免密归队、自动补推离线签名事件并合并 DAG；若原旧服务器意外复活，向其推送 `POST /api/replica/fencing-check` 使其立即进入 `fenced_readonly` 自锁防脑裂。
+
+### 7.3 两类离职运维动作
+
+- **普通成员离职**：调用 `POST /api/replica/offboard/rotate`（`was_admin_or_custodian: false`），推进 `team_epoch + 1` 并向在线端下发签名吊销回执执行本地钥匙串清空与副本密码学粉碎，无需改动飞书后台。
+- **管理员或持片骨干离职**：调用 `POST /api/replica/offboard/rotate`（`was_admin_or_custodian: true`），推进 `team_epoch + 1` 与 `recovery_gen + 1` 并退役旧 Hub 签名子钥，随后按返回的核销清单前往飞书开放平台重置 `App Secret` 与 `Encrypt Key` 并重封新版 `SealedHubVault`。

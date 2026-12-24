@@ -33,7 +33,8 @@
 - Agent 版本与一键升级：「设置 → Agent」自动扫描本机已安装 Agent 的当前版本、并发查询上游最新版本与更新状态，并按本机实际安装方式（npm / pnpm / bun / Homebrew / uv / pip / CLI 自更新）支持一键升级与升级日志查看。
 - 内置提示词：git 规范 + 文档规范 + 工作方式，派活时注入（可在设置追加团队规范）。
 
-- 多设备：可选用 GitHub 私有仓异步同步任务状态（不含标题与会话内容），见 [github-sync.md](github-sync.md)。
+- 多设备：可选用 GitHub 私有仓异步同步任务状态（一期）或启用共用加密 CAS 底座的二期加密同步（支持 Git 私有密文仓与团队 Hub 盲中继双通道，远端与 Hub 均零明文可见），见 [github-sync.md](github-sync.md)。
+- 团队灾备与全员完整加密副本：团队模式支持全员静默同步三级信封完整加密快照（L1 授权数据 / L2 盲化私有项目与私密胶囊 / L3 `SealedHubVault` 飞书密钥与 Hub 权威延续根）、签名事件因果哈希链与离线 DAG 无损合并、Shamir `M-of-N` 法定人数或 256-bit 恢复主口令一键满血重建空白 Hub 及老设备免密挑战归队，见 [hub-deploy.md](hub-deploy.md) 与 [plan-team-replica-recovery.md](plan-team-replica-recovery.md)。
 
 ## 本地运行
 ```bash

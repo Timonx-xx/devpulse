@@ -74,3 +74,9 @@ git ls-remote git@github.com:<owner>/devpulse-sync.git
 ## 停用与清理
 - “停用”只删除本机的同步缓存和游标，不动远端，也不删除已同步的状态。
 - 如需彻底清空远端，可直接删除仓库并重建同名私有仓。
+
+## 多设备同步二期（共用加密 CAS 底座 · 零明文）
+- 与团队完整加密副本共用 `devpulse-core::replica` 纯 Rust 密码学与双哈希 CAS 内核（`PersonalSyncKey` + `XChaCha20-Poly1305` + `SignedReplicaEvent`）：
+  - **私有 Git 密文仓通道（`v2-replica/`）**：加密同步任务标题、个人本机草稿胶囊、跨机提示词/规则片段与已完成任务结论摘要，远端仓全程零明文，并向下兼容读取同仓一期 `devices/<id>/log/*.jsonl`（`SYNC_FORMAT=1`）。
+  - **团队 Hub 盲中继通道（`/api/replica/personal/{push,pull}`）**：已连接团队 Hub 的用户可直接借 Hub 盲中继同步个人空间，数据由本人 `PersonalSyncKey` 端到端加密，Hub 服务器与团队管理员均 `0` 明文可见且按账号严格隔离。
+- 仍恪守核心红线：会话只在执行设备本机运行，绝不上传代码仓本体、会话全文或本机绝对路径。

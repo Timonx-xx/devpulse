@@ -1,6 +1,11 @@
 # 变更记录
 
 ## 0.2.0（v2-rust，未发布）
+- 团队全员完整加密副本、分级信封解密、签名哈希链与一键重建 Hub（R0–R3）：
+  - **R0（完整加密快照三级信封生成分发校验）**：`devpulse-core` 新增纯 Rust 跨平台密码学原语（Ed25519/X25519/XChaCha20-Poly1305/HKDF/HMAC/Argon2id/JCS）、幂次桶填充双哈希 CAS、L1/L2/L3 三级信封、`SealedHubVault`（Sign-then-Encrypt + AAD）、`SnapshotBundleManifest`、四层完整性签名验真流水线、L0 反模式排除护栏与零明文 `LocalReplicaStore`；Hub 升级至 Schema v4（升级前自动物理备份 `hub.db.pre-v4-*.bak`）并新增 `/api/replica/{devices/register,keys,vault,snapshot/build,snapshot}`。
+  - **R1（Shamir 法定人数 / 恢复主口令解封 L3 与一键重建 Hub）**：落地 GF(2^8) Shamir `M-of-N` 门限分片与托管端到端加密信封、256-bit CSPRNG 恢复主口令卡（强制 `Argon2id >= 256 MiB` 拒绝低熵弱口令）、`TeamEpochCertificate` 证书链、`dp-rebind://` 签名重绑口令与防回滚棘轮；Hub 新增空白实例专用 `/api/recovery/{status,init,import-blobs,import-events,finalize}`（原子恢复 `.hub-secret.key` 与飞书配置、签发 `epoch+1` 并退役旧 Hub 签名子钥、finalize 后永久锁定）、老设备 Ed25519 免密挑战归队 `/api/auth/device-{challenge,verify}`、防脑裂自锁围栏 `/api/replica/fencing-check` 与两类离职轮换核销 `/api/replica/offboard/rotate`。
+  - **R2（签名事件日志哈希链增量同步与离线 DAG 合并）**：实现 `SignedReplicaEvent`（外置 `hub_receipt` 保障离线子链补推零改写）、`hub_bridge` 硬作用域白名单、因果 Merkle-DAG 确定性全序合并与撤权优先隔离审计、手动文档 LCA 整行三方合并、并发乐观认领 `merge_note` 楼层收敛与 `#H-pending-*` 正式号别名映射；Hub 新增 `/api/replica/{handshake,events,events/push,blobs/fetch,blobs/upload,state-manifest}` 与零业务字段盲化 SSE 事件 `replica.stream_updated`；桌面端补齐 `Online/Degraded/Rebinding` 三态与 `pending_signed_outbox`。
+  - **R3（多设备同步二期共用底座、容量修剪与整机销毁演练门禁）**：抽离 `ReplicaTransport` 与 `PersonalSyncEngine`，个人多设备二期复用同一加密 CAS 内核支持 Git 私有密文仓（兼容读取一期 `SYNC_FORMAT=1`）与 Hub 盲中继 `/api/replica/personal/{push,pull}`（Hub 与管理员零明文可见）；落地 1 GiB 软配额 / 85% 水位 / 180 天已淘汰中间修订修剪器；固化五幕「Hub 整机销毁实战演练」全自动门禁测试（AC-1～AC-7）并更新部署、迁移与同步活文档。
 - 飞书群聊提单默认入池、卡片按钮闭环、免绑定止损权限与多维表全周期异步回写（F1–F4）：
   - **F1 群聊分流与引用鉴权**：团队群聊只 `@机器人` 一律默认无主入待认领池并写入项目飞书多维表，绝不自动启动任何成员本机 Agent（支持自然表达 `@机器人 #项目名 问题描述`，未写项目按群级绑定/提单人最近项目/唯一活跃绑表非默认项目解析，永不落 `#default`）；`@机器人 @某成员` 废除未绑定回落发消息人逻辑，已绑多维表项目走定向待接手卡片；收紧团队版与个人版卡片引用回复身份白名单（无关路人拦截、非执行人不可提权改代码，未绑定原提单人可引用补充）。
   - **F2 卡片按钮闭环与免绑止损**：新增 `S1`–`S7c` 全周期卡片（`feishu_capsule_cards` + 不透明令牌表 `feishu_capsule_card_tokens` + `card_revision` 本地事务 CAS <5ms 返回、并发抢单单胜者 + 败者自动刷卡）；原提单人即使未绑定 DevPulse 账号亦可凭飞书 `open_id` 点击 `[取消提单]` / `[停止 / 取消]`，并在 `capsule_events` 留痕真实飞书名（告别「已注销成员」）；超 20KB 分析报告自动将旧卡转为无按钮导航头并把按钮锚点迁移至末片新卡；个人版 `allow_others=true` 下原发起同事可点击停止但不可点执行。
