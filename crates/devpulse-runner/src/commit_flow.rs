@@ -1101,7 +1101,8 @@ fn is_whitespace_only_diff(repo: &Path, files: &[&CommitFileItem], staged_only: 
     if !staged_only && git::head_commit(repo).is_none() {
         return false;
     }
-    let mut args = vec!["diff", "--no-ext-diff", "-w", "-b", "--ignore-blank-lines", "--name-only"];
+    // 不能加 `--name-only`：Git 2.43 等版本在 `--name-only` 下会跳过补丁比较从而忽略 `-w`/`--ignore-blank-lines`
+    let mut args = vec!["diff", "--no-ext-diff", "-w", "-b", "--ignore-blank-lines", "-U0"];
     if staged_only {
         args.push("--cached");
     } else {
