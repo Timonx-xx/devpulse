@@ -838,6 +838,25 @@ mod tests {
         assert!(!classify_tool_readonly("list_projects", "", Some(&dest_ann)).0);
     }
 
+    // HTTP/1.1 可能分包。完整读完请求，并明确告诉客户端每条连接只处理一次请求。
+    async fn read_test_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 { return String::new(); }
+            buf.extend_from_slice(&chunk[..n]);
+            assert!(buf.len() < 1024 * 1024);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]);
+                let len = headers.lines().filter_map(|s| s.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, v)| v.trim().parse::<usize>().unwrap()).unwrap_or(0);
+                if buf.len() >= end + 4 + len { return String::from_utf8(buf).unwrap(); }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn probe_and_relay_keep_token_in_runner_and_recheck_permissions() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -850,30 +869,26 @@ mod tests {
         let server = tokio::spawn(async move {
             for _ in 0..4 {
                 let Ok((mut sock, _)) = listener.accept().await else { break };
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    continue;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_test_request(&mut sock).await;
+                if req.is_empty() { continue; }
                 let authed = req.contains(&format!("authorization: Bearer {expected_tok}"))
                     || req.contains(&format!("Authorization: Bearer {expected_tok}"));
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
                 if !authed {
-                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized";
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 12\r\n\r\nunauthorized";
                     let _ = sock.write_all(resp.as_bytes()).await;
                     continue;
                 }
                 if body.contains("\"initialize\"") {
                     let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"pds-mcp\",\"version\":\"2.1.0\"},\"capabilities\":{\"tools\":{}}}}\n\n";
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                         sse.len(),
                         sse
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
                 } else if body.contains("\"notifications/initialized\"") {
-                    let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+                    let resp = "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
                     let _ = sock.write_all(resp.as_bytes()).await;
                 } else if body.contains("\"tools/list\"") {
                     let json_body = json!({
@@ -890,7 +905,7 @@ mod tests {
                     })
                     .to_string();
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                         json_body.len(),
                         json_body
                     );
@@ -956,17 +971,13 @@ mod tests {
         let server = tokio::spawn(async move {
             for _ in 0..6 {
                 let Ok((mut sock, _)) = listener.accept().await else { break };
-                let mut buf = vec![0u8; 65536];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    continue;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_test_request(&mut sock).await;
+                if req.is_empty() { continue; }
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
                 let authed = req.contains(&format!("authorization: Bearer {expected_tok}"))
                     || req.contains(&format!("Authorization: Bearer {expected_tok}"));
                 if !authed {
-                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized";
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 12\r\n\r\nunauthorized";
                     let _ = sock.write_all(resp.as_bytes()).await;
                     continue;
                 }
@@ -976,7 +987,7 @@ mod tests {
                         "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"pds-mcp\",\"version\":\"2.1.0\"},\"capabilities\":{\"tools\":{}}}}\n\n".into(),
                     )
                 } else if body.contains("\"notifications/initialized\"") {
-                    let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+                    let resp = "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
                     let _ = sock.write_all(resp.as_bytes()).await;
                     continue;
                 } else if body.contains("\"tools/list\"") {
@@ -1017,7 +1028,7 @@ mod tests {
                     )
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{payload}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
                     payload.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;

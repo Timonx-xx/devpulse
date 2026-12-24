@@ -570,6 +570,7 @@ fn tokens_of(v: &Value) -> usize {
     crate::knowledge::estimate_tokens(&serde_json::to_string(v).unwrap_or_default())
 }
 
+#[cfg(test)]
 fn tool_text(body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).expect("合法 JSON");
     v["result"]["content"][0]["text"]
@@ -593,6 +594,7 @@ fn restricts_calls_even_if_client_ignores_filters() {
     assert!(!allowed(&json!([{"method":"tools/call"}]), &tools));
 }
 
+#[cfg(test)]
 fn rpc_with_text(text: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
