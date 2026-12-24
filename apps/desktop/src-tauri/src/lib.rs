@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, git, history, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::menu::{Menu, MenuItem};
@@ -1343,6 +1343,299 @@ async fn git_commit_diff(st: State<'_, AppState>, target: String, hash: String) 
     .map_err(err)?
 }
 
+// ---------------------------------------------------------------- 一键提交流程与双轨 Git 钩子
+
+struct TargetContext {
+    repo: PathBuf,
+    project_id: Option<String>,
+    project_name: String,
+    task_id: Option<String>,
+    task_title: Option<String>,
+    enforced_by_team: bool,
+    custom_ends: Option<Vec<history::HistoryEnd>>,
+}
+
+fn resolve_target_context(st: &AppState, target: &str) -> CmdResult<TargetContext> {
+    let s = store(st);
+    let repo = resolve_repo_target(&s, target)?;
+    let trimmed = target.trim();
+    let mut project_id: Option<String> = None;
+    let mut project_name = repo
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "项目".into());
+    let mut task_id: Option<String> = None;
+    let mut task_title: Option<String> = None;
+    let mut space_id: Option<String> = None;
+
+    if let Some(tid) = trimmed.strip_prefix("task:") {
+        task_id = Some(tid.to_string());
+        if let Ok(detail) = s.task_detail(tid) {
+            task_title = Some(detail.task.title.clone());
+            space_id = Some(detail.task.space_id.clone());
+            if let Some(pid) = detail.task.project_id.as_deref()
+                && let Some(p) = find_project_by_id_or_hub(&s, pid)
+            {
+                project_id = Some(p.project.id.clone());
+                project_name = p.project.name.clone();
+                space_id = Some(p.project.space_id.clone());
+            }
+        }
+    } else {
+        let raw_pid = trimmed
+            .strip_prefix("project:")
+            .or_else(|| trimmed.strip_prefix("hub:"))
+            .or_else(|| trimmed.strip_prefix("hub_project:"))
+            .unwrap_or(trimmed);
+        if let Some(p) = find_project_by_id_or_hub(&s, raw_pid) {
+            project_id = Some(p.project.id.clone());
+            project_name = p.project.name.clone();
+            space_id = Some(p.project.space_id.clone());
+        }
+    }
+
+    let enforced_by_team = space_id
+        .as_deref()
+        .is_some_and(|sid| st.hub.is_commit_hook_enforced(&s, sid));
+    let custom_ends = project_id
+        .as_deref()
+        .and_then(|pid| {
+            let raw = s.meta_get(&history_ends_meta_key(pid)).ok().flatten()?;
+            let parsed: Vec<history::HistoryEnd> = serde_json::from_str(&raw).ok()?;
+            (!parsed.is_empty()).then_some(parsed)
+        });
+
+    Ok(TargetContext {
+        repo,
+        project_id,
+        project_name,
+        task_id,
+        task_title,
+        enforced_by_team,
+        custom_ends,
+    })
+}
+
+#[derive(Serialize)]
+struct CommitPreparePayload {
+    #[serde(flatten)]
+    preview: commit_flow::CommitPreview,
+    project_id: Option<String>,
+    enforced_by_team: bool,
+    hook_status: hooks::HookStatus,
+}
+
+#[tauri::command]
+async fn git_commit_prepare(
+    st: State<'_, AppState>,
+    target: String,
+    task_title: Option<String>,
+    selected_paths: Option<Vec<String>>,
+) -> CmdResult<CommitPreparePayload> {
+    let ctx = resolve_target_context(&st, &target)?;
+    let title = task_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(ctx.task_title);
+    let project_id = ctx.project_id;
+    let enforced_by_team = ctx.enforced_by_team;
+    tauri::async_runtime::spawn_blocking(move || {
+        let preview = commit_flow::prepare_commit(
+            &ctx.repo,
+            &ctx.project_name,
+            title.as_deref(),
+            ctx.custom_ends.as_deref(),
+            selected_paths.as_deref(),
+        )?;
+        let hook_status = hooks::inspect_hook(&ctx.repo, enforced_by_team)?;
+        Ok(CommitPreparePayload {
+            preview,
+            project_id,
+            enforced_by_team,
+            hook_status,
+        })
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn git_commit_execute(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    target: String,
+    mut req: commit_flow::ExecuteCommitReq,
+) -> CmdResult<commit_flow::ExecuteCommitResult> {
+    let ctx = resolve_target_context(&st, &target)?;
+    if ctx.enforced_by_team {
+        // 团队管理员设强制时，成员通过一键提交也必须生成变更记录
+        req.generate_changelog = true;
+    }
+    if req.task_title.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        req.task_title = ctx.task_title;
+    }
+    let project_id = ctx.project_id.clone();
+    let task_id = ctx.task_id.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        commit_flow::execute_commit(
+            &ctx.repo,
+            &ctx.project_name,
+            ctx.custom_ends.as_deref(),
+            req,
+        )
+    })
+    .await
+    .map_err(err)??;
+
+    if res.kb_refreshed {
+        let _ = app.emit(
+            "dp-kb-updated",
+            json!({
+                "project_id": project_id,
+                "changelog_path": res.changelog_path,
+                "scaffolded_files": res.scaffolded_files,
+            }),
+        );
+    }
+    if let Some(tid) = task_id {
+        let _ = app.emit(
+            "dp-event",
+            EngineEvent::DiffUpdated {
+                task_id: tid,
+                turn_id: String::new(),
+            },
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn git_working_diff_file(st: State<'_, AppState>, target: String, path: String) -> CmdResult<String> {
+    let repo = repo_of(&st, &target)?;
+    tauri::async_runtime::spawn_blocking(move || git::working_diff_file(&repo, &path).map_err(err))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+async fn git_push_info(
+    st: State<'_, AppState>,
+    target: String,
+    branch: Option<String>,
+) -> CmdResult<git::PushTargetInfo> {
+    let repo = repo_of(&st, &target)?;
+    tauri::async_runtime::spawn_blocking(move || git::push_target_info(&repo, branch.as_deref()).map_err(err))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+async fn git_safe_push(
+    st: State<'_, AppState>,
+    target: String,
+    remote: Option<String>,
+    branch: Option<String>,
+) -> CmdResult<git::OpResult> {
+    let repo = repo_of(&st, &target)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        git::safe_push(&repo, remote.as_deref(), branch.as_deref()).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[derive(Serialize)]
+struct ProjectHookStatus {
+    project_id: String,
+    project_name: String,
+    space_id: String,
+    space_name: String,
+    is_team: bool,
+    local_path: String,
+    status: hooks::HookStatus,
+}
+
+#[tauri::command]
+async fn git_hook_status(st: State<'_, AppState>, project_id: String) -> CmdResult<hooks::HookStatus> {
+    let ctx = resolve_target_context(&st, &format!("project:{project_id}"))?;
+    tauri::async_runtime::spawn_blocking(move || hooks::inspect_hook(&ctx.repo, ctx.enforced_by_team))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+async fn git_hook_set(st: State<'_, AppState>, project_id: String, enabled: bool) -> CmdResult<hooks::HookStatus> {
+    let ctx = resolve_target_context(&st, &format!("project:{project_id}"))?;
+    let exe = std::env::current_exe().ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        if enabled {
+            hooks::install_pre_commit_hook(&ctx.repo, exe.as_deref(), ctx.enforced_by_team)
+        } else {
+            hooks::uninstall_pre_commit_hook(&ctx.repo, ctx.enforced_by_team)
+        }
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn git_hook_list_all(st: State<'_, AppState>) -> CmdResult<Vec<ProjectHookStatus>> {
+    let items: Vec<(String, String, String, String, bool, PathBuf, bool)> = {
+        let s = store(&st);
+        let spaces = s.list_spaces().unwrap_or_default();
+        let projects = s.list_projects().map_err(err)?;
+        projects
+            .into_iter()
+            .filter_map(|p| {
+                let lp = p.local_path.as_deref().map(str::trim).filter(|x| !x.is_empty())?;
+                let path = PathBuf::from(lp);
+                if !path.is_dir() {
+                    return None;
+                }
+                let sp = spaces.iter().find(|x| x.id == p.project.space_id);
+                let is_team = sp.is_some_and(|x| x.kind == SpaceKind::Team);
+                let space_name = sp.map(|x| x.name.clone()).unwrap_or_else(|| "个人空间".into());
+                let enforced = st.hub.is_commit_hook_enforced(&s, &p.project.space_id);
+                Some((
+                    p.project.id,
+                    p.project.name,
+                    p.project.space_id,
+                    space_name,
+                    is_team,
+                    path,
+                    enforced,
+                ))
+            })
+            .collect()
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for (project_id, project_name, space_id, space_name, is_team, path, enforced) in items {
+            if !git::is_repo(&path) {
+                continue;
+            }
+            if let Ok(status) = hooks::inspect_hook(&path, enforced) {
+                out.push(ProjectHookStatus {
+                    project_id,
+                    project_name,
+                    space_id,
+                    space_name,
+                    is_team,
+                    local_path: path.to_string_lossy().into_owned(),
+                    status,
+                });
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(err)?
+}
+
 // ---------------------------------------------------------------- 团队中心（hub 多中心连接池）
 
 #[tauri::command]
@@ -1473,10 +1766,20 @@ async fn hub_request(
         }
         drop(s);
         st.hub_streams.reconcile_now();
-    } else if result.is_ok() && method.eq_ignore_ascii_case("PUT") && path == "/api/team" {
-        if let Some(new_name) = result.as_ref().ok().and_then(|v| v.get("name")).and_then(Value::as_str) {
+    } else if result.is_ok()
+        && path == "/api/team"
+        && (method.eq_ignore_ascii_case("PUT") || method.eq_ignore_ascii_case("GET"))
+    {
+        if let Ok(ref v) = result {
             let mut s = store(&st);
-            let _ = s.rename_space(&sid, new_name);
+            if method.eq_ignore_ascii_case("PUT")
+                && let Some(new_name) = v.get("name").and_then(Value::as_str)
+            {
+                let _ = s.rename_space(&sid, new_name);
+            }
+            if let Some(req_hook) = v.get("require_commit_hook").and_then(Value::as_bool) {
+                st.hub.set_commit_hook_enforced(&mut s, &sid, req_hook);
+            }
         }
     }
     result
@@ -1815,6 +2118,14 @@ pub fn run() {
             git_pre_merge_check,
             git_op,
             git_commit_diff,
+            git_commit_prepare,
+            git_commit_execute,
+            git_working_diff_file,
+            git_push_info,
+            git_safe_push,
+            git_hook_status,
+            git_hook_set,
+            git_hook_list_all,
             hub_spaces,
             hub_stream_status,
             hub_kb_pull,

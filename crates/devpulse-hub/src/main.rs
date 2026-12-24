@@ -3368,4 +3368,60 @@ mod tests {
         let err_directed = delete_capsule(State(h.clone()), admin.clone(), Path(id4)).await.unwrap_err();
         assert_eq!(err_directed.0, StatusCode::CONFLICT);
     }
+
+    #[tokio::test]
+    async fn team_commit_hook_policy_is_admin_only_and_persisted() {
+        let h = hub();
+        let admin = seed(&h, "admin", "admin");
+        let member = seed(&h, "alice", "member");
+
+        // 默认不强制
+        let meta0 = projects::get_team_meta(State(h.clone()), member.clone()).await.unwrap();
+        assert_eq!(meta0["require_commit_hook"], false);
+
+        // 普通成员不可修改团队强制策略（403 FORBIDDEN）
+        let err = projects::update_team_meta(
+            State(h.clone()),
+            member.clone(),
+            Json(projects::UpdateTeamReq {
+                name: None,
+                require_commit_hook: Some(true),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // 管理员开启强制策略（无需重传团队名称）
+        let updated = projects::update_team_meta(
+            State(h.clone()),
+            admin.clone(),
+            Json(projects::UpdateTeamReq {
+                name: None,
+                require_commit_hook: Some(true),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["ok"], true);
+        assert_eq!(updated["require_commit_hook"], true);
+
+        // 成员可读到最新强制策略
+        let meta1 = projects::get_team_meta(State(h.clone()), member.clone()).await.unwrap();
+        assert_eq!(meta1["require_commit_hook"], true);
+
+        // 管理员关闭强制策略
+        let off = projects::update_team_meta(
+            State(h.clone()),
+            admin.clone(),
+            Json(projects::UpdateTeamReq {
+                name: Some("研发团队".into()),
+                require_commit_hook: Some(false),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(off["name"], "研发团队");
+        assert_eq!(off["require_commit_hook"], false);
+    }
 }

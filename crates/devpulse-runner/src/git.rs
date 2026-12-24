@@ -53,7 +53,12 @@ fn sanitize_stderr(raw: &str) -> String {
 
 /// 执行 git 并返回 stdout（去除末尾换行）。
 pub fn run(cwd: &Path, args: &[&str]) -> Result<String> {
-    let out = run_raw(cwd, args)?;
+    run_with_env(cwd, args, &[])
+}
+
+/// 带附加环境变量执行 git 并返回 stdout（去除末尾换行）。
+pub fn run_with_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
+    let out = run_raw_with_env(cwd, args, envs)?;
     if !out.status.success() {
         return Err(GitError::Failed {
             args: args.join(" "),
@@ -64,6 +69,10 @@ pub fn run(cwd: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn run_raw(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
+    run_raw_with_env(cwd, args, &[])
+}
+
+fn run_raw_with_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<std::process::Output> {
     let mut cmd = std::process::Command::new(git_bin()?);
     cmd.args(["-c", "core.quotepath=false"])
         .args(args)
@@ -72,10 +81,13 @@ fn run_raw(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     Ok(quiet_std(&mut cmd).output()?)
 }
 
-fn run_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn run_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = run_raw(cwd, args)?;
     if !out.status.success() {
         return Err(GitError::Failed {
@@ -499,6 +511,28 @@ pub fn diff_file(cwd: &Path, base: &str, path: &str) -> Result<String> {
         || run(cwd, &["cat-file", "-e", &format!("{base}:{path}")]).is_ok();
     if tracked {
         return run(cwd, &["diff", "--no-ext-diff", "--relative", "-M", base, "--", path]);
+    }
+    let out = run_raw(cwd, &["diff", "--no-ext-diff", "--no-index", "--", null_device(), path])?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// 工作区单文件 unified diff（相对 HEAD，包含暂存与未暂存改动；未跟踪或无 HEAD 时以新增文件呈现）。
+pub fn working_diff_file(cwd: &Path, path: &str) -> Result<String> {
+    if path.is_empty() || path.contains("..") || path.starts_with('/') {
+        return Err(GitError::Invalid("非法路径".into()));
+    }
+    if let Some(head) = head_commit(cwd) {
+        let tracked = run(cwd, &["ls-files", "--error-unmatch", "--", path]).is_ok()
+            || run(cwd, &["cat-file", "-e", &format!("{head}:{path}")]).is_ok();
+        if tracked {
+            return run(cwd, &["diff", "--no-ext-diff", "--relative", "-M", "HEAD", "--", path]);
+        }
+    } else if run(cwd, &["ls-files", "--error-unmatch", "--", path]).is_ok() {
+        // 尚无提交但已暂存：直接对空树求 diff
+        let staged = run(cwd, &["diff", "--no-ext-diff", "--cached", "--", path]).unwrap_or_default();
+        if !staged.is_empty() {
+            return Ok(staged);
+        }
     }
     let out = run_raw(cwd, &["diff", "--no-ext-diff", "--no-index", "--", null_device(), path])?;
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
@@ -1097,21 +1131,170 @@ pub fn create_branch(repo: &Path, name: &str, from: Option<&str>) -> Result<OpRe
     Ok(OpResult::done(format!("已创建分支 {name}")))
 }
 
-pub fn push(repo: &Path, branch: Option<&str>) -> Result<OpResult> {
-    let b = match branch {
-        Some(b) => b.to_string(),
-        None => current_branch(repo).ok_or_else(|| GitError::Invalid("当前不在分支上".into()))?,
+#[derive(Debug, Clone, Serialize)]
+pub struct PushTargetInfo {
+    pub branch: Option<String>,
+    pub remote_name: String,
+    pub remote_url: Option<String>,
+    pub upstream: Option<String>,
+    pub remote_branch: Option<String>,
+    pub ahead: i64,
+    pub behind: i64,
+    pub can_push: bool,
+    pub reason: Option<String>,
+}
+
+/// 读取当前（或指定）分支的推送目标信息：远端名称、脱敏远端地址、目标分支与领先/落后提交数。
+pub fn push_target_info(repo: &Path, branch: Option<&str>) -> Result<PushTargetInfo> {
+    let st = status(repo)?;
+    let cur = branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| st.branch.clone());
+
+    let Some(b) = cur else {
+        return Ok(PushTargetInfo {
+            branch: None,
+            remote_name: "origin".into(),
+            remote_url: remote_url(repo),
+            upstream: None,
+            remote_branch: None,
+            ahead: 0,
+            behind: 0,
+            can_push: false,
+            reason: Some("当前处于游离 HEAD，请先切换到本地分支后再推送".into()),
+        });
     };
-    valid_ref_name(&b)?;
-    let out = run(repo, &["push", "--porcelain", "-u", "origin", &b])?;
+
+    let configured_remote = run(repo, &["config", "--get", &format!("branch.{b}.remote")])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let upstream_remote = st
+        .upstream
+        .as_deref()
+        .and_then(|u| u.split_once('/').map(|(r, _)| r.to_string()));
+    let remote_name = configured_remote
+        .or(upstream_remote)
+        .or_else(|| {
+            let remotes = run(repo, &["remote"]).ok()?;
+            let mut list = remotes.lines().map(str::trim).filter(|s| !s.is_empty());
+            let first = list.next()?.to_string();
+            if first == "origin" || remotes.lines().any(|l| l.trim() == "origin") {
+                Some("origin".to_string())
+            } else {
+                Some(first)
+            }
+        })
+        .unwrap_or_else(|| "origin".into());
+
+    let raw_remote_url = run(repo, &["remote", "get-url", &remote_name])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_remote = raw_remote_url.is_some();
+    let remote_url = raw_remote_url.as_deref().and_then(|url| {
+        let sanitized = devpulse_core::remote::sanitize_remote(url);
+        if !sanitized.is_empty() {
+            Some(sanitized)
+        } else if !url.contains("://") && !url.contains('@') {
+            // 本地目录远端（如 /path/to/repo.git）不含凭据，保留原路径供推送确认展示
+            Some(url.to_string())
+        } else {
+            None
+        }
+    });
+
+    let upstream = if st.branch.as_deref() == Some(b.as_str()) {
+        st.upstream.clone()
+    } else {
+        run(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", &format!("{b}@{{u}}")])
+            .ok()
+            .filter(|s| !s.is_empty())
+    };
+    let remote_branch = upstream
+        .as_deref()
+        .and_then(|u| u.split_once('/').map(|(_, rb)| rb.to_string()))
+        .or_else(|| Some(b.clone()));
+
+    let (ahead, behind) = if st.branch.as_deref() == Some(b.as_str()) {
+        (st.ahead, st.behind)
+    } else if let Some(ref up) = upstream {
+        let counts = run(repo, &["rev-list", "--left-right", "--count", &format!("{b}...{up}")]).unwrap_or_default();
+        let mut parts = counts.split_whitespace();
+        let a = parts.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        let bh = parts.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        (a, bh)
+    } else {
+        let a = run(repo, &["rev-list", "--count", &b])
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        (a, 0)
+    };
+
+    let (can_push, reason) = if !has_remote {
+        (false, Some(format!("未配置远端仓库（{remote_name}），请先添加 remote 再推送")))
+    } else if head_commit(repo).is_none() {
+        (false, Some("仓库还没有任何提交，无法推送".into()))
+    } else {
+        (true, None)
+    };
+
+    Ok(PushTargetInfo {
+        branch: Some(b),
+        remote_name,
+        remote_url,
+        upstream,
+        remote_branch,
+        ahead,
+        behind,
+        can_push,
+        reason,
+    })
+}
+
+/// 安全推送（严格禁止 force push / `+refspec` / 删除远端分支）。
+pub fn safe_push(repo: &Path, remote: Option<&str>, branch: Option<&str>) -> Result<OpResult> {
+    let info = push_target_info(repo, branch)?;
+    let b = match branch {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.starts_with('+') || t.contains(':') || t.starts_with('-') {
+                return Err(GitError::Invalid("禁止使用 force push 或自定义 refspec".into()));
+            }
+            valid_ref_name(t)?;
+            t.to_string()
+        }
+        None => info
+            .branch
+            .clone()
+            .ok_or_else(|| GitError::Invalid("当前不在分支上".into()))?,
+    };
+    let remote_name = match remote.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => {
+            if r.starts_with('-') || r.starts_with('+') || r.contains(':') {
+                return Err(GitError::Invalid(format!("非法远端名：{r}")));
+            }
+            valid_ref_name(r)?;
+            r.to_string()
+        }
+        None => info.remote_name.clone(),
+    };
+    if run(repo, &["remote", "get-url", &remote_name]).is_err() {
+        return Err(GitError::Invalid(format!("未找到远端仓库 {remote_name}")));
+    }
+    let refspec = format!("refs/heads/{b}:refs/heads/{b}");
+    let out = run(repo, &["push", "--porcelain", "-u", &remote_name, &refspec])?;
     // 每个引用一行：`<标志>\t<源>:<目标>\t<摘要>`；`=` 无变化，`*` 新引用，空格为快进（摘要形如 `旧..新`）
     let line = out.lines().find_map(|l| {
         let mut p = l.splitn(3, '\t');
         Some((p.next()?, p.next()?, p.next()?))
     });
     Ok(match line {
-        Some(("=", ..)) => OpResult::done(format!("origin/{b} 已是最新，没有需要推送的提交")),
-        Some(("*", ..)) => OpResult::done(format!("已在远程新建分支 origin/{b}")),
+        Some(("=", ..)) => OpResult::done(format!("{remote_name}/{b} 已是最新，没有需要推送的提交")),
+        Some(("*", ..)) => OpResult::done(format!("已在远程新建分支 {remote_name}/{b}")),
         Some((_, _, sum)) if sum.contains("..") => {
             let (from, to) = sum
                 .split_whitespace()
@@ -1120,10 +1303,21 @@ pub fn push(repo: &Path, branch: Option<&str>) -> Result<OpResult> {
                 .map(|(f, t)| (f, t.trim_start_matches('.')))
                 .unwrap_or_default();
             let (n, details) = commits_between(repo, from, to);
-            OpResult { details, ..OpResult::done(if n > 0 { format!("已推送 {n} 个提交到 origin/{b}") } else { format!("已推送到 origin/{b}") }) }
+            OpResult {
+                details,
+                ..OpResult::done(if n > 0 {
+                    format!("已推送 {n} 个提交到 {remote_name}/{b}")
+                } else {
+                    format!("已推送到 {remote_name}/{b}")
+                })
+            }
         }
-        _ => OpResult::done(format!("已推送到 origin/{b}")),
+        _ => OpResult::done(format!("已推送到 {remote_name}/{b}")),
     })
+}
+
+pub fn push(repo: &Path, branch: Option<&str>) -> Result<OpResult> {
+    safe_push(repo, None, branch)
 }
 
 pub fn pull(repo: &Path) -> Result<OpResult> {

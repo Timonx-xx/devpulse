@@ -27,10 +27,11 @@ CREATE TABLE IF NOT EXISTS hub_migrations (
   applied_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS team_meta (
-  id         INTEGER PRIMARY KEY CHECK (id = 1),
-  team_id    TEXT NOT NULL,
-  name       TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
+  id                  INTEGER PRIMARY KEY CHECK (id = 1),
+  team_id             TEXT NOT NULL,
+  name                TEXT NOT NULL,
+  require_commit_hook INTEGER NOT NULL DEFAULT 0,
+  updated_at          INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS hub_projects (
   id               TEXT PRIMARY KEY,
@@ -69,10 +70,16 @@ pub fn ensure_project_migrations(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(PROJECTS_SCHEMA)?;
 
     let now = now_ms();
+    if !table_has_column(conn, "team_meta", "require_commit_hook")? {
+        conn.execute(
+            "ALTER TABLE team_meta ADD COLUMN require_commit_hook INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     let has_meta: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM team_meta WHERE id=1)", [], |r| r.get(0))?;
     if !has_meta {
         conn.execute(
-            "INSERT INTO team_meta(id,team_id,name,updated_at) VALUES (1,?1,?2,?3)",
+            "INSERT INTO team_meta(id,team_id,name,require_commit_hook,updated_at) VALUES (1,?1,?2,0,?3)",
             params![new_id(), "我的团队", now],
         )?;
     }
@@ -195,6 +202,12 @@ pub fn archive_empty_default_project(conn: &Connection) -> rusqlite::Result<bool
 pub fn load_team_meta(db: &Connection) -> rusqlite::Result<(String, String)> {
     db.query_row("SELECT team_id, name FROM team_meta WHERE id=1", [], |r| {
         Ok((r.get(0)?, r.get(1)?))
+    })
+}
+
+pub fn load_team_require_commit_hook(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row("SELECT require_commit_hook FROM team_meta WHERE id=1", [], |r| {
+        Ok(r.get::<_, i64>(0)? != 0)
     })
 }
 
@@ -423,26 +436,60 @@ pub async fn get_team_meta(State(hub): State<Hub>, headers: HeaderMap) -> ApiRes
     let db = hub.db();
     hub.auth_db(&db, &headers)?;
     let (team_id, name) = load_team_meta(&db)?;
-    Ok(Json(json!({ "team_id": team_id, "name": name })))
+    let require_commit_hook = load_team_require_commit_hook(&db).unwrap_or(false);
+    Ok(Json(json!({
+        "team_id": team_id,
+        "name": name,
+        "require_commit_hook": require_commit_hook,
+    })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct UpdateTeamReq {
-    pub name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub require_commit_hook: Option<bool>,
 }
 
 pub async fn update_team_meta(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<UpdateTeamReq>) -> ApiResult {
-    let name = req.name.trim();
-    if name.is_empty() || name.chars().count() > 64 {
-        return Err(bad("团队名称需为 1-64 个字符"));
+    if req.name.is_none() && req.require_commit_hook.is_none() {
+        return Err(bad("请提供要更新的团队名称或策略配置"));
     }
+    let next_name = match req.name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 64 {
+                return Err(bad("团队名称需为 1-64 个字符"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
     let db = hub.db();
     let actor = hub.auth_db(&db, &headers)?;
     require_admin(&actor)?;
     let now = now_ms();
-    db.execute("UPDATE team_meta SET name=?1, updated_at=?2 WHERE id=1", params![name, now])?;
+    if let Some(ref name) = next_name {
+        db.execute("UPDATE team_meta SET name=?1, updated_at=?2 WHERE id=1", params![name, now])?;
+    }
+    if let Some(require_hook) = req.require_commit_hook {
+        let v: i64 = if require_hook { 1 } else { 0 };
+        db.execute(
+            "UPDATE team_meta SET require_commit_hook=?1, updated_at=?2 WHERE id=1",
+            params![v, now],
+        )?;
+    }
     let (team_id, saved_name) = load_team_meta(&db)?;
-    Ok(Json(json!({ "ok": true, "team_id": team_id, "name": saved_name })))
+    let require_commit_hook = load_team_require_commit_hook(&db).unwrap_or(false);
+    drop(db);
+    hub.stream.notify_team("projects.updated", &actor.id);
+    Ok(Json(json!({
+        "ok": true,
+        "team_id": team_id,
+        "name": saved_name,
+        "require_commit_hook": require_commit_hook,
+    })))
 }
 
 #[derive(Deserialize, Default)]

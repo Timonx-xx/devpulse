@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type CloseBehavior, type EngineSettings, type MigrationReport, type StorageInfo, type UpdateConfig } from "../api";
+import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type CloseBehavior, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { setTheme, useTheme, type ThemePref } from "../theme";
 import { Group, Row } from "../components/Form";
@@ -540,6 +540,7 @@ function Prompt({ s, setS, save }: Edit) {
           <input type="checkbox" className="switch" checked={!!s.auto_scaffold_kb} onChange={(e) => save({ ...s, auto_scaffold_kb: e.target.checked })} />
         </label>
       </Group>
+      <CommitHooksSection />
       <Group title="规范" note="项目自己的 AGENTS.md 由 codex 自动读取，优先于这里的内容。">
         <Row label="内置规范" desc="Git、文档与工作方式，每次派活自动带上"><button className="btn small" aria-expanded={show} onClick={() => setShow(!show)}>{show ? "收起" : "查看"}</button></Row>
         {show && <pre className="out fr-pre">{text}</pre>}
@@ -548,6 +549,128 @@ function Prompt({ s, setS, save }: Edit) {
         </Row>
       </Group>
     </>
+  );
+}
+
+function CommitHooksSection() {
+  const [items, setItems] = useState<ProjectHookStatus[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      setItems(await api.gitHookListAll());
+    } catch (e) {
+      toastError(e, "读取 Git 钩子状态失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const toggle = async (item: ProjectHookStatus, nextEnabled: boolean) => {
+    if (busyId) return;
+    if (!nextEnabled && item.status.enforced_by_team) {
+      toast("不可关闭", "团队管理员已强制开启提交记录钩子，成员不可关闭", "warn");
+      return;
+    }
+    setBusyId(item.project_id);
+    try {
+      const next = await api.gitHookSet(item.project_id, nextEnabled);
+      setItems((prev) =>
+        prev.map((x) => (x.project_id === item.project_id ? { ...x, status: next } : x)),
+      );
+      toast(
+        nextEnabled ? "已安装 pre-commit 钩子" : "已关闭并还原原钩子",
+        `${item.project_name}：${next.message}`,
+        "success",
+      );
+    } catch (e) {
+      toastError(e, nextEnabled ? "安装钩子失败" : "关闭钩子失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <Group
+      title="双轨 Git 提交钩子（pre-commit 自动变更记录）"
+      note="一键安装 .githooks/pre-commit 并设置 core.hooksPath，兼容 macOS / Linux / Windows Git Bash；绝不覆盖用户已有钩子（自动链式调用）；生成失败只报警不阻断提交；纯格式/合并/仅记录文件自动跳过；与一键提交共用逻辑防重复。"
+    >
+      <Row
+        label="本地已绑定 Git 仓库"
+        desc="个人项目可自由开关；若团队管理员开启强制策略，成员侧不可关闭"
+      >
+        <button className="btn small" disabled={loading} onClick={load}>
+          <Icon name="refresh" size={13} />刷新状态
+        </button>
+      </Row>
+      {loading && items.length === 0 ? (
+        <div className="muted small pad">正在检查各项目钩子状态…</div>
+      ) : items.length === 0 ? (
+        <div className="muted small pad">暂无已绑定本地 Git 仓库的项目</div>
+      ) : (
+        items.map((item) => {
+          const st = item.status;
+          const busy = busyId === item.project_id;
+          return (
+            <div key={item.project_id} className="fr hook-row">
+              <div className="fr-t">
+                <div className="hook-title-row">
+                  <span>{item.project_name}</span>
+                  <span className="kb-badge mute">{item.space_name}</span>
+                  {st.enforced_by_team && (
+                    <span className="kb-badge guard">团队强制</span>
+                  )}
+                  {st.installed && st.enabled ? (
+                    <span className="kb-badge manual">已启用</span>
+                  ) : st.enforced_by_team ? (
+                    <span className="kb-badge warn">待安装</span>
+                  ) : (
+                    <span className="kb-badge l1">未安装</span>
+                  )}
+                </div>
+                <small>
+                  {st.message}
+                  {st.hooks_path ? ` · core.hooksPath=${st.hooks_path}` : ""}
+                </small>
+              </div>
+              <div className="hook-ctrl">
+                {!st.enabled && st.enforced_by_team ? (
+                  <button
+                    className="btn small primary"
+                    disabled={busy}
+                    onClick={() => toggle(item, true)}
+                  >
+                    {busy ? "安装中…" : "一键安装"}
+                  </button>
+                ) : (
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    aria-label={`${item.project_name} pre-commit 钩子`}
+                    checked={st.enabled}
+                    disabled={busy || (st.enabled && !st.can_disable)}
+                    title={
+                      st.enabled && !st.can_disable
+                        ? "团队管理员已强制开启，成员不可关闭"
+                        : st.enabled
+                          ? "点击关闭并无损还原原有钩子"
+                          : "点击一键安装 .githooks/pre-commit"
+                    }
+                    onChange={(e) => toggle(item, e.target.checked)}
+                  />
+                )}
+              </div>
+            </div>
+          );
+        })
+      )}
+    </Group>
   );
 }
 

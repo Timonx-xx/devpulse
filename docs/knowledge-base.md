@@ -107,6 +107,11 @@ verified: 1a2b3c4d5e6f
 - **大仓库分页/增量读取**：按端筛选利用 `git log -- <paths>` 剪枝 + 批量 `--no-walk` 一次回查全量路径，跨端/里程碑/搜索走有界分批扫描，按页（默认 60 条）增量加载，避免大仓库卡顿 UI。
 - **一键总结演进记录写入知识库**：点「AI 总结写入知识库」可复用本机已登录 Agent（Codex / Claude Code / OpenCode / Gemini CLI，只读流式生成）或「免 Agent 直接生成」，按当前端或全项目范围整理演进记录并自动写入知识库 `<kb_root>/guides/evolution-*.md`，统一归入 **「参考文档（`guide`）」** 分类。
 
+## 一键提交与双轨变更流水（`.ai/changes/`）
+
+- **一键提交流程**：任务改动面板与「代码与分支」页均支持一键提交（与推送严格分离）：提交前展示改动文件清单与 diff 统计、默认排除 `.env`/私钥/凭据等敏感文件并醒目告警、自动生成按端加 scope 的 Conventional Commits 信息（可修改），并自动按端归档变更记录到 `.ai/changes/<end>/YYYY-MM.md`（若该子项目已有 `<end>/.ai/` 则写入 `<end>/.ai/changes/YYYY-MM.md`，跨端归档到 `.ai/changes/cross-end/YYYY-MM.md`；若项目无任何 `.ai/` 与 `docs/` 目录则自动按知识库骨架创建），随同一次提交入库并即时刷新知识库索引。变更流水条目带有 `policy: demoted` 标记，可全文检索且不挤占派活规则预算。
+- **双轨 `pre-commit` 钩子**：在「设置 → 规范与知识库」可为各本地 Git 仓库一键安装 `.githooks/pre-commit`（`core.hooksPath=.githooks`，不覆盖用户已有钩子、自动链式调用原钩子，兼容 macOS / Linux / Windows Git Bash），CLI / IDE / Agent 任意入口提交均与一键提交共用生成、去重与琐碎提交跳过逻辑（合并/变基/回滚、纯空白/格式改动、仅记录/锁文件自动跳过），生成失败仅报警不阻断提交。团队管理员可在「团队管理 → 项目」设强制策略（存 Hub），开启后成员不可关闭；个人项目可自由开关。
+
 ## Apifox 接口（默认关闭）
 
 安装支持导出的 CLI（已核对 apifox-cli 2.2.12 的命令参数），运行 `apifox auth login`。在「项目知识库 → Apifox」输入数字项目 ID，选择「启用并导入」。DevPulse 调用本机 CLI 导出主分支 OpenAPI 3.0 JSON，按 HTTP 方法和路径生成只读接口摘要，并保留接口名称与所属模块（取 Apifox 目录或首个标签，缺失时按路径前缀推断；此前导入的缓存需点一次「刷新并替换」才有真实模块名）。摘要含参数、请求和响应的主要字段，省略示例值、鉴权配置及深层嵌套结构。请避免在摘要和描述中写入敏感信息。

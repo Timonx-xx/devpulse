@@ -171,6 +171,7 @@ export interface HubSpaceState {
   url: string;
   connected: boolean;
   user: any;
+  require_commit_hook?: boolean;
 }
 export interface TeamActivityItem {
   id: string;
@@ -418,6 +419,107 @@ export interface OpResult {
   conflicts: string[];
   details?: string[];
 }
+export interface PushTargetInfo {
+  branch: string | null;
+  remote_name: string;
+  remote_url: string | null;
+  upstream: string | null;
+  remote_branch: string | null;
+  ahead: number;
+  behind: number;
+  can_push: boolean;
+  reason: string | null;
+}
+export interface CommitFileItem {
+  path: string;
+  status: string;
+  staged: boolean;
+  unstaged: boolean;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  sensitive: boolean;
+  sensitive_reason: string | null;
+  end_id: string | null;
+  end_name: string | null;
+  selected: boolean;
+}
+export interface ChangelogPlan {
+  will_generate: boolean;
+  skip_reason: string | null;
+  target_path: string | null;
+  end_label: string;
+  end_ids: string[];
+  cross_end: boolean;
+  will_scaffold_kb: boolean;
+  preview_entry: string | null;
+}
+export interface HookStatus {
+  installed: boolean;
+  enabled: boolean;
+  hooks_path: string | null;
+  prev_hooks_path: string | null;
+  chained_user_hook: boolean;
+  chained_targets: string[];
+  binary_path: string | null;
+  enforced_by_team: boolean;
+  can_disable: boolean;
+  message: string;
+}
+export interface CommitPreview {
+  repo_path: string;
+  branch: string | null;
+  head: string | null;
+  files: CommitFileItem[];
+  sensitive_files: CommitFileItem[];
+  total_files: number;
+  selected_files: number;
+  total_additions: number;
+  total_deletions: number;
+  suggested_message: string;
+  inferred_type: string;
+  inferred_scopes: string[];
+  changelog: ChangelogPlan;
+  push_info: PushTargetInfo;
+  in_progress_op: string | null;
+  project_id: string | null;
+  enforced_by_team: boolean;
+  hook_status: HookStatus;
+}
+export interface ExecuteCommitReq {
+  message: string;
+  selected_paths: string[];
+  generate_changelog: boolean;
+  allow_sensitive?: boolean;
+  task_title?: string | null;
+}
+export interface ExecuteCommitResult {
+  commit_hash: string;
+  short_hash: string;
+  branch: string | null;
+  message: string;
+  committed_files: string[];
+  excluded_sensitive: string[];
+  changelog_path: string | null;
+  changelog_skipped_reason: string | null;
+  scaffolded_files: string[];
+  kb_refreshed: boolean;
+  push_info: PushTargetInfo;
+}
+export interface ProjectHookStatus {
+  project_id: string;
+  project_name: string;
+  space_id: string;
+  space_name: string;
+  is_team: boolean;
+  local_path: string;
+  status: HookStatus;
+}
+export interface KbUpdatedEvent {
+  project_id: string | null;
+  changelog_path: string | null;
+  scaffolded_files: string[];
+}
 export interface HookFinding { level: "warn" | "block"; rule: string; message: string }
 export interface HistoryEnd {
   id: string;
@@ -524,6 +626,7 @@ export interface HubState {
   url: string | null;
   connected: boolean;
   user: any;
+  require_commit_hook?: boolean;
 }
 export interface CapsuleProject { name: string; remote_url?: string | null }
 export interface CapsuleCommit { hash: string; short: string; author: string; committed_at: number; subject: string }
@@ -1075,6 +1178,27 @@ export const api = {
   gitPreMergeCheck: (target: string, branch: string) => invoke<HookFinding[]>("git_pre_merge_check", { target, branch }),
   gitOp: (target: string, op: Record<string, unknown>) => invoke<OpResult>("git_op", { target, op }),
   gitCommitDiff: (target: string, hash: string) => invoke<string>("git_commit_diff", { target, hash }),
+  gitCommitPrepare: (target: string, opts?: { taskTitle?: string | null; selectedPaths?: string[] | null }) =>
+    invoke<CommitPreview>("git_commit_prepare", {
+      target,
+      taskTitle: opts?.taskTitle ?? null,
+      selectedPaths: opts?.selectedPaths ?? null,
+    }),
+  gitCommitExecute: (target: string, req: ExecuteCommitReq) =>
+    invoke<ExecuteCommitResult>("git_commit_execute", { target, req }),
+  gitWorkingDiffFile: (target: string, path: string) =>
+    invoke<string>("git_working_diff_file", { target, path }),
+  gitPushInfo: (target: string, branch?: string | null) =>
+    invoke<PushTargetInfo>("git_push_info", { target, branch: branch ?? null }),
+  gitSafePush: (target: string, opts?: { remote?: string | null; branch?: string | null }) =>
+    invoke<OpResult>("git_safe_push", {
+      target,
+      remote: opts?.remote ?? null,
+      branch: opts?.branch ?? null,
+    }),
+  gitHookStatus: (projectId: string) => invoke<HookStatus>("git_hook_status", { projectId }),
+  gitHookSet: (projectId: string, enabled: boolean) => invoke<HookStatus>("git_hook_set", { projectId, enabled }),
+  gitHookListAll: () => invoke<ProjectHookStatus[]>("git_hook_list_all"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncConfigure: (url: string, name: string) => invoke<void>("sync_configure", { url, name }),
   syncDisable: () => invoke<void>("sync_disable"),
@@ -1187,6 +1311,10 @@ export function onHistorySummaryEvent(cb: (e: KbQaEvent) => void): Promise<Unlis
 
 export function onHubEvent(cb: (e: HubEventPayload) => void): Promise<UnlistenFn> {
   return listen<HubEventPayload>("dp-hub-event", (ev) => cb(ev.payload));
+}
+
+export function onKbUpdated(cb: (e: KbUpdatedEvent) => void): Promise<UnlistenFn> {
+  return listen<KbUpdatedEvent>("dp-kb-updated", (ev) => cb(ev.payload));
 }
 
 export function errText(e: unknown): string {

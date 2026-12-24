@@ -829,6 +829,27 @@ function TeamHome({
     }
   };
 
+  const [savingHookPolicy, setSavingHookPolicy] = useState(false);
+  const toggleTeamCommitHookPolicy = async (nextRequired: boolean) => {
+    if (!isAdmin || savingHookPolicy) return;
+    setSavingHookPolicy(true);
+    try {
+      await api.hub("PUT", "/api/team", { require_commit_hook: nextRequired }, spaceId);
+      await actions.refreshSpaces();
+      toast(
+        nextRequired ? "已开启团队强制提交钩子" : "已取消强制要求",
+        nextRequired
+          ? "成员不可关闭本团队项目的变更记录钩子，一键提交也将强制生成变更记录"
+          : "成员可在设置页自行决定是否启用提交钩子",
+        "success",
+      );
+    } catch (e) {
+      toastError(e, "更新团队提交钩子策略失败");
+    } finally {
+      setSavingHookPolicy(false);
+    }
+  };
+
   const manage = async (
     u: HubMember,
     label: string,
@@ -1007,6 +1028,41 @@ function TeamHome({
                   <b>团队项目与本地仓库已拆开</b>：加入团队并获得项目授权后，产品/测试/运营等非开发成员<b>无需本地 Git 仓库</b>，直接选中心项目即可提单、看待认领池、查共享知识库与派活分析（附件存本机空工作区）；开发人员可在各项目下方展开「高级：本地代码目录」按需绑定。
                 </span>
               </div>
+              {isAdmin ? (
+                <div className="team-policy-card">
+                  <div className="team-policy-t">
+                    <div className="hook-title-row">
+                      <Icon name="shield" size={14} />
+                      <b>强制团队成员开启 Git 提交变更记录钩子（pre-commit）</b>
+                      {team.require_commit_hook && <span className="kb-badge guard">强制生效中</span>}
+                    </div>
+                    <small className="muted">
+                      开启后策略同步至团队中心（Hub）：本团队项目成员不可关闭双轨 pre-commit 钩子，且一键提交强制生成按端变更记录随同一次提交入库。
+                    </small>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    aria-label="强制团队成员开启 Git 提交变更记录钩子"
+                    checked={!!team.require_commit_hook}
+                    disabled={savingHookPolicy}
+                    onChange={(e) => toggleTeamCommitHookPolicy(e.target.checked)}
+                  />
+                </div>
+              ) : team.require_commit_hook ? (
+                <div className="banner warn small" style={{ marginBottom: 12 }}>
+                  <Icon name="shield" size={14} />
+                  <span className="banner-t">
+                    <b>团队管理员已开启强制提交变更记录策略</b>：本团队项目的双轨 pre-commit 钩子不可关闭。
+                  </span>
+                  <button
+                    className="btn small"
+                    onClick={() => actions.go({ kind: "settings", pane: "prompt" })}
+                  >
+                    检查/一键安装钩子
+                  </button>
+                </div>
+              ) : null}
               <div className="team-bar">
                 <span className="muted small">
                   共 {hubProjects.length} 个团队项目 · 资产按项目硬隔离，非项目成员无法读写私有项目胶囊与知识库

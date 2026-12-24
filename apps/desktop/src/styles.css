@@ -1297,6 +1297,50 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .phase-notice { display: flex; align-items: center; gap: 6px; justify-content: center; color: var(--accent-fg); }
 .phase-banner { margin: 8px 16px 0; flex-wrap: wrap; }
 
+/* ---------- 一键提交、安全推送与双轨 Git 钩子 ---------- */
+.banner.danger { background: color-mix(in srgb, var(--danger) 12%, var(--win2)); color: color-mix(in srgb, var(--danger) 86%, var(--l1)); border: .5px solid color-mix(in srgb, var(--danger) 28%, transparent); }
+.commit-flow { display: flex; flex-direction: column; gap: 14px; }
+.commit-sensitive-alert { padding: 10px 12px; border-radius: var(--r-md); background: color-mix(in srgb, var(--danger) 11%, var(--win2)); border: 1px solid color-mix(in srgb, var(--danger) 36%, transparent); color: var(--l1); }
+.commit-sensitive-head { display: flex; align-items: center; gap: 7px; color: var(--danger); font-size: 13px; margin-bottom: 6px; }
+.commit-sensitive-alert ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.commit-sensitive-alert li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.commit-sensitive-alert li span { color: var(--l2); }
+.commit-sec { display: flex; flex-direction: column; gap: 8px; }
+.commit-sec-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.commit-files { max-height: 210px; overflow-y: auto; border: .5px solid var(--sep); border-radius: var(--r-md); background: var(--win2); padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+.commit-file-row { display: flex; align-items: center; gap: 7px; padding: 4px 7px; border-radius: 6px; font-size: 12.5px; }
+.commit-file-row:hover { background: var(--fill); }
+.commit-file-row.sel { background: var(--accent-bg); }
+.commit-file-row.is-sensitive { background: color-mix(in srgb, var(--danger) 7%, transparent); }
+.commit-file-path { flex: 1; min-width: 0; border: 0; background: none; padding: 0; text-align: left; font-family: var(--mono); font-size: 12px; color: var(--l1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.commit-file-path:hover { color: var(--accent-fg); text-decoration: underline; }
+.commit-file-stat { flex: none; font-family: var(--mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.commit-diff-preview { border: .5px solid var(--sep); border-radius: var(--r-md); overflow: hidden; max-height: 220px; display: flex; flex-direction: column; }
+.commit-diff-h { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px; background: var(--win2); border-bottom: .5px solid var(--sep); font-size: 12px; }
+.commit-diff-preview .diff { overflow: auto; max-height: 184px; }
+.commit-msg-input { width: 100%; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; resize: vertical; }
+.commit-changelog-card { padding: 10px 12px; border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); }
+.commit-check-label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.commit-cl-pre { margin: 4px 0 0; max-height: 180px; overflow: auto; }
+.commit-hook-foot { display: flex; align-items: center; gap: 6px; padding-top: 6px; border-top: .5px solid var(--sep); }
+.commit-done { display: flex; flex-direction: column; gap: 12px; }
+.commit-done-meta { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); font-size: 12.5px; }
+.commit-done-meta > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.commit-done-meta > div > span:first-child { color: var(--l2); min-width: 110px; }
+.commit-kb-hit { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.commit-push-sep { padding: 10px 12px; border-radius: var(--r-md); background: color-mix(in srgb, var(--accent) 6%, var(--win2)); border: .5px solid color-mix(in srgb, var(--accent) 24%, var(--sep)); display: flex; flex-direction: column; gap: 5px; }
+.commit-push-sep-head { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.commit-push-box { display: flex; flex-direction: column; gap: 10px; }
+.commit-push-kv { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); font-size: 12.5px; }
+.commit-push-kv > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.commit-push-kv > div > span:first-child { color: var(--l2); min-width: 68px; }
+.commit-remote-url { font-size: 11.5px; color: var(--l2); word-break: break-all; }
+.hook-row { align-items: center; gap: 12px; }
+.hook-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.hook-ctrl { flex: none; display: flex; align-items: center; }
+.team-policy-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 14px; margin-bottom: 12px; border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); }
+.team-policy-t { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+
 @media (max-width: 760px) {
   .hist-sum-grid { grid-template-columns: minmax(0, 1fr); }
   .hist-search { width: 100%; }

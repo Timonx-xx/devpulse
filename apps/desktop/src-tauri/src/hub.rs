@@ -33,6 +33,7 @@ pub struct HubState {
     pub url: Option<String>,
     pub connected: bool,
     pub user: Option<Value>,
+    pub require_commit_hook: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -43,6 +44,7 @@ pub struct HubSpaceState {
     pub url: String,
     pub connected: bool,
     pub user: Option<Value>,
+    pub require_commit_hook: bool,
 }
 
 pub struct HubAuthResult {
@@ -54,6 +56,10 @@ pub struct HubAuthResult {
 
 fn user_meta_key(space_id: &str) -> String {
     format!("hub_user:{space_id}")
+}
+
+fn require_hook_meta_key(space_id: &str) -> String {
+    format!("hub_require_commit_hook:{space_id}")
 }
 
 pub fn kb_team_dir(data_dir: &Path, space_id: &str) -> PathBuf {
@@ -207,6 +213,7 @@ impl HubClient {
                     .ok()
                     .flatten()
                     .and_then(|raw| serde_json::from_str(&raw).ok());
+                let require_commit_hook = self.is_commit_hook_enforced(s, &sp.id);
                 Some(HubSpaceState {
                     space_id: sp.id.clone(),
                     team_id: sp.team_id,
@@ -214,9 +221,27 @@ impl HubClient {
                     url,
                     connected,
                     user,
+                    require_commit_hook,
                 })
             })
             .collect()
+    }
+
+    pub fn is_commit_hook_enforced(&self, s: &Store, space_id: &str) -> bool {
+        let Ok(sp) = s.get_space(space_id) else {
+            return false;
+        };
+        if sp.kind != SpaceKind::Team {
+            return false;
+        }
+        s.meta_get(&require_hook_meta_key(space_id))
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    }
+
+    pub fn set_commit_hook_enforced(&self, s: &mut Store, space_id: &str, enforced: bool) {
+        let _ = s.meta_set(&require_hook_meta_key(space_id), Some(if enforced { "1" } else { "0" }));
     }
 
     pub fn resolve_space_id(&self, s: &Store, requested: Option<&str>) -> Option<String> {
@@ -244,6 +269,7 @@ impl HubClient {
                 url: None,
                 connected: false,
                 user: None,
+                require_commit_hook: false,
             };
         };
         match self.list_spaces(s).into_iter().find(|x| x.space_id == sid) {
@@ -254,6 +280,7 @@ impl HubClient {
                 url: Some(sp.url),
                 connected: sp.connected,
                 user: sp.user,
+                require_commit_hook: sp.require_commit_hook,
             },
             None => HubState {
                 space_id: None,
@@ -262,6 +289,7 @@ impl HubClient {
                 url: None,
                 connected: false,
                 user: None,
+                require_commit_hook: false,
             },
         }
     }
@@ -308,6 +336,7 @@ impl HubClient {
                 .ok_or_else(|| "该团队空间尚未连接".to_string())?
         };
         let resp = self.request(&url, &token, "GET", "/api/projects", None).await?;
+        let team_meta = self.request(&url, &token, "GET", "/api/team", None).await.ok();
         let list = resp
             .get("projects")
             .and_then(Value::as_array)
@@ -315,6 +344,11 @@ impl HubClient {
             .unwrap_or_default();
 
         let mut s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = team_meta
+            && let Some(req_hook) = meta.get("require_commit_hook").and_then(Value::as_bool)
+        {
+            self.set_commit_hook_enforced(&mut s, space_id, req_hook);
+        }
         let mut active_ids = Vec::with_capacity(list.len());
         for item in &list {
             let Some(hp_id) = item.get("id").and_then(Value::as_str) else {

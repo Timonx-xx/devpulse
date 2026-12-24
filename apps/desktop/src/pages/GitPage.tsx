@@ -5,6 +5,7 @@ import { confirmDialog, promptDialog } from "../components/Modals";
 import { Menu, MenuItem, type Anchor } from "../components/Menu";
 import { Avatar } from "../components/Status";
 import { DiffView } from "../components/DiffView";
+import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { addProjectFlow } from "./NewTaskPage";
 import { Icon, type IconName } from "../components/Icon";
 import { GitRunBar } from "../components/GitRunBar";
@@ -134,6 +135,8 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const [flip, setFlip] = useState<Record<string, boolean>>({});
   const [all, setAll] = useState<Record<string, boolean>>({});
   const [files, setFiles] = useState(false);
+  const [commitOpen, setCommitOpen] = useState(false);
+  const [pushOpen, setPushOpen] = useState(false);
   const seq = useRef(0);
 
   useEffect(() => {
@@ -220,10 +223,6 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const nSessions = groups.filter((g) => g.session).reduce((n, g) => n + g.list.length, 0);
   const changes = st?.files.length ?? 0;
   const pickProject = (id: string) => { setOv(null); setRev(""); setQ(""); setShowCommit(null); setPid(id); };
-  const commitAll = async () => {
-    const m = await promptDialog("提交全部改动", "", { body: <p className="muted">git add -A 后提交到 {st?.branch}。格式：feat(scope): 中文摘要</p> });
-    if (m) run("提交", { op: "commit", message: m });
-  };
   const remove = async (b: BranchInfo) => {
     if (await confirmDialog(`删除分支 ${b.name}`, <p>删除前会记录撤销点，可恢复。未合并的分支需强制删除。</p>, { danger: true, okText: "删除" })) run(`删除 ${b.name}`, { op: "delete_branch", branch: b.name, force: false });
   };
@@ -235,10 +234,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
         <div className="spacer" data-tauri-drag-region />
         <OpButton op="fetch" label="获取" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("获取", { op: "fetch" })} />
         <OpButton op="pull" label="拉取" icon="arrowDown" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("拉取", { op: "pull" })}>{!!st?.behind && <em className="num">{st.behind}</em>}</OpButton>
-        <OpButton op="push" label="推送" icon="arrowUp" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={async () => {
-          if (!st?.branch) { run("推送", { op: "push" }); return; }
-          if (await confirmDialog("推送到远程", <p>将当前分支 <code>{st.branch}</code> 推送到 origin（git push -u）。</p>, { okText: "推送" })) run("推送", { op: "push" });
-        }}>{!!st?.ahead && <em className="num">{st.ahead}</em>}</OpButton>
+        <OpButton op="push" label="推送" icon="arrowUp" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => setPushOpen(true)}>{!!st?.ahead && <em className="num">{st.ahead}</em>}</OpButton>
         <button className="btn icon ghost" title="刷新" aria-label="刷新" aria-busy={loading} disabled={loading} onClick={load}>{loading ? <span className="spin" /> : <Icon name="refresh" />}</button>
       </Toolbar>
       {cur && <GitRunBar run={cur} onRetry={() => run(cur.label, cur.args)} onUndo={undoInBar ? undoLast : undefined} onClose={() => dismissRun(target)} />}
@@ -274,7 +270,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
             {changes > 0 ? (
               <button className="gs-c" aria-expanded={files} onClick={() => setFiles(!files)}><b>{changes}</b> 个文件有改动<Icon name="chevron" size={12} className="chev" /></button>
             ) : <span className="gs-ok"><Icon name="checkCircle" size={14} />工作区干净</span>}
-            {changes > 0 && !st?.merging && <button className="btn small" disabled={busy} onClick={commitAll}>提交全部…</button>}
+            {changes > 0 && !st?.merging && <button className="btn small primary" disabled={busy} onClick={() => setCommitOpen(true)}><Icon name="check" size={14} />一键提交…</button>}
           </div>
           {files && changes > 0 && <div className="gs-files">{st!.files.map(([c, f]) => { const k = c.trim()[0] ?? "M"; return <div key={f} title={f}><span className={`st st-${k === "?" ? "A" : k}`}>{k === "?" ? "新" : k}</span><span>{f}</span></div>; })}</div>}
           {st?.merging && (
@@ -346,6 +342,21 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
             </div>
             {showCommit && <CommitPanel key={showCommit.hash} target={target} commit={showCommit} onClose={() => setShowCommit(null)} />}
           </div>
+          {commitOpen && (
+            <CommitDialog
+              target={target}
+              onClose={() => setCommitOpen(false)}
+              onCommitted={() => load()}
+              onPushed={() => load()}
+            />
+          )}
+          {pushOpen && (
+            <PushConfirmDialog
+              target={target}
+              onClose={() => setPushOpen(false)}
+              onPushed={() => load()}
+            />
+          )}
         </>
       )}
     </div>

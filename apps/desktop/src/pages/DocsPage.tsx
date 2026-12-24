@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, errText, onHubEvent, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
+import { api, errText, onHubEvent, onKbUpdated, timeAgo, type DocsState, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { FilterTabs } from "../components/FilterTabs";
@@ -237,6 +237,18 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     setDraft(null);
     load(undefined, !!activeTeam?.connected);
   }, [pid, projects.length, settings?.auto_scaffold_kb, extraKey, activeTeam?.space_id]);
+
+  // 监听一键提交落盘变更记录或骨架创建事件，自动刷新知识库索引
+  useEffect(() => {
+    const un = onKbUpdated((ev) => {
+      if (!ev.project_id || ev.project_id === pid) {
+        load(undefined, false);
+      }
+    });
+    return () => {
+      un.then((f) => f());
+    };
+  }, [pid, extraKey]);
 
   // 监听 SSE kb.updated 信号，实时刷新两级共享知识库
   useEffect(() => {

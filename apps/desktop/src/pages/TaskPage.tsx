@@ -5,6 +5,7 @@ import { api, type FileStat, type HookFinding, type KnowledgeManifest, type Task
 import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
+import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
@@ -894,8 +895,11 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
   const [error, setError] = useState<string | null>(null);
   const [sel, setSel] = useState<string | null>(null);
   const [diff, setDiff] = useState<string>("");
+  const [commitOpen, setCommitOpen] = useState(false);
+  const [pushOpen, setPushOpen] = useState(false);
   const task = detail.task;
   const session = detail.sessions[detail.sessions.length - 1];
+  const target = `task:${task.id}`;
 
   const load = () =>
     api
@@ -912,24 +916,12 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
     if (sel) api.diffFile(task.id, sel).then(setDiff).catch((e) => setDiff(errText(e)));
   }, [sel, tick]);
 
-  const commit = async () => {
-    const msg = await promptDialog("提交工作区改动", "", { body: <p className="muted">将 add -A 并提交到 {session.branch ?? "当前分支"}。建议 Conventional Commits：feat(scope): 中文摘要</p> });
-    if (!msg) return;
-    try {
-      const r = await api.gitOp(`task:${task.id}`, { op: "commit", message: msg });
-      toast("已提交", r.message, "success");
-      load();
-    } catch (e) {
-      toastError(e, "提交失败");
-    }
-  };
-
   const merge = async () => {
     if (!task.project_id || !session.branch) return;
-    const target = `project:${task.project_id}`;
+    const projectTarget = `project:${task.project_id}`;
     try {
-      const ov = await api.gitOverview(target, null, 1);
-      const findings: HookFinding[] = await api.gitPreMergeCheck(target, session.branch);
+      const ov = await api.gitOverview(projectTarget, null, 1);
+      const findings: HookFinding[] = await api.gitPreMergeCheck(projectTarget, session.branch);
       const blocked = findings.some((f) => f.level === "block");
       const ok = await confirmDialog(
         `合并 ${session.branch} → ${ov.status.branch ?? "当前分支"}`,
@@ -947,7 +939,7 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
         { okText: blocked ? "仍然合并" : "合并", danger: blocked },
       );
       if (!ok) return;
-      const r = await api.gitOp(target, { op: "merge", branch: session.branch });
+      const r = await api.gitOp(projectTarget, { op: "merge", branch: session.branch });
       if (r.ok) toast("合并完成", r.message, "success");
       else toast("合并冲突", `${r.message}：${r.conflicts.join(", ")}（可在“代码与分支”中中止或撤销）`, "warn");
     } catch (e) {
@@ -955,6 +947,7 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
     }
   };
 
+  const canGitCommit = session.workspace_mode === "worktree" || session.workspace_mode === "in_place";
   const total = files?.reduce((a, f) => [a[0] + f.additions, a[1] + f.deletions], [0, 0]) ?? [0, 0];
   return (
     <div className="sidepanel">
@@ -965,9 +958,10 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
         <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={load}><Icon name="refresh" /></button>
         <button className="btn icon ghost" title="关闭" aria-label="关闭改动面板" onClick={onClose}><Icon name="x" /></button>
       </div>
-      {session.workspace_mode !== "in_place" && (
+      {canGitCommit && (
         <div className="sp-actions">
-          <button className="btn small" disabled={!files?.length} onClick={commit}><Icon name="check" size={14} />提交改动</button>
+          <button className="btn small primary" onClick={() => setCommitOpen(true)}><Icon name="check" size={14} />一键提交…</button>
+          <button className="btn small" onClick={() => setPushOpen(true)} title="独立推送到远端（推送前确认远端与分支，禁止 force push）"><Icon name="arrowUp" size={14} />推送…</button>
           {session.workspace_mode === "worktree" && <button className="btn small" onClick={merge}><Icon name="merge" size={14} />合并到主检出…</button>}
         </div>
       )}
@@ -988,6 +982,22 @@ function ChangesPanel({ detail, tick, onClose }: { detail: TaskDetail; tick: num
           <div className="sp-diff-h"><code>{sel}</code></div>
           <DiffView diff={diff} />
         </div>
+      )}
+      {commitOpen && (
+        <CommitDialog
+          target={target}
+          taskTitle={task.title}
+          onClose={() => setCommitOpen(false)}
+          onCommitted={() => load()}
+          onPushed={() => load()}
+        />
+      )}
+      {pushOpen && (
+        <PushConfirmDialog
+          target={target}
+          onClose={() => setPushOpen(false)}
+          onPushed={() => load()}
+        />
       )}
     </div>
   );
