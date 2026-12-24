@@ -59,6 +59,8 @@ interface State {
   updateChecking: boolean;
   updateError: string | null;
   updateInstalling: boolean;
+  updateInstallError: string | null;
+  updateManualUrl: string | null;
   updateProgress: UpdateProgress | null;
   updateBannerHidden: boolean;
 }
@@ -106,6 +108,8 @@ let state: State = {
   updateChecking: false,
   updateError: null,
   updateInstalling: false,
+  updateInstallError: null,
+  updateManualUrl: null,
   updateProgress: null,
   updateBannerHidden: false,
 };
@@ -391,10 +395,13 @@ export const actions = {
     set({ updateChecking: true, updateError: null });
     try {
       const res = await api.updateCheck();
+      const manualUrl = res.latest?.html_url ?? res.manual_download_url;
       set({
         updateCheck: res,
         updateChecking: false,
         updateError: null,
+        updateInstallError: null,
+        updateManualUrl: manualUrl,
         updateBannerHidden: silent ? state.updateBannerHidden : false,
       });
       if (!silent) {
@@ -407,24 +414,32 @@ export const actions = {
       return res;
     } catch (e) {
       const msg = errText(e);
-      set({ updateChecking: false, updateError: msg });
+      const fallbackUrl =
+        state.updateManualUrl ??
+        (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
+        "https://github.com/Timonx-xx/devpulse/releases";
+      set({ updateChecking: false, updateError: msg, updateManualUrl: fallbackUrl });
       if (!silent) toastError(e, "检查更新失败");
       return null;
     }
   },
-  async installUpdate(allowUnverified = false) {
+  async installUpdate() {
     if (state.updateInstalling) return;
     set({
       updateInstalling: true,
-      updateProgress: { stage: "checking", downloaded: 0, total: null, percent: null, message: "正在准备下载更新…" },
+      updateInstallError: null,
+      updateBannerHidden: false,
+      updateProgress: { stage: "checking", downloaded: 0, total: null, percent: null, message: "正在读取更新清单（latest.json）…" },
     });
     try {
-      const res = await api.updateDownloadInstall(allowUnverified);
-      toast("更新已就绪", res.message, "success");
+      const res = await api.updateDownloadInstall();
+      toast("更新已安装", res.message, "success");
       set({
         updateInstalling: false,
+        updateInstallError: null,
+        updateManualUrl: res.manual_download_url,
         updateProgress: {
-          stage: "ready",
+          stage: "relaunching",
           downloaded: state.updateProgress?.total ?? 0,
           total: state.updateProgress?.total ?? null,
           percent: 100,
@@ -432,14 +447,33 @@ export const actions = {
         },
       });
     } catch (e) {
-      toastError(e, "安装更新失败");
-      set({ updateInstalling: false, updateProgress: null });
+      const msg = errText(e);
+      const fallbackUrl =
+        state.updateCheck?.latest?.html_url ??
+        state.updateCheck?.manual_download_url ??
+        state.updateManualUrl ??
+        (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
+        "https://github.com/Timonx-xx/devpulse/releases";
+      toastError(e, "应用内更新失败");
+      set({
+        updateInstalling: false,
+        updateInstallError: msg,
+        updateManualUrl: fallbackUrl,
+        updateProgress: {
+          stage: "error",
+          downloaded: state.updateProgress?.downloaded ?? 0,
+          total: state.updateProgress?.total ?? null,
+          percent: null,
+          message: msg,
+        },
+      });
     }
   },
   async dismissUpdate(persist = false) {
     const tag = state.updateCheck?.latest?.tag_name;
     set((s) => ({
       updateBannerHidden: true,
+      updateInstallError: null,
       updateCheck: persist && s.updateCheck ? { ...s.updateCheck, dismissed: true } : s.updateCheck,
     }));
     if (persist && tag) {

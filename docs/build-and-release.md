@@ -1,31 +1,104 @@
 # 构建与发布
 
-桌面发版前在构建环境设置 `DEVPULSE_RELEASE_TAG` 为完整 Release 标签（例如 `v0.2.28-v2-rust.d1d1827`）。关于页显示完整标签，更新检查使用去掉前导 v 的版本。未指定时读取 HEAD 精确匹配的标签，无有效版本时使用桌面 Cargo 包版本。
+桌面端已接入 **Tauri v2 Updater（`tauri-plugin-updater`）**：客户端检查 GitHub Release 上的 `latest.json`，校验更新包 Ed25519 数字签名后一键下载、静默安装并自动重启；**整个过程仅替换应用程序本身，不改动本地数据目录（`devpulse.db`、隔离工作区、附件与加密凭据库均原样保留）**。检查、验签或安装失败时，会给出可读中文提示并回退到 GitHub Release 手动下载链接。
 
-## Windows 安装包（在 macOS 上交叉编译）
+发版前在构建环境设置 `DEVPULSE_RELEASE_TAG` 为完整 Release 标签（例如 `v0.2.29-v2-rust.abc1234`）。关于页显示完整标签，更新检查与 `latest.json` 使用去掉前导 `v` 的 SemVer 版本。未指定时读取 HEAD 精确匹配的标签，无有效版本时回退桌面 Cargo/Tauri 配置版本。
+
+---
+
+## 更新包签名密钥（免费 · 自生成 · 切勿入库）
+
+Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验应用内更新包的完整性与来源，**与付费的 Windows Authenticode 代码签名证书完全无关**（Windows 首次手动安装仍可能出现 SmartScreen 提示，但已安装客户端的应用内自动更新会严格校验该签名）。
+
+- **私钥默认存放位置（不进 Git 仓库）**：`~/.tauri/devpulse-updater.key`（建议权限 `chmod 600 ~/.tauri/devpulse-updater.key`）
+- **对应公钥文件**：`~/.tauri/devpulse-updater.key.pub`（公钥已内置在 `apps/desktop/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，可公开入库）
+- **务必离线备份私钥**：一旦私钥丢失，旧版本客户端将无法校验新私钥签出的更新包，用户需要手动下载安装一次新包才能恢复自动更新。`.gitignore` 已屏蔽 `*.key` / `*.key.pub` / `*.pem`，严禁将私钥提交到仓库或公开日志。
+
+### 如需在新机器恢复或重新生成密钥
+- **恢复已有私钥（推荐）**：把备份的私钥放到 `~/.tauri/devpulse-updater.key` 并执行 `chmod 600 ~/.tauri/devpulse-updater.key`。
+- **重新生成新密钥对（仅在更换密钥时执行）**：
+  ```bash
+  cd apps/desktop
+  pnpm tauri signer generate -w ~/.tauri/devpulse-updater.key
+  chmod 600 ~/.tauri/devpulse-updater.key
+  ```
+  生成后将 `~/.tauri/devpulse-updater.key.pub` 中的公钥字符串更新到 `apps/desktop/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`（若设置私钥口令，打包时同时传入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）。
+
+---
+
+## 推荐一键打包命令（同步产出 updater 产物与 `latest.json`）
+
+`apps/desktop/scripts/release-build.mjs` 会自动完成：
+1. 读取 `DEVPULSE_RELEASE_TAG`（或 HEAD 精确标签）并通过 `--config '{"version":"..."}'` 注入一致版本号，确保 `.sig` 签名内嵌版本与 `latest.json` 严格一致；
+2. 读取私钥（优先级：`TAURI_SIGNING_PRIVATE_KEY` → `TAURI_SIGNING_PRIVATE_KEY_PATH` → `~/.tauri/devpulse-updater.key`），缺失时直接报错，防止误发未签名包；
+3. 自动收集本次构建的 updater 产物、`.sig` 签名与常规安装包到 `apps/desktop/dist-release/<tag>/`，并生成或**合并**统一的 `latest.json`（同一标签依次打包 Windows 与 macOS 时，双平台条目会自动合并进同一个 `latest.json`）。
+
+### Windows 安装包（在 macOS 上交叉编译）
 一次性准备：
 ```bash
 brew install nsis llvm lld
 rustup target add x86_64-pc-windows-msvc
 cargo install --locked cargo-xwin
 ```
-构建：
+打包（自动补齐 Homebrew LLVM PATH、生成 NSIS 安装包 + `.sig` + `latest.json`）：
 ```bash
 cd apps/desktop
 pnpm install
-PATH="/opt/homebrew/opt/llvm/bin:$PATH" pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
+DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:win
 ```
-产物：`target/x86_64-pc-windows-msvc/release/bundle/nsis/DevPulse_<版本>_x64-setup.exe`
+产出目录：`apps/desktop/dist-release/<tag>/`
+- `DevPulse_<版本>_x64-setup.exe`（Windows 首次安装器，同时也是 Tauri v2 静默更新包）
+- `DevPulse_<版本>_x64-setup.exe.sig`（更新签名）
+- `latest.json`（含 `windows-x86_64` 条目）
+
+### macOS 安装包（Apple Silicon / Intel）
+```bash
+cd apps/desktop
+pnpm install
+DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:mac
+```
+产出目录：`apps/desktop/dist-release/<tag>/`
+- `DevPulse_<版本>_<arch>.app.tar.gz` 与 `.sig`（Tauri v2 应用内更新包与签名）
+- `DevPulse_<版本>_<arch>.dmg`（首次安装镜像）
+- `latest.json`（自动合并 `darwin-aarch64` / `darwin-x86_64` 条目）
+
+### 发布到 GitHub Release
+将 `apps/desktop/dist-release/<tag>/` 下全部文件（含 `latest.json`、更新包、`.sig` 与 `.dmg`）上传至对应 Release：
+```bash
+gh release create "$DEVPULSE_RELEASE_TAG" apps/desktop/dist-release/"$DEVPULSE_RELEASE_TAG"/* \
+  --repo Timonx-xx/devpulse \
+  --prerelease \
+  --title "DevPulse $DEVPULSE_RELEASE_TAG"
+```
+> 正式版去掉 `--prerelease` 即可由 `https://github.com/Timonx-xx/devpulse/releases/latest/download/latest.json` 自动命中；客户端开启「接收预发布版本」时会自动优先读取最新附带 `latest.json` 的预发布清单。
+
+### 手动调用底层命令（备选）
+若不通过 `pnpm release:win` / `pnpm release:mac`，直接调用 `pnpm tauri build` 时必须传入私钥与版本号，并在构建后单独生成清单：
+```bash
+cd apps/desktop
+export DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha>
+export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/devpulse-updater.key)"
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""   # 若私钥无口令
+VER="${DEVPULSE_RELEASE_TAG#v}"
+
+# Windows 交叉编译
+PATH="/opt/homebrew/opt/llvm/bin:$PATH" pnpm tauri build \
+  --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis \
+  --config "{\"version\":\"$VER\"}"
+
+# macOS 本地编译
+pnpm tauri build --bundles app,dmg --config "{\"version\":\"$VER\"}"
+
+# 汇总产物并生成 latest.json
+pnpm release:manifest -- --tag "$DEVPULSE_RELEASE_TAG"
+```
 
 说明：
-- 安装包**未签名**：首次运行 Windows SmartScreen 会提示“已保护你的电脑”，点“更多信息 → 仍要运行”。
-- 安装模式为当前用户（无需管理员）；缺 WebView2 时安装器会自动下载引导程序（需联网）。
+- Windows 安装包未购买 Authenticode 证书：首次手动运行 SmartScreen 会提示“已保护你的电脑”，点“更多信息 → 仍要运行”。应用内更新阶段由 Tauri Updater 校验自生成 Ed25519 签名后以 `quiet` 模式静默安装并自动重启。
+- 安装模式为当前用户（`currentUser`，无需管理员）；缺 WebView2 时安装器会自动下载引导程序（需联网）。
 - 依赖：目标机需已安装 Git 与 codex（`npm i -g @openai/codex` 后执行 `codex login`）。
 
-## macOS
-```bash
-cd apps/desktop && pnpm tauri build --bundles app,dmg
-```
+---
 
 ## 团队中心
 Docker Compose 部署（推荐，完整教程见 [hub-deploy.md](hub-deploy.md)）：

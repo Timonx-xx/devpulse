@@ -7,7 +7,10 @@
     "dev": "vite",
     "test": "tsc -p tests && vitest run",
     "build": "tsc -b && vite build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "release:win": "node scripts/release-build.mjs --target win",
+    "release:mac": "node scripts/release-build.mjs --target mac",
+    "release:manifest": "node scripts/generate-latest-json.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

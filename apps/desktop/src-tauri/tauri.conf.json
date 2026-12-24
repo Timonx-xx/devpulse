@@ -30,6 +30,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis", "app", "dmg"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "shortDescription": "DevPulse 研发工作台",
@@ -43,6 +44,17 @@
         "displayLanguageSelector": false
       },
       "webviewInstallMode": { "type": "downloadBootstrapper" }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDY0MzQyRDVGOTJGMzAzNjEKUldSaEEvT1NYeTAwWkpVc24waUJZYjh0NS9pYjFJWExTUlA1QnV4ZzZpNjMwUnVrNjNvQ1JTTksK",
+      "endpoints": [
+        "https://github.com/Timonx-xx/devpulse/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "quiet"
+      }
     }
   }
 }

@@ -49,6 +49,31 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// 更新安装前释放允许关闭标记，并优雅停止后台任务与子进程（保留数据目录不动）。
+pub(crate) async fn prepare_for_update_install(app: &tauri::AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        st.allow_close.store(true, Ordering::SeqCst);
+    }
+    if let Some(bot) = app.try_state::<feishu::BotHandle>() {
+        bot.shutdown();
+    }
+    if let Some(qa) = app.try_state::<Arc<kb_qa::KbQaService>>() {
+        let qa = qa.inner().clone();
+        qa.stop_all().await;
+    }
+    if let Some(st) = app.try_state::<AppState>() {
+        let engine = st.engine.clone();
+        engine.shutdown().await;
+    }
+}
+
+/// 若安装阶段失败未能退出，恢复窗口关闭拦截状态。
+pub(crate) fn revert_update_install_close_flag(app: &tauri::AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        st.allow_close.store(false, Ordering::SeqCst);
+    }
+}
+
 fn normalize_close_behavior(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim) {
         Some("minimize") => "minimize",
@@ -1963,6 +1988,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let default_data_dir = app.path().app_data_dir().expect("app data dir");
             let config_dir = app.path().app_config_dir().unwrap_or_else(|_| default_data_dir.clone());

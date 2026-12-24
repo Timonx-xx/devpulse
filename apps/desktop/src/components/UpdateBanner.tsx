@@ -5,50 +5,59 @@ import { actions, toastError, useStore } from "../store";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
-import { confirmDialog } from "./Modals";
+
+const FALLBACK_RELEASES_URL = "https://github.com/Timonx-xx/devpulse/releases";
 
 export function UpdateBanner() {
   const check = useStore((s) => s.updateCheck);
   const installing = useStore((s) => s.updateInstalling);
+  const installErr = useStore((s) => s.updateInstallError);
+  const manualUrlState = useStore((s) => s.updateManualUrl);
   const progress = useStore((s) => s.updateProgress);
   const hidden = useStore((s) => s.updateBannerHidden);
   const [notesOpen, setNotesOpen] = useState(false);
 
-  const latest = check?.latest;
-  const visible = Boolean(installing || (check?.has_update && latest && !check.dismissed && !hidden));
-  if (!visible || !latest) return null;
+  const latest = check?.latest ?? null;
+  const visible = Boolean(
+    installing ||
+      installErr ||
+      (check?.has_update && latest && !check.dismissed && !hidden),
+  );
+  if (!visible) return null;
 
   const pct = progress?.percent != null ? Math.round(progress.percent) : null;
-  const missingSha = Boolean(latest.asset && !latest.asset.sha256);
+  const manualUrl =
+    latest?.html_url ?? check?.manual_download_url ?? manualUrlState ?? FALLBACK_RELEASES_URL;
 
-  const handleInstall = async () => {
-    if (!latest.asset) return;
-    if (missingSha) {
-      const ok = await confirmDialog(
-        "未提供 SHA-256 校验值",
-        <p>
-          该安装包（<code>{latest.asset.name}</code>）未提供 SHA-256 校验值，无法自动校验下载文件完整性。请确认信任该发布源后再继续安装。
-        </p>,
-        { danger: true, okText: "确认并继续安装" },
-      );
-      if (!ok) return;
-      actions.installUpdate(true);
-      return;
-    }
-    actions.installUpdate(false);
-  };
+  const openManualDownload = () => openUrl(manualUrl).catch(toastError);
 
   return (
     <>
-      <div className="banner update" role="status">
-        <Icon name="spark" />
+      <div className={"banner " + (installErr ? "warn" : "update")} role="status">
+        <Icon name={installErr ? "alert" : "spark"} />
         <div className="banner-t">
           <div className="update-line">
-            <strong>发现新版本 {latest.tag_name}</strong>
-            {latest.prerelease && <span className="pill">预发布</span>}
-            {missingSha && <span className="pill s-attention">未提供 SHA-256 校验值</span>}
-            {latest.asset && <span className="muted">{latest.asset.name} · {formatBytes(latest.asset.size)}</span>}
+            {installErr ? (
+              <strong>应用内更新失败{latest ? `（${latest.tag_name}）` : ""}</strong>
+            ) : (
+              <strong>发现新版本 {latest?.tag_name ?? ""}</strong>
+            )}
+            {latest?.prerelease && <span className="pill">预发布</span>}
+            {!installErr && latest?.asset?.signed && (
+              <span className="pill">签名校验 · 静默重启</span>
+            )}
+            {!installErr && latest?.asset && (
+              <span className="muted">
+                {latest.asset.name}
+                {latest.asset.size ? ` · ${formatBytes(latest.asset.size)}` : ""}
+              </span>
+            )}
           </div>
+          {installErr && (
+            <div className="update-prog-wrap">
+              <small className="bad">{installErr}</small>
+            </div>
+          )}
           {installing && progress && (
             <div className="update-prog-wrap">
               <div className="update-prog">
@@ -57,42 +66,71 @@ export function UpdateBanner() {
               <small className="muted">
                 {progress.message}
                 {pct != null ? ` ${pct}%` : ""}
+                {progress.total ? `（${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}）` : ""}
               </small>
             </div>
           )}
         </div>
         <div className="update-actions">
-          {latest.asset ? (
-            <button className="btn small primary" disabled={installing} onClick={handleInstall}>
-              {installing ? "更新中…" : "一键下载并安装"}
+          {installErr ? (
+            <>
+              <button className="btn small primary" onClick={openManualDownload}>
+                <Icon name="external" size={14} />
+                手动下载安装包
+              </button>
+              {latest?.asset && (
+                <button className="btn small" disabled={installing} onClick={() => actions.installUpdate()}>
+                  重试自动更新
+                </button>
+              )}
+            </>
+          ) : latest?.asset ? (
+            <button className="btn small primary" disabled={installing} onClick={() => actions.installUpdate()}>
+              {installing ? "更新中…" : "一键更新并重启"}
             </button>
           ) : (
-            <button className="btn small primary" onClick={() => openUrl(latest.html_url).catch(toastError)}>
-              打开发布页
+            <button className="btn small primary" onClick={openManualDownload}>
+              <Icon name="external" size={14} />
+              手动下载安装包
             </button>
           )}
-          <button className="btn small" onClick={() => setNotesOpen(true)}>更新说明</button>
+          {latest && (
+            <button className="btn small" onClick={() => setNotesOpen(true)}>
+              更新说明
+            </button>
+          )}
           {!installing && (
-            <button className="btn icon ghost" title="稍后提醒" aria-label="稍后提醒" onClick={() => actions.dismissUpdate(false)}>
+            <button
+              className="btn icon ghost"
+              title="稍后提醒"
+              aria-label="稍后提醒"
+              onClick={() => actions.dismissUpdate(false)}
+            >
               <Icon name="x" size={14} />
             </button>
           )}
         </div>
       </div>
 
-      {notesOpen && (
+      {notesOpen && latest && (
         <Dialog
           wide
           title={`新版本 ${latest.tag_name}`}
           onClose={() => setNotesOpen(false)}
           actions={
             <>
-              <button className="btn ghost" onClick={() => { setNotesOpen(false); actions.dismissUpdate(true); }}>
+              <button
+                className="btn ghost"
+                onClick={() => {
+                  setNotesOpen(false);
+                  actions.dismissUpdate(true);
+                }}
+              >
                 忽略此版本
               </button>
-              <button className="btn" onClick={() => openUrl(latest.html_url).catch(toastError)}>
+              <button className="btn" onClick={openManualDownload}>
                 <Icon name="external" size={14} />
-                在 GitHub 查看
+                手动下载 / GitHub Release
               </button>
               {latest.asset && (
                 <button
@@ -100,32 +138,36 @@ export function UpdateBanner() {
                   disabled={installing}
                   onClick={() => {
                     setNotesOpen(false);
-                    void handleInstall();
+                    void actions.installUpdate();
                   }}
                 >
-                  {installing ? "更新中…" : "一键下载并安装"}
+                  {installing ? "更新中…" : "一键更新并重启"}
                 </button>
               )}
             </>
           }
         >
           <div className="update-meta">
-            <span>当前版本：<code>{check?.current_tag ?? check?.current_version}</code></span>
-            <span>目标版本：<code>{latest.tag_name}</code></span>
+            <span>
+              当前版本：<code>{check?.current_tag ?? check?.current_version}</code>
+            </span>
+            <span>
+              目标版本：<code>{latest.tag_name}</code>
+            </span>
             {latest.asset && (
               <span>
-                安装包：<code>{latest.asset.name}</code>（{formatBytes(latest.asset.size)}
-                {latest.asset.sha256 ? " · 含 SHA-256 校验" : " · 未提供 SHA-256 校验值"}）
+                更新包：<code>{latest.asset.name}</code>
+                {latest.asset.size ? `（${formatBytes(latest.asset.size)} · Ed25519 签名校验）` : "（Ed25519 签名校验）"}
               </span>
             )}
           </div>
-          {missingSha && (
-            <div className="banner warn small" style={{ marginBottom: 10 }}>
-              <span className="banner-t">该安装包未提供 SHA-256 校验值，无法自动校验完整性，安装前需再次确认。</span>
-            </div>
-          )}
+          <p className="muted small" style={{ marginBottom: 10 }}>
+            自动更新仅替换应用程序本身，静默安装后自动重启，本地数据目录、任务记录与配置保持不变。
+          </p>
           {!latest.asset && (
-            <p className="muted">该 Release 暂未包含当前系统架构的自动安装包，可前往 GitHub Release 页面手动下载。</p>
+            <p className="muted">
+              该 Release 暂未包含当前系统架构的应用内签名更新包，可点击「手动下载 / GitHub Release」获取安装包。
+            </p>
           )}
           <div className="update-notes">
             <Markdown text={latest.body?.trim() || "该版本未提供文字更新说明。"} />

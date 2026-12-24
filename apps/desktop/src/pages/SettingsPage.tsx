@@ -976,6 +976,8 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   const checking = useStore((s) => s.updateChecking);
   const checkErr = useStore((s) => s.updateError);
   const installing = useStore((s) => s.updateInstalling);
+  const installErr = useStore((s) => s.updateInstallError);
+  const manualUrlState = useStore((s) => s.updateManualUrl);
   const progress = useStore((s) => s.updateProgress);
 
   useEffect(() => {
@@ -1006,14 +1008,27 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
 
   const latest = check?.latest ?? null;
   const pct = progress?.percent != null ? Math.round(progress.percent) : null;
+  const manualUrl =
+    latest?.html_url ??
+    check?.manual_download_url ??
+    manualUrlState ??
+    cfg?.manual_download_url ??
+    "https://github.com/Timonx-xx/devpulse/releases";
   const versionLabel = info
     ? `DevPulse ${info.build_tag ?? info.version}${!info.build_tag && info.build_commit ? ` (${info.build_commit})` : ""}`
     : "—";
 
   const statusText = checking
-    ? "正在检查 GitHub Release…"
+    ? "正在检查 GitHub Release（latest.json）…"
     : checkErr
-      ? <span className="bad">{checkErr}</span>
+      ? (
+        <span className="update-line">
+          <span className="bad">{checkErr}</span>
+          <button className="btn small" onClick={() => openUrl(manualUrl).catch(toastError)}>
+            <Icon name="external" size={14} />手动下载
+          </button>
+        </span>
+      )
       : !check
         ? "尚未检查"
         : check.has_update && latest
@@ -1023,7 +1038,7 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   const statusDesc = check
     ? `上次检查：${timeAgo(check.checked_at)} · 仓库 ${check.repo}`
     : cfg
-      ? `将从 GitHub Release（${cfg.repo}）检查更新`
+      ? `将从 GitHub Release（${cfg.repo}）的 latest.json 检查签名更新`
       : undefined;
 
   const repoDirty = cfg != null && repoInput.trim() !== cfg.repo;
@@ -1031,7 +1046,7 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
 
   return (
     <>
-      <Group title="版本与更新">
+      <Group title="版本与更新" note="应用内更新通过 Tauri Updater 校验 Ed25519 数字签名，静默替换程序并自动重启；本地数据目录与配置保持不变。">
         <Row label="当前版本" desc={statusDesc}>
           <span>{versionLabel}</span>
           <button className="btn small" disabled={checking || installing} onClick={() => actions.checkUpdate(false)}>
@@ -1048,50 +1063,43 @@ function About({ onOpenStorage }: { onOpenStorage: () => void }) {
                 <strong>{latest.name || latest.tag_name}</strong>
                 <span className="pill">{latest.tag_name}</span>
                 {latest.prerelease && <span className="pill s-attention">预发布</span>}
-                {latest.asset && !latest.asset.sha256 && <span className="pill s-attention">未提供 SHA-256 校验值</span>}
+                {latest.asset?.signed && <span className="pill">Ed25519 签名校验</span>}
               </div>
               <div className="update-actions">
                 {latest.asset ? (
                   <button
                     className="btn small primary"
                     disabled={installing}
-                    onClick={async () => {
-                      if (!latest.asset) return;
-                      if (!latest.asset.sha256) {
-                        const ok = await confirmDialog(
-                          "未提供 SHA-256 校验值",
-                          <p>
-                            该安装包（<code>{latest.asset.name}</code>）未提供 SHA-256 校验值，无法自动校验下载文件完整性。请确认信任该发布源后再继续安装。
-                          </p>,
-                          { danger: true, okText: "确认并继续安装" },
-                        );
-                        if (!ok) return;
-                        actions.installUpdate(true);
-                        return;
-                      }
-                      actions.installUpdate(false);
-                    }}
+                    onClick={() => actions.installUpdate()}
                   >
-                    {installing ? "更新中…" : "一键下载并安装更新"}
+                    {installing ? "更新中…" : "一键更新并重启"}
                   </button>
                 ) : (
-                  <button className="btn small primary" onClick={() => openUrl(latest.html_url).catch(toastError)}>
-                    <Icon name="external" size={14} />前往发布页下载
+                  <button className="btn small primary" onClick={() => openUrl(manualUrl).catch(toastError)}>
+                    <Icon name="external" size={14} />手动下载安装包
                   </button>
                 )}
                 <button className="btn small" onClick={() => setShowNotes((v) => !v)}>
                   {showNotes ? "收起说明" : "更新说明"}
                 </button>
-                <button className="link" onClick={() => openUrl(latest.html_url).catch(toastError)}>
-                  GitHub Release
+                <button className="link" onClick={() => openUrl(manualUrl).catch(toastError)}>
+                  手动下载 / Release
                 </button>
               </div>
             </div>
             <small className="muted">
               {latest.asset
-                ? `匹配安装包：${latest.asset.name}（${formatBytes(latest.asset.size)}${latest.asset.sha256 ? " · 自动校验 SHA-256" : " · 未提供 SHA-256 校验值"}）`
-                : "该版本暂未附带当前系统架构的安装包，请点击“前往发布页下载”。"}
+                ? `更新包：${latest.asset.name}${latest.asset.size ? `（${formatBytes(latest.asset.size)}）` : ""} · 校验签名后静默安装并自动重启（数据目录不动）`
+                : "该版本暂未附带当前系统架构的应用内签名更新包，请点击「手动下载安装包」。"}
             </small>
+            {installErr && (
+              <div className="banner warn small">
+                <span className="banner-t">{installErr}</span>
+                <button className="btn small primary" onClick={() => openUrl(manualUrl).catch(toastError)}>
+                  <Icon name="external" size={14} />前往手动下载
+                </button>
+              </div>
+            )}
             {installing && progress && (
               <div className="update-prog-wrap">
                 <div className="update-prog">

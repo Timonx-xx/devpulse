@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+/**
+ * 扫描 Tauri 打包产物与 `.sig` 签名文件，整理到发布目录并生成/合并 `latest.json`。
+ *
+ * 用法示例：
+ *   node scripts/generate-latest-json.mjs \
+ *     --tag v0.2.29-v2-rust.abc1234 \
+ *     --repo Timonx-xx/devpulse \
+ *     --target-dir ../../target \
+ *     --out-dir dist-release/v0.2.29-v2-rust.abc1234 \
+ *     --notes "修复若干问题并支持应用内静默更新"
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const DEFAULT_REPO = "Timonx-xx/devpulse";
+
+/**
+ * 去掉标签前导 v/V，并校验是否为 Tauri updater 可解析的三段式 SemVer。
+ */
+export function normalizeVersion(tagOrVersion) {
+  const raw = String(tagOrVersion ?? "").trim();
+  const stripped = raw.replace(/^[vV]/, "");
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(stripped)) {
+    throw new Error(`无效版本号或发布标签「${raw}」，需满足 SemVer（如 v0.2.29-v2-rust.abc1234）`);
+  }
+  return stripped;
+}
+
+/**
+ * 生成 GitHub Release 资产直链（对标签与文件名逐段做 URL 编码）。
+ */
+export function buildReleaseAssetUrl(repo, tag, fileName) {
+  const cleanRepo = String(repo).trim().replace(/^\/+|\/+$/g, "");
+  return `https://github.com/${cleanRepo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(fileName)}`;
+}
+
+/**
+ * 读取 `.sig` 文件内容并做基本格式校验（Tauri minisign 签名为单行或多行 Base64 字符串）。
+ */
+export function readSignatureFile(sigPath) {
+  if (!fs.existsSync(sigPath)) {
+    throw new Error(`缺少签名文件：${sigPath}（请确认打包时已提供 TAURI_SIGNING_PRIVATE_KEY）`);
+  }
+  const content = fs.readFileSync(sigPath, "utf8").trim();
+  if (!content) {
+    throw new Error(`签名文件为空：${sigPath}`);
+  }
+  return content;
+}
+
+/**
+ * 扫描 Tauri `target/` 下已生成的 updater 产物与配套 `.sig` 文件。
+ * 返回平台条目列表与需要一起上传的辅助安装包（如 `.dmg`）。
+ */
+export function discoverUpdaterArtifacts(targetDir, version, onlyTarget = null) {
+  const platforms = [];
+  const extraFiles = [];
+
+  const wantWin = !onlyTarget || onlyTarget === "win" || onlyTarget === "windows";
+  const wantMac = !onlyTarget || onlyTarget === "mac" || onlyTarget === "macos" || onlyTarget === "darwin";
+
+  if (wantWin) {
+    const nsisDirs = [
+      path.join(targetDir, "x86_64-pc-windows-msvc", "release", "bundle", "nsis"),
+      path.join(targetDir, "release", "bundle", "nsis"),
+    ];
+    for (const dir of nsisDirs) {
+      if (!fs.existsSync(dir)) continue;
+      const entries = fs.readdirSync(dir);
+      const setupExe = entries
+        .filter((f) => f.endsWith("-setup.exe"))
+        .sort((a, b) => fs.statSync(path.join(dir, b)).mtimeMs - fs.statSync(path.join(dir, a)).mtimeMs)[0];
+      if (!setupExe) continue;
+      const exePath = path.join(dir, setupExe);
+      const sigPath = `${exePath}.sig`;
+      platforms.push({
+        platform: "windows-x86_64",
+        sourceFile: exePath,
+        sigFile: sigPath,
+        uploadName: setupExe,
+      });
+      break;
+    }
+  }
+
+  if (wantMac) {
+    const macCandidates = [
+      {
+        platform: "darwin-aarch64",
+        archSuffix: "aarch64",
+        bundleDir: path.join(targetDir, "aarch64-apple-darwin", "release", "bundle"),
+      },
+      {
+        platform: "darwin-x86_64",
+        archSuffix: "x64",
+        bundleDir: path.join(targetDir, "x86_64-apple-darwin", "release", "bundle"),
+      },
+      {
+        platform: process.arch === "arm64" ? "darwin-aarch64" : "darwin-x86_64",
+        archSuffix: process.arch === "arm64" ? "aarch64" : "x64",
+        bundleDir: path.join(targetDir, "release", "bundle"),
+      },
+    ];
+    const seenMacPlatforms = new Set();
+    for (const c of macCandidates) {
+      if (seenMacPlatforms.has(c.platform)) continue;
+      const macosDir = path.join(c.bundleDir, "macos");
+      if (!fs.existsSync(macosDir)) continue;
+      const entries = fs.readdirSync(macosDir);
+      const tarGz = entries
+        .filter((f) => f.endsWith(".app.tar.gz"))
+        .sort((a, b) => fs.statSync(path.join(macosDir, b)).mtimeMs - fs.statSync(path.join(macosDir, a)).mtimeMs)[0];
+      if (!tarGz) continue;
+      const tarPath = path.join(macosDir, tarGz);
+      const sigPath = `${tarPath}.sig`;
+      const basePrefix = tarGz.replace(/\.app\.tar\.gz$/, "");
+      // 防止 aarch64 与 x64 产物在同一个 GitHub Release 里重名覆盖
+      const uploadName = `${basePrefix}_${version}_${c.archSuffix}.app.tar.gz`;
+      platforms.push({
+        platform: c.platform,
+        sourceFile: tarPath,
+        sigFile: sigPath,
+        uploadName,
+      });
+      seenMacPlatforms.add(c.platform);
+
+      const dmgDir = path.join(c.bundleDir, "dmg");
+      if (fs.existsSync(dmgDir)) {
+        for (const f of fs.readdirSync(dmgDir).filter((x) => x.endsWith(".dmg"))) {
+          extraFiles.push({ sourceFile: path.join(dmgDir, f), uploadName: f });
+        }
+      }
+    }
+  }
+
+  return { platforms, extraFiles };
+}
+
+/**
+ * 构建或合并 Tauri v2 静态更新清单 `latest.json`。
+ */
+export function buildLatestManifest({
+  tag,
+  repo = DEFAULT_REPO,
+  notes = "",
+  pubDate = new Date().toISOString(),
+  artifacts,
+  existingManifest = null,
+}) {
+  const version = normalizeVersion(tag);
+  const mergedPlatforms =
+    existingManifest && existingManifest.version === version && existingManifest.platforms
+      ? { ...existingManifest.platforms }
+      : {};
+
+  for (const item of artifacts) {
+    const signature = item.signature ?? readSignatureFile(item.sigFile);
+    const url = item.url ?? buildReleaseAssetUrl(repo, tag, item.uploadName);
+    mergedPlatforms[item.platform] = {
+      signature,
+      url,
+    };
+  }
+
+  if (Object.keys(mergedPlatforms).length === 0) {
+    throw new Error("未发现任何带签名的 updater 产物，无法生成 latest.json");
+  }
+
+  return {
+    version,
+    notes: notes || existingManifest?.notes || `DevPulse ${tag}`,
+    pub_date: pubDate,
+    platforms: mergedPlatforms,
+  };
+}
+
+/**
+ * 将 updater 产物、`.sig`、附加安装包（如 `.dmg`）和 `latest.json` 一并整理到输出目录。
+ */
+export function stageReleaseDirectory({
+  tag,
+  repo = DEFAULT_REPO,
+  notes = "",
+  pubDate = new Date().toISOString(),
+  artifacts,
+  extraFiles = [],
+  outDir,
+  mergeExisting = true,
+}) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const manifestPath = path.join(outDir, "latest.json");
+  let existingManifest = null;
+  if (mergeExisting && fs.existsSync(manifestPath)) {
+    try {
+      existingManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    } catch {
+      existingManifest = null;
+    }
+  }
+
+  const stagedFiles = [];
+  for (const item of artifacts) {
+    const sigContent = readSignatureFile(item.sigFile);
+    const destArtifact = path.join(outDir, item.uploadName);
+    const destSig = `${destArtifact}.sig`;
+    fs.copyFileSync(item.sourceFile, destArtifact);
+    fs.writeFileSync(destSig, `${sigContent}\n`, "utf8");
+    stagedFiles.push(destArtifact, destSig);
+  }
+  for (const extra of extraFiles) {
+    const dest = path.join(outDir, extra.uploadName);
+    fs.copyFileSync(extra.sourceFile, dest);
+    stagedFiles.push(dest);
+  }
+
+  const manifest = buildLatestManifest({
+    tag,
+    repo,
+    notes,
+    pubDate,
+    artifacts,
+    existingManifest,
+  });
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  stagedFiles.push(manifestPath);
+
+  return { manifest, manifestPath, stagedFiles };
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    tag: process.env.DEVPULSE_RELEASE_TAG ?? "",
+    repo: process.env.DEVPULSE_UPDATE_REPO ?? DEFAULT_REPO,
+    targetDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "target"),
+    outDir: "",
+    notes: "",
+    onlyTarget: null,
+    explicitArtifacts: [],
+    noMerge: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--tag") opts.tag = argv[++i] ?? "";
+    else if (arg === "--repo") opts.repo = argv[++i] ?? DEFAULT_REPO;
+    else if (arg === "--target-dir") opts.targetDir = path.resolve(argv[++i] ?? "");
+    else if (arg === "--out-dir") opts.outDir = path.resolve(argv[++i] ?? "");
+    else if (arg === "--notes") opts.notes = argv[++i] ?? "";
+    else if (arg === "--only") opts.onlyTarget = argv[++i] ?? null;
+    else if (arg === "--no-merge") opts.noMerge = true;
+    else if (arg === "--artifact") {
+      // 格式：--artifact windows-x86_64=/path/to/DevPulse_0.2.29_x64-setup.exe
+      const raw = argv[++i] ?? "";
+      const eq = raw.indexOf("=");
+      if (eq <= 0) throw new Error(`--artifact 参数格式应为 <platform>=<filePath>，收到：${raw}`);
+      const platform = raw.slice(0, eq).trim();
+      const sourceFile = path.resolve(raw.slice(eq + 1).trim());
+      opts.explicitArtifacts.push({
+        platform,
+        sourceFile,
+        sigFile: `${sourceFile}.sig`,
+        uploadName: path.basename(sourceFile),
+      });
+    } else if (arg === "--help" || arg === "-h") {
+      console.log(
+        "用法: node scripts/generate-latest-json.mjs --tag <vX.Y.Z[-pre]> [--repo owner/repo] [--target-dir path] [--out-dir path] [--only win|mac] [--notes text] [--artifact platform=file]",
+      );
+      process.exit(0);
+    }
+  }
+  return opts;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const opts = parseCliArgs(process.argv.slice(2));
+    if (!opts.tag) {
+      throw new Error("请通过 --tag 或环境变量 DEVPULSE_RELEASE_TAG 指定发布标签（例如 v0.2.29-v2-rust.abc1234）");
+    }
+    const version = normalizeVersion(opts.tag);
+    const outDir =
+      opts.outDir ||
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "dist-release", opts.tag);
+
+    let artifacts = opts.explicitArtifacts;
+    let extraFiles = [];
+    if (artifacts.length === 0) {
+      const discovered = discoverUpdaterArtifacts(opts.targetDir, version, opts.onlyTarget);
+      artifacts = discovered.platforms;
+      extraFiles = discovered.extraFiles;
+    }
+
+    const { manifest, manifestPath, stagedFiles } = stageReleaseDirectory({
+      tag: opts.tag,
+      repo: opts.repo,
+      notes: opts.notes,
+      artifacts,
+      extraFiles,
+      outDir,
+      mergeExisting: !opts.noMerge,
+    });
+
+    console.log(`\n[devpulse-release] 已生成更新清单：${manifestPath}`);
+    console.log(`[devpulse-release] 版本：${manifest.version} · 平台：${Object.keys(manifest.platforms).join(", ")}`);
+    console.log("[devpulse-release] 待上传到 GitHub Release 的文件：");
+    for (const f of stagedFiles) {
+      console.log(`  - ${f}`);
+    }
+  } catch (err) {
+    console.error(`[devpulse-release] 失败：${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}

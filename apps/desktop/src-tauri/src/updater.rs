@@ -1,17 +1,16 @@
-//! App 内更新：检查 GitHub Release、匹配平台安装包、流式下载并校验 SHA-256、一键触发安装更新。
+//! App 内更新：基于 `tauri-plugin-updater` 检查 GitHub Release `latest.json`，
+//! 校验自生成 Ed25519（minisign）更新签名，一键下载、静默安装并自动重启（数据目录不动）。
+//! 检查或安装失败时提供可读中文报错，并保留 GitHub Release 手动下载回退链接。
 
 use std::cmp::Ordering;
-use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use devpulse_core::Store;
 use devpulse_core::ids::now_ms;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tauri::{Emitter, State};
+use tauri_plugin_updater::{Error as UpdaterError, RemoteRelease, Update, UpdaterExt};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -22,13 +21,25 @@ const META_REPO: &str = "update_repo";
 const META_PRERELEASE: &str = "update_include_prerelease";
 const META_DISMISSED_TAG: &str = "update_dismissed_tag";
 const API_BASE: &str = "https://api.github.com";
+const GITHUB_BASE: &str = "https://github.com";
 
 type CmdResult<T> = Result<T, String>;
 
-/// 更新器运行时状态（防止并发重复下载安装）。
+struct PendingUpdate {
+    repo: String,
+    include_prerelease: bool,
+    tag_name: String,
+    release_name: String,
+    html_url: String,
+    prerelease: bool,
+    update: Update,
+}
+
+/// 更新器运行时状态（防止并发重复下载安装，并缓存最近一次检查命中的签名更新包）。
 pub struct UpdaterState {
     http: reqwest::Client,
     install_lock: Arc<Mutex<()>>,
+    pending: Arc<Mutex<Option<PendingUpdate>>>,
 }
 
 impl UpdaterState {
@@ -37,6 +48,7 @@ impl UpdaterState {
         Self {
             http,
             install_lock: Arc::new(Mutex::new(())),
+            pending: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -53,7 +65,7 @@ fn build_http_client(allow_loopback: bool) -> Result<reqwest::Client, reqwest::E
     });
     reqwest::Client::builder()
         .user_agent(format!("DevPulse/{}", env!("DEVPULSE_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
         .redirect(policy)
         .build()
 }
@@ -72,6 +84,7 @@ pub struct UpdateConfig {
     pub default_repo: String,
     pub include_prerelease: bool,
     pub dismissed_tag: Option<String>,
+    pub manual_download_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -84,10 +97,10 @@ pub struct SaveUpdateConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateAsset {
     pub name: String,
-    pub size: u64,
+    pub size: Option<u64>,
     pub download_url: String,
-    pub content_type: Option<String>,
-    pub sha256: Option<String>,
+    pub target: String,
+    pub signed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +125,7 @@ pub struct UpdateCheckResult {
     pub has_update: bool,
     pub dismissed: bool,
     pub checked_at: i64,
+    pub manual_download_url: String,
     pub latest: Option<ReleaseInfo>,
 }
 
@@ -127,12 +141,12 @@ pub struct UpdateProgress {
 #[derive(Debug, Clone, Serialize)]
 pub struct InstallUpdateResult {
     pub tag_name: String,
-    pub file_path: String,
-    pub sha256: String,
+    pub version: String,
     pub verified: bool,
     pub action: String,
     pub message: String,
     pub should_exit: bool,
+    pub manual_download_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -156,12 +170,30 @@ struct GhRelease {
 #[derive(Debug, Clone, Deserialize)]
 struct GhAsset {
     name: String,
+    #[serde(default)]
     size: u64,
     browser_download_url: String,
-    #[serde(default)]
-    content_type: Option<String>,
-    #[serde(default)]
-    digest: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ReleaseHint {
+    tag_name: String,
+    name: String,
+    body: String,
+    html_url: String,
+    published_at: Option<String>,
+    prerelease: bool,
+    asset_sizes: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedSources {
+    endpoints: Vec<Url>,
+    /// 附带 `latest.json` 的目标 Release 元信息（若通过预发布探测命中）。
+    manifest_hint: Option<ReleaseHint>,
+    /// 最新可见但尚未附带 `latest.json` 的 Release（用于手动下载回退提示）。
+    fallback_release: Option<ReleaseHint>,
+    manual_download_url: String,
 }
 
 fn default_repo() -> String {
@@ -169,6 +201,25 @@ fn default_repo() -> String {
         .ok()
         .and_then(|raw| normalize_repo(&raw).ok())
         .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string())
+}
+
+pub fn releases_page_url(repo: &str, include_prerelease: bool, tag: Option<&str>) -> String {
+    if let Some(t) = tag.map(str::trim).filter(|t| !t.is_empty()) {
+        format!("{GITHUB_BASE}/{repo}/releases/tag/{t}")
+    } else if include_prerelease {
+        format!("{GITHUB_BASE}/{repo}/releases")
+    } else {
+        format!("{GITHUB_BASE}/{repo}/releases/latest")
+    }
+}
+
+pub fn stable_latest_json_url(github_base: &str, repo: &str) -> Result<Url, String> {
+    let raw = format!(
+        "{}/{}/releases/latest/download/latest.json",
+        github_base.trim_end_matches('/'),
+        repo
+    );
+    Url::parse(&raw).map_err(|e| format!("更新清单地址无效：{e}"))
 }
 
 pub fn load_config(store: &Store) -> UpdateConfig {
@@ -190,11 +241,13 @@ pub fn load_config(store: &Store) -> UpdateConfig {
         .ok()
         .flatten()
         .filter(|s| !s.trim().is_empty());
+    let manual_download_url = releases_page_url(&repo, include_prerelease, None);
     UpdateConfig {
         repo,
         default_repo: fallback,
         include_prerelease,
         dismissed_tag,
+        manual_download_url,
     }
 }
 
@@ -207,7 +260,8 @@ pub fn normalize_repo(raw: &str) -> Result<String, String> {
     let path = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
         rest.to_string()
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let parsed = Url::parse(trimmed).map_err(|_| "仓库地址格式无效，请输入 owner/repo 或 GitHub 仓库链接".to_string())?;
+        let parsed = Url::parse(trimmed)
+            .map_err(|_| "仓库地址格式无效，请输入 owner/repo 或 GitHub 仓库链接".to_string())?;
         let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
         if host != "github.com" && host != "www.github.com" {
             return Err("仅支持 GitHub 仓库（github.com）或 owner/repo 格式".into());
@@ -247,7 +301,10 @@ fn is_allowed_url(url: &Url, allow_loopback: bool) -> bool {
     let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
         return false;
     };
-    if allow_loopback && (scheme == "http" || scheme == "https") && (host == "127.0.0.1" || host == "localhost") {
+    if allow_loopback
+        && (scheme == "http" || scheme == "https")
+        && (host == "127.0.0.1" || host == "localhost")
+    {
         return true;
     }
     if scheme != "https" {
@@ -313,7 +370,11 @@ impl PartialOrd for SemVer {
 
 /// 解析 `v?major.minor.patch(-prerelease)?(+build)?`。忽略 `v1-pds-final` 等非三段式标签。
 pub fn parse_semver(raw: &str) -> Option<SemVer> {
-    let s = raw.trim().strip_prefix('v').or_else(|| raw.trim().strip_prefix('V')).unwrap_or(raw.trim());
+    let s = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
     let without_build = s.split('+').next()?;
     let (core, pre_str) = match without_build.split_once('-') {
         Some((c, p)) => (c, Some(p)),
@@ -333,7 +394,9 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
             .split('.')
             .map(|seg| {
                 if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
-                    seg.parse::<u64>().map(PreIdent::Num).unwrap_or_else(|_| PreIdent::Alpha(seg.to_string()))
+                    seg.parse::<u64>()
+                        .map(PreIdent::Num)
+                        .unwrap_or_else(|_| PreIdent::Alpha(seg.to_string()))
                 } else {
                     PreIdent::Alpha(seg.to_ascii_lowercase())
                 }
@@ -355,10 +418,14 @@ fn tag_matches_commit(tag: &str, commit: &str) -> bool {
     }
     tag.to_ascii_lowercase()
         .split(['.', '-', '_', '+'])
-        .any(|tok| tok.len() >= 7 && tok.bytes().all(|b| b.is_ascii_hexdigit()) && (tok.starts_with(&c) || c.starts_with(tok)))
+        .any(|tok| {
+            tok.len() >= 7
+                && tok.bytes().all(|b| b.is_ascii_hexdigit())
+                && (tok.starts_with(&c) || c.starts_with(tok))
+        })
 }
 
-/// 判断远端 Release 标签是否比当前运行版本更新。
+/// 判断远端版本/标签是否比当前运行版本更新。
 pub fn is_newer_release(
     current_version: &str,
     current_tag: Option<&str>,
@@ -391,7 +458,7 @@ pub fn is_newer_release(
     }
 }
 
-fn pick_latest_release(releases: &[GhRelease], include_prerelease: bool) -> Option<GhRelease> {
+fn pick_latest_release<'a>(releases: &'a [GhRelease], include_prerelease: bool) -> Option<&'a GhRelease> {
     let candidates: Vec<&GhRelease> = releases
         .iter()
         .filter(|r| !r.draft && (include_prerelease || !r.prerelease))
@@ -407,699 +474,436 @@ fn pick_latest_release(releases: &[GhRelease], include_prerelease: bool) -> Opti
         semver_list.sort_by(|(va, ra), (vb, rb)| {
             vb.cmp(va).then_with(|| rb.published_at.cmp(&ra.published_at))
         });
-        return Some(semver_list[0].1.clone());
+        return Some(semver_list[0].1);
     }
-    Some(candidates[0].clone())
+    Some(candidates[0])
 }
 
-// ---------------------------------------------------------------- 平台安装包匹配与校验值解析
-
-fn normalize_sha256(raw: &str) -> Option<String> {
-    let s = raw
-        .trim()
-        .strip_prefix("sha256:")
-        .or_else(|| raw.trim().strip_prefix("SHA256:"))
-        .unwrap_or(raw.trim())
-        .trim()
-        .trim_matches('`');
-    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(s.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
-
-fn extract_sha256_from_body(body: &str, asset_name: &str, single_asset: bool) -> Option<String> {
-    let lower_name = asset_name.to_ascii_lowercase();
-    for line in body.lines() {
-        let lower_line = line.to_ascii_lowercase();
-        if lower_line.contains(&lower_name) {
-            for tok in line.split(|c: char| c.is_whitespace() || matches!(c, '`' | ':' | ',' | '(' | ')')) {
-                if let Some(h) = normalize_sha256(tok) {
-                    return Some(h);
-                }
-            }
-        }
-    }
-    if !single_asset {
-        return None;
-    }
-    let lines: Vec<&str> = body.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("sha-256") || lower.contains("sha256") {
-            for tok in line.split(|c: char| c.is_whitespace() || matches!(c, '`' | ':' | ',' | '(' | ')')) {
-                if let Some(h) = normalize_sha256(tok) {
-                    return Some(h);
-                }
-            }
-            for next in lines.iter().skip(idx + 1).take(2) {
-                for tok in next.split(|c: char| c.is_whitespace() || matches!(c, '`' | ':' | ',' | '(' | ')')) {
-                    if let Some(h) = normalize_sha256(tok) {
-                        return Some(h);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_ignored_asset(lower: &str) -> bool {
-    [
-        ".sig", ".asc", ".sha256", ".sha256sum", ".sha512", ".txt", ".json",
-        ".blockmap", ".yml", ".yaml", ".md", ".pdb",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-}
-
-fn score_asset(name: &str, os: &str, arch: &str) -> Option<i32> {
-    let lower = name.to_ascii_lowercase();
-    if is_ignored_asset(&lower) {
-        return None;
-    }
-
-    let is_arm64 = lower.contains("arm64") || lower.contains("aarch64") || lower.contains("apple-silicon");
-    let is_x64 = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64") || lower.contains("intel");
-    let is_universal = lower.contains("universal");
-    let is_x86_only = !is_x64 && (lower.contains("x86") || lower.contains("i686") || lower.contains("win32"));
-
-    // 排除架构明确不匹配的包
-    if !is_universal {
-        if arch == "x86_64" && (is_arm64 || is_x86_only) {
-            return None;
-        }
-        if arch == "aarch64" && (is_x64 || is_x86_only) {
-            return None;
-        }
-    }
-
-    let base = match os {
-        "windows" => {
-            if lower.ends_with("-setup.exe") || (lower.contains("setup") && lower.ends_with(".exe")) {
-                100
-            } else if lower.ends_with(".msi") {
-                85
-            } else if lower.ends_with(".exe") {
-                70
-            } else if lower.ends_with(".zip") && (lower.contains("win") || lower.contains("windows")) {
-                40
-            } else {
-                return None;
-            }
-        }
-        "macos" => {
-            if lower.ends_with(".dmg") {
-                100
-            } else if lower.ends_with(".pkg") {
-                85
-            } else if lower.ends_with(".app.tar.gz") {
-                75
-            } else if lower.ends_with(".zip")
-                && (lower.contains("mac") || lower.contains("darwin") || lower.contains("osx") || lower.contains("universal") || is_arm64)
-            {
-                50
-            } else {
-                return None;
-            }
-        }
-        "linux" => {
-            if lower.ends_with(".appimage") {
-                100
-            } else if lower.ends_with(".deb") {
-                85
-            } else if lower.ends_with(".rpm") {
-                75
-            } else if lower.ends_with(".tar.gz") && lower.contains("linux") {
-                50
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-
-    let arch_bonus = if (arch == "x86_64" && is_x64) || (arch == "aarch64" && is_arm64) {
-        20
-    } else if os == "macos" && is_universal {
-        15
-    } else if !is_x64 && !is_arm64 && !is_universal {
-        5
-    } else {
-        0
-    };
-
-    Some(base + arch_bonus)
-}
-
-fn select_platform_asset(assets: &[GhAsset], os: &str, arch: &str, release_body: &str) -> Option<UpdateAsset> {
-    let single_asset = assets.iter().filter(|a| !is_ignored_asset(&a.name.to_ascii_lowercase())).count() == 1;
-    let best = assets
+fn pick_latest_manifest_release<'a>(
+    releases: &'a [GhRelease],
+    include_prerelease: bool,
+) -> Option<(&'a GhRelease, &'a GhAsset)> {
+    let mut with_manifest: Vec<(SemVer, &GhRelease, &GhAsset)> = releases
         .iter()
-        .filter_map(|a| score_asset(&a.name, os, arch).map(|score| (score, a)))
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, a)| a)?;
-    let sha256 = best
-        .digest
-        .as_deref()
-        .and_then(normalize_sha256)
-        .or_else(|| extract_sha256_from_body(release_body, &best.name, single_asset));
-    Some(UpdateAsset {
-        name: best.name.clone(),
-        size: best.size,
-        download_url: best.browser_download_url.clone(),
-        content_type: best.content_type.clone(),
-        sha256,
-    })
-}
-
-fn safe_filename(raw: &str) -> Result<String, String> {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
+        .filter(|r| !r.draft && (include_prerelease || !r.prerelease))
+        .filter_map(|r| {
+            let ver = parse_semver(&r.tag_name)?;
+            let manifest = r
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("latest.json"))?;
+            Some((ver, r, manifest))
         })
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.starts_with('.') {
-        return Err(format!("非法文件名：{raw}"));
-    }
-    Ok(cleaned)
+    with_manifest.sort_by(|(va, ra, _), (vb, rb, _)| {
+        vb.cmp(va).then_with(|| rb.published_at.cmp(&ra.published_at))
+    });
+    with_manifest.into_iter().next().map(|(_, r, a)| (r, a))
 }
 
-fn file_sha256(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("读取安装包失败：{e}"))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| format!("读取安装包失败：{e}"))?;
-        if n == 0 {
-            break;
+fn hint_from_release(r: &GhRelease) -> ReleaseHint {
+    ReleaseHint {
+        tag_name: r.tag_name.clone(),
+        name: r
+            .name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| r.tag_name.clone()),
+        body: r.body.clone().unwrap_or_default(),
+        html_url: r.html_url.clone(),
+        published_at: r.published_at.clone(),
+        prerelease: r.prerelease,
+        asset_sizes: r.assets.iter().map(|a| (a.name.clone(), a.size)).collect(),
+    }
+}
+
+/// 从 GitHub Release 下载链接推导对应的 tag 与发布页链接（用于手动下载回退）。
+pub fn derive_release_meta_from_url(download_url: &Url, repo: &str, version: &str) -> (String, String) {
+    let default_tag = if version.starts_with('v') || version.starts_with('V') {
+        version.to_string()
+    } else {
+        format!("v{version}")
+    };
+    if let Some(segments) = download_url.path_segments() {
+        let segs: Vec<&str> = segments.collect();
+        // 典型路径：/{owner}/{repo}/releases/download/{tag}/{filename}
+        if segs.len() >= 6 && segs[2] == "releases" && segs[3] == "download" && !segs[4].is_empty() {
+            let tag = segs[4].to_string();
+            let owner = segs[0];
+            let r = segs[1];
+            let html = format!("{GITHUB_BASE}/{owner}/{r}/releases/tag/{tag}");
+            return (tag, html);
         }
-        hasher.update(&buf[..n]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    let html = format!("{GITHUB_BASE}/{repo}/releases/tag/{default_tag}");
+    (default_tag, html)
 }
 
-// ---------------------------------------------------------------- 核心检查与下载逻辑
+fn filename_from_url(url: &Url) -> String {
+    url.path_segments()
+        .and_then(|mut s| s.next_back())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "DevPulse 更新包".to_string())
+}
 
-async fn fetch_releases(http: &reqwest::Client, api_base: &str, repo: &str) -> CmdResult<Vec<GhRelease>> {
+// ---------------------------------------------------------------- latest.json 端点解析与报错翻译
+
+async fn fetch_releases_opt(http: &reqwest::Client, api_base: &str, repo: &str) -> Option<Vec<GhRelease>> {
     let url = format!("{}/repos/{}/releases?per_page=20", api_base.trim_end_matches('/'), repo);
     let resp = http
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("连接 GitHub 失败：{e}"))?;
-
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(format!("未找到仓库 {repo} 或该仓库尚未发布 Release"));
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err("GitHub API 请求受限，请稍后再试".into());
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub 返回错误状态 {status}"));
-    }
-    resp.json::<Vec<GhRelease>>()
-        .await
-        .map_err(|e| format!("解析 GitHub Release 数据失败：{e}"))
+    resp.json::<Vec<GhRelease>>().await.ok()
 }
 
-async fn check_updates_inner(
+async fn resolve_manifest_sources(
     http: &reqwest::Client,
     api_base: &str,
+    github_base: &str,
     cfg: &UpdateConfig,
-    current_version: &str,
-    current_tag: Option<&str>,
-    current_commit: Option<&str>,
-    os: &str,
-    arch: &str,
-) -> CmdResult<UpdateCheckResult> {
-    let releases = fetch_releases(http, api_base, &cfg.repo).await?;
-    let latest = pick_latest_release(&releases, cfg.include_prerelease).map(|r| {
-        let body = r.body.unwrap_or_default();
-        let asset = select_platform_asset(&r.assets, os, arch, &body);
-        let version = r.tag_name.trim_start_matches(['v', 'V']).to_string();
-        let name = r.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| r.tag_name.clone());
-        ReleaseInfo {
-            tag_name: r.tag_name,
-            version,
-            name,
-            body,
-            html_url: r.html_url,
-            published_at: r.published_at,
-            prerelease: r.prerelease,
-            asset,
-        }
-    });
-
-    let has_update = latest
-        .as_ref()
-        .is_some_and(|rel| is_newer_release(current_version, current_tag, current_commit, &rel.tag_name));
-    let dismissed = has_update
-        && latest
-            .as_ref()
-            .zip(cfg.dismissed_tag.as_deref())
-            .is_some_and(|(rel, dis)| rel.tag_name.eq_ignore_ascii_case(dis));
-
-    Ok(UpdateCheckResult {
-        current_version: current_version.to_string(),
-        current_tag: current_tag.map(str::to_string),
-        current_commit: current_commit.map(str::to_string),
-        repo: cfg.repo.clone(),
-        include_prerelease: cfg.include_prerelease,
-        has_update,
-        dismissed,
-        checked_at: now_ms(),
-        latest,
-    })
-}
-
-async fn download_asset(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    tag_name: &str,
-    asset: &UpdateAsset,
     allow_loopback: bool,
-    mut on_progress: impl FnMut(UpdateProgress),
-) -> CmdResult<(PathBuf, String, bool)> {
-    let parsed = Url::parse(&asset.download_url).map_err(|_| "安装包下载地址无效".to_string())?;
-    if !is_allowed_url(&parsed, allow_loopback) {
-        return Err("拒绝从非 GitHub HTTPS 地址下载安装包".into());
-    }
+) -> CmdResult<ResolvedSources> {
+    let stable_url = stable_latest_json_url(github_base, &cfg.repo)?;
+    let mut endpoints = Vec::new();
+    let mut manifest_hint = None;
+    let mut fallback_release = None;
+    let mut manual_download_url = releases_page_url(&cfg.repo, cfg.include_prerelease, None);
 
-    let safe_tag = safe_filename(tag_name)?;
-    let safe_name = safe_filename(&asset.name)?;
-    let dir = data_dir.join("updates").join(safe_tag);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
-
-    let final_path = dir.join(&safe_name);
-    if final_path.is_file()
-        && let Some(expected) = asset.sha256.as_deref()
-        && let Ok(existing_hash) = file_sha256(&final_path)
-        && existing_hash.eq_ignore_ascii_case(expected)
+    if cfg.include_prerelease
+        && let Some(releases) = fetch_releases_opt(http, api_base, &cfg.repo).await
     {
-        on_progress(UpdateProgress {
-            stage: "verifying".into(),
-            downloaded: asset.size,
-            total: Some(asset.size),
-            percent: Some(100.0),
-            message: format!("已复用本地已校验的安装包 {}", asset.name),
-        });
-        return Ok((final_path, existing_hash, true));
+        if let Some(latest_any) = pick_latest_release(&releases, true) {
+            manual_download_url = latest_any.html_url.clone();
+            let has_manifest = latest_any
+                .assets
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case("latest.json"));
+            if !has_manifest {
+                fallback_release = Some(hint_from_release(latest_any));
+            }
+        }
+        if let Some((rel, asset)) = pick_latest_manifest_release(&releases, true)
+            && let Ok(parsed) = Url::parse(&asset.browser_download_url)
+            && is_allowed_url(&parsed, allow_loopback)
+        {
+            endpoints.push(parsed);
+            manifest_hint = Some(hint_from_release(rel));
+            manual_download_url = rel.html_url.clone();
+        }
     }
 
-    let part_path = dir.join(format!("{safe_name}.part"));
-    let _ = fs::remove_file(&part_path);
+    if !endpoints.iter().any(|u| u == &stable_url) {
+        endpoints.push(stable_url);
+    }
 
-    on_progress(UpdateProgress {
-        stage: "downloading".into(),
-        downloaded: 0,
-        total: (asset.size > 0).then_some(asset.size),
-        percent: Some(0.0),
-        message: format!("正在下载 {}…", asset.name),
+    Ok(ResolvedSources {
+        endpoints,
+        manifest_hint,
+        fallback_release,
+        manual_download_url,
+    })
+}
+
+/// 将 `tauri-plugin-updater` 错误转换为面向用户的清晰中文提示（均提示可回退手动下载）。
+pub fn format_updater_error(err: &UpdaterError, os: &str, arch: &str) -> String {
+    match err {
+        UpdaterError::ReleaseNotFound => {
+            "未找到可用的自动更新清单（latest.json），该版本可能尚未发布应用内更新包；请点击下方「手动下载」前往 GitHub Release 安装。".into()
+        }
+        UpdaterError::TargetNotFound(_) | UpdaterError::TargetsNotFound(_) => {
+            format!(
+                "最新版本的更新清单中暂未包含当前系统（{os}/{arch}）的自动更新包，请点击下方「手动下载」前往 GitHub Release 获取对应安装包。"
+            )
+        }
+        UpdaterError::Minisign(_)
+        | UpdaterError::Base64(_)
+        | UpdaterError::SignatureUtf8(_)
+        | UpdaterError::SignedVersionMismatch { .. }
+        | UpdaterError::MissingSignedVersion => {
+            "更新包数字签名校验未通过，已中止安装以保护本机安全。请稍后重试，或点击「手动下载」前往 GitHub Release 安装。".into()
+        }
+        UpdaterError::Reqwest(req_err) => {
+            if req_err.is_timeout() {
+                "连接 GitHub 更新服务器超时，请检查网络或代理设置后重试，也可直接点击「手动下载」。".into()
+            } else if req_err.is_connect() {
+                "无法连接到 GitHub 更新服务器，请检查网络或代理设置后重试，也可直接点击「手动下载」。".into()
+            } else if let Some(status) = req_err.status() {
+                format!("更新服务器返回状态码 {status}，请稍后重试，或点击「手动下载」前往 GitHub Release 安装。")
+            } else {
+                format!("下载或检查更新时发生网络异常（{req_err}），请重试或点击「手动下载」。")
+            }
+        }
+        UpdaterError::Network(msg) => {
+            format!("下载更新包失败（{msg}），请检查网络后重试，或点击「手动下载」前往 GitHub Release 安装。")
+        }
+        UpdaterError::Io(io_err) => {
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                "安装目录缺少写入权限，无法静默替换程序；请检查目录权限或点击「手动下载」完成安装。".into()
+            } else {
+                format!("读写更新文件失败（{io_err}），请重试或点击「手动下载」完成安装。")
+            }
+        }
+        UpdaterError::TempDirNotOnSameMountPoint | UpdaterError::TempDirNotFound => {
+            "无法在应用所在磁盘创建临时更新目录，请改用下方「手动下载」链接完成升级。".into()
+        }
+        UpdaterError::InvalidUpdaterFormat | UpdaterError::BinaryNotFoundInArchive => {
+            "下载的更新包格式不完整或损坏，已中止安装；请重试或点击「手动下载」。".into()
+        }
+        UpdaterError::Serialization(_) => {
+            "解析更新清单（latest.json）格式失败，请稍后重试，或点击「手动下载」前往 GitHub Release 安装。".into()
+        }
+        UpdaterError::InsecureTransportProtocol => {
+            "更新源地址必须使用 HTTPS 协议，请检查更新源配置。".into()
+        }
+        UpdaterError::AuthenticationFailed => {
+            "系统权限授权已取消或失败，未能完成自动安装；请重试或改用「手动下载」。".into()
+        }
+        UpdaterError::PreviousAppNotRestored(backup) => {
+            format!(
+                "安装更新失败且自动还原异常，旧版本备份位于 {}；请点击「手动下载」重新安装（数据目录未受影响）。",
+                backup.display()
+            )
+        }
+        other => {
+            format!("应用内更新失败（{other}），请稍后重试或点击「手动下载」前往 GitHub Release 安装。")
+        }
+    }
+}
+
+fn build_release_info(update: &Update, repo: &str, hint: Option<&ReleaseHint>) -> (ReleaseInfo, String, String, String, bool) {
+    let (derived_tag, derived_html) = derive_release_meta_from_url(&update.download_url, repo, &update.version);
+    let hint_matches = hint.is_some_and(|h| {
+        parse_semver(&h.tag_name)
+            .zip(parse_semver(&update.version))
+            .is_some_and(|(a, b)| a == b)
+    });
+    let matched_hint = hint.filter(|_| hint_matches);
+
+    let tag_name = matched_hint
+        .map(|h| h.tag_name.clone())
+        .unwrap_or(derived_tag);
+    let html_url = matched_hint
+        .map(|h| h.html_url.clone())
+        .unwrap_or(derived_html);
+    let name = matched_hint
+        .map(|h| h.name.clone())
+        .unwrap_or_else(|| format!("DevPulse {tag_name}"));
+    let body = update
+        .body
+        .clone()
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| matched_hint.map(|h| h.body.clone()))
+        .unwrap_or_default();
+    let published_at = update
+        .date
+        .map(|d| d.to_string())
+        .or_else(|| matched_hint.and_then(|h| h.published_at.clone()));
+    let prerelease = matched_hint
+        .map(|h| h.prerelease)
+        .unwrap_or_else(|| update.version.contains('-'));
+    let file_name = filename_from_url(&update.download_url);
+    let size = matched_hint.and_then(|h| {
+        h.asset_sizes
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&file_name))
+            .map(|(_, sz)| *sz)
     });
 
-    let mut resp = http
-        .get(parsed)
-        .timeout(Duration::from_secs(600))
-        .send()
-        .await
-        .map_err(|e| format!("下载安装包失败：{e}"))?;
+    let info = ReleaseInfo {
+        tag_name: tag_name.clone(),
+        version: update.version.clone(),
+        name: name.clone(),
+        body,
+        html_url: html_url.clone(),
+        published_at,
+        prerelease,
+        asset: Some(UpdateAsset {
+            name: file_name,
+            size,
+            download_url: update.download_url.to_string(),
+            target: update.target.clone(),
+            signed: true,
+        }),
+    };
+    (info, tag_name, name, html_url, prerelease)
+}
 
-    if !resp.status().is_success() {
-        return Err(format!("下载安装包失败，服务器返回 {}", resp.status()));
-    }
+async fn check_with_plugin(
+    app: &tauri::AppHandle,
+    updater_state: &UpdaterState,
+    cfg: &UpdateConfig,
+) -> CmdResult<(UpdateCheckResult, Option<PendingUpdate>)> {
+    let sources = resolve_manifest_sources(&updater_state.http, API_BASE, GITHUB_BASE, cfg, false).await?;
 
-    let total = resp.content_length().or_else(|| (asset.size > 0).then_some(asset.size));
-    let file = File::create(&part_path).map_err(|e| format!("创建临时安装包失败：{e}"))?;
-    let mut writer = BufWriter::new(file);
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now();
+    let current_ver = env!("DEVPULSE_VERSION");
+    let current_tag = build_tag();
+    let current_commit = build_commit();
 
-    let write_res: CmdResult<()> = async {
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载中断：{e}"))? {
-            writer.write_all(&chunk).map_err(|e| format!("写入安装包失败：{e}"))?;
-            hasher.update(&chunk);
-            downloaded += chunk.len() as u64;
-            if last_emit.elapsed() >= Duration::from_millis(120) {
-                last_emit = Instant::now();
-                let percent = total.filter(|&t| t > 0).map(|t| ((downloaded as f64 / t as f64) * 100.0).min(100.0));
-                on_progress(UpdateProgress {
-                    stage: "downloading".into(),
-                    downloaded,
-                    total,
-                    percent,
-                    message: format!("正在下载 {}…", asset.name),
-                });
+    let builder = app
+        .updater_builder()
+        .endpoints(sources.endpoints.clone())
+        .map_err(|e| format_updater_error(&e, std::env::consts::OS, std::env::consts::ARCH))?
+        .timeout(Duration::from_secs(20))
+        .version_comparator(move |_pkg_ver: semver::Version, remote: RemoteRelease| {
+            is_newer_release(
+                current_ver,
+                current_tag,
+                current_commit,
+                &remote.version.to_string(),
+            )
+        });
+
+    let plugin_updater = builder
+        .build()
+        .map_err(|e| format_updater_error(&e, std::env::consts::OS, std::env::consts::ARCH))?;
+
+    match plugin_updater.check().await {
+        Ok(Some(update)) => {
+            let (release_info, tag_name, release_name, html_url, prerelease) =
+                build_release_info(&update, &cfg.repo, sources.manifest_hint.as_ref());
+            let dismissed = cfg
+                .dismissed_tag
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&tag_name));
+            let res = UpdateCheckResult {
+                current_version: current_ver.to_string(),
+                current_tag: current_tag.map(str::to_string),
+                current_commit: current_commit.map(str::to_string),
+                repo: cfg.repo.clone(),
+                include_prerelease: cfg.include_prerelease,
+                has_update: true,
+                dismissed,
+                checked_at: now_ms(),
+                manual_download_url: html_url.clone(),
+                latest: Some(release_info),
+            };
+            let pending = PendingUpdate {
+                repo: cfg.repo.clone(),
+                include_prerelease: cfg.include_prerelease,
+                tag_name,
+                release_name,
+                html_url,
+                prerelease,
+                update,
+            };
+            Ok((res, Some(pending)))
+        }
+        Ok(None) => {
+            // 若远端 latest.json 已是当前版，但 GitHub 上有更新的旧格式 Release（尚未附带 latest.json），提示手动下载
+            if let Some(fb) = sources.fallback_release
+                && is_newer_release(current_ver, current_tag, current_commit, &fb.tag_name)
+            {
+                let version = fb.tag_name.trim_start_matches(['v', 'V']).to_string();
+                let dismissed = cfg
+                    .dismissed_tag
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&fb.tag_name));
+                let res = UpdateCheckResult {
+                    current_version: current_ver.to_string(),
+                    current_tag: current_tag.map(str::to_string),
+                    current_commit: current_commit.map(str::to_string),
+                    repo: cfg.repo.clone(),
+                    include_prerelease: cfg.include_prerelease,
+                    has_update: true,
+                    dismissed,
+                    checked_at: now_ms(),
+                    manual_download_url: fb.html_url.clone(),
+                    latest: Some(ReleaseInfo {
+                        tag_name: fb.tag_name,
+                        version,
+                        name: fb.name,
+                        body: fb.body,
+                        html_url: fb.html_url,
+                        published_at: fb.published_at,
+                        prerelease: fb.prerelease,
+                        asset: None,
+                    }),
+                };
+                return Ok((res, None));
             }
+            Ok((
+                UpdateCheckResult {
+                    current_version: current_ver.to_string(),
+                    current_tag: current_tag.map(str::to_string),
+                    current_commit: current_commit.map(str::to_string),
+                    repo: cfg.repo.clone(),
+                    include_prerelease: cfg.include_prerelease,
+                    has_update: false,
+                    dismissed: false,
+                    checked_at: now_ms(),
+                    manual_download_url: sources.manual_download_url,
+                    latest: None,
+                },
+                None,
+            ))
         }
-        writer.flush().map_err(|e| format!("刷新安装包缓存失败：{e}"))?;
-        Ok(())
-    }
-    .await;
-
-    if let Err(e) = write_res {
-        drop(writer);
-        let _ = fs::remove_file(&part_path);
-        return Err(e);
-    }
-    drop(writer);
-
-    let actual_sha = hex::encode(hasher.finalize());
-    let verified = if let Some(expected) = asset.sha256.as_deref() {
-        on_progress(UpdateProgress {
-            stage: "verifying".into(),
-            downloaded,
-            total: total.or(Some(downloaded)),
-            percent: Some(100.0),
-            message: "正在校验安装包 SHA-256 完整性…".into(),
-        });
-        if !actual_sha.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&part_path);
-            return Err("安装包 SHA-256 校验不匹配，已中止安装".into());
-        }
-        true
-    } else {
-        on_progress(UpdateProgress {
-            stage: "verifying".into(),
-            downloaded,
-            total: total.or(Some(downloaded)),
-            percent: Some(100.0),
-            message: "该安装包未提供 SHA-256 校验值，已跳过完整性校验".into(),
-        });
-        false
-    };
-
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    fs::rename(&part_path, &final_path).map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        format!("保存安装包失败：{e}")
-    })?;
-
-    Ok((final_path, actual_sha, verified))
-}
-
-// ---------------------------------------------------------------- 各平台一键安装
-
-struct LaunchOutcome {
-    action: &'static str,
-    message: String,
-    should_exit: bool,
-}
-
-fn launch_installer(path: &Path) -> CmdResult<LaunchOutcome> {
-    #[cfg(target_os = "windows")]
-    {
-        return launch_windows(path);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        return launch_macos(path);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        return launch_linux(path);
-    }
-    #[allow(unreachable_code)]
-    Err("当前平台暂不支持自动安装，请手动运行已下载的安装包".into())
-}
-
-#[cfg(target_os = "windows")]
-fn launch_windows(path: &Path) -> CmdResult<LaunchOutcome> {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".msi") {
-        std::process::Command::new("msiexec")
-            .arg("/i")
-            .arg(path)
-            .spawn()
-            .map_err(|e| format!("启动 MSI 安装程序失败：{e}"))?;
-    } else if lower.ends_with(".exe") {
-        std::process::Command::new(path)
-            .spawn()
-            .map_err(|e| format!("启动安装程序失败：{e}"))?;
-    } else {
-        std::process::Command::new("explorer")
-            .arg(path)
-            .spawn()
-            .map_err(|e| format!("打开更新文件失败：{e}"))?;
-        return Ok(LaunchOutcome {
-            action: "opened",
-            message: "已打开更新文件，请按提示完成安装".into(),
-            should_exit: false,
-        });
-    }
-    Ok(LaunchOutcome {
-        action: "installer_launched",
-        message: "安装程序已启动，DevPulse 即将关闭以完成升级".into(),
-        should_exit: true,
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn current_macos_app_bundle() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    // 期望结构：<dir>/DevPulse.app/Contents/MacOS/<bin>
-    let macos_dir = exe.parent()?;
-    if macos_dir.file_name()?.to_str()? != "MacOS" {
-        return None;
-    }
-    let contents_dir = macos_dir.parent()?;
-    if contents_dir.file_name()?.to_str()? != "Contents" {
-        return None;
-    }
-    let app_bundle = contents_dir.parent()?;
-    if app_bundle.extension()?.to_str()? != "app" {
-        return None;
-    }
-    Some(app_bundle.to_path_buf())
-}
-
-#[cfg(target_os = "macos")]
-fn parse_hdiutil_mount_point(plist_xml: &str) -> Option<PathBuf> {
-    let marker = "<key>mount-point</key>";
-    let idx = plist_xml.find(marker)?;
-    let rest = &plist_xml[idx + marker.len()..];
-    let start = rest.find("<string>")? + "<string>".len();
-    let end = rest[start..].find("</string>")?;
-    let mount = rest[start..start + end].trim();
-    if mount.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(mount))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn parse_hdiutil_dev_entry(plist_xml: &str) -> Option<String> {
-    let marker = "<key>dev-entry</key>";
-    let idx = plist_xml.find(marker)?;
-    let rest = &plist_xml[idx + marker.len()..];
-    let start = rest.find("<string>")? + "<string>".len();
-    let end = rest[start..].find("</string>")?;
-    let dev = rest[start..start + end].trim();
-    if dev.is_empty() { None } else { Some(dev.to_string()) }
-}
-
-#[cfg(target_os = "macos")]
-fn detach_hdiutil(target: &std::ffi::OsStr) {
-    let ok = std::process::Command::new("hdiutil")
-        .args(["detach", "-quiet"])
-        .arg(target)
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        let _ = std::process::Command::new("hdiutil")
-            .args(["detach", "-force", "-quiet"])
-            .arg(target)
-            .status();
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn try_replace_macos_dmg(dmg_path: &Path) -> Result<Option<LaunchOutcome>, String> {
-    let Some(target_app) = current_macos_app_bundle() else {
-        return Ok(None);
-    };
-    let Some(parent_dir) = target_app.parent() else {
-        return Ok(None);
-    };
-    // 测试目标目录是否可写，不可写则回退打开 DMG 交由用户拖入
-    let probe = parent_dir.join(format!(".devpulse-write-probe-{}", std::process::id()));
-    if File::create(&probe).is_err() {
-        return Ok(None);
-    }
-    let _ = fs::remove_file(&probe);
-
-    // 注意：绝不能传 `-quiet`，否则 hdiutil 会抑制 `-plist` 输出为空导致挂载点解析失败。
-    let out = std::process::Command::new("hdiutil")
-        .args(["attach", "-nobrowse", "-plist"])
-        .arg(dmg_path)
-        .output()
-        .map_err(|e| format!("挂载 DMG 失败：{e}"))?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let plist = String::from_utf8_lossy(&out.stdout);
-    let Some(mount_point) = parse_hdiutil_mount_point(&plist) else {
-        if let Some(dev) = parse_hdiutil_dev_entry(&plist) {
-            detach_hdiutil(std::ffi::OsStr::new(&dev));
-        }
-        return Ok(None);
-    };
-
-    let source_app = fs::read_dir(&mount_point)
-        .ok()
-        .and_then(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-        });
-    let Some(source_app) = source_app else {
-        detach_hdiutil(mount_point.as_os_str());
-        return Ok(None);
-    };
-
-    let staged_app = parent_dir.join(format!(".DevPulse-update-{}.app", std::process::id()));
-    let _ = fs::remove_dir_all(&staged_app);
-    let copy_status = match std::process::Command::new("ditto")
-        .arg(&source_app)
-        .arg(&staged_app)
-        .status()
-    {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&staged_app);
-            detach_hdiutil(mount_point.as_os_str());
-            return Err(format!("复制新版本应用失败：{e}"));
-        }
-    };
-    if !copy_status.success() {
-        let _ = fs::remove_dir_all(&staged_app);
-        detach_hdiutil(mount_point.as_os_str());
-        return Ok(None);
-    }
-
-    let pid = std::process::id().to_string();
-    let script = r#"
-PID="$1"
-TARGET="$2"
-STAGED="$3"
-MOUNT="$4"
-BACKUP="${TARGET}.bak.${PID}"
-for _ in $(seq 1 60); do
-  kill -0 "$PID" 2>/dev/null || break
-  sleep 0.25
-done
-rm -rf "$BACKUP"
-if mv "$TARGET" "$BACKUP"; then
-  if mv "$STAGED" "$TARGET"; then
-    rm -rf "$BACKUP"
-  else
-    mv "$BACKUP" "$TARGET"
-  fi
-fi
-hdiutil detach -quiet "$MOUNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MOUNT" >/dev/null 2>&1 || true
-open -a "$TARGET" >/dev/null 2>&1 || true
-"#;
-    if let Err(e) = std::process::Command::new("/bin/sh")
-        .args(["-c", script, "devpulse-updater"])
-        .arg(&pid)
-        .arg(&target_app)
-        .arg(&staged_app)
-        .arg(&mount_point)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        let _ = fs::remove_dir_all(&staged_app);
-        detach_hdiutil(mount_point.as_os_str());
-        return Err(format!("启动更新替换脚本失败：{e}"));
-    }
-
-    Ok(Some(LaunchOutcome {
-        action: "relaunching",
-        message: "正在替换应用并自动重启 DevPulse…".into(),
-        should_exit: true,
-    }))
-}
-
-#[cfg(target_os = "macos")]
-fn launch_macos(path: &Path) -> CmdResult<LaunchOutcome> {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".dmg")
-        && let Ok(Some(outcome)) = try_replace_macos_dmg(path)
-    {
-        return Ok(outcome);
-    }
-    let status = std::process::Command::new("open")
-        .arg(path)
-        .status()
-        .map_err(|e| format!("打开安装包失败：{e}"))?;
-    if !status.success() {
-        return Err("无法打开已下载的安装包".into());
-    }
-    Ok(LaunchOutcome {
-        action: "opened",
-        message: "已打开安装包，请按提示完成升级并重启应用".into(),
-        should_exit: false,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn launch_linux(path: &Path) -> CmdResult<LaunchOutcome> {
-    use std::os::unix::fs::PermissionsExt;
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".appimage") {
-        let mut perms = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
-        if let Ok(current) = std::env::var("APPIMAGE") {
-            let target = PathBuf::from(&current);
-            if target.exists() {
-                let pid = std::process::id().to_string();
-                let script = r#"
-PID="$1"; TARGET="$2"; SRC="$3"
-for _ in $(seq 1 60); do kill -0 "$PID" 2>/dev/null || break; sleep 0.25; done
-mv -f "$SRC" "$TARGET" && chmod +x "$TARGET" && "$TARGET" >/dev/null 2>&1 &
-"#;
-                std::process::Command::new("/bin/sh")
-                    .args(["-c", script, "devpulse-updater"])
-                    .arg(&pid)
-                    .arg(&target)
-                    .arg(path)
-                    .spawn()
-                    .map_err(|e| format!("启动更新替换脚本失败：{e}"))?;
-                return Ok(LaunchOutcome {
-                    action: "relaunching",
-                    message: "正在替换 AppImage 并重启 DevPulse…".into(),
-                    should_exit: true,
-                });
+        Err(err) => {
+            // 当远端最新 Release 尚未发布 latest.json 或未包含本平台条目时，若探测到该 Release 则提供手动下载入口
+            if matches!(
+                err,
+                UpdaterError::ReleaseNotFound
+                    | UpdaterError::TargetNotFound(_)
+                    | UpdaterError::TargetsNotFound(_)
+            ) && let Some(fb) = sources.fallback_release.or(sources.manifest_hint)
+            {
+                let has_newer = is_newer_release(current_ver, current_tag, current_commit, &fb.tag_name);
+                if has_newer {
+                    let version = fb.tag_name.trim_start_matches(['v', 'V']).to_string();
+                    let dismissed = cfg
+                        .dismissed_tag
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&fb.tag_name));
+                    let res = UpdateCheckResult {
+                        current_version: current_ver.to_string(),
+                        current_tag: current_tag.map(str::to_string),
+                        current_commit: current_commit.map(str::to_string),
+                        repo: cfg.repo.clone(),
+                        include_prerelease: cfg.include_prerelease,
+                        has_update: true,
+                        dismissed,
+                        checked_at: now_ms(),
+                        manual_download_url: fb.html_url.clone(),
+                        latest: Some(ReleaseInfo {
+                            tag_name: fb.tag_name,
+                            version,
+                            name: fb.name,
+                            body: fb.body,
+                            html_url: fb.html_url,
+                            published_at: fb.published_at,
+                            prerelease: fb.prerelease,
+                            asset: None,
+                        }),
+                    };
+                    return Ok((res, None));
+                }
+                return Ok((
+                    UpdateCheckResult {
+                        current_version: current_ver.to_string(),
+                        current_tag: current_tag.map(str::to_string),
+                        current_commit: current_commit.map(str::to_string),
+                        repo: cfg.repo.clone(),
+                        include_prerelease: cfg.include_prerelease,
+                        has_update: false,
+                        dismissed: false,
+                        checked_at: now_ms(),
+                        manual_download_url: fb.html_url,
+                        latest: None,
+                    },
+                    None,
+                ));
             }
+            Err(format_updater_error(&err, std::env::consts::OS, std::env::consts::ARCH))
         }
     }
-    std::process::Command::new("xdg-open")
-        .arg(path)
-        .spawn()
-        .map_err(|e| format!("打开安装包失败：{e}"))?;
-    Ok(LaunchOutcome {
-        action: "opened",
-        message: "已打开安装包，请按提示完成升级".into(),
-        should_exit: false,
-    })
 }
 
 // ---------------------------------------------------------------- Tauri 命令层
@@ -1137,22 +941,18 @@ pub fn update_dismiss(st: State<'_, AppState>, tag: Option<String>) -> CmdResult
 }
 
 #[tauri::command]
-pub async fn update_check(st: State<'_, AppState>, updater: State<'_, UpdaterState>) -> CmdResult<UpdateCheckResult> {
+pub async fn update_check(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    updater: State<'_, UpdaterState>,
+) -> CmdResult<UpdateCheckResult> {
     let cfg = {
         let s = st.engine.store().lock().unwrap_or_else(|e| e.into_inner());
         load_config(&s)
     };
-    check_updates_inner(
-        &updater.http,
-        API_BASE,
-        &cfg,
-        env!("DEVPULSE_VERSION"),
-        build_tag(),
-        build_commit(),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )
-    .await
+    let (res, pending) = check_with_plugin(&app, &updater, &cfg).await?;
+    *updater.pending.lock().await = pending;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1160,7 +960,6 @@ pub async fn update_download_install(
     app: tauri::AppHandle,
     st: State<'_, AppState>,
     updater: State<'_, UpdaterState>,
-    allow_unverified: Option<bool>,
 ) -> CmdResult<InstallUpdateResult> {
     let _guard = updater
         .install_lock
@@ -1181,87 +980,178 @@ pub async fn update_download_install(
         downloaded: 0,
         total: None,
         percent: None,
-        message: "正在获取最新版本信息…".into(),
+        message: "正在读取更新清单（latest.json）…".into(),
     });
 
-    let check = check_updates_inner(
-        &updater.http,
-        API_BASE,
-        &cfg,
-        env!("DEVPULSE_VERSION"),
-        build_tag(),
-        build_commit(),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )
-    .await?;
-
-    let latest = check.latest.ok_or_else(|| "未找到可下载的 Release".to_string())?;
-    let asset = latest.asset.ok_or_else(|| {
-        format!(
-            "版本 {} 暂未提供当前系统（{}/{}）的安装包，请前往 GitHub Release 页面查看",
-            latest.tag_name,
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )
-    })?;
-
-    if asset.sha256.is_none() && !allow_unverified.unwrap_or(false) {
-        return Err("该安装包未提供 SHA-256 校验值，无法校验文件完整性；请先确认后再安装".into());
-    }
-
-    let data_dir = st.engine.data_dir();
-    let (file_path, sha256, verified) = match download_asset(&updater.http, &data_dir, &latest.tag_name, &asset, false, emit_progress).await {
-        Ok(v) => v,
-        Err(e) => {
-            emit_progress(UpdateProgress {
-                stage: "error".into(),
-                downloaded: 0,
-                total: None,
-                percent: None,
-                message: e.clone(),
-            });
-            return Err(e);
+    // 若缓存的 pending 更新与当前配置一致则复用，否则实时向 latest.json 检查一次
+    let cached = {
+        let mut slot = updater.pending.lock().await;
+        slot.take()
+            .filter(|p| p.repo == cfg.repo && p.include_prerelease == cfg.include_prerelease)
+    };
+    let pending = match cached {
+        Some(p) => p,
+        None => {
+            let (check_res, maybe_pending) = check_with_plugin(&app, &updater, &cfg).await?;
+            match maybe_pending {
+                Some(p) => p,
+                None => {
+                    let msg = if check_res.has_update {
+                        format!(
+                            "版本 {} 暂未提供当前系统（{}/{}）的应用内签名更新包，请点击「手动下载」前往 GitHub Release 安装。",
+                            check_res
+                                .latest
+                                .as_ref()
+                                .map(|r| r.tag_name.as_str())
+                                .unwrap_or("最新"),
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        )
+                    } else {
+                        "当前已是最新版本，无需更新。".into()
+                    };
+                    emit_progress(UpdateProgress {
+                        stage: "error".into(),
+                        downloaded: 0,
+                        total: None,
+                        percent: None,
+                        message: msg.clone(),
+                    });
+                    return Err(msg);
+                }
+            }
         }
     };
 
+    let tag_name = pending.tag_name.clone();
+    let version = pending.update.version.clone();
+    let manual_download_url = pending.html_url.clone();
+    let file_name = filename_from_url(&pending.update.download_url);
+    let _ = (&pending.release_name, pending.prerelease);
+
+    emit_progress(UpdateProgress {
+        stage: "downloading".into(),
+        downloaded: 0,
+        total: None,
+        percent: Some(0.0),
+        message: format!("正在下载 {file_name}…"),
+    });
+
+    let mut downloaded: u64 = 0;
+    let mut last_total: Option<u64> = None;
+    let mut last_emit = Instant::now();
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+    let name_for_chunk = file_name.clone();
+
+    let bytes = match pending
+        .update
+        .download(
+            move |chunk_len, content_length| {
+                downloaded += chunk_len as u64;
+                if content_length.is_some() {
+                    last_total = content_length;
+                }
+                if last_emit.elapsed() >= Duration::from_millis(100) {
+                    last_emit = Instant::now();
+                    let percent = last_total
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded as f64 / t as f64) * 100.0).min(100.0));
+                    let _ = app_for_chunk.emit(
+                        "dp-update-progress",
+                        UpdateProgress {
+                            stage: "downloading".into(),
+                            downloaded,
+                            total: last_total,
+                            percent,
+                            message: format!("正在下载 {name_for_chunk}…"),
+                        },
+                    );
+                }
+            },
+            move || {
+                let _ = app_for_finish.emit(
+                    "dp-update-progress",
+                    UpdateProgress {
+                        stage: "verifying".into(),
+                        downloaded,
+                        total: last_total.or(Some(downloaded)),
+                        percent: Some(100.0),
+                        message: "正在校验更新包数字签名…".into(),
+                    },
+                );
+            },
+        )
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = format_updater_error(&e, std::env::consts::OS, std::env::consts::ARCH);
+            emit_progress(UpdateProgress {
+                stage: "error".into(),
+                downloaded,
+                total: last_total,
+                percent: None,
+                message: msg.clone(),
+            });
+            return Err(msg);
+        }
+    };
+
+    let total_bytes = bytes.len() as u64;
     emit_progress(UpdateProgress {
         stage: "installing".into(),
-        downloaded: asset.size,
-        total: Some(asset.size),
+        downloaded: total_bytes,
+        total: Some(total_bytes),
         percent: Some(100.0),
-        message: "正在启动安装程序…".into(),
+        message: "签名校验通过，正在静默安装更新（本地数据目录保持不变）…".into(),
     });
 
-    let path_for_launch = file_path.clone();
-    let outcome = tauri::async_runtime::spawn_blocking(move || launch_installer(&path_for_launch))
+    // 静默安装与重启前优雅停止子进程并放行关闭拦截；数据目录完全保留不动
+    crate::prepare_for_update_install(&app).await;
+
+    let update_handle = pending.update.clone();
+    let install_res = tauri::async_runtime::spawn_blocking(move || update_handle.install(bytes))
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| format!("安装任务异常中断（{e}），请点击「手动下载」完成升级。"))?;
 
-    emit_progress(UpdateProgress {
-        stage: "ready".into(),
-        downloaded: asset.size,
-        total: Some(asset.size),
-        percent: Some(100.0),
-        message: outcome.message.clone(),
-    });
-
-    if outcome.should_exit {
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            handle.exit(0);
+    if let Err(e) = install_res {
+        crate::revert_update_install_close_flag(&app);
+        let msg = format_updater_error(&e, std::env::consts::OS, std::env::consts::ARCH);
+        emit_progress(UpdateProgress {
+            stage: "error".into(),
+            downloaded: total_bytes,
+            total: Some(total_bytes),
+            percent: None,
+            message: msg.clone(),
         });
+        return Err(msg);
     }
 
+    let message = "更新已静默安装，正在自动重启 DevPulse…".to_string();
+    emit_progress(UpdateProgress {
+        stage: "relaunching".into(),
+        downloaded: total_bytes,
+        total: Some(total_bytes),
+        percent: Some(100.0),
+        message: message.clone(),
+    });
+
+    // Windows NSIS 模式下 install() 已触发静默安装并退出重启；macOS / Linux 在安装完成后自动重启
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        handle.restart();
+    });
+
     Ok(InstallUpdateResult {
-        tag_name: latest.tag_name,
-        file_path: file_path.to_string_lossy().into_owned(),
-        sha256,
-        verified,
-        action: outcome.action.to_string(),
-        message: outcome.message,
-        should_exit: outcome.should_exit,
+        tag_name,
+        version,
+        verified: true,
+        action: "relaunching".into(),
+        message,
+        should_exit: true,
+        manual_download_url,
     })
 }
 
@@ -1277,10 +1167,22 @@ mod tests {
     fn normalizes_repo_inputs() {
         assert_eq!(normalize_repo("").unwrap(), DEFAULT_UPDATE_REPO);
         assert_eq!(normalize_repo("Timonx-xx/devpulse").unwrap(), "Timonx-xx/devpulse");
-        assert_eq!(normalize_repo("https://github.com/Timonx-xx/devpulse").unwrap(), "Timonx-xx/devpulse");
-        assert_eq!(normalize_repo("https://github.com/Timonx-xx/devpulse.git").unwrap(), "Timonx-xx/devpulse");
-        assert_eq!(normalize_repo("https://github.com/Timonx-xx/devpulse/releases/latest").unwrap(), "Timonx-xx/devpulse");
-        assert_eq!(normalize_repo("git@github.com:Timonx-xx/devpulse.git").unwrap(), "Timonx-xx/devpulse");
+        assert_eq!(
+            normalize_repo("https://github.com/Timonx-xx/devpulse").unwrap(),
+            "Timonx-xx/devpulse"
+        );
+        assert_eq!(
+            normalize_repo("https://github.com/Timonx-xx/devpulse.git").unwrap(),
+            "Timonx-xx/devpulse"
+        );
+        assert_eq!(
+            normalize_repo("https://github.com/Timonx-xx/devpulse/releases/latest").unwrap(),
+            "Timonx-xx/devpulse"
+        );
+        assert_eq!(
+            normalize_repo("git@github.com:Timonx-xx/devpulse.git").unwrap(),
+            "Timonx-xx/devpulse"
+        );
         assert_eq!(normalize_repo("github.com/org-1/app_2/").unwrap(), "org-1/app_2");
         assert!(normalize_repo("https://evil.example.com/a/b").is_err());
         assert!(normalize_repo("only-owner").is_err());
@@ -1289,7 +1191,8 @@ mod tests {
 
     #[test]
     fn injected_version_tracks_release_tag_or_package() {
-        let expected = build_tag().filter(|tag| parse_semver(tag).is_some())
+        let expected = build_tag()
+            .filter(|tag| parse_semver(tag).is_some())
             .map(|tag| tag.trim_start_matches(['v', 'V']))
             .unwrap_or(env!("CARGO_PKG_VERSION"));
         assert_eq!(env!("DEVPULSE_VERSION"), expected);
@@ -1299,9 +1202,24 @@ mod tests {
     fn compares_semver_and_commit_tags() {
         assert!(is_newer_release("0.2.0", None, None, "v0.2.10-v2-rust.c85fcb3"));
         assert!(!is_newer_release("0.2.0", None, Some("c85fcb3"), "v0.2.10-v2-rust.c85fcb3"));
-        assert!(!is_newer_release("0.2.0", Some("v0.2.10-v2-rust.c85fcb3"), None, "v0.2.10-v2-rust.c85fcb3"));
-        assert!(is_newer_release("0.2.0", Some("v0.2.9-v2-rust.206efea"), Some("206efea"), "v0.2.10-v2-rust.c85fcb3"));
-        assert!(is_newer_release("0.2.0", Some("v0.2.10-v2-rust.c85fcb3"), None, "v0.2.10"));
+        assert!(!is_newer_release(
+            "0.2.0",
+            Some("v0.2.10-v2-rust.c85fcb3"),
+            None,
+            "v0.2.10-v2-rust.c85fcb3"
+        ));
+        assert!(is_newer_release(
+            "0.2.0",
+            Some("v0.2.9-v2-rust.206efea"),
+            Some("206efea"),
+            "v0.2.10-v2-rust.c85fcb3"
+        ));
+        assert!(is_newer_release(
+            "0.2.0",
+            Some("v0.2.10-v2-rust.c85fcb3"),
+            None,
+            "v0.2.10"
+        ));
         assert!(!is_newer_release("0.2.10", None, None, "v0.2.10-v2-rust.c85fcb3"));
         assert!(is_newer_release("0.2.10", None, None, "v0.3.0"));
         // 非三段式 tag（如 v1-pds-final）不应触发误报
@@ -1309,212 +1227,295 @@ mod tests {
     }
 
     #[test]
-    fn selects_platform_assets_and_extracts_sha256() {
-        let assets = vec![
-            GhAsset {
-                name: "DevPulse_0.2.0_x64-setup.exe".into(),
-                size: 4_100_223,
-                browser_download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_x64-setup.exe".into(),
-                content_type: Some("application/x-msdownload".into()),
-                digest: Some("sha256:1fe10333b7c235415ca5bc4a48c3abe1f393a73c0ea470652d909e286f690b42".into()),
-            },
-            GhAsset {
-                name: "DevPulse_0.2.0_aarch64.dmg".into(),
-                size: 5_000_000,
-                browser_download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_aarch64.dmg".into(),
-                content_type: None,
-                digest: None,
-            },
-            GhAsset {
-                name: "DevPulse_0.2.0_x64.dmg".into(),
-                size: 5_100_000,
-                browser_download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.10-v2-rust.c85fcb3/DevPulse_0.2.0_x64.dmg".into(),
-                content_type: None,
-                digest: None,
-            },
-        ];
-        let body = "SHA-256\nDevPulse_0.2.0_aarch64.dmg: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-        let win = select_platform_asset(&assets, "windows", "x86_64", body).unwrap();
-        assert_eq!(win.name, "DevPulse_0.2.0_x64-setup.exe");
-        assert_eq!(win.sha256.as_deref(), Some("1fe10333b7c235415ca5bc4a48c3abe1f393a73c0ea470652d909e286f690b42"));
-
-        let mac_arm = select_platform_asset(&assets, "macos", "aarch64", body).unwrap();
-        assert_eq!(mac_arm.name, "DevPulse_0.2.0_aarch64.dmg");
-        assert_eq!(mac_arm.sha256.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-
-        let mac_x64 = select_platform_asset(&assets, "macos", "x86_64", body).unwrap();
-        assert_eq!(mac_x64.name, "DevPulse_0.2.0_x64.dmg");
-        assert!(mac_x64.sha256.is_none());
-
-        assert!(select_platform_asset(&assets, "linux", "x86_64", body).is_none());
+    fn derives_tag_and_manual_url_from_github_download_url() {
+        let u = Url::parse(
+            "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.28-v2-rust.d1d1827/DevPulse_0.2.28-v2-rust.d1d1827_x64-setup.exe",
+        )
+        .unwrap();
+        let (tag, html) = derive_release_meta_from_url(&u, DEFAULT_UPDATE_REPO, "0.2.28-v2-rust.d1d1827");
+        assert_eq!(tag, "v0.2.28-v2-rust.d1d1827");
+        assert_eq!(
+            html,
+            "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.28-v2-rust.d1d1827"
+        );
+        assert_eq!(
+            filename_from_url(&u),
+            "DevPulse_0.2.28-v2-rust.d1d1827_x64-setup.exe"
+        );
     }
 
     #[test]
-    fn picks_highest_non_draft_release() {
-        let releases = vec![
-            GhRelease {
-                tag_name: "v0.3.0".into(),
-                name: Some("Draft".into()),
-                body: None,
-                html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.3.0".into(),
-                draft: true,
-                prerelease: false,
-                published_at: None,
-                assets: vec![],
-            },
-            GhRelease {
-                tag_name: "v0.2.10-v2-rust.c85fcb3".into(),
-                name: Some("Pre".into()),
-                body: None,
-                html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.10-v2-rust.c85fcb3".into(),
-                draft: false,
-                prerelease: true,
-                published_at: Some("2026-12-23T05:53:23Z".into()),
-                assets: vec![],
-            },
-            GhRelease {
-                tag_name: "v0.2.9".into(),
-                name: Some("Stable".into()),
-                body: None,
-                html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.9".into(),
-                draft: false,
-                prerelease: false,
-                published_at: Some("2026-12-22T05:53:23Z".into()),
-                assets: vec![],
-            },
-        ];
+    fn parses_tauri_static_latest_json_manifest() {
+        let raw = serde_json::json!({
+            "version": "0.2.29-v2-rust.abc1234",
+            "notes": "支持应用内静默更新与自动重启",
+            "pub_date": "2026-12-24T08:00:00Z",
+            "platforms": {
+                "windows-x86_64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=",
+                    "url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29-v2-rust.abc1234_x64-setup.exe"
+                },
+                "darwin-aarch64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1hYwo=",
+                    "url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29-v2-rust.abc1234_aarch64.app.tar.gz"
+                }
+            }
+        });
+        let manifest: RemoteRelease = serde_json::from_value(raw).unwrap();
+        assert_eq!(manifest.version.to_string(), "0.2.29-v2-rust.abc1234");
+        assert_eq!(
+            manifest.download_url("windows-x86_64").unwrap().as_str(),
+            "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29-v2-rust.abc1234_x64-setup.exe"
+        );
+        assert_eq!(
+            manifest.signature("darwin-aarch64").unwrap(),
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1hYwo="
+        );
+        assert!(manifest.download_url("linux-x86_64").is_err());
+    }
 
-        assert_eq!(pick_latest_release(&releases, true).unwrap().tag_name, "v0.2.10-v2-rust.c85fcb3");
-        assert_eq!(pick_latest_release(&releases, false).unwrap().tag_name, "v0.2.9");
+    #[test]
+    fn translates_updater_errors_to_readable_chinese() {
+        let not_found = format_updater_error(&UpdaterError::ReleaseNotFound, "windows", "x86_64");
+        assert!(not_found.contains("latest.json") && not_found.contains("手动下载"));
+
+        let missing_target = format_updater_error(
+            &UpdaterError::TargetsNotFound(vec!["windows-x86_64-nsis".into(), "windows-x86_64".into()]),
+            "windows",
+            "x86_64",
+        );
+        assert!(missing_target.contains("windows/x86_64") && missing_target.contains("手动下载"));
+
+        let bad_sig = format_updater_error(
+            &UpdaterError::SignedVersionMismatch {
+                signed: "0.2.1".into(),
+                announced: "0.2.2".into(),
+            },
+            "macos",
+            "aarch64",
+        );
+        assert!(bad_sig.contains("数字签名") && bad_sig.contains("手动下载"));
+
+        let perm = format_updater_error(
+            &UpdaterError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            "macos",
+            "aarch64",
+        );
+        assert!(perm.contains("写入权限") && perm.contains("手动下载"));
+
+        let net = format_updater_error(&UpdaterError::Network("502 Bad Gateway".into()), "windows", "x86_64");
+        assert!(net.contains("502") && net.contains("手动下载"));
     }
 
     #[tokio::test]
-    async fn check_and_download_verify_roundtrip() {
-        let payload = b"devpulse-installer-binary-payload-v0.2.11".to_vec();
-        let expected_sha = hex::encode(Sha256::digest(&payload));
-
+    async fn resolves_prerelease_latest_json_and_handles_missing_manifest_or_api_limit() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let download_url = format!("http://{addr}/download/DevPulse_0.2.11_x64-setup.exe");
+        let manifest_url = format!("http://{addr}/releases/download/v0.2.29-v2-rust.1234567/latest.json");
 
-        let releases_json = serde_json::json!([
+        let releases_with_manifest = serde_json::json!([
             {
-                "tag_name": "v0.2.11-v2-rust.1234567",
-                "name": "DevPulse 0.2.11",
-                "body": format!("修复更新体验\n\nSHA-256\n{expected_sha}"),
-                "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.11-v2-rust.1234567",
+                "tag_name": "v0.2.29-v2-rust.1234567",
+                "name": "DevPulse 0.2.29",
+                "body": "支持 Tauri updater 静默更新",
+                "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.29-v2-rust.1234567",
                 "draft": false,
                 "prerelease": true,
-                "published_at": "2026-12-23T07:00:00Z",
+                "published_at": "2026-12-24T08:00:00Z",
                 "assets": [
                     {
-                        "name": "DevPulse_0.2.11_x64-setup.exe",
-                        "size": payload.len(),
-                        "browser_download_url": download_url,
-                        "content_type": "application/x-msdownload",
-                        "digest": format!("sha256:{expected_sha}")
+                        "name": "latest.json",
+                        "size": 512,
+                        "browser_download_url": manifest_url
                     }
                 ]
             }
         ])
         .to_string();
 
-        let srv_payload = payload.clone();
-        let srv_json = releases_json.clone();
+        let releases_without_manifest = serde_json::json!([
+            {
+                "tag_name": "v0.2.28-v2-rust.abcdef0",
+                "name": "DevPulse 0.2.28",
+                "body": "旧版手工包",
+                "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.28-v2-rust.abcdef0",
+                "draft": false,
+                "prerelease": true,
+                "published_at": "2026-12-23T08:00:00Z",
+                "assets": [
+                    {
+                        "name": "DevPulse_0.2.28_x64-setup.exe",
+                        "size": 4200000,
+                        "browser_download_url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.28-v2-rust.abcdef0/DevPulse_0.2.28_x64-setup.exe"
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
-                let Ok((mut sock, _)) = listener.accept().await else { break };
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("GET /repos/Timonx-xx/devpulse/releases") {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        srv_json.len(),
-                        srv_json
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else if req.starts_with("GET /download/") {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        srv_payload.len()
-                    );
-                    let _ = sock.write_all(header.as_bytes()).await;
-                    let _ = sock.write_all(&srv_payload).await;
-                }
+                let (status, body) = if req.contains("/repos/with/manifest/releases") {
+                    ("200 OK", releases_with_manifest.as_str())
+                } else if req.contains("/repos/without/manifest/releases") {
+                    ("200 OK", releases_without_manifest.as_str())
+                } else {
+                    ("403 Forbidden", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
             }
         });
 
         let http = build_http_client(true).unwrap();
-        let cfg = UpdateConfig {
-            repo: DEFAULT_UPDATE_REPO.into(),
+
+        // 1. 预发布附带 latest.json：优先指向该 prerelease 的 latest.json，并保留 stable 回退
+        let cfg1 = UpdateConfig {
+            repo: "with/manifest".into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: true,
             dismissed_tag: None,
+            manual_download_url: releases_page_url("with/manifest", true, None),
         };
-        let checked = check_updates_inner(
-            &http,
-            &format!("http://{addr}"),
-            &cfg,
-            "0.2.0",
-            Some("v0.2.10-v2-rust.c85fcb3"),
-            Some("c85fcb3"),
-            "windows",
-            "x86_64",
-        )
-        .await
-        .unwrap();
+        let res1 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg1, true)
+            .await
+            .unwrap();
+        assert_eq!(res1.endpoints.len(), 2);
+        assert_eq!(res1.endpoints[0].as_str(), manifest_url);
+        assert_eq!(
+            res1.endpoints[1].as_str(),
+            "https://github.com/with/manifest/releases/latest/download/latest.json"
+        );
+        assert_eq!(res1.manifest_hint.unwrap().tag_name, "v0.2.29-v2-rust.1234567");
+        assert!(res1.fallback_release.is_none());
 
-        assert!(checked.has_update);
-        let rel = checked.latest.unwrap();
-        assert_eq!(rel.tag_name, "v0.2.11-v2-rust.1234567");
-        let asset = rel.asset.unwrap();
-        assert_eq!(asset.sha256.as_deref(), Some(expected_sha.as_str()));
+        // 2. 预发布暂未附带 latest.json：记录 fallback_release 以便前端给出手动下载入口
+        let cfg2 = UpdateConfig {
+            repo: "without/manifest".into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: true,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url("without/manifest", true, None),
+        };
+        let res2 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg2, true)
+            .await
+            .unwrap();
+        assert_eq!(res2.endpoints.len(), 1);
+        assert_eq!(res2.fallback_release.unwrap().tag_name, "v0.2.28-v2-rust.abcdef0");
 
-        let tmp = std::env::temp_dir().join(format!("devpulse-updater-test-{}", now_ms()));
-        let mut stages = Vec::new();
-        let (path, sha, verified) = download_asset(&http, &tmp, &rel.tag_name, &asset, true, |p| {
-            stages.push(p.stage);
-        })
-        .await
-        .unwrap();
-        assert!(verified);
-        assert_eq!(sha, expected_sha);
-        assert_eq!(fs::read(&path).unwrap(), payload);
-        assert!(stages.contains(&"downloading".to_string()));
-        assert!(stages.contains(&"verifying".to_string()));
+        // 3. GitHub API 限流（403）：优雅回退到标准 releases/latest/download/latest.json
+        let cfg3 = UpdateConfig {
+            repo: "rate/limited".into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: true,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url("rate/limited", true, None),
+        };
+        let res3 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg3, true)
+            .await
+            .unwrap();
+        assert_eq!(res3.endpoints.len(), 1);
+        assert_eq!(
+            res3.endpoints[0].as_str(),
+            "https://github.com/rate/limited/releases/latest/download/latest.json"
+        );
 
-        // 验证错误 SHA-256 会拦截并删除临时文件
-        let mut bad_asset = asset.clone();
-        bad_asset.name = "DevPulse_bad_x64-setup.exe".into();
-        bad_asset.sha256 = Some("0".repeat(64));
-        let err = download_asset(&http, &tmp, &rel.tag_name, &bad_asset, true, |_| {}).await;
-        assert!(err.is_err());
+        // 4. 关闭 prerelease 时不查 API，直连 releases/latest/download/latest.json
+        let cfg4 = UpdateConfig {
+            repo: DEFAULT_UPDATE_REPO.into(),
+            default_repo: DEFAULT_UPDATE_REPO.into(),
+            include_prerelease: false,
+            dismissed_tag: None,
+            manual_download_url: releases_page_url(DEFAULT_UPDATE_REPO, false, None),
+        };
+        let res4 = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg4, true)
+            .await
+            .unwrap();
+        assert_eq!(res4.endpoints.len(), 1);
+        assert_eq!(
+            res4.endpoints[0].as_str(),
+            "https://github.com/Timonx-xx/devpulse/releases/latest/download/latest.json"
+        );
 
-        // 验证缺失 SHA-256 时不输出“正在校验完整性”误导文案且 verified=false
-        let mut unverified_asset = asset.clone();
-        unverified_asset.name = "DevPulse_noshacheck_x64-setup.exe".into();
-        unverified_asset.sha256 = None;
-        let mut msgs = Vec::new();
-        let (_, _, verified_flag) = download_asset(&http, &tmp, &rel.tag_name, &unverified_asset, true, |p| {
-            msgs.push(p.message);
-        })
-        .await
-        .unwrap();
-        assert!(!verified_flag);
-        assert!(msgs.iter().any(|m| m.contains("未提供 SHA-256")));
-        assert!(!msgs.iter().any(|m| m.contains("正在校验安装包 SHA-256")));
-
-        let _ = fs::remove_dir_all(&tmp);
         server.abort();
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn parses_hdiutil_plist_mount_and_dev_entry() {
-        let plist = r#"<plist><dict><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk5s1</string><key>mount-point</key><string>/Volumes/DevPulse 0.2.16</string></dict></array></dict></plist>"#;
-        assert_eq!(parse_hdiutil_mount_point(plist), Some(PathBuf::from("/Volumes/DevPulse 0.2.16")));
-        assert_eq!(parse_hdiutil_dev_entry(plist).as_deref(), Some("/dev/disk5s1"));
+    fn tauri_conf_enables_signed_quiet_updater_and_valid_pubkey() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse tauri.conf.json");
+        assert_eq!(conf["bundle"]["createUpdaterArtifacts"], serde_json::json!(true));
+        assert_eq!(
+            conf["plugins"]["updater"]["windows"]["installMode"],
+            serde_json::json!("quiet")
+        );
+        let endpoints = conf["plugins"]["updater"]["endpoints"]
+            .as_array()
+            .expect("updater endpoints array");
+        assert!(
+            endpoints
+                .iter()
+                .any(|e| e.as_str().is_some_and(|s| s.ends_with("/releases/latest/download/latest.json")))
+        );
+
+        let pubkey_b64 = conf["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .expect("updater pubkey");
+        assert!(!pubkey_b64.trim().is_empty());
+        // 校验 pubkey 为标准 Base64 编码的 minisign 公钥文本（不能意外填成私钥）
+        let decoded = decode_base64_ascii(pubkey_b64).expect("pubkey should be valid base64");
+        assert!(
+            decoded.starts_with("untrusted comment: minisign public key:"),
+            "unexpected pubkey header: {decoded}"
+        );
+        assert!(
+            !decoded.to_ascii_lowercase().contains("encrypted secret key"),
+            "pubkey must never contain secret key material"
+        );
+    }
+
+    fn decode_base64_ascii(input: &str) -> Option<String> {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if !clean.len().is_multiple_of(4) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+        for chunk in clean.chunks_exact(4) {
+            let mut vals = [0u8; 4];
+            let mut pad = 0usize;
+            for (i, &b) in chunk.iter().enumerate() {
+                if b == b'=' {
+                    pad += 1;
+                    vals[i] = 0;
+                } else {
+                    vals[i] = TABLE.iter().position(|&c| c == b)? as u8;
+                }
+            }
+            let n = ((vals[0] as u32) << 18)
+                | ((vals[1] as u32) << 12)
+                | ((vals[2] as u32) << 6)
+                | (vals[3] as u32);
+            out.push(((n >> 16) & 0xff) as u8);
+            if pad < 2 {
+                out.push(((n >> 8) & 0xff) as u8);
+            }
+            if pad < 1 {
+                out.push((n & 0xff) as u8);
+            }
+        }
+        String::from_utf8(out).ok()
     }
 }

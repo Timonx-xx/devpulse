@@ -815,13 +815,14 @@ export interface UpdateConfig {
   default_repo: string;
   include_prerelease: boolean;
   dismissed_tag: string | null;
+  manual_download_url: string;
 }
 export interface UpdateAsset {
   name: string;
-  size: number;
+  size: number | null;
   download_url: string;
-  content_type: string | null;
-  sha256: string | null;
+  target: string;
+  signed: boolean;
 }
 export interface ReleaseInfo {
   tag_name: string;
@@ -842,10 +843,11 @@ export interface UpdateCheckResult {
   has_update: boolean;
   dismissed: boolean;
   checked_at: number;
+  manual_download_url: string;
   latest: ReleaseInfo | null;
 }
 export interface UpdateProgress {
-  stage: "checking" | "downloading" | "verifying" | "installing" | "ready" | "error" | string;
+  stage: "checking" | "downloading" | "verifying" | "installing" | "relaunching" | "ready" | "error" | string;
   downloaded: number;
   total: number | null;
   percent: number | null;
@@ -853,12 +855,12 @@ export interface UpdateProgress {
 }
 export interface InstallUpdateResult {
   tag_name: string;
-  file_path: string;
-  sha256: string;
+  version: string;
   verified: boolean;
-  action: "installer_launched" | "relaunching" | "opened" | string;
+  action: "relaunching" | "installer_launched" | string;
   message: string;
   should_exit: boolean;
+  manual_download_url: string;
 }
 
 export type FeishuDocType = "docx" | "bitable" | "sheet" | "wiki";
@@ -1438,8 +1440,8 @@ export const api = {
   updateSaveConfig: (req: { repo: string; include_prerelease?: boolean }) => invoke<UpdateConfig>("update_save_config", { req }),
   updateDismiss: (tag?: string | null) => invoke<void>("update_dismiss", { tag: tag ?? null }),
   updateCheck: () => invoke<UpdateCheckResult>("update_check"),
-  updateDownloadInstall: (allowUnverified = false) =>
-    invoke<InstallUpdateResult>("update_download_install", { allowUnverified }),
+  updateDownloadInstall: () =>
+    invoke<InstallUpdateResult>("update_download_install"),
 };
 
 export type RequirementSourceKind = "local_file" | "feishu_doc";

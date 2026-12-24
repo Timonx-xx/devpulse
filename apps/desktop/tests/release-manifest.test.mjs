@@ -1,0 +1,113 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, expect, test } from "vitest";
+import {
+  buildReleaseAssetUrl,
+  discoverUpdaterArtifacts,
+  normalizeVersion,
+  stageReleaseDirectory,
+} from "../scripts/generate-latest-json.mjs";
+
+const tempDirs = [];
+
+function makeTempDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "devpulse-release-manifest-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length) {
+    fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+  }
+});
+
+test("规范化版本号与 GitHub Release 下载链接", () => {
+  expect(normalizeVersion("v0.2.29-v2-rust.abc1234")).toBe("0.2.29-v2-rust.abc1234");
+  expect(normalizeVersion("0.3.0")).toBe("0.3.0");
+  expect(() => normalizeVersion("v1-pds-final")).toThrow(/无效版本号/);
+  expect(
+    buildReleaseAssetUrl("Timonx-xx/devpulse", "v0.2.29-v2-rust.abc1234", "DevPulse_0.2.29_x64-setup.exe"),
+  ).toBe(
+    "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29_x64-setup.exe",
+  );
+});
+
+test("分步构建 Windows 与 macOS 产物可合并生成统一 latest.json 且校验缺失签名", () => {
+  const root = makeTempDir();
+  const targetDir = path.join(root, "target");
+  const outDir = path.join(root, "dist-release");
+  const tag = "v0.2.29-v2-rust.abc1234";
+  const version = normalizeVersion(tag);
+
+  // 1. 模拟 Windows NSIS 产物 + 签名
+  const nsisDir = path.join(targetDir, "x86_64-pc-windows-msvc", "release", "bundle", "nsis");
+  fs.mkdirSync(nsisDir, { recursive: true });
+  const winExe = path.join(nsisDir, `DevPulse_${version}_x64-setup.exe`);
+  fs.writeFileSync(winExe, "fake-nsis-binary");
+  fs.writeFileSync(`${winExe}.sig`, "WIN_BASE64_SIGNATURE\n");
+
+  const winDiscovered = discoverUpdaterArtifacts(targetDir, version, "win");
+  expect(winDiscovered.platforms).toHaveLength(1);
+  const winStaged = stageReleaseDirectory({
+    tag,
+    repo: "Timonx-xx/devpulse",
+    notes: "支持静默更新",
+    pubDate: "2026-12-24T08:00:00Z",
+    artifacts: winDiscovered.platforms,
+    extraFiles: winDiscovered.extraFiles,
+    outDir,
+    mergeExisting: true,
+  });
+  expect(Object.keys(winStaged.manifest.platforms)).toEqual(["windows-x86_64"]);
+
+  // 2. 模拟 macOS aarch64 updater 产物 + 签名 + DMG，再合并到同一个 latest.json
+  const macDir = path.join(targetDir, "aarch64-apple-darwin", "release", "bundle", "macos");
+  const dmgDir = path.join(targetDir, "aarch64-apple-darwin", "release", "bundle", "dmg");
+  fs.mkdirSync(macDir, { recursive: true });
+  fs.mkdirSync(dmgDir, { recursive: true });
+  const macTar = path.join(macDir, "DevPulse.app.tar.gz");
+  fs.writeFileSync(macTar, "fake-mac-tarball");
+  fs.writeFileSync(`${macTar}.sig`, "MAC_BASE64_SIGNATURE\n");
+  fs.writeFileSync(path.join(dmgDir, `DevPulse_${version}_aarch64.dmg`), "fake-dmg");
+
+  const macDiscovered = discoverUpdaterArtifacts(targetDir, version, "mac");
+  expect(macDiscovered.platforms).toHaveLength(1);
+  expect(macDiscovered.platforms[0].uploadName).toBe(`DevPulse_${version}_aarch64.app.tar.gz`);
+
+  const merged = stageReleaseDirectory({
+    tag,
+    repo: "Timonx-xx/devpulse",
+    notes: "支持静默更新",
+    pubDate: "2026-12-24T08:00:00Z",
+    artifacts: macDiscovered.platforms,
+    extraFiles: macDiscovered.extraFiles,
+    outDir,
+    mergeExisting: true,
+  });
+
+  expect(merged.manifest.version).toBe(version);
+  expect(merged.manifest.platforms["windows-x86_64"]).toEqual({
+    signature: "WIN_BASE64_SIGNATURE",
+    url: `https://github.com/Timonx-xx/devpulse/releases/download/${tag}/DevPulse_${version}_x64-setup.exe`,
+  });
+  expect(merged.manifest.platforms["darwin-aarch64"]).toEqual({
+    signature: "MAC_BASE64_SIGNATURE",
+    url: `https://github.com/Timonx-xx/devpulse/releases/download/${tag}/DevPulse_${version}_aarch64.app.tar.gz`,
+  });
+  expect(fs.existsSync(path.join(outDir, `DevPulse_${version}_aarch64.dmg`))).toBe(true);
+  expect(fs.existsSync(path.join(outDir, `DevPulse_${version}_aarch64.app.tar.gz.sig`))).toBe(true);
+
+  // 3. 缺少 .sig 时应明确报错拦截
+  fs.unlinkSync(`${winExe}.sig`);
+  expect(() =>
+    stageReleaseDirectory({
+      tag,
+      repo: "Timonx-xx/devpulse",
+      artifacts: winDiscovered.platforms,
+      outDir: path.join(root, "out-missing-sig"),
+      mergeExisting: false,
+    }),
+  ).toThrow(/缺少签名文件/);
+});
