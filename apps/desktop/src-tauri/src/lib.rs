@@ -770,15 +770,22 @@ async fn kb_plan(
         Some(other) => knowledge::TaskProfile::parse(other),
         None => prefs.task_profile,
     };
+    let has_overlays = knowledge::has_effective_remote_overlays(local_root.as_deref(), &overlays);
     let kb_mcp_mounted = devpulse_runner::engine::should_mount_kb_mcp(
         effective_tier,
         local_root.is_some(),
-        !overlays.is_empty(),
+        has_overlays,
         is_capsule,
     );
     let mut mcp_mounted = Vec::new();
     if kb_mcp_mounted {
         mcp_mounted.push(devpulse_runner::kb_mcp::KB_MCP_SERVER_NAME.to_string());
+    }
+    if st.engine.pds().prepare_for_project(Some(&id)).is_some() {
+        mcp_mounted.push("pds".to_string());
+    }
+    if st.engine.grafana().prepare_for_project(Some(&id)).is_some() {
+        mcp_mounted.push(devpulse_runner::grafana::GRAFANA_MCP_SERVER_NAME.to_string());
     }
     let phase_tok = if ro {
         knowledge::estimate_tokens(&devpulse_runner::guardrail::format_read_only_phase_prompt())

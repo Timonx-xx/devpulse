@@ -2411,6 +2411,52 @@ pub fn context_for_project(
     })
 }
 
+/// 判断项目是否存在真实有效的远端/虚拟知识库叠加层（`@team` / `@hub` / `@feishu` 实际含 Markdown 文件，或本机/项目级 `@apifox` 存在非空快照）。
+/// 注意：`context_for_project` 会无条件附加 `apifox_project` 占位项与团队镜像目录路径，因此绝不可直接用 `!overlays.is_empty()` 判定。
+pub fn has_effective_remote_overlays(local_root: Option<&Path>, overlays: &[KbOverlay]) -> bool {
+    if let Some(root) = local_root
+        && crate::apifox::load(root).is_some_and(|s| !s.docs.is_empty())
+    {
+        return true;
+    }
+    for ov in overlays {
+        if ov.source_kind == "apifox_project" {
+            if crate::apifox::load_by_project_id(&ov.scope).is_some_and(|s| !s.docs.is_empty()) {
+                return true;
+            }
+            continue;
+        }
+        if ov.dir.is_dir() && overlay_dir_has_markdown(&ov.dir, 0) {
+            return true;
+        }
+    }
+    false
+}
+
+fn overlay_dir_has_markdown(dir: &Path, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file() {
+            if p.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+                return true;
+            }
+        } else if p.is_dir() {
+            let name = ent.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with('.') && overlay_dir_has_markdown(&p, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncableKbDoc {
     pub path: String,

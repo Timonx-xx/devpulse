@@ -1284,7 +1284,8 @@ impl Engine {
         } else {
             Vec::new()
         };
-        if local_root.is_none() && overlays.is_empty() {
+        let has_overlays = knowledge::has_effective_remote_overlays(local_root.as_deref(), &overlays);
+        if local_root.is_none() && !has_overlays {
             return None;
         }
         let tier = if local_root.is_none() {
@@ -1293,7 +1294,7 @@ impl Engine {
             agent_cfg.effective_explorer_tier()
         };
         let is_capsule = is_capsule_relay_task(task);
-        if !should_mount_kb_mcp(tier, local_root.is_some(), !overlays.is_empty(), is_capsule) {
+        if !should_mount_kb_mcp(tier, local_root.is_some(), has_overlays, is_capsule) {
             return None;
         }
         self.kb_mcp.ensure_endpoint(&task.id, local_root, overlays).await
@@ -5001,6 +5002,51 @@ mod tests {
 
         let paths = extract_local_kb_paths("cat docs/pitfalls/pay-callback.md && sed -n '1,40p' apps/web/.ai/AGENT_RULES.md");
         assert_eq!(paths, vec!["docs/pitfalls/pay-callback.md", "apps/web/.ai/AGENT_RULES.md"]);
+    }
+
+    #[tokio::test]
+    async fn ensure_kb_mcp_url_ignores_empty_apifox_placeholder_on_pure_local_repo() {
+        let dir = std::env::temp_dir().join(format!("dp-pure-mcp-{}", ids::new_id()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("docs/overview.md"), "# Demo\nbody\n").unwrap();
+        let data_dir = dir.join("data");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let proj = lock(&store).add_project("pure-local", &repo.to_string_lossy(), None).unwrap();
+        let engine = Engine::new(store.clone(), data_dir.clone(), Arc::new(|_: EngineEvent| {}));
+
+        let detail = lock(&store)
+            .create_task(&NewTask {
+                project_id: Some(proj.project.id.clone()),
+                in_place: true,
+                engine: Some("codex".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = lock(&store)
+            .set_session_workspace(&detail.sessions[0].id, &repo.to_string_lossy(), None, None)
+            .unwrap();
+        let codex_cfg = agents::resolve_config(&lock(&store), "codex").unwrap();
+
+        // 即使 context_for_project 附带了 apifox_project 占位项，无真实快照与远端文档时 Tier-A 绝不挂 devpulse_kb MCP
+        let url_pure = engine.ensure_kb_mcp_url(&detail.task, &session, &codex_cfg).await;
+        assert!(url_pure.is_none(), "Tier-A 纯本地仓不得因 apifox_project 空占位而误挂 devpulse_kb MCP");
+
+        // 一旦存在真实飞书本地镜像文档，立即挂载 devpulse_kb MCP
+        let feishu_dir = data_dir.join("project-kb").join(&proj.project.id).join("docs/feishu");
+        std::fs::create_dir_all(&feishu_dir).unwrap();
+        std::fs::write(feishu_dir.join("prd.md"), "# 飞书 PRD\n内容\n").unwrap();
+        let url_feishu = engine.ensure_kb_mcp_url(&detail.task, &session, &codex_cfg).await;
+        assert!(url_feishu.is_some(), "存在真实飞书叠加层文档时应自动挂载 devpulse_kb MCP");
+
+        // 移除飞书叠加层后，Tier-B Agent 在纯本地仓仍默认挂载
+        std::fs::remove_dir_all(&feishu_dir).unwrap();
+        let aider_cfg = agents::resolve_config(&lock(&store), "aider").unwrap();
+        let url_tier_b = engine.ensure_kb_mcp_url(&detail.task, &session, &aider_cfg).await;
+        assert!(url_tier_b.is_some(), "Tier-B Agent 在纯本地仓仍默认挂载 devpulse_kb MCP");
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
