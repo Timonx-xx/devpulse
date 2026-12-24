@@ -3,6 +3,7 @@
 //! 检查或安装失败时提供可读中文报错，并保留 GitHub Release 手动下载回退链接。
 
 use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,10 @@ const META_REPO_LEGACY: &str = "update_repo";
 const META_PRERELEASE_LEGACY: &str = "update_include_prerelease";
 const META_PRERELEASE: &str = "update_include_prerelease_v2";
 const META_DISMISSED_TAG: &str = "update_dismissed_tag";
+const UPDATE_TX_FILE: &str = "update-transaction.json";
+const UPDATE_BACKUP_DIR: &str = "update-backups";
+const UPDATE_PREV_SUBDIR: &str = "previous";
+const DEFAULT_MAX_BOOT_ATTEMPTS: u32 = 2;
 const API_BASE: &str = "https://api.github.com";
 const GITHUB_BASE: &str = "https://github.com";
 
@@ -147,6 +152,483 @@ pub struct InstallUpdateResult {
     pub message: String,
     pub should_exit: bool,
     pub manual_download_url: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateTxStatus {
+    Installing,
+    PendingVerify,
+    Verified,
+    RolledBack,
+    RollbackFailed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateTransaction {
+    pub status: UpdateTxStatus,
+    pub from_version: String,
+    pub from_tag: Option<String>,
+    pub target_version: String,
+    pub target_tag: String,
+    pub app_path: String,
+    pub backup_path: Option<String>,
+    pub backup_is_dir: bool,
+    pub manual_download_url: String,
+    pub boot_attempts: u32,
+    pub max_boot_attempts: u32,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub rolled_back_at: Option<i64>,
+    pub reason: Option<String>,
+    pub acknowledged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollbackNotice {
+    pub from_version: String,
+    pub from_tag: Option<String>,
+    pub target_version: String,
+    pub target_tag: String,
+    pub restored: bool,
+    pub reason: String,
+    pub rolled_back_at: i64,
+    pub manual_download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupRollbackOutcome {
+    None,
+    Notice(RollbackNotice),
+    RelaunchRestored {
+        app_path: PathBuf,
+        notice: RollbackNotice,
+    },
+}
+
+fn tx_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(UPDATE_TX_FILE)
+}
+
+fn load_transaction(config_dir: &Path) -> Option<UpdateTransaction> {
+    let raw = std::fs::read_to_string(tx_path(config_dir)).ok()?;
+    serde_json::from_str::<UpdateTransaction>(&raw).ok()
+}
+
+fn save_transaction(config_dir: &Path, tx: &UpdateTransaction) -> Result<(), String> {
+    std::fs::create_dir_all(config_dir).map_err(|e| format!("创建更新事务目录失败：{e}"))?;
+    let p = tx_path(config_dir);
+    let tmp = config_dir.join(format!("{UPDATE_TX_FILE}.tmp.{}", devpulse_core::ids::new_id()));
+    let body = serde_json::to_string_pretty(tx).map_err(|e| format!("序列化更新事务失败：{e}"))?;
+    std::fs::write(&tmp, body).map_err(|e| format!("写入更新事务失败：{e}"))?;
+    if p.exists() {
+        let _ = std::fs::remove_file(&p);
+    }
+    std::fs::rename(&tmp, &p).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存更新事务失败：{e}")
+    })
+}
+
+fn cleanup_backup_dir(config_dir: &Path) {
+    let prev = config_dir.join(UPDATE_BACKUP_DIR).join(UPDATE_PREV_SUBDIR);
+    if prev.exists() {
+        let _ = std::fs::remove_dir_all(&prev);
+    }
+}
+
+/// 识别当前运行应用需要备份/回滚的目标路径：
+/// - macOS `.app` 包：定位到 `<Name>.app` 目录；
+/// - Windows / Linux 或裸二进制：定位到当前可执行文件。
+pub fn resolve_app_target(exe_path: &Path) -> (PathBuf, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        for anc in exe_path.ancestors() {
+            if anc
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                && anc.is_dir()
+            {
+                return (anc.to_path_buf(), true);
+            }
+        }
+    }
+    (exe_path.to_path_buf(), exe_path.is_dir())
+}
+
+fn copy_entry_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("读取路径元信息失败 {}：{e}", src.display()))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = std::fs::read_link(src)
+            .map_err(|e| format!("读取符号链接失败 {}：{e}", src.display()))?;
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录失败 {}：{e}", parent.display()))?;
+        }
+        if dst.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(dst);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dst)
+                .map_err(|e| format!("复制符号链接失败 {}：{e}", dst.display()))?;
+        }
+        #[cfg(windows)]
+        {
+            let res = if std::fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) {
+                std::os::windows::fs::symlink_dir(&target, dst)
+            } else {
+                std::os::windows::fs::symlink_file(&target, dst)
+            };
+            res.map_err(|e| format!("复制符号链接失败 {}：{e}", dst.display()))?;
+        }
+        return Ok(());
+    }
+    if ft.is_dir() {
+        std::fs::create_dir_all(dst)
+            .map_err(|e| format!("创建备份目录失败 {}：{e}", dst.display()))?;
+        let rd = std::fs::read_dir(src)
+            .map_err(|e| format!("遍历目录失败 {}：{e}", src.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("读取目录项失败 {}：{e}", src.display()))?;
+            copy_entry_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录失败 {}：{e}", parent.display()))?;
+    }
+    std::fs::copy(src, dst)
+        .map_err(|e| format!("复制文件失败 {} -> {}：{e}", src.display(), dst.display()))?;
+    #[cfg(unix)]
+    {
+        let _ = std::fs::set_permissions(dst, meta.permissions());
+    }
+    Ok(())
+}
+
+/// 在更新安装前为当前运行版本创建备份快照（仅备份程序本体，绝不触碰本地数据目录）。
+pub fn create_pre_update_backup(
+    config_dir: &Path,
+    app_path: &Path,
+    is_dir: bool,
+) -> Result<PathBuf, String> {
+    if !app_path.exists() {
+        return Err(format!("待备份的当前版本路径不存在：{}", app_path.display()));
+    }
+    let backup_root = config_dir.join(UPDATE_BACKUP_DIR);
+    let staging = backup_root.join(format!("staging-{}", devpulse_core::ids::new_id()));
+    let prev_dir = backup_root.join(UPDATE_PREV_SUBDIR);
+    let name = app_path
+        .file_name()
+        .ok_or_else(|| "无法解析当前程序文件名".to_string())?;
+    let staged_target = staging.join(name);
+
+    let copy_res = if is_dir {
+        copy_entry_recursive(app_path, &staged_target)
+    } else {
+        copy_entry_recursive(app_path, &staged_target)
+    };
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    if prev_dir.exists() {
+        let _ = std::fs::remove_dir_all(&prev_dir);
+    }
+    std::fs::rename(&staging, &prev_dir).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        format!("提交上一版本备份失败：{e}")
+    })?;
+    Ok(prev_dir.join(name))
+}
+
+/// 从备份路径原子恢复上一版本应用本体（保留故障备份并在恢复成功后清理临时残片）。
+pub fn restore_from_backup(backup_path: &Path, app_path: &Path, is_dir: bool) -> Result<(), String> {
+    if !backup_path.exists() {
+        return Err(format!("未找到上一版本备份：{}", backup_path.display()));
+    }
+    let parent = app_path
+        .parent()
+        .ok_or_else(|| format!("无效的应用目标路径：{}", app_path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+
+    let broken_path = parent.join(format!(
+        "{}.broken.{}",
+        app_path.file_name().and_then(|n| n.to_str()).unwrap_or("devpulse"),
+        devpulse_core::ids::new_id()
+    ));
+    let moved_broken = if app_path.exists() {
+        match std::fs::rename(app_path, &broken_path) {
+            Ok(()) => true,
+            Err(e) => {
+                // 若目标不可重命名则尝试先删除（非目录）
+                if !is_dir && std::fs::remove_file(app_path).is_ok() {
+                    false
+                } else {
+                    return Err(format!("移出损坏的新版本失败：{e}"));
+                }
+            }
+        }
+    } else {
+        false
+    };
+
+    if let Err(e) = copy_entry_recursive(backup_path, app_path) {
+        if moved_broken {
+            let _ = std::fs::rename(&broken_path, app_path);
+        }
+        return Err(format!("恢复上一版本失败：{e}"));
+    }
+
+    if moved_broken {
+        if broken_path.is_dir() {
+            let _ = std::fs::remove_dir_all(&broken_path);
+        } else {
+            let _ = std::fs::remove_file(&broken_path);
+        }
+    }
+    Ok(())
+}
+
+fn notice_from_tx(tx: &UpdateTransaction) -> RollbackNotice {
+    RollbackNotice {
+        from_version: tx.from_version.clone(),
+        from_tag: tx.from_tag.clone(),
+        target_version: tx.target_version.clone(),
+        target_tag: tx.target_tag.clone(),
+        restored: tx.status == UpdateTxStatus::RolledBack,
+        reason: tx.reason.clone().unwrap_or_else(|| "更新失败，已自动回滚至上一版本".into()),
+        rolled_back_at: tx.rolled_back_at.unwrap_or(tx.updated_at),
+        manual_download_url: tx.manual_download_url.clone(),
+    }
+}
+
+pub fn begin_update_transaction(
+    config_dir: &Path,
+    app_path: &Path,
+    is_dir: bool,
+    from_version: &str,
+    from_tag: Option<&str>,
+    target_version: &str,
+    target_tag: &str,
+    manual_download_url: &str,
+) -> Result<UpdateTransaction, String> {
+    let backup = create_pre_update_backup(config_dir, app_path, is_dir).ok();
+    let now = now_ms();
+    let tx = UpdateTransaction {
+        status: UpdateTxStatus::Installing,
+        from_version: from_version.to_string(),
+        from_tag: from_tag.map(str::to_string),
+        target_version: target_version.to_string(),
+        target_tag: target_tag.to_string(),
+        app_path: devpulse_runner::storage::strip_verbatim_prefix(&app_path.to_string_lossy()),
+        backup_path: backup.map(|p| devpulse_runner::storage::strip_verbatim_prefix(&p.to_string_lossy())),
+        backup_is_dir: is_dir,
+        manual_download_url: manual_download_url.to_string(),
+        boot_attempts: 0,
+        max_boot_attempts: DEFAULT_MAX_BOOT_ATTEMPTS,
+        started_at: now,
+        updated_at: now,
+        rolled_back_at: None,
+        reason: None,
+        acknowledged: false,
+    };
+    save_transaction(config_dir, &tx)?;
+    Ok(tx)
+}
+
+pub fn mark_install_pending_verify(
+    config_dir: &Path,
+    tx: &mut UpdateTransaction,
+) -> Result<(), String> {
+    tx.status = UpdateTxStatus::PendingVerify;
+    tx.boot_attempts = 0;
+    tx.updated_at = now_ms();
+    save_transaction(config_dir, tx)
+}
+
+/// 安装阶段失败时自动尝试回滚至上一版本并持久化回滚结果，返回面向用户的回滚提示。
+pub fn rollback_after_install_failure(
+    config_dir: &Path,
+    tx: &mut UpdateTransaction,
+    tauri_err_backup: Option<&Path>,
+    raw_reason: &str,
+) -> RollbackNotice {
+    let app_path = PathBuf::from(&tx.app_path);
+    let mut restored = false;
+    let mut restore_err: Option<String> = None;
+
+    if let Some(ref bp) = tx.backup_path {
+        match restore_from_backup(Path::new(bp), &app_path, tx.backup_is_dir) {
+            Ok(()) => restored = true,
+            Err(e) => restore_err = Some(e),
+        }
+    }
+    if !restored && let Some(tb) = tauri_err_backup {
+        match restore_from_backup(tb, &app_path, tb.is_dir()) {
+            Ok(()) => {
+                restored = true;
+                restore_err = None;
+            }
+            Err(e) => restore_err = Some(e),
+        }
+    }
+
+    let now = now_ms();
+    let prev_label = tx.from_tag.as_deref().unwrap_or(&tx.from_version);
+    tx.updated_at = now;
+    tx.rolled_back_at = Some(now);
+    tx.acknowledged = false;
+    if restored {
+        tx.status = UpdateTxStatus::RolledBack;
+        tx.reason = Some(format!(
+            "更新到 {} 失败（{}），已自动回滚到上一版本 {}（本地数据与配置完好）。",
+            tx.target_tag, raw_reason, prev_label
+        ));
+    } else {
+        tx.status = UpdateTxStatus::RollbackFailed;
+        let detail = restore_err.unwrap_or_else(|| "未找到可用备份".into());
+        tx.reason = Some(format!(
+            "更新到 {} 失败（{}），且自动回滚受阻（{}）；请点击「手动下载安装包」覆盖安装（数据目录未受影响）。",
+            tx.target_tag, raw_reason, detail
+        ));
+    }
+    let _ = save_transaction(config_dir, tx);
+    notice_from_tx(tx)
+}
+
+fn version_eq(a: &str, b: &str) -> bool {
+    let na = a.trim().trim_start_matches(['v', 'V']);
+    let nb = b.trim().trim_start_matches(['v', 'V']);
+    na.eq_ignore_ascii_case(nb)
+}
+
+/// 启动自检与崩溃循环自动回滚：
+/// - 若上次更新停在 `Installing`（安装中途崩溃），立即从备份恢复上一版本；
+/// - 若处于 `PendingVerify` 但实际仍停留在旧版本（如静默安装器异常退出未替换程序），记录回滚提示；
+/// - 若处于 `PendingVerify` 且新版本连续启动超过 `max_boot_attempts` 次仍未通过健康检查，自动恢复上一版本并通知调用方重启回旧版。
+pub fn startup_verify_or_rollback(
+    config_dir: &Path,
+    running_version: &str,
+    running_tag: Option<&str>,
+) -> StartupRollbackOutcome {
+    let Some(mut tx) = load_transaction(config_dir) else {
+        return StartupRollbackOutcome::None;
+    };
+
+    match tx.status {
+        UpdateTxStatus::Verified => StartupRollbackOutcome::None,
+        UpdateTxStatus::RolledBack | UpdateTxStatus::RollbackFailed => {
+            if tx.acknowledged {
+                StartupRollbackOutcome::None
+            } else {
+                StartupRollbackOutcome::Notice(notice_from_tx(&tx))
+            }
+        }
+        UpdateTxStatus::Installing => {
+            let notice = rollback_after_install_failure(
+                config_dir,
+                &mut tx,
+                None,
+                "上次更新在安装阶段异常中断",
+            );
+            StartupRollbackOutcome::Notice(notice)
+        }
+        UpdateTxStatus::PendingVerify => {
+            let on_target = version_eq(running_version, &tx.target_version)
+                || running_tag.is_some_and(|t| version_eq(t, &tx.target_tag));
+            let on_previous = version_eq(running_version, &tx.from_version)
+                || running_tag
+                    .zip(tx.from_tag.as_deref())
+                    .is_some_and(|(a, b)| version_eq(a, b));
+
+            if on_previous && !on_target {
+                let now = now_ms();
+                let prev_label = tx.from_tag.as_deref().unwrap_or(&tx.from_version);
+                tx.status = UpdateTxStatus::RolledBack;
+                tx.updated_at = now;
+                tx.rolled_back_at = Some(now);
+                tx.acknowledged = false;
+                tx.reason = Some(format!(
+                    "更新到 {} 未能完成安装，已自动保留并回退至上一版本 {}（本地数据与配置完好）。",
+                    tx.target_tag, prev_label
+                ));
+                let _ = save_transaction(config_dir, &tx);
+                cleanup_backup_dir(config_dir);
+                return StartupRollbackOutcome::Notice(notice_from_tx(&tx));
+            }
+
+            tx.boot_attempts = tx.boot_attempts.saturating_add(1);
+            tx.updated_at = now_ms();
+            if tx.boot_attempts > tx.max_boot_attempts.max(1) {
+                let app_path = PathBuf::from(&tx.app_path);
+                let attempts = tx.boot_attempts;
+                let notice = rollback_after_install_failure(
+                    config_dir,
+                    &mut tx,
+                    None,
+                    &format!("新版本连续 {attempts} 次启动未通过健康检查"),
+                );
+                if notice.restored {
+                    return StartupRollbackOutcome::RelaunchRestored { app_path, notice };
+                }
+                return StartupRollbackOutcome::Notice(notice);
+            }
+            let _ = save_transaction(config_dir, &tx);
+            StartupRollbackOutcome::None
+        }
+    }
+}
+
+/// 前端就绪健康检查通过后调用：将 `PendingVerify` 标记为 `Verified` 并清理上一版本备份释放空间。
+pub fn mark_update_healthy(config_dir: &Path, running_version: &str) -> bool {
+    let Some(mut tx) = load_transaction(config_dir) else {
+        return false;
+    };
+    if tx.status != UpdateTxStatus::PendingVerify {
+        return false;
+    }
+    let matches_target = version_eq(running_version, &tx.target_version)
+        || parse_semver(running_version)
+            .zip(parse_semver(&tx.target_version))
+            .is_some_and(|(cur, tgt)| cur >= tgt);
+    if !matches_target {
+        return false;
+    }
+    tx.status = UpdateTxStatus::Verified;
+    tx.updated_at = now_ms();
+    tx.acknowledged = true;
+    if save_transaction(config_dir, &tx).is_ok() {
+        cleanup_backup_dir(config_dir);
+        return true;
+    }
+    false
+}
+
+pub fn load_pending_rollback_notice(config_dir: &Path) -> Option<RollbackNotice> {
+    let tx = load_transaction(config_dir)?;
+    if matches!(tx.status, UpdateTxStatus::RolledBack | UpdateTxStatus::RollbackFailed) && !tx.acknowledged {
+        Some(notice_from_tx(&tx))
+    } else {
+        None
+    }
+}
+
+pub fn acknowledge_rollback_notice(config_dir: &Path) -> Result<(), String> {
+    let Some(mut tx) = load_transaction(config_dir) else {
+        return Ok(());
+    };
+    tx.acknowledged = true;
+    tx.updated_at = now_ms();
+    save_transaction(config_dir, &tx)?;
+    cleanup_backup_dir(config_dir);
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -974,6 +1456,16 @@ pub fn update_dismiss(st: State<'_, AppState>, tag: Option<String>) -> CmdResult
 }
 
 #[tauri::command]
+pub fn update_rollback_status(st: State<'_, AppState>) -> Option<RollbackNotice> {
+    load_pending_rollback_notice(&st.config_dir)
+}
+
+#[tauri::command]
+pub fn update_rollback_ack(st: State<'_, AppState>) -> CmdResult<()> {
+    acknowledge_rollback_notice(&st.config_dir)
+}
+
+#[tauri::command]
 pub async fn update_check(
     app: tauri::AppHandle,
     st: State<'_, AppState>,
@@ -1134,12 +1626,48 @@ pub async fn update_download_install(
     };
 
     let total_bytes = bytes.len() as u64;
+    let config_dir = st.config_dir.clone();
+    emit_progress(UpdateProgress {
+        stage: "backing_up".into(),
+        downloaded: total_bytes,
+        total: Some(total_bytes),
+        percent: Some(100.0),
+        message: "签名校验通过，正在备份当前版本以便更新失败自动回滚…".into(),
+    });
+
+    // 更新前在配置目录创建上一版本备份与事务记录（本地数据目录完全不动）
+    let mut tx_opt = match std::env::current_exe() {
+        Ok(exe) => {
+            let (app_target, is_dir) = resolve_app_target(&exe);
+            let cfg_clone = config_dir.clone();
+            let target_ver_c = version.clone();
+            let target_tag_c = tag_name.clone();
+            let manual_c = manual_download_url.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                begin_update_transaction(
+                    &cfg_clone,
+                    &app_target,
+                    is_dir,
+                    env!("DEVPULSE_VERSION"),
+                    build_tag(),
+                    &target_ver_c,
+                    &target_tag_c,
+                    &manual_c,
+                )
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        }
+        Err(_) => None,
+    };
+
     emit_progress(UpdateProgress {
         stage: "installing".into(),
         downloaded: total_bytes,
         total: Some(total_bytes),
         percent: Some(100.0),
-        message: "签名校验通过，正在静默安装更新（本地数据目录保持不变）…".into(),
+        message: "正在静默安装更新（本地数据目录保持不变）…".into(),
     });
 
     // 静默安装与重启前优雅停止子进程并放行关闭拦截；数据目录完全保留不动
@@ -1152,15 +1680,52 @@ pub async fn update_download_install(
 
     if let Err(e) = install_res {
         crate::revert_update_install_close_flag(&app);
-        let msg = format_updater_error(&e, std::env::consts::OS, std::env::consts::ARCH);
-        emit_progress(UpdateProgress {
-            stage: "error".into(),
-            downloaded: total_bytes,
-            total: Some(total_bytes),
-            percent: None,
-            message: msg.clone(),
-        });
-        return Err(msg);
+        let raw_msg = format_updater_error(&e, std::env::consts::OS, std::env::consts::ARCH);
+        let tauri_backup = match &e {
+            UpdaterError::PreviousAppNotRestored(p) => Some(p.clone()),
+            _ => None,
+        };
+        let final_msg = if let Some(mut tx) = tx_opt.take() {
+            let cfg_clone = config_dir.clone();
+            let raw_clone = raw_msg.clone();
+            let notice = tauri::async_runtime::spawn_blocking(move || {
+                rollback_after_install_failure(&cfg_clone, &mut tx, tauri_backup.as_deref(), &raw_clone)
+            })
+            .await
+            .unwrap_or_else(|_| RollbackNotice {
+                from_version: env!("DEVPULSE_VERSION").to_string(),
+                from_tag: build_tag().map(str::to_string),
+                target_version: version.clone(),
+                target_tag: tag_name.clone(),
+                restored: false,
+                reason: raw_msg.clone(),
+                rolled_back_at: now_ms(),
+                manual_download_url: manual_download_url.clone(),
+            });
+            let _ = app.emit("dp-update-rollback", &notice);
+            emit_progress(UpdateProgress {
+                stage: if notice.restored { "rolled_back".into() } else { "error".into() },
+                downloaded: total_bytes,
+                total: Some(total_bytes),
+                percent: None,
+                message: notice.reason.clone(),
+            });
+            notice.reason
+        } else {
+            emit_progress(UpdateProgress {
+                stage: "error".into(),
+                downloaded: total_bytes,
+                total: Some(total_bytes),
+                percent: None,
+                message: raw_msg.clone(),
+            });
+            raw_msg
+        };
+        return Err(final_msg);
+    }
+
+    if let Some(mut tx) = tx_opt.take() {
+        let _ = mark_install_pending_verify(&config_dir, &mut tx);
     }
 
     let message = "更新已静默安装，正在自动重启 DevPulse…".to_string();
@@ -1758,5 +2323,137 @@ mod tests {
             }
         }
         String::from_utf8(out).ok()
+    }
+
+    #[test]
+    fn install_failure_automatically_rolls_back_previous_binary_and_records_notice() {
+        let base = std::env::temp_dir().join(format!("dp-upd-rb-{}", devpulse_core::ids::new_id()));
+        let cfg_dir = base.join("config");
+        let app_dir = base.join("app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let bin = app_dir.join("DevPulse.bin");
+        std::fs::write(&bin, b"PREVIOUS_V0_2_46_BINARY").unwrap();
+
+        let mut tx = begin_update_transaction(
+            &cfg_dir,
+            &bin,
+            false,
+            "0.2.46",
+            Some("v0.2.46"),
+            "0.2.47",
+            "v0.2.47",
+            "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47",
+        )
+        .unwrap();
+        assert_eq!(tx.status, UpdateTxStatus::Installing);
+        assert!(tx.backup_path.as_deref().is_some_and(|p| Path::new(p).is_file()));
+
+        // 模拟更新器写入损坏的新版后失败
+        std::fs::write(&bin, b"CORRUPTED_HALF_WRITTEN_NEW_BIN").unwrap();
+        let notice = rollback_after_install_failure(&cfg_dir, &mut tx, None, "解压校验失败");
+        assert!(notice.restored);
+        assert_eq!(notice.from_version, "0.2.46");
+        assert_eq!(notice.target_tag, "v0.2.47");
+        assert!(notice.reason.contains("已自动回滚到上一版本 v0.2.46"));
+        assert_eq!(std::fs::read(&bin).unwrap(), b"PREVIOUS_V0_2_46_BINARY");
+
+        // 未确认前可通过 load_pending_rollback_notice 读取，确认后清掉并删除备份
+        assert_eq!(load_pending_rollback_notice(&cfg_dir), Some(notice));
+        acknowledge_rollback_notice(&cfg_dir).unwrap();
+        assert_eq!(load_pending_rollback_notice(&cfg_dir), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_update_crash_loop_triggers_automatic_rollback_and_healthy_boot_verifies() {
+        let base = std::env::temp_dir().join(format!("dp-upd-crash-{}", devpulse_core::ids::new_id()));
+        let cfg_dir = base.join("config");
+        let app_bundle = base.join("DevPulse.app");
+        std::fs::create_dir_all(app_bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(app_bundle.join("Contents/MacOS/DevPulse"), b"OLD_APP_V1").unwrap();
+
+        let mut tx = begin_update_transaction(
+            &cfg_dir,
+            &app_bundle,
+            true,
+            "0.2.46",
+            Some("v0.2.46"),
+            "0.2.47",
+            "v0.2.47",
+            "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47",
+        )
+        .unwrap();
+        // 模拟新版本替换了 .app 目录并进入 PendingVerify
+        std::fs::write(app_bundle.join("Contents/MacOS/DevPulse"), b"CRASHING_NEW_V2").unwrap();
+        mark_install_pending_verify(&cfg_dir, &mut tx).unwrap();
+
+        // 第 1、2 次启动未完成前端健康检查即崩溃 -> 递增尝试次数
+        assert_eq!(
+            startup_verify_or_rollback(&cfg_dir, "0.2.47", Some("v0.2.47")),
+            StartupRollbackOutcome::None
+        );
+        assert_eq!(
+            startup_verify_or_rollback(&cfg_dir, "0.2.47", Some("v0.2.47")),
+            StartupRollbackOutcome::None
+        );
+        // 第 3 次超过 max_boot_attempts=2 -> 自动恢复上一版并通知重启回旧版
+        match startup_verify_or_rollback(&cfg_dir, "0.2.47", Some("v0.2.47")) {
+            StartupRollbackOutcome::RelaunchRestored { app_path, notice } => {
+                assert_eq!(app_path, app_bundle);
+                assert!(notice.restored);
+                assert!(notice.reason.contains("自动回滚"));
+            }
+            other => panic!("expected RelaunchRestored, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(app_bundle.join("Contents/MacOS/DevPulse")).unwrap(),
+            b"OLD_APP_V1"
+        );
+
+        // 另一组场景：正常升级并在前端就绪后调用 mark_update_healthy -> 标记 Verified 并清理备份
+        let cfg_ok = base.join("config-ok");
+        let mut tx_ok = begin_update_transaction(
+            &cfg_ok,
+            &app_bundle,
+            true,
+            "0.2.46",
+            Some("v0.2.46"),
+            "0.2.47",
+            "v0.2.47",
+            "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47",
+        )
+        .unwrap();
+        mark_install_pending_verify(&cfg_ok, &mut tx_ok).unwrap();
+        assert_eq!(
+            startup_verify_or_rollback(&cfg_ok, "0.2.47", Some("v0.2.47")),
+            StartupRollbackOutcome::None
+        );
+        assert!(mark_update_healthy(&cfg_ok, "0.2.47"));
+        assert!(!cfg_ok.join(UPDATE_BACKUP_DIR).join(UPDATE_PREV_SUBDIR).exists());
+        assert_eq!(load_pending_rollback_notice(&cfg_ok), None);
+
+        // 另一组场景：Windows NSIS 静默安装中途失败，重启后仍在旧版本 -> 识别并展示已自动保留上一版提示
+        let cfg_win = base.join("config-win");
+        let mut tx_win = begin_update_transaction(
+            &cfg_win,
+            &app_bundle,
+            true,
+            "0.2.46",
+            Some("v0.2.46"),
+            "0.2.47",
+            "v0.2.47",
+            "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47",
+        )
+        .unwrap();
+        mark_install_pending_verify(&cfg_win, &mut tx_win).unwrap();
+        match startup_verify_or_rollback(&cfg_win, "0.2.46", Some("v0.2.46")) {
+            StartupRollbackOutcome::Notice(n) => {
+                assert!(n.restored);
+                assert!(n.reason.contains("v0.2.46"));
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 
 export type View =
@@ -63,6 +63,7 @@ interface State {
   updateInstallError: string | null;
   updateManualUrl: string | null;
   updateProgress: UpdateProgress | null;
+  updateRollback: RollbackNotice | null;
   updateBannerHidden: boolean;
 }
 
@@ -112,6 +113,7 @@ let state: State = {
   updateInstallError: null,
   updateManualUrl: null,
   updateProgress: null,
+  updateRollback: null,
   updateBannerHidden: false,
 };
 const subs = new Set<() => void>();
@@ -421,6 +423,21 @@ export const actions = {
   },
   setUpdateProgress(updateProgress: UpdateProgress | null) {
     set({ updateProgress });
+  },
+  setUpdateRollback(updateRollback: RollbackNotice | null) {
+    set({ updateRollback, updateBannerHidden: false });
+  },
+  async loadUpdateRollback() {
+    try {
+      const notice = await api.updateRollbackStatus?.();
+      if (notice) set({ updateRollback: notice, updateBannerHidden: false });
+    } catch {
+      /* 静默 */
+    }
+  },
+  async ackUpdateRollback() {
+    set({ updateRollback: null });
+    await api.updateRollbackAck?.().catch(() => {});
   },
   async checkUpdate(silent = false): Promise<UpdateCheckResult | null> {
     if (state.updateChecking) return state.updateCheck;

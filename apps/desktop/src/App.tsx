@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type StorageInfo, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
+import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
 import { actions, dismissToast, getState, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
@@ -134,6 +134,10 @@ export default function App() {
     const unUpdateProgress = listen<UpdateProgress>("dp-update-progress", (ev) => {
       actions.setUpdateProgress(ev.payload);
     });
+    const unUpdateRollback = listen<RollbackNotice>("dp-update-rollback", (ev) => {
+      actions.setUpdateRollback(ev.payload);
+    });
+    actions.loadUpdateRollback().catch(() => {});
     const unAutoArchive = listen<AutoArchiveReport>("dp-auto-archive", (ev) => {
       const r = ev.payload;
       if (r.archived_count > 0) {
@@ -180,6 +184,7 @@ export default function App() {
       unFeishu.then((f) => f());
       unFeishuNotify.then((f) => f());
       unUpdateProgress.then((f) => f());
+      unUpdateRollback.then((f) => f());
       unAutoArchive.then((f) => f());
       unWorktreeQuota.then((f) => f());
       unHub.then((f) => f());

@@ -1316,6 +1316,16 @@ export interface InstallUpdateResult {
   should_exit: boolean;
   manual_download_url: string;
 }
+export interface RollbackNotice {
+  from_version: string;
+  from_tag: string | null;
+  target_version: string;
+  target_tag: string;
+  restored: boolean;
+  reason: string;
+  rolled_back_at: number;
+  manual_download_url: string;
+}
 
 export type FeishuDocType = "docx" | "bitable" | "sheet" | "wiki";
 export type FeishuDocKind = "buglist" | "requirement" | "doc";
@@ -2161,6 +2171,10 @@ export const api = {
   updateCheck: () => invoke<UpdateCheckResult>("update_check"),
   updateDownloadInstall: () =>
     invoke<InstallUpdateResult>("update_download_install"),
+  updateRollbackStatus: () =>
+    invoke<RollbackNotice | null>("update_rollback_status"),
+  updateRollbackAck: () =>
+    invoke<void>("update_rollback_ack"),
 };
 
 export type RequirementSourceKind = "local_file" | "feishu_doc";

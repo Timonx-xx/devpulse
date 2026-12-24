@@ -457,6 +457,7 @@ fn base_prompt() -> &'static str {
 #[tauri::command]
 fn desktop_frontend_ready(st: State<'_, AppState>) {
     st.frontend_ready.store(true, Ordering::SeqCst);
+    let _ = updater::mark_update_healthy(&st.config_dir, env!("DEVPULSE_VERSION"));
 }
 
 #[tauri::command]
@@ -3135,6 +3136,21 @@ pub fn run() {
         .setup(|app| {
             let default_data_dir = app.path().app_data_dir().expect("app data dir");
             let config_dir = app.path().app_config_dir().unwrap_or_else(|_| default_data_dir.clone());
+            // 启动自检：若新版本连续崩溃未通过健康检查，已自动回滚至上一版本，尝试拉起旧版并退出当前故障实例
+            if let updater::StartupRollbackOutcome::RelaunchRestored { app_path, notice } =
+                updater::startup_verify_or_rollback(&config_dir, env!("DEVPULSE_VERSION"), updater::build_tag())
+            {
+                eprintln!("[updater] {}", notice.reason);
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("open").arg("-n").arg(&app_path).spawn();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = std::process::Command::new(&app_path).spawn();
+                }
+                std::process::exit(0);
+            }
             let resolved = storage::resolve_data_dir(&config_dir, &default_data_dir);
             let data_dir = resolved.active_dir.clone();
             std::fs::create_dir_all(&data_dir)?;
@@ -3494,6 +3510,8 @@ pub fn run() {
             updater::update_dismiss,
             updater::update_check,
             updater::update_download_install,
+            updater::update_rollback_status,
+            updater::update_rollback_ack,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DevPulse")

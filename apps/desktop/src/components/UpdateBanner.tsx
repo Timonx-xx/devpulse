@@ -14,12 +14,14 @@ export function UpdateBanner() {
   const installErr = useStore((s) => s.updateInstallError);
   const manualUrlState = useStore((s) => s.updateManualUrl);
   const progress = useStore((s) => s.updateProgress);
+  const rollback = useStore((s) => s.updateRollback);
   const hidden = useStore((s) => s.updateBannerHidden);
   const [notesOpen, setNotesOpen] = useState(false);
 
   const latest = check?.latest ?? null;
   const visible = Boolean(
-    installing ||
+    rollback ||
+      installing ||
       installErr ||
       (check?.has_update && latest && !check.dismissed && !hidden),
   );
@@ -27,9 +29,47 @@ export function UpdateBanner() {
 
   const pct = progress?.percent != null ? Math.round(progress.percent) : null;
   const manualUrl =
-    latest?.html_url ?? check?.manual_download_url ?? manualUrlState ?? FALLBACK_RELEASES_URL;
+    rollback?.manual_download_url ??
+    latest?.html_url ??
+    check?.manual_download_url ??
+    manualUrlState ??
+    FALLBACK_RELEASES_URL;
 
   const openManualDownload = () => openUrl(manualUrl).catch(toastError);
+
+  if (rollback && !installing) {
+    const prevLabel = rollback.from_tag ?? rollback.from_version;
+    return (
+      <div className="banner warn update-rollback-banner" role="alert">
+        <Icon name="alert" />
+        <div className="banner-t">
+          <div className="update-line">
+            <strong>
+              {rollback.restored
+                ? `更新失败，已自动回滚至上一版本 ${prevLabel}`
+                : `更新到 ${rollback.target_tag} 失败`}
+            </strong>
+            <span className="pill">目标版本 {rollback.target_tag}</span>
+          </div>
+          <div className="update-prog-wrap">
+            <small>{rollback.reason}</small>
+          </div>
+        </div>
+        <div className="update-actions">
+          <button className="btn small primary" onClick={openManualDownload}>
+            <Icon name="external" size={14} />
+            手动下载安装包
+          </button>
+          <button
+            className="btn small"
+            onClick={() => actions.ackUpdateRollback()}
+          >
+            知道了
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>

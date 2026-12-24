@@ -27,6 +27,8 @@ vi.mock("../src/api", () => ({
     updateSaveConfig: vi.fn(),
     updateDownloadInstall: vi.fn(),
     updateDismiss: vi.fn(() => Promise.resolve()),
+    updateRollbackStatus: vi.fn(() => Promise.resolve(null)),
+    updateRollbackAck: vi.fn(() => Promise.resolve()),
   },
   errText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
   formatBytes: (n: number) => `${n} B`,
@@ -48,6 +50,7 @@ afterEach(async () => {
   container.remove();
   await act(async () => {
     await actions.dismissUpdate(false);
+    await actions.ackUpdateRollback();
   });
   vi.clearAllMocks();
 });
@@ -303,4 +306,39 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
 
   expect(api.updateSaveConfig).toHaveBeenCalledWith({ include_prerelease: true });
   expect(sw.checked).toBe(true);
+});
+
+test("更新失败自动回滚后横幅展示回滚版本、原因、手动下载与确认关闭", async () => {
+  const manualUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47";
+  await act(async () => {
+    actions.setUpdateRollback({
+      from_version: "0.2.46",
+      from_tag: "v0.2.46",
+      target_version: "0.2.47",
+      target_tag: "v0.2.47",
+      restored: true,
+      reason: "更新到 v0.2.47 失败（解压校验失败），已自动回滚到上一版本 v0.2.46（本地数据与配置完好）。",
+      rolled_back_at: Date.now(),
+      manual_download_url: manualUrl,
+    });
+    root.render(<UpdateBanner />);
+  });
+
+  const banner = container.querySelector(".update-rollback-banner");
+  expect(banner).toBeTruthy();
+  expect(banner?.textContent).toContain("更新失败，已自动回滚至上一版本 v0.2.46");
+  expect(banner?.textContent).toContain("目标版本 v0.2.47");
+
+  const manualBtn = [...banner!.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("手动下载安装包"),
+  )!;
+  await act(async () => manualBtn.click());
+  expect(openUrl).toHaveBeenCalledWith(manualUrl);
+
+  const ackBtn = [...banner!.querySelectorAll("button")].find((b) =>
+    b.textContent?.trim() === "知道了",
+  )!;
+  await act(async () => ackBtn.click());
+  expect(api.updateRollbackAck).toHaveBeenCalledTimes(1);
+  expect(container.querySelector(".update-rollback-banner")).toBeNull();
 });
