@@ -167,6 +167,9 @@ pub fn ensure_feishu_bot_columns(conn: &Connection) -> rusqlite::Result<()> {
     if !dcols.iter().any(|c| c == "capsule_id") {
         conn.execute("ALTER TABLE feishu_dispatches ADD COLUMN capsule_id TEXT", [])?;
     }
+    if !dcols.iter().any(|c| c == "result_full") {
+        conn.execute("ALTER TABLE feishu_dispatches ADD COLUMN result_full TEXT", [])?;
+    }
     Ok(())
 }
 

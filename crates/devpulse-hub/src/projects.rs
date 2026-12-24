@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS hub_projects (
   sanitized_remote      TEXT,
   visibility            TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','team')),
   drift_policy          TEXT NOT NULL DEFAULT 'warn_confirm' CHECK (drift_policy IN ('warn_confirm','block')),
+  allow_unpushed_patch  INTEGER NOT NULL DEFAULT 0,
   default_env_key       TEXT NOT NULL DEFAULT '',
   commit_url_template   TEXT,
   allow_http_commit_url INTEGER NOT NULL DEFAULT 0,
@@ -92,6 +93,12 @@ pub fn ensure_project_migrations(conn: &Connection) -> rusqlite::Result<()> {
     if !table_has_column(conn, "hub_projects", "drift_policy")? {
         conn.execute(
             "ALTER TABLE hub_projects ADD COLUMN drift_policy TEXT NOT NULL DEFAULT 'warn_confirm' CHECK (drift_policy IN ('warn_confirm','block'))",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "hub_projects", "allow_unpushed_patch")? {
+        conn.execute(
+            "ALTER TABLE hub_projects ADD COLUMN allow_unpushed_patch INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -455,7 +462,7 @@ fn clean_remote_and_key(raw: Option<&str>) -> (Option<String>, Option<String>) {
 }
 
 fn project_row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    let my_role: Option<String> = r.get(11)?;
+    let my_role: Option<String> = r.get(12)?;
     Ok(json!({
         "id": r.get::<_, String>(0)?,
         "slug": r.get::<_, String>(1)?,
@@ -464,23 +471,24 @@ fn project_row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "sanitized_remote": r.get::<_, Option<String>>(4)?,
         "visibility": r.get::<_, String>(5)?,
         "drift_policy": r.get::<_, String>(6)?,
-        "archived_at": r.get::<_, Option<i64>>(7)?,
-        "created_by": r.get::<_, String>(8)?,
-        "created_at": r.get::<_, i64>(9)?,
-        "updated_at": r.get::<_, i64>(10)?,
+        "allow_unpushed_patch": r.get::<_, i64>(7)? != 0,
+        "archived_at": r.get::<_, Option<i64>>(8)?,
+        "created_by": r.get::<_, String>(9)?,
+        "created_at": r.get::<_, i64>(10)?,
+        "updated_at": r.get::<_, i64>(11)?,
         "my_role": my_role,
         "is_member": my_role.is_some(),
-        "member_count": r.get::<_, i64>(12)?,
-        "default_env_key": r.get::<_, String>(13)?,
-        "active_env_count": r.get::<_, i64>(14)?,
-        "commit_url_template": r.get::<_, Option<String>>(15)?,
-        "allow_http_commit_url": r.get::<_, i64>(16)? != 0,
-        "impact_policy": r.get::<_, String>(17)?,
+        "member_count": r.get::<_, i64>(13)?,
+        "default_env_key": r.get::<_, String>(14)?,
+        "active_env_count": r.get::<_, i64>(15)?,
+        "commit_url_template": r.get::<_, Option<String>>(16)?,
+        "allow_http_commit_url": r.get::<_, i64>(17)? != 0,
+        "impact_policy": r.get::<_, String>(18)?,
     }))
 }
 
 const PROJECT_SELECT_FOR_USER: &str = "
-SELECT p.id, p.slug, p.name, p.repo_key, p.sanitized_remote, p.visibility, p.drift_policy, p.archived_at,
+SELECT p.id, p.slug, p.name, p.repo_key, p.sanitized_remote, p.visibility, p.drift_policy, p.allow_unpushed_patch, p.archived_at,
        p.created_by, p.created_at, p.updated_at,
        (SELECT m.project_role FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1),
        (SELECT COUNT(*) FROM hub_project_members m JOIN users u ON u.id=m.user_id
@@ -672,6 +680,8 @@ pub struct UpdateProjectReq {
     #[serde(default)]
     pub drift_policy: Option<String>,
     #[serde(default)]
+    pub allow_unpushed_patch: Option<bool>,
+    #[serde(default)]
     pub archived: Option<bool>,
 }
 
@@ -695,17 +705,18 @@ pub async fn update_project(
         return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员或项目维护者可修改项目".into()));
     }
 
-    let (cur_name, cur_remote, cur_rk, cur_vis, cur_drift, cur_arch): (
+    let (cur_name, cur_remote, cur_rk, cur_vis, cur_drift, cur_patch, cur_arch): (
         String,
         Option<String>,
         Option<String>,
         String,
         String,
+        i64,
         Option<i64>,
     ) = tx.query_row(
-        "SELECT name, sanitized_remote, repo_key, visibility, drift_policy, archived_at FROM hub_projects WHERE id=?1",
+        "SELECT name, sanitized_remote, repo_key, visibility, drift_policy, allow_unpushed_patch, archived_at FROM hub_projects WHERE id=?1",
         [&id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )?;
 
     let next_name = match req.name {
@@ -752,9 +763,14 @@ pub async fn update_project(
         None => cur_arch,
     };
 
+    let next_patch: i64 = match req.allow_unpushed_patch {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => cur_patch,
+    };
     tx.execute(
-        "UPDATE hub_projects SET name=?1, sanitized_remote=?2, repo_key=?3, visibility=?4, drift_policy=?5, archived_at=?6, updated_at=?7 WHERE id=?8",
-        params![next_name, next_remote, next_rk, next_vis, next_drift, next_arch, now, id],
+        "UPDATE hub_projects SET name=?1, sanitized_remote=?2, repo_key=?3, visibility=?4, drift_policy=?5, allow_unpushed_patch=?6, archived_at=?7, updated_at=?8 WHERE id=?9",
+        params![next_name, next_remote, next_rk, next_vis, next_drift, next_patch, next_arch, now, id],
     )?;
     let proj = tx.query_row(
         &format!("{PROJECT_SELECT_FOR_USER} WHERE p.id=?2"),

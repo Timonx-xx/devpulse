@@ -5,7 +5,7 @@
 //! - `read_project_doc(path, start_line?, max_lines?)`：安全只读分页读取文档，单次硬限 2,500 tokens，超限返回 `next_start_line`；
 //! - `read_incremental_diff(base_ref?, head_ref?, path?, stat_only?, start_line?, max_lines?, max_chars?)`：按需分页拉取增量 Git Diff（支持仅拉文件清单，自动跳过敏感文件并受行数/字符/Token 硬限）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +44,8 @@ struct KbEndpointState {
     overlays: Vec<KbOverlay>,
     on_expand: Option<ExpandCallback>,
     on_tool_call: Option<ToolCallCallback>,
+    /// 同次任务按需补读去重表（避免重复拉取相同文档片段或相同不可变提交区间 Diff 浪费 Token）。
+    seen_reads: Arc<Mutex<HashSet<String>>>,
 }
 
 /// 管理按任务/会话隔离的回环只读知识库 MCP 端点。
@@ -112,6 +114,7 @@ impl KbMcpService {
             overlays,
             on_expand,
             on_tool_call,
+            seen_reads: Arc::new(Mutex::new(HashSet::new())),
         };
         let app = Router::new().route(&path, post(handle_rpc)).with_state(state);
         let task = tokio::spawn(async move {
@@ -366,6 +369,13 @@ async fn execute_tool(state: &KbEndpointState, name: &str, args: &Value) -> Resu
                 .map(|n| n as usize)
                 .unwrap_or(120)
                 .clamp(10, 200);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let dedup_key = format!("doc:{path}:{start_line}:{max_lines}");
+            if !force && state.seen_reads.lock().unwrap_or_else(|e| e.into_inner()).contains(&dedup_key) {
+                return Ok(format!(
+                    "[已去重] 本次任务已读取过 `{path}` 第 L{start_line} 起（最多 {max_lines} 行），请直接复用前文内容；如需重读请传 `force=true` 或调整 `start_line`。"
+                ));
+            }
             let path_for_read = path.clone();
             let res = tokio::task::spawn_blocking(move || {
                 knowledge::read_doc_paginated_l2(
@@ -379,6 +389,7 @@ async fn execute_tool(state: &KbEndpointState, name: &str, args: &Value) -> Resu
             })
             .await
             .map_err(|e| format!("读取失败：{e}"))??;
+            state.seen_reads.lock().unwrap_or_else(|e| e.into_inner()).insert(dedup_key);
             if let Some(ref cb) = state.on_expand {
                 cb(&state.task_id, &res.path, &res.title, res.estimated_tokens);
             }
@@ -388,6 +399,7 @@ async fn execute_tool(state: &KbEndpointState, name: &str, args: &Value) -> Resu
             let Some(root) = local_root else {
                 return Err("当前任务未绑定本地 Git 工作区，无法拉取增量 Diff".into());
             };
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
             let req = IncrementalDiffRequest {
                 base_ref: args.get("base_ref").and_then(Value::as_str).map(str::to_string),
                 head_ref: args.get("head_ref").and_then(Value::as_str).map(str::to_string),
@@ -397,6 +409,25 @@ async fn execute_tool(state: &KbEndpointState, name: &str, args: &Value) -> Resu
                 max_lines: args.get("max_lines").and_then(Value::as_u64).map(|n| n as usize),
                 max_chars: args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize),
             };
+            // 仅对明确指定 head_ref 的不可变提交范围做同任务去重（工作区动态改动每次实读）
+            let dedup_key = req.head_ref.as_deref().map(|h| {
+                format!(
+                    "diff:{}:{}:{}:{}:{}",
+                    req.base_ref.as_deref().unwrap_or(""),
+                    h,
+                    req.path.as_deref().unwrap_or(""),
+                    req.stat_only,
+                    req.start_line.unwrap_or(1)
+                )
+            });
+            if !force
+                && let Some(ref key) = dedup_key
+                && state.seen_reads.lock().unwrap_or_else(|e| e.into_inner()).contains(key)
+            {
+                return Ok(
+                    "[已去重] 本次任务已拉取过该提交区间与分页的增量 Diff，请直接复用前文结果；如需翻页请调整 `start_line` 或传 `force=true`。".into(),
+                );
+            }
             let target_desc = req
                 .path
                 .clone()
@@ -409,6 +440,9 @@ async fn execute_tool(state: &KbEndpointState, name: &str, args: &Value) -> Resu
             let page = tokio::task::spawn_blocking(move || capsule::read_incremental_diff(&root, &req))
                 .await
                 .map_err(|e| format!("拉取增量 Diff 失败：{e}"))??;
+            if let Some(key) = dedup_key {
+                state.seen_reads.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+            }
             if let Some(ref cb) = state.on_tool_call {
                 cb(
                     &state.task_id,

@@ -647,7 +647,8 @@ fn build_developer_instructions(
         "## 可选外部数据源：Grafana / Loki 日志（L2 按需只读检索，服务名：`{GRAFANA_MCP_SERVER_NAME}`）\n\
          - 当前数据源：`{datasource_name}`（UID：`{datasource_uid}`）。工作台**不预塞**任何日志到上下文，仅在你排查报错、定位线上/测试异常或验证运行态行为确实需要日志时按需调用只读工具。\n\
          - 可用只读工具：`loki_list_labels`（先看可用标签）、`loki_label_values`（查服务/环境取值）、`loki_query_logs`（按 LogQL 查日志）。\n\
-         - **L2 检索约束**：默认回看 {} 分钟，单次硬限最多 {} 条、最大时间窗 {} 分钟且受 Token 预算截断；请先用标签选择器与关键词过滤缩小范围（如 `{{service=\"...\"}} |= \"error\"`），勿拉取全量无关日志。\n\
+         - **环境对齐与禁默认生产**：查询日志必须与提单/胶囊指定的目标环境一致（如 `test` 单据只查 `env=\"test\"`，严禁默认查询生产环境 `prod`）；未指明环境时先向提单人确认。\n\
+         - **L2 检索约束**：默认回看 {} 分钟，单次硬限最多 {} 条、最大时间窗 {} 分钟且受 Token 预算截断；请先用标签选择器与关键词过滤缩小范围（如 `{{service=\"...\", env=\"test\"}} |= \"error\"`），勿拉取全量无关日志。\n\
          - 若 Grafana/Loki 不可达、鉴权失败或无相关日志，请直接基于本地代码与知识库继续完成任务，不要阻塞。",
         limits.default_window_minutes, limits.max_lines, limits.max_window_minutes
     )

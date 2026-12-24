@@ -13,6 +13,7 @@ pub mod connectors;
 pub mod drift;
 pub mod engine;
 pub mod env;
+pub mod env_guard;
 pub mod feishu;
 pub mod git;
 pub mod grafana;

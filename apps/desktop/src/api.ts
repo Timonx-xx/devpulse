@@ -318,6 +318,7 @@ export interface HubProject {
   sanitized_remote: string | null;
   visibility: "private" | "team";
   drift_policy?: "warn_confirm" | "block";
+  allow_unpushed_patch?: boolean;
   archived_at: number | null;
   created_by: string;
   created_at: number;
@@ -736,6 +737,71 @@ export interface HubState {
 }
 export interface CapsuleProject { name: string; remote_url?: string | null }
 export interface CapsuleCommit { hash: string; short: string; author: string; committed_at: number; subject: string }
+export interface CapsuleConclusion {
+  summary: string;
+  impact?: string | null;
+  next_step?: string | null;
+  verification_status?: "unverified" | "passed" | "failed" | "skipped" | string | null;
+  verification_note?: string | null;
+  acceptance?: string[];
+}
+export interface CapsuleFilePointer {
+  path: string;
+  status?: string | null;
+  symbol?: string | null;
+  line_range?: [number, number] | null;
+}
+export interface CapsuleCodePointer {
+  repo_id: string;
+  branch?: string | null;
+  commit: string;
+  base_commit?: string | null;
+  files?: CapsuleFilePointer[];
+  total_files: number;
+  files_truncated?: boolean;
+  pushed?: boolean | null;
+}
+export interface CapsuleEnvEvidence {
+  project_id?: string | null;
+  environment: string;
+  provider: "pds" | "local" | "mock" | "unknown" | string;
+  observed_at: number;
+  deployed_version?: string | null;
+  deployed_commit?: string | null;
+  evidence_status: "verified" | "unverified" | "mock" | "unknown" | "mismatch" | string;
+  call_id?: string | null;
+  note?: string | null;
+}
+export interface CapsuleOpsSummary {
+  service: string;
+  impact_scope?: string | null;
+  environment?: string | null;
+  deployed_at?: number | null;
+  deployed_version?: string | null;
+  deployed_commit?: string | null;
+  symptom?: string | null;
+  action_advice?: string | null;
+  advice_verified?: boolean;
+  owner?: string | null;
+  verification_steps?: string[];
+  contact_hint?: string | null;
+}
+export interface CapsulePatchRef {
+  attachment_id: string;
+  base_commit: string;
+  file_count: number;
+  files?: string[];
+  size_bytes: number;
+  sha256: string;
+  expires_at: number;
+}
+export interface CapsuleResultRef {
+  run_id: string;
+  summary?: string;
+  verification_status?: string;
+  has_full_result?: boolean;
+  owner_only?: boolean;
+}
 export interface CapsuleGit {
   branch?: string | null; head_commit?: string | null; base_commit?: string | null;
   dirty?: boolean; staged?: number; unstaged?: number; untracked?: number;
@@ -756,9 +822,57 @@ export interface CapsuleTask {
 export interface CapsuleContext {
   version?: number;
   project?: CapsuleProject | null;
+  conclusion?: CapsuleConclusion | null;
+  code_pointers?: CapsuleCodePointer[];
+  env_evidences?: CapsuleEnvEvidence[];
+  ops_summary?: CapsuleOpsSummary | null;
+  patch_attachment?: CapsulePatchRef | null;
+  result_ref?: CapsuleResultRef | null;
+  summary?: string | null;
+  environment?: string | null;
+  revision?: string | null;
   git?: CapsuleGit | null;
   diff?: CapsuleDiff | null;
   task?: CapsuleTask | null;
+}
+export interface UnpushedPatchCandidate {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  bytes: number;
+  binary: boolean;
+  excluded_reason?: string | null;
+  selected: boolean;
+}
+export interface UnpushedPatchPreview {
+  has_unpushed: boolean;
+  base_commit: string | null;
+  files: UnpushedPatchCandidate[];
+  total_selected_bytes: number;
+  max_bytes: number;
+  blocked_reasons: string[];
+  sha256: string | null;
+  patch_text: string | null;
+}
+export interface VerifiedPatchPreview {
+  valid_digest: boolean;
+  base_reachable: boolean;
+  base_commit: string;
+  size_bytes: number;
+  files: string[];
+  line_count: number;
+  warning: string | null;
+}
+export interface TaskResultPage {
+  task_id: string;
+  turn_id: string | null;
+  start_char: number;
+  end_char: number;
+  total_chars: number;
+  has_more: boolean;
+  next_start_char: number | null;
+  text: string;
 }
 export interface CapsuleSourceMeta {
   binding_id?: string;
@@ -809,7 +923,10 @@ export interface HubFeishuBinding {
 }
 export interface RestorePlan {
   matched_ref: string | null; matched_commit: string | null; current_branch: string | null;
-  fetched: boolean; exact_commit: boolean; note: string;
+  fetched: boolean; exact_commit: boolean;
+  reachable?: boolean; branch_drifted?: boolean; repo_mismatch?: boolean;
+  base_reachable?: boolean; is_shallow?: boolean;
+  note: string;
 }
 export interface CapsuleRestorePreview { plan: RestorePlan; prompt: string }
 export type SyncFieldSide = "local" | "remote";
@@ -1558,6 +1675,24 @@ export const api = {
     project_id: string; capsule_no: number; title: string; body: string; from_name: string;
     context?: CapsuleContext | null; fetch?: boolean;
   }) => invoke<CapsuleRestorePreview>("capsule_prepare_restore", { req }),
+  capsulePrepareUnpushedPatch: (target: string, selectedPaths?: string[] | null) =>
+    invoke<UnpushedPatchPreview>("capsule_prepare_unpushed_patch", {
+      target,
+      selectedPaths: selectedPaths ?? null,
+    }),
+  capsuleVerifyPatchPreview: (projectId: string | null, patchRef: CapsulePatchRef, patchText: string) =>
+    invoke<VerifiedPatchPreview>("capsule_verify_patch_preview", {
+      projectId,
+      patchRef,
+      patchText,
+    }),
+  taskReadResultPage: (taskId: string, opts?: { turnId?: string | null; startChar?: number; maxChars?: number }) =>
+    invoke<TaskResultPage>("task_read_result_page", {
+      taskId,
+      turnId: opts?.turnId ?? null,
+      startChar: opts?.startChar ?? null,
+      maxChars: opts?.maxChars ?? null,
+    }),
   feishuConfig: () => invoke<FeishuConfigView>("feishu_config"),
   feishuSaveConfig: (req: {
     app_id: string; app_secret?: string | null; clear_secret?: boolean;

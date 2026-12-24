@@ -52,7 +52,16 @@ date: 2026-12-23
   - 邀请码管理：`POST /api/invites`（校验 `role`、`max_uses` 1–100、`ttl_hours` 1–720）、`GET /api/invites`（返回 `active|used_up|expired|revoked` 状态、创建人名与作废时间）与 `DELETE /api/invites/{code}`（兼容 `POST /api/invites/{code}/revoke`）立即作废；旧库启动自动补齐 `invites.revoked_at` 列。
   - 容器化部署：`Dockerfile` + `docker-compose.yml` + `.dockerignore`，支持 `DEVPULSE_HUB_LISTEN` / `DEVPULSE_HUB_DATA` 环境变量默认值、`--healthcheck` 轻量健康检查与 `SIGINT`/`SIGTERM` 优雅退出；教程见 `docs/hub-deploy.md`。
   - 胶囊仅收发双方可查看、回复。收件人 open → accepted / declined、accepted → done，发件人 done / declined → open。状态、历史与提醒同事务。
-  - 胶囊支持结构化现场（`capsules.context_json`，旧库启动自动补列；`devpulse_core::capsule::CapsuleContext`）：发送端经 `capsule_collect_context` 自动采集项目/分支/最近提交/改动文件清单与限长 Diff 摘要/任务上下文，敏感文件（`.env`、私钥、凭据文件）仅提示跳过不读内容；列表接口返回轻量摘要，详情返回完整现场。接收端经 `capsule_prepare_restore`（支持按归一化远端跨 SSH/HTTPS 匹配项目、可选 best-effort fetch、基于 `NewTask.base_ref` 建隔离 worktree 不改主检出）一键恢复现场继续派活。
+  - 胶囊支持结构化现场（`capsules.context_json`，容器内版本化 `version=2` 兼容 `schema_version`，旧库无损自动补列 `expires_at`）：
+    - **风险止漏（P0）**：
+      - Runner 日志环境对齐（`devpulse-runner::env_guard`）：PDS 只读中继与 Grafana/Loki MCP 端点均按任务绑定提单/胶囊目标环境（`target_env`）；省略环境参数时非生产单自动对齐目标环境、无环境时禁止默认查 `prod` 生产日志、`test` 等非生产单据查询 `prod` 日志直接拦截（0 次穿透）。
+      - Hub SSE 胶囊隔离（`stream.rs` / `main.rs`）：禁止 `notify_team("capsules.updated")` 全员广播；持久化胶囊事件与实时信号均按当前 `projects::can_access_project` 过滤，撤权立即失效（实时推送与断线重连回填均为 0 条），且总线仅发事件类型、项目、短码与更新时间，严禁胶囊正文、标题、回复或 Patch 上总线。
+    - **瘦身 v2 与兼容迁移（P1-P4）**：
+      - 发送端默认采集瘦身 v2 现场（`code_pointers` 按仓一条、完整 SHA、≤20 关键文件 + 截断标记、`conclusion` ≤300 字、`env_evidences`、`ops_summary` 免仓业务/运维摘要与未验证标注、`result_ref` 短结论指针），不再默认采集 `recent_commits` 历史串、内联 `diff.summary` 或完整任务结果全文；常规单仓写入经 `normalize_for_v2_write` 渐进压缩至 ≤2 KiB，超硬限拒绝且不静默丢失唯一验收要点，同时返回明确 `trim_notices`。
+      - 列表接口分页（`limit`/`offset`）并仅返回轻量摘要与计数；历史 v1 现场仅做无损读取投影（不批量改库），保留 `summary`/`environment`/`revision` 别名，`?include_legacy=1` 仅对授权详情脱敏展示旧扩展字段。
+      - 接收端 `prepare_restore_with_context` 严格核对远端归属（防同名异仓）、支持浅克隆按精确 SHA 补取、**禁止分支漂移静默替换目标提交**；`kb_mcp` 对同任务相同文档分页/不可变提交 Diff 做按需去重。
+      - **可选未推送 Patch 临时附件（P3）**：项目开关 `hub_projects.allow_unpushed_patch` 默认关闭；仅允许有仓权限的指定接收人（不支持待认领池）、排除已推送提交/敏感/忽略/二进制/生成物、双端密钥扫描 fail-closed、上限 64 KiB 与 ≤24h（且不超胶囊有效期）、独立表 `capsule_patch_attachments` 经 Encrypt-then-MAC 域分离加密存储，现场仅留非授权 `patch_attachment` 元数据，下载复验双方项目权限与 SHA-256，接收端仅只读预览不自动应用亦不送模型，撤销/过期立即清理。
+      - **任务结果按需拉取（P4）**：飞书派活回报拆分短结论 `result_summary`（剔除偷渡 diff/日志块）与 `result_full`，新增所有者专属分页接口 `GET /api/feishu/dispatches/{id}/result` 与本机命令 `task_read_result_page`。
   - 胶囊编号 `#H-<no>` 全局递增；事件表按收件人投递，`/api/events?after=` 游标轮询（after<0 只取游标）。
   `/api/tasks/sync` 按 (user, device) 全量快照，仅元数据。项目远端在本机入库、任务和胶囊发送、Hub 写入及返回时统一拒绝本地路径并清除 userinfo、查询串与片段，启动时清理旧记录。
 - 桌面壳：Tauri 2，命令层见 `apps/desktop/src-tauri/src/lib.rs`；引擎事件经 `dp-event` 推给 UI；窗口失焦时发系统通知。

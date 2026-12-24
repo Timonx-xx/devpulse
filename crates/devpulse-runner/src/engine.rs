@@ -1328,6 +1328,20 @@ impl Engine {
         self.kb_mcp.ensure_endpoint(&task.id, local_root, overlays).await
     }
 
+    /// 从任务标题或首轮提示词中解析显式声明的提单/胶囊目标环境（未声明返回 None，绝不默认 prod）。
+    fn resolve_task_target_env(&self, task: &Task) -> Option<String> {
+        if let Some(env) = crate::env_guard::extract_target_env_from_text(&task.title) {
+            return Some(env);
+        }
+        if let Ok(detail) = lock(&self.store).task_detail(&task.id)
+            && let Some(first) = detail.turns.first()
+            && let Some(env) = crate::env_guard::extract_target_env_from_text(&first.prompt)
+        {
+            return Some(env);
+        }
+        None
+    }
+
     /// 确保会话已绑定到一个已加载的引擎线程，返回 thread id。
     async fn ensure_thread(
         self: &Arc<Self>,
@@ -1338,18 +1352,26 @@ impl Engine {
     ) -> Result<String> {
         let task = lock(&self.store).get_task(&session.task_id)?;
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
+        let target_env = self.resolve_task_target_env(&task);
+        let is_capsule_task = is_capsule_relay_task(&task);
         // 仅对已启用 PDS 的项目在首次派活前做一次快速只读工具探测；未启用项目零探测、零注入。
         self.pds.discover_best_effort(project_id).await;
         let pds_inj = self.pds.prepare_for_project(project_id);
-        let desired_pds_fp = pds_inj.as_ref().map(|i| i.fingerprint.clone());
+        let desired_pds_fp = pds_inj
+            .as_ref()
+            .map(|i| format!("{}|env={}", i.fingerprint, target_env.as_deref().unwrap_or("")));
         // 自定义连接器（仅对开启只读模式且未探测过的条目快速探测；未启用项目零探测、零注入）
         self.connectors.discover_best_effort(project_id).await;
         let desired_connectors_fp = self.connectors.combined_fingerprint(project_id);
-        // Grafana/Loki：L2 按需只读检索，绝不预拉取日志，仅在启用时挂载回环 MCP 端点
+        // Grafana/Loki：L2 按需只读检索，绝不预拉取日志，仅在启用时挂载回环 MCP 端点并绑定目标环境
         let grafana_inj = self.grafana.prepare_for_project(project_id);
-        let desired_grafana_fp = grafana_inj.as_ref().map(|i| i.fingerprint.clone());
+        let desired_grafana_fp = grafana_inj
+            .as_ref()
+            .map(|i| format!("{}|env={}|cap={}", i.fingerprint, target_env.as_deref().unwrap_or(""), is_capsule_task));
         let grafana_url = if grafana_inj.is_some() {
-            self.grafana.ensure_mcp_url(&task.id, project_id).await
+            self.grafana
+                .ensure_mcp_url_scoped(&task.id, project_id, target_env.as_deref(), is_capsule_task)
+                .await
         } else {
             None
         };
@@ -1385,7 +1407,10 @@ impl Engine {
         });
         let mut mcp_servers = serde_json::Map::new();
         if let Some(ref inj) = pds_inj
-            && let Some(cfg_val) = self.pds.thread_config(project_id.unwrap_or_default(), inj).await
+            && let Some(cfg_val) = self
+                .pds
+                .thread_config_for_task(&task.id, project_id.unwrap_or_default(), target_env.as_deref(), inj)
+                .await
             && let Some(obj) = cfg_val.get("mcp_servers").and_then(Value::as_object)
         {
             for (k, v) in obj {
@@ -2130,11 +2155,13 @@ impl Engine {
         fresh: bool,
     ) -> Result<Arc<AcpSessionHandle>> {
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
+        let target_env = self.resolve_task_target_env(task);
+        let is_capsule_task = is_capsule_relay_task(task);
         self.connectors.discover_best_effort(project_id).await;
         let desired_grafana_fp = self
             .grafana
             .prepare_for_project(project_id)
-            .map(|i| i.fingerprint);
+            .map(|i| format!("{}|env={}|cap={}", i.fingerprint, target_env.as_deref().unwrap_or(""), is_capsule_task));
         let desired_connectors_fp = self.connectors.combined_fingerprint(project_id);
         if !fresh
             && let Some(existing) = self.acp_sessions.lock().await.get(&session.id).cloned()
@@ -2157,7 +2184,10 @@ impl Engine {
             mcp_list.push(kb_mcp::KbMcpService::acp_server_entry(&url));
         }
         if desired_grafana_fp.is_some()
-            && let Some(url) = self.grafana.ensure_mcp_url(&task.id, project_id).await
+            && let Some(url) = self
+                .grafana
+                .ensure_mcp_url_scoped(&task.id, project_id, target_env.as_deref(), is_capsule_task)
+                .await
         {
             mcp_list.push(grafana::GrafanaService::acp_server_entry(&url));
         }
@@ -2537,8 +2567,12 @@ impl Engine {
         } else {
             None
         };
+        let target_env = self.resolve_task_target_env(task);
+        let is_capsule_task = is_capsule_relay_task(task);
         let stream_grafana_url = if agent_cfg.driver == DriverKind::ClaudeStream {
-            self.grafana.ensure_mcp_url(&task.id, project_id).await
+            self.grafana
+                .ensure_mcp_url_scoped(&task.id, project_id, target_env.as_deref(), is_capsule_task)
+                .await
         } else {
             None
         };
@@ -3733,6 +3767,7 @@ impl Engine {
         lock(&self.store).delete_task(task_id)?;
         let _ = lock(&self.store).meta_set(&format!("task_kb_prefs:{task_id}"), None);
         self.kb_mcp.remove_task(task_id).await;
+        self.pds.remove_task(task_id).await;
         self.grafana.remove_task(task_id).await;
         self.connectors.remove_task(task_id).await;
         lock(&self.rt).l2_expanded.remove(task_id);

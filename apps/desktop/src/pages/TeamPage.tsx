@@ -1119,6 +1119,11 @@ function TeamHome({
                                   偏离强制阻断
                                 </span>
                               )}
+                              {hp.allow_unpushed_patch && (
+                                <span className="pill" title="允许定向胶囊附带经确认的限时未推送 Patch（≤64 KiB / 24h）">
+                                  允许限时 Patch
+                                </span>
+                              )}
                               {hp.my_role === "maintainer" && <span className="pill team-pill-admin">维护者</span>}
                               {!canUse && <span className="pill team-st-muted">未加入</span>}
                               {canUse && (
@@ -1218,6 +1223,34 @@ function TeamHome({
                               >
                                 <Icon name="shield" size={13} />
                                 {hp.drift_policy === "block" ? "改为提示确认" : "禁止偏离时提交"}
+                              </button>
+                            )}
+                            {isAdmin && (
+                              <button
+                                className="btn small"
+                                title="默认关闭；开启后允许定向胶囊经逐文件显式确认附带加密限时未推送 Patch（≤64 KiB、≤24h）"
+                                onClick={async () => {
+                                  const nextAllow = !hp.allow_unpushed_patch;
+                                  try {
+                                    await api.hub(
+                                      "PUT",
+                                      `/api/projects/${hp.id}`,
+                                      { allow_unpushed_patch: nextAllow },
+                                      spaceId,
+                                    );
+                                    toast(
+                                      nextAllow ? "已允许项目未推送 Patch 附件" : "已关闭项目未推送 Patch 附件",
+                                      hp.name,
+                                      "success",
+                                    );
+                                    await load();
+                                  } catch (e) {
+                                    toastError(e, "更新 Patch 附件策略失败");
+                                  }
+                                }}
+                              >
+                                <Icon name="diff" size={13} />
+                                {hp.allow_unpushed_patch ? "关闭限时 Patch" : "允许限时 Patch"}
                               </button>
                             )}
                             {isAdmin && (

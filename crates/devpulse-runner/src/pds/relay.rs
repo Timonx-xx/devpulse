@@ -24,6 +24,7 @@ impl Drop for Relay {
 struct Endpoint {
     service: std::sync::Weak<PdsMcpService>,
     project: String,
+    target_env: Option<String>,
     upstream: String,
     env: String,
     tools: Vec<String>,
@@ -35,13 +36,27 @@ impl PdsMcpService {
         project: &str,
         injection: &PdsThreadInjection,
     ) -> Option<Value> {
+        self.thread_config_for_task(project, project, None, injection)
+            .await
+    }
+
+    pub async fn thread_config_for_task(
+        self: &Arc<Self>,
+        task_id: &str,
+        project: &str,
+        target_env: Option<&str>,
+        injection: &PdsThreadInjection,
+    ) -> Option<Value> {
         if injection.tools.is_empty() {
             return None;
         }
+        let norm_env = target_env.and_then(crate::env_guard::normalize_env);
+        let relay_key = format!("{task_id}:{project}");
+        let fp = format!("{}|env={}", injection.fingerprint, norm_env.as_deref().unwrap_or(""));
         let mut relays = self.relays.lock().await;
         if !relays
-            .get(project)
-            .is_some_and(|r| r.fingerprint == injection.fingerprint)
+            .get(&relay_key)
+            .is_some_and(|r| r.fingerprint == fp)
         {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
             let addr = listener.local_addr().ok()?;
@@ -51,6 +66,7 @@ impl PdsMcpService {
             let state = Endpoint {
                 service: Arc::downgrade(self),
                 project: project.into(),
+                target_env: norm_env,
                 upstream: injection.upstream.clone(),
                 env: injection.env.clone(),
                 tools: injection.tools.clone(),
@@ -60,19 +76,27 @@ impl PdsMcpService {
                 let _ = axum::serve(listener, app).await;
             });
             relays.insert(
-                project.into(),
+                relay_key.clone(),
                 Relay {
                     url: format!("http://{addr}{path}"),
-                    fingerprint: injection.fingerprint.clone(),
+                    fingerprint: fp,
                     task,
                 },
             );
         }
-        let url = &relays.get(project)?.url;
+        let url = &relays.get(&relay_key)?.url;
         Some(json!({"mcp_servers": {PDS_SERVER_NAME: {
             "enabled":true, "startup_timeout_sec":10, "tool_timeout_sec":30,
             "url":url, "enabled_tools":injection.tools
         }}}))
+    }
+
+    pub async fn remove_task(&self, task_id: &str) {
+        let prefix = format!("{task_id}:");
+        self.relays
+            .lock()
+            .await
+            .retain(|k, _| !k.starts_with(&prefix));
     }
 }
 
@@ -89,7 +113,7 @@ fn allowed(payload: &Value, tools: &[String]) -> bool {
 async fn forward(
     State(endpoint): State<Endpoint>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    Json(mut payload): Json<Value>,
 ) -> Result<Response, StatusCode> {
     let service = endpoint.service.upgrade().ok_or(StatusCode::GONE)?;
     let cfg = service.load_config();
@@ -101,6 +125,25 @@ async fn forward(
         || !allowed(&payload, &endpoint.tools)
     {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if payload.get("method").and_then(Value::as_str) == Some("tools/call")
+        && let Some(tool_name) = payload.pointer("/params/name").and_then(Value::as_str).map(str::to_string)
+        && let Err(reason) = crate::env_guard::guard_pds_tool_call(
+            &tool_name,
+            &mut payload,
+            endpoint.target_env.as_deref(),
+        )
+    {
+        let id = payload.get("id").cloned().unwrap_or(Value::Null);
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": reason }],
+                "isError": true
+            }
+        });
+        return Ok(Json(resp).into_response());
     }
     let token = tokio::task::spawn_blocking(move || lookup_env_var(&endpoint.env))
         .await

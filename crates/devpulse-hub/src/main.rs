@@ -10,6 +10,7 @@ mod feishu;
 mod feishu_bot;
 mod feishu_sync;
 mod kb;
+mod patch_store;
 mod projects;
 mod requirements;
 mod stream;
@@ -251,6 +252,7 @@ fn prune_events(db: &Connection, now: i64) -> rusqlite::Result<()> {
     db.execute("DELETE FROM events WHERE created_at < ?1", [cutoff])?;
     db.execute("DELETE FROM feishu_webhook_events WHERE received_at < ?1", [cutoff])?;
     let _ = kb::prune_kb_and_blobs(db, now);
+    let _ = patch_store::prune_expired_patches(db, now);
     Ok(())
 }
 
@@ -266,8 +268,11 @@ impl Hub {
         conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
         feishu::ensure_feishu_bot_columns(&conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
         ensure_capsule_context_column(&conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
+        ensure_capsule_expires_column(&conn).map_err(|e| format!("升级胶囊有效期列失败：{e}"))?;
+        ensure_events_slim_columns(&conn).map_err(|e| format!("升级事件表失败：{e}"))?;
         ensure_invite_revoked_column(&conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
         projects::ensure_project_migrations(&conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
+        patch_store::ensure_patch_migrations(&conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
         feishu_sync::ensure_m3_migrations(&mut conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
         requirements::ensure_requirement_migrations(&conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
         kb::ensure_kb_migrations(&mut conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
@@ -919,6 +924,36 @@ fn ensure_capsule_context_column(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn ensure_capsule_expires_column(conn: &Connection) -> rusqlite::Result<()> {
+    let mut st = conn.prepare("PRAGMA table_info(capsules)")?;
+    let has_col = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == "expires_at");
+    if !has_col {
+        conn.execute("ALTER TABLE capsules ADD COLUMN expires_at INTEGER", [])?;
+    }
+    Ok(())
+}
+
+fn ensure_events_slim_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut st = conn.prepare("PRAGMA table_info(events)")?;
+    let cols: std::collections::HashSet<String> = st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !cols.contains("project_id") {
+        conn.execute("ALTER TABLE events ADD COLUMN project_id TEXT", [])?;
+    }
+    if !cols.contains("short_code") {
+        conn.execute("ALTER TABLE events ADD COLUMN short_code TEXT", [])?;
+    }
+    if !cols.contains("updated_at") {
+        conn.execute("ALTER TABLE events ADD COLUMN updated_at INTEGER", [])?;
+    }
+    Ok(())
+}
+
 fn ensure_invite_revoked_column(conn: &Connection) -> rusqlite::Result<()> {
     let mut st = conn.prepare("PRAGMA table_info(invites)")?;
     let has_col = st
@@ -931,44 +966,80 @@ fn ensure_invite_revoked_column(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn parse_capsule_context(raw: Option<String>, lite: bool) -> Value {
+fn parse_capsule_context(raw: Option<String>, lite: bool, include_legacy_extra: bool) -> Value {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Value::Null;
     };
-    let Ok(mut ctx) = serde_json::from_str::<devpulse_core::capsule::CapsuleContext>(&s) else {
+    let Ok(ctx) = serde_json::from_str::<devpulse_core::capsule::CapsuleContext>(&s) else {
         return Value::Null;
     };
-    ctx.sanitize();
-    let out = if lite { ctx.for_list() } else { ctx };
+    let out = if lite {
+        ctx.for_list()
+    } else {
+        ctx.project_for_read(include_legacy_extra)
+    };
     serde_json::to_value(out).unwrap_or(Value::Null)
 }
 
 fn capsule_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    capsule_row_mode(r, false)
+    capsule_row_mode(r, false, false)
+}
+
+fn capsule_row_with_legacy(r: &rusqlite::Row, include_legacy: bool) -> rusqlite::Result<Value> {
+    capsule_row_mode(r, false, include_legacy)
 }
 
 fn capsule_row_lite(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    capsule_row_mode(r, true)
+    capsule_row_mode(r, true, false)
 }
 
-fn capsule_row_mode(r: &rusqlite::Row, lite: bool) -> rusqlite::Result<Value> {
+fn capsule_row_mode(r: &rusqlite::Row, lite: bool, include_legacy: bool) -> rusqlite::Result<Value> {
     let source_meta: Value = r
         .get::<_, Option<String>>(20)?
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .unwrap_or(Value::Null);
+    let raw_body: String = r.get(7)?;
+    // 列表视图禁止下发整份长正文，仅返回 ≤160 字短预览供卡片展示
+    let body = if lite {
+        let mut it = raw_body.trim().chars();
+        let preview: String = it.by_ref().take(160).collect();
+        if it.next().is_some() {
+            format!("{preview}…")
+        } else {
+            preview
+        }
+    } else {
+        raw_body
+    };
+    let source_meta_out = if lite {
+        match source_meta.as_object() {
+            Some(obj) => {
+                let mut slim = serde_json::Map::new();
+                for k in ["priority", "feishu_status", "reporter_name", "assignee_name", "assignee_unbound", "req_code"] {
+                    if let Some(v) = obj.get(k) {
+                        slim.insert(k.to_string(), v.clone());
+                    }
+                }
+                if slim.is_empty() { Value::Null } else { Value::Object(slim) }
+            }
+            None => Value::Null,
+        }
+    } else {
+        source_meta
+    };
     Ok(json!({
         "id": r.get::<_, String>(0)?, "no": r.get::<_, i64>(1)?, "from_user": r.get::<_, String>(2)?, "from_name": r.get::<_, String>(3)?,
-        "to_user": r.get::<_, Option<String>>(4)?, "to_name": r.get::<_, Option<String>>(5)?, "title": r.get::<_, String>(6)?, "body": r.get::<_, String>(7)?,
+        "to_user": r.get::<_, Option<String>>(4)?, "to_name": r.get::<_, Option<String>>(5)?, "title": r.get::<_, String>(6)?, "body": body,
         "project_remote": r.get::<_, Option<String>>(8)?.as_deref().map(devpulse_core::remote::sanitize_remote), "task_title": r.get::<_, Option<String>>(9)?, "status": r.get::<_, String>(10)?,
         "created_at": r.get::<_, i64>(11)?, "updated_at": r.get::<_, i64>(12)?, "comments": r.get::<_, i64>(13)?,
-        "context": parse_capsule_context(r.get::<_, Option<String>>(14)?, lite),
+        "context": parse_capsule_context(r.get::<_, Option<String>>(14)?, lite, include_legacy),
         "project_id": r.get::<_, Option<String>>(15)?,
         "project_name": r.get::<_, Option<String>>(16)?,
         "source_kind": r.get::<_, String>(17)?,
         "source_ref": r.get::<_, Option<String>>(18)?,
         "source_url": r.get::<_, Option<String>>(19)?,
-        "source_meta": source_meta,
+        "source_meta": source_meta_out,
         "claimed_at": r.get::<_, Option<i64>>(21)?,
     }))
 }
@@ -979,22 +1050,43 @@ struct BoxQuery {
     b: Option<String>,
     #[serde(default)]
     project_id: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
 }
 
 async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<BoxQuery>) -> ApiResult {
     let u = hub.auth(&headers)?;
     let db = hub.db();
+    let now = now_ms();
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let not_expired = "(c.expires_at IS NULL OR c.expires_at > ?3)";
     let access_clause = "(c.project_id IS NULL OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))";
-    let v: Vec<Value> = if q.b.as_deref() == Some("pool") {
+
+    let (v, total): (Vec<Value>, i64) = if q.b.as_deref() == Some("pool") {
         if let Some(pid) = q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if !projects::can_access_project(&db, &u.id, pid)? {
                 return Err(ApiError(StatusCode::FORBIDDEN, "无权访问该项目待认领池".into()));
             }
-            let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE c.status='pool' AND c.to_user IS NULL AND c.project_id=?1 ORDER BY c.updated_at DESC LIMIT 200"))?;
-            st.query_map([pid], capsule_row_lite)?.collect::<Result<_, _>>()?
+            let total: i64 = db.query_row(
+                &format!("SELECT COUNT(*) FROM capsules c WHERE c.status='pool' AND c.to_user IS NULL AND c.project_id=?1 AND {not_expired}"),
+                params![pid, "", now],
+                |r| r.get(0),
+            )?;
+            let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE c.status='pool' AND c.to_user IS NULL AND c.project_id=?1 AND {not_expired} ORDER BY c.updated_at DESC LIMIT ?4 OFFSET ?5"))?;
+            let list = st.query_map(params![pid, "", now, limit, offset], capsule_row_lite)?.collect::<Result<_, _>>()?;
+            (list, total)
         } else {
-            let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE c.status='pool' AND c.to_user IS NULL AND {access_clause} ORDER BY c.updated_at DESC LIMIT 200"))?;
-            st.query_map([&u.id], capsule_row_lite)?.collect::<Result<_, _>>()?
+            let total: i64 = db.query_row(
+                &format!("SELECT COUNT(*) FROM capsules c WHERE c.status='pool' AND c.to_user IS NULL AND {access_clause} AND {not_expired}"),
+                params![&u.id, "", now],
+                |r| r.get(0),
+            )?;
+            let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE c.status='pool' AND c.to_user IS NULL AND {access_clause} AND {not_expired} ORDER BY c.updated_at DESC LIMIT ?4 OFFSET ?5"))?;
+            let list = st.query_map(params![&u.id, "", now, limit, offset], capsule_row_lite)?.collect::<Result<_, _>>()?;
+            (list, total)
         }
     } else {
         let filter = match q.b.as_deref() {
@@ -1006,14 +1098,33 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
             if !projects::can_access_project(&db, &u.id, pid)? {
                 return Err(ApiError(StatusCode::FORBIDDEN, "无权访问该项目胶囊".into()));
             }
-            let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE {filter} AND c.project_id=?2 ORDER BY c.updated_at DESC LIMIT 200"))?;
-            st.query_map(params![u.id, pid], capsule_row_lite)?.collect::<Result<_, _>>()?
+            let total: i64 = db.query_row(
+                &format!("SELECT COUNT(*) FROM capsules c WHERE {filter} AND c.project_id=?2 AND {not_expired}"),
+                params![&u.id, pid, now],
+                |r| r.get(0),
+            )?;
+            let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE {filter} AND c.project_id=?2 AND {not_expired} ORDER BY c.updated_at DESC LIMIT ?4 OFFSET ?5"))?;
+            let list = st.query_map(params![&u.id, pid, now, limit, offset], capsule_row_lite)?.collect::<Result<_, _>>()?;
+            (list, total)
         } else {
-            let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE {filter} AND {access_clause} ORDER BY c.updated_at DESC LIMIT 200"))?;
-            st.query_map([&u.id], capsule_row_lite)?.collect::<Result<_, _>>()?
+            let total: i64 = db.query_row(
+                &format!("SELECT COUNT(*) FROM capsules c WHERE {filter} AND {access_clause} AND {not_expired}"),
+                params![&u.id, "", now],
+                |r| r.get(0),
+            )?;
+            let mut st = db.prepare(&format!("{CAPSULE_SELECT} WHERE {filter} AND {access_clause} AND {not_expired} ORDER BY c.updated_at DESC LIMIT ?4 OFFSET ?5"))?;
+            let list = st.query_map(params![&u.id, "", now, limit, offset], capsule_row_lite)?.collect::<Result<_, _>>()?;
+            (list, total)
         }
     };
-    Ok(Json(json!({"capsules": v})))
+    let has_more = offset + (v.len() as i64) < total;
+    Ok(Json(json!({
+        "capsules": v,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1040,9 +1151,44 @@ fn push_event(db: &Connection, user_id: &str, actor: &str, kind: &str, ref_id: &
     if !exists {
         return Ok(None);
     }
+    let now = now_ms();
+    let (project_id, short_code, updated_at, safe_title, safe_body) = if kind.starts_with("capsule") {
+        let cap_meta: Option<(Option<String>, i64, i64)> = db
+            .query_row(
+                "SELECT project_id, no, updated_at FROM capsules WHERE id=?1",
+                [ref_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (pid, sc, upd) = match cap_meta {
+            Some((pid, no, upd)) => (pid, Some(format!("#H-{no}")), upd),
+            None => (None, None, now),
+        };
+        if let Some(ref p) = pid
+            && !p.is_empty()
+            && !projects::can_access_project(db, user_id, p).unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let sc_label = sc.as_deref().unwrap_or("胶囊");
+        let st = match kind {
+            "capsule_comment" => format!("{sc_label} 有新回复"),
+            "capsule_status" => format!("{sc_label} 状态已更新"),
+            _ => format!("{sc_label} 协作更新"),
+        };
+        (pid, sc, upd, st, String::new())
+    } else {
+        (
+            None,
+            None,
+            now,
+            title.to_string(),
+            body.chars().take(200).collect::<String>(),
+        )
+    };
     db.execute(
-        "INSERT INTO events(user_id,actor_id,kind,ref_id,title,body,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![user_id, actor, kind, ref_id, title, body.chars().take(200).collect::<String>(), now_ms()],
+        "INSERT INTO events(user_id,actor_id,kind,ref_id,title,body,created_at,project_id,short_code,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![user_id, actor, kind, ref_id, safe_title, safe_body, now, project_id, short_code, updated_at],
     )?;
     Ok(Some(db.last_insert_rowid()))
 }
@@ -1072,13 +1218,13 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
         }
     }
     let mut context = req.context;
+    let mut trim_notices: Vec<String> = Vec::new();
     let context_json = match context.as_mut() {
         Some(ctx) => {
-            ctx.sanitize();
+            trim_notices = ctx
+                .normalize_for_v2_write()
+                .map_err(|msg| ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg))?;
             let serialized = serde_json::to_string(ctx).map_err(|_| bad("结构化现场序列化失败"))?;
-            if serialized.len() > devpulse_core::capsule::MAX_CONTEXT_JSON_BYTES {
-                return Err(bad("胶囊结构化现场体积超限"));
-            }
             Some(serialized)
         }
         None => None,
@@ -1132,9 +1278,11 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     let id = new_id();
     let now = now_ms();
     let initial_status = if to_user.is_some() { "open" } else { "pool" };
+    // 无关联外部单据默认 7 天 TTL（与方案一致，便于未推送 Patch 寿命上界封顶）
+    let expires_at = now + 7 * 86_400_000;
     db.execute(
-        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
-        params![id, no, u.id, to_user, title, req.body, &resolved_project_id, remote, task_title, context_json, initial_status, now],
+        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,expires_at,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
+        params![id, no, u.id, to_user, title, req.body, &resolved_project_id, remote, task_title, context_json, initial_status, expires_at, now],
     )?;
     let seq = if let Some(ref target) = to_user {
         push_event(&db, target, &u.id, "capsule", &id, &format!("#H-{no} 来自 {} 的接力", u.display_name), title)?
@@ -1146,14 +1294,24 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     if let (Some(target), Some(seq)) = (to_user.as_deref(), seq) {
         hub.stream.notify_user_event(target, seq);
     } else {
-        hub.stream.notify_projects(vec![resolved_project_id], "capsules.updated", &u.id);
+        hub.stream.notify_capsule_project(&resolved_project_id, Some(format!("#H-{no}")), now, &u.id);
     }
-    Ok(Json(json!({"capsule": c})))
+    Ok(Json(json!({
+        "capsule": c,
+        "short_code": format!("#H-{no}"),
+        "trim_notices": trim_notices,
+    })))
 }
 
-fn load_capsule(db: &Connection, id: &str, user: &User) -> Result<Value, ApiError> {
+#[derive(Deserialize, Default)]
+struct CapsuleDetailQuery {
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    include_legacy: Option<bool>,
+}
+
+fn load_capsule_opts(db: &Connection, id: &str, user: &User, include_legacy: bool) -> Result<Value, ApiError> {
     let c = db
-        .query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [id], capsule_row)
+        .query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [id], |r| capsule_row_with_legacy(r, include_legacy))
         .optional()?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "胶囊不存在".into()))?;
     let is_pool = c["status"] == "pool" && c["to_user"].is_null();
@@ -1168,10 +1326,19 @@ fn load_capsule(db: &Connection, id: &str, user: &User) -> Result<Value, ApiErro
     Ok(c)
 }
 
-async fn get_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+fn load_capsule(db: &Connection, id: &str, user: &User) -> Result<Value, ApiError> {
+    load_capsule_opts(db, id, user, false)
+}
+
+async fn get_capsule(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<CapsuleDetailQuery>,
+) -> ApiResult {
     let u = hub.auth(&headers)?;
     let db = hub.db();
-    let c = load_capsule(&db, &id, &u)?;
+    let c = load_capsule_opts(&db, &id, &u, q.include_legacy.unwrap_or(false))?;
     let mut st = db.prepare(
         "SELECT e.id,
                 CASE WHEN e.user_id='feishu-sync' THEN '飞书源同步' ELSE COALESCE(u.display_name,'已注销成员') END,
@@ -1316,9 +1483,7 @@ async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
     };
 
     if let Some(pid) = project_id {
-        hub.stream.notify_projects(vec![pid], "capsules.updated", &actor_id);
-    } else {
-        hub.stream.notify_team("capsules.updated", &actor_id);
+        hub.stream.notify_capsule_project(&pid, Some(format!("#H-{cap_no}")), now_ms(), &actor_id);
     }
     Ok(Json(json!({ "ok": true, "deleted_id": id, "no": cap_no })))
 }
@@ -1332,7 +1497,7 @@ struct StatusReq {
 
 async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<StatusReq>) -> ApiResult {
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let (actor_id, actor_name, other, seq, project_id, source_meta) = {
+    let (actor_id, actor_name, other, seq, project_id, cap_no, source_meta) = {
         let mut conn = hub.db();
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let u = hub.auth_db(&db, &headers)?;
@@ -1369,15 +1534,16 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         };
         let seq = push_event(&db, &other, &u.id, "capsule_status", &id, &format!("#H-{} {label}", c["no"]), &format!("{}：{}", u.display_name, c["title"].as_str().unwrap_or("")))?;
         let pid = c["project_id"].as_str().map(str::to_string);
+        let cap_no = c["no"].as_i64();
         let sm = c["source_meta"].clone();
         db.commit()?;
-        (u.id, u.display_name, other, seq, pid, sm)
+        (u.id, u.display_name, other, seq, pid, cap_no, sm)
     };
     if let Some(seq) = seq {
         hub.stream.notify_user_event(&other, seq);
     }
     if let Some(pid) = project_id {
-        hub.stream.notify_projects(vec![pid], "capsules.updated", &actor_id);
+        hub.stream.notify_capsule_project(&pid, cap_no.map(|n| format!("#H-{n}")), now_ms(), &actor_id);
     }
     let writeback = if req.status == "done" {
         feishu_sync::maybe_writeback_done(&hub, &id, &source_meta, note.as_deref()).await
@@ -1613,13 +1779,64 @@ async fn events(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<Afte
     if after < 0 || after > last {
         return Ok(Json(json!({"events": [], "last": last})));
     }
-    let mut st = db.prepare("SELECT seq,kind,ref_id,title,body,created_at FROM events WHERE user_id=?1 AND seq>?2 ORDER BY seq LIMIT 50")?;
-    let v: Vec<Value> = st
-        .query_map(params![u.id, after], |r| {
-            Ok(json!({"seq": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "ref_id": r.get::<_, Option<String>>(2)?, "title": r.get::<_, String>(3)?, "body": r.get::<_, String>(4)?, "created_at": r.get::<_, i64>(5)?}))
-        })?
-        .collect::<Result<_, _>>()?;
-    let last = v.last().and_then(|e| e["seq"].as_i64()).unwrap_or(after.min(last));
+    let mut st = db.prepare(
+        "SELECT e.seq, e.kind, e.ref_id, e.title, e.body, e.created_at,
+                COALESCE(e.project_id, c.project_id),
+                COALESCE(e.short_code, CASE WHEN c.no IS NOT NULL THEN '#H-' || c.no ELSE NULL END),
+                COALESCE(e.updated_at, c.updated_at, e.created_at)
+         FROM events e
+         LEFT JOIN capsules c ON e.kind LIKE 'capsule%' AND c.id = e.ref_id
+         WHERE e.user_id=?1 AND e.seq>?2 ORDER BY e.seq LIMIT 50",
+    )?;
+    let mut raw_last = after.min(last);
+    let mut v: Vec<Value> = Vec::new();
+    let rows = st.query_map(params![u.id, after], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, i64>(8)?,
+        ))
+    })?;
+    for row in rows {
+        let (seq, kind, ref_id, raw_title, raw_body, created_at, project_id, short_code, updated_at) = row?;
+        raw_last = seq;
+        if let Some(ref pid) = project_id
+            && !pid.is_empty()
+            && !projects::can_access_project(&db, &u.id, pid).unwrap_or(false)
+        {
+            continue;
+        }
+        let is_capsule = kind.starts_with("capsule");
+        let (title, body) = if is_capsule {
+            let sc = short_code.as_deref().unwrap_or("胶囊");
+            let st = match kind.as_str() {
+                "capsule_comment" => format!("{sc} 有新回复"),
+                "capsule_status" => format!("{sc} 状态已更新"),
+                _ => format!("{sc} 协作更新"),
+            };
+            (st, String::new())
+        } else {
+            (raw_title, raw_body)
+        };
+        v.push(json!({
+            "seq": seq,
+            "kind": kind,
+            "ref_id": ref_id,
+            "project_id": project_id,
+            "short_code": short_code,
+            "updated_at": updated_at,
+            "title": title,
+            "body": body,
+            "created_at": created_at,
+        }));
+    }
+    let last = raw_last;
     Ok(Json(json!({"events": v, "last": last})))
 }
 
@@ -1670,6 +1887,11 @@ fn app(hub: Hub) -> Router {
         .route("/api/invites/{code}/revoke", post(revoke_invite))
         .route("/api/capsules", get(list_capsules).post(create_capsule))
         .route("/api/capsules/{id}", get(get_capsule).delete(delete_capsule))
+        .route("/api/capsules/{id}/patch", post(patch_store::upload_patch))
+        .route(
+            "/api/capsules/{id}/patch/{att_id}",
+            get(patch_store::download_patch).delete(patch_store::revoke_patch),
+        )
         .route("/api/capsules/{id}/claim", post(claim_capsule))
         .route("/api/capsules/{id}/distill", post(kb::distill_capsule))
         .route("/api/capsules/{id}/status", post(capsule_status))
@@ -1701,7 +1923,10 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/bot/reconnect", post(feishu_bot::reconnect))
         .route("/api/feishu/dispatches/pending", get(feishu_bot::pending_dispatches))
         .route("/api/feishu/dispatches/{id}/claim", post(feishu_bot::claim_dispatch))
-        .route("/api/feishu/dispatches/{id}/result", post(feishu_bot::report_result))
+        .route(
+            "/api/feishu/dispatches/{id}/result",
+            get(feishu_bot::get_dispatch_result).post(feishu_bot::report_result),
+        )
         .route("/api/feishu/dispatches/{id}/approval", post(feishu_bot::post_approval))
         .route("/api/feishu/dispatches/{id}/approvals/{approval_id}", delete(feishu_bot::ack_approval))
         .route("/api/feishu/dispatches/{id}/actions/ack", delete(feishu_bot::ack_action))
@@ -1982,7 +2207,7 @@ mod tests {
         let result = create_capsule(State(h.clone()),sender.clone(),Json(req)).await.unwrap();
         let id = result["capsule"]["id"].as_str().unwrap().to_owned();
         let change = |actor, status: &str| capsule_status(State(h.clone()),actor,Path(id.clone()),Json(StatusReq {status:status.into(), note: None}));
-        assert!(get_capsule(State(h.clone()),outsider.clone(),Path(id.clone())).await.is_err());
+        assert!(get_capsule(State(h.clone()),outsider.clone(),Path(id.clone()),Query(CapsuleDetailQuery::default())).await.is_err());
         assert!(capsule_comment(State(h.clone()),outsider,Path(id.clone()),Json(CommentReq{body:"x".into()})).await.is_err());
         assert!(change(sender.clone(),"accepted").await.is_err());
         assert!(change(receiver.clone(),"done").await.is_err());
@@ -2061,19 +2286,32 @@ mod tests {
         let id = cap["id"].as_str().unwrap().to_string();
         assert_eq!(cap["project_remote"], "https://example.org/org/devpulse.git");
         assert_eq!(cap["task_title"], "升级胶囊结构化现场");
+        assert_eq!(cap["context"]["version"], 2);
         assert_eq!(cap["context"]["project"]["remote_url"], "https://example.org/org/devpulse.git");
-        assert!(cap["context"]["diff"]["summary"].as_str().unwrap().contains("+hello"));
+        // v2 写入端自动剥离默认 diff.summary 与 recent_commits，并返回明确删减提示
+        assert!(cap["context"]["diff"].get("summary").is_none());
+        assert!(cap["context"]["git"].get("recent_commits").is_none());
+        assert!(!created["trim_notices"].as_array().unwrap().is_empty());
 
-        // 列表返回轻量结构（无长 diff.summary，但保留 has_summary 与计数）
-        let listed = list_capsules(State(h.clone()), receiver.clone(), Query(BoxQuery { b: Some("inbox".into()), project_id: None })).await.unwrap();
+        // 列表返回分页与轻量结构（无长 diff.summary，保留计数与指针标识）
+        let listed = list_capsules(
+            State(h.clone()),
+            receiver.clone(),
+            Query(BoxQuery { b: Some("inbox".into()), project_id: None, limit: Some(10), offset: Some(0) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["has_more"], false);
         let row = &listed["capsules"][0];
-        assert_eq!(row["context"]["diff"]["total_files"], 2);
-        assert_eq!(row["context"]["diff"]["has_summary"], true);
+        assert_eq!(row["context"]["code_pointers"][0]["total_files"], 2);
+        assert!(row["context"]["code_pointers"][0].get("files").is_none());
         assert!(row["context"]["diff"].get("summary").is_none());
 
-        // 详情返回完整结构（包含 diff.summary）
-        let detail = get_capsule(State(h.clone()), receiver, Path(id)).await.unwrap();
-        assert!(detail["capsule"]["context"]["diff"]["summary"].as_str().unwrap().contains("+hello"));
+        // 详情返回精简 v2 指针与免仓运维摘要
+        let detail = get_capsule(State(h.clone()), receiver, Path(id), Query(CapsuleDetailQuery::default())).await.unwrap();
+        assert_eq!(detail["capsule"]["context"]["code_pointers"][0]["files"].as_array().unwrap().len(), 2);
+        assert_eq!(detail["capsule"]["context"]["ops_summary"]["service"], "devpulse");
     }
 
     fn encrypted(key: &str, body: &[u8]) -> Vec<u8> {
@@ -2588,7 +2826,7 @@ mod tests {
         assert_eq!(bob_inv_row["created_by_name"], "已注销成员");
 
         // alice 仍能正常查看与 bob 的历史胶囊与评论
-        let cap_detail = get_capsule(State(h.clone()), alice.clone(), Path(cap_id.clone())).await.unwrap();
+        let cap_detail = get_capsule(State(h.clone()), alice.clone(), Path(cap_id.clone()), Query(CapsuleDetailQuery::default())).await.unwrap();
         assert_eq!(cap_detail["capsule"]["to_name"], "已注销成员");
         assert_eq!(cap_detail["events"][0]["user_name"], "已注销成员");
 
@@ -2759,16 +2997,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            get_capsule(State(h.clone()), bob.clone(), Path(cap_id.clone())).await.unwrap_err().0,
+            get_capsule(State(h.clone()), bob.clone(), Path(cap_id.clone()), Query(CapsuleDetailQuery::default())).await.unwrap_err().0,
             StatusCode::FORBIDDEN
         );
-        let bob_inbox = list_capsules(State(h.clone()), bob.clone(), Query(BoxQuery { b: Some("inbox".into()), project_id: None }))
+        let bob_inbox = list_capsules(State(h.clone()), bob.clone(), Query(BoxQuery { b: Some("inbox".into()), project_id: None, ..Default::default() }))
             .await
             .unwrap();
         assert!(bob_inbox["capsules"].as_array().unwrap().is_empty());
 
         // Alice 仍在项目内，仍可查看
-        let alice_cap = get_capsule(State(h.clone()), alice.clone(), Path(cap_id)).await.unwrap();
+        let alice_cap = get_capsule(State(h.clone()), alice.clone(), Path(cap_id), Query(CapsuleDetailQuery::default())).await.unwrap();
         assert_eq!(alice_cap["capsule"]["from_user"], alice_id);
     }
 
@@ -2887,7 +3125,7 @@ mod tests {
         let pool = list_capsules(
             State(h.clone()),
             dev.clone(),
-            Query(BoxQuery { b: Some("pool".into()), project_id: Some(pid) }),
+            Query(BoxQuery { b: Some("pool".into()), project_id: Some(pid), ..Default::default() }),
         )
         .await
         .unwrap();
@@ -3652,5 +3890,241 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(listed["projects"][0]["drift_policy"], "block");
+    }
+
+    #[tokio::test]
+    async fn unpushed_patch_attachment_lifecycle_and_security_gates() {
+        let h = hub();
+        let admin = seed(&h, "owner", "admin");
+        let alice = seed(&h, "alice", "member");
+        let bob = seed(&h, "bob", "member");
+        let carol = seed(&h, "carol", "member");
+        seed_project(&h, "proj_p3", "p3", "P3项目", &["owner", "alice", "bob"]);
+
+        // 1. 项目开关默认关闭
+        let plist = projects::list_projects(State(h.clone()), alice.clone(), Query(projects::ListProjectsQuery::default())).await.unwrap();
+        assert_eq!(plist["projects"][0]["allow_unpushed_patch"], false);
+
+        let cap_res = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({
+                "to_user": "bob",
+                "project_id": "proj_p3",
+                "title": "未推送补丁验证",
+                "body": "请预览"
+            })).unwrap()),
+        )
+        .await
+        .unwrap();
+        let cap_id = cap_res["capsule"]["id"].as_str().unwrap().to_string();
+
+        let valid_patch = "diff --git a/src/fix.rs b/src/fix.rs\n--- a/src/fix.rs\n+++ b/src/fix.rs\n@@ -1 +1 @@\n-old\n+new_patch_canary_p3\n";
+        let upload = |hdr, cid: &str, confirmed, text: &str, files: Vec<&str>| {
+            patch_store::upload_patch(
+                State(h.clone()),
+                hdr,
+                Path(cid.to_string()),
+                Json(patch_store::UploadPatchReq {
+                    confirmed,
+                    base_commit: "abcdef1234567890".into(),
+                    files: files.into_iter().map(str::to_string).collect(),
+                    patch_text: text.into(),
+                    ttl_hours: Some(24),
+                }),
+            )
+        };
+
+        // 开关未开启 -> 403
+        assert_eq!(upload(alice.clone(), &cap_id, true, valid_patch, vec!["src/fix.rs"]).await.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // 管理员开启项目 allow_unpushed_patch 开关
+        let _ = projects::update_project(
+            State(h.clone()),
+            admin.clone(),
+            Path("proj_p3".into()),
+            Json(projects::UpdateProjectReq { allow_unpushed_patch: Some(true), ..Default::default() }),
+        )
+        .await
+        .unwrap();
+
+        // 未显式确认 -> 400
+        assert_eq!(upload(alice.clone(), &cap_id, false, valid_patch, vec!["src/fix.rs"]).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        // 含敏感密钥 -> 422 拒发
+        let secret_patch = "diff --git a/src/a.rs b/src/a.rs\n+const KEY: &str = \"ghp_1234567890abcdef1234\";\n";
+        assert_eq!(upload(alice.clone(), &cap_id, true, secret_patch, vec!["src/a.rs"]).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+        // 超 64 KiB -> 413 拒发
+        let huge_patch = format!("diff --git a/src/big.rs b/src/big.rs\n+{}\n", "x".repeat(70 * 1024));
+        assert_eq!(upload(alice.clone(), &cap_id, true, &huge_patch, vec!["src/big.rs"]).await.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 待认领池胶囊禁止上传 patch -> 403
+        let pool_cap = create_capsule(
+            State(h.clone()),
+            alice.clone(),
+            Json(serde_json::from_value(json!({
+                "project_id": "proj_p3",
+                "title": "池中任务",
+                "body": ""
+            })).unwrap()),
+        )
+        .await
+        .unwrap();
+        let pool_id = pool_cap["capsule"]["id"].as_str().unwrap().to_string();
+        assert_eq!(upload(alice.clone(), &pool_id, true, valid_patch, vec!["src/fix.rs"]).await.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // 合法上传 -> 加密落库，胶囊详情仅含元数据引用不含正文
+        let up_res = upload(alice.clone(), &cap_id, true, valid_patch, vec!["src/fix.rs"]).await.unwrap();
+        let att_id = up_res["patch"]["attachment_id"].as_str().unwrap().to_string();
+        assert!(!up_res.0.to_string().contains("new_patch_canary_p3"));
+
+        // 数据库原始密文不含明文
+        let raw_ct: String = h.db().query_row(
+            "SELECT ciphertext FROM capsule_patch_attachments WHERE id=?1",
+            [&att_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(!raw_ct.contains("new_patch_canary_p3"));
+
+        // 详情与列表均不含 patch 正文
+        let detail = get_capsule(State(h.clone()), bob.clone(), Path(cap_id.clone()), Query(CapsuleDetailQuery::default())).await.unwrap();
+        assert!(!detail.0.to_string().contains("new_patch_canary_p3"));
+        assert_eq!(detail["capsule"]["context"]["patch_attachment"]["attachment_id"], att_id);
+
+        // 越权成员（carol 非接收人）下载 -> 403
+        assert_eq!(
+            patch_store::download_patch(State(h.clone()), carol.clone(), Path((cap_id.clone(), att_id.clone()))).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 指定接收人 bob 按需下载 -> 200 且内容与 SHA 完整
+        let dl = patch_store::download_patch(State(h.clone()), bob.clone(), Path((cap_id.clone(), att_id.clone()))).await.unwrap();
+        assert_eq!(dl["patch_text"], valid_patch);
+
+        // 撤除 bob 项目权限后 -> 立即 403 无法下载
+        let _ = projects::remove_project_member(State(h.clone()), admin.clone(), Path(("proj_p3".into(), "bob".into()))).await.unwrap();
+        assert_eq!(
+            patch_store::download_patch(State(h.clone()), bob.clone(), Path((cap_id.clone(), att_id.clone()))).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 发送人撤销 -> 立即清理密文与现场引用，再下载 404
+        let _ = patch_store::revoke_patch(State(h.clone()), alice.clone(), Path((cap_id.clone(), att_id.clone()))).await.unwrap();
+        assert_eq!(
+            patch_store::download_patch(State(h.clone()), alice.clone(), Path((cap_id.clone(), att_id.clone()))).await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_result_stores_short_summary_and_owner_only_full_result() {
+        let h = hub();
+        let alice = seed(&h, "alice", "member");
+        let bob = seed(&h, "bob", "member");
+        let now = now_ms();
+        h.db().execute(
+            "INSERT INTO feishu_dispatches
+             (id, target_user_id, sender_open_id, chat_id, chat_type, message_id, mode, prompt, status, created_at, updated_at)
+             VALUES ('disp-p4','alice','ou_sender','oc_1','group','om_p4','execute','请修复','running',?1,?1)",
+            [now],
+        ).unwrap();
+
+        let full_text = format!(
+            "已修复超时问题并补充单测。\n```diff\n+secret_smuggled_diff_line\n```\n{}",
+            "详细日志输出与排查明细。".repeat(60)
+        );
+        let _ = feishu_bot::report_result(
+            State(h.clone()),
+            alice.clone(),
+            Path("disp-p4".into()),
+            Json(feishu_bot::DispatchResultReq {
+                status: "completed".into(),
+                task_id: Some("task-p4".into()),
+                task_title: Some("修复导出超时".into()),
+                project_name: Some("orders".into()),
+                branch: Some("fix/export".into()),
+                agent: Some("codex".into()),
+                summary: full_text.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 数据库 result_summary 仅存短结论且不含偷渡 diff
+        let stored_sum: String = h.db().query_row(
+            "SELECT result_summary FROM feishu_dispatches WHERE id='disp-p4'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(stored_sum.chars().count() <= devpulse_core::capsule::MAX_CONCLUSION_CHARS + 2);
+        assert!(!stored_sum.contains("secret_smuggled_diff_line"));
+
+        // 他人（bob）按需拉取完整结果 -> 403
+        assert_eq!(
+            feishu_bot::get_dispatch_result(
+                State(h.clone()),
+                bob,
+                Path("disp-p4".into()),
+                Query(feishu_bot::DispatchResultQuery::default()),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 任务所有者（alice）按需分页读取完整结果 -> 200
+        let page1 = feishu_bot::get_dispatch_result(
+            State(h.clone()),
+            alice.clone(),
+            Path("disp-p4".into()),
+            Query(feishu_bot::DispatchResultQuery { start_char: Some(0), max_chars: Some(250) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page1["has_full_result"], true);
+        assert_eq!(page1["has_more"], true);
+        assert!(page1["text"].as_str().unwrap().contains("已修复超时问题"));
+    }
+
+    #[tokio::test]
+    async fn v1_legacy_capsule_in_db_projects_read_only_without_mutating_row() {
+        let h = hub();
+        let _alice = seed(&h, "alice", "member");
+        let bob = seed(&h, "bob", "member");
+        seed_project(&h, "proj_v1", "v1", "V1项目", &["alice", "bob"]);
+        let raw_v1 = json!({
+            "project": { "name": "legacy-svc" },
+            "git": { "branch": "release/1.0", "head_commit": "1234567890abcdef" },
+            "environment": "test",
+            "note": "历史老单现场说明",
+            "secret_ext": "ghp_1234567890abcdef1234"
+        }).to_string();
+        h.db().execute(
+            "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,context_json,status,created_at,updated_at)
+             VALUES ('cap-v1',99,'alice','bob','老单','正文','proj_v1',?1,'open',100,100)",
+            [&raw_v1],
+        ).unwrap();
+
+        // 默认详情投影为标准结构且剥离未知扩展
+        let d1 = get_capsule(State(h.clone()), bob.clone(), Path("cap-v1".into()), Query(CapsuleDetailQuery::default())).await.unwrap();
+        assert_eq!(d1["capsule"]["context"]["conclusion"]["summary"], "历史老单现场说明");
+        assert_eq!(d1["capsule"]["context"]["environment"], "test");
+        assert_eq!(d1["capsule"]["context"]["ops_summary"]["service"], "legacy-svc");
+        assert!(d1["capsule"]["context"].get("secret_ext").is_none());
+
+        // include_legacy=true 时对未知扩展脱敏显示
+        let d2 = get_capsule(
+            State(h.clone()),
+            bob,
+            Path("cap-v1".into()),
+            Query(CapsuleDetailQuery { include_legacy: Some(true) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(d2["capsule"]["context"]["secret_ext"], "[REDACTED]");
+
+        // 数据库原始 JSON 未被批量改写
+        let db_raw: String = h.db().query_row("SELECT context_json FROM capsules WHERE id='cap-v1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(db_raw, raw_v1);
     }
 }

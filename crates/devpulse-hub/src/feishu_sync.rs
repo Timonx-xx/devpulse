@@ -2160,7 +2160,7 @@ mod tests {
         let list_forbid = crate::list_capsules(
             State(hub.clone()),
             charlie_h.clone(),
-            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()) }),
+            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()), ..Default::default() }),
         )
         .await
         .unwrap_err();
@@ -2326,7 +2326,7 @@ mod tests {
         let pool = crate::list_capsules(
             State(hub.clone()),
             alice_h.clone(),
-            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()) }),
+            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()), ..Default::default() }),
         )
         .await
         .unwrap();

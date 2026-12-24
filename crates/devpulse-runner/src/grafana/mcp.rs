@@ -37,6 +37,8 @@ struct EndpointState {
     service: Weak<GrafanaService>,
     task_id: String,
     project_id: Option<String>,
+    target_env: Option<String>,
+    require_explicit_env: bool,
 }
 
 pub const READONLY_TOOL_NAMES: &[&str] = &[
@@ -52,10 +54,29 @@ impl GrafanaService {
         task_id: &str,
         project_id: Option<&str>,
     ) -> Option<String> {
+        self.ensure_mcp_url_scoped(task_id, project_id, None, false)
+            .await
+    }
+
+    /// 按任务与目标环境挂载只读 Grafana/Loki MCP 端点（提单/胶囊任务强制环境对齐、禁止默认生产）。
+    pub async fn ensure_mcp_url_scoped(
+        self: &std::sync::Arc<Self>,
+        task_id: &str,
+        project_id: Option<&str>,
+        target_env: Option<&str>,
+        require_explicit_env: bool,
+    ) -> Option<String> {
         let inj = self.prepare_for_project(project_id)?;
+        let norm_env = target_env.and_then(crate::env_guard::normalize_env);
+        let scoped_fp = format!(
+            "{}|env={}|req={}",
+            inj.fingerprint,
+            norm_env.as_deref().unwrap_or(""),
+            require_explicit_env
+        );
         let mut map = self.endpoints.lock().await;
         if let Some(existing) = map.get(task_id)
-            && existing.fingerprint == inj.fingerprint
+            && existing.fingerprint == scoped_fp
         {
             return Some(existing.url.clone());
         }
@@ -69,6 +90,8 @@ impl GrafanaService {
             service: std::sync::Arc::downgrade(self),
             task_id: task_id.to_string(),
             project_id: project_id.map(str::to_string),
+            target_env: norm_env,
+            require_explicit_env,
         };
         let app = Router::new().route(&path, post(handle_rpc)).with_state(state);
         let task = tokio::spawn(async move {
@@ -79,7 +102,7 @@ impl GrafanaService {
             task_id.to_string(),
             EndpointHandle {
                 url: url.clone(),
-                fingerprint: inj.fingerprint,
+                fingerprint: scoped_fp,
                 task,
             },
         );
@@ -190,7 +213,11 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "LogQL 查询语句（必须包含标签选择器，例如 `{app=\"order-api\"} |= \"ERROR\"`）"
+                        "description": "LogQL 查询语句（必须包含标签选择器，且须与提单/任务目标环境对齐，例如 `{app=\"order-api\", env=\"test\"} |= \"ERROR\"`；严禁默认查询生产环境 prod）"
+                    },
+                    "environment": {
+                        "type": "string",
+                        "description": "可选显式目标环境（如 test/gray/prod），须与提单或胶囊目标环境一致"
                     },
                     "since_minutes": {
                         "type": "integer",
@@ -340,12 +367,23 @@ async fn execute_tool(
             .await
         }
         "loki_query_logs" => {
+            let query_str = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let explicit_env = args
+                .get("environment")
+                .or_else(|| args.get("env"))
+                .and_then(Value::as_str);
+            crate::env_guard::guard_loki_query_env(
+                &query_str,
+                explicit_env,
+                state.target_env.as_deref(),
+                state.require_explicit_env,
+            )?;
             let params = LokiQueryParams {
-                query: args
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+                query: query_str,
                 since_minutes: args.get("since_minutes").and_then(Value::as_u64),
                 start: args.get("start").and_then(Value::as_str).map(str::to_string),
                 end: args.get("end").and_then(Value::as_str).map(str::to_string),

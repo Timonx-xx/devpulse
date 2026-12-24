@@ -12,6 +12,7 @@ import {
   type HubProject,
   type ProjectView,
   type TaskDetail,
+  type UnpushedPatchPreview,
 } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard";
@@ -150,42 +151,44 @@ function formatCapsuleMarkdown(tag: string, title: string, body: string, ctx: Ca
   if (body.trim()) {
     lines.push("", "## 交接说明", body.trim());
   }
-  if (ctx?.project || ctx?.git) {
+  if (ctx?.conclusion?.summary) {
+    lines.push("", "## 结论", ctx.conclusion.summary);
+    if (ctx.conclusion.next_step) lines.push(`- 下一步：${ctx.conclusion.next_step}`);
+    if (ctx.conclusion.acceptance?.length) {
+      lines.push("", "### 验收要点");
+      for (const ac of ctx.conclusion.acceptance) lines.push(`- ${ac}`);
+    }
+  }
+  if (ctx?.code_pointers?.length) {
+    lines.push("", "## 代码指针");
+    for (const cp of ctx.code_pointers) {
+      const parts = [cp.repo_id, cp.branch ? `分支 \`${cp.branch}\`` : "", cp.commit ? `提交 \`${cp.commit.slice(0, 12)}\`` : ""].filter(Boolean);
+      lines.push(`- ${parts.join(" · ")}`);
+      for (const f of cp.files ?? []) {
+        lines.push(`  - \`[${f.status ?? "M"}]\` \`${f.path}\``);
+      }
+      if (cp.files_truncated || cp.total_files > (cp.files?.length ?? 0)) {
+        lines.push(`  - …共 ${cp.total_files} 个改动文件`);
+      }
+    }
+  } else if (ctx?.project || ctx?.git) {
     lines.push("", "## 项目与分支现场");
     if (ctx.project?.name) lines.push(`- 项目：${ctx.project.name}${ctx.project.remote_url ? ` (${ctx.project.remote_url})` : ""}`);
     if (ctx.git?.branch) lines.push(`- 分支：\`${ctx.git.branch}\`${ctx.git.head_commit ? ` @ \`${ctx.git.head_commit.slice(0, 8)}\`` : ""}`);
-    if (ctx.git?.dirty) lines.push(`- 工作区：含未提交改动（暂存 ${ctx.git.staged ?? 0} / 未暂存 ${ctx.git.unstaged ?? 0} / 未跟踪 ${ctx.git.untracked ?? 0}）`);
   }
-  if (ctx?.git?.recent_commits?.length) {
-    lines.push("", "## 最近提交");
-    for (const cm of ctx.git.recent_commits) {
-      lines.push(`- \`${cm.short}\` ${cm.subject}（${cm.author}）`);
-    }
-  }
-  if (ctx?.diff && ctx.diff.total_files > 0) {
-    lines.push("", `## 改动文件清单（${ctx.diff.total_files} 个文件，+${ctx.diff.additions} / -${ctx.diff.deletions}）`);
-    for (const f of ctx.diff.files ?? []) {
-      lines.push(f.binary ? `- \`[${f.status}]\` \`${f.path}\`（二进制）` : `- \`[${f.status}]\` \`${f.path}\` (+${f.additions} / -${f.deletions})`);
-    }
-    if (ctx.diff.skipped_sensitive?.length) {
-      lines.push(`- 已跳过敏感文件内容：${ctx.diff.skipped_sensitive.join("、")}`);
-    }
-    if (ctx.diff.summary) {
-      lines.push("", "### Diff 摘要", "```diff", ctx.diff.summary, "```");
+  if (ctx?.env_evidences?.length) {
+    lines.push("", "## 环境证据");
+    for (const ev of ctx.env_evidences) {
+      lines.push(`- ${ev.environment} · ${ev.provider} · ${ev.deployed_version ?? ev.deployed_commit?.slice(0, 8) ?? "未知"} · ${ev.evidence_status}`);
     }
   }
-  if (ctx?.task) {
-    lines.push("", "## 任务上下文", `- 原任务：${ctx.task.title}${ctx.task.turns ? `（${ctx.task.turns} 轮）` : ""}`);
-    if (ctx.task.goal) lines.push("", "### 原任务目标", ctx.task.goal);
-    if (ctx.task.last_summary) lines.push("", "### 最近进展摘要", ctx.task.last_summary);
-    if (ctx.task.plan?.length) {
-      lines.push("", "### 待办计划");
-      for (const s of ctx.task.plan) {
-        const mark = s.status === "completed" ? "[x]" : s.status === "inProgress" ? "[-]" : "[ ]";
-        lines.push(`- ${mark} ${s.step}`);
-      }
+  if (ctx?.ops_summary) {
+    lines.push("", "## 业务与运维摘要");
+    lines.push(`- 服务：${ctx.ops_summary.service}${ctx.ops_summary.environment ? ` · ${ctx.ops_summary.environment}` : ""}`);
+    if (ctx.ops_summary.symptom) lines.push(`- 异常特征：${ctx.ops_summary.symptom}`);
+    if (ctx.ops_summary.action_advice) {
+      lines.push(`- 处置建议：${ctx.ops_summary.action_advice}${ctx.ops_summary.advice_verified ? "" : "（未验证建议）"}`);
     }
-    if (ctx.task.failure) lines.push("", "### 上次中断/失败", ctx.task.failure);
   }
   return lines.join("\n");
 }
@@ -838,10 +841,15 @@ function NewCapsuleDialog({
   const [title, setTitle] = useState(draft.title);
   const [titleTouched, setTitleTouched] = useState(!!draft.title.trim());
   const [body, setBody] = useState(draft.body);
-  const [includeDiff, setIncludeDiff] = useState(true);
   const [context, setContext] = useState<CapsuleContext | null>(draft.preloaded_context ?? null);
   const [collecting, setCollecting] = useState(false);
   const [collectErr, setCollectErr] = useState<string | null>(null);
+  const [attachUnpushedPatch, setAttachUnpushedPatch] = useState(false);
+  const [patchPreview, setPatchPreview] = useState<UnpushedPatchPreview | null>(null);
+  const [patchSelectedFiles, setPatchSelectedFiles] = useState<string[]>([]);
+  const [patchConfirmed, setPatchConfirmed] = useState(false);
+  const [patchLoading, setPatchLoading] = useState(false);
+  const [patchErr, setPatchErr] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
 
   const sourceOptions = useMemo(() => {
@@ -905,13 +913,38 @@ function NewCapsuleDialog({
 
   useEffect(() => {
     collect(source);
+    setAttachUnpushedPatch(false);
+    setPatchPreview(null);
+    setPatchSelectedFiles([]);
+    setPatchConfirmed(false);
+    setPatchErr(null);
   }, [source]);
 
-  const effectiveContext = useMemo<CapsuleContext | null>(() => {
-    if (!context) return null;
-    if (includeDiff || !context.diff) return context;
-    return { ...context, diff: { ...context.diff, summary: "", has_summary: false } };
-  }, [context, includeDiff]);
+  const effectiveContext = context;
+  const chosenHubProj = useMemo(() => hubProjects.find((p) => p.id === hubProjectId) ?? null, [hubProjects, hubProjectId]);
+  const canOfferUnpushedPatch =
+    targetMode === "team" &&
+    to !== POOL_SENTINEL &&
+    !!to &&
+    !!source &&
+    !!chosenHubProj?.allow_unpushed_patch;
+
+  const scanUnpushedPatch = async (selected?: string[]) => {
+    if (!source) return;
+    setPatchLoading(true);
+    setPatchErr(null);
+    setPatchConfirmed(false);
+    try {
+      const res = await api.capsulePrepareUnpushedPatch(source, selected ?? null);
+      setPatchPreview(res);
+      setPatchSelectedFiles(res.files.filter((f) => f.selected).map((f) => f.path));
+    } catch (e) {
+      setPatchPreview(null);
+      setPatchErr(errText(e));
+    } finally {
+      setPatchLoading(false);
+    }
+  };
 
   const previewLocalProject = useMemo(
     () =>
@@ -952,7 +985,7 @@ function NewCapsuleDialog({
     }
     setSending(true);
     try {
-      await api.hub("POST", "/api/capsules", {
+      const created = await api.hub("POST", "/api/capsules", {
         to_user: toPool ? null : to,
         title: title.trim(),
         body,
@@ -961,13 +994,47 @@ function NewCapsuleDialog({
         task_title: taskTitle,
         context: effectiveContext,
       }, spaceId);
+      const createdId: string | undefined = created?.capsule?.id;
+      const trimNotices: string[] = Array.isArray(created?.trim_notices) ? created.trim_notices : [];
+
+      if (
+        createdId &&
+        canOfferUnpushedPatch &&
+        attachUnpushedPatch &&
+        patchConfirmed &&
+        patchPreview?.patch_text &&
+        patchPreview.base_commit &&
+        patchPreview.blocked_reasons.length === 0
+      ) {
+        try {
+          await api.hub(
+            "POST",
+            `/api/capsules/${createdId}/patch`,
+            {
+              confirmed: true,
+              base_commit: patchPreview.base_commit,
+              files: patchSelectedFiles,
+              patch_text: patchPreview.patch_text,
+              ttl_hours: 24,
+            },
+            spaceId,
+          );
+        } catch (pe) {
+          toast("胶囊已发送，但未推送 Patch 附件上传失败", errText(pe), "warn");
+        }
+      }
+
       const chosenProj = hubProjects.find((p) => p.id === hubProjectId);
       if (chosenProj && !isLegacyDefaultProject(chosenProj)) {
         saveLastHubProject(spaceId, hubProjectId);
       }
       toast(
         toPool ? "已提交到项目待认领池" : "胶囊已发出",
-        effectiveContext ? `${title.trim()}（已附任务进度）` : title.trim(),
+        trimNotices.length > 0
+          ? `${title.trim()}（${trimNotices[0]}）`
+          : effectiveContext
+            ? `${title.trim()}（已附代码指针与精简现场）`
+            : title.trim(),
         "success",
       );
       onSentHub(toPool ? "pool" : "outbox");
@@ -979,10 +1046,15 @@ function NewCapsuleDialog({
   };
 
   const toPool = to === POOL_SENTINEL;
+  const patchReady =
+    !attachUnpushedPatch ||
+    (patchConfirmed && !!patchPreview?.patch_text && patchPreview.blocked_reasons.length === 0);
   const canSubmit =
     !!title.trim() &&
     !collecting &&
     !sending &&
+    !patchLoading &&
+    patchReady &&
     (targetMode === "local" || (!!hubProjectId && (toPool || !!to)));
 
   return (
@@ -1079,14 +1151,83 @@ function NewCapsuleDialog({
       {effectiveContext && (
         <div className="cap-preview-box">
           <div className="row-flex">
-            <span className="small muted">将附上以下内容，已跳过识别出的敏感文件。</span>
+            <span className="small muted">默认仅附带短结论、代码指针（≤20 文件）与免仓摘要，不附提交历史或完整 Diff 正文。</span>
             <div className="spacer" />
-            {context?.diff?.has_summary && (
+            {canOfferUnpushedPatch && (
               <label className="chip small">
-                <input type="checkbox" className="switch" checked={includeDiff} onChange={(e) => setIncludeDiff(e.target.checked)} /> 含 Diff 摘要
+                <input
+                  type="checkbox"
+                  className="switch"
+                  checked={attachUnpushedPatch}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAttachUnpushedPatch(next);
+                    if (next) scanUnpushedPatch();
+                  }}
+                />{" "}
+                附加未推送 Patch（限时 24h）
               </label>
             )}
           </div>
+          {attachUnpushedPatch && canOfferUnpushedPatch && (
+            <div className="cap-sec" style={{ marginTop: 8 }}>
+              <div className="cap-sec-h">
+                <Icon name="diff" size={14} />
+                <b>未推送改动显式确认（排除已推送、敏感/忽略/二进制/生成物，上限 64 KiB）</b>
+              </div>
+              {patchLoading && <div className="small muted">正在扫描仅未推送改动并执行敏感信息校验…</div>}
+              {patchErr && <div className="banner warn"><Icon name="alert" />{patchErr}</div>}
+              {patchPreview && !patchPreview.has_unpushed && (
+                <div className="small muted">当前仓库无未推送改动，直接传代码指针即可。</div>
+              )}
+              {patchPreview && patchPreview.has_unpushed && (
+                <>
+                  <div className="small muted" style={{ marginBottom: 6 }}>
+                    基线 <code>{patchPreview.base_commit?.slice(0, 8)}</code> · 已选 {(patchPreview.total_selected_bytes / 1024).toFixed(1)} / {(patchPreview.max_bytes / 1024).toFixed(0)} KiB
+                  </div>
+                  {patchPreview.blocked_reasons.length > 0 && (
+                    <div className="banner warn" style={{ marginBottom: 6 }}>
+                      <Icon name="alert" />
+                      <div>{patchPreview.blocked_reasons.join("；")}</div>
+                    </div>
+                  )}
+                  <div className="cap-files" style={{ marginBottom: 8 }}>
+                    {patchPreview.files.map((f) => (
+                      <label key={f.path} className="cap-file" style={{ cursor: f.excluded_reason ? "not-allowed" : "pointer" }}>
+                        <input
+                          type="checkbox"
+                          disabled={!!f.excluded_reason}
+                          checked={patchSelectedFiles.includes(f.path)}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? [...patchSelectedFiles, f.path]
+                              : patchSelectedFiles.filter((p) => p !== f.path);
+                            scanUnpushedPatch(next);
+                          }}
+                        />
+                        <code className="cap-file-p">{f.path}</code>
+                        {f.excluded_reason ? (
+                          <span className="muted small">{f.excluded_reason}</span>
+                        ) : (
+                          <span className="mono small muted">{(f.bytes / 1024).toFixed(1)} KiB</span>
+                        )}
+                      </label>
+                    ))}
+                  </div>
+                  {patchPreview.patch_text && patchPreview.blocked_reasons.length === 0 && (
+                    <label className="chip small">
+                      <input
+                        type="checkbox"
+                        checked={patchConfirmed}
+                        onChange={(e) => setPatchConfirmed(e.target.checked)}
+                      />{" "}
+                      我已核对所选未推送文件不含密钥，确认加密限时（24h）仅向当前指定接收人提供只读预览
+                    </label>
+                  )}
+                </>
+              )}
+            </div>
+          )}
           <CapsuleContextCard context={effectiveContext} localProject={previewLocalProject} compact />
         </div>
       )}
@@ -1142,6 +1283,11 @@ function RestorePanel({
         context,
         fetch: fetchBeforeRestore && targetHasRepo && !!context?.git?.branch,
       });
+
+      if (mode === "direct" && targetHasRepo && (preview.plan.branch_drifted || preview.plan.repo_mismatch)) {
+        toast("已阻止静默替换", preview.plan.note, "warn");
+        return;
+      }
 
       if (onBeforeDispatch) await onBeforeDispatch().catch(() => {});
 
@@ -1519,6 +1665,10 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
         projectRemote={c.project_remote}
         localProject={targetProject}
         onBindProject={canRestore ? bindLocalProject : undefined}
+        capsuleId={c.id}
+        spaceId={spaceId}
+        canRevokePatch={c.from_user === me?.id || me?.role === "admin"}
+        onPatchChanged={load}
       />
 
       {canRestore && (

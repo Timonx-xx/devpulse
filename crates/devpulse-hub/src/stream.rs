@@ -38,6 +38,8 @@ pub enum BroadcastSignal {
         project_ids: Vec<String>,
         topic: &'static str,
         actor_id: String,
+        short_code: Option<String>,
+        updated_at: Option<i64>,
     },
     /// 吊销令牌 / 停用 / 注销 / 关闭团队时主动踢断对应连接。
     Disconnect { user_id: Option<String> },
@@ -70,14 +72,43 @@ impl StreamBus {
             project_ids,
             topic,
             actor_id: actor_id.to_string(),
+            short_code: None,
+            updated_at: None,
+        });
+    }
+
+    /// 仅向指定项目当前成员推送胶囊精简信号（严禁携带正文、标题或回复，严禁无项目全员广播）。
+    pub fn notify_capsule_project(
+        &self,
+        project_id: &str,
+        short_code: Option<String>,
+        updated_at: i64,
+        actor_id: &str,
+    ) {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(BroadcastSignal::ProjectSignal {
+            project_ids: vec![pid.to_string()],
+            topic: "capsules.updated",
+            actor_id: actor_id.to_string(),
+            short_code,
+            updated_at: Some(updated_at),
         });
     }
 
     pub fn notify_team(&self, topic: &'static str, actor_id: &str) {
+        // 防御性红线：胶囊事件严禁全员广播，必须按项目成员过滤。
+        if topic == "capsules.updated" {
+            return;
+        }
         let _ = self.tx.send(BroadcastSignal::ProjectSignal {
             project_ids: Vec::new(),
             topic,
             actor_id: actor_id.to_string(),
+            short_code: None,
+            updated_at: None,
         });
     }
 
@@ -109,24 +140,71 @@ pub struct StreamQuery {
     pub after: Option<i64>,
 }
 
-fn fetch_events_page(db: &rusqlite::Connection, user_id: &str, after: i64) -> rusqlite::Result<Vec<(i64, Value)>> {
+fn fetch_events_page(
+    db: &rusqlite::Connection,
+    user_id: &str,
+    after: i64,
+) -> rusqlite::Result<Vec<(i64, Option<Value>)>> {
     let mut st = db.prepare(
-        "SELECT seq,kind,ref_id,title,body,created_at FROM events
-         WHERE user_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3",
+        "SELECT e.seq, e.kind, e.ref_id, e.title, e.body, e.created_at,
+                COALESCE(e.project_id, c.project_id),
+                COALESCE(e.short_code, CASE WHEN c.no IS NOT NULL THEN '#H-' || c.no ELSE NULL END),
+                COALESCE(e.updated_at, c.updated_at, e.created_at)
+         FROM events e
+         LEFT JOIN capsules c ON e.kind LIKE 'capsule%' AND c.id = e.ref_id
+         WHERE e.user_id=?1 AND e.seq>?2
+         ORDER BY e.seq ASC LIMIT ?3",
     )?;
     let rows = st.query_map(params![user_id, after, BACKFILL_PAGE], |r| {
         let seq: i64 = r.get(0)?;
+        let kind: String = r.get(1)?;
+        let ref_id: Option<String> = r.get(2)?;
+        let raw_title: String = r.get(3)?;
+        let raw_body: String = r.get(4)?;
+        let created_at: i64 = r.get(5)?;
+        let project_id: Option<String> = r.get(6)?;
+        let short_code: Option<String> = r.get(7)?;
+        let updated_at: i64 = r.get(8)?;
+        Ok((seq, kind, ref_id, raw_title, raw_body, created_at, project_id, short_code, updated_at))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (seq, kind, ref_id, raw_title, raw_body, created_at, project_id, short_code, updated_at) = item?;
+        if let Some(ref pid) = project_id
+            && !pid.is_empty()
+            && !projects::can_access_project(db, user_id, pid).unwrap_or(false)
+        {
+            // 用户已被撤出该项目或无权访问：跳过下发，仅推进游标
+            out.push((seq, None));
+            continue;
+        }
+        let is_capsule = kind.starts_with("capsule");
+        let (title, body) = if is_capsule {
+            // 禁止胶囊正文、标题与回复内容上 SSE 总线；客户端收到短码与更新时间后按权限重查详情
+            let sc = short_code.as_deref().unwrap_or("胶囊");
+            let safe_title = match kind.as_str() {
+                "capsule_comment" => format!("{sc} 有新回复"),
+                "capsule_status" => format!("{sc} 状态已更新"),
+                _ => format!("{sc} 协作更新"),
+            };
+            (safe_title, String::new())
+        } else {
+            (raw_title, raw_body)
+        };
         let v = json!({
             "seq": seq,
-            "kind": r.get::<_, String>(1)?,
-            "ref_id": r.get::<_, Option<String>>(2)?,
-            "title": r.get::<_, String>(3)?,
-            "body": r.get::<_, String>(4)?,
-            "created_at": r.get::<_, i64>(5)?,
+            "kind": kind,
+            "ref_id": ref_id,
+            "project_id": project_id,
+            "short_code": short_code,
+            "updated_at": updated_at,
+            "title": title,
+            "body": body,
+            "created_at": created_at,
         });
-        Ok((seq, v))
-    })?;
-    rows.collect()
+        out.push((seq, Some(v)));
+    }
+    Ok(out)
 }
 
 fn token_still_active(db: &rusqlite::Connection, token_hash: &str, user_id: &str) -> bool {
@@ -173,12 +251,14 @@ async fn flush_pending_events(
             if seq <= *last_seq {
                 continue;
             }
-            let ev = Event::default()
-                .event("event")
-                .id(seq.to_string())
-                .data(payload.to_string());
-            if tx.send(Ok(ev)).await.is_err() {
-                return false;
+            if let Some(payload) = payload {
+                let ev = Event::default()
+                    .event("event")
+                    .id(seq.to_string())
+                    .data(payload.to_string());
+                if tx.send(Ok(ev)).await.is_err() {
+                    return false;
+                }
             }
             *last_seq = seq;
         }
@@ -283,7 +363,11 @@ pub async fn sse_stream(
                                 break;
                             }
                         }
-                        Ok(BroadcastSignal::ProjectSignal { project_ids, topic, actor_id }) => {
+                        Ok(BroadcastSignal::ProjectSignal { project_ids, topic, actor_id, short_code, updated_at }) => {
+                            // 胶囊级信号必须绑定项目并按当前成员权限过滤，绝不允许空项目广播
+                            if topic == "capsules.updated" && project_ids.is_empty() {
+                                continue;
+                            }
                             let (still_ok, allowed_projects) = {
                                 let db = hub_bg.db();
                                 if !token_still_active(&db, &token_hash, &uid) {
@@ -304,13 +388,20 @@ pub async fn sse_stream(
                             if topic == "contacts.updated" && actor_id == uid {
                                 continue;
                             }
+                            let mut payload = json!({
+                                "topic": topic,
+                                "project_ids": allowed_projects,
+                                "actor_id": actor_id,
+                            });
+                            if let Some(sc) = short_code {
+                                payload["short_code"] = json!(sc);
+                            }
+                            if let Some(ts) = updated_at {
+                                payload["updated_at"] = json!(ts);
+                            }
                             let ev = Event::default()
                                 .event("signal")
-                                .data(json!({
-                                    "topic": topic,
-                                    "project_ids": allowed_projects,
-                                    "actor_id": actor_id,
-                                }).to_string());
+                                .data(payload.to_string());
                             if tx.send(Ok(ev)).await.is_err() {
                                 break;
                             }
@@ -644,6 +735,148 @@ mod tests {
             .await
             .expect("强制下线后连接应迅速关闭");
         assert!(closed.is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_capsule_broadcast_filters_project_members_revokes_immediately_and_hides_body() {
+        let (hub, base, server) = start_test_hub().await;
+        let (tok_admin, tok_alice, tok_bob) = {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('alice','alice','爱丽丝','h','member',2,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('bob','bob','小博','h','member',3,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('pa','proj-a','私有项目A','private','owner',1,1)",
+                [],
+            ).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('pa','owner','maintainer',1)", []).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('pa','alice','developer',1)", []).unwrap();
+            (
+                hub.issue_token(&db, "owner", None).unwrap(),
+                hub.issue_token(&db, "alice", None).unwrap(),
+                hub.issue_token(&db, "bob", None).unwrap(),
+            )
+        };
+
+        let client = reqwest::Client::new();
+        let mut resp_alice = client
+            .get(format!("{base}/api/stream?after=-1"))
+            .bearer_auth(&tok_alice)
+            .send()
+            .await
+            .unwrap();
+        let mut buf_alice = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp_alice, &mut buf_alice)).await.unwrap().unwrap();
+
+        let mut resp_bob = client
+            .get(format!("{base}/api/stream?after=-1"))
+            .bearer_auth(&tok_bob)
+            .send()
+            .await
+            .unwrap();
+        let mut buf_bob = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp_bob, &mut buf_bob)).await.unwrap().unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(200), read_sse_frame(&mut resp_alice, &mut buf_alice)).await;
+
+        // 1. 发定向胶囊（带敏感标题/正文哨兵）-> Alice 收到事件，但总线上绝不含标题与正文；Bob 收 0 条
+        let canary_title = "SECRET_TITLE_CANARY_991";
+        let canary_body = "SECRET_BODY_CANARY_992";
+        let cap = client
+            .post(format!("{base}/api/capsules"))
+            .bearer_auth(&tok_admin)
+            .json(&json!({
+                "to_user": "alice",
+                "project_id": "pa",
+                "title": canary_title,
+                "body": canary_body
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let cap_id = cap["capsule"]["id"].as_str().unwrap().to_string();
+
+        let ev_a = tokio::time::timeout(Duration::from_secs(1), read_sse_frame(&mut resp_alice, &mut buf_alice))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_a.event, "event");
+        assert_eq!(ev_a.data["project_id"], "pa");
+        assert_eq!(ev_a.data["short_code"], "#H-1");
+        assert_eq!(ev_a.data["body"], "");
+        let wire_str = ev_a.data.to_string();
+        assert!(!wire_str.contains(canary_title), "SSE 不得泄漏胶囊标题: {wire_str}");
+        assert!(!wire_str.contains(canary_body), "SSE 不得泄漏胶囊正文: {wire_str}");
+
+        // 评论同样不上正文
+        let canary_reply = "SECRET_REPLY_CANARY_993";
+        let _ = client
+            .post(format!("{base}/api/capsules/{cap_id}/comments"))
+            .bearer_auth(&tok_admin)
+            .json(&json!({ "body": canary_reply }))
+            .send()
+            .await
+            .unwrap();
+        let ev_c = tokio::time::timeout(Duration::from_secs(1), read_sse_frame(&mut resp_alice, &mut buf_alice))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ev_c.data.to_string().contains(canary_reply), "SSE 不得泄漏回复正文");
+
+        // Bob 非项目成员：在 250ms 内收到 0 条胶囊事件
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), read_sse_frame(&mut resp_bob, &mut buf_bob))
+                .await
+                .is_err()
+        );
+
+        // 2. 撤除 Alice 的项目 A 权限 -> 立即失效：后续池事件实时收 0 条，重连回填也收 0 条
+        let del = client
+            .delete(format!("{base}/api/projects/pa/members/alice"))
+            .bearer_auth(&tok_admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), reqwest::StatusCode::OK);
+        // 消耗 projects.updated 信号
+        let _ = tokio::time::timeout(Duration::from_millis(300), read_sse_frame(&mut resp_alice, &mut buf_alice)).await;
+
+        // 撤权后在项目 A 新建待认领池胶囊 -> Alice 应收到 0 条 capsules.updated
+        let _ = client
+            .post(format!("{base}/api/capsules"))
+            .bearer_auth(&tok_admin)
+            .json(&json!({
+                "project_id": "pa",
+                "title": "撤权后新池任务",
+                "body": "不可见"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), read_sse_frame(&mut resp_alice, &mut buf_alice))
+                .await
+                .is_err(),
+            "撤权后成员不应再收到项目 A 的胶囊广播"
+        );
+
+        // 重连回填 after=0 -> 已撤权项目 A 的历史胶囊事件也全部被过滤（0 条）
+        let mut resp_re = client
+            .get(format!("{base}/api/stream?after=0"))
+            .bearer_auth(&tok_alice)
+            .send()
+            .await
+            .unwrap();
+        let mut buf_re = String::new();
+        let first = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut resp_re, &mut buf_re))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.event, "ready", "撤权后重连回填不应下发已无权项目的胶囊事件");
 
         server.abort();
     }

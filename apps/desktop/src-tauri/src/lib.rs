@@ -2438,7 +2438,7 @@ struct CapsuleRestorePreview {
     prompt: String,
 }
 
-/// 接收方一键恢复现场预检：已绑仓库时定位本地/远端分支或提交（不修改主检出）；免仓库项目在空工作区基于共享知识库/飞书/Apifox 继续。
+/// 接收方一键恢复现场预检：已绑仓库时严格核对精确提交/远端/基线（禁止分支漂移静默替换、不修改主检出）；免仓库项目在空工作区基于共享知识库/飞书/Apifox 继续。
 #[tauri::command]
 async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq) -> CmdResult<CapsuleRestorePreview> {
     let local_root = store(&st)
@@ -2449,9 +2449,7 @@ async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq
         .filter(|p| p.is_dir());
     tauri::async_runtime::spawn_blocking(move || {
         let plan = if let Some(root) = local_root {
-            let branch = req.context.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.branch.as_deref());
-            let head = req.context.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.head_commit.as_deref());
-            capsule::prepare_restore(&root, branch, head, req.fetch)
+            capsule::prepare_restore_with_context(&root, req.context.as_ref(), req.fetch)
         } else {
             capsule::RestorePlan {
                 matched_ref: None,
@@ -2459,6 +2457,11 @@ async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq
                 current_branch: None,
                 fetched: false,
                 exact_commit: false,
+                reachable: false,
+                branch_drifted: false,
+                repo_mismatch: false,
+                base_reachable: false,
+                is_shallow: false,
                 note: "当前项目为免仓库模式（未绑定本地代码目录），将在本机空工作区结合共享知识库、飞书文档与 Apifox 接口摘要继续分析".into(),
             }
         };
@@ -2474,6 +2477,68 @@ async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq
     })
     .await
     .map_err(err)
+}
+
+/// P3：扫描指定任务或项目仓库的未推送改动（排除已推送提交、敏感/忽略/二进制/生成物，并在选中文件上执行密钥与 64 KiB 门禁）。
+#[tauri::command]
+async fn capsule_prepare_unpushed_patch(
+    st: State<'_, AppState>,
+    target: String,
+    selected_paths: Option<Vec<String>>,
+) -> CmdResult<capsule::UnpushedPatchPreview> {
+    let repo_dir = if let Some(id) = target.strip_prefix("task:") {
+        capsule::seed_from_task(&store(&st), id)?.cwd
+    } else if let Some(id) = target.strip_prefix("project:") {
+        capsule::seed_from_project(&store(&st), id)?.root
+    } else {
+        return Err("未知未推送 Patch 扫描目标".into());
+    };
+    let Some(dir) = repo_dir.filter(|p| p.is_dir()) else {
+        return Err("目标项目未绑定本地 Git 仓库，无未推送 Patch".into());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        capsule::prepare_unpushed_patch(&dir, selected_paths.as_deref())
+    })
+    .await
+    .map_err(err)?
+}
+
+/// P3：接收端只读校验并预览未推送 Patch 附件（核 SHA-256 与基线，绝不自动应用或送入模型）。
+#[tauri::command]
+async fn capsule_verify_patch_preview(
+    st: State<'_, AppState>,
+    project_id: Option<String>,
+    patch_ref: devpulse_core::capsule::CapsulePatchRef,
+    patch_text: String,
+) -> CmdResult<capsule::VerifiedPatchPreview> {
+    let local_root = project_id
+        .as_deref()
+        .and_then(|pid| store(&st).get_project(pid).ok())
+        .and_then(|p| p.local_path.map(PathBuf::from))
+        .filter(|p| p.is_dir());
+    tauri::async_runtime::spawn_blocking(move || {
+        capsule::verify_patch_preview(local_root.as_deref(), &patch_ref, &patch_text)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// P4：任务所有者按需分页读取本机完整任务结果原文（避免回写胶囊复制全文）。
+#[tauri::command]
+fn task_read_result_page(
+    st: State<'_, AppState>,
+    task_id: String,
+    turn_id: Option<String>,
+    start_char: Option<usize>,
+    max_chars: Option<usize>,
+) -> CmdResult<capsule::TaskResultPage> {
+    capsule::read_task_result_page(
+        &store(&st),
+        &task_id,
+        turn_id.as_deref(),
+        start_char.unwrap_or(0),
+        max_chars.unwrap_or(4_000),
+    )
 }
 
 // ---------------------------------------------------------------- 启动
@@ -2789,6 +2854,9 @@ pub fn run() {
             hub_request,
             capsule_collect_context,
             capsule_prepare_restore,
+            capsule_prepare_unpushed_patch,
+            capsule_verify_patch_preview,
+            task_read_result_page,
             sync::sync_status,
             sync::sync_configure,
             sync::sync_disable,

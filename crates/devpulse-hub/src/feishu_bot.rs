@@ -741,18 +741,28 @@ pub async fn report_result(
             .to_string();
         let linked_capsule_id = existing_capsule_id
             .or_else(|| resolve_linked_capsule_id(&tx, project_id.as_deref(), &[&title, &prompt]));
+        let short_summary = devpulse_core::capsule::build_short_result_summary(
+            &req.summary,
+            devpulse_core::capsule::MAX_CONCLUSION_CHARS,
+        );
+        let full_result = if req.summary.trim().len() > short_summary.len() {
+            Some(req.summary.trim().to_string())
+        } else {
+            None
+        };
         tx.execute(
             "UPDATE feishu_dispatches
              SET status=?1, task_id=COALESCE(?2, task_id), task_title=?3, branch=?4, agent=?5,
-                 result_summary=?6, capsule_id=COALESCE(capsule_id, ?7), updated_at=?8
-             WHERE id=?9",
+                 result_summary=?6, result_full=?7, capsule_id=COALESCE(capsule_id, ?8), updated_at=?9
+             WHERE id=?10",
             params![
                 db_status,
                 req.task_id,
                 title,
                 req.branch,
                 req.agent,
-                req.summary,
+                short_summary,
+                full_result,
                 linked_capsule_id,
                 now,
                 id
@@ -804,9 +814,7 @@ pub async fn report_result(
             hub.stream.notify_user_event(&uid, seq);
         }
         if let Some(pid) = cap_pid {
-            hub.stream.notify_projects(vec![pid], "capsules.updated", &user_id);
-        } else {
-            hub.stream.notify_team("capsules.updated", &user_id);
+            hub.stream.notify_capsule_project(&pid, None, now_ms(), &user_id);
         }
     }
 
@@ -911,6 +919,64 @@ pub async fn report_result(
     }
 
     Ok(Json(json!({ "ok": true, "card_replied": card_replied, "card_error": card_error })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct DispatchResultQuery {
+    #[serde(default)]
+    pub start_char: Option<usize>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+}
+
+/// `GET /api/feishu/dispatches/{id}/result`：仅任务所有者按需分页读取完整结果原文（跨人严格 403）。
+pub async fn get_dispatch_result(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<DispatchResultQuery>,
+) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    let row: Option<(String, Option<String>, String, Option<String>, Option<String>, i64)> = db
+        .query_row(
+            "SELECT target_user_id, task_id, status, result_summary, result_full, updated_at
+             FROM feishu_dispatches WHERE id=?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let Some((target_uid, task_id, status, summary, full, updated_at)) = row else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "派活任务不存在".into()));
+    };
+    if target_uid != user.id {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "完整结果原文仅任务所有者可按需读取；跨人共享请使用确认后的短结论".into(),
+        ));
+    }
+    let text_src = full.as_deref().or(summary.as_deref()).unwrap_or("");
+    let chars: Vec<char> = text_src.chars().collect();
+    let total_chars = chars.len();
+    let limit = q.max_chars.unwrap_or(4_000).clamp(200, 16_000);
+    let start = q.start_char.unwrap_or(0).min(total_chars);
+    let end = (start + limit).min(total_chars);
+    let slice: String = chars[start..end].iter().collect();
+    let has_more = end < total_chars;
+    Ok(Json(json!({
+        "id": id,
+        "task_id": task_id,
+        "status": status,
+        "summary": summary.unwrap_or_default(),
+        "has_full_result": full.is_some(),
+        "start_char": start,
+        "end_char": end,
+        "total_chars": total_chars,
+        "has_more": has_more,
+        "next_start_char": has_more.then_some(end),
+        "text": slice,
+        "updated_at": updated_at,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1744,9 +1810,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                 hub.stream.notify_user_event(&uid, s);
             }
             if let Some(pid) = cap_pid {
-                hub.stream.notify_projects(vec![pid], "capsules.updated", &actor_uid);
-            } else {
-                hub.stream.notify_team("capsules.updated", &actor_uid);
+                hub.stream.notify_capsule_project(&pid, None, now_ms(), &actor_uid);
             }
         }
 
@@ -2892,7 +2956,7 @@ mod tests {
         let pool_after = crate::list_capsules(
             State(hub.clone()),
             admin_h.clone(),
-            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()) }),
+            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some(pid.clone()), ..Default::default() }),
         )
         .await
         .unwrap();

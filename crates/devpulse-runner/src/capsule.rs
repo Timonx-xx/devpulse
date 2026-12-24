@@ -10,16 +10,13 @@ use std::path::{Path, PathBuf};
 use devpulse_core::Store;
 use devpulse_core::capsule::*;
 use devpulse_core::model::*;
+use devpulse_core::sync::repo_key;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::git;
 use crate::knowledge;
 
-const RECENT_COMMIT_LIMIT: usize = 6;
-const DIFF_FILE_SNIPPET_LIMIT: usize = 20;
-const PER_FILE_DIFF_LINES: usize = 50;
-const PER_FILE_DIFF_CHARS: usize = 2_200;
-const TOTAL_DIFF_SUMMARY_BUDGET: usize = 12_000;
 const PROMPT_DIFF_SUMMARY_CHARS: usize = 6_000;
 
 pub const DEFAULT_DIFF_PAGE_LINES: usize = 120;
@@ -34,8 +31,12 @@ const MAX_MULTI_FILE_DIFF_SCAN: usize = 60;
 
 /// 任务侧结构化现场采集输入（在锁内从 SQLite 读出，避免持锁执行 git CLI）。
 pub struct TaskCollectSeed {
+    pub task_id: String,
     pub project: Option<CapsuleProject>,
     pub task: CapsuleTask,
+    pub conclusion: Option<CapsuleConclusion>,
+    pub result_ref: Option<CapsuleResultRef>,
+    pub target_env: Option<String>,
     pub cwd: Option<PathBuf>,
     pub fallback_branch: Option<String>,
     pub base_commit: Option<String>,
@@ -47,7 +48,7 @@ pub struct ProjectCollectSeed {
     pub root: Option<PathBuf>,
 }
 
-/// 从本地 Store 提取任务元数据与上下文（不做磁盘/git I/O）。
+/// 从本地 Store 提取任务元数据与瘦身结论（不做磁盘/git I/O；不复制完整 `result_text` 全文）。
 pub fn seed_from_task(store: &Store, task_id: &str) -> Result<TaskCollectSeed, String> {
     let detail = store.task_detail(task_id).map_err(|e| e.to_string())?;
     let project = detail.task.project_id.as_deref().and_then(|pid| store.get_project(pid).ok()).map(|p| CapsuleProject {
@@ -67,17 +68,11 @@ pub fn seed_from_task(store: &Store, task_id: &str) -> Result<TaskCollectSeed, S
                 .and_then(|p| p.local_path.map(PathBuf::from))
         });
 
-    let goal = detail.turns.first().map(|t| t.prompt.trim().to_string()).filter(|s| !s.is_empty());
-    let last_prompt = if detail.turns.len() > 1 {
-        detail
-            .turns
-            .last()
-            .map(|t| t.prompt.trim().to_string())
-            .filter(|s| !s.is_empty() && Some(s) != goal.as_ref())
-    } else {
-        None
-    };
-    let last_summary = detail
+    let raw_goal = detail.turns.first().map(|t| t.prompt.trim().to_string()).filter(|s| !s.is_empty());
+    let target_env = crate::env_guard::extract_target_env_from_text(&detail.task.title)
+        .or_else(|| raw_goal.as_deref().and_then(crate::env_guard::extract_target_env_from_text));
+
+    let raw_last_msg = detail
         .items
         .iter()
         .rev()
@@ -85,44 +80,73 @@ pub fn seed_from_task(store: &Store, task_id: &str) -> Result<TaskCollectSeed, S
         .and_then(|i| i.payload.get("text").and_then(|v| v.as_str()))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let plan = detail
-        .items
-        .iter()
-        .rev()
-        .find(|i| i.kind == ItemKind::Todo && i.payload.get("type").and_then(|v| v.as_str()) == Some("planSnapshot"))
-        .and_then(|i| i.payload.get("plan").and_then(|v| v.as_array()))
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|s| {
-                    let step = s.get("step").and_then(|v| v.as_str())?.trim().to_string();
-                    let status = s.get("status").and_then(|v| v.as_str()).unwrap_or("pending").to_string();
-                    (!step.is_empty()).then_some(CapsulePlanStep { step, status })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+
+    let short_summary = raw_last_msg
+        .as_deref()
+        .map(|s| build_short_result_summary(s, MAX_CONCLUSION_CHARS))
+        .filter(|s| !s.is_empty());
+    let has_full_result = raw_last_msg
+        .as_deref()
+        .is_some_and(|full| short_summary.as_deref().is_none_or(|sh| full.len() > sh.len()));
+
+    let verification_status = match detail.turns.last().map(|t| &t.status) {
+        Some(TurnStatus::Failed | TurnStatus::Interrupted) => "failed",
+        _ => "unverified",
+    };
+
     let failure = detail
         .turns
         .last()
         .filter(|t| matches!(t.status, TurnStatus::Failed | TurnStatus::Interrupted))
         .and_then(|t| t.failure_message.clone())
-        .filter(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| build_short_result_summary(&s, 240));
 
+    let short_goal = raw_goal
+        .as_deref()
+        .map(|g| build_short_result_summary(g, MAX_CONCLUSION_CHARS))
+        .filter(|s| !s.is_empty());
+
+    let conclusion = short_summary
+        .clone()
+        .or_else(|| short_goal.clone())
+        .map(|summary| CapsuleConclusion {
+            summary,
+            impact: None,
+            next_step: None,
+            verification_status: Some(verification_status.to_string()),
+            verification_note: failure.clone(),
+            acceptance: Vec::new(),
+        });
+
+    let result_ref = short_summary.as_ref().map(|sum| CapsuleResultRef {
+        run_id: detail.task.id.clone(),
+        summary: sum.clone(),
+        verification_status: verification_status.to_string(),
+        has_full_result,
+        owner_only: true,
+    });
+
+    // 兼容字段仅保留短摘要与基础状态，绝不复制完整 last_prompt / 全量 result_text / plan 流水
     let task_ctx = CapsuleTask {
         title: detail.task.title.clone(),
         status: Some(detail.task.status.as_str().to_string()),
         workspace_mode: session.map(|s| s.workspace_mode.as_str().to_string()),
         turns: detail.turns.len(),
-        goal,
-        last_prompt,
-        last_summary,
-        plan,
+        goal: short_goal,
+        last_prompt: None,
+        last_summary: short_summary,
+        plan: Vec::new(),
         failure,
     };
 
     Ok(TaskCollectSeed {
+        task_id: detail.task.id,
         project,
         task: task_ctx,
+        conclusion,
+        result_ref,
+        target_env,
         cwd,
         fallback_branch: session.and_then(|s| s.branch.clone()),
         base_commit: session.and_then(|s| s.base_commit.clone()),
@@ -138,44 +162,153 @@ pub fn seed_from_project(store: &Store, project_id: &str) -> Result<ProjectColle
     })
 }
 
-/// 结合任务种子与本机 git 仓库采集完整结构化现场。
+/// 判断提交是否已存在于任意远端跟踪分支（未推送改动判定依据）。
+fn is_commit_pushed(repo: &Path, commit: &str) -> Option<bool> {
+    if !is_valid_commit_sha(commit) {
+        return None;
+    }
+    let out = git::run(repo, &["branch", "-r", "--contains", commit]).ok()?;
+    Some(!out.trim().is_empty())
+}
+
+fn build_code_pointer(
+    project: Option<&CapsuleProject>,
+    repo: Option<&Path>,
+    git_ctx: Option<&CapsuleGit>,
+    diff_ctx: Option<&CapsuleDiff>,
+) -> Vec<CapsuleCodePointer> {
+    let Some(g) = git_ctx else {
+        return Vec::new();
+    };
+    let repo_id = project
+        .and_then(|p| p.remote_url.clone().filter(|s| !s.is_empty()).or_else(|| Some(p.name.clone())))
+        .unwrap_or_default();
+    let commit = g.head_commit.clone().unwrap_or_default();
+    if repo_id.is_empty() && commit.is_empty() && g.branch.is_none() {
+        return Vec::new();
+    }
+    let pushed = if g.dirty {
+        Some(false)
+    } else if let Some(r) = repo
+        && !commit.is_empty()
+    {
+        is_commit_pushed(r, &commit)
+    } else {
+        None
+    };
+
+    let mut files = Vec::new();
+    let mut total_files = 0usize;
+    let mut files_truncated = false;
+    if let Some(d) = diff_ctx {
+        total_files = d.total_files;
+        files_truncated = d.omitted_files > 0 || d.files.len() > MAX_POINTER_FILES;
+        for f in d.files.iter().take(MAX_POINTER_FILES) {
+            if let Some(safe) = sanitize_safe_rel_path(&f.path)
+                && !is_sensitive_path(&safe)
+            {
+                files.push(CapsuleFilePointer {
+                    path: safe,
+                    status: Some(f.status.clone()),
+                    symbol: None,
+                    line_range: None,
+                });
+            }
+        }
+    }
+
+    vec![CapsuleCodePointer {
+        repo_id,
+        branch: g.branch.clone(),
+        commit,
+        base_commit: g.base_commit.clone(),
+        files,
+        total_files,
+        files_truncated,
+        pushed,
+    }]
+}
+
+/// 结合任务种子与本机 git 仓库采集瘦身 v2 结构化现场（有仓指针化 + 免仓摘要 + 短结果引用）。
 pub fn collect_task_context(seed: TaskCollectSeed) -> CapsuleContext {
-    let (git_ctx, diff_ctx) = match seed.cwd.as_deref() {
-        Some(dir) if dir.is_dir() && git::is_repo(dir) => collect_git_and_diff(dir, seed.base_commit.as_deref(), seed.fallback_branch.as_deref()),
-        _ => (
+    let repo_dir = seed.cwd.as_deref().filter(|d| d.is_dir() && git::is_repo(d));
+    let (git_ctx, diff_ctx) = match repo_dir {
+        Some(dir) => collect_git_and_diff(dir, seed.base_commit.as_deref(), seed.fallback_branch.as_deref()),
+        None => (
             seed.fallback_branch.map(|b| CapsuleGit { branch: Some(b), base_commit: seed.base_commit, ..Default::default() }),
             None,
         ),
     };
+    let code_pointers = build_code_pointer(seed.project.as_ref(), repo_dir, git_ctx.as_ref(), diff_ctx.as_ref());
+    let env_evidences = seed
+        .target_env
+        .as_ref()
+        .map(|env| {
+            vec![CapsuleEnvEvidence {
+                project_id: None,
+                environment: env.clone(),
+                provider: "unknown".into(),
+                observed_at: devpulse_core::ids::now_ms(),
+                deployed_version: None,
+                deployed_commit: None,
+                evidence_status: "unknown".into(),
+                call_id: None,
+                note: Some("未上报部署证据，请以运行态 provider 核验为准".into()),
+            }]
+        })
+        .unwrap_or_default();
+
     let mut ctx = CapsuleContext {
         version: CAPSULE_CONTEXT_VERSION,
         project: seed.project,
+        conclusion: seed.conclusion,
+        code_pointers,
+        env_evidences,
+        ops_summary: None,
+        patch_attachment: None,
+        result_ref: seed.result_ref,
+        summary: None,
+        environment: seed.target_env,
+        revision: None,
         git: git_ctx,
         diff: diff_ctx,
         task: Some(seed.task),
+        legacy_extra: Default::default(),
     };
-    ctx.sanitize();
+    let _ = ctx.normalize_for_v2_write();
     ctx
 }
 
-/// 结合项目主检出采集完整结构化现场（免仓库项目仅保留项目信息，不采集 Git Diff）。
+/// 结合项目主检出采集瘦身 v2 结构化现场（免仓库项目仅保留项目信息与业务摘要，不采集 Git）。
 pub fn collect_project_context(seed: ProjectCollectSeed) -> CapsuleContext {
-    let (git_ctx, diff_ctx) = match seed.root.as_deref() {
-        Some(root) if root.is_dir() && git::is_repo(root) => collect_git_and_diff(root, None, None),
-        _ => (None, None),
+    let repo_dir = seed.root.as_deref().filter(|r| r.is_dir() && git::is_repo(r));
+    let (git_ctx, diff_ctx) = match repo_dir {
+        Some(root) => collect_git_and_diff(root, None, None),
+        None => (None, None),
     };
+    let code_pointers = build_code_pointer(Some(&seed.project), repo_dir, git_ctx.as_ref(), diff_ctx.as_ref());
     let mut ctx = CapsuleContext {
         version: CAPSULE_CONTEXT_VERSION,
         project: Some(seed.project),
+        conclusion: None,
+        code_pointers,
+        env_evidences: Vec::new(),
+        ops_summary: None,
+        patch_attachment: None,
+        result_ref: None,
+        summary: None,
+        environment: None,
+        revision: None,
         git: git_ctx,
         diff: diff_ctx,
         task: None,
+        legacy_extra: Default::default(),
     };
-    ctx.sanitize();
+    let _ = ctx.normalize_for_v2_write();
     ctx
 }
 
-/// 从 git 仓库采集分支、最近提交、改动文件清单与安全限长的 Diff 摘要。
+/// 从 git 仓库采集分支、精确提交、基线与改动文件清单（v2 瘦身：默认不再采集 `recent_commits` 历史串与内联 `diff.summary` 正文）。
 pub fn collect_git_and_diff(repo: &Path, base_commit: Option<&str>, fallback_branch: Option<&str>) -> (Option<CapsuleGit>, Option<CapsuleDiff>) {
     let st = git::status(repo).ok();
     let branch = st
@@ -186,18 +319,6 @@ pub fn collect_git_and_diff(repo: &Path, base_commit: Option<&str>, fallback_bra
     let head = st.as_ref().and_then(|s| s.head.clone()).or_else(|| git::head_commit(repo));
     let (staged, unstaged, untracked) = st.as_ref().map(|s| (s.staged, s.unstaged, s.untracked)).unwrap_or((0, 0, 0));
     let dirty = staged + unstaged + untracked > 0;
-
-    let recent_commits = git::log(repo, Some("HEAD"), RECENT_COMMIT_LIMIT, true)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| CapsuleCommit {
-            hash: c.hash,
-            short: c.short,
-            author: c.author,
-            committed_at: c.committed_at,
-            subject: c.subject,
-        })
-        .collect();
 
     // 选择 Diff 基线：任务传入的 base_commit 经有效基线校准后优先；否则若领先上游则以 upstream 为基线，否则以 HEAD 采集未提交改动。
     let effective_base = base_commit
@@ -220,19 +341,20 @@ pub fn collect_git_and_diff(repo: &Path, base_commit: Option<&str>, fallback_bra
         staged,
         unstaged,
         untracked,
-        recent_commits,
+        recent_commits: Vec::new(),
     };
 
-    let diff_ctx = effective_base.as_deref().and_then(|base| collect_diff_summary(repo, base).ok());
+    let diff_ctx = effective_base.as_deref().and_then(|base| collect_diff_manifest(repo, base).ok());
     (Some(git_ctx), diff_ctx)
 }
 
-fn collect_diff_summary(repo: &Path, base: &str) -> git::Result<CapsuleDiff> {
+/// 仅采集改动文件清单与统计（最多保留 20 个关键文件，绝不内联 Diff 正文，跳过敏感文件）。
+fn collect_diff_manifest(repo: &Path, base: &str) -> git::Result<CapsuleDiff> {
     let stats = git::diff_stat(repo, base)?;
     let total_files = stats.len();
     let mut additions = 0i64;
     let mut deletions = 0i64;
-    let mut files = Vec::with_capacity(stats.len().min(MAX_DIFF_FILES));
+    let mut files = Vec::with_capacity(stats.len().min(MAX_POINTER_FILES));
     let mut skipped_sensitive = Vec::new();
     let mut omitted_files = 0usize;
 
@@ -241,8 +363,9 @@ fn collect_diff_summary(repo: &Path, base: &str) -> git::Result<CapsuleDiff> {
         deletions += f.deletions;
         if is_sensitive_path(&f.path) {
             skipped_sensitive.push(f.path.clone());
+            continue;
         }
-        if files.len() < MAX_DIFF_FILES {
+        if files.len() < MAX_POINTER_FILES {
             files.push(CapsuleFile {
                 path: f.path.clone(),
                 status: f.status.clone(),
@@ -255,133 +378,226 @@ fn collect_diff_summary(repo: &Path, base: &str) -> git::Result<CapsuleDiff> {
         }
     }
 
-    let mut summary = String::new();
-    let mut truncated = omitted_files > 0;
-    let mut snippet_files = 0usize;
-
-    for f in &stats {
-        if f.binary || is_sensitive_path(&f.path) {
-            continue;
-        }
-        if snippet_files >= DIFF_FILE_SNIPPET_LIMIT || summary.chars().count() >= TOTAL_DIFF_SUMMARY_BUDGET {
-            truncated = true;
-            break;
-        }
-        let Ok(raw) = git::diff_file(repo, base, &f.path) else { continue };
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let (piece, cut) = clip_file_diff(&raw, PER_FILE_DIFF_LINES, PER_FILE_DIFF_CHARS);
-        if cut {
-            truncated = true;
-        }
-        let remain = TOTAL_DIFF_SUMMARY_BUDGET.saturating_sub(summary.chars().count());
-        if remain < 120 {
-            truncated = true;
-            break;
-        }
-        if !summary.is_empty() {
-            summary.push('\n');
-        }
-        if piece.chars().count() > remain {
-            summary.extend(piece.chars().take(remain));
-            summary.push_str("\n…（Diff 摘要已截断）");
-            truncated = true;
-            break;
-        }
-        summary.push_str(&piece);
-        snippet_files += 1;
-    }
-
-    let has_summary = !summary.is_empty();
     Ok(CapsuleDiff {
         total_files,
         additions,
         deletions,
         files,
         omitted_files,
-        summary,
-        truncated,
-        has_summary,
+        summary: String::new(),
+        truncated: omitted_files > 0,
+        has_summary: false,
         skipped_sensitive,
     })
 }
 
-fn clip_file_diff(diff: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
-    let mut out = String::new();
-    let mut cut = false;
-    let mut chars = 0usize;
-    for (idx, line) in diff.lines().enumerate() {
-        if idx >= max_lines {
-            cut = true;
-            break;
-        }
-        let line_len = line.chars().count() + 1;
-        if chars + line_len > max_chars {
-            cut = true;
-            break;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
-        chars += line_len;
-    }
-    if cut {
-        out.push_str("\n…（该文件其余差异已省略）");
-    }
-    (out, cut)
-}
-
-/// 接收方现场恢复预检结果。
+/// 接收方现场恢复预检结果（P2 严格核对：支持浅克隆补取、同名异仓校验、禁止分支漂移静默替换）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RestorePlan {
-    /// 隔离工作区可基于的引用（commit / `origin/<branch>` / `<branch>`）；`None` 表示回退当前 HEAD。
+    /// 隔离工作区可基于的引用（精确 commit 或旧版无 SHA 时的分支）；不可达或分支漂移时为 `None`。
     pub matched_ref: Option<String>,
     pub matched_commit: Option<String>,
     pub current_branch: Option<String>,
     pub fetched: bool,
     pub exact_commit: bool,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub branch_drifted: bool,
+    #[serde(default)]
+    pub repo_mismatch: bool,
+    #[serde(default)]
+    pub base_reachable: bool,
+    #[serde(default)]
+    pub is_shallow: bool,
     pub note: String,
 }
 
-/// 在接收方本地仓库定位胶囊对应的分支/提交（绝不修改当前主检出工作区）。
+/// 在接收方本地仓库定位胶囊对应的分支/提交（绝不修改当前主检出工作区；指定 SHA 时严禁分支漂移静默替换）。
 pub fn prepare_restore(repo: &Path, branch: Option<&str>, head_commit: Option<&str>, fetch_remote: bool) -> RestorePlan {
+    prepare_restore_strict(repo, None, branch, head_commit, None, fetch_remote)
+}
+
+/// 结合完整胶囊上下文做严格本机定位校验（含同名异仓远端比对、浅克隆精确 SHA 补取、基线可达性与防分支漂移）。
+pub fn prepare_restore_with_context(
+    repo: &Path,
+    ctx: Option<&CapsuleContext>,
+    fetch_remote: bool,
+) -> RestorePlan {
+    let projected = ctx.map(|c| c.project_for_read(false));
+    let ptr = projected.as_ref().and_then(|c| c.code_pointers.first());
+    let expected_remote = projected
+        .as_ref()
+        .and_then(|c| c.project.as_ref())
+        .and_then(|p| p.remote_url.as_deref())
+        .or_else(|| ptr.map(|p| p.repo_id.as_str()).filter(|r| r.contains('/') || r.contains(':')));
+    let branch = ptr
+        .and_then(|p| p.branch.as_deref())
+        .or_else(|| projected.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.branch.as_deref()));
+    let head = ptr
+        .map(|p| p.commit.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| projected.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.head_commit.as_deref()));
+    let base = ptr
+        .and_then(|p| p.base_commit.as_deref())
+        .or_else(|| projected.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.base_commit.as_deref()));
+    prepare_restore_strict(repo, expected_remote, branch, head, base, fetch_remote)
+}
+
+pub fn prepare_restore_strict(
+    repo: &Path,
+    expected_remote: Option<&str>,
+    branch: Option<&str>,
+    head_commit: Option<&str>,
+    base_commit: Option<&str>,
+    fetch_remote: bool,
+) -> RestorePlan {
     let current_branch = git::current_branch(repo);
+    let is_shallow = git::run(repo, &["rev-parse", "--is-shallow-repository"])
+        .ok()
+        .is_some_and(|s| s.trim() == "true");
+
+    // 0. 同名异仓校验：胶囊登记远端与本机 origin 远端 repo_key 不一致时阻断，防止静默错仓定位
+    if let Some(exp_remote) = expected_remote.and_then(repo_key)
+        && let Ok(local_remote) = git::run(repo, &["config", "--get", "remote.origin.url"])
+        && let Some(local_key) = repo_key(&local_remote)
+        && local_key != exp_remote
+    {
+        return RestorePlan {
+            matched_ref: None,
+            matched_commit: None,
+            current_branch,
+            fetched: false,
+            exact_commit: false,
+            reachable: false,
+            branch_drifted: false,
+            repo_mismatch: true,
+            base_reachable: false,
+            is_shallow,
+            note: "本机所选仓库远端地址与胶囊登记仓库不一致（同名异仓），已禁止静默匹配，请切换或绑定正确仓库".into(),
+        };
+    }
+
     let branch_clean = branch
         .map(str::trim)
         .filter(|b| !b.is_empty() && git::valid_ref_name(b).is_ok());
     let head_clean = head_commit
         .map(str::trim)
-        .filter(|h| h.len() >= 7 && h.len() <= 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+        .filter(|h| is_valid_commit_sha(h));
+    let base_clean = base_commit
+        .map(str::trim)
+        .filter(|b| is_valid_commit_sha(b));
+
+    let resolve_commit_local = |sha: &str| -> Option<String> {
+        git::run(repo, &["rev-parse", "--verify", &format!("{sha}^{{commit}}")]).ok()
+    };
 
     let mut fetched = false;
     if fetch_remote && git::is_repo(repo) {
-        if let Some(b) = branch_clean {
+        // 浅克隆或缺失目标提交时，优先按精确 SHA 补取，再尝试按分支补取
+        if let Some(h) = head_clean
+            && resolve_commit_local(h).is_none()
+        {
+            if git::run(repo, &["fetch", "--quiet", "origin", h]).is_ok() {
+                fetched = true;
+            }
+            if resolve_commit_local(h).is_none()
+                && let Some(b) = branch_clean
+                && git::run(repo, &["fetch", "--quiet", "origin", b]).is_ok()
+            {
+                fetched = true;
+            }
+            if resolve_commit_local(h).is_none() && is_shallow {
+                let _ = git::run(repo, &["fetch", "--quiet", "--deepen=50", "origin"]);
+            }
+        } else if let Some(b) = branch_clean {
             fetched = git::run(repo, &["fetch", "--quiet", "origin", b]).is_ok();
         }
         if !fetched {
             fetched = git::run(repo, &["fetch", "--quiet", "origin"]).is_ok();
         }
+        if let Some(bc) = base_clean
+            && resolve_commit_local(bc).is_none()
+        {
+            let _ = git::run(repo, &["fetch", "--quiet", "origin", bc]);
+        }
     }
 
-    // 1. 优先精确命中原提交（若本机已存在该提交对象）
-    if let Some(h) = head_clean
-        && let Ok(resolved) = git::run(repo, &["rev-parse", "--verify", &format!("{h}^{{commit}}")])
-    {
-        let short: String = resolved.chars().take(8).collect();
-        let label = branch_clean.map(|b| format!("{b} @ {short}")).unwrap_or_else(|| short.clone());
+    let base_reachable = base_clean.is_none_or(|b| resolve_commit_local(b).is_some());
+
+    // 1. 提供了明确提交 SHA：必须精确命中该 SHA，绝不允许用漂移后的分支头静默替换！
+    if let Some(h) = head_clean {
+        if let Some(resolved) = resolve_commit_local(h) {
+            let short: String = resolved.chars().take(8).collect();
+            let label = branch_clean.map(|b| format!("{b} @ {short}")).unwrap_or_else(|| short.clone());
+            let base_warn = if !base_reachable {
+                "（注意：基线提交在当前浅克隆/本地不可达，精确范围对比需补全历史或单提交查看）"
+            } else {
+                ""
+            };
+            return RestorePlan {
+                matched_ref: Some(resolved.clone()),
+                matched_commit: Some(resolved),
+                current_branch,
+                fetched,
+                exact_commit: true,
+                reachable: true,
+                branch_drifted: false,
+                repo_mismatch: false,
+                base_reachable,
+                is_shallow,
+                note: format!("已精确定位到提交 {label}，将在隔离工作区基于该提交继续（不改动当前主检出）{base_warn}"),
+            };
+        }
+
+        // 目标 SHA 不可达：检测分支是否已漂移，明确告警且绝不静默替换
+        let mut drifted_sha: Option<(String, String)> = None;
+        if let Some(b) = branch_clean {
+            let remote_ref = format!("origin/{b}");
+            if let Ok(r) = git::run(repo, &["rev-parse", "--verify", &format!("refs/remotes/{remote_ref}^{{commit}}")]) {
+                drifted_sha = Some((remote_ref, r));
+            } else if let Ok(r) = git::run(repo, &["rev-parse", "--verify", &format!("refs/heads/{b}^{{commit}}")]) {
+                drifted_sha = Some((b.to_string(), r));
+            }
+        }
+        let h_short = short_ref(h, 8);
+        if let Some((ref_name, other_sha)) = drifted_sha {
+            let o_short = short_ref(&other_sha, 8);
+            return RestorePlan {
+                matched_ref: None,
+                matched_commit: None,
+                current_branch,
+                fetched,
+                exact_commit: false,
+                reachable: false,
+                branch_drifted: true,
+                repo_mismatch: false,
+                base_reachable,
+                is_shallow,
+                note: format!(
+                    "目标提交 {h_short} 本机与远端不可达（分支 {ref_name} 已指向 {o_short}，分支漂移已禁止静默替换），请对方推送提交 {h_short} 或更新胶囊指针"
+                ),
+            };
+        }
+        let shallow_hint = if is_shallow { "（当前为浅克隆，可先补全远端历史）" } else { "" };
         return RestorePlan {
-            matched_ref: Some(resolved.clone()),
-            matched_commit: Some(resolved),
+            matched_ref: None,
+            matched_commit: None,
             current_branch,
             fetched,
-            exact_commit: true,
-            note: format!("已精确定位到提交 {label}，将在隔离工作区基于该提交继续（不改动当前主检出）"),
+            exact_commit: false,
+            reachable: false,
+            branch_drifted: false,
+            repo_mismatch: false,
+            base_reachable,
+            is_shallow,
+            note: format!(
+                "目标提交 {h_short} 不可达{shallow_hint}（对方可能尚未推送），请先推送后再恢复或查看显式确认的 Patch 附件"
+            ),
         };
     }
 
-    // 2. 次选远端跟踪分支 origin/<branch>
+    // 2. 兼容无提交 SHA 的旧版分支胶囊：按远端分支 -> 本机分支解析
     if let Some(b) = branch_clean {
         let remote_ref = format!("origin/{b}");
         if let Ok(resolved) = git::run(repo, &["rev-parse", "--verify", &format!("refs/remotes/{remote_ref}^{{commit}}")]) {
@@ -392,10 +608,14 @@ pub fn prepare_restore(repo: &Path, branch: Option<&str>, head_commit: Option<&s
                 current_branch,
                 fetched,
                 exact_commit: false,
+                reachable: true,
+                branch_drifted: false,
+                repo_mismatch: false,
+                base_reachable,
+                is_shallow,
                 note: format!("已定位到远端分支 {remote_ref}（{short}），将在隔离工作区基于该分支继续"),
             };
         }
-        // 3. 再次选本地同名分支
         if let Ok(resolved) = git::run(repo, &["rev-parse", "--verify", &format!("refs/heads/{b}^{{commit}}")]) {
             let short: String = resolved.chars().take(8).collect();
             return RestorePlan {
@@ -404,6 +624,11 @@ pub fn prepare_restore(repo: &Path, branch: Option<&str>, head_commit: Option<&s
                 current_branch,
                 fetched,
                 exact_commit: false,
+                reachable: true,
+                branch_drifted: false,
+                repo_mismatch: false,
+                base_reachable,
+                is_shallow,
                 note: format!("已定位到本机分支 {b}（{short}），将在隔离工作区基于该分支继续"),
             };
         }
@@ -411,7 +636,7 @@ pub fn prepare_restore(repo: &Path, branch: Option<&str>, head_commit: Option<&s
 
     let fallback = current_branch.as_deref().unwrap_or("当前 HEAD");
     let reason = match branch_clean {
-        Some(b) => format!("本机与远端暂未找到分支 {b}（对方可能尚未推送），将基于 {fallback} 创建隔离工作区并附带完整现场摘要"),
+        Some(b) => format!("本机与远端暂未找到分支 {b}（对方可能尚未推送），将基于 {fallback} 创建隔离工作区并附带现场摘要"),
         None => format!("胶囊未附带分支信息，将基于 {fallback} 创建隔离工作区并附带交接上下文"),
     };
     RestorePlan {
@@ -420,26 +645,436 @@ pub fn prepare_restore(repo: &Path, branch: Option<&str>, head_commit: Option<&s
         current_branch,
         fetched,
         exact_commit: false,
+        reachable: false,
+        branch_drifted: false,
+        repo_mismatch: false,
+        base_reachable,
+        is_shallow,
         note: reason,
     }
+}
+
+/// 跨环境部署对照结论（P2：缺一侧标未知，不借另一环境日志补齐；版本一致仍提示配置差异可能）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnvComparisonReport {
+    pub environments: Vec<CapsuleEnvEvidence>,
+    /// `same_commit` | `different_commit` | `incomplete` | `mock_present`
+    pub status: String,
+    pub summary: String,
+    pub can_local_diff: bool,
+    pub diff_pair: Option<(String, String)>,
+}
+
+pub fn compare_env_evidences(evidences: &[CapsuleEnvEvidence]) -> EnvComparisonReport {
+    if evidences.is_empty() {
+        return EnvComparisonReport {
+            environments: Vec::new(),
+            status: "incomplete".into(),
+            summary: "尚未采集任何环境部署证据（均标未知，不得以分支头或另一环境日志补位）。".into(),
+            can_local_diff: false,
+            diff_pair: None,
+        };
+    }
+    let has_mock = evidences.iter().any(|e| e.provider == "mock" || e.evidence_status == "mock");
+    if has_mock {
+        return EnvComparisonReport {
+            environments: evidences.to_vec(),
+            status: "mock_present".into(),
+            summary: "存在 mock 模拟环境数据，不作为真实部署证据。".into(),
+            can_local_diff: false,
+            diff_pair: None,
+        };
+    }
+    if evidences.len() == 1 {
+        let e = &evidences[0];
+        let st = if e.deployed_commit.is_some() || e.deployed_version.is_some() {
+            format!(
+                "仅观测到 {} 环境（{} 上报 {}），缺少对照环境记录，对照侧标未知。",
+                e.environment,
+                e.provider,
+                e.deployed_version
+                    .as_deref()
+                    .or(e.deployed_commit.as_deref())
+                    .unwrap_or("未知")
+            )
+        } else {
+            format!("{} 环境尚未上报部署版本（标待确认），不借其他环境日志补齐。", e.environment)
+        };
+        return EnvComparisonReport {
+            environments: evidences.to_vec(),
+            status: "incomplete".into(),
+            summary: st,
+            can_local_diff: false,
+            diff_pair: None,
+        };
+    }
+    let a = &evidences[0];
+    let b = &evidences[1];
+    match (a.deployed_commit.as_deref(), b.deployed_commit.as_deref()) {
+        (Some(ca), Some(cb)) if is_valid_commit_sha(ca) && is_valid_commit_sha(cb) => {
+            if ca.eq_ignore_ascii_case(cb) {
+                EnvComparisonReport {
+                    environments: evidences.to_vec(),
+                    status: "same_commit".into(),
+                    summary: format!(
+                        "{} 与 {} 部署提交一致（{}），但仍可能存在环境配置或数据差异，请分别排查脱敏结论。",
+                        a.environment,
+                        b.environment,
+                        short_ref(ca, 8)
+                    ),
+                    can_local_diff: false,
+                    diff_pair: None,
+                }
+            } else {
+                EnvComparisonReport {
+                    environments: evidences.to_vec(),
+                    status: "different_commit".into(),
+                    summary: format!(
+                        "{}（{}）与 {}（{}）部署提交不同，两端提交均可达时可在本机直接比较差异。",
+                        a.environment,
+                        short_ref(ca, 8),
+                        b.environment,
+                        short_ref(cb, 8)
+                    ),
+                    can_local_diff: true,
+                    diff_pair: Some((ca.to_string(), cb.to_string())),
+                }
+            }
+        }
+        _ => EnvComparisonReport {
+            environments: evidences.to_vec(),
+            status: "incomplete".into(),
+            summary: format!(
+                "{} 与 {} 中至少一侧缺少真实部署提交，缺失侧标未知，不可借另一环境日志或分支头补位。",
+                a.environment, b.environment
+            ),
+            can_local_diff: false,
+            diff_pair: None,
+        },
+    }
+}
+
+/// P3：未推送 Patch 候选文件条目（供发送方逐文件预览与显式勾选）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UnpushedPatchCandidate {
+    pub path: String,
+    pub status: String,
+    pub additions: i64,
+    pub deletions: i64,
+    pub bytes: usize,
+    pub binary: bool,
+    pub excluded_reason: Option<String>,
+    pub selected: bool,
+}
+
+/// P3：未推送 Patch 扫描与打包预览结果（仅含未推送部分，绝不包含已推送提交、敏感文件、忽略项、二进制或生成物）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UnpushedPatchPreview {
+    pub has_unpushed: bool,
+    pub base_commit: Option<String>,
+    pub files: Vec<UnpushedPatchCandidate>,
+    pub total_selected_bytes: usize,
+    pub max_bytes: usize,
+    pub blocked_reasons: Vec<String>,
+    pub sha256: Option<String>,
+    pub patch_text: Option<String>,
+}
+
+/// 定位“仅未推送改动”的精确基线（排除所有已推送提交）。
+fn resolve_unpushed_base(repo: &Path) -> Option<String> {
+    if let Ok(st) = git::status(repo)
+        && let Some(ref up) = st.upstream
+        && let Ok(sha) = git::run(repo, &["rev-parse", "--verify", &format!("{up}^{{commit}}")])
+    {
+        return Some(sha);
+    }
+    if let Some(branch) = git::current_branch(repo)
+        && let Ok(sha) = git::run(repo, &["rev-parse", "--verify", &format!("refs/remotes/origin/{branch}^{{commit}}")])
+    {
+        return Some(sha);
+    }
+    // 新建尚未推远端的分支：与远端默认分支取 merge-base，确保已推送主线提交不会混入 patch
+    for cand in ["origin/HEAD", "origin/main", "origin/master"] {
+        if let Ok(mb) = git::run(repo, &["merge-base", "HEAD", cand])
+            && is_valid_commit_sha(&mb)
+        {
+            return Some(mb);
+        }
+    }
+    // 纯本地无远端仓库：仅取 HEAD（包含未提交改动，不含历史提交）
+    git::head_commit(repo)
+}
+
+fn is_git_ignored(repo: &Path, rel_path: &str) -> bool {
+    git::run(repo, &["check-ignore", "-q", "--", rel_path]).is_ok()
+}
+
+/// 扫描仓库未推送改动（排除已推送提交），过滤敏感/忽略/二进制/生成物，并在选中文件上执行密钥扫描与 64 KiB 上限门禁。
+pub fn prepare_unpushed_patch(
+    repo: &Path,
+    selected_paths: Option<&[String]>,
+) -> Result<UnpushedPatchPreview, String> {
+    if !repo.is_dir() || !git::is_repo(repo) {
+        return Err("当前目录不是有效的 Git 仓库，无法扫描未推送改动".into());
+    }
+    let Some(base_commit) = resolve_unpushed_base(repo) else {
+        return Err("当前仓库尚无有效基线提交，无法构建未推送 Patch".into());
+    };
+    let stats = git::diff_stat(repo, &base_commit).map_err(|e| e.to_string())?;
+    if stats.is_empty() {
+        return Ok(UnpushedPatchPreview {
+            has_unpushed: false,
+            base_commit: Some(base_commit),
+            files: Vec::new(),
+            total_selected_bytes: 0,
+            max_bytes: MAX_PATCH_ATTACHMENT_BYTES,
+            blocked_reasons: Vec::new(),
+            sha256: None,
+            patch_text: None,
+        });
+    }
+
+    let explicit_set: Option<std::collections::HashSet<String>> = selected_paths.map(|list| {
+        list.iter()
+            .filter_map(|p| sanitize_safe_rel_path(p))
+            .collect()
+    });
+
+    let mut files = Vec::with_capacity(stats.len());
+    let mut blocked_reasons = Vec::new();
+    let mut patch_parts = Vec::new();
+    let mut total_selected_bytes = 0usize;
+
+    for f in &stats {
+        let Some(safe_path) = sanitize_safe_rel_path(&f.path) else {
+            continue;
+        };
+        let excluded_reason = if is_sensitive_path(&safe_path) {
+            Some("敏感凭据/私钥文件（禁止上传）".to_string())
+        } else if f.binary {
+            Some("二进制文件（禁止上传）".to_string())
+        } else if is_generated_or_artifact_path(&safe_path) {
+            Some("锁文件或构建生成物（已排除）".to_string())
+        } else if is_git_ignored(repo, &safe_path) {
+            Some("命中 .gitignore 忽略规则（已排除）".to_string())
+        } else {
+            None
+        };
+
+        let wants_select = match &explicit_set {
+            Some(set) => set.contains(&safe_path),
+            None => excluded_reason.is_none(),
+        };
+
+        if wants_select && let Some(ref reason) = excluded_reason {
+            blocked_reasons.push(format!("{safe_path}：{reason}"));
+            files.push(UnpushedPatchCandidate {
+                path: safe_path,
+                status: f.status.clone(),
+                additions: f.additions,
+                deletions: f.deletions,
+                bytes: 0,
+                binary: f.binary,
+                excluded_reason,
+                selected: false,
+            });
+            continue;
+        }
+
+        let mut file_bytes = 0usize;
+        if excluded_reason.is_none()
+            && let Ok(diff_body) = git::diff_file(repo, &base_commit, &safe_path)
+        {
+            file_bytes = diff_body.len();
+            if wants_select && !diff_body.trim().is_empty() {
+                if let Some(secret_kind) = detect_secret_in_text(&diff_body) {
+                    blocked_reasons.push(format!("{safe_path}：检测到疑似敏感信息（{secret_kind}），已拒发"));
+                } else {
+                    total_selected_bytes += file_bytes + 1;
+                    patch_parts.push(diff_body);
+                }
+            }
+        }
+
+        files.push(UnpushedPatchCandidate {
+            path: safe_path,
+            status: f.status.clone(),
+            additions: f.additions,
+            deletions: f.deletions,
+            bytes: file_bytes,
+            binary: f.binary,
+            excluded_reason,
+            selected: wants_select,
+        });
+    }
+
+    if total_selected_bytes > MAX_PATCH_ATTACHMENT_BYTES {
+        blocked_reasons.push(format!(
+            "已选未推送 Patch 体积为 {total_selected_bytes} 字节，超过上限 {MAX_PATCH_ATTACHMENT_BYTES} 字节（64 KiB），请精简勾选文件或直接推送分支"
+        ));
+    }
+
+    let (patch_text, sha256) = if blocked_reasons.is_empty() && !patch_parts.is_empty() {
+        let combined = patch_parts.join("\n");
+        let digest = hex::encode(Sha256::digest(combined.as_bytes()));
+        (Some(combined), Some(digest))
+    } else {
+        (None, None)
+    };
+
+    Ok(UnpushedPatchPreview {
+        has_unpushed: true,
+        base_commit: Some(base_commit),
+        files,
+        total_selected_bytes,
+        max_bytes: MAX_PATCH_ATTACHMENT_BYTES,
+        blocked_reasons,
+        sha256,
+        patch_text,
+    })
+}
+
+/// P3：接收端只读校验与预览结果（核基线 + SHA-256，绝不自动应用或送入模型）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VerifiedPatchPreview {
+    pub valid_digest: bool,
+    pub base_reachable: bool,
+    pub base_commit: String,
+    pub size_bytes: usize,
+    pub files: Vec<String>,
+    pub line_count: usize,
+    pub warning: Option<String>,
+}
+
+pub fn verify_patch_preview(
+    repo: Option<&Path>,
+    patch_ref: &CapsulePatchRef,
+    patch_text: &str,
+) -> Result<VerifiedPatchPreview, String> {
+    let actual_digest = hex::encode(Sha256::digest(patch_text.as_bytes()));
+    if !actual_digest.eq_ignore_ascii_case(&patch_ref.sha256) {
+        return Err("Patch 附件 SHA-256 校验失败，内容可能已损坏或被篡改，已拒绝预览".into());
+    }
+    if patch_text.len() > MAX_PATCH_ATTACHMENT_BYTES {
+        return Err("Patch 附件体积超过 64 KiB 上限，已拒绝预览".into());
+    }
+    if let Some(kind) = detect_secret_in_text(patch_text) {
+        return Err(format!("Patch 附件命中安全拦截（{kind}），已拒绝预览"));
+    }
+    let base_reachable = repo
+        .filter(|p| p.is_dir() && git::is_repo(p))
+        .is_some_and(|p| {
+            git::run(p, &["rev-parse", "--verify", &format!("{}^{{commit}}", patch_ref.base_commit)]).is_ok()
+        });
+    let mut files = Vec::new();
+    for line in patch_text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/")
+            && let Some((_, b_part)) = rest.split_once(" b/")
+            && let Some(safe) = sanitize_safe_rel_path(b_part)
+            && !files.contains(&safe)
+        {
+            files.push(safe);
+        }
+    }
+    if files.is_empty() {
+        files.clone_from(&patch_ref.files);
+    }
+    let warning = if !base_reachable {
+        Some(format!(
+            "本机暂未找到基线提交 {}，以下仅供只读审阅（不会自动应用，也不送入模型）",
+            short_ref(&patch_ref.base_commit, 8)
+        ))
+    } else {
+        None
+    };
+    Ok(VerifiedPatchPreview {
+        valid_digest: true,
+        base_reachable,
+        base_commit: patch_ref.base_commit.clone(),
+        size_bytes: patch_text.len(),
+        files,
+        line_count: patch_text.lines().count(),
+        warning,
+    })
+}
+
+/// P4：任务所有者按需分页读取本机完整结果全文（避免回写胶囊时复制整份正文）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskResultPage {
+    pub task_id: String,
+    pub turn_id: Option<String>,
+    pub start_char: usize,
+    pub end_char: usize,
+    pub total_chars: usize,
+    pub has_more: bool,
+    pub next_start_char: Option<usize>,
+    pub text: String,
+}
+
+pub fn read_task_result_page(
+    store: &Store,
+    task_id: &str,
+    turn_id: Option<&str>,
+    start_char: usize,
+    max_chars: usize,
+) -> Result<TaskResultPage, String> {
+    let detail = store.task_detail(task_id).map_err(|e| e.to_string())?;
+    let target_item = detail
+        .items
+        .iter()
+        .rev()
+        .find(|i| {
+            i.kind == ItemKind::AgentMessage
+                && turn_id.is_none_or(|tid| i.turn_id == tid)
+                && i.payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| "该任务暂无可读取的完整结果".to_string())?;
+    let full = target_item
+        .payload
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let chars: Vec<char> = full.chars().collect();
+    let total_chars = chars.len();
+    let limit = max_chars.clamp(200, 16_000);
+    let start = start_char.min(total_chars);
+    let end = (start + limit).min(total_chars);
+    let slice: String = chars[start..end].iter().collect();
+    let has_more = end < total_chars;
+    Ok(TaskResultPage {
+        task_id: detail.task.id,
+        turn_id: Some(target_item.turn_id.clone()),
+        start_char: start,
+        end_char: end,
+        total_chars,
+        has_more,
+        next_start_char: has_more.then_some(end),
+        text: slice,
+    })
 }
 
 fn short_ref(rev: &str, len: usize) -> String {
     rev.trim().chars().take(len).collect()
 }
 
-/// 判断恢复现场时是否可省略内联 Diff 摘要（精确命中提交且发送端工作区无未提交改动）。
+/// 判断恢复现场时是否可省略内联 Diff 摘要（v2 默认不预塞内联 Diff；旧版 v1 精确命中且干净时同样省略）。
 pub fn should_omit_inline_diff(ctx: Option<&CapsuleContext>, plan: Option<&RestorePlan>) -> bool {
+    if ctx.is_some_and(|c| c.version >= CAPSULE_CONTEXT_VERSION && !c.code_pointers.is_empty()) {
+        return true;
+    }
     plan.is_some_and(|p| p.exact_commit)
         && ctx.and_then(|c| c.git.as_ref()).is_some_and(|g| !g.dirty)
 }
 
-/// 生成供接收方一键派活的完整结构化续接提示词。
+/// 生成供接收方一键派活的瘦身结构化续接提示词。
 ///
-/// TS-06 节流策略：
-/// - 仅预塞交接摘要 + 改动文件清单；当接收端已精确命中原提交且发送端无未提交改动时，
-///   不预塞内联 Diff 正文，改为指引 Agent 按需分页调用 `read_incremental_diff`（或 `git diff`）。
-/// - 当发送端含未提交改动或接收端未精确命中原提交时，仍保留限长 Diff 摘要以免丢失现场。
+/// 瘦身策略：
+/// - 仅预塞短结论、目标环境与代码指针（仓/分支/提交/≤20 关键文件）；
+/// - 绝不预塞提交历史串、完整任务结果全文或未推送 Patch 正文；
+/// - 引导 Agent 按需分页调用 `read_incremental_diff`（或本地只读 `git diff`）取证。
 pub fn build_restore_prompt(
     capsule_no: i64,
     title: &str,
@@ -448,6 +1083,7 @@ pub fn build_restore_prompt(
     ctx: Option<&CapsuleContext>,
     plan: Option<&RestorePlan>,
 ) -> String {
+    let projected = ctx.map(|c| c.project_for_read(false));
     let mut out = String::new();
     out.push_str(&format!("请接续处理来自 {from_name} 的协作胶囊 #H-{capsule_no}：{title}\n"));
 
@@ -465,141 +1101,140 @@ pub fn build_restore_prompt(
 
     let omit_inline_diff = should_omit_inline_diff(ctx, plan);
 
-    if let Some(c) = ctx {
-        let mut meta = Vec::new();
-        if let Some(proj) = &c.project {
-            meta.push(format!("项目：{}", proj.name));
-        }
-        if let Some(g) = &c.git {
-            if let Some(b) = &g.branch {
-                meta.push(format!("原分支：{b}"));
+    if let Some(c) = projected.as_ref() {
+        if let Some(concl) = &c.conclusion {
+            out.push_str("\n## 结论与目标\n");
+            if !concl.summary.is_empty() {
+                out.push_str(&format!("- 结论：{}\n", concl.summary));
             }
-            if let Some(h) = &g.head_commit {
-                meta.push(format!("提交：{}", short_ref(h, 8)));
+            if let Some(imp) = &concl.impact {
+                out.push_str(&format!("- 影响：{imp}\n"));
             }
-            if let Some(b) = &g.base_commit
-                && Some(b.as_str()) != g.head_commit.as_deref()
-            {
-                meta.push(format!("Diff 基线：{}", short_ref(b, 8)));
+            if let Some(next) = &concl.next_step {
+                out.push_str(&format!("- 下一步：{next}\n"));
             }
-            if g.dirty {
-                meta.push(format!("发件端工作区有未提交改动（暂存 {} / 未暂存 {} / 未跟踪 {}）", g.staged, g.unstaged, g.untracked));
+            if let Some(vs) = &concl.verification_status {
+                out.push_str(&format!("- 验证状态：{vs}\n"));
             }
-        }
-        if !meta.is_empty() {
-            out.push_str("\n## 来源现场\n");
-            for line in meta {
-                out.push_str(&format!("- {line}\n"));
-            }
-        }
-
-        if let Some(t) = &c.task {
-            out.push_str("\n## 原任务上下文\n");
-            out.push_str(&format!("- 任务标题：{}\n", t.title));
-            if let Some(st) = &t.status {
-                out.push_str(&format!("- 原状态：{st}（共 {} 轮）\n", t.turns));
-            }
-            if let Some(goal) = &t.goal {
-                out.push_str(&format!("\n### 原任务目标\n{goal}\n"));
-            }
-            if let Some(last_p) = &t.last_prompt {
-                out.push_str(&format!("\n### 最近补充指令\n{last_p}\n"));
-            }
-            if let Some(sum) = &t.last_summary {
-                out.push_str(&format!("\n### 最近进展摘要\n{sum}\n"));
-            }
-            if !t.plan.is_empty() {
-                out.push_str("\n### 待办计划\n");
-                for step in &t.plan {
-                    let mark = match step.status.as_str() {
-                        "completed" => "[x]",
-                        "inProgress" => "[-]",
-                        _ => "[ ]",
-                    };
-                    out.push_str(&format!("- {mark} {}\n", step.step));
+            if !concl.acceptance.is_empty() {
+                out.push_str("\n### 验收要点\n");
+                for ac in &concl.acceptance {
+                    out.push_str(&format!("- {ac}\n"));
                 }
             }
-            if let Some(fail) = &t.failure {
-                out.push_str(&format!("\n### 上次中断/失败信息\n{fail}\n"));
-            }
         }
 
-        if let Some(g) = &c.git
-            && !g.recent_commits.is_empty()
-        {
-            out.push_str("\n## 最近提交\n");
-            for cm in &g.recent_commits {
-                out.push_str(&format!("- `{}` {}（{}）\n", cm.short, cm.subject, cm.author));
+        if !c.env_evidences.is_empty() {
+            out.push_str("\n## 环境证据\n");
+            for ev in &c.env_evidences {
+                let ver = ev
+                    .deployed_version
+                    .as_deref()
+                    .or(ev.deployed_commit.as_deref().map(|h| &h[..h.len().min(8)]))
+                    .unwrap_or("未知");
+                out.push_str(&format!(
+                    "- 目标环境：{} · provider={} · 部署={} · 状态={}\n",
+                    ev.environment, ev.provider, ver, ev.evidence_status
+                ));
             }
+            if c.env_evidences.len() > 1 {
+                let cmp = compare_env_evidences(&c.env_evidences);
+                out.push_str(&format!("- 跨环境对照：{}\n", cmp.summary));
+            }
+        } else if let Some(env) = &c.environment {
+            out.push_str(&format!("\n## 目标环境\n- 目标环境：{env}（部署证据待核验）\n"));
         }
 
-        if let Some(d) = &c.diff
-            && d.total_files > 0
-        {
-            out.push_str(&format!("\n## 改动文件清单（共 {} 个文件，+{} / -{}）\n", d.total_files, d.additions, d.deletions));
-            for f in d.files.iter().take(40) {
-                if f.binary {
-                    out.push_str(&format!("- `[{}]` `{}`（二进制）\n", f.status, f.path));
-                } else {
-                    out.push_str(&format!("- `[{}]` `{}` (+{} / -{})\n", f.status, f.path, f.additions, f.deletions));
+        if !c.code_pointers.is_empty() {
+            out.push_str("\n## 代码指针\n");
+            for cp in &c.code_pointers {
+                let mut parts = Vec::new();
+                if !cp.repo_id.is_empty() {
+                    parts.push(cp.repo_id.clone());
+                }
+                if let Some(b) = &cp.branch {
+                    parts.push(format!("分支 `{b}`"));
+                }
+                if !cp.commit.is_empty() {
+                    parts.push(format!("提交 `{}`", short_ref(&cp.commit, 12)));
+                }
+                if let Some(bc) = &cp.base_commit
+                    && bc != &cp.commit
+                {
+                    parts.push(format!("Diff 基线 `{}`", short_ref(bc, 12)));
+                }
+                if cp.pushed == Some(false) {
+                    parts.push("仅本机未推送".into());
+                }
+                out.push_str(&format!("- {}\n", parts.join(" · ")));
+                if !cp.files.is_empty() {
+                    out.push_str(&format!("\n### 改动文件清单（共 {} 个文件）\n", cp.total_files));
+                    for f in &cp.files {
+                        let st = f.status.as_deref().unwrap_or("M");
+                        out.push_str(&format!("- `[{st}]` `{}`\n", f.path));
+                    }
+                    if cp.files_truncated || cp.total_files > cp.files.len() {
+                        let extra = cp.total_files.saturating_sub(cp.files.len());
+                        out.push_str(&format!("- …其余 {extra} 个文件已省略\n"));
+                    }
                 }
             }
-            if d.omitted_files > 0 || d.files.len() > 40 {
-                let extra = d.omitted_files + d.files.len().saturating_sub(40);
-                out.push_str(&format!("- …其余 {extra} 个文件已省略\n"));
-            }
-            if !d.skipped_sensitive.is_empty() {
-                out.push_str(&format!("- 注：已跳过敏感文件内容（{}）\n", d.skipped_sensitive.join("、")));
-            }
-
             let head_hint = c
-                .git
-                .as_ref()
-                .and_then(|g| g.head_commit.as_deref())
+                .code_pointers
+                .first()
+                .map(|p| p.commit.as_str())
+                .filter(|s| !s.is_empty())
                 .or_else(|| plan.and_then(|p| p.matched_commit.as_deref()))
                 .map(|h| short_ref(h, 12));
             let base_hint = c
-                .git
-                .as_ref()
-                .and_then(|g| g.base_commit.as_deref())
-                .filter(|b| Some(*b) != c.git.as_ref().and_then(|g| g.head_commit.as_deref()))
+                .code_pointers
+                .first()
+                .and_then(|p| p.base_commit.as_deref())
+                .filter(|b| Some(*b) != c.code_pointers.first().map(|p| p.commit.as_str()))
                 .map(|b| short_ref(b, 12));
-
             if omit_inline_diff {
                 let head_disp = head_hint.as_deref().unwrap_or("HEAD");
-                out.push_str(&format!(
-                    "- 增量 Diff 已按需延迟加载（工作区已精确命中提交 `{head_disp}` 且发送端无未提交改动）。\n"
-                ));
                 if let Some(ref b) = base_hint {
                     out.push_str(&format!(
-                        "- 如需查看具体改动，请按文件清单调用 `read_incremental_diff(base_ref=\"{b}\", head_ref=\"{head_disp}\", path=\"<文件路径>\")`（限大小分页；传 `stat_only=true` 可重查清单），或执行 `git diff {b}..{head_disp} -- <文件路径>`。\n"
+                        "- 如需查看具体改动，请按需调用 `read_incremental_diff(base_ref=\"{b}\", head_ref=\"{head_disp}\", path=\"<文件路径>\")`（限大小分页），或执行 `git diff {b}..{head_disp} -- <文件路径>`。\n"
                     ));
                 } else {
                     out.push_str(&format!(
-                        "- 如需查看提交差异，请按需调用 `read_incremental_diff(head_ref=\"{head_disp}\", path=\"<文件路径>\")`（限大小分页），或执行 `git show --stat {head_disp}`。\n"
-                    ));
-                }
-            } else if !d.summary.is_empty() {
-                let summary_len = d.summary.chars().count();
-                let snippet: String = d.summary.chars().take(PROMPT_DIFF_SUMMARY_CHARS).collect();
-                out.push_str("\n### Diff 摘要\n```diff\n");
-                out.push_str(&snippet);
-                if summary_len > PROMPT_DIFF_SUMMARY_CHARS || d.truncated {
-                    out.push_str("\n…（更多差异已省略）");
-                }
-                out.push_str("\n```\n");
-                if (summary_len > PROMPT_DIFF_SUMMARY_CHARS || d.truncated)
-                    && let (Some(b), Some(h)) = (base_hint.as_deref(), plan.and_then(|p| p.matched_commit.as_deref()).map(|m| short_ref(m, 12)))
-                {
-                    out.push_str(&format!(
-                        "- 已提交部分的其余增量差异可按需调用 `read_incremental_diff(base_ref=\"{b}\", head_ref=\"{h}\", path=\"<文件路径>\")` 分页拉取。\n"
+                        "- 如需查看提交差异，请按需调用 `read_incremental_diff(head_ref=\"{head_disp}\", path=\"<文件路径>\")`，或执行 `git show --stat {head_disp}`。\n"
                     ));
                 }
             }
         }
+
+        // 若存在未推送 Patch 附件，仅提示元数据指针，严禁将 patch 正文送入模型
+        if let Some(patch) = &c.patch_attachment {
+            out.push_str(&format!(
+                "\n## 未推送改动提示\n- 发件端附带加密临时 Patch 附件（ID `{}`，基线 `{}`，{} 个文件，{} 字节），仅供人工在工作台只读预览，未自动应用亦未注入模型。\n",
+                patch.attachment_id,
+                short_ref(&patch.base_commit, 8),
+                patch.file_count,
+                patch.size_bytes
+            ));
+        }
+
+        // 兼容旧版 v1 尚未命中精确提交时的降级 Diff 摘要（仅当老记录自带 diff.summary 且未省略）
+        if !omit_inline_diff
+            && let Some(raw_ctx) = ctx
+            && let Some(d) = &raw_ctx.diff
+            && !d.summary.is_empty()
+        {
+            let summary_len = d.summary.chars().count();
+            let snippet: String = d.summary.chars().take(PROMPT_DIFF_SUMMARY_CHARS).collect();
+            out.push_str("\n### Diff 摘要\n```diff\n");
+            out.push_str(&snippet);
+            if summary_len > PROMPT_DIFF_SUMMARY_CHARS || d.truncated {
+                out.push_str("\n…（更多差异已省略）");
+            }
+            out.push_str("\n```\n");
+        }
     }
 
-    out.push_str("\n请先核对当前工作区代码与上述交接现场，确认现状后继续推进并完成目标。");
+    out.push_str("\n请先核对当前工作区代码与上述交接指针，按需只读查看相关文件后继续推进并完成目标。");
     out
 }
 
@@ -998,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn collects_git_diff_and_skips_sensitive_files() {
+    fn collects_slim_v2_pointers_without_history_or_inline_diff_and_skips_sensitive() {
         let repo = init_repo();
         let p = repo.path();
         let base = git::head_commit(p).unwrap();
@@ -1007,7 +1642,7 @@ mod tests {
         git::run(p, &["add", "app.rs"]).unwrap();
         git::run(p, &["commit", "-qm", "feat: print hi"]).unwrap();
 
-        // 未提交的业务文件 + 敏感文件（绝不能把敏感文件内容采集进 diff.summary）
+        // 未提交的业务文件 + 敏感文件（v2 默认不采 diff 正文、不采提交历史，且跳过敏感文件）
         std::fs::write(p.join("helper.rs"), "pub fn help() -> i32 { 42 }\n").unwrap();
         std::fs::write(p.join(".env"), "API_TOKEN=changeme_super_secret\n").unwrap();
         std::fs::write(p.join("cert.pem"), "-----BEGIN PRIVATE KEY-----\nchangeme\n").unwrap();
@@ -1020,33 +1655,39 @@ mod tests {
             root: Some(p.to_path_buf()),
         };
         let mut ctx = collect_project_context(seed);
-        // 用任务基线重采一次，验证同时包含已提交与未提交变更
         let (g, d) = collect_git_and_diff(p, Some(&base), None);
         ctx.git = g;
         ctx.diff = d;
-        ctx.sanitize();
+        ctx.code_pointers.clear();
+        let _ = ctx.normalize_for_v2_write();
 
+        assert_eq!(ctx.version, CAPSULE_CONTEXT_VERSION);
         assert_eq!(ctx.project.as_ref().unwrap().remote_url.as_deref(), Some("https://example.org/org/demo.git"));
         let g = ctx.git.as_ref().unwrap();
         assert_eq!(g.branch.as_deref(), Some("main"));
         assert!(g.dirty);
-        assert_eq!(g.recent_commits.len(), 2);
-        assert_eq!(g.recent_commits[0].subject, "feat: print hi");
+        assert!(g.recent_commits.is_empty(), "v2 不应默认附带提交历史串");
 
         let d = ctx.diff.as_ref().unwrap();
         assert!(d.total_files >= 4);
-        assert!(d.summary.contains("println!"));
-        assert!(d.summary.contains("pub fn help"));
-        assert!(!d.summary.contains("changeme_super_secret"), "绝不读取 .env 内容");
-        assert!(!d.summary.contains("BEGIN PRIVATE KEY"), "绝不读取 pem 内容");
+        assert!(d.summary.is_empty(), "v2 不应默认附带内联 Diff 正文");
+        assert!(!d.has_summary);
         assert!(d.skipped_sensitive.iter().any(|s| s == ".env"));
         assert!(d.skipped_sensitive.iter().any(|s| s == "cert.pem"));
+
+        assert_eq!(ctx.code_pointers.len(), 1);
+        let cp = &ctx.code_pointers[0];
+        assert!(cp.files.iter().any(|f| f.path == "app.rs"));
+        assert!(cp.files.iter().any(|f| f.path == "helper.rs"));
+        assert!(!cp.files.iter().any(|f| f.path == ".env" || f.path == "cert.pem"));
+        assert!(ctx.ops_summary.is_some());
     }
 
     #[test]
-    fn prepare_restore_resolves_commit_branch_and_worktree_without_touching_main() {
+    fn prepare_restore_enforces_exact_sha_detects_branch_drift_and_repo_mismatch() {
         let repo = init_repo();
         let p = repo.path();
+        git::run(p, &["remote", "add", "origin", "https://example.org/org/demo.git"]).unwrap();
         git::create_branch(p, "feat/capsule", None).unwrap();
         git::checkout(p, "feat/capsule").unwrap();
         std::fs::write(p.join("app.rs"), "fn main() { /* capsule */ }\n").unwrap();
@@ -1059,6 +1700,8 @@ mod tests {
 
         let plan = prepare_restore(p, Some("feat/capsule"), Some(&feat_head), false);
         assert!(plan.exact_commit);
+        assert!(plan.reachable);
+        assert!(!plan.branch_drifted);
         assert_eq!(plan.matched_commit.as_deref(), Some(feat_head.as_str()));
 
         // 基于 matched_ref 创建隔离 worktree，不干扰接收方主检出
@@ -1069,11 +1712,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p.join("local-wip.txt")).unwrap(), "do not touch\n");
         assert_eq!(git::current_branch(p).as_deref(), Some("main"));
 
-        // 未推送分支优雅回退
-        let missing = prepare_restore(p, Some("unpushed/xyz"), Some("0000000000000000000000000000000000000000"), false);
-        assert!(missing.matched_ref.is_none());
-        assert!(!missing.exact_commit);
-        assert!(missing.note.contains("unpushed/xyz"));
+        // 分支漂移（分支 feat/capsule 存在但目标 SHA 不存在）：严禁静默替换分支头
+        let drifted = prepare_restore(p, Some("feat/capsule"), Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"), false);
+        assert!(drifted.matched_ref.is_none());
+        assert!(!drifted.exact_commit);
+        assert!(!drifted.reachable);
+        assert!(drifted.branch_drifted);
+        assert!(drifted.note.contains("分支漂移") || drifted.note.contains("静默替换"), "{}", drifted.note);
+
+        // 同名异仓远端校验拦截
+        let mismatch = prepare_restore_strict(
+            p,
+            Some("https://example.org/other-org/demo.git"),
+            Some("feat/capsule"),
+            Some(&feat_head),
+            None,
+            false,
+        );
+        assert!(mismatch.repo_mismatch);
+        assert!(mismatch.matched_ref.is_none());
+        assert!(!mismatch.reachable);
 
         let prompt = build_restore_prompt(7, "继续修胶囊", "请补完单测", "Alice", None, Some(&plan));
         assert!(prompt.contains("#H-7"));
@@ -1082,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_from_task_collects_full_task_and_git_context() {
+    fn seed_from_task_produces_slim_v2_context_and_paginated_full_result() {
         let repo = init_repo();
         let p = repo.path();
         let base = git::head_commit(p).unwrap();
@@ -1103,35 +1761,39 @@ mod tests {
             .unwrap();
         let sid = detail.sessions[0].id.clone();
         store.set_session_workspace(&sid, &p.to_string_lossy(), Some("main"), Some(&base)).unwrap();
-        let t1 = store.start_turn(&sid, TurnIntent::Start, "请实现胶囊结构化现场").unwrap();
+        let t1 = store.start_turn(&sid, TurnIntent::Start, "目标环境：test\n请实现胶囊结构化现场").unwrap();
+        let full_result = format!(
+            "已完成后端接口，待补前端卡片。\n```diff\n+smuggled_patch_line\n```\n{}",
+            "详细排查过程与测试输出。".repeat(80)
+        );
         store
-            .append_item(&t1.id, ItemKind::AgentMessage, None, &serde_json::json!({"text": "已完成后端接口，待补前端卡片"}))
-            .unwrap();
-        store
-            .append_item(
-                &t1.id,
-                ItemKind::Todo,
-                None,
-                &serde_json::json!({"type": "planSnapshot", "plan": [{"step": "后端接口", "status": "completed"}, {"step": "前端卡片", "status": "inProgress"}]}),
-            )
+            .append_item(&t1.id, ItemKind::AgentMessage, None, &serde_json::json!({"text": full_result}))
             .unwrap();
 
         let seed = seed_from_task(&store, &detail.task.id).unwrap();
         let ctx = collect_task_context(seed);
+        assert_eq!(ctx.version, CAPSULE_CONTEXT_VERSION);
         assert_eq!(ctx.project.as_ref().unwrap().name, "devpulse");
         assert_eq!(ctx.project.as_ref().unwrap().remote_url.as_deref(), Some("https://example.org/org/devpulse.git"));
-        let task = ctx.task.as_ref().unwrap();
-        assert_eq!(task.title, "实现结构化胶囊");
-        assert_eq!(task.turns, 1);
-        assert_eq!(task.goal.as_deref(), Some("请实现胶囊结构化现场"));
-        assert_eq!(task.last_summary.as_deref(), Some("已完成后端接口，待补前端卡片"));
-        assert_eq!(task.plan.len(), 2);
-        assert_eq!(ctx.diff.as_ref().unwrap().total_files, 1);
-        assert!(ctx.diff.as_ref().unwrap().summary.contains("v2"));
+        assert_eq!(ctx.environment.as_deref(), Some("test"));
+        assert_eq!(ctx.code_pointers.len(), 1);
+        assert!(ctx.diff.as_ref().is_none_or(|d| d.summary.is_empty()));
+        assert!(ctx.result_ref.as_ref().unwrap().has_full_result);
+        assert_eq!(ctx.result_ref.as_ref().unwrap().run_id, detail.task.id);
+        assert!(!ctx.result_ref.as_ref().unwrap().summary.contains("smuggled_patch_line"));
+        assert!(ctx.result_ref.as_ref().unwrap().summary.chars().count() <= MAX_CONCLUSION_CHARS + 2);
+
+        // 任务所有者按需分页读取完整结果原文
+        let page1 = read_task_result_page(&store, &detail.task.id, None, 0, 300).unwrap();
+        assert!(page1.has_more);
+        assert_eq!(page1.total_chars, full_result.chars().count());
+        assert!(page1.text.contains("已完成后端接口"));
+        let page2 = read_task_result_page(&store, &detail.task.id, None, page1.next_start_char.unwrap(), 300).unwrap();
+        assert!(!page2.text.is_empty());
     }
 
     #[test]
-    fn restore_prompt_omits_inline_diff_on_exact_clean_commit_and_keeps_manifest() {
+    fn restore_prompt_uses_v2_pointers_and_legacy_v1_fallback() {
         let repo = init_repo();
         let p = repo.path();
         let base = git::head_commit(p).unwrap();
@@ -1149,80 +1811,164 @@ mod tests {
             project: Some(CapsuleProject { name: "demo".into(), remote_url: None }),
             git: g,
             diff: d,
-            task: None,
+            ..Default::default()
         };
-        ctx.sanitize();
-        assert!(!ctx.git.as_ref().unwrap().dirty);
-        assert!(ctx.diff.as_ref().unwrap().summary.contains("unique_diff_marker_ts06"));
+        let _ = ctx.normalize_for_v2_write();
 
-        let plan = prepare_restore(p, Some("feat/ts06"), Some(&feat_head), false);
+        let plan = prepare_restore_with_context(p, Some(&ctx), false);
         assert!(plan.exact_commit);
         assert!(should_omit_inline_diff(Some(&ctx), Some(&plan)));
 
         let prompt = build_restore_prompt(12, "验证 TS-06", "请审阅改动", "Alice", Some(&ctx), Some(&plan));
-        // 保留摘要与改动文件清单
         assert!(prompt.contains("改动文件清单"), "{prompt}");
         assert!(prompt.contains("`app.rs`"), "{prompt}");
         assert!(prompt.contains("`extra.rs`"), "{prompt}");
         assert!(prompt.contains("Diff 基线"), "{prompt}");
-        // 不再预塞内联 Diff 正文
-        assert!(!prompt.contains("### Diff 摘要"), "精确命中且干净时不应附带 Diff 摘要: {prompt}");
-        assert!(!prompt.contains("```diff"), "精确命中且干净时不应预塞 diff 代码块: {prompt}");
-        assert!(!prompt.contains("unique_diff_marker_ts06"), "不应泄露内联 Diff 正文: {prompt}");
-        // 附带按需拉取增量 Diff 指引
+        assert!(!prompt.contains("### Diff 摘要"), "{prompt}");
+        assert!(!prompt.contains("```diff"), "{prompt}");
+        assert!(!prompt.contains("unique_diff_marker_ts06"), "{prompt}");
         assert!(prompt.contains("read_incremental_diff("), "{prompt}");
         assert!(prompt.contains(&base[..12]), "{prompt}");
         assert!(prompt.contains(&feat_head[..12]), "{prompt}");
+
+        // 旧版 v1 含内联 diff.summary 且未命中精确提交时，保留兼容降级视图
+        let legacy_v1 = CapsuleContext {
+            version: CAPSULE_CONTEXT_V1,
+            project: None,
+            git: Some(CapsuleGit {
+                branch: Some("feat/unpushed".into()),
+                head_commit: Some("0000000000000000000000000000000000000000".into()),
+                dirty: true,
+                ..Default::default()
+            }),
+            diff: Some(CapsuleDiff {
+                total_files: 1,
+                additions: 1,
+                deletions: 0,
+                summary: "+legacy_v1_marker".into(),
+                has_summary: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let miss_plan = prepare_restore(p, Some("feat/unpushed"), Some("0000000000000000000000000000000000000000"), false);
+        assert!(!should_omit_inline_diff(Some(&legacy_v1), Some(&miss_plan)));
+        let legacy_prompt = build_restore_prompt(13, "旧版胶囊", "", "Bob", Some(&legacy_v1), Some(&miss_plan));
+        assert!(legacy_prompt.contains("legacy_v1_marker"), "{legacy_prompt}");
     }
 
     #[test]
-    fn restore_prompt_keeps_diff_summary_when_dirty_or_commit_not_exact() {
+    fn unpushed_patch_excludes_pushed_commits_rejects_secrets_and_verifies_receiver() {
+        // 搭建 bare 远端 + 本地克隆，验证混合（已推送 + 未推送）仅含未推送部分
+        let bare = TempDir::new();
+        git::run(bare.path(), &["init", "--bare", "-q", "-b", "main"]).unwrap();
+
         let repo = init_repo();
         let p = repo.path();
-        let base = git::head_commit(p).unwrap();
+        git::run(p, &["remote", "add", "origin", &bare.path().to_string_lossy()]).unwrap();
+        git::run(p, &["push", "-q", "-u", "origin", "main"]).unwrap();
 
-        std::fs::write(p.join("app.rs"), "fn main() { println!(\"committed_marker\"); }\n").unwrap();
-        git::commit_all(p, "feat: committed").unwrap();
-        let committed_head = git::head_commit(p).unwrap();
+        // 已推送提交（绝不应进入未推送 patch）
+        std::fs::write(p.join("pushed.rs"), "pub fn already_pushed_marker() {}\n").unwrap();
+        git::commit_all(p, "feat: pushed work").unwrap();
+        git::run(p, &["push", "-q", "origin", "main"]).unwrap();
+        let pushed_sha = git::head_commit(p).unwrap();
 
-        // 1) 未命中精确提交（如对方未推送）但发送端干净 -> 仍附现有 Diff 摘要
-        let (g_clean, d_clean) = collect_git_and_diff(p, Some(&base), Some("feat/unpushed"));
-        let ctx_clean = CapsuleContext {
-            version: CAPSULE_CONTEXT_VERSION,
-            project: None,
-            git: g_clean,
-            diff: d_clean,
-            task: None,
+        // 未推送提交 + 工作区改动 + 敏感文件 + 锁文件
+        std::fs::write(p.join("unpushed.rs"), "pub fn only_unpushed_marker() -> i32 { 7 }\n").unwrap();
+        git::commit_all(p, "feat: local unpushed").unwrap();
+        std::fs::write(p.join(".env"), "API_KEY=ghp_1234567890abcdef1234\n").unwrap();
+        std::fs::write(p.join("Cargo.lock"), "# lockfile\n").unwrap();
+
+        let preview = prepare_unpushed_patch(p, Some(&["unpushed.rs".into()])).unwrap();
+        assert!(preview.has_unpushed);
+        assert_eq!(preview.base_commit.as_deref(), Some(pushed_sha.as_str()));
+        assert!(preview.blocked_reasons.is_empty(), "{:?}", preview.blocked_reasons);
+        let patch = preview.patch_text.as_deref().unwrap();
+        assert!(patch.contains("only_unpushed_marker"));
+        assert!(!patch.contains("already_pushed_marker"), "已推送提交绝不能混入 patch");
+        assert!(!patch.contains("ghp_1234567890abcdef1234"));
+
+        // 接收端校验 SHA-256 与基线可达性
+        let pref = CapsulePatchRef {
+            attachment_id: "att-1".into(),
+            base_commit: pushed_sha.clone(),
+            file_count: 1,
+            files: vec!["unpushed.rs".into()],
+            size_bytes: patch.len(),
+            sha256: preview.sha256.clone().unwrap(),
+            expires_at: devpulse_core::ids::now_ms() + 3600_000,
         };
-        let miss_plan = prepare_restore(p, Some("feat/unpushed"), Some("0000000000000000000000000000000000000000"), false);
-        assert!(!miss_plan.exact_commit);
-        assert!(!should_omit_inline_diff(Some(&ctx_clean), Some(&miss_plan)));
-        let prompt_miss = build_restore_prompt(13, "未推送分支", "", "Bob", Some(&ctx_clean), Some(&miss_plan));
-        assert!(prompt_miss.contains("### Diff 摘要"), "{prompt_miss}");
-        assert!(prompt_miss.contains("committed_marker"), "{prompt_miss}");
+        let verified = verify_patch_preview(Some(p), &pref, patch).unwrap();
+        assert!(verified.valid_digest);
+        assert!(verified.base_reachable);
+        assert_eq!(verified.files, vec!["unpushed.rs".to_string()]);
+        // 篡改内容 SHA 校验失败
+        assert!(verify_patch_preview(Some(p), &pref, "tampered").is_err());
 
-        // 2) plan 为 None -> 仍附现有 Diff 摘要
-        assert!(!should_omit_inline_diff(Some(&ctx_clean), None));
-        let prompt_no_plan = build_restore_prompt(14, "无恢复计划", "", "Bob", Some(&ctx_clean), None);
-        assert!(prompt_no_plan.contains("### Diff 摘要"), "{prompt_no_plan}");
+        // 代码中硬编码密钥 -> 扫描失败拒发
+        std::fs::write(p.join("leak.rs"), "const TOKEN: &str = \"ghp_1234567890abcdef1234\";\n").unwrap();
+        let leaked = prepare_unpushed_patch(p, Some(&["leak.rs".into()])).unwrap();
+        assert!(!leaked.blocked_reasons.is_empty());
+        assert!(leaked.patch_text.is_none());
+    }
 
-        // 3) 精确命中提交但发送端有未提交改动 -> 仍附现有 Diff 摘要
-        std::fs::write(p.join("wip.rs"), "pub fn wip_marker() {}\n").unwrap();
-        let (g_dirty, d_dirty) = collect_git_and_diff(p, Some(&base), Some("main"));
-        let ctx_dirty = CapsuleContext {
-            version: CAPSULE_CONTEXT_VERSION,
-            project: None,
-            git: g_dirty,
-            diff: d_dirty,
-            task: None,
-        };
-        assert!(ctx_dirty.git.as_ref().unwrap().dirty);
-        let exact_plan = prepare_restore(p, Some("main"), Some(&committed_head), false);
-        assert!(exact_plan.exact_commit);
-        assert!(!should_omit_inline_diff(Some(&ctx_dirty), Some(&exact_plan)));
-        let prompt_dirty = build_restore_prompt(15, "含未提交改动", "", "Bob", Some(&ctx_dirty), Some(&exact_plan));
-        assert!(prompt_dirty.contains("### Diff 摘要"), "{prompt_dirty}");
-        assert!(prompt_dirty.contains("wip_marker"), "{prompt_dirty}");
+    #[test]
+    fn cross_env_comparison_handles_diff_same_missing_and_mock() {
+        let same = compare_env_evidences(&[
+            CapsuleEnvEvidence {
+                environment: "test".into(),
+                provider: "pds".into(),
+                deployed_commit: Some("abcdef1234567890".into()),
+                evidence_status: "verified".into(),
+                ..Default::default()
+            },
+            CapsuleEnvEvidence {
+                environment: "prod".into(),
+                provider: "pds".into(),
+                deployed_commit: Some("abcdef1234567890".into()),
+                evidence_status: "verified".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(same.status, "same_commit");
+        assert!(same.summary.contains("配置"));
+
+        let diff = compare_env_evidences(&[
+            CapsuleEnvEvidence {
+                environment: "test".into(),
+                provider: "local".into(),
+                deployed_commit: Some("1111111111111111".into()),
+                evidence_status: "verified".into(),
+                ..Default::default()
+            },
+            CapsuleEnvEvidence {
+                environment: "prod".into(),
+                provider: "local".into(),
+                deployed_commit: Some("2222222222222222".into()),
+                evidence_status: "verified".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(diff.status, "different_commit");
+        assert!(diff.can_local_diff);
+
+        let missing = compare_env_evidences(&[CapsuleEnvEvidence {
+            environment: "test".into(),
+            provider: "local".into(),
+            deployed_commit: Some("1111111111111111".into()),
+            evidence_status: "verified".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(missing.status, "incomplete");
+
+        let mock = compare_env_evidences(&[CapsuleEnvEvidence {
+            environment: "test".into(),
+            provider: "mock".into(),
+            evidence_status: "mock".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(mock.status, "mock_present");
     }
 
     #[test]
