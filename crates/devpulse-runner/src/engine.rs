@@ -1313,6 +1313,25 @@ impl Engine {
         out
     }
 
+    /// 按当前执行 Agent 与模型拼装完整派活指令，内置该 Agent 对应的 `Co-authored-by` 提交署名约束。
+    pub fn instructions_for_agent(
+        &self,
+        project_id: Option<&str>,
+        agent_cfg: Option<&AgentConfig>,
+        model: Option<&str>,
+    ) -> String {
+        let mut out = self.instructions_for(project_id);
+        if let Some(cfg) = agent_cfg {
+            let resolved = coauthor::resolve(&lock(&self.store), &cfg.id, model, Some(&cfg.name));
+            out.push_str(&format!(
+                "\n\n## 提交署名约束（当前执行 Agent）\n\
+                 - 当前执行 Agent 为「{}」；每次执行 `git commit` 时，必须在提交信息末尾空一行后附带以下署名尾行（如已有则不重复添加）：\n  `{}`",
+                resolved.display_name, resolved.trailer
+            ));
+        }
+        out
+    }
+
     async fn ensure_kb_mcp_url(&self, task: &Task, session: &Session, agent_cfg: &AgentConfig) -> Option<String> {
         if task.scratch || self.settings().knowledge_off {
             return None;
@@ -1365,6 +1384,7 @@ impl Engine {
         self: &Arc<Self>,
         session: &Session,
         agent_cfg: &AgentConfig,
+        model_hint: Option<&str>,
         fresh: bool,
         read_only: bool,
     ) -> Result<String> {
@@ -1420,7 +1440,7 @@ impl Engine {
             "cwd": cwd,
             "approvalPolicy": approval_policy,
             "sandbox": sandbox_mode,
-            "developerInstructions": self.instructions_for(project_id),
+            "developerInstructions": self.instructions_for_agent(project_id, Some(agent_cfg), model_hint),
             "serviceName": "devpulse",
         });
         let mut mcp_servers = serde_json::Map::new();
@@ -1668,7 +1688,17 @@ impl Engine {
             && lock(&self.store)
                 .session_last_turn_was_read_only(&session.id)
                 .unwrap_or(false);
-        let tid = self.ensure_thread(session, agent_cfg, fresh, read_only).await?;
+        let model_hint = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| agent_cfg.default_model.clone())
+            .or_else(|| self.settings().model);
+        let tid = self
+            .ensure_thread(session, agent_cfg, model_hint.as_deref(), fresh, read_only)
+            .await?;
         let (thread_was_read_only, kb_mcp_mounted, mcp_mounted) = {
             let rt = lock(&self.rt);
             rt.threads
@@ -1737,7 +1767,11 @@ impl Engine {
             0
         };
         let system_prompt_tokens =
-            knowledge::estimate_tokens(&self.instructions_for(project_id)) + phase_prompt_tok;
+            knowledge::estimate_tokens(&self.instructions_for_agent(
+                project_id,
+                Some(agent_cfg),
+                model.as_deref().or(model_hint.as_deref()),
+            )) + phase_prompt_tok;
         let kb_plan = if task.scratch {
             None
         } else {
@@ -1946,8 +1980,13 @@ impl Engine {
         } else {
             0
         };
+        let effective_model_hint = lock(&handle.model).clone().or_else(|| desired_model.clone());
         let system_prompt_tokens =
-            knowledge::estimate_tokens(&self.instructions_for(project_id)) + phase_prompt_tok;
+            knowledge::estimate_tokens(&self.instructions_for_agent(
+                project_id,
+                Some(agent_cfg),
+                effective_model_hint.as_deref(),
+            )) + phase_prompt_tok;
         let kb_mcp_mounted = self.ensure_kb_mcp_url(task, session, agent_cfg).await.is_some();
         let mut mcp_mounted = Vec::new();
         if kb_mcp_mounted {
@@ -1998,7 +2037,11 @@ impl Engine {
         // TS-02：首轮只注入稳定系统规范（不含只读禁令）；阶段说明随每回合用户消息发送
         if !handle.instructions_sent.swap(true, Ordering::SeqCst) {
             let project_id = if task.scratch { None } else { task.project_id.as_deref() };
-            let instr = self.instructions_for(project_id);
+            let instr = self.instructions_for_agent(
+                project_id,
+                Some(agent_cfg),
+                effective_model_hint.as_deref(),
+            );
             if !instr.trim().is_empty() {
                 full_text = format!("{instr}\n\n---\n\n{full_text}");
             }
@@ -2617,8 +2660,19 @@ impl Engine {
         } else {
             0
         };
+        let stream_model_hint = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| agent_cfg.default_model.clone());
         let system_prompt_tokens =
-            knowledge::estimate_tokens(&self.instructions_for(project_id)) + phase_prompt_tok;
+            knowledge::estimate_tokens(&self.instructions_for_agent(
+                project_id,
+                Some(agent_cfg),
+                stream_model_hint.as_deref(),
+            )) + phase_prompt_tok;
         let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
         let kb_plan = if task.scratch {
             None
@@ -2737,7 +2791,7 @@ impl Engine {
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
         // TS-02：仅首轮/新上下文注入稳定系统提示（不含只读禁令），绝不在后续续接时反复变更系统提示
         let system_append = if session.engine_thread_id.is_none() || fresh {
-            Some(self.instructions_for(project_id))
+            Some(self.instructions_for_agent(project_id, Some(agent_cfg), model.as_deref()))
         } else {
             None
         };
@@ -6346,6 +6400,44 @@ elif "MODE_RO_LIMIT" in prompt:
             .expect("超文件阈值完成时应追加 commit_split_hint");
         assert_eq!(hint3.payload["over_file_threshold"], true);
         assert_eq!(hint3.payload["cross_module"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_instructions_include_base_and_agent_specific_coauthor_trailer() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-coauthor-instr-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(|_| {}));
+
+        assert!(project::BASE_PROMPT.contains("Co-authored-by:"));
+        assert!(project::BASE_PROMPT.contains("@devpulse.local"));
+
+        let codex_cfg = AgentConfig::from_builtin(agents::builtin_spec("codex").unwrap(), true);
+        let codex_instr = engine.instructions_for_agent(None, Some(&codex_cfg), Some("gpt-5.4"));
+        assert!(codex_instr.contains("Co-authored-by: Codex / gpt-5.4 <noreply@openai.com>"));
+
+        let agy_cfg = AgentConfig::from_builtin(agents::builtin_spec("antigravity").unwrap(), true);
+        let agy_instr = engine.instructions_for_agent(None, Some(&agy_cfg), Some("gemini-4-neon-high"));
+        assert!(agy_instr.contains("Co-authored-by: Antigravity / Gemini Neon (High) <antigravity-neon@devpulse.local>"));
+
+        // 用户在设置页修改署名映射后，派活约束立即生效
+        engine
+            .coauthors_save(coauthor::CoAuthorEntry {
+                key: "opencode".into(),
+                agent_id: "opencode".into(),
+                model: None,
+                display_name: "OpenCode Studio".into(),
+                email: "opencode-team@devpulse.local".into(),
+                builtin: true,
+                customized: true,
+                note: "团队自定义".into(),
+            })
+            .unwrap();
+        let oc_cfg = AgentConfig::from_builtin(agents::builtin_spec("opencode").unwrap(), true);
+        let oc_instr = engine.instructions_for_agent(None, Some(&oc_cfg), None);
+        assert!(oc_instr.contains("Co-authored-by: OpenCode Studio <opencode-team@devpulse.local>"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
