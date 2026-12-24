@@ -943,15 +943,18 @@ fn task_kb_prefs_set(
     pinned: Vec<String>,
     excluded: Vec<String>,
     task_profile: Option<String>,
+    slot_overrides: Option<std::collections::BTreeMap<String, String>>,
 ) -> CmdResult<devpulse_runner::engine::TaskKbPrefs> {
     let parsed_profile = task_profile
         .as_deref()
         .filter(|s| !s.is_empty() && *s != "auto")
         .and_then(knowledge::TaskProfile::parse);
+    let existing = st.engine.task_kb_prefs_get(&task_id);
     let prefs = devpulse_runner::engine::TaskKbPrefs {
         pinned,
         excluded,
         task_profile: parsed_profile,
+        slot_overrides: slot_overrides.unwrap_or(existing.slot_overrides),
     };
     st.engine.task_kb_prefs_set(&task_id, &prefs).map_err(err)?;
     Ok(prefs)

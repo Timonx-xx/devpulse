@@ -8,6 +8,7 @@
 //! - **零凭据触碰**：所有 Agent 均复用用户本机官方 CLI 登录态，DevPulse 不读取、不转存凭据文件。
 
 pub mod acp;
+pub mod dedup;
 pub mod discovery_cache;
 pub mod mcp_merge;
 pub mod stream_cli;

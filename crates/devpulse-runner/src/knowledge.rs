@@ -3866,6 +3866,12 @@ pub struct InjectionContext {
     pub system_prompt_tokens: usize,
     /// 可选：Codex `thread/start` 返回的实际已加载 `instructionSources` 路径列表。
     pub codex_instruction_sources: Vec<String>,
+    /// 可选：已缓存的本机 Agent 原生上下文（规则、Skills、脱敏 MCP），用于全栈去重、原生税估算与六槽位仲裁。
+    pub native_context: Option<crate::agents::discovery_cache::ParsedNativeContext>,
+    /// 生效的规则裁决三档开关（默认 `TrustNative`）。
+    pub arbitration_mode: crate::agents::dedup::RuleArbitrationMode,
+    /// 显式槽位覆盖表（含账单「本次改用此项」单轮翻转与项目级 `granular` 设定）。
+    pub slot_overrides: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for InjectionContext {
@@ -3881,6 +3887,9 @@ impl Default for InjectionContext {
             mcp_mounted: Vec::new(),
             system_prompt_tokens: 0,
             codex_instruction_sources: Vec::new(),
+            native_context: None,
+            arbitration_mode: crate::agents::dedup::RuleArbitrationMode::TrustNative,
+            slot_overrides: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -3943,6 +3952,17 @@ pub struct KnowledgeManifest {
     pub native_dedup_saved_tokens: usize,
     #[serde(default)]
     pub l1_hit_paths: Vec<String>,
+    /// ARC-02：规则裁决模式、原生前缀税、去重与 6 槽位冲突裁决明细、会话停用扩展清单（零表迁移兼容）。
+    #[serde(default)]
+    pub arbitration_mode: crate::agents::dedup::RuleArbitrationMode,
+    #[serde(default)]
+    pub native_prefix_estimated_tokens: usize,
+    #[serde(default)]
+    pub native_tax: crate::agents::dedup::NativeTaxSummary,
+    #[serde(default)]
+    pub resolutions: Vec<crate::agents::dedup::RuleResolutionEntry>,
+    #[serde(default)]
+    pub disabled_native_extensions: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -4428,7 +4448,54 @@ pub fn build_layered_plan_with_context(
             false,
         ),
     };
-    let policy = resolve_tier_policy(effective_tier, task_profile, budget);
+    let mut policy = resolve_tier_policy(effective_tier, task_profile, budget);
+
+    // Carbon §6.1 & ARC-02：计算本机自带原生税、6 大冲突槽位裁决与自适应预算回压
+    let native_tax = ctx
+        .native_context
+        .as_ref()
+        .map(crate::agents::dedup::build_native_tax)
+        .unwrap_or_default();
+    let native_prefix_estimated_tokens = native_tax.total_tokens;
+    let mut resolutions = ctx
+        .native_context
+        .as_ref()
+        .map(|nc| {
+            crate::agents::dedup::arbitrate_six_slots(
+                nc,
+                ctx.arbitration_mode,
+                ctx.read_only,
+                &ctx.slot_overrides,
+                &mcp_mounted,
+            )
+        })
+        .unwrap_or_default();
+    let disabled_native_extensions: Vec<String> = ctx
+        .native_context
+        .as_ref()
+        .map(|nc| {
+            let mut list = Vec::new();
+            for sk in nc.profile.skills.iter().filter(|s| s.overridden && !s.effective_enabled) {
+                list.push(format!("skill:{}", sk.name));
+            }
+            for m in nc.profile.mcps.iter().filter(|m| m.overridden && !m.effective_enabled) {
+                list.push(format!("mcp:{}", m.name));
+            }
+            list.sort();
+            list.dedup();
+            list
+        })
+        .unwrap_or_default();
+
+    // 自适应回压：原生规则已非常详尽（≥2500 tok）且信任本机规则时，StandardEdit L0 规则预算自动收紧至 300 tok
+    if native_tax.rules_tokens >= 2_500
+        && ctx.arbitration_mode == crate::agents::dedup::RuleArbitrationMode::TrustNative
+        && task_profile == TaskProfile::StandardEdit
+        && !budget.customized
+        && policy.l0_cap > 300
+    {
+        policy.l0_cap = 300;
+    }
 
     if all.is_empty() {
         return KnowledgePlan {
@@ -4442,6 +4509,11 @@ pub fn build_layered_plan_with_context(
                 system_prompt_tokens: ctx.system_prompt_tokens,
                 mcp_mounted,
                 mcp_schema_tokens,
+                arbitration_mode: ctx.arbitration_mode,
+                native_prefix_estimated_tokens,
+                native_tax,
+                resolutions,
+                disabled_native_extensions,
                 ..Default::default()
             },
             rendered: String::new(),
@@ -4515,8 +4587,21 @@ pub fn build_layered_plan_with_context(
                         &e.body,
                         codex_srcs,
                     ) {
-                        NativeRuleCoverage::ExactOrFull { .. } => {
-                            native_dedup_saved_tokens += estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
+                        NativeRuleCoverage::ExactOrFull { native_source } => {
+                            let saved = estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
+                            native_dedup_saved_tokens += saved;
+                            resolutions.push(crate::agents::dedup::RuleResolutionEntry {
+                                slot: "rule_dedup".into(),
+                                kind: "dedup_skipped".into(),
+                                winner_layer: "P3_project".into(),
+                                winner_label: format!("本机原生规则 {native_source}"),
+                                winner_source_path: Some(native_source),
+                                overridden_label: format!("跳过重复项目规则 {}", e.path),
+                                overridden_source_path: Some(e.path.clone()),
+                                saved_tokens: saved,
+                                overridable: false,
+                                flipped: false,
+                            });
                             native_dedup_paths.push(e.path);
                             continue;
                         }
@@ -4524,13 +4609,25 @@ pub fn build_layered_plan_with_context(
                             mentioned_rule_pointers.push((native_source, e));
                             continue;
                         }
-                        NativeRuleCoverage::PartialOverlap { remaining_body, .. } => {
+                        NativeRuleCoverage::PartialOverlap { native_source, remaining_body, removed_sections } => {
                             let old_tok = estimate_tokens(&e.body);
                             let new_tok = estimate_tokens(&remaining_body);
                             let saved = old_tok.saturating_sub(new_tok);
                             if saved > 0 {
                                 native_dedup_saved_tokens += saved;
                                 native_dedup_paths.push(e.path.clone());
+                                resolutions.push(crate::agents::dedup::RuleResolutionEntry {
+                                    slot: "rule_dedup".into(),
+                                    kind: "dedup_skipped".into(),
+                                    winner_layer: "P3_project".into(),
+                                    winner_label: format!("本机原生规则 {native_source}"),
+                                    winner_source_path: Some(native_source),
+                                    overridden_label: format!("{} 剔除 {removed_sections} 个重复章节，仅补缺失章节", e.path),
+                                    overridden_source_path: Some(e.path.clone()),
+                                    saved_tokens: saved,
+                                    overridable: false,
+                                    flipped: false,
+                                });
                             }
                             e.body = remaining_body;
                         }
@@ -4547,6 +4644,29 @@ pub fn build_layered_plan_with_context(
 
         // L0: SOP（StandardEdit 允许最多 1 篇强命中正文；SmallEdit 降级 1 行路径指针；Locate/QA/Split 不注）
         if e.policy == POLICY_PRIORITY && e.category == "sop" {
+            // Carbon §3.2：原生已启用 SKILL.md ↔ L0 SOP 同源去重（跳过重复 SOP 全文预塞，省 400~800 tok）
+            if ctx.arbitration_mode != crate::agents::dedup::RuleArbitrationMode::DevpulseFirst
+                && let Some(ref nc) = ctx.native_context
+                && let Some((sk_name, sk_path)) =
+                    crate::agents::dedup::match_sop_covered_by_native_skill(&e.path, &e.body, nc)
+            {
+                let saved = estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
+                native_dedup_saved_tokens += saved;
+                native_dedup_paths.push(e.path.clone());
+                resolutions.push(crate::agents::dedup::RuleResolutionEntry {
+                    slot: "skill_sop_overlap".into(),
+                    kind: "dedup_skipped".into(),
+                    winner_layer: "P3_project".into(),
+                    winner_label: format!("原生 Skill `{sk_name}` 按需承载"),
+                    winner_source_path: Some(sk_path),
+                    overridden_label: format!("跳过重复操作规程 {}", e.path),
+                    overridden_source_path: Some(e.path),
+                    saved_tokens: saved,
+                    overridable: false,
+                    flipped: false,
+                });
+                continue;
+            }
             if foreign_scope || (!policy.allow_sop_full && !policy.sop_as_pointer) {
                 skipped_low_relevance += 1;
                 continue;
@@ -5078,6 +5198,11 @@ pub fn build_layered_plan_with_context(
             native_dedup_paths,
             native_dedup_saved_tokens,
             l1_hit_paths: Vec::new(),
+            arbitration_mode: ctx.arbitration_mode,
+            native_prefix_estimated_tokens,
+            native_tax,
+            resolutions,
+            disabled_native_extensions,
         },
         rendered,
         injected_paths,
@@ -5838,6 +5963,62 @@ mod layered_tests {
             NativeRuleCoverage::NotCovered
         );
         let _ = std::fs::remove_dir_all(&d5);
+    }
+
+    #[test]
+    fn skill_sop_dedup_skips_duplicate_sop_in_standard_edit_and_records_native_tax() {
+        let dir = std::env::temp_dir().join(format!("dp-kb-skillsop-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(dir.join(".agents/skills/smart-commit")).unwrap();
+        std::fs::create_dir_all(dir.join(".ai/sop")).unwrap();
+        let long_sop = (0..25)
+            .map(|i| format!("- 步骤 {i}：先运行 cargo test 验证构建再按 Conventional Commits 提交。\n"))
+            .collect::<String>();
+        std::fs::write(
+            dir.join(".agents/skills/smart-commit/SKILL.md"),
+            format!("---\nname: smart-commit\ndescription: 智能提交规范流程\n---\n# 智能提交\n{long_sop}"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".ai/sop/smart-commit.md"),
+            format!("---\ncategory: sop\ntags: [smart-commit, 提交]\n---\n# 智能提交操作规程\n{long_sop}"),
+        )
+        .unwrap();
+
+        let cache = crate::agents::discovery_cache::AgentProfileCache::new();
+        let ov = crate::agents::discovery_cache::AgentExtensionOverrides::default();
+        let native_ctx = cache.get_or_scan_with_home(
+            "codex",
+            crate::agents::DriverKind::CodexAppServer,
+            Some("p1"),
+            Some(&dir),
+            None,
+            &ov,
+            true,
+        );
+        let ctx = InjectionContext {
+            agent_id: "codex".into(),
+            agent_tier: ExplorerTier::NativeExplorer,
+            profile_override: Some(TaskProfile::StandardEdit),
+            kb_mcp_mounted: false,
+            native_context: Some(native_ctx),
+            ..Default::default()
+        };
+        let plan = build_layered_plan_with_context(
+            Some(&dir),
+            &[],
+            "按照 smart-commit 规范完成提交",
+            KnowledgeBudget::default(),
+            &ctx,
+            &[],
+            &[],
+            &HashSet::new(),
+        );
+        assert!(!plan.manifest.items.iter().any(|i| i.path == ".ai/sop/smart-commit.md"));
+        assert!(plan.manifest.native_dedup_saved_tokens >= 300, "应省下至少 300 tok，实际 {}", plan.manifest.native_dedup_saved_tokens);
+        assert!(plan.manifest.resolutions.iter().any(|r| r.slot == "skill_sop_overlap" && r.kind == "dedup_skipped"));
+        assert!(plan.manifest.native_tax.skills_count >= 1);
+        assert!(plan.manifest.native_prefix_estimated_tokens > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

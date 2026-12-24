@@ -202,6 +202,9 @@ pub struct EngineSettings {
     /// 行为熔断：单任务累计运行时长上限（分钟；超时仅提醒不强杀；默认 20，0 表示关闭）。
     #[serde(default = "default_task_timeout_mins")]
     pub task_timeout_mins: u32,
+    /// 规则冲突裁决默认档位：`trust_native`（默认信任本机）/ `devpulse_first` / `granular`。
+    #[serde(default)]
+    pub rule_arbitration_mode: agents::dedup::RuleArbitrationMode,
 }
 
 impl Default for EngineSettings {
@@ -225,6 +228,7 @@ impl Default for EngineSettings {
             readonly_wrap_up_calls: default_readonly_wrap_up_calls(),
             readonly_stop_calls: default_readonly_stop_calls(),
             task_timeout_mins: default_task_timeout_mins(),
+            rule_arbitration_mode: agents::dedup::RuleArbitrationMode::default(),
         }
     }
 }
@@ -238,6 +242,9 @@ pub struct TaskKbPrefs {
     pub excluded: Vec<String>,
     #[serde(default)]
     pub task_profile: Option<knowledge::TaskProfile>,
+    /// 本任务通过账单「本次改用此项」显式翻转的规则槽位（`slot -> "native" | "devpulse"`）。
+    #[serde(default)]
+    pub slot_overrides: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -270,6 +277,9 @@ pub struct DispatchInput {
     /// 可选：用户通过账单栏改档胶囊手动覆盖的任务档位（为空时走零 Token 自动识别）。
     #[serde(default)]
     pub task_profile: Option<knowledge::TaskProfile>,
+    /// 可选：用户通过账单栏「本次改用此项」显式翻转的规则槽位覆盖。
+    #[serde(default)]
+    pub slot_overrides: Option<BTreeMap<String, String>>,
 }
 
 impl From<String> for DispatchInput {
@@ -1909,8 +1919,12 @@ impl Engine {
         }
         session = lock(&self.store).current_session(task_id)?;
 
-        // 若输入携带手动知识库增删或档位覆盖偏好，同步持久化到任务偏好中
-        if input.pinned_kb.is_some() || input.excluded_kb.is_some() || input.task_profile.is_some() {
+        // 若输入携带手动知识库增删、档位或规则槽位覆盖偏好，同步持久化到任务偏好中
+        if input.pinned_kb.is_some()
+            || input.excluded_kb.is_some()
+            || input.task_profile.is_some()
+            || input.slot_overrides.is_some()
+        {
             let mut prefs = self.task_kb_prefs_get(task_id);
             if let Some(ref p) = input.pinned_kb {
                 prefs.pinned = p.clone();
@@ -1920,6 +1934,9 @@ impl Engine {
             }
             if let Some(tp) = input.task_profile {
                 prefs.task_profile = Some(tp);
+            }
+            if let Some(ref ov) = input.slot_overrides {
+                prefs.slot_overrides = ov.clone();
             }
             let _ = self.task_kb_prefs_set(task_id, &prefs);
         }
@@ -2092,6 +2109,11 @@ impl Engine {
             && !plan.rendered.is_empty()
         {
             inputs.push(text_input(&plan.rendered));
+        }
+        if let Some(ref plan) = kb_plan
+            && let Some(arb_anchor) = agents::dedup::format_slot_arbitration_anchor(&plan.manifest.resolutions)
+        {
+            inputs.push(text_input(&arb_anchor));
         }
         // TS-02：阶段说明随每回合用户消息发送，避免污染系统提示词
         if read_only {
@@ -2329,6 +2351,12 @@ impl Engine {
         {
             full_text.push_str("\n\n");
             full_text.push_str(&plan.rendered);
+        }
+        if let Some(ref plan) = kb_plan
+            && let Some(arb_anchor) = agents::dedup::format_slot_arbitration_anchor(&plan.manifest.resolutions)
+        {
+            full_text.push_str("\n\n");
+            full_text.push_str(&arb_anchor);
         }
         // TS-02：首轮只注入稳定系统规范（不含只读禁令）；阶段说明随每回合用户消息发送
         if !handle.instructions_sent.swap(true, Ordering::SeqCst) {
@@ -3173,6 +3201,12 @@ impl Engine {
             prompt_text.push_str("\n\n");
             prompt_text.push_str(&plan.rendered);
         }
+        if let Some(ref plan) = kb_plan
+            && let Some(arb_anchor) = agents::dedup::format_slot_arbitration_anchor(&plan.manifest.resolutions)
+        {
+            prompt_text.push_str("\n\n");
+            prompt_text.push_str(&arb_anchor);
+        }
         // TS-02：只读阶段说明移出系统提示词，改为随每回合用户消息发送（避免 Claude 首轮固定系统提示导致“严禁修改”残留）
         if read_only {
             prompt_text.push_str("\n\n");
@@ -4001,6 +4035,21 @@ impl Engine {
         let codex_instruction_sources = tid
             .and_then(|t| lock(&self.rt).threads.get(t).map(|c| c.instruction_sources.clone()))
             .unwrap_or_default();
+        let project_id = if task.scratch { None } else { task.project_id.as_deref() };
+        let parsed_native =
+            self.agent_profile_context(&agent_cfg.id, project_id, local_root.as_deref(), false);
+        let scope_ov = self
+            .agent_extension_overrides_get()
+            .effective_for(&agent_cfg.id, project_id);
+        let effective_mode = scope_ov
+            .arbitration_mode
+            .as_deref()
+            .and_then(agents::dedup::RuleArbitrationMode::parse)
+            .unwrap_or_else(|| self.settings().rule_arbitration_mode);
+        let mut merged_slot_overrides = scope_ov.slot_overrides;
+        for (k, v) in &prefs.slot_overrides {
+            merged_slot_overrides.insert(k.clone(), v.clone());
+        }
         let inj_ctx = knowledge::InjectionContext {
             agent_id: agent_cfg.id.clone(),
             agent_tier: effective_tier,
@@ -4012,6 +4061,9 @@ impl Engine {
             mcp_mounted,
             system_prompt_tokens,
             codex_instruction_sources,
+            native_context: Some(parsed_native),
+            arbitration_mode: effective_mode,
+            slot_overrides: merged_slot_overrides,
         };
         let text = text.to_string();
         let plan = tokio::task::spawn_blocking(move || {
@@ -6295,6 +6347,7 @@ for line in sys.stdin:
             pinned: vec!["docs/a.md".into()],
             excluded: vec!["docs/b.md".into()],
             task_profile: None,
+            slot_overrides: BTreeMap::new(),
         };
         engine.task_kb_prefs_set(&d1.task.id, &prefs).unwrap();
         let got = engine.task_kb_prefs_get(&d1.task.id);
