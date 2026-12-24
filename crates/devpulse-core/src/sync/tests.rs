@@ -376,6 +376,11 @@ fn two_devices_independently_added_same_repo_merge_into_one_project() {
     b.meta_set("pds_mcp_config", Some(&json!({"enabled_project_ids": [pb.project.id]}).to_string())).unwrap();
 
     b.meta_set("grafana_loki_config", Some(&json!({"enabled_project_ids": [pb.project.id]}).to_string())).unwrap();
+    b.meta_set(
+        "custom_connectors_v1",
+        Some(&json!([{"id":"c1","name":"Custom","enabled_project_ids":[pb.project.id]}]).to_string()),
+    )
+    .unwrap();
     b.conn.execute("INSERT INTO requirement_batches(id,project_id,title,source_kind,source_title,confirmed_at,created_at,updated_at)
         VALUES ('batch',?1,'demo','local_file','spec',1,1,1)", [&pb.project.id]).unwrap();
     b.conn.execute("INSERT INTO requirement_items(id,batch_id,project_id,code,title,created_at,updated_at)
@@ -412,6 +417,9 @@ fn two_devices_independently_added_same_repo_merge_into_one_project() {
     assert_eq!(grafana["enabled_project_ids"], json!([pa.project.id]));
     let pds_cfg: serde_json::Value = serde_json::from_str(&b.meta_get("pds_mcp_config").unwrap().unwrap()).unwrap();
     assert_eq!(pds_cfg["enabled_project_ids"], json!([pa.project.id]));
+    let custom_cfg: serde_json::Value =
+        serde_json::from_str(&b.meta_get("custom_connectors_v1").unwrap().unwrap()).unwrap();
+    assert_eq!(custom_cfg[0]["enabled_project_ids"], json!([pa.project.id]));
 }
 
 #[test]

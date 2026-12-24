@@ -23,7 +23,7 @@ use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::kb_qa::{KbQaEvent, QaEmit, QaUsage};
-use crate::{attach, catalog, git, grafana, guardrail, kb_mcp, knowledge, pds, project, quota};
+use crate::{attach, catalog, connectors, git, grafana, guardrail, kb_mcp, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -308,6 +308,10 @@ struct ThreadCtx {
     pds_fp: Option<String>,
     /// 本线程当前生效的 Grafana/Loki L2 MCP 指纹（未启用为 `None`）。
     grafana_fp: Option<String>,
+    /// 本线程当前生效的自定义连接器组合指纹。
+    connectors_fp: Option<String>,
+    /// 本线程当前挂载的自定义连接器服务名清单（用于上下文账单）。
+    connectors_mounted: Vec<String>,
     /// 本线程当前生效的只读分析沙箱标记（仅控制按回合切换 `sandboxPolicy`，不改动系统提示词）。
     read_only: bool,
     /// 本线程是否已挂载 L2 知识库只读 MCP 端点。
@@ -352,6 +356,8 @@ struct AcpSessionHandle {
     uses_config_options: bool,
     instructions_sent: AtomicBool,
     grafana_fp: Option<String>,
+    connectors_fp: Option<String>,
+    connectors_mounted: Vec<String>,
     model: Mutex<Option<String>>,
     active_turn: Mutex<Option<AcpActiveTurn>>,
 }
@@ -430,6 +436,7 @@ pub struct Engine {
     sink: Arc<dyn EventSink>,
     pds: Arc<pds::PdsMcpService>,
     grafana: Arc<grafana::GrafanaService>,
+    connectors: Arc<connectors::ConnectorsService>,
     kb_mcp: Arc<kb_mcp::KbMcpService>,
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     server_mcp_fp: Mutex<Option<String>>,
@@ -449,6 +456,7 @@ impl Engine {
         attach::clear_inbox(&data_dir);
         let pds = Arc::new(pds::PdsMcpService::new(store.clone()));
         let grafana = Arc::new(grafana::GrafanaService::new(store.clone()));
+        let connectors = Arc::new(connectors::ConnectorsService::new(store.clone(), grafana.clone()));
         let kb_mcp = Arc::new(kb_mcp::KbMcpService::new());
         let engine = Arc::new(Self {
             workspace_gate: Default::default(),
@@ -457,6 +465,7 @@ impl Engine {
             sink,
             pds,
             grafana: grafana.clone(),
+            connectors,
             kb_mcp: kb_mcp.clone(),
             server: tokio::sync::Mutex::new(None),
             server_mcp_fp: Mutex::new(None),
@@ -519,6 +528,10 @@ impl Engine {
 
     pub fn grafana(&self) -> &Arc<grafana::GrafanaService> {
         &self.grafana
+    }
+
+    pub fn connectors(&self) -> &Arc<connectors::ConnectorsService> {
+        &self.connectors
     }
 
     pub fn settings(&self) -> EngineSettings {
@@ -874,7 +887,17 @@ impl Engine {
     async fn server(self: &Arc<Self>) -> Result<Arc<AppServer>> {
         let mut guard = self.server.lock().await;
         // 环境变量名变更时回收空闲进程，以便清除新指定的变量。令牌不传给共享进程。
-        let desired_fp = Some(self.pds.load_config().normalized_env_var());
+        let mut env_names: Vec<String> = self
+            .connectors
+            .list()
+            .into_iter()
+            .filter(|c| c.auth_mode == connectors::ConnectorAuthMode::EnvVar && !c.token_env_var.is_empty())
+            .map(|c| c.token_env_var)
+            .collect();
+        env_names.push(self.pds.load_config().normalized_env_var());
+        env_names.sort();
+        env_names.dedup();
+        let desired_fp = Some(env_names.join(","));
         if let Some(s) = guard.as_ref() {
             let current_fp = lock(&self.server_mcp_fp).clone();
             if current_fp == desired_fp || !self.is_idle() {
@@ -968,6 +991,7 @@ impl Engine {
         }
         self.kb_mcp.shutdown().await;
         self.grafana.shutdown().await;
+        self.connectors.shutdown().await;
         let cancels: Vec<tokio::sync::oneshot::Sender<()>> = {
             let mut rt = lock(&self.rt);
             rt.active_tasks.clear();
@@ -1264,6 +1288,10 @@ impl Engine {
             out.push_str("\n\n");
             out.push_str(&grafana_hint);
         }
+        if let Some(custom_hint) = self.connectors.developer_instructions_for(project_id) {
+            out.push_str("\n\n");
+            out.push_str(&custom_hint);
+        }
         out
     }
 
@@ -1314,6 +1342,9 @@ impl Engine {
         self.pds.discover_best_effort(project_id).await;
         let pds_inj = self.pds.prepare_for_project(project_id);
         let desired_pds_fp = pds_inj.as_ref().map(|i| i.fingerprint.clone());
+        // 自定义连接器（仅对开启只读模式且未探测过的条目快速探测；未启用项目零探测、零注入）
+        self.connectors.discover_best_effort(project_id).await;
+        let desired_connectors_fp = self.connectors.combined_fingerprint(project_id);
         // Grafana/Loki：L2 按需只读检索，绝不预拉取日志，仅在启用时挂载回环 MCP 端点
         let grafana_inj = self.grafana.prepare_for_project(project_id);
         let desired_grafana_fp = grafana_inj.as_ref().map(|i| i.fingerprint.clone());
@@ -1335,6 +1366,7 @@ impl Engine {
                 .is_some_and(|t| {
                     t.pds_fp == desired_pds_fp
                         && t.grafana_fp == desired_grafana_fp
+                        && t.connectors_fp == desired_connectors_fp
                         && t.kb_mcp_url == kb_url
                 })
         {
@@ -1373,6 +1405,14 @@ impl Engine {
                 grafana::GRAFANA_MCP_SERVER_NAME.into(),
                 grafana::GrafanaService::codex_server_entry(url),
             );
+        }
+        let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
+        let mut connectors_mounted = Vec::new();
+        for mc in &custom_mounted {
+            if !mcp_servers.contains_key(&mc.server_name) {
+                mcp_servers.insert(mc.server_name.clone(), mc.codex_server_entry());
+                connectors_mounted.push(mc.server_name.clone());
+            }
         }
         if !mcp_servers.is_empty() {
             params["config"] = json!({ "mcp_servers": mcp_servers });
@@ -1428,6 +1468,8 @@ impl Engine {
                 usage_track: HashMap::new(),
                 pds_fp: desired_pds_fp,
                 grafana_fp: desired_grafana_fp,
+                connectors_fp: desired_connectors_fp,
+                connectors_mounted,
                 read_only,
                 kb_mcp_url: kb_url,
             },
@@ -1599,6 +1641,7 @@ impl Engine {
                     if t.grafana_fp.is_some() {
                         list.push(grafana::GRAFANA_MCP_SERVER_NAME.to_string());
                     }
+                    list.extend(t.connectors_mounted.iter().cloned());
                     (t.read_only, t.kb_mcp_url.is_some(), list)
                 })
                 .unwrap_or((false, false, Vec::new()))
@@ -1870,6 +1913,7 @@ impl Engine {
         if handle.grafana_fp.is_some() {
             mcp_mounted.push(grafana::GRAFANA_MCP_SERVER_NAME.to_string());
         }
+        mcp_mounted.extend(handle.connectors_mounted.iter().cloned());
         let kb_plan = if task.scratch {
             None
         } else {
@@ -2086,14 +2130,17 @@ impl Engine {
         fresh: bool,
     ) -> Result<Arc<AcpSessionHandle>> {
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
+        self.connectors.discover_best_effort(project_id).await;
         let desired_grafana_fp = self
             .grafana
             .prepare_for_project(project_id)
             .map(|i| i.fingerprint);
+        let desired_connectors_fp = self.connectors.combined_fingerprint(project_id);
         if !fresh
             && let Some(existing) = self.acp_sessions.lock().await.get(&session.id).cloned()
             && existing.agent_id == agent_cfg.id
             && existing.grafana_fp == desired_grafana_fp
+            && existing.connectors_fp == desired_connectors_fp
         {
             return Ok(existing);
         }
@@ -2113,6 +2160,12 @@ impl Engine {
             && let Some(url) = self.grafana.ensure_mcp_url(&task.id, project_id).await
         {
             mcp_list.push(grafana::GrafanaService::acp_server_entry(&url));
+        }
+        let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
+        let mut connectors_mounted = Vec::new();
+        for mc in &custom_mounted {
+            mcp_list.push(mc.acp_server_entry());
+            connectors_mounted.push(mc.server_name.clone());
         }
         let mcp_servers = Value::Array(mcp_list);
         let resumed = if !task.scratch
@@ -2190,6 +2243,8 @@ impl Engine {
             uses_config_options,
             instructions_sent: AtomicBool::new(was_resumed),
             grafana_fp: desired_grafana_fp,
+            connectors_fp: desired_connectors_fp,
+            connectors_mounted,
             model: Mutex::new(initial_model),
             active_turn: Mutex::new(None),
         });
@@ -2487,12 +2542,21 @@ impl Engine {
         } else {
             None
         };
+        let stream_custom_mounted = if agent_cfg.driver == DriverKind::ClaudeStream {
+            self.connectors.discover_best_effort(project_id).await;
+            self.connectors.ensure_mcp_endpoints(&task.id, project_id).await
+        } else {
+            Vec::new()
+        };
         let mut stream_mcp_mounted = Vec::new();
         if stream_kb_mcp_url.is_some() {
             stream_mcp_mounted.push(kb_mcp::KB_MCP_SERVER_NAME.to_string());
         }
         if stream_grafana_url.is_some() {
             stream_mcp_mounted.push(grafana::GRAFANA_MCP_SERVER_NAME.to_string());
+        }
+        for mc in &stream_custom_mounted {
+            stream_mcp_mounted.push(mc.server_name.clone());
         }
         let phase_prompt_tok = if read_only {
             knowledge::estimate_tokens(&guardrail::format_read_only_phase_prompt())
@@ -2639,6 +2703,9 @@ impl Engine {
                     grafana::GRAFANA_MCP_SERVER_NAME.into(),
                     grafana::GrafanaService::claude_server_entry(&url),
                 );
+            }
+            for mc in &stream_custom_mounted {
+                servers.insert(mc.server_name.clone(), mc.claude_server_entry());
             }
             (!servers.is_empty()).then(|| json!({ "mcpServers": servers }).to_string())
         } else {
@@ -3667,6 +3734,7 @@ impl Engine {
         let _ = lock(&self.store).meta_set(&format!("task_kb_prefs:{task_id}"), None);
         self.kb_mcp.remove_task(task_id).await;
         self.grafana.remove_task(task_id).await;
+        self.connectors.remove_task(task_id).await;
         lock(&self.rt).l2_expanded.remove(task_id);
         let _ = std::fs::remove_dir_all(attach::task_dir(&self.data_dir(), task_id));
         self.emit(EngineEvent::TaskRemoved { task_id: task_id.into() });
@@ -4756,7 +4824,7 @@ mod tests {
         };
         lock(&e.rt).threads.insert("th".into(), ThreadCtx {
             session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, read_only: false, kb_mcp_url: None,
+            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, connectors_fp: None, connectors_mounted: Vec::new(), read_only: false, kb_mcp_url: None,
         });
         let send = |turn: &str, total: i64, last: i64| {
             let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
@@ -4846,6 +4914,50 @@ mod tests {
             })
             .unwrap();
         assert!(!e.instructions_for(Some("proj-a")).contains("PDS MCP"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_connectors_instructions_and_project_scope_without_leaking_secrets() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-eng-conn-{}", ids::new_id()));
+        let e = Engine::new(store.clone(), dir.clone(), Arc::new(|_: EngineEvent| {}));
+
+        // 首次启动无预设连接器
+        assert!(e.connectors().list().is_empty());
+        assert!(!e.instructions_for(Some("proj-a")).contains("可选外部连接器"));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let saved = rt
+            .block_on(e.connectors().save(connectors::SaveConnectorRequest {
+                name: Some("内部工单 MCP".into()),
+                enabled: Some(true),
+                transport: Some(connectors::ConnectorTransport::McpHttp),
+                url: Some("https://ticket.secret.internal/mcp".into()),
+                auth_mode: Some(connectors::ConnectorAuthMode::Keyring),
+                token: Some("super-secret-ticket-token-123".into()),
+                project_scope: Some(connectors::ProjectScope::Selected),
+                enabled_project_ids: Some(vec!["proj-a".into()]),
+                ..Default::default()
+            }))
+            .unwrap();
+
+        let instr_a = e.instructions_for(Some("proj-a"));
+        assert!(instr_a.contains("内部工单 MCP"));
+        assert!(instr_a.contains(&saved.server_name));
+        assert!(!instr_a.contains("ticket.secret.internal"));
+        assert!(!instr_a.contains("super-secret-ticket-token-123"));
+
+        // 未选中的项目与临时会话不注入
+        assert!(!e.instructions_for(Some("proj-b")).contains("内部工单 MCP"));
+        assert!(!e.instructions_for(None).contains("内部工单 MCP"));
+
+        // 停用或删除后立即取消注入
+        rt.block_on(e.connectors().set_enabled(&saved.id, false)).unwrap();
+        assert!(!e.instructions_for(Some("proj-a")).contains("内部工单 MCP"));
+
+        rt.block_on(e.connectors().delete(&saved.id)).unwrap();
+        assert!(e.connectors().list().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5396,6 +5508,8 @@ for line in sys.stdin:
                 usage_track: HashMap::new(),
                 pds_fp: None,
                 grafana_fp: None,
+                connectors_fp: None,
+                connectors_mounted: Vec::new(),
                 read_only: false,
                 kb_mcp_url: None,
             },
@@ -5630,6 +5744,8 @@ for line in sys.stdin:
                 usage_track: HashMap::new(),
                 pds_fp: None,
                 grafana_fp: None,
+                connectors_fp: None,
+                connectors_mounted: Vec::new(),
                 read_only: false,
                 kb_mcp_url: None,
             },

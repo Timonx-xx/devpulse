@@ -1056,6 +1056,41 @@ pub(crate) fn merge_project_into(tx: &Transaction, me: &str, dup_id: &str, canon
             }
         }
     }
+    if let Some(raw) = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key='custom_connectors_v1'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        && let Ok(mut list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+    {
+        let mut changed = false;
+        for item in &mut list {
+            if let Some(arr) = item.get_mut("enabled_project_ids").and_then(|x| x.as_array_mut()) {
+                let mut has_canon = arr.iter().any(|x| x.as_str() == Some(canon_id));
+                arr.retain_mut(|x| {
+                    if x.as_str() == Some(dup_id) {
+                        changed = true;
+                        if has_canon {
+                            return false;
+                        }
+                        *x = serde_json::Value::String(canon_id.to_string());
+                        has_canon = true;
+                    }
+                    true
+                });
+            }
+        }
+        if changed
+            && let Ok(next) = serde_json::to_string(&list)
+        {
+            tx.execute(
+                "UPDATE meta SET value=?1 WHERE key='custom_connectors_v1'",
+                [next],
+            )?;
+        }
+    }
     // 按项目 ID 存放的本机偏好：规范项目已有设置时以其为准
     let ends = |id: &str| format!("project_history_ends:{id}");
     tx.execute("UPDATE OR IGNORE meta SET key=?1 WHERE key=?2", params![ends(canon_id), ends(dup_id)])?;

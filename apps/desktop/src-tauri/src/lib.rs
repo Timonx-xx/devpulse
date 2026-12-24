@@ -1,6 +1,7 @@
 //! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
 mod archive;
+mod connectors;
 mod drift;
 mod feishu;
 mod grafana;
@@ -2767,6 +2768,12 @@ pub fn run() {
             grafana::grafana_config,
             grafana::grafana_save_config,
             grafana::grafana_test_connection,
+            connectors::connectors_list,
+            connectors::connectors_save,
+            connectors::connectors_set_enabled,
+            connectors::connectors_delete,
+            connectors::connectors_test_connection,
+            connectors::connectors_open_env_settings,
             updater::update_config,
             updater::update_save_config,
             updater::update_dismiss,

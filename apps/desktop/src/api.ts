@@ -1133,6 +1133,85 @@ export interface GrafanaTestResult {
   sample_labels: string[];
 }
 
+export type ConnectorTransport = "mcp_http" | "mcp_stdio" | "legacy_grafana";
+export type ConnectorAuthMode = "none" | "env_var" | "keyring";
+export type ConnectorProjectScope = "all" | "selected";
+
+export interface ConnectorToolInfo {
+  name: string;
+  description: string;
+  read_only: boolean;
+  reason: string;
+}
+
+export interface ConnectorView {
+  id: string;
+  name: string;
+  server_name: string;
+  enabled: boolean;
+  transport: ConnectorTransport;
+  url: string;
+  command: string;
+  args: string[];
+  auth_mode: ConnectorAuthMode;
+  token_env_var: string;
+  env_var_present: boolean;
+  token_configured: boolean;
+  credential_error: string | null;
+  readonly_only: boolean;
+  project_scope: ConnectorProjectScope;
+  enabled_project_ids: string[];
+  discovered_tools: ConnectorToolInfo[];
+  last_checked_at: number | null;
+  last_error: string | null;
+  legacy_source: string | null;
+  grafana: GrafanaConfigView | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConnectorListResponse {
+  connectors: ConnectorView[];
+  credential_backend: string;
+  credential_backend_label: string;
+  windows_env_settings_supported: boolean;
+}
+
+export interface SaveConnectorRequest {
+  id?: string;
+  name?: string;
+  enabled?: boolean;
+  transport?: ConnectorTransport;
+  url?: string;
+  command?: string;
+  args?: string[];
+  auth_mode?: ConnectorAuthMode;
+  token_env_var?: string;
+  token?: string;
+  clear_token?: boolean;
+  readonly_only?: boolean;
+  project_scope?: ConnectorProjectScope;
+  enabled_project_ids?: string[];
+  datasource_uid?: string;
+  datasource_name?: string;
+  default_window_minutes?: number;
+  max_window_minutes?: number;
+  max_lines?: number;
+}
+
+export interface ConnectorTestResult {
+  ok: boolean;
+  message: string;
+  server_name: string | null;
+  server_version: string | null;
+  protocol_version: string | null;
+  latency_ms: number;
+  tools: ConnectorToolInfo[];
+  readonly_count: number;
+  filtered_write_count: number;
+  sample_labels: string[];
+}
+
 export type EngineEvent =
   | { type: "task_updated"; task: Task }
   | { type: "task_removed"; task_id: string }
@@ -1548,6 +1627,14 @@ export const api = {
     max_lines?: number;
   }) => invoke<GrafanaConfigView>("grafana_save_config", { req }),
   grafanaTestConnection: () => invoke<GrafanaTestResult>("grafana_test_connection"),
+  connectorsList: () => invoke<ConnectorListResponse>("connectors_list"),
+  connectorsSave: (req: SaveConnectorRequest) => invoke<ConnectorView>("connectors_save", { req }),
+  connectorsSetEnabled: (id: string, enabled: boolean) =>
+    invoke<ConnectorView>("connectors_set_enabled", { id, enabled }),
+  connectorsDelete: (id: string) => invoke<void>("connectors_delete", { id }),
+  connectorsTestConnection: (id: string) =>
+    invoke<ConnectorTestResult>("connectors_test_connection", { id }),
+  connectorsOpenEnvSettings: () => invoke<string>("connectors_open_env_settings"),
   updateConfig: () => invoke<UpdateConfig>("update_config"),
   updateSaveConfig: (req: { repo: string; include_prerelease?: boolean }) => invoke<UpdateConfig>("update_save_config", { req }),
   updateDismiss: (tag?: string | null) => invoke<void>("update_dismiss", { tag: tag ?? null }),

@@ -10,7 +10,7 @@
 //! - **环境变量凭据**：统一通过操作系统环境变量提供令牌（默认 `DEVPULSE_PDS_MCP_TOKEN`），绝不落 SQLite，
 //!   不写入磁盘文件，不出现在命令行参数或 JSON-RPC 报文明文中。
 
-mod relay;
+pub(crate) mod relay;
 pub mod secrets;
 
 use std::collections::HashSet;
@@ -26,7 +26,7 @@ use self::secrets::{
     DEFAULT_TOKEN_ENV_VAR, SecretString, is_valid_env_var_name, lookup_env_var, redact_text,
 };
 
-const META_PDS_MCP_CONFIG: &str = "pds_mcp_config";
+pub(crate) const META_PDS_MCP_CONFIG: &str = "pds_mcp_config";
 const PDS_SERVER_NAME: &str = "pds";
 
 /// 从 PDS MCP 服务端发现的工具条目。

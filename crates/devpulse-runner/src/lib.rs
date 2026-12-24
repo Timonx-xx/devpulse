@@ -9,6 +9,7 @@ pub mod capsule;
 pub mod catalog;
 pub mod codex;
 pub mod commit_flow;
+pub mod connectors;
 pub mod drift;
 pub mod engine;
 pub mod env;

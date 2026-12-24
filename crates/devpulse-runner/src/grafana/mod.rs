@@ -32,7 +32,7 @@ use self::secrets::{
     CredentialBackend, GrafanaCredentials, redact_grafana_text, sanitize_grafana_url,
 };
 
-const META_GRAFANA_CONFIG: &str = "grafana_loki_config";
+pub(crate) const META_GRAFANA_CONFIG: &str = "grafana_loki_config";
 pub const GRAFANA_MCP_SERVER_NAME: &str = "devpulse_grafana";
 
 /// 单次 L2 日志检索回调数据（仅元数据，不含原始日志正文）。
@@ -277,6 +277,25 @@ impl GrafanaService {
             Err(e) => (GrafanaCredentials::default(), Some(e)),
         };
         self.build_view(&cfg, &creds, cred_err)
+    }
+
+    /// 检查本机是否已有旧版 Grafana/Loki 配置或凭据（用于迁移判定，未配置时返回 false）。
+    pub fn has_configured_legacy(&self) -> bool {
+        let cfg = self.load_config();
+        if cfg.enabled || !cfg.datasource_uid.trim().is_empty() || !cfg.discovered_datasources.is_empty() {
+            return true;
+        }
+        matches!(self.load_credentials(), Ok(Some(c)) if !c.is_empty())
+    }
+
+    /// 彻底清除 Grafana/Loki 配置、系统凭据库凭据与活跃回环端点（删除已迁移条目时调用）。
+    pub async fn clear_all(&self) -> Result<(), String> {
+        self.save_credentials(&GrafanaCredentials::default())?;
+        self.lock_store()
+            .meta_set(META_GRAFANA_CONFIG, None)
+            .map_err(|e| format!("清除 Grafana 配置失败：{e}"))?;
+        self.shutdown().await;
+        Ok(())
     }
 
     fn build_view(

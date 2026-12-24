@@ -156,7 +156,7 @@ async fn forward(
 }
 
 /// 连接器工具结果默认上限（约 2000 token）。错误响应不计入此上限。
-pub(super) const CONNECTOR_RESULT_MAX_TOKENS: usize = 2000;
+pub(crate) const CONNECTOR_RESULT_MAX_TOKENS: usize = 2000;
 const MAX_UPSTREAM_BYTES: usize = 2 * 1024 * 1024;
 const LIST_KEYS: &[&str] = &[
     "items", "data", "logs", "rows", "records", "list", "results", "errors", "entries",
@@ -164,7 +164,7 @@ const LIST_KEYS: &[&str] = &[
 
 /// 限制 PDS 等连接器 `tools/call` 的成功响应。JSON 与 SSE 保持合法；
 /// JSON-RPC `error` 与 `isError: true` 原样返回。列表截断时带总条数。
-pub(super) fn shape_relay_body(
+pub(crate) fn shape_relay_body(
     method: Option<&str>,
     success: bool,
     content_type: &str,

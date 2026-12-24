@@ -995,8 +995,14 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .feishu-item-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 9px; border-radius: var(--r-sm); background: var(--fill); font-size: 12px; color: var(--l2); }
 .feishu-item-meta b { font-weight: 500; color: var(--l3); }
 
-/* ---------- PDS MCP 插件设置 ---------- */
+/* ---------- 自定义连接器设置 ---------- */
 .conn-card { padding: 13px 14px; gap: 12px; } .conn-card b { font-weight: 600; }
+.conn-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.conn-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+.conn-empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px; padding: 34px 20px; }
+.conn-empty b { font-size: 14px; font-weight: 600; }
+.conn-empty p { max-width: 420px; margin: 0 0 6px; line-height: 1.55; }
+.conn-empty-ic { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; background: var(--fill2); color: var(--l2); margin-bottom: 2px; }
 .conn-ic { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: var(--fill2); color: var(--l1); }
 .conn-st { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 11.5px; color: var(--l2); }
 .conn-back { display: flex; align-items: center; gap: 10px; margin: -6px 0 14px; } .conn-back-i { transform: rotate(180deg); }

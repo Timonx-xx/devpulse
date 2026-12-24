@@ -26,9 +26,7 @@
 - 项目知识库：自动发现项目根 `docs/`、根 `.ai/` 与子项目 `.ai/`，支持全文检索、分层权重派活注入（`AGENT_RULES`/`sop` 高权重注入、变更流水降权、历史快照只检索）、按设置开关自动创建 `.ai` 与 `docs` 骨架、站内编辑、保鲜比对与内置「问知识库」多 Agent 流式只读问答（自动附带检索上下文与引用跳转）。约定见 [knowledge-base.md](knowledge-base.md)。
 - 数据目录配置与迁移：设置页支持修改本机数据保存目录（Windows 若位于 C 盘主动提示迁移到非 C 盘），迁移时通过 SQLite `VACUUM INTO` 一致备份、自动修正库内路径与 `git worktree repair` 并支持热切换与可选安全清理原目录。
 - 飞书文档绑定（个人版 + 团队版 Hub 配置）：个人版在设置中加密保存飞书自建应用 App ID/Secret 并通过本地 OAuth 绑定身份，按项目绑定 Buglist/需求/云文档/知识库链接并同步进 `docs/feishu/`；团队版管理员可在「团队 → 飞书配置」或「设置 → 飞书文档」在线配置 App ID/Secret/Verification Token/Encrypt Key（Encrypt-then-MAC 加密存 Hub 数据库，不再依赖环境变量），页面直接展示可复制的回调地址供填写飞书开放平台。配置步骤见 [feishu-docs.md](feishu-docs.md)。
-- 设置 →「连接器」：外部数据源以列表呈现，每项含说明、开关与配置入口，默认全部关闭；目前提供 PDS 与 Grafana / Loki 日志。
-- Grafana / Loki 日志连接器（L2 按需只读检索）：默认关闭；地址与只读令牌统一存于系统凭据库（macOS 钥匙串 / Windows 凭据管理器 / Linux 密钥环），绝不落明文或进 SQLite；支持测试连接自动拉取 Loki 数据源（兼容 Viewer 403 回退）与手填 UID；派活不预塞日志到上下文，仅向 Codex / ACP / Claude 挂载本机回环只读 MCP，按条数、时间窗与 Token 预算硬限按需查日志。契约见 [grafana-loki.md](grafana-loki.md)。
-- PDS 连接器（可选只读 MCP 数据源）：PDS 不参与登录鉴权，做成默认关闭开关；开启后仅需填 PDS 地址、环境变量名（令牌不落盘，支持一键打开系统环境变量设置与变量名/值复制）并勾选启用项目，派活时仅向已启用项目按只读优先策略注入 MCP 工具，未启用项目与无 PDS 团队零影响。契约见 [pds-mcp.md](pds-mcp.md)。
+- 设置 →「连接器」：不再预设摆放 PDS / Grafana / Apifox 等卡片，默认空状态 +「添加连接器」入口；支持自定义添加 MCP 服务地址（HTTP）或本地命令（Stdio）连接器，配置名称、认证方式（无鉴权 / 操作系统环境变量名 / 系统凭据库加密令牌，绝不落明文或进 SQLite）与适用项目（全部或指定项目），保存后在列表管理（编辑 / 启停 / 删除 / 测试连接）；已有已配置的旧版 PDS / Grafana 自动迁移为自定义条目继续可用，未配置的旧预设不再出现；派活时按项目范围经本机回环按需挂载，不预塞上下文。
 - 概览：待处理、链路图、用量统计（任务与 Token）、codex 额度。口径与边界见 [usage-and-quota.md](usage-and-quota.md)。
 - 外观：深浅双主题，默认跟随系统。
 - App 内更新：基于 `tauri-plugin-updater` 检查 GitHub Release 上的 `latest.json`（仓库地址与是否接收预发布可在「设置 → 关于」配置，默认 `Timonx-xx/devpulse`），发现新版后一键下载、校验自生成 Ed25519 数字签名、静默安装并自动重启（数据目录保持不动）；更新失败时给出可读中文提示并回退到 GitHub Release 手动下载链接。
