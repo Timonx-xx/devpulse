@@ -1,3 +1,4 @@
+import { sourceOf } from "../taskSource";
 import { AgentMark, ProjectDot, SourceMark } from "./SessionInfo";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -138,7 +139,7 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
   return createPortal(
     <div ref={ref} id={HOVER_CARD_ID} role="tooltip" className="thc glass" style={pos ?? { left: 0, top: 0, visibility: "hidden" }}>
       <div className="thc-t">{task.title}</div>
-      <div className="thc-place"><SourceMark source={brief?.source} /><ProjectDot id={task.project_id} />{project} · {machine}</div>
+      <div className="thc-place"><SourceMark source={sourceOf(task, brief?.source)} /><ProjectDot id={task.project_id} />{project} · {machine}</div>
       <div className={"thc-st " + tone}><i />{status}<time>{timeAgo(task.last_activity_at)}</time></div>
       {summary && <div className="thc-progress">{summary}</div>}
       {local && glance && glance.commits > 0 && commit && <div className="thc-meta">最近提交 · {commit.short} {commit.subject}</div>}

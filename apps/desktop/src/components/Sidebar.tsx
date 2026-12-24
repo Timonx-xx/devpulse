@@ -1,3 +1,4 @@
+import { sourceOf } from "../taskSource";
 import { AgentMark, ProjectDot, SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { agentOf } from "../agent";
@@ -130,7 +131,7 @@ export function Sidebar() {
             {t.title}
           </div>
           {metadata && <div className="row-s">
-            <SourceMark source={briefs[t.id]?.source} /><AgentMark engine={briefs[t.id]?.engine} />
+            <SourceMark source={sourceOf(t, briefs[t.id]?.source)} /><AgentMark engine={briefs[t.id]?.engine} />
             <ProjectDot id={t.project_id} />{whereOf(t, place)}
           </div>}
         </div>

@@ -21,7 +21,7 @@ export function ProjectDot({ id }: { id: string | null }) {
 const icons = { feishu: "relay", desktop: "device", capsule: "link", requirement: "list", snapshot: "archive" } as const;
 export function SourceMark({ source }: { source?: TaskSource | null }) {
   if (!source || !icons[source.kind]) return null;
-  return <span className={"source-mark " + source.kind} title={sourceLabels[source.kind]} role="img" aria-label={sourceLabels[source.kind]}>
+  return <span className="source-mark" data-source={source.kind} title={sourceLabels[source.kind]} role="img" aria-label={sourceLabels[source.kind]}>
     <Icon name={icons[source.kind]} size={13} />
   </span>;
 }
@@ -42,15 +42,15 @@ export function SessionInfo({ detail, project, close }: { detail: TaskDetail; pr
   }, 0);
   const src = taskSource(detail);
   const name = src?.name?.trim();
-  const named = name && !["飞书提单人", "飞书用户", "飞书成员"].includes(name);
+
   const status = task.archived_at ? "已归档" : task.status === "done" || task.status === "stopped" ? STATUS_TEXT[task.status]
     : last?.status === "failed" ? "执行失败" : last?.status === "waiting_input" ? "等待审批" : STATUS_TEXT[task.status];
   return <aside aria-label="会话信息" className="sidepanel session-info">
     <div className="sp-h"><b>会话信息</b><div className="spacer" /><button className="btn icon ghost" aria-label="关闭会话信息" onClick={close}><Icon name="x" /></button></div>
     <section><h3>环境</h3><dl>
       <dt>发起人</dt><dd><SourceMark source={src} />{src ? sourceLabels[src.kind] : "来源未记录"}
-        {src?.group && src.group !== "飞书群" && <div>{src.group}</div>}
-        {named && <div className="source-person"><Avatar name={name} />{name}</div>}
+        {src?.group && <div>{src.group}</div>}
+        {name && <div className="source-person"><Avatar name={name} />{name}</div>}
       </dd>
       <dt>Agent 执行</dt><dd><AgentMark engine={s.engine} />{agentDisplayName(s.engine, agents)}</dd>
       <dt>机器</dt><dd>{devices[s.exec_device] || (local ? "本机" : "其他设备")}</dd>

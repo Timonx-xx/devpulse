@@ -2,7 +2,7 @@ import type { HubState, ProjectView, SyncStatus, Task, TaskBrief, TaskSource } f
 import { actions } from "../store";
 import { Icon } from "../components/Icon";
 import { AgentMark, ProjectDot, SourceMark } from "../components/SessionInfo";
-import { sourceLabels } from "../taskSource";
+import { sourceLabels, sourceOf } from "../taskSource";
 import { needsConfirmation } from "../taskGroups";
 import { agentDisplayName } from "../agent";
 
@@ -26,7 +26,7 @@ export function LinkMap({ tasks, briefs, projects, me, devices, localId, hub, sy
   const origins = new Map<string, { source: TaskSource; tasks: Task[] }>();
   origins.set("me", { source: { kind: "desktop", name: me }, tasks: [] });
   for (const t of selected) {
-    const source = briefs[t.id]?.source;
+    const source = sourceOf(t, briefs[t.id]?.source);
     if (!source) continue;
     const key = source.kind === "desktop" ? "me" : JSON.stringify([source.kind, source.group, source.name]);
     if (!origins.has(key)) origins.set(key, { source, tasks: [] });

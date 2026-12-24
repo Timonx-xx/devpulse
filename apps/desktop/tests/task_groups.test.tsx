@@ -204,7 +204,7 @@ test("运行、审批、失败、未读各有唯一指示灯，悬浮摘要隔�
   expect(card()).toContain("正在验证构建");
   expect(card()).not.toContain("读取失败");
   expect(document.querySelector(".thc-n")).toBeNull();
-  for (const mark of [".source-mark.feishu", ".agent-mark", ".project-dot"]) {
+  for (const mark of [".source-mark[data-source=feishu]", ".agent-mark", ".project-dot"]) {
     expect(row("运行").querySelector(mark)).toBeTruthy();
     expect(document.querySelector(".thc " + mark)).toBeTruthy();
   }

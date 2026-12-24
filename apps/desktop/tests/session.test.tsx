@@ -41,3 +41,10 @@ test("链路汇总与概览使用同样的终态过滤", () => {
   expect(linkCounts(tasks,briefs)).toMatchObject({running:1, waiting:1});
   expect(linkCounts(tasks.slice(0,2),briefs).label).toBe("空闲");
 });
+
+test("历史飞书标题可以识别入口但不推测群成员", () => {
+  expect(taskSource({ ...detail, turns: [], task:{...detail.task, title:"[团队飞书] 修复"} })).toEqual({kind:"feishu"});
+  const old = taskSource({...detail,source:{kind:"feishu",group:"飞书群",name:"飞书成员"}});
+  expect(old?.name).toBeUndefined();
+  expect(old?.group).toBeUndefined();
+});

@@ -1563,16 +1563,16 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .source-person .avatar { width: 20px; height: 20px; font-size: 11px; }
 .agent-mark, .source-mark, .project-dot { display: inline-grid; place-items: center; margin-right: 5px; vertical-align: middle; }
 .agent-mark { width: 18px; height: 16px; border-radius: 5px; font: 650 10px var(--font); color: var(--accent-fg); background: color-mix(in srgb,currentColor 11%,transparent); }
-.source-mark.requirement { color: var(--warn); }
+.source-mark[data-source=requirement] { color: var(--warn); }
 [data-state="已完成"] { color: var(--ok); }
-.source-mark.capsule { color: var(--g4); }
+.source-mark[data-source=capsule] { color: var(--g4); }
 .agent-mark[data-engine="codex"] { color: var(--agent-codex); }
 .agent-mark[data-engine="claude"] { color: var(--agent-claude); }
 .agent-mark[data-engine="antigravity"] { color: var(--agent-agy); }
 .agent-mark[data-engine="grok"] { color: var(--agent-grok); }
 .agent-mark[data-engine="opencode"] { color: var(--agent-opencode); }
 .project-dot { width: 7px; height: 7px; border-radius: 50%; }
-.source-mark.feishu, [data-state="进行中"] { color: var(--accent-fg); }
+.source-mark[data-source=feishu], [data-state="进行中"] { color: var(--accent-fg); }
 [data-state="执行失败"] { color: var(--danger); }
 [data-state="已归档"], [data-state="已停止"] { color: var(--l2); }
 [data-state="待处理"], [data-state="等待审批"] { color: var(--warn); }
@@ -1657,7 +1657,7 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .side .nav .icon, .kb-gh .icon { color: var(--secondary); }
 .side .nav.sel .icon, .kb-h .icon { color: var(--accent-fg); }
 .task-light[aria-label="运行中"], .thc-st.run i { background: var(--information); }
-.thc-st.run, .source-mark.feishu { color: var(--information); }
+.thc-st.run, .source-mark[data-source=feishu] { color: var(--information); }
 .thread .bubble { border: 1px solid color-mix(in srgb,var(--primary-text) 17%,transparent); border-bottom-right-radius: 6px; }
 .thread .bubble::selection { background: var(--fill3); }
 .session-info { background: var(--surface); }

@@ -1,4 +1,4 @@
-import type { CapsuleItem, TaskDetail, TaskSource } from "./api";
+import type { CapsuleItem, TaskDetail, TaskSource, Task } from "./api";
 
 export function capsuleSource(c: CapsuleItem): TaskSource {
   const m = c.source_meta;
@@ -11,10 +11,19 @@ export function capsuleSource(c: CapsuleItem): TaskSource {
 export const sourceLabels = { feishu: "飞书提单", desktop: "桌面手动", capsule: "胶囊认领", requirement: "需求拆解", snapshot: "本机快照" };
 
 // 旧版本只有系统生成的入口标记，不能从可编辑正文推断姓名。
-export function taskSource(d: TaskDetail): TaskSource | undefined {
-  if (d.source) return d.source;
-  const prompt = d.turns[0]?.prompt ?? "";
+export function sourceOf(task: Task, source?: TaskSource | null, prompt = ""): TaskSource | undefined {
+  if (source) {
+    const name = source.name?.trim();
+    if (source.kind !== "feishu") return source;
+    return { kind: "feishu", name: name && !["飞书提单人", "飞书用户", "飞书成员"].includes(name) ? name : undefined,
+      group: source.group === "飞书群" ? undefined : source.group?.trim() };
+  }
+  if (/^\[(?:团队)?飞书(?:评论|@提及|提单)?\]/.test(task.title) || task.title === "飞书派活任务") return { kind: "feishu" };
   if (/^(?:\[(?:团队)?飞书(?:群|单聊)|请处理来自飞书文档的|【飞书提单】)/.test(prompt)) return { kind: "feishu" };
-  if (/^#H-\d+ /.test(d.task.title)) return { kind: "capsule" };
-  if (/^#L-\d+ /.test(d.task.title)) return { kind: "snapshot" };
+  if (/^#H-\d+ /.test(task.title)) return { kind: "capsule" };
+  if (/^#L-\d+ /.test(task.title)) return { kind: "snapshot" };
+}
+
+export function taskSource(d: TaskDetail) {
+  return sourceOf(d.task, d.source, d.turns[0]?.prompt);
 }

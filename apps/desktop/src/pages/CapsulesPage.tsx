@@ -448,7 +448,7 @@ export function CapsulesPage() {
           kind: "new",
           projectId: localProj?.id,
           prompt: buildClaimDispatchPrompt(c),
-          fromCapsule: { source: capsuleSource(c), no: c.no, title: c.title, note: c.source_url ? "来自飞书待认领池" : "来自项目待认领池" },
+          fromCapsule: { source: capsuleSource(res?.capsule ?? c), no: c.no, title: c.title, note: c.source_url ? "来自飞书待认领池" : "来自项目待认领池" },
         });
       }
     } catch (e) {
@@ -1580,7 +1580,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
           kind: "new",
           projectId: targetProject?.id,
           prompt: buildClaimDispatchPrompt(c),
-          fromCapsule: { source: capsuleSource(c), no: c.no, title: c.title, note: "来自项目待认领池" },
+          fromCapsule: { source: capsuleSource(res?.capsule ?? c), no: c.no, title: c.title, note: "来自项目待认领池" },
         });
       } else {
         load();
