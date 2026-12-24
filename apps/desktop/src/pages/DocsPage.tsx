@@ -4,6 +4,7 @@ import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } 
 import { Dialog } from "../components/Dialog";
 import { FilterTabs } from "../components/FilterTabs";
 import { Icon, type IconName } from "../components/Icon";
+import { KbHealthPanel } from "../components/KbHealthPanel";
 import { KbQaPanel } from "../components/KbQaPanel";
 import { MethodTag } from "../components/MethodTag";
 import { Markdown } from "../components/Markdown";
@@ -139,7 +140,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [busy, setBusy] = useState(false);
   const [qaOpen, setQaOpen] = useState(false);
   const [qaFocusTick, setQaFocusTick] = useState(0);
-  const [viewMode, setViewMode] = useState<"docs" | "history">("docs");
+  const [viewMode, setViewMode] = useState<"docs" | "history" | "health">("docs");
   const [navW, setNavW] = usePaneWidth("dp.kbNavWidth", NAV);
   const [qaW, setQaW] = usePaneWidth("dp.kbQaWidth", QA);
   const [groupPref, setGroupPref] = useState<GroupBy>(() => {
@@ -347,6 +348,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     if (Object.keys(open).length) saveFolds(open);
     pick(path);
   };
+  const clearFilters = () => { setQuery(""); setCat("all"); setAttrs([]); setTag(""); setRootFilter(""); };
   const act = async (f: () => Promise<unknown>) => { setBusy(true); try { await f(); } catch (e) { toastError(e); } finally { setBusy(false); } };
 
   // 仅当项目根及全部子项目均不存在 .ai/ 或 docs/ 时提示骨架缺失；任一存在即不再催补根骨架
@@ -427,9 +429,18 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             >
               <Icon name="clock" size={12} />项目历史
             </button>
+            <button
+              className={viewMode === "health" ? "on" : ""}
+              aria-pressed={viewMode === "health"}
+              title="文档数量、需复核占比、模块覆盖、引用与篇幅，只统计文档"
+              onClick={async () => { if (await leave()) { setDraft(null); setViewMode("health"); } }}
+            >
+              <Icon name="checkCircle" size={12} />健康度
+            </button>
           </div>
         )}
         <div className="spacer" data-tauri-drag-region />
+        {viewMode === "health" && <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={() => load(undefined, !!activeTeam?.connected)}><Icon name="refresh" /></button>}
         {viewMode === "docs" && (
           <>
             <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(undefined, !!activeTeam?.connected); }}><Icon name="refresh" /></button>
@@ -533,6 +544,13 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           )}
           {qaOpen && curProject && qaSplitter}
         </div>
+      ) : viewMode === "health" ? (
+        <KbHealthPanel
+          projectId={pid}
+          version={entries}
+          onOpenDoc={(path) => { clearFilters(); setViewMode("docs"); reveal(path); }}
+          onShowCategory={(c, staleOnly) => { clearFilters(); setCat(c); if (staleOnly) setAttrs(["stale"]); setViewMode("docs"); }}
+        />
       ) : (
         <div className={"docs-body" + (qaOpen ? " with-qa" : "")} style={paneVars}>
           <div className="docs-nav">

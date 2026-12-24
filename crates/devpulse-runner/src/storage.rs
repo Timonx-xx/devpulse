@@ -107,6 +107,11 @@ pub fn strip_verbatim_prefix(raw: &str) -> String {
     s.to_string()
 }
 
+/// 供界面展示的路径文本。
+pub fn display_path(path: &Path) -> String {
+    strip_verbatim_prefix(&path.to_string_lossy())
+}
+
 pub fn clean_path(path: &Path) -> PathBuf {
     PathBuf::from(strip_verbatim_prefix(&path.to_string_lossy()))
 }

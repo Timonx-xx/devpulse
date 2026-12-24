@@ -416,3 +416,24 @@ fn task_status_stopped_roundtrip_and_legacy_interrupted_migration() {
         .unwrap();
     assert_eq!(s.get_task(&d.task.id).unwrap().status, TaskStatus::Stopped);
 }
+
+#[test]
+fn kb_doc_uses_counts_distinct_turns_and_skips_index_only() {
+    let (mut s, pid) = store_with_project();
+    let sid = s.create_task(&NewTask { project_id: Some(pid.clone()), ..Default::default() }).unwrap().sessions[0].id.clone();
+    let t1 = s.start_turn(&sid, TurnIntent::Start, "a").unwrap();
+    let plan = json!({"type":"knowledge","entries":[
+        {"path":"docs/a.md","mode":"full"}, {"path":"docs/b.md","mode":"index"}, {"path":"docs/old.md"}
+    ]});
+    s.append_item(&t1.id, ItemKind::Notice, None, &plan).unwrap();
+    s.append_item(&t1.id, ItemKind::Notice, None, &json!({"type":"knowledge_expanded","path":"docs/a.md"})).unwrap();
+    s.append_item(&t1.id, ItemKind::Notice, None, &json!({"type":"other","path":"docs/c.md"})).unwrap();
+    s.finish_turn(&t1.id, TurnStatus::Completed, None).unwrap();
+    let t2 = s.start_turn(&sid, TurnIntent::FollowUp, "b").unwrap();
+    for p in ["docs/a.md", "docs/b.md"] {
+        s.append_item(&t2.id, ItemKind::Notice, None, &json!({"type":"knowledge_expanded","path":p})).unwrap();
+    }
+    let uses = s.kb_doc_uses(&pid).unwrap();
+    assert_eq!((uses.len(), uses["docs/a.md"], uses["docs/b.md"], uses["docs/old.md"]), (3, 2, 1, 1));
+    assert!(s.kb_doc_uses("other").unwrap().is_empty());
+}

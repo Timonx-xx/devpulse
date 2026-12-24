@@ -21,7 +21,7 @@ use crate::project::{self, KbRoot};
 
 /// 注入块的起始标记；引擎回显用户消息时据此剔除，不在会话里重复展示。
 pub const INJECT_TAG: &str = "<devpulse-knowledge>";
-const MAX_FILE: u64 = 512 * 1024;
+pub(crate) const MAX_FILE: u64 = 512 * 1024;
 const EXCERPT: usize = 1600;
 
 pub const POLICY_PRIORITY: &str = "priority";
@@ -86,7 +86,7 @@ pub struct Entry {
     #[serde(skip)]
     head_lines: usize,
     #[serde(skip)]
-    body: String,
+    pub(crate) body: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

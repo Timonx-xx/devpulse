@@ -576,7 +576,7 @@ export function CapsulesPage() {
                             disabled={claimingId === c.id || deletingId === c.id}
                             onClick={() => claimPoolItem(c, true)}
                           >
-                            认领并派活
+                            认领并让 Agent 开工
                           </button>
                         </>
                       )}
@@ -1491,7 +1491,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
               {claiming ? "认领中…" : "认领此事项"}
             </button>
             <button className="btn primary small" disabled={claiming || deleting} onClick={() => claimHere(true)}>
-              认领并派活
+              认领并让 Agent 开工
             </button>
             {canDeletePoolCapsule(c, me) && (
               <button className="btn small danger" disabled={deleting || claiming} onClick={deleteHere}>

@@ -142,7 +142,7 @@ pub fn discover_agents() -> Vec<QaAgentInfo> {
     let opencode_bin = locate_cli("DEVPULSE_OPENCODE_BIN", "opencode", &[".local/bin/opencode", ".opencode/bin/opencode"]);
     let gemini_bin = locate_cli("DEVPULSE_GEMINI_BIN", "gemini", &[".local/bin/gemini"]);
 
-    let fmt_path = |p: &Option<PathBuf>| p.as_ref().map(|x| x.to_string_lossy().into_owned());
+    let fmt_path = |p: &Option<PathBuf>| p.as_ref().map(|x| crate::storage::display_path(x));
     vec![
         QaAgentInfo {
             id: "codex".into(),

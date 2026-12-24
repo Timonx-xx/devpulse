@@ -624,6 +624,26 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// 项目内各知识库文档的引用回合数：正文随派活附带，或被 Agent 展开阅读；仅列入索引的不计。
+    pub fn kb_doc_uses(&self, project_id: &str) -> Result<std::collections::HashMap<String, usize>> {
+        let mut st = self.conn.prepare(
+            "WITH n AS (
+               SELECT i.turn_id, i.payload, json_extract(i.payload,'$.type') AS ty
+               FROM tasks k JOIN sessions s ON s.task_id=k.id JOIN turn_items i ON i.session_id=s.id
+               WHERE k.project_id=?1 AND k.deleted_at IS NULL AND i.kind=?2
+             )
+             SELECT path, COUNT(DISTINCT turn_id) FROM (
+               SELECT n.turn_id, json_extract(e.value,'$.path') AS path
+               FROM n, json_each(n.payload,'$.entries') e
+               WHERE n.ty='knowledge' AND COALESCE(json_extract(e.value,'$.mode'),'full') IN ('full','partial_pointer')
+               UNION ALL
+               SELECT turn_id, json_extract(payload,'$.path') FROM n WHERE ty='knowledge_expanded'
+             ) WHERE path IS NOT NULL GROUP BY path",
+        )?;
+        let rows = st.query_map(params![project_id, ItemKind::Notice.as_str()], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// 每个任务的最新会话 + 最新回合摘要。
     pub fn task_briefs(&self) -> Result<Vec<TaskBrief>> {
         let mut st = self.conn.prepare(

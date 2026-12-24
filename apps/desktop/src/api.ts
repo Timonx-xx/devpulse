@@ -40,6 +40,16 @@ export interface KbEntry {
   freshness: { state: "fresh" | "stale" | "unlinked" | "unknown"; changed: string[] };
   api: KbApi | null;
 }
+/** 知识库健康度，字段含义见 Rust 侧 kb_health.rs。 */
+export interface KbHealth {
+  total: number; api_entries: number;
+  categories: { category: KbCategory; count: number; stale: number }[];
+  fresh: number; stale: number; unlinked: number; unknown: number;
+  modules: { name: string; paths: string[]; docs: number; stale: number }[] | null;
+  refs: { path: string; title: string; category: KbCategory; uses: number; links: number }[];
+  unreferenced: number;
+  long_docs: { path: string; title: string; tokens: number; limit: number; bytes: number; reason: "budget" | "read" | "skipped" }[];
+}
 export interface KbHit { path: string; line: number | null; snippet: string }
 export interface KnowledgeManifestItem {
   path: string;
@@ -909,6 +919,7 @@ export const api = {
   kbApifox: (id: string, project: string | null) => invoke<number>("kb_apifox", { id, project }),
   kbList: (id: string, extraProjectIds?: string[]) =>
     invoke<KbEntry[]>("kb_list", { id, extraProjectIds: extraProjectIds ?? null }),
+  kbHealth: (id: string) => invoke<KbHealth>("kb_health", { id }),
   kbSearch: (id: string, query: string, extraProjectIds?: string[]) =>
     invoke<KbHit[]>("kb_search", { id, query, extraProjectIds: extraProjectIds ?? null }),
   kbMatch: (id: string, prompt: string) => invoke<KbEntry[]>("kb_match", { id, prompt }),

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, git, history, kb_qa, knowledge, project, quota, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, git, history, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::menu::{Menu, MenuItem};
@@ -491,6 +491,21 @@ async fn kb_list(st: State<'_, AppState>, id: String, extra_project_ids: Option<
     tauri::async_runtime::spawn_blocking(move || Ok(knowledge::list_with_overlays(local_root.as_deref(), &overlays)))
         .await
         .map_err(err)?
+}
+
+/// 知识库健康度：只统计文档，不返回任何任务或成员信息。
+#[tauri::command]
+async fn kb_health(st: State<'_, AppState>, id: String) -> CmdResult<kb_health_stats::KbHealth> {
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &[])?;
+    let uses = store(&st).kb_doc_uses(&id).map_err(err)?;
+    let saved = load_saved_history_ends(&st, &id);
+    let limit = st.engine.knowledge_budget().l0_max_tokens;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ends = local_root.as_deref().map(|r| saved.unwrap_or_else(|| history::detect_ends(r)));
+        Ok(kb_health_stats::compute(local_root.as_deref(), &overlays, ends.as_deref(), &uses, limit))
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -1747,6 +1762,7 @@ pub fn run() {
             scaffold_docs,
             kb_apifox,
             kb_list,
+            kb_health,
             kb_search,
             kb_match,
             kb_plan,

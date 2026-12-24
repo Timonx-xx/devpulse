@@ -13,6 +13,7 @@ pub mod env;
 pub mod feishu;
 pub mod git;
 pub mod history;
+pub mod kb_health;
 pub mod kb_mcp;
 pub mod kb_qa;
 pub mod knowledge;

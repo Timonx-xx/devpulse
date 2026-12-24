@@ -869,7 +869,7 @@ pub async fn check_one(cfg: &AgentConfig) -> AgentVersionInfo {
         id: cfg.id.clone(),
         name: cfg.name.clone(),
         found: true,
-        binary_path: Some(bin_path.to_string_lossy().into_owned()),
+        binary_path: Some(crate::storage::display_path(&bin_path)),
         current_raw: raw_ver,
         current_version,
         latest_version,

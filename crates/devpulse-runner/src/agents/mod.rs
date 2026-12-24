@@ -748,7 +748,7 @@ pub async fn scan_all(configs: Vec<AgentConfig>) -> Vec<AgentDiscovery> {
                 builtin: cfg.builtin,
                 enabled: cfg.enabled,
                 found: bin.is_some(),
-                binary_path: bin.map(|p| p.to_string_lossy().into_owned()),
+                binary_path: bin.map(|p| crate::storage::display_path(&p)),
                 command: cfg.command.clone(),
                 args: cfg.effective_args(),
                 version,
@@ -812,7 +812,7 @@ pub async fn probe_agent(cfg: &AgentConfig) -> AgentProbe {
         return out;
     };
     out.found = true;
-    out.binary_path = Some(bin.to_string_lossy().into_owned());
+    out.binary_path = Some(crate::storage::display_path(&bin));
     let bin_for_ver = bin.clone();
     out.version = tokio::task::spawn_blocking(move || read_cli_version(&bin_for_ver, Duration::from_secs(3)))
         .await

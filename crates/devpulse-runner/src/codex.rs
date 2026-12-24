@@ -150,7 +150,7 @@ pub async fn probe() -> CodexProbe {
     };
     out.found = true;
     out.native = bin.native;
-    out.binary_path = Some(bin.path.to_string_lossy().into_owned());
+    out.binary_path = Some(crate::storage::display_path(&bin.path));
     {
         let b = bin.clone();
         out.version = tokio::task::spawn_blocking(move || {
