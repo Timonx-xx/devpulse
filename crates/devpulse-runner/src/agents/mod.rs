@@ -595,12 +595,12 @@ pub fn resolve_actual_native_rule_paths(
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    let mut push_rel = |rel: &str, p: PathBuf| {
+    let push_rel = |rel: &str, p: PathBuf, out_vec: &mut Vec<(String, PathBuf)>, seen_set: &mut HashSet<String>| {
         if is_confined_rule_file(local_root, &p, MAX_RULE_BYTES) {
             let norm = rel.replace('\\', "/");
             let key = if cfg!(windows) { norm.to_ascii_lowercase() } else { norm.clone() };
-            if seen.insert(key) {
-                out.push((norm, p));
+            if seen_set.insert(key) {
+                out_vec.push((norm, p));
             }
         }
     };
@@ -636,8 +636,9 @@ pub fn resolve_actual_native_rule_paths(
             for src in sources {
                 let p = PathBuf::from(src);
                 let abs = if p.is_absolute() { p } else { local_root.join(&p) };
-                if let Ok(rel) = abs.strip_prefix(local_root) {
-                    push_rel(&rel.to_string_lossy(), abs);
+                let rel_owned = abs.strip_prefix(local_root).ok().map(|r| r.to_string_lossy().into_owned());
+                if let Some(rel) = rel_owned {
+                    push_rel(&rel, abs, &mut out, &mut seen);
                 } else if abs.is_file() {
                     let norm = abs.to_string_lossy().replace('\\', "/");
                     if seen.insert(norm.clone()) {
@@ -648,7 +649,7 @@ pub fn resolve_actual_native_rule_paths(
             return out;
         }
         for name in ["AGENTS.override.md", "AGENTS.md"] {
-            push_rel(name, local_root.join(name));
+            push_rel(name, local_root.join(name), &mut out, &mut seen);
         }
         return out;
     }
@@ -656,37 +657,37 @@ pub fn resolve_actual_native_rule_paths(
     match id.as_str() {
         "claude" => {
             for name in ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"] {
-                push_rel(name, local_root.join(name));
+                push_rel(name, local_root.join(name), &mut out, &mut seen);
             }
             push_dir_glob(".claude/rules", ".md", &mut out, &mut seen);
         }
         "antigravity" | "gemini" => {
             for name in ["GEMINI.md", "AGENTS.md"] {
-                push_rel(name, local_root.join(name));
+                push_rel(name, local_root.join(name), &mut out, &mut seen);
             }
             push_dir_glob(".agents/rules", ".md", &mut out, &mut seen);
         }
         "opencode" => {
             let agents_p = local_root.join("AGENTS.md");
             if is_confined_rule_file(local_root, &agents_p, MAX_RULE_BYTES) {
-                push_rel("AGENTS.md", agents_p);
+                push_rel("AGENTS.md", agents_p, &mut out, &mut seen);
             } else {
-                push_rel("CLAUDE.md", local_root.join("CLAUDE.md"));
+                push_rel("CLAUDE.md", local_root.join("CLAUDE.md"), &mut out, &mut seen);
             }
         }
         "cursor" => {
             for name in [".cursorrules", "AGENTS.md"] {
-                push_rel(name, local_root.join(name));
+                push_rel(name, local_root.join(name), &mut out, &mut seen);
             }
             push_dir_glob(".cursor/rules", ".mdc", &mut out, &mut seen);
         }
         "grok" => {
             for name in ["GROK.md", "AGENTS.md", "CLAUDE.md"] {
-                push_rel(name, local_root.join(name));
+                push_rel(name, local_root.join(name), &mut out, &mut seen);
             }
         }
         "copilot" => {
-            push_rel(".github/copilot-instructions.md", local_root.join(".github/copilot-instructions.md"));
+            push_rel(".github/copilot-instructions.md", local_root.join(".github/copilot-instructions.md"), &mut out, &mut seen);
             push_dir_glob(".github/instructions", ".instructions.md", &mut out, &mut seen);
         }
         _ => {}

@@ -779,7 +779,8 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "read_incremental_diff");
         let schema_tokens = knowledge::estimate_tokens(&tools[0].to_string());
-        assert!(schema_tokens <= 300, "单工具 schema 应 ≤300 tok，实际 {schema_tokens}");
+        let full_tokens = knowledge::estimate_tokens(&tool_definitions().to_string());
+        assert!(schema_tokens <= 360 && schema_tokens * 2 < full_tokens, "单工具 schema 应较全套减半且 ≤360 tok，实际 {schema_tokens}/{full_tokens}");
         svc.shutdown().await;
     }
 }

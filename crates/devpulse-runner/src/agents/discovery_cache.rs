@@ -171,7 +171,7 @@ pub async fn scan_all_cached(
     configs: Vec<AgentConfig>,
     force_refresh: bool,
 ) -> (Vec<AgentDiscovery>, usize) {
-    let cur_path_hash = hash_str_short(&tool_path());
+    let cur_path_hash = hash_str_short(&tool_path().to_string_lossy());
     let cached_snap = {
         let st = store.lock().unwrap_or_else(|e| e.into_inner());
         load_discovery_cache(&st)
@@ -1188,7 +1188,7 @@ fn scan_rule_dir(dir: &Path, ext: &str, confine_root: Option<&Path>, mut on_file
 }
 
 fn detect_rule_trigger(path: &Path) -> &'static str {
-    let Ok((txt, _, _)) = read_text_capped(path, 8192) else {
+    let Some((txt, _, _)) = read_text_capped(path, 8192) else {
         return "always_on";
     };
     let head: String = txt.lines().take(20).collect::<Vec<_>>().join("\n").to_ascii_lowercase();

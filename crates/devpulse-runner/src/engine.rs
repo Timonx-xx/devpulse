@@ -6663,7 +6663,12 @@ print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result"
         let sys_idx = a0.iter().position(|x| x == "--append-system-prompt").expect("首轮应带系统提示");
         assert!(!a0[sys_idx + 1].contains("严禁修改任何文件"), "只读说明不得写入系统提示词");
         assert!(a0.windows(2).any(|w| w == ["--permission-mode", "plan"]));
-        assert!(a0.windows(2).any(|w| w == ["--disallowedTools", "Edit,Write,NotebookEdit"]));
+        let dis0_idx = a0.iter().position(|x| x == "--disallowedTools").expect("只读轮应带 --disallowedTools");
+        let dis0_items: Vec<&str> = a0[dis0_idx + 1].split(',').collect();
+        for req_tool in ["Edit", "Write", "NotebookEdit"] {
+            assert!(dis0_items.contains(&req_tool), "只读轮应禁用 {req_tool}: {dis0_items:?}");
+        }
+        assert!(!dis0_items.contains(&"mcp__*"), "不得用 mcp__* 误杀 devpulse_kb");
         assert!(a0.windows(2).any(|w| w == ["--effort", "low"]), "只读分析默认降推理强度为 low");
         assert!(a0.windows(2).any(|w| w == ["--model", "claude-sonnet-4-6"]), "不换小模型");
         assert!(prompt_of(0).contains("只读分析定位"));
@@ -6682,7 +6687,11 @@ print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result"
         // 验证 TS-02 + TS-03：第 3 轮后续切回只读也有只读说明与只读沙箱，且不重发已注入 L0
         let a2 = args_of(2);
         assert!(a2.windows(2).any(|w| w == ["--permission-mode", "plan"]));
-        assert!(a2.windows(2).any(|w| w == ["--disallowedTools", "Edit,Write,NotebookEdit"]));
+        let dis2_idx = a2.iter().position(|x| x == "--disallowedTools").expect("切回只读轮应带 --disallowedTools");
+        let dis2_items: Vec<&str> = a2[dis2_idx + 1].split(',').collect();
+        for req_tool in ["Edit", "Write", "NotebookEdit"] {
+            assert!(dis2_items.contains(&req_tool), "切回只读轮应禁用 {req_tool}: {dis2_items:?}");
+        }
         assert!(prompt_of(2).contains("只读分析定位"));
         assert!(!prompt_of(2).contains("必读总规范"), "TS-03：已注入的 L0 不得重发");
 
