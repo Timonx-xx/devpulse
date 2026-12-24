@@ -3220,6 +3220,8 @@ pub fn run() {
             archive::task_archive,
             archive::task_unarchive,
             archive::task_workspace_released,
+            archive::worktree_quota_status,
+            archive::worktree_quota_clean,
             diff_stat,
             diff_file,
             git_overview,

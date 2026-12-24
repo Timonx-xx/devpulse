@@ -236,7 +236,7 @@ pub fn inspect_usage(data_dir: &Path) -> DataDirUsage {
     u
 }
 
-fn dir_size(dir: &Path) -> (usize, u64) {
+pub(crate) fn dir_size(dir: &Path) -> (usize, u64) {
     let mut files = 0usize;
     let mut bytes = 0u64;
     let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };

@@ -113,6 +113,22 @@ fn default_auto_archive_days() -> u32 {
     crate::auto_archive::DEFAULT_AUTO_ARCHIVE_DAYS
 }
 
+fn default_worktree_quota_mb() -> u64 {
+    crate::auto_archive::DEFAULT_WORKTREE_QUOTA_MB
+}
+
+fn default_worktree_max_count() -> u32 {
+    crate::auto_archive::DEFAULT_WORKTREE_MAX_COUNT
+}
+
+fn default_worktree_auto_clean_enabled() -> bool {
+    true
+}
+
+fn default_worktree_auto_clean_limit() -> u32 {
+    crate::auto_archive::DEFAULT_WORKTREE_AUTO_CLEAN_LIMIT
+}
+
 fn default_kb_l0_max_tokens() -> usize {
     knowledge::DEFAULT_L0_TARGET_TOKENS
 }
@@ -186,6 +202,18 @@ pub struct EngineSettings {
     /// 会话自动归档闲置天数（默认 7 天，范围 1..=365）。
     #[serde(default = "default_auto_archive_days")]
     pub auto_archive_days: u32,
+    /// 隔离 worktree 总磁盘配额上限（MB，默认 10240 即 10 GB；0 表示不限制）。
+    #[serde(default = "default_worktree_quota_mb")]
+    pub worktree_quota_mb: u64,
+    /// 隔离 worktree 保留数量上限（默认 20 个；0 表示不限制）。
+    #[serde(default = "default_worktree_max_count")]
+    pub worktree_max_count: u32,
+    /// 超出 worktree 磁盘配额或数量上限时自动清理最久未活跃的干净工作区（默认开启，分支保留）。
+    #[serde(default = "default_worktree_auto_clean_enabled")]
+    pub worktree_auto_clean_enabled: bool,
+    /// 单次自动清理 worktree 上限（默认 10 个，范围 1..=100）。
+    #[serde(default = "default_worktree_auto_clean_limit")]
+    pub worktree_auto_clean_limit: u32,
     /// 本机偏离检测默认策略：`warn_confirm`（默认，提示确认不静默放行也不硬阻断）/ `block`（强制阻断）。
     /// 团队项目若管理员在 Hub 设为 `block`，以管理员强制策略优先。
     #[serde(default = "default_drift_enforcement")]
@@ -223,6 +251,10 @@ impl Default for EngineSettings {
             auto_scaffold_kb: false,
             auto_archive_enabled: true,
             auto_archive_days: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_DAYS,
+            worktree_quota_mb: crate::auto_archive::DEFAULT_WORKTREE_QUOTA_MB,
+            worktree_max_count: crate::auto_archive::DEFAULT_WORKTREE_MAX_COUNT,
+            worktree_auto_clean_enabled: true,
+            worktree_auto_clean_limit: crate::auto_archive::DEFAULT_WORKTREE_AUTO_CLEAN_LIMIT,
             drift_enforcement: default_drift_enforcement(),
             stall_detection_enabled: true,
             readonly_wrap_up_calls: default_readonly_wrap_up_calls(),
@@ -586,6 +618,9 @@ impl Engine {
             None => (EngineSettings::default(), false),
         };
         s.auto_archive_days = crate::auto_archive::clamp_auto_archive_days(s.auto_archive_days);
+        s.worktree_quota_mb = crate::auto_archive::clamp_worktree_quota_mb(s.worktree_quota_mb);
+        s.worktree_max_count = crate::auto_archive::clamp_worktree_max_count(s.worktree_max_count);
+        s.worktree_auto_clean_limit = crate::auto_archive::clamp_worktree_auto_clean_limit(s.worktree_auto_clean_limit);
         let b = knowledge::KnowledgeBudget::clamped_with_custom(
             s.kb_l0_max_tokens,
             s.kb_l1_max_tokens,
@@ -806,6 +841,31 @@ impl Engine {
                 "自动归档天数需在 {} 到 {} 天之间",
                 crate::auto_archive::MIN_AUTO_ARCHIVE_DAYS,
                 crate::auto_archive::MAX_AUTO_ARCHIVE_DAYS
+            )));
+        }
+        if s.worktree_quota_mb != 0
+            && !(crate::auto_archive::MIN_WORKTREE_QUOTA_MB..=crate::auto_archive::MAX_WORKTREE_QUOTA_MB)
+                .contains(&s.worktree_quota_mb)
+        {
+            return Err(EngineError::Invalid(format!(
+                "工作区磁盘配额需为 0（不限）或 {} MB 到 {} MB 之间",
+                crate::auto_archive::MIN_WORKTREE_QUOTA_MB,
+                crate::auto_archive::MAX_WORKTREE_QUOTA_MB
+            )));
+        }
+        if s.worktree_max_count > crate::auto_archive::MAX_WORKTREE_MAX_COUNT {
+            return Err(EngineError::Invalid(format!(
+                "工作区数量上限需在 0（不限）到 {} 之间",
+                crate::auto_archive::MAX_WORKTREE_MAX_COUNT
+            )));
+        }
+        if !(crate::auto_archive::MIN_WORKTREE_AUTO_CLEAN_LIMIT..=crate::auto_archive::MAX_WORKTREE_AUTO_CLEAN_LIMIT)
+            .contains(&s.worktree_auto_clean_limit)
+        {
+            return Err(EngineError::Invalid(format!(
+                "单次自动清理上限需在 {} 到 {} 之间",
+                crate::auto_archive::MIN_WORKTREE_AUTO_CLEAN_LIMIT,
+                crate::auto_archive::MAX_WORKTREE_AUTO_CLEAN_LIMIT
             )));
         }
         let mut normalized = s.clone();

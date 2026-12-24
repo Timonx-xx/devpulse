@@ -12,12 +12,22 @@ use devpulse_core::model::*;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Engine, EngineError, EngineEvent, Result};
-use crate::git;
+use crate::{git, storage};
 
 pub const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
 pub const MIN_AUTO_ARCHIVE_DAYS: u32 = 1;
 pub const MAX_AUTO_ARCHIVE_DAYS: u32 = 365;
 const MS_PER_DAY: i64 = 86_400_000;
+
+pub const DEFAULT_WORKTREE_QUOTA_MB: u64 = 10 * 1024;
+pub const MIN_WORKTREE_QUOTA_MB: u64 = 256;
+pub const MAX_WORKTREE_QUOTA_MB: u64 = 1024 * 1024;
+pub const DEFAULT_WORKTREE_MAX_COUNT: u32 = 20;
+pub const MAX_WORKTREE_MAX_COUNT: u32 = 500;
+pub const DEFAULT_WORKTREE_AUTO_CLEAN_LIMIT: u32 = 10;
+pub const MIN_WORKTREE_AUTO_CLEAN_LIMIT: u32 = 1;
+pub const MAX_WORKTREE_AUTO_CLEAN_LIMIT: u32 = 100;
+const BYTES_PER_MB: u64 = 1024 * 1024;
 
 pub fn clamp_auto_archive_days(days: u32) -> u32 {
     if days == 0 {
@@ -25,6 +35,72 @@ pub fn clamp_auto_archive_days(days: u32) -> u32 {
     } else {
         days.clamp(MIN_AUTO_ARCHIVE_DAYS, MAX_AUTO_ARCHIVE_DAYS)
     }
+}
+
+pub fn clamp_worktree_quota_mb(mb: u64) -> u64 {
+    if mb == 0 {
+        0
+    } else {
+        mb.clamp(MIN_WORKTREE_QUOTA_MB, MAX_WORKTREE_QUOTA_MB)
+    }
+}
+
+pub fn clamp_worktree_max_count(count: u32) -> u32 {
+    count.min(MAX_WORKTREE_MAX_COUNT)
+}
+
+pub fn clamp_worktree_auto_clean_limit(limit: u32) -> u32 {
+    if limit == 0 {
+        DEFAULT_WORKTREE_AUTO_CLEAN_LIMIT
+    } else {
+        limit.clamp(MIN_WORKTREE_AUTO_CLEAN_LIMIT, MAX_WORKTREE_AUTO_CLEAN_LIMIT)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeQuotaEntry {
+    pub task_id: Option<String>,
+    pub title: String,
+    pub project_name: Option<String>,
+    pub path: String,
+    pub branch: Option<String>,
+    pub bytes: u64,
+    pub files: usize,
+    pub last_activity_at: i64,
+    pub archived: bool,
+    pub orphan: bool,
+    pub reclaimable: bool,
+    pub protected_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeQuotaStatus {
+    pub quota_mb: u64,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub worktree_count: usize,
+    pub max_count: u32,
+    pub auto_clean_enabled: bool,
+    pub auto_clean_limit: u32,
+    pub over_quota: bool,
+    pub over_count: bool,
+    pub reclaimable_bytes: u64,
+    pub reclaimable_count: usize,
+    pub entries: Vec<WorktreeQuotaEntry>,
+    pub checked_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorktreeQuotaCleanReport {
+    pub cleaned_count: usize,
+    pub freed_bytes: u64,
+    pub cleaned_task_ids: Vec<String>,
+    pub cleaned_paths: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub hit_clean_limit: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -791,6 +867,429 @@ impl Engine {
         }
         Ok(true)
     }
+
+    /// 扫描当前 worktree 磁盘占用、数量与可回收清单。
+    pub async fn worktree_quota_status(self: &std::sync::Arc<Self>) -> Result<WorktreeQuotaStatus> {
+        let settings = self.settings();
+        let quota_mb = clamp_worktree_quota_mb(settings.worktree_quota_mb);
+        let max_count = clamp_worktree_max_count(settings.worktree_max_count);
+        let auto_clean_limit = clamp_worktree_auto_clean_limit(settings.worktree_auto_clean_limit);
+        let quota_bytes = quota_mb.saturating_mul(BYTES_PER_MB);
+        self.worktree_quota_status_with_limits(
+            quota_mb,
+            quota_bytes,
+            max_count,
+            settings.worktree_auto_clean_enabled,
+            auto_clean_limit,
+        )
+        .await
+    }
+
+    async fn worktree_quota_status_with_limits(
+        self: &std::sync::Arc<Self>,
+        quota_mb: u64,
+        quota_bytes: u64,
+        max_count: u32,
+        auto_clean_enabled: bool,
+        auto_clean_limit: u32,
+    ) -> Result<WorktreeQuotaStatus> {
+        let wt_root = self.data_dir().join("worktrees");
+        let now = ids::now_ms();
+
+        let snapshots = {
+            let store = self.store().lock().unwrap_or_else(|e| e.into_inner());
+            let tasks = store.list_local_tasks()?;
+            let mut list = Vec::new();
+            for task in tasks {
+                let Ok(session) = store.current_session(&task.id) else {
+                    continue;
+                };
+                if session.workspace_mode != WorkspaceMode::Worktree {
+                    continue;
+                }
+                let (project_name, project_root) = match task.project_id.as_deref() {
+                    Some(pid) => match store.get_project(pid) {
+                        Ok(p) => (Some(p.project.name), p.local_path.map(PathBuf::from)),
+                        Err(_) => (None, None),
+                    },
+                    None => (None, None),
+                };
+                let db_busy = store.is_task_busy(&task.id).unwrap_or(true);
+                let rt_busy = self.is_task_runtime_busy(&task.id);
+                list.push(TaskSnapshot {
+                    task,
+                    project_name,
+                    project_root,
+                    session,
+                    db_busy,
+                    rt_busy,
+                });
+            }
+            list
+        };
+
+        let entries = tokio::task::spawn_blocking(move || {
+            let mut entries = Vec::new();
+            let mut tracked_dirs: HashSet<PathBuf> = HashSet::new();
+
+            for snap in snapshots {
+                let Some(cwd_str) = snap.session.cwd.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let cwd = PathBuf::from(cwd_str);
+                if !cwd.is_dir() {
+                    continue;
+                }
+                let canon = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+                tracked_dirs.insert(canon);
+
+                let (files, bytes) = storage::dir_size(&cwd);
+                let (reclaimable, protected_reason, branch) = if snap.task.pinned {
+                    (false, Some("已置顶，永不自动清理".into()), snap.session.branch.clone())
+                } else if snap.rt_busy || snap.db_busy || snap.task.status == TaskStatus::Active {
+                    (false, Some("运行中或等待审批，永不自动清理".into()), snap.session.branch.clone())
+                } else {
+                    match check_workspace_safety(&snap.session, snap.project_root.as_deref()) {
+                        WorkspaceCheck::Clean { actual_branch, .. } => {
+                            (true, None, actual_branch.or(snap.session.branch.clone()))
+                        }
+                        WorkspaceCheck::Protected { reason, .. } => {
+                            (false, Some(reason), snap.session.branch.clone())
+                        }
+                    }
+                };
+
+                entries.push(WorktreeQuotaEntry {
+                    task_id: Some(snap.task.id),
+                    title: snap.task.title,
+                    project_name: snap.project_name,
+                    path: storage::display_path(&cwd),
+                    branch,
+                    bytes,
+                    files,
+                    last_activity_at: snap.task.last_activity_at,
+                    archived: snap.task.archived_at.is_some(),
+                    orphan: false,
+                    reclaimable,
+                    protected_reason,
+                });
+            }
+
+            // 扫描 data_dir/worktrees/ 中已无对应任务记录的孤立 worktree 目录
+            if let Ok(rd) = std::fs::read_dir(&wt_root) {
+                for dir_entry in rd.flatten() {
+                    let path = dir_entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if tracked_dirs.contains(&canon) {
+                        continue;
+                    }
+                    let (files, bytes) = storage::dir_size(&path);
+                    let mtime = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let (reclaimable, protected_reason, branch) = match git::inspect_worktree(&path) {
+                        Ok(ws) if !ws.clean => (
+                            false,
+                            Some(format!("孤立目录存在 {} 处未提交改动，已保留", ws.dirty_count)),
+                            ws.branch,
+                        ),
+                        Ok(ws) => (true, None, ws.branch),
+                        Err(_) => {
+                            // 若不是有效 git worktree，仍标记为可清理孤立目录仅当其包含 .git 文件或为空目录
+                            if path.join(".git").is_file() || files == 0 {
+                                (true, None, None)
+                            } else {
+                                (false, Some("孤立目录无法确认 Git 状态，已保留".into()), None)
+                            }
+                        }
+                    };
+                    let title = path
+                        .file_name()
+                        .map(|n| format!("遗留工作区 {}", n.to_string_lossy()))
+                        .unwrap_or_else(|| "遗留工作区".into());
+                    entries.push(WorktreeQuotaEntry {
+                        task_id: None,
+                        title,
+                        project_name: None,
+                        path: storage::display_path(&path),
+                        branch,
+                        bytes,
+                        files,
+                        last_activity_at: mtime,
+                        archived: true,
+                        orphan: true,
+                        reclaimable,
+                        protected_reason,
+                    });
+                }
+            }
+
+            // 清理顺序：孤立目录优先 → 已归档优先 → 最久未活跃优先 → 体积大优先
+            entries.sort_by(|a, b| {
+                b.reclaimable
+                    .cmp(&a.reclaimable)
+                    .then_with(|| b.orphan.cmp(&a.orphan))
+                    .then_with(|| b.archived.cmp(&a.archived))
+                    .then_with(|| a.last_activity_at.cmp(&b.last_activity_at))
+                    .then_with(|| b.bytes.cmp(&a.bytes))
+            });
+            entries
+        })
+        .await
+        .map_err(|e| EngineError::Invalid(format!("扫描工作区配额失败：{e}")))?;
+
+        let used_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+        let worktree_count = entries.len();
+        let reclaimable_bytes: u64 = entries.iter().filter(|e| e.reclaimable).map(|e| e.bytes).sum();
+        let reclaimable_count = entries.iter().filter(|e| e.reclaimable).count();
+        let over_quota = quota_bytes > 0 && used_bytes > quota_bytes;
+        let over_count = max_count > 0 && worktree_count > max_count as usize;
+
+        Ok(WorktreeQuotaStatus {
+            quota_mb,
+            quota_bytes,
+            used_bytes,
+            worktree_count,
+            max_count,
+            auto_clean_enabled,
+            auto_clean_limit,
+            over_quota,
+            over_count,
+            reclaimable_bytes,
+            reclaimable_count,
+            entries,
+            checked_at: now,
+        })
+    }
+
+    /// 按磁盘配额与工作区数量上限执行清理（最多清理 `worktree_auto_clean_limit` 个，仅清理干净且未置顶/未运行的工作区，分支完整保留）。
+    pub async fn run_worktree_quota_clean(
+        self: &std::sync::Arc<Self>,
+        respect_enabled: bool,
+    ) -> Result<WorktreeQuotaCleanReport> {
+        let settings = self.settings();
+        if respect_enabled && !settings.worktree_auto_clean_enabled {
+            return Ok(WorktreeQuotaCleanReport::default());
+        }
+        let quota_mb = clamp_worktree_quota_mb(settings.worktree_quota_mb);
+        let quota_bytes = quota_mb.saturating_mul(BYTES_PER_MB);
+        let max_count = clamp_worktree_max_count(settings.worktree_max_count);
+        let clean_limit = clamp_worktree_auto_clean_limit(settings.worktree_auto_clean_limit);
+        self.enforce_worktree_quota_with_bytes(quota_mb, quota_bytes, max_count, clean_limit)
+            .await
+    }
+
+    pub(crate) async fn enforce_worktree_quota_with_bytes(
+        self: &std::sync::Arc<Self>,
+        quota_mb: u64,
+        quota_bytes: u64,
+        max_count: u32,
+        clean_limit: u32,
+    ) -> Result<WorktreeQuotaCleanReport> {
+        let status = self
+            .worktree_quota_status_with_limits(quota_mb, quota_bytes, max_count, true, clean_limit)
+            .await?;
+        let mut report = WorktreeQuotaCleanReport {
+            before_bytes: status.used_bytes,
+            after_bytes: status.used_bytes,
+            ..Default::default()
+        };
+        if !status.over_quota && !status.over_count {
+            return Ok(report);
+        }
+
+        let mut cur_bytes = status.used_bytes;
+        let mut cur_count = status.worktree_count;
+        let max_clean = clean_limit.max(1) as usize;
+
+        for entry in status.entries.into_iter().filter(|e| e.reclaimable) {
+            let still_over_quota = quota_bytes > 0 && cur_bytes > quota_bytes;
+            let still_over_count = max_count > 0 && cur_count > max_count as usize;
+            if !still_over_quota && !still_over_count {
+                break;
+            }
+            if report.cleaned_count >= max_clean {
+                report.hit_clean_limit = true;
+                break;
+            }
+
+            if let Some(ref tid) = entry.task_id {
+                match self.try_release_worktree_for_quota(tid).await {
+                    Ok(true) => {
+                        report.cleaned_count += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(entry.bytes);
+                        report.cleaned_task_ids.push(tid.clone());
+                        report.cleaned_paths.push(entry.path.clone());
+                        cur_bytes = cur_bytes.saturating_sub(entry.bytes);
+                        cur_count = cur_count.saturating_sub(1);
+                    }
+                    Ok(false) => {
+                        report.skipped.push(entry.title);
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("{}：{}", entry.title, e));
+                    }
+                }
+            } else if entry.orphan {
+                let path = PathBuf::from(&entry.path);
+                let wt_root = self.data_dir().join("worktrees");
+                match self.try_remove_orphan_worktree(&wt_root, &path).await {
+                    Ok(true) => {
+                        report.cleaned_count += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(entry.bytes);
+                        report.cleaned_paths.push(entry.path.clone());
+                        cur_bytes = cur_bytes.saturating_sub(entry.bytes);
+                        cur_count = cur_count.saturating_sub(1);
+                    }
+                    Ok(false) => {
+                        report.skipped.push(entry.title);
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("{}：{}", entry.title, e));
+                    }
+                }
+            }
+        }
+
+        report.after_bytes = cur_bytes;
+        Ok(report)
+    }
+
+    async fn try_release_worktree_for_quota(self: &std::sync::Arc<Self>, task_id: &str) -> Result<bool> {
+        let _gate = self.lock_workspace_exclusive().await;
+        let (task, sessions, project_root) = {
+            let store = self.store().lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(task) = store.get_task(task_id) else {
+                return Ok(false);
+            };
+            if task.pinned || task.status == TaskStatus::Active {
+                return Ok(false);
+            }
+            if store.foreign_exec_device(task_id)?.is_some()
+                || store.is_task_busy(task_id)?
+                || self.is_task_runtime_busy(task_id)
+            {
+                return Ok(false);
+            }
+            let sessions = store.sessions_of(task_id)?;
+            if sessions.is_empty() {
+                return Ok(false);
+            }
+            let project_root = task
+                .project_id
+                .as_deref()
+                .and_then(|pid| store.get_project(pid).ok())
+                .and_then(|p| p.local_path)
+                .map(PathBuf::from);
+            (task, sessions, project_root)
+        };
+
+        let current_session = sessions.last().cloned().unwrap();
+        let current_check = {
+            let sess = current_session.clone();
+            let root = project_root.clone();
+            tokio::task::spawn_blocking(move || check_workspace_safety(&sess, root.as_deref()))
+                .await
+                .map_err(|e| EngineError::Invalid(format!("核验工作区失败：{e}")))?
+        };
+        let actual_branch = match current_check {
+            WorkspaceCheck::Clean {
+                worktree_exists: true,
+                actual_branch,
+            } => actual_branch,
+            _ => return Ok(false),
+        };
+
+        self.detach_idle_handles(&sessions).await;
+
+        let mut released_any = false;
+        let mut seen_cwds: HashSet<PathBuf> = HashSet::new();
+        for s in &sessions {
+            if s.workspace_mode != WorkspaceMode::Worktree {
+                continue;
+            }
+            let Some(cwd) = s.cwd.as_deref().map(PathBuf::from) else {
+                continue;
+            };
+            if !seen_cwds.insert(cwd.clone()) || !cwd.exists() {
+                continue;
+            }
+            let Some(root) = project_root.clone().filter(|p| p.is_dir()) else {
+                return Ok(false);
+            };
+            if same_path(&cwd, &root) || !cwd.join(".git").is_file() {
+                return Ok(false);
+            }
+            if let Some(ref br) = actual_branch
+                && s.branch.as_deref() != Some(br.as_str())
+            {
+                let mut store = self.store().lock().unwrap_or_else(|e| e.into_inner());
+                let updated = store.set_session_branch(&s.id, Some(br))?;
+                drop(store);
+                self.emit_public(EngineEvent::SessionUpdated {
+                    task_id: task.id.clone(),
+                    session: updated,
+                });
+            }
+            let root_for_rm = root.clone();
+            let cwd_for_rm = cwd.clone();
+            let removed = tokio::task::spawn_blocking(move || git::remove_worktree(&root_for_rm, &cwd_for_rm, false))
+                .await
+                .map_err(|e| EngineError::Invalid(format!("释放 worktree 失败：{e}")))??;
+            if !removed {
+                return Ok(false);
+            }
+            released_any = true;
+        }
+
+        if released_any && task.archived_at.is_none() {
+            let archived = {
+                let mut store = self.store().lock().unwrap_or_else(|e| e.into_inner());
+                store.set_task_archived(task_id, true)?
+            };
+            self.emit_public(EngineEvent::TaskUpdated { task: archived });
+        }
+        Ok(released_any)
+    }
+
+    async fn try_remove_orphan_worktree(self: &std::sync::Arc<Self>, wt_root: &Path, path: &Path) -> Result<bool> {
+        let _gate = self.lock_workspace_exclusive().await;
+        let root_c = wt_root.to_path_buf();
+        let target = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let canon_root = std::fs::canonicalize(&root_c).unwrap_or(root_c);
+            let canon_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            if !canon_target.starts_with(&canon_root) || canon_target == canon_root || !canon_target.is_dir() {
+                return Ok(false);
+            }
+            if let Ok(ws) = git::inspect_worktree(&canon_target) {
+                if !ws.clean {
+                    return Ok(false);
+                }
+                if let Ok(text) = std::fs::read_to_string(canon_target.join(".git"))
+                    && let Some(gd) = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))
+                    && let Some(main_repo) = PathBuf::from(gd.trim())
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.parent())
+                        .filter(|p| p.is_dir())
+                {
+                    return git::remove_worktree(main_repo, &canon_target, false).map_err(EngineError::from);
+                }
+            }
+            std::fs::remove_dir_all(&canon_target)
+                .map(|_| true)
+                .map_err(|e| EngineError::Invalid(format!("清理遗留工作区失败：{e}")))
+        })
+        .await
+        .map_err(|e| EngineError::Invalid(format!("清理遗留工作区失败：{e}")))?
+    }
 }
 
 #[cfg(test)]
@@ -1170,5 +1669,136 @@ mod tests {
         assert!(r.archived_task_ids.contains(&in_place_id));
         assert_eq!(r.released_worktrees, 0);
         assert!(repo_dir.path().join("README.md").is_file(), "主仓库目录绝不能被删除");
+    }
+
+    #[tokio::test]
+    async fn worktree_quota_enforces_disk_limit_count_cap_batch_limit_and_protections() {
+        let data = TempDir::new("dp-wt-quota");
+        let repo_dir = TempDir::new("dp-wt-quota-repo");
+        init_repo(repo_dir.path());
+
+        let store = Arc::new(Mutex::new(Store::open(data.path().join("devpulse.db")).unwrap()));
+        let pid = store
+            .lock()
+            .unwrap()
+            .add_project("demo", &repo_dir.path().to_string_lossy(), None)
+            .unwrap()
+            .project
+            .id;
+        let engine = Engine::new(store.clone(), data.path().to_path_buf(), Arc::new(|_| {}));
+
+        // 校验默认配额与清理上限参数校验
+        let def = engine.settings();
+        assert_eq!(def.worktree_quota_mb, DEFAULT_WORKTREE_QUOTA_MB);
+        assert_eq!(def.worktree_max_count, DEFAULT_WORKTREE_MAX_COUNT);
+        assert!(def.worktree_auto_clean_enabled);
+        assert_eq!(def.worktree_auto_clean_limit, DEFAULT_WORKTREE_AUTO_CLEAN_LIMIT);
+
+        let mut bad = EngineSettings::default();
+        bad.worktree_quota_mb = 64; // 小于 256MB 且非 0
+        assert!(engine.save_settings(&bad).is_err());
+        bad.worktree_quota_mb = 0; // 0 表示不限制，合法
+        bad.worktree_auto_clean_limit = 0; // 0 不合法
+        assert!(engine.save_settings(&bad).is_err());
+        bad.worktree_auto_clean_limit = 5;
+        bad.worktree_max_count = 501; // 超出 500 上限
+        assert!(engine.save_settings(&bad).is_err());
+
+        let now = ids::now_ms();
+        let day = MS_PER_DAY;
+        let payload = "x".repeat(40 * 1024); // 40 KB 已提交文件
+
+        // 1) 最旧的干净 worktree
+        let (old1_id, old1_wt) = make_worktree_task(
+            &engine,
+            &pid,
+            repo_dir.path(),
+            "最旧任务1",
+            "devpulse/q-old1",
+            TaskStatus::Done,
+            false,
+            now - 5 * day,
+        );
+        std::fs::write(old1_wt.join("blob.txt"), &payload).unwrap();
+        git::commit_all(&old1_wt, "feat: blob 1").unwrap();
+
+        // 2) 次旧的干净 worktree
+        let (old2_id, old2_wt) = make_worktree_task(
+            &engine,
+            &pid,
+            repo_dir.path(),
+            "次旧任务2",
+            "devpulse/q-old2",
+            TaskStatus::Done,
+            false,
+            now - 4 * day,
+        );
+        std::fs::write(old2_wt.join("blob.txt"), &payload).unwrap();
+        git::commit_all(&old2_wt, "feat: blob 2").unwrap();
+
+        // 3) 有未提交改动的旧 worktree（受保护，绝不清理）
+        let (dirty_id, dirty_wt) = make_worktree_task(
+            &engine,
+            &pid,
+            repo_dir.path(),
+            "有改动任务",
+            "devpulse/q-dirty",
+            TaskStatus::Done,
+            false,
+            now - 10 * day,
+        );
+        std::fs::write(dirty_wt.join("wip.txt"), &payload).unwrap();
+
+        // 4) 较新的干净 worktree
+        let (fresh_id, fresh_wt) = make_worktree_task(
+            &engine,
+            &pid,
+            repo_dir.path(),
+            "较新任务3",
+            "devpulse/q-fresh",
+            TaskStatus::Done,
+            false,
+            now - day,
+        );
+        std::fs::write(fresh_wt.join("blob.txt"), &payload).unwrap();
+        git::commit_all(&fresh_wt, "feat: blob 3").unwrap();
+
+        // 场景 A：按磁盘配额清理且受单次清理上限 clean_limit=1 约束
+        let status_before = engine.worktree_quota_status().await.unwrap();
+        assert_eq!(status_before.worktree_count, 4);
+        assert_eq!(status_before.reclaimable_count, 3);
+        let tight_quota_bytes = 60 * 1024; // 约 60KB，远小于 4 个 worktree 总占用
+
+        let r1 = engine
+            .enforce_worktree_quota_with_bytes(1, tight_quota_bytes, 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(r1.cleaned_count, 1);
+        assert!(r1.hit_clean_limit, "仍超配额且触达单次清理上限 1 时应标记 hit_clean_limit");
+        assert_eq!(r1.cleaned_task_ids, vec![old1_id.clone()]);
+        assert!(!old1_wt.exists());
+        assert!(git::branch_exists(repo_dir.path(), "devpulse/q-old1"), "分支必须保留");
+        assert!(old2_wt.exists());
+        assert!(dirty_wt.exists());
+        assert!(fresh_wt.exists());
+
+        // 场景 B：按数量上限 max_count=2 清理（当前剩 3 个：dirty + old2 + fresh -> 清理次旧的 old2，保留 dirty 与 fresh）
+        let r2 = engine
+            .enforce_worktree_quota_with_bytes(0, 0, 2, 10)
+            .await
+            .unwrap();
+        assert_eq!(r2.cleaned_count, 1);
+        assert!(!r2.hit_clean_limit);
+        assert_eq!(r2.cleaned_task_ids, vec![old2_id.clone()]);
+        assert!(!old2_wt.exists());
+        assert!(dirty_wt.exists(), "脏工作区绝不被配额清理误删");
+        assert!(fresh_wt.exists(), "数量达标后停止清理，保留较新工作区");
+        assert!(store.lock().unwrap().get_task(&dirty_id).unwrap().archived_at.is_none());
+        assert!(store.lock().unwrap().get_task(&fresh_id).unwrap().archived_at.is_none());
+
+        // 场景 C：被配额清理释放的 old1 可随时取消归档并从保留分支完整恢复
+        let restored = engine.unarchive_task(&old1_id).await.unwrap();
+        assert!(restored.worktree_restored);
+        assert_eq!(std::fs::read_to_string(old1_wt.join("blob.txt")).unwrap(), payload);
     }
 }

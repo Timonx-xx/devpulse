@@ -595,6 +595,10 @@ export interface EngineSettings {
   auto_scaffold_kb: boolean;
   auto_archive_enabled: boolean;
   auto_archive_days: number;
+  worktree_quota_mb?: number;
+  worktree_max_count?: number;
+  worktree_auto_clean_enabled?: boolean;
+  worktree_auto_clean_limit?: number;
   drift_enforcement?: "warn_confirm" | "block";
   stall_detection_enabled: boolean;
   readonly_wrap_up_calls: number;
@@ -642,6 +646,46 @@ export interface ArchiveTaskResult {
   worktree_released: boolean;
   worktree_restored: boolean;
   note: string | null;
+}
+export interface WorktreeQuotaEntry {
+  task_id: string | null;
+  title: string;
+  project_name: string | null;
+  path: string;
+  branch: string | null;
+  bytes: number;
+  files: number;
+  last_activity_at: number;
+  archived: boolean;
+  orphan: boolean;
+  reclaimable: boolean;
+  protected_reason: string | null;
+}
+export interface WorktreeQuotaStatus {
+  quota_mb: number;
+  quota_bytes: number;
+  used_bytes: number;
+  worktree_count: number;
+  max_count: number;
+  auto_clean_enabled: boolean;
+  auto_clean_limit: number;
+  over_quota: boolean;
+  over_count: boolean;
+  reclaimable_bytes: number;
+  reclaimable_count: number;
+  entries: WorktreeQuotaEntry[];
+  checked_at: number;
+}
+export interface WorktreeQuotaCleanReport {
+  cleaned_count: number;
+  freed_bytes: number;
+  cleaned_task_ids: string[];
+  cleaned_paths: string[];
+  skipped: string[];
+  errors: string[];
+  before_bytes: number;
+  after_bytes: number;
+  hit_clean_limit: boolean;
 }
 export interface BranchInfo {
   name: string; remote: boolean; current: boolean; upstream: string | null; ahead: number; behind: number;
@@ -1830,6 +1874,8 @@ export const api = {
   taskArchive: (id: string) => invoke<ArchiveTaskResult>("task_archive", { id }),
   taskUnarchive: (id: string) => invoke<ArchiveTaskResult>("task_unarchive", { id }),
   taskWorkspaceReleased: (id: string) => invoke<boolean>("task_workspace_released", { id }),
+  worktreeQuotaStatus: () => invoke<WorktreeQuotaStatus>("worktree_quota_status"),
+  worktreeQuotaClean: () => invoke<WorktreeQuotaCleanReport>("worktree_quota_clean"),
   diffStat: (taskId: string) => invoke<FileStat[]>("diff_stat", { taskId }),
   diffFile: (taskId: string, path: string) => invoke<string>("diff_file", { taskId, path }),
   gitOverview: (target: string, rev?: string | null, limit?: number, sessions = false) => invoke<GitOverview>("git_overview", { target, rev, limit, sessions }),

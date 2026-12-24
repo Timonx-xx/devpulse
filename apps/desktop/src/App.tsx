@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, onEngineEvent, onHubEvent, type AutoArchiveReport, type StorageInfo, type UpdateProgress } from "./api";
+import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type StorageInfo, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
 import { actions, dismissToast, getState, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
@@ -72,6 +72,17 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("dp-auto-archive-updated"));
       }
     });
+    const unWorktreeQuota = listen<WorktreeQuotaCleanReport>("dp-worktree-quota-cleaned", (ev) => {
+      const r = ev.payload;
+      if (r.cleaned_count > 0) {
+        toast(
+          `工作区配额自动清理了 ${r.cleaned_count} 个旧工作区`,
+          `共释放 ${formatBytes(r.freed_bytes)}，分支已保留可随时恢复`,
+          "info",
+        );
+        window.dispatchEvent(new CustomEvent("dp-worktree-quota-cleaned"));
+      }
+    });
     // 启动后异步检查一次 GitHub Release 更新，网络不可达时静默忽略
     const updateTimer = setTimeout(() => {
       actions.checkUpdate(true).catch(() => {});
@@ -96,6 +107,7 @@ export default function App() {
       unFeishuNotify.then((f) => f());
       unUpdateProgress.then((f) => f());
       unAutoArchive.then((f) => f());
+      unWorktreeQuota.then((f) => f());
       unHub.then((f) => f());
       clearTimeout(updateTimer);
     };

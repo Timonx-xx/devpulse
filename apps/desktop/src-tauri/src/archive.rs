@@ -17,7 +17,8 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-/// 启动后延时进入低频定时巡检：开启自动归档时定期清理满期且干净的闲置会话并释放 worktree。
+/// 启动后延时进入低频定时巡检：开启自动归档时定期清理满期且干净的闲置会话并释放 worktree，
+/// 同时按磁盘配额与数量上限自动清理超出上限的最久未活跃干净 worktree。
 pub fn spawn_loop(app: tauri::AppHandle, engine: Arc<Engine>) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(INITIAL_DELAY).await;
@@ -26,6 +27,11 @@ pub fn spawn_loop(app: tauri::AppHandle, engine: Arc<Engine>) {
                 && report.archived_count > 0
             {
                 let _ = app.emit("dp-auto-archive", &report);
+            }
+            if let Ok(q_report) = engine.run_worktree_quota_clean(true).await
+                && q_report.cleaned_count > 0
+            {
+                let _ = app.emit("dp-worktree-quota-cleaned", &q_report);
             }
             tokio::time::sleep(SWEEP_INTERVAL).await;
         }
@@ -71,4 +77,23 @@ pub async fn task_unarchive(
 #[tauri::command]
 pub fn task_workspace_released(st: State<'_, AppState>, id: String) -> CmdResult<bool> {
     st.engine.task_workspace_released(&id).map_err(err)
+}
+
+#[tauri::command]
+pub async fn worktree_quota_status(
+    st: State<'_, AppState>,
+) -> CmdResult<auto_archive::WorktreeQuotaStatus> {
+    st.engine.worktree_quota_status().await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn worktree_quota_clean(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+) -> CmdResult<auto_archive::WorktreeQuotaCleanReport> {
+    let report = st.engine.run_worktree_quota_clean(false).await.map_err(err)?;
+    if report.cleaned_count > 0 {
+        let _ = app.emit("dp-worktree-quota-cleaned", &report);
+    }
+    Ok(report)
 }

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type CloseBehavior, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig } from "../api";
+import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type CloseBehavior, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { groupProjectHooks, normLocalPath } from "../projects";
 import { setTheme, useTheme, type ThemePref } from "../theme";
@@ -65,7 +65,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
     engine: s && <AgentsSection s={s} save={save} />,
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
-    storage: <Storage onOpenAutoArchive={() => setPane("general")} />,
+    storage: <Storage s={s} save={save} onOpenAutoArchive={() => setPane("general")} />,
     feishu: <FeishuSection />,
     feishu_docs: <FeishuDocsSettings />,
     connectors: <ConnectorsSection />,
@@ -835,7 +835,334 @@ function Projects() {
   );
 }
 
-function Storage({ onOpenAutoArchive }: { onOpenAutoArchive: () => void }) {
+const WORKTREE_QUOTA_PRESETS_MB: { mb: number; label: string }[] = [
+  { mb: 2048, label: "2 GB" },
+  { mb: 5120, label: "5 GB" },
+  { mb: 10240, label: "10 GB" },
+  { mb: 20480, label: "20 GB" },
+  { mb: 0, label: "不限" },
+];
+const WORKTREE_COUNT_PRESETS = [10, 20, 50, 0];
+
+function WorktreeQuotaSection({
+  s,
+  save,
+  onCleaned,
+}: {
+  s: EngineSettings;
+  save: (next: EngineSettings) => Promise<void>;
+  onCleaned: () => void;
+}) {
+  const curQuotaMb = s.worktree_quota_mb ?? 10240;
+  const curMaxCount = s.worktree_max_count ?? 20;
+  const curCleanLimit = s.worktree_auto_clean_limit ?? 10;
+  const autoCleanEnabled = s.worktree_auto_clean_enabled ?? true;
+
+  const [quotaGbInput, setQuotaGbInput] = useState(curQuotaMb > 0 ? String(Math.round((curQuotaMb / 1024) * 10) / 10) : "0");
+  const [maxCountInput, setMaxCountInput] = useState(String(curMaxCount));
+  const [cleanLimitInput, setCleanLimitInput] = useState(String(curCleanLimit));
+  const [status, setStatus] = useState<WorktreeQuotaStatus | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
+  const [showEntries, setShowEntries] = useState(false);
+
+  useEffect(() => {
+    setQuotaGbInput(curQuotaMb > 0 ? String(Math.round((curQuotaMb / 1024) * 10) / 10) : "0");
+  }, [curQuotaMb]);
+  useEffect(() => {
+    setMaxCountInput(String(curMaxCount));
+  }, [curMaxCount]);
+  useEffect(() => {
+    setCleanLimitInput(String(curCleanLimit));
+  }, [curCleanLimit]);
+
+  const loadQuota = async () => {
+    if (!api.worktreeQuotaStatus) return;
+    setLoading(true);
+    try {
+      setStatus(await api.worktreeQuotaStatus());
+    } catch (e) {
+      toastError(e, "读取工作区配额状态失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadQuota();
+    const onUpdated = () => { loadQuota(); };
+    window.addEventListener("dp-worktree-quota-cleaned", onUpdated);
+    return () => window.removeEventListener("dp-worktree-quota-cleaned", onUpdated);
+  }, [curQuotaMb, curMaxCount, curCleanLimit, autoCleanEnabled]);
+
+  const commitQuotaMb = async (mb: number) => {
+    if (mb !== 0 && (mb < 256 || mb > 1048576)) {
+      toast("配额无效", "请输入 0（不限）或 0.25～1024 GB 之间的数值", "warn");
+      setQuotaGbInput(curQuotaMb > 0 ? String(Math.round((curQuotaMb / 1024) * 10) / 10) : "0");
+      return;
+    }
+    if (mb !== curQuotaMb) {
+      await save({ ...s, worktree_quota_mb: mb });
+    }
+  };
+
+  const commitQuotaGbText = async () => {
+    const gb = Number.parseFloat(quotaGbInput.trim());
+    if (!Number.isFinite(gb) || gb < 0) {
+      toast("配额无效", "请输入 0（不限）或大于 0.25 的 GB 数值", "warn");
+      setQuotaGbInput(curQuotaMb > 0 ? String(Math.round((curQuotaMb / 1024) * 10) / 10) : "0");
+      return;
+    }
+    const mb = gb === 0 ? 0 : Math.round(gb * 1024);
+    await commitQuotaMb(mb);
+  };
+
+  const commitMaxCount = async (raw?: number) => {
+    const n = raw ?? Number.parseInt(maxCountInput.trim(), 10);
+    if (!Number.isFinite(n) || n < 0 || n > 500) {
+      toast("数量上限无效", "请输入 0（不限）到 500 之间的整数", "warn");
+      setMaxCountInput(String(curMaxCount));
+      return;
+    }
+    setMaxCountInput(String(n));
+    if (n !== curMaxCount) {
+      await save({ ...s, worktree_max_count: n });
+    }
+  };
+
+  const commitCleanLimit = async () => {
+    const n = Number.parseInt(cleanLimitInput.trim(), 10);
+    if (!Number.isFinite(n) || n < 1 || n > 100) {
+      toast("单次清理上限无效", "请输入 1 到 100 之间的整数", "warn");
+      setCleanLimitInput(String(curCleanLimit));
+      return;
+    }
+    setCleanLimitInput(String(n));
+    if (n !== curCleanLimit) {
+      await save({ ...s, worktree_auto_clean_limit: n });
+    }
+  };
+
+  const runCleanNow = async () => {
+    if (!status || cleaning) return;
+    const ok = await confirmDialog(
+      "按配额清理隔离工作区？",
+      <div>
+        <p>将从最久未活跃的干净工作区开始释放，直到回落至配额与数量上限以内（本次最多清理 {curCleanLimit} 个）。</p>
+        <p className="muted small">代码分支完整保留，有未提交改动、运行中或已置顶的任务不会被清理。</p>
+      </div>,
+      { okText: "立即清理" },
+    );
+    if (!ok) return;
+    setCleaning(true);
+    try {
+      const r = await api.worktreeQuotaClean();
+      if (r.cleaned_count > 0) {
+        toast(
+          `已清理 ${r.cleaned_count} 个工作区`,
+          `释放 ${formatBytes(r.freed_bytes)}${r.hit_clean_limit ? "（已达单次清理上限，剩余可再次清理）" : ""}`,
+          "success",
+        );
+      } else {
+        toast("无需清理", r.errors[0] ?? "当前未超出配额上限，或剩余工作区均受保护", "info");
+      }
+      await loadQuota();
+      onCleaned();
+    } catch (e) {
+      toastError(e, "清理工作区失败");
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const usagePct = status && status.quota_bytes > 0
+    ? Math.min(100, Math.round((status.used_bytes / status.quota_bytes) * 100))
+    : null;
+  const overLimit = Boolean(status?.over_quota || status?.over_count);
+
+  return (
+    <Group
+      title="工作区磁盘配额与自动清理"
+      note="超出磁盘配额或数量上限时，按最久未活跃顺序释放干净的隔离 worktree（分支保留），绝不清理未提交改动、运行中或已置顶任务。"
+    >
+      <label className="fr">
+        <div className="fr-t">
+          超限时自动清理旧工作区
+          <small>后台巡检发现超出配额或数量上限时自动回收，分支完整保留</small>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          aria-label="超限时自动清理旧工作区"
+          checked={autoCleanEnabled}
+          onChange={(e) => save({ ...s, worktree_auto_clean_enabled: e.target.checked })}
+        />
+      </label>
+
+      <Row label="磁盘配额上限" desc="0 表示不限制；非零范围 0.25～1024 GB">
+        <div className="archive-days">
+          <div className="archive-presets">
+            {WORKTREE_QUOTA_PRESETS_MB.map((p) => (
+              <button
+                key={p.mb}
+                type="button"
+                className={"btn small" + (curQuotaMb === p.mb ? " primary" : "")}
+                onClick={() => commitQuotaMb(p.mb)}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <div className="archive-days-input">
+            <input
+              type="number"
+              className="input"
+              aria-label="worktree 磁盘配额（GB）"
+              min={0}
+              max={1024}
+              step={0.5}
+              value={quotaGbInput}
+              onChange={(e) => setQuotaGbInput(e.target.value)}
+              onBlur={commitQuotaGbText}
+              onKeyDown={(e) => { if (e.key === "Enter") commitQuotaGbText(); }}
+            />
+            <span className="muted small">GB</span>
+          </div>
+        </div>
+      </Row>
+
+      <Row label="工作区数量上限" desc="同时保留的隔离工作区总数上限，0 表示不限制">
+        <div className="archive-days">
+          <div className="archive-presets">
+            {WORKTREE_COUNT_PRESETS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                className={"btn small" + (curMaxCount === n ? " primary" : "")}
+                onClick={() => commitMaxCount(n)}
+              >
+                {n === 0 ? "不限" : `${n} 个`}
+              </button>
+            ))}
+          </div>
+          <div className="archive-days-input">
+            <input
+              type="number"
+              className="input"
+              aria-label="worktree 数量上限"
+              min={0}
+              max={500}
+              value={maxCountInput}
+              onChange={(e) => setMaxCountInput(e.target.value)}
+              onBlur={() => commitMaxCount()}
+              onKeyDown={(e) => { if (e.key === "Enter") commitMaxCount(); }}
+            />
+            <span className="muted small">个</span>
+          </div>
+        </div>
+      </Row>
+
+      <Row label="单次自动清理上限" desc="每次巡检或手动清理最多释放的工作区个数（1～100）">
+        <div className="archive-days-input">
+          <input
+            type="number"
+            className="input"
+            aria-label="单次自动清理上限"
+            min={1}
+            max={100}
+            value={cleanLimitInput}
+            onChange={(e) => setCleanLimitInput(e.target.value)}
+            onBlur={commitCleanLimit}
+            onKeyDown={(e) => { if (e.key === "Enter") commitCleanLimit(); }}
+          />
+          <span className="muted small">个 / 次</span>
+        </div>
+      </Row>
+
+      <div className={"fr archive-preview-box" + (showEntries && status && status.entries.length > 0 ? " stack" : "")}>
+        <div className="archive-summary-row" style={{ width: "100%", flexWrap: "wrap", gap: 8 }}>
+          {!status && loading ? (
+            <span className="archive-summary-muted">正在统计隔离工作区占用…</span>
+          ) : status ? (
+            <>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span>
+                  当前占用 <b>{formatBytes(status.used_bytes)}</b>
+                  {status.quota_bytes > 0 ? ` / ${formatBytes(status.quota_bytes)}${usagePct != null ? `（${usagePct}%）` : ""}` : "（不限配额）"}
+                  {" · "}
+                  <b>{status.worktree_count}</b>
+                  {status.max_count > 0 ? ` / ${status.max_count} 个工作区` : " 个工作区"}
+                </span>
+                {overLimit && <span className="pill s-attention">已超上限</span>}
+                {status.entries.length > 0 && (
+                  <button
+                    type="button"
+                    className="archive-summary-btn"
+                    aria-expanded={showEntries}
+                    onClick={() => setShowEntries((v) => !v)}
+                  >
+                    {showEntries ? "收起明细" : `查看明细（可回收 ${status.reclaimable_count} 个 · ${formatBytes(status.reclaimable_bytes)}）`}
+                  </button>
+                )}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+                <button type="button" className="btn small" disabled={loading} onClick={loadQuota}>
+                  <Icon name="refresh" size={13} />刷新
+                </button>
+                <button
+                  type="button"
+                  className={"btn small" + (overLimit ? " primary" : "")}
+                  disabled={cleaning || loading || !overLimit || status.reclaimable_count === 0}
+                  onClick={runCleanNow}
+                >
+                  {cleaning ? "清理中…" : "立即按配额清理"}
+                </button>
+              </div>
+            </>
+          ) : null}
+        </div>
+        {showEntries && status && status.entries.length > 0 && (
+          <div className="archive-list">
+            {status.entries.map((e) => (
+              <div key={e.path} className="archive-item">
+                <div className="archive-main">
+                  <div className="hook-title-row">
+                    {e.task_id ? (
+                      <button type="button" className="archive-link" onClick={() => actions.go({ kind: "task", id: e.task_id! })}>
+                        {e.title}
+                      </button>
+                    ) : (
+                      <span>{e.title}</span>
+                    )}
+                    {e.orphan && <span className="opt-badge">遗留目录</span>}
+                    {e.reclaimable ? (
+                      <span className="kb-badge manual">可回收</span>
+                    ) : (
+                      <span className="kb-badge warn">受保护</span>
+                    )}
+                  </div>
+                  <div className="archive-meta">
+                    <span>{formatBytes(e.bytes)}</span>
+                    <span className="archive-meta-sep" aria-hidden="true">·</span>
+                    <span>{e.project_name || "独立工作区"}</span>
+                    {e.protected_reason && (
+                      <>
+                        <span className="archive-meta-sep" aria-hidden="true">·</span>
+                        <span>{e.protected_reason}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Group>
+  );
+}
+
+function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; save: (next: EngineSettings) => Promise<void>; onOpenAutoArchive: () => void }) {
   const [info, setInfo] = useState<StorageInfo | null>(null);
   const [target, setTarget] = useState("");
   const [migrateExisting, setMigrateExisting] = useState(true);
@@ -920,6 +1247,8 @@ function Storage({ onOpenAutoArchive }: { onOpenAutoArchive: () => void }) {
           </Row>
         )}
       </Group>
+
+      {s && <WorktreeQuotaSection s={s} save={save} onCleaned={load} />}
 
       <Group title="更改保存位置" note="请等所有任务结束后再迁移。">
         <Row stack label="新数据目录" desc={info?.on_c_drive ? "建议选择 D 盘等非系统盘路径" : "可选择空目录（迁移现有数据）或已有的 DevPulse 数据目录（仅切换）"}>
