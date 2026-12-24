@@ -9,6 +9,7 @@ import { Avatar } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
+import { cleanDeviceName } from "../deviceName";
 import { Limits } from "../overview/Limits";
 import { effortLabel, modelName, useModels } from "../components/ModelPicker";
 import { Usage, USAGE_INITIAL_STATE, type UsageViewState } from "../overview/Usage";
@@ -125,7 +126,7 @@ function LiveView() {
   }, [activeTeam?.space_id, activeTeam?.connected]);
 
   const tasks = allTasks.filter((t) => !t.archived_at);
-  const shown = tasks.filter((t) => !pick || (pick.kind === "project" ? t.project_id === pick.id : briefs[t.id]?.exec_device === pick.id));
+  const shown = tasks.filter((t) => !pick || (!hub && pick.kind === "device") || (pick.kind === "project" ? t.project_id === pick.id : briefs[t.id]?.exec_device === pick.id));
   const attention = shown.filter(t => needsConfirmation(t, briefs[t.id]));
   const other = shown.filter(t => t.status === "attention" && !needsConfirmation(t, briefs[t.id]));
   const working = shown.filter((t) => t.status === "active");
@@ -134,7 +135,8 @@ function LiveView() {
   const now = useNow(tasks.some((t) => t.status === "active"));
   const place = (t: Task) => {
     const b = briefs[t.id];
-    return [t.scratch ? "临时会话" : projects.find((p) => p.id === t.project_id)?.name ?? "独立任务", b && devices[b.exec_device], b?.branch].filter(Boolean).join(" · ");
+    const devName = b ? cleanDeviceName(devices[b.exec_device], b.exec_device) ?? (b.exec_device === localId ? "本机" : null) : null;
+    return [t.scratch ? "临时会话" : projects.find((p) => p.id === t.project_id)?.name ?? "独立任务", devName, b?.branch].filter(Boolean).join(" · ");
   };
   const open = (t: Task) => actions.go({ kind: "task", id: t.id });
 

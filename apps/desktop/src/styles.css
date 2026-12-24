@@ -1665,10 +1665,17 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--accent-fg); }
 .presence { width: 7px; height: 7px; border-radius: 50%; background: var(--c0); flex: none; }
 .presence.online { background: var(--ok); }
-.route-hub { top: 50%; left: 38%; width: 24%; text-align: center; padding: 16px 7px; border-color: color-mix(in srgb,var(--accent) 32%,var(--edge)); }
+.route-hub { top: 50%; left: 36%; width: 28%; text-align: center; padding: 14px 12px; border-color: color-mix(in srgb,var(--accent) 32%,var(--edge)); }
 .route-hub .icon, .route-hub strong { color: var(--accent-fg); }
-.route-hub b { margin: 6px 0; font-size: 14px; }
-.route-hub small { margin: 5px 0 9px; }
+.route-hub b { margin: 5px 0 4px; font-size: 14px; }
+.route-hub strong { display: block; margin-top: 6px; font-size: 13px; }
+.route-hub small { margin: 4px 0 8px; }
+.route-hub-machine { display: inline-flex; align-items: center; justify-content: center; gap: 5px; max-width: 100%; margin: 2px auto 0; font-size: 12px; color: var(--l2); }
+.route-hub-machine-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink); font-weight: 500; }
+.route-hub-status { flex: none; font-size: 11px; color: var(--ok); }
+.route-hub-agents { display: flex; align-items: center; justify-content: center; flex-wrap: nowrap; gap: 6px; margin: 7px 0 2px; }
+.route-hub-agents .agent-mark { --mark-size: 15px; margin-right: 0; }
+.route-hub-more { font-size: 11px; color: var(--l2); line-height: 1; }
 @media (max-width: 700px) { .route-map { padding: 12px; overflow-x: auto; } .routes { min-width: 550px; } }
 
 /* 选中、提示和任务进度共用颜色，保留文字与图形提示。 */
