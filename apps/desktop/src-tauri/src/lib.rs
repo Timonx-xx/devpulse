@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, codex, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::menu::{Menu, MenuItem};
@@ -256,6 +256,32 @@ async fn agent_upgrade(st: State<'_, AppState>, agent_id: String) -> CmdResult<a
 #[tauri::command]
 async fn agent_models(st: State<'_, AppState>, agent_id: String, refresh: bool) -> CmdResult<Vec<catalog::ModelInfo>> {
     st.engine.agent_models(&agent_id, refresh).await.map_err(err)
+}
+
+#[tauri::command]
+fn coauthors_list(st: State<'_, AppState>) -> Vec<coauthor::CoAuthorEntry> {
+    st.engine.coauthors_list()
+}
+
+#[tauri::command]
+fn coauthors_save(
+    st: State<'_, AppState>,
+    entry: coauthor::CoAuthorEntry,
+) -> CmdResult<Vec<coauthor::CoAuthorEntry>> {
+    st.engine.coauthors_save(entry).map_err(err)
+}
+
+#[tauri::command]
+fn coauthors_delete(st: State<'_, AppState>, key: String) -> CmdResult<Vec<coauthor::CoAuthorEntry>> {
+    st.engine.coauthors_delete(&key).map_err(err)
+}
+
+#[tauri::command]
+fn coauthors_reset(
+    st: State<'_, AppState>,
+    key: Option<String>,
+) -> CmdResult<Vec<coauthor::CoAuthorEntry>> {
+    st.engine.coauthors_reset(key.as_deref()).map_err(err)
 }
 
 #[tauri::command]
@@ -2859,6 +2885,10 @@ pub fn run() {
             agents_check_versions,
             agent_upgrade,
             agent_models,
+            coauthors_list,
+            coauthors_save,
+            coauthors_delete,
+            coauthors_reset,
             get_settings,
             save_settings,
             base_prompt,

@@ -9,6 +9,7 @@ import {
   type AgentProbe,
   type AgentUpgradeResult,
   type AgentVersionInfo,
+  type CoAuthorEntry,
   type EngineSettings,
   type ExplorerTier,
 } from "../api";
@@ -395,7 +396,352 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
           </p>
         )}
       </Group>
+
+      <CoAuthorSection />
     </>
+  );
+}
+
+export function CoAuthorSection() {
+  const [entries, setEntries] = useState<CoAuthorEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editEmail, setEditEmail] = useState("");
+  const [editNote, setEditNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [newAgentId, setNewAgentId] = useState("");
+  const [newModel, setNewModel] = useState("");
+  const [newDisplayName, setNewDisplayName] = useState("");
+  const [newEmail, setNewEmail] = useState("");
+  const [newNote, setNewNote] = useState("");
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const list = await api.coauthorsList();
+      setEntries(Array.isArray(list) ? list : []);
+    } catch {
+      // 测试环境未 mock coauthorsList 时静默降级
+      setEntries([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const startEdit = (item: CoAuthorEntry) => {
+    setEditingKey(item.key);
+    setEditName(item.display_name);
+    setEditEmail(item.email);
+    setEditNote(item.note);
+  };
+
+  const saveEdit = async (item: CoAuthorEntry) => {
+    setSaving(true);
+    try {
+      const list = await api.coauthorsSave({
+        ...item,
+        display_name: editName.trim(),
+        email: editEmail.trim(),
+        note: editNote.trim(),
+      });
+      setEntries(list);
+      setEditingKey(null);
+      toast("署名映射已保存", `${editName.trim()} <${editEmail.trim() || item.email}>`, "success");
+    } catch (e) {
+      toastError(e, "保存署名映射失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const resetOne = async (item: CoAuthorEntry) => {
+    setSaving(true);
+    try {
+      const list = await api.coauthorsReset(item.key);
+      setEntries(list);
+      if (editingKey === item.key) setEditingKey(null);
+      toast("已恢复默认署名", item.key, "success");
+    } catch (e) {
+      toastError(e, "恢复默认失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteOne = async (item: CoAuthorEntry) => {
+    setSaving(true);
+    try {
+      const list = await api.coauthorsDelete(item.key);
+      setEntries(list);
+      if (editingKey === item.key) setEditingKey(null);
+      toast("已删除自定义署名", item.key, "success");
+    } catch (e) {
+      toastError(e, "删除署名失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const resetAll = async () => {
+    const ok = await confirmDialog(
+      "恢复全部默认署名？",
+      <p>将清除所有自定义的 Agent 署名修改并恢复为内置默认映射表。</p>,
+      { okText: "全部恢复" },
+    );
+    if (!ok) return;
+    setSaving(true);
+    try {
+      const list = await api.coauthorsReset(null);
+      setEntries(list);
+      setEditingKey(null);
+      toast("已恢复全部默认署名", undefined, "success");
+    } catch (e) {
+      toastError(e, "恢复默认失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addNew = async () => {
+    const aid = newAgentId.trim().toLowerCase();
+    const dn = newDisplayName.trim();
+    if (!aid || !dn) {
+      toast("请补全必填项", "Agent ID 与署名显示名不能为空", "warn");
+      return;
+    }
+    setSaving(true);
+    try {
+      const list = await api.coauthorsSave({
+        key: "",
+        agent_id: aid,
+        model: newModel.trim() || null,
+        display_name: dn,
+        email: newEmail.trim(),
+        builtin: false,
+        customized: true,
+        note: newNote.trim(),
+      });
+      setEntries(list);
+      setShowAdd(false);
+      setNewAgentId("");
+      setNewModel("");
+      setNewDisplayName("");
+      setNewEmail("");
+      setNewNote("");
+      toast("已新增 Agent 署名映射", dn, "success");
+    } catch (e) {
+      toastError(e, "新增署名映射失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const hasCustomized = entries.some((e) => e.customized);
+
+  return (
+    <Group
+      title="Agent 提交署名映射"
+      note="派活约束与一键提交共用此映射表；无公开 noreply 邮箱时使用 @devpulse.local 本地标识，绝不冒充真人。"
+    >
+      <Row
+        label="Co-authored-by 映射表"
+        desc="支持按 Agent 或 Agent + 模型分别配置显示名与邮箱"
+      >
+        <div className="coauthor-head-acts">
+          {hasCustomized && (
+            <button type="button" className="btn small" disabled={saving} onClick={resetAll}>
+              全部恢复默认
+            </button>
+          )}
+          <button type="button" className="btn small" onClick={() => setShowAdd((v) => !v)}>
+            <Icon name="plus" size={13} />
+            {showAdd ? "收起新增" : "新增映射"}
+          </button>
+        </div>
+      </Row>
+
+      {showAdd && (
+        <div className="agent-edit coauthor-add">
+          <div className="agent-edit-grid">
+            <label className="field">
+              <span>Agent ID *</span>
+              <input
+                className="input"
+                aria-label="新增署名 Agent ID"
+                value={newAgentId}
+                onChange={(e) => setNewAgentId(e.target.value)}
+                placeholder="例如 antigravity、codex 或自定义 ID"
+              />
+            </label>
+            <label className="field">
+              <span>模型 ID（可选，留空表示该 Agent 默认）</span>
+              <input
+                className="input"
+                aria-label="新增署名模型 ID"
+                value={newModel}
+                onChange={(e) => setNewModel(e.target.value)}
+                placeholder="例如 gemini-4-neon-high"
+              />
+            </label>
+          </div>
+          <div className="agent-edit-grid">
+            <label className="field">
+              <span>署名显示名 *</span>
+              <input
+                className="input"
+                aria-label="新增署名显示名"
+                value={newDisplayName}
+                onChange={(e) => setNewDisplayName(e.target.value)}
+                placeholder="例如 Antigravity / Gemini Neon"
+              />
+            </label>
+            <label className="field">
+              <span>署名邮箱（留空自动生成 @devpulse.local）</span>
+              <input
+                className="input"
+                aria-label="新增署名邮箱"
+                value={newEmail}
+                onChange={(e) => setNewEmail(e.target.value)}
+                placeholder="例如 noreply@openai.com 或 my-agent@devpulse.local"
+              />
+            </label>
+          </div>
+          <label className="field">
+            <span>备注（可选）</span>
+            <input
+              className="input"
+              aria-label="新增署名备注"
+              value={newNote}
+              onChange={(e) => setNewNote(e.target.value)}
+              placeholder="例如 厂商公开 noreply 邮箱 / DevPulse 本地标识"
+            />
+          </label>
+          <div className="agent-edit-foot">
+            <button type="button" className="btn small" onClick={() => setShowAdd(false)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn small primary"
+              disabled={saving || !newAgentId.trim() || !newDisplayName.trim()}
+              onClick={addNew}
+            >
+              {saving ? "保存中…" : "保存映射"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {loading && entries.length === 0 ? (
+        <div className="muted small pad">正在读取署名映射表…</div>
+      ) : entries.length === 0 ? (
+        <div className="muted small pad">暂无署名映射项</div>
+      ) : (
+        <div className="coauthor-list">
+          {entries.map((item) => {
+            const isEditing = editingKey === item.key;
+            return (
+              <div key={item.key} className="coauthor-item">
+                <div className="coauthor-row">
+                  <div className="coauthor-main">
+                    <div className="coauthor-title">
+                      <code>{item.key}</code>
+                      {item.customized && <span className="opt-badge">已自定义</span>}
+                      {!item.builtin && !item.customized && <span className="opt-badge">自定义 Agent</span>}
+                    </div>
+                    <div className="coauthor-trailer">
+                      <code>{`Co-authored-by: ${item.display_name} <${item.email}>`}</code>
+                    </div>
+                    {item.note && <small className="muted">{item.note}</small>}
+                  </div>
+                  <div className="coauthor-acts">
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => (isEditing ? setEditingKey(null) : startEdit(item))}
+                    >
+                      {isEditing ? "收起" : "编辑"}
+                    </button>
+                    {item.builtin && item.customized && (
+                      <button
+                        type="button"
+                        className="btn small ghost"
+                        disabled={saving}
+                        onClick={() => resetOne(item)}
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                    {!item.builtin && item.customized && (
+                      <button
+                        type="button"
+                        className="link danger"
+                        disabled={saving}
+                        onClick={() => deleteOne(item)}
+                      >
+                        删除
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {isEditing && (
+                  <div className="agent-edit coauthor-edit">
+                    <div className="agent-edit-grid">
+                      <label className="field">
+                        <span>署名显示名</span>
+                        <input
+                          className="input"
+                          aria-label={`编辑 ${item.key} 显示名`}
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>署名邮箱</span>
+                        <input
+                          className="input"
+                          aria-label={`编辑 ${item.key} 邮箱`}
+                          value={editEmail}
+                          onChange={(e) => setEditEmail(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <label className="field">
+                      <span>备注</span>
+                      <input
+                        className="input"
+                        aria-label={`编辑 ${item.key} 备注`}
+                        value={editNote}
+                        onChange={(e) => setEditNote(e.target.value)}
+                      />
+                    </label>
+                    <div className="agent-edit-foot">
+                      <button type="button" className="btn small" onClick={() => setEditingKey(null)}>
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn small primary"
+                        disabled={saving || !editName.trim()}
+                        onClick={() => saveEdit(item)}
+                      >
+                        {saving ? "保存中…" : "保存"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </Group>
   );
 }
 

@@ -23,7 +23,7 @@ use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::kb_qa::{KbQaEvent, QaEmit, QaUsage};
-use crate::{attach, catalog, commit_flow, connectors, git, grafana, guardrail, history, kb_mcp, knowledge, pds, project, quota};
+use crate::{attach, catalog, coauthor, commit_flow, connectors, git, grafana, guardrail, history, kb_mcp, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -1042,6 +1042,24 @@ impl Engine {
         let list = agents::remove_custom(&mut lock(&self.store), &key).map_err(EngineError::Invalid)?;
         lock(&self.models).remove(&key);
         Ok(list)
+    }
+
+    // ------------------------------------------------------------ Agent 提交署名映射表
+
+    pub fn coauthors_list(&self) -> Vec<coauthor::CoAuthorEntry> {
+        coauthor::load_table(&lock(&self.store))
+    }
+
+    pub fn coauthors_save(&self, entry: coauthor::CoAuthorEntry) -> Result<Vec<coauthor::CoAuthorEntry>> {
+        coauthor::upsert_entry(&mut lock(&self.store), entry).map_err(EngineError::Invalid)
+    }
+
+    pub fn coauthors_delete(&self, key: &str) -> Result<Vec<coauthor::CoAuthorEntry>> {
+        coauthor::delete_entry(&mut lock(&self.store), key).map_err(EngineError::Invalid)
+    }
+
+    pub fn coauthors_reset(&self, key: Option<&str>) -> Result<Vec<coauthor::CoAuthorEntry>> {
+        coauthor::reset_defaults(&mut lock(&self.store), key).map_err(EngineError::Invalid)
     }
 
     /// 扫描本机并一键启用所有已发现安装的 Agent。

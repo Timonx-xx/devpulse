@@ -7,6 +7,7 @@ pub mod attach;
 pub mod auto_archive;
 pub mod capsule;
 pub mod catalog;
+pub mod coauthor;
 pub mod codex;
 pub mod commit_flow;
 pub mod connectors;

@@ -396,6 +396,17 @@ export interface AgentDiscovery {
   custom_models: string[];
 }
 
+export interface CoAuthorEntry {
+  key: string;
+  agent_id: string;
+  model: string | null;
+  display_name: string;
+  email: string;
+  builtin: boolean;
+  customized: boolean;
+  note: string;
+}
+
 export interface AgentProbe {
   id: string;
   name: string;
@@ -1453,6 +1464,10 @@ export const api = {
     invoke<AgentVersionInfo[]>("agents_check_versions", { agentId: agentId ?? null }),
   agentUpgrade: (agentId: string) => invoke<AgentUpgradeResult>("agent_upgrade", { agentId }),
   agentModels: (agentId: string, refresh = false) => invoke<ModelInfo[]>("agent_models", { agentId, refresh }),
+  coauthorsList: () => invoke<CoAuthorEntry[]>("coauthors_list"),
+  coauthorsSave: (entry: CoAuthorEntry) => invoke<CoAuthorEntry[]>("coauthors_save", { entry }),
+  coauthorsDelete: (key: string) => invoke<CoAuthorEntry[]>("coauthors_delete", { key }),
+  coauthorsReset: (key?: string | null) => invoke<CoAuthorEntry[]>("coauthors_reset", { key: key ?? null }),
   attachInspect: (paths: string[]) => invoke<({ Ok: Attachment } | { Err: string })[]>("attach_inspect", { paths }),
   attachPaste: (name: string, data: string) => invoke<Attachment>("attach_paste", { name, data }),
   attachPreview: (path: string) => invoke<string>("attach_preview", { path }),
