@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -18,6 +18,7 @@ import {
 import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
+import { Menu, MenuItem } from "../components/Menu";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { Avatar } from "../components/Status";
@@ -564,6 +565,59 @@ function Connect({
   );
 }
 
+type TeamTab = "projects" | "contacts" | "invites" | "feishu" | "activity";
+
+const STREAM_CONNECTING = { dot: "dot-off", label: "连接中", hint: "正在建立实时推送连接…" };
+const STREAM_VIEW: Record<string, typeof STREAM_CONNECTING | undefined> = {
+  sse: { dot: "dot-ok", label: "实时同步", hint: "实时推送已连接，新事件与状态变更秒级同步" },
+  polling: { dot: "dot-w", label: "轮询同步", hint: "实时推送不可用，已自动降级为轮询同步" },
+};
+
+/** 团队顶栏右上角溢出菜单：低频与危险操作统一收在这里，危险项均二次确认。 */
+function TeamMenu({
+  who,
+  host,
+  isAdmin,
+  onRename,
+  onDisconnect,
+  onLeave,
+  onClose,
+}: {
+  who: string;
+  host: string;
+  isAdmin: boolean;
+  onRename: () => void;
+  onDisconnect: () => void;
+  onLeave: () => void;
+  onClose: () => void;
+}) {
+  const btn = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const act = (f: () => void) => () => {
+    setOpen(false);
+    f();
+  };
+  return (
+    <>
+      <button ref={btn} className="btn icon ghost" aria-label="团队更多操作" title="更多操作" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(true)}>
+        <Icon name="more" />
+      </button>
+      {open && (
+        <Menu anchor={{ el: btn.current!, align: "right", minWidth: 208 }} onClose={() => setOpen(false)}>
+          <div className="team-menu-h"><b>{who}</b><small>{host}</small></div>
+          <hr />
+          {isAdmin && <MenuItem icon="pencil" onClick={act(onRename)}>重命名团队…</MenuItem>}
+          <MenuItem icon="plus" onClick={act(() => actions.enterNewTeamConnect())}>连接其他团队…</MenuItem>
+          <hr />
+          <MenuItem icon="link" danger onClick={act(onDisconnect)}>断开连接…</MenuItem>
+          <MenuItem icon="external" danger onClick={act(onLeave)}>退出团队…</MenuItem>
+          {isAdmin && <MenuItem icon="stop" danger onClick={act(onClose)}>关闭团队…</MenuItem>}
+        </Menu>
+      )}
+    </>
+  );
+}
+
 function TeamHome({
   team,
   onLogout,
@@ -582,7 +636,7 @@ function TeamHome({
   };
   const spaceProjects = useStore(scopedProjectsOf);
   const isAdmin = team.user?.role === "admin";
-  const [tab, setTab] = useState<"projects" | "contacts" | "invites" | "feishu" | "activity">("projects");
+  const [tab, setTab] = useState<TeamTab>("projects");
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [contacts, setContacts] = useState<HubMember[]>([]);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);
@@ -868,108 +922,70 @@ function TeamHome({
     }
   };
 
+  const disconnect = async () => {
+    const ok = await confirmDialog(
+      `断开「${team.name}」`,
+      <p>断开后仅退出当前团队登录，不影响其他已连接团队，也不影响本机项目与对话记录。</p>,
+      { okText: "断开", danger: true },
+    );
+    if (ok) onLogout(false, undefined, false);
+  };
+
+  const endMembership = async (action: "leave" | "close") => {
+    const close = action === "close";
+    const title = close ? "关闭团队" : "退出团队";
+    const ok = await confirmDialog(
+      `${title}（${team.name}）`,
+      <p>
+        {close
+          ? "所有成员将无法再登录此中心，邀请码全部失效。历史数据保留，无法通过客户端恢复。"
+          : "将注销你在此团队的账号并清除共享任务、飞书绑定和你发出的有效邀请。"}
+        本机项目、对话和其他团队不受影响。
+      </p>,
+      { danger: true, okText: title },
+    );
+    if (!ok) return;
+    try {
+      await api.hub("POST", "/api/team/" + action, undefined, spaceId);
+      onLogout(true, close ? "团队已关闭" : "已退出团队", true);
+    } catch (e) {
+      toastError(e);
+    }
+  };
+
+  const tabs: [TeamTab, string, number?][] = [
+    ["projects", "项目", hubProjects.length],
+    ["contacts", "通讯录"],
+    ...(isAdmin ? ([["invites", "邀请码", inviteView.active], ["feishu", "飞书"]] as [TeamTab, string, number?][]) : []),
+    ["activity", "动态"],
+  ];
+  const stream = STREAM_VIEW[streamMode] ?? STREAM_CONNECTING;
+
   const ttlLabel = TTL_PRESETS.find((x) => x.hours === ttlHours)?.label ?? `${ttlHours} 小时`;
 
   return (
     <div className="page">
       <Toolbar title={team.name}>
-        <div className="seg">
-          <button className={tab === "projects" ? "on" : ""} onClick={() => setTab("projects")}>
-            项目{hubProjects.length > 0 ? ` (${hubProjects.length})` : ""}
-          </button>
-          <button className={tab === "contacts" ? "on" : ""} onClick={() => setTab("contacts")}>
-            通讯录
-          </button>
-          {isAdmin && (
-            <button className={tab === "invites" ? "on" : ""} onClick={() => setTab("invites")}>
-              邀请码{inviteView.active > 0 ? ` (${inviteView.active})` : ""}
+        <div className="seg" role="group" aria-label="团队管理分区">
+          {tabs.map(([key, label, count]) => (
+            <button key={key} className={tab === key ? "on" : ""} aria-pressed={tab === key} onClick={() => setTab(key)}>
+              {label}{count ? <span className="team-tab-n">{count}</span> : null}
             </button>
-          )}
-          {isAdmin && (
-            <button className={tab === "feishu" ? "on" : ""} onClick={() => setTab("feishu")}>
-              飞书配置
-            </button>
-          )}
-          <button className={tab === "activity" ? "on" : ""} onClick={() => setTab("activity")}>
-            协作动态
-          </button>
+          ))}
         </div>
-        <button className="btn small" onClick={() => actions.go({ kind: "capsules" })}>
-          <Icon name="relay" size={14} />协作胶囊
-        </button>
         <div className="spacer" data-tauri-drag-region />
-        <span className="crumb" title={team.url}>
-          {team.user?.display_name}{isAdmin ? "（管理员）" : ""}
-          <i />
-          {team.url.replace(/^https?:\/\//, "")}
+        <span className="team-conn" role="status" title={`${stream.hint}\n${team.url}`}>
+          <span className={"dot " + stream.dot} />{stream.label}
         </span>
-        <span
-          className={"pill " + (streamMode === "sse" ? "team-st-ok" : streamMode === "polling" ? "team-st-warn" : "team-st-muted")}
-          title={
-            streamMode === "sse"
-              ? "SSE 实时推送已连接（新事件与任务状态变更秒级同步）"
-              : streamMode === "polling"
-                ? "SSE 不可用，已自动降级为轮询同步"
-                : "正在建立实时推送连接…"
-          }
-        >
-          {streamMode === "sse" ? "实时推送" : streamMode === "polling" ? "轮询降级" : "连接中"}
-        </span>
-        {isAdmin && (
-          <button className="btn icon mini ghost" title="重命名团队" onClick={renameTeam}>
-            <Icon name="pencil" size={13} />
-          </button>
-        )}
-        <button className="btn small" title="再连接一个团队中心" onClick={() => actions.enterNewTeamConnect()}>
-          <Icon name="plus" size={13} />连接其他团队
-        </button>
-        <button
-          className="btn small"
-          onClick={async () => {
-            const ok = await confirmDialog(
-              `断开「${team.name}」`,
-              <p>断开后仅退出当前团队登录，不影响其他已连接团队，也不影响本机项目与对话记录。</p>,
-              { okText: "断开" },
-            );
-            if (ok) onLogout(false, undefined, false);
-          }}
-        >
-          断开
-        </button>
-        {(["leave", "close"] as const).map((action) => {
-          const close = action === "close";
-          if (close && !isAdmin) return null;
-          const title = close ? "关闭团队" : "退出团队";
-          return (
-            <button
-              key={action}
-              className="btn small danger"
-              onClick={async () => {
-                if (
-                  !(await confirmDialog(
-                    `${title}（${team.name}）`,
-                    <p>
-                      {close
-                        ? "所有成员将无法再登录此中心，邀请码全部失效。历史数据保留，无法通过客户端恢复。"
-                        : "将注销你在此团队的账号并清除共享任务、飞书绑定和你发出的有效邀请。"}
-                      本机项目、对话和其他团队不受影响。
-                    </p>,
-                    { danger: true, okText: title },
-                  ))
-                )
-                  return;
-                try {
-                  await api.hub("POST", "/api/team/" + action, undefined, spaceId);
-                  onLogout(true, close ? "团队已关闭" : "已退出团队", true);
-                } catch (e) {
-                  toastError(e);
-                }
-              }}
-            >
-              {title}
-            </button>
-          );
-        })}
+        <TeamMenu
+          who={`${team.user?.display_name ?? ""}${isAdmin ? "（管理员）" : ""}`}
+          host={team.url.replace(/^https?:\/\//, "")}
+          isAdmin={isAdmin}
+          onRename={renameTeam}
+          onDisconnect={disconnect}
+          onLeave={() => endMembership("leave")}
+          onClose={() => endMembership("close")}
+        />
       </Toolbar>
 
       <HttpWarning url={team.url} />
@@ -1011,7 +1027,7 @@ function TeamHome({
                   <Icon name="folder" size={26} className="empty-i" />
                   <span>暂无有权限的团队项目</span>
                   <span className="muted small">
-                    {isAdmin ? "点击右上角「新建项目」创建团队项目并分配成员。" : "请联系团队管理员将你加入对应项目组（无需本地 Git 仓库）。"}
+                    {isAdmin ? "点击上方「新建项目」创建团队项目并分配成员。" : "请联系团队管理员将你加入对应项目组（无需本地 Git 仓库）。"}
                   </span>
                 </div>
               ) : (
@@ -1486,7 +1502,7 @@ function TeamHome({
                     ))}
                 </div>
                 <div className="spacer" />
-                <button className="btn icon mini ghost" title="刷新协作动态" disabled={refreshing} onClick={() => load(true)}>
+                <button className="btn icon mini ghost" title="刷新动态" disabled={refreshing} onClick={() => load(true)}>
                   <Icon name="refresh" size={14} />
                 </button>
               </div>

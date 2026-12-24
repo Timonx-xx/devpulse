@@ -1,12 +1,14 @@
 ---
 category: contract
 tags: ["PDS", "MCP", "只读插件", "按项目启用", "环境变量"]
-covers: ["crates/devpulse-runner/src/pds/mod.rs", "crates/devpulse-runner/src/pds/secrets.rs", "apps/desktop/src-tauri/src/pds.rs", "apps/desktop/src/pages/PdsSection.tsx"]
+covers: ["crates/devpulse-runner/src/pds/mod.rs", "crates/devpulse-runner/src/pds/secrets.rs", "apps/desktop/src-tauri/src/pds.rs", "apps/desktop/src/pages/PdsSection.tsx", "apps/desktop/src/pages/ConnectorsSection.tsx"]
 ---
 
 # PDS 可选只读 MCP 数据源插件（v2-rust）
 
 > PDS 在 DevPulse v2 中已降级为**可选只读 MCP 数据源插件**，**不参与登录鉴权**。不是所有人和项目都有 PDS：默认关闭，开启后仅需填写 **PDS 地址、环境变量名并选择启用项目**；未启用项目与临时会话完全不注入 MCP。
+
+> 配置入口：设置 →「连接器」→ PDS。
 
 ## 1. 边界与定位
 

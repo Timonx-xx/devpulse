@@ -11,12 +11,12 @@ import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
+import { ConnectorsSection } from "./ConnectorsSection";
 import { addProjectFlow } from "./NewTaskPage";
 import { FeishuDocsSettings, FeishuSection } from "./FeishuSection";
-import { PdsSection } from "./PdsSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "feishu_docs" | "pds" | "sync" | "about";
+type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "feishu_docs" | "connectors" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观与常规", "overview"],
   ["engine", "Agent", "spark"],
@@ -25,7 +25,7 @@ const PANES: [Pane, string, IconName][] = [
   ["storage", "数据目录", "archive"],
   ["feishu", "飞书绑定", "link"],
   ["feishu_docs", "飞书文档", "file"],
-  ["pds", "PDS MCP", "tool"],
+  ["connectors", "连接器", "tool"],
   ["sync", "多设备同步", "device"],
   ["about", "关于", "alert"],
 ];
@@ -55,7 +55,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
     storage: <Storage onOpenAutoArchive={() => { lastPane = "general"; setPane("general"); }} />,
     feishu: <FeishuSection />,
     feishu_docs: <FeishuDocsSettings />,
-    pds: <PdsSection />,
+    connectors: <ConnectorsSection />,
     sync: <SyncSection />,
     about: <About onOpenStorage={() => { lastPane = "storage"; setPane("storage"); }} />,
   };
