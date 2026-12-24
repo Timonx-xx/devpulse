@@ -460,7 +460,11 @@ export const actions = {
     try { await api.saveSettings(settings); } catch (e) { set({ settings: prev }); throw e; }
   },
   async refreshProjects() {
-    set({ projects: await api.listProjects() });
+    const projects = await api.listProjects();
+    // 有项目被归并或移除时，任务归属也可能已改变
+    const gone = state.projects.some((p) => !projects.some((n) => n.id === p.id));
+    const tasks = gone ? await api.listTasks() : null;
+    set(tasks ? { projects, tasks } : { projects });
   },
   go(view: View) {
     set((s) => {

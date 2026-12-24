@@ -19,6 +19,7 @@ import { confirmDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
+import { projectOptions, validProjectId } from "../projects";
 
 const KIND_LABEL: Record<FeishuDocKind, string> = { buglist: "Buglist", requirement: "需求", doc: "文档" };
 const DOC_TYPE_LABEL: Record<FeishuDocType, string> = { bitable: "多维表", docx: "云文档", sheet: "表格", wiki: "知识库" };
@@ -59,7 +60,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   const [modal, setModal] = useState<"add" | FeishuBinding | null>(null);
 
   useEffect(() => {
-    if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
+    setPid((cur) => validProjectId(projects, cur));
   }, [projects, pid]);
 
   const load = async (targetPid = pid) => {
@@ -334,7 +335,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
           value={pid}
           onChange={setPid}
           placeholder="还没有项目"
-          options={projects.map((p) => ({ value: p.id, label: p.local_path ? p.name : `${p.name}（免仓库）` }))}
+          options={projectOptions(projects)}
         />
         {pid && (
           <div className="seg" role="group" aria-label="飞书工作区视图">
@@ -356,8 +357,8 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
         )}
         <div className="spacer" data-tauri-drag-region />
         {cfg?.identity && (
-          <span className="small muted feishu-me-tag" title={`open_id: ${cfg.identity.open_id}`}>
-            <span className="dot dot-ok" />已绑定：{cfg.identity.name}
+          <span className="small muted feishu-me-tag" title={`已绑定：${cfg.identity.name}\nopen_id: ${cfg.identity.open_id}`}>
+            <span className="dot dot-ok" /><span className="feishu-me-name">已绑定：{cfg.identity.name}</span>
           </span>
         )}
         <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>
@@ -560,13 +561,12 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
                   </button>
                 ))}
               </div>
-              <div className="spacer" />
-              <div className="seg">
+              <div className="seg" role="group" aria-label="处理状态">
                 {([["open", "待处理"], ["converted", "已转任务"], ["dismissed", "已忽略"]] as const).map(([st, label]) => (
                   <button key={st} className={statusFilter === st ? "on" : ""} onClick={() => setStatusFilter(st)}>{label}</button>
                 ))}
               </div>
-              <label className="side-filter feishu-search">
+              <label className="side-filter feishu-search" aria-label="搜索条目">
                 <Icon name="search" size={14} />
                 <input placeholder="搜索标题、子表、状态、跟进人" value={query} onChange={(e) => setQuery(e.target.value)} />
                 {query && <button aria-label="清空" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
@@ -575,11 +575,12 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
 
             <div className="feishu-items">
               {groupedItems.length === 0 ? (
-                <div className="center muted">
-                  <Icon name="link" size={26} className="empty-i" />
+                <div className="center muted feishu-empty">
+                  <Icon name={bindings.length ? "search" : "link"} size={26} className="empty-i" />
+                  <b>{bindings.length === 0 ? "还没有绑定飞书文档" : "没有符合条件的条目"}</b>
                   <p>
                     {bindings.length === 0
-                      ? "先在左侧绑定项目的飞书 Buglist 或需求文档"
+                      ? "绑定项目的飞书 Buglist 或需求文档后，条目会汇总到这里"
                       : typeFilter === "mention"
                         ? "当前视图下没有 @你 或指派给你的条目（点击「同步全部」可拉取全部子表最新数据）"
                         : "当前筛选下暂无条目，可点击右上角「同步全部」刷新全部子表"}

@@ -16,6 +16,7 @@ import {
   type TeamActivityItem,
 } from "../api";
 import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { CopyLine } from "../components/CopyLine";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { Menu, MenuItem } from "../components/Menu";
@@ -1120,13 +1121,16 @@ function TeamHome({
                             </div>
                             <div className="team-proj-meta muted small">
                               <span>{hp.member_count} 位成员</span>
-                              {local?.local_path ? (
-                                <span className="ok" title={local.local_path}>本地代码目录：{local.local_path}</span>
-                              ) : canUse ? (
+                              {canUse && !local?.local_path && (
                                 <span>免本地仓库：可直接提单、看待认领池、查共享知识库与派活粗定位</span>
-                              ) : null}
-                              {hp.sanitized_remote && <span title={hp.sanitized_remote}>{hp.sanitized_remote}</span>}
+                              )}
                             </div>
+                            {(local?.local_path || hp.sanitized_remote) && (
+                              <div className="team-proj-info">
+                                {local?.local_path && <CopyLine icon="folder" label="本地代码目录" value={local.local_path} />}
+                                {hp.sanitized_remote && <CopyLine icon="branch" label="仓库地址" value={hp.sanitized_remote} />}
+                              </div>
+                            )}
                           </div>
                           <div className="team-proj-acts">
                             {canUse && local && (
@@ -1163,6 +1167,7 @@ function TeamHome({
                                 <Icon name="team" size={13} />{canManage ? "成员权限" : "查看成员"}
                               </button>
                             )}
+                            {isAdmin && <div className="spacer" />}
                             {isAdmin && (
                               <button
                                 className={"btn small" + (hp.drift_policy === "block" ? " danger" : "")}
@@ -1226,7 +1231,7 @@ function TeamHome({
                             <div className="team-proj-adv-body">
                               <span className="muted small">
                                 {local?.local_path
-                                  ? `当前绑定目录：${local.local_path}（用于隔离 worktree 改代码、Git 分支与 Diff 审阅）`
+                                  ? "已绑定的目录用于隔离 worktree 改代码、Git 分支与 Diff 审阅。"
                                   : "仅开发人员需要改代码、跑测试或审阅 Diff 时绑定本机 Git 仓库目录；不绑定时默认使用本机空工作区 + 共享知识库 / 飞书 / Apifox 粗定位。"}
                               </span>
                               <div className="row-flex">

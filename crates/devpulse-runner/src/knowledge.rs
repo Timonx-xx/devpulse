@@ -2134,6 +2134,27 @@ pub fn project_local_kb_dir(data_dir: &Path, project_id: &str) -> PathBuf {
     data_dir.join("project-kb").join(project_id)
 }
 
+/// 项目归并后，把旧项目的本机飞书镜像移到现项目目录；同名文件保留在原处，不覆盖。
+pub fn adopt_merged_kb_dirs(data_dir: &Path, merged: &[(String, String)]) {
+    fn move_into(from: &Path, to: &Path) {
+        let Ok(entries) = std::fs::read_dir(from) else { return };
+        for e in entries.flatten() {
+            let target = to.join(e.file_name());
+            if !target.exists() {
+                let _ = std::fs::create_dir_all(to);
+                let _ = std::fs::rename(e.path(), &target);
+            } else if e.path().is_dir() {
+                move_into(&e.path(), &target);
+            }
+        }
+        // 仅在已搬空时成功
+        let _ = std::fs::remove_dir(from);
+    }
+    for (old, now) in merged {
+        move_into(&project_local_kb_dir(data_dir, old), &project_local_kb_dir(data_dir, now));
+    }
+}
+
 /// 解析后的项目知识库上下文（融合可选本机仓库、团队共享层、个人飞书同步镜像与 Apifox 接口摘要）。
 pub struct ProjectKbContext {
     pub local_root: Option<PathBuf>,
@@ -3892,6 +3913,21 @@ pub fn build_l3_compaction_summary(
 mod layered_tests {
     use super::*;
     use devpulse_core::model::{ItemKind, Turn, TurnItem, TurnStatus};
+
+    #[test]
+    fn merged_project_mirror_moves_without_overwriting() {
+        let dir = make_temp_project();
+        let (old, now) = (project_local_kb_dir(&dir, "old"), project_local_kb_dir(&dir, "now"));
+        for (root, name, body) in [(&old, "a.md", "旧"), (&old, "b.md", "旧"), (&now, "b.md", "新")] {
+            std::fs::create_dir_all(root.join("docs/feishu")).unwrap();
+            std::fs::write(root.join("docs/feishu").join(name), body).unwrap();
+        }
+        adopt_merged_kb_dirs(&dir, &[("old".into(), "now".into())]);
+        assert_eq!(std::fs::read_to_string(now.join("docs/feishu/a.md")).unwrap(), "旧");
+        assert_eq!(std::fs::read_to_string(now.join("docs/feishu/b.md")).unwrap(), "新");
+        assert!(old.join("docs/feishu/b.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn make_temp_project() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("dp-kb-l0l3-{}", devpulse_core::ids::new_id()));

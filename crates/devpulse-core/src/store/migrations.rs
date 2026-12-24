@@ -366,4 +366,6 @@ ALTER TABLE turn_usage ADD COLUMN context_window INTEGER;
 "#,
     // 0012 —— 飞书写入意图与逐条回执，仅本机使用
     super::bitable::SCHEMA,
+    // 0013 —— 团队项目标识，用于归并同一项目的本地与团队两条登记
+    "ALTER TABLE projects ADD COLUMN hub_slug TEXT;",
 ];

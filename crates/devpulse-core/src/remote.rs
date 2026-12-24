@@ -51,6 +51,35 @@ pub fn canonical_remote(raw: &str) -> Option<String> {
     (!stripped.is_empty()).then(|| stripped.to_string())
 }
 
+/// 两个远端是否指向同一仓库。在 [`same_remote`] 基础上忽略协议默认端口；
+/// SSH 与 HTTP(S) 的端口本就不同，跨协议时不比较端口。
+pub fn same_repo(a: &str, b: &str) -> bool {
+    fn locate(raw: &str) -> Option<(bool, String, Option<String>, String)> {
+        let clean = sanitize_remote(raw).to_ascii_lowercase();
+        let scheme = clean.split_once("://").map(|(s, _)| s.to_string());
+        let ssh = !matches!(scheme.as_deref(), Some("http" | "https" | "git"));
+        let canonical = canonical_remote(raw)?;
+        let (authority, path) = canonical.split_once('/')?;
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+            _ => (authority, None),
+        };
+        let default = match scheme.as_deref() {
+            Some("http") => "80",
+            Some("https") => "443",
+            _ => "22",
+        };
+        let path = path.trim_matches('/');
+        (!path.is_empty()).then(|| (ssh, host.to_string(), port.filter(|p| *p != default).map(str::to_string), path.to_string()))
+    }
+    match (locate(a), locate(b)) {
+        (Some((ssh_a, host_a, port_a, path_a)), Some((ssh_b, host_b, port_b, path_b))) => {
+            host_a == host_b && path_a == path_b && (ssh_a != ssh_b || port_a == port_b)
+        }
+        _ => false,
+    }
+}
+
 pub fn same_remote(a: &str, b: &str) -> bool {
     match (canonical_remote(a), canonical_remote(b)) {
         (Some(x), Some(y)) => x == y,

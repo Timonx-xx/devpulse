@@ -854,7 +854,7 @@ fn exists(tx: &Transaction, sql: &str, args: impl rusqlite::Params) -> Result<bo
     Ok(tx.query_row(&format!("SELECT EXISTS({sql})"), args, |r| r.get(0))?)
 }
 
-fn resolve_project_alias(tx: &Transaction, project_id: &str) -> Result<String> {
+pub(crate) fn resolve_project_alias(tx: &rusqlite::Connection, project_id: &str) -> Result<String> {
     let mut cur = project_id.to_string();
     for _ in 0..16 {
         let next: Option<String> = tx
@@ -922,7 +922,7 @@ fn dedup_existing_projects(tx: &Transaction, me: &str, space: &str) -> Result<us
 }
 
 /// 将重复项目 `dup_id` 合并进规范项目 `canon_id`：迁移本机检出、任务、飞书绑定、PDS 启用项，并软删 `dup_id`。
-fn merge_project_into(tx: &Transaction, me: &str, dup_id: &str, canon_id: &str, rk: &str) -> Result<()> {
+pub(crate) fn merge_project_into(tx: &Transaction, me: &str, dup_id: &str, canon_id: &str, rk: &str) -> Result<()> {
     if dup_id == canon_id {
         return Ok(());
     }
@@ -934,7 +934,7 @@ fn merge_project_into(tx: &Transaction, me: &str, dup_id: &str, canon_id: &str, 
         .flatten();
     if let Some(ref rem) = dup_remote {
         tx.execute(
-            "UPDATE projects SET remote_url=COALESCE(remote_url, ?1), repo_key=COALESCE(repo_key, ?2) WHERE id=?3",
+            "UPDATE projects SET remote_url=COALESCE(remote_url, ?1), repo_key=COALESCE(repo_key, NULLIF(?2,'')) WHERE id=?3",
             params![rem, rk, canon_id],
         )?;
     }
@@ -1056,6 +1056,13 @@ fn merge_project_into(tx: &Transaction, me: &str, dup_id: &str, canon_id: &str, 
             }
         }
     }
+    // 按项目 ID 存放的本机偏好：规范项目已有设置时以其为准
+    let ends = |id: &str| format!("project_history_ends:{id}");
+    tx.execute("UPDATE OR IGNORE meta SET key=?1 WHERE key=?2", params![ends(canon_id), ends(dup_id)])?;
+    tx.execute(
+        "UPDATE meta SET value=?1 WHERE key='feishu_bot_default_project_id' AND value=?2",
+        params![canon_id, dup_id],
+    )?;
     // 6. 写入项目别名映射并压缩传递链
     tx.execute(
         "INSERT INTO sync_project_aliases(alias_id,canonical_id,repo_key,merged_at) VALUES (?1,?2,?3,?4)
@@ -1079,7 +1086,13 @@ fn merge_project_into(tx: &Transaction, me: &str, dup_id: &str, canon_id: &str, 
             "UPDATE projects SET deleted_at=?1, updated_at=?1, rev=?2, origin_device=?3 WHERE id=?4",
             params![now, next_rev, me, dup_id],
         )?;
-        if origin == me {
+        // 团队空间项目不参与个人多设备同步，不外发墓碑
+        let personal = exists(
+            tx,
+            "SELECT 1 FROM projects p JOIN spaces s ON s.id=p.space_id WHERE p.id=?1 AND s.kind='local'",
+            [dup_id],
+        )?;
+        if origin == me && personal {
             log_change(tx, "project", dup_id, "delete", next_rev, me)?;
         }
     }

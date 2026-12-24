@@ -265,7 +265,12 @@ export interface TaskDetail { task: Task; sessions: Session[]; turns: Turn[]; it
 export interface ProjectView {
   id: string; space_id: string; name: string; remote_url: string | null;
   hub_project_id?: string | null;
+  hub_slug?: string | null;
   created_at: number; updated_at: number; rev: number; local_path: string | null;
+  /** 与其同属一个项目的团队项目 ID（仅项目列表返回） */
+  group_id?: string | null;
+  /** 已并入本项目的旧项目 ID（仅项目列表返回） */
+  merged_ids?: string[];
 }
 export interface FileStat { path: string; status: string; additions: number; deletions: number; binary: boolean }
 export interface CodexProbe {

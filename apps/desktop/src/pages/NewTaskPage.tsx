@@ -12,6 +12,7 @@ import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentPicker, ModelPicker, useModels, type ModelChoice } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
+import { projectOptions, validProjectId } from "../projects";
 
 let probeCache: CodexProbe | null = null;
 
@@ -125,7 +126,7 @@ export function NewTaskPage({
   }, [agentId]);
 
   useEffect(() => {
-    if (projects.length && !projects.some((p) => p.id === projectId)) setProjectId(projects[0].id);
+    setProjectId((cur) => validProjectId(projects, cur));
   }, [projects, projectId]);
 
   const selectedProject = useMemo(() => projects.find((p) => p.id === projectId) ?? null, [projects, projectId]);
@@ -288,11 +289,7 @@ export function NewTaskPage({
               value={projectId}
               onChange={async (v) => { const id = v === "+" ? await addProjectFlow() : v; if (id) setProjectId(id); }}
               options={[
-                ...projects.map((p) => ({
-                  value: p.id,
-                  label: p.name,
-                  hint: p.local_path ? "已绑本地代码仓库" : "免仓库模式（共享知识库 / 飞书 / Apifox）",
-                })),
+                ...projectOptions(projects),
                 ...(!inTeam ? [{ value: "+", label: "添加项目…" }] : []),
               ]}
             />里做什么？

@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { Menu } from "./Menu";
 
-export interface Option { value: string; label: string; hint?: string }
+export interface Option { value: string; label: string; hint?: string; badges?: string[] }
 
 /** 与深色主题一致的下拉选择，替代系统原生 select。 */
 export function Select({ value, options, onChange, icon, placeholder = "请选择", block, label }: {
@@ -21,6 +21,7 @@ export function Select({ value, options, onChange, icon, placeholder = "请选�
       >
         {icon && <Icon name={icon} />}
         <span className="select-v">{cur?.label ?? placeholder}</span>
+        {cur?.badges?.map((b) => <span key={b} className="opt-badge">{b}</span>)}
         <Icon name="chevronDown" size={12} className="select-c" />
       </button>
       {open && (
@@ -28,7 +29,7 @@ export function Select({ value, options, onChange, icon, placeholder = "请选�
           {options.map((o) => (
             <button key={o.value} type="button" role="option" aria-selected={o.value === value} onClick={() => { setOpen(false); onChange(o.value); }}>
               <Icon name="check" className={o.value === value ? "" : "invisible"} />
-              <span>{o.label}{o.hint && <small>{o.hint}</small>}</span>
+              <span>{o.label}{o.badges?.map((b) => <span key={b} className="opt-badge">{b}</span>)}{o.hint && <small>{o.hint}</small>}</span>
             </button>
           ))}
         </Menu>

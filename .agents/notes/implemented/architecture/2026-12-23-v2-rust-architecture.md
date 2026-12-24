@@ -88,6 +88,7 @@ date: 2026-12-23
 - 布局 `devices/<设备ID>/{device.json,log/<首seq>.jsonl}`，每台设备只写自己的目录。记录 `seq` = 来源设备 `change_log.seq`，可选附带 `base_rev`/`base_origin` 以区分顺延更新与并发分支。
 - **三方行级/字段级冲突合并**：同实体不同字段（行）并发改动基于 `sync_bases` 自动合并并写回 `change_log` 传播；同字段（行）并发冲突按 `(已删除, rev, origin_device)` 收敛暂态值，同时将本机与远端双版本持久化至 `sync_conflicts`，由用户在设置页选择保留本机、采用远端或逐字段合并（`sync_resolve_conflict`）。会话/回合保持单写者，任务只能由执行设备删除。
 - **跨设备同仓项目识别合并**：两设备各自登记同一仓库（`repo_key` 一致）时，按不可变全序键 `(created_at, id)` 确定性选定规范项目，迁移检出路径、任务、飞书绑定及条目、需求批次及条目、偏离报告与 PDS/Grafana 启用项并写入 `sync_project_aliases`，后续任务引用自动改挂至规范项目。
+- **本地登记与团队项目归并**（`store/project_merge.rs`）：同一团队空间内，团队项目同步后、登记目录后及启动时，把同一项目的本地登记并入团队项目（复用 `merge_project_into`，旧 ID 记入 `sync_project_aliases`）。判定依次为同仓库、同本机目录、中心标识（`projects.hub_slug`）与本地项目名一致；仓库地址冲突、两侧绑定不同目录或同时命中多个团队项目时不归并。跨空间不合并数据，仅由 `list_projects` 标注 `group_id`，前端 `src/projects.ts` 统一合并展示，连接器勾选对两侧同时生效。
 - **同步仓历史压缩**：提交数满 200 且距上次压缩 ≥ 24h 自动触发（亦支持 `sync_compact_now` 手动触发），用 `git commit-tree` 将窗口之前旧提交 squash 为单一根提交并逐条重放保留最近 50 条提交，强校验树对象一致后以 `--force-with-lease` 原子推送，并发写入时自动让步；其他设备经 `fetch + hard reset` 透明适配。
 - 推送进度以远端自己日志的末条 seq 为真相（`sync_peers.push_cursor` 仅作展示）；拉取游标按设备存于 `sync_peers.pull_cursor`(JSON)，与导入同事务。格式不兼容时递增 `SYNC_FORMAT`，旧客户端跳过该设备目录。仓库地址仅允许 github.com 两种规范写法，推送与压缩前匿名探测，公开仓拒绝。
 

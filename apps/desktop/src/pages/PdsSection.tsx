@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, timeAgo, type PdsMcpConfigView, type PdsTestResult } from "../api";
 import { getState, toast, toastError, useStore } from "../store";
+import { ProjectScopeList } from "../components/ProjectScopeList";
+import { groupProjects, groupSelection } from "../projects";
 import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import type { ConnectorDef, ConnectorStatus } from "./ConnectorsSection";
@@ -11,8 +13,7 @@ function statusOf(c: PdsMcpConfigView): ConnectorStatus {
   if (!c.enabled) return { ...base, tone: "off", text: "已关闭" };
   if (!c.env_var_present) return { ...base, tone: "warn", text: `未检测到环境变量 ${c.token_env_var}` };
   if (c.last_error) return { ...base, tone: "warn", text: "上次连接测试失败" };
-  const known = new Set(getState().projects.map((p) => p.id));
-  const n = c.enabled_project_ids.filter((id) => known.has(id)).length;
+  const n = groupProjects(getState().projects).filter((g) => groupSelection(g, c.enabled_project_ids) !== "none").length;
   return n > 0 ? { ...base, tone: "ok", text: `已对 ${n} 个项目启用` } : { ...base, tone: "warn", text: "尚未选择启用项目" };
 }
 
@@ -93,10 +94,6 @@ export function PdsSection() {
     }
   };
 
-  const toggleProject = (id: string) => {
-    setEnabledProjects((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
-
   const saveConfig = async () => {
     setBusy(true);
     try {
@@ -155,6 +152,8 @@ export function PdsSection() {
 
   const envName = tokenEnvVar.trim() || "DEVPULSE_PDS_MCP_TOKEN";
   const selectedIds = validIds();
+  const groups = groupProjects(projects);
+  const selectedCount = groups.filter((g) => groupSelection(g, selectedIds) !== "none").length;
   const enabled = cfg.enabled;
   const psCmd = `[Environment]::SetEnvironmentVariable('${envName}', '${helperValue.replace(/'/g, "''")}', 'User')`;
   const shCmd = `export ${envName}='${helperValue.replace(/'/g, "'\\''")}'`;
@@ -263,7 +262,7 @@ export function PdsSection() {
         note="只有勾选的项目在派活时才会注入 PDS MCP；未勾选项目与临时会话完全不注入。"
       >
         <Row
-          label={`已选 ${selectedIds.length} / ${projects.length} 个项目`}
+          label={`已选 ${selectedCount} / ${groups.length} 个项目`}
           desc={projects.length === 0 ? "尚未登记项目，请先在「项目」中添加本地仓库" : "按项目勾选是否启用 PDS"}
         >
           {projects.length > 0 && (
@@ -274,21 +273,7 @@ export function PdsSection() {
           )}
         </Row>
         {projects.length > 0 && (
-          <div className="pds-proj-list">
-            {projects.map((p) => {
-              const on = selectedIds.includes(p.id);
-              return (
-                <label key={p.id} className="fr pick pds-proj-row">
-                  <input type="checkbox" checked={on} onChange={() => toggleProject(p.id)} />
-                  <div className="fr-t">
-                    {p.name}
-                    <small>{p.local_path ?? p.remote_url ?? "未检出路径"}</small>
-                  </div>
-                  <span className={"pds-pill " + (on ? "ro" : "off")}>{on ? "注入 MCP" : "不注入"}</span>
-                </label>
-              );
-            })}
-          </div>
+          <ProjectScopeList groups={groups} ids={selectedIds} onChange={setEnabledProjects} labels={{ on: "注入 MCP", off: "不注入" }} />
         )}
       </Group>
 

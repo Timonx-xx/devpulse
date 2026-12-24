@@ -16,6 +16,7 @@ import { FeishuBindGuide } from "../components/FeishuBindGuide";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
+import { groupProjects, projectOptions } from "../projects";
 
 const STATE_LABEL: Record<BotConnectionState, { text: string; dot: string }> = {
   connected: { text: "长连接已在线", dot: "dot-ok" },
@@ -31,6 +32,11 @@ const BRAND_OPTIONS = [
   { value: "feishu", label: "飞书（国内版）" },
   { value: "lark", label: "Lark（国际版）" },
 ];
+
+/** 已保存的默认项目可能是个人侧登记，保持其 ID 不变，避免静默切换任务所属空间。 */
+function botProjectOptions(projects: ProjectView[], saved: string) {
+  return projectOptions(groupProjects(projects).map((g) => ({ ...g, id: g.members.find((m) => m.id === saved)?.id ?? g.id })));
+}
 
 /** 设置页：个人版飞书派活（扫码一步创建自建应用 + 本机 WebSocket 长连接收事件 + 卡片回复）。 */
 export function FeishuBotSection() {
@@ -223,7 +229,7 @@ export function FeishuBotSection() {
   const stMeta = STATE_LABEL[cfg.status.state] ?? STATE_LABEL.disconnected;
   const projectOptions = [
     { value: "", label: "自动选择首个本机项目（无项目时走临时会话）" },
-    ...projects.map((p) => ({ value: p.id, label: p.name })),
+    ...botProjectOptions(projects, defaultProjectId),
   ];
 
   return (

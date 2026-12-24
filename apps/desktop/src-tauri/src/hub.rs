@@ -378,6 +378,8 @@ impl HubClient {
             let pv = s
                 .upsert_hub_project(space_id, hp_id, name, remote, rk)
                 .map_err(|e| e.to_string())?;
+            s.set_project_hub_slug(&pv.project.id, item.get("slug").and_then(Value::as_str))
+                .map_err(|e| e.to_string())?;
             if let Some(dp) = item.get("drift_policy").and_then(Value::as_str) {
                 let _ = s.meta_set(
                     &crate::drift::hub_drift_policy_meta_key(&pv.project.id),
@@ -388,6 +390,8 @@ impl HubClient {
         }
         s.detach_stale_hub_projects(space_id, &active_ids)
             .map_err(|e| e.to_string())?;
+        s.merge_duplicate_hub_projects(space_id).map_err(|e| e.to_string())?;
+        knowledge::adopt_merged_kb_dirs(&engine.data_dir(), &s.merged_projects().map_err(|e| e.to_string())?);
         s.list_projects_in_space(space_id).map_err(|e| e.to_string())
     }
 }

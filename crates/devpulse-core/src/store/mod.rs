@@ -7,6 +7,7 @@ pub mod bitable;
 mod drift;
 mod feishu;
 pub mod migrations;
+mod project_merge;
 mod requirements;
 
 use std::path::Path;
@@ -361,6 +362,12 @@ impl Store {
             crate::sync::record_initial_project_base(&tx, &id, name, key.as_deref(), &self.device_id, now)?;
         }
         tx.commit()?;
+        if space_id != self.local_space_id {
+            // 与团队项目是同一项目时立即归并，避免选择器出现两条
+            self.merge_duplicate_hub_projects(space_id)?;
+            let canonical = crate::sync::resolve_project_alias(&self.conn, &id)?;
+            return self.get_project(&canonical);
+        }
         self.get_project(&id)
     }
 
@@ -538,7 +545,9 @@ impl Store {
             .conn
             .prepare(&format!("{PROJECT_SELECT} WHERE p.deleted_at IS NULL ORDER BY p.name COLLATE NOCASE"))?;
         let rows = stmt.query_map(params![self.device_id], project_from_row)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let mut list = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        self.annotate_project_groups(&mut list)?;
+        Ok(list)
     }
 
     pub fn remove_project(&mut self, id: &str) -> Result<()> {
@@ -1502,7 +1511,7 @@ fn space_from_row(r: &Row) -> rusqlite::Result<Space> {
     })
 }
 
-const PROJECT_SELECT: &str = "SELECT p.id,p.space_id,p.name,p.remote_url,p.hub_project_id,p.created_at,p.updated_at,p.rev,c.path
+const PROJECT_SELECT: &str = "SELECT p.id,p.space_id,p.name,p.remote_url,p.hub_project_id,p.created_at,p.updated_at,p.rev,c.path,p.hub_slug
   FROM projects p LEFT JOIN project_checkouts c ON c.project_id=p.id AND c.device_id=?1";
 
 fn project_from_row(r: &Row) -> rusqlite::Result<ProjectView> {
@@ -1516,8 +1525,11 @@ fn project_from_row(r: &Row) -> rusqlite::Result<ProjectView> {
             created_at: r.get(5)?,
             updated_at: r.get(6)?,
             rev: r.get(7)?,
+            hub_slug: r.get(9)?,
         },
         local_path: r.get(8)?,
+        group_id: None,
+        merged_ids: Vec::new(),
     })
 }
 

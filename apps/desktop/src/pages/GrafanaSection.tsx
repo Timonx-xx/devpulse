@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, timeAgo, type GrafanaConfigView, type GrafanaTestResult } from "../api";
 import { getState, toast, toastError, useStore } from "../store";
+import { ProjectScopeList } from "../components/ProjectScopeList";
+import { groupProjects, groupSelection } from "../projects";
 import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { Select, type Option } from "../components/Select";
@@ -17,8 +19,7 @@ function statusOf(c: GrafanaConfigView): ConnectorStatus {
   if (c.last_error) return { ...base, tone: "warn", text: "上次连接测试失败" };
   const dsLabel = c.datasource_name.trim() || c.datasource_uid.trim();
   if (c.enabled_project_ids.length > 0) {
-    const known = new Set(getState().projects.map((p) => p.id));
-    const n = c.enabled_project_ids.filter((id) => known.has(id)).length;
+    const n = groupProjects(getState().projects).filter((g) => groupSelection(g, c.enabled_project_ids) !== "none").length;
     return n > 0
       ? { ...base, tone: "ok", text: `数据源 ${dsLabel} · 仅 ${n} 个项目` }
       : { ...base, tone: "warn", text: "已勾选项目均不存在" };
@@ -182,10 +183,6 @@ export function GrafanaSection() {
     }
   };
 
-  const toggleProject = (id: string) => {
-    setEnabledProjects((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
-
   if (!cfg) return null;
 
   const hasToken = !!tokenInput.trim() || cfg.token_configured;
@@ -195,6 +192,8 @@ export function GrafanaSection() {
     hint: d.uid,
   }));
   const selectedIds = validProjectIds();
+  const groups = groupProjects(projects);
+  const selectedCount = groups.filter((g) => groupSelection(g, selectedIds) !== "none").length;
 
   return (
     <>
@@ -401,7 +400,7 @@ export function GrafanaSection() {
           desc={
             selectedIds.length === 0
               ? "默认对全部任务生效（按需调用，不预塞上下文）"
-              : `当前仅对已选的 ${selectedIds.length} 个项目生效`
+              : `当前仅对已选的 ${selectedCount} 个项目生效`
           }
         >
           <button
@@ -416,26 +415,12 @@ export function GrafanaSection() {
         {showProjectScope && projects.length > 0 && (
           <>
             <Row
-              label={`已选 ${selectedIds.length} / ${projects.length} 个项目`}
+              label={`已选 ${selectedCount} / ${groups.length} 个项目`}
               desc="全不选表示对全部任务生效；勾选后仅对选中项目挂载日志工具"
             >
               <button className="link" onClick={() => setEnabledProjects([])}>恢复全部生效</button>
             </Row>
-            <div className="pds-proj-list">
-              {projects.map((p) => {
-                const on = selectedIds.includes(p.id);
-                return (
-                  <label key={p.id} className="fr pick pds-proj-row">
-                    <input type="checkbox" checked={on} onChange={() => toggleProject(p.id)} />
-                    <div className="fr-t">
-                      {p.name}
-                      <small>{p.local_path ?? p.remote_url ?? "未检出路径"}</small>
-                    </div>
-                    <span className={"pds-pill " + (on ? "ro" : "off")}>{on ? "已选" : "未选"}</span>
-                  </label>
-                );
-              })}
-            </div>
+            <ProjectScopeList groups={groups} ids={selectedIds} onChange={setEnabledProjects} labels={{ on: "已选", off: "未选" }} />
           </>
         )}
 

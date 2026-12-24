@@ -1847,11 +1847,14 @@ mod tests {
                 name: name.into(),
                 remote_url: None,
                 hub_project_id: None,
+                hub_slug: None,
                 created_at: 1,
                 updated_at: 1,
                 rev: 1,
             },
             local_path: path.map(str::to_string),
+            group_id: None,
+            merged_ids: vec![],
         };
         let list = vec![
             mk("p1", "devpulse", Some("/tmp/devpulse")),

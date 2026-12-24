@@ -13,6 +13,7 @@ import { GitRunBar } from "../components/GitRunBar";
 import { dismissRun, dismissUndo, runGit, setVisibleRepo, useGitRepo, type GitOpArgs } from "../gitOps";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
+import { projectOptions, validProjectId } from "../projects";
 
 const COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => `var(--g${n})`);
 const LANE_W = 15;
@@ -147,7 +148,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const seq = useRef(0);
 
   useEffect(() => {
-    if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
+    setPid((cur) => validProjectId(projects, cur));
   }, [projects, pid]);
   const target = `project:${pid}`;
   const { run: cur, undo, tick } = useGitRepo(target);
@@ -242,7 +243,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   return (
     <div className="page gitpage">
       <Toolbar title="代码与分支">
-        <Select label="项目" icon="folder" value={pid} onChange={pickProject} placeholder="还没有项目" options={projects.map((p) => ({ value: p.id, label: p.name }))} />
+        <Select label="项目" icon="folder" value={pid} onChange={pickProject} placeholder="还没有项目" options={projectOptions(projects)} />
         <div className="spacer" data-tauri-drag-region />
         <OpButton op="fetch" label="获取" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("获取", { op: "fetch" })} />
         <OpButton op="pull" label="拉取" icon="arrowDown" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("拉取", { op: "pull" })}>{!!st?.behind && <em className="num">{st.behind}</em>}</OpButton>

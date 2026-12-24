@@ -132,6 +132,9 @@ pub struct Project {
     /// 归属团队中心（devpulse-hub）时的远端项目 ID；个人空间项目恒为 `None`。
     #[serde(default)]
     pub hub_project_id: Option<String>,
+    /// 团队中心登记的项目标识（slug），仅用于识别本地与团队两侧的同一项目。
+    #[serde(default)]
+    pub hub_slug: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub rev: i64,
@@ -280,6 +283,12 @@ pub struct ProjectView {
     #[serde(flatten)]
     pub project: Project,
     pub local_path: Option<String>,
+    /// 与其同属一个项目的团队项目 ID（跨空间展示合并用），仅 [`crate::Store::list_projects`] 填充。
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// 已并入本项目的旧项目 ID，仅 [`crate::Store::list_projects`] 填充。
+    #[serde(default)]
+    pub merged_ids: Vec<String>,
 }
 
 /// 新建任务入参。

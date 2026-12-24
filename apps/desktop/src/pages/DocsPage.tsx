@@ -14,6 +14,7 @@ import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Splitter, usePaneWidth } from "../components/Splitter";
 import { Toolbar } from "../components/Toolbar";
+import { projectOptions, validProjectId } from "../projects";
 import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
 import { layout } from "../layout";
 
@@ -173,7 +174,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   }, [qaOpen]);
 
   useEffect(() => {
-    if (projects.length && !projects.some((p) => p.id === pid)) setPid(projects[0].id);
+    setPid((cur) => validProjectId(projects, cur));
   }, [projects, pid]);
 
   useEffect(() => {
@@ -419,10 +420,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           value={pid}
           onChange={async (v) => { if (await leave()) { setSel(null); setPid(v); } }}
           placeholder="还没有项目"
-          options={projects.map((p) => ({
-            value: p.id,
-            label: p.local_path ? p.name : `${p.name}（免仓库 · 云端共享）`,
-          }))}
+          options={projectOptions(projects)}
         />
         {pid && curProject && (
           <div className="seg docs-mode-seg" role="group" aria-label="知识库视图">

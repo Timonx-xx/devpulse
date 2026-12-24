@@ -20,6 +20,7 @@ import { Icon } from "../components/Icon";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { Toolbar } from "../components/Toolbar";
+import { projectOptions } from "../projects";
 import { addProjectFlow } from "./NewTaskPage";
 
 export interface CapsuleDraft {
@@ -1059,10 +1060,7 @@ function RestorePanel({
   const [fetchBeforeRestore, setFetchBeforeRestore] = useState(tagPrefix === "H");
   const [restoring, setRestoring] = useState<"direct" | "edit" | null>(null);
 
-  const localProjectOptions = projects.map((p) => ({
-    value: p.id,
-    label: p.local_path ? p.name : `${p.name}（免仓库）`,
-  }));
+  const localProjectOptions = projectOptions(projects);
   const targetHasRepo = !!targetProject?.local_path;
 
   const restoreAndContinue = async (mode: "direct" | "edit") => {

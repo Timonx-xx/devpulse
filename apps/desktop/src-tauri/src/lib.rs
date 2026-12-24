@@ -2012,6 +2012,18 @@ pub fn run() {
             if hub.migrate(&mut engine.store().lock().unwrap_or_else(|e| e.into_inner())).is_err() {
                 eprintln!("团队令牌迁移失败，保留原记录，请检查本地凭据库");
             }
+            {
+                // 离线启动时也先收敛历史重复项目
+                let mut s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                for sp in s.list_spaces().unwrap_or_default() {
+                    if sp.kind == devpulse_core::model::SpaceKind::Team
+                        && let Err(e) = s.merge_duplicate_hub_projects(&sp.id)
+                    {
+                        eprintln!("归并重复项目失败：{e}");
+                    }
+                }
+                devpulse_runner::knowledge::adopt_merged_kb_dirs(&engine.data_dir(), &s.merged_projects().unwrap_or_default());
+            }
             let hub_bridge = hub::HubDispatchBridge::new(engine.clone(), hub.clone());
             let _ = bridge_slot.set(hub_bridge.clone());
             hub_bridge.clone().spawn_poll();
