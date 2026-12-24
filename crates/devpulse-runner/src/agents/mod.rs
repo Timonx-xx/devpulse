@@ -543,16 +543,153 @@ pub fn default_explorer_tier(id: &str) -> ExplorerTier {
         .unwrap_or(ExplorerTier::GuidedExplorer)
 }
 
-/// 返回 Agent 启动时在仓库根目录下原生自动加载的规则文件名清单（用于根规则去重）。
+/// 返回 Agent 启动时在仓库根目录下原生自动加载的规则文件名清单（严格按各 CLI 实测加载行为）。
+/// - Codex 默认只加载 `AGENTS.override.md` / `AGENTS.md`，不加载 `CLAUDE.md`；
+/// - Claude 只认 `CLAUDE.md` 体系，两文件并存时不加载 `AGENTS.md`；
+/// - Antigravity / Gemini 加载 `GEMINI.md`、`AGENTS.md` 与 `.agents/rules/*.md`；
+/// - 未知 Agent 返回空，宁可多注也不丢规则。
 pub fn native_rule_files(agent_id: &str) -> &'static [&'static str] {
     match agent_id.trim().to_lowercase().as_str() {
-        "claude" => &["CLAUDE.md", "AGENTS.md"],
+        "codex" => &["AGENTS.override.md", "AGENTS.md"],
+        "claude" => &["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"],
+        "antigravity" | "gemini" => &["GEMINI.md", "AGENTS.md"],
+        "opencode" => &["AGENTS.md", "CLAUDE.md"],
         "cursor" => &[".cursorrules", "AGENTS.md"],
-        "codex" | "opencode" | "antigravity" | "gemini" | "amp" | "droid" | "auggie" | "copilot" => {
-            &["AGENTS.md", "CLAUDE.md"]
-        }
+        "grok" => &["GROK.md", "AGENTS.md", "CLAUDE.md"],
+        "copilot" => &[".github/copilot-instructions.md"],
         _ => &[],
     }
+}
+
+/// 软链防越界校验：确认目标路径解析后仍在 `root` 目录内且为常规非空文本文件。
+pub fn is_confined_rule_file(root: &Path, path: &Path, max_bytes: u64) -> bool {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if !canon_path.starts_with(&canon_root) {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(&canon_path) else {
+        return false;
+    };
+    meta.is_file() && meta.len() > 0 && meta.len() <= max_bytes
+}
+
+/// 按各 Agent 真实加载语义解析仓库内实际已加载的规则文件清单 `(相对路径, 绝对路径)`。
+/// - 解决 Opus D2：Codex 不认 `CLAUDE.md`；Claude 在 `CLAUDE.md` 与 `AGENTS.md` 并存时不认 `AGENTS.md`；
+/// - OpenCode 优先 `AGENTS.md`，仅在 `AGENTS.md` 不存在时回退 `CLAUDE.md`；
+/// - 补齐 `.agents/rules/*.md`、`.claude/rules/*.md`、`.cursor/rules/*.mdc`、`.github/instructions/*.instructions.md`；
+/// - 若 Codex 线程已返回 `instructionSources`，直接以官方返回路径为准。
+pub fn resolve_actual_native_rule_paths(
+    agent_id: &str,
+    local_root: &Path,
+    codex_instruction_sources: Option<&[String]>,
+) -> Vec<(String, PathBuf)> {
+    const MAX_RULE_BYTES: u64 = 256 * 1024;
+    let id = agent_id.trim().to_ascii_lowercase();
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_rel = |rel: &str, p: PathBuf| {
+        if is_confined_rule_file(local_root, &p, MAX_RULE_BYTES) {
+            let norm = rel.replace('\\', "/");
+            let key = if cfg!(windows) { norm.to_ascii_lowercase() } else { norm.clone() };
+            if seen.insert(key) {
+                out.push((norm, p));
+            }
+        }
+    };
+
+    let push_dir_glob = |dir_rel: &str, ext: &str, out_vec: &mut Vec<(String, PathBuf)>, seen_set: &mut HashSet<String>| {
+        let dir = local_root.join(dir_rel);
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for ent in rd.flatten().take(64) {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
+            if !name.to_ascii_lowercase().ends_with(ext) {
+                continue;
+            }
+            if is_confined_rule_file(local_root, &p, MAX_RULE_BYTES) {
+                let rel = format!("{dir_rel}/{name}").replace('\\', "/");
+                files.push((rel, p));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, p) in files {
+            let key = if cfg!(windows) { rel.to_ascii_lowercase() } else { rel.clone() };
+            if seen_set.insert(key) {
+                out_vec.push((rel, p));
+            }
+        }
+    };
+
+    if id == "codex" {
+        if let Some(sources) = codex_instruction_sources
+            && !sources.is_empty()
+        {
+            for src in sources {
+                let p = PathBuf::from(src);
+                let abs = if p.is_absolute() { p } else { local_root.join(&p) };
+                if let Ok(rel) = abs.strip_prefix(local_root) {
+                    push_rel(&rel.to_string_lossy(), abs);
+                } else if abs.is_file() {
+                    let norm = abs.to_string_lossy().replace('\\', "/");
+                    if seen.insert(norm.clone()) {
+                        out.push((norm, abs));
+                    }
+                }
+            }
+            return out;
+        }
+        for name in ["AGENTS.override.md", "AGENTS.md"] {
+            push_rel(name, local_root.join(name));
+        }
+        return out;
+    }
+
+    match id.as_str() {
+        "claude" => {
+            for name in ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"] {
+                push_rel(name, local_root.join(name));
+            }
+            push_dir_glob(".claude/rules", ".md", &mut out, &mut seen);
+        }
+        "antigravity" | "gemini" => {
+            for name in ["GEMINI.md", "AGENTS.md"] {
+                push_rel(name, local_root.join(name));
+            }
+            push_dir_glob(".agents/rules", ".md", &mut out, &mut seen);
+        }
+        "opencode" => {
+            let agents_p = local_root.join("AGENTS.md");
+            if is_confined_rule_file(local_root, &agents_p, MAX_RULE_BYTES) {
+                push_rel("AGENTS.md", agents_p);
+            } else {
+                push_rel("CLAUDE.md", local_root.join("CLAUDE.md"));
+            }
+        }
+        "cursor" => {
+            for name in [".cursorrules", "AGENTS.md"] {
+                push_rel(name, local_root.join(name));
+            }
+            push_dir_glob(".cursor/rules", ".mdc", &mut out, &mut seen);
+        }
+        "grok" => {
+            for name in ["GROK.md", "AGENTS.md", "CLAUDE.md"] {
+                push_rel(name, local_root.join(name));
+            }
+        }
+        "copilot" => {
+            push_rel(".github/copilot-instructions.md", local_root.join(".github/copilot-instructions.md"));
+            push_dir_glob(".github/instructions", ".instructions.md", &mut out, &mut seen);
+        }
+        _ => {}
+    }
+    out
 }
 
 /// 持久化于本机 `meta["agent_configs"]` 的 Agent 配置。

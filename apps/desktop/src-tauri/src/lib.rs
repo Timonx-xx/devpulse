@@ -912,6 +912,7 @@ async fn kb_plan(
         kb_mcp_mounted,
         mcp_mounted,
         system_prompt_tokens,
+        ..Default::default()
     };
     tauri::async_runtime::spawn_blocking(move || {
         let plan = knowledge::build_layered_plan_with_context(

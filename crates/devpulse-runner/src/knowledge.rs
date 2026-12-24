@@ -3610,9 +3610,166 @@ fn char_3grams(text: &str) -> HashSet<String> {
     set
 }
 
-/// 检测根规则文档是否已被强探索 Agent 在仓库根原生自动加载（`AGENTS.md` / `CLAUDE.md` / `.cursorrules`）。
-/// - 仅对根作用域规则（`entry_scope.is_empty() && entry_category == "rule"`）生效；
-/// - 子项目深层 `<end>/.ai/AGENT_RULES.md` 不跳过（避免 CLI 启动于仓库根时漏读子端专属红线）。
+/// 根规则被本机 Agent 原生文件覆盖的精细判定结果（修复 Opus D2/D3 与 Carbon 章节级去重）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeRuleCoverage {
+    /// 同一文件，或全部实质章节已被本机实际加载的原生规则覆盖（安全跳过全文）。
+    ExactOrFull { native_source: String },
+    /// 原生规则仅提及了路径（如 `.ai/AGENT_RULES.md`）而未包含正文：不得静默丢弃，改注入 ~25 tok 必读指针。
+    MentionedPathOnly { native_source: String },
+    /// 仅部分 `## ` 章节重合：剔除重复章节，仅注入缺失章节。
+    PartialOverlap {
+        native_source: String,
+        remaining_body: String,
+        removed_sections: usize,
+    },
+    /// 未被当前 Agent 实际加载的原生规则覆盖，照常按预算注入。
+    NotCovered,
+}
+
+/// 按 `## ` 二级标题将 Markdown 切分为独立章节块（保留前置标题/导语）。
+pub fn split_markdown_sections(body: &str) -> Vec<String> {
+    let mut sections: Vec<String> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && line.starts_with("## ") && !cur.is_empty() {
+            let chunk = cur.join("\n").trim().to_string();
+            if !chunk.is_empty() {
+                sections.push(chunk);
+            }
+            cur.clear();
+        }
+        cur.push(line);
+    }
+    let tail = cur.join("\n").trim().to_string();
+    if !tail.is_empty() {
+        sections.push(tail);
+    }
+    sections
+}
+
+/// 精细检测根规则文档是否已被当前 Agent **实际加载**的原生规则文件覆盖（Opus D2/D3 + Carbon 章节级去重）。
+/// - 严格按各 Agent 真实加载语义读取文件（Codex 不认 `CLAUDE.md`；Claude 并存时不认 `AGENTS.md`；未知 Agent 不跳过）；
+/// - 仅在全文覆盖（≥85% / 全部实质章节 ≥75%）时返回 `ExactOrFull`；
+/// - 仅提及路径时返回 `MentionedPathOnly`（改注 ~25 tok 必读指针，不静默丢规则）；
+/// - 多章节部分重合时返回 `PartialOverlap`（仅补缺失章节）；
+/// - 子项目深层 `<end>/.ai/AGENT_RULES.md` 绝不因根规则跳过。
+pub fn detect_native_rule_coverage_detailed(
+    agent_id: &str,
+    local_root: &Path,
+    entry_path: &str,
+    entry_scope: &str,
+    entry_category: &str,
+    entry_body: &str,
+    codex_instruction_sources: Option<&[String]>,
+) -> NativeRuleCoverage {
+    if !entry_scope.is_empty() || entry_category != "rule" {
+        return NativeRuleCoverage::NotCovered;
+    }
+    let loaded_files =
+        crate::agents::resolve_actual_native_rule_paths(agent_id, local_root, codex_instruction_sources);
+    if loaded_files.is_empty() {
+        return NativeRuleCoverage::NotCovered;
+    }
+
+    let norm_entry = entry_path.trim().replace('\\', "/").to_lowercase();
+    let entry_file_name = norm_entry.rsplit('/').next().unwrap_or(&norm_entry);
+
+    let mut loaded_texts: Vec<(String, String)> = Vec::new();
+    for (rel, abs) in loaded_files {
+        if rel.to_lowercase() == norm_entry {
+            return NativeRuleCoverage::ExactOrFull { native_source: rel };
+        }
+        let Ok(bytes) = std::fs::read(&abs) else { continue };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else { continue };
+        if text.trim().is_empty() {
+            continue;
+        }
+        loaded_texts.push((rel, text));
+    }
+    if loaded_texts.is_empty() {
+        return NativeRuleCoverage::NotCovered;
+    }
+
+    let combined_native: String = loaded_texts
+        .iter()
+        .map(|(_, t)| t.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let source_label = loaded_texts
+        .iter()
+        .map(|(r, _)| r.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    let native_grams = char_3grams(&combined_native);
+    let entry_grams = char_3grams(entry_body);
+
+    if !entry_grams.is_empty() && !native_grams.is_empty() {
+        let doc_overlap = entry_grams.iter().filter(|g| native_grams.contains(*g)).count() as f64
+            / entry_grams.len() as f64;
+        let sections = split_markdown_sections(entry_body);
+        if sections.len() <= 1 {
+            if doc_overlap >= 0.85 {
+                return NativeRuleCoverage::ExactOrFull { native_source: source_label };
+            }
+        } else {
+            let mut missing_sections: Vec<String> = Vec::new();
+            let mut removed_sections = 0usize;
+            let mut substantive_count = 0usize;
+            for sec in &sections {
+                let sg = char_3grams(sec);
+                if sg.len() < 6 {
+                    // 纯短标题（如 `# 根研发规范`）若后续仍有缺失章节则保留
+                    missing_sections.push(sec.clone());
+                    continue;
+                }
+                substantive_count += 1;
+                let sec_ov = sg.iter().filter(|g| native_grams.contains(*g)).count() as f64 / sg.len() as f64;
+                if sec_ov >= 0.75 {
+                    removed_sections += 1;
+                } else {
+                    missing_sections.push(sec.clone());
+                }
+            }
+            if substantive_count > 0 && removed_sections == substantive_count && doc_overlap >= 0.78 {
+                return NativeRuleCoverage::ExactOrFull { native_source: source_label };
+            }
+            if removed_sections > 0 {
+                // 若只剩一个短标题无实质正文，视为全部覆盖
+                let has_substantive_missing = missing_sections.iter().any(|s| char_3grams(s).len() >= 6);
+                if !has_substantive_missing {
+                    return NativeRuleCoverage::ExactOrFull { native_source: source_label };
+                }
+                return NativeRuleCoverage::PartialOverlap {
+                    native_source: source_label,
+                    remaining_body: missing_sections.join("\n\n"),
+                    removed_sections,
+                };
+            }
+        }
+    }
+
+    // 检查是否仅提及路径（D3：不得静默丢弃全文，返回 MentionedPathOnly 改为注入必读路径指针）
+    for (rel, text) in &loaded_texts {
+        let native_low = text.to_lowercase().replace('\\', "/");
+        if native_low.contains(&norm_entry)
+            || (entry_file_name == "agent_rules.md" && native_low.contains("agent_rules.md"))
+        {
+            return NativeRuleCoverage::MentionedPathOnly { native_source: rel.clone() };
+        }
+    }
+
+    NativeRuleCoverage::NotCovered
+}
+
+/// 检测根规则文档是否已被当前 Agent 实际加载的原生规则全文覆盖（向后兼容便捷包装）。
 pub fn detect_native_rule_coverage(
     agent_id: &str,
     local_root: &Path,
@@ -3621,48 +3778,18 @@ pub fn detect_native_rule_coverage(
     entry_category: &str,
     entry_body: &str,
 ) -> Option<String> {
-    if !entry_scope.is_empty() || entry_category != "rule" {
-        return None;
+    match detect_native_rule_coverage_detailed(
+        agent_id,
+        local_root,
+        entry_path,
+        entry_scope,
+        entry_category,
+        entry_body,
+        None,
+    ) {
+        NativeRuleCoverage::ExactOrFull { native_source } => Some(native_source),
+        _ => None,
     }
-    let native_files = crate::agents::native_rule_files(agent_id);
-    if native_files.is_empty() {
-        return None;
-    }
-    let norm_entry = entry_path.trim().replace('\\', "/").to_lowercase();
-    let entry_file_name = norm_entry.rsplit('/').next().unwrap_or(&norm_entry);
-    let mut entry_grams: Option<HashSet<String>> = None;
-
-    for &native_name in native_files {
-        let p = local_root.join(native_name);
-        let Ok(meta) = std::fs::metadata(&p) else { continue };
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE {
-            continue;
-        }
-        if norm_entry == native_name.to_lowercase() {
-            return Some(native_name.to_string());
-        }
-        let Ok(native_text) = std::fs::read_to_string(&p) else { continue };
-        if native_text.trim().is_empty() {
-            continue;
-        }
-        let native_low = native_text.to_lowercase().replace('\\', "/");
-        if native_low.contains(&norm_entry) || (entry_file_name == "agent_rules.md" && native_low.contains("agent_rules.md")) {
-            return Some(native_name.to_string());
-        }
-        let eg = entry_grams.get_or_insert_with(|| char_3grams(entry_body));
-        if eg.is_empty() {
-            continue;
-        }
-        let ng = char_3grams(&native_text);
-        if ng.is_empty() {
-            continue;
-        }
-        let overlap = eg.iter().filter(|g| ng.contains(*g)).count();
-        if (overlap as f64) / (eg.len() as f64) >= 0.50 {
-            return Some(native_name.to_string());
-        }
-    }
-    None
 }
 
 /// 混合中英文保守 Token 估算：`ascii_bytes / 4 + non_ascii_chars / 1.2`。
@@ -3737,6 +3864,8 @@ pub struct InjectionContext {
     pub kb_mcp_mounted: bool,
     pub mcp_mounted: Vec<String>,
     pub system_prompt_tokens: usize,
+    /// 可选：Codex `thread/start` 返回的实际已加载 `instructionSources` 路径列表。
+    pub codex_instruction_sources: Vec<String>,
 }
 
 impl Default for InjectionContext {
@@ -3751,6 +3880,7 @@ impl Default for InjectionContext {
             kb_mcp_mounted: true,
             mcp_mounted: Vec::new(),
             system_prompt_tokens: 0,
+            codex_instruction_sources: Vec::new(),
         }
     }
 }
@@ -4335,6 +4465,7 @@ pub fn build_layered_plan_with_context(
 
     // 1. 筛选 L0 / L1 候选
     let mut l0_cands: Vec<(u8, bool, f64, Entry)> = Vec::new();
+    let mut mentioned_rule_pointers: Vec<(String, Entry)> = Vec::new();
     let mut sop_pointer_cands: Vec<(f64, Entry)> = Vec::new();
     let mut l1_guardrails: Vec<(f64, bool, Entry)> = Vec::new();
     let mut l1_relevant: Vec<(f64, bool, Entry)> = Vec::new();
@@ -4343,7 +4474,7 @@ pub fn build_layered_plan_with_context(
     let mut native_dedup_paths: Vec<String> = Vec::new();
     let mut native_dedup_saved_tokens = 0usize;
 
-    for (e, &(hc, hng, bc, raw, cov_hit)) in all.into_iter().zip(&lex_scores) {
+    for (mut e, &(hc, hng, bc, raw, cov_hit)) in all.into_iter().zip(&lex_scores) {
         if excluded_set.contains(&e.path) || already_sent_paths.contains(&e.path) {
             continue;
         }
@@ -4368,15 +4499,43 @@ pub fn build_layered_plan_with_context(
                 continue;
             }
             if e.scope.is_empty() || is_team_global || scope_hit || hc > 0 || bc >= 2 {
-                // INJ-01：强探索 Agent 原生加载根 AGENTS.md / CLAUDE.md 去重
+                // Opus D2/D3 + Carbon 章节级去重：按各 Agent 实际加载的原生规则精细判定
                 if effective_tier == ExplorerTier::NativeExplorer
                     && !is_team_global
                     && let Some(root) = local_root
-                    && detect_native_rule_coverage(&ctx.agent_id, root, &e.path, &e.scope, &e.category, &e.body).is_some()
                 {
-                    native_dedup_saved_tokens += estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
-                    native_dedup_paths.push(e.path);
-                    continue;
+                    let codex_srcs = (!ctx.codex_instruction_sources.is_empty())
+                        .then_some(ctx.codex_instruction_sources.as_slice());
+                    match detect_native_rule_coverage_detailed(
+                        &ctx.agent_id,
+                        root,
+                        &e.path,
+                        &e.scope,
+                        &e.category,
+                        &e.body,
+                        codex_srcs,
+                    ) {
+                        NativeRuleCoverage::ExactOrFull { .. } => {
+                            native_dedup_saved_tokens += estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
+                            native_dedup_paths.push(e.path);
+                            continue;
+                        }
+                        NativeRuleCoverage::MentionedPathOnly { native_source } => {
+                            mentioned_rule_pointers.push((native_source, e));
+                            continue;
+                        }
+                        NativeRuleCoverage::PartialOverlap { remaining_body, .. } => {
+                            let old_tok = estimate_tokens(&e.body);
+                            let new_tok = estimate_tokens(&remaining_body);
+                            let saved = old_tok.saturating_sub(new_tok);
+                            if saved > 0 {
+                                native_dedup_saved_tokens += saved;
+                                native_dedup_paths.push(e.path.clone());
+                            }
+                            e.body = remaining_body;
+                        }
+                        NativeRuleCoverage::NotCovered => {}
+                    }
                 }
                 let tier_ord = if e.scope.is_empty() || is_team_global { 0 } else { 1 };
                 l0_cands.push((tier_ord, false, raw, e));
@@ -4682,6 +4841,41 @@ pub fn build_layered_plan_with_context(
             estimated_tokens: tok,
             full_tokens: full_tok,
             summary: sum,
+        });
+    }
+
+    // D3 修复：原生规则仅提及路径而未含正文时，注入 ~25 tok 一行必读路径指针，绝不静默丢弃规则
+    mentioned_rule_pointers.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+    for (native_src, rule_e) in mentioned_rule_pointers {
+        let full_tok = estimate_tokens(&rule_e.title) + estimate_tokens(&rule_e.body) + 16;
+        let line = format!(
+            "- [必读规范] {}（`{}`）（{} 仅提及路径，请先读取）",
+            rule_e.title, rule_e.path, native_src
+        );
+        let tok = estimate_tokens(&line);
+        let saved = full_tok.saturating_sub(tok);
+        if saved > 0 {
+            native_dedup_saved_tokens += saved;
+            native_dedup_paths.push(rule_e.path.clone());
+        }
+        l0_used += tok;
+        l0_count += 1;
+        l0_degraded_count += 1;
+        l0_pointer_lines.push(line);
+        injected_paths.push(rule_e.path.clone());
+        manifest_items.push(KnowledgeManifestItem {
+            path: rule_e.path,
+            title: rule_e.title,
+            category: rule_e.category,
+            policy: rule_e.policy,
+            layer: "L0".into(),
+            mode: "pointer_degraded".into(),
+            guardrail: false,
+            manual: false,
+            stale: rule_e.freshness.state == "stale",
+            estimated_tokens: tok,
+            full_tokens: full_tok,
+            summary: format!("{} 仅提及路径，已附必读指针", native_src),
         });
     }
 
@@ -5502,6 +5696,7 @@ mod layered_tests {
             kb_mcp_mounted: false,
             mcp_mounted: Vec::new(),
             system_prompt_tokens: 330,
+            ..Default::default()
         };
         let plan = build_layered_plan_with_context(
             Some(&dir),
@@ -5513,10 +5708,16 @@ mod layered_tests {
             &[],
             &HashSet::new(),
         );
-        // 根规则被 AGENTS.md 原生加载去重，省下 token 并写入账单
+        // D3 修复：AGENTS.md 仅提及路径而不含正文时，不再静默丢弃，改为注入 ~25 tok 必读路径指针并计入正文节省
         assert!(plan.manifest.native_dedup_paths.iter().any(|p| p == ".ai/AGENT_RULES.md"));
-        assert!(plan.manifest.native_dedup_saved_tokens > 0);
-        assert!(!plan.manifest.items.iter().any(|i| i.path == ".ai/AGENT_RULES.md"));
+        let root_ptr = plan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.path == ".ai/AGENT_RULES.md")
+            .expect("原生文件仅提及路径时必须注入一行必读指针，不得静默丢弃");
+        assert_eq!(root_ptr.mode, "pointer_degraded");
+        assert!(root_ptr.estimated_tokens <= 40);
         // 暗桩题 B：子项目独立端规范必须保留（≤ 250 tok）
         let mob = plan
             .manifest
@@ -5525,10 +5726,10 @@ mod layered_tests {
             .find(|i| i.path == "apps/mobile/.ai/AGENT_RULES.md")
             .expect("子项目独立端规范必须保留");
         assert_eq!(mob.layer, "L0");
-        assert!(plan.manifest.l0_tokens <= 260);
+        assert!(plan.manifest.l0_tokens <= 280);
         assert_eq!(plan.manifest.mcp_schema_tokens, 0);
 
-        // 3-gram 相似度 ≥ 50% 去重验证（无显式文件名引用）
+        // 全文真正覆盖（≥85% 3-gram）时才整篇跳过（Claude 读 CLAUDE.md）
         std::fs::write(
             dir.join("CLAUDE.md"),
             "# 根研发规范\n\n- 禁止提交真实凭据\n- 业务时间统一 i64 毫秒\n",
@@ -5553,6 +5754,90 @@ mod layered_tests {
         ).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus_d2_d3_five_rule_combinations_never_drop_rules() {
+        let rule_body = "# 研发红线\n\n## 数据库与时间\n- 业务时间统一 i64 毫秒 Unix 时间戳，迁移只追加永不改写历史迁移文件。\n\n## 支付安全\n- 支付回调必须校验 HMAC-SHA256 签名并按幂等键去重处理订单状态，禁止明文记录密钥。\n";
+
+        // 组合 1：仅 CLAUDE.md（不含 AGENTS.md）—— Codex 不加载 CLAUDE.md，绝不能跳过规则！
+        let d1 = std::env::temp_dir().join(format!("dp-d2-only-claude-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::write(d1.join("CLAUDE.md"), rule_body).unwrap();
+        assert_eq!(
+            detect_native_rule_coverage_detailed("codex", &d1, ".ai/AGENT_RULES.md", "", "rule", rule_body, None),
+            NativeRuleCoverage::NotCovered,
+            "Codex 默认不加载 CLAUDE.md，不得误删规则"
+        );
+        assert!(matches!(
+            detect_native_rule_coverage_detailed("claude", &d1, ".ai/AGENT_RULES.md", "", "rule", rule_body, None),
+            NativeRuleCoverage::ExactOrFull { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&d1);
+
+        // 组合 2：仅 AGENTS.md —— Claude 不应把 AGENTS.md 当作已加载，Codex 正确识别已覆盖
+        let d2 = std::env::temp_dir().join(format!("dp-d2-only-agents-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(d2.join("AGENTS.md"), rule_body).unwrap();
+        assert!(matches!(
+            detect_native_rule_coverage_detailed("codex", &d2, ".ai/AGENT_RULES.md", "", "rule", rule_body, None),
+            NativeRuleCoverage::ExactOrFull { .. }
+        ));
+        assert_eq!(
+            detect_native_rule_coverage_detailed("claude", &d2, ".ai/AGENT_RULES.md", "", "rule", rule_body, None),
+            NativeRuleCoverage::NotCovered,
+            "Claude 未确认加载 AGENTS.md，不得跳过"
+        );
+        let _ = std::fs::remove_dir_all(&d2);
+
+        // 组合 3：AGENTS.md 与 CLAUDE.md 并存且内容不同 —— Claude 只看 CLAUDE.md，Codex 只看 AGENTS.md
+        let d3 = std::env::temp_dir().join(format!("dp-d2-both-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&d3).unwrap();
+        std::fs::write(d3.join("AGENTS.md"), rule_body).unwrap();
+        std::fs::write(d3.join("CLAUDE.md"), "# 简短说明\n\n仅包含项目简介，无红线。\n").unwrap();
+        assert!(matches!(
+            detect_native_rule_coverage_detailed("codex", &d3, ".ai/AGENT_RULES.md", "", "rule", rule_body, None),
+            NativeRuleCoverage::ExactOrFull { .. }
+        ));
+        assert_eq!(
+            detect_native_rule_coverage_detailed("claude", &d3, ".ai/AGENT_RULES.md", "", "rule", rule_body, None),
+            NativeRuleCoverage::NotCovered,
+            "两文件并存时 Claude 只加载 CLAUDE.md，不可因 AGENTS.md 跳过"
+        );
+        let _ = std::fs::remove_dir_all(&d3);
+
+        // 组合 4：只提路径 —— 返回 MentionedPathOnly 而非 ExactOrFull
+        let d4 = std::env::temp_dir().join(format!("dp-d3-mention-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&d4).unwrap();
+        std::fs::write(d4.join("AGENTS.md"), "# 规范入口\n\n详见 `.ai/AGENT_RULES.md`。\n").unwrap();
+        assert!(matches!(
+            detect_native_rule_coverage_detailed("codex", &d4, ".ai/AGENT_RULES.md", "", "rule", rule_body, None),
+            NativeRuleCoverage::MentionedPathOnly { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&d4);
+
+        // 组合 5：部分章节重合（仅含「数据库与时间」，缺失「支付安全」）—— 仅补缺失章节，不丢另一半！
+        let d5 = std::env::temp_dir().join(format!("dp-d3-partial-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&d5).unwrap();
+        std::fs::write(
+            d5.join("AGENTS.md"),
+            "# 研发红线\n\n## 数据库与时间\n- 业务时间统一 i64 毫秒 Unix 时间戳，迁移只追加永不改写历史迁移文件。\n",
+        )
+        .unwrap();
+        match detect_native_rule_coverage_detailed("codex", &d5, ".ai/AGENT_RULES.md", "", "rule", rule_body, None) {
+            NativeRuleCoverage::PartialOverlap { remaining_body, removed_sections, .. } => {
+                assert_eq!(removed_sections, 1);
+                assert!(remaining_body.contains("支付安全"), "缺失章节必须保留: {remaining_body}");
+                assert!(!remaining_body.contains("迁移只追加"), "已覆盖章节应被剥离: {remaining_body}");
+            }
+            other => panic!("期望 PartialOverlap，实际 {other:?}"),
+        }
+        // 未知 Agent 绝不误删
+        assert_eq!(
+            detect_native_rule_coverage_detailed("unknown-custom", &d5, ".ai/AGENT_RULES.md", "", "rule", rule_body, None),
+            NativeRuleCoverage::NotCovered
+        );
+        let _ = std::fs::remove_dir_all(&d5);
     }
 
     #[test]

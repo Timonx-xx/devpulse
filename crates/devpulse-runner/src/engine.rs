@@ -318,6 +318,8 @@ struct ThreadCtx {
     kb_mcp_url: Option<String>,
     /// 本线程的 Agent 环境指纹（涵盖 MCP 别名、停用列表、扩展覆盖等，用于线程复用判定）。
     agent_env_fp: String,
+    /// Codex `thread/start` 返回的原生 `instructionSources`（供精确规则去重）。
+    instruction_sources: Vec<String>,
 }
 
 enum ApprovalBackend {
@@ -1624,6 +1626,20 @@ impl Engine {
         } else {
             HashSet::new()
         };
+        let instruction_sources: Vec<String> = resp
+            .pointer("/instructionSources")
+            .or_else(|| resp.pointer("/thread/instructionSources"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("path").and_then(Value::as_str))
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         lock(&self.rt).threads.insert(
             tid.clone(),
             ThreadCtx {
@@ -1644,6 +1660,7 @@ impl Engine {
                 read_only,
                 kb_mcp_url: kb_url,
                 agent_env_fp: final_env_fp,
+                instruction_sources,
             },
         );
         Ok(tid)
@@ -3728,6 +3745,9 @@ impl Engine {
             }
             set
         };
+        let codex_instruction_sources = tid
+            .and_then(|t| lock(&self.rt).threads.get(t).map(|c| c.instruction_sources.clone()))
+            .unwrap_or_default();
         let inj_ctx = knowledge::InjectionContext {
             agent_id: agent_cfg.id.clone(),
             agent_tier: effective_tier,
@@ -3738,6 +3758,7 @@ impl Engine {
             kb_mcp_mounted,
             mcp_mounted,
             system_prompt_tokens,
+            codex_instruction_sources,
         };
         let text = text.to_string();
         let plan = tokio::task::spawn_blocking(move || {
@@ -5186,7 +5207,7 @@ mod tests {
         };
         lock(&e.rt).threads.insert("th".into(), ThreadCtx {
             session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, connectors_fp: None, connectors_mounted: Vec::new(), read_only: false, kb_mcp_url: None, agent_env_fp: String::new(),
+            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, connectors_fp: None, connectors_mounted: Vec::new(), read_only: false, kb_mcp_url: None, agent_env_fp: String::new(), instruction_sources: Vec::new(),
         });
         let send = |turn: &str, total: i64, last: i64| {
             let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
@@ -5875,6 +5896,7 @@ for line in sys.stdin:
                 read_only: false,
                 kb_mcp_url: None,
                 agent_env_fp: String::new(),
+                instruction_sources: Vec::new(),
             },
         );
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -6114,6 +6136,7 @@ for line in sys.stdin:
                 read_only: false,
                 kb_mcp_url: None,
                 agent_env_fp: String::new(),
+                instruction_sources: Vec::new(),
             },
         );
 
