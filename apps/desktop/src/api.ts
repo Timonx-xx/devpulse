@@ -1630,10 +1630,35 @@ export type EngineEvent =
 
 export type CloseBehavior = "ask" | "minimize" | "quit";
 
+export interface AutostartState {
+  enabled: boolean;
+  start_minimized: boolean;
+  supported: boolean;
+  mechanism: string;
+}
+
+export interface DesktopCapabilities {
+  os: string;
+  tray_ready: boolean;
+  notifications_enabled: boolean;
+  aumid_registered: boolean;
+  autostart: AutostartState;
+  dpi_awareness: string;
+  scale_factor: number;
+}
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   pilotEnvCheck: () => invoke<PilotEnvCheck>("pilot_env_check"),
   desktopFrontendReady: () => invoke<void>("desktop_frontend_ready"),
+  desktopCapabilities: () => invoke<DesktopCapabilities>("desktop_capabilities"),
+  getAutostart: () => invoke<AutostartState>("get_autostart"),
+  setAutostart: (enabled: boolean, startMinimized = true) =>
+    invoke<AutostartState>("set_autostart", { enabled, startMinimized }),
+  getNotificationsEnabled: () => invoke<boolean>("get_notifications_enabled"),
+  setNotificationsEnabled: (enabled: boolean) =>
+    invoke<boolean>("set_notifications_enabled", { enabled }),
+  notifyTest: () => invoke<void>("notify_test"),
   getCloseBehavior: () => invoke<CloseBehavior>("get_close_behavior"),
   setCloseBehavior: (behavior: CloseBehavior) => invoke<CloseBehavior>("set_close_behavior", { behavior }),
   confirmWindowClose: (action: "minimize" | "quit", remember: boolean) =>

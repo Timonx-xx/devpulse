@@ -1,6 +1,7 @@
 //! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
 mod archive;
+mod autostart;
 mod connectors;
 mod drift;
 mod diagnostics;
@@ -25,11 +26,12 @@ use devpulse_core::model::*;
 use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 
 const META_CLOSE_BEHAVIOR: &str = "desktop_close_behavior";
+const META_NOTIFICATIONS_ENABLED: &str = "desktop_notifications_enabled";
 
 pub struct AppState {
     engine: Arc<Engine>,
@@ -43,6 +45,8 @@ pub struct AppState {
     kb_cache: Arc<kb_cache::KbCache>,
     allow_close: Arc<AtomicBool>,
     frontend_ready: Arc<AtomicBool>,
+    tray_ready: Arc<AtomicBool>,
+    tray_autostart: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
@@ -470,6 +474,83 @@ fn set_close_behavior(st: State<'_, AppState>, behavior: String) -> CmdResult<St
     };
     store(&st).meta_set(META_CLOSE_BEHAVIOR, Some(clean)).map_err(err)?;
     Ok(clean.to_string())
+}
+
+#[derive(Serialize)]
+struct DesktopCapabilities {
+    os: &'static str,
+    tray_ready: bool,
+    notifications_enabled: bool,
+    aumid_registered: bool,
+    autostart: autostart::AutostartState,
+    dpi_awareness: &'static str,
+    scale_factor: f64,
+}
+
+#[tauri::command]
+fn desktop_capabilities(app: tauri::AppHandle, st: State<'_, AppState>) -> DesktopCapabilities {
+    let scale_factor = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    let dpi_awareness = if cfg!(windows) {
+        "PerMonitorV2"
+    } else if cfg!(target_os = "macos") {
+        "Retina"
+    } else {
+        "System"
+    };
+    DesktopCapabilities {
+        os: std::env::consts::OS,
+        tray_ready: st.tray_ready.load(Ordering::SeqCst),
+        notifications_enabled: notify::is_enabled(),
+        aumid_registered: notify::is_aumid_registered(),
+        autostart: autostart::get_state(),
+        dpi_awareness,
+        scale_factor,
+    }
+}
+
+#[tauri::command]
+fn get_autostart() -> autostart::AutostartState {
+    autostart::get_state()
+}
+
+#[tauri::command]
+fn set_autostart(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    enabled: bool,
+    start_minimized: Option<bool>,
+) -> CmdResult<autostart::AutostartState> {
+    let state = autostart::set_state(enabled, start_minimized.unwrap_or(true))?;
+    if let Some(item) = st.tray_autostart.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = item.set_checked(state.enabled);
+    }
+    let _ = app.emit("dp-autostart-changed", &state);
+    Ok(state)
+}
+
+#[tauri::command]
+fn get_notifications_enabled(st: State<'_, AppState>) -> bool {
+    let raw = store(&st).meta_get(META_NOTIFICATIONS_ENABLED).ok().flatten();
+    let enabled = raw.as_deref().map(|v| v != "0" && !v.eq_ignore_ascii_case("false")).unwrap_or(true);
+    notify::set_enabled(enabled);
+    enabled
+}
+
+#[tauri::command]
+fn set_notifications_enabled(st: State<'_, AppState>, enabled: bool) -> CmdResult<bool> {
+    store(&st)
+        .meta_set(META_NOTIFICATIONS_ENABLED, Some(if enabled { "1" } else { "0" }))
+        .map_err(err)?;
+    notify::set_enabled(enabled);
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn notify_test(app: tauri::AppHandle) -> CmdResult<()> {
+    notify::send_test_notification(&app)
 }
 
 #[tauri::command]
@@ -2948,17 +3029,76 @@ fn on_engine_event(app: &tauri::AppHandle, e: EngineEvent) {
     let _ = app.emit("dp-event", e);
 }
 
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示 DevPulse", true, None::<&str>)?;
+    let new_task_item = MenuItem::with_id(app, "tray_new_task", "新建任务", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let autostart_state = autostart::get_state();
+    let autostart_item = CheckMenuItem::with_id(
+        app,
+        "tray_autostart",
+        "开机自动启动",
+        autostart_state.supported,
+        autostart_state.enabled,
+        None::<&str>,
+    )?;
+    let shortcuts_item = MenuItem::with_id(app, "tray_shortcuts", "快捷键清单", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, "tray_check_update", "检查更新", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "退出 DevPulse", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &new_task_item,
+            &sep1,
+            &autostart_item,
+            &shortcuts_item,
+            &update_item,
+            &sep2,
+            &quit_item,
+        ],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("DevPulse")
+        .tooltip("DevPulse 研发工作台")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray_show" => show_main_window(app),
+            "tray_new_task" => {
+                show_main_window(app);
+                let _ = app.emit("dp-tray-action", "new_task");
+            }
+            "tray_autostart" => {
+                let cur = autostart::get_state();
+                match autostart::set_state(!cur.enabled, cur.start_minimized) {
+                    Ok(next) => {
+                        if let Some(st) = app.try_state::<AppState>()
+                            && let Some(item) = st.tray_autostart.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            let _ = item.set_checked(next.enabled);
+                        }
+                        let _ = app.emit("dp-autostart-changed", &next);
+                    }
+                    Err(e) => {
+                        eprintln!("[tray] 切换开机自启失败：{e}");
+                        if let Some(st) = app.try_state::<AppState>()
+                            && let Some(item) = st.tray_autostart.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            let _ = item.set_checked(cur.enabled);
+                        }
+                    }
+                }
+            }
+            "tray_shortcuts" => {
+                show_main_window(app);
+                let _ = app.emit("dp-tray-action", "shortcuts");
+            }
+            "tray_check_update" => {
+                show_main_window(app);
+                let _ = app.emit("dp-tray-action", "check_update");
+            }
             "tray_quit" => {
                 if let Some(st) = app.try_state::<AppState>() {
                     st.allow_close.store(true, Ordering::SeqCst);
@@ -2983,7 +3123,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         builder = builder.icon(icon);
     }
     let _ = builder.build(app)?;
-    Ok(())
+    Ok(autostart_item)
 }
 
 pub fn run() {
@@ -2999,10 +3139,25 @@ pub fn run() {
             let data_dir = resolved.active_dir.clone();
             std::fs::create_dir_all(&data_dir)?;
             notify::init(app.handle(), &config_dir);
-            if let Err(e) = setup_tray(app) {
-                eprintln!("[tray] 初始化系统托盘失败：{e}");
+            let (tray_ready, tray_autostart) = match setup_tray(app) {
+                Ok(item) => (true, Some(item)),
+                Err(e) => {
+                    eprintln!("[tray] 初始化系统托盘失败：{e}");
+                    (false, None)
+                }
+            };
+            // 开机自启携带 `--minimized` 时，若托盘就绪则默认静默隐藏到托盘
+            let launch_args: Vec<String> = std::env::args().collect();
+            if tray_ready
+                && autostart::has_minimized_arg(&launch_args)
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.hide();
             }
             let store = Store::open(data_dir.join("devpulse.db")).map_err(|e| Box::new(std::io::Error::other(e.to_string())))?;
+            if let Ok(Some(raw)) = store.meta_get(META_NOTIFICATIONS_ENABLED) {
+                notify::set_enabled(raw != "0" && !raw.eq_ignore_ascii_case("false"));
+            }
             let store = Arc::new(Mutex::new(store));
             let handle = app.handle().clone();
             let bot_slot: Arc<OnceLock<feishu::BotHandle>> = Arc::new(OnceLock::new());
@@ -3086,6 +3241,8 @@ pub fn run() {
                 kb_cache: kb_cache::KbCache::new(),
                 allow_close: Arc::new(AtomicBool::new(false)),
                 frontend_ready: Arc::new(AtomicBool::new(false)),
+                tray_ready: Arc::new(AtomicBool::new(tray_ready)),
+                tray_autostart: Mutex::new(tray_autostart),
             });
             Ok(())
         })
@@ -3133,6 +3290,12 @@ pub fn run() {
             diagnostics::export_diagnostics,
             pilot_env_check,
             desktop_frontend_ready,
+            desktop_capabilities,
+            get_autostart,
+            set_autostart,
+            get_notifications_enabled,
+            set_notifications_enabled,
+            notify_test,
             get_close_behavior,
             set_close_behavior,
             confirm_window_close,

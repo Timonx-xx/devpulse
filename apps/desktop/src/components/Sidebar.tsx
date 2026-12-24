@@ -66,6 +66,14 @@ export function Sidebar() {
   const hover = useHoverCard();
   const gone = hidden && !peek;
   useEffect(() => { if (gone) hover.hide(); }, [gone, hover.hide]);
+  useEffect(() => {
+    const onFocusSearch = () => {
+      if (hidden && !peek) layout.toggleSide();
+      setSearching(true);
+    };
+    window.addEventListener("dp-focus-task-search", onFocusSearch);
+    return () => window.removeEventListener("dp-focus-task-search", onFocusSearch);
+  }, [hidden, peek]);
   // 条目换组或删除后原节点已移除，卡片随之消失
   const hovered = hover.target?.el.isConnected ? tasks.find((t) => t.id === hover.target!.id) : undefined;
 

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type CloseBehavior, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
+import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { groupProjectHooks, normLocalPath } from "../projects";
 import { setTheme, useTheme, type ThemePref } from "../theme";
@@ -163,8 +163,137 @@ function Look({ s, save }: { s: EngineSettings | null; save: (next: EngineSettin
           />
         </Row>
       </Group>
+      <DesktopExperienceSection />
       {s && <AutoArchiveSection s={s} save={save} />}
     </>
+  );
+}
+
+function DesktopExperienceSection() {
+  const [caps, setCaps] = useState<DesktopCapabilities | null>(null);
+  const [autostart, setAutostart] = useState<AutostartState | null>(null);
+  const [notifyEnabled, setNotifyEnabled] = useState<boolean>(true);
+  const [savingAuto, setSavingAuto] = useState(false);
+  const [savingNotify, setSavingNotify] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
+
+  useEffect(() => {
+    api.desktopCapabilities?.().then((c) => {
+      setCaps(c);
+      setAutostart(c.autostart);
+      setNotifyEnabled(c.notifications_enabled);
+    }).catch(() => {});
+    api.getAutostart?.().then((a) => setAutostart((prev) => prev ?? a)).catch(() => {});
+    api.getNotificationsEnabled?.().then(setNotifyEnabled).catch(() => {});
+    const un = listen<AutostartState>("dp-autostart-changed", (ev) => {
+      setAutostart(ev.payload);
+    });
+    return () => { un.then((f) => f()); };
+  }, []);
+
+  const toggleAutostart = async (nextEnabled: boolean, startMinimized = autostart?.start_minimized ?? true) => {
+    if (!api.setAutostart || savingAuto) return;
+    setSavingAuto(true);
+    try {
+      const updated = await api.setAutostart(nextEnabled, startMinimized);
+      setAutostart(updated);
+      toast(
+        updated.enabled ? "已开启开机自启" : "已关闭开机自启",
+        updated.enabled ? (updated.start_minimized ? "开机后自动驻留系统托盘" : "开机后自动启动主窗口") : undefined,
+        "success",
+      );
+    } catch (e) {
+      toastError(e, "设置开机自启失败");
+    } finally {
+      setSavingAuto(false);
+    }
+  };
+
+  const toggleNotify = async (nextEnabled: boolean) => {
+    if (!api.setNotificationsEnabled || savingNotify) return;
+    setSavingNotify(true);
+    try {
+      const saved = await api.setNotificationsEnabled(nextEnabled);
+      setNotifyEnabled(saved);
+      toast("通知设置已保存", saved ? "窗口不在前台时将弹出系统横幅通知" : "已静默系统横幅通知", "success");
+    } catch (e) {
+      toastError(e, "保存通知设置失败");
+    } finally {
+      setSavingNotify(false);
+    }
+  };
+
+  const sendTest = async () => {
+    if (!api.notifyTest || testingNotify) return;
+    setTestingNotify(true);
+    try {
+      await api.notifyTest();
+      toast("已发送测试通知", "如未看到系统横幅，请检查系统通知权限与勿扰模式", "info");
+    } catch (e) {
+      toastError(e, "发送测试通知失败");
+    } finally {
+      setTestingNotify(false);
+    }
+  };
+
+  const scalePct = caps ? Math.round((caps.scale_factor || 1) * 100) : null;
+  const dpiLabel = caps ? `${caps.dpi_awareness}${scalePct ? ` · ${scalePct}%` : ""}` : "自适应";
+  const isWin = caps?.os === "windows";
+
+  return (
+    <Group
+      title="桌面集成与快捷键"
+      note="支持系统托盘后台驻留、系统横幅通知、开机自启与高 DPI 清晰缩放。"
+    >
+      <label className="fr">
+        <div className="fr-t">
+          开机自动启动
+          <small>
+            {autostart?.mechanism ? `${autostart.mechanism} · ` : ""}登录后自动启动 DevPulse（默认静默驻留托盘）
+          </small>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          aria-label="开机自动启动"
+          disabled={savingAuto || (autostart != null && !autostart.supported)}
+          checked={autostart?.enabled ?? false}
+          onChange={(e) => toggleAutostart(e.target.checked, autostart?.start_minimized ?? true)}
+        />
+      </label>
+      <label className="fr">
+        <div className="fr-t">
+          系统横幅通知
+          <small>任务完成、等待审批或收到协作事件且主窗口不在前台时提醒</small>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          aria-label="系统横幅通知"
+          disabled={savingNotify}
+          checked={notifyEnabled}
+          onChange={(e) => toggleNotify(e.target.checked)}
+        />
+      </label>
+      <Row label="通知与高 DPI 状态" desc={isWin ? "Windows PerMonitorV2 多屏高 DPI 与 AUMID 通知已启用" : "点击可立即测试系统通知横幅"}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <span className="pill">{caps?.tray_ready === false ? "托盘未就绪" : "托盘已就绪"}</span>
+          <span className="pill">高 DPI：{dpiLabel}</span>
+          <button type="button" className="btn small" disabled={testingNotify} onClick={sendTest}>
+            {testingNotify ? "发送中…" : "发送测试通知"}
+          </button>
+        </div>
+      </Row>
+      <Row label="快捷键清单" desc="支持新建任务、搜索、切页与侧栏折叠等全局快捷键">
+        <button
+          type="button"
+          className="btn small"
+          onClick={() => window.dispatchEvent(new CustomEvent("dp-open-shortcuts"))}
+        >
+          查看快捷键清单
+        </button>
+      </Row>
+    </Group>
   );
 }
 

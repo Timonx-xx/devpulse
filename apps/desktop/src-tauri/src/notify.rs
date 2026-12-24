@@ -5,12 +5,28 @@
 //! - 注册通知点击回调，点击横幅时（即使已最小化到系统托盘）自动恢复并聚焦主窗口。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::Manager;
 use tauri_plugin_notification::NotificationExt;
 
+static AUMID_REGISTERED: AtomicBool = AtomicBool::new(false);
+static NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
+
 #[cfg(windows)]
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
+
+pub fn set_enabled(enabled: bool) {
+    NOTIFICATIONS_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub fn is_enabled() -> bool {
+    NOTIFICATIONS_ENABLED.load(Ordering::SeqCst)
+}
+
+pub fn is_aumid_registered() -> bool {
+    AUMID_REGISTERED.load(Ordering::SeqCst)
+}
 
 /// 初始化系统通知链路（AUMID 注册与点击唤起主窗口）。
 pub fn init(app: &tauri::AppHandle, config_dir: &Path) {
@@ -22,12 +38,19 @@ pub fn init(app: &tauri::AppHandle, config_dir: &Path) {
             .product_name
             .clone()
             .unwrap_or_else(|| "DevPulse".to_string());
-        if let Err(e) = register_windows_aumid(&identifier, &display_name, config_dir) {
-            eprintln!("[notify] Windows AUMID 注册失败（将退回系统默认通知行为）：{e}");
+        match register_windows_aumid(&identifier, &display_name, config_dir) {
+            Ok(()) => AUMID_REGISTERED.store(true, Ordering::SeqCst),
+            Err(e) => {
+                AUMID_REGISTERED.store(false, Ordering::SeqCst);
+                eprintln!("[notify] Windows AUMID 注册失败（将退回系统默认通知行为）：{e}");
+            }
         }
     }
     #[cfg(not(windows))]
-    let _ = config_dir;
+    {
+        let _ = config_dir;
+        AUMID_REGISTERED.store(true, Ordering::SeqCst);
+    }
 
     let handle = app.clone();
     if let Err(e) = app.notification().on_action(move |_action| {
@@ -50,9 +73,22 @@ pub fn is_main_window_foreground(app: &tauri::AppHandle) -> bool {
 
 /// 发送系统横幅通知（主窗口不在前台/已最小化/在系统托盘时触发）。
 pub fn send_system_notification(app: &tauri::AppHandle, title: &str, body: &str) {
-    if is_main_window_foreground(app) {
+    if !is_enabled() || is_main_window_foreground(app) {
         return;
     }
+    let _ = show_notification_raw(app, title, body);
+}
+
+/// 立即发送一条测试系统通知（不受主窗口前台静默规则限制），用于验证系统通知横幅是否正常。
+pub fn send_test_notification(app: &tauri::AppHandle) -> Result<(), String> {
+    show_notification_raw(
+        app,
+        "DevPulse 系统通知测试",
+        "系统通知已就绪；任务完成、等待审批或收到协作消息时将及时提醒。",
+    )
+}
+
+fn show_notification_raw(app: &tauri::AppHandle, title: &str, body: &str) -> Result<(), String> {
     let clean_title = title.trim();
     let title_str = if clean_title.is_empty() { "DevPulse" } else { clean_title };
     let clean_body = body.trim();
@@ -67,9 +103,10 @@ pub fn send_system_notification(app: &tauri::AppHandle, title: &str, body: &str)
         // 显式指定 "Default" 以遵循系统默认横幅提示音。
         builder = builder.sound("Default");
     }
-    if let Err(e) = builder.show() {
+    builder.show().map_err(|e| {
         eprintln!("[notify] 系统通知发送失败：{e}");
-    }
+        format!("系统通知发送失败：{e}")
+    })
 }
 
 /// 判断 Hub 持久化用户事件是否需要弹出系统横幅（过滤纯内部同步指令）。

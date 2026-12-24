@@ -52,5 +52,33 @@ fn main() {
         println!("cargo:rustc-env=DEVPULSE_BUILD_TAG={tag}");
     }
 
-    tauri_build::build()
+    // Windows 目标显式内嵌 PerMonitorV2 高 DPI 与长路径应用清单，保证 125%~200% 多屏缩放清晰锐利。
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        const WINDOWS_DPI_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>"#;
+        let win = tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_DPI_MANIFEST);
+        tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(win))
+            .expect("failed to run tauri-build with Windows PerMonitorV2 DPI manifest");
+    } else {
+        tauri_build::build();
+    }
 }

@@ -1575,6 +1575,59 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .drift-ack-check { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; cursor: pointer; line-height: 1.45; }
 .drift-ack-check input { margin-top: 3px; }
 
+/* High-DPI 渲染清晰度与快捷键清单弹窗 */
+@media (min-resolution: 1.25dppx) {
+  body {
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+.shortcuts-head { margin-bottom: 12px; }
+.shortcuts-groups { display: flex; flex-direction: column; gap: 16px; }
+.shortcuts-group h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--l2);
+  text-transform: none;
+}
+.shortcuts-list {
+  border: 1px solid var(--sep);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: var(--win2);
+}
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--sep);
+}
+.shortcut-row:last-child { border-bottom: none; }
+.shortcut-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.shortcut-label { font-weight: 500; color: var(--l1); }
+.shortcut-keys { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.shortcut-key-wrap { display: inline-flex; align-items: center; gap: 4px; }
+.shortcut-plus { color: var(--l3); font-size: 11px; }
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--field-bd);
+  background: var(--btn);
+  box-shadow: 0 1px 0 var(--edge);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--l1);
+}
+
 .taskpage.with-info { grid-template-columns: minmax(0,1fr) clamp(250px,25%,310px); }
 .session-info { overflow: auto; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .session-info section { margin: 0 18px; padding: 18px 0; border-top: 1px solid var(--sep); }

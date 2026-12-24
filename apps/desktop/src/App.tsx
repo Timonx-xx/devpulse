@@ -17,7 +17,9 @@ import { TeamPage } from "./pages/TeamPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { ModalHost } from "./components/Modals";
 import { FeedbackHost } from "./components/FeedbackDialog";
+import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { detectIsMac, isEditableTarget } from "./shortcuts";
 
 export default function App() {
   const view = useStore((s) => s.view);
@@ -30,8 +32,65 @@ export default function App() {
   const [closePromptOpen, setClosePromptOpen] = useState(false);
   const [closeRemember, setCloseRemember] = useState(true);
   const [closeBusy, setCloseBusy] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [appOs, setAppOs] = useState<string | null>(null);
 
   useEffect(() => layout.endPeek(), [view]);
+
+  useEffect(() => {
+    api.appInfo?.().then((info) => setAppOs(info.os)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onOpenShortcuts = () => setShortcutsOpen(true);
+    window.addEventListener("dp-open-shortcuts", onOpenShortcuts);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const isMac = detectIsMac(appOs);
+      const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && !e.altKey) {
+        if (key === "n") {
+          e.preventDefault();
+          actions.go({ kind: "new" });
+        } else if (key === "k") {
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent("dp-focus-task-search"));
+        } else if (key === "b") {
+          e.preventDefault();
+          layout.toggleSide();
+        } else if (e.key === ",") {
+          e.preventDefault();
+          actions.go({ kind: "settings" });
+        } else if (e.key === "/" || e.key === "?") {
+          e.preventDefault();
+          setShortcutsOpen((v) => !v);
+        } else if (!e.shiftKey && ["1", "2", "3", "4", "5"].includes(e.key)) {
+          e.preventDefault();
+          const map = {
+            "1": { kind: "overview" as const },
+            "2": { kind: "git" as const },
+            "3": { kind: "docs" as const },
+            "4": { kind: "feishu" as const },
+            "5": { kind: "capsules" as const },
+          };
+          actions.go(map[e.key as keyof typeof map]);
+        }
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === "?" && !isEditableTarget(e.target)) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("dp-open-shortcuts", onOpenShortcuts);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [appOs]);
 
   useEffect(() => {
     const checkStorage = () => {
@@ -52,6 +111,20 @@ export default function App() {
     const unClose = listen("dp-close-requested", () => {
       setCloseRemember(true);
       setClosePromptOpen(true);
+    });
+    const unTrayAction = listen<string>("dp-tray-action", (ev) => {
+      switch (ev.payload) {
+        case "new_task":
+          actions.go({ kind: "new" });
+          break;
+        case "shortcuts":
+          setShortcutsOpen(true);
+          break;
+        case "check_update":
+          actions.go({ kind: "settings", pane: "about" });
+          actions.checkUpdate(false).catch(() => {});
+          break;
+      }
     });
     const unSync = listen("dp-sync", () => { pulse({ kind: "sync" }); return actions.onSynced().catch(() => {}); });
     const unFeishu = listen("dp-feishu-updated", () => actions.refreshFeishuMentions());
@@ -102,6 +175,7 @@ export default function App() {
     return () => {
       un.then((f) => f());
       unClose.then((f) => f());
+      unTrayAction.then((f) => f());
       unSync.then((f) => f());
       unFeishu.then((f) => f());
       unFeishuNotify.then((f) => f());
@@ -166,6 +240,7 @@ export default function App() {
       {hidden && peek && <div className="peek-scrim" onMouseDown={layout.endPeek} />}
       <ModalHost />
       <FeedbackHost />
+      {shortcutsOpen && <ShortcutsDialog os={appOs} onClose={() => setShortcutsOpen(false)} />}
       {closePromptOpen && (
         <Dialog
           title="关闭 DevPulse"
