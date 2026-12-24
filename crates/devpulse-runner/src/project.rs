@@ -397,6 +397,15 @@ fn base_prompt_output_discipline_stays_within_150_tokens() {
 }
 
 #[test]
+fn base_prompt_includes_feature_commit_discipline_without_token_bloat() {
+    for phrase in ["每完成一个功能点单独提交", "写清功能", "Conventional Commits", "不攒大提交"] {
+        assert!(BASE_PROMPT.contains(phrase), "派活基础提示词缺少「{phrase}」");
+    }
+    let tokens = crate::knowledge::estimate_tokens(BASE_PROMPT);
+    assert!(tokens <= 380, "base.md 总 token 为 {tokens}，超过 380 上限");
+}
+
+#[test]
 fn protects_credentials_and_blocks_failed_diff() {
     let tail = "a".repeat(24);
     let pattern = Regex::new(SECRET_PATTERN).unwrap();
