@@ -8,252 +8,191 @@
 
 # DevPulse
 
-**Desktop AI Task-Dispatch Workbench for Engineering Teams & Solo Developers**
+A local-first desktop workbench for dispatching coding agents, picking up tickets, and handing work over.
 
 **English** · [简体中文](README.zh-CN.md)
 
+[![CI](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml)
+
 </div>
 
----
+## What it is
 
-## What is DevPulse?
+DevPulse runs the coding agent CLIs already installed and signed in on your machine (Codex, Claude Code, Gemini CLI, Grok, OpenCode and others) against your local repositories. It adds the parts around them: task isolation, review, a project knowledge base, Feishu (Lark) tickets, and handoffs between teammates.
 
-**DevPulse** (`v2-rust`) is an all-Rust desktop workbench built with **Tauri 2 + React + SQLite** for dispatching, reviewing, and handing off AI coding tasks across local repositories and engineering teams.
+It does not provide models or resell quota. Solo use needs no server. Teams can self-host a small Hub for accounts, tickets, handoffs and shared knowledge.
 
-It is built for teams and solo developers who want structured multi-task AI execution **without** running a fleet of chat bots, proxying personal model subscriptions, or forcing everyone into a single IDE or Git client:
+## Problems it addresses
 
-- **Solo-First, Zero Server Required**: Install and start dispatching immediately. DevPulse talks to your local official `codex` CLI (`codex app-server` over stdio JSON-RPC) and stores everything in local SQLite (WAL). It never reads, copies, or proxies your model credentials.
-- **Optional Self-Hosted Team Hub**: Deploy a single lightweight Rust binary (`devpulse-hub`) when your team needs accounts, invite codes, member presence, `#H-xx` handoff capsules, and shared task activity.
-- **Sync State, Keep Execution Resident, Never Move Assets**: AI sessions always execute on the machine where the repository lives. Neither Team Hub nor personal multi-device sync ever uploads source code, prompts, conversation transcripts, diffs, or local filesystem paths.
-- **Zero Disruption to Existing Git Workflows**: Keep using your preferred terminal, IDE, or Git GUI. DevPulse invokes system `git` directly and enforces no mandatory branch naming or employee telemetry.
-
-> **Note on v1**: The legacy v1 codebase (Go backend + enterprise PDS integration) is archived at tag `v1-pds-final` / branch `archive/v1-pds` (see [`SEALED-V1.md`](SEALED-V1.md)). `v2-rust` is a clean-room Rust rewrite.
-
----
-
-## Key Features
-
-### 1. Solo AI Dispatch & Review Loop
-- **Flexible Workspaces**: Dispatch tasks into an **isolated Git worktree** (`devpulse/<short-id>` branch, leaving your main checkout untouched), run **in-place** on the current directory, or open an **ephemeral scratch session** (promotable to a persistent task later with Git baseline preserved).
-- **Multi-Turn Control**: Start tasks, send follow-up turns, **steer a running turn mid-flight** (`turn/steer`), stop execution, continue in a fresh context window, or resume after app restarts.
-- **Structured Step Stream**: Inspect Markdown responses, reasoning summaries, collapsible command and file-edit groups, todo plans, file/image attachments (pick, drag-and-drop, or paste up to 10 files), and dynamic model + reasoning-effort selection pulled directly from `codex`.
-- **Permission Profiles & Approvals**: Switch between `Supervised`, `Auto` (default workspace-write with on-request prompts), and `Full Access`. Approve commands or file changes once, for the current session, or deny them inline.
-- **Task Buckets & Overview**: Organize tasks across `Pinned`, `Attention`, `Active`, `Done`, and `Archived` with agent badges, hover summary cards (branch, diff stats, latest commits), unfocused system notifications, a live execution topology map, 1-year token/task usage analytics, and read-only official Codex quota windows.
-
-### 2. Self-Hosted Team Hub (`devpulse-hub`)
-- **Single Binary + SQLite WAL**: Zero external database or Redis setup.
-- **Invite-Only Onboarding**: The first user initializes the Hub from the desktop app and becomes `admin` (locking open registration); teammates join via time- and usage-bounded invite codes.
-- **In-App Administration**: Manage member roles (`admin` / `member`), disable or re-enable accounts, revoke device tokens (`dph_*` SHA-256 hashed, 30-day TTL, Argon2id password hashing, login rate limiting), and view team-wide task metadata.
-
-### 3. Structured Handoff Capsules (`#L-xx` / `#H-xx`)
-- **Dual-Mode Context Relay**: Capture `#L-xx` local snapshots in solo mode or send `#H-xx` peer-to-peer handoff capsules through Team Hub (`open → accepted → done` / `declined`, with threaded replies and recipient-only visibility).
-- **Automatic Scene Packing**: Collects normalized project remote, branch, `HEAD` commit, recent commits, changed file manifest, and bounded diff summary while **automatically skipping sensitive files** (`.env`, private keys, credential files).
-- **One-Click Worktree Restore**: Recipients match the local project across SSH/HTTPS remotes and spin up an isolated Git worktree from the capsule's base ref to continue dispatching AI tasks immediately, or copy the capsule as structured Markdown.
-
-### 4. Feishu Docs Integration (Personal Direct & Team Hub Reserved)
-- **Encrypted Local Vault**: Connect a self-built Feishu open-platform app with **read-only** scopes (`docx`, `bitable`, `sheets`, `drive`, `wiki`, `contact:user.base`). `app_secret` and OAuth tokens are encrypted via Encrypt-then-MAC in `.feishu-vault.enc` (`0600`), never stored in SQLite, logs, or sync repos.
-- **Sub-Table & `@Mention` Awareness**: Complete local loopback OAuth (`127.0.0.1:17879`), bind Bitable bases (auto-enumerating all sub-tables for Buglists and PRDs), Cloud Docs, Sheets, or Wiki pages, and poll locally to detect comments, `@me` mentions (resolving `ou_*` IDs to real names), and record updates.
-- **One-Click Task Conversion & KB Sync**: Turn any bug, requirement, or `@mention` card into a DevPulse task prefilled with sub-table, status, assignee, and source link context, and optionally mirror document content into `docs/feishu/*.md`. `devpulse-hub` also reserves `/api/feishu/*` endpoints for team OAuth binding and signed event callbacks. See [`docs/feishu-docs.md`](docs/feishu-docs.md).
-
-### 5. Repo-Native Project Knowledge Base
-- **Git as Single Source of Truth**: Reads Markdown directly from your repository (`docs/`, `.ai/`, and nested sub-project doc directories) — versioned and reviewed alongside code, with no external vector database.
-- **Templates & Freshness Tracking**: Built-in full-text search, tag filters, in-app editor, four templates (`Decision`, `Architecture`, `Pitfall`, `Contract`), and `covers` path tracking that marks docs as **stale** whenever covered code changes without a matching doc update.
-- **Context Injection on Dispatch**: Automatically attaches up to 4 relevant entries when starting or following up on a task (prioritizing engineering rules and SOPs over changelogs and archives). See [`docs/knowledge-base.md`](docs/knowledge-base.md).
-
-### 6. Visual Git & Pre-Merge Guards
-- **Clean Commit & Branch Graph**: Date-grouped commit graph (hiding `devpulse/*` session branches by default), prefix-grouped branches, ahead/behind counts, and fetch/pull/push operations with live step timing, update details, and one-click retry.
-- **Safe Undo Points**: Creates `refs/devpulse/undo/*` and `refs/devpulse/restore/*` refs before merges, pulls, and branch deletions so operations can be rolled back cleanly.
-- **Pre-Merge Hooks**: Checks Conventional Commits formatting, blocks suspected hardcoded secrets, warns on stale `covers` docs, and runs custom `.devpulse/hooks/pre-merge*` scripts before merging task branches back into your main checkout.
-
----
-
-## Screenshots
-
-> UI screenshots (Light & Dark themes) are reserved in `docs/screenshots/`. Replace the commented `<img>` tags below once final release captures are added.
-
-| Task Dispatch & Step Stream | Overview, Topology & Quota |
+| Problem | What DevPulse does |
 | --- | --- |
-| _Placeholder: `docs/screenshots/01-task-dispatch.png`_<br>Multi-turn `codex` step stream, live steering, inline command/file approvals, and side-by-side baseline Diff review.<!-- <img src="docs/screenshots/01-task-dispatch.png" alt="Task Dispatch & Step Stream"> --> | _Placeholder: `docs/screenshots/02-overview-topology.png`_<br>Execution link map (`Me → Local Codex → Project`), pending approvals, 1-year token heatmap, and Codex quota window.<!-- <img src="docs/screenshots/02-overview-topology.png" alt="Overview, Topology & Quota"> --> |
+| Requests sent in chats or document mentions get buried | Puts tickets in a claim pool with an owner and a status |
+| Vague tickets lead to the wrong change | Starts with read-only analysis, asks for missing details, and edits code only after confirmation |
+| Every new agent session needs the same background | Attaches relevant project rules and documents at dispatch |
+| Handoffs lose the branch, commit and reasoning | Packs them into a capsule the next person can restore from |
+| Each agent has its own interface and history | Runs them in one task list with one review flow |
 
-| `#H-xx` / `#L-xx` Handoff Capsules | Feishu Docs & One-Click Dispatch |
+## Features
+
+### Multi-agent dispatch
+
+- 21 built-in agent definitions, plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the rest use a shared ACP driver. Capabilities vary by agent.
+- Run a task in an isolated Git worktree, directly in the project folder, or in a scratch session.
+- Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace but starts a new agent session.
+- Review diffs, then commit. Likely secret files are excluded by default. Pushing is a separate step, and force push is not available.
+
+### Feishu tickets and claiming
+
+- Create a ticket by mentioning the bot in a group chat. Tickets can be written to a Feishu Bitable and enter the claim pool.
+- Claim a ticket on its own, or claim it and open a prefilled agent task.
+- Status changes sync back to the Bitable when write-back is enabled.
+- Split a requirement document into items with acceptance criteria. Nothing is distributed until someone confirms the result.
+
+### Project knowledge base
+
+- Reads Markdown from `docs/` and `.ai/` in your repository, so documents are versioned and reviewed with the code.
+- Full-text search, in-app editing, and read-only Q&A with source links.
+- Documents can declare the code they cover. If that code changes later, the document is marked for review.
+- Teams can share knowledge through the Hub, with separate snapshots per environment branch.
+
+### Handoff capsules
+
+- A capsule (`#H-xx` in a team, `#L-xx` locally) records the project, branch, commit, key files and notes.
+- The recipient can restore an isolated worktree from it. The commits must already be pushed and the project must exist locally.
+
+### Team Hub
+
+- One Rust binary with SQLite. Docker Compose and bare-metal deployment are supported.
+- Accounts, invite codes, roles, project access, the claim pool, capsules and shared knowledge.
+- Product, QA and operations members can file tickets and read project knowledge without a local checkout.
+
+### Replicas and disaster recovery (in progress)
+
+- Encrypted Hub snapshots, verified and replicated to several team devices, so a Hub can be rebuilt after a failure. This is under development; back up the Hub data directory until it ships.
+
+### Rule governance
+
+- Shows which local agent rules, Skills and MCP servers apply to a project.
+- Surfaces conflicts between rule sources, resolves them by priority, and allows Skills and MCP servers to be toggled per project.
+
+### Quota and usage
+
+- Token usage by task and model, stored locally.
+- Quota windows, plan and reset time for agents that expose them through official interfaces. Unsupported agents are labelled as such.
+- Tasks pause when an agent repeats the same error or action. Read-only analysis has configurable call limits.
+
+## Technical notes
+
+- **Rust core.** The domain model, task runner, Hub and desktop shell are written in Rust. The UI is React and TypeScript on Tauri 2.
+- **Local-first.** Agents run on the machine that holds the repository. Tasks and conversations are stored in local SQLite.
+- **Append-only device logs.** Optional multi-device sync uses a private GitHub repository. Each device writes only to its own log, and conflicting edits to the same field are kept for you to resolve.
+- **Analysis before edits.** Read-only analysis is a separate phase from execution, enforced through each agent's permission controls.
+- **Tiered context.** Required rules are attached as text within a budget. Other relevant documents are listed as an index and read on demand. The amount depends on the agent and the type of task.
+- **Signed updates.** The app verifies the update signature before installing.
+
+## Architecture
+
+```text
+ Feishu group / docs                       Teammates' desktops
+          │                                         │
+          ▼                                         ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Team Hub (optional, self-hosted)               devpulse-hub  │
+│ accounts · claim pool · capsules · shared knowledge · SQLite │
+└──────────────────────────────┬───────────────────────────────┘
+                               │ HTTP + event stream
+┌──────────────────────────────▼───────────────────────────────┐
+│ Desktop                                    Tauri 2 + React   │
+│ tasks · review · knowledge · capsules · usage                │
+├──────────────────────────────────────────────────────────────┤
+│ devpulse-runner                                              │
+│ agent drivers · worktrees · context · guardrails · commits   │
+├──────────────────────────────────────────────────────────────┤
+│ devpulse-core                                                │
+│ domain model · SQLite storage · sync · redaction             │
+└──────────────┬────────────────────────────────┬──────────────┘
+               ▼                                ▼
+     Local agent CLIs                 Local Git repositories
+```
+
+| Path | Contents |
 | --- | --- |
-| _Placeholder: `docs/screenshots/03-handoff-capsules.png`_<br>Structured branch/commit/diff scene cards with sensitive-file filtering and one-click isolated worktree restore.<!-- <img src="docs/screenshots/03-handoff-capsules.png" alt="Handoff Capsules"> --> | _Placeholder: `docs/screenshots/04-feishu-docs.png`_<br>Bitable multi-table grouping, `@me` filter, KB mirroring (`docs/feishu/`), and one-click bug/PRD to task conversion.<!-- <img src="docs/screenshots/04-feishu-docs.png" alt="Feishu Docs Integration"> --> |
+| `crates/devpulse-core` | Domain model, storage, sync and redaction |
+| `crates/devpulse-runner` | Agent drivers, Git, knowledge base and connectors |
+| `crates/devpulse-feishu` | Feishu protocol, cards and long connection |
+| `crates/devpulse-hub` | Team Hub server |
+| `apps/desktop` | Tauri shell and React UI |
 
-| Project Knowledge Base | Visual Git & Branch Operations |
-| --- | --- |
-| _Placeholder: `docs/screenshots/05-knowledge-base.png`_<br>Repo-native `docs/` search, Decision/Architecture/Pitfall/Contract templates, and `covers` code-freshness badges.<!-- <img src="docs/screenshots/05-knowledge-base.png" alt="Project Knowledge Base"> --> | _Placeholder: `docs/screenshots/06-git-branches.png`_<br>Commit history graph, grouped branches, guarded worktree merge, undo refs, and fetch/pull/push progress bar.<!-- <img src="docs/screenshots/06-git-branches.png" alt="Visual Git & Branches"> --> |
+### Where data goes
 
----
+- Your agent sends prompts and relevant code to its model provider, just as it does when run from a terminal.
+- DevPulse uses the CLI's existing sign-in and does not read or copy its credential files.
+- The Hub stores what the team shares: accounts, tickets, capsules and knowledge documents. Capsules and Feishu result cards can contain file names or short code excerpts.
 
-## Installation
+## Quick start
 
-### Prerequisites
+### Install on Windows
 
-Every machine running the DevPulse desktop workbench needs:
+Prebuilt releases are currently **Windows x64 only**.
 
-1. **Git** installed and available in `PATH`.
-2. **OpenAI Codex CLI** installed and authenticated:
+1. Install Git and at least one agent CLI, then sign in. For Codex:
    ```bash
    npm install -g @openai/codex
    codex login
    ```
-   *(DevPulse automatically locates `codex` from your login shell / Windows registry `PATH` and npm vendor binaries, or via `DEVPULSE_CODEX_BIN`.)*
+2. Download `DevPulse_…_x64-setup.exe` from [Releases](https://github.com/Timonx-xx/devpulse/releases). Administrator rights are not required.
+3. The installer has no Windows code-signing certificate yet, so SmartScreen may warn you. Check that the file came from the page above, then choose **More info → Run anyway**.
+4. Open DevPulse and follow the setup checklist. For a first task, add a project, turn on read-only analysis, and ask the agent to explain the project structure.
 
-### Option A: Prebuilt Installers (macOS & Windows)
+See the [setup guide](docs/getting-started.md) (Chinese) for other agents, invite codes and Feishu.
 
-First-time setup (SmartScreen, picking ChatGPT / Gemini / Grok / OpenCode, invite codes, and Feishu binding) is in the Chinese guide: [docs/getting-started.md](docs/getting-started.md).
+### Run from source
 
-Download the latest installer from [**GitHub Releases**](https://github.com/Timonx-xx/devpulse/releases):
-
-- **macOS**: `DevPulse_<version>_aarch64.dmg` (Apple Silicon) or `DevPulse_<version>_x64.dmg` (Intel).
-- **Windows**: `DevPulse_<version>_x64-setup.exe` (per-user NSIS installer, no administrator privileges required; automatically bootstraps WebView2 if missing).
-  - *Note*: Current Windows builds are unsigned. On first launch, if Windows SmartScreen appears, click **More info → Run anyway**.
-
-Once installed, DevPulse can check for updates and verify download SHA-256 checksums directly under **Settings → About**.
-
-### Option B: Build from Source
-
-Requirements:
-- **Rust 1.95+** (Edition 2024)
-- **Node.js 20+** and **pnpm**
-- Platform [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) (Xcode Command Line Tools on macOS; MSVC Build Tools + WebView2 on Windows)
+Requires Rust 1.95+, Node.js 22, pnpm 10 and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/). The desktop app can also be built from source on macOS.
 
 ```bash
-git clone -b v2-rust https://github.com/Timonx-xx/devpulse.git
-cd devpulse
-
-# Run workspace unit & integration tests
-cargo test --workspace
-
-# Launch desktop workbench in development mode
-cd apps/desktop
+git clone https://github.com/Timonx-xx/devpulse.git
+cd devpulse/apps/desktop
 pnpm install
 pnpm tauri dev
 ```
 
-To package native desktop bundles (macOS `.app`/`.dmg`, or cross-compile the Windows `.exe` NSIS installer from macOS via `cargo-xwin`), see [`docs/build-and-release.md`](docs/build-and-release.md).
+Run the tests from the repository root:
 
----
+```bash
+cargo test --workspace
+pnpm --dir apps/desktop test
+```
 
-## Deploying Team Hub with Docker
-
-`devpulse-hub` is completely optional. Deploy it on a LAN host or cloud VM when your team wants shared accounts, invite codes, `#H-xx` handoff capsules, and team task status feeds.
-
-> **Privacy guarantee**: Hub stores only accounts, invite codes, capsules, and task status metadata in `/data/hub.db` (SQLite WAL). It never receives source code, prompts, transcripts, or model API keys.
-
-### 1. Start with Docker Compose (Recommended)
-
-From the repository root (`v2-rust` branch):
+### Deploy a Team Hub (optional)
 
 ```bash
 docker compose up -d --build
+curl http://127.0.0.1:7878/api/health
 ```
 
-Verify the container is healthy:
+Then create the first administrator from the Team page in the desktop app. Use HTTPS outside a trusted network. See [Hub deployment](docs/hub-deploy.md).
 
-```bash
-docker compose ps
-curl -s http://127.0.0.1:7878/api/health
-# Expected on fresh boot:
-# {"initialized":false,"ok":true,"service":"devpulse-hub","version":"0.1.0"}
-```
+## Current limitations
 
-Default container behavior:
-- Listens on `0.0.0.0:7878` inside the container, mapped to host port `7878` (override with `DEVPULSE_HUB_PORT=17878 docker compose up -d`).
-- Runs as non-root user `devpulse` (`UID/GID 10001`) and persists SQLite WAL files in the named volume `devpulse-hub-data:/data`.
-  - If mounting a host directory instead (`./hub-data:/data`), grant write ownership to UID `10001` first:
-    ```bash
-    mkdir -p ./hub-data && sudo chown -R 10001:10001 ./hub-data
-    ```
-- Optional Team Feishu integration (App ID, App Secret, Verification Token, Encrypt Key) is configured directly inside DevPulse by Hub admins (**Team → Feishu Config** or **Settings → Feishu Docs**), stored encrypted (Encrypt-then-MAC) in `/data/hub.db` with the master key in `/data/.hub-secret.key` (`0600`) — no environment variables required.
+- Agents run on your computer. It must be on, online and running DevPulse to accept work from Feishu.
+- A running session cannot move to another device.
+- There is no hard token cap, so large tasks can still use a lot of quota.
 
-### 2. Standalone `docker build` & `docker run`
+## Documentation
 
-```bash
-docker build -t devpulse-hub:local .
+Most documents are in Chinese.
 
-docker run -d \
-  --name devpulse-hub \
-  --restart unless-stopped \
-  -p 7878:7878 \
-  -v devpulse-hub-data:/data \
-  devpulse-hub:local
-```
+- [Project overview](docs/overview.md)
+- [Knowledge base conventions](docs/knowledge-base.md)
+- [Feishu integration](docs/feishu-docs.md)
+- [Multi-device sync](docs/github-sync.md)
+- [Usage and quota](docs/usage-and-quota.md)
+- [Build and release](docs/build-and-release.md)
+- [Contributor rules](AGENTS.md)
 
-*(Alternatively, run natively without Docker: `cargo run --release -p devpulse-hub -- --listen 0.0.0.0:7878 --data ./hub-data`.)*
+## Acknowledgments and license
 
-### 3. Reverse Proxy & First-Time Admin Setup
+Task dispatch and multi-agent workflows were inspired by [Hermesh](https://github.com/hermeshai/hermesh). See [NOTICE](NOTICE).
 
-- **HTTPS**: On a trusted LAN, clients can connect to `http://<server-ip>:7878`. Across public networks, bind Hub to `127.0.0.1:7878:7878` and terminate TLS with Caddy or Nginx.
-- **Initialize First Admin**:
-  1. Open the DevPulse desktop app → **Team** → **Initialize Hub**.
-  2. Enter your Hub URL (e.g. `https://hub.example.com`), username, display name, and password (6+ characters), then click **Connect**.
-  3. The first account becomes **Admin** and `/api/setup` locks automatically.
-  4. Generate invite codes under **Team → Invite Codes** (or **Roster**) for teammates to join via **Team → Join with Invite Code**.
-
----
-
-## Personal Multi-Device Sync (Serverless via Private GitHub Repo)
-
-If you work across multiple computers (for example, an office Windows workstation and a home Mac), DevPulse can use a dedicated **private GitHub repository** as an asynchronous state mailbox — no server required, and devices do not need to be online simultaneously.
-
-### What Gets Synced vs. What Stays Local
-
-Sync uses a strict **structural whitelist** (not best-effort text scrubbing):
-
-| Synced Across Your Devices | Never Leaves the Local Machine |
-| --- | --- |
-| Project name & one-way repository UUIDv5 (`repo_key`) | Repository URLs & local filesystem paths |
-| Task status, pin, archive state & activity timestamps | Task titles |
-| Session state, executing device name & `devpulse/*` auto-branch | Custom branch names, engine thread IDs & baseline commits |
-| Turn sequence number, status, failure category & timestamps | Prompts, AI replies, step streams, attachments, Diffs & source code |
-| Your configured device display name | Anything from ephemeral scratch sessions |
-
-### Setup in 3 Steps
-
-1. **Create an empty Private repository on GitHub** (e.g. `devpulse-sync`, Visibility set to **Private**). Do not reuse a code repository.
-   - *Safety check*: DevPulse probes the repo anonymously before every push and **refuses to sync** if it detects a public repository.
-2. **Ensure system `git` can access it non-interactively** on each device (DevPulse calls system `git` and stores zero Git credentials):
-   - **SSH**: Add your SSH key to GitHub and load passphrases into `ssh-agent` (`git@github.com:<you>/devpulse-sync.git`), or
-   - **HTTPS**: Authenticate via `gh auth login && gh auth setup-git` or Git Credential Manager (`https://github.com/<you>/devpulse-sync.git`). Never embed tokens in the URL.
-   - Test in terminal: `git ls-remote git@github.com:<you>/devpulse-sync.git`
-3. **Enable in DevPulse** on each device:
-   - Go to **Settings → Multi-Device Sync**, enter the private repo URL and a device name (e.g. `Office PC`, `Home Mac`), and click **Enable Sync**.
-   - DevPulse syncs every 2 minutes while running (or immediately via **Sync Now**). Each device writes exclusively to `devices/<device-id>/` append-only logs, avoiding Git merge conflicts while converging deterministically.
-
-For conflict resolution rules and device recovery steps, see [`docs/github-sync.md`](docs/github-sync.md).
-
----
-
-## Architecture & Repository Layout
-
-```text
-.
-├── crates/
-│   ├── devpulse-core/     # Domain models (Space/Project/Task/Session/Turn), UUIDv7, SQLite WAL & change_log
-│   ├── devpulse-runner/   # Codex app-server JSON-RPC engine, Git worktrees/hooks, KB indexer, Feishu & GitHub sync
-│   └── devpulse-hub/      # Self-hosted Team Hub server (Axum + SQLite WAL, Argon2, #H-xx capsules, events)
-├── apps/
-│   └── desktop/           # Tauri 2 Rust shell (src-tauri) + React 19 / TypeScript UI (src)
-└── docs/                  # Living project documentation & setup guides
-```
-
-### Documentation
-
-- [`docs/getting-started.md`](docs/getting-started.md) — First-run guide (Chinese): install, SmartScreen, agent choice, team invite code, Feishu QR and availability scope
-- [`docs/overview.md`](docs/overview.md) — 1-minute architectural overview & current status
-- [`docs/build-and-release.md`](docs/build-and-release.md) — macOS packaging, Windows cross-compilation (`cargo-xwin`), and Hub build commands
-- [`docs/knowledge-base.md`](docs/knowledge-base.md) — Repo-native `docs/` frontmatter contract, `covers` freshness rules, and dispatch attachment
-- [`docs/feishu-docs.md`](docs/feishu-docs.md) — Feishu self-built app scopes, local OAuth setup, Bitable sub-tables, and Hub reserved endpoints
-- [`docs/github-sync.md`](docs/github-sync.md) — Private GitHub repo multi-device sync guide & troubleshooting
-- [`docs/usage-and-quota.md`](docs/usage-and-quota.md) — Model selection, attachments, token accounting, and credential-boundary guarantees
-
----
-
-## Acknowledgments
-
-Thanks to the [Hermesh](https://github.com/hermeshai/hermesh) contributors for the design inspiration behind task dispatch and multi-agent workflows. DevPulse implements these interactions independently and does not copy Hermesh artwork, logos or branding. Hermesh is licensed under [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). This attribution applies to Hermesh only. See [NOTICE](NOTICE).
-
-## License
-
-Open-source license to be finalized prior to public release (currently marked `UNLICENSED` in [`Cargo.toml`](Cargo.toml); add a root `LICENSE` file such as MIT or Apache-2.0 and update `workspace.package.license` when publishing).
+No open-source license has been chosen yet. The package is currently marked `UNLICENSED`.
