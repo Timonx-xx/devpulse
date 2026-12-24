@@ -63,12 +63,44 @@ pub struct StaticModel {
     pub is_default: bool,
 }
 
+/// Agent 探索与原生规则加载能力分级（INJ-01）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplorerTier {
+    /// Tier-A：强探索 + 原生规则自加载（Codex / Claude / Antigravity / Cursor / OpenCode / Gemini / Amp / Droid / Auggie / Copilot）
+    NativeExplorer,
+    /// Tier-B：弱探索 / 通用 ACP（Aider / Grok / Qwen / Kimi / DeepSeek / Cline / Kilo / Goose / Kiro / CodeBuddy / Junie 及自定义）
+    #[default]
+    GuidedExplorer,
+    /// Tier-C：免仓库运行态（运行期当 `local_root.is_none()` 或 `EmptyDir` 自动覆盖）
+    RepoFree,
+}
+
+impl ExplorerTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NativeExplorer => "native_explorer",
+            Self::GuidedExplorer => "guided_explorer",
+            Self::RepoFree => "repo_free",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NativeExplorer => "Tier-A 强探索",
+            Self::GuidedExplorer => "Tier-B 弱探索",
+            Self::RepoFree => "Tier-C 免仓库",
+        }
+    }
+}
+
 /// 内置 Agent 规格。
 pub struct BuiltinAgentSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub vendor: &'static str,
     pub driver: DriverKind,
+    pub explorer_tier: ExplorerTier,
     pub binaries: &'static [&'static str],
     pub acp_args: &'static [&'static str],
     pub extra_home_paths: &'static [&'static str],
@@ -209,6 +241,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Codex",
         vendor: "OpenAI",
         driver: DriverKind::CodexAppServer,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["codex"],
         acp_args: &[],
         extra_home_paths: &[".local/bin/codex", ".codex/bin/codex"],
@@ -222,6 +255,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Claude Code",
         vendor: "Anthropic",
         driver: DriverKind::ClaudeStream,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["claude"],
         acp_args: &[],
         extra_home_paths: &[".local/bin/claude", ".claude/local/claude", ".claude/bin/claude"],
@@ -235,6 +269,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Antigravity",
         vendor: "Google",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["agy", "antigravity"],
         acp_args: &["acp"],
         extra_home_paths: &[".local/bin/agy", ".antigravity/bin/agy"],
@@ -248,6 +283,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Gemini CLI",
         vendor: "Google",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["gemini"],
         acp_args: &["--experimental-acp"],
         extra_home_paths: &[".local/bin/gemini", ".gemini/bin/gemini"],
@@ -261,6 +297,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Grok",
         vendor: "xAI",
         driver: DriverKind::GrokStream,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["grok"],
         acp_args: &[],
         extra_home_paths: &[".local/bin/grok", ".grok/bin/grok"],
@@ -274,6 +311,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "OpenCode",
         vendor: "OpenCode",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["opencode"],
         acp_args: &["acp"],
         extra_home_paths: &[".opencode/bin/opencode", ".local/bin/opencode"],
@@ -287,6 +325,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Cursor Agent",
         vendor: "Cursor",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["cursor-agent"],
         acp_args: &["acp"],
         extra_home_paths: &[".local/bin/cursor-agent", ".cursor/bin/cursor-agent"],
@@ -300,6 +339,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "GitHub Copilot",
         vendor: "GitHub",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["copilot"],
         acp_args: &["--acp"],
         extra_home_paths: &[".local/bin/copilot"],
@@ -313,6 +353,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Goose",
         vendor: "Block",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["goose"],
         acp_args: &["acp"],
         extra_home_paths: &[".local/bin/goose", ".goose/bin/goose"],
@@ -326,6 +367,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Cline",
         vendor: "Cline",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["cline"],
         acp_args: &["--acp"],
         extra_home_paths: &[".local/bin/cline"],
@@ -339,6 +381,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Kilo Code",
         vendor: "Kilo",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["kilocode", "kilo"],
         acp_args: &["acp"],
         extra_home_paths: &[".local/bin/kilocode", ".local/bin/kilo"],
@@ -352,6 +395,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Amp",
         vendor: "Sourcegraph",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["amp"],
         acp_args: &["acp"],
         extra_home_paths: &[".amp/bin/amp", ".local/bin/amp"],
@@ -365,6 +409,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Kiro CLI",
         vendor: "AWS",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["kiro-cli"],
         acp_args: &["acp"],
         extra_home_paths: &[".kiro/bin/kiro-cli", ".local/bin/kiro-cli"],
@@ -378,6 +423,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Qwen Code",
         vendor: "Alibaba",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["qwen"],
         acp_args: &["--acp"],
         extra_home_paths: &[".qwen/bin/qwen", ".local/bin/qwen"],
@@ -391,6 +437,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Kimi CLI",
         vendor: "Moonshot",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["kimi"],
         acp_args: &["acp"],
         extra_home_paths: &[".kimi/bin/kimi", ".local/bin/kimi"],
@@ -404,6 +451,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "DeepSeek",
         vendor: "DeepSeek",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["dsh", "deepseek"],
         acp_args: &["acp"],
         extra_home_paths: &[".local/bin/dsh", ".local/bin/deepseek"],
@@ -417,6 +465,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Factory Droid",
         vendor: "Factory",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["droid"],
         acp_args: &["acp"],
         extra_home_paths: &[".factory/bin/droid", ".droid/bin/droid", ".local/bin/droid"],
@@ -430,6 +479,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Augment Code",
         vendor: "Augment",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["auggie"],
         acp_args: &["--acp"],
         extra_home_paths: &[".augment/bin/auggie", ".local/bin/auggie"],
@@ -443,6 +493,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "CodeBuddy",
         vendor: "Tencent",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["codebuddy"],
         acp_args: &["--acp"],
         extra_home_paths: &[".codebuddy/bin/codebuddy", ".local/bin/codebuddy"],
@@ -456,6 +507,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Junie",
         vendor: "JetBrains",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["junie"],
         acp_args: &["--acp"],
         extra_home_paths: &[".junie/bin/junie", ".local/bin/junie"],
@@ -469,6 +521,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         name: "Aider",
         vendor: "Aider",
         driver: DriverKind::Acp,
+        explorer_tier: ExplorerTier::GuidedExplorer,
         binaries: &["aider"],
         acp_args: &["--acp"],
         extra_home_paths: &[".aider/bin/aider", ".local/bin/aider"],
@@ -480,6 +533,25 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
 
 pub fn builtin_spec(id: &str) -> Option<&'static BuiltinAgentSpec> {
     BUILTIN_AGENTS.iter().find(|a| a.id == id)
+}
+
+/// 返回指定 Agent ID 的默认探索能力分级（自定义未知 Agent 默认为 Tier-B `GuidedExplorer`）。
+pub fn default_explorer_tier(id: &str) -> ExplorerTier {
+    builtin_spec(id)
+        .map(|s| s.explorer_tier)
+        .unwrap_or(ExplorerTier::GuidedExplorer)
+}
+
+/// 返回 Agent 启动时在仓库根目录下原生自动加载的规则文件名清单（用于根规则去重）。
+pub fn native_rule_files(agent_id: &str) -> &'static [&'static str] {
+    match agent_id.trim().to_lowercase().as_str() {
+        "claude" => &["CLAUDE.md", "AGENTS.md"],
+        "cursor" => &[".cursorrules", "AGENTS.md"],
+        "codex" | "opencode" | "antigravity" | "gemini" | "amp" | "droid" | "auggie" | "copilot" => {
+            &["AGENTS.md", "CLAUDE.md"]
+        }
+        _ => &[],
+    }
 }
 
 /// 持久化于本机 `meta["agent_configs"]` 的 Agent 配置。
@@ -495,6 +567,9 @@ pub struct AgentConfig {
     pub enabled: bool,
     #[serde(default)]
     pub driver: DriverKind,
+    /// 可选：手动覆盖探索能力分级（留空时沿用内置分级，自定义 Agent 默认 `guided_explorer`）。
+    #[serde(default)]
+    pub explorer_tier: Option<ExplorerTier>,
     /// 可选：用户手动指定的 CLI 路径或命令名（留空时自动扫描 PATH 与常见目录）。
     #[serde(default)]
     pub command: Option<String>,
@@ -525,11 +600,20 @@ impl AgentConfig {
             builtin: true,
             enabled,
             driver: spec.driver,
+            explorer_tier: Some(spec.explorer_tier),
             command: None,
             args: spec.acp_args.iter().map(|s| s.to_string()).collect(),
             default_model: None,
             default_effort: None,
             custom_models: Vec::new(),
+        }
+    }
+
+    /// 返回生效的探索能力分级（不含运行期 `RepoFree` 覆盖）。
+    pub fn effective_explorer_tier(&self) -> ExplorerTier {
+        match self.explorer_tier {
+            Some(ExplorerTier::RepoFree) | None => default_explorer_tier(&self.id),
+            Some(t) => t,
         }
     }
 
@@ -551,6 +635,7 @@ pub struct AgentDiscovery {
     pub vendor: String,
     pub driver: DriverKind,
     pub driver_label: String,
+    pub explorer_tier: ExplorerTier,
     pub builtin: bool,
     pub enabled: bool,
     pub found: bool,
@@ -745,6 +830,7 @@ pub async fn scan_all(configs: Vec<AgentConfig>) -> Vec<AgentDiscovery> {
                 vendor: cfg.vendor.clone(),
                 driver: cfg.driver,
                 driver_label: cfg.driver.label().to_string(),
+                explorer_tier: cfg.effective_explorer_tier(),
                 builtin: cfg.builtin,
                 enabled: cfg.enabled,
                 found: bin.is_some(),
@@ -1155,6 +1241,7 @@ mod tests {
             builtin: false,
             enabled: true,
             driver: DriverKind::Acp,
+            explorer_tier: None,
             command: Some("/usr/local/bin/my-agent".into()),
             args: vec!["acp".into()],
             default_model: Some("team-model-1".into()),
@@ -1189,5 +1276,22 @@ mod tests {
         for d in list.iter().filter(|d| d.found) {
             eprintln!("[scan] found {} ({}) @ {:?} ver={:?}", d.id, d.driver_label, d.binary_path, d.version);
         }
+    }
+
+    #[test]
+    fn explorer_tier_covers_all_21_builtins_and_allows_custom_override() {
+        assert_eq!(BUILTIN_AGENTS.len(), 21);
+        for id in ["codex", "claude", "antigravity", "cursor", "opencode", "gemini", "amp", "droid", "auggie", "copilot"] {
+            assert_eq!(default_explorer_tier(id), ExplorerTier::NativeExplorer, "{id} should be Tier-A");
+        }
+        for id in ["aider", "grok", "qwen", "kimi", "deepseek", "cline", "kilo", "goose", "kiro", "codebuddy", "junie"] {
+            assert_eq!(default_explorer_tier(id), ExplorerTier::GuidedExplorer, "{id} should be Tier-B");
+        }
+        assert_eq!(default_explorer_tier("unknown-custom"), ExplorerTier::GuidedExplorer);
+
+        let mut cfg = AgentConfig::from_builtin(builtin_spec("aider").unwrap(), true);
+        assert_eq!(cfg.effective_explorer_tier(), ExplorerTier::GuidedExplorer);
+        cfg.explorer_tier = Some(ExplorerTier::NativeExplorer);
+        assert_eq!(cfg.effective_explorer_tier(), ExplorerTier::NativeExplorer);
     }
 }

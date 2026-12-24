@@ -786,7 +786,7 @@ async fn run_readonly_ai_audit(
                 );
             }
         }
-        kb_qa::KbQaEvent::Done { qa_id, status, error } => {
+        kb_qa::KbQaEvent::Done { qa_id, status, error, .. } => {
             let _ = app_ev.emit(
                 "dp-drift-audit",
                 DriftAuditStreamEvent {

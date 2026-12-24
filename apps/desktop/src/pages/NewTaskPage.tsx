@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CodexProbe, type DocsState, type KnowledgeManifest } from "../api";
+import { api, type CodexProbe, type DocsState, type KnowledgeManifest, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
 import { TaskRequirementModal, type DraftRequirementValue } from "../components/DriftWidgets";
@@ -99,6 +99,7 @@ export function NewTaskPage({
   const [kbPlan, setKbPlan] = useState<KnowledgeManifest | null>(null);
   const [pinnedKb, setPinnedKb] = useState<string[]>([]);
   const [excludedKb, setExcludedKb] = useState<string[]>([]);
+  const [taskProfileOverride, setTaskProfileOverride] = useState<TaskProfile | null>(null);
   const [reqDraft, setReqDraft] = useState<DraftRequirementValue | null>(null);
   const [reqModalOpen, setReqModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -168,13 +169,14 @@ export function NewTaskPage({
     return () => { off = true; };
   }, [projectId, scratch, hasLocalRepo, settings?.auto_scaffold_kb]);
 
-  // 切换项目时重置手动增删清单
+  // 切换项目时重置手动增删清单与改档偏好
   useEffect(() => {
     setPinnedKb([]);
     setExcludedKb([]);
+    setTaskProfileOverride(null);
   }, [projectId]);
 
-  // 预览 L0-L3 知识库分层上下文账单（支持手动增删）
+  // 预览 L0-L3 分级上下文账单（Agent 三级 × 任务五档 + 手动增删 + 改档胶囊）
   useEffect(() => {
     if (scratch || !projectId || settings?.knowledge_off) {
       setKbPlan(null);
@@ -184,7 +186,15 @@ export function NewTaskPage({
     const t = setTimeout(
       () =>
         api
-          .kbPlan(projectId, prompt, { pinned: pinnedKb, excluded: excludedKb })
+          .kbPlan(projectId, prompt, {
+            pinned: pinnedKb,
+            excluded: excludedKb,
+            agent: agentId,
+            readOnly,
+            taskProfile: taskProfileOverride ?? "auto",
+            hasRequirementLink: !!reqDraft,
+            isCapsuleRelay: !!fromCapsule,
+          })
           .then((m) => !off && setKbPlan(m))
           .catch(() => !off && setKbPlan(null)),
       260,
@@ -193,7 +203,7 @@ export function NewTaskPage({
       off = true;
       clearTimeout(t);
     };
-  }, [prompt, projectId, scratch, settings?.knowledge_off, pinnedKb, excludedKb]);
+  }, [prompt, projectId, scratch, settings?.knowledge_off, pinnedKb, excludedKb, agentId, readOnly, taskProfileOverride, reqDraft, fromCapsule]);
 
   const { models } = useModels(agentId);
   const chosen = models?.find((m) => (modelChoice.model ? m.id === modelChoice.model : m.is_default));
@@ -248,6 +258,7 @@ export function NewTaskPage({
           read_only: readOnly,
           pinned_kb: pinnedKb,
           excluded_kb: excludedKb,
+          task_profile: taskProfileOverride,
         },
       );
       if (fromFeishu) {
@@ -399,6 +410,8 @@ export function NewTaskPage({
                 excluded={excludedKb}
                 editable
                 compact
+                taskProfileOverride={taskProfileOverride}
+                onChangeProfile={setTaskProfileOverride}
                 onChangePrefs={(nextPinned, nextExcluded) => {
                   setPinnedKb(nextPinned);
                   setExcludedKb(nextExcluded);

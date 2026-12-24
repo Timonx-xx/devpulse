@@ -47,6 +47,16 @@ pub struct QaHistoryTurn {
     pub answer: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QaUsage {
+    pub calls: i64,
+    pub input: i64,
+    pub cached: i64,
+    pub output: i64,
+    pub reasoning: i64,
+    pub total: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct KbQaRequest {
     pub project_name: String,
@@ -66,6 +76,8 @@ pub struct KbQaRequest {
     /// 用户手动勾选添加的文档路径（用于标注来源为 `manual`）。
     pub manual_paths: Vec<String>,
     pub history: Vec<QaHistoryTurn>,
+    /// 同话题追问复用 Codex `threadId`（INJ-04：避免重复发送附文与历史记录）。
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +97,8 @@ pub struct KbQaStartResult {
     pub model: Option<String>,
     pub citations: Vec<knowledge::QaCitation>,
     pub total_entries: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +110,8 @@ pub enum KbQaEvent {
         model: Option<String>,
         citations: Vec<knowledge::QaCitation>,
         total_entries: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
     },
     Status {
         qa_id: String,
@@ -112,6 +128,8 @@ pub enum KbQaEvent {
         /// `completed` / `interrupted` / `failed`
         status: String,
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<QaUsage>,
     },
 }
 
@@ -269,20 +287,35 @@ impl KbQaService {
         let focus_for_kb = req.focus_path.clone();
         let selected_for_kb = req.selected_paths.clone();
         let manual_for_kb = req.manual_paths.clone();
+        // INJ-04：Tier-A 本地问答附文收紧至 4,500 字（Top-3），Tier-B / 免仓库放宽至 7,500 字
+        let tier = if req.local_root.is_none() {
+            crate::agents::ExplorerTier::RepoFree
+        } else {
+            crate::agents::default_explorer_tier(&agent)
+        };
+        let char_budget = match tier {
+            crate::agents::ExplorerTier::NativeExplorer => knowledge::QA_TOTAL_BUDGET,
+            crate::agents::ExplorerTier::GuidedExplorer | crate::agents::ExplorerTier::RepoFree => {
+                knowledge::QA_TOTAL_BUDGET_GUIDED
+            }
+        };
         let ctx = tokio::task::spawn_blocking(move || match selected_for_kb {
-            Some(paths) => knowledge::retrieve_for_qa_selected_with_overlays(
+            Some(paths) => knowledge::retrieve_for_qa_selected_with_overlays_budgeted(
                 local_for_kb.as_deref(),
                 &overlays_for_kb,
                 &paths,
                 focus_for_kb.as_deref(),
                 &manual_for_kb,
+                &q_for_kb,
+                char_budget,
             ),
-            None => knowledge::retrieve_for_qa_with_overlays(
+            None => knowledge::retrieve_for_qa_with_overlays_budgeted(
                 local_for_kb.as_deref(),
                 &overlays_for_kb,
                 &q_for_kb,
                 focus_for_kb.as_deref(),
-                8,
+                knowledge::QA_AUTO_ATTACH_LIMIT,
+                char_budget,
             ),
         })
         .await
@@ -292,12 +325,13 @@ impl KbQaService {
         let model = req.model.filter(|m| !m.trim().is_empty());
         let effort = req.effort.filter(|e| !e.trim().is_empty());
 
-        let result = KbQaStartResult {
+        let mut result = KbQaStartResult {
             qa_id: qa_id.clone(),
             agent: agent.clone(),
             model: model.clone(),
             citations: ctx.citations.clone(),
             total_entries: ctx.total_entries,
+            thread_id: None,
         };
 
         // 包装 emit：在 Done 时自动从 active 集合清理
@@ -311,27 +345,76 @@ impl KbQaService {
         });
 
         if agent == "codex" {
-            let mut prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, false);
+            let mut full_prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, false);
             if req.local_root.is_none() {
-                prompt = format!(
-                    "注：当前项目「{}」为免仓库模式（未绑定本地 Git 代码目录），请基于共享知识库、飞书文档与 Apifox 接口摘要作答与粗定位，不要假装读取或编造本地源码路径。\n\n{prompt}",
+                full_prompt = format!(
+                    "注：当前项目「{}」为免仓库模式（未绑定本地 Git 代码目录），请基于共享知识库、飞书文档与 Apifox 接口摘要作答与粗定位，不要假装读取或编造本地源码路径。\n\n{full_prompt}",
                     req.project_name
                 );
             }
-            wrapped_emit(KbQaEvent::Started {
-                qa_id: qa_id.clone(),
-                agent: agent.clone(),
-                model: model.clone(),
-                citations: ctx.citations.clone(),
-                total_entries: ctx.total_entries,
-            });
+            // INJ-04：同话题追问优先复用既有 Codex threadId，避免重复发送附文与历史记录
+            let can_reuse_thread = req
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|_| !req.history.is_empty() && req.selected_paths.is_none())
+                .map(str::to_string);
+            let followup_prompt = format!("## 追问\n{}\n", question.trim());
+
             wrapped_emit(KbQaEvent::Status { qa_id: qa_id.clone(), text: "正在连接 Codex 只读会话…".into() });
-            match self
-                .engine
-                .start_kb_qa(qa_id.clone(), &req.project_root, QA_SYSTEM_PROMPT, &prompt, model, effort, wrapped_emit.clone())
-                .await
-            {
+            let started_tid = if let Some(reuse_tid) = can_reuse_thread {
+                match self
+                    .engine
+                    .continue_kb_qa(
+                        qa_id.clone(),
+                        &reuse_tid,
+                        &followup_prompt,
+                        model.clone(),
+                        effort.clone(),
+                        wrapped_emit.clone(),
+                    )
+                    .await
+                {
+                    Ok(tid) => Ok(tid),
+                    Err(_) => {
+                        self.engine
+                            .start_kb_qa(
+                                qa_id.clone(),
+                                &req.project_root,
+                                QA_SYSTEM_PROMPT,
+                                &full_prompt,
+                                model.clone(),
+                                effort.clone(),
+                                wrapped_emit.clone(),
+                            )
+                            .await
+                    }
+                }
+            } else {
+                self.engine
+                    .start_kb_qa(
+                        qa_id.clone(),
+                        &req.project_root,
+                        QA_SYSTEM_PROMPT,
+                        &full_prompt,
+                        model.clone(),
+                        effort.clone(),
+                        wrapped_emit.clone(),
+                    )
+                    .await
+            };
+            match started_tid {
                 Ok(thread_id) => {
+                    result.thread_id = Some(thread_id.clone());
+                    wrapped_emit(KbQaEvent::Started {
+                        qa_id: qa_id.clone(),
+                        agent: agent.clone(),
+                        model: model.clone(),
+                        citations: ctx.citations.clone(),
+                        total_entries: ctx.total_entries,
+                        thread_id: Some(thread_id.clone()),
+                    });
                     self.active
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -340,7 +423,7 @@ impl KbQaService {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    wrapped_emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(msg.clone()) });
+                    wrapped_emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(msg.clone()), usage: None });
                     Err(msg)
                 }
             }
@@ -368,6 +451,7 @@ impl KbQaService {
                 model: None,
                 citations: ctx.citations.clone(),
                 total_entries: ctx.total_entries,
+                thread_id: None,
             });
             let status_label = match agent.as_str() {
                 "claude" => "正在启动 Claude Code（只读模式）…",
@@ -419,6 +503,7 @@ impl KbQaService {
             model: if agent == "codex" { model.clone() } else { None },
             citations: Vec::new(),
             total_entries: 0,
+            thread_id: None,
         });
 
         if agent == "codex" {
@@ -437,7 +522,7 @@ impl KbQaService {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    wrapped_emit(KbQaEvent::Done { qa_id: qa_id.clone(), status: "failed".into(), error: Some(msg.clone()) });
+                    wrapped_emit(KbQaEvent::Done { qa_id: qa_id.clone(), status: "failed".into(), error: Some(msg.clone()), usage: None });
                     Err(msg)
                 }
             }
@@ -578,7 +663,7 @@ async fn run_cli_qa(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(format!("启动 {agent} 失败：{e}")) });
+            emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(format!("启动 {agent} 失败：{e}")), usage: None });
             return;
         }
     };
@@ -592,7 +677,7 @@ async fn run_cli_qa(
         Some(s) => s,
         None => {
             let _ = child.kill().await;
-            emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(format!("{agent} 标准输出不可用")) });
+            emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(format!("{agent} 标准输出不可用")), usage: None });
             return;
         }
     };
@@ -659,7 +744,7 @@ async fn run_cli_qa(
     }
 
     if interrupted {
-        emit(KbQaEvent::Done { qa_id, status: "interrupted".into(), error: None });
+        emit(KbQaEvent::Done { qa_id, status: "interrupted".into(), error: None, usage: None });
         return;
     }
 
@@ -670,7 +755,7 @@ async fn run_cli_qa(
     };
 
     if let Some(err) = last_error {
-        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(err) });
+        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(err), usage: None });
         return;
     }
 
@@ -681,11 +766,11 @@ async fn run_cli_qa(
         } else {
             format!("{agent} 异常退出（状态码 {:?}）", exit_status.and_then(|s| s.code()))
         };
-        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(msg) });
+        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(msg), usage: None });
         return;
     }
 
-    emit(KbQaEvent::Done { qa_id, status: "completed".into(), error: None });
+    emit(KbQaEvent::Done { qa_id, status: "completed".into(), error: None, usage: None });
 }
 
 /// 解析 Claude Code `--output-format stream-json --verbose --include-partial-messages` 单行事件。

@@ -447,52 +447,82 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
 
 interface Edit { s: EngineSettings; setS: (s: EngineSettings) => void; save: (s: EngineSettings) => void }
 
-const L0_PRESETS = [1500, 2500, 4000];
-const L1_PRESETS = [1000, 1500, 2500];
+const L0_PRESETS = [400, 800, 1800];
+const L1_PRESETS = [200, 400, 1000];
 
 function Prompt({ s, setS, save }: Edit) {
   const [text, setText] = useState("");
   const [show, setShow] = useState(false);
-  const l0Cap = s.kb_l0_max_tokens || 2500;
-  const l1Cap = s.kb_l1_max_tokens || 1500;
+  const l0Cap = s.kb_l0_max_tokens || 800;
+  const l1Cap = s.kb_l1_max_tokens || 400;
+  const isCustomBudget = !!s.kb_budget_customized || l0Cap !== 800 || l1Cap !== 400;
   const [l0Input, setL0Input] = useState(String(l0Cap));
   const [l1Input, setL1Input] = useState(String(l1Cap));
-  useEffect(() => { setL0Input(String(s.kb_l0_max_tokens || 2500)); }, [s.kb_l0_max_tokens]);
-  useEffect(() => { setL1Input(String(s.kb_l1_max_tokens || 1500)); }, [s.kb_l1_max_tokens]);
+  useEffect(() => { setL0Input(String(s.kb_l0_max_tokens || 800)); }, [s.kb_l0_max_tokens]);
+  useEffect(() => { setL1Input(String(s.kb_l1_max_tokens || 400)); }, [s.kb_l1_max_tokens]);
   useEffect(() => { api.basePrompt().then(setText).catch(() => {}); }, []);
 
   const commitL0 = (raw?: number) => {
     const n = raw ?? Number.parseInt(l0Input.trim(), 10);
-    if (!Number.isFinite(n) || n < 500 || n > 4000) {
-      toast("L0 上限无效", "请输入 500～4000 之间的整数（硬顶 4000）", "warn");
+    const maxL0 = s.kb_budget_customized ? 4000 : 1800;
+    if (!Number.isFinite(n) || n < 200 || n > maxL0) {
+      toast("L0 上限无效", `请输入 200～${maxL0} 之间的整数`, "warn");
       setL0Input(String(l0Cap));
       return;
     }
     setL0Input(String(n));
-    if (n !== s.kb_l0_max_tokens) save({ ...s, kb_l0_max_tokens: n });
+    if (n !== s.kb_l0_max_tokens) {
+      save({
+        ...s,
+        kb_l0_max_tokens: n,
+        kb_budget_customized: n !== 800 || l1Cap !== 400,
+        kb_budget_version: 2,
+      });
+    }
   };
 
   const commitL1 = (raw?: number) => {
     const n = raw ?? Number.parseInt(l1Input.trim(), 10);
-    if (!Number.isFinite(n) || n < 300 || n > 2500) {
-      toast("L1 上限无效", "请输入 300～2500 之间的整数（硬顶 2500）", "warn");
+    const maxL1 = s.kb_budget_customized ? 2500 : 1000;
+    if (!Number.isFinite(n) || n < 100 || n > maxL1) {
+      toast("L1 上限无效", `请输入 100～${maxL1} 之间的整数`, "warn");
       setL1Input(String(l1Cap));
       return;
     }
     setL1Input(String(n));
-    if (n !== s.kb_l1_max_tokens) save({ ...s, kb_l1_max_tokens: n });
+    if (n !== s.kb_l1_max_tokens) {
+      save({
+        ...s,
+        kb_l1_max_tokens: n,
+        kb_budget_customized: l0Cap !== 800 || n !== 400,
+        kb_budget_version: 2,
+      });
+    }
+  };
+
+  const resetTierDefaults = () => {
+    setL0Input("800");
+    setL1Input("400");
+    save({
+      ...s,
+      kb_l0_max_tokens: 800,
+      kb_l1_max_tokens: 400,
+      kb_budget_customized: false,
+      kb_budget_version: 2,
+    });
+    toast("已恢复分级默认预算", "L0 800 / L1 400（按 Agent 分级 × 任务档位动态缩放）", "success");
   };
 
   return (
     <>
-      <Group title="知识库（L0–L3 分层预算注入）" note="首轮自动注入总量严格 ≤ 6,500 tokens，静态前缀顺序稳定以命中 Prompt Cache；参考/接口文档仅注入标题+路径索引，Agent 按需通过只读检索工具拉取。">
+      <Group title="知识库（Agent 三级 × 任务五档分级注入）" note="按 Agent 探索能力与任务档位动态缩放：Tier-A 本地纯仓默认不挂 devpulse_kb MCP，只读定位 L0 归零、小改去重原生 AGENTS.md/CLAUDE.md、红黑榜纳入预算且按相关性过滤。">
         <label className="fr">
-          <div className="fr-t">派活时按预算分层注入知识库<small>L0 派活必读核心全文注入（超限降级指针）；L1 仅给标题+路径+一句话索引（故障复盘与红黑榜永不裁）；低相关不预载</small></div>
+          <div className="fr-t">派活时按分级预算注入知识库<small>常规改码默认 L0 800 / L1 400（首轮总顶 1,200 tok）；只读定位与明确小改自动极简降噪，需要详情时由 Agent 按需直读本地或 L2 工具</small></div>
           <input type="checkbox" className="switch" checked={!s.knowledge_off} onChange={(e) => save({ ...s, knowledge_off: !e.target.checked })} />
         </label>
         {!s.knowledge_off && (
           <>
-            <Row label="L0 必读核心上限" desc="默认 2,500 tokens（硬顶 4,000），超出时自动降级为路径指针供 Agent 按需读取">
+            <Row label="L0 必读核心上限" desc="分级默认 800 tokens（硬顶 1,800；定位 0 / 小改 250 按档缩放，超出自动降级指针）">
               <div className="archive-days">
                 <div className="archive-presets">
                   {L0_PRESETS.map((v) => (
@@ -506,8 +536,8 @@ function Prompt({ s, setS, save }: Edit) {
                     type="number"
                     className="input"
                     aria-label="L0 必读核心 Token 上限"
-                    min={500}
-                    max={4000}
+                    min={200}
+                    max={s.kb_budget_customized ? 4000 : 1800}
                     step={100}
                     value={l0Input}
                     onChange={(e) => setL0Input(e.target.value)}
@@ -518,7 +548,7 @@ function Prompt({ s, setS, save }: Edit) {
                 </div>
               </div>
             </Row>
-            <Row label="L1 索引目录上限" desc="默认 1,500 tokens（硬顶 2,500），故障复盘与已否决红黑榜永不裁剪">
+            <Row label="L1 索引目录上限" desc="分级默认 400 tokens（硬顶 1,000；故障复盘与红黑榜按相关性过滤并封顶 250 tok）">
               <div className="archive-days">
                 <div className="archive-presets">
                   {L1_PRESETS.map((v) => (
@@ -532,8 +562,8 @@ function Prompt({ s, setS, save }: Edit) {
                     type="number"
                     className="input"
                     aria-label="L1 索引目录 Token 上限"
-                    min={300}
-                    max={2500}
+                    min={100}
+                    max={s.kb_budget_customized ? 2500 : 1000}
                     step={100}
                     value={l1Input}
                     onChange={(e) => setL1Input(e.target.value)}
@@ -542,6 +572,11 @@ function Prompt({ s, setS, save }: Edit) {
                   />
                   <span className="muted small">tok</span>
                 </div>
+                {isCustomBudget && (
+                  <button type="button" className="btn small ghost" onClick={resetTierDefaults}>
+                    恢复分级默认
+                  </button>
+                )}
               </div>
             </Row>
           </>

@@ -22,6 +22,8 @@ use crate::knowledge::{self, DEFAULT_L2_READ_MAX_TOKENS, KbOverlay};
 pub const KB_MCP_SERVER_NAME: &str = "devpulse_kb";
 
 pub type ExpandCallback = Arc<dyn Fn(&str, &str, &str, usize) + Send + Sync>;
+/// 审计回调：`(task_id, tool_name, query_or_path, estimated_tokens)`，覆盖 `search_project_docs` / `read_incremental_diff`（INJ-03）。
+pub type ToolCallCallback = Arc<dyn Fn(&str, &str, &str, usize) + Send + Sync>;
 
 struct EndpointHandle {
     url: String,
@@ -41,12 +43,14 @@ struct KbEndpointState {
     local_root: Option<PathBuf>,
     overlays: Vec<KbOverlay>,
     on_expand: Option<ExpandCallback>,
+    on_tool_call: Option<ToolCallCallback>,
 }
 
 /// 管理按任务/会话隔离的回环只读知识库 MCP 端点。
 pub struct KbMcpService {
     endpoints: tokio::sync::Mutex<HashMap<String, EndpointHandle>>,
     on_expand: Mutex<Option<ExpandCallback>>,
+    on_tool_call: Mutex<Option<ToolCallCallback>>,
 }
 
 impl Default for KbMcpService {
@@ -60,11 +64,16 @@ impl KbMcpService {
         Self {
             endpoints: tokio::sync::Mutex::new(HashMap::new()),
             on_expand: Mutex::new(None),
+            on_tool_call: Mutex::new(None),
         }
     }
 
     pub fn set_expand_callback(&self, cb: ExpandCallback) {
         *self.on_expand.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    pub fn set_tool_call_callback(&self, cb: ToolCallCallback) {
+        *self.on_tool_call.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     /// 确保给定任务已挂载只读回环 MCP 端点并返回其 URL。
@@ -96,11 +105,13 @@ impl KbMcpService {
         getrandom::fill(&mut random).ok()?;
         let path = format!("/kb/{}", hex::encode(random));
         let on_expand = self.on_expand.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let on_tool_call = self.on_tool_call.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let state = KbEndpointState {
             task_id: task_id.to_string(),
             local_root,
             overlays,
             on_expand,
+            on_tool_call,
         };
         let app = Router::new().route(&path, post(handle_rpc)).with_state(state);
         let task = tokio::spawn(async move {
@@ -327,11 +338,15 @@ async fn execute_tool(state: &KbEndpointState, name: &str, args: &Value) -> Resu
                 .map(|n| n as usize)
                 .unwrap_or(5)
                 .clamp(1, 10);
+            let query_for_cb = query.clone();
             let res = tokio::task::spawn_blocking(move || {
                 knowledge::search_docs_l2(local_root.as_deref(), &overlays, &query, category.as_deref(), limit)
             })
             .await
             .map_err(|e| format!("检索失败：{e}"))?;
+            if let Some(ref cb) = state.on_tool_call {
+                cb(&state.task_id, "search_project_docs", &query_for_cb, res.estimated_tokens);
+            }
             Ok(res.rendered)
         }
         "read_project_doc" => {
@@ -382,9 +397,26 @@ async fn execute_tool(state: &KbEndpointState, name: &str, args: &Value) -> Resu
                 max_lines: args.get("max_lines").and_then(Value::as_u64).map(|n| n as usize),
                 max_chars: args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize),
             };
+            let target_desc = req
+                .path
+                .clone()
+                .or_else(|| match (&req.base_ref, &req.head_ref) {
+                    (Some(b), Some(h)) => Some(format!("{b}..{h}")),
+                    (Some(b), None) => Some(b.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| if req.stat_only { "stat".into() } else { "working_tree".into() });
             let page = tokio::task::spawn_blocking(move || capsule::read_incremental_diff(&root, &req))
                 .await
                 .map_err(|e| format!("拉取增量 Diff 失败：{e}"))??;
+            if let Some(ref cb) = state.on_tool_call {
+                cb(
+                    &state.task_id,
+                    "read_incremental_diff",
+                    &target_desc,
+                    knowledge::estimate_tokens(&page.rendered),
+                );
+            }
             Ok(page.rendered)
         }
         _ => Err(format!("不支持的只读知识工具：{name}")),
@@ -608,6 +640,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(no_repo_resp["result"]["isError"], true);
+
+        svc.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tool_call_callback_tracks_search_and_incremental_diff() {
+        let dir = std::env::temp_dir().join(format!("dp-kbmcp-cb-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/pay.md"), "# 支付指南\n\n校验签名并幂等。\n").unwrap();
+
+        let calls: Arc<Mutex<Vec<(String, String, String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cb_calls = calls.clone();
+        let svc = KbMcpService::new();
+        svc.set_tool_call_callback(Arc::new(move |tid, tool, target, tok| {
+            cb_calls
+                .lock()
+                .unwrap()
+                .push((tid.to_string(), tool.to_string(), target.to_string(), tok));
+        }));
+        let url = svc.ensure_endpoint("task-cb", Some(dir.clone()), Vec::new()).await.unwrap();
+        let http = reqwest::Client::new();
+        let _resp: Value = http
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "search_project_docs", "arguments": { "query": "幂等" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let logged = calls.lock().unwrap();
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0].0, "task-cb");
+        assert_eq!(logged[0].1, "search_project_docs");
+        assert_eq!(logged[0].2, "幂等");
+        assert!(logged[0].3 > 0);
 
         svc.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

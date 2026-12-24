@@ -8,6 +8,7 @@ import {
   type KbQaContext,
   type KbQaEvent,
   type QaAgentInfo,
+  type QaUsage,
 } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
@@ -30,6 +31,7 @@ interface QaMessage {
   answer: string;
   status: "streaming" | "completed" | "interrupted" | "failed";
   error: string | null;
+  usage?: QaUsage | null;
 }
 
 const REASON_LABEL: Record<string, string> = {
@@ -52,6 +54,7 @@ const MAX_ATTACHMENTS = 20;
 
 let agentsCache: QaAgentInfo[] | null = null;
 const historyByProject = new Map<string, QaMessage[]>();
+const threadByProject = new Map<string, string>();
 
 function loadSavedModel(): ModelChoice {
   try {
@@ -218,6 +221,7 @@ export function KbQaPanel({
         cur.model = ev.model;
         cur.citations = ev.citations;
         cur.totalEntries = ev.total_entries;
+        if (ev.thread_id) threadByProject.set(projectId, ev.thread_id);
         break;
       case "status":
         cur.statusText = ev.text;
@@ -234,6 +238,7 @@ export function KbQaPanel({
         cur.statusText = null;
         cur.status = ev.status === "interrupted" ? "interrupted" : ev.status === "failed" ? "failed" : "completed";
         cur.error = ev.error;
+        cur.usage = ev.usage ?? null;
         break;
     }
     next[idx] = cur;
@@ -525,7 +530,11 @@ export function KbQaPanel({
         selected_paths: selectedPaths,
         manual_paths: manualPaths,
         history,
+        thread_id: agent === "codex" && !isAttachmentEdited ? (threadByProject.get(projectId) ?? null) : null,
       });
+      if (res.thread_id) {
+        threadByProject.set(projectId, res.thread_id);
+      }
       setActiveQaId(res.qa_id);
       setMessages((prev) => {
         let next = prev.map((m) =>
@@ -580,16 +589,19 @@ export function KbQaPanel({
     if (isStreaming) stop();
     setMessages([]);
     historyByProject.delete(projectId);
+    threadByProject.delete(projectId);
   };
 
   const changeAgent = (next: string) => {
     setAgent(next);
     localStorage.setItem("dp.kbQaAgent", next);
+    threadByProject.delete(projectId);
   };
 
   const changeModel = (next: ModelChoice) => {
     setModelChoice(next);
     localStorage.setItem("dp.kbQaModel", JSON.stringify(next));
+    threadByProject.delete(projectId);
   };
 
   const agentOptions = agents.map((a) => ({
@@ -746,6 +758,14 @@ export function KbQaPanel({
                 )}
                 {m.status !== "streaming" && (
                   <div className="kbqa-a-acts">
+                    {m.usage && m.usage.total > 0 && (
+                      <span
+                        className="muted small"
+                        title={`调用 ${m.usage.calls} 次 · 输入 ${m.usage.input.toLocaleString()}（缓存 ${m.usage.cached.toLocaleString()}，非缓存 ${Math.max(0, m.usage.input - m.usage.cached).toLocaleString()}）· 输出 ${m.usage.output.toLocaleString()}`}
+                      >
+                        {m.usage.calls} 次 · 非缓存 {Math.max(0, m.usage.input - m.usage.cached).toLocaleString()} / 共 {m.usage.total.toLocaleString()} tok
+                      </span>
+                    )}
                     {m.answer && (
                       <button
                         className="btn small ghost"

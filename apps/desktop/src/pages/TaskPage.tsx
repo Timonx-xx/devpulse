@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskKbPrefs, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
@@ -90,19 +90,27 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const task = detail.task;
   const lastTurn = detail.turns[detail.turns.length - 1];
 
-  const handleUpdateKbPrefs = async (nextPinned: string[], nextExcluded: string[]) => {
+  const handleUpdateKbPrefs = async (
+    nextPinned: string[],
+    nextExcluded: string[],
+    nextProfile?: TaskProfile | null,
+  ) => {
+    const profileToSave = nextProfile === undefined ? (kbPrefs.task_profile ?? null) : nextProfile;
     try {
-      const saved = await api.taskKbPrefsSet(task.id, nextPinned, nextExcluded);
+      const saved = await api.taskKbPrefsSet(task.id, nextPinned, nextExcluded, profileToSave ?? "auto");
       setKbPrefs(saved);
       if (task.project_id) {
         const nextManifest = await api.kbPlan(task.project_id, lastTurn?.prompt ?? task.title, {
           pinned: saved.pinned,
           excluded: saved.excluded,
           taskId: task.id,
+          agent: session.engine,
+          readOnly: inAnalysisPhase,
+          taskProfile: saved.task_profile ?? "auto",
         });
         setKbPreviewOverride(nextManifest);
       }
-      toast("已更新本任务知识注入", "变更已保存，下一轮对话生效", "success");
+      toast("已更新本任务上下文配置", "变更已保存，下一轮对话生效", "success");
     } catch (e) {
       toastError(e, "更新知识注入偏好失败");
     }
@@ -445,7 +453,7 @@ function TurnView({
   running: boolean;
   kbPrefs: TaskKbPrefs;
   kbPreviewOverride: KnowledgeManifest | null;
-  onChangeKbPrefs?: (pinned: string[], excluded: string[]) => void;
+  onChangeKbPrefs?: (pinned: string[], excluded: string[], nextProfile?: TaskProfile | null) => void;
   onCompact: () => void;
   compacting: boolean;
   live: ReturnType<typeof liveOf>;
@@ -462,7 +470,7 @@ function TurnView({
     const out: L2ExpandedItem[] = [];
     for (const i of items) {
       if (i.kind === "notice" && i.payload?.type === "knowledge_expanded" && i.payload?.path) {
-        out.push({ path: i.payload.path, title: i.payload.title, tokens: i.payload.tokens });
+        out.push({ path: i.payload.path, title: i.payload.title, tokens: i.payload.tokens, source: i.payload.source });
       }
     }
     return out;
@@ -495,6 +503,7 @@ function TurnView({
             onChangeKbPrefs={onChangeKbPrefs}
             onCompact={onCompact}
             compacting={compacting}
+            usage={usage}
           />
         ),
       )}
@@ -631,6 +640,7 @@ function ItemView({
   onChangeKbPrefs,
   onCompact,
   compacting,
+  usage,
 }: {
   item: TurnItem;
   taskId: string;
@@ -643,9 +653,10 @@ function ItemView({
   l2Expanded: L2ExpandedItem[];
   kbPrefs: TaskKbPrefs;
   kbPreviewOverride: KnowledgeManifest | null;
-  onChangeKbPrefs?: (pinned: string[], excluded: string[]) => void;
+  onChangeKbPrefs?: (pinned: string[], excluded: string[], nextProfile?: TaskProfile | null) => void;
   onCompact: () => void;
   compacting: boolean;
+  usage?: TurnUsage;
 }) {
   const p = item.payload;
   switch (item.kind) {
@@ -691,9 +702,21 @@ function ItemView({
               pinned={kbPrefs.pinned}
               excluded={kbPrefs.excluded}
               editable={isLastTurn && !!onChangeKbPrefs}
-              onChangePrefs={onChangeKbPrefs}
+              onChangePrefs={onChangeKbPrefs ? (pin, ex) => onChangeKbPrefs(pin, ex) : undefined}
+              taskProfileOverride={isLastTurn ? (kbPrefs.task_profile ?? null) : null}
+              onChangeProfile={isLastTurn && onChangeKbPrefs ? (prof) => onChangeKbPrefs(kbPrefs.pinned, kbPrefs.excluded, prof) : undefined}
+              turnUsage={usage ?? null}
               hintText={isLastTurn && kbPreviewOverride ? "已更新偏好（下一轮生效）" : undefined}
             />
+          </div>
+        );
+      }
+      if (p.type === "kb_tool_call") {
+        if (hasKbNotice) return null;
+        return (
+          <div className="notice">
+            <Icon name="search" size={13} />
+            <span>L2 知识检索（{p.tool}）：{p.query_or_path}{p.tokens ? `（约 ${p.tokens} tok）` : ""}</span>
           </div>
         );
       }

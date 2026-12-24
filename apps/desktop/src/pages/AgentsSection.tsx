@@ -9,6 +9,7 @@ import {
   type AgentUpgradeResult,
   type AgentVersionInfo,
   type EngineSettings,
+  type ExplorerTier,
 } from "../api";
 import { actions, getState, toast, toastError, useStore } from "../store";
 import { Group, Row } from "../components/Form";
@@ -555,6 +556,7 @@ function EditAgentInline({ item, onSaved }: { item: AgentDiscovery; onSaved: () 
   const [argsText, setArgsText] = useState(item.args.join(" "));
   const [defaultModel, setDefaultModel] = useState<string | null>(item.default_model);
   const [defaultEffort, setDefaultEffort] = useState<string | null>(item.default_effort);
+  const [explorerTier, setExplorerTier] = useState<ExplorerTier>(item.explorer_tier ?? "guided_explorer");
   const [customModelsText, setCustomModelsText] = useState(item.custom_models.join(", "));
   const [saving, setSaving] = useState(false);
 
@@ -568,6 +570,7 @@ function EditAgentInline({ item, onSaved }: { item: AgentDiscovery; onSaved: () 
         builtin: item.builtin,
         enabled: item.enabled,
         driver: item.driver,
+        explorer_tier: explorerTier,
         command: command.trim() || null,
         args: argsText
           .split(/\s+/)
@@ -630,15 +633,28 @@ function EditAgentInline({ item, onSaved }: { item: AgentDiscovery; onSaved: () 
           />
         </div>
       </div>
-      <label className="field">
-        <span>补充自定义模型 ID（逗号分隔，可选）</span>
-        <input
-          className="input"
-          value={customModelsText}
-          onChange={(e) => setCustomModelsText(e.target.value)}
-          placeholder="例如 claude-opus-4-6, gemini-2.5-pro"
-        />
-      </label>
+      <div className="agent-edit-grid">
+        <label className="field">
+          <span>上下文注入分级（ExplorerTier）</span>
+          <select
+            className="input"
+            value={explorerTier}
+            onChange={(e) => setExplorerTier(e.target.value as ExplorerTier)}
+          >
+            <option value="native_explorer">Tier-A 强探索（原生自加载规则 · 极简按需注入）</option>
+            <option value="guided_explorer">Tier-B 弱探索（提供项目地图与 kb_mcp 引导）</option>
+          </select>
+        </label>
+        <label className="field">
+          <span>补充自定义模型 ID（逗号分隔，可选）</span>
+          <input
+            className="input"
+            value={customModelsText}
+            onChange={(e) => setCustomModelsText(e.target.value)}
+            placeholder="例如 claude-opus-4-6, gemini-2.5-pro"
+          />
+        </label>
+      </div>
       <div className="agent-edit-foot">
         <button className="btn small primary" disabled={saving} onClick={submit}>
           {saving ? "保存中…" : "保存配置"}
@@ -652,6 +668,7 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void
   const [name, setName] = useState("");
   const [id, setId] = useState("");
   const [driver, setDriver] = useState<AgentDriver>("acp");
+  const [explorerTier, setExplorerTier] = useState<ExplorerTier>("guided_explorer");
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("acp");
   const [modelsText, setModelsText] = useState("");
@@ -681,6 +698,7 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void
         builtin: false,
         enabled: true,
         driver,
+        explorer_tier: explorerTier,
         command: command.trim(),
         args: argsText
           .split(/\s+/)
@@ -747,6 +765,17 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void
             <input className="input" value={modelsText} onChange={(e) => setModelsText(e.target.value)} placeholder="model-a, model-b" />
           </label>
         </div>
+        <label className="field">
+          <span>上下文注入分级（ExplorerTier）</span>
+          <select
+            className="input"
+            value={explorerTier}
+            onChange={(e) => setExplorerTier(e.target.value as ExplorerTier)}
+          >
+            <option value="guided_explorer">Tier-B 弱探索（默认：提供项目地图与 kb_mcp 引导）</option>
+            <option value="native_explorer">Tier-A 强探索（原生自加载规则 · 极简按需注入）</option>
+          </select>
+        </label>
         <div className="agent-edit-foot">
           <button className="btn small" onClick={onCancel}>取消</button>
           <button className="btn small primary" disabled={saving || !name.trim() || !command.trim()} onClick={submit}>

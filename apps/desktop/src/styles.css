@@ -1264,8 +1264,15 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .turn-kb-wrap { margin: -6px 0 14px; }
 .kb-bill { border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); overflow: hidden; font-size: 12px; }
 .kb-bill.compact { background: color-mix(in srgb, var(--win2) 78%, transparent); }
-.kb-bill-head { width: 100%; border: 0; background: none; padding: 6px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; text-align: left; color: var(--l2); cursor: pointer; }
+.kb-bill-head-row { display: flex; align-items: center; gap: 4px; }
+.kb-bill-head { flex: 1; min-width: 0; border: 0; background: none; padding: 6px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; text-align: left; color: var(--l2); cursor: pointer; }
 .kb-bill-head:hover { background: var(--fill); color: var(--l1); }
+.kb-bill-profile { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; padding: 2px 6px; border-radius: 999px; background: var(--fill2); border: .5px solid var(--sep); font-size: 11px; color: var(--l2); }
+.kb-bill-profile-prefix { color: var(--l3); white-space: nowrap; }
+.kb-bill-profile select { border: 0; background: transparent; color: var(--l1); font-size: 11px; font-weight: 500; cursor: pointer; outline: none; padding-right: 2px; }
+.kb-badge.tier { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-fg); }
+.kb-badge.dedup { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+.kb-bill-meta .ok { color: var(--ok); }
 .kb-bill-title { font-weight: 500; color: var(--l1); }
 .kb-bill-stat b { font-weight: 600; color: var(--l1); font-variant-numeric: tabular-nums; }
 .kb-bill-stat.ok, .kb-bill-stat.ok b { color: var(--ok); }

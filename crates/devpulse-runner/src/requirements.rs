@@ -26,30 +26,13 @@ pub const MAX_IMPORTED_CHARS: usize = 120_000;
 const PROMPT_DOC_MAX_CHARS: usize = 48_000;
 
 pub const DECOMPOSE_SYSTEM_PROMPT: &str = "\
-你是 DevPulse 的需求拆解助手。请将用户导入的需求文档拆解为可执行、可验收、可追溯的标准研发需求条目。\n\
-严格要求：\n\
-1. 严格只读：不得修改、创建或删除项目中的任何文件，也不得执行任何有副作用的命令；如需确认端或模块归属，仅可只读查阅项目目录或知识库。\n\
-2. 禁止臆造原文没有的功能；每条需求必须保留「原文溯源」（摘录原文关键句与章节定位）。\n\
-3. 每条需求必须包含具体、可测试的「验收标准」（acceptance_criteria 数组，每项一条可验证条件）。\n\
-4. 结合项目已识别的端/模块列表给出务实的「建议端」（suggested_end）与「建议模块」（suggested_module）；跨端需求用 ` / ` 分隔。\n\
-5. 最终只输出一个 ```json 代码块，不要附加多余解释文字，JSON 格式严格如下：\n\
+你是 DevPulse 需求拆解助手，严格只读且优先单轮直出 JSON。\n\
+要求：\n\
+1. 禁止写文件或副作用命令；直接依据端映射、目录与架构索引单轮输出完整 JSON，避免多轮读仓重读 PRD。\n\
+2. 禁止臆造；每条保留原文溯源、可测试验收标准及 `suggested_end` / `suggested_module`（跨端用 ` / ` 分隔）。\n\
+3. 仅输出单个 ```json 代码块：\n\
 ```json\n\
-{\n\
-  \"summary\": \"一句话概括本次需求核心目标\",\n\
-  \"items\": [\n\
-    {\n\
-      \"code\": \"REQ-01\",\n\
-      \"title\": \"简洁明确的需求标题（30字以内）\",\n\
-      \"description\": \"关键业务规则、边界条件与实现要点\",\n\
-      \"acceptance_criteria\": [\"验收条件 1\", \"验收条件 2\"],\n\
-      \"source_quote\": \"对应原文摘录（保留关键句）\",\n\
-      \"source_anchor\": \"原文所在章节/标题或位置\",\n\
-      \"suggested_end\": \"后端 / 桌面端\",\n\
-      \"suggested_module\": \"具体模块或目录名\",\n\
-      \"priority\": \"P0 | P1 | P2 | P3\"\n\
-    }\n\
-  ]\n\
-}\n\
+{\"summary\":\"核心目标\",\"items\":[{\"code\":\"REQ-01\",\"title\":\"标题\",\"description\":\"规则与边界\",\"acceptance_criteria\":[\"条件\"],\"source_quote\":\"原文\",\"source_anchor\":\"章节\",\"suggested_end\":\"端\",\"suggested_module\":\"模块\",\"priority\":\"P0|P1|P2|P3\"}]}\n\
 ```";
 
 /// 导入到本机内存的需求文档（未确认前不落库、绝不上传 Hub）。
@@ -332,32 +315,49 @@ pub fn build_decompose_prompt(
     ));
 
     if !ends.is_empty() {
-        out.push_str("\n## 项目已识别的端与路径（供准确填写 suggested_end / suggested_module）\n");
-        for end in ends.iter().take(24) {
-            out.push_str(&format!(
-                "- {}（id={}，路径：{}）\n",
-                end.name,
-                end.id,
-                end.paths.join(", ")
-            ));
+        out.push_str("\n## 项目已识别端与路径\n");
+        let mut used = 0usize;
+        for end in ends.iter().take(16) {
+            let line = format!("- {}（{}：{}）\n", end.name, end.id, end.paths.join(", "));
+            let tok = knowledge::estimate_tokens(&line);
+            if used + tok > 200 && used > 0 {
+                break;
+            }
+            used += tok;
+            out.push_str(&line);
         }
     } else if local_root.is_none() {
-        out.push_str("\n（当前项目为免仓库模式，请根据需求内容和共享知识库建议合理的端与模块，如：前端 / 后端 / 桌面端 / 小程序。）\n");
+        out.push_str("\n（免仓库模式：请结合需求与共享架构索引建议端与模块，如前端/后端/桌面端/小程序。）\n");
     }
 
     if let Some(root) = local_root.filter(|p| p.is_dir()) {
         let dirs = history::list_repo_dirs(root);
         if !dirs.is_empty() {
-            let preview: Vec<&str> = dirs.iter().take(36).map(String::as_str).collect();
-            out.push_str(&format!("\n## 仓库主要目录结构\n{}\n", preview.join("、")));
+            let mut preview = Vec::new();
+            let mut used = 0usize;
+            for d in dirs.iter().take(28) {
+                let tok = knowledge::estimate_tokens(d) + 2;
+                if used + tok > 150 && !preview.is_empty() {
+                    break;
+                }
+                used += tok;
+                preview.push(d.as_str());
+            }
+            out.push_str(&format!("\n## 仓库主要目录\n{}\n", preview.join("、")));
         }
     }
 
-    let kb_entries = knowledge::list_with_overlays(local_root, overlays);
-    if !kb_entries.is_empty() {
-        out.push_str("\n## 项目知识库索引（仅供理解业务模块）\n");
-        for e in kb_entries.iter().take(20) {
-            out.push_str(&format!("- `{}`：{}（{}）\n", e.path, e.title, e.category));
+    // INJ-04：按 PRD 词元筛选 Top-10 架构/契约索引（≤ 250 tok）与精简 overview 模块表（≤ 300 tok），剔除流水/快照
+    let (overview_anchor, kb_index) = knowledge::select_decompose_context(local_root, overlays, &doc.content, 10, 300, 250);
+    if let Some(ov) = overview_anchor {
+        out.push_str("\n## 项目模块概览\n");
+        out.push_str(&ov);
+        out.push('\n');
+    }
+    if !kb_index.is_empty() {
+        out.push_str("\n## 相关架构与契约索引（Top-10）\n");
+        for (path, title, cat) in kb_index {
+            out.push_str(&format!("- `{path}`：{title}（{cat}）\n"));
         }
     }
 
@@ -373,7 +373,7 @@ pub fn build_decompose_prompt(
     out.push_str("```markdown\n");
     out.push_str(&doc_body);
     out.push_str("\n```\n\n");
-    out.push_str("请严格按系统提示词中的 JSON 结构输出拆解结果，只输出单个 ```json 代码块。");
+    out.push_str("请基于上述端映射与索引单轮直接输出完整 ```json 代码块，无需额外读仓或附加解释。");
     out
 }
 
@@ -912,7 +912,56 @@ mod tests {
         assert!(res.items[0].acceptance_criteria.iter().any(|c| c.contains("处理中")));
         assert_eq!(res.items[0].suggested_module, "feishu");
         assert_eq!(res.items[1].code, "REQ-02");
-        assert!(res.items[1].suggested_end.contains("桌面端"));
+        assert_eq!(res.items[1].suggested_end.contains("桌面端"), true);
         assert!(res.items[1].source_quote.contains("合并条目"));
+    }
+
+    #[test]
+    fn decompose_prompt_ranks_top10_arch_contract_and_caps_auxiliary_budget() {
+        let dir = std::env::temp_dir().join(format!("dp-req-prompt-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(dir.join("docs/architecture")).unwrap();
+        std::fs::create_dir_all(dir.join("docs/contracts")).unwrap();
+        std::fs::create_dir_all(dir.join("docs/changes")).unwrap();
+        std::fs::write(dir.join("docs/overview.md"), "# 概览\n\n## 模块\n- 飞书同步模块\n- 结算中心模块\n").unwrap();
+        std::fs::write(
+            dir.join("docs/architecture/feishu-sync.md"),
+            "---\ncategory: architecture\ntags: [飞书, 多维表]\n---\n# 飞书多维表同步架构\n\n核心状态回写。\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("docs/contracts/feishu-webhook.md"),
+            "---\ncategory: contract\ntags: [飞书, 回调]\n---\n# 飞书回调契约\n\n签名校验。\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("docs/changes/2026-12-worklog.md"),
+            "---\ncategory: guide\n---\n# 历史流水\n\n飞书多维表流水记录。\n",
+        )
+        .unwrap();
+        for i in 1..=15 {
+            std::fs::write(
+                dir.join(format!("docs/architecture/other-{i:02}.md")),
+                format!("---\ncategory: architecture\n---\n# 其他架构 {i:02}\n\n常规说明。\n"),
+            )
+            .unwrap();
+        }
+
+        let doc = build_imported_doc(
+            RequirementSourceKind::LocalFile,
+            "飞书多维表状态回写需求",
+            "prd.md",
+            None,
+            "# 飞书多维表状态回写\n\n支持飞书回调与多维表同步。",
+            Vec::new(),
+        )
+        .unwrap();
+        let prompt = build_decompose_prompt("DevPulse", Some(&dir), &[], &[], &doc, None);
+        assert!(prompt.contains("feishu-sync.md"));
+        assert!(prompt.contains("feishu-webhook.md"));
+        assert!(!prompt.contains("2026-12-worklog.md"), "流水文档不得进入需求拆解索引");
+        assert!(prompt.contains("单轮直接输出"));
+        assert!(knowledge::estimate_tokens(DECOMPOSE_SYSTEM_PROMPT) <= 280);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

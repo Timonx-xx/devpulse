@@ -90,6 +90,9 @@ export interface KnowledgeManifestItem {
   full_tokens: number;
   summary: string;
 }
+export type ExplorerTier = "native_explorer" | "guided_explorer" | "repo_free";
+export type TaskProfile = "locate" | "small_edit" | "standard_edit" | "knowledge_qa" | "requirement_split";
+
 export interface KnowledgeManifest {
   total_kb_entries: number;
   l0_count: number;
@@ -108,10 +111,20 @@ export interface KnowledgeManifest {
   skipped_low_relevance: number;
   items: KnowledgeManifestItem[];
   l2_expanded_paths?: string[];
+  agent_tier?: ExplorerTier | string;
+  task_profile?: TaskProfile | string;
+  profile_overridden?: boolean;
+  system_prompt_tokens?: number;
+  mcp_mounted?: string[];
+  mcp_schema_tokens?: number;
+  native_dedup_paths?: string[];
+  native_dedup_saved_tokens?: number;
+  l1_hit_paths?: string[];
 }
 export interface TaskKbPrefs {
   pinned: string[];
   excluded: string[];
+  task_profile?: TaskProfile | null;
 }
 export interface KbQaCitation {
   path: string; title: string; category: string; policy: string; stale: boolean;
@@ -121,14 +134,23 @@ export interface KbQaContext { total_entries: number; citations: KbQaCitation[];
 export interface QaAgentInfo {
   id: string; name: string; available: boolean; binary_path: string | null; detail: string; supports_model: boolean;
 }
+export interface QaUsage {
+  calls: number;
+  input: number;
+  cached: number;
+  output: number;
+  reasoning: number;
+  total: number;
+}
 export interface KbQaStartResult {
   qa_id: string; agent: string; model: string | null; citations: KbQaCitation[]; total_entries: number;
+  thread_id?: string | null;
 }
 export type KbQaEvent =
-  | { type: "started"; qa_id: string; agent: string; model: string | null; citations: KbQaCitation[]; total_entries: number }
+  | { type: "started"; qa_id: string; agent: string; model: string | null; citations: KbQaCitation[]; total_entries: number; thread_id?: string | null }
   | { type: "status"; qa_id: string; text: string }
   | { type: "delta"; qa_id: string; kind: "agent" | "reasoning" | string; delta: string }
-  | { type: "done"; qa_id: string; status: "completed" | "interrupted" | "failed" | string; error: string | null };
+  | { type: "done"; qa_id: string; status: "completed" | "interrupted" | "failed" | string; error: string | null; usage?: QaUsage | null };
 
 /** 任务最新会话与最新回合摘要。 */
 export interface TaskBrief {
@@ -311,6 +333,7 @@ export interface AgentConfig {
   builtin: boolean;
   enabled: boolean;
   driver: AgentDriver;
+  explorer_tier?: ExplorerTier | null;
   command: string | null;
   args: string[];
   default_model: string | null;
@@ -324,6 +347,7 @@ export interface AgentDiscovery {
   vendor: string;
   driver: AgentDriver;
   driver_label: string;
+  explorer_tier?: ExplorerTier;
   builtin: boolean;
   enabled: boolean;
   found: boolean;
@@ -397,6 +421,8 @@ export interface EngineSettings {
   knowledge_off: boolean;
   kb_l0_max_tokens: number;
   kb_l1_max_tokens: number;
+  kb_budget_customized?: boolean;
+  kb_budget_version?: number;
   auto_scaffold_kb: boolean;
   auto_archive_enabled: boolean;
   auto_archive_days: number;
@@ -1174,17 +1200,35 @@ export const api = {
   kbSearch: (id: string, query: string, extraProjectIds?: string[]) =>
     invoke<KbHit[]>("kb_search", { id, query, extraProjectIds: extraProjectIds ?? null }),
   kbMatch: (id: string, prompt: string) => invoke<KbEntry[]>("kb_match", { id, prompt }),
-  kbPlan: (id: string, prompt: string, opts?: { pinned?: string[] | null; excluded?: string[] | null; taskId?: string | null }) =>
+  kbPlan: (
+    id: string,
+    prompt: string,
+    opts?: {
+      pinned?: string[] | null;
+      excluded?: string[] | null;
+      taskId?: string | null;
+      agent?: string | null;
+      readOnly?: boolean;
+      taskProfile?: TaskProfile | "auto" | null;
+      hasRequirementLink?: boolean;
+      isCapsuleRelay?: boolean;
+    },
+  ) =>
     invoke<KnowledgeManifest>("kb_plan", {
       id,
       prompt,
       pinned: opts?.pinned ?? null,
       excluded: opts?.excluded ?? null,
       taskId: opts?.taskId ?? null,
+      agent: opts?.agent ?? null,
+      readOnly: opts?.readOnly ?? null,
+      taskProfile: opts?.taskProfile ?? null,
+      hasRequirementLink: opts?.hasRequirementLink ?? null,
+      isCapsuleRelay: opts?.isCapsuleRelay ?? null,
     }),
   taskKbPrefsGet: (taskId: string) => invoke<TaskKbPrefs>("task_kb_prefs_get", { taskId }),
-  taskKbPrefsSet: (taskId: string, pinned: string[], excluded: string[]) =>
-    invoke<TaskKbPrefs>("task_kb_prefs_set", { taskId, pinned, excluded }),
+  taskKbPrefsSet: (taskId: string, pinned: string[], excluded: string[], taskProfile?: TaskProfile | "auto" | null) =>
+    invoke<TaskKbPrefs>("task_kb_prefs_set", { taskId, pinned, excluded, taskProfile: taskProfile ?? null }),
   kbCreate: (id: string, m: { category: string; title: string; tags: string[]; covers: string[]; target_root?: string | null }) =>
     invoke<string>("kb_create", { id, category: m.category, title: m.title, tags: m.tags, covers: m.covers, targetRoot: m.target_root ?? null }),
   kbSave: (id: string, path: string, content: string, expected: string) => invoke<void>("kb_save", { id, path, content, expected }),
@@ -1198,6 +1242,7 @@ export const api = {
     question: string; focus_path?: string | null;
     selected_paths?: string[] | null; manual_paths?: string[];
     history?: { question: string; answer: string }[];
+    thread_id?: string | null;
   }) => invoke<KbQaStartResult>("kb_qa_ask", { req }),
   kbQaStop: (qaId: string) => invoke<void>("kb_qa_stop", { qaId }),
   projectHistoryEnds: (id: string) => invoke<HistoryEndsConfig>("project_history_ends", { id }),
@@ -1244,7 +1289,7 @@ export const api = {
     attachments: string[] = [],
     model?: string | null,
     effort?: string | null,
-    opts?: { read_only?: boolean; pinned_kb?: string[]; excluded_kb?: string[] },
+    opts?: { read_only?: boolean; pinned_kb?: string[]; excluded_kb?: string[]; task_profile?: TaskProfile | null },
   ) =>
     invoke<TaskDetail>("create_task", {
       input,
@@ -1255,13 +1300,14 @@ export const api = {
       readOnly: opts?.read_only ?? null,
       pinnedKb: opts?.pinned_kb ?? null,
       excludedKb: opts?.excluded_kb ?? null,
+      taskProfile: opts?.task_profile ?? null,
     }),
   dispatch: (
     taskId: string,
     text: string,
     intent?: string,
     attachments: string[] = [],
-    opts?: { agent?: string | null; model?: string | null; effort?: string | null; read_only?: boolean; pinned_kb?: string[]; excluded_kb?: string[] },
+    opts?: { agent?: string | null; model?: string | null; effort?: string | null; read_only?: boolean; pinned_kb?: string[]; excluded_kb?: string[]; task_profile?: TaskProfile | null },
   ) =>
     invoke<Turn>("dispatch", {
       taskId,
@@ -1275,6 +1321,7 @@ export const api = {
         read_only: opts?.read_only ?? false,
         pinned_kb: opts?.pinned_kb ?? [],
         excluded_kb: opts?.excluded_kb ?? [],
+        task_profile: opts?.task_profile ?? null,
       },
     }),
   taskConfirmExecute: (taskId: string, prompt?: string | null) =>

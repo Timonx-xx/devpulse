@@ -714,8 +714,9 @@ async fn kb_match(st: State<'_, AppState>, id: String, prompt: String) -> CmdRes
         .map_err(err)?
 }
 
-/// 预览 L0–L1 分层预算注入计划与上下文账单（带了多少篇 / 约多少 token / 较全量省 % / 支持手动增删）。
+/// 预览 L0–L1 分层预算注入计划与全口径上下文账单（命中 AgentTier × TaskProfile、指令/MCP 估算、原生去重节省、支持手动增删与改档）。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn kb_plan(
     st: State<'_, AppState>,
     id: String,
@@ -723,6 +724,11 @@ async fn kb_plan(
     pinned: Option<Vec<String>>,
     excluded: Option<Vec<String>>,
     task_id: Option<String>,
+    agent: Option<String>,
+    read_only: Option<bool>,
+    task_profile: Option<String>,
+    has_requirement_link: Option<bool>,
+    is_capsule_relay: Option<bool>,
 ) -> CmdResult<knowledge::KnowledgeManifest> {
     let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &[])?;
     let budget = st.engine.knowledge_budget();
@@ -732,12 +738,74 @@ async fn kb_plan(
         .unwrap_or_default();
     let pinned_list = pinned.unwrap_or(prefs.pinned);
     let excluded_list = excluded.unwrap_or(prefs.excluded);
+
+    let agent_id = agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .or_else(|| st.engine.settings().default_agent)
+        .unwrap_or_else(|| "codex".to_string());
+    let agent_tier = {
+        let s = store(&st);
+        agents::resolve_config(&s, &agent_id)
+            .map(|c| c.effective_explorer_tier())
+            .unwrap_or_else(|| agents::default_explorer_tier(&agent_id))
+    };
+    let effective_tier = if local_root.is_none() {
+        agents::ExplorerTier::RepoFree
+    } else {
+        agent_tier
+    };
+    let ro = read_only.unwrap_or(false);
+    let is_capsule = is_capsule_relay.unwrap_or(false);
+    let has_req = has_requirement_link.unwrap_or_else(|| {
+        task_id
+            .as_deref()
+            .and_then(|tid| store(&st).get_task_requirement(tid).ok().flatten())
+            .is_some()
+    });
+    let profile_override = match task_profile.as_deref() {
+        Some("auto") | Some("") => None,
+        Some(other) => knowledge::TaskProfile::parse(other),
+        None => prefs.task_profile,
+    };
+    let kb_mcp_mounted = devpulse_runner::engine::should_mount_kb_mcp(
+        effective_tier,
+        local_root.is_some(),
+        !overlays.is_empty(),
+        is_capsule,
+    );
+    let mut mcp_mounted = Vec::new();
+    if kb_mcp_mounted {
+        mcp_mounted.push(devpulse_runner::kb_mcp::KB_MCP_SERVER_NAME.to_string());
+    }
+    let phase_tok = if ro {
+        knowledge::estimate_tokens(&devpulse_runner::guardrail::format_read_only_phase_prompt())
+    } else {
+        0
+    };
+    let system_prompt_tokens =
+        knowledge::estimate_tokens(&st.engine.instructions_for(Some(&id))) + phase_tok;
+
+    let inj_ctx = knowledge::InjectionContext {
+        agent_id,
+        agent_tier: effective_tier,
+        read_only: ro,
+        profile_override,
+        has_requirement_link: has_req,
+        is_capsule_relay: is_capsule,
+        kb_mcp_mounted,
+        mcp_mounted,
+        system_prompt_tokens,
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        let plan = knowledge::build_layered_plan(
+        let plan = knowledge::build_layered_plan_with_context(
             local_root.as_deref(),
             &overlays,
             &prompt,
             budget,
+            &inj_ctx,
             &pinned_list,
             &excluded_list,
             &std::collections::HashSet::new(),
@@ -759,8 +827,17 @@ fn task_kb_prefs_set(
     task_id: String,
     pinned: Vec<String>,
     excluded: Vec<String>,
+    task_profile: Option<String>,
 ) -> CmdResult<devpulse_runner::engine::TaskKbPrefs> {
-    let prefs = devpulse_runner::engine::TaskKbPrefs { pinned, excluded };
+    let parsed_profile = task_profile
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "auto")
+        .and_then(knowledge::TaskProfile::parse);
+    let prefs = devpulse_runner::engine::TaskKbPrefs {
+        pinned,
+        excluded,
+        task_profile: parsed_profile,
+    };
     st.engine.task_kb_prefs_set(&task_id, &prefs).map_err(err)?;
     Ok(prefs)
 }
@@ -812,6 +889,8 @@ struct KbQaAskReq {
     manual_paths: Vec<String>,
     #[serde(default)]
     history: Vec<kb_qa::QaHistoryTurn>,
+    #[serde(default)]
+    thread_id: Option<String>,
 }
 
 #[tauri::command]
@@ -834,7 +913,7 @@ async fn kb_qa_preview(
             &overlays,
             &question,
             focus_path.as_deref(),
-            8,
+            knowledge::QA_AUTO_ATTACH_LIMIT,
         ))
     })
     .await
@@ -868,6 +947,7 @@ async fn kb_qa_ask(
                 selected_paths: req.selected_paths,
                 manual_paths: req.manual_paths,
                 history: req.history,
+                thread_id: req.thread_id,
             },
             emit,
         )
@@ -1246,8 +1326,13 @@ async fn create_task(
     read_only: Option<bool>,
     pinned_kb: Option<Vec<String>>,
     excluded_kb: Option<Vec<String>>,
+    task_profile: Option<String>,
 ) -> CmdResult<TaskDetail> {
     let agent = input.engine.clone();
+    let parsed_profile = task_profile
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "auto")
+        .and_then(knowledge::TaskProfile::parse);
     st.engine
         .create_task(
             input,
@@ -1261,6 +1346,7 @@ async fn create_task(
                 read_only: read_only.unwrap_or(false),
                 pinned_kb,
                 excluded_kb,
+                task_profile: parsed_profile,
             },
         )
         .await
