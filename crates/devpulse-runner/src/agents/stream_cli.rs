@@ -758,13 +758,17 @@ mod tests {
             extra_env: vec![],
         };
         let handle = tokio::spawn(async move { run_turn(req, rx, |_| {}).await });
-        for _ in 0..50 {
-            if pid_file.exists() {
-                break;
+        let mut gpid = String::new();
+        for _ in 0..100 {
+            if let Ok(content) = std::fs::read_to_string(&pid_file) {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    gpid = trimmed.to_string();
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let gpid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
         assert!(!gpid.is_empty());
         let _ = tx.send(());
         let outcome = handle.await.unwrap();
