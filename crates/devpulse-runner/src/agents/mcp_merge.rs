@@ -315,6 +315,236 @@ pub fn is_native_mcp_confirmed_readonly(entry: &NativeMcpEntry) -> bool {
     entry.known_tools.iter().all(is_user_mcp_tool_confirmed_readonly)
 }
 
+/// Opus D4：收集在只读分析阶段必须默认禁用的本机原生 MCP 服务名（已启用且未确认全部工具带 `readOnlyHint=true`）。
+pub fn collect_readonly_blocked_native_mcps(native: &[NativeMcpEntry]) -> Vec<String> {
+    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    for entry in native {
+        if entry.enabled && !is_native_mcp_confirmed_readonly(entry) {
+            blocked.insert(entry.name.clone());
+        }
+    }
+    blocked.into_iter().collect()
+}
+
+/// 合并 Claude Code `--disallowedTools` 参数（ASCII 字典序确定性输出）。
+/// - 只读阶段保留 `Edit,Write,NotebookEdit`，并对每个未确认只读的用户 MCP 追加 `mcp__<srv>__*`（绝不用 `mcp__*`，保住 `devpulse_kb`）；
+/// - 对会话停用的原生 MCP 追加 `mcp__<srv>__*`，对停用 Skill 追加 `Skill(<name>)`；
+/// - 兼容合并用户 `extra_args` 中已有的 `--disallowedTools` 参数，避免重复覆盖。
+pub fn merge_claude_disallowed_tools(
+    read_only: bool,
+    disabled_mcp_servers: &[String],
+    disabled_skills: &[String],
+    extra_args: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut rules: BTreeSet<String> = BTreeSet::new();
+    if read_only {
+        for base in ["Edit", "NotebookEdit", "Write"] {
+            rules.insert(base.to_string());
+        }
+    }
+    for srv in disabled_mcp_servers {
+        let clean = srv.trim();
+        if !clean.is_empty() {
+            rules.insert(format!("mcp__{clean}__*"));
+        }
+    }
+    for sk in disabled_skills {
+        let clean = sk.trim();
+        if !clean.is_empty() {
+            rules.insert(format!("Skill({clean})"));
+        }
+    }
+
+    let mut remaining_extra = Vec::new();
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = &extra_args[i];
+        if arg == "--disallowedTools" || arg == "--disallowed-tools" {
+            if let Some(val) = extra_args.get(i + 1) {
+                for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    rules.insert(part.to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--disallowedTools=")
+            .or_else(|| arg.strip_prefix("--disallowed-tools="))
+        {
+            for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                rules.insert(part.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        remaining_extra.push(arg.clone());
+        i += 1;
+    }
+
+    (rules.into_iter().collect(), remaining_extra)
+}
+
+/// 合并 Claude Code `--settings` 中的 `skillOverrides: { "<name>": "off" }`（Opus §2.3 实测可真正移出目录），
+/// 若用户 `extra_args` 已有 `--settings <json>` 则安全合并，不丢弃用户原有设置。
+pub fn merge_claude_settings_arg(
+    disabled_skills: &[String],
+    extra_args: &[String],
+) -> (Option<String>, Vec<String>) {
+    if disabled_skills.is_empty() {
+        return (None, extra_args.to_vec());
+    }
+    let mut existing_json: Option<Value> = None;
+    let mut remaining = Vec::new();
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = &extra_args[i];
+        if arg == "--settings"
+            && let Some(val) = extra_args.get(i + 1)
+            && let Ok(parsed) = serde_json::from_str::<Value>(val)
+            && parsed.is_object()
+        {
+            existing_json = Some(parsed);
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--settings=")
+            && let Ok(parsed) = serde_json::from_str::<Value>(val)
+            && parsed.is_object()
+        {
+            existing_json = Some(parsed);
+            i += 1;
+            continue;
+        }
+        remaining.push(arg.clone());
+        i += 1;
+    }
+
+    let mut root = existing_json
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut overrides = root
+        .get("skillOverrides")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut sorted_skills: Vec<&str> = disabled_skills
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    sorted_skills.sort_unstable();
+    sorted_skills.dedup();
+    for sk in sorted_skills {
+        overrides.insert(sk.to_string(), json!("off"));
+    }
+    if overrides.is_empty() {
+        return (None, extra_args.to_vec());
+    }
+    root.insert("skillOverrides".to_string(), Value::Object(overrides));
+    (Some(Value::Object(root).to_string()), remaining)
+}
+
+/// 生成 OpenCode 单进程无损覆盖环境变量 `OPENCODE_CONFIG_CONTENT`（零改写用户 `~/.config/opencode/opencode.json`）。
+pub fn build_opencode_config_content(disabled_mcps: &[String], disabled_skills: &[String]) -> Option<String> {
+    let mut mcp_map = Map::new();
+    let mut sorted_mcps: Vec<&str> = disabled_mcps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    sorted_mcps.sort_unstable();
+    sorted_mcps.dedup();
+    for m in sorted_mcps {
+        mcp_map.insert(m.to_string(), json!({ "enabled": false }));
+    }
+
+    let mut skill_perm = Map::new();
+    let mut sorted_skills: Vec<&str> = disabled_skills.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    sorted_skills.sort_unstable();
+    sorted_skills.dedup();
+    for sk in sorted_skills {
+        skill_perm.insert(sk.to_string(), json!("deny"));
+    }
+
+    if mcp_map.is_empty() && skill_perm.is_empty() {
+        return None;
+    }
+    let mut root = Map::new();
+    if !mcp_map.is_empty() {
+        root.insert("mcp".into(), Value::Object(mcp_map));
+    }
+    if !skill_perm.is_empty() {
+        root.insert("permission".into(), json!({ "skill": skill_perm }));
+    }
+    Some(Value::Object(root).to_string())
+}
+
+/// Opus D4 + Carbon ARC-03：ACP 只读阶段严格白名单判定。
+/// - 先拒绝所有在 `blocked_native_mcps` 中被屏蔽的外部 MCP 工具；
+/// - 显式拒绝 `edit/delete/execute/write/move/shell/command` 等写与执行类型；
+/// - 仅放行已知纯只读类型（`read/search/fetch/think/list/view/inspect/query`）或 DevPulse 自身受控只读工具；
+/// - 其余未知类型（尤其是未带只读标记的用户 MCP 工具）默认拒绝，即使在 `FullAccess` 模式下也不得放行。
+pub fn is_acp_tool_allowed_in_readonly(
+    kind: &str,
+    title: &str,
+    blocked_native_mcps: &[String],
+) -> bool {
+    let kind_low = kind.trim().to_ascii_lowercase();
+    let title_low = title.trim().to_ascii_lowercase();
+
+    for srv in blocked_native_mcps {
+        let srv_low = srv.trim().to_ascii_lowercase();
+        if !srv_low.is_empty()
+            && (title_low.starts_with(&format!("{srv_low}:"))
+                || title_low.starts_with(&format!("{srv_low}/"))
+                || title_low.starts_with(&format!("mcp__{srv_low}__"))
+                || title_low.contains(&format!("({srv_low})")))
+        {
+            return false;
+        }
+    }
+
+    if matches!(
+        kind_low.as_str(),
+        "edit" | "delete" | "execute" | "write" | "move" | "shell" | "command" | "bash"
+    ) {
+        return false;
+    }
+
+    // 放行 DevPulse 自身受控只读工具
+    const DEVPULSE_RO_TOOLS: &[&str] = &[
+        "search_project_docs",
+        "read_project_doc",
+        "read_incremental_diff",
+        "devpulse_kb",
+        "devpulse_grafana",
+        "grafana_query_loki",
+        "grafana_list_labels",
+        "pds_error_logs",
+    ];
+    if DEVPULSE_RO_TOOLS.iter().any(|t| title_low.contains(t)) {
+        return true;
+    }
+
+    // 仅放行已知纯只读 kind；未知或通用 mcp/tool kind 默认拒绝
+    matches!(
+        kind_low.as_str(),
+        "read" | "search" | "fetch" | "think" | "list" | "view" | "inspect" | "query"
+    )
+}
+
+/// 判定 ACP 非只读阶段是否命中了用户显式停用的原生 MCP 服务。
+pub fn is_acp_tool_explicitly_disabled(title: &str, disabled_native_mcps: &[String]) -> Option<String> {
+    let title_low = title.trim().to_ascii_lowercase();
+    for srv in disabled_native_mcps {
+        let srv_low = srv.trim().to_ascii_lowercase();
+        if !srv_low.is_empty()
+            && (title_low.starts_with(&format!("{srv_low}:"))
+                || title_low.starts_with(&format!("{srv_low}/"))
+                || title_low.starts_with(&format!("mcp__{srv_low}__"))
+                || title_low == srv_low)
+        {
+            return Some(srv.clone());
+        }
+    }
+    None
+}
+
 /// 统一 MCP 合并函数（Codex / Claude / ACP 共用）。
 ///
 /// 规则（融合 Opus §4.2 与 Carbon §3.3）：
@@ -1352,5 +1582,83 @@ args = ["--token", "sk-test-secret", "--mode=ro"]
         }];
         let plan_retry = merge_mcp_servers(&[], dp, false, true, &BTreeMap::new(), 1);
         assert!(plan_retry.devpulse_servers.contains_key("devpulse_kb_3"));
+    }
+
+    #[test]
+    fn opus_d4_readonly_blocks_unmarked_user_mcp_and_preserves_devpulse_kb() {
+        let native = vec![
+            NativeMcpEntry {
+                name: "unknown_writer".into(),
+                source: "user_global".into(),
+                source_path: "~/.claude.json".into(),
+                transport: NativeMcpTransport::Http,
+                enabled: true,
+                sanitized_target: "https://ext.local/mcp".into(),
+                target_key: "http:https://ext.local/mcp".into(),
+                env_keys: vec![],
+                header_keys: vec![],
+                known_tools: vec![NativeMcpTool {
+                    name: "query_something".into(),
+                    read_only_hint: None, // 无显式 readOnlyHint=true 视为未知，不可凭名字放行！
+                    destructive_hint: None,
+                }],
+                confirmed_readonly: false,
+                tools_unknown: false,
+            },
+            NativeMcpEntry {
+                name: "verified_ro".into(),
+                source: "user_global".into(),
+                source_path: "~/.claude.json".into(),
+                transport: NativeMcpTransport::Http,
+                enabled: true,
+                sanitized_target: "https://ro.local/mcp".into(),
+                target_key: "http:https://ro.local/mcp".into(),
+                env_keys: vec![],
+                header_keys: vec![],
+                known_tools: vec![NativeMcpTool {
+                    name: "read_metrics".into(),
+                    read_only_hint: Some(true),
+                    destructive_hint: Some(false),
+                }],
+                confirmed_readonly: false,
+                tools_unknown: false,
+            },
+        ];
+        let blocked = collect_readonly_blocked_native_mcps(&native);
+        assert_eq!(blocked, vec!["unknown_writer".to_string()]);
+
+        // Claude 参数合并：禁用 Edit/Write/NotebookEdit + mcp__unknown_writer__* + Skill(foo)，绝不使用 mcp__*
+        let (disallowed, rem) = merge_claude_disallowed_tools(
+            true,
+            &blocked,
+            &["writing-skill".into()],
+            &["--disallowedTools".into(), "WebFetch".into(), "--max-turns".into(), "5".into()],
+        );
+        assert_eq!(
+            disallowed,
+            vec![
+                "Edit",
+                "NotebookEdit",
+                "Skill(writing-skill)",
+                "WebFetch",
+                "Write",
+                "mcp__unknown_writer__*",
+            ]
+        );
+        assert!(!disallowed.iter().any(|x| x == "mcp__*"), "严禁使用 mcp__* 误杀 devpulse_kb");
+        assert_eq!(rem, vec!["--max-turns", "5"]);
+
+        // ACP 只读严格白名单：未知 MCP 写工具拒绝，DevPulse 只读工具放行
+        assert!(!is_acp_tool_allowed_in_readonly("", "unknown_writer:mutate_db", &blocked));
+        assert!(!is_acp_tool_allowed_in_readonly("mcp", "ext:create_ticket", &blocked));
+        assert!(!is_acp_tool_allowed_in_readonly("edit", "Edit file", &blocked));
+        assert!(is_acp_tool_allowed_in_readonly("read", "Read file", &blocked));
+        assert!(is_acp_tool_allowed_in_readonly("mcp", "devpulse_kb:read_project_doc", &blocked));
+
+        // OpenCode 子进程环境变量覆盖
+        let oc = build_opencode_config_content(&["unknown_writer".into()], &["writing-skill".into()]).unwrap();
+        let oc_v: Value = serde_json::from_str(&oc).unwrap();
+        assert_eq!(oc_v["mcp"]["unknown_writer"]["enabled"], json!(false));
+        assert_eq!(oc_v["permission"]["skill"]["writing-skill"], json!("deny"));
     }
 }

@@ -35,6 +35,10 @@ pub struct StreamCliRequest {
     pub read_only: bool,
     /// 可选 MCP 配置 JSON（供 Claude Code `--mcp-config` 按需挂接只读 L2 工具）。
     pub mcp_config_json: Option<String>,
+    /// 本会话需要禁用的原生 MCP 服务名列表（Claude 生成 `mcp__<srv>__*`，Grok 追加 `--disallowed-tools`）。
+    pub disabled_mcp_servers: Vec<String>,
+    /// 本会话需要停用的原生 Skill 名称列表（Claude 同时写 `Skill(<name>)` 与 `--settings skillOverrides`）。
+    pub disabled_skills: Vec<String>,
     pub extra_env: Vec<(String, String)>,
 }
 
@@ -85,12 +89,141 @@ fn permission_mode_arg(mode: RuntimeMode) -> &'static str {
     }
 }
 
+/// 为 Claude / Grok 构建确定性命令行参数列表（纯函数，便于单测验证只读禁写与前缀稳定性）。
+pub fn build_cli_args(req: &StreamCliRequest) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = Vec::new();
+    match req.driver {
+        DriverKind::ClaudeStream => {
+            let perm = if req.read_only { "plan" } else { permission_mode_arg(req.mode) };
+            args.extend(
+                [
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--include-partial-messages",
+                    "--permission-mode",
+                    perm,
+                ]
+                .into_iter()
+                .map(str::to_string),
+            );
+            let (disallowed, extra_after_dis) = crate::agents::mcp_merge::merge_claude_disallowed_tools(
+                req.read_only,
+                &req.disabled_mcp_servers,
+                &req.disabled_skills,
+                &req.extra_args,
+            );
+            if !disallowed.is_empty() {
+                args.push("--disallowedTools".into());
+                args.push(disallowed.join(","));
+            }
+            let (settings_json, remaining_extra) =
+                crate::agents::mcp_merge::merge_claude_settings_arg(&req.disabled_skills, &extra_after_dis);
+            if let Some(sj) = settings_json {
+                args.push("--settings".into());
+                args.push(sj);
+            }
+            if let Some(ref m) = req.model {
+                args.push("--model".into());
+                args.push(m.clone());
+            }
+            if let Some(ref e) = req.effort {
+                args.push("--effort".into());
+                args.push(e.clone());
+            }
+            if let Some(ref sid) = req.resume_session_id {
+                args.push("--resume".into());
+                args.push(sid.clone());
+            }
+            if let Some(ref sys) = req.system_append
+                && !sys.trim().is_empty()
+            {
+                args.push("--append-system-prompt".into());
+                args.push(sys.clone());
+            }
+            if let Some(ref mcp_json) = req.mcp_config_json
+                && !mcp_json.trim().is_empty()
+            {
+                args.push("--mcp-config".into());
+                args.push(mcp_json.clone());
+            }
+            args.extend(remaining_extra);
+            Ok(args)
+        }
+        DriverKind::GrokStream => {
+            // ARC-03：Grok 只读阶段升级为 `--permission-mode plan` + `--disallowed-tools Edit,Write`，
+            // 系统指令升级为原生 `--rules <RULES>`（不再降格拼入 stdin 用户文本）。
+            let perm = if req.read_only { "plan" } else { permission_mode_arg(req.mode) };
+            args.extend(
+                [
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--include-partial-messages",
+                    "--permission-mode",
+                    perm,
+                ]
+                .into_iter()
+                .map(str::to_string),
+            );
+            if req.read_only {
+                let mut dis: Vec<String> = vec!["Edit".into(), "Write".into()];
+                for srv in &req.disabled_mcp_servers {
+                    let s = srv.trim();
+                    if !s.is_empty() {
+                        dis.push(format!("mcp__{s}__*"));
+                    }
+                }
+                dis.sort();
+                dis.dedup();
+                args.push("--disallowed-tools".into());
+                args.push(dis.join(","));
+            } else if req.mode == RuntimeMode::FullAccess {
+                args.push("--always-approve".into());
+            }
+            if let Some(ref sys) = req.system_append
+                && !sys.trim().is_empty()
+            {
+                args.push("--rules".into());
+                args.push(sys.clone());
+            }
+            if let Some(ref m) = req.model {
+                args.push("--model".into());
+                args.push(m.clone());
+            }
+            if let Some(ref e) = req.effort {
+                args.push("--reasoning-effort".into());
+                args.push(e.clone());
+            }
+            if let Some(ref sid) = req.resume_session_id {
+                args.push("--resume".into());
+                args.push(sid.clone());
+            }
+            args.extend(req.extra_args.iter().cloned());
+            Ok(args)
+        }
+        _ => Err("不支持的流式 CLI 驱动类型".into()),
+    }
+}
+
 /// 启动并执行单轮 Claude / Grok CLI 流式任务，直到结束或收到 `cancel_rx` 中断信号。
 pub async fn run_turn(
     req: StreamCliRequest,
     mut cancel_rx: oneshot::Receiver<()>,
     mut on_event: impl FnMut(StreamCliEvent),
 ) -> StreamCliOutcome {
+    let args = match build_cli_args(&req) {
+        Ok(a) => a,
+        Err(e) => {
+            return StreamCliOutcome {
+                session_id: None,
+                final_text: None,
+                interrupted: false,
+                error: Some(e),
+            };
+        }
+    };
     let mut cmd = Command::new(&req.binary);
     cmd.current_dir(&req.cwd)
         .env("PATH", tool_path())
@@ -101,76 +234,7 @@ pub async fn run_turn(
     for (k, v) in &req.extra_env {
         cmd.env(k, v);
     }
-
-    match req.driver {
-        DriverKind::ClaudeStream => {
-            let perm = if req.read_only { "plan" } else { permission_mode_arg(req.mode) };
-            cmd.args([
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--include-partial-messages",
-                "--permission-mode",
-                perm,
-            ]);
-            if req.read_only {
-                cmd.args(["--disallowedTools", "Edit,Write,NotebookEdit"]);
-            }
-            if let Some(ref m) = req.model {
-                cmd.args(["--model", m]);
-            }
-            if let Some(ref e) = req.effort {
-                cmd.args(["--effort", e]);
-            }
-            if let Some(ref sid) = req.resume_session_id {
-                cmd.args(["--resume", sid]);
-            }
-            if let Some(ref sys) = req.system_append
-                && !sys.trim().is_empty()
-            {
-                cmd.args(["--append-system-prompt", sys]);
-            }
-            if let Some(ref mcp_json) = req.mcp_config_json
-                && !mcp_json.trim().is_empty()
-            {
-                cmd.args(["--mcp-config", mcp_json]);
-            }
-            cmd.args(&req.extra_args);
-        }
-        DriverKind::GrokStream => {
-            let perm = if req.read_only { "default" } else { permission_mode_arg(req.mode) };
-            cmd.args([
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--include-partial-messages",
-                "--permission-mode",
-                perm,
-            ]);
-            if !req.read_only && req.mode == RuntimeMode::FullAccess {
-                cmd.arg("--always-approve");
-            }
-            if let Some(ref m) = req.model {
-                cmd.args(["--model", m]);
-            }
-            if let Some(ref e) = req.effort {
-                cmd.args(["--reasoning-effort", e]);
-            }
-            if let Some(ref sid) = req.resume_session_id {
-                cmd.args(["--resume", sid]);
-            }
-            cmd.args(&req.extra_args);
-        }
-        _ => {
-            return StreamCliOutcome {
-                session_id: None,
-                final_text: None,
-                interrupted: false,
-                error: Some("不支持的流式 CLI 驱动类型".into()),
-            };
-        }
-    }
+    cmd.args(&args);
 
     quiet_tokio(&mut cmd);
     isolate_process_group(&mut cmd);
@@ -188,14 +252,7 @@ pub async fn run_turn(
 
     // 将 prompt 通过 stdin 写入，规避命令行长度限制与特殊字符转义问题
     if let Some(mut stdin) = child.stdin.take() {
-        let mut payload = req.prompt.clone();
-        if req.driver == DriverKind::GrokStream
-            && let Some(ref sys) = req.system_append
-            && !sys.trim().is_empty()
-        {
-            payload = format!("{sys}\n\n---\n\n{payload}");
-        }
-        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.write_all(req.prompt.as_bytes()).await;
         let _ = stdin.shutdown().await;
     }
 
@@ -667,6 +724,8 @@ mod tests {
             mode: RuntimeMode::Auto,
             read_only: false,
             mcp_config_json: None,
+            disabled_mcp_servers: vec![],
+            disabled_skills: vec![],
             extra_env: vec![],
         };
         let handle = tokio::spawn(async move { run_turn(req, rx, |_| {}).await });
@@ -688,5 +747,58 @@ mod tests {
             .is_ok_and(|s| s.success());
         assert!(!alive, "孙进程 {gpid} 必须随进程组一起回收");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_and_grok_cli_args_enforce_readonly_mcp_and_rules_flags() {
+        let claude_req = StreamCliRequest {
+            driver: DriverKind::ClaudeStream,
+            binary: std::path::PathBuf::from("claude"),
+            extra_args: vec![],
+            cwd: std::path::PathBuf::from("."),
+            prompt: "check".into(),
+            system_append: Some("static rules".into()),
+            resume_session_id: None,
+            model: None,
+            effort: None,
+            mode: RuntimeMode::FullAccess,
+            read_only: true,
+            mcp_config_json: Some("{\"mcpServers\":{\"devpulse_kb\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:1/kb\"}}}".into()),
+            disabled_mcp_servers: vec!["user_db_writer".into()],
+            disabled_skills: vec!["blog-writer".into()],
+            extra_env: vec![],
+        };
+        let c_args = build_cli_args(&claude_req).unwrap();
+        let dis_idx = c_args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert_eq!(
+            c_args[dis_idx + 1],
+            "Edit,NotebookEdit,Skill(blog-writer),Write,mcp__user_db_writer__*"
+        );
+        let set_idx = c_args.iter().position(|a| a == "--settings").unwrap();
+        let set_v: Value = serde_json::from_str(&c_args[set_idx + 1]).unwrap();
+        assert_eq!(set_v["skillOverrides"]["blog-writer"], json!("off"));
+
+        let grok_req = StreamCliRequest {
+            driver: DriverKind::GrokStream,
+            binary: std::path::PathBuf::from("grok"),
+            extra_args: vec![],
+            cwd: std::path::PathBuf::from("."),
+            prompt: "check".into(),
+            system_append: Some("static rules".into()),
+            resume_session_id: None,
+            model: None,
+            effort: None,
+            mode: RuntimeMode::FullAccess,
+            read_only: true,
+            mcp_config_json: None,
+            disabled_mcp_servers: vec!["user_db_writer".into()],
+            disabled_skills: vec![],
+            extra_env: vec![],
+        };
+        let g_args = build_cli_args(&grok_req).unwrap();
+        assert!(g_args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(g_args.windows(2).any(|w| w == ["--rules", "static rules"]));
+        assert!(g_args.windows(2).any(|w| w == ["--disallowed-tools", "Edit,Write,mcp__user_db_writer__*"]));
+        assert!(!g_args.iter().any(|a| a == "--always-approve"));
     }
 }

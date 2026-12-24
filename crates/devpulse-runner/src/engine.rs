@@ -364,6 +364,10 @@ struct AcpSessionHandle {
     connectors_fp: Option<String>,
     agent_env_fp: String,
     connectors_mounted: Vec<String>,
+    /// 本机未确认只读的原生 MCP 列表（只读阶段严格拦阻，含 FullAccess 模式）。
+    readonly_blocked_mcps: Vec<String>,
+    /// 会话显式禁用的原生 MCP 列表（跨阶段硬拒）。
+    disabled_native_mcps: Vec<String>,
     model: Mutex<Option<String>>,
     active_turn: Mutex<Option<AcpActiveTurn>>,
 }
@@ -1341,6 +1345,10 @@ impl Engine {
     }
 
     async fn ensure_kb_mcp_url(&self, task: &Task, session: &Session, agent_cfg: &AgentConfig) -> Option<String> {
+        self.ensure_kb_mcp_scoped(task, session, agent_cfg).await.map(|(url, _)| url)
+    }
+
+    async fn ensure_kb_mcp_scoped(&self, task: &Task, session: &Session, agent_cfg: &AgentConfig) -> Option<(String, bool)> {
         if task.scratch || self.settings().knowledge_off {
             return None;
         }
@@ -1370,7 +1378,14 @@ impl Engine {
         if !should_mount_kb_mcp(tier, local_root.is_some(), has_overlays, is_capsule) {
             return None;
         }
-        self.kb_mcp.ensure_endpoint(&task.id, local_root, overlays).await
+        // Carbon §3.3：Tier-A 纯本地仓仅因胶囊接力挂载 devpulse_kb 且无远端叠加层时，
+        // 仅暴露 read_incremental_diff 单工具（Schema 从 ~750 tok 压至 ~240 tok）。
+        let diff_only = tier == agents::ExplorerTier::NativeExplorer && local_root.is_some() && !has_overlays && is_capsule;
+        let url = self
+            .kb_mcp
+            .ensure_endpoint_scoped(&task.id, local_root, overlays, diff_only)
+            .await?;
+        Some((url, diff_only))
     }
 
     /// 从任务标题或首轮提示词中解析显式声明的提单/胶囊目标环境（未声明返回 None，绝不默认 prod）。
@@ -1421,7 +1436,9 @@ impl Engine {
         } else {
             None
         };
-        let kb_url = self.ensure_kb_mcp_url(&task, session, agent_cfg).await;
+        let kb_scoped = self.ensure_kb_mcp_scoped(&task, session, agent_cfg).await;
+        let kb_url = kb_scoped.as_ref().map(|(u, _)| u.clone());
+        let kb_diff_only = kb_scoped.as_ref().is_some_and(|(_, d)| *d);
         let cwd = session.cwd.clone().ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
         let cwd_path = PathBuf::from(&cwd);
         let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(&cwd_path));
@@ -1469,16 +1486,21 @@ impl Engine {
             }
         }
         if let Some(ref url) = kb_url {
+            let kb_tools = if kb_diff_only {
+                vec!["read_incremental_diff".into()]
+            } else {
+                vec![
+                    "read_incremental_diff".into(),
+                    "read_project_doc".into(),
+                    "search_project_docs".into(),
+                ]
+            };
             dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
                 base_name: kb_mcp::KB_MCP_SERVER_NAME.into(),
                 url: url.clone(),
                 target_key: None,
                 readonly_enforced: true,
-                enabled_tools: Some(vec![
-                    "read_incremental_diff".into(),
-                    "read_project_doc".into(),
-                    "search_project_docs".into(),
-                ]),
+                enabled_tools: Some(kb_tools),
                 startup_timeout_sec: 10,
                 tool_timeout_sec: 20,
             });
@@ -1507,6 +1529,11 @@ impl Engine {
             });
         }
 
+        let ro_blocked_mcps = if read_only {
+            agents::mcp_merge::collect_readonly_blocked_native_mcps(&native_mcps)
+        } else {
+            Vec::new()
+        };
         let mut merged = agents::mcp_merge::merge_mcp_servers(
             &native_mcps,
             dp_specs.clone(),
@@ -1515,7 +1542,11 @@ impl Engine {
             &existing_aliases,
             0,
         );
-        let desired_env_fp = merged.fingerprint.clone();
+        // Opus D4：只读阶段默认禁用无 readOnlyHint=true 标记的用户原生 MCP（若无未知/可写 MCP 则不触发线程重载，保住 Prompt Cache）
+        for srv in &ro_blocked_mcps {
+            merged.disable_native_servers.insert(srv.clone());
+        }
+        let desired_env_fp = format!("{}|ro_block={}", merged.fingerprint, ro_blocked_mcps.join(","));
 
         let server = self.server().await?;
         // TS-02：只读阶段说明移出 developerInstructions，沙箱策略随 turn/start 按回合切换，
@@ -1583,6 +1614,9 @@ impl Engine {
                         &existing_aliases,
                         1,
                     );
+                    for srv in &ro_blocked_mcps {
+                        merged.disable_native_servers.insert(srv.clone());
+                    }
                     let retry_params = build_codex_params(&merged);
                     server.request("thread/start", retry_params).await.map_err(|retry_err| {
                         EngineError::Invalid(format!(
@@ -1593,7 +1627,7 @@ impl Engine {
                 Err(e) => return Err(e.into()),
             },
         };
-        let final_env_fp = merged.fingerprint.clone();
+        let final_env_fp = format!("{}|ro_block={}", merged.fingerprint, ro_blocked_mcps.join(","));
         let connectors_mounted: Vec<String> = merged
             .mounted_names()
             .into_iter()
@@ -2411,7 +2445,9 @@ impl Engine {
             &existing_aliases,
             0,
         );
-        let desired_env_fp = merged.fingerprint.clone();
+        let readonly_blocked_mcps = agents::mcp_merge::collect_readonly_blocked_native_mcps(&native_mcps);
+        let disabled_native_mcps: Vec<String> = merged.disable_native_servers.iter().cloned().collect();
+        let desired_env_fp = format!("{}|dis={}", merged.fingerprint, disabled_native_mcps.join(","));
 
         // D5 修复：ACP 会话复用条件同时比较 kb_mcp_url 与 agent_env_fp，防止知识来源变更后持失效地址
         if !fresh
@@ -2429,8 +2465,15 @@ impl Engine {
         }
 
         let args = agent_cfg.effective_args();
+        let mut extra_env: Vec<(String, String)> = Vec::new();
+        // Carbon ARC-03：OpenCode 通过 OPENCODE_CONFIG_CONTENT 子进程环境变量无损停用指定原生 MCP/Skill
+        if agent_cfg.id == "opencode"
+            && let Some(oc_json) = agents::mcp_merge::build_opencode_config_content(&disabled_native_mcps, &[])
+        {
+            extra_env.push(("OPENCODE_CONFIG_CONTENT".into(), oc_json));
+        }
         let (client, mut rx) =
-            acp::AcpClient::spawn(bin, &args, Some(cwd), &[]).await.map_err(|e| EngineError::Invalid(e.to_string()))?;
+            acp::AcpClient::spawn(bin, &args, Some(cwd), &extra_env).await.map_err(|e| EngineError::Invalid(e.to_string()))?;
 
         let connectors_mounted: Vec<String> = merged
             .mounted_names()
@@ -2525,6 +2568,8 @@ impl Engine {
             connectors_fp: desired_connectors_fp,
             agent_env_fp: desired_env_fp,
             connectors_mounted,
+            readonly_blocked_mcps,
+            disabled_native_mcps,
             model: Mutex::new(initial_model),
             active_turn: Mutex::new(None),
         });
@@ -2714,23 +2759,40 @@ impl Engine {
                 return;
             }
         };
+        let title = params
+            .pointer("/toolCall/title")
+            .and_then(Value::as_str)
+            .unwrap_or("受限操作");
+        let kind = params.pointer("/toolCall/kind").and_then(Value::as_str).unwrap_or("");
+        // Opus D4：只读阶段严格白名单——无只读标记的用户 MCP 工具与未知/写类型一律默认拒绝（即使 FullAccess 也不得放行）
         if is_read_only {
-            let kind = params.pointer("/toolCall/kind").and_then(Value::as_str).unwrap_or("");
-            if matches!(kind, "edit" | "delete" | "execute") {
+            if !agents::mcp_merge::is_acp_tool_allowed_in_readonly(kind, title, &h.readonly_blocked_mcps) {
                 let _ = h.client.respond(id, acp::permission_response(&params, "cancel")).await;
-                let title = params.pointer("/toolCall/title").and_then(Value::as_str).unwrap_or("写操作");
                 if let Ok(Some(it)) = lock(&self.store).append_item(
                     &turn_id,
                     ItemKind::Notice,
                     None,
-                    &json!({"type": "notice", "text": format!("只读分析阶段已自动拦截写操作：{title}")}),
+                    &json!({"type": "notice", "text": format!("只读分析阶段已自动拦截写/未确认只读操作：{title}")}),
                 ) {
                     self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
                 }
                 return;
             }
         }
-        // 完全放开模式下自动批准
+        // ARC-03：显式停用的本机原生 MCP 工具通过 ACP 审批硬拒
+        if let Some(blocked_srv) = agents::mcp_merge::is_acp_tool_explicitly_disabled(title, &h.disabled_native_mcps) {
+            let _ = h.client.respond(id, acp::permission_response(&params, "cancel")).await;
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn_id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": format!("已拦截停用的本机外部工具服务（{blocked_srv}）：{title}")}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
+            }
+            return;
+        }
+        // 完全放开模式下自动批准（仅在通过只读白名单与停用拦截之后）
         if self.settings().mode == RuntimeMode::FullAccess {
             let _ = h.client.respond(id, acp::permission_response(&params, "acceptForSession")).await;
             return;
@@ -2985,9 +3047,15 @@ impl Engine {
             None
         };
         let resume_session_id = if fresh { None } else { session.engine_thread_id.clone() };
+        let cwd_path = PathBuf::from(&cwd);
+        let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(&cwd_path));
+        let mut disabled_mcp_servers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if read_only {
+            for srv in agents::mcp_merge::collect_readonly_blocked_native_mcps(&native_mcps) {
+                disabled_mcp_servers.insert(srv);
+            }
+        }
         let mcp_config_json = if agent_cfg.driver == DriverKind::ClaudeStream {
-            let cwd_path = PathBuf::from(&cwd);
-            let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(&cwd_path));
             let existing_aliases = if fresh {
                 BTreeMap::new()
             } else {
@@ -3039,6 +3107,9 @@ impl Engine {
                 &existing_aliases,
                 0,
             );
+            for srv in &merged.disable_native_servers {
+                disabled_mcp_servers.insert(srv.clone());
+            }
             if !merged.aliases.is_empty() {
                 lock(&self.rt)
                     .session_mcp_aliases
@@ -3062,6 +3133,8 @@ impl Engine {
             mode: self.settings().mode,
             read_only,
             mcp_config_json,
+            disabled_mcp_servers: disabled_mcp_servers.into_iter().collect(),
+            disabled_skills: Vec::new(),
             extra_env: Vec::new(),
         };
 

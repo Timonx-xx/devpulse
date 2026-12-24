@@ -42,6 +42,8 @@ struct KbEndpointState {
     task_id: String,
     local_root: Option<PathBuf>,
     overlays: Vec<KbOverlay>,
+    /// 纯本地胶囊增量 Diff 模式：仅暴露 `read_incremental_diff` 单工具（Schema 从 ~750 tok 压至 ~240 tok）。
+    diff_only: bool,
     on_expand: Option<ExpandCallback>,
     on_tool_call: Option<ToolCallCallback>,
     /// 同次任务按需补读去重表（避免重复拉取相同文档片段或相同不可变提交区间 Diff 浪费 Token）。
@@ -85,8 +87,19 @@ impl KbMcpService {
         local_root: Option<PathBuf>,
         overlays: Vec<KbOverlay>,
     ) -> Option<String> {
+        self.ensure_endpoint_scoped(task_id, local_root, overlays, false).await
+    }
+
+    /// 按需裁剪模式挂载只读回环 MCP 端点：`diff_only=true` 时仅暴露 `read_incremental_diff` 单工具。
+    pub async fn ensure_endpoint_scoped(
+        &self,
+        task_id: &str,
+        local_root: Option<PathBuf>,
+        overlays: Vec<KbOverlay>,
+        diff_only: bool,
+    ) -> Option<String> {
         let fp = format!(
-            "{:?}|{}",
+            "{:?}|diff_only={diff_only}|{}",
             local_root,
             overlays
                 .iter()
@@ -112,6 +125,7 @@ impl KbMcpService {
             task_id: task_id.to_string(),
             local_root,
             overlays,
+            diff_only,
             on_expand,
             on_tool_call,
             seen_reads: Arc::new(Mutex::new(HashSet::new())),
@@ -132,14 +146,23 @@ impl KbMcpService {
         Some(url)
     }
 
-    /// 返回 Codex `thread/start` 的 `mcp_servers` 条目配置。
+    /// 返回 Codex `thread/start` 的 `mcp_servers` 条目配置（ASCII 字典序排序工具列表）。
     pub fn codex_server_entry(url: &str) -> Value {
+        Self::codex_server_entry_scoped(url, false)
+    }
+
+    pub fn codex_server_entry_scoped(url: &str, diff_only: bool) -> Value {
+        let enabled_tools = if diff_only {
+            vec!["read_incremental_diff"]
+        } else {
+            vec!["read_incremental_diff", "read_project_doc", "search_project_docs"]
+        };
         json!({
             "enabled": true,
             "startup_timeout_sec": 10,
             "tool_timeout_sec": 20,
             "url": url,
-            "enabled_tools": ["search_project_docs", "read_project_doc", "read_incremental_diff"],
+            "enabled_tools": enabled_tools,
         })
     }
 
@@ -258,6 +281,21 @@ fn tool_definitions() -> Value {
     ])
 }
 
+fn tool_definitions_for(diff_only: bool) -> Value {
+    let all = tool_definitions();
+    if !diff_only {
+        return all;
+    }
+    let filtered: Vec<Value> = all
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.get("name").and_then(Value::as_str) == Some("read_incremental_diff"))
+        .collect();
+    Value::Array(filtered)
+}
+
 async fn handle_rpc(
     State(state): State<KbEndpointState>,
     Json(payload): Json<Value>,
@@ -285,7 +323,7 @@ async fn handle_rpc(
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": tool_definitions() }
+            "result": { "tools": tool_definitions_for(state.diff_only) }
         }),
         "tools/call" => {
             let params = payload.get("params").cloned().unwrap_or(Value::Null);
@@ -718,5 +756,30 @@ mod tests {
 
         svc.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn diff_only_mode_exposes_only_read_incremental_diff_tool() {
+        let svc = KbMcpService::new();
+        let url = svc
+            .ensure_endpoint_scoped("task-diff-only", None, Vec::new(), true)
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+        let resp: Value = http
+            .post(&url)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "read_incremental_diff");
+        let schema_tokens = knowledge::estimate_tokens(&tools[0].to_string());
+        assert!(schema_tokens <= 300, "单工具 schema 应 ≤300 tok，实际 {schema_tokens}");
+        svc.shutdown().await;
     }
 }
