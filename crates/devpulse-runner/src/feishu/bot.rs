@@ -158,6 +158,8 @@ struct BotRuntime {
     active_tasks: HashMap<String, ActiveTaskContext>,
     /// 每个飞书任务当前所处阶段（默认 Analysis，确认后切 Execution）
     task_phases: HashMap<String, FeishuTaskPhase>,
+    /// 每个飞书任务的初始发起人 open_id（用于 allow_others 下的引用校验与发起人可停）
+    task_senders: HashMap<String, String>,
     /// 审批按钮不透明 token -> 审批上下文
     approval_tokens: HashMap<String, PendingApprovalButton>,
     /// 只读分析确认按钮（开始执行 / 取消）token -> 动作上下文
@@ -180,6 +182,7 @@ impl BotRuntime {
             card_tasks: HashMap::new(),
             active_tasks: HashMap::new(),
             task_phases: HashMap::new(),
+            task_senders: HashMap::new(),
             approval_tokens: HashMap::new(),
             confirm_tokens: HashMap::new(),
             pending_welcome_open_id: None,
@@ -1236,8 +1239,9 @@ impl FeishuBotService {
                 format!("[飞书群「{gname}」· 来自 {sender_label}]")
             }
         };
-        let direct_exec = is_direct_execute_prompt(prompt);
-        let clean_prompt = if direct_exec {
+        let is_owner = cfg.owner_open_id.as_deref() == Some(msg.sender_open_id.as_str());
+        let direct_exec = is_owner && is_direct_execute_prompt(prompt);
+        let clean_prompt = if is_direct_execute_prompt(prompt) {
             let stripped = strip_direct_execute_prefix(prompt);
             if stripped.is_empty() { prompt.to_string() } else { stripped }
         } else {
@@ -1246,14 +1250,40 @@ impl FeishuBotService {
         let enriched_prompt = format!("{place_prefix}\n{clean_prompt}");
 
         // 1. 判断是否续接既有任务（优先引用回复的卡片任务，其次本聊天的最近未归档任务）
+        let quoted_card_task = if !force_new {
+            msg.parent_id.as_deref().and_then(|pid| self.lock_rt().card_tasks.get(pid).cloned())
+        } else {
+            None
+        };
+        if let Some(ref tid) = quoted_card_task {
+            let is_task_sender = self
+                .lock_rt()
+                .task_senders
+                .get(tid)
+                .is_some_and(|s| !s.is_empty() && s == &msg.sender_open_id);
+            if !is_owner && !is_task_sender {
+                let card = CardOut {
+                    title: Some("无权引用补充此任务".into()),
+                    template: CardTemplate::Grey,
+                    markdown: "仅应用主人或该任务原发起人可引用回复此卡片。".into(),
+                    muted: true,
+                    ..Default::default()
+                };
+                let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+                return;
+            }
+        }
         let reuse_task_id = if !force_new && project_hint.is_none() {
-            let candidate = {
+            let candidate = quoted_card_task.or_else(|| {
                 let rt = self.lock_rt();
-                msg.parent_id
-                    .as_deref()
-                    .and_then(|pid| rt.card_tasks.get(pid).cloned())
-                    .or_else(|| rt.place_tasks.get(&msg.place.id).cloned())
-            };
+                rt.place_tasks.get(&msg.place.id).cloned().filter(|tid| {
+                    is_owner
+                        || rt
+                            .task_senders
+                            .get(tid)
+                            .is_some_and(|s| !s.is_empty() && s == &msg.sender_open_id)
+                })
+            });
             candidate.filter(|tid| {
                 self.lock_store()
                     .get_task(tid)
@@ -1264,13 +1294,23 @@ impl FeishuBotService {
         };
 
         if let Some(tid) = reuse_task_id {
-            let phase = {
-                let prev = self.lock_rt().task_phases.get(&tid).copied().unwrap_or(FeishuTaskPhase::Analysis);
-                if prev == FeishuTaskPhase::Execution || is_confirm_execute_reply(&clean_prompt) {
-                    FeishuTaskPhase::Execution
-                } else {
-                    FeishuTaskPhase::Analysis
-                }
+            let prev = self.lock_rt().task_phases.get(&tid).copied().unwrap_or(FeishuTaskPhase::Analysis);
+            // 非应用主人绝不可将任务推进到 Execution 写代码阶段，也不得向已处于 Execution 的会话注入
+            if !is_owner && prev == FeishuTaskPhase::Execution {
+                let card = CardOut {
+                    title: Some("执行中仅限应用主人操作".into()),
+                    template: CardTemplate::Grey,
+                    markdown: "该任务已进入本机改代码阶段，仅应用主人可继续纠偏或确认操作。".into(),
+                    muted: true,
+                    ..Default::default()
+                };
+                let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+                return;
+            }
+            let phase = if is_owner && (prev == FeishuTaskPhase::Execution || is_confirm_execute_reply(&clean_prompt)) {
+                FeishuTaskPhase::Execution
+            } else {
+                FeishuTaskPhase::Analysis
             };
             let read_only = phase == FeishuTaskPhase::Analysis;
             let progress_card = CardOut {
@@ -1400,6 +1440,7 @@ impl FeishuBotService {
                 let mut rt = self.lock_rt();
                 rt.place_tasks.insert(msg.place.id.clone(), tid.clone());
                 rt.task_phases.insert(tid.clone(), phase);
+                rt.task_senders.insert(tid.clone(), msg.sender_open_id.clone());
                 if let Some(ref mid) = progress_card_id {
                     rt.card_tasks.insert(mid.clone(), tid.clone());
                 }

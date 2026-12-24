@@ -280,6 +280,7 @@ impl Hub {
             projects::ensure_project_migrations(conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
             patch_store::ensure_patch_migrations(conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
             feishu_sync::ensure_m3_migrations(conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
+            feishu::ensure_feishu_intake_routing_migrations(conn).map_err(|e| format!("升级飞书群聊分流与卡片状态表失败：{e}"))?;
             requirements::ensure_requirement_migrations(conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
             kb::ensure_kb_migrations(conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
             projects::archive_empty_default_project(conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;

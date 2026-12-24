@@ -170,6 +170,75 @@ pub fn ensure_feishu_bot_columns(conn: &Connection) -> rusqlite::Result<()> {
     if !dcols.iter().any(|c| c == "result_full") {
         conn.execute("ALTER TABLE feishu_dispatches ADD COLUMN result_full TEXT", [])?;
     }
+    if !dcols.iter().any(|c| c == "reporter_open_id") {
+        conn.execute("ALTER TABLE feishu_dispatches ADD COLUMN reporter_open_id TEXT", [])?;
+    }
+    let mut ast = conn.prepare("PRAGMA table_info(feishu_dispatch_actions)")?;
+    let acols: Vec<String> = ast
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !acols.iter().any(|c| c == "reporter_open_id") {
+        conn.execute("ALTER TABLE feishu_dispatch_actions ADD COLUMN reporter_open_id TEXT", [])?;
+    }
+    Ok(())
+}
+
+/// F1-F3 飞书群聊提单分流、卡片按钮闭环与免绑定权限增量迁移（只追加、幂等执行）。
+pub fn ensure_feishu_intake_routing_migrations(conn: &Connection) -> rusqlite::Result<()> {
+    let mut cst = conn.prepare("PRAGMA table_info(capsules)")?;
+    let ccols: Vec<String> = cst
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !ccols.iter().any(|c| c == "reporter_open_id") {
+        conn.execute("ALTER TABLE capsules ADD COLUMN reporter_open_id TEXT", [])?;
+    }
+    if !ccols.iter().any(|c| c == "reporter_name") {
+        conn.execute("ALTER TABLE capsules ADD COLUMN reporter_name TEXT", [])?;
+    }
+    if !ccols.iter().any(|c| c == "intended_assignee_open_id") {
+        conn.execute("ALTER TABLE capsules ADD COLUMN intended_assignee_open_id TEXT", [])?;
+    }
+
+    let mut est = conn.prepare("PRAGMA table_info(capsule_events)")?;
+    let ecols: Vec<String> = est
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !ecols.iter().any(|c| c == "actor_name") {
+        conn.execute("ALTER TABLE capsule_events ADD COLUMN actor_name TEXT", [])?;
+    }
+    if !ecols.iter().any(|c| c == "actor_open_id") {
+        conn.execute("ALTER TABLE capsule_events ADD COLUMN actor_open_id TEXT", [])?;
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS feishu_capsule_cards (
+           capsule_id                TEXT PRIMARY KEY REFERENCES capsules(id) ON DELETE CASCADE,
+           project_id                TEXT NOT NULL,
+           chat_id                   TEXT NOT NULL,
+           chat_type                 TEXT NOT NULL,
+           source_message_id         TEXT NOT NULL,
+           card_message_id           TEXT NOT NULL,
+           reporter_open_id          TEXT NOT NULL,
+           reporter_name             TEXT NOT NULL,
+           intended_assignee_open_id TEXT,
+           intended_assignee_name    TEXT,
+           card_stage                TEXT NOT NULL,
+           card_revision             INTEGER NOT NULL DEFAULT 1,
+           active_dispatch_id        TEXT,
+           updated_at                INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_feishu_capsule_cards_mid ON feishu_capsule_cards(card_message_id);
+         CREATE INDEX IF NOT EXISTS idx_feishu_capsule_cards_src ON feishu_capsule_cards(source_message_id);
+         CREATE TABLE IF NOT EXISTS hub_feishu_chat_projects (
+           chat_id    TEXT PRIMARY KEY,
+           project_id TEXT NOT NULL REFERENCES hub_projects(id) ON DELETE CASCADE,
+           bound_by   TEXT NOT NULL,
+           updated_at INTEGER NOT NULL
+         );",
+    )?;
     Ok(())
 }
 

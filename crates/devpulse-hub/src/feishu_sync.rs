@@ -1532,14 +1532,213 @@ pub fn parse_intake_command(raw: &str) -> Option<ParsedIntake> {
     })
 }
 
+/// 推断无前缀提单文本的子表类型倾向（零 Token）。
+fn infer_intake_kind_from_text(text: &str) -> &'static str {
+    let low = text.to_ascii_lowercase();
+    if ["新增支持", "需求", "优化建议", "prd"]
+        .iter()
+        .any(|kw| low.contains(kw))
+    {
+        "requirement"
+    } else {
+        "buglist"
+    }
+}
+
+/// 群聊默认提单解析器：兼容旧前缀（`提单`/`报bug`/`需求`/`/intake`）并自动剥离，
+/// 也支持自然表达 `@机器人 #pay 结算页白屏` 或 `@机器人 /project pay 结算页白屏`。
+pub fn parse_default_group_intake(raw: &str) -> ParsedIntake {
+    if let Some(explicit) = parse_intake_command(raw) {
+        return explicit;
+    }
+    let mut rest = raw.trim();
+    let mut project_hint = None;
+
+    if let Some(after) = rest
+        .strip_prefix("/project ")
+        .or_else(|| rest.strip_prefix("/p "))
+    {
+        let mut parts = after.trim_start().splitn(2, char::is_whitespace);
+        if let Some(p) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            project_hint = Some(p.to_string());
+            rest = parts.next().unwrap_or("").trim_start();
+        }
+    } else if let Some(after) = rest.strip_prefix('#') {
+        let mut parts = after.splitn(2, char::is_whitespace);
+        if let Some(p) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            project_hint = Some(p.to_string());
+            rest = parts.next().unwrap_or("").trim_start();
+        }
+    }
+
+    if let Some((kind, desc)) = strip_intake_kw(rest) {
+        let desc_trim = desc.trim();
+        if project_hint.is_none()
+            && let Some(after_hash) = desc_trim.strip_prefix('#')
+        {
+            let mut parts = after_hash.splitn(2, char::is_whitespace);
+            let proj = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            let body = parts.next().unwrap_or("").trim();
+            return ParsedIntake {
+                project_hint: proj.map(str::to_string),
+                kind_hint: kind,
+                text: body.to_string(),
+            };
+        }
+        return ParsedIntake {
+            project_hint,
+            kind_hint: kind,
+            text: desc_trim.to_string(),
+        };
+    }
+
+    let clean = rest.trim().to_string();
+    let kind_hint = infer_intake_kind_from_text(&clean);
+    ParsedIntake {
+        project_hint,
+        kind_hint,
+        text: clean,
+    }
+}
+
+/// 解析本次提单/定向指派的目标项目（严格遵守：显式 `#项目` > 群级绑定 > 提单人最近项目 > 唯一活跃绑表非默认项目，永不落 `#default`）。
+pub(crate) fn resolve_intake_project(
+    db: &Connection,
+    project_hint: Option<&str>,
+    chat_id: Option<&str>,
+    reporter_open_id: &str,
+) -> Result<(String, String), IntakeError> {
+    if let Some(hint) = project_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return match projects::find_project_by_hint(db, hint).ok().flatten() {
+            Some(hit) => Ok(hit),
+            None => Err(IntakeError::ProjectNotFound {
+                hint: Some(hint.to_string()),
+                available: list_active_project_slugs(db),
+            }),
+        };
+    }
+
+    // 2. 群级默认项目映射（可选配置 hub_feishu_chat_projects）
+    if let Some(cid) = chat_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(Some(hit)) = db
+            .query_row(
+                "SELECT p.id, p.name
+                 FROM hub_feishu_chat_projects m
+                 JOIN hub_projects p ON p.id = m.project_id
+                 WHERE m.chat_id = ?1
+                   AND p.archived_at IS NULL
+                   AND LOWER(p.slug) <> ?2",
+                params![cid, projects::LEGACY_DEFAULT_PROJECT_SLUG],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+    {
+        return Ok(hit);
+    }
+
+    // 3. 提单人最近成功提单或活动的活跃绑表非默认项目（支持未绑定 DevPulse 的飞书用户按 reporter_open_id 记忆）
+    if !reporter_open_id.is_empty() {
+        let by_reporter: Option<(String, String)> = db
+            .query_row(
+                "SELECT p.id, p.name
+                 FROM capsules c
+                 JOIN hub_projects p ON p.id = c.project_id
+                 WHERE c.reporter_open_id = ?1
+                   AND p.archived_at IS NULL
+                   AND LOWER(p.slug) <> ?2
+                   AND EXISTS(SELECT 1 FROM hub_feishu_bindings b WHERE b.project_id = p.id AND b.doc_type IN ('bitable','wiki'))
+                 ORDER BY c.updated_at DESC, c.no DESC
+                 LIMIT 1",
+                params![reporter_open_id, projects::LEGACY_DEFAULT_PROJECT_SLUG],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(hit) = by_reporter {
+            return Ok(hit);
+        }
+
+        let by_bound_user = db
+            .query_row(
+                "SELECT user_id FROM feishu_member_bindings WHERE open_id=?1",
+                [reporter_open_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|uid| projects::find_recent_feishu_intake_project_for_user(db, &uid).ok().flatten());
+        if let Some(hit) = by_bound_user {
+            return Ok(hit);
+        }
+    }
+
+    // 4. 团队内恰有 1 个已绑定飞书多维表/知识库的活跃非默认项目时自动选用
+    let mut st = db
+        .prepare(
+            "SELECT DISTINCT p.id, p.name
+             FROM hub_projects p
+             JOIN hub_feishu_bindings b ON b.project_id = p.id
+             WHERE p.archived_at IS NULL
+               AND LOWER(p.slug) <> ?1
+               AND b.doc_type IN ('bitable','wiki')
+             ORDER BY p.created_at ASC",
+        )
+        .map_err(|e| IntakeError::Failed(e.to_string()))?;
+    let hits: Vec<(String, String)> = st
+        .query_map([projects::LEGACY_DEFAULT_PROJECT_SLUG], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| IntakeError::Failed(e.to_string()))?
+        .filter_map(Result::ok)
+        .collect();
+    if hits.len() == 1 {
+        Ok(hits.into_iter().next().unwrap())
+    } else {
+        Err(IntakeError::ProjectNotFound {
+            hint: None,
+            available: list_active_project_slugs(db),
+        })
+    }
+}
+
+/// 判断指定提示/群聊/提单人对应的目标项目是否已绑定飞书多维表或知识库。
+pub(crate) fn target_project_has_bitable_binding(
+    db: &Connection,
+    project_hint: Option<&str>,
+    chat_id: Option<&str>,
+    reporter_open_id: &str,
+) -> bool {
+    let Ok((pid, _)) = resolve_intake_project(db, project_hint, chat_id, reporter_open_id) else {
+        return false;
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub_feishu_bindings WHERE project_id=?1 AND doc_type IN ('bitable','wiki'))",
+        [pid],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct IntakeOutcome {
     pub capsule_id: String,
     pub capsule_no: i64,
+    #[serde(default)]
+    pub project_id: String,
     pub project_name: String,
     pub assigned_to_name: Option<String>,
+    #[serde(default)]
+    pub capsule_status: String,
+    #[serde(default)]
+    pub assignee_unbound: bool,
+    #[serde(default)]
+    pub intended_assignee_open_id: Option<String>,
+    #[serde(default)]
+    pub intended_assignee_name: Option<String>,
     pub source_url: String,
     pub title: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Debug)]
@@ -1548,6 +1747,7 @@ pub enum IntakeError {
     ProjectNotFound { hint: Option<String>, available: Vec<String> },
     NoBitableBinding { project_name: String },
     ReadOnlyFallback { project_name: String, form_url: String },
+    AssigneeUnauthorized { project_name: String, assignee_name: String },
     Failed(String),
 }
 
@@ -1557,6 +1757,33 @@ pub async fn create_intake_from_feishu(
     hub: &Hub,
     api: &FeishuBotApi,
     parsed: &ParsedIntake,
+    message_id: &str,
+    reporter_open_id: &str,
+    reporter_name: &str,
+    assignee_open_id: Option<&str>,
+    assignee_name: Option<&str>,
+) -> Result<IntakeOutcome, IntakeError> {
+    create_intake_from_feishu_in_chat(
+        hub,
+        api,
+        parsed,
+        None,
+        message_id,
+        reporter_open_id,
+        reporter_name,
+        assignee_open_id,
+        assignee_name,
+    )
+    .await
+}
+
+/// 带群聊上下文（支持群级默认项目绑定 `hub_feishu_chat_projects`）的群提单入口。
+#[allow(clippy::too_many_arguments)]
+pub async fn create_intake_from_feishu_in_chat(
+    hub: &Hub,
+    api: &FeishuBotApi,
+    parsed: &ParsedIntake,
+    chat_id: Option<&str>,
     message_id: &str,
     reporter_open_id: &str,
     reporter_name: &str,
@@ -1580,62 +1807,27 @@ pub async fn create_intake_from_feishu(
     }
     let (project_id, project_name, binding) = {
         let db = hub.db();
-        let (pid, pname) = if let Some(ref hint) = parsed.project_hint {
-            match projects::find_project_by_hint(&db, hint).ok().flatten() {
-                Some(hit) => hit,
-                None => {
-                    let available = list_active_project_slugs(&db);
-                    return Err(IntakeError::ProjectNotFound {
-                        hint: Some(hint.clone()),
-                        available,
-                    });
-                }
-            }
-        } else {
-            // 未显式指定 #项目 时：
-            // 1. 优先落提单人最近使用过的活跃非默认项目（已绑定飞书多维表/知识库，永不落入 #default）；
-            // 2. 否则若团队内恰有 1 个已绑定飞书多维表的活跃非默认项目则自动选用；
-            // 3. 否则要求显式使用 #项目标识 指定项目。
-            let recent_hit = if !reporter_open_id.is_empty() {
-                db.query_row(
-                    "SELECT user_id FROM feishu_member_bindings WHERE open_id=?1",
-                    [reporter_open_id],
-                    |r| r.get::<_, String>(0),
+        let (pid, pname) = resolve_intake_project(&db, parsed.project_hint.as_deref(), chat_id, reporter_open_id)?;
+
+        // 定向指派时：若被 @ 成员已绑定 DevPulse 账号但不具备该私有项目访问权限，直接拦截，不写越权单据
+        if let Some(aoid) = assignee_open_id.filter(|s| !s.is_empty())
+            && let Ok(Some((uid, uname))) = db
+                .query_row(
+                    "SELECT b.user_id, u.display_name
+                     FROM feishu_member_bindings b
+                     JOIN users u ON u.id = b.user_id
+                     WHERE b.open_id = ?1 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+                    [aoid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()
-                .ok()
-                .flatten()
-                .and_then(|uid| projects::find_recent_feishu_intake_project_for_user(&db, &uid).ok().flatten())
-            } else {
-                None
-            };
-            if let Some(hit) = recent_hit {
-                hit
-            } else {
-                let mut st = db
-                    .prepare(
-                        "SELECT DISTINCT p.id, p.name
-                         FROM hub_projects p
-                         JOIN hub_feishu_bindings b ON b.project_id = p.id
-                         WHERE p.archived_at IS NULL
-                           AND LOWER(p.slug) <> ?1
-                           AND b.doc_type IN ('bitable','wiki')
-                         ORDER BY p.created_at ASC",
-                    )
-                    .map_err(|e| IntakeError::Failed(e.to_string()))?;
-                let hits: Vec<(String, String)> = st
-                    .query_map([projects::LEGACY_DEFAULT_PROJECT_SLUG], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .map_err(|e| IntakeError::Failed(e.to_string()))?
-                    .filter_map(Result::ok)
-                    .collect();
-                if hits.len() == 1 {
-                    hits.into_iter().next().unwrap()
-                } else {
-                    let available = list_active_project_slugs(&db);
-                    return Err(IntakeError::ProjectNotFound { hint: None, available });
-                }
-            }
-        };
+            && !projects::can_access_project(&db, &uid, &pid).unwrap_or(false)
+        {
+            return Err(IntakeError::AssigneeUnauthorized {
+                project_name: pname,
+                assignee_name: uname,
+            });
+        }
 
         let mut st = db
             .prepare(&format!(
@@ -1795,7 +1987,9 @@ pub async fn create_intake_from_feishu(
 
     let capsule_id = summary.last_capsule_id.unwrap_or_default();
     let capsule_no = summary.last_capsule_no.unwrap_or(0);
-    if !capsule_id.is_empty() && !reporter_open_id.is_empty() {
+    let intended_oid = assignee_open_id.map(str::trim).filter(|s| !s.is_empty());
+    let intended_name = assignee_name.map(str::trim).filter(|s| !s.is_empty());
+    if !capsule_id.is_empty() {
         let db = hub.db();
         let existing: Option<String> = db
             .query_row("SELECT source_meta_json FROM capsules WHERE id=?1", [&capsule_id], |r| r.get(0))
@@ -1807,33 +2001,63 @@ pub async fn create_intake_from_feishu(
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-        obj.insert("reporter_open_id".into(), json!(reporter_open_id));
+        if !reporter_open_id.is_empty() {
+            obj.insert("reporter_open_id".into(), json!(reporter_open_id));
+        }
+        if !reporter_name.is_empty() {
+            obj.insert("reporter_name".into(), json!(reporter_name));
+        }
+        if let Some(aoid) = intended_oid {
+            obj.insert("intended_assignee_open_id".into(), json!(aoid));
+        }
+        if let Some(aname) = intended_name {
+            obj.insert("intended_assignee_name".into(), json!(aname));
+        }
         if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
             let _ = db.execute(
-                "UPDATE capsules SET source_meta_json=?1 WHERE id=?2",
-                params![encoded, capsule_id],
+                "UPDATE capsules
+                 SET source_meta_json=?1,
+                     reporter_open_id=COALESCE(NULLIF(?2,''), reporter_open_id),
+                     reporter_name=COALESCE(NULLIF(?3,''), reporter_name),
+                     intended_assignee_open_id=COALESCE(?4, intended_assignee_open_id)
+                 WHERE id=?5",
+                params![encoded, reporter_open_id, reporter_name, intended_oid, capsule_id],
             );
         }
     }
-    let assigned_to_name = {
+    let (assigned_to_name, capsule_status, assignee_unbound) = {
         let db = hub.db();
-        db.query_row(
-            "SELECT u.display_name FROM capsules c JOIN users u ON u.id = c.to_user WHERE c.id=?1",
-            [&capsule_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        let row: Option<(Option<String>, String)> = db
+            .query_row(
+                "SELECT u.display_name, c.status FROM capsules c LEFT JOIN users u ON u.id = c.to_user WHERE c.id=?1",
+                [&capsule_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match row {
+            Some((to_name, st)) => {
+                let unbound = intended_oid.is_some() && to_name.is_none();
+                (to_name, st, unbound)
+            }
+            None => (None, "pool".into(), false),
+        }
     };
 
     let outcome = IntakeOutcome {
         capsule_id,
         capsule_no,
+        project_id,
         project_name,
         assigned_to_name,
+        capsule_status,
+        assignee_unbound,
+        intended_assignee_open_id: intended_oid.map(str::to_string),
+        intended_assignee_name: intended_name.map(str::to_string),
         source_url,
         title,
+        description,
     };
     operation.finish(&hub.db(), &outcome).map_err(fail)?;
     Ok(outcome)
@@ -2656,5 +2880,63 @@ mod tests {
 
         srv.abort();
         let _ = srv.await;
+    }
+
+    #[test]
+    fn f1_default_group_intake_parser_and_unbound_project_resolution() {
+        assert_eq!(
+            parse_default_group_intake("#pay 结算页白屏"),
+            ParsedIntake { project_hint: Some("pay".into()), kind_hint: "buglist", text: "结算页白屏".into() }
+        );
+        assert_eq!(
+            parse_default_group_intake("#pay 提单 结算页白屏"),
+            ParsedIntake { project_hint: Some("pay".into()), kind_hint: "buglist", text: "结算页白屏".into() }
+        );
+        assert_eq!(
+            parse_default_group_intake("/project pay 新增支持优惠券叠加"),
+            ParsedIntake { project_hint: Some("pay".into()), kind_hint: "requirement", text: "新增支持优惠券叠加".into() }
+        );
+        assert_eq!(
+            parse_default_group_intake("需求 #pay 支持批量导出"),
+            ParsedIntake { project_hint: Some("pay".into()), kind_hint: "requirement", text: "支持批量导出".into() }
+        );
+
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let now = now_ms();
+        {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
+            for (id, slug, name, tok) in [("p_pay", "pay", "支付网关", "AppPay"), ("p_mall", "mall", "商城", "AppMall")] {
+                db.execute(
+                    "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES (?1,?2,?3,'team','owner',1,1)",
+                    params![id, slug, name],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO hub_feishu_bindings(id,project_id,doc_url,doc_type,doc_token,table_id,kind,title,created_by,created_at,updated_at)
+                     VALUES (?1,?2,?3,'bitable',?4,'tbl1','buglist',?5,'owner',?6,?6)",
+                    params![format!("b_{slug}"), id, format!("https://acme.feishu.cn/base/{tok}"), tok, name, now],
+                )
+                .unwrap();
+            }
+            // 未绑定提单人最近在 #mall 提过单 -> 未写 #项目 时自动命中 #mall
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,reporter_open_id,reporter_name,created_at,updated_at)
+                 VALUES ('c_pm_1',1,'feishu-sync',NULL,'旧单','','p_mall','pool','ou_pm_99','产品小美',?1,?1)",
+                [now],
+            )
+            .unwrap();
+            let hit = resolve_intake_project(&db, None, None, "ou_pm_99").unwrap();
+            assert_eq!(hit.0, "p_mall");
+
+            // 群级默认项目绑定优先级高于最近提单记录
+            db.execute(
+                "INSERT INTO hub_feishu_chat_projects(chat_id,project_id,bound_by,updated_at) VALUES ('oc_pay_only','p_pay','owner',?1)",
+                [now],
+            )
+            .unwrap();
+            let hit_chat = resolve_intake_project(&db, None, Some("oc_pay_only"), "ou_pm_99").unwrap();
+            assert_eq!(hit_chat.0, "p_pay");
+        }
     }
 }
