@@ -7,7 +7,7 @@
 //! - 步骤流：`item/completed` 落库（只追加），delta / 进行中条目 / 计划 / 聚合 diff 只推实时事件。
 //! - 审批：命令执行 / 文件修改审批请求落成 `approval_request` 条目并置任务“待处理”，用户决定后回包。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -316,6 +316,8 @@ struct ThreadCtx {
     read_only: bool,
     /// 本线程是否已挂载 L2 知识库只读 MCP 端点。
     kb_mcp_url: Option<String>,
+    /// 本线程的 Agent 环境指纹（涵盖 MCP 别名、停用列表、扩展覆盖等，用于线程复用判定）。
+    agent_env_fp: String,
 }
 
 enum ApprovalBackend {
@@ -355,8 +357,10 @@ struct AcpSessionHandle {
     client: Arc<acp::AcpClient>,
     uses_config_options: bool,
     instructions_sent: AtomicBool,
+    kb_mcp_url: Option<String>,
     grafana_fp: Option<String>,
     connectors_fp: Option<String>,
+    agent_env_fp: String,
     connectors_mounted: Vec<String>,
     model: Mutex<Option<String>>,
     active_turn: Mutex<Option<AcpActiveTurn>>,
@@ -403,6 +407,8 @@ struct Runtime {
     guardrail_paused_turns: HashMap<String, (String, String)>,
     /// 非 Codex 会话当前生效的推理强度（session_id → effort），用于同会话追问保持强度不破坏缓存。
     session_efforts: HashMap<String, String>,
+    /// 会话内固定的 MCP 服务别名映射（session_id → base_name -> assigned_name），保证 Prompt Cache 稳定。
+    session_mcp_aliases: HashMap<String, BTreeMap<String, String>>,
 }
 
 struct DispatchGuard {
@@ -1414,6 +1420,100 @@ impl Engine {
             None
         };
         let kb_url = self.ensure_kb_mcp_url(&task, session, agent_cfg).await;
+        let cwd = session.cwd.clone().ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
+        let cwd_path = PathBuf::from(&cwd);
+        let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(&cwd_path));
+        let existing_aliases = if fresh {
+            BTreeMap::new()
+        } else {
+            lock(&self.rt)
+                .session_mcp_aliases
+                .get(&session.id)
+                .cloned()
+                .unwrap_or_default()
+        };
+
+        let mut dp_specs: Vec<agents::mcp_merge::DevPulseMcpSpec> = Vec::new();
+        if let Some(ref inj) = pds_inj {
+            if let Some(cfg_val) = self
+                .pds
+                .thread_config_for_task(&task.id, project_id.unwrap_or_default(), target_env.as_deref(), inj)
+                .await
+                && let Some(obj) = cfg_val.get("mcp_servers").and_then(Value::as_object)
+            {
+                let pds_cfg_url = self.pds.load_config().url;
+                let pds_tk = {
+                    let tk = agents::mcp_merge::normalize_target_key_http(&pds_cfg_url);
+                    (!tk.is_empty()).then_some(tk)
+                };
+                for (k, v) in obj {
+                    if let Some(u) = v.get("url").and_then(Value::as_str) {
+                        let tools = v.get("enabled_tools").and_then(Value::as_array).map(|arr| {
+                            arr.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                        });
+                        dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                            base_name: k.clone(),
+                            url: u.to_string(),
+                            target_key: pds_tk.clone(),
+                            readonly_enforced: true,
+                            enabled_tools: tools,
+                            startup_timeout_sec: 15,
+                            tool_timeout_sec: 30,
+                        });
+                    }
+                }
+            } else {
+                return Err(EngineError::Invalid("无法启动 PDS 只读连接".into()));
+            }
+        }
+        if let Some(ref url) = kb_url {
+            dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                base_name: kb_mcp::KB_MCP_SERVER_NAME.into(),
+                url: url.clone(),
+                target_key: None,
+                readonly_enforced: true,
+                enabled_tools: Some(vec![
+                    "read_incremental_diff".into(),
+                    "read_project_doc".into(),
+                    "search_project_docs".into(),
+                ]),
+                startup_timeout_sec: 10,
+                tool_timeout_sec: 20,
+            });
+        }
+        if let Some(ref url) = grafana_url {
+            dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                base_name: grafana::GRAFANA_MCP_SERVER_NAME.into(),
+                url: url.clone(),
+                target_key: None,
+                readonly_enforced: true,
+                enabled_tools: None,
+                startup_timeout_sec: 15,
+                tool_timeout_sec: 30,
+            });
+        }
+        let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
+        for mc in &custom_mounted {
+            dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                base_name: mc.server_name.clone(),
+                url: mc.url.clone(),
+                target_key: mc.target_key.clone(),
+                readonly_enforced: mc.readonly_only,
+                enabled_tools: mc.enabled_tools.clone(),
+                startup_timeout_sec: 15,
+                tool_timeout_sec: 30,
+            });
+        }
+
+        let mut merged = agents::mcp_merge::merge_mcp_servers(
+            &native_mcps,
+            dp_specs.clone(),
+            read_only,
+            true,
+            &existing_aliases,
+            0,
+        );
+        let desired_env_fp = merged.fingerprint.clone();
 
         let server = self.server().await?;
         // TS-02：只读阶段说明移出 developerInstructions，沙箱策略随 turn/start 按回合切换，
@@ -1428,64 +1528,37 @@ impl Engine {
                         && t.grafana_fp == desired_grafana_fp
                         && t.connectors_fp == desired_connectors_fp
                         && t.kb_mcp_url == kb_url
+                        && t.agent_env_fp == desired_env_fp
                 })
         {
             return Ok(tid.clone());
         }
         let settings = self.settings();
-        let cwd = session.cwd.clone().ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
         let approval_policy = if read_only { "never" } else { settings.mode.approval() };
         let sandbox_mode = if read_only { "read-only" } else { settings.mode.sandbox() };
-        let mut params = json!({
-            "cwd": cwd,
-            "approvalPolicy": approval_policy,
-            "sandbox": sandbox_mode,
-            "developerInstructions": self.instructions_for_agent(project_id, Some(agent_cfg), model_hint),
-            "serviceName": "devpulse",
-        });
-        let mut mcp_servers = serde_json::Map::new();
-        if let Some(ref inj) = pds_inj
-            && let Some(cfg_val) = self
-                .pds
-                .thread_config_for_task(&task.id, project_id.unwrap_or_default(), target_env.as_deref(), inj)
-                .await
-            && let Some(obj) = cfg_val.get("mcp_servers").and_then(Value::as_object)
-        {
-            for (k, v) in obj {
-                mcp_servers.insert(k.clone(), v.clone());
-            }
-        } else if pds_inj.is_some() {
-            return Err(EngineError::Invalid("无法启动 PDS 只读连接".into()));
-        }
-        if let Some(ref url) = kb_url {
-            mcp_servers.insert(
-                kb_mcp::KB_MCP_SERVER_NAME.into(),
-                kb_mcp::KbMcpService::codex_server_entry(url),
-            );
-        }
-        if let Some(ref url) = grafana_url {
-            mcp_servers.insert(
-                grafana::GRAFANA_MCP_SERVER_NAME.into(),
-                grafana::GrafanaService::codex_server_entry(url),
-            );
-        }
-        let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
-        let mut connectors_mounted = Vec::new();
-        for mc in &custom_mounted {
-            if !mcp_servers.contains_key(&mc.server_name) {
-                mcp_servers.insert(mc.server_name.clone(), mc.codex_server_entry());
-                connectors_mounted.push(mc.server_name.clone());
-            }
-        }
-        if !mcp_servers.is_empty() {
-            params["config"] = json!({ "mcp_servers": mcp_servers });
-        }
         let explicit = settings.model.as_deref().is_some_and(|m| !m.is_empty());
-        if let Some(m) = settings.model.filter(|m| !m.is_empty()) {
-            params["model"] = json!(m);
-        }
-        // 临时会话不落 codex 本地历史（关闭即净场）；正式任务持久化以便重启后 thread/resume 续接
-        params["ephemeral"] = json!(task.scratch);
+        let build_codex_params = |plan: &agents::mcp_merge::MergedMcpPlan| -> Value {
+            let mut p = json!({
+                "cwd": cwd,
+                "approvalPolicy": approval_policy,
+                "sandbox": sandbox_mode,
+                "developerInstructions": self.instructions_for_agent(project_id, Some(agent_cfg), model_hint),
+                "serviceName": "devpulse",
+                "ephemeral": task.scratch,
+            });
+            let mcp_servers = plan.to_codex_mcp_servers();
+            if !mcp_servers.is_empty() {
+                p["config"] = json!({ "mcp_servers": mcp_servers });
+            }
+            if let Some(ref m) = settings.model
+                && !m.is_empty()
+            {
+                p["model"] = json!(m);
+            }
+            p
+        };
+
+        let params = build_codex_params(&merged);
         let resumed = if !task.scratch && !fresh && let Some(tid) = &session.engine_thread_id {
             let mut p = params.clone();
             p["threadId"] = json!(tid);
@@ -1496,8 +1569,43 @@ impl Engine {
         };
         let resp = match resumed {
             Some(r) => r,
-            None => server.request("thread/start", params).await?,
+            None => match server.request("thread/start", params).await {
+                Ok(r) => r,
+                Err(first_err) if agents::mcp_merge::is_codex_mcp_collision_error(&first_err.to_string()) => {
+                    // D1 兜底：若 Codex 首次启动仍报 mcp_servers.<name> 字段合并冲突，递增别名重试一次
+                    merged = agents::mcp_merge::merge_mcp_servers(
+                        &native_mcps,
+                        dp_specs,
+                        read_only,
+                        true,
+                        &existing_aliases,
+                        1,
+                    );
+                    let retry_params = build_codex_params(&merged);
+                    server.request("thread/start", retry_params).await.map_err(|retry_err| {
+                        EngineError::Invalid(format!(
+                            "Codex MCP 服务配置冲突（自动切换别名重试仍失败）：{retry_err}。请检查本机 ~/.codex/config.toml 中的 mcp_servers 配置。"
+                        ))
+                    })?
+                }
+                Err(e) => return Err(e.into()),
+            },
         };
+        let final_env_fp = merged.fingerprint.clone();
+        let connectors_mounted: Vec<String> = merged
+            .mounted_names()
+            .into_iter()
+            .filter(|n| {
+                !n.starts_with(kb_mcp::KB_MCP_SERVER_NAME)
+                    && !n.starts_with(grafana::GRAFANA_MCP_SERVER_NAME)
+                    && !n.starts_with("pds")
+            })
+            .collect();
+        if !merged.aliases.is_empty() {
+            lock(&self.rt)
+                .session_mcp_aliases
+                .insert(session.id.clone(), merged.aliases.clone());
+        }
         let tid = resp
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -1535,6 +1643,7 @@ impl Engine {
                 connectors_mounted,
                 read_only,
                 kb_mcp_url: kb_url,
+                agent_env_fp: final_env_fp,
             },
         );
         Ok(tid)
@@ -2224,11 +2333,77 @@ impl Engine {
             .prepare_for_project(project_id)
             .map(|i| format!("{}|env={}|cap={}", i.fingerprint, target_env.as_deref().unwrap_or(""), is_capsule_task));
         let desired_connectors_fp = self.connectors.combined_fingerprint(project_id);
+        let kb_url = self.ensure_kb_mcp_url(task, session, agent_cfg).await;
+        let grafana_url = if desired_grafana_fp.is_some() {
+            self.grafana
+                .ensure_mcp_url_scoped(&task.id, project_id, target_env.as_deref(), is_capsule_task)
+                .await
+        } else {
+            None
+        };
+        let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
+        let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(cwd));
+        let existing_aliases = if fresh {
+            BTreeMap::new()
+        } else {
+            lock(&self.rt)
+                .session_mcp_aliases
+                .get(&session.id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut dp_specs: Vec<agents::mcp_merge::DevPulseMcpSpec> = Vec::new();
+        if let Some(ref url) = kb_url {
+            dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                base_name: kb_mcp::KB_MCP_SERVER_NAME.into(),
+                url: url.clone(),
+                target_key: None,
+                readonly_enforced: true,
+                enabled_tools: None,
+                startup_timeout_sec: 10,
+                tool_timeout_sec: 20,
+            });
+        }
+        if let Some(ref url) = grafana_url {
+            dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                base_name: grafana::GRAFANA_MCP_SERVER_NAME.into(),
+                url: url.clone(),
+                target_key: None,
+                readonly_enforced: true,
+                enabled_tools: None,
+                startup_timeout_sec: 15,
+                tool_timeout_sec: 30,
+            });
+        }
+        for mc in &custom_mounted {
+            dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                base_name: mc.server_name.clone(),
+                url: mc.url.clone(),
+                target_key: mc.target_key.clone(),
+                readonly_enforced: mc.readonly_only,
+                enabled_tools: mc.enabled_tools.clone(),
+                startup_timeout_sec: 15,
+                tool_timeout_sec: 30,
+            });
+        }
+        let merged = agents::mcp_merge::merge_mcp_servers(
+            &native_mcps,
+            dp_specs,
+            false,
+            true,
+            &existing_aliases,
+            0,
+        );
+        let desired_env_fp = merged.fingerprint.clone();
+
+        // D5 修复：ACP 会话复用条件同时比较 kb_mcp_url 与 agent_env_fp，防止知识来源变更后持失效地址
         if !fresh
             && let Some(existing) = self.acp_sessions.lock().await.get(&session.id).cloned()
             && existing.agent_id == agent_cfg.id
+            && existing.kb_mcp_url == kb_url
             && existing.grafana_fp == desired_grafana_fp
             && existing.connectors_fp == desired_connectors_fp
+            && existing.agent_env_fp == desired_env_fp
         {
             return Ok(existing);
         }
@@ -2240,25 +2415,20 @@ impl Engine {
         let (client, mut rx) =
             acp::AcpClient::spawn(bin, &args, Some(cwd), &[]).await.map_err(|e| EngineError::Invalid(e.to_string()))?;
 
-        let mut mcp_list = Vec::new();
-        if let Some(url) = self.ensure_kb_mcp_url(task, session, agent_cfg).await {
-            mcp_list.push(kb_mcp::KbMcpService::acp_server_entry(&url));
+        let connectors_mounted: Vec<String> = merged
+            .mounted_names()
+            .into_iter()
+            .filter(|n| {
+                !n.starts_with(kb_mcp::KB_MCP_SERVER_NAME)
+                    && !n.starts_with(grafana::GRAFANA_MCP_SERVER_NAME)
+            })
+            .collect();
+        if !merged.aliases.is_empty() {
+            lock(&self.rt)
+                .session_mcp_aliases
+                .insert(session.id.clone(), merged.aliases.clone());
         }
-        if desired_grafana_fp.is_some()
-            && let Some(url) = self
-                .grafana
-                .ensure_mcp_url_scoped(&task.id, project_id, target_env.as_deref(), is_capsule_task)
-                .await
-        {
-            mcp_list.push(grafana::GrafanaService::acp_server_entry(&url));
-        }
-        let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
-        let mut connectors_mounted = Vec::new();
-        for mc in &custom_mounted {
-            mcp_list.push(mc.acp_server_entry());
-            connectors_mounted.push(mc.server_name.clone());
-        }
-        let mcp_servers = Value::Array(mcp_list);
+        let mcp_servers = Value::Array(merged.to_acp_mcp_servers());
         let resumed = if !task.scratch
             && !fresh
             && let Some(ref prev_sid) = session.engine_thread_id
@@ -2333,8 +2503,10 @@ impl Engine {
             client: client.clone(),
             uses_config_options,
             instructions_sent: AtomicBool::new(was_resumed),
+            kb_mcp_url: kb_url,
             grafana_fp: desired_grafana_fp,
             connectors_fp: desired_connectors_fp,
+            agent_env_fp: desired_env_fp,
             connectors_mounted,
             model: Mutex::new(initial_model),
             active_turn: Mutex::new(None),
@@ -2797,23 +2969,65 @@ impl Engine {
         };
         let resume_session_id = if fresh { None } else { session.engine_thread_id.clone() };
         let mcp_config_json = if agent_cfg.driver == DriverKind::ClaudeStream {
-            let mut servers = serde_json::Map::new();
+            let cwd_path = PathBuf::from(&cwd);
+            let native_mcps = agents::mcp_merge::discover_native_mcps(&agent_cfg.id, Some(&cwd_path));
+            let existing_aliases = if fresh {
+                BTreeMap::new()
+            } else {
+                lock(&self.rt)
+                    .session_mcp_aliases
+                    .get(&session.id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let mut dp_specs: Vec<agents::mcp_merge::DevPulseMcpSpec> = Vec::new();
             if let Some(url) = stream_kb_mcp_url {
-                servers.insert(
-                    kb_mcp::KB_MCP_SERVER_NAME.into(),
-                    json!({ "type": "http", "url": url }),
-                );
+                dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                    base_name: kb_mcp::KB_MCP_SERVER_NAME.into(),
+                    url,
+                    target_key: None,
+                    readonly_enforced: true,
+                    enabled_tools: None,
+                    startup_timeout_sec: 10,
+                    tool_timeout_sec: 20,
+                });
             }
             if let Some(url) = stream_grafana_url {
-                servers.insert(
-                    grafana::GRAFANA_MCP_SERVER_NAME.into(),
-                    grafana::GrafanaService::claude_server_entry(&url),
-                );
+                dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                    base_name: grafana::GRAFANA_MCP_SERVER_NAME.into(),
+                    url,
+                    target_key: None,
+                    readonly_enforced: true,
+                    enabled_tools: None,
+                    startup_timeout_sec: 15,
+                    tool_timeout_sec: 30,
+                });
             }
             for mc in &stream_custom_mounted {
-                servers.insert(mc.server_name.clone(), mc.claude_server_entry());
+                dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
+                    base_name: mc.server_name.clone(),
+                    url: mc.url.clone(),
+                    target_key: mc.target_key.clone(),
+                    readonly_enforced: mc.readonly_only,
+                    enabled_tools: mc.enabled_tools.clone(),
+                    startup_timeout_sec: 15,
+                    tool_timeout_sec: 30,
+                });
             }
-            (!servers.is_empty()).then(|| json!({ "mcpServers": servers }).to_string())
+            let merged = agents::mcp_merge::merge_mcp_servers(
+                &native_mcps,
+                dp_specs,
+                read_only,
+                true,
+                &existing_aliases,
+                0,
+            );
+            if !merged.aliases.is_empty() {
+                lock(&self.rt)
+                    .session_mcp_aliases
+                    .insert(session.id.clone(), merged.aliases.clone());
+            }
+            merged.to_claude_mcp_config_json()
         } else {
             None
         };
@@ -4972,7 +5186,7 @@ mod tests {
         };
         lock(&e.rt).threads.insert("th".into(), ThreadCtx {
             session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, connectors_fp: None, connectors_mounted: Vec::new(), read_only: false, kb_mcp_url: None,
+            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, connectors_fp: None, connectors_mounted: Vec::new(), read_only: false, kb_mcp_url: None, agent_env_fp: String::new(),
         });
         let send = |turn: &str, total: i64, last: i64| {
             let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
@@ -5660,6 +5874,7 @@ for line in sys.stdin:
                 connectors_mounted: Vec::new(),
                 read_only: false,
                 kb_mcp_url: None,
+                agent_env_fp: String::new(),
             },
         );
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -5898,6 +6113,7 @@ for line in sys.stdin:
                 connectors_mounted: Vec::new(),
                 read_only: false,
                 kb_mcp_url: None,
+                agent_env_fp: String::new(),
             },
         );
 

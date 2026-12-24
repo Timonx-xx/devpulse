@@ -231,6 +231,10 @@ pub struct MountedConnector {
     pub server_name: String,
     pub url: String,
     pub enabled_tools: Option<Vec<String>>,
+    /// 底层上游目标归一化键（供统一 MCP 合并识别同目标重复）。
+    pub target_key: Option<String>,
+    /// 该连接器是否强制只读过滤。
+    pub readonly_only: bool,
 }
 
 impl MountedConnector {
@@ -1213,11 +1217,24 @@ impl ConnectorsService {
                 map.insert(key, h);
                 u
             };
+            let target_key = match cfg.transport {
+                ConnectorTransport::McpHttp => {
+                    let tk = crate::agents::mcp_merge::normalize_target_key_http(&cfg.url);
+                    (!tk.is_empty()).then_some(tk)
+                }
+                ConnectorTransport::McpStdio => {
+                    let (_, tk) = crate::agents::mcp_merge::normalize_stdio_target_key(&cfg.command, &cfg.args);
+                    (!tk.is_empty()).then_some(tk)
+                }
+                ConnectorTransport::LegacyGrafana => None,
+            };
             mounted.push(MountedConnector {
                 id: item.id,
                 server_name: item.server_name,
                 url,
                 enabled_tools: item.readonly_only.then_some(item.allowed_tools),
+                target_key,
+                readonly_only: item.readonly_only,
             });
         }
         mounted
