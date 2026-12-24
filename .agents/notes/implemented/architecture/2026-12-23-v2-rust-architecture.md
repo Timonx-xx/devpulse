@@ -70,18 +70,17 @@ date: 2026-12-23
 - 线程级只读注入仅在项目授权有效且有非空只读工具列表时启用。Runner 按项目分配回环 MCP 地址，逐次核对授权与白名单并附加上游凭据。共享 Codex、ACP 和 Stream CLI 不透传 PDS 令牌。探测按地址和变量名匹配后仅合并探测字段。详见 `docs/pds-mcp.md`。
 
 ## GitHub 私有仓同步契约
-- 领域层 `devpulse-core::sync`，传输层 `devpulse-runner::sync`，桌面壳每 120 秒一轮（失败指数退避）。教程见 `docs/github-sync.md`。
-- 导出是**结构化白名单**，不做自由文本脱敏：标题、提示词、回复、failure_message、remote_url、路径、自定义分支一律不出本机；
-  新增字段若含自由文本不得直接加入 DTO。仓库只传归一化地址的 UUIDv5（`repo_key`），这是匹配标识，不防字典猜测。
-- 布局 `devices/<设备ID>/{device.json,log/<首seq>.jsonl}`，每台设备只写自己的目录。记录 `seq` = 来源设备 `change_log.seq`。
-- 推送进度以远端自己日志的末条 seq 为真相（`sync_peers.push_cursor` 仅作展示）；拉取游标按设备存于 `sync_peers.pull_cursor`(JSON)，与导入同事务。
-- 合并全序键 `(已删除, rev, origin_device)`，`origin_device` = 最后写入设备（由 `log_change` 统一维护）。会话/回合单写者，只接受 exec_device 写出的记录；
-  任务只能由执行设备删除。导入不写 change_log；重启收敛只处理本机会话并写 change_log。
-- 格式不兼容时递增 `SYNC_FORMAT`，旧客户端跳过该设备目录。仓库地址仅允许 github.com 两种规范写法，推送前匿名探测，公开仓拒绝。
+- 领域层 `devpulse-core::sync`（含 `sync::merge` 整行三方合并与迁移 `0008` 的 `sync_bases` / `sync_conflicts` / `sync_project_aliases`），传输层 `devpulse-runner::sync`，桌面壳每 120 秒一轮（失败指数退避）。教程见 `docs/github-sync.md`。
+- 导出是**结构化白名单**，不做自由文本脱敏：提示词、回复、failure_message、remote_url、路径、自定义分支一律不出本机；任务标题**默认不共享**，仅当本地 `meta["sync_share_task_titles"] = "1"` 时携带限长清洗后的 `title` 字段（`#[serde(default, skip_serializing_if = "Option::is_none")]` 向下兼容）。仓库只传归一化地址（忽略协议、用户名、默认端口、`.git`、尾斜杠与大小写）的 UUIDv5（`repo_key`）。
+- 布局 `devices/<设备ID>/{device.json,log/<首seq>.jsonl}`，每台设备只写自己的目录。记录 `seq` = 来源设备 `change_log.seq`，可选附带 `base_rev`/`base_origin` 以区分顺延更新与并发分支。
+- **三方行级/字段级冲突合并**：同实体不同字段（行）并发改动基于 `sync_bases` 自动合并并写回 `change_log` 传播；同字段（行）并发冲突按 `(已删除, rev, origin_device)` 收敛暂态值，同时将本机与远端双版本持久化至 `sync_conflicts`，由用户在设置页选择保留本机、采用远端或逐字段合并（`sync_resolve_conflict`）。会话/回合保持单写者，任务只能由执行设备删除。
+- **跨设备同仓项目识别合并**：两设备各自登记同一仓库（`repo_key` 一致）时，按不可变全序键 `(created_at, id)` 确定性选定规范项目，迁移检出路径、任务、飞书绑定与 PDS 启用项并写入 `sync_project_aliases`，后续任务引用自动改挂至规范项目。
+- **同步仓历史压缩**：提交数满 200 且距上次压缩 ≥ 24h 自动触发（亦支持 `sync_compact_now` 手动触发），用 `git commit-tree` 将窗口之前旧提交 squash 为单一根提交并逐条重放保留最近 50 条提交，强校验树对象一致后以 `--force-with-lease` 原子推送，并发写入时自动让步；其他设备经 `fetch + hard reset` 透明适配。
+- 推送进度以远端自己日志的末条 seq 为真相（`sync_peers.push_cursor` 仅作展示）；拉取游标按设备存于 `sync_peers.pull_cursor`(JSON)，与导入同事务。格式不兼容时递增 `SYNC_FORMAT`，旧客户端跳过该设备目录。仓库地址仅允许 github.com 两种规范写法，推送与压缩前匿名探测，公开仓拒绝。
 
 ## 已知未做
-- 同步：标题可选共享、字段级合并、已各自登记的同仓项目合并、日志压缩、GitHub 以外托管。
-- hub 实时推送（目前客户端轮询）；会话跨设备迁移；队列（queue）意图。
+- 同步：GitHub 以外托管。
+- 会话跨设备迁移；队列（queue）意图。
 
 ## 本机接口文档与团队生命周期
 

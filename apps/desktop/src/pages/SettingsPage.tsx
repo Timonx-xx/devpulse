@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type CloseBehavior, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig } from "../api";
@@ -36,9 +37,14 @@ export function SettingsPage({ initial }: { initial?: string }) {
   const [s, setS] = useState<EngineSettings | null>(null);
   const hasUpdate = useStore((st) => Boolean(st.updateCheck?.has_update));
   const hasAgentUpdate = useStore((st) => Object.values(st.agentVersions).some((v) => v.has_update));
+  const [hasSyncConflict, setHasSyncConflict] = useState(false);
   const saved = useRef("");
   useEffect(() => {
     api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
+    const checkSync = () => api.syncStatus().then((st) => setHasSyncConflict((st.conflicts?.length ?? 0) > 0)).catch(() => {});
+    checkSync();
+    const un = listen("dp-sync", checkSync);
+    return () => { un.then((f) => f()); };
   }, []);
   /** 只在内容真的变化时写入。 */
   const save = async (next: EngineSettings) => {
@@ -65,7 +71,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
       <div className="set">
         <nav className="set-nav" aria-label="设置分类">
           {PANES.map(([k, label, icon]) => (
-            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => { lastPane = k; setPane(k); }}><Icon name={icon} /><span className="nav-l">{label}</span>{((k === "about" && hasUpdate) || (k === "engine" && hasAgentUpdate)) && <span className="dot dot-w" />}</button>
+            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => { lastPane = k; setPane(k); }}><Icon name={icon} /><span className="nav-l">{label}</span>{((k === "about" && hasUpdate) || (k === "engine" && hasAgentUpdate) || (k === "sync" && hasSyncConflict)) && <span className="dot dot-w" />}</button>
           ))}
         </nav>
         <div className="set-body" key={pane}><div className="set-form"><h2>{PANES.find((p) => p[0] === pane)![1]}</h2>{view[pane]}</div></div>

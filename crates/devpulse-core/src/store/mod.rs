@@ -325,6 +325,15 @@ impl Store {
                 )
                 .optional()?;
             if let Some(id) = synced {
+                let sanitized = remote_url
+                    .map(crate::remote::sanitize_remote)
+                    .filter(|s| !s.is_empty());
+                if let Some(ref clean) = sanitized {
+                    self.conn.execute(
+                        "UPDATE projects SET remote_url=COALESCE(remote_url, ?1) WHERE id=?2",
+                        params![clean, id],
+                    )?;
+                }
                 self.conn.execute(
                     "INSERT INTO project_checkouts(project_id,device_id,path,updated_at) VALUES (?1,?2,?3,?4)",
                     params![id, self.device_id, local_path, now_ms()],
@@ -346,6 +355,7 @@ impl Store {
         )?;
         if space_id == self.local_space_id {
             log_change(&tx, "project", &id, "upsert", 1, &self.device_id)?;
+            crate::sync::record_initial_project_base(&tx, &id, name, key.as_deref(), &self.device_id, now)?;
         }
         tx.commit()?;
         self.get_project(&id)
@@ -598,6 +608,16 @@ impl Store {
         if !input.scratch {
             log_change(&tx, "task", &task_id, "upsert", 1, &self.device_id)?;
             log_change(&tx, "session", &session_id, "upsert", 1, &self.device_id)?;
+            if space_id == self.local_space_id {
+                crate::sync::record_initial_task_base(
+                    &tx,
+                    &task_id,
+                    input.project_id.as_deref(),
+                    &title,
+                    &self.device_id,
+                    now,
+                )?;
+            }
         }
         tx.commit()?;
         self.task_detail(&task_id)
@@ -1278,7 +1298,7 @@ fn ensure_meta(conn: &Connection, key: &str, init: impl FnOnce() -> String) -> R
     Ok(v)
 }
 
-fn log_change(tx: &Transaction, entity: &str, id: &str, op: &str, rev: i64, device: &str) -> Result<()> {
+pub(crate) fn log_change(tx: &Transaction, entity: &str, id: &str, op: &str, rev: i64, device: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO change_log(entity,entity_id,op,rev,device_id,changed_at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![entity, id, op, rev, device, now_ms()],

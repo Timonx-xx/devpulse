@@ -225,4 +225,43 @@ WHERE status = 'done' AND deleted_at IS NULL
        WHERE s.task_id = tasks.id AND s.deleted_at IS NULL
        ORDER BY s.created_at DESC, s.id DESC, t.ordinal DESC LIMIT 1) = 'interrupted';
 "#,
+    // 0008 —— 多设备同步增强：三方合并基线、待人工选择冲突记录与跨设备同仓项目别名映射
+    r#"
+CREATE TABLE sync_bases (
+  entity        TEXT NOT NULL,
+  entity_id     TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  rev           INTEGER NOT NULL,
+  origin_device TEXT NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  PRIMARY KEY (entity, entity_id)
+);
+
+CREATE TABLE sync_conflicts (
+  id              TEXT PRIMARY KEY,
+  entity          TEXT NOT NULL,
+  entity_id       TEXT NOT NULL,
+  entity_label    TEXT NOT NULL,
+  conflict_fields TEXT NOT NULL,
+  base_json       TEXT,
+  local_json      TEXT NOT NULL,
+  remote_json     TEXT NOT NULL,
+  remote_device   TEXT NOT NULL,
+  remote_name     TEXT NOT NULL,
+  remote_rev      INTEGER NOT NULL,
+  remote_seq      INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  UNIQUE (entity, entity_id)
+);
+CREATE INDEX idx_sync_conflicts_updated ON sync_conflicts(updated_at DESC);
+
+CREATE TABLE sync_project_aliases (
+  alias_id     TEXT PRIMARY KEY,
+  canonical_id TEXT NOT NULL,
+  repo_key     TEXT NOT NULL,
+  merged_at    INTEGER NOT NULL
+);
+CREATE INDEX idx_sync_project_aliases_canonical ON sync_project_aliases(canonical_id);
+"#,
 ];

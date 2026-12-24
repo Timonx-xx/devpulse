@@ -1370,3 +1370,16 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .kbh-sub { font-size: 12px; line-height: 17px; color: var(--l2); }
 .kbh-long { grid-template-columns: minmax(0, 1fr) auto; padding-block: 6px; } .kbh-long .kbh-sub { grid-column: 1 / -1; }
 @container (max-width: 760px) { .kbh-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .kbh-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* ---------- 多设备同步双版本冲突选择 ---------- */
+.sync-conflicts { display: flex; flex-direction: column; }
+.sync-conflict { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; border-top: .5px solid var(--sep); }
+.sync-conflict:first-child { border-top: 0; }
+.sync-conflict-h { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--l1); }
+.sync-conflict-grid { display: flex; flex-direction: column; gap: 6px; }
+.sync-conflict-row { display: grid; grid-template-columns: 80px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: stretch; }
+.sync-conflict-field { font-size: 12px; color: var(--l2); display: flex; align-items: center; }
+.sync-ver { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: var(--r-sm); background: var(--fill); border: .5px solid var(--sep); font-size: 12px; color: var(--l1); cursor: pointer; }
+.sync-ver small { font-size: 10.5px; color: var(--l3); }
+.sync-ver.sel { border-color: var(--accent); background: var(--accent-bg); }
+.sync-conflict-act { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }

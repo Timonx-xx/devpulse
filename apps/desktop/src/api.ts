@@ -706,11 +706,48 @@ export interface RestorePlan {
   fetched: boolean; exact_commit: boolean; note: string;
 }
 export interface CapsuleRestorePreview { plan: RestorePlan; prompt: string }
-export interface SyncStatus {
-  enabled: boolean; target: string | null; device_name: string; last_ok_at: number | null; last_error: string | null;
-  devices: Record<string, { seq: number; name: string; last_push_at: number }>;
+export type SyncFieldSide = "local" | "remote";
+export interface SyncConflict {
+  id: string;
+  entity: "task" | "project" | string;
+  entity_id: string;
+  entity_label: string;
+  conflict_fields: string[];
+  base: Record<string, unknown> | null;
+  local: Record<string, unknown>;
+  remote: Record<string, unknown>;
+  remote_device: string;
+  remote_name: string;
+  remote_rev: number;
+  remote_seq: number;
+  created_at: number;
+  updated_at: number;
 }
-export interface SyncReport { pushed: number; applied: number; kept_local: number; rejected: number; warnings: string[] }
+export type ConflictResolution =
+  | { mode: "local" }
+  | { mode: "remote" }
+  | { mode: "fields"; fields: Record<string, SyncFieldSide> };
+export interface CompactReport {
+  before_commits: number;
+  after_commits: number;
+  squashed_commits: number;
+}
+export interface SyncStatus {
+  enabled: boolean; target: string | null; device_name: string;
+  share_task_titles: boolean;
+  last_ok_at: number | null; last_error: string | null;
+  last_compact_at: number | null;
+  history_commits: number | null;
+  keep_recent_commits: number;
+  compact_trigger_commits: number;
+  devices: Record<string, { seq: number; name: string; last_push_at: number }>;
+  conflicts: SyncConflict[];
+}
+export interface SyncReport {
+  pushed: number; applied: number; auto_merged: number; conflicts: number;
+  projects_merged: number; kept_local: number; rejected: number; compacted_commits: number;
+  warnings: string[];
+}
 export interface AppInfo {
   version: string;
   build_tag?: string | null;
@@ -1203,6 +1240,10 @@ export const api = {
   syncConfigure: (url: string, name: string) => invoke<void>("sync_configure", { url, name }),
   syncDisable: () => invoke<void>("sync_disable"),
   syncNow: () => invoke<SyncReport | null>("sync_now"),
+  syncSetShareTitles: (enabled: boolean) => invoke<number>("sync_set_share_titles", { enabled }),
+  syncResolveConflict: (conflictId: string, resolution: ConflictResolution) =>
+    invoke<void>("sync_resolve_conflict", { conflictId, resolution }),
+  syncCompactNow: () => invoke<CompactReport>("sync_compact_now"),
   hubSpaces: () => invoke<HubSpaceState[]>("hub_spaces"),
   hubStreamStatus: () => invoke<HubStreamStatus[]>("hub_stream_status"),
   hubKbPull: (spaceId: string, hubProjectId?: string | null) =>

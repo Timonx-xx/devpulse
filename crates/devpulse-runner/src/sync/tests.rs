@@ -202,3 +202,144 @@ fn public_probe_distinguishes_auth_denied_from_network_error() {
         PublicProbe::Unreachable(_)
     ));
 }
+
+#[test]
+fn periodic_history_compaction_squashes_old_commits_and_keeps_recent_window() {
+    let lab = Lab::new();
+    let (a, b) = (lab.device("a"), lab.device("b"));
+    let policy = CompactionPolicy { keep_recent: 4, trigger_commits: 10, min_interval_ms: 0 };
+    a.set_compaction_policy(policy);
+    b.set_compaction_policy(policy);
+
+    let mut task_ids = Vec::new();
+    // 连续推送 9 次，尚未达到 10 次触发阈值
+    for _ in 0..9 {
+        task_ids.push(add_task(&a));
+        let r = sync(&a);
+        assert_eq!(r.compacted_commits, 0);
+    }
+    let count = || -> usize {
+        git::run(Path::new(&lab.remote()), &["rev-list", "--count", "refs/heads/main"])
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(count(), 9);
+    // B 在压缩前先同步一次
+    sync(&b);
+    assert_eq!(lock(&b.store).list_tasks().unwrap().len(), 9);
+
+    // 第 10 次推送触发定期压缩：6 条旧提交压成 1 条根提交 + 保留最近 4 条 = 5 条
+    task_ids.push(add_task(&a));
+    let r10 = sync(&a);
+    assert_eq!(r10.compacted_commits, 6, "应压缩 6 条旧提交");
+    assert_eq!(count(), 5, "压缩后应保留 1 条快照根提交 + 4 条最近窗口提交");
+    let root_sha = git::run(Path::new(&lab.remote()), &["rev-list", "--max-parents=0", "refs/heads/main"]).unwrap();
+    let root_msg = git::run(Path::new(&lab.remote()), &["log", "-1", "--format=%s", &root_sha]).unwrap();
+    assert!(root_msg.contains("compact 6 commits"), "{root_msg}");
+
+    // 压缩后 B 继续同步并追加新任务，透明无缝适配
+    sync(&b);
+    assert_eq!(lock(&b.store).list_tasks().unwrap().len(), 10);
+    task_ids.push(add_task(&b));
+    assert_eq!(sync(&b).pushed, 3);
+    assert_eq!(count(), 6);
+
+    // 压缩后新加入的设备 C 仍可完整拉取全部历史任务
+    let c = lab.device("c");
+    sync(&c);
+    for id in &task_ids {
+        assert!(lock(&c.store).get_task(id).is_ok(), "新设备应能拉取任务 {id}");
+    }
+}
+
+#[test]
+fn manual_compact_now_squashes_and_is_idempotent_within_window() {
+    let lab = Lab::new();
+    let a = lab.device("a");
+    // 自动阈值设高，验证手动压缩忽略自动阈值
+    a.set_compaction_policy(CompactionPolicy { keep_recent: 3, trigger_commits: 100, min_interval_ms: 86_400_000 });
+    for _ in 0..7 {
+        add_task(&a);
+        assert_eq!(sync(&a).compacted_commits, 0);
+    }
+    let r1 = a.compact_now().unwrap();
+    assert_eq!(r1, CompactReport { before_commits: 7, after_commits: 4, squashed_commits: 4 });
+    let st = a.status().unwrap();
+    assert_eq!(st.history_commits, Some(4));
+    assert!(st.last_compact_at.is_some());
+
+    // 再次手动压缩：旧提交仅 1 条（根提交），幂等不重复重写
+    let r2 = a.compact_now().unwrap();
+    assert_eq!(r2, CompactReport { before_commits: 4, after_commits: 4, squashed_commits: 0 });
+}
+
+#[test]
+fn end_to_end_same_repo_merge_title_switch_and_conflict_resolution() {
+    let lab = Lab::new();
+    let (a, b) = (lab.device("a"), lab.device("b"));
+    assert!(!a.status().unwrap().share_task_titles);
+
+    // 两设备各自添加同一仓库并建任务；A 开启标题共享，B 保持关闭
+    let (pa, ta) = {
+        let mut s = lock(&a.store);
+        let p = s.add_project("app-a", "/work/a/app", Some("git@github.com:Team/App.git")).unwrap().project.id;
+        let t = s
+            .create_task(&NewTask { title: Some("修复登录".into()), project_id: Some(p.clone()), ..Default::default() })
+            .unwrap()
+            .task
+            .id;
+        (p, t)
+    };
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let tb = {
+        let mut s = lock(&b.store);
+        let p = s.add_project("app-b", "/work/b/app", Some("https://github.com/team/app/")).unwrap().project.id;
+        s.create_task(&NewTask { title: Some("私密标题".into()), project_id: Some(p), ..Default::default() })
+            .unwrap()
+            .task
+            .id
+    };
+
+    a.set_share_task_titles(true).unwrap();
+    sync(&a);
+    let rb = sync(&b);
+    assert!(rb.projects_merged >= 1);
+    sync(&a);
+
+    // 两端均只剩 1 个规范项目，A 的标题同步给 B，B 的私密标题不外泄
+    assert_eq!(lock(&a.store).list_projects().unwrap().len(), 1);
+    assert_eq!(lock(&b.store).list_projects().unwrap().len(), 1);
+    assert_eq!(lock(&b.store).get_task(&ta).unwrap().title, "修复登录");
+    assert_ne!(lock(&a.store).get_task(&tb).unwrap().title, "私密标题");
+    assert_eq!(lock(&b.store).get_task(&tb).unwrap().project_id.as_deref(), Some(pa.as_str()));
+
+    // 不同字段并发修改自动合并
+    lock(&a.store).set_task_pinned(&ta, true).unwrap();
+    lock(&b.store).set_task_status(&ta, TaskStatus::Done).unwrap();
+    sync(&a);
+    let rb2 = sync(&b);
+    assert_eq!(rb2.auto_merged, 1);
+    assert_eq!(rb2.conflicts, 0);
+    sync(&a);
+    for dev in [&a, &b] {
+        let t = lock(&dev.store).get_task(&ta).unwrap();
+        assert!(t.pinned && t.status == TaskStatus::Done);
+    }
+
+    // 同字段并发修改保留双版本冲突并经人工裁决收敛
+    lock(&a.store).set_task_status(&ta, TaskStatus::Stopped).unwrap();
+    lock(&b.store).set_task_status(&ta, TaskStatus::Attention).unwrap();
+    sync(&a);
+    let rb3 = sync(&b);
+    assert_eq!(rb3.conflicts, 1);
+    let conflicts = b.list_conflicts().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    b.resolve_conflict(&conflicts[0].id, ConflictResolution::Local).unwrap();
+    sync(&b);
+    sync(&a);
+    assert!(a.list_conflicts().unwrap().is_empty());
+    assert!(b.list_conflicts().unwrap().is_empty());
+    assert_eq!(lock(&a.store).get_task(&ta).unwrap().status, TaskStatus::Attention);
+    assert_eq!(lock(&b.store).get_task(&ta).unwrap().status, TaskStatus::Attention);
+}

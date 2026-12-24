@@ -223,3 +223,196 @@ fn missing_parent_defers_cursor_until_parent_arrives() {
     assert!(c.get_task(&task_b.task.id).is_ok());
     assert_eq!(c.sync_peer(P).unwrap().unwrap().devices[b.device_id()].seq, b_max_seq);
 }
+
+#[test]
+fn line_merge_3way_auto_merges_different_lines_and_keeps_same_line_conflict() {
+    let base = "line1\nline2\nline3\nline4";
+    // 同文件不同行修改：自动合并，无冲突
+    let local = "line1-A\nline2\nline3\nline4";
+    let remote = "line1\nline2\nline3\nline4-B";
+    let clean = merge_lines_3way(base, local, remote);
+    assert!(clean.is_clean(), "不同行改动不应冲突: {:?}", clean.conflicts);
+    assert_eq!(clean.merged, "line1-A\nline2\nline3\nline4-B");
+
+    // 同一行改为相同内容：自动消解，无冲突
+    let same = merge_lines_3way(base, "line1\nline2-X\nline3\nline4", "line1\nline2-X\nline3\nline4");
+    assert!(same.is_clean());
+    assert_eq!(same.merged, "line1\nline2-X\nline3\nline4");
+
+    // 同一行改为不同内容 + 不同行改动混合：不同行自动合并，同行冲突保留双版本
+    let local_c = "line1-A\nline2-LOCAL\nline3\nline4";
+    let remote_c = "line1\nline2-REMOTE\nline3\nline4-B";
+    let res = merge_lines_3way(base, local_c, remote_c);
+    assert!(!res.is_clean());
+    assert_eq!(res.conflicts.len(), 1);
+    assert_eq!(res.conflicts[0].base_lines, vec!["line2"]);
+    assert_eq!(res.conflicts[0].local_lines, vec!["line2-LOCAL"]);
+    assert_eq!(res.conflicts[0].remote_lines, vec!["line2-REMOTE"]);
+    assert!(res.merged.contains("<<<<<<< local\nline2-LOCAL\n=======\nline2-REMOTE\n>>>>>>> remote"));
+    assert!(res.merged.contains("line1-A"));
+    assert!(res.merged.contains("line4-B"));
+
+    // 人工选择保留本机或远端
+    assert_eq!(
+        apply_line_conflict_choices(&res.merged, &[FieldSide::Local]),
+        "line1-A\nline2-LOCAL\nline3\nline4-B"
+    );
+    assert_eq!(
+        apply_line_conflict_choices(&res.merged, &[FieldSide::Remote]),
+        "line1-A\nline2-REMOTE\nline3\nline4-B"
+    );
+}
+
+#[test]
+fn different_field_concurrent_edits_auto_merge_without_conflict() {
+    let (mut a, mut b) = (dev(), dev());
+    let id = seed(&mut a).task.id;
+    pull(&mut b, &a);
+
+    // A 连续多次修改 pinned（rev 更高），B 同时修改 status 与 archived（不同字段）
+    a.set_task_pinned(&id, true).unwrap();
+    a.set_task_pinned(&id, false).unwrap();
+    a.set_task_pinned(&id, true).unwrap();
+    b.set_task_status(&id, TaskStatus::Done).unwrap();
+    b.set_task_archived(&id, true).unwrap();
+
+    let st_a = pull(&mut a, &b);
+    assert_eq!(st_a.conflicts, 0, "不同字段修改不应报冲突");
+    assert_eq!(st_a.auto_merged, 1, "应自动合并不同字段修改");
+    assert!(a.list_sync_conflicts().unwrap().is_empty());
+
+    let ta = a.get_task(&id).unwrap();
+    assert!(ta.pinned);
+    assert_eq!(ta.status, TaskStatus::Done);
+    assert!(ta.archived_at.is_some());
+
+    // A 将合并结果同步回 B，B 干净收敛且不产生额外冲突
+    let st_b = pull(&mut b, &a);
+    assert_eq!(st_b.conflicts, 0);
+    let tb = b.get_task(&id).unwrap();
+    assert!(tb.pinned);
+    assert_eq!(tb.status, TaskStatus::Done);
+    assert!(tb.archived_at.is_some());
+}
+
+#[test]
+fn same_field_conflict_preserves_both_versions_and_manual_resolution_converges() {
+    let (mut a, mut b) = (dev(), dev());
+    let id = seed(&mut a).task.id;
+    pull(&mut b, &a);
+
+    // 两端离线同时改 status 为不同值；A 另外还改了 pinned（不冲突字段应自动保留）
+    a.set_task_pinned(&id, true).unwrap();
+    a.set_task_status(&id, TaskStatus::Done).unwrap();
+    b.set_task_status(&id, TaskStatus::Attention).unwrap();
+
+    let st_a = pull(&mut a, &b);
+    assert_eq!(st_a.conflicts, 1, "同字段并发修改应产生待人工选择冲突");
+    let conflicts = a.list_sync_conflicts().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    let c = &conflicts[0];
+    assert_eq!(c.entity, "task");
+    assert_eq!(c.entity_id, id);
+    assert_eq!(c.conflict_fields, vec!["status"]);
+    assert_eq!(c.local["status"], "done");
+    assert_eq!(c.remote["status"], "attention");
+    assert!(a.get_task(&id).unwrap().pinned, "不冲突的 pinned 改动应自动保留");
+
+    // 人工在 A 选择采用远端版本（Attention）
+    a.resolve_sync_conflict(&c.id, ConflictResolution::Remote).unwrap();
+    assert!(a.list_sync_conflicts().unwrap().is_empty());
+    let ta = a.get_task(&id).unwrap();
+    assert_eq!(ta.status, TaskStatus::Attention);
+    assert!(ta.pinned);
+
+    // 同步回 B：B 自动收敛到人工裁决结果，且无冲突残留
+    pull(&mut b, &a);
+    assert!(b.list_sync_conflicts().unwrap().is_empty());
+    let tb = b.get_task(&id).unwrap();
+    assert_eq!(tb.status, TaskStatus::Attention);
+    assert!(tb.pinned);
+}
+
+#[test]
+fn two_devices_independently_added_same_repo_merge_into_one_project() {
+    let (mut a, mut b) = (dev(), dev());
+    // 两设备离线各自登记同一仓库（不同协议、大小写与后缀），并各自创建任务
+    let pa = a.add_project("demo-a", "/work/a/demo", Some("git@github.com:Org/Demo.git")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let pb = b.add_project("demo-b", "/work/b/demo", Some("https://github.com/org/demo/")).unwrap();
+    assert_ne!(pa.project.id, pb.project.id);
+
+    let ta = a
+        .create_task(&NewTask { title: Some("A任务".into()), project_id: Some(pa.project.id.clone()), ..Default::default() })
+        .unwrap();
+    let tb = b
+        .create_task(&NewTask { title: Some("B任务".into()), project_id: Some(pb.project.id.clone()), ..Default::default() })
+        .unwrap();
+
+    // B 端给项目挂一个 PDS 启用配置，验证合并时连带迁移
+    b.meta_set("pds_mcp_config", Some(&json!({"enabled_project_ids": [pb.project.id]}).to_string())).unwrap();
+
+    // A 拉 B、B 拉 A
+    let st_a = pull(&mut a, &b);
+    let st_b = pull(&mut b, &a);
+    assert!(st_a.projects_merged >= 1, "A 应识别并合并同仓项目");
+    assert!(st_b.projects_merged >= 1, "B 应识别并合并同仓项目");
+
+    let projs_a = a.list_projects().unwrap();
+    let projs_b = b.list_projects().unwrap();
+    assert_eq!(projs_a.len(), 1, "A 合并后只应有 1 个项目");
+    assert_eq!(projs_b.len(), 1, "B 合并后只应有 1 个项目");
+    assert_eq!(projs_a[0].project.id, pa.project.id);
+    assert_eq!(projs_b[0].project.id, pa.project.id);
+    assert_eq!(projs_a[0].local_path.as_deref(), Some("/work/a/demo"));
+    assert_eq!(projs_b[0].local_path.as_deref(), Some("/work/b/demo"));
+
+    // 两端任务全部归属同一个规范项目
+    assert_eq!(a.get_task(&ta.task.id).unwrap().project_id.as_deref(), Some(pa.project.id.as_str()));
+    assert_eq!(a.get_task(&tb.task.id).unwrap().project_id.as_deref(), Some(pa.project.id.as_str()));
+    assert_eq!(b.get_task(&ta.task.id).unwrap().project_id.as_deref(), Some(pa.project.id.as_str()));
+    assert_eq!(b.get_task(&tb.task.id).unwrap().project_id.as_deref(), Some(pa.project.id.as_str()));
+
+    let pds_cfg: serde_json::Value = serde_json::from_str(&b.meta_get("pds_mcp_config").unwrap().unwrap()).unwrap();
+    assert_eq!(pds_cfg["enabled_project_ids"], json!([pa.project.id]));
+}
+
+#[test]
+fn optional_task_title_sharing_defaults_off_and_supports_conflict_choice() {
+    let (mut a, mut b) = (dev(), dev());
+    assert!(!a.sync_share_task_titles().unwrap(), "默认不共享任务标题");
+
+    let d = seed(&mut a);
+    let id = d.task.id;
+    pull(&mut b, &a);
+    assert!(b.get_task(&id).unwrap().title.starts_with("书房主机 的任务 #"));
+
+    // 开启 A 的任务标题共享后，已有任务标题自动同步给 B
+    let queued = a.set_sync_share_task_titles(true).unwrap();
+    assert_eq!(queued, 1);
+    pull(&mut b, &a);
+    assert_eq!(b.get_task(&id).unwrap().title, "TITLE-LOCAL");
+
+    // 两端都开启标题共享并并发重命名为不同标题 -> 产生 title 冲突并保留双版本
+    b.set_sync_share_task_titles(true).unwrap();
+    a.rename_task(&id, "A的新标题", TitleSource::User).unwrap();
+    b.rename_task(&id, "B的新标题", TitleSource::User).unwrap();
+    let st_b = pull(&mut b, &a);
+    assert_eq!(st_b.conflicts, 1);
+    let c = &b.list_sync_conflicts().unwrap()[0];
+    assert_eq!(c.conflict_fields, vec!["title"]);
+    assert_eq!(c.local["title"], "B的新标题");
+    assert_eq!(c.remote["title"], "A的新标题");
+
+    // 逐字段选择采用本机标题
+    let mut picks = BTreeMap::new();
+    picks.insert("title".into(), FieldSide::Local);
+    b.resolve_sync_conflict(&c.id, ConflictResolution::Fields(picks)).unwrap();
+    assert_eq!(b.get_task(&id).unwrap().title, "B的新标题");
+
+    // 关闭标题共享后不再导出标题
+    b.set_sync_share_task_titles(false).unwrap();
+    b.rename_task(&id, "SECRET-TITLE-OFF", TitleSource::User).unwrap();
+    let exported = serde_json::to_string(&b.export_since(0).unwrap()).unwrap();
+    assert!(!exported.contains("SECRET-TITLE-OFF"), "关闭共享后不得导出标题");
+}

@@ -6,16 +6,21 @@
 //! devices/<设备ID>/log/<首条seq 12位>.jsonl  只追加，每段至多 SEGMENT 条
 //! ```
 //! 每台设备只写自己的目录，git 层面不存在内容冲突；并发推送被拒时以远端为准重建后重试。
+//! 历史提交超过阈值且满足周期间隔时，自动将窗口之前的旧同步提交 squash 为单一基线提交，
+//! 保留最近窗口提交逐条可读，并用 `--force-with-lease` 安全原子推送，绝不覆盖并发写入。
 //! 本地克隆是可丢弃缓存：推送进度以远端自己目录的最后一条 seq 为真相，因此推送后崩溃、
-//! 远端被清空重建都能自愈。登录完全交给系统 git，DevPulse 不接触。
+//! 远端被清空重建或历史压缩后都能自愈。登录完全交给系统 git，DevPulse 不接触。
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use devpulse_core::ids::now_ms;
-use devpulse_core::sync::{DeviceBatch, PeerDevice, SYNC_FORMAT, SyncRecord, valid_id};
+use devpulse_core::sync::{
+    ConflictResolution, DeviceBatch, PeerDevice, SYNC_FORMAT, SyncConflict, SyncRecord, valid_id,
+};
 use devpulse_core::{Store, StoreError};
 use serde::{Deserialize, Serialize};
 
@@ -27,9 +32,33 @@ const REMOTE_REF: &str = "refs/remotes/origin/main";
 const SEGMENT: usize = 500;
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 const PUSH_ATTEMPTS: u32 = 5;
+const COMPACT_ATTEMPTS: u32 = 3;
 const META_NAME: &str = "sync_device_name";
 const META_LAST_OK: &str = "sync_last_ok_at";
 const META_LAST_ERROR: &str = "sync_last_error";
+const META_LAST_COMPACT: &str = "sync_last_compact_at";
+const META_HISTORY_COMMITS: &str = "sync_history_commits";
+
+/// 同步仓历史压缩策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionPolicy {
+    /// 保留最近多少个同步提交不压缩（默认 50）。
+    pub keep_recent: usize,
+    /// 提交总数达到多少时触发定期自动压缩（默认 200）。
+    pub trigger_commits: usize,
+    /// 自动压缩最小时间间隔（毫秒，默认 24 小时）。
+    pub min_interval_ms: i64,
+}
+
+impl Default for CompactionPolicy {
+    fn default() -> Self {
+        Self {
+            keep_recent: 50,
+            trigger_commits: 200,
+            min_interval_ms: 24 * 60 * 60 * 1000,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -50,19 +79,36 @@ pub struct SyncStatus {
     pub enabled: bool,
     pub target: Option<String>,
     pub device_name: String,
+    pub share_task_titles: bool,
     pub last_ok_at: Option<i64>,
     pub last_error: Option<String>,
+    pub last_compact_at: Option<i64>,
+    pub history_commits: Option<usize>,
+    pub keep_recent_commits: usize,
+    pub compact_trigger_commits: usize,
     pub devices: BTreeMap<String, PeerDevice>,
+    pub conflicts: Vec<SyncConflict>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SyncReport {
     pub pushed: usize,
     pub applied: usize,
+    pub auto_merged: usize,
+    pub conflicts: usize,
+    pub projects_merged: usize,
     pub kept_local: usize,
     pub rejected: usize,
+    pub compacted_commits: usize,
     /// 不影响其他设备的局部问题（某台设备格式过新、日志损坏等）。
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct CompactReport {
+    pub before_commits: usize,
+    pub after_commits: usize,
+    pub squashed_commits: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +121,7 @@ struct DeviceFile {
 pub struct GithubSync {
     store: Arc<Mutex<Store>>,
     dir: Mutex<PathBuf>,
+    policy: Mutex<CompactionPolicy>,
     /// 同一时刻只允许一次同步操作本地克隆。
     gate: Mutex<()>,
 }
@@ -170,7 +217,16 @@ fn probe_public(dir: &Path, slug: &str) -> PublicProbe {
 
 impl GithubSync {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: &Path) -> Self {
-        Self { store, dir: Mutex::new(data_dir.join("sync")), gate: Mutex::new(()) }
+        Self {
+            store,
+            dir: Mutex::new(data_dir.join("sync")),
+            policy: Mutex::new(CompactionPolicy::default()),
+            gate: Mutex::new(()),
+        }
+    }
+
+    pub fn set_compaction_policy(&self, policy: CompactionPolicy) {
+        *lock(&self.policy) = policy;
     }
 
     pub fn set_data_dir(&self, data_dir: &Path) {
@@ -181,14 +237,38 @@ impl GithubSync {
     pub fn status(&self) -> Result<SyncStatus> {
         let s = lock(&self.store);
         let peer = s.sync_peer(PEER)?;
+        let policy = *lock(&self.policy);
         Ok(SyncStatus {
             enabled: peer.is_some(),
             target: peer.as_ref().map(|p| p.target.clone()),
             device_name: device_name(&s)?,
+            share_task_titles: s.sync_share_task_titles()?,
             last_ok_at: s.meta_get(META_LAST_OK)?.and_then(|v| v.parse().ok()),
             last_error: s.meta_get(META_LAST_ERROR)?,
+            last_compact_at: s.meta_get(META_LAST_COMPACT)?.and_then(|v| v.parse().ok()),
+            history_commits: s.meta_get(META_HISTORY_COMMITS)?.and_then(|v| v.parse().ok()),
+            keep_recent_commits: policy.keep_recent,
+            compact_trigger_commits: policy.trigger_commits,
             devices: peer.map(|p| p.devices).unwrap_or_default(),
+            conflicts: s.list_sync_conflicts()?,
         })
+    }
+
+    /// 切换「共享任务标题」开关（默认不共享）。
+    pub fn set_share_task_titles(&self, enabled: bool) -> Result<usize> {
+        let _g = lock(&self.gate);
+        Ok(lock(&self.store).set_sync_share_task_titles(enabled)?)
+    }
+
+    /// 列出所有待人工选择的同步冲突。
+    pub fn list_conflicts(&self) -> Result<Vec<SyncConflict>> {
+        Ok(lock(&self.store).list_sync_conflicts()?)
+    }
+
+    /// 按人工选择解决一条同步冲突（写入变更日志，下轮同步自动推送收敛）。
+    pub fn resolve_conflict(&self, conflict_id: &str, resolution: ConflictResolution) -> Result<()> {
+        let _g = lock(&self.gate);
+        Ok(lock(&self.store).resolve_sync_conflict(conflict_id, resolution)?)
     }
 
     /// 校验地址与私有性、确认系统 git 可访问后启用。首次启用要求匿名 HTTPS 探测明确返回鉴权拒绝。
@@ -217,12 +297,66 @@ impl GithubSync {
             let mut s = lock(&self.store);
             s.remove_sync_peer(PEER)?;
             s.meta_set(META_LAST_ERROR, None)?;
+            s.meta_set(META_HISTORY_COMMITS, None)?;
         }
         let dir = lock(&self.dir).clone();
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }
         Ok(())
+    }
+
+    /// 手动立即压缩同步仓历史（忽略触发提交数阈值与周期冷却，只要旧提交大于保留窗口即压缩）。
+    pub fn compact_now(&self) -> Result<CompactReport> {
+        let _g = lock(&self.gate);
+        let Some(peer) = lock(&self.store).sync_peer(PEER)? else {
+            return Err(SyncError::Invalid("尚未启用多设备同步".into()));
+        };
+        let policy = *lock(&self.policy);
+        let repo = self.prepare_clone(&peer.target)?;
+        if let Ok(slug) = parse_target(&peer.target) {
+            self.ensure_private(&slug, false)?;
+        }
+        for attempt in 0..COMPACT_ATTEMPTS {
+            let Some(old_head) = remote_head(&repo) else {
+                return Ok(CompactReport::default());
+            };
+            let commits = list_commits_chronological(&repo, &old_head)?;
+            let before = commits.len();
+            let squash_count = before.saturating_sub(policy.keep_recent);
+            if squash_count <= 1 {
+                let mut s = lock(&self.store);
+                s.meta_set(META_HISTORY_COMMITS, Some(&before.to_string()))?;
+                return Ok(CompactReport { before_commits: before, after_commits: before, squashed_commits: 0 });
+            }
+            let new_head = build_compacted_history(&repo, &commits, squash_count, policy.keep_recent)?;
+            let lease = format!("--force-with-lease=refs/heads/main:{old_head}");
+            let refspec = format!("{new_head}:refs/heads/main");
+            match git::run(&repo, &["push", "--quiet", &lease, "origin", &refspec]) {
+                Ok(_) => {
+                    let after = 1 + policy.keep_recent;
+                    git::run(&repo, &["update-ref", REMOTE_REF, &new_head])?;
+                    let _ = git::run(&repo, &["reset", "--quiet", "--hard", REMOTE_REF]);
+                    let _ = git::run(&repo, &["gc", "--prune=now", "--quiet"]);
+                    let mut s = lock(&self.store);
+                    s.meta_set(META_LAST_COMPACT, Some(&now_ms().to_string()))?;
+                    s.meta_set(META_HISTORY_COMMITS, Some(&after.to_string()))?;
+                    return Ok(CompactReport {
+                        before_commits: before,
+                        after_commits: after,
+                        squashed_commits: squash_count,
+                    });
+                }
+                Err(e) => {
+                    git::run(&repo, &["fetch", "--quiet", "--prune", "origin"])?;
+                    if remote_head(&repo).as_deref() == Some(old_head.as_str()) {
+                        return Err(e.into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200 << attempt));
+                }
+            }
+        }
+        Err(SyncError::Invalid("其他设备正在同时推送，历史压缩已让步，请稍后重试".into()))
     }
 
     /// 执行一轮同步（阻塞）。未启用时返回 `None`。
@@ -248,15 +382,25 @@ impl GithubSync {
             let base = checkout_remote(&repo)?;
             report.warnings.clear();
             self.pull(&repo, &mut report)?;
-            let Some((count, head)) = self.write_own_log(&repo)? else { return Ok(report) };
+            let Some((records, head)) = self.write_own_log(&repo)? else {
+                report.compacted_commits = self.maybe_auto_compact(&repo, target)?;
+                return Ok(report);
+            };
             // 每次外发前复核，防止仓库中途被改为公开
             if let Ok(slug) = parse_target(target) {
                 self.ensure_private(&slug, false)?;
             }
             match git::run(&repo, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]) {
                 Ok(_) => {
-                    lock(&self.store).set_push_cursor(PEER, head)?;
-                    report.pushed = count;
+                    let pushed_head = git::run(&repo, &["rev-parse", "HEAD"])?;
+                    let _ = git::run(&repo, &["update-ref", REMOTE_REF, &pushed_head]);
+                    {
+                        let mut s = lock(&self.store);
+                        s.mark_records_pushed(&records)?;
+                        s.set_push_cursor(PEER, head)?;
+                    }
+                    report.pushed = records.len();
+                    report.compacted_commits = self.maybe_auto_compact(&repo, target)?;
                     return Ok(report);
                 }
                 Err(e) => {
@@ -270,6 +414,57 @@ impl GithubSync {
             }
         }
         Err(SyncError::Invalid("多台设备同时推送，本轮多次重试未成功，稍后会自动再试".into()))
+    }
+
+    /// 检查并执行定期历史压缩（仅在提交数达到阈值且超过冷却期时触发；并发冲突时自动让步不影响本轮同步）。
+    fn maybe_auto_compact(&self, repo: &Path, target: &str) -> Result<usize> {
+        let Some(old_head) = remote_head(repo) else {
+            lock(&self.store).meta_set(META_HISTORY_COMMITS, Some("0"))?;
+            return Ok(0);
+        };
+        let count_s = git::run(repo, &["rev-list", "--count", &old_head])?;
+        let total: usize = count_s.trim().parse().unwrap_or(0);
+        let policy = *lock(&self.policy);
+        let last_compact = {
+            let mut s = lock(&self.store);
+            s.meta_set(META_HISTORY_COMMITS, Some(&total.to_string()))?;
+            s.meta_get(META_LAST_COMPACT)?.and_then(|v| v.parse::<i64>().ok())
+        };
+        let squash_count = total.saturating_sub(policy.keep_recent);
+        let interval_ok = last_compact
+            .map(|ts| now_ms().saturating_sub(ts) >= policy.min_interval_ms)
+            .unwrap_or(true);
+        if total < policy.trigger_commits || squash_count <= 1 || !interval_ok {
+            return Ok(0);
+        }
+        if let Ok(slug) = parse_target(target) {
+            self.ensure_private(&slug, false)?;
+        }
+        let commits = list_commits_chronological(repo, &old_head)?;
+        let actual_squash = commits.len().saturating_sub(policy.keep_recent);
+        if actual_squash <= 1 {
+            return Ok(0);
+        }
+        let new_head = build_compacted_history(repo, &commits, actual_squash, policy.keep_recent)?;
+        let lease = format!("--force-with-lease=refs/heads/main:{old_head}");
+        let refspec = format!("{new_head}:refs/heads/main");
+        match git::run(repo, &["push", "--quiet", &lease, "origin", &refspec]) {
+            Ok(_) => {
+                let after = 1 + policy.keep_recent;
+                let _ = git::run(repo, &["update-ref", REMOTE_REF, &new_head]);
+                let _ = git::run(repo, &["reset", "--quiet", "--hard", REMOTE_REF]);
+                let _ = git::run(repo, &["gc", "--prune=now", "--quiet"]);
+                let mut s = lock(&self.store);
+                s.meta_set(META_LAST_COMPACT, Some(&now_ms().to_string()))?;
+                s.meta_set(META_HISTORY_COMMITS, Some(&after.to_string()))?;
+                Ok(actual_squash)
+            }
+            Err(_) => {
+                // 并发推送导致 lease 失败：安静让步，等下一轮空闲再压缩
+                let _ = git::run(repo, &["fetch", "--quiet", "--prune", "origin"]);
+                Ok(0)
+            }
+        }
     }
 
     fn ensure_private(&self, slug: &str, strict: bool) -> Result<()> {
@@ -348,13 +543,16 @@ impl GithubSync {
         }
         let stats = lock(&self.store).import_batches(PEER, &batches)?;
         report.applied += stats.applied;
+        report.auto_merged += stats.auto_merged;
+        report.conflicts += stats.conflicts;
+        report.projects_merged += stats.projects_merged;
         report.kept_local += stats.kept_local;
         report.rejected += stats.rejected;
         Ok(())
     }
 
     /// 把本机新变更追加到自己的日志并提交；无新变更返回 `None`。
-    fn write_own_log(&self, repo: &Path) -> Result<Option<(usize, i64)>> {
+    fn write_own_log(&self, repo: &Path) -> Result<Option<(Vec<SyncRecord>, i64)>> {
         let s = lock(&self.store);
         let me = s.device_id().to_string();
         let name = device_name(&s)?;
@@ -399,8 +597,86 @@ impl GithubSync {
         // -f：用户的全局 gitignore 常含 log/
         git::run(repo, &["add", "-A", "-f", "--", &format!("devices/{me}")])?;
         git::run(repo, &["commit", "--quiet", "-m", &format!("sync: {} #{new_head}", short(&me))])?;
-        Ok(Some((records.len(), new_head)))
+        Ok(Some((records, new_head)))
     }
+}
+
+fn list_commits_chronological(repo: &Path, tip: &str) -> Result<Vec<String>> {
+    let raw = git::run(repo, &["rev-list", "--reverse", tip])?;
+    Ok(raw.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+}
+
+/// 将 `commits[0..squash_count]` 压缩为单一根提交，并逐个重放 `commits[squash_count..]` 保留最近窗口。
+/// 保证压缩前后树对象完全一致（不丢失任何设备目录与日志行）。
+fn build_compacted_history(
+    repo: &Path,
+    commits: &[String],
+    squash_count: usize,
+    keep_recent: usize,
+) -> Result<String> {
+    let cut = &commits[squash_count - 1];
+    let cut_tree = git::run(repo, &["rev-parse", &format!("{cut}^{{tree}}")])?;
+    let cut_date = git::run(repo, &["log", "-1", "--format=%cI", cut])?;
+    let base_msg = format!("sync: compact {squash_count} commits (keep recent {keep_recent})");
+    let mut parent = git_commit_tree(repo, &cut_tree, None, &base_msg, &cut_date)?;
+
+    for sha in &commits[squash_count..] {
+        let tree = git::run(repo, &["rev-parse", &format!("{sha}^{{tree}}")])?;
+        let date = git::run(repo, &["log", "-1", "--format=%cI", sha])?;
+        let msg = git::run(repo, &["log", "-1", "--format=%B", sha])?;
+        let msg = if msg.trim().is_empty() { "sync".to_string() } else { msg };
+        parent = git_commit_tree(repo, &tree, Some(&parent), &msg, &date)?;
+    }
+
+    // 强不变式校验：压缩后最新提交的树对象必须与原 HEAD 完全一致
+    let orig_tip = commits.last().ok_or_else(|| SyncError::Invalid("提交列表为空".into()))?;
+    let orig_tree = git::run(repo, &["rev-parse", &format!("{orig_tip}^{{tree}}")])?;
+    let new_tree = git::run(repo, &["rev-parse", &format!("{parent}^{{tree}}")])?;
+    if orig_tree != new_tree {
+        return Err(SyncError::Invalid("历史压缩一致性校验失败，已中止推送".into()));
+    }
+    Ok(parent)
+}
+
+fn git_commit_tree(
+    repo: &Path,
+    tree: &str,
+    parent: Option<&str>,
+    message: &str,
+    date: &str,
+) -> Result<String> {
+    let bin = find_tool("git").ok_or(GitError::NotFound)?;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["-c", "commit.gpgsign=false", "commit-tree", tree]);
+    if let Some(p) = parent {
+        cmd.args(["-p", p]);
+    }
+    cmd.current_dir(repo)
+        .env("PATH", tool_path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("GIT_AUTHOR_NAME", "DevPulse Sync")
+        .env("GIT_AUTHOR_EMAIL", "sync@devpulse.invalid")
+        .env("GIT_COMMITTER_NAME", "DevPulse Sync")
+        .env("GIT_COMMITTER_EMAIL", "sync@devpulse.invalid")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = quiet_std(&mut cmd).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(message.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(GitError::Failed {
+            args: "commit-tree".into(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        }
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn device_name(s: &Store) -> Result<String> {

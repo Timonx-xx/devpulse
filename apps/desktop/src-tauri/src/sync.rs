@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use devpulse_runner::sync::{GithubSync, SyncReport, SyncStatus};
+use devpulse_core::sync::ConflictResolution;
+use devpulse_runner::sync::{CompactReport, GithubSync, SyncReport, SyncStatus};
 use tauri::{Emitter, State};
 
 const INTERVAL: Duration = Duration::from_secs(120);
@@ -56,4 +57,37 @@ pub async fn sync_now(app: tauri::AppHandle, sync: State<'_, Handle>) -> CmdResu
     let r = blocking(move || s.sync_now().map_err(|e| e.to_string())).await;
     let _ = app.emit("dp-sync", ());
     r
+}
+
+#[tauri::command]
+pub async fn sync_set_share_titles(
+    app: tauri::AppHandle,
+    sync: State<'_, Handle>,
+    enabled: bool,
+) -> CmdResult<usize> {
+    let s = sync.inner().clone();
+    let n = blocking(move || s.set_share_task_titles(enabled).map_err(|e| e.to_string())).await?;
+    let _ = app.emit("dp-sync", ());
+    Ok(n)
+}
+
+#[tauri::command]
+pub async fn sync_resolve_conflict(
+    app: tauri::AppHandle,
+    sync: State<'_, Handle>,
+    conflict_id: String,
+    resolution: ConflictResolution,
+) -> CmdResult<()> {
+    let s = sync.inner().clone();
+    blocking(move || s.resolve_conflict(&conflict_id, resolution).map_err(|e| e.to_string())).await?;
+    let _ = app.emit("dp-sync", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_compact_now(app: tauri::AppHandle, sync: State<'_, Handle>) -> CmdResult<CompactReport> {
+    let s = sync.inner().clone();
+    let r = blocking(move || s.compact_now().map_err(|e| e.to_string())).await?;
+    let _ = app.emit("dp-sync", ());
+    Ok(r)
 }
