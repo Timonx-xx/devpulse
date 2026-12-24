@@ -212,3 +212,22 @@ test("运行、审批、失败、未读各有唯一指示灯，悬浮摘要隔�
   expect(card()).toContain("仅在执行设备上可见");
   expect(card()).not.toContain("正在验证构建");
 });
+
+test("状态组独立折叠，重开保持，筛选临时展开", async () => {
+  localStorage.setItem("dp.taskGroupBy", "status");
+  const tasks = [task("跑", "solo", 1, {status:"active"}), task("停", "solo", 2, {status:"stopped"}), task("完", "solo", 3), task("档", "solo", 4, {archived_at:4})];
+  const group = (label:string) => container.querySelector<HTMLButtonElement>(`.sec-h[aria-label="${label}"]`)!;
+  const archived = () => [...container.querySelectorAll(".side-more")].find(el => el.textContent?.includes("显示已归档"));
+  let ui = await open(tasks);
+  await ui.click(archived());
+  for (const name of ["已停止","已完成","已归档"]) await ui.click(group(name));
+  await ui.close();
+  ui = await open(tasks);
+  await ui.click(archived());
+  expect(group("进行中").getAttribute("aria-expanded")).toBe("true");
+  for (const name of ["已停止","已完成","已归档"]) expect(group(name).getAttribute("aria-expanded")).toBe("false");
+  await ui.filter("停");
+  expect(group("已停止").getAttribute("aria-expanded")).toBe("true");
+  await ui.filter("");
+  expect(group("已停止").getAttribute("aria-expanded")).toBe("false");
+});

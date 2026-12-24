@@ -234,16 +234,19 @@ export function Sidebar() {
           const list = groups[b];
           if (b === "archived" && !showArchived) return null;
           if (list.length === 0 && b !== "active") return null;
+          const key = "status:" + b;
+          const open = !!query || !collapsed.has(key);
           const shown = b === "done" ? capDone(list, doneExpanded.has(b)) : list;
           return (
             <div key={b} className="sec">
-              <div className="sec-h">
-                {BUCKET_LABEL[b]}
+              <button className="sec-h clickable" aria-expanded={open} disabled={!!query} aria-label={BUCKET_LABEL[b]}
+                onClick={() => { hover.hide(); taskGroupPrefs.toggle(key); }}>
+                <Icon name="chevron" size={12} className="sec-chev" />{BUCKET_LABEL[b]}
                 <span className="sec-n">{list.length || ""}</span>
-              </div>
-              {list.length === 0 && <div className="sec-empty">暂无运行中的任务</div>}
-              {shown.map((t) => row(t, { tag: b === "pinned" && t.status === "stopped" && "已停止" }))}
-              {b === "done" && moreDone(b, list)}
+              </button>
+              {open && list.length === 0 && <div className="sec-empty">暂无运行中的任务</div>}
+              {open && shown.map((t) => row(t, { tag: b === "pinned" && t.status === "stopped" && "已停止" }))}
+              {open && b === "done" && moreDone(b, list)}
             </div>
           );
         })}
