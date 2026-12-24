@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{git, history, project};
+use crate::{coauthor, git, history, project};
 
 pub const ENV_CHANGELOG_WRITTEN: &str = "DEVPULSE_CHANGELOG_WRITTEN";
 pub const ENV_ONE_CLICK_COMMIT: &str = "DEVPULSE_ONE_CLICK_COMMIT";
@@ -123,6 +123,12 @@ pub struct ExecuteCommitReq {
     pub allow_sensitive: bool,
     #[serde(default)]
     pub task_title: Option<String>,
+    /// 是否自动在提交信息末尾追加当前执行 Agent 署名（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub append_co_author: bool,
+    /// 可选：当前执行 Agent 的 `Co-authored-by` 尾行（由桌面端按署名映射表解析后传入）。
+    #[serde(default)]
+    pub co_author_trailer: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -135,6 +141,7 @@ pub struct ExecuteCommitResult {
     pub short_hash: String,
     pub branch: Option<String>,
     pub message: String,
+    pub co_author: Option<String>,
     pub committed_files: Vec<String>,
     pub excluded_sensitive: Vec<String>,
     pub changelog_path: Option<String>,
@@ -1632,10 +1639,24 @@ pub fn execute_commit(
     if !git::is_repo(repo) {
         return Err("目标目录不是有效的 Git 仓库".into());
     }
-    let message = req.message.trim().to_string();
-    if message.is_empty() {
+    let subject = req.message.trim().to_string();
+    if subject.is_empty() {
         return Err("提交信息不能为空".into());
     }
+    let (message, applied_co_author) = if req.append_co_author
+        && let Some(trailer) = req
+            .co_author_trailer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        (
+            coauthor::append_co_authored_by(&subject, trailer),
+            Some(trailer.to_string()),
+        )
+    } else {
+        (subject.clone(), None)
+    };
     let ends: Vec<history::HistoryEnd> = match custom_ends {
         Some(list) if !list.is_empty() => list.to_vec(),
         _ => history::detect_ends(repo),
@@ -1686,7 +1707,7 @@ pub fn execute_commit(
             project_name,
             &ends,
             &selected_items,
-            &message,
+            &subject,
             req.task_title.as_deref(),
             branch.as_deref(),
             false,
@@ -1758,6 +1779,7 @@ pub fn execute_commit(
         short_hash,
         branch: git::current_branch(repo),
         message,
+        co_author: applied_co_author,
         committed_files: commit_paths,
         excluded_sensitive,
         changelog_path: written.changelog_path,
@@ -2113,6 +2135,8 @@ mod tests {
                 generate_changelog: true,
                 allow_sensitive: false,
                 task_title: Some("新增桌面端登录按钮".into()),
+                append_co_author: true,
+                co_author_trailer: None,
             },
         )
         .unwrap();
@@ -2217,6 +2241,8 @@ mod tests {
                 generate_changelog: true,
                 allow_sensitive: false,
                 task_title: None,
+                append_co_author: true,
+                co_author_trailer: None,
             },
         )
         .unwrap();
@@ -2296,6 +2322,8 @@ mod tests {
                 generate_changelog: true,
                 allow_sensitive: false,
                 task_title: None,
+                append_co_author: true,
+                co_author_trailer: None,
             },
         )
         .unwrap();
@@ -2339,6 +2367,8 @@ mod tests {
                     generate_changelog: true,
                     allow_sensitive: false,
                     task_title: Some("多端联合需求".into()),
+                    append_co_author: true,
+                    co_author_trailer: None,
                 }],
             },
         )
@@ -2361,6 +2391,8 @@ mod tests {
                     generate_changelog: true,
                     allow_sensitive: false,
                     task_title: Some("多端联合需求".into()),
+                    append_co_author: true,
+                    co_author_trailer: None,
                 }],
             },
         )
@@ -2385,6 +2417,8 @@ mod tests {
                         generate_changelog: true,
                         allow_sensitive: false,
                         task_title: Some("多端联合需求".into()),
+                        append_co_author: true,
+                        co_author_trailer: None,
                     },
                     ExecuteCommitReq {
                         message: "feat(backend): 后端批次二".into(),
@@ -2392,6 +2426,8 @@ mod tests {
                         generate_changelog: true,
                         allow_sensitive: false,
                         task_title: Some("多端联合需求".into()),
+                        append_co_author: true,
+                        co_author_trailer: None,
                     },
                 ],
             },
@@ -2402,5 +2438,76 @@ mod tests {
         assert!(both.committed[0].changelog_path.as_deref().unwrap().starts_with(".ai/changes/desktop/"));
         assert!(both.committed[1].changelog_path.as_deref().unwrap().starts_with(".ai/changes/backend/"));
         assert_eq!(both.remaining_files, 0);
+    }
+
+    #[test]
+    fn one_click_commit_auto_appends_co_author_without_duplication() {
+        let repo = init_multi_end_repo();
+        let p = repo.path();
+        let trailer = "Co-authored-by: Antigravity / Gemini Neon (High) <antigravity-neon@devpulse.local>";
+
+        // 1. 一键提交自动追加当前执行 Agent 署名
+        std::fs::write(p.join("apps/desktop/src/app.ts"), "export const a = 42;\n").unwrap();
+        let res = execute_commit(
+            p,
+            "演示项目",
+            None,
+            ExecuteCommitReq {
+                message: "feat(desktop): 支持一键提交自动署名".into(),
+                selected_paths: vec!["apps/desktop/src/app.ts".into()],
+                generate_changelog: false,
+                allow_sensitive: false,
+                task_title: None,
+                append_co_author: true,
+                co_author_trailer: Some(trailer.into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(res.co_author.as_deref(), Some(trailer));
+        let body = git::run(p, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(body.contains(trailer), "commit body should contain co-author: {body}");
+        assert_eq!(body.matches("Co-authored-by:").count(), 1);
+
+        // 2. 用户已手动写入同邮箱署名时不重复追加
+        std::fs::write(p.join("apps/desktop/src/app.ts"), "export const a = 43;\n").unwrap();
+        let res2 = execute_commit(
+            p,
+            "演示项目",
+            None,
+            ExecuteCommitReq {
+                message: format!("feat(desktop): 重复检测\n\n{trailer}"),
+                selected_paths: vec!["apps/desktop/src/app.ts".into()],
+                generate_changelog: false,
+                allow_sensitive: false,
+                task_title: None,
+                append_co_author: true,
+                co_author_trailer: Some(trailer.into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(res2.message.matches("Co-authored-by:").count(), 1);
+        let body2 = git::run(p, &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(body2.matches("Co-authored-by:").count(), 1);
+
+        // 3. 显式关闭 append_co_author 时不追加
+        std::fs::write(p.join("apps/desktop/src/app.ts"), "export const a = 44;\n").unwrap();
+        let res3 = execute_commit(
+            p,
+            "演示项目",
+            None,
+            ExecuteCommitReq {
+                message: "feat(desktop): 纯手工提交".into(),
+                selected_paths: vec!["apps/desktop/src/app.ts".into()],
+                generate_changelog: false,
+                allow_sensitive: false,
+                task_title: None,
+                append_co_author: false,
+                co_author_trailer: Some(trailer.into()),
+            },
+        )
+        .unwrap();
+        assert!(res3.co_author.is_none());
+        let body3 = git::run(p, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(!body3.contains("Co-authored-by:"));
     }
 }

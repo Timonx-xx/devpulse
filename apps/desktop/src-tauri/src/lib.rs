@@ -1679,11 +1679,18 @@ enum GitOp {
 async fn git_op(st: State<'_, AppState>, target: String, op: GitOp) -> CmdResult<git::OpResult> {
     let repo = repo_of(&st, &target)?;
     let settings = st.engine.settings();
+    let mut op = op;
     // 管理员开启偏离强制阻断策略时，在执行 commit / merge 前做后端硬门禁兜底
-    match &op {
+    match &mut op {
         GitOp::Commit { message } => {
             let s = store(&st);
             drift::enforce_mandatory_gate(&s, &settings, &target, &repo, "pre_commit", Some(message), None)?;
+            drop(s);
+            if let Ok(ctx) = resolve_target_context(&st, &target)
+                && let Some(co) = ctx.co_author
+            {
+                *message = coauthor::append_co_authored_by(message, &co.trailer);
+            }
         }
         GitOp::Merge { branch, message } => {
             let s = store(&st);
@@ -1750,11 +1757,51 @@ struct TargetContext {
     project_name: String,
     task_id: Option<String>,
     task_title: Option<String>,
+    co_author: Option<coauthor::ResolvedCoAuthor>,
     enforced_by_team: bool,
     custom_ends: Option<Vec<history::HistoryEnd>>,
 }
 
+/// 从任务最新会话与最近回合用量中解析当前执行 Agent 对应的 `Co-authored-by` 署名。
+fn resolve_task_coauthor(
+    s: &Store,
+    settings: &EngineSettings,
+    task_id: &str,
+) -> Option<coauthor::ResolvedCoAuthor> {
+    let detail = s.task_detail(task_id).ok()?;
+    let sess = detail.sessions.last()?;
+    let agent_id = sess.engine.trim();
+    if agent_id.is_empty() {
+        return None;
+    }
+    let usage_by_turn: std::collections::HashMap<&str, Option<&str>> = detail
+        .usage
+        .iter()
+        .map(|u| (u.turn_id.as_str(), u.model.as_deref().map(str::trim).filter(|m| !m.is_empty())))
+        .collect();
+    let recorded_model = detail
+        .turns
+        .iter()
+        .rev()
+        .filter(|t| t.session_id == sess.id)
+        .find_map(|t| usage_by_turn.get(t.id.as_str()).copied().flatten())
+        .map(str::to_string);
+    let agent_cfg = agents::resolve_config(s, agent_id);
+    let model = recorded_model
+        .or_else(|| agent_cfg.as_ref().and_then(|c| c.default_model.clone()))
+        .or_else(|| {
+            if settings.default_agent.as_deref() == Some(agent_id) {
+                settings.model.clone()
+            } else {
+                None
+            }
+        });
+    let fallback_name = agent_cfg.as_ref().map(|c| c.name.as_str());
+    Some(coauthor::resolve(s, agent_id, model.as_deref(), fallback_name))
+}
+
 fn resolve_target_context(st: &AppState, target: &str) -> CmdResult<TargetContext> {
+    let settings = st.engine.settings();
     let s = store(st);
     let repo = resolve_repo_target(&s, target)?;
     let trimmed = target.trim();
@@ -1767,9 +1814,11 @@ fn resolve_target_context(st: &AppState, target: &str) -> CmdResult<TargetContex
     let mut task_id: Option<String> = None;
     let mut task_title: Option<String> = None;
     let mut space_id: Option<String> = None;
+    let mut co_author: Option<coauthor::ResolvedCoAuthor> = None;
 
     if let Some(tid) = trimmed.strip_prefix("task:") {
         task_id = Some(tid.to_string());
+        co_author = resolve_task_coauthor(&s, &settings, tid);
         if let Ok(detail) = s.task_detail(tid) {
             task_title = Some(detail.task.title.clone());
             space_id = Some(detail.task.space_id.clone());
@@ -1791,6 +1840,12 @@ fn resolve_target_context(st: &AppState, target: &str) -> CmdResult<TargetContex
             project_id = Some(p.project.id.clone());
             project_name = p.project.name.clone();
             space_id = Some(p.project.space_id.clone());
+            // 从「代码与分支」页在任务分支上一键提交时，同样自动关联对应任务的执行 Agent 署名
+            if let Some(branch) = git::current_branch(&repo)
+                && let Ok(Some(branch_tid)) = s.find_task_by_project_branch(&p.project.id, &branch)
+            {
+                co_author = resolve_task_coauthor(&s, &settings, &branch_tid);
+            }
         }
     }
 
@@ -1828,6 +1883,7 @@ fn resolve_target_context(st: &AppState, target: &str) -> CmdResult<TargetContex
         project_name,
         task_id,
         task_title,
+        co_author,
         enforced_by_team,
         custom_ends,
     })
@@ -1838,6 +1894,7 @@ struct CommitPreparePayload {
     #[serde(flatten)]
     preview: commit_flow::CommitPreview,
     project_id: Option<String>,
+    co_author: Option<coauthor::ResolvedCoAuthor>,
     enforced_by_team: bool,
     hook_status: hooks::HookStatus,
 }
@@ -1857,6 +1914,7 @@ async fn git_commit_prepare(
         .map(str::to_string)
         .or(ctx.task_title);
     let project_id = ctx.project_id;
+    let co_author = ctx.co_author;
     let enforced_by_team = ctx.enforced_by_team;
     tauri::async_runtime::spawn_blocking(move || {
         let preview = commit_flow::prepare_commit(
@@ -1870,6 +1928,7 @@ async fn git_commit_prepare(
         Ok(CommitPreparePayload {
             preview,
             project_id,
+            co_author,
             enforced_by_team,
             hook_status,
         })
@@ -1906,6 +1965,16 @@ async fn git_commit_execute(
     }
     if req.task_title.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
         req.task_title = ctx.task_title;
+    }
+    if req.append_co_author
+        && req
+            .co_author_trailer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        req.co_author_trailer = ctx.co_author.as_ref().map(|c| c.trailer.clone());
     }
     let project_id = ctx.project_id.clone();
     let task_id = ctx.task_id.clone();
@@ -1984,6 +2053,16 @@ async fn git_commit_execute_batch(
         }
         if batch.task_title.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
             batch.task_title = ctx.task_title.clone();
+        }
+        if batch.append_co_author
+            && batch
+                .co_author_trailer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            batch.co_author_trailer = ctx.co_author.as_ref().map(|c| c.trailer.clone());
         }
     }
     let project_id = ctx.project_id.clone();

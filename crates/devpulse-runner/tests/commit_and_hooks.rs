@@ -107,6 +107,8 @@ fn real_hook_binary_chains_user_hook_generates_changelog_and_deduplicates_with_o
             generate_changelog: true,
             allow_sensitive: false,
             task_title: Some("一键提交去重验证".into()),
+            append_co_author: true,
+            co_author_trailer: None,
         },
     )
     .unwrap();

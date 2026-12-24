@@ -407,6 +407,15 @@ export interface CoAuthorEntry {
   note: string;
 }
 
+export interface ResolvedCoAuthor {
+  agent_id: string;
+  model: string | null;
+  matched_key: string | null;
+  display_name: string;
+  email: string;
+  trailer: string;
+}
+
 export interface AgentProbe {
   id: string;
   name: string;
@@ -634,6 +643,7 @@ export interface CommitPreview {
   push_info: PushTargetInfo;
   in_progress_op: string | null;
   project_id: string | null;
+  co_author?: ResolvedCoAuthor | null;
   enforced_by_team: boolean;
   hook_status: HookStatus;
 }
@@ -643,12 +653,15 @@ export interface ExecuteCommitReq {
   generate_changelog: boolean;
   allow_sensitive?: boolean;
   task_title?: string | null;
+  append_co_author?: boolean;
+  co_author_trailer?: string | null;
 }
 export interface ExecuteCommitResult {
   commit_hash: string;
   short_hash: string;
   branch: string | null;
   message: string;
+  co_author?: string | null;
   committed_files: string[];
   excluded_sensitive: string[];
   changelog_path: string | null;

@@ -201,6 +201,7 @@ export function CommitDialog({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState("");
   const [userEditedMsg, setUserEditedMsg] = useState(false);
+  const [appendCoAuthor, setAppendCoAuthor] = useState(true);
   const [genChangelog, setGenChangelog] = useState(true);
   const [showChangelogPreview, setShowChangelogPreview] = useState(false);
   const [diffPath, setDiffPath] = useState<string | null>(null);
@@ -440,6 +441,12 @@ export function CommitDialog({
         generate_changelog: preview.enforced_by_team ? true : genChangelog,
         allow_sensitive: hasExplicitSensitive,
         task_title: taskTitle ?? null,
+        ...(preview.co_author
+          ? {
+              append_co_author: appendCoAuthor,
+              co_author_trailer: appendCoAuthor ? preview.co_author.trailer : null,
+            }
+          : {}),
       });
       setCommittedList((prev) => [...prev, res]);
       setRemainingFiles(res.remaining_files);
@@ -482,6 +489,12 @@ export function CommitDialog({
         generate_changelog: preview.enforced_by_team ? true : genChangelog,
         allow_sensitive: b.allowSensitive,
         task_title: taskTitle ?? null,
+        ...(preview.co_author
+          ? {
+              append_co_author: appendCoAuthor,
+              co_author_trailer: appendCoAuthor ? preview.co_author.trailer : null,
+            }
+          : {}),
       }));
       const res = await api.gitCommitExecuteBatch(target, { batches });
       setCommittedList((prev) => [...prev, ...res.committed]);
@@ -593,6 +606,12 @@ export function CommitDialog({
                     <b>{item.message}</b>
                     <span className="muted small">（{item.committed_files.length} 个文件）</span>
                   </div>
+                  {item.co_author && (
+                    <div>
+                      <span>Agent 署名</span>
+                      <code>{item.co_author}</code>
+                    </div>
+                  )}
                   {item.cross_module_warning && (
                     <div className="muted small">
                       提示：{item.cross_module_warning}
@@ -1259,6 +1278,21 @@ export function CommitDialog({
                 </div>
               </section>
             </>
+          )}
+
+          {preview.co_author && (
+            <div className="commit-coauthor-box">
+              <label className="commit-check-label">
+                <input
+                  type="checkbox"
+                  checked={appendCoAuthor}
+                  aria-label="自动追加当前执行 Agent 署名"
+                  onChange={(e) => setAppendCoAuthor(e.target.checked)}
+                />
+                <span>自动追加当前执行 Agent 署名</span>
+              </label>
+              <code className="commit-coauthor-trailer">{preview.co_author.trailer}</code>
+            </div>
           )}
         </div>
       ) : null}
