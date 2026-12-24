@@ -886,7 +886,7 @@ function TeamHome({
       `注销账号（${u.display_name}）`,
       <>
         <p>确认永久注销 <b>{u.display_name}</b>（@{u.username}）？</p>
-        <p className="muted small">注销后会删除该账号、立刻让所有设备掉线、清空其项目成员关系与任务同步记录。</p>
+        <p className="muted small">注销后会删除该账号、立刻让所有设备掉线、清空其项目成员关系与任务同步记录。未完成的认领事项回到项目池，定向胶囊退回发起人。</p>
       </>,
       { okText: "确认注销", danger: true },
     );
@@ -1371,6 +1371,18 @@ function TeamHome({
                           <>
                             {!u.disabled && (
                               <>
+                                {u.role === "member" && (
+                                  <button className="link small" disabled={rowBusy} onClick={async () => {
+                                    if (!await confirmDialog("转让管理员", <p>将管理员权限转给 {u.display_name}？你将成为普通成员，你发出的有效邀请会作废，双方需重新登录。</p>, { okText: "确认转让", danger: true })) return;
+                                    setBusyId(u.id);
+                                    try {
+                                      await api.hub("POST", `/api/members/${u.id}/transfer`, {}, spaceId);
+                                      toast("已转让管理员", "请重新登录", "success");
+                                      onLogout(false);
+                                    } catch (e) { toastError(e, "转让失败"); }
+                                    finally { setBusyId(null); }
+                                  }}>转让管理员</button>
+                                )}
                                 <button
                                   className="link small"
                                   disabled={rowBusy}

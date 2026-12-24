@@ -632,6 +632,28 @@ async fn update_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     Ok(Json(json!({"ok":true})))
 }
 
+async fn transfer_admin(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    require_admin(&actor)?;
+    if actor.id == id || tx.execute(
+        "UPDATE users SET role='admin',last_seen=NULL WHERE id=?1 AND role='member'
+         AND NOT EXISTS(SELECT 1 FROM disabled_users WHERE user_id=?1)", [&id],
+    )? != 1 {
+        return Err(bad("请选择已启用的普通成员"));
+    }
+    tx.execute("UPDATE users SET role='member',last_seen=NULL WHERE id=?1", [&actor.id])?;
+    tx.execute("DELETE FROM tokens WHERE user_id IN (?1,?2)", params![actor.id, id])?;
+    tx.execute("UPDATE invites SET revoked_at=?1, expires_at=?1 WHERE created_by=?2
+                AND revoked_at IS NULL AND used<max_uses AND expires_at>?1", params![now_ms(), actor.id])?;
+    tx.commit()?;
+    hub.stream.disconnect_user(&actor.id);
+    hub.stream.disconnect_user(&id);
+    hub.stream.notify_team("contacts.updated", &actor.id);
+    Ok(Json(json!({"ok": true})))
+}
+
 async fn delete_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -710,6 +732,10 @@ fn remove_account(tx: rusqlite::Transaction<'_>, id: String) -> ApiResult {
         "UPDATE invites SET revoked_at=COALESCE(revoked_at,?1), expires_at=MIN(expires_at,?1) WHERE created_by=?2 AND revoked_at IS NULL AND used<max_uses AND expires_at>?1",
         params![now, id],
     )?;
+    // Only originally pooled work may become project-visible again.
+    tx.execute("UPDATE capsules SET status=CASE WHEN claimed_at IS NULL THEN 'declined' ELSE 'pool' END,
+        to_user=CASE WHEN claimed_at IS NULL THEN to_user ELSE NULL END, claimed_at=NULL, updated_at=?1
+        WHERE to_user=?2 AND status IN ('open','accepted')", params![now, id])?;
     tx.execute("DELETE FROM users WHERE id=?1", [&id])?;
     tx.commit()?;
     Ok(Json(json!({"ok": true, "deleted_id": id})))
@@ -1517,6 +1543,11 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         if !allowed {
             return Err(ApiError(StatusCode::FORBIDDEN, "当前状态或收发身份不允许此操作".into()));
         }
+        if req.status == "open" && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [c["to_user"].as_str()], |r| r.get::<_, bool>(0),
+        )? {
+            return Err(bad("接收人已注销，请重新选择成员发送"));
+        }
         let now = now_ms();
         db.execute("UPDATE capsules SET status=?1, updated_at=?2 WHERE id=?3", params![req.status, now, id])?;
         db.execute(
@@ -1888,6 +1919,7 @@ fn app(hub: Hub) -> Router {
             post(requirements::retry_item_writeback),
         )
         .route("/api/logout", post(logout))
+        .route("/api/members/{id}/transfer", post(transfer_admin))
         .route("/api/members/{id}", post(update_member).delete(delete_member))
         .route("/api/me", get(me))
         .route("/api/contacts", get(contacts))
@@ -2089,6 +2121,22 @@ mod tests {
         let db = h.db();
         db.execute("INSERT INTO users VALUES (?1,?1,?1,'changeme',?2,0,NULL)", params![id,role]).unwrap();
         headers(&h.issue_token(&db,id,None).unwrap())
+    }
+
+    #[tokio::test]
+    async fn transfer_is_atomic_and_revokes_sessions() {
+        assert_eq!(invite_status(0, 1, 100, None, 100), "expired");
+        assert_eq!(invite_status(0, 1, 100, Some(99), 100), "revoked");
+        let h = hub();
+        let a = seed(&h,"aaa","admin");
+        let m = seed(&h,"mmm","member");
+        h.db().execute("INSERT INTO disabled_users VALUES ('mmm')", []).unwrap();
+        assert!(transfer_admin(State(h.clone()), a.clone(), Path("mmm".into())).await.is_err());
+        h.db().execute("DELETE FROM disabled_users", []).unwrap();
+        assert!(transfer_admin(State(h.clone()), m.clone(), Path("aaa".into())).await.is_err());
+        let _ = transfer_admin(State(h.clone()), a.clone(), Path("mmm".into())).await.unwrap();
+        assert!(h.auth(&a).is_err() && h.auth(&m).is_err());
+        assert_eq!(h.db().query_row("SELECT id FROM users WHERE role='admin'", [], |r| r.get::<_,String>(0)).unwrap(), "mmm");
     }
 
     #[tokio::test]
@@ -2819,6 +2867,8 @@ mod tests {
         assert_eq!(delete_member(State(h.clone()), alice.clone(), Path("bob".into())).await.unwrap_err().0, StatusCode::FORBIDDEN);
         assert_eq!(delete_member(State(h.clone()), admin.clone(), Path("owner".into())).await.unwrap_err().0, StatusCode::BAD_REQUEST);
 
+        h.db().execute("INSERT INTO capsules(id,no,from_user,to_user,title,body,status,claimed_at,created_at,updated_at,project_id)
+            VALUES('claimed',99,'alice','bob','pool','','accepted',1,1,1,'proj_mem')", []).unwrap();
         // 管理员注销 bob
         let res = delete_member(State(h.clone()), admin.clone(), Path("bob".into())).await.unwrap();
         assert_eq!(res["ok"], true);
@@ -2836,6 +2886,8 @@ mod tests {
 
         // alice 仍能正常查看与 bob 的历史胶囊与评论
         let cap_detail = get_capsule(State(h.clone()), alice.clone(), Path(cap_id.clone()), Query(CapsuleDetailQuery::default())).await.unwrap();
+        assert_eq!(cap_detail["capsule"]["status"], "declined");
+        assert!(h.db().query_row("SELECT status='pool' AND to_user IS NULL AND claimed_at IS NULL FROM capsules WHERE id='claimed'", [], |r| r.get::<_,bool>(0)).unwrap());
         assert_eq!(cap_detail["capsule"]["to_name"], "已注销成员");
         assert_eq!(cap_detail["events"][0]["user_name"], "已注销成员");
 
