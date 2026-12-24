@@ -9,7 +9,7 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 const { data } = vi.hoisted(() => ({ data: { briefs: [] as unknown[], tasks: [] as unknown[], projects: [] as unknown[], spaces: [] as unknown[] } }));
 vi.mock("../src/api", async (orig) => {
   const known: Record<string, () => unknown> = {
-    listTasks: () => data.tasks, listProjects: () => data.projects, listSpaces: () => data.spaces,
+    taskGlance: () => { throw new Error("unavailable"); }, listTasks: () => data.tasks, listProjects: () => data.projects, listSpaces: () => data.spaces,
     pendingApprovals: () => [], hubSpaces: () => [], taskBriefs: () => data.briefs, taskDetail: () => ({ turns: [{ id: "t" }], items: [{ turn_id: "t", kind: "agent_message", payload: { text: "正在验证构建" } }] }), agentsList: () => [], feishuMentionCount: () => 0,
     appInfo: () => ({ device_id: "d", os: "macos" }),
   };
@@ -189,7 +189,7 @@ test("Agent 与本地日期分组，顺序和元数据偏好在重启后保留",
 test("运行、审批、失败、未读各有唯一指示灯，悬浮摘要隔离其他设备", async () => {
   const tasks = [task("运行", "solo", 4, { status: "active" }), task("审批", "solo", 3, { status: "attention" }),
     task("失败", "solo", 2, { status: "attention" }), task("完成", "solo", 1)];
-  data.briefs = tasks.map((t, i) => ({ task_id: t.id, engine: "codex", exec_device: i === 3 ? "remote" : "d",
+  data.briefs = tasks.map((t, i) => ({ task_id: t.id, engine: "codex", source: { kind: "feishu" }, exec_device: i === 3 ? "remote" : "d",
     turn_status: ["running", "waiting_input", "failed", "completed"][i] }));
   const ui = await open(tasks);
   await ui.run(() => tasks.forEach((t) => ui.store.actions.handle({ type: "item_appended", task_id: t.id,
@@ -202,6 +202,12 @@ test("运行、审批、失败、未读各有唯一指示灯，悬浮摘要隔�
   const card = () => document.querySelector('[role="tooltip"]')?.textContent;
   expect(card()).toContain("devpulse · 这台 Mac");
   expect(card()).toContain("正在验证构建");
+  expect(card()).not.toContain("读取失败");
+  expect(document.querySelector(".thc-n")).toBeNull();
+  for (const mark of [".source-mark.feishu", ".agent-mark", ".project-dot"]) {
+    expect(row("运行").querySelector(mark)).toBeTruthy();
+    expect(document.querySelector(".thc " + mark)).toBeTruthy();
+  }
   await hover("完成");
   expect(card()).toContain("仅在执行设备上可见");
   expect(card()).not.toContain("正在验证构建");

@@ -1,3 +1,4 @@
+import { AgentMark, ProjectDot, SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
@@ -128,11 +129,14 @@ export function Sidebar() {
             {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
             {t.title}
           </div>
-          {metadata && <div className="row-s">{whereOf(t, place)}</div>}
+          {metadata && <div className="row-s">
+            <SourceMark source={briefs[t.id]?.source} /><AgentMark engine={briefs[t.id]?.engine} />
+            <ProjectDot id={t.project_id} />{whereOf(t, place)}
+          </div>}
         </div>
         <div className="row-ind">
           {signal ? <span className="dot task-light" role="img" aria-label={signal} title={signal} />
-            : tag && <span className="row-stop-tag">{tag}</span>}
+            : tag && <span className="row-stop-tag" data-state={t.archived_at ? "已归档" : t.status === "done" ? "已完成" : "已停止"}>{tag}</span>}
           {metadata && <time>{signal === "运行中" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>}
         </div>
       </div>

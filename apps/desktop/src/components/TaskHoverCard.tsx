@@ -1,3 +1,4 @@
+import { AgentMark, ProjectDot, SourceMark } from "./SessionInfo";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { agentOf } from "../agent";
@@ -95,12 +96,12 @@ function useGlance(id: string, local: boolean, stamp: string) {
     let on = true;
     api.taskGlance(id).then(
       (value) => { cache.set(id, value); if (on) setGot({ id, value }); },
-      () => { if (on) setGot({ id, failed: true }); },
+      () => { if (on) { cache.delete(id); setGot({ id, failed: true }); } },
     );
     return () => { on = false; };
   }, [id, local, stamp]);
   const mine = got?.id === id ? got : null;
-  return { failed: !!mine?.failed, glance: mine?.value !== undefined ? mine.value : cache.get(id) };
+  return { failed: !!mine?.failed, glance: mine ? mine.value : cache.get(id) };
 }
 
 export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTMLElement; project: string; now: number }) {
@@ -131,18 +132,17 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
   const branch = (local && glance?.branch) || brief?.branch;
   const commit = glance?.last_commit;
   const pending = local && glance === undefined && !failed;
-  const absent = !brief ? "暂无会话" : !local ? "仅在执行设备上可见" : pending ? "读取中…" : failed ? "读取失败" : "没有可用的 Git 工作区";
+  const absent = !brief ? "暂无会话" : !local ? "仅在执行设备上可见" : pending ? "读取中…" : null;
 
+  const summary = (tone === "bad" && brief?.failure_message) || progress || absent;
   return createPortal(
     <div ref={ref} id={HOVER_CARD_ID} role="tooltip" className="thc glass" style={pos ?? { left: 0, top: 0, visibility: "hidden" }}>
       <div className="thc-t">{task.title}</div>
-      <div className="thc-place">{project} · {machine}</div>
+      <div className="thc-place"><SourceMark source={brief?.source} /><ProjectDot id={task.project_id} />{project} · {machine}</div>
       <div className={"thc-st " + tone}><i />{status}<time>{timeAgo(task.last_activity_at)}</time></div>
-      <div className="thc-progress">
-        {(tone === "bad" && brief?.failure_message) || progress ||
-          (local && glance && (glance.commits && commit ? commit.subject : glance.files ? `已修改 ${glance.files} 个文件` : "暂无工作区改动")) || absent}
-      </div>
-      {agent && <div className="thc-meta">{[agent.name, brief?.model, branch].filter(Boolean).join(" · ")}</div>}
+      {summary && <div className="thc-progress">{summary}</div>}
+      {local && glance && glance.commits > 0 && commit && <div className="thc-meta">最近提交 · {commit.short} {commit.subject}</div>}
+      {agent && <div className="thc-meta"><AgentMark engine={brief?.engine} />{[agent.name, brief?.model, branch].filter(Boolean).join(" · ")}</div>}
       {local && glance && <div className="thc-n">
         {glance.files} 个文件<b className="add">+{glance.additions.toLocaleString()}</b><b className="del">−{glance.deletions.toLocaleString()}</b>
         {glance.commits > 0 && <> · {glance.commits} 次提交</>}
