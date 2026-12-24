@@ -1637,7 +1637,7 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .route-node > span:last-child { min-width: 0; flex: 1; }
 .route-node :is(b,small), .route-hub :is(b,small) { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .route-node small { margin-top: 3px; font-size: 11px; }
-.route-node button:hover, button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--accent-fg); }
+button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--accent-fg); }
 .presence { width: 7px; height: 7px; border-radius: 50%; background: var(--c0); flex: none; }
 .presence.online { background: var(--ok); }
 .route-hub { top: 50%; left: 38%; width: 24%; text-align: center; padding: 16px 7px; border-color: color-mix(in srgb,var(--accent) 32%,var(--edge)); }
@@ -1672,3 +1672,8 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .tag { background: var(--accent-bg); color: var(--primary-text); }
 .kb-attrs i, .capsule-card .tag { color: var(--aqua); }
 .route-hub { background: color-mix(in srgb,var(--primary-text) 6%,var(--raised)); }
+
+.row-ind:has(time) > .icon { position: absolute; right: -2px; top: 3px; }
+.route-hub > .icon { display: block; margin: 0 auto; }
+.route-map footer { margin-top: 8px; text-align: center; }
+.route-node.origin .source-mark { flex: none; }

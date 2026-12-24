@@ -22,6 +22,7 @@ export function linkCounts(tasks: Task[], briefs: Props["briefs"]) {
 export function LinkMap({ tasks, briefs, projects, me, devices, localId, hub, sync, engines, model, pick, onPick, onAddProject }: Props) {
   const toggle = (kind: "device" | "project", id: string) => onPick(pick?.kind === kind && pick.id === id ? null : { kind, id });
   const selected = tasks.filter(t => !pick || (pick.kind === "device" ? briefs[t.id]?.exec_device : t.project_id) === pick.id);
+  const selection = new Set(selected);
   const stats = linkCounts(selected, briefs);
   const origins = new Map<string, { source: TaskSource; tasks: Task[] }>();
   origins.set("me", { source: { kind: "desktop", name: me }, tasks: [] });
@@ -33,23 +34,37 @@ export function LinkMap({ tasks, briefs, projects, me, devices, localId, hub, sy
     origins.get(key)!.tasks.push(t);
   }
   const score = (list: Task[]) => list.some(t => t.status === "active" || needsConfirmation(t, briefs[t.id])) ? 1 : 0;
-  const sources = [...origins.values()].sort((a,b) => score(b.tasks) - score(a.tasks)).slice(0,5);
+  const [self, ...others] = origins.values();
+  const sources = [self, ...others.sort((a,b) => score(b.tasks) - score(a.tasks)).slice(0,4)];
   const ids = [...new Set([localId, ...Object.keys(devices), ...tasks.map(t => briefs[t.id]?.exec_device)].filter((id): id is string => !!id))];
+  const byDevice = new Map<string, Task[]>();
+  const byProject = new Map<string, Task[]>();
+  for (const t of tasks) {
+    const device = briefs[t.id]?.exec_device;
+    if (device) {
+      if (!byDevice.has(device)) byDevice.set(device, []);
+      byDevice.get(device)!.push(t);
+    }
+    if (t.project_id) {
+      if (!byProject.has(t.project_id)) byProject.set(t.project_id, []);
+      byProject.get(t.project_id)!.push(t);
+    }
+  }
   const machines = ids.map(id => {
     const local = id === localId;
-    const list = tasks.filter(t => briefs[t.id]?.exec_device === id);
+    const list = byDevice.get(id) ?? [];
     const agents = [...new Set([...list.map(t => briefs[t.id].engine), ...(local ? engines : [])].filter(Boolean))];
     const last = sync?.devices?.[id]?.last_push_at;
     return { id, local, agents, list, last, name: devices[id] || (local ? "本机" : "其他设备") };
   }).sort((a,b) => Number(b.local) - Number(a.local) || score(b.list) - score(a.list)).slice(0,3);
-  const repos = projects.map(p => ({ ...p, list: tasks.filter(t => t.project_id === p.id) }))
+  const repos = projects.map(p => ({ ...p, list: byProject.get(p.id) ?? [] }))
     .sort((a,b) => score(b.list) - score(a.list) || (b.list[0]?.last_activity_at ?? 0) - (a.list[0]?.last_activity_at ?? 0)).slice(0,4);
   const count = machines.length + Math.max(1, repos.length);
   const height = Math.max(248, 65 * Math.max(count, sources.length));
   const pos = (i: number, n: number) => 50 + (i - (n - 1) / 2) * Math.min(100/n, 80*100/height);
   const edge = (i: number, n: number, left: boolean, list: Task[], offline = false) => {
     const y = pos(i,n);
-    const { running, waiting } = linkCounts(list.filter(t => selected.includes(t)), briefs);
+    const { running, waiting } = linkCounts(list.filter(t => selection.has(t)), briefs);
     const d = left ? `M27 ${y} C33 ${y} 32 50 38 50` : `M62 50 C68 50 67 ${y} 73 ${y}`;
     return <path key={String(left)+i} d={d} pathLength="100" className={offline ? "offline" : running ? "flow" : waiting ? "waiting" : ""} />;
   };
@@ -64,7 +79,7 @@ export function LinkMap({ tasks, briefs, projects, me, devices, localId, hub, sy
       </svg>
       {sources.map(({ source, tasks: list },i) => {
         const name = source.name || sourceLabels[source.kind];
-        const caption = [source.group || sourceLabels[source.kind], score(list) ? linkCounts(list,briefs).label : ""].filter(Boolean).join(" · ");
+        const caption = [source.group || (source.name ? sourceLabels[source.kind] : ""), score(list) ? linkCounts(list,briefs).label : ""].filter(Boolean).join(" · ");
         return <div key={i} className="route-node origin" style={{top:pos(i,sources.length)+"%"}} title={name+" · "+caption}>
           <SourceMark source={source} /><span><b>{name}</b><small>{caption}</small></span>
         </div>;
@@ -86,5 +101,7 @@ export function LinkMap({ tasks, briefs, projects, me, devices, localId, hub, sy
       </button>)}
       {!repos.length && <button className="route-node" style={{top:pos(machines.length,count)+"%"}} onClick={onAddProject}><Icon name="plus"/>添加项目</button>}
     </div>
+    {(origins.size > sources.length || ids.length > machines.length || projects.length > repos.length) &&
+      <footer className="muted small">优先显示活跃节点 · 共 {origins.size} 个来源、{ids.length} 台设备、{projects.length} 个项目</footer>}
   </section>;
 }

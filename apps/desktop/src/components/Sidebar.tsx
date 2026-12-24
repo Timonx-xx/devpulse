@@ -5,7 +5,7 @@ import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, localSpaceOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
 import { layout, sideHidden, SIDE, useLayout } from "../layout";
-import { groupTasksByProject, groupByActivity, recency, taskSignal, NO_PROJECT, taskGroupPrefs, useTaskGroupPrefs } from "../taskGroups";
+import { groupTasksByProject, groupByActivity, recency, needsConfirmation, taskSignal, NO_PROJECT, taskGroupPrefs, useTaskGroupPrefs } from "../taskGroups";
 import { clock, useNow } from "../time";
 import { Icon, type IconName } from "./Icon";
 import { Menu, MenuItem } from "./Menu";
@@ -137,7 +137,8 @@ export function Sidebar() {
         </div>
         <div className="row-ind">
           {signal ? <span className="dot task-light" role="img" aria-label={signal} title={signal} />
-            : tag && <span className="row-stop-tag" data-state={t.archived_at ? "已归档" : t.status === "done" ? "已完成" : "已停止"}>{tag}</span>}
+            : tag ? <span className="row-stop-tag" data-state={t.archived_at ? "已归档" : t.status === "done" ? "已完成" : "已停止"}>{tag}</span>
+            : (t.archived_at || t.status === "done") ? <Icon name={t.archived_at ? "archive" : "check"} className={t.archived_at ? "muted" : "ok"} size={13} aria-label={t.archived_at ? "已归档" : "已完成"} /> : null}
           {metadata && <time>{signal === "运行中" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>}
         </div>
       </div>
@@ -185,7 +186,7 @@ export function Sidebar() {
             <Icon name="plus" />
             <span className="nav-l">新任务</span>
           </button>
-          {nav({ kind: "overview" }, "概览", "overview", groups.attention.length > 0)}
+          {nav({ kind: "overview" }, "概览", "overview", tasks.some(t => needsConfirmation(t, briefs[t.id])))}
           {nav({ kind: "git" }, "代码与分支", "branch")}
           {nav({ kind: "docs" }, "项目知识库", "book")}
           {nav({ kind: "feishu" }, "飞书文档", "link", feishuMentions > 0)}

@@ -34,7 +34,8 @@ export function SessionInfo({ detail, project, close }: { detail: TaskDetail; pr
   const agents = useStore(x => x.agents);
   const last = turns.findLast(t => t.session_id === s.id);
   const bill = usage.find(u => u.turn_id === last?.id);
-  const active = last?.status === "running" || last?.status === "waiting_input";
+  const active = !task.archived_at && (task.status === "active" || task.status === "attention") &&
+    (last?.status === "running" || last?.status === "waiting_input");
   const now = useNow(active);
   const elapsed = turns.reduce((sum, t) => {
     const end = t.ended_at ?? (active && t === last ? now : null);
@@ -44,7 +45,7 @@ export function SessionInfo({ detail, project, close }: { detail: TaskDetail; pr
   const name = src?.name?.trim();
 
   const status = task.archived_at ? "已归档" : task.status === "done" || task.status === "stopped" ? STATUS_TEXT[task.status]
-    : last?.status === "failed" ? "执行失败" : last?.status === "waiting_input" ? "等待审批" : STATUS_TEXT[task.status];
+    : last?.status === "failed" ? "执行失败" : last?.status === "waiting_input" || s.status === "waiting_input" ? "等待审批" : STATUS_TEXT[task.status];
   return <aside aria-label="会话信息" className="sidepanel session-info">
     <div className="sp-h"><b>会话信息</b><div className="spacer" /><button className="btn icon ghost" aria-label="关闭会话信息" onClick={close}><Icon name="x" /></button></div>
     <section><h3>环境</h3><dl>
