@@ -26,6 +26,14 @@ fn main() {
         println!("cargo:rerun-if-changed={ref_path}");
     }
 
+    for path in ["refs/tags", "packed-refs"] {
+        if let Some(path) = git_stdout(&["rev-parse", "--git-path", path])
+            && std::path::Path::new(&path).exists()
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+
     if let Some(sha) = git_stdout(&["rev-parse", "--short=7", "HEAD"]) {
         println!("cargo:rustc-env=DEVPULSE_BUILD_SHA={sha}");
     }
@@ -35,6 +43,12 @@ fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| git_stdout(&["describe", "--tags", "--exact-match"]));
+    let version = tag
+        .as_deref()
+        .map(|t| t.strip_prefix(['v', 'V']).unwrap_or(t))
+        .filter(|v| semver::Version::parse(v).is_ok())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    println!("cargo:rustc-env=DEVPULSE_VERSION={version}");
     if let Some(tag) = tag {
         println!("cargo:rustc-env=DEVPULSE_BUILD_TAG={tag}");
     }

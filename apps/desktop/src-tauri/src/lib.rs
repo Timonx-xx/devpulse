@@ -5,6 +5,7 @@ mod drift;
 mod feishu;
 mod grafana;
 mod hub;
+mod hub_credentials;
 mod notify;
 mod pds;
 mod requirements;
@@ -86,7 +87,7 @@ struct AppInfo {
 #[tauri::command]
 fn app_info(st: State<'_, AppState>) -> AppInfo {
     AppInfo {
-        version: env!("CARGO_PKG_VERSION"),
+        version: env!("DEVPULSE_VERSION"),
         build_tag: updater::build_tag(),
         build_commit: updater::build_commit(),
         device_id: store(&st).device_id().to_string(),
