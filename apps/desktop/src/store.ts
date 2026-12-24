@@ -304,11 +304,42 @@ export const actions = {
       return state.agents;
     }
   },
-  async scanAgents() {
-    const discoveredAgents = await api.agentsScan();
+  async scanAgents(forceRefresh = false) {
+    const discoveredAgents = await api.agentsScan(forceRefresh);
     const agents = await api.agentsList().catch(() => state.agents);
     set({ discoveredAgents, agents });
     return discoveredAgents;
+  },
+  patchDiscoveredAgentEnabled(id: string, enabled: boolean, nextAgents?: AgentConfig[]) {
+    set((s) => ({
+      discoveredAgents: s.discoveredAgents.map((a) => (a.id === id ? { ...a, enabled } : a)),
+      agents: nextAgents ?? s.agents.map((a) => (a.id === id ? { ...a, enabled } : a)),
+    }));
+  },
+  patchDiscoveredAgentConfig(cfg: AgentConfig, nextAgents?: AgentConfig[]) {
+    set((s) => ({
+      discoveredAgents: s.discoveredAgents.map((a) =>
+        a.id === cfg.id
+          ? {
+              ...a,
+              name: cfg.name,
+              command: cfg.command,
+              args: cfg.args,
+              default_model: cfg.default_model,
+              default_effort: cfg.default_effort,
+              explorer_tier: cfg.explorer_tier ?? a.explorer_tier,
+              custom_models: cfg.custom_models,
+            }
+          : a,
+      ),
+      agents: nextAgents ?? s.agents,
+    }));
+  },
+  removeDiscoveredAgent(id: string, nextAgents?: AgentConfig[]) {
+    set((s) => ({
+      discoveredAgents: s.discoveredAgents.filter((a) => a.id !== id),
+      agents: nextAgents ?? s.agents.filter((a) => a.id !== id),
+    }));
   },
   async checkAgentVersions(silent = false, agentId?: string): Promise<AgentVersionInfo[]> {
     if (!agentId && state.agentVersionsChecking) {

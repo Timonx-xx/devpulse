@@ -3,20 +3,26 @@ import { useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
+  formatBytes,
   type AgentConfig,
   type AgentDiscovery,
   type AgentDriver,
+  type AgentExtensionOverrides,
+  type AgentNativeProfile,
+  type AgentOverrideScope,
   type AgentProbe,
   type AgentUpgradeResult,
   type AgentVersionInfo,
   type CoAuthorEntry,
   type EngineSettings,
   type ExplorerTier,
+  type RuleArbitrationMode,
 } from "../api";
 import { actions, getState, toast, toastError, useStore } from "../store";
 import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
+import { formatTokenBrief } from "../components/KbContextBill";
 import { invalidateModelsCache, ModelPicker } from "../components/ModelPicker";
 import { Select } from "../components/Select";
 
@@ -49,10 +55,10 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
 
-  const runScan = async (silent = false, checkVersions = false) => {
+  const runScan = async (silent = false, checkVersions = false, forceRefresh = false) => {
     setScanning(true);
     try {
-      const list = await actions.scanAgents();
+      const list = await actions.scanAgents(forceRefresh);
       if (!silent) {
         const foundCount = list.filter((a) => a.found).length;
         toast("Agent 扫描完成", `找到 ${foundCount} 个已安装的 Agent`, "success");
@@ -69,7 +75,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
 
   useEffect(() => {
     const needInitialVersionCheck = Object.keys(getState().agentVersions).length === 0;
-    runScan(true, needInitialVersionCheck);
+    runScan(true, needInitialVersionCheck, false);
   }, []);
 
   const enabledList = useMemo(() => discovered.filter((a) => a.enabled), [discovered]);
@@ -107,8 +113,9 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
 
   const toggleAgent = async (item: AgentDiscovery, nextEnabled: boolean) => {
     try {
-      await api.agentsToggle(item.id, nextEnabled);
-      await actions.scanAgents();
+      const nextAgents = await api.agentsToggle(item.id, nextEnabled);
+      // ARC-01：原地更新状态，绝不再触发 21 路子进程全量扫描
+      actions.patchDiscoveredAgentEnabled(item.id, nextEnabled, nextAgents);
       toast(nextEnabled ? `已启用 ${item.name}` : `已停用 ${item.name}`, item.binary_path ?? undefined, "success");
     } catch (e) {
       toastError(e, "更新 Agent 状态失败");
@@ -140,9 +147,9 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
     );
     if (!ok) return;
     try {
-      await api.agentsRemove(item.id);
+      const nextAgents = await api.agentsRemove(item.id);
       invalidateModelsCache(item.id);
-      await actions.scanAgents();
+      actions.removeDiscoveredAgent(item.id, nextAgents);
       toast("已删除自定义 Agent", item.name, "success");
     } catch (e) {
       toastError(e, "删除失败");
@@ -163,7 +170,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
     <>
       <div className="agent-scan-acts">
         <span>已启用 {enabledList.length} · 已安装 {installedCount}</span>
-        <button className="btn small" disabled={scanning} onClick={() => runScan(false, true)}>
+        <button className="btn small" disabled={scanning} onClick={() => runScan(false, true, true)}>
           {scanning ? <><span className="spin" />扫描中…</> : <><Icon name="refresh" size={13} />重新扫描</>}
         </button>
         <button className="btn small" onClick={() => setShowAdd((v) => !v)}>
@@ -356,18 +363,18 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                 {isEditing && (
                   <EditAgentInline
                     item={item}
-                    onSaved={async () => {
+                    onSaved={async (savedCfg, nextAgents) => {
                       setEditingId(null);
                       invalidateModelsCache(item.id);
-                      await actions.scanAgents();
+                      if ((savedCfg.command ?? null) !== (item.command ?? null)) {
+                        await actions.scanAgents(false);
+                      } else {
+                        actions.patchDiscoveredAgentConfig(savedCfg, nextAgents);
+                      }
                     }}
                   />
                 )}
-                <div className="agent-resources">
-                  {["全局规则", "Skills", "MCP"].map((name) =>
-                    <span key={name}>{name}<small>暂未开放</small></span>
-                  )}
-                </div>
+                <AgentResourcesInspector agent={item} />
               </div>}
             </div>
           );
@@ -745,7 +752,13 @@ export function CoAuthorSection() {
   );
 }
 
-function EditAgentInline({ item, onSaved }: { item: AgentDiscovery; onSaved: () => Promise<void> }) {
+function EditAgentInline({
+  item,
+  onSaved,
+}: {
+  item: AgentDiscovery;
+  onSaved: (cfg: AgentConfig, nextAgents: AgentConfig[]) => Promise<void>;
+}) {
   const [name, setName] = useState(item.name);
   const [command, setCommand] = useState(item.command ?? "");
   const [argsText, setArgsText] = useState(item.args.join(" "));
@@ -778,9 +791,9 @@ function EditAgentInline({ item, onSaved }: { item: AgentDiscovery; onSaved: () 
           .map((x) => x.trim())
           .filter(Boolean),
       };
-      await api.agentsSave(cfg);
+      const nextAgents = await api.agentsSave(cfg);
       toast("Agent 配置已保存", cfg.name, "success");
-      await onSaved();
+      await onSaved(cfg, nextAgents);
     } catch (e) {
       toastError(e, "保存配置失败");
     } finally {
@@ -979,5 +992,393 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void
         </div>
       </div>
     </Group>
+  );
+}
+
+const RULE_LAYER_LABEL: Record<string, string> = {
+  user_global: "用户全局",
+  project_root: "项目根",
+  project_subdir: "子目录",
+  plugin: "插件附带",
+};
+
+const SKILL_SOURCE_LABEL: Record<string, string> = {
+  project_dir: "项目目录",
+  project_manifest: "项目清单",
+  user_global: "用户全局",
+  plugin_bundled: "插件捆绑",
+  shadowed: "同名被遮蔽",
+};
+
+const MCP_SOURCE_LABEL: Record<string, string> = {
+  user_global: "用户全局",
+  project: "项目配置",
+  plugin: "插件附带",
+};
+
+function emptyOverrideScope(): AgentOverrideScope {
+  return {
+    disabled_skills: [],
+    disabled_mcps: [],
+    readonly_marked_mcps: [],
+    arbitration_mode: null,
+    slot_overrides: {},
+  };
+}
+
+function AgentResourcesInspector({ agent }: { agent: AgentDiscovery }) {
+  const projects = useStore((st) => st.projects);
+  const localProjects = useMemo(() => projects.filter((p) => Boolean(p.local_path)), [projects]);
+  const [tab, setTab] = useState<"rules" | "skills" | "mcp">("rules");
+  const [scopeProjectId, setScopeProjectId] = useState<string>("");
+  const [profile, setProfile] = useState<AgentNativeProfile | null>(null);
+  const [overrides, setOverrides] = useState<AgentExtensionOverrides | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const [previewText, setPreviewText] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  const loadData = async (forceRefresh = false) => {
+    setLoading(true);
+    try {
+      const [prof, ov] = await Promise.all([
+        api.agentProfileInspect(agent.id, scopeProjectId || null, forceRefresh),
+        api.agentExtensionOverridesGet().catch(() => ({ global: {}, projects: {} })),
+      ]);
+      setProfile(prof);
+      setOverrides(ov);
+    } catch {
+      setProfile(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setPreviewPath(null);
+    setPreviewText(null);
+    void loadData(false);
+  }, [agent.id, scopeProjectId]);
+
+  const currentScope: AgentOverrideScope = useMemo(() => {
+    if (!overrides) return emptyOverrideScope();
+    if (scopeProjectId) {
+      return overrides.projects?.[scopeProjectId]?.[agent.id] ?? emptyOverrideScope();
+    }
+    return overrides.global?.[agent.id] ?? emptyOverrideScope();
+  }, [overrides, scopeProjectId, agent.id]);
+
+  const saveScope = async (next: AgentOverrideScope, okMsg: string) => {
+    setSaving(true);
+    try {
+      const updated = await api.agentExtensionOverridesSave(agent.id, scopeProjectId || null, next);
+      setOverrides(updated);
+      const prof = await api.agentProfileInspect(agent.id, scopeProjectId || null, false);
+      setProfile(prof);
+      toast(okMsg, "仅保存在 DevPulse 本机，对新会话生效", "success");
+    } catch (e) {
+      toastError(e, "保存扩展覆盖失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleSkill = (name: string, nextEnabled: boolean) => {
+    const set = new Set(currentScope.disabled_skills);
+    if (nextEnabled) {
+      set.delete(name);
+    } else {
+      set.add(name);
+    }
+    void saveScope(
+      { ...currentScope, disabled_skills: [...set].sort() },
+      nextEnabled ? `已恢复 Skill：${name}` : `已停用 Skill：${name}`,
+    );
+  };
+
+  const toggleMcp = (name: string, nextEnabled: boolean) => {
+    const set = new Set(currentScope.disabled_mcps);
+    if (nextEnabled) {
+      set.delete(name);
+    } else {
+      set.add(name);
+    }
+    void saveScope(
+      { ...currentScope, disabled_mcps: [...set].sort() },
+      nextEnabled ? `已恢复 MCP：${name}` : `已停用 MCP：${name}`,
+    );
+  };
+
+  const toggleReadonlyMark = (name: string, nextMarked: boolean) => {
+    const set = new Set(currentScope.readonly_marked_mcps);
+    if (nextMarked) {
+      set.add(name);
+    } else {
+      set.delete(name);
+    }
+    void saveScope(
+      { ...currentScope, readonly_marked_mcps: [...set].sort() },
+      nextMarked ? `已标定 ${name} 为只读 MCP` : `已取消 ${name} 的只读标定`,
+    );
+  };
+
+  const updateProjectArbitrationMode = (raw: string) => {
+    const nextMode: RuleArbitrationMode | null =
+      raw === "trust_native" || raw === "devpulse_first" || raw === "granular" ? raw : null;
+    void saveScope(
+      { ...currentScope, arbitration_mode: nextMode },
+      nextMode ? "已更新规则冲突策略覆盖" : "已恢复跟随全局规则策略",
+    );
+  };
+
+  const openPreview = async (rawPath: string) => {
+    if (previewPath === rawPath) {
+      setPreviewPath(null);
+      setPreviewText(null);
+      return;
+    }
+    setPreviewPath(rawPath);
+    setPreviewLoading(true);
+    try {
+      const txt = await api.agentRulePreview(agent.id, rawPath, scopeProjectId || null);
+      setPreviewText(txt);
+    } catch (e) {
+      toastError(e, "读取规则预览失败");
+      setPreviewPath(null);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const openExternal = (rawPath: string) => {
+    api.openRuleInEditor(agent.id, rawPath, scopeProjectId || null).catch((e) => toastError(e, "打开外部编辑器失败"));
+  };
+
+  const copyPath = (p: string) => {
+    navigator.clipboard?.writeText(p).then(
+      () => toast("已复制路径", p, "success"),
+      () => {},
+    );
+  };
+
+  const rules = profile?.rules ?? [];
+  const skills = profile?.skills ?? [];
+  const mcps = profile?.mcps ?? [];
+  const activeSkillCount = skills.filter((s) => s.effective_enabled).length;
+
+  return (
+    <div className="agent-inspector">
+      <div className="agent-inspector-bar">
+        <div className="agent-inspector-tabs" role="tablist" aria-label={`${agent.name} 原生配置`}>
+          <button type="button" role="tab" aria-selected={tab === "rules"} className={tab === "rules" ? "on" : ""} onClick={() => setTab("rules")}>
+            全局规则{profile ? ` (${rules.length})` : ""}
+          </button>
+          <button type="button" role="tab" aria-selected={tab === "skills"} className={tab === "skills" ? "on" : ""} onClick={() => setTab("skills")}>
+            Skills{profile ? ` (${activeSkillCount}/${skills.length})` : ""}
+          </button>
+          <button type="button" role="tab" aria-selected={tab === "mcp"} className={tab === "mcp" ? "on" : ""} onClick={() => setTab("mcp")}>
+            MCP{profile ? ` (${mcps.length})` : ""}
+          </button>
+        </div>
+
+        <div className="agent-inspector-scope">
+          <select
+            className="input small"
+            aria-label="选择配置视角"
+            value={scopeProjectId}
+            onChange={(e) => setScopeProjectId(e.target.value)}
+          >
+            <option value="">全局默认</option>
+            {localProjects.map((p) => (
+              <option key={p.id} value={p.id}>
+                项目覆盖：{p.name}
+              </option>
+            ))}
+          </select>
+          {scopeProjectId && (
+            <select
+              className="input small"
+              aria-label="项目规则冲突策略"
+              disabled={saving}
+              value={currentScope.arbitration_mode ?? ""}
+              onChange={(e) => updateProjectArbitrationMode(e.target.value)}
+            >
+              <option value="">冲突策略：跟随全局</option>
+              <option value="trust_native">信任本机规则</option>
+              <option value="devpulse_first">DevPulse 优先</option>
+              <option value="granular">逐项自定义</option>
+            </select>
+          )}
+          {profile?.capability && (
+            <span className="pill" title={profile.capability.note}>{profile.capability.badge}</span>
+          )}
+          <button type="button" className="link small" disabled={loading} onClick={() => void loadData(true)}>
+            {loading ? "读取中…" : "刷新"}
+          </button>
+        </div>
+      </div>
+
+      {tab === "rules" && (
+        <div className="agent-inspector-list">
+          {rules.length === 0 ? (
+            <div className="muted small">
+              {loading ? "正在读取本机规则…" : "未检测到该 Agent 的原生规则文件（只读透视，不会修改原生配置）"}
+            </div>
+          ) : (
+            rules.map((r) => (
+              <div key={r.raw_path} className="agent-inspector-row">
+                <div className="agent-inspector-main">
+                  <div className="agent-inspector-title">
+                    <span className="pill">{RULE_LAYER_LABEL[r.layer] ?? r.layer}</span>
+                    <code>{r.path}</code>
+                    <span className="muted small">
+                      {formatBytes(r.bytes)} · ~{formatTokenBrief(r.estimated_tokens)} tok
+                    </span>
+                    <span className="muted small">{r.trigger === "on_demand" ? "按需触发" : "始终加载"}</span>
+                    {r.truncation_warning && (
+                      <span className="bad small" title={r.truncation_warning}>⚠ 超出原生上限</span>
+                    )}
+                  </div>
+                  {previewPath === r.raw_path && (
+                    <pre className="out agent-rule-preview">
+                      {previewLoading ? "正在脱敏加载预览…" : (previewText ?? "")}
+                    </pre>
+                  )}
+                </div>
+                <div className="agent-inspector-acts">
+                  <button type="button" className="link small" onClick={() => void openPreview(r.raw_path)}>
+                    {previewPath === r.raw_path ? "收起预览" : "只读预览"}
+                  </button>
+                  <button type="button" className="link small" onClick={() => openExternal(r.raw_path)}>
+                    外部打开
+                  </button>
+                  <button type="button" className="link small" onClick={() => copyPath(r.raw_path)}>
+                    复制路径
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {tab === "skills" && (
+        <div className="agent-inspector-list">
+          {profile && skills.length > 0 && (
+            <div className="agent-inspector-note">
+              <span>已启用 {activeSkillCount} 个 Skills · 首轮目录固定开销约 {formatTokenBrief(profile.total_skills_dir_tokens)} tok</span>
+            </div>
+          )}
+          {skills.length === 0 ? (
+            <div className="muted small">{loading ? "正在读取本机 Skills…" : "未检测到该 Agent 的原生 Skills"}</div>
+          ) : (
+            skills.map((sk) => {
+              const isShadowed = Boolean(sk.shadowed_by);
+              const canToggle = Boolean(profile?.capability.can_toggle_skills) && !isShadowed;
+              return (
+                <div key={`${sk.name}-${sk.path}`} className={"agent-inspector-row" + (!sk.effective_enabled ? " is-dim" : "")}>
+                  <div className="agent-inspector-main">
+                    <div className="agent-inspector-title">
+                      <b>{sk.name}</b>
+                      <span className="pill">{SKILL_SOURCE_LABEL[sk.source] ?? sk.source}</span>
+                      {sk.overridden && <span className="pill">已在工作台停用</span>}
+                    </div>
+                    {sk.description && <div className="muted small">{sk.description}</div>}
+                    <div className="agent-inspector-meta">
+                      <code>{sk.path}</code>
+                      <span>目录 ~{sk.dir_tokens} tok</span>
+                      {sk.body_tokens > 0 && <span>触发后正文 ~{formatTokenBrief(sk.body_tokens)} tok</span>}
+                      {sk.shadowed_by && <span>已被 {sk.shadowed_by} 覆盖</span>}
+                    </div>
+                  </div>
+                  <div className="agent-inspector-acts">
+                    {canToggle && (
+                      <input
+                        type="checkbox"
+                        className="switch"
+                        aria-label={`启停 Skill ${sk.name}`}
+                        disabled={saving}
+                        checked={sk.effective_enabled}
+                        onChange={(e) => toggleSkill(sk.name, e.target.checked)}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {tab === "mcp" && (
+        <div className="agent-inspector-list">
+          {mcps.length === 0 ? (
+            <div className="muted small">{loading ? "正在读取本机 MCP 配置…" : "未检测到该 Agent 的原生 MCP 配置"}</div>
+          ) : (
+            mcps.map((m) => {
+              const canToggle = Boolean(profile?.capability.can_toggle_mcp) && m.native_enabled;
+              return (
+                <div key={`${m.name}-${m.source_path}`} className={"agent-inspector-row" + (!m.effective_enabled ? " is-dim" : "")}>
+                  <div className="agent-inspector-main">
+                    <div className="agent-inspector-title">
+                      <b>{m.name}</b>
+                      <span className="pill">{MCP_SOURCE_LABEL[m.source] ?? m.source}</span>
+                      <span className="pill">{m.transport.toUpperCase()}</span>
+                      <span className="pill">
+                        {m.confirmed_readonly ? "已确认只读" : "未确认只读（只读阶段默认禁用）"}
+                      </span>
+                      {!m.native_enabled && <span className="pill">原生已停用</span>}
+                      {m.overridden && <span className="pill">已在工作台停用</span>}
+                    </div>
+                    <div className="agent-inspector-meta">
+                      {m.sanitized_target && <code>{m.sanitized_target}</code>}
+                      <span>
+                        {m.tools_count != null
+                          ? `${m.tools_count} 个工具 · ~${formatTokenBrief(m.estimated_schema_tokens)} tok`
+                          : `工具数未知 · 估算 ~${formatTokenBrief(m.estimated_schema_tokens)} tok`}
+                      </span>
+                      {m.env_keys.length > 0 && (
+                        <span>环境变量键：{m.env_keys.join(", ")}（值未读取）</span>
+                      )}
+                      {m.header_keys.length > 0 && (
+                        <span>请求头键：{m.header_keys.join(", ")}（值未读取）</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="agent-inspector-acts">
+                    {m.native_enabled && (
+                      <button
+                        type="button"
+                        className="link small"
+                        disabled={saving}
+                        title="确认该服务仅含只读查询工具，允许在只读分析阶段保留"
+                        onClick={() => toggleReadonlyMark(m.name, !currentScope.readonly_marked_mcps.includes(m.name))}
+                      >
+                        {currentScope.readonly_marked_mcps.includes(m.name) ? "取消只读标定" : "标为只读"}
+                      </button>
+                    )}
+                    {canToggle && (
+                      <input
+                        type="checkbox"
+                        className="switch"
+                        aria-label={`启停 MCP ${m.name}`}
+                        disabled={saving}
+                        checked={m.effective_enabled}
+                        onChange={(e) => toggleMcp(m.name, e.target.checked)}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      <div className="agent-inspector-note">
+        <span>规则正文仅支持只读预览与外部打开，不直接编辑；Skills 与 MCP 启停按全局/项目保存在 DevPulse 本机，绝不写回原生配置，对新会话生效。</span>
+      </div>
+    </div>
   );
 }
