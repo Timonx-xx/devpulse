@@ -72,6 +72,15 @@
   # 低内存保护模式（强制 jobs=1、codegen-units=1 并附带链接器省内存参数）
   DEVPULSE_CARGO_LOW_MEM=1 ./scripts/cargo-lowprio.sh test -p devpulse-runner
   ```
+  > 联动保护：`cargo-lowprio.sh` 会自动读取 MacMini 性能看门狗的状态目录（`~/.local/state/devpulse-watchdog/`）。当持续超载或磁盘低于危急线触发 `compile-pause.flag` 时，会立即以退出码 `75` 暂停新编译并引导改走 `./scripts/sandbox-ci.sh`；若触发并行降级 `compile-jobs.override`，会自动收紧 `CARGO_BUILD_JOBS`。详见 [macmini-watchdog.md](macmini-watchdog.md)。
+
+### MacMini 性能与可用性看门狗（`launchd` 自动巡检与防失联）
+- 安装与运行详见 [macmini-watchdog.md](macmini-watchdog.md)（含与 Mole `mo clean` / `mo optimize` 分工、`pmset` 管理员命令清单与出差前检查清单）：
+  ```bash
+  ./scripts/install-macmini-watchdog.sh install
+  devpulse-macmini-watchdog --status
+  devpulse-macmini-watchdog --audit-pmset
+  ```
 
 ### `ai-sandbox` 玩具机（2 核 / 8 GiB RAM · 15 GiB sccache 上限，纯用户级免 sudo）
 - 环境：`rustup`（stable + `clippy` + `rustfmt`）、`~/bin/sccache`、用户级 GNU GCC 工具链（`~/tools/c-toolchain` 软链至 `~/bin/{cc,gcc,ar,ld}`）、`pnpm`。
