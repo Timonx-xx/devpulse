@@ -136,6 +136,7 @@ struct Hub {
     cipher: feishu::HubSecretCipher,
     bot: feishu_bot::HubFeishuBot,
     stream: stream::StreamBus,
+    writeback_notify: Arc<tokio::sync::Notify>,
     next_prune: Arc<std::sync::atomic::AtomicI64>,
 }
 
@@ -295,7 +296,12 @@ impl Hub {
             cipher,
             bot: feishu_bot::HubFeishuBot::new(),
             stream: stream::StreamBus::new(),
+            writeback_notify: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    pub(crate) fn notify_writeback(&self) {
+        self.writeback_notify.notify_one();
     }
 
     pub(crate) fn sync_feishu_ws(&self) {
@@ -1407,7 +1413,7 @@ async fn get_capsule(
 
 /// 原子认领项目待认领池事项（SQLite IMMEDIATE 事务防并发双抢，败者严格返回 409 CONFLICT）。
 async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    let (user, project_id, capsule, source_meta, notify_owner) = {
+    let (user, project_id, capsule, source_meta, notify_owner, card_rev_opt) = {
         let mut conn = hub.db();
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let u = hub.auth_db(&db, &headers)?;
@@ -1436,9 +1442,10 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
             return Err(ApiError(StatusCode::CONFLICT, "该事项已被他人认领或不再处于待认领池".into()));
         }
         db.execute(
-            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,?3,'status','已从待认领池认领',?4)",
-            params![new_id(), id, u.id, now],
+            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at) VALUES (?1,?2,?3,'status','已从待认领池认领',?4,?5)",
+            params![new_id(), id, u.id, u.display_name, now],
         )?;
+        let card_rev_opt = advance_feishu_capsule_card_in_tx(&db, &id, "claimed_idle", now)?;
         let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
         let sm = c["source_meta"].clone();
         let from_user = c["from_user"].as_str().unwrap_or("").to_string();
@@ -1455,7 +1462,7 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
         )?
         .map(|seq| (from_user, seq));
         db.commit()?;
-        (u, project_id, c, sm, notify_owner)
+        (u, project_id, c, sm, notify_owner, card_rev_opt)
     };
 
     if let Some((owner_id, seq)) = notify_owner {
@@ -1464,24 +1471,216 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     if let Some(pid) = project_id {
         hub.stream.notify_projects(vec![pid], "capsules.updated", &user.id);
     }
+    if let Some(rev) = card_rev_opt {
+        feishu_bot::spawn_sync_capsule_card_update(hub.clone(), id.clone(), rev);
+    }
     let writeback = feishu_sync::maybe_writeback_claim(&hub, &id, &source_meta, &user.id, &user.display_name).await;
     Ok(Json(json!({"ok": true, "capsule": capsule, "writeback": writeback})))
 }
 
-/// 删除待认领池中未被认领的胶囊任务：仅发起者或团队管理员可删，已认领任务禁止直接删除（需先释放）。
-async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    let (actor_id, project_id, cap_no) = {
+/// 桌面端将已认领/待接收的胶囊释放回项目待认领池，同时中止关联未完分析派活、异步原位刷卡并入队多维表清空负责人回写。
+async fn release_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let (actor_id, project_id, cap_no, capsule, user_notes, card_rev_opt, enqueued_wb) = {
         let mut conn = hub.db();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let u = hub.auth_db(&tx, &headers)?;
-        let row: Option<(i64, String, Option<String>, String, Option<String>, Option<String>)> = tx
+        let row: Option<(i64, String, Option<String>, String, Option<String>, String)> = tx
             .query_row(
-                "SELECT no, from_user, to_user, status, project_id, source_meta_json FROM capsules WHERE id=?1",
+                "SELECT no, from_user, to_user, status, project_id, title FROM capsules WHERE id=?1",
                 [&id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?;
-        let Some((no, from_user, to_user, status, project_id, source_meta_json)) = row else {
+        let Some((cap_no, _from_user, to_user, status, project_id, cap_title)) = row else {
+            return Err(ApiError(StatusCode::NOT_FOUND, "胶囊不存在".into()));
+        };
+        let Some(ref pid) = project_id else {
+            return Err(bad("该胶囊未关联团队项目，无法释放回待认领池"));
+        };
+        if !matches!(status.as_str(), "open" | "accepted") {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "仅待接收或处理中的胶囊可释放回待认领池".into(),
+            ));
+        }
+        let is_holder = to_user.as_deref() == Some(u.id.as_str());
+        let can_manage = projects::can_manage_project(&tx, &u, pid)?;
+        if !is_holder && !can_manage {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "仅当前认领/接收人、项目维护者或团队管理员可释放回待认领池".into(),
+            ));
+        }
+
+        let now = now_ms();
+        let changed = tx.execute(
+            "UPDATE capsules
+             SET status='pool', to_user=NULL, claimed_at=NULL, intended_assignee_open_id=NULL, updated_at=?1
+             WHERE id=?2 AND status IN ('open','accepted')",
+            params![now, id],
+        )?;
+        if changed == 0 {
+            return Err(ApiError(StatusCode::CONFLICT, "胶囊状态已变更，请刷新后重试".into()));
+        }
+        tx.execute(
+            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at)
+             VALUES (?1,?2,?3,'status','pool',?4,?5)",
+            params![new_id(), id, u.id, u.display_name, now],
+        )?;
+        tx.execute(
+            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at)
+             VALUES (?1,?2,?3,'comment','已释放回待认领池',?4,?5)",
+            params![new_id(), id, u.id, u.display_name, now],
+        )?;
+
+        // 同步中止关联的未决飞书分析派活，向原执行人桌面端下发 cancel 决定
+        let mut user_notes: Vec<(String, i64)> = Vec::new();
+        let active_disps: Vec<(String, String, Option<String>, String, Option<String>)> = {
+            let mut st = tx.prepare(
+                "SELECT id, target_user_id, task_id, status, reply_card_id
+                 FROM feishu_dispatches
+                 WHERE capsule_id=?1 AND status IN ('queued','running','awaiting_confirm')",
+            )?;
+            let rows = st
+                .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .filter_map(Result::ok)
+                .collect();
+            rows
+        };
+        for (did, tuid, tid, st_name, card_mid) in active_disps {
+            tx.execute(
+                "UPDATE feishu_dispatches SET status='cancelled', updated_at=?1 WHERE id=?2",
+                params![now, did],
+            )?;
+            tx.execute("DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1", [&did])?;
+            let updated_acts = tx.execute(
+                "UPDATE feishu_dispatch_actions SET decision='cancel', decided_at=?1 WHERE dispatch_id=?2 AND decision IS NULL",
+                params![now, did],
+            )?;
+            if updated_acts == 0 && st_name == "running" {
+                let et = format!("hexec_{}", uuid::Uuid::new_v4().simple());
+                let ct = format!("hcan_{}", uuid::Uuid::new_v4().simple());
+                tx.execute(
+                    "INSERT INTO feishu_dispatch_actions
+                     (token_execute, token_cancel, dispatch_id, task_id, target_user_id, authorized_open_id,
+                      task_title, summary, card_message_id, decision, decided_at, created_at)
+                     VALUES (?1,?2,?3,?4,?5,'',?6,'',?7,'cancel',?8,?8)",
+                    params![et, ct, did, tid, tuid, cap_title, card_mid.unwrap_or_default(), now],
+                )?;
+            }
+            if let Some(seq) = push_event(
+                &tx,
+                &tuid,
+                &u.id,
+                "feishu_approval_decision",
+                &did,
+                &format!("#H-{cap_no} 已释放回待认领池"),
+                &cap_title,
+            )? {
+                user_notes.push((tuid, seq));
+            }
+        }
+
+        let card_rev_opt = advance_feishu_capsule_card_in_tx(&tx, &id, "pool", now)?;
+        let enqueued_wb = feishu_sync::enqueue_writeback_in_tx(&tx, &id, "release", json!({}))?;
+        let c = tx.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
+        tx.commit()?;
+        (u.id, pid.clone(), cap_no, c, user_notes, card_rev_opt, enqueued_wb)
+    };
+
+    for (uid, seq) in user_notes {
+        hub.stream.notify_user_event(&uid, seq);
+    }
+    hub.stream
+        .notify_capsule_project(&project_id, Some(format!("#H-{cap_no}")), now_ms(), &actor_id);
+    if enqueued_wb {
+        hub.notify_writeback();
+    }
+    if let Some(rev) = card_rev_opt {
+        feishu_bot::spawn_sync_capsule_card_update(hub.clone(), id.clone(), rev);
+    }
+    Ok(Json(json!({ "ok": true, "capsule": capsule, "writeback_queued": enqueued_wb })))
+}
+
+/// 在事务内推进飞书主控卡阶段、递增 `card_revision` 并按目标阶段签发新按钮令牌。
+fn advance_feishu_capsule_card_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    capsule_id: &str,
+    target_stage: &str,
+    now: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let cur_rev: Option<i64> = tx
+        .query_row(
+            "SELECT card_revision FROM feishu_capsule_cards WHERE capsule_id=?1",
+            [capsule_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(rev) = cur_rev else {
+        return Ok(None);
+    };
+    let next_rev = rev + 1;
+    tx.execute(
+        "UPDATE feishu_capsule_card_tokens
+         SET consumed_at=?1
+         WHERE capsule_id=?2 AND card_revision=?3 AND consumed_at IS NULL",
+        params![now, capsule_id, rev],
+    )?;
+    if target_stage == "pool" {
+        tx.execute(
+            "UPDATE feishu_capsule_cards
+             SET card_stage='pool', card_revision=?1, intended_assignee_open_id=NULL,
+                 intended_assignee_name=NULL, active_dispatch_id=NULL, updated_at=?2
+             WHERE capsule_id=?3",
+            params![next_rev, now, capsule_id],
+        )?;
+        let _ = feishu_bot::issue_capsule_card_tokens_in_tx(
+            tx,
+            capsule_id,
+            next_rev,
+            &["claim_analyze", "claim_only", "cancel_intake"],
+        )?;
+    } else if target_stage == "claimed_idle" {
+        tx.execute(
+            "UPDATE feishu_capsule_cards
+             SET card_stage='claimed_idle', card_revision=?1, active_dispatch_id=NULL, updated_at=?2
+             WHERE capsule_id=?3",
+            params![next_rev, now, capsule_id],
+        )?;
+        let _ = feishu_bot::issue_capsule_card_tokens_in_tx(
+            tx,
+            capsule_id,
+            next_rev,
+            &["start_analyze", "return_pool", "cancel_intake"],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE feishu_capsule_cards
+             SET card_stage=?1, card_revision=?2, active_dispatch_id=NULL, updated_at=?3
+             WHERE capsule_id=?4",
+            params![target_stage, next_rev, now, capsule_id],
+        )?;
+    }
+    Ok(Some(next_rev))
+}
+
+/// 删除待认领池中未被认领的胶囊任务：仅发起者或团队管理员可删，已认领任务禁止直接删除（需先释放）。
+/// 飞书源池项改走软取消（status='cancelled'）+ 回写多维表“已取消”+ 原位灰卡，彻底消灭 2 分钟轮询“僵尸复活”。
+async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let (actor_id, project_id, cap_no, soft_cancelled, card_rev_opt, enqueued_wb) = {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let u = hub.auth_db(&tx, &headers)?;
+        #[allow(clippy::type_complexity)]
+        let row: Option<(i64, String, Option<String>, String, Option<String>, Option<String>, String, Option<String>)> = tx
+            .query_row(
+                "SELECT no, from_user, to_user, status, project_id, source_meta_json, source_kind, source_ref
+                 FROM capsules WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .optional()?;
+        let Some((no, from_user, to_user, status, project_id, source_meta_json, source_kind, source_ref)) = row else {
             return Err(ApiError(StatusCode::NOT_FOUND, "胶囊不存在".into()));
         };
         if u.role != "admin"
@@ -1518,26 +1717,67 @@ async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
                 "该任务已被认领或不再处于待认领状态，不可直接删除（如需删除请先释放回待认领池）".into(),
             ));
         }
-        tx.execute("DELETE FROM capsule_events WHERE capsule_id=?1", [&id])?;
-        tx.execute("UPDATE feishu_dispatches SET capsule_id=NULL WHERE capsule_id=?1", [&id])?;
-        let deleted = tx.execute(
-            "DELETE FROM capsules WHERE id=?1 AND status='pool' AND to_user IS NULL",
-            [&id],
-        )?;
-        if deleted == 0 {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "该任务刚刚已被他人认领或删除，请刷新列表".into(),
-            ));
-        }
+
+        let is_feishu_sourced = source_kind != "manual" && source_ref.as_deref().is_some_and(|s| !s.is_empty());
+        let now = now_ms();
+        let (soft, card_rev, enqueued) = if is_feishu_sourced {
+            let changed = tx.execute(
+                "UPDATE capsules SET status='cancelled', updated_at=?1 WHERE id=?2 AND status='pool' AND to_user IS NULL",
+                params![now, id],
+            )?;
+            if changed == 0 {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "该任务刚刚已被他人认领或取消，请刷新列表".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at)
+                 VALUES (?1,?2,?3,'status','cancelled',?4,?5)",
+                params![new_id(), id, u.id, u.display_name, now],
+            )?;
+            tx.execute(
+                "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at)
+                 VALUES (?1,?2,?3,'comment','已在桌面端取消该飞书源待认领任务',?4,?5)",
+                params![new_id(), id, u.id, u.display_name, now],
+            )?;
+            let rev = advance_feishu_capsule_card_in_tx(&tx, &id, "cancelled", now)?;
+            let wb = feishu_sync::enqueue_writeback_in_tx(
+                &tx,
+                &id,
+                "cancel",
+                json!({ "actor_name": u.display_name }),
+            )?;
+            (true, rev, wb)
+        } else {
+            tx.execute("DELETE FROM capsule_events WHERE capsule_id=?1", [&id])?;
+            tx.execute("UPDATE feishu_dispatches SET capsule_id=NULL WHERE capsule_id=?1", [&id])?;
+            let deleted = tx.execute(
+                "DELETE FROM capsules WHERE id=?1 AND status='pool' AND to_user IS NULL",
+                [&id],
+            )?;
+            if deleted == 0 {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "该任务刚刚已被他人认领或删除，请刷新列表".into(),
+                ));
+            }
+            (false, None, false)
+        };
         tx.commit()?;
-        (u.id, project_id, no)
+        (u.id, project_id, no, soft, card_rev, enqueued)
     };
 
     if let Some(pid) = project_id {
         hub.stream.notify_capsule_project(&pid, Some(format!("#H-{cap_no}")), now_ms(), &actor_id);
     }
-    Ok(Json(json!({ "ok": true, "deleted_id": id, "no": cap_no })))
+    if enqueued_wb {
+        hub.notify_writeback();
+    }
+    if let Some(rev) = card_rev_opt {
+        feishu_bot::spawn_sync_capsule_card_update(hub.clone(), id.clone(), rev);
+    }
+    Ok(Json(json!({ "ok": true, "deleted_id": id, "no": cap_no, "soft_cancelled": soft_cancelled })))
 }
 
 #[derive(Deserialize)]
@@ -1549,7 +1789,7 @@ struct StatusReq {
 
 async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<StatusReq>) -> ApiResult {
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let (actor_id, actor_name, other, seq, project_id, cap_no, source_meta) = {
+    let (actor_id, actor_name, other, seq, project_id, cap_no, source_meta, card_rev_opt) = {
         let mut conn = hub.db();
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let u = hub.auth_db(&db, &headers)?;
@@ -1573,15 +1813,20 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         let now = now_ms();
         db.execute("UPDATE capsules SET status=?1, updated_at=?2 WHERE id=?3", params![req.status, now, id])?;
         db.execute(
-            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,?3,'status',?4,?5)",
-            params![new_id(), id, u.id, req.status, now],
+            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at) VALUES (?1,?2,?3,'status',?4,?5,?6)",
+            params![new_id(), id, u.id, req.status, u.display_name, now],
         )?;
         if let Some(ref n) = note {
             db.execute(
-                "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,?3,'comment',?4,?5)",
-                params![new_id(), id, u.id, format!("完成说明：{n}"), now],
+                "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at) VALUES (?1,?2,?3,'comment',?4,?5,?6)",
+                params![new_id(), id, u.id, format!("完成说明：{n}"), u.display_name, now],
             )?;
         }
+        let card_rev_opt = match req.status.as_str() {
+            "accepted" => advance_feishu_capsule_card_in_tx(&db, &id, "claimed_idle", now)?,
+            "done" => advance_feishu_capsule_card_in_tx(&db, &id, "done", now)?,
+            _ => None,
+        };
         let other = if c["to_user"] == u.id.as_str() { c["from_user"].as_str() } else { c["to_user"].as_str() }.unwrap_or("").to_string();
         let label = match req.status.as_str() {
             "accepted" => "已接收",
@@ -1594,13 +1839,16 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         let cap_no = c["no"].as_i64();
         let sm = c["source_meta"].clone();
         db.commit()?;
-        (u.id, u.display_name, other, seq, pid, cap_no, sm)
+        (u.id, u.display_name, other, seq, pid, cap_no, sm, card_rev_opt)
     };
     if let Some(seq) = seq {
         hub.stream.notify_user_event(&other, seq);
     }
     if let Some(pid) = project_id {
         hub.stream.notify_capsule_project(&pid, cap_no.map(|n| format!("#H-{n}")), now_ms(), &actor_id);
+    }
+    if let Some(rev) = card_rev_opt {
+        feishu_bot::spawn_sync_capsule_card_update(hub.clone(), id.clone(), rev);
     }
     let writeback = if req.status == "done" {
         feishu_sync::maybe_writeback_done(&hub, &id, &source_meta, note.as_deref()).await
@@ -1956,6 +2204,7 @@ fn app(hub: Hub) -> Router {
             get(patch_store::download_patch).delete(patch_store::revoke_patch),
         )
         .route("/api/capsules/{id}/claim", post(claim_capsule))
+        .route("/api/capsules/{id}/release", post(release_capsule))
         .route("/api/capsules/{id}/distill", post(kb::distill_capsule))
         .route("/api/capsules/{id}/status", post(capsule_status))
         .route("/api/capsules/{id}/comments", post(capsule_comment))
@@ -2079,6 +2328,7 @@ async fn main() {
     let hub = Hub::open(&data.join("hub.db")).expect("打开数据库");
     hub.sync_feishu_ws();
     feishu_sync::spawn_poll_loop(hub.clone());
+    feishu_sync::spawn_writeback_worker(hub.clone());
     let listener = tokio::net::TcpListener::bind(listen).await.expect("监听端口");
     println!("devpulse-hub {} 监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), data.display());
     let hub_shutdown = hub.clone();

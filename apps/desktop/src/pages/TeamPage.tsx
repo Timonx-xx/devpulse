@@ -2047,7 +2047,7 @@ function ProjectFeishuBindingsDialog({
   const [kind, setKind] = useState<FeishuDocKind>("buglist");
   const [title, setTitle] = useState("");
   const [intakeFormUrl, setIntakeFormUrl] = useState("");
-  const [writeback, setWriteback] = useState(false);
+  const [writeback, setWriteback] = useState(true);
   const [busy, setBusy] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
 

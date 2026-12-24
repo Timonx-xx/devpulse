@@ -901,6 +901,12 @@ pub async fn report_result(
                          WHERE capsule_id=?3",
                         params![next_rev, now, cid],
                     )?;
+                    let _ = crate::feishu_sync::enqueue_writeback_in_tx(
+                        &tx,
+                        cid,
+                        "done",
+                        json!({ "note": short_summary }),
+                    );
                 } else if norm_status == "failed" {
                     tx.execute(
                         "UPDATE feishu_capsule_cards
@@ -955,6 +961,9 @@ pub async fn report_result(
         if let Some(pid) = cap_pid {
             hub.stream.notify_capsule_project(&pid, None, now_ms(), &user_id);
         }
+    }
+    if norm_status == "completed" || is_stopped_or_cancelled {
+        hub.notify_writeback();
     }
 
     let mut card_replied = false;
@@ -2024,11 +2033,19 @@ async fn handle_quoted_card_reply(
             } else {
                 None
             };
+            let _ = crate::feishu_sync::enqueue_writeback_in_tx(
+                &tx,
+                &cap_id,
+                "supplement",
+                json!({ "actor_name": actor_name, "text": supplement }),
+            );
             tx.commit()?;
             Ok(seq)
         })();
         res.ok().flatten()
     };
+
+    hub.notify_writeback();
 
     if let (Some(target_u), Some(seq)) = (to_user.as_deref(), notify_seq) {
         hub.stream.notify_user_event(target_u, seq);
@@ -2992,6 +3009,33 @@ pub(crate) fn render_capsule_card_snapshot(
     Ok(Some((card, place, card_mid, rev, claimer)))
 }
 
+/// 桌面端操作后同步原位更新飞书群卡片（受 `card_revision == expected_revision` CAS 保护，防止乱序回写覆盖新态）。
+pub(crate) async fn sync_capsule_card_now(hub: &Hub, capsule_id: &str, expected_revision: i64) -> bool {
+    let Some(api) = hub.feishu_api() else {
+        return false;
+    };
+    let snap = {
+        let db = hub.db();
+        render_capsule_card_snapshot(&db, capsule_id).ok().flatten()
+    };
+    let Some((card, place, card_mid, cur_rev, _)) = snap else {
+        return false;
+    };
+    if card_mid.is_empty() || cur_rev != expected_revision {
+        return false;
+    }
+    api.update_card(&place, &card_mid, &card).await.is_ok()
+}
+
+pub(crate) fn spawn_sync_capsule_card_update(hub: Hub, capsule_id: String, expected_revision: i64) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let _ = sync_capsule_card_now(&hub, &capsule_id, expected_revision).await;
+    });
+}
+
 /// 处理提单卡 / 定向卡 / 已认领卡 / 分析中卡 / 执行中卡 / 失败卡按钮回调（全本地事务 < 5ms，严守 3s 回包预算）。
 async fn handle_capsule_card_action(
     hub: &Hub,
@@ -3364,6 +3408,12 @@ async fn handle_capsule_card_action(
                     params![new_id(), capsule_id, u.id, u.display_name, op_oid, now],
                 )
                 .map_err(|e| e.to_string())?;
+                let _ = crate::feishu_sync::enqueue_writeback_in_tx(
+                    &tx,
+                    &capsule_id,
+                    "claim",
+                    json!({ "assignee_open_id": op_oid, "assignee_name": u.display_name }),
+                );
 
                 if action_kind == "claim_analyze" {
                     let did = create_analysis_dispatch(&tx, &u.id, &mut user_events)?;
@@ -3449,6 +3499,12 @@ async fn handle_capsule_card_action(
                     params![new_id(), capsule_id, u.id, u.display_name, op_oid, now],
                 )
                 .map_err(|e| e.to_string())?;
+                let _ = crate::feishu_sync::enqueue_writeback_in_tx(
+                    &tx,
+                    &capsule_id,
+                    "claim",
+                    json!({ "assignee_open_id": op_oid, "assignee_name": u.display_name }),
+                );
 
                 if action_kind == "accept_analyze" {
                     let did = create_analysis_dispatch(&tx, &u.id, &mut user_events)?;
@@ -3574,6 +3630,7 @@ async fn handle_capsule_card_action(
                     &["claim_analyze", "claim_only", "cancel_intake"],
                 )
                 .map_err(|e| e.to_string())?;
+                let _ = crate::feishu_sync::enqueue_writeback_in_tx(&tx, &capsule_id, "release", json!({}));
                 let card = pool_intake_card(
                     cap_no,
                     &project_name,
@@ -3662,6 +3719,7 @@ async fn handle_capsule_card_action(
             if !project_id.is_empty() {
                 hub.stream.notify_capsule_project(&project_id, None, now_ms(), &actor_uid);
             }
+            hub.notify_writeback();
             Some(card_callback_response(toast_type, &toast_msg, Some((&card, &place))))
         }
         Err(e) => {
@@ -3926,6 +3984,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                 hub.stream.notify_capsule_project(&pid, None, now_ms(), &actor_uid);
             }
         }
+        hub.notify_writeback();
 
         let stopped_card = task_result_card(
             "cancelled",
@@ -4227,6 +4286,12 @@ fn sync_capsule_cancelled_in_tx(
          VALUES (?1,?2,?3,'status','cancelled',?4,?5,?6)",
         params![new_id(), capsule_id, actor_uid, actor_name, actor_open_id, now],
     )?;
+    let _ = crate::feishu_sync::enqueue_writeback_in_tx(
+        tx,
+        capsule_id,
+        "cancel",
+        json!({ "actor_name": actor_name }),
+    );
     if !reason.trim().is_empty() {
         tx.execute(
             "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,actor_open_id,created_at)

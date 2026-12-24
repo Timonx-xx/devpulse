@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS hub_feishu_bindings (
   kind              TEXT NOT NULL DEFAULT 'buglist' CHECK (kind IN ('buglist','requirement','doc')),
   title             TEXT NOT NULL,
   intake_form_url   TEXT,
-  writeback_enabled INTEGER NOT NULL DEFAULT 0,
+  writeback_enabled INTEGER NOT NULL DEFAULT 1,
   poll_enabled      INTEGER NOT NULL DEFAULT 1,
   last_synced_at    INTEGER,
   last_error        TEXT,
@@ -291,7 +291,7 @@ pub struct CreateBindingReq {
     pub title: Option<String>,
     #[serde(default)]
     pub intake_form_url: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub writeback_enabled: bool,
     #[serde(default = "default_true")]
     pub poll_enabled: bool,
@@ -796,11 +796,22 @@ fn build_source_meta(
     existing_meta_raw: Option<&str>,
 ) -> Value {
     let mut obj = Map::new();
-    // 保留已有扩展字段（例如完结备注、已通知的交接人、最近一次回写状态）
+    // 保留已有扩展字段（例如完结备注、已通知的交接人、最近一次回写状态、卡片关联、回写开关与提单人信息）
     if let Some(raw) = existing_meta_raw
         && let Ok(Value::Object(prev)) = serde_json::from_str::<Value>(raw)
     {
-        for keep in ["resolution_note", "handover_notified_to", "last_writeback", "chat_name", "sender_name", "intake_card_message_id"] {
+        for keep in [
+            "resolution_note",
+            "handover_notified_to",
+            "last_writeback",
+            "chat_name",
+            "sender_name",
+            "writeback_enabled",
+            "intake_card_message_id",
+            "reporter_open_id",
+            "intended_assignee_open_id",
+            "intended_assignee_name",
+        ] {
             if let Some(v) = prev.get(keep) {
                 obj.insert(keep.to_string(), v.clone());
             }
@@ -858,6 +869,18 @@ pub fn apply_source_items(
     let now = now_ms();
 
     for item in items {
+        // 防乒乓保护窗口：若该 source_ref 尚有待投递的 Outbox 回写任务，跳过本轮轮询覆盖，防止旧飞书快照覆盖本地新态
+        let has_pending_outbox: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bitable_writeback_outbox WHERE source_ref=?1)",
+                [&item.source_ref],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_pending_outbox {
+            continue;
+        }
+
         let resolved_assignee = resolve_authorized_assignee(&tx, project_id, &item.assignee_open_ids)?;
         let has_feishu_assignee = !item.assignee_open_ids.is_empty()
             || item.assignee_name.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -967,7 +990,10 @@ pub fn apply_source_items(
                     || cur_url.as_deref() != Some(item.source_url.as_str())
                     || cur_meta_raw.as_deref() != Some(meta_json.as_str());
 
-                if item.is_closed {
+                if cur_status == "cancelled" {
+                    // 消灭僵尸单：本地已软取消（取消提单/桌面删除飞书池项）的记录绝不因轮询被复活或改成 done
+                    summary.skipped_closed += 1;
+                } else if item.is_closed {
                     if cur_status != "done" {
                         tx.execute(
                             "UPDATE capsules SET status='done', title=?1, body=?2, source_url=?3, source_meta_json=?4, updated_at=?5 WHERE id=?6",
@@ -1323,21 +1349,48 @@ async fn perform_claim_writeback(
     let mut patch = Map::new();
     let mut assignee_written = false;
     let mut assignee_skipped_unbound = false;
-    if let Some((col, ftype)) = hint.assignee_field {
+    if let Some((ref col, ftype)) = hint.assignee_field {
         if ftype == 11 {
             if let Some(oid) = claimer_open_id {
-                patch.insert(col, json!([{ "id": oid }]));
+                patch.insert(col.clone(), json!([{ "id": oid }]));
                 assignee_written = true;
             } else {
                 assignee_skipped_unbound = true;
             }
         } else {
-            patch.insert(col, json!(claimer_name));
+            patch.insert(col.clone(), json!(claimer_name));
             assignee_written = true;
         }
     }
-    if let Some(col) = hint.status_field {
-        patch.insert(col, json!("处理中"));
+    if let Some(ref col) = hint.status_field {
+        let status_val = hint.resolve_status_value("claim");
+        patch.insert(col.clone(), json!(status_val));
+        if patch.is_empty() {
+            return Err("多维表缺少可回写的负责人/状态列".into());
+        }
+        match api
+            .update_bitable_record(app_token, table_id, record_id, Value::Object(patch.clone()))
+            .await
+        {
+            Ok(()) => {
+                return Ok(ClaimWritebackOutcome {
+                    assignee_written,
+                    assignee_skipped_unbound,
+                });
+            }
+            Err(e) if patch.len() > 1 => {
+                // 单选列被受限表拒收时剥离状态列仅回写负责人
+                patch.remove(col.as_str());
+                api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
+                    .await
+                    .map_err(|e2| format!("回写多维表失败：{e}（降级重试亦失败：{e2}）"))?;
+                return Ok(ClaimWritebackOutcome {
+                    assignee_written,
+                    assignee_skipped_unbound,
+                });
+            }
+            Err(e) => return Err(format!("回写多维表失败：{e}")),
+        }
     }
     if patch.is_empty() {
         if assignee_skipped_unbound {
@@ -1413,8 +1466,9 @@ async fn perform_done_writeback(
         .map_err(|e| format!("读取多维表字段失败：{e}"))?;
     let hint = BitableSchemaHint::from_fields(&fields_def);
     let mut patch = Map::new();
-    if let Some(col) = hint.status_field {
-        patch.insert(col, json!("待验收"));
+    let status_col_opt = hint.status_field.clone();
+    if let Some(ref col) = status_col_opt {
+        patch.insert(col.clone(), json!(hint.resolve_status_value("done")));
     }
     if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty())
         && let Some(col) = hint.note_field
@@ -1424,9 +1478,359 @@ async fn perform_done_writeback(
     if patch.is_empty() {
         return Err("多维表缺少可回写的状态/备注列".into());
     }
+    match api
+        .update_bitable_record(app_token, table_id, record_id, Value::Object(patch.clone()))
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if status_col_opt.is_some() && patch.len() > 1 => {
+            if let Some(col) = status_col_opt {
+                patch.remove(&col);
+            }
+            api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
+                .await
+                .map_err(|e2| format!("回写多维表完成状态失败：{e}（降级重试亦失败：{e2}）"))
+        }
+        Err(e) => Err(format!("回写多维表完成状态失败：{e}")),
+    }
+}
+
+// ---------------------------------------------------------------- F3: 多维表全周期异步回写 Outbox
+
+const OUTBOX_BACKOFF_MS: [i64; 3] = [5_000, 20_000, 60_000];
+const OUTBOX_LEASE_MS: i64 = 30_000;
+const SUPPLEMENT_MAX_BYTES: usize = 8 * 1024;
+
+/// 在事务内把多维表状态回写意图入队 `bitable_writeback_outbox`（状态跃迁类自动覆盖旧未发项，supplement 追加保留）。
+pub(crate) fn enqueue_writeback_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    capsule_id: &str,
+    stage: &str,
+    payload: Value,
+) -> rusqlite::Result<bool> {
+    let row: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT source_ref, source_meta_json FROM capsules WHERE id=?1",
+            [capsule_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((source_ref_opt, meta_raw)) = row else {
+        return Ok(false);
+    };
+    let source_meta: Value = meta_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+    let Some(target) = resolve_writeback_target(tx, &source_meta)? else {
+        return Ok(false);
+    };
+    let source_ref = source_ref_opt
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{}:{}:{}", target.app_token, target.table_id, target.record_id));
+    let now = now_ms();
+
+    // 同一胶囊的未发送状态跃迁（claim / release / done / cancel）以最新意图覆盖旧未发项，防止连续操作抖动
+    if matches!(stage, "claim" | "release" | "done" | "cancel") {
+        tx.execute(
+            "DELETE FROM bitable_writeback_outbox
+             WHERE capsule_id=?1 AND stage IN ('claim','release','done','cancel')",
+            [capsule_id],
+        )?;
+    }
+
+    let id = new_id();
+    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    tx.execute(
+        "INSERT INTO bitable_writeback_outbox
+         (id, capsule_id, source_ref, app_token, table_id, record_id, stage, payload_json,
+          attempts, next_retry_at, lease_until, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,0,?9,?9)",
+        params![
+            id,
+            capsule_id,
+            source_ref,
+            target.app_token,
+            target.table_id,
+            target.record_id,
+            stage,
+            payload_str,
+            now
+        ],
+    )?;
+    Ok(true)
+}
+
+async fn perform_release_writeback(
+    api: &FeishuBotApi,
+    app_token: &str,
+    table_id: &str,
+    record_id: &str,
+) -> Result<(), String> {
+    let fields_def = api
+        .list_bitable_fields(app_token, table_id)
+        .await
+        .map_err(|e| format!("读取多维表字段失败：{e}"))?;
+    let hint = BitableSchemaHint::from_fields(&fields_def);
+    let mut patch = Map::new();
+    if let Some((ref col, ftype)) = hint.assignee_field {
+        if ftype == 11 {
+            patch.insert(col.clone(), json!([]));
+        } else {
+            patch.insert(col.clone(), json!(""));
+        }
+    }
+    let status_col_opt = hint.status_field.clone();
+    if let Some(ref col) = status_col_opt {
+        patch.insert(col.clone(), json!(hint.resolve_status_value("release")));
+    }
+    if patch.is_empty() {
+        return Ok(());
+    }
+    match api
+        .update_bitable_record(app_token, table_id, record_id, Value::Object(patch.clone()))
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if status_col_opt.is_some() && patch.len() > 1 => {
+            if let Some(col) = status_col_opt {
+                patch.remove(&col);
+            }
+            api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
+                .await
+                .map_err(|e2| format!("回写释放退池失败：{e}（降级重试亦失败：{e2}）"))
+        }
+        Err(e) => Err(format!("回写释放退池失败：{e}")),
+    }
+}
+
+async fn perform_cancel_writeback(
+    api: &FeishuBotApi,
+    app_token: &str,
+    table_id: &str,
+    record_id: &str,
+    actor_name: &str,
+) -> Result<(), String> {
+    let fields_def = api
+        .list_bitable_fields(app_token, table_id)
+        .await
+        .map_err(|e| format!("读取多维表字段失败：{e}"))?;
+    let hint = BitableSchemaHint::from_fields(&fields_def);
+    let mut patch = Map::new();
+    let status_col_opt = hint.status_field.clone();
+    if let Some(ref col) = status_col_opt {
+        patch.insert(col.clone(), json!(hint.resolve_status_value("cancel")));
+    }
+    if let Some(col) = hint.note_field {
+        let who = if actor_name.trim().is_empty() { "操作人" } else { actor_name.trim() };
+        patch.insert(col, json!(format!("已取消（操作人：{who}）")));
+    }
+    if patch.is_empty() {
+        return Ok(());
+    }
+    match api
+        .update_bitable_record(app_token, table_id, record_id, Value::Object(patch.clone()))
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if status_col_opt.is_some() && patch.len() > 1 => {
+            if let Some(col) = status_col_opt {
+                patch.remove(&col);
+            }
+            api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
+                .await
+                .map_err(|e2| format!("回写取消状态失败：{e}（降级重试亦失败：{e2}）"))
+        }
+        Err(e) => Err(format!("回写取消状态失败：{e}")),
+    }
+}
+
+async fn perform_supplement_writeback(
+    api: &FeishuBotApi,
+    app_token: &str,
+    table_id: &str,
+    record_id: &str,
+    actor_name: &str,
+    text: &str,
+) -> Result<(), String> {
+    let fields_def = api
+        .list_bitable_fields(app_token, table_id)
+        .await
+        .map_err(|e| format!("读取多维表字段失败：{e}"))?;
+    let hint = BitableSchemaHint::from_fields(&fields_def);
+    let Some(desc_col) = hint.desc_field else {
+        return Ok(());
+    };
+    let rec = api
+        .get_bitable_record(app_token, table_id, record_id)
+        .await
+        .map_err(|e| format!("读取多维表原记录失败：{e}"))?;
+    let existing_desc = rec
+        .pointer(&format!("/fields/{desc_col}"))
+        .map(|v| devpulse_feishu::parser::extract_bitable_cell(v, &HashMap::new()).text)
+        .unwrap_or_default();
+    let who = if actor_name.trim().is_empty() { "成员" } else { actor_name.trim() };
+    let line = format!("[补充 · {who}] {}", text.trim());
+    let updated_desc = devpulse_feishu::parser::insert_supplement_preserving_marker(
+        &existing_desc,
+        &line,
+        SUPPLEMENT_MAX_BYTES,
+    );
+    let mut patch = Map::new();
+    patch.insert(desc_col, json!(updated_desc));
     api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
         .await
-        .map_err(|e| format!("回写多维表完成状态失败：{e}"))
+        .map_err(|e| format!("回写补充说明失败：{e}"))
+}
+
+/// 立即拉取并投递当前到期的 Outbox 回写任务（单次批处理，返回已处理条数；支持测试直接驱动）。
+pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -> usize {
+    #[allow(clippy::type_complexity)]
+    let batch: Vec<(String, String, String, String, String, String, String, i64)> = {
+        let now = now_ms();
+        let lease_until = now + OUTBOX_LEASE_MS;
+        let mut conn = hub.db();
+        let res: rusqlite::Result<Vec<_>> = (|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut st = tx.prepare(
+                "SELECT id, capsule_id, app_token, table_id, record_id, stage, payload_json, attempts
+                 FROM bitable_writeback_outbox
+                 WHERE next_retry_at <= ?1 AND lease_until <= ?1
+                 ORDER BY created_at ASC
+                 LIMIT 20",
+            )?;
+            let rows: Vec<_> = st
+                .query_map([now], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })?
+                .filter_map(Result::ok)
+                .collect();
+            drop(st);
+            for (oid, ..) in &rows {
+                tx.execute(
+                    "UPDATE bitable_writeback_outbox SET lease_until=?1, updated_at=?2 WHERE id=?3",
+                    params![lease_until, now, oid],
+                )?;
+            }
+            tx.commit()?;
+            Ok(rows)
+        })();
+        res.unwrap_or_default()
+    };
+
+    let processed = batch.len();
+    for (oid, capsule_id, app_token, table_id, record_id, stage, payload_raw, attempts) in batch {
+        let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+        let exec_res: Result<Value, String> = match stage.as_str() {
+            "claim" => {
+                let claimer_oid = payload.get("assignee_open_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                let claimer_name = payload.get("assignee_name").and_then(Value::as_str).unwrap_or("成员");
+                perform_claim_writeback(api, &app_token, &table_id, &record_id, claimer_oid, claimer_name)
+                    .await
+                    .map(|o| {
+                        let mut rep = json!({
+                            "attempted": true,
+                            "ok": true,
+                            "stage": "claim",
+                            "assignee_written": o.assignee_written,
+                            "at": now_ms(),
+                        });
+                        if o.assignee_skipped_unbound {
+                            rep["assignee_skipped"] = json!("unbound");
+                        }
+                        rep
+                    })
+            }
+            "release" => perform_release_writeback(api, &app_token, &table_id, &record_id)
+                .await
+                .map(|()| json!({"attempted": true, "ok": true, "stage": "release", "at": now_ms()})),
+            "supplement" => {
+                let actor_name = payload.get("actor_name").and_then(Value::as_str).unwrap_or("成员");
+                let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                perform_supplement_writeback(api, &app_token, &table_id, &record_id, actor_name, text)
+                    .await
+                    .map(|()| json!({"attempted": true, "ok": true, "stage": "supplement", "at": now_ms()}))
+            }
+            "done" => {
+                let note = payload.get("note").and_then(Value::as_str);
+                perform_done_writeback(api, &app_token, &table_id, &record_id, note)
+                    .await
+                    .map(|()| json!({"attempted": true, "ok": true, "stage": "done", "at": now_ms()}))
+            }
+            "cancel" => {
+                let actor_name = payload.get("actor_name").and_then(Value::as_str).unwrap_or("操作人");
+                perform_cancel_writeback(api, &app_token, &table_id, &record_id, actor_name)
+                    .await
+                    .map(|()| json!({"attempted": true, "ok": true, "stage": "cancel", "at": now_ms()}))
+            }
+            other => Err(format!("未知回写阶段：{other}")),
+        };
+
+        match exec_res {
+            Ok(report) => {
+                let _ = hub.db().execute("DELETE FROM bitable_writeback_outbox WHERE id=?1", [&oid]);
+                record_last_writeback(hub, &capsule_id, &report);
+            }
+            Err(err_msg) => {
+                let next_attempts = attempts + 1;
+                let now = now_ms();
+                if let Some(&backoff) = OUTBOX_BACKOFF_MS.get(attempts as usize) {
+                    let _ = hub.db().execute(
+                        "UPDATE bitable_writeback_outbox
+                         SET attempts=?1, next_retry_at=?2, lease_until=0, last_error=?3, updated_at=?4
+                         WHERE id=?5",
+                        params![next_attempts, now + backoff, err_msg, now, oid],
+                    );
+                } else {
+                    let _ = hub.db().execute("DELETE FROM bitable_writeback_outbox WHERE id=?1", [&oid]);
+                }
+                let report = json!({
+                    "attempted": true,
+                    "ok": false,
+                    "stage": stage,
+                    "attempts": next_attempts,
+                    "error": err_msg,
+                    "at": now,
+                });
+                record_last_writeback(hub, &capsule_id, &report);
+            }
+        }
+    }
+    processed
+}
+
+/// 启动后台 Outbox 异步回写协程（收到 notify 立即投递，并每 5 秒检查退避重试）。
+pub fn spawn_writeback_worker(hub: Hub) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = hub.writeback_notify.notified() => {},
+                _ = tick.tick() => {},
+            }
+            let closed: bool = hub
+                .db()
+                .query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))
+                .unwrap_or(false);
+            if closed {
+                break;
+            }
+            let Some(api) = hub.feishu_api() else {
+                continue;
+            };
+            while drain_writeback_outbox_once(&hub, &api).await > 0 {}
+        }
+    });
 }
 
 fn record_last_writeback(hub: &Hub, capsule_id: &str, report: &Value) {
@@ -1899,6 +2303,7 @@ pub async fn create_intake_from_feishu_in_chat(
     let description = parsed.text.trim().to_string();
 
     let mut fields = Map::new();
+    let create_status_val = hint.resolve_status_value("create");
     let title_col = hint.title_field.unwrap_or_else(|| "标题".into());
     let marker_column = hint.desc_field.clone().unwrap_or_else(|| title_col.clone());
     fields.insert(title_col, json!(title));
@@ -1906,7 +2311,7 @@ pub async fn create_intake_from_feishu_in_chat(
         fields.insert(desc_col, json!(description));
     }
     if let Some(status_col) = hint.status_field {
-        fields.insert(status_col, json!("待处理"));
+        fields.insert(status_col, json!(create_status_val));
     }
     if let Some((rep_col, ftype)) = hint.reporter_field {
         if ftype == 11 && !reporter_open_id.is_empty() {
@@ -2013,6 +2418,7 @@ pub async fn create_intake_from_feishu_in_chat(
         if let Some(aname) = intended_name {
             obj.insert("intended_assignee_name".into(), json!(aname));
         }
+        obj.insert("writeback_enabled".into(), json!(binding.writeback_enabled));
         if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
             let _ = db.execute(
                 "UPDATE capsules
@@ -2938,5 +3344,369 @@ mod tests {
             let hit_chat = resolve_intake_project(&db, None, Some("oc_pay_only"), "ou_pm_99").unwrap();
             assert_eq!(hit_chat.0, "p_pay");
         }
+    }
+
+    #[tokio::test]
+    async fn f3_outbox_five_stage_writeback_anti_pingpong_release_reverse_card_and_soft_cancel_anti_zombie() {
+        use axum::routing::patch;
+        let put_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let card_patches: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let force_400_on_status = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let pc = put_calls.clone();
+        let cp = card_patches.clone();
+        let f400 = force_400_on_status.clone();
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code":0,"tenant_access_token":"t_f3","expire":7200})) }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"field_name": "标题", "type": 1},
+                                {"field_name": "描述", "type": 1},
+                                {
+                                    "field_name": "状态",
+                                    "type": 3,
+                                    "property": {
+                                        "options": [
+                                            {"name": "待认领"},
+                                            {"name": "进行中"},
+                                            {"name": "已修复"},
+                                            {"name": "作废"}
+                                        ]
+                                    }
+                                },
+                                {"field_name": "负责人", "type": 11},
+                                {"field_name": "处理说明", "type": 1}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records/{rid}",
+                get(|AxumPath((_a, _t, rid)): AxumPath<(String, String, String)>| async move {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "record": {
+                                "record_id": rid,
+                                "fields": {
+                                    "标题": "支付页白屏",
+                                    "描述": "初始描述\n\n[DevPulse:op_marker_xyz]"
+                                }
+                            }
+                        }
+                    }))
+                })
+                .put(move |AxumPath((_a, _t, rid)): AxumPath<(String, String, String)>, Json(body): Json<Value>| {
+                    let pc = pc.clone();
+                    let f400 = f400.clone();
+                    async move {
+                        let reject = f400.load(std::sync::atomic::Ordering::SeqCst)
+                            && body.pointer("/fields/状态").is_some();
+                        pc.lock().unwrap().push(json!({"record_id": rid, "body": body, "rejected": reject}));
+                        if reject {
+                            (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                Json(json!({"code": 1254060, "msg": "InvalidParam: single select option rejected"})),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                Json(json!({"code": 0, "data": {"record": {"record_id": rid}}})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}",
+                patch(move |AxumPath(mid): AxumPath<String>, Json(body): Json<Value>| {
+                    let cp = cp.clone();
+                    async move {
+                        cp.lock().unwrap().push((mid, body));
+                        Json(json!({"code": 0, "data": {}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let (hub, pid, alice_h, _bob_h, _charlie_h) = setup_team_with_project();
+        let owner_h = {
+            let db = hub.db();
+            let tok = hub.issue_token(&db, "owner", None).unwrap();
+            auth_header(&tok)
+        };
+        let now = now_ms();
+        // setup_team_with_project 已为 alice 绑定 ou_alice；让 Hub 内部反向改卡与 Outbox 指向本地 mock Feishu 服务
+        let api = FeishuBotApi::with_base("cli_f3", "sec_f3", Brand::Feishu, format!("http://{addr}"));
+        hub.bot.set_api_for_test(api.clone());
+
+        // 1. 新建绑定默认 writeback_enabled = true（反序列化省略字段时默认为 true）
+        let req_default: CreateBindingReq = serde_json::from_value(json!({
+            "doc_url": "https://acme.feishu.cn/base/AppF3?table=tblF3",
+            "kind": "buglist",
+            "title": "缺陷表"
+        }))
+        .unwrap();
+        assert!(req_default.writeback_enabled, "新建飞书源绑定默认应开启回写");
+        let created_bind = create_binding(
+            State(hub.clone()),
+            owner_h.clone(),
+            AxumPath(pid.clone()),
+            Json(req_default),
+        )
+        .await
+        .unwrap();
+        let bind_id = created_bind["binding"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created_bind["binding"]["writeback_enabled"], true);
+
+        // 2. 写入一条来自飞书的待认领项 + 绑定群卡片 feishu_capsule_cards
+        let source_ref = "AppF3:tblF3:rec_f3_1";
+        let meta = json!({
+            "binding_id": bind_id,
+            "app_token": "AppF3",
+            "table_id": "tblF3",
+            "record_id": "rec_f3_1",
+            "writeback_enabled": true,
+            "reporter_open_id": "ou_pm_1",
+            "reporter_name": "产品小美"
+        })
+        .to_string();
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,source_ref,source_url,source_meta_json,reporter_open_id,reporter_name,created_at,updated_at)
+                 VALUES ('cap_f3',30,'owner',NULL,'支付页白屏','初始描述',?1,'pool','feishu_record',?2,'https://acme.feishu.cn/base/AppF3?table=tblF3&record=rec_f3_1',?3,'ou_pm_1','产品小美',?4,?4)",
+                params![&pid, source_ref, meta, now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_capsule_cards
+                 (capsule_id,project_id,chat_id,chat_type,source_message_id,card_message_id,reporter_open_id,reporter_name,card_stage,card_revision,updated_at)
+                 VALUES ('cap_f3',?1,'oc_grp','group','om_src_f3','om_card_f3','ou_pm_1','产品小美','pool',1,?2)",
+                params![&pid, now],
+            )
+            .unwrap();
+        }
+
+        // 3. 桌面端认领 -> 立即回写同义词「进行中」+ 负责人 ou_alice，并异步反向 PATCH 群卡片（S3）
+        let claimed = crate::claim_capsule(
+            State(hub.clone()),
+            alice_h.clone(),
+            AxumPath("cap_f3".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed["capsule"]["status"], "accepted");
+        {
+            let calls = put_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["body"]["fields"]["状态"], "进行中");
+            assert_eq!(calls[0]["body"]["fields"]["负责人"][0]["id"], "ou_alice");
+        }
+
+        // 3.1 Outbox 认领入队 + 防乒乓保护窗口：Outbox 尚未投递前，飞书 2 分钟轮询拉到旧的「待认领」记录，绝不能覆盖本地刚认领状态
+        {
+            let db = hub.db();
+            let tx = db.unchecked_transaction().unwrap();
+            enqueue_writeback_in_tx(
+                &tx,
+                "cap_f3",
+                "claim",
+                json!({"assignee_open_id": "ou_alice", "assignee_name": "爱丽丝"}),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let stale_poll = HubFeishuSourceItem {
+            source_kind: "feishu_record".into(),
+            source_ref: source_ref.into(),
+            source_url: "https://acme.feishu.cn/base/AppF3?table=tblF3&record=rec_f3_1".into(),
+            title: "支付页白屏".into(),
+            body: "初始描述".into(),
+            table_id: Some("tblF3".into()),
+            table_name: Some("缺陷表".into()),
+            record_id: Some("rec_f3_1".into()),
+            assignee_open_ids: vec![],
+            assignee_name: None,
+            reporter_name: Some("产品小美".into()),
+            priority: None,
+            feishu_status: Some("待认领".into()),
+            is_closed: false,
+        };
+        let _ = apply_source_items(&hub, &pid, &bind_id, "缺陷表", "AppF3", &[stale_poll.clone()]).unwrap();
+        {
+            let db = hub.db();
+            let (st, to_u): (String, Option<String>) = db
+                .query_row("SELECT status, to_user FROM capsules WHERE id='cap_f3'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(st, "accepted", "防乒乓保护窗口内轮询不得回退已认领状态");
+            assert_eq!(to_u.as_deref(), Some("alice"));
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        {
+            let calls = put_calls.lock().unwrap();
+            assert_eq!(calls.last().unwrap()["body"]["fields"]["状态"], "进行中");
+            assert_eq!(calls.last().unwrap()["body"]["fields"]["负责人"][0]["id"], "ou_alice");
+        }
+
+        // 4. 补充说明 Outbox -> 必须插在 [DevPulse:op_marker_xyz] 之前，严守不破坏幂等标记
+        {
+            let db = hub.db();
+            let tx = db.unchecked_transaction().unwrap();
+            enqueue_writeback_in_tx(
+                &tx,
+                "cap_f3",
+                "supplement",
+                json!({"actor_name": "产品小美", "text": "iOS 17.4 稳定复现"}),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        {
+            let calls = put_calls.lock().unwrap();
+            let desc = calls.last().unwrap()["body"]["fields"]["描述"].as_str().unwrap();
+            assert!(desc.contains("iOS 17.4 稳定复现"));
+            assert!(desc.ends_with("[DevPulse:op_marker_xyz]"));
+        }
+
+        // 5. 桌面端点击「释放回待认领池」POST /api/capsules/{id}/release（含在途分析 dispatch 取消）
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO feishu_dispatches(id,target_user_id,sender_open_id,chat_id,chat_type,message_id,prompt,mode,capsule_id,status,created_at,updated_at)
+                 VALUES ('fd_f3_run','alice','ou_pm_1','oc_grp','group','om_in_f3','分析','analysis','cap_f3','running',?1,?1)",
+                [now],
+            )
+            .unwrap();
+        }
+        let released = crate::release_capsule(
+            State(hub.clone()),
+            alice_h.clone(),
+            AxumPath("cap_f3".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(released["capsule"]["status"], "pool");
+        assert_eq!(released["writeback_queued"], true);
+        {
+            let db = hub.db();
+            let (st, to_u): (String, Option<String>) = db
+                .query_row("SELECT status, to_user FROM capsules WHERE id='cap_f3'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(st, "pool");
+            assert!(to_u.is_none());
+            let action_cnt: i64 = db
+                .query_row("SELECT COUNT(*) FROM feishu_dispatch_actions WHERE dispatch_id='fd_f3_run' AND decision='cancel'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(action_cnt, 1, "释放时应向桌面端排队 cancel 动作");
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        {
+            let calls = put_calls.lock().unwrap();
+            let last = calls.last().unwrap();
+            assert_eq!(last["body"]["fields"]["状态"], "待认领");
+            assert_eq!(last["body"]["fields"]["负责人"], json!([]));
+        }
+
+        // 6. 再次认领 + 桌面端标记 done（模拟受限单选表 400 自动剥离状态列重试成功）
+        let _ = crate::claim_capsule(State(hub.clone()), alice_h.clone(), AxumPath("cap_f3".into()))
+            .await
+            .unwrap();
+        force_400_on_status.store(true, std::sync::atomic::Ordering::SeqCst);
+        let done_res = crate::capsule_status(
+            State(hub.clone()),
+            alice_h.clone(),
+            AxumPath("cap_f3".into()),
+            Json(crate::StatusReq { status: "done".into(), note: Some("已修复空指针".into()) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done_res["writeback"]["ok"], true);
+        force_400_on_status.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let calls = put_calls.lock().unwrap();
+            let last = calls.last().unwrap();
+            assert_eq!(last["rejected"], false, "400 后应自动剥离状态列重试并成功写入处理说明");
+            assert!(last["body"]["fields"].get("状态").is_none());
+            assert!(last["body"]["fields"]["处理说明"].as_str().unwrap().contains("已修复空指针"));
+        }
+
+        // 7. 飞书源池项软取消防复活：重新入池 -> 管理员 DELETE -> status='cancelled' + cancel 回写；
+        //    之后 2 分钟轮询再次同步该记录，严禁复活！
+        {
+            let db = hub.db();
+            db.execute("UPDATE capsules SET status='pool', to_user=NULL WHERE id='cap_f3'", []).unwrap();
+        }
+        let del_res = crate::delete_capsule(
+            State(hub.clone()),
+            owner_h.clone(),
+            AxumPath("cap_f3".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(del_res["soft_cancelled"], true);
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        {
+            let calls = put_calls.lock().unwrap();
+            assert_eq!(calls.last().unwrap()["body"]["fields"]["状态"], "作废");
+        }
+        // 模拟 2 分钟轮询再次扫到同一条未关闭多维表记录 -> 绝不复活
+        let _ = apply_source_items(&hub, &pid, &bind_id, "缺陷表", "AppF3", &[stale_poll]).unwrap();
+        {
+            let db = hub.db();
+            let st: String = db
+                .query_row("SELECT status FROM capsules WHERE id='cap_f3'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(st, "cancelled", "飞书源软取消后 2 分钟轮询绝不允许僵尸复活");
+        }
+
+        // 8. 手工池项 DELETE 仍物理删除
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,created_at,updated_at)
+                 VALUES ('cap_manual_del',31,'owner',NULL,'手工池项','',?1,'pool','manual',?2,?2)",
+                params![&pid, now],
+            )
+            .unwrap();
+        }
+        let del_manual = crate::delete_capsule(
+            State(hub.clone()),
+            owner_h,
+            AxumPath("cap_manual_del".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(del_manual["soft_cancelled"], false);
+        {
+            let db = hub.db();
+            let exists: bool = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM capsules WHERE id='cap_manual_del')", [], |r| r.get(0))
+                .unwrap();
+            assert!(!exists);
+        }
+
+        // 9. 等待异步反向改卡任务完成，确认飞书群卡片确实收到 PATCH 更新（认领/释放/完成/软取消）
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let patches = card_patches.lock().unwrap();
+            assert!(patches.len() >= 4, "桌面端认领/释放/完成/软取消应触发反向 PATCH 改卡，实际={}", patches.len());
+            assert!(patches.iter().all(|(mid, _)| mid == "om_card_f3"));
+        }
+
+        srv.abort();
+        let _ = srv.await;
     }
 }

@@ -938,6 +938,10 @@ pub struct BitableSchemaHint {
     pub title_field: Option<String>,
     pub desc_field: Option<String>,
     pub status_field: Option<String>,
+    /// 状态列类型（3=单选, 1=文本等）
+    pub status_field_type: i64,
+    /// 单选状态列既有选项名列表（用于同义词自适应匹配，防受限表 400）
+    pub status_options: Vec<String>,
     /// `(列名, 飞书字段类型: 11=人员, 1=文本等)`
     pub assignee_field: Option<(String, i64)>,
     pub reporter_field: Option<(String, i64)>,
@@ -953,11 +957,21 @@ impl BitableSchemaHint {
     pub fn from_fields(fields: &[Value]) -> Self {
         let mut names = Vec::new();
         let mut types: HashMap<String, i64> = HashMap::new();
+        let mut options_by_col: HashMap<String, Vec<String>> = HashMap::new();
         for f in fields {
             if let Some(name) = f.get("field_name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                 let ft = f.get("type").and_then(Value::as_i64).unwrap_or(1);
                 names.push(name.to_string());
                 types.insert(name.to_string(), ft);
+                if let Some(opts) = f.pointer("/property/options").and_then(Value::as_array) {
+                    let opt_names: Vec<String> = opts
+                        .iter()
+                        .filter_map(|o| o.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect();
+                    if !opt_names.is_empty() {
+                        options_by_col.insert(name.to_string(), opt_names);
+                    }
+                }
             }
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -974,6 +988,14 @@ impl BitableSchemaHint {
         .filter(|c| Some(*c) != title_field.as_deref())
         .map(str::to_string);
         let status_field = match_col(&refs, &["状态", "进度", "处理状态", "解决状态", "status", "state"]).map(str::to_string);
+        let status_field_type = status_field
+            .as_deref()
+            .and_then(|c| types.get(c).copied())
+            .unwrap_or(1);
+        let status_options = status_field
+            .as_deref()
+            .and_then(|c| options_by_col.get(c).cloned())
+            .unwrap_or_default();
         let assignee_field = match_col(
             &refs,
             &["负责人", "跟进人", "处理人", "经办人", "指派", "开发", "研发", "解决人", "assignee", "owner"],
@@ -1005,6 +1027,8 @@ impl BitableSchemaHint {
             title_field,
             desc_field,
             status_field,
+            status_field_type,
+            status_options,
             assignee_field,
             reporter_field,
             priority_field,
@@ -1014,6 +1038,73 @@ impl BitableSchemaHint {
             source_field,
             module_field,
         }
+    }
+
+    /// 按生命周期阶段自适应匹配多维表单选列（`type=3`）既有同义词选项，防止受限表自动新增选项报 400。
+    pub fn resolve_status_value(&self, stage: &str) -> String {
+        let candidates: &[&str] = match stage {
+            "create" | "release" => &["待处理", "待认领", "待修复", "未开始", "Open", "Todo"],
+            "claim" => &["处理中", "进行中", "修复中", "开发中", "In Progress"],
+            "done" => &["待验收", "待验证", "已修复", "待测试", "Resolved"],
+            "cancel" => &["已取消", "不予处理", "作废", "已关闭", "Cancelled", "Canceled"],
+            other => return other.to_string(),
+        };
+        if self.status_field_type == 3 && !self.status_options.is_empty() {
+            for cand in candidates {
+                if let Some(matched) = self
+                    .status_options
+                    .iter()
+                    .find(|opt| opt.trim().eq_ignore_ascii_case(cand))
+                {
+                    return matched.clone();
+                }
+            }
+        }
+        candidates[0].to_string()
+    }
+}
+
+/// 在多维表描述列末尾的 `[DevPulse:<token>]` 幂等标记之前插入补充说明，严守不破坏恢复标记并封顶字节上限。
+pub fn insert_supplement_preserving_marker(
+    existing_desc: &str,
+    supplement_line: &str,
+    max_bytes: usize,
+) -> String {
+    let limit = max_bytes.max(256);
+    let sup = supplement_line.trim();
+    if sup.is_empty() {
+        return existing_desc.to_string();
+    }
+    let (body_part, marker_part) = if let Some(idx) = existing_desc.rfind("[DevPulse:") {
+        (existing_desc[..idx].trim_end(), existing_desc[idx..].trim())
+    } else {
+        (existing_desc.trim_end(), "")
+    };
+    let mut merged = if body_part.is_empty() {
+        sup.to_string()
+    } else {
+        format!("{body_part}\n\n{sup}")
+    };
+    let marker_suffix = if marker_part.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{marker_part}")
+    };
+    let body_budget = limit.saturating_sub(marker_suffix.len());
+    if merged.len() > body_budget {
+        let mut cut = body_budget;
+        while cut > 0 && !merged.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        merged.truncate(cut);
+        merged = merged.trim_end().to_string();
+    }
+    if marker_suffix.is_empty() {
+        merged
+    } else if merged.is_empty() {
+        marker_part.to_string()
+    } else {
+        format!("{merged}{marker_suffix}")
     }
 }
 
@@ -1528,5 +1619,54 @@ mod tests {
         assert_eq!(min_payload["标题"], "[REQ-01] 支持本地文档导入");
         assert!(min_payload["描述"].as_str().unwrap().contains("### 验收标准"));
         assert!(min_payload["描述"].as_str().unwrap().contains("### 原文溯源"));
+    }
+
+    #[test]
+    fn f3_bitable_status_synonym_resolution_and_marker_preserving_supplement() {
+        let hint = BitableSchemaHint::from_fields(&[
+            json!({"field_name": "标题", "type": 1}),
+            json!({"field_name": "描述", "type": 1}),
+            json!({
+                "field_name": "状态",
+                "type": 3,
+                "property": {
+                    "options": [
+                        {"name": "待认领"},
+                        {"name": "进行中"},
+                        {"name": "已修复"},
+                        {"name": "作废"}
+                    ]
+                }
+            }),
+        ]);
+        assert_eq!(hint.status_field_type, 3);
+        assert_eq!(hint.resolve_status_value("create"), "待认领");
+        assert_eq!(hint.resolve_status_value("release"), "待认领");
+        assert_eq!(hint.resolve_status_value("claim"), "进行中");
+        assert_eq!(hint.resolve_status_value("done"), "已修复");
+        assert_eq!(hint.resolve_status_value("cancel"), "作废");
+
+        // 文本列（type=1）走标准默认文案
+        let text_hint = BitableSchemaHint::from_fields(&[
+            json!({"field_name": "标题", "type": 1}),
+            json!({"field_name": "状态", "type": 1}),
+        ]);
+        assert_eq!(text_hint.resolve_status_value("create"), "待处理");
+        assert_eq!(text_hint.resolve_status_value("claim"), "处理中");
+        assert_eq!(text_hint.resolve_status_value("done"), "待验收");
+        assert_eq!(text_hint.resolve_status_value("cancel"), "已取消");
+
+        // 描述列追加补充说明：必须插在 [DevPulse:<tok>] 之前，并严守字节上限与 UTF-8 边界
+        let existing = "初始报错截图\n\n[DevPulse:op_keep_123]";
+        let appended = insert_supplement_preserving_marker(existing, "[补充 2026-12-25 产品小美] iOS 17 必现", 8192);
+        assert!(appended.contains("初始报错截图"));
+        assert!(appended.contains("[补充 2026-12-25 产品小美] iOS 17 必现"));
+        assert!(appended.ends_with("[DevPulse:op_keep_123]"));
+
+        // 超长文本按 max_bytes 截断正文，但末尾幂等标记绝不被截断
+        let long_body = "中".repeat(400) + "\n\n[DevPulse:op_keep_123]";
+        let capped = insert_supplement_preserving_marker(&long_body, "[补充] 追加内容", 300);
+        assert!(capped.len() <= 300);
+        assert!(capped.ends_with("[DevPulse:op_keep_123]"));
     }
 }

@@ -752,6 +752,23 @@ impl FeishuBotApi {
         Ok(rid)
     }
 
+    /// 读取单条多维表记录（用于引用补充回写时保留原描述与 `[DevPulse:...]` 幂等标记）。
+    pub async fn get_bitable_record(
+        &self,
+        app_token: &str,
+        table_id: &str,
+        record_id: &str,
+    ) -> Result<Value, FeishuApiError> {
+        let path = format!(
+            "/open-apis/bitable/v1/apps/{}/tables/{}/records/{}?user_id_type=open_id",
+            url_encode_seg(app_token),
+            url_encode_seg(table_id),
+            url_encode_seg(record_id)
+        );
+        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
+        Ok(v.get("record").cloned().unwrap_or(v))
+    }
+
     /// 回写多维表记录字段（认领时回写负责人/处理中、完成时回写待验收与处理摘要）。
     pub async fn update_bitable_record(
         &self,

@@ -1491,6 +1491,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
   const [reply, setReply] = useState("");
   const [claiming, setClaiming] = useState(false);
+  const [releasing, setReleasing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [distilling, setDistilling] = useState(false);
   const [manualProjectId, setManualProjectId] = useState<string>("");
@@ -1590,6 +1591,27 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       load();
     } finally {
       setClaiming(false);
+    }
+  };
+
+  const releaseHere = async () => {
+    if (!spaceId || releasing) return;
+    const ok = await confirmDialog(
+      "释放回待认领池",
+      <p>确认将 <b>#H-{c.no}「{c.title}」</b> 释放回项目待认领池？关联的未完分析任务将中止，飞书群卡片与多维表负责人将同步清空。</p>,
+      { okText: "确认释放" },
+    );
+    if (!ok) return;
+    setReleasing(true);
+    try {
+      await api.hub("POST", `/api/capsules/${id}/release`, {}, spaceId);
+      toast(`已释放 #H-${c.no} 回待认领池`, c.title, "info");
+      load();
+    } catch (e) {
+      toastError(e, "释放失败");
+      load();
+    } finally {
+      setReleasing(false);
     }
   };
 
@@ -1734,6 +1756,11 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
           </>
         )}
         {isReceiver && c.status === "accepted" && <button className="btn primary small" onClick={() => setStatus("done")}>标记完成</button>}
+        {c.project_id && ["open", "accepted"].includes(c.status) && (isReceiver || me?.role === "admin") && (
+          <button className="btn small" disabled={releasing} onClick={releaseHere}>
+            {releasing ? "释放中…" : "释放回待认领池"}
+          </button>
+        )}
         {c.project_id && ["accepted", "done"].includes(c.status) && (
           <button className="btn small" disabled={distilling} onClick={distillToKb}>
             <Icon name="book" size={13} />{distilling ? "沉淀中…" : "沉淀为知识词条"}

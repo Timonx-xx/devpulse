@@ -247,7 +247,25 @@ pub fn ensure_feishu_intake_routing_migrations(conn: &Connection) -> rusqlite::R
            project_id TEXT NOT NULL REFERENCES hub_projects(id) ON DELETE CASCADE,
            bound_by   TEXT NOT NULL,
            updated_at INTEGER NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS bitable_writeback_outbox (
+           id            TEXT PRIMARY KEY,
+           capsule_id    TEXT NOT NULL,
+           source_ref    TEXT NOT NULL,
+           app_token     TEXT NOT NULL,
+           table_id      TEXT NOT NULL,
+           record_id     TEXT NOT NULL,
+           stage         TEXT NOT NULL,
+           payload_json  TEXT NOT NULL,
+           attempts      INTEGER NOT NULL DEFAULT 0,
+           next_retry_at INTEGER NOT NULL,
+           lease_until   INTEGER NOT NULL DEFAULT 0,
+           last_error    TEXT,
+           created_at    INTEGER NOT NULL,
+           updated_at    INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_writeback_outbox_due ON bitable_writeback_outbox(next_retry_at);
+         CREATE INDEX IF NOT EXISTS idx_writeback_outbox_ref ON bitable_writeback_outbox(source_ref);",
     )?;
     Ok(())
 }
