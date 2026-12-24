@@ -17,7 +17,28 @@ use devpulse_runner::{DispatchInput, Engine, EngineEvent, knowledge};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{Notify, watch};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, oneshot, watch};
+
+pub const DEFAULT_HUB_FEISHU_OAUTH_PORT: u16 = 17879;
+
+struct PendingHubOAuth {
+    space_id: String,
+    state: String,
+    expires_at: i64,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct HubFeishuOAuthStart {
+    pub space_id: String,
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub state: String,
+    pub expires_at: i64,
+    pub brand: String,
+}
 
 #[derive(Clone)]
 pub struct HubClient {
@@ -25,6 +46,7 @@ pub struct HubClient {
     vault: Arc<SecretVault>,
     credentials: Arc<crate::hub_credentials::HubCredentials>,
     migration_pending: Arc<std::sync::atomic::AtomicBool>,
+    pending_oauth: Arc<Mutex<Option<PendingHubOAuth>>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -78,6 +100,7 @@ impl HubClient {
             vault,
             credentials: Default::default(),
             migration_pending: Default::default(),
+            pending_oauth: Arc::new(Mutex::new(None)),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(20))
@@ -533,6 +556,303 @@ impl HubClient {
         }
         Ok(json!({ "ok": true, "report": report }))
     }
+
+    pub fn cancel_feishu_oauth(&self) {
+        if let Some(mut prev) = self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && let Some(tx) = prev.cancel.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    /// 为指定团队空间启动本地回环 OAuth 回调监听，并向 Hub 申请一次性 state 与飞书授权 URL。
+    pub async fn start_feishu_oauth(
+        &self,
+        space_id: &str,
+        url: &str,
+        token: &str,
+        port: u16,
+        on_done: Option<Arc<dyn Fn(Result<Value, String>) + Send + Sync>>,
+    ) -> Result<HubFeishuOAuthStart, String> {
+        self.cancel_feishu_oauth();
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| {
+            format!("无法监听本地 OAuth 回调端口 {port}：{e}（请关闭占用该端口的程序或稍后重试）")
+        })?;
+        let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let redirect_uri = format!("http://127.0.0.1:{actual_port}/feishu/oauth/callback");
+
+        let resp = self
+            .request(url, token, "POST", "/api/feishu/oauth/start", Some(json!({ "redirect_uri": redirect_uri })))
+            .await?;
+        let authorize_url = resp
+            .get("authorize_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "管理员尚未在团队中心配置飞书应用（App ID / App Secret）".to_string())?
+            .to_string();
+        let state = resp
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "团队中心未返回 OAuth state".to_string())?
+            .to_string();
+        let expires_at = resp
+            .get("expires_at")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| devpulse_core::ids::now_ms() + 180_000);
+        let brand = resp
+            .get("brand")
+            .and_then(Value::as_str)
+            .unwrap_or("feishu")
+            .to_string();
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        *self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingHubOAuth {
+            space_id: space_id.to_string(),
+            state: state.clone(),
+            expires_at,
+            cancel: Some(cancel_tx),
+        });
+
+        let hub_client = self.clone();
+        let expected_state = state.clone();
+        let url_owned = url.to_string();
+        let token_owned = token.to_string();
+        tokio::spawn(async move {
+            let accept_fut = async {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    let n = match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => continue,
+                    };
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    if !target.starts_with("/feishu/oauth/callback") {
+                        let _ = write_oauth_http_html(&mut stream, 404, "Not Found", "路径不存在").await;
+                        continue;
+                    }
+                    let parsed = url::Url::parse(&format!("http://127.0.0.1{target}"));
+                    let (code, got_state, err_desc) = match parsed {
+                        Ok(u) => {
+                            let mut code = None;
+                            let mut st = None;
+                            let mut err = None;
+                            for (k, v) in u.query_pairs() {
+                                match k.as_ref() {
+                                    "code" => code = Some(v.into_owned()),
+                                    "state" => st = Some(v.into_owned()),
+                                    "error" | "error_description" => err = Some(v.into_owned()),
+                                    _ => {}
+                                }
+                            }
+                            (code, st, err)
+                        }
+                        Err(_) => (None, None, Some("回调参数解析失败".into())),
+                    };
+                    if let Some(e) = err_desc {
+                        let _ = write_oauth_http_html(&mut stream, 400, "授权取消", &format!("飞书返回错误：{}", oauth_html_escape(&e))).await;
+                        if let Some(cb) = &on_done {
+                            cb(Err(format!("飞书授权未完成：{e}")));
+                        }
+                        break;
+                    }
+                    let (Some(code), Some(got_state)) = (code, got_state) else {
+                        let _ = write_oauth_http_html(&mut stream, 400, "缺少参数", "缺少 code 或 state 参数").await;
+                        continue;
+                    };
+                    if got_state != expected_state {
+                        let _ = write_oauth_http_html(
+                            &mut stream,
+                            400,
+                            "校验失败",
+                            "OAuth state 不匹配，请回到 DevPulse 重新发起授权",
+                        )
+                        .await;
+                        if let Some(cb) = &on_done {
+                            cb(Err("OAuth state 校验失败".into()));
+                        }
+                        break;
+                    }
+                    match hub_client
+                        .request(
+                            &url_owned,
+                            &token_owned,
+                            "POST",
+                            "/api/feishu/oauth/callback",
+                            Some(json!({ "state": got_state, "code": code })),
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            let binding = res.get("binding").cloned().unwrap_or(Value::Null);
+                            let name = binding
+                                .get("feishu_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("成员");
+                            let _ = write_oauth_http_html(
+                                &mut stream,
+                                200,
+                                "绑定成功",
+                                &format!("已绑定团队飞书身份：{}，现在可以关闭此页面返回 DevPulse。", oauth_html_escape(name)),
+                            )
+                            .await;
+                            if let Some(cb) = &on_done {
+                                cb(Ok(binding));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = write_oauth_http_html(&mut stream, 500, "绑定失败", &oauth_html_escape(&e)).await;
+                            if let Some(cb) = &on_done {
+                                cb(Err(e));
+                            }
+                        }
+                    }
+                    break;
+                }
+            };
+
+            tokio::select! {
+                _ = accept_fut => {}
+                Ok(()) = &mut cancel_rx => {}
+                _ = tokio::time::sleep(Duration::from_secs(180)) => {}
+            }
+            let mut g = hub_client.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_some_and(|p| p.state == expected_state) {
+                *g = None;
+            }
+        });
+
+        Ok(HubFeishuOAuthStart {
+            space_id: space_id.to_string(),
+            authorize_url,
+            redirect_uri,
+            state,
+            expires_at,
+            brand,
+        })
+    }
+
+    /// 手动提交完整回调 URL 或授权码完成团队飞书身份绑定（回环回调被拦截时的兜底）。
+    pub async fn complete_feishu_oauth_manual(
+        &self,
+        space_id: &str,
+        url: &str,
+        token: &str,
+        raw_input: &str,
+        expected_state: Option<&str>,
+    ) -> Result<Value, String> {
+        let (code, parsed_state) = extract_oauth_code_and_state(raw_input)?;
+        let state = {
+            let mut g = self.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = g.as_ref() {
+                if devpulse_core::ids::now_ms() > p.expires_at {
+                    if let Some(mut old) = g.take()
+                        && let Some(tx) = old.cancel.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    return Err("本次授权会话已过期，请重新点击「飞书扫码 / OAuth 绑定」".into());
+                }
+                if p.space_id == space_id {
+                    let chosen = parsed_state
+                        .as_deref()
+                        .or(expected_state)
+                        .unwrap_or(&p.state);
+                    if chosen != p.state {
+                        return Err("OAuth state 不匹配，请粘贴本次授权的回调链接".into());
+                    }
+                    let st = p.state.clone();
+                    if let Some(mut old) = g.take()
+                        && let Some(tx) = old.cancel.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    Some(st)
+                } else {
+                    parsed_state.or_else(|| expected_state.map(str::to_string))
+                }
+            } else {
+                parsed_state.or_else(|| expected_state.map(str::to_string))
+            }
+        }
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "缺少 OAuth state，请先点击「飞书扫码 / OAuth 绑定」发起授权".to_string())?;
+
+        let resp = self
+            .request(
+                url,
+                token,
+                "POST",
+                "/api/feishu/oauth/callback",
+                Some(json!({ "state": state, "code": code })),
+            )
+            .await?;
+        Ok(resp.get("binding").cloned().unwrap_or(Value::Null))
+    }
+}
+
+pub(crate) fn extract_oauth_code_and_state(raw: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请粘贴飞书回调链接或授权码".into());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let u = url::Url::parse(trimmed).map_err(|_| "回调链接格式无效".to_string())?;
+        let mut code = None;
+        let mut state = None;
+        for (k, v) in u.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let code = code.filter(|s| !s.trim().is_empty()).ok_or_else(|| "回调链接中未包含 code 参数".to_string())?;
+        return Ok((code, state));
+    }
+    Ok((trimmed.to_string(), None))
+}
+
+fn oauth_html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn write_oauth_http_html(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    title: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    let status_text = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+    let body = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{title} - DevPulse</title>\
+<style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}main{{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px 32px;max-width:460px;box-shadow:0 6px 24px rgba(15,23,42,.08)}}h1{{margin:0 0 10px;font-size:18px}}p{{margin:0;color:#475569;line-height:1.6}}</style></head>\
+<body><main><h1>{title}</h1><p>{message}</p></main></body></html>"
+    );
+    let resp = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.shutdown().await
 }
 
 fn url_encode_q(s: &str) -> String {
@@ -2203,6 +2523,116 @@ async fn dispatch_bridge_applies_feishu_cancel_action_and_stops_local_task() {
     let emitted = events.lock().unwrap().clone();
     assert!(emitted.iter().any(|e| e == "task:stopped"), "events={emitted:?}");
     assert!(emitted.iter().any(|e| e.starts_with("notify:")), "events={emitted:?}");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extract_oauth_code_and_state_parses_url_and_raw_code() {
+    let (c1, s1) = extract_oauth_code_and_state("http://127.0.0.1:17879/feishu/oauth/callback?code=abc123&state=st_99").unwrap();
+    assert_eq!(c1, "abc123");
+    assert_eq!(s1.as_deref(), Some("st_99"));
+
+    let (c2, s2) = extract_oauth_code_and_state("  raw_code_only  ").unwrap();
+    assert_eq!(c2, "raw_code_only");
+    assert_eq!(s2, None);
+
+    assert!(extract_oauth_code_and_state("   ").is_err());
+    assert!(extract_oauth_code_and_state("http://127.0.0.1:17879/feishu/oauth/callback?state=no_code").is_err());
+}
+
+#[tokio::test]
+async fn hub_feishu_oauth_loopback_and_manual_complete_flow() {
+    let dir = std::env::temp_dir().join(format!("dp-hub-oauth-test-{}", devpulse_core::ids::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 模拟团队 Hub 的 /api/feishu/oauth/start 与 /api/feishu/oauth/callback
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /api/feishu/oauth/start") {
+                    json!({
+                        "state": "st_hub_001",
+                        "expires_at": devpulse_core::ids::now_ms() + 60_000,
+                        "brand": "feishu",
+                        "authorize_url": "https://accounts.feishu.cn/open-apis/authen/v1/authorize?client_id=cli_1&state=st_hub_001",
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "ok": true,
+                        "binding": {
+                            "user_id": "u_mem",
+                            "open_id": "ou_mem_123",
+                            "feishu_name": "测试成员",
+                            "bound_at": 1000,
+                            "updated_at": 1000
+                        }
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let hub_url = format!("http://{addr}");
+    let client = HubClient::new(Arc::new(SecretVault::new(&dir)));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let start = client
+        .start_feishu_oauth(
+            "sp_1",
+            &hub_url,
+            "tok_1",
+            0,
+            Some(Arc::new(move |res| {
+                if let Some(ch) = tx.lock().unwrap().take() {
+                    let _ = ch.send(res);
+                }
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start.state, "st_hub_001");
+    assert!(start.redirect_uri.ends_with("/feishu/oauth/callback"));
+
+    // 1. 模拟浏览器回跳本地回环地址
+    let cb_url = format!("{}?code=code_loopback&state={}", start.redirect_uri, start.state);
+    let resp = reqwest::get(&cb_url).await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let html = resp.text().await.unwrap();
+    assert!(html.contains("测试成员"));
+    let bound = rx.await.unwrap().unwrap();
+    assert_eq!(bound["open_id"], "ou_mem_123");
+
+    // 2. 手动粘贴回调 URL 兜底路径
+    let start2 = client
+        .start_feishu_oauth("sp_1", &hub_url, "tok_1", 0, None)
+        .await
+        .unwrap();
+    let manual = client
+        .complete_feishu_oauth_manual(
+            "sp_1",
+            &hub_url,
+            "tok_1",
+            &format!("{}?code=code_manual&state={}", start2.redirect_uri, start2.state),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual["open_id"], "ou_mem_123");
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);

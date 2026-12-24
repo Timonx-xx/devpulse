@@ -1812,6 +1812,67 @@ async fn hub_sync_projects(st: State<'_, AppState>, space_id: String) -> CmdResu
 }
 
 #[tauri::command]
+async fn hub_feishu_oauth_start(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    space_id: Option<String>,
+    port: Option<u16>,
+) -> CmdResult<hub::HubFeishuOAuthStart> {
+    let (sid, url, token) = {
+        let s = store(&st);
+        let Some(sid) = st.hub.resolve_space_id(&s, space_id.as_deref()) else {
+            return Err("尚未连接团队中心".into());
+        };
+        let Some((url, token)) = st.hub.token_for(&s, &sid)? else {
+            return Err("尚未连接该团队中心".into());
+        };
+        (sid, url, token)
+    };
+    let handle = app.clone();
+    let sid_cb = sid.clone();
+    let cb = Arc::new(move |res: Result<Value, String>| match res {
+        Ok(binding) => {
+            let _ = handle.emit("dp-hub-feishu-oauth", json!({ "space_id": sid_cb, "ok": true, "binding": binding }));
+        }
+        Err(e) => {
+            let _ = handle.emit("dp-hub-feishu-oauth", json!({ "space_id": sid_cb, "ok": false, "error": e }));
+        }
+    });
+    let listen_port = port.filter(|&p| p >= 1024).unwrap_or(hub::DEFAULT_HUB_FEISHU_OAUTH_PORT);
+    st.hub.start_feishu_oauth(&sid, &url, &token, listen_port, Some(cb)).await
+}
+
+#[tauri::command]
+async fn hub_feishu_oauth_complete(
+    st: State<'_, AppState>,
+    space_id: Option<String>,
+    input: String,
+    state: Option<String>,
+) -> CmdResult<Value> {
+    let (sid, url, token) = {
+        let s = store(&st);
+        let Some(sid) = st.hub.resolve_space_id(&s, space_id.as_deref()) else {
+            return Err("尚未连接团队中心".into());
+        };
+        let Some((url, token)) = st.hub.token_for(&s, &sid)? else {
+            return Err("尚未连接该团队中心".into());
+        };
+        (sid, url, token)
+    };
+    let binding = st
+        .hub
+        .complete_feishu_oauth_manual(&sid, &url, &token, &input, state.as_deref())
+        .await?;
+    Ok(binding)
+}
+
+#[tauri::command]
+fn hub_feishu_oauth_cancel(st: State<'_, AppState>) -> CmdResult<()> {
+    st.hub.cancel_feishu_oauth();
+    Ok(())
+}
+
+#[tauri::command]
 async fn hub_request(
     st: State<'_, AppState>,
     method: String,
@@ -2239,6 +2300,9 @@ pub fn run() {
             hub_auth,
             hub_logout,
             hub_sync_projects,
+            hub_feishu_oauth_start,
+            hub_feishu_oauth_complete,
+            hub_feishu_oauth_cancel,
             hub_request,
             capsule_collect_context,
             capsule_prepare_restore,

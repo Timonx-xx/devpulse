@@ -1283,11 +1283,28 @@ pub(crate) async fn maybe_writeback_claim_with_api(
     .await;
 
     let report = match res {
-        Ok(()) => json!({ "attempted": true, "ok": true, "stage": "claim", "at": now_ms() }),
+        Ok(outcome) => {
+            let mut obj = json!({
+                "attempted": true,
+                "ok": true,
+                "stage": "claim",
+                "assignee_written": outcome.assignee_written,
+                "at": now_ms(),
+            });
+            if outcome.assignee_skipped_unbound {
+                obj["assignee_skipped"] = json!("unbound");
+            }
+            obj
+        }
         Err(msg) => json!({ "attempted": true, "ok": false, "stage": "claim", "error": msg, "at": now_ms() }),
     };
     record_last_writeback(hub, capsule_id, &report);
     report
+}
+
+struct ClaimWritebackOutcome {
+    assignee_written: bool,
+    assignee_skipped_unbound: bool,
 }
 
 async fn perform_claim_writeback(
@@ -1297,31 +1314,44 @@ async fn perform_claim_writeback(
     record_id: &str,
     claimer_open_id: Option<&str>,
     claimer_name: &str,
-) -> Result<(), String> {
+) -> Result<ClaimWritebackOutcome, String> {
     let fields_def = api
         .list_bitable_fields(app_token, table_id)
         .await
         .map_err(|e| format!("读取多维表字段失败：{e}"))?;
     let hint = BitableSchemaHint::from_fields(&fields_def);
     let mut patch = Map::new();
+    let mut assignee_written = false;
+    let mut assignee_skipped_unbound = false;
     if let Some((col, ftype)) = hint.assignee_field {
         if ftype == 11 {
             if let Some(oid) = claimer_open_id {
                 patch.insert(col, json!([{ "id": oid }]));
+                assignee_written = true;
+            } else {
+                assignee_skipped_unbound = true;
             }
         } else {
             patch.insert(col, json!(claimer_name));
+            assignee_written = true;
         }
     }
     if let Some(col) = hint.status_field {
         patch.insert(col, json!("处理中"));
     }
     if patch.is_empty() {
+        if assignee_skipped_unbound {
+            return Err("未绑定团队飞书身份，无法回写多维表负责人（请先在设置或团队页绑定本人飞书）".into());
+        }
         return Err("多维表缺少可回写的负责人/状态列".into());
     }
     api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
         .await
-        .map_err(|e| format!("回写多维表失败：{e}"))
+        .map_err(|e| format!("回写多维表失败：{e}"))?;
+    Ok(ClaimWritebackOutcome {
+        assignee_written,
+        assignee_skipped_unbound,
+    })
 }
 
 /// 胶囊标记 `done` 后按开关回写飞书多维表（状态「待验收」+ 可选解决说明）。
@@ -2471,6 +2501,158 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome.project_name, "商城系统");
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn member_unbound_vs_self_bound_claim_writeback_populates_assignee() {
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            routing::{get, post, put},
+        };
+        let updates = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let ur = updates.clone();
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code":0,"tenant_access_token":"t_tok","expire":7200})) }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"field_name": "标题", "type": 1},
+                                {"field_name": "状态", "type": 3},
+                                {"field_name": "负责人", "type": 11}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records/{rid}",
+                put(move |AxumPath((_a, _t, rid)): AxumPath<(String, String, String)>, Json(body): Json<Value>| {
+                    let ur = ur.clone();
+                    async move {
+                        ur.lock().unwrap().push(json!({"record_id": rid, "body": body}));
+                        Json(json!({"code":0,"data":{"record":{"record_id": rid}}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let (hub, pid, _alice_h, _bob_h, _charlie_h) = setup_team_with_project();
+        let now = now_ms();
+        let dave_h = {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('dave','dave','大卫','h','member',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES (?1,'dave','developer',1)", [&pid]).unwrap();
+            db.execute(
+                "INSERT INTO hub_feishu_bindings
+                 (id, project_id, doc_url, doc_type, doc_token, table_id, kind, title, writeback_enabled, poll_enabled, created_by, created_at, updated_at)
+                 VALUES ('bind_wb',?1,'https://acme.feishu.cn/base/AppWb?table=tblWb','bitable','AppWb','tblWb','buglist','缺陷表',1,1,'owner',?2,?2)",
+                params![&pid, now],
+            )
+            .unwrap();
+            for (cid, no, rid) in [("cap_unbound", 10, "rec_10"), ("cap_bound", 11, "rec_11")] {
+                let meta = json!({
+                    "binding_id": "bind_wb",
+                    "app_token": "AppWb",
+                    "table_id": "tblWb",
+                    "record_id": rid,
+                })
+                .to_string();
+                db.execute(
+                    "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,source_ref,source_meta_json,created_at,updated_at)
+                     VALUES (?1,?2,'owner',NULL,'缺陷项','',?3,'pool','feishu_bitable',?4,?5,?6,?6)",
+                    params![cid, no, &pid, rid, meta, now],
+                )
+                .unwrap();
+            }
+            let tok = hub.issue_token(&db, "dave", None).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            h
+        };
+        let api = FeishuBotApi::with_base("cli_wb", "sec_wb", Brand::Feishu, format!("http://{addr}"));
+        let admin_h = {
+            let db = hub.db();
+            let tok = hub.issue_token(&db, "owner", None).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            h
+        };
+        let _ = crate::feishu::save_config(
+            State(hub.clone()),
+            admin_h,
+            Json(crate::feishu::SaveHubFeishuConfigReq {
+                app_id: Some("cli_wb".into()),
+                app_secret: Some("sec_wb".into()),
+                verification_token: None,
+                encrypt_key: None,
+                clear_app_secret: false,
+                clear_verification_token: false,
+                clear_encrypt_key: false,
+                ws_enabled: Some(false),
+                brand: Some("feishu".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 1. Dave 尚未绑定飞书身份 -> 认领回写只写状态、标记 assignee_skipped=unbound
+        let meta1 = json!({"binding_id":"bind_wb","app_token":"AppWb","table_id":"tblWb","record_id":"rec_10"});
+        let wb1 = maybe_writeback_claim_with_api(&hub, Some(&api), "cap_unbound", &meta1, "dave", "大卫").await;
+        assert_eq!(wb1["ok"], true);
+        assert_eq!(wb1["assignee_written"], false);
+        assert_eq!(wb1["assignee_skipped"], "unbound");
+        {
+            let ups = updates.lock().unwrap();
+            assert_eq!(ups.len(), 1);
+            assert!(ups[0]["body"]["fields"].get("负责人").is_none());
+            assert_eq!(ups[0]["body"]["fields"]["状态"], "处理中");
+        }
+
+        // 2. Dave 通过 OAuth 自助绑定本人飞书身份（open_id = ou_dave_777）
+        let started = crate::feishu::oauth_start(
+            State(hub.clone()),
+            dave_h.clone(),
+            Json(crate::feishu::StartOAuthReq { redirect_uri: "http://127.0.0.1:17879/feishu/oauth/callback".into() }),
+        )
+        .await
+        .unwrap();
+        let state = started["state"].as_str().unwrap().to_string();
+        let _ = crate::feishu::complete(
+            hub.clone(),
+            dave_h,
+            crate::feishu::CompleteOAuthReq { state, code: "dave_code".into() },
+            |_app, _sec, _redir, _code| async move {
+                Ok(serde_json::from_value(json!({"open_id":"ou_dave_777","name":"大卫飞书"})).unwrap())
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. 绑定后再次认领 -> 飞书多维表同时回写 负责人=[{id: ou_dave_777}] 与 状态=处理中
+        let meta2 = json!({"binding_id":"bind_wb","app_token":"AppWb","table_id":"tblWb","record_id":"rec_11"});
+        let wb2 = maybe_writeback_claim_with_api(&hub, Some(&api), "cap_bound", &meta2, "dave", "大卫").await;
+        assert_eq!(wb2["ok"], true);
+        assert_eq!(wb2["assignee_written"], true);
+        assert!(wb2.get("assignee_skipped").is_none());
+        {
+            let ups = updates.lock().unwrap();
+            assert_eq!(ups.len(), 2);
+            assert_eq!(ups[1]["body"]["fields"]["负责人"][0]["id"], "ou_dave_777");
+            assert_eq!(ups[1]["body"]["fields"]["状态"], "处理中");
+        }
 
         srv.abort();
         let _ = srv.await;

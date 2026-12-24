@@ -32,7 +32,7 @@ use crate::{ApiError, ApiResult, Hub, bad, push_event, require_admin};
 pub const FEISHU_CALLBACK_PATH: &str = "/api/feishu/events/callback";
 const KEY_FILE: &str = ".hub-secret.key";
 const OAUTH_STATE_TTL_MS: i64 = 10 * 60_000;
-const HUB_OAUTH_SCOPES: &str = "docx:document:readonly bitable:app:readonly sheets:spreadsheet:readonly drive:drive:readonly wiki:wiki:readonly contact:user.base:readonly";
+const BIND_CODE_TTL_MS: i64 = 10 * 60_000;
 
 pub(crate) const AAD_APP_SECRET: &str = "app_secret";
 const AAD_VERIFICATION_TOKEN: &str = "verification_token";
@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS feishu_oauth_states (
   redirect_uri TEXT NOT NULL,
   expires_at   INTEGER NOT NULL,
   created_at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feishu_member_bind_codes (
+  user_id    TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code       TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS feishu_webhook_events (
   event_id    TEXT PRIMARY KEY,
@@ -625,6 +631,7 @@ pub async fn delete_config(State(hub): State<Hub>, headers: HeaderMap) -> ApiRes
 pub async fn get_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let db = hub.db();
     let u = hub.auth_db(&db, &headers)?;
+    let now = now_ms();
     let binding: Option<HubFeishuMemberBinding> = db
         .query_row(
             "SELECT user_id,open_id,union_id,tenant_key,feishu_name,avatar_url,bound_at,updated_at
@@ -644,18 +651,95 @@ pub async fn get_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResul
             },
         )
         .optional()?;
+    let pending_pair: Option<Value> = db
+        .query_row(
+            "SELECT code, expires_at FROM feishu_member_bind_codes WHERE user_id=?1 AND expires_at>?2",
+            params![&u.id, now],
+            |r| {
+                let code: String = r.get(0)?;
+                let expires_at: i64 = r.get(1)?;
+                Ok(json!({
+                    "code": code,
+                    "expires_at": expires_at,
+                    "command_hint": format!("绑定 {code}"),
+                }))
+            },
+        )
+        .optional()?;
     let caps = load_stored_config(&db)?.capabilities();
     Ok(Json(json!({
         "binding": binding,
+        "pending_pair": pending_pair,
         "capabilities": caps,
     })))
 }
 
 pub async fn delete_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    let db = hub.db();
-    let u = hub.auth_db(&db, &headers)?;
-    db.execute("DELETE FROM feishu_member_bindings WHERE user_id=?1", [&u.id])?;
+    let uid = {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let u = hub.auth_db(&tx, &headers)?;
+        tx.execute("DELETE FROM feishu_member_bindings WHERE user_id=?1", [&u.id])?;
+        tx.execute("DELETE FROM feishu_member_bind_codes WHERE user_id=?1", [&u.id])?;
+        tx.commit()?;
+        u.id
+    };
+    hub.stream.notify_team("contacts.updated", &uid);
     Ok(Json(json!({ "ok": true })))
+}
+
+fn generate_six_digit_code() -> Result<String, ApiError> {
+    let mut raw = [0u8; 4];
+    getrandom::fill(&mut raw).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "生成绑定码失败".into()))?;
+    let n = u32::from_be_bytes(raw) % 1_000_000;
+    Ok(format!("{n:06}"))
+}
+
+/// 成员自助生成 6 位团队机器人绑定码（在飞书单聊发送「绑定 <6位码>」即可零配置绑定本人 open_id）。
+pub async fn pair_start(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let now = now_ms();
+    let expires_at = now + BIND_CODE_TTL_MS;
+    let (code, stored) = {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let u = hub.auth_db(&tx, &headers)?;
+        let stored = load_stored_config(&tx)?;
+        if !stored.capabilities().oauth_configured {
+            return Err(bad("管理员尚未配置团队飞书应用，暂无法绑定身份"));
+        }
+        tx.execute("DELETE FROM feishu_member_bind_codes WHERE expires_at<=?1", [now])?;
+        let mut chosen = None;
+        for _ in 0..16 {
+            let candidate = generate_six_digit_code()?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM feishu_member_bind_codes WHERE code=?1 AND user_id!=?2)",
+                params![&candidate, &u.id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        let code = chosen.ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "生成唯一绑定码失败，请重试".into()))?;
+        tx.execute(
+            "INSERT INTO feishu_member_bind_codes(user_id,code,expires_at,created_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(user_id) DO UPDATE SET code=excluded.code, expires_at=excluded.expires_at, created_at=excluded.created_at",
+            params![u.id, code, expires_at, now],
+        )?;
+        tx.commit()?;
+        (code, stored)
+    };
+    let st = hub.bot.status();
+    Ok(Json(json!({
+        "code": code,
+        "expires_at": expires_at,
+        "command_hint": format!("绑定 {code}"),
+        "bot_name": st.bot_name,
+        "bot_connected": st.state == devpulse_feishu::BotConnectionState::Connected,
+        "ws_enabled": stored.ws_enabled,
+        "brand": stored.brand,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -681,18 +765,21 @@ pub async fn oauth_start(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
         )?;
         load_stored_config(&db)?
     };
+    let brand = devpulse_feishu::Brand::parse(&stored.brand);
+    let accounts_base = brand.bases().1;
     let authorize_url = (!stored.app_id.is_empty()).then(|| {
         format!(
-            "https://accounts.feishu.cn/open-apis/authen/v1/authorize?client_id={}&redirect_uri={}&response_type=code&state={}&scope={}",
+            "{accounts_base}/open-apis/authen/v1/authorize?client_id={}&redirect_uri={}&response_type=code&state={}",
             url_encode(&stored.app_id),
             url_encode(redir),
             url_encode(&state),
-            url_encode(HUB_OAUTH_SCOPES),
         )
     });
     Ok(Json(json!({
         "state": state,
         "expires_at": expires_at,
+        "redirect_uri": redir,
+        "brand": brand.as_str(),
         "authorize_url": authorize_url,
         "reserved": authorize_url.is_none(),
         "capabilities": stored.capabilities(),
@@ -714,19 +801,28 @@ pub(super) struct Identity {
     pub union_id: Option<String>,
     #[serde(default)]
     pub tenant_key: Option<String>,
-    #[serde(rename = "name")]
+    #[serde(default, rename = "name")]
     pub feishu_name: String,
+    #[serde(default)]
+    pub en_name: Option<String>,
     #[serde(default)]
     pub avatar_url: Option<String>,
 }
 
 /// 团队成员 OAuth 身份绑定提交（校验单次 state 并建立 user_id <-> open_id 唯一映射）。
 pub async fn oauth_callback(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<CompleteOAuthReq>) -> ApiResult {
-    complete(hub, headers, req, exchange).await
+    complete_with_brand(hub, headers, req, exchange_for_brand).await
 }
 
-async fn exchange(app: String, secret: String, redirect: String, code: String) -> Result<Identity, ApiError> {
-    exchange_at("https://open.feishu.cn/open-apis/authen", app, secret, redirect, code).await
+async fn exchange_for_brand(
+    brand: devpulse_feishu::Brand,
+    app: String,
+    secret: String,
+    redirect: String,
+    code: String,
+) -> Result<Identity, ApiError> {
+    let api_base = brand.bases().0;
+    exchange_at(&format!("{api_base}/open-apis/authen"), app, secret, redirect, code).await
 }
 
 async fn exchange_at(base: &str, app: String, secret: String, redirect: String, code: String) -> Result<Identity, ApiError> {
@@ -750,7 +846,12 @@ async fn exchange_at(base: &str, app: String, secret: String, redirect: String, 
     if token.get("code").is_some_and(|v| v != 0) {
         return Err(failed());
     }
-    let bearer = token["access_token"].as_str().filter(|s| !s.is_empty()).ok_or_else(failed)?;
+    let bearer = token
+        .get("access_token")
+        .or_else(|| token.pointer("/data/access_token"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(failed)?;
     let mut info: Value = client
         .get(format!("{base}/v1/user_info"))
         .bearer_auth(bearer)
@@ -767,11 +868,69 @@ async fn exchange_at(base: &str, app: String, secret: String, redirect: String, 
     serde_json::from_value(info["data"].take()).map_err(|_| failed())
 }
 
+pub(crate) fn upsert_member_binding_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: &str,
+    open_id: &str,
+    union_id: Option<&str>,
+    tenant_key: Option<&str>,
+    feishu_name: &str,
+    avatar_url: Option<&str>,
+) -> Result<HubFeishuMemberBinding, ApiError> {
+    let open_id = open_id.trim();
+    if open_id.len() < 4 || !open_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+        return Err(bad("非法的飞书 open_id"));
+    }
+    let name = feishu_name.trim();
+    if name.is_empty() {
+        return Err(bad("飞书昵称不能为空"));
+    }
+    let taken_by: Option<String> = tx
+        .query_row("SELECT user_id FROM feishu_member_bindings WHERE open_id=?1", [open_id], |r| r.get(0))
+        .optional()?;
+    if let Some(other) = taken_by
+        && other != user_id
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "该飞书身份已绑定其他团队成员".into()));
+    }
+    let now = now_ms();
+    tx.execute(
+        "INSERT INTO feishu_member_bindings(user_id,open_id,union_id,tenant_key,feishu_name,avatar_url,bound_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?7)
+         ON CONFLICT(user_id) DO UPDATE SET open_id=excluded.open_id,union_id=excluded.union_id,
+           tenant_key=excluded.tenant_key,feishu_name=excluded.feishu_name,avatar_url=excluded.avatar_url,updated_at=excluded.updated_at",
+        params![user_id, open_id, union_id, tenant_key, name, avatar_url, now],
+    )?;
+    Ok(HubFeishuMemberBinding {
+        user_id: user_id.to_string(),
+        open_id: open_id.to_string(),
+        union_id: union_id.map(str::to_string),
+        tenant_key: tenant_key.map(str::to_string),
+        feishu_name: name.to_string(),
+        avatar_url: avatar_url.map(str::to_string),
+        bound_at: now,
+        updated_at: now,
+    })
+}
+
+#[cfg(test)]
 pub(super) async fn complete<F: std::future::Future<Output = Result<Identity, ApiError>>>(
     hub: Hub,
     headers: HeaderMap,
     input: CompleteOAuthReq,
     fetch: impl FnOnce(String, String, String, String) -> F,
+) -> ApiResult {
+    complete_with_brand(hub, headers, input, move |_brand, app, secret, redirect, code| {
+        fetch(app, secret, redirect, code)
+    })
+    .await
+}
+
+async fn complete_with_brand<F: std::future::Future<Output = Result<Identity, ApiError>>>(
+    hub: Hub,
+    headers: HeaderMap,
+    input: CompleteOAuthReq,
+    fetch: impl FnOnce(devpulse_feishu::Brand, String, String, String, String) -> F,
 ) -> ApiResult {
     if input.code.trim().is_empty() {
         return Err(bad("缺少飞书授权码"));
@@ -794,49 +953,41 @@ pub(super) async fn complete<F: std::future::Future<Output = Result<Identity, Ap
             .ok_or_else(|| bad("OAuth state 无效或已过期"))?;
         (cfg, secret, redirect, user.id)
     };
-    let req = fetch(cfg.app_id.clone(), secret, redirect, input.code).await?;
-    let mut conn = hub.db();
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let u = hub.auth_db(&tx, &headers)?;
-    let open_id = req.open_id.trim();
-    if open_id.len() < 4 || !open_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
-        return Err(bad("非法的飞书 open_id"));
-    }
-    let name = req.feishu_name.trim();
-    if name.is_empty() {
-        return Err(bad("飞书昵称不能为空"));
-    }
-    let now = now_ms();
-    let current = load_stored_config(&tx)?;
-    if u.id != owner || cfg.app_id != current.app_id || cfg.app_secret_enc != current.app_secret_enc {
-        return Err(bad("授权期间配置已改变，请重试"));
-    }
-    let taken_by: Option<String> = tx
-        .query_row("SELECT user_id FROM feishu_member_bindings WHERE open_id=?1", [open_id], |r| r.get(0))
-        .optional()?;
-    if let Some(other) = taken_by
-        && other != u.id
-    {
-        return Err(ApiError(StatusCode::CONFLICT, "该飞书身份已绑定其他团队成员".into()));
-    }
-    tx.execute(
-        "INSERT INTO feishu_member_bindings(user_id,open_id,union_id,tenant_key,feishu_name,avatar_url,bound_at,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?7)
-         ON CONFLICT(user_id) DO UPDATE SET open_id=excluded.open_id,union_id=excluded.union_id,
-           tenant_key=excluded.tenant_key,feishu_name=excluded.feishu_name,avatar_url=excluded.avatar_url,updated_at=excluded.updated_at",
-        params![u.id, open_id, req.union_id, req.tenant_key, name, req.avatar_url, now],
-    )?;
-    let binding = HubFeishuMemberBinding {
-        user_id: u.id,
-        open_id: open_id.to_string(),
-        union_id: req.union_id,
-        tenant_key: req.tenant_key,
-        feishu_name: name.to_string(),
-        avatar_url: req.avatar_url,
-        bound_at: now,
-        updated_at: now,
+    let brand = devpulse_feishu::Brand::parse(&cfg.brand);
+    let req = fetch(brand, cfg.app_id.clone(), secret, redirect, input.code).await?;
+    let binding = {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let u = hub.auth_db(&tx, &headers)?;
+        let current = load_stored_config(&tx)?;
+        if u.id != owner || cfg.app_id != current.app_id || cfg.app_secret_enc != current.app_secret_enc {
+            return Err(bad("授权期间配置已改变，请重试"));
+        }
+        let fallback_name = req
+            .en_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&u.display_name);
+        let name = if req.feishu_name.trim().is_empty() {
+            fallback_name
+        } else {
+            req.feishu_name.trim()
+        };
+        let binding = upsert_member_binding_in_tx(
+            &tx,
+            &u.id,
+            &req.open_id,
+            req.union_id.as_deref(),
+            req.tenant_key.as_deref(),
+            name,
+            req.avatar_url.as_deref(),
+        )?;
+        tx.execute("DELETE FROM feishu_member_bind_codes WHERE user_id=?1", [&u.id])?;
+        tx.commit()?;
+        binding
     };
-    tx.commit()?;
+    hub.stream.notify_team("contacts.updated", &binding.user_id);
     Ok(Json(json!({ "ok": true, "binding": binding })))
 }
 

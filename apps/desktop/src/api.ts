@@ -927,6 +927,33 @@ export interface HubFeishuConfigView {
   ws_enabled?: boolean;
   brand?: FeishuBrand;
 }
+export interface HubFeishuMemberBinding {
+  user_id: string;
+  open_id: string;
+  union_id: string | null;
+  tenant_key: string | null;
+  feishu_name: string;
+  avatar_url: string | null;
+  bound_at: number;
+  updated_at: number;
+}
+export interface HubFeishuOAuthStart {
+  space_id: string;
+  authorize_url: string;
+  redirect_uri: string;
+  state: string;
+  expires_at: number;
+  brand: FeishuBrand | string;
+}
+export interface HubFeishuPairCode {
+  code: string;
+  expires_at: number;
+  command_hint: string;
+  bot_name?: string | null;
+  bot_connected?: boolean;
+  ws_enabled?: boolean;
+  brand?: FeishuBrand | string;
+}
 
 export type FeishuBrand = "feishu" | "lark";
 export type BotConnectionState =
@@ -1312,6 +1339,15 @@ export const api = {
   hubLogout: (spaceId?: string | null, removeSpace = false) =>
     invoke<void>("hub_logout", { spaceId: spaceId ?? null, removeSpace }),
   hubSyncProjects: (spaceId: string) => invoke<ProjectView[]>("hub_sync_projects", { spaceId }),
+  hubFeishuOAuthStart: (spaceId?: string | null, port?: number | null) =>
+    invoke<HubFeishuOAuthStart>("hub_feishu_oauth_start", { spaceId: spaceId ?? null, port: port ?? null }),
+  hubFeishuOAuthComplete: (input: string, spaceId?: string | null, state?: string | null) =>
+    invoke<HubFeishuMemberBinding>("hub_feishu_oauth_complete", {
+      input,
+      spaceId: spaceId ?? null,
+      state: state ?? null,
+    }),
+  hubFeishuOAuthCancel: () => invoke<void>("hub_feishu_oauth_cancel"),
   hub: <T = any>(method: string, path: string, body?: unknown, spaceId?: string | null) =>
     invoke<T>("hub_request", { method, path, body, spaceId: spaceId ?? null }),
   capsuleCollectContext: (target: string) => invoke<CapsuleContext>("capsule_collect_context", { target }),

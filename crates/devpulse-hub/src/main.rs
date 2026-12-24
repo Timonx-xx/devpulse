@@ -605,6 +605,7 @@ async fn close_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     tx.execute("DELETE FROM tokens", [])?;
     tx.execute("UPDATE invites SET revoked_at=?1 WHERE revoked_at IS NULL", [now])?;
     tx.execute("DELETE FROM feishu_oauth_states", [])?;
+    tx.execute("DELETE FROM feishu_member_bind_codes", [])?;
     tx.commit()?;
     drop(db);
     hub.bot.shutdown();
@@ -625,6 +626,7 @@ fn remove_account(tx: rusqlite::Transaction<'_>, id: String) -> ApiResult {
     tx.execute("DELETE FROM events WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM feishu_member_bindings WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM feishu_oauth_states WHERE user_id=?1", [&id])?;
+    tx.execute("DELETE FROM feishu_member_bind_codes WHERE user_id=?1", [&id])?;
     tx.execute(
         "DELETE FROM login_failures WHERE username=?1 OR substr(username,1,length(?1)+1)=?1||':' COLLATE NOCASE",
         [&username],
@@ -1620,6 +1622,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/oauth/start", post(feishu::oauth_start))
         .route("/api/feishu/oauth/callback", post(feishu::oauth_callback))
         .route("/api/feishu/oauth/binding", get(feishu::get_binding).delete(feishu::delete_binding))
+        .route("/api/feishu/binding/pair/start", post(feishu::pair_start))
         .route("/api/feishu/events/callback", post(feishu::events_callback))
         .route("/api/feishu/bot/status", get(feishu_bot::status))
         .route("/api/feishu/bot/register/begin", post(feishu_bot::qr_register_begin))
@@ -2113,6 +2116,16 @@ mod tests {
         };
         assert!(finish(bob.clone(), st.clone()).await.is_err());
         assert_eq!(finish(alice.clone(), st.clone()).await.unwrap()["binding"]["open_id"], "ou_alice_99");
+        // 成员通讯录可见绑定状态，解绑后清除
+        let list_bound = contacts(State(h.clone()), alice.clone()).await.unwrap();
+        let alice_entry = list_bound["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["username"] == "alice")
+            .unwrap();
+        assert_eq!(alice_entry["feishu_bound"], true);
+        assert_eq!(alice_entry["feishu_name"], "爱丽丝");
         assert!(finish(alice.clone(), st).await.is_err());
         let other = feishu::oauth_start(
             State(h.clone()),
@@ -2121,7 +2134,35 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(finish(bob, other["state"].as_str().unwrap().into()).await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(finish(bob.clone(), other["state"].as_str().unwrap().into()).await.unwrap_err().0, StatusCode::CONFLICT);
+        // 切到 Lark 品牌时 OAuth URL 指向 accounts.larksuite.com 且不强加文档 scope
+        let _ = feishu::save_config(
+            State(h.clone()),
+            admin.clone(),
+            Json(feishu::SaveHubFeishuConfigReq {
+                app_id: None,
+                app_secret: None,
+                verification_token: None,
+                encrypt_key: None,
+                clear_app_secret: false,
+                clear_verification_token: false,
+                clear_encrypt_key: false,
+                ws_enabled: None,
+                brand: Some("lark".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let lark_started = feishu::oauth_start(
+            State(h.clone()),
+            bob,
+            Json(feishu::StartOAuthReq { redirect_uri: "http://127.0.0.1:17879/cb".into() }),
+        )
+        .await
+        .unwrap();
+        let lark_url = lark_started["authorize_url"].as_str().unwrap();
+        assert!(lark_url.starts_with("https://accounts.larksuite.com/open-apis/authen/v1/authorize?"));
+        assert!(!lark_url.contains("docx:document:readonly"));
 
         // 2. Webhook 签名与 URL challenge 验证
         let challenge_body = serde_json::to_vec(&json!({

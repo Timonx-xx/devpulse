@@ -370,13 +370,15 @@ export function CapsulesPage() {
         }
       }
       const wb = res?.writeback;
-      const wbMsg =
-        wb?.attempted && wb?.ok
+      const unboundAssignee = wb?.attempted && wb?.ok && wb?.assignee_skipped === "unbound";
+      const wbMsg = unboundAssignee
+        ? "已回写飞书状态，但尚未绑定团队飞书身份，未填入负责人（请前往「团队 → 飞书」或「设置 → 飞书绑定」绑定）"
+        : wb?.attempted && wb?.ok
           ? "并已回写飞书负责人与状态"
           : wb?.attempted && !wb?.ok
             ? `（飞书回写未成功：${wb.error ?? "权限不足"}）`
             : undefined;
-      toast(`已认领 #H-${c.no}`, wbMsg ?? c.title, "success");
+      toast(`已认领 #H-${c.no}`, wbMsg ?? c.title, unboundAssignee ? "warn" : "success");
       await loadHub(box, projectFilter);
       if (andDispatch) {
         const localProj =
@@ -1330,10 +1332,15 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
     try {
       const res = await api.hub("POST", `/api/capsules/${id}/claim`, {}, spaceId);
       const wb = res?.writeback;
+      const unboundAssignee = wb?.attempted && wb?.ok && wb?.assignee_skipped === "unbound";
       toast(
         `已认领 #H-${c.no}`,
-        wb?.attempted && wb?.ok ? "已回写飞书负责人与状态" : c.title,
-        "success",
+        unboundAssignee
+          ? "已回写飞书状态，但尚未绑定团队飞书身份，未填入负责人（请前往「团队 → 飞书」或「设置 → 飞书绑定」绑定）"
+          : wb?.attempted && wb?.ok
+            ? "已回写飞书负责人与状态"
+            : c.title,
+        unboundAssignee ? "warn" : "success",
       );
       if (andDispatch) {
         onClose();

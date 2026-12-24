@@ -4,6 +4,7 @@
 //! - 按 `feishu_member_bindings` 路由到对应团队成员的在线桌面端本地执行（零代码上传 Hub）
 //! - 受理加 `GLANCE`（👀）并回发蓝色进展卡，桌面端回传结果后自动原位改卡 / 围栏分片发卡片，并支持卡片按钮审批
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,10 +26,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::feishu::{AAD_APP_SECRET, load_stored_config};
+use crate::feishu::{AAD_APP_SECRET, load_stored_config, upsert_member_binding_in_tx};
 use crate::{ApiError, ApiResult, Hub, bad, push_event, require_admin};
 
 const MAX_EVENT_AGE_MS: i64 = 24 * 3600 * 1000;
+const PAIR_FAIL_WINDOW_MS: i64 = 10 * 60_000;
+const PAIR_FAIL_LIMIT: u32 = 5;
 
 struct HubBotInner {
     shutdown_tx: Option<watch::Sender<bool>>,
@@ -36,6 +39,7 @@ struct HubBotInner {
     api: Option<FeishuBotApi>,
     qr_session: Option<(String, RegistrationSession)>,
     pending_welcome_open_id: Option<String>,
+    pair_failures: HashMap<String, (u32, i64)>,
 }
 
 /// 挂载在 `Hub` 上的中心长连接状态机。
@@ -59,6 +63,7 @@ impl HubFeishuBot {
                 api: None,
                 qr_session: None,
                 pending_welcome_open_id: None,
+                pair_failures: HashMap::new(),
             })),
         }
     }
@@ -423,6 +428,7 @@ pub async fn qr_register_poll(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .pending_welcome_open_id = Some(oid);
+                hub.stream.notify_team("contacts.updated", &actor.id);
             }
             hub.sync_feishu_ws();
             Ok(Json(json!({
@@ -1076,6 +1082,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
             title: Some("DevPulse 团队飞书派活与提单指南".into()),
             template: CardTemplate::Blue,
             markdown: [
+                "- **绑定本人团队身份**：在 DevPulse 桌面端进入「团队 → 飞书」或「设置 → 飞书绑定」点击 OAuth 授权，或生成 6 位绑定码后单聊发送 `绑定 <6位码>`",
                 "- **非开发提单（无需 DevPulse 账号）**：`@机器人 #项目名 提单 <问题描述>`（也支持 `报bug` / `需求` / `/intake`；同时 `@某成员` 可直接指派，未 `@` 则进入项目待认领池）",
                 "- **单聊直接发消息**：派活给你自己已绑定飞书的 DevPulse 桌面端",
                 "- **群聊 `@机器人 任务描述`**：派活给发消息本人，或 `@机器人 @某成员 任务描述` 派活给指定已绑定成员",
@@ -1090,13 +1097,18 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         return;
     }
 
+    if let Some(code) = parse_member_bind_command(trimmed) {
+        handle_member_bind_code(hub, api, &msg, &code).await;
+        return;
+    }
+
     // 解析目标成员与续接任务上下文
     let resolved = resolve_team_target(hub, &msg);
     let Some((target_uid, target_name, parent_task_id)) = resolved else {
         let card = CardOut {
             title: Some("尚未绑定团队飞书账号".into()),
             template: CardTemplate::Orange,
-            markdown: "未找到已绑定该飞书账号的 DevPulse 团队成员。请先在 DevPulse 桌面端连接团队中心并完成飞书身份绑定（或在群内同时 `@已绑定成员`）。".into(),
+            markdown: "未找到已绑定该飞书账号的 DevPulse 团队成员。请在 DevPulse 桌面端进入「**团队 → 飞书**」或「**设置 → 飞书绑定**」完成本人飞书身份绑定（支持 OAuth 扫码授权，或生成 6 位绑定码后单聊发送 `绑定 <6位码>`；也可在群内同时 `@已绑定成员`）。".into(),
             ..Default::default()
         };
         let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
@@ -2013,6 +2025,180 @@ fn sync_capsule_cancelled_in_tx(
     Ok(Some((project_id, notes)))
 }
 
+fn parse_member_bind_command(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = trimmed
+        .strip_prefix("绑定")
+        .or_else(|| lower.strip_prefix("/bind").and_then(|s| (s.is_empty() || s.starts_with(char::is_whitespace)).then_some(s)))
+        .or_else(|| lower.strip_prefix("bind").and_then(|s| (s.is_empty() || s.starts_with(char::is_whitespace)).then_some(s)))
+        .or_else(|| lower.strip_prefix("/pair").and_then(|s| (s.is_empty() || s.starts_with(char::is_whitespace)).then_some(s)))
+        .or_else(|| lower.strip_prefix("pair").and_then(|s| (s.is_empty() || s.starts_with(char::is_whitespace)).then_some(s)))?;
+    let code = rest.trim().trim_start_matches([':', '：']).trim();
+    if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+        Some(code.to_string())
+    } else {
+        None
+    }
+}
+
+async fn handle_member_bind_code(hub: &Hub, api: &FeishuBotApi, msg: &InboundMessage, code: &str) {
+    if msg.place.kind != ChatKind::Dm {
+        let card = CardOut {
+            title: Some("请改用单聊发送绑定码".into()),
+            template: CardTemplate::Orange,
+            markdown: "为避免泄露绑定口令，请点击机器人头像发起**单聊**，发送 `绑定 <6位码>` 完成本人飞书身份绑定。".into(),
+            ..Default::default()
+        };
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    }
+    let sender_oid = msg.sender_open_id.trim();
+    if sender_oid.is_empty() {
+        let card = CardOut {
+            title: Some("无法识别发送者身份".into()),
+            template: CardTemplate::Orange,
+            markdown: "未获取到你的飞书 open_id，请稍后重试或改用 OAuth 授权绑定。".into(),
+            ..Default::default()
+        };
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    }
+
+    let now = now_ms();
+    let throttled = {
+        let mut g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pair_failures.retain(|_, (_, until)| *until > now);
+        g.pair_failures.get(sender_oid).is_some_and(|(count, _)| *count >= PAIR_FAIL_LIMIT)
+    };
+    if throttled {
+        let card = CardOut {
+            title: Some("绑定码尝试次数过多".into()),
+            template: CardTemplate::Orange,
+            markdown: "10 分钟内失败次数已达上限，请稍后再试或在 DevPulse 桌面端改用 OAuth 授权绑定。".into(),
+            ..Default::default()
+        };
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    }
+
+    let candidate: Option<(String, String)> = {
+        let db = hub.db();
+        db.query_row(
+            "SELECT c.user_id, u.display_name
+             FROM feishu_member_bind_codes c
+             JOIN users u ON u.id = c.user_id
+             WHERE c.code=?1 AND c.expires_at>?2 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+            params![code, now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
+
+    let Some((target_uid, target_display_name)) = candidate else {
+        {
+            let mut g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = g.pair_failures.entry(sender_oid.to_string()).or_insert((0, now + PAIR_FAIL_WINDOW_MS));
+            if entry.1 <= now {
+                *entry = (1, now + PAIR_FAIL_WINDOW_MS);
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+            }
+        }
+        let card = CardOut {
+            title: Some("绑定码无效或已过期".into()),
+            template: CardTemplate::Orange,
+            markdown: "请回到 DevPulse 桌面端「**团队 → 飞书**」或「**设置 → 飞书绑定**」重新生成 6 位绑定码后再发给我。".into(),
+            ..Default::default()
+        };
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        return;
+    };
+
+    let resolved_name = msg
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let feishu_name = match resolved_name {
+        Some(n) => n,
+        None => api
+            .resolve_member_name(Some(&msg.place.id), sender_oid)
+            .await
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| target_display_name.clone()),
+    };
+
+    let bind_res: Result<(String, Option<i64>), String> = (|| {
+        let mut conn = hub.db();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let still_valid: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM feishu_member_bind_codes WHERE user_id=?1 AND code=?2 AND expires_at>?3)",
+                params![&target_uid, code, now_ms()],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !still_valid {
+            return Err("绑定码已失效或已被使用，请重新生成".into());
+        }
+        let binding = upsert_member_binding_in_tx(&tx, &target_uid, sender_oid, None, None, &feishu_name, None)
+            .map_err(|e| e.1)?;
+        tx.execute("DELETE FROM feishu_member_bind_codes WHERE user_id=?1", [&target_uid])
+            .map_err(|e| e.to_string())?;
+        let seq = push_event(
+            &tx,
+            &target_uid,
+            "feishu-bot",
+            "feishu_binding_updated",
+            &binding.open_id,
+            "团队飞书身份已绑定",
+            &format!("已绑定飞书账号：{}", binding.feishu_name),
+        )
+        .ok()
+        .flatten();
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((binding.feishu_name, seq))
+    })();
+
+    match bind_res {
+        Ok((bound_name, seq)) => {
+            {
+                let mut g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.pair_failures.remove(sender_oid);
+            }
+            if let Some(seq) = seq {
+                hub.stream.notify_user_event(&target_uid, seq);
+            }
+            hub.stream.notify_team("contacts.updated", &target_uid);
+            let _ = api.add_glance_reaction(&msg.message_id).await;
+            let card = CardOut {
+                title: Some("团队飞书身份绑定成功".into()),
+                template: CardTemplate::Green,
+                markdown: format!(
+                    "已将你的飞书身份（**{bound_name}**）与 DevPulse 成员 **{target_display_name}** 绑定。\n\n现在你可以：\n- 在单聊或群里 `@机器人` 派活到本机工作区\n- 在 DevPulse 认领飞书待认领池任务时，自动回写你为飞书多维表负责人"
+                ),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
+        Err(reason) => {
+            let card = CardOut {
+                title: Some("团队飞书身份绑定失败".into()),
+                template: CardTemplate::Orange,
+                markdown: reason,
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
+    }
+}
+
 fn resolve_team_target(hub: &Hub, msg: &InboundMessage) -> Option<(String, String, Option<String>)> {
     let db = hub.db();
 
@@ -2756,5 +2942,264 @@ mod tests {
         .unwrap();
         assert_eq!(missing["toast"]["type"], "warning");
         assert!(missing["toast"]["content"].as_str().unwrap().contains("过期"));
+    }
+
+    #[test]
+    fn parses_member_bind_commands() {
+        assert_eq!(parse_member_bind_command("绑定 123456"), Some("123456".into()));
+        assert_eq!(parse_member_bind_command("绑定123456"), Some("123456".into()));
+        assert_eq!(parse_member_bind_command("绑定：009876"), Some("009876".into()));
+        assert_eq!(parse_member_bind_command("PAIR 654321"), Some("654321".into()));
+        assert_eq!(parse_member_bind_command("/bind 112233"), Some("112233".into()));
+        assert_eq!(parse_member_bind_command("绑定 12345"), None);
+        assert_eq!(parse_member_bind_command("绑定 abcdef"), None);
+        assert_eq!(parse_member_bind_command("帮我看看登录报错"), None);
+    }
+
+    #[tokio::test]
+    async fn member_self_bind_via_bot_pair_code_enables_dispatch_and_unbind_revokes() {
+        use axum::{Router, routing::post};
+        let cards = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cards_c = cards.clone();
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code":0,"tenant_access_token":"t_tok","expire":7200})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reactions",
+                post(|| async { Json(json!({"code":0,"data":{"reaction_id":"rx_1"}})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reply",
+                post(move |Json(body): Json<Value>| {
+                    let c = cards_c.clone();
+                    async move {
+                        c.lock().unwrap().push(body["content"].as_str().unwrap_or("").to_string());
+                        Json(json!({"code":0,"data":{"message_id":"om_card"}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let (admin_h, member_h, other_h) = {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('u_admin','admin','管理员','hash','admin',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_member','li','小李','hash','member',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_other','wang','小王','hash','member',0,NULL)", []).unwrap();
+            let mk = |tok: String| {
+                let mut h = HeaderMap::new();
+                h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+                h
+            };
+            (
+                mk(hub.issue_token(&db, "u_admin", None).unwrap()),
+                mk(hub.issue_token(&db, "u_member", None).unwrap()),
+                mk(hub.issue_token(&db, "u_other", None).unwrap()),
+            )
+        };
+
+        // 管理员先配置团队飞书应用（不自动绑定普通成员）
+        let _ = crate::feishu::save_config(
+            State(hub.clone()),
+            admin_h,
+            Json(crate::feishu::SaveHubFeishuConfigReq {
+                app_id: Some("cli_team_pair".into()),
+                app_secret: Some("sec_team_pair".into()),
+                verification_token: None,
+                encrypt_key: None,
+                clear_app_secret: false,
+                clear_verification_token: false,
+                clear_encrypt_key: false,
+                ws_enabled: Some(true),
+                brand: Some("feishu".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let api = FeishuBotApi::with_base("cli_team_pair", "sec_team_pair", Brand::Feishu, format!("http://{addr}"));
+        let mut sse_rx = hub.stream.subscribe();
+
+        // 1. 普通成员未绑定时 @团队机器人 派活 -> 提示未绑定，不创建派活
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_unbound_1".into(),
+                message_id: "om_unbound_1".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_dm_li".into(), kind: ChatKind::Dm, name: None },
+                sender_open_id: "ou_li_001".into(),
+                sender_name: Some("李飞书".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: "排查登录超时".into(),
+                mentions_bot: true,
+                reply_to_bot: false,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        assert!(cards.lock().unwrap().last().unwrap().contains("尚未绑定团队飞书账号"));
+        let pending_before = pending_dispatches(State(hub.clone()), member_h.clone()).await.unwrap();
+        assert!(pending_before["dispatches"].as_array().unwrap().is_empty());
+
+        // 2. 普通成员在界面生成 6 位绑定码，GET /api/feishu/oauth/binding 可见 pending_pair
+        let started = crate::feishu::pair_start(State(hub.clone()), member_h.clone()).await.unwrap();
+        let code = started["code"].as_str().unwrap().to_string();
+        assert_eq!(code.len(), 6);
+        let st_before = crate::feishu::get_binding(State(hub.clone()), member_h.clone()).await.unwrap();
+        assert!(st_before["binding"].is_null());
+        assert_eq!(st_before["pending_pair"]["code"], code);
+
+        // 3. 在群里发绑定码被拒绝，要求单聊
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_pair_grp".into(),
+                message_id: "om_pair_grp".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_grp".into(), kind: ChatKind::Group, name: None },
+                sender_open_id: "ou_li_001".into(),
+                sender_name: Some("李飞书".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: format!("绑定 {code}"),
+                mentions_bot: true,
+                reply_to_bot: false,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        assert!(cards.lock().unwrap().last().unwrap().contains("单聊"));
+
+        // 4. 在单聊发送「绑定 <code>」完成绑定
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_pair_dm".into(),
+                message_id: "om_pair_dm".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_dm_li".into(), kind: ChatKind::Dm, name: None },
+                sender_open_id: "ou_li_001".into(),
+                sender_name: Some("李飞书".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: format!("绑定 {code}"),
+                mentions_bot: false,
+                reply_to_bot: false,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        assert!(cards.lock().unwrap().last().unwrap().contains("团队飞书身份绑定成功"));
+
+        let st_bound = crate::feishu::get_binding(State(hub.clone()), member_h.clone()).await.unwrap();
+        assert_eq!(st_bound["binding"]["open_id"], "ou_li_001");
+        assert_eq!(st_bound["binding"]["feishu_name"], "李飞书");
+        assert!(st_bound["pending_pair"].is_null());
+
+        // 验证广播了 contacts.updated
+        let mut saw_contacts_sig = false;
+        while let Ok(sig) = sse_rx.try_recv() {
+            if let crate::stream::BroadcastSignal::ProjectSignal { topic, .. } = sig
+                && topic == "contacts.updated"
+            {
+                saw_contacts_sig = true;
+            }
+        }
+        assert!(saw_contacts_sig);
+
+        // 5. 另一成员生成绑定码，但同一飞书账号重复绑定被拒绝
+        let other_code = crate::feishu::pair_start(State(hub.clone()), other_h.clone()).await.unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_pair_dup".into(),
+                message_id: "om_pair_dup".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_dm_li".into(), kind: ChatKind::Dm, name: None },
+                sender_open_id: "ou_li_001".into(),
+                sender_name: Some("李飞书".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: format!("绑定 {other_code}"),
+                mentions_bot: false,
+                reply_to_bot: false,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        assert!(cards.lock().unwrap().last().unwrap().contains("已绑定其他团队成员"));
+
+        // 6. 绑定后普通成员单聊派活成功入队到本人桌面端
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_disp_ok".into(),
+                message_id: "om_disp_ok".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_dm_li".into(), kind: ChatKind::Dm, name: None },
+                sender_open_id: "ou_li_001".into(),
+                sender_name: Some("李飞书".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: "排查登录超时".into(),
+                mentions_bot: false,
+                reply_to_bot: false,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        let pending_after = pending_dispatches(State(hub.clone()), member_h.clone()).await.unwrap();
+        let ds = pending_after["dispatches"].as_array().unwrap();
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0]["prompt"], "排查登录超时");
+
+        // 7. 成员自助解绑后，再次派活恢复提示未绑定
+        let _ = crate::feishu::delete_binding(State(hub.clone()), member_h.clone()).await.unwrap();
+        let st_after = crate::feishu::get_binding(State(hub.clone()), member_h).await.unwrap();
+        assert!(st_after["binding"].is_null());
+
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_after_unbind".into(),
+                message_id: "om_after_unbind".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_dm_li".into(), kind: ChatKind::Dm, name: None },
+                sender_open_id: "ou_li_001".into(),
+                sender_name: Some("李飞书".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: "再来一单".into(),
+                mentions_bot: false,
+                reply_to_bot: false,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        assert!(cards.lock().unwrap().last().unwrap().contains("尚未绑定团队飞书账号"));
+
+        srv.abort();
+        let _ = srv.await;
     }
 }

@@ -738,11 +738,15 @@ function TeamHome({
       }
     });
 
+    const onFeishuUpdated = () => scheduleRefresh();
+    window.addEventListener("dp-hub-feishu-updated", onFeishuUpdated);
+
     // SSE 正常工作时不再高频轮询；仅保留 60 秒低频兜底防止极端代理丢包
     const fallbackTimer = setInterval(() => load(false, activityProjectFilter), 60_000);
     return () => {
       clearTimeout(debounceTimer);
       clearInterval(fallbackTimer);
+      window.removeEventListener("dp-hub-feishu-updated", onFeishuUpdated);
       un.then((f) => f());
     };
   }, [spaceId, activityProjectFilter]);
@@ -980,7 +984,8 @@ function TeamHome({
   const tabs: [TeamTab, string, number?][] = [
     ["projects", "项目", hubProjects.length],
     ["contacts", "通讯录"],
-    ...(isAdmin ? ([["invites", "邀请码", inviteView.active], ["feishu", "飞书"]] as [TeamTab, string, number?][]) : []),
+    ...(isAdmin ? ([["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
+    ["feishu", "飞书"],
     ["activity", "动态"],
   ];
   const stream = STREAM_VIEW[streamMode] ?? STREAM_CONNECTING;
@@ -1301,6 +1306,15 @@ function TeamHome({
                       </div>
                       <div className="spacer" />
                       <div className="contact-acts">
+                        {isSelf && (
+                          <button
+                            type="button"
+                            className={u.feishu_bound ? "link small" : "btn small"}
+                            onClick={() => setTab("feishu")}
+                          >
+                            {u.feishu_bound ? "管理飞书绑定" : "绑定本人飞书"}
+                          </button>
+                        )}
                         {isAdmin && !isSelf && (
                           <>
                             {!u.disabled && (
@@ -1575,7 +1589,7 @@ function TeamHome({
             </>
           )}
 
-          {tab === "feishu" && isAdmin && (
+          {tab === "feishu" && (
             <div className="team-feishu-wrap">
               <TeamFeishuSection hub={hub} spaceId={spaceId} onAuthExpired={() => onLogout(true)} />
             </div>

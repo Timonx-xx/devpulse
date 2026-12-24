@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
   errText,
+  onHubEvent,
   timeAgo,
   type BotConnectionState,
   type BotStatusSnapshot,
@@ -12,6 +14,9 @@ import {
   type HubFeishuCapabilities,
   type HubFeishuConfigView,
   type HubFeishuDispatchSummary,
+  type HubFeishuMemberBinding,
+  type HubFeishuOAuthStart,
+  type HubFeishuPairCode,
   type HubState,
 } from "../api";
 import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
@@ -87,6 +92,11 @@ export function TeamFeishuSection({
   const [hub, setHub] = useState<HubState | null>(externalHub ?? null);
   const [caps, setCaps] = useState<HubFeishuCapabilities | null>(null);
   const [cfg, setCfg] = useState<HubFeishuConfigView | null>(null);
+  const [myBinding, setMyBinding] = useState<HubFeishuMemberBinding | null>(null);
+  const [pairCode, setPairCode] = useState<HubFeishuPairCode | null>(null);
+  const [oauthFlow, setOauthFlow] = useState<HubFeishuOAuthStart | null>(null);
+  const [manualOAuthCode, setManualOAuthCode] = useState("");
+  const [memberBusy, setMemberBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [legacyHub, setLegacyHub] = useState(false);
@@ -134,6 +144,24 @@ export function TeamFeishuSection({
     }
   };
 
+  const loadMyBinding = async () => {
+    try {
+      const res = await api.hub<{
+        binding: HubFeishuMemberBinding | null;
+        pending_pair?: HubFeishuPairCode | null;
+        capabilities?: HubFeishuCapabilities;
+      }>("GET", "/api/feishu/oauth/binding", undefined, spaceId);
+      setMyBinding(res.binding ?? null);
+      if (res.binding) {
+        setPairCode(null);
+      } else if (res.pending_pair) {
+        setPairCode(res.pending_pair);
+      }
+    } catch {
+      setMyBinding(null);
+    }
+  };
+
   const load = async () => {
     setLoading(true);
     setLoadErr(null);
@@ -144,6 +172,8 @@ export function TeamFeishuSection({
       if (!h.connected) {
         setCaps(null);
         setCfg(null);
+        setMyBinding(null);
+        setPairCode(null);
         setBotStatus(null);
         setDispatches([]);
         return;
@@ -162,7 +192,7 @@ export function TeamFeishuSection({
           setAppId(res.config.app_id ?? "");
           setWsEnabled(!!res.config.ws_enabled);
           setBrand((res.config.brand as FeishuBrand) || "feishu");
-          await loadBotStatus();
+          await Promise.all([loadBotStatus(), loadMyBinding()]);
           return;
         } catch (e) {
           const msg = errText(e);
@@ -182,7 +212,7 @@ export function TeamFeishuSection({
       setCfg(null);
       setWsEnabled(!!capRes.feishu.ws_enabled);
       setBrand((capRes.feishu.brand as FeishuBrand) || "feishu");
-      await loadBotStatus();
+      await Promise.all([loadBotStatus(), loadMyBinding()]);
     } catch (e) {
       if (!(await api.hubState(spaceId)).connected) {
         onAuthExpired?.();
@@ -200,11 +230,128 @@ export function TeamFeishuSection({
       load();
     };
     window.addEventListener("dp-hub-feishu-updated", onUpdated);
+    const unOAuth = listen<{
+      space_id: string;
+      ok: boolean;
+      binding?: HubFeishuMemberBinding;
+      error?: string;
+    }>("dp-hub-feishu-oauth", (ev) => {
+      if (spaceId && ev.payload.space_id !== spaceId) return;
+      setOauthFlow(null);
+      setManualOAuthCode("");
+      if (ev.payload.ok) {
+        if (ev.payload.binding) setMyBinding(ev.payload.binding);
+        setPairCode(null);
+        toast(
+          "团队飞书身份绑定成功",
+          ev.payload.binding?.feishu_name ? `已绑定：${ev.payload.binding.feishu_name}` : undefined,
+          "success",
+        );
+        window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
+        loadMyBinding();
+      } else {
+        toast("飞书 OAuth 授权未完成", ev.payload.error ?? "", "error");
+      }
+    });
+    const unHub = onHubEvent((ev) => {
+      if (!spaceId || ev.space_id !== spaceId) return;
+      if (ev.kind === "event" && ev.event?.kind === "feishu_binding_updated") {
+        setPairCode(null);
+        toast("团队飞书身份绑定成功", ev.event.body ?? undefined, "success");
+        window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
+        loadMyBinding();
+      } else if (ev.kind === "signal" && ev.topic === "contacts.updated") {
+        loadMyBinding();
+      }
+    });
     return () => {
       clearPoll();
+      api.hubFeishuOAuthCancel().catch(() => {});
       window.removeEventListener("dp-hub-feishu-updated", onUpdated);
+      unOAuth.then((f) => f());
+      unHub.then((f) => f());
     };
   }, [spaceId, externalHub?.connected, externalHub?.url, externalHub?.user?.role]);
+
+  const startMemberOAuth = async () => {
+    setMemberBusy(true);
+    try {
+      const flow = await api.hubFeishuOAuthStart(spaceId);
+      setOauthFlow(flow);
+      await openUrl(flow.authorize_url).catch(() => {});
+      toast("已在浏览器打开飞书授权页", "可手机飞书扫码或直接同意，完成后自动回跳 DevPulse", "info");
+    } catch (e) {
+      toastError(e, "发起团队飞书 OAuth 授权失败");
+    } finally {
+      setMemberBusy(false);
+    }
+  };
+
+  const cancelMemberOAuth = async () => {
+    setOauthFlow(null);
+    setManualOAuthCode("");
+    await api.hubFeishuOAuthCancel().catch(() => {});
+  };
+
+  const completeMemberOAuthManual = async () => {
+    if (!manualOAuthCode.trim()) return;
+    setMemberBusy(true);
+    try {
+      const binding = await api.hubFeishuOAuthComplete(manualOAuthCode, spaceId, oauthFlow?.state ?? null);
+      setMyBinding(binding);
+      setOauthFlow(null);
+      setManualOAuthCode("");
+      setPairCode(null);
+      toast("团队飞书身份绑定成功", binding.feishu_name, "success");
+      window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
+    } catch (e) {
+      toastError(e, "提交飞书授权码失败");
+    } finally {
+      setMemberBusy(false);
+    }
+  };
+
+  const startMemberPairCode = async () => {
+    setMemberBusy(true);
+    try {
+      const res = await api.hub<HubFeishuPairCode>("POST", "/api/feishu/binding/pair/start", {}, spaceId);
+      setPairCode(res);
+      toast("已生成 6 位团队绑定码", `请在飞书单聊团队机器人发送：${res.command_hint}`, "success");
+    } catch (e) {
+      const msg = errText(e);
+      if (msg.includes("404") || msg.includes("Not Found")) {
+        toast("当前 Hub 版本暂不支持口令绑定", "请管理员升级并重启 devpulse-hub，或改用上方 OAuth 授权绑定", "warn");
+      } else {
+        toastError(e, "生成团队绑定码失败");
+      }
+    } finally {
+      setMemberBusy(false);
+    }
+  };
+
+  const unbindMyFeishu = async () => {
+    const ok = await confirmDialog(
+      "解除本人团队飞书绑定",
+      <p>
+        解绑后，你将无法通过 @团队机器人 派活到本机，认领飞书待认领池任务时也不会自动回写你的负责人身份；随时可重新绑定。
+      </p>,
+      { okText: "确认解绑", danger: true },
+    );
+    if (!ok) return;
+    setMemberBusy(true);
+    try {
+      await api.hub("DELETE", "/api/feishu/oauth/binding", undefined, spaceId);
+      setMyBinding(null);
+      setPairCode(null);
+      setOauthFlow(null);
+      toast("已解除团队飞书身份绑定", undefined, "info");
+      window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
+    } catch (e) {
+      toastError(e, "解绑飞书身份失败");
+    } finally {
+      setMemberBusy(false);
+    }
+  };
 
   const scheduleQrPoll = (sessionId: string, secs: number) => {
     clearPoll();
@@ -424,6 +571,158 @@ export function TeamFeishuSection({
 
   return (
     <>
+      <Group
+        title="我的团队飞书身份（本人 open_id）"
+        note="绑定本人飞书 open_id 后，可在飞书单聊或群里 @团队机器人 派活到本机隔离工作区；认领飞书待认领池任务时也会自动回写你为多维表负责人。"
+      >
+        <Row
+          label="绑定状态"
+          desc={
+            myBinding
+              ? `open_id：${myBinding.open_id} · 绑定于 ${timeAgo(myBinding.bound_at)}`
+              : caps?.oauth_configured
+                ? "尚未绑定；请通过下方飞书扫码 / OAuth 或团队机器人单聊口令自助绑定"
+                : "团队管理员尚未配置团队飞书应用，配置完成后即可在此自助绑定"
+          }
+        >
+          {myBinding ? (
+            <>
+              <span className="dot dot-ok" />
+              <b>{myBinding.feishu_name}</b>
+              <button
+                type="button"
+                className="link danger"
+                disabled={memberBusy}
+                onClick={unbindMyFeishu}
+              >
+                解绑
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="dot dot-n" />
+              <span>未绑定</span>
+            </>
+          )}
+          <button
+            type="button"
+            className="btn icon mini ghost"
+            title="刷新绑定状态"
+            disabled={loading || memberBusy}
+            onClick={loadMyBinding}
+          >
+            <Icon name="refresh" size={13} />
+          </button>
+        </Row>
+
+        {caps?.oauth_configured && (
+          <>
+            <Row
+              stack
+              label="方式一：团队机器人单聊绑定码（推荐 · 免配回调地址）"
+              desc="生成 6 位一次性绑定码（10 分钟有效），打开飞书单聊团队机器人发送即可自动绑定本人 open_id"
+            >
+              <div className="feishu-secret-row">
+                <button
+                  type="button"
+                  className="btn small primary"
+                  disabled={memberBusy}
+                  onClick={startMemberPairCode}
+                >
+                  {pairCode ? "重新生成 6 位绑定码" : myBinding ? "生成绑定码（换绑）" : "生成 6 位绑定码"}
+                </button>
+                {pairCode && (
+                  <>
+                    <code className="feishu-uri" title={pairCode.command_hint}>{pairCode.command_hint}</code>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => copy(pairCode.command_hint, "团队飞书绑定口令")}
+                    >
+                      <Icon name="copy" size={13} />复制口令
+                    </button>
+                  </>
+                )}
+              </div>
+              {pairCode && (
+                <small className="muted">
+                  请打开飞书单聊机器人「<b>{botStatus?.bot_name || pairCode.bot_name || "团队机器人"}</b>」并发送{" "}
+                  <code>{pairCode.command_hint}</code>；机器人确认后此处会自动更新为已绑定。
+                  {botStatus && botStatus.state !== "connected" && (
+                    <>（当前中心长连接未在线，若机器人无响应请联系管理员检查长连接或改用下方 OAuth 绑定）</>
+                  )}
+                </small>
+              )}
+            </Row>
+
+            <Row
+              stack
+              label="方式二：飞书扫码 / OAuth 授权绑定"
+              desc="在浏览器打开飞书官方授权页（支持手机飞书扫码登录或直接同意），完成后自动回跳本机并绑定 open_id"
+            >
+              <div className="feishu-secret-row">
+                {!oauthFlow ? (
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={memberBusy}
+                    onClick={startMemberOAuth}
+                  >
+                    <Icon name="external" size={13} />
+                    {myBinding ? "重新 OAuth 扫码绑定" : "飞书扫码 / OAuth 绑定"}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => openUrl(oauthFlow.authorize_url).catch(() => {})}
+                    >
+                      <Icon name="external" size={13} />重新打开浏览器
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => copy(oauthFlow.authorize_url, "飞书 OAuth 授权链接")}
+                    >
+                      <Icon name="copy" size={13} />复制授权链接
+                    </button>
+                    <button type="button" className="btn small" onClick={cancelMemberOAuth}>
+                      取消
+                    </button>
+                  </>
+                )}
+              </div>
+              {oauthFlow && (
+                <>
+                  <div className="feishu-secret-row" style={{ marginTop: 6 }}>
+                    <input
+                      className="input"
+                      aria-label="飞书 OAuth 回调链接或授权码"
+                      value={manualOAuthCode}
+                      onChange={(e) => setManualOAuthCode(e.target.value)}
+                      placeholder="若浏览器未自动回跳，可粘贴完整回调 URL 或 code 授权码"
+                    />
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      disabled={memberBusy || !manualOAuthCode.trim()}
+                      onClick={completeMemberOAuthManual}
+                    >
+                      提交授权码
+                    </button>
+                  </div>
+                  <small className="muted">
+                    提示：使用 OAuth 需管理员在飞书开放平台「安全设置 → 重定向 URL」添加{" "}
+                    <code>{oauthFlow.redirect_uri}</code>；如未配置可直接使用上方「6 位绑定码」。
+                  </small>
+                </>
+              )}
+            </Row>
+          </>
+        )}
+      </Group>
+
       <Group
         title="团队版飞书配置（DevPulse Hub）"
         note={
