@@ -71,10 +71,15 @@ export function groupByActivity(tasks: Task[], newest: boolean, agent?: (t: Task
   }, false, newest);
 }
 
+export function needsConfirmation(t: Task, b?: TaskBrief) {
+  return !t.archived_at && t.status === "attention" && b?.turn_status !== "failed" &&
+    (b?.turn_status === "waiting_input" || b?.awaiting_confirmation === true);
+}
+
 export function taskSignal(t: Task, b?: TaskBrief) {
   if (t.archived_at || t.status === "done" || t.status === "stopped") return null;
   if (b?.turn_status === "failed") return "执行失败";
-  if (b?.turn_status === "waiting_input") return "等待审批";
+  if (b?.turn_status === "waiting_input" || (b?.turn_status === "running" && needsConfirmation(t, b))) return "等待审批";
   return t.status === "attention" ? "待处理" : "运行中";
 }
 

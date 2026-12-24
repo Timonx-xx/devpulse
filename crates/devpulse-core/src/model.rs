@@ -202,6 +202,8 @@ pub struct Turn {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TaskBrief {
     #[serde(default)]
+    pub awaiting_confirmation: bool,
+    #[serde(default)]
     pub source: Option<TaskSource>,
     pub task_id: String,
     pub engine: String,

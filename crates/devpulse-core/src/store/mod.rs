@@ -688,7 +688,13 @@ impl Store {
                     t.status, t.started_at, t.ended_at, t.failure_message,
                     (SELECT u.model FROM turn_usage u JOIN turns m ON m.id=u.turn_id
                      WHERE m.session_id=s.id AND u.model IS NOT NULL ORDER BY m.ordinal DESC LIMIT 1),
-                    (SELECT value FROM meta WHERE key='task_source:' || k.id)
+                    (SELECT value FROM meta WHERE key='task_source:' || k.id),
+                    k.status='attention' AND (s.status='waiting_input' OR t.status='waiting_input' OR
+                      (t.status IN ('completed','interrupted') AND EXISTS (
+                        SELECT 1 FROM turn_items i WHERE i.session_id=s.id AND i.turn_id=t.id AND i.kind='notice'
+                          AND ((t.status='completed' AND json_extract(i.payload,'$.type')='phase'
+                               AND json_extract(i.payload,'$.read_only')=1)
+                            OR (t.status='interrupted' AND json_extract(i.payload,'$.type')='guardrail_paused')))))
              FROM tasks k
              JOIN sessions s ON s.id=(SELECT id FROM sessions WHERE task_id=k.id AND deleted_at IS NULL
                                       ORDER BY created_at DESC, id DESC LIMIT 1)
@@ -697,6 +703,7 @@ impl Store {
         )?;
         let rows = st.query_map([], |r| {
             Ok(TaskBrief {
+                awaiting_confirmation: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
                 source: r.get::<_, Option<String>>(10)?.and_then(|v| serde_json::from_str(&v).ok()),
                 task_id: r.get(0)?,
                 engine: r.get(1)?,

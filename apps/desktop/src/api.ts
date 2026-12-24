@@ -156,6 +156,7 @@ export type KbQaEvent =
 /** 任务最新会话与最新回合摘要。 */
 export interface TaskSource { kind: keyof typeof import("./taskSource").sourceLabels; name?: string | null; group?: string | null }
 export interface TaskBrief {
+  awaiting_confirmation?: boolean;
   source?: TaskSource | null;
   task_id: string; engine: string; model: string | null; exec_device: string; branch: string | null; turns: number;
   turn_status: Turn["status"] | null; started_at: number | null; ended_at: number | null; failure_message: string | null;

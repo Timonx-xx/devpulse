@@ -231,3 +231,15 @@ test("状态组独立折叠，重开保持，筛选临时展开", async () => {
   await ui.filter("");
   expect(group("已停止").getAttribute("aria-expanded")).toBe("false");
 });
+
+test("待处理只接受实际确认信号，终态优先于旧审批", async () => {
+  const { needsConfirmation } = await import("../src/taskGroups");
+  const b = { awaiting_confirmation:true, turn_status:"waiting_input" } as import("../src/api").TaskBrief;
+  const t = task("t", "solo", 1, {status:"attention"});
+  expect(needsConfirmation(t, b)).toBe(true);
+  expect(needsConfirmation(t, {...b, turn_status:"completed"})).toBe(true);
+  expect(needsConfirmation(t, {...b, turn_status:"failed"})).toBe(false);
+  expect(needsConfirmation(t, {...b, turn_status:"interrupted", awaiting_confirmation:false})).toBe(false);
+  for (const status of ["stopped","done","active"] as const) expect(needsConfirmation({...t,status}, b)).toBe(false);
+  expect(needsConfirmation({...t, archived_at:1}, b)).toBe(false);
+});

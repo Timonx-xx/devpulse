@@ -1,3 +1,4 @@
+import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
 import { agentDisplayName } from "../agent";
 import { api, onHubEvent, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief, type TeamActivityItem } from "../api";
@@ -125,7 +126,8 @@ function LiveView() {
 
   const tasks = allTasks.filter((t) => !t.archived_at);
   const shown = tasks.filter((t) => !pick || (pick.kind === "project" ? t.project_id === pick.id : briefs[t.id]?.exec_device === pick.id));
-  const attention = tasks.filter((t) => t.status === "attention");
+  const attention = shown.filter(t => needsConfirmation(t, briefs[t.id]));
+  const other = shown.filter(t => t.status === "attention" && !needsConfirmation(t, briefs[t.id]));
   const working = shown.filter((t) => t.status === "active");
   const stopped = shown.filter((t) => t.status === "stopped").slice(0, 5);
   const done = shown.filter((t) => t.status === "done").slice(0, 5);
@@ -159,6 +161,9 @@ function LiveView() {
           );
         })}
       </Section>
+      {other.length > 0 && <Section title="异常与中断" count={other.length}>
+        {other.map(t => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} />)}
+      </Section>}
       {stopped.length > 0 && (
         <Section title="已停止" count={stopped.length}>
           {stopped.map((t) => (
@@ -208,13 +213,13 @@ function AttentionRow({ t, b, place }: { t: Task; b?: TaskBrief; place: string }
   const failed = b?.turn_status === "failed";
   useEffect(() => {
     setAsk(null);
-    if (failed) return;
+    if (!needsConfirmation(t, b)) return;
     let off = false;
     api.taskDetail(t.id).then((d) => {
       if (!off) setAsk([...d.items].reverse().find((i) => i.kind === "approval_request" && pending.has(i.payload?.approvalId))?.payload ?? null);
     }).catch(() => {});
     return () => { off = true; };
-  }, [t.id, t.updated_at, pending, failed]);
+  }, [t.id, t.updated_at, pending, b]);
   const answer = async (d: string) => {
     setBusy(true);
     try { await api.respondApproval(ask.approvalId, d); } catch (e) { toastError(e); } finally { setBusy(false); }
@@ -225,7 +230,7 @@ function AttentionRow({ t, b, place }: { t: Task; b?: TaskBrief; place: string }
       <span className={"tile " + (failed ? "bad" : "warn")}><Icon name={failed ? "x" : "shield"} /></span>
       <span className="lrow-t">
         <b>{t.title}</b>
-        <small>{failed ? `失败：${b?.failure_message ?? "未提供原因"}` : cmd ? <>请求执行 <code>{cmd}</code></> : ask ? (ask.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限") : `${place} · 等你处理`}</small>
+        <small>{failed ? `失败：${b?.failure_message ?? "未提供原因"}` : cmd ? <>请求执行 <code>{cmd}</code></> : ask ? (ask.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限") : needsConfirmation(t, b) ? `${place} · 等待确认` : place}</small>
       </span>
       {ask && <><button className="btn" disabled={busy} onClick={() => answer("decline")}>拒绝</button><button className="btn primary" disabled={busy} onClick={() => answer("accept")}>允许一次</button></>}
       <button className="btn" onClick={() => actions.go({ kind: "task", id: t.id })}>打开任务</button>

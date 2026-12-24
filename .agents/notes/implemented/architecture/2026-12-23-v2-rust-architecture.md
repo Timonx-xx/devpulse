@@ -120,3 +120,4 @@ date: 2026-12-23
 - 创建时将入口类别、可用的群名与发起人名写入本机 meta 的 `task_source:<task_id>`，随任务删除。仅 TaskDetail / TaskBrief 读取，不进入任务同步。飞书派活取 dispatch 或个人机器人消息，胶囊取 source_meta（需求批次优先），不从历史正文猜测姓名。
 - 桌面 task_report 仅在执行设备按改动面板有效基线统计工作区，含未提交文件，列出最近 200 条非合并提交。测试按已记录的命令退出状态统计。
 - attach_preview 使用本机文件头识别图片、音视频，最多读取 20 MiB 加一个越界检测字节；音视频仍按普通文件派活，播放器仅使用 data URL。
+- TaskBrief.awaiting_confirmation 仅反映当前会话真实等待输入、只读完成或保护性暂停，概览再按任务终态和归档状态过滤。

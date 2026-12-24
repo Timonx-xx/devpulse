@@ -5683,7 +5683,9 @@ for line in sys.stdin:
         lock(&store).set_session_status(&sid1, SessionStatus::Running).unwrap();
         lock(&store).set_task_status(&d1.task.id, TaskStatus::Active).unwrap();
         lock(&engine.rt).readonly_turns.insert(t2.id.clone());
+        lock(&store).append_item(&t2.id, ItemKind::Notice, None, &json!({"type":"phase","read_only":true})).unwrap();
         engine.finish_turn(&d1.task.id, &sid1, &t2.id, TurnStatus::Completed, None).unwrap();
+        assert!(lock(&store).task_briefs().unwrap().iter().any(|b| b.task_id == d1.task.id && b.awaiting_confirmation));
         assert_eq!(lock(&store).get_task(&d1.task.id).unwrap().status, TaskStatus::Attention);
 
         // 3. 正式执行完成 -> TaskStatus::Done

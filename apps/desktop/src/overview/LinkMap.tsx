@@ -1,3 +1,4 @@
+import { needsConfirmation } from "../taskGroups";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { HubState, ProjectView, SyncStatus, Task, TaskBrief } from "../api";
 import { actions, onPulse } from "../store";
@@ -54,7 +55,7 @@ export function LinkMap({ tasks, briefs, projects, me, mates, devices, localId, 
 
   const devOf = (t: Task) => briefs[t.id]?.exec_device;
   const mine = (t: Task) => (devOf(t) ?? localId) === localId;
-  const busy = tasks.filter((t) => mine(t) && t.status !== "done").sort((a, b) => Number(b.status === "attention") - Number(a.status === "attention") || b.last_activity_at - a.last_activity_at);
+  const busy = tasks.filter((t) => mine(t) && (t.status === "active" || needsConfirmation(t, briefs[t.id]))).sort((a, b) => Number(b.status === "attention") - Number(a.status === "attention") || b.last_activity_at - a.last_activity_at);
   const rows = busy.slice(0, TASKS);
   const running = busy.filter((t) => t.status === "active").length;
   const asking = busy.length - running;
