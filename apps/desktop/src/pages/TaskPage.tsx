@@ -676,6 +676,17 @@ function ItemView({
           </div>
         );
       }
+      if (p.type === "grafana_log_queried") {
+        return (
+          <div className="notice">
+            <Icon name="search" size={13} />
+            <span>
+              L2 日志检索（{p.datasource || "Loki"}）：{p.query} · 近 {p.window_minutes} 分钟，返回 {p.returned_lines} 条
+              {p.truncated ? "（已限额截断）" : ""}
+            </span>
+          </div>
+        );
+      }
       if (p.type === "context_threshold") {
         return (
           <div className="banner warn small">

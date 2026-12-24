@@ -33,6 +33,8 @@ pub struct StreamCliRequest {
     pub mode: RuntimeMode,
     /// 只读分析阶段：禁止编辑/写入任何文件。
     pub read_only: bool,
+    /// 可选 MCP 配置 JSON（供 Claude Code `--mcp-config` 按需挂接只读 L2 工具）。
+    pub mcp_config_json: Option<String>,
     pub extra_env: Vec<(String, String)>,
 }
 
@@ -118,6 +120,11 @@ pub async fn run_turn(
                 && !sys.trim().is_empty()
             {
                 cmd.args(["--append-system-prompt", sys]);
+            }
+            if let Some(ref mcp_json) = req.mcp_config_json
+                && !mcp_json.trim().is_empty()
+            {
+                cmd.args(["--mcp-config", mcp_json]);
             }
             cmd.args(&req.extra_args);
         }
@@ -601,6 +608,7 @@ mod tests {
             effort: None,
             mode: RuntimeMode::Auto,
             read_only: false,
+            mcp_config_json: None,
             extra_env: vec![],
         };
         let handle = tokio::spawn(async move { run_turn(req, rx, |_| {}).await });

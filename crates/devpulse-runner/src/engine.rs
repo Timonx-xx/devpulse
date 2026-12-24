@@ -23,7 +23,7 @@ use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::kb_qa::{KbQaEvent, QaEmit};
-use crate::{attach, catalog, git, kb_mcp, knowledge, pds, project, quota};
+use crate::{attach, catalog, git, grafana, kb_mcp, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -231,6 +231,8 @@ struct ThreadCtx {
     usage_base: HashMap<String, [i64; 5]>,
     /// 本线程当前生效的 PDS MCP 指纹（未启用项目为 `None`）。
     pds_fp: Option<String>,
+    /// 本线程当前生效的 Grafana/Loki L2 MCP 指纹（未启用为 `None`）。
+    grafana_fp: Option<String>,
     /// 本线程当前是否处于只读分析沙箱。
     read_only: bool,
     /// 本线程是否已挂载 L2 知识库只读 MCP 端点。
@@ -272,6 +274,7 @@ struct AcpSessionHandle {
     client: Arc<acp::AcpClient>,
     uses_config_options: bool,
     instructions_sent: AtomicBool,
+    grafana_fp: Option<String>,
     model: Mutex<Option<String>>,
     active_turn: Mutex<Option<AcpActiveTurn>>,
 }
@@ -338,6 +341,7 @@ pub struct Engine {
     data_dir: RwLock<PathBuf>,
     sink: Arc<dyn EventSink>,
     pds: Arc<pds::PdsMcpService>,
+    grafana: Arc<grafana::GrafanaService>,
     kb_mcp: Arc<kb_mcp::KbMcpService>,
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     server_mcp_fp: Mutex<Option<String>>,
@@ -356,6 +360,7 @@ impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
         attach::clear_inbox(&data_dir);
         let pds = Arc::new(pds::PdsMcpService::new(store.clone()));
+        let grafana = Arc::new(grafana::GrafanaService::new(store.clone()));
         let kb_mcp = Arc::new(kb_mcp::KbMcpService::new());
         let engine = Arc::new(Self {
             workspace_gate: Default::default(),
@@ -363,6 +368,7 @@ impl Engine {
             data_dir: RwLock::new(data_dir),
             sink,
             pds,
+            grafana: grafana.clone(),
             kb_mcp: kb_mcp.clone(),
             server: tokio::sync::Mutex::new(None),
             server_mcp_fp: Mutex::new(None),
@@ -376,6 +382,12 @@ impl Engine {
         kb_mcp.set_expand_callback(Arc::new(move |task_id, path, title, tokens| {
             if let Some(eng) = weak.upgrade() {
                 eng.on_kb_l2_expanded(task_id, path, title, tokens);
+            }
+        }));
+        let weak_g = Arc::downgrade(&engine);
+        grafana.set_query_callback(Arc::new(move |audit| {
+            if let Some(eng) = weak_g.upgrade() {
+                eng.on_grafana_l2_queried(audit);
             }
         }));
         engine
@@ -409,6 +421,10 @@ impl Engine {
 
     pub fn pds(&self) -> &Arc<pds::PdsMcpService> {
         &self.pds
+    }
+
+    pub fn grafana(&self) -> &Arc<grafana::GrafanaService> {
+        &self.grafana
     }
 
     pub fn settings(&self) -> EngineSettings {
@@ -481,6 +497,44 @@ impl Engine {
         {
             self.emit(EngineEvent::ItemAppended {
                 task_id: task_id.to_string(),
+                item,
+            });
+        }
+    }
+
+    fn on_grafana_l2_queried(&self, audit: grafana::GrafanaQueryAudit) {
+        let current_turn_id = {
+            let rt = lock(&self.rt);
+            rt.threads
+                .values()
+                .find(|t| t.task_id == audit.task_id)
+                .and_then(|t| t.active.as_ref().map(|a| a.1.clone()).or_else(|| t.pending_turn.clone()))
+        }
+        .or_else(|| {
+            lock(&self.store)
+                .task_detail(&audit.task_id)
+                .ok()
+                .and_then(|d| d.turns.last().map(|t| t.id.clone()))
+        });
+
+        if let Some(turn_id) = current_turn_id
+            && let Ok(Some(item)) = lock(&self.store).append_item(
+                &turn_id,
+                ItemKind::Notice,
+                None,
+                &json!({
+                    "type": "grafana_log_queried",
+                    "datasource": audit.datasource_name,
+                    "query": audit.query,
+                    "window_minutes": audit.window_minutes,
+                    "returned_lines": audit.returned_lines,
+                    "truncated": audit.truncated,
+                    "tokens": audit.estimated_tokens,
+                }),
+            )
+        {
+            self.emit(EngineEvent::ItemAppended {
+                task_id: audit.task_id,
                 item,
             });
         }
@@ -670,6 +724,7 @@ impl Engine {
             h.client.shutdown().await;
         }
         self.kb_mcp.shutdown().await;
+        self.grafana.shutdown().await;
         let cancels: Vec<tokio::sync::oneshot::Sender<()>> = {
             let mut rt = lock(&self.rt);
             rt.active_tasks.clear();
@@ -956,6 +1011,10 @@ impl Engine {
             out.push_str("\n\n");
             out.push_str(&pds_hint);
         }
+        if let Some(grafana_hint) = self.grafana.developer_instructions_for(project_id) {
+            out.push_str("\n\n");
+            out.push_str(&grafana_hint);
+        }
         out
     }
 
@@ -1004,6 +1063,14 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         self.pds.discover_best_effort(project_id).await;
         let pds_inj = self.pds.prepare_for_project(project_id);
         let desired_pds_fp = pds_inj.as_ref().map(|i| i.fingerprint.clone());
+        // Grafana/Loki：L2 按需只读检索，绝不预拉取日志，仅在启用时挂载回环 MCP 端点
+        let grafana_inj = self.grafana.prepare_for_project(project_id);
+        let desired_grafana_fp = grafana_inj.as_ref().map(|i| i.fingerprint.clone());
+        let grafana_url = if grafana_inj.is_some() {
+            self.grafana.ensure_mcp_url(&task.id, project_id).await
+        } else {
+            None
+        };
         let kb_url = self.ensure_kb_mcp_url(&task, session).await;
 
         let server = self.server().await?;
@@ -1012,7 +1079,12 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             && lock(&self.rt)
                 .threads
                 .get(tid)
-                .is_some_and(|t| t.pds_fp == desired_pds_fp && t.read_only == read_only && t.kb_mcp_url == kb_url)
+                .is_some_and(|t| {
+                    t.pds_fp == desired_pds_fp
+                        && t.grafana_fp == desired_grafana_fp
+                        && t.read_only == read_only
+                        && t.kb_mcp_url == kb_url
+                })
         {
             return Ok(tid.clone());
         }
@@ -1042,6 +1114,12 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             mcp_servers.insert(
                 kb_mcp::KB_MCP_SERVER_NAME.into(),
                 kb_mcp::KbMcpService::codex_server_entry(url),
+            );
+        }
+        if let Some(ref url) = grafana_url {
+            mcp_servers.insert(
+                grafana::GRAFANA_MCP_SERVER_NAME.into(),
+                grafana::GrafanaService::codex_server_entry(url),
             );
         }
         if !mcp_servers.is_empty() {
@@ -1097,6 +1175,7 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
                 overridden: explicit,
                 usage_base: HashMap::new(),
                 pds_fp: desired_pds_fp,
+                grafana_fp: desired_grafana_fp,
                 read_only,
                 kb_mcp_url: kb_url,
             },
@@ -1614,9 +1693,15 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         cwd: &Path,
         fresh: bool,
     ) -> Result<Arc<AcpSessionHandle>> {
+        let project_id = if task.scratch { None } else { task.project_id.as_deref() };
+        let desired_grafana_fp = self
+            .grafana
+            .prepare_for_project(project_id)
+            .map(|i| i.fingerprint);
         if !fresh
             && let Some(existing) = self.acp_sessions.lock().await.get(&session.id).cloned()
             && existing.agent_id == agent_cfg.id
+            && existing.grafana_fp == desired_grafana_fp
         {
             return Ok(existing);
         }
@@ -1628,10 +1713,16 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         let (client, mut rx) =
             acp::AcpClient::spawn(bin, &args, Some(cwd), &[]).await.map_err(|e| EngineError::Invalid(e.to_string()))?;
 
-        let mcp_servers = match self.ensure_kb_mcp_url(task, session).await {
-            Some(url) => Value::Array(vec![kb_mcp::KbMcpService::acp_server_entry(&url)]),
-            None => Value::Array(Vec::new()),
-        };
+        let mut mcp_list = Vec::new();
+        if let Some(url) = self.ensure_kb_mcp_url(task, session).await {
+            mcp_list.push(kb_mcp::KbMcpService::acp_server_entry(&url));
+        }
+        if desired_grafana_fp.is_some()
+            && let Some(url) = self.grafana.ensure_mcp_url(&task.id, project_id).await
+        {
+            mcp_list.push(grafana::GrafanaService::acp_server_entry(&url));
+        }
+        let mcp_servers = Value::Array(mcp_list);
         let resumed = if !task.scratch
             && !fresh
             && let Some(ref prev_sid) = session.engine_thread_id
@@ -1706,6 +1797,7 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             client: client.clone(),
             uses_config_options,
             instructions_sent: AtomicBool::new(was_resumed),
+            grafana_fp: desired_grafana_fp,
             model: Mutex::new(initial_model),
             active_turn: Mutex::new(None),
         });
@@ -2061,6 +2153,24 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             None
         };
         let resume_session_id = if fresh { None } else { session.engine_thread_id.clone() };
+        let mcp_config_json = if agent_cfg.driver == DriverKind::ClaudeStream {
+            let mut servers = serde_json::Map::new();
+            if let Some(url) = self.ensure_kb_mcp_url(task, session).await {
+                servers.insert(
+                    kb_mcp::KB_MCP_SERVER_NAME.into(),
+                    json!({ "type": "http", "url": url }),
+                );
+            }
+            if let Some(url) = self.grafana.ensure_mcp_url(&task.id, project_id).await {
+                servers.insert(
+                    grafana::GRAFANA_MCP_SERVER_NAME.into(),
+                    grafana::GrafanaService::claude_server_entry(&url),
+                );
+            }
+            (!servers.is_empty()).then(|| json!({ "mcpServers": servers }).to_string())
+        } else {
+            None
+        };
 
         let req = stream_cli::StreamCliRequest {
             driver: agent_cfg.driver,
@@ -2074,6 +2184,7 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
             effort: effort.clone(),
             mode: self.settings().mode,
             read_only,
+            mcp_config_json,
             extra_env: Vec::new(),
         };
 
@@ -2864,6 +2975,7 @@ const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分�
         lock(&self.store).delete_task(task_id)?;
         let _ = lock(&self.store).meta_set(&format!("task_kb_prefs:{task_id}"), None);
         self.kb_mcp.remove_task(task_id).await;
+        self.grafana.remove_task(task_id).await;
         lock(&self.rt).l2_expanded.remove(task_id);
         let _ = std::fs::remove_dir_all(attach::task_dir(&self.data_dir(), task_id));
         self.emit(EngineEvent::TaskRemoved { task_id: task_id.into() });
@@ -3458,7 +3570,7 @@ mod tests {
         };
         lock(&e.rt).threads.insert("th".into(), ThreadCtx {
             session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-            model: Some("m".into()), effort: None, overridden: false, usage_base: HashMap::new(), pds_fp: None, read_only: false, kb_mcp_url: None,
+            model: Some("m".into()), effort: None, overridden: false, usage_base: HashMap::new(), pds_fp: None, grafana_fp: None, read_only: false, kb_mcp_url: None,
         });
         let send = |turn: &str, total: i64, last: i64| {
             let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
@@ -3548,6 +3660,62 @@ mod tests {
             })
             .unwrap();
         assert!(!e.instructions_for(Some("proj-a")).contains("PDS MCP"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grafana_loki_l2_instructions_and_project_scope_without_prestuffing() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-eng-graf-{}", ids::new_id()));
+        let e = Engine::new(store.clone(), dir.clone(), Arc::new(|_: EngineEvent| {}));
+
+        // 默认关闭：零注入
+        assert!(!e.instructions_for(Some("proj-a")).contains("devpulse_grafana"));
+        assert!(e.grafana().prepare_for_project(Some("proj-a")).is_none());
+
+        // 配置凭据与数据源但默认不勾选项目（全部任务生效）
+        e.grafana()
+            .save_config(grafana::SaveGrafanaConfig {
+                enabled: Some(true),
+                url: Some("https://grafana.example.internal".into()),
+                token: Some("glsa_engine_test_token_123456".into()),
+                datasource_uid: Some("loki-prod".into()),
+                datasource_name: Some("Loki Prod".into()),
+                max_lines: Some(80),
+                max_window_minutes: Some(180),
+                default_window_minutes: Some(20),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let instr = e.instructions_for(Some("proj-a"));
+        assert!(instr.contains("devpulse_grafana"));
+        assert!(instr.contains("Loki Prod"));
+        assert!(instr.contains("不预塞"));
+        assert!(instr.contains("最多 80 条"));
+        assert!(instr.contains("最大时间窗 180 分钟"));
+        assert!(!instr.contains("glsa_engine_test_token_123456"));
+        assert!(!instr.contains("grafana.example.internal"));
+
+        // 限制到仅 proj-a 后，proj-b 与临时会话均零注入
+        e.grafana()
+            .save_config(grafana::SaveGrafanaConfig {
+                enabled_project_ids: Some(vec!["proj-a".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(e.instructions_for(Some("proj-a")).contains("devpulse_grafana"));
+        assert!(!e.instructions_for(Some("proj-b")).contains("devpulse_grafana"));
+        assert!(!e.instructions_for(None).contains("devpulse_grafana"));
+
+        // 关闭开关立即生效
+        e.grafana()
+            .save_config(grafana::SaveGrafanaConfig {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!e.instructions_for(Some("proj-a")).contains("devpulse_grafana"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3893,6 +4061,7 @@ for line in sys.stdin:
                 overridden: false,
                 usage_base: HashMap::new(),
                 pds_fp: None,
+                grafana_fp: None,
                 read_only: false,
                 kb_mcp_url: None,
             },

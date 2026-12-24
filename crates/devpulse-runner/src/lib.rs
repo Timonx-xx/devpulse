@@ -12,6 +12,7 @@ pub mod engine;
 pub mod env;
 pub mod feishu;
 pub mod git;
+pub mod grafana;
 pub mod history;
 pub mod kb_health;
 pub mod kb_mcp;

@@ -987,6 +987,9 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .pds-pill { font-size: 11px; line-height: 1.5; padding: 0 7px; border-radius: 999px; flex: none; }
 .pds-pill.ro { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
 .pds-pill.off { background: var(--fill2); color: var(--l3); }
+.graf-num { width: 96px !important; text-align: right; font-family: var(--mono); font-size: 12px; }
+.graf-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.graf-tag { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 6px; background: var(--fill2); color: var(--l2); }
 
 /* ---------- 多 Agent 管理与切换 ---------- */
 .select.agent { flex: none; max-width: 170px; }

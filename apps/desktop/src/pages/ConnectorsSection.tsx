@@ -3,6 +3,7 @@ import { toast, toastError } from "../store";
 import { Group } from "../components/Form";
 import { Icon, type IconName } from "../components/Icon";
 import { pdsConnector } from "./PdsSection";
+import { grafanaConnector } from "./GrafanaSection";
 
 export interface ConnectorStatus {
   enabled: boolean;
@@ -23,7 +24,7 @@ export interface ConnectorDef {
   Config: ComponentType;
 }
 
-const CONNECTORS: ConnectorDef[] = [pdsConnector];
+const CONNECTORS: ConnectorDef[] = [pdsConnector, grafanaConnector];
 
 const DOT = { ok: "dot-ok", warn: "dot-w", off: "dot-off" } as const;
 

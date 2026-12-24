@@ -857,6 +857,35 @@ export interface PdsTestResult {
   server_name: string | null; server_version: string | null; protocol_version: string | null;
   latency_ms: number; tools: PdsToolInfo[]; readonly_count: number; filtered_write_count: number;
 }
+export interface GrafanaDatasource {
+  uid: string; id: number | null; name: string; ds_type: string; is_default: boolean;
+}
+export interface GrafanaConfigView {
+  enabled: boolean;
+  url: string;
+  token_configured: boolean;
+  credential_backend: string;
+  credential_backend_label: string;
+  credential_error: string | null;
+  datasource_uid: string;
+  datasource_name: string;
+  discovered_datasources: GrafanaDatasource[];
+  enabled_project_ids: string[];
+  default_window_minutes: number;
+  max_window_minutes: number;
+  max_lines: number;
+  last_checked_at: number | null;
+  last_error: string | null;
+}
+export interface GrafanaTestResult {
+  ok: boolean;
+  message: string;
+  latency_ms: number;
+  datasources: GrafanaDatasource[];
+  selected_uid: string | null;
+  selected_name: string | null;
+  sample_labels: string[];
+}
 
 export type EngineEvent =
   | { type: "task_updated"; task: Task }
@@ -1122,6 +1151,20 @@ export const api = {
   }) => invoke<PdsMcpConfigView>("pds_mcp_save_config", { req }),
   pdsMcpTestConnection: () => invoke<PdsTestResult>("pds_mcp_test_connection"),
   pdsMcpOpenEnvSettings: () => invoke<string>("pds_mcp_open_env_settings"),
+  grafanaConfig: () => invoke<GrafanaConfigView>("grafana_config"),
+  grafanaSaveConfig: (req: {
+    enabled?: boolean;
+    url?: string;
+    token?: string;
+    clear_token?: boolean;
+    datasource_uid?: string;
+    datasource_name?: string;
+    enabled_project_ids?: string[];
+    default_window_minutes?: number;
+    max_window_minutes?: number;
+    max_lines?: number;
+  }) => invoke<GrafanaConfigView>("grafana_save_config", { req }),
+  grafanaTestConnection: () => invoke<GrafanaTestResult>("grafana_test_connection"),
   updateConfig: () => invoke<UpdateConfig>("update_config"),
   updateSaveConfig: (req: { repo: string; include_prerelease?: boolean }) => invoke<UpdateConfig>("update_save_config", { req }),
   updateDismiss: (tag?: string | null) => invoke<void>("update_dismiss", { tag: tag ?? null }),

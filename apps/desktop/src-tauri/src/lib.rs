@@ -2,6 +2,7 @@
 
 mod archive;
 mod feishu;
+mod grafana;
 mod hub;
 mod notify;
 mod pds;
@@ -1857,6 +1858,9 @@ pub fn run() {
             pds::pds_mcp_save_config,
             pds::pds_mcp_test_connection,
             pds::pds_mcp_open_env_settings,
+            grafana::grafana_config,
+            grafana::grafana_save_config,
+            grafana::grafana_test_connection,
             updater::update_config,
             updater::update_save_config,
             updater::update_dismiss,
