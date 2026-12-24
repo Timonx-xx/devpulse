@@ -10,6 +10,7 @@ mod feishu;
 mod feishu_bot;
 mod feishu_sync;
 mod kb;
+mod upgrade;
 mod patch_store;
 mod projects;
 mod requirements;
@@ -263,21 +264,24 @@ impl Hub {
         conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| format!("设置 WAL 失败：{e}"))?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(|e| format!("启用外键失败：{e}"))?;
         conn.pragma_update(None, "busy_timeout", 5000).map_err(|e| format!("设置 busy_timeout 失败：{e}"))?;
-        conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
-        conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
-        conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
-        feishu::ensure_feishu_bot_columns(&conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
-        ensure_capsule_context_column(&conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
-        ensure_capsule_expires_column(&conn).map_err(|e| format!("升级胶囊有效期列失败：{e}"))?;
-        ensure_events_slim_columns(&conn).map_err(|e| format!("升级事件表失败：{e}"))?;
-        ensure_invite_revoked_column(&conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
-        projects::ensure_project_migrations(&conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
-        patch_store::ensure_patch_migrations(&conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
-        feishu_sync::ensure_m3_migrations(&mut conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
-        requirements::ensure_requirement_migrations(&conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
-        kb::ensure_kb_migrations(&mut conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
-        projects::archive_empty_default_project(&conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
-        devpulse_core::remote::scrub_stored_remotes(&conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
+        upgrade::run(&mut conn, path, |conn| {
+            conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
+            conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
+            conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
+            feishu::ensure_feishu_bot_columns(conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
+            ensure_capsule_context_column(conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
+            ensure_capsule_expires_column(conn).map_err(|e| format!("升级胶囊有效期列失败：{e}"))?;
+            ensure_events_slim_columns(conn).map_err(|e| format!("升级事件表失败：{e}"))?;
+            ensure_invite_revoked_column(conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
+            projects::ensure_project_migrations(conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
+            patch_store::ensure_patch_migrations(conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
+            feishu_sync::ensure_m3_migrations(conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
+            requirements::ensure_requirement_migrations(conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
+            kb::ensure_kb_migrations(conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
+            projects::archive_empty_default_project(conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
+            devpulse_core::remote::scrub_stored_remotes(conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
+            Ok(())
+        })?;
         let read_pool = ReadPool::open(path)?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
