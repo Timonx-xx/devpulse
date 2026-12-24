@@ -13,6 +13,7 @@ mod kb;
 mod upgrade;
 mod patch_store;
 mod projects;
+mod replica;
 mod requirements;
 mod stream;
 
@@ -284,6 +285,7 @@ impl Hub {
             feishu::ensure_feishu_intake_routing_migrations(conn).map_err(|e| format!("升级飞书群聊分流与卡片状态表失败：{e}"))?;
             requirements::ensure_requirement_migrations(conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
             kb::ensure_kb_migrations(conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
+            replica::ensure_replica_migrations(conn, &cipher).map_err(|e| format!("升级完整加密副本表失败：{e}"))?;
             projects::archive_empty_default_project(conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
             devpulse_core::remote::scrub_stored_remotes(conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
             Ok(())
@@ -2212,6 +2214,11 @@ fn app(hub: Hub) -> Router {
         .route("/api/kb/entries/{id}", get(kb::get_entry).delete(kb::delete_entry))
         .route("/api/kb/blobs/batch", post(kb::batch_blobs))
         .route("/api/kb/sync", post(kb::sync_project_kb))
+        .route("/api/replica/devices/register", post(replica::register_device))
+        .route("/api/replica/keys", get(replica::get_keys))
+        .route("/api/replica/vault", post(replica::upload_vault))
+        .route("/api/replica/snapshot/build", post(replica::build_snapshot))
+        .route("/api/replica/snapshot", get(replica::get_snapshot))
         .route("/api/activity", get(team_activity))
         .route("/api/events", get(events))
         .route("/api/stream", get(stream::sse_stream))

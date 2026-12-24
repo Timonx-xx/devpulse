@@ -9,11 +9,14 @@
 //! 本 crate 不依赖任何 UI / 网络运行时，可同时被桌面端（Tauri）、团队中心（hub）与无头 runner 链接。
 
 pub mod capsule;
+pub mod crypto;
 pub mod drift;
 pub mod feishu;
 pub mod ids;
 pub mod model;
+pub mod protocol;
 pub mod remote;
+pub mod replica;
 pub mod requirements;
 pub mod sanitize;
 pub mod store;
@@ -23,4 +26,3 @@ pub use store::{Store, StoreError};
 
 /// 当前数据库 schema 版本（与 `store::migrations::MIGRATIONS` 长度一致）。
 pub const SCHEMA_VERSION: i64 = store::migrations::MIGRATIONS.len() as i64;
-pub mod protocol;

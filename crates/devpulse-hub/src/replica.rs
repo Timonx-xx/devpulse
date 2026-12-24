@@ -1,0 +1,1992 @@
+//! Hub 完整加密快照生成、三级信封分发与签名验真接口（R0，后续 R1/R2/R3 扩展增量与重建）。
+//!
+//! 分层原则：
+//! - L1（公开与团队流）：`TEK` 加密，向全体活跃成员设备 + `recovery_root` 封装；
+//! - L2（`visibility='private'` 私有项目与 `to_user IS NOT NULL` 双人私密胶囊）：
+//!   `PEK` / `CEK` 加密 + `HMAC-SHA256` 盲化流 ID + 幂次桶填充，密文随快照分发全员抗灾，
+//!   密钥信封仅对授权成员 + `recovery_root` 封装（未入项成员含未入项 `admin` 本地 0 明文）；
+//! - L3（`SealedHubVault`）：飞书应用密钥组 + `.hub-secret.key` + Hub 权威延续根，
+//!   Sign-then-Encrypt + AAD，普通成员设备永远不可解；
+//! - L0（`password_hash`、`dph_*` 会话令牌、`invites`、`login_failures`、
+//!   `feishu_oauth_states`、`feishu_member_bind_codes`、`capsule_patch_attachments`）：0 字节入包。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use devpulse_core::crypto::{
+    Ed25519Key, EncTier, EncryptedCasBlob, b64_decode_32, b64_encode, blind_stream_id,
+    compute_merkle_root, random_key_32, sha256_hex,
+};
+use devpulse_core::ids::{new_id, now_ms};
+use devpulse_core::replica::{
+    EncryptedStreamSnapshot, FullSnapshotBundle, HubFeishuVaultSecrets, KeyDirectoryEntry,
+    SealedHubVault, SnapshotBundleManifest, StreamTip, WrappedStreamKey,
+    sanitize_l0_excluded_fields,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroize;
+
+use crate::{ApiError, ApiResult, Hub, bad, feishu, projects, require_admin};
+
+pub const REPLICA_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS replica_meta (
+  id                     INTEGER PRIMARY KEY CHECK (id = 1),
+  team_genesis_pubkey    TEXT NOT NULL DEFAULT '',
+  team_epoch             INTEGER NOT NULL DEFAULT 1,
+  recovery_gen           INTEGER NOT NULL DEFAULT 1,
+  vault_seq              INTEGER NOT NULL DEFAULT 0,
+  team_salt_enc          TEXT NOT NULL,
+  hub_instance_id        TEXT NOT NULL,
+  hub_signing_sk_enc     TEXT NOT NULL,
+  hub_signing_pubkey_b64 TEXT NOT NULL,
+  recovery_wrap_pubkey   TEXT NOT NULL DEFAULT '',
+  fenced_readonly        INTEGER NOT NULL DEFAULT 0,
+  updated_at             INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replica_key_directory (
+  device_id          TEXT PRIMARY KEY,
+  user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  signing_pubkey_b64 TEXT NOT NULL,
+  kex_pubkey_b64     TEXT NOT NULL,
+  added_epoch        INTEGER NOT NULL,
+  revoked_epoch      INTEGER,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_replica_key_dir_user ON replica_key_directory(user_id);
+CREATE TABLE IF NOT EXISTS replica_key_envelopes (
+  stream_id      TEXT NOT NULL,
+  epoch          INTEGER NOT NULL,
+  recipient_kind TEXT NOT NULL,
+  recipient_id   TEXT NOT NULL,
+  enc_tier       TEXT NOT NULL,
+  envelope_json  TEXT NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (stream_id, epoch, recipient_kind, recipient_id)
+);
+CREATE TABLE IF NOT EXISTS replica_vaults (
+  vault_seq      INTEGER PRIMARY KEY,
+  team_epoch     INTEGER NOT NULL,
+  recovery_gen   INTEGER NOT NULL,
+  cipher_sha256  TEXT NOT NULL,
+  vault_json     TEXT NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replica_blobs (
+  cipher_sha256     TEXT PRIMARY KEY,
+  plain_sha256      TEXT NOT NULL,
+  padded_cipher_len INTEGER NOT NULL,
+  enc_tier          TEXT NOT NULL,
+  ciphertext_b64    TEXT NOT NULL,
+  created_at        INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replica_streams (
+  blind_stream_id  TEXT PRIMARY KEY,
+  enc_tier         TEXT NOT NULL,
+  stream_epoch     INTEGER NOT NULL,
+  hub_seq          INTEGER NOT NULL,
+  tip_event_hash   TEXT NOT NULL,
+  blob_hashes_json TEXT NOT NULL,
+  updated_at       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replica_manifests (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  team_epoch    INTEGER NOT NULL,
+  vault_seq     INTEGER NOT NULL,
+  manifest_json TEXT NOT NULL,
+  created_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replica_epoch_certs (
+  epoch      INTEGER PRIMARY KEY,
+  cert_hash  TEXT NOT NULL,
+  cert_json  TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replica_events (
+  hub_seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_hash         TEXT NOT NULL UNIQUE,
+  blind_stream_id    TEXT NOT NULL,
+  team_epoch         INTEGER NOT NULL,
+  signer_device_id   TEXT NOT NULL,
+  lamport_ts         INTEGER NOT NULL,
+  wall_time_ms       INTEGER NOT NULL,
+  event_json         TEXT NOT NULL,
+  quarantined        INTEGER NOT NULL DEFAULT 0,
+  quarantine_reason  TEXT,
+  created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_replica_events_stream ON replica_events(blind_stream_id, hub_seq);
+CREATE TABLE IF NOT EXISTS replica_auth_challenges (
+  challenge_id TEXT PRIMARY KEY,
+  device_id    TEXT NOT NULL,
+  user_id      TEXT NOT NULL,
+  nonce_b64    TEXT NOT NULL,
+  expires_at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replica_personal_events (
+  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  stream_id    TEXT NOT NULL,
+  event_hash   TEXT NOT NULL UNIQUE,
+  event_json   TEXT NOT NULL,
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_replica_personal_user ON replica_personal_events(user_id, seq);
+CREATE TABLE IF NOT EXISTS replica_personal_blobs (
+  user_id           TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  cipher_sha256     TEXT NOT NULL,
+  plain_sha256      TEXT NOT NULL,
+  padded_cipher_len INTEGER NOT NULL,
+  ciphertext_b64    TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  PRIMARY KEY (user_id, cipher_sha256)
+);
+"#;
+
+const AAD_TEAM_SALT: &str = "replica_team_salt";
+const AAD_HUB_SIGNING_SK: &str = "replica_hub_signing_sk";
+
+#[derive(Clone)]
+pub(crate) struct ReplicaMetaRow {
+    pub team_genesis_pubkey: String,
+    pub team_epoch: u64,
+    pub recovery_gen: u64,
+    pub vault_seq: u64,
+    pub team_salt: [u8; 32],
+    pub hub_instance_id: String,
+    pub hub_signing_key: Ed25519Key,
+    pub hub_signing_pubkey_b64: String,
+    pub recovery_wrap_pubkey: String,
+    pub fenced_readonly: bool,
+}
+
+pub fn ensure_replica_migrations(
+    conn: &Connection,
+    cipher: &feishu::HubSecretCipher,
+) -> Result<(), String> {
+    conn.execute_batch(REPLICA_SCHEMA)
+        .map_err(|e| format!("初始化副本表失败：{e}"))?;
+    let has_meta: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM replica_meta WHERE id=1)", [], |r| r.get(0))
+        .map_err(|e| format!("检查 replica_meta 失败：{e}"))?;
+    if !has_meta {
+        let mut salt = random_key_32().map_err(|e| e.to_string())?;
+        let salt_b64 = b64_encode(&salt);
+        let salt_enc = cipher.encrypt(AAD_TEAM_SALT, &salt_b64)?;
+        salt.zeroize();
+
+        let hub_key = Ed25519Key::generate().map_err(|e| e.to_string())?;
+        let sk_enc = cipher.encrypt(AAD_HUB_SIGNING_SK, &hub_key.seed_b64())?;
+        let hub_instance_id = format!("hub_{}", new_id());
+
+        conn.execute(
+            "INSERT INTO replica_meta(
+               id, team_genesis_pubkey, team_epoch, recovery_gen, vault_seq,
+               team_salt_enc, hub_instance_id, hub_signing_sk_enc, hub_signing_pubkey_b64,
+               recovery_wrap_pubkey, fenced_readonly, updated_at
+             ) VALUES (1, '', 1, 1, 0, ?1, ?2, ?3, ?4, '', 0, ?5)",
+            params![
+                salt_enc,
+                hub_instance_id,
+                sk_enc,
+                hub_key.pubkey_b64(),
+                now_ms()
+            ],
+        )
+        .map_err(|e| format!("写入初始 replica_meta 失败：{e}"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_replica_meta(
+    db: &Connection,
+    cipher: &feishu::HubSecretCipher,
+) -> Result<ReplicaMetaRow, ApiError> {
+    let row = db
+        .query_row(
+            "SELECT team_genesis_pubkey, team_epoch, recovery_gen, vault_seq,
+                    team_salt_enc, hub_instance_id, hub_signing_sk_enc, hub_signing_pubkey_b64,
+                    recovery_wrap_pubkey, fenced_readonly
+             FROM replica_meta WHERE id=1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)? != 0,
+                ))
+            },
+        )
+        .map_err(ApiError::from)?;
+    let salt_b64 = cipher
+        .decrypt(AAD_TEAM_SALT, &row.4)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let team_salt = b64_decode_32(&salt_b64)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut sk_b64 = cipher
+        .decrypt(AAD_HUB_SIGNING_SK, &row.6)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let hub_signing_key = Ed25519Key::from_seed_b64(&sk_b64)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sk_b64.zeroize();
+
+    Ok(ReplicaMetaRow {
+        team_genesis_pubkey: row.0,
+        team_epoch: row.1,
+        recovery_gen: row.2,
+        vault_seq: row.3,
+        team_salt,
+        hub_instance_id: row.5,
+        hub_signing_key,
+        hub_signing_pubkey_b64: row.7,
+        recovery_wrap_pubkey: row.8,
+        fenced_readonly: row.9,
+    })
+}
+
+pub(crate) fn load_key_directory(db: &Connection) -> Result<Vec<KeyDirectoryEntry>, ApiError> {
+    let mut st = db.prepare(
+        "SELECT d.user_id, d.device_id, u.role, d.signing_pubkey_b64, d.kex_pubkey_b64,
+                d.added_epoch, d.revoked_epoch
+         FROM replica_key_directory d
+         JOIN users u ON u.id = d.user_id
+         ORDER BY d.device_id ASC",
+    )?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(KeyDirectoryEntry {
+                user_id: r.get(0)?,
+                device_id: r.get(1)?,
+                role: r.get(2)?,
+                signing_pubkey_b64: r.get(3)?,
+                kex_pubkey_b64: r.get(4)?,
+                added_epoch: r.get::<_, i64>(5)? as u64,
+                revoked_epoch: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[derive(Deserialize)]
+pub struct RegisterDeviceReq {
+    pub device_id: String,
+    pub signing_pubkey_b64: String,
+    pub kex_pubkey_b64: String,
+    /// 可选：首个管理员注册时登记团队创世公钥与恢复根 X25519 公钥。
+    #[serde(default)]
+    pub team_genesis_pubkey_b64: Option<String>,
+    #[serde(default)]
+    pub recovery_wrap_pubkey_b64: Option<String>,
+}
+
+/// `POST /api/replica/devices/register`：登记当前成员设备的 Ed25519 + X25519 公钥。
+pub async fn register_device(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterDeviceReq>,
+) -> ApiResult {
+    let user = hub.auth(&headers)?;
+    let device_id = req.device_id.trim();
+    if device_id.is_empty() || device_id.len() > 128 {
+        return Err(bad("无效的 device_id"));
+    }
+    b64_decode_32(&req.signing_pubkey_b64).map_err(|e| bad(&format!("signing_pubkey 无效：{e}")))?;
+    b64_decode_32(&req.kex_pubkey_b64).map_err(|e| bad(&format!("kex_pubkey 无效：{e}")))?;
+
+    let db = hub.db();
+    let meta = load_replica_meta(&db, &hub.cipher)?;
+    if meta.fenced_readonly {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "当前 Hub 已处于防脑裂只读隔离态，请连接最新纪元 Hub".into(),
+        ));
+    }
+
+    let now = now_ms();
+    // 防止跨用户劫持已有 device_id
+    if let Some(existing_owner) = db
+        .query_row(
+            "SELECT user_id FROM replica_key_directory WHERE device_id=?1",
+            [device_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        && existing_owner != user.id
+    {
+        return Err(ApiError(StatusCode::FORBIDDEN, "该 device_id 已被其他成员占用".into()));
+    }
+
+    db.execute(
+        "INSERT INTO replica_key_directory(
+           device_id, user_id, signing_pubkey_b64, kex_pubkey_b64,
+           added_epoch, revoked_epoch, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6)
+         ON CONFLICT(device_id) DO UPDATE SET
+           signing_pubkey_b64=excluded.signing_pubkey_b64,
+           kex_pubkey_b64=excluded.kex_pubkey_b64,
+           revoked_epoch=NULL,
+           updated_at=excluded.updated_at",
+        params![
+            device_id,
+            user.id,
+            req.signing_pubkey_b64,
+            req.kex_pubkey_b64,
+            meta.team_epoch as i64,
+            now
+        ],
+    )?;
+
+    if user.role == "admin" {
+        if let Some(ref gpk) = req.team_genesis_pubkey_b64
+            && !gpk.trim().is_empty()
+            && meta.team_genesis_pubkey.is_empty()
+        {
+            b64_decode_32(gpk).map_err(|e| bad(&format!("team_genesis_pubkey 无效：{e}")))?;
+            db.execute(
+                "UPDATE replica_meta SET team_genesis_pubkey=?1, updated_at=?2 WHERE id=1",
+                params![gpk.trim(), now],
+            )?;
+        }
+        if let Some(ref rwp) = req.recovery_wrap_pubkey_b64
+            && !rwp.trim().is_empty()
+        {
+            b64_decode_32(rwp).map_err(|e| bad(&format!("recovery_wrap_pubkey 无效：{e}")))?;
+            db.execute(
+                "UPDATE replica_meta SET recovery_wrap_pubkey=?1, updated_at=?2 WHERE id=1",
+                params![rwp.trim(), now],
+            )?;
+        }
+    }
+
+    let meta_after = load_replica_meta(&db, &hub.cipher)?;
+    let (team_id, _) = projects::load_team_meta(&db)?;
+    Ok(Json(json!({
+        "ok": true,
+        "team_id": team_id,
+        "device_id": device_id,
+        "team_epoch": meta_after.team_epoch,
+        "recovery_gen": meta_after.recovery_gen,
+        "team_genesis_pubkey_b64": meta_after.team_genesis_pubkey,
+        "hub_instance_id": meta_after.hub_instance_id,
+        "hub_signing_pubkey_b64": meta_after.hub_signing_pubkey_b64,
+    })))
+}
+
+/// `GET /api/replica/keys`：获取公钥名册与当前用户已封装的流密钥信封。
+pub async fn get_keys(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let user = hub.auth(&headers)?;
+    let db = hub.db();
+    let meta = load_replica_meta(&db, &hub.cipher)?;
+    let (team_id, _) = projects::load_team_meta(&db)?;
+    let directory = load_key_directory(&db)?;
+
+    let my_devices: HashSet<String> = directory
+        .iter()
+        .filter(|d| d.user_id == user.id && d.revoked_epoch.is_none())
+        .map(|d| d.device_id.clone())
+        .collect();
+
+    let mut st = db.prepare(
+        "SELECT stream_id, enc_tier, epoch, recipient_kind, recipient_id, envelope_json
+         FROM replica_key_envelopes ORDER BY stream_id ASC, epoch ASC",
+    )?;
+    let mut envelopes = Vec::new();
+    for row in st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)? as u64,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })? {
+        let (stream_id, tier_json, epoch, recipient_kind, recipient_id, env_json) = row?;
+        if recipient_kind == "device" && my_devices.contains(&recipient_id) {
+            envelopes.push(WrappedStreamKey {
+                stream_id,
+                enc_tier: serde_json::from_str(&tier_json).unwrap_or(EncTier::Tek),
+                epoch,
+                recipient_kind,
+                recipient_id,
+                envelope: serde_json::from_str(&env_json)
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            });
+        }
+    }
+
+    Ok(Json(json!({
+        "team_id": team_id,
+        "team_genesis_pubkey_b64": meta.team_genesis_pubkey,
+        "team_epoch": meta.team_epoch,
+        "recovery_gen": meta.recovery_gen,
+        "vault_seq": meta.vault_seq,
+        "hub_instance_id": meta.hub_instance_id,
+        "hub_signing_pubkey_b64": meta.hub_signing_pubkey_b64,
+        "recovery_wrap_pubkey_b64": meta.recovery_wrap_pubkey,
+        "key_directory": directory,
+        "my_envelopes": envelopes,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct UploadVaultReq {
+    pub sealed_vault: SealedHubVault,
+    #[serde(default)]
+    pub recovery_wrap_pubkey_b64: Option<String>,
+}
+
+/// `POST /api/replica/vault`：管理员上传已签名并加密的 L3 `SealedHubVault`。
+pub async fn upload_vault(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<UploadVaultReq>,
+) -> ApiResult {
+    let user = hub.auth(&headers)?;
+    require_admin(&user)?;
+
+    req.sealed_vault
+        .verify_outer_hash()
+        .map_err(|e| bad(&format!("SealedHubVault 外层哈希校验失败：{e}")))?;
+
+    let db = hub.db();
+    let meta = load_replica_meta(&db, &hub.cipher)?;
+    if meta.fenced_readonly {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "当前 Hub 已处于防脑裂只读隔离态".into(),
+        ));
+    }
+    let (team_id, _) = projects::load_team_meta(&db)?;
+    if req.sealed_vault.team_id != team_id {
+        return Err(bad("SealedHubVault 的 team_id 与当前团队不匹配"));
+    }
+    if req.sealed_vault.vault_seq <= meta.vault_seq {
+        return Err(bad("vault_seq 必须严格递增"));
+    }
+
+    let now = now_ms();
+    let vault_json = serde_json::to_string(&req.sealed_vault)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    db.execute(
+        "INSERT INTO replica_vaults(vault_seq, team_epoch, recovery_gen, cipher_sha256, vault_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            req.sealed_vault.vault_seq as i64,
+            req.sealed_vault.team_epoch as i64,
+            req.sealed_vault.recovery_gen as i64,
+            req.sealed_vault.cipher_sha256,
+            vault_json,
+            now
+        ],
+    )?;
+
+    let next_genesis = if meta.team_genesis_pubkey.is_empty() {
+        req.sealed_vault.team_genesis_pubkey_b64.clone()
+    } else {
+        meta.team_genesis_pubkey.clone()
+    };
+    let next_wrap_pk = req
+        .recovery_wrap_pubkey_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(meta.recovery_wrap_pubkey.clone());
+
+    db.execute(
+        "UPDATE replica_meta
+         SET vault_seq=?1, recovery_gen=?2, team_genesis_pubkey=?3, recovery_wrap_pubkey=?4, updated_at=?5
+         WHERE id=1",
+        params![
+            req.sealed_vault.vault_seq as i64,
+            req.sealed_vault.recovery_gen as i64,
+            next_genesis,
+            next_wrap_pk,
+            now
+        ],
+    )?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "vault_seq": req.sealed_vault.vault_seq,
+        "cipher_sha256": req.sealed_vault.cipher_sha256,
+    })))
+}
+
+/// 供管理员端收集当前 Hub 的明文飞书配置与 `.hub-secret.key`（仅在内部构造 Vault 时使用，绝不经普通 API 回显）。
+#[allow(dead_code)]
+pub(crate) fn extract_live_feishu_secrets(
+    db: &Connection,
+    cipher: &feishu::HubSecretCipher,
+) -> Result<HubFeishuVaultSecrets, String> {
+    let stored = feishu::load_stored_config(db).map_err(|e| format!("读取飞书配置失败：{e}"))?;
+    let app_secret = match stored.app_secret_enc.as_deref() {
+        Some(enc) => Some(cipher.decrypt(feishu::AAD_APP_SECRET, enc)?),
+        None => None,
+    };
+    let verification_token = match stored.verification_token_enc.as_deref() {
+        Some(enc) => Some(cipher.decrypt("verification_token", enc)?),
+        None => None,
+    };
+    let encrypt_key = match stored.encrypt_key_enc.as_deref() {
+        Some(enc) => Some(cipher.decrypt("encrypt_key", enc)?),
+        None => None,
+    };
+    Ok(HubFeishuVaultSecrets {
+        app_id: stored.app_id,
+        app_secret,
+        verification_token,
+        encrypt_key,
+        ws_enabled: stored.ws_enabled,
+        brand: stored.brand,
+    })
+}
+
+#[derive(Deserialize, Default)]
+pub struct BuildSnapshotReq {
+    /// 可选：随快照构建一并上传更新的 `SealedHubVault`。
+    #[serde(default)]
+    pub sealed_vault: Option<SealedHubVault>,
+    #[serde(default)]
+    pub recovery_wrap_pubkey_b64: Option<String>,
+}
+
+/// 导出指定项目列表及公共层的非 L0 业务投影（严格不含 `password_hash`、`tokens`、`invites`、`capsule_patch_attachments`）。
+fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<String>) -> Result<Value, ApiError> {
+    let (team_id, team_name) = projects::load_team_meta(db)?;
+    let team_closed: Option<i64> = db
+        .query_row("SELECT closed_at FROM team_closure WHERE id=1", [], |r| r.get(0))
+        .optional()?;
+
+    // Users projection: STRICTLY NO password_hash!
+    let mut u_st = db.prepare(
+        "SELECT id, username, display_name, role, created_at, last_seen FROM users ORDER BY id ASC",
+    )?;
+    let users: Vec<Value> = u_st
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "username": r.get::<_, String>(1)?,
+                "display_name": r.get::<_, String>(2)?,
+                "role": r.get::<_, String>(3)?,
+                "created_at": r.get::<_, i64>(4)?,
+                "last_seen": r.get::<_, Option<i64>>(5)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut dis_st = db.prepare("SELECT user_id FROM disabled_users ORDER BY user_id ASC")?;
+    let disabled_users: Vec<String> = dis_st
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut fb_st = db.prepare(
+        "SELECT user_id, open_id, union_id, tenant_key, feishu_name, avatar_url, bound_at, updated_at
+         FROM feishu_member_bindings ORDER BY user_id ASC",
+    )?;
+    let feishu_bindings: Vec<Value> = fb_st
+        .query_map([], |r| {
+            Ok(json!({
+                "user_id": r.get::<_, String>(0)?,
+                "open_id": r.get::<_, String>(1)?,
+                "union_id": r.get::<_, Option<String>>(2)?,
+                "tenant_key": r.get::<_, Option<String>>(3)?,
+                "feishu_name": r.get::<_, String>(4)?,
+                "avatar_url": r.get::<_, Option<String>>(5)?,
+                "bound_at": r.get::<_, i64>(6)?,
+                "updated_at": r.get::<_, i64>(7)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Public projects only (private project names & metadata stay inside their L2 streams to prevent side-channel leaks!)
+    let mut p_st = db.prepare(
+        "SELECT id, slug, name, repo_key, sanitized_remote, visibility, archived_at, created_by, created_at, updated_at
+         FROM hub_projects WHERE visibility != 'private' ORDER BY id ASC",
+    )?;
+    let public_projects: Vec<Value> = p_st
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "slug": r.get::<_, String>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "repo_key": r.get::<_, Option<String>>(3)?,
+                "sanitized_remote": r.get::<_, Option<String>>(4)?,
+                "visibility": r.get::<_, String>(5)?,
+                "archived_at": r.get::<_, Option<i64>>(6)?,
+                "created_by": r.get::<_, String>(7)?,
+                "created_at": r.get::<_, i64>(8)?,
+                "updated_at": r.get::<_, i64>(9)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut pm_st = db.prepare(
+        "SELECT m.project_id, m.user_id, m.project_role, m.added_at
+         FROM hub_project_members m
+         JOIN hub_projects p ON p.id = m.project_id
+         WHERE p.visibility != 'private'
+         ORDER BY m.project_id ASC, m.user_id ASC",
+    )?;
+    let public_members: Vec<Value> = pm_st
+        .query_map([], |r| {
+            Ok(json!({
+                "project_id": r.get::<_, String>(0)?,
+                "user_id": r.get::<_, String>(1)?,
+                "project_role": r.get::<_, String>(2)?,
+                "added_at": r.get::<_, i64>(3)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Public/Team KB entries & blobs
+    let mut kb_st = db.prepare(
+        "SELECT e.id, e.scope, e.project_id, e.env_key, e.source_branch, e.path, e.source_kind,
+                e.title, e.category, e.policy, e.is_milestone, e.covers_json, e.tags_json,
+                e.content_sha256, b.content, e.git_commit, e.source_ref, e.source_url,
+                e.version, e.updated_by, e.created_at, e.updated_at, e.deleted_at
+         FROM hub_kb_entries e
+         JOIN hub_kb_blobs b ON b.content_sha256 = e.content_sha256
+         ORDER BY e.id ASC",
+    )?;
+    let mut kb_entries = Vec::new();
+    for row in kb_st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(2)?,
+            json!({
+                "id": r.get::<_, String>(0)?,
+                "scope": r.get::<_, String>(1)?,
+                "project_id": r.get::<_, String>(2)?,
+                "env_key": r.get::<_, String>(3)?,
+                "source_branch": r.get::<_, Option<String>>(4)?,
+                "path": r.get::<_, String>(5)?,
+                "source_kind": r.get::<_, String>(6)?,
+                "title": r.get::<_, String>(7)?,
+                "category": r.get::<_, String>(8)?,
+                "policy": r.get::<_, String>(9)?,
+                "is_milestone": r.get::<_, i64>(10)?,
+                "covers_json": r.get::<_, String>(11)?,
+                "tags_json": r.get::<_, String>(12)?,
+                "content_sha256": r.get::<_, String>(13)?,
+                "content": r.get::<_, String>(14)?,
+                "git_commit": r.get::<_, Option<String>>(15)?,
+                "source_ref": r.get::<_, Option<String>>(16)?,
+                "source_url": r.get::<_, Option<String>>(17)?,
+                "version": r.get::<_, i64>(18)?,
+                "updated_by": r.get::<_, String>(19)?,
+                "created_at": r.get::<_, i64>(20)?,
+                "updated_at": r.get::<_, i64>(21)?,
+                "deleted_at": r.get::<_, Option<i64>>(22)?,
+            }),
+        ))
+    })? {
+        let (pid, val) = row?;
+        if !private_project_ids.contains(&pid) {
+            kb_entries.push(val);
+        }
+    }
+
+    // Public pool capsules (non-private project AND to_user IS NULL; 1-to-1 private capsules go to L2 CEK!)
+    let mut cap_st = db.prepare(
+        "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
+                status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
+                created_at, updated_at, project_id
+         FROM capsules ORDER BY no ASC",
+    )?;
+    let mut public_capsules = Vec::new();
+    let mut public_cap_ids = HashSet::new();
+    for row in cap_st.query_map([], |r| {
+        let to_user: Option<String> = r.get(3)?;
+        let project_id: Option<String> = r.get(17)?;
+        let id: String = r.get(0)?;
+        Ok((
+            id.clone(),
+            to_user.clone(),
+            project_id.clone(),
+            json!({
+                "id": id,
+                "no": r.get::<_, i64>(1)?,
+                "from_user": r.get::<_, String>(2)?,
+                "to_user": to_user,
+                "title": r.get::<_, String>(4)?,
+                "body": r.get::<_, String>(5)?,
+                "project_remote": r.get::<_, Option<String>>(6)?,
+                "task_title": r.get::<_, Option<String>>(7)?,
+                "context_json": r.get::<_, Option<String>>(8)?,
+                "status": r.get::<_, String>(9)?,
+                "source_kind": r.get::<_, String>(10)?,
+                "source_ref": r.get::<_, Option<String>>(11)?,
+                "source_url": r.get::<_, Option<String>>(12)?,
+                "source_meta_json": r.get::<_, Option<String>>(13)?,
+                "claimed_at": r.get::<_, Option<i64>>(14)?,
+                "created_at": r.get::<_, i64>(15)?,
+                "updated_at": r.get::<_, i64>(16)?,
+                "project_id": project_id,
+            }),
+        ))
+    })? {
+        let (id, to_user, pid, val) = row?;
+        let in_private_proj = pid
+            .as_deref()
+            .is_some_and(|p| private_project_ids.contains(p));
+        if !in_private_proj && to_user.is_none() {
+            public_cap_ids.insert(id);
+            public_capsules.push(val);
+        }
+    }
+
+    let mut ce_st = db.prepare(
+        "SELECT id, capsule_id, user_id, kind, body, created_at FROM capsule_events ORDER BY created_at ASC, id ASC",
+    )?;
+    let mut public_capsule_events = Vec::new();
+    for row in ce_st.query_map([], |r| {
+        let cid: String = r.get(1)?;
+        Ok((
+            cid.clone(),
+            json!({
+                "id": r.get::<_, String>(0)?,
+                "capsule_id": cid,
+                "user_id": r.get::<_, String>(2)?,
+                "kind": r.get::<_, String>(3)?,
+                "body": r.get::<_, String>(4)?,
+                "created_at": r.get::<_, i64>(5)?,
+            }),
+        ))
+    })? {
+        let (cid, val) = row?;
+        if public_cap_ids.contains(&cid) {
+            public_capsule_events.push(val);
+        }
+    }
+
+    // Public requirements batches & items
+    let mut rb_st = db.prepare(
+        "SELECT id, project_id, title, source_kind, source_title, source_url, binding_id,
+                created_by, confirmed_at, created_at, updated_at
+         FROM hub_requirement_batches ORDER BY created_at ASC, id ASC",
+    )?;
+    let mut public_req_batches = Vec::new();
+    let mut public_batch_ids = HashSet::new();
+    for row in rb_st.query_map([], |r| {
+        let id: String = r.get(0)?;
+        let pid: String = r.get(1)?;
+        Ok((
+            id.clone(),
+            pid.clone(),
+            json!({
+                "id": id,
+                "project_id": pid,
+                "title": r.get::<_, String>(2)?,
+                "source_kind": r.get::<_, String>(3)?,
+                "source_title": r.get::<_, String>(4)?,
+                "source_url": r.get::<_, Option<String>>(5)?,
+                "binding_id": r.get::<_, Option<String>>(6)?,
+                "created_by": r.get::<_, String>(7)?,
+                "confirmed_at": r.get::<_, i64>(8)?,
+                "created_at": r.get::<_, i64>(9)?,
+                "updated_at": r.get::<_, i64>(10)?,
+            }),
+        ))
+    })? {
+        let (bid, pid, val) = row?;
+        if !private_project_ids.contains(&pid) {
+            public_batch_ids.insert(bid);
+            public_req_batches.push(val);
+        }
+    }
+
+    let mut ri_st = db.prepare(
+        "SELECT id, batch_id, project_id, code, title, description, acceptance_criteria_json,
+                source_quote, source_anchor, suggested_end, suggested_module, priority,
+                dispatch_mode, assignee_user_id, bitable_record_id, bitable_url,
+                bitable_status, bitable_error, capsule_id, capsule_no, created_at, updated_at
+         FROM hub_requirement_items ORDER BY batch_id ASC, code ASC",
+    )?;
+    let mut public_req_items = Vec::new();
+    for row in ri_st.query_map([], |r| {
+        let bid: String = r.get(1)?;
+        Ok((
+            bid.clone(),
+            json!({
+                "id": r.get::<_, String>(0)?,
+                "batch_id": bid,
+                "project_id": r.get::<_, String>(2)?,
+                "code": r.get::<_, String>(3)?,
+                "title": r.get::<_, String>(4)?,
+                "description": r.get::<_, String>(5)?,
+                "acceptance_criteria_json": r.get::<_, String>(6)?,
+                "source_quote": r.get::<_, String>(7)?,
+                "source_anchor": r.get::<_, Option<String>>(8)?,
+                "suggested_end": r.get::<_, String>(9)?,
+                "suggested_module": r.get::<_, String>(10)?,
+                "priority": r.get::<_, String>(11)?,
+                "dispatch_mode": r.get::<_, String>(12)?,
+                "assignee_user_id": r.get::<_, Option<String>>(13)?,
+                "bitable_record_id": r.get::<_, Option<String>>(14)?,
+                "bitable_url": r.get::<_, Option<String>>(15)?,
+                "bitable_status": r.get::<_, String>(16)?,
+                "bitable_error": r.get::<_, Option<String>>(17)?,
+                "capsule_id": r.get::<_, Option<String>>(18)?,
+                "capsule_no": r.get::<_, Option<i64>>(19)?,
+                "created_at": r.get::<_, i64>(20)?,
+                "updated_at": r.get::<_, i64>(21)?,
+            }),
+        ))
+    })? {
+        let (bid, val) = row?;
+        if public_batch_ids.contains(&bid) {
+            public_req_items.push(val);
+        }
+    }
+
+    let mut payload = json!({
+        "kind": "l1_team_public",
+        "team_meta": {
+            "team_id": team_id,
+            "name": team_name,
+            "closed_at": team_closed,
+        },
+        "users": users,
+        "disabled_users": disabled_users,
+        "feishu_member_bindings": feishu_bindings,
+        "projects": public_projects,
+        "project_members": public_members,
+        "kb_entries": kb_entries,
+        "capsules": public_capsules,
+        "capsule_events": public_capsule_events,
+        "requirement_batches": public_req_batches,
+        "requirement_items": public_req_items,
+    });
+    sanitize_l0_excluded_fields(&mut payload);
+    Ok(payload)
+}
+
+/// 导出单个 `private` 项目的完整 L2 载荷（含项目元信息、成员、知识库、胶囊与需求，外部看不到项目名）。
+fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Result<(Vec<String>, Value), ApiError> {
+    let proj = db.query_row(
+        "SELECT id, slug, name, repo_key, sanitized_remote, visibility, archived_at, created_by, created_at, updated_at
+         FROM hub_projects WHERE id=?1",
+        [project_id],
+        |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "slug": r.get::<_, String>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "repo_key": r.get::<_, Option<String>>(3)?,
+                "sanitized_remote": r.get::<_, Option<String>>(4)?,
+                "visibility": r.get::<_, String>(5)?,
+                "archived_at": r.get::<_, Option<i64>>(6)?,
+                "created_by": r.get::<_, String>(7)?,
+                "created_at": r.get::<_, i64>(8)?,
+                "updated_at": r.get::<_, i64>(9)?,
+            }))
+        },
+    )?;
+
+    let mut pm_st = db.prepare(
+        "SELECT project_id, user_id, project_role, added_at
+         FROM hub_project_members WHERE project_id=?1 ORDER BY user_id ASC",
+    )?;
+    let mut member_ids = Vec::new();
+    let mut members = Vec::new();
+    for row in pm_st.query_map([project_id], |r| {
+        let uid: String = r.get(1)?;
+        Ok((
+            uid.clone(),
+            json!({
+                "project_id": r.get::<_, String>(0)?,
+                "user_id": uid,
+                "project_role": r.get::<_, String>(2)?,
+                "added_at": r.get::<_, i64>(3)?,
+            }),
+        ))
+    })? {
+        let (uid, val) = row?;
+        member_ids.push(uid);
+        members.push(val);
+    }
+
+    let mut kb_st = db.prepare(
+        "SELECT e.id, e.scope, e.project_id, e.env_key, e.source_branch, e.path, e.source_kind,
+                e.title, e.category, e.policy, e.is_milestone, e.covers_json, e.tags_json,
+                e.content_sha256, b.content, e.git_commit, e.source_ref, e.source_url,
+                e.version, e.updated_by, e.created_at, e.updated_at, e.deleted_at
+         FROM hub_kb_entries e
+         JOIN hub_kb_blobs b ON b.content_sha256 = e.content_sha256
+         WHERE e.project_id=?1 ORDER BY e.id ASC",
+    )?;
+    let kb_entries: Vec<Value> = kb_st
+        .query_map([project_id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "scope": r.get::<_, String>(1)?,
+                "project_id": r.get::<_, String>(2)?,
+                "env_key": r.get::<_, String>(3)?,
+                "source_branch": r.get::<_, Option<String>>(4)?,
+                "path": r.get::<_, String>(5)?,
+                "source_kind": r.get::<_, String>(6)?,
+                "title": r.get::<_, String>(7)?,
+                "category": r.get::<_, String>(8)?,
+                "policy": r.get::<_, String>(9)?,
+                "is_milestone": r.get::<_, i64>(10)?,
+                "covers_json": r.get::<_, String>(11)?,
+                "tags_json": r.get::<_, String>(12)?,
+                "content_sha256": r.get::<_, String>(13)?,
+                "content": r.get::<_, String>(14)?,
+                "git_commit": r.get::<_, Option<String>>(15)?,
+                "source_ref": r.get::<_, Option<String>>(16)?,
+                "source_url": r.get::<_, Option<String>>(17)?,
+                "version": r.get::<_, i64>(18)?,
+                "updated_by": r.get::<_, String>(19)?,
+                "created_at": r.get::<_, i64>(20)?,
+                "updated_at": r.get::<_, i64>(21)?,
+                "deleted_at": r.get::<_, Option<i64>>(22)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut cap_st = db.prepare(
+        "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
+                status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
+                created_at, updated_at, project_id
+         FROM capsules WHERE project_id=?1 ORDER BY no ASC",
+    )?;
+    let mut capsules = Vec::new();
+    let mut cap_ids = HashSet::new();
+    for row in cap_st.query_map([project_id], |r| {
+        let id: String = r.get(0)?;
+        Ok((
+            id.clone(),
+            json!({
+                "id": id,
+                "no": r.get::<_, i64>(1)?,
+                "from_user": r.get::<_, String>(2)?,
+                "to_user": r.get::<_, Option<String>>(3)?,
+                "title": r.get::<_, String>(4)?,
+                "body": r.get::<_, String>(5)?,
+                "project_remote": r.get::<_, Option<String>>(6)?,
+                "task_title": r.get::<_, Option<String>>(7)?,
+                "context_json": r.get::<_, Option<String>>(8)?,
+                "status": r.get::<_, String>(9)?,
+                "source_kind": r.get::<_, String>(10)?,
+                "source_ref": r.get::<_, Option<String>>(11)?,
+                "source_url": r.get::<_, Option<String>>(12)?,
+                "source_meta_json": r.get::<_, Option<String>>(13)?,
+                "claimed_at": r.get::<_, Option<i64>>(14)?,
+                "created_at": r.get::<_, i64>(15)?,
+                "updated_at": r.get::<_, i64>(16)?,
+                "project_id": r.get::<_, Option<String>>(17)?,
+            }),
+        ))
+    })? {
+        let (id, val) = row?;
+        cap_ids.insert(id);
+        capsules.push(val);
+    }
+
+    let mut ce_st = db.prepare(
+        "SELECT id, capsule_id, user_id, kind, body, created_at FROM capsule_events ORDER BY created_at ASC, id ASC",
+    )?;
+    let mut capsule_events = Vec::new();
+    for row in ce_st.query_map([], |r| {
+        let cid: String = r.get(1)?;
+        Ok((
+            cid.clone(),
+            json!({
+                "id": r.get::<_, String>(0)?,
+                "capsule_id": cid,
+                "user_id": r.get::<_, String>(2)?,
+                "kind": r.get::<_, String>(3)?,
+                "body": r.get::<_, String>(4)?,
+                "created_at": r.get::<_, i64>(5)?,
+            }),
+        ))
+    })? {
+        let (cid, val) = row?;
+        if cap_ids.contains(&cid) {
+            capsule_events.push(val);
+        }
+    }
+
+    let mut payload = json!({
+        "kind": "l2_private_project",
+        "project": proj,
+        "project_members": members,
+        "kb_entries": kb_entries,
+        "capsules": capsules,
+        "capsule_events": capsule_events,
+    });
+    sanitize_l0_excluded_fields(&mut payload);
+    Ok((member_ids, payload))
+}
+
+/// 导出双人定向私密胶囊（非私有项目且 `to_user IS NOT NULL`）至独立 L2 CEK 流。
+fn export_direct_capsules_l2(
+    db: &Connection,
+    private_project_ids: &HashSet<String>,
+) -> Result<Vec<(String, Vec<String>, Value)>, ApiError> {
+    let mut st = db.prepare(
+        "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
+                status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
+                created_at, updated_at, project_id
+         FROM capsules WHERE to_user IS NOT NULL ORDER BY no ASC",
+    )?;
+    let mut out = Vec::new();
+    for row in st.query_map([], |r| {
+        let id: String = r.get(0)?;
+        let from_user: String = r.get(2)?;
+        let to_user: String = r.get(3)?;
+        let project_id: Option<String> = r.get(17)?;
+        Ok((
+            id.clone(),
+            from_user.clone(),
+            to_user.clone(),
+            project_id.clone(),
+            json!({
+                "kind": "l2_direct_capsule",
+                "capsule": {
+                    "id": id,
+                    "no": r.get::<_, i64>(1)?,
+                    "from_user": from_user,
+                    "to_user": to_user,
+                    "title": r.get::<_, String>(4)?,
+                    "body": r.get::<_, String>(5)?,
+                    "project_remote": r.get::<_, Option<String>>(6)?,
+                    "task_title": r.get::<_, Option<String>>(7)?,
+                    "context_json": r.get::<_, Option<String>>(8)?,
+                    "status": r.get::<_, String>(9)?,
+                    "source_kind": r.get::<_, String>(10)?,
+                    "source_ref": r.get::<_, Option<String>>(11)?,
+                    "source_url": r.get::<_, Option<String>>(12)?,
+                    "source_meta_json": r.get::<_, Option<String>>(13)?,
+                    "claimed_at": r.get::<_, Option<i64>>(14)?,
+                    "created_at": r.get::<_, i64>(15)?,
+                    "updated_at": r.get::<_, i64>(16)?,
+                    "project_id": project_id,
+                }
+            }),
+        ))
+    })? {
+        let (cap_id, from_user, to_user, pid, mut val) = row?;
+        if pid.as_deref().is_some_and(|p| private_project_ids.contains(p)) {
+            continue;
+        }
+        // 附带该私密胶囊的回复事件
+        let mut ce_st = db.prepare(
+            "SELECT id, capsule_id, user_id, kind, body, created_at
+             FROM capsule_events WHERE capsule_id=?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let events: Vec<Value> = ce_st
+            .query_map([&cap_id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "capsule_id": r.get::<_, String>(1)?,
+                    "user_id": r.get::<_, String>(2)?,
+                    "kind": r.get::<_, String>(3)?,
+                    "body": r.get::<_, String>(4)?,
+                    "created_at": r.get::<_, i64>(5)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        val["capsule_events"] = Value::Array(events);
+        sanitize_l0_excluded_fields(&mut val);
+        let mut participants = vec![from_user];
+        if !participants.contains(&to_user) {
+            participants.push(to_user);
+        }
+        out.push((cap_id, participants, val));
+    }
+    Ok(out)
+}
+
+/// 内部核心：从当前 Hub SQLite 构建完整三级加密快照并持久化到副本表。
+pub(crate) fn build_and_persist_snapshot(
+    db: &Connection,
+    cipher: &feishu::HubSecretCipher,
+    incoming_vault: Option<SealedHubVault>,
+    override_wrap_pk: Option<&str>,
+) -> Result<FullSnapshotBundle, ApiError> {
+    let mut meta = load_replica_meta(db, cipher)?;
+    if meta.fenced_readonly {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "当前 Hub 已处于防脑裂只读隔离态".into(),
+        ));
+    }
+    let (team_id, _) = projects::load_team_meta(db)?;
+    let now = now_ms();
+
+    // 1. 解析并持久化最新 L3 SealedHubVault
+    let sealed_vault = if let Some(v) = incoming_vault {
+        v.verify_outer_hash()
+            .map_err(|e| bad(&format!("SealedHubVault 外层哈希无效：{e}")))?;
+        if v.team_id != team_id {
+            return Err(bad("SealedHubVault 的 team_id 与当前团队不一致"));
+        }
+        let v_json = serde_json::to_string(&v)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.execute(
+            "INSERT OR REPLACE INTO replica_vaults(vault_seq, team_epoch, recovery_gen, cipher_sha256, vault_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                v.vault_seq as i64,
+                v.team_epoch as i64,
+                v.recovery_gen as i64,
+                v.cipher_sha256,
+                v_json,
+                now
+            ],
+        )?;
+        let next_genesis = if meta.team_genesis_pubkey.is_empty() {
+            v.team_genesis_pubkey_b64.clone()
+        } else {
+            meta.team_genesis_pubkey.clone()
+        };
+        let next_wrap = override_wrap_pk
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(meta.recovery_wrap_pubkey.clone());
+        db.execute(
+            "UPDATE replica_meta SET vault_seq=?1, recovery_gen=?2, team_genesis_pubkey=?3, recovery_wrap_pubkey=?4, updated_at=?5 WHERE id=1",
+            params![v.vault_seq as i64, v.recovery_gen as i64, next_genesis, next_wrap, now],
+        )?;
+        meta = load_replica_meta(db, cipher)?;
+        v
+    } else {
+        let vault_json: String = db
+            .query_row(
+                "SELECT vault_json FROM replica_vaults ORDER BY vault_seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| bad("尚未上传 L3 SealedHubVault，请先由管理员密封飞书与中心密钥"))?;
+        serde_json::from_str(&vault_json)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+
+    let key_directory = load_key_directory(db)?;
+    let active_devices: Vec<&KeyDirectoryEntry> = key_directory
+        .iter()
+        .filter(|d| d.revoked_epoch.is_none())
+        .collect();
+    let mut devices_by_user: HashMap<&str, Vec<&KeyDirectoryEntry>> = HashMap::new();
+    for dev in &active_devices {
+        devices_by_user
+            .entry(dev.user_id.as_str())
+            .or_default()
+            .push(*dev);
+    }
+
+    // 收集所有 private 项目 ID
+    let mut priv_st = db.prepare(
+        "SELECT id FROM hub_projects WHERE visibility='private' ORDER BY id ASC",
+    )?;
+    let private_project_ids_vec: Vec<String> = priv_st
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let private_project_ids: HashSet<String> = private_project_ids_vec.iter().cloned().collect();
+
+    let mut key_envelopes = Vec::new();
+    let mut streams = Vec::new();
+    let mut blobs = Vec::new();
+    let mut stream_tips = BTreeMap::new();
+
+    let wrap_pk_opt = if meta.recovery_wrap_pubkey.is_empty() {
+        None
+    } else {
+        Some(meta.recovery_wrap_pubkey.as_str())
+    };
+
+    // 当前事件总序（无签名事件时以 1 兜底）
+    let latest_event_seq: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(hub_seq), 0) FROM replica_events WHERE quarantined=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    // 2. 构建 L1 公开/团队流（TEK -> 全体活跃成员设备 + recovery_root）
+    let l1_blind = blind_stream_id(&meta.team_salt, "team:public");
+    let l1_payload = export_public_l1_payload(db, &private_project_ids)?;
+    let l1_bytes = serde_json::to_vec(&l1_payload)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut tek = random_key_32().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let l1_blob = EncryptedCasBlob::seal(&tek, l1_blind.as_bytes(), EncTier::Tek, &l1_bytes)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    for dev in &active_devices {
+        let env = WrappedStreamKey::wrap(
+            &team_id,
+            &l1_blind,
+            EncTier::Tek,
+            meta.team_epoch,
+            "device",
+            &dev.device_id,
+            &dev.kex_pubkey_b64,
+            &tek,
+        )
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        key_envelopes.push(env);
+    }
+    if let Some(rwp) = wrap_pk_opt {
+        key_envelopes.push(
+            WrappedStreamKey::wrap(
+                &team_id,
+                &l1_blind,
+                EncTier::Tek,
+                meta.team_epoch,
+                "recovery_root",
+                "recovery_root",
+                rwp,
+                &tek,
+            )
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        );
+    }
+    tek.zeroize();
+
+    let l1_tip_hash = sha256_hex(format!("l1:{}:{}", l1_blob.cipher_sha256, latest_event_seq).as_bytes());
+    let l1_root = compute_merkle_root(&[l1_blob.cipher_sha256.clone()]);
+    stream_tips.insert(
+        l1_blind.clone(),
+        StreamTip {
+            hub_seq: latest_event_seq,
+            tip_event_hash: l1_tip_hash.clone(),
+            state_merkle_root: l1_root,
+        },
+    );
+    streams.push(EncryptedStreamSnapshot {
+        blind_stream_id: l1_blind,
+        enc_tier: EncTier::Tek,
+        stream_epoch: meta.team_epoch,
+        hub_seq: latest_event_seq,
+        tip_event_hash: l1_tip_hash,
+        blob_hashes: vec![l1_blob.cipher_sha256.clone()],
+    });
+    blobs.push(l1_blob);
+
+    // 3. 构建 L2 私有项目流（PEK -> 仅该项目显式成员设备 + recovery_root；未入项成员含 admin 零信封）
+    for proj_id in &private_project_ids_vec {
+        let (member_ids, payload) = export_private_project_l2_payload(db, proj_id)?;
+        let blind = blind_stream_id(&meta.team_salt, &format!("project:{proj_id}"));
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut pek = random_key_32()
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let blob = EncryptedCasBlob::seal(&pek, blind.as_bytes(), EncTier::Pek, &bytes)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        for uid in &member_ids {
+            if let Some(devs) = devices_by_user.get(uid.as_str()) {
+                for dev in devs {
+                    key_envelopes.push(
+                        WrappedStreamKey::wrap(
+                            &team_id,
+                            &blind,
+                            EncTier::Pek,
+                            meta.team_epoch,
+                            "device",
+                            &dev.device_id,
+                            &dev.kex_pubkey_b64,
+                            &pek,
+                        )
+                        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+                    );
+                }
+            }
+        }
+        if let Some(rwp) = wrap_pk_opt {
+            key_envelopes.push(
+                WrappedStreamKey::wrap(
+                    &team_id,
+                    &blind,
+                    EncTier::Pek,
+                    meta.team_epoch,
+                    "recovery_root",
+                    "recovery_root",
+                    rwp,
+                    &pek,
+                )
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            );
+        }
+        pek.zeroize();
+
+        let tip_hash = sha256_hex(format!("l2p:{}:{}", blob.cipher_sha256, latest_event_seq).as_bytes());
+        let root = compute_merkle_root(&[blob.cipher_sha256.clone()]);
+        stream_tips.insert(
+            blind.clone(),
+            StreamTip {
+                hub_seq: latest_event_seq,
+                tip_event_hash: tip_hash.clone(),
+                state_merkle_root: root,
+            },
+        );
+        streams.push(EncryptedStreamSnapshot {
+            blind_stream_id: blind,
+            enc_tier: EncTier::Pek,
+            stream_epoch: meta.team_epoch,
+            hub_seq: latest_event_seq,
+            tip_event_hash: tip_hash,
+            blob_hashes: vec![blob.cipher_sha256.clone()],
+        });
+        blobs.push(blob);
+    }
+
+    // 4. 构建 L2 双人定向私密胶囊流（CEK -> 仅收发双方设备 + recovery_root）
+    for (cap_id, participants, payload) in export_direct_capsules_l2(db, &private_project_ids)? {
+        let blind = blind_stream_id(&meta.team_salt, &format!("capsule:{cap_id}"));
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut cek = random_key_32()
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let blob = EncryptedCasBlob::seal(&cek, blind.as_bytes(), EncTier::Cek, &bytes)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        for uid in &participants {
+            if let Some(devs) = devices_by_user.get(uid.as_str()) {
+                for dev in devs {
+                    key_envelopes.push(
+                        WrappedStreamKey::wrap(
+                            &team_id,
+                            &blind,
+                            EncTier::Cek,
+                            meta.team_epoch,
+                            "device",
+                            &dev.device_id,
+                            &dev.kex_pubkey_b64,
+                            &cek,
+                        )
+                        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+                    );
+                }
+            }
+        }
+        if let Some(rwp) = wrap_pk_opt {
+            key_envelopes.push(
+                WrappedStreamKey::wrap(
+                    &team_id,
+                    &blind,
+                    EncTier::Cek,
+                    meta.team_epoch,
+                    "recovery_root",
+                    "recovery_root",
+                    rwp,
+                    &cek,
+                )
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            );
+        }
+        cek.zeroize();
+
+        let tip_hash = sha256_hex(format!("l2c:{}:{}", blob.cipher_sha256, latest_event_seq).as_bytes());
+        let root = compute_merkle_root(&[blob.cipher_sha256.clone()]);
+        stream_tips.insert(
+            blind.clone(),
+            StreamTip {
+                hub_seq: latest_event_seq,
+                tip_event_hash: tip_hash.clone(),
+                state_merkle_root: root,
+            },
+        );
+        streams.push(EncryptedStreamSnapshot {
+            blind_stream_id: blind,
+            enc_tier: EncTier::Cek,
+            stream_epoch: meta.team_epoch,
+            hub_seq: latest_event_seq,
+            tip_event_hash: tip_hash,
+            blob_hashes: vec![blob.cipher_sha256.clone()],
+        });
+        blobs.push(blob);
+    }
+
+    // 5. 生成并由当前纪元 Hub 实例签名密钥签署 SnapshotBundleManifest
+    let genesis = if meta.team_genesis_pubkey.is_empty() {
+        sealed_vault.team_genesis_pubkey_b64.clone()
+    } else {
+        meta.team_genesis_pubkey.clone()
+    };
+    let manifest = SnapshotBundleManifest::sign_new(
+        team_id.clone(),
+        genesis,
+        meta.team_epoch,
+        meta.recovery_gen,
+        sealed_vault.vault_seq,
+        sealed_vault.cipher_sha256.clone(),
+        stream_tips,
+        now,
+        meta.hub_instance_id.clone(),
+        |d, p| meta.hub_signing_key.sign_domain(d, p),
+    )
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // 6. 持久化加密块、流索引、密钥信封与总清单
+    db.execute("DELETE FROM replica_streams", [])?;
+    db.execute("DELETE FROM replica_key_envelopes", [])?;
+    for blob in &blobs {
+        let tier = serde_json::to_string(&blob.enc_tier).unwrap_or_else(|_| "\"tek\"".into());
+        db.execute(
+            "INSERT OR IGNORE INTO replica_blobs(cipher_sha256, plain_sha256, padded_cipher_len, enc_tier, ciphertext_b64, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                blob.cipher_sha256,
+                blob.plain_sha256,
+                blob.padded_cipher_len as i64,
+                tier,
+                blob.ciphertext_b64,
+                now
+            ],
+        )?;
+    }
+    for env in &key_envelopes {
+        let tier = serde_json::to_string(&env.enc_tier).unwrap_or_else(|_| "\"tek\"".into());
+        let env_json = serde_json::to_string(&env.envelope)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.execute(
+            "INSERT OR REPLACE INTO replica_key_envelopes(stream_id, epoch, recipient_kind, recipient_id, enc_tier, envelope_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                env.stream_id,
+                env.epoch as i64,
+                env.recipient_kind,
+                env.recipient_id,
+                tier,
+                env_json,
+                now
+            ],
+        )?;
+    }
+    for stream in &streams {
+        let tier = serde_json::to_string(&stream.enc_tier).unwrap_or_else(|_| "\"tek\"".into());
+        let hashes_json = serde_json::to_string(&stream.blob_hashes)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.execute(
+            "INSERT INTO replica_streams(blind_stream_id, enc_tier, stream_epoch, hub_seq, tip_event_hash, blob_hashes_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                stream.blind_stream_id,
+                tier,
+                stream.stream_epoch as i64,
+                stream.hub_seq,
+                stream.tip_event_hash,
+                hashes_json,
+                now
+            ],
+        )?;
+    }
+    let manifest_json = serde_json::to_string(&manifest)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    db.execute(
+        "INSERT INTO replica_manifests(team_epoch, vault_seq, manifest_json, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![meta.team_epoch as i64, sealed_vault.vault_seq as i64, manifest_json, now],
+    )?;
+
+    Ok(FullSnapshotBundle {
+        manifest,
+        sealed_vault,
+        key_directory,
+        key_envelopes,
+        streams,
+        blobs,
+    })
+}
+
+/// `POST /api/replica/snapshot/build`：管理员触发生成最新完整三级加密快照。
+pub async fn build_snapshot(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<BuildSnapshotReq>,
+) -> ApiResult {
+    let user = hub.auth(&headers)?;
+    require_admin(&user)?;
+    let db = hub.db();
+    let bundle = build_and_persist_snapshot(
+        &db,
+        &hub.cipher,
+        req.sealed_vault,
+        req.recovery_wrap_pubkey_b64.as_deref(),
+    )?;
+    Ok(Json(json!({
+        "ok": true,
+        "manifest": bundle.manifest,
+        "stream_count": bundle.streams.len(),
+        "blob_count": bundle.blobs.len(),
+        "envelope_count": bundle.key_envelopes.len(),
+    })))
+}
+
+/// `GET /api/replica/snapshot`：任意已认证成员下载完整加密快照包（L1 + L2 盲密文 + L3 SealedHubVault）。
+pub async fn get_snapshot(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let _user = hub.auth(&headers)?;
+    let db = hub.db();
+    let meta = load_replica_meta(&db, &hub.cipher)?;
+
+    let manifest_json: String = db
+        .query_row(
+            "SELECT manifest_json FROM replica_manifests ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "尚未生成完整加密快照".into()))?;
+    let manifest: SnapshotBundleManifest = serde_json::from_str(&manifest_json)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let vault_json: String = db
+        .query_row(
+            "SELECT vault_json FROM replica_vaults WHERE vault_seq=?1",
+            [manifest.vault_seq as i64],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "未找到对应版本的 SealedHubVault".into()))?;
+    let sealed_vault: SealedHubVault = serde_json::from_str(&vault_json)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let key_directory = load_key_directory(&db)?;
+
+    let mut env_st = db.prepare(
+        "SELECT stream_id, enc_tier, epoch, recipient_kind, recipient_id, envelope_json
+         FROM replica_key_envelopes ORDER BY stream_id ASC, epoch ASC, recipient_id ASC",
+    )?;
+    let mut key_envelopes = Vec::new();
+    for row in env_st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)? as u64,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })? {
+        let (stream_id, tier_json, epoch, recipient_kind, recipient_id, env_json) = row?;
+        key_envelopes.push(WrappedStreamKey {
+            stream_id,
+            enc_tier: serde_json::from_str(&tier_json).unwrap_or(EncTier::Tek),
+            epoch,
+            recipient_kind,
+            recipient_id,
+            envelope: serde_json::from_str(&env_json)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        });
+    }
+
+    let mut st_stmt = db.prepare(
+        "SELECT blind_stream_id, enc_tier, stream_epoch, hub_seq, tip_event_hash, blob_hashes_json
+         FROM replica_streams ORDER BY blind_stream_id ASC",
+    )?;
+    let mut streams = Vec::new();
+    let mut needed = std::collections::BTreeSet::new();
+    for row in st_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)? as u64,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })? {
+        let (blind_stream_id, tier_json, stream_epoch, hub_seq, tip_event_hash, hashes_json) = row?;
+        let blob_hashes: Vec<String> = serde_json::from_str(&hashes_json)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        for h in &blob_hashes {
+            needed.insert(h.clone());
+        }
+        streams.push(EncryptedStreamSnapshot {
+            blind_stream_id,
+            enc_tier: serde_json::from_str(&tier_json).unwrap_or(EncTier::Tek),
+            stream_epoch,
+            hub_seq,
+            tip_event_hash,
+            blob_hashes,
+        });
+    }
+
+    let mut blobs = Vec::with_capacity(needed.len());
+    for h in needed {
+        let row = db.query_row(
+            "SELECT plain_sha256, cipher_sha256, padded_cipher_len, enc_tier, ciphertext_b64
+             FROM replica_blobs WHERE cipher_sha256=?1",
+            [&h],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? as usize,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )?;
+        blobs.push(EncryptedCasBlob {
+            plain_sha256: row.0,
+            cipher_sha256: row.1,
+            padded_cipher_len: row.2,
+            enc_tier: serde_json::from_str(&row.3).unwrap_or(EncTier::Tek),
+            ciphertext_b64: row.4,
+        });
+    }
+
+    let bundle = FullSnapshotBundle {
+        manifest,
+        sealed_vault,
+        key_directory,
+        key_envelopes,
+        streams,
+        blobs,
+    };
+
+    Ok(Json(json!({
+        "hub_instance_id": meta.hub_instance_id,
+        "hub_signing_pubkey_b64": meta.hub_signing_pubkey_b64,
+        "bundle": bundle,
+    })))
+}
+
+#[derive(Serialize)]
+#[allow(dead_code)]
+pub(crate) struct ReplicaHealthMeta {
+    pub team_epoch: u64,
+    pub recovery_gen: u64,
+    pub vault_seq: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devpulse_core::crypto::DeviceKeyPair;
+    use devpulse_core::replica::{HubVaultInnerPayload, LocalReplicaStore};
+
+    async fn spawn_test_hub(hub: Hub) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = crate::app(hub);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn call_json(
+        base: &str,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let client = reqwest::Client::new();
+        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let mut req = client.request(m, format!("{base}{uri}"));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.unwrap();
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+        let val = resp.json::<Value>().await.unwrap_or(json!({}));
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn hub_r0_three_tier_snapshot_build_distribute_and_verify() {
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let (app, _srv) = spawn_test_hub(hub.clone()).await;
+
+        // 1. Setup Admin, invite Dev2 and PM1
+        let (st, admin_res) = call_json(
+            &app,
+            "POST",
+            "/api/setup",
+            None,
+            Some(json!({
+                "username": "admin_r0",
+                "display_name": "Admin",
+                "password": "fake_password_admin_01",
+                "team_name": "R0 Team"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{admin_res}");
+        let admin_tok = admin_res["token"].as_str().unwrap().to_string();
+        let admin_id = admin_res["user"]["id"].as_str().unwrap().to_string();
+        let team_id = admin_res["team_id"].as_str().unwrap().to_string();
+
+        let (st, inv) = call_json(
+            &app,
+            "POST",
+            "/api/invites",
+            Some(&admin_tok),
+            Some(json!({"role": "member", "max_uses": 5, "ttl_hours": 24})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{inv}");
+        let code = inv["invite"]["code"].as_str().unwrap().to_string();
+
+        let (st, dev2_res) = call_json(
+            &app,
+            "POST",
+            "/api/register",
+            None,
+            Some(json!({"invite_code": code, "username": "dev2_r0", "display_name": "Dev2", "password": "fake_password_dev2_01"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{dev2_res}");
+        let dev2_tok = dev2_res["token"].as_str().unwrap().to_string();
+        let dev2_id = dev2_res["user"]["id"].as_str().unwrap().to_string();
+
+        let (st, pm1_res) = call_json(
+            &app,
+            "POST",
+            "/api/register",
+            None,
+            Some(json!({"invite_code": code, "username": "pm1_r0", "display_name": "PM1", "password": "fake_password_pm1_01"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pm1_res}");
+        let pm1_tok = pm1_res["token"].as_str().unwrap().to_string();
+
+        // 2. Register device keys
+        let admin_kp = DeviceKeyPair::generate().unwrap();
+        let dev2_kp = DeviceKeyPair::generate().unwrap();
+        let pm1_kp = DeviceKeyPair::generate().unwrap();
+        let recovery_kp = DeviceKeyPair::generate().unwrap();
+
+        let (st, reg_a) = call_json(
+            &app,
+            "POST",
+            "/api/replica/devices/register",
+            Some(&admin_tok),
+            Some(json!({
+                "device_id": "dev_admin_r0",
+                "signing_pubkey_b64": admin_kp.signing_pubkey_b64(),
+                "kex_pubkey_b64": admin_kp.kex_pubkey_b64(),
+                "team_genesis_pubkey_b64": admin_kp.signing_pubkey_b64(),
+                "recovery_wrap_pubkey_b64": recovery_kp.kex_pubkey_b64()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{reg_a}");
+        let hub_inst_id = reg_a["hub_instance_id"].as_str().unwrap().to_string();
+        let hub_sign_pk = reg_a["hub_signing_pubkey_b64"].as_str().unwrap().to_string();
+
+        for (tok, did, kp) in [
+            (&dev2_tok, "dev_dev2_r0", &dev2_kp),
+            (&pm1_tok, "dev_pm1_r0", &pm1_kp),
+        ] {
+            let (st, _) = call_json(
+                &app,
+                "POST",
+                "/api/replica/devices/register",
+                Some(tok),
+                Some(json!({
+                    "device_id": did,
+                    "signing_pubkey_b64": kp.signing_pubkey_b64(),
+                    "kex_pubkey_b64": kp.kex_pubkey_b64(),
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+
+        // 3. Create open project + private project (Dev2 only!) + fake Feishu config
+        let (st, open_p) = call_json(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(&admin_tok),
+            Some(json!({"name": "proj-open", "visibility": "team"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{open_p}");
+        let open_pid = open_p["project"]["id"].as_str().unwrap().to_string();
+
+        let (st, priv_p) = call_json(
+            &app,
+            "POST",
+            "/api/projects",
+            Some(&admin_tok),
+            Some(json!({"name": "proj-priv-secret", "visibility": "private"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{priv_p}");
+        let priv_pid = priv_p["project"]["id"].as_str().unwrap().to_string();
+
+        // Add Dev2 to priv_p and remove Admin so ONLY Dev2 is member of priv_p
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            &format!("/api/projects/{priv_pid}/members"),
+            Some(&admin_tok),
+            Some(json!({"user_id": dev2_id, "project_role": "maintainer"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call_json(
+            &app,
+            "DELETE",
+            &format!("/api/projects/{priv_pid}/members/{admin_id}"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Write KB entry to open project & private project
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            "/api/kb/entries",
+            Some(&admin_tok),
+            Some(json!({
+                "scope": "project",
+                "project_id": open_pid,
+                "path": "guide.md",
+                "title": "Open Guide",
+                "content": "OPEN_GUIDE_CONTENT_R0"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            "/api/kb/entries",
+            Some(&dev2_tok),
+            Some(json!({
+                "scope": "project",
+                "project_id": priv_pid,
+                "path": "secret.md",
+                "title": "Secret Doc",
+                "content": "DEV2_PRIVATE_SECRET_CONTENT_R0"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Seal L3 vault with fake Feishu credentials
+        let vault_payload = HubVaultInnerPayload {
+            v: 1,
+            team_id: team_id.clone(),
+            team_epoch: 1,
+            recovery_gen: 1,
+            vault_seq: 1,
+            feishu: HubFeishuVaultSecrets {
+                app_id: "cli_fake_r0_app".into(),
+                app_secret: Some("fake_feishu_secret_r0_only".into()),
+                verification_token: Some("fake_verify_r0".into()),
+                encrypt_key: Some("fake_enc_r0".into()),
+                ws_enabled: true,
+                brand: "feishu".into(),
+            },
+            hub_secret_key_b64: b64_encode(&hub.cipher.export_master_key()),
+            team_authority_recovery_sk_b64: b64_encode(&[0x55u8; 32]),
+            prev_hub_signing_pubkey_b64: hub_sign_pk.clone(),
+            updated_by_user_id: admin_id.clone(),
+            updated_by_device_id: "dev_admin_r0".into(),
+            updated_at_ms: now_ms(),
+        };
+        let sealed_vault = SealedHubVault::seal(
+            &vault_payload,
+            &admin_kp.signing_pubkey_b64(),
+            &admin_kp,
+            Some(&recovery_kp.kex_pubkey_b64()),
+            None,
+        )
+        .unwrap();
+
+        let (st, build_res) = call_json(
+            &app,
+            "POST",
+            "/api/replica/snapshot/build",
+            Some(&admin_tok),
+            Some(json!({
+                "sealed_vault": sealed_vault,
+                "recovery_wrap_pubkey_b64": recovery_kp.kex_pubkey_b64()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{build_res}");
+        assert_eq!(build_res["stream_count"], 2);
+
+        // 4. PM1 downloads full snapshot and ingests into LocalReplicaStore
+        let (st, snap_res) = call_json(&app, "GET", "/api/replica/snapshot", Some(&pm1_tok), None).await;
+        assert_eq!(st, StatusCode::OK, "{snap_res}");
+        let bundle: FullSnapshotBundle = serde_json::from_value(snap_res["bundle"].clone()).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("dp_hub_r0_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut pm1_store = LocalReplicaStore::open(&tmp, &team_id).unwrap();
+
+        let mut manifest_signers = HashMap::new();
+        manifest_signers.insert(hub_inst_id, hub_sign_pk);
+        let mut admin_pks = HashMap::new();
+        admin_pks.insert("dev_admin_r0".to_string(), admin_kp.signing_pubkey_b64());
+
+        let rep = pm1_store
+            .ingest_snapshot_bundle(&bundle, &manifest_signers, &admin_pks)
+            .unwrap();
+        assert!(rep.layer1_manifest_ok && rep.layer2_vault_outer_ok && rep.layer3_cas_merkle_ok);
+
+        // Forensic check on PM1's disk: 0 plaintext, 0 password_hash, 0 private project name, 0 Feishu secret!
+        for (p, bytes) in pm1_store.collect_all_disk_files().unwrap() {
+            let txt = String::from_utf8_lossy(&bytes);
+            assert!(!txt.contains("DEV2_PRIVATE_SECRET_CONTENT_R0"), "leak in {}", p.display());
+            assert!(!txt.contains("proj-priv-secret"), "leak in {}", p.display());
+            assert!(!txt.contains("fake_feishu_secret_r0_only"), "leak in {}", p.display());
+            assert!(!txt.contains("password_hash"), "leak in {}", p.display());
+            assert!(!txt.contains("$argon2"), "leak in {}", p.display());
+        }
+
+        // PM1 decrypts L1 stream in memory (contains Open Guide, NO password_hash), CANNOT decrypt L2 stream!
+        let mut decrypted_l1 = 0;
+        let mut denied_l2 = 0;
+        for s in &bundle.streams {
+            match pm1_store.decrypt_stream_in_memory(&s.blind_stream_id, "dev_pm1_r0", &pm1_kp) {
+                Ok(pts) => {
+                    decrypted_l1 += 1;
+                    let text = String::from_utf8(pts[0].clone()).unwrap();
+                    assert!(text.contains("OPEN_GUIDE_CONTENT_R0"));
+                    assert!(!text.contains("password_hash"));
+                    assert!(!text.contains("DEV2_PRIVATE_SECRET_CONTENT_R0"));
+                }
+                Err(_) => denied_l2 += 1,
+            }
+        }
+        assert_eq!(decrypted_l1, 1);
+        assert_eq!(denied_l2, 1);
+
+        // Dev2 CAN decrypt the L2 private stream from PM1's exported snapshot!
+        let mut dev2_priv_ok = 0;
+        for s in &bundle.streams {
+            if let Ok(pts) = pm1_store.decrypt_stream_in_memory(&s.blind_stream_id, "dev_dev2_r0", &dev2_kp) {
+                let text = String::from_utf8(pts[0].clone()).unwrap();
+                if text.contains("DEV2_PRIVATE_SECRET_CONTENT_R0") {
+                    dev2_priv_ok += 1;
+                }
+            }
+        }
+        assert_eq!(dev2_priv_ok, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

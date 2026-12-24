@@ -287,7 +287,9 @@ impl fmt::Debug for MasterKey {
 /// Hub 数据库敏感字段加密器（Encrypt-then-MAC：SHA-256 CTR + HMAC-SHA256）。
 #[derive(Clone)]
 pub struct HubSecretCipher {
-    master: Arc<MasterKey>,
+    master: Arc<std::sync::RwLock<MasterKey>>,
+    #[allow(dead_code)]
+    key_path: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -307,7 +309,10 @@ impl HubSecretCipher {
         if raw_str.is_empty() || raw_str == ":memory:" {
             let mut key = [0u8; 32];
             getrandom::fill(&mut key).map_err(|e| format!("生成 Hub 主密钥失败：{e}"))?;
-            return Ok(Self { master: Arc::new(MasterKey(key)) });
+            return Ok(Self {
+                master: Arc::new(std::sync::RwLock::new(MasterKey(key))),
+                key_path: None,
+            });
         }
         let dir = db_path
             .parent()
@@ -336,7 +341,31 @@ impl HubSecretCipher {
             encoded.zeroize();
             buf
         };
-        Ok(Self { master: Arc::new(MasterKey(key)) })
+        Ok(Self {
+            master: Arc::new(std::sync::RwLock::new(MasterKey(key))),
+            key_path: Some(key_path),
+        })
+    }
+
+    pub(crate) fn export_master_key(&self) -> [u8; 32] {
+        self.master.read().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// 灾备重建时原子替换 `.hub-secret.key` 与内存主密钥（零重启即可无缝恢复既有飞书密文）。
+    #[allow(dead_code)]
+    pub(crate) fn replace_master_key(&self, new_key: [u8; 32]) -> Result<(), String> {
+        if let Some(ref key_path) = self.key_path {
+            if let Some(parent) = key_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("创建密钥目录失败：{e}"))?;
+            }
+            let mut encoded = base64::engine::general_purpose::STANDARD.encode(new_key);
+            write_private(key_path, encoded.as_bytes())?;
+            encoded.zeroize();
+        }
+        let mut guard = self.master.write().unwrap_or_else(|e| e.into_inner());
+        guard.0.zeroize();
+        guard.0.copy_from_slice(&new_key);
+        Ok(())
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -353,7 +382,10 @@ impl HubSecretCipher {
     pub fn encrypt(&self, field: &str, plaintext: &str) -> Result<String, String> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| format!("生成随机数失败：{e}"))?;
-        let (mut enc_key, mut mac_key) = derive_subkeys(&self.master.0, field);
+        let (mut enc_key, mut mac_key) = {
+            let m = self.master.read().unwrap_or_else(|e| e.into_inner());
+            derive_subkeys(&m.0, field)
+        };
         let ct = xor_keystream(&enc_key, &nonce, plaintext.as_bytes());
         enc_key.zeroize();
         let mac = compute_mac(&mac_key, 1, field, &nonce, &ct);
@@ -385,7 +417,10 @@ impl HubSecretCipher {
         if nonce.len() != 16 || mac.len() != 32 {
             return Err("Hub 飞书密文校验字段长度异常".into());
         }
-        let (mut enc_key, mut mac_key) = derive_subkeys(&self.master.0, field);
+        let (mut enc_key, mut mac_key) = {
+            let m = self.master.read().unwrap_or_else(|e| e.into_inner());
+            derive_subkeys(&m.0, field)
+        };
         let expected = compute_mac(&mac_key, env.v, field, &nonce, &ct);
         let mac_ok = bool::from(expected.ct_eq(mac.as_slice()));
         mac_key.zeroize();
