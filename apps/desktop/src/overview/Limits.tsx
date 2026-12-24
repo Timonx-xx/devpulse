@@ -1,3 +1,4 @@
+import { AgentMark } from "../components/AgentMark";
 import { useEffect, useRef, useState } from "react";
 import { api, errText, timeAgo, type AgentQuotaCard, type AgentQuotaWindow } from "../api";
 import { Icon } from "../components/Icon";
@@ -74,27 +75,6 @@ function formatPlan(plan: string | null): string | null {
   if (!plan) return null;
   const key = plan.toLowerCase();
   return PLAN[key] ?? plan.charAt(0).toUpperCase() + plan.slice(1);
-}
-
-/** DevPulse 原创几何徽标（按 Agent 区分底色与字母，不复用第三方素材）。 */
-function AgentMonogram({ agent, name }: { agent: string; name: string }) {
-  const palette: Record<string, { bg: string; fg: string; abbr: string }> = {
-    codex: { bg: "var(--lim-bg-codex)", fg: "var(--lim-fg-codex)", abbr: "CX" },
-    antigravity: { bg: "var(--lim-bg-agy)", fg: "var(--lim-fg-agy)", abbr: "AG" },
-    claude: { bg: "var(--lim-bg-claude)", fg: "var(--lim-fg-claude)", abbr: "CL" },
-    gemini: { bg: "var(--lim-bg-gemini)", fg: "var(--lim-fg-gemini)", abbr: "GM" },
-    grok: { bg: "var(--lim-bg-grok)", fg: "var(--lim-fg-grok)", abbr: "GK" },
-  };
-  const item = palette[agent] ?? {
-    bg: "var(--fill2)",
-    fg: "var(--l1)",
-    abbr: (name || agent).slice(0, 2).toUpperCase(),
-  };
-  return (
-    <span className="lim-logo" style={{ background: item.bg, color: item.fg }} aria-hidden="true">
-      {item.abbr}
-    </span>
-  );
 }
 
 /** 多 Agent 实时额度窗口；停留在本页时每分钟刷新，执行中收到额度变化通知也会节流刷新。 */
@@ -234,7 +214,7 @@ function QuotaCard({
   return (
     <div className="ov-card lim" role="group" aria-label={c.name}>
       <div className="lim-id">
-        <AgentMonogram agent={c.agent} name={c.name} />
+        <AgentMark engine={c.agent} />
         <div className="lim-tx">
           <b>{c.name}</b>
           {showReported && <small>本机上报 · {timeAgo(c.observed_at!)}</small>}

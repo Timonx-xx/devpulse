@@ -27,11 +27,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Additional unmodified SVGs under Apache-2.0
+Additional SVGs under Apache-2.0
 auggie.svg and factory-droid.svg from Agent Client Protocol Registry
 https://github.com/agentclientprotocol/registry/tree/main/auggie
 https://github.com/agentclientprotocol/registry/tree/main/factory-droid
-aider.svg from Aider
+aider.svg from Aider (square crop using the favicon glyph, glow removed)
 https://github.com/Aider-AI/aider/blob/main/aider/website/assets/logo.svg
 
                                  Apache License

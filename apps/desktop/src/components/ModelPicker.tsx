@@ -1,3 +1,4 @@
+import { AgentMark } from "./AgentMark";
 import { useEffect, useRef, useState } from "react";
 import { agentDisplayName } from "../agent";
 import { api, errText, type AgentConfig, type ModelInfo } from "../api";
@@ -187,7 +188,7 @@ export function AgentPicker({
           setOpen(true);
         }}
       >
-        <Icon name="spark" size={13} />
+        <AgentMark engine={value} />
         <span className="select-v">{label}</span>
         <Icon name="chevronDown" size={12} className="select-c" />
       </button>
@@ -218,6 +219,7 @@ export function AgentPicker({
               }}
             >
               <Icon name="check" className={a.id === value ? "" : "invisible"} />
+              <AgentMark engine={a.id} />
               <span>
                 {a.name}
                 <small>
@@ -235,6 +237,7 @@ export function AgentPicker({
               onClick={() => setOpen(false)}
             >
               <Icon name="check" />
+              <AgentMark engine={value} />
               <span>
                 {label}
                 <small>当前会话 Agent（已停用）</small>

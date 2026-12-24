@@ -1,3 +1,4 @@
+import { AgentMark } from "../components/AgentMark";
 import { CommandBody, outputPreview } from "../components/CodeBlock";
 import { SessionSummary } from "../components/SessionSummary";
 import { SessionInfo } from "../components/SessionInfo";
@@ -203,7 +204,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           {task.title}
         </div>
         <div className="crumb">
-          <span>{agentDisplayName(session.engine, agents)}</span>
+          <span><AgentMark engine={session.engine} />{agentDisplayName(session.engine, agents)}</span>
           <i />
           {task.scratch ? "临时会话" : project?.name ?? "独立任务"}
           {session.branch && <><i /><code>{session.branch}</code></>}
