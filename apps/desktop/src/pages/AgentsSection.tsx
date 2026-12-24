@@ -1,3 +1,4 @@
+import { AgentMark } from "../components/AgentMark";
 import { useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -201,6 +202,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                   setEditingId(null);
                 }}>
                   <Icon name="chevron" size={13} />
+                  <AgentMark engine={item.id} />
                   <span className="agent-identity">
                     <b>{item.name}</b>
                     <span>{item.vendor || "自定义"}</span>

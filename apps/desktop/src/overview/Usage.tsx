@@ -1,3 +1,4 @@
+import { AgentMark } from "../components/AgentMark";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentDisplayName } from "../agent";
 import { api, errText, type AgentConfig, type ProjectView, type TurnActivity } from "../api";
@@ -599,6 +600,7 @@ export function Usage({ projects, agents, devices, localId, state, onChange }: U
               onClick={() => { setFilter({ agent: c.id }); setOpenMenu(null); }}
             >
               <Icon name="check" className={filter.agent === c.id ? "" : "invisible"} />
+              <AgentMark engine={c.id} />
               <span className="us-mitem-t">
                 <b>{agentDisplayName(c.id, agents)}</b>
                 <small>{countHint(c.tasks, c.tokens)}</small>

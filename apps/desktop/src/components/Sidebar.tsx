@@ -1,5 +1,6 @@
+import { AgentMark } from "./AgentMark";
 import { sourceOf } from "../taskSource";
-import { AgentMark, ProjectDot, SourceMark } from "./SessionInfo";
+import { ProjectDot, SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";

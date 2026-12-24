@@ -1,5 +1,6 @@
+import { AgentMark } from "./AgentMark";
 import { sourceOf } from "../taskSource";
-import { AgentMark, ProjectDot, SourceMark } from "./SessionInfo";
+import { ProjectDot, SourceMark } from "./SessionInfo";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { agentOf } from "../agent";

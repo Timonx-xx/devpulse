@@ -1,3 +1,4 @@
+import { AgentMark } from "./AgentMark";
 import type { TaskDetail, TaskSource } from "../api";
 import { agentDisplayName } from "../agent";
 import { useStore } from "../store";
@@ -5,12 +6,6 @@ import { sourceLabels, taskSource } from "../taskSource";
 import { clock, useNow } from "../time";
 import { Avatar, STATUS_TEXT } from "./Status";
 import { Icon } from "./Icon";
-
-export function AgentMark({ engine }: { engine?: string }) {
-  if (!engine) return null;
-  const glyph: Record<string, string> = { codex: "Cx", claude: "Cl", antigravity: "A", grok: "G", opencode: "Oc" };
-  return <span aria-hidden="true" className="agent-mark" data-engine={engine}>{glyph[engine] ?? engine.slice(0, 1).toUpperCase()}</span>;
-}
 
 export function ProjectDot({ id }: { id: string | null }) {
   if (!id) return null;

@@ -1,6 +1,7 @@
+import { AgentMark } from "../components/AgentMark";
 import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
-import { AgentMark, ProjectDot } from "../components/SessionInfo";
+import { ProjectDot } from "../components/SessionInfo";
 import { api, onHubEvent, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief, type TeamActivityItem } from "../api";
 import { actions, activeTeamOf, onPulse, scopedProjectsOf, scopedTasksOf, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";

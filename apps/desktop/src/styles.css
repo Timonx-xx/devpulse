@@ -34,11 +34,6 @@
   --g6: var(--series-6);
   --g7: var(--series-7);
   --g8: var(--series-8);
-  --lim-fg-codex: var(--agent-codex); --lim-bg-codex: color-mix(in srgb,var(--agent-codex) 12%,transparent);
-  --lim-fg-claude: var(--agent-claude); --lim-bg-claude: color-mix(in srgb,var(--agent-claude) 12%,transparent);
-  --lim-fg-agy: var(--agent-agy); --lim-bg-agy: color-mix(in srgb,var(--agent-agy) 12%,transparent);
-  --lim-fg-gemini: var(--positive); --lim-bg-gemini: color-mix(in srgb,var(--positive) 12%,transparent);
-  --lim-fg-grok: var(--agent-grok); --lim-bg-grok: color-mix(in srgb,var(--agent-grok) 12%,transparent);
   --shadow: 0 0 0 1px var(--stroke), 0 5px 16px rgba(11,21,39,.09);
   --sheet: var(--shadow); --lift: var(--btn-ring); --lift-f: var(--ring);
   --nt-bg: linear-gradient(165deg,var(--canvas) 46%,var(--surface));
@@ -501,7 +496,6 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .lim-bar-hint { font-size: 12px; color: var(--l2); }
 .lim { display: flex; flex-wrap: wrap; align-items: center; gap: 20px 36px; padding: 20px 22px; }
 .lim-id { flex: 0 0 220px; display: flex; gap: 12px; align-items: flex-start; min-width: 0; }
-.lim-logo { flex: none; width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; font-size: 13px; font-weight: 700; letter-spacing: -.02em; }
 .lim-tx { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
 .lim-tx b { font-size: 16px; font-weight: 700; line-height: 1.25; white-space: nowrap; }
 .lim-tx small { font-size: 11.5px; color: var(--l2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; margin-top: 2px; }
@@ -1579,15 +1573,17 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .source-person { display: flex; gap: 5px; justify-content: flex-end; align-items: center; margin-top: 4px; }
 .source-person .avatar { width: 20px; height: 20px; font-size: 11px; }
 .agent-mark, .source-mark, .project-dot { display: inline-grid; place-items: center; margin-right: 5px; vertical-align: middle; }
-.agent-mark { width: 18px; height: 16px; border-radius: 5px; font: 650 10px var(--font); color: var(--accent-fg); background: color-mix(in srgb,currentColor 11%,transparent); }
+.agent-mark { --mark-size: 16px; flex: none; width: var(--mark-size); height: var(--mark-size); color: var(--ink); }
+.agent-mark > * { display: block; width: 100%; height: 100%; object-fit: contain; }
+.agent-mark > span { background: currentColor; mask: center / contain no-repeat; }
+:root[data-theme="dark"] .agent-mark:is([data-engine="qwen"], [data-engine="deepseek"]) img { filter: contrast(.52) brightness(1.8); }
+.route-node .agent-mark, .select.agent .agent-mark { --mark-size: 14px; }
+.agent-summary .agent-mark, .lrow > .agent-mark { --mark-size: 22px; }
+.lim-id .agent-mark { --mark-size: 32px; }
+:is(.agent-summary, .lrow, .lim-id, .select.agent, .menu) .agent-mark { margin-right: 0; }
 .source-mark[data-source=requirement] { color: var(--warn); }
 [data-state="已完成"] { color: var(--ok); }
 .source-mark[data-source=capsule] { color: var(--g4); }
-.agent-mark[data-engine="codex"] { color: var(--agent-codex); }
-.agent-mark[data-engine="claude"] { color: var(--agent-claude); }
-.agent-mark[data-engine="antigravity"] { color: var(--agent-agy); }
-.agent-mark[data-engine="grok"] { color: var(--agent-grok); }
-.agent-mark[data-engine="opencode"] { color: var(--agent-opencode); }
 .project-dot { width: 7px; height: 7px; border-radius: 50%; }
 .source-mark[data-source=feishu], [data-state="进行中"] { color: var(--accent-fg); }
 [data-state="执行失败"] { color: var(--danger); }
@@ -1661,7 +1657,6 @@ button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--ac
 .route-hub .icon, .route-hub strong { color: var(--accent-fg); }
 .route-hub b { margin: 6px 0; font-size: 14px; }
 .route-hub small { margin: 5px 0 9px; }
-.lrow > .agent-mark { width: 28px; height: 26px; font-size: 12px; }
 @media (max-width: 700px) { .route-map { padding: 12px; overflow-x: auto; } .routes { min-width: 550px; } }
 
 /* 选中、提示和任务进度共用颜色，保留文字与图形提示。 */
@@ -1669,7 +1664,6 @@ button.route-node:hover, .route-node[aria-pressed=true] { border-color: var(--ac
 .side .row.sel { box-shadow: inset 2px 0 var(--accent-fg); }
 .side .sec-h { color: var(--secondary); }
 .side .row-s { line-height: 19px; }
-.side .row-s .agent-mark { width: 16px; height: 14px; font-size: 9px; }
 .side .row-s .project-dot { width: 6px; height: 6px; }
 .side .nav .icon, .kb-gh .icon { color: var(--secondary); }
 .side .nav.sel .icon, .kb-h .icon { color: var(--accent-fg); }

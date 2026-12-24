@@ -18,8 +18,6 @@
   --editor: #101723;
 }
 :root {
-  --agent-codex: var(--information); --agent-claude: var(--apricot); --agent-agy: var(--violet);
-  --agent-grok: var(--ink); --agent-opencode: var(--aqua);
   --syntax-keyword: var(--violet); --syntax-string: var(--positive); --syntax-call: var(--information);
   --syntax-number: var(--apricot); --syntax-comment: var(--quiet);
   --series-1: var(--primary-text); --series-2: var(--positive); --series-3: var(--caution);

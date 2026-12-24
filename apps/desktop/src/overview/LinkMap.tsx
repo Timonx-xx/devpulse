@@ -1,7 +1,8 @@
+import { AgentMark } from "../components/AgentMark";
 import type { HubState, ProjectView, SyncStatus, Task, TaskBrief, TaskSource } from "../api";
 import { actions } from "../store";
 import { Icon } from "../components/Icon";
-import { AgentMark, ProjectDot, SourceMark } from "../components/SessionInfo";
+import { ProjectDot, SourceMark } from "../components/SessionInfo";
 import { sourceLabels, sourceOf } from "../taskSource";
 import { needsConfirmation } from "../taskGroups";
 import { agentDisplayName } from "../agent";
