@@ -6,6 +6,8 @@
 //! - [`store`]：本机 `team-replicas/<team_id>/` 零明文加密副本库、内存按需解密与密码学粉碎。
 
 pub mod envelope;
+pub mod events;
+pub mod merge;
 pub mod recovery;
 pub mod store;
 
@@ -14,6 +16,15 @@ pub use envelope::{
     KeyDirectoryEntry, SealedHubVault, SnapshotBundleManifest, StreamTip, VaultKeyEnvelope,
     VaultKeyEnvelopeKind, VerificationReport, WrappedStreamKey, build_vault_aad,
     sanitize_l0_excluded_fields, verify_snapshot_bundle,
+};
+pub use events::{
+    EventBlobRef, EventHeader, EventSigner, EventSignerKind, HUB_BRIDGE_ALLOWED_ENTITY_KINDS,
+    HubReceipt, ReplicaSyncState, SignedReplicaEvent, enforce_hub_bridge_scope,
+};
+pub use merge::{
+    CapsuleAliasTable, CapsuleClaimAttempt, CapsuleClaimConvergence, DagMergeResult,
+    MergeNoteFloor, QuarantinedEvent, create_dag_merge_anchor, merge_manual_kb_doc_lca,
+    merge_signed_event_dag, resolve_concurrent_capsule_claims,
 };
 pub use recovery::{
     ARGON2_PROD_M_KIB, ARGON2_PROD_P_COST, ARGON2_PROD_T_COST, OffboardingChecklist, RebindInvite,

@@ -43,6 +43,12 @@ pub enum BroadcastSignal {
     },
     /// 吊销令牌 / 停用 / 注销 / 关闭团队时主动踢断对应连接。
     Disconnect { user_id: Option<String> },
+    /// 盲化副本增量同步通告（仅含盲化哈希与序号，0 业务字段，供全员后台同步完整加密快照）。
+    ReplicaStreamUpdated {
+        blind_stream_id: String,
+        hub_seq: i64,
+        head_hash: String,
+    },
 }
 
 #[derive(Clone)]
@@ -120,6 +126,19 @@ impl StreamBus {
 
     pub fn disconnect_all(&self) {
         let _ = self.tx.send(BroadcastSignal::Disconnect { user_id: None });
+    }
+
+    pub fn notify_replica_stream_updated(
+        &self,
+        blind_stream_id: String,
+        hub_seq: i64,
+        head_hash: String,
+    ) {
+        let _ = self.tx.send(BroadcastSignal::ReplicaStreamUpdated {
+            blind_stream_id,
+            hub_seq,
+            head_hash,
+        });
     }
 }
 
@@ -408,6 +427,25 @@ pub async fn sse_stream(
                         }
                         Ok(BroadcastSignal::Disconnect { user_id }) => {
                             if user_id.is_none() || user_id.as_deref() == Some(uid.as_str()) {
+                                break;
+                            }
+                        }
+                        Ok(BroadcastSignal::ReplicaStreamUpdated { blind_stream_id, hub_seq, head_hash }) => {
+                            let still_ok = {
+                                let db = hub_bg.db();
+                                token_still_active(&db, &token_hash, &uid)
+                            };
+                            if !still_ok {
+                                break;
+                            }
+                            let ev = Event::default()
+                                .event("replica.stream_updated")
+                                .data(json!({
+                                    "blind_stream_id": blind_stream_id,
+                                    "hub_seq": hub_seq,
+                                    "head_hash": head_hash,
+                                }).to_string());
+                            if tx.send(Ok(ev)).await.is_err() {
                                 break;
                             }
                         }

@@ -614,6 +614,86 @@ impl LocalReplicaStore {
         Ok(out)
     }
 
+    /// 离线降级期将本地签名的事件写入 `pending_signed_outbox` 等待重连补推。
+    pub fn enqueue_offline_event(
+        &self,
+        event: &crate::replica::SignedReplicaEvent,
+    ) -> Result<(), ReplicaStoreError> {
+        let json = serde_json::to_string(event)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pending_signed_outbox(event_hash, stream_id, created_at, event_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![event.event_hash, event.stream_id, now_ms(), json],
+        )?;
+        Ok(())
+    }
+
+    /// 读取所有待补推的离线签名事件（按创建时间升序保持因果链顺序）。
+    pub fn list_offline_outbox(
+        &self,
+    ) -> Result<Vec<crate::replica::SignedReplicaEvent>, ReplicaStoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT event_json FROM pending_signed_outbox ORDER BY created_at ASC, event_hash ASC",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            let ev: crate::replica::SignedReplicaEvent = serde_json::from_str(&row?)?;
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    /// 重连补推获 Hub 签发回执后移除本地 outbox 条目并归档到主事件链。
+    pub fn ack_offline_event(
+        &self,
+        acked_event: &crate::replica::SignedReplicaEvent,
+    ) -> Result<(), ReplicaStoreError> {
+        self.append_verified_event(acked_event)?;
+        self.conn.execute(
+            "DELETE FROM pending_signed_outbox WHERE event_hash=?1",
+            [&acked_event.event_hash],
+        )?;
+        Ok(())
+    }
+
+    /// 将已验签的增量事件落盘至本地 `replica_events`（零明文，仅存密文信封）。
+    pub fn append_verified_event(
+        &self,
+        event: &crate::replica::SignedReplicaEvent,
+    ) -> Result<(), ReplicaStoreError> {
+        let json = serde_json::to_string(event)?;
+        let hub_seq = event.hub_receipt.as_ref().map(|r| r.hub_seq);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO replica_events(
+               event_hash, stream_id, hub_seq, lamport_ts, wall_time_ms, event_json, quarantined, quarantine_reason
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL)",
+            params![
+                event.event_hash,
+                event.stream_id,
+                hub_seq,
+                event.lamport_ts as i64,
+                event.wall_time_ms,
+                json
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 列出本地已归档的全部非隔离签名事件（用于离线合并与重启后恢复）。
+    pub fn list_verified_events(
+        &self,
+    ) -> Result<Vec<crate::replica::SignedReplicaEvent>, ReplicaStoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT event_json FROM replica_events WHERE quarantined=0
+             ORDER BY COALESCE(hub_seq, 9223372036854775807) ASC, lamport_ts ASC, event_hash ASC",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
     /// 密码学粉碎：覆写 vault 与所有密文块并删除整个 `team-replicas/<team_id>/` 目录。
     pub fn crypto_shred(self) -> Result<(), ReplicaStoreError> {
         let root = self.root_dir.clone();

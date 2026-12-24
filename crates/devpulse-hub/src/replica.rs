@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use devpulse_core::crypto::{
     Ed25519Key, EncTier, EncryptedCasBlob, b64_decode_32, b64_encode, blind_stream_id,
@@ -21,8 +21,9 @@ use devpulse_core::crypto::{
 };
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_core::replica::{
-    EncryptedStreamSnapshot, FullSnapshotBundle, HubFeishuVaultSecrets, KeyDirectoryEntry,
-    SealedHubVault, SnapshotBundleManifest, StreamTip, WrappedStreamKey,
+    EncryptedStreamSnapshot, EventHeader, EventSignerKind, FullSnapshotBundle,
+    HubFeishuVaultSecrets, KeyDirectoryEntry, SealedHubVault, SignedReplicaEvent,
+    SnapshotBundleManifest, StreamTip, WrappedStreamKey, enforce_hub_bridge_scope,
     sanitize_l0_excluded_fields,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1660,6 +1661,494 @@ pub async fn get_snapshot(State(hub): State<Hub>, headers: HeaderMap) -> ApiResu
     })))
 }
 
+const MAX_EVENT_PAGE_LIMIT: i64 = 200;
+const MAX_BLOB_FETCH_HASHES: usize = 50;
+const MAX_BLOB_FETCH_BYTES: usize = 4 * 1024 * 1024;
+const STATE_MANIFEST_JUMP_LAG: i64 = 2000;
+
+#[derive(Deserialize, Default)]
+pub struct HandshakeReq {
+    #[serde(default)]
+    pub min_accepted_epoch: u64,
+    #[serde(default)]
+    pub client_vault_seq: u64,
+    #[serde(default)]
+    pub client_after_seq: i64,
+    #[serde(default)]
+    pub stream_cursors: HashMap<String, i64>,
+}
+
+/// `POST /api/replica/handshake`：增量同步对账（含防回滚纪元检测、`vault_seq` 更新提示与 >2000 条落后时的 `state_manifest` 跳跃模式）。
+pub async fn handshake(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<HandshakeReq>,
+) -> ApiResult {
+    let _user = hub.auth(&headers)?;
+    let db = hub.db();
+    let meta = load_replica_meta(&db, &hub.cipher)?;
+    let (team_id, _) = projects::load_team_meta(&db)?;
+
+    // 若客户端已确认更高纪元，显式告知回滚风险（409 + ERR_EPOCH_ROLLBACK）
+    if req.min_accepted_epoch > meta.team_epoch {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "ERR_EPOCH_ROLLBACK: 目标中心纪元 {} 低于本机已确认纪元 {}，可能为过期快照或回滚攻击",
+                meta.team_epoch, req.min_accepted_epoch
+            ),
+        ));
+    }
+
+    let latest_seq: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(hub_seq), 0) FROM replica_events WHERE quarantined=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let lag = (latest_seq - req.client_after_seq).max(0);
+    let catch_up_mode = if lag > STATE_MANIFEST_JUMP_LAG {
+        "state_manifest"
+    } else {
+        "incremental"
+    };
+
+    let mut st = db.prepare(
+        "SELECT blind_stream_id, MAX(hub_seq), COUNT(*)
+         FROM replica_events WHERE quarantined=0
+         GROUP BY blind_stream_id ORDER BY blind_stream_id ASC",
+    )?;
+    let mut streams = Vec::new();
+    for row in st.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })? {
+        let (sid, max_seq, count) = row?;
+        let client_seq = req.stream_cursors.get(&sid).copied().unwrap_or(0);
+        streams.push(json!({
+            "blind_stream_id": sid,
+            "hub_seq": max_seq,
+            "client_seq": client_seq,
+            "behind": (max_seq - client_seq).max(0),
+            "event_count": count,
+        }));
+    }
+
+    Ok(Json(json!({
+        "team_id": team_id,
+        "team_genesis_pubkey_b64": meta.team_genesis_pubkey,
+        "team_epoch": meta.team_epoch,
+        "recovery_gen": meta.recovery_gen,
+        "vault_seq": meta.vault_seq,
+        "vault_needs_update": meta.vault_seq > req.client_vault_seq,
+        "latest_hub_seq": latest_seq,
+        "lag": lag,
+        "catch_up_mode": catch_up_mode,
+        "fenced_readonly": meta.fenced_readonly,
+        "hub_instance_id": meta.hub_instance_id,
+        "hub_signing_pubkey_b64": meta.hub_signing_pubkey_b64,
+        "streams": streams,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListEventsQuery {
+    #[serde(default)]
+    pub after_seq: i64,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub blind_stream_id: Option<String>,
+}
+
+/// `GET /api/replica/events`：分页拉取已定序签名事件（单页 `<= 200` 条，仅返回密文信封）。
+pub async fn list_events(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Query(q): Query<ListEventsQuery>,
+) -> ApiResult {
+    let _user = hub.auth(&headers)?;
+    let db = hub.db();
+    let limit = q.limit.unwrap_or(MAX_EVENT_PAGE_LIMIT).clamp(1, MAX_EVENT_PAGE_LIMIT);
+
+    let mut events = Vec::new();
+    let mut next_after = q.after_seq;
+
+    if let Some(ref sid) = q.blind_stream_id
+        && !sid.trim().is_empty()
+    {
+        let mut st = db.prepare(
+            "SELECT hub_seq, event_json FROM replica_events
+             WHERE quarantined=0 AND blind_stream_id=?1 AND hub_seq>?2
+             ORDER BY hub_seq ASC LIMIT ?3",
+        )?;
+        for row in st.query_map(params![sid.trim(), q.after_seq, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (seq, raw) = row?;
+            next_after = seq;
+            let ev: SignedReplicaEvent = serde_json::from_str(&raw)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            events.push(ev);
+        }
+    } else {
+        let mut st = db.prepare(
+            "SELECT hub_seq, event_json FROM replica_events
+             WHERE quarantined=0 AND hub_seq>?1
+             ORDER BY hub_seq ASC LIMIT ?2",
+        )?;
+        for row in st.query_map(params![q.after_seq, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (seq, raw) = row?;
+            next_after = seq;
+            let ev: SignedReplicaEvent = serde_json::from_str(&raw)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            events.push(ev);
+        }
+    }
+
+    let has_more = (events.len() as i64) >= limit;
+    Ok(Json(json!({
+        "events": events,
+        "next_after_seq": next_after,
+        "has_more": has_more,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct PushEventsReq {
+    pub events: Vec<SignedReplicaEvent>,
+}
+
+/// `POST /api/replica/events/push`：批量接收客户端签名事件（含离线子链 `E1 -> E2 -> E3`）。
+/// 校验 `event_hash`、作者签名、`hub_bridge` 作用域与设备吊销态（被吊销设备的无回执离线事件转入隔离审计表）；
+/// 合法事件在信封外层附加 `hub_receipt`（绝不改动内层 `event_hash`）并通过盲化 SSE 广播更新。
+pub async fn push_events(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<PushEventsReq>,
+) -> ApiResult {
+    let _user = hub.auth(&headers)?;
+    if req.events.len() > MAX_EVENT_PAGE_LIMIT as usize {
+        return Err(bad("单次推送事件数不可超过 200 条"));
+    }
+
+    let (accepted, quarantined, sse_notices) = {
+        let db = hub.db();
+        let meta = load_replica_meta(&db, &hub.cipher)?;
+        if meta.fenced_readonly {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "当前 Hub 已处于防脑裂只读隔离态，拒绝写入事件".into(),
+            ));
+        }
+        let (team_id, _) = projects::load_team_meta(&db)?;
+        let dir = load_key_directory(&db)?;
+        let dir_map: HashMap<String, KeyDirectoryEntry> = dir
+            .into_iter()
+            .map(|d| (d.device_id.clone(), d))
+            .collect();
+
+        let mut accepted: Vec<SignedReplicaEvent> = Vec::new();
+        let mut quarantined: Vec<Value> = Vec::new();
+        let mut sse_notices: Vec<(String, i64, String)> = Vec::new();
+        let now = now_ms();
+
+        for mut ev in req.events {
+            if ev.team_id != team_id {
+                return Err(bad("事件 team_id 与当前团队不匹配"));
+            }
+            // 幂等去重：同 event_hash 已落库直接返回既有带回执事件
+            if let Some(existing_json) = db
+                .query_row(
+                    "SELECT event_json FROM replica_events WHERE event_hash=?1 AND quarantined=0",
+                    [&ev.event_hash],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let existing: SignedReplicaEvent = serde_json::from_str(&existing_json)
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                accepted.push(existing);
+                continue;
+            }
+
+            // 校验签名者公钥与权限范围
+            if ev.signer.kind == EventSignerKind::HubBridge {
+                if let Err(e) = enforce_hub_bridge_scope(&ev.entity_kind) {
+                    return Err(ApiError(StatusCode::FORBIDDEN, e.to_string()));
+                }
+                if ev.signer.device_id != meta.hub_instance_id {
+                    return Err(ApiError(
+                        StatusCode::FORBIDDEN,
+                        "未知的 hub_bridge 实例标识".into(),
+                    ));
+                }
+                ev.verify_author(&meta.hub_signing_pubkey_b64)
+                    .map_err(|e| bad(&format!("hub_bridge 事件验签失败：{e}")))?;
+            } else {
+                let Some(entry) = dir_map.get(&ev.signer.device_id) else {
+                    return Err(ApiError(
+                        StatusCode::FORBIDDEN,
+                        format!("签名设备 {} 未登记在公钥名册中", ev.signer.device_id),
+                    ));
+                };
+                ev.verify_author(&entry.signing_pubkey_b64)
+                    .map_err(|e| bad(&format!("成员事件验签失败：{e}")))?;
+
+                // 安全撤权优先：已被吊销设备的无回执离线事件拒入主链并转入隔离审计表
+                if let Some(rev_ep) = entry.revoked_epoch
+                    && ev.hub_receipt.is_none()
+                {
+                    let reason = format!(
+                        "设备 {} 已于 epoch={rev_ep} 被吊销，离线事件已隔离审计",
+                        ev.signer.device_id
+                    );
+                    let raw = serde_json::to_string(&ev)
+                        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    db.execute(
+                        "INSERT OR IGNORE INTO replica_events(
+                           event_hash, blind_stream_id, team_epoch, signer_device_id,
+                           lamport_ts, wall_time_ms, event_json, quarantined, quarantine_reason, created_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,?9)",
+                        params![
+                            ev.event_hash,
+                            ev.stream_id,
+                            ev.team_epoch as i64,
+                            ev.signer.device_id,
+                            ev.lamport_ts as i64,
+                            ev.wall_time_ms,
+                            raw,
+                            reason,
+                            now
+                        ],
+                    )?;
+                    quarantined.push(json!({
+                        "event_hash": ev.event_hash,
+                        "event_id": ev.event_id,
+                        "reason": reason,
+                    }));
+                    continue;
+                }
+            }
+
+            // 为离线新建胶囊顺延分配正式 #H-<no>
+            let assigned_no = if ev.entity_kind == "capsule" && ev.op == "upsert" && ev.base_rev == 0 {
+                let max_cap: i64 = db
+                    .query_row("SELECT COALESCE(MAX(no), 0) FROM capsules", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let max_ev_no: i64 = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM replica_events WHERE quarantined=0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                Some(max_cap + max_ev_no + 1)
+            } else {
+                None
+            };
+
+            // 插入获取单调 hub_seq 后在外层附加 hub_receipt（不改动 event_hash！）
+            db.execute(
+                "INSERT INTO replica_events(
+                   event_hash, blind_stream_id, team_epoch, signer_device_id,
+                   lamport_ts, wall_time_ms, event_json, quarantined, quarantine_reason, created_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,'{}',0,NULL,?7)",
+                params![
+                    ev.event_hash,
+                    ev.stream_id,
+                    ev.team_epoch as i64,
+                    ev.signer.device_id,
+                    ev.lamport_ts as i64,
+                    ev.wall_time_ms,
+                    now
+                ],
+            )?;
+            let hub_seq = db.last_insert_rowid();
+            ev.attach_hub_receipt(
+                meta.hub_instance_id.clone(),
+                meta.team_epoch,
+                hub_seq,
+                assigned_no,
+                now,
+                &meta.hub_signing_key,
+            )
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            let final_json = serde_json::to_string(&ev)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            db.execute(
+                "UPDATE replica_events SET event_json=?1 WHERE hub_seq=?2",
+                params![final_json, hub_seq],
+            )?;
+
+            sse_notices.push((ev.stream_id.clone(), hub_seq, ev.event_hash.clone()));
+            accepted.push(ev);
+        }
+
+        (accepted, quarantined, sse_notices)
+    };
+
+    for (sid, seq, hash) in sse_notices {
+        hub.stream.notify_replica_stream_updated(sid, seq, hash);
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "accepted": accepted,
+        "quarantined": quarantined,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FetchBlobsReq {
+    pub hashes: Vec<String>,
+}
+
+/// `POST /api/replica/blobs/fetch`：按 `cipher_sha256` 批量拉取缺失加密块（严格限流 `<= 50` 个哈希且 `<= 4 MiB`）。
+pub async fn fetch_blobs(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<FetchBlobsReq>,
+) -> ApiResult {
+    let _user = hub.auth(&headers)?;
+    if req.hashes.len() > MAX_BLOB_FETCH_HASHES {
+        return Err(bad("单批最多拉取 50 个加密块哈希"));
+    }
+    let db = hub.db();
+    let mut blobs = Vec::new();
+    let mut missing = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for h in req.hashes {
+        let row: Option<(String, String, i64, String, String)> = db
+            .query_row(
+                "SELECT plain_sha256, cipher_sha256, padded_cipher_len, enc_tier, ciphertext_b64
+                 FROM replica_blobs WHERE cipher_sha256=?1",
+                [&h],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        match row {
+            Some((plain_sha256, cipher_sha256, padded_cipher_len, tier_json, ciphertext_b64)) => {
+                let sz = padded_cipher_len.max(0) as usize;
+                if total_bytes + sz > MAX_BLOB_FETCH_BYTES && !blobs.is_empty() {
+                    missing.push(h);
+                    continue;
+                }
+                total_bytes += sz;
+                blobs.push(EncryptedCasBlob {
+                    plain_sha256,
+                    cipher_sha256,
+                    padded_cipher_len: sz,
+                    enc_tier: serde_json::from_str(&tier_json).unwrap_or(EncTier::Tek),
+                    ciphertext_b64,
+                });
+            }
+            None => missing.push(h),
+        }
+    }
+
+    Ok(Json(json!({
+        "blobs": blobs,
+        "missing": missing,
+        "total_bytes": total_bytes,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct UploadBlobsReq {
+    pub blobs: Vec<EncryptedCasBlob>,
+}
+
+/// `POST /api/replica/blobs/upload`：上传客户端签发离线事件引用的加密 CAS 块（逐块校验密文 SHA-256）。
+pub async fn upload_blobs(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<UploadBlobsReq>,
+) -> ApiResult {
+    let _user = hub.auth(&headers)?;
+    if req.blobs.len() > MAX_BLOB_FETCH_HASHES {
+        return Err(bad("单批最多上传 50 个加密块"));
+    }
+    let db = hub.db();
+    let meta = load_replica_meta(&db, &hub.cipher)?;
+    if meta.fenced_readonly {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "当前 Hub 已处于防脑裂只读隔离态".into(),
+        ));
+    }
+    let now = now_ms();
+    let mut stored = 0usize;
+    for blob in &req.blobs {
+        blob.verify_ciphertext_hash()
+            .map_err(|e| bad(&format!("加密块密文 SHA-256 校验失败：{e}")))?;
+        let tier = serde_json::to_string(&blob.enc_tier).unwrap_or_else(|_| "\"tek\"".into());
+        db.execute(
+            "INSERT OR IGNORE INTO replica_blobs(cipher_sha256, plain_sha256, padded_cipher_len, enc_tier, ciphertext_b64, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                blob.cipher_sha256,
+                blob.plain_sha256,
+                blob.padded_cipher_len as i64,
+                tier,
+                blob.ciphertext_b64,
+                now
+            ],
+        )?;
+        stored += 1;
+    }
+    Ok(Json(json!({ "ok": true, "stored": stored })))
+}
+
+/// `GET /api/replica/state-manifest`：落后 >2000 条事件的设备冷启动跳跃追平（最新签名清单 + 全链轻量事件头 + 活跃加密块哈希表）。
+pub async fn state_manifest(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let _user = hub.auth(&headers)?;
+    let db = hub.db();
+    let meta = load_replica_meta(&db, &hub.cipher)?;
+
+    let manifest: Option<SnapshotBundleManifest> = db
+        .query_row(
+            "SELECT manifest_json FROM replica_manifests ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut ev_st = db.prepare(
+        "SELECT event_json FROM replica_events WHERE quarantined=0 ORDER BY hub_seq ASC",
+    )?;
+    let mut headers_chain: Vec<EventHeader> = Vec::new();
+    for row in ev_st.query_map([], |r| r.get::<_, String>(0))? {
+        let ev: SignedReplicaEvent = serde_json::from_str(&row?)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        headers_chain.push(ev.header());
+    }
+
+    let mut active_hashes = std::collections::BTreeSet::new();
+    let mut st = db.prepare("SELECT blob_hashes_json FROM replica_streams")?;
+    for row in st.query_map([], |r| r.get::<_, String>(0))? {
+        let hashes: Vec<String> = serde_json::from_str(&row?).unwrap_or_default();
+        for h in hashes {
+            active_hashes.insert(h);
+        }
+    }
+
+    Ok(Json(json!({
+        "team_epoch": meta.team_epoch,
+        "vault_seq": meta.vault_seq,
+        "manifest": manifest,
+        "event_headers": headers_chain,
+        "active_blob_hashes": active_hashes.into_iter().collect::<Vec<_>>(),
+    })))
+}
+
 #[derive(Serialize)]
 #[allow(dead_code)]
 pub(crate) struct ReplicaHealthMeta {
@@ -1988,5 +2477,279 @@ mod tests {
         assert_eq!(dev2_priv_ok, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn hub_r2_incremental_signed_event_chain_offline_push_quarantine_and_blob_fetch() {
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let (app, _srv) = spawn_test_hub(hub.clone()).await;
+
+        // Setup Admin, Dev1, PM1
+        let (st, a_res) = call_json(
+            &app,
+            "POST",
+            "/api/setup",
+            None,
+            Some(json!({"username": "admin_r2", "display_name": "Admin", "password": "fake_password_r2_a", "team_name": "R2 Team"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let admin_tok = a_res["token"].as_str().unwrap().to_string();
+        let team_id = a_res["team_id"].as_str().unwrap().to_string();
+
+        let (st, inv) = call_json(
+            &app,
+            "POST",
+            "/api/invites",
+            Some(&admin_tok),
+            Some(json!({"role": "member", "max_uses": 5, "ttl_hours": 24})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let code = inv["invite"]["code"].as_str().unwrap().to_string();
+
+        let (st, dev1_res) = call_json(
+            &app,
+            "POST",
+            "/api/register",
+            None,
+            Some(json!({"invite_code": code, "username": "dev1_r2", "display_name": "Dev1", "password": "fake_password_r2_d1"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let dev1_tok = dev1_res["token"].as_str().unwrap().to_string();
+        let dev1_id = dev1_res["user"]["id"].as_str().unwrap().to_string();
+
+        let (st, pm1_res) = call_json(
+            &app,
+            "POST",
+            "/api/register",
+            None,
+            Some(json!({"invite_code": code, "username": "pm1_r2", "display_name": "PM1", "password": "fake_password_r2_pm"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pm1_tok = pm1_res["token"].as_str().unwrap().to_string();
+        let pm1_id = pm1_res["user"]["id"].as_str().unwrap().to_string();
+
+        let admin_kp = DeviceKeyPair::generate().unwrap();
+        let dev1_kp = DeviceKeyPair::generate().unwrap();
+        let pm1_kp = DeviceKeyPair::generate().unwrap();
+
+        let (st, reg_a) = call_json(
+            &app,
+            "POST",
+            "/api/replica/devices/register",
+            Some(&admin_tok),
+            Some(json!({
+                "device_id": "dev_admin_r2",
+                "signing_pubkey_b64": admin_kp.signing_pubkey_b64(),
+                "kex_pubkey_b64": admin_kp.kex_pubkey_b64(),
+                "team_genesis_pubkey_b64": admin_kp.signing_pubkey_b64()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let hub_pk = reg_a["hub_signing_pubkey_b64"].as_str().unwrap().to_string();
+
+        for (tok, did, kp) in [
+            (&dev1_tok, "dev_dev1_r2", &dev1_kp),
+            (&pm1_tok, "dev_pm1_r2", &pm1_kp),
+        ] {
+            let (st, _) = call_json(
+                &app,
+                "POST",
+                "/api/replica/devices/register",
+                Some(tok),
+                Some(json!({"device_id": did, "signing_pubkey_b64": kp.signing_pubkey_b64(), "kex_pubkey_b64": kp.kex_pubkey_b64()})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+
+        // Upload an encrypted CAS blob & sign an offline 2-event chain E1 -> E2 from PM1
+        let sk = random_key_32().unwrap();
+        let stream_id = "hmac_stream_r2_001".to_string();
+        let blob = EncryptedCasBlob::seal(&sk, stream_id.as_bytes(), EncTier::Tek, b"offline kb revision body").unwrap();
+        let (st, up) = call_json(
+            &app,
+            "POST",
+            "/api/replica/blobs/upload",
+            Some(&pm1_tok),
+            Some(json!({ "blobs": [blob] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{up}");
+
+        let e1 = SignedReplicaEvent::create_signed_member(
+            team_id.clone(),
+            stream_id.clone(),
+            1,
+            1,
+            "ev_r2_1".into(),
+            pm1_id.clone(),
+            "dev_pm1_r2".into(),
+            1,
+            now_ms(),
+            vec![],
+            "capsule".into(),
+            "cap_r2_1".into(),
+            "upsert".into(),
+            0,
+            1,
+            vec![],
+            &sk,
+            br#"{"title":"offline cap"}"#,
+            &pm1_kp,
+        )
+        .unwrap();
+        let e2 = SignedReplicaEvent::create_signed_member(
+            team_id.clone(),
+            stream_id.clone(),
+            1,
+            1,
+            "ev_r2_2".into(),
+            pm1_id.clone(),
+            "dev_pm1_r2".into(),
+            2,
+            now_ms() + 10,
+            vec![e1.event_hash.clone()],
+            "capsule_event".into(),
+            "cap_r2_1".into(),
+            "comment".into(),
+            1,
+            2,
+            vec![],
+            &sk,
+            br#"{"body":"offline reply"}"#,
+            &pm1_kp,
+        )
+        .unwrap();
+
+        let (st, push_res) = call_json(
+            &app,
+            "POST",
+            "/api/replica/events/push",
+            Some(&pm1_tok),
+            Some(json!({ "events": [e1, e2] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{push_res}");
+        let acc: Vec<SignedReplicaEvent> =
+            serde_json::from_value(push_res["accepted"].clone()).unwrap();
+        assert_eq!(acc.len(), 2);
+        assert_eq!(acc[0].event_hash, e1.event_hash);
+        assert_eq!(acc[1].prev_hashes, vec![e1.event_hash.clone()]);
+        acc[0].verify_hub_receipt(&hub_pk).unwrap();
+        assert!(acc[0].hub_receipt.as_ref().unwrap().assigned_capsule_no.is_some());
+
+        // Handshake & incremental pull by Dev1
+        let (st, hs) = call_json(
+            &app,
+            "POST",
+            "/api/replica/handshake",
+            Some(&dev1_tok),
+            Some(json!({ "min_accepted_epoch": 1, "client_after_seq": 0 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{hs}");
+        assert_eq!(hs["catch_up_mode"], "incremental");
+        assert_eq!(hs["latest_hub_seq"], 2);
+
+        // Anti-rollback check in handshake: client at min_accepted_epoch=5 rejects epoch=1 Hub!
+        let (st, hs_rb) = call_json(
+            &app,
+            "POST",
+            "/api/replica/handshake",
+            Some(&dev1_tok),
+            Some(json!({ "min_accepted_epoch": 5 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(hs_rb["error"].as_str().unwrap().contains("ERR_EPOCH_ROLLBACK"));
+
+        let (st, ev_page) = call_json(
+            &app,
+            "GET",
+            "/api/replica/events?after_seq=0&limit=50",
+            Some(&dev1_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ev_page["events"].as_array().unwrap().len(), 2);
+
+        // Batch fetch blob & verify >50 hashes rejected
+        let (st, bf) = call_json(
+            &app,
+            "POST",
+            "/api/replica/blobs/fetch",
+            Some(&dev1_tok),
+            Some(json!({ "hashes": [blob.cipher_sha256] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bf["blobs"].as_array().unwrap().len(), 1);
+
+        let too_many: Vec<String> = (0..51).map(|i| format!("{i:064x}")).collect();
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            "/api/replica/blobs/fetch",
+            Some(&dev1_tok),
+            Some(json!({ "hashes": too_many })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Offboard Dev1 -> Dev1's un-receipted offline event pushed later MUST be quarantined!
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            "/api/replica/offboard/rotate",
+            Some(&admin_tok),
+            Some(json!({ "target_user_id": dev1_id, "was_admin_or_custodian": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let dev1_offline = SignedReplicaEvent::create_signed_member(
+            team_id.clone(),
+            stream_id.clone(),
+            1,
+            1,
+            "ev_dev1_late".into(),
+            dev1_id,
+            "dev_dev1_r2".into(),
+            3,
+            now_ms() + 20,
+            vec![e2.event_hash.clone()],
+            "capsule".into(),
+            "cap_r2_1".into(),
+            "upsert".into(),
+            1,
+            2,
+            vec![],
+            &sk,
+            b"{}",
+            &dev1_kp,
+        )
+        .unwrap();
+        let (st, q_res) = call_json(
+            &app,
+            "POST",
+            "/api/replica/events/push",
+            Some(&pm1_tok),
+            Some(json!({ "events": [dev1_offline] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{q_res}");
+        assert_eq!(q_res["accepted"].as_array().unwrap().len(), 0);
+        assert_eq!(q_res["quarantined"].as_array().unwrap().len(), 1);
+
+        // State manifest returns lightweight header chain (2 admitted events, NOT quarantined one!)
+        let (st, sm) = call_json(&app, "GET", "/api/replica/state-manifest", Some(&pm1_tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(sm["event_headers"].as_array().unwrap().len(), 2);
     }
 }

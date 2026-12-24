@@ -1,5 +1,82 @@
 use super::*;
 use devpulse_core::ids::new_id;
+use devpulse_core::replica::{ReplicaSyncState, SignedReplicaEvent};
+
+fn signed_outbox_key(sid: &str) -> String {
+    format!("replica_signed_outbox:{sid}")
+}
+
+fn sync_state_key(sid: &str) -> String {
+    format!("replica_sync_state:{sid}")
+}
+
+/// 读取客户端针对指定团队空间的三态同步状态（`Online` / `Degraded` / `Rebinding`）。
+#[allow(dead_code)]
+pub fn get_replica_sync_state(store: &Store, sid: &str) -> ReplicaSyncState {
+    store
+        .meta_get(&sync_state_key(sid))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(ReplicaSyncState::Online)
+}
+
+/// 切换客户端三态同步状态（Hub 不可达平滑降级为 `Degraded`，重绑期为 `Rebinding`）。
+#[allow(dead_code)]
+pub fn set_replica_sync_state(
+    store: &mut Store,
+    sid: &str,
+    state: ReplicaSyncState,
+) -> Result<(), String> {
+    let raw = serde_json::to_string(&state).map_err(|e| e.to_string())?;
+    store
+        .meta_set(&sync_state_key(sid), Some(&raw))
+        .map_err(|e| e.to_string())
+}
+
+/// 离线降级期将已签名事件入队 `pending_signed_outbox`（按 `event_hash` 去重，保持因果顺序）。
+#[allow(dead_code)]
+pub fn enqueue_signed_replica_event(
+    store: &mut Store,
+    sid: &str,
+    event: &SignedReplicaEvent,
+) -> Result<(), String> {
+    let key = signed_outbox_key(sid);
+    let mut rows = list_signed_replica_outbox(store, sid)?;
+    if !rows.iter().any(|e| e.event_hash == event.event_hash) {
+        rows.push(event.clone());
+    }
+    let raw = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
+    store.meta_set(&key, Some(&raw)).map_err(|e| e.to_string())
+}
+
+/// 读取待补推的离线签名事件列表。
+#[allow(dead_code)]
+pub fn list_signed_replica_outbox(
+    store: &Store,
+    sid: &str,
+) -> Result<Vec<SignedReplicaEvent>, String> {
+    let raw = store
+        .meta_get(&signed_outbox_key(sid))
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(raw.as_deref().unwrap_or("[]")).map_err(|e| e.to_string())
+}
+
+/// 补推获 Hub 签发回执后按 `event_hash` 移除已确认条目。
+#[allow(dead_code)]
+pub fn ack_signed_replica_outbox(
+    store: &mut Store,
+    sid: &str,
+    acked_hashes: &[String],
+) -> Result<(), String> {
+    let key = signed_outbox_key(sid);
+    let mut rows = list_signed_replica_outbox(store, sid)?;
+    rows.retain(|e| !acked_hashes.iter().any(|h| h == &e.event_hash));
+    let raw = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
+    store
+        .meta_set(&key, (!rows.is_empty()).then_some(raw.as_str()))
+        .map_err(|e| e.to_string())
+}
 
 fn scope(store: &Store, sid: &str) -> Result<String, String> {
     let actor: Value = serde_json::from_str(
