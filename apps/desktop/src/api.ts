@@ -301,6 +301,49 @@ export interface EngineSettings {
   extra_instructions: string | null;
   knowledge_off: boolean;
   auto_scaffold_kb: boolean;
+  auto_archive_enabled: boolean;
+  auto_archive_days: number;
+}
+export type AutoArchiveStatus = "ready" | "upcoming" | "protected";
+export interface AutoArchiveCandidate {
+  task_id: string;
+  space_id: string;
+  project_id: string | null;
+  project_name: string | null;
+  title: string;
+  task_status: TaskStatus;
+  workspace_mode: Session["workspace_mode"];
+  branch: string | null;
+  worktree_exists: boolean;
+  pinned: boolean;
+  last_activity_at: number;
+  idle_ms: number;
+  remaining_ms: number;
+  status: AutoArchiveStatus;
+  reason_code: string | null;
+  reason: string;
+  dirty_count: number;
+}
+export interface AutoArchivePreview {
+  enabled: boolean;
+  days: number;
+  checked_at: number;
+  ready: AutoArchiveCandidate[];
+  upcoming: AutoArchiveCandidate[];
+  protected: AutoArchiveCandidate[];
+}
+export interface AutoArchiveReport {
+  archived_count: number;
+  released_worktrees: number;
+  archived_task_ids: string[];
+  skipped: string[];
+  errors: string[];
+}
+export interface ArchiveTaskResult {
+  task: Task;
+  worktree_released: boolean;
+  worktree_restored: boolean;
+  note: string | null;
 }
 export interface BranchInfo {
   name: string; remote: boolean; current: boolean; upstream: string | null; ahead: number; behind: number;
@@ -791,6 +834,12 @@ export const api = {
   pendingApprovals: () => invoke<string[]>("pending_approvals"),
   updateTask: (id: string, update: Record<string, unknown>) => invoke<Task>("update_task", { id, update }),
   deleteTask: (id: string) => invoke<string | null>("delete_task", { id }),
+  autoArchivePreview: (days?: number | null) =>
+    invoke<AutoArchivePreview>("auto_archive_preview", { days: days ?? null }),
+  autoArchiveRun: () => invoke<AutoArchiveReport>("auto_archive_run"),
+  taskArchive: (id: string) => invoke<ArchiveTaskResult>("task_archive", { id }),
+  taskUnarchive: (id: string) => invoke<ArchiveTaskResult>("task_unarchive", { id }),
+  taskWorkspaceReleased: (id: string) => invoke<boolean>("task_workspace_released", { id }),
   diffStat: (taskId: string) => invoke<FileStat[]>("diff_stat", { taskId }),
   diffFile: (taskId: string, path: string) => invoke<string>("diff_file", { taskId, path }),
   gitOverview: (target: string, rev?: string | null, limit?: number, sessions = false) => invoke<GitOverview>("git_overview", { target, rev, limit, sessions }),

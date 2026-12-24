@@ -738,13 +738,23 @@ impl Store {
     }
 
     pub fn set_task_archived(&mut self, id: &str, archived: bool) -> Result<Task> {
-        let v = if archived { now_ms().to_string() } else { String::new() };
-        self.update_task(id, "archived_at=CAST(NULLIF(?2,'') AS INTEGER)", "", &v)
+        if archived {
+            let v = now_ms().to_string();
+            self.update_task(id, "archived_at=CAST(?2 AS INTEGER)", "", &v)
+        } else {
+            // 取消归档时刷新最近活跃时间，避免刚恢复的会话被自动归档立刻再次收走
+            self.update_task(id, "archived_at=NULL, last_activity_at=?1", "", "")
+        }
     }
 
     /// 标记任务活跃（任务栏排序用）。
     pub fn touch_task(&mut self, id: &str) -> Result<Task> {
-        self.update_task(id, "last_activity_at=CAST(?2 AS INTEGER)", "", &now_ms().to_string())
+        self.set_task_last_activity_at(id, now_ms())
+    }
+
+    /// 设置任务最近活跃时间戳（毫秒）。
+    pub fn set_task_last_activity_at(&mut self, id: &str, ts_ms: i64) -> Result<Task> {
+        self.update_task(id, "last_activity_at=CAST(?2 AS INTEGER)", "", &ts_ms.to_string())
     }
 
     fn update_task(&mut self, id: &str, set: &str, guard: &str, value: &str) -> Result<Task> {
@@ -794,12 +804,20 @@ impl Store {
         Ok(())
     }
 
-    pub fn ensure_task_idle(&self, id: &str) -> Result<()> {
-        let busy: bool = self.conn.query_row(
+    pub fn is_task_busy(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions s LEFT JOIN turns t ON t.session_id=s.id
-             WHERE s.task_id=?1 AND (s.status IN ('running','waiting_input') OR t.status IN ('queued','running','waiting_input')))",
-            [id], |r| r.get(0))?;
-        if busy { return Err(StoreError::Invalid("请等待回合结束再转正".into())); }
+             WHERE s.task_id=?1 AND s.deleted_at IS NULL
+               AND (s.status IN ('running','waiting_input') OR t.status IN ('queued','running','waiting_input')))",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn ensure_task_idle(&self, id: &str) -> Result<()> {
+        if self.is_task_busy(id)? {
+            return Err(StoreError::Invalid("请等待回合结束再转正".into()));
+        }
         Ok(())
     }
 
@@ -920,6 +938,15 @@ impl Store {
             tx.execute(
                 "UPDATE sessions SET cwd=?1, branch=?2, base_commit=?3, updated_at=?4, rev=rev+1 WHERE id=?5",
                 params![cwd, branch, base_commit, now, id],
+            )
+        })
+    }
+
+    pub fn set_session_branch(&mut self, id: &str, branch: Option<&str>) -> Result<Session> {
+        self.update_session(id, |tx, now| {
+            tx.execute(
+                "UPDATE sessions SET branch=?1, updated_at=?2, rev=rev+1 WHERE id=?3",
+                params![branch, now, id],
             )
         })
     }

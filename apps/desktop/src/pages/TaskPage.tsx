@@ -30,11 +30,23 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const stick = useRef(true);
 
   const [deviceId, setDeviceId] = useState<string | null>(null);
+  const [workspaceReleased, setWorkspaceReleased] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   useEffect(() => { api.appInfo().then((i) => setDeviceId(i.device_id)).catch(() => {}); }, []);
 
   useEffect(() => {
     if (!detail) actions.loadDetail(taskId);
   }, [taskId, detail]);
+
+  useEffect(() => {
+    if (!detail?.task.archived_at) {
+      setWorkspaceReleased(false);
+      return;
+    }
+    let alive = true;
+    api.taskWorkspaceReleased(taskId).then((r) => { if (alive) setWorkspaceReleased(r); }).catch(() => {});
+    return () => { alive = false; };
+  }, [taskId, detail?.task.archived_at]);
 
   // 改动面板打开时左栏按需让位
   useEffect(() => {
@@ -60,6 +72,19 @@ export function TaskPage({ taskId }: { taskId: string }) {
   };
 
   const foreign = deviceId !== null && session.exec_device !== deviceId;
+  const restoreArchived = async () => {
+    if (restoring) return;
+    setRestoring(true);
+    try {
+      const res = await api.taskUnarchive(task.id);
+      setWorkspaceReleased(false);
+      toast("已恢复会话", res.note ?? task.title, "success");
+    } catch (e) {
+      toastError(e, "恢复会话失败");
+    } finally {
+      setRestoring(false);
+    }
+  };
   return (
     <div className={"taskpage" + (panel ? " with-panel" : "")}>
       <Toolbar>
@@ -114,6 +139,23 @@ export function TaskPage({ taskId }: { taskId: string }) {
         )}
       </Toolbar>
       <div className="task-body">
+        {task.archived_at && (
+          <div className="banner archive-banner">
+            <Icon name="archive" />
+            <span className="banner-t">
+              {workspaceReleased ? (
+                <>
+                  该会话已归档，隔离工作区已释放（分支 {session.branch ? <code>{session.branch}</code> : "已保留"} 完整保留）。恢复会话或直接发送消息将自动重建工作区。
+                </>
+              ) : (
+                "该会话已归档。点击恢复可移回活动列表，或直接发送消息继续对话。"
+              )}
+            </span>
+            <button className="btn small primary" disabled={restoring} onClick={restoreArchived}>
+              {restoring ? "恢复中…" : workspaceReleased ? "恢复会话并重建工作区" : "恢复会话"}
+            </button>
+          </div>
+        )}
         <div
           className="cscroll"
           ref={scroller}
@@ -190,9 +232,25 @@ function MoreMenu({ detail }: { detail: TaskDetail }) {
               </MenuItem>
             )}
             {!task.archived_at ? (
-              <MenuItem icon="archive" onClick={act(() => api.updateTask(task.id, { op: "archive", archived: true }))}>归档</MenuItem>
+              <MenuItem
+                icon="archive"
+                onClick={act(async () => {
+                  const res = await api.taskArchive(task.id);
+                  toast("已归档", res.note ?? task.title, "info");
+                })}
+              >
+                归档
+              </MenuItem>
             ) : (
-              <MenuItem icon="archive" onClick={act(() => api.updateTask(task.id, { op: "archive", archived: false }))}>取消归档</MenuItem>
+              <MenuItem
+                icon="archive"
+                onClick={act(async () => {
+                  const res = await api.taskUnarchive(task.id);
+                  toast("已恢复会话", res.note ?? task.title, "success");
+                })}
+              >
+                恢复会话
+              </MenuItem>
             )}
         </Menu>
       )}

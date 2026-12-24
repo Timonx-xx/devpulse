@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, onEngineEvent, onHubEvent, type StorageInfo, type UpdateProgress } from "./api";
+import { api, onEngineEvent, onHubEvent, type AutoArchiveReport, type StorageInfo, type UpdateProgress } from "./api";
 import { actions, dismissToast, getState, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
@@ -60,6 +60,17 @@ export default function App() {
     const unUpdateProgress = listen<UpdateProgress>("dp-update-progress", (ev) => {
       actions.setUpdateProgress(ev.payload);
     });
+    const unAutoArchive = listen<AutoArchiveReport>("dp-auto-archive", (ev) => {
+      const r = ev.payload;
+      if (r.archived_count > 0) {
+        const detail =
+          r.released_worktrees > 0
+            ? `已释放 ${r.released_worktrees} 个干净工作区，分支已保留可随时恢复`
+            : "可在左侧「已归档」中随时查看或恢复";
+        toast(`已自动归档 ${r.archived_count} 个闲置会话`, detail, "info");
+        window.dispatchEvent(new CustomEvent("dp-auto-archive-updated"));
+      }
+    });
     // 启动后异步检查一次 GitHub Release 更新，网络不可达时静默忽略
     const updateTimer = setTimeout(() => {
       actions.checkUpdate(true).catch(() => {});
@@ -83,6 +94,7 @@ export default function App() {
       unFeishu.then((f) => f());
       unFeishuNotify.then((f) => f());
       unUpdateProgress.then((f) => f());
+      unAutoArchive.then((f) => f());
       unHub.then((f) => f());
       clearTimeout(updateTimer);
     };

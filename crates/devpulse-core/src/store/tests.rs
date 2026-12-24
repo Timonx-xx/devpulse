@@ -80,8 +80,12 @@ fn auto_title_does_not_override_user_title() {
 fn archive_unarchive_pin() {
     let (mut s, pid) = store_with_project();
     let d = s.create_task(&NewTask { project_id: Some(pid), ..Default::default() }).unwrap();
+    // 模拟历史旧活跃时间，确认取消归档会刷新活跃时间以免立刻再次触发自动归档
+    s.conn.execute("UPDATE tasks SET last_activity_at=1000 WHERE id=?1", [&d.task.id]).unwrap();
     assert!(s.set_task_archived(&d.task.id, true).unwrap().archived_at.is_some());
-    assert!(s.set_task_archived(&d.task.id, false).unwrap().archived_at.is_none());
+    let restored = s.set_task_archived(&d.task.id, false).unwrap();
+    assert!(restored.archived_at.is_none());
+    assert!(restored.last_activity_at > 1000);
     assert!(s.set_task_pinned(&d.task.id, true).unwrap().pinned);
 }
 

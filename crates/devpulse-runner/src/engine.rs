@@ -99,7 +99,15 @@ impl RuntimeMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_auto_archive_enabled() -> bool {
+    true
+}
+
+fn default_auto_archive_days() -> u32 {
+    crate::auto_archive::DEFAULT_AUTO_ARCHIVE_DAYS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     #[serde(default)]
     pub mode: RuntimeMode,
@@ -120,6 +128,28 @@ pub struct EngineSettings {
     /// 添加新项目或打开缺少 `.ai` / `docs` 目录的项目时，自动创建 `.ai`（规则入口+SOP 模板）与 `docs` 骨架（默认关闭，需用户开启）。
     #[serde(default)]
     pub auto_scaffold_kb: bool,
+    /// 是否开启会话自动归档（默认开启）：完成/闲置满设定天数且工作区干净的会话自动归档并释放 worktree。
+    #[serde(default = "default_auto_archive_enabled")]
+    pub auto_archive_enabled: bool,
+    /// 会话自动归档闲置天数（默认 7 天，范围 1..=365）。
+    #[serde(default = "default_auto_archive_days")]
+    pub auto_archive_days: u32,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            mode: RuntimeMode::default(),
+            default_agent: None,
+            model: None,
+            effort: None,
+            extra_instructions: None,
+            knowledge_off: false,
+            auto_scaffold_kb: false,
+            auto_archive_enabled: true,
+            auto_archive_days: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_DAYS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -324,15 +354,26 @@ impl Engine {
     }
 
     pub fn settings(&self) -> EngineSettings {
-        lock(&self.store)
+        let mut s: EngineSettings = lock(&self.store)
             .meta_get("engine_settings")
             .ok()
             .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        s.auto_archive_days = crate::auto_archive::clamp_auto_archive_days(s.auto_archive_days);
+        s
     }
 
     pub fn save_settings(&self, s: &EngineSettings) -> Result<()> {
+        if !(crate::auto_archive::MIN_AUTO_ARCHIVE_DAYS..=crate::auto_archive::MAX_AUTO_ARCHIVE_DAYS)
+            .contains(&s.auto_archive_days)
+        {
+            return Err(EngineError::Invalid(format!(
+                "自动归档天数需在 {} 到 {} 天之间",
+                crate::auto_archive::MIN_AUTO_ARCHIVE_DAYS,
+                crate::auto_archive::MAX_AUTO_ARCHIVE_DAYS
+            )));
+        }
         let v = serde_json::to_string(s).map_err(StoreError::from)?;
         lock(&self.store).meta_set("engine_settings", Some(&v))?;
         Ok(())
@@ -340,6 +381,30 @@ impl Engine {
 
     fn emit(&self, e: EngineEvent) {
         self.sink.emit(e);
+    }
+
+    pub(crate) fn emit_public(&self, e: EngineEvent) {
+        self.emit(e);
+    }
+
+    pub(crate) fn is_task_runtime_busy(&self, task_id: &str) -> bool {
+        let rt = lock(&self.rt);
+        rt.active_tasks.contains(task_id)
+            || rt.stream_cancels.contains_key(task_id)
+            || rt.dispatching_tasks.contains(task_id)
+            || rt.approvals.values().any(|a| a.task_id == task_id)
+            || rt.threads.values().any(|t| t.task_id == task_id && (t.active.is_some() || t.pending_turn.is_some()))
+    }
+
+    pub(crate) async fn detach_idle_handles(&self, sessions: &[Session]) {
+        for s in sessions {
+            if let Some(tid) = &s.engine_thread_id {
+                lock(&self.rt).threads.remove(tid);
+            }
+            if let Some(acp_h) = self.acp_sessions.lock().await.remove(&s.id) {
+                acp_h.client.shutdown().await;
+            }
+        }
     }
 
     // ------------------------------------------------------------ app-server 生命周期
@@ -855,11 +920,7 @@ impl Engine {
         }
         lock(&self.store).ensure_local_exec(task_id)?;
         let mut session = lock(&self.store).current_session(task_id)?;
-        let task = lock(&self.store).get_task(task_id)?;
-        if task.archived_at.is_some() {
-            let t = lock(&self.store).set_task_archived(task_id, false)?;
-            self.emit(EngineEvent::TaskUpdated { task: t });
-        }
+        let mut task = lock(&self.store).get_task(task_id)?;
 
         let target_agent = input
             .agent
@@ -913,6 +974,15 @@ impl Engine {
                 task_id: task_id.to_string(),
             }
         };
+
+        // 若工作区因归档已被释放，先从保留的 Git 分支重建 worktree，再取消归档并派活
+        self.restore_worktree_if_missing(&task, &session).await?;
+        if task.archived_at.is_some() {
+            let t = lock(&self.store).set_task_archived(task_id, false)?;
+            self.emit(EngineEvent::TaskUpdated { task: t.clone() });
+            task = t;
+        }
+        session = lock(&self.store).current_session(task_id)?;
 
         if switched_agent {
             let new_sess = lock(&self.store).add_session_for_agent(task_id, &target_agent)?;
@@ -2369,8 +2439,14 @@ impl Engine {
     fn session_cwd_base(&self, task_id: &str) -> Result<(PathBuf, String)> {
         let s = lock(&self.store).current_session(task_id)?;
         let cwd = s.cwd.ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
+        let cwd_path = PathBuf::from(&cwd);
+        if !cwd_path.is_dir() && s.workspace_mode == WorkspaceMode::Worktree {
+            return Err(EngineError::Invalid(
+                "该会话的隔离工作区已释放（分支已保留），取消归档后可自动恢复并查看改动".into(),
+            ));
+        }
         let base = s.base_commit.ok_or_else(|| EngineError::Invalid("该工作区不是 git 仓库，无法审阅 Diff".into()))?;
-        Ok((PathBuf::from(cwd), base))
+        Ok((cwd_path, base))
     }
 
     pub fn diff_stat(&self, task_id: &str) -> Result<Vec<git::FileStat>> {

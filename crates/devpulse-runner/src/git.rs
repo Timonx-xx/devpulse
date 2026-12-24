@@ -133,13 +133,113 @@ pub fn add_worktree_from(repo: &Path, dir: &Path, branch: &str, base_ref: Option
     Ok(base)
 }
 
-/// 移除 worktree（有未提交改动时保留目录并返回 false）。
+/// 工作区洁净度快照，用于自动归档前安全判定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeState {
+    pub clean: bool,
+    pub dirty_count: usize,
+    pub in_progress_op: bool,
+    pub branch: Option<String>,
+}
+
+/// 检测工作区是否存在未提交改动或进行中的合并/变基/拣选操作。
+pub fn inspect_worktree(dir: &Path) -> Result<WorktreeState> {
+    let porcelain = status_porcelain(dir)?;
+    let dirty_count = porcelain.lines().filter(|l| !l.is_empty()).count();
+    let git_dir_raw = run(dir, &["rev-parse", "--git-dir"])?;
+    let git_dir = {
+        let p = PathBuf::from(&git_dir_raw);
+        if p.is_absolute() { p } else { dir.join(p) }
+    };
+    let in_progress_op = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|marker| git_dir.join(marker).exists());
+    let branch = current_branch(dir);
+    Ok(WorktreeState {
+        clean: dirty_count == 0 && !in_progress_op,
+        dirty_count,
+        in_progress_op,
+        branch,
+    })
+}
+
+pub fn branch_exists(repo: &Path, branch: &str) -> bool {
+    valid_ref_name(branch).is_ok()
+        && run(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
+}
+
+/// 返回分支当前被哪个工作区检出（若未被任何工作区检出则返回 `None`）。
+pub fn branch_worktree_path(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let list = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    let want = format!("branch refs/heads/{branch}");
+    let mut cur: Option<PathBuf> = None;
+    for line in list.split('\0') {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            cur = Some(PathBuf::from(p));
+        } else if line == want {
+            return Ok(cur.take());
+        }
+    }
+    Ok(None)
+}
+
+/// 从已保留的会话分支重建隔离 worktree（归档恢复用）；分支若已被用户手动删除则按基线或 HEAD 重建。
+pub fn reattach_worktree(repo: &Path, dir: &Path, branch: &str, fallback_base: Option<&str>) -> Result<String> {
+    valid_ref_name(branch)?;
+    if dir.is_dir() && is_repo(dir) {
+        return Ok(head_commit(dir).unwrap_or_default());
+    }
+    if dir.exists() {
+        let is_empty_dir = dir.is_dir()
+            && std::fs::read_dir(dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+        if is_empty_dir {
+            let _ = std::fs::remove_dir(dir);
+        } else {
+            return Err(GitError::Invalid(format!(
+                "目标工作区路径已存在非空目录，无法覆盖恢复：{}",
+                dir.display()
+            )));
+        }
+    }
+    let _ = run(repo, &["worktree", "prune"]);
+    if branch_exists(repo, branch) {
+        if let Some(other) = branch_worktree_path(repo, branch)? {
+            let other_canon = std::fs::canonicalize(&other).unwrap_or(other.clone());
+            let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if other_canon != dir_canon {
+                return Err(GitError::Invalid(format!(
+                    "分支 {branch} 当前已在其他工作区（{}）检出，请先在对应目录切换分支后再恢复",
+                    other.display()
+                )));
+            }
+        }
+        if let Some(p) = dir.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let d = dir.to_string_lossy();
+        run(repo, &["worktree", "add", &d, branch])?;
+        let head = head_commit(dir)
+            .or_else(|| run(repo, &["rev-parse", &format!("refs/heads/{branch}")]).ok())
+            .unwrap_or_default();
+        return Ok(head);
+    }
+    // 分支已被用户手动清理时，优先按原基线（若仍在库中），否则按当前 HEAD 重建分支
+    let base_valid = fallback_base
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|b| run(repo, &["rev-parse", "--verify", &format!("{b}^{{commit}}")]).is_ok());
+    add_worktree_from(repo, dir, branch, base_valid)
+}
+
+/// 移除 worktree（有未提交改动或进行中的合并/变基时保留目录并返回 false；分支本身始终保留）。
 pub fn remove_worktree(repo: &Path, dir: &Path, force: bool) -> Result<bool> {
     if !dir.exists() {
         let _ = run(repo, &["worktree", "prune"]);
         return Ok(true);
     }
-    if !force && !status_porcelain(dir)?.is_empty() {
+    if !force && !inspect_worktree(dir)?.clean {
         return Ok(false);
     }
     let d = dir.to_string_lossy();
@@ -1178,6 +1278,46 @@ mod tests {
         assert!(d.contains("+第二行"), "{d}");
         let du = diff_file(p, &base, untracked_name).unwrap();
         assert!(du.contains("+三"), "{du}");
+    }
+
+    #[test]
+    fn remove_and_reattach_worktree_preserves_branch_and_commits() {
+        let repo = init_repo();
+        let p = repo.path();
+        let wt = p.join(".wt").join("restore-s1");
+        let base = add_worktree(p, &wt, "devpulse/restore-s1").unwrap();
+
+        // 干净工作区检测
+        let ws = inspect_worktree(&wt).unwrap();
+        assert!(ws.clean && ws.dirty_count == 0 && !ws.in_progress_op);
+        assert_eq!(ws.branch.as_deref(), Some("devpulse/restore-s1"));
+
+        // 有未提交改动时检测为脏，remove_worktree(false) 拒绝删除
+        std::fs::write(wt.join("work.txt"), "saved work\n").unwrap();
+        let ws_dirty = inspect_worktree(&wt).unwrap();
+        assert!(!ws_dirty.clean && ws_dirty.dirty_count == 1);
+        assert!(!remove_worktree(p, &wt, false).unwrap());
+        assert!(wt.exists());
+
+        // 提交后干净：释放 worktree，分支与提交完整保留
+        commit_all(&wt, "feat: keep me on branch").unwrap();
+        let tip = head_commit(&wt).unwrap();
+        assert!(remove_worktree(p, &wt, false).unwrap());
+        assert!(!wt.exists());
+        assert!(branch_exists(p, "devpulse/restore-s1"));
+
+        // 从保留分支重建 worktree，提交与文件内容完整恢复
+        let restored_head = reattach_worktree(p, &wt, "devpulse/restore-s1", Some(&base)).unwrap();
+        assert_eq!(restored_head, tip);
+        assert!(wt.is_dir());
+        assert_eq!(current_branch(&wt).as_deref(), Some("devpulse/restore-s1"));
+        assert_eq!(std::fs::read_to_string(wt.join("work.txt")).unwrap(), "saved work\n");
+
+        // 若分支已在主仓库检出，重建到其他路径必须明确拒绝
+        assert!(remove_worktree(p, &wt, false).unwrap());
+        checkout(p, "devpulse/restore-s1").unwrap();
+        let err = reattach_worktree(p, &wt, "devpulse/restore-s1", Some(&base)).unwrap_err().to_string();
+        assert!(err.contains("已在其他工作区"), "{err}");
     }
 
     /// 极简临时目录（避免额外依赖）。

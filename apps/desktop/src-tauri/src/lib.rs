@@ -1,5 +1,6 @@
 //! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
+mod archive;
 mod feishu;
 mod hub;
 mod notify;
@@ -672,7 +673,13 @@ async fn update_task(app: tauri::AppHandle, st: State<'_, AppState>, id: String,
     let t = match update {
         TaskUpdate::Rename { title } => store(&st).rename_task(&id, &title, TitleSource::User),
         TaskUpdate::Pin { pinned } => store(&st).set_task_pinned(&id, pinned),
-        TaskUpdate::Archive { archived } => store(&st).set_task_archived(&id, archived),
+        TaskUpdate::Archive { archived } => {
+            return if archived {
+                st.engine.archive_task(&id).await.map(|r| r.task).map_err(err)
+            } else {
+                st.engine.unarchive_task(&id).await.map(|r| r.task).map_err(err)
+            };
+        }
         TaskUpdate::Status { status } => store(&st).set_task_status(&id, status),
         TaskUpdate::Promote { project_id } => return st.engine.promote_scratch(&id, project_id.as_deref()).await.map_err(err),
     }
@@ -1134,6 +1141,7 @@ pub fn run() {
             let github: sync::Handle = Arc::new(devpulse_runner::sync::GithubSync::new(engine.store().clone(), &data_dir));
             sync::spawn_loop(app.handle().clone(), github.clone());
             app.manage(github);
+            archive::spawn_loop(app.handle().clone(), engine.clone());
             feishu::spawn_poll_loop(app.handle().clone(), feishu_svc.clone());
             app.manage(feishu_svc);
             let qa_svc = Arc::new(kb_qa::KbQaService::new(engine.clone()));
@@ -1252,6 +1260,11 @@ pub fn run() {
             pending_approvals,
             update_task,
             delete_task,
+            archive::auto_archive_preview,
+            archive::auto_archive_run,
+            archive::task_archive,
+            archive::task_unarchive,
+            archive::task_workspace_released,
             diff_stat,
             diff_file,
             git_overview,

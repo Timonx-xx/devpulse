@@ -4,6 +4,7 @@ pub mod agents;
 pub mod apifox;
 pub mod appserver;
 pub mod attach;
+pub mod auto_archive;
 pub mod capsule;
 pub mod catalog;
 pub mod codex;

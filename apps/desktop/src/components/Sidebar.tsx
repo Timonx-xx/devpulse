@@ -187,7 +187,7 @@ export function Sidebar() {
           );
         })}
         <button className="side-more" onClick={() => setShowArchived(!showArchived)}>
-          {showArchived ? "隐藏已归档" : "显示已归档"}
+          {showArchived ? "隐藏已归档" : `显示已归档${groups.archived.length ? `（${groups.archived.length}）` : ""}`}
         </button>
       </div>
       <div className="side-foot">
@@ -265,13 +265,16 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
         <MenuItem
           icon="archive"
           onClick={run(async () => {
-            await api.updateTask(task.id, { op: "archive", archived: !task.archived_at });
             if (!task.archived_at) {
-              toast("已归档", task.title, "info");
+              const res = await api.taskArchive(task.id);
+              toast("已归档", res.note ?? task.title, "info");
+            } else {
+              const res = await api.taskUnarchive(task.id);
+              toast("已恢复会话", res.note ?? task.title, "success");
             }
           })}
         >
-          {task.archived_at ? "取消归档" : "归档"}
+          {task.archived_at ? "恢复会话" : "归档"}
         </MenuItem>
         <hr />
         <MenuItem
