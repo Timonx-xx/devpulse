@@ -641,3 +641,15 @@ fn session_last_turn_read_only_tracks_phase_transitions() {
     s.finish_turn(&t2.id, TurnStatus::Completed, None).unwrap();
     assert!(!s.session_last_turn_was_read_only(&sid).unwrap());
 }
+
+#[test]
+fn task_source_is_local_and_removed_on_delete() {
+    let (mut s, pid) = store_with_project();
+    let source = Some(TaskSource::feishu(Some("小林"), Some("交付组")));
+    let d = s.create_task(&NewTask { project_id: Some(pid), source: source.clone(), ..Default::default() }).unwrap();
+    assert_eq!(d.source, source);
+    assert_eq!(s.task_briefs().unwrap()[0].source, source);
+    assert!(!serde_json::to_string(&d.task).unwrap().contains("交付组"));
+    s.delete_task(&d.task.id).unwrap();
+    assert!(s.meta_get(&format!("task_source:{}", d.task.id)).unwrap().is_none());
+}

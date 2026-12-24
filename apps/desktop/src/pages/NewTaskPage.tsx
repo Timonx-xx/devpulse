@@ -61,8 +61,8 @@ export function NewTaskPage({
   initialScratch?: boolean;
   initialPrompt?: string;
   initialBaseRef?: string;
-  fromCapsule?: { no: number; title: string; note?: string };
-  fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
+  fromCapsule?: { source?: import("../api").TaskSource; no: number; title: string; note?: string };
+  fromFeishu?: { author?: string | null; itemId: string; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
 }) {
   const spaceProjects = useStore(scopedProjectsOf);
   const activeSpace = useStore(activeSpaceOf);
@@ -242,6 +242,7 @@ export function NewTaskPage({
       localStorage.setItem("dp.lastAgent", agentId);
       const d = await api.createTask(
         {
+          source: fromCapsule?.source ?? (fromFeishu ? { kind: "feishu", name: fromFeishu.author } : { kind: "desktop" }),
           title: fromCapsule ? `#H-${fromCapsule.no} ${fromCapsule.title}` : fromFeishu ? fromFeishu.title : null,
           project_id: scratch ? null : projectId,
           space_id: activeSpace?.id ?? null,

@@ -1,3 +1,4 @@
+import { SessionInfo } from "../components/SessionInfo";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
@@ -28,7 +29,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const projects = useStore((s) => s.projects);
   const activeTeam = useStore(activeTeamOf);
   const agents = useStore((s) => s.agents);
-  const [panel, setPanel] = useState(false);
+  const [panel, setPanel] = useState<"info" | "changes" | null>(() => window.innerWidth >= 1180 ? "info" : null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
 
@@ -64,7 +65,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   // 改动面板打开时左栏按需让位
   useEffect(() => {
-    layout.setPanel(panel);
+    layout.setPanel(!!panel);
     return () => layout.setPanel(false);
   }, [panel]);
 
@@ -162,7 +163,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     }
   };
   return (
-    <div className={"taskpage" + (panel ? " with-panel" : "")}>
+    <div className={"taskpage" + (panel === "info" ? " with-info" : panel ? " with-panel" : "")}>
       <Toolbar>
         <StatusIcon status={task.status} />
         <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
@@ -203,6 +204,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </button>
         )}
         <MoreMenu detail={detail} running={running} onCompact={handleCompact} />
+        <button className={"btn small" + (panel === "info" ? " on" : "")} aria-pressed={panel === "info"} onClick={() => setPanel(panel === "info" ? null : "info")} title="会话信息">
+          <Icon name="info" size={14} />信息
+        </button>
         {!foreign && session.workspace_mode === "empty_dir" && session.cwd && (
           <button
             className="btn small"
@@ -213,7 +217,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </button>
         )}
         {!foreign && session.workspace_mode !== "empty_dir" && (
-          <button className={"btn small" + (panel ? " on" : "")} aria-pressed={panel} onClick={() => setPanel(!panel)} title="改动面板">
+          <button className={"btn small" + (panel === "changes" ? " on" : "")} aria-pressed={panel === "changes"} onClick={() => setPanel(panel === "changes" ? null : "changes")} title="改动面板">
             <Icon name="diff" size={14} />改动
           </button>
         )}
@@ -299,7 +303,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
         </div>
         {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} inAnalysisPhase={inAnalysisPhase} />}
       </div>
-      {panel && !foreign && <ChangesPanel detail={detail} tick={live.diffTick} onClose={() => setPanel(false)} />}
+      {panel === "info" && <SessionInfo detail={detail} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
+      {panel === "changes" && !foreign && <ChangesPanel detail={detail} tick={live.diffTick} onClose={() => setPanel(null)} />}
     </div>
   );
 }

@@ -154,7 +154,9 @@ export type KbQaEvent =
   | { type: "done"; qa_id: string; status: "completed" | "interrupted" | "failed" | string; error: string | null; usage?: QaUsage | null };
 
 /** 任务最新会话与最新回合摘要。 */
+export interface TaskSource { kind: keyof typeof import("./taskSource").sourceLabels; name?: string | null; group?: string | null }
 export interface TaskBrief {
+  source?: TaskSource | null;
   task_id: string; engine: string; model: string | null; exec_device: string; branch: string | null; turns: number;
   turn_status: Turn["status"] | null; started_at: number | null; ended_at: number | null; failure_message: string | null;
 }
@@ -338,7 +340,7 @@ export interface HubProjectMember {
   added_at: number;
   disabled: boolean;
 }
-export interface TaskDetail { task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
+export interface TaskDetail { source?: TaskSource | null; task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
 export interface ProjectView {
   id: string; space_id: string; name: string; remote_url: string | null;
   hub_project_id?: string | null;
@@ -875,6 +877,9 @@ export interface TaskResultPage {
   text: string;
 }
 export interface CapsuleSourceMeta {
+  req_batch_id?: string;
+  sender_name?: string;
+  chat_name?: string;
   binding_id?: string;
   binding_title?: string;
   app_token?: string;
@@ -1517,7 +1522,7 @@ export const api = {
   turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),
   createTask: (
-    input: { title?: string | null; project_id?: string | null; space_id?: string | null; scratch?: boolean; in_place?: boolean; base_ref?: string | null; engine?: string | null },
+    input: { source?: TaskSource; title?: string | null; project_id?: string | null; space_id?: string | null; scratch?: boolean; in_place?: boolean; base_ref?: string | null; engine?: string | null },
     prompt: string,
     attachments: string[] = [],
     model?: string | null,

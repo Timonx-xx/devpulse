@@ -8,8 +8,8 @@ export type View =
       scratch?: boolean;
       prompt?: string;
       baseRef?: string;
-      fromCapsule?: { no: number; title: string; note?: string };
-      fromFeishu?: { itemId: string; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
+      fromCapsule?: { source?: import("./api").TaskSource; no: number; title: string; note?: string };
+      fromFeishu?: { author?: string | null; itemId: string; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
     }
   | { kind: "task"; id: string }
   | { kind: "overview" }

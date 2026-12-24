@@ -631,6 +631,10 @@ impl Store {
                 )?;
             }
         }
+        if let Some(source) = &input.source {
+            tx.execute("INSERT INTO meta(key,value) VALUES (?1,?2)",
+                params![format!("task_source:{task_id}"), serde_json::to_string(source)?])?;
+        }
         tx.commit()?;
         self.task_detail(&task_id)
     }
@@ -683,7 +687,8 @@ impl Store {
                     (SELECT COUNT(*) FROM turns c JOIN sessions cs ON cs.id=c.session_id WHERE cs.task_id=s.task_id),
                     t.status, t.started_at, t.ended_at, t.failure_message,
                     (SELECT u.model FROM turn_usage u JOIN turns m ON m.id=u.turn_id
-                     WHERE m.session_id=s.id AND u.model IS NOT NULL ORDER BY m.ordinal DESC LIMIT 1)
+                     WHERE m.session_id=s.id AND u.model IS NOT NULL ORDER BY m.ordinal DESC LIMIT 1),
+                    (SELECT value FROM meta WHERE key='task_source:' || k.id)
              FROM tasks k
              JOIN sessions s ON s.id=(SELECT id FROM sessions WHERE task_id=k.id AND deleted_at IS NULL
                                       ORDER BY created_at DESC, id DESC LIMIT 1)
@@ -692,6 +697,7 @@ impl Store {
         )?;
         let rows = st.query_map([], |r| {
             Ok(TaskBrief {
+                source: r.get::<_, Option<String>>(10)?.and_then(|v| serde_json::from_str(&v).ok()),
                 task_id: r.get(0)?,
                 engine: r.get(1)?,
                 exec_device: r.get(2)?,
@@ -895,7 +901,9 @@ impl Store {
             let mut su = self.conn.prepare(&format!("SELECT {USAGE_COLS} FROM turn_usage u JOIN turns t ON t.id=u.turn_id WHERE t.session_id=?1"))?;
             usage.extend(su.query_map([&s.id], |r| usage_at(r, 0))?.collect::<std::result::Result<Vec<_>, _>>()?.into_iter().flatten());
         }
-        Ok(TaskDetail { task, sessions, turns, items, usage })
+        let source = self.meta_get(&format!("task_source:{task_id}"))?
+            .and_then(|v| serde_json::from_str(&v).ok());
+        Ok(TaskDetail { source, task, sessions, turns, items, usage })
     }
 
     pub fn rename_task(&mut self, id: &str, title: &str, source: TitleSource) -> Result<Task> {
@@ -959,6 +967,7 @@ impl Store {
         let task = self.get_task(id)?;
         self.ensure_local_exec(id)?;
         let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM meta WHERE key=?1", [format!("task_source:{id}")])?;
         if task.scratch {
             tx.execute(
                 "DELETE FROM turn_items WHERE session_id IN (SELECT id FROM sessions WHERE task_id=?1)",

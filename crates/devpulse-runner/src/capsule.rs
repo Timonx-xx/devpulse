@@ -1756,6 +1756,7 @@ mod tests {
                 scratch: false,
                 in_place: true,
                 base_ref: None,
+                source: None,
                 engine: None,
             })
             .unwrap();

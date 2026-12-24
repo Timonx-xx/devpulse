@@ -1,0 +1,25 @@
+// @vitest-environment happy-dom
+import { expect, test, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { CapsuleItem, TaskDetail } from "../src/api";
+import { capsuleSource, taskSource } from "../src/taskSource";
+import { SessionInfo } from "../src/components/SessionInfo";
+
+vi.mock("../src/store", () => ({ useStore: (select: Function) => select({ agents: [], devices: { d: "Mini" }, deviceId: "d" }) }));
+const detail = {
+  task: { status: "done", title: "修复" }, sessions: [{ id: "s", exec_device: "d", engine: "codex", branch: "fix" }],
+  turns: [{ session_id: "s", id: "t", prompt: "[团队飞书群「X」· 来自 未验证]", started_at: 1000, ended_at: 62000 }],
+  usage: [{ turn_id: "t", model: "m1", effort: "high" }],
+} as TaskDetail;
+
+test("飞书来源只展示结构化姓名，缺失时不从正文补人名", () => {
+  const render = (d: TaskDetail) => renderToStaticMarkup(<SessionInfo detail={d} project="项目" close={() => {}} />);
+  expect(taskSource(detail)).toEqual({ kind: "feishu" });
+  expect(render(detail)).toContain("飞书提单");
+  expect(render(detail)).not.toContain("未验证");
+  const source = capsuleSource({ source_kind: "feishu_record", source_meta: { reporter_name: "林工", chat_name: "研发组" } } as CapsuleItem);
+  const html = render({ ...detail, source });
+  for (const label of ["研发组","林工","1:01","Mini","high","m1","fix","Codex"]) expect(html).toContain(label);
+  expect(capsuleSource({source_meta:{req_batch_id:"r"},source_kind:"feishu_record"} as CapsuleItem).kind).toBe("requirement");
+  expect(capsuleSource({from_name:"小陈"} as CapsuleItem).kind).toBe("capsule");
+});

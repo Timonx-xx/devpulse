@@ -1,3 +1,4 @@
+import { capsuleSource } from "../taskSource";
 import { ClaimButtons } from "../components/ClaimButtons";
 import { useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -447,7 +448,7 @@ export function CapsulesPage() {
           kind: "new",
           projectId: localProj?.id,
           prompt: buildClaimDispatchPrompt(c),
-          fromCapsule: { no: c.no, title: c.title, note: c.source_url ? "来自飞书待认领池" : "来自项目待认领池" },
+          fromCapsule: { source: capsuleSource(c), no: c.no, title: c.title, note: c.source_url ? "来自飞书待认领池" : "来自项目待认领池" },
         });
       }
     } catch (e) {
@@ -1255,6 +1256,7 @@ function NewCapsuleDialog({
 /** 复用的接收方一键恢复现场面板（Hub 胶囊与本机快照共用）。 */
 function RestorePanel({
   capsuleNo,
+  source,
   tagPrefix,
   title,
   body,
@@ -1268,6 +1270,7 @@ function RestorePanel({
   onClose,
 }: {
   capsuleNo: number;
+  source: import("../api").TaskSource;
   tagPrefix: "H" | "L";
   title: string;
   body: string;
@@ -1311,6 +1314,7 @@ function RestorePanel({
       if (mode === "direct") {
         const d = await api.createTask(
           {
+            source,
             title: `#${tagPrefix}-${capsuleNo} ${title}`,
             project_id: targetProject.id,
             scratch: false,
@@ -1331,7 +1335,7 @@ function RestorePanel({
           projectId: targetProject.id,
           prompt: preview.prompt,
           baseRef: targetHasRepo ? (preview.plan.matched_ref ?? undefined) : undefined,
-          fromCapsule: { no: capsuleNo, title, note: preview.plan.note },
+          fromCapsule: { source, no: capsuleNo, title, note: preview.plan.note },
         });
       }
     } catch (e) {
@@ -1467,6 +1471,7 @@ function LocalCapsuleView({
 
       <RestorePanel
         capsuleNo={c.no}
+        source={{ kind: "snapshot" }}
         tagPrefix="L"
         title={c.title}
         body={c.body}
@@ -1575,7 +1580,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
           kind: "new",
           projectId: targetProject?.id,
           prompt: buildClaimDispatchPrompt(c),
-          fromCapsule: { no: c.no, title: c.title, note: "来自项目待认领池" },
+          fromCapsule: { source: capsuleSource(c), no: c.no, title: c.title, note: "来自项目待认领池" },
         });
       } else {
         load();
@@ -1691,6 +1696,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       {canRestore && (
         <RestorePanel
           capsuleNo={c.no}
+          source={capsuleSource(c)}
           tagPrefix="H"
           title={c.title}
           body={c.body}

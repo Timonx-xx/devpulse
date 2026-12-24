@@ -1586,3 +1586,28 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 .drift-ack-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--r-md); background: color-mix(in srgb, var(--warn) 9%, var(--win2)); border: .5px solid color-mix(in srgb, var(--warn) 35%, transparent); }
 .drift-ack-check { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; cursor: pointer; line-height: 1.45; }
 .drift-ack-check input { margin-top: 3px; }
+
+.taskpage.with-info { grid-template-columns: minmax(0,1fr) clamp(250px,25%,310px); }
+.session-info { overflow: auto; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.session-info section { margin: 0 18px; padding: 18px 0; border-top: 1px solid var(--sep); }
+.session-info h3 { margin: 0 0 14px; font-size: 13px; }
+.session-info dl { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 12px; margin: 0; line-height: 1.55; }
+.session-info dt { color: var(--l2); }
+.session-info dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.source-person { display: flex; gap: 5px; justify-content: flex-end; align-items: center; margin-top: 4px; }
+.source-person .avatar { width: 20px; height: 20px; font-size: 11px; }
+.agent-mark, .source-mark, .project-dot { display: inline-grid; place-items: center; margin-right: 5px; vertical-align: middle; }
+.agent-mark { width: 18px; height: 16px; border-radius: 5px; font: 650 10px var(--font); color: var(--accent-fg); background: color-mix(in srgb,currentColor 11%,transparent); }
+.agent-mark[data-engine="claude"], .source-mark.requirement { color: var(--warn); }
+.agent-mark[data-engine="opencode"], [data-state="已完成"] { color: var(--ok); }
+.agent-mark[data-engine="antigravity"], .source-mark.capsule { color: var(--g4); }
+.agent-mark[data-engine="grok"] { color: var(--l1); }
+.project-dot { width: 7px; height: 7px; border-radius: 50%; }
+.source-mark.feishu, [data-state="进行中"] { color: var(--accent-fg); }
+[data-state="执行失败"] { color: var(--danger); }
+[data-state="已归档"], [data-state="已停止"] { color: var(--l2); }
+[data-state="待处理"], [data-state="等待审批"] { color: var(--warn); }
+@media (max-width: 760px) {
+  .taskpage.with-info { position: relative; grid-template-columns: minmax(0,1fr); }
+  .session-info { position: absolute; inset: var(--bar-h) 0 0 auto; width: min(300px,100%); z-index: 4; }
+}

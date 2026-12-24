@@ -289,6 +289,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
         projectId: draft.project_id,
         prompt: draft.prompt,
         fromFeishu: {
+          author: item.author_name,
           itemId: draft.item_id,
           title: draft.title,
           sourceUrl: draft.source_url,

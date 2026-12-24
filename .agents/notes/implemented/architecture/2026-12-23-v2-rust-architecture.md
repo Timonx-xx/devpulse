@@ -116,3 +116,5 @@ date: 2026-12-23
 - Hub 使用 SQLite user_version 2，后续迁移须递增 upgrade::VERSION。已有文件库跨版本时先备份，迁移返回错误则恢复并退出。配套密钥需随卷另行保存。
 - POST /api/members/{id}/transfer 在即时事务内交换管理员与普通成员角色，撤销双方会话和原管理员有效邀请。离开或注销时未完认领回池、定向退回，历史归属保留。邀请在 expires_at 毫秒即失效。
 - 桌面发送团队胶囊时先写本机 meta，按空间与成员隔离，随 HubSyncScheduler 补发。POST /api/capsules 携带 request_id，Hub 在同一事务内保存成员请求回执、胶囊和通知。同键不同内容返回 409。Patch 附件与管理操作不排队。诊断包仅导出固定构建信息和连接统计。
+### 桌面会话来源
+- 创建时将入口类别、可用的群名与发起人名写入本机 meta 的 `task_source:<task_id>`，随任务删除。仅 TaskDetail / TaskBrief 读取，不进入任务同步。飞书派活取 dispatch 或个人机器人消息，胶囊取 source_meta（需求批次优先），不从历史正文猜测姓名。

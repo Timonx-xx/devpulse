@@ -800,7 +800,7 @@ fn build_source_meta(
     if let Some(raw) = existing_meta_raw
         && let Ok(Value::Object(prev)) = serde_json::from_str::<Value>(raw)
     {
-        for keep in ["resolution_note", "handover_notified_to", "last_writeback"] {
+        for keep in ["resolution_note", "handover_notified_to", "last_writeback", "chat_name", "sender_name", "intake_card_message_id"] {
             if let Some(v) = prev.get(keep) {
                 obj.insert(keep.to_string(), v.clone());
             }

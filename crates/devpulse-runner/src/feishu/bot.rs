@@ -1379,6 +1379,7 @@ impl FeishuBotService {
             scratch: resolved_project.is_none(),
             in_place: false,
             base_ref: None,
+            source: Some(devpulse_core::model::TaskSource::feishu(msg.sender_name.as_deref(), msg.place.name.as_deref())),
             engine: None,
         };
 

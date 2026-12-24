@@ -201,6 +201,8 @@ pub struct Turn {
 /// 任务一行摘要：最新会话与最新回合（任务栏、概览用，不含任何会话内容）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TaskBrief {
+    #[serde(default)]
+    pub source: Option<TaskSource>,
     pub task_id: String,
     pub engine: String,
     /// 最新会话里最近一次记录到的实际模型；未采集到（旧回合、其他设备同步来的任务）时为空。
@@ -291,9 +293,25 @@ pub struct ProjectView {
     pub merged_ids: Vec<String>,
 }
 
+/// 创建时的展示信息，仅保存在本机，不进入 Task 同步快照。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskSource {
+    pub kind: String,
+    pub name: Option<String>,
+    pub group: Option<String>,
+}
+
+impl TaskSource {
+    pub fn feishu(name: Option<&str>, group: Option<&str>) -> Self {
+        Self { kind: "feishu".into(), name: name.map(str::to_owned), group: group.map(str::to_owned) }
+    }
+}
+
 /// 新建任务入参。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NewTask {
+    #[serde(default)]
+    pub source: Option<TaskSource>,
     pub title: Option<String>,
     pub project_id: Option<String>,
     /// 可选：临时会话归属空间（非临时任务自动继承所选项目的 `space_id`）。
@@ -315,6 +333,8 @@ pub struct NewTask {
 /// 任务详情视图（任务 + 当前会话 + 回合 + 条目）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDetail {
+    #[serde(default)]
+    pub source: Option<TaskSource>,
     pub task: Task,
     pub sessions: Vec<Session>,
     pub turns: Vec<Turn>,

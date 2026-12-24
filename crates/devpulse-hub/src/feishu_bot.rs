@@ -1428,9 +1428,8 @@ async fn handle_intake_message(
                 ),
                 ..Default::default()
             };
-            if let Ok(card_mid) = api.send_card(&msg.place, Some(&msg.message_id), &card).await
-                && !outcome.capsule_id.is_empty()
-                && !card_mid.is_empty()
+            let card_mid = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+            if !outcome.capsule_id.is_empty()
             {
                 let db = hub.db();
                 let existing: Option<String> = db
@@ -1443,7 +1442,13 @@ async fn handle_intake_message(
                     .and_then(|s| serde_json::from_str::<Value>(s).ok())
                     .and_then(|v| v.as_object().cloned())
                     .unwrap_or_default();
-                obj.insert("intake_card_message_id".into(), json!(card_mid));
+                if let Ok(mid) = card_mid && !mid.is_empty() {
+                    obj.insert("intake_card_message_id".into(), json!(mid));
+                }
+                if matches!(msg.place.kind, ChatKind::Group) {
+                    obj.insert("chat_name".into(), json!(msg.place.name));
+                }
+                obj.insert("sender_name".into(), json!(reporter_name));
                 if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
                     let _ = db.execute(
                         "UPDATE capsules SET source_meta_json=?1 WHERE id=?2",

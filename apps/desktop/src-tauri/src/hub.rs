@@ -2596,6 +2596,7 @@ impl HubDispatchBridge {
                 scratch: resolved_proj.is_none(),
                 in_place: false,
                 base_ref: None,
+                source: Some(devpulse_core::model::TaskSource::feishu(item["sender_name"].as_str(), chat_name)),
                 engine: None,
             };
             match self
