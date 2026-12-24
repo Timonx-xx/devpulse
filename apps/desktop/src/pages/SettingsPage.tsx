@@ -92,6 +92,18 @@ const CLOSE_BEHAVIOR_OPTIONS: { value: CloseBehavior; label: string; hint: strin
 ];
 
 const ARCHIVE_DAY_PRESETS = [3, 7, 14, 30];
+const MS_PER_HOUR = 3_600_000;
+const MS_PER_DAY = 86_400_000;
+
+/** 将归档倒计时格式化为无术语的大白话。 */
+export function formatArchiveWhen(c: Pick<AutoArchiveCandidate, "status" | "remaining_ms">): string {
+  if (c.status === "ready" || c.remaining_ms <= 0) return "即将归档";
+  if (c.remaining_ms < MS_PER_HOUR) return "1 小时内归档";
+  const hours = Math.max(1, Math.round(c.remaining_ms / MS_PER_HOUR));
+  if (hours < 24) return `${hours} 小时后归档`;
+  const days = Math.max(1, Math.round(c.remaining_ms / MS_PER_DAY));
+  return `${days} 天后归档`;
+}
 
 function Look({ s, save }: { s: EngineSettings | null; save: (next: EngineSettings) => Promise<void> }) {
   const theme = useTheme();
@@ -159,8 +171,7 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
   const [preview, setPreview] = useState<AutoArchivePreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
-  const [showAllUpcoming, setShowAllUpcoming] = useState(false);
-  const [showProtected, setShowProtected] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     setDaysInput(String(s.auto_archive_days || 7));
@@ -172,14 +183,13 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
     return n;
   })();
 
+  const activeDays = parsedDays ?? (s.auto_archive_days || 7);
+
   const loadPreview = async (daysOverride?: number | null) => {
     setLoading(true);
     try {
       const p = await api.autoArchivePreview(daysOverride ?? parsedDays ?? s.auto_archive_days);
       setPreview(p);
-      if (p.protected.some((c) => c.remaining_ms === 0)) {
-        setShowProtected(true);
-      }
     } catch (e) {
       toastError(e, "读取归档前列表失败");
     } finally {
@@ -208,27 +218,23 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
     await loadPreview(n);
   };
 
-  const pinProtect = async (c: AutoArchiveCandidate) => {
+  const keepSession = async (c: AutoArchiveCandidate) => {
     try {
       await api.updateTask(c.task_id, { op: "pin", pinned: true });
-      toast("已置顶保护", `「${c.title}」将永不自动归档`, "success");
+      toast("已设为保留", `「${c.title}」将不会自动归档`, "success");
       await loadPreview();
     } catch (e) {
-      toastError(e, "置顶失败");
+      toastError(e, "保留失败");
     }
   };
 
   const runNow = async () => {
     if (!preview || preview.ready.length === 0 || running) return;
-    const wtCount = preview.ready.filter((c) => c.worktree_exists).length;
     const ok = await confirmDialog(
-      `立即归档 ${preview.ready.length} 个满期会话？`,
+      `立即收起 ${preview.ready.length} 个已满期会话？`,
       <div>
-        <p>
-          将归档列表中的 {preview.ready.length} 个已满期且工作区干净的会话
-          {wtCount > 0 ? `，并释放 ${wtCount} 个隔离 worktree 目录（Git 分支完整保留，可随时恢复）` : ""}。
-        </p>
-        <p className="muted small">有未提交改动、运行中或已置顶的会话不会受影响。</p>
+        <p>将收起列表中的 {preview.ready.length} 个已满期会话，代码分支会保留，随时可在「已归档」恢复。</p>
+        <p className="muted small">有未提交改动、进行中或已保留的会话不会受影响。</p>
       </div>,
       { okText: "立即归档" },
     );
@@ -239,7 +245,7 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
       if (r.archived_count > 0) {
         toast(
           `已归档 ${r.archived_count} 个会话`,
-          r.released_worktrees > 0 ? `释放了 ${r.released_worktrees} 个 worktree，分支均已保留` : "可在左侧「已归档」随时恢复",
+          "代码分支均已保留，可在左侧「已归档」随时恢复",
           "success",
         );
       } else {
@@ -254,28 +260,19 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
   };
 
   const openTask = (taskId: string) => actions.go({ kind: "task", id: taskId });
-  const upcomingShown = preview ? (showAllUpcoming ? preview.upcoming : preview.upcoming.slice(0, 6)) : [];
-  const totalEvaluated = preview ? preview.ready.length + preview.upcoming.length + preview.protected.length : 0;
-
-  const badgeOf = (c: AutoArchiveCandidate) => {
-    switch (c.reason_code) {
-      case "pinned": return <span className="pill">已置顶</span>;
-      case "running": return <span className="pill s-attention">运行中</span>;
-      case "dirty": return <span className="pill s-attention">未提交改动 {c.dirty_count || ""}</span>;
-      case "detached_head": return <span className="pill s-attention">游离 HEAD</span>;
-      default: return c.status === "ready" ? <span className="pill s-done">待归档</span> : <span className="pill">即将到期</span>;
-    }
-  };
+  const candidates = useMemo(
+    () => (preview ? [...preview.ready, ...preview.upcoming] : []),
+    [preview],
+  );
 
   return (
-    <Group
-      title="会话自动归档"
-      note="已完成或闲置满设定天数且工作区干净的本地会话会自动归档并释放 worktree，Git 分支始终保留，取消归档或继续派活时自动重建工作区；有未提交改动、运行中（含等待审批）或已置顶的会话永不自动归档。"
-    >
+    <Group title="会话自动归档">
       <label className="fr">
         <div className="fr-t">
           开启会话自动归档
-          <small>后台每 30 分钟巡检一次，仅处理本机执行且工作区干净的会话</small>
+          <small>
+            闲置超过 {activeDays} 天的已完成会话自动收起，代码分支保留、随时可恢复；有未提交改动或进行中的不会动
+          </small>
         </div>
         <input
           type="checkbox"
@@ -284,7 +281,7 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
           onChange={(e) => save({ ...s, auto_archive_enabled: e.target.checked })}
         />
       </label>
-      <Row label="闲置归档天数" desc="默认 7 天（范围 1～365 天），修改后下方归档前列表实时预览">
+      <Row label="闲置天数">
         <div className="archive-days">
           <div className="archive-presets">
             {ARCHIVE_DAY_PRESETS.map((d) => (
@@ -323,121 +320,62 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
         </div>
       </Row>
 
-      <div className="fr stack archive-preview-box">
-        <div className="archive-head">
-          <div className="fr-t">
-            归档前列表
-            <small>
-              {preview
-                ? `当前阈值 ${preview.days} 天 · 待归档 ${preview.ready.length} · 即将到期 ${preview.upcoming.length} · 受保护 ${preview.protected.length}`
-                : "正在扫描本机会话与工作区状态…"}
-            </small>
-          </div>
-          <div className="archive-actions">
-            <button className="btn small" disabled={loading || running} onClick={() => loadPreview()}>
-              {loading ? "扫描中…" : "刷新列表"}
-            </button>
+      <div className={"fr archive-preview-box" + (expanded && candidates.length > 0 ? " stack" : "")}>
+        <div className="archive-summary-row">
+          {!preview && loading ? (
+            <span className="archive-summary-muted">正在统计即将自动归档的会话…</span>
+          ) : candidates.length === 0 ? (
+            <span className="archive-summary-muted">暂无即将自动归档的会话</span>
+          ) : (
             <button
-              className="btn small primary"
-              disabled={running || loading || !preview || preview.ready.length === 0}
+              type="button"
+              className="archive-summary-btn"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              <span>即将自动归档 {candidates.length} 个</span>
+              <span className="archive-summary-sep" aria-hidden="true"> · </span>
+              <span className="archive-summary-act">{expanded ? "收起" : "查看"}</span>
+            </button>
+          )}
+          {expanded && preview && preview.ready.length > 0 && (
+            <button
+              type="button"
+              className="btn small"
+              disabled={running || loading}
               onClick={runNow}
             >
-              {running ? "归档中…" : `立即归档（${preview?.ready.length ?? 0}）`}
+              {running ? "归档中…" : `立即归档（${preview.ready.length}）`}
             </button>
-          </div>
+          )}
         </div>
 
-        {preview && totalEvaluated === 0 && (
-          <div className="archive-empty muted small">当前没有未归档的本地会话。</div>
-        )}
-
-        {preview && preview.ready.length > 0 && (
-          <div className="archive-sec">
-            <div className="archive-sec-h">待归档（已满 {preview.days} 天且工作区干净，{preview.ready.length} 个）</div>
-            <div className="archive-list">
-              {preview.ready.map((c) => (
-                <div key={c.task_id} className="archive-item">
-                  <div className="archive-main">
-                    <div className="archive-title-row">
-                      <button type="button" className="archive-link" onClick={() => openTask(c.task_id)}>{c.title}</button>
-                      {badgeOf(c)}
-                      {c.worktree_exists && <span className="pill">释放 worktree</span>}
-                    </div>
-                    <div className="archive-meta">
-                      <span>{c.project_name ?? "临时/独立会话"}</span>
-                      {c.branch && <code>{c.branch}</code>}
-                      <span>{c.reason}</span>
-                    </div>
-                  </div>
-                  <div className="archive-item-ops">
-                    <button className="btn small" title="置顶后将永不自动归档" onClick={() => pinProtect(c)}>
-                      <Icon name="pin" size={12} />置顶保护
-                    </button>
+        {expanded && candidates.length > 0 && (
+          <div className="archive-list">
+            {candidates.map((c) => (
+              <div key={c.task_id} className="archive-item">
+                <div className="archive-main">
+                  <button type="button" className="archive-link" onClick={() => openTask(c.task_id)}>
+                    {c.title}
+                  </button>
+                  <div className="archive-meta">
+                    <span>{c.project_name || "独立会话"}</span>
+                    <span className="archive-meta-sep" aria-hidden="true">·</span>
+                    <span>{formatArchiveWhen(c)}</span>
                   </div>
                 </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {preview && preview.upcoming.length > 0 && (
-          <div className="archive-sec">
-            <div className="archive-sec-h">即将到期（工作区干净，{preview.upcoming.length} 个）</div>
-            <div className="archive-list">
-              {upcomingShown.map((c) => (
-                <div key={c.task_id} className="archive-item">
-                  <div className="archive-main">
-                    <div className="archive-title-row">
-                      <button type="button" className="archive-link" onClick={() => openTask(c.task_id)}>{c.title}</button>
-                      {c.worktree_exists && <span className="pill">含 worktree</span>}
-                    </div>
-                    <div className="archive-meta">
-                      <span>{c.project_name ?? "临时/独立会话"}</span>
-                      {c.branch && <code>{c.branch}</code>}
-                      <span>{c.reason}</span>
-                    </div>
-                  </div>
-                  <div className="archive-item-ops">
-                    <button className="btn small" title="置顶后将永不自动归档" onClick={() => pinProtect(c)}>
-                      <Icon name="pin" size={12} />置顶保护
-                    </button>
-                  </div>
+                <div className="archive-item-ops">
+                  <button
+                    type="button"
+                    className="btn small"
+                    title="设为保留后将不会自动归档"
+                    onClick={() => keepSession(c)}
+                  >
+                    保留
+                  </button>
                 </div>
-              ))}
-            </div>
-            {preview.upcoming.length > 6 && (
-              <button type="button" className="link archive-more" onClick={() => setShowAllUpcoming((v) => !v)}>
-                {showAllUpcoming ? "收起即将到期列表" : `展开其余 ${preview.upcoming.length - 6} 个会话`}
-              </button>
-            )}
-          </div>
-        )}
-
-        {preview && preview.protected.length > 0 && (
-          <div className="archive-sec">
-            <button type="button" className="archive-toggle" onClick={() => setShowProtected((v) => !v)}>
-              <Icon name="chevron" size={12} className={showProtected ? "rot" : ""} />
-              受保护会话（永不自动归档，{preview.protected.length} 个）
-            </button>
-            {showProtected && (
-              <div className="archive-list">
-                {preview.protected.map((c) => (
-                  <div key={c.task_id} className="archive-item muted-item">
-                    <div className="archive-main">
-                      <div className="archive-title-row">
-                        <button type="button" className="archive-link" onClick={() => openTask(c.task_id)}>{c.title}</button>
-                        {badgeOf(c)}
-                      </div>
-                      <div className="archive-meta">
-                        <span>{c.project_name ?? "临时/独立会话"}</span>
-                        {c.branch && <code>{c.branch}</code>}
-                        <span>{c.reason}</span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
               </div>
-            )}
+            ))}
           </div>
         )}
       </div>
