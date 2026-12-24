@@ -1545,6 +1545,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/dispatches/{id}/result", post(feishu_bot::report_result))
         .route("/api/feishu/dispatches/{id}/approval", post(feishu_bot::post_approval))
         .route("/api/feishu/dispatches/{id}/approvals/{approval_id}", delete(feishu_bot::ack_approval))
+        .route("/api/feishu/dispatches/{id}/actions/ack", delete(feishu_bot::ack_action))
         .layer(axum::middleware::from_fn_with_state(hub.clone(), team_guard))
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(hub)

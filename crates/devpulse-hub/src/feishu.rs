@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS feishu_dispatches (
   reply_card_id   TEXT,
   project_hint    TEXT,
   force_new       INTEGER NOT NULL DEFAULT 0,
+  mode            TEXT NOT NULL DEFAULT 'analysis',
   prompt          TEXT NOT NULL,
   status          TEXT NOT NULL DEFAULT 'queued',
   task_id         TEXT,
@@ -115,9 +116,27 @@ CREATE TABLE IF NOT EXISTS feishu_dispatch_approvals (
   created_at         INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_feishu_approvals_dispatch ON feishu_dispatch_approvals(dispatch_id);
+CREATE TABLE IF NOT EXISTS feishu_dispatch_actions (
+  token_execute      TEXT PRIMARY KEY,
+  token_cancel       TEXT NOT NULL UNIQUE,
+  dispatch_id        TEXT NOT NULL REFERENCES feishu_dispatches(id) ON DELETE CASCADE,
+  task_id            TEXT,
+  target_user_id     TEXT NOT NULL,
+  authorized_open_id TEXT NOT NULL,
+  task_title         TEXT NOT NULL,
+  project_name       TEXT,
+  branch             TEXT,
+  agent              TEXT,
+  summary            TEXT NOT NULL,
+  card_message_id    TEXT NOT NULL,
+  decision           TEXT,
+  decided_at         INTEGER,
+  created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feishu_actions_dispatch ON feishu_dispatch_actions(dispatch_id);
 "#;
 
-/// 旧库无损补列：为既有 `feishu_config` 补充 `ws_enabled` 与 `brand`。
+/// 旧库无损补列：为既有 `feishu_config` 补充 `ws_enabled` / `brand`，为 `feishu_dispatches` 补充 `mode`。
 pub fn ensure_feishu_bot_columns(conn: &Connection) -> rusqlite::Result<()> {
     let mut st = conn.prepare("PRAGMA table_info(feishu_config)")?;
     let cols: Vec<String> = st
@@ -129,6 +148,14 @@ pub fn ensure_feishu_bot_columns(conn: &Connection) -> rusqlite::Result<()> {
     }
     if !cols.iter().any(|c| c == "brand") {
         conn.execute("ALTER TABLE feishu_config ADD COLUMN brand TEXT NOT NULL DEFAULT 'feishu'", [])?;
+    }
+    let mut dst = conn.prepare("PRAGMA table_info(feishu_dispatches)")?;
+    let dcols: Vec<String> = dst
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !dcols.iter().any(|c| c == "mode") {
+        conn.execute("ALTER TABLE feishu_dispatches ADD COLUMN mode TEXT NOT NULL DEFAULT 'analysis'", [])?;
     }
     Ok(())
 }

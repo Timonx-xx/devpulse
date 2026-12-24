@@ -436,17 +436,105 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
 
 interface Edit { s: EngineSettings; setS: (s: EngineSettings) => void; save: (s: EngineSettings) => void }
 
+const L0_PRESETS = [1500, 2500, 4000];
+const L1_PRESETS = [1000, 1500, 2500];
+
 function Prompt({ s, setS, save }: Edit) {
   const [text, setText] = useState("");
   const [show, setShow] = useState(false);
+  const l0Cap = s.kb_l0_max_tokens || 2500;
+  const l1Cap = s.kb_l1_max_tokens || 1500;
+  const [l0Input, setL0Input] = useState(String(l0Cap));
+  const [l1Input, setL1Input] = useState(String(l1Cap));
+  useEffect(() => { setL0Input(String(s.kb_l0_max_tokens || 2500)); }, [s.kb_l0_max_tokens]);
+  useEffect(() => { setL1Input(String(s.kb_l1_max_tokens || 1500)); }, [s.kb_l1_max_tokens]);
   useEffect(() => { api.basePrompt().then(setText).catch(() => {}); }, []);
+
+  const commitL0 = (raw?: number) => {
+    const n = raw ?? Number.parseInt(l0Input.trim(), 10);
+    if (!Number.isFinite(n) || n < 500 || n > 4000) {
+      toast("L0 上限无效", "请输入 500～4000 之间的整数（硬顶 4000）", "warn");
+      setL0Input(String(l0Cap));
+      return;
+    }
+    setL0Input(String(n));
+    if (n !== s.kb_l0_max_tokens) save({ ...s, kb_l0_max_tokens: n });
+  };
+
+  const commitL1 = (raw?: number) => {
+    const n = raw ?? Number.parseInt(l1Input.trim(), 10);
+    if (!Number.isFinite(n) || n < 300 || n > 2500) {
+      toast("L1 上限无效", "请输入 300～2500 之间的整数（硬顶 2500）", "warn");
+      setL1Input(String(l1Cap));
+      return;
+    }
+    setL1Input(String(n));
+    if (n !== s.kb_l1_max_tokens) save({ ...s, kb_l1_max_tokens: n });
+  };
+
   return (
     <>
-      <Group title="知识库" note="支持自动发现项目根 docs/、根 .ai/ 与子项目 .ai/；不会覆盖已有文件。">
+      <Group title="知识库（L0–L3 分层预算注入）" note="首轮自动注入总量严格 ≤ 6,500 tokens，静态前缀顺序稳定以命中 Prompt Cache；参考/接口文档仅注入标题+路径索引，Agent 按需通过只读检索工具拉取。">
         <label className="fr">
-          <div className="fr-t">派活时附带相关条目<small>规范（AGENT_RULES）与操作规程为派活必读，变更流水降权，历史快照仅供检索不注入（最多 6 篇）</small></div>
+          <div className="fr-t">派活时按预算分层注入知识库<small>L0 派活必读核心全文注入（超限降级指针）；L1 仅给标题+路径+一句话索引（故障复盘与红黑榜永不裁）；低相关不预载</small></div>
           <input type="checkbox" className="switch" checked={!s.knowledge_off} onChange={(e) => save({ ...s, knowledge_off: !e.target.checked })} />
         </label>
+        {!s.knowledge_off && (
+          <>
+            <Row label="L0 必读核心上限" desc="默认 2,500 tokens（硬顶 4,000），超出时自动降级为路径指针供 Agent 按需读取">
+              <div className="archive-days">
+                <div className="archive-presets">
+                  {L0_PRESETS.map((v) => (
+                    <button key={v} type="button" className={"btn small" + (l0Cap === v ? " primary" : "")} onClick={() => commitL0(v)}>
+                      {v}
+                    </button>
+                  ))}
+                </div>
+                <div className="archive-days-input">
+                  <input
+                    type="number"
+                    className="input"
+                    aria-label="L0 必读核心 Token 上限"
+                    min={500}
+                    max={4000}
+                    step={100}
+                    value={l0Input}
+                    onChange={(e) => setL0Input(e.target.value)}
+                    onBlur={() => commitL0()}
+                    onKeyDown={(e) => { if (e.key === "Enter") commitL0(); }}
+                  />
+                  <span className="muted small">tok</span>
+                </div>
+              </div>
+            </Row>
+            <Row label="L1 索引目录上限" desc="默认 1,500 tokens（硬顶 2,500），故障复盘与已否决红黑榜永不裁剪">
+              <div className="archive-days">
+                <div className="archive-presets">
+                  {L1_PRESETS.map((v) => (
+                    <button key={v} type="button" className={"btn small" + (l1Cap === v ? " primary" : "")} onClick={() => commitL1(v)}>
+                      {v}
+                    </button>
+                  ))}
+                </div>
+                <div className="archive-days-input">
+                  <input
+                    type="number"
+                    className="input"
+                    aria-label="L1 索引目录 Token 上限"
+                    min={300}
+                    max={2500}
+                    step={100}
+                    value={l1Input}
+                    onChange={(e) => setL1Input(e.target.value)}
+                    onBlur={() => commitL1()}
+                    onKeyDown={(e) => { if (e.key === "Enter") commitL1(); }}
+                  />
+                  <span className="muted small">tok</span>
+                </div>
+              </div>
+            </Row>
+          </>
+        )}
         <label className="fr">
           <div className="fr-t">新项目或无目录时自动创建 .ai 与 docs 骨架<small>开启后，添加项目或打开缺少 .ai/、docs/ 的项目时自动补齐规范入口（AGENT_RULES.md）、操作规程模板与文档骨架</small></div>
           <input type="checkbox" className="switch" checked={!!s.auto_scaffold_kb} onChange={(e) => save({ ...s, auto_scaffold_kb: e.target.checked })} />

@@ -5,7 +5,7 @@ import { DiffView } from "./DiffView";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
 
-const TASK_STATUS_LABEL: Record<string, string> = { active: "进行中", attention: "待处理", done: "已完成" };
+const TASK_STATUS_LABEL: Record<string, string> = { active: "进行中", attention: "待处理", stopped: "已停止", done: "已完成" };
 const WORKSPACE_LABEL: Record<string, string> = { worktree: "隔离工作区", in_place: "直接改项目目录", scratch_dir: "临时目录", empty_dir: "空工作区（免仓库）" };
 
 function shortHash(h?: string | null): string {

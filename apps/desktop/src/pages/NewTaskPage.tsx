@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CodexProbe, type DocsState, type KbEntry } from "../api";
+import { api, type CodexProbe, type DocsState, type KnowledgeManifest } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
-import { ATTR_LABEL } from "../kbLabels";
 import { Icon } from "../components/Icon";
+import { KbContextBill } from "../components/KbContextBill";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
@@ -91,9 +91,12 @@ export function NewTaskPage({
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
   const [scratch, setScratch] = useState(!!initialScratch);
   const [inPlace, setInPlace] = useState(false);
+  const [readOnly, setReadOnly] = useState(!!fromFeishu);
   const [baseRef, setBaseRef] = useState<string | null>(initialBaseRef ?? null);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
-  const [kb, setKb] = useState<KbEntry[]>([]);
+  const [kbPlan, setKbPlan] = useState<KnowledgeManifest | null>(null);
+  const [pinnedKb, setPinnedKb] = useState<string[]>([]);
+  const [excludedKb, setExcludedKb] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [probe, setProbe] = useState<CodexProbe | null>(probeCache);
   const att = useAttachments();
@@ -161,13 +164,32 @@ export function NewTaskPage({
     return () => { off = true; };
   }, [projectId, scratch, hasLocalRepo, settings?.auto_scaffold_kb]);
 
-  // 输入停顿后预览会附带哪些知识库条目
+  // 切换项目时重置手动增删清单
   useEffect(() => {
-    if (scratch || !projectId || settings?.knowledge_off !== false || prompt.trim().length < 4) return setKb([]);
+    setPinnedKb([]);
+    setExcludedKb([]);
+  }, [projectId]);
+
+  // 预览 L0-L3 知识库分层上下文账单（支持手动增删）
+  useEffect(() => {
+    if (scratch || !projectId || settings?.knowledge_off) {
+      setKbPlan(null);
+      return;
+    }
     let off = false;
-    const t = setTimeout(() => api.kbMatch(projectId, prompt).then((l) => !off && setKb(l)).catch(() => !off && setKb([])), 350);
-    return () => { off = true; clearTimeout(t); };
-  }, [prompt, projectId, scratch, settings?.knowledge_off]);
+    const t = setTimeout(
+      () =>
+        api
+          .kbPlan(projectId, prompt, { pinned: pinnedKb, excluded: excludedKb })
+          .then((m) => !off && setKbPlan(m))
+          .catch(() => !off && setKbPlan(null)),
+      260,
+    );
+    return () => {
+      off = true;
+      clearTimeout(t);
+    };
+  }, [prompt, projectId, scratch, settings?.knowledge_off, pinnedKb, excludedKb]);
 
   const { models } = useModels(agentId);
   const chosen = models?.find((m) => (modelChoice.model ? m.id === modelChoice.model : m.is_default));
@@ -218,6 +240,11 @@ export function NewTaskPage({
         att.list.map((a) => a.path),
         modelChoice.model,
         modelChoice.effort,
+        {
+          read_only: readOnly,
+          pinned_kb: pinnedKb,
+          excluded_kb: excludedKb,
+        },
       );
       if (fromFeishu) {
         await api.feishuSetItemStatus(fromFeishu.itemId, "converted", d.task.id).catch(() => {});
@@ -351,15 +378,20 @@ export function NewTaskPage({
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
             }}
           />
-          {kb.length > 0 && (
-            <div className="kb-used"><Icon name="book" size={14} />将附带
-              {kb.map((e) => (
-                <span key={e.path} title={`${e.path}${e.scope ? ` · 子项目 ${e.scope}` : ""}${e.policy === "priority" ? `（${ATTR_LABEL.priority}）` : e.policy === "demoted" ? "（变更流水降权）" : ""}${e.freshness.state === "stale" ? ` · ${ATTR_LABEL.stale}` : ""}`}>
-                  {e.freshness.state === "stale" && <i className="dot dot-w" />}
-                  {e.policy === "priority" && <em className="kb-pol priority">{e.scope ? e.scope.split("/").pop() : ATTR_LABEL.priority}</em>}
-                  {e.title}
-                </span>
-              ))}
+          {kbPlan && !scratch && (
+            <div className="nt-kb-wrap">
+              <KbContextBill
+                projectId={projectId}
+                manifest={kbPlan}
+                pinned={pinnedKb}
+                excluded={excludedKb}
+                editable
+                compact
+                onChangePrefs={(nextPinned, nextExcluded) => {
+                  setPinnedKb(nextPinned);
+                  setExcludedKb(nextExcluded);
+                }}
+              />
             </div>
           )}
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 看不了图片，请换一个模型或移除图片</p>}
@@ -379,6 +411,9 @@ export function NewTaskPage({
                 <Icon name="folder" size={13} />空工作区（免仓库）
               </span>
             )}
+            <label className="chip" title="开启后首轮仅做只读分析定位，禁止修改文件；确认后再点击「开始执行」">
+              <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先只读分析
+            </label>
             <label className="chip">
               <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
             </label>

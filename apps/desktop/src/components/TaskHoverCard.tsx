@@ -52,12 +52,13 @@ export function useHoverCard() {
 type Tone = "run" | "warn" | "bad" | "ok" | "mute";
 function statusOf(t: Task, b: TaskBrief | undefined, now: number): [string, Tone] {
   if (t.archived_at) return ["已归档", "mute"];
+  if (t.status === "stopped") return [STATUS_TEXT.stopped, "mute"];
   if (t.status === "done") return [STATUS_TEXT.done, "ok"];
   switch (b?.turn_status) {
     case "running": return [b.started_at ? `运行中 ${clock(now - b.started_at)}` : "运行中", "run"];
     case "waiting_input": return ["等待确认", "warn"];
     case "failed": return ["执行失败", "bad"];
-    case "interrupted": return ["已中断", "warn"];
+    case "interrupted": return [STATUS_TEXT.stopped, "mute"];
   }
   return [STATUS_TEXT[t.status], t.status === "attention" ? "warn" : "run"];
 }

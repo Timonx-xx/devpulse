@@ -215,7 +215,9 @@ input[type="checkbox"]:disabled { opacity: .45; }
 .pill { flex: none; display: inline-block; font-size: .88em; line-height: 1.65; padding: 0 8px; border-radius: 10px; background: var(--fill); color: var(--l2); white-space: nowrap; }
 .pill.s-done { background: color-mix(in srgb, var(--ok) 14%, transparent); }
 .pill.s-attention { background: color-mix(in srgb, var(--warn) 14%, transparent); }
-.s-done { color: var(--ok); } .s-attention { color: var(--warn); }
+.pill.s-stopped { background: var(--fill2); color: var(--l2); }
+.s-done { color: var(--ok); } .s-attention { color: var(--warn); } .s-stopped { color: var(--l3); }
+.row-stop-tag { font-size: 10.5px; padding: 0 5px; line-height: 16px; border-radius: 4px; background: var(--fill2); color: var(--l2); white-space: nowrap; }
 .banner { margin: 12px 16px; padding: 10px 14px; border-radius: var(--r-md); display: flex; align-items: center; gap: 10px; line-height: 1.5; background: var(--fill); color: var(--l1); }
 .banner > .icon { color: var(--l2); } .banner-t { flex: 1; min-width: 120px; overflow-wrap: anywhere; }
 .banner.warn { background: color-mix(in srgb, var(--warn) 11%, transparent); } .banner.warn > .icon { color: var(--warn); }
@@ -1220,6 +1222,58 @@ button.lm-node:hover { box-shadow: 0 0 0 .8px var(--node-hover) inset; } .lm-nod
 .hist-sum-reason pre { white-space: pre-wrap; margin: 6px 0 0; font-size: 11.5px; color: var(--l3); }
 .banner.ok { background: color-mix(in srgb, var(--ok) 12%, var(--win2)); color: color-mix(in srgb, var(--ok) 80%, var(--l1)); }
 .banner.info { background: color-mix(in srgb, var(--accent) 10%, var(--win2)); color: var(--l1); }
+
+/* ---------- L0-L3 上下文账单与只读分析提示 ---------- */
+.nt-kb-wrap { padding: 4px 14px 6px; }
+.turn-kb-wrap { margin: -6px 0 14px; }
+.kb-bill { border-radius: var(--r-md); background: var(--win2); border: .5px solid var(--sep); overflow: hidden; font-size: 12px; }
+.kb-bill.compact { background: color-mix(in srgb, var(--win2) 78%, transparent); }
+.kb-bill-head { width: 100%; border: 0; background: none; padding: 6px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; text-align: left; color: var(--l2); cursor: pointer; }
+.kb-bill-head:hover { background: var(--fill); color: var(--l1); }
+.kb-bill-title { font-weight: 500; color: var(--l1); }
+.kb-bill-stat b { font-weight: 600; color: var(--l1); font-variant-numeric: tabular-nums; }
+.kb-bill-stat.ok, .kb-bill-stat.ok b { color: var(--ok); }
+.kb-bill-stat.accent, .kb-bill-stat.accent b { color: var(--accent-fg); }
+.kb-bill-sep { color: var(--l3); }
+.kb-bill-chev { color: var(--l3); transition: transform .15s; flex: none; }
+.kb-bill-chev.rot { transform: rotate(90deg); }
+.kb-bill-body { padding: 8px 10px 10px; border-top: .5px solid var(--sep); display: flex; flex-direction: column; gap: 8px; }
+.kb-bill-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; color: var(--l2); font-variant-numeric: tabular-nums; }
+.kb-bill-meta .warn { color: var(--warn); }
+.kb-bill-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.kb-bill-row { display: flex; align-items: center; gap: 6px; min-height: 24px; padding: 2px 6px; border-radius: 6px; background: var(--fill); }
+.kb-bill-row.is-excluded { opacity: .5; text-decoration: line-through; }
+.kb-bill-link { border: 0; background: none; padding: 0; color: var(--l1); font-weight: 500; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; cursor: pointer; }
+.kb-bill-link:hover { color: var(--accent-fg); text-decoration: underline; }
+.kb-bill-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--l3); }
+.kb-bill-tok { flex: none; font-size: 11px; color: var(--l2); font-variant-numeric: tabular-nums; }
+.kb-bill-rm { flex: none; width: 18px; height: 18px; border: 0; border-radius: 50%; background: none; color: var(--l3); display: grid; place-items: center; cursor: pointer; }
+.kb-bill-rm:hover { background: var(--fill2); color: var(--danger); }
+.kb-badge { flex: none; display: inline-flex; align-items: center; height: 16px; padding: 0 5px; border-radius: 4px; font-size: 10px; font-weight: 500; }
+.kb-badge.l0 { background: var(--accent-bg); color: var(--accent-fg); }
+.kb-badge.l1 { background: var(--fill2); color: var(--l2); }
+.kb-badge.guard { background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--danger); }
+.kb-badge.warn { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
+.kb-badge.manual { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+.kb-badge.mute { background: var(--fill2); color: var(--l2); }
+.kb-bill-sub { display: flex; flex-direction: column; gap: 4px; }
+.kb-bill-sub-h { font-size: 11px; font-weight: 500; color: var(--l2); }
+.kb-bill-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.kb-bill-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border: 0; border-radius: 11px; background: var(--fill2); color: var(--l1); font-size: 11.5px; cursor: pointer; }
+.kb-bill-chip:hover { background: var(--fill3); }
+.kb-bill-chip em { font-style: normal; font-size: 10.5px; color: var(--l2); }
+.kb-bill-chip.excluded { cursor: default; background: var(--fill); color: var(--l2); }
+.kb-bill-add { display: flex; flex-direction: column; gap: 6px; }
+.kb-bill-picker { display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: 6px; background: var(--win); border: .5px solid var(--sep); }
+.kb-bill-picker-bar { display: flex; align-items: center; gap: 6px; }
+.kb-bill-picker-bar .input { flex: 1; height: 26px; font-size: 12px; }
+.kb-bill-picker-list { display: flex; flex-direction: column; gap: 2px; max-height: 150px; overflow-y: auto; }
+.kb-bill-pick-row { width: 100%; border: 0; background: none; padding: 4px 6px; border-radius: 5px; display: flex; align-items: center; gap: 6px; text-align: left; font-size: 12px; color: var(--l1); cursor: pointer; }
+.kb-bill-pick-row:hover { background: var(--fill); }
+.kb-bill-pick-t { font-weight: 500; white-space: nowrap; }
+.kb-bill-pick-row code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--l3); }
+.phase-notice { display: flex; align-items: center; gap: 6px; justify-content: center; color: var(--accent-fg); }
+.phase-banner { margin: 8px 16px 0; flex-wrap: wrap; }
 
 @media (max-width: 760px) {
   .hist-sum-grid { grid-template-columns: minmax(0, 1fr); }

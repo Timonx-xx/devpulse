@@ -127,6 +127,7 @@ function LiveView() {
   const shown = tasks.filter((t) => !pick || (pick.kind === "project" ? t.project_id === pick.id : briefs[t.id]?.exec_device === pick.id));
   const attention = tasks.filter((t) => t.status === "attention");
   const working = shown.filter((t) => t.status === "active");
+  const stopped = shown.filter((t) => t.status === "stopped").slice(0, 5);
   const done = shown.filter((t) => t.status === "done").slice(0, 5);
   const now = useNow(tasks.some((t) => t.status === "active"));
   const place = (t: Task) => {
@@ -158,6 +159,17 @@ function LiveView() {
           );
         })}
       </Section>
+      {stopped.length > 0 && (
+        <Section title="已停止" count={stopped.length}>
+          {stopped.map((t) => (
+            <button key={t.id} className="lrow" onClick={() => open(t)}>
+              <Icon name="stop" size={14} className="s-stopped" />
+              <span className="lrow-t"><b>{t.title}</b><small>{place(t)} · 手动停止</small></span>
+              <time>{timeAgo(t.last_activity_at)}</time>
+            </button>
+          ))}
+        </Section>
+      )}
       <Section title="最近完成">
         {done.length === 0 && <p className="ov-none">还没有完成的任务</p>}
         {done.map((t) => {

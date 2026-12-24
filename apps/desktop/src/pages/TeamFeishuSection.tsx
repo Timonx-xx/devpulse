@@ -41,6 +41,7 @@ const BRAND_OPTIONS = [
 const DISPATCH_STATUS_LABEL: Record<string, string> = {
   queued: "待领取",
   running: "执行中",
+  awaiting_confirm: "待确认执行",
   completed: "已完成",
   failed: "失败",
   interrupted: "已停止",

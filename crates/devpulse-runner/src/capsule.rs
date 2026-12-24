@@ -187,11 +187,11 @@ pub fn collect_git_and_diff(repo: &Path, base_commit: Option<&str>, fallback_bra
         })
         .collect();
 
-    // 选择 Diff 基线：任务传入的 base_commit 优先；否则若领先上游则以 upstream 为基线，否则以 HEAD 采集未提交改动。
+    // 选择 Diff 基线：任务传入的 base_commit 经有效基线校准后优先；否则若领先上游则以 upstream 为基线，否则以 HEAD 采集未提交改动。
     let effective_base = base_commit
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(|b| git::resolve_diff_base(repo, b, fallback_branch, false))
         .or_else(|| {
             st.as_ref()
                 .filter(|s| s.ahead > 0)

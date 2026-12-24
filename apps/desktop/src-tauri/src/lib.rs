@@ -30,6 +30,7 @@ pub struct AppState {
     default_data_dir: PathBuf,
     from_env: bool,
     hub: hub::HubClient,
+    hub_bridge: Arc<hub::HubDispatchBridge>,
     hub_sync: Arc<hub::HubSyncScheduler>,
     hub_streams: Arc<hub::HubStreamManager>,
     allow_close: Arc<AtomicBool>,
@@ -448,6 +449,57 @@ async fn kb_match(st: State<'_, AppState>, id: String, prompt: String) -> CmdRes
     tauri::async_runtime::spawn_blocking(move || Ok(knowledge::relevant_with_overlays(local_root.as_deref(), &overlays, &prompt, 6)))
         .await
         .map_err(err)?
+}
+
+/// 预览 L0–L1 分层预算注入计划与上下文账单（带了多少篇 / 约多少 token / 较全量省 % / 支持手动增删）。
+#[tauri::command]
+async fn kb_plan(
+    st: State<'_, AppState>,
+    id: String,
+    prompt: String,
+    pinned: Option<Vec<String>>,
+    excluded: Option<Vec<String>>,
+    task_id: Option<String>,
+) -> CmdResult<knowledge::KnowledgeManifest> {
+    let (local_root, overlays, _, _) = kb_context_for_project(&st, &id, &[])?;
+    let budget = st.engine.knowledge_budget();
+    let prefs = task_id
+        .as_deref()
+        .map(|tid| st.engine.task_kb_prefs_get(tid))
+        .unwrap_or_default();
+    let pinned_list = pinned.unwrap_or(prefs.pinned);
+    let excluded_list = excluded.unwrap_or(prefs.excluded);
+    tauri::async_runtime::spawn_blocking(move || {
+        let plan = knowledge::build_layered_plan(
+            local_root.as_deref(),
+            &overlays,
+            &prompt,
+            budget,
+            &pinned_list,
+            &excluded_list,
+            &std::collections::HashSet::new(),
+        );
+        Ok(plan.manifest)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+fn task_kb_prefs_get(st: State<'_, AppState>, task_id: String) -> devpulse_runner::engine::TaskKbPrefs {
+    st.engine.task_kb_prefs_get(&task_id)
+}
+
+#[tauri::command]
+fn task_kb_prefs_set(
+    st: State<'_, AppState>,
+    task_id: String,
+    pinned: Vec<String>,
+    excluded: Vec<String>,
+) -> CmdResult<devpulse_runner::engine::TaskKbPrefs> {
+    let prefs = devpulse_runner::engine::TaskKbPrefs { pinned, excluded };
+    st.engine.task_kb_prefs_set(&task_id, &prefs).map_err(err)?;
+    Ok(prefs)
 }
 
 #[tauri::command]
@@ -906,6 +958,9 @@ async fn create_task(
     attachments: Option<Vec<String>>,
     model: Option<String>,
     effort: Option<String>,
+    read_only: Option<bool>,
+    pinned_kb: Option<Vec<String>>,
+    excluded_kb: Option<Vec<String>>,
 ) -> CmdResult<TaskDetail> {
     let agent = input.engine.clone();
     st.engine
@@ -918,6 +973,9 @@ async fn create_task(
                 agent,
                 model,
                 effort,
+                read_only: read_only.unwrap_or(false),
+                pinned_kb,
+                excluded_kb,
             },
         )
         .await
@@ -927,6 +985,42 @@ async fn create_task(
 #[tauri::command]
 async fn dispatch(st: State<'_, AppState>, task_id: String, input: DispatchInput) -> CmdResult<Turn> {
     st.engine.dispatch(&task_id, input).await.map_err(err)
+}
+
+/// 桌面端确认只读分析方案，正式进入改代码阶段（同步飞书侧状态）。
+#[tauri::command]
+async fn task_confirm_execute(
+    st: State<'_, AppState>,
+    bot: State<'_, feishu::BotHandle>,
+    task_id: String,
+    prompt: Option<String>,
+) -> CmdResult<Turn> {
+    bot.mark_task_confirmed_from_desktop(&task_id);
+    st.hub_bridge.mark_task_confirmed_from_desktop(&task_id);
+    let text = prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("已确认只读分析方案，现在正式进入执行阶段：请按确认方案实施代码修改并完成验证。")
+        .to_string();
+    st.engine
+        .dispatch(
+            &task_id,
+            DispatchInput {
+                text,
+                intent: Some("auto".into()),
+                read_only: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(err)
+}
+
+/// 触发 L3 结构化摘要压缩：在新上下文中保留五段摘要并重注 L0/L1 核心规范与索引。
+#[tauri::command]
+async fn compact_task(st: State<'_, AppState>, task_id: String) -> CmdResult<Turn> {
+    st.engine.compact_task(&task_id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -1421,7 +1515,7 @@ pub fn run() {
                 app.handle().clone(),
                 engine.clone(),
                 hub.clone(),
-                hub_bridge,
+                hub_bridge.clone(),
             );
             hub_streams.clone().spawn();
             let github: sync::Handle = Arc::new(devpulse_runner::sync::GithubSync::new(engine.store().clone(), &data_dir));
@@ -1439,6 +1533,7 @@ pub fn run() {
                 default_data_dir: resolved.default_dir,
                 from_env: resolved.from_env,
                 hub,
+                hub_bridge,
                 hub_sync,
                 hub_streams,
                 allow_close: Arc::new(AtomicBool::new(false)),
@@ -1520,6 +1615,9 @@ pub fn run() {
             kb_list,
             kb_search,
             kb_match,
+            kb_plan,
+            task_kb_prefs_get,
+            task_kb_prefs_set,
             kb_create,
             kb_save,
             kb_meta,
@@ -1548,6 +1646,8 @@ pub fn run() {
             task_detail,
             create_task,
             dispatch,
+            task_confirm_execute,
+            compact_task,
             interrupt,
             respond_approval,
             pending_approvals,

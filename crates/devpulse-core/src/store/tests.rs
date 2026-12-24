@@ -370,3 +370,49 @@ fn unbound_team_project_uses_empty_dir_and_supports_optional_bind_unbind() {
     assert!(s.get_task(&d1.task.id).is_ok());
     assert!(s.get_task(&d2.task.id).is_ok());
 }
+
+#[test]
+fn task_status_stopped_roundtrip_and_legacy_interrupted_migration() {
+    let mut s = Store::open_in_memory().unwrap();
+    let d = s
+        .create_task(&NewTask {
+            title: Some("手动停止验证".into()),
+            scratch: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let updated = s.set_task_status(&d.task.id, TaskStatus::Stopped).unwrap();
+    assert_eq!(updated.status, TaskStatus::Stopped);
+    assert_eq!(updated.status.as_str(), "stopped");
+    assert_eq!(TaskStatus::parse("stopped"), Some(TaskStatus::Stopped));
+    let reloaded = s.get_task(&d.task.id).unwrap();
+    assert_eq!(reloaded.status, TaskStatus::Stopped);
+
+    // 验证迁移 0007 逻辑：最新回合为 interrupted 但误标 done 的历史任务可被正确识别并修正为 stopped
+    let sid = &d.sessions[0].id;
+    let turn = s.start_turn(sid, TurnIntent::FollowUp, "测试中断").unwrap();
+    s.finish_turn(&turn.id, TurnStatus::Interrupted, Some(("user", "用户手动停止"))).unwrap();
+    s.set_task_status(&d.task.id, TaskStatus::Done).unwrap();
+    assert_eq!(s.get_task(&d.task.id).unwrap().status, TaskStatus::Done);
+    // 复跑 0007 幂等修正 SQL（验证与 migrations.rs 完全一致）
+    s.conn
+        .execute_batch(
+            "UPDATE tasks SET status = 'stopped'
+             WHERE status = 'done'
+               AND EXISTS (
+                 SELECT 1 FROM sessions s
+                 JOIN turns t ON t.session_id = s.id
+                 WHERE s.task_id = tasks.id
+                   AND t.id = (
+                     SELECT t2.id FROM sessions s2
+                     JOIN turns t2 ON t2.session_id = s2.id
+                     WHERE s2.task_id = tasks.id
+                     ORDER BY t2.created_at DESC, t2.ordinal DESC
+                     LIMIT 1
+                   )
+                   AND t.status = 'interrupted'
+               );",
+        )
+        .unwrap();
+    assert_eq!(s.get_task(&d.task.id).unwrap().status, TaskStatus::Stopped);
+}

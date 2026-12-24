@@ -132,6 +132,96 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// 判断飞书消息是否**显式**要求跳过只读分析直接改代码（管理员本人未写明时同样默认先只读分析定位）。
+pub fn is_direct_execute_prompt(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    for prefix in ["/fix", "/exec", "/execute", "/do", "/run"] {
+        if low == prefix || low.starts_with(&format!("{prefix} ")) || low.starts_with(&format!("{prefix}\n")) {
+            return true;
+        }
+    }
+    const DIRECT_PHRASES: &[&str] = &[
+        "直接修",
+        "直接改",
+        "直接执行",
+        "直接动手",
+        "立刻修",
+        "马上修",
+        "无需确认",
+        "不用确认",
+        "跳过分析",
+        "免确认",
+        "直接开修",
+    ];
+    DIRECT_PHRASES.iter().any(|kw| trimmed.contains(kw))
+}
+
+/// 剥离显式执行前缀（`/fix`、`/exec`、`/execute`、`/do`、`/run`），返回干净的任务正文。
+pub fn strip_direct_execute_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let low = trimmed.to_ascii_lowercase();
+    for prefix in ["/execute", "/exec", "/fix", "/run", "/do"] {
+        if low == prefix {
+            return String::new();
+        }
+        if low.starts_with(&format!("{prefix} ")) || low.starts_with(&format!("{prefix}\n")) {
+            return trimmed[prefix.len()..].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 判断分析阶段后续回复是否为确认开始执行的短指令。
+pub fn is_confirm_execute_reply(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if is_direct_execute_prompt(trimmed) {
+        return true;
+    }
+    const CONFIRM_PHRASES: &[&str] = &[
+        "开始执行",
+        "确认执行",
+        "确认修改",
+        "同意执行",
+        "可以改了",
+        "可以修了",
+        "开修",
+        "动手吧",
+        "按方案执行",
+        "按这个改",
+        "按这个修",
+    ];
+    CONFIRM_PHRASES.iter().any(|kw| trimmed.contains(kw))
+}
+
+/// 启发式判断分析摘要是否指出“信息不足 / 页面或组件不存在 / 需要追问补充”。
+pub fn analysis_needs_more_info(summary: &str) -> bool {
+    let s = summary.trim();
+    if s.is_empty() {
+        return true;
+    }
+    const INFO_SIGNALS: &[&str] = &[
+        "信息不足",
+        "请补充",
+        "需要补充",
+        "请确认以下",
+        "待确认问题",
+        "追问",
+        "未找到对应",
+        "不存在对应",
+        "项目中不存在",
+        "没有找到该页面",
+        "没有找到对应",
+        "未指明",
+        "哪个页面",
+        "哪个按钮",
+    ];
+    INFO_SIGNALS.iter().any(|kw| s.contains(kw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +238,19 @@ mod tests {
         );
         assert_eq!(Brand::Feishu.app_console_url(None), "https://open.feishu.cn/app");
         assert_eq!(Brand::Lark.app_console_url(Some("   ")), "https://open.larksuite.com/app");
+    }
+
+    #[test]
+    fn detects_direct_execute_and_confirm_phrases_accurately() {
+        assert!(!is_direct_execute_prompt("登录页按钮点不了，帮我看看"));
+        assert!(!is_direct_execute_prompt("修复导出按钮样式问题"));
+        assert!(is_direct_execute_prompt("登录页按钮点不了，直接修"));
+        assert!(is_direct_execute_prompt("/fix 登录页按钮点不了"));
+        assert!(is_direct_execute_prompt("跳过分析，直接改代码"));
+        assert_eq!(strip_direct_execute_prefix("/fix 登录页按钮点不了"), "登录页按钮点不了");
+        assert!(is_confirm_execute_reply("确认修改，按方案执行"));
+        assert!(!is_confirm_execute_reply("是订单列表页右上角的导出按钮"));
+        assert!(analysis_needs_more_info("信息不足：项目中不存在「导出设置」页面，请补充具体页面和按钮名称。"));
+        assert!(!analysis_needs_more_info("定位完成：src/pages/OrderPage.tsx 第 42 行导出按钮缺少防抖。"));
     }
 }

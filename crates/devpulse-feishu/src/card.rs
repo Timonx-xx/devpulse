@@ -231,9 +231,10 @@ pub fn task_result_card(
     let (badge, template) = match status {
         "completed" => ("任务完成", CardTemplate::Green),
         "failed" => ("任务失败", CardTemplate::Red),
-        "interrupted" | "cancelled" => ("任务已停止", CardTemplate::Grey),
+        "interrupted" | "cancelled" | "stopped" => ("任务已停止", CardTemplate::Grey),
         _ => ("任务进展", CardTemplate::Blue),
     };
+    let is_stopped = matches!(status, "interrupted" | "cancelled" | "stopped");
     let mut meta = Vec::new();
     if let Some(p) = project_name.filter(|s| !s.trim().is_empty()) {
         meta.push(format!("项目：**{p}**"));
@@ -253,10 +254,14 @@ pub fn task_result_card(
         md.push_str(match status {
             "completed" => "本轮执行已完成（无正文回复）。",
             "failed" => "执行失败，请在 DevPulse 桌面端查看详细日志。",
+            _ if is_stopped => "任务已手动停止。",
             _ => "本轮执行已结束。",
         });
     } else {
         md.push_str(body);
+        if is_stopped {
+            md.push_str("\n\n<font color='grey'>（任务已手动停止）</font>");
+        }
     }
 
     CardOut {
@@ -264,6 +269,69 @@ pub fn task_result_card(
         template,
         markdown: md,
         buttons: Vec::new(),
+        muted: is_stopped,
+    }
+}
+
+/// 构造只读分析结果卡片：支持追问补充信息，并附「开始执行」/「取消」按钮确认后才进入改代码阶段。
+#[allow(clippy::too_many_arguments)]
+pub fn analysis_result_card(
+    task_title: &str,
+    project_name: Option<&str>,
+    branch: Option<&str>,
+    agent: Option<&str>,
+    summary: &str,
+    needs_info: bool,
+    execute_token: String,
+    cancel_token: String,
+) -> CardOut {
+    let (badge, template) = if needs_info {
+        ("待补充信息", CardTemplate::Orange)
+    } else {
+        ("分析完成 · 待确认执行", CardTemplate::Blue)
+    };
+    let mut meta = Vec::new();
+    if let Some(p) = project_name.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("项目：**{p}**"));
+    }
+    if let Some(b) = branch.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("分支：`{b}`"));
+    }
+    if let Some(a) = agent.filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("Agent：`{a}`"));
+    }
+    meta.push("只读分析（未改文件）".into());
+
+    let mut md = format!("<font color='grey'>{}</font>\n\n", meta.join(" · "));
+    let body = summary.trim();
+    if body.is_empty() {
+        md.push_str("只读分析已完成，请在 DevPulse 桌面端查看详情。");
+    } else {
+        md.push_str(body);
+    }
+    let foot = if needs_info {
+        "当前为只读分析阶段（未修改任何文件）。请直接**引用回复本卡片**补充缺失信息；若仍要按现有信息改动，可点击下方「开始执行」。"
+    } else {
+        "当前为只读分析阶段（未修改任何文件）。确认定位与方案无误后，点击下方「开始执行」进入改代码阶段；如需补充或调整，直接**引用回复本卡片**。"
+    };
+    md.push_str(&format!("\n\n<font color='grey'>{foot}</font>"));
+
+    CardOut {
+        title: Some(format!("{badge} · {}", truncate_title(task_title, 40))),
+        template,
+        markdown: md,
+        buttons: vec![
+            CardButton {
+                label: "开始执行".into(),
+                style: ButtonStyle::Primary,
+                token: execute_token,
+            },
+            CardButton {
+                label: "停止 / 取消".into(),
+                style: ButtonStyle::Default,
+                token: cancel_token,
+            },
+        ],
         muted: false,
     }
 }

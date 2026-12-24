@@ -268,10 +268,133 @@ pub struct FileStat {
     pub binary: bool,
 }
 
+fn is_ancestor(cwd: &Path, ancestor: &str, descendant: &str) -> bool {
+    run_raw(cwd, &["merge-base", "--is-ancestor", ancestor, descendant])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn commit_exists(cwd: &Path, rev: &str) -> Option<String> {
+    let r = rev.trim();
+    if r.is_empty() {
+        return None;
+    }
+    run(cwd, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]).ok()
+}
+
+fn merge_base(cwd: &Path, a: &str, b: &str) -> Option<String> {
+    run(cwd, &["merge-base", a, b]).ok().filter(|s| !s.is_empty())
+}
+
+/// 解析当前工作区实际有效的 Diff 基线提交，避免切换分支、变基、合并主干或拉取上游后
+/// 将无关历史提交（例如数百个上游文件）误算入本任务改动统计。
+pub fn resolve_diff_base(
+    cwd: &Path,
+    recorded_base: &str,
+    expected_branch: Option<&str>,
+    in_place: bool,
+) -> String {
+    let Some(head) = head_commit(cwd) else {
+        return recorded_base.to_string();
+    };
+    let Some(base) = commit_exists(cwd, recorded_base) else {
+        return head;
+    };
+    let cur_branch = current_branch(cwd);
+    let expected = expected_branch.map(str::trim).filter(|s| !s.is_empty());
+    let branch_switched = match (expected, cur_branch.as_deref()) {
+        (Some(exp), Some(cur)) => exp != cur,
+        _ => false,
+    };
+
+    // 直接改项目目录模式下用户切换了分支：旧分支上的基线不再适用，仅统计当前工作区未提交改动
+    if in_place && branch_switched {
+        return head;
+    }
+
+    if !is_ancestor(cwd, &base, &head) {
+        // 基线已不在当前 HEAD 祖先链上（变基 / reset / 切换分支）：
+        if in_place || branch_switched {
+            return head;
+        }
+        // Worktree 变基到更新的主干：尝试找包含原基线（或默认主干）的分支并取 merge-base
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(containing) = run(
+            cwd,
+            &[
+                "for-each-ref",
+                "--contains",
+                &base,
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        ) {
+            for r in containing.lines().map(str::trim).filter(|s| !s.is_empty() && !s.ends_with("/HEAD")) {
+                if cur_branch.as_deref().is_some_and(|b| r == format!("refs/heads/{b}")) {
+                    continue;
+                }
+                candidates.push(r.to_string());
+            }
+        }
+        for fallback_ref in ["@{u}", "origin/HEAD", "refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"] {
+            if commit_exists(cwd, fallback_ref).is_some() {
+                candidates.push(fallback_ref.to_string());
+            }
+        }
+        // 在所有候选主干分支中，挑选离 HEAD 最近（即提交距离最短）的 merge-base
+        let mut best: Option<(i64, String)> = None;
+        for cand in candidates {
+            let Some(mb) = merge_base(cwd, &head, &cand) else { continue };
+            if mb == base {
+                continue;
+            }
+            let dist = run(cwd, &["rev-list", "--count", &format!("{mb}..HEAD")])
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(i64::MAX);
+            if best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
+                best = Some((dist, mb));
+            }
+        }
+        return best.map(|(_, mb)| mb).unwrap_or(head);
+    }
+
+    let mut effective = base;
+
+    // 1. 直接改项目目录模式下，若上游追踪分支已快进（例如用户执行了 git pull），推进基线至上游以避免把他人提交算入本任务
+    if in_place
+        && let Some(upstream) = commit_exists(cwd, "@{u}")
+        && upstream != effective
+        && is_ancestor(cwd, &effective, &upstream)
+        && is_ancestor(cwd, &upstream, &head)
+    {
+        effective = upstream;
+    }
+
+    // 2. 若在基线之后合并过主干（最新一 parent 链上的合并提交 M，其第二父提交 M^2 包含原基线），
+    //    说明 M^2 是被合入的主干新基线，推进至 M^2 可精确只保留本任务自身改动，排除合入主干带来的大量文件。
+    if let Ok(merge_tip) = run(
+        cwd,
+        &["rev-list", "--merges", "--first-parent", "-n", "1", &format!("{effective}..HEAD")],
+    ) {
+        let m = merge_tip.trim();
+        if !m.is_empty()
+            && let Some(p2) = commit_exists(cwd, &format!("{m}^2"))
+            && p2 != effective
+            && is_ancestor(cwd, &effective, &p2)
+        {
+            effective = p2;
+        }
+    }
+
+    effective
+}
+
 /// 工作区相对基线（含未提交与未跟踪）的文件统计。使用 `-z` NUL 分隔解析，兼容中文与含空格路径。
 pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
     let mut files: Vec<FileStat> = Vec::new();
-    let names_raw = run_bytes(cwd, &["diff", "--name-status", "-z", "-M", base, "--"])?;
+    let names_raw = run_bytes(cwd, &["diff", "--no-ext-diff", "--relative", "--name-status", "-z", "-M", base, "--"])?;
     let mut parts = names_raw.split(|&b| b == 0).filter(|s| !s.is_empty());
     while let Some(st_b) = parts.next() {
         let st = String::from_utf8_lossy(st_b);
@@ -290,7 +413,7 @@ pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
         files.push(FileStat { path, status: code.to_string(), additions: 0, deletions: 0, binary: false });
     }
 
-    let nums_raw = run_bytes(cwd, &["diff", "--numstat", "-z", "-M", base, "--"])?;
+    let nums_raw = run_bytes(cwd, &["diff", "--no-ext-diff", "--relative", "--numstat", "-z", "-M", base, "--"])?;
     let mut toks = nums_raw.split(|&b| b == 0);
     while let Some(tok_b) = toks.next() {
         if tok_b.is_empty() {
@@ -318,9 +441,13 @@ pub fn diff_stat(cwd: &Path, base: &str) -> Result<Vec<FileStat>> {
         }
     }
 
+    let seen: std::collections::HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
     let untracked_raw = run_bytes(cwd, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     for path_b in untracked_raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let path = String::from_utf8_lossy(path_b).into_owned();
+        if seen.contains(&path) {
+            continue;
+        }
         let full = cwd.join(&path);
         let (adds, binary) = match std::fs::read(&full) {
             Ok(b) if b.contains(&0) => (0, true),
@@ -347,13 +474,18 @@ pub struct Glance {
 }
 
 pub fn glance(cwd: &Path, base: &str) -> Result<Glance> {
-    let stat = diff_stat(cwd, base)?;
+    glance_with_context(cwd, base, None, false)
+}
+
+pub fn glance_with_context(cwd: &Path, base: &str, expected_branch: Option<&str>, in_place: bool) -> Result<Glance> {
+    let effective = resolve_diff_base(cwd, base, expected_branch, in_place);
+    let stat = diff_stat(cwd, &effective)?;
     Ok(Glance {
         branch: current_branch(cwd),
         files: stat.len(),
         additions: stat.iter().map(|f| f.additions).sum(),
         deletions: stat.iter().map(|f| f.deletions).sum(),
-        commits: run(cwd, &["rev-list", "--count", &format!("{base}..HEAD")])?.parse().unwrap_or(0),
+        commits: run(cwd, &["rev-list", "--count", "--no-merges", &format!("{effective}..HEAD")])?.parse().unwrap_or(0),
         last_commit: log(cwd, Some("HEAD"), 1, true)?.pop(),
     })
 }
@@ -366,9 +498,9 @@ pub fn diff_file(cwd: &Path, base: &str, path: &str) -> Result<String> {
     let tracked = run(cwd, &["ls-files", "--error-unmatch", "--", path]).is_ok()
         || run(cwd, &["cat-file", "-e", &format!("{base}:{path}")]).is_ok();
     if tracked {
-        return run(cwd, &["diff", "-M", base, "--", path]);
+        return run(cwd, &["diff", "--no-ext-diff", "--relative", "-M", base, "--", path]);
     }
-    let out = run_raw(cwd, &["diff", "--no-index", "--", null_device(), path])?;
+    let out = run_raw(cwd, &["diff", "--no-ext-diff", "--no-index", "--", null_device(), path])?;
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
@@ -1318,6 +1450,55 @@ mod tests {
         checkout(p, "devpulse/restore-s1").unwrap();
         let err = reattach_worktree(p, &wt, "devpulse/restore-s1", Some(&base)).unwrap_err().to_string();
         assert!(err.contains("已在其他工作区"), "{err}");
+    }
+
+    #[test]
+    fn resolve_diff_base_ignores_merged_mainline_and_in_place_branch_switch() {
+        let repo = init_repo();
+        let p = repo.path();
+        let main_branch = current_branch(p).unwrap();
+
+        // 场景 A：工作区从 base 拉出，随后主线新增大量文件（模拟 470 文件），工作区合并主线后只改了 1 个文件
+        let wt_parent = tempdir::TempDir::new();
+        let wt = wt_parent.path().join("merge-mainline");
+        let recorded_base = add_worktree(p, &wt, "devpulse/merge-mainline").unwrap();
+
+        // 主线提交 20 个新文件
+        for i in 0..20 {
+            std::fs::write(p.join(format!("main_bulk_{i}.txt")), format!("bulk line {i}\n")).unwrap();
+        }
+        commit_all(p, "chore: mainline bulk changes").unwrap();
+        let main_tip = head_commit(p).unwrap();
+
+        // worktree 先改 1 个自己的文件并提交，然后 merge 主线
+        std::fs::write(wt.join("my_fix.txt"), "only my fix\n").unwrap();
+        commit_all(&wt, "fix: single file change").unwrap();
+        let mr = merge(&wt, &main_branch, None).unwrap();
+        assert!(mr.ok, "merge mainline failed: {:?}", mr.message);
+
+        // 原始 recorded_base 对比会误算主线的 20 个文件（共 21 个），修正基线后只应统计 1 个文件！
+        let raw_stats = diff_stat(&wt, &recorded_base).unwrap();
+        assert!(raw_stats.len() >= 21, "raw diff should include bulk files, got {}", raw_stats.len());
+
+        let resolved = resolve_diff_base(&wt, &recorded_base, Some("devpulse/merge-mainline"), false);
+        assert_eq!(resolved, main_tip, "合并主线后基线应前推到并入的主线尖端");
+        let fixed_stats = diff_stat(&wt, &resolved).unwrap();
+        assert_eq!(fixed_stats.len(), 1, "只应计入本任务修改的 1 个文件：{fixed_stats:?}");
+        assert_eq!(fixed_stats[0].path, "my_fix.txt");
+
+        let gl = glance_with_context(&wt, &recorded_base, Some("devpulse/merge-mainline"), false).unwrap();
+        assert_eq!(gl.files, 1);
+        assert_eq!(gl.additions, 1);
+        assert_eq!(gl.commits, 1, "merge 提交本身不应计作任务新增提交");
+
+        // 场景 B：InPlace 模式切分支后，不应把两分支间历史差异算作任务改动
+        let in_place_base = recorded_base.clone();
+        create_branch(p, "other-feature", None).unwrap();
+        checkout(p, "other-feature").unwrap();
+        std::fs::write(p.join("dirty_only.txt"), "hello\n").unwrap();
+        let gl_ip = glance_with_context(p, &in_place_base, Some(&main_branch), true).unwrap();
+        assert_eq!(gl_ip.files, 1, "InPlace 切分支后只应计入当前未提交改动");
+        assert_eq!(gl_ip.additions, 1);
     }
 
     /// 极简临时目录（避免额外依赖）。

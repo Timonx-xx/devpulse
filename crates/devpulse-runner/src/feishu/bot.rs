@@ -12,7 +12,8 @@ use devpulse_core::Store;
 use devpulse_core::ids::now_ms;
 use devpulse_core::model::{ItemKind, NewTask, ProjectView, TaskStatus, TurnStatus};
 use devpulse_feishu::api::FeishuBotApi;
-use devpulse_feishu::card::{CardOut, CardTemplate, approval_card, task_result_card};
+use devpulse_feishu::card::{CardOut, CardTemplate, analysis_result_card, approval_card, task_result_card};
+use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
     ManualSetupGuide, PollOutcome, RegisterConfig, RegistrationSession, RegistrationView,
     begin_registration, manual_setup_guide, poll_registration_once,
@@ -100,12 +101,34 @@ struct PairingState {
     failures: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeishuTaskPhase {
+    Analysis,
+    Execution,
+}
+
 struct ActiveTaskContext {
     place: ChatPlace,
     anchor_message_id: String,
+    progress_card_id: Option<String>,
     latest_reply: String,
+    phase: FeishuTaskPhase,
     #[allow(dead_code)]
     sender_open_id: String,
+}
+
+struct PendingConfirmButton {
+    task_id: String,
+    task_title: String,
+    project_name: Option<String>,
+    branch: Option<String>,
+    agent: Option<String>,
+    summary: String,
+    action: &'static str, // "execute" | "cancel"
+    owner_open_id: Option<String>,
+    place: ChatPlace,
+    anchor_message_id: String,
+    card_message_id: String,
 }
 
 struct PendingApprovalButton {
@@ -132,8 +155,12 @@ struct BotRuntime {
     card_tasks: HashMap<String, String>,
     /// 正在由飞书触发执行的任务回传上下文
     active_tasks: HashMap<String, ActiveTaskContext>,
+    /// 每个飞书任务当前所处阶段（默认 Analysis，确认后切 Execution）
+    task_phases: HashMap<String, FeishuTaskPhase>,
     /// 审批按钮不透明 token -> 审批上下文
     approval_tokens: HashMap<String, PendingApprovalButton>,
+    /// 只读分析确认按钮（开始执行 / 取消）token -> 动作上下文
+    confirm_tokens: HashMap<String, PendingConfirmButton>,
     /// 首次扫码建应用连上后发送一次欢迎私信
     pending_welcome_open_id: Option<String>,
 }
@@ -151,7 +178,9 @@ impl BotRuntime {
             place_tasks: HashMap::new(),
             card_tasks: HashMap::new(),
             active_tasks: HashMap::new(),
+            task_phases: HashMap::new(),
             approval_tokens: HashMap::new(),
+            confirm_tokens: HashMap::new(),
             pending_welcome_open_id: None,
         }
     }
@@ -578,7 +607,59 @@ impl FeishuBotService {
         }
     }
 
-    /// 挂接 `Engine` 事件流：把飞书派发任务的审批请求、完成/失败回复自动以卡片发回飞书。
+    /// 桌面端点击「开始执行」确认只读分析方案时同步切换飞书侧阶段并原位更新关联卡片。
+    pub fn mark_task_confirmed_from_desktop(self: &Arc<Self>, task_id: &str) {
+        let update_target = {
+            let mut rt = self.lock_rt();
+            rt.task_phases.insert(task_id.to_string(), FeishuTaskPhase::Execution);
+            let mut found: Option<(FeishuBotApi, ChatPlace, String, String, String)> = None;
+            let tokens_for_task: Vec<String> = rt
+                .confirm_tokens
+                .iter()
+                .filter(|(_, v)| v.task_id == task_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for tok in tokens_for_task {
+                if let Some(btn) = rt.confirm_tokens.remove(&tok)
+                    && found.is_none()
+                    && let Some(api) = rt.api.clone()
+                {
+                    found = Some((
+                        api,
+                        btn.place.clone(),
+                        btn.card_message_id.clone(),
+                        btn.anchor_message_id.clone(),
+                        btn.task_title.clone(),
+                    ));
+                    rt.active_tasks.insert(
+                        task_id.to_string(),
+                        ActiveTaskContext {
+                            place: btn.place,
+                            anchor_message_id: btn.anchor_message_id,
+                            progress_card_id: Some(btn.card_message_id),
+                            latest_reply: String::new(),
+                            phase: FeishuTaskPhase::Execution,
+                            sender_open_id: btn.owner_open_id.unwrap_or_default(),
+                        },
+                    );
+                }
+            }
+            found
+        };
+        if let Some((api, place, card_mid, _anchor, title)) = update_target {
+            tokio::spawn(async move {
+                let card = CardOut {
+                    title: Some(format!("执行中 · {title}")),
+                    template: CardTemplate::Blue,
+                    markdown: "已在 DevPulse 桌面端确认方案，正在本机隔离工作区执行代码修改与验证…".into(),
+                    ..Default::default()
+                };
+                let _ = api.update_card(&place, &card_mid, &card).await;
+            });
+        }
+    }
+
+    /// 挂接 `Engine` 事件流：把飞书派发任务的审批请求、只读分析结果与完成/失败/已停止回复自动以卡片发回飞书。
     pub fn on_engine_event(self: &Arc<Self>, event: &EngineEvent) {
         match event {
             EngineEvent::ItemAppended { task_id, item } => {
@@ -669,7 +750,7 @@ impl FeishuBotService {
                 ) {
                     return;
                 }
-                let (api, ctx) = {
+                let (api, ctx, owner_open_id) = {
                     let mut rt = self.lock_rt();
                     let Some(ctx) = rt.active_tasks.remove(task_id) else {
                         return;
@@ -679,7 +760,13 @@ impl FeishuBotService {
                     };
                     // 清理该任务残留的审批按钮令牌
                     rt.approval_tokens.retain(|_, v| v.task_id != *task_id);
-                    (api, ctx)
+                    rt.confirm_tokens.retain(|_, v| v.task_id != *task_id);
+                    let owner = self
+                        .lock_store()
+                        .meta_get(META_BOT_OWNER_OPEN_ID)
+                        .ok()
+                        .flatten();
+                    (api, ctx, owner)
                 };
 
                 let (task_title, project_name, branch, agent, fallback_reply) = {
@@ -721,6 +808,73 @@ impl FeishuBotService {
                     String::new()
                 };
 
+                let svc = Arc::clone(self);
+                let tid = task_id.clone();
+
+                // 只读分析完成：发出「待补充信息 / 分析完成 · 待确认执行」卡片并附「开始执行」按钮，绝不自动开修
+                if turn.status == TurnStatus::Completed && ctx.phase == FeishuTaskPhase::Analysis {
+                    let exec_tok = random_token("exec");
+                    let cancel_tok = random_token("can");
+                    let needs_info = analysis_needs_more_info(&summary);
+                    let card = analysis_result_card(
+                        &task_title,
+                        project_name.as_deref(),
+                        branch.as_deref(),
+                        agent.as_deref(),
+                        &summary,
+                        needs_info,
+                        exec_tok.clone(),
+                        cancel_tok.clone(),
+                    );
+                    tokio::spawn(async move {
+                        let card_mid = if card.markdown.len() <= devpulse_feishu::card::MAX_CARD_MARKDOWN_BYTES
+                            && let Some(ref existing_mid) = ctx.progress_card_id
+                            && api.update_card(&ctx.place, existing_mid, &card).await.is_ok()
+                        {
+                            Some(existing_mid.clone())
+                        } else {
+                            api.send_card(&ctx.place, Some(&ctx.anchor_message_id), &card).await.ok()
+                        };
+                        if let Some(mid) = card_mid {
+                            let mut rt = svc.lock_rt();
+                            rt.card_tasks.insert(mid.clone(), tid.clone());
+                            rt.confirm_tokens.insert(
+                                exec_tok,
+                                PendingConfirmButton {
+                                    task_id: tid.clone(),
+                                    task_title: task_title.clone(),
+                                    project_name: project_name.clone(),
+                                    branch: branch.clone(),
+                                    agent: agent.clone(),
+                                    summary: summary.clone(),
+                                    action: "execute",
+                                    owner_open_id: owner_open_id.clone(),
+                                    place: ctx.place.clone(),
+                                    anchor_message_id: ctx.anchor_message_id.clone(),
+                                    card_message_id: mid.clone(),
+                                },
+                            );
+                            rt.confirm_tokens.insert(
+                                cancel_tok,
+                                PendingConfirmButton {
+                                    task_id: tid,
+                                    task_title,
+                                    project_name,
+                                    branch,
+                                    agent,
+                                    summary,
+                                    action: "cancel",
+                                    owner_open_id,
+                                    place: ctx.place,
+                                    anchor_message_id: ctx.anchor_message_id,
+                                    card_message_id: mid,
+                                },
+                            );
+                        }
+                    });
+                    return;
+                }
+
                 let card = task_result_card(
                     turn.status.as_str(),
                     &task_title,
@@ -729,9 +883,14 @@ impl FeishuBotService {
                     agent.as_deref(),
                     &summary,
                 );
-                let svc = Arc::clone(self);
-                let tid = task_id.clone();
                 tokio::spawn(async move {
+                    if card.markdown.len() <= devpulse_feishu::card::MAX_CARD_MARKDOWN_BYTES
+                        && let Some(ref existing_mid) = ctx.progress_card_id
+                        && api.update_card(&ctx.place, existing_mid, &card).await.is_ok()
+                    {
+                        svc.lock_rt().card_tasks.insert(existing_mid.clone(), tid);
+                        return;
+                    }
                     if let Ok(mid) = api.send_card(&ctx.place, Some(&ctx.anchor_message_id), &card).await {
                         svc.lock_rt().card_tasks.insert(mid, tid);
                     }
@@ -858,6 +1017,7 @@ impl FeishuBotService {
                             let st = match t.status {
                                 TaskStatus::Active => "进行中",
                                 TaskStatus::Attention => "待处理",
+                                TaskStatus::Stopped => "已停止",
                                 TaskStatus::Done => "已完成",
                             };
                             format!("- [{st}] {}", t.title)
@@ -1000,7 +1160,14 @@ impl FeishuBotService {
                 format!("[飞书群「{gname}」· 来自 {sender_label}]")
             }
         };
-        let enriched_prompt = format!("{place_prefix}\n{prompt}");
+        let direct_exec = is_direct_execute_prompt(prompt);
+        let clean_prompt = if direct_exec {
+            let stripped = strip_direct_execute_prefix(prompt);
+            if stripped.is_empty() { prompt.to_string() } else { stripped }
+        } else {
+            prompt.to_string()
+        };
+        let enriched_prompt = format!("{place_prefix}\n{clean_prompt}");
 
         // 1. 判断是否续接既有任务（优先引用回复的卡片任务，其次本聊天的最近未归档任务）
         let reuse_task_id = if !force_new && project_hint.is_none() {
@@ -1021,15 +1188,41 @@ impl FeishuBotService {
         };
 
         if let Some(tid) = reuse_task_id {
+            let phase = {
+                let prev = self.lock_rt().task_phases.get(&tid).copied().unwrap_or(FeishuTaskPhase::Analysis);
+                if prev == FeishuTaskPhase::Execution || is_confirm_execute_reply(&clean_prompt) {
+                    FeishuTaskPhase::Execution
+                } else {
+                    FeishuTaskPhase::Analysis
+                }
+            };
+            let read_only = phase == FeishuTaskPhase::Analysis;
+            let progress_card = CardOut {
+                title: Some(if read_only { "只读分析中 · 续接任务".into() } else { "执行中 · 续接任务".into() }),
+                template: CardTemplate::Blue,
+                markdown: if read_only {
+                    "已收到补充信息，正在本机只读分析定位（不修改任何文件）…".into()
+                } else {
+                    "已确认执行，正在本机工作区实施修改与验证…".into()
+                },
+                ..Default::default()
+            };
+            let progress_card_id = api.send_card(&msg.place, Some(&msg.message_id), &progress_card).await.ok();
             {
                 let mut rt = self.lock_rt();
                 rt.place_tasks.insert(msg.place.id.clone(), tid.clone());
+                rt.task_phases.insert(tid.clone(), phase);
+                if let Some(ref mid) = progress_card_id {
+                    rt.card_tasks.insert(mid.clone(), tid.clone());
+                }
                 rt.active_tasks.insert(
                     tid.clone(),
                     ActiveTaskContext {
                         place: msg.place.clone(),
                         anchor_message_id: msg.message_id.clone(),
+                        progress_card_id: progress_card_id.clone(),
                         latest_reply: String::new(),
+                        phase,
                         sender_open_id: msg.sender_open_id.clone(),
                     },
                 );
@@ -1041,6 +1234,7 @@ impl FeishuBotService {
                     DispatchInput {
                         text: enriched_prompt,
                         intent: Some("auto".into()),
+                        read_only,
                         ..Default::default()
                     },
                 )
@@ -1053,7 +1247,11 @@ impl FeishuBotService {
                     markdown: format!("续接任务失败：{e}"),
                     ..Default::default()
                 };
-                let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+                if let Some(ref mid) = progress_card_id {
+                    let _ = api.update_card(&msg.place, mid, &card).await;
+                } else {
+                    let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+                }
             }
             return;
         }
@@ -1074,8 +1272,32 @@ impl FeishuBotService {
             }
         };
 
+        // 默认只读分析定位（即使是管理员/主人本人发也一样），仅在显式写明「直接修 / /fix」时直接进入执行阶段
+        let phase = if direct_exec {
+            FeishuTaskPhase::Execution
+        } else {
+            FeishuTaskPhase::Analysis
+        };
+        let read_only = phase == FeishuTaskPhase::Analysis;
+        let task_title = make_task_title(&clean_prompt);
+        let progress_card = CardOut {
+            title: Some(if read_only {
+                format!("只读分析中 · {task_title}")
+            } else {
+                format!("执行中 · {task_title}")
+            }),
+            template: CardTemplate::Blue,
+            markdown: if read_only {
+                "已受理：正在本机只读分析定位（不修改任何文件），完成后将通过卡片回报结果供确认…".into()
+            } else {
+                "已受理：已显式指定直接修改，正在本机隔离工作区执行中…".into()
+            },
+            ..Default::default()
+        };
+        let progress_card_id = api.send_card(&msg.place, Some(&msg.message_id), &progress_card).await.ok();
+
         let new_task = NewTask {
-            title: Some(make_task_title(prompt)),
+            title: Some(task_title),
             project_id: resolved_project.as_ref().map(|p| p.project.id.clone()),
             space_id: None,
             scratch: resolved_project.is_none(),
@@ -1084,17 +1306,34 @@ impl FeishuBotService {
             engine: None,
         };
 
-        match self.engine.create_task(new_task, enriched_prompt).await {
+        match self
+            .engine
+            .create_task(
+                new_task,
+                DispatchInput {
+                    text: enriched_prompt,
+                    read_only,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
             Ok(detail) => {
                 let tid = detail.task.id.clone();
                 let mut rt = self.lock_rt();
                 rt.place_tasks.insert(msg.place.id.clone(), tid.clone());
+                rt.task_phases.insert(tid.clone(), phase);
+                if let Some(ref mid) = progress_card_id {
+                    rt.card_tasks.insert(mid.clone(), tid.clone());
+                }
                 rt.active_tasks.insert(
                     tid,
                     ActiveTaskContext {
                         place: msg.place.clone(),
                         anchor_message_id: msg.message_id.clone(),
+                        progress_card_id,
                         latest_reply: String::new(),
+                        phase,
                         sender_open_id: msg.sender_open_id.clone(),
                     },
                 );
@@ -1106,12 +1345,104 @@ impl FeishuBotService {
                     markdown: format!("{e}"),
                     ..Default::default()
                 };
-                let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+                if let Some(ref mid) = progress_card_id {
+                    let _ = api.update_card(&msg.place, mid, &card).await;
+                } else {
+                    let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+                }
             }
         }
     }
 
     async fn handle_card_action(&self, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
+        // 1. 优先检查是否为只读分析确认卡片的「开始执行 / 取消」按钮
+        let confirm_hit = {
+            let mut rt = self.lock_rt();
+            if let Some(item) = rt.confirm_tokens.get(&action.token) {
+                if let Some(ref owner) = item.owner_open_id
+                    && owner != &action.operator_open_id
+                {
+                    return Some(json!({"toast": {"type": "warning", "content": "等待应用主人确认"}}));
+                }
+                let tid = item.task_id.clone();
+                let chosen = rt.confirm_tokens.remove(&action.token);
+                rt.confirm_tokens.retain(|_, v| v.task_id != tid);
+                chosen
+            } else {
+                None
+            }
+        };
+        if let Some(btn) = confirm_hit {
+            if btn.action == "cancel" {
+                let _ = self.engine.interrupt(&btn.task_id).await;
+                if let Ok(t) = self.lock_store().set_task_status(&btn.task_id, TaskStatus::Stopped) {
+                    self.engine.emit_public(EngineEvent::TaskUpdated { task: t });
+                }
+                let stopped_card = task_result_card(
+                    "interrupted",
+                    &btn.task_title,
+                    btn.project_name.as_deref(),
+                    btn.branch.as_deref(),
+                    btn.agent.as_deref(),
+                    &btn.summary,
+                );
+                let _ = api.update_card(&btn.place, &btn.card_message_id, &stopped_card).await;
+                return Some(json!({"toast": {"type": "info", "content": "已停止任务"}}));
+            }
+            // 用户点「开始执行」：切换为写模式执行阶段并原位改卡为执行中
+            let running_card = CardOut {
+                title: Some(format!("执行中 · {}", btn.task_title)),
+                template: CardTemplate::Blue,
+                markdown: "已确认分析方案，正在本机隔离工作区实施代码修改与验证…".into(),
+                ..Default::default()
+            };
+            let _ = api.update_card(&btn.place, &btn.card_message_id, &running_card).await;
+            {
+                let mut rt = self.lock_rt();
+                rt.task_phases.insert(btn.task_id.clone(), FeishuTaskPhase::Execution);
+                rt.active_tasks.insert(
+                    btn.task_id.clone(),
+                    ActiveTaskContext {
+                        place: btn.place.clone(),
+                        anchor_message_id: btn.anchor_message_id.clone(),
+                        progress_card_id: Some(btn.card_message_id.clone()),
+                        latest_reply: String::new(),
+                        phase: FeishuTaskPhase::Execution,
+                        sender_open_id: action.operator_open_id.clone(),
+                    },
+                );
+            }
+            let engine = self.engine.clone();
+            let tid = btn.task_id.clone();
+            let svc_api = api.clone();
+            let place = btn.place.clone();
+            let card_mid = btn.card_message_id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = engine
+                    .dispatch(
+                        &tid,
+                        DispatchInput {
+                            text: "用户已通过飞书卡片确认分析方案，现在进入执行阶段：请按确认方案修改代码并完成验证。".into(),
+                            intent: Some("auto".into()),
+                            read_only: false,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    let err_card = CardOut {
+                        title: Some("启动执行失败".into()),
+                        template: CardTemplate::Red,
+                        markdown: format!("派发执行回合失败：{e}"),
+                        ..Default::default()
+                    };
+                    let _ = svc_api.update_card(&place, &card_mid, &err_card).await;
+                }
+            });
+            return Some(json!({"toast": {"type": "success", "content": "已开始执行"}}));
+        }
+
+        // 2. 常规命令/文件审批按钮
         let entry = {
             let mut rt = self.lock_rt();
             let Some(item) = rt.approval_tokens.get(&action.token) else {

@@ -14,7 +14,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::git;
 use crate::project::{self, KbRoot};
@@ -2825,4 +2825,1243 @@ pub fn retrieve_for_qa_with_overlays(
         mark_fresh(r, &roots, &mut entries);
     }
     render_qa_context(&all, &entries, &reasons, false)
+}
+
+// ---------------------------------------------------------------- L0–L3 分层上下文注入与预算管理
+
+pub const DEFAULT_L0_TARGET_TOKENS: usize = 2500;
+pub const DEFAULT_L0_MAX_TOKENS: usize = 4000;
+pub const DEFAULT_L1_TARGET_TOKENS: usize = 1500;
+pub const DEFAULT_L1_MAX_TOKENS: usize = 2500;
+pub const DEFAULT_FIRST_TURN_MAX_TOKENS: usize = 6500;
+pub const DEFAULT_L2_SEARCH_MAX_TOKENS: usize = 2000;
+pub const DEFAULT_L2_READ_MAX_TOKENS: usize = 2500;
+pub const DEFAULT_L3_TOOL_FOLD_TOKENS: usize = 1500;
+pub const DEFAULT_L3_COMPACT_THRESHOLD_PCT: u8 = 75;
+const L0_OVERVIEW_MAX_TOKENS: usize = 600;
+
+/// 混合中英文保守 Token 估算：`ascii_bytes / 4 + non_ascii_chars / 1.2`。
+pub fn estimate_tokens(text: &str) -> usize {
+    let mut ascii_bytes = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let ascii_tok = ascii_bytes.div_ceil(4);
+    let cjk_tok = ((non_ascii_chars as f64) / 1.2).ceil() as usize;
+    ascii_tok + cjk_tok
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KnowledgeBudget {
+    pub l0_max_tokens: usize,
+    pub l1_max_tokens: usize,
+    pub first_turn_max_tokens: usize,
+}
+
+impl Default for KnowledgeBudget {
+    fn default() -> Self {
+        Self {
+            l0_max_tokens: DEFAULT_L0_TARGET_TOKENS,
+            l1_max_tokens: DEFAULT_L1_TARGET_TOKENS,
+            first_turn_max_tokens: DEFAULT_FIRST_TURN_MAX_TOKENS,
+        }
+    }
+}
+
+impl KnowledgeBudget {
+    pub fn clamped(l0_max: usize, l1_max: usize) -> Self {
+        let l0 = l0_max.clamp(400, DEFAULT_L0_MAX_TOKENS);
+        let l1 = l1_max.clamp(300, DEFAULT_L1_MAX_TOKENS);
+        let total = (l0 + l1).min(DEFAULT_FIRST_TURN_MAX_TOKENS);
+        Self {
+            l0_max_tokens: l0.min(total),
+            l1_max_tokens: l1.min(total),
+            first_turn_max_tokens: total,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeManifestItem {
+    pub path: String,
+    pub title: String,
+    pub category: String,
+    pub policy: String,
+    /// `L0` | `L1`
+    pub layer: String,
+    /// `full` | `partial_pointer` | `pointer_degraded` | `index`
+    pub mode: String,
+    /// 故障复盘 / 已否决红黑榜（L1 永不裁剪）
+    pub guardrail: bool,
+    pub manual: bool,
+    pub stale: bool,
+    pub estimated_tokens: usize,
+    pub full_tokens: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KnowledgeManifest {
+    pub total_kb_entries: usize,
+    pub l0_count: usize,
+    pub l0_tokens: usize,
+    pub l0_degraded_count: usize,
+    pub l1_count: usize,
+    pub l1_tokens: usize,
+    pub guardrail_count: usize,
+    pub injected_count: usize,
+    pub injected_tokens: usize,
+    pub full_corpus_tokens: usize,
+    pub saved_percent: u8,
+    pub l0_budget: usize,
+    pub l1_budget: usize,
+    pub total_budget: usize,
+    pub skipped_low_relevance: usize,
+    pub items: Vec<KnowledgeManifestItem>,
+    #[serde(default)]
+    pub l2_expanded_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KnowledgePlan {
+    pub manifest: KnowledgeManifest,
+    pub rendered: String,
+    pub injected_paths: Vec<String>,
+}
+
+/// 判定是否为故障复盘或已否决红黑榜（L1 索引永不裁剪）。
+pub fn is_guardrail_entry(e: &Entry) -> bool {
+    if e.category == "pitfall" {
+        return true;
+    }
+    let low_path = e.path.to_lowercase();
+    if low_path.contains("/rejected/")
+        || low_path.starts_with("rejected/")
+        || low_path.contains("rejected")
+        || low_path.contains("红黑榜")
+        || low_path.contains("踩坑")
+        || low_path.contains("pitfall")
+    {
+        return true;
+    }
+    e.tags.iter().any(|t| {
+        let tl = t.to_lowercase();
+        tl.contains("rejected") || tl.contains("红黑榜") || tl.contains("已否决") || tl.contains("踩坑")
+    })
+}
+
+fn is_overview_entry(e: &Entry) -> bool {
+    let low = e.path.to_lowercase();
+    low == "docs/overview.md" || low.ends_with("/overview.md")
+}
+
+/// 按 `## ` 章节边界截取，避免把代码块或段落腰斩；返回 `(截断文本, 剩余起始行号(相对正文))`。
+fn trim_markdown_to_budget(body: &str, max_tokens: usize) -> (String, Option<usize>) {
+    let trimmed = body.trim();
+    if estimate_tokens(trimmed) <= max_tokens {
+        return (trimmed.to_string(), None);
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut cut_line = 0usize;
+    let mut in_fence = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = estimate_tokens(line) + 1;
+        if used + t > max_tokens && idx > 0 {
+            cut_line = idx + 1;
+            break;
+        }
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        used += t;
+    }
+    if in_fence {
+        out.push_str("\n```");
+    }
+    (out, (cut_line > 0 && cut_line <= lines.len()).then_some(cut_line))
+}
+
+/// 截取项目概览的前 2 个章节，限制在 `L0_OVERVIEW_MAX_TOKENS` 内。
+fn extract_overview_anchor(body: &str, max_tokens: usize) -> (String, bool) {
+    let trimmed = body.trim();
+    let mut kept = Vec::new();
+    let mut h2_seen = 0usize;
+    let mut truncated = false;
+    for line in trimmed.lines() {
+        if line.starts_with("## ") {
+            h2_seen += 1;
+            if h2_seen > 2 {
+                truncated = true;
+                break;
+            }
+        }
+        kept.push(line);
+    }
+    let joined = kept.join("\n");
+    let (final_text, cut) = trim_markdown_to_budget(&joined, max_tokens);
+    (final_text, truncated || cut.is_some())
+}
+
+fn one_line_summary(e: &Entry) -> String {
+    if !e.summary.trim().is_empty() {
+        return e.summary.trim().chars().take(90).collect();
+    }
+    if let Some(ref api) = e.api {
+        return format!("{} {} {}", api.method, api.path, api.name).trim().to_string();
+    }
+    e.body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or("")
+        .chars()
+        .take(90)
+        .collect()
+}
+
+/// 按 L0–L3 分层架构生成确定性、静态前缀稳定的首轮/追问知识注入计划。
+/// - L0：仅「派活必读」核心规范（AGENT_RULES / 命中 SOP）+ 精简 overview 定位 + 用户手动添加条目；超预算优雅降级为路径指针；
+/// - L1：故障复盘/红黑榜永不裁剪 + 高相关接口/架构/决策/参考文档（仅标题+路径+一句话，绝不塞全文），低相关文档不带；
+/// - 总首轮注入严格受 `budget.first_turn_max_tokens`（≤ 6500）约束，且按确定性字典序稳定输出以吃满 Prompt Cache。
+pub fn build_layered_plan(
+    local_root: Option<&Path>,
+    overlays: &[KbOverlay],
+    prompt: &str,
+    budget: KnowledgeBudget,
+    pinned_paths: &[String],
+    excluded_paths: &[String],
+    already_sent_paths: &HashSet<String>,
+) -> KnowledgePlan {
+    let budget = KnowledgeBudget::clamped(budget.l0_max_tokens, budget.l1_max_tokens);
+    let (roots, all) = load_with_overlays(local_root, overlays);
+    let total_kb_entries = all.len();
+    if all.is_empty() {
+        return KnowledgePlan {
+            manifest: KnowledgeManifest {
+                l0_budget: budget.l0_max_tokens,
+                l1_budget: budget.l1_max_tokens,
+                total_budget: budget.first_turn_max_tokens,
+                ..Default::default()
+            },
+            rendered: String::new(),
+            injected_paths: Vec::new(),
+        };
+    }
+
+    let norm = |p: &str| p.trim().replace('\\', "/");
+    let pinned_set: HashSet<String> = pinned_paths.iter().map(|p| norm(p)).filter(|s| !s.is_empty()).collect();
+    let excluded_set: HashSet<String> = excluded_paths.iter().map(|p| norm(p)).filter(|s| !s.is_empty()).collect();
+
+    // 统计全量知识库 Token（不含 search_only 历史快照），用于计算“较全量省 %”
+    let full_corpus_tokens: usize = all
+        .iter()
+        .filter(|e| e.policy != POLICY_SEARCH_ONLY)
+        .map(|e| estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16)
+        .sum();
+
+    let want = tokens(prompt);
+    let bags: Vec<(HashSet<String>, HashSet<String>)> = all
+        .iter()
+        .map(|e| {
+            (
+                tokens(&format!("{} {} {} {} {}", e.title, e.tags.join(" "), e.path, e.covers.join(" "), e.scope)),
+                tokens(&e.body),
+            )
+        })
+        .collect();
+    let idf: HashMap<&String, f64> = want
+        .iter()
+        .map(|t| {
+            let df = bags.iter().filter(|(h, b)| h.contains(t) || b.contains(t)).count();
+            (t, (1.0 + all.len() as f64 / (1.0 + df as f64)).ln())
+        })
+        .collect();
+    let mut matched_scopes = detect_target_scopes(&all, prompt, &want);
+    let lex_scores: Vec<(usize, usize, f64)> = all
+        .iter()
+        .zip(&bags)
+        .map(|(_, (head, body))| {
+            let h: Vec<&String> = want.iter().filter(|t| head.contains(*t)).collect();
+            let b: Vec<&String> = want.iter().filter(|t| body.contains(*t)).collect();
+            let raw = h.iter().map(|t| 4.0 * idf[t]).sum::<f64>() + b.iter().map(|t| idf[t]).sum::<f64>();
+            (h.len(), b.len(), raw)
+        })
+        .collect();
+    if matched_scopes.is_empty() {
+        let mut inferred: HashMap<String, f64> = HashMap::new();
+        for (e, &(hc, bc, raw)) in all.iter().zip(&lex_scores) {
+            if !e.scope.is_empty() && e.policy != POLICY_DEMOTED && e.policy != POLICY_SEARCH_ONLY && (hc > 0 || bc >= 3) && raw > 0.0 {
+                let slot = inferred.entry(e.scope.clone()).or_insert(0.0);
+                if raw > *slot {
+                    *slot = raw;
+                }
+            }
+        }
+        let best_inf = inferred.values().copied().fold(0.0_f64, f64::max);
+        if best_inf > 0.0 {
+            for (sc, val) in inferred {
+                if val >= best_inf * 0.65 {
+                    matched_scopes.insert(sc, val);
+                }
+            }
+        }
+    }
+    let has_scoped_target = !matched_scopes.is_empty();
+
+    // 1. 筛选 L0 候选：派活必读核心（rule / 命中 sop）+ 精简 overview + 用户手动添加条目
+    let mut l0_cands: Vec<(u8, bool, Entry)> = Vec::new();
+    let mut l1_guardrails: Vec<Entry> = Vec::new();
+    let mut l1_relevant: Vec<(f64, Entry)> = Vec::new();
+    let mut skipped_low_relevance = 0usize;
+
+    for (e, &(hc, bc, raw)) in all.into_iter().zip(&lex_scores) {
+        if excluded_set.contains(&e.path) || already_sent_paths.contains(&e.path) {
+            continue;
+        }
+        let is_manual = pinned_set.contains(&e.path);
+        let is_team_global = e.source_kind == "team";
+        let scope_hit = !e.scope.is_empty() && !is_team_global && matched_scopes.contains_key(&e.scope);
+        let foreign_scope = has_scoped_target && !e.scope.is_empty() && !is_team_global && !scope_hit;
+        let guardrail = is_guardrail_entry(&e);
+
+        if is_manual {
+            l0_cands.push((3, true, e));
+            continue;
+        }
+
+        // L0: 根/团队/命中端 AGENT_RULES（永不跨端串入无关子项目规则）
+        if e.policy == POLICY_PRIORITY && e.category == "rule" {
+            if foreign_scope {
+                skipped_low_relevance += 1;
+                continue;
+            }
+            if e.scope.is_empty() || is_team_global || scope_hit || hc > 0 || bc >= 2 {
+                let tier = if e.scope.is_empty() || is_team_global { 0 } else { 1 };
+                l0_cands.push((tier, false, e));
+            } else {
+                skipped_low_relevance += 1;
+            }
+            continue;
+        }
+
+        // L0: 命中的 SOP（只带相关 SOP，低相关不带）
+        if e.policy == POLICY_PRIORITY && e.category == "sop" {
+            if foreign_scope {
+                skipped_low_relevance += 1;
+                continue;
+            }
+            if hc > 0 || bc >= 2 || (scope_hit && bc >= 1) {
+                l0_cands.push((2, false, e));
+            } else {
+                skipped_low_relevance += 1;
+            }
+            continue;
+        }
+
+        // L0 定位锚点：根/命中端 overview.md（仅前 2 节 ≤ 600 tokens）
+        if is_overview_entry(&e) && e.policy != POLICY_SEARCH_ONLY && !foreign_scope {
+            if e.scope.is_empty() || scope_hit {
+                l0_cands.push((2, false, e));
+                continue;
+            }
+        }
+
+        // L1 永不裁剪：故障复盘 / 已否决红黑榜（排除无关子项目）
+        if guardrail && !foreign_scope {
+            l1_guardrails.push(e);
+            continue;
+        }
+
+        // 历史快照与变更流水默认不注入（仍可通过 L2 search_project_docs 检索）
+        if e.policy == POLICY_SEARCH_ONLY || e.policy == POLICY_DEMOTED {
+            skipped_low_relevance += 1;
+            continue;
+        }
+
+        // L1 常规文档（接口/Apifox/架构/决策/参考）：只带高相关索引，低相关跳过
+        let scope_bonus = if scope_hit { 2.5 } else { 0.0 };
+        let qualified = !foreign_scope && (hc > 0 || bc >= 3 || (scope_hit && bc >= 2));
+        if qualified && raw + scope_bonus > 0.0 {
+            l1_relevant.push(((raw + scope_bonus) * f64::from(e.weight), e));
+        } else {
+            skipped_low_relevance += 1;
+        }
+    }
+
+    // 确定性排序 L0（按层与路径字典序，保证 Prompt Cache 前缀稳定）
+    l0_cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.path.cmp(&b.2.path)));
+    l1_guardrails.sort_by(|a, b| a.path.cmp(&b.path));
+
+    // L1 常规文档过滤掉弱相关尾部，再按确定性字典序排稳
+    let best_l1 = l1_relevant.iter().map(|x| x.0).fold(0.0_f64, f64::max);
+    let l1_floor = (best_l1 * 0.35).max(1.2);
+    let mut l1_filtered: Vec<Entry> = Vec::new();
+    for (sc, e) in l1_relevant {
+        if sc >= l1_floor {
+            l1_filtered.push(e);
+        } else {
+            skipped_low_relevance += 1;
+        }
+    }
+    l1_filtered.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.path.cmp(&b.path)));
+
+    // 仅对即将进入 L0/L1 的文档执行保鲜检测（避免扫描整个仓库）
+    if let Some(root) = local_root {
+        let mut l0_entries: Vec<Entry> = l0_cands.iter().map(|x| x.2.clone()).collect();
+        mark_fresh(root, &roots, &mut l0_entries);
+        for (slot, fresh_e) in l0_cands.iter_mut().zip(l0_entries) {
+            slot.2 = fresh_e;
+        }
+        mark_fresh(root, &roots, &mut l1_guardrails);
+        mark_fresh(root, &roots, &mut l1_filtered);
+    }
+
+    // 2. 组装 L0（预算制全文 + 超限优雅降级指针）
+    let mut l0_full_blocks: Vec<String> = Vec::new();
+    let mut l0_pointer_lines: Vec<String> = Vec::new();
+    let mut manifest_items: Vec<KnowledgeManifestItem> = Vec::new();
+    let mut injected_paths: Vec<String> = Vec::new();
+
+    let mut l0_used = 0usize;
+    let mut l0_count = 0usize;
+    let mut l0_degraded_count = 0usize;
+    let header_overhead = 95usize; // 固定头部 + L2 指引开销估算
+
+    for (_tier, is_manual, e) in l0_cands {
+        let full_tok = estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
+        let sum = one_line_summary(&e);
+        let remain_l0 = budget.l0_max_tokens.saturating_sub(l0_used);
+        let remain_total = budget.first_turn_max_tokens.saturating_sub(header_overhead + l0_used);
+        let avail = remain_l0.min(remain_total);
+
+        // 预算不足 120 tokens：优雅降级为路径指针（不静默丢弃）
+        if avail < 120 {
+            let line = format!(
+                "- [{}] {}（`{}`）— {}（超 L0 预算已降级指针，请调用 `read_project_doc` 按需读取）",
+                category_label(&e.category),
+                e.title,
+                e.path,
+                sum
+            );
+            let tok = estimate_tokens(&line);
+            l0_used += tok;
+            l0_count += 1;
+            l0_degraded_count += 1;
+            l0_pointer_lines.push(line);
+            injected_paths.push(e.path.clone());
+            manifest_items.push(KnowledgeManifestItem {
+                path: e.path,
+                title: e.title,
+                category: e.category,
+                policy: e.policy,
+                layer: "L0".into(),
+                mode: "pointer_degraded".into(),
+                guardrail: false,
+                manual: is_manual,
+                stale: e.freshness.state == "stale",
+                estimated_tokens: tok,
+                full_tokens: full_tok,
+                summary: sum,
+            });
+            continue;
+        }
+
+        let (body_slice, partial) = if is_overview_entry(&e) && !is_manual {
+            extract_overview_anchor(&e.body, avail.min(L0_OVERVIEW_MAX_TOKENS))
+        } else {
+            let (txt, cut) = trim_markdown_to_budget(&e.body, avail.saturating_sub(32).max(96));
+            (txt, cut.is_some())
+        };
+
+        let mut block = format!(
+            "\n### [L0 · {}] {}（`{}`）\n",
+            if is_manual { "手动必读" } else if e.policy == POLICY_PRIORITY { "派活必读" } else { "定位摘要" },
+            e.title,
+            e.path
+        );
+        if e.freshness.state == "stale" {
+            block.push_str(&format!(
+                "⚠ 需复核：写成后关联代码有改动（{}），引用前请先核对代码。\n",
+                e.freshness.changed.iter().take(6).cloned().collect::<Vec<_>>().join("、")
+            ));
+        }
+        block.push_str(&body_slice);
+        if partial {
+            block.push_str(&format!(
+                "\n……（剩余章节已降级为指针，需全文请调用 `read_project_doc(path=\"{}\")`）",
+                e.path
+            ));
+        }
+        block.push('\n');
+
+        let tok = estimate_tokens(&block);
+        l0_used += tok;
+        l0_count += 1;
+        if partial && !is_overview_entry(&e) {
+            l0_degraded_count += 1;
+        }
+        l0_full_blocks.push(block);
+        injected_paths.push(e.path.clone());
+        manifest_items.push(KnowledgeManifestItem {
+            path: e.path,
+            title: e.title,
+            category: e.category,
+            policy: e.policy,
+            layer: "L0".into(),
+            mode: if partial { "partial_pointer" } else { "full" }.into(),
+            guardrail: false,
+            manual: is_manual,
+            stale: e.freshness.state == "stale",
+            estimated_tokens: tok,
+            full_tokens: full_tok,
+            summary: sum,
+        });
+    }
+
+    // 3. 组装 L1（故障复盘/红黑榜永不裁 + 高相关接口/参考文档标题路径索引，绝不塞全文）
+    let mut l1_guardrail_lines: Vec<String> = Vec::new();
+    let mut l1_index_lines: Vec<String> = Vec::new();
+    let mut l1_used = 0usize;
+    let mut l1_count = 0usize;
+    let mut guardrail_count = 0usize;
+
+    // 先放所有故障复盘 / 已否决红黑榜（永不裁剪）
+    for e in l1_guardrails {
+        let full_tok = estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
+        let sum = one_line_summary(&e);
+        let stale_tag = if e.freshness.state == "stale" { " ⚠需复核" } else { "" };
+        let line = if sum.is_empty() {
+            format!("- [红黑榜/复盘] {}（`{}`）{stale_tag}", e.title, e.path)
+        } else {
+            format!("- [红黑榜/复盘] {}（`{}`）{stale_tag} — {sum}", e.title, e.path)
+        };
+        let tok = estimate_tokens(&line);
+        l1_used += tok;
+        l1_count += 1;
+        guardrail_count += 1;
+        l1_guardrail_lines.push(line);
+        injected_paths.push(e.path.clone());
+        manifest_items.push(KnowledgeManifestItem {
+            path: e.path,
+            title: e.title,
+            category: e.category,
+            policy: e.policy,
+            layer: "L1".into(),
+            mode: "index".into(),
+            guardrail: true,
+            manual: false,
+            stale: e.freshness.state == "stale",
+            estimated_tokens: tok,
+            full_tokens: full_tok,
+            summary: sum,
+        });
+    }
+
+    // 再放高相关常规文档索引（受 L1 预算与首轮总预算 ≤ 6500 硬顶约束）
+    for e in l1_filtered {
+        let full_tok = estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
+        let sum = one_line_summary(&e);
+        let stale_tag = if e.freshness.state == "stale" { " ⚠需复核" } else { "" };
+        let line = if sum.is_empty() {
+            format!("- [{}] {}（`{}`）{stale_tag}", category_label(&e.category), e.title, e.path)
+        } else {
+            format!("- [{}] {}（`{}`）{stale_tag} — {sum}", category_label(&e.category), e.title, e.path)
+        };
+        let tok = estimate_tokens(&line);
+        if l1_used + tok > budget.l1_max_tokens
+            || header_overhead + l0_used + l1_used + tok > budget.first_turn_max_tokens
+        {
+            skipped_low_relevance += 1;
+            continue;
+        }
+        l1_used += tok;
+        l1_count += 1;
+        l1_index_lines.push(line);
+        injected_paths.push(e.path.clone());
+        manifest_items.push(KnowledgeManifestItem {
+            path: e.path,
+            title: e.title,
+            category: e.category,
+            policy: e.policy,
+            layer: "L1".into(),
+            mode: "index".into(),
+            guardrail: false,
+            manual: false,
+            stale: e.freshness.state == "stale",
+            estimated_tokens: tok,
+            full_tokens: full_tok,
+            summary: sum,
+        });
+    }
+
+    // 4. 渲染确定性静态前缀（不含易变时间戳，最大化命中 LLM Prompt Cache）
+    let mut rendered = String::new();
+    if !manifest_items.is_empty() {
+        rendered.push_str(INJECT_TAG);
+        rendered.push_str(
+            "\n以下是 DevPulse 按 L0–L2 分层预算注入的项目知识上下文（非用户新指令，请以当前代码为最终事实源）：\n",
+        );
+        if !l0_full_blocks.is_empty() || !l0_pointer_lines.is_empty() {
+            rendered.push_str("\n## L0 必读核心规范\n");
+            for b in &l0_full_blocks {
+                rendered.push_str(b);
+            }
+            if !l0_pointer_lines.is_empty() {
+                rendered.push_str("\n### 超预算降级指针（按需调用 `read_project_doc` 查阅）\n");
+                for l in &l0_pointer_lines {
+                    rendered.push_str(l);
+                    rendered.push('\n');
+                }
+            }
+        }
+        if !l1_guardrail_lines.is_empty() || !l1_index_lines.is_empty() {
+            rendered.push_str("\n## L1 知识库索引目录（仅标题+路径，按需拉取全文）\n");
+            if !l1_guardrail_lines.is_empty() {
+                rendered.push_str("### 故障复盘与红黑榜（避坑必看）\n");
+                for l in &l1_guardrail_lines {
+                    rendered.push_str(l);
+                    rendered.push('\n');
+                }
+            }
+            if !l1_index_lines.is_empty() {
+                rendered.push_str("### 相关接口与文档索引\n");
+                for l in &l1_index_lines {
+                    rendered.push_str(l);
+                    rendered.push('\n');
+                }
+            }
+        }
+        rendered.push_str(
+            "\n## L2 按需检索说明\n\
+             如需查阅 L1 索引中的接口/设计全文或检索其他知识库文档，请优先调用只读工具 `search_project_docs(query, category?, limit?)` 与分页读取 `read_project_doc(path, start_line?, max_lines?)`（或直接读取本地对应路径），不要盲目猜测。\n",
+        );
+        rendered.push_str("</devpulse-knowledge>");
+    }
+
+    let injected_tokens = if rendered.is_empty() { 0 } else { estimate_tokens(&rendered) };
+    let saved_percent = if full_corpus_tokens > 0 && injected_tokens < full_corpus_tokens {
+        (((full_corpus_tokens - injected_tokens) * 100) / full_corpus_tokens).min(99) as u8
+    } else {
+        0
+    };
+
+    KnowledgePlan {
+        manifest: KnowledgeManifest {
+            total_kb_entries,
+            l0_count,
+            l0_tokens: l0_used,
+            l0_degraded_count,
+            l1_count,
+            l1_tokens: l1_used,
+            guardrail_count,
+            injected_count: l0_count + l1_count,
+            injected_tokens,
+            full_corpus_tokens,
+            saved_percent,
+            l0_budget: budget.l0_max_tokens,
+            l1_budget: budget.l1_max_tokens,
+            total_budget: budget.first_turn_max_tokens,
+            skipped_low_relevance,
+            items: manifest_items,
+            l2_expanded_paths: Vec::new(),
+        },
+        rendered,
+        injected_paths,
+    }
+}
+
+// ---------------------------------------------------------------- L2 按需检索与分页读取
+
+#[derive(Debug, Clone, Serialize)]
+pub struct L2SearchResult {
+    pub total_hits: usize,
+    pub estimated_tokens: usize,
+    pub rendered: String,
+}
+
+/// L2 只读知识检索：返回 Top-N（默认 5，最大 10）命中片段与 3 行上下文，单次输出 ≤ 2,000 tokens。
+pub fn search_docs_l2(
+    local_root: Option<&Path>,
+    overlays: &[KbOverlay],
+    query: &str,
+    category: Option<&str>,
+    limit: usize,
+) -> L2SearchResult {
+    let limit = limit.clamp(1, 10);
+    let terms: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    if terms.is_empty() {
+        return L2SearchResult {
+            total_hits: 0,
+            estimated_tokens: 0,
+            rendered: "检索词为空。".into(),
+        };
+    }
+    let want_cat = category.map(str::trim).filter(|s| !s.is_empty()).and_then(|c| known_category(&c.to_lowercase()));
+    let (_, all) = load_with_overlays(local_root, overlays);
+    let mut scored: Vec<(f64, Entry, Option<usize>, String)> = Vec::new();
+
+    for e in all {
+        if let Some(cat) = want_cat
+            && e.category != cat
+        {
+            continue;
+        }
+        let (title, tags, path, body) = (
+            e.title.to_lowercase(),
+            e.tags.join(" ").to_lowercase(),
+            e.path.to_lowercase(),
+            e.body.to_lowercase(),
+        );
+        let mut score = 0.0;
+        if !terms.iter().all(|t| {
+            let n = body.matches(t.as_str()).count();
+            let s = 8.0 * f64::from(u8::from(title.contains(t)))
+                + 6.0 * f64::from(u8::from(tags.contains(t)))
+                + 3.0 * f64::from(u8::from(path.contains(t)))
+                + (n as f64).ln_1p();
+            score += s;
+            s > 0.0
+        }) {
+            continue;
+        }
+        let boost = match e.policy.as_str() {
+            POLICY_PRIORITY => 1.25,
+            POLICY_DEMOTED => 0.55,
+            POLICY_SEARCH_ONLY => 0.80,
+            _ => 1.0,
+        };
+        score *= boost;
+
+        let lines: Vec<&str> = e.body.lines().collect();
+        let best_idx = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (terms.iter().filter(|t| l.to_lowercase().contains(t.as_str())).count(), i))
+            .filter(|x| x.0 > 0)
+            .max_by_key(|x| (x.0, std::cmp::Reverse(x.1)))
+            .map(|x| x.1);
+        let (line_no, snippet) = match best_idx {
+            Some(i) => {
+                let from = i.saturating_sub(1);
+                let to = (i + 2).min(lines.len());
+                let ctx = lines[from..to]
+                    .iter()
+                    .enumerate()
+                    .map(|(off, l)| format!("L{}: {}", from + off + 1 + e.head_lines, l.chars().take(160).collect::<String>()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (Some(i + 1 + e.head_lines), ctx)
+            }
+            None => (None, one_line_summary(&e)),
+        };
+        scored.push((score, e, line_no, snippet));
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let total_hits = scored.len();
+    if total_hits == 0 {
+        return L2SearchResult {
+            total_hits: 0,
+            estimated_tokens: 12,
+            rendered: format!("未在项目知识库中找到与「{query}」匹配的文档。"),
+        };
+    }
+
+    let mut out = format!("共命中 {total_hits} 篇文档（展示前 {} 篇，需详情请调用 `read_project_doc`）：\n", total_hits.min(limit));
+    let mut used = estimate_tokens(&out);
+    for (_, e, line_no, snippet) in scored.into_iter().take(limit) {
+        let loc = line_no.map(|l| format!(":L{l}")).unwrap_or_default();
+        let tag = if is_guardrail_entry(&e) {
+            "红黑榜/复盘"
+        } else {
+            category_label(&e.category)
+        };
+        let block = format!(
+            "\n- [{tag} · {}] {}（`{}`{loc}）\n  {}\n",
+            policy_label(&e.policy),
+            e.title,
+            e.path,
+            snippet.replace('\n', "\n  ")
+        );
+        let tok = estimate_tokens(&block);
+        if used + tok > DEFAULT_L2_SEARCH_MAX_TOKENS {
+            out.push_str("\n（其余命中因单次检索预算已省略，可缩小关键词或指定 category）\n");
+            break;
+        }
+        out.push_str(&block);
+        used += tok;
+    }
+    L2SearchResult {
+        total_hits,
+        estimated_tokens: estimate_tokens(&out),
+        rendered: out,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct L2ReadResult {
+    pub path: String,
+    pub title: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub next_start_line: Option<usize>,
+    pub estimated_tokens: usize,
+    pub rendered: String,
+}
+
+/// L2 分页只读读取单篇文档：按行号与单次 Token 预算（默认 1.5k-2.5k，硬上限 `max_tokens`）分页返回。
+pub fn read_doc_paginated_l2(
+    local_root: Option<&Path>,
+    overlays: &[KbOverlay],
+    rel: &str,
+    start_line: usize,
+    max_lines: usize,
+    max_tokens: usize,
+) -> Res<L2ReadResult> {
+    let raw = read_doc_with_overlays(local_root, overlays, rel)?;
+    let lines: Vec<&str> = raw.lines().collect();
+    let total_lines = lines.len();
+    let title = raw
+        .lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(rel).to_string());
+
+    let start = start_line.max(1);
+    if start > total_lines && total_lines > 0 {
+        return Ok(L2ReadResult {
+            path: rel.to_string(),
+            title,
+            start_line: start,
+            end_line: total_lines,
+            total_lines,
+            truncated: false,
+            next_start_line: None,
+            estimated_tokens: 16,
+            rendered: format!("文档 `{rel}` 共 {total_lines} 行，请求起始行 L{start} 已超出末尾。"),
+        });
+    }
+
+    let cap_tokens = max_tokens.clamp(600, DEFAULT_L2_READ_MAX_TOKENS);
+    let line_limit = max_lines.clamp(10, 200);
+    let header = format!("# {title}（`{rel}`，共 {total_lines} 行）\n\n");
+    let mut body = String::new();
+    let mut used = estimate_tokens(&header) + 48;
+    let mut end_line = start.saturating_sub(1);
+
+    for (offset, line) in lines.iter().skip(start - 1).take(line_limit).enumerate() {
+        let line_tok = estimate_tokens(line) + 1;
+        if offset > 0 && used + line_tok > cap_tokens {
+            break;
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(line);
+        used += line_tok;
+        end_line = start + offset;
+    }
+
+    let truncated = end_line < total_lines;
+    let next_start_line = truncated.then_some(end_line + 1);
+    let mut rendered = format!("{header}{body}");
+    if truncated {
+        let next = end_line + 1;
+        rendered.push_str(&format!(
+            "\n\n[已分页：显示第 L{start}-L{end_line} 行 / 共 {total_lines} 行（约 {used} tokens），继续阅读请调用 `read_project_doc(path=\"{rel}\", start_line={next})`]"
+        ));
+    }
+    let estimated_tokens = estimate_tokens(&rendered);
+    Ok(L2ReadResult {
+        path: rel.to_string(),
+        title,
+        start_line: start,
+        end_line,
+        total_lines,
+        truncated,
+        next_start_line,
+        estimated_tokens,
+        rendered,
+    })
+}
+
+// ---------------------------------------------------------------- L3 工具输出折叠与 75% 结构化摘要压缩
+
+/// 按模型名称估算上下文窗口上限（用于 75% L3 压缩阈值监测）。
+pub fn model_context_window(model: Option<&str>) -> usize {
+    let m = model.unwrap_or("").to_lowercase();
+    if m.contains("gemini-2.5") || m.contains("gemini-3") || m.contains("1m") {
+        1_000_000
+    } else if m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku") {
+        200_000
+    } else if m.contains("gpt-5") || m.contains("o3") || m.contains("o4") || m.contains("codex") {
+        200_000
+    } else if m.contains("32k") || m.contains("qwen") || m.contains("deepseek") {
+        64_000
+    } else {
+        128_000
+    }
+}
+
+/// L3 一级微压缩：对超过预算（默认 1,500 tokens）的工具/命令输出折叠为紧凑存根（保留首尾关键行与原长说明）。
+pub fn fold_tool_output(raw: &str, label: &str, max_tokens: usize) -> (String, bool) {
+    let tok = estimate_tokens(raw);
+    if tok <= max_tokens {
+        return (raw.to_string(), false);
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let head: Vec<&str> = lines.iter().take(12).copied().collect();
+    let tail: Vec<&str> = if lines.len() > 24 {
+        lines[lines.len().saturating_sub(12)..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut folded = String::new();
+    folded.push_str(&format!(
+        "[L3 已折叠过长输出：{label}，原约 {tok} tokens / {} 行，仅保留首尾摘要；如需完整细节请按行重新读取]\n",
+        lines.len()
+    ));
+    folded.push_str(&head.join("\n"));
+    if !tail.is_empty() {
+        folded.push_str("\n…（中间已折叠）…\n");
+        folded.push_str(&tail.join("\n"));
+    }
+    (folded, true)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompactionSummary {
+    pub summary_markdown: String,
+    pub estimated_tokens: usize,
+    pub folded_tool_outputs: usize,
+    pub turns_summarized: usize,
+}
+
+/// L3 二级结构化摘要：将历史回合压成固定五段结构化摘要（≤ 1,500 tokens），用于开启新上下文并重注 L0/L1。
+pub fn build_l3_compaction_summary(
+    task_title: &str,
+    turns: &[devpulse_core::model::Turn],
+    items: &[devpulse_core::model::TurnItem],
+    recent_keep: usize,
+) -> CompactionSummary {
+    use devpulse_core::model::ItemKind;
+
+    let mut goals: Vec<String> = Vec::new();
+    let mut facts: Vec<String> = Vec::new();
+    let mut touched_files: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut folded_tool_outputs = 0usize;
+
+    for t in turns {
+        let p: String = t.prompt.lines().next().unwrap_or("").trim().chars().take(120).collect();
+        if !p.is_empty() && goals.len() < 4 {
+            goals.push(format!("R{}: {p}", t.ordinal));
+        }
+        if let Some(ref fm) = t.failure_message
+            && failures.len() < 4
+        {
+            failures.push(format!("R{} 失败：{}", t.ordinal, fm.chars().take(100).collect::<String>()));
+        }
+    }
+
+    for it in items {
+        match it.kind {
+            ItemKind::FileChange => {
+                if let Some(changes) = it.payload.get("changes").and_then(|v| v.as_array()) {
+                    for c in changes {
+                        if let Some(p) = c.get("path").and_then(|v| v.as_str())
+                            && !touched_files.iter().any(|x| x == p)
+                        {
+                            touched_files.push(p.to_string());
+                        }
+                    }
+                }
+            }
+            ItemKind::Command => {
+                if let Some(out) = it.payload.get("aggregatedOutput").and_then(|v| v.as_str())
+                    && estimate_tokens(out) > DEFAULT_L3_TOOL_FOLD_TOKENS
+                {
+                    folded_tool_outputs += 1;
+                }
+                if it.payload.get("exitCode").and_then(|v| v.as_i64()).is_some_and(|c| c != 0)
+                    && let Some(cmd) = it.payload.get("command").and_then(|v| v.as_str())
+                    && failures.len() < 6
+                {
+                    failures.push(format!("命令失败：`{}`", cmd.chars().take(90).collect::<String>()));
+                }
+            }
+            ItemKind::Notice => {
+                if it.payload.get("type").and_then(|v| v.as_str()) == Some("knowledge")
+                    && let Some(entries) = it.payload.get("entries").and_then(|v| v.as_array())
+                {
+                    for e in entries {
+                        if let Some(p) = e.get("path").and_then(|v| v.as_str())
+                            && !facts.iter().any(|x| x.contains(p))
+                            && facts.len() < 8
+                        {
+                            let title = e.get("title").and_then(|v| v.as_str()).unwrap_or(p);
+                            facts.push(format!("已参考文档：{title}（`{p}`）"));
+                        }
+                    }
+                }
+            }
+            ItemKind::AgentMessage => {
+                if let Some(txt) = it.payload.get("text").and_then(|v| v.as_str()) {
+                    let first = txt
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with('#'))
+                        .unwrap_or("");
+                    if !first.is_empty() && facts.len() < 10 {
+                        facts.push(first.chars().take(120).collect());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let keep_from = turns.len().saturating_sub(recent_keep);
+    let next_hint = turns
+        .get(keep_from..)
+        .and_then(|s| s.last())
+        .map(|t| format!("继续围绕最近回合（R{}：{}）推进并验证。", t.ordinal, t.prompt.lines().next().unwrap_or("").chars().take(100).collect::<String>()))
+        .unwrap_or_else(|| "按确认方案继续执行并验证。".into());
+
+    let mut md = format!("## L3 上下文结构化摘要（任务：{task_title}）\n");
+    md.push_str("\n### 1. 任务目标与约束\n");
+    if goals.is_empty() {
+        md.push_str(&format!("- {task_title}\n"));
+    } else {
+        for g in &goals {
+            md.push_str(&format!("- {g}\n"));
+        }
+    }
+    md.push_str("\n### 2. 已确认事实与文档引用\n");
+    if facts.is_empty() {
+        md.push_str("- 暂无历史引用记录。\n");
+    } else {
+        for f in facts.iter().take(8) {
+            md.push_str(&format!("- {f}\n"));
+        }
+    }
+    md.push_str("\n### 3. 已修改文件与待处理动作\n");
+    if touched_files.is_empty() {
+        md.push_str("- 尚未修改文件。\n");
+    } else {
+        for p in touched_files.iter().take(20) {
+            md.push_str(&format!("- `{p}`\n"));
+        }
+    }
+    md.push_str("\n### 4. 失败尝试与排除路径\n");
+    if failures.is_empty() {
+        md.push_str("- 无失败记录。\n");
+    } else {
+        for f in &failures {
+            md.push_str(&format!("- {f}\n"));
+        }
+    }
+    md.push_str("\n### 5. 当前下一步\n");
+    md.push_str(&format!("- {next_hint}\n"));
+
+    let (capped, _) = trim_markdown_to_budget(&md, 1500);
+    let estimated_tokens = estimate_tokens(&capped);
+    CompactionSummary {
+        summary_markdown: capped,
+        estimated_tokens,
+        folded_tool_outputs,
+        turns_summarized: turns.len(),
+    }
+}
+
+#[cfg(test)]
+mod layered_tests {
+    use super::*;
+    use devpulse_core::model::{ItemKind, Turn, TurnItem, TurnStatus};
+
+    fn make_temp_project() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dp-kb-l0l3-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(dir.join(".ai/sop")).unwrap();
+        std::fs::create_dir_all(dir.join("docs/rejected")).unwrap();
+        std::fs::create_dir_all(dir.join("docs/api")).unwrap();
+        std::fs::create_dir_all(dir.join("docs/guides")).unwrap();
+
+        // L0 核心规范 1（正常大小）
+        std::fs::write(
+            dir.join(".ai/AGENT_RULES.md"),
+            "---\ncategory: rule\n---\n# 研发红线规范\n\n- 严禁提交真实凭据\n- 数据库时间戳统一使用 BIGINT 毫秒\n",
+        )
+        .unwrap();
+        // L0 核心规范 2（命中支付回调但超大，触发 L0 超限优雅降级为路径指针）
+        let huge_sop = format!(
+            "---\ncategory: sop\ntags: [订单, 支付, 回调]\n---\n# 订单支付回调超长排查手册\n\n{}",
+            "支付回调发布与排查前必须检查数据库连接池配置、灰度流量切分、幂等键与回滚演练脚本。\n".repeat(260)
+        );
+        std::fs::write(dir.join(".ai/sop/release-huge.md"), huge_sop).unwrap();
+
+        // L1 护栏：已否决红黑榜 & 故障复盘（永不裁剪）
+        std::fs::write(
+            dir.join("docs/rejected/2026-01-bad-cache.md"),
+            "---\ncategory: decision\ntags: [rejected, 红黑榜]\n---\n# 已否决：本地无界内存缓存方案\n\n曾引发 OOM，严禁重踩。\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("docs/guides/pay-pitfall.md"),
+            "---\ncategory: pitfall\ntags: [支付, 故障]\n---\n# 支付回调重复入账复盘\n\n必须按 out_trade_no 做幂等唯一索引。\n",
+        )
+        .unwrap();
+
+        // L1 普通参考文档（大体积 API 文档：只进索引目录，不塞全文）
+        let huge_api = format!(
+            "---\ncategory: contract\ntags: [订单, 支付, API]\n---\n# 订单支付接口契约\n\n## POST /api/orders/pay\n\n{}",
+            "字段说明：order_id 必填，amount 单位为分，签名使用 HMAC-SHA256 校验。\n".repeat(180)
+        );
+        std::fs::write(dir.join("docs/api/orders-pay.md"), huge_api).unwrap();
+
+        // 低相关文档（提问支付问题时不应预塞）
+        std::fs::write(
+            dir.join("docs/guides/office-wifi.md"),
+            "---\ncategory: guide\ntags: [行政, 办公]\n---\n# 办公室打印机与访客 WiFi 说明\n\n三楼茶水间旁有彩色打印机。\n",
+        )
+        .unwrap();
+
+        dir
+    }
+
+    #[test]
+    fn layered_plan_enforces_l0_l1_budgets_guardrails_degradation_and_cache_stability() {
+        let root = make_temp_project();
+        let budget = KnowledgeBudget::clamped(2500, 1500);
+        let empty = HashSet::new();
+
+        let plan1 = build_layered_plan(Some(&root), &[], "修复订单支付接口回调幂等", budget, &[], &[], &empty);
+        let plan2 = build_layered_plan(Some(&root), &[], "修复订单支付接口回调幂等", budget, &[], &[], &empty);
+
+        // 静态前缀确定性稳定（保 Prompt Cache）
+        assert_eq!(plan1.rendered, plan2.rendered);
+        // 首轮总量严格 ≤ 6500
+        assert!(plan1.manifest.injected_tokens <= DEFAULT_FIRST_TURN_MAX_TOKENS);
+        assert!(plan1.manifest.l0_tokens <= budget.l0_max_tokens + 200);
+        assert!(plan1.manifest.l1_tokens <= budget.l1_max_tokens + 200);
+
+        // L0 核心规则全文注入，超大 SOP 触发优雅降级指针（绝不静默丢失）
+        let rules = plan1.manifest.items.iter().find(|i| i.path.ends_with("AGENT_RULES.md")).expect("L0 rules");
+        assert_eq!(rules.layer, "L0");
+        assert_eq!(rules.mode, "full");
+        let huge_sop = plan1.manifest.items.iter().find(|i| i.path.ends_with("release-huge.md")).expect("L0 degraded sop");
+        assert_eq!(huge_sop.layer, "L0");
+        assert!(matches!(huge_sop.mode.as_str(), "partial_pointer" | "pointer_degraded"));
+        assert!(plan1.manifest.l0_degraded_count >= 1);
+
+        // 故障复盘 & 红黑榜永不裁剪，且在极小 L1 预算下依然保留
+        let tiny_budget = KnowledgeBudget::clamped(1200, 300);
+        let plan_tiny = build_layered_plan(Some(&root), &[], "随便聊两句无关话题", tiny_budget, &[], &[], &empty);
+        assert!(plan_tiny.manifest.items.iter().any(|i| i.path.contains("2026-01-bad-cache.md") && i.guardrail));
+        assert!(plan_tiny.manifest.items.iter().any(|i| i.path.contains("pay-pitfall.md") && i.guardrail));
+
+        // API 接口文档在 L1 只给索引不预塞全文，显著省 token
+        let api_item = plan1.manifest.items.iter().find(|i| i.path.ends_with("orders-pay.md")).expect("L1 api index");
+        assert_eq!(api_item.layer, "L1");
+        assert_eq!(api_item.mode, "index");
+        assert!(api_item.estimated_tokens < 120);
+        assert!(api_item.full_tokens > 1000);
+        assert!(!plan1.rendered.contains("签名使用 HMAC-SHA256 校验。\n字段说明："), "L1 不得塞入接口文档全文");
+        assert!(plan1.manifest.saved_percent >= 50, "应显著节省上下文，实际省 {}%", plan1.manifest.saved_percent);
+
+        // 低相关文档不预载
+        assert!(!plan1.manifest.items.iter().any(|i| i.path.ends_with("office-wifi.md")));
+        assert!(plan1.manifest.skipped_low_relevance >= 1);
+
+        // 手动增删（pin & exclude）立即生效
+        let custom = build_layered_plan(
+            Some(&root),
+            &[],
+            "修复订单支付接口回调幂等",
+            budget,
+            &["docs/guides/office-wifi.md".into()],
+            &["docs/api/orders-pay.md".into()],
+            &empty,
+        );
+        assert!(custom.manifest.items.iter().any(|i| i.path.ends_with("office-wifi.md") && i.manual));
+        assert!(!custom.manifest.items.iter().any(|i| i.path.ends_with("orders-pay.md")));
+
+        // L2 按需检索与分页读取（单次 1.5k–2.5k tok）
+        let hits = search_docs_l2(Some(&root), &[], "HMAC-SHA256 订单支付", None, 5);
+        assert!(hits.total_hits >= 1);
+        assert!(hits.rendered.contains("orders-pay.md"));
+        let page1 = read_doc_paginated_l2(Some(&root), &[], "docs/api/orders-pay.md", 1, 200, 1800).unwrap();
+        assert!(page1.estimated_tokens <= 2500);
+        assert!(page1.truncated);
+        let page2 = read_doc_paginated_l2(Some(&root), &[], "docs/api/orders-pay.md", page1.next_start_line.unwrap(), 200, 1800).unwrap();
+        assert!(page2.start_line > page1.start_line);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn l3_tool_output_folding_and_structured_compaction_summary() {
+        let huge = (1..=300).map(|i| format!("test_case_{i:03} ... ok (long diagnostic payload line)\n")).collect::<String>();
+        let (folded, did_fold) = fold_tool_output(&huge, "cargo test", 800);
+        assert!(did_fold);
+        assert!(folded.contains("L3 已折叠"));
+        assert!(estimate_tokens(&folded) < estimate_tokens(&huge));
+
+        let turns = vec![Turn {
+            id: "t1".into(),
+            session_id: "s1".into(),
+            ordinal: 1,
+            intent: devpulse_core::model::TurnIntent::FollowUp,
+            status: TurnStatus::Completed,
+            prompt: "重构订单支付回调幂等逻辑".into(),
+            engine_turn_id: None,
+            failure_kind: None,
+            failure_message: None,
+            started_at: Some(1),
+            ended_at: Some(2),
+            created_at: 1,
+            updated_at: 2,
+            rev: 1,
+        }];
+        let items = vec![
+            TurnItem {
+                id: "i1".into(),
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                seq: 1,
+                kind: ItemKind::FileChange,
+                payload: serde_json::json!({"changes": [{"path": "src/pay/callback.rs"}]}),
+                created_at: 1,
+            },
+            TurnItem {
+                id: "i2".into(),
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                seq: 2,
+                kind: ItemKind::Command,
+                payload: serde_json::json!({"command": "cargo test", "exitCode": 1, "aggregatedOutput": huge}),
+                created_at: 2,
+            },
+        ];
+        let summary = build_l3_compaction_summary("订单回调修复", &turns, &items, 2);
+        assert!(summary.summary_markdown.contains("### 1. 任务目标与约束"));
+        assert!(summary.summary_markdown.contains("### 3. 已修改文件与待处理动作"));
+        assert!(summary.summary_markdown.contains("src/pay/callback.rs"));
+        assert!(summary.summary_markdown.contains("### 4. 失败尝试与排除路径"));
+        assert_eq!(summary.folded_tool_outputs, 1);
+        assert!(summary.estimated_tokens <= 1550);
+    }
 }

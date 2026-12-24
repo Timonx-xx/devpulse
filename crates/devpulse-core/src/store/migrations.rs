@@ -216,4 +216,13 @@ ALTER TABLE projects ADD COLUMN hub_project_id TEXT;
 CREATE UNIQUE INDEX idx_projects_space_hub ON projects(space_id, hub_project_id) WHERE hub_project_id IS NOT NULL AND deleted_at IS NULL;
 CREATE INDEX idx_spaces_kind_hub ON spaces(kind, hub_url) WHERE deleted_at IS NULL;
 "#,
+    // 0007 —— 修正历史手动停止任务的任务状态（从误标的 done 纠正为 stopped）
+    r#"
+UPDATE tasks SET status = 'stopped'
+WHERE status = 'done' AND deleted_at IS NULL
+  AND (SELECT t.status FROM turns t
+       JOIN sessions s ON s.id = t.session_id
+       WHERE s.task_id = tasks.id AND s.deleted_at IS NULL
+       ORDER BY s.created_at DESC, s.id DESC, t.ordinal DESC LIMIT 1) = 'interrupted';
+"#,
 ];

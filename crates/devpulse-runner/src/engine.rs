@@ -23,7 +23,7 @@ use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::kb_qa::{KbQaEvent, QaEmit};
-use crate::{attach, catalog, git, knowledge, pds, project, quota};
+use crate::{attach, catalog, git, kb_mcp, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -107,6 +107,14 @@ fn default_auto_archive_days() -> u32 {
     crate::auto_archive::DEFAULT_AUTO_ARCHIVE_DAYS
 }
 
+fn default_kb_l0_max_tokens() -> usize {
+    knowledge::DEFAULT_L0_TARGET_TOKENS
+}
+
+fn default_kb_l1_max_tokens() -> usize {
+    knowledge::DEFAULT_L1_TARGET_TOKENS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     #[serde(default)]
@@ -125,6 +133,12 @@ pub struct EngineSettings {
     /// 关闭“派活时附带相关知识库条目”（默认开启）。
     #[serde(default)]
     pub knowledge_off: bool,
+    /// L0 必读核心规范 Token 预算上限（默认 2500，硬顶 4000，超限优雅降级为指针）。
+    #[serde(default = "default_kb_l0_max_tokens")]
+    pub kb_l0_max_tokens: usize,
+    /// L1 索引目录 Token 预算上限（默认 1500，硬顶 2500；故障复盘/红黑榜永不裁）。
+    #[serde(default = "default_kb_l1_max_tokens")]
+    pub kb_l1_max_tokens: usize,
     /// 添加新项目或打开缺少 `.ai` / `docs` 目录的项目时，自动创建 `.ai`（规则入口+SOP 模板）与 `docs` 骨架（默认关闭，需用户开启）。
     #[serde(default)]
     pub auto_scaffold_kb: bool,
@@ -145,11 +159,22 @@ impl Default for EngineSettings {
             effort: None,
             extra_instructions: None,
             knowledge_off: false,
+            kb_l0_max_tokens: default_kb_l0_max_tokens(),
+            kb_l1_max_tokens: default_kb_l1_max_tokens(),
             auto_scaffold_kb: false,
             auto_archive_enabled: true,
             auto_archive_days: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_DAYS,
         }
     }
+}
+
+/// 每任务的手动知识库增删偏好（持久化于本机 meta）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskKbPrefs {
+    #[serde(default)]
+    pub pinned: Vec<String>,
+    #[serde(default)]
+    pub excluded: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -170,6 +195,15 @@ pub struct DispatchInput {
     /// 可选：指定本轮推理强度。
     #[serde(default)]
     pub effort: Option<String>,
+    /// 只读分析阶段：禁止改文件，信息不足时追问补充，确认后再执行代码修改。
+    #[serde(default)]
+    pub read_only: bool,
+    /// 本轮手动强制注入（L0）的知识库路径。
+    #[serde(default)]
+    pub pinned_kb: Option<Vec<String>>,
+    /// 本轮手动排除的知识库路径。
+    #[serde(default)]
+    pub excluded_kb: Option<Vec<String>>,
 }
 
 impl From<String> for DispatchInput {
@@ -197,6 +231,10 @@ struct ThreadCtx {
     usage_base: HashMap<String, [i64; 5]>,
     /// 本线程当前生效的 PDS MCP 指纹（未启用项目为 `None`）。
     pds_fp: Option<String>,
+    /// 本线程当前是否处于只读分析沙箱。
+    read_only: bool,
+    /// 本线程是否已挂载 L2 知识库只读 MCP 端点。
+    kb_mcp_url: Option<String>,
 }
 
 enum ApprovalBackend {
@@ -222,6 +260,8 @@ struct AcpActiveTurn {
     think_delta_id: String,
     model: Option<String>,
     tool_titles: HashMap<String, String>,
+    read_only: bool,
+    cancel_requested: bool,
 }
 
 struct AcpSessionHandle {
@@ -256,6 +296,14 @@ struct Runtime {
     active_tasks: HashSet<String>,
     /// Claude / Grok 流式 CLI 取消句柄（按 task_id）。
     stream_cancels: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    /// 已请求手动停止的任务集合（防止引擎竞态回报 completed/failed 覆盖用户手动停止语义）。
+    interrupt_requested: HashSet<String>,
+    /// 当前运行回合为只读分析模式的本地 turn_id 集合（分析完成后置为待确认而非已完成）。
+    readonly_turns: HashSet<String>,
+    /// 已触发过 75% L3 阈值提醒的会话集合（避免同一会话每条 usage 重复刷屏）。
+    threshold_notified_sessions: HashSet<String>,
+    /// 每任务通过 L2 MCP 工具按需展开过的文档路径（用于实时上下文账单）。
+    l2_expanded: HashMap<String, Vec<String>>,
     /// 流式执行中观测到的实时额度窗口（仅驻留内存，不落库、不同步）。
     observed_limits: HashMap<String, (Vec<quota::AgentQuotaWindow>, i64)>,
 }
@@ -290,6 +338,7 @@ pub struct Engine {
     data_dir: RwLock<PathBuf>,
     sink: Arc<dyn EventSink>,
     pds: Arc<pds::PdsMcpService>,
+    kb_mcp: Arc<kb_mcp::KbMcpService>,
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     server_mcp_fp: Mutex<Option<String>>,
     rt: Arc<Mutex<Runtime>>,
@@ -307,12 +356,14 @@ impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
         attach::clear_inbox(&data_dir);
         let pds = Arc::new(pds::PdsMcpService::new(store.clone()));
-        Arc::new(Self {
+        let kb_mcp = Arc::new(kb_mcp::KbMcpService::new());
+        let engine = Arc::new(Self {
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
             sink,
             pds,
+            kb_mcp: kb_mcp.clone(),
             server: tokio::sync::Mutex::new(None),
             server_mcp_fp: Mutex::new(None),
             rt: Arc::new(Mutex::new(Runtime::default())),
@@ -320,7 +371,14 @@ impl Engine {
             models: Mutex::new(HashMap::new()),
             acp_sessions: tokio::sync::Mutex::new(HashMap::new()),
             upgrading_agents: Arc::new(Mutex::new(HashSet::new())),
-        })
+        });
+        let weak = Arc::downgrade(&engine);
+        kb_mcp.set_expand_callback(Arc::new(move |task_id, path, title, tokens| {
+            if let Some(eng) = weak.upgrade() {
+                eng.on_kb_l2_expanded(task_id, path, title, tokens);
+            }
+        }));
+        engine
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -361,7 +419,71 @@ impl Engine {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         s.auto_archive_days = crate::auto_archive::clamp_auto_archive_days(s.auto_archive_days);
+        let b = knowledge::KnowledgeBudget::clamped(s.kb_l0_max_tokens, s.kb_l1_max_tokens);
+        s.kb_l0_max_tokens = b.l0_max_tokens;
+        s.kb_l1_max_tokens = b.l1_max_tokens;
         s
+    }
+
+    pub fn knowledge_budget(&self) -> knowledge::KnowledgeBudget {
+        let s = self.settings();
+        knowledge::KnowledgeBudget::clamped(s.kb_l0_max_tokens, s.kb_l1_max_tokens)
+    }
+
+    pub fn task_kb_prefs_get(&self, task_id: &str) -> TaskKbPrefs {
+        let key = format!("task_kb_prefs:{task_id}");
+        lock(&self.store)
+            .meta_get(&key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn task_kb_prefs_set(&self, task_id: &str, prefs: &TaskKbPrefs) -> Result<()> {
+        let key = format!("task_kb_prefs:{task_id}");
+        let raw = serde_json::to_string(prefs).map_err(StoreError::from)?;
+        lock(&self.store).meta_set(&key, Some(&raw))?;
+        Ok(())
+    }
+
+    fn on_kb_l2_expanded(&self, task_id: &str, path: &str, title: &str, tokens: usize) {
+        let current_turn_id = {
+            let mut rt = lock(&self.rt);
+            let list = rt.l2_expanded.entry(task_id.to_string()).or_default();
+            if !list.iter().any(|p| p == path) {
+                list.push(path.to_string());
+            }
+            rt.threads
+                .values()
+                .find(|t| t.task_id == task_id)
+                .and_then(|t| t.active.as_ref().map(|a| a.1.clone()).or_else(|| t.pending_turn.clone()))
+        }
+        .or_else(|| {
+            lock(&self.store)
+                .task_detail(task_id)
+                .ok()
+                .and_then(|d| d.turns.last().map(|t| t.id.clone()))
+        });
+
+        if let Some(turn_id) = current_turn_id
+            && let Ok(Some(item)) = lock(&self.store).append_item(
+                &turn_id,
+                ItemKind::Notice,
+                None,
+                &json!({
+                    "type": "knowledge_expanded",
+                    "path": path,
+                    "title": title,
+                    "tokens": tokens,
+                }),
+            )
+        {
+            self.emit(EngineEvent::ItemAppended {
+                task_id: task_id.to_string(),
+                item,
+            });
+        }
     }
 
     pub fn save_settings(&self, s: &EngineSettings) -> Result<()> {
@@ -374,7 +496,11 @@ impl Engine {
                 crate::auto_archive::MAX_AUTO_ARCHIVE_DAYS
             )));
         }
-        let v = serde_json::to_string(s).map_err(StoreError::from)?;
+        let mut normalized = s.clone();
+        let b = knowledge::KnowledgeBudget::clamped(normalized.kb_l0_max_tokens, normalized.kb_l1_max_tokens);
+        normalized.kb_l0_max_tokens = b.l0_max_tokens;
+        normalized.kb_l1_max_tokens = b.l1_max_tokens;
+        let v = serde_json::to_string(&normalized).map_err(StoreError::from)?;
         lock(&self.store).meta_set("engine_settings", Some(&v))?;
         Ok(())
     }
@@ -383,7 +509,7 @@ impl Engine {
         self.sink.emit(e);
     }
 
-    pub(crate) fn emit_public(&self, e: EngineEvent) {
+    pub fn emit_public(&self, e: EngineEvent) {
         self.emit(e);
     }
 
@@ -543,12 +669,15 @@ impl Engine {
         for h in acp_list {
             h.client.shutdown().await;
         }
+        self.kb_mcp.shutdown().await;
         let cancels: Vec<tokio::sync::oneshot::Sender<()>> = {
             let mut rt = lock(&self.rt);
             rt.active_tasks.clear();
             rt.turn_map.clear();
             rt.threads.clear();
             rt.approvals.clear();
+            rt.interrupt_requested.clear();
+            rt.readonly_turns.clear();
             rt.stream_cancels.drain().map(|(_, tx)| tx).collect()
         };
         self.task_exit_notify.notify_waiters();
@@ -830,14 +959,52 @@ impl Engine {
         out
     }
 
+const READ_ONLY_ANALYSIS_INSTRUCTIONS: &str = "\n\n## 当前阶段：只读分析定位（严禁修改任何文件）\n\
+- 本轮处于**只读分析与问题定位阶段**：严禁修改、新建、删除任何源码或配置文件，严禁执行写操作命令或 git commit/checkout/reset。\n\
+- 请先只读查阅项目代码结构、路由/页面/组件/接口与知识库，核实提单中提到的页面、按钮、功能或报错在当前项目中是否真实存在。\n\
+- 若信息不足（例如未说明具体是哪个页面/哪个按钮/哪个端，或项目中不存在对应页面/按钮/接口），请明确指出缺失或矛盾之处，并列出最多 3 个具体、可勾选或简短回答的追问问题，等待用户补充。\n\
+- 若定位清晰，请输出简洁结构化结论：① 问题定位（涉及文件与位置）② 拟改动方案 ③ 影响与验证点，最后提示用户确认无误后点击「开始执行」再进入改代码阶段。";
+
+    fn instructions_for_mode(&self, project_id: Option<&str>, read_only: bool) -> String {
+        let mut out = self.instructions_for(project_id);
+        if read_only {
+            out.push_str(Self::READ_ONLY_ANALYSIS_INSTRUCTIONS);
+        }
+        out
+    }
+
+    async fn ensure_kb_mcp_url(&self, task: &Task, session: &Session) -> Option<String> {
+        if task.scratch || self.settings().knowledge_off {
+            return None;
+        }
+        let local_root = if session.workspace_mode == WorkspaceMode::EmptyDir {
+            None
+        } else {
+            session.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir())
+        };
+        let overlays = if let Some(pid) = task.project_id.as_deref() {
+            let st = lock(&self.store);
+            knowledge::context_for_project(&self.data_dir(), &st, pid, &[])
+                .map(|c| c.overlays)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if local_root.is_none() && overlays.is_empty() {
+            return None;
+        }
+        self.kb_mcp.ensure_endpoint(&task.id, local_root, overlays).await
+    }
+
     /// 确保会话已绑定到一个已加载的引擎线程，返回 thread id。
-    async fn ensure_thread(self: &Arc<Self>, session: &Session, fresh: bool) -> Result<String> {
+    async fn ensure_thread(self: &Arc<Self>, session: &Session, fresh: bool, read_only: bool) -> Result<String> {
         let task = lock(&self.store).get_task(&session.task_id)?;
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
         // 仅对已启用 PDS 的项目在首次派活前做一次快速只读工具探测；未启用项目零探测、零注入。
         self.pds.discover_best_effort(project_id).await;
         let pds_inj = self.pds.prepare_for_project(project_id);
         let desired_pds_fp = pds_inj.as_ref().map(|i| i.fingerprint.clone());
+        let kb_url = self.ensure_kb_mcp_url(&task, session).await;
 
         let server = self.server().await?;
         if !fresh
@@ -845,25 +1012,40 @@ impl Engine {
             && lock(&self.rt)
                 .threads
                 .get(tid)
-                .is_some_and(|t| t.pds_fp == desired_pds_fp)
+                .is_some_and(|t| t.pds_fp == desired_pds_fp && t.read_only == read_only && t.kb_mcp_url == kb_url)
         {
             return Ok(tid.clone());
         }
         let settings = self.settings();
         let cwd = session.cwd.clone().ok_or_else(|| EngineError::Invalid("会话工作目录未就绪".into()))?;
+        let approval_policy = if read_only { "never" } else { settings.mode.approval() };
+        let sandbox_mode = if read_only { "read-only" } else { settings.mode.sandbox() };
         let mut params = json!({
             "cwd": cwd,
-            "approvalPolicy": settings.mode.approval(),
-            "sandbox": settings.mode.sandbox(),
-            "developerInstructions": self.instructions_for(project_id),
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox_mode,
+            "developerInstructions": self.instructions_for_mode(project_id, read_only),
             "serviceName": "devpulse",
         });
-        if let Some(ref inj) = pds_inj {
-            params["config"] = self
-                .pds
-                .thread_config(project_id.unwrap_or_default(), inj)
-                .await
-                .ok_or_else(|| EngineError::Invalid("无法启动 PDS 只读连接".into()))?;
+        let mut mcp_servers = serde_json::Map::new();
+        if let Some(ref inj) = pds_inj
+            && let Some(cfg_val) = self.pds.thread_config(project_id.unwrap_or_default(), inj).await
+            && let Some(obj) = cfg_val.get("mcp_servers").and_then(Value::as_object)
+        {
+            for (k, v) in obj {
+                mcp_servers.insert(k.clone(), v.clone());
+            }
+        } else if pds_inj.is_some() {
+            return Err(EngineError::Invalid("无法启动 PDS 只读连接".into()));
+        }
+        if let Some(ref url) = kb_url {
+            mcp_servers.insert(
+                kb_mcp::KB_MCP_SERVER_NAME.into(),
+                kb_mcp::KbMcpService::codex_server_entry(url),
+            );
+        }
+        if !mcp_servers.is_empty() {
+            params["config"] = json!({ "mcp_servers": mcp_servers });
         }
         let explicit = settings.model.as_deref().is_some_and(|m| !m.is_empty());
         if let Some(m) = settings.model.filter(|m| !m.is_empty()) {
@@ -892,6 +1074,15 @@ impl Engine {
             let s = lock(&self.store).set_session_thread(&session.id, &tid)?;
             self.emit(EngineEvent::SessionUpdated { task_id: session.task_id.clone(), session: s });
         }
+        let prev_knowledge = if !fresh {
+            lock(&self.rt)
+                .threads
+                .get(&tid)
+                .map(|t| t.knowledge.clone())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         lock(&self.rt).threads.insert(
             tid.clone(),
             ThreadCtx {
@@ -900,12 +1091,14 @@ impl Engine {
                 pending_turn: None,
                 active: None,
                 plan: None,
-                knowledge: HashSet::new(),
+                knowledge: prev_knowledge,
                 model: resp.get("model").and_then(Value::as_str).map(str::to_string),
                 effort: resp.get("reasoningEffort").and_then(Value::as_str).map(str::to_string),
                 overridden: explicit,
                 usage_base: HashMap::new(),
                 pds_fp: desired_pds_fp,
+                read_only,
+                kb_mcp_url: kb_url,
             },
         );
         Ok(tid)
@@ -984,6 +1177,19 @@ impl Engine {
         }
         session = lock(&self.store).current_session(task_id)?;
 
+        // 若输入携带手动知识库增删偏好，同步持久化到任务偏好中
+        if input.pinned_kb.is_some() || input.excluded_kb.is_some() {
+            let mut prefs = self.task_kb_prefs_get(task_id);
+            if let Some(ref p) = input.pinned_kb {
+                prefs.pinned = p.clone();
+            }
+            if let Some(ref ex) = input.excluded_kb {
+                prefs.excluded = ex.clone();
+            }
+            let _ = self.task_kb_prefs_set(task_id, &prefs);
+        }
+        lock(&self.rt).interrupt_requested.remove(task_id);
+
         if switched_agent {
             let new_sess = lock(&self.store).add_session_for_agent(task_id, &target_agent)?;
             self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session: new_sess.clone() });
@@ -1009,6 +1215,7 @@ impl Engine {
     ) -> Result<Turn> {
         let task_id = task.id.as_str();
         let text = input.text.trim().to_string();
+        let read_only = input.read_only;
         let intent = input.intent.as_deref().unwrap_or("auto");
         let fresh = intent == "fresh_context";
         let active = session
@@ -1037,7 +1244,7 @@ impl Engine {
         }
 
         let files = self.collect_attachments(task_id, input.attachments.clone()).await?;
-        let tid = self.ensure_thread(session, fresh).await?;
+        let tid = self.ensure_thread(session, fresh, read_only).await?;
         let (model, effort) = self
             .turn_model_with_override(&tid, input.model.as_deref(), input.effort.as_deref(), agent_cfg)
             .await;
@@ -1047,6 +1254,17 @@ impl Engine {
             _ => TurnIntent::FollowUp,
         };
         let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        if read_only {
+            lock(&self.rt).readonly_turns.insert(turn.id.clone());
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn.id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "phase", "phase": "analysis", "read_only": true, "text": "只读分析阶段（禁止修改文件；确认后点击「开始执行」再改代码）"}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.into(), item: it });
+            }
+        }
         if switched_agent {
             let _ = lock(&self.store).append_item(
                 &turn.id,
@@ -1058,11 +1276,17 @@ impl Engine {
         if fresh {
             let _ = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "notice", "text": "已开启新上下文（保留工作区与改动）"}));
         }
-        let picked = if task.scratch { Vec::new() } else { self.pick_knowledge(task, session, Some(&tid), &text).await };
+        let kb_plan = if task.scratch {
+            None
+        } else {
+            self.build_knowledge_plan(task, session, Some(&tid), &text, fresh).await
+        };
         let mut inputs = vec![text_input(&text)];
         inputs.extend(attach::inputs(&files));
-        if !picked.is_empty() {
-            inputs.push(text_input(&knowledge::render(&picked)));
+        if let Some(ref plan) = kb_plan
+            && !plan.rendered.is_empty()
+        {
+            inputs.push(text_input(&plan.rendered));
         }
         {
             let mut rt = lock(&self.rt);
@@ -1091,7 +1315,9 @@ impl Engine {
                 if let Some(eid) = r.pointer("/turn/id").and_then(Value::as_str) {
                     self.bind_turn(&tid, eid);
                 }
-                self.record_knowledge(task_id, &tid, &turn.id, &picked);
+                if let Some(ref plan) = kb_plan {
+                    self.record_knowledge_plan(task_id, Some(&tid), &turn.id, plan);
+                }
                 Ok(lock(&self.store).get_turn(&turn.id)?)
             }
             Err(e) => {
@@ -1112,6 +1338,7 @@ impl Engine {
     ) -> Result<Turn> {
         let task_id = task.id.clone();
         let text = input.text.trim().to_string();
+        let read_only = input.read_only;
         let intent = input.intent.as_deref().unwrap_or("auto");
         let fresh = intent == "fresh_context";
 
@@ -1174,6 +1401,17 @@ impl Engine {
             _ => TurnIntent::FollowUp,
         };
         let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        if read_only {
+            lock(&self.rt).readonly_turns.insert(turn.id.clone());
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn.id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "phase", "phase": "analysis", "read_only": true, "text": "只读分析阶段（禁止修改文件；确认后点击「开始执行」再改代码）"}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+        }
         if switched_agent {
             if let Ok(Some(it)) = lock(&self.store).append_item(
                 &turn.id,
@@ -1204,19 +1442,13 @@ impl Engine {
         }
         self.record_attachments(&task_id, &turn.id, &files);
 
-        let picked = if task.scratch {
-            Vec::new()
+        let kb_plan = if task.scratch {
+            None
         } else {
-            self.pick_knowledge(task, session, None, &text).await
+            self.build_knowledge_plan(task, session, None, &text, fresh).await
         };
-        if !picked.is_empty() {
-            let entries: Vec<Value> = picked
-                .iter()
-                .map(|e| json!({"path": e.path, "title": e.title, "category": e.category, "stale": e.freshness.state == "stale"}))
-                .collect();
-            if let Ok(Some(item)) = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "knowledge", "entries": entries})) {
-                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item });
-            }
+        if let Some(ref plan) = kb_plan {
+            self.record_knowledge_plan(&task_id, None, &turn.id, plan);
         }
 
         let mut prompt_blocks: Vec<Value> = Vec::new();
@@ -1229,16 +1461,20 @@ impl Engine {
                 .join("\n");
             full_text.push_str(&format!("\n\n附带文件：\n{file_note}"));
         }
-        if !picked.is_empty() {
+        if let Some(ref plan) = kb_plan
+            && !plan.rendered.is_empty()
+        {
             full_text.push_str("\n\n");
-            full_text.push_str(&knowledge::render(&picked));
+            full_text.push_str(&plan.rendered);
         }
         if !handle.instructions_sent.swap(true, Ordering::SeqCst) {
             let project_id = if task.scratch { None } else { task.project_id.as_deref() };
-            let instr = self.instructions_for(project_id);
+            let instr = self.instructions_for_mode(project_id, read_only);
             if !instr.trim().is_empty() {
                 full_text = format!("{instr}\n\n---\n\n{full_text}");
             }
+        } else if read_only {
+            full_text = format!("{}\n\n---\n\n{full_text}", Self::READ_ONLY_ANALYSIS_INSTRUCTIONS);
         }
         prompt_blocks.push(json!({"type": "text", "text": full_text}));
 
@@ -1253,6 +1489,8 @@ impl Engine {
                 think_delta_id: format!("acp-think-{}", turn.id),
                 model: effective_model.clone(),
                 tool_titles: HashMap::new(),
+                read_only,
+                cancel_requested: false,
             });
         }
         lock(&self.rt).active_tasks.insert(task_id.clone());
@@ -1295,6 +1533,8 @@ impl Engine {
             lock(&engine.rt).active_tasks.remove(&task_id);
             engine.task_exit_notify.notify_waiters();
 
+            let was_cancelled = finished_turn.as_ref().is_some_and(|at| at.cancel_requested)
+                || lock(&engine.rt).interrupt_requested.contains(&task_id);
             if let Some(at) = finished_turn {
                 if !at.reasoning_text.trim().is_empty()
                     && let Ok(Some(it)) = lock(&engine.store).append_item(
@@ -1340,19 +1580,24 @@ impl Engine {
                         total,
                     };
                     let _ = lock(&engine.store).set_turn_usage(&usage);
+                    engine.check_l3_threshold(&task_id, &sess_id, &at.turn_id, &usage);
                     engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage });
                 }
             }
 
             engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
-            match res {
-                Ok(v) => {
-                    let stop = v.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
-                    let st = if stop == "cancelled" { TurnStatus::Interrupted } else { TurnStatus::Completed };
-                    let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, st, None);
-                }
-                Err(e) => {
-                    let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Failed, Some(("acp_error", &e.to_string())));
+            if was_cancelled {
+                let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Interrupted, None);
+            } else {
+                match res {
+                    Ok(v) => {
+                        let stop = v.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
+                        let st = if stop == "cancelled" { TurnStatus::Interrupted } else { TurnStatus::Completed };
+                        let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, st, None);
+                    }
+                    Err(e) => {
+                        let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Failed, Some(("acp_error", &e.to_string())));
+                    }
                 }
             }
         });
@@ -1383,7 +1628,10 @@ impl Engine {
         let (client, mut rx) =
             acp::AcpClient::spawn(bin, &args, Some(cwd), &[]).await.map_err(|e| EngineError::Invalid(e.to_string()))?;
 
-        let mcp_servers = Value::Array(Vec::new());
+        let mcp_servers = match self.ensure_kb_mcp_url(task, session).await {
+            Some(url) => Value::Array(vec![kb_mcp::KbMcpService::acp_server_entry(&url)]),
+            None => Value::Array(Vec::new()),
+        };
         let resumed = if !task.scratch
             && !fresh
             && let Some(ref prev_sid) = session.engine_thread_id
@@ -1391,7 +1639,7 @@ impl Engine {
             client
                 .request_timeout(
                     "session/load",
-                    json!({"sessionId": prev_sid, "cwd": cwd.to_string_lossy(), "mcpServers": mcp_servers}),
+                    json!({"sessionId": prev_sid, "cwd": cwd.to_string_lossy(), "mcpServers": mcp_servers.clone()}),
                     Duration::from_secs(15),
                 )
                 .await
@@ -1408,7 +1656,7 @@ impl Engine {
                 let r = client
                     .request_timeout(
                         "session/new",
-                        json!({"cwd": cwd.to_string_lossy(), "mcpServers": []}),
+                        json!({"cwd": cwd.to_string_lossy(), "mcpServers": mcp_servers}),
                         Duration::from_secs(20),
                     )
                     .await
@@ -1617,15 +1865,37 @@ impl Engine {
             let _ = h.client.respond_error(id, -32601, "DevPulse 暂不支持该 ACP 反向请求").await;
             return;
         }
+        let active_info = lock(&h.active_turn)
+            .as_ref()
+            .map(|a| (a.turn_id.clone(), a.read_only));
+        let (turn_id, is_read_only) = match active_info {
+            Some(info) => info,
+            None => {
+                let _ = h.client.respond(id, acp::permission_response(&params, "cancel")).await;
+                return;
+            }
+        };
+        if is_read_only {
+            let kind = params.pointer("/toolCall/kind").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "edit" | "delete" | "execute") {
+                let _ = h.client.respond(id, acp::permission_response(&params, "cancel")).await;
+                let title = params.pointer("/toolCall/title").and_then(Value::as_str).unwrap_or("写操作");
+                if let Ok(Some(it)) = lock(&self.store).append_item(
+                    &turn_id,
+                    ItemKind::Notice,
+                    None,
+                    &json!({"type": "notice", "text": format!("只读分析阶段已自动拦截写操作：{title}")}),
+                ) {
+                    self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
+                }
+                return;
+            }
+        }
         // 完全放开模式下自动批准
         if self.settings().mode == RuntimeMode::FullAccess {
             let _ = h.client.respond(id, acp::permission_response(&params, "acceptForSession")).await;
             return;
         }
-        let Some(turn_id) = lock(&h.active_turn).as_ref().map(|a| a.turn_id.clone()) else {
-            let _ = h.client.respond(id, acp::permission_response(&params, "cancel")).await;
-            return;
-        };
         let approval_id = ids::new_id();
         lock(&self.rt).approvals.insert(
             approval_id.clone(),
@@ -1678,6 +1948,7 @@ impl Engine {
     ) -> Result<Turn> {
         let task_id = task.id.clone();
         let text = input.text.trim().to_string();
+        let read_only = input.read_only;
         let intent = input.intent.as_deref().unwrap_or("auto");
         let fresh = intent == "fresh_context";
 
@@ -1697,10 +1968,10 @@ impl Engine {
             .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → Agent」检查路径或安装该 CLI", agent_cfg.name)))?;
 
         let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
-        let picked = if task.scratch {
-            Vec::new()
+        let kb_plan = if task.scratch {
+            None
         } else {
-            self.pick_knowledge(task, session, None, &text).await
+            self.build_knowledge_plan(task, session, None, &text, fresh).await
         };
 
         let ti = match intent {
@@ -1709,6 +1980,17 @@ impl Engine {
             _ => TurnIntent::FollowUp,
         };
         let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        if read_only {
+            lock(&self.rt).readonly_turns.insert(turn.id.clone());
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn.id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "phase", "phase": "analysis", "read_only": true, "text": "只读分析阶段（禁止修改文件；确认后点击「开始执行」再改代码）"}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+        }
         if switched_agent {
             if let Ok(Some(it)) = lock(&self.store).append_item(
                 &turn.id,
@@ -1738,14 +2020,8 @@ impl Engine {
             self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
         }
         self.record_attachments(&task_id, &turn.id, &files);
-        if !picked.is_empty() {
-            let entries: Vec<Value> = picked
-                .iter()
-                .map(|e| json!({"path": e.path, "title": e.title, "category": e.category, "stale": e.freshness.state == "stale"}))
-                .collect();
-            if let Ok(Some(it)) = lock(&self.store).append_item(&turn.id, ItemKind::Notice, None, &json!({"type": "knowledge", "entries": entries})) {
-                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
-            }
+        if let Some(ref plan) = kb_plan {
+            self.record_knowledge_plan(&task_id, None, &turn.id, plan);
         }
 
         let mut prompt_text = text.clone();
@@ -1757,9 +2033,11 @@ impl Engine {
                 .join("\n");
             prompt_text.push_str(&format!("\n\n附带文件：\n{file_note}"));
         }
-        if !picked.is_empty() {
+        if let Some(ref plan) = kb_plan
+            && !plan.rendered.is_empty()
+        {
             prompt_text.push_str("\n\n");
-            prompt_text.push_str(&knowledge::render(&picked));
+            prompt_text.push_str(&plan.rendered);
         }
 
         let model = input
@@ -1777,8 +2055,8 @@ impl Engine {
             .map(str::to_string)
             .or_else(|| agent_cfg.default_effort.clone());
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
-        let system_append = if session.engine_thread_id.is_none() || fresh {
-            Some(self.instructions_for(project_id))
+        let system_append = if session.engine_thread_id.is_none() || fresh || read_only {
+            Some(self.instructions_for_mode(project_id, read_only))
         } else {
             None
         };
@@ -1795,6 +2073,7 @@ impl Engine {
             model: model.clone(),
             effort: effort.clone(),
             mode: self.settings().mode,
+            read_only,
             extra_env: Vec::new(),
         };
 
@@ -1894,6 +2173,7 @@ impl Engine {
                         total,
                     };
                     let _ = lock(&engine.store).set_turn_usage(&u);
+                    engine.check_l3_threshold(&task_id, &sess_id, &turn_id, &u);
                     engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage: u });
                 }
                 stream_cli::StreamCliEvent::RateLimit(w) => {
@@ -1948,7 +2228,8 @@ impl Engine {
             }
             engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
 
-            if outcome.interrupted {
+            let forced_stop = lock(&engine.rt).interrupt_requested.contains(&task_id);
+            if outcome.interrupted || forced_stop {
                 let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Interrupted, None);
             } else if let Some(err_msg) = outcome.error {
                 let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Failed, Some(("cli_error", &err_msg)));
@@ -2133,25 +2414,115 @@ impl Engine {
         // 恢复线程时会补发旧回合的用量：只认已绑定的回合，绝不落到等待中的新回合上
         let Some(turn_id) = p.get("turnId").and_then(Value::as_str).and_then(|t| lock(&self.rt).turn_map.get(t).cloned()) else { return Ok(()) };
         let (Some(total), Some(last)) = (p.pointer("/tokenUsage/total").map(breakdown), p.pointer("/tokenUsage/last").map(breakdown)) else { return Ok(()) };
-        let usage = {
+        let (usage, session_id) = {
             let mut rt = lock(&self.rt);
             let Some(t) = rt.threads.get_mut(tid) else { return Ok(()) };
             let first = std::array::from_fn(|i| (total[i] - last[i]).max(0));
             let base = *t.usage_base.entry(turn_id.clone()).or_insert(first);
             let d: [i64; 5] = std::array::from_fn(|i| (total[i] - base[i]).max(0));
-            TurnUsage { turn_id, model: t.model.clone(), effort: t.effort.clone(), input: d[0], cached: d[1], output: d[2], reasoning: d[3], total: d[4] }
+            (
+                TurnUsage { turn_id: turn_id.clone(), model: t.model.clone(), effort: t.effort.clone(), input: d[0], cached: d[1], output: d[2], reasoning: d[3], total: d[4] },
+                t.session_id.clone(),
+            )
         };
         lock(&self.store).set_turn_usage(&usage)?;
+        self.check_l3_threshold(task_id, &session_id, &turn_id, &usage);
         self.emit(EngineEvent::UsageUpdated { task_id: task_id.into(), usage });
         Ok(())
     }
 
-    /// 挑选与本次消息相关的知识库条目：
-    /// - 已绑本地仓库：读取执行目录里的 `docs/`、`.ai/`，并叠加团队共享知识库、飞书镜像与 Apifox 摘要；
-    /// - 免仓库模式（`EmptyDir`）：不要求本地代码目录，直接基于团队共享知识库、飞书镜像与 Apifox 摘要进行粗定位检索。
-    async fn pick_knowledge(&self, task: &Task, session: &Session, tid: Option<&str>, text: &str) -> Vec<knowledge::Entry> {
+    /// L3 75% 阈值检测：当输入用量达到模型上下文窗口的 75% 时发出一则提醒，提示可一键结构化压缩并重注 L0/L1。
+    fn check_l3_threshold(&self, task_id: &str, session_id: &str, turn_id: &str, usage: &TurnUsage) {
+        if usage.input <= 0 {
+            return;
+        }
+        let window = knowledge::model_context_window(usage.model.as_deref()) as i64;
+        if window <= 0 {
+            return;
+        }
+        let pct = ((usage.input * 100) / window).clamp(0, 100) as u8;
+        if pct < knowledge::DEFAULT_L3_COMPACT_THRESHOLD_PCT {
+            return;
+        }
+        {
+            let mut rt = lock(&self.rt);
+            if !rt.threshold_notified_sessions.insert(session_id.to_string()) {
+                return;
+            }
+        }
+        if let Ok(Some(item)) = lock(&self.store).append_item(
+            turn_id,
+            ItemKind::Notice,
+            None,
+            &json!({
+                "type": "context_threshold",
+                "percent": pct,
+                "input_tokens": usage.input,
+                "window_tokens": window,
+                "text": format!("上下文占用已达 {pct}%（{}/{} tokens），建议点击「结构化压缩」开启新上下文并重注 L0/L1 核心规范", usage.input, window),
+            }),
+        ) {
+            self.emit(EngineEvent::ItemAppended {
+                task_id: task_id.to_string(),
+                item,
+            });
+        }
+    }
+
+    /// L3 结构化摘要压缩：将历史回合压为五段结构化摘要（≤1500 tokens），并在同一工作区开启新上下文同时重注 L0+L1。
+    pub async fn compact_task(self: &Arc<Self>, task_id: &str) -> Result<Turn> {
+        let detail = lock(&self.store).task_detail(task_id)?;
+        let summary = knowledge::build_l3_compaction_summary(&detail.task.title, &detail.turns, &detail.items, 2);
+        if let Some(sess) = detail.sessions.last() {
+            lock(&self.rt).threshold_notified_sessions.remove(&sess.id);
+            if let Some(ref tid) = sess.engine_thread_id
+                && let Some(t) = lock(&self.rt).threads.get_mut(tid)
+            {
+                t.knowledge.clear();
+            }
+        }
+        let prompt = format!(
+            "已执行 L3 上下文压缩并重注 L0/L1 核心知识，请在当前工作区基于以下结构化摘要继续推进（无需重复已完成的工作）：\n\n{}",
+            summary.summary_markdown
+        );
+        let turn = self
+            .dispatch(
+                task_id,
+                DispatchInput {
+                    text: prompt,
+                    intent: Some("fresh_context".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if let Ok(Some(it)) = lock(&self.store).append_item(
+            &turn.id,
+            ItemKind::Notice,
+            None,
+            &json!({
+                "type": "compaction",
+                "turns_summarized": summary.turns_summarized,
+                "folded_tool_outputs": summary.folded_tool_outputs,
+                "summary_tokens": summary.estimated_tokens,
+                "text": format!("已执行 L3 结构化压缩（汇总 {} 轮，折叠 {} 处长输出，摘要约 {} tok，已重注 L0/L1）", summary.turns_summarized, summary.folded_tool_outputs, summary.estimated_tokens),
+            }),
+        ) {
+            self.emit(EngineEvent::ItemAppended { task_id: task_id.to_string(), item: it });
+        }
+        Ok(turn)
+    }
+
+    /// 构建 L0–L1 分层预算知识库注入计划（含每任务手动增删偏好与预算上限）。
+    async fn build_knowledge_plan(
+        &self,
+        task: &Task,
+        session: &Session,
+        tid: Option<&str>,
+        text: &str,
+        fresh: bool,
+    ) -> Option<knowledge::KnowledgePlan> {
         if self.settings().knowledge_off {
-            return Vec::new();
+            return None;
         }
         let local_root = if session.workspace_mode == WorkspaceMode::EmptyDir {
             None
@@ -2167,36 +2538,85 @@ impl Engine {
             Vec::new()
         };
         if local_root.is_none() && overlays.is_empty() {
-            return Vec::new();
+            return None;
         }
+        let budget = self.knowledge_budget();
+        let prefs = self.task_kb_prefs_get(&task.id);
+        let already_sent: HashSet<String> = if fresh {
+            HashSet::new()
+        } else if let Some(tid) = tid {
+            lock(&self.rt)
+                .threads
+                .get(tid)
+                .map(|t| t.knowledge.clone())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let text = text.to_string();
-        let found = tokio::task::spawn_blocking(move || {
-            knowledge::relevant_with_overlays(local_root.as_deref(), &overlays, &text, 6)
+        let plan = tokio::task::spawn_blocking(move || {
+            knowledge::build_layered_plan(
+                local_root.as_deref(),
+                &overlays,
+                &text,
+                budget,
+                &prefs.pinned,
+                &prefs.excluded,
+                &already_sent,
+            )
         })
         .await
-        .unwrap_or_default();
-        if let Some(tid) = tid {
-            let rt = lock(&self.rt);
-            let seen = rt.threads.get(tid).map(|t| &t.knowledge);
-            found.into_iter().filter(|e| !seen.is_some_and(|s| s.contains(&e.path))).collect()
-        } else {
-            found
-        }
+        .ok()?;
+        Some(plan)
     }
 
-    /// 在步骤流里留痕：这一轮附带了哪些条目。
-    fn record_knowledge(&self, task_id: &str, tid: &str, turn_id: &str, picked: &[knowledge::Entry]) {
-        if picked.is_empty() {
+    /// 在步骤流里留痕：这一轮附带了哪些条目与完整上下文账单。
+    fn record_knowledge_plan(&self, task_id: &str, tid: Option<&str>, turn_id: &str, plan: &knowledge::KnowledgePlan) {
+        if plan.manifest.items.is_empty() {
             return;
         }
-        if let Some(t) = lock(&self.rt).threads.get_mut(tid) {
-            t.knowledge.extend(picked.iter().map(|e| e.path.clone()));
+        if let Some(tid) = tid
+            && let Some(t) = lock(&self.rt).threads.get_mut(tid)
+        {
+            t.knowledge.extend(plan.injected_paths.iter().cloned());
         }
-        let entries: Vec<Value> = picked.iter().map(|e| json!({"path": e.path, "title": e.title, "category": e.category, "stale": e.freshness.state == "stale"})).collect();
-        let item = lock(&self.store).append_item(turn_id, ItemKind::Notice, None, &json!({"type": "knowledge", "entries": entries}));
+        let entries: Vec<Value> = plan
+            .manifest
+            .items
+            .iter()
+            .map(|e| {
+                json!({
+                    "path": e.path,
+                    "title": e.title,
+                    "category": e.category,
+                    "layer": e.layer,
+                    "mode": e.mode,
+                    "guardrail": e.guardrail,
+                    "manual": e.manual,
+                    "stale": e.stale,
+                    "estimated_tokens": e.estimated_tokens,
+                    "full_tokens": e.full_tokens,
+                    "summary": e.summary,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "type": "knowledge",
+            "entries": entries,
+            "manifest": plan.manifest,
+        });
+        let item = lock(&self.store).append_item(turn_id, ItemKind::Notice, None, &payload);
         if let Ok(Some(item)) = item {
             self.emit(EngineEvent::ItemAppended { task_id: task_id.into(), item });
         }
+    }
+
+    #[cfg(test)]
+    async fn pick_knowledge(&self, task: &Task, session: &Session, tid: Option<&str>, text: &str) -> Vec<knowledge::KnowledgeManifestItem> {
+        self.build_knowledge_plan(task, session, tid, text, false)
+            .await
+            .map(|p| p.manifest.items)
+            .unwrap_or_default()
     }
 
     /// 把引擎 turn id 绑定到等待中的本地回合；返回本地回合 id。
@@ -2260,6 +2680,7 @@ impl Engine {
     }
 
     pub async fn interrupt(self: &Arc<Self>, task_id: &str) -> Result<()> {
+        lock(&self.rt).interrupt_requested.insert(task_id.to_string());
         // 先回复并清理该任务挂起的全部审批，避免 ACP / Codex 进程卡死在等待回包上。
         self.cancel_pending_approvals(task_id).await;
 
@@ -2271,6 +2692,9 @@ impl Engine {
         let session = lock(&self.store).current_session(task_id)?;
         // 2) ACP 会话
         if let Some(acp_h) = self.acp_sessions.lock().await.get(&session.id).cloned() {
+            if let Some(at) = lock(&acp_h.active_turn).as_mut() {
+                at.cancel_requested = true;
+            }
             let _ = acp_h
                 .client
                 .notify("session/cancel", json!({"sessionId": acp_h.acp_session_id}))
@@ -2279,10 +2703,19 @@ impl Engine {
         }
         // 3) Codex 原生线程
         let Some(tid) = session.engine_thread_id.clone() else { return Ok(()) };
-        let active = lock(&self.rt).threads.get(&tid).and_then(|t| t.active.clone());
+        let (active, pending) = {
+            let mut rt = lock(&self.rt);
+            match rt.threads.get_mut(&tid) {
+                Some(t) => (t.active.clone(), if t.active.is_none() { t.pending_turn.take() } else { None }),
+                None => (None, None),
+            }
+        };
         if let Some((engine_turn, _)) = active {
             let server = self.server().await?;
             server.request("turn/interrupt", json!({"threadId": tid, "turnId": engine_turn})).await?;
+        } else if let Some(local_turn_id) = pending {
+            // 回合尚未收到引擎 turnId 就被手动停止，直接结算为已停止
+            let _ = self.finish_turn(task_id, &session.id, &local_turn_id, TurnStatus::Interrupted, None);
         }
         Ok(())
     }
@@ -2429,6 +2862,9 @@ impl Engine {
             }
         }
         lock(&self.store).delete_task(task_id)?;
+        let _ = lock(&self.store).meta_set(&format!("task_kb_prefs:{task_id}"), None);
+        self.kb_mcp.remove_task(task_id).await;
+        lock(&self.rt).l2_expanded.remove(task_id);
         let _ = std::fs::remove_dir_all(attach::task_dir(&self.data_dir(), task_id));
         self.emit(EngineEvent::TaskRemoved { task_id: task_id.into() });
         Ok(kept)
@@ -2446,7 +2882,13 @@ impl Engine {
             ));
         }
         let base = s.base_commit.ok_or_else(|| EngineError::Invalid("该工作区不是 git 仓库，无法审阅 Diff".into()))?;
-        Ok((cwd_path, base))
+        let effective = git::resolve_diff_base(
+            &cwd_path,
+            &base,
+            s.branch.as_deref(),
+            s.workspace_mode == WorkspaceMode::InPlace,
+        );
+        Ok((cwd_path, effective))
     }
 
     pub fn diff_stat(&self, task_id: &str) -> Result<Vec<git::FileStat>> {
@@ -2468,7 +2910,12 @@ impl Engine {
         if !cwd.is_dir() {
             return Ok(None);
         }
-        Ok(Some(git::glance(&cwd, &base)?))
+        Ok(Some(git::glance_with_context(
+            &cwd,
+            &base,
+            s.branch.as_deref(),
+            s.workspace_mode == WorkspaceMode::InPlace,
+        )?))
     }
 
     pub fn diff_file(&self, task_id: &str, path: &str) -> Result<String> {
@@ -2556,7 +3003,14 @@ impl Engine {
                     "fileChange" => ItemKind::FileChange,
                     "plan" => ItemKind::Todo,
                     "hookPrompt" | "sleep" => return Ok(()),
-                    "contextCompaction" | "enteredReviewMode" | "exitedReviewMode" => ItemKind::Notice,
+                    "contextCompaction" => {
+                        // L3: 引擎内部压缩后清空已注入知识记录，确保下一轮自动重注 L0 + L1 核心规范与索引
+                        if let Some(t) = lock(&self.rt).threads.get_mut(tid) {
+                            t.knowledge.clear();
+                        }
+                        ItemKind::Notice
+                    }
+                    "enteredReviewMode" | "exitedReviewMode" => ItemKind::Notice,
                     _ => ItemKind::ToolCall,
                 };
                 let eid = item.get("id").and_then(Value::as_str);
@@ -2600,10 +3054,15 @@ impl Engine {
                         self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                     }
                 }
-                let (ts, failure) = match status {
-                    "failed" => (TurnStatus::Failed, Some(("engine_error", err.as_deref().unwrap_or("回合失败")))),
-                    "interrupted" => (TurnStatus::Interrupted, None),
-                    _ => (TurnStatus::Completed, None),
+                let forced_stop = lock(&self.rt).interrupt_requested.contains(&task_id);
+                let (ts, failure) = if forced_stop {
+                    (TurnStatus::Interrupted, None)
+                } else {
+                    match status {
+                        "failed" => (TurnStatus::Failed, Some(("engine_error", err.as_deref().unwrap_or("回合失败")))),
+                        "interrupted" => (TurnStatus::Interrupted, None),
+                        _ => (TurnStatus::Completed, None),
+                    }
                 };
                 self.finish_turn(&task_id, &session_id, &turn_id, ts, failure)?;
             }
@@ -2716,18 +3175,32 @@ impl Engine {
     }
 
     fn finish_turn(&self, task_id: &str, session_id: &str, turn_id: &str, status: TurnStatus, failure: Option<(&str, &str)>) -> Result<()> {
-        let turn = lock(&self.store).finish_turn(turn_id, status, failure)?;
+        let (was_readonly, forced_stop) = {
+            let mut rt = lock(&self.rt);
+            let ro = rt.readonly_turns.remove(turn_id);
+            let stopped = rt.interrupt_requested.remove(task_id);
+            rt.approvals.retain(|_, a| a.turn_id != turn_id);
+            (ro, stopped)
+        };
+        let effective_status = if forced_stop && status != TurnStatus::Failed {
+            TurnStatus::Interrupted
+        } else {
+            status
+        };
+        let turn = lock(&self.store).finish_turn(turn_id, effective_status, failure)?;
         let session = lock(&self.store).set_session_status(session_id, SessionStatus::Idle)?;
-        let task_status = match status {
+        let task_status = match effective_status {
             TurnStatus::Failed => TaskStatus::Attention,
+            TurnStatus::Interrupted => TaskStatus::Stopped,
+            TurnStatus::Completed if was_readonly => TaskStatus::Attention,
             _ => TaskStatus::Done,
         };
         let task = lock(&self.store).set_task_status(task_id, task_status)?;
-        lock(&self.rt).approvals.retain(|_, a| a.turn_id != turn_id);
         self.task_exit_notify.notify_waiters();
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session });
-        let (title, level) = match status {
+        let (title, level) = match effective_status {
+            TurnStatus::Completed if was_readonly => ("分析完成 · 待确认执行", "info"),
             TurnStatus::Completed => ("任务完成", "success"),
             TurnStatus::Failed => ("任务失败", "error"),
             _ => ("任务已停止", "info"),
@@ -2902,10 +3375,15 @@ fn compact_item(item: &Value) -> Value {
     }
     if let Some(out) = v.get_mut("aggregatedOutput")
         && let Some(s) = out.as_str()
-        && s.len() > 65536
     {
-        let cut: String = s.chars().rev().take(32768).collect::<Vec<_>>().into_iter().rev().collect();
-        *out = json!(format!("…（已截断，仅保留末尾）\n{cut}"));
+        let cmd_label = item.get("command").and_then(Value::as_str).unwrap_or("command");
+        let (folded, did_fold) = knowledge::fold_tool_output(s, cmd_label, knowledge::DEFAULT_L3_TOOL_FOLD_TOKENS);
+        if did_fold {
+            *out = json!(folded);
+        } else if s.len() > 65536 {
+            let cut: String = s.chars().rev().take(32768).collect::<Vec<_>>().into_iter().rev().collect();
+            *out = json!(format!("…（已截断，仅保留末尾）\n{cut}"));
+        }
     }
     v
 }
@@ -2980,7 +3458,7 @@ mod tests {
         };
         lock(&e.rt).threads.insert("th".into(), ThreadCtx {
             session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-            model: Some("m".into()), effort: None, overridden: false, usage_base: HashMap::new(), pds_fp: None,
+            model: Some("m".into()), effort: None, overridden: false, usage_base: HashMap::new(), pds_fp: None, read_only: false, kb_mcp_url: None,
         });
         let send = |turn: &str, total: i64, last: i64| {
             let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
@@ -3415,6 +3893,8 @@ for line in sys.stdin:
                 overridden: false,
                 usage_base: HashMap::new(),
                 pds_fp: None,
+                read_only: false,
+                kb_mcp_url: None,
             },
         );
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -3515,6 +3995,75 @@ for line in sys.stdin:
         // 5. 删除任务时清理本机空工作区
         engine.delete_task(&detail.task.id).await.unwrap();
         assert!(!cwd.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_stop_sets_task_stopped_and_read_only_sets_attention() {
+        let dir = std::env::temp_dir().join(format!("dp-stop-ro-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(|_: EngineEvent| {}));
+
+        // 1. 手动停止（TurnStatus::Interrupted）-> 任务状态必须为 TaskStatus::Stopped（而非 Done）
+        let d1 = lock(&store)
+            .create_task(&NewTask {
+                title: Some("手动停止测试".into()),
+                scratch: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let sid1 = d1.sessions[0].id.clone();
+        let t1 = lock(&store).start_turn(&sid1, TurnIntent::FollowUp, "请运行长任务").unwrap();
+        lock(&store).set_session_status(&sid1, SessionStatus::Running).unwrap();
+        lock(&store).set_task_status(&d1.task.id, TaskStatus::Active).unwrap();
+        engine.finish_turn(&d1.task.id, &sid1, &t1.id, TurnStatus::Interrupted, Some(("user", "用户手动停止"))).unwrap();
+        assert_eq!(lock(&store).get_task(&d1.task.id).unwrap().status, TaskStatus::Stopped);
+
+        // 2. 只读分析完成 -> 任务状态应为 TaskStatus::Attention（等待确认执行，而非 Done）
+        let t2 = lock(&store).start_turn(&sid1, TurnIntent::FollowUp, "分析需求").unwrap();
+        lock(&store).set_session_status(&sid1, SessionStatus::Running).unwrap();
+        lock(&store).set_task_status(&d1.task.id, TaskStatus::Active).unwrap();
+        lock(&engine.rt).readonly_turns.insert(t2.id.clone());
+        engine.finish_turn(&d1.task.id, &sid1, &t2.id, TurnStatus::Completed, None).unwrap();
+        assert_eq!(lock(&store).get_task(&d1.task.id).unwrap().status, TaskStatus::Attention);
+
+        // 3. 正式执行完成 -> TaskStatus::Done
+        let t3 = lock(&store).start_turn(&sid1, TurnIntent::FollowUp, "开始执行").unwrap();
+        engine.finish_turn(&d1.task.id, &sid1, &t3.id, TurnStatus::Completed, None).unwrap();
+        assert_eq!(lock(&store).get_task(&d1.task.id).unwrap().status, TaskStatus::Done);
+
+        // 4. 任务级手动知识库增删偏好持久化
+        let prefs = TaskKbPrefs {
+            pinned: vec!["docs/a.md".into()],
+            excluded: vec!["docs/b.md".into()],
+        };
+        engine.task_kb_prefs_set(&d1.task.id, &prefs).unwrap();
+        let got = engine.task_kb_prefs_get(&d1.task.id);
+        assert_eq!(got.pinned, vec!["docs/a.md"]);
+        assert_eq!(got.excluded, vec!["docs/b.md"]);
+
+        // 5. L3 75% 上下文阈值检测触发一次提示（去重不刷屏）
+        let u = devpulse_core::model::TurnUsage {
+            turn_id: t3.id.clone(),
+            model: Some("claude-sonnet-4".into()),
+            effort: None,
+            input: 160_000,
+            cached: 100_000,
+            output: 2_000,
+            reasoning: 0,
+            total: 162_000,
+        };
+        engine.check_l3_threshold(&d1.task.id, &sid1, &t3.id, &u);
+        engine.check_l3_threshold(&d1.task.id, &sid1, &t3.id, &u);
+        let detail_after = lock(&store).task_detail(&d1.task.id).unwrap();
+        let threshold_notices: Vec<_> = detail_after
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Notice && i.payload.get("type").and_then(Value::as_str) == Some("context_threshold"))
+            .collect();
+        assert_eq!(threshold_notices.len(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

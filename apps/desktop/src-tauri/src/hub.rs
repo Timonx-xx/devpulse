@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use devpulse_core::Store;
-use devpulse_core::model::{ItemKind, NewTask, ProjectView, SpaceKind, TurnStatus};
+use devpulse_core::model::{ItemKind, NewTask, ProjectView, SpaceKind, TaskStatus, TurnStatus};
 use devpulse_runner::feishu::bot::resolve_project;
 use devpulse_runner::feishu::secrets::{HubSessionSecret, SecretVault};
 use devpulse_runner::{DispatchInput, Engine, EngineEvent, knowledge};
@@ -1150,6 +1150,16 @@ struct ActiveHubDispatch {
     hub_token: String,
     project_name: Option<String>,
     latest_reply: String,
+    read_only: bool,
+}
+
+#[derive(Clone)]
+struct AwaitingHubConfirm {
+    inflight_key: String,
+    dispatch_id: String,
+    hub_url: String,
+    hub_token: String,
+    project_name: Option<String>,
 }
 
 /// 团队版飞书派活本地桥接器（支持多团队同时在线，严格按空间与项目隔离）：
@@ -1161,6 +1171,7 @@ pub struct HubDispatchBridge {
     hub: HubClient,
     wake: Notify,
     active: Mutex<HashMap<String, ActiveHubDispatch>>,
+    awaiting_confirm: Mutex<HashMap<String, AwaitingHubConfirm>>,
     inflight_dispatches: Mutex<HashSet<String>>,
     applied_approvals: Mutex<HashSet<String>>,
 }
@@ -1172,9 +1183,33 @@ impl HubDispatchBridge {
             hub,
             wake: Notify::new(),
             active: Mutex::new(HashMap::new()),
+            awaiting_confirm: Mutex::new(HashMap::new()),
             inflight_dispatches: Mutex::new(HashSet::new()),
             applied_approvals: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// 桌面端点击「开始执行」确认只读分析方案时，重新挂载飞书回写上下文以便执行完成/停止后同步卡片。
+    pub fn mark_task_confirmed_from_desktop(&self, task_id: &str) {
+        let awaiting = self
+            .awaiting_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+        if let Some(a) = awaiting {
+            self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                task_id.to_string(),
+                ActiveHubDispatch {
+                    inflight_key: a.inflight_key,
+                    dispatch_id: a.dispatch_id,
+                    hub_url: a.hub_url,
+                    hub_token: a.hub_token,
+                    project_name: a.project_name,
+                    latest_reply: String::new(),
+                    read_only: false,
+                },
+            );
+        }
     }
 
     /// 由 SSE 流收到 `feishu_dispatch` / `feishu_approval_decision` 时毫秒级唤醒领取。
@@ -1293,7 +1328,26 @@ impl HubDispatchBridge {
 
                 let hub = self.hub.clone();
                 let tid = task_id.clone();
-                let st = turn.status.as_str().to_string();
+                let st = if turn.status == TurnStatus::Completed && entry.read_only {
+                    self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        task_id.clone(),
+                        AwaitingHubConfirm {
+                            inflight_key: entry.inflight_key.clone(),
+                            dispatch_id: entry.dispatch_id.clone(),
+                            hub_url: entry.hub_url.clone(),
+                            hub_token: entry.hub_token.clone(),
+                            project_name: entry.project_name.clone(),
+                        },
+                    );
+                    if devpulse_feishu::analysis_needs_more_info(&summary) {
+                        "needs_info".to_string()
+                    } else {
+                        "analysis_ready".to_string()
+                    }
+                } else {
+                    self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(task_id);
+                    turn.status.as_str().to_string()
+                };
                 tokio::spawn(async move {
                     let _ = hub
                         .request(
@@ -1393,6 +1447,33 @@ impl HubDispatchBridge {
             }
         }
 
+        // 1.5 消费飞书分析卡片上的取消动作，将本机任务状态同步为「已停止」
+        if let Some(arr) = resp.get("decided_actions").and_then(Value::as_array) {
+            for item in arr {
+                let Some(did) = item.get("dispatch_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(tid) = item.get("task_id").and_then(Value::as_str) {
+                    let _ = self.engine.interrupt(tid).await;
+                    let updated = self
+                        .engine
+                        .store()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_task_status(tid, TaskStatus::Stopped)
+                        .ok();
+                    if let Some(task) = updated {
+                        self.engine.emit_public(EngineEvent::TaskUpdated { task });
+                    }
+                    self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(tid);
+                }
+                let _ = self
+                    .hub
+                    .request(url, token, "DELETE", &format!("/api/feishu/dispatches/{did}/actions/ack"), None)
+                    .await;
+            }
+        }
+
         // 2. 领取待执行的团队飞书派活任务（严格限定在当前 space_id 项目内解析）
         let Some(dispatches) = resp.get("dispatches").and_then(Value::as_array) else {
             return;
@@ -1411,6 +1492,8 @@ impl HubDispatchBridge {
                 continue;
             }
             let prompt = item.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+            let mode = item.get("mode").and_then(Value::as_str).unwrap_or("analysis");
+            let read_only = mode != "execute";
             let hub_project_id = item.get("project_id").and_then(Value::as_str).map(str::to_string);
             let project_hint = item.get("project_hint").and_then(Value::as_str).map(str::to_string);
             let parent_task_id = item.get("parent_task_id").and_then(Value::as_str).map(str::to_string);
@@ -1496,8 +1579,6 @@ impl HubDispatchBridge {
             }
 
             let can_reuse = !force_new
-                && project_hint.is_none()
-                && hub_project_id.is_none()
                 && parent_task_id.as_deref().is_some_and(|tid| {
                     self.engine
                         .store()
@@ -1508,6 +1589,7 @@ impl HubDispatchBridge {
                 });
 
             if can_reuse && let Some(tid) = parent_task_id {
+                self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
                 self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     tid.clone(),
                     ActiveHubDispatch {
@@ -1517,6 +1599,7 @@ impl HubDispatchBridge {
                         hub_token: token.to_string(),
                         project_name: proj_name.clone(),
                         latest_reply: String::new(),
+                        read_only,
                     },
                 );
                 if let Err(e) = self
@@ -1526,6 +1609,7 @@ impl HubDispatchBridge {
                         DispatchInput {
                             text: full_prompt,
                             intent: Some("auto".into()),
+                            read_only,
                             ..Default::default()
                         },
                     )
@@ -1556,7 +1640,18 @@ impl HubDispatchBridge {
                 base_ref: None,
                 engine: None,
             };
-            match self.engine.create_task(new_task, full_prompt).await {
+            match self
+                .engine
+                .create_task(
+                    new_task,
+                    DispatchInput {
+                        text: full_prompt,
+                        read_only,
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
                 Ok(detail) => {
                     self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
                         detail.task.id,
@@ -1567,6 +1662,7 @@ impl HubDispatchBridge {
                             hub_token: token.to_string(),
                             project_name: proj_name,
                             latest_reply: String::new(),
+                            read_only,
                         },
                     );
                 }

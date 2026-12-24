@@ -1,15 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type FileStat, type HookFinding, type TaskDetail, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskKbPrefs, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
-import { ATTR_LABEL } from "../kbLabels";
 import { Markdown } from "../components/Markdown";
 import { DiffView } from "../components/DiffView";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
 import { AttachStrip, useAttachments } from "../components/Attach";
+import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
 import { AgentPicker, ModelPicker, type ModelChoice } from "../components/ModelPicker";
 import { fmtTok } from "../time";
 import { Icon } from "../components/Icon";
@@ -33,7 +33,18 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const [deviceId, setDeviceId] = useState<string | null>(null);
   const [workspaceReleased, setWorkspaceReleased] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [confirmingExec, setConfirmingExec] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [kbPrefs, setKbPrefs] = useState<TaskKbPrefs>({ pinned: [], excluded: [] });
+  const [kbPreviewOverride, setKbPreviewOverride] = useState<KnowledgeManifest | null>(null);
   useEffect(() => { api.appInfo().then((i) => setDeviceId(i.device_id)).catch(() => {}); }, []);
+
+  useEffect(() => {
+    setKbPreviewOverride(null);
+    let alive = true;
+    api.taskKbPrefsGet(taskId).then((p) => { if (alive) setKbPrefs(p); }).catch(() => {});
+    return () => { alive = false; };
+  }, [taskId]);
 
   useEffect(() => {
     if (!detail) actions.loadDetail(taskId);
@@ -59,6 +70,15 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const running = session?.status === "running" || session?.status === "waiting_input";
   const project = projects.find((p) => p.id === detail?.task.project_id);
 
+  // 判断最新回合是否处于只读分析阶段（飞书提单默认只读分析，或手动勾选先只读分析）
+  const inAnalysisPhase = useMemo(() => {
+    if (!detail || detail.turns.length === 0) return false;
+    const lastTurn = detail.turns[detail.turns.length - 1];
+    return detail.items.some(
+      (i) => i.turn_id === lastTurn.id && i.kind === "notice" && i.payload?.type === "phase" && i.payload?.read_only === true,
+    );
+  }, [detail]);
+
   useEffect(() => {
     const el = scroller.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
@@ -66,6 +86,51 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   if (!detail || !session) return <div className="page"><Toolbar /><div className="center muted">加载中…</div></div>;
   const task = detail.task;
+  const lastTurn = detail.turns[detail.turns.length - 1];
+
+  const handleUpdateKbPrefs = async (nextPinned: string[], nextExcluded: string[]) => {
+    try {
+      const saved = await api.taskKbPrefsSet(task.id, nextPinned, nextExcluded);
+      setKbPrefs(saved);
+      if (task.project_id) {
+        const nextManifest = await api.kbPlan(task.project_id, lastTurn?.prompt ?? task.title, {
+          pinned: saved.pinned,
+          excluded: saved.excluded,
+          taskId: task.id,
+        });
+        setKbPreviewOverride(nextManifest);
+      }
+      toast("已更新本任务知识注入", "变更已保存，下一轮对话生效", "success");
+    } catch (e) {
+      toastError(e, "更新知识注入偏好失败");
+    }
+  };
+
+  const handleConfirmExecute = async () => {
+    if (confirmingExec || running) return;
+    setConfirmingExec(true);
+    try {
+      await api.taskConfirmExecute(task.id);
+      toast("已开始执行", "已解除只读限制，Agent 将按确认方案修改代码", "success");
+    } catch (e) {
+      toastError(e, "启动执行失败");
+    } finally {
+      setConfirmingExec(false);
+    }
+  };
+
+  const handleCompact = async () => {
+    if (compacting || running) return;
+    setCompacting(true);
+    try {
+      await api.compactTask(task.id);
+      toast("已触发 L3 结构化压缩", "已生成 5 段式摘要并自动重注 L0/L1 规范", "success");
+    } catch (e) {
+      toastError(e, "压缩上下文失败");
+    } finally {
+      setCompacting(false);
+    }
+  };
 
   const rename = async () => {
     const t = await promptDialog("重命名任务", task.title);
@@ -123,7 +188,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             <Icon name="relay" size={14} />胶囊
           </button>
         )}
-        <MoreMenu detail={detail} />
+        <MoreMenu detail={detail} running={running} onCompact={handleCompact} />
         {!foreign && session.workspace_mode === "empty_dir" && session.cwd && (
           <button
             className="btn small"
@@ -157,6 +222,23 @@ export function TaskPage({ taskId }: { taskId: string }) {
             </button>
           </div>
         )}
+        {inAnalysisPhase && !running && !foreign && task.status !== "done" && task.status !== "stopped" && (
+          <div className="banner info phase-banner">
+            <Icon name="shield" />
+            <span className="banner-t">
+              <b>只读分析阶段（尚未修改代码）</b>：如需补充页面、按钮或验收口径请在下方直接回复；确认方案无误后点击「开始执行」进入改代码阶段。
+            </span>
+            <button className="btn small primary" disabled={confirmingExec} onClick={handleConfirmExecute}>
+              {confirmingExec ? "启动中…" : "开始执行"}
+            </button>
+            <button
+              className="btn small"
+              onClick={() => api.updateTask(task.id, { op: "status", status: "stopped" }).catch(toastError)}
+            >
+              停止任务
+            </button>
+          </div>
+        )}
         <div
           className="cscroll"
           ref={scroller}
@@ -172,20 +254,36 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 该任务在其他设备上执行，这里只同步状态（{detail.turns.length} 个回合，{running ? "运行中" : "未在运行"}）；对话与改动请到执行设备查看。
               </div>
             )}
-            {!foreign && detail.turns.map((t) => (
-              <TurnView key={t.id} turn={t} items={detail.items.filter((i) => i.turn_id === t.id)} pending={pending} taskId={task.id} live={live} usage={detail.usage.find((u) => u.turn_id === t.id)} />
+            {!foreign && detail.turns.map((t, idx) => (
+              <TurnView
+                key={t.id}
+                turn={t}
+                items={detail.items.filter((i) => i.turn_id === t.id)}
+                pending={pending}
+                taskId={task.id}
+                projectId={task.project_id}
+                isLastTurn={idx === detail.turns.length - 1}
+                running={running}
+                kbPrefs={kbPrefs}
+                kbPreviewOverride={idx === detail.turns.length - 1 ? kbPreviewOverride : null}
+                onChangeKbPrefs={task.project_id ? handleUpdateKbPrefs : undefined}
+                onCompact={handleCompact}
+                compacting={compacting}
+                live={live}
+                usage={detail.usage.find((u) => u.turn_id === t.id)}
+              />
             ))}
             {!foreign && detail.turns.length === 0 && <div className="empty"><span className="shimmer">准备工作区…</span></div>}
           </div>
         </div>
-        {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} />}
+        {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} inAnalysisPhase={inAnalysisPhase} />}
       </div>
       {panel && !foreign && <ChangesPanel detail={detail} tick={live.diffTick} onClose={() => setPanel(false)} />}
     </div>
   );
 }
 
-function MoreMenu({ detail }: { detail: TaskDetail }) {
+function MoreMenu({ detail, running, onCompact }: { detail: TaskDetail; running: boolean; onCompact: () => void }) {
   const [open, setOpen] = useState(false);
   const btn = useRef<HTMLButtonElement>(null);
   const task = detail.task;
@@ -210,6 +308,12 @@ function MoreMenu({ detail }: { detail: TaskDetail }) {
             {session.cwd && <MenuItem icon="folder" onClick={act(() => openPath(session.cwd!))}>打开工作目录</MenuItem>}
             {session.cwd && <MenuItem icon="copy" onClick={act(() => navigator.clipboard.writeText(session.cwd!))}>复制工作目录路径</MenuItem>}
             {session.branch && <MenuItem icon="branch" onClick={act(() => navigator.clipboard.writeText(session.branch!))}>复制分支名</MenuItem>}
+            <MenuItem icon="spark"
+              disabled={running}
+              onClick={act(() => onCompact())}
+            >
+              结构化压缩上下文（重注 L0/L1）
+            </MenuItem>
             <MenuItem icon="spark"
               onClick={act(async () => {
                 const text = await promptDialog("新上下文", "", { body: <p className="muted">保留工作区与改动，开启全新对话上下文。输入首条消息：</p>, multiline: true });
@@ -300,13 +404,53 @@ function groupSummary(items: TurnItem[]): string {
   return parts.join(" · ");
 }
 
-function TurnView({ turn, items, pending, taskId, live, usage }: { usage?: TurnUsage; turn: Turn; items: TurnItem[]; pending: Set<string>; taskId: string; live: ReturnType<typeof liveOf> }) {
+function TurnView({
+  turn,
+  items,
+  pending,
+  taskId,
+  projectId,
+  isLastTurn,
+  running,
+  kbPrefs,
+  kbPreviewOverride,
+  onChangeKbPrefs,
+  onCompact,
+  compacting,
+  live,
+  usage,
+}: {
+  usage?: TurnUsage;
+  turn: Turn;
+  items: TurnItem[];
+  pending: Set<string>;
+  taskId: string;
+  projectId: string | null;
+  isLastTurn: boolean;
+  running: boolean;
+  kbPrefs: TaskKbPrefs;
+  kbPreviewOverride: KnowledgeManifest | null;
+  onChangeKbPrefs?: (pinned: string[], excluded: string[]) => void;
+  onCompact: () => void;
+  compacting: boolean;
+  live: ReturnType<typeof liveOf>;
+}) {
   const hasUser = items.some((i) => i.kind === "user_message");
   const blocks = useMemo(() => groupItems(items), [items]);
   const resolved = useMemo(() => {
     const m: Record<string, string> = {};
     for (const i of items) if (i.kind === "notice" && i.payload?.type === "approvalResolved") m[i.payload.approvalId] = i.payload.decision;
     return m;
+  }, [items]);
+  const hasKbNotice = useMemo(() => items.some((i) => i.kind === "notice" && i.payload?.type === "knowledge"), [items]);
+  const l2Expanded = useMemo<L2ExpandedItem[]>(() => {
+    const out: L2ExpandedItem[] = [];
+    for (const i of items) {
+      if (i.kind === "notice" && i.payload?.type === "knowledge_expanded" && i.payload?.path) {
+        out.push({ path: i.payload.path, title: i.payload.title, tokens: i.payload.tokens });
+      }
+    }
+    return out;
   }, [items]);
   const isLive = turn.status === "running" || turn.status === "waiting_input";
   const deltas = Object.entries(live.deltas).filter(([, d]) => d.turnId === turn.id);
@@ -317,7 +461,26 @@ function TurnView({ turn, items, pending, taskId, live, usage }: { usage?: TurnU
     <div className="turn">
       {!hasUser && <div className="msg user"><div className="bubble">{turn.prompt}</div></div>}
       {blocks.map((b, i) =>
-        b.kind === "group" ? <ToolGroup key={i} items={b.items} /> : <ItemView key={b.item.id} item={b.item} pending={pending} resolved={resolved} />,
+        b.kind === "group" ? (
+          <ToolGroup key={i} items={b.items} />
+        ) : (
+          <ItemView
+            key={b.item.id}
+            item={b.item}
+            pending={pending}
+            resolved={resolved}
+            projectId={projectId}
+            isLastTurn={isLastTurn}
+            running={running}
+            hasKbNotice={hasKbNotice}
+            l2Expanded={l2Expanded}
+            kbPrefs={kbPrefs}
+            kbPreviewOverride={kbPreviewOverride}
+            onChangeKbPrefs={onChangeKbPrefs}
+            onCompact={onCompact}
+            compacting={compacting}
+          />
+        ),
       )}
       {isLive && runningItems.length > 0 && (
         <div className="tool-live">
@@ -425,7 +588,35 @@ function PlanView({ plan }: { plan: any[] }) {
   );
 }
 
-function ItemView({ item, pending, resolved }: { item: TurnItem; pending: Set<string>; resolved: Record<string, string> }) {
+function ItemView({
+  item,
+  pending,
+  resolved,
+  projectId,
+  isLastTurn,
+  running,
+  hasKbNotice,
+  l2Expanded,
+  kbPrefs,
+  kbPreviewOverride,
+  onChangeKbPrefs,
+  onCompact,
+  compacting,
+}: {
+  item: TurnItem;
+  pending: Set<string>;
+  resolved: Record<string, string>;
+  projectId: string | null;
+  isLastTurn: boolean;
+  running: boolean;
+  hasKbNotice: boolean;
+  l2Expanded: L2ExpandedItem[];
+  kbPrefs: TaskKbPrefs;
+  kbPreviewOverride: KnowledgeManifest | null;
+  onChangeKbPrefs?: (pinned: string[], excluded: string[]) => void;
+  onCompact: () => void;
+  compacting: boolean;
+}) {
   const p = item.payload;
   switch (item.kind) {
     case "user_message":
@@ -450,22 +641,66 @@ function ItemView({ item, pending, resolved }: { item: TurnItem; pending: Set<st
     case "notice":
       if (p.type === "approvalResolved") return null;
       if (p.type === "attachments") return <div className="att-msg"><AttachStrip list={p.files ?? []} /></div>;
-      if (p.type === "knowledge") return <KbUsed entries={p.entries ?? []} />;
+      if (p.type === "phase") {
+        return (
+          <div className="notice phase-notice">
+            <Icon name="shield" size={13} />
+            <span>{p.text ?? "只读分析阶段（禁止修改文件）"}</span>
+          </div>
+        );
+      }
+      if (p.type === "knowledge") {
+        const manifest = (isLastTurn && kbPreviewOverride) ? kbPreviewOverride : (p.manifest ?? null);
+        return (
+          <div className="turn-kb-wrap">
+            <KbContextBill
+              projectId={projectId}
+              manifest={manifest}
+              legacyEntries={p.entries ?? []}
+              l2Expanded={l2Expanded}
+              pinned={kbPrefs.pinned}
+              excluded={kbPrefs.excluded}
+              editable={isLastTurn && !!onChangeKbPrefs}
+              onChangePrefs={onChangeKbPrefs}
+              hintText={isLastTurn && kbPreviewOverride ? "已更新偏好（下一轮生效）" : undefined}
+            />
+          </div>
+        );
+      }
+      if (p.type === "knowledge_expanded") {
+        if (hasKbNotice) return null;
+        return (
+          <div className="notice">
+            <Icon name="book" size={13} />
+            <span>L2 按需展开：{p.title || p.path}{p.tokens ? `（约 ${p.tokens} tok）` : ""}</span>
+          </div>
+        );
+      }
+      if (p.type === "context_threshold") {
+        return (
+          <div className="banner warn small">
+            <Icon name="alert" size={14} />
+            <span className="banner-t">{p.text}</span>
+            {isLastTurn && (
+              <button className="btn small primary" disabled={running || compacting} onClick={onCompact}>
+                {compacting ? "压缩中…" : "结构化压缩（重注 L0/L1）"}
+              </button>
+            )}
+          </div>
+        );
+      }
+      if (p.type === "compaction") {
+        return (
+          <div className="notice">
+            <Icon name="spark" size={13} />
+            <span>{p.text}</span>
+          </div>
+        );
+      }
       return <div className="notice">{p.text ?? p.type}</div>;
     default:
       return null;
   }
-}
-
-/** 本轮附带的知识库条目，点开可跳转原文。 */
-function KbUsed({ entries }: { entries: { path: string; title: string; stale: boolean }[] }) {
-  const pid = useStore((s) => (s.view.kind === "task" ? s.tasks.find((t) => t.id === (s.view as { id: string }).id)?.project_id : null));
-  const labelPath = (p: string) => (p.startsWith("docs/") || p.startsWith(".ai/") || p.includes("/.ai/") || p.includes("/docs/") ? p : `docs/${p}`);
-  return (
-    <div className="kb-used"><Icon name="book" size={14} />附带知识
-      {entries.map((e) => <button key={e.path} title={e.stale ? `${labelPath(e.path)}（${ATTR_LABEL.stale}）` : labelPath(e.path)} onClick={() => actions.go({ kind: "docs", projectId: pid ?? undefined, path: e.path })}>{e.stale && <i className="dot dot-w" />}{e.title}</button>)}
-    </div>
-  );
 }
 
 const DECISION_LABEL: Record<string, string> = { accept: "已允许一次", acceptForSession: "已允许（本会话）", decline: "已拒绝", cancel: "已取消" };
@@ -506,9 +741,10 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   );
 }
 
-function Composer({ taskId, sessionEngine, running }: { taskId: string; sessionEngine: string; running: boolean }) {
+function Composer({ taskId, sessionEngine, running, inAnalysisPhase }: { taskId: string; sessionEngine: string; running: boolean; inAnalysisPhase: boolean }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [keepReadOnly, setKeepReadOnly] = useState(inAnalysisPhase);
   const settings = useStore((s) => s.settings);
   const agents = useStore((s) => s.agents);
   const [agentId, setAgentId] = useState<string>(sessionEngine);
@@ -521,6 +757,10 @@ function Composer({ taskId, sessionEngine, running }: { taskId: string; sessionE
   });
   const att = useAttachments();
   const dock = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setKeepReadOnly(inAnalysisPhase);
+  }, [taskId, inAnalysisPhase]);
 
   useEffect(() => {
     setAgentId(sessionEngine);
@@ -576,6 +816,7 @@ function Composer({ taskId, sessionEngine, running }: { taskId: string; sessionE
           agent: switched ? agentId : null,
           model: modelChoice.model,
           effort: modelChoice.effort,
+          read_only: !running && inAnalysisPhase && keepReadOnly,
         },
       );
       setText("");
@@ -605,7 +846,13 @@ function Composer({ taskId, sessionEngine, running }: { taskId: string; sessionE
         />
         <div className="cmp-bar">
           <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
-          <span className="hint">{running ? "纠偏会注入当前回合" : switched ? "将在同一工作区切换 Agent 继续" : "追问会在同一会话中开启新回合"}</span>
+          {!running && inAnalysisPhase && (
+            <label className="chip small" title="回复补充信息时保持只读分析，不修改文件；确认后点上方「开始执行」或取消勾选即可开修">
+              <input type="checkbox" className="switch" checked={keepReadOnly} onChange={(e) => setKeepReadOnly(e.target.checked)} />
+              继续只读分析
+            </label>
+          )}
+          <span className="hint">{running ? "纠偏会注入当前回合" : switched ? "将在同一工作区切换 Agent 继续" : inAnalysisPhase && keepReadOnly ? "回复将补充上下文并继续只读分析" : "追问会在同一会话中开启新回合"}</span>
           <div className="spacer" />
           {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
           {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}

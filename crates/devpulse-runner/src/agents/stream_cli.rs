@@ -31,6 +31,8 @@ pub struct StreamCliRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: RuntimeMode,
+    /// 只读分析阶段：禁止编辑/写入任何文件。
+    pub read_only: bool,
     pub extra_env: Vec<(String, String)>,
 }
 
@@ -90,6 +92,7 @@ pub async fn run_turn(
 
     match req.driver {
         DriverKind::ClaudeStream => {
+            let perm = if req.read_only { "plan" } else { permission_mode_arg(req.mode) };
             cmd.args([
                 "-p",
                 "--output-format",
@@ -97,8 +100,11 @@ pub async fn run_turn(
                 "--verbose",
                 "--include-partial-messages",
                 "--permission-mode",
-                permission_mode_arg(req.mode),
+                perm,
             ]);
+            if req.read_only {
+                cmd.args(["--disallowedTools", "Edit,Write,NotebookEdit"]);
+            }
             if let Some(ref m) = req.model {
                 cmd.args(["--model", m]);
             }
@@ -116,15 +122,16 @@ pub async fn run_turn(
             cmd.args(&req.extra_args);
         }
         DriverKind::GrokStream => {
+            let perm = if req.read_only { "default" } else { permission_mode_arg(req.mode) };
             cmd.args([
                 "-p",
                 "--output-format",
                 "stream-json",
                 "--include-partial-messages",
                 "--permission-mode",
-                permission_mode_arg(req.mode),
+                perm,
             ]);
-            if req.mode == RuntimeMode::FullAccess {
+            if !req.read_only && req.mode == RuntimeMode::FullAccess {
                 cmd.arg("--always-approve");
             }
             if let Some(ref m) = req.model {
@@ -593,6 +600,7 @@ mod tests {
             model: None,
             effort: None,
             mode: RuntimeMode::Auto,
+            read_only: false,
             extra_env: vec![],
         };
         let handle = tokio::spawn(async move { run_turn(req, rx, |_| {}).await });

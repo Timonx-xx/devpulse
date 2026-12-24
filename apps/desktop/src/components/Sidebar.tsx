@@ -11,9 +11,9 @@ import { HOVER_CARD_ID, TaskHoverCard, useHoverCard } from "./TaskHoverCard";
 import { Splitter } from "./Splitter";
 import { SideToggle } from "./Toolbar";
 
-type Bucket = "pinned" | "attention" | "active" | "done" | "archived";
-const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", attention: "待处理", active: "进行中", done: "已结束", archived: "已归档" };
-const ORDER: Bucket[] = ["pinned", "attention", "active", "done", "archived"];
+type Bucket = "pinned" | "attention" | "active" | "stopped" | "done" | "archived";
+const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", attention: "待处理", active: "进行中", stopped: "已停止", done: "已完成", archived: "已归档" };
+const ORDER: Bucket[] = ["pinned", "attention", "active", "stopped", "done", "archived"];
 const DONE_LIMIT = 8;
 
 function bucketOf(t: Task): Bucket {
@@ -54,7 +54,7 @@ export function Sidebar() {
   const hovered = hover.target?.el.isConnected ? tasks.find((t) => t.id === hover.target!.id) : undefined;
 
   const groups = useMemo(() => {
-    const g: Record<Bucket, Task[]> = { pinned: [], attention: [], active: [], done: [], archived: [] };
+    const g: Record<Bucket, Task[]> = { pinned: [], attention: [], active: [], stopped: [], done: [], archived: [] };
     const f = filter.trim().toLowerCase();
     for (const t of tasks) {
       if (f && !t.title.toLowerCase().includes(f)) continue;
@@ -174,6 +174,7 @@ export function Sidebar() {
                   <div className="row-ind">
                     {t.status === "active" && !t.archived_at && <span className="run-dots"><i /><i /><i /></span>}
                     {t.status === "attention" && <span className="dot dot-w" />}
+                    {t.status === "stopped" && b === "pinned" && <span className="row-stop-tag">已停止</span>}
                     {t.status !== "attention" && unread[t.id] && <span className="dot dot-u" />}
                     <time>{t.status === "active" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>
                   </div>

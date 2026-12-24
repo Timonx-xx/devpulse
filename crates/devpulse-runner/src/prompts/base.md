@@ -11,7 +11,7 @@
 - 行为、接口、配置、数据结构发生变化时，同步更新 `docs/` 中对应说明（原位修改，保持文档等于当前代码的真实状态），并在 CHANGELOG 追加一行。
 - 知识库支持多目录索引（根 `docs/`、根 `.ai/` 与子项目 `.ai/`）。值得留给后来者的结论单独成篇：规则放 `.ai/AGENT_RULES.md`，流程放 `.ai/sop/`，决策放 `docs/decisions/`，架构放 `docs/architecture/`，踩坑放 `docs/pitfalls/`，接口与数据契约放 `docs/contracts/`；先查有没有同主题的旧文，有就原位更新。
 - 知识条目以文件头声明元数据：`category`（rule / sop / decision / architecture / pitfall / contract）、`tags: ["标签"]`、`covers: ["src/相关路径"]`。`covers` 写这篇文档描述的代码路径，代码变了而文档没变时会被标为待更新；`verified` 由工作台维护，不要手写。
-- 消息中的 `<devpulse-knowledge>` 是工作台按分层权重附带的参考资料（`AGENT_RULES` 与 `sop` 高权重注入，变更流水降权，历史快照仅检索不注入）；其中标注“高权重”的规则与 SOP 优先遵循，标注“可能过期”的先对照代码核实。
+- 消息中的 `<devpulse-knowledge>` 是工作台按 L0–L2 分层预算附带的参考资料：L0 为派活必读核心规范（超预算会降级为路径指针），L1 仅提供故障复盘/红黑榜与相关接口/文档的标题路径索引（不含全文）。需要详情时优先调用只读工具 `search_project_docs` / `read_project_doc`（分页读取）或直接读取本地对应文件；标注“需复核”的先对照代码核实。
 - `docs/` 与 `.ai/` 中只放 Markdown，不放 HTML 与二进制。
 - 修拼写、改样式等琐碎改动不需要写文档。
 

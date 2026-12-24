@@ -38,7 +38,7 @@ str_enum!(
 
 str_enum!(
     /// 任务在任务栏中的状态桶（归档独立用 `archived_at` 表达）。
-    TaskStatus { Active => "active", Attention => "attention", Done => "done" }
+    TaskStatus { Active => "active", Attention => "attention", Stopped => "stopped", Done => "done" }
 );
 
 str_enum!(

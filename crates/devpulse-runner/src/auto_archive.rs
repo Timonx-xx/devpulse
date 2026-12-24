@@ -762,13 +762,25 @@ impl Engine {
         let fallback_base = session.base_commit.clone();
         let branch_for_git = branch.clone();
         let cwd_for_git = cwd.clone();
-        tokio::task::spawn_blocking(move || {
+        let restored_head = tokio::task::spawn_blocking(move || {
             git::reattach_worktree(&root, &cwd_for_git, &branch_for_git, fallback_base.as_deref())
         })
         .await
         .map_err(|e| EngineError::Invalid(format!("恢复 worktree 失败：{e}")))??;
 
-        if session.branch.as_deref() != Some(branch.as_str()) {
+        let need_base_fix = session
+            .base_commit
+            .as_deref()
+            .is_none_or(|b| git::run(&cwd, &["rev-parse", "--verify", &format!("{b}^{{commit}}")]).is_err());
+        if need_base_fix && !restored_head.is_empty() {
+            let mut store = self.store().lock().unwrap_or_else(|e| e.into_inner());
+            let updated = store.set_session_workspace(&session.id, cwd_str, Some(&branch), Some(&restored_head))?;
+            drop(store);
+            self.emit_public(EngineEvent::SessionUpdated {
+                task_id: task.id.clone(),
+                session: updated,
+            });
+        } else if session.branch.as_deref() != Some(branch.as_str()) {
             let mut store = self.store().lock().unwrap_or_else(|e| e.into_inner());
             let updated = store.set_session_branch(&session.id, Some(&branch))?;
             drop(store);
