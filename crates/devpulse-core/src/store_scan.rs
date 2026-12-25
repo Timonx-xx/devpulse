@@ -73,6 +73,28 @@ static DEVICE: LazyLock<Regex> = LazyLock::new(|| {
         r"|\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b",
     )).unwrap()
 });
+static URL_USERINFO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bhttps?://[^/\s?#"'@]+@"#).unwrap());
+static EXTRA_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?ix)(?:["']|--|[?&])(?:api[_-]?key|access[_-]?token|client[_-]?secret|authorization|password|passwd|secret|token|signature|sig)"#,
+        r#"(?:(?:["']\s*:\s*)|(?:=\s*)|(?:[ \t]+))"#,
+        r#"(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^&\s,"']+))"#,
+    )).unwrap()
+});
+
+fn has_extra_secret(text: &str) -> bool {
+    URL_USERINFO.is_match(text)
+        || EXTRA_SECRET.captures_iter(text).any(|pair| {
+            let value = (1..=3)
+                .find_map(|i| pair.get(i))
+                .expect("value capture")
+                .as_str();
+            // 与已有脱敏规则使用同一占位符判断。
+            detect_secret_reason("", &format!("api_key={value:?}")).is_some()
+        })
+}
+
 static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:/(?:Users|home)/[^/\s]+/|[a-z]:[\\/]Users[\\/][^\\/\s]+[\\/])").unwrap()
 });
@@ -152,17 +174,32 @@ fn scan_text(findings: &mut Vec<Finding>, location: &str, path: &str, text: &str
         detect_secret_reason(path, text).or_else(|| detect_secret_reason("", path))
     {
         add(Severity::Block, "secret", reason);
+    } else if has_extra_secret(text) {
+        add(Severity::Block, "secret", "凭据参数或 URL 身份信息");
     }
     if LOCAL_PATH.is_match(text) {
         add(Severity::Block, "local_path", "包含本机用户目录路径");
     }
-    if DESTRUCTIVE.is_match(text) {
+    let command = if ["\\\n", "\\\r\n", "`\n", "`\r\n"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        std::borrow::Cow::Owned(
+            text.replace("\\\r\n", "")
+                .replace("\\\n", "")
+                .replace("`\r\n", "")
+                .replace("`\n", ""),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    if DESTRUCTIVE.is_match(&command) {
         add(
             Severity::Block,
             "destructive_command",
             "包含破坏系统或磁盘的命令",
         );
-    } else if DANGEROUS.is_match(text) {
+    } else if DANGEROUS.is_match(&command) {
         add(
             Severity::Warning,
             "dangerous_command",
@@ -270,6 +307,20 @@ mod tests {
         ] {
             assert!(findings(text).blocked(), "{text}");
         }
+    }
+
+    #[test]
+    fn detects_credential_arguments_and_continued_commands() {
+        for text in [
+            r#"{"api_key":"opaque-value"}"#,
+            "tool --api-key opaque-value",
+            "https://example.invalid/mcp?access_token=opaque-value",
+            "https://opaque-value@example.invalid/mcp",
+            concat!("rm -rf ", "\\", "\n", "/"),
+        ] {
+            assert!(findings(text).blocked(), "{text}");
+        }
+        assert!(!findings("tool --api-key ${MCP_API_KEY}").blocked());
     }
 
     #[test]
