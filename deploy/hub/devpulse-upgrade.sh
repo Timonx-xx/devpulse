@@ -7,7 +7,7 @@
 # status 取值：
 #   up_to_date         远端版本已取到，且与本地一致、上次升级已完成
 #   update_available   远端有新版本
-#   upgrade_incomplete 代码已更新，但上次重建或健康检查没有成功
+#   upgrade_incomplete 代码已更新，但正在运行的程序不是用它构建的，或上次重建、健康检查没有成功
 #   check_failed       没有取到远端或本地版本，reason 写明原因（退出码 1），不得当作最新
 #   upgrade_failed     升级没有完成，reason 写明原因（退出码 1）
 #
@@ -132,6 +132,30 @@ read_versions() {
   fi
 }
 
+# 源码已是最新时，核对容器是否真的用它构建；healthy 只说明有程序在运行，不说明是哪一版。
+running_matches() {
+  local body rev
+  if ! body="$(curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null)"; then
+    REASON="代码已是 ${LOCAL_REV:0:8}，但连不上正在运行的服务（${HEALTH_URL}）"
+    return 1
+  fi
+  case "$body" in
+    *'"commit"'*) ;;
+    *)
+      REASON="代码已是 ${LOCAL_REV:0:8}，但正在运行的仍是旧程序（没有上报构建提交），请执行升级以重建容器"
+      return 1
+      ;;
+  esac
+  rev="$(printf '%s' "$body" | sed -nE 's/.*"commit"[[:space:]]*:[[:space:]]*"([0-9a-f]{7,64})".*/\1/p')"
+  # 自行构建时没有传入提交，无从核对，不拦截。
+  [ -n "$rev" ] || return 0
+  case "$LOCAL_REV" in
+    "$rev"*) return 0 ;;
+  esac
+  REASON="代码已是 ${LOCAL_REV:0:8}，但正在运行的程序由 ${rev:0:8} 构建，请执行升级以重建容器"
+  return 1
+}
+
 cmd_check() {
   if ! read_versions; then
     log "检查失败：$REASON"
@@ -143,6 +167,9 @@ cmd_check() {
     report update_available ""
   elif [ -f "$STATE_DIR/incomplete" ]; then
     report upgrade_incomplete "代码已是 ${LOCAL_REV:0:8}，但上次重建或健康检查没有成功，请重新执行升级"
+  elif ! running_matches; then
+    log "$REASON"
+    report upgrade_incomplete "$REASON"
   else
     report up_to_date ""
   fi
@@ -161,7 +188,7 @@ cmd_upgrade() {
     flock -n 9 || fail "已有升级正在进行"
   fi
   if ! read_versions; then fail "$REASON"; fi
-  if [ "$LOCAL_REV" = "$REMOTE_REV" ] && [ ! -f "$STATE_DIR/incomplete" ]; then
+  if [ "$LOCAL_REV" = "$REMOTE_REV" ] && [ ! -f "$STATE_DIR/incomplete" ] && running_matches; then
     log "已是最新：${LOCAL_REV:0:8}（${BRANCH}）"
     report up_to_date ""
     return 0
@@ -186,7 +213,7 @@ cmd_upgrade() {
   LOCAL_REV="$REMOTE_REV"
 
   log "开始重建容器"
-  if ! out="$(cd "$DEPLOY_DIR" && docker compose up -d --build 2>&1)"; then
+  if ! out="$(cd "$DEPLOY_DIR" && DEVPULSE_BUILD_COMMIT="$LOCAL_REV" docker compose up -d --build 2>&1)"; then
     log "$(printf '%s\n' "$out" | tail -n 40)"
     fail "重建容器失败，详见 $LOG_FILE"
   fi
@@ -196,6 +223,7 @@ cmd_upgrade() {
     [ "$tries" -lt "$HEALTH_TRIES" ] || fail "容器已重建，但健康检查未通过（${HEALTH_URL}）。请看 docker compose logs；退回旧版前须先恢复数据目录里的 hub.db.pre-v*.bak"
     sleep 2
   done
+  running_matches || fail "$REASON"
   rm -f "$STATE_DIR/incomplete"
   log "升级完成：${LOCAL_REV:0:8}（${BRANCH}）"
   report up_to_date ""

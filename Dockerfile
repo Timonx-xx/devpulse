@@ -12,7 +12,9 @@ COPY crates ./crates
 COPY apps/desktop/src-tauri/Cargo.toml apps/desktop/src-tauri/build.rs ./apps/desktop/src-tauri/
 COPY apps/desktop/src-tauri/src ./apps/desktop/src-tauri/src
 
-RUN cargo build --release --locked -p devpulse-hub
+# 写入 /api/health 的 commit，用来核对正在运行的程序；放在构建前一行，提交变化时必定重新编译
+ARG DEVPULSE_BUILD_COMMIT=
+RUN DEVPULSE_BUILD_COMMIT="${DEVPULSE_BUILD_COMMIT}" cargo build --release --locked -p devpulse-hub
 
 FROM ${RUNTIME_IMAGE} AS runtime
 RUN apt-get update \

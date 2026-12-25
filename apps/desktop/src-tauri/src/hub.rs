@@ -320,7 +320,7 @@ impl HubClient {
         if self.checked.lock().unwrap().get(base).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             return Ok(());
         }
-        let resp = self.http.get(format!("{base}/api/health")).send().await.map_err(net_err)?;
+        let resp = self.http.get(format!("{base}/api/health")).header(reqwest::header::CACHE_CONTROL, "no-cache").send().await.map_err(net_err)?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err("缺少协议握手，请先升级 Hub".into());
         }
@@ -357,6 +357,9 @@ impl HubClient {
         self.handshake(&base).await?;
         let m = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| "非法方法")?;
         let mut req = self.http.request(m, format!("{base}{path}")).header(protocol::HEADER, protocol::CURRENT).bearer_auth(token);
+        if path == "/api/health" {
+            req = req.header(reqwest::header::CACHE_CONTROL, "no-cache");
+        }
         let hook_update = body.as_ref().and_then(|v| v["require_commit_hook"].as_bool())
             .filter(|_| path == "/api/team" && method.eq_ignore_ascii_case("PUT"));
         let drift_update = body.as_ref().and_then(|v| v["drift_policy"].as_str())

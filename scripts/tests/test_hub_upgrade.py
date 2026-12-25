@@ -33,8 +33,12 @@ class HubUpgradeTest(unittest.TestCase):
         self.write_conf("main")
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.stub("docker", f'echo "$@" >> "{self.root}/docker.log"')
-        self.stub("curl", """echo '{"initialized":true,"ok":true}'""")
+        # 假容器：重建时记下传入的提交，健康检查照实上报
+        self.running = self.root / "running"
+        self.running.write_text(self.head(self.dep))
+        self.stub("docker", f'echo "$@" >> "{self.root}/docker.log"; printf %s "$DEVPULSE_BUILD_COMMIT" > "{self.running}"')
+        self.live = f"""printf '{{"ok":true,"commit":"%s"}}\\n' "$(cat "{self.running}")" """
+        self.stub("curl", self.live)
 
     def git(self, cwd, *args):
         return subprocess.run(["git", *args], cwd=cwd, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
@@ -119,11 +123,30 @@ class HubUpgradeTest(unittest.TestCase):
         code, out = self.run_cmd("upgrade")
         self.assertEqual((code, out["status"]), (1, "upgrade_failed"))
         self.assertEqual(self.run_cmd("check")[1]["status"], "upgrade_incomplete")
-        self.stub("docker", "exit 0")
+        self.stub("docker", f'printf %s "$DEVPULSE_BUILD_COMMIT" > "{self.running}"')
         self.stub("curl", "exit 7")
         self.assertEqual(self.run_cmd("upgrade")[1]["status"], "upgrade_failed")
-        self.stub("curl", """echo '{"ok":true}'""")
+        self.stub("curl", self.live)
         self.assertEqual(self.run_cmd("upgrade")[1]["status"], "up_to_date")
+        self.assertEqual(self.run_cmd("check")[1]["status"], "up_to_date")
+
+    def test_same_commit_but_old_program_is_not_up_to_date(self):
+        # 手动 git pull 过：源码最新、容器 healthy，但程序还是旧的
+        for body, hint in (("""echo '{"ok":true,"features":["owner"]}'""", "旧程序"),
+                           ("""echo '{"ok":true,"commit":"0123456789abcdef"}'""", "01234567"), ("exit 7", "连不上")):
+            with self.subTest(hint=hint):
+                self.stub("curl", body)
+                _, out = self.run_cmd("check")
+                self.assertEqual(out["status"], "upgrade_incomplete")
+                self.assertIn(hint, out["reason"])
+        # 重建后仍不是新程序：不得报成功
+        self.stub("curl", """echo '{"ok":true,"features":["owner"]}'""")
+        self.assertEqual(self.run_cmd("upgrade")[1]["status"], "upgrade_failed")
+        self.stub("curl", self.live)
+        self.assertEqual(self.run_cmd("upgrade")[1]["status"], "up_to_date")
+        self.assertIn("compose up -d --build", (self.root / "docker.log").read_text())
+        # 自行构建、没有传入提交：无从核对，不拦截
+        self.stub("curl", """echo '{"ok":true,"commit":null}'""")
         self.assertEqual(self.run_cmd("check")[1]["status"], "up_to_date")
 
     def test_local_changes_block_upgrade_untouched(self):

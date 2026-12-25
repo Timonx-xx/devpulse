@@ -27,6 +27,15 @@ export const decodeText = (b64: string): string | null => {
     return null;
   }
 };
+/** 团队中心 `/api/health` 里描述程序自身的字段；旧程序没有 schema 与 commit。 */
+interface HubProgram { version?: string; schema?: number; commit?: string | null; features?: string[] }
+const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心" };
+const programText = (p: HubProgram) => [
+  `版本 ${p.version ?? "未知"}`,
+  p.commit ? `构建 ${p.commit.slice(0, 8)}` : "未上报构建提交",
+  p.schema ? `数据库 v${p.schema}` : null,
+].filter(Boolean).join(" · ");
+
 const sizeText = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
 function Pills({ it }: { it: StoreItem }) {
@@ -306,29 +315,36 @@ function ModerationDialog({ spaceId, onClose }: { spaceId: string; onClose: () =
   );
 }
 
-export function StoreSection({ spaceId, isAdmin, projects }: { spaceId: string; isAdmin: boolean; projects: HubProject[] }) {
+export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spaceId: string; isAdmin: boolean; projects: HubProject[]; initialItem?: string }) {
   const [items, setItems] = useState<StoreItem[] | null>(null);
-  const [state, setState] = useState<"ok" | "old" | string>("ok");
+  const [state, setState] = useState<"ok" | string>("ok");
+  const [lacking, setLacking] = useState<HubProgram | null>(null);
+  const [checking, setChecking] = useState(false);
   const [kind, setKind] = useState("");
   const [scope, setScope] = useState("");
   const [q, setQ] = useState("");
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [openId, setOpenId] = useState<string | null>(initialItem ?? null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [moderating, setModerating] = useState(false);
   const [revision, setRevision] = useState(0);
   const load = useCallback(async () => {
     try {
-      const health = await api.hub("GET", "/api/health", undefined, spaceId);
-      if (!health?.features?.includes("store")) return setState("old");
       const all: StoreItem[] = [];
       for (let offset = 0; ;) {
-        const r = await api.hub("GET", `/api/store/items?offset=${offset}`, undefined, spaceId);
+        // 以接口是否真的可用为准；能力列表可能来自中间层缓存，只用来解释原因
+        const r = await api.hub("GET", `/api/store/items?offset=${offset}`, undefined, spaceId).catch(async (e) => {
+          const health: HubProgram | null = offset ? null : await api.hub("GET", "/api/health", undefined, spaceId).catch(() => null);
+          if (!health || health.features?.includes("store")) throw e;
+          return { lacking: health };
+        });
+        if (r.lacking) { setLacking(r.lacking); setState("ok"); return; }
         all.push(...r.items);
         if (!r.has_more) break;
         offset = r.next_offset;
       }
       // 翻页期间排序可能变化，按 ID 去重
       setItems([...new Map(all.map((i) => [i.id, i])).values()]);
+      setLacking(null);
       setState("ok");
     } catch (e) {
       setState(errText(e));
@@ -352,8 +368,30 @@ export function StoreSection({ spaceId, isAdmin, projects }: { spaceId: string; 
   const shown = (items ?? []).filter((i) => (!kind || i.kind === kind) && (!scope || (scope === "general" ? !i.project_id : i.project_id === scope))
     && (!q.trim() || `${i.name} ${i.summary} ${i.author_name}`.toLowerCase().includes(q.trim().toLowerCase())));
 
-  if (state === "old") {
-    return <div className="empty"><Icon name="layers" size={26} className="empty-i" /><span>当前团队中心不支持共享中心</span><span className="muted small">请服务器维护者先升级 Hub，升级后这里会自动可用。</span></div>;
+  // 服务器升级后自动恢复，不必重启桌面端
+  useEffect(() => {
+    if (!lacking) return;
+    const again = () => { void load(); };
+    window.addEventListener("focus", again);
+    const timer = setInterval(again, 60_000);
+    return () => { window.removeEventListener("focus", again); clearInterval(timer); };
+  }, [lacking, load]);
+
+  if (lacking) {
+    const recheck = async () => { setChecking(true); try { await load(); } finally { setChecking(false); } };
+    return (
+      <div className="empty store-old">
+        <Icon name="layers" size={26} className="empty-i" />
+        <span>团队中心正在运行的程序还没有共享中心</span>
+        <dl className="small">
+          <dt>正在运行</dt><dd>{programText(lacking)}</dd>
+          <dt>缺少能力</dt><dd>共享中心（store）</dd>
+          <dt>已有能力</dt><dd>{lacking.features?.length ? lacking.features.map((f) => FEATURE[f] ?? f).join("、") : "未上报"}</dd>
+        </dl>
+        <span className="muted small">如果更新面板显示已是最新，通常是代码更新了但容器没有重建。请服务器维护者在部署目录执行 <code>docker compose up -d --build</code>，完成后这里会自动恢复。</span>
+        <button className="btn small" disabled={checking} onClick={recheck}>{checking ? "检测中…" : "重新检测"}</button>
+      </div>
+    );
   }
   return (
     <>

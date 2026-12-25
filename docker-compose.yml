@@ -3,6 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # 升级脚本会自动传入；手动构建：DEVPULSE_BUILD_COMMIT=$(git rev-parse HEAD) docker compose up -d --build
+        DEVPULSE_BUILD_COMMIT: "${DEVPULSE_BUILD_COMMIT:-}"
     container_name: devpulse-hub
     restart: unless-stopped
     ports:

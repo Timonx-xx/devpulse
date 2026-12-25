@@ -49,11 +49,37 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); el.remove(); vi.restoreAllMocks(); });
 
-test("旧 Hub 提示先升级，不显示空列表", async () => {
+const oldHub = (health: object) => hub().mockImplementation(async (_m, path) => {
+  if (path === "/api/health") return health;
+  throw new Error("团队中心返回 404 Not Found");
+});
+
+test("正在运行的程序没有共享中心时，写明实际版本与缺少的能力，升级后可重新检测恢复", async () => {
+  const normal = hub().getMockImplementation()!;
+  oldHub({ version: "0.2.0", features: ["owner"] });
+  await mount();
+  expect(el.textContent).toContain("版本 0.2.0 · 未上报构建提交");
+  expect(el.textContent).toContain("共享中心（store）");
+  expect(el.textContent).toContain("超级管理员");
+  expect(el.textContent).toContain("docker compose up -d --build");
+  expect(button("上架")).toBeUndefined();
+  hub().mockImplementation(normal);
+  await click("重新检测");
+  expect(el.textContent).toContain("提交规范");
+  expect(button("上架")).toBeDefined();
+});
+
+test("能力列表是中间层缓存的旧内容、接口实际可用时照常显示", async () => {
   features = ["owner"];
   await mount();
-  expect(el.textContent).toContain("先升级 Hub");
-  expect(button("上架")).toBeUndefined();
+  expect(el.textContent).toContain("提交规范");
+});
+
+test("程序具备共享中心但读取失败时显示真实原因，不误报版本过旧", async () => {
+  oldHub({ version: "0.2.0", schema: 6, features: ["owner", "audit", "store"] });
+  await mount();
+  expect(el.textContent).toContain("404");
+  expect(el.textContent).not.toContain("缺少能力");
 });
 
 test("上架须选范围并预览后才提交，只列已加入的项目", async () => {

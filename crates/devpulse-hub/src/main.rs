@@ -512,12 +512,20 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
     Ok(Json(json!({"token": token, "user": user.json(), "team_id": team_id, "team_name": team_name})))
 }
 
+/// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
+const FEATURES: &[&str] = &["owner", "audit", "store"];
+
+/// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
+fn build_commit() -> Option<&'static str> {
+    option_env!("DEVPULSE_BUILD_COMMIT").map(str::trim).filter(|s| !s.is_empty())
+}
+
 async fn health(State(hub): State<Hub>) -> ApiResult {
     let db = hub.db();
     let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
-    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "protocol_min": devpulse_core::protocol::MIN, "protocol_max": devpulse_core::protocol::CURRENT, "version": env!("CARGO_PKG_VERSION"), "features": ["owner", "audit", "store"], "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
+    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "protocol_min": devpulse_core::protocol::MIN, "protocol_max": devpulse_core::protocol::CURRENT, "version": env!("CARGO_PKG_VERSION"), "schema": upgrade::VERSION, "commit": build_commit(), "features": FEATURES, "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
 }
 
 fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
@@ -2357,8 +2365,17 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/dispatches/{id}/approvals/{approval_id}", delete(feishu_bot::ack_approval))
         .route("/api/feishu/dispatches/{id}/actions/ack", delete(feishu_bot::ack_action))
         .layer(axum::middleware::from_fn_with_state(hub.clone(), team_guard))
+        .layer(axum::middleware::map_response(no_store))
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(hub)
+}
+
+/// 接口应答不得被反向代理或 CDN 缓存，否则升级后客户端仍会读到旧的能力列表。
+async fn no_store(mut resp: axum::response::Response) -> axum::response::Response {
+    resp.headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    resp
 }
 
 async fn healthcheck(addr: SocketAddr) -> Result<(), String> {
@@ -2464,7 +2481,7 @@ async fn main() {
     feishu_sync::spawn_poll_loop(hub.clone());
     feishu_sync::spawn_writeback_worker(hub.clone());
     let listener = tokio::net::TcpListener::bind(listen).await.expect("监听端口");
-    println!("devpulse-hub {} 监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), data.display());
+    println!("devpulse-hub {}（构建 {}）监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), build_commit().unwrap_or("未知"), data.display());
     let hub_shutdown = hub.clone();
     axum::serve(listener, app(hub).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
@@ -4774,4 +4791,27 @@ mod tests {
         let db_raw: String = h.db().query_row("SELECT context_json FROM capsules WHERE id='cap-v1'", [], |r| r.get(0)).unwrap();
         assert_eq!(db_raw, raw_v1);
     }
+}
+
+/// 桌面端靠这份应答判断共享中心等能力是否可用：须如实反映正在运行的程序，且不得被中间层缓存。
+#[tokio::test]
+async fn health_reports_running_program_and_is_never_cached() {
+    let dir = std::env::temp_dir().join(format!("dp-hub-health-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = Hub::open(&dir.join("hub.db")).unwrap();
+    let v = health(State(hub.clone())).await.unwrap().0;
+    assert_eq!(v["schema"], upgrade::VERSION);
+    assert!(v["features"].as_array().unwrap().contains(&json!("store")));
+    assert!(v.as_object().unwrap().contains_key("commit"), "升级脚本据此区分新旧程序");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app(hub)).await.unwrap() });
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /api/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).await.unwrap();
+    assert!(text.to_lowercase().contains("cache-control: no-store"), "{text}");
+    server.abort();
+    std::fs::remove_dir_all(&dir).ok();
 }

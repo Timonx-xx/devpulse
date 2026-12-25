@@ -36,7 +36,12 @@ curl -s http://127.0.0.1:7878/api/health
 
 正常返回示例（首次部署 `initialized` 为 `false`）：
 ```json
-{"initialized":false,"ok":true,"service":"devpulse-hub","version":"0.1.0"}
+{"commit":null,"features":["owner","audit","store"],"initialized":false,"ok":true,"schema":6,"service":"devpulse-hub","version":"0.2.0"}
+```
+
+`healthy` 只说明有程序在运行，不说明是哪一版。`commit` 是构建当前程序的源码提交，应与部署目录的 `git rev-parse HEAD` 一致；没有这个字段说明运行的仍是旧程序。更新脚本会自动传入并核对，手动升级请执行：
+```bash
+git pull && DEVPULSE_BUILD_COMMIT=$(git rev-parse HEAD) docker compose up -d --build
 ```
 
 ### 1.3 常用自定义项
@@ -241,6 +246,7 @@ git checkout -B main origin/main
 | 桌面端提示「无法连接团队中心」 | 确认服务器防火墙已放行 `7878` 端口，并在宿主机 `curl http://127.0.0.1:7878/api/health` 验证 |
 | 登录连续失败后提示 429 | 同一用户名 60 秒固定窗口内最多允许失败 5 次，等待窗口结束即可重试 |
 | 成员被误停用 | 管理员在 **团队 → 通讯录** 点击该成员行的 **启用**，成员重新登录即可 |
+| 共享中心提示程序缺少能力，但更新面板显示已是最新 | 代码更新了但容器没有重建。按 1.2 执行重建命令，再确认 `/api/health` 的 `features` 含 `store` |
 | 全部管理员忘记密码 | 在宿主机备份 `hub.db` 后如需重置，清空 `/data/hub.db*` 重启容器再重新初始化 |
 
 ## 桌面与 Hub 升级顺序
