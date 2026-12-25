@@ -73,6 +73,8 @@ pub struct FeishuSyncReport {
     pub fetched_items: usize,
     pub new_items: usize,
     pub changed_items: usize,
+    /// 已从飞书删除、本次收起的条目数
+    pub closed_items: usize,
     pub new_mentions: Vec<FeishuItem>,
     pub kb_synced: bool,
     pub kb_path: Option<String>,
@@ -530,6 +532,10 @@ impl FeishuService {
             .map_err(|e| e.to_string())
     }
 
+    pub fn mention_sources(&self) -> Result<Vec<FeishuMentionSource>, String> {
+        self.lock_store().feishu_mention_sources().map_err(|e| e.to_string())
+    }
+
     pub fn open_mention_count(&self) -> Result<i64, String> {
         self.lock_store().count_open_feishu_mentions().map_err(|e| e.to_string())
     }
@@ -636,7 +642,9 @@ impl FeishuService {
             FeishuDocType::Wiki => "docx",
         };
         let mut warnings = Vec::new();
+        let mut scope = FeishuFetchedScope { comments: true, ..Default::default() };
         let raw_comments = self.fetch_comments(&cfg.api_base, &token, &effective_token, file_type).await.unwrap_or_else(|e| {
+            scope.comments = false;
             warnings.push(format!("评论同步不完整：{}", self.vault.redact(&e)));
             Vec::new()
         });
@@ -680,6 +688,7 @@ impl FeishuService {
                         &ft.records,
                     );
                     total_records += bit_items.len();
+                    scope.table_ids.push(ft.table_id.clone());
                     sub_meta.push(FeishuSubTable {
                         table_id: ft.table_id,
                         name: ft.name.clone(),
@@ -715,6 +724,7 @@ impl FeishuService {
                     &blocks,
                 );
                 extracted_items.append(&mut doc_items);
+                scope.body = true;
                 markdown_body = md;
             }
             FeishuDocType::Sheet => {
@@ -738,6 +748,7 @@ impl FeishuService {
                         &user_names,
                         &sh.values,
                     );
+                    scope.table_ids.push(sh.sheet_id.clone());
                     sub_meta.push(FeishuSubTable {
                         table_id: sh.sheet_id,
                         name: sh.title.clone(),
@@ -776,22 +787,25 @@ impl FeishuService {
         let mut new_items = 0usize;
         let mut changed_items = 0usize;
         let mut new_mentions = Vec::new();
+        let closed_items;
         {
             let mut s = self.lock_store();
+            let seen: HashSet<_> = extracted_items.iter().map(|i| (i.source_kind, i.external_id.clone())).collect();
             for item in extracted_items {
                 let outcome = s.upsert_feishu_item(item).map_err(|e| e.to_string())?;
                 if outcome.is_new {
                     new_items += 1;
-                    if outcome.item.mentioned_me {
+                    if outcome.item.mentioned_me && !outcome.item.source_closed {
                         new_mentions.push(outcome.item);
                     }
                 } else if outcome.content_changed {
                     changed_items += 1;
-                    if outcome.item.mentioned_me {
+                    if outcome.item.mentioned_me && !outcome.item.source_closed {
                         new_mentions.push(outcome.item);
                     }
                 }
             }
+            closed_items = s.close_missing_feishu_items(&binding.id, &scope, &seen).map_err(|e| e.to_string())?;
         }
 
         // 5. 按需同步进项目知识库（已绑本地仓写入 `<repo>/docs/feishu/*.md`；免仓库项目写入 `<data_dir>/project-kb/<project_id>/docs/feishu/*.md`）
@@ -834,6 +848,7 @@ impl FeishuService {
             fetched_items,
             new_items,
             changed_items,
+            closed_items,
             new_mentions,
             kb_synced,
             kb_path,
@@ -2339,6 +2354,21 @@ mod tests {
 
         let bug = items.iter().find(|i| i.table_id.as_deref() == Some("tblMock1")).unwrap();
         assert!(bug.mentioned_me);
+
+        // 飞书里已删除的记录和评论，下次完整同步后不再计入待处理
+        assert_eq!(svc.open_mention_count().unwrap(), 2);
+        for src in [bug, comment] {
+            store.lock().unwrap().upsert_feishu_item(UpsertFeishuItem {
+                binding_id: src.binding_id.clone(), project_id: src.project_id.clone(), table_id: src.table_id.clone(),
+                table_name: src.table_name.clone(), source_kind: src.source_kind, external_id: format!("{}-gone", src.external_id),
+                item_type: src.item_type, title: "已删除".into(), content: String::new(), author_name: None, author_open_id: None,
+                mentioned_me: true, source_closed: false, source_url: src.source_url.clone(), revision_hash: "x".into(),
+                raw_meta: None, source_updated_at: 1,
+            }).unwrap();
+        }
+        assert_eq!(svc.open_mention_count().unwrap(), 4);
+        assert_eq!(svc.sync_binding(&binding.id).await.unwrap().closed_items, 2);
+        assert_eq!(svc.open_mention_count().unwrap(), 2);
         let draft = svc.prepare_task_draft(&bug.id).unwrap();
         assert_eq!(draft.title, "[Bug] 支付页偶现重复扣款");
         assert!(draft.prompt.contains("所属子表：buglist 二期"));

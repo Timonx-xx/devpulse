@@ -370,4 +370,21 @@ ALTER TABLE turn_usage ADD COLUMN context_window INTEGER;
     "ALTER TABLE projects ADD COLUMN hub_slug TEXT;",
     // 0014 —— 作业登记（命令 / 子智能体的启动、结果、退出码与输出），仅本机使用
     super::jobs::SCHEMA,
+    // 0015 —— 飞书源头已完成 / 已解决 / 已删除的条目不再算待处理；按已存的状态与解决标记补齐存量
+    r#"
+ALTER TABLE feishu_items ADD COLUMN source_closed INTEGER NOT NULL DEFAULT 0;
+UPDATE feishu_items SET source_closed=1
+WHERE json_valid(raw_meta) AND (
+  COALESCE(json_extract(raw_meta,'$.solved'),0)=1
+  OR COALESCE(json_extract(raw_meta,'$.done'),0)=1
+  OR (source_kind='record' AND EXISTS (
+    SELECT 1 FROM (
+      SELECT '已解决' AS k UNION ALL SELECT '已关闭' UNION ALL SELECT '已完成' UNION ALL SELECT '已修复'
+      UNION ALL SELECT '已上线' UNION ALL SELECT '已发布' UNION ALL SELECT '已验证' UNION ALL SELECT '已验收'
+      UNION ALL SELECT '已取消' UNION ALL SELECT '已拒绝' UNION ALL SELECT '无需处理' UNION ALL SELECT '作废'
+    ) WHERE instr(COALESCE(json_extract(raw_meta,'$.status'),''),k)>0)
+    OR lower(trim(COALESCE(json_extract(raw_meta,'$.status'),''))) IN
+      ('done','closed','resolved','fixed','completed','cancelled','canceled','rejected','wontfix','duplicate'))
+);
+"#,
 ];

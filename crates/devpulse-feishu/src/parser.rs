@@ -42,7 +42,9 @@ pub fn infer_subtable_kind(table_name: &str, fallback: FeishuDocKind) -> FeishuD
 /// 判断飞书多维表条目的状态值是否属于“已完结/已关闭”（同步时自动收敛下架待认领池）。
 pub fn is_closed_feishu_status(raw: &str) -> bool {
     let low = raw.trim().to_lowercase();
-    if low.is_empty() {
+    if low.is_empty()
+        || ["unresolved", "undone", "incomplete", "not ", "未全部", "部分"].iter().any(|k| low.contains(k))
+    {
         return false;
     }
     [
@@ -296,10 +298,11 @@ pub fn parse_comments(
             binding_id: binding.id.clone(),
             project_id: binding.project_id.clone(),
             table_id: None,
-            table_name: Some("文档评论".into()),
+            table_name: Some(COMMENTS_GROUP.into()),
             source_kind,
             external_id: comment_id.to_string(),
             item_type,
+            source_closed: solved,
             title: if title.is_empty() { "飞书文档评论".into() } else { title },
             content,
             author_name,
@@ -727,6 +730,7 @@ pub fn parse_bitable_records(
             author_name: (!assignee_v.is_empty()).then_some(assignee_v).or_else(|| (!reporter_v.is_empty()).then_some(reporter_v)),
             author_open_id: assignee_open_ids.first().cloned(),
             mentioned_me,
+            source_closed: is_closed_feishu_status(&status_v),
             source_url,
             revision_hash: rev,
             raw_meta: (!meta.is_empty()).then_some(Value::Object(meta)),
@@ -856,7 +860,7 @@ pub fn parse_docx_blocks(
                 binding_id: binding.id.clone(),
                 project_id: binding.project_id.clone(),
                 table_id: None,
-                table_name: Some("文档正文".into()),
+                table_name: Some(BODY_GROUP.into()),
                 source_kind,
                 external_id: bid.to_string(),
                 item_type,
@@ -865,6 +869,7 @@ pub fn parse_docx_blocks(
                 author_name: None,
                 author_open_id: None,
                 mentioned_me,
+                source_closed: todo_done,
                 source_url,
                 revision_hash: rev,
                 raw_meta: Some(Value::Object(meta)),
@@ -1475,7 +1480,7 @@ pub fn parse_hub_comments(
             title: if title.is_empty() { "飞书文档评论 @提及".into() } else { title },
             body,
             table_id: None,
-            table_name: Some("文档评论".into()),
+            table_name: Some(COMMENTS_GROUP.into()),
             record_id: None,
             assignee_open_ids: mentioned_open_ids,
             assignee_name,

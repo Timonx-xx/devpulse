@@ -171,6 +171,9 @@ pub struct FeishuItem {
     pub author_open_id: Option<String>,
     pub mentioned_me: bool,
     pub status: FeishuItemStatus,
+    /// 飞书源头已完成 / 已解决 / 已删除；不计入待处理，源头重新打开后自动恢复。
+    #[serde(default)]
+    pub source_closed: bool,
     pub source_url: String,
     pub revision_hash: String,
     pub linked_task_id: Option<String>,
@@ -197,11 +200,36 @@ pub struct UpsertFeishuItem {
     pub author_name: Option<String>,
     pub author_open_id: Option<String>,
     pub mentioned_me: bool,
+    /// 飞书源头已完成 / 已解决。
+    #[serde(default)]
+    pub source_closed: bool,
     pub source_url: String,
     pub revision_hash: String,
     pub raw_meta: Option<Value>,
     pub source_updated_at: i64,
 }
+
+/// 待处理的 @我 / 指派给我条目来源，按绑定文档汇总，供导航提示与跳转使用。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeishuMentionSource {
+    pub project_id: String,
+    pub project_name: String,
+    pub binding_id: String,
+    pub title: String,
+    pub count: i64,
+}
+
+/// 一次同步中已完整拉取的范围：只有完整拉取过的范围才能据此判定条目已从飞书删除。
+#[derive(Debug, Clone, Default)]
+pub struct FeishuFetchedScope {
+    pub comments: bool,
+    pub body: bool,
+    pub table_ids: Vec<String>,
+}
+
+/// 文档评论与正文条目的分组名（写入 `table_name`）。
+pub const COMMENTS_GROUP: &str = "文档评论";
+pub const BODY_GROUP: &str = "文档正文";
 
 /// 单条 upsert 结果（用于判定是否发送新增或变更通知）。
 #[derive(Debug, Clone, PartialEq)]
@@ -600,6 +628,7 @@ mod tests {
             author_open_id: Some("ou_1".into()),
             mentioned_me: true,
             status: FeishuItemStatus::Open,
+            source_closed: false,
             source_url: url.clone(),
             revision_hash: "h1".into(),
             linked_task_id: None,

@@ -1409,9 +1409,13 @@ export interface FeishuItem {
   source_kind: FeishuItemSource; external_id: string;
   item_type: FeishuItemType; title: string; content: string;
   author_name: string | null; author_open_id: string | null; mentioned_me: boolean;
+  /** 飞书源头已完成 / 已解决 / 已删除，不算待处理 */
+  source_closed?: boolean;
   status: FeishuItemStatus; source_url: string; revision_hash: string; linked_task_id: string | null;
   raw_meta: Record<string, any> | null; source_updated_at: number; first_seen_at: number; updated_at: number;
 }
+/** 待处理的 @我 / 指派给我条目来源，按文档汇总。 */
+export interface FeishuMentionSource { project_id: string; project_name: string; binding_id: string; title: string; count: number }
 export interface FeishuSyncReport {
   binding: FeishuBinding; fetched_items: number; new_items: number; changed_items: number;
   new_mentions: FeishuItem[]; kb_synced: boolean; kb_path: string | null;
@@ -2118,7 +2122,7 @@ export const api = {
   feishuPrepareTaskDraft: (itemId: string) => invoke<FeishuTaskDraft>("feishu_prepare_task_draft", { itemId }),
   feishuSetItemStatus: (id: string, status: FeishuItemStatus, linkedTaskId?: string | null) =>
     invoke<FeishuItem>("feishu_set_item_status", { id, status, linkedTaskId: linkedTaskId ?? null }),
-  feishuMentionCount: () => invoke<number>("feishu_mention_count"),
+  feishuMentionSources: () => invoke<FeishuMentionSource[]>("feishu_mention_sources"),
   feishuBotConfig: () => invoke<FeishuBotConfigView>("feishu_bot_config"),
   feishuBotSaveConfig: (req: {
     enabled?: boolean | null;

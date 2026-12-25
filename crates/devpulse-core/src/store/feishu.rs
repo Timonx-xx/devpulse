@@ -1,5 +1,7 @@
 //! 飞书文档绑定与条目 SQLite 存储实现（本机表，不进 change_log、不存密钥明文）。
 
+use std::collections::HashSet;
+
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::feishu::*;
@@ -12,7 +14,7 @@ const BINDING_SELECT: &str = "SELECT id,project_id,doc_url,doc_type,doc_token,ta
 
 const ITEM_SELECT: &str = "SELECT id,binding_id,project_id,table_id,table_name,source_kind,external_id,item_type,title,content,
   author_name,author_open_id,mentioned_me,status,source_url,revision_hash,linked_task_id,raw_meta,
-  source_updated_at,first_seen_at,updated_at
+  source_updated_at,first_seen_at,updated_at,source_closed
   FROM feishu_items";
 
 fn bad_col(col: usize, v: String) -> rusqlite::Error {
@@ -83,6 +85,7 @@ fn item_from_row(r: &Row) -> rusqlite::Result<FeishuItem> {
         source_updated_at: r.get(18)?,
         first_seen_at: r.get(19)?,
         updated_at: r.get(20)?,
+        source_closed: r.get::<_, i64>(21)? != 0,
     })
 }
 
@@ -173,7 +176,7 @@ impl Store {
                 }
             }
             None => {
-                let mut st = self.conn.prepare(&format!("{BINDING_SELECT} ORDER BY updated_at DESC"))?;
+                let mut st = self.conn.prepare(&format!("{BINDING_SELECT} WHERE project_id IN (SELECT id FROM projects WHERE deleted_at IS NULL) ORDER BY updated_at DESC"))?;
                 for row in st.query_map([], binding_from_row)? {
                     out.push(row?);
                 }
@@ -249,12 +252,12 @@ impl Store {
     pub fn upsert_feishu_item(&mut self, input: UpsertFeishuItem) -> Result<UpsertItemOutcome> {
         let now = now_ms();
         let raw_meta = input.raw_meta.as_ref().and_then(|v| serde_json::to_string(v).ok());
-        let mut existing: Option<(String, String, String)> = self
+        let mut existing: Option<(String, String, String, bool)> = self
             .conn
             .query_row(
-                "SELECT id, revision_hash, status FROM feishu_items WHERE binding_id=?1 AND source_kind=?2 AND external_id=?3",
+                "SELECT id, revision_hash, status, source_closed FROM feishu_items WHERE binding_id=?1 AND source_kind=?2 AND external_id=?3",
                 params![input.binding_id, input.source_kind.as_str(), input.external_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
             )
             .optional()?;
 
@@ -262,12 +265,12 @@ impl Store {
         if existing.is_none()
             && input.source_kind == FeishuItemSource::Record
             && let Some((_, legacy_rec_id)) = input.external_id.rsplit_once(':')
-            && let Some((lid, lhash, lstatus)) = self
+            && let Some((lid, lhash, lstatus, lclosed)) = self
                 .conn
                 .query_row(
-                    "SELECT id, revision_hash, status FROM feishu_items WHERE binding_id=?1 AND source_kind='record' AND external_id=?2 AND table_id IS NULL",
+                    "SELECT id, revision_hash, status, source_closed FROM feishu_items WHERE binding_id=?1 AND source_kind='record' AND external_id=?2 AND table_id IS NULL",
                     params![input.binding_id, legacy_rec_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
                 )
                 .optional()?
         {
@@ -275,17 +278,17 @@ impl Store {
                 "UPDATE feishu_items SET external_id=?1 WHERE id=?2",
                 params![input.external_id, lid],
             )?;
-            existing = Some((lid, lhash, lstatus));
+            existing = Some((lid, lhash, lstatus, lclosed));
         }
 
-        if let Some((id, old_hash, old_status)) = existing {
-            let changed = old_hash != input.revision_hash;
+        if let Some((id, old_hash, old_status, old_closed)) = existing {
+            let changed = old_hash != input.revision_hash || old_closed != input.source_closed;
             if changed {
-                let next_status = if old_status == "dismissed" { "open" } else { old_status.as_str() };
+                let next_status = if old_status == "dismissed" && old_hash != input.revision_hash && !input.source_closed { "open" } else { old_status.as_str() };
                 self.conn.execute(
                     "UPDATE feishu_items SET table_id=?1,table_name=?2,item_type=?3,title=?4,content=?5,author_name=?6,author_open_id=?7,
-                     mentioned_me=?8,status=?9,source_url=?10,revision_hash=?11,raw_meta=?12,source_updated_at=?13,updated_at=?14
-                     WHERE id=?15",
+                     mentioned_me=?8,status=?9,source_url=?10,revision_hash=?11,raw_meta=?12,source_updated_at=?13,updated_at=?14,source_closed=?15
+                     WHERE id=?16",
                     params![
                         input.table_id,
                         input.table_name,
@@ -301,6 +304,7 @@ impl Store {
                         raw_meta,
                         input.source_updated_at,
                         now,
+                        i64::from(input.source_closed),
                         id,
                     ],
                 )?;
@@ -317,8 +321,8 @@ impl Store {
         self.conn.execute(
             "INSERT INTO feishu_items(id,binding_id,project_id,table_id,table_name,source_kind,external_id,item_type,title,content,
              author_name,author_open_id,mentioned_me,status,source_url,revision_hash,raw_meta,
-             source_updated_at,first_seen_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'open',?14,?15,?16,?17,?18,?18)",
+             source_updated_at,first_seen_at,updated_at,source_closed)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'open',?14,?15,?16,?17,?18,?18,?19)",
             params![
                 id,
                 input.binding_id,
@@ -338,6 +342,7 @@ impl Store {
                 raw_meta,
                 input.source_updated_at,
                 now,
+                i64::from(input.source_closed),
             ],
         )?;
         let item = self.get_feishu_item(&id)?;
@@ -393,12 +398,65 @@ impl Store {
         self.get_feishu_item(id)
     }
 
+    /// 完整拉取后仍未出现的条目视为已从飞书删除，标记为源头已关闭（不删除本机记录，重新出现会自动恢复）。
+    /// 未完整拉取的范围一律不动，避免断网或限流误清。
+    pub fn close_missing_feishu_items(
+        &mut self,
+        binding_id: &str,
+        scope: &FeishuFetchedScope,
+        seen: &HashSet<(FeishuItemSource, String)>,
+    ) -> Result<usize> {
+        let stale: Vec<String> = {
+            let mut st = self.conn.prepare(&format!("{ITEM_SELECT} WHERE binding_id=?1 AND source_closed=0"))?;
+            let rows = st.query_map([binding_id], item_from_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let it = row?;
+                let fetched = match (it.source_kind, it.table_name.as_deref()) {
+                    (FeishuItemSource::Record, _) => it.table_id.as_ref().is_some_and(|t| scope.table_ids.contains(t)),
+                    (FeishuItemSource::Comment, _) | (FeishuItemSource::Mention, Some(COMMENTS_GROUP)) => scope.comments,
+                    (FeishuItemSource::Section, _) | (FeishuItemSource::Mention, Some(BODY_GROUP)) => scope.body,
+                    // 旧版条目没有分组名，分不清来自评论还是正文
+                    (FeishuItemSource::Mention, _) => scope.comments && scope.body,
+                };
+                if fetched && !seen.contains(&(it.source_kind, it.external_id)) {
+                    out.push(it.id);
+                }
+            }
+            out
+        };
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        for id in &stale {
+            tx.execute("UPDATE feishu_items SET source_closed=1, updated_at=?1 WHERE id=?2", params![now, id])?;
+        }
+        tx.commit()?;
+        Ok(stale.len())
+    }
+
+    /// 待处理的 @我 / 指派给我条目，按绑定文档汇总。口径：待处理、源头未关闭、项目未移除。
+    pub fn feishu_mention_sources(&self) -> Result<Vec<FeishuMentionSource>> {
+        let mut st = self.conn.prepare(
+            "SELECT p.id,p.name,b.id,b.title,COUNT(*) FROM feishu_items i
+             JOIN feishu_bindings b ON b.id=i.binding_id
+             JOIN projects p ON p.id=i.project_id AND p.deleted_at IS NULL
+             WHERE i.status='open' AND i.mentioned_me=1 AND i.source_closed=0
+             GROUP BY p.id,b.id ORDER BY COUNT(*) DESC,b.title,b.id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(FeishuMentionSource {
+                project_id: r.get(0)?,
+                project_name: r.get(1)?,
+                binding_id: r.get(2)?,
+                title: r.get(3)?,
+                count: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn count_open_feishu_mentions(&self) -> Result<i64> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM feishu_items WHERE status='open' AND mentioned_me=1",
-            [],
-            |r| r.get(0),
-        )?)
+        Ok(self.feishu_mention_sources()?.iter().map(|s| s.count).sum())
     }
 }
 
@@ -455,6 +513,7 @@ mod tests {
                 author_name: Some("李四".into()),
                 author_open_id: Some("ou_abc".into()),
                 mentioned_me: true,
+                source_closed: false,
                 source_url: "https://acme.feishu.cn/base/App12345?table=tbl01&record=rec_1".into(),
                 revision_hash: "h1".into(),
                 raw_meta: Some(json!({"priority": "P1"})),
@@ -480,6 +539,7 @@ mod tests {
                 author_name: Some("李四".into()),
                 author_open_id: Some("ou_abc".into()),
                 mentioned_me: true,
+                source_closed: false,
                 source_url: "https://acme.feishu.cn/base/App12345?table=tbl01&record=rec_1".into(),
                 revision_hash: "h1".into(),
                 raw_meta: Some(json!({"priority": "P1"})),
@@ -504,6 +564,7 @@ mod tests {
                 author_name: Some("李四".into()),
                 author_open_id: Some("ou_abc".into()),
                 mentioned_me: true,
+                source_closed: false,
                 source_url: "https://acme.feishu.cn/base/App12345?table=tbl01&record=rec_1".into(),
                 revision_hash: "h2".into(),
                 raw_meta: Some(json!({"priority": "P0"})),
@@ -531,5 +592,98 @@ mod tests {
         // 删除绑定级联清理条目
         s.remove_feishu_binding(&b.id).unwrap();
         assert!(s.list_feishu_items(Some(&p.project.id), None).unwrap().is_empty());
+    }
+
+    fn rec(b: &FeishuBinding, id: &str, closed: bool) -> UpsertFeishuItem {
+        UpsertFeishuItem {
+            binding_id: b.id.clone(),
+            project_id: b.project_id.clone(),
+            table_id: Some("t1".into()),
+            table_name: Some("缺陷".into()),
+            source_kind: FeishuItemSource::Record,
+            external_id: format!("t1:{id}"),
+            item_type: FeishuItemType::Bug,
+            title: id.into(),
+            content: String::new(),
+            author_name: None,
+            author_open_id: None,
+            mentioned_me: true,
+            source_closed: closed,
+            source_url: "https://acme.feishu.cn/base/App1".into(),
+            revision_hash: format!("{id}-{closed}"),
+            raw_meta: None,
+            source_updated_at: 1,
+        }
+    }
+
+    fn bind(s: &mut Store, pid: &str, app: &str) -> FeishuBinding {
+        s.add_feishu_binding(NewFeishuBinding {
+            project_id: pid.into(),
+            doc_url: format!("https://acme.feishu.cn/base/{app}?table=t1"),
+            kind: FeishuDocKind::Buglist,
+            title: Some(app.into()),
+            sync_to_kb: false,
+            poll_enabled: true,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn mention_count_excludes_closed_deleted_and_removed_projects() {
+        let mut s = Store::open_in_memory().unwrap();
+        let p = s.add_project("甲", "/tmp/feishu-a", None).unwrap().project.id;
+        let q = s.add_project("乙", "/tmp/feishu-b", None).unwrap().project.id;
+        let (b, other) = (bind(&mut s, &p, "App1"), bind(&mut s, &q, "App2"));
+
+        // 首次同步带入的历史已完成条目不计
+        s.upsert_feishu_item(rec(&b, "done", true)).unwrap();
+        assert_eq!(s.count_open_feishu_mentions().unwrap(), 0);
+
+        let open = s.upsert_feishu_item(rec(&b, "open", false)).unwrap().item;
+        s.upsert_feishu_item(rec(&b, "gone", false)).unwrap();
+        s.upsert_feishu_item(rec(&other, "x", false)).unwrap();
+        let src = s.feishu_mention_sources().unwrap();
+        assert_eq!(src.iter().map(|x| (x.project_name.as_str(), x.count)).collect::<Vec<_>>(), [("甲", 2), ("乙", 1)]);
+
+        // 没有完整拉取时不动；完整拉取后收起已删除的条目，重新出现则恢复
+        let seen = HashSet::from([(FeishuItemSource::Record, "t1:open".to_string()), (FeishuItemSource::Record, "t1:done".to_string())]);
+        assert_eq!(s.close_missing_feishu_items(&b.id, &FeishuFetchedScope { comments: true, body: true, table_ids: vec!["t2".into()] }, &seen).unwrap(), 0);
+        let full = FeishuFetchedScope { table_ids: vec!["t1".into()], ..Default::default() };
+        assert_eq!(s.close_missing_feishu_items(&b.id, &full, &seen).unwrap(), 1);
+        assert_eq!(s.count_open_feishu_mentions().unwrap(), 2);
+        assert!(s.upsert_feishu_item(rec(&b, "gone", false)).unwrap().content_changed);
+        assert_eq!(s.count_open_feishu_mentions().unwrap(), 3);
+        s.close_missing_feishu_items(&b.id, &full, &seen).unwrap();
+
+        // 源头标为完成后清零；忽略过的条目不会因源头关闭而重新变回待处理
+        s.upsert_feishu_item(rec(&b, "open", true)).unwrap();
+        assert_eq!(s.feishu_mention_sources().unwrap().len(), 1);
+        s.set_feishu_item_status(&open.id, FeishuItemStatus::Dismissed, None).unwrap();
+        s.upsert_feishu_item(UpsertFeishuItem { revision_hash: "again".into(), ..rec(&b, "open", true) }).unwrap();
+        assert_eq!(s.get_feishu_item(&open.id).unwrap().status, FeishuItemStatus::Dismissed);
+
+        // 移除项目后不再计数，也不再轮询
+        s.remove_project(&q).unwrap();
+        assert_eq!(s.count_open_feishu_mentions().unwrap(), 0);
+        assert_eq!(s.list_feishu_bindings(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_closes_existing_finished_items() {
+        let mut s = Store::open_in_memory().unwrap();
+        let p = s.add_project("甲", "/tmp/feishu-m", None).unwrap().project.id;
+        let b = bind(&mut s, &p, "App1");
+        for (id, meta) in [
+            ("a", json!({"status": "已完成"})), ("b", json!({"solved": true})), ("c", json!({"done": true})), ("d", json!({"status": "Closed"})),
+            ("e", json!({"status": "待修复"})), ("f", json!({"solved": false})), ("g", json!({"status": "unresolved"})),
+        ] {
+            s.upsert_feishu_item(UpsertFeishuItem { raw_meta: Some(meta), ..rec(&b, id, false) }).unwrap();
+        }
+        s.upsert_feishu_item(rec(&b, "h", false)).unwrap();
+        s.conn.execute_batch("ALTER TABLE feishu_items DROP COLUMN source_closed").unwrap();
+        s.conn.execute_batch(crate::store::migrations::MIGRATIONS[14]).unwrap();
+        let mut open: Vec<_> = s.list_feishu_items(None, None).unwrap().into_iter().filter(|i| !i.source_closed).map(|i| i.title).collect();
+        open.sort();
+        assert_eq!(open, ["e", "f", "g", "h"]);
     }
 }

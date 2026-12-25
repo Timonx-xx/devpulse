@@ -50,7 +50,7 @@ const { mockApi, mockState, mockToast } = vi.hoisted(() => {
     pendingApprovals: new Set(),
     toasts: [],
     engineMessage: null,
-    feishuMentions: 0,
+    feishuMentions: [],
     updateCheck: null,
     updateChecking: false,
     updateError: null,

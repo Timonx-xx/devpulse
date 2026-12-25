@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
 import { displayVersion } from "./version";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 
@@ -17,9 +17,9 @@ export type View =
   | { kind: "overview" }
   | { kind: "git"; projectId?: string }
   | { kind: "docs"; projectId?: string; path?: string }
-  | { kind: "capsules" }
-  | { kind: "feishu"; projectId?: string }
-  | { kind: "team"; connect?: boolean }
+  | { kind: "capsules"; hubId?: string; localId?: string; at?: number }
+  | { kind: "feishu"; projectId?: string; /** 打开时定位到待处理的 @我；itemId 指定单条 */ mentions?: boolean; itemId?: string; at?: number }
+  | { kind: "team"; connect?: boolean; storeItem?: string; at?: number }
   | { kind: "settings"; pane?: string };
 
 export interface Live {
@@ -58,7 +58,8 @@ interface State {
   pendingApprovals: Set<string>;
   toasts: Toast[];
   engineMessage: string | null;
-  feishuMentions: number;
+  /** 待处理的飞书 @我 / 指派给我，按文档汇总（全部空间） */
+  feishuMentions: FeishuMentionSource[];
   updateCheck: UpdateCheckResult | null;
   updateChecking: boolean;
   updateError: string | null;
@@ -109,7 +110,7 @@ let state: State = {
   pendingApprovals: new Set(),
   toasts: [],
   engineMessage: null,
-  feishuMentions: 0,
+  feishuMentions: [],
   updateCheck: null,
   updateChecking: false,
   updateError: null,
@@ -260,7 +261,7 @@ export const actions = {
       loadDevices(),
       api.getSettings().then((settings) => set({ settings })).catch(() => {}),
       api.agentsList().then((agents) => set({ agents })).catch(() => {}),
-      api.feishuMentionCount().then((feishuMentions) => set({ feishuMentions })).catch(() => {}),
+      actions.refreshFeishuMentions(),
     ]);
   },
   async refreshSpaces() {
@@ -433,7 +434,7 @@ export const actions = {
     }
   },
   async refreshFeishuMentions() {
-    try { set({ feishuMentions: await api.feishuMentionCount() }); } catch { /* 静默 */ }
+    try { const list = await api.feishuMentionSources(); set({ feishuMentions: Array.isArray(list) ? list : [] }); } catch { /* 静默 */ }
   },
   setUpdateProgress(updateProgress: UpdateProgress | null) {
     set({ updateProgress });

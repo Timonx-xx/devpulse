@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -29,6 +29,10 @@ const ITEM_TYPE_LABEL: Record<FeishuItemType, string> = { bug: "Bug", requiremen
 const COMMENTS_KEY = "__comments__";
 const BODY_KEY = "__body__";
 
+/** 列表分组：飞书源头已完成 / 已解决 / 已删除的单独归为「已完结」，不算待处理。 */
+type ItemView = FeishuItemStatus | "closed";
+const itemView = (it: FeishuItem): ItemView => (it.status === "open" && it.source_closed ? "closed" : it.status);
+
 function itemTableKey(it: FeishuItem): string {
   if (it.table_id) return it.table_id;
   if (it.source_kind === "comment" || it.source_kind === "mention" && it.table_name === "文档评论") return COMMENTS_KEY;
@@ -45,7 +49,7 @@ const NAV = { min: 220, max: 560, def: 296 };
 /** 与 styles.css 中 --kb-nav 的百分比上限一致。 */
 const navLimit = (el: HTMLElement) => el.clientWidth * 0.4;
 
-export function FeishuPage({ initialProject }: { initialProject?: string }) {
+export function FeishuPage({ initialProject, mentions, itemId }: { initialProject?: string; mentions?: boolean; itemId?: string }) {
   const activeTeam = useStore(activeTeamOf);
   const projects = useStore(scopedProjectsOf);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.feishuProject") ?? "");
@@ -57,8 +61,8 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   const [items, setItems] = useState<FeishuItem[]>([]);
   const [selBinding, setSelBinding] = useState<string>("");
   const [selTable, setSelTable] = useState<string>("");
-  const [typeFilter, setTypeFilter] = useState<"all" | "mention" | "bug" | "requirement" | "comment">("all");
-  const [statusFilter, setStatusFilter] = useState<FeishuItemStatus>("open");
+  const [typeFilter, setTypeFilter] = useState<"all" | "mention" | "bug" | "requirement" | "comment">(mentions ? "mention" : "all");
+  const [statusFilter, setStatusFilter] = useState<ItemView>("open");
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [syncingId, setSyncingId] = useState<string | null>(null);
@@ -68,6 +72,18 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   useEffect(() => {
     setPid((cur) => validProjectId(projects, cur));
   }, [projects, pid]);
+
+  const spotted = useRef(false);
+  const spotlight = (el: HTMLElement | null) => {
+    if (!el || spotted.current) return;
+    spotted.current = true;
+    el.scrollIntoView?.({ block: "center" });
+  };
+  // 指定了单条时切到它所在的分组
+  useEffect(() => {
+    const it = itemId && !spotted.current ? items.find((i) => i.id === itemId) : undefined;
+    if (it) { setStatusFilter(itemView(it)); if (!it.mentioned_me) setTypeFilter("all"); }
+  }, [items, itemId]);
 
   const load = async (targetPid = pid) => {
     try {
@@ -110,7 +126,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
   const scopeItems = useMemo(() => {
     return items.filter((it) => {
       if (selBinding && it.binding_id !== selBinding) return false;
-      if (it.status !== statusFilter) return false;
+      if (itemView(it) !== statusFilter) return false;
       return true;
     });
   }, [items, selBinding, statusFilter]);
@@ -237,8 +253,8 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
     [tableScopedItems],
   );
 
-  const totalOpenAll = useMemo(() => items.filter((i) => i.status === "open").length, [items]);
-  const totalMentionsAll = useMemo(() => items.filter((i) => i.status === "open" && i.mentioned_me).length, [items]);
+  const totalOpenAll = useMemo(() => items.filter((i) => itemView(i) === "open").length, [items]);
+  const totalMentionsAll = useMemo(() => items.filter((i) => itemView(i) === "open" && i.mentioned_me).length, [items]);
 
   const selectScope = (bindingId: string, tableKey = "") => {
     setSelBinding(bindingId);
@@ -419,7 +435,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
               ) : (
                 bindings.map((b) => {
                   const isDocSelected = selBinding === b.id && !selTable;
-                  const bOpen = items.filter((i) => i.binding_id === b.id && i.status === "open");
+                  const bOpen = items.filter((i) => i.binding_id === b.id && itemView(i) === "open");
                   const bMentions = bOpen.filter((i) => i.mentioned_me).length;
                   const commentOpen = bOpen.filter((i) => itemTableKey(i) === COMMENTS_KEY);
                   return (
@@ -551,7 +567,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
                 ))}
               </div>
               <div className="seg" role="group" aria-label="处理状态">
-                {([["open", "待处理"], ["converted", "已转任务"], ["dismissed", "已忽略"]] as const).map(([st, label]) => (
+                {([["open", "待处理"], ["converted", "已转任务"], ["dismissed", "已忽略"], ["closed", "飞书已完结"]] as const).map(([st, label]) => (
                   <button key={st} className={statusFilter === st ? "on" : ""} onClick={() => setStatusFilter(st)}>{label}</button>
                 ))}
               </div>
@@ -612,7 +628,7 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
                             const subLabel = itemTableLabel(it);
 
                             return (
-                              <article key={it.id} className={"feishu-item-card" + (it.mentioned_me ? " mention" : "")}>
+                              <article key={it.id} ref={it.id === itemId ? spotlight : undefined} className={"feishu-item-card" + (it.mentioned_me ? " mention" : "") + (it.id === itemId ? " spot" : "")}>
                                 <header className="feishu-item-h">
                                   <span className="pill feishu-table-pill" title="所属子表">{subLabel}</span>
                                   <span className={"pill feishu-type-" + it.item_type}>{ITEM_TYPE_LABEL[it.item_type]}</span>

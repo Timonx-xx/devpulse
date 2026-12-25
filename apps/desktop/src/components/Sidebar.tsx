@@ -15,6 +15,7 @@ import { HOVER_CARD_ID, TaskHoverCard, useHoverCard } from "./TaskHoverCard";
 import { Splitter } from "./Splitter";
 import { NavLight, type NavTone } from "./Status";
 import { SideToggle } from "./Toolbar";
+import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 
 type Bucket = "pinned" | "attention" | "active" | "stopped" | "done" | "archived";
@@ -72,7 +73,17 @@ export function Sidebar() {
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
-  const feishuMentions = useStore((s) => s.feishuMentions);
+  const allMentions = useStore((s) => s.feishuMentions);
+  const visibleProjects = useStore(scopedProjectsOf);
+  const mentions = useMemo(() => mentionSourcesOf(allMentions, visibleProjects), [allMentions, visibleProjects]);
+  const mentionCount = mentions.reduce((n, m) => n + m.count, 0);
+  /** 有待处理时直达所在项目的 @我 列表；当前项目就有则不切换 */
+  const openFeishu = () => {
+    if (!mentions.length) return actions.go({ kind: "feishu" });
+    const last = localStorage.getItem("dp.feishuProject");
+    const projectId = (mentions.find((m) => m.project_id === last) ?? mentions[0]).project_id;
+    actions.go({ kind: "feishu", projectId, mentions: true, at: Date.now() });
+  };
   const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at));
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
@@ -221,7 +232,19 @@ export function Sidebar() {
           {nav({ kind: "overview" }, "概览", "overview", "1", overviewLight)}
           {nav({ kind: "git" }, "代码与分支", "branch", "2")}
           {nav({ kind: "docs" }, "项目知识库", "book", "3")}
-          {nav({ kind: "feishu" }, "飞书文档", "link", "4", feishuMentions > 0 ? { tone: "attention", label: `${feishuMentions} 条飞书事项 @你 或指派给你，尚未处理` } : null)}
+          <div className="nav-row">
+            <button className={"nav" + (view.kind === "feishu" ? " sel" : "")} aria-current={view.kind === "feishu" ? "page" : undefined}
+              title={mentionCount ? `${mentionLabel(mentions)}\n点击查看待处理列表` : undefined} onClick={openFeishu}>
+              <Icon name="link" />
+              <span className="nav-l">飞书文档</span>
+              {!mentionCount && <span className="nav-k" aria-hidden="true">{hint("4")}</span>}
+            </button>
+            {mentionCount > 0 && (
+              <button className="nav-todo" title={`${mentionLabel(mentions)}\n点击查看待处理列表`} aria-label={mentionLabel(mentions)} onClick={openFeishu}>
+                <span className="dot nl-attention" aria-hidden="true" />{mentionCount > 99 ? "99+" : mentionCount}
+              </button>
+            )}
+          </div>
           {!inTeam && nav({ kind: "capsules" }, "本机快照", "relay", "5")}
           {inTeam && (
             <>

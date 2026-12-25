@@ -127,7 +127,9 @@ export default function App() {
       }
     });
     const unSync = listen("dp-sync", () => { pulse({ kind: "sync" }); return actions.onSynced().catch(() => {}); });
-    const unFeishu = listen("dp-feishu-updated", () => actions.refreshFeishuMentions());
+    const refreshMentions = () => { void actions.refreshFeishuMentions(); };
+    const unFeishu = listen("dp-feishu-updated", refreshMentions);
+    window.addEventListener("focus", refreshMentions);
     const unFeishuNotify = listen<{ title: string; body?: string }>("dp-feishu-notify", (ev) => {
       toast(ev.payload.title, ev.payload.body, "info");
     });
@@ -184,6 +186,7 @@ export default function App() {
       unTrayAction.then((f) => f());
       unSync.then((f) => f());
       unFeishu.then((f) => f());
+      window.removeEventListener("focus", refreshMentions);
       unFeishuNotify.then((f) => f());
       unUpdateProgress.then((f) => f());
       unUpdateRollback.then((f) => f());
@@ -215,7 +218,7 @@ export default function App() {
       page = <CapsulesPage />;
       break;
     case "feishu":
-      page = <FeishuPage key={view.projectId} initialProject={view.projectId} />;
+      page = <FeishuPage key={`${view.projectId}-${view.at ?? ""}`} initialProject={view.projectId} mentions={view.mentions} itemId={view.itemId} />;
       break;
     case "team":
       page = <TeamPage key={view.connect ? "connect" : "home"} connectMode={view.connect} />;

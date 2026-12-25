@@ -37,7 +37,7 @@ pub fn spawn_poll_loop(app: tauri::AppHandle, svc: Handle) {
                 let mut mentions: Vec<FeishuItem> = Vec::new();
                 for r in &reports {
                     total_new += r.new_items;
-                    total_changed += r.changed_items;
+                    total_changed += r.changed_items + r.closed_items;
                     mentions.extend(r.new_mentions.iter().cloned());
                 }
                 if total_new > 0 || total_changed > 0 || reports.iter().any(|r| r.kb_synced) {
@@ -190,8 +190,8 @@ pub fn feishu_set_item_status(
 }
 
 #[tauri::command]
-pub fn feishu_mention_count(svc: State<'_, Handle>) -> CmdResult<i64> {
-    svc.open_mention_count()
+pub fn feishu_mention_sources(svc: State<'_, Handle>) -> CmdResult<Vec<FeishuMentionSource>> {
+    svc.mention_sources()
 }
 
 // ---------------------------------------------------------------- 个人版飞书机器人本地长连接派活

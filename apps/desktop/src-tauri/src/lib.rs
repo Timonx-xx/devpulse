@@ -3515,7 +3515,7 @@ pub fn run() {
             feishu::feishu_sync_all,
             feishu::feishu_prepare_task_draft,
             feishu::feishu_set_item_status,
-            feishu::feishu_mention_count,
+            feishu::feishu_mention_sources,
             feishu::feishu_bot_config,
             feishu::feishu_bot_save_config,
             feishu::feishu_bot_qr_begin,

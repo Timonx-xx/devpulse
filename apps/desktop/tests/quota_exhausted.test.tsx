@@ -105,7 +105,7 @@ const { mockApi, mockState, mockGo, mockToast } = vi.hoisted(() => {
     pendingApprovals: new Set(),
     toasts: [],
     engineMessage: null,
-    feishuMentions: 0,
+    feishuMentions: [],
   };
   return {
     mockGo: go,

@@ -51,7 +51,7 @@ const { mockApi, mockState, mockSaveSettings, mockToast, mockConfirm } = vi.hois
     pendingApprovals: new Set(),
     toasts: [],
     engineMessage: null,
-    feishuMentions: 0,
+    feishuMentions: [],
     updateCheck: null,
     updateChecking: false,
     updateError: null,
