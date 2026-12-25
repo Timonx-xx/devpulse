@@ -1,5 +1,6 @@
 services:
   devpulse-hub:
+    image: "${DEVPULSE_HUB_IMAGE:-}"
     build:
       context: .
       dockerfile: Dockerfile

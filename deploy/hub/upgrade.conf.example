@@ -17,3 +17,6 @@ HEALTH_TRIES=60
 CARGO_NET_OFFLINE=false
 CARGO_HTTP_TIMEOUT=30
 CARGO_NET_RETRY=3
+# 可选，取消下一行注释前确认对应提交已发布。仅拉镜像，不回退到编译。
+# IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub
+PULL_TIMEOUT=300

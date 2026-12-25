@@ -197,6 +197,30 @@ sleep 15''')
         self.stub("curl", """echo '{"ok":true,"commit":null}'""")
         self.assertIn("恢复冷备", self.run_cmd("upgrade")[1]["reason"])
 
+    def test_prebuilt_image_is_checked_and_never_falls_back_to_build(self):
+        self.commit("two")
+        self.conf.write_text(self.conf.read_text() + "IMAGE_REPO=ghcr.io/test/devpulse-hub\n")
+        image = "ghcr.io/test/devpulse-hub:sha-" + self.head(self.src)
+        for mode in ("denied", "wrong", "ok"):
+            self.stub("docker", f'''echo "$@" >> "{self.root}/docker.log"
+case "$1 $2" in
+  "compose config") echo "$DEVPULSE_HUB_IMAGE" ;;
+  "pull "*) if [ "{mode}" = denied ]; then exit 1; fi ;;
+  "image inspect") if [ "{mode}" = wrong ]; then echo wrong; else echo "$DEVPULSE_BUILD_COMMIT"; fi ;;
+  "compose up") printf %s "$DEVPULSE_BUILD_COMMIT" > "{self.running}" ;;
+esac''')
+            code, out = self.run_cmd("upgrade")
+            log = (self.root / "docker.log").read_text()
+            self.assertIn("pull " + image, log)
+            self.assertNotIn("compose build", log)
+            if mode != "ok":
+                self.assertEqual(code, 1)
+                self.assertIn("未切换", out["reason"])
+                self.assertNotIn("compose up", log)
+            else:
+                self.assertEqual(out["status"], "up_to_date")
+                self.assertIn("compose up -d --no-build --pull never", log)
+
     def test_local_changes_block_upgrade_untouched(self):
         self.commit("two")
         (self.dep / "file.txt").write_text("本地改动")

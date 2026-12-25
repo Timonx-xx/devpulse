@@ -24,6 +24,8 @@ HEALTH_URL=http://127.0.0.1:7878/api/health
 HEALTH_TRIES=60
 GIT_TIMEOUT=30
 BUILD_TIMEOUT=1800
+IMAGE_REPO=
+PULL_TIMEOUT=300
 SWITCH_TIMEOUT=120
 HEARTBEAT=20
 ROLLBACK_HINT="可能已迁移数据库，不自动回滚。请查看 docker compose logs，保留故障卷，按 docs/hub-deploy.md 恢复冷备和旧镜像"
@@ -60,7 +62,7 @@ load_conf() {
       STATE_DIR) STATE_DIR="$value" ;;
       HEALTH_URL) HEALTH_URL="$value" ;;
       HEALTH_TRIES) HEALTH_TRIES="$value" ;;
-      GIT_TIMEOUT|BUILD_TIMEOUT|SWITCH_TIMEOUT|HEARTBEAT|CARGO_HTTP_TIMEOUT|CARGO_NET_RETRY|CARGO_NET_OFFLINE)
+      IMAGE_REPO|PULL_TIMEOUT|GIT_TIMEOUT|BUILD_TIMEOUT|SWITCH_TIMEOUT|HEARTBEAT|CARGO_HTTP_TIMEOUT|CARGO_NET_RETRY|CARGO_NET_OFFLINE)
         export "$key=$value" ;;
     esac
   done <"$CONF"
@@ -236,7 +238,7 @@ run_stage() {
 
 cmd_upgrade() {
   local n
-  for n in "$GIT_TIMEOUT" "$BUILD_TIMEOUT" "$SWITCH_TIMEOUT" "$HEARTBEAT" "$HEALTH_TRIES"; do
+  for n in "$PULL_TIMEOUT" "$GIT_TIMEOUT" "$BUILD_TIMEOUT" "$SWITCH_TIMEOUT" "$HEARTBEAT" "$HEALTH_TRIES"; do
     [[ "$n" =~ ^[1-9][0-9]{0,5}$ ]] || fail "超时、心跳和健康检查次数须为正整数（最多六位）"
   done
   if ! command -v timeout >/dev/null || ! command -v flock >/dev/null; then
@@ -272,8 +274,21 @@ cmd_upgrade() {
 
   cd "$DEPLOY_DIR" || fail "无法进入部署目录"
   export DEVPULSE_BUILD_COMMIT="$LOCAL_REV" BUILDKIT_PROGRESS=plain
-  run_stage 构建 "$BUILD_TIMEOUT" "未切换容器，旧服务保持原状，无需回滚。请检查 crates.io 网络或离线缓存后重试" \
-    docker compose build devpulse-hub
+  if [ -n "$IMAGE_REPO" ]; then
+    [[ "$IMAGE_REPO" =~ ^ghcr\.io/[a-z0-9._-]+/[a-z0-9._-]+$ ]] || fail "IMAGE_REPO 请填小写 ghcr.io/组织/镜像名，不含标签或凭据"
+    export DEVPULSE_HUB_IMAGE="$IMAGE_REPO:sha-$LOCAL_REV"
+    out=$(timeout -k 10 "$SWITCH_TIMEOUT" docker compose config --images devpulse-hub) || fail "无法解析 Compose 镜像，未切换容器"
+    [ "$out" = "$DEVPULSE_HUB_IMAGE" ] || fail "Compose 未采用目标镜像，请检查模板和 override，未切换容器"
+    run_stage 拉取镜像 "$PULL_TIMEOUT" "未切换容器，无需回滚。请检查 Actions 构建、平台和 GHCR 读取权限" \
+      docker pull "$DEVPULSE_HUB_IMAGE"
+    out=$(timeout -k 10 "$SWITCH_TIMEOUT" docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$DEVPULSE_HUB_IMAGE") || fail "无法读取镜像标签，未切换容器"
+    [ "$out" = "$LOCAL_REV" ] || fail "镜像 revision 与目标提交不符，未切换容器"
+  else
+    # 防止 .env 遗留的远端标签被本地构建覆盖。
+    export DEVPULSE_HUB_IMAGE=""
+    run_stage 构建 "$BUILD_TIMEOUT" "未切换容器，旧服务保持原状，无需回滚。请检查 crates.io 网络或离线缓存后重试" \
+      docker compose build devpulse-hub
+  fi
   run_stage 切换 "$SWITCH_TIMEOUT" "$ROLLBACK_HINT" \
     docker compose up -d --no-build --pull never devpulse-hub
   until running_matches strict; do
