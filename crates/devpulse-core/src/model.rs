@@ -337,6 +337,9 @@ pub struct NewTask {
 pub struct TaskDetail {
     #[serde(default)]
     pub source: Option<TaskSource>,
+    /// 由其他会话分叉而来时的来源信息（仅本机）。
+    #[serde(default)]
+    pub fork: Option<crate::store::fork::TaskFork>,
     pub task: Task,
     pub sessions: Vec<Session>,
     pub turns: Vec<Turn>,

@@ -694,3 +694,52 @@ fn jobs_track_lifecycle_and_converge_on_restart() {
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn fork_copies_ended_turns_only_and_leaves_source_untouched() {
+    use super::fork::TaskFork;
+    let (mut s, pid) = store_with_project();
+    let src = s.create_task(&NewTask { title: Some("原任务".into()), project_id: Some(pid.clone()), ..Default::default() }).unwrap();
+    let sid = src.sessions[0].id.clone();
+    let t1 = s.start_turn(&sid, TurnIntent::Start, "一").unwrap();
+    s.append_item(&t1.id, ItemKind::AgentMessage, Some("e1"), &serde_json::json!({"text": "答一"})).unwrap();
+    s.append_item(&t1.id, ItemKind::Notice, None, &serde_json::json!({"type": "knowledge", "entries": []})).unwrap();
+    s.finish_turn(&t1.id, TurnStatus::Completed, None).unwrap();
+    // 换 Agent 后的第二个会话也要带上
+    let sid2 = s.add_session_for_agent(&src.task.id, "claude").unwrap().id;
+    let t2 = s.start_turn(&sid2, TurnIntent::FollowUp, "二").unwrap();
+    s.finish_turn(&t2.id, TurnStatus::Interrupted, None).unwrap();
+    let t3 = s.start_turn(&sid2, TurnIntent::FollowUp, "三").unwrap();
+    s.append_item(&t3.id, ItemKind::AgentMessage, None, &serde_json::json!({"text": "进行中"})).unwrap();
+    s.meta_set(&format!("task_kb_prefs:{}", src.task.id), Some("{}")).unwrap();
+    let before = serde_json::to_value(s.task_detail(&src.task.id).unwrap()).unwrap();
+    let activity = s.turn_activity(0).unwrap().len();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+
+    let dst = s.create_task(&NewTask { title: Some("原任务（分叉）".into()), project_id: Some(pid), ..Default::default() }).unwrap();
+    let fork = TaskFork { source_task_id: src.task.id.clone(), source_title: "原任务".into(), pending: true, ..Default::default() };
+    assert_eq!(s.copy_ended_turns(&dst.task.id, &fork).unwrap(), 2);
+    assert!(s.copy_ended_turns(&dst.task.id, &fork).is_err(), "不重复复制");
+
+    let d = s.task_detail(&dst.task.id).unwrap();
+    assert_eq!(d.fork.as_ref(), Some(&fork));
+    assert_eq!(d.turns.iter().map(|t| (t.ordinal, t.prompt.as_str(), t.status)).collect::<Vec<_>>(),
+        [(1, "一", TurnStatus::Completed), (2, "二", TurnStatus::Interrupted)]);
+    assert_eq!(d.turns[0].created_at, t1.created_at, "保留原时间");
+    assert!(d.turns.iter().all(|t| t.engine_turn_id.is_none() && t.session_id == d.sessions[0].id));
+    assert_eq!(d.items.len(), 1, "知识库注入提示不复制");
+    assert_eq!((d.items[0].payload["text"].as_str(), d.items[0].turn_id.as_str()), (Some("答一"), d.turns[0].id.as_str()));
+    assert!(s.meta_get(&format!("task_kb_prefs:{}", dst.task.id)).unwrap().is_some());
+    assert_eq!(serde_json::to_value(s.task_detail(&src.task.id).unwrap()).unwrap(), before, "原会话不变");
+
+    assert_eq!(s.turn_activity(0).unwrap().len(), activity, "复制的回合不重复计入统计");
+    assert_eq!(s.task_prior_active_ms(&dst.task.id).unwrap(), 0);
+    // 继续对话时序号接续
+    let t = s.start_turn(&d.sessions[0].id, TurnIntent::FollowUp, "四").unwrap();
+    assert_eq!(t.ordinal, 3);
+    assert_eq!(s.append_item(&t.id, ItemKind::AgentMessage, None, &serde_json::json!({"text": "x"})).unwrap().unwrap().seq, 2);
+    s.finish_turn(&t.id, TurnStatus::Completed, None).unwrap();
+    assert_eq!(s.turn_activity(0).unwrap().len(), activity + 1);
+    s.delete_task(&dst.task.id).unwrap();
+    assert!(s.task_fork_get(&dst.task.id).unwrap().is_none());
+}

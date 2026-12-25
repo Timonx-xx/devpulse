@@ -44,6 +44,9 @@ date: 2026-12-23
     - 输出保留末尾 64 KiB；运行中读实时缓冲或 Claude 给出的输出文件。UI 经 `JobUpdated` 事件更新列表，输出按需查询。
     - Claude 后台任务结束后会自动续跑一轮并多发一个 `result`，回合之间由 `pump_background` 读掉并记入上一回合，否则下一回合会误用它；续跑期间需审批的工具一律拒绝。最长等待 2 小时。
     - 回合结束：codex 仍在运行的命令转为后台，其他驱动的前台命令记为停止。会话进程退出或应用重启时，运行中的作业记为停止。
+  - `fork`：会话分叉。`Store::copy_ended_turns` 把来源任务各会话已结束的回合与条目复制到新任务（新 ID、原时间，不复制用量与知识库注入提示），来源只读；复制的回合不重复计入用量与时长统计。
+    - 工作区：项目任务基于来源工作区的 HEAD 新建 worktree，不带未提交改动；临时会话、空工作区、转正任务的目录在数据目录下，整目录复制。
+    - 上下文在首次派活时送达，状态存本机 `meta` 的 `task_fork:<id>`。Codex 用 `thread/fork` + `lastTurnId`（来源运行中也可用）；失败或其他 Agent 则随首条消息附带文字历史（上限 4.8 万字符，先舍弃最早回合，从最近一次新上下文算起）。
   - `git`：调用本机 git CLI（GIT_TERMINAL_PROMPT=0）。合并预检和执行前检查源 worktree，未提交时阻断。合并和拉取使用 `refs/devpulse/undo/<ms>`。
     删除分支默认 -d，未合并返回 needs_force，二次确认后才用 -D。撤销删除按 `refs/devpulse/restore/<ms>/<branch>` 重建分支，保留当前工作区。
   - `project`：内置提示词 `prompts/base.md`（git/文档规范）作为 developerInstructions 注入；docs 骨架；合并前钩子

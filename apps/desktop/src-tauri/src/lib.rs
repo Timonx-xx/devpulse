@@ -1701,6 +1701,12 @@ async fn task_confirm_execute(
         .map_err(err)
 }
 
+/// 分叉会话：复制已结束的回合，在基于来源当前提交的新工作区里另起任务。
+#[tauri::command]
+async fn task_fork(st: State<'_, AppState>, task_id: String) -> CmdResult<TaskDetail> {
+    st.engine.fork_task(&task_id).await.map_err(err)
+}
+
 #[tauri::command]
 fn task_jobs(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<devpulse_core::store::jobs::TaskJob>> {
     st.engine.jobs_list(&task_id).map_err(err)
@@ -3377,6 +3383,7 @@ pub fn run() {
             dispatch,
             task_confirm_execute,
             compact_task,
+            task_fork,
             task_jobs,
             task_job_output,
             task_job_stop,

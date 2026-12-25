@@ -8,7 +8,7 @@ import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
 import { HumanErrorCard } from "../components/PilotChecklist";
@@ -281,7 +281,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           title={panel === "jobs" ? "切换到环境信息" : runningJobs ? `有 ${runningJobs} 条后台任务正在执行` : "后台任务"} aria-label={runningJobs ? `后台任务，${runningJobs} 条正在执行` : "后台任务"}>
           <Icon name="layers" />{runningJobs > 0 && <em className="badge">{runningJobs > 99 ? "99+" : runningJobs}</em>}
         </button>
-        <MoreMenu detail={detail} running={running} onCompact={handleCompact} />
+        <MoreMenu detail={detail} foreign={foreign} running={running} onCompact={handleCompact} />
         {!foreign && session.workspace_mode !== "empty_dir" && (
           <button className={"btn icon ghost badged" + (panel === "changes" ? " on" : "")} aria-pressed={panel === "changes"} onClick={() => setPanel(panel === "changes" ? null : "changes")}
             title={changed ? `改动面板，${changed} 个文件` : "改动面板"} aria-label={changed ? `改动，${changed} 个文件` : "改动"}>
@@ -396,7 +396,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             {!foreign && detail.turns.length === 0 && <div className="empty"><span className="shimmer">准备工作区…</span></div>}
           </div>
         </div>
-        {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} inAnalysisPhase={inAnalysisPhase} switchReq={switchReq} />}
+        {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} fork={detail.fork} running={running} inAnalysisPhase={inAnalysisPhase} switchReq={switchReq} />}
         {(["left", "right"] as const).map((side) => (
           <Splitter key={side} className={`conv-split ${side}`} label={side === "left" ? "调整会话宽度（左侧）" : "调整会话宽度"} cssVar="--conv-w" scale={2}
             edge={side === "left" ? "right" : "left"} size={CONV} width={convW} onCommit={setConvW} limit={convLimit} />
@@ -457,13 +457,14 @@ function Working({ since, label }: { since: number | null; label?: string }) {
   return <div className="working"><span className="run-dots"><i /><i /><i /></span><span className="shimmer">{label ?? "正在工作"}</span>{since && <time>· {clock(now - since)}</time>}</div>;
 }
 
-function MoreMenu({ detail, running, onCompact }: { detail: TaskDetail; running: boolean; onCompact: () => void }) {
+function MoreMenu({ detail, foreign, running, onCompact }: { detail: TaskDetail; foreign: boolean; running: boolean; onCompact: () => void }) {
   const [open, setOpen] = useState(false);
   const btn = useRef<HTMLButtonElement>(null);
   const task = detail.task;
   const session = detail.sessions[detail.sessions.length - 1];
   const projects = useStore((s) => s.projects);
   const activeTeam = useStore(activeTeamOf);
+  const canFork = detail.turns.some((t) => ["completed", "failed", "interrupted"].includes(t.status));
   const act = (f: () => Promise<unknown> | void) => async () => {
     setOpen(false);
     try {
@@ -496,6 +497,19 @@ function MoreMenu({ detail, running, onCompact }: { detail: TaskDetail; running:
             >
               新上下文继续…
             </MenuItem>
+            {!foreign && (
+              <MenuItem icon="branch"
+                disabled={!canFork}
+                onClick={act(async () => {
+                  const d = await api.taskFork(task.id);
+                  await actions.loadDetail(d.task.id);
+                  actions.go({ kind: "task", id: d.task.id });
+                  toast("已分叉会话", (running ? "已复制结束的回合，进行中的回合未包含。" : "") + "原会话未提交的改动不会带过来。", "success");
+                })}
+              >
+                分叉会话
+              </MenuItem>
+            )}
             {!task.scratch && (
               <MenuItem icon="relay" onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>
                 {activeTeam?.connected ? "发起接力胶囊…" : "创建本机快照…"}
@@ -1105,13 +1119,15 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   );
 }
 
-function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }: { taskId: string; sessionEngine: string; running: boolean; inAnalysisPhase: boolean; switchReq?: { agentId: string; prompt?: string; seq: number } | null }) {
+function Composer({ taskId, sessionEngine, fork, running, inAnalysisPhase, switchReq }: { taskId: string; sessionEngine: string; fork?: TaskFork | null; running: boolean; inAnalysisPhase: boolean; switchReq?: { agentId: string; prompt?: string; seq: number } | null }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [keepReadOnly, setKeepReadOnly] = useState(inAnalysisPhase);
   const agents = useStore((s) => s.agents);
   const [agentId, setAgentId] = useState<string>(sessionEngine);
-  const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel } = useAgentModel(agentId);
+  // 分叉会话沿用来源会话的模型，改动只记在本任务；换 Agent 后用该 Agent 自己的选择
+  const inherited = fork?.model && fork.source_engine === agentId ? { model: fork.model, effort: fork.effort, custom: true } : undefined;
+  const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel } = useAgentModel(agentId, inherited && `dp.forkChoice.${taskId}`, inherited);
   const att = useAttachments();
   const dock = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);

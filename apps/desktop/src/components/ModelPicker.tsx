@@ -157,15 +157,15 @@ const PREPARE_TIMEOUT = 3000;
 
 /**
  * 某个 Agent 的模型选择。值按 Agent 归属推导，切换 Agent 即得到它自己的上次选择或默认，不会残留别家模型。
- * `prepare` 在发送前调用：必要时等待模型目录，配对非法则纠正、记住并提示。
+ * `initial` 是没有上次选择时的起始值；`prepare` 在发送前调用：必要时等待模型目录，配对非法则纠正、记住并提示。
  */
-export function useAgentModel(agentId: string, storageKey?: string) {
+export function useAgentModel(agentId: string, storageKey?: string, initial?: ModelChoice) {
   const key = storageKey ?? choiceKey(agentId);
   const cfg = useStore((s) => s.agents).find((a) => a.id === agentId);
   const settings = useStore((s) => s.settings);
   const { models } = useModels(agentId);
   const [picked, setPicked] = useState<{ key: string; value: ModelChoice } | null>(null);
-  const last = picked?.key === key ? picked.value : loadChoice(key);
+  const last = picked?.key === key ? picked.value : loadChoice(key) ?? initial ?? null;
   const resolve = (list: ModelInfo[] | null) =>
     resolveChoice({ agentId, last, cfg, settings, models: list, foreign: (m) => isForeignModel(agentId, m) });
   const { choice } = resolve(models);

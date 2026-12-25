@@ -6,6 +6,7 @@
 pub mod bitable;
 mod drift;
 mod feishu;
+pub mod fork;
 pub mod jobs;
 pub mod migrations;
 mod project_merge;
@@ -721,12 +722,14 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// `since_ms` 之后创建的回合（只含时间、归属与结果）。
+    /// `since_ms` 之后创建的回合（只含时间、归属与结果）；分叉复制来的历史回合不重复计入。
     pub fn turn_activity(&self, since_ms: i64) -> Result<Vec<TurnActivity>> {
         let mut st = self.conn.prepare(
             &format!("SELECT k.id, k.project_id, s.engine, s.exec_device, k.status, t.status, t.created_at, t.started_at, t.ended_at, {USAGE_COLS}
              FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id LEFT JOIN turn_usage u ON u.turn_id=t.id
-             WHERE t.created_at>=?1 AND k.deleted_at IS NULL ORDER BY t.created_at"),
+             WHERE t.created_at>=?1 AND k.deleted_at IS NULL
+               AND NOT (t.created_at<k.created_at AND EXISTS(SELECT 1 FROM meta WHERE key='task_fork:' || k.id))
+             ORDER BY t.created_at"),
         )?;
         let rows = st.query_map([since_ms], |r| {
             Ok(TurnActivity {
@@ -874,8 +877,9 @@ impl Store {
         let ms: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(CASE WHEN t.started_at IS NOT NULL AND t.ended_at IS NOT NULL AND t.ended_at > t.started_at
                                       THEN t.ended_at - t.started_at ELSE 0 END), 0)
-             FROM turns t JOIN sessions s ON s.id=t.session_id
-             WHERE s.task_id=?1 AND s.deleted_at IS NULL",
+             FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id
+             WHERE s.task_id=?1 AND s.deleted_at IS NULL
+               AND NOT (t.created_at<k.created_at AND EXISTS(SELECT 1 FROM meta WHERE key='task_fork:' || k.id))",
             [task_id],
             |r| r.get(0),
         )?;
@@ -911,7 +915,8 @@ impl Store {
         }
         let source = self.meta_get(&format!("task_source:{task_id}"))?
             .and_then(|v| serde_json::from_str(&v).ok());
-        Ok(TaskDetail { source, task, sessions, turns, items, usage })
+        let fork = self.task_fork_get(task_id)?;
+        Ok(TaskDetail { source, fork, task, sessions, turns, items, usage })
     }
 
     pub fn rename_task(&mut self, id: &str, title: &str, source: TitleSource) -> Result<Task> {
@@ -975,7 +980,7 @@ impl Store {
         let task = self.get_task(id)?;
         self.ensure_local_exec(id)?;
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM meta WHERE key=?1", [format!("task_source:{id}")])?;
+        tx.execute("DELETE FROM meta WHERE key IN (?1,?2)", [format!("task_source:{id}"), format!("task_fork:{id}")])?;
         tx.execute("DELETE FROM task_jobs WHERE task_id=?1", [id])?;
         if task.scratch {
             tx.execute(

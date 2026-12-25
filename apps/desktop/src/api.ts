@@ -467,7 +467,9 @@ export interface TaskJob {
   status: JobStatus; exit_code: number | null; started_at: number; ended_at: number | null;
 }
 export interface JobOutput { job: TaskJob; text: string; truncated: boolean }
-export interface TaskDetail { source?: TaskSource | null; task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
+/** 分叉来源：首条消息沿用其 Agent 模型与强度 */
+export interface TaskFork { source_task_id: string; source_title: string; source_engine: string; model: string | null; effort: string | null }
+export interface TaskDetail { source?: TaskSource | null; fork?: TaskFork | null; task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
 export interface ProjectView {
   id: string; space_id: string; name: string; remote_url: string | null;
   hub_project_id?: string | null;
@@ -1896,6 +1898,7 @@ export const api = {
   taskConfirmExecute: (taskId: string, prompt?: string | null) =>
     invoke<Turn>("task_confirm_execute", { taskId, prompt: prompt ?? null }),
   compactTask: (taskId: string) => invoke<Turn>("compact_task", { taskId }),
+  taskFork: (taskId: string) => invoke<TaskDetail>("task_fork", { taskId }),
   taskJobs: (taskId: string) => invoke<TaskJob[]>("task_jobs", { taskId }),
   taskJobOutput: (jobId: string) => invoke<JobOutput>("task_job_output", { jobId }),
   /** 不传 jobId 时停止该任务全部运行中作业 */

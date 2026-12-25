@@ -488,7 +488,7 @@ impl Drop for AgentUpgradeGuard {
 }
 
 pub struct Engine {
-    workspace_gate: tokio::sync::RwLock<()>,
+    pub(crate) workspace_gate: tokio::sync::RwLock<()>,
     store: Arc<Mutex<Store>>,
     data_dir: RwLock<PathBuf>,
     sink: Arc<dyn EventSink>,
@@ -1461,7 +1461,7 @@ impl Engine {
         Ok(lock(&self.store).task_detail(&task_id)?)
     }
 
-    fn prepare_workspace(&self, task: &Task, session: &Session, base_ref: Option<&str>) -> Result<()> {
+    pub(crate) fn prepare_workspace(&self, task: &Task, session: &Session, base_ref: Option<&str>) -> Result<()> {
         let short: String = task.id.chars().rev().take(8).collect::<String>().chars().rev().collect();
         let (cwd, branch, base) = match session.workspace_mode {
             WorkspaceMode::ScratchDir => {
@@ -1859,7 +1859,33 @@ impl Engine {
         };
 
         let params = build_codex_params(&merged);
-        let resumed = if !task.scratch && !fresh && let Some(tid) = &session.engine_thread_id {
+        // 分叉会话首次派活：由 Codex 原生复制来源线程（截至最后一个已结束回合）；失败则新开线程并改为附带文字历史
+        let fork_from = if fresh || task.scratch || session.engine_thread_id.is_some() {
+            None
+        } else {
+            lock(&self.store).task_fork_get(&task.id)?.filter(|f| f.pending && f.source_engine == agent_cfg.id)
+        };
+        let forked = match fork_from {
+            Some(mut f) => match (f.source_thread_id.clone(), f.last_engine_turn_id.clone()) {
+                (Some(src), Some(last)) => {
+                    let mut p = params.clone();
+                    p["threadId"] = json!(src);
+                    p["lastTurnId"] = json!(last);
+                    p["excludeTurns"] = json!(true);
+                    let r = server.request("thread/fork", p).await.ok().filter(|r| r.pointer("/thread/id").is_some());
+                    if r.is_some() {
+                        f.native = true;
+                        lock(&self.store).task_fork_set(&task.id, &f)?;
+                    }
+                    r
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let resumed = if forked.is_some() {
+            forked
+        } else if !task.scratch && !fresh && let Some(tid) = &session.engine_thread_id {
             let mut p = params.clone();
             p["threadId"] = json!(tid);
             p["excludeTurns"] = json!(true);
@@ -2095,6 +2121,14 @@ impl Engine {
             });
         }
 
+        // 分叉会话首次派活沿用来源会话的模型与强度
+        if let Some(f) = lock(&self.store).task_fork_get(task_id)?.filter(|f| f.pending && f.source_engine == target_agent)
+            && input.model.as_deref().is_none_or(|m| m.trim().is_empty())
+        {
+            input.model = f.model;
+            input.effort = input.effort.take().or(f.effort);
+        }
+
         match agent_cfg.driver {
             DriverKind::CodexAppServer => self.dispatch_codex(&task, &session, &agent_cfg, input, switched_agent).await,
             DriverKind::Acp => self.dispatch_acp(&task, &session, &agent_cfg, input, switched_agent).await,
@@ -2144,7 +2178,8 @@ impl Engine {
 
         let files = self.collect_attachments(task_id, input.attachments.clone()).await?;
         let is_first_or_fresh = fresh || switched_agent || session.engine_thread_id.is_none();
-        let was_prev_read_only = !is_first_or_fresh
+        let was_prev_read_only = !fresh
+            && !switched_agent
             && lock(&self.store)
                 .session_last_turn_was_read_only(&session.id)
                 .unwrap_or(false);
@@ -2261,6 +2296,8 @@ impl Engine {
             .as_ref()
             .map(|p| p.dynamic_context.as_str())
             .filter(|s| !s.trim().is_empty());
+        let dynamic_kb_context = self.with_fork_context(&task.id, fresh, switched_agent, dynamic_kb_context);
+        let dynamic_kb_context = dynamic_kb_context.as_deref();
         let arb_anchor = kb_plan
             .as_ref()
             .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
@@ -2517,6 +2554,8 @@ impl Engine {
             .as_ref()
             .map(|p| p.dynamic_context.as_str())
             .filter(|s| !s.trim().is_empty());
+        let dynamic_kb_context = self.with_fork_context(&task.id, fresh, switched_agent, dynamic_kb_context);
+        let dynamic_kb_context = dynamic_kb_context.as_deref();
         let arb_anchor = kb_plan
             .as_ref()
             .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
@@ -3266,7 +3305,8 @@ impl Engine {
             .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → Agent」检查路径或安装该 CLI", agent_cfg.name)))?;
 
         let is_first_or_fresh = fresh || switched_agent || session.engine_thread_id.is_none();
-        let was_prev_read_only = !is_first_or_fresh
+        let was_prev_read_only = !fresh
+            && !switched_agent
             && lock(&self.store)
                 .session_last_turn_was_read_only(&session.id)
                 .unwrap_or(false);
@@ -3408,6 +3448,8 @@ impl Engine {
             .as_ref()
             .map(|p| p.dynamic_context.as_str())
             .filter(|s| !s.trim().is_empty());
+        let dynamic_kb_context = self.with_fork_context(&task.id, fresh, switched_agent, dynamic_kb_context);
+        let dynamic_kb_context = dynamic_kb_context.as_deref();
         let arb_anchor = kb_plan
             .as_ref()
             .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
@@ -5820,6 +5862,9 @@ impl Engine {
             TurnStatus::Completed if was_readonly => TaskStatus::Attention,
             _ => TaskStatus::Done,
         };
+        if matches!(effective_status, TurnStatus::Completed | TurnStatus::Interrupted) {
+            self.fork_context_delivered(task_id);
+        }
         let task = lock(&self.store).set_task_status(task_id, task_status)?;
         if effective_status == TurnStatus::Completed
             && !was_readonly
@@ -6223,6 +6268,7 @@ fn compact_item(item: &Value) -> Value {
                     || t.starts_with(agents::dedup::RULE_ARBITRATION_TAG)
                     || t.starts_with(guardrail::PHASE_PROMPT_TAG)
                     || t.starts_with(coauthor::COAUTHOR_PROMPT_TAG)
+                    || t.starts_with(crate::fork::FORK_TAG)
             })
         });
     }
@@ -8337,6 +8383,222 @@ for raw in sys.stdin:
             detail.items.iter().any(|i| i.payload["text"] == "后台构建失败"),
             "自动续跑的回复要留在会话里"
         );
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn fork_fixture(name: &str, script: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dp-{name}-{}", ids::new_id()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "1").unwrap();
+        fork_commit(&repo, true);
+        let bin = dir.join("agent.py");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, repo, bin)
+    }
+
+    #[cfg(unix)]
+    fn fork_commit(at: &Path, init: bool) {
+        if init {
+            git::run(at, &["init", "-q"]).unwrap();
+        }
+        git::run(at, &["add", "-A"]).unwrap();
+        git::run(at, &["-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-q", "-m", "c"]).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn fork_wait(e: &Arc<Engine>, id: &str, n: usize) {
+        for _ in 0..200 {
+            let d = lock(e.store()).task_detail(id).unwrap();
+            if d.turns.len() >= n && d.turns[n - 1].status == TurnStatus::Completed && d.sessions.iter().all(|s| s.status == SessionStatus::Idle) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("等待回合 {n} 结束超时");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fork_running_task_copies_ended_turns_into_isolated_worktree() {
+        let (dir, repo, bin) = fork_fixture(
+            "fork-e2e",
+            r#"#!/usr/bin/env python3
+import sys, json, os, time
+a = sys.argv
+log = os.path.join(os.path.dirname(os.path.abspath(a[0])), "log.jsonl")
+model = a[a.index("--model")+1] if "--model" in a else "m-big"
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if m.get("type") != "user": continue
+    c = m["message"]["content"]
+    text = c if isinstance(c, str) else "\n".join(x.get("text","") for x in c)
+    open(log, "a").write(json.dumps({"cwd":os.getcwd(),"model":model,"text":text})+"\n")
+    print(json.dumps({"type":"system","subtype":"init","session_id":"s","model":model}), flush=True)
+    if "慢慢来" in text: time.sleep(60)
+    print(json.dumps({"type":"assistant","message":{"model":model,"content":[{"type":"text","text":"根因在缓存"}]}}), flush=True)
+    print(json.dumps({"type":"result","subtype":"success","result":"ok","usage":{"input_tokens":5,"output_tokens":2}}), flush=True)
+"#,
+        );
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+        engine
+            .agents_save(AgentConfig {
+                id: "mock-claude".into(),
+                name: "Mock".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::ClaudeStream,
+                explorer_tier: None,
+                command: Some(bin.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: None,
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+        let pid = lock(&store).add_project("demo", &repo.to_string_lossy(), None).unwrap().project.id;
+        let src = engine
+            .create_task(
+                NewTask { title: Some("查超时".into()), project_id: Some(pid), engine: Some("mock-claude".into()), ..Default::default() },
+                "先定位".to_string(),
+            )
+            .await
+            .unwrap();
+        let id = src.task.id.clone();
+        fork_wait(&engine, &id, 1).await;
+        let src_cwd = PathBuf::from(lock(&store).current_session(&id).unwrap().cwd.unwrap());
+        std::fs::write(src_cwd.join("a.txt"), "2").unwrap();
+        fork_commit(&src_cwd, false);
+        std::fs::write(src_cwd.join("dirty.txt"), "x").unwrap();
+        engine.dispatch(&id, DispatchInput { text: "慢慢来".into(), ..Default::default() }).await.unwrap();
+        let before = serde_json::to_value(lock(&store).task_detail(&id).unwrap()).unwrap();
+
+        let f = engine.fork_task(&id).await.unwrap();
+        let s = f.sessions[0].clone();
+        let cwd = PathBuf::from(s.cwd.clone().unwrap());
+        assert_eq!((f.task.title.as_str(), f.task.status), ("查超时（分叉）", TaskStatus::Done));
+        assert_eq!((s.engine.as_str(), f.task.project_id.as_ref()), ("mock-claude", src.task.project_id.as_ref()));
+        assert_eq!(f.turns.iter().map(|t| t.prompt.as_str()).collect::<Vec<_>>(), ["先定位"], "运行中的回合不带入");
+        assert!(f.items.iter().any(|i| i.payload["text"].as_str().is_some_and(|t| t.contains("进行中的回合未包含"))));
+        assert_ne!(cwd, src_cwd);
+        assert_eq!(git::head_commit(&cwd), git::head_commit(&src_cwd), "基于来源当前提交");
+        assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "2");
+        assert!(!cwd.join("dirty.txt").exists());
+        assert_ne!(s.branch, lock(&store).current_session(&id).unwrap().branch);
+        assert_eq!(serde_json::to_value(lock(&store).task_detail(&id).unwrap()).unwrap(), before, "原会话不动且仍在运行");
+        assert_eq!(f.fork.as_ref().unwrap().model.as_deref(), Some("m-big"));
+
+        for (n, text) in [(2, "继续修"), (3, "再看看")] {
+            engine.dispatch(&f.task.id, DispatchInput { text: text.into(), ..Default::default() }).await.unwrap();
+            fork_wait(&engine, &f.task.id, n).await;
+        }
+        let log: Vec<Value> = std::fs::read_to_string(dir.join("log.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| Path::new(v["cwd"].as_str().unwrap()).canonicalize().unwrap() == cwd.canonicalize().unwrap())
+            .collect();
+        let sent = |i: usize| log[i]["text"].as_str().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(sent(0).contains("先定位") && sent(0).contains("根因在缓存") && sent(0).contains("继续修"));
+        assert_eq!(log[0]["model"], "m-big", "沿用来源模型");
+        assert!(!sent(1).contains(crate::fork::FORK_TAG), "历史只送一次");
+        let d = lock(&store).task_detail(&f.task.id).unwrap();
+        assert!(!d.items.iter().any(|i| i.payload.to_string().contains("devpulse:fork")), "附带的历史不落库为用户消息");
+
+        let f2 = engine.fork_task(&f.task.id).await.unwrap();
+        assert_eq!(f2.task.title, "查超时（分叉 2）");
+        assert_eq!(f2.turns.len(), 3);
+
+        let empty = lock(&store).create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+        let n = lock(&store).list_tasks().unwrap().len();
+        assert!(engine.fork_task(&empty.task.id).await.is_err());
+        assert_eq!(lock(&store).list_tasks().unwrap().len(), n, "失败不留下空任务");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fork_codex_uses_native_thread_fork_and_falls_back_to_text() {
+        let (dir, repo, bin) = fork_fixture(
+            "fork-codex",
+            r#"#!/usr/bin/env python3
+import sys, json, os
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+def out(o): print(json.dumps(o), flush=True)
+n = 0
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if "id" not in m or "method" not in m: continue
+    k, p = m["method"], m.get("params") or {}
+    open(os.path.join(here, "rpc.jsonl"), "a").write(json.dumps({"m":k,"p":p})+"\n")
+    if k == "thread/fork" and os.path.exists(os.path.join(here, "nofork")):
+        out({"id":m["id"],"error":{"code":-32600,"message":"turn not found"}}); continue
+    if k in ("thread/start","thread/fork"):
+        n += 1
+        out({"id":m["id"],"result":{"thread":{"id":"th-%d"%n},"model":"gpt-x","reasoningEffort":"high"}})
+    elif k == "turn/start":
+        t = "turn-"+p["threadId"]
+        out({"id":m["id"],"result":{"turn":{"id":t}}})
+        out({"method":"turn/started","params":{"threadId":p["threadId"],"turn":{"id":t}}})
+        out({"method":"item/completed","params":{"threadId":p["threadId"],"turnId":t,"item":{"id":"i"+t,"type":"agentMessage","text":"根因在缓存"}}})
+        u = {"inputTokens":5,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":6}
+        out({"method":"thread/tokenUsage/updated","params":{"threadId":p["threadId"],"turnId":t,"tokenUsage":{"total":u,"last":u}}})
+        out({"method":"turn/completed","params":{"threadId":p["threadId"],"turn":{"id":t,"status":"completed"}}})
+    else:
+        out({"id":m["id"],"result":{"data":[]}})
+"#,
+        );
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+        let mock = CodexBinary { path: bin, native: true, extra_path: vec![], env: vec![] };
+        let (server, _init, rx) = AppServer::spawn_with_options(&mock, None, SpawnOptions::default()).await.unwrap();
+        *lock(&engine.server_mcp_fp) = Some(engine.pds.load_config().normalized_env_var());
+        *engine.server.lock().await = Some(server.clone());
+        let me = engine.clone();
+        tokio::spawn(async move { me.inbound_loop(server, rx).await });
+
+        let pid = lock(&store).add_project("demo", &repo.to_string_lossy(), None).unwrap().project.id;
+        let src = engine
+            .create_task(NewTask { project_id: Some(pid), engine: Some("codex".into()), ..Default::default() }, "先定位".to_string())
+            .await
+            .unwrap();
+        fork_wait(&engine, &src.task.id, 1).await;
+        let calls = || -> Vec<Value> {
+            std::fs::read_to_string(dir.join("rpc.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        };
+        let input_of = |v: &Value| v["p"]["input"].to_string();
+
+        let a = engine.fork_task(&src.task.id).await.unwrap();
+        engine.dispatch(&a.task.id, DispatchInput { text: "继续修".into(), ..Default::default() }).await.unwrap();
+        fork_wait(&engine, &a.task.id, 2).await;
+        let c = calls();
+        let fork = c.iter().find(|v| v["m"] == "thread/fork").expect("走原生分叉");
+        assert_eq!((fork["p"]["threadId"].as_str(), fork["p"]["lastTurnId"].as_str()), (Some("th-1"), Some("turn-th-1")));
+        assert_eq!(fork["p"]["cwd"].as_str(), a.sessions[0].cwd.as_deref());
+        assert_eq!(c.iter().filter(|v| v["m"] == "thread/start").count(), 1, "分叉不再新开线程");
+        let turn = c.iter().rfind(|v| v["m"] == "turn/start").unwrap();
+        assert_eq!((turn["p"]["threadId"].as_str(), turn["p"]["model"].as_str(), turn["p"]["effort"].as_str()), (Some("th-2"), Some("gpt-x"), Some("medium")));
+        assert!(input_of(turn).contains("分叉而来") && !input_of(turn).contains("根因在缓存"), "原生历史不重复附带");
+        let d = lock(&store).task_detail(&a.task.id).unwrap();
+        assert_eq!(d.sessions[0].engine_thread_id.as_deref(), Some("th-2"));
+        assert!(!d.fork.unwrap().pending);
+
+        std::fs::write(dir.join("nofork"), "").unwrap();
+        let b = engine.fork_task(&src.task.id).await.unwrap();
+        engine.dispatch(&b.task.id, DispatchInput { text: "换个思路".into(), ..Default::default() }).await.unwrap();
+        fork_wait(&engine, &b.task.id, 2).await;
+        let c = calls();
+        let turn = c.iter().rfind(|v| v["m"] == "turn/start").unwrap();
+        assert_eq!(turn["p"]["threadId"], "th-3");
+        assert!(input_of(turn).contains("根因在缓存") && input_of(turn).contains("换个思路"), "原生分叉失败时附带文字历史");
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

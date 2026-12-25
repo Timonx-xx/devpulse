@@ -307,6 +307,11 @@ struct CopyStats {
     warnings: Vec<String>,
 }
 
+/// 复制整个目录（保留符号链接）。
+pub(crate) fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_tree(src, dst, false).map(|_| ())
+}
+
 fn copy_tree(src: &Path, dst: &Path, skip_inbox: bool) -> Result<CopyStats, String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("创建目录失败 {}：{e}", dst.display()))?;
     let mut stats = CopyStats::default();
