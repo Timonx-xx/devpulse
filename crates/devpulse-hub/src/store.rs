@@ -50,7 +50,12 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS store_blobs (
            sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL
          );",
-    )
+    )?;
+    let has: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('store_versions') WHERE name='scan_json')", [], |r| r.get(0))?;
+    if !has {
+        conn.execute_batch("ALTER TABLE store_versions ADD COLUMN scan_json TEXT")?;
+    }
+    Ok(())
 }
 
 struct Item {
@@ -193,14 +198,14 @@ fn store_id_tail(id: &str) -> String {
     id.chars().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
-fn insert_version(db: &Connection, item: &str, version: i64, m: &Manifest, blobs: &[Vec<u8>], changelog: &str, user: &User) -> rusqlite::Result<()> {
+fn insert_version(db: &Connection, item: &str, version: i64, (m, blobs, findings): (&Manifest, &[Vec<u8>], &[Finding]), changelog: &str, user: &User) -> rusqlite::Result<()> {
     let now = now_ms();
     for (meta, bytes) in m.files.iter().zip(blobs) {
         db.execute("INSERT OR IGNORE INTO store_blobs VALUES (?1,?2,?3,?4)", params![meta.sha256, bytes, bytes.len() as i64, now])?;
     }
     db.execute(
-        "INSERT INTO store_versions VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
-        params![item, version, serde_json::to_string(m).unwrap_or_default(), m.digest(), changelog, user.id, now],
+        "INSERT INTO store_versions(item_id,version,manifest_json,digest,changelog,published_by,published_at,scan_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![item, version, serde_json::to_string(m).unwrap_or_default(), m.digest(), changelog, user.id, now, serde_json::to_string(findings).ok()],
     )?;
     Ok(())
 }
@@ -293,9 +298,9 @@ pub async fn create(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
         params![id, req.kind, if project.is_some() { "project" } else { "general" }, project, slug, name, summary, user.id,
             user.display_name, origin.as_ref().map(|o| &o.id), origin.as_ref().map(|o| format!("{}（{}）", o.name, o.author_name)), now],
     )?;
-    insert_version(&tx, &id, 1, &m, &blobs, "", &user)?;
+    insert_version(&tx, &id, 1, (&m, &blobs, &report.findings), "", &user)?;
     let item = find(&tx, &id)?;
-    item.audit(&tx, &user, "store.publish", json!({"kind": item.kind}))?;
+    item.audit(&tx, &user, "store.publish", json!({"kind": item.kind, "warnings": report.findings.len()}))?;
     let out = item.json(&tx, &user)?;
     tx.commit()?;
     item.notify(&hub, &user);
@@ -307,10 +312,11 @@ pub async fn get(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<Stri
     let user = hub.auth_db(&db, &headers)?;
     let item = load(&db, &user, &id)?;
     let versions: Vec<Value> = db
-        .prepare("SELECT version,digest,changelog,published_at FROM store_versions WHERE item_id=?1 ORDER BY version DESC")?
+        .prepare("SELECT version,digest,changelog,published_at,scan_json FROM store_versions WHERE item_id=?1 ORDER BY version DESC")?
         .query_map([&id], |r| {
             Ok(json!({"version": r.get::<_, i64>(0)?, "digest": r.get::<_, String>(1)?,
-                "changelog": r.get::<_, String>(2)?, "published_at": r.get::<_, i64>(3)?}))
+                "changelog": r.get::<_, String>(2)?, "published_at": r.get::<_, i64>(3)?,
+                "scan": r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str::<Value>(&s).ok())}))
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(json!({"item": item.json(&db, &user)?, "versions": versions})))
@@ -407,9 +413,9 @@ pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
         return Err(bad("内容与当前版本相同"));
     }
     let version = item.latest_version + 1;
-    insert_version(&tx, &id, version, &m, &blobs, &changelog, &user)?;
+    insert_version(&tx, &id, version, (&m, &blobs, &report.findings), &changelog, &user)?;
     tx.execute("UPDATE store_items SET latest_version=?1,updated_at=?2 WHERE id=?3", params![version, now_ms(), id])?;
-    item.audit(&tx, &user, "store.version", json!({"version": version}))?;
+    item.audit(&tx, &user, "store.version", json!({"version": version, "warnings": report.findings.len()}))?;
     tx.commit()?;
     item.notify(&hub, &user);
     Ok(Json(json!({"ok": true, "version": version})))
@@ -693,6 +699,17 @@ mod tests {
         assert!(!find(&h.db(), &other).unwrap().author_active);
     }
 
+    #[test]
+    fn migrates_v6_versions_table_once() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE hub_projects(id TEXT PRIMARY KEY)").unwrap();
+        migrate(&db).unwrap();
+        db.execute_batch("ALTER TABLE store_versions DROP COLUMN scan_json").unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        assert!(db.prepare("SELECT scan_json FROM store_versions").is_ok());
+    }
+
     #[tokio::test]
     async fn mcp_scan_binds_confirmation_to_arguments() {
         let (h, [_, amy, ..]) = setup();
@@ -729,6 +746,9 @@ mod tests {
         assert!(!error.1.contains("BEGIN PRIVATE KEY"));
         assert!(names(&h, &amy).await.is_empty());
         let id = post(warning, digest.clone()).await.unwrap().0["item"]["id"].as_str().unwrap().to_owned();
+        let history = get(State(h.clone()), amy.clone(), Path(id.clone())).await.unwrap().0;
+        assert_eq!(history["versions"][0]["scan"][0]["code"], "prompt_injection");
+        assert!(!history.to_string().contains(warning));
         let req = json!({"agents":["codex"],"files":rule("new"),"changelog":"8.8.8.8","warning_digest":digest});
         assert_eq!(publish(State(h.clone()), amy.clone(), Path(id.clone()), Json(serde_json::from_value(req).unwrap()))
             .await.unwrap_err().0, StatusCode::CONFLICT);

@@ -15,7 +15,7 @@ import { KIND, agentNames, type StorePack } from "../storePkg";
 
 /** 团队中心 `/api/health` 里描述程序自身的字段；旧程序没有 schema 与 commit。 */
 interface HubProgram { version?: string; schema?: number; commit?: string | null; features?: string[] }
-const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心", store_mcp: "MCP 条目" };
+const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心", store_mcp: "MCP 条目", store_scan: "上架安全扫描" };
 const programText = (p: HubProgram) => [
   `版本 ${p.version ?? "未知"}`,
   p.commit ? `构建 ${p.commit.slice(0, 8)}` : "未上报构建提交",
@@ -130,7 +130,8 @@ function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
     return false;
   });
   const listed = it.status === "listed";
-  const note = versions.find((v) => v.version === shown)?.changelog;
+  const row = versions.find((v) => v.version === shown);
+  const note = row?.changelog;
   return (
     <Dialog title={it.name} wide onClose={onClose} actions={
       <>
@@ -160,6 +161,7 @@ function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
           options={versions.map((v) => ({ value: String(v.version), label: `第 ${v.version} 版${v.version === it.latest_version ? "（最新）" : ""}`, hint: new Date(v.published_at).toLocaleDateString() }))} />
         {note && <span className="muted small">{note}</span>}
       </div>
+      {row?.scan && <ScanResult report={{ findings: row.scan, warning_digest: null }} />}
       {current ? <StoreFiles key={shown} pack={current} /> : <Loading />}
       <p className="muted small">当前版本可浏览与上架，安装功能将在后续版本提供。</p>
       {editing && <EditDialog spaceId={spaceId} item={it} onClose={() => setEditing(false)} onDone={() => { setEditing(false); toast("已保存", undefined, "success"); onChanged(); }} />}

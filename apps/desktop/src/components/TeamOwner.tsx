@@ -104,6 +104,7 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
   const item = `「${d.name ?? "未知条目"}」`;
   const project = `项目「${d.project_name ?? "未知"}」`;
   const why = d.reason ? `，理由：${d.reason}` : "";
+  const warned = d.warnings ? `，含 ${d.warnings} 条安全提醒` : "";
   const map: Record<string, string> = {
     "owner.assigned": `${who} 成为超级管理员`,
     "owner.cli_set": `在服务器上将超级管理员设为 ${who}`,
@@ -124,8 +125,8 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
     "project.member_add": `将 ${who} 加入${project}（${ROLE[d.to] ?? d.to}）`,
     "project.member_role": `将${project}的 ${who} 由${ROLE[d.from] ?? d.from}改为${ROLE[d.to] ?? d.to}`,
     "project.member_remove": `将 ${who} 移出${project}`,
-    "store.publish": `上架 ${item}`,
-    "store.version": `发布 ${item} 第 ${d.version} 版`,
+    "store.publish": `上架 ${item}${warned}`,
+    "store.version": `发布 ${item} 第 ${d.version} 版${warned}`,
     "store.edit": `修改 ${item} 的名称或说明`,
     "store.withdraw": `撤回 ${item}`,
     "store.relist": `重新上架 ${item}`,

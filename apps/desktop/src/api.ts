@@ -476,7 +476,7 @@ export interface StoreItem {
   latest_version: number; agents: string[] | null; has_script: boolean; status: "listed" | "withdrawn" | "removed"; security: boolean;
   status_reason: string | null; recommended: boolean; created_at: number; updated_at: number; can_edit: boolean; can_moderate: boolean;
 }
-export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number }
+export interface StoreVersion { scan?: StoreScanReport["findings"] | null; version: number; digest: string; changelog: string; published_at: number }
 export interface StoreManifest { agents: string[]; files: { path: string; script: boolean; sha256: string; size: number }[]; format: number; kind: string; mcp?: StoreMcp }
 /** MCP 模板只有变量名，没有存放值的字段。 */
 export interface StoreMcpVar { key: string; note: string; required: boolean }

@@ -513,7 +513,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp"];
+const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -2657,7 +2657,7 @@ mod tests {
         let live: Vec<String> = db.prepare("SELECT role FROM invites WHERE revoked_at IS NULL").unwrap()
             .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(live, ["member"]);
-        assert!(std::fs::read_dir(&dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("pre-v6")));
+        assert!(std::fs::read_dir(&dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("pre-v7")));
         drop(db);
         // 命令行重设：原超级管理员保留管理员
         assert_eq!(owner::set_from_cli(&h, "new").unwrap(), "新");
