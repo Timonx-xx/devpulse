@@ -9,6 +9,11 @@ export function StatusIcon({ status }: { status: TaskStatus }) {
   return <Icon name={status === "attention" ? "alert" : "checkCircle"} className={"s-" + status} />;
 }
 
+/** 加载态：三点波浪加扫光文字，全站统一。 */
+export function Loading({ children = "加载中" }: { children?: string }) {
+  return <span className="loading" role="status"><span className="run-dots" aria-hidden="true"><i /><i /><i /></span><span className="shimmer">{children}</span></span>;
+}
+
 export function Avatar({ name, online }: { name: string; online?: boolean }) {
   let h = 0;
   for (const c of name) h = (h * 31 + c.codePointAt(0)!) % 360;
