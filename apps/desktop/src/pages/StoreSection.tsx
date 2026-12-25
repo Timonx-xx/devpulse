@@ -140,9 +140,9 @@ function ModerationDialog({ spaceId, onClose }: { spaceId: string; onClose: () =
   useEffect(() => { void load(); }, [load]);
   const act = (f: () => Promise<unknown>) => f().catch(toastError).finally(load);
   return (
-    <Dialog title="未加入项目的条目" onClose={onClose}>
-      <p className="muted small">这里只显示标题与发布者，用于下架违规内容。需要查看正文时，请先加入对应项目。</p>
-      {!items ? <Loading /> : !items.length ? <p className="muted">没有这类条目</p> : (
+    <Dialog title="下架其他项目的条目" onClose={onClose}>
+      <p className="muted small">这里列出你没有加入的项目里的专属条目，只有管理员能看到这个入口。你只能看到标题与发布者，可以下架、标记安全问题或恢复；要看正文，请先加入对应项目。每次操作都会通知发布者并写入审计日志。</p>
+      {!items ? <Loading /> : !items.length ? <p className="muted">其他项目没有专属条目</p> : (
         <div className="list">
           {items.map((i) => (
             <div key={i.id} className="contact">
@@ -245,7 +245,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
         <Select label="范围" value={scope} onChange={setScope} options={[{ value: "", label: "全部范围" }, { value: "general", label: "通用" }, ...scopes.map(([value, label]) => ({ value, label }))]} />
         <input className="input store-q" type="search" placeholder="搜索名称、说明或作者" aria-label="搜索条目" value={q} onChange={(e) => setQ(e.target.value)} />
         <div className="spacer" />
-        {isAdmin && <button className="link small" onClick={() => setModerating(true)}>未加入项目的条目</button>}
+        {isAdmin && <button className="link small" title="仅管理员可见：下架你没加入的项目里的违规条目" onClick={() => setModerating(true)}>下架其他项目的条目</button>}
         <button className="btn small primary" onClick={() => setDraft({ mode: "new" })}><Icon name="plus" size={14} />上架</button>
       </div>
       {state !== "ok" && <div className="banner warn"><Icon name="alert" /><span className="banner-t">{state}</span><button className="btn small" onClick={load}>重试</button></div>}

@@ -134,9 +134,16 @@ test("普通成员无管理操作；管理侧下架须填理由", async () => {
   expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items/i1/status", { action: "remove", reason: "内容过期" }, "a");
 });
 
-test("未加入项目的条目只显示标题与发布者", async () => {
+test("下架其他项目的条目：普通成员没有入口，管理员只看到标题与发布者", async () => {
+  await mount();
+  expect(el.textContent).toContain("提交规范");
+  expect(button("其他项目的条目")).toBeUndefined();
+  expect(hub().mock.calls.some(([, path]) => path === "/api/store/moderation")).toBe(false);
+  await act(async () => root.unmount());
+  root = createRoot(el);
   await mount(true);
-  await click("未加入项目的条目");
+  await click("下架其他项目的条目");
+  expect(document.querySelector(".dialog")!.textContent).toContain("只有管理员能看到这个入口");
   const row = [...document.querySelectorAll(".dialog .contact")].at(-1)!;
   expect(row.textContent).toBe("专属小周下架标记安全问题");
 });
