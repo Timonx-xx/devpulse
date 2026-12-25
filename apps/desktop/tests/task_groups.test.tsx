@@ -205,9 +205,11 @@ test("运行、审批、失败、未读各有唯一指示灯，悬浮摘要隔�
   expect(card()).not.toContain("读取失败");
   expect(document.querySelector(".thc-n")).toBeNull();
   for (const mark of [".source-mark[data-source=feishu]", ".agent-mark", ".project-dot"]) {
-    expect(row("运行").querySelector(mark)).toBeTruthy();
     expect(document.querySelector(".thc " + mark)).toBeTruthy();
   }
+  // 任务行只留来源标记与「项目 · 设备」，Agent 与项目色点收进悬浮卡
+  expect(row("运行").querySelector(".source-mark[data-source=feishu]")).toBeTruthy();
+  expect(row("运行").querySelector(".agent-mark, .project-dot")).toBeNull();
   await hover("完成");
   expect(card()).toContain("仅在执行设备上可见");
   expect(card()).not.toContain("正在验证构建");

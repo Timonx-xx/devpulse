@@ -1,6 +1,5 @@
-import { AgentMark } from "./AgentMark";
 import { sourceOf } from "../taskSource";
-import { ProjectDot, SourceMark } from "./SessionInfo";
+import { SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
@@ -15,11 +14,23 @@ import { openFeedbackDialog } from "./FeedbackDialog";
 import { HOVER_CARD_ID, TaskHoverCard, useHoverCard } from "./TaskHoverCard";
 import { Splitter } from "./Splitter";
 import { SideToggle } from "./Toolbar";
+import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 
 type Bucket = "pinned" | "attention" | "active" | "stopped" | "done" | "archived";
 const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", attention: "待处理", active: "进行中", stopped: "已停止", done: "已完成", archived: "已归档" };
 const ORDER: Bucket[] = ["pinned", "attention", "active", "stopped", "done", "archived"];
 const DONE_LIMIT = 8;
+
+/** 快捷键提示：macOS 连写 ⌘1，其余平台写 Ctrl+1。 */
+const hint = (key: string) => {
+  const mac = detectIsMac(document.documentElement.dataset.os === "mac" ? "macos" : document.documentElement.dataset.os);
+  return formatShortcutKeys(["Mod", key], mac).join(mac ? "" : "+");
+};
+
+/** 运行中的三点波浪，与其他状态灯占同一位置。 */
+export function TaskLight({ signal }: { signal: string }) {
+  return <span className="task-light" role="img" aria-label={signal} title={signal}>{signal === "运行中" && <><i /><i /><i /></>}</span>;
+}
 
 function bucketOf(t: Task): Bucket {
   if (t.archived_at) return "archived";
@@ -96,11 +107,12 @@ export function Sidebar() {
   }, [by, matched, showArchived, allProjects, spaceId, newest, briefs, agents]);
 
   const isSel = (v: View) => v.kind === view.kind && !(v.kind === "team" && view.kind === "team" && view.connect);
-  const nav = (v: View, label: string, icon: IconName, dot?: boolean) => (
+  const nav = (v: View, label: string, icon: IconName, key?: string, dot?: boolean) => (
     <button className={"nav" + (isSel(v) ? " sel" : "")} aria-current={isSel(v) ? "page" : undefined} onClick={() => actions.go(v)}>
       <Icon name={icon} />
       <span className="nav-l">{label}</span>
       {dot && <span className="dot dot-w" />}
+      {key && <span className="nav-k" aria-hidden="true">{hint(key)}</span>}
     </button>
   );
   const inTeam = activeSpace?.kind === "team";
@@ -108,18 +120,28 @@ export function Sidebar() {
     allProjects.find((p) => p.id === id || p.merged_ids?.includes(id)))?.name;
 
   const placeOf = (t: Task) => (t.scratch ? "临时会话" : projectName(t.project_id) ?? "独立任务");
-  /** 处理 agent + 项目名；在其他设备上执行时附设备名。已按项目分组时不重复项目名 */
+  /** 项目 · 执行设备。已按项目分组时不重复项目名；Agent 在悬浮卡里展示 */
   const whereOf = (t: Task, withPlace: boolean) => {
     const d = briefs[t.id]?.exec_device;
-    return [by !== "agent" && agentOf(briefs[t.id], agents)?.name, withPlace ? placeOf(t) : null, d && d !== deviceId ? devices[d] ?? "其他设备" : null].filter(Boolean).join(" · ") || "暂无会话";
+    return [withPlace ? placeOf(t) : null, d && (devices[d] ?? (d === deviceId ? "本机" : "其他设备"))].filter(Boolean).join(" · ") || "暂无会话";
+  };
+  const archive = async (t: Task) => {
+    hover.hide();
+    try {
+      const res = await (t.archived_at ? api.taskUnarchive(t.id) : api.taskArchive(t.id));
+      toast(t.archived_at ? "已恢复会话" : "已归档", res.note ?? t.title, t.archived_at ? "success" : "info");
+    } catch (e) {
+      toastError(e);
+    }
   };
 
-  const row = (t: Task, { tag, place = true, pin }: { tag?: string | false; place?: boolean; pin?: boolean }) => {
+  const row = (t: Task, { place = true, pin }: { place?: boolean; pin?: boolean }) => {
     const signal = taskSignal(t, briefs[t.id]) ?? (!t.archived_at && unread[t.id] ? "未读" : null);
+    const origin = sourceOf(t, briefs[t.id]?.source);
     return (
       <div
         key={t.id}
-        className={"row" + (view.kind === "task" && view.id === t.id ? " sel" : "")}
+        className={"row" + (view.kind === "task" && view.id === t.id ? " sel" : "") + (signal === "运行中" ? " running" : "") + (metadata ? "" : " slim") + (menu?.task.id === t.id ? " menu-open" : "")}
         role="button"
         tabIndex={0}
         aria-describedby={hovered?.id === t.id ? HOVER_CARD_ID : undefined}
@@ -128,28 +150,33 @@ export function Sidebar() {
         onPointerLeave={hover.leave}
         onKeyUp={(e) => { if (e.key === "Tab") hover.show(t.id, e.currentTarget, true); }}
         onBlur={hover.leave}
-        onKeyDown={(e) => { if (e.key === "Enter") actions.go({ kind: "task", id: t.id }); }}
+        onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) actions.go({ kind: "task", id: t.id }); }}
         onContextMenu={(e) => {
           e.preventDefault();
           hover.hide();
           setMenu({ task: t, x: e.clientX, y: e.clientY });
         }}
       >
-        <div className="row-main">
+        <div className="row-top">
           <div className="row-t">
             {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
-            {t.title}
+            <span className="row-tx">{t.title}</span>
           </div>
-          {metadata && <div className="row-s">
-            <SourceMark source={sourceOf(t, briefs[t.id]?.source)} /><AgentMark engine={briefs[t.id]?.engine} />
-            <ProjectDot id={t.project_id} />{whereOf(t, place)}
-          </div>}
+          <div className="row-ind">
+            {signal ? <TaskLight signal={signal} />
+              : !t.archived_at && t.status === "stopped" ? <span className="task-ring" role="img" aria-label="已停止" title="已停止" />
+              : t.archived_at ? <Icon name="archive" size={13} className="row-done" role="img" aria-hidden={undefined} aria-label="已归档" /> : null}
+          </div>
         </div>
-        <div className="row-ind">
-          {signal ? <span className="dot task-light" role="img" aria-label={signal} title={signal} />
-            : tag ? <span className="row-stop-tag" data-state={t.archived_at ? "已归档" : t.status === "done" ? "已完成" : "已停止"}>{tag}</span>
-            : (t.archived_at || t.status === "done") ? <Icon name={t.archived_at ? "archive" : "check"} className={t.archived_at ? "muted" : "ok"} size={13} aria-label={t.archived_at ? "已归档" : "已完成"} /> : null}
-          {metadata && <time>{signal === "运行中" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>}
+        {metadata && <div className="row-bot">
+          <div className="row-s">{origin && origin.kind !== "desktop" && <SourceMark source={origin} />}<span>{whereOf(t, place)}</span></div>
+          <time>{signal === "运行中" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>
+        </div>}
+        <div className="row-acts">
+          {signal !== "运行中" && <button type="button" className="btn icon ghost" tabIndex={-1} title={t.archived_at ? "恢复会话" : "归档"} aria-label={t.archived_at ? "恢复会话" : "归档"}
+            onClick={(e) => { e.stopPropagation(); archive(t); }}><Icon name="archive" size={15} /></button>}
+          <button type="button" className="btn icon ghost" tabIndex={-1} title="更多操作" aria-label="更多操作" aria-haspopup="menu"
+            onClick={(e) => { e.stopPropagation(); hover.hide(); const r = e.currentTarget.getBoundingClientRect(); setMenu({ task: t, x: r.left, y: r.bottom + 4 }); }}><Icon name="more" size={15} /></button>
         </div>
       </div>
     );
@@ -164,47 +191,32 @@ export function Sidebar() {
     );
   };
 
+  const spaceIcon = <span className="space-sw-ic"><Icon name={inTeam ? "team" : "device"} size={13} />
+    {inTeam && <span className={"dot " + (activeTeam?.connected ? "dot-ok" : "dot-w")} />}</span>;
+
   return (
     <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "")} inert={gone}>
       <div className="side-drag" data-tauri-drag-region>
-        <span className="side-brand">DevPulse</span>
         <SideToggle />
+        <span className="side-brand">DevPulse</span>
         <button className={"btn icon ghost side-search" + (searching ? " on" : "")} title="筛选任务" aria-label="筛选任务" aria-expanded={searching} onClick={() => { setFilter(""); setSearching(!searching); }}><Icon name="search" /></button>
       </div>
       <div className="side-top">
-        <button
-          ref={spaceBtnRef}
-          type="button"
-          className={"space-sw" + (inTeam ? " is-team" : "")}
-          aria-haspopup="menu"
-          aria-expanded={spaceMenuOpen}
-          title={inTeam ? `当前团队：${activeSpace?.name}（点击切换个人或团队空间）` : "当前为个人空间（点击切换或加入团队）"}
-          onClick={() => setSpaceMenuOpen((v) => !v)}
-        >
-          <span className="space-sw-ic"><Icon name={inTeam ? "team" : "device"} size={14} /></span>
-          <span className="space-sw-t">
-            <span className="space-sw-name">{activeSpace?.name ?? "个人空间"}</span>
-            <span className="space-sw-sub">
-              {inTeam ? (activeTeam?.connected ? "团队 · 已连接" : "团队 · 未连接") : "本地个人空间"}
-            </span>
-          </span>
-          {inTeam && <span className={"dot " + (activeTeam?.connected ? "dot-ok" : "dot-w")} />}
-          <Icon name="chevUD" size={13} className="space-sw-chev" />
-        </button>
         <div className="nav-list">
           <button className={"nav" + (view.kind === "new" ? " sel" : "")} onClick={() => actions.go({ kind: "new" })}>
             <Icon name="plus" />
             <span className="nav-l">新任务</span>
+            <span className="nav-k" aria-hidden="true">{hint("N")}</span>
           </button>
-          {nav({ kind: "overview" }, "概览", "overview", tasks.some(t => needsConfirmation(t, briefs[t.id])))}
-          {nav({ kind: "git" }, "代码与分支", "branch")}
-          {nav({ kind: "docs" }, "项目知识库", "book")}
-          {nav({ kind: "feishu" }, "飞书文档", "link", feishuMentions > 0)}
-          {!inTeam && nav({ kind: "capsules" }, "本机快照", "relay")}
+          {nav({ kind: "overview" }, "概览", "overview", "1", tasks.some(t => needsConfirmation(t, briefs[t.id])))}
+          {nav({ kind: "git" }, "代码与分支", "branch", "2")}
+          {nav({ kind: "docs" }, "项目知识库", "book", "3")}
+          {nav({ kind: "feishu" }, "飞书文档", "link", "4", feishuMentions > 0)}
+          {!inTeam && nav({ kind: "capsules" }, "本机快照", "relay", "5")}
           {inTeam && (
             <>
               <div className="side-label side-label-team">团队协同</div>
-              {nav({ kind: "capsules" }, "协作胶囊", "relay")}
+              {nav({ kind: "capsules" }, "协作胶囊", "relay", "5")}
               {nav({ kind: "team" }, "团队管理", "team")}
             </>
           )}
@@ -216,7 +228,7 @@ export function Sidebar() {
             {filter && <button aria-label="清空筛选" onClick={() => setFilter("")}><Icon name="x" size={12} /></button>}
           </label>}
           <button ref={groupBtnRef} className="btn icon ghost side-by" title="分组与排序" aria-label="任务分组与排序" aria-haspopup="menu" aria-expanded={groupMenuOpen} onClick={() => setGroupMenuOpen(true)}>
-            <Icon name={by === "project" ? "folder" : "list"} size={14} />
+            <Icon name="sort" />
           </button>
         </div>
       </div>
@@ -237,7 +249,7 @@ export function Sidebar() {
                   <span className="sec-n" title={`共 ${g.tasks.length} 个任务`}>{g.tasks.length}</span>
                 </span>
               </button>
-              {open && capDone(g.tasks, doneExpanded.has(g.key)).map((t) => row(t, { tag: t.archived_at ? "已归档" : t.status === "stopped" && "已停止", place: by !== "project" || g.key === NO_PROJECT, pin: t.pinned && !t.archived_at }))}
+              {open && capDone(g.tasks, doneExpanded.has(g.key)).map((t) => row(t, { place: by !== "project" || g.key === NO_PROJECT, pin: t.pinned && !t.archived_at }))}
               {open && moreDone(g.key, g.tasks)}
             </div>
           );
@@ -257,7 +269,7 @@ export function Sidebar() {
                 <span className="sec-n">{list.length || ""}</span>
               </button>
               {open && list.length === 0 && <div className="sec-empty">暂无运行中的任务</div>}
-              {open && shown.map((t) => row(t, { tag: b === "pinned" && t.status === "stopped" && "已停止" }))}
+              {open && shown.map((t) => row(t, {}))}
               {open && b === "done" && moreDone(b, list)}
             </div>
           );
@@ -267,11 +279,20 @@ export function Sidebar() {
         </button>
       </div>
       <div className="side-foot">
-        <button type="button" className="nav" onClick={() => openFeedbackDialog()}>
-          <Icon name="info" />
-          <span className="nav-l">反馈与诊断</span>
+        <button
+          ref={spaceBtnRef}
+          type="button"
+          className="space-sw"
+          aria-haspopup="menu"
+          aria-expanded={spaceMenuOpen}
+          title={inTeam ? `当前团队：${activeSpace?.name}，点击切换空间或打开设置` : "个人空间，点击切换空间或打开设置"}
+          onClick={() => { hover.hide(); setSpaceMenuOpen((v) => !v); }}
+        >
+          {spaceIcon}
+          <span className="space-sw-name">{activeSpace?.name ?? "个人空间"}</span>
+          {hasUpdate && <span className="dot dot-u" role="img" aria-label="有新版本" title="有新版本" />}
+          <Icon name="chevronDown" size={13} className="space-sw-chev" />
         </button>
-        {nav({ kind: "settings" }, "设置", "gear", hasUpdate)}
       </div>
       {hovered && <TaskHoverCard task={hovered} el={hover.target!.el} project={placeOf(hovered)} now={now} />}
       {menu && <TaskMenu {...menu} onClose={() => setMenu(null)} />}
@@ -279,12 +300,12 @@ export function Sidebar() {
         <Menu anchor={{ el: groupBtnRef.current, align: "right" }} onClose={() => setGroupMenuOpen(false)}>
           <div className="menu-caption">分组</div>
           {([["status", "按状态分组"], ["project", "按项目分组"], ["agent", "按 Agent 分组"], ["date", "按日期分组"]] as const).map(([k, label]) => (
-            <MenuItem key={k} icon={by === k ? "check" : k === "project" ? "folder" : k === "agent" ? "spark" : k === "date" ? "clock" : "list"} onClick={() => { setGroupMenuOpen(false); hover.hide(); taskGroupPrefs.setBy(k); }}>{label}</MenuItem>
+            <MenuItem key={k} checked={by === k} icon={k === "project" ? "folder" : k === "agent" ? "spark" : k === "date" ? "clock" : "list"} onClick={() => { setGroupMenuOpen(false); hover.hide(); taskGroupPrefs.setBy(k); }}>{label}</MenuItem>
           ))}
           <hr />
           <div className="menu-caption">排序</div>
           {[true, false].map((value) => (
-            <MenuItem key={String(value)} icon={newest === value ? "check" : value ? "arrowDown" : "arrowUp"}
+            <MenuItem key={String(value)} checked={newest === value} icon={value ? "arrowDown" : "arrowUp"}
               onClick={() => { taskGroupPrefs.setNewest(value); setGroupMenuOpen(false); }}>
               {value ? "最新在前" : "最早在前"}
             </MenuItem>
@@ -296,10 +317,16 @@ export function Sidebar() {
         </Menu>
       )}
       {spaceMenuOpen && spaceBtnRef.current && (
-        <Menu anchor={{ el: spaceBtnRef.current }} onClose={() => setSpaceMenuOpen(false)}>
+        <Menu anchor={{ el: spaceBtnRef.current, minWidth: spaceBtnRef.current.offsetWidth }} onClose={() => setSpaceMenuOpen(false)}>
+          <div className="space-card">
+            {spaceIcon}
+            <span><b>{activeSpace?.name ?? "个人空间"}</b>
+              <small>{inTeam ? (activeTeam?.connected ? "团队空间 · 已连接" : "团队空间 · 未连接") : "只在本机，不依赖服务器"}</small></span>
+          </div>
+          <hr />
           {localSpace && (
             <MenuItem
-              icon={activeSpace?.id === localSpace.id ? "check" : "device"}
+              icon="device" checked={activeSpace?.id === localSpace.id}
               onClick={() => {
                 setSpaceMenuOpen(false);
                 actions.selectSpace(localSpace.id);
@@ -312,7 +339,7 @@ export function Sidebar() {
           {hubSpaces.map((hs) => (
             <MenuItem
               key={hs.space_id}
-              icon={activeSpace?.id === hs.space_id ? "check" : "team"}
+              icon="team" checked={activeSpace?.id === hs.space_id}
               onClick={() => {
                 setSpaceMenuOpen(false);
                 actions.selectSpace(hs.space_id);
@@ -334,6 +361,9 @@ export function Sidebar() {
           >
             加入或部署团队…
           </MenuItem>
+          <hr />
+          <MenuItem icon="info" onClick={() => { setSpaceMenuOpen(false); openFeedbackDialog(); }}>反馈与诊断…</MenuItem>
+          <MenuItem icon="gear" kbd={hint(",")} dot={hasUpdate} onClick={() => { setSpaceMenuOpen(false); actions.go({ kind: "settings" }); }}>设置…</MenuItem>
         </Menu>
       )}
     </aside>
@@ -359,7 +389,7 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
             if (title) await api.updateTask(task.id, { op: "rename", title });
           })}
         >
-          重命名
+          重命名…
         </MenuItem>
         {task.status !== "done" && <MenuItem icon="checkCircle" onClick={run(() => api.updateTask(task.id, { op: "status", status: "done" }))}>标记完成</MenuItem>}
         <MenuItem
@@ -387,7 +417,7 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
             if (kept) toast("已删除任务", kept, "warn");
           })}
         >
-          {task.scratch ? "关闭并清理" : "删除"}
+          {task.scratch ? "关闭并清理…" : "删除…"}
         </MenuItem>
     </Menu>
   );

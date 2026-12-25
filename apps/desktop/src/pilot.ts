@@ -417,7 +417,7 @@ export function humanizePilotError(
       title: `${agentName} 当前额度不足或触发了限流`,
       summary: "上游模型服务暂时拒绝了本次请求。",
       steps: [
-        "稍等片刻后重试，或在输入框右下角切换其他模型 / 其他已登录的 Agent",
+        "稍等片刻后重试，或在输入框左下角切换其他模型 / 其他已登录的 Agent",
         "可在「概览」页查看各 Agent 当前剩余额度与重置时间",
       ],
       action: "open_agents",
