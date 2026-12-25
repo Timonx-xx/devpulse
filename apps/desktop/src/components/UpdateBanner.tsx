@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { formatBytes } from "../api";
+import { displayVersion } from "../version";
 import { actions, toastError, useStore } from "../store";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
@@ -38,7 +39,8 @@ export function UpdateBanner() {
   const openManualDownload = () => openUrl(manualUrl).catch(toastError);
 
   if (rollback && !installing) {
-    const prevLabel = rollback.from_tag ?? rollback.from_version;
+    const prevLabel = displayVersion(rollback.from_tag ?? rollback.from_version);
+    const targetLabel = displayVersion(rollback.target_tag);
     return (
       <div className="banner warn update-rollback-banner" role="alert">
         <Icon name="alert" />
@@ -47,12 +49,12 @@ export function UpdateBanner() {
             <strong>
               {rollback.restored
                 ? `更新失败，已自动回滚至上一版本 ${prevLabel}`
-                : `更新到 ${rollback.target_tag} 失败`}
+                : `更新到 ${targetLabel} 失败`}
             </strong>
-            <span className="pill">目标版本 {rollback.target_tag}</span>
+            <span className="pill">目标版本 {targetLabel}</span>
           </div>
           <div className="update-prog-wrap">
-            <small>{rollback.reason}</small>
+            <small>{displayVersion(rollback.reason)}</small>
           </div>
         </div>
         <div className="update-actions">
@@ -78,9 +80,9 @@ export function UpdateBanner() {
         <div className="banner-t">
           <div className="update-line">
             {installErr ? (
-              <strong>应用内更新失败{latest ? `（${latest.tag_name}）` : ""}</strong>
+              <strong>应用内更新失败{latest ? `（${displayVersion(latest.tag_name)}）` : ""}</strong>
             ) : (
-              <strong>发现新版本 {latest?.tag_name ?? ""}</strong>
+              <strong>发现新版本 {displayVersion(latest?.tag_name ?? "")}</strong>
             )}
             {latest?.prerelease && <span className="pill">预发布</span>}
             {!installErr && latest?.asset?.signed && (
@@ -88,14 +90,14 @@ export function UpdateBanner() {
             )}
             {!installErr && latest?.asset && (
               <span className="muted">
-                {latest.asset.name}
+                {displayVersion(latest.asset.name)}
                 {latest.asset.size ? ` · ${formatBytes(latest.asset.size)}` : ""}
               </span>
             )}
           </div>
           {installErr && (
             <div className="update-prog-wrap">
-              <small className="bad">{installErr}</small>
+              <small className="bad">{displayVersion(installErr)}</small>
             </div>
           )}
           {installing && progress && (
@@ -155,7 +157,7 @@ export function UpdateBanner() {
       {notesOpen && latest && (
         <Dialog
           wide
-          title={`新版本 ${latest.tag_name}`}
+          title={`新版本 ${displayVersion(latest.tag_name)}`}
           onClose={() => setNotesOpen(false)}
           actions={
             <>
@@ -189,14 +191,14 @@ export function UpdateBanner() {
         >
           <div className="update-meta">
             <span>
-              当前版本：<code>{check?.current_tag ?? check?.current_version}</code>
+              当前版本：<code>{displayVersion(check?.current_tag ?? check?.current_version ?? "")}</code>
             </span>
             <span>
-              目标版本：<code>{latest.tag_name}</code>
+              目标版本：<code>{displayVersion(latest.tag_name)}</code>
             </span>
             {latest.asset && (
               <span>
-                更新包：<code>{latest.asset.name}</code>
+                更新包：<code>{displayVersion(latest.asset.name)}</code>
                 {latest.asset.size ? `（${formatBytes(latest.asset.size)} · Ed25519 签名校验）` : "（Ed25519 签名校验）"}
               </span>
             )}

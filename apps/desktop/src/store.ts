@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
+import { displayVersion } from "./version";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 
 export type View =
@@ -468,9 +469,9 @@ export const actions = {
       });
       if (!silent) {
         if (res.has_update && res.latest) {
-          toast("发现新版本", `${res.latest.tag_name} 已可更新`, "info");
+          toast("发现新版本", `${displayVersion(res.latest.tag_name)} 已可更新`, "info");
         } else {
-          toast("已是最新版本", `当前为 DevPulse ${res.current_version}`, "success");
+          toast("已是最新版本", `当前为 DevPulse ${displayVersion(res.current_version)}`, "success");
         }
       }
       return res;

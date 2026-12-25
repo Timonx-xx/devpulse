@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use devpulse_core::Store;
 use devpulse_core::ids::now_ms;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{Emitter, State};
 use tauri_plugin_updater::{Error as UpdaterError, RemoteRelease, Update, UpdaterExt};
 use tokio::sync::Mutex;
@@ -174,7 +175,11 @@ pub struct UpdateTransaction {
     pub app_path: String,
     pub backup_path: Option<String>,
     pub backup_is_dir: bool,
+    /// 更新前程序的内容摘要，恢复前据此校验备份。
+    #[serde(default)]
+    pub backup_sha256: Option<String>,
     pub manual_download_url: String,
+    /// 已不使用，仅为旧版程序仍能读取该文件而保留。
     pub boot_attempts: u32,
     pub max_boot_attempts: u32,
     pub started_at: i64,
@@ -194,16 +199,6 @@ pub struct RollbackNotice {
     pub reason: String,
     pub rolled_back_at: i64,
     pub manual_download_url: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartupRollbackOutcome {
-    None,
-    Notice(RollbackNotice),
-    RelaunchRestored {
-        app_path: PathBuf,
-        notice: RollbackNotice,
-    },
 }
 
 fn tx_path(config_dir: &Path) -> PathBuf {
@@ -420,6 +415,11 @@ pub fn begin_update_transaction(
     manual_download_url: &str,
 ) -> Result<UpdateTransaction, String> {
     let backup = create_pre_update_backup(config_dir, app_path, is_dir).ok();
+    // 备份须与原程序一致才记录摘要，复制不完整时不会被用于恢复
+    let digest = backup
+        .as_deref()
+        .and_then(|b| content_sha256(b).ok())
+        .filter(|d| content_sha256(app_path).is_ok_and(|cur| cur == *d));
     let now = now_ms();
     let tx = UpdateTransaction {
         status: UpdateTxStatus::Installing,
@@ -430,6 +430,7 @@ pub fn begin_update_transaction(
         app_path: devpulse_runner::storage::strip_verbatim_prefix(&app_path.to_string_lossy()),
         backup_path: backup.map(|p| devpulse_runner::storage::strip_verbatim_prefix(&p.to_string_lossy())),
         backup_is_dir: is_dir,
+        backup_sha256: digest,
         manual_download_url: manual_download_url.to_string(),
         boot_attempts: 0,
         max_boot_attempts: DEFAULT_MAX_BOOT_ATTEMPTS,
@@ -453,6 +454,42 @@ pub fn mark_install_pending_verify(
     save_transaction(config_dir, tx)
 }
 
+/// 程序文件或 `.app` 目录的内容摘要（目录按相对路径排序后逐项计入）。
+fn content_sha256(path: &Path) -> Result<String, String> {
+    fn feed(h: &mut Sha256, path: &Path, rel: &Path) -> std::io::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        h.update(rel.to_string_lossy().as_bytes());
+        if meta.file_type().is_symlink() {
+            h.update(b"\0link\0");
+            h.update(std::fs::read_link(path)?.to_string_lossy().as_bytes());
+        } else if meta.is_dir() {
+            h.update(b"\0dir\0");
+            let mut names = std::fs::read_dir(path)?.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>()?;
+            names.sort();
+            for n in names {
+                feed(h, &path.join(&n), &rel.join(&n))?;
+            }
+        } else {
+            h.update(b"\0file\0");
+            h.update(meta.len().to_le_bytes());
+            std::io::copy(&mut std::fs::File::open(path)?, h)?;
+        }
+        Ok(())
+    }
+    let mut h = Sha256::new();
+    feed(&mut h, path, Path::new("")).map_err(|e| format!("校验程序文件失败 {}：{e}", path.display()))?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 确认待恢复的版本与更新前记录的摘要一致后才写回。
+fn restore_verified(backup: &Path, app_path: &Path, is_dir: bool, digest: Option<&str>) -> Result<(), String> {
+    match digest {
+        Some(d) if content_sha256(backup)? == d => restore_from_backup(backup, app_path, is_dir),
+        Some(_) => Err("上一版本备份已损坏，未写回".into()),
+        None => Err("上一版本备份缺少校验信息，未写回".into()),
+    }
+}
+
 /// 安装阶段失败时自动尝试回滚至上一版本并持久化回滚结果，返回面向用户的回滚提示。
 pub fn rollback_after_install_failure(
     config_dir: &Path,
@@ -464,14 +501,18 @@ pub fn rollback_after_install_failure(
     let mut restored = false;
     let mut restore_err: Option<String> = None;
 
-    if let Some(ref bp) = tx.backup_path {
-        match restore_from_backup(Path::new(bp), &app_path, tx.backup_is_dir) {
+    let digest = tx.backup_sha256.as_deref();
+    if digest.is_some_and(|d| content_sha256(&app_path).is_ok_and(|cur| cur == d)) {
+        // 磁盘上仍是完好的旧版，不必改写
+        restored = true;
+    } else if let Some(ref bp) = tx.backup_path {
+        match restore_verified(Path::new(bp), &app_path, tx.backup_is_dir, digest) {
             Ok(()) => restored = true,
             Err(e) => restore_err = Some(e),
         }
     }
     if !restored && let Some(tb) = tauri_err_backup {
-        match restore_from_backup(tb, &app_path, tb.is_dir()) {
+        match restore_verified(tb, &app_path, tb.is_dir(), digest) {
             Ok(()) => {
                 restored = true;
                 restore_err = None;
@@ -503,117 +544,94 @@ pub fn rollback_after_install_failure(
     notice_from_tx(tx)
 }
 
+/// 同一版本：两边都带后缀时须完全一致（同号不同提交不算同一版），任一边没有后缀时只比 `x.y.z`。
 fn version_eq(a: &str, b: &str) -> bool {
-    let na = a.trim().trim_start_matches(['v', 'V']);
-    let nb = b.trim().trim_start_matches(['v', 'V']);
-    na.eq_ignore_ascii_case(nb)
+    let strip = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase();
+    let (na, nb) = (strip(a), strip(b));
+    if na == nb {
+        return true;
+    }
+    match (parse_semver(&na), parse_semver(&nb)) {
+        (Some(x), Some(y)) if x.prerelease.is_empty() || y.prerelease.is_empty() => {
+            (x.major, x.minor, x.patch) == (y.major, y.minor, y.patch)
+        }
+        _ => false,
+    }
 }
 
-/// 启动自检与崩溃循环自动回滚：
-/// - 若上次更新停在 `Installing`（安装中途崩溃），立即从备份恢复上一版本；
-/// - 若处于 `PendingVerify` 但实际仍停留在旧版本（如静默安装器异常退出未替换程序），记录回滚提示；
-/// - 若处于 `PendingVerify` 且新版本连续启动超过 `max_boot_attempts` 次仍未通过健康检查，自动恢复上一版本并通知调用方重启回旧版。
-pub fn startup_verify_or_rollback(
+/// 当前运行的程序相对更新事务处于哪一版。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunningAt {
+    Target,
+    Previous,
+    /// 两者都不是：用户已自行安装其他版本，旧事务作废。
+    Other,
+}
+
+fn running_at(tx: &UpdateTransaction, version: &str, tag: Option<&str>) -> RunningAt {
+    let is = |v: &str, t: Option<&str>| {
+        version_eq(version, v) || tag.zip(t).is_some_and(|(a, b)| version_eq(a, b))
+    };
+    if is(&tx.target_version, Some(&tx.target_tag)) {
+        RunningAt::Target
+    } else if is(&tx.from_version, tx.from_tag.as_deref()) {
+        RunningAt::Previous
+    } else {
+        RunningAt::Other
+    }
+}
+
+/// 启动校验，以当前实际运行的版本为准，任何情况下都不改动磁盘上的程序：
+/// - 已是目标版本：更新成功，清掉待确认标记、回滚提示与备份。Windows 安装器会直接结束旧进程，
+///   事务常停在 `Installing`，不能据此认定安装中断；
+/// - 仍是更新前版本：安装没有生效，返回提示；
+/// - 两者都不是：用户已自行安装其他版本，旧事务作废。
+pub fn startup_verify(
     config_dir: &Path,
     running_version: &str,
     running_tag: Option<&str>,
-) -> StartupRollbackOutcome {
-    let Some(mut tx) = load_transaction(config_dir) else {
-        return StartupRollbackOutcome::None;
-    };
-
-    match tx.status {
-        UpdateTxStatus::Verified => StartupRollbackOutcome::None,
-        UpdateTxStatus::RolledBack | UpdateTxStatus::RollbackFailed => {
-            if tx.acknowledged {
-                StartupRollbackOutcome::None
-            } else {
-                StartupRollbackOutcome::Notice(notice_from_tx(&tx))
-            }
-        }
-        UpdateTxStatus::Installing => {
-            let notice = rollback_after_install_failure(
-                config_dir,
-                &mut tx,
-                None,
-                "上次更新在安装阶段异常中断",
-            );
-            StartupRollbackOutcome::Notice(notice)
-        }
-        UpdateTxStatus::PendingVerify => {
-            let on_target = version_eq(running_version, &tx.target_version)
-                || running_tag.is_some_and(|t| version_eq(t, &tx.target_tag));
-            let on_previous = version_eq(running_version, &tx.from_version)
-                || running_tag
-                    .zip(tx.from_tag.as_deref())
-                    .is_some_and(|(a, b)| version_eq(a, b));
-
-            if on_previous && !on_target {
-                let now = now_ms();
-                let prev_label = tx.from_tag.as_deref().unwrap_or(&tx.from_version);
-                tx.status = UpdateTxStatus::RolledBack;
-                tx.updated_at = now;
-                tx.rolled_back_at = Some(now);
-                tx.acknowledged = false;
-                tx.reason = Some(format!(
-                    "更新到 {} 未能完成安装，已自动保留并回退至上一版本 {}（本地数据与配置完好）。",
-                    tx.target_tag, prev_label
-                ));
-                let _ = save_transaction(config_dir, &tx);
-                cleanup_backup_dir(config_dir);
-                return StartupRollbackOutcome::Notice(notice_from_tx(&tx));
-            }
-
-            tx.boot_attempts = tx.boot_attempts.saturating_add(1);
-            tx.updated_at = now_ms();
-            if tx.boot_attempts > tx.max_boot_attempts.max(1) {
-                let app_path = PathBuf::from(&tx.app_path);
-                let attempts = tx.boot_attempts;
-                let notice = rollback_after_install_failure(
-                    config_dir,
-                    &mut tx,
-                    None,
-                    &format!("新版本连续 {attempts} 次启动未通过健康检查"),
-                );
-                if notice.restored {
-                    return StartupRollbackOutcome::RelaunchRestored { app_path, notice };
-                }
-                return StartupRollbackOutcome::Notice(notice);
-            }
-            let _ = save_transaction(config_dir, &tx);
-            StartupRollbackOutcome::None
-        }
+) -> Option<RollbackNotice> {
+    let mut tx = load_transaction(config_dir)?;
+    if tx.status == UpdateTxStatus::Verified {
+        return None;
     }
-}
-
-/// 前端就绪健康检查通过后调用：将 `PendingVerify` 标记为 `Verified` 并清理上一版本备份释放空间。
-pub fn mark_update_healthy(config_dir: &Path, running_version: &str) -> bool {
-    let Some(mut tx) = load_transaction(config_dir) else {
-        return false;
-    };
-    if tx.status != UpdateTxStatus::PendingVerify {
-        return false;
+    let now = now_ms();
+    if running_at(&tx, running_version, running_tag) != RunningAt::Previous {
+        tx.status = UpdateTxStatus::Verified;
+        tx.acknowledged = true;
+        tx.updated_at = now;
+        if save_transaction(config_dir, &tx).is_ok() {
+            cleanup_backup_dir(config_dir);
+        }
+        return None;
     }
-    let matches_target = version_eq(running_version, &tx.target_version)
-        || parse_semver(running_version)
-            .zip(parse_semver(&tx.target_version))
-            .is_some_and(|(cur, tgt)| cur >= tgt);
-    if !matches_target {
-        return false;
-    }
-    tx.status = UpdateTxStatus::Verified;
-    tx.updated_at = now_ms();
-    tx.acknowledged = true;
-    if save_transaction(config_dir, &tx).is_ok() {
+    if matches!(tx.status, UpdateTxStatus::Installing | UpdateTxStatus::PendingVerify) {
+        tx.reason = Some(format!(
+            "更新到 {} 未能完成安装，仍在使用 {}（本地数据与配置完好）。",
+            tx.target_tag,
+            tx.from_tag.as_deref().unwrap_or(&tx.from_version)
+        ));
+        tx.status = UpdateTxStatus::RolledBack;
+        tx.updated_at = now;
+        tx.rolled_back_at = Some(now);
+        tx.acknowledged = false;
+        let _ = save_transaction(config_dir, &tx);
         cleanup_backup_dir(config_dir);
-        return true;
     }
-    false
+    (!tx.acknowledged).then(|| notice_from_tx(&tx))
 }
 
-pub fn load_pending_rollback_notice(config_dir: &Path) -> Option<RollbackNotice> {
+/// 未确认的回滚提示；只有当前确实运行在更新前版本时才返回。
+pub fn load_pending_rollback_notice(
+    config_dir: &Path,
+    running_version: &str,
+    running_tag: Option<&str>,
+) -> Option<RollbackNotice> {
     let tx = load_transaction(config_dir)?;
-    if matches!(tx.status, UpdateTxStatus::RolledBack | UpdateTxStatus::RollbackFailed) && !tx.acknowledged {
+    if matches!(tx.status, UpdateTxStatus::RolledBack | UpdateTxStatus::RollbackFailed)
+        && !tx.acknowledged
+        && running_at(&tx, running_version, running_tag) == RunningAt::Previous
+    {
         Some(notice_from_tx(&tx))
     } else {
         None
@@ -1457,7 +1475,7 @@ pub fn update_dismiss(st: State<'_, AppState>, tag: Option<String>) -> CmdResult
 
 #[tauri::command]
 pub fn update_rollback_status(st: State<'_, AppState>) -> Option<RollbackNotice> {
-    load_pending_rollback_notice(&st.config_dir)
+    load_pending_rollback_notice(&st.config_dir, env!("DEVPULSE_VERSION"), build_tag())
 }
 
 #[tauri::command]
@@ -2358,102 +2376,86 @@ mod tests {
         assert_eq!(std::fs::read(&bin).unwrap(), b"PREVIOUS_V0_2_46_BINARY");
 
         // 未确认前可通过 load_pending_rollback_notice 读取，确认后清掉并删除备份
-        assert_eq!(load_pending_rollback_notice(&cfg_dir), Some(notice));
+        assert_eq!(load_pending_rollback_notice(&cfg_dir, "0.2.46", Some("v0.2.46")), Some(notice));
         acknowledge_rollback_notice(&cfg_dir).unwrap();
-        assert_eq!(load_pending_rollback_notice(&cfg_dir), None);
+        assert_eq!(load_pending_rollback_notice(&cfg_dir, "0.2.46", Some("v0.2.46")), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Windows 安装器会直接结束旧进程，事务停在 `Installing`；新版启动不得误判为失败并写回旧程序。
     #[test]
-    fn post_update_crash_loop_triggers_automatic_rollback_and_healthy_boot_verifies() {
-        let base = std::env::temp_dir().join(format!("dp-upd-crash-{}", devpulse_core::ids::new_id()));
-        let cfg_dir = base.join("config");
-        let app_bundle = base.join("DevPulse.app");
-        std::fs::create_dir_all(app_bundle.join("Contents/MacOS")).unwrap();
-        std::fs::write(app_bundle.join("Contents/MacOS/DevPulse"), b"OLD_APP_V1").unwrap();
+    fn successful_update_never_shows_rollback_banner() {
+        const FROM: &str = "0.2.50-v2-rust.aaaaaaa1";
+        const TO: &str = "0.2.53-v2-rust.bbbbbbb2";
+        let base = std::env::temp_dir().join(format!("dp-upd-ok-{}", devpulse_core::ids::new_id()));
+        let begin = |name: &str| {
+            let cfg = base.join(name);
+            let bin = base.join(format!("{name}.exe"));
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(&bin, b"OLD").unwrap();
+            let tx = begin_update_transaction(
+                &cfg, &bin, false, FROM, Some(&format!("v{FROM}")), TO, &format!("v{TO}"), "https://example.com",
+            )
+            .unwrap();
+            std::fs::write(&bin, b"NEW").unwrap();
+            (cfg, bin, tx)
+        };
+        let status = |cfg: &Path| load_transaction(cfg).unwrap().status;
+        let to_tag = format!("v{TO}");
+        let from_tag = format!("v{FROM}");
 
-        let mut tx = begin_update_transaction(
-            &cfg_dir,
-            &app_bundle,
-            true,
-            "0.2.46",
-            Some("v0.2.46"),
-            "0.2.47",
-            "v0.2.47",
-            "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47",
-        )
-        .unwrap();
-        // 模拟新版本替换了 .app 目录并进入 PendingVerify
-        std::fs::write(app_bundle.join("Contents/MacOS/DevPulse"), b"CRASHING_NEW_V2").unwrap();
-        mark_install_pending_verify(&cfg_dir, &mut tx).unwrap();
-
-        // 第 1、2 次启动未完成前端健康检查即崩溃 -> 递增尝试次数
-        assert_eq!(
-            startup_verify_or_rollback(&cfg_dir, "0.2.47", Some("v0.2.47")),
-            StartupRollbackOutcome::None
-        );
-        assert_eq!(
-            startup_verify_or_rollback(&cfg_dir, "0.2.47", Some("v0.2.47")),
-            StartupRollbackOutcome::None
-        );
-        // 第 3 次超过 max_boot_attempts=2 -> 自动恢复上一版并通知重启回旧版
-        match startup_verify_or_rollback(&cfg_dir, "0.2.47", Some("v0.2.47")) {
-            StartupRollbackOutcome::RelaunchRestored { app_path, notice } => {
-                assert_eq!(app_path, app_bundle);
-                assert!(notice.restored);
-                assert!(notice.reason.contains("自动回滚"));
-            }
-            other => panic!("expected RelaunchRestored, got {other:?}"),
+        // 停在 Installing，但当前已是目标版本：反复启动都不提示、不写回旧程序
+        let (cfg, bin, tx) = begin("installing");
+        assert_eq!(tx.status, UpdateTxStatus::Installing);
+        for _ in 0..5 {
+            assert_eq!(startup_verify(&cfg, TO, Some(&to_tag)), None);
         }
-        assert_eq!(
-            std::fs::read(app_bundle.join("Contents/MacOS/DevPulse")).unwrap(),
-            b"OLD_APP_V1"
-        );
+        assert_eq!(std::fs::read(&bin).unwrap(), b"NEW");
+        assert_eq!(status(&cfg), UpdateTxStatus::Verified);
+        assert_eq!(load_pending_rollback_notice(&cfg, TO, Some(&to_tag)), None);
+        assert!(!cfg.join(UPDATE_BACKUP_DIR).join(UPDATE_PREV_SUBDIR).exists());
 
-        // 另一组场景：正常升级并在前端就绪后调用 mark_update_healthy -> 标记 Verified 并清理备份
-        let cfg_ok = base.join("config-ok");
-        let mut tx_ok = begin_update_transaction(
-            &cfg_ok,
-            &app_bundle,
-            true,
-            "0.2.46",
-            Some("v0.2.46"),
-            "0.2.47",
-            "v0.2.47",
-            "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47",
-        )
-        .unwrap();
-        mark_install_pending_verify(&cfg_ok, &mut tx_ok).unwrap();
-        assert_eq!(
-            startup_verify_or_rollback(&cfg_ok, "0.2.47", Some("v0.2.47")),
-            StartupRollbackOutcome::None
-        );
-        assert!(mark_update_healthy(&cfg_ok, "0.2.47"));
-        assert!(!cfg_ok.join(UPDATE_BACKUP_DIR).join(UPDATE_PREV_SUBDIR).exists());
-        assert_eq!(load_pending_rollback_notice(&cfg_ok), None);
+        // 旧版留下的误判记录：运行回滚版本时才提示，运行目标版本时自动清除
+        let (cfg, _, mut tx) = begin("stale");
+        rollback_after_install_failure(&cfg, &mut tx, None, "上次更新在安装阶段异常中断");
+        assert_eq!(load_pending_rollback_notice(&cfg, TO, Some(&to_tag)), None);
+        assert!(load_pending_rollback_notice(&cfg, FROM, Some(&from_tag)).is_some());
+        assert!(startup_verify(&cfg, FROM, Some(&from_tag)).is_some());
+        assert_eq!(startup_verify(&cfg, TO, Some(&to_tag)), None);
+        assert_eq!(status(&cfg), UpdateTxStatus::Verified);
+        assert_eq!(load_pending_rollback_notice(&cfg, FROM, Some(&from_tag)), None);
 
-        // 另一组场景：Windows NSIS 静默安装中途失败，重启后仍在旧版本 -> 识别并展示已自动保留上一版提示
-        let cfg_win = base.join("config-win");
-        let mut tx_win = begin_update_transaction(
-            &cfg_win,
-            &app_bundle,
-            true,
-            "0.2.46",
-            Some("v0.2.46"),
-            "0.2.47",
-            "v0.2.47",
-            "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47",
-        )
-        .unwrap();
-        mark_install_pending_verify(&cfg_win, &mut tx_win).unwrap();
-        match startup_verify_or_rollback(&cfg_win, "0.2.46", Some("v0.2.46")) {
-            StartupRollbackOutcome::Notice(n) => {
-                assert!(n.restored);
-                assert!(n.reason.contains("v0.2.46"));
-            }
-            other => panic!("expected Notice, got {other:?}"),
-        }
+        // 停在 Installing 且仍是旧版本：提示安装未生效，启动时不改动程序文件，确认后不再提示
+        let (cfg, bin, _) = begin("not-installed");
+        let n = startup_verify(&cfg, FROM, Some(&from_tag)).unwrap();
+        assert!(n.reason.contains("未能完成安装"));
+        assert_eq!(std::fs::read(&bin).unwrap(), b"NEW");
+        acknowledge_rollback_notice(&cfg).unwrap();
+        assert_eq!(startup_verify(&cfg, FROM, Some(&from_tag)), None);
 
+        // 备份损坏：不写回，如实报告恢复受阻
+        let (cfg, bin, mut tx) = begin("bad-backup");
+        std::fs::write(tx.backup_path.as_deref().unwrap(), b"TRUNC").unwrap();
+        let n = rollback_after_install_failure(&cfg, &mut tx, None, "写入失败");
+        assert!(!n.restored && n.reason.contains("备份已损坏"));
+        assert_eq!(std::fs::read(&bin).unwrap(), b"NEW");
+
+        // 目录形式（.app）同样先校验再恢复
+        let app = base.join("Demo.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        std::fs::write(app.join("Contents/bin"), b"OLD").unwrap();
+        let cfg = base.join("dir");
+        let mut tx = begin_update_transaction(&cfg, &app, true, FROM, None, TO, &to_tag, "https://example.com").unwrap();
+        std::fs::write(app.join("Contents/bin"), b"HALF").unwrap();
+        assert!(rollback_after_install_failure(&cfg, &mut tx, None, "写入失败").restored);
+        assert_eq!(std::fs::read(app.join("Contents/bin")).unwrap(), b"OLD");
+
+        // 用户自行装了别的版本：旧事务作废
+        let (cfg, _, _) = begin("other");
+        assert_eq!(startup_verify(&cfg, "0.2.60", None), None);
+        assert_eq!(status(&cfg), UpdateTxStatus::Verified);
+
+        assert!(version_eq("v0.2.53", TO) && !version_eq("0.2.53-v2-rust.ccccccc3", TO) && !version_eq(FROM, TO));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
+import { displayVersion } from "../version";
 import { actions, toast, toastError, useStore } from "../store";
 import { groupProjectHooks, normLocalPath } from "../projects";
 import { setTheme, useTheme, type ThemePref } from "../theme";
@@ -1535,7 +1536,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
     cfg?.manual_download_url ??
     "https://github.com/Timonx-xx/devpulse/releases/latest";
   const versionLabel = info
-    ? `DevPulse ${info.build_tag ?? info.version}${!info.build_tag && info.build_commit ? ` (${info.build_commit})` : ""}`
+    ? `DevPulse ${displayVersion(info.build_tag ?? info.version)}${info.build_commit ? ` (${info.build_commit})` : ""}`
     : "—";
 
   const statusText = checking
@@ -1552,7 +1553,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
       : !check
         ? "尚未检查"
         : check.has_update && latest
-          ? <>发现新版本 {latest.tag_name}</>
+          ? <>发现新版本 {displayVersion(latest.tag_name)}</>
           : <><span className="dot dot-ok" />已是最新版本</>;
 
   const statusDesc = check
@@ -1651,8 +1652,8 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
           <div className="fr stack update-card">
             <div className="update-card-h">
               <div className="update-line">
-                <strong>{latest.name || latest.tag_name}</strong>
-                <span className="pill">{latest.tag_name}</span>
+                <strong>{displayVersion(latest.name || latest.tag_name)}</strong>
+                <span className="pill">{displayVersion(latest.tag_name)}</span>
                 {latest.prerelease && <span className="pill s-attention">预发布</span>}
                 {latest.asset?.signed && <span className="pill">Ed25519 签名校验</span>}
               </div>
@@ -1680,12 +1681,12 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
             </div>
             <small className="muted">
               {latest.asset
-                ? `更新包：${latest.asset.name}${latest.asset.size ? `（${formatBytes(latest.asset.size)}）` : ""}`
+                ? `更新包：${displayVersion(latest.asset.name)}${latest.asset.size ? `（${formatBytes(latest.asset.size)}）` : ""}`
                 : "此版本不支持在当前设备上自动更新，请手动下载安装包。"}
             </small>
             {installErr && (
               <div className="banner warn small">
-                <span className="banner-t">{installErr}</span>
+                <span className="banner-t">{displayVersion(installErr)}</span>
                 <button className="btn small primary" onClick={() => openUrl(manualUrl).catch(toastError)}>
                   <Icon name="external" size={14} />下载安装包
                 </button>

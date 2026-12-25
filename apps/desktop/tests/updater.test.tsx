@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "../src/api";
+import { displayVersion } from "../src/version";
 import { actions } from "../src/store";
 import { UpdateBanner } from "../src/components/UpdateBanner";
 import { About } from "../src/pages/SettingsPage";
@@ -93,7 +94,7 @@ test("发现签名更新时一键触发静默安装；失败时显示可读中�
     root.render(<UpdateBanner />);
   });
 
-  expect(container.textContent).toContain("发现新版本 v0.2.29-v2-rust.abc1234");
+  expect(container.textContent).toContain("发现新版本 v0.2.29");
   expect(container.textContent).toContain("签名校验 · 静默重启");
   const installBtn = [...container.querySelectorAll("button")].find((b) =>
     b.textContent?.includes("一键更新并重启"),
@@ -177,7 +178,7 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
   expect(buttonTexts).not.toContain("恢复默认");
 
   // 2. 正式版 Release 展示无「预发布」标签
-  expect(container.textContent).toContain("v0.2.36-v2-rust.726173c0");
+  expect(container.textContent).toContain("v0.2.36");
   expect(container.querySelector(".update-card .pill.s-attention")).toBeNull();
 
   // 3. 接收预发布版本开关默认关闭，手动勾选后仅提交 include_prerelease: true 并重新检查
@@ -291,7 +292,7 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
   expect(buttonTexts).not.toContain("恢复默认");
 
   // 2. 正式版 Release 展示无「预发布」标签
-  expect(container.textContent).toContain("v0.2.36-v2-rust.726173c0");
+  expect(container.textContent).toContain("v0.2.36");
   expect(container.querySelector(".update-card .pill.s-attention")).toBeNull();
 
   // 3. 接收预发布版本开关默认关闭，手动勾选后仅提交 include_prerelease: true 并重新检查
@@ -306,6 +307,29 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
 
   expect(api.updateSaveConfig).toHaveBeenCalledWith({ include_prerelease: true });
   expect(sw.checked).toBe(true);
+});
+
+test("显示用版本号去掉旧分支后缀，整段文字与文件名同样处理", async () => {
+  expect(displayVersion("v0.2.53-v2-rust.b3c46d3f")).toBe("v0.2.53");
+  expect(displayVersion("DevPulse_0.2.53-v2-rust.b3c46d3f_x64-setup.exe")).toBe("DevPulse_0.2.53_x64-setup.exe");
+  expect(displayVersion("v0.3.0-beta.1")).toBe("v0.3.0-beta.1");
+  await act(async () => {
+    actions.setUpdateRollback({
+      from_version: "0.2.50-v2-rust.aaaaaaa1",
+      from_tag: "v0.2.50-v2-rust.aaaaaaa1",
+      target_version: "0.2.53-v2-rust.bbbbbbb2",
+      target_tag: "v0.2.53-v2-rust.bbbbbbb2",
+      restored: true,
+      reason: "更新到 v0.2.53-v2-rust.bbbbbbb2 未能完成安装，仍在使用 v0.2.50-v2-rust.aaaaaaa1。",
+      rolled_back_at: 1,
+      manual_download_url: "https://example.com",
+    });
+    root.render(<UpdateBanner />);
+  });
+  const text = container.querySelector(".update-rollback-banner")!.textContent!;
+  expect(text).toContain("更新到 v0.2.53 未能完成安装，仍在使用 v0.2.50。");
+  expect(text).not.toContain("v2-rust");
+  await act(async () => actions.setUpdateRollback(null));
 });
 
 test("更新失败自动回滚后横幅展示回滚版本、原因、手动下载与确认关闭", async () => {
