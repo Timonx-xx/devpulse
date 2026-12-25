@@ -18,6 +18,7 @@ mod projects;
 mod recovery;
 mod replica;
 mod requirements;
+mod store;
 mod stream;
 #[cfg(test)]
 mod gameday_tests;
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
 use argon2::Argon2;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -296,6 +297,7 @@ impl Hub {
             replica::ensure_replica_migrations(conn, &cipher).map_err(|e| format!("升级完整加密副本表失败：{e}"))?;
             audit::migrate(conn).map_err(|e| format!("初始化审计表失败：{e}"))?;
             owner::migrate(conn).map_err(|e| format!("升级超级管理员失败：{e}"))?;
+            store::migrate(conn).map_err(|e| format!("初始化共享中心表失败：{e}"))?;
             projects::archive_empty_default_project(conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
             devpulse_core::remote::scrub_stored_remotes(conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
             Ok(())
@@ -515,7 +517,7 @@ async fn health(State(hub): State<Hub>) -> ApiResult {
     let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
-    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "protocol_min": devpulse_core::protocol::MIN, "protocol_max": devpulse_core::protocol::CURRENT, "version": env!("CARGO_PKG_VERSION"), "features": ["owner", "audit"], "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
+    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "protocol_min": devpulse_core::protocol::MIN, "protocol_max": devpulse_core::protocol::CURRENT, "version": env!("CARGO_PKG_VERSION"), "features": ["owner", "audit", "store"], "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
 }
 
 fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
@@ -2251,6 +2253,13 @@ fn app(hub: Hub) -> Router {
         .route("/api/team/close", post(close_team))
         .route("/api/team/owner/transfer", get(owner::get_transfer).post(owner::post_transfer))
         .route("/api/audit", get(audit::list))
+        .route("/api/store/items", get(store::list).post(store::create).layer(DefaultBodyLimit::max(store::BODY_LIMIT)))
+        .route("/api/store/items/{id}", get(store::get).put(store::edit))
+        .route("/api/store/items/{id}/versions", post(store::publish).layer(DefaultBodyLimit::max(store::BODY_LIMIT)))
+        .route("/api/store/items/{id}/versions/{v}", get(store::get_version))
+        .route("/api/store/items/{id}/status", post(store::set_status))
+        .route("/api/store/items/{id}/recommend", post(store::recommend))
+        .route("/api/store/moderation", get(store::moderation))
         .route("/api/projects", get(projects::list_projects).post(projects::create_project))
         .route("/api/projects/{id}", axum::routing::put(projects::update_project).delete(projects::delete_project))
         .route("/api/projects/{id}/members", get(projects::list_project_members).post(projects::upsert_project_member))

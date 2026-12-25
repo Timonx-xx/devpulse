@@ -1,0 +1,637 @@
+//! 共享中心目录：上架、发版、推荐、下架。不触发任何安装。
+//!
+//! 可见性：通用条目全团队可见；项目专属条目只看成员表，越权统一 404。
+//! 唯一例外是未加入项目的管理员可凭标题与发布者下架（`/api/store/moderation`）。
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use devpulse_core::ids::{new_id, now_ms};
+use devpulse_core::sanitize::detect_secret_reason;
+use devpulse_core::store_pkg::{self, Manifest, PkgFile};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{ApiError, ApiResult, Hub, User, audit, bad, projects::is_project_member, push_event, require_admin};
+
+/// 5 MiB 内容经 Base64 后约 6.7 MiB。
+pub const BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS store_items (
+           id TEXT PRIMARY KEY,
+           kind TEXT NOT NULL CHECK (kind IN ('rule','skill','mcp')),
+           scope TEXT NOT NULL CHECK (scope IN ('general','project')),
+           project_id TEXT REFERENCES hub_projects(id),
+           slug TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+           -- 不设外键：注销成员会硬删 users 行，条目须保留署名
+           author_id TEXT NOT NULL, author_name TEXT NOT NULL,
+           forked_from TEXT, forked_credit TEXT,
+           latest_version INTEGER NOT NULL,
+           status TEXT NOT NULL DEFAULT 'listed' CHECK (status IN ('listed','withdrawn','removed')),
+           security_flag INTEGER NOT NULL DEFAULT 0, status_reason TEXT,
+           recommended_at INTEGER, recommended_by TEXT,
+           created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+           CHECK ((scope='project') = (project_id IS NOT NULL))
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_store_items_slug ON store_items(kind, scope, COALESCE(project_id,''), slug);
+         CREATE TABLE IF NOT EXISTS store_versions (
+           item_id TEXT NOT NULL REFERENCES store_items(id), version INTEGER NOT NULL,
+           manifest_json TEXT NOT NULL, digest TEXT NOT NULL, changelog TEXT NOT NULL DEFAULT '',
+           published_by TEXT NOT NULL, published_at INTEGER NOT NULL, withdrawn_at INTEGER,
+           PRIMARY KEY (item_id, version)
+         );
+         CREATE TABLE IF NOT EXISTS store_blobs (
+           sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL
+         );",
+    )
+}
+
+struct Item {
+    id: String,
+    kind: String,
+    project_id: Option<String>,
+    project_name: Option<String>,
+    slug: String,
+    name: String,
+    summary: String,
+    author_id: String,
+    author_name: String,
+    author_active: bool,
+    forked_credit: Option<String>,
+    latest_version: i64,
+    status: String,
+    security: bool,
+    status_reason: Option<String>,
+    recommended: bool,
+    created_at: i64,
+    updated_at: i64,
+    manifest: String,
+}
+
+const SELECT: &str = "SELECT i.id,i.kind,i.project_id,p.name,i.slug,i.name,i.summary,i.author_id,i.author_name,
+    EXISTS(SELECT 1 FROM users u WHERE u.id=i.author_id),i.forked_credit,i.latest_version,i.status,i.security_flag,
+    i.status_reason,i.recommended_at IS NOT NULL,i.created_at,i.updated_at,v.manifest_json
+  FROM store_items i JOIN store_versions v ON v.item_id=i.id AND v.version=i.latest_version
+  LEFT JOIN hub_projects p ON p.id=i.project_id";
+
+fn row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: r.get(0)?, kind: r.get(1)?, project_id: r.get(2)?, project_name: r.get(3)?, slug: r.get(4)?, name: r.get(5)?,
+        summary: r.get(6)?, author_id: r.get(7)?, author_name: r.get(8)?, author_active: r.get(9)?, forked_credit: r.get(10)?,
+        latest_version: r.get(11)?, status: r.get(12)?, security: r.get(13)?, status_reason: r.get(14)?, recommended: r.get(15)?,
+        created_at: r.get(16)?, updated_at: r.get(17)?, manifest: r.get(18)?,
+    })
+}
+
+fn missing() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "条目不存在或无权查看".into())
+}
+
+fn find(db: &Connection, id: &str) -> Result<Item, ApiError> {
+    db.query_row(&format!("{SELECT} WHERE i.id=?1"), [id], row).optional()?.ok_or_else(missing)
+}
+
+impl Item {
+    fn in_scope(&self, db: &Connection, user: &User) -> rusqlite::Result<bool> {
+        self.project_id.as_deref().map_or(Ok(true), |p| is_project_member(db, &user.id, p))
+    }
+
+    /// 推荐、下架权：通用条目为管理员，专属条目为已加入的管理员或项目维护者。
+    fn can_moderate(&self, db: &Connection, user: &User) -> rusqlite::Result<bool> {
+        let Some(pid) = self.project_id.as_deref() else { return Ok(user.role == "admin") };
+        if !is_project_member(db, &user.id, pid)? {
+            return Ok(false);
+        }
+        Ok(user.role == "admin" || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hub_project_members WHERE project_id=?1 AND user_id=?2 AND project_role='maintainer')",
+            params![pid, user.id], |r| r.get::<_, bool>(0),
+        )?)
+    }
+
+    fn visible(&self, db: &Connection, user: &User) -> rusqlite::Result<bool> {
+        Ok(self.in_scope(db, user)?
+            && (self.status == "listed" || self.author_id == user.id || (self.status == "removed" && self.can_moderate(db, user)?)))
+    }
+
+    fn json(&self, db: &Connection, user: &User) -> rusqlite::Result<Value> {
+        let m: Option<Manifest> = serde_json::from_str(&self.manifest).ok();
+        let moderate = self.can_moderate(db, user)?;
+        Ok(json!({
+            "id": self.id, "kind": self.kind, "scope": if self.project_id.is_some() { "project" } else { "general" },
+            "project_id": self.project_id, "project_name": self.project_name, "slug": self.slug, "name": self.name,
+            "summary": self.summary, "author_id": self.author_id, "author_name": self.author_name,
+            "author_active": self.author_active, "forked_credit": self.forked_credit, "latest_version": self.latest_version,
+            "agents": m.as_ref().map(|m| &m.agents), "has_script": m.is_some_and(|m| m.files.iter().any(|f| f.script)),
+            "status": self.status, "security": self.security, "status_reason": self.status_reason,
+            "recommended": self.recommended, "created_at": self.created_at, "updated_at": self.updated_at,
+            "can_edit": self.author_id == user.id, "can_moderate": moderate,
+        }))
+    }
+
+    /// 审计只留标题与署名，不含说明和正文。
+    fn audit(&self, db: &Connection, user: &User, action: &str, mut detail: Value) -> rusqlite::Result<()> {
+        detail["name"] = json!(self.name);
+        detail["author_id"] = json!(self.author_id);
+        detail["author_name"] = json!(self.author_name);
+        audit::log(db, user, action, ("store_item", &self.id), self.project_id.as_deref(), detail)
+    }
+
+    fn notify(&self, hub: &Hub, actor: &User) {
+        match &self.project_id {
+            Some(p) => hub.stream.notify_projects(vec![p.clone()], "store.updated", &actor.id),
+            None => hub.stream.notify_team("store.updated", &actor.id),
+        }
+    }
+}
+
+fn load(db: &Connection, user: &User, id: &str) -> Result<Item, ApiError> {
+    let item = find(db, id)?;
+    if item.visible(db, user)? { Ok(item) } else { Err(missing()) }
+}
+
+fn text(label: &str, raw: &str, max: usize, required: bool) -> Result<String, ApiError> {
+    let v = raw.trim();
+    if required && v.is_empty() {
+        return Err(bad(&format!("请填写{label}")));
+    }
+    if v.chars().count() > max {
+        return Err(bad(&format!("{label}最多 {max} 字")));
+    }
+    if let Some(reason) = detect_secret_reason("", v) {
+        return Err(bad(&format!("{label}疑似包含敏感信息（{reason}）")));
+    }
+    Ok(v.to_string())
+}
+
+fn slug(kind: &str, raw: Option<&str>, id: &str) -> Result<String, ApiError> {
+    let v = raw.unwrap_or("").trim();
+    if v.is_empty() && kind != "skill" {
+        return Ok(format!("{kind}-{}", &store_id_tail(id)));
+    }
+    let ok = v.len() <= 64 && v.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && store_pkg::valid_segment(v);
+    if ok { Ok(v.into()) } else { Err(bad("标识需为 1-64 位小写字母、数字或短横线，且不能是系统保留名")) }
+}
+
+/// UUIDv7 前段是时间，取末段避免同刻创建时重复。
+fn store_id_tail(id: &str) -> String {
+    id.chars().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect()
+}
+
+fn insert_version(db: &Connection, item: &str, version: i64, m: &Manifest, blobs: &[Vec<u8>], changelog: &str, user: &User) -> rusqlite::Result<()> {
+    let now = now_ms();
+    for (meta, bytes) in m.files.iter().zip(blobs) {
+        db.execute("INSERT OR IGNORE INTO store_blobs VALUES (?1,?2,?3,?4)", params![meta.sha256, bytes, bytes.len() as i64, now])?;
+    }
+    db.execute(
+        "INSERT INTO store_versions VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
+        params![item, version, serde_json::to_string(m).unwrap_or_default(), m.digest(), changelog, user.id, now],
+    )?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    offset: i64,
+}
+
+pub async fn list(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<ListQuery>) -> ApiResult {
+    const PAGE: usize = 200;
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    // SQL 与 `Item::visible` 等价；逐行复核一次，条件写漏时宁可少给
+    let mut st = db.prepare(&format!(
+        "{SELECT} WHERE (i.project_id IS NULL OR (p.archived_at IS NULL AND EXISTS(
+             SELECT 1 FROM hub_project_members m WHERE m.project_id=i.project_id AND m.user_id=?1)))
+           AND (i.status='listed' OR i.author_id=?1 OR (i.status='removed' AND (?2 OR EXISTS(
+             SELECT 1 FROM hub_project_members m WHERE m.project_id=i.project_id AND m.user_id=?1 AND m.project_role='maintainer'))))
+         ORDER BY i.recommended_at IS NULL, i.updated_at DESC, i.id LIMIT ?3 OFFSET ?4"
+    ))?;
+    let mut rows: Vec<Item> = st
+        .query_map(params![user.id, user.role == "admin", PAGE as i64 + 1, q.offset.max(0)], row)?
+        .collect::<Result<_, _>>()?;
+    let has_more = rows.len() > PAGE;
+    rows.truncate(PAGE);
+    let mut items = Vec::with_capacity(rows.len());
+    for it in &rows {
+        if it.visible(&db, &user)? {
+            items.push(it.json(&db, &user)?);
+        }
+    }
+    Ok(Json(json!({"items": items, "has_more": has_more, "next_offset": q.offset.max(0) + rows.len() as i64})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewItem {
+    kind: String,
+    /// 空为通用
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    name: String,
+    #[serde(default)]
+    summary: String,
+    agents: Vec<String>,
+    files: Vec<PkgFile>,
+    #[serde(default)]
+    forked_from: Option<String>,
+}
+
+pub async fn create(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<NewItem>) -> ApiResult {
+    // 解码与扫描较慢，先鉴权并在锁外完成
+    hub.auth(&headers)?;
+    let (name, summary) = (text("名称", &req.name, 64, true)?, text("说明", &req.summary, 200, false)?);
+    let (m, blobs) = store_pkg::build(&req.kind, &req.agents, &req.files).map_err(|e| bad(&e))?;
+    let id = new_id();
+    let slug = slug(&req.kind, req.slug.as_deref(), &id)?;
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let user = hub.auth_db(&tx, &headers)?;
+    let project = req.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    if let Some(p) = project
+        && !is_project_member(&tx, &user.id, p)?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "项目不存在或你不是该项目成员".into()));
+    }
+    let origin = req.forked_from.as_deref().map(|f| load(&tx, &user, f)).transpose()?;
+    let taken: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM store_items WHERE kind=?1 AND COALESCE(project_id,'')=COALESCE(?2,'') AND slug=?3)",
+        params![req.kind, project, slug], |r| r.get(0),
+    )?;
+    if taken {
+        return Err(ApiError(StatusCode::CONFLICT, format!("标识「{slug}」已被占用，请换一个")));
+    }
+    let now = now_ms();
+    tx.execute(
+        "INSERT INTO store_items(id,kind,scope,project_id,slug,name,summary,author_id,author_name,forked_from,forked_credit,latest_version,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?12)",
+        params![id, req.kind, if project.is_some() { "project" } else { "general" }, project, slug, name, summary, user.id,
+            user.display_name, origin.as_ref().map(|o| &o.id), origin.as_ref().map(|o| format!("{}（{}）", o.name, o.author_name)), now],
+    )?;
+    insert_version(&tx, &id, 1, &m, &blobs, "", &user)?;
+    let item = find(&tx, &id)?;
+    item.audit(&tx, &user, "store.publish", json!({"kind": item.kind}))?;
+    let out = item.json(&tx, &user)?;
+    tx.commit()?;
+    item.notify(&hub, &user);
+    Ok(Json(json!({"item": out})))
+}
+
+pub async fn get(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    let item = load(&db, &user, &id)?;
+    let versions: Vec<Value> = db
+        .prepare("SELECT version,digest,changelog,published_at FROM store_versions WHERE item_id=?1 ORDER BY version DESC")?
+        .query_map([&id], |r| {
+            Ok(json!({"version": r.get::<_, i64>(0)?, "digest": r.get::<_, String>(1)?,
+                "changelog": r.get::<_, String>(2)?, "published_at": r.get::<_, i64>(3)?}))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(json!({"item": item.json(&db, &user)?, "versions": versions})))
+}
+
+/// 清单与全部文件。单个文件不提供按哈希直取，避免绕过项目权限。
+pub async fn get_version(State(hub): State<Hub>, headers: HeaderMap, Path((id, version)): Path<(String, i64)>) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    load(&db, &user, &id)?;
+    let (raw, digest): (String, String) = db
+        .query_row("SELECT manifest_json,digest FROM store_versions WHERE item_id=?1 AND version=?2", params![id, version], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .ok_or_else(missing)?;
+    let m: Manifest = serde_json::from_str(&raw).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "清单损坏".into()))?;
+    let mut files = Vec::with_capacity(m.files.len());
+    for f in &m.files {
+        let content: Vec<u8> = db.query_row("SELECT content FROM store_blobs WHERE sha256=?1", [&f.sha256], |r| r.get(0))?;
+        files.push(json!({"path": f.path, "script": f.script, "content": STANDARD.encode(content)}));
+    }
+    Ok(Json(json!({"version": version, "digest": digest, "manifest": m, "files": files})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditItem {
+    name: String,
+    #[serde(default)]
+    summary: String,
+}
+
+fn own(db: &Connection, user: &User, id: &str) -> Result<Item, ApiError> {
+    let item = load(db, user, id)?;
+    if item.author_id != user.id {
+        return Err(ApiError(StatusCode::FORBIDDEN, "只有作者可以修改，可另存为新条目".into()));
+    }
+    Ok(item)
+}
+
+pub async fn edit(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<EditItem>) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let user = hub.auth_db(&tx, &headers)?;
+    let item = own(&tx, &user, &id)?;
+    let (name, summary) = (text("名称", &req.name, 64, true)?, text("说明", &req.summary, 200, false)?);
+    tx.execute("UPDATE store_items SET name=?1,summary=?2,updated_at=?3 WHERE id=?4", params![name, summary, now_ms(), id])?;
+    item.audit(&tx, &user, "store.edit", json!({"to_name": name}))?;
+    tx.commit()?;
+    item.notify(&hub, &user);
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewVersion {
+    agents: Vec<String>,
+    files: Vec<PkgFile>,
+    #[serde(default)]
+    changelog: String,
+}
+
+pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<NewVersion>) -> ApiResult {
+    let kind = {
+        let db = hub.db();
+        let user = hub.auth_db(&db, &headers)?;
+        own(&db, &user, &id)?.kind
+    };
+    let changelog = text("版本说明", &req.changelog, 500, false)?;
+    let (m, blobs) = store_pkg::build(&kind, &req.agents, &req.files).map_err(|e| bad(&e))?;
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let user = hub.auth_db(&tx, &headers)?;
+    let item = own(&tx, &user, &id)?;
+    if item.status != "listed" {
+        return Err(ApiError(StatusCode::CONFLICT, "条目未上架，不能发布新版本".into()));
+    }
+    let same: bool = tx.query_row(
+        "SELECT digest=?3 FROM store_versions WHERE item_id=?1 AND version=?2", params![id, item.latest_version, m.digest()], |r| r.get(0),
+    )?;
+    if same {
+        return Err(bad("内容与当前版本相同"));
+    }
+    let version = item.latest_version + 1;
+    insert_version(&tx, &id, version, &m, &blobs, &changelog, &user)?;
+    tx.execute("UPDATE store_items SET latest_version=?1,updated_at=?2 WHERE id=?3", params![version, now_ms(), id])?;
+    item.audit(&tx, &user, "store.version", json!({"version": version}))?;
+    tx.commit()?;
+    item.notify(&hub, &user);
+    Ok(Json(json!({"ok": true, "version": version})))
+}
+
+#[derive(Deserialize)]
+pub struct StatusReq {
+    action: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// 作者：`withdraw` / `relist`；管理侧：`remove` / `security` / `restore`。均不影响已安装的内容。
+pub async fn set_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<StatusReq>) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let user = hub.auth_db(&tx, &headers)?;
+    let item = find(&tx, &id)?;
+    let by_author = matches!(req.action.as_str(), "withdraw" | "relist");
+    if by_author {
+        own(&tx, &user, &id)?;
+    } else if !item.can_moderate(&tx, &user)? && !remote_admin(&tx, &user, &item)? {
+        return Err(if item.visible(&tx, &user)? {
+            ApiError(StatusCode::FORBIDDEN, "无权下架或恢复此条目".into())
+        } else {
+            missing()
+        });
+    }
+    let (allowed, status, action): (&[&str], _, _) = match req.action.as_str() {
+        "withdraw" => (&["listed"], "withdrawn", "store.withdraw"),
+        "relist" => (&["withdrawn"], "listed", "store.relist"),
+        "remove" => (&["listed", "withdrawn"], "removed", "store.remove"),
+        "security" => (&["listed", "withdrawn", "removed"], "removed", "store.security"),
+        "restore" => (&["removed"], "listed", "store.restore"),
+        _ => return Err(bad("未知操作")),
+    };
+    if !allowed.contains(&item.status.as_str()) {
+        return Err(ApiError(StatusCode::CONFLICT, "条目状态已变化，请刷新后重试".into()));
+    }
+    let takedown = status == "removed";
+    let reason = text("理由", &req.reason, 200, takedown)?;
+    tx.execute(
+        "UPDATE store_items SET status=?1,security_flag=?2,status_reason=?3,updated_at=?4,
+           recommended_at=CASE WHEN ?1='listed' THEN recommended_at END, recommended_by=CASE WHEN ?1='listed' THEN recommended_by END
+         WHERE id=?5",
+        params![status, req.action == "security", takedown.then_some(&reason), now_ms(), id],
+    )?;
+    item.audit(&tx, &user, action, if takedown { json!({"reason": reason}) } else { json!({}) })?;
+    let seq = if by_author {
+        None
+    } else {
+        let title = if takedown { format!("「{}」已被下架", item.name) } else { format!("「{}」已恢复上架", item.name) };
+        push_event(&tx, &item.author_id, &user.id, "store_status", &id, &title, &reason)?
+    };
+    tx.commit()?;
+    if let Some(seq) = seq {
+        hub.stream.notify_user_event(&item.author_id, seq);
+    }
+    item.notify(&hub, &user);
+    Ok(Json(json!({"ok": true, "status": status})))
+}
+
+/// 未加入项目的管理员：仅限下架与恢复。已归档项目的条目一并隐藏。
+fn remote_admin(db: &Connection, user: &User, item: &Item) -> rusqlite::Result<bool> {
+    let Some(p) = item.project_id.as_deref() else { return Ok(false) };
+    Ok(user.role == "admin"
+        && item.status != "withdrawn"
+        && db.query_row("SELECT archived_at IS NULL FROM hub_projects WHERE id=?1", [p], |r| r.get::<_, bool>(0))?)
+}
+
+pub async fn moderation(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    require_admin(&user)?;
+    let items: Vec<Value> = db
+        .prepare(
+            "SELECT i.id,i.name,i.author_name,i.status,i.security_flag FROM store_items i JOIN hub_projects p ON p.id=i.project_id
+             WHERE p.archived_at IS NULL AND i.status<>'withdrawn'
+               AND NOT EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=i.project_id AND m.user_id=?1)
+             ORDER BY i.updated_at DESC, i.id LIMIT 500",
+        )?
+        .query_map([&user.id], |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "author_name": r.get::<_, String>(2)?,
+                "status": r.get::<_, String>(3)?, "security": r.get::<_, bool>(4)?}))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(json!({"items": items})))
+}
+
+#[derive(Deserialize)]
+pub struct RecommendReq {
+    on: bool,
+}
+
+pub async fn recommend(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<RecommendReq>) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let user = hub.auth_db(&tx, &headers)?;
+    let item = load(&tx, &user, &id)?;
+    if !item.can_moderate(&tx, &user)? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "无权推荐此条目".into()));
+    }
+    if item.status != "listed" {
+        return Err(ApiError(StatusCode::CONFLICT, "条目未上架，不能推荐".into()));
+    }
+    if item.recommended != req.on {
+        tx.execute(
+            "UPDATE store_items SET recommended_at=?1,recommended_by=?2 WHERE id=?3",
+            params![req.on.then(now_ms), req.on.then_some(&user.id), id],
+        )?;
+        item.audit(&tx, &user, if req.on { "store.recommend" } else { "store.unrecommend" }, json!({}))?;
+    }
+    tx.commit()?;
+    item.notify(&hub, &user);
+    Ok(Json(json!({"ok": true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner;
+
+    fn seed(h: &Hub, id: &str, role: &str) -> HeaderMap {
+        let db = h.db();
+        db.execute("INSERT INTO users VALUES (?1,?1,?1,'x',?2,0,NULL)", params![id, role]).unwrap();
+        let mut hm = HeaderMap::new();
+        hm.insert("authorization", format!("Bearer {}", h.issue_token(&db, id, None).unwrap()).parse().unwrap());
+        hm
+    }
+    fn rule(body: &str) -> Value {
+        json!([{"path": "RULE.md", "content": STANDARD.encode(body)}])
+    }
+    async fn add(h: &Hub, who: &HeaderMap, project: Option<&str>, name: &str) -> Result<String, ApiError> {
+        let req = json!({"kind":"rule","project_id":project,"name":name,"summary":"说明","agents":["codex"],"files":rule(name)});
+        let v = create(State(h.clone()), who.clone(), Json(serde_json::from_value(req).unwrap())).await?.0;
+        Ok(v["item"]["id"].as_str().unwrap().into())
+    }
+    async fn names(h: &Hub, who: &HeaderMap) -> Vec<String> {
+        let v = list(State(h.clone()), who.clone(), Query(ListQuery { offset: 0 })).await.unwrap().0;
+        v["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().into()).collect()
+    }
+    async fn status(h: &Hub, who: &HeaderMap, id: &str, action: &str, reason: &str) -> Result<(), StatusCode> {
+        set_status(State(h.clone()), who.clone(), Path(id.into()), Json(StatusReq { action: action.into(), reason: reason.into() }))
+            .await.map(|_| ()).map_err(|e| e.0)
+    }
+    async fn logs(h: &Hub, who: &HeaderMap) -> String {
+        audit::list(State(h.clone()), who.clone(), Query(serde_json::from_value(json!({})).unwrap())).await.unwrap().0.to_string()
+    }
+
+    /// boss 为超级管理员但未加入 p1；amy 为维护者，bob 为成员，eve 在项目外。项目对团队可见。
+    fn setup() -> (Hub, [HeaderMap; 4]) {
+        let h = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let who = [seed(&h, "boss", "admin"), seed(&h, "amy", "member"), seed(&h, "bob", "member"), seed(&h, "eve", "member")];
+        {
+            let db = h.db();
+            owner::set_owner(&db, "boss").unwrap();
+            db.execute_batch(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('p1','p1','甲','team','amy',1,1);
+                 INSERT INTO hub_project_members VALUES ('p1','amy','maintainer',1),('p1','bob','developer',1);",
+            ).unwrap();
+        }
+        (h, who)
+    }
+
+    #[tokio::test]
+    async fn project_items_are_hidden_from_non_members_even_owner() {
+        let (h, [boss, amy, bob, eve]) = setup();
+        assert_eq!(add(&h, &eve, Some("p1"), "越权").await.unwrap_err().0, StatusCode::NOT_FOUND);
+        let id = add(&h, &bob, Some("p1"), "内部规则").await.unwrap();
+        for who in [&boss, &eve] {
+            assert!(names(&h, who).await.is_empty());
+            assert_eq!(get(State(h.clone()), who.clone(), Path(id.clone())).await.unwrap_err().0, StatusCode::NOT_FOUND);
+            assert_eq!(get_version(State(h.clone()), who.clone(), Path((id.clone(), 1))).await.unwrap_err().0, StatusCode::NOT_FOUND);
+            assert_eq!(recommend(State(h.clone()), who.clone(), Path(id.clone()), Json(RecommendReq { on: true })).await.unwrap_err().0, StatusCode::NOT_FOUND);
+            assert!(!logs(&h, who).await.contains("内部规则"));
+        }
+        assert_eq!(names(&h, &amy).await, ["内部规则"]);
+        assert!(logs(&h, &amy).await.contains("内部规则"));
+        assert_eq!(status(&h, &eve, &id, "remove", "x").await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(status(&h, &bob, &id, "remove", "x").await, Err(StatusCode::FORBIDDEN));
+        // 未加入的管理员只拿到标题与发布者，可下架
+        assert_eq!(moderation(State(h.clone()), amy.clone()).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let m = moderation(State(h.clone()), boss.clone()).await.unwrap().0;
+        assert_eq!(m["items"], json!([{"id": id, "name": "内部规则", "author_name": "bob", "status": "listed", "security": false}]));
+        assert_eq!(status(&h, &boss, &id, "remove", " ").await, Err(StatusCode::BAD_REQUEST));
+        status(&h, &boss, &id, "remove", "含过期流程").await.unwrap();
+        assert!(logs(&h, &boss).await.contains("内部规则") && !logs(&h, &eve).await.contains("内部规则"));
+        let told: String = h.db().query_row("SELECT title FROM events WHERE user_id='bob'", [], |r| r.get(0)).unwrap();
+        assert!(told.contains("已被下架"));
+        // 作者不能自行恢复；维护者可以
+        assert_eq!(status(&h, &bob, &id, "relist", "").await, Err(StatusCode::CONFLICT));
+        assert_eq!(status(&h, &bob, &id, "restore", "").await, Err(StatusCode::FORBIDDEN));
+        status(&h, &amy, &id, "restore", "").await.unwrap();
+        // 移出项目或归档后立即不可见，包括作者本人
+        h.db().execute("DELETE FROM hub_project_members WHERE user_id='bob'", []).unwrap();
+        assert!(names(&h, &bob).await.is_empty() && !logs(&h, &bob).await.contains("内部规则"));
+        h.db().execute("UPDATE hub_projects SET archived_at=1", []).unwrap();
+        assert!(names(&h, &amy).await.is_empty());
+        assert_eq!(status(&h, &boss, &id, "remove", "x").await, Err(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn only_author_edits_and_versions_are_immutable() {
+        let (h, [boss, amy, bob, _]) = setup();
+        let id = add(&h, &amy, None, "提交规范").await.unwrap();
+        let publish_as = |who: &HeaderMap, body: &str| {
+            let req = serde_json::from_value(json!({"agents":["claude"],"files":rule(body),"changelog":"改"})).unwrap();
+            publish(State(h.clone()), who.clone(), Path(id.clone()), Json(req))
+        };
+        let edit_as = |who: &HeaderMap| edit(State(h.clone()), who.clone(), Path(id.clone()), Json(EditItem { name: "新名".into(), summary: String::new() }));
+        assert_eq!(edit_as(&boss).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(publish_as(&boss, "v2").await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(status(&h, &boss, &id, "withdraw", "").await, Err(StatusCode::FORBIDDEN));
+        let _ = publish_as(&amy, "v2").await.unwrap();
+        assert_eq!(publish_as(&amy, "v2").await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        let v1 = get_version(State(h.clone()), bob.clone(), Path((id.clone(), 1))).await.unwrap().0;
+        assert_eq!(v1["files"][0]["content"], STANDARD.encode("提交规范"));
+        let m: Manifest = serde_json::from_value(v1["manifest"].clone()).unwrap();
+        assert_eq!(v1["digest"], m.digest());
+        // 推荐置顶；普通成员无权
+        let other = add(&h, &bob, None, "较新条目").await.unwrap();
+        let rec = |who: &HeaderMap, on| recommend(State(h.clone()), who.clone(), Path(id.clone()), Json(RecommendReq { on }));
+        assert_eq!(rec(&bob, true).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let _ = rec(&boss, true).await.unwrap();
+        assert_eq!(names(&h, &bob).await, ["提交规范", "较新条目"]);
+        // 作者撤回后他人（含管理员）不可见，推荐一并取消
+        status(&h, &amy, &id, "withdraw", "").await.unwrap();
+        assert_eq!(names(&h, &boss).await, ["较新条目"]);
+        status(&h, &amy, &id, "relist", "").await.unwrap();
+        assert_eq!(names(&h, &boss).await[0], "提交规范");
+        assert!(!find(&h.db(), &id).unwrap().recommended);
+        // 另存保留来源署名；注销作者后条目仍在
+        let fork = json!({"kind":"rule","name":"副本","agents":["codex"],"files":rule("v2"),"forked_from":other});
+        let v = create(State(h.clone()), amy.clone(), Json(serde_json::from_value(fork).unwrap())).await.unwrap().0;
+        assert_eq!(v["item"]["forked_credit"], "较新条目（bob）");
+        let _ = crate::delete_member(State(h.clone()), boss.clone(), Path("bob".into())).await.unwrap();
+        assert!(!find(&h.db(), &other).unwrap().author_active);
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_requests() {
+        let (h, [_, amy, ..]) = setup();
+        let post = |v: Value| create(State(h.clone()), amy.clone(), Json(serde_json::from_value(v).unwrap()));
+        let skill = |slug: &str| json!({"kind":"skill","slug":slug,"name":"审查","agents":["claude"],"files":[{"path":"SKILL.md","content":STANDARD.encode("x")}]});
+        for bad in ["", "Up", "../a", "nul", "-a", "中文"] {
+            assert_eq!(post(skill(bad)).await.unwrap_err().0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let _ = post(skill("review")).await.unwrap();
+        assert_eq!(post(skill("review")).await.unwrap_err().0, StatusCode::CONFLICT);
+        // 未知字段（如夹带变量值）直接拒绝
+        assert!(serde_json::from_value::<NewItem>(json!({"kind":"mcp","name":"x","agents":[],"files":[],"env":{"A":"b"}})).is_err());
+    }
+}

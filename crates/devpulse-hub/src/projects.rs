@@ -268,6 +268,16 @@ pub fn can_access_project(db: &Connection, user_id: &str, project_id: &str) -> r
     )
 }
 
+/// 严格成员判定：只看成员表，不因 `team` 可见或管理员身份放行。
+pub fn is_project_member(db: &Connection, user_id: &str, project_id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub_project_members m JOIN hub_projects p ON p.id=m.project_id
+         WHERE m.project_id=?1 AND m.user_id=?2 AND p.archived_at IS NULL)",
+        params![project_id, user_id],
+        |r| r.get(0),
+    )
+}
+
 pub fn audit_member(db: &Connection, actor: &User, action: &str, project_id: &str, user_id: &str, mut detail: Value) -> rusqlite::Result<()> {
     detail["project_name"] = json!(db.query_row("SELECT name FROM hub_projects WHERE id=?1", [project_id], |r| r.get::<_, String>(0))?);
     detail["name"] = json!(db.query_row("SELECT display_name FROM users WHERE id=?1", [user_id], |r| r.get::<_, String>(0)).optional()?);

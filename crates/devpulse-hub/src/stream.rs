@@ -243,10 +243,12 @@ fn token_still_active(db: &rusqlite::Connection, token_hash: &str, user_id: &str
     .unwrap_or(false)
 }
 
-fn filter_authorized_projects(db: &rusqlite::Connection, user_id: &str, project_ids: &[String]) -> Vec<String> {
+fn filter_authorized_projects(db: &rusqlite::Connection, user_id: &str, topic: &str, project_ids: &[String]) -> Vec<String> {
+    // 共享中心的专属条目只对成员可见，不随「团队可见」项目放行
+    let allowed = if topic == "store.updated" { projects::is_project_member } else { projects::can_access_project };
     project_ids
         .iter()
-        .filter(|pid| projects::can_access_project(db, user_id, pid).unwrap_or(false))
+        .filter(|pid| allowed(db, user_id, pid).unwrap_or(false))
         .cloned()
         .collect()
 }
@@ -394,7 +396,7 @@ pub async fn sse_stream(
                                 } else if project_ids.is_empty() {
                                     (true, Vec::new())
                                 } else {
-                                    (true, filter_authorized_projects(&db, &uid, &project_ids))
+                                    (true, filter_authorized_projects(&db, &uid, topic, &project_ids))
                                 }
                             };
                             if !still_ok {
@@ -918,4 +920,21 @@ mod tests {
 
         server.abort();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn store_signals_reach_members_only() {
+    let h = Hub::open(std::path::Path::new(":memory:")).unwrap();
+    let db = h.db();
+    db.execute_batch(
+        "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('p','p','甲','team','a',1,1);
+         INSERT INTO users VALUES ('a','a','a','x','member',0,NULL);
+         INSERT INTO hub_project_members VALUES ('p','a','developer',1);",
+    )
+    .unwrap();
+    let ids = ["p".to_string()];
+    assert_eq!(filter_authorized_projects(&db, "b", "kb.updated", &ids).len(), 1);
+    assert!(filter_authorized_projects(&db, "b", "store.updated", &ids).is_empty());
+    assert_eq!(filter_authorized_projects(&db, "a", "store.updated", &ids).len(), 1);
 }
