@@ -247,6 +247,16 @@ mod tests {
     }
 
     #[test]
+    fn accepts_all_registered_layouts_and_wildcard() {
+        let mut seen = std::collections::HashSet::new();
+        for id in crate::agent_layouts::LAYOUTS.iter().map(|l|l.id.as_str()).chain(["all"]) {
+            assert!(seen.insert(id), "重复布局 {id}");
+            assert!(build("rule", &[id.into()], &[f("RULE.md", "x")], None).is_ok(), "{id}");
+        }
+        assert!(seen.contains("cursor"));
+    }
+
+    #[test]
     fn enforces_kind_and_size_limits() {
         assert!(pkg("rule", &[f("RULE.md", "用中文写提交说明")]).is_ok());
         for bad in [
@@ -258,7 +268,7 @@ mod tests {
             pkg("skill", &[f("README.md", "x")]),
             pkg("skill", &[f("SKILL.md", "x"), f("big", &"x".repeat(MAX_FILE + 1))]),
             pkg("mcp", &[]),
-            build("rule", &["cursor".into()], &[f("RULE.md", "x")], None).map(|x| x.0),
+            build("rule", &["not-registered".into()], &[f("RULE.md", "x")], None).map(|x| x.0),
         ] {
             assert!(bad.is_err());
         }
