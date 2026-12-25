@@ -1,32 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
-import { api, errText, onHubEvent, timeAgo, type HubProject, type StoreItem, type StoreManifest, type StoreFile, type StoreInspection, type StoreScanReport, type StoreVersion } from "../api";
+import { api, errText, onHubEvent, timeAgo, type HubProject, type StoreItem, type StoreVersion, type StoreScanReport } from "../api";
+import { ScanResult, isBlocked } from "../components/StoreScanResult";
 import { toast, toastError } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { Loading } from "../components/Status";
+import { StoreFiles } from "../components/StoreFiles";
+import { StorePublish, type Draft } from "../components/StorePublish";
 import { Overflow } from "../components/Toolbar";
+import { KIND, agentNames, type StorePack } from "../storePkg";
 
-const KIND: Record<string, string> = { rule: "规则", skill: "技能", mcp: "MCP" };
-const AGENTS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"]] as const;
-const agentNames = (ids: string[] | null) => AGENTS.filter(([id]) => ids?.includes(id)).map(([, n]) => n).join("、");
-
-export const encodeText = (s: string) => {
-  let bin = "";
-  for (const b of new TextEncoder().encode(s)) bin += String.fromCharCode(b);
-  return btoa(bin);
-};
-/** 非文本文件返回 null。 */
-export const decodeText = (b64: string): string | null => {
-  try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
-    return text.includes("\0") ? null : text;
-  } catch {
-    return null;
-  }
-};
 /** 团队中心 `/api/health` 里描述程序自身的字段；旧程序没有 schema 与 commit。 */
 interface HubProgram { version?: string; schema?: number; commit?: string | null; features?: string[] }
 const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心" };
@@ -35,8 +20,6 @@ const programText = (p: HubProgram) => [
   p.commit ? `构建 ${p.commit.slice(0, 8)}` : "未上报构建提交",
   p.schema ? `数据库 v${p.schema}` : null,
 ].filter(Boolean).join(" · ");
-
-const sizeText = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
 function Pills({ it }: { it: StoreItem }) {
   return (
@@ -48,202 +31,6 @@ function Pills({ it }: { it: StoreItem }) {
       {it.security ? <span className="pill team-pill-danger">安全问题</span> : it.status === "removed" && <span className="pill team-pill-danger">已下架</span>}
       {it.status === "withdrawn" && <span className="pill">已撤回</span>}
     </>
-  );
-}
-
-/** 文件清单，点开查看全文；脚本单独标出。 */
-function FileList({ manifest, files }: { manifest: StoreManifest; files: StoreFile[] }) {
-  const [sel, setSel] = useState(manifest.kind === "rule" ? "RULE.md" : "SKILL.md");
-  const cur = files.find((f) => f.path === sel);
-  const text = useMemo(() => (cur ? decodeText(cur.content) : null), [cur]);
-  const scripts = manifest.files.filter((f) => f.script).length;
-  return (
-    <>
-      {scripts > 0 && <div className="banner warn"><Icon name="alert" /><span className="banner-t">包含 {scripts} 个脚本，请逐个查看。脚本标记只作提醒，不代表已通过安全检查。</span></div>}
-      <div className="store-files" role="group" aria-label="文件清单">
-        {manifest.files.map((f) => (
-          <button key={f.path} className={f.path === sel ? "on" : ""} aria-pressed={f.path === sel} onClick={() => setSel(f.path)}>
-            <Icon name={f.script ? "terminal" : "file"} size={13} /><span>{f.path}</span>{f.script && <em>脚本</em>}<small>{sizeText(f.size)}</small>
-          </button>
-        ))}
-      </div>
-      <pre className="out">{text ?? "非文本文件，无法预览"}</pre>
-    </>
-  );
-}
-
-const isBlocked = (report: StoreScanReport) => report.findings.some((finding) => finding.severity === "block");
-
-function ScanResult({ report }: { report: StoreScanReport }) {
-  const blocked = isBlocked(report);
-  return (
-    <section aria-label="安全扫描结果" className="field">
-      <strong>{blocked ? "安全扫描已拦截" : report.findings.length ? "安全扫描有警告" : "安全扫描未发现风险"}</strong>
-      {report.findings.length > 0 && (
-        <ul>
-          {report.findings.map(({ severity, location, code, message }) => (
-            <li key={`${location}/${code}`}>{severity === "block" ? "拦截" : "警告"} · {location} · {message}</li>
-          ))}
-        </ul>
-      )}
-      {blocked && <span className="muted small">请返回修改，重新扫描后再发布。</span>}
-    </section>
-  );
-}
-
-type PublishInput = { agents: string[]; files: StoreFile[] } & (
-  { changelog: string } |
-  { name: string; summary: string; kind: string; project_id: string | null; slug: string | null; forked_from: string | null }
-);
-
-type Draft = { mode: "new" } | { mode: "version" | "fork"; item: StoreItem; files: StoreFile[]; agents: string[] };
-
-function PublishDialog({ spaceId, projects, draft, onClose, onDone }: {
-  spaceId: string; projects: HubProject[]; draft: Draft; onClose: () => void; onDone: (id: string) => void;
-}) {
-  const base = draft.mode === "new" ? null : draft;
-  const update = draft.mode === "version";
-  const [kind, setKind] = useState<string>(base?.item.kind ?? "rule");
-  const [name, setName] = useState(base?.item.name ?? "");
-  const [summary, setSummary] = useState(base?.item.summary ?? "");
-  const [agents, setAgents] = useState<string[]>(base?.agents ?? AGENTS.map(([id]) => id));
-  // 首次上架不预选范围：公开后收不回
-  const [scope, setScope] = useState("");
-  const [slug, setSlug] = useState(base?.item.kind === "skill" ? base.item.slug : "");
-  const [changelog, setChangelog] = useState("");
-  const [body, setBody] = useState(base?.item.kind === "rule" ? decodeText(base.files[0]?.content ?? "") ?? "" : "");
-  const [skill, setSkill] = useState<StoreFile[]>(base?.item.kind === "skill" ? base.files : []);
-  const [preview, setPreview] = useState<(StoreInspection & { input: PublishInput }) | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const mine = projects.filter((p) => p.is_member && !p.archived_at);
-  const files = (): StoreFile[] => kind === "rule"
-    ? [{ path: "RULE.md", content: encodeText(body) }]
-    : skill.map(({ path, content, exec, script }) => ({ path, content, exec: !!(exec ?? script) }));
-  const ready = agents.length > 0 && (kind === "rule" ? !!body.trim() : skill.length > 0) && (update || (!!name.trim() && !!scope && (kind !== "skill" || !!slug.trim())));
-  const run = async (f: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    try { await f(); } catch (e) { setError(errText(e)); } finally { setBusy(false); }
-  };
-  const pick = () => run(async () => {
-    const dir = await open({ directory: true, multiple: false, title: "选择技能目录" });
-    if (!dir || Array.isArray(dir)) return;
-    const got = await api.storeReadSkill(dir);
-    setSkill(got.files);
-    if (!update) {
-      if (!name) setName(got.name);
-      if (!slug) setSlug(got.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64));
-    }
-  });
-  const check = () => run(async () => {
-    const pack = { agents, files: files() };
-    const input: PublishInput = update ? { ...pack, changelog } : {
-      ...pack, kind, name: name.trim(), summary, project_id: scope === "general" ? null : scope,
-      slug: kind === "skill" ? slug.trim() : null, forked_from: base?.item.id ?? null,
-    };
-    const metadata = "changelog" in input
-      ? { changelog: input.changelog }
-      : { name: input.name, summary: input.summary, slug: input.slug ?? "" };
-    const inspection = await api.storeCheck(kind, agents, pack.files, metadata);
-    setConfirmed(false);
-    setPreview({ ...inspection, input });
-  });
-  const blocked = preview && isBlocked(preview.report);
-  const publish = () => {
-    if (!preview || blocked || (preview.report.warning_digest && !confirmed) || busy) return;
-    void run(async () => {
-      const body = {
-        ...preview.input,
-        ...(preview.report.warning_digest && { warning_digest: preview.report.warning_digest }),
-      };
-      if (update) {
-        const r = await api.hub("POST", `/api/store/items/${base!.item.id}/versions`, body, spaceId);
-        toast("已发布新版本", `${base!.item.name} 第 ${r.version} 版`, "success");
-        return onDone(base!.item.id);
-      }
-      const r = await api.hub("POST", "/api/store/items", body, spaceId);
-      toast("已上架", r.item.name, "success");
-      onDone(r.item.id);
-    });
-  };
-  const title = update ? `发布新版本 · ${base!.item.name}` : draft.mode === "fork" ? `另存为新条目 · 来自 ${base!.item.author_name}` : "上架到共享中心";
-  const visibility = preview && "project_id" in preview.input ? preview.input.project_id : null;
-  const scopeText = visibility ? `仅「${mine.find((p) => p.id === visibility)?.name}」成员可见` : "全团队可见";
-  return (
-    <Dialog title={title} wide onClose={() => { if (!busy) onClose(); }} actions={preview ? (
-      <>
-        <button className="btn" disabled={busy} onClick={() => setPreview(null)}>返回修改</button>
-        <button className="btn primary" disabled={busy || !!blocked || (!!preview.report.warning_digest && !confirmed)} onClick={publish}>确认发布</button>
-      </>
-    ) : (
-      <>
-        <button className="btn" disabled={busy} onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={!ready || busy} onClick={check}>{busy ? "处理中…" : "预览"}</button>
-      </>
-    )}>
-      {error && <div className="banner warn" role="alert"><Icon name="alert" /><span className="banner-t">{error}</span></div>}
-      {preview ? (
-        <>
-          <ScanResult report={preview.report} />
-          {!blocked && (
-            <>
-              <p>{"name" in preview.input ? `「${preview.input.name}」发布后${scopeText}，范围不能再改。` : "发布后内容不能修改。"}适用 {agentNames(preview.manifest.agents)}。</p>
-              <FileList manifest={preview.manifest} files={preview.input.files} />
-              {preview.report.warning_digest && (
-                <label className="small">
-                  <input type="checkbox" checked={confirmed} disabled={busy} onChange={(e) => setConfirmed(e.target.checked)} />
-                  我已阅读安全警告，确认继续发布
-                </label>
-              )}
-            </>
-          )}
-        </>
-      ) : (
-        <>
-          {!base && (
-            <div className="seg" role="group" aria-label="类型">
-              {["rule", "skill"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{KIND[k]}</button>)}
-            </div>
-          )}
-          {!update && (
-            <>
-              <label className="field"><span>名称</span><input className="input block" maxLength={64} value={name} onChange={(e) => setName(e.target.value)} /></label>
-              <label className="field"><span>一句话说明</span><input className="input block" maxLength={200} value={summary} onChange={(e) => setSummary(e.target.value)} /></label>
-              <div className="field"><span>谁能看到（发布后不能改）</span>
-                <Select label="范围" block value={scope} placeholder="请选择范围" onChange={setScope}
-                  options={[{ value: "general", label: "通用", hint: "全团队可见" }, ...mine.map((p) => ({ value: p.id, label: p.name, hint: "仅该项目成员可见" }))]} />
-              </div>
-            </>
-          )}
-          <div className="field"><span>适用 Agent</span>
-            <div className="team-chips">
-              {AGENTS.map(([id, label]) => {
-                const on = agents.includes(id);
-                return <button key={id} type="button" className={"team-chip" + (on ? " on" : "")} aria-pressed={on}
-                  onClick={() => setAgents((a) => (on ? a.filter((x) => x !== id) : [...a, id]))}>{on ? "✓ " : ""}{label}</button>;
-              })}
-            </div>
-          </div>
-          {kind === "rule" ? (
-            <label className="field"><span>规则正文（Markdown）</span><textarea className="input" rows={12} value={body} onChange={(e) => setBody(e.target.value)} /></label>
-          ) : (
-            <>
-              <div className="field"><span>技能目录（需包含 SKILL.md）</span>
-                <div className="team-bar">
-                  <button type="button" className="btn small" disabled={busy} onClick={pick}><Icon name="folder" size={14} />{skill.length ? "重新选择" : "选择目录"}</button>
-                  {skill.length > 0 && <span className="muted small">共 {skill.length} 个文件</span>}
-                </div>
-              </div>
-              {!update && <label className="field"><span>技能标识（小写字母、数字、短横线，安装后用作目录名）</span><input className="input block" maxLength={64} value={slug} onChange={(e) => setSlug(e.target.value)} /></label>}
-            </>
-          )}
-          {update && <label className="field"><span>版本说明</span><input className="input block" maxLength={500} value={changelog} onChange={(e) => setChangelog(e.target.value)} /></label>}
-        </>
-      )}
-    </Dialog>
   );
 }
 
@@ -309,7 +96,7 @@ function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
 }) {
   const [data, setData] = useState<{ item: StoreItem; versions: StoreVersion[] } | null>(null);
   const [version, setVersion] = useState<number | null>(null);
-  const [content, setContent] = useState<{ version: number; manifest: StoreManifest; files: StoreFile[] } | null>(null);
+  const [content, setContent] = useState<(StorePack & { version: number }) | null>(null);
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -333,7 +120,14 @@ function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
   };
   const status = (action: string) => api.hub("POST", `/api/store/items/${id}/status`, { action }, spaceId);
   const current = content?.version === shown ? content : null;
-  const draft = (mode: "version" | "fork") => current && onDraft({ mode, item: it, files: current.files, agents: current.manifest.agents });
+  // 新版本始终与最新版对比；从旧版起草时另取一次最新内容
+  const draft = (mode: "version" | "fork") => act(async () => {
+    if (!current) return false;
+    const base: StorePack = mode === "fork" || shown === it.latest_version ? current
+      : await api.hub("GET", `/api/store/items/${id}/versions/${it.latest_version}`, undefined, spaceId);
+    onDraft({ mode, item: it, pack: current, base });
+    return false;
+  });
   const listed = it.status === "listed";
   const note = versions.find((v) => v.version === shown)?.changelog;
   return (
@@ -365,7 +159,7 @@ function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
           options={versions.map((v) => ({ value: String(v.version), label: `第 ${v.version} 版${v.version === it.latest_version ? "（最新）" : ""}`, hint: new Date(v.published_at).toLocaleDateString() }))} />
         {note && <span className="muted small">{note}</span>}
       </div>
-      {current ? <FileList key={shown} manifest={current.manifest} files={current.files} /> : <Loading />}
+      {current ? <StoreFiles key={shown} pack={current} /> : <Loading />}
       <p className="muted small">当前版本可浏览与上架，安装功能将在后续版本提供。</p>
       {editing && <EditDialog spaceId={spaceId} item={it} onClose={() => setEditing(false)} onDone={() => { setEditing(false); toast("已保存", undefined, "success"); onChanged(); }} />}
     </Dialog>
@@ -507,7 +301,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
         </div>
       )}
       {openId && !draft && <ItemDialog key={openId} id={openId} spaceId={spaceId} revision={revision} onClose={() => setOpenId(null)} onChanged={changed} onDraft={setDraft} />}
-      {draft && <PublishDialog spaceId={spaceId} projects={projects} draft={draft} onClose={() => setDraft(null)} onDone={(id) => { setDraft(null); setOpenId(id); changed(); }} />}
+      {draft && <StorePublish spaceId={spaceId} projects={projects} draft={draft} onClose={() => setDraft(null)} onDone={(id) => { setDraft(null); setOpenId(id); changed(); }} />}
       {moderating && <ModerationDialog spaceId={spaceId} onClose={() => { setModerating(false); changed(); }} />}
     </>
   );
