@@ -387,4 +387,6 @@ WHERE json_valid(raw_meta) AND (
       ('done','closed','resolved','fixed','completed','cancelled','canceled','rejected','wontfix','duplicate'))
 );
 "#,
+    // 0016 —— 会话选字高亮标记，仅本机使用
+    super::highlights::SCHEMA,
 ];

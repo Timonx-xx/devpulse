@@ -7,6 +7,7 @@ pub mod bitable;
 mod drift;
 mod feishu;
 pub mod fork;
+pub mod highlights;
 pub mod jobs;
 pub mod migrations;
 mod project_merge;

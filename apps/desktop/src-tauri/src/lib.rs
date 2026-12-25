@@ -1762,6 +1762,27 @@ fn task_jobs(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<devpulse
 }
 
 #[tauri::command]
+fn task_highlights_list(
+    st: State<'_, AppState>,
+    task_id: String,
+) -> CmdResult<Vec<devpulse_core::store::highlights::TaskHighlight>> {
+    store(&st).list_task_highlights(&task_id).map_err(err)
+}
+
+#[tauri::command]
+fn task_highlights_add(
+    st: State<'_, AppState>,
+    input: devpulse_core::store::highlights::NewTaskHighlight,
+) -> CmdResult<devpulse_core::store::highlights::TaskHighlight> {
+    store(&st).add_task_highlight(input).map_err(err)
+}
+
+#[tauri::command]
+fn task_highlights_remove(st: State<'_, AppState>, task_id: String, highlight_id: String) -> CmdResult<bool> {
+    store(&st).remove_task_highlight(&task_id, &highlight_id).map_err(err)
+}
+
+#[tauri::command]
 async fn task_job_output(st: State<'_, AppState>, job_id: String) -> CmdResult<devpulse_runner::jobs::JobOutput> {
     let engine = st.engine.clone();
     tauri::async_runtime::spawn_blocking(move || engine.job_output(&job_id).map_err(err)).await.map_err(err)?
@@ -3454,6 +3475,9 @@ pub fn run() {
             task_jobs,
             task_job_output,
             task_job_stop,
+            task_highlights_list,
+            task_highlights_add,
+            task_highlights_remove,
             interrupt,
             respond_approval,
             pending_approvals,

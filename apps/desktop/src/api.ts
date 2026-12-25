@@ -508,6 +508,36 @@ export interface TaskJob {
   status: JobStatus; exit_code: number | null; started_at: number; ended_at: number | null;
 }
 export interface JobOutput { job: TaskJob; text: string; truncated: boolean }
+export interface TaskHighlight {
+  id: string;
+  task_id: string;
+  turn_id: string;
+  item_id: string;
+  turn_ordinal: number;
+  source_role: "user" | "agent";
+  agent_id: string | null;
+  quote: string;
+  prefix: string;
+  suffix: string;
+  start_offset: number;
+  end_offset: number;
+  color: string;
+  created_at: number;
+}
+export interface NewTaskHighlight {
+  task_id: string;
+  turn_id: string;
+  item_id: string;
+  turn_ordinal: number;
+  source_role: "user" | "agent";
+  agent_id?: string | null;
+  quote: string;
+  prefix?: string;
+  suffix?: string;
+  start_offset?: number;
+  end_offset?: number;
+  color?: string;
+}
 /** 分叉来源：首条消息沿用其 Agent 模型与强度 */
 export interface TaskFork { source_task_id: string; source_title: string; source_engine: string; model: string | null; effort: string | null }
 export interface TaskDetail { source?: TaskSource | null; fork?: TaskFork | null; task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
@@ -2024,6 +2054,10 @@ export const api = {
   taskJobOutput: (jobId: string) => invoke<JobOutput>("task_job_output", { jobId }),
   /** 不传 jobId 时停止该任务全部运行中作业 */
   taskJobStop: (taskId: string, jobId?: string) => invoke<void>("task_job_stop", { taskId, jobId: jobId ?? null }),
+  taskHighlightsList: (taskId: string) => invoke<TaskHighlight[]>("task_highlights_list", { taskId }),
+  taskHighlightsAdd: (input: NewTaskHighlight) => invoke<TaskHighlight>("task_highlights_add", { input }),
+  taskHighlightsRemove: (taskId: string, highlightId: string) =>
+    invoke<boolean>("task_highlights_remove", { taskId, highlightId }),
   interrupt: (taskId: string) => invoke<void>("interrupt", { taskId }),
   respondApproval: (approvalId: string, decision: string) => invoke<void>("respond_approval", { approvalId, decision }),
   pendingApprovals: () => invoke<string[]>("pending_approvals"),
