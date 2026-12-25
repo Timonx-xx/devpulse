@@ -115,7 +115,7 @@ function buildInviteShareText(url: string | null, inv: HubInvite): string {
     "邀请你加入 DevPulse 团队中心：",
     `中心地址：${addr}`,
     `邀请码：${inv.code}（${roleName}，最多可用 ${inv.max_uses} 次，有效至 ${formatDateTime(inv.expires_at)}）`,
-    "加入方法：打开 DevPulse 左上角空间切换器 → 点「加入或部署团队」→ 选择「用邀请码加入」，粘贴地址和邀请码即可注册。",
+    "加入方法：打开 DevPulse 左下角空间切换器 → 点「加入或部署团队」→ 选择「用邀请码加入」，粘贴地址和邀请码即可注册。",
   ].join("\n");
 }
 
@@ -854,7 +854,8 @@ function TeamHome({
 
   const renameTeam = async () => {
     const next = await promptDialog("重命名团队", team.name);
-    if (!next || next.trim() === team.name) return;
+    if (!next?.trim() || next.trim() === team.name) return;
+    if ([...next.trim()].length > 64) return toast("名称过长", "团队名称最多 64 个字符", "warn");
     try {
       await api.hub("PUT", "/api/team", { name: next.trim() }, spaceId);
       await actions.refreshSpaces();
@@ -1063,6 +1064,14 @@ function TeamHome({
                 <span className="banner-t">
                   提单、认领和查阅知识库无需本地仓库，修改代码时再绑定目录。
                 </span>
+              </div>
+              <div className="team-policy-card">
+                <div className="team-policy-t">
+                  <div className="hook-title-row"><Icon name="team" size={14} /><b>团队名称</b></div>
+                  <small className="muted">{isAdmin ? "修改后会同步给所有成员。" : "只有管理员可以修改。"}</small>
+                </div>
+                <span className="team-name-v" title={team.name}>{team.name}</span>
+                {isAdmin && <button className="btn small" onClick={renameTeam}>重命名…</button>}
               </div>
               {isAdmin ? (
                 <div className="team-policy-card">

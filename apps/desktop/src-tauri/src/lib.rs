@@ -2845,11 +2845,7 @@ async fn hub_request(
     {
         if let Ok(ref v) = result {
             let mut s = store(&st);
-            if method.eq_ignore_ascii_case("PUT")
-                && let Some(new_name) = v.get("name").and_then(Value::as_str)
-            {
-                let _ = s.rename_space(&sid, new_name);
-            }
+            hub::adopt_team_name(&mut s, &sid, v);
             if let Some(req_hook) = v.get("require_commit_hook").and_then(Value::as_bool) {
                 st.hub.set_commit_hook_enforced(&mut s, &sid, req_hook);
             }

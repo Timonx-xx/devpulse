@@ -406,10 +406,11 @@ impl HubClient {
             .unwrap_or_default();
 
         let mut s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(meta) = team_meta
-            && let Some(req_hook) = meta.get("require_commit_hook").and_then(Value::as_bool)
-        {
-            self.set_commit_hook_enforced(&mut s, space_id, req_hook);
+        if let Some(meta) = team_meta {
+            if let Some(req_hook) = meta.get("require_commit_hook").and_then(Value::as_bool) {
+                self.set_commit_hook_enforced(&mut s, space_id, req_hook);
+            }
+            adopt_team_name(&mut s, space_id, &meta);
         }
         let mut active_ids = Vec::with_capacity(list.len());
         for item in &list {
@@ -441,6 +442,16 @@ impl HubClient {
         s.merge_duplicate_hub_projects(space_id).map_err(|e| e.to_string())?;
         knowledge::adopt_merged_kb_dirs(&engine.data_dir(), &s.merged_projects().map_err(|e| e.to_string())?);
         s.list_projects_in_space(space_id).map_err(|e| e.to_string())
+    }
+}
+
+/// 以团队中心的名称为准更新本地空间名（管理员改名后，成员收到广播或重连时生效）。
+pub fn adopt_team_name(s: &mut Store, space_id: &str, meta: &Value) {
+    let Some(name) = meta.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
+        return;
+    };
+    if s.get_space(space_id).is_ok_and(|sp| sp.name != name) {
+        let _ = s.rename_space(space_id, name);
     }
 }
 
@@ -2885,6 +2896,71 @@ fn sse_frame_parser_handles_chunked_frames_crlf_comments_and_multiline_data() {
     assert_eq!(f1.len(), 2);
     assert_eq!(f1[0], SseFrame { event: "ready".into(), id: Some("5".into()), data: r#"{"cursor":5}"#.into() });
     assert_eq!(f1[1], SseFrame { event: "signal".into(), id: None, data: "line1\nline2".into() });
+}
+
+/// 一人多团队：依次加入两个中心后互不覆盖；其中一个改名，成员同步后只更新该团队。
+#[tokio::test]
+async fn joins_two_teams_and_adopts_remote_rename() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn serve(team: &'static str, name: Arc<Mutex<String>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let current = name.lock().unwrap().clone();
+                let body = if req.starts_with("GET /api/health") {
+                    HEALTH.to_string()
+                } else if req.starts_with("POST /api/register") {
+                    json!({"token": format!("tok-{team}"), "user": {"id": "u1", "role": "member"}, "team_id": team, "team_name": current}).to_string()
+                } else if req.starts_with("GET /api/team") {
+                    json!({"team_id": team, "name": current, "require_commit_hook": false}).to_string()
+                } else {
+                    json!({"projects": []}).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    let dir = std::env::temp_dir().join(devpulse_core::ids::new_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let name_a = Arc::new(Mutex::new("研发一组".to_string()));
+    let url_a = serve("team-a", name_a.clone()).await;
+    let url_b = serve("team-b", Arc::new(Mutex::new("专项二组".to_string()))).await;
+
+    let hub = HubClient::new(Arc::new(SecretVault::new(&dir)));
+    let engine = Engine::new(Arc::new(Mutex::new(Store::open_in_memory().unwrap())), dir.clone(), Arc::new(|_| {}));
+    let mut ids = Vec::new();
+    for url in [&url_a, &url_b] {
+        let res = hub.auth(url, "register", json!({"username": "me", "invite_code": "x"}), "dev").await.unwrap();
+        let mut s = engine.store().lock().unwrap();
+        let sp = s.upsert_team_space(url, res.team_id.as_deref(), res.team_name.as_deref().unwrap()).unwrap();
+        hub.set_session(&mut s, &sp.id, Some(url), Some(&res.token), Some(&res.user)).unwrap();
+        ids.push(sp.id);
+    }
+    let names = |hub: &HubClient| {
+        let s = engine.store().lock().unwrap();
+        ids.iter()
+            .map(|id| hub.list_spaces(&s).into_iter().find(|x| &x.space_id == id && x.connected).unwrap().name)
+            .collect::<Vec<_>>()
+    };
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(names(&hub), ["研发一组", "专项二组"]);
+
+    *name_a.lock().unwrap() = "平台组".into();
+    for id in &ids {
+        hub.sync_space_projects(&engine, id).await.unwrap();
+    }
+    assert_eq!(names(&hub), ["平台组", "专项二组"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

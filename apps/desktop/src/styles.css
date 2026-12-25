@@ -1437,6 +1437,7 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .kb-prog-bar { flex: none; width: 120px; height: 5px; border-radius: 999px; background: var(--fill3); overflow: hidden; margin-left: auto; }
 .kb-prog-bar i { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .2s ease; }
 .team-policy-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 14px; margin-bottom: 12px; border-radius: var(--r-md); background: var(--win2); border: 1px solid var(--sep); }
+.team-policy-card > .team-policy-t { flex: 1; } .team-name-v { min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .team-policy-t { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 
 @media (max-width: 760px) {
