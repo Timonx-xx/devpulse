@@ -1,23 +1,20 @@
-//! 按项目隔离的回环 MCP 端点。只有 Runner 读取上游令牌。
+//! 按项目作用域挂载的固定单端口确定性回环 MCP 端点。只有 Runner 读取上游令牌，任务标识走 Header 不进 URL。
+use std::collections::HashSet;
+
 use super::*;
 use axum::{
-    Json, Router,
-    extract::State,
+    Json,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
 };
 
+use crate::mcp_loopback::{BoxedMcpHandler, HEADER_TASK_ID, deterministic_route_path};
+
 pub(super) struct Relay {
+    pub path: String,
     pub url: String,
     pub fingerprint: String,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    pub active_tasks: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -51,52 +48,81 @@ impl PdsMcpService {
             return None;
         }
         let norm_env = target_env.and_then(crate::env_guard::normalize_env);
-        let relay_key = format!("{task_id}:{project}");
+        let path = deterministic_route_path("pds", &[project, norm_env.as_deref().unwrap_or("")]);
         let fp = format!("{}|env={}", injection.fingerprint, norm_env.as_deref().unwrap_or(""));
         let mut relays = self.relays.lock().await;
-        if !relays
-            .get(&relay_key)
-            .is_some_and(|r| r.fingerprint == fp)
+        if let Some(existing) = relays.get_mut(&path)
+            && existing.fingerprint == fp
         {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
-            let addr = listener.local_addr().ok()?;
-            let mut random = [0u8; 32];
-            getrandom::fill(&mut random).ok()?;
-            let path = format!("/{}", hex::encode(random));
-            let state = Endpoint {
-                service: Arc::downgrade(self),
-                project: project.into(),
-                target_env: norm_env,
-                upstream: injection.upstream.clone(),
-                env: injection.env.clone(),
-                tools: injection.tools.clone(),
-            };
-            let app = Router::new().route(&path, post(forward)).with_state(state);
-            let task = tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            relays.insert(
-                relay_key.clone(),
-                Relay {
-                    url: format!("http://{addr}{path}"),
-                    fingerprint: fp,
-                    task,
-                },
-            );
+            existing.active_tasks.insert(task_id.to_string());
+            let url = existing.url.clone();
+            return Some(json!({"mcp_servers": {PDS_SERVER_NAME: {
+                "enabled": true,
+                "startup_timeout_sec": 10,
+                "tool_timeout_sec": 30,
+                "url": url,
+                "http_headers": { HEADER_TASK_ID: task_id },
+                "enabled_tools": injection.tools
+            }}}));
         }
-        let url = &relays.get(&relay_key)?.url;
+        let state = Endpoint {
+            service: Arc::downgrade(self),
+            project: project.into(),
+            target_env: norm_env,
+            upstream: injection.upstream.clone(),
+            env: injection.env.clone(),
+            tools: injection.tools.clone(),
+        };
+        let handler: BoxedMcpHandler = Arc::new(move |headers, payload| {
+            let st = state.clone();
+            Box::pin(async move { forward(st, headers, payload).await })
+        });
+        let url = self.gateway.register_route(&path, handler).await?;
+        let mut active_tasks = HashSet::new();
+        active_tasks.insert(task_id.to_string());
+        relays.insert(
+            path.clone(),
+            Relay {
+                path,
+                url: url.clone(),
+                fingerprint: fp,
+                active_tasks,
+            },
+        );
         Some(json!({"mcp_servers": {PDS_SERVER_NAME: {
-            "enabled":true, "startup_timeout_sec":10, "tool_timeout_sec":30,
-            "url":url, "enabled_tools":injection.tools
+            "enabled": true,
+            "startup_timeout_sec": 10,
+            "tool_timeout_sec": 30,
+            "url": url,
+            "http_headers": { HEADER_TASK_ID: task_id },
+            "enabled_tools": injection.tools
         }}}))
     }
 
     pub async fn remove_task(&self, task_id: &str) {
-        let prefix = format!("{task_id}:");
-        self.relays
-            .lock()
-            .await
-            .retain(|k, _| !k.starts_with(&prefix));
+        let mut relays = self.relays.lock().await;
+        let mut to_remove = Vec::new();
+        for (k, entry) in relays.iter_mut() {
+            entry.active_tasks.remove(task_id);
+            if entry.active_tasks.is_empty() {
+                to_remove.push(k.clone());
+            }
+        }
+        for k in to_remove {
+            if let Some(entry) = relays.remove(&k) {
+                self.gateway.unregister_route(&entry.path);
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let entries: Vec<Relay> = self.relays.lock().await.drain().map(|(_, v)| v).collect();
+        for e in entries {
+            self.gateway.unregister_route(&e.path);
+        }
+        if self.owns_gateway {
+            self.gateway.shutdown().await;
+        }
     }
 }
 
@@ -111,9 +137,9 @@ fn allowed(payload: &Value, tools: &[String]) -> bool {
 }
 
 async fn forward(
-    State(endpoint): State<Endpoint>,
+    endpoint: Endpoint,
     headers: HeaderMap,
-    Json(mut payload): Json<Value>,
+    mut payload: Value,
 ) -> Result<Response, StatusCode> {
     let service = endpoint.service.upgrade().ok_or(StatusCode::GONE)?;
     let cfg = service.load_config();

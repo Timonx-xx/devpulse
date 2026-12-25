@@ -176,18 +176,45 @@ pub struct PdsThreadInjection {
 pub struct PdsMcpService {
     store: Arc<Mutex<Store>>,
     http: reqwest::Client,
+    gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+    owns_gateway: bool,
     relays: tokio::sync::Mutex<std::collections::HashMap<String, relay::Relay>>,
 }
 
 impl PdsMcpService {
     pub fn new(store: Arc<Mutex<Store>>) -> Self {
+        Self::with_gateway_inner(
+            store,
+            crate::mcp_loopback::LoopbackMcpGateway::new_ephemeral(),
+            true,
+        )
+    }
+
+    pub fn with_gateway(
+        store: Arc<Mutex<Store>>,
+        gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+    ) -> Self {
+        Self::with_gateway_inner(store, gateway, false)
+    }
+
+    fn with_gateway_inner(
+        store: Arc<Mutex<Store>>,
+        gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+        owns_gateway: bool,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("DevPulse/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");
-        let service = Self { store, http, relays: Default::default() };
+        let service = Self {
+            store,
+            http,
+            gateway,
+            owns_gateway,
+            relays: Default::default(),
+        };
         crate::env::protect_token(service.load_config().normalized_env_var());
         service
     }
@@ -520,6 +547,9 @@ async fn probe_mcp_endpoint(
         }
     }
 
+    // P2：按工具名 ASCII 字典序稳定排序，保护下游工具表与提示词前缀缓存
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+
     Ok(ProbeOutput {
         server_name,
         server_version,
@@ -713,12 +743,15 @@ fn resolve_readonly_tools(cfg: &PdsMcpConfig) -> Option<Vec<String>> {
     if cfg.discovered_tools.is_empty() {
         return None;
     }
-    let ro: Vec<String> = cfg
+    let mut ro: Vec<String> = cfg
         .discovered_tools
         .iter()
         .filter(|t| t.read_only)
         .map(|t| t.name.clone())
         .collect();
+    // P2：严格按工具名 ASCII 字典序排序去重，确保指纹、developer_instructions 与 enabled_tools 跨任务确定性一致
+    ro.sort();
+    ro.dedup();
     Some(ro)
 }
 
@@ -935,7 +968,7 @@ mod tests {
         assert!(!config.to_string().contains(expected_tok));
         assert!(!config.to_string().contains(env_name));
         let entry = &config["mcp_servers"]["pds"];
-        assert_eq!(entry["enabled_tools"], json!(["pds_list_projects", "pds_list_members", "pds_recent_errors"]));
+        assert_eq!(entry["enabled_tools"], json!(["pds_list_members", "pds_list_projects", "pds_recent_errors"]));
         let endpoint = entry["url"].as_str().unwrap();
         let list = || svc.http.post(endpoint).json(&json!({"method":"tools/list"})).send();
         let denied = svc
@@ -1082,5 +1115,48 @@ mod tests {
 
         server.abort();
         unsafe { std::env::remove_var(env_name) };
+    }
+
+    #[tokio::test]
+    async fn pds_tools_are_sorted_and_relay_uses_deterministic_url_with_task_header() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let svc = Arc::new(PdsMcpService::new(store));
+        let cfg = PdsMcpConfig {
+            enabled: true,
+            url: "https://pds.internal/mcp".into(),
+            token_env_var: "DEVPULSE_PDS_MCP_TOKEN".into(),
+            enabled_project_ids: vec!["proj-1".into()],
+            discovered_tools: vec![
+                PdsToolInfo { name: "pds_runtime_summary".into(), description: String::new(), read_only: true, reason: String::new() },
+                PdsToolInfo { name: "pds_error_logs".into(), description: String::new(), read_only: true, reason: String::new() },
+                PdsToolInfo { name: "pds_list_projects".into(), description: String::new(), read_only: true, reason: String::new() },
+                PdsToolInfo { name: "pds_deploy".into(), description: String::new(), read_only: false, reason: String::new() },
+            ],
+            last_checked_at: Some(123),
+            last_error: None,
+        };
+        svc.store_config(&cfg).unwrap();
+
+        let inj = svc.prepare_for_project(Some("proj-1")).unwrap();
+        assert_eq!(inj.tools, vec!["pds_error_logs", "pds_list_projects", "pds_runtime_summary"]);
+        assert!(
+            inj.developer_instructions.find("`pds_error_logs`").unwrap()
+                < inj.developer_instructions.find("`pds_list_projects`").unwrap()
+        );
+        assert!(
+            inj.developer_instructions.find("`pds_list_projects`").unwrap()
+                < inj.developer_instructions.find("`pds_runtime_summary`").unwrap()
+        );
+
+        let c1 = svc.thread_config_for_task("task-1", "proj-1", Some("test"), &inj).await.unwrap();
+        let c2 = svc.thread_config_for_task("task-2", "proj-1", Some("test"), &inj).await.unwrap();
+        let u1 = c1["mcp_servers"]["pds"]["url"].as_str().unwrap();
+        let u2 = c2["mcp_servers"]["pds"]["url"].as_str().unwrap();
+        assert_eq!(u1, u2, "同项目同环境的跨任务 PDS 回环 URL 必须完全一致");
+        assert!(u1.contains("/mcp/pds/"));
+        assert!(!u1.contains("task-1") && !u1.contains("task-2"));
+        assert_eq!(c1["mcp_servers"]["pds"]["http_headers"]["x-devpulse-task-id"], json!("task-1"));
+        assert_eq!(c2["mcp_servers"]["pds"]["http_headers"]["x-devpulse-task-id"], json!("task-2"));
+        svc.shutdown().await;
     }
 }

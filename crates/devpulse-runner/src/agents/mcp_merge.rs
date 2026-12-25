@@ -81,6 +81,8 @@ pub struct DevPulseMcpSpec {
     pub readonly_enforced: bool,
     /// 可选允许工具白名单（输出时自动按 ASCII 字典序排序）。
     pub enabled_tools: Option<Vec<String>>,
+    /// 附加 HTTP 请求头（如 `x-devpulse-task-id`，任务标识走 Header 不进 URL）。
+    pub headers: BTreeMap<String, String>,
     pub startup_timeout_sec: u64,
     pub tool_timeout_sec: u64,
 }
@@ -148,6 +150,9 @@ impl MergedMcpPlan {
                 sorted.dedup();
                 obj["enabled_tools"] = json!(sorted);
             }
+            if !spec.headers.is_empty() {
+                obj["http_headers"] = json!(spec.headers);
+            }
             map.insert(assigned_name.clone(), obj);
         }
         map
@@ -160,13 +165,14 @@ impl MergedMcpPlan {
         }
         let mut servers = Map::new();
         for (assigned_name, spec) in &self.devpulse_servers {
-            servers.insert(
-                assigned_name.clone(),
-                json!({
-                    "type": "http",
-                    "url": spec.url,
-                }),
-            );
+            let mut obj = json!({
+                "type": "http",
+                "url": spec.url,
+            });
+            if !spec.headers.is_empty() {
+                obj["headers"] = json!(spec.headers);
+            }
+            servers.insert(assigned_name.clone(), obj);
         }
         Some(json!({ "mcpServers": servers }).to_string())
     }
@@ -176,11 +182,16 @@ impl MergedMcpPlan {
         self.devpulse_servers
             .iter()
             .map(|(assigned_name, spec)| {
+                let headers: Vec<Value> = spec
+                    .headers
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
                 json!({
                     "name": assigned_name,
                     "type": "http",
                     "url": spec.url,
-                    "headers": [],
+                    "headers": headers,
                 })
             })
             .collect()
@@ -1394,6 +1405,7 @@ mod tests {
             target_key: None,
             readonly_enforced: true,
             enabled_tools: Some(vec!["search_project_docs".into(), "read_project_doc".into()]),
+            headers: BTreeMap::new(),
             startup_timeout_sec: 10,
             tool_timeout_sec: 20,
         }];
@@ -1434,6 +1446,7 @@ mod tests {
             target_key: Some(target),
             readonly_enforced: true,
             enabled_tools: Some(vec!["pds_error_logs".into()]),
+            headers: BTreeMap::new(),
             startup_timeout_sec: 15,
             tool_timeout_sec: 30,
         }];
@@ -1468,6 +1481,7 @@ mod tests {
             target_key: Some(target.clone()),
             readonly_enforced: true,
             enabled_tools: None,
+            headers: BTreeMap::new(),
             startup_timeout_sec: 15,
             tool_timeout_sec: 30,
         }];
@@ -1482,6 +1496,7 @@ mod tests {
             target_key: Some(target),
             readonly_enforced: false,
             enabled_tools: None,
+            headers: BTreeMap::new(),
             startup_timeout_sec: 15,
             tool_timeout_sec: 30,
         }];
@@ -1499,6 +1514,7 @@ mod tests {
                 target_key: None,
                 readonly_enforced: false,
                 enabled_tools: None,
+                headers: BTreeMap::from([("x-devpulse-task-id".into(), "task-1".into())]),
                 startup_timeout_sec: 15,
                 tool_timeout_sec: 30,
             },
@@ -1508,16 +1524,22 @@ mod tests {
                 target_key: None,
                 readonly_enforced: false,
                 enabled_tools: None,
+                headers: BTreeMap::new(),
                 startup_timeout_sec: 15,
                 tool_timeout_sec: 30,
             },
         ];
         let plan = merge_mcp_servers(&[], dp, false, true, &BTreeMap::new(), 0);
         assert_eq!(plan.devpulse_servers.len(), 1);
-        assert_eq!(plan.to_codex_mcp_servers().len(), 1);
-        assert_eq!(plan.to_acp_mcp_servers().len(), 1);
+        let codex = plan.to_codex_mcp_servers();
+        assert_eq!(codex.len(), 1);
+        assert_eq!(codex["corp_api"]["http_headers"]["x-devpulse-task-id"], json!("task-1"));
+        let acp = plan.to_acp_mcp_servers();
+        assert_eq!(acp.len(), 1);
+        assert_eq!(acp[0]["headers"], json!([{"name": "x-devpulse-task-id", "value": "task-1"}]));
         let claude_v: Value = serde_json::from_str(&plan.to_claude_mcp_config_json().unwrap()).unwrap();
         assert_eq!(claude_v["mcpServers"].as_object().unwrap().len(), 1);
+        assert_eq!(claude_v["mcpServers"]["corp_api"]["headers"]["x-devpulse-task-id"], json!("task-1"));
     }
 
     #[test]
@@ -1577,6 +1599,7 @@ args = ["--token", "sk-test-secret", "--mode=ro"]
             target_key: None,
             readonly_enforced: true,
             enabled_tools: None,
+            headers: BTreeMap::new(),
             startup_timeout_sec: 10,
             tool_timeout_sec: 20,
         }];

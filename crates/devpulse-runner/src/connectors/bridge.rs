@@ -1,21 +1,19 @@
-//! 自定义连接器统一探测与按任务隔离的回环 MCP 中继/桥接（支持 HTTP 与 Stdio）。
+//! 自定义连接器统一探测与共享单端口确定性回环 MCP 中继/桥接（支持 HTTP 与 Stdio）。
 //!
 //! 安全与上下文边界：
-//! - Agent 仅连接 Runner 托管的本机回环随机路径（`http://127.0.0.1:<port>/conn/<random>`），
-//!   绝不直接接触上游凭据、环境变量令牌或系统凭据库明文；
+//! - Agent 仅连接 Runner 托管的共享单端口确定性路径（`http://127.0.0.1:<port>/mcp/conn/<hash>`），
+//!   任务标识通过 `X-DevPulse-Task-Id` 请求头传递且绝不透传上游，绝不暴露凭据、环境变量令牌或系统凭据库明文；
 //! - 每次请求均实时核对连接器是否仍存在、启用、匹配当前项目范围且指纹未变，禁用或删除后立即 403；
 //! - 统一复用 `pds::relay::shape_relay_body` 限制 `tools/call` 成功返回在 ~2,000 tokens 内，错误响应原样透传；
 //! - Stdio 连接器按需拉起子进程，通过内存 env 仅向该子进程注入其自有凭据，销毁或关闭时整棵进程树回收。
 
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -24,6 +22,7 @@ use super::secrets::redact_connector_text;
 use super::{
     ConnectorAuthMode, ConnectorConfig, ConnectorToolInfo, ConnectorTransport, ConnectorsService,
 };
+use crate::mcp_loopback::{BoxedMcpHandler, LoopbackMcpGateway, deterministic_route_path};
 use crate::pds::classify_tool_readonly;
 use crate::pds::relay::shape_relay_body;
 use crate::pds::secrets::{SecretString, is_valid_env_var_name, lookup_env_var};
@@ -40,16 +39,15 @@ pub(super) struct ProbeOutput {
 
 pub(super) struct EndpointHandle {
     pub connector_id: String,
-    pub task_id: String,
+    pub path: String,
     pub url: String,
     pub fingerprint: String,
-    task: tokio::task::JoinHandle<()>,
+    pub active_tasks: HashSet<String>,
     stdio_holder: Option<Arc<tokio::sync::Mutex<Option<StdioProcess>>>>,
 }
 
 impl Drop for EndpointHandle {
     fn drop(&mut self) {
-        self.task.abort();
         if let Some(holder) = self.stdio_holder.take()
             && let Ok(mut guard) = holder.try_lock()
             && let Some(mut proc) = guard.take()
@@ -93,7 +91,12 @@ struct StdioBridgeState {
     process: Arc<tokio::sync::Mutex<Option<StdioProcess>>>,
 }
 
+pub(super) fn connector_route_path(connector_id: &str, project_id: Option<&str>) -> String {
+    deterministic_route_path("conn", &[connector_id, project_id.unwrap_or("")])
+}
+
 pub(super) async fn spawn_http_endpoint(
+    gateway: &LoopbackMcpGateway,
     service: &Arc<ConnectorsService>,
     task_id: &str,
     project_id: Option<&str>,
@@ -101,11 +104,7 @@ pub(super) async fn spawn_http_endpoint(
     fingerprint: String,
     allowed_tools: Vec<String>,
 ) -> Option<EndpointHandle> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
-    let addr = listener.local_addr().ok()?;
-    let mut random = [0u8; 24];
-    getrandom::fill(&mut random).ok()?;
-    let path = format!("/conn/{}", hex::encode(random));
+    let path = connector_route_path(&cfg.id, project_id);
     let state = HttpRelayState {
         service: Arc::downgrade(service),
         connector_id: cfg.id.clone(),
@@ -114,21 +113,25 @@ pub(super) async fn spawn_http_endpoint(
         readonly_only: cfg.readonly_only,
         allowed_tools,
     };
-    let app = Router::new().route(&path, post(forward_http)).with_state(state);
-    let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let handler: BoxedMcpHandler = Arc::new(move |headers, payload| {
+        let st = state.clone();
+        Box::pin(async move { forward_http(st, headers, payload).await })
     });
+    let url = gateway.register_route(&path, handler).await?;
+    let mut active_tasks = HashSet::new();
+    active_tasks.insert(task_id.to_string());
     Some(EndpointHandle {
         connector_id: cfg.id.clone(),
-        task_id: task_id.to_string(),
-        url: format!("http://{addr}{path}"),
+        path,
+        url,
         fingerprint,
-        task,
+        active_tasks,
         stdio_holder: None,
     })
 }
 
 pub(super) async fn spawn_stdio_endpoint(
+    gateway: &LoopbackMcpGateway,
     service: &Arc<ConnectorsService>,
     task_id: &str,
     project_id: Option<&str>,
@@ -136,11 +139,7 @@ pub(super) async fn spawn_stdio_endpoint(
     fingerprint: String,
     allowed_tools: Vec<String>,
 ) -> Option<EndpointHandle> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
-    let addr = listener.local_addr().ok()?;
-    let mut random = [0u8; 24];
-    getrandom::fill(&mut random).ok()?;
-    let path = format!("/conn/{}", hex::encode(random));
+    let path = connector_route_path(&cfg.id, project_id);
     let process = Arc::new(tokio::sync::Mutex::new(None));
     let state = StdioBridgeState {
         service: Arc::downgrade(service),
@@ -151,16 +150,19 @@ pub(super) async fn spawn_stdio_endpoint(
         allowed_tools,
         process: process.clone(),
     };
-    let app = Router::new().route(&path, post(forward_stdio)).with_state(state);
-    let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let handler: BoxedMcpHandler = Arc::new(move |_headers, payload| {
+        let st = state.clone();
+        Box::pin(async move { forward_stdio(st, payload).await })
     });
+    let url = gateway.register_route(&path, handler).await?;
+    let mut active_tasks = HashSet::new();
+    active_tasks.insert(task_id.to_string());
     Some(EndpointHandle {
         connector_id: cfg.id.clone(),
-        task_id: task_id.to_string(),
-        url: format!("http://{addr}{path}"),
+        path,
+        url,
         fingerprint,
-        task,
+        active_tasks,
         stdio_holder: Some(process),
     })
 }
@@ -213,9 +215,9 @@ async fn resolve_secret_async(
 }
 
 async fn forward_http(
-    State(state): State<HttpRelayState>,
+    state: HttpRelayState,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    payload: Value,
 ) -> Result<Response, StatusCode> {
     let service = state.service.upgrade().ok_or(StatusCode::GONE)?;
     let cfg = service
@@ -276,8 +278,8 @@ async fn forward_http(
 }
 
 async fn forward_stdio(
-    State(state): State<StdioBridgeState>,
-    Json(payload): Json<Value>,
+    state: StdioBridgeState,
+    payload: Value,
 ) -> Result<Response, StatusCode> {
     let service = state.service.upgrade().ok_or(StatusCode::GONE)?;
     let cfg = service
@@ -562,6 +564,8 @@ pub(super) async fn probe_stdio_mcp(
                 break;
             }
         }
+        // P2：按工具名 ASCII 字典序稳定排序
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(ProbeOutput {
             server_name,
             server_version,
@@ -643,6 +647,9 @@ pub(super) async fn probe_http_mcp(
             break;
         }
     }
+
+    // P2：按工具名 ASCII 字典序稳定排序
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(ProbeOutput {
         server_name,

@@ -489,6 +489,7 @@ pub struct Engine {
     store: Arc<Mutex<Store>>,
     data_dir: RwLock<PathBuf>,
     sink: Arc<dyn EventSink>,
+    mcp_gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
     pds: Arc<pds::PdsMcpService>,
     grafana: Arc<grafana::GrafanaService>,
     connectors: Arc<connectors::ConnectorsService>,
@@ -512,15 +513,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
         attach::clear_inbox(&data_dir);
-        let pds = Arc::new(pds::PdsMcpService::new(store.clone()));
-        let grafana = Arc::new(grafana::GrafanaService::new(store.clone()));
-        let connectors = Arc::new(connectors::ConnectorsService::new(store.clone(), grafana.clone()));
-        let kb_mcp = Arc::new(kb_mcp::KbMcpService::new());
+        let mcp_gateway = crate::mcp_loopback::LoopbackMcpGateway::new_preferred();
+        let pds = Arc::new(pds::PdsMcpService::with_gateway(store.clone(), mcp_gateway.clone()));
+        let grafana = Arc::new(grafana::GrafanaService::with_gateway(store.clone(), mcp_gateway.clone()));
+        let connectors = Arc::new(connectors::ConnectorsService::with_gateway(
+            store.clone(),
+            grafana.clone(),
+            mcp_gateway.clone(),
+        ));
+        let kb_mcp = Arc::new(kb_mcp::KbMcpService::with_gateway(mcp_gateway.clone()));
         let engine = Arc::new(Self {
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
             sink,
+            mcp_gateway,
             pds,
             grafana: grafana.clone(),
             connectors,
@@ -1099,7 +1106,9 @@ impl Engine {
         }
         self.kb_mcp.shutdown().await;
         self.grafana.shutdown().await;
+        self.pds.shutdown().await;
         self.connectors.shutdown().await;
+        self.mcp_gateway.shutdown().await;
         let cancels: Vec<tokio::sync::oneshot::Sender<()>> = {
             let mut rt = lock(&self.rt);
             rt.active_tasks.clear();
@@ -1655,6 +1664,7 @@ impl Engine {
                 .unwrap_or_default()
         };
 
+        let task_headers = BTreeMap::from([(crate::mcp_loopback::HEADER_TASK_ID.to_string(), task.id.clone())]);
         let mut dp_specs: Vec<agents::mcp_merge::DevPulseMcpSpec> = Vec::new();
         if let Some(ref inj) = pds_inj {
             if let Some(cfg_val) = self
@@ -1679,6 +1689,7 @@ impl Engine {
                             target_key: pds_tk.clone(),
                             readonly_enforced: true,
                             enabled_tools: tools,
+                            headers: task_headers.clone(),
                             startup_timeout_sec: 15,
                             tool_timeout_sec: 30,
                         });
@@ -1704,6 +1715,7 @@ impl Engine {
                 target_key: None,
                 readonly_enforced: true,
                 enabled_tools: Some(kb_tools),
+                headers: task_headers.clone(),
                 startup_timeout_sec: 10,
                 tool_timeout_sec: 20,
             });
@@ -1715,6 +1727,7 @@ impl Engine {
                 target_key: None,
                 readonly_enforced: true,
                 enabled_tools: None,
+                headers: task_headers.clone(),
                 startup_timeout_sec: 15,
                 tool_timeout_sec: 30,
             });
@@ -1727,6 +1740,7 @@ impl Engine {
                 target_key: mc.target_key.clone(),
                 readonly_enforced: mc.readonly_only,
                 enabled_tools: mc.enabled_tools.clone(),
+                headers: task_headers.clone(),
                 startup_timeout_sec: 15,
                 tool_timeout_sec: 30,
             });
@@ -2692,6 +2706,7 @@ impl Engine {
                 .cloned()
                 .unwrap_or_default()
         };
+        let task_headers = BTreeMap::from([(crate::mcp_loopback::HEADER_TASK_ID.to_string(), task.id.clone())]);
         let mut dp_specs: Vec<agents::mcp_merge::DevPulseMcpSpec> = Vec::new();
         if let Some(ref url) = kb_url {
             dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
@@ -2700,6 +2715,7 @@ impl Engine {
                 target_key: None,
                 readonly_enforced: true,
                 enabled_tools: None,
+                headers: task_headers.clone(),
                 startup_timeout_sec: 10,
                 tool_timeout_sec: 20,
             });
@@ -2711,6 +2727,7 @@ impl Engine {
                 target_key: None,
                 readonly_enforced: true,
                 enabled_tools: None,
+                headers: task_headers.clone(),
                 startup_timeout_sec: 15,
                 tool_timeout_sec: 30,
             });
@@ -2722,6 +2739,7 @@ impl Engine {
                 target_key: mc.target_key.clone(),
                 readonly_enforced: mc.readonly_only,
                 enabled_tools: mc.enabled_tools.clone(),
+                headers: task_headers.clone(),
                 startup_timeout_sec: 15,
                 tool_timeout_sec: 30,
             });
@@ -3424,6 +3442,8 @@ impl Engine {
                     .cloned()
                     .unwrap_or_default()
             };
+            let task_headers =
+                BTreeMap::from([(crate::mcp_loopback::HEADER_TASK_ID.to_string(), task.id.clone())]);
             let mut dp_specs: Vec<agents::mcp_merge::DevPulseMcpSpec> = Vec::new();
             if let Some(url) = stream_kb_mcp_url {
                 dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
@@ -3432,6 +3452,7 @@ impl Engine {
                     target_key: None,
                     readonly_enforced: true,
                     enabled_tools: None,
+                    headers: task_headers.clone(),
                     startup_timeout_sec: 10,
                     tool_timeout_sec: 20,
                 });
@@ -3443,6 +3464,7 @@ impl Engine {
                     target_key: None,
                     readonly_enforced: true,
                     enabled_tools: None,
+                    headers: task_headers.clone(),
                     startup_timeout_sec: 15,
                     tool_timeout_sec: 30,
                 });
@@ -3454,6 +3476,7 @@ impl Engine {
                     target_key: mc.target_key.clone(),
                     readonly_enforced: mc.readonly_only,
                     enabled_tools: mc.enabled_tools.clone(),
+                    headers: task_headers.clone(),
                     startup_timeout_sec: 15,
                     tool_timeout_sec: 30,
                 });

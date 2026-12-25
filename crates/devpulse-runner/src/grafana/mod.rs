@@ -189,6 +189,8 @@ pub struct GrafanaService {
     backend: Arc<dyn CredentialBackend>,
     creds_cache: Mutex<Option<Option<GrafanaCredentials>>>,
     http: reqwest::Client,
+    gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+    owns_gateway: bool,
     endpoints: tokio::sync::Mutex<HashMap<String, mcp::EndpointHandle>>,
     on_query: Mutex<Option<QueryCallback>>,
 }
@@ -202,7 +204,32 @@ impl GrafanaService {
         Self::with_backend(store, backend)
     }
 
+    pub fn with_gateway(
+        store: Arc<Mutex<Store>>,
+        gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+    ) -> Self {
+        #[cfg(test)]
+        let backend: Arc<dyn CredentialBackend> = Arc::new(InMemoryCredentialBackend::new());
+        #[cfg(not(test))]
+        let backend: Arc<dyn CredentialBackend> = Arc::new(SystemCredentialBackend::default());
+        Self::with_backend_and_gateway(store, backend, gateway, false)
+    }
+
     pub fn with_backend(store: Arc<Mutex<Store>>, backend: Arc<dyn CredentialBackend>) -> Self {
+        Self::with_backend_and_gateway(
+            store,
+            backend,
+            crate::mcp_loopback::LoopbackMcpGateway::new_ephemeral(),
+            true,
+        )
+    }
+
+    pub fn with_backend_and_gateway(
+        store: Arc<Mutex<Store>>,
+        backend: Arc<dyn CredentialBackend>,
+        gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+        owns_gateway: bool,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(18))
             .redirect(reqwest::redirect::Policy::none())
@@ -214,6 +241,8 @@ impl GrafanaService {
             backend,
             creds_cache: Mutex::new(None),
             http,
+            gateway,
+            owns_gateway,
             endpoints: tokio::sync::Mutex::new(HashMap::new()),
             on_query: Mutex::new(None),
         }
@@ -1069,5 +1098,50 @@ mod tests {
         assert!(err.contains("锁定") || err.contains("不降级明文"));
         // 数据库中绝对没有落任何明文
         assert!(store.lock().unwrap().meta_get(META_GRAFANA_CONFIG).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn grafana_mcp_reuses_deterministic_url_and_sorts_tools_lexicographically() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let svc = Arc::new(GrafanaService::with_backend(
+            store,
+            Arc::new(InMemoryCredentialBackend::new()),
+        ));
+        svc.save_config(SaveGrafanaConfig {
+            enabled: Some(true),
+            url: Some("https://grafana.internal".into()),
+            token: Some("glsa_test_token".into()),
+            datasource_uid: Some("loki-main".into()),
+            datasource_name: Some("Loki Main".into()),
+            enabled_project_ids: Some(vec!["proj-1".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let u1 = svc.ensure_mcp_url_scoped("task-1", Some("proj-1"), Some("test"), false).await.unwrap();
+        let u2 = svc.ensure_mcp_url_scoped("task-2", Some("proj-1"), Some("test"), false).await.unwrap();
+        assert_eq!(u1, u2);
+        assert!(u1.contains("/mcp/grafana/"));
+        assert!(!u1.contains("task-1") && !u1.contains("task-2"));
+
+        let list: serde_json::Value = reqwest::Client::new()
+            .post(&u1)
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["loki_label_values", "loki_list_labels", "loki_query_logs"]);
+        assert_eq!(mcp::READONLY_TOOL_NAMES, &["loki_label_values", "loki_list_labels", "loki_query_logs"]);
+
+        svc.shutdown().await;
     }
 }

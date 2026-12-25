@@ -6,44 +6,40 @@
 //! - 仅暴露 3 个只读工具：`loki_list_labels`、`loki_label_values`、`loki_query_logs`，
 //!   严格执行条数上限、时间窗上限与 L2 Token 预算截断。
 
-use std::sync::Weak;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
+use axum::Json;
 use devpulse_core::ids;
 use serde_json::{Value, json};
 
 use super::loki::{self, LokiQueryParams};
 use super::{GRAFANA_MCP_SERVER_NAME, GrafanaQueryAudit, GrafanaService};
+use crate::mcp_loopback::{BoxedMcpHandler, deterministic_route_path, extract_task_id};
 
 pub(super) struct EndpointHandle {
+    pub path: String,
     pub url: String,
     pub fingerprint: String,
-    task: tokio::task::JoinHandle<()>,
+    pub state: Arc<EndpointState>,
+    pub active_tasks: HashSet<String>,
 }
 
-impl Drop for EndpointHandle {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-#[derive(Clone)]
-struct EndpointState {
+pub(super) struct EndpointState {
     service: Weak<GrafanaService>,
-    task_id: String,
+    default_task_id: Mutex<String>,
     project_id: Option<String>,
     target_env: Option<String>,
     require_explicit_env: bool,
 }
 
+/// 严格按 ASCII 字典序排列（loki_label_values < loki_list_labels < loki_query_logs）。
 pub const READONLY_TOOL_NAMES: &[&str] = &[
-    "loki_list_labels",
     "loki_label_values",
+    "loki_list_labels",
     "loki_query_logs",
 ];
 
@@ -58,7 +54,7 @@ impl GrafanaService {
             .await
     }
 
-    /// 按任务与目标环境挂载只读 Grafana/Loki MCP 端点（提单/胶囊任务强制环境对齐、禁止默认生产）。
+    /// 按作用域挂载只读 Grafana/Loki MCP 端点（共享固定单端口 + 确定性路径，任务标识走 `X-DevPulse-Task-Id` Header）。
     pub async fn ensure_mcp_url_scoped(
         self: &std::sync::Arc<Self>,
         task_id: &str,
@@ -74,47 +70,79 @@ impl GrafanaService {
             norm_env.as_deref().unwrap_or(""),
             require_explicit_env
         );
+        let path = deterministic_route_path(
+            "grafana",
+            &[
+                project_id.unwrap_or(""),
+                norm_env.as_deref().unwrap_or(""),
+                if require_explicit_env { "strict" } else { "default" },
+            ],
+        );
         let mut map = self.endpoints.lock().await;
-        if let Some(existing) = map.get(task_id)
+        if let Some(existing) = map.get_mut(&path)
             && existing.fingerprint == scoped_fp
         {
+            existing.active_tasks.insert(task_id.to_string());
+            *existing
+                .state
+                .default_task_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = task_id.to_string();
             return Some(existing.url.clone());
         }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
-        let addr = listener.local_addr().ok()?;
-        let mut random = [0u8; 24];
-        getrandom::fill(&mut random).ok()?;
-        let path = format!("/grafana/{}", hex::encode(random));
-        let state = EndpointState {
+        let state = Arc::new(EndpointState {
             service: std::sync::Arc::downgrade(self),
-            task_id: task_id.to_string(),
+            default_task_id: Mutex::new(task_id.to_string()),
             project_id: project_id.map(str::to_string),
             target_env: norm_env,
             require_explicit_env,
-        };
-        let app = Router::new().route(&path, post(handle_rpc)).with_state(state);
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
         });
-        let url = format!("http://{addr}{path}");
+        let handler_state = state.clone();
+        let handler: BoxedMcpHandler = Arc::new(move |headers, payload| {
+            let st = handler_state.clone();
+            Box::pin(async move { handle_rpc(st, headers, payload).await })
+        });
+        let url = self.gateway.register_route(&path, handler).await?;
+        let mut active_tasks = HashSet::new();
+        active_tasks.insert(task_id.to_string());
         map.insert(
-            task_id.to_string(),
+            path.clone(),
             EndpointHandle {
+                path,
                 url: url.clone(),
                 fingerprint: scoped_fp,
-                task,
+                state,
+                active_tasks,
             },
         );
         Some(url)
     }
 
     pub async fn remove_task(&self, task_id: &str) {
-        self.endpoints.lock().await.remove(task_id);
+        let mut map = self.endpoints.lock().await;
+        let mut to_remove = Vec::new();
+        for (k, entry) in map.iter_mut() {
+            entry.active_tasks.remove(task_id);
+            if entry.active_tasks.is_empty() {
+                to_remove.push(k.clone());
+            }
+        }
+        for k in to_remove {
+            if let Some(entry) = map.remove(&k) {
+                self.gateway.unregister_route(&entry.path);
+            }
+        }
     }
 
     pub async fn shutdown(&self) {
-        self.endpoints.lock().await.clear();
+        let entries: Vec<EndpointHandle> = self.endpoints.lock().await.drain().map(|(_, v)| v).collect();
+        for e in entries {
+            self.gateway.unregister_route(&e.path);
+        }
+        if self.owns_gateway {
+            self.gateway.shutdown().await;
+        }
     }
 
     /// 返回 Codex `thread/start` 的 `mcp_servers` 条目配置。
@@ -148,27 +176,8 @@ impl GrafanaService {
 }
 
 fn tool_definitions() -> Value {
+    // 严格按工具名 ASCII 字典序排列（loki_label_values < loki_list_labels < loki_query_logs）
     json!([
-        {
-            "name": "loki_list_labels",
-            "description": "只读列出当前 Grafana Loki 数据源在指定时间窗内的可用日志标签名（如 app、service、env、namespace）。建议先查标签再构造精准 LogQL。",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "since_minutes": {
-                        "type": "integer",
-                        "description": "回看分钟数（可选，默认使用连接器默认时间窗，受最大时间窗上限限制）",
-                        "minimum": 1,
-                        "maximum": 1440
-                    }
-                }
-            }
-        },
         {
             "name": "loki_label_values",
             "description": "只读列出指定 Loki 标签在时间窗内的取值（如查看有哪些服务名或环境名），按条数上限截断。",
@@ -198,6 +207,26 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["label"]
+            }
+        },
+        {
+            "name": "loki_list_labels",
+            "description": "只读列出当前 Grafana Loki 数据源在指定时间窗内的可用日志标签名（如 app、service、env、namespace）。建议先查标签再构造精准 LogQL。",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_minutes": {
+                        "type": "integer",
+                        "description": "回看分钟数（可选，默认使用连接器默认时间窗，受最大时间窗上限限制）",
+                        "minimum": 1,
+                        "maximum": 1440
+                    }
+                }
             }
         },
         {
@@ -252,8 +281,9 @@ fn tool_definitions() -> Value {
 }
 
 async fn handle_rpc(
-    State(state): State<EndpointState>,
-    Json(payload): Json<Value>,
+    state: Arc<EndpointState>,
+    headers: HeaderMap,
+    payload: Value,
 ) -> Result<Response, StatusCode> {
     let id = payload.get("id").cloned();
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
@@ -265,6 +295,12 @@ async fn handle_rpc(
     let Some(service) = state.service.upgrade() else {
         return Err(StatusCode::GONE);
     };
+    let fallback_tid = state
+        .default_task_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let task_id = extract_task_id(&headers, &fallback_tid).to_string();
 
     let id = id.unwrap_or(Value::Null);
     let resp = match method {
@@ -287,7 +323,7 @@ async fn handle_rpc(
             let params = payload.get("params").cloned().unwrap_or(Value::Null);
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match execute_tool(&service, &state, name, &args).await {
+            match execute_tool(&service, &state, &task_id, name, &args).await {
                 Ok(text) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -319,6 +355,7 @@ async fn handle_rpc(
 async fn execute_tool(
     service: &GrafanaService,
     state: &EndpointState,
+    task_id: &str,
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
@@ -402,7 +439,7 @@ async fn execute_tool(
             )
             .await?;
             service.notify_query(GrafanaQueryAudit {
-                task_id: state.task_id.clone(),
+                task_id: task_id.to_string(),
                 datasource_name: active.datasource_name,
                 query: params.query.trim().chars().take(160).collect(),
                 window_minutes: out.effective_window_minutes,

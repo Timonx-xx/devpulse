@@ -25,6 +25,7 @@ pub mod kb_health;
 pub mod kb_mcp;
 pub mod kb_qa;
 pub mod knowledge;
+pub mod mcp_loopback;
 pub mod pds;
 pub mod project;
 pub mod quota;

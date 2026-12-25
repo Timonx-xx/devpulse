@@ -126,11 +126,16 @@ impl ConnectorConfig {
     }
 
     pub fn resolved_readonly_tools(&self) -> Vec<String> {
-        self.discovered_tools
+        let mut tools: Vec<String> = self
+            .discovered_tools
             .iter()
             .filter(|t| t.read_only)
             .map(|t| t.name.clone())
-            .collect()
+            .collect();
+        // P2：严格按工具名 ASCII 字典序排序去重
+        tools.sort();
+        tools.dedup();
+        tools
     }
 }
 
@@ -273,6 +278,8 @@ pub struct ConnectorsService {
     grafana: Arc<GrafanaService>,
     pub(super) backend: Arc<dyn ConnectorCredentialBackend>,
     pub(super) http: reqwest::Client,
+    gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+    owns_gateway: bool,
     endpoints: tokio::sync::Mutex<HashMap<String, bridge::EndpointHandle>>,
 }
 
@@ -286,10 +293,39 @@ impl ConnectorsService {
         Self::with_backend(store, grafana, backend)
     }
 
+    pub fn with_gateway(
+        store: Arc<Mutex<Store>>,
+        grafana: Arc<GrafanaService>,
+        gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+    ) -> Self {
+        #[cfg(test)]
+        let backend: Arc<dyn ConnectorCredentialBackend> = Arc::new(InMemoryConnectorKeyring::new());
+        #[cfg(not(test))]
+        let backend: Arc<dyn ConnectorCredentialBackend> =
+            Arc::new(SystemConnectorKeyring::default());
+        Self::with_backend_and_gateway(store, grafana, backend, gateway, false)
+    }
+
     pub fn with_backend(
         store: Arc<Mutex<Store>>,
         grafana: Arc<GrafanaService>,
         backend: Arc<dyn ConnectorCredentialBackend>,
+    ) -> Self {
+        Self::with_backend_and_gateway(
+            store,
+            grafana,
+            backend,
+            crate::mcp_loopback::LoopbackMcpGateway::new_ephemeral(),
+            true,
+        )
+    }
+
+    pub fn with_backend_and_gateway(
+        store: Arc<Mutex<Store>>,
+        grafana: Arc<GrafanaService>,
+        backend: Arc<dyn ConnectorCredentialBackend>,
+        gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
+        owns_gateway: bool,
     ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -302,6 +338,8 @@ impl ConnectorsService {
             grafana,
             backend,
             http,
+            gateway,
+            owns_gateway,
             endpoints: tokio::sync::Mutex::new(HashMap::new()),
         };
         svc.migrate_legacy_if_needed();
@@ -1106,6 +1144,8 @@ impl ConnectorsService {
                 });
             }
         }
+        // P2：按 (server_name, id) 确定性排序，稳定 developer_instructions 与 MCP 挂载顺序
+        out.sort_by(|a, b| a.server_name.cmp(&b.server_name).then_with(|| a.id.cmp(&b.id)));
         out
     }
 
@@ -1181,15 +1221,17 @@ impl ConnectorsService {
             let Some(cfg) = configs.iter().find(|c| c.id == item.id) else {
                 continue;
             };
-            let key = format!("{task_id}::{}", item.id);
-            let url = if let Some(existing) = map.get(&key)
+            let key = bridge::connector_route_path(&item.id, project_id);
+            let url = if let Some(existing) = map.get_mut(&key)
                 && existing.fingerprint == item.fingerprint
             {
+                existing.active_tasks.insert(task_id.to_string());
                 existing.url.clone()
             } else {
                 let handle = match cfg.transport {
                     ConnectorTransport::McpHttp => {
                         bridge::spawn_http_endpoint(
+                            &self.gateway,
                             self,
                             task_id,
                             project_id,
@@ -1201,6 +1243,7 @@ impl ConnectorsService {
                     }
                     ConnectorTransport::McpStdio => {
                         bridge::spawn_stdio_endpoint(
+                            &self.gateway,
                             self,
                             task_id,
                             project_id,
@@ -1241,21 +1284,44 @@ impl ConnectorsService {
     }
 
     pub async fn invalidate_connector(&self, connector_id: &str) {
-        self.endpoints
-            .lock()
-            .await
-            .retain(|_, h| h.connector_id != connector_id);
+        let mut map = self.endpoints.lock().await;
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, h)| h.connector_id == connector_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            if let Some(h) = map.remove(&k) {
+                self.gateway.unregister_route(&h.path);
+            }
+        }
     }
 
     pub async fn remove_task(&self, task_id: &str) {
-        self.endpoints
-            .lock()
-            .await
-            .retain(|_, h| h.task_id != task_id);
+        let mut map = self.endpoints.lock().await;
+        let mut to_remove = Vec::new();
+        for (k, h) in map.iter_mut() {
+            h.active_tasks.remove(task_id);
+            if h.active_tasks.is_empty() {
+                to_remove.push(k.clone());
+            }
+        }
+        for k in to_remove {
+            if let Some(h) = map.remove(&k) {
+                self.gateway.unregister_route(&h.path);
+            }
+        }
     }
 
     pub async fn shutdown(&self) {
-        self.endpoints.lock().await.clear();
+        let entries: Vec<bridge::EndpointHandle> =
+            self.endpoints.lock().await.drain().map(|(_, v)| v).collect();
+        for h in entries {
+            self.gateway.unregister_route(&h.path);
+        }
+        if self.owns_gateway {
+            self.gateway.shutdown().await;
+        }
     }
 
     pub fn open_env_settings() -> Result<String, String> {
@@ -1709,5 +1775,88 @@ done
 
         svc.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connectors_prepare_and_tools_are_sorted_and_share_deterministic_url() {
+        let (_store, _grafana, svc) = make_service();
+        let now = ids::now_ms();
+        let list = vec![
+            ConnectorConfig {
+                id: "conn-z".into(),
+                name: "Zeta 平台".into(),
+                server_name: "zeta_api".into(),
+                enabled: true,
+                transport: ConnectorTransport::McpHttp,
+                url: "https://zeta.example.com/mcp".into(),
+                command: String::new(),
+                args: vec![],
+                auth_mode: ConnectorAuthMode::None,
+                token_env_var: String::new(),
+                readonly_only: true,
+                project_scope: ProjectScope::All,
+                enabled_project_ids: vec![],
+                discovered_tools: vec![
+                    ConnectorToolInfo { name: "z_read".into(), description: String::new(), read_only: true, reason: String::new() },
+                    ConnectorToolInfo { name: "a_read".into(), description: String::new(), read_only: true, reason: String::new() },
+                    ConnectorToolInfo { name: "m_write".into(), description: String::new(), read_only: false, reason: String::new() },
+                ],
+                last_checked_at: Some(now),
+                last_error: None,
+                legacy_source: None,
+                created_at: now,
+                updated_at: now,
+            },
+            ConnectorConfig {
+                id: "conn-a".into(),
+                name: "Alpha 平台".into(),
+                server_name: "alpha_api".into(),
+                enabled: true,
+                transport: ConnectorTransport::McpHttp,
+                url: "https://alpha.example.com/mcp".into(),
+                command: String::new(),
+                args: vec![],
+                auth_mode: ConnectorAuthMode::None,
+                token_env_var: String::new(),
+                readonly_only: true,
+                project_scope: ProjectScope::All,
+                enabled_project_ids: vec![],
+                discovered_tools: vec![
+                    ConnectorToolInfo { name: "get_info".into(), description: String::new(), read_only: true, reason: String::new() },
+                ],
+                last_checked_at: Some(now),
+                last_error: None,
+                legacy_source: None,
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        svc.store_configs(&list).unwrap();
+
+        // 1. prepare_for_project 按 (server_name, id) 排序，只读工具列表按 ASCII 字典序排序
+        let prepared = svc.prepare_for_project(Some("proj-1"));
+        let names: Vec<&str> = prepared.iter().map(|c| c.server_name.as_str()).collect();
+        assert_eq!(names, vec!["alpha_api", "zeta_api"]);
+        assert_eq!(prepared[1].allowed_tools, vec!["a_read", "z_read"]);
+
+        // 2. developer_instructions_for 同样按排序输出
+        let instr = svc.developer_instructions_for(Some("proj-1")).unwrap();
+        assert!(instr.find("alpha_api").unwrap() < instr.find("zeta_api").unwrap());
+        assert!(instr.find("`a_read`").unwrap() < instr.find("`z_read`").unwrap());
+
+        // 3. 跨不同任务复用完全相同的单端口与确定性 URL（不含 task_id）
+        let m1 = svc.ensure_mcp_endpoints("task-1", Some("proj-1")).await;
+        let m2 = svc.ensure_mcp_endpoints("task-2", Some("proj-1")).await;
+        assert_eq!(m1.len(), 2);
+        assert_eq!(m1[0].url, m2[0].url);
+        assert_eq!(m1[1].url, m2[1].url);
+        assert!(m1[0].url.contains("/mcp/conn/"));
+        assert!(!m1[0].url.contains("task-1"));
+        // 两个连接器共用同一回环端口
+        let port0 = url::Url::parse(&m1[0].url).unwrap().port();
+        let port1 = url::Url::parse(&m1[1].url).unwrap().port();
+        assert_eq!(port0, port1);
+
+        svc.shutdown().await;
     }
 }
