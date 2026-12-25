@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, errText, type ProjectView, type StoreLocalItem } from "../api";
-import { AGENTS, KIND, agentNames, sizeText, type ImportItem } from "../storePkg";
+import { KIND, agentNames, sizeText, type ImportItem } from "../storePkg";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Select } from "./Select";
@@ -52,7 +52,7 @@ export function StoreImport({ onClose, onPicked }: { onClose: () => void; onPick
         <button className="btn primary" disabled={!picked.length || busy} onClick={load}>{busy ? "读取中…" : "导入所选"}</button>
       </>
     }>
-      <p className="muted small">扫描 {AGENTS.map(([, n]) => n).join("、")} 的用户目录和所选项目。MCP 只取命令、地址与变量名，变量的值在读取时就丢弃，不会显示也不会上传。只读取不改动，确认发布前内容不会离开本机。</p>
+      <p className="muted small">扫描标准目录、各产品的用户目录和所选项目。MCP 只取命令、地址与变量名，变量的值在读取时就丢弃，不会显示也不会上传。只读取不改动，确认发布前内容不会离开本机。</p>
       <div className="team-bar">
         <Select label="项目" value={project} onChange={setProject}
           options={[{ value: "", label: "仅用户目录" }, ...projects.map((p) => ({ value: p.id, label: p.name }))]} />

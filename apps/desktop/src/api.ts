@@ -2098,6 +2098,7 @@ export const api = {
     invoke<StoreInspection>("store_check", { kind, agents, files, metadata, mcp }),
   storeCheckMetadata: (metadata: StoreScanMetadata) => invoke<StoreScanReport>("store_check_metadata", { metadata }),
   storeReadMcp: (path: string) => invoke<StoreImportedMcp[]>("store_read_mcp", { path }),
+  storeInstall: <T = void>(request: Record<string, unknown>) => invoke<T>("store_install", { request }),
   storeLocalList: (projectId: string | null) => invoke<StoreLocalItem[]>("store_local_list", { projectId }),
   storeLocalRead: (projectId: string | null, rawPath: string) => invoke<{ name: string; files: StoreFile[] }>("store_local_read", { projectId, rawPath }),
   storeReadSkill: (dir: string) => invoke<{ name: string; files: StoreFile[] }>("store_read_skill", { dir }),

@@ -29,7 +29,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
   const [kind, setKind] = useState<string>(from?.item.kind ?? local?.kind ?? "rule");
   const [name, setName] = useState(from?.item.name ?? local?.name.slice(0, 64) ?? "");
   const [summary, setSummary] = useState(from?.item.summary ?? local?.summary.slice(0, 200) ?? "");
-  const [agents, setAgents] = useState<string[]>(from?.pack.manifest.agents ?? local?.agents ?? legacyAgents);
+  const [agents, setAgents] = useState<string[]>(from?.pack.manifest.agents ?? local?.agents.filter((id) => features.includes("store_layouts") || legacyAgents.includes(id)) ?? legacyAgents);
   // 首次上架不预选范围：公开后收不回
   const [scope, setScope] = useState("");
   const [slug, setSlug] = useState(from?.item.kind === "skill" ? from.item.slug : local ? slugOf(local.name) : "");
@@ -175,6 +175,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
               </>
             )}
             <div className="field"><span>适用 Agent</span>
+              {!features.includes("store_layouts") && <span className="muted small">升级团队中心后可选择更多产品。</span>}
               <div className="team-chips">
                 {AGENTS.filter(([id]) => features.includes("store_layouts") || legacyAgents.includes(id) || agents.includes(id)).map(([id, label]) => {
                   const on = agents.includes(id);

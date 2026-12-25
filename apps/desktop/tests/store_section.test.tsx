@@ -287,7 +287,7 @@ test("历史版本：列出发布者、哈希与扫描结论，可看改动；�
   expect(document.querySelector(".audit-list")!.textContent).not.toContain("无关");
 });
 
-test("我的上架只列自己的条目；安装记录写明尚未开放且不统计人数", async () => {
+test("我的上架只列自己的条目；安装记录只保存在本机且不统计人数", async () => {
   items = [item({}), item({ id: "i2", name: "我的规则", can_edit: true })];
   await mount();
   await click("我的上架");
@@ -338,4 +338,49 @@ test("MCP 多服务导入只预览选中的白名单字段，确认后发送同�
   expect(hub().mock.calls.some(([m]) => m === "POST")).toBe(false);
   await click("确认发布");
   expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ name: "本地示例", kind: "mcp", files: [], mcp }), "a");
+});
+
+test("安装需要本机预览与摘要，再次核对 Hub 版本，安装操作不上报", async () => {
+  const install = vi.spyOn(api, "storeInstall").mockImplementation(async (r) => {
+    if (r.action === "list") return { agents: ["codex"], active: [], history: [] };
+    return { target: "~/.codex/AGENTS.md", token: "previewed", warnings: [], before: "", after: "用中文写", report: { findings: [] } };
+  });
+  await mount();
+  await click("提交规范");
+  await click("安装第 1 版");
+  expect(document.body.textContent).toContain("~/.codex/AGENTS.md");
+  expect(install.mock.calls.some(([r]) => r.action === "apply")).toBe(false);
+  await click("确认安装");
+  expect(install.mock.calls.find(([r]) => r.action === "apply")?.[0]).toMatchObject({ token: "previewed", package: { agent: "codex", digest: "d" } });
+  expect(hub().mock.calls.every(([m]) => m === "GET")).toBe(true);
+});
+
+test("钉住后隐藏更新提示，操作历史保留已卸载记录", async () => {
+  items = [item({ latest_version: 3 })];
+  const entry = { item: "i1", agent: "codex", name: "提交规范", version: 1, kind: "rule", pinned: true, id: "local" };
+  vi.spyOn(api, "storeInstall").mockResolvedValue({ agents: ["codex"], active: [entry], history: [{ ...entry, action: "卸载", at: 1 }] });
+  await mount();
+  await click("安装记录");
+  expect(el.textContent).toContain("已钉住");
+  expect(el.textContent).toContain("本机操作历史");
+  expect(el.textContent).not.toContain("有新版");
+});
+
+test("MCP 本机填值只交给安装请求，不出现在 Hub 调用中", async () => {
+  items = [item({ kind: "mcp", name: "示例连接器" })];
+  const mcp = { transport: "stdio", command: "tool", args: ["--verbose"], env: [{ key: "DEMO", required: true }], headers: [], url: "" };
+  const original = hub().getMockImplementation()!;
+  hub().mockImplementation(async (method, path, data, space) => path.endsWith("/versions/1")
+    ? { version: 1, manifest: { ...manifest, kind: "mcp", files: [], mcp }, files: [] } : original(method, path, data, space));
+  const install = vi.spyOn(api, "storeInstall").mockImplementation(async (r) => r.action === "list"
+    ? { agents: ["codex"], active: [], history: [] } : { target: "DevPulse", token: "checked", warnings: [], report: { findings: [] } });
+  await mount();
+  await click("示例连接器");
+  await click("安装第 1 版");
+  expect(button("确认安装")?.disabled).toBe(true);
+  await type(document.querySelector<HTMLInputElement>('.dialog input[type=password]')!, "only-on-device");
+  await act(async () => { [...document.querySelectorAll<HTMLInputElement>('.dialog input[type=checkbox]')].at(-1)!.click(); });
+  await click("确认安装");
+  expect(install.mock.calls.find(([r]) => r.action === "apply")?.[0]).toMatchObject({ action: "apply", values: { DEMO: "only-on-device" } });
+  expect(JSON.stringify(hub().mock.calls)).not.toContain("only-on-device");
 });

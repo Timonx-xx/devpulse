@@ -8,6 +8,7 @@ import { confirmDialog, promptDialog } from "../components/Modals";
 import { AuditDialog, ItemAudit } from "../components/TeamOwner";
 import { Select } from "../components/Select";
 import { Loading } from "../components/Status";
+import { InstallDialog, InstallRecords, useInstalls } from "../components/StoreInstall";
 import { StoreHistory } from "../components/StoreHistory";
 import { StoreFiles } from "../components/StoreFiles";
 import { StoreImport } from "../components/StoreImport";
@@ -94,13 +95,14 @@ async function takeDown(spaceId: string, item: { id: string; name: string; autho
   return true;
 }
 
-function ItemDialog({ id, spaceId, features, revision, onClose, onChanged, onDraft }: {
-  id: string; spaceId: string; features: string[]; revision: number; onClose: () => void; onChanged: () => void; onDraft: (d: Draft) => void;
+function ItemDialog({ id, spaceId, features, revision, agents, preferred, onClose, onChanged, onDraft }: {
+  id: string; spaceId: string; features: string[]; revision: number; agents: string[]; preferred?: string; onClose: () => void; onChanged: () => void; onDraft: (d: Draft) => void;
 }) {
   const [data, setData] = useState<{ item: StoreItem; versions: StoreVersion[] } | null>(null);
   const [version, setVersion] = useState<number | null>(null);
   const [content, setContent] = useState<(StorePack & { version: number }) | null>(null);
   const [tab, setTab] = useState<"content" | "history" | "audit">("content");
+  const [installing, setInstalling] = useState(false);
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -135,6 +137,8 @@ function ItemDialog({ id, spaceId, features, revision, onClose, onChanged, onDra
   const listed = it.status === "listed";
   const row = versions.find((v) => v.version === shown);
   const note = row?.changelog;
+  if (installing && listed && !it.security && current && row) return <InstallDialog key={row.version} item={it} row={row} pack={current}
+    agents={agents} preferred={preferred} space={spaceId} close={() => setInstalling(false)} done={() => { onChanged(); onClose(); }} />;
   return (
     <Dialog title={it.name} wide onClose={onClose} actions={
       <>
@@ -149,7 +153,8 @@ function ItemDialog({ id, spaceId, features, revision, onClose, onChanged, onDra
         ]} />
         <div className="spacer" />
         <button className="btn" disabled={!current} onClick={() => draft("fork")}>另存为新条目</button>
-        {it.can_edit && listed && <button className="btn primary" disabled={!current} onClick={() => draft("version")}>发布新版本</button>}
+        {it.can_edit && listed && <button className="btn" disabled={!current} onClick={() => draft("version")}>发布新版本</button>}
+        {listed && !it.security && <button className="btn primary" disabled={!current || !row} onClick={() => setInstalling(true)}>安装第 {shown} 版</button>}
       </>
     }>
       <div className="contact-name"><Pills it={it} /></div>
@@ -223,6 +228,8 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
   const [importing, setImporting] = useState(false);
   const [moderating, setModerating] = useState(false);
   const [revision, setRevision] = useState(0);
+  const { list, error: installError } = useInstalls(spaceId, revision);
+  const [preferred, setPreferred] = useState<string>();
   const load = useCallback(async () => {
     try {
       const all: StoreItem[] = [];
@@ -301,8 +308,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
       </div>
       {showAudit && <AuditDialog spaceId={spaceId} isAdmin={isAdmin} onClose={() => setShowAudit(false)} />}
       {view === "installed" ? (
-        <div className="empty"><Icon name="layers" size={26} className="empty-i" /><span>还没有安装记录</span>
-          <span className="muted small">当前版本只能浏览与上架，还不能安装。安装功能开放后，记录只保存在本机，不上传，也不统计安装人数。</span></div>
+        <InstallRecords list={list} error={installError} items={items} space={spaceId} refresh={changed} open={(id, agent) => { setPreferred(agent); setOpenId(id); }} />
       ) : <>
       <div className="team-bar">
         <div className="seg" role="group" aria-label="类型">
@@ -323,7 +329,8 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
           {shown.map((i) => (
             <button key={i.id} className="contact store-row" onClick={() => setOpenId(i.id)}>
               <span className="contact-t">
-                <span className="contact-name"><b>{i.name}</b><Pills it={i} /></span>
+                <span className="contact-name"><b>{i.name}</b><Pills it={i} />
+                  {list?.active?.filter((r) => r.item === i.id).map((r) => <span className="pill" key={r.id}>{agentNames([r.agent])} · 已装第 {r.version} 版{r.pinned ? " · 已钉住" : r.version < i.latest_version ? " · 有新版" : ""}</span>)}</span>
                 {i.summary && <span className="store-sum">{i.summary}</span>}
                 <span className="muted small">{i.author_name}{i.author_active ? "" : "（已离开）"} · 第 {i.latest_version} 版 · {agentNames(i.agents)} · {timeAgo(i.updated_at)}</span>
               </span>
@@ -333,7 +340,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
         </div>
       )}
       </>}
-      {openId && !draft && <ItemDialog features={features} key={openId} id={openId} spaceId={spaceId} revision={revision} onClose={() => setOpenId(null)} onChanged={changed} onDraft={setDraft} />}
+      {openId && !draft && <ItemDialog agents={list?.agents ?? []} preferred={preferred} features={features} key={openId} id={openId} spaceId={spaceId} revision={revision} onClose={() => { setPreferred(undefined); setOpenId(null); }} onChanged={changed} onDraft={setDraft} />}
       {draft && !importing && (
         <StorePublish features={features} key={draft.mode === "import" ? draft.items.length : draft.mode} spaceId={spaceId} projects={projects} draft={draft}
           onClose={() => setDraft(null)} onImport={() => setImporting(true)}
