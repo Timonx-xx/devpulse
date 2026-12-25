@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -114,7 +115,7 @@ class HubUpgradeTest(unittest.TestCase):
         self.assertEqual(self.head(self.dep), self.head(self.src))
         self.assertEqual(self.git(self.dep, "branch", "--show-current"), "main")
         self.assertIn(old, self.git(self.dep, "for-each-ref", "refs/devpulse-upgrade"))
-        self.assertIn("compose up -d --build", (self.root / "docker.log").read_text())
+        self.assertIn("compose up -d --no-build --pull never", (self.root / "docker.log").read_text())
         self.assertEqual(self.run_cmd("check")[1]["status"], "up_to_date")
 
     def test_failed_rebuild_or_health_never_reports_up_to_date(self):
@@ -144,10 +145,57 @@ class HubUpgradeTest(unittest.TestCase):
         self.assertEqual(self.run_cmd("upgrade")[1]["status"], "upgrade_failed")
         self.stub("curl", self.live)
         self.assertEqual(self.run_cmd("upgrade")[1]["status"], "up_to_date")
-        self.assertIn("compose up -d --build", (self.root / "docker.log").read_text())
+        self.assertIn("compose up -d --no-build --pull never", (self.root / "docker.log").read_text())
         # 自行构建、没有传入提交：无从核对，不拦截
         self.stub("curl", """echo '{"ok":true,"commit":null}'""")
         self.assertEqual(self.run_cmd("check")[1]["status"], "up_to_date")
+
+    def test_stuck_index_times_out_before_switch(self):
+        self.commit("two")
+        self.conf.write_text(self.conf.read_text() + "BUILD_TIMEOUT=2\nHEARTBEAT=1\n")
+        self.stub("docker", f'''echo "$@" >> "{self.root}/docker.log"
+echo "Updating crates.io index https://user:secret@example.org" >&2
+sleep 30''')
+        code, out = self.run_cmd("upgrade")
+        self.assertEqual((code, out["status"]), (1, "upgrade_failed"))
+        self.assertIn("构建 超时", out["reason"])
+        self.assertIn("未切换", out["reason"])
+        self.assertEqual((self.root / "docker.log").read_text().strip(), "compose build devpulse-hub")
+        log = (self.root / "up.log").read_text()
+        self.assertIn("Updating crates.io index", log)
+        self.assertIn("心跳", log)
+        self.assertNotIn("secret", log)
+        self.assertEqual(self.run_cmd("check")[1]["status"], "upgrade_incomplete")
+
+    def test_cancel_and_lock(self):
+        self.commit("two")
+        self.stub("docker", f'''echo "$@" >> "{self.root}/docker.log"
+echo waiting
+sleep 15''')
+        env = {**self.env, "PATH": f"{self.bin}:{self.env['PATH']}", "DEVPULSE_UPGRADE_CONF": str(self.conf)}
+        with subprocess.Popen(["bash", str(SCRIPT), "upgrade"], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            log = self.root / "up.log"
+            for _ in range(100):
+                if log.exists() and "waiting" in log.read_text():
+                    break
+                time.sleep(.05)
+            self.assertIn("waiting", log.read_text())
+            self.assertIn("请勿重复", self.run_cmd("check")[1]["reason"])
+            self.assertIn("请勿重复", self.run_cmd("upgrade")[1]["reason"])
+            proc.terminate()
+            stdout, _ = proc.communicate(timeout=5)
+            self.assertIn("已取消", json.loads(stdout)["reason"])
+            self.assertNotIn(" up ", (self.root / "docker.log").read_text())
+
+    def test_switch_timeout_and_unknown_commit_require_recovery_hint(self):
+        self.commit("two")
+        self.conf.write_text(self.conf.read_text() + "SWITCH_TIMEOUT=1\n")
+        self.stub("docker", 'if [ "$2" = up ]; then sleep 30; fi')
+        self.assertIn("不自动回滚", self.run_cmd("upgrade")[1]["reason"])
+        self.stub("docker", "exit 0")
+        self.stub("curl", """echo '{"ok":true,"commit":null}'""")
+        self.assertIn("恢复冷备", self.run_cmd("upgrade")[1]["reason"])
 
     def test_local_changes_block_upgrade_untouched(self):
         self.commit("two")

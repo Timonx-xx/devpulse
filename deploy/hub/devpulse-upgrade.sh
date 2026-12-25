@@ -23,6 +23,10 @@ STATE_DIR=/var/lib/devpulse-upgrade
 HEALTH_URL=http://127.0.0.1:7878/api/health
 HEALTH_TRIES=60
 GIT_TIMEOUT=30
+BUILD_TIMEOUT=1800
+SWITCH_TIMEOUT=120
+HEARTBEAT=20
+ROLLBACK_HINT="可能已迁移数据库，不自动回滚。请查看 docker compose logs，保留故障卷，按 docs/hub-deploy.md 恢复冷备和旧镜像"
 
 # 已删除的旧分支：配置里写着它们时自动改为 main。
 LEGACY_BRANCHES="v2-rust"
@@ -56,7 +60,8 @@ load_conf() {
       STATE_DIR) STATE_DIR="$value" ;;
       HEALTH_URL) HEALTH_URL="$value" ;;
       HEALTH_TRIES) HEALTH_TRIES="$value" ;;
-      GIT_TIMEOUT) GIT_TIMEOUT="$value" ;;
+      GIT_TIMEOUT|BUILD_TIMEOUT|SWITCH_TIMEOUT|HEARTBEAT|CARGO_HTTP_TIMEOUT|CARGO_NET_RETRY|CARGO_NET_OFFLINE)
+        export "$key=$value" ;;
     esac
   done <"$CONF"
 }
@@ -89,7 +94,7 @@ git_in() { git -C "$DEPLOY_DIR" "$@"; }
 # 有 timeout 命令时限时，避免网络不通时一直挂着。
 git_net() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$GIT_TIMEOUT" git -C "$DEPLOY_DIR" "$@"
+    timeout -k 10 "$GIT_TIMEOUT" git -C "$DEPLOY_DIR" "$@"
   else
     git_in "$@"
   fi
@@ -139,6 +144,10 @@ running_matches() {
     REASON="代码已是 ${LOCAL_REV:0:8}，但连不上正在运行的服务（${HEALTH_URL}）"
     return 1
   fi
+  if ! grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' <<<"$body"; then
+    REASON="健康检查未通过"
+    return 1
+  fi
   case "$body" in
     *'"commit"'*) ;;
     *)
@@ -148,7 +157,13 @@ running_matches() {
   esac
   rev="$(printf '%s' "$body" | sed -nE 's/.*"commit"[[:space:]]*:[[:space:]]*"([0-9a-f]{7,64})".*/\1/p')"
   # 自行构建时没有传入提交，无从核对，不拦截。
-  [ -n "$rev" ] || return 0
+  if [ -z "$rev" ]; then
+    if [ "${1:-}" != strict ] && grep -Eq '"commit"[[:space:]]*:[[:space:]]*null' <<<"$body"; then
+      return 0
+    fi
+    REASON="无法确认运行中的构建提交"
+    return 1
+  fi
   case "$LOCAL_REV" in
     "$rev"*) return 0 ;;
   esac
@@ -162,7 +177,9 @@ cmd_check() {
     report check_failed "$REASON"
     return 1
   fi
-  if [ "$LOCAL_REV" != "$REMOTE_REV" ]; then
+  if [ -f "$STATE_DIR/lock" ] && command -v flock >/dev/null && ! flock -n "$STATE_DIR/lock" true; then
+    report upgrade_incomplete "升级进行中，请勿重复点击，查看 $LOG_FILE"
+  elif [ "$LOCAL_REV" != "$REMOTE_REV" ]; then
     log "发现新版本：${LOCAL_REV:0:8} → ${REMOTE_REV:0:8}（${BRANCH}）"
     report update_available ""
   elif [ -f "$STATE_DIR/incomplete" ]; then
@@ -181,12 +198,53 @@ fail() {
   exit 1
 }
 
+# 用 FIFO 实时消费 Compose 输出。timeout 单独管理命令进程组，TERM 也会转发给子进程。
+run_stage() {
+  local stage=$1 limit=$2 hint=$3 dir pid="" line rc cancelled=0 start=$SECONDS next=$HEARTBEAT
+  shift 3
+  dir=$(mktemp -d) || fail "无法创建日志目录"
+  mkfifo "$dir/output" || { rmdir "$dir"; fail "无法创建日志管道"; }
+  log "$stage 开始，升级 PID=$$，限时 ${limit}s，请勿重复点击"
+  trap 'cancelled=1; if [ -n "${pid:-}" ]; then kill -TERM "$pid" 2>/dev/null || :; fi' TERM INT HUP
+  timeout -k 10 "$limit" "$@" >"$dir/output" 2>&1 &
+  exec 8<"$dir/output"
+  pid=$!
+  if (( cancelled )); then kill -TERM "$pid" 2>/dev/null || :; fi
+  while :; do
+    IFS= read -r -t "$HEARTBEAT" line
+    rc=$?
+    if [ -n "$line" ]; then log "$line"; fi
+    if (( rc > 0 && rc <= 128 )); then break; fi
+    if (( SECONDS - start >= next )); then
+      log "$stage 心跳，升级 PID=$$，已用 $((SECONDS-start))/${limit}s"
+      next=$((SECONDS-start+HEARTBEAT))
+    fi
+  done <&8
+  exec 8<&-
+  wait "$pid"
+  rc=$?
+  trap - TERM INT HUP
+  rm -f "$dir/output"
+  rmdir "$dir"
+  if (( cancelled )); then fail "$stage 已取消。$hint"; fi
+  case "$rc" in
+    0) log "$stage 完成" ;;
+    124|137) fail "$stage 超时（${limit}s）。$hint" ;;
+    *) fail "$stage 失败（退出码 $rc），详见 $LOG_FILE。$hint" ;;
+  esac
+}
+
 cmd_upgrade() {
-  mkdir -p "$STATE_DIR" 2>/dev/null || fail "无法写入状态目录 $STATE_DIR"
-  if command -v flock >/dev/null 2>&1; then
-    exec 9>"$STATE_DIR/lock" || fail "无法创建锁文件"
-    flock -n 9 || fail "已有升级正在进行"
+  local n
+  for n in "$GIT_TIMEOUT" "$BUILD_TIMEOUT" "$SWITCH_TIMEOUT" "$HEARTBEAT" "$HEALTH_TRIES"; do
+    [[ "$n" =~ ^[1-9][0-9]{0,5}$ ]] || fail "超时、心跳和健康检查次数须为正整数（最多六位）"
+  done
+  if ! command -v timeout >/dev/null || ! command -v flock >/dev/null; then
+    fail "升级需要 GNU timeout 和 flock"
   fi
+  mkdir -p "$STATE_DIR" 2>/dev/null || fail "无法写入状态目录 $STATE_DIR"
+  exec 9>"$STATE_DIR/lock" || fail "无法创建锁文件"
+  flock -n 9 || fail "已有升级正在进行，请勿重复点击"
   if ! read_versions; then fail "$REASON"; fi
   if [ "$LOCAL_REV" = "$REMOTE_REV" ] && [ ! -f "$STATE_DIR/incomplete" ] && running_matches; then
     log "已是最新：${LOCAL_REV:0:8}（${BRANCH}）"
@@ -212,19 +270,19 @@ cmd_upgrade() {
   log "代码已更新：${LOCAL_REV:0:8} → ${REMOTE_REV:0:8}（升级前版本保留在 ${ref}）"
   LOCAL_REV="$REMOTE_REV"
 
-  log "开始重建容器"
-  if ! out="$(cd "$DEPLOY_DIR" && DEVPULSE_BUILD_COMMIT="$LOCAL_REV" docker compose up -d --build 2>&1)"; then
-    log "$(printf '%s\n' "$out" | tail -n 40)"
-    fail "重建容器失败，详见 $LOG_FILE"
-  fi
-  until curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; do
+  cd "$DEPLOY_DIR" || fail "无法进入部署目录"
+  export DEVPULSE_BUILD_COMMIT="$LOCAL_REV" BUILDKIT_PROGRESS=plain
+  run_stage 构建 "$BUILD_TIMEOUT" "未切换容器，旧服务保持原状，无需回滚。请检查 crates.io 网络或离线缓存后重试" \
+    docker compose build devpulse-hub
+  run_stage 切换 "$SWITCH_TIMEOUT" "$ROLLBACK_HINT" \
+    docker compose up -d --no-build --pull never devpulse-hub
+  until running_matches strict; do
     tries=$((tries + 1))
-    # 不自动退回旧版：新版可能已迁移数据库，旧版打不开。
-    [ "$tries" -lt "$HEALTH_TRIES" ] || fail "容器已重建，但健康检查未通过（${HEALTH_URL}）。请看 docker compose logs；退回旧版前须先恢复数据目录里的 hub.db.pre-v*.bak"
+    log "等待健康检查与提交匹配（$tries/$HEALTH_TRIES）：$REASON"
+    [ "$tries" -lt "$HEALTH_TRIES" ] || fail "健康检查超时：$REASON。$ROLLBACK_HINT"
     sleep 2
   done
-  running_matches || fail "$REASON"
-  rm -f "$STATE_DIR/incomplete"
+  rm -f "$STATE_DIR/incomplete" || fail "无法清除升级标记"
   log "升级完成：${LOCAL_REV:0:8}（${BRANCH}）"
   report up_to_date ""
 }
