@@ -22,6 +22,7 @@ pub mod requirements;
 pub mod sanitize;
 pub mod store;
 pub mod store_pkg;
+pub mod store_scan;
 pub mod sync;
 
 pub use store::{Store, StoreError};

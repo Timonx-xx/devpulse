@@ -64,6 +64,14 @@ fn hex(bytes: &[u8]) -> String {
 
 /// 校验并生成清单；返回的文件内容与清单中的顺序一致。
 pub fn build(kind: &str, agents: &[String], files: &[PkgFile]) -> Result<(Manifest, Vec<Vec<u8>>), String> {
+    let (inspection, blobs) = crate::store_scan::inspect(kind, agents, files, &Default::default())?;
+    if let Some(finding) = inspection.report.findings.iter().find(|f| f.severity == crate::store_scan::Severity::Block) {
+        return Err(format!("{}：{}，请移除后再上架", finding.location, finding.message));
+    }
+    Ok((inspection.manifest, blobs))
+}
+
+pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile]) -> Result<(Manifest, Vec<Vec<u8>>), String> {
     let main = match kind {
         "rule" => RULE_FILE,
         "skill" => SKILL_FILE,
@@ -81,26 +89,22 @@ pub fn build(kind: &str, agents: &[String], files: &[PkgFile]) -> Result<(Manife
     }
     let mut decoded = BTreeMap::new();
     let mut total = 0;
-    for f in files {
-        check_path(&f.path)?;
+    for (i, f) in files.iter().enumerate() {
+        check_path(&f.path).map_err(|e| format!("第 {} 个文件：{e}", i + 1))?;
         // Base64 膨胀三分之一，解码前先挡住超大内容
         if f.content.len() > MAX_FILE / 3 * 4 + 8 {
-            return Err(format!("{} 超过 1 MiB", f.path));
+            return Err(format!("第 {} 个文件超过 1 MiB", i + 1));
         }
-        let bytes = STANDARD.decode(&f.content).map_err(|_| format!("{} 内容编码无效", f.path))?;
+        let bytes = STANDARD.decode(&f.content).map_err(|_| format!("第 {} 个文件内容编码无效", i + 1))?;
         if bytes.len() > MAX_FILE {
-            return Err(format!("{} 超过 1 MiB", f.path));
+            return Err(format!("第 {} 个文件超过 1 MiB", i + 1));
         }
         total += bytes.len();
         if total > MAX_TOTAL {
             return Err("合计超过 5 MiB".into());
         }
-        // 非 UTF-8 文件同样按有损文本扫描，避免夹带一个坏字节绕过
-        if let Some(reason) = crate::sanitize::detect_secret_reason(&f.path, &String::from_utf8_lossy(&bytes)) {
-            return Err(format!("{} 疑似包含敏感信息（{reason}），请移除后再上架", f.path));
-        }
         if decoded.insert(f.path.clone(), (bytes, f.exec)).is_some() {
-            return Err(format!("{} 重复", f.path));
+            return Err(format!("第 {} 个文件与其他文件重名", i + 1));
         }
     }
     check_collisions(decoded.keys())?;
@@ -156,7 +160,7 @@ pub fn valid_segment(seg: &str) -> bool {
 
 fn check_path(path: &str) -> Result<(), String> {
     if path.len() > 240 || !path.split('/').all(valid_segment) {
-        return Err(format!("文件路径不可用：{}", path.chars().filter(|c| !c.is_control()).take(80).collect::<String>()));
+        return Err("文件路径不可用".into());
     }
     Ok(())
 }
@@ -171,7 +175,7 @@ fn check_collisions<'a>(paths: impl Iterator<Item = &'a String>) -> Result<(), S
             if let Some((old, old_file)) = seen.insert(part.to_lowercase(), (part, is_file))
                 && (old != part || old_file || is_file)
             {
-                return Err(format!("{part} 与 {old} 重名"));
+                return Err("存在重名的文件或目录".into());
             }
         }
     }
