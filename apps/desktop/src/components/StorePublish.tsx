@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, errText, type HubProject, type StoreFile, type StoreItem, type StoreMcp } from "../api";
+import { api, errText, type HubProject, type StoreFile, type StoreFinding, type StoreItem, type StoreMcp } from "../api";
 import { toast } from "../store";
 import { StoreMcpForm } from "./StoreMcpForm";
 import { AGENTS, EMPTY_MCP, KIND, agentNames, decodeText, encodeText, slugOf, type ImportItem, type StorePack } from "../storePkg";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Select } from "./Select";
+import { StoreFindings } from "./StoreFindings";
 import { StoreFiles } from "./StoreFiles";
 
 /** `base` 为预览时对比的内容：发新版本时是最新版，另存时是来源版本。 */
@@ -31,7 +32,8 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
   const [body, setBody] = useState(kind === "rule" ? decodeText(seed[0]?.content ?? "") ?? "" : "");
   const [skill, setSkill] = useState<StoreFile[]>(kind === "skill" ? seed : []);
   const [mcp, setMcp] = useState<StoreMcp>(from?.pack.manifest.mcp ?? local?.mcp ?? EMPTY_MCP);
-  const [preview, setPreview] = useState<StorePack | null>(null);
+  const [preview, setPreview] = useState<(StorePack & { findings: StoreFinding[] }) | null>(null);
+  const [accepted, setAccepted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -66,7 +68,8 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
   });
   const check = () => run(async () => {
     const list = files();
-    setPreview({ manifest: await api.storeCheck(kind, agents, list, kind === "mcp" ? mcp : null), files: list });
+    setPreview({ ...(await api.storeCheck(kind, agents, list, kind === "mcp" ? mcp : null)), files: list });
+    setAccepted(false);
   });
   const publish = () => run(async () => {
     const pack = { agents, files: preview!.files, ...(preview!.manifest.mcp && { mcp: preview!.manifest.mcp }) };
@@ -82,13 +85,15 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
     toast("已上架", name.trim(), "success");
     onDone(r.item.id);
   });
+  const blocked = !!preview?.findings.some((f) => f.level === "block");
+  const unread = !!preview?.findings.length && !accepted;
   const title = update ? `发布新版本 · ${from!.item.name}` : draft.mode === "fork" ? `另存为新条目 · 来自 ${from!.item.author_name}` : draft.mode === "import" && draft.total > 1 ? `上架到共享中心 · 第 ${draft.total - rest} / ${draft.total} 项` : "上架到共享中心";
   const scopeText = scope === "general" ? "全团队" : `仅「${mine.find((p) => p.id === scope)?.name}」成员`;
   return (
     <Dialog title={title} wide onClose={onClose} actions={preview ? (
       <>
         <button className="btn" disabled={busy} onClick={() => setPreview(null)}>返回修改</button>
-        <button className="btn primary" disabled={busy} onClick={publish}>{busy ? "发布中…" : "确认发布"}</button>
+        <button className="btn primary" disabled={busy || blocked || unread} onClick={publish}>{busy ? "发布中…" : "确认发布"}</button>
       </>
     ) : (
       <>
@@ -113,6 +118,13 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
             {update && <><dt>版本说明</dt><dd>{changelog.trim() || "未填写"}</dd></>}
           </dl>
           <p className="muted small">{update ? `以下是与第 ${from!.item.latest_version} 版的差异。` : from ? "以下是与来源条目的差异。" : "以下是其他人将看到的全部内容。"}发布后这一版的内容不能再改。</p>
+          <StoreFindings list={preview.findings} />
+          {!blocked && preview.findings.length > 0 && (
+            <label className="store-accept"><input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} />我已逐条看过，这些内容可以公开</label>
+          )}
+          <p className="muted small">{features.includes("store_scan")
+            ? "以上是本机扫描结果。发布时团队中心会用同一套规则再扫描一次，命中拦截项会拒绝上架；提醒会随这一版保存，其他人也能看到。"
+            : "以上是本机扫描结果。当前团队中心版本较旧，发布时只复查密钥，不复查其他项目。"}扫描只能发现已知模式，不代表内容安全。</p>
           <StoreFiles pack={preview} base={from?.base} />
         </>
       ) : (

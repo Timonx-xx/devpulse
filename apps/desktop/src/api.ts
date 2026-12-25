@@ -476,7 +476,10 @@ export interface StoreItem {
   latest_version: number; agents: string[] | null; has_script: boolean; status: "listed" | "withdrawn" | "removed"; security: boolean;
   status_reason: string | null; recommended: boolean; created_at: number; updated_at: number; can_edit: boolean; can_moderate: boolean;
 }
-export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number }
+/** 安全扫描命中的位置与类别，不含原文；`line` 为 0 表示整个文件。 */
+export interface StoreFinding { level: "block" | "warn"; path: string; line: number; kind: string; label: string }
+/** `scan` 为空表示这一版发布时还没有扫描。 */
+export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number; scan?: StoreFinding[] | null }
 export interface StoreManifest { agents: string[]; files: { path: string; script: boolean; sha256: string; size: number }[]; format: number; kind: string; mcp?: StoreMcp }
 /** MCP 模板只有变量名，没有存放值的字段。 */
 export interface StoreMcpVar { key: string; note: string; required: boolean }
@@ -2082,7 +2085,7 @@ export const api = {
   hubFeishuOAuthCancel: () => invoke<void>("hub_feishu_oauth_cancel"),
   hub: <T = any>(method: string, path: string, body?: unknown, spaceId?: string | null) =>
     invoke<T>("hub_request", { method, path, body, spaceId: spaceId ?? null }),
-  storeCheck: (kind: string, agents: string[], files: StoreFile[], mcp: StoreMcp | null) => invoke<StoreManifest>("store_check", { kind, agents, files, mcp }),
+  storeCheck: (kind: string, agents: string[], files: StoreFile[], mcp: StoreMcp | null) => invoke<{ manifest: StoreManifest; findings: StoreFinding[] }>("store_check", { kind, agents, files, mcp }),
   storeLocalList: (projectId: string | null) => invoke<StoreLocalItem[]>("store_local_list", { projectId }),
   storeLocalRead: (projectId: string | null, rawPath: string) => invoke<{ name: string; files: StoreFile[] }>("store_local_read", { projectId, rawPath }),
   storeReadSkill: (dir: string) => invoke<{ name: string; files: StoreFile[] }>("store_read_skill", { dir }),

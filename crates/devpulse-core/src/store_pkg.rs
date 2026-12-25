@@ -67,7 +67,7 @@ fn hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 校验并生成清单；返回的文件内容与清单中的顺序一致。
+/// 校验结构并生成清单，不检查内容是否安全：上架前还须经过 `store_scan`。返回的文件内容与清单中的顺序一致。
 pub fn build(kind: &str, agents: &[String], files: &[PkgFile], mcp: Option<&McpTemplate>) -> Result<(Manifest, Vec<Vec<u8>>), String> {
     let main = match kind {
         "rule" => RULE_FILE,
@@ -110,10 +110,6 @@ pub fn build(kind: &str, agents: &[String], files: &[PkgFile], mcp: Option<&McpT
         total += bytes.len();
         if total > MAX_TOTAL {
             return Err("合计超过 5 MiB".into());
-        }
-        // 非 UTF-8 文件同样按有损文本扫描，避免夹带一个坏字节绕过
-        if let Some(reason) = crate::sanitize::detect_secret_reason(&f.path, &String::from_utf8_lossy(&bytes)) {
-            return Err(format!("{} 疑似包含敏感信息（{reason}），请移除后再上架", f.path));
         }
         if decoded.insert(f.path.clone(), (bytes, f.exec)).is_some() {
             return Err(format!("{} 重复", f.path));

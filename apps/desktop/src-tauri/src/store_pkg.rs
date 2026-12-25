@@ -4,15 +4,25 @@ use std::path::Path;
 
 use devpulse_core::store_mcp::McpTemplate;
 use devpulse_core::store_pkg::{self, Manifest, PkgFile};
+use devpulse_core::store_scan::{self, Finding};
 use devpulse_runner::agents::store_import::{self, LocalItem, SkillDir};
 use tauri::State;
 
 use crate::AppState;
 
-/// 上架前的本机校验，返回将发布的清单。
+#[derive(serde::Serialize)]
+pub struct Checked {
+    manifest: Manifest,
+    findings: Vec<Finding>,
+}
+
+/// 上架前的本机校验与安全扫描，返回将发布的清单和全部命中项；Hub 收到后会再扫描一次。
 #[tauri::command]
-pub async fn store_check(kind: String, agents: Vec<String>, files: Vec<PkgFile>, mcp: Option<McpTemplate>) -> Result<Manifest, String> {
-    tauri::async_runtime::spawn_blocking(move || store_pkg::build(&kind, &agents, &files, mcp.as_ref()).map(|x| x.0))
+pub async fn store_check(kind: String, agents: Vec<String>, files: Vec<PkgFile>, mcp: Option<McpTemplate>) -> Result<Checked, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (manifest, contents) = store_pkg::build(&kind, &agents, &files, mcp.as_ref())?;
+        Ok(Checked { findings: store_scan::scan(&manifest, &contents), manifest })
+    })
         .await
         .map_err(|e| e.to_string())?
 }

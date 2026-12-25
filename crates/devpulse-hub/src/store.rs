@@ -12,6 +12,7 @@ use devpulse_core::ids::{new_id, now_ms};
 use devpulse_core::sanitize::detect_secret_reason;
 use devpulse_core::store_mcp::McpTemplate;
 use devpulse_core::store_pkg::{self, Manifest, PkgFile};
+use devpulse_core::store_scan::{self, Finding};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -49,7 +50,25 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS store_blobs (
            sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL
          );",
-    )
+    )?;
+    // v7：记录每一版上架时的扫描结果；更早的版本为空
+    let has: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('store_versions') WHERE name='scan_json')", [], |r| r.get(0))?;
+    if !has {
+        conn.execute_batch("ALTER TABLE store_versions ADD COLUMN scan_json TEXT")?;
+    }
+    Ok(())
+}
+
+type Admitted = (Manifest, Vec<Vec<u8>>, Vec<Finding>);
+
+/// 服务端校验与扫描，不信任客户端的扫描结论；命中拦截项即拒绝，警告随版本保存。
+fn admit(kind: &str, agents: &[String], files: &[PkgFile], mcp: Option<&McpTemplate>) -> Result<Admitted, ApiError> {
+    let (m, blobs) = store_pkg::build(kind, agents, files, mcp).map_err(|e| bad(&e))?;
+    let findings = store_scan::scan(&m, &blobs);
+    match store_scan::refusal(&findings) {
+        Some(why) => Err(bad(&why)),
+        None => Ok((m, blobs, findings)),
+    }
 }
 
 struct Item {
@@ -184,14 +203,14 @@ fn store_id_tail(id: &str) -> String {
     id.chars().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
-fn insert_version(db: &Connection, item: &str, version: i64, m: &Manifest, blobs: &[Vec<u8>], changelog: &str, user: &User) -> rusqlite::Result<()> {
+fn insert_version(db: &Connection, item: &str, version: i64, (m, blobs, findings): &Admitted, changelog: &str, user: &User) -> rusqlite::Result<()> {
     let now = now_ms();
     for (meta, bytes) in m.files.iter().zip(blobs) {
         db.execute("INSERT OR IGNORE INTO store_blobs VALUES (?1,?2,?3,?4)", params![meta.sha256, bytes, bytes.len() as i64, now])?;
     }
     db.execute(
-        "INSERT INTO store_versions VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
-        params![item, version, serde_json::to_string(m).unwrap_or_default(), m.digest(), changelog, user.id, now],
+        "INSERT INTO store_versions(item_id,version,manifest_json,digest,changelog,published_by,published_at,scan_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![item, version, serde_json::to_string(m).unwrap_or_default(), m.digest(), changelog, user.id, now, serde_json::to_string(findings).unwrap_or_default()],
     )?;
     Ok(())
 }
@@ -252,7 +271,7 @@ pub async fn create(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
     // 解码与扫描较慢，先鉴权并在锁外完成
     hub.auth(&headers)?;
     let (name, summary) = (text("名称", &req.name, 64, true)?, text("说明", &req.summary, 200, false)?);
-    let (m, blobs) = store_pkg::build(&req.kind, &req.agents, &req.files, req.mcp.as_ref()).map_err(|e| bad(&e))?;
+    let pack = admit(&req.kind, &req.agents, &req.files, req.mcp.as_ref())?;
     let id = new_id();
     let slug = slug(&req.kind, req.slug.as_deref(), &id)?;
     let mut db = hub.db();
@@ -279,9 +298,9 @@ pub async fn create(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
         params![id, req.kind, if project.is_some() { "project" } else { "general" }, project, slug, name, summary, user.id,
             user.display_name, origin.as_ref().map(|o| &o.id), origin.as_ref().map(|o| format!("{}（{}）", o.name, o.author_name)), now],
     )?;
-    insert_version(&tx, &id, 1, &m, &blobs, "", &user)?;
+    insert_version(&tx, &id, 1, &pack, "", &user)?;
     let item = find(&tx, &id)?;
-    item.audit(&tx, &user, "store.publish", json!({"kind": item.kind}))?;
+    item.audit(&tx, &user, "store.publish", json!({"kind": item.kind, "warnings": pack.2.len()}))?;
     let out = item.json(&tx, &user)?;
     tx.commit()?;
     item.notify(&hub, &user);
@@ -293,10 +312,11 @@ pub async fn get(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<Stri
     let user = hub.auth_db(&db, &headers)?;
     let item = load(&db, &user, &id)?;
     let versions: Vec<Value> = db
-        .prepare("SELECT version,digest,changelog,published_at FROM store_versions WHERE item_id=?1 ORDER BY version DESC")?
+        .prepare("SELECT version,digest,changelog,published_at,scan_json FROM store_versions WHERE item_id=?1 ORDER BY version DESC")?
         .query_map([&id], |r| {
             Ok(json!({"version": r.get::<_, i64>(0)?, "digest": r.get::<_, String>(1)?,
-                "changelog": r.get::<_, String>(2)?, "published_at": r.get::<_, i64>(3)?}))
+                "changelog": r.get::<_, String>(2)?, "published_at": r.get::<_, i64>(3)?,
+                "scan": r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str::<Value>(&s).ok())}))
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(json!({"item": item.json(&db, &user)?, "versions": versions})))
@@ -369,7 +389,7 @@ pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
         own(&db, &user, &id)?.kind
     };
     let changelog = text("版本说明", &req.changelog, 500, false)?;
-    let (m, blobs) = store_pkg::build(&kind, &req.agents, &req.files, req.mcp.as_ref()).map_err(|e| bad(&e))?;
+    let pack = admit(&kind, &req.agents, &req.files, req.mcp.as_ref())?;
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let user = hub.auth_db(&tx, &headers)?;
@@ -378,15 +398,15 @@ pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
         return Err(ApiError(StatusCode::CONFLICT, "条目未上架，不能发布新版本".into()));
     }
     let same: bool = tx.query_row(
-        "SELECT digest=?3 FROM store_versions WHERE item_id=?1 AND version=?2", params![id, item.latest_version, m.digest()], |r| r.get(0),
+        "SELECT digest=?3 FROM store_versions WHERE item_id=?1 AND version=?2", params![id, item.latest_version, pack.0.digest()], |r| r.get(0),
     )?;
     if same {
         return Err(bad("内容与当前版本相同"));
     }
     let version = item.latest_version + 1;
-    insert_version(&tx, &id, version, &m, &blobs, &changelog, &user)?;
+    insert_version(&tx, &id, version, &pack, &changelog, &user)?;
     tx.execute("UPDATE store_items SET latest_version=?1,updated_at=?2 WHERE id=?3", params![version, now_ms(), id])?;
-    item.audit(&tx, &user, "store.version", json!({"version": version}))?;
+    item.audit(&tx, &user, "store.version", json!({"version": version, "warnings": pack.2.len()}))?;
     tx.commit()?;
     item.notify(&hub, &user);
     Ok(Json(json!({"ok": true, "version": version})))
@@ -624,6 +644,37 @@ mod tests {
         assert_eq!(v["item"]["forked_credit"], "较新条目（bob）");
         let _ = crate::delete_member(State(h.clone()), boss.clone(), Path("bob".into())).await.unwrap();
         assert!(!find(&h.db(), &other).unwrap().author_active);
+    }
+
+    #[tokio::test]
+    async fn server_rescans_and_records_warnings() {
+        let (h, [_, amy, bob, _]) = setup();
+        let skill = |body: &str| json!({"kind":"skill","slug":"s","name":"部署","agents":["claude"],"files":[
+            {"path":"SKILL.md","content":STANDARD.encode("说明")},{"path":"run.sh","content":STANDARD.encode(body)}]});
+        let post = |v: Value| create(State(h.clone()), amy.clone(), Json(serde_json::from_value(v).unwrap()));
+        // 绕过桌面端直接请求也会被拦，且不留下任何内容
+        let e = post(skill("rm -rf ~/")).await.unwrap_err();
+        assert!(e.0 == StatusCode::BAD_REQUEST && e.1.contains("run.sh 第 1 行"), "{}", e.1);
+        assert_eq!(h.db().query_row("SELECT COUNT(*) FROM store_blobs", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let v = post(skill("ssh 10.1.2.3")).await.unwrap().0;
+        let id = v["item"]["id"].as_str().unwrap().to_string();
+        let scan = |v: Value| v["versions"][0]["scan"].clone();
+        let got = scan(get(State(h.clone()), bob.clone(), Path(id.clone())).await.unwrap().0);
+        assert_eq!(got, json!([{"level":"warn","path":"run.sh","line":1,"kind":"ip","label":"IP 地址"}]));
+        // 升级前的版本没有扫描记录，如实返回空
+        h.db().execute("UPDATE store_versions SET scan_json=NULL", []).unwrap();
+        assert!(scan(get(State(h.clone()), bob, Path(id)).await.unwrap().0).is_null());
+    }
+
+    #[test]
+    fn migrates_v6_versions_table_once() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE hub_projects(id TEXT PRIMARY KEY)").unwrap();
+        migrate(&db).unwrap();
+        db.execute_batch("ALTER TABLE store_versions DROP COLUMN scan_json").unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        db.prepare("SELECT scan_json FROM store_versions").unwrap();
     }
 
     #[tokio::test]

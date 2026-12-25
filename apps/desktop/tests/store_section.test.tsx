@@ -85,7 +85,7 @@ test("程序具备共享中心但读取失败时显示真实原因，不误报�
 });
 
 test("上架须选范围并预览后才提交，只列已加入的项目", async () => {
-  const check = vi.spyOn(api, "storeCheck").mockResolvedValue(manifest);
+  const check = vi.spyOn(api, "storeCheck").mockResolvedValue({ manifest, findings: [] });
   await mount();
   await click("上架");
   await type(document.querySelector<HTMLInputElement>(".dialog input")!, "新规则");
@@ -150,7 +150,7 @@ test("下架其他项目的条目：普通成员没有入口，管理员只看�
 
 test("发新版本时预览列出每个文件的变化，并默认显示与最新版的差异", async () => {
   items = [item({ can_edit: true })];
-  vi.spyOn(api, "storeCheck").mockResolvedValue(manifest);
+  vi.spyOn(api, "storeCheck").mockResolvedValue({ manifest, findings: [] });
   await mount();
   await click("提交规范");
   await click("发布新版本");
@@ -172,7 +172,7 @@ test("从本机导入：勾选多项后逐条上架，本机路径不上传；�
     { ...row, name: "big", path: "~/.claude/rules/big.md", raw_path: "/本机/big.md", blocked: "超过 64 KiB" },
   ]);
   const read = vi.spyOn(api, "storeLocalRead").mockResolvedValue({ name: "", files: [{ path: "RULE.md", content: encodeText("本机规则") }] });
-  vi.spyOn(api, "storeCheck").mockResolvedValue(manifest);
+  vi.spyOn(api, "storeCheck").mockResolvedValue({ manifest, findings: [] });
   await mount();
   await click("上架");
   await click("从本机导入");
@@ -199,7 +199,7 @@ test("从本机导入：勾选多项后逐条上架，本机路径不上传；�
 
 test("MCP 只提交变量名与模板；团队中心未升级时不能上架", async () => {
   const stdio = { transport: "stdio" as const, command: "npx", args: ["-y", "db-mcp@1.0.0"], url: "", env: [{ key: "DB_DSN", note: "只读账号", required: true }], headers: [] };
-  vi.spyOn(api, "storeCheck").mockResolvedValue({ agents: ["codex"], files: [], format: 1, kind: "mcp", mcp: stdio });
+  vi.spyOn(api, "storeCheck").mockResolvedValue({ manifest: { agents: ["codex"], files: [], format: 1, kind: "mcp", mcp: stdio }, findings: [] });
   await mount();
   await click("上架");
   await click("MCP");
@@ -223,6 +223,30 @@ test("MCP 只提交变量名与模板；团队中心未升级时不能上架", a
   expect(document.querySelector(".store-body .out")!.textContent).toContain("DB_DSN（必填） 只读账号");
   await click("确认发布");
   expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ kind: "mcp", files: [], mcp: stdio }), "a");
+});
+
+test("安全扫描：拦截项不能发布，提醒须确认后才能发布，并写明服务端复扫", async () => {
+  features = ["store", "store_scan"];
+  const find = (level: "block" | "warn") => ({ level, path: "RULE.md", line: 2, kind: "ip", label: "IP 地址" });
+  const check = vi.spyOn(api, "storeCheck").mockResolvedValue({ manifest, findings: [find("block"), find("warn")] });
+  await mount();
+  await click("上架");
+  await type(document.querySelector<HTMLInputElement>(".dialog input")!, "x");
+  await type(document.querySelector<HTMLTextAreaElement>(".dialog textarea")!, "x");
+  await click("请选择范围");
+  await click("通用");
+  await click("预览");
+  expect(document.querySelector(".store-finds")!.textContent).toContain("RULE.md 第 2 行");
+  expect(document.querySelector(".dialog")!.textContent).toContain("团队中心会用同一套规则再扫描一次");
+  expect(document.querySelector(".store-accept")).toBeNull();
+  expect(button("确认发布")!.disabled).toBe(true);
+  await click("返回修改");
+  check.mockResolvedValue({ manifest, findings: [find("warn")] });
+  await click("预览");
+  expect(button("确认发布")!.disabled).toBe(true);
+  await act(async () => document.querySelector<HTMLInputElement>(".store-accept input")!.click());
+  await click("确认发布");
+  expect(hub().mock.calls.some(([m]) => m === "POST")).toBe(true);
 });
 
 test("缺少必填项时说明还差什么", async () => {
