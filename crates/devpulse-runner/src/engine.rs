@@ -452,6 +452,8 @@ struct Runtime {
     active_tasks: HashSet<String>,
     /// Claude / Grok 流式 CLI 取消句柄（按 task_id）。
     stream_cancels: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    /// 准备阶段（工作区/线程启动/ACP建连/turn_start）取消句柄（按 task_id），支持准备中即时终止。
+    prep_cancels: HashMap<String, tokio::sync::oneshot::Sender<()>>,
     /// 已请求手动停止的任务集合（防止引擎竞态回报 completed/failed 覆盖用户手动停止语义）。
     interrupt_requested: HashSet<String>,
     /// 当前运行回合为只读分析模式的本地 turn_id 集合（分析完成后置为待确认而非已完成）。
@@ -1553,7 +1555,24 @@ impl Engine {
         let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
         self.emit_task(&task_id);
         self.emit_progress(&task_id, "workspace", "正在准备工作区与分支…", first.model.as_deref(), first.effort.as_deref());
-        if let Err(e) = self.prepare_workspace(&detail.task, &session, input.base_ref.as_deref()) {
+        let prep_rx = self.arm_prep_cancel(&task_id);
+        let engine_prep = self.clone();
+        let task_for_prep = detail.task.clone();
+        let session_for_prep = session.clone();
+        let base_ref_owned = input.base_ref.clone();
+        let prep_fut = tokio::task::spawn_blocking(move || {
+            engine_prep.prepare_workspace(&task_for_prep, &session_for_prep, base_ref_owned.as_deref())
+        });
+        let prep_res = tokio::select! {
+            r = prep_fut => Some(r.map_err(|e| EngineError::Invalid(format!("准备工作区线程异常：{e}")))?),
+            _ = prep_rx => None,
+        };
+        self.clear_prep_cancel(&task_id);
+        if prep_res.is_none() || lock(&self.rt).interrupt_requested.remove(&task_id) {
+            self.mark_task_stopped_preserving_workspace(&task_id, &session.id);
+            return Ok(lock(&self.store).task_detail(&task_id)?);
+        }
+        if let Some(Err(e)) = prep_res {
             let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
             self.emit_task(&task_id);
             return Err(e);
@@ -1561,6 +1580,26 @@ impl Engine {
         self.emit_task(&task_id);
         self.dispatch(&task_id, DispatchInput { intent: Some("start".into()), ..first }).await?;
         Ok(lock(&self.store).task_detail(&task_id)?)
+    }
+
+    fn arm_prep_cancel(&self, task_id: &str) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        lock(&self.rt).prep_cancels.insert(task_id.to_string(), tx);
+        rx
+    }
+
+    fn clear_prep_cancel(&self, task_id: &str) {
+        lock(&self.rt).prep_cancels.remove(task_id);
+    }
+
+    /// 在尚未进入正式回合（或准备阶段被用户终止）时，将任务标为 `Stopped`（绝不误标完成），保留工作区与已有日志。
+    fn mark_task_stopped_preserving_workspace(&self, task_id: &str, session_id: &str) {
+        self.jobs.settle_session(session_id);
+        if let Ok(s) = lock(&self.store).set_session_status(session_id, SessionStatus::Idle) {
+            self.emit(EngineEvent::SessionUpdated { task_id: task_id.to_string(), session: s });
+        }
+        let _ = lock(&self.store).set_task_status(task_id, TaskStatus::Stopped);
+        self.emit_task(task_id);
     }
 
     fn emit_progress(
@@ -2326,9 +2365,24 @@ impl Engine {
             model_hint.as_deref(),
             input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
         );
-        let tid = self
-            .ensure_thread(session, agent_cfg, model_hint.as_deref(), fresh, read_only)
-            .await?;
+        let prep_rx = self.arm_prep_cancel(task_id);
+        let tid = tokio::select! {
+            r = self.ensure_thread(session, agent_cfg, model_hint.as_deref(), fresh, read_only) => {
+                self.clear_prep_cancel(task_id);
+                r?
+            }
+            _ = prep_rx => {
+                self.clear_prep_cancel(task_id);
+                lock(&self.rt).interrupt_requested.remove(task_id);
+                self.mark_task_stopped_preserving_workspace(task_id, &session.id);
+                return Err(EngineError::Invalid("任务已手动停止".into()));
+            }
+        };
+        if lock(&self.rt).interrupt_requested.contains(task_id) {
+            lock(&self.rt).interrupt_requested.remove(task_id);
+            self.mark_task_stopped_preserving_workspace(task_id, &session.id);
+            return Err(EngineError::Invalid("任务已手动停止".into()));
+        }
         let (thread_was_read_only, kb_mcp_mounted, mcp_mounted) = {
             let rt = lock(&self.rt);
             rt.threads
@@ -2496,14 +2550,38 @@ impl Engine {
             model.as_deref().or(model_hint.as_deref()),
             effort.as_deref(),
         );
-        let res = server.request("turn/start", params).await;
+        let prep_rx = self.arm_prep_cancel(task_id);
+        let res = tokio::select! {
+            r = server.request("turn/start", params) => {
+                self.clear_prep_cancel(task_id);
+                Some(r)
+            }
+            _ = prep_rx => {
+                self.clear_prep_cancel(task_id);
+                None
+            }
+        };
         match res {
-            Ok(r) => {
+            None => {
+                if let Some(t) = lock(&self.rt).threads.get_mut(&tid) {
+                    t.pending_turn = None;
+                }
+                self.finish_turn(task_id, &session.id, &turn.id, TurnStatus::Interrupted, Some(("user_stopped", "用户已在启动阶段停止任务")))?;
+                Ok(lock(&self.store).get_turn(&turn.id)?)
+            }
+            Some(Ok(r)) => {
                 if let Some(eid) = r.pointer("/turn/id").and_then(Value::as_str) {
                     self.bind_turn(&tid, eid);
                 }
                 if let Some(ref plan) = kb_plan {
                     self.record_knowledge_plan(task_id, Some(&tid), &turn.id, plan);
+                }
+                if lock(&self.rt).interrupt_requested.contains(task_id) {
+                    if let Some(eid) = r.pointer("/turn/id").and_then(Value::as_str) {
+                        let _ = server.request_timeout("turn/interrupt", json!({"threadId": tid, "turnId": eid}), Duration::from_secs(2)).await;
+                    }
+                    self.finish_turn(task_id, &session.id, &turn.id, TurnStatus::Interrupted, Some(("user_stopped", "用户已停止当前任务")))?;
+                    return Ok(lock(&self.store).get_turn(&turn.id)?);
                 }
                 self.emit_progress(
                     task_id,
@@ -2514,7 +2592,7 @@ impl Engine {
                 );
                 Ok(lock(&self.store).get_turn(&turn.id)?)
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 lock(&self.rt).threads.get_mut(&tid).map(|t| t.pending_turn = None);
                 self.finish_turn(task_id, &session.id, &turn.id, TurnStatus::Failed, Some(("dispatch_failed", &e.to_string())))?;
                 Err(e.into())
@@ -2559,7 +2637,22 @@ impl Engine {
             input.model.as_deref().or(agent_cfg.default_model.as_deref()),
             input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
         );
-        let handle = self.ensure_acp_session(task, session, agent_cfg, &bin, Path::new(&cwd), fresh).await?;
+        let prep_rx = self.arm_prep_cancel(&task_id);
+        let handle = tokio::select! {
+            r = self.ensure_acp_session(task, session, agent_cfg, &bin, Path::new(&cwd), fresh) => {
+                self.clear_prep_cancel(&task_id);
+                r?
+            }
+            _ = prep_rx => {
+                self.clear_prep_cancel(&task_id);
+                lock(&self.rt).interrupt_requested.remove(&task_id);
+                if let Some(old) = self.acp_sessions.lock().await.remove(&session.id) {
+                    old.client.shutdown().await;
+                }
+                self.mark_task_stopped_preserving_workspace(&task_id, &session.id);
+                return Err(EngineError::Invalid("任务已手动停止".into()));
+            }
+        };
 
         let desired_model = input
             .model
@@ -5005,6 +5098,12 @@ impl Engine {
 
     pub(crate) async fn interrupt_with_grace(self: &Arc<Self>, task_id: &str, grace: Duration) -> Result<()> {
         lock(&self.rt).interrupt_requested.insert(task_id.to_string());
+        self.emit_progress(task_id, "stopping", "正在强制停止并回收子进程…", None, None);
+        // 0) 若正处于准备阶段（准备工作区/启动线程/ACP建连/turn_start），立即唤醒取消句柄
+        let cancelled_prep = lock(&self.rt)
+            .prep_cancels
+            .remove(task_id)
+            .is_some_and(|tx| tx.send(()).is_ok());
         // 先回复并清理该任务挂起的全部审批，避免 ACP / Codex 进程卡死在等待回包上。
         self.cancel_pending_approvals(task_id).await;
 
@@ -5075,11 +5174,32 @@ impl Engine {
                         Some(("cancel_force_killed", "Agent 未响应取消，已强制清理残留进程")),
                     );
                 });
+                return Ok(());
             }
+            // ACP 会话存在但无活跃回合（如卡在启动或收尾）：仅回收当前会话子进程，不波及其他会话
+            let removed = {
+                let mut map = self.acp_sessions.lock().await;
+                if map.get(&session.id).is_some_and(|cur| Arc::ptr_eq(cur, &acp_h)) {
+                    map.remove(&session.id)
+                } else {
+                    None
+                }
+            };
+            if removed.is_some() {
+                acp_h.client.shutdown().await;
+            }
+            lock(&self.rt).active_tasks.remove(task_id);
+            self.task_exit_notify.notify_waiters();
+            self.settle_orphaned_or_preparing_stop(task_id, &session.id);
             return Ok(());
         }
         // 3) Codex 原生线程：限超时发送 turn/interrupt；失败或超时后兜底结算，并在无其他活跃线程时回收卡死的 app-server 进程树
-        let Some(tid) = session.engine_thread_id.clone() else { return Ok(()) };
+        let Some(tid) = session.engine_thread_id.clone() else {
+            if !cancelled_prep {
+                self.settle_orphaned_or_preparing_stop(task_id, &session.id);
+            }
+            return Ok(());
+        };
         let (active, pending) = {
             let mut rt = lock(&self.rt);
             match rt.threads.get_mut(&tid) {
@@ -5088,14 +5208,18 @@ impl Engine {
             }
         };
         if let Some((engine_turn, local_turn_id)) = active {
-            let server = self.server().await?;
-            let rpc_res = server
-                .request_timeout(
-                    "turn/interrupt",
-                    json!({"threadId": tid, "turnId": engine_turn}),
-                    Duration::from_secs(5),
-                )
-                .await;
+            let server_res = self.server().await;
+            let rpc_res = match &server_res {
+                Ok(server) => server
+                    .request_timeout(
+                        "turn/interrupt",
+                        json!({"threadId": tid, "turnId": engine_turn}),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
             let engine = self.clone();
             let task_id_owned = task_id.to_string();
             let sess_id_owned = session.id.clone();
@@ -5121,7 +5245,8 @@ impl Engine {
                     matched
                 };
                 if still_stuck {
-                    // 若当前无其他 Codex 活跃回合或问答线程，回收卡死的 app-server 进程树，避免残留子进程
+                    // 仅清理本会话作业；若有其他 Codex 会话仍在运行，绝不连带关闭共享 app-server！
+                    engine.jobs.settle_session(&sess_id_owned);
                     let can_recycle_server = {
                         let rt = lock(&engine.rt);
                         rt.qa_threads.is_empty()
@@ -5147,9 +5272,37 @@ impl Engine {
             });
         } else if let Some(local_turn_id) = pending {
             // 回合尚未收到引擎 turnId 就被手动停止，直接结算为已停止
+            self.jobs.settle_session(&session.id);
             let _ = self.finish_turn(task_id, &session.id, &local_turn_id, TurnStatus::Interrupted, None);
+        } else if !cancelled_prep {
+            self.settle_orphaned_or_preparing_stop(task_id, &session.id);
         }
         Ok(())
+    }
+
+    fn settle_orphaned_or_preparing_stop(&self, task_id: &str, session_id: &str) {
+        let running_turn_id = lock(&self.store)
+            .task_detail(task_id)
+            .ok()
+            .and_then(|d| {
+                d.turns
+                    .into_iter()
+                    .rev()
+                    .find(|t| t.session_id == session_id && matches!(t.status, TurnStatus::Running | TurnStatus::WaitingInput))
+                    .map(|t| t.id)
+            });
+        if let Some(tid) = running_turn_id {
+            let _ = self.finish_turn(
+                task_id,
+                session_id,
+                &tid,
+                TurnStatus::Interrupted,
+                Some(("user_stopped", "用户已手动停止")),
+            );
+        } else {
+            lock(&self.rt).interrupt_requested.remove(task_id);
+            self.mark_task_stopped_preserving_workspace(task_id, session_id);
+        }
     }
 
     /// 回应审批：`accept` / `acceptForSession` / `decline` / `cancel`。
@@ -8849,6 +9002,100 @@ for raw in sys.stdin:
         assert_eq!(turn["p"]["threadId"], "th-3");
         assert!(input_of(turn).contains("根因在缓存") && input_of(turn).contains("换个思路"), "原生分叉失败时附带文字历史");
         engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_preparation_marks_stopped_and_preserves_workspace() {
+        let dir = std::env::temp_dir().join(format!("dp-prep-stop-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+
+        let detail = lock(&store)
+            .create_task(&NewTask {
+                title: Some("准备中被终止".into()),
+                scratch: true,
+                engine: Some("codex".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("draft.txt"), "keep-me\n").unwrap();
+        let sid = detail.sessions[0].id.clone();
+        lock(&store)
+            .set_session_workspace(&sid, &ws.to_string_lossy(), None, None)
+            .unwrap();
+
+        // 模拟准备阶段（无 engine_thread_id、无已建回合）触发终止
+        engine.interrupt(&detail.task.id).await.unwrap();
+        let after = lock(&store).task_detail(&detail.task.id).unwrap();
+        assert_eq!(after.task.status, TaskStatus::Stopped, "终止必须标为已停止，绝不能误标完成");
+        assert_eq!(after.sessions[0].status, SessionStatus::Idle);
+        assert_eq!(std::fs::read_to_string(ws.join("draft.txt")).unwrap(), "keep-me\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_single_codex_session_does_not_affect_other_active_session() {
+        let dir = std::env::temp_dir().join(format!("dp-iso-stop-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+
+        let ta = lock(&store)
+            .create_task(&NewTask { title: Some("会话 A".into()), scratch: true, engine: Some("codex".into()), ..Default::default() })
+            .unwrap();
+        let tb = lock(&store)
+            .create_task(&NewTask { title: Some("会话 B".into()), scratch: true, engine: Some("codex".into()), ..Default::default() })
+            .unwrap();
+        let sa = ta.sessions[0].id.clone();
+        let sb = tb.sessions[0].id.clone();
+        lock(&store).set_engine_thread(&sa, "th-a").unwrap();
+        lock(&store).set_engine_thread(&sb, "th-b").unwrap();
+        let turn_a = lock(&store).start_turn(&sa, TurnIntent::Start, "A").unwrap();
+        let turn_b = lock(&store).start_turn(&sb, TurnIntent::Start, "B").unwrap();
+        lock(&store).set_session_status(&sa, SessionStatus::Running).unwrap();
+        lock(&store).set_session_status(&sb, SessionStatus::Running).unwrap();
+
+        let make_ctx = |sid: String, tid: String, turn_id: String, eturn: &str| ThreadCtx {
+            session_id: sid,
+            task_id: tid,
+            pending_turn: None,
+            active: Some((eturn.into(), turn_id)),
+            plan: None,
+            knowledge: HashSet::new(),
+            model: None,
+            effort: None,
+            overridden: false,
+            usage_track: HashMap::new(),
+            pds_fp: None,
+            grafana_fp: None,
+            connectors_fp: None,
+            connectors_mounted: Vec::new(),
+            read_only: false,
+            kb_mcp_url: None,
+            agent_env_fp: String::new(),
+            instruction_sources: Vec::new(),
+        };
+        {
+            let mut rt = lock(&engine.rt);
+            rt.threads.insert("th-a".into(), make_ctx(sa.clone(), ta.task.id.clone(), turn_a.id.clone(), "et-a"));
+            rt.threads.insert("th-b".into(), make_ctx(sb.clone(), tb.task.id.clone(), turn_b.id.clone(), "et-b"));
+        }
+
+        // 无运行中的真实 app-server，interrupt 会走快速兜底结算（rpc_res.is_err()），仅终止会话 A
+        engine.interrupt_with_grace(&ta.task.id, Duration::from_millis(20)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let da = lock(&store).task_detail(&ta.task.id).unwrap();
+        let db = lock(&store).task_detail(&tb.task.id).unwrap();
+        assert_eq!(da.task.status, TaskStatus::Stopped);
+        assert_eq!(da.turns[0].status, TurnStatus::Interrupted);
+        assert_eq!(db.task.status, TaskStatus::Active, "其他会话不应被连带终止");
+        assert_eq!(db.turns[0].status, TurnStatus::Running);
+        assert!(lock(&engine.rt).threads.get("th-b").and_then(|t| t.active.as_ref()).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

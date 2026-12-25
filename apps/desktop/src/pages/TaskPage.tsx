@@ -61,6 +61,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const [restoring, setRestoring] = useState(false);
   const [confirmingExec, setConfirmingExec] = useState(false);
   const [compacting, setCompacting] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [kbPrefs, setKbPrefs] = useState<TaskKbPrefs>({ pinned: [], excluded: [] });
   const [kbPreviewOverride, setKbPreviewOverride] = useState<KnowledgeManifest | null>(null);
   const [splitAdvice, setSplitAdvice] = useState<CommitSplitAdvice | null>(null);
@@ -103,6 +104,11 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   const session = detail?.sessions[detail.sessions.length - 1];
   const running = session?.status === "running" || session?.status === "waiting_input";
+  const preparing = !running && (
+    (detail != null && detail.turns.length === 0 && detail.task.status === "active") ||
+    (!!live.progress && live.progress.stage !== "done" && live.progress.stage !== "stopped")
+  );
+  const activeOrPreparing = running || preparing;
   const project = projects.find((p) => p.id === detail?.task.project_id);
 
   // 判断最新回合是否处于只读分析阶段（飞书提单默认只读分析，或手动勾选先只读分析）
@@ -229,6 +235,18 @@ export function TaskPage({ taskId }: { taskId: string }) {
   };
 
   const foreign = deviceId !== null && session.exec_device !== deviceId;
+  const handleForceStop = async () => {
+    if (stopping) return;
+    setStopping(true);
+    try {
+      await api.interrupt(task.id);
+      toast("已发送终止指令", "正在回收子进程，已产生改动与日志均会保留", "info");
+    } catch (e) {
+      toastError(e, "终止任务失败");
+    } finally {
+      setStopping(false);
+    }
+  };
   const restoreArchived = async () => {
     if (restoring) return;
     setRestoring(true);
@@ -255,6 +273,19 @@ export function TaskPage({ taskId }: { taskId: string }) {
           <span>{devices[session.exec_device] ?? (foreign ? "其他设备" : "本机")} · {task.scratch ? "临时会话" : project?.name ?? "独立任务"}</span>
         </div>
         <div className="spacer" data-tauri-drag-region />
+        {!foreign && activeOrPreparing && (
+          <button
+            type="button"
+            className="btn small danger task-stop-btn"
+            data-testid="task-stop-btn-main"
+            disabled={stopping}
+            title={preparing ? "终止正在准备的工作区或启动流程（保留已有改动与日志）" : "强制打断 Agent 并回收子进程（标已停止，保留改动与日志）"}
+            onClick={handleForceStop}
+          >
+            <Icon name="stop" size={12} />
+            {stopping ? "终止中…" : "终止"}
+          </button>
+        )}
         {!task.scratch && !foreign && (
           <button
             className="btn icon ghost"
@@ -400,12 +431,25 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 agentName={agentDisplayName(session.engine, agents)}
                 startedAt={live.progress?.startedAt ?? task.created_at}
                 live={live}
-                onCancel={() => api.interrupt(task.id).catch(toastError)}
+                stopping={stopping}
+                onCancel={handleForceStop}
               />
             )}
           </div>
         </div>
-        {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} fork={detail.fork} running={running} inAnalysisPhase={inAnalysisPhase} switchReq={switchReq} />}
+        {!foreign && (
+          <Composer
+            taskId={task.id}
+            sessionEngine={session.engine}
+            fork={detail.fork}
+            running={running}
+            preparing={preparing}
+            stopping={stopping}
+            onStop={handleForceStop}
+            inAnalysisPhase={inAnalysisPhase}
+            switchReq={switchReq}
+          />
+        )}
         {(["left", "right"] as const).map((side) => (
           <Splitter key={side} className={`conv-split ${side}`} label={side === "left" ? "调整会话宽度（左侧）" : "调整会话宽度"} cssVar="--conv-w" scale={2}
             edge={side === "left" ? "right" : "left"} size={CONV} width={convW} onCommit={setConvW} limit={convLimit} />
@@ -483,6 +527,7 @@ export function LiveStatusCard({
   retryPrompt,
   onCancel,
   onRetry,
+  stopping = false,
   stallThresholdMs = STALL_THRESHOLD_MS,
 }: {
   taskId: string;
@@ -494,6 +539,7 @@ export function LiveStatusCard({
   retryPrompt?: string;
   onCancel?: () => void | Promise<void>;
   onRetry?: () => void | Promise<void>;
+  stopping?: boolean;
   stallThresholdMs?: number;
 }) {
   const now = useNow(true);
@@ -542,6 +588,18 @@ export function LiveStatusCard({
           {activeEffort && <span className="pill">{activeEffort}</span>}
           <time className="muted small">已用时 {clock(elapsedMs)}</time>
         </div>
+        {onCancel && (
+          <button
+            type="button"
+            className="btn small danger"
+            data-testid="task-stop-btn-live"
+            disabled={stopping || acting !== null}
+            onClick={handleCancel}
+          >
+            <Icon name="stop" size={12} />
+            {stopping || acting === "cancel" ? "终止中…" : "终止"}
+          </button>
+        )}
       </div>
       {steps.length > 0 && (
         <div className="row-flex small muted" style={{ flexWrap: "wrap", gap: 6, marginTop: 6 }}>
@@ -1272,7 +1330,27 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   );
 }
 
-function Composer({ taskId, sessionEngine, fork, running, inAnalysisPhase, switchReq }: { taskId: string; sessionEngine: string; fork?: TaskFork | null; running: boolean; inAnalysisPhase: boolean; switchReq?: { agentId: string; prompt?: string; seq: number } | null }) {
+function Composer({
+  taskId,
+  sessionEngine,
+  fork,
+  running,
+  preparing = false,
+  stopping = false,
+  onStop,
+  inAnalysisPhase,
+  switchReq,
+}: {
+  taskId: string;
+  sessionEngine: string;
+  fork?: TaskFork | null;
+  running: boolean;
+  preparing?: boolean;
+  stopping?: boolean;
+  onStop?: () => void | Promise<void>;
+  inAnalysisPhase: boolean;
+  switchReq?: { agentId: string; prompt?: string; seq: number } | null;
+}) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [keepReadOnly, setKeepReadOnly] = useState(inAnalysisPhase);
@@ -1394,12 +1472,21 @@ function Composer({ taskId, sessionEngine, fork, running, inAnalysisPhase, switc
           </div>
           <div className="bar-end">
             {text.length >= 200 && <span className="cnt">{text.length.toLocaleString()} 字</span>}
-            {running && (
-              <button className="btn send halt" title="停止" aria-label="停止" onClick={() => api.interrupt(taskId).catch(toastError)}>
+            {(running || preparing) && (
+              <button
+                type="button"
+                className="btn small danger"
+                data-testid="task-stop-btn-composer"
+                disabled={stopping}
+                title="终止当前会话并回收子进程（保留改动与日志）"
+                aria-label="终止"
+                onClick={() => (onStop ? onStop() : api.interrupt(taskId).catch(toastError))}
+              >
                 <Icon name="stop" size={12} />
+                {stopping ? "终止中…" : "终止"}
               </button>
             )}
-            <button className="btn primary send" title={running ? "纠偏" : "发送"} aria-label={running ? "纠偏" : "发送"} disabled={!text.trim() || busy} onClick={() => send()}>
+            <button className="btn primary send" title={running ? "纠偏" : "发送"} aria-label={running ? "纠偏" : "发送"} disabled={!text.trim() || busy || preparing} onClick={() => send()}>
               <Icon name="arrowUp" />
             </button>
           </div>
