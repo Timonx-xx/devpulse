@@ -34,6 +34,13 @@ use zeroize::Zeroize;
 use crate::{ApiError, ApiResult, Hub, bad, feishu, projects, require_admin};
 
 pub const REPLICA_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS replica_receipts (
+ user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ installation TEXT NOT NULL, snapshot INTEGER NOT NULL, checked_at INTEGER NOT NULL,
+ PRIMARY KEY(user_id,installation)
+);
+CREATE TABLE IF NOT EXISTS replica_sizes (snapshot INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS replica_bootstrap (id INTEGER PRIMARY KEY CHECK(id=1), vault_hash TEXT NOT NULL, wrap TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS replica_meta (
   id                     INTEGER PRIMARY KEY CHECK (id = 1),
   team_genesis_pubkey    TEXT NOT NULL DEFAULT '',
@@ -1501,14 +1508,17 @@ pub(crate) fn build_and_persist_snapshot(
         params![meta.team_epoch as i64, sealed_vault.vault_seq as i64, manifest_json, now],
     )?;
 
-    Ok(FullSnapshotBundle {
+    let bundle = FullSnapshotBundle {
         manifest,
         sealed_vault,
         key_directory,
         key_envelopes,
         streams,
         blobs,
-    })
+    };
+    let bytes = serde_json::to_vec(&bundle).map_err(|_|bad("快照编码失败"))?.len() as i64;
+    db.execute("INSERT OR REPLACE INTO replica_sizes VALUES(?1,?2)", params![db.last_insert_rowid(), bytes])?;
+    Ok(bundle)
 }
 
 /// `POST /api/replica/snapshot/build`：管理员触发生成最新完整三级加密快照。
@@ -1541,11 +1551,11 @@ pub async fn get_snapshot(State(hub): State<Hub>, headers: HeaderMap) -> ApiResu
     let db = hub.db();
     let meta = load_replica_meta(&db, &hub.cipher)?;
 
-    let manifest_json: String = db
+    let (snapshot,manifest_json): (i64,String) = db
         .query_row(
-            "SELECT manifest_json FROM replica_manifests ORDER BY id DESC LIMIT 1",
+            "SELECT id,manifest_json FROM replica_manifests ORDER BY id DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?,r.get(1)?)),
         )
         .optional()?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "尚未生成完整加密快照".into()))?;
@@ -1661,6 +1671,7 @@ pub async fn get_snapshot(State(hub): State<Hub>, headers: HeaderMap) -> ApiResu
     Ok(Json(json!({
         "hub_instance_id": meta.hub_instance_id,
         "hub_signing_pubkey_b64": meta.hub_signing_pubkey_b64,
+        "snapshot": snapshot,
         "bundle": bundle,
     })))
 }
@@ -2350,6 +2361,86 @@ mod tests {
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
         let val = resp.json::<Value>().await.unwrap_or(json!({}));
         (status, val)
+    }
+
+    #[tokio::test]
+    async fn backup_status_and_receipts() {
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let (app, _srv) = spawn_test_hub(hub.clone()).await;
+
+        // 1. Setup Admin, invite Dev2 and PM1
+        let (st, admin_res) = call_json(
+            &app,
+            "POST",
+            "/api/setup",
+            None,
+            Some(json!({
+                "username": "admin_r0",
+                "display_name": "Admin",
+                "password": "fake_password_admin_01",
+                "team_name": "R0 Team"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{admin_res}");
+        let admin_tok = admin_res["token"].as_str().unwrap().to_string();
+
+        let team_id = admin_res["team_id"].as_str().unwrap().to_string();
+
+        let (st, inv) = call_json(
+            &app,
+            "POST",
+            "/api/invites",
+            Some(&admin_tok),
+            Some(json!({"role": "member", "max_uses": 5, "ttl_hours": 24})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{inv}");
+        let code = inv["invite"]["code"].as_str().unwrap().to_string();
+
+        let (st, dev2_res) = call_json(
+            &app,
+            "POST",
+            "/api/register",
+            None,
+            Some(json!({"invite_code": code, "username": "dev2_r0", "display_name": "Dev2", "password": "fake_password_dev2_01"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{dev2_res}");
+        let dev2_tok = dev2_res["token"].as_str().unwrap().to_string();
+        let status = "/api/replica/status";
+        let init = "/api/replica/initialize";
+        let ack = "/api/replica/ack";
+        assert_eq!(call_json(&app,"GET",status,None,None).await.0,StatusCode::UNAUTHORIZED);
+        let a = Some(admin_tok.as_str());
+        let d = Some(dev2_tok.as_str());
+        let get = || call_json(&app,"GET",status,a,None);
+        assert_eq!(get().await.1["health"],"empty");
+        let root = devpulse_core::replica::RecoveryRootKeys::generate().unwrap();
+        let body = || Some(json!({"team_id":team_id,"wrap":root.recovery_wrap_pubkey_b64()}));
+        assert_eq!(call_json(&app,"POST",init,d,body()).await.0,StatusCode::FORBIDDEN);
+        let (code,v)=call_json(&app,"POST",init,a,body()).await;
+        assert_eq!(code,StatusCode::OK,"{v}");
+        assert_eq!(call_json(&app,"POST",init,a,body()).await.0,StatusCode::CONFLICT);
+        let state=get().await.1;
+        assert_eq!(state["health"],"pending","{state}");
+        assert_eq!(state["password_set"],true);
+        assert!(state["bytes"].as_i64().unwrap()>0);
+        assert!(!state.to_string().contains("pubkey"));
+        let response=call_json(&app,"GET","/api/replica/snapshot",d,None).await.1;
+        assert_eq!(response["snapshot"],state["snapshot"]);
+        let receipt = || Some(json!({"snapshot":state["snapshot"],"installation":"a".repeat(64)}));
+        for tok in [a,a,d] {
+            assert_eq!(call_json(&app,"POST",ack,tok,receipt()).await.0,StatusCode::OK);
+        }
+        let s=get().await.1;
+        assert_eq!(s["members"],2);
+        assert_eq!(s["copies"],2);
+        assert_eq!(s["health"],"healthy");
+        hub.db().execute("UPDATE replica_receipts SET checked_at=0",[]).unwrap();
+        assert_eq!(get().await.1["copies"],0);
+        assert_eq!(call_json(&app,"POST","/api/replica/refresh",a,None).await.0,StatusCode::OK);
+        assert_eq!(call_json(&app,"POST",ack,d,receipt()).await.0,StatusCode::CONFLICT);
     }
 
     #[tokio::test]

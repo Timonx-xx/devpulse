@@ -7,6 +7,7 @@
 //! 运行：`devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data`
 
 mod audit;
+mod backup;
 mod feishu;
 mod feishu_bot;
 mod feishu_sync;
@@ -513,7 +514,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts"];
+const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -2315,6 +2316,10 @@ fn app(hub: Hub) -> Router {
         .route("/api/kb/entries/{id}", get(kb::get_entry).delete(kb::delete_entry))
         .route("/api/kb/blobs/batch", post(kb::batch_blobs))
         .route("/api/kb/sync", post(kb::sync_project_kb))
+        .route("/api/replica/status", get(backup::status))
+        .route("/api/replica/initialize", post(backup::initialize))
+        .route("/api/replica/refresh", post(backup::refresh))
+        .route("/api/replica/ack", post(backup::ack))
         .route("/api/replica/devices/register", post(replica::register_device))
         .route("/api/replica/keys", get(replica::get_keys))
         .route("/api/replica/vault", post(replica::upload_vault))
