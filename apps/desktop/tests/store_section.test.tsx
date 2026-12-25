@@ -9,7 +9,9 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 import { api, type HubProject, type StoreItem } from "../src/api";
 import { ModalHost } from "../src/components/Modals";
-import { StoreSection, decodeText, encodeText } from "../src/pages/StoreSection";
+import { StoreSection } from "../src/pages/StoreSection";
+import { decodeText, encodeText, fileChanges } from "../src/storePkg";
+import { lineDiff } from "../src/textDiff";
 
 const item = (o: Partial<StoreItem>): StoreItem => ({
   id: "i1", kind: "rule", scope: "general", project_id: null, project_name: null, slug: "r", name: "提交规范", summary: "用中文", author_id: "u2", author_name: "小林",
@@ -137,6 +139,35 @@ test("未加入项目的条目只显示标题与发布者", async () => {
   await click("未加入项目的条目");
   const row = [...document.querySelectorAll(".dialog .contact")].at(-1)!;
   expect(row.textContent).toBe("专属小周下架标记安全问题");
+});
+
+test("发新版本时预览列出每个文件的变化，并默认显示与最新版的差异", async () => {
+  items = [item({ can_edit: true })];
+  vi.spyOn(api, "storeCheck").mockResolvedValue(manifest);
+  await mount();
+  await click("提交规范");
+  await click("发布新版本");
+  await type(document.querySelector<HTMLTextAreaElement>(".dialog textarea")!, "用英文写");
+  await click("预览");
+  expect(document.querySelector(".store-files")!.textContent).toContain("修改");
+  expect(document.querySelector(".dl.del")!.textContent).toContain("用中文写");
+  expect(document.querySelector(".dl.add")!.textContent).toContain("用英文写");
+  await click("全文");
+  expect(document.querySelector(".store-body .out")!.textContent).toBe("用英文写");
+});
+
+test("缺少必填项时说明还差什么", async () => {
+  await mount();
+  await click("上架");
+  expect(document.querySelector(".store-lack")!.textContent).toBe("还需填写：名称、谁能看到、规则正文");
+});
+
+test("文件变化：区分新增、修改、删除、未变；差异行号正确", () => {
+  const pack = (o: Record<string, string>) => ({ manifest: { ...manifest, kind: "skill", files: Object.keys(o).map((path) => ({ path, script: false, sha256: "", size: 1 })) }, files: Object.entries(o).map(([path, content]) => ({ path, content })) });
+  expect(fileChanges(pack({ a: "1", b: "2", d: "4" }), pack({ a: "1", b: "x", c: "3" })).map((f) => f.path + ":" + f.state)).toEqual(["b:changed", "d:added", "c:removed", "a:same"]);
+  expect(lineDiff("a\n", "a\n")).toBe("");
+  expect(lineDiff("1\n2\n3\n4\n5\n6\n", "1\n2\n3\n4\nx\n6\n", 1)).toBe("@@ -4,3 +4,3 @@\n 4\n-5\n+x\n 6");
+  expect(lineDiff("", "a\nb")).toBe("@@ -1,0 +1,2 @@\n+a\n+b");
 });
 
 test("文本编解码：保留中文，识别二进制", () => {

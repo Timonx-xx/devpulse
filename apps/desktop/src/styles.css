@@ -1917,7 +1917,7 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .store-q { flex: 1 1 160px; max-width: 260px; height: 28px; min-height: 28px; font-size: 12.5px; }
 .store-row { width: 100%; border: 0; border-radius: var(--r-md); background: none; text-align: left; flex-wrap: nowrap; } .store-row:hover, .store-row:focus-visible { background: var(--fill); } .store-row > .icon { flex: none; color: var(--l3); }
 .store-row .contact-name { display: flex; } .store-row b { font-weight: 500; overflow-wrap: anywhere; } .store-sum { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--l2); }
-.store-files { max-height: 190px; margin-top: 10px; overflow-y: auto; border-radius: var(--r-md); background: var(--fill); padding: 4px; }
+.store-files { max-height: 420px; overflow-y: auto; border-radius: var(--r-md); background: var(--fill); padding: 4px; }
 .store-files button { display: flex; align-items: center; gap: 7px; width: 100%; height: 26px; padding: 0 8px; border: 0; border-radius: var(--r-sm); background: none; font-size: 12.5px; text-align: left; } .store-files button.on { background: var(--fill2); }
 .store-files span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .store-files .icon, .store-files small { flex: none; color: var(--l3); } .store-files em { flex: none; font-style: normal; font-size: 11px; color: var(--warn); }
 
@@ -1927,6 +1927,15 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .nav-todo:hover { background: var(--fill2); color: var(--l1); }
 .nt-dot.wait { background: var(--l3); }
 .feishu-item-card.spot { box-shadow: 0 0 0 2px var(--accent); }
+.store-steps { display: flex; gap: 18px; margin: 0 0 10px; padding: 0; list-style: none; font-size: 12.5px; color: var(--l3); } .store-steps .on { color: var(--l1); font-weight: 600; }
+.store-form { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 0 24px; } .store-form > div > .field:first-child { margin-top: 0; }
+.store-lack { flex: 1; align-self: center; }
+.store-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; } .store-facts dt { color: var(--l3); } .store-facts dd { margin: 0; overflow-wrap: anywhere; }
+.store-picked { max-height: 220px; margin: 0; padding: 6px 10px; overflow-y: auto; list-style: none; border-radius: var(--r-md); background: var(--fill); font-size: 12.5px; }
+.store-pack { display: grid; grid-template-columns: minmax(180px, 3fr) minmax(0, 7fr); gap: 12px; margin-top: 10px; align-items: start; }
+.store-body { min-width: 0; } .store-body-h { display: flex; align-items: center; justify-content: space-between; min-height: 28px; margin-bottom: 6px; } .store-body .out, .store-diff { max-height: 390px; margin: 0; overflow: auto; } .store-diff { border-radius: var(--r-md); background: var(--fill); }
+.store-ch { flex: none; font-style: normal; font-size: 11px; color: var(--l3); } .store-ch.added { color: var(--add-fg); } .store-ch.removed { color: var(--del-fg); } .store-ch.changed { color: var(--warn); }
+@media (max-width: 760px) { .store-form, .store-pack { grid-template-columns: minmax(0, 1fr); } .store-files { max-height: 160px; } }
 .store-old dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; text-align: left; } .store-old dt { color: var(--l3); } .store-old dd { margin: 0; color: var(--l1); overflow-wrap: anywhere; } .store-old code { user-select: text; -webkit-user-select: text; }
 
 /* 全局搜索面板 */

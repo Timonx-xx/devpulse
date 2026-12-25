@@ -1,0 +1,158 @@
+import { useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { api, errText, type HubProject, type StoreFile, type StoreItem } from "../api";
+import { toast } from "../store";
+import { AGENTS, KIND, agentNames, decodeText, encodeText, type StorePack } from "../storePkg";
+import { Dialog } from "./Dialog";
+import { Icon } from "./Icon";
+import { Select } from "./Select";
+import { StoreFiles } from "./StoreFiles";
+
+/** `base` 为预览时对比的内容：发新版本时是最新版，另存时是来源版本。 */
+export type Draft = { mode: "new" } | { mode: "version" | "fork"; item: StoreItem; pack: StorePack; base: StorePack };
+
+export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
+  spaceId: string; projects: HubProject[]; draft: Draft; onClose: () => void; onDone: (id: string) => void;
+}) {
+  const from = draft.mode === "new" ? null : draft;
+  const update = draft.mode === "version";
+  const [kind, setKind] = useState<string>(from?.item.kind ?? "rule");
+  const [name, setName] = useState(from?.item.name ?? "");
+  const [summary, setSummary] = useState(from?.item.summary ?? "");
+  const [agents, setAgents] = useState<string[]>(from?.pack.manifest.agents ?? AGENTS.map(([id]) => id));
+  // 首次上架不预选范围：公开后收不回
+  const [scope, setScope] = useState("");
+  const [slug, setSlug] = useState(from?.item.kind === "skill" ? from.item.slug : "");
+  const [changelog, setChangelog] = useState("");
+  const [body, setBody] = useState(from?.item.kind === "rule" ? decodeText(from.pack.files[0]?.content ?? "") ?? "" : "");
+  const [skill, setSkill] = useState<StoreFile[]>(from?.item.kind === "skill" ? from.pack.files : []);
+  const [preview, setPreview] = useState<StorePack | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const mine = projects.filter((p) => p.is_member && !p.archived_at);
+  const files = (): StoreFile[] => kind === "rule"
+    ? [{ path: "RULE.md", content: encodeText(body) }]
+    : skill.map(({ path, content, exec, script }) => ({ path, content, exec: !!(exec ?? script) }));
+  const lacking = [
+    !update && !name.trim() && "名称",
+    !update && !scope && "谁能看到",
+    !agents.length && "适用 Agent",
+    kind === "rule" && !body.trim() && "规则正文",
+    kind === "skill" && !skill.length && "技能目录",
+    kind === "skill" && !update && !slug.trim() && "技能标识",
+  ].filter(Boolean);
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try { await f(); } catch (e) { setError(errText(e)); } finally { setBusy(false); }
+  };
+  const pick = () => run(async () => {
+    const dir = await open({ directory: true, multiple: false, title: "选择技能目录" });
+    if (!dir || Array.isArray(dir)) return;
+    const got = await api.storeReadSkill(dir);
+    setSkill(got.files);
+    if (!update) {
+      if (!name) setName(got.name);
+      if (!slug) setSlug(got.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64));
+    }
+  });
+  const check = () => run(async () => {
+    const list = files();
+    setPreview({ manifest: await api.storeCheck(kind, agents, list), files: list });
+  });
+  const publish = () => run(async () => {
+    const pack = { agents, files: preview!.files };
+    if (update) {
+      const r = await api.hub("POST", `/api/store/items/${from!.item.id}/versions`, { ...pack, changelog }, spaceId);
+      toast("已发布新版本", `${from!.item.name} 第 ${r.version} 版`, "success");
+      return onDone(from!.item.id);
+    }
+    const r = await api.hub("POST", "/api/store/items", {
+      ...pack, kind, name, summary, project_id: scope === "general" ? null : scope,
+      slug: kind === "skill" ? slug.trim() : null, forked_from: from?.item.id ?? null,
+    }, spaceId);
+    toast("已上架", name.trim(), "success");
+    onDone(r.item.id);
+  });
+  const title = update ? `发布新版本 · ${from!.item.name}` : draft.mode === "fork" ? `另存为新条目 · 来自 ${from!.item.author_name}` : "上架到共享中心";
+  const scopeText = scope === "general" ? "全团队" : `仅「${mine.find((p) => p.id === scope)?.name}」成员`;
+  return (
+    <Dialog title={title} wide onClose={onClose} actions={preview ? (
+      <>
+        <button className="btn" disabled={busy} onClick={() => setPreview(null)}>返回修改</button>
+        <button className="btn primary" disabled={busy} onClick={publish}>{busy ? "发布中…" : "确认发布"}</button>
+      </>
+    ) : (
+      <>
+        {lacking.length > 0 && <span className="muted small store-lack">还需填写：{lacking.join("、")}</span>}
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn primary" disabled={!!lacking.length || busy} onClick={check}>预览</button>
+      </>
+    )}>
+      <ol className="store-steps" aria-label="步骤">
+        <li className={preview ? "" : "on"} aria-current={preview ? undefined : "step"}>1 填写内容</li>
+        <li className={preview ? "on" : ""} aria-current={preview ? "step" : undefined}>2 预览并确认</li>
+      </ol>
+      {error && <div className="banner warn" role="alert"><Icon name="alert" /><span className="banner-t">{error}</span></div>}
+      {preview ? (
+        <>
+          <dl className="store-facts">
+            <dt>条目</dt><dd>{update ? from!.item.name : name.trim()}（{KIND[kind]}）</dd>
+            <dt>谁能看到</dt><dd>{update ? "与现有版本相同" : `${scopeText}可见，发布后不能改`}</dd>
+            <dt>适用 Agent</dt><dd>{agentNames(preview.manifest.agents)}</dd>
+            {update && <><dt>版本说明</dt><dd>{changelog.trim() || "未填写"}</dd></>}
+          </dl>
+          <p className="muted small">{update ? `以下是与第 ${from!.item.latest_version} 版的差异。` : from ? "以下是与来源条目的差异。" : "以下是其他人将看到的全部内容。"}发布后这一版的内容不能再改。</p>
+          <StoreFiles pack={preview} base={from?.base} />
+        </>
+      ) : (
+        <div className="store-form">
+          <div>
+            {!from && (
+              <div className="seg" role="group" aria-label="类型">
+                {["rule", "skill"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{KIND[k]}</button>)}
+              </div>
+            )}
+            {!update && (
+              <>
+                <label className="field"><span>名称</span><input className="input block" maxLength={64} value={name} onChange={(e) => setName(e.target.value)} /></label>
+                <label className="field"><span>一句话说明（选填）</span><input className="input block" maxLength={200} value={summary} onChange={(e) => setSummary(e.target.value)} /></label>
+                <div className="field"><span>谁能看到（发布后不能改）</span>
+                  <Select label="范围" block value={scope} placeholder="请选择范围" onChange={setScope}
+                    options={[{ value: "general", label: "通用", hint: "全团队可见" }, ...mine.map((p) => ({ value: p.id, label: p.name, hint: "仅该项目成员可见" }))]} />
+                </div>
+              </>
+            )}
+            <div className="field"><span>适用 Agent</span>
+              <div className="team-chips">
+                {AGENTS.map(([id, label]) => {
+                  const on = agents.includes(id);
+                  return <button key={id} type="button" className={"team-chip" + (on ? " on" : "")} aria-pressed={on}
+                    onClick={() => setAgents((a) => (on ? a.filter((x) => x !== id) : [...a, id]))}>{on ? "✓ " : ""}{label}</button>;
+                })}
+              </div>
+            </div>
+            {update && <label className="field"><span>版本说明（选填）</span><input className="input block" maxLength={500} placeholder="这一版改了什么" value={changelog} onChange={(e) => setChangelog(e.target.value)} /></label>}
+          </div>
+          <div>
+            {kind === "rule" ? (
+              <label className="field"><span>规则正文（Markdown）</span><textarea className="input" rows={16} value={body} onChange={(e) => setBody(e.target.value)} /></label>
+            ) : (
+              <>
+                <div className="field"><span>技能目录（需包含 SKILL.md）</span>
+                  <div className="team-bar">
+                    <button type="button" className="btn small" disabled={busy} onClick={pick}><Icon name="folder" size={14} />{skill.length ? "重新选择" : "选择目录"}</button>
+                    {skill.length > 0 && <span className="muted small">共 {skill.length} 个文件</span>}
+                  </div>
+                  {skill.length > 0 && <ul className="store-picked">{skill.map((f) => <li key={f.path}>{f.path}</li>)}</ul>}
+                </div>
+                {!update && <label className="field"><span>技能标识（小写字母、数字、短横线，安装后用作目录名）</span><input className="input block" maxLength={64} value={slug} onChange={(e) => setSlug(e.target.value)} /></label>}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </Dialog>
+  );
+}
