@@ -193,7 +193,7 @@ export function AgentPicker({
         <Icon name="chevronDown" size={12} className="select-c" />
       </button>
       {open && (
-        <Menu role="listbox" anchor={{ el: ref.current!, align: "right" }} onClose={() => setOpen(false)}>
+        <Menu role="listbox" anchor={{ el: ref.current! }} onClose={() => setOpen(false)}>
           <div className="ap-h">
             <span>选择 Agent</span>
             <button
@@ -300,7 +300,7 @@ export function ModelPicker({
         <Icon name="chevronDown" size={12} className="select-c" />
       </button>
       {open && (
-        <Menu role="listbox" anchor={{ el: ref.current!, align: "right" }} onClose={() => setOpen(false)}>
+        <Menu role="listbox" anchor={{ el: ref.current! }} onClose={() => setOpen(false)}>
           <div className="mp">
             <div className="mp-l">
               <div className="mp-h">

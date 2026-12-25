@@ -12,6 +12,7 @@ import { KbContextBill } from "../components/KbContextBill";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
+import { AgentMark } from "../components/AgentMark";
 import { AgentPicker, ModelPicker, useModels, type ModelChoice } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
 import { buildPilotFunnel, humanizePilotError, type PilotActionKind, type PilotStage } from "../pilot";
@@ -89,6 +90,8 @@ export function NewTaskPage({
     [spaceProjects, inTeam],
   );
   const agents = useStore((s) => s.agents);
+  const devices = useStore((s) => s.devices);
+  const deviceId = useStore((s) => s.deviceId);
   const discovered = useStore((s) => s.discoveredAgents);
   const settings = useStore((s) => s.settings);
   const allTasks = useStore((s) => s.tasks);
@@ -524,10 +527,17 @@ export function NewTaskPage({
     }
   };
 
+  const machine = (deviceId && devices[deviceId]) || "这台电脑";
+  const agentReady = agentId === "codex" ? !!probe && !codexBad : !!activeDisc?.found;
+  const account = !agentReady ? null
+    : agentId === "codex" ? (probe!.account_type === "chatgpt" ? `ChatGPT ${probe!.plan_type ?? ""}`.trim() : probe!.account_type)
+    : `${activeName} 已就绪`;
+
   return (
     <div className="page newtask">
-      <Toolbar />
+      <Toolbar title="新任务" />
       <div className="nt-hero" data-tauri-drag-region>
+        <AgentCluster current={agentId} />
         <h1 className="hero">
           {scratch ? "想聊什么？" : projects.length === 0 ? (inTeam ? "暂无可用的团队项目" : "先添加一个项目") : <>
             要在<Select
@@ -543,7 +553,7 @@ export function NewTaskPage({
         </h1>
         {!scratch && projects.length === 0 && (
           inTeam ? (
-            <div className="row gap">
+            <div className="row-flex">
               <button className="btn primary" onClick={() => actions.go({ kind: "team" })}><Icon name="team" size={14} />前往团队项目</button>
               <button className="btn" onClick={() => setScratch(true)}>开始临时会话</button>
             </div>
@@ -554,12 +564,11 @@ export function NewTaskPage({
         {!scratch && projects.length === 0 && inTeam && (
           <p className="nt-note">请联系管理员授予项目访问权限，或先开始临时会话。</p>
         )}
-        {agentId === "codex" && probe && !codexBad && (
-          <p className="nt-note"><span className="dot dot-ok" />Codex · {probe.account_type === "chatgpt" ? `ChatGPT ${probe.plan_type ?? ""}` : probe.account_type} · 使用本机账号</p>
-        )}
-        {agentId !== "codex" && activeDisc && activeDisc.found && (
-          <p className="nt-note"><span className="dot dot-ok" />{activeName} · 使用本机账号</p>
-        )}
+        <p className="nt-mach" title="任务在这台电脑上运行，使用本机已登录的 Agent 账号">
+          <span className="m"><Icon name="device" /><i className={agentReady ? "" : "off"} /></span>
+          {machine}
+          {account && <> · {account}</>}
+        </p>
       </div>
       <div className="nt-dock">
         {showPilotChecklist && (
@@ -639,12 +648,44 @@ export function NewTaskPage({
           </div>
         )}
         {scratch && <p className="nt-note">临时会话不同步，关闭后会删除记录和文件，想保留请先转为正式任务。</p>}
+        <div className="nt-ws">
+          {!scratch && hasLocalRepo && (
+            <Select
+              label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
+              options={[
+                { value: "worktree", label: "隔离工作区", hint: "在新分支修改，不影响当前目录" },
+                { value: "in_place", label: "直接改项目目录", hint: "改动直接写入当前目录" },
+              ]}
+            />
+          )}
+          {!scratch && selectedProject && !hasLocalRepo && (
+            <span className="chip" title="附件和草稿保存在本机，可参考项目共享资料">
+              <Icon name="folder" size={13} />未绑定仓库
+            </span>
+          )}
+          {!scratch && (
+            <button
+              type="button"
+              className={"btn small" + (reqDraft ? " on" : "")}
+              title="关联需求和验收标准，提交或合并前检查改动"
+              onClick={() => setReqModalOpen(true)}
+            >
+              <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
+            </button>
+          )}
+          <label className="chip" title="只分析，不修改文件，点击「开始执行」后再改动">
+            <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先只读分析
+          </label>
+          <label className="chip">
+            <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
+          </label>
+        </div>
         <div className={"nt-card glass" + (att.over ? " over" : "")}>
           <AttachStrip list={att.list} onRemove={att.remove} />
           <textarea
             className="nt-prompt"
             autoFocus
-            placeholder="描述任务（可拖入附件），按 Ctrl/⌘ + Enter 开始"
+            placeholder="描述要开发、调试或规划的任务，⌘/Ctrl + Enter 开始"
             value={prompt}
             onPaste={att.onPaste}
             onChange={(e) => setPrompt(e.target.value)}
@@ -689,41 +730,12 @@ export function NewTaskPage({
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
           <div className="nt-bar">
             <div className="bar-start">
-              <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
-              {!scratch && (
-                <button
-                  type="button"
-                  className={"btn small" + (reqDraft ? " on" : "")}
-                  title="关联需求和验收标准，提交或合并前检查改动"
-                  onClick={() => setReqModalOpen(true)}
-                >
-                  <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
-                </button>
-              )}
-              {!scratch && hasLocalRepo && (
-                <Select
-                  label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
-                  options={[
-                    { value: "worktree", label: "隔离工作区", hint: "在新分支修改，不影响当前目录" },
-                    { value: "in_place", label: "直接改项目目录", hint: "改动直接写入当前目录" },
-                  ]}
-                />
-              )}
-              {!scratch && selectedProject && !hasLocalRepo && (
-                <span className="chip" title="附件和草稿保存在本机，可参考项目共享资料">
-                  <Icon name="folder" size={13} />未绑定仓库
-                </span>
-              )}
-              <label className="chip" title="只分析，不修改文件，点击「开始执行」后再改动">
-                <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先只读分析
-              </label>
-              <label className="chip">
-                <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
-              </label>
-            </div>
-            <div className="bar-end">
+              <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
               <AgentPicker value={agentId} onChange={onSelectAgent} />
               <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />
+            </div>
+            <div className="bar-end">
+              {prompt.length >= COUNT_FROM && <span className="cnt">{prompt.length.toLocaleString()} 字</span>}
               <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={start}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
             </div>
           </div>
@@ -740,5 +752,24 @@ export function NewTaskPage({
         />
       )}
     </div>
+  );
+}
+
+/** 字数较多时才显示计数，避免干扰短任务。 */
+const COUNT_FROM = 200;
+
+/** 已启用 Agent 的图标叠放，当前选中的在最前；点按进入 Agent 管理。 */
+function AgentCluster({ current }: { current: string }) {
+  const agents = useStore((s) => s.agents);
+  const ids = [...new Set([current, ...agents.filter((a) => a.enabled).map((a) => a.id)])].filter(Boolean);
+  if (!ids.length) return null;
+  return (
+    <>
+      <button type="button" className="nt-agents" title="管理 Agent" aria-label={`管理 Agent，已启用 ${ids.length} 个`} onClick={() => actions.go({ kind: "settings", pane: "engine" })}>
+        {ids.slice(0, 3).map((id, i) => <span key={id} className={"a" + i}><AgentMark engine={id} /></span>)}
+        {ids.length > 3 && <span className="nt-more">+{ids.length - 3}</span>}
+      </button>
+      <span className="nt-cap">Agent</span>
+    </>
   );
 }
