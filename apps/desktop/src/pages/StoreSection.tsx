@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, errText, onHubEvent, timeAgo, type HubProject, type StoreItem, type StoreManifest, type StoreFile, type StoreVersion } from "../api";
+import { api, errText, onHubEvent, timeAgo, type HubProject, type StoreItem, type StoreManifest, type StoreFile, type StoreInspection, type StoreScanReport, type StoreVersion } from "../api";
 import { toast, toastError } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
@@ -72,6 +72,30 @@ function FileList({ manifest, files }: { manifest: StoreManifest; files: StoreFi
   );
 }
 
+const isBlocked = (report: StoreScanReport) => report.findings.some((finding) => finding.severity === "block");
+
+function ScanResult({ report }: { report: StoreScanReport }) {
+  const blocked = isBlocked(report);
+  return (
+    <section aria-label="安全扫描结果" className="field">
+      <strong>{blocked ? "安全扫描已拦截" : report.findings.length ? "安全扫描有警告" : "安全扫描未发现风险"}</strong>
+      {report.findings.length > 0 && (
+        <ul>
+          {report.findings.map(({ severity, location, code, message }) => (
+            <li key={`${location}/${code}`}>{severity === "block" ? "拦截" : "警告"} · {location} · {message}</li>
+          ))}
+        </ul>
+      )}
+      {blocked && <span className="muted small">请返回修改，重新扫描后再发布。</span>}
+    </section>
+  );
+}
+
+type PublishInput = { agents: string[]; files: StoreFile[] } & (
+  { changelog: string } |
+  { name: string; summary: string; kind: string; project_id: string | null; slug: string | null; forked_from: string | null }
+);
+
 type Draft = { mode: "new" } | { mode: "version" | "fork"; item: StoreItem; files: StoreFile[]; agents: string[] };
 
 function PublishDialog({ spaceId, projects, draft, onClose, onDone }: {
@@ -89,7 +113,8 @@ function PublishDialog({ spaceId, projects, draft, onClose, onDone }: {
   const [changelog, setChangelog] = useState("");
   const [body, setBody] = useState(base?.item.kind === "rule" ? decodeText(base.files[0]?.content ?? "") ?? "" : "");
   const [skill, setSkill] = useState<StoreFile[]>(base?.item.kind === "skill" ? base.files : []);
-  const [preview, setPreview] = useState<{ manifest: StoreManifest; files: StoreFile[] } | null>(null);
+  const [preview, setPreview] = useState<(StoreInspection & { input: PublishInput }) | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -114,42 +139,67 @@ function PublishDialog({ spaceId, projects, draft, onClose, onDone }: {
     }
   });
   const check = () => run(async () => {
-    const list = files();
-    setPreview({ manifest: await api.storeCheck(kind, agents, list), files: list });
-  });
-  const publish = () => run(async () => {
-    const pack = { agents, files: preview!.files };
-    if (update) {
-      const r = await api.hub("POST", `/api/store/items/${base!.item.id}/versions`, { ...pack, changelog }, spaceId);
-      toast("已发布新版本", `${base!.item.name} 第 ${r.version} 版`, "success");
-      return onDone(base!.item.id);
-    }
-    const r = await api.hub("POST", "/api/store/items", {
-      ...pack, kind, name, summary, project_id: scope === "general" ? null : scope,
+    const pack = { agents, files: files() };
+    const input: PublishInput = update ? { ...pack, changelog } : {
+      ...pack, kind, name: name.trim(), summary, project_id: scope === "general" ? null : scope,
       slug: kind === "skill" ? slug.trim() : null, forked_from: base?.item.id ?? null,
-    }, spaceId);
-    toast("已上架", name.trim(), "success");
-    onDone(r.item.id);
+    };
+    const metadata = "changelog" in input
+      ? { changelog: input.changelog }
+      : { name: input.name, summary: input.summary, slug: input.slug ?? "" };
+    const inspection = await api.storeCheck(kind, agents, pack.files, metadata);
+    setConfirmed(false);
+    setPreview({ ...inspection, input });
   });
+  const blocked = preview && isBlocked(preview.report);
+  const publish = () => {
+    if (!preview || blocked || (preview.report.warning_digest && !confirmed) || busy) return;
+    void run(async () => {
+      const body = {
+        ...preview.input,
+        ...(preview.report.warning_digest && { warning_digest: preview.report.warning_digest }),
+      };
+      if (update) {
+        const r = await api.hub("POST", `/api/store/items/${base!.item.id}/versions`, body, spaceId);
+        toast("已发布新版本", `${base!.item.name} 第 ${r.version} 版`, "success");
+        return onDone(base!.item.id);
+      }
+      const r = await api.hub("POST", "/api/store/items", body, spaceId);
+      toast("已上架", r.item.name, "success");
+      onDone(r.item.id);
+    });
+  };
   const title = update ? `发布新版本 · ${base!.item.name}` : draft.mode === "fork" ? `另存为新条目 · 来自 ${base!.item.author_name}` : "上架到共享中心";
-  const scopeText = scope === "general" ? "全团队可见" : `仅「${mine.find((p) => p.id === scope)?.name}」成员可见`;
+  const visibility = preview && "project_id" in preview.input ? preview.input.project_id : null;
+  const scopeText = visibility ? `仅「${mine.find((p) => p.id === visibility)?.name}」成员可见` : "全团队可见";
   return (
-    <Dialog title={title} wide onClose={onClose} actions={preview ? (
+    <Dialog title={title} wide onClose={() => { if (!busy) onClose(); }} actions={preview ? (
       <>
         <button className="btn" disabled={busy} onClick={() => setPreview(null)}>返回修改</button>
-        <button className="btn primary" disabled={busy} onClick={publish}>确认发布</button>
+        <button className="btn primary" disabled={busy || !!blocked || (!!preview.report.warning_digest && !confirmed)} onClick={publish}>确认发布</button>
       </>
     ) : (
       <>
-        <button className="btn" onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={!ready || busy} onClick={check}>预览</button>
+        <button className="btn" disabled={busy} onClick={onClose}>取消</button>
+        <button className="btn primary" disabled={!ready || busy} onClick={check}>{busy ? "处理中…" : "预览"}</button>
       </>
     )}>
       {error && <div className="banner warn" role="alert"><Icon name="alert" /><span className="banner-t">{error}</span></div>}
       {preview ? (
         <>
-          <p>{update ? "发布后内容不能修改，已安装的成员会看到更新提示。" : `「${name.trim()}」发布后${scopeText}，范围不能再改。`}适用 {agentNames(preview.manifest.agents)}。</p>
-          <FileList manifest={preview.manifest} files={preview.files} />
+          <ScanResult report={preview.report} />
+          {!blocked && (
+            <>
+              <p>{"name" in preview.input ? `「${preview.input.name}」发布后${scopeText}，范围不能再改。` : "发布后内容不能修改。"}适用 {agentNames(preview.manifest.agents)}。</p>
+              <FileList manifest={preview.manifest} files={preview.input.files} />
+              {preview.report.warning_digest && (
+                <label className="small">
+                  <input type="checkbox" checked={confirmed} disabled={busy} onChange={(e) => setConfirmed(e.target.checked)} />
+                  我已阅读安全警告，确认继续发布
+                </label>
+              )}
+            </>
+          )}
         </>
       ) : (
         <>
@@ -200,13 +250,46 @@ function PublishDialog({ spaceId, projects, draft, onClose, onDone }: {
 function EditDialog({ spaceId, item, onClose, onDone }: { spaceId: string; item: StoreItem; onClose: () => void; onDone: () => void }) {
   const [name, setName] = useState(item.name);
   const [summary, setSummary] = useState(item.summary);
-  const save = () => api.hub("PUT", `/api/store/items/${item.id}`, { name, summary }, spaceId).then(onDone, (e) => toastError(e, "保存失败"));
+  const [report, setReport] = useState<StoreScanReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setBusy(true);
+    try {
+      const metadata = { name, summary };
+      const checked = await api.storeCheckMetadata(metadata);
+      setReport(checked);
+      if (isBlocked(checked)) return;
+      if (checked.warning_digest && !await confirmDialog("确认保存", <ScanResult report={checked} />, { okText: "确认并保存" })) return;
+      await api.hub("PUT", `/api/store/items/${item.id}`, {
+        ...metadata, ...(checked.warning_digest && { warning_digest: checked.warning_digest }),
+      }, spaceId);
+      onDone();
+    } catch (e) {
+      toastError(e, "保存失败");
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <Dialog title="修改名称与说明" onClose={onClose} actions={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!name.trim()} onClick={save}>保存</button></>}>
-      <label className="field"><span>名称</span><input className="input block" maxLength={64} value={name} onChange={(e) => setName(e.target.value)} /></label>
-      <label className="field"><span>一句话说明</span><input className="input block" maxLength={200} value={summary} onChange={(e) => setSummary(e.target.value)} /></label>
+    <Dialog title="修改名称与说明" onClose={() => { if (!busy) onClose(); }} actions={<><button className="btn" disabled={busy} onClick={onClose}>取消</button><button className="btn primary" disabled={!name.trim() || busy} onClick={save}>保存</button></>}>
+      <label className="field"><span>名称</span><input className="input block" disabled={busy} maxLength={64} value={name} onChange={(e) => { setName(e.target.value); setReport(null); }} /></label>
+      <label className="field"><span>一句话说明</span><input className="input block" disabled={busy} maxLength={200} value={summary} onChange={(e) => { setSummary(e.target.value); setReport(null); }} /></label>
+      {report && <ScanResult report={report} />}
     </Dialog>
   );
+}
+
+async function restoreListing(spaceId: string, id: string, action: "restore" | "relist"): Promise<boolean> {
+  const path = `/api/store/items/${id}/status`;
+  const { report }: { report: StoreScanReport } = await api.hub("POST", `${path}/scan`, { action }, spaceId);
+  const blocked = isBlocked(report);
+  if (blocked || report.warning_digest) {
+    const ok = await confirmDialog(blocked ? "无法上架" : "确认上架", <ScanResult report={report} />,
+      { okText: blocked ? "关闭" : "确认并上架" });
+    if (blocked || !ok) return false;
+  }
+  await api.hub("POST", path, { action, ...(report.warning_digest && { warning_digest: report.warning_digest }) }, spaceId);
+  return true;
 }
 
 /** 填写下架理由并提交；取消或留空则不执行。 */
@@ -260,10 +343,10 @@ function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
           it.can_moderate && listed && { icon: "spark", label: it.recommended ? "取消推荐" : "推荐", onClick: () => act(() => api.hub("POST", `/api/store/items/${id}/recommend`, { on: !it.recommended }, spaceId), it.recommended ? "已取消推荐" : "已推荐") },
           it.can_edit && { icon: "pencil", label: "修改名称与说明…", onClick: () => setEditing(true) },
           it.can_edit && listed && { icon: "archive", label: "撤回…", onClick: () => act(async () => (await confirmDialog(`撤回「${it.name}」`, <p>撤回后其他人不再看到，你可以随时重新上架。已安装的内容不受影响。</p>, { okText: "撤回" })) && status("withdraw"), "已撤回") },
-          it.can_edit && it.status === "withdrawn" && { icon: "arrowUp", label: "重新上架", onClick: () => act(() => status("relist"), "已重新上架") },
+          it.can_edit && it.status === "withdrawn" && { icon: "arrowUp", label: "重新上架", onClick: () => act(() => restoreListing(spaceId, id, "relist"), "已重新上架") },
           it.can_moderate && listed && { icon: "stop", label: "下架…", onClick: () => act(() => takeDown(spaceId, it, false)) },
           it.can_moderate && !it.security && { icon: "alert", label: "标记安全问题…", onClick: () => act(() => takeDown(spaceId, it, true)) },
-          it.can_moderate && it.status === "removed" && { icon: "arrowUp", label: "恢复上架", onClick: () => act(() => status("restore"), "已恢复上架") },
+          it.can_moderate && it.status === "removed" && { icon: "arrowUp", label: "恢复上架", onClick: () => act(() => restoreListing(spaceId, id, "restore"), "已恢复上架") },
         ]} />
         <div className="spacer" />
         <button className="btn" disabled={!current} onClick={() => draft("fork")}>另存为新条目</button>
@@ -305,7 +388,7 @@ function ModerationDialog({ spaceId, onClose }: { spaceId: string; onClose: () =
             <div key={i.id} className="contact">
               <div className="contact-t"><div className="contact-name"><b>{i.name}</b>{i.status === "removed" && <span className="pill team-pill-danger">{i.security ? "安全问题" : "已下架"}</span>}</div><span className="muted small">{i.author_name}</span></div>
               {i.status === "removed"
-                ? <button className="link small" onClick={() => act(() => api.hub("POST", `/api/store/items/${i.id}/status`, { action: "restore" }, spaceId))}>恢复</button>
+                ? <button className="link small" onClick={() => act(() => restoreListing(spaceId, i.id, "restore"))}>恢复</button>
                 : <><button className="link small" onClick={() => act(() => takeDown(spaceId, i, false))}>下架</button><button className="link small danger" onClick={() => act(() => takeDown(spaceId, i, true))}>标记安全问题</button></>}
             </div>
           ))}

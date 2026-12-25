@@ -83,7 +83,7 @@ test("程序具备共享中心但读取失败时显示真实原因，不误报�
 });
 
 test("上架须选范围并预览后才提交，只列已加入的项目", async () => {
-  const check = vi.spyOn(api, "storeCheck").mockResolvedValue(manifest);
+  const check = vi.spyOn(api, "storeCheck").mockResolvedValue({ manifest, report: { findings: [], warning_digest: null } });
   await mount();
   await click("上架");
   await type(document.querySelector<HTMLInputElement>(".dialog input")!, "新规则");
@@ -111,6 +111,36 @@ test("本机校验失败时内容不会发往 Hub", async () => {
   await click("预览");
   expect(document.querySelector("[role=alert]")!.textContent).toContain("敏感信息");
   expect(hub().mock.calls.some(([m]) => m === "POST")).toBe(false);
+});
+
+test.each(["block", "warning"] as const)("预览展示 %s，只有明确确认的警告可发布", async (severity) => {
+  const warning_digest = severity === "warning" ? "this-draft" : null;
+  vi.spyOn(api, "storeCheck").mockResolvedValue({
+    manifest, report: { findings: [{ severity, code: "example", location: "文件 1 的内容", message: "风险类型" }], warning_digest },
+  });
+  await mount();
+  await click("上架");
+  await type(document.querySelector<HTMLInputElement>(".dialog input")!, "规则");
+  await type(document.querySelector<HTMLTextAreaElement>(".dialog textarea")!, "正文");
+  await click("请选择范围");
+  await click("通用");
+  await click("预览");
+  expect(document.querySelector("[aria-label=安全扫描结果]")!.textContent).toContain("风险类型");
+  expect(button("确认发布")!.disabled).toBe(true);
+  await click("确认发布");
+  expect(hub().mock.calls.some(([m]) => m === "POST")).toBe(false);
+  if (severity === "warning") {
+    await act(async () => document.querySelector<HTMLInputElement>(".dialog input[type=checkbox]")!.click());
+    expect(button("确认发布")!.disabled).toBe(false);
+    await click("返回修改");
+    await click("预览");
+    expect(button("确认发布")!.disabled).toBe(true);
+    await act(async () => document.querySelector<HTMLInputElement>(".dialog input[type=checkbox]")!.click());
+    await click("确认发布");
+    expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ warning_digest }), "a");
+  } else {
+    expect(document.querySelector(".dialog .out")).toBeNull();
+  }
 });
 
 test("普通成员无管理操作；管理侧下架须填理由", async () => {

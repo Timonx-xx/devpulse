@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use devpulse_core::store_pkg::{self, MAX_FILE, MAX_FILES, MAX_TOTAL, Manifest, PkgFile, SKILL_FILE};
+use devpulse_core::store_pkg::{self, MAX_FILE, MAX_FILES, MAX_TOTAL, PkgFile, SKILL_FILE};
+use devpulse_core::store_scan::{self, Inspection, Metadata, ScanReport};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -11,12 +12,17 @@ pub struct SkillDir {
     files: Vec<PkgFile>,
 }
 
-/// 上架前的本机校验，返回将发布的清单。
+/// 本机校验与扫描，返回发布预览。命中的原文不会进入报告。
 #[tauri::command]
-pub async fn store_check(kind: String, agents: Vec<String>, files: Vec<PkgFile>) -> Result<Manifest, String> {
-    tauri::async_runtime::spawn_blocking(move || store_pkg::build(&kind, &agents, &files).map(|x| x.0))
+pub async fn store_check(kind: String, agents: Vec<String>, files: Vec<PkgFile>, metadata: Metadata) -> Result<Inspection, String> {
+    tauri::async_runtime::spawn_blocking(move || store_scan::inspect(&kind, &agents, &files, &metadata).map(|x| x.0))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn store_check_metadata(metadata: Metadata) -> ScanReport {
+    store_scan::scan(&metadata, None)
 }
 
 #[tauri::command]

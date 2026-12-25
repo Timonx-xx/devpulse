@@ -478,6 +478,12 @@ export interface StoreItem {
 }
 export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number }
 export interface StoreManifest { agents: string[]; files: { path: string; script: boolean; sha256: string; size: number }[]; format: number; kind: string }
+export interface StoreScanMetadata { name?: string; summary?: string; slug?: string; changelog?: string }
+export interface StoreScanReport {
+  findings: { severity: "block" | "warning"; code: string; location: string; message: string }[];
+  warning_digest: string | null;
+}
+export interface StoreInspection { manifest: StoreManifest; report: StoreScanReport }
 /** `content` 为 Base64 */
 export interface StoreFile { path: string; content: string; exec?: boolean; script?: boolean }
 export type JobStatus = "running" | "completed" | "failed" | "stopped";
@@ -2074,7 +2080,9 @@ export const api = {
   hubFeishuOAuthCancel: () => invoke<void>("hub_feishu_oauth_cancel"),
   hub: <T = any>(method: string, path: string, body?: unknown, spaceId?: string | null) =>
     invoke<T>("hub_request", { method, path, body, spaceId: spaceId ?? null }),
-  storeCheck: (kind: string, agents: string[], files: StoreFile[]) => invoke<StoreManifest>("store_check", { kind, agents, files }),
+  storeCheck: (kind: string, agents: string[], files: StoreFile[], metadata: StoreScanMetadata) =>
+    invoke<StoreInspection>("store_check", { kind, agents, files, metadata }),
+  storeCheckMetadata: (metadata: StoreScanMetadata) => invoke<StoreScanReport>("store_check_metadata", { metadata }),
   storeReadSkill: (dir: string) => invoke<{ name: string; files: StoreFile[] }>("store_read_skill", { dir }),
   capsuleCollectContext: (target: string) => invoke<CapsuleContext>("capsule_collect_context", { target }),
   capsulePrepareRestore: (req: {

@@ -3486,6 +3486,7 @@ pub fn run() {
             hub_feishu_oauth_cancel,
             hub_request,
             store_pkg::store_check,
+            store_pkg::store_check_metadata,
             store_pkg::store_read_skill,
             hub::outbox::capsule_queue,
             capsule_collect_context,
