@@ -1755,6 +1755,8 @@ export const api = {
   codexQuota: () => invoke<Quota>("codex_quota"),
   agentQuotas: () => invoke<AgentQuotaCard[]>("agent_quotas"),
   agentsList: () => invoke<AgentConfig[]>("agents_list"),
+  agentSetupCommand: (agentId: string, action: "install" | "login") => invoke<string | null>("agent_setup_command", { agentId, action }),
+  agentSetupRun: (agentId: string, action: "install" | "login") => invoke<void>("agent_setup_run", { agentId, action }),
   agentsScan: (forceRefresh = false) => invoke<AgentDiscovery[]>("agents_scan", { forceRefresh }),
   agentProfileInspect: (agentId: string, projectId?: string | null, forceRefresh = false) =>
     invoke<AgentNativeProfile>("agent_profile_inspect", {

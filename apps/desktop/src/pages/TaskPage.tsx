@@ -9,7 +9,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
 import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
-import { actions, activeTeamOf, liveOf, toast, toastError, useStore } from "../store";
+import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
 import { HumanErrorCard } from "../components/PilotChecklist";
 import { humanizePilotError } from "../pilot";
@@ -370,6 +370,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             {!foreign && detail.turns.map((t, idx) => (
               <TurnView
                 key={t.id}
+                agentId={session.engine}
                 turn={t}
                 items={detail.items.filter((i) => i.turn_id === t.id)}
                 pending={pending}
@@ -594,7 +595,13 @@ function groupSummary(items: TurnItem[]): string {
   return parts.join("、");
 }
 
+function dispatchFailure(message: string, agentId: string) {
+  const agent = getState().discoveredAgents.find((a) => a.id === agentId);
+  return humanizePilotError(message, "dispatch", { agentName: agent?.name ?? agentId, installHint: agent?.install_hint, loginHint: agent?.login_hint });
+}
+
 function TurnView({
+  agentId,
   turn,
   items,
   pending,
@@ -613,6 +620,7 @@ function TurnView({
   usage,
 }: {
   usage?: TurnUsage;
+  agentId: string;
   turn: Turn;
   items: TurnItem[];
   pending: Set<string>;
@@ -720,7 +728,8 @@ function TurnView({
       {turn.status === "failed" && turn.failure_message && (
         <div className="pilot-inline-err">
           <HumanErrorCard
-            hint={humanizePilotError(turn.failure_message, "dispatch")}
+            agentId={agentId}
+            hint={dispatchFailure(turn.failure_message, agentId)}
             stage="dispatch"
             compact
             onAction={(kind) => {

@@ -1,3 +1,4 @@
+import { AgentSetup } from "../components/AgentSetup";
 import { AgentMark } from "../components/AgentMark";
 import { useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -410,10 +411,12 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                     </div>
                   </>
                 ) : (
-                  <div className="agent-card-meta">
-                    <span className="bad">安装：{item.install_hint} · 登录：{item.login_hint}</span>
-                  </div>
+                  <span className="muted small">未检测到命令行工具，可安装后重新检测或在配置中指定路径。</span>
                 )}
+                {!item.found && <AgentSetup key={item.id + "-install"} agentId={item.id} action="install" hint={item.install_hint}
+                  onRefresh={async () => { await probeOne(item.id); void actions.checkAgentVersions(true); }} />}
+                <AgentSetup key={item.id + "-login"} agentId={item.id} action="login" hint={item.login_hint}
+                  onRefresh={() => probeOne(item.id)} />
               </div>}
             </div>
           );

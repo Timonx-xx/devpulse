@@ -1,3 +1,4 @@
+import { AgentSetup } from "./AgentSetup";
 import { useState } from "react";
 import {
   type HumanErrorHint,
@@ -10,12 +11,14 @@ import { openFeedbackDialog } from "./FeedbackDialog";
 import { Icon } from "./Icon";
 
 export function HumanErrorCard({
+  agentId,
   hint,
   stage,
   compact = false,
   onAction,
   onDismiss,
 }: {
+  agentId?: string;
   hint: HumanErrorHint;
   stage: PilotStage;
   compact?: boolean;
@@ -67,7 +70,13 @@ export function HumanErrorCard({
           ))}
         </ol>
       )}
-      {hint.command && (
+      {hint.command && agentId && (hint.category === "agent_missing" || hint.category === "agent_not_logged_in") ? (
+        hint.command === "npm i -g @openai/codex && codex login" ? <>
+          <AgentSetup agentId="codex" action="install" hint="npm i -g @openai/codex" onRefresh={() => onAction?.("recheck")} />
+          <AgentSetup agentId="codex" action="login" hint="codex login" onRefresh={() => onAction?.("recheck")} />
+        </> : <AgentSetup agentId={agentId} action={hint.category === "agent_missing" ? "install" : "login"} hint={hint.command}
+          onRefresh={stage === "agent" ? () => onAction?.("recheck") : undefined} />
+      ) : hint.command && (
         <div className="pilot-cmd">
           <code>{hint.command}</code>
           <button type="button" className="btn small" onClick={copyCommand}>
@@ -117,11 +126,13 @@ export function HumanErrorCard({
 }
 
 export function PilotChecklist({
+  agentId,
   funnel,
   busy,
   onAction,
   onDismiss,
 }: {
+  agentId?: string;
   funnel: PilotFunnelState;
   busy?: boolean;
   onAction: (kind: PilotActionKind) => void;
@@ -219,6 +230,7 @@ export function PilotChecklist({
 
       {activeHintStep?.hint && (
         <HumanErrorCard
+          agentId={agentId}
           hint={activeHintStep.hint}
           stage={
             activeHintStep.id === "git"

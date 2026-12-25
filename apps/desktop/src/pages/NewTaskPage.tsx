@@ -1,3 +1,4 @@
+import { AgentSetup } from "../components/AgentSetup";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -552,6 +553,7 @@ export function NewTaskPage({
       <div className="nt-dock">
         {showPilotChecklist && (
           <PilotChecklist
+            agentId={agentId}
             funnel={funnel}
             busy={envChecking || agentsScanning || agentProbing}
             onAction={handlePilotAction}
@@ -560,6 +562,7 @@ export function NewTaskPage({
         )}
         {lastFailure && lastFailureHint && (!showPilotChecklist || funnel.firstTaskSucceeded) && (
           <HumanErrorCard
+            agentId={agentId}
             hint={lastFailureHint}
             stage={lastFailure.stage}
             onAction={handlePilotAction}
@@ -576,7 +579,8 @@ export function NewTaskPage({
         {!showPilotChecklist && agentHint && !otherMissing && (
           <div className={"banner " + (probeState === "unavailable" ? "info" : "warn")}>
             <Icon name="alert" />
-            <span className="banner-t" title={agentHint.raw}>{agentHint.title}{agentHint.command ? <>，请在终端运行 <code>{agentHint.command}</code></> : `。${agentHint.summary}`}</span>
+            <span className="banner-t" title={agentHint.raw}>{agentHint.title}{!agentHint.command && `。${agentHint.summary}`}</span>
+            {agentHint.command && <AgentSetup agentId={agentId} action={agentHint.category === "agent_missing" ? "install" : "login"} hint={agentHint.command} onRefresh={recheckPilot} />}
             <button className="btn small" onClick={recheckPilot}>重新检测</button>
             <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>管理 Agent</button>
           </div>
@@ -584,7 +588,8 @@ export function NewTaskPage({
         {!showPilotChecklist && otherMissing && (
           <div className="banner warn">
             <Icon name="alert" />
-            <span className="banner-t">未找到 {activeName}（{activeDisc!.install_hint}），请在设置中指定路径或切换 Agent。</span>
+            <span className="banner-t">未找到 {activeName}，也可在设置中指定路径或切换 Agent。</span>
+            <AgentSetup agentId={agentId} action="install" hint={activeDisc!.install_hint} onRefresh={recheckPilot} />
             <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>去设置</button>
           </div>
         )}

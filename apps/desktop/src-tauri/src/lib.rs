@@ -281,6 +281,16 @@ fn agents_list(st: State<'_, AppState>) -> Vec<agents::AgentConfig> {
 }
 
 #[tauri::command]
+fn agent_setup_command(agent_id: String, action: agents::setup::Action) -> Option<&'static str> {
+    agents::setup::command(&agent_id, action)
+}
+
+#[tauri::command]
+async fn agent_setup_run(agent_id: String, action: agents::setup::Action) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || agents::setup::run(&agent_id, action)).await.map_err(err)?
+}
+
+#[tauri::command]
 async fn agents_scan(st: State<'_, AppState>, force_refresh: Option<bool>) -> CmdResult<Vec<agents::AgentDiscovery>> {
     Ok(st.engine.agents_scan_cached(force_refresh.unwrap_or(false)).await)
 }
@@ -3359,6 +3369,8 @@ pub fn run() {
             storage_set_exec_dir,
             codex_probe,
             agents_list,
+            agent_setup_command,
+            agent_setup_run,
             agents_scan,
             agent_profile_inspect,
             agent_rule_preview,

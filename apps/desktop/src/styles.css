@@ -1985,3 +1985,6 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .banner.warn, .banner.info, .banner.small, .route-banner { padding: 6px 10px; gap: 7px; font-size: 13px; line-height: 1.45; flex-wrap: wrap; }
 .banner.warn.set-banner, .banner.feishu-banner, .banner.kb-stale { margin-bottom: 8px; }
 .nt-dock > .banner, .nt-dock > .inline-advice { margin: 4px 0; }
+.agent-setup { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; flex: 1 1 100%; min-width: 0; font-size: 12px; margin: 4px 0; }
+.agent-setup code, .agent-setup-preview { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; background: var(--code); padding: 5px 8px; border-radius: var(--r-sm); }
+.agent-setup code { flex: 1 1 160px; min-width: 0; }
