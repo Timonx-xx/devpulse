@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_core::sanitize::detect_secret_reason;
 use devpulse_core::store_pkg::{self, Manifest, PkgFile};
-use devpulse_core::store_scan::{self, Inspection, Metadata, ScanReport, Severity};
+use devpulse_core::store_scan::{self, Finding, Inspection, Metadata, ScanReport, Severity};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -473,7 +473,16 @@ fn change_status(hub: Hub, headers: HeaderMap, id: String, req: StatusReq, scan_
         return Err(bad(&format!("理由疑似包含敏感信息（{secret}）")));
     }
     if status == "listed" {
-        let report = scan_stored_version(&tx, &item)?;
+        let mut report = scan_stored_version(&tx, &item)?;
+        // 项目外管理员可处理上架状态，不能由扫描结果反推专属文件或字段。
+        if !report.findings.is_empty() && !item.in_scope(&tx, &user)? {
+            let (severity, message) = if report.blocked() {
+                (Severity::Block, "项目专属条目命中拦截规则，请联系作者处理")
+            } else {
+                (Severity::Warning, "项目专属条目存在安全警告")
+            };
+            report.findings = vec![Finding { severity, code: "project_item", location: "条目".into(), message }];
+        }
         if scan_only {
             return Ok(Json(json!({"report": report})));
         }
@@ -709,6 +718,22 @@ mod tests {
         assert_eq!(find(&h.db(), &id).unwrap().status, "withdrawn");
         change(false, preview["warning_digest"].as_str().map(str::to_owned)).unwrap();
         assert_eq!(find(&h.db(), &id).unwrap().status, "listed");
+    }
+
+    #[tokio::test]
+    async fn project_restore_scan_hides_finding_details_from_remote_admin() {
+        let (h, [boss, _, bob, _]) = setup();
+        let body = "8.8.8.8";
+        let files = serde_json::from_value::<Vec<PkgFile>>(rule(body)).unwrap();
+        let meta = Metadata { name: "内部规则".into(), ..Metadata::default() };
+        let digest = store_scan::inspect("rule", &["codex".into()], &files, &meta).unwrap().0.report.warning_digest;
+        let req = json!({"kind":"rule","project_id":"p1","name":meta.name,"agents":["codex"],"files":files,"warning_digest":digest});
+        let id = create(State(h.clone()), bob.clone(), Json(serde_json::from_value(req).unwrap())).await.unwrap()
+            .0["item"]["id"].as_str().unwrap().to_owned();
+        status(&h, &boss, &id, "remove", "理由").await.unwrap();
+        let preview = |who: HeaderMap| change_status(h.clone(), who, id.clone(),
+            StatusReq { action: "restore".into(), reason: String::new(), warning_digest: None }, true).unwrap().0;
+        assert_eq!(preview(boss)["report"]["findings"][0]["code"], "project_item");
     }
 
     #[tokio::test]
