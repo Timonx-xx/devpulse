@@ -2266,6 +2266,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/store/items/{id}/versions", post(store::publish).layer(DefaultBodyLimit::max(store::BODY_LIMIT)))
         .route("/api/store/items/{id}/versions/{v}", get(store::get_version))
         .route("/api/store/items/{id}/status", post(store::set_status))
+        .route("/api/store/items/{id}/status/scan", post(store::scan_status))
         .route("/api/store/items/{id}/recommend", post(store::recommend))
         .route("/api/store/moderation", get(store::moderation))
         .route("/api/projects", get(projects::list_projects).post(projects::create_project))
