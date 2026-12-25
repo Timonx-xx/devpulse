@@ -613,7 +613,7 @@ impl Engine {
     }
 
     /// 为新任务取执行区目录；单独指定的磁盘未连接时明确报错，不在别处悄悄新建。
-    fn new_exec_dir(&self) -> Result<PathBuf> {
+    pub(crate) fn new_exec_dir(&self) -> Result<PathBuf> {
         let dir = self.exec_dir();
         if dir != self.data_dir() && !dir.is_dir() {
             return Err(EngineError::Invalid(format!(
@@ -7300,6 +7300,16 @@ for line in sys.stdin:
         r.unwrap();
         assert_eq!(cwd(&old), data.join("scratch").join(&old), "存量任务不搬动");
         assert_eq!(cwd(&new), work.join("scratch").join(&new));
+
+        // 从旧位置分叉出的新任务也落在当前执行区
+        {
+            let mut st = lock(&store);
+            let sid = st.current_session(&old).unwrap().id;
+            let t = st.start_turn(&sid, TurnIntent::Start, "你好").unwrap();
+            st.finish_turn(&t.id, TurnStatus::Completed, None).unwrap();
+        }
+        let fork = engine.fork_task(&old).await.unwrap().task.id;
+        assert_eq!(cwd(&fork), work.join("scratch").join(&fork));
 
         // 转正留在原执行区；删除存量临时会话仍能清掉旧位置的目录
         engine.promote_scratch(&new, None).await.unwrap();

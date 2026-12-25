@@ -76,9 +76,12 @@ impl Engine {
         };
         let titles: Vec<String> = store.list_tasks()?.into_iter().map(|t| t.title).collect();
         drop(store);
-        // 由临时会话转正而来：文件在 DevPulse 数据目录下，不在项目仓库里
+        // 由临时会话转正而来：文件在 DevPulse 数据目录或执行区下，不在项目仓库里
         let promoted = matches!(session.workspace_mode, WorkspaceMode::InPlace | WorkspaceMode::ScratchDir)
-            && cwd.as_deref().is_some_and(|c| c.starts_with(self.data_dir()) && Some(c) != project_path.as_deref());
+            && cwd.as_deref().is_some_and(|c| {
+                let own = c.starts_with(self.data_dir()) || self.exec_roots().iter().any(|r| c.starts_with(r.join("tasks")));
+                own && Some(c) != project_path.as_deref()
+            });
 
         let base = if scratch {
             Base::Copy { from: cwd, kind: "scratch" }
@@ -125,7 +128,7 @@ impl Engine {
         match base {
             Base::Commit(commit) => self.prepare_workspace(&target.task, session, Some(&commit))?,
             Base::Copy { from: Some(from), kind } if from.is_dir() => {
-                let dir = self.data_dir().join(kind).join(id);
+                let dir = self.new_exec_dir()?.join(kind).join(id);
                 if let Err(e) = storage::copy_dir(&from, &dir) {
                     let _ = std::fs::remove_dir_all(&dir);
                     return Err(EngineError::Invalid(e));
