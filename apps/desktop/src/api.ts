@@ -478,6 +478,9 @@ export interface StoreItem {
 }
 export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number }
 export interface StoreManifest { agents: string[]; files: { path: string; script: boolean; sha256: string; size: number }[]; format: number; kind: string }
+export interface StoreImportedMcp {
+  name: string; transport: "stdio" | "http"; command: string | null; args: string[]; url: string | null; env_keys: string[];
+}
 export interface StoreScanMetadata { name?: string; summary?: string; slug?: string; changelog?: string }
 export interface StoreScanReport {
   findings: { severity: "block" | "warning"; code: string; location: string; message: string }[];
@@ -2083,6 +2086,7 @@ export const api = {
   storeCheck: (kind: string, agents: string[], files: StoreFile[], metadata: StoreScanMetadata) =>
     invoke<StoreInspection>("store_check", { kind, agents, files, metadata }),
   storeCheckMetadata: (metadata: StoreScanMetadata) => invoke<StoreScanReport>("store_check_metadata", { metadata }),
+  storeReadMcp: (path: string) => invoke<StoreImportedMcp[]>("store_read_mcp", { path }),
   storeReadSkill: (dir: string) => invoke<{ name: string; files: StoreFile[] }>("store_read_skill", { dir }),
   capsuleCollectContext: (target: string) => invoke<CapsuleContext>("capsule_collect_context", { target }),
   capsulePrepareRestore: (req: {

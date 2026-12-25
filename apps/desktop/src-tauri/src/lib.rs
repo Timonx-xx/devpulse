@@ -13,6 +13,7 @@ mod kb_cache;
 mod notify;
 mod pds;
 mod requirements;
+mod store_mcp_import;
 mod store_pkg;
 mod sync;
 mod updater;
@@ -3485,6 +3486,7 @@ pub fn run() {
             hub_feishu_oauth_complete,
             hub_feishu_oauth_cancel,
             hub_request,
+            store_mcp_import::store_read_mcp,
             store_pkg::store_check,
             store_pkg::store_check_metadata,
             store_pkg::store_read_skill,
