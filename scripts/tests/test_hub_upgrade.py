@@ -1,0 +1,140 @@
+"""Hub 更新脚本测试：用本地临时仓库和假的 docker / curl，不碰真实容器与外网。
+
+运行：python3 scripts/tests/test_hub_upgrade.py
+"""
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[2] / "deploy/hub/devpulse-upgrade.sh"
+
+
+class HubUpgradeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        self.src, self.dep = self.root / "src", self.root / "deploy"
+        self.git(self.root, "init", "-q", "-b", "v2-rust", str(self.src))
+        self.commit("one")
+        # 旧部署：只克隆了后来被删除的旧分支
+        self.git(self.root, "clone", "-q", "--single-branch", "-b", "v2-rust", str(self.src), str(self.dep))
+        self.git(self.src, "branch", "-m", "v2-rust", "main")
+        self.conf = self.root / "upgrade.conf"
+        self.write_conf("main")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.stub("docker", f'echo "$@" >> "{self.root}/docker.log"')
+        self.stub("curl", """echo '{"initialized":true,"ok":true}'""")
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, text):
+        (self.src / "file.txt").write_text(text)
+        self.git(self.src, "add", ".")
+        self.git(self.src, "commit", "-q", "-m", text)
+
+    def stub(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def write_conf(self, branch):
+        self.conf.write_text(
+            f"# 注释\nDEPLOY_DIR={self.dep}\nBRANCH={branch}\nLOG_FILE={self.root}/up.log\n"
+            f"STATE_DIR={self.root}/state\nHEALTH_TRIES=1\n")
+
+    def run_cmd(self, cmd):
+        env = {**self.env, "PATH": f"{self.bin}:{self.env['PATH']}", "DEVPULSE_UPGRADE_CONF": str(self.conf)}
+        r = subprocess.run(["bash", str(SCRIPT), cmd], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1, r.stdout + r.stderr)
+        return r.returncode, json.loads(r.stdout)
+
+    def head(self, repo):
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def test_defaults_to_main_without_branch_setting(self):
+        self.conf.write_text("".join(l for l in self.conf.read_text().splitlines(True) if not l.startswith("BRANCH")))
+        self.commit("two")
+        code, out = self.run_cmd("check")
+        self.assertEqual((code, out["status"], out["branch"]), (0, "update_available", "main"))
+        self.assertEqual(out["remote"], self.head(self.src))
+
+    def test_legacy_branch_is_migrated_with_backup(self):
+        for old in ("v2-rust", "origin/v2-rust", '"v2-rust"  # 旧分支'):
+            with self.subTest(old=old):
+                for stale in self.root.glob("upgrade.conf.bak-*"):
+                    stale.unlink()
+                self.write_conf(old)
+                before = self.conf.read_text()
+                _, out = self.run_cmd("check")
+                self.assertEqual((out["status"], out["branch"]), ("up_to_date", "main"))
+                self.assertIn("\nBRANCH=main\n", self.conf.read_text())
+                self.assertEqual([b.read_text() for b in self.root.glob("upgrade.conf.bak-*")], [before])
+                self.assertIn("改为跟踪 main", (self.root / "up.log").read_text())
+
+    def test_empty_remote_version_is_a_failure(self):
+        self.write_conf("no-such-branch")
+        code, out = self.run_cmd("check")
+        self.assertEqual((code, out["status"], out["remote"]), (1, "check_failed", ""))
+        self.assertIn("no-such-branch", out["reason"])
+
+    def test_unreachable_remote_is_a_failure_and_hides_account(self):
+        self.git(self.dep, "remote", "set-url", "origin", "ftp://demo-account@127.0.0.1:1/x.git")
+        code, out = self.run_cmd("check")
+        self.assertEqual((code, out["status"]), (1, "check_failed"))
+        self.assertIn("连接远端仓库失败", out["reason"])
+        self.assertNotIn("demo-account", json.dumps(out) + (self.root / "up.log").read_text())
+
+    def test_missing_deploy_dir_is_a_failure(self):
+        self.conf.write_text(self.conf.read_text().replace(str(self.dep), str(self.root / "nope")))
+        code, out = self.run_cmd("check")
+        self.assertEqual((code, out["status"]), (1, "check_failed"))
+
+    def test_upgrade_moves_single_branch_clone_to_main(self):
+        old = self.head(self.dep)
+        self.write_conf("v2-rust")
+        self.commit("two")
+        code, out = self.run_cmd("upgrade")
+        self.assertEqual((code, out["status"]), (0, "up_to_date"))
+        self.assertEqual(self.head(self.dep), self.head(self.src))
+        self.assertEqual(self.git(self.dep, "branch", "--show-current"), "main")
+        self.assertIn(old, self.git(self.dep, "for-each-ref", "refs/devpulse-upgrade"))
+        self.assertIn("compose up -d --build", (self.root / "docker.log").read_text())
+        self.assertEqual(self.run_cmd("check")[1]["status"], "up_to_date")
+
+    def test_failed_rebuild_or_health_never_reports_up_to_date(self):
+        self.commit("two")
+        self.stub("docker", "echo boom; exit 1")
+        code, out = self.run_cmd("upgrade")
+        self.assertEqual((code, out["status"]), (1, "upgrade_failed"))
+        self.assertEqual(self.run_cmd("check")[1]["status"], "upgrade_incomplete")
+        self.stub("docker", "exit 0")
+        self.stub("curl", "exit 7")
+        self.assertEqual(self.run_cmd("upgrade")[1]["status"], "upgrade_failed")
+        self.stub("curl", """echo '{"ok":true}'""")
+        self.assertEqual(self.run_cmd("upgrade")[1]["status"], "up_to_date")
+        self.assertEqual(self.run_cmd("check")[1]["status"], "up_to_date")
+
+    def test_local_changes_block_upgrade_untouched(self):
+        self.commit("two")
+        (self.dep / "file.txt").write_text("本地改动")
+        before = self.head(self.dep)
+        code, out = self.run_cmd("upgrade")
+        self.assertEqual((code, out["status"]), (1, "upgrade_failed"))
+        self.assertIn("本地改动", out["reason"])
+        self.assertEqual((self.head(self.dep), (self.dep / "file.txt").read_text()), (before, "本地改动"))
+
+
+if __name__ == "__main__":
+    unittest.main()

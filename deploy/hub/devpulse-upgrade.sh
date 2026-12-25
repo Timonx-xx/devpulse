@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# DevPulse Hub 更新脚本（部署模板）：供更新面板或管理员在服务器上调用。
+#
+#   devpulse-upgrade.sh check     只检查，不改动任何代码；标准输出为一行 JSON
+#   devpulse-upgrade.sh upgrade   拉取目标分支、重建容器并等待健康检查
+#
+# status 取值：
+#   up_to_date         远端版本已取到，且与本地一致、上次升级已完成
+#   update_available   远端有新版本
+#   upgrade_incomplete 代码已更新，但上次重建或健康检查没有成功
+#   check_failed       没有取到远端或本地版本，reason 写明原因（退出码 1），不得当作最新
+#   upgrade_failed     升级没有完成，reason 写明原因（退出码 1）
+#
+# 配置见 upgrade.conf.example，默认读取 /etc/devpulse-upgrade.conf。
+set -uo pipefail
+
+CONF="${DEVPULSE_UPGRADE_CONF:-/etc/devpulse-upgrade.conf}"
+DEPLOY_DIR=/opt/DevPulse
+REMOTE=origin
+BRANCH=main
+LOG_FILE=/var/log/devpulse-upgrade.log
+STATE_DIR=/var/lib/devpulse-upgrade
+HEALTH_URL=http://127.0.0.1:7878/api/health
+HEALTH_TRIES=60
+GIT_TIMEOUT=30
+
+# 已删除的旧分支：配置里写着它们时自动改为 main。
+LEGACY_BRANCHES="v2-rust"
+
+export GIT_TERMINAL_PROMPT=0
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=10}"
+
+# 去掉地址里的账号信息，日志与 JSON 都经过这里。
+redact() { sed -E 's#(://)[^/@[:space:]]*@#\1***@#g'; }
+
+log() {
+  local line
+  line="$(date '+%Y-%m-%d %H:%M:%S') $(printf '%s' "$*" | redact)"
+  { mkdir -p "$(dirname "$LOG_FILE")" && printf '%s\n' "$line" >>"$LOG_FILE"; } 2>/dev/null
+  printf '%s\n' "$line" >&2
+}
+
+# 只按 KEY=VALUE 读取，不执行配置文件。
+load_conf() {
+  [ -f "$CONF" ] || return 0
+  local key value
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    key="$(printf '%s' "$key" | tr -d '[:space:]')"
+    value="$(printf '%s' "$value" | sed -E 's/[[:space:]]+#.*$//; s/^[[:space:]"'\'']+//; s/[[:space:]"'\'']+$//')"
+    [ -n "$value" ] || continue
+    case "$key" in
+      DEPLOY_DIR) DEPLOY_DIR="$value" ;;
+      REMOTE) REMOTE="$value" ;;
+      BRANCH) BRANCH="$value" ;;
+      LOG_FILE) LOG_FILE="$value" ;;
+      STATE_DIR) STATE_DIR="$value" ;;
+      HEALTH_URL) HEALTH_URL="$value" ;;
+      HEALTH_TRIES) HEALTH_TRIES="$value" ;;
+      GIT_TIMEOUT) GIT_TIMEOUT="$value" ;;
+    esac
+  done <"$CONF"
+}
+
+migrate_branch() {
+  local old name legacy backup tmp
+  old="$BRANCH"
+  name="${old#refs/heads/}"
+  name="${name#"$REMOTE"/}"
+  BRANCH="$name"
+  for legacy in $LEGACY_BRANCHES; do
+    [ "$name" = "$legacy" ] || continue
+    BRANCH=main
+    backup="$CONF.bak-$(date +%Y%m%d%H%M%S)"
+    tmp="$CONF.tmp.$$"
+    # 先写临时文件再覆盖内容，保留原文件的属主与权限。
+    if cp -p "$CONF" "$backup" 2>/dev/null &&
+      sed -E 's/^([[:space:]]*BRANCH[[:space:]]*=).*/\1main/' "$CONF" 2>/dev/null >"$tmp" &&
+      cat "$tmp" 2>/dev/null >"$CONF"; then
+      log "旧分支 $old 已删除，配置已改为跟踪 main（原配置备份：${backup}）"
+    else
+      log "旧分支 $old 已删除，本次改用 main；配置文件无法写入，请手动把 $CONF 里的 BRANCH 改为 main"
+    fi
+    rm -f "$tmp" 2>/dev/null
+  done
+}
+
+git_in() { git -C "$DEPLOY_DIR" "$@"; }
+
+# 有 timeout 命令时限时，避免网络不通时一直挂着。
+git_net() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$GIT_TIMEOUT" git -C "$DEPLOY_DIR" "$@"
+  else
+    git_in "$@"
+  fi
+}
+
+json_str() { printf '%s' "$1" | redact | tr '\n\r\t' '   ' | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+report() { # status reason
+  printf '{"status":"%s","branch":"%s","local":"%s","remote":"%s","reason":"%s","checked_at":%s000}\n' \
+    "$1" "$(json_str "$BRANCH")" "$LOCAL_REV" "$REMOTE_REV" "$(json_str "$2")" "$(date +%s)"
+}
+
+LOCAL_REV=""
+REMOTE_REV=""
+REASON=""
+
+# 取本地与远端版本；任何一个取不到都返回失败，并把原因写进 REASON。
+read_versions() {
+  local out code errfile
+  if ! out="$(git_in rev-parse --verify HEAD 2>&1)"; then
+    REASON="读取本地版本失败（${DEPLOY_DIR}）：$out"
+    return 1
+  fi
+  LOCAL_REV="$out"
+  errfile="$(mktemp)" || { REASON="无法创建临时文件"; return 1; }
+  out="$(git_net ls-remote "$REMOTE" "refs/heads/$BRANCH" 2>"$errfile")"
+  code=$?
+  if [ "$code" -ne 0 ]; then
+    REASON="连接远端仓库失败：$(tail -n 3 "$errfile")"
+    [ "$code" -ne 124 ] || REASON="连接远端仓库超时（${GIT_TIMEOUT} 秒）"
+    rm -f "$errfile"
+    return 1
+  fi
+  rm -f "$errfile"
+  REMOTE_REV="$(printf '%s\n' "$out" | awk -v ref="refs/heads/$BRANCH" '$2 == ref { print $1; exit }')"
+  if ! printf '%s' "$REMOTE_REV" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$'; then
+    REMOTE_REV=""
+    REASON="远端没有返回分支 $BRANCH 的版本，请确认分支名和仓库地址"
+    return 1
+  fi
+}
+
+cmd_check() {
+  if ! read_versions; then
+    log "检查失败：$REASON"
+    report check_failed "$REASON"
+    return 1
+  fi
+  if [ "$LOCAL_REV" != "$REMOTE_REV" ]; then
+    log "发现新版本：${LOCAL_REV:0:8} → ${REMOTE_REV:0:8}（${BRANCH}）"
+    report update_available ""
+  elif [ -f "$STATE_DIR/incomplete" ]; then
+    report upgrade_incomplete "代码已是 ${LOCAL_REV:0:8}，但上次重建或健康检查没有成功，请重新执行升级"
+  else
+    report up_to_date ""
+  fi
+}
+
+fail() {
+  log "升级失败：$1"
+  report upgrade_failed "$1"
+  exit 1
+}
+
+cmd_upgrade() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || fail "无法写入状态目录 $STATE_DIR"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$STATE_DIR/lock" || fail "无法创建锁文件"
+    flock -n 9 || fail "已有升级正在进行"
+  fi
+  if ! read_versions; then fail "$REASON"; fi
+  if [ "$LOCAL_REV" = "$REMOTE_REV" ] && [ ! -f "$STATE_DIR/incomplete" ]; then
+    log "已是最新：${LOCAL_REV:0:8}（${BRANCH}）"
+    report up_to_date ""
+    return 0
+  fi
+
+  local dirty out ref tries=0
+  dirty="$(git_in -c core.quotePath=false status --porcelain --untracked-files=no 2>&1)" || fail "读取工作区状态失败：$dirty"
+  [ -z "$dirty" ] || fail "部署目录有本地改动，未做任何修改：${dirty}。请把自定义项移到 docker-compose.override.yml 或 .env 后重试"
+
+  # 写明 refspec：旧的单分支克隆只会拉已删除的旧分支。
+  out="$(git_net fetch --no-tags "$REMOTE" "+refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" 2>&1)" || fail "拉取代码失败：$out"
+  REMOTE_REV="$(git_in rev-parse --verify "refs/remotes/$REMOTE/$BRANCH" 2>/dev/null)" || fail "拉取后没有找到分支 $BRANCH"
+
+  printf '%s\n' "$REMOTE_REV" >"$STATE_DIR/incomplete" || fail "无法写入状态目录 $STATE_DIR"
+  ref="refs/devpulse-upgrade/$(date +%Y%m%d%H%M%S)"
+  git_in update-ref "$ref" "$LOCAL_REV" || fail "无法保留升级前版本"
+  if git_in show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    git_in update-ref "$ref-$BRANCH" "refs/heads/$BRANCH" || fail "无法保留本地 $BRANCH 分支"
+  fi
+  out="$(git_in checkout -B "$BRANCH" "refs/remotes/$REMOTE/$BRANCH" 2>&1)" || fail "切换到 $BRANCH 失败：$out"
+  log "代码已更新：${LOCAL_REV:0:8} → ${REMOTE_REV:0:8}（升级前版本保留在 ${ref}）"
+  LOCAL_REV="$REMOTE_REV"
+
+  log "开始重建容器"
+  if ! out="$(cd "$DEPLOY_DIR" && docker compose up -d --build 2>&1)"; then
+    log "$(printf '%s\n' "$out" | tail -n 40)"
+    fail "重建容器失败，详见 $LOG_FILE"
+  fi
+  until curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; do
+    tries=$((tries + 1))
+    # 不自动退回旧版：新版可能已迁移数据库，旧版打不开。
+    [ "$tries" -lt "$HEALTH_TRIES" ] || fail "容器已重建，但健康检查未通过（${HEALTH_URL}）。请看 docker compose logs；退回旧版前须先恢复数据目录里的 hub.db.pre-v*.bak"
+    sleep 2
+  done
+  rm -f "$STATE_DIR/incomplete"
+  log "升级完成：${LOCAL_REV:0:8}（${BRANCH}）"
+  report up_to_date ""
+}
+
+load_conf
+case "${1:-}" in
+  check) migrate_branch; cmd_check ;;
+  upgrade) migrate_branch; cmd_upgrade ;;
+  *) echo "用法：$(basename "$0") check | upgrade" >&2; exit 2 ;;
+esac

@@ -1,0 +1,9 @@
+# 复制到 /etc/devpulse-upgrade.conf。只识别 KEY=VALUE，不会当脚本执行；不要写入任何凭据。
+DEPLOY_DIR=/opt/DevPulse
+REMOTE=origin
+# 默认跟踪 main；写着已删除的旧分支 v2-rust 时，脚本会自动改成 main 并备份原文件。
+BRANCH=main
+LOG_FILE=/var/log/devpulse-upgrade.log
+STATE_DIR=/var/lib/devpulse-upgrade
+# 改过 DEVPULSE_HUB_PORT 时同步改端口。
+HEALTH_URL=http://127.0.0.1:7878/api/health
