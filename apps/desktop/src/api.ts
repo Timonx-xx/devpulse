@@ -479,7 +479,7 @@ export interface StoreItem {
 /** 安全扫描命中的位置与类别，不含原文；`line` 为 0 表示整个文件。 */
 export interface StoreFinding { level: "block" | "warn"; path: string; line: number; kind: string; label: string }
 /** `scan` 为空表示这一版发布时还没有扫描。 */
-export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number; scan?: StoreFinding[] | null }
+export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number; published_by?: string; scan?: StoreFinding[] | null }
 export interface StoreManifest { agents: string[]; files: { path: string; script: boolean; sha256: string; size: number }[]; format: number; kind: string; mcp?: StoreMcp }
 /** MCP 模板只有变量名，没有存放值的字段。 */
 export interface StoreMcpVar { key: string; note: string; required: boolean }

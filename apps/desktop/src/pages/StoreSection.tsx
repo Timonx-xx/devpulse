@@ -4,8 +4,10 @@ import { toast, toastError } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { confirmDialog, promptDialog } from "../components/Modals";
+import { AuditDialog, ItemAudit } from "../components/TeamOwner";
 import { Select } from "../components/Select";
 import { Loading } from "../components/Status";
+import { StoreHistory } from "../components/StoreHistory";
 import { StoreFindings } from "../components/StoreFindings";
 import { StoreFiles } from "../components/StoreFiles";
 import { StoreImport } from "../components/StoreImport";
@@ -15,7 +17,7 @@ import { KIND, agentNames, type StorePack } from "../storePkg";
 
 /** 团队中心 `/api/health` 里描述程序自身的字段；旧程序没有 schema 与 commit。 */
 interface HubProgram { version?: string; schema?: number; commit?: string | null; features?: string[] }
-const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心", store_mcp: "MCP 条目", store_scan: "上架安全扫描" };
+const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心", store_mcp: "MCP 条目", store_scan: "上架安全扫描", store_history: "版本回滚" };
 const programText = (p: HubProgram) => [
   `版本 ${p.version ?? "未知"}`,
   p.commit ? `构建 ${p.commit.slice(0, 8)}` : "未上报构建提交",
@@ -59,12 +61,13 @@ async function takeDown(spaceId: string, item: { id: string; name: string; autho
   return true;
 }
 
-function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
-  id: string; spaceId: string; revision: number; onClose: () => void; onChanged: () => void; onDraft: (d: Draft) => void;
+function ItemDialog({ id, spaceId, features, revision, onClose, onChanged, onDraft }: {
+  id: string; spaceId: string; features: string[]; revision: number; onClose: () => void; onChanged: () => void; onDraft: (d: Draft) => void;
 }) {
   const [data, setData] = useState<{ item: StoreItem; versions: StoreVersion[] } | null>(null);
   const [version, setVersion] = useState<number | null>(null);
   const [content, setContent] = useState<(StorePack & { version: number }) | null>(null);
+  const [tab, setTab] = useState<"content" | "history" | "audit">("content");
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -123,6 +126,15 @@ function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
         {it.author_name}{it.author_active ? "" : "（已离开，无人维护）"} · 适用 {agentNames(it.agents)} · 更新于 {timeAgo(it.updated_at)}
         {it.forked_credit && ` · 另存自 ${it.forked_credit}`}
       </p>
+      <div className="seg" role="group" aria-label="查看内容">
+        {([["content", "内容"], ["history", `历史版本 ${versions.length}`], ["audit", "操作记录"]] as const).map(([k, label]) => (
+          <button key={k} className={tab === k ? "on" : ""} aria-pressed={tab === k} onClick={() => setTab(k)}>{label}</button>
+        ))}
+      </div>
+      {tab === "history" && <StoreHistory spaceId={spaceId} item={it} versions={versions} canRollback={it.can_edit && listed && features.includes("store_history")}
+        onRolledBack={() => { setVersion(null); setTab("content"); onChanged(); }} />}
+      {tab === "audit" && <ItemAudit key={revision} spaceId={spaceId} itemId={id} />}
+      {tab === "content" && <>
       <div className="team-bar">
         <Select label="版本" value={String(shown)} onChange={(v) => setVersion(Number(v))}
           options={versions.map((v) => ({ value: String(v.version), label: `第 ${v.version} 版${v.version === it.latest_version ? "（最新）" : ""}`, hint: new Date(v.published_at).toLocaleDateString() }))} />
@@ -131,6 +143,7 @@ function ItemDialog({ id, spaceId, revision, onClose, onChanged, onDraft }: {
       {!!row?.scan?.length && <StoreFindings list={row.scan} />}
       {current ? <StoreFiles key={shown} pack={current} /> : <Loading />}
       <p className="muted small">当前版本可浏览与上架，安装功能将在后续版本提供。</p>
+      </>}
       {editing && <EditDialog spaceId={spaceId} item={it} onClose={() => setEditing(false)} onDone={() => { setEditing(false); toast("已保存", undefined, "success"); onChanged(); }} />}
     </Dialog>
   );
@@ -169,6 +182,8 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
   const [features, setFeatures] = useState<string[]>([]);
   const [checking, setChecking] = useState(false);
   const [kind, setKind] = useState("");
+  const [view, setView] = useState<"all" | "mine" | "installed">("all");
+  const [showAudit, setShowAudit] = useState(false);
   const [scope, setScope] = useState("");
   const [q, setQ] = useState("");
   const [openId, setOpenId] = useState<string | null>(initialItem ?? null);
@@ -215,7 +230,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
   }, [load, changed, spaceId]);
 
   const scopes = useMemo(() => [...new Map((items ?? []).filter((i) => i.project_id).map((i) => [i.project_id!, i.project_name ?? "未命名项目"])).entries()], [items]);
-  const shown = (items ?? []).filter((i) => (!kind || i.kind === kind) && (!scope || (scope === "general" ? !i.project_id : i.project_id === scope))
+  const shown = (items ?? []).filter((i) => (view !== "mine" || i.can_edit) && (!kind || i.kind === kind) && (!scope || (scope === "general" ? !i.project_id : i.project_id === scope))
     && (!q.trim() || `${i.name} ${i.summary} ${i.author_name}`.toLowerCase().includes(q.trim().toLowerCase())));
 
   // 服务器升级后自动恢复，不必重启桌面端
@@ -246,6 +261,18 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
   return (
     <>
       <div className="team-bar">
+        <div className="seg" role="group" aria-label="视图">
+          {([["all", "全部条目"], ["mine", "我的上架"], ["installed", "安装记录"]] as const).map(([k, label]) => <button key={k} className={view === k ? "on" : ""} aria-pressed={view === k} onClick={() => setView(k)}>{label}</button>)}
+        </div>
+        <div className="spacer" />
+        <button className="link small" onClick={() => setShowAudit(true)}>审计日志</button>
+      </div>
+      {showAudit && <AuditDialog spaceId={spaceId} isAdmin={isAdmin} onClose={() => setShowAudit(false)} />}
+      {view === "installed" ? (
+        <div className="empty"><Icon name="layers" size={26} className="empty-i" /><span>还没有安装记录</span>
+          <span className="muted small">当前版本只能浏览与上架，还不能安装。安装功能开放后，记录只保存在本机，不上传，也不统计安装人数。</span></div>
+      ) : <>
+      <div className="team-bar">
         <div className="seg" role="group" aria-label="类型">
           {[["", "全部"], ["rule", "规则"], ["skill", "技能"], ["mcp", "MCP"]].map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>)}
         </div>
@@ -257,7 +284,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
       </div>
       {state !== "ok" && <div className="banner warn"><Icon name="alert" /><span className="banner-t">{state}</span><button className="btn small" onClick={load}>重试</button></div>}
       {!items ? state === "ok" && <Loading /> : !shown.length ? (
-        <div className="empty"><Icon name="layers" size={26} className="empty-i" /><span>{items.length ? "没有符合条件的条目" : "还没有共享内容"}</span>
+        <div className="empty"><Icon name="layers" size={26} className="empty-i" /><span>{view === "mine" && !items.some((i) => i.can_edit) ? "你还没有上架过条目" : items.length ? "没有符合条件的条目" : "还没有共享内容"}</span>
           {!items.length && <span className="muted small">把常用的规则、技能或 MCP 上架，同事可以自己挑选。不会自动安装给任何人。</span>}</div>
       ) : (
         <div className="list">
@@ -273,7 +300,8 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
           ))}
         </div>
       )}
-      {openId && !draft && <ItemDialog key={openId} id={openId} spaceId={spaceId} revision={revision} onClose={() => setOpenId(null)} onChanged={changed} onDraft={setDraft} />}
+      </>}
+      {openId && !draft && <ItemDialog features={features} key={openId} id={openId} spaceId={spaceId} revision={revision} onClose={() => setOpenId(null)} onChanged={changed} onDraft={setDraft} />}
       {draft && !importing && (
         <StorePublish features={features} key={draft.mode === "import" ? draft.items.length : draft.mode} spaceId={spaceId} projects={projects} draft={draft}
           onClose={() => setDraft(null)} onImport={() => setImporting(true)}

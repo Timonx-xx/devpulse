@@ -94,7 +94,7 @@ export function TransferDialog({ spaceId, user, onClose }: { spaceId: string; us
   );
 }
 
-interface AuditLog { seq: number; at: number; actor_name: string; action: string; target_kind: string; detail: Record<string, any> }
+interface AuditLog { seq: number; target_id: string; at: number; actor_name: string; action: string; target_kind: string; detail: Record<string, any> }
 
 const ROLE: Record<string, string> = { admin: "管理员", member: "成员", maintainer: "维护者", developer: "成员" };
 
@@ -127,6 +127,7 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
     "project.member_remove": `将 ${who} 移出${project}`,
     "store.publish": `上架 ${item}${warned}`,
     "store.version": `发布 ${item} 第 ${d.version} 版${warned}`,
+    "store.rollback": `将 ${item} 回滚到第 ${d.from} 版，作为第 ${d.version} 版发布${warned}`,
     "store.edit": `修改 ${item} 的名称或说明`,
     "store.withdraw": `撤回 ${item}`,
     "store.relist": `重新上架 ${item}`,
@@ -137,6 +138,29 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
     "store.unrecommend": `取消推荐 ${item}`,
   };
   return map[action] ?? action;
+}
+
+/** 单个共享中心条目的操作记录；可见范围由服务端决定。 */
+export function ItemAudit({ spaceId, itemId }: { spaceId: string; itemId: string }) {
+  const [logs, setLogs] = useState<AuditLog[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.hub("GET", `/api/audit?limit=200&target=${encodeURIComponent(itemId)}`, undefined, spaceId).then(
+      // 旧版团队中心会忽略 target，这里再过滤一次
+      (r) => live && setLogs((r.logs ?? []).filter((l: AuditLog) => l.target_id === itemId)), (e) => live && setError(errText(e)));
+    return () => { live = false; };
+  }, [spaceId, itemId]);
+  if (error) return <p role="alert">{error}</p>;
+  if (!logs) return <Loading />;
+  if (!logs.length) return <p className="muted">没有你能查看的操作记录。作者、项目成员与管理员可以查看。</p>;
+  return (
+    <ul className="audit-list">
+      {logs.map((l) => (
+        <li key={l.seq}><span><b>{l.actor_name}</b> {auditText(l)}</span><time title={new Date(l.at).toLocaleString()}>{timeAgo(l.at)}</time></li>
+      ))}
+    </ul>
+  );
 }
 
 export function AuditDialog({ spaceId, isAdmin, onClose }: { spaceId: string; isAdmin: boolean; onClose: () => void }) {

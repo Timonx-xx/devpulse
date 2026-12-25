@@ -513,7 +513,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan"];
+const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -2265,6 +2265,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/store/items/{id}", get(store::get).put(store::edit))
         .route("/api/store/items/{id}/versions", post(store::publish).layer(DefaultBodyLimit::max(store::BODY_LIMIT)))
         .route("/api/store/items/{id}/versions/{v}", get(store::get_version))
+        .route("/api/store/items/{id}/rollback", post(store::rollback))
         .route("/api/store/items/{id}/status", post(store::set_status))
         .route("/api/store/items/{id}/recommend", post(store::recommend))
         .route("/api/store/moderation", get(store::moderation))

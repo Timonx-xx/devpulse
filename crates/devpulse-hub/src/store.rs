@@ -312,14 +312,29 @@ pub async fn get(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<Stri
     let user = hub.auth_db(&db, &headers)?;
     let item = load(&db, &user, &id)?;
     let versions: Vec<Value> = db
-        .prepare("SELECT version,digest,changelog,published_at,scan_json FROM store_versions WHERE item_id=?1 ORDER BY version DESC")?
+        .prepare("SELECT v.version,v.digest,v.changelog,v.published_at,v.scan_json,u.display_name FROM store_versions v
+                  LEFT JOIN users u ON u.id=v.published_by WHERE v.item_id=?1 ORDER BY v.version DESC")?
         .query_map([&id], |r| {
             Ok(json!({"version": r.get::<_, i64>(0)?, "digest": r.get::<_, String>(1)?,
                 "changelog": r.get::<_, String>(2)?, "published_at": r.get::<_, i64>(3)?,
-                "scan": r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str::<Value>(&s).ok())}))
+                "scan": r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                // 只有作者能发版；作者注销后用条目上的署名快照
+                "published_by": r.get::<_, Option<String>>(5)?.unwrap_or_else(|| item.author_name.clone())}))
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(json!({"item": item.json(&db, &user)?, "versions": versions})))
+}
+
+fn load_version(db: &Connection, id: &str, version: i64) -> Result<(Manifest, Vec<Vec<u8>>), ApiError> {
+    let raw: String = db
+        .query_row("SELECT manifest_json FROM store_versions WHERE item_id=?1 AND version=?2", params![id, version], |r| r.get(0))
+        .optional()?
+        .ok_or_else(missing)?;
+    let m: Manifest = serde_json::from_str(&raw).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "清单损坏".into()))?;
+    let blobs = m.files.iter()
+        .map(|f| db.query_row("SELECT content FROM store_blobs WHERE sha256=?1", [&f.sha256], |r| r.get(0)))
+        .collect::<Result<_, _>>()?;
+    Ok((m, blobs))
 }
 
 /// 清单与全部文件。单个文件不提供按哈希直取，避免绕过项目权限。
@@ -327,19 +342,11 @@ pub async fn get_version(State(hub): State<Hub>, headers: HeaderMap, Path((id, v
     let db = hub.db();
     let user = hub.auth_db(&db, &headers)?;
     load(&db, &user, &id)?;
-    let (raw, digest): (String, String) = db
-        .query_row("SELECT manifest_json,digest FROM store_versions WHERE item_id=?1 AND version=?2", params![id, version], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?
-        .ok_or_else(missing)?;
-    let m: Manifest = serde_json::from_str(&raw).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "清单损坏".into()))?;
-    let mut files = Vec::with_capacity(m.files.len());
-    for f in &m.files {
-        let content: Vec<u8> = db.query_row("SELECT content FROM store_blobs WHERE sha256=?1", [&f.sha256], |r| r.get(0))?;
-        files.push(json!({"path": f.path, "script": f.script, "content": STANDARD.encode(content)}));
-    }
-    Ok(Json(json!({"version": version, "digest": digest, "manifest": m, "files": files})))
+    let (m, blobs) = load_version(&db, &id, version)?;
+    let files: Vec<Value> = m.files.iter().zip(&blobs)
+        .map(|(f, content)| json!({"path": f.path, "script": f.script, "content": STANDARD.encode(content)}))
+        .collect();
+    Ok(Json(json!({"version": version, "digest": m.digest(), "manifest": m, "files": files})))
 }
 
 #[derive(Deserialize)]
@@ -407,6 +414,41 @@ pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
     insert_version(&tx, &id, version, &pack, &changelog, &user)?;
     tx.execute("UPDATE store_items SET latest_version=?1,updated_at=?2 WHERE id=?3", params![version, now_ms(), id])?;
     item.audit(&tx, &user, "store.version", json!({"version": version, "warnings": pack.2.len()}))?;
+    tx.commit()?;
+    item.notify(&hub, &user);
+    Ok(Json(json!({"ok": true, "version": version})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackReq {
+    version: i64,
+}
+
+/// 把旧版内容作为新版本重新发布；历史版本不改不删。旧内容按当前规则重新扫描。
+pub async fn rollback(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<RollbackReq>) -> ApiResult {
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let user = hub.auth_db(&tx, &headers)?;
+    let item = own(&tx, &user, &id)?;
+    if item.status != "listed" {
+        return Err(ApiError(StatusCode::CONFLICT, "条目未上架，不能回滚".into()));
+    }
+    if req.version == item.latest_version {
+        return Err(bad("已经是当前版本"));
+    }
+    let (m, blobs) = load_version(&tx, &id, req.version)?;
+    if m.digest() == tx.query_row("SELECT digest FROM store_versions WHERE item_id=?1 AND version=?2", params![id, item.latest_version], |r| r.get::<_, String>(0))? {
+        return Err(bad("内容与当前版本相同"));
+    }
+    let findings = store_scan::scan(&m, &blobs);
+    if let Some(why) = store_scan::refusal(&findings) {
+        return Err(bad(&why));
+    }
+    let (version, pack) = (item.latest_version + 1, (m, blobs, findings));
+    insert_version(&tx, &id, version, &pack, &format!("回滚到第 {} 版", req.version), &user)?;
+    tx.execute("UPDATE store_items SET latest_version=?1,updated_at=?2 WHERE id=?3", params![version, now_ms(), id])?;
+    item.audit(&tx, &user, "store.rollback", json!({"version": version, "from": req.version, "warnings": pack.2.len()}))?;
     tx.commit()?;
     item.notify(&hub, &user);
     Ok(Json(json!({"ok": true, "version": version})))
@@ -664,6 +706,37 @@ mod tests {
         // 升级前的版本没有扫描记录，如实返回空
         h.db().execute("UPDATE store_versions SET scan_json=NULL", []).unwrap();
         assert!(scan(get(State(h.clone()), bob, Path(id)).await.unwrap().0).is_null());
+    }
+
+    #[tokio::test]
+    async fn rollback_republishes_old_content_as_new_version() {
+        let (h, [boss, amy, bob, _]) = setup();
+        let id = add(&h, &amy, None, "第一版").await.unwrap();
+        let other = add(&h, &bob, None, "无关条目").await.unwrap();
+        let req = serde_json::from_value(json!({"agents":["codex"],"files":rule("第二版")})).unwrap();
+        let _ = publish(State(h.clone()), amy.clone(), Path(id.clone()), Json(req)).await.unwrap();
+        let back = |who: &HeaderMap, version| rollback(State(h.clone()), who.clone(), Path(id.clone()), Json(RollbackReq { version }));
+        assert_eq!(back(&boss, 1).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(back(&amy, 2).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(back(&amy, 9).await.unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(back(&amy, 1).await.unwrap().0["version"], 3);
+        let v = get(State(h.clone()), bob.clone(), Path(id.clone())).await.unwrap().0;
+        assert_eq!(v["versions"].as_array().unwrap().len(), 3);
+        assert_eq!(v["versions"][0]["digest"], v["versions"][2]["digest"]);
+        assert_eq!((&v["versions"][0]["changelog"], &v["versions"][0]["published_by"]), (&json!("回滚到第 1 版"), &json!("amy")));
+        // 内容已与第 1 版相同，不重复发布
+        assert_eq!(back(&amy, 1).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        // 条目记录只含该条目，且沿用原有可见性
+        let logs = audit::list(State(h.clone()), boss.clone(), Query(serde_json::from_value(json!({"target": id})).unwrap())).await.unwrap().0;
+        let actions: Vec<_> = logs["logs"].as_array().unwrap().iter().map(|l| l["action"].as_str().unwrap().to_string()).collect();
+        assert_eq!(actions, ["store.rollback", "store.version", "store.publish"]);
+        assert!(!logs.to_string().contains(&other));
+        let hidden = audit::list(State(h.clone()), bob.clone(), Query(serde_json::from_value(json!({"target": id})).unwrap())).await.unwrap().0;
+        assert_eq!(hidden["logs"], json!([]));
+        // 旧内容不符合现行扫描规则时不能回滚
+        let sha: String = h.db().query_row("SELECT json_extract(manifest_json,'$.files[0].sha256') FROM store_versions WHERE item_id=?1 AND version=2", [&id], |r| r.get(0)).unwrap();
+        h.db().execute("UPDATE store_blobs SET content=?1 WHERE sha256=?2", params!["隐藏\u{202E}".as_bytes(), sha]).unwrap();
+        assert!(back(&amy, 2).await.unwrap_err().1.contains("安全扫描"));
     }
 
     #[test]
