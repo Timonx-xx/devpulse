@@ -2,14 +2,11 @@
 
 use std::path::Path;
 
-use devpulse_core::store_pkg::{self, MAX_FILE, MAX_FILES, MAX_TOTAL, Manifest, PkgFile, SKILL_FILE};
-use serde::Serialize;
+use devpulse_core::store_pkg::{self, Manifest, PkgFile};
+use devpulse_runner::agents::store_import::{self, LocalItem, SkillDir};
+use tauri::State;
 
-#[derive(Serialize)]
-pub struct SkillDir {
-    name: String,
-    files: Vec<PkgFile>,
-}
+use crate::AppState;
 
 /// 上架前的本机校验，返回将发布的清单。
 #[tauri::command]
@@ -21,81 +18,21 @@ pub async fn store_check(kind: String, agents: Vec<String>, files: Vec<PkgFile>)
 
 #[tauri::command]
 pub async fn store_read_skill(dir: String) -> Result<SkillDir, String> {
-    tauri::async_runtime::spawn_blocking(move || read_skill(Path::new(&dir))).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || store_import::read_skill(Path::new(&dir))).await.map_err(|e| e.to_string())?
 }
 
-fn read_skill(root: &Path) -> Result<SkillDir, String> {
-    if !root.join(SKILL_FILE).is_file() {
-        return Err(format!("所选目录没有 {SKILL_FILE}"));
-    }
-    let (mut files, mut total) = (Vec::new(), 0);
-    walk(root, "", &mut files, &mut total)?;
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(SkillDir { name, files })
+/// 扫描本机 Claude、Codex、Gemini 目录及所选项目，列出可导入的规则与技能。
+#[tauri::command]
+pub async fn store_local_list(st: State<'_, AppState>, project_id: Option<String>) -> Result<Vec<LocalItem>, String> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.store_local_items(project_id.as_deref())).await.map_err(|e| e.to_string())
 }
 
-fn walk(dir: &Path, prefix: &str, files: &mut Vec<PkgFile>, total: &mut u64) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("读取 {} 失败：{e}", if prefix.is_empty() { "目录" } else { prefix });
-    for entry in std::fs::read_dir(dir).map_err(failed)? {
-        let entry = entry.map_err(failed)?;
-        let name = entry.file_name().into_string().map_err(|_| "存在无法识别的文件名")?;
-        if matches!(name.as_str(), ".git" | ".DS_Store" | "Thumbs.db" | "__pycache__") {
-            continue;
-        }
-        let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-        // DirEntry::metadata 不跟随符号链接
-        let meta = entry.metadata().map_err(failed)?;
-        if meta.is_symlink() {
-            return Err(format!("{path} 是符号链接，不能上架"));
-        }
-        if meta.is_dir() {
-            if path.matches('/').count() > 16 {
-                return Err(format!("{path} 目录层级过深"));
-            }
-            walk(&entry.path(), &path, files, total)?;
-            continue;
-        }
-        if !meta.is_file() {
-            return Err(format!("{path} 不是普通文件"));
-        }
-        *total += meta.len();
-        // 先按元数据拦截，避免把超大目录读进内存
-        if meta.len() > MAX_FILE as u64 || *total > MAX_TOTAL as u64 || files.len() >= MAX_FILES {
-            return Err(format!("{path} 超出限制：最多 {MAX_FILES} 个文件，单个 1 MiB，合计 5 MiB"));
-        }
-        #[cfg(unix)]
-        let exec = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
-        #[cfg(not(unix))]
-        let exec = false;
-        let bytes = std::fs::read(entry.path()).map_err(|e| format!("读取 {path} 失败：{e}"))?;
-        files.push(PkgFile::new(path, &bytes, exec));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn reads_skill_directory_and_refuses_symlinks_and_oversize() {
-    let tmp = std::env::temp_dir().join(devpulse_core::ids::new_id());
-    let root = tmp.join("review");
-    std::fs::create_dir_all(root.join("scripts")).unwrap();
-    std::fs::create_dir(root.join(".git")).unwrap();
-    assert!(read_skill(&root).is_err());
-    std::fs::write(root.join("SKILL.md"), "审查").unwrap();
-    std::fs::write(root.join(".git/config"), "x").unwrap();
-    std::fs::write(root.join("scripts/run.sh"), "echo 1").unwrap();
-    let got = read_skill(&root).unwrap();
-    assert_eq!(got.name, "review");
-    assert_eq!(got.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["SKILL.md", "scripts/run.sh"]);
-    assert!(store_pkg::build("skill", &["claude".into()], &got.files).unwrap().0.files[1].script);
-    std::fs::write(root.join("big"), vec![0; MAX_FILE + 1]).unwrap();
-    assert!(read_skill(&root).is_err());
-    std::fs::remove_file(root.join("big")).unwrap();
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&tmp, root.join("link")).unwrap();
-        assert!(read_skill(&root).err().unwrap().contains("符号链接"));
-    }
-    std::fs::remove_dir_all(tmp).unwrap();
+/// 读取扫描结果中的一项；路径不在清单内时拒绝。
+#[tauri::command]
+pub async fn store_local_read(st: State<'_, AppState>, project_id: Option<String>, raw_path: String) -> Result<SkillDir, String> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || store_import::read(&engine.store_local_items(project_id.as_deref()), &raw_path))
+        .await
+        .map_err(|e| e.to_string())?
 }

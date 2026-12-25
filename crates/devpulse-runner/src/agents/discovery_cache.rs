@@ -35,7 +35,7 @@ use crate::knowledge::estimate_tokens;
 pub const META_AGENT_DISCOVERY_CACHE: &str = "agent_discovery_cache_v1";
 pub const META_AGENT_EXTENSION_OVERRIDES: &str = "agent_extension_overrides_v1";
 
-const MAX_RULE_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_RULE_FILE_BYTES: u64 = 256 * 1024;
 const MAX_SKILL_FILE_BYTES: u64 = 128 * 1024;
 const MAX_SKILLS_PER_DIR: usize = 128;
 const MAX_PROJECT_CACHE_ENTRIES: usize = 32;
@@ -625,7 +625,7 @@ pub fn normalize_path_key(raw: &str) -> String {
     }
 }
 
-fn display_with_tilde(path: &Path, home: Option<&Path>) -> String {
+pub(crate) fn display_with_tilde(path: &Path, home: Option<&Path>) -> String {
     let norm = crate::storage::display_path(path).replace('\\', "/");
     if let Some(h) = home {
         let h_norm = crate::storage::display_path(h).replace('\\', "/");
@@ -772,7 +772,7 @@ fn global_watch_paths(agent_id: &str, home: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-fn read_text_capped(path: &Path, max_bytes: u64) -> Option<(String, u64, i64)> {
+pub(crate) fn read_text_capped(path: &Path, max_bytes: u64) -> Option<(String, u64, i64)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
         return None;
@@ -1225,7 +1225,7 @@ fn detect_rule_trigger(path: &Path) -> &'static str {
     }
 }
 
-fn scan_skills_in_dir(
+pub(crate) fn scan_skills_in_dir(
     dir: &Path,
     confine_root: Option<&Path>,
     flat_markdown_commands: bool,

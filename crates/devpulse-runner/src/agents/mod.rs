@@ -12,6 +12,7 @@ pub mod conflicts;
 pub mod dedup;
 pub mod discovery_cache;
 pub mod mcp_merge;
+pub mod store_import;
 pub mod stream_cli;
 pub mod version;
 

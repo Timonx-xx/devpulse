@@ -3487,6 +3487,8 @@ pub fn run() {
             hub_request,
             store_pkg::store_check,
             store_pkg::store_read_skill,
+            store_pkg::store_local_list,
+            store_pkg::store_local_read,
             hub::outbox::capsule_queue,
             capsule_collect_context,
             capsule_prepare_restore,

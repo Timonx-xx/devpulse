@@ -7,6 +7,7 @@ import { confirmDialog, promptDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { Loading } from "../components/Status";
 import { StoreFiles } from "../components/StoreFiles";
+import { StoreImport } from "../components/StoreImport";
 import { StorePublish, type Draft } from "../components/StorePublish";
 import { Overflow } from "../components/Toolbar";
 import { KIND, agentNames, type StorePack } from "../storePkg";
@@ -168,6 +169,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
   const [q, setQ] = useState("");
   const [openId, setOpenId] = useState<string | null>(initialItem ?? null);
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [importing, setImporting] = useState(false);
   const [moderating, setModerating] = useState(false);
   const [revision, setRevision] = useState(0);
   const load = useCallback(async () => {
@@ -267,7 +269,17 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
         </div>
       )}
       {openId && !draft && <ItemDialog key={openId} id={openId} spaceId={spaceId} revision={revision} onClose={() => setOpenId(null)} onChanged={changed} onDraft={setDraft} />}
-      {draft && <StorePublish spaceId={spaceId} projects={projects} draft={draft} onClose={() => setDraft(null)} onDone={(id) => { setDraft(null); setOpenId(id); changed(); }} />}
+      {draft && !importing && (
+        <StorePublish key={draft.mode === "import" ? draft.items.length : draft.mode} spaceId={spaceId} projects={projects} draft={draft}
+          onClose={() => setDraft(null)} onImport={() => setImporting(true)}
+          onDone={(id) => {
+            const more = draft.mode === "import" && draft.items.length > 1;
+            setDraft(more ? { ...draft, items: draft.items.slice(1) } : null);
+            if (id && !more) setOpenId(id);
+            if (id) changed();
+          }} />
+      )}
+      {importing && <StoreImport onClose={() => setImporting(false)} onPicked={(list) => { setImporting(false); setDraft({ mode: "import", items: list, total: list.length }); }} />}
       {moderating && <ModerationDialog spaceId={spaceId} onClose={() => { setModerating(false); changed(); }} />}
     </>
   );
