@@ -274,7 +274,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
     <>
       <div className="team-bar">
         <div className="seg" role="group" aria-label="类型">
-          {[["", "全部"], ["rule", "规则"], ["skill", "技能"]].map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>)}
+          {[["", "全部"], ["rule", "规则"], ["skill", "技能"], ["mcp", "MCP"]].map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>)}
         </div>
         <Select label="范围" value={scope} onChange={setScope} options={[{ value: "", label: "全部范围" }, { value: "general", label: "通用" }, ...scopes.map(([value, label]) => ({ value, label }))]} />
         <input className="input store-q" type="search" placeholder="搜索名称、说明或作者" aria-label="搜索条目" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -285,7 +285,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
       {state !== "ok" && <div className="banner warn"><Icon name="alert" /><span className="banner-t">{state}</span><button className="btn small" onClick={load}>重试</button></div>}
       {!items ? state === "ok" && <Loading /> : !shown.length ? (
         <div className="empty"><Icon name="layers" size={26} className="empty-i" /><span>{items.length ? "没有符合条件的条目" : "还没有共享内容"}</span>
-          {!items.length && <span className="muted small">把常用的规则或技能上架，同事可以自己挑选。不会自动安装给任何人。</span>}</div>
+          {!items.length && <span className="muted small">把常用的规则、技能或 MCP 模板上架，同事可以自己挑选。不会自动安装给任何人。</span>}</div>
       ) : (
         <div className="list">
           {shown.map((i) => (

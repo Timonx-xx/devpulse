@@ -6,6 +6,7 @@ import { AGENTS, KIND, agentNames, decodeText, encodeText, type StorePack } from
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Select } from "./Select";
+import { StoreMcp, initialMcp, mcpFile } from "./StoreMcp";
 import { StoreFiles } from "./StoreFiles";
 import { ScanResult, isBlocked } from "./StoreScanResult";
 
@@ -32,6 +33,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
   const [changelog, setChangelog] = useState("");
   const [body, setBody] = useState(from?.item.kind === "rule" ? decodeText(from.pack.files[0]?.content ?? "") ?? "" : "");
   const [skill, setSkill] = useState<StoreFile[]>(from?.item.kind === "skill" ? from.pack.files : []);
+  const [mcp, setMcp] = useState(() => initialMcp(from?.item.kind === "mcp" ? from.pack.files[0]?.content : undefined));
   const [preview, setPreview] = useState<(StoreInspection & { input: PublishInput }) | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -40,11 +42,13 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
   const mine = projects.filter((p) => p.is_member && !p.archived_at);
   const files = (): StoreFile[] => kind === "rule"
     ? [{ path: "RULE.md", content: encodeText(body) }]
+    : kind === "mcp" ? [mcpFile(mcp)]
     : skill.map(({ path, content, exec, script }) => ({ path, content, exec: !!(exec ?? script) }));
   const lacking = [
     !update && !name.trim() && "名称",
     !update && !scope && "谁能看到",
     !agents.length && "适用 Agent",
+    kind === "mcp" && (mcp.transport === "stdio" ? !mcp.command.trim() && "启动命令" : !mcp.url.trim() && "服务地址"),
     kind === "rule" && !body.trim() && "规则正文",
     kind === "skill" && !skill.length && "技能目录",
     kind === "skill" && !update && !slug.trim() && "技能标识",
@@ -144,7 +148,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
           <div>
             {!from && (
               <div className="seg" role="group" aria-label="类型">
-                {["rule", "skill"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{KIND[k]}</button>)}
+                {["rule", "skill", "mcp"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{KIND[k]}</button>)}
               </div>
             )}
             {!update && (
@@ -169,7 +173,9 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
             {update && <label className="field"><span>版本说明（选填）</span><input className="input block" maxLength={500} placeholder="这一版改了什么" value={changelog} onChange={(e) => setChangelog(e.target.value)} /></label>}
           </div>
           <div>
-            {kind === "rule" ? (
+            {kind === "mcp" ? (
+              <StoreMcp value={mcp} onChange={setMcp} run={run} onName={(n) => { if (!update && !name.trim()) setName(n); }} />
+            ) : kind === "rule" ? (
               <label className="field"><span>规则正文（Markdown）</span><textarea className="input" rows={16} value={body} onChange={(e) => setBody(e.target.value)} /></label>
             ) : (
               <>

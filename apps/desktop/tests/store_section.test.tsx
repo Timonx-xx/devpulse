@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(async () => "config.json") }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => []) }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -210,4 +211,28 @@ test("文件变化：区分新增、修改、删除、未变；差异行号正�
 test("文本编解码：保留中文，识别二进制", () => {
   expect(decodeText(encodeText("中文 ✓"))).toBe("中文 ✓");
   expect(decodeText(btoa("\xff\xfe"))).toBeNull();
+});
+
+test("MCP 多服务导入只预览选中的白名单字段，确认后发送同一份模板", async () => {
+  vi.spyOn(api, "storeReadMcp").mockResolvedValue([
+    { name: "远端", transport: "http", url: "https://example.org", args: [], command: null, env_keys: [] },
+    { name: "本地示例", transport: "stdio", command: "tool", args: ["a b", "-y"], env_keys: ["API_KEY"], url: null },
+  ]);
+  const check = vi.spyOn(api, "storeCheck").mockResolvedValue({
+    manifest: { ...manifest, kind: "mcp", files: [{ ...manifest.files[0], path: "mcp.json" }] },
+    report: { findings: [], warning_digest: null },
+  });
+  await mount();
+  await click("上架");
+  await click("MCP");
+  await click("导入 JSON 配置");
+  await click("本地示例");
+  await click("请选择范围");
+  await click("通用");
+  await click("预览");
+  const files = check.mock.calls[0][2];
+  expect(JSON.parse(decodeText(files[0].content)!)).toEqual({ transport: "stdio", command: "tool", args: ["a b", "-y"], env_keys: ["API_KEY"] });
+  expect(hub().mock.calls.some(([m]) => m === "POST")).toBe(false);
+  await click("确认发布");
+  expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ name: "本地示例", kind: "mcp", files }), "a");
 });

@@ -9,7 +9,7 @@ const STATE: Record<FileState, string> = { added: "新增", changed: "修改", r
 /** 文件清单，点开查看全文；给出 `base` 时标出每个文件的变化并默认显示差异。脚本单独标出。 */
 export function StoreFiles({ pack, base }: { pack: StorePack; base?: StorePack | null }) {
   const changes = useMemo(() => fileChanges(pack, base), [pack, base]);
-  const main = pack.manifest.kind === "rule" ? "RULE.md" : "SKILL.md";
+  const main = pack.manifest.kind === "rule" ? "RULE.md" : pack.manifest.kind === "mcp" ? "mcp.json" : "SKILL.md";
   const [sel, setSel] = useState(() => (base && changes[0]?.state !== "same" ? changes[0]?.path : main));
   const [full, setFull] = useState(!base);
   const cur = changes.find((f) => f.path === sel) ?? changes[0];
