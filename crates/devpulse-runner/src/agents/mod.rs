@@ -552,24 +552,6 @@ pub fn default_explorer_tier(id: &str) -> ExplorerTier {
         .unwrap_or(ExplorerTier::GuidedExplorer)
 }
 
-/// 返回 Agent 启动时在仓库根目录下原生自动加载的规则文件名清单（严格按各 CLI 实测加载行为）。
-/// - Codex 默认只加载 `AGENTS.override.md` / `AGENTS.md`，不加载 `CLAUDE.md`；
-/// - Claude 只认 `CLAUDE.md` 体系，两文件并存时不加载 `AGENTS.md`；
-/// - Antigravity / Gemini 加载 `GEMINI.md`、`AGENTS.md` 与 `.agents/rules/*.md`；
-/// - 未知 Agent 返回空，宁可多注也不丢规则。
-pub fn native_rule_files(agent_id: &str) -> &'static [&'static str] {
-    match agent_id.trim().to_lowercase().as_str() {
-        "codex" => &["AGENTS.override.md", "AGENTS.md"],
-        "claude" => &["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"],
-        "antigravity" | "gemini" => &["GEMINI.md", "AGENTS.md"],
-        "opencode" => &["AGENTS.md", "CLAUDE.md"],
-        "cursor" => &[".cursorrules", "AGENTS.md"],
-        "grok" => &["GROK.md", "AGENTS.md", "CLAUDE.md"],
-        "copilot" => &[".github/copilot-instructions.md"],
-        _ => &[],
-    }
-}
-
 /// 软链防越界校验：确认目标路径解析后仍在 `root` 目录内且为常规非空文本文件。
 pub fn is_confined_rule_file(root: &Path, path: &Path, max_bytes: u64) -> bool {
     let Ok(canon_root) = std::fs::canonicalize(root) else {

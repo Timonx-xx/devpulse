@@ -221,11 +221,18 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
     let mut reg = load(db)?;
     let (p, apply) = match req {
         Request::List { space } => {
-            let agents: Vec<_> = super::load_configs(db)
+            let mut agents: Vec<_> = super::load_configs(db)
                 .into_iter()
                 .filter(|c| c.enabled)
                 .map(|c| c.id)
                 .collect();
+            // 没有派活驱动的编辑器也允许使用明确映射的原生文件安装。
+            agents.extend(
+                devpulse_core::agent_layouts::LAYOUTS
+                    .iter()
+                    .filter(|l| super::resolve_config(db, &l.id).is_none())
+                    .map(|l| l.id.clone()),
+            );
             reg.active.retain(|e| e.space == space);
             reg.history.retain(|h| h["space"] == space);
             reg.history.reverse();
@@ -272,7 +279,8 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
     {
         return Err("无效的安装目标或版本".into());
     }
-    if !super::resolve_config(db, &p.agent).is_some_and(|c| c.enabled) {
+    let cfg = super::resolve_config(db, &p.agent);
+    if cfg.as_ref().is_some_and(|c| !c.enabled) {
         return Err("请先在设置中启用此 Agent".into());
     }
     let (checked, blobs) =
@@ -293,13 +301,13 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
             .find(|v| v.project.hub_project_id.as_ref() == Some(pid))
             .ok_or("请先同步团队项目")?;
         project = Some(view.project.id);
-        if m.kind != "mcp" {
-            root = Some(
-                view.local_path
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_dir())
-                    .ok_or("请先绑定项目本地目录")?,
-            )
+        root = view
+            .local_path
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        if m.kind != "mcp" && root.is_none() {
+            return Err("请先绑定项目本地目录".into());
         }
     }
     let home = crate::env::home_dir().ok_or("找不到用户目录")?;
@@ -315,6 +323,9 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
     } else {
         layout.target(&m.kind, slug)
     };
+    if cfg.is_none() && path.as_os_str().is_empty() {
+        return Err("此产品需先配置并启用同名派活驱动，才能使用会话规则或 MCP".into());
+    }
     let session = if m.kind == "rule" && path.as_os_str().is_empty() {
         Some(String::from_utf8(blobs[0].clone()).map_err(|_| "规则编码无效")?)
     } else {
@@ -351,8 +362,30 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
         template: m.mcp.clone(),
         secrets: false,
     };
+    if e.kind == "skill" {
+        let i = m
+            .files
+            .iter()
+            .position(|f| f.path == "SKILL.md")
+            .ok_or("缺少 SKILL.md")?;
+        validate_skill(&blobs[i])?;
+    }
     let change = edit(&e, old.as_ref(), shared, Some((m, blobs)))?;
     let mut warnings = Vec::new();
+    if cfg.is_none() {
+        warnings.push("仅在该产品原生目录安装，DevPulse 尚未配置此派活驱动".into())
+    }
+    if !e.path.as_os_str().is_empty()
+        && let Some(other) = reg
+            .active
+            .iter()
+            .find(|o| o.path == e.path && o.agent != e.agent)
+    {
+        warnings.push(format!(
+            "此路径与 {} 共用，修改会影响其他读取此文件的产品",
+            other.agent
+        ))
+    }
     if !m.agents.contains(&e.agent) && !m.agents.iter().any(|a| a == "all") {
         warnings.push("作者未标注此产品，请核对兼容性".to_owned())
     }
@@ -361,6 +394,33 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
     }
     if e.project.is_some() && change.is_some() {
         warnings.push("此文件写入项目工作目录，可能出现在 Git 变更中，请勿误提交".into())
+    }
+    if let Some(template) = &e.template {
+        let key = |t: &McpTemplate| {
+            if t.transport == "http" {
+                super::mcp_merge::normalize_target_key_http(&t.url)
+            } else {
+                super::mcp_merge::normalize_stdio_target_key(&t.command, &t.args).1
+            }
+        };
+        let target = key(template);
+        if reg.active.iter().any(|o| {
+            o.agent == e.agent
+                && o.item != e.item
+                && o.template.as_ref().is_some_and(|t| key(t) == target)
+        }) {
+            warnings.push("已安装的 MCP 指向同一服务，请检查是否重复".into());
+        }
+        for server in
+            super::mcp_merge::discover_native_mcps_layered(&e.agent, root.as_deref(), Some(&home))
+        {
+            if server.name == e.slug || server.target_key == target {
+                warnings.push(format!(
+                    "原生 MCP「{}」同名或指向相同服务，请检查冲突",
+                    server.name
+                ));
+            }
+        }
     }
     if m.kind == "skill" {
         for scope in super::layout::scopes(&e.agent, root.as_deref(), Some(&home)) {
@@ -444,4 +504,33 @@ pub(crate) fn session_rules(db: &Store, agent: &str, project: Option<&str>) -> S
         .filter_map(|e| e.session)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn validate_skill(bytes: &[u8]) -> Res<()> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "技能正文编码无效")?
+        .replace("\r\n", "\n");
+    let error = "SKILL.md 需以有效的 YAML 头部声明 name 和 description";
+    let (header, _) = text
+        .trim_start_matches('\u{feff}')
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---"))
+        .ok_or(error)?;
+    let metadata: Value = serde_yaml_ng::from_str(header).map_err(|_| error)?;
+    if ["name", "description"]
+        .iter()
+        .any(|k| metadata[*k].as_str().is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn skill_header() {
+        assert!(validate_skill(b"---\nname: check\ndescription: test\n---\nbody").is_ok());
+        assert!(validate_skill(b"---\nname: check\n---").is_err());
+    }
 }

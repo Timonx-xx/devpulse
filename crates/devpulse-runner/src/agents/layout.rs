@@ -263,7 +263,11 @@ fn parse(path: &Path, key: &str) -> Option<Value> {
         return None;
     }
     v["mcpServers"] = Value::Object(servers);
-    Some(v)
+    let mut normalized = serde_json::json!({"mcpServers":v["mcpServers"].take()});
+    if v["projects"].is_object() {
+        normalized["projects"] = v["projects"].take()
+    }
+    Some(normalized)
 }
 pub fn configs(
     id: &str,
