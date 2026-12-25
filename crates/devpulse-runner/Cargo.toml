@@ -26,3 +26,5 @@ which = "8.0.7"
 zeroize = "1.9"
 tempfile = "3"
 toml = "1.2"
+serde_yaml_ng = "0.10.0"
+jsonc-parser = { version = "0.34.2", features = ["serde"] }

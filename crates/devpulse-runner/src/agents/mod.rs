@@ -11,6 +11,7 @@ pub mod acp;
 pub mod conflicts;
 pub mod dedup;
 pub mod discovery_cache;
+mod layout;
 pub mod mcp_merge;
 pub mod setup;
 pub mod store_import;
@@ -611,30 +612,6 @@ pub fn resolve_actual_native_rule_paths(
         }
     };
 
-    let push_dir_glob = |dir_rel: &str, ext: &str, out_vec: &mut Vec<(String, PathBuf)>, seen_set: &mut HashSet<String>| {
-        let dir = local_root.join(dir_rel);
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        for ent in rd.flatten().take(64) {
-            let p = ent.path();
-            let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
-            if !name.to_ascii_lowercase().ends_with(ext) {
-                continue;
-            }
-            if is_confined_rule_file(local_root, &p, MAX_RULE_BYTES) {
-                let rel = format!("{dir_rel}/{name}").replace('\\', "/");
-                files.push((rel, p));
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, p) in files {
-            let key = if cfg!(windows) { rel.to_ascii_lowercase() } else { rel.clone() };
-            if seen_set.insert(key) {
-                out_vec.push((rel, p));
-            }
-        }
-    };
-
     if id == "codex" {
         if let Some(sources) = codex_instruction_sources
             && !sources.is_empty()
@@ -654,49 +631,13 @@ pub fn resolve_actual_native_rule_paths(
             }
             return out;
         }
-        for name in ["AGENTS.override.md", "AGENTS.md"] {
-            push_rel(name, local_root.join(name), &mut out, &mut seen);
-        }
-        return out;
     }
-
-    match id.as_str() {
-        "claude" => {
-            for name in ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"] {
-                push_rel(name, local_root.join(name), &mut out, &mut seen);
-            }
-            push_dir_glob(".claude/rules", ".md", &mut out, &mut seen);
-        }
-        "antigravity" | "gemini" => {
-            for name in ["GEMINI.md", "AGENTS.md"] {
-                push_rel(name, local_root.join(name), &mut out, &mut seen);
-            }
-            push_dir_glob(".agents/rules", ".md", &mut out, &mut seen);
-        }
-        "opencode" => {
-            let agents_p = local_root.join("AGENTS.md");
-            if is_confined_rule_file(local_root, &agents_p, MAX_RULE_BYTES) {
-                push_rel("AGENTS.md", agents_p, &mut out, &mut seen);
-            } else {
-                push_rel("CLAUDE.md", local_root.join("CLAUDE.md"), &mut out, &mut seen);
+    if let Some(paths)=layout::Paths::new(&id,local_root,true) {
+        for (p,active) in paths.rules() {
+            if active && let Ok(rel)=p.strip_prefix(local_root) {
+                push_rel(&rel.to_string_lossy(),p.clone(),&mut out,&mut seen);
             }
         }
-        "cursor" => {
-            for name in [".cursorrules", "AGENTS.md"] {
-                push_rel(name, local_root.join(name), &mut out, &mut seen);
-            }
-            push_dir_glob(".cursor/rules", ".mdc", &mut out, &mut seen);
-        }
-        "grok" => {
-            for name in ["GROK.md", "AGENTS.md", "CLAUDE.md"] {
-                push_rel(name, local_root.join(name), &mut out, &mut seen);
-            }
-        }
-        "copilot" => {
-            push_rel(".github/copilot-instructions.md", local_root.join(".github/copilot-instructions.md"), &mut out, &mut seen);
-            push_dir_glob(".github/instructions", ".instructions.md", &mut out, &mut seen);
-        }
-        _ => {}
     }
     out
 }

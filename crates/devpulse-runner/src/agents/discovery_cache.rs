@@ -27,7 +27,7 @@ use super::mcp_merge::{
 };
 use super::{
     AgentConfig, AgentDiscovery, BUILTIN_AGENTS, DriverKind, is_confined_rule_file, locate_binary,
-    read_cli_version, resolve_actual_native_rule_paths,
+    read_cli_version,
 };
 use crate::env::tool_path;
 use crate::knowledge::estimate_tokens;
@@ -655,121 +655,10 @@ fn compute_watch_fingerprint(agent_id: &str, local_root: Option<&Path>, home: Op
         }
     };
 
-    for p in global_watch_paths(agent_id, home) {
-        stat_one(&p);
-    }
-    if let Some(root) = local_root {
-        for rel in [
-            "AGENTS.md",
-            "AGENTS.override.md",
-            "CLAUDE.md",
-            "CLAUDE.local.md",
-            ".claude/CLAUDE.md",
-            ".claude/rules",
-            "GEMINI.md",
-            "GROK.md",
-            ".cursorrules",
-            ".cursor/rules",
-            ".agents/rules",
-            ".agents/skills",
-            ".agents/skills.json",
-            ".claude/skills",
-            ".codex/skills",
-            ".codex/config.toml",
-            ".opencode/skills",
-            ".mcp.json",
-            ".cursor/mcp.json",
-            "opencode.json",
-            ".github/copilot-instructions.md",
-        ] {
-            stat_one(&root.join(rel));
-        }
+    for scope in super::layout::scopes(agent_id,local_root,home) {
+        for p in scope.watch() { stat_one(&p); }
     }
     hash_str_short(&parts.join("|"))
-}
-
-pub(crate) fn codex_home_dir(home: Option<&Path>) -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| home.map(|h| h.join(".codex")))
-}
-
-fn claude_home_dir(home: Option<&Path>) -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| home.map(|h| h.join(".claude")))
-}
-
-fn opencode_home_dir(home: Option<&Path>) -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join("opencode"))
-        .or_else(|| home.map(|h| h.join(".config/opencode")))
-}
-
-fn global_watch_paths(agent_id: &str, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    match agent_id {
-        "codex" => {
-            if let Some(d) = codex_home_dir(home) {
-                for rel in ["AGENTS.override.md", "AGENTS.md", "config.toml", "skills", "plugins"] {
-                    out.push(d.join(rel));
-                }
-            }
-        }
-        "claude" => {
-            if let Some(h) = home {
-                out.push(h.join(".claude.json"));
-            }
-            if let Some(d) = claude_home_dir(home) {
-                for rel in ["CLAUDE.md", "rules", "skills", "commands", "settings.json"] {
-                    out.push(d.join(rel));
-                }
-            }
-        }
-        "antigravity" | "gemini" => {
-            if let Some(h) = home {
-                for rel in [
-                    ".gemini/config/GEMINI.md",
-                    ".gemini/config/AGENTS.md",
-                    ".gemini/config/rules",
-                    ".gemini/config/skills",
-                    ".gemini/config/plugins",
-                    ".gemini/config/mcp_config.json",
-                    ".gemini/antigravity/mcp_config.json",
-                    ".gemini/settings.json",
-                ] {
-                    out.push(h.join(rel));
-                }
-            }
-        }
-        "opencode" => {
-            if let Some(d) = opencode_home_dir(home) {
-                for rel in ["AGENTS.md", "opencode.json", "skills"] {
-                    out.push(d.join(rel));
-                }
-            }
-        }
-        "grok" => {
-            if let Some(h) = home {
-                for rel in [".grok/GROK.md", ".grok/AGENTS.md", ".grok/mcp.json", ".grok/plugins"] {
-                    out.push(h.join(rel));
-                }
-            }
-        }
-        "cursor" => {
-            if let Some(h) = home {
-                for rel in [".cursor/mcp.json", ".cursor/rules"] {
-                    out.push(h.join(rel));
-                }
-            }
-        }
-        _ => {}
-    }
-    out
 }
 
 pub(crate) fn read_text_capped(path: &Path, max_bytes: u64) -> Option<(String, u64, i64)> {
@@ -842,20 +731,9 @@ fn scan_native_profile_uncached(
             return;
         };
         let raw_tok = estimate_tokens(&text);
-        let truncation_warning = match agent_id {
-            "antigravity" | "gemini" if bytes > 24 * 1024 => {
-                Some("超出原生 24KB 单文件上限，尾部可能被 Agent 截断".into())
-            }
-            "codex" if bytes > 32 * 1024 => {
-                Some("超出 Codex 默认 32KiB 规则上限，尾部可能被截断".into())
-            }
-            _ => None,
-        };
-        let capped_tok = match agent_id {
-            "antigravity" | "gemini" => raw_tok.min(20_000),
-            "codex" if bytes > 32 * 1024 => estimate_tokens(&text.chars().take(16_000).collect::<String>()),
-            _ => raw_tok,
-        };
+        let cap=devpulse_core::agent_layouts::layout(agent_id).map_or(0,|l|l.rule_cap);
+        let truncation_warning=(cap>0 && bytes>cap as u64).then(||format!("超过默认 {} KiB，规则尾部可能被截断",cap/1024));
+        let capped_tok=if truncation_warning.is_some(){estimate_tokens(&text.chars().take(cap/2).collect::<String>())}else{raw_tok};
         let item = NativeRuleItem {
             path: disp,
             raw_path: crate::storage::display_path(path),
@@ -871,80 +749,19 @@ fn scan_native_profile_uncached(
         rule_texts.push((item, text));
     };
 
-    // 1. 扫描用户级全局规则
-    match agent_id {
-        "codex" => {
-            if let Some(d) = codex_home_dir(home) {
-                for name in ["AGENTS.override.md", "AGENTS.md"] {
-                    let p = d.join(name);
-                    push_rule(&p, display_with_tilde(&p, home), "user_global", "always_on", true);
-                }
-            }
-        }
-        "claude" => {
-            if let Some(d) = claude_home_dir(home) {
-                let p = d.join("CLAUDE.md");
-                push_rule(&p, display_with_tilde(&p, home), "user_global", "always_on", true);
-                scan_rule_dir(&d.join("rules"), ".md", None, |fp| {
-                    let trigger = detect_rule_trigger(&fp);
-                    push_rule(&fp, display_with_tilde(&fp, home), "user_global", trigger, true);
-                });
-            }
-        }
-        "antigravity" | "gemini" => {
-            if let Some(h) = home {
-                for rel in [".gemini/config/GEMINI.md", ".gemini/config/AGENTS.md"] {
-                    let p = h.join(rel);
-                    push_rule(&p, display_with_tilde(&p, home), "user_global", "always_on", true);
-                }
-                scan_rule_dir(&h.join(".gemini/config/rules"), ".md", None, |fp| {
-                    let trigger = detect_rule_trigger(&fp);
-                    push_rule(&fp, display_with_tilde(&fp, home), "user_global", trigger, true);
-                });
-            }
-        }
-        "opencode" => {
-            if let Some(d) = opencode_home_dir(home) {
-                let p = d.join("AGENTS.md");
-                push_rule(&p, display_with_tilde(&p, home), "user_global", "always_on", true);
-            }
-        }
-        "grok" => {
-            if let Some(h) = home {
-                for rel in [".grok/GROK.md", ".grok/AGENTS.md"] {
-                    let p = h.join(rel);
-                    push_rule(&p, display_with_tilde(&p, home), "user_global", "always_on", true);
-                }
-            }
-        }
-        _ => {}
-    }
-
-    // 2. 扫描项目级规则（带软链防越界守卫）
-    if let Some(root) = local_root {
-        let actual_loaded = resolve_actual_native_rule_paths(agent_id, root, None);
-        for (rel, abs) in actual_loaded {
-            let trigger = detect_rule_trigger(&abs);
-            let layer = if rel.contains('/') { "project_subdir" } else { "project_root" };
-            push_rule(&abs, rel, layer, trigger, true);
+    for scope in super::layout::scopes(agent_id,local_root,home){
+        for (p,active) in scope.rules(){
+            let disp=if scope.project {p.strip_prefix(scope.base).unwrap_or(&p).to_string_lossy().replace('\\',"/")}else{display_with_tilde(&p,home)};
+            let layer=if !scope.project{"user_global"}else if disp.contains('/'){"project_subdir"}else{"project_root"};
+            push_rule(&p,disp,layer,detect_rule_trigger(&p),active);
         }
     }
-
     // 3. 扫描 Skills（五类来源：项目目录 / 项目清单 / 用户全局 / 插件捆绑 / 同名被遮蔽）
     let mut raw_skills: Vec<(String, String, String, String, String, String)> = Vec::new();
     // 顺序即优先级（高 -> 低）：项目目录 > 项目清单 > 用户全局 > 插件捆绑
     if let Some(root) = local_root {
-        let proj_skill_dirs: &[&str] = match agent_id {
-            "codex" => &[".codex/skills", ".agents/skills"],
-            "claude" => &[".claude/skills", ".claude/commands"],
-            "opencode" => &[".opencode/skills", ".claude/skills", ".agents/skills"],
-            "antigravity" | "gemini" => &[".agents/skills"],
-            "cursor" | "grok" => &[".agents/skills"],
-            _ => &[".agents/skills"],
-        };
-        for rel in proj_skill_dirs {
-            let dir = root.join(rel);
-            for (name, desc, fp, body) in scan_skills_in_dir(&dir, Some(root), rel == &".claude/commands") {
+        for dir in super::layout::Paths::new(agent_id,root,true).into_iter().flat_map(|s|s.skills()){
+            for (name, desc, fp, body) in scan_skills_in_dir(&dir, Some(root), dir.ends_with("commands")) {
                 let disp = fp
                     .strip_prefix(root)
                     .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -987,57 +804,20 @@ fn scan_native_profile_uncached(
         }
     }
 
-    // 用户全局 Skills 与插件捆绑 Skills
-    match agent_id {
-        "codex" => {
-            if let Some(d) = codex_home_dir(home) {
-                for (name, desc, fp, body) in scan_skills_in_dir(&d.join("skills"), None, false) {
-                    raw_skills.push((name, desc, display_with_tilde(&fp, home), crate::storage::display_path(&fp), "user_global".into(), body));
-                }
-                for (name, desc, fp, body) in scan_plugin_skills(&d.join("plugins")) {
-                    raw_skills.push((name, desc, display_with_tilde(&fp, home), crate::storage::display_path(&fp), "plugin_bundled".into(), body));
-                }
+    if let Some(scope)=home.and_then(|h|super::layout::Paths::new(agent_id,h,false)){
+        for dir in scope.skills(){
+            if !super::layout::safe(&dir){continue}
+            for (name,desc,fp,body) in scan_skills_in_dir(&dir,Some(&dir),dir.ends_with("commands")){
+                raw_skills.push((name,desc,display_with_tilde(&fp,home),crate::storage::display_path(&fp),"user_global".into(),body));
             }
         }
-        "claude" => {
-            if let Some(d) = claude_home_dir(home) {
-                for (name, desc, fp, body) in scan_skills_in_dir(&d.join("skills"), None, false) {
-                    raw_skills.push((name, desc, display_with_tilde(&fp, home), crate::storage::display_path(&fp), "user_global".into(), body));
-                }
-                for (name, desc, fp, body) in scan_skills_in_dir(&d.join("commands"), None, true) {
-                    raw_skills.push((name, desc, display_with_tilde(&fp, home), crate::storage::display_path(&fp), "user_global".into(), body));
-                }
+        if let Some(dir)=scope.plugins(){
+            for (name,desc,fp,body) in scan_plugin_skills(&dir){
+                raw_skills.push((name,desc,display_with_tilde(&fp,home),crate::storage::display_path(&fp),"plugin_bundled".into(),body));
             }
         }
-        "antigravity" | "gemini" => {
-            if let Some(h) = home {
-                for (name, desc, fp, body) in scan_skills_in_dir(&h.join(".gemini/config/skills"), None, false) {
-                    raw_skills.push((name, desc, display_with_tilde(&fp, home), crate::storage::display_path(&fp), "user_global".into(), body));
-                }
-                for (name, desc, fp, body) in scan_plugin_skills(&h.join(".gemini/config/plugins")) {
-                    raw_skills.push((name, desc, display_with_tilde(&fp, home), crate::storage::display_path(&fp), "plugin_bundled".into(), body));
-                }
-            }
-        }
-        "opencode" => {
-            if let Some(d) = opencode_home_dir(home) {
-                for (name, desc, fp, body) in scan_skills_in_dir(&d.join("skills"), None, false) {
-                    raw_skills.push((name, desc, display_with_tilde(&fp, home), crate::storage::display_path(&fp), "user_global".into(), body));
-                }
-            }
-        }
-        "grok" => {
-            if let Some(h) = home {
-                for (name, desc, fp, body) in scan_plugin_skills(&h.join(".grok/plugins")) {
-                    raw_skills.push((name, desc, display_with_tilde(&fp, home), crate::storage::display_path(&fp), "plugin_bundled".into(), body));
-                }
-            }
-        }
-        _ => {}
     }
-
-    // 同名 Skill 遮蔽判定（Claude 为个人级覆盖项目级，其余为项目级优先于个人级）
-    if agent_id == "claude" {
+    if devpulse_core::agent_layouts::layout(agent_id).is_some_and(|l|l.user_first){
         raw_skills.sort_by_key(|(_, _, _, _, src, _)| match src.as_str() {
             "user_global" => 0,
             "plugin_bundled" => 1,
@@ -1184,29 +964,6 @@ fn scan_native_profile_uncached(
         skill_bodies,
         native_mcps,
         shadowed_mcps,
-    }
-}
-
-fn scan_rule_dir(dir: &Path, ext: &str, confine_root: Option<&Path>, mut on_file: impl FnMut(PathBuf)) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut paths: Vec<PathBuf> = rd
-        .flatten()
-        .take(64)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(ext))
-        })
-        .collect();
-    paths.sort();
-    for p in paths {
-        if let Some(root) = confine_root
-            && !is_confined_rule_file(root, &p, MAX_RULE_FILE_BYTES)
-        {
-            continue;
-        }
-        on_file(p);
     }
 }
 

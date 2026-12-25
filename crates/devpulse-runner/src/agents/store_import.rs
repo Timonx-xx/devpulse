@@ -12,14 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::discovery_cache::{
-    MAX_RULE_FILE_BYTES, ParsedNativeContext, codex_home_dir, display_with_tilde, normalize_path_key, read_text_capped, scan_skills_in_dir,
+    ParsedNativeContext, display_with_tilde, normalize_path_key, read_text_capped,
 };
-
-/// `~/.claude.json` 含历史记录，常有数 MB。
-const MAX_CONFIG: u64 = 16 * 1024 * 1024;
-
-/// 共享中心支持的三类 Agent，与 `store_pkg::AGENTS` 一致。
-pub use devpulse_core::store_pkg::AGENTS;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LocalItem {
@@ -66,6 +60,7 @@ pub fn list(parsed: &[(&str, ParsedNativeContext)], root: Option<&Path>, home: O
     };
     for (agent, ctx) in parsed {
         for r in &ctx.profile.rules {
+            if !r.actually_loaded {continue}
             push(agent, rule_item(agent, source(&r.raw_path), r.path.clone(), r.raw_path.clone(), r.bytes));
         }
         for s in &ctx.profile.skills {
@@ -74,14 +69,6 @@ pub fn list(parsed: &[(&str, ParsedNativeContext)], root: Option<&Path>, home: O
                 push(agent, skill_item(agent, source(&s.raw_path), s.name.clone(), s.description.clone(), s.path.clone(), s.raw_path.clone()));
             }
         }
-    }
-    for (kind, name, desc, path, bytes) in gemini_cli(home) {
-        let (disp, raw) = (display_with_tilde(&path, home), crate::storage::display_path(&path));
-        push("gemini", if kind == "rule" {
-            rule_item("gemini", "user".into(), disp, raw, bytes)
-        } else {
-            skill_item("gemini", "user".into(), name, desc, disp, raw)
-        });
     }
     for (agent, ..) in parsed {
         for (path, source, name, mcp) in local_mcps(agent, root, home) {
@@ -97,46 +84,10 @@ pub fn list(parsed: &[(&str, ParsedNativeContext)], root: Option<&Path>, home: O
     out
 }
 
-/// 独立 Gemini CLI 的用户目录；`discovery_cache` 只覆盖 `~/.gemini/config`。
-fn gemini_cli(home: Option<&Path>) -> Vec<(&'static str, String, String, PathBuf, u64)> {
-    let Some(dir) = home.map(|h| h.join(".gemini")) else { return Vec::new() };
-    let rule = dir.join("GEMINI.md");
-    let mut out = Vec::new();
-    if let Some((_, bytes, _)) = read_text_capped(&rule, MAX_RULE_FILE_BYTES) {
-        out.push(("rule", String::new(), String::new(), rule, bytes));
-    }
-    out.extend(scan_skills_in_dir(&dir.join("skills"), None, false).into_iter().map(|(n, d, p, _)| ("skill", n, d, p, 0)));
-    out
-}
-
 /// 各 Agent 配置文件里的 MCP。
 fn local_mcps(agent: &str, root: Option<&Path>, home: Option<&Path>) -> Vec<(PathBuf, &'static str, String, McpTemplate)> {
-    let mut files: Vec<(PathBuf, &'static str)> = Vec::new();
-    match agent {
-        "codex" => {
-            files.extend(codex_home_dir(home).map(|d| (d.join("config.toml"), "user")));
-            files.extend(root.map(|r| (r.join(".codex/config.toml"), "project")));
-        }
-        "claude" => {
-            files.extend(home.map(|h| (h.join(".claude.json"), "user")));
-            files.extend(root.map(|r| (r.join(".mcp.json"), "project")));
-        }
-        "gemini" => {
-            for rel in [".gemini/settings.json", ".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] {
-                files.extend(home.map(|h| (h.join(rel), "user")));
-            }
-            files.extend(root.map(|r| (r.join(".gemini/settings.json"), "project")));
-        }
-        _ => {}
-    }
-    let mut out = Vec::new();
-    for (path, source) in files {
-        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_CONFIG) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let toml = path.extension().is_some_and(|e| e == "toml");
-        let Some(cfg) = (if toml { toml::from_str::<Value>(&text).ok() } else { serde_json::from_str(&text).ok() }) else { continue };
+    let mut out=Vec::new();
+    for (path, source, cfg) in super::layout::configs(agent,root,home){
         let mut add = |servers: Option<&Value>, source| {
             for (name, server) in servers.and_then(Value::as_object).into_iter().flatten() {
                 if let Some(t) = template(server) {
@@ -144,7 +95,7 @@ fn local_mcps(agent: &str, root: Option<&Path>, home: Option<&Path>) -> Vec<(Pat
                 }
             }
         };
-        add(cfg.get(if toml { "mcp_servers" } else { "mcpServers" }), source);
+        add(cfg.get("mcpServers"), source);
         // Claude 按项目路径存放的个人配置
         if let (Some(root), Some(projects)) = (root, cfg.get("projects").and_then(Value::as_object)) {
             let want = normalize_path_key(&root.to_string_lossy());
@@ -311,7 +262,7 @@ fn lists_agent_dirs_and_reads_only_listed_paths() {
     let cache = AgentProfileCache::new();
     let ov = AgentExtensionOverrides::default();
     // 只传项目目录，避免受本机 CODEX_HOME 等环境变量影响
-    let parsed: Vec<_> = AGENTS.iter()
+    let parsed: Vec<_> = ["claude","codex","gemini"].iter()
         .map(|a| (*a, cache.get_or_scan_with_home(a, DriverKind::Acp, None, Some(&root), (*a == "gemini").then_some(home.as_path()), &ov, true)))
         .collect();
     let items = list(&parsed, Some(&root), Some(&home));
@@ -343,7 +294,7 @@ fn mcp_configs_become_templates_without_values() {
         r#"{{"mcpServers":{{"docs":{{"type":"http","url":"https://docs.example.com/mcp?key={value}","headers":{{"X-Api-Key":"{value}"}}}},"empty":{{}}}}}}"#
     )).unwrap();
     std::fs::write(root.join(".gemini/settings.json"), "不是 JSON").unwrap();
-    let all: Vec<_> = AGENTS.iter().flat_map(|a| local_mcps(a, Some(&root), None)).filter(|m| m.1 == "project").collect();
+    let all=local_mcps("codex", Some(&root), None);
     assert_eq!(all.iter().map(|m| m.2.as_str()).collect::<Vec<_>>(), ["docs", "db"]);
     assert_eq!(all[0].3.url, "https://docs.example.com/mcp?key=${KEY}");
     assert_eq!(all[0].3.headers[0].key, "X-Api-Key");

@@ -79,6 +79,15 @@ pub fn scan_conflicts(
 
     // 内容完全相同的规则被重复加载
     let loaded: Vec<_> = p.rules.iter().filter(|r| r.actually_loaded && r.bytes > 0).collect();
+    for r in p.rules.iter().filter(|r|!r.actually_loaded){
+        if let Some(first)=loaded.iter().find(|w|(w.layer=="user_global")== (r.layer=="user_global")){
+            out.push(NativeConflictItem{
+                area:"rules".into(),kind:"rule_shadowed".into(),title:"规则未加载".into(),
+                winner:first.path.clone(),winner_path:Some(first.raw_path.clone()),loser:r.path.clone(),
+                loser_path:Some(r.raw_path.clone()),advice:"当前产品按优先级或指定路径加载规则，请核对生效文件。".into()
+            });
+        }
+    }
     for (i, r) in loaded.iter().enumerate() {
         if let Some(first) = loaded[..i].iter().find(|x| x.content_hash == r.content_hash) {
             out.push(NativeConflictItem {

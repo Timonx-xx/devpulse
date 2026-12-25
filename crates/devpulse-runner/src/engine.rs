@@ -1347,9 +1347,9 @@ impl Engine {
             .and_then(|p| p.local_path)
             .map(PathBuf::from)
             .filter(|p| p.is_dir());
-        let parsed: Vec<_> = agents::store_import::AGENTS
+        let parsed: Vec<_> = devpulse_core::agent_layouts::LAYOUTS
             .iter()
-            .map(|id| (*id, self.agent_profile_context(id, project_id, root.as_deref(), false)))
+            .map(|l| (l.id.as_str(), self.agent_profile_context(&l.id, project_id, root.as_deref(), false)))
             .collect();
         agents::store_import::list(&parsed, root.as_deref(), agents::mcp_merge::home_dir().as_deref())
     }

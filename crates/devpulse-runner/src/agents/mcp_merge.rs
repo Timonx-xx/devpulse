@@ -1076,142 +1076,20 @@ pub fn discover_native_mcps_layered(
     home: Option<&Path>,
 ) -> Vec<NativeMcpEntry> {
     let id = agent_id.trim().to_ascii_lowercase();
-    let mut all: Vec<NativeMcpEntry> = Vec::new();
-    let mut insert_all = |list: Vec<NativeMcpEntry>| all.extend(list);
-
-    const MAX_CFG_BYTES: u64 = 512 * 1024;
-    let read_capped = |p: &Path| -> Option<String> {
-        let meta = std::fs::metadata(p).ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CFG_BYTES {
-            return None;
-        }
-        std::fs::read_to_string(p).ok()
-    };
-
-    match id.as_str() {
-        "codex" => {
-            let codex_home = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-                .or_else(|| home.map(|h| h.join(".codex")));
-            if let Some(dir) = codex_home {
-                let p = dir.join("config.toml");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_codex_config_toml_mcp(&txt, "user_global", &p.to_string_lossy()));
-                }
-            }
-            if let Some(root) = local_root {
-                let p = root.join(".codex").join("config.toml");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_codex_config_toml_mcp(&txt, "project", &p.to_string_lossy()));
-                }
-            }
-        }
-        "claude" => {
-            let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty());
-            let proj_str = local_root.map(|p| p.to_string_lossy().into_owned());
-            if let Some(h) = home {
-                let p = h.join(".claude.json");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_json_mcp_servers(
-                        &txt,
-                        "mcpServers",
-                        "user_global",
-                        &p.to_string_lossy(),
-                        proj_str.as_deref(),
-                    ));
-                }
-            }
-            if let Some(cdir) = claude_dir {
-                let p = cdir.join(".claude.json");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_json_mcp_servers(
-                        &txt,
-                        "mcpServers",
-                        "user_global",
-                        &p.to_string_lossy(),
-                        proj_str.as_deref(),
-                    ));
-                }
-            }
-            if let Some(root) = local_root {
-                let p = root.join(".mcp.json");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_json_mcp_servers(&txt, "mcpServers", "project", &p.to_string_lossy(), None));
-                }
-            }
-        }
-        "antigravity" | "gemini" => {
-            if let Some(h) = home {
-                for rel in [
-                    ".gemini/config/mcp_config.json",
-                    ".gemini/antigravity/mcp_config.json",
-                    ".gemini/settings.json",
-                ] {
-                    let p = h.join(rel);
-                    if let Some(txt) = read_capped(&p) {
-                        insert_all(parse_json_mcp_servers(&txt, "mcpServers", "user_global", &p.to_string_lossy(), None));
-                    }
-                }
-                // 插件捆绑的 mcp_config.json（限深度 1）
-                let plugins_dir = h.join(".gemini/config/plugins");
-                if let Ok(rd) = std::fs::read_dir(&plugins_dir) {
-                    for ent in rd.flatten().take(64) {
-                        let p = ent.path().join("mcp_config.json");
-                        if let Some(txt) = read_capped(&p) {
-                            insert_all(parse_json_mcp_servers(&txt, "mcpServers", "plugin", &p.to_string_lossy(), None));
-                        }
-                    }
-                }
-            }
-        }
-        "opencode" => {
-            let xdg = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-                .or_else(|| home.map(|h| h.join(".config")));
-            if let Some(cfg_dir) = xdg {
-                let p = cfg_dir.join("opencode").join("opencode.json");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_json_mcp_servers(&txt, "mcp", "user_global", &p.to_string_lossy(), None));
-                }
-            }
-            if let Some(root) = local_root {
-                let p = root.join("opencode.json");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_json_mcp_servers(&txt, "mcp", "project", &p.to_string_lossy(), None));
-                }
-            }
-        }
-        "cursor" => {
-            if let Some(h) = home {
-                let p = h.join(".cursor/mcp.json");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_json_mcp_servers(&txt, "mcpServers", "user_global", &p.to_string_lossy(), None));
-                }
-            }
-            if let Some(root) = local_root {
-                let p = root.join(".cursor/mcp.json");
-                if let Some(txt) = read_capped(&p) {
-                    insert_all(parse_json_mcp_servers(&txt, "mcpServers", "project", &p.to_string_lossy(), None));
-                }
-            }
-        }
-        "grok" => {
-            if let Some(h) = home {
-                for rel in [".grok/mcp.json", ".grok/settings.json"] {
-                    let p = h.join(rel);
-                    if let Some(txt) = read_capped(&p) {
-                        insert_all(parse_json_mcp_servers(&txt, "mcpServers", "user_global", &p.to_string_lossy(), None));
-                    }
-                }
-            }
-        }
-        _ => {}
+    let mut all=Vec::new();
+    let project=local_root.map(|p|p.to_string_lossy().into_owned());
+    for (p,source,v) in super::layout::configs(&id,local_root,home){
+        let source=if source=="user"{"user_global"}else{source};
+        all.extend(parse_json_mcp_servers(&v.to_string(),"mcpServers",source,&p.to_string_lossy(),project.as_deref()));
     }
-
+    if let Some(dir)=home.and_then(|h|super::layout::Paths::new(&id,h,false)).and_then(|s|s.plugins()){
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten().take(64){
+            let p=entry.path().join("mcp_config.json");
+            if super::layout::safe(&p) && let Some((txt,..))=super::discovery_cache::read_text_capped(&p,512*1024){
+                all.extend(parse_json_mcp_servers(&txt,"mcpServers","plugin",&p.to_string_lossy(),None));
+            }
+        }
+    }
     all
 }
 
