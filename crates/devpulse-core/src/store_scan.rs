@@ -78,7 +78,7 @@ static URL_USERINFO: LazyLock<Regex> =
 static EXTRA_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?ix)(?:["']|--|[?&])(?:api[_-]?key|access[_-]?token|client[_-]?secret|authorization|password|passwd|secret|token|signature|sig)"#,
-        r#"(?:(?:["']\s*:\s*)|(?:=\s*)|(?:[ \t]+))"#,
+        r#"(?:(?:["']\s*:\s*)|(?:=\s*)|(?:[\x20\t]+))"#,
         r#"(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^&\s,"']+))"#,
     )).unwrap()
 });

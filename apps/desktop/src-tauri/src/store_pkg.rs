@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use devpulse_core::store_pkg::{self, MAX_FILE, MAX_FILES, MAX_TOTAL, PkgFile, SKILL_FILE};
+use devpulse_core::store_pkg::{MAX_FILE, MAX_FILES, MAX_TOTAL, PkgFile, SKILL_FILE};
 use devpulse_core::store_scan::{self, Inspection, Metadata, ScanReport};
 use serde::Serialize;
 
@@ -94,7 +94,7 @@ fn reads_skill_directory_and_refuses_symlinks_and_oversize() {
     let got = read_skill(&root).unwrap();
     assert_eq!(got.name, "review");
     assert_eq!(got.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["SKILL.md", "scripts/run.sh"]);
-    assert!(store_pkg::build("skill", &["claude".into()], &got.files).unwrap().0.files[1].script);
+    assert!(devpulse_core::store_pkg::build("skill", &["claude".into()], &got.files).unwrap().0.files[1].script);
     std::fs::write(root.join("big"), vec![0; MAX_FILE + 1]).unwrap();
     assert!(read_skill(&root).is_err());
     std::fs::remove_file(root.join("big")).unwrap();
