@@ -512,6 +512,7 @@ export function NewTaskPage({
   return (
     <div className="page newtask">
       <Toolbar title="新任务" />
+      <div className="nt-stage">
       <div className="nt-hero" data-tauri-drag-region>
         <AgentCluster current={agentId} />
         <h1 className="hero">
@@ -725,6 +726,7 @@ export function NewTaskPage({
             </div>
           </div>
         </div>
+      </div>
       </div>
       {reqModalOpen && (
         <TaskRequirementModal
