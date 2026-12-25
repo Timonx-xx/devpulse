@@ -14,7 +14,6 @@ import {
   type HubRequirementBatch,
   type HubRequirementItem,
   type ImportedRequirementDoc,
-  type ModelInfo,
   type QaAgentInfo,
   type RequirementBatch,
   type RequirementDispatchMode,
@@ -24,6 +23,7 @@ import {
 import { actions, toast, toastError } from "../store";
 import { Icon } from "./Icon";
 import { confirmDialog } from "./Modals";
+import { ModelPicker, useAgentModel } from "./ModelPicker";
 import { Select } from "./Select";
 
 export interface RequirementSplitPanelProps {
@@ -101,9 +101,7 @@ export function RequirementSplitPanel({
   const [agents, setAgents] = useState<QaAgentInfo[]>([]);
   const [decomposeMode, setDecomposeMode] = useState<"agent" | "deterministic">("agent");
   const [agentId, setAgentId] = useState("codex");
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [modelId, setModelId] = useState("");
-  const [effort, setEffort] = useState("");
+  const { choice: modelChoice, setChoice: setModelChoice, prepare: prepareModel } = useAgentModel("codex", "dp.reqModel");
   const [extraInstructions, setExtraInstructions] = useState("");
   const [detectedEnds, setDetectedEnds] = useState<{ id: string; name: string; paths: string[] }[]>([]);
   const [runningId, setRunningId] = useState<string | null>(null);
@@ -227,15 +225,6 @@ export function RequirementSplitPanel({
       setTargetBindingId("");
     }
   }, [bitableOptions, targetBindingId]);
-
-  // Codex 可选模型
-  useEffect(() => {
-    if (agentId !== "codex") return;
-    api
-      .agentModels("codex", false)
-      .then((list) => setModels(list))
-      .catch(() => setModels([]));
-  }, [agentId]);
 
   const loadBatches = async () => {
     setLoadingBatches(true);
@@ -437,13 +426,14 @@ export function RequirementSplitPanel({
     setStage("decompose");
 
     try {
+      const mc = mode === "agent" && agentId === "codex" ? await prepareModel() : null;
       const res = await api.reqDecomposeStart({
         project_id: projectId,
         doc,
         mode,
         agent: agentId,
-        model: agentId === "codex" && modelId ? modelId : null,
-        effort: agentId === "codex" && effort ? effort : null,
+        model: mc?.model ?? null,
+        effort: mc?.effort ?? null,
         extra_instructions: extraInstructions.trim() || null,
       });
       if (res.detected_ends?.length) setDetectedEnds(res.detected_ends);
@@ -864,28 +854,7 @@ export function RequirementSplitPanel({
                       onChange={setAgentId}
                       options={availableAgentOptions}
                     />
-                    {agentId === "codex" && models.length > 0 && (
-                      <Select
-                        label="模型"
-                        value={modelId}
-                        onChange={setModelId}
-                        placeholder="默认模型"
-                        options={[{ value: "", label: "默认模型" }, ...models.map((m) => ({ value: m.id, label: m.name || m.id }))]}
-                      />
-                    )}
-                    {agentId === "codex" && (
-                      <Select
-                        label="推理强度"
-                        value={effort}
-                        onChange={setEffort}
-                        options={[
-                          { value: "", label: "默认" },
-                          { value: "low", label: "low" },
-                          { value: "medium", label: "medium" },
-                          { value: "high", label: "high" },
-                        ]}
-                      />
-                    )}
+                    {agentId === "codex" && <ModelPicker value={modelChoice} onChange={setModelChoice} />}
                   </>
                 )}
                 <input

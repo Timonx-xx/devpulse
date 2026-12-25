@@ -11,7 +11,7 @@ import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
 import { cleanDeviceName } from "../deviceName";
 import { Limits } from "../overview/Limits";
-import { effortLabel, modelName, useModels } from "../components/ModelPicker";
+import { effortLabel, modelName, useAgentModel } from "../components/ModelPicker";
 import { Usage, USAGE_INITIAL_STATE, type UsageViewState } from "../overview/Usage";
 import { addProjectFlow } from "./NewTaskPage";
 
@@ -78,7 +78,7 @@ function LiveView() {
   const agents = useStore((s) => s.agents);
   const enabledAgents = agents.filter((a) => a.enabled);
   const activeAgentId = (settings?.default_agent && enabledAgents.some((a) => a.id === settings.default_agent)) ? settings.default_agent : enabledAgents[0]?.id ?? "codex";
-  const { models } = useModels(activeAgentId);
+  const { choice: activeModel, models } = useAgentModel(activeAgentId);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);
   const [pick, setPick] = useState<Pick>(null);
@@ -152,7 +152,7 @@ function LiveView() {
         </Section>
       )}
       <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"}
-        devices={devices} localId={localId} hub={hub} sync={sync} engines={enabledAgents.map(a => a.id)} model={settings?.model ? `${modelName(models, settings.model)}${settings.effort ? ` · ${effortLabel(settings.effort)}` : ""}` : "默认模型"} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
+        devices={devices} localId={localId} hub={hub} sync={sync} engines={enabledAgents.map(a => a.id)} model={activeModel.model ? `${modelName(models, activeModel.model)}${activeModel.effort ? ` · ${effortLabel(activeModel.effort)}` : ""}` : "默认模型"} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
       <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button>}>
         {working.length === 0 && <p className="ov-none">{pick ? "当前筛选下没有进行中的任务" : "没有进行中的任务"}</p>}
         {working.map((t) => {

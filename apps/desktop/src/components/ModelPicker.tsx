@@ -2,7 +2,8 @@ import { AgentMark } from "./AgentMark";
 import { useEffect, useRef, useState } from "react";
 import { agentDisplayName } from "../agent";
 import { api, errText, type AgentConfig, type ModelInfo } from "../api";
-import { actions, useStore } from "../store";
+import { choiceKey, fitEffort, loadChoice, resolveChoice, saveChoice, type ModelChoice } from "../modelChoice";
+import { actions, toast, useStore } from "../store";
 import { Icon } from "./Icon";
 import { Menu } from "./Menu";
 
@@ -88,7 +89,10 @@ export function invalidateModelsCache(agentId?: string) {
 /** 按 Agent ID 拉取并缓存可用模型目录；命中本地缓存立即返回并静默后台更新，切 Agent 不闪「正在读取」。 */
 export function useModels(agentId = "codex") {
   const key = agentId || "codex";
-  const [models, setModels] = useState<ModelInfo[] | null>(() => cachedOrStoredModels(key));
+  const [loaded, setLoaded] = useState<{ key: string; models: ModelInfo[] | null }>(() => ({ key, models: cachedOrStoredModels(key) }));
+  const setModels = (models: ModelInfo[] | null) => setLoaded({ key, models });
+  // 切换 Agent 的首帧状态还属于旧 Agent，直接读新 Agent 的缓存
+  const models = loaded.key === key ? loaded.models : cachedOrStoredModels(key);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const reqSeq = useRef(0);
@@ -132,9 +136,66 @@ export function useModels(agentId = "codex") {
 export const modelName = (models: ModelInfo[] | null, id: string | null | undefined) =>
   id ? models?.find((m) => m.id === id)?.name ?? id : null;
 
-export interface ModelChoice {
-  model: string | null;
-  effort: string | null;
+export type { ModelChoice };
+
+/** 该模型 ID 是否出现在其他 Agent 的目录里。 */
+function isForeignModel(agentId: string, model: string): boolean {
+  const ids = new Set(cache.keys());
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k?.startsWith(MODEL_STORAGE_PREFIX)) ids.add(k.slice(MODEL_STORAGE_PREFIX.length));
+    }
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+  ids.delete(agentId);
+  return [...ids].some((id) => cachedOrStoredModels(id)?.some((m) => m.id === model));
+}
+
+const PREPARE_TIMEOUT = 3000;
+
+/**
+ * 某个 Agent 的模型选择。值按 Agent 归属推导，切换 Agent 即得到它自己的上次选择或默认，不会残留别家模型。
+ * `prepare` 在发送前调用：必要时等待模型目录，配对非法则纠正、记住并提示。
+ */
+export function useAgentModel(agentId: string, storageKey?: string) {
+  const key = storageKey ?? choiceKey(agentId);
+  const cfg = useStore((s) => s.agents).find((a) => a.id === agentId);
+  const settings = useStore((s) => s.settings);
+  const { models } = useModels(agentId);
+  const [picked, setPicked] = useState<{ key: string; value: ModelChoice } | null>(null);
+  const last = picked?.key === key ? picked.value : loadChoice(key);
+  const resolve = (list: ModelInfo[] | null) =>
+    resolveChoice({ agentId, last, cfg, settings, models: list, foreign: (m) => isForeignModel(agentId, m) });
+  const { choice } = resolve(models);
+
+  const setChoice = (value: ModelChoice) => {
+    setPicked({ key, value });
+    saveChoice(key, value);
+    if (!storageKey && agentId === "codex" && settings) {
+      actions.saveSettings({ ...settings, model: value.model, effort: value.effort }).catch(() => {});
+    }
+  };
+
+  const prepare = async (): Promise<ModelChoice> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const list =
+      models ??
+      (await Promise.race([
+        fetchModelsCached(agentId).catch(() => null),
+        new Promise<null>((r) => { timer = setTimeout(() => r(null), PREPARE_TIMEOUT); }),
+      ]));
+    clearTimeout(timer);
+    const r = resolve(list);
+    if (r.rejected) {
+      setChoice(r.choice);
+      toast("已更正模型", `${cfg?.name ?? agentId} 不能使用 ${r.rejected}，已改用${r.choice.model ? ` ${modelName(list, r.choice.model)}` : "默认模型"}`, "warn");
+    }
+    return r.choice;
+  };
+
+  return { choice, setChoice, prepare, models };
 }
 
 const DRIVER_SHORT: Record<string, string> = {
@@ -270,13 +331,18 @@ export function ModelPicker({
   const { models, loading, error, reload } = useModels(agentId);
   const def = models?.find((m) => m.is_default);
   const cur = value.model ? models?.find((m) => m.id === value.model) : def;
-  const effort = value.model ? value.effort ?? cur?.default_effort : def?.default_effort;
+  const effort = fitEffort(cur, value.model ? value.effort ?? cur?.default_effort ?? null : def?.default_effort ?? null);
   const name = value.model ? cur?.name ?? value.model : "默认模型";
 
   const applyCustom = () => {
     const id = customId.trim();
     if (!id) return;
-    onChange({ model: id, effort: null });
+    const known = models?.some((m) => m.id === id);
+    if (!known && models?.length && isForeignModel(agentId, id)) {
+      toast("模型不可用", `${id} 是其他 Agent 的模型。确需在 ${agentLabel} 使用，请到「设置 → Agent」补充自定义模型 ID`, "warn");
+      return;
+    }
+    onChange({ model: id, effort: null, ...(known ? {} : { custom: true }) });
     setCustomId("");
     setOpen(false);
   };

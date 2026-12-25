@@ -13,7 +13,7 @@ import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentMark } from "../components/AgentMark";
-import { AgentPicker, ModelPicker, useModels, type ModelChoice } from "../components/ModelPicker";
+import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
 import { buildPilotFunnel, humanizePilotError, type PilotActionKind, type PilotStage } from "../pilot";
 import { projectOptions, validProjectId } from "../projects";
@@ -106,10 +106,7 @@ export function NewTaskPage({
   }, [enabledAgents, settings?.default_agent]);
 
   const [agentId, setAgentId] = useState<string>(defaultAgentId);
-  const [modelChoice, setModelChoice] = useState<ModelChoice>({
-    model: settings?.model ?? null,
-    effort: settings?.effort ?? null,
-  });
+  const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel, models } = useAgentModel(agentId);
 
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
   const [scratch, setScratch] = useState(!!initialScratch);
@@ -187,8 +184,6 @@ export function NewTaskPage({
   useEffect(() => {
     if (enabledAgents.length > 0 && !enabledAgents.some((a) => a.id === agentId)) {
       setAgentId(defaultAgentId);
-      const cfg = enabledAgents.find((a) => a.id === defaultAgentId);
-      setModelChoice({ model: cfg?.default_model ?? null, effort: cfg?.default_effort ?? null });
     }
   }, [enabledAgents, agentId, defaultAgentId]);
 
@@ -308,7 +303,6 @@ export function NewTaskPage({
     };
   }, [prompt, projectId, scratch, settings?.knowledge_off, pinnedKb, excludedKb, agentId, readOnly, taskProfileOverride, reqDraft, fromCapsule, slotOverrides]);
 
-  const { models } = useModels(agentId);
   const chosen = models?.find((m) => (modelChoice.model ? m.id === modelChoice.model : m.is_default));
   const noImage = !!chosen && !chosen.images && att.list.some((a) => a.kind === "image");
 
@@ -319,18 +313,6 @@ export function NewTaskPage({
   const onSelectAgent = (nextId: string) => {
     setAgentId(nextId);
     localStorage.setItem("dp.lastAgent", nextId);
-    const nextCfg = agents.find((a) => a.id === nextId);
-    setModelChoice({
-      model: nextCfg?.default_model ?? (nextId === "codex" ? settings?.model ?? null : null),
-      effort: nextCfg?.default_effort ?? (nextId === "codex" ? settings?.effort ?? null : null),
-    });
-  };
-
-  const onChangeModel = (v: ModelChoice) => {
-    setModelChoice(v);
-    if (agentId === "codex" && settings) {
-      actions.saveSettings({ ...settings, model: v.model, effort: v.effort }).catch(() => {});
-    }
   };
 
   const start = async () => {
@@ -344,6 +326,7 @@ export function NewTaskPage({
     try {
       localStorage.setItem("dp.lastProject", projectId);
       localStorage.setItem("dp.lastAgent", agentId);
+      const mc = await prepareModel();
       const d = await api.createTask(
         {
           source: fromCapsule?.source ?? (fromFeishu ? { kind: "feishu", name: fromFeishu.author } : { kind: "desktop" }),
@@ -357,8 +340,8 @@ export function NewTaskPage({
         },
         prompt,
         att.list.map((a) => a.path),
-        modelChoice.model,
-        modelChoice.effort,
+        mc.model,
+        mc.effort,
         {
           read_only: readOnly,
           pinned_kb: pinnedKb,

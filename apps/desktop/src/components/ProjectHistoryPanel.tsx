@@ -17,12 +17,12 @@ import {
   type KbRoot,
   type QaAgentInfo,
 } from "../api";
-import { toast, toastError, useStore } from "../store";
+import { toast, toastError } from "../store";
 import { Dialog } from "./Dialog";
 import { DiffView } from "./DiffView";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
-import { ModelPicker, type ModelChoice } from "./ModelPicker";
+import { ModelPicker, useAgentModel } from "./ModelPicker";
 import { Select } from "./Select";
 
 const PAGE_SIZE = 60;
@@ -1273,13 +1273,9 @@ function HistorySummaryDialog({
   onClose: () => void;
   onWritten: (path: string) => void;
 }) {
-  const settings = useStore((s) => s.settings);
   const [agents, setAgents] = useState<QaAgentInfo[]>([]);
   const [agent, setAgent] = useState<string>(() => localStorage.getItem("dp.kbQaAgent") ?? "codex");
-  const [modelChoice, setModelChoice] = useState<ModelChoice>(() => ({
-    model: settings?.model ?? null,
-    effort: settings?.effort ?? null,
-  }));
+  const { choice: modelChoice, setChoice: setModelChoice, prepare: prepareModel } = useAgentModel("codex", "dp.historyModel");
 
   const [endId, setEndId] = useState<string>(initialEndId);
   const [onlyImportant, setOnlyImportant] = useState<boolean>(initialOnlyImportant);
@@ -1417,11 +1413,12 @@ function HistorySummaryDialog({
     setWrittenPath(null);
     setStatusText("正在收集 Git 提交摘要…");
     try {
+      const mc = agent === "codex" ? await prepareModel() : null;
       const res = await api.projectHistorySummarizeStart({
         project_id: projectId,
         agent,
-        model: agent === "codex" ? modelChoice.model : null,
-        effort: agent === "codex" ? modelChoice.effort : null,
+        model: mc?.model ?? null,
+        effort: mc?.effort ?? null,
         rev: initialRev || null,
         end_id: endId,
         only_important: onlyImportant,
