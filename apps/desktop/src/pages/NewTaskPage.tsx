@@ -1,10 +1,10 @@
 import { AgentSetup } from "../components/AgentSetup";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, errText, type AgentProbe, type CodexProbe, type DocsState, type KnowledgeManifest, type PilotEnvCheck, type TaskProfile } from "../api";
-import { actions, activeSpaceOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { api, errText, timeAgo, type AgentProbe, type CodexProbe, type DocsState, type KnowledgeManifest, type PilotEnvCheck, type TaskProfile } from "../api";
+import { actions, activeSpaceOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
@@ -21,6 +21,7 @@ import { buildPilotFunnel, humanizePilotError, probeHint, type PilotActionKind, 
 import { projectOptions, validProjectId } from "../projects";
 import { RECHECK_MS, agentState, codexState, probeWithRetry } from "../agentProbe";
 import { completeOnboarding, needsOnboarding, takePilotReopen } from "../onboarding";
+import { computeNewTaskCanvasLayout, type NewTaskCanvasLayout } from "../newTaskLayout";
 
 // 探测结果只缓存「已就绪」；未就绪的结论随时可能过期，每次进入都重新探测
 let probeCache: CodexProbe | null = null;
@@ -96,7 +97,17 @@ export function NewTaskPage({
   const discovered = useStore((s) => s.discoveredAgents);
   const settings = useStore((s) => s.settings);
   const allTasks = useStore((s) => s.tasks);
+  const spaceTasks = useStore(scopedTasksOf);
   const briefs = useStore((s) => s.briefs);
+
+  const recentTasks = useMemo(
+    () =>
+      [...spaceTasks]
+        .filter((t) => !t.archived_at)
+        .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
+        .slice(0, 4),
+    [spaceTasks],
+  );
 
   const enabledAgents = useMemo(() => agents.filter((a) => a.enabled), [agents]);
   const defaultAgentId = useMemo(() => {
@@ -137,6 +148,51 @@ export function NewTaskPage({
   const att = useAttachments();
   const [docs, setDocs] = useState<DocsState | null>(null);
   const autoScaffolded = useRef(new Set<string>());
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [canvasLayout, setCanvasLayout] = useState<NewTaskCanvasLayout>(() => computeNewTaskCanvasLayout(0, 0));
+  const [stageHeight, setStageHeight] = useState<number>(0);
+
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current;
+    const stageEl = stageRef.current;
+    if (!scrollEl || !stageEl) return;
+
+    const measureViewport = () => {
+      const w = scrollEl.clientWidth;
+      const h = scrollEl.clientHeight;
+      if (w > 0 && h > 0) {
+        const next = computeNewTaskCanvasLayout(w, h);
+        setCanvasLayout((prev) =>
+          prev.scale === next.scale && prev.stageWidth === next.stageWidth && prev.narrow === next.narrow ? prev : next,
+        );
+      }
+    };
+
+    const measureStage = () => {
+      const h = stageEl.offsetHeight;
+      if (h > 0) setStageHeight((prev) => (prev === h ? prev : h));
+    };
+
+    measureViewport();
+    measureStage();
+
+    if (typeof ResizeObserver !== "undefined") {
+      const roScroll = new ResizeObserver(measureViewport);
+      const roStage = new ResizeObserver(measureStage);
+      roScroll.observe(scrollEl);
+      roStage.observe(stageEl);
+      window.addEventListener("resize", measureViewport);
+      return () => {
+        roScroll.disconnect();
+        roStage.disconnect();
+        window.removeEventListener("resize", measureViewport);
+      };
+    }
+
+    window.addEventListener("resize", measureViewport);
+    return () => window.removeEventListener("resize", measureViewport);
+  }, []);
 
   useEffect(() => {
     const onReopen = () => { takePilotReopen(); setPilotForcedOpen(true); };
@@ -512,7 +568,22 @@ export function NewTaskPage({
   return (
     <div className="page newtask">
       <Toolbar title="新任务" />
-      <div className="nt-stage">
+      <div className="nt-scroll" ref={scrollRef} data-nt-scale={canvasLayout.scale.toFixed(3)}>
+      <div
+        className="nt-sizer"
+        style={{
+          width: `${canvasLayout.scaledWidth}px`,
+          height: stageHeight > 0 ? `${Math.ceil(stageHeight * canvasLayout.scale)}px` : undefined,
+        }}
+      >
+      <div
+        ref={stageRef}
+        className={"nt-stage" + (canvasLayout.narrow ? " narrow-stage" : "")}
+        style={{
+          width: `${canvasLayout.stageWidth}px`,
+          transform: canvasLayout.scale !== 1 ? `scale(${canvasLayout.scale})` : undefined,
+        }}
+      >
       <div className="nt-hero" data-tauri-drag-region>
         <AgentCluster current={agentId} />
         <h1 className="hero">
@@ -726,6 +797,79 @@ export function NewTaskPage({
             </div>
           </div>
         </div>
+      </div>
+      <div className={"nt-shelf" + (recentTasks.length === 0 ? " empty-recent" : "")} data-testid="nt-shelf">
+        <div className="nt-quick-row" aria-label="快捷入口">
+          <button type="button" className="nt-quick-btn" onClick={() => actions.go({ kind: "capsules" })}>
+            <Icon name="relay" size={13} />{inTeam ? "协作胶囊" : "本机快照"}
+          </button>
+          {(selectedProject || projects.length > 0) && (
+            <button
+              type="button"
+              className="nt-quick-btn"
+              onClick={() => actions.go({ kind: "docs", projectId: selectedProject?.id ?? projects[0]?.id })}
+            >
+              <Icon name="book" size={13} />项目知识库
+            </button>
+          )}
+          {hasLocalRepo && selectedProject && (
+            <button
+              type="button"
+              className="nt-quick-btn"
+              onClick={() => actions.go({ kind: "git", projectId: selectedProject.id })}
+            >
+              <Icon name="branch" size={13} />代码与分支
+            </button>
+          )}
+          <button type="button" className="nt-quick-btn" onClick={() => actions.go({ kind: "overview" })}>
+            <Icon name="layers" size={13} />工作台概览
+          </button>
+          {inTeam && (
+            <button type="button" className="nt-quick-btn" onClick={() => actions.go({ kind: "team" })}>
+              <Icon name="team" size={13} />团队协作
+            </button>
+          )}
+        </div>
+        {recentTasks.length > 0 && (
+          <div className="nt-recent" data-testid="nt-recent-tasks">
+            <div className="nt-recent-h">
+              <span>最近任务</span>
+              <span>继续最近的工作</span>
+            </div>
+            <div className="nt-recent-grid">
+              {recentTasks.map((t) => {
+                const proj = projects.find((p) => p.id === t.project_id) ?? spaceProjects.find((p) => p.id === t.project_id);
+                const statusLabel =
+                  t.status === "active"
+                    ? "进行中"
+                    : t.status === "attention"
+                      ? "待处理"
+                      : t.status === "stopped"
+                        ? "已停止"
+                        : "已完成";
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className="nt-recent-item"
+                    onClick={() => actions.go({ kind: "task", id: t.id })}
+                  >
+                    <div className="nt-recent-top">
+                      <span className={"nt-recent-dot " + t.status} aria-hidden="true" />
+                      <span className="nt-recent-t" title={t.title}>{t.title}</span>
+                    </div>
+                    <div className="nt-recent-meta">
+                      <span>{t.scratch ? "临时会话" : (proj?.name ?? "独立任务")} · {statusLabel}</span>
+                      <time>{timeAgo(t.updated_at)}</time>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+      </div>
       </div>
       </div>
       {reqModalOpen && (

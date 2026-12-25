@@ -2310,6 +2310,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tauri_conf_enforces_main_window_minimum_size() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse tauri.conf.json");
+        let windows = conf["app"]["windows"]
+            .as_array()
+            .expect("app.windows array");
+        let main = windows
+            .iter()
+            .find(|w| w["label"] == "main")
+            .expect("main window config");
+        let min_w = main["minWidth"].as_u64().expect("main.minWidth");
+        let min_h = main["minHeight"].as_u64().expect("main.minHeight");
+        let init_w = main["width"].as_u64().expect("main.width");
+        let init_h = main["height"].as_u64().expect("main.height");
+        assert!(min_w >= 1024, "main.minWidth should be >= 1024, got {min_w}");
+        assert!(min_h >= 680, "main.minHeight should be >= 680, got {min_h}");
+        assert!(init_w >= min_w, "main.width ({init_w}) must be >= minWidth ({min_w})");
+        assert!(init_h >= min_h, "main.height ({init_h}) must be >= minHeight ({min_h})");
+    }
+
     fn decode_base64_ascii(input: &str) -> Option<String> {
         const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();

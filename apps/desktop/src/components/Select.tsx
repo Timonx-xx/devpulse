@@ -25,7 +25,11 @@ export function Select({ value, options, onChange, icon, placeholder = "请选�
         <Icon name="chevronDown" size={12} className="select-c" />
       </button>
       {open && (
-        <Menu role="listbox" anchor={{ el: ref.current!, minWidth: ref.current!.offsetWidth }} onClose={() => setOpen(false)}>
+        <Menu
+          role="listbox"
+          anchor={{ el: ref.current!, minWidth: Math.max(ref.current!.offsetWidth, Math.round(ref.current!.getBoundingClientRect().width)) }}
+          onClose={() => setOpen(false)}
+        >
           {options.map((o) => (
             <button key={o.value} type="button" role="option" aria-selected={o.value === value} onClick={() => { setOpen(false); onChange(o.value); }}>
               <Icon name="check" className={o.value === value ? "" : "invisible"} />
