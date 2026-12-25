@@ -3,7 +3,7 @@ import { AgentMark } from "./AgentMark";
 import type { TaskDetail, TaskSource } from "../api";
 import { agentDisplayName } from "../agent";
 import { useStore } from "../store";
-import { sourceLabels, taskSource } from "../taskSource";
+import { sourceCaption, sourceLabels, taskSource } from "../taskSource";
 import { clock, useNow } from "../time";
 import { Avatar, STATUS_TEXT } from "./Status";
 import { Icon } from "./Icon";
@@ -50,7 +50,7 @@ export function SessionInfo({ detail, project, close }: { detail: TaskDetail; pr
     : last?.status === "failed" ? "执行失败" : last?.status === "waiting_input" || s.status === "waiting_input" ? "等待审批" : STATUS_TEXT[task.status];
   return <aside aria-label="会话信息" className="sidepanel session-info">
     <section><h3>环境<button className="btn icon ghost mini" title="关闭" aria-label="关闭会话信息" onClick={close}><Icon name="x" size={14} /></button></h3>
-      <Line icon={src ? <SourceMark source={src} /> : <Icon name="user" />}>{src ? sourceLabels[src.kind] : "来源未记录"}{src?.group && <small> · {src.group}</small>}</Line>
+      <Line icon={src ? <SourceMark source={src} /> : <Icon name="user" />}>{src ? sourceCaption(src) : "来源未记录"}</Line>
       {name && <Line icon={<Avatar name={name} />}>{name} <small>发起</small></Line>}
       <Line icon={<AgentMark engine={s.engine} />}>{agentDisplayName(s.engine, agents)} <small>执行</small></Line>
       <Line icon={<Icon name="device" />}>{devices[s.exec_device] || (local ? "本机" : "其他设备")}</Line>

@@ -111,7 +111,7 @@ describe("LinkMap 概览层级", () => {
     );
 
     expect(html).toContain("发起方 · 本机工作台 · 项目");
-    expect(html).toContain("route-hub local");
+    expect(html).toContain("route-hub");
     expect(html).toContain("本机工作台");
     expect(html).toContain("Timonx的Mac Mini");
     expect(html).toContain("route-hub-status\">在线");
@@ -121,7 +121,7 @@ describe("LinkMap 概览层级", () => {
     expect(html).toContain('data-engine="antigravity"');
 
     // 右侧不得出现独立设备节点，只留项目节点
-    expect(html).not.toContain("route-node device");
+    expect(html).not.toContain("route-device");
     expect(html).not.toContain("书房主机");
     expect(html).toContain("route-node project");
     expect(html).toContain("devpulse");
@@ -152,10 +152,10 @@ describe("LinkMap 概览层级", () => {
     expect(html).not.toContain("67a1e0");
     expect(html).not.toContain("设备 67a1e0");
     expect(html).toContain("route-hub-machine-name\">本机");
-    expect(html).not.toContain("route-node device");
+    expect(html).not.toContain("route-device");
   });
 
-  test("团队空间显示成员设备节点与项目节点，优先显示机器名，裸 ID/无名时回退本机或成员名", () => {
+  test("团队空间：中间含本机机器与 Agent，成员设备单独成组不与项目混排，裸 ID/无名时回退本机或成员名", () => {
     const hub: HubState = {
       space_id: "team-1",
       team_id: "t-1",
@@ -199,16 +199,23 @@ describe("LinkMap 概览层级", () => {
       />,
     );
 
-    expect(htmlNamed).toContain("发起方 · 成员设备 · 项目");
+    expect(htmlNamed).toContain("发起方 · 团队中心 · 项目");
     expect(htmlNamed).toContain("研发协作空间");
-    expect(htmlNamed).toContain("route-node device");
+    expect(htmlNamed).not.toContain("route-node device");
+    const [links, group] = htmlNamed.split('class="route-devices"');
+    expect(group.match(/class="route-device"/g)).toHaveLength(2);
+    expect(group).not.toContain("Timonx的Mac Mini");
+    expect(links.match(/class="route-node project"/g)).toHaveLength(1);
+    // 同事在自己电脑上发起的任务单独成源，不算到自己头上
+    expect(links).toContain("<b>林工</b><small>在自己电脑上发起</small>");
+    expect(links).toContain("<b>彭工</b><small>我在桌面端发起</small>");
     expect(htmlNamed).toContain("Timonx的Mac Mini");
     expect(htmlNamed).toContain("林工");
     expect(htmlNamed).toContain("成员设备");
     expect(htmlNamed).toContain("devpulse");
     expect(htmlNamed).not.toContain("99ff11");
     expect(htmlNamed).not.toContain("aa2233");
-    expect(htmlNamed).not.toContain("route-hub-machine");
+    expect(htmlNamed).toContain("route-hub-machine-name\">Timonx的Mac Mini");
 
     // 2) 团队空间本机无名/裸 ID 时回退显示「本机」
     const htmlLocalFallback = renderToStaticMarkup(
@@ -228,8 +235,27 @@ describe("LinkMap 概览层级", () => {
         onAddProject={() => {}}
       />,
     );
-    expect(htmlLocalFallback).toContain("route-node device");
-    expect(htmlLocalFallback).toContain("<b>本机</b>");
+    expect(htmlLocalFallback).not.toContain("route-devices");
+    expect(htmlLocalFallback).toContain("route-hub-machine-name\">本机");
     expect(htmlLocalFallback).not.toContain("67a1e0");
+  });
+
+  test("左侧写明发起人与来源：飞书显示群名和提单人，不出现内部说法", () => {
+    const t = ["a", "b", "c", "d"].map((id) => mkTask(id, "p1"));
+    const briefs = {
+      a: mkBrief("a", LOCAL_ID, "codex", { kind: "feishu", name: "小满", group: "前端反馈群" }),
+      b: mkBrief("b", LOCAL_ID, "codex", { kind: "feishu" }),
+      c: mkBrief("c", LOCAL_ID, "codex", { kind: "capsule", name: "阿青" }),
+      d: mkBrief("d", LOCAL_ID, "codex", { kind: "desktop", name: "我" }),
+    };
+    const html = renderToStaticMarkup(
+      <LinkMap tasks={t} briefs={briefs} projects={[mkProject("p1", "商城前端")]} me="我" devices={{}} localId={LOCAL_ID} hub={null} sync={null}
+        engines={["codex"]} model="默认模型" pick={null} onPick={() => {}} onAddProject={() => {}} />,
+    );
+    expect(html).toContain("<b>小满</b><small>飞书群「前端反馈群」</small>");
+    expect(html).toContain("<b>飞书成员</b><small>飞书提单</small>");
+    expect(html).toContain("<b>阿青</b><small>来自协作胶囊</small>");
+    expect(html).toContain("<b>我</b><small>在桌面端发起</small>");
+    expect(html).not.toMatch(/桌面手动|胶囊认领/);
   });
 });
