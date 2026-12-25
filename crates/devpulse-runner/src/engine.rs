@@ -1285,6 +1285,17 @@ impl Engine {
             .get_or_scan(agent_id, driver, project_id, local_root, &overrides, force_refresh)
     }
 
+    fn arbitration_mode_of(
+        &self,
+        scope: &agents::discovery_cache::AgentOverrideScope,
+    ) -> agents::dedup::RuleArbitrationMode {
+        scope
+            .arbitration_mode
+            .as_deref()
+            .and_then(agents::dedup::RuleArbitrationMode::parse)
+            .unwrap_or_else(|| self.settings().rule_arbitration_mode)
+    }
+
     pub fn agent_profile_inspect(
         &self,
         agent_id: &str,
@@ -1298,9 +1309,16 @@ impl Engine {
             .and_then(|p| p.local_path)
             .map(PathBuf::from)
             .filter(|p| p.is_dir());
-        Ok(self
-            .agent_profile_context(agent_id, project_id, local_root.as_deref(), force_refresh)
-            .profile)
+        let project_id = project_id.map(str::trim).filter(|s| !s.is_empty());
+        let ctx = self.agent_profile_context(agent_id, project_id, local_root.as_deref(), force_refresh);
+        let scope = self.agent_extension_overrides_get().effective_for(agent_id, project_id);
+        let mode = self.arbitration_mode_of(&scope);
+        let mut names = vec![kb_mcp::KB_MCP_SERVER_NAME.to_string()];
+        names.extend(self.connectors.enabled_server_names(project_id));
+        let conflicts = agents::conflicts::scan_conflicts(&ctx, mode, &scope.slot_overrides, &names);
+        let mut profile = ctx.profile;
+        profile.conflicts = conflicts;
+        Ok(profile)
     }
 
     pub fn agent_rule_preview(
@@ -4702,11 +4720,7 @@ impl Engine {
         let scope_ov = self
             .agent_extension_overrides_get()
             .effective_for(&agent_cfg.id, project_id);
-        let effective_mode = scope_ov
-            .arbitration_mode
-            .as_deref()
-            .and_then(agents::dedup::RuleArbitrationMode::parse)
-            .unwrap_or_else(|| self.settings().rule_arbitration_mode);
+        let effective_mode = self.arbitration_mode_of(&scope_ov);
         let mut merged_slot_overrides = scope_ov.slot_overrides;
         for (k, v) in &prefs.slot_overrides {
             merged_slot_overrides.insert(k.clone(), v.clone());

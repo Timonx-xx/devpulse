@@ -173,6 +173,17 @@ export interface NativeMcpView {
   overridden: boolean;
 }
 
+export interface NativeConflictItem {
+  area: "rules" | "skills" | "mcp";
+  kind: string;
+  title: string;
+  winner: string;
+  winner_path?: string | null;
+  loser: string;
+  loser_path?: string | null;
+  advice: string;
+}
+
 export interface AgentNativeProfile {
   agent_id: string;
   project_id?: string | null;
@@ -188,6 +199,7 @@ export interface AgentNativeProfile {
   total_mcp_schema_tokens: number;
   has_unknown_mcp_tools: boolean;
   scanned_at_ms: number;
+  conflicts?: NativeConflictItem[];
 }
 
 export interface AgentOverrideScope {

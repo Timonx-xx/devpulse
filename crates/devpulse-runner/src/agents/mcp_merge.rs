@@ -1054,13 +1054,30 @@ pub fn discover_native_mcps_with_home(
     local_root: Option<&Path>,
     home: Option<&Path>,
 ) -> Vec<NativeMcpEntry> {
-    let id = agent_id.trim().to_ascii_lowercase();
+    split_shadowed_mcps(discover_native_mcps_layered(agent_id, local_root, home)).0
+}
+
+/// 同名服务后读到的覆盖先读到的，返回（生效项，被覆盖项）。
+pub fn split_shadowed_mcps(all: Vec<NativeMcpEntry>) -> (Vec<NativeMcpEntry>, Vec<NativeMcpEntry>) {
     let mut map: BTreeMap<String, NativeMcpEntry> = BTreeMap::new();
-    let mut insert_all = |list: Vec<NativeMcpEntry>| {
-        for item in list {
-            map.insert(item.name.clone(), item);
+    let mut shadowed = Vec::new();
+    for item in all {
+        if let Some(prev) = map.insert(item.name.clone(), item) {
+            shadowed.push(prev);
         }
-    };
+    }
+    (map.into_values().collect(), shadowed)
+}
+
+/// 按读取顺序返回各层配置中的全部条目，同名不合并。
+pub fn discover_native_mcps_layered(
+    agent_id: &str,
+    local_root: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<NativeMcpEntry> {
+    let id = agent_id.trim().to_ascii_lowercase();
+    let mut all: Vec<NativeMcpEntry> = Vec::new();
+    let mut insert_all = |list: Vec<NativeMcpEntry>| all.extend(list);
 
     const MAX_CFG_BYTES: u64 = 512 * 1024;
     let read_capped = |p: &Path| -> Option<String> {
@@ -1195,7 +1212,7 @@ pub fn discover_native_mcps_with_home(
         _ => {}
     }
 
-    map.into_values().collect()
+    all
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {

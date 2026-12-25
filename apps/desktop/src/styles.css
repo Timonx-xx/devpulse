@@ -1882,6 +1882,16 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .kb-badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
 
 /* 设置-Agent 只读规则与 Skills/MCP 透视抽屉 */
+.agent-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: -5px 0 12px 25px; }
+.agent-badge { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 9px; border: 0; border-radius: 11px; background: var(--fill); color: var(--l2); font-size: 12px; cursor: pointer; }
+.agent-badge:hover { background: var(--fill2); color: var(--l1); }
+.agent-badge b, .agent-count { font-weight: 600; font-variant-numeric: tabular-nums; }
+.agent-count { margin-left: 5px; color: var(--l2); }
+.agent-badge.warn { background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn); }
+.agent-count.warn { color: var(--warn); }
+.agent-conflict { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; margin: 0; }
+.agent-conflict dt { color: var(--l2); }
+.agent-conflict dd { margin: 0; overflow-wrap: anywhere; }
 .agent-inspector { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--sep); display: flex; flex-direction: column; gap: 8px; }
 .agent-inspector-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; font-size: 12px; }
 .agent-inspector-tabs { display: flex; gap: 4px; }

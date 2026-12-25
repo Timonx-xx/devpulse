@@ -54,6 +54,8 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
+  const [profiles, setProfiles] = useState<Record<string, AgentNativeProfile>>({});
+  const [resTab, setResTab] = useState<ResourceTab>("rules");
 
   const runScan = async (silent = false, checkVersions = false, forceRefresh = false) => {
     setScanning(true);
@@ -83,6 +85,20 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
   const catalog = useMemo(() => [...discovered].sort((a, b) =>
     Number(b.enabled) - Number(a.enabled) || Number(b.found) - Number(a.found)
   ), [discovered]);
+
+  // 折叠时也能看到计数：逐个读取已启用 Agent 的全局配置（后端按文件指纹缓存）
+  const profileIds = enabledList.filter((a) => a.found).map((a) => a.id).join(",");
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      for (const id of profileIds.split(",").filter(Boolean)) {
+        const p = await api.agentProfileInspect(id, null, false).catch(() => null);
+        if (!live) return;
+        if (p) setProfiles((prev) => ({ ...prev, [id]: p }));
+      }
+    })();
+    return () => { live = false; };
+  }, [profileIds]);
 
   const checkOneVersion = async (id: string) => {
     setCheckingId(id);
@@ -203,6 +219,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                 <button className="agent-summary" aria-expanded={open} onClick={() => {
                   setExpanded(open ? null : item.id);
                   setEditingId(null);
+                  setResTab("rules");
                 }}>
                   <Icon name="chevron" size={13} />
                   <AgentMark engine={item.id} />
@@ -221,6 +238,25 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                 <input type="checkbox" className="switch" aria-label={`启用 ${item.name}`}
                   checked={item.enabled} onChange={(e) => toggleAgent(item, e.target.checked)} />
               </div>
+              {item.enabled && item.found && profiles[item.id] && (
+                <div className="agent-badges">
+                  {resourceTabs(profiles[item.id]).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={"agent-badge" + (t.id === "conflicts" && t.count ? " warn" : "")}
+                      aria-label={`查看 ${item.name} 的${t.label}，${t.count} 项`}
+                      onClick={() => {
+                        setExpanded(item.id);
+                        setEditingId(null);
+                        setResTab(t.id);
+                      }}
+                    >
+                      {t.label}<b>{t.count}</b>
+                    </button>
+                  ))}
+                </div>
+              )}
               {open && <div className="agent-details">
                 <div className="agent-card-acts">
                   <span className="muted">{item.driver_label}{isDef && item.enabled ? " · 默认" : ""}</span>
@@ -256,53 +292,6 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                     </button>
                   )}
                 </div>
-                {item.found ? (
-                  <>
-                    <div className="agent-ver-bar">
-                      <span className="agent-ver-kv">
-                        <span className="muted">最新版</span>
-                        {isCheckingOne ? (
-                          <span className="muted">检查中…</span>
-                        ) : latestVerText ? (
-                          ver?.release_url ? (
-                            <button
-                              type="button"
-                              className="link agent-ver-link"
-                              title={ver.source_label ?? ver.release_url}
-                              onClick={() => openUrl(ver.release_url!).catch(toastError)}
-                            >
-                              {latestVerText}
-                            </button>
-                          ) : (
-                            <b>{latestVerText}</b>
-                          )
-                        ) : (
-                          <span className="muted">{ver?.error ?? "未检查"}</span>
-                        )}
-                      </span>
-                      {ver?.source_label && <span className="muted agent-ver-src">({ver.source_label})</span>}
-                      {ver?.upgrade_command && ver.has_update && (
-                        <code className="agent-ver-cmd" title={ver.upgrade_command}>{ver.upgrade_command}</code>
-                      )}
-                      <button
-                        type="button"
-                        className="link agent-ver-refresh"
-                        disabled={isCheckingOne || isUpgrading}
-                        onClick={() => checkOneVersion(item.id)}
-                      >
-                        {isCheckingOne ? "检查中…" : "检查"}
-                      </button>
-                    </div>
-                    <div className="agent-card-meta">
-                      {ver?.install_method && <span className="pill">{ver.install_method}</span>}
-                      <code>{item.binary_path}</code>
-                    </div>
-                  </>
-                ) : (
-                  <div className="agent-card-meta">
-                    <span className="bad">安装：{item.install_hint} · 登录：{item.login_hint}</span>
-                  </div>
-                )}
                 {up && (
                   <div className={"agent-upgrade-res " + (up.ok ? "ok-box" : "warn-box")}>
                     <div className="agent-upgrade-top">
@@ -372,7 +361,59 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                     }}
                   />
                 )}
-                <AgentResourcesInspector agent={item} />
+                <AgentResourcesInspector
+                  agent={item}
+                  tab={resTab}
+                  onTab={setResTab}
+                  onGlobalProfile={(p) => setProfiles((prev) => ({ ...prev, [item.id]: p }))}
+                />
+                {item.found ? (
+                  <>
+                    <div className="agent-ver-bar">
+                      <span className="agent-ver-kv">
+                        <span className="muted">最新版</span>
+                        {isCheckingOne ? (
+                          <span className="muted">检查中…</span>
+                        ) : latestVerText ? (
+                          ver?.release_url ? (
+                            <button
+                              type="button"
+                              className="link agent-ver-link"
+                              title={ver.source_label ?? ver.release_url}
+                              onClick={() => openUrl(ver.release_url!).catch(toastError)}
+                            >
+                              {latestVerText}
+                            </button>
+                          ) : (
+                            <b>{latestVerText}</b>
+                          )
+                        ) : (
+                          <span className="muted">{ver?.error ?? "未检查"}</span>
+                        )}
+                      </span>
+                      {ver?.source_label && <span className="muted agent-ver-src">({ver.source_label})</span>}
+                      {ver?.upgrade_command && ver.has_update && (
+                        <code className="agent-ver-cmd" title={ver.upgrade_command}>{ver.upgrade_command}</code>
+                      )}
+                      <button
+                        type="button"
+                        className="link agent-ver-refresh"
+                        disabled={isCheckingOne || isUpgrading}
+                        onClick={() => checkOneVersion(item.id)}
+                      >
+                        {isCheckingOne ? "检查中…" : "检查"}
+                      </button>
+                    </div>
+                    <div className="agent-card-meta">
+                      {ver?.install_method && <span className="pill">{ver.install_method}</span>}
+                      <code>{item.binary_path}</code>
+                    </div>
+                  </>
+                ) : (
+                  <div className="agent-card-meta">
+                    <span className="bad">安装：{item.install_hint} · 登录：{item.login_hint}</span>
+                  </div>
+                )}
               </div>}
             </div>
           );
@@ -680,10 +721,32 @@ function emptyOverrideScope(): AgentOverrideScope {
   };
 }
 
-function AgentResourcesInspector({ agent }: { agent: AgentDiscovery }) {
+type ResourceTab = "rules" | "skills" | "mcp" | "conflicts";
+
+const AREA_LABEL: Record<string, string> = { rules: "规则", skills: "Skills", mcp: "MCP" };
+
+function resourceTabs(p: AgentNativeProfile | null): { id: ResourceTab; label: string; count: number }[] {
+  return [
+    { id: "rules", label: "规则", count: p?.rules.length ?? 0 },
+    { id: "skills", label: "Skills", count: p?.skills.length ?? 0 },
+    { id: "mcp", label: "MCP", count: p?.mcps.length ?? 0 },
+    { id: "conflicts", label: "冲突", count: p?.conflicts?.length ?? 0 },
+  ];
+}
+
+function AgentResourcesInspector({
+  agent,
+  tab,
+  onTab: setTab,
+  onGlobalProfile,
+}: {
+  agent: AgentDiscovery;
+  tab: ResourceTab;
+  onTab: (tab: ResourceTab) => void;
+  onGlobalProfile: (p: AgentNativeProfile) => void;
+}) {
   const projects = useStore((st) => st.projects);
   const localProjects = useMemo(() => projects.filter((p) => Boolean(p.local_path)), [projects]);
-  const [tab, setTab] = useState<"rules" | "skills" | "mcp">("rules");
   const [scopeProjectId, setScopeProjectId] = useState<string>("");
   const [profile, setProfile] = useState<AgentNativeProfile | null>(null);
   const [overrides, setOverrides] = useState<AgentExtensionOverrides | null>(null);
@@ -692,6 +755,7 @@ function AgentResourcesInspector({ agent }: { agent: AgentDiscovery }) {
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [projectConflicts, setProjectConflicts] = useState<{ id: string; name: string; count: number }[]>([]);
 
   const loadData = async (forceRefresh = false) => {
     setLoading(true);
@@ -702,6 +766,7 @@ function AgentResourcesInspector({ agent }: { agent: AgentDiscovery }) {
       ]);
       setProfile(prof);
       setOverrides(ov);
+      if (!scopeProjectId) onGlobalProfile(prof);
     } catch {
       setProfile(null);
     } finally {
@@ -714,6 +779,23 @@ function AgentResourcesInspector({ agent }: { agent: AgentDiscovery }) {
     setPreviewText(null);
     void loadData(false);
   }, [agent.id, scopeProjectId]);
+
+  // 全局视角看不到项目内的冲突，逐个项目统计后列在「冲突」分区里
+  const wantProjects = tab === "conflicts" && !scopeProjectId;
+  useEffect(() => {
+    if (!wantProjects) return;
+    let live = true;
+    void (async () => {
+      const found: { id: string; name: string; count: number }[] = [];
+      for (const p of localProjects.slice(0, 20)) {
+        const prof = await api.agentProfileInspect(agent.id, p.id, false).catch(() => null);
+        if (!live) return;
+        if (prof?.conflicts?.length) found.push({ id: p.id, name: p.name, count: prof.conflicts.length });
+      }
+      setProjectConflicts(found);
+    })();
+    return () => { live = false; };
+  }, [wantProjects, agent.id, localProjects, overrides]);
 
   const currentScope: AgentOverrideScope = useMemo(() => {
     if (!overrides) return emptyOverrideScope();
@@ -730,6 +812,7 @@ function AgentResourcesInspector({ agent }: { agent: AgentDiscovery }) {
       setOverrides(updated);
       const prof = await api.agentProfileInspect(agent.id, scopeProjectId || null, false);
       setProfile(prof);
+      if (!scopeProjectId) onGlobalProfile(prof);
       toast(okMsg, "仅保存在 DevPulse 本机，对新会话生效", "success");
     } catch (e) {
       toastError(e, "保存扩展覆盖失败");
@@ -819,21 +902,19 @@ function AgentResourcesInspector({ agent }: { agent: AgentDiscovery }) {
   const rules = profile?.rules ?? [];
   const skills = profile?.skills ?? [];
   const mcps = profile?.mcps ?? [];
+  const conflicts = profile?.conflicts ?? [];
   const activeSkillCount = skills.filter((s) => s.effective_enabled).length;
 
   return (
     <div className="agent-inspector">
       <div className="agent-inspector-bar">
         <div className="agent-inspector-tabs" role="tablist" aria-label={`${agent.name} 原生配置`}>
-          <button type="button" role="tab" aria-selected={tab === "rules"} className={tab === "rules" ? "on" : ""} onClick={() => setTab("rules")}>
-            全局规则{profile ? ` (${rules.length})` : ""}
-          </button>
-          <button type="button" role="tab" aria-selected={tab === "skills"} className={tab === "skills" ? "on" : ""} onClick={() => setTab("skills")}>
-            Skills{profile ? ` (${activeSkillCount}/${skills.length})` : ""}
-          </button>
-          <button type="button" role="tab" aria-selected={tab === "mcp"} className={tab === "mcp" ? "on" : ""} onClick={() => setTab("mcp")}>
-            MCP{profile ? ` (${mcps.length})` : ""}
-          </button>
+          {resourceTabs(profile).map((t) => (
+            <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} className={tab === t.id ? "on" : ""} onClick={() => setTab(t.id)}>
+              {t.label}
+              {profile && <b className={"agent-count" + (t.id === "conflicts" && t.count ? " warn" : "")}>{t.count}</b>}
+            </button>
+          ))}
         </div>
 
         <div className="agent-inspector-scope">
@@ -872,6 +953,46 @@ function AgentResourcesInspector({ agent }: { agent: AgentDiscovery }) {
           </button>
         </div>
       </div>
+
+      {tab === "conflicts" && (
+        <div className="agent-inspector-list">
+          {conflicts.length === 0 && (
+            <div className="muted small">{loading ? "正在扫描…" : scopeProjectId ? "该项目没有发现冲突" : "全局配置没有发现冲突"}</div>
+          )}
+          {conflicts.map((c, i) => (
+            <div key={`${c.kind}-${i}`} className="agent-inspector-row">
+              <div className="agent-inspector-main">
+                <div className="agent-inspector-title">
+                  <span className="pill s-attention">{AREA_LABEL[c.area] ?? c.area}</span>
+                  <b>{c.title}</b>
+                </div>
+                <dl className="agent-conflict">
+                  <dt>{c.kind === "mcp_same_target" || c.kind === "rule_duplicate" ? "已有" : "生效"}</dt>
+                  <dd title={c.winner_path ?? undefined}>{c.winner}</dd>
+                  <dt>{c.kind === "mcp_same_target" || c.kind === "rule_duplicate" ? "重复" : "未采用"}</dt>
+                  <dd title={c.loser_path ?? undefined}>{c.loser}</dd>
+                </dl>
+                <div className="muted small">{c.advice}</div>
+              </div>
+              <div className="agent-inspector-acts">
+                <button type="button" className="link small" onClick={() => setTab(c.area)}>
+                  {`查看 ${AREA_LABEL[c.area] ?? ""}`}
+                </button>
+              </div>
+            </div>
+          ))}
+          {!scopeProjectId && projectConflicts.length > 0 && (
+            <div className="agent-inspector-note">
+              <span>项目内：</span>
+              {projectConflicts.map((p) => (
+                <button key={p.id} type="button" className="agent-badge warn" onClick={() => setScopeProjectId(p.id)}>
+                  {p.name}<b>{p.count}</b>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {tab === "rules" && (
         <div className="agent-inspector-list">

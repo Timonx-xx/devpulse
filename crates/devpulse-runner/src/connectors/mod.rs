@@ -1103,6 +1103,15 @@ impl ConnectorsService {
     }
 
     /// 计算给定项目下生效的所有自定义连接器（不含由 `GrafanaService` 独立托管的 `LegacyGrafana`）。
+    /// 该项目会挂载的连接器服务名，只读配置，不访问凭据库。
+    pub fn enabled_server_names(&self, project_id: Option<&str>) -> Vec<String> {
+        self.load_configs()
+            .into_iter()
+            .filter(|c| c.matches_project(project_id) && c.is_configured_basics())
+            .map(|c| c.server_name)
+            .collect()
+    }
+
     pub fn prepare_for_project(&self, project_id: Option<&str>) -> Vec<PreparedConnector> {
         let mut out = Vec::new();
         for cfg in self.load_configs() {

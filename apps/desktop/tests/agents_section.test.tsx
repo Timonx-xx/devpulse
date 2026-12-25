@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, test, vi } from "vitest";
 import { api, type AgentDiscovery, type AgentNativeProfile, type EngineSettings } from "../src/api";
+import { getState } from "../src/store";
 import { AgentsSection } from "../src/pages/AgentsSection";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -98,9 +99,9 @@ test("单列表启用置顶，展开后显示路径、升级与只读扩展透�
     const names = () => [...el.querySelectorAll(".agent-identity b")].map((b) => b.textContent);
     expect(names()).toEqual(["C", "B", "A"]);
     expect(el.querySelectorAll(".agent-scan-acts button")).toHaveLength(2);
-    expect(el.textContent).not.toMatch(/\/bin|升级|MCP/);
+    expect(el.textContent).not.toMatch(/\/bin|升级/);
     await act(async () => el.querySelector<HTMLButtonElement>(".agent-summary")!.click());
-    for (const label of ["/bin/C", "升级", "全局规则", "Skills", "MCP"]) expect(el.textContent).toContain(label);
+    for (const label of ["/bin/C", "升级", "规则", "Skills", "MCP", "冲突"]) expect(el.textContent).toContain(label);
     await act(async () => el.querySelector<HTMLInputElement>(".switch")!.click());
     expect(api.agentsToggle).toHaveBeenCalledWith("C", false);
     // 关键门禁：切开关原地更新，不触发冗余 21 路全扫！
@@ -165,6 +166,47 @@ test("规则只读预览不提供正文编辑，Skills 与 MCP 启停落库覆�
     expect(el.textContent).toContain("https://mcp.local/endpoint");
     expect(el.textContent).toContain("环境变量键：API_KEY（值未读取）");
     expect(el.textContent).toContain("未确认只读");
+  } finally {
+    await act(async () => root.unmount());
+    el.remove();
+    vi.restoreAllMocks();
+  }
+});
+
+test("折叠时就显示冲突计数，点击徽标直达冲突分区，并能进入有冲突的项目", async () => {
+  vi.spyOn(api, "agentsScan").mockResolvedValue([
+    { id: "codex", name: "Codex", builtin: true, enabled: true, found: true, vendor: "OpenAI", binary_path: "/bin/codex" },
+  ] as AgentDiscovery[]);
+  vi.spyOn(api, "agentsCheckVersions").mockResolvedValue([]);
+  vi.spyOn(api, "agentExtensionOverridesGet").mockResolvedValue({ global: {}, projects: {} });
+  vi.spyOn(api, "agentProfileInspect").mockImplementation(async (id, projectId) => ({
+    ...mockProfile(id),
+    conflicts: [{
+      area: "mcp", kind: "mcp_shadowed", title: projectId ? "项目内冲突" : "同名 MCP：tickets",
+      winner: "tickets（https://b.example/mcp）", loser: "tickets（https://a.example/mcp）", advice: "可在原配置文件中改名。",
+    }],
+  }));
+  Object.assign(getState(), { projects: [{ id: "p1", name: "示例项目", local_path: "/demo/app" }] as never });
+
+  const el = document.createElement("div");
+  document.body.append(el);
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(<AgentsSection s={{} as EngineSettings} save={vi.fn()} />));
+    expect(el.querySelector(".agent-details")).toBeNull();
+    const badge = [...el.querySelectorAll<HTMLButtonElement>(".agent-badge")].find((b) => b.textContent === "冲突1")!;
+    expect(badge.className).toContain("warn");
+    await act(async () => badge.click());
+    expect(el.querySelector("[role='tab'][aria-selected='true']")!.textContent).toBe("冲突1");
+    expect(el.textContent).toContain("同名 MCP：tickets");
+    expect(el.textContent).toContain("https://b.example/mcp");
+    const proj = [...el.querySelectorAll<HTMLButtonElement>(".agent-inspector-note .agent-badge")][0];
+    expect(proj.textContent).toBe("示例项目1");
+    await act(async () => proj.click());
+    expect(el.textContent).toContain("项目内冲突");
+    const jump = [...el.querySelectorAll("button")].find((b) => b.textContent === "查看 MCP")!;
+    await act(async () => jump.click());
+    expect(el.textContent).toContain("ext_api");
   } finally {
     await act(async () => root.unmount());
     el.remove();

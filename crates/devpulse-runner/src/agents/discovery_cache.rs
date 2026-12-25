@@ -22,8 +22,8 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
 use super::mcp_merge::{
-    NativeMcpEntry, NativeMcpTransport, discover_native_mcps_with_home, home_dir,
-    is_native_mcp_confirmed_readonly,
+    NativeMcpEntry, NativeMcpTransport, discover_native_mcps_layered, home_dir,
+    is_native_mcp_confirmed_readonly, split_shadowed_mcps,
 };
 use super::{
     AgentConfig, AgentDiscovery, BUILTIN_AGENTS, DriverKind, is_confined_rule_file, locate_binary,
@@ -497,6 +497,9 @@ pub struct AgentNativeProfile {
     pub total_mcp_schema_tokens: usize,
     pub has_unknown_mcp_tools: bool,
     pub scanned_at_ms: i64,
+    /// 当前视角下的冲突清单，由引擎按裁决策略填充。
+    #[serde(default)]
+    pub conflicts: Vec<super::conflicts::NativeConflictItem>,
 }
 
 /// 内存内解析上下文（含规则正文与 Skill 3-gram，绝不落 SQLite，供 <2ms 去重与六槽位冲突检测使用）。
@@ -506,6 +509,8 @@ pub struct ParsedNativeContext {
     pub rule_texts: Vec<(NativeRuleItem, String)>,
     pub skill_bodies: BTreeMap<String, String>,
     pub native_mcps: Vec<NativeMcpEntry>,
+    /// 同名但被其他层级覆盖的 MCP（已脱敏），只用于冲突提示。
+    pub shadowed_mcps: Vec<NativeMcpView>,
 }
 
 /// 双层内存缓存（全局 Profile + 有界项目叠加层 LRU），按白名单 `stat(mtime,size)` 指纹自动增量失效。
@@ -789,6 +794,33 @@ fn read_text_capped(path: &Path, max_bytes: u64) -> Option<(String, u64, i64)> {
     Some((text, meta.len(), mtime_ms))
 }
 
+fn mcp_view(
+    entry: &NativeMcpEntry,
+    home: Option<&Path>,
+    tools_count: Option<usize>,
+    estimated_schema_tokens: usize,
+    effective_enabled: bool,
+    overridden: bool,
+) -> NativeMcpView {
+    NativeMcpView {
+        name: entry.name.clone(),
+        source: entry.source.clone(),
+        source_path: display_with_tilde(Path::new(&entry.source_path), home),
+        transport: entry.transport,
+        sanitized_target: entry.sanitized_target.clone(),
+        target_key: entry.target_key.clone(),
+        env_keys: entry.env_keys.clone(),
+        header_keys: entry.header_keys.clone(),
+        tools_count,
+        tools_unknown: entry.tools_unknown,
+        confirmed_readonly: is_native_mcp_confirmed_readonly(entry),
+        estimated_schema_tokens,
+        native_enabled: entry.enabled,
+        effective_enabled,
+        overridden,
+    }
+}
+
 fn scan_native_profile_uncached(
     agent_id: &str,
     driver: DriverKind,
@@ -1064,7 +1096,12 @@ fn scan_native_profile_uncached(
         .collect();
 
     // 4. 扫描本机原生 MCP（Parse-Time 强脱敏，绝不读密钥）
-    let mut native_mcps = discover_native_mcps_with_home(agent_id, local_root, home);
+    let (mut native_mcps, lost) = split_shadowed_mcps(discover_native_mcps_layered(agent_id, local_root, home));
+    let shadowed_mcps: Vec<NativeMcpView> = lost
+        .iter()
+        .filter(|e| e.enabled)
+        .map(|e| mcp_view(e, home, None, 0, false, false))
+        .collect();
     let readonly_marked: HashSet<String> = scope_ov
         .readonly_marked_mcps
         .iter()
@@ -1094,23 +1131,7 @@ fn scan_native_profile_uncached(
         } else {
             600
         };
-        mcps.push(NativeMcpView {
-            name: entry.name.clone(),
-            source: entry.source.clone(),
-            source_path: display_with_tilde(Path::new(&entry.source_path), home),
-            transport: entry.transport,
-            sanitized_target: entry.sanitized_target.clone(),
-            target_key: entry.target_key.clone(),
-            env_keys: entry.env_keys.clone(),
-            header_keys: entry.header_keys.clone(),
-            tools_count,
-            tools_unknown: entry.tools_unknown,
-            confirmed_readonly: is_native_mcp_confirmed_readonly(entry),
-            estimated_schema_tokens,
-            native_enabled: entry.enabled,
-            effective_enabled,
-            overridden: overridden_off,
-        });
+        mcps.push(mcp_view(entry, home, tools_count, estimated_schema_tokens, effective_enabled, overridden_off));
     }
     mcps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
 
@@ -1154,6 +1175,7 @@ fn scan_native_profile_uncached(
         total_mcp_schema_tokens,
         has_unknown_mcp_tools,
         scanned_at_ms: ids::now_ms(),
+        conflicts: Vec::new(),
     };
 
     ParsedNativeContext {
@@ -1161,6 +1183,7 @@ fn scan_native_profile_uncached(
         rule_texts,
         skill_bodies,
         native_mcps,
+        shadowed_mcps,
     }
 }
 
