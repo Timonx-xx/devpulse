@@ -12,7 +12,7 @@ import { Icon, type IconName } from "../components/Icon";
 import { GitRunBar } from "../components/GitRunBar";
 import { dismissRun, dismissUndo, runGit, setVisibleRepo, useGitRepo, type GitOpArgs } from "../gitOps";
 import { Select } from "../components/Select";
-import { Toolbar } from "../components/Toolbar";
+import { Overflow, Toolbar, useNarrow } from "../components/Toolbar";
 import { projectOptions, validProjectId } from "../projects";
 
 const COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => `var(--g${n})`);
@@ -153,6 +153,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const target = `project:${pid}`;
   const { run: cur, undo, tick } = useGitRepo(target);
   const busy = cur?.phase === "running";
+  const narrow = useNarrow(600);
   useEffect(() => { setVisibleRepo(target); return () => setVisibleRepo(null); }, [target]);
   const load = async () => {
     if (!pid) return;
@@ -245,10 +246,11 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       <Toolbar title="代码与分支">
         <Select label="项目" icon="folder" value={pid} onChange={pickProject} placeholder="还没有项目" options={projectOptions(projects)} />
         <div className="spacer" data-tauri-drag-region />
-        <OpButton op="fetch" label="获取" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("获取", { op: "fetch" })} />
+        {!narrow && <OpButton op="fetch" label="获取" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("获取", { op: "fetch" })} />}
         <OpButton op="pull" label="拉取" icon="arrowDown" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("拉取", { op: "pull" })}>{!!st?.behind && <em className="num">{st.behind}</em>}</OpButton>
-        <OpButton op="push" label="推送" icon="arrowUp" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => setPushOpen(true)}>{!!st?.ahead && <em className="num">{st.ahead}</em>}</OpButton>
+        <OpButton op="push" label="推送" icon="arrowUp" primary={!!st?.ahead && !st.files.length} running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => setPushOpen(true)}>{!!st?.ahead && <em className="num">{st.ahead}</em>}</OpButton>
         <button className="btn icon ghost" title="刷新" aria-label="刷新" aria-busy={loading} disabled={loading} onClick={load}>{loading ? <span className="spin" /> : <Icon name="refresh" />}</button>
+        {narrow && <Overflow items={[{ icon: "refresh", label: "获取远端更新", disabled: !ov || !!busy, onClick: () => run("获取", { op: "fetch" }) }]} />}
       </Toolbar>
       {cur && <GitRunBar run={cur} onRetry={() => run(cur.label, cur.args)} onUndo={undoInBar ? undoLast : undefined} onClose={() => dismissRun(target)} />}
       {projects.length === 0 ? (
@@ -391,10 +393,10 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
 }
 
 /** 远程操作按钮：执行中原位换成加载动画与“…中”，其余按钮置灰。 */
-function OpButton({ op, label, icon, running, disabled, onClick, children }: { op: string; label: string; icon?: IconName; running?: string; disabled: boolean; onClick: () => void; children?: ReactNode }) {
+function OpButton({ op, label, icon, primary, running, disabled, onClick, children }: { op: string; label: string; icon?: IconName; primary?: boolean; running?: string; disabled: boolean; onClick: () => void; children?: ReactNode }) {
   const on = running === op;
   return (
-    <button className={"btn small" + (on ? " busy" : "")} aria-busy={on} disabled={disabled || !!running} onClick={onClick}>
+    <button className={"btn" + (on ? " busy" : primary ? " primary" : "")} aria-busy={on} disabled={disabled || !!running} onClick={onClick}>
       {on ? <><span className="spin" aria-hidden="true" />{label}中…</> : <>{icon && <Icon name={icon} size={14} />}{label}{children}</>}
     </button>
   );

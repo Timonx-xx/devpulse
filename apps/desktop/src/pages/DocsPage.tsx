@@ -15,7 +15,7 @@ import { ProjectHistoryPanel } from "../components/ProjectHistoryPanel";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Splitter, usePaneWidth } from "../components/Splitter";
-import { Toolbar } from "../components/Toolbar";
+import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
 import { projectOptions, validProjectId } from "../projects";
 import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
 import { layout } from "../layout";
@@ -473,6 +473,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   };
 
   const cur = entries.find((e) => e.path === sel);
+  const canPushKb = !!curProject?.local_path && !!curProject.hub_project_id;
   const askCurrentDoc = () => {
     setQaOpen(true);
     setQaFocusTick((n) => n + 1);
@@ -604,122 +605,50 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           options={projectOptions(projects)}
         />
         {pid && curProject && (
-          <div className="seg docs-mode-seg" role="group" aria-label="知识库视图">
-            <button
-              className={viewMode === "docs" ? "on" : ""}
-              aria-pressed={viewMode === "docs"}
-              onClick={() => setViewMode("docs")}
-            >
-              文档库
-            </button>
-            <button
-              className={viewMode === "history" ? "on" : ""}
-              aria-pressed={viewMode === "history"}
-              disabled={!curProject.local_path}
-              title={curProject.local_path ? "按端查看 Git 提交历史时间线，并可一键让 Agent 总结演进记录写入知识库" : "免仓库项目暂不支持读取本地 Git 提交历史"}
-              onClick={async () => { if (await leave()) setViewMode("history"); }}
-            >
-              <Icon name="clock" size={12} />项目历史
-            </button>
-            <button
-              className={viewMode === "health" ? "on" : ""}
-              aria-pressed={viewMode === "health"}
-              title="文档数量、需复核占比、模块覆盖、引用与篇幅，只统计文档"
-              onClick={async () => { if (await leave()) { setDraft(null); setViewMode("health"); } }}
-            >
-              <Icon name="checkCircle" size={12} />健康度
-            </button>
-            <button
-              className={viewMode === "requirements" ? "on" : ""}
-              aria-pressed={viewMode === "requirements"}
-              title="导入本地文件或飞书需求文档，在本机只读拆解并通过人工确认闸写入多维表与分发胶囊"
-              onClick={async () => { if (await leave()) setViewMode("requirements"); }}
-            >
-              <Icon name="spark" size={12} />需求拆解
-            </button>
-          </div>
-        )}
-        {pid && curProject && viewMode === "docs" && showEnvSwitcher && (
-          <div className="seg docs-env-seg" role="group" aria-label="环境分支快照">
-            {curProject.local_path && (
-              <button
-                className={!effectiveEnvKey ? "on" : ""}
-                aria-pressed={!effectiveEnvKey}
-                title="优先阅读本机当前代码工作区文档"
-                onClick={async () => {
-                  if (await leave()) {
-                    setSelectedEnvKey(null);
-                    try { localStorage.removeItem(`dp.kbEnv.${pid}`); } catch { /* 忽略 */ }
-                  }
-                }}
-              >
-                本地
-              </button>
-            )}
-            {activeEnvs.map((env) => {
-              const on = effectiveEnvKey === env.env_key;
-              const shortSha = env.head_commit ? env.head_commit.slice(0, 7) : "待同步";
-              return (
-                <button
-                  key={env.env_key}
-                  className={on ? "on" : ""}
-                  aria-pressed={on}
-                  title={`环境 ${env.label} · 分支 ${env.branch_name} @ ${shortSha}（${env.doc_count} 篇）`}
-                  onClick={async () => {
-                    if (await leave()) {
-                      setSelectedEnvKey(env.env_key);
-                      try { localStorage.setItem(`dp.kbEnv.${pid}`, env.env_key); } catch { /* 忽略 */ }
-                    }
-                  }}
-                >
-                  {env.label}{env.is_default ? " · 基准" : ""}
-                </button>
-              );
-            })}
-          </div>
-        )}
-        {pid && curProject && viewMode === "docs" && activeEnvs.length === 1 && (
-          <span
-            className="muted small"
-            style={{ whiteSpace: "nowrap" }}
-            title={`单分支快照模式 · 分支 ${activeEnvs[0].branch_name}`}
-          >
-            {activeEnvs[0].branch_name}
-            {activeEnvs[0].head_commit ? ` @ ${activeEnvs[0].head_commit.slice(0, 7)}` : ""}
-          </span>
+          <ViewTabs
+            label="知识库视图"
+            foldBelow={760}
+            value={viewMode}
+            onChange={async (k) => {
+              if (k === viewMode) return;
+              if (k !== "docs" && !(await leave())) return;
+              if (k === "health") setDraft(null);
+              setViewMode(k);
+            }}
+            items={[
+              { key: "docs", label: "文档库" },
+              { key: "history", label: "项目历史", disabled: !curProject.local_path, title: curProject.local_path ? "按时间查看代码提交，可让 Agent 总结成演进记录" : "没有绑定本地目录，暂时看不到提交历史" },
+              { key: "health", label: "健康度", title: "文档数量、需复核占比、模块覆盖、引用与篇幅" },
+              { key: "requirements", label: "需求拆解", title: "导入需求文档，在本机拆解，确认后写入多维表并分发胶囊" },
+            ]}
+          />
         )}
         <div className="spacer" data-tauri-drag-region />
-        {viewMode === "health" && <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={() => load(undefined, !!activeTeam?.connected, true)}><Icon name="refresh" /></button>}
+        {(viewMode === "docs" || viewMode === "health") && (
+          <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (viewMode === "health" || (await leave())) load(undefined, !!activeTeam?.connected, true); }}><Icon name="refresh" /></button>
+        )}
         {viewMode === "docs" && (
           <>
-            <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={async () => { if (await leave()) load(undefined, !!activeTeam?.connected, true); }}><Icon name="refresh" /></button>
-            {activeTeam?.connected && (
-              <button
-                className="btn"
-                disabled={syncingHub}
-                title={curProject?.local_path && curProject.hub_project_id ? "将本机已提交的 docs/.ai 脱敏同步到团队中心并拉取最新镜像" : "拉取团队公共层与授权项目共享知识库"}
-                onClick={syncWithHub}
-              >
-                <Icon name="refresh" size={13} />{syncingHub ? "同步中…" : curProject?.local_path && curProject.hub_project_id ? "同步中心" : "拉取镜像"}
-              </button>
-            )}
-            {activeTeam?.connected && isTeamAdmin && (
-              <button className="btn" onClick={() => setForm("team_new")}>
-                <Icon name="plus" size={14} />团队规范
-              </button>
-            )}
             {pid && curProject && (
               <button
-                className={"btn" + (qaOpen ? " primary" : "")}
-                title="选本机 Agent 自动带知识库检索上下文，流式查询总结项目信息或任意问题"
+                className={"btn " + (qaOpen ? "on" : "primary")}
+                title="让本机 Agent 结合知识库回答问题"
                 aria-pressed={qaOpen}
                 onClick={() => setQaOpen((v) => !v)}
               >
                 <Icon name="spark" size={14} />问知识库
               </button>
             )}
-            {curProject?.local_path && docs?.has_kb_dirs && <button className="btn" onClick={() => setForm("new")}><Icon name="plus" size={14} />新建条目</button>}
-            {pid && <button className="btn" onClick={async () => { if (await leave()) setApifox(imported ?? ""); }}>Apifox{imported ? " · 已启用" : ""}</button>}
+            <Overflow items={[
+              !!curProject?.local_path && !!docs?.has_kb_dirs && { icon: "plus", label: "新建条目…", onClick: () => setForm("new") },
+              !!activeTeam?.connected && isTeamAdmin && { icon: "team", label: "新建团队规范…", onClick: () => setForm("team_new") },
+              !!activeTeam?.connected && {
+                icon: "refresh", disabled: syncingHub, onClick: syncWithHub,
+                label: syncingHub ? "同步中…" : canPushKb ? "同步到团队中心" : "拉取团队知识库",
+                hint: canPushKb ? "上传已提交的文档，并取回最新内容" : "取回团队公共与授权项目的文档",
+              },
+              !!pid && { icon: "link", label: imported ? "Apifox 接口（已启用）…" : "导入 Apifox 接口…", onClick: async () => { if (await leave()) setApifox(imported ?? ""); } },
+            ]} />
           </>
         )}
       </Toolbar>
@@ -838,6 +767,50 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 <input placeholder="搜索标题、标签、路径和正文" aria-label="搜索知识库" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
                 {query && <button aria-label="清空搜索" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
               </label>
+              {showEnvSwitcher && curProject && (
+                <div className="seg kb-env" role="group" aria-label="环境分支快照">
+                  {curProject.local_path && (
+                    <button
+                      className={!effectiveEnvKey ? "on" : ""}
+                      aria-pressed={!effectiveEnvKey}
+                      title="优先阅读本机当前代码工作区文档"
+                      onClick={async () => {
+                        if (await leave()) {
+                          setSelectedEnvKey(null);
+                          try { localStorage.removeItem(`dp.kbEnv.${pid}`); } catch { /* 忽略 */ }
+                        }
+                      }}
+                    >
+                      本地
+                    </button>
+                  )}
+                  {activeEnvs.map((env) => {
+                    const on = effectiveEnvKey === env.env_key;
+                    const shortSha = env.head_commit ? env.head_commit.slice(0, 7) : "待同步";
+                    return (
+                      <button
+                        key={env.env_key}
+                        className={on ? "on" : ""}
+                        aria-pressed={on}
+                        title={`环境 ${env.label} · 分支 ${env.branch_name} @ ${shortSha}（${env.doc_count} 篇）`}
+                        onClick={async () => {
+                          if (await leave()) {
+                            setSelectedEnvKey(env.env_key);
+                            try { localStorage.setItem(`dp.kbEnv.${pid}`, env.env_key); } catch { /* 忽略 */ }
+                          }
+                        }}
+                      >
+                        {env.label}{env.is_default ? " · 基准" : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {curProject && activeEnvs.length === 1 && (
+                <p className="kb-env-one" title={`只有一个环境，分支 ${activeEnvs[0].branch_name}`}>
+                  <Icon name="branch" size={14} />{activeEnvs[0].branch_name}{activeEnvs[0].head_commit ? ` @ ${activeEnvs[0].head_commit.slice(0, 7)}` : ""}
+                </p>
+              )}
               <FilterTabs label="类型" value={cat} items={typeTabs} onChange={setCat} />
               {attrBtns.length > 0 && (
                 <div className="kb-attrs" role="group" aria-label="属性">
@@ -847,6 +820,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                   })}
                 </div>
               )}
+              {(docs.kb_roots.length > 1 || tags.length > 0) && <div className="kb-selects">
               {docs.kb_roots.length > 1 && (
                 <Select
                   label="目录"
@@ -854,7 +828,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                   value={rootFilter}
                   onChange={setRootFilter}
                   options={[
-                    { value: "", label: `全部目录（${docs.kb_roots.length} 个）` },
+                    { value: "", label: "全部目录" },
                     ...docs.kb_roots.map((r) => ({
                       value: r.path,
                       label: `${r.path}/`,
@@ -864,6 +838,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 />
               )}
               {tags.length > 0 && <Select label="标签" icon="tag" value={tag} onChange={setTag} options={[{ value: "", label: "全部标签" }, ...tags.map(([t, n]) => ({ value: t, label: t, hint: `${n} 篇` }))]} />}
+              </div>}
               {siblingHubProjects.length > 0 && (
                 <div className="kb-attrs" role="group" aria-label="跨项目参考">
                   <span>参考项目</span>

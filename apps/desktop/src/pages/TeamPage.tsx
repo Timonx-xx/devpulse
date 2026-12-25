@@ -27,7 +27,7 @@ import { confirmDialog, promptDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Loading, Avatar } from "../components/Status";
-import { Toolbar } from "../components/Toolbar";
+import { Toolbar, ViewTabs } from "../components/Toolbar";
 import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
 import { TeamActivityRow } from "./OverviewPage";
@@ -1024,13 +1024,8 @@ function TeamHome({
   return (
     <div className="page">
       <Toolbar title={team.name}>
-        <div className="seg" role="group" aria-label="团队管理分区">
-          {tabs.map(([key, label, count]) => (
-            <button key={key} className={tab === key ? "on" : ""} aria-pressed={tab === key} onClick={() => setTab(key)}>
-              {label}{count ? <span className="team-tab-n">{count}</span> : null}
-            </button>
-          ))}
-        </div>
+        <ViewTabs label="团队管理分区" foldBelow={700} value={tab} onChange={setTab}
+          items={tabs.map(([key, label, count]) => ({ key, label, count: count || undefined }))} />
         <div className="spacer" data-tauri-drag-region />
         <span className="team-conn" role="status" title={`${stream.hint}\n${team.url}`}>
           <span className={"dot " + stream.dot} />{stream.label}

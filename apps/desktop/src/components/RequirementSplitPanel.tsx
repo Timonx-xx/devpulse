@@ -719,7 +719,7 @@ export function RequirementSplitPanel({
               拆解分发
             </button>
             <button className={panelTab === "batches" ? "on" : ""} onClick={() => { setPanelTab("batches"); loadBatches(); }}>
-              已分发状态{batchCount > 0 ? <span className="team-tab-n">{batchCount}</span> : null}
+              已分发状态{batchCount > 0 ? <span className="seg-n">{batchCount}</span> : null}
             </button>
           </div>
         </div>

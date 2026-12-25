@@ -38,6 +38,9 @@ window.addEventListener("resize", () => {
   if (st.peek && !sideHidden(st)) set({ peek: false });
 });
 
+/** 右侧内容区宽度，页面据此折叠工具栏。 */
+export const contentWidth = (l: Layout) => l.win - (sideHidden(l) ? 0 : l.width);
+
 export function useLayout<T>(sel: (l: Layout) => T): T {
   return useSyncExternalStore((cb) => (subs.add(cb), () => subs.delete(cb)), () => sel(st));
 }

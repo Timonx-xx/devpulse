@@ -18,7 +18,7 @@ import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
-import { Toolbar } from "../components/Toolbar";
+import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
 import { projectOptions, validProjectId } from "../projects";
 
 const KIND_LABEL: Record<FeishuDocKind, string> = { buglist: "Buglist", requirement: "需求", doc: "文档" };
@@ -339,35 +339,13 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
           options={projectOptions(projects)}
         />
         {pid && (
-          <div className="seg" role="group" aria-label="飞书工作区视图">
-            <button
-              className={pageMode === "docs" ? "on" : ""}
-              aria-pressed={pageMode === "docs"}
-              onClick={() => setPageMode("docs")}
-            >
-              文档与条目
-            </button>
-            <button
-              className={pageMode === "requirements" ? "on" : ""}
-              aria-pressed={pageMode === "requirements"}
-              onClick={() => setPageMode("requirements")}
-            >
-              <Icon name="spark" size={12} />需求拆解分发
-            </button>
-          </div>
+          <ViewTabs label="飞书工作区视图" foldBelow={620} value={pageMode} onChange={setPageMode}
+            items={[{ key: "docs", label: "文档与条目" }, { key: "requirements", label: "需求拆解分发" }]} />
         )}
         <div className="spacer" data-tauri-drag-region />
-        {cfg?.identity && (
-          <span className="small muted feishu-me-tag" title={`已绑定：${cfg.identity.name}`}>
-            <span className="dot dot-ok" /><span className="feishu-me-name">已绑定：{cfg.identity.name}</span>
-          </span>
-        )}
-        <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>
-          <Icon name="gear" size={14} />飞书设置
-        </button>
         {pageMode === "docs" && bindings.length > 0 && (
-          <button className="btn small" disabled={syncingAll || !configured} onClick={syncAll}>
-            <Icon name="refresh" size={14} />{syncingAll ? "同步中…" : "同步全部"}
+          <button className="btn icon ghost" title="同步全部文档" aria-label="同步全部文档" aria-busy={syncingAll} disabled={syncingAll || !configured} onClick={syncAll}>
+            {syncingAll ? <span className="spin" /> : <Icon name="refresh" />}
           </button>
         )}
         {pageMode === "docs" && pid && (
@@ -375,6 +353,9 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
             <Icon name="plus" size={14} />绑定文档
           </button>
         )}
+        <Overflow caption={cfg?.identity ? `已绑定：${cfg.identity.name}` : undefined} items={[
+          { icon: "gear", label: "飞书设置…", onClick: () => actions.go({ kind: "settings", pane: "feishu" }) },
+        ]} />
       </Toolbar>
 
       {pageMode === "requirements" && pid && curProject ? (

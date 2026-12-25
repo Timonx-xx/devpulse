@@ -22,7 +22,7 @@ import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { Select } from "../components/Select";
-import { Toolbar } from "../components/Toolbar";
+import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
 import { projectOptions } from "../projects";
 import { addProjectFlow } from "./NewTaskPage";
 
@@ -521,37 +521,23 @@ export function CapsulesPage() {
   return (
     <div className="page">
       <Toolbar title={activeTeam ? "协作胶囊" : "本机快照"}>
-        <div className="seg">
-          {connected && (
-            <>
-              <button className={box === "pool" ? "on" : ""} onClick={() => setBox("pool")}>
-                待认领池{poolCount > 0 ? ` (${poolCount})` : ""}
-              </button>
-              <button className={box === "inbox" ? "on" : ""} onClick={() => setBox("inbox")}>收到的</button>
-              <button className={box === "outbox" ? "on" : ""} onClick={() => setBox("outbox")}>发出的</button>
-            </>
-          )}
-          <button className={box === "local" ? "on" : ""} onClick={() => setBox("local")}>
-            本机快照{localCapsules.length > 0 ? ` (${localCapsules.length})` : ""}
-          </button>
-        </div>
+        <ViewTabs label="胶囊视图" foldBelow={640} value={box} onChange={setBox} items={[
+          ...(connected ? [
+            { key: "pool" as const, label: "待认领池", count: poolCount },
+            { key: "inbox" as const, label: "收到的" },
+            { key: "outbox" as const, label: "发出的" },
+          ] : []),
+          { key: "local" as const, label: "本机快照", count: localCapsules.length },
+        ]} />
         <div className="spacer" data-tauri-drag-region />
-        {connected ? (
-          <button className="btn small ghost" title="前往团队管理" onClick={() => actions.go({ kind: "team" })}>
-            <span className="dot dot-ok" />{activeTeam?.name} · {activeTeam?.user?.display_name}
-          </button>
-        ) : activeTeam ? (
-          <button className="btn small" onClick={() => actions.go({ kind: "team" })}>
-            <Icon name="team" size={14} />重新连接团队…
-          </button>
-        ) : (
-          <button className="btn small" onClick={() => actions.enterNewTeamConnect()}>
-            <Icon name="team" size={14} />加入团队…
-          </button>
-        )}
-        <button className="btn primary small" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
+        <button className="btn primary" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
           <Icon name="plus" size={14} />{connected ? "提单或发送胶囊" : "新建快照"}
         </button>
+        <Overflow caption={connected ? `${activeTeam?.name} · ${activeTeam?.user?.display_name}` : undefined} items={[
+          connected ? { icon: "team", label: "团队管理", onClick: () => actions.go({ kind: "team" }) }
+            : activeTeam ? { icon: "team", label: "重新连接团队…", onClick: () => actions.go({ kind: "team" }) }
+            : { icon: "team", label: "加入团队…", onClick: () => actions.enterNewTeamConnect() },
+        ]} />
       </Toolbar>
       {connected && spaceId && queue.map(row => (
         <div key={row.id} className="small muted">
