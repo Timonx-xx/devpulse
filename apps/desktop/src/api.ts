@@ -469,6 +469,17 @@ export interface HubProjectMember {
   added_at: number;
   disabled: boolean;
 }
+/** 共享中心条目 */
+export interface StoreItem {
+  id: string; kind: "rule" | "skill" | "mcp"; scope: "general" | "project"; project_id: string | null; project_name: string | null;
+  slug: string; name: string; summary: string; author_id: string; author_name: string; author_active: boolean; forked_credit: string | null;
+  latest_version: number; agents: string[] | null; has_script: boolean; status: "listed" | "withdrawn" | "removed"; security: boolean;
+  status_reason: string | null; recommended: boolean; created_at: number; updated_at: number; can_edit: boolean; can_moderate: boolean;
+}
+export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number }
+export interface StoreManifest { agents: string[]; files: { path: string; script: boolean; sha256: string; size: number }[]; format: number; kind: string }
+/** `content` 为 Base64 */
+export interface StoreFile { path: string; content: string; exec?: boolean; script?: boolean }
 export type JobStatus = "running" | "completed" | "failed" | "stopped";
 /** Agent 在本机启动的一条命令或子智能体。 */
 export interface TaskJob {
@@ -2053,6 +2064,8 @@ export const api = {
   hubFeishuOAuthCancel: () => invoke<void>("hub_feishu_oauth_cancel"),
   hub: <T = any>(method: string, path: string, body?: unknown, spaceId?: string | null) =>
     invoke<T>("hub_request", { method, path, body, spaceId: spaceId ?? null }),
+  storeCheck: (kind: string, agents: string[], files: StoreFile[]) => invoke<StoreManifest>("store_check", { kind, agents, files }),
+  storeReadSkill: (dir: string) => invoke<{ name: string; files: StoreFile[] }>("store_read_skill", { dir }),
   capsuleCollectContext: (target: string) => invoke<CapsuleContext>("capsule_collect_context", { target }),
   capsulePrepareRestore: (req: {
     project_id: string; capsule_no: number; title: string; body: string; from_name: string;

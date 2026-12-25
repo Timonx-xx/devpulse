@@ -1914,3 +1914,9 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 /* ---------- 审计与共享中心 ---------- */
 .audit-list { margin: 10px 0 12px; padding: 0; list-style: none; } .audit-list li { display: flex; gap: 12px; padding: 8px 0; line-height: 1.5; } .audit-list li + li { border-top: 1px solid var(--sep); }
 .audit-list li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; } .audit-list b { font-weight: 500; } .audit-list time { flex: none; font-size: 12px; color: var(--l3); }
+.store-q { flex: 1 1 160px; max-width: 260px; height: 28px; min-height: 28px; font-size: 12.5px; }
+.store-row { width: 100%; border: 0; border-radius: var(--r-md); background: none; text-align: left; flex-wrap: nowrap; } .store-row:hover, .store-row:focus-visible { background: var(--fill); } .store-row > .icon { flex: none; color: var(--l3); }
+.store-row .contact-name { display: flex; } .store-row b { font-weight: 500; overflow-wrap: anywhere; } .store-sum { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--l2); }
+.store-files { max-height: 190px; margin-top: 10px; overflow-y: auto; border-radius: var(--r-md); background: var(--fill); padding: 4px; }
+.store-files button { display: flex; align-items: center; gap: 7px; width: 100%; height: 26px; padding: 0 8px; border: 0; border-radius: var(--r-sm); background: none; font-size: 12.5px; text-align: left; } .store-files button.on { background: var(--fill2); }
+.store-files span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .store-files .icon, .store-files small { flex: none; color: var(--l3); } .store-files em { flex: none; font-style: normal; font-size: 11px; color: var(--warn); }

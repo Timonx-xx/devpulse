@@ -31,6 +31,7 @@ import { AuditDialog, OwnerTransferBanner, TransferDialog } from "../components/
 import { Toolbar, ViewTabs } from "../components/Toolbar";
 import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
+import { StoreSection } from "./StoreSection";
 import { TeamActivityRow } from "./OverviewPage";
 import { TeamFeishuSection } from "./TeamFeishuSection";
 
@@ -597,7 +598,7 @@ function Connect({
   );
 }
 
-type TeamTab = "projects" | "contacts" | "invites" | "feishu" | "activity";
+type TeamTab = "projects" | "contacts" | "store" | "invites" | "feishu" | "activity";
 
 const STREAM_CONNECTING = { dot: "dot-off", label: "连接中", hint: "正在建立实时推送连接…" };
 const STREAM_VIEW: Record<string, typeof STREAM_CONNECTING | undefined> = {
@@ -1027,6 +1028,7 @@ function TeamHome({
   const tabs: [TeamTab, string, number?][] = [
     ["projects", "项目", hubProjects.length],
     ["contacts", "通讯录"],
+    ["store", "共享中心"],
     ...(isAdmin ? ([["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
     ["feishu", "飞书"],
     ["activity", "动态"],
@@ -1038,7 +1040,7 @@ function TeamHome({
   return (
     <div className="page">
       <Toolbar title={team.name}>
-        <ViewTabs label="团队管理分区" foldBelow={700} value={tab} onChange={setTab}
+        <ViewTabs label="团队管理分区" foldBelow={780} value={tab} onChange={setTab}
           items={tabs.map(([key, label, count]) => ({ key, label, count: count || undefined }))} />
         <div className="spacer" data-tauri-drag-region />
         <span className="team-conn" role="status" title={`${stream.hint}\n${team.url}`}>
@@ -1687,6 +1689,8 @@ function TeamHome({
               )}
             </>
           )}
+
+          {tab === "store" && <StoreSection spaceId={spaceId} isAdmin={isAdmin} projects={hubProjects} />}
 
           {tab === "feishu" && (
             <div className="team-feishu-wrap">

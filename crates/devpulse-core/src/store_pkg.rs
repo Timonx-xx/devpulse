@@ -27,6 +27,12 @@ pub struct PkgFile {
     pub exec: bool,
 }
 
+impl PkgFile {
+    pub fn new(path: String, bytes: &[u8], exec: bool) -> Self {
+        Self { path, content: STANDARD.encode(bytes), exec }
+    }
+}
+
 /// 字段按字母序声明，序列化结果即规范形式。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,7 +183,7 @@ mod tests {
     use super::*;
 
     fn f(path: &str, body: &str) -> PkgFile {
-        PkgFile { path: path.into(), content: STANDARD.encode(body), exec: false }
+        PkgFile::new(path.into(), body.as_bytes(), false)
     }
     fn pkg(kind: &str, files: &[PkgFile]) -> Result<Manifest, String> {
         build(kind, &["codex".into(), "claude".into()], files).map(|x| x.0)

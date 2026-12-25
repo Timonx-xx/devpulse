@@ -36,7 +36,7 @@ async function mount(me: string, users: ReturnType<typeof user>[], transfer: unk
   await click("通讯录");
   return hub;
 }
-beforeEach(() => { localStorage.clear(); el = document.body.appendChild(document.createElement("div")); root = createRoot(el); });
+beforeEach(() => { localStorage.clear(); Object.defineProperty(window, "innerWidth", { value: 1400, configurable: true }); window.dispatchEvent(new Event("resize")); el = document.body.appendChild(document.createElement("div")); root = createRoot(el); });
 afterEach(async () => { await act(async () => root.unmount()); el.remove(); vi.restoreAllMocks(); });
 
 test("管理员只能管理普通成员，任免与移交仅超级管理员可见", async () => {

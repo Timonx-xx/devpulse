@@ -1,0 +1,119 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => []) }));
+vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+import { api, type HubProject, type StoreItem } from "../src/api";
+import { ModalHost } from "../src/components/Modals";
+import { StoreSection, decodeText, encodeText } from "../src/pages/StoreSection";
+
+const item = (o: Partial<StoreItem>): StoreItem => ({
+  id: "i1", kind: "rule", scope: "general", project_id: null, project_name: null, slug: "r", name: "提交规范", summary: "用中文", author_id: "u2", author_name: "小林",
+  author_active: true, forked_credit: null, latest_version: 1, agents: ["codex"], has_script: false, status: "listed", security: false, status_reason: null,
+  recommended: false, created_at: 1, updated_at: 1, can_edit: false, can_moderate: false, ...o,
+});
+const manifest = { agents: ["codex"], files: [{ path: "RULE.md", script: false, sha256: "x", size: 6 }], format: 1, kind: "rule" };
+let el: HTMLDivElement;
+let root: Root;
+let items: StoreItem[];
+let features: string[];
+const hub = () => vi.mocked(api.hub);
+const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent?.includes(text)).at(-1);
+const click = (text: string) => act(async () => { const b = button(text); if (!b) throw new Error("缺少按钮 " + text); b.click(); });
+const type = (input: HTMLInputElement | HTMLTextAreaElement, v: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")!.set!.call(input, v);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+const mount = (isAdmin = false) => act(async () => root.render(<>
+  <StoreSection spaceId="a" isAdmin={isAdmin} projects={[{ id: "p1", name: "甲", is_member: true, archived_at: null }, { id: "p2", name: "乙", is_member: false, archived_at: null }] as HubProject[]} />
+  <ModalHost /></>));
+
+beforeEach(() => {
+  items = [item({})];
+  features = ["store"];
+  vi.spyOn(api, "hub").mockImplementation(async (m, path) => {
+    if (path === "/api/health") return { features };
+    if (path.startsWith("/api/store/items?")) return { items, has_more: false };
+    if (path.endsWith("/versions/1")) return { version: 1, manifest, files: [{ path: "RULE.md", content: encodeText("用中文写") }] };
+    if (path === "/api/store/moderation") return { items: [{ id: "x", name: "专属", author_name: "小周", status: "listed", security: false }] };
+    if (m === "POST" && path === "/api/store/items") return { item: items[0] };
+    if (m === "GET") return { item: items[0], versions: [{ version: 1, digest: "d", changelog: "", published_at: 1 }] };
+    return { ok: true };
+  });
+  el = document.body.appendChild(document.createElement("div"));
+  root = createRoot(el);
+});
+afterEach(async () => { await act(async () => root.unmount()); el.remove(); vi.restoreAllMocks(); });
+
+test("旧 Hub 提示先升级，不显示空列表", async () => {
+  features = ["owner"];
+  await mount();
+  expect(el.textContent).toContain("先升级 Hub");
+  expect(button("上架")).toBeUndefined();
+});
+
+test("上架须选范围并预览后才提交，只列已加入的项目", async () => {
+  const check = vi.spyOn(api, "storeCheck").mockResolvedValue(manifest);
+  await mount();
+  await click("上架");
+  await type(document.querySelector<HTMLInputElement>(".dialog input")!, "新规则");
+  await type(document.querySelector<HTMLTextAreaElement>(".dialog textarea")!, "用中文写");
+  expect(button("预览")!.disabled).toBe(true);
+  await click("请选择范围");
+  expect(button("乙")).toBeUndefined();
+  await click("甲");
+  await click("预览");
+  expect(check).toHaveBeenCalledOnce();
+  expect(hub().mock.calls.some(([m]) => m === "POST")).toBe(false);
+  expect(document.querySelector(".dialog")!.textContent).toContain("仅「甲」成员可见");
+  await click("确认发布");
+  expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ name: "新规则", project_id: "p1", files: [{ path: "RULE.md", content: encodeText("用中文写") }] }), "a");
+});
+
+test("本机校验失败时内容不会发往 Hub", async () => {
+  vi.spyOn(api, "storeCheck").mockRejectedValue("RULE.md 疑似包含敏感信息");
+  await mount();
+  await click("上架");
+  await type(document.querySelector<HTMLInputElement>(".dialog input")!, "x");
+  await type(document.querySelector<HTMLTextAreaElement>(".dialog textarea")!, "x");
+  await click("请选择范围");
+  await click("通用");
+  await click("预览");
+  expect(document.querySelector("[role=alert]")!.textContent).toContain("敏感信息");
+  expect(hub().mock.calls.some(([m]) => m === "POST")).toBe(false);
+});
+
+test("普通成员无管理操作；管理侧下架须填理由", async () => {
+  await mount();
+  await click("提交规范");
+  expect(document.querySelector(".dialog .out")!.textContent).toBe("用中文写");
+  expect(document.querySelector(".dialog [aria-label=更多操作]")).toBeNull();
+  expect(button("发布新版本")).toBeUndefined();
+  await act(async () => root.unmount());
+  root = createRoot(el);
+  items = [item({ can_moderate: true })];
+  await mount(true);
+  await click("提交规范");
+  await act(async () => document.querySelector<HTMLElement>(".dialog [aria-label=更多操作]")!.click());
+  expect(button("修改名称")).toBeUndefined();
+  await click("下架…");
+  await type([...document.querySelectorAll<HTMLInputElement>(".dialog input")].at(-1)!, "内容过期");
+  await click("确认下架");
+  expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items/i1/status", { action: "remove", reason: "内容过期" }, "a");
+});
+
+test("未加入项目的条目只显示标题与发布者", async () => {
+  await mount(true);
+  await click("未加入项目的条目");
+  const row = [...document.querySelectorAll(".dialog .contact")].at(-1)!;
+  expect(row.textContent).toBe("专属小周下架标记安全问题");
+});
+
+test("文本编解码：保留中文，识别二进制", () => {
+  expect(decodeText(encodeText("中文 ✓"))).toBe("中文 ✓");
+  expect(decodeText(btoa("\xff\xfe"))).toBeNull();
+});
