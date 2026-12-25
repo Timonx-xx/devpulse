@@ -62,10 +62,6 @@ fn opaque(s: &str) -> bool {
         && (s.bytes().any(|b| b.is_ascii_uppercase()) || s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn is_ref(s: &str) -> bool {
-    VAR_RE.find(s).is_some_and(|m| m.start() == 0 && m.end() == s.len())
-}
-
 /// 去掉全部 `${…}` 后没有剩余内容（允许 `Bearer ` 这类前缀）。
 fn only_refs(s: &str) -> bool {
     let left = VAR_RE.replace_all(s, "");

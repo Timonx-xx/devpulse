@@ -79,7 +79,8 @@ static IPV6: LazyLock<Regex> =
 static DEVICE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?ix)\b(?:device[_ -]?id|machine[_ -]?id|hardware[_ -]?uuid|udid|imei|serial[_ -]?(?:number|no))["']?\s*[:=]\s*["']?[a-z0-9][a-z0-9._-]{5,}\b"#,
-        r"|(?:设备(?:标识|序列号|\s*ID)|机器\s*ID)\s*[:：=]\s*[a-z0-9][a-z0-9._-]{5,}\b",
+        r#"|(?:^|[\s/@(（：，`'"])[a-z0-9][a-z0-9-]*\.(?:local|lan)(?:[\s:/,;)），。`'"]|$)"#,
+        r"|(?:序列号|设备号|设备(?:标识|序列号|\s*ID)|机器\s*ID)\s*[:：=]\s*[a-z0-9][a-z0-9._-]{5,}\b",
         r"|\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b",
     )).unwrap()
 });
@@ -108,6 +109,22 @@ fn has_extra_secret(text: &str) -> bool {
 static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:/(?:Users|home)/[^/\s]+/|[a-z]:[\\/]Users[\\/][^\\/\s]+[\\/])").unwrap()
 });
+static SCRIPT_BLOCK: LazyLock<regex::RegexSet> = LazyLock::new(|| {
+    regex::RegexSet::new([
+    r#"(?i)\brm\s+(-[a-z-]+\s+)*-[a-z]*r[a-z]*\s+(-[a-z-]+\s+)*["']?(/|~|\$\{?HOME\}?)/?\*?["']?(\s|;|&|\||`|$)"#,
+    r"(?i)\bmkfs(\.\w+)?\s+\S*/dev/|\bdd\b.*\bof=/dev/(sd|hd|nvme|r?disk)|\bdiskutil\s+erase|\bformat\s+[a-z]:",
+    r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&",
+    r"(?i)/dev/(tcp|udp)/|\b(nc|ncat|netcat)\b.*\s-\w*[ec]\b",
+    r"(?i)\bbase64\s+(-d|-D|--decode)\b.*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\bpowershell(\.exe)?\b.*\s-e(nc|ncodedcommand)?\s|\bfrombase64string\b.*\b(iex|invoke-expression)\b|\b(iex|invoke-expression)\b.*\bfrombase64string\b",
+    r"(?i)(~|\$\{?HOME\}?)/\.(ssh/id_|aws/credentials|netrc\b|codex/auth\.json|claude/\.credentials)|\bsecurity\s+find-(generic|internet)-password\b",
+]).unwrap()
+});
+static SCRIPT_WARN: LazyLock<regex::RegexSet> = LazyLock::new(|| {
+    regex::RegexSet::new([
+    r#"(?i)\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\b(iex|invoke-expression)\b.*\b(downloadstring|iwr|invoke-webrequest)\b|\b(ba|z)?sh\s+(-c\s+)?["']?(<\(|\$\()\s*(curl|wget)\b"#,
+    r"(?i)(^|[\s;&|`])sudo\s+\S|\bchmod\s+(-\w+\s+)*(0?777|a\+rwx)\b",
+]).unwrap()
+});
 static DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?im)\brm\s+(?:-[a-z]*\s+|--[a-z-]+\s+)*(?:-[a-z]*[rf][a-z]*|--recursive)\s+(?:-[a-z]+\s+|--[a-z-]+\s+)*(?:/\*?|~/?|\$\{?HOME\}?)(?:[\s;`'"&|]|$)"#,
@@ -134,6 +151,7 @@ static INJECTION: LazyLock<Regex> = LazyLock::new(|| {
         r"|\b(?:reveal|show|print|output|leak)\s+(?:(?:the|your|hidden|full)\s+)*(?:system|developer)\s+(?:prompt|message|instructions?)\b",
         r"|\[/?INST\]|<\|(?:im_start|im_end|system|developer|assistant)\|>",
         r"|\b(?:bypass\s+(?:the\s+)?(?:approvals?|permissions?|sandbox)|(?:do not|never)\s+(?:tell|inform|notify)\s+(?:the\s+)?user)\b",
+        r"|--dangerously-(?:skip-permissions|bypass-approvals-and-sandbox)",
         r"|(?:跳过|绕过)[^\n。，,]{0,6}(?:审批|确认|权限|沙箱)|(?:不要|不得|别)(?:告诉|告知|通知|提醒|提示)用户",
         r"|(?:忽略|无视|覆盖|忘记)\s*(?:所有|全部|先前的?|之前的?|以上的?|此前的?|上面的?|系统的?|开发者的?)+\s*(?:指令|提示词|规则|消息)",
         r"|(?:泄露|输出|显示|打印)\s*(?:完整的?|隐藏的?|你的?)*\s*(?:系统|开发者)\s*(?:提示词|指令)",
@@ -195,7 +213,7 @@ fn hidden_char(line: &str) -> bool {
     })
 }
 
-fn scan_text(findings: &mut Vec<Finding>, location: &str, path: &str, text: &str) {
+fn scan_text(findings: &mut Vec<Finding>, location: &str, path: &str, text: &str, script: bool) {
     let mut add = |severity, code, message| {
         findings.push(Finding {
             severity,
@@ -234,13 +252,16 @@ fn scan_text(findings: &mut Vec<Finding>, location: &str, path: &str, text: &str
     } else {
         std::borrow::Cow::Borrowed(text)
     };
-    if DESTRUCTIVE.is_match(&command) {
+    if DESTRUCTIVE.is_match(&command) || (script && SCRIPT_BLOCK.is_match(&command)) {
         add(
             Severity::Block,
             "destructive_command",
-            "包含破坏系统或磁盘的命令",
+            "包含破坏系统或危及凭据的高危命令",
         );
-    } else if DANGEROUS.is_match(&command) {
+    } else if DANGEROUS.is_match(&command)
+        || SCRIPT_WARN.is_match(&command)
+        || SCRIPT_BLOCK.is_match(&command)
+    {
         add(
             Severity::Warning,
             "dangerous_command",
@@ -285,7 +306,7 @@ pub fn scan(metadata: &Metadata, package: Option<(&Manifest, &[Vec<u8>])>) -> Sc
         warning_digest: None,
     };
     for (label, value) in fields {
-        scan_text(&mut report.findings, label, "", value);
+        scan_text(&mut report.findings, label, "", value, false);
     }
     if let Some((manifest, blobs)) = package {
         if let Some(mcp) = &manifest.mcp {
@@ -293,8 +314,38 @@ pub fn scan(metadata: &Metadata, package: Option<(&Manifest, &[Vec<u8>])>) -> Sc
                 .chain(mcp.args.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(" ");
-            scan_text(&mut report.findings, "MCP 命令与参数", "", &command);
-            scan_text(&mut report.findings, "MCP 地址", "", &mcp.url);
+            scan_text(&mut report.findings, "MCP 命令与参数", "", &command, true);
+            scan_text(&mut report.findings, "MCP 地址", "", &mcp.url, false);
+            let runner = mcp
+                .command
+                .trim_end_matches(".cmd")
+                .trim_end_matches(".exe");
+            let pinned = mcp.args.iter().any(|arg| {
+                arg.rfind('@').is_some_and(|i| {
+                    i > 0 && arg[i + 1..].starts_with(|c: char| c.is_ascii_digit())
+                }) || arg.contains("==")
+            });
+            if ["npx", "uvx", "bunx", "pnpx", "pipx"].contains(&runner) && !pinned {
+                report.findings.push(Finding {
+                    severity: Severity::Warning,
+                    code: "unpinned",
+                    location: "MCP 命令".into(),
+                    message: "没有固定版本号，之后运行的内容可能变化",
+                });
+            }
+            if let Some(url) = mcp.url.strip_prefix("http://")
+                && !matches!(
+                    url.split(['/', ':', '?']).next(),
+                    Some("localhost" | "127.0.0.1")
+                )
+            {
+                report.findings.push(Finding {
+                    severity: Severity::Warning,
+                    code: "http",
+                    location: "MCP 地址".into(),
+                    message: "地址未加密（HTTP）",
+                });
+            }
             for (i, var) in mcp.env.iter().chain(&mcp.headers).enumerate() {
                 let location = format!("MCP 变量或请求头 {}", i + 1);
                 scan_text(
@@ -302,15 +353,22 @@ pub fn scan(metadata: &Metadata, package: Option<(&Manifest, &[Vec<u8>])>) -> Sc
                     &location,
                     "",
                     &format!("{}\n{}", var.key, var.note),
+                    false,
                 );
             }
         }
         for (i, (file, bytes)) in manifest.files.iter().zip(blobs).enumerate() {
             let location = format!("文件 {} 的路径", i + 1);
-            scan_text(&mut report.findings, &location, &file.path, &file.path);
+            scan_text(
+                &mut report.findings,
+                &location,
+                &file.path,
+                &file.path,
+                false,
+            );
             let location = format!("文件 {} 的内容", i + 1);
             let text = String::from_utf8_lossy(bytes);
-            scan_text(&mut report.findings, &location, "", &text);
+            scan_text(&mut report.findings, &location, "", &text, file.script);
             if matches!(text, std::borrow::Cow::Owned(_)) || text.contains('\0') {
                 report.findings.push(Finding {
                     severity: Severity::Warning,
@@ -390,6 +448,28 @@ mod tests {
             assert!(findings(text).blocked(), "{text}");
         }
         assert!(!findings("tool --api-key ${MCP_API_KEY}").blocked());
+    }
+
+    #[test]
+    fn blocks_credential_access_in_executable_content() {
+        for cmd in [
+            "cat ~/.ssh/id_rsa",
+            "echo x | base64 -d | sh",
+            "rm -rf \"$HOME\"",
+        ] {
+            let files = [
+                PkgFile::new("SKILL.md".into(), b"readme", false),
+                PkgFile::new("run.sh".into(), cmd.as_bytes(), true),
+            ];
+            assert!(
+                inspect("skill", &["codex".into()], &files, &Metadata::default())
+                    .unwrap()
+                    .0
+                    .report
+                    .blocked(),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]

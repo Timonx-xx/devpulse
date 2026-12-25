@@ -307,6 +307,21 @@ pub async fn create(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
     Ok(Json(json!({"item": out})))
 }
 
+// v0.2.59 的历史记录使用 level/path/line/kind/label。读取时兼容，不改写旧版本。
+fn version_findings(raw: Option<String>) -> Option<Value> {
+    let mut findings: Vec<Value> = serde_json::from_str(&raw?).ok()?;
+    for f in &mut findings {
+        if f.get("severity").is_none() {
+            let line = f["line"].as_u64().unwrap_or_default();
+            let mut location = f["path"].as_str().unwrap_or("文件").to_owned();
+            if line > 0 { location.push_str(&format!(" 第 {line} 行")); }
+            *f = json!({"severity": if f["level"] == "block" { "block" } else { "warning" },
+                "code": f["kind"], "location": location, "message": f["label"]});
+        }
+    }
+    Some(Value::Array(findings))
+}
+
 pub async fn get(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
     let db = hub.db();
     let user = hub.auth_db(&db, &headers)?;
@@ -317,7 +332,7 @@ pub async fn get(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<Stri
         .query_map([&id], |r| {
             Ok(json!({"version": r.get::<_, i64>(0)?, "digest": r.get::<_, String>(1)?,
                 "changelog": r.get::<_, String>(2)?, "published_at": r.get::<_, i64>(3)?,
-                "scan": r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                "scan": version_findings(r.get(4)?),
                 // 只有作者能发版；作者注销后用条目上的署名快照
                 "published_by": r.get::<_, Option<String>>(5)?.unwrap_or_else(|| item.author_name.clone())}))
         })?
