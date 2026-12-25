@@ -860,6 +860,7 @@ fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<Strin
         "team_meta": {
             "team_id": team_id,
             "name": team_name,
+            "owner_user_id": crate::owner::owner_id(db)?,
             "closed_at": team_closed,
         },
         "users": users,

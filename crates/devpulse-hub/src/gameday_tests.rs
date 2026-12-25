@@ -977,6 +977,10 @@ async fn total_destruction_gameday_five_acts_ac1_through_ac7() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    // 重建后超级管理员随快照恢复；免密归队的账号没有可用密码，交接走服务器命令行
+    assert_eq!(crate::owner::owner_id(&hub_b.db()).unwrap().as_deref(), Some(admin_id.as_str()));
+    let pm1_name: String = hub_b.db().query_row("SELECT username FROM users WHERE id=?1", [&pm1_id], |r| r.get(0)).unwrap();
+    crate::owner::set_from_cli(&hub_b, &pm1_name).unwrap();
     let pm1_admin_tok = device_login(&url_b, "dev_gd_pm1", &pm1_kp).await;
 
     let (st, rot_admin_incomplete) = call_json(

@@ -6,10 +6,12 @@
 //!
 //! 运行：`devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data`
 
+mod audit;
 mod feishu;
 mod feishu_bot;
 mod feishu_sync;
 mod kb;
+mod owner;
 mod upgrade;
 mod patch_store;
 mod projects;
@@ -292,6 +294,8 @@ impl Hub {
             requirements::ensure_requirement_migrations(conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
             kb::ensure_kb_migrations(conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
             replica::ensure_replica_migrations(conn, &cipher).map_err(|e| format!("升级完整加密副本表失败：{e}"))?;
+            audit::migrate(conn).map_err(|e| format!("初始化审计表失败：{e}"))?;
+            owner::migrate(conn).map_err(|e| format!("升级超级管理员失败：{e}"))?;
             projects::archive_empty_default_project(conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
             devpulse_core::remote::scrub_stored_remotes(conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
             Ok(())
@@ -477,7 +481,12 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
         "INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![id, username, display, hash, role, now],
     )?;
-    if !setup {
+    let user = User { id: id.clone(), username: username.clone(), display_name: display.clone(), role: role.clone() };
+    if setup {
+        owner::set_owner(&db, &id)?;
+        audit::log_user(&db, &user, "owner.assigned", &id, json!({}))?;
+    } else {
+        audit::log_user(&db, &user, "member.join", &id, json!({"role": role}))?;
         let proj_role = if role == "admin" { "maintainer" } else { "developer" };
         for pid in pre_projects {
             let active: bool = db.query_row(
@@ -490,6 +499,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
                     "INSERT OR IGNORE INTO hub_project_members(project_id,user_id,project_role,added_at) VALUES (?1,?2,?3,?4)",
                     params![pid, id, proj_role, now],
                 )?;
+                projects::audit_member(&db, &user, "project.member_add", &pid, &id, json!({"to": proj_role}))?;
             }
         }
     }
@@ -497,7 +507,6 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
     let (team_id, team_name) = projects::load_team_meta(&db)?;
     db.commit()?;
     hub.stream.notify_team("contacts.updated", &id);
-    let user = User { id, username, display_name: display, role };
     Ok(Json(json!({"token": token, "user": user.json(), "team_id": team_id, "team_name": team_name})))
 }
 
@@ -506,7 +515,7 @@ async fn health(State(hub): State<Hub>) -> ApiResult {
     let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
-    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "protocol_min": devpulse_core::protocol::MIN, "protocol_max": devpulse_core::protocol::CURRENT, "version": env!("CARGO_PKG_VERSION"), "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
+    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "protocol_min": devpulse_core::protocol::MIN, "protocol_max": devpulse_core::protocol::CURRENT, "version": env!("CARGO_PKG_VERSION"), "features": ["owner", "audit"], "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
 }
 
 fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
@@ -625,7 +634,24 @@ async fn update_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
         .optional()?.ok_or_else(|| bad("成员不存在"))?;
     let role = req.role.as_deref().unwrap_or(&old);
     if !matches!(role, "admin" | "member") { return Err(bad("未知角色")); }
+    owner::guard_target(&tx, &actor, &id)?;
+    if role != old {
+        owner::require_owner(&tx, &actor)?;
+    }
+    let was_disabled: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM disabled_users WHERE user_id=?1)", [&id], |r| r.get(0))?;
     tx.execute("UPDATE users SET role=?1 WHERE id=?2", params![role,id])?;
+    if role != old {
+        audit::log_user(&tx, &actor, "member.role", &id, json!({"from": old, "to": role}))?;
+    }
+    if let Some(disabled) = req.disabled.filter(|d| *d != was_disabled) {
+        audit::log_user(&tx, &actor, if disabled { "member.disable" } else { "member.enable" }, &id, json!({}))?;
+    }
+    if req.revoke {
+        audit::log_user(&tx, &actor, "member.sign_out", &id, json!({}))?;
+    }
+    if req.disabled == Some(true) {
+        owner::cancel_for(&tx, &actor, &id)?;
+    }
     match req.disabled {
         Some(true) => { tx.execute("INSERT OR IGNORE INTO disabled_users VALUES (?1)", [&id])?; }
         Some(false) => { tx.execute("DELETE FROM disabled_users WHERE user_id=?1", [&id])?; }
@@ -651,26 +677,10 @@ async fn update_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     Ok(Json(json!({"ok":true})))
 }
 
-async fn transfer_admin(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    let mut db = hub.db();
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let actor = hub.auth_db(&tx, &headers)?;
-    require_admin(&actor)?;
-    if actor.id == id || tx.execute(
-        "UPDATE users SET role='admin',last_seen=NULL WHERE id=?1 AND role='member'
-         AND NOT EXISTS(SELECT 1 FROM disabled_users WHERE user_id=?1)", [&id],
-    )? != 1 {
-        return Err(bad("请选择已启用的普通成员"));
-    }
-    tx.execute("UPDATE users SET role='member',last_seen=NULL WHERE id=?1", [&actor.id])?;
-    tx.execute("DELETE FROM tokens WHERE user_id IN (?1,?2)", params![actor.id, id])?;
-    tx.execute("UPDATE invites SET revoked_at=?1, expires_at=?1 WHERE created_by=?2
-                AND revoked_at IS NULL AND used<max_uses AND expires_at>?1", params![now_ms(), actor.id])?;
-    tx.commit()?;
-    hub.stream.disconnect_user(&actor.id);
-    hub.stream.disconnect_user(&id);
-    hub.stream.notify_team("contacts.updated", &actor.id);
-    Ok(Json(json!({"ok": true})))
+/// 旧桌面端的单方面转让：保留路由以给出明确提示。
+async fn transfer_admin(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    hub.auth(&headers)?;
+    Err(ApiError(StatusCode::GONE, "请升级桌面端后使用移交".into()))
 }
 
 async fn delete_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
@@ -680,6 +690,11 @@ async fn delete_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     require_admin(&actor)?;
     if actor.id == id {
         return Err(bad("不能注销自己"));
+    }
+    owner::guard_target(&tx, &actor, &id)?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [&id], |r| r.get::<_, bool>(0))? {
+        owner::cancel_for(&tx, &actor, &id)?;
+        audit::log_user(&tx, &actor, "member.delete", &id, json!({}))?;
     }
     let res = remove_account(tx, id.clone())?;
     hub.stream.disconnect_user(&id);
@@ -698,12 +713,11 @@ async fn leave_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let actor = hub.auth_db(&tx, &headers)?;
-    if actor.role == "admin" && !tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE role='admin' AND id<>?1 AND id NOT IN (SELECT user_id FROM disabled_users))",
-        [&actor.id], |r| r.get::<_,bool>(0),
-    )? {
-        return Err(bad("请先指定另一位可用管理员，或关闭团队"));
+    if owner::is_owner(&tx, &actor.id)? {
+        return Err(bad("请先移交超级管理员，或关闭团队"));
     }
+    owner::cancel_for(&tx, &actor, &actor.id)?;
+    audit::log_user(&tx, &actor, "member.leave", &actor.id, json!({}))?;
     let uid = actor.id.clone();
     let res = remove_account(tx, actor.id)?;
     hub.stream.disconnect_user(&uid);
@@ -714,7 +728,9 @@ async fn leave_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
 async fn close_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    require_admin(&hub.auth_db(&tx, &headers)?)?;
+    let actor = hub.auth_db(&tx, &headers)?;
+    owner::require_owner(&tx, &actor)?;
+    audit::log(&tx, &actor, "team.close", ("team", ""), None, json!({}))?;
     let now = now_ms();
     tx.execute("INSERT INTO team_closure VALUES(1,?1)", [now])?;
     tx.execute("INSERT OR IGNORE INTO disabled_users SELECT id FROM users", [])?;
@@ -764,6 +780,7 @@ async fn contacts(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     hub.auth(&headers)?;
     let db = hub.db();
     let now = now_ms();
+    let owner = owner::owner_id(&db)?;
     let mut st = db.prepare(
         "SELECT u.id,u.username,u.display_name,u.role,u.last_seen,
                 u.id IN (SELECT user_id FROM disabled_users),
@@ -776,8 +793,9 @@ async fn contacts(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
         .query_map([], |r| {
             let last: Option<i64> = r.get(4)?;
             let feishu_name: Option<String> = r.get(6)?;
+            let id: String = r.get(0)?;
             Ok(json!({
-                "id": r.get::<_, String>(0)?, "username": r.get::<_, String>(1)?, "display_name": r.get::<_, String>(2)?,
+                "is_owner": owner.as_deref() == Some(id.as_str()), "id": id, "username": r.get::<_, String>(1)?, "display_name": r.get::<_, String>(2)?,
                 "role": r.get::<_, String>(3)?, "disabled": r.get::<_,bool>(5)?, "last_seen": last, "online": last.is_some_and(|l| now - l < ONLINE_WINDOW_MS),
                 "feishu_bound": feishu_name.is_some(), "feishu_name": feishu_name,
             }))
@@ -839,6 +857,9 @@ async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Js
     if !(1..=24 * 30).contains(&req.ttl_hours) {
         return Err(bad("有效期需在 1 至 720 小时（30 天）之间"));
     }
+    if req.role == "admin" {
+        owner::require_owner(&db, &u)?;
+    }
     let mut project_ids = Vec::new();
     for raw_pid in &req.project_ids {
         let pid = raw_pid.trim();
@@ -892,10 +913,11 @@ async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let mut st = db.prepare(
         "SELECT i.code,i.role,i.max_uses,i.used,i.expires_at,i.created_at,i.created_by,COALESCE(u.display_name,'已注销成员'),i.revoked_at,i.project_ids_json
          FROM invites i LEFT JOIN users u ON u.id=i.created_by
+         WHERE ?1 OR i.role='member'
          ORDER BY i.created_at DESC LIMIT 100",
     )?;
     let v: Vec<Value> = st
-        .query_map([], |r| {
+        .query_map([owner::is_owner(&db, &u.id)?], |r| {
             let max_uses: i64 = r.get(2)?;
             let used: i64 = r.get(3)?;
             let expires_at: i64 = r.get(4)?;
@@ -926,6 +948,10 @@ async fn revoke_invite(State(hub): State<Hub>, headers: HeaderMap, Path(code): P
     let u = hub.auth_db(&tx, &headers)?;
     require_admin(&u)?;
     let code = code.trim();
+    let admin_code: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM invites WHERE code=?1 AND role='admin')", [code], |r| r.get(0))?;
+    if admin_code {
+        owner::require_owner(&tx, &u)?;
+    }
     let row: Option<(i64, i64, i64, Option<i64>)> = tx
         .query_row(
             "SELECT used,max_uses,expires_at,revoked_at FROM invites WHERE code=?1",
@@ -2223,6 +2249,8 @@ fn app(hub: Hub) -> Router {
         .route("/api/team", get(projects::get_team_meta).put(projects::update_team_meta))
         .route("/api/team/leave", post(leave_team))
         .route("/api/team/close", post(close_team))
+        .route("/api/team/owner/transfer", get(owner::get_transfer).post(owner::post_transfer))
+        .route("/api/audit", get(audit::list))
         .route("/api/projects", get(projects::list_projects).post(projects::create_project))
         .route("/api/projects/{id}", axum::routing::put(projects::update_project).delete(projects::delete_project))
         .route("/api/projects/{id}/members", get(projects::list_project_members).post(projects::upsert_project_member))
@@ -2378,14 +2406,19 @@ async fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("hub-data"));
     let mut run_healthcheck = false;
+    let mut new_owner = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--listen" => listen = args.next().and_then(|v| v.parse().ok()).expect("--listen 需要 host:port"),
             "--data" => data = PathBuf::from(args.next().expect("--data 需要目录")),
             "--healthcheck" => run_healthcheck = true,
+            "owner" => {
+                assert_eq!(args.next().as_deref(), Some("set"), "用法：devpulse-hub [--data 目录] owner set <用户名>");
+                new_owner = Some(args.next().expect("owner set 需要用户名"));
+            }
             "-h" | "--help" => {
-                println!("devpulse-hub [--listen 0.0.0.0:7878] [--data ./hub-data] [--healthcheck]");
+                println!("devpulse-hub [--listen 0.0.0.0:7878] [--data ./hub-data] [--healthcheck]\ndevpulse-hub [--data ./hub-data] owner set <用户名>    停服并备份后重设超级管理员");
                 return;
             }
             other => {
@@ -2398,6 +2431,21 @@ async fn main() {
         if let Err(e) = healthcheck(listen).await {
             eprintln!("{e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(name) = new_owner {
+        let path = data.join("hub.db");
+        if !path.is_file() {
+            eprintln!("未找到数据库 {}，请用 --data 指定目录", path.display());
+            std::process::exit(1);
+        }
+        match Hub::open(&path).and_then(|hub| owner::set_from_cli(&hub, &name).map_err(|e| e.1)) {
+            Ok(display) => println!("已将超级管理员设为 {display}，新旧两位需重新登录"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -2469,23 +2517,127 @@ mod tests {
     fn seed(h: &Hub, id: &str, role: &str) -> HeaderMap {
         let db = h.db();
         db.execute("INSERT INTO users VALUES (?1,?1,?1,'changeme',?2,0,NULL)", params![id,role]).unwrap();
+        if role == "admin" && owner::owner_id(&db).unwrap().is_none() {
+            owner::set_owner(&db, id).unwrap();
+        }
         headers(&h.issue_token(&db,id,None).unwrap())
     }
 
+    async fn transfer(h: &Hub, who: &HeaderMap, v: Value) -> ApiResult {
+        owner::post_transfer(State(h.clone()), who.clone(), Json(serde_json::from_value(v).unwrap())).await
+    }
+
     #[tokio::test]
-    async fn transfer_is_atomic_and_revokes_sessions() {
+    async fn owner_transfer_needs_password_and_consent() {
         assert_eq!(invite_status(0, 1, 100, None, 100), "expired");
         assert_eq!(invite_status(0, 1, 100, Some(99), 100), "revoked");
         let h = hub();
-        let a = seed(&h,"aaa","admin");
-        let m = seed(&h,"mmm","member");
-        h.db().execute("INSERT INTO disabled_users VALUES ('mmm')", []).unwrap();
-        assert!(transfer_admin(State(h.clone()), a.clone(), Path("mmm".into())).await.is_err());
-        h.db().execute("DELETE FROM disabled_users", []).unwrap();
-        assert!(transfer_admin(State(h.clone()), m.clone(), Path("aaa".into())).await.is_err());
-        let _ = transfer_admin(State(h.clone()), a.clone(), Path("mmm".into())).await.unwrap();
-        assert!(h.auth(&a).is_err() && h.auth(&m).is_err());
-        assert_eq!(h.db().query_row("SELECT id FROM users WHERE role='admin'", [], |r| r.get::<_,String>(0)).unwrap(), "mmm");
+        let _ = create_user(&h, &signup("boss"), true).unwrap();
+        let boss_id = owner::owner_id(&h.db()).unwrap().unwrap();
+        let boss = headers(&h.issue_token(&h.db(), &boss_id, None).unwrap());
+        let m = seed(&h, "mmm", "member");
+        let x = seed(&h, "xxx", "admin");
+        let start = |to: &str, pw: &str| json!({"action":"start","to_user_id":to,"password":pw});
+        assert_eq!(transfer_admin(State(h.clone()), boss.clone()).await.unwrap_err().0, StatusCode::GONE);
+        assert_eq!(transfer(&h, &x, start("mmm", "changeme")).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(transfer(&h, &boss, start("mmm", "wrong")).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert!(transfer(&h, &boss, start(&boss_id, "changeme")).await.is_err());
+        let id = transfer(&h, &boss, start("mmm", "changeme")).await.unwrap().0["id"].clone();
+        assert_eq!(transfer(&h, &boss, start("xxx", "changeme")).await.unwrap_err().0, StatusCode::CONFLICT);
+        // 只有对方能接受；无关管理员看不到
+        assert!(transfer(&h, &x, json!({"action":"accept","id":id})).await.is_err());
+        assert!(transfer(&h, &boss, json!({"action":"accept","id":id})).await.is_err());
+        assert!(owner::get_transfer(State(h.clone()), x.clone()).await.unwrap().0["transfer"].is_null());
+        assert_eq!(owner::get_transfer(State(h.clone()), m.clone()).await.unwrap().0["transfer"]["id"], id);
+        // 过期后不能接受
+        h.db().execute("UPDATE owner_transfers SET expires_at=0", []).unwrap();
+        assert!(transfer(&h, &m, json!({"action":"accept","id":id})).await.is_err());
+        let id = transfer(&h, &boss, start("mmm", "changeme")).await.unwrap().0["id"].clone();
+        let _ = transfer(&h, &m, json!({"action":"accept","id":id})).await.unwrap();
+        assert!(transfer(&h, &m, json!({"action":"accept","id":id})).await.is_err());
+        assert!(h.auth(&boss).is_err() && h.auth(&m).is_err() && h.auth(&x).is_ok());
+        let db = h.db();
+        assert_eq!(owner::owner_id(&db).unwrap().as_deref(), Some("mmm"));
+        let old_role: String = db.query_row("SELECT role FROM users WHERE id=?1", [&boss_id], |r| r.get(0)).unwrap();
+        assert_eq!(old_role, "admin");
+        assert!(db.execute("DELETE FROM audit_logs", []).is_err());
+        assert!(db.execute("UPDATE audit_logs SET action='x'", []).is_err());
+    }
+
+    #[tokio::test]
+    async fn admins_cannot_touch_owner_or_other_admins() {
+        let h = hub();
+        let boss = seed(&h, "boss", "admin");
+        let a = seed(&h, "aaa", "admin");
+        seed(&h, "bbb", "admin");
+        let m = seed(&h, "mmm", "member");
+        let edit = |actor: &HeaderMap, id: &str, v| {
+            update_member(State(h.clone()), actor.clone(), Path(id.to_owned()), Json(serde_json::from_value(v).unwrap()))
+        };
+        for id in ["boss", "bbb"] {
+            for v in [json!({"role":"member"}), json!({"disabled":true}), json!({"revoke":true})] {
+                assert_eq!(edit(&a, id, v).await.unwrap_err().0, StatusCode::FORBIDDEN);
+            }
+            assert_eq!(delete_member(State(h.clone()), a.clone(), Path(id.into())).await.unwrap_err().0, StatusCode::FORBIDDEN);
+            let rotate = serde_json::from_value(json!({"target_user_id": id, "was_admin_or_custodian": true})).unwrap();
+            let e = recovery::offboard_rotate(State(h.clone()), a.clone(), Json(rotate)).await.unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(edit(&a, "mmm", json!({"role":"admin"})).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let invite = |who: &HeaderMap| create_invite(State(h.clone()), who.clone(),
+            Json(InviteReq { role: "admin".into(), max_uses: 1, ttl_hours: 1, project_ids: vec![] }));
+        assert_eq!(invite(&a).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let _ = invite(&boss).await.unwrap();
+        assert_eq!(list_invites(State(h.clone()), a.clone()).await.unwrap().0["invites"], json!([]));
+        assert_eq!(close_team(State(h.clone()), a.clone()).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert!(leave_team(State(h.clone()), boss.clone()).await.is_err());
+        let _ = edit(&a, "mmm", json!({"revoke":true})).await.unwrap();
+        assert!(h.auth(&m).is_err());
+        let _ = edit(&boss, "bbb", json!({"role":"member"})).await.unwrap();
+        // 停用、启用只在状态真正变化时留痕
+        let _ = edit(&boss, "bbb", json!({"disabled":false})).await.unwrap();
+        let logs = audit::list(State(h.clone()), a.clone(), Query(serde_json::from_value(json!({})).unwrap())).await.unwrap().0;
+        let actions: Vec<_> = logs["logs"].as_array().unwrap().iter().map(|l| l["action"].as_str().unwrap()).collect();
+        assert_eq!(actions, ["member.role", "member.sign_out"]);
+        // 普通成员只见与自己相关的记录
+        let m = headers(&h.issue_token(&h.db(), "mmm", None).unwrap());
+        let logs = audit::list(State(h.clone()), m, Query(serde_json::from_value(json!({})).unwrap())).await.unwrap().0;
+        assert_eq!(logs["logs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn upgrade_backfills_oldest_enabled_admin_and_revokes_admin_invites() {
+        let dir = std::env::temp_dir().join(new_id());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("hub.db");
+        {
+            let h = Hub::open(&path).unwrap();
+            let db = h.db();
+            // 还原成 v5 形态
+            db.execute_batch(
+                "ALTER TABLE team_meta DROP COLUMN owner_user_id; DROP TABLE owner_transfers; DROP TABLE audit_logs;
+                 PRAGMA user_version=5;
+                 INSERT INTO users VALUES ('off','off','停用','h','admin',1,NULL),('old','old','老','h','admin',2,NULL),('new','new','新','h','admin',3,NULL);
+                 INSERT INTO disabled_users VALUES ('off');",
+            ).unwrap();
+            for role in ["admin", "member"] {
+                db.execute("INSERT INTO invites(code,created_by,role,max_uses,expires_at,created_at) VALUES (?1,'old',?1,5,?2,0)", params![role, i64::MAX]).unwrap();
+            }
+        }
+        let h = Hub::open(&path).unwrap();
+        let db = h.db();
+        assert_eq!(owner::owner_id(&db).unwrap().as_deref(), Some("old"));
+        let live: Vec<String> = db.prepare("SELECT role FROM invites WHERE revoked_at IS NULL").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(live, ["member"]);
+        assert!(std::fs::read_dir(&dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("pre-v6")));
+        drop(db);
+        // 命令行重设：原超级管理员保留管理员
+        assert_eq!(owner::set_from_cli(&h, "new").unwrap(), "新");
+        assert!(owner::set_from_cli(&h, "off").is_err());
+        assert_eq!(owner::owner_id(&h.db()).unwrap().as_deref(), Some("new"));
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2498,6 +2650,8 @@ mod tests {
         let _ = leave_team(State(h.clone()), m.clone()).await.unwrap();
         assert!(h.auth(&m).is_err());
         let b = seed(&h,"bbb","admin");
+        assert!(leave_team(State(h.clone()), a.clone()).await.is_err());
+        owner::set_owner(&h.db(), "bbb").unwrap();
         let _ = leave_team(State(h.clone()), a.clone()).await.unwrap();
         assert!(h.auth(&a).is_err());
         let other = seed(&h, "other", "member");

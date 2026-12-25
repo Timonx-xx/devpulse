@@ -608,6 +608,11 @@ pub async fn recovery_import_events(
                 tx.execute("INSERT OR IGNORE INTO disabled_users(user_id) VALUES (?1)", [uid])?;
             }
         }
+        if let Some(owner) = l1["team_meta"]["owner_user_id"].as_str() {
+            crate::owner::set_owner(&tx, owner)?;
+        }
+        // 旧快照没有超级管理员，按升级规则补齐
+        crate::owner::backfill(&tx)?;
         if let Some(bindings) = l1["feishu_member_bindings"].as_array() {
             for b in bindings {
                 tx.execute(
@@ -1152,6 +1157,11 @@ pub async fn offboard_rotate(
         let now = now_ms();
 
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // 吊销设备与令牌等同停用，须在写事务内复核角色
+        let actor = hub.auth_db(&tx, &headers)?;
+        require_admin(&actor)?;
+        crate::owner::guard_target(&tx, &actor, &req.target_user_id)?;
+        crate::audit::log(&tx, &actor, "member.offboard", ("user", &req.target_user_id), None, json!({}))?;
         let mut dev_st = tx.prepare(
             "SELECT device_id FROM replica_key_directory WHERE user_id=?1 AND revoked_epoch IS NULL",
         )?;

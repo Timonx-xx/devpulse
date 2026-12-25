@@ -268,6 +268,12 @@ pub fn can_access_project(db: &Connection, user_id: &str, project_id: &str) -> r
     )
 }
 
+pub fn audit_member(db: &Connection, actor: &User, action: &str, project_id: &str, user_id: &str, mut detail: Value) -> rusqlite::Result<()> {
+    detail["project_name"] = json!(db.query_row("SELECT name FROM hub_projects WHERE id=?1", [project_id], |r| r.get::<_, String>(0))?);
+    detail["name"] = json!(db.query_row("SELECT display_name FROM users WHERE id=?1", [user_id], |r| r.get::<_, String>(0)).optional()?);
+    crate::audit::log(db, actor, action, ("user", user_id), Some(project_id), detail)
+}
+
 pub fn can_manage_project(db: &Connection, user: &User, project_id: &str) -> rusqlite::Result<bool> {
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM hub_projects WHERE id=?1)", [project_id], |r| r.get(0))?;
     if !exists {
@@ -874,6 +880,13 @@ pub async fn upsert_project_member(
         return Err(bad("目标成员不存在或已停用"));
     }
     let now = now_ms();
+    let old: Option<String> = tx
+        .query_row("SELECT project_role FROM hub_project_members WHERE project_id=?1 AND user_id=?2", params![id, req.user_id], |r| r.get(0))
+        .optional()?;
+    if old.as_deref() != Some(role) {
+        let action = if old.is_some() { "project.member_role" } else { "project.member_add" };
+        audit_member(&tx, &actor, action, &id, &req.user_id, json!({"from": old, "to": role}))?;
+    }
     tx.execute(
         "INSERT INTO hub_project_members(project_id,user_id,project_role,added_at) VALUES (?1,?2,?3,?4)
          ON CONFLICT(project_id,user_id) DO UPDATE SET project_role=excluded.project_role",
@@ -902,6 +915,7 @@ pub async fn remove_project_member(
     if n == 0 {
         return Err(ApiError(StatusCode::NOT_FOUND, "该成员不在此项目中".into()));
     }
+    audit_member(&tx, &actor, "project.member_remove", &id, &user_id, json!({}))?;
     tx.commit()?;
     hub.stream.notify_team("projects.updated", &actor.id);
     Ok(Json(json!({ "ok": true })))
