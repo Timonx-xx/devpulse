@@ -3500,6 +3500,7 @@ pub fn run() {
             hub_request,
             store_mcp_import::store_read_mcp,
             store_pkg::store_check,
+            store_pkg::store_install,
             store_pkg::store_check_metadata,
             store_pkg::store_read_skill,
             store_pkg::store_local_list,

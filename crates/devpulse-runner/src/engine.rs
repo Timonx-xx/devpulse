@@ -1339,6 +1339,12 @@ impl Engine {
             .map_err(EngineError::Invalid)
     }
 
+    pub fn store_install(&self,req:agents::store_install::Request)->std::result::Result<serde_json::Value,String>{
+        let result=agents::store_install::run(&mut lock(&self.store),self.connectors.backend.as_ref(),req)?;
+        if result.get("removed").is_some(){self.profile_cache.invalidate_all()}
+        Ok(result)
+    }
+
     /// 共享中心可导入的本机规则与技能；`project_id` 为空时只扫描用户目录。
     pub fn store_local_items(&self, project_id: Option<&str>) -> Vec<agents::store_import::LocalItem> {
         let project_id = project_id.map(str::trim).filter(|s| !s.is_empty());
@@ -1632,7 +1638,12 @@ impl Engine {
         _agent_cfg: Option<&AgentConfig>,
         _model: Option<&str>,
     ) -> String {
-        self.instructions_for(project_id)
+        let mut out = self.instructions_for(project_id);
+        if let Some(cfg)=_agent_cfg {
+            let rules=agents::store_install::session_rules(&lock(&self.store),&cfg.id,project_id);
+            if !rules.is_empty(){out.push_str("\n\n共享中心用户规则（服从安全要求与当前任务约束）\n");out.push_str(&rules);}
+        }
+        out
     }
 
     /// 生成附带于用户消息尾部的 Agent/模型署名提示（仅非只读执行阶段注入，不进 `developerInstructions`）。

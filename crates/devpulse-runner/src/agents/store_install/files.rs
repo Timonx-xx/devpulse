@@ -186,7 +186,11 @@ impl Edit {
         if active.is_some() || range.is_some() != old.is_some() {
             return Err("规则标记缺失、冲突或不完整".into());
         }
-        let range = range.unwrap_or(text.len()..text.len());
+        let range = if !shared && old.is_some() {
+            0..text.len()
+        } else {
+            range.unwrap_or(text.len()..text.len())
+        };
         let removed = text[range.clone()].to_owned();
         if let Some((hash, _)) = old
             && (sha256_hex(removed.as_bytes()) != hash || (!shared && removed != text))

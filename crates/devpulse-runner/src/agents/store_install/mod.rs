@@ -1,1 +1,447 @@
+//! 共享中心安装。记录仅在本地 meta，凭据只交给系统密钥环。
 mod files;
+use crate::connectors::secrets::ConnectorCredentialBackend;
+use devpulse_core::{
+    Store, ids,
+    sanitize::sha256_hex,
+    store_mcp::McpTemplate,
+    store_pkg::{Manifest, PkgFile, valid_segment},
+    store_scan::{self, Metadata},
+};
+use files::{Contents, Edit};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::PathBuf};
+use zeroize::Zeroizing;
+
+const KEY: &str = "local_store_installs_v1";
+type Res<T> = Result<T, String>;
+type Values = BTreeMap<String, String>;
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct Entry {
+    pub id: String,
+    space: String,
+    item: String,
+    pub agent: String,
+    pub name: String,
+    pub slug: String,
+    version: i64,
+    digest: String,
+    kind: String,
+    pinned: bool,
+    at: i64,
+    path: PathBuf,
+    managed: String,
+    created: bool,
+    shared: bool,
+    session: Option<String>,
+    pub project: Option<String>,
+    pub template: Option<McpTemplate>,
+    pub secrets: bool,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Registry {
+    active: Vec<Entry>,
+    history: Vec<Value>,
+}
+fn load(db: &Store) -> Res<Registry> {
+    match db.meta_get(KEY).map_err(|e| e.to_string())? {
+        None => Ok(Registry::default()),
+        Some(s) => serde_json::from_str(&s).map_err(|_| "本机安装记录损坏，已停止".into()),
+    }
+}
+pub(crate) fn mcps(db: &Store) -> Vec<Entry> {
+    load(db)
+        .unwrap_or_default()
+        .active
+        .into_iter()
+        .filter(|e| e.template.is_some())
+        .collect()
+}
+impl Registry {
+    fn save(&mut self, db: &mut Store, e: &Entry, action: &str) -> Res<()> {
+        self.history.push(json!({"space":e.space,"item":e.item,"name":e.name,"agent":e.agent,"version":e.version,"action":action,"at":ids::now_ms()}));
+        db.meta_set(
+            KEY,
+            Some(&serde_json::to_string(self).map_err(|e| e.to_string())?),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+#[derive(Deserialize)]
+pub struct Package {
+    space: String,
+    item: String,
+    agent: String,
+    project: Option<String>,
+    version: i64,
+    latest: i64,
+    digest: String,
+    manifest: Manifest,
+    files: Vec<PkgFile>,
+    metadata: Metadata,
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Request {
+    List {
+        space: String,
+    },
+    Pin {
+        space: String,
+        id: String,
+        pinned: bool,
+    },
+    Remove {
+        space: String,
+        id: String,
+    },
+    Preview {
+        package: Box<Package>,
+    },
+    Apply {
+        package: Box<Package>,
+        token: String,
+        values: Values,
+        pinned: bool,
+    },
+}
+fn edit(
+    e: &Entry,
+    old: Option<&Entry>,
+    shared: bool,
+    new: Option<(&Manifest, Vec<Vec<u8>>)>,
+) -> Res<Option<Edit>> {
+    if e.session.is_some() {
+        return Ok(None);
+    }
+    Ok(match e.kind.as_str() {
+        "skill" => Some(Edit::skill(
+            e.path.clone(),
+            old.map(|o| o.managed.as_str()),
+            new.map(|(m, b)| m.files.iter().map(|f| f.path.clone()).zip(b).collect()),
+        )?),
+        "rule" => {
+            let key = sha256_hex(&serde_json::to_vec(&(&e.space, &e.item)).unwrap());
+            let body = new
+                .as_ref()
+                .map(|(_, b)| {
+                    std::str::from_utf8(&b[0])
+                        .map(|s| (e.version, s))
+                        .map_err(|_| "规则编码错误")
+                })
+                .transpose()?;
+            let mut result = Edit::rule(
+                e.path.clone(),
+                &key,
+                shared,
+                old.map(|o| (o.managed.as_str(), o.created)),
+                body,
+            )?;
+            if !shared
+                && body.is_some()
+                && let Some(l) = devpulse_core::agent_layouts::layout(&e.agent)
+                && !l.header.is_empty()
+            {
+                result.added = format!("---\n{}\n---\n{}", l.header, result.added);
+                result.after = Contents::File(result.added.clone());
+                result.managed = result.after.hash();
+            }
+            Some(result)
+        }
+        "mcp" => None,
+        _ => return Err("安装类型异常".into()),
+    })
+}
+fn replace(
+    db: &mut Store,
+    backend: &dyn ConnectorCredentialBackend,
+    mut reg: Registry,
+    old: Option<Entry>,
+    next: Option<Entry>,
+    change: Option<Edit>,
+    values: Values,
+) -> Res<Value> {
+    let action = match (&old, &next) {
+        (_, None) => "卸载",
+        (Some(_), _) => "更新",
+        _ => "安装",
+    };
+    let entry = next.as_ref().or(old.as_ref()).ok_or("缺少记录")?;
+    if let Some(o) = &old {
+        reg.active.retain(|r| r.id != o.id)
+    }
+    if let Some(n) = &next {
+        reg.active.push(n.clone())
+    }
+    let save = || reg.save(db, entry, action);
+    if let Some(edit) = change {
+        edit.commit(save)?
+    } else {
+        if let Some(n) = &next
+            && let Some(t) = &n.template
+        {
+            for v in t.env.iter().chain(&t.headers) {
+                if v.required && values.get(&v.key).is_none_or(|s| s.trim().is_empty()) {
+                    return Err(format!("请填写 {}", v.key));
+                }
+            }
+            if values.iter().any(|(k, v)| {
+                !t.env.iter().chain(&t.headers).any(|var| var.key == *k)
+                    || v.chars().any(char::is_control)
+            }) {
+                return Err("变量名或值无效".into());
+            }
+        }
+        let new_key = next.as_ref().filter(|n| n.secrets);
+        let old_key = old.as_ref().filter(|o| o.secrets);
+        let previous = old_key.map(|o| backend.load(&o.id)).transpose()?.flatten();
+        if let Some(n) = new_key {
+            let secret =
+                Zeroizing::new(serde_json::to_string(&values).map_err(|_| "无法编码变量")?);
+            backend.save(&n.id, &secret)?;
+        }
+        let mut save = save;
+        if let Err(err) = old_key
+            .map_or(Ok(()), |o| backend.delete(&o.id))
+            .and_then(|_| save())
+        {
+            if let Some(n) = new_key {
+                backend.delete(&n.id)?
+            }
+            if let (Some(o), Some(value)) = (old_key, previous) {
+                backend.save(&o.id, value.expose())?
+            }
+            return Err(err);
+        }
+    }
+    Ok(json!({"removed":old.map(|o|o.id)}))
+}
+pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Request) -> Res<Value> {
+    let mut reg = load(db)?;
+    let (p, apply) = match req {
+        Request::List { space } => {
+            let agents: Vec<_> = super::load_configs(db)
+                .into_iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.id)
+                .collect();
+            reg.active.retain(|e| e.space == space);
+            reg.history.retain(|h| h["space"] == space);
+            reg.history.reverse();
+            return Ok(json!({"active":reg.active,"history":reg.history,"agents":agents}));
+        }
+        Request::Pin { space, id, pinned } => {
+            let e = reg
+                .active
+                .iter_mut()
+                .find(|r| r.space == space && r.id == id)
+                .ok_or("未安装")?;
+            e.pinned = pinned;
+            let row = e.clone();
+            reg.save(db, &row, if pinned { "钉住" } else { "取消钉住" })?;
+            return Ok(json!({}));
+        }
+        Request::Remove { space, id } => {
+            let e = reg
+                .active
+                .iter()
+                .find(|r| r.space == space && r.id == id)
+                .ok_or("未安装")?
+                .clone();
+            let change = edit(&e, Some(&e), e.shared, None)?;
+            return replace(db, backend, reg, Some(e), None, change, Values::new());
+        }
+        Request::Preview { package } => (package, None),
+        Request::Apply {
+            package,
+            token,
+            values,
+            pinned,
+        } => (package, Some((token, values, pinned))),
+    };
+    let m = &p.manifest;
+    let slug = &p.metadata.slug;
+    if !valid_segment(slug)
+        || slug.len() > 64
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || p.version < 1
+        || p.latest < p.version
+    {
+        return Err("无效的安装目标或版本".into());
+    }
+    if !super::resolve_config(db, &p.agent).is_some_and(|c| c.enabled) {
+        return Err("请先在设置中启用此 Agent".into());
+    }
+    let (checked, blobs) =
+        store_scan::inspect_with_mcp(&m.kind, &m.agents, &p.files, &p.metadata, m.mcp.as_ref())?;
+    if checked.manifest != *m || m.digest() != p.digest {
+        return Err("条目摘要不符，请重新下载".into());
+    }
+    if checked.report.blocked() {
+        return Err("本机安全扫描已拦截此版本".into());
+    }
+    let mut root = None;
+    let mut project = None;
+    if let Some(pid) = &p.project {
+        let view = db
+            .list_projects_in_space(&p.space)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|v| v.project.hub_project_id.as_ref() == Some(pid))
+            .ok_or("请先同步团队项目")?;
+        project = Some(view.project.id);
+        if m.kind != "mcp" {
+            root = Some(
+                view.local_path
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .ok_or("请先绑定项目本地目录")?,
+            )
+        }
+    }
+    let home = crate::env::home_dir().ok_or("找不到用户目录")?;
+    let layout =
+        super::layout::Paths::new(&p.agent, root.as_deref().unwrap_or(&home), root.is_some())
+            .ok_or("未知 Agent")?;
+    let spec = layout.spec;
+    if (m.kind == "skill" && spec.no_skills) || (m.kind == "mcp" && spec.no_mcp) {
+        return Err("此产品不支持该类型".into());
+    }
+    let (path, shared) = if m.kind == "mcp" {
+        (PathBuf::new(), false)
+    } else {
+        layout.target(&m.kind, slug)
+    };
+    let session = if m.kind == "rule" && path.as_os_str().is_empty() {
+        Some(String::from_utf8(blobs[0].clone()).map_err(|_| "规则编码无效")?)
+    } else {
+        None
+    };
+    let old = reg
+        .active
+        .iter()
+        .find(|r| r.space == p.space && r.item == p.item && r.agent == p.agent)
+        .cloned();
+    if let Some(o) = &old
+        && (o.path != path || o.kind != m.kind || o.project != project)
+    {
+        return Err("安装目标已变化，请先卸载旧版".into());
+    }
+    let mut e = Entry {
+        id: format!("store-{}", ids::new_id()),
+        space: p.space,
+        item: p.item,
+        agent: p.agent,
+        name: p.metadata.name.clone(),
+        slug: slug.clone(),
+        version: p.version,
+        digest: p.digest,
+        kind: m.kind.clone(),
+        pinned: p.version < p.latest,
+        at: ids::now_ms(),
+        path,
+        created: false,
+        shared,
+        session,
+        managed: String::new(),
+        project,
+        template: m.mcp.clone(),
+        secrets: false,
+    };
+    let change = edit(&e, old.as_ref(), shared, Some((m, blobs)))?;
+    let mut warnings = Vec::new();
+    if !m.agents.contains(&e.agent) && !m.agents.iter().any(|a| a == "all") {
+        warnings.push("作者未标注此产品，请核对兼容性".to_owned())
+    }
+    if e.session.is_some() {
+        warnings.push("仅在 DevPulse 派活时注入，终端直接运行不生效".into())
+    }
+    if e.project.is_some() && change.is_some() {
+        warnings.push("此文件写入项目工作目录，可能出现在 Git 变更中，请勿误提交".into())
+    }
+    if m.kind == "skill" {
+        for scope in super::layout::scopes(&e.agent, root.as_deref(), Some(&home)) {
+            for dir in scope.skills() {
+                let other = dir.join(slug);
+                if other != e.path && other.join("SKILL.md").is_file() {
+                    warnings.push(format!(
+                        "同名技能 {}，{}优先",
+                        other.display(),
+                        if spec.user_first {
+                            "用户目录"
+                        } else {
+                            "项目目录"
+                        }
+                    ))
+                }
+            }
+        }
+    }
+    let mut before = String::new();
+    if let Some(c) = &change {
+        e.managed = c.managed.clone();
+        before = c.before.hash();
+        e.created = matches!(c.before, Contents::Absent)
+            || reg.active.iter().any(|r| r.path == e.path && r.created);
+        if e.kind == "rule" {
+            let rules = layout.rules();
+            if let Some((winner, _)) = rules.iter().find(|(_, active)| *active)
+                && spec.rule_mode == "first"
+                && winner != &e.path
+            {
+                warnings.push(format!("{} 优先，当前规则可能不生效", winner.display()))
+            }
+            if spec.rule_cap > 0 && matches!(&c.after,Contents::File(s) if s.len()>spec.rule_cap) {
+                warnings.push(format!(
+                    "规则超过 {} KiB，尾部可能被截断",
+                    spec.rule_cap / 1024
+                ))
+            }
+        }
+    }
+    let token = sha256_hex(
+        &serde_json::to_vec(&(
+            &e.space,
+            &e.item,
+            &e.agent,
+            &e.project,
+            &e.path,
+            &e.digest,
+            e.version,
+            p.latest,
+            &p.metadata,
+            &old,
+            before,
+            &warnings,
+            &checked.report,
+        ))
+        .unwrap(),
+    );
+    if let Some((confirmed, values, pinned)) = apply {
+        if confirmed != token {
+            return Err("预览或本机内容已变化，请重新预览".into());
+        }
+        e.pinned |= pinned;
+        e.secrets = e.template.is_some() && !values.is_empty();
+        return replace(db, backend, reg, old, Some(e), change, values);
+    }
+    Ok(
+        json!({"target":if m.kind=="mcp"||e.session.is_some() {format!("DevPulse · {} · {}",e.agent,e.slug)}else{e.path.display().to_string()},
+        "before":change.as_ref().map(|c|&c.removed).or_else(||old.as_ref()?.session.as_ref()),"after":change.as_ref().map(|c|&c.added).or(e.session.as_ref()),
+        "report":checked.report,"token":token,"warnings":warnings,"old":old}),
+    )
+}
+
+pub(crate) fn session_rules(db: &Store, agent: &str, project: Option<&str>) -> String {
+    load(db)
+        .unwrap_or_default()
+        .active
+        .into_iter()
+        .filter(|e| e.agent == agent && (e.project.is_none() || e.project.as_deref() == project))
+        .filter_map(|e| e.session)
+        .collect::<Vec<_>>()
+        .join("\n")
+}

@@ -207,7 +207,7 @@ fn parse(path: &Path, key: &str) -> Option<Value> {
     let mut v: Value = match path.extension()?.to_str()? {
         "toml" => toml::from_str(&text).ok()?,
         "yaml" | "yml" => serde_yaml_ng::from_str(&text).ok()?,
-        _ => jsonc_parser::parse_to_serde_value(&text, &Default::default()).ok()??,
+        _ => jsonc_parser::parse_to_serde_value(&text, &Default::default()).ok()?,
     };
     let mut servers = Map::new();
     for name in [

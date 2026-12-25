@@ -43,3 +43,15 @@ pub async fn store_local_read(st: State<'_, AppState>, project_id: Option<String
         .await
         .map_err(|e| e.to_string())?
 }
+
+/// 本地安装请求不经过 Hub 客户端，也不记录请求参数。
+#[tauri::command]
+pub async fn store_install(st: State<'_, AppState>, request: devpulse_runner::agents::store_install::Request) -> Result<serde_json::Value,String>{
+    let engine = st.engine.clone();
+    let worker = engine.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || worker.store_install(request)).await.map_err(|_|"本地安装操作失败")??;
+    if let Some(id) = result["removed"].as_str() {
+        engine.connectors().invalidate_connector(id).await;
+    }
+    Ok(result)
+}
