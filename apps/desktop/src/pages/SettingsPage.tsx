@@ -13,6 +13,7 @@ import { confirmDialog } from "../components/Modals";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { buildDiagnosticReport, buildGitHubIssueUrl, DEFAULT_FEEDBACK_REPO } from "../pilot";
 import { Select } from "../components/Select";
+import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { NavLight } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
@@ -39,10 +40,15 @@ const GAP_BEFORE = new Set<Pane>(["prompt", "feishu", "sync", "about"]);
 const DEFAULT_PANE: Pane = PANES[0][0];
 const resolvePane = (initial?: string): Pane => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
 
+const NAV = { min: 170, max: 360, def: 210 };
+/** 与 styles.css 中 --set-nav 的百分比上限一致。 */
+const navLimit = (el: HTMLElement) => el.clientWidth * 0.4;
+
 export function SettingsPage({ initial }: { initial?: string }) {
   const [pane, setPane] = useState<Pane>(() => resolvePane(initial));
   const [s, setS] = useState<EngineSettings | null>(null);
   const [syncConflicts, setSyncConflicts] = useState(0);
+  const [navW, setNavW] = usePaneWidth("dp.setNavWidth", NAV);
   const saved = useRef("");
   useEffect(() => {
     setPane(resolvePane(initial));
@@ -76,7 +82,8 @@ export function SettingsPage({ initial }: { initial?: string }) {
   return (
     <div className="page">
       <Toolbar title="设置" />
-      <div className="set">
+      <div className="set" style={paneVar("--set-nav-w", navW, NAV)}>
+        <Splitter className="set-split" label="调整设置分类宽度" cssVar="--set-nav-w" size={NAV} width={navW} onCommit={setNavW} limit={navLimit} />
         <nav className="set-nav" aria-label="设置分类">
           {PANES.map(([k, label, icon]) => (
             <button key={k} className={"nav" + (pane === k ? " sel" : "") + (GAP_BEFORE.has(k) ? " gap" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{k === "sync" && syncConflicts > 0 && <NavLight tone="attention" label={`${syncConflicts} 项同步冲突需要你选择保留哪一份`} />}</button>

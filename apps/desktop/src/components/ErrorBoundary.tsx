@@ -24,6 +24,14 @@ const UI_RESET_KEYS = [
   "dp.docsProject",
   "dp.sideWidth",
   "dp.sideCollapsed",
+  "dp.convWidth",
+  "dp.infoWidth",
+  "dp.changesWidth",
+  "dp.gitSideWidth",
+  "dp.setNavWidth",
+  "dp.kbNavWidth",
+  "dp.kbQaWidth",
+  "dp.feishuNavWidth",
   "dp.lastAgent",
 ];
 

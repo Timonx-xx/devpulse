@@ -4,6 +4,7 @@ import { CommandBody, outputPreview } from "../components/CodeBlock";
 import { SessionSummary } from "../components/SessionSummary";
 import { SessionInfo } from "../components/SessionInfo";
 import { JobsPanel, shortCmd } from "../components/JobsPanel";
+import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
@@ -27,6 +28,19 @@ import { Menu, MenuItem } from "../components/Menu";
 import { Toolbar } from "../components/Toolbar";
 
 const TOOLISH = new Set(["command", "tool_call", "file_change", "reasoning"]);
+
+const CONV = { min: 560, max: 1280, def: 728 };
+const INFO = { min: 240, max: 560, def: 292 };
+const CHANGES = { min: 340, max: 1100, def: 580 };
+/** 与 styles.css 中会话列边距、--info / --chg 的百分比上限一致，保证会话始终可见。 */
+const convLimit = (el: HTMLElement) => el.clientWidth - 96;
+const infoLimit = (el: HTMLElement) => el.clientWidth * 0.45;
+const chgLimit = (el: HTMLElement) => el.clientWidth * 0.64;
+/** 右侧面板所在栏的实际宽度。 */
+const sidePanelWidth = (el: HTMLElement) => {
+  const body = el.querySelector<HTMLElement>(":scope > .task-body");
+  return body ? el.clientWidth - body.offsetWidth : undefined;
+};
 
 export function TaskPage({ taskId }: { taskId: string }) {
   const detail = useStore((s) => s.details[taskId]);
@@ -76,6 +90,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
     api.taskWorkspaceReleased(taskId).then((r) => { if (alive) setWorkspaceReleased(r); }).catch(() => {});
     return () => { alive = false; };
   }, [taskId, detail?.task.archived_at]);
+
+  const [convW, setConvW] = usePaneWidth("dp.convWidth", CONV);
+  const [infoW, setInfoW] = usePaneWidth("dp.infoWidth", INFO);
+  const [chgW, setChgW] = usePaneWidth("dp.changesWidth", CHANGES);
 
   // 改动面板打开时左栏按需让位
   useEffect(() => {
@@ -225,7 +243,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     }
   };
   return (
-    <div className={"taskpage" + (panel === "info" || panel === "jobs" ? " with-info" : panel ? " with-panel" : "")}>
+    <div className={"taskpage" + (panel === "info" || panel === "jobs" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...paneVar("--chg-w", chgW, CHANGES) }}>
       <Toolbar>
         <AgentMark engine={session.engine} />
         <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
@@ -271,7 +289,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </button>
         )}
       </Toolbar>
-      <div className="task-body">
+      <div className="task-body" style={paneVar("--conv-w", convW, CONV)}>
         {!task.scratch && (
           <TaskRequirementBar
             taskId={task.id}
@@ -379,7 +397,13 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </div>
         </div>
         {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} inAnalysisPhase={inAnalysisPhase} switchReq={switchReq} />}
+        {(["left", "right"] as const).map((side) => (
+          <Splitter key={side} className={`conv-split ${side}`} label={side === "left" ? "调整会话宽度（左侧）" : "调整会话宽度"} cssVar="--conv-w" scale={2}
+            edge={side === "left" ? "right" : "left"} size={CONV} width={convW} onCommit={setConvW} limit={convLimit} />
+        ))}
       </div>
+      {(panel === "info" || panel === "jobs") && <Splitter className="info-split" label="调整右侧面板宽度" cssVar="--info-w" edge="right" size={INFO} width={infoW} onCommit={setInfoW} limit={infoLimit} current={sidePanelWidth} />}
+      {panel === "changes" && !foreign && <Splitter className="chg-split" label="调整改动面板宽度" cssVar="--chg-w" edge="right" size={CHANGES} width={chgW} onCommit={setChgW} limit={chgLimit} current={sidePanelWidth} />}
       {panel === "info" && <SessionInfo detail={detail} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
       {panel === "jobs" && <JobsPanel taskId={task.id} jobs={jobs} foreign={foreign} onClose={() => setPanel(null)} />}
       {panel === "changes" && !foreign && (

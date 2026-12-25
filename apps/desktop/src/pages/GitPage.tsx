@@ -12,9 +12,14 @@ import { Icon, type IconName } from "../components/Icon";
 import { GitRunBar } from "../components/GitRunBar";
 import { dismissRun, dismissUndo, runGit, setVisibleRepo, useGitRepo, type GitOpArgs } from "../gitOps";
 import { Select } from "../components/Select";
+import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { Overflow, Toolbar, useNarrow } from "../components/Toolbar";
 import { projectOptions, validProjectId } from "../projects";
 
+const SIDE = { min: 180, max: 520, def: 272 };
+/** 与 styles.css 中 --git-side 的百分比上限一致。 */
+const sideLimit = (el: HTMLElement) => el.clientWidth * 0.5;
+const sideNow = (el: HTMLElement) => el.querySelector<HTMLElement>(":scope > .git-side")?.offsetWidth;
 const COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => `var(--g${n})`);
 const LANE_W = 15;
 const ROW_H = 34;
@@ -127,6 +132,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const activeTeam = useStore(activeTeamOf);
   const projects = useMemo(() => allSpaceProjects.filter((p) => !!p.local_path), [allSpaceProjects]);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.gitProject") ?? "");
+  const [sideW, setSideW] = usePaneWidth("dp.gitSideWidth", SIDE);
   const [ov, setOv] = useState<GitOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -302,7 +308,8 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
               <button className="link small" onClick={() => dismissUndo(target)}>忽略</button>
             </div>
           )}
-          <div className="git-body">
+          <div className="git-body" style={paneVar("--git-side-w", sideW, SIDE)}>
+            <Splitter className="git-split" label="调整分支列表宽度" cssVar="--git-side-w" size={SIDE} width={sideW} onCommit={setSideW} limit={sideLimit} current={sideNow} />
             <div className="git-side">
               <div className="gb-top">
                 <label className="gb-q"><Icon name="search" size={13} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="筛选分支" aria-label="筛选分支" />{q && <button aria-label="清除" onClick={() => setQ("")}><Icon name="x" size={11} /></button>}</label>

@@ -18,6 +18,7 @@ import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
+import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
 import { projectOptions, validProjectId } from "../projects";
 
@@ -40,12 +41,17 @@ function itemTableLabel(it: FeishuItem): string {
   return "文档正文";
 }
 
+const NAV = { min: 220, max: 560, def: 296 };
+/** 与 styles.css 中 --kb-nav 的百分比上限一致。 */
+const navLimit = (el: HTMLElement) => el.clientWidth * 0.4;
+
 export function FeishuPage({ initialProject }: { initialProject?: string }) {
   const activeTeam = useStore(activeTeamOf);
   const projects = useStore(scopedProjectsOf);
   const [pid, setPid] = useState(initialProject ?? localStorage.getItem("dp.feishuProject") ?? "");
   const [pageMode, setPageMode] = useState<"docs" | "requirements">("docs");
   const [reqSeedDoc, setReqSeedDoc] = useState<{ url: string; title: string } | null>(null);
+  const [navW, setNavW] = usePaneWidth("dp.feishuNavWidth", NAV);
   const [cfg, setCfg] = useState<FeishuConfigView | null>(null);
   const [bindings, setBindings] = useState<FeishuBinding[]>([]);
   const [items, setItems] = useState<FeishuItem[]>([]);
@@ -388,7 +394,8 @@ export function FeishuPage({ initialProject }: { initialProject?: string }) {
       {!pid ? (
         <div className="center muted">请先在「新任务」中添加本地项目。</div>
       ) : (
-        <div className="docs-body feishu-body">
+        <div className="docs-body feishu-body" style={paneVar("--kb-nav-w", navW, NAV)}>
+          <Splitter className="kb-split-nav" label="调整文档列表宽度" cssVar="--kb-nav-w" size={NAV} width={navW} onCommit={setNavW} limit={navLimit} />
           {/* 左栏：已绑定文档与 Base 子表树 */}
           <div className="docs-nav feishu-nav">
             <div className="kb-top">
