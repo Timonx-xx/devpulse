@@ -1136,7 +1136,7 @@ function WorktreeQuotaSection({
         />
       </label>
 
-      <Row label="磁盘配额上限" desc="0 表示不限制；非零范围 0.25～1024 GB">
+      <Row label="磁盘配额上限" desc="0 表示不限制，最大 1024 GB">
         <div className="archive-days">
           <div className="archive-presets">
             {WORKTREE_QUOTA_PRESETS_MB.map((p) => (
@@ -1351,6 +1351,25 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
     }
   };
 
+  const [execBusy, setExecBusy] = useState(false);
+  const setExecDir = async (dir: string | null) => {
+    setExecBusy(true);
+    try {
+      const next = await api.storageSetExecDir(dir);
+      setInfo(next);
+      toast("执行区目录已更换", `新任务将放在 ${next.exec_dir}，已有任务留在原处`, "success");
+    } catch (e) {
+      toastError(e, "更换执行区目录失败");
+    } finally {
+      setExecBusy(false);
+    }
+  };
+  const chooseExecDir = async () => {
+    const dir = await open({ directory: true, multiple: false, title: "选择执行区目录" });
+    if (dir && !Array.isArray(dir)) await setExecDir(dir);
+  };
+  const [execNow, ...execOld] = info?.exec_roots ?? [];
+
   const sourceLabel = !info ? "—" : info.from_env ? "环境变量（DEVPULSE_DATA_DIR）" : info.configured_dir ? "自定义目录" : "默认目录";
 
   return (
@@ -1373,26 +1392,49 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
           <span className="banner-t">当前由环境变量 <code>DEVPULSE_DATA_DIR</code> 指定，移除此变量并重启后即可更改。</span>
         </div>
       )}
-      <Group title="当前保存位置" note="数据目录包含数据库、工作区、附件和加密凭据，迁移不影响项目仓库。">
-        <Row label="生效目录"><code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code></Row>
-        <Row label="配置来源"><span className="pill">{sourceLabel}</span></Row>
+      <Group title="数据目录" note="保存数据库、附件、知识库副本和加密凭据，不影响项目仓库。更改位置见本页底部。">
+        <Row stack label="路径">
+          <div className="dir-line"><code title={info?.data_dir}>{info?.data_dir ?? "—"}</code><span className="pill">{sourceLabel}</span></div>
+        </Row>
         {info && (
-          <Row label="空间占用" desc={`数据库 ${formatBytes(info.usage.db_bytes)} · 工作区 ${formatBytes(info.usage.worktrees_bytes)} · 附件 ${formatBytes(info.usage.attachments_bytes)} · 其余 ${formatBytes(info.usage.other_bytes)}`}>
-            <b>{formatBytes(info.usage.total_bytes)}</b>
-            <span className="muted small">（{info.usage.total_files} 个文件）</span>
-            <button className="btn small" onClick={onOpenAutoArchive}>设置自动归档…</button>
+          <Row label="占用" desc={`数据库 ${formatBytes(info.usage.db_bytes)} · 附件 ${formatBytes(info.usage.attachments_bytes)} · 知识库副本与同步 ${formatBytes(Math.max(0, info.data_only_bytes - info.usage.db_bytes - info.usage.attachments_bytes))}`}>
+            <b>{formatBytes(info.data_only_bytes)}</b><span className="muted small">{info.data_only_files} 个文件</span>
           </Row>
         )}
       </Group>
 
+      <Group title="执行区目录" note="任务在这里改代码，包括隔离工作区和临时会话文件。更换后只对新任务生效，已有任务留在原处，不会自动搬迁。">
+        <Row stack label="路径" desc={info && !info.exec_configured ? "跟随数据目录，可单独放到空间更大的磁盘" : undefined}>
+          <div className="dir-line"><code title={info?.exec_dir}>{info?.exec_dir ?? "—"}</code>{info && <span className="pill">{info.exec_configured ? "单独指定" : "跟随数据目录"}</span>}</div>
+          {info && !info.from_env && (
+            <div className="dir-acts">
+              <button className="btn small" disabled={execBusy} onClick={chooseExecDir}><Icon name="folder" size={13} />选择目录…</button>
+              {info.suggested_exec_dir && <button className="btn small" disabled={execBusy} onClick={() => setExecDir(info.suggested_exec_dir)}>使用 {info.suggested_exec_dir}</button>}
+              {info.exec_configured && <button className="btn small ghost" disabled={execBusy} onClick={() => setExecDir(null)}>跟随数据目录</button>}
+            </div>
+          )}
+        </Row>
+        {execNow && (
+          <Row label="占用" desc={execNow.available ? `隔离工作区 ${formatBytes(execNow.worktrees_bytes)} · 临时会话与其他 ${formatBytes(execNow.bytes - execNow.worktrees_bytes)}` : <span className="bad">目录无法访问，请确认磁盘已连接</span>}>
+            <b>{formatBytes(execNow.bytes)}</b><span className="muted small">{execNow.files} 个文件</span>
+            <button className="btn small" onClick={onOpenAutoArchive}>自动归档…</button>
+          </Row>
+        )}
+        {execOld.map((r) => (
+          <Row key={r.dir} stack label="旧位置" desc={r.available ? "已有任务仍在这里，归档或删除任务后释放" : "目录无法访问，请确认磁盘已连接"}>
+            <div className="dir-line"><code title={r.dir}>{r.dir}</code><b>{formatBytes(r.bytes)}</b><span className="muted small">{r.files} 个文件</span></div>
+          </Row>
+        ))}
+      </Group>
+
       {s && <WorktreeQuotaSection s={s} save={save} onCleaned={load} />}
 
-      <Group title="更改保存位置" note="请等所有任务结束后再迁移。">
+      <Group title="更改数据目录" note="请等所有任务结束后再迁移。单独指定的执行区不受影响。">
         <Row stack label="新数据目录" desc={info?.on_c_drive ? "建议选择 D 盘等非系统盘路径" : "可选择空目录（迁移现有数据）或已有的 DevPulse 数据目录（仅切换）"}>
-          <div className="row gap">
+          <div className="dir-line">
             <input
               className="input"
-              style={{ flex: 1 }}
+              aria-label="新数据目录"
               disabled={busy || !!info?.from_env}
               value={target}
               onChange={(e) => setTarget(e.target.value)}
@@ -1411,7 +1453,7 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
             <input type="checkbox" className="switch" disabled={busy || !!info?.from_env} checked={cleanupOld} onChange={(e) => setCleanupOld(e.target.checked)} />
           </label>
         )}
-        <Row label="执行" desc={info?.configured_dir && info.default_dir !== info.data_dir ? `默认目录：${info.default_dir}` : undefined}>
+        <Row label={migrateExisting ? "开始迁移" : "开始切换"} desc={info?.configured_dir && info.default_dir !== info.data_dir ? `默认目录：${info.default_dir}` : undefined}>
           {info?.configured_dir && !info.from_env && (
             <button className="btn small" disabled={busy} onClick={() => setTarget(info.default_dir)}>使用默认目录</button>
           )}

@@ -187,6 +187,23 @@ async fn storage_info(st: State<'_, AppState>) -> CmdResult<storage::StorageInfo
         .map_err(err)
 }
 
+/// 更换执行区目录：只对新任务生效，存量任务留在原处。
+#[tauri::command]
+async fn storage_set_exec_dir(st: State<'_, AppState>, dir: Option<String>) -> CmdResult<storage::StorageInfo> {
+    let (config_dir, default_dir, from_env) = (st.config_dir.clone(), st.default_data_dir.clone(), st.from_env);
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let active_dir = engine.data_dir();
+        let device_id = engine.store().lock().unwrap_or_else(|e| e.into_inner()).device_id().to_string();
+        let target = dir.map(|d| PathBuf::from(d.trim())).filter(|d| !d.as_os_str().is_empty());
+        let dirs = storage::set_exec_dir(&config_dir, &active_dir, from_env, &device_id, target.as_deref())?;
+        engine.set_exec_dirs(dirs);
+        Ok(storage::storage_info(&config_dir, &default_dir, &active_dir, from_env))
+    })
+    .await
+    .map_err(err)?
+}
+
 #[tauri::command]
 async fn storage_migrate(
     st: State<'_, AppState>,
@@ -3151,6 +3168,7 @@ pub fn run() {
             }
             let resolved = storage::resolve_data_dir(&config_dir, &default_data_dir);
             let data_dir = resolved.active_dir.clone();
+            let fresh_install = storage::is_fresh_install(&config_dir, &data_dir, resolved.from_env);
             std::fs::create_dir_all(&data_dir)?;
             notify::init(app.handle(), &config_dir);
             let (tray_ready, tray_autostart) = match setup_tray(app) {
@@ -3191,6 +3209,14 @@ pub fn run() {
                     on_engine_event(&handle, e);
                 }),
             );
+            // 全新安装默认把执行区放到非系统盘；选不到或不可写时跟随数据目录
+            if fresh_install && let Some(dir) = storage::suggested_exec_dir() {
+                let device_id = engine.store().lock().unwrap_or_else(|e| e.into_inner()).device_id().to_string();
+                if let Err(e) = storage::set_exec_dir(&config_dir, &data_dir, false, &device_id, Some(std::path::Path::new(&dir))) {
+                    eprintln!("[storage] 未能使用默认执行区 {dir}：{e}");
+                }
+            }
+            engine.set_exec_dirs(storage::resolve_exec_dirs(&config_dir, resolved.from_env));
             let feishu_svc: feishu::Handle =
                 Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
             let feishu_bot: feishu::BotHandle =
@@ -3315,6 +3341,7 @@ pub fn run() {
             confirm_window_close,
             storage_info,
             storage_migrate,
+            storage_set_exec_dir,
             codex_probe,
             agents_list,
             agents_scan,

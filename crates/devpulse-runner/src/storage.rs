@@ -15,6 +15,10 @@ const CONFIG_FILE: &str = "storage.json";
 
 /// 已知的 DevPulse 数据目录子项（迁移与可选清理均只针对此白名单，绝不误删目录内其他无关文件）。
 const KNOWN_DIRS: &[&str] = &["attachments", "scratch", "tasks", "workspaces", "worktrees", "sync", "hub-kb", "project-kb"];
+/// 执行区子目录：任务真正干活的地方，可与数据目录分开放置。
+const EXEC_DIRS: &[&str] = &["worktrees", "workspaces", "scratch", "tasks"];
+/// 执行区归属标记：记录由哪个本地库管理，避免多个库共用目录时把对方的工作区当成遗留目录清理。
+const EXEC_MARKER: &str = ".devpulse-exec.json";
 const KNOWN_VAULT_FILES: &[&str] = &[".feishu-vault.enc", ".feishu-vault.key"];
 const KNOWN_DB_FILES: &[&str] = &["devpulse.db", "devpulse.db-wal", "devpulse.db-shm"];
 
@@ -22,6 +26,31 @@ const KNOWN_DB_FILES: &[&str] = &["devpulse.db", "devpulse.db-wal", "devpulse.db
 pub struct StorageConfig {
     #[serde(default)]
     pub data_dir: Option<String>,
+    /// 执行区目录；为空时与数据目录相同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_dir: Option<String>,
+    /// 用过的执行区目录：更换位置后存量任务仍留在原处。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exec_history: Vec<String>,
+}
+
+/// 生效的执行区配置：`current` 为空表示跟随数据目录。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecDirs {
+    pub current: Option<PathBuf>,
+    pub history: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExecRootUsage {
+    pub dir: String,
+    /// 新任务是否放在这里。
+    pub current: bool,
+    /// 目录当前能否访问（移动硬盘未连接时为 false）。
+    pub available: bool,
+    pub bytes: u64,
+    pub files: usize,
+    pub worktrees_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +82,15 @@ pub struct StorageInfo {
     pub should_prompt_location: bool,
     pub suggested_dir: Option<String>,
     pub usage: DataDirUsage,
+    /// 数据目录中除执行区外的占用。
+    pub data_only_bytes: u64,
+    pub data_only_files: usize,
+    pub exec_dir: String,
+    /// 是否单独指定了执行区目录（否则跟随数据目录）。
+    pub exec_configured: bool,
+    pub suggested_exec_dir: Option<String>,
+    /// 当前执行区排第一，其后为仍有存量文件的旧位置。
+    pub exec_roots: Vec<ExecRootUsage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,22 +164,39 @@ pub fn is_windows_c_drive_path(raw: &str) -> bool {
     false
 }
 
-/// Windows 下探测一个可用的非 C 盘推荐目录（如 `D:\DevPulseData`）。
-pub fn suggested_non_c_dir() -> Option<String> {
+/// Windows 下首个可用的非系统盘根目录（如 `D:\`）；只认本机固定磁盘，不选 U 盘、光驱和网络盘。
+fn non_system_drive() -> Option<String> {
     #[cfg(windows)]
     {
-        for letter in 'D'..='Z' {
-            let root = PathBuf::from(format!("{letter}:\\"));
-            if root.is_dir() {
-                return Some(format!("{letter}:\\DevPulseData"));
-            }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
         }
-        None
+        const DRIVE_FIXED: u32 = 3;
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+        ('C'..='Z')
+            .filter(|l| !system.starts_with(*l))
+            .map(|l| format!("{l}:\\"))
+            .find(|root| {
+                let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+                // SAFETY: `wide` 是以 NUL 结尾的有效 UTF-16 缓冲区，调用期间保持存活。
+                unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED && Path::new(root).is_dir() }
+            })
     }
     #[cfg(not(windows))]
     {
         None
     }
+}
+
+/// 推荐的数据目录（如 `D:\DevPulseData`）。
+pub fn suggested_non_c_dir() -> Option<String> {
+    non_system_drive().map(|root| format!("{root}DevPulseData"))
+}
+
+/// 推荐的执行区目录（如 `D:\DevPulseWork`）。
+pub fn suggested_exec_dir() -> Option<String> {
+    non_system_drive().map(|root| format!("{root}DevPulseWork"))
 }
 
 pub fn config_path(config_dir: &Path) -> PathBuf {
@@ -196,6 +251,113 @@ pub fn resolve_data_dir(config_dir: &Path, default_dir: &Path) -> ResolvedDataDi
         configured_dir,
         from_env: false,
     }
+}
+
+/// 读取执行区配置；数据目录由环境变量指定时不沿用，保证隔离实例互不影响。
+pub fn resolve_exec_dirs(config_dir: &Path, from_env: bool) -> ExecDirs {
+    if from_env {
+        return ExecDirs::default();
+    }
+    let cfg = load_config(config_dir);
+    let clean = |s: &String| Some(strip_verbatim_prefix(s)).filter(|s| !s.is_empty()).map(PathBuf::from);
+    ExecDirs {
+        current: cfg.exec_dir.as_ref().and_then(clean),
+        history: cfg.exec_history.iter().filter_map(clean).collect(),
+    }
+}
+
+/// 该执行区是否由指定本地库管理；标记缺失或属于别的库时返回 false。
+pub fn exec_dir_owned_by(dir: &Path, device_id: &str) -> bool {
+    exec_dir_owner(dir).as_deref() == Some(device_id)
+}
+
+fn exec_dir_owner(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(EXEC_MARKER)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(v.get("owner")?.as_str()?.to_string())
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn canon_or_self(p: &Path) -> PathBuf {
+    clean_path(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+}
+
+/// 更换执行区目录：只影响新任务，不搬动任何存量文件。`target` 为空表示恢复跟随数据目录。
+pub fn set_exec_dir(
+    config_dir: &Path,
+    data_dir: &Path,
+    from_env: bool,
+    device_id: &str,
+    target: Option<&Path>,
+) -> Result<ExecDirs, String> {
+    if from_env {
+        return Err("当前通过环境变量 DEVPULSE_DATA_DIR 指定数据目录，请先取消该环境变量后再修改执行区目录".into());
+    }
+    let data_canon = canon_or_self(data_dir);
+    let next = match target {
+        None => None,
+        Some(t) => {
+            if !t.is_absolute() {
+                return Err("执行区目录必须是绝对路径".into());
+            }
+            if canon_or_self(t) == data_canon {
+                None
+            } else {
+                // 先按最近的已存在上级检查，避免校验不通过时留下空目录
+                let existing = t.ancestors().find(|p| p.exists()).map(canon_or_self).unwrap_or_default();
+                if existing.ancestors().any(|p| p.join(".git").exists()) {
+                    return Err("执行区目录不能放在代码仓库里，请选择仓库以外的目录".into());
+                }
+                let rest = t.strip_prefix(t.ancestors().find(|p| p.exists()).unwrap_or(t)).unwrap_or(Path::new(""));
+                if paths_overlap(&existing.join(rest), &data_canon) {
+                    return Err("执行区目录不能与数据目录互相包含，请选择单独的目录".into());
+                }
+                ensure_writable(t)?;
+                let dir = canon_or_self(t);
+                match exec_dir_owner(&dir) {
+                    Some(owner) if owner != device_id => {
+                        return Err("该目录正被另一份 DevPulse 数据使用，请换一个目录".into());
+                    }
+                    Some(_) => {}
+                    None => std::fs::write(dir.join(EXEC_MARKER), serde_json::json!({ "owner": device_id }).to_string())
+                        .map_err(|e| format!("写入执行区标记失败：{e}"))?,
+                }
+                Some(dir)
+            }
+        }
+    };
+    let mut cfg = load_config(config_dir);
+    let next_str = next.as_ref().map(|p| p.to_string_lossy().into_owned());
+    if let Some(prev) = cfg.exec_dir.take()
+        && !cfg.exec_history.contains(&prev)
+    {
+        cfg.exec_history.push(prev);
+    }
+    cfg.exec_history.retain(|p| Some(p) != next_str.as_ref());
+    cfg.exec_dir = next_str;
+    save_config(config_dir, &cfg)?;
+    Ok(resolve_exec_dirs(config_dir, false))
+}
+
+/// 是否全新安装：没有配置文件，默认目录里也没有数据库。须在打开数据库之前判断。
+pub fn is_fresh_install(config_dir: &Path, data_dir: &Path, from_env: bool) -> bool {
+    !from_env && !config_path(config_dir).exists() && !data_dir.join("devpulse.db").exists()
+}
+
+fn exec_usage(dir: &Path) -> ExecRootUsage {
+    let mut u = ExecRootUsage { dir: display_path(dir), available: dir.is_dir(), ..Default::default() };
+    for d in EXEC_DIRS {
+        let (files, bytes) = dir_size(&dir.join(d));
+        u.files += files;
+        u.bytes += bytes;
+        if *d == "worktrees" {
+            u.worktrees_bytes = bytes;
+        }
+    }
+    u
 }
 
 pub fn inspect_usage(data_dir: &Path) -> DataDirUsage {
@@ -261,6 +423,20 @@ pub(crate) fn dir_size(dir: &Path) -> (usize, u64) {
 
 pub fn storage_info(config_dir: &Path, default_dir: &Path, active_dir: &Path, from_env: bool) -> StorageInfo {
     let cfg = load_config(config_dir);
+    let exec = resolve_exec_dirs(config_dir, from_env);
+    let usage = inspect_usage(active_dir);
+    let in_data = exec_usage(active_dir);
+    let (data_only_bytes, data_only_files) =
+        (usage.total_bytes.saturating_sub(in_data.bytes), usage.total_files.saturating_sub(in_data.files));
+    let exec_dir = exec.current.clone().unwrap_or_else(|| clean_path(active_dir));
+    let mut exec_roots = vec![ExecRootUsage {
+        current: true,
+        ..if exec.current.is_some() { exec_usage(&exec_dir) } else { in_data.clone() }
+    }];
+    if exec.current.is_some() && in_data.bytes > 0 {
+        exec_roots.push(in_data);
+    }
+    exec_roots.extend(exec.history.iter().map(|p| exec_usage(p)).filter(|r| r.bytes > 0 || !r.available));
     let data_dir_str = strip_verbatim_prefix(&active_dir.to_string_lossy());
     let on_c_drive = is_windows_c_drive_path(&data_dir_str);
     StorageInfo {
@@ -271,7 +447,13 @@ pub fn storage_info(config_dir: &Path, default_dir: &Path, active_dir: &Path, fr
         on_c_drive,
         should_prompt_location: !from_env && on_c_drive,
         suggested_dir: if on_c_drive { suggested_non_c_dir() } else { None },
-        usage: inspect_usage(active_dir),
+        usage,
+        data_only_bytes,
+        data_only_files,
+        suggested_exec_dir: if is_windows_c_drive_path(&exec_dir.to_string_lossy()) { suggested_exec_dir() } else { None },
+        exec_dir: display_path(&exec_dir),
+        exec_configured: exec.current.is_some(),
+        exec_roots,
     }
 }
 
@@ -485,6 +667,11 @@ pub fn plan_migration(
         return Err("新数据目录不能与当前数据目录互相包含".into());
     }
 
+    let exec = resolve_exec_dirs(config_dir, from_env);
+    if exec.current.iter().chain(&exec.history).any(|p| paths_overlap(&new_canon, &canon_or_self(p))) {
+        return Err("新数据目录不能与执行区目录（含用过的旧位置）相同或互相包含".into());
+    }
+
     let dst_db = new_canon.join("devpulse.db");
     if migrate_existing && dst_db.exists() {
         return Err("目标目录已存在 devpulse.db，请更换空目录，或取消勾选「迁移现有数据」以直接切换到该目录".into());
@@ -594,12 +781,9 @@ pub fn complete_migration_after_backup(plan: &MigrationPlan, db_bytes: u64) -> R
 
         // 5. 持久化启动引导配置（切回默认目录时清空配置项；路径已去除 Windows \\?\ 前缀）
         let def_canon = clean_path(&plan.default_dir.canonicalize().unwrap_or_else(|_| plan.default_dir.clone()));
-        let next_cfg = if plan.new_canon == def_canon {
-            StorageConfig { data_dir: None }
-        } else {
-            StorageConfig {
-                data_dir: Some(plan.new_canon.to_string_lossy().into_owned()),
-            }
+        let next_cfg = StorageConfig {
+            data_dir: (plan.new_canon != def_canon).then(|| plan.new_canon.to_string_lossy().into_owned()),
+            ..load_config(&plan.config_dir)
         };
         save_config(&plan.config_dir, &next_cfg)?;
 
@@ -695,7 +879,7 @@ mod tests {
     fn resolve_and_storage_info_strip_legacy_verbatim_prefix() {
         let base = std::env::temp_dir().join(format!("dp-verb-{}", devpulse_core::ids::new_id()));
         let cfg_dir = base.join("config");
-        save_config(&cfg_dir, &StorageConfig { data_dir: Some(r"\\?\D:\DevPulseData".into()) }).unwrap();
+        save_config(&cfg_dir, &StorageConfig { data_dir: Some(r"\\?\D:\DevPulseData".into()), ..Default::default() }).unwrap();
 
         let resolved = resolve_data_dir(&cfg_dir, Path::new(r"\\?\C:\Users\a\AppData\Roaming\dp"));
         assert_eq!(resolved.active_dir, PathBuf::from(r"D:\DevPulseData"));
@@ -788,6 +972,54 @@ mod tests {
         assert!(old_canon.join("keep-unrelated.txt").is_file());
 
         drop(new_store);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exec_dir_applies_to_new_tasks_and_keeps_old_files_in_place() {
+        let base = std::env::temp_dir().join(format!("dp-exec-{}", devpulse_core::ids::new_id()));
+        let (cfg, data) = (base.join("config"), base.join("data"));
+        std::fs::create_dir_all(data.join("worktrees/old")).unwrap();
+        std::fs::write(data.join("worktrees/old/a.txt"), "12345").unwrap();
+        std::fs::write(data.join("devpulse.db"), "db").unwrap();
+        assert!(!is_fresh_install(&cfg, &data, false));
+        assert!(is_fresh_install(&cfg, &base.join("none"), false) && !is_fresh_install(&cfg, &base.join("none"), true));
+
+        // 未单独指定时跟随数据目录
+        let info = storage_info(&cfg, &data, &data, false);
+        assert!(!info.exec_configured);
+        assert_eq!((info.exec_roots.len(), info.exec_roots[0].bytes, info.data_only_bytes), (1, 5, 2));
+
+        let first = base.join("work-1");
+        let dirs = set_exec_dir(&cfg, &data, false, "dev-a", Some(&first)).unwrap();
+        let first = canon_or_self(&first);
+        assert_eq!(dirs.current.as_deref(), Some(first.as_path()));
+        assert!(exec_dir_owned_by(&first, "dev-a") && !exec_dir_owned_by(&first, "dev-b"));
+        assert!(data.join("worktrees/old/a.txt").is_file(), "存量文件不搬动");
+        let info = storage_info(&cfg, &data, &data, false);
+        assert!(info.exec_configured && info.exec_roots[0].current && info.exec_roots[0].bytes == 0);
+        assert_eq!((info.exec_roots[1].current, info.exec_roots[1].bytes), (false, 5));
+
+        // 再次更换：旧位置进入历史；换回来则从历史移除
+        let second = set_exec_dir(&cfg, &data, false, "dev-a", Some(&base.join("work-2"))).unwrap();
+        assert_eq!(second.history, vec![first.clone()]);
+        let back = set_exec_dir(&cfg, &data, false, "dev-a", Some(&first)).unwrap();
+        assert!(!back.history.contains(&first) && back.history.len() == 1);
+
+        // 不合适的位置直接拒绝，且不留下空目录
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+        for bad in [data.join("inner"), base.clone(), base.join("repo/sub"), PathBuf::from("relative")] {
+            assert!(set_exec_dir(&cfg, &data, false, "dev-a", Some(&bad)).is_err(), "{}", bad.display());
+        }
+        assert!(!data.join("inner").exists() && !base.join("repo/sub").exists());
+        assert!(set_exec_dir(&cfg, &data, false, "dev-b", Some(&first)).is_err(), "已被另一份数据使用");
+        assert!(set_exec_dir(&cfg, &data, true, "dev-a", None).is_err());
+        assert_eq!(resolve_exec_dirs(&cfg, true), ExecDirs::default());
+
+        // 数据目录迁移不能落进执行区，也不会丢掉执行区配置
+        assert!(plan_migration(&cfg, &data, &data, &first, false, true).is_err());
+        let reset = set_exec_dir(&cfg, &data, false, "dev-a", Some(&data)).unwrap();
+        assert!(reset.current.is_none() && reset.history.contains(&first));
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -70,6 +70,7 @@ const { mockApi, mockState, mockSaveSettings, mockToast, mockConfirm } = vi.hois
       getSettings: vi.fn(),
       syncStatus: vi.fn(),
       storageInfo: vi.fn(),
+      storageSetExecDir: vi.fn(),
       worktreeQuotaStatus: vi.fn(),
       worktreeQuotaClean: vi.fn(),
     },
@@ -165,6 +166,12 @@ beforeEach(() => {
     should_prompt_location: false,
     suggested_dir: null,
     usage: { total_bytes: 3000 * 1024 * 1024, total_files: 300, db_bytes: 1024, worktrees_bytes: 2600 * 1024 * 1024, attachments_bytes: 0, other_bytes: 0 },
+    data_only_bytes: 1024,
+    data_only_files: 3,
+    exec_dir: "/tmp/dp",
+    exec_configured: false,
+    suggested_exec_dir: null,
+    exec_roots: [{ dir: "/tmp/dp", current: true, available: true, bytes: 2600 * 1024 * 1024, files: 297, worktrees_bytes: 2600 * 1024 * 1024 }],
   });
   mockApi.worktreeQuotaStatus.mockResolvedValue(overQuotaStatus);
   mockApi.worktreeQuotaClean.mockResolvedValue({
@@ -228,4 +235,29 @@ test("数据目录页展示 worktree 磁盘配额、数量与单次清理上限�
   expect(mockConfirm).toHaveBeenCalledTimes(1);
   expect(mockApi.worktreeQuotaClean).toHaveBeenCalledTimes(1);
   expect(mockToast).toHaveBeenCalledWith("已清理 2 个工作区", expect.stringContaining("释放"), "success");
+});
+
+test("执行区目录与数据目录分开显示，选择后只提示影响新任务，旧位置单列占用", async () => {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  vi.mocked(open).mockResolvedValue("/mnt/work" as never);
+  mockApi.storageSetExecDir.mockResolvedValue({
+    ...(await mockApi.storageInfo()),
+    exec_dir: "/mnt/work",
+    exec_configured: true,
+    exec_roots: [
+      { dir: "/mnt/work", current: true, available: true, bytes: 0, files: 0, worktrees_bytes: 0 },
+      { dir: "/tmp/dp", current: false, available: true, bytes: 2600 * 1024 * 1024, files: 297, worktrees_bytes: 2600 * 1024 * 1024 },
+    ],
+  });
+  await act(async () => { root.render(<SettingsPage initial="storage" />); });
+  const group = (title: string) => [...container.querySelectorAll(".fg")].find((g) => g.querySelector("h3")?.textContent === title)!;
+  expect(group("数据目录").textContent).toContain("3 个文件");
+  expect(group("执行区目录").textContent).toContain("跟随数据目录");
+  expect(group("执行区目录").textContent).not.toContain("旧位置");
+
+  await act(async () => { [...group("执行区目录").querySelectorAll("button")].find((b) => b.textContent === "选择目录…")!.click(); });
+  expect(mockApi.storageSetExecDir).toHaveBeenCalledWith("/mnt/work");
+  expect(mockToast).toHaveBeenCalledWith("执行区目录已更换", expect.stringContaining("已有任务留在原处"), "success");
+  expect(group("执行区目录").querySelector("code")!.textContent).toBe("/mnt/work");
+  expect(group("执行区目录").textContent).toContain("旧位置");
 });

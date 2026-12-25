@@ -491,6 +491,7 @@ pub struct Engine {
     pub(crate) workspace_gate: tokio::sync::RwLock<()>,
     store: Arc<Mutex<Store>>,
     data_dir: RwLock<PathBuf>,
+    exec_dirs: RwLock<crate::storage::ExecDirs>,
     sink: Arc<dyn EventSink>,
     mcp_gateway: Arc<crate::mcp_loopback::LoopbackMcpGateway>,
     pds: Arc<pds::PdsMcpService>,
@@ -531,6 +532,7 @@ impl Engine {
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
+            exec_dirs: Default::default(),
             sink,
             mcp_gateway,
             pds,
@@ -576,6 +578,54 @@ impl Engine {
     pub fn set_data_dir(&self, dir: PathBuf) {
         attach::clear_inbox(&dir);
         *self.data_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    pub fn set_exec_dirs(&self, dirs: crate::storage::ExecDirs) {
+        *self.exec_dirs.write().unwrap_or_else(|e| e.into_inner()) = dirs;
+    }
+
+    /// 新任务的执行区目录；未单独指定时为数据目录。
+    pub fn exec_dir(&self) -> PathBuf {
+        let current = self.exec_dirs.read().unwrap_or_else(|e| e.into_inner()).current.clone();
+        current.unwrap_or_else(|| self.data_dir())
+    }
+
+    /// 全部执行区位置（当前、数据目录、用过的旧位置），用于定位存量任务。
+    pub fn exec_roots(&self) -> Vec<PathBuf> {
+        let dirs = self.exec_dirs.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for dir in dirs.current.into_iter().chain([self.data_dir()]).chain(dirs.history) {
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+        roots
+    }
+
+    /// 可由本库清理遗留工作区的位置：数据目录，以及归属标记为本库的执行区。
+    pub(crate) fn owned_worktree_roots(&self) -> Vec<PathBuf> {
+        let (data, device) = (self.data_dir(), lock(&self.store).device_id().to_string());
+        self.exec_roots()
+            .into_iter()
+            .filter(|r| *r == data || crate::storage::exec_dir_owned_by(r, &device))
+            .map(|r| r.join("worktrees"))
+            .collect()
+    }
+
+    /// 为新任务取执行区目录；单独指定的磁盘未连接时明确报错，不在别处悄悄新建。
+    fn new_exec_dir(&self) -> Result<PathBuf> {
+        let dir = self.exec_dir();
+        if dir != self.data_dir() && !dir.is_dir() {
+            return Err(EngineError::Invalid(format!(
+                "执行区目录不可用：{}。请确认磁盘已连接，或在「设置 → 数据目录」更换执行区目录",
+                crate::storage::display_path(&dir)
+            )));
+        }
+        Ok(dir)
+    }
+
+    fn is_exec_path(&self, cwd: &Path, kind: &str, task_id: &str) -> bool {
+        self.exec_roots().iter().any(|r| cwd == r.join(kind).join(task_id))
     }
 
     pub fn has_active_turns(&self) -> bool {
@@ -1465,7 +1515,7 @@ impl Engine {
         let short: String = task.id.chars().rev().take(8).collect::<String>().chars().rev().collect();
         let (cwd, branch, base) = match session.workspace_mode {
             WorkspaceMode::ScratchDir => {
-                let dir = self.data_dir().join("scratch").join(&task.id);
+                let dir = self.new_exec_dir()?.join("scratch").join(&task.id);
                 std::fs::create_dir_all(&dir).map_err(|e| EngineError::Invalid(format!("创建临时目录失败：{e}")))?;
                 // 初始化为 git 仓库，便于 Diff 审阅
                 let _ = git::run(&dir, &["init", "-q"]);
@@ -1474,7 +1524,7 @@ impl Engine {
                 (dir, None, base)
             }
             WorkspaceMode::EmptyDir => {
-                let dir = self.data_dir().join("workspaces").join(&task.id);
+                let dir = self.new_exec_dir()?.join("workspaces").join(&task.id);
                 std::fs::create_dir_all(&dir).map_err(|e| EngineError::Invalid(format!("创建空工作区失败：{e}")))?;
                 (dir, None, None)
             }
@@ -1491,13 +1541,13 @@ impl Engine {
                         (root.clone(), git::current_branch(&root), base)
                     } else {
                         let slug = slugify(&proj.project.name);
-                        let dir = self.data_dir().join("worktrees").join(format!("{slug}-{short}"));
+                        let dir = self.new_exec_dir()?.join("worktrees").join(format!("{slug}-{short}"));
                         let branch = format!("devpulse/{short}");
                         let base = git::add_worktree_from(&root, &dir, &branch, base_ref)?;
                         (dir, Some(branch), Some(base))
                     }
                 } else {
-                    let dir = self.data_dir().join("workspaces").join(&task.id);
+                    let dir = self.new_exec_dir()?.join("workspaces").join(&task.id);
                     std::fs::create_dir_all(&dir).map_err(|e| EngineError::Invalid(format!("创建空工作区失败：{e}")))?;
                     (dir, None, None)
                 }
@@ -5018,16 +5068,22 @@ impl Engine {
         let mut store = lock(&self.store);
         let task = store.get_task(id)?;
         let session = store.current_session(id)?;
-        let data_dir = self.data_dir();
-        let src = data_dir.join("scratch").join(&task.id);
-        let dst = data_dir.join("tasks").join(&task.id);
+        // 转正后仍留在原来的执行区，避免跨磁盘移动
+        let cwd = session.cwd.as_deref().map(PathBuf::from).unwrap_or_default();
+        let root = self
+            .exec_roots()
+            .into_iter()
+            .find(|r| cwd == r.join("scratch").join(&task.id))
+            .unwrap_or_else(|| self.data_dir());
+        let src = root.join("scratch").join(&task.id);
+        let dst = root.join("tasks").join(&task.id);
         if !task.scratch || session.workspace_mode != WorkspaceMode::ScratchDir
             || session.cwd.as_deref().map(Path::new) != Some(src.as_path())
             || !src.is_dir() || src.is_symlink() || dst.symlink_metadata().is_ok() {
             return Err(EngineError::Invalid("临时目录不可用或目标目录已存在".into()));
         }
         store.ensure_task_idle(id)?;
-        std::fs::create_dir_all(data_dir.join("tasks"))
+        std::fs::create_dir_all(root.join("tasks"))
             .and_then(|_| std::fs::rename(&src, &dst))
             .map_err(|e| EngineError::Invalid(format!("迁移临时目录失败：{e}")))?;
         let task = match store.promote_scratch(id, project_id, &dst.to_string_lossy()) {
@@ -5090,7 +5146,7 @@ impl Engine {
             match s.workspace_mode {
                 WorkspaceMode::ScratchDir => {
                     // 旧版本转正只更新了任务标记，仍可能留下 scratch_dir。
-                    if task.scratch && cwd == self.data_dir().join("scratch").join(task_id) {
+                    if task.scratch && self.is_exec_path(&cwd, "scratch", task_id) {
                         let _ = std::fs::remove_dir_all(&cwd);
                     } else {
                         kept = Some(format!("已保留工作目录：{}", cwd.display()));
@@ -5106,7 +5162,7 @@ impl Engine {
                     }
                 }
                 WorkspaceMode::EmptyDir => {
-                    if cwd == self.data_dir().join("workspaces").join(task_id) {
+                    if self.is_exec_path(&cwd, "workspaces", task_id) {
                         let _ = std::fs::remove_dir_all(&cwd);
                     }
                 }
@@ -7205,6 +7261,48 @@ for line in sys.stdin:
         ));
         assert!(err2.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exec_dir_change_only_affects_new_tasks() {
+        let base = std::env::temp_dir().join(format!("dp-exec-eng-{}", ids::new_id()));
+        let (data, work) = (base.join("data"), base.join("work"));
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), data.clone(), Arc::new(|_: EngineEvent| {}));
+        let new_task = || {
+            let d = lock(&store).create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+            (d.task.id.clone(), engine.prepare_workspace(&d.task, &d.sessions[0], None))
+        };
+        let cwd = |id: &str| PathBuf::from(lock(&store).current_session(id).unwrap().cwd.unwrap());
+
+        let (old, r) = new_task();
+        r.unwrap();
+        let device = lock(&store).device_id().to_string();
+        let dirs = crate::storage::set_exec_dir(&base.join("cfg"), &data, false, &device, Some(&work)).unwrap();
+        let work = dirs.current.clone().unwrap();
+        engine.set_exec_dirs(dirs);
+        let (new, r) = new_task();
+        r.unwrap();
+        assert_eq!(cwd(&old), data.join("scratch").join(&old), "存量任务不搬动");
+        assert_eq!(cwd(&new), work.join("scratch").join(&new));
+
+        // 转正留在原执行区；删除存量临时会话仍能清掉旧位置的目录
+        engine.promote_scratch(&new, None).await.unwrap();
+        assert_eq!(cwd(&new), work.join("tasks").join(&new));
+        engine.delete_task(&old).await.unwrap();
+        assert!(!data.join("scratch").join(&old).exists());
+
+        // 归属别的库的执行区不参与遗留清理
+        assert_eq!(engine.owned_worktree_roots().len(), 2);
+        std::fs::write(work.join(".devpulse-exec.json"), r#"{"owner":"other"}"#).unwrap();
+        assert_eq!(engine.owned_worktree_roots(), vec![data.join("worktrees")]);
+
+        // 磁盘断开时报错，不悄悄换地方
+        std::fs::remove_dir_all(&work).unwrap();
+        let err = new_task().1.unwrap_err().to_string();
+        assert!(err.contains("执行区目录不可用"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

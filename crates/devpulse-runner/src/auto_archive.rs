@@ -893,7 +893,7 @@ impl Engine {
         auto_clean_enabled: bool,
         auto_clean_limit: u32,
     ) -> Result<WorktreeQuotaStatus> {
-        let wt_root = self.data_dir().join("worktrees");
+        let wt_roots = self.owned_worktree_roots();
         let now = ids::now_ms();
 
         let snapshots = {
@@ -975,8 +975,8 @@ impl Engine {
                 });
             }
 
-            // 扫描 data_dir/worktrees/ 中已无对应任务记录的孤立 worktree 目录
-            if let Ok(rd) = std::fs::read_dir(&wt_root) {
+            // 扫描各执行区 worktrees/ 中已无对应任务记录的孤立 worktree 目录
+            for rd in wt_roots.iter().filter_map(|r| std::fs::read_dir(r).ok()) {
                 for dir_entry in rd.flatten() {
                     let path = dir_entry.path();
                     if !path.is_dir() {
@@ -1138,7 +1138,11 @@ impl Engine {
                 }
             } else if entry.orphan {
                 let path = PathBuf::from(&entry.path);
-                let wt_root = self.data_dir().join("worktrees");
+                let wt_root = self
+                    .owned_worktree_roots()
+                    .into_iter()
+                    .find(|r| path.starts_with(storage::display_path(r)))
+                    .unwrap_or_else(|| self.data_dir().join("worktrees"));
                 match self.try_remove_orphan_worktree(&wt_root, &path).await {
                     Ok(true) => {
                         report.cleaned_count += 1;

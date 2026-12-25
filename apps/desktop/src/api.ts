@@ -1254,6 +1254,23 @@ export interface StorageInfo {
   should_prompt_location: boolean;
   suggested_dir: string | null;
   usage: DataDirUsage;
+  /** 数据目录中除执行区外的占用 */
+  data_only_bytes: number;
+  data_only_files: number;
+  exec_dir: string;
+  /** 是否单独指定了执行区目录（否则跟随数据目录） */
+  exec_configured: boolean;
+  suggested_exec_dir: string | null;
+  /** 当前执行区排第一，其后为仍有存量文件的旧位置 */
+  exec_roots: ExecRootUsage[];
+}
+export interface ExecRootUsage {
+  dir: string;
+  current: boolean;
+  available: boolean;
+  bytes: number;
+  files: number;
+  worktrees_bytes: number;
 }
 export interface MigrationReport {
   old_dir: string;
@@ -1679,6 +1696,7 @@ export const api = {
     invoke<void>("confirm_window_close", { action, remember }),
   exportDiagnostics: () => invoke<string>("export_diagnostics"),
   storageInfo: () => invoke<StorageInfo>("storage_info"),
+  storageSetExecDir: (dir: string | null) => invoke<StorageInfo>("storage_set_exec_dir", { dir }),
   storageMigrate: (targetDir: string, migrateExisting: boolean, cleanupOld: boolean) =>
     invoke<MigrationReport>("storage_migrate", { targetDir, migrateExisting, cleanupOld }),
   codexProbe: () => invoke<CodexProbe>("codex_probe"),
