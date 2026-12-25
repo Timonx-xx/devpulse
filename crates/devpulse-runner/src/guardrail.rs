@@ -436,14 +436,15 @@ fn strip_volatile_numbers(s: &str) -> String {
 
 /// 模型策略（先只降推理强度，不换小模型）：
 /// - 始终不替换 `model`，仅决定本回合应传的推理强度 `effort`；
-/// - 优先级：本轮显式指定 > 只读分析默认降为 `low` > 同会话追问沿用上次强度保缓存 > 配置默认强度 > 新任务默认 `medium`；
+/// - 优先级：本轮显式指定 > 同会话锁定首轮生效强度（切只读/执行不改档，保 Prompt Cache 与 Claude 长驻进程）
+///   > 首轮/新上下文只读分析默认降为 `low` > 配置默认强度 > 新任务默认 `medium`；
 /// - 若模型支持列表明确为空（如 Antigravity 不支持独立 effort 参数），返回 `None`。
 pub fn resolve_turn_effort(
     explicit_override: Option<&str>,
     configured_default: Option<&str>,
     session_effort: Option<&str>,
     read_only: bool,
-    was_prev_read_only: bool,
+    _was_prev_read_only: bool,
     is_fresh_or_first: bool,
     supported_efforts: Option<&[String]>,
 ) -> Option<String> {
@@ -461,17 +462,17 @@ pub fn resolve_turn_effort(
         return pick_supported_effort(&ov, supported_efforts).or(Some(ov));
     }
 
-    // 2. 只读分析阶段：默认降推理强度到 low（不换小模型）
-    if read_only {
-        return pick_supported_effort("low", supported_efforts);
-    }
-
-    // 3. 同一会话追问（且不是从只读切回执行）：保持本会话已生效强度以保护 Prompt Cache
+    // 2. P0 缓存保护：同一会话内锁定首轮已生效 effort（无论只读↔执行切换，均不自动改档，
+    //    避免触发 Claude 进程重启或打碎推理/前缀缓存；仅用户显式切换或开启新上下文时重算）
     if !is_fresh_or_first
-        && !was_prev_read_only
         && let Some(prev) = clean(session_effort)
     {
         return pick_supported_effort(&prev, supported_efforts).or(Some(prev));
+    }
+
+    // 3. 首轮 / 新上下文的只读分析阶段：默认降推理强度到 low（不换小模型）
+    if read_only {
+        return pick_supported_effort("low", supported_efforts);
     }
 
     // 4. 用户在 Agent / 全局设置里明确配置了默认强度：执行阶段遵循该配置
@@ -677,13 +678,28 @@ mod tests {
             resolve_turn_effort(None, Some("medium"), Some("high"), false, false, false, Some(&sup)).as_deref(),
             Some("high")
         );
-        // 从只读分析（low）切回正式执行：恢复到 medium / 配置默认
+        // P0：从只读分析（low）切回正式执行时，同会话锁定首轮 effort，保住前缀缓存与 Claude 长驻进程
         assert_eq!(
             resolve_turn_effort(None, None, Some("low"), false, true, false, Some(&sup)).as_deref(),
-            Some("medium")
+            Some("low")
         );
         assert_eq!(
             resolve_turn_effort(None, Some("high"), Some("low"), false, true, false, Some(&sup)).as_deref(),
+            Some("low")
+        );
+        // 同会话内从执行（medium）切到只读分析，同样锁定首轮 effort 不自动降档
+        assert_eq!(
+            resolve_turn_effort(None, None, Some("medium"), true, false, false, Some(&sup)).as_deref(),
+            Some("medium")
+        );
+        // 用户显式手动改档时覆盖锁定值
+        assert_eq!(
+            resolve_turn_effort(Some("high"), None, Some("low"), false, true, false, Some(&sup)).as_deref(),
+            Some("high")
+        );
+        // 开启新上下文（is_fresh_or_first=true）时重新按阶段与配置决定 effort
+        assert_eq!(
+            resolve_turn_effort(None, Some("high"), Some("low"), false, true, true, Some(&sup)).as_deref(),
             Some("high")
         );
         // 不支持 effort 参数的模型（空列表）：返回 None

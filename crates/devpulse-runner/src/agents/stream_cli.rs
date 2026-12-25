@@ -1,23 +1,32 @@
-//! 原生流式 CLI 驱动：支持 Claude Code (`claude -p --output-format stream-json`)
+//! 原生流式 CLI 驱动：支持 Claude Code（双向 `stream-json` 长驻保活 + `set_permission_mode` 热切）
 //! 与 Grok (`grok -p --output-format stream-json`)。
 //!
 //! 特点：
 //! - 复用本机官方 CLI 登录态，绝不触碰凭据文件；
-//! - 支持 `--resume <session_id>` 多轮续接、`--model`、`--effort` / `--reasoning-effort`、`--permission-mode`；
-//! - 实时解析 NDJSON 流式文本、思考过程、工具调用与 Token 用量；
-//! - 支持通过取消通道随时中断子进程。
+//! - Claude Code 采用 `-p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio`
+//!   长驻保活（默认空闲 TTL 10 分钟），同会话切换只读/执行通过 `control_request(set_permission_mode)` 热切，
+//!   `--disallowedTools` 锁死不随阶段变化，保护 Anthropic `tools`（Token 0）前缀缓存；
+//! - 只读阶段的写/执行工具与未确认只读 MCP 在 `can_use_tool` 审批回调中硬拦截（即使 `FullAccess` 亦绝不放行）；
+//! - 实时解析 NDJSON 流式文本、思考过程、工具调用与 Token 用量，并支持随时中断。
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::agents::DriverKind;
 use crate::engine::RuntimeMode;
 use crate::env::{ProcessTreeGuard, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
+
+/// Claude 双向 `stream-json` 长驻子进程默认空闲保活时长（10 分钟）。
+pub const CLAUDE_IDLE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct StreamCliRequest {
@@ -35,11 +44,243 @@ pub struct StreamCliRequest {
     pub read_only: bool,
     /// 可选 MCP 配置 JSON（供 Claude Code `--mcp-config` 按需挂接只读 L2 工具）。
     pub mcp_config_json: Option<String>,
-    /// 本会话需要禁用的原生 MCP 服务名列表（Claude 生成 `mcp__<srv>__*`，Grok 追加 `--disallowed-tools`）。
+    /// 本会话需要禁用的原生 MCP 服务名列表（锁死不随只读阶段变化：Claude 生成 `mcp__<srv>__*`，Grok 追加 `--disallowed-tools`）。
     pub disabled_mcp_servers: Vec<String>,
     /// 本会话需要停用的原生 Skill 名称列表（Claude 同时写 `Skill(<name>)` 与 `--settings skillOverrides`）。
     pub disabled_skills: Vec<String>,
     pub extra_env: Vec<(String, String)>,
+}
+
+/// Claude `can_use_tool` 审批回调的判定结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudePermissionDecision {
+    Allow,
+    Deny(String),
+    AskUser,
+}
+
+/// 单回合 Claude 工具权限策略（每次回合可热更新，无需重启 CLI 或变更 `--disallowedTools`）。
+#[derive(Debug, Clone)]
+pub struct ClaudeTurnPermissionPolicy {
+    pub read_only: bool,
+    pub mode: RuntimeMode,
+    /// 本机未确认只读的原生 MCP 服务名（只读阶段硬拦截，即使 FullAccess 亦绝不放行）。
+    pub readonly_blocked_mcps: Vec<String>,
+    /// 会话显式禁用的原生 MCP 服务名（全阶段硬拦截）。
+    pub disabled_native_mcps: Vec<String>,
+    /// 本会话由 DevPulse 挂载的只读受控 MCP 服务名（含别名，只读阶段允许）。
+    pub readonly_allowed_mcps: Vec<String>,
+}
+
+/// 向长驻 Claude CLI stdin 回写 `control_response`（用于交互式工具审批）。
+#[derive(Debug, Clone)]
+pub struct ClaudeApprovalResponder {
+    stdin_tx: mpsc::UnboundedSender<Value>,
+    request_id: String,
+    tool_input: Value,
+}
+
+impl ClaudeApprovalResponder {
+    pub fn respond(&self, allow: bool, deny_message: Option<&str>) -> Result<(), String> {
+        let resp = build_control_permission_response(&self.request_id, allow, &self.tool_input, deny_message);
+        self.stdin_tx
+            .send(resp)
+            .map_err(|_| "Claude 会话已关闭，无法回传审批结果".to_string())
+    }
+}
+
+fn build_control_permission_response(
+    request_id: &str,
+    allow: bool,
+    tool_input: &Value,
+    deny_message: Option<&str>,
+) -> Value {
+    let body = if allow {
+        json!({
+            "behavior": "allow",
+            "updatedInput": tool_input,
+        })
+    } else {
+        json!({
+            "behavior": "deny",
+            "message": deny_message.unwrap_or("用户或只读策略拒绝执行该工具"),
+            "interrupt": false,
+        })
+    };
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": body,
+        }
+    })
+}
+
+fn is_devpulse_readonly_mcp_server(srv_low: &str) -> bool {
+    srv_low == "devpulse_kb"
+        || srv_low.starts_with("devpulse_kb_")
+        || srv_low == "devpulse_grafana"
+        || srv_low.starts_with("devpulse_grafana_")
+        || srv_low == "pds"
+        || srv_low.starts_with("pds_")
+}
+
+/// 纯函数：在 Claude `can_use_tool` 审批回调中判定是否放行工具。
+///
+/// 安全红线（P0）：
+/// - 任何被会话显式禁用的原生 MCP 工具在所有阶段一律硬拒；
+/// - `read_only == true` 时（即使 `RuntimeMode::FullAccess`！）硬拦截一切写/编辑/命令执行工具
+///   （`Edit`/`Write`/`MultiEdit`/`NotebookEdit`/`Bash`/`Shell`/`ExitPlanMode`/`Agent` 等）以及未确认只读的外部 MCP，
+///   仅放行已知纯只读内置工具与 DevPulse 受控只读 MCP，确保只读阶段绝不能写。
+pub fn evaluate_claude_tool_permission(
+    tool_name: &str,
+    _input: &Value,
+    policy: &ClaudeTurnPermissionPolicy,
+) -> ClaudePermissionDecision {
+    let name = tool_name.trim();
+    let lower = name.to_ascii_lowercase();
+    let mcp_server = lower
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split("__").next())
+        .filter(|s| !s.is_empty());
+
+    // 1. 会话显式停用的原生 MCP：全阶段硬拒
+    if let Some(srv) = mcp_server
+        && let Some(matched) = policy
+            .disabled_native_mcps
+            .iter()
+            .find(|s| s.trim().eq_ignore_ascii_case(srv))
+    {
+        return ClaudePermissionDecision::Deny(format!(
+            "已拦截会话停用的外部工具服务（{}）：{name}",
+            matched.trim()
+        ));
+    }
+
+    // 2. 只读阶段严格白名单 + 写工具硬拦截（即使 FullAccess 也绝不放行）
+    if policy.read_only {
+        if let Some(srv) = mcp_server {
+            if policy
+                .readonly_blocked_mcps
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case(srv))
+            {
+                return ClaudePermissionDecision::Deny(format!(
+                    "只读分析阶段已硬拦截未确认只读的外部 MCP 工具：{name}"
+                ));
+            }
+            if is_devpulse_readonly_mcp_server(srv)
+                || policy
+                    .readonly_allowed_mcps
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(srv))
+            {
+                return ClaudePermissionDecision::Allow;
+            }
+            return ClaudePermissionDecision::Deny(format!(
+                "只读分析阶段已硬拦截未确认只读的外部 MCP 工具：{name}"
+            ));
+        }
+
+        if lower == "exitplanmode" {
+            return ClaudePermissionDecision::Deny(
+                "当前处于只读分析阶段，请直接输出问题定位与拟改动方案，等待用户确认并点击「开始执行」。".into(),
+            );
+        }
+
+        if matches!(
+            lower.as_str(),
+            "edit"
+                | "write"
+                | "multiedit"
+                | "notebookedit"
+                | "write_file"
+                | "edit_file"
+                | "file_edit"
+                | "file_write"
+                | "apply_patch"
+                | "delete_file"
+                | "remove_file"
+                | "create_file"
+                | "patch"
+                | "todowrite"
+                | "bash"
+                | "shell"
+                | "run_command"
+                | "execute"
+                | "terminal"
+                | "powershell"
+                | "cmd"
+                | "killshell"
+                | "enterworktree"
+                | "agent"
+                | "task"
+        ) {
+            return ClaudePermissionDecision::Deny(format!(
+                "只读分析阶段硬拦截写/执行工具 `{name}`：严禁修改文件或执行副作用命令，请仅使用只读工具完成分析定位。"
+            ));
+        }
+
+        if matches!(
+            lower.as_str(),
+            "read"
+                | "glob"
+                | "grep"
+                | "ls"
+                | "listdir"
+                | "list_dir"
+                | "view"
+                | "webfetch"
+                | "websearch"
+                | "todoread"
+                | "notebookread"
+                | "read_file"
+                | "search"
+                | "find"
+                | "think"
+                | "askuserquestion"
+        ) {
+            return ClaudePermissionDecision::Allow;
+        }
+
+        return ClaudePermissionDecision::Deny(format!(
+            "只读分析阶段默认硬拦截未知工具 `{name}`，严禁产生写入或副作用。"
+        ));
+    }
+
+    // 3. 正式执行阶段（read_only == false）
+    if policy.mode == RuntimeMode::FullAccess {
+        return ClaudePermissionDecision::Allow;
+    }
+
+    if let Some(srv) = mcp_server
+        && (is_devpulse_readonly_mcp_server(srv)
+            || policy
+                .readonly_allowed_mcps
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case(srv)))
+    {
+        return ClaudePermissionDecision::Allow;
+    }
+
+    if matches!(
+        lower.as_str(),
+        "read" | "glob" | "grep" | "ls" | "listdir" | "list_dir" | "view" | "todoread" | "notebookread"
+    ) {
+        return ClaudePermissionDecision::Allow;
+    }
+
+    if policy.mode == RuntimeMode::Auto
+        && matches!(
+            lower.as_str(),
+            "edit" | "write" | "multiedit" | "notebookedit" | "todowrite" | "exitplanmode"
+        )
+    {
+        return ClaudePermissionDecision::Allow;
+    }
+
+    ClaudePermissionDecision::AskUser
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +312,15 @@ pub enum StreamCliEvent {
         context_window: Option<i64>,
     },
     RateLimit(ObservedRateWindow),
+    /// Claude 权限回调硬拦截工具（如只读阶段尝试写文件或调用停用 MCP）。
+    PermissionBlocked { tool_name: String, reason: String },
+    /// Claude 请求人工审批工具（Supervised / Auto 下受控执行）。
+    ApprovalRequest {
+        request_id: String,
+        tool_name: String,
+        input: Value,
+        responder: ClaudeApprovalResponder,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -89,27 +339,41 @@ fn permission_mode_arg(mode: RuntimeMode) -> &'static str {
     }
 }
 
+pub fn permission_mode_for_turn(read_only: bool, mode: RuntimeMode) -> &'static str {
+    if read_only { "plan" } else { permission_mode_arg(mode) }
+}
+
 /// 为 Claude / Grok 构建确定性命令行参数列表（纯函数，便于单测验证只读禁写与前缀稳定性）。
+///
+/// P0 缓存保护（Claude）：
+/// - 启用双向 `--input-format stream-json --output-format stream-json --permission-prompt-tool stdio`；
+/// - 锁死 `--disallowedTools` 不随 `read_only` 增删（避免从 Token 0 打碎 Anthropic `tools` 缓存）；
+/// - 只读/执行切换由运行期 `control_request(set_permission_mode)` + `can_use_tool` 审批回调硬拦截保障。
 pub fn build_cli_args(req: &StreamCliRequest) -> Result<Vec<String>, String> {
     let mut args: Vec<String> = Vec::new();
     match req.driver {
         DriverKind::ClaudeStream => {
-            let perm = if req.read_only { "plan" } else { permission_mode_arg(req.mode) };
+            let perm = permission_mode_for_turn(req.read_only, req.mode);
             args.extend(
                 [
                     "-p",
+                    "--input-format",
+                    "stream-json",
                     "--output-format",
                     "stream-json",
                     "--verbose",
                     "--include-partial-messages",
+                    "--permission-prompt-tool",
+                    "stdio",
                     "--permission-mode",
                     perm,
                 ]
                 .into_iter()
                 .map(str::to_string),
             );
+            // P0：锁死 --disallowedTools 不随 read_only 变化，只读禁写改为 can_use_tool 回调硬拦截
             let (disallowed, extra_after_dis) = crate::agents::mcp_merge::merge_claude_disallowed_tools(
-                req.read_only,
+                false,
                 &req.disabled_mcp_servers,
                 &req.disabled_skills,
                 &req.extra_args,
@@ -204,6 +468,609 @@ pub fn build_cli_args(req: &StreamCliRequest) -> Result<Vec<String>, String> {
             Ok(args)
         }
         _ => Err("不支持的流式 CLI 驱动类型".into()),
+    }
+}
+
+/// 计算 Claude 长驻会话的配置指纹（排除 `read_only`、`mode` 与 `resume_session_id`，确保切阶段热切权限而不重启进程）。
+pub fn compute_claude_session_fingerprint(
+    req: &StreamCliRequest,
+    stable_system_prompt: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(req.binary.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    h.update(req.cwd.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    if let Some(ref m) = req.model {
+        h.update(b"M:");
+        h.update(m.as_bytes());
+    }
+    h.update(b"\0");
+    if let Some(ref e) = req.effort {
+        h.update(b"E:");
+        h.update(e.as_bytes());
+    }
+    h.update(b"\0");
+    if let Some(sys) = stable_system_prompt {
+        h.update(b"S:");
+        h.update(sys.as_bytes());
+    }
+    h.update(b"\0");
+    if let Some(ref mcp) = req.mcp_config_json {
+        h.update(b"MCP:");
+        h.update(mcp.as_bytes());
+    }
+    h.update(b"\0");
+    let (disallowed, extra_after_dis) = crate::agents::mcp_merge::merge_claude_disallowed_tools(
+        false,
+        &req.disabled_mcp_servers,
+        &req.disabled_skills,
+        &req.extra_args,
+    );
+    h.update(b"DIS:");
+    h.update(disallowed.join(",").as_bytes());
+    h.update(b"\0");
+    let (settings_json, remaining_extra) =
+        crate::agents::mcp_merge::merge_claude_settings_arg(&req.disabled_skills, &extra_after_dis);
+    if let Some(ref sj) = settings_json {
+        h.update(b"SET:");
+        h.update(sj.as_bytes());
+    }
+    h.update(b"\0");
+    for a in &remaining_extra {
+        h.update(a.as_bytes());
+        h.update(b"\x1f");
+    }
+    h.update(b"\0");
+    let mut env_sorted = req.extra_env.clone();
+    env_sorted.sort();
+    for (k, v) in &env_sorted {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+        h.update(b"\x1f");
+    }
+    hex::encode(h.finalize())[..24].to_string()
+}
+
+struct ClaudeConn {
+    child: Child,
+    lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    current_permission_mode: String,
+    stderr_handle: Option<tokio::task::JoinHandle<String>>,
+    writer_handle: tokio::task::JoinHandle<()>,
+}
+
+/// 双向 `stream-json` 长驻 Claude Code 会话：
+/// - 跨多轮复用同一子进程，默认空闲保活 10 分钟（`CLAUDE_IDLE_TTL`）；
+/// - 通过 `control_request(set_permission_mode)` 热切只读 (`plan`) / 执行 (`default`/`acceptEdits`/`bypassPermissions`)；
+/// - 通过 `control_request(can_use_tool)` 在审批回调层硬拦截只读阶段的写/执行工具与未确认只读 MCP。
+pub struct PersistentClaudeSession {
+    config_fingerprint: String,
+    idle_ttl: Duration,
+    pid: Option<u32>,
+    alive: AtomicBool,
+    session_id: Mutex<Option<String>>,
+    last_active_at: Mutex<Instant>,
+    stdin_tx: Mutex<Option<mpsc::UnboundedSender<Value>>>,
+    pg_guard: Mutex<Option<ProcessTreeGuard>>,
+    conn: tokio::sync::Mutex<Option<ClaudeConn>>,
+}
+
+impl PersistentClaudeSession {
+    pub fn spawn(
+        req: &StreamCliRequest,
+        config_fingerprint: String,
+        idle_ttl: Duration,
+    ) -> Result<Arc<Self>, String> {
+        if req.driver != DriverKind::ClaudeStream {
+            return Err("PersistentClaudeSession 仅支持 ClaudeStream 驱动".into());
+        }
+        let args = build_cli_args(req)?;
+        let initial_perm = permission_mode_for_turn(req.read_only, req.mode).to_string();
+
+        let mut cmd = Command::new(&req.binary);
+        cmd.current_dir(&req.cwd)
+            .env("PATH", tool_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in &req.extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(&args);
+        quiet_tokio(&mut cmd);
+        isolate_process_group(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动 {}：{e}", req.binary.display()))?;
+        let pid = child.id();
+        let pg_guard = ProcessTreeGuard::new(pid);
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法打开 Claude 子进程标准输入".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法打开 Claude 子进程标准输出".to_string())?;
+        let stderr_handle = child.stderr.take().map(|err| {
+            tokio::spawn(async move {
+                let mut buf = String::new();
+                let mut r = BufReader::new(err);
+                let mut line = String::new();
+                while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if buf.len() < 4096 {
+                        buf.push_str(&line);
+                    }
+                    line.clear();
+                }
+                buf
+            })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let writer_handle = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if let Ok(mut line) = serde_json::to_string(&msg) {
+                    line.push('\n');
+                    if stdin.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if stdin.flush().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = stdin.shutdown().await;
+        });
+
+        Ok(Arc::new(Self {
+            config_fingerprint,
+            idle_ttl,
+            pid,
+            alive: AtomicBool::new(true),
+            session_id: Mutex::new(req.resume_session_id.clone()),
+            last_active_at: Mutex::new(Instant::now()),
+            stdin_tx: Mutex::new(Some(tx)),
+            pg_guard: Mutex::new(Some(pg_guard)),
+            conn: tokio::sync::Mutex::new(Some(ClaudeConn {
+                child,
+                lines: BufReader::new(stdout).lines(),
+                current_permission_mode: initial_perm,
+                stderr_handle,
+                writer_handle,
+            })),
+        }))
+    }
+
+    pub fn config_fingerprint(&self) -> &str {
+        &self.config_fingerprint
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.session_id.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.last_active_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+            >= self.idle_ttl
+    }
+
+    pub fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
+    }
+
+    fn touch(&self) {
+        *self.last_active_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn send_stdin(&self, msg: Value) -> Result<(), String> {
+        let tx = self
+            .stdin_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "Claude 标准输入通道已关闭".to_string())?;
+        tx.send(msg)
+            .map_err(|_| "Claude 标准输入写入失败（子进程已退出）".to_string())
+    }
+
+    fn current_stdin_tx(&self) -> Option<mpsc::UnboundedSender<Value>> {
+        self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 在长驻 Claude 进程上执行一轮对话：
+    /// - 如需切换只读/执行权限档位，先发送 `control_request(set_permission_mode)` 热切并等待确认；
+    /// - 仅在发送用户消息前检测到进程失效或热切失败时返回 `Err`，供调用方透明以 `--resume` 重建；
+    /// - 收到本轮 `result` 后立刻返回，保持进程存活等待后续复用。
+    pub async fn run_turn(
+        &self,
+        prompt: &str,
+        policy: &ClaudeTurnPermissionPolicy,
+        cancel_rx: &mut oneshot::Receiver<()>,
+        mut on_event: impl FnMut(StreamCliEvent),
+    ) -> Result<StreamCliOutcome, String> {
+        if !self.is_alive() {
+            return Err("Claude 长驻进程已结束".into());
+        }
+        let mut conn_guard = self.conn.lock().await;
+        let conn = match conn_guard.as_mut() {
+            Some(c) => c,
+            None => {
+                self.alive.store(false, Ordering::SeqCst);
+                return Err("Claude 长驻连接已关闭".into());
+            }
+        };
+
+        // 检查子进程在空闲期间是否已退出
+        if let Ok(Some(_)) = conn.child.try_wait() {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err("Claude 长驻进程在空闲期间已退出".into());
+        }
+
+        let mut session_id = self.session_id();
+        let desired_perm = permission_mode_for_turn(policy.read_only, policy.mode);
+
+        // 1. 若只读/执行权限档位变更，热切 permission_mode（不重启进程、不改 --disallowedTools）
+        if conn.current_permission_mode != desired_perm {
+            let req_id = format!("dp-perm-{}", devpulse_core::ids::new_id());
+            let ctrl = json!({
+                "type": "control_request",
+                "request_id": req_id,
+                "request": {
+                    "subtype": "set_permission_mode",
+                    "mode": desired_perm,
+                }
+            });
+            if let Err(e) = self.send_stdin(ctrl) {
+                self.alive.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+            let switch_ok = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Ok(Some(line)) = conn.lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if let Some(sid) = v
+                        .get("session_id")
+                        .or_else(|| v.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        && session_id.as_deref() != Some(sid)
+                    {
+                        session_id = Some(sid.to_string());
+                        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = session_id.clone();
+                        on_event(StreamCliEvent::SessionId(sid.to_string()));
+                    }
+                    if v.get("type").and_then(Value::as_str) == Some("control_response") {
+                        let resp_obj = v.get("response").unwrap_or(&Value::Null);
+                        let resp_id = resp_obj
+                            .get("request_id")
+                            .or_else(|| v.get("request_id"))
+                            .and_then(Value::as_str);
+                        if resp_id == Some(req_id.as_str()) {
+                            let ok = resp_obj.get("subtype").and_then(Value::as_str) != Some("error");
+                            return Ok(ok);
+                        }
+                    }
+                }
+                Err("Claude 在热切权限期间提前退出".to_string())
+            })
+            .await;
+
+            match switch_ok {
+                Ok(Ok(true)) => {
+                    conn.current_permission_mode = desired_perm.to_string();
+                }
+                Ok(Ok(false)) => {
+                    self.alive.store(false, Ordering::SeqCst);
+                    return Err("Claude 拒绝 set_permission_mode 热切".into());
+                }
+                Ok(Err(e)) => {
+                    self.alive.store(false, Ordering::SeqCst);
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.alive.store(false, Ordering::SeqCst);
+                    return Err("Claude set_permission_mode 热切超时".into());
+                }
+            }
+        }
+
+        // 2. 发送本轮用户消息（stream-json NDJSON）
+        let user_msg = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": prompt,
+            }
+        });
+        if let Err(e) = self.send_stdin(user_msg) {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+
+        // 3. 流式读取本轮输出直到 `result`（或被取消 / 子进程异常退出）
+        let mut final_text: Option<String> = None;
+        let mut plain_buf = String::new();
+        let mut stream_err: Option<String> = None;
+        let mut interrupted = false;
+        let mut process_died = false;
+        let delta_item_id = format!("stream-{}", devpulse_core::ids::new_id());
+
+        loop {
+            tokio::select! {
+                _ = &mut *cancel_rx => {
+                    interrupted = true;
+                    let int_id = format!("dp-int-{}", devpulse_core::ids::new_id());
+                    let _ = self.send_stdin(json!({
+                        "type": "control_request",
+                        "request_id": int_id,
+                        "request": { "subtype": "interrupt" }
+                    }));
+                    // 给长驻进程最多 1.5s 优雅收尾当前回合；若未按期结束则强杀进程树防残留写盘
+                    let graceful = tokio::time::timeout(Duration::from_millis(1500), async {
+                        while let Ok(Some(line)) = conn.lines.next_line().await {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                if v.get("type").and_then(Value::as_str) == Some("result") {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !graceful {
+                        process_died = true;
+                    }
+                    break;
+                }
+                line_res = conn.lines.next_line() => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+                                if ty == "control_request" {
+                                    self.handle_control_request(&v, policy, &mut on_event);
+                                    continue;
+                                }
+                                if ty == "control_response" {
+                                    continue;
+                                }
+                                process_json_event(
+                                    &v,
+                                    &delta_item_id,
+                                    &mut session_id,
+                                    &mut final_text,
+                                    &mut stream_err,
+                                    &mut on_event,
+                                );
+                                if session_id.is_some() {
+                                    *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = session_id.clone();
+                                }
+                                if ty == "result" {
+                                    break;
+                                }
+                            } else {
+                                if !plain_buf.is_empty() {
+                                    plain_buf.push('\n');
+                                }
+                                plain_buf.push_str(trimmed);
+                                on_event(StreamCliEvent::Delta {
+                                    item_id: delta_item_id.clone(),
+                                    kind: "agent".into(),
+                                    text: format!("{trimmed}\n"),
+                                });
+                            }
+                        }
+                        Ok(None) => {
+                            process_died = true;
+                            break;
+                        }
+                        Err(e) => {
+                            stream_err = Some(format!("读取 Claude 输出失败：{e}"));
+                            process_died = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.touch();
+
+        if process_died {
+            self.alive.store(false, Ordering::SeqCst);
+            let _ = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+            conn.writer_handle.abort();
+            let status = if interrupted {
+                kill_process_tree(&mut conn.child).await;
+                None
+            } else {
+                let st = tokio::time::timeout(Duration::from_secs(2), conn.child.wait())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                if st.is_none() {
+                    kill_process_tree(&mut conn.child).await;
+                }
+                st
+            };
+            if let Some(mut g) = self.pg_guard.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                g.disarm();
+            }
+            let stderr_text = if interrupted {
+                String::new()
+            } else {
+                match conn.stderr_handle.take() {
+                    Some(h) => tokio::time::timeout(Duration::from_secs(1), h)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                    None => String::new(),
+                }
+            };
+            *conn_guard = None;
+            if final_text.is_none() && !plain_buf.trim().is_empty() {
+                final_text = Some(plain_buf);
+            }
+            let error = if interrupted {
+                None
+            } else if stream_err.is_some() {
+                stream_err
+            } else if !status.is_some_and(|s| s.success()) {
+                let msg = if !stderr_text.is_empty() {
+                    stderr_text
+                } else if let Some(ref t) = final_text {
+                    t.chars().take(400).collect()
+                } else {
+                    format!("Claude 长驻进程意外退出（{:?}）", status.and_then(|s| s.code()))
+                };
+                Some(msg)
+            } else {
+                None
+            };
+            return Ok(StreamCliOutcome {
+                session_id,
+                final_text,
+                interrupted,
+                error,
+            });
+        }
+
+        if final_text.is_none() && !plain_buf.trim().is_empty() {
+            final_text = Some(plain_buf);
+        }
+        Ok(StreamCliOutcome {
+            session_id,
+            final_text,
+            interrupted,
+            error: if interrupted { None } else { stream_err },
+        })
+    }
+
+    fn handle_control_request(
+        &self,
+        v: &Value,
+        policy: &ClaudeTurnPermissionPolicy,
+        on_event: &mut impl FnMut(StreamCliEvent),
+    ) {
+        let request_id = v
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let req = v.get("request").unwrap_or(&Value::Null);
+        let subtype = req.get("subtype").and_then(Value::as_str).unwrap_or("");
+        if subtype == "can_use_tool" {
+            let tool_name = req
+                .get("tool_name")
+                .or_else(|| req.get("toolName"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+            match evaluate_claude_tool_permission(&tool_name, &input, policy) {
+                ClaudePermissionDecision::Allow => {
+                    let _ = self.send_stdin(build_control_permission_response(
+                        &request_id,
+                        true,
+                        &input,
+                        None,
+                    ));
+                }
+                ClaudePermissionDecision::Deny(reason) => {
+                    let _ = self.send_stdin(build_control_permission_response(
+                        &request_id,
+                        false,
+                        &input,
+                        Some(&reason),
+                    ));
+                    on_event(StreamCliEvent::PermissionBlocked { tool_name, reason });
+                }
+                ClaudePermissionDecision::AskUser => {
+                    if let Some(stdin_tx) = self.current_stdin_tx() {
+                        on_event(StreamCliEvent::ApprovalRequest {
+                            request_id: request_id.clone(),
+                            tool_name,
+                            input: input.clone(),
+                            responder: ClaudeApprovalResponder {
+                                stdin_tx,
+                                request_id,
+                                tool_input: input,
+                            },
+                        });
+                    } else {
+                        let _ = self.send_stdin(build_control_permission_response(
+                            &request_id,
+                            false,
+                            &input,
+                            Some("会话输入通道已关闭"),
+                        ));
+                    }
+                }
+            }
+        } else {
+            let _ = self.send_stdin(json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": request_id,
+                    "error": format!("不支持的 control_request subtype: {subtype}"),
+                }
+            }));
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Ok(mut guard) = self.conn.try_lock()
+            && let Some(mut c) = guard.take()
+        {
+            c.writer_handle.abort();
+            if let Some(h) = c.stderr_handle.take() {
+                h.abort();
+            }
+            kill_process_tree(&mut c.child).await;
+            if let Some(mut g) = self.pg_guard.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                g.disarm();
+            }
+            return;
+        }
+        // 若回合正在执行中未能立即拿到 conn 锁，直接 drop ProcessTreeGuard 强杀整个进程组
+        let _ = self.pg_guard.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -783,8 +1650,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_and_grok_cli_args_enforce_readonly_mcp_and_rules_flags() {
-        let claude_req = StreamCliRequest {
+    fn claude_cli_args_lock_disallowed_tools_and_enable_bidirectional_stream_json() {
+        let base_req = StreamCliRequest {
             driver: DriverKind::ClaudeStream,
             binary: std::path::PathBuf::from("claude"),
             extra_args: vec![],
@@ -792,23 +1659,46 @@ mod tests {
             prompt: "check".into(),
             system_append: Some("static rules".into()),
             resume_session_id: None,
-            model: None,
-            effort: None,
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some("low".into()),
             mode: RuntimeMode::FullAccess,
             read_only: true,
-            mcp_config_json: Some("{\"mcpServers\":{\"devpulse_kb\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:1/kb\"}}}".into()),
+            mcp_config_json: Some("{\"mcpServers\":{\"devpulse_kb\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:43917/mcp/kb/abc\"}}}".into()),
             disabled_mcp_servers: vec!["user_db_writer".into()],
             disabled_skills: vec!["blog-writer".into()],
             extra_env: vec![],
         };
-        let c_args = build_cli_args(&claude_req).unwrap();
-        let dis_idx = c_args.iter().position(|a| a == "--disallowedTools").unwrap();
+        let ro_args = build_cli_args(&base_req).unwrap();
+        let mut exec_req = base_req.clone();
+        exec_req.read_only = false;
+        let exec_args = build_cli_args(&exec_req).unwrap();
+
+        // 双向 stream-json + stdio 审批回调参数必现
+        assert!(ro_args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        assert!(ro_args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        assert!(ro_args.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]));
+        assert!(ro_args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(exec_args.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
+
+        // P0 核心约束：--disallowedTools 锁死不随 read_only 增删（不含 Edit/Write/NotebookEdit）
+        let ro_dis = ro_args.iter().position(|a| a == "--disallowedTools").unwrap();
+        let exec_dis = exec_args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert_eq!(ro_args[ro_dis + 1], "Skill(blog-writer),mcp__user_db_writer__*");
         assert_eq!(
-            c_args[dis_idx + 1],
-            "Edit,NotebookEdit,Skill(blog-writer),Write,mcp__user_db_writer__*"
+            ro_args[ro_dis + 1], exec_args[exec_dis + 1],
+            "只读与执行阶段的 --disallowedTools 必须完全一致以保护 Anthropic tools 缓存"
         );
-        let set_idx = c_args.iter().position(|a| a == "--settings").unwrap();
-        let set_v: Value = serde_json::from_str(&c_args[set_idx + 1]).unwrap();
+        assert!(!ro_args[ro_dis + 1].contains("Edit"));
+        assert!(!ro_args[ro_dis + 1].contains("Write"));
+
+        // 两个阶段的长驻会话配置指纹必须一致（可原地复用并通过 set_permission_mode 热切）
+        assert_eq!(
+            compute_claude_session_fingerprint(&base_req, Some("static rules")),
+            compute_claude_session_fingerprint(&exec_req, Some("static rules")),
+        );
+
+        let set_idx = ro_args.iter().position(|a| a == "--settings").unwrap();
+        let set_v: Value = serde_json::from_str(&ro_args[set_idx + 1]).unwrap();
         assert_eq!(set_v["skillOverrides"]["blog-writer"], json!("off"));
 
         let grok_req = StreamCliRequest {
@@ -833,5 +1723,237 @@ mod tests {
         assert!(g_args.windows(2).any(|w| w == ["--rules", "static rules"]));
         assert!(g_args.windows(2).any(|w| w == ["--disallowed-tools", "Edit,Write,mcp__user_db_writer__*"]));
         assert!(!g_args.iter().any(|a| a == "--always-approve"));
+    }
+
+    #[test]
+    fn claude_readonly_approval_callback_hard_blocks_all_write_tools_even_in_full_access() {
+        let ro_policy = ClaudeTurnPermissionPolicy {
+            read_only: true,
+            mode: RuntimeMode::FullAccess,
+            readonly_blocked_mcps: vec!["user_db_writer".into()],
+            disabled_native_mcps: vec!["disabled_srv".into()],
+            readonly_allowed_mcps: vec!["custom_ro_conn".into()],
+        };
+        // 所有写/编辑/执行/越权工具一律硬拦截
+        for forbidden in [
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "Bash",
+            "Shell",
+            "ExitPlanMode",
+            "TodoWrite",
+            "Agent",
+            "Task",
+            "mcp__user_db_writer__drop_table",
+            "mcp__unknown_external__mutate",
+            "mcp__disabled_srv__read",
+            "UnknownCustomTool",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_claude_tool_permission(forbidden, &json!({}), &ro_policy),
+                    ClaudePermissionDecision::Deny(_)
+                ),
+                "只读阶段即使 FullAccess 也必须硬拦截 {forbidden}"
+            );
+        }
+        // 纯只读内置工具与 DevPulse 受控只读 MCP 放行
+        for allowed in [
+            "Read",
+            "Glob",
+            "Grep",
+            "LS",
+            "mcp__devpulse_kb__search_project_docs",
+            "mcp__devpulse_kb_2__read_project_doc",
+            "mcp__devpulse_grafana__loki_query_logs",
+            "mcp__pds__pds_error_logs",
+            "mcp__custom_ro_conn__list_items",
+        ] {
+            assert_eq!(
+                evaluate_claude_tool_permission(allowed, &json!({}), &ro_policy),
+                ClaudePermissionDecision::Allow,
+                "只读阶段应放行安全只读工具 {allowed}"
+            );
+        }
+
+        // 切入正式执行后：写工具按模式放行/审批，但显式停用原生 MCP 仍硬拒
+        let exec_auto = ClaudeTurnPermissionPolicy {
+            read_only: false,
+            mode: RuntimeMode::Auto,
+            readonly_blocked_mcps: vec!["user_db_writer".into()],
+            disabled_native_mcps: vec!["disabled_srv".into()],
+            readonly_allowed_mcps: vec!["custom_ro_conn".into()],
+        };
+        assert_eq!(
+            evaluate_claude_tool_permission("Edit", &json!({}), &exec_auto),
+            ClaudePermissionDecision::Allow
+        );
+        assert_eq!(
+            evaluate_claude_tool_permission("Bash", &json!({}), &exec_auto),
+            ClaudePermissionDecision::AskUser
+        );
+        assert!(matches!(
+            evaluate_claude_tool_permission("mcp__disabled_srv__read", &json!({}), &exec_auto),
+            ClaudePermissionDecision::Deny(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persistent_claude_reuses_process_hot_switches_mode_and_hard_blocks_readonly_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dp-claude-persist-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-claude.py");
+        let log_file = dir.join("events.jsonl");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = {log_file:?}
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+log({{"event": "boot", "pid": os.getpid(), "argv": sys.argv[1:]}})
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "claude-sid-1", "model": "claude-sonnet-4-6"}}), flush=True)
+
+mode = "plan"
+turn_no = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    ty = msg.get("type")
+    if ty == "control_request":
+        rid = msg.get("request_id")
+        req = msg.get("request") or {{}}
+        if req.get("subtype") == "set_permission_mode":
+            mode = req.get("mode")
+            log({{"event": "set_permission_mode", "mode": mode, "pid": os.getpid()}})
+            print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid}}}}), flush=True)
+        continue
+    if ty == "user":
+        turn_no += 1
+        # 每轮都先请求一次 Edit 工具审批，验证只读阶段硬拒、执行阶段放行
+        ask_id = f"ask-{{turn_no}}"
+        print(json.dumps({{
+            "type": "control_request",
+            "request_id": ask_id,
+            "request": {{
+                "subtype": "can_use_tool",
+                "tool_name": "Edit",
+                "input": {{"file_path": "src/main.rs"}}
+            }}
+        }}), flush=True)
+        # 同步等待宿主回包
+        reply_line = sys.stdin.readline()
+        reply = json.loads(reply_line)
+        behavior = reply.get("response", {{}}).get("response", {{}}).get("behavior")
+        log({{"event": "tool_decision", "turn": turn_no, "mode": mode, "tool": "Edit", "behavior": behavior, "pid": os.getpid()}})
+        text = f"turn={{turn_no}} mode={{mode}} edit={{behavior}} pid={{os.getpid()}}"
+        print(json.dumps({{"type": "assistant", "message": {{"model": "claude-sonnet-4-6", "content": [{{"type": "text", "text": text}}]}}}}), flush=True)
+        print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": "claude-sid-1"}}), flush=True)
+"#,
+            ),
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&script, perm).unwrap();
+
+        let req = StreamCliRequest {
+            driver: DriverKind::ClaudeStream,
+            binary: script,
+            extra_args: vec![],
+            cwd: dir.clone(),
+            prompt: String::new(),
+            system_append: Some("sys".into()),
+            resume_session_id: None,
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some("low".into()),
+            mode: RuntimeMode::FullAccess,
+            read_only: true,
+            mcp_config_json: None,
+            disabled_mcp_servers: vec![],
+            disabled_skills: vec![],
+            extra_env: vec![],
+        };
+        let fp = compute_claude_session_fingerprint(&req, Some("sys"));
+        let sess = PersistentClaudeSession::spawn(&req, fp, Duration::from_millis(80)).unwrap();
+        let pid = sess.pid().unwrap();
+
+        // Turn 1：只读阶段（即使 FullAccess 也必须硬拦截 Edit！）
+        let ro_policy = ClaudeTurnPermissionPolicy {
+            read_only: true,
+            mode: RuntimeMode::FullAccess,
+            readonly_blocked_mcps: vec![],
+            disabled_native_mcps: vec![],
+            readonly_allowed_mcps: vec![],
+        };
+        let (_tx1, mut rx1) = oneshot::channel();
+        let mut blocked_events = Vec::new();
+        let out1 = sess
+            .run_turn("分析一下", &ro_policy, &mut rx1, |ev| {
+                if let StreamCliEvent::PermissionBlocked { tool_name, .. } = ev {
+                    blocked_events.push(tool_name);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(blocked_events, vec!["Edit"]);
+        assert_eq!(out1.session_id.as_deref(), Some("claude-sid-1"));
+        assert!(
+            out1.final_text
+                .as_deref()
+                .unwrap()
+                .contains(&format!("turn=1 mode=plan edit=deny pid={pid}")),
+            "unexpected turn1 output: {:?}",
+            out1.final_text
+        );
+        assert!(sess.is_alive());
+
+        // Turn 2：同进程热切至正式执行（set_permission_mode -> acceptEdits），Edit 放行且 PID 不变
+        let exec_policy = ClaudeTurnPermissionPolicy {
+            read_only: false,
+            mode: RuntimeMode::Auto,
+            readonly_blocked_mcps: vec![],
+            disabled_native_mcps: vec![],
+            readonly_allowed_mcps: vec![],
+        };
+        let (_tx2, mut rx2) = oneshot::channel();
+        let out2 = sess.run_turn("开始执行", &exec_policy, &mut rx2, |_| {}).await.unwrap();
+        assert!(
+            out2.final_text
+                .as_deref()
+                .unwrap()
+                .contains(&format!("turn=2 mode=acceptEdits edit=allow pid={pid}")),
+            "unexpected turn2 output: {:?}",
+            out2.final_text
+        );
+
+        // 验证仅启动了 1 个子进程，且经历了 set_permission_mode 热切
+        let logs: Vec<Value> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(logs.iter().filter(|v| v["event"] == "boot").count(), 1);
+        assert!(logs.iter().any(|v| v["event"] == "set_permission_mode" && v["mode"] == "acceptEdits"));
+
+        // 验证空闲 TTL 过期判定
+        assert!(!sess.is_expired());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(sess.is_expired());
+
+        sess.shutdown().await;
+        assert!(!sess.is_alive());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

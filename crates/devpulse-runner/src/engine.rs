@@ -367,6 +367,7 @@ struct ThreadCtx {
 enum ApprovalBackend {
     Codex,
     Acp(Arc<acp::AcpClient>),
+    Claude(stream_cli::ClaudeApprovalResponder),
 }
 
 struct PendingApproval {
@@ -498,6 +499,8 @@ pub struct Engine {
     task_exit_notify: Arc<tokio::sync::Notify>,
     models: Mutex<HashMap<String, Vec<catalog::ModelInfo>>>,
     acp_sessions: tokio::sync::Mutex<HashMap<String, Arc<AcpSessionHandle>>>,
+    claude_sessions: Arc<tokio::sync::Mutex<HashMap<String, Arc<stream_cli::PersistentClaudeSession>>>>,
+    claude_idle_timers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     upgrading_agents: Arc<Mutex<HashSet<String>>>,
     profile_cache: Arc<agents::discovery_cache::AgentProfileCache>,
 }
@@ -528,6 +531,8 @@ impl Engine {
             task_exit_notify: Arc::new(tokio::sync::Notify::new()),
             models: Mutex::new(HashMap::new()),
             acp_sessions: tokio::sync::Mutex::new(HashMap::new()),
+            claude_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            claude_idle_timers: Arc::new(Mutex::new(HashMap::new())),
             upgrading_agents: Arc::new(Mutex::new(HashSet::new())),
             profile_cache: Arc::new(agents::discovery_cache::AgentProfileCache::new()),
         });
@@ -923,6 +928,12 @@ impl Engine {
             if let Some(acp_h) = self.acp_sessions.lock().await.remove(&s.id) {
                 acp_h.client.shutdown().await;
             }
+            if let Some(timer) = lock(&self.claude_idle_timers).remove(&s.id) {
+                timer.abort();
+            }
+            if let Some(claude_h) = self.claude_sessions.lock().await.remove(&s.id) {
+                claude_h.shutdown().await;
+            }
         }
     }
 
@@ -1072,6 +1083,19 @@ impl Engine {
         };
         for h in acp_list {
             h.client.shutdown().await;
+        }
+        {
+            let mut timers = lock(&self.claude_idle_timers);
+            for (_, t) in timers.drain() {
+                t.abort();
+            }
+        }
+        let claude_list: Vec<Arc<stream_cli::PersistentClaudeSession>> = {
+            let mut map = self.claude_sessions.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for h in claude_list {
+            h.shutdown().await;
         }
         self.kb_mcp.shutdown().await;
         self.grafana.shutdown().await;
@@ -3299,7 +3323,28 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| agent_cfg.default_model.clone());
-        let prev_session_effort = lock(&self.rt).session_efforts.get(&session.id).cloned();
+        let prev_session_effort = if is_first_or_fresh {
+            None
+        } else {
+            lock(&self.rt)
+                .session_efforts
+                .get(&session.id)
+                .cloned()
+                .or_else(|| {
+                    lock(&self.store).task_detail(&task.id).ok().and_then(|d| {
+                        let sess_turn_ids: HashSet<&str> = d
+                            .turns
+                            .iter()
+                            .filter(|t| t.session_id == session.id)
+                            .map(|t| t.id.as_str())
+                            .collect();
+                        d.usage
+                            .iter()
+                            .find(|u| sess_turn_ids.contains(u.turn_id.as_str()) && u.effort.is_some())
+                            .and_then(|u| u.effort.clone())
+                    })
+                })
+        };
         let supported_efforts = self.cached_supported_efforts(&agent_cfg.id, model.as_deref());
         let effort = guardrail::resolve_turn_effort(
             input.effort.as_deref(),
@@ -3324,10 +3369,13 @@ impl Engine {
         let cwd_path = PathBuf::from(&cwd);
         let parsed_native = self.agent_profile_context(&agent_cfg.id, project_id, Some(&cwd_path), false);
         let native_mcps = parsed_native.native_mcps.clone();
+        let readonly_blocked_mcps = agents::mcp_merge::collect_readonly_blocked_native_mcps(&native_mcps);
         let mut disabled_mcp_servers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        if read_only {
-            for srv in agents::mcp_merge::collect_readonly_blocked_native_mcps(&native_mcps) {
-                disabled_mcp_servers.insert(srv);
+        // Grok 仍为单轮 CLI，保留只读禁写 MCP 参数；Claude 锁死 --disallowedTools 不随阶段变化，
+        // 未确认只读的原生 MCP 改在 can_use_tool 审批回调里按 read_only 硬拦截，保护 Anthropic tools 缓存。
+        if read_only && agent_cfg.driver != DriverKind::ClaudeStream {
+            for srv in &readonly_blocked_mcps {
+                disabled_mcp_servers.insert(srv.clone());
             }
         }
         for m in parsed_native.profile.mcps.iter().filter(|m| m.overridden && !m.effective_enabled) {
@@ -3345,6 +3393,7 @@ impl Engine {
             list.dedup();
             list
         };
+        let mut claude_readonly_allowed_mcps: Vec<String> = Vec::new();
         let mcp_config_json = if agent_cfg.driver == DriverKind::ClaudeStream {
             let existing_aliases = if fresh {
                 BTreeMap::new()
@@ -3389,16 +3438,23 @@ impl Engine {
                     tool_timeout_sec: 30,
                 });
             }
+            // P0：Claude MCP 合并与 --disallowedTools 跨阶段保持稳定（不因 read_only 切换而改写工具表）；
+            // 只读受控服务本身 readonly_enforced=true，普通写工具/未确认只读 MCP 由 can_use_tool 回调硬拦截。
             let merged = agents::mcp_merge::merge_mcp_servers(
                 &native_mcps,
                 dp_specs,
-                read_only,
+                false,
                 true,
                 &existing_aliases,
                 0,
             );
             for srv in &merged.disable_native_servers {
                 disabled_mcp_servers.insert(srv.clone());
+            }
+            for (assigned, spec) in &merged.devpulse_servers {
+                if spec.readonly_enforced {
+                    claude_readonly_allowed_mcps.push(assigned.clone());
+                }
             }
             if !merged.aliases.is_empty() {
                 lock(&self.rt)
@@ -3410,6 +3466,8 @@ impl Engine {
             None
         };
 
+        let disabled_mcp_servers_vec: Vec<String> = disabled_mcp_servers.into_iter().collect();
+        let stable_system_fp_text = self.instructions_for_agent(project_id, Some(agent_cfg), model.as_deref());
         let req = stream_cli::StreamCliRequest {
             driver: agent_cfg.driver,
             binary: bin,
@@ -3423,9 +3481,21 @@ impl Engine {
             mode: self.settings().mode,
             read_only,
             mcp_config_json,
-            disabled_mcp_servers: disabled_mcp_servers.into_iter().collect(),
+            disabled_mcp_servers: disabled_mcp_servers_vec.clone(),
             disabled_skills,
             extra_env: Vec::new(),
+        };
+        let claude_fp = if agent_cfg.driver == DriverKind::ClaudeStream {
+            Some(stream_cli::compute_claude_session_fingerprint(&req, Some(&stable_system_fp_text)))
+        } else {
+            None
+        };
+        let claude_policy = stream_cli::ClaudeTurnPermissionPolicy {
+            read_only,
+            mode: self.settings().mode,
+            readonly_blocked_mcps,
+            disabled_native_mcps: disabled_mcp_servers_vec,
+            readonly_allowed_mcps: claude_readonly_allowed_mcps,
         };
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -3458,7 +3528,7 @@ impl Engine {
             let mut peak_context: i64 = 0;
             let mut context_window: Option<i64> = None;
 
-            let outcome = stream_cli::run_turn(req, cancel_rx, |ev| match ev {
+            let mut handle_event = |ev: stream_cli::StreamCliEvent| match ev {
                 stream_cli::StreamCliEvent::SessionId(sid) => {
                     if let Ok(s) = lock(&engine.store).set_session_thread(&sess_id, &sid) {
                         engine.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
@@ -3645,8 +3715,211 @@ impl Engine {
                     }
                     engine.emit(EngineEvent::QuotaChanged);
                 }
-            })
-            .await;
+                stream_cli::StreamCliEvent::PermissionBlocked { tool_name: _, reason } => {
+                    if let Ok(Some(it)) = lock(&engine.store).append_item(
+                        &turn_id,
+                        ItemKind::Notice,
+                        None,
+                        &json!({"type": "notice", "text": reason}),
+                    ) {
+                        engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                    }
+                }
+                stream_cli::StreamCliEvent::ApprovalRequest {
+                    request_id,
+                    tool_name,
+                    input,
+                    responder,
+                } => {
+                    let approval_id = ids::new_id();
+                    let title = if tool_name.eq_ignore_ascii_case("bash") {
+                        input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(|c| format!("Bash: {c}"))
+                            .unwrap_or_else(|| tool_name.clone())
+                    } else {
+                        let target = extract_tool_target(&input);
+                        if target.is_empty() {
+                            tool_name.clone()
+                        } else {
+                            format!("{tool_name}: {target}")
+                        }
+                    };
+                    lock(&engine.rt).approvals.insert(
+                        approval_id.clone(),
+                        PendingApproval {
+                            rpc_id: json!(request_id),
+                            method: "claude/can_use_tool".into(),
+                            params: input.clone(),
+                            task_id: task_id.clone(),
+                            turn_id: turn_id.clone(),
+                            backend: ApprovalBackend::Claude(responder),
+                        },
+                    );
+                    let payload = json!({
+                        "type": "approvalRequest",
+                        "approvalId": approval_id,
+                        "method": "claude/can_use_tool",
+                        "params": {
+                            "command": title,
+                            "reason": format!("Claude 工具审批（{tool_name}）"),
+                            "raw": input,
+                        }
+                    });
+                    if let Ok(Some(it)) = lock(&engine.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
+                        engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                    }
+                    if let Ok(s) = lock(&engine.store).set_session_status(&sess_id, SessionStatus::WaitingInput) {
+                        engine.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
+                    }
+                    let _ = lock(&engine.store).set_task_status(&task_id, TaskStatus::Attention);
+                    engine.emit_task(&task_id);
+                    engine.emit(EngineEvent::Notify {
+                        task_id: task_id.clone(),
+                        title: "等待你的审批".into(),
+                        body: format!("{}：{}", stream_agent_id, title),
+                        level: "warn".into(),
+                    });
+                }
+            };
+
+            let outcome = if let Some(fp) = claude_fp {
+                // P0：Claude 双向 stream-json 长驻复用 + 10 分钟空闲保活 + set_permission_mode 热切
+                if let Some(old_timer) = lock(&engine.claude_idle_timers).remove(&sess_id) {
+                    old_timer.abort();
+                }
+                let mut cancel_rx = cancel_rx;
+                let existing = engine.claude_sessions.lock().await.get(&sess_id).cloned();
+                let mut active_sess: Option<Arc<stream_cli::PersistentClaudeSession>> = None;
+                let mut turn_res: Option<stream_cli::StreamCliOutcome> = None;
+
+                if !fresh
+                    && let Some(ref cur) = existing
+                    && cur.is_alive()
+                    && !cur.is_expired()
+                    && cur.config_fingerprint() == fp
+                {
+                    match cur
+                        .run_turn(&req.prompt, &claude_policy, &mut cancel_rx, &mut handle_event)
+                        .await
+                    {
+                        Ok(out) => {
+                            active_sess = Some(cur.clone());
+                            turn_res = Some(out);
+                        }
+                        Err(_) => {
+                            let removed = {
+                                let mut map = engine.claude_sessions.lock().await;
+                                if map.get(&sess_id).is_some_and(|c| Arc::ptr_eq(c, cur)) {
+                                    map.remove(&sess_id)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(old) = removed {
+                                old.shutdown().await;
+                            }
+                        }
+                    }
+                } else if let Some(old) = engine.claude_sessions.lock().await.remove(&sess_id) {
+                    old.shutdown().await;
+                }
+
+                let out = match turn_res {
+                    Some(o) => o,
+                    None => {
+                        let mut spawn_req = req;
+                        if !fresh
+                            && spawn_req.resume_session_id.is_none()
+                            && let Some(ref prev) = existing
+                        {
+                            spawn_req.resume_session_id = prev.session_id();
+                        }
+                        match stream_cli::PersistentClaudeSession::spawn(
+                            &spawn_req,
+                            fp,
+                            stream_cli::CLAUDE_IDLE_TTL,
+                        ) {
+                            Ok(new_sess) => {
+                                engine
+                                    .claude_sessions
+                                    .lock()
+                                    .await
+                                    .insert(sess_id.clone(), new_sess.clone());
+                                match new_sess
+                                    .run_turn(&spawn_req.prompt, &claude_policy, &mut cancel_rx, &mut handle_event)
+                                    .await
+                                {
+                                    Ok(o) => {
+                                        active_sess = Some(new_sess);
+                                        o
+                                    }
+                                    Err(e) => {
+                                        new_sess.shutdown().await;
+                                        let mut map = engine.claude_sessions.lock().await;
+                                        if map.get(&sess_id).is_some_and(|c| Arc::ptr_eq(c, &new_sess)) {
+                                            map.remove(&sess_id);
+                                        }
+                                        stream_cli::StreamCliOutcome {
+                                            session_id: spawn_req.resume_session_id,
+                                            final_text: None,
+                                            interrupted: false,
+                                            error: Some(e),
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => stream_cli::StreamCliOutcome {
+                                session_id: spawn_req.resume_session_id,
+                                final_text: None,
+                                interrupted: false,
+                                error: Some(e),
+                            },
+                        }
+                    }
+                };
+
+                if let Some(sess_ref) = active_sess {
+                    if sess_ref.is_alive() {
+                        let eng_weak = Arc::downgrade(&engine);
+                        let sid_key = sess_id.clone();
+                        let tid_key = task_id.clone();
+                        let sess_watch = sess_ref.clone();
+                        let ttl = sess_ref.idle_ttl();
+                        let timer = tokio::spawn(async move {
+                            tokio::time::sleep(ttl).await;
+                            let Some(eng) = eng_weak.upgrade() else { return };
+                            if !sess_watch.is_expired() || eng.is_task_runtime_busy(&tid_key) {
+                                return;
+                            }
+                            let removed = {
+                                let mut map = eng.claude_sessions.lock().await;
+                                if map.get(&sid_key).is_some_and(|c| Arc::ptr_eq(c, &sess_watch)) {
+                                    map.remove(&sid_key)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(s) = removed {
+                                s.shutdown().await;
+                            }
+                            lock(&eng.claude_idle_timers).remove(&sid_key);
+                        });
+                        if let Some(prev_t) = lock(&engine.claude_idle_timers).insert(sess_id.clone(), timer) {
+                            prev_t.abort();
+                        }
+                    } else {
+                        let mut map = engine.claude_sessions.lock().await;
+                        if map.get(&sess_id).is_some_and(|c| Arc::ptr_eq(c, &sess_ref)) {
+                            map.remove(&sess_id);
+                        }
+                    }
+                }
+                out
+            } else {
+                stream_cli::run_turn(req, cancel_rx, handle_event).await
+            };
 
             {
                 let mut rt = lock(&engine.rt);
@@ -4258,6 +4531,9 @@ impl Engine {
                     let result = acp::permission_response(&pending.params, "cancel");
                     let _ = client.respond(pending.rpc_id, result).await;
                 }
+                ApprovalBackend::Claude(responder) => {
+                    let _ = responder.respond(false, Some("任务已停止，审批已取消"));
+                }
             }
             if let Ok(Some(item)) = lock(&self.store).append_item(
                 &pending.turn_id,
@@ -4447,6 +4723,11 @@ impl Engine {
                     .await
                     .map_err(|e| EngineError::Invalid(e.to_string()))?;
             }
+            ApprovalBackend::Claude(responder) => {
+                let allow = matches!(decision, "accept" | "acceptForSession");
+                let reason = (!allow).then_some("用户拒绝执行该工具");
+                responder.respond(allow, reason).map_err(EngineError::Invalid)?;
+            }
         }
         if let Ok(Some(item)) = lock(&self.store).append_item(
             &pending.turn_id,
@@ -4526,6 +4807,12 @@ impl Engine {
             }
             if let Some(acp_h) = self.acp_sessions.lock().await.remove(&s.id) {
                 acp_h.client.shutdown().await;
+            }
+            if let Some(timer) = lock(&self.claude_idle_timers).remove(&s.id) {
+                timer.abort();
+            }
+            if let Some(claude_h) = self.claude_sessions.lock().await.remove(&s.id) {
+                claude_h.shutdown().await;
             }
         }
         let hard_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -6212,19 +6499,28 @@ for line in sys.stdin:
         perm.set_mode(0o755);
         std::fs::set_permissions(&acp_script, perm).unwrap();
 
-        // 2) Mock Claude Stream-JSON CLI 脚本（支持 --model / --resume）
+        // 2) Mock Claude 双向 Stream-JSON CLI 脚本（支持 --model / --resume / stream-json）
         let claude_script = dir.join("mock-claude.py");
         std::fs::write(
             &claude_script,
             r#"#!/usr/bin/env python3
 import sys, json
-_ = sys.stdin.read()
 args = sys.argv[1:]
 model = args[args.index("--model")+1] if "--model" in args else "claude-sonnet-4-6"
 print(json.dumps({"type":"system","subtype":"init","session_id":"cl-sess-1","model":model}), flush=True)
-print(json.dumps({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude ok"}}}), flush=True)
-print(json.dumps({"type":"assistant","message":{"model":model,"content":[{"type":"text","text":f"Claude reply with {model}"}]}}), flush=True)
-print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":f"Claude reply with {model}","session_id":"cl-sess-1","usage":{"input_tokens":42,"cache_read_input_tokens":8,"output_tokens":15}}), flush=True)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        rid = msg.get("request_id")
+        print(json.dumps({"type":"control_response","response":{"subtype":"success","request_id":rid}}), flush=True)
+        continue
+    if msg.get("type") == "user":
+        print(json.dumps({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude ok"}}}), flush=True)
+        print(json.dumps({"type":"assistant","message":{"model":model,"content":[{"type":"text","text":f"Claude reply with {model}"}]}}), flush=True)
+        print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":f"Claude reply with {model}","session_id":"cl-sess-1","usage":{"input_tokens":42,"cache_read_input_tokens":8,"output_tokens":15}}), flush=True)
 "#,
         )
         .unwrap();
@@ -6814,18 +7110,34 @@ for line in sys.stdin:
             &claude_script,
             format!(
                 r#"#!/usr/bin/env python3
-import sys, json
+import os, sys, json
 log_file = {log_file:?}
-prompt = sys.stdin.read()
 args = sys.argv[1:]
-with open(log_file, "a") as f:
-    f.write(json.dumps({{"args": args, "prompt": prompt}}, ensure_ascii=False) + "\n")
 model = args[args.index("--model")+1] if "--model" in args else "claude-sonnet-4-6"
+mode = args[args.index("--permission-mode")+1] if "--permission-mode" in args else "default"
+pid = os.getpid()
 print(json.dumps({{"type":"system","subtype":"init","session_id":"cl-ts-1","model":model}}), flush=True)
-# 连续 3 次单次调用（每次上下文 <= 40,000），但 result 累计 input 为 180,000（不应触发 75% 阈值）
-for ctx in [20000, 35000, 40000]:
-    print(json.dumps({{"type":"assistant","message":{{"model":model,"content":[{{"type":"text","text":"step"}}],"usage":{{"input_tokens":ctx,"cache_read_input_tokens":0,"output_tokens":50}}}}}}), flush=True)
-print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":"done","session_id":"cl-ts-1","usage":{{"input_tokens":180000,"cache_read_input_tokens":120000,"output_tokens":150}},"modelUsage":{{model:{{"contextWindow":200000}}}}}}), flush=True)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    ty = msg.get("type")
+    if ty == "control_request":
+        rid = msg.get("request_id")
+        req = msg.get("request") or {{}}
+        if req.get("subtype") == "set_permission_mode":
+            mode = req.get("mode", mode)
+        print(json.dumps({{"type":"control_response","response":{{"subtype":"success","request_id":rid}}}}), flush=True)
+        continue
+    if ty == "user":
+        prompt = msg.get("message", {{}}).get("content", "")
+        with open(log_file, "a") as f:
+            f.write(json.dumps({{"args": args, "prompt": prompt, "mode": mode, "pid": pid}}, ensure_ascii=False) + "\n")
+        # 连续 3 次单次调用（每次上下文 <= 40,000），但 result 累计 input 为 180,000（不应触发 75% 阈值）
+        for ctx in [20000, 35000, 40000]:
+            print(json.dumps({{"type":"assistant","message":{{"model":model,"content":[{{"type":"text","text":"step"}}],"usage":{{"input_tokens":ctx,"cache_read_input_tokens":0,"output_tokens":50}}}}}}), flush=True)
+        print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":"done","session_id":"cl-ts-1","usage":{{"input_tokens":180000,"cache_read_input_tokens":120000,"output_tokens":150}},"modelUsage":{{model:{{"contextWindow":200000}}}}}}), flush=True)
 "#,
                 log_file = log_file.to_string_lossy()
             ),
@@ -6942,44 +7254,43 @@ print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result"
         };
         let prompt_of = |i: usize| -> String { calls[i]["prompt"].as_str().unwrap().to_string() };
 
-        // 验证 TS-02 + INJ-01/02：第 1 轮为 Claude(Tier-A) 只读定位（Locate），系统提示不含“严禁修改任何文件”且 L0 = 0
+        // 验证 P0 + TS-02 + INJ-01/02：第 1 轮为 Claude(Tier-A) 只读定位（Locate），系统提示不含“严禁修改任何文件”且 L0 = 0；
+        // P0 锁死 --disallowedTools 不随只读阶段加入 Edit/Write/NotebookEdit（改由 can_use_tool 硬拦截）。
         let a0 = args_of(0);
         let sys_idx = a0.iter().position(|x| x == "--append-system-prompt").expect("首轮应带系统提示");
         assert!(!a0[sys_idx + 1].contains("严禁修改任何文件"), "只读说明不得写入系统提示词");
+        assert!(a0.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        assert!(a0.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]));
         assert!(a0.windows(2).any(|w| w == ["--permission-mode", "plan"]));
-        let dis0_idx = a0.iter().position(|x| x == "--disallowedTools").expect("只读轮应带 --disallowedTools");
-        let dis0_items: Vec<&str> = a0[dis0_idx + 1].split(',').collect();
-        for req_tool in ["Edit", "Write", "NotebookEdit"] {
-            assert!(dis0_items.contains(&req_tool), "只读轮应禁用 {req_tool}: {dis0_items:?}");
-        }
-        assert!(!dis0_items.contains(&"mcp__*"), "不得用 mcp__* 误杀 devpulse_kb");
+        assert!(!a0.iter().any(|x| x == "--disallowedTools"), "P0：只读轮不得把 Edit/Write 塞进 --disallowedTools 破坏缓存");
         assert!(a0.windows(2).any(|w| w == ["--effort", "low"]), "只读分析默认降推理强度为 low");
         assert!(a0.windows(2).any(|w| w == ["--model", "claude-sonnet-4-6"]), "不换小模型");
+        assert_eq!(calls[0]["mode"].as_str(), Some("plan"));
         assert!(prompt_of(0).contains("只读分析定位"));
         assert!(!prompt_of(0).contains("必读总规范"), "INJ-02：Tier-A 只读定位首轮 L0 应为 0");
 
-        // 验证 TS-02 + TS-03：第 2 轮（重启后开始执行 StandardEdit）走 --resume、不带 --append-system-prompt、无 --disallowedTools、此时注入 L0 规范、推理强度恢复 medium
+        // 验证 P0 + TS-02 + TS-03：第 2 轮（重启后开始执行 StandardEdit）走 --resume、不带 --append-system-prompt、
+        // --disallowedTools 仍为空（跨阶段一致）、且同会话锁首轮 effort=low（重启后亦保持一致）
         let a1 = args_of(1);
         assert!(a1.windows(2).any(|w| w == ["--resume", "cl-ts-1"]));
         assert!(!a1.iter().any(|x| x == "--append-system-prompt"), "续接轮不得改写系统提示词");
-        assert!(!a1.iter().any(|x| x == "--disallowedTools"), "开始执行后应解除只读工具禁用");
+        assert!(!a1.iter().any(|x| x == "--disallowedTools"), "跨阶段 --disallowedTools 保持一致");
         assert!(a1.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
-        assert!(a1.windows(2).any(|w| w == ["--effort", "medium"]), "切回执行后推理强度恢复 medium");
+        assert!(a1.windows(2).any(|w| w == ["--effort", "low"]), "P0：同会话锁首轮 effort=low 保护缓存");
+        assert_eq!(calls[1]["mode"].as_str(), Some("acceptEdits"));
         assert!(prompt_of(1).contains("已解除只读限制"));
         assert!(prompt_of(1).contains("必读总规范"), "进入执行阶段首次应注入 L0 规范");
 
-        // 验证 TS-02 + TS-03：第 3 轮后续切回只读也有只读说明与只读沙箱，且不重发已注入 L0
-        let a2 = args_of(2);
-        assert!(a2.windows(2).any(|w| w == ["--permission-mode", "plan"]));
-        let dis2_idx = a2.iter().position(|x| x == "--disallowedTools").expect("切回只读轮应带 --disallowedTools");
-        let dis2_items: Vec<&str> = a2[dis2_idx + 1].split(',').collect();
-        for req_tool in ["Edit", "Write", "NotebookEdit"] {
-            assert!(dis2_items.contains(&req_tool), "切回只读轮应禁用 {req_tool}: {dis2_items:?}");
-        }
+        // 验证 P0 长驻复用 + set_permission_mode 热切：第 3 轮在同 Engine 实例内切回只读，复用同一子进程 PID！
+        assert_eq!(calls[2]["pid"], calls[1]["pid"], "P0：第 3 轮必须复用第 2 轮的长驻 Claude 进程，不重新拉起");
+        assert_eq!(calls[2]["mode"].as_str(), Some("plan"), "P0：第 3 轮通过 set_permission_mode 热切回 plan");
         assert!(prompt_of(2).contains("只读分析定位"));
         assert!(!prompt_of(2).contains("必读总规范"), "TS-03：已注入的 L0 不得重发");
 
-        // 验证 TS-03：第 4 轮 fresh_context 重新注入 L0/L1
+        // 验证 TS-03 + fresh_context：第 4 轮 fresh_context 新开进程、重算 effort=medium 并重新注入 L0/L1
+        let a3 = args_of(3);
+        assert_ne!(calls[3]["pid"], calls[2]["pid"], "fresh_context 应新起独立进程");
+        assert!(a3.windows(2).any(|w| w == ["--effort", "medium"]), "fresh_context 重算新会话 effort");
         assert!(prompt_of(3).contains("必读总规范"), "fresh_context 应重新注入 L0");
 
         // 验证 TS-01：第 1 轮 result 累计 input 300k/180k 但单次仅 40k，calls=3、last_context=40000、不误报 75%
@@ -7009,14 +7320,22 @@ print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result"
         let dir = std::env::temp_dir().join(format!("dp-guardrail-e2e-{}", ids::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Mock Stream CLI：根据 prompt 模拟 (A) 连续同报错打转 或 (B) 只读分析 45 次工具调用
+        // Mock Stream CLI（双向 stream-json）：根据 prompt 模拟 (A) 连续同报错打转 或 (B) 只读分析 45 次工具调用
         let script = dir.join("mock-claude-guard.py");
         std::fs::write(
             &script,
             r#"#!/usr/bin/env python3
 import sys, json, time
-prompt = sys.stdin.read()
 print(json.dumps({"type":"system","subtype":"init","session_id":"cl-g-1","model":"claude-sonnet-4-6"}), flush=True)
+prompt = ""
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "user":
+        prompt = msg.get("message", {}).get("content", "")
+        break
 if "MODE_STALL" in prompt:
     for i in range(1, 10):
         tid = f"t-err-{i}"
