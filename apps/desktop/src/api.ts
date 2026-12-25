@@ -1146,6 +1146,64 @@ export interface CapsuleTask {
   goal?: string | null; last_prompt?: string | null; last_summary?: string | null;
   plan?: CapsulePlanStep[]; failure?: string | null;
 }
+export interface CapsuleHandover {
+  goal?: string | null;
+  progress?: string | null;
+  blocker_next?: string | null;
+  acceptance?: string | null;
+  repro_steps?: string | null;
+  decision_options?: string | null;
+}
+export interface CapsuleExtras {
+  ruled_out?: string | null;
+  risks?: string | null;
+}
+export interface CapsuleAttachmentRef {
+  id: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  width?: number | null;
+  height?: number | null;
+  compressed?: boolean;
+  created_at?: number;
+  expires_at?: number | null;
+}
+export interface CapsuleStoragePolicy {
+  max_file_bytes: number;
+  max_capsule_bytes: number;
+  max_capsule_files: number;
+  max_team_bytes: number;
+  retention_days: number;
+  warn_percent: number;
+  updated_at: number;
+}
+export interface CapsuleStorageOverview {
+  policy: CapsuleStoragePolicy;
+  usage: {
+    used_bytes: number;
+    cipher_bytes: number;
+    logical_bytes: number;
+    dedup_saved_bytes: number;
+    object_count: number;
+    attachment_count: number;
+    orphan_objects: number;
+    usage_percent: number;
+    warning_triggered: boolean;
+  };
+  top_capsules: {
+    capsule_id: string;
+    no: number;
+    title: string;
+    status: string;
+    project_name: string;
+    attachment_count: number;
+    total_bytes: number;
+    updated_at: number;
+  }[];
+  snapshot_inline_limit_bytes: number;
+}
 export interface CapsuleContext {
   version?: number;
   project?: CapsuleProject | null;
@@ -1154,6 +1212,9 @@ export interface CapsuleContext {
   env_evidences?: CapsuleEnvEvidence[];
   ops_summary?: CapsuleOpsSummary | null;
   patch_attachment?: CapsulePatchRef | null;
+  handover?: CapsuleHandover | null;
+  extras?: CapsuleExtras | null;
+  attachments?: CapsuleAttachmentRef[];
   result_ref?: CapsuleResultRef | null;
   summary?: string | null;
   environment?: string | null;
@@ -2204,6 +2265,10 @@ export const api = {
       patchRef,
       patchText,
     }),
+  capsuleAttachmentCacheWrite: (sha256: string, filename: string, dataB64: string) =>
+    invoke<string>("capsule_attachment_cache_write", { sha256, filename, dataB64 }),
+  capsuleAttachmentCacheRead: (sha256: string) =>
+    invoke<{ path: string; data_b64: string } | null>("capsule_attachment_cache_read", { sha256 }),
   taskReadResultPage: (taskId: string, opts?: { turnId?: string | null; startChar?: number; maxChars?: number }) =>
     invoke<TaskResultPage>("task_read_result_page", {
       taskId,

@@ -1,5 +1,8 @@
 import { useState } from "react";
-import { api, errText, timeAgo, type CapsuleContext, type ProjectView, type TaskResultPage, type VerifiedPatchPreview } from "../api";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { api, errText, timeAgo, type CapsuleAttachmentRef, type CapsuleContext, type ProjectView, type TaskResultPage, type VerifiedPatchPreview } from "../api";
+import { downloadAndCacheCapsuleAttachment, formatBytesHuman, isImageAttachment } from "../capsuleAttachments";
+import type { CapsuleCategory } from "../capsuleCategory";
 import { toast, toastError } from "../store";
 import { DiffView } from "./DiffView";
 import { Icon } from "./Icon";
@@ -33,8 +36,9 @@ export function CapsuleMetaPills({ context, projectRemote }: { context?: Capsule
   const diff = context?.diff;
   const task = context?.task;
   const hasPatch = !!context?.patch_attachment;
+  const attCount = context?.attachments?.length ?? 0;
 
-  if (!projName && !branch && !head && !envName && !totalFiles && !task && !hasPatch) return null;
+  if (!projName && !branch && !head && !envName && !totalFiles && !task && !hasPatch && attCount === 0) return null;
 
   return (
     <div className="cap-pills">
@@ -67,6 +71,7 @@ export function CapsuleMetaPills({ context, projectRemote }: { context?: Capsule
         </span>
       )}
       {hasPatch && <span className="cap-pill warn">附限时 Patch</span>}
+      {attCount > 0 && <span className="cap-pill"><Icon name="clip" size={12} />{attCount} 个加密附件</span>}
       {task && (task.turns ?? 0) > 0 && <span className="cap-pill"><Icon name="spark" size={12} />{task.turns} 轮对话</span>}
     </div>
   );
@@ -75,6 +80,8 @@ export function CapsuleMetaPills({ context, projectRemote }: { context?: Capsule
 /** 胶囊详情与发送预览共用的结构化现场卡片（v2 指针 + 免仓运维摘要 + 按需 Patch 预览 + v1 兼容）。 */
 export function CapsuleContextCard({
   context,
+  category,
+  showEmptyHandover = false,
   projectRemote,
   localProject,
   onBindProject,
@@ -85,6 +92,9 @@ export function CapsuleContextCard({
   onPatchChanged,
 }: {
   context?: CapsuleContext | null;
+  category?: CapsuleCategory | null;
+  /** 详情页为 true：第二层四字段即使留空也显式展示「发起方未写」 */
+  showEmptyHandover?: boolean;
   projectRemote?: string | null;
   localProject?: ProjectView | null;
   onBindProject?: () => void;
@@ -96,6 +106,10 @@ export function CapsuleContextCard({
 }) {
   const [showAllFiles, setShowAllFiles] = useState(false);
   const [showLegacyDiff, setShowLegacyDiff] = useState(false);
+  const [attState, setAttState] = useState<
+    Record<string, { loading?: boolean; dataUrl?: string; localPath?: string | null; fromCache?: boolean; error?: string }>
+  >({});
+  const [deletingAttId, setDeletingAttId] = useState<string | null>(null);
   const [patchState, setPatchState] = useState<{
     loading: boolean;
     text: string | null;
@@ -112,14 +126,21 @@ export function CapsuleContextCard({
   const conclusion = context?.conclusion ?? null;
   const ops = context?.ops_summary ?? null;
   const patchRef = context?.patch_attachment ?? null;
+  const handover = context?.handover ?? null;
+  const extras = context?.extras ?? null;
+  const attachments = context?.attachments ?? [];
   const resultRef = context?.result_ref ?? null;
   const git = context?.git ?? null;
   const diff = context?.diff ?? null;
   const task = context?.task ?? null;
   const hasAny = !!(
+    showEmptyHandover ||
     context?.project ||
     remote ||
     conclusion ||
+    handover ||
+    extras ||
+    attachments.length > 0 ||
     pointers.length > 0 ||
     envs.length > 0 ||
     ops ||
@@ -131,6 +152,52 @@ export function CapsuleContextCard({
   );
 
   if (!hasAny) return null;
+
+  const loadAttachment = async (att: CapsuleAttachmentRef) => {
+    if (!capsuleId) return;
+    setAttState((prev) => ({ ...prev, [att.id]: { ...prev[att.id], loading: true, error: undefined } }));
+    try {
+      const res = await downloadAndCacheCapsuleAttachment(capsuleId, att, spaceId ?? null);
+      setAttState((prev) => ({
+        ...prev,
+        [att.id]: { loading: false, dataUrl: res.dataUrl, localPath: res.localPath, fromCache: res.fromCache },
+      }));
+      if (!isImageAttachment(att.mime_type, att.filename) && res.localPath) {
+        toast(res.fromCache ? "已命中本地缓存" : "已解密并缓存到本地", res.localPath, "success");
+      }
+    } catch (e) {
+      setAttState((prev) => ({ ...prev, [att.id]: { loading: false, error: errText(e) } }));
+    }
+  };
+
+  const removeAttachment = async (att: CapsuleAttachmentRef) => {
+    if (!capsuleId || deletingAttId) return;
+    setDeletingAttId(att.id);
+    try {
+      await api.hub("DELETE", `/api/capsules/${capsuleId}/attachments/${att.id}`, undefined, spaceId ?? null);
+      toast("已删除加密附件", att.filename, "success");
+      onPatchChanged?.();
+    } catch (e) {
+      toastError(e, "删除附件失败");
+    } finally {
+      setDeletingAttId(null);
+    }
+  };
+
+  const handoverRows: { key: string; label: string; value: string | null | undefined }[] = [
+    { key: "goal", label: "目标", value: handover?.goal },
+    { key: "progress", label: "进展", value: handover?.progress },
+    { key: "blocker_next", label: "卡点与下一步", value: handover?.blocker_next },
+    { key: "acceptance", label: "验收标准", value: handover?.acceptance },
+    ...(category === "bug" || handover?.repro_steps
+      ? [{ key: "repro_steps", label: "复现步骤（缺陷）", value: handover?.repro_steps }]
+      : []),
+    ...(category === "decision" || handover?.decision_options
+      ? [{ key: "decision_options", label: "选项与结论（决策）", value: handover?.decision_options }]
+      : []),
+  ];
+  const showHandoverSec = showEmptyHandover || handoverRows.some((r) => !!r.value?.trim());
+  const showExtrasSec = !!(extras?.ruled_out?.trim() || extras?.risks?.trim() || attachments.length > 0);
 
   const loadPatchOnDemand = async () => {
     if (!capsuleId || !patchRef || patchState.loading) return;
@@ -182,6 +249,119 @@ export function CapsuleContextCard({
 
   return (
     <div className={"cap-ctx" + (compact ? " compact" : "")}>
+      {/* 第二层：结构化交接四字段（目标/进展/卡点下一步/验收 + 类别专项），留空显式标注「发起方未写」 */}
+      {showHandoverSec && (
+        <div className="cap-sec" data-testid="capsule-layer2-handover">
+          <div className="cap-sec-h">
+            <Icon name="list" size={14} />
+            <b>结构化交接（第二层）</b>
+            <span className="muted small">四字段与类别专项</span>
+          </div>
+          <div className="cap-handover-grid">
+            {handoverRows.map((row) => {
+              const val = row.value?.trim();
+              return (
+                <div key={row.key} className={"cap-handover-item" + (val ? "" : " missing")}>
+                  <div className="cap-handover-k">{row.label}</div>
+                  {val ? (
+                    <div className="cap-handover-v">{val}</div>
+                  ) : (
+                    <div className="cap-handover-empty" data-testid={`handover-empty-${row.key}`}>
+                      发起方未写
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 第三层：已排除方案、风险提示与 Hub 加密附件（按需解密本地缓存） */}
+      {showExtrasSec && (
+        <div className="cap-sec" data-testid="capsule-layer3-extras">
+          <div className="cap-sec-h">
+            <Icon name="shield" size={14} />
+            <b>深化信息与加密附件（第三层）</b>
+            {attachments.length > 0 && <span className="muted small">{attachments.length} 个 Hub 加密对象</span>}
+          </div>
+          {extras?.ruled_out?.trim() && (
+            <div className="cap-kv">
+              <span>已排除方案</span>
+              <div className="small cap-pre-wrap">{extras.ruled_out}</div>
+            </div>
+          )}
+          {extras?.risks?.trim() && (
+            <div className="cap-kv">
+              <span>风险提示</span>
+              <div className="small cap-pre-wrap cap-risk-text">{extras.risks}</div>
+            </div>
+          )}
+          {attachments.length > 0 && (
+            <div className="cap-att-list" data-testid="capsule-attachments-list">
+              {attachments.map((att) => {
+                const st = attState[att.id];
+                const isImg = isImageAttachment(att.mime_type, att.filename);
+                return (
+                  <div key={att.id} className="cap-att-card">
+                    <div className="cap-att-row">
+                      <Icon name={isImg ? "image" : "clip"} size={14} />
+                      <div className="cap-att-info">
+                        <div className="cap-att-name" title={att.filename}>{att.filename}</div>
+                        <div className="muted small mono">
+                          {formatBytesHuman(att.size_bytes)} · {att.mime_type}
+                          {att.width && att.height ? ` · ${att.width}×${att.height}` : ""}
+                          {att.compressed ? " · 已压缩" : ""}
+                          {" · "}sha256:{shortHash(att.sha256)}
+                          {st?.fromCache ? " · 本地缓存" : ""}
+                        </div>
+                      </div>
+                      <div className="row-flex" style={{ margin: 0, gap: 4 }}>
+                        {!compact && capsuleId && (
+                          <button
+                            type="button"
+                            className="btn small"
+                            disabled={st?.loading}
+                            onClick={() => loadAttachment(att)}
+                          >
+                            {st?.loading ? "解密中…" : st?.dataUrl ? "刷新缓存" : isImg ? "解密预览" : "下载到本地缓存"}
+                          </button>
+                        )}
+                        {st?.localPath && (
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() => openPath(st.localPath!).catch(toastError)}
+                          >
+                            打开文件
+                          </button>
+                        )}
+                        {!compact && capsuleId && canRevokePatch && (
+                          <button
+                            type="button"
+                            className="btn small danger"
+                            disabled={deletingAttId === att.id}
+                            onClick={() => removeAttachment(att)}
+                          >
+                            {deletingAttId === att.id ? "删除中…" : "删除"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {st?.error && <div className="err-card" style={{ marginTop: 6 }}><Icon name="alert" /><span>{st.error}</span></div>}
+                    {isImg && st?.dataUrl && (
+                      <div className="cap-att-preview">
+                        <img src={st.dataUrl} alt={att.filename} />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 1. 短结论与验收要点 */}
       {(conclusion || resultRef) && (
         <div className="cap-sec">

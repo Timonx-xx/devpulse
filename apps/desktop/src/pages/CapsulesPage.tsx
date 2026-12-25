@@ -11,11 +11,19 @@ import {
   timeAgo,
   type CapsuleContext,
   type CapsuleItem,
+  type CapsuleStoragePolicy,
   type HubProject,
   type ProjectView,
   type TaskDetail,
   type UnpushedPatchPreview,
 } from "../api";
+import {
+  DEFAULT_STORAGE_POLICY,
+  downloadAndCacheCapsuleAttachment,
+  formatBytesHuman,
+  prepareCapsuleAttachment,
+  type PendingCapsuleAttachment,
+} from "../capsuleAttachments";
 import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard";
 import { Dialog } from "../components/Dialog";
@@ -889,6 +897,21 @@ function NewCapsuleDialog({
   const [titleTouched, setTitleTouched] = useState(!!draft.title.trim());
   const title = composeCapsuleTitle(category, content);
   const [body, setBody] = useState(draft.body);
+  // 第二层：结构化交接四字段（均可留空）与类别专项
+  const [goal, setGoal] = useState("");
+  const [progress, setProgress] = useState("");
+  const [blockerNext, setBlockerNext] = useState("");
+  const [acceptance, setAcceptance] = useState("");
+  const [reproSteps, setReproSteps] = useState("");
+  const [decisionOptions, setDecisionOptions] = useState("");
+  // 第三层：可选深化字段与加密附件
+  const [layer3Open, setLayer3Open] = useState(false);
+  const [ruledOut, setRuledOut] = useState("");
+  const [risks, setRisks] = useState("");
+  const [compressImages, setCompressImages] = useState(true);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingCapsuleAttachment[]>([]);
+  const [attErr, setAttErr] = useState<string | null>(null);
+  const [storagePolicy, setStoragePolicy] = useState<CapsuleStoragePolicy>(DEFAULT_STORAGE_POLICY);
   const [context, setContext] = useState<CapsuleContext | null>(draft.preloaded_context ?? null);
   const [collecting, setCollecting] = useState(false);
   const [collectErr, setCollectErr] = useState<string | null>(null);
@@ -968,7 +991,65 @@ function NewCapsuleDialog({
     setPatchErr(null);
   }, [source]);
 
-  const effectiveContext = context;
+  useEffect(() => {
+    if (!connected || !spaceId) return;
+    api
+      .hub("GET", "/api/capsule-storage/policy", undefined, spaceId)
+      .then((res) => {
+        if (res?.policy) setStoragePolicy(res.policy);
+      })
+      .catch(() => {});
+  }, [connected, spaceId]);
+
+  const effectiveContext = useMemo<CapsuleContext | null>(() => {
+    const handoverObj = {
+      goal: goal.trim() || undefined,
+      progress: progress.trim() || undefined,
+      blocker_next: blockerNext.trim() || undefined,
+      acceptance: acceptance.trim() || undefined,
+      repro_steps: category === "bug" && reproSteps.trim() ? reproSteps.trim() : undefined,
+      decision_options: category === "decision" && decisionOptions.trim() ? decisionOptions.trim() : undefined,
+    };
+    const hasHandover = Object.values(handoverObj).some(Boolean);
+    const extrasObj = {
+      ruled_out: ruledOut.trim() || undefined,
+      risks: risks.trim() || undefined,
+    };
+    const hasExtras = Object.values(extrasObj).some(Boolean);
+    if (!context && !hasHandover && !hasExtras) return null;
+    return {
+      version: context?.version ?? 2,
+      ...(context ?? {}),
+      ...(hasHandover ? { handover: handoverObj } : {}),
+      ...(hasExtras ? { extras: extrasObj } : {}),
+    };
+  }, [context, goal, progress, blockerNext, acceptance, reproSteps, decisionOptions, category, ruledOut, risks]);
+
+  const handlePickAttachments = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setAttErr(null);
+    let count = pendingAttachments.length;
+    let totalBytes = pendingAttachments.reduce((s, a) => s + a.sizeBytes, 0);
+    const added: PendingCapsuleAttachment[] = [];
+    const errors: string[] = [];
+    for (const file of Array.from(files)) {
+      const res = await prepareCapsuleAttachment(file, {
+        compressImages,
+        policy: storagePolicy,
+        existingCount: count,
+        existingBytes: totalBytes,
+      });
+      if (res.error) {
+        errors.push(res.error);
+      } else if (res.item) {
+        added.push(res.item);
+        count += 1;
+        totalBytes += res.item.sizeBytes;
+      }
+    }
+    if (added.length > 0) setPendingAttachments((prev) => [...prev, ...added]);
+    if (errors.length > 0) setAttErr(errors.join("；"));
+  };
   const chosenHubProj = useMemo(() => hubProjects.find((p) => p.id === hubProjectId) ?? null, [hubProjects, hubProjectId]);
   const unpushedStatus = useMemo(() => {
     const ptr = effectiveContext?.code_pointers?.[0];
@@ -1083,6 +1164,37 @@ function NewCapsuleDialog({
           );
         } catch (pe) {
           toast("胶囊已发送，但未推送 Patch 附件上传失败", errText(pe), "warn");
+        }
+      }
+
+      if (createdId && pendingAttachments.length > 0) {
+        let dedupCount = 0;
+        const failedAtts: string[] = [];
+        for (const att of pendingAttachments) {
+          try {
+            const up = await api.hub(
+              "POST",
+              `/api/capsules/${createdId}/attachments`,
+              {
+                filename: att.filename,
+                mime_type: att.mimeType,
+                data_b64: att.dataB64,
+                sha256: att.sha256 || undefined,
+                width: att.width,
+                height: att.height,
+                compressed: att.compressed,
+              },
+              spaceId,
+            );
+            if (up?.deduplicated) dedupCount += 1;
+          } catch (ae) {
+            failedAtts.push(`${att.filename}（${errText(ae)}）`);
+          }
+        }
+        if (failedAtts.length > 0) {
+          toast("部分加密附件上传失败", failedAtts.join("；"), "warn");
+        } else if (dedupCount > 0) {
+          toast("加密附件已上传", `共 ${pendingAttachments.length} 个（其中 ${dedupCount} 个命中内容哈希去重）`, "info");
         }
       }
 
@@ -1227,10 +1339,147 @@ function NewCapsuleDialog({
         </label>
       </div>
       {title && <div className="small muted">标题：{title}</div>}
+
+      {/* 第二层：结构化交接四字段（均可留空，留空在详情页显式标注「发起方未写」）与类别专项 */}
+      <div className="cap-tier-box" data-testid="capsule-create-layer2">
+        <div className="cap-tier-h">
+          <b>第二层 · 结构化交接（四字段均可留空）</b>
+          <span className="muted small">留空项将在详情页显式标注「发起方未写」</span>
+        </div>
+        <div className="cap-tier-grid">
+          <label className="field">
+            目标
+            <textarea className="input" rows={2} value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="要解决什么问题 / 达成什么目标（可留空）" />
+          </label>
+          <label className="field">
+            进展
+            <textarea className="input" rows={2} value={progress} onChange={(e) => setProgress(e.target.value)} placeholder="目前已经做到哪一步（可留空）" />
+          </label>
+          <label className="field">
+            卡点与下一步
+            <textarea className="input" rows={2} value={blockerNext} onChange={(e) => setBlockerNext(e.target.value)} placeholder="卡在哪里、接手人第一步建议做什么（可留空）" />
+          </label>
+          <label className="field">
+            验收标准
+            <textarea className="input" rows={2} value={acceptance} onChange={(e) => setAcceptance(e.target.value)} placeholder="怎么判断已经完成（可留空）" />
+          </label>
+        </div>
+        {category === "bug" && (
+          <label className="field" data-testid="capsule-bug-repro-field">
+            复现步骤（缺陷类别专项）
+            <textarea className="input" rows={2} value={reproSteps} onChange={(e) => setReproSteps(e.target.value)} placeholder="1. 操作步骤 2. 实际现象 3. 期望现象（可留空）" />
+          </label>
+        )}
+        {category === "decision" && (
+          <label className="field" data-testid="capsule-decision-options-field">
+            选项与结论（决策类别专项）
+            <textarea className="input" rows={2} value={decisionOptions} onChange={(e) => setDecisionOptions(e.target.value)} placeholder="列出候选方案、权衡依据与当前结论（可留空）" />
+          </label>
+        )}
+      </div>
+
       <label className="field">
-        交接说明
-        <textarea className="input" rows={3} value={body} onChange={(e) => setBody(e.target.value)} placeholder="说明下一步、验收标准或注意事项" />
+        自由补充说明（可选）
+        <textarea className="input" rows={2} value={body} onChange={(e) => setBody(e.target.value)} placeholder="保留自由文本区：补充背景、链接或临时备注" />
       </label>
+
+      {/* 第三层：可选深化信息（已排除方案 / 风险提示 / Hub 加密附件与图片） */}
+      <div className="cap-tier-box" data-testid="capsule-create-layer3">
+        <button
+          type="button"
+          className="cap-tier-toggle"
+          aria-expanded={layer3Open}
+          onClick={() => setLayer3Open((v) => !v)}
+        >
+          <Icon name="chevron" size={12} className={"chev" + (layer3Open ? " open" : "")} />
+          <b>第三层 · 可选深化与加密附件</b>
+          <span className="muted small">
+            已排除方案 / 风险提示 / 图片与文档附件
+            {pendingAttachments.length > 0 ? `（已选 ${pendingAttachments.length} 个）` : ""}
+          </span>
+        </button>
+        {layer3Open && (
+          <div className="cap-tier-body">
+            <div className="cap-tier-grid">
+              <label className="field">
+                已排除方案
+                <textarea className="input" rows={2} value={ruledOut} onChange={(e) => setRuledOut(e.target.value)} placeholder="已经试过且行不通的思路，避免接手人重复踩坑" />
+              </label>
+              <label className="field">
+                风险提示
+                <textarea className="input" rows={2} value={risks} onChange={(e) => setRisks(e.target.value)} placeholder="影响范围、兼容性风险或回滚注意事项" />
+              </label>
+            </div>
+            {targetMode === "team" && (
+              <div className="cap-att-uploader">
+                <div className="row-flex" style={{ margin: "4px 0 6px", flexWrap: "wrap", gap: 8 }}>
+                  <label className="btn small" style={{ cursor: "pointer" }}>
+                    <Icon name="clip" size={13} />选择图片 / 附件
+                    <input
+                      type="file"
+                      multiple
+                      accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.txt,.md,.json,.log,.csv,.yaml,.yml,.toml,.zip"
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        void handlePickAttachments(e.target.files);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                  <label className="chip small">
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={compressImages}
+                      onChange={(e) => setCompressImages(e.target.checked)}
+                    />{" "}
+                    开启图片压缩（省配额）
+                  </label>
+                  <span className="muted small">
+                    Hub 加密对象区存储（去重 · 保留 {storagePolicy.retention_days} 天 · 单文件 ≤ {formatBytesHuman(storagePolicy.max_file_bytes)} · 单胶囊 ≤ {formatBytesHuman(storagePolicy.max_capsule_bytes)} / {storagePolicy.max_capsule_files} 个）
+                  </span>
+                </div>
+                {attErr && (
+                  <div className="banner warn small" role="alert">
+                    <Icon name="alert" size={14} />
+                    <span className="banner-t">{attErr}</span>
+                  </div>
+                )}
+                {pendingAttachments.length > 0 && (
+                  <div className="cap-att-list">
+                    {pendingAttachments.map((att) => (
+                      <div key={att.localId} className="cap-att-card">
+                        <div className="cap-att-row">
+                          {att.previewUrl ? (
+                            <img src={att.previewUrl} alt={att.filename} className="cap-att-thumb" />
+                          ) : (
+                            <Icon name="clip" size={14} />
+                          )}
+                          <div className="cap-att-info">
+                            <div className="cap-att-name">{att.filename}</div>
+                            <div className="muted small mono">
+                              {formatBytesHuman(att.sizeBytes)}
+                              {att.compressed ? `（原 ${formatBytesHuman(att.originalBytes)} 已压缩）` : ""}
+                              {att.sha256 ? ` · sha256:${att.sha256.slice(0, 8)}` : ""}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn small ghost danger"
+                            onClick={() => setPendingAttachments((prev) => prev.filter((x) => x.localId !== att.localId))}
+                          >
+                            移除
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {collecting && <div className="cap-loading"><span className="spin" />正在整理项目改动和任务进度…</div>}
       {collectErr && <div className="banner warn"><Icon name="alert" />现场采集失败：{collectErr}</div>}
@@ -2013,6 +2262,11 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       const res = await api.hub("POST", `/api/capsules/${id}/claim`, {}, spaceId);
       const wb = res?.writeback;
       const unboundAssignee = wb?.attempted && wb?.ok && wb?.assignee_skipped === "unbound";
+      // 领取时后台预拉该胶囊加密附件到本地缓存（校验 SHA-256），不阻塞跳转
+      const capAtts = (res?.capsule?.context?.attachments ?? c.context?.attachments ?? []) as import("../api").CapsuleAttachmentRef[];
+      if (capAtts.length > 0) {
+        void Promise.allSettled(capAtts.map((a) => downloadAndCacheCapsuleAttachment(id, a, spaceId)));
+      }
       toast(
         `已认领 #H-${c.no}`,
         unboundAssignee
@@ -2154,6 +2408,8 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
 
       <CapsuleContextCard
         context={c.context}
+        category={capsuleCategoryOf(c)}
+        showEmptyHandover
         projectRemote={c.project_remote}
         localProject={targetProject}
         onBindProject={canRestore ? bindLocalProject : undefined}

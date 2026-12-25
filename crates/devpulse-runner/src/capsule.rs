@@ -273,7 +273,7 @@ pub fn collect_task_context(seed: TaskCollectSeed) -> CapsuleContext {
         git: git_ctx,
         diff: diff_ctx,
         task: Some(seed.task),
-        legacy_extra: Default::default(),
+        ..Default::default()
     };
     let _ = ctx.normalize_for_v2_write();
     ctx
@@ -302,7 +302,7 @@ pub fn collect_project_context(seed: ProjectCollectSeed) -> CapsuleContext {
         git: git_ctx,
         diff: diff_ctx,
         task: None,
-        legacy_extra: Default::default(),
+        ..Default::default()
     };
     let _ = ctx.normalize_for_v2_write();
     ctx

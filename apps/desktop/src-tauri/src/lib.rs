@@ -3081,6 +3081,79 @@ async fn capsule_verify_patch_preview(
     .map_err(err)?
 }
 
+#[derive(Serialize)]
+struct CachedCapsuleAttachment {
+    path: String,
+    data_b64: String,
+}
+
+#[tauri::command]
+fn capsule_attachment_cache_write(
+    st: State<'_, AppState>,
+    sha256: String,
+    filename: String,
+    data_b64: String,
+) -> CmdResult<String> {
+    let clean_sha = sha256.trim().to_ascii_lowercase();
+    if !devpulse_core::capsule::is_valid_sha256(&clean_sha) {
+        return Err("无效的附件内容哈希".into());
+    }
+    let safe_name = devpulse_core::capsule::sanitize_attachment_filename(&filename)
+        .unwrap_or_else(|| "attachment.bin".into());
+    let bytes = devpulse_core::crypto::b64_decode(data_b64.trim())
+        .map_err(|_| "附件数据 Base64 无效".to_string())?;
+    let actual_sha = devpulse_core::crypto::sha256_hex(&bytes);
+    if actual_sha != clean_sha {
+        return Err("附件本地缓存校验失败：内容哈希不匹配".into());
+    }
+    let bucket = &clean_sha[..2];
+    let dir = st.default_data_dir.join("capsule-cache").join(bucket);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建本地附件缓存目录失败：{e}"))?;
+    let dest = dir.join(format!("{clean_sha}_{safe_name}"));
+    let tmp = dir.join(format!(".{clean_sha}.tmp"));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("写入本地附件缓存失败：{e}"))?;
+    std::fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存本地附件缓存失败：{e}")
+    })?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn capsule_attachment_cache_read(
+    st: State<'_, AppState>,
+    sha256: String,
+) -> CmdResult<Option<CachedCapsuleAttachment>> {
+    let clean_sha = sha256.trim().to_ascii_lowercase();
+    if !devpulse_core::capsule::is_valid_sha256(&clean_sha) {
+        return Ok(None);
+    }
+    let dir = st.default_data_dir.join("capsule-cache").join(&clean_sha[..2]);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(None);
+    };
+    let prefix = format!("{clean_sha}_");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(bytes) = std::fs::read(&path) {
+            let actual_sha = devpulse_core::crypto::sha256_hex(&bytes);
+            if actual_sha == clean_sha {
+                return Ok(Some(CachedCapsuleAttachment {
+                    path: path.to_string_lossy().into_owned(),
+                    data_b64: devpulse_core::crypto::b64_encode(&bytes),
+                }));
+            }
+            // 本地缓存损坏时自动清理，触发重新拉取
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(None)
+}
+
 /// P4：任务所有者按需分页读取本机完整任务结果原文（避免回写胶囊复制全文）。
 #[tauri::command]
 fn task_read_result_page(
@@ -3548,6 +3621,8 @@ pub fn run() {
             capsule_prepare_restore,
             capsule_prepare_unpushed_patch,
             capsule_verify_patch_preview,
+            capsule_attachment_cache_write,
+            capsule_attachment_cache_read,
             task_read_result_page,
             sync::sync_status,
             sync::sync_configure,

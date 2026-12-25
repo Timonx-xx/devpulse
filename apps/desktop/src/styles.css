@@ -482,6 +482,45 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .hl-card-quote { font-size: 13px; line-height: 19px; color: var(--l1); padding-left: 8px; border-left: 2px solid rgba(217, 119, 6, .55); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere; }
 :root[data-theme="dark"] .hl-card-quote { border-left-color: rgba(245, 180, 40, .62); }
 .hl-card-acts { display: flex; align-items: center; justify-content: flex-end; gap: 4px; padding: 4px 8px 6px; border-top: 1px solid var(--sep); }
+
+/* ---------- 胶囊分层表单、加密附件与管理员存储治理面板 ---------- */
+.cap-tier-box { margin: 10px 0; padding: 11px 13px; border: 1px solid var(--stroke); border-radius: var(--r-lg); background: var(--win2); }
+.cap-tier-h { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.cap-tier-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.cap-tier-grid > .field { margin: 0; }
+@media (max-width: 720px) { .cap-tier-grid { grid-template-columns: minmax(0, 1fr); } }
+.cap-tier-toggle { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0; border: 0; background: none; text-align: left; color: var(--l1); }
+.cap-tier-toggle .chev.open { transform: rotate(90deg); }
+.cap-tier-body { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+
+.cap-handover-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
+@media (max-width: 720px) { .cap-handover-grid { grid-template-columns: minmax(0, 1fr); } }
+.cap-handover-item { padding: 8px 10px; border-radius: var(--r-md); background: var(--fill); border: 1px solid var(--sep); display: flex; flex-direction: column; gap: 3px; }
+.cap-handover-item.missing { background: transparent; border-style: dashed; }
+.cap-handover-k { font-size: 11.5px; font-weight: 600; color: var(--l2); }
+.cap-handover-v { font-size: 12.5px; line-height: 18px; color: var(--l1); white-space: pre-wrap; overflow-wrap: anywhere; }
+.cap-handover-empty { font-size: 12px; color: var(--l3); font-style: italic; }
+.cap-pre-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.cap-risk-text { color: var(--warn); }
+
+.cap-att-list { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.cap-att-card { padding: 8px 10px; border: 1px solid var(--stroke); border-radius: var(--r-md); background: var(--raised); }
+.cap-att-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.cap-att-info { flex: 1; min-width: 0; }
+.cap-att-name { font-size: 12.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cap-att-thumb { width: 34px; height: 34px; object-fit: cover; border-radius: 6px; border: 1px solid var(--stroke); flex: none; }
+.cap-att-preview { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--sep); }
+.cap-att-preview img { max-width: 100%; max-height: 360px; border-radius: var(--r-md); border: 1px solid var(--stroke); display: block; }
+
+.storage-bar { height: 10px; border-radius: 999px; background: var(--fill2); overflow: hidden; margin: 8px 0 6px; }
+.storage-bar-fill { height: 100%; background: var(--accent); transition: width .2s var(--ease); }
+.storage-bar-fill.warn { background: var(--warn); }
+.storage-bar-fill.danger { background: var(--danger); }
+.storage-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 10px 0; }
+.storage-kpi { padding: 10px 12px; border-radius: var(--r-md); background: var(--fill); display: flex; flex-direction: column; gap: 2px; }
+.storage-kpi b { font-size: 15px; font-variant-numeric: tabular-nums; }
+.storage-policy-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px 12px; margin-top: 8px; }
+.storage-policy-grid > .field { margin: 0; }
 .todo-i.inProgress { color: var(--l1); } .todo-i.completed { color: var(--l3); }
 .todo-mark { flex: none; width: 16px; height: 20px; display: grid; place-items: center; color: var(--l3); } .todo-i.completed .todo-mark { color: var(--ok); } .todo-i.completed::after { background: color-mix(in srgb, var(--ok) 45%, transparent) !important; }
 .approval { border-radius: 13px; border: 1px solid var(--bubble-line); padding: 13px 16px; margin: 14px 0; background: var(--bubble); }
