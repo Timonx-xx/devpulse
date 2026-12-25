@@ -32,6 +32,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use devpulse_core::capsule_category;
 use devpulse_core::ids::{new_id, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -285,6 +286,8 @@ impl Hub {
             projects::ensure_project_migrations(conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
             patch_store::ensure_patch_migrations(conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
             feishu_sync::ensure_m3_migrations(conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
+            // 须在 M3 之后：M3 可能重建 capsules 表
+            ensure_capsule_category_column(conn).map_err(|e| format!("升级胶囊类别列失败：{e}"))?;
             feishu::ensure_feishu_intake_routing_migrations(conn).map_err(|e| format!("升级飞书群聊分流与卡片状态表失败：{e}"))?;
             requirements::ensure_requirement_migrations(conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
             kb::ensure_kb_migrations(conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
@@ -955,7 +958,7 @@ const CAPSULE_SELECT: &str = "SELECT c.id,c.no,c.from_user,
   c.title,c.body,c.project_remote,c.task_title,c.status,c.created_at,c.updated_at,
   (SELECT COUNT(*) FROM capsule_events e WHERE e.capsule_id=c.id AND e.kind='comment'),
   c.context_json,c.project_id,hp.name,
-  c.source_kind,c.source_ref,c.source_url,c.source_meta_json,c.claimed_at
+  c.source_kind,c.source_ref,c.source_url,c.source_meta_json,c.claimed_at,c.category
   FROM capsules c LEFT JOIN users fu ON fu.id=c.from_user LEFT JOIN users tu ON tu.id=c.to_user LEFT JOIN hub_projects hp ON hp.id=c.project_id";
 
 fn ensure_capsule_context_column(conn: &Connection) -> rusqlite::Result<()> {
@@ -980,6 +983,30 @@ fn ensure_capsule_expires_column(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute("ALTER TABLE capsules ADD COLUMN expires_at INTEGER", [])?;
     }
     Ok(())
+}
+
+/// 新增胶囊类别列，并按存量标题前缀回填（不改标题与更新时间）。加列与回填同一事务，只执行一次。
+fn ensure_capsule_category_column(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let has_col: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('capsules') WHERE name='category')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_col {
+        return Ok(());
+    }
+    tx.execute("ALTER TABLE capsules ADD COLUMN category TEXT", [])?;
+    let rows: Vec<(String, String)> = tx
+        .prepare("SELECT id, title FROM capsules")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, title) in rows {
+        if let Some(key) = capsule_category::from_title(&title) {
+            tx.execute("UPDATE capsules SET category=?1 WHERE id=?2", params![key, id])?;
+        }
+    }
+    tx.commit()
 }
 
 fn ensure_events_slim_columns(conn: &Connection) -> rusqlite::Result<()> {
@@ -1087,6 +1114,7 @@ fn capsule_row_mode(r: &rusqlite::Row, lite: bool, include_legacy: bool) -> rusq
         "source_url": r.get::<_, Option<String>>(19)?,
         "source_meta": source_meta_out,
         "claimed_at": r.get::<_, Option<i64>>(21)?,
+        "category": r.get::<_, Option<String>>(22)?,
     }))
 }
 
@@ -1096,10 +1124,20 @@ struct BoxQuery {
     b: Option<String>,
     #[serde(default)]
     project_id: Option<String>,
+    /// 类别键筛选；为空返回全部。
+    #[serde(default)]
+    category: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
     #[serde(default)]
     offset: Option<i64>,
+}
+
+fn parse_category(raw: Option<&str>) -> Result<Option<&'static str>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => capsule_category::parse_key(s).map(Some).ok_or_else(|| bad("未知胶囊类别")),
+        None => Ok(None),
+    }
 }
 
 async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<BoxQuery>) -> ApiResult {
@@ -1108,7 +1146,11 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
     let now = now_ms();
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0).max(0);
-    let not_expired = "(c.expires_at IS NULL OR c.expires_at > ?3)";
+    // 类别键来自固定白名单，可直接拼入
+    let category_clause = parse_category(q.category.as_deref())?
+        .map(|k| format!(" AND c.category='{k}'"))
+        .unwrap_or_default();
+    let not_expired = format!("(c.expires_at IS NULL OR c.expires_at > ?3){category_clause}");
     let access_clause = "(c.project_id IS NULL OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))";
 
     let (v, total): (Vec<Value>, i64) = if q.b.as_deref() == Some("pool") {
@@ -1180,6 +1222,9 @@ struct NewCapsule {
     #[serde(default)]
     to_user: Option<String>,
     title: String,
+    /// 类别键；为空时按标题前缀识别。不序列化空值，保持旧请求摘要不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -1258,9 +1303,14 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
         Some((key, digest))
     } else { None };
     let title = req.title.trim();
-    if title.is_empty() {
+    let category = parse_category(req.category.as_deref())?.or_else(|| capsule_category::from_title(title));
+    let composed = match category {
+        Some(key) => capsule_category::compose_title(key, title),
+        None => (!title.is_empty()).then(|| title.to_string()),
+    };
+    let Some(title) = composed.as_deref() else {
         return Err(bad("标题不能为空"));
-    }
+    };
     let to_user = req
         .to_user
         .as_deref()
@@ -1341,8 +1391,8 @@ async fn create_capsule(State(hub): State<Hub>, headers: HeaderMap, Json(req): J
     // 无关联外部单据默认 7 天 TTL（与方案一致，便于未推送 Patch 寿命上界封顶）
     let expires_at = now + 7 * 86_400_000;
     db.execute(
-        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,expires_at,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
-        params![id, no, u.id, to_user, title, req.body, &resolved_project_id, remote, task_title, context_json, initial_status, expires_at, now],
+        "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,project_remote,task_title,context_json,status,expires_at,created_at,updated_at,category) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14)",
+        params![id, no, u.id, to_user, title, req.body, &resolved_project_id, remote, task_title, context_json, initial_status, expires_at, now, category],
     )?;
     if let Some((key, digest)) = receipt {
         db.execute("INSERT INTO capsule_receipts VALUES(?1,?2,?3,?4)", params![u.id,key,digest,id])?;
@@ -2653,7 +2703,7 @@ mod tests {
         let listed = list_capsules(
             State(h.clone()),
             receiver.clone(),
-            Query(BoxQuery { b: Some("inbox".into()), project_id: None, limit: Some(10), offset: Some(0) }),
+            Query(BoxQuery { b: Some("inbox".into()), project_id: None, category: None, limit: Some(10), offset: Some(0) }),
         )
         .await
         .unwrap();
@@ -3152,6 +3202,52 @@ mod tests {
         assert_eq!(second["replayed"], true);
         assert_eq!(send("changed").await.unwrap_err().0, StatusCode::CONFLICT);
         assert_eq!(h.db().query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn capsule_category_create_filter_and_compose() {
+        let h = hub();
+        let a = seed(&h, "alice", "member");
+        seed_project(&h, "proj_cat", "cat", "类别项目", &["alice"]);
+        let send = |v: Value| create_capsule(State(h.clone()), a.clone(), Json(serde_json::from_value(v).unwrap()));
+        let c = send(json!({"project_id": "proj_cat", "category": "bug", "title": "登录白屏"})).await.unwrap();
+        assert_eq!((c["capsule"]["title"].as_str(), c["capsule"]["category"].as_str()), (Some("缺陷：登录白屏"), Some("bug")));
+        // 旧客户端只带标题前缀也能识别；无前缀保持未分类
+        let c = send(json!({"project_id": "proj_cat", "title": "运维: 扩容"})).await.unwrap();
+        assert_eq!((c["capsule"]["title"].as_str(), c["capsule"]["category"].as_str()), (Some("运维：扩容"), Some("ops")));
+        let c = send(json!({"project_id": "proj_cat", "title": "普通事项"})).await.unwrap();
+        assert!(c["capsule"]["category"].is_null());
+        assert!(send(json!({"project_id": "proj_cat", "category": "other", "title": "x"})).await.is_err());
+        assert!(send(json!({"project_id": "proj_cat", "category": "bug", "title": "缺陷："})).await.is_err());
+
+        for (b, pid) in [("pool", None), ("pool", Some("proj_cat")), ("outbox", None), ("outbox", Some("proj_cat"))] {
+            let list = |cat: Option<&str>| list_capsules(State(h.clone()), a.clone(), Query(BoxQuery {
+                b: Some(b.into()), project_id: pid.map(str::to_string), category: cat.map(str::to_string), ..Default::default()
+            }));
+            assert_eq!(list(None).await.unwrap()["total"], 3);
+            let bugs = list(Some("bug")).await.unwrap();
+            assert_eq!((bugs["total"].as_i64(), bugs["capsules"][0]["title"].as_str()), (Some(1), Some("缺陷：登录白屏")));
+            assert!(list(Some("x' OR 1=1")).await.is_err());
+        }
+    }
+
+    #[test]
+    fn capsule_category_backfills_existing_titles_once() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        for (i, t) in ["接力：重构", "【缺陷】白屏", "需求评审纪要"].iter().enumerate() {
+            db.execute("INSERT INTO capsules(id,no,from_user,title,body,created_at,updated_at) VALUES (?1,?2,'u',?3,'',7,7)", params![format!("c{i}"), i as i64, t]).unwrap();
+        }
+        ensure_capsule_category_column(&mut db).unwrap();
+        db.execute("UPDATE capsules SET category='ops' WHERE id='c0'", []).unwrap();
+        ensure_capsule_category_column(&mut db).unwrap();
+        let rows: Vec<(String, Option<String>, i64)> = db.prepare("SELECT title,category,updated_at FROM capsules ORDER BY no").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(rows, vec![
+            ("接力：重构".into(), Some("ops".into()), 7),
+            ("【缺陷】白屏".into(), Some("bug".into()), 7),
+            ("需求评审纪要".into(), None, 7),
+        ]);
     }
 
     #[tokio::test]

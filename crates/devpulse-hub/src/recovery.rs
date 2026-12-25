@@ -503,8 +503,8 @@ fn materialize_capsules(tx: &Connection, capsules: &[Value], events: &[Value]) -
             "INSERT OR REPLACE INTO capsules(
                id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
-               created_at, updated_at, project_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+               created_at, updated_at, project_id, category
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             params![
                 c["id"].as_str().unwrap_or_default(),
                 c["no"].as_i64().unwrap_or(0),
@@ -524,6 +524,11 @@ fn materialize_capsules(tx: &Connection, capsules: &[Value], events: &[Value]) -
                 c["created_at"].as_i64().unwrap_or(now),
                 c["updated_at"].as_i64().unwrap_or(now),
                 c["project_id"].as_str(),
+                // 旧版副本没有类别字段，按标题前缀补齐
+                c["category"]
+                    .as_str()
+                    .and_then(devpulse_core::capsule_category::parse_key)
+                    .or_else(|| devpulse_core::capsule_category::from_title(c["title"].as_str().unwrap_or_default())),
             ],
         )?;
         count += 1;

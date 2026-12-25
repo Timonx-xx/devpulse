@@ -1,4 +1,5 @@
 import { capsuleSource } from "../taskSource";
+import { CAPSULE_CATEGORIES, capsuleCategoryOf, categoryLabel, composeCapsuleTitle, splitCapsuleTitle, type CapsuleCategory } from "../capsuleCategory";
 import { ClaimButtons } from "../components/ClaimButtons";
 import { useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -39,6 +40,7 @@ interface LocalCapsule {
   id: string;
   no: number;
   title: string;
+  category?: CapsuleCategory | null;
   body: string;
   project_remote: string | null;
   task_title: string | null;
@@ -102,6 +104,17 @@ function buildClaimDispatchPrompt(c: CapsuleItem): string {
   return lines.join("\n");
 }
 
+function CategoryPill({ capsule }: { capsule: { title: string; category?: string | null } }) {
+  const label = categoryLabel(capsuleCategoryOf(capsule));
+  return label ? <span className="pill cap-cat">{label}</span> : null;
+}
+
+/** 列表中类别已由徽标展示，标题只显示内容。 */
+function cardTitle(c: { title: string; category?: string | null }): string {
+  const { category, content } = splitCapsuleTitle(c.title);
+  return category && category === capsuleCategoryOf(c) && content ? content : c.title;
+}
+
 let pendingDraft: CapsuleDraft | null = null;
 
 /** 从任务发起接力胶囊：直接跳到左栏一级入口「协作胶囊」并自动采集该任务的结构化现场。 */
@@ -133,7 +146,8 @@ function loadLocalCapsules(): LocalCapsule[] {
     const raw = localStorage.getItem(LOCAL_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    // 旧快照没有类别字段，按标题前缀回填
+    return Array.isArray(parsed) ? parsed.map((c: LocalCapsule) => ({ ...c, category: capsuleCategoryOf(c) })) : [];
   } catch {
     return [];
   }
@@ -277,6 +291,7 @@ export function CapsulesPage() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [projectFilter, setProjectFilter] = useState<string>("");
+  const [categoryFilter, setCategoryFilter] = useState<CapsuleCategory | "">("");
   const [contacts, setContacts] = useState<any[]>([]);
   const [localCapsules, setLocalCapsules] = useState<LocalCapsule[]>(() => loadLocalCapsules());
   const [draft, setDraft] = useState<CapsuleDraft | null>(() => {
@@ -293,6 +308,7 @@ export function CapsulesPage() {
 
   useEffect(() => {
     setProjectFilter("");
+    setCategoryFilter("");
     setOpenHubId(null);
     if (connected) setBox((cur) => (cur === "local" ? "inbox" : cur));
     else setBox("local");
@@ -301,7 +317,8 @@ export function CapsulesPage() {
   const loadHub = async (targetBox = box, targetProjectId = projectFilter) => {
     if (!connected || !spaceId || targetBox === "local") return;
     try {
-      const q = targetProjectId ? `&project_id=${encodeURIComponent(targetProjectId)}` : "";
+      const q = (targetProjectId ? `&project_id=${encodeURIComponent(targetProjectId)}` : "")
+        + (categoryFilter ? `&category=${categoryFilter}` : "");
       const [c, poolRes, u, p] = await Promise.all([
         api.hub("GET", `/api/capsules?box=${targetBox}${q}`, undefined, spaceId),
         targetBox === "pool"
@@ -310,9 +327,11 @@ export function CapsulesPage() {
         api.hub("GET", "/api/contacts", undefined, spaceId),
         api.hub("GET", "/api/projects", undefined, spaceId).catch(() => ({ projects: [] })),
       ]);
-      const list: CapsuleItem[] = c.capsules ?? [];
+      // 旧团队中心会忽略类别参数，这里再筛一次
+      const pick = (items?: CapsuleItem[]) => (items ?? []).filter((x) => !categoryFilter || capsuleCategoryOf(x) === categoryFilter);
+      const list = pick(c.capsules);
       setHubCapsules(list);
-      setPoolCount(targetBox === "pool" ? list.length : (poolRes?.capsules?.length ?? 0));
+      setPoolCount(targetBox === "pool" ? list.length : pick(poolRes?.capsules).length);
       setContacts(u.users ?? []);
       setHubProjects(p.projects ?? []);
       setError(null);
@@ -361,7 +380,7 @@ export function CapsulesPage() {
       clearTimeout(timer);
       un.then((f) => f());
     };
-  }, [connected, spaceId, box, projectFilter]);
+  }, [connected, spaceId, box, projectFilter, categoryFilter]);
 
   const addLocalCapsule = (entry: Omit<LocalCapsule, "id" | "no" | "created_at" | "updated_at">) => {
     const now = Date.now();
@@ -496,6 +515,7 @@ export function CapsulesPage() {
     return fromHistory?.project_id ?? "";
   }, [hubProjects, projectFilter, spaceId, hubCapsules]);
 
+  const shownLocal = localCapsules.filter((c) => !categoryFilter || c.category === categoryFilter);
   const activeLocal = useMemo(() => localCapsules.find((c) => c.id === openLocalId) ?? null, [localCapsules, openLocalId]);
 
   return (
@@ -552,6 +572,20 @@ export function CapsulesPage() {
           </div>
         )}
 
+        <div className="team-chips" role="group" aria-label="按类别筛选" style={{ marginBottom: 12 }}>
+          {[{ key: "" as const, label: "全部类别" }, ...CAPSULE_CATEGORIES].map((x) => (
+            <button
+              key={x.key}
+              type="button"
+              className={"team-chip" + (categoryFilter === x.key ? " on" : "")}
+              aria-pressed={categoryFilter === x.key}
+              onClick={() => setCategoryFilter(x.key)}
+            >
+              {x.label}
+            </button>
+          ))}
+        </div>
+
         {box !== "local" && connected && (
           <>
             {hubProjects.length > 0 && (
@@ -578,7 +612,9 @@ export function CapsulesPage() {
             {hubCapsules.length === 0 && (
               <div className="empty">
                 <Icon name="relay" size={26} className="empty-i" />
-                {box === "pool"
+                {categoryFilter
+                  ? `暂无「${categoryLabel(categoryFilter)}」类胶囊。`
+                  : box === "pool"
                   ? "暂无待认领事项，管理员可在团队项目中绑定飞书文档来同步需求和缺陷。"
                   : box === "inbox"
                     ? "暂无收到的协作胶囊。"
@@ -600,6 +636,7 @@ export function CapsulesPage() {
                 >
                   <div className="cap-card-top">
                     <span className="cap-no">#H-{c.no}</span>
+                    <CategoryPill capsule={c} />
                     {c.project_name && <span className="pill">{c.project_name}</span>}
                     {srcTag && <span className="pill">{srcTag}</span>}
                     {meta?.priority && <span className="pill">{meta.priority}</span>}
@@ -609,7 +646,7 @@ export function CapsulesPage() {
                         原指派：{meta.assignee_name}（未绑定）
                       </span>
                     )}
-                    <span className="cap-t">{c.title}</span>
+                    <span className="cap-t" title={c.title}>{cardTitle(c)}</span>
                     <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
                   </div>
                   <CapsuleMetaPills context={c.context} projectRemote={c.project_remote} />
@@ -684,20 +721,21 @@ export function CapsulesPage() {
               </div>
             )}
 
-            {localCapsules.length === 0 && (
+            {shownLocal.length === 0 && (
               <div className="empty">
                 <Icon name="relay" size={26} className="empty-i" />
-                暂无本机快照，保存项目或任务进度后可在这里继续。
+                {categoryFilter ? `暂无「${categoryLabel(categoryFilter)}」类快照。` : "暂无本机快照，保存项目或任务进度后可在这里继续。"}
               </div>
             )}
 
-            {localCapsules.map((c) => {
+            {shownLocal.map((c) => {
               const previewText = (c.body || c.context?.task?.last_summary || c.context?.task?.goal || "").replace(/\s+/g, " ").trim();
               return (
                 <button key={c.id} className="capsule-card" onClick={() => setOpenLocalId(c.id)}>
                   <div className="cap-card-top">
                     <span className="cap-no">#L-{c.no}</span>
-                    <span className="cap-t">{c.title}</span>
+                    <CategoryPill capsule={c} />
+                    <span className="cap-t" title={c.title}>{cardTitle(c)}</span>
                     <span className="cap-st accepted">本机快照</span>
                   </div>
                   <CapsuleMetaPills context={c.context} projectRemote={c.project_remote} />
@@ -855,8 +893,10 @@ function NewCapsuleDialog({
   }, [draft.preloaded_context, draft.source_target, localTasks, localProjects, deviceId]);
 
   const [source, setSource] = useState<string>(defaultSource);
-  const [title, setTitle] = useState(draft.title);
+  const [category, setCategory] = useState<CapsuleCategory>(() => splitCapsuleTitle(draft.title).category ?? "relay");
+  const [content, setContent] = useState(() => splitCapsuleTitle(draft.title).content);
   const [titleTouched, setTitleTouched] = useState(!!draft.title.trim());
+  const title = composeCapsuleTitle(category, content);
   const [body, setBody] = useState(draft.body);
   const [context, setContext] = useState<CapsuleContext | null>(draft.preloaded_context ?? null);
   const [collecting, setCollecting] = useState(false);
@@ -917,8 +957,8 @@ function NewCapsuleDialog({
         }
       }
       if (!titleTouched) {
-        if (ctx.task?.title) setTitle(`接力：${ctx.task.title}`);
-        else if (ctx.project?.name) setTitle(`接力：${ctx.project.name}${ctx.git?.branch ? ` (${ctx.git.branch})` : ""}`);
+        if (ctx.task?.title) setContent(ctx.task.title);
+        else if (ctx.project?.name) setContent(`${ctx.project.name}${ctx.git?.branch ? ` (${ctx.git.branch})` : ""}`);
       }
     } catch (e) {
       setContext(null);
@@ -978,19 +1018,20 @@ function NewCapsuleDialog({
   );
 
   const submit = async () => {
-    if (sending || !title.trim()) return;
+    if (sending || !title) return;
     const remote = effectiveContext?.project?.remote_url ?? draft.project_remote ?? null;
     const taskTitle = effectiveContext?.task?.title ?? draft.task_title ?? null;
 
     if (targetMode === "local") {
       onSavedLocal({
-        title: title.trim(),
+        title,
+        category,
         body,
         project_remote: remote,
         task_title: taskTitle,
         context: effectiveContext,
       });
-      toast("已保存本机快照", title.trim(), "success");
+      toast("已保存本机快照", title, "success");
       return;
     }
 
@@ -1004,7 +1045,8 @@ function NewCapsuleDialog({
     try {
       const created = await api.hub("POST", "/api/capsules", {
         to_user: toPool ? null : to,
-        title: title.trim(),
+        title,
+        category,
         body,
         project_id: hubProjectId,
         project_remote: remote,
@@ -1049,10 +1091,10 @@ function NewCapsuleDialog({
       else toast(
         toPool ? "已提交到项目待认领池" : "胶囊已发出",
         trimNotices.length > 0
-          ? `${title.trim()}（${trimNotices[0]}）`
+          ? `${title}（${trimNotices[0]}）`
           : effectiveContext
-            ? `${title.trim()}（已附代码指针与精简现场）`
-            : title.trim(),
+            ? `${title}（已附代码指针与精简现场）`
+            : title,
         "success",
       );
       onSentHub(toPool ? "pool" : "outbox");
@@ -1068,7 +1110,7 @@ function NewCapsuleDialog({
     !attachUnpushedPatch ||
     (patchConfirmed && !!patchPreview?.patch_text && patchPreview.blocked_reasons.length === 0);
   const canSubmit =
-    !!title.trim() &&
+    !!title &&
     !collecting &&
     !sending &&
     !patchLoading &&
@@ -1154,10 +1196,34 @@ function NewCapsuleDialog({
         </div>
       </div>
 
-      <label className="field">
-        标题
-        <input className="input" value={title} onChange={(e) => { setTitle(e.target.value); setTitleTouched(true); }} placeholder="例如：修复登录超时" />
-      </label>
+      <div className="cap-title-row">
+        <div className="field">
+          类别
+          <Select
+            block
+            label="胶囊类别"
+            value={category}
+            onChange={(v) => setCategory(v as CapsuleCategory)}
+            options={CAPSULE_CATEGORIES.map((c) => ({ value: c.key, label: c.label }))}
+          />
+        </div>
+        <label className="field">
+          内容
+          <input
+            className="input"
+            value={content}
+            onChange={(e) => {
+              // 粘贴带前缀的完整标题时自动切换类别
+              const parsed = splitCapsuleTitle(e.target.value);
+              if (parsed.category) setCategory(parsed.category);
+              setContent(parsed.category ? parsed.content : e.target.value);
+              setTitleTouched(true);
+            }}
+            placeholder="例如：修复登录超时"
+          />
+        </label>
+      </div>
+      {title && <div className="small muted">标题：{title}</div>}
       <label className="field">
         交接说明
         <textarea className="input" rows={3} value={body} onChange={(e) => setBody(e.target.value)} placeholder="说明下一步、验收标准或注意事项" />
@@ -1428,6 +1494,7 @@ function LocalCapsuleView({
   return (
     <Dialog title={`#L-${c.no} ${c.title}`} onClose={onClose} wide>
       <div className="cap-detail-meta">
+        <CategoryPill capsule={c} />
         <span className="cap-st accepted">本机快照</span>
         <span className="muted small">保存于 {new Date(c.created_at).toLocaleString()}</span>
         <div className="spacer" />
@@ -1667,6 +1734,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
     <Dialog title={`#H-${c.no} ${c.title}`} onClose={onClose} wide>
       <div className="cap-detail-meta">
         <span><b>{c.from_name}</b> → <b>{c.to_name ?? "待认领池"}</b></span>
+        <CategoryPill capsule={c} />
         {c.project_name && <span className="pill">{c.project_name}</span>}
         {srcTag && <span className="pill">{srcTag}</span>}
         {meta?.priority && <span className="pill">{meta.priority}</span>}

@@ -849,6 +849,8 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .capsule .muted { grid-column: 2; grid-row: 2; }
 .capsule-body { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--win2); padding: 12px 14px; border-radius: var(--r-md); font: inherit; line-height: 1.65; margin: 4px 0 0; }
 .cap-detail-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.cap-title-row { display: grid; grid-template-columns: 120px 1fr; gap: 12px; } .cap-title-row + .small { margin-top: -6px; }
+.pill.cap-cat { background: var(--accent-bg); color: var(--accent-fg); }
 .cap-note-box { margin: 8px 0 12px; }
 .cap-form-row { display: grid; grid-template-columns: 1fr 1.3fr; gap: 12px; }
 .cap-loading { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: var(--r-md); background: var(--fill); color: var(--l2); font-size: .92em; margin: 8px 0; }
