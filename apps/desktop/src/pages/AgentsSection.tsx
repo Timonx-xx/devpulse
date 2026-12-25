@@ -146,7 +146,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
       if (res.ok) {
         toast(`${res.name} 探测通过`, res.account_summary ?? res.protocol_info ?? `${res.elapsed_ms} ms`, "success");
       } else {
-        toast(`${res.name} 不可用`, res.error ?? "请检查安装与登录状态", "warn");
+        toast(res.state === "not_logged_in" ? `${res.name} 未登录` : res.state === "unavailable" ? `没能确认 ${res.name} 的状态` : `${res.name} 不可用`, res.error ?? "请检查安装与登录状态", "warn");
       }
     } catch (e) {
       toastError(e, "探测失败");

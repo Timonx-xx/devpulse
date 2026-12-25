@@ -122,8 +122,22 @@ pub fn locate() -> Option<CodexBinary> {
     None
 }
 
+/// 探测结论。「没探测成」与「确实未登录」必须分开：前者应自动重试，不能让用户去登录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeState {
+    Ready,
+    /// CLI 明确回答没有登录
+    NotLoggedIn,
+    NotFound,
+    /// 超时、进程未就绪或应答异常，登录状态未知
+    #[default]
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CodexProbe {
+    pub state: ProbeState,
     pub found: bool,
     pub binary_path: Option<String>,
     pub native: bool,
@@ -145,6 +159,7 @@ pub async fn probe() -> CodexProbe {
     let mut out = CodexProbe::default();
     let Some(bin) = tokio::task::spawn_blocking(locate).await.ok().flatten() else {
         out.error = Some("未找到 codex，请先安装：npm i -g @openai/codex，并在终端执行 codex login".into());
+        out.state = ProbeState::NotFound;
         out.elapsed_ms = started.elapsed().as_millis() as u64;
         return out;
     };
@@ -153,14 +168,16 @@ pub async fn probe() -> CodexProbe {
     out.binary_path = Some(crate::storage::display_path(&bin.path));
     {
         let b = bin.clone();
-        out.version = tokio::task::spawn_blocking(move || {
+        // 首次启动时系统可能在校验程序，限时避免整个探测卡住
+        out.version = tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(&b.path);
             cmd.arg("--version").env("PATH", b.path_env());
             let o = quiet_std(&mut cmd).output().ok()?;
             Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-        })
+        }))
         .await
         .ok()
+        .and_then(Result::ok)
         .flatten();
     }
     match tokio::time::timeout(Duration::from_secs(40), probe_app_server(&bin)).await {
@@ -168,17 +185,14 @@ pub async fn probe() -> CodexProbe {
             out.app_server_ok = true;
             out.platform_os = init.get("platformOs").and_then(Value::as_str).map(str::to_string);
             out.requires_openai_auth = account.get("requiresOpenaiAuth").and_then(Value::as_bool);
+            out.state = account_state(&account);
+            out.logged_in = out.state == ProbeState::Ready;
             match account.get("account").filter(|a| !a.is_null()) {
                 Some(a) => {
-                    out.logged_in = true;
                     out.account_type = a.get("type").and_then(Value::as_str).map(str::to_string);
                     out.plan_type = a.get("planType").and_then(Value::as_str).map(str::to_string);
                 }
-                None => {
-                    out.account_type = Some("none".into());
-                    // 自定义 provider 不需要 OpenAI 登录时视为可用
-                    out.logged_in = out.requires_openai_auth == Some(false);
-                }
+                None => out.account_type = Some("none".into()),
             }
         }
         Ok(Err(e)) => out.error = Some(e.to_string()),
@@ -188,9 +202,31 @@ pub async fn probe() -> CodexProbe {
     out
 }
 
+/// `account/read` 成功应答后的登录判定；自定义 provider 不需要 OpenAI 登录时视为可用。
+fn account_state(account: &Value) -> ProbeState {
+    let requires = account.get("requiresOpenaiAuth").and_then(Value::as_bool);
+    if account.get("account").is_some_and(|a| !a.is_null()) || requires == Some(false) {
+        ProbeState::Ready
+    } else if account.get("account").is_some() || requires.is_some() {
+        ProbeState::NotLoggedIn
+    } else {
+        ProbeState::Unavailable
+    }
+}
+
 async fn probe_app_server(bin: &CodexBinary) -> Result<(Value, Value), crate::appserver::RpcError> {
     let (server, init, _rx) = AppServer::spawn(bin, None).await?;
     let account = server.request_timeout("account/read", json!({"refreshToken": false}), Duration::from_secs(20)).await;
     server.shutdown().await;
     Ok((init, account?))
+}
+
+#[test]
+fn account_state_separates_logged_out_from_unknown() {
+    assert_eq!(account_state(&json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true})), ProbeState::Ready);
+    assert_eq!(account_state(&json!({"account": null, "requiresOpenaiAuth": false})), ProbeState::Ready);
+    assert_eq!(account_state(&json!({"account": null, "requiresOpenaiAuth": true})), ProbeState::NotLoggedIn);
+    assert_eq!(account_state(&json!({})), ProbeState::Unavailable);
+    // 超时与进程错误走默认值，不得落成未登录
+    assert_eq!(CodexProbe::default().state, ProbeState::Unavailable);
 }

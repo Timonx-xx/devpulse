@@ -1,3 +1,4 @@
+import { reopenPilot } from "../onboarding";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -1611,12 +1612,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   };
 
   const reopenOnboarding = () => {
-    try {
-      localStorage.removeItem("dp.dismissPilotChecklist");
-    } catch {
-      /* 忽略存储受限 */
-    }
-    window.dispatchEvent(new CustomEvent("dp-pilot-reopen"));
+    reopenPilot();
     actions.go({ kind: "new" });
   };
 

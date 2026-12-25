@@ -9,14 +9,16 @@ export function ReadyLine({
   scratch,
   agentName,
   ready,
+  note,
   onBind,
 }: {
   projectId: string | null;
   localPath: string | null;
   scratch: boolean;
   agentName: string;
-  /** null 表示仍在检测 */
+  /** null 表示还没有结论，此时显示 note */
   ready: boolean | null;
+  note?: string;
   onBind: () => void;
 }) {
   const [branch, setBranch] = useState<string | null>(null);
@@ -58,9 +60,9 @@ export function ReadyLine({
           <button type="button" className="link" title="修改代码或查看差异时需要" onClick={onBind}>绑定本地目录…</button>
         </span>
       ) : null}
-      {ready !== null && (
+      {ready !== null ? (
         <span className="nt-seg"><i className={"nt-dot" + (ready ? "" : " off")} />{agentName} {ready ? "已就绪" : "未就绪"}</span>
-      )}
+      ) : note && <span className="nt-seg"><i className="nt-dot wait" />{agentName} {note}</span>}
     </div>
   );
 }

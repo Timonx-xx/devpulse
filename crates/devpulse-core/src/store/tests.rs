@@ -743,3 +743,27 @@ fn fork_copies_ended_turns_only_and_leaves_source_untouched() {
     s.delete_task(&dst.task.id).unwrap();
     assert!(s.task_fork_get(&dst.task.id).unwrap().is_none());
 }
+
+#[test]
+fn onboarding_mark_survives_restart_and_backfills_existing_users() {
+    let dir = std::env::temp_dir().join(format!("dp-onboard-{}", crate::ids::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("a.db");
+    {
+        // 真首装：未完成；期间添加项目并重启，引导仍未完成
+        let mut s = Store::open(&db).unwrap();
+        assert!(!s.onboarding_done().unwrap());
+        s.add_project("甲", "/tmp/onboard-a", None).unwrap();
+    }
+    {
+        let mut s = Store::open(&db).unwrap();
+        assert!(!s.onboarding_done().unwrap());
+        s.complete_onboarding().unwrap();
+    }
+    assert!(Store::open(&db).unwrap().onboarding_done().unwrap());
+    // 旧版本留下的数据没有标记：已有项目即补记完成
+    let mut old = Store::open_in_memory().unwrap();
+    old.add_project("乙", "/tmp/onboard-b", None).unwrap();
+    assert!(old.onboarding_done().unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -45,6 +45,8 @@ struct SessionCtx {
     scratch: bool,
 }
 
+const ONBOARDING_KEY: &str = "onboarding_state";
+
 impl Store {
     /// 打开（必要时创建）数据库文件并执行迁移。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -117,6 +119,25 @@ impl Store {
             None => self.conn.execute("DELETE FROM meta WHERE key=?1", [key])?,
         };
         Ok(())
+    }
+
+    /// 首装引导是否已完成。首次询问时定下初值：库里已有任务或项目即为老用户，补记完成；
+    /// 标记随数据库保留，更新、重启或迁移数据目录都不会重新弹出引导。
+    pub fn onboarding_done(&mut self) -> Result<bool> {
+        if let Some(v) = self.meta_get(ONBOARDING_KEY)? {
+            return Ok(v != "pending");
+        }
+        let used: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks) OR EXISTS(SELECT 1 FROM projects)",
+            [],
+            |r| r.get(0),
+        )?;
+        self.meta_set(ONBOARDING_KEY, Some(if used { "done" } else { "pending" }))?;
+        Ok(used)
+    }
+
+    pub fn complete_onboarding(&mut self) -> Result<()> {
+        self.meta_set(ONBOARDING_KEY, Some("done"))
     }
 
     pub fn schema_version(&self) -> Result<i64> {

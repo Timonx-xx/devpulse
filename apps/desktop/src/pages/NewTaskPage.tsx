@@ -16,14 +16,15 @@ import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentMark } from "../components/AgentMark";
 import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
-import { buildPilotFunnel, humanizePilotError, type PilotActionKind, type PilotStage } from "../pilot";
+import { buildPilotFunnel, humanizePilotError, probeHint, type PilotActionKind, type PilotStage } from "../pilot";
 import { projectOptions, validProjectId } from "../projects";
+import { RECHECK_MS, agentState, codexState, probeWithRetry } from "../agentProbe";
+import { completeOnboarding, needsOnboarding, takePilotReopen } from "../onboarding";
 
+// 探测结果只缓存「已就绪」；未就绪的结论随时可能过期，每次进入都重新探测
 let probeCache: CodexProbe | null = null;
 let envCheckCache: PilotEnvCheck | null = null;
 const agentProbeCache: Record<string, AgentProbe> = {};
-
-const PILOT_DISMISS_KEY = "dp.dismissPilotChecklist";
 
 export function resetPilotPageCaches() {
   probeCache = null;
@@ -129,23 +130,16 @@ export function NewTaskPage({
   const [envChecking, setEnvChecking] = useState(false);
   const [envError, setEnvError] = useState<string | null>(null);
   const [lastFailure, setLastFailure] = useState<{ stage: PilotStage; raw: string } | null>(null);
-  const [pilotDismissed, setPilotDismissed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(PILOT_DISMISS_KEY) === "1";
-    } catch {
-      return false;
-    }
-  });
-  const [pilotForcedOpen, setPilotForcedOpen] = useState(false);
+  /** null 表示首装标记还没读到，此时不弹引导 */
+  const [onboarding, setOnboarding] = useState<boolean | null>(null);
+  const [pilotForcedOpen, setPilotForcedOpen] = useState(takePilotReopen);
   const att = useAttachments();
   const [docs, setDocs] = useState<DocsState | null>(null);
   const autoScaffolded = useRef(new Set<string>());
 
   useEffect(() => {
-    const onReopen = () => {
-      setPilotDismissed(false);
-      setPilotForcedOpen(true);
-    };
+    const onReopen = () => { takePilotReopen(); setPilotForcedOpen(true); };
+    void needsOnboarding().then((v) => setOnboarding((cur) => cur ?? v));
     window.addEventListener("dp-pilot-reopen", onReopen);
     return () => window.removeEventListener("dp-pilot-reopen", onReopen);
   }, []);
@@ -186,40 +180,34 @@ export function NewTaskPage({
     }
   }, [enabledAgents, agentId, defaultAgentId]);
 
-  useEffect(() => {
+  const agentFound = agentId === "codex" || !!discovered.find((d) => d.id === agentId)?.found;
+  const probeRun = useRef(0);
+  /** quiet：后台复检，期间保留当前结论不闪动 */
+  const runProbe = async (quiet = false) => {
+    const run = ++probeRun.current;
+    const alive = () => probeRun.current === run;
+    if (!quiet) setAgentProbing(true);
     if (agentId === "codex") {
-      if (probeCache) {
-        setProbe(probeCache);
-        return;
-      }
-      setAgentProbing(true);
-      api.codexProbe()
-        .then((p) => { probeCache = p; setProbe(p); })
-        .catch(() => {})
-        .finally(() => setAgentProbing(false));
-      return;
+      const p = quiet ? await api.codexProbe().catch(() => null) : await probeWithRetry(() => api.codexProbe(), codexState, alive);
+      if (!alive()) return;
+      probeCache = p && codexState(p) === "ready" ? p : null;
+      if (p) setProbe(p);
+    } else {
+      const p = quiet ? await api.agentProbe(agentId).catch(() => null) : await probeWithRetry(() => api.agentProbe(agentId), agentState, alive);
+      if (!alive()) return;
+      if (p && agentState(p) === "ready") agentProbeCache[agentId] = p; else delete agentProbeCache[agentId];
+      if (p) setOtherProbe(p);
     }
-    const cached = agentProbeCache[agentId];
-    if (cached) {
-      setOtherProbe(cached);
-      return;
-    }
-    const disc = discovered.find((d) => d.id === agentId);
-    if (!disc?.found || !api.agentProbe) {
-      setOtherProbe(null);
-      return;
-    }
-    let off = false;
-    setAgentProbing(true);
-    api.agentProbe(agentId)
-      .then((p) => {
-        agentProbeCache[agentId] = p;
-        if (!off) setOtherProbe(p);
-      })
-      .catch(() => {})
-      .finally(() => { if (!off) setAgentProbing(false); });
-    return () => { off = true; };
-  }, [agentId, discovered]);
+    setAgentProbing(false);
+  };
+
+  useEffect(() => {
+    const cached = agentId === "codex" ? probeCache : agentProbeCache[agentId];
+    if (agentId === "codex") setProbe(probeCache); else setOtherProbe(cached as AgentProbe ?? null);
+    if (!cached && agentFound) void runProbe();
+    else setAgentProbing(false);
+    return () => { probeRun.current++; };
+  }, [agentId, agentFound]);
 
   useEffect(() => {
     setProjectId((cur) => validProjectId(projects, cur));
@@ -382,7 +370,21 @@ export function NewTaskPage({
     }
   };
 
-  const codexBad = agentId === "codex" && probe && (!probe.found || !probe.app_server_ok || !probe.logged_in);
+  const probeState = agentProbing ? null : agentId === "codex" ? probe && codexState(probe) : otherProbe?.id === agentId ? agentState(otherProbe) : null;
+  const agentHint = probeState && probeState !== "ready"
+    ? probeHint(probeState, (agentId === "codex" ? probe?.error : otherProbe?.error) ?? null, {
+        os: envCheck?.os, agentName: activeName,
+        installHint: activeDisc?.install_hint ?? "npm i -g @openai/codex", loginHint: activeDisc?.login_hint ?? "codex login",
+      })
+    : null;
+  // 未就绪时自动复检：登录或安装完成后回到窗口即恢复，不必手动点
+  useEffect(() => {
+    if (!probeState || probeState === "ready") return;
+    const again = () => { void runProbe(true); };
+    window.addEventListener("focus", again);
+    const timer = setInterval(again, RECHECK_MS);
+    return () => { window.removeEventListener("focus", again); clearInterval(timer); };
+  }, [probeState, agentId]);
   const otherMissing = agentId !== "codex" && activeDisc && !activeDisc.found;
 
   const funnel = useMemo(
@@ -408,10 +410,11 @@ export function NewTaskPage({
     [envCheck, envChecking, envError, discovered, agentsScanning, agentId, probe, otherProbe, agentProbing, projects, projectId, inTeam, scratch, allTasks, briefs, lastFailure],
   );
 
-  const showPilotChecklist =
-    pilotForcedOpen ||
-    funnel.hasBlocker ||
-    (!funnel.firstTaskSucceeded && !pilotDismissed);
+  // 只在真首装或用户手动要求时显示；之后的检测异常用下方提示条说明，不再弹首装引导
+  const showPilotChecklist = pilotForcedOpen || (onboarding === true && !funnel.firstTaskSucceeded);
+  useEffect(() => {
+    if (onboarding && funnel.firstTaskSucceeded) completeOnboarding().then(() => setOnboarding(false), () => {});
+  }, [onboarding, funnel.firstTaskSucceeded]);
 
   const lastFailureHint = useMemo(
     () =>
@@ -434,20 +437,14 @@ export function NewTaskPage({
     setProbe(null);
     setOtherProbe(null);
     setAgentsScanning(true);
-    setAgentProbing(true);
     try {
       await Promise.all([
         runEnvCheck(true),
         actions.scanAgents().catch(() => []),
-        agentId === "codex"
-          ? api.codexProbe().then((p) => { probeCache = p; setProbe(p); }).catch(() => {})
-          : api.agentProbe
-            ? api.agentProbe(agentId).then((p) => { agentProbeCache[agentId] = p; setOtherProbe(p); }).catch(() => {})
-            : Promise.resolve(),
+        runProbe(),
       ]);
     } finally {
       setAgentsScanning(false);
-      setAgentProbing(false);
     }
   };
 
@@ -500,18 +497,16 @@ export function NewTaskPage({
   };
 
   const dismissPilot = () => {
-    setPilotDismissed(true);
     setPilotForcedOpen(false);
-    try {
-      localStorage.setItem(PILOT_DISMISS_KEY, "1");
-    } catch {
-      /* 忽略受限存储 */
-    }
+    setOnboarding(false);
+    completeOnboarding().catch(() => {});
   };
 
-  const agentReady = agentId === "codex"
-    ? (probe ? !codexBad : null)
-    : (activeDisc ? activeDisc.found : null);
+  const agentReady = probeState === "ready" ? true
+    : agentProbing || probeState === "unavailable" ? null
+    : probeState ? false
+    : activeDisc && !activeDisc.found ? false : null;
+  const gitBad = !!envCheck && !envCheck.git.ok;
 
   return (
     <div className="page newtask">
@@ -550,6 +545,7 @@ export function NewTaskPage({
           scratch={scratch}
           agentName={activeName}
           ready={agentReady}
+          note={agentProbing ? "检测中" : probeState === "unavailable" ? "状态未确认" : undefined}
           onBind={bindOptionalCheckout}
         />
       </div>
@@ -570,10 +566,17 @@ export function NewTaskPage({
             onDismiss={() => setLastFailure(null)}
           />
         )}
-        {!showPilotChecklist && codexBad && (
+        {!showPilotChecklist && gitBad && (
           <div className="banner warn">
             <Icon name="alert" />
-            <span className="banner-t">{!probe!.found ? "请运行 npm i -g @openai/codex 安装 Codex，或切换 Agent。" : !probe!.logged_in ? "请在终端运行 codex login 登录。" : `无法连接 Codex：${probe!.error ?? ""}`}</span>
+            <span className="banner-t">{humanizePilotError(envCheck.git.error ?? "未检测到 Git", "git", { os: envCheck.os }).title}</span>
+            <button className="btn small" onClick={recheckPilot}>重新检测</button>
+          </div>
+        )}
+        {!showPilotChecklist && agentHint && !otherMissing && (
+          <div className={"banner " + (probeState === "unavailable" ? "info" : "warn")}>
+            <Icon name="alert" />
+            <span className="banner-t" title={agentHint.raw}>{agentHint.title}{agentHint.command ? <>，请在终端运行 <code>{agentHint.command}</code></> : `。${agentHint.summary}`}</span>
             <button className="btn small" onClick={recheckPilot}>重新检测</button>
             <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>管理 Agent</button>
           </div>

@@ -25,6 +25,7 @@ use devpulse_core::{Store, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
+use crate::codex::ProbeState;
 use crate::catalog::{Effort, ModelInfo};
 use crate::codex;
 use crate::env::{find_tool_with_extras, quiet_std, tool_path};
@@ -800,6 +801,8 @@ pub struct AgentProbe {
     pub driver: DriverKind,
     pub found: bool,
     pub ok: bool,
+    /// 未就绪的原因；`unavailable` 表示没探测成，登录状态未知
+    pub state: ProbeState,
     pub binary_path: Option<String>,
     pub version: Option<String>,
     pub account_summary: Option<String>,
@@ -1002,6 +1005,25 @@ pub async fn scan_all(configs: Vec<AgentConfig>) -> Vec<AgentDiscovery> {
 
 /// 针对单个 Agent 执行深度连通性探活（只读，不接触凭据文件）。
 pub async fn probe_agent(cfg: &AgentConfig) -> AgentProbe {
+    let mut out = probe_agent_inner(cfg).await;
+    if out.ok {
+        out.state = ProbeState::Ready;
+    } else if !out.found {
+        out.state = ProbeState::NotFound;
+    } else if cfg.driver == DriverKind::Acp {
+        out.state = auth_failure_state(out.error.as_deref().unwrap_or_default());
+    }
+    out
+}
+
+/// CLI 的登录查询以非零退出时，只有明确说未登录才算未登录；崩溃、断网等一律视为没探测成。
+fn auth_failure_state(text: &str) -> ProbeState {
+    let low = text.to_lowercase();
+    let denied = ["not logged in", "not authenticated", "logged out", "未登录", "please log in", "please login", "authentication required", "auth_required", "no credentials", "unauthenticated", "\"loggedin\": false", "\"loggedin\":false"];
+    if denied.iter().any(|k| low.contains(k)) || (low.contains("run") && low.contains(" login")) { ProbeState::NotLoggedIn } else { ProbeState::Unavailable }
+}
+
+async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
     let started = Instant::now();
     let mut out = AgentProbe {
         id: cfg.id.clone(),
@@ -1014,6 +1036,7 @@ pub async fn probe_agent(cfg: &AgentConfig) -> AgentProbe {
         let p = codex::probe().await;
         out.found = p.found;
         out.ok = p.found && p.app_server_ok && p.logged_in;
+        out.state = p.state;
         out.binary_path = p.binary_path;
         out.version = p.version;
         out.account_summary = match (p.account_type.as_deref(), p.plan_type.as_deref()) {
@@ -1080,7 +1103,11 @@ pub async fn probe_agent(cfg: &AgentConfig) -> AgentProbe {
                         out.account_summary = Some("CLI 已就绪（复用本机登录）".into());
                     } else {
                         out.ok = false;
-                        out.error = first.or_else(|| Some("Claude 未登录，请在终端执行 claude login".into()));
+                        out.state = auth_failure_state(&text);
+                        out.error = match out.state {
+                            ProbeState::NotLoggedIn => Some("Claude 未登录，请在终端执行 claude login".into()),
+                            _ => first.or_else(|| Some("Claude 登录状态查询失败".into())),
+                        };
                     }
                 }
             } else {
@@ -1102,7 +1129,11 @@ pub async fn probe_agent(cfg: &AgentConfig) -> AgentProbe {
                     out.account_summary = first.or_else(|| Some("已复用本机 Grok 登录".into()));
                 } else {
                     out.ok = false;
-                    out.error = first.or_else(|| Some("Grok 未登录，请在终端执行 grok login".into()));
+                    out.state = auth_failure_state(&text);
+                    out.error = match out.state {
+                        ProbeState::NotLoggedIn => Some("Grok 未登录，请在终端执行 grok login".into()),
+                        _ => first.or_else(|| Some("Grok 登录状态查询失败".into())),
+                    };
                 }
             } else {
                 out.ok = out.version.is_some();
@@ -1346,6 +1377,16 @@ pub(crate) fn run_short_cli(bin: &Path, args: &[&str], timeout: Duration) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_failure_is_logged_out_only_when_cli_says_so() {
+        for t in ["Not logged in", "{\n  \"loggedIn\": false\n}", "Please run `grok login`", "未登录"] {
+            assert_eq!(auth_failure_state(t), ProbeState::NotLoggedIn, "{t}");
+        }
+        for t in ["", "connect ETIMEDOUT", "Segmentation fault", "ACP 启动超时"] {
+            assert_eq!(auth_failure_state(t), ProbeState::Unavailable, "{t}");
+        }
+    }
 
     #[test]
     fn registry_has_21_unique_builtins() {

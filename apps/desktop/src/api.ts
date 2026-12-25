@@ -504,7 +504,10 @@ export interface ProjectView {
   merged_ids?: string[];
 }
 export interface FileStat { path: string; status: string; additions: number; deletions: number; binary: boolean }
+/** `unavailable`：超时、进程未就绪等没探测成的情况，登录状态未知。 */
+export type ProbeState = "ready" | "not_logged_in" | "not_found" | "unavailable";
 export interface CodexProbe {
+  state?: ProbeState;
   found: boolean; binary_path: string | null; native: boolean; version: string | null; app_server_ok: boolean;
   account_type: string | null; plan_type: string | null; logged_in: boolean; error: string | null; elapsed_ms: number;
 }
@@ -560,6 +563,7 @@ export interface AgentProbe {
   name: string;
   driver: AgentDriver;
   found: boolean;
+  state?: ProbeState;
   ok: boolean;
   binary_path: string | null;
   version: string | null;
@@ -1713,6 +1717,8 @@ export const api = {
   setNotificationsEnabled: (enabled: boolean) =>
     invoke<boolean>("set_notifications_enabled", { enabled }),
   notifyTest: () => invoke<void>("notify_test"),
+  onboardingDone: () => invoke<boolean>("onboarding_done"),
+  onboardingComplete: () => invoke<void>("onboarding_complete"),
   getCloseBehavior: () => invoke<CloseBehavior>("get_close_behavior"),
   setCloseBehavior: (behavior: CloseBehavior) => invoke<CloseBehavior>("set_close_behavior", { behavior }),
   confirmWindowClose: (action: "minimize" | "quit", remember: boolean) =>

@@ -524,6 +524,16 @@ fn set_autostart(
 }
 
 #[tauri::command]
+fn onboarding_done(st: State<'_, AppState>) -> CmdResult<bool> {
+    store(&st).onboarding_done().map_err(err)
+}
+
+#[tauri::command]
+fn onboarding_complete(st: State<'_, AppState>) -> CmdResult<()> {
+    store(&st).complete_onboarding().map_err(err)
+}
+
+#[tauri::command]
 fn get_notifications_enabled(st: State<'_, AppState>) -> bool {
     let raw = store(&st).meta_get(META_NOTIFICATIONS_ENABLED).ok().flatten();
     let enabled = raw.as_deref().map(|v| v != "0" && !v.eq_ignore_ascii_case("false")).unwrap_or(true);
@@ -3186,7 +3196,9 @@ pub fn run() {
             {
                 let _ = w.hide();
             }
-            let store = Store::open(data_dir.join("devpulse.db")).map_err(|e| Box::new(std::io::Error::other(e.to_string())))?;
+            let mut store = Store::open(data_dir.join("devpulse.db")).map_err(|e| Box::new(std::io::Error::other(e.to_string())))?;
+            // 启动时即定下首装标记：老用户在此补记，新用户之后添加项目不会被误判为老用户
+            let _ = store.onboarding_done();
             if let Ok(Some(raw)) = store.meta_get(META_NOTIFICATIONS_ENABLED) {
                 notify::set_enabled(raw != "0" && !raw.eq_ignore_ascii_case("false"));
             }
@@ -3333,6 +3345,8 @@ pub fn run() {
             desktop_capabilities,
             get_autostart,
             set_autostart,
+            onboarding_done,
+            onboarding_complete,
             get_notifications_enabled,
             set_notifications_enabled,
             notify_test,

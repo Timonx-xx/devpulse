@@ -5,10 +5,12 @@ import type {
   CodexProbe,
   HubSpaceState,
   PilotEnvCheck,
+  ProbeState,
   ProjectView,
   Task,
   TaskBrief,
 } from "./api";
+import { agentState, codexState } from "./agentProbe";
 
 export const DEFAULT_FEEDBACK_REPO = "Timonx-xx/devpulse";
 export const MAX_GITHUB_ISSUE_URL_LEN = 3800;
@@ -509,6 +511,23 @@ export function humanizePilotError(
   };
 }
 
+/** 按探测结论给提示：只有 CLI 明确回答未登录才让用户去登录，没探测成时如实说明。 */
+export function probeHint(state: ProbeState, error: string | null, ctx: { os?: string | null; agentName: string; installHint: string; loginHint: string }): HumanErrorHint {
+  if (state === "not_found") return humanizePilotError(`未找到 ${ctx.agentName}`, "agent", ctx);
+  if (state === "not_logged_in") return humanizePilotError(`${ctx.agentName} 未登录`, "agent", ctx);
+  const raw = error ?? `${ctx.agentName} 没有应答`;
+  const hint = humanizePilotError(raw, "agent", ctx);
+  if (!["agent_not_logged_in", "agent_missing", "unknown"].includes(hint.category)) return hint;
+  return {
+    category: "agent_timeout",
+    title: `暂时没能确认 ${ctx.agentName} 的状态`,
+    summary: `${ctx.agentName} 没有正常应答，不代表没有登录，稍后会自动复检。`,
+    steps: ["可以先直接派活，或点「重新检测」", "持续出现时，在系统终端运行一次该 Agent，确认它能正常启动"],
+    action: "recheck",
+    raw: hint.raw,
+  };
+}
+
 /** 根据实时环境、Agent、项目与任务状态构建「首装 → 首次成功派活」4 步漏斗。 */
 export function buildPilotFunnel(input: PilotFunnelInput): PilotFunnelState {
   const os = input.env?.os ?? null;
@@ -616,7 +635,8 @@ export function buildPilotFunnel(input: PilotFunnelInput): PilotFunnelState {
     };
   } else if (input.selectedAgentId === "codex" && input.codexProbe) {
     const p = input.codexProbe;
-    if (p.found && p.app_server_ok && p.logged_in) {
+    const st = codexState(p);
+    if (st === "ready") {
       const acct = p.account_type === "chatgpt" ? `ChatGPT${p.plan_type ? ` ${p.plan_type}` : ""}` : p.account_type || "本机账号";
       agentStep = {
         id: "agent",
@@ -625,12 +645,7 @@ export function buildPilotFunnel(input: PilotFunnelInput): PilotFunnelState {
         detail: `Codex 已就绪（${acct}）`,
       };
     } else {
-      const rawErr = !p.found
-        ? "未找到 codex"
-        : !p.logged_in
-          ? "Codex 未登录，请在终端执行 codex login"
-          : p.error ?? "无法连接 Codex";
-      const hint = humanizePilotError(rawErr, "agent", {
+      const hint = probeHint(st, p.error, {
         os,
         agentName: "Codex",
         installHint: "npm i -g @openai/codex",
@@ -656,7 +671,7 @@ export function buildPilotFunnel(input: PilotFunnelInput): PilotFunnelState {
         detail: `${p.name} 已就绪${p.account_summary ? `（${p.account_summary}）` : ""}`,
       };
     } else {
-      const hint = humanizePilotError(p.error ?? `${p.name} 不可用`, "agent", {
+      const hint = probeHint(agentState(p), p.error, {
         os,
         agentName: p.name,
         installHint,
@@ -898,14 +913,14 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): DiagnosticR
   let probeLine = "未执行探活";
   if (input.selectedAgentId === "codex" && input.codexProbe) {
     const p = input.codexProbe;
-    probeLine = p.found && p.app_server_ok && p.logged_in
+    probeLine = codexState(p) === "ready"
       ? `Codex 探活通过（${p.account_type ?? "已登录"}${p.plan_type ? ` / ${p.plan_type}` : ""}，${p.elapsed_ms}ms）`
-      : `Codex 探活异常（found=${p.found}, app_server_ok=${p.app_server_ok}, logged_in=${p.logged_in}${p.error ? `, error=${sanitizeDiagnosticText(p.error)}` : ""}）`;
+      : `Codex 探活异常（state=${codexState(p)}, found=${p.found}, app_server_ok=${p.app_server_ok}, logged_in=${p.logged_in}${p.error ? `, error=${sanitizeDiagnosticText(p.error)}` : ""}）`;
   } else if (input.agentProbe) {
     const p = input.agentProbe;
     probeLine = p.ok
       ? `${p.name} 探活通过（${p.protocol_info ?? p.driver}，${p.elapsed_ms}ms）`
-      : `${p.name} 探活异常（found=${p.found}${p.error ? `, error=${sanitizeDiagnosticText(p.error)}` : ""}）`;
+      : `${p.name} 探活异常（state=${agentState(p)}, found=${p.found}${p.error ? `, error=${sanitizeDiagnosticText(p.error)}` : ""}）`;
   }
 
   const connectedTeams = input.hubSpaces.filter((h) => h.connected).length;
