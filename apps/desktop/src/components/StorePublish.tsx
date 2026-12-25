@@ -3,7 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { api, errText, type HubProject, type StoreFile, type StoreInspection, type StoreMcp, type StoreItem } from "../api";
 import { toast } from "../store";
 import { StoreMcpForm } from "./StoreMcpForm";
-import { AGENTS, EMPTY_MCP, KIND, agentNames, decodeText, encodeText, slugOf, type ImportItem, type StorePack } from "../storePkg";
+import { AGENTS, legacyAgents, EMPTY_MCP, KIND, agentNames, decodeText, encodeText, slugOf, type ImportItem, type StorePack } from "../storePkg";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Select } from "./Select";
@@ -29,7 +29,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
   const [kind, setKind] = useState<string>(from?.item.kind ?? local?.kind ?? "rule");
   const [name, setName] = useState(from?.item.name ?? local?.name.slice(0, 64) ?? "");
   const [summary, setSummary] = useState(from?.item.summary ?? local?.summary.slice(0, 200) ?? "");
-  const [agents, setAgents] = useState<string[]>(from?.pack.manifest.agents ?? local?.agents ?? AGENTS.map(([id]) => id));
+  const [agents, setAgents] = useState<string[]>(from?.pack.manifest.agents ?? local?.agents ?? legacyAgents);
   // 首次上架不预选范围：公开后收不回
   const [scope, setScope] = useState("");
   const [slug, setSlug] = useState(from?.item.kind === "skill" ? from.item.slug : local ? slugOf(local.name) : "");
@@ -176,7 +176,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
             )}
             <div className="field"><span>适用 Agent</span>
               <div className="team-chips">
-                {AGENTS.map(([id, label]) => {
+                {AGENTS.filter(([id]) => features.includes("store_layouts") || legacyAgents.includes(id) || agents.includes(id)).map(([id, label]) => {
                   const on = agents.includes(id);
                   return <button key={id} type="button" className={"team-chip" + (on ? " on" : "")} aria-pressed={on}
                     onClick={() => setAgents((a) => (on ? a.filter((x) => x !== id) : [...a, id]))}>{on ? "✓ " : ""}{label}</button>;

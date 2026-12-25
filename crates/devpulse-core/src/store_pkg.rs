@@ -10,7 +10,6 @@ use crate::store_mcp::{self, McpTemplate};
 
 pub const RULE_FILE: &str = "RULE.md";
 pub const SKILL_FILE: &str = "SKILL.md";
-pub const AGENTS: [&str; 3] = ["claude", "codex", "gemini"];
 /// 安装到共享文件时圈定范围的标记前缀，正文不得出现。
 pub const MARKER: &str = "devpulse-store:";
 pub const MAX_RULE: usize = 64 * 1024;
@@ -86,8 +85,8 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile], mcp: Op
     let mut agents: Vec<String> = agents.to_vec();
     agents.sort();
     agents.dedup();
-    if agents.is_empty() || agents.iter().any(|a| !AGENTS.contains(&a.as_str())) {
-        return Err("请选择适用的 Agent（Claude、Codex 或 Gemini）".into());
+    if agents.is_empty() || agents.iter().any(|a| a != "all" && crate::agent_layouts::layout(a).is_none()) {
+        return Err("请选择有效的 Agent".into());
     }
     if kind == "mcp" {
         if !files.is_empty() {

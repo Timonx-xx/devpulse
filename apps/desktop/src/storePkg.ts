@@ -1,8 +1,10 @@
 import type { StoreFile, StoreManifest, StoreMcp } from "./api";
 
 export const KIND: Record<string, string> = { rule: "规则", skill: "技能", mcp: "MCP" };
-export const AGENTS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"]] as const;
-export const agentNames = (ids: string[] | null) => AGENTS.filter(([id]) => ids?.includes(id)).map(([, n]) => n).join("、");
+import layouts from "../../../crates/devpulse-core/src/agent_layouts.json";
+export const AGENTS = layouts.map(({ id, name }) => [id, name] as const);
+export const legacyAgents = layouts.filter((l) => l.legacy).map((l) => l.id);
+export const agentNames = (ids: string[] | null) => ids?.includes("all") ? "全部 Agent" : AGENTS.filter(([id]) => ids?.includes(id)).map(([, n]) => n).join("、");
 
 export const encodeText = (s: string) => {
   let bin = "";
