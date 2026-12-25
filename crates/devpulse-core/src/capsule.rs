@@ -33,8 +33,10 @@ pub const MAX_ENV_EVIDENCES: usize = 8;
 pub const MAX_CODE_POINTERS: usize = 6;
 /// 常规单仓 v2 精简现场目标体积上限（2 KiB）。
 pub const MAX_SLIM_CONTEXT_BYTES: usize = 2 * 1024;
-/// 多仓或含必需验收要点时的硬上限（超过拒绝写入，避免静默丢失验收信息）。
-pub const MAX_V2_HARD_CONTEXT_BYTES: usize = 8 * 1024;
+/// 多仓或含必需验收要点与结构化交接字段时的硬上限（超过拒绝写入，避免静默丢失信息）。
+pub const MAX_V2_HARD_CONTEXT_BYTES: usize = 16 * 1024;
+/// 单个胶囊最多挂载的加密附件数上限（默认治理策略参考值）。
+pub const MAX_CAPSULE_ATTACHMENTS: usize = 16;
 /// 历史 v1 现场硬上限。
 pub const MAX_CONTEXT_JSON_BYTES: usize = 128 * 1024;
 /// 可选未推送 patch 附件大小上限（64 KiB）与有效期上限（24 小时）。
@@ -67,6 +69,15 @@ pub struct CapsuleContext {
     /// v2 P3：可选未推送 patch 附件指针（仅元数据，不含正文或授权凭据）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_attachment: Option<CapsulePatchRef>,
+    /// v2 第二层：结构化交接四字段（目标/进展/卡点下一步/验收）与类别专项（缺陷复现/决策选项结论）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<CapsuleHandover>,
+    /// v2 第三层：可选补充（已排除方案 / 风险提示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras: Option<CapsuleExtras>,
+    /// v2 第三层：Hub 加密存储附件元数据引用（不含正文或凭据，按需下载到本地缓存）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<CapsuleAttachmentRef>,
     /// v2 P4：任务结果指针（短结论 + 验证状态 + run_id；原文仅所有者按需读取）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_ref: Option<CapsuleResultRef>,
@@ -208,6 +219,77 @@ pub struct CapsulePatchRef {
     pub size_bytes: usize,
     pub sha256: String,
     pub expires_at: i64,
+}
+
+/// 第二层：结构化交接四字段（均可留空，留空在详情页显式标注「发起方未写」）与类别专项字段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CapsuleHandover {
+    /// 目标
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// 进展
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    /// 卡点与下一步
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_next: Option<String>,
+    /// 验收标准
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
+    /// 类别专项（缺陷）：复现步骤
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_steps: Option<String>,
+    /// 类别专项（决策）：备选方案与结论
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_options: Option<String>,
+}
+
+impl CapsuleHandover {
+    pub fn is_empty(&self) -> bool {
+        self.goal.is_none()
+            && self.progress.is_none()
+            && self.blocker_next.is_none()
+            && self.acceptance.is_none()
+            && self.repro_steps.is_none()
+            && self.decision_options.is_none()
+    }
+}
+
+/// 第三层：可选补充信息（已排除方案与风险提示）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CapsuleExtras {
+    /// 已排除方案
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruled_out: Option<String>,
+    /// 风险提示
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risks: Option<String>,
+}
+
+impl CapsuleExtras {
+    pub fn is_empty(&self) -> bool {
+        self.ruled_out.is_none() && self.risks.is_none()
+    }
+}
+
+/// 第三层：Hub 加密对象区附件引用元数据（实际密文存 Hub，支持内容哈希去重与领取缓存）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CapsuleAttachmentRef {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub compressed: bool,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -417,6 +499,137 @@ pub fn sanitize_safe_rel_path(raw: &str) -> Option<String> {
 pub fn is_valid_commit_sha(raw: &str) -> bool {
     let s = raw.trim();
     (7..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 校验 64 位小写/大写十六进制 SHA-256。
+pub fn is_valid_sha256(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 清洗上传附件文件名（剔除路径分隔符、控制字符并限制长度）。
+pub fn sanitize_attachment_filename(raw: &str) -> Option<String> {
+    let base = raw.trim().replace('\\', "/");
+    let leaf = base.rsplit('/').next().unwrap_or("").trim();
+    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains('\0') {
+        return None;
+    }
+    let clean: String = leaf
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .take(120)
+        .collect();
+    let trimmed = clean.trim().to_string();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+/// 胶囊附件安全扫描与类型/魔数校验（服务端与客户端共用，fail-closed）：
+/// 返回规范化后的 MIME 类型，或明确的拒绝原因。
+pub fn scan_capsule_attachment(filename: &str, declared_mime: &str, bytes: &[u8]) -> Result<String, String> {
+    let safe_name = sanitize_attachment_filename(filename).ok_or_else(|| "附件文件名无效".to_string())?;
+    if bytes.is_empty() {
+        return Err("附件内容为空，已拒绝上传".into());
+    }
+    if is_sensitive_path(&safe_name) {
+        return Err(format!("敏感文件 `{safe_name}` 禁止作为胶囊附件上传"));
+    }
+    let lower_name = safe_name.to_ascii_lowercase();
+    let ext = lower_name.rsplit('.').next().unwrap_or("");
+    if matches!(
+        ext,
+        "exe" | "dll" | "so" | "dylib" | "msi" | "bat" | "cmd" | "ps1" | "sh" | "zsh" | "bash"
+            | "app" | "dmg" | "pkg" | "deb" | "rpm" | "jar" | "class" | "pyc" | "wasm"
+            | "html" | "htm" | "xhtml" | "svg" | "svgz" | "js" | "mjs" | "cjs" | "vbs" | "scr"
+            | "docm" | "xlsm" | "pptm" | "dotm" | "xltm" | "potm"
+    ) {
+        return Err(format!("安全策略禁止上传 `.{ext}` 类型文件（防可执行代码、宏与脚本注入）"));
+    }
+
+    // 魔数拒绝：ELF / PE(MZ) / Mach-O / shebang 脚本 / HTML & SVG 文本伪装
+    if bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"MZ")
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+    {
+        return Err("安全扫描检测到二进制可执行文件头，已拒绝上传".into());
+    }
+    if bytes.starts_with(b"#!") {
+        return Err("安全扫描检测到可执行脚本（#!），已拒绝上传".into());
+    }
+
+    let mime_norm = declared_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let canonical_mime = match (ext, mime_norm.as_str()) {
+        ("png", _) | (_, "image/png") => {
+            if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+                return Err("PNG 魔数校验失败：文件内容与扩展名不一致".into());
+            }
+            "image/png"
+        }
+        ("jpg" | "jpeg", _) | (_, "image/jpeg") => {
+            if bytes.len() < 3 || bytes[0] != 0xff || bytes[1] != 0xd8 || bytes[2] != 0xff {
+                return Err("JPEG 魔数校验失败：文件内容与扩展名不一致".into());
+            }
+            "image/jpeg"
+        }
+        ("webp", _) | (_, "image/webp") => {
+            if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+                return Err("WebP 魔数校验失败：文件内容与扩展名不一致".into());
+            }
+            "image/webp"
+        }
+        ("gif", _) | (_, "image/gif") => {
+            if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+                return Err("GIF 魔数校验失败：文件内容与扩展名不一致".into());
+            }
+            "image/gif"
+        }
+        ("pdf", _) | (_, "application/pdf") => {
+            if !bytes.starts_with(b"%PDF-") {
+                return Err("PDF 魔数校验失败：文件内容与扩展名不一致".into());
+            }
+            "application/pdf"
+        }
+        ("zip", _) | (_, "application/zip") => {
+            if !(bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")) {
+                return Err("ZIP 魔数校验失败：文件内容与扩展名不一致".into());
+            }
+            "application/zip"
+        }
+        ("txt" | "log", _) | (_, "text/plain") => "text/plain",
+        ("md" | "markdown", _) | (_, "text/markdown") => "text/markdown",
+        ("json", _) | (_, "application/json") => "application/json",
+        ("csv", _) | (_, "text/csv") => "text/csv",
+        ("yaml" | "yml", _) | (_, "text/yaml" | "application/yaml" | "application/x-yaml") => "text/yaml",
+        ("toml", _) | (_, "application/toml" | "text/toml") => "text/plain",
+        _ => {
+            return Err(format!(
+                "不支持的附件类型（.{ext} / {mime_norm}）；仅支持 PNG/JPEG/WebP/GIF 图片、PDF、ZIP 与纯文本/日志/JSON/YAML/CSV/Markdown"
+            ));
+        }
+    };
+
+    // 文本类附件扫描：拒绝 NUL 字节、SVG/HTML 脚本注入与疑似明文密钥
+    if matches!(
+        canonical_mime,
+        "text/plain" | "text/markdown" | "application/json" | "text/csv" | "text/yaml"
+    ) {
+        if bytes.contains(&0) {
+            return Err("文本类附件包含二进制 NUL 字节，已拒绝上传".into());
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| "文本类附件不是有效的 UTF-8 编码".to_string())?;
+        let head_low = text.chars().take(512).collect::<String>().to_ascii_lowercase();
+        if head_low.contains("<script") || head_low.contains("<svg") || head_low.contains("<!doctype html") {
+            return Err("安全扫描检测到 HTML/SVG/Script 标签，已拒绝上传".into());
+        }
+        if let Some(secret_kind) = detect_secret_in_text(text) {
+            return Err(format!("安全扫描命中疑似敏感凭据（{secret_kind}），请脱敏后再上传"));
+        }
+    }
+
+    Ok(canonical_mime.to_string())
 }
 
 /// 检测文本中是否包含疑似密钥、私钥、凭据或带密码 DSN（用于 patch 附件拒发与旧字段脱敏）。
@@ -784,6 +997,70 @@ impl CapsuleContext {
             if p.attachment_id.is_empty() || p.size_bytes > MAX_PATCH_ATTACHMENT_BYTES {
                 self.patch_attachment = None;
             }
+        }
+
+        if let Some(h) = self.handover.as_mut() {
+            for field in [
+                &mut h.goal,
+                &mut h.progress,
+                &mut h.blocker_next,
+                &mut h.acceptance,
+                &mut h.repro_steps,
+                &mut h.decision_options,
+            ] {
+                trim_opt(field, 1200);
+                if let Some(s) = field.as_mut()
+                    && detect_secret_in_text(s).is_some()
+                {
+                    *s = "[已脱敏：检测到疑似敏感凭据，请勿在胶囊中填写密钥]".into();
+                }
+            }
+            if h.is_empty() {
+                self.handover = None;
+            }
+        }
+
+        if let Some(ex) = self.extras.as_mut() {
+            for field in [&mut ex.ruled_out, &mut ex.risks] {
+                trim_opt(field, 1200);
+                if let Some(s) = field.as_mut()
+                    && detect_secret_in_text(s).is_some()
+                {
+                    *s = "[已脱敏：检测到疑似敏感凭据，请勿在胶囊中填写密钥]".into();
+                }
+            }
+            if ex.is_empty() {
+                self.extras = None;
+            }
+        }
+
+        if !self.attachments.is_empty() {
+            self.attachments.truncate(MAX_CAPSULE_ATTACHMENTS);
+            let mut clean = Vec::with_capacity(self.attachments.len());
+            for att in &self.attachments {
+                let id = truncate_chars(att.id.trim(), 80).0;
+                let Some(filename) = sanitize_attachment_filename(&att.filename) else {
+                    continue;
+                };
+                let sha256 = att.sha256.trim().to_ascii_lowercase();
+                if id.is_empty() || !is_valid_sha256(&sha256) || att.size_bytes == 0 {
+                    continue;
+                }
+                let mime_type = truncate_chars(att.mime_type.trim(), 80).0;
+                clean.push(CapsuleAttachmentRef {
+                    id,
+                    filename,
+                    mime_type,
+                    size_bytes: att.size_bytes,
+                    sha256,
+                    width: att.width.filter(|&w| w > 0),
+                    height: att.height.filter(|&h| h > 0),
+                    compressed: att.compressed,
+                    created_at: att.created_at,
+                    expires_at: att.expires_at,
+                });
+            }
+            self.attachments = clean;
         }
 
         if let Some(rr) = self.result_ref.as_mut() {
@@ -1297,6 +1574,23 @@ impl CapsuleContext {
                 has_full_result: r.has_full_result,
                 owner_only: r.owner_only,
             }),
+            attachments: proj
+                .attachments
+                .iter()
+                .take(MAX_CAPSULE_ATTACHMENTS)
+                .map(|a| CapsuleAttachmentRef {
+                    id: a.id.clone(),
+                    filename: a.filename.clone(),
+                    mime_type: a.mime_type.clone(),
+                    size_bytes: a.size_bytes,
+                    sha256: a.sha256.clone(),
+                    width: a.width,
+                    height: a.height,
+                    compressed: a.compressed,
+                    created_at: a.created_at,
+                    expires_at: a.expires_at,
+                })
+                .collect(),
             ..Default::default()
         };
 
@@ -1494,5 +1788,51 @@ mod tests {
         let lite = legacy.for_list();
         assert!(lite.legacy_extra.is_empty());
         assert!(lite.code_pointers[0].files.is_empty());
+    }
+
+    #[test]
+    fn structured_handover_extras_and_attachment_security_scan() {
+        let mut ctx = CapsuleContext::new_v2();
+        ctx.handover = Some(CapsuleHandover {
+            goal: Some("修复登录超时".into()),
+            progress: Some("已定位重试逻辑".into()),
+            blocker_next: Some("需要后端放开限流".into()),
+            acceptance: None,
+            repro_steps: Some("1. 弱网下点登录 2. 30秒白屏".into()),
+            decision_options: None,
+        });
+        ctx.extras = Some(CapsuleExtras {
+            ruled_out: Some("已排除 DNS 缓存问题".into()),
+            risks: Some("注意别暴露 token=ghp_1234567890abcdef1234".into()),
+        });
+        ctx.attachments.push(CapsuleAttachmentRef {
+            id: "att-1".into(),
+            filename: "../evil/screen.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 1024,
+            sha256: "a".repeat(64),
+            width: Some(1280),
+            height: Some(720),
+            compressed: true,
+            created_at: 100,
+            expires_at: Some(200),
+        });
+        ctx.normalize_for_v2_write().unwrap();
+        assert_eq!(ctx.handover.as_ref().unwrap().goal.as_deref(), Some("修复登录超时"));
+        assert!(ctx.handover.as_ref().unwrap().acceptance.is_none());
+        assert!(ctx.extras.as_ref().unwrap().risks.as_deref().unwrap().contains("已脱敏"));
+        assert_eq!(ctx.attachments.len(), 1);
+        assert_eq!(ctx.attachments[0].filename, "screen.png");
+        assert_eq!(ctx.for_list().attachments.len(), 1);
+
+        // 安全扫描：合法 PNG 通过，伪造 PNG / ELF / SVG / 含密钥日志拒绝
+        let png = b"\x89PNG\r\n\x1a\nfakebody";
+        assert_eq!(scan_capsule_attachment("shot.png", "image/png", png).unwrap(), "image/png");
+        assert!(scan_capsule_attachment("fake.png", "image/png", b"not a png").is_err());
+        assert!(scan_capsule_attachment("bin.png", "image/png", b"\x7fELF\x02\x01").is_err());
+        assert!(scan_capsule_attachment("xss.svg", "image/svg+xml", b"<svg onload=alert(1)>").is_err());
+        assert!(scan_capsule_attachment("run.sh", "text/plain", b"#!/bin/sh\necho hi").is_err());
+        assert!(scan_capsule_attachment("leak.log", "text/plain", b"key=sk-proj-1234567890abcdef1234").is_err());
+        assert_eq!(scan_capsule_attachment("notes.md", "text/markdown", b"# ok\nno secrets").unwrap(), "text/markdown");
     }
 }
