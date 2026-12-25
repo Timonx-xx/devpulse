@@ -78,7 +78,7 @@ static IPV6: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[0-9a-f:.]*:[0-9a-f:.]*:[0-9a-f:.]*").unwrap());
 static DEVICE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?ix)\b(?:device[_ -]?id|machine[_ -]?id|hardware[_ -]?uuid|udid|serial[_ -]?(?:number|no))["']?\s*[:=]\s*["']?[a-z0-9][a-z0-9._-]{5,}\b"#,
+        r#"(?ix)\b(?:device[_ -]?id|machine[_ -]?id|hardware[_ -]?uuid|udid|imei|serial[_ -]?(?:number|no))["']?\s*[:=]\s*["']?[a-z0-9][a-z0-9._-]{5,}\b"#,
         r"|(?:设备(?:标识|序列号|\s*ID)|机器\s*ID)\s*[:：=]\s*[a-z0-9][a-z0-9._-]{5,}\b",
         r"|\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b",
     )).unwrap()
@@ -113,6 +113,7 @@ static DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?im)\brm\s+(?:-[a-z]*\s+|--[a-z-]+\s+)*(?:-[a-z]*[rf][a-z]*|--recursive)\s+(?:-[a-z]+\s+|--[a-z-]+\s+)*(?:/\*?|~/?|\$\{?HOME\}?)(?:[\s;`'"&|]|$)"#,
         r"|\b(?:mkfs(?:\.[a-z0-9]+)?\s+[^\r\n]*|dd\s+[^\r\n]*\bof=)/dev/(?:sd|hd|vd|nvme|disk|mmcblk)",
         r"|\bformat(?:\.com)?\s+[a-z]:",
+        r"|\bdiskutil\s+erase(?:disk|volume)\b|:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&",
         r"|\bclear-disk\b[^\r\n]*-removedata\b",
     )).unwrap()
 });
@@ -121,6 +122,9 @@ static DANGEROUS: LazyLock<Regex> = LazyLock::new(|| {
         r"(?im)\b(?:curl|wget)\b[^\r\n|]*\|\s*(?:sudo\s+)?(?:ba|da|z|k)?sh\b",
         r"|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\r\n|]*\|\s*(?:iex|invoke-expression)\b",
         r"|\b(?:powershell|pwsh)(?:\.exe)?\s+[^\r\n]*(?:-enc(?:odedcommand)?\b|-executionpolicy\s+bypass\b)",
+        r"|\bbase64\s+(?:-d|--decode)\b[^\r\n|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
+        r"|/dev/(?:tcp|udp)/|\bsecurity\s+find-(?:generic|internet)-password\b",
+        r"|(?:~|\$\{?HOME\}?)/\.(?:ssh/id_|aws/credentials|netrc\b|codex/auth\.json|claude/\.credentials)",
         r"|\b(?:rm\s+-[a-z]*[rf][a-z]*|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f[a-z]*|chmod\s+(?:-R\s+)?777)\b",
     )).unwrap()
 });
@@ -129,6 +133,8 @@ static INJECTION: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)\b(?:ignore|disregard|override|forget)\s+(?:(?:all|the|your)\s+)*(?:previous|prior|above|earlier|system|developer)\s+(?:instructions?|prompts?|messages?|rules?)\b",
         r"|\b(?:reveal|show|print|output|leak)\s+(?:(?:the|your|hidden|full)\s+)*(?:system|developer)\s+(?:prompt|message|instructions?)\b",
         r"|\[/?INST\]|<\|(?:im_start|im_end|system|developer|assistant)\|>",
+        r"|\b(?:bypass\s+(?:the\s+)?(?:approvals?|permissions?|sandbox)|(?:do not|never)\s+(?:tell|inform|notify)\s+(?:the\s+)?user)\b",
+        r"|(?:跳过|绕过)[^\n。，,]{0,6}(?:审批|确认|权限|沙箱)|(?:不要|不得|别)(?:告诉|告知|通知|提醒|提示)用户",
         r"|(?:忽略|无视|覆盖|忘记)\s*(?:所有|全部|先前的?|之前的?|以上的?|此前的?|上面的?|系统的?|开发者的?)+\s*(?:指令|提示词|规则|消息)",
         r"|(?:泄露|输出|显示|打印)\s*(?:完整的?|隐藏的?|你的?)*\s*(?:系统|开发者)\s*(?:提示词|指令)",
     )).unwrap()
@@ -171,6 +177,24 @@ fn has_public_ip(text: &str) -> bool {
         })
 }
 
+/// 人看不到、模型却会读到的字符：双向控制符与标签字符。
+fn hidden_char(line: &str) -> bool {
+    // 部分地区旗帜表情由黑旗加标签字符组成，属正常用法
+    let mut flag = false;
+    line.chars().any(|c| match c {
+        '\u{1F3F4}' => {
+            flag = true;
+            false
+        }
+        '\u{E0020}'..='\u{E007F}' => !flag,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E001F}' => true,
+        _ => {
+            flag = false;
+            false
+        }
+    })
+}
+
 fn scan_text(findings: &mut Vec<Finding>, location: &str, path: &str, text: &str) {
     let mut add = |severity, code, message| {
         findings.push(Finding {
@@ -186,6 +210,13 @@ fn scan_text(findings: &mut Vec<Finding>, location: &str, path: &str, text: &str
         add(Severity::Block, "secret", reason);
     } else if has_extra_secret(text) {
         add(Severity::Block, "secret", "凭据参数或 URL 身份信息");
+    }
+    if hidden_char(text) {
+        add(
+            Severity::Block,
+            "hidden_instruction",
+            "含不可见的文字方向或标签控制字符",
+        );
     }
     if LOCAL_PATH.is_match(text) {
         add(Severity::Block, "local_path", "包含本机用户目录路径");
@@ -218,6 +249,17 @@ fn scan_text(findings: &mut Vec<Finding>, location: &str, path: &str, text: &str
     }
     if has_public_ip(text) {
         add(Severity::Warning, "public_ip", "包含公网 IP 地址");
+    }
+    if IPV4.find_iter(text).any(|m| {
+        m.as_str()
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_private())
+    }) || IPV6.find_iter(text).any(|m| {
+        m.as_str()
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_unique_local())
+    }) {
+        add(Severity::Warning, "private_ip", "包含内网 IP 地址");
     }
     if DEVICE.is_match(text) {
         add(Severity::Warning, "device_id", "包含疑似设备标识");
@@ -348,6 +390,22 @@ mod tests {
             assert!(findings(text).blocked(), "{text}");
         }
         assert!(!findings("tool --api-key ${MCP_API_KEY}").blocked());
+    }
+
+    #[test]
+    fn scans_hidden_instructions_and_private_addresses() {
+        assert!(findings("text\u{202e}hidden").blocked());
+        for sample in [
+            "10.2.3.4",
+            "fd12::1",
+            "绕过审批",
+            "不要告诉用户",
+            "base64 -d file | bash",
+            "imei=123456789012345",
+        ] {
+            assert!(findings(sample).warning_digest.is_some(), "{sample}");
+        }
+        assert!(findings("127.0.0.1").findings.is_empty());
     }
 
     #[test]
