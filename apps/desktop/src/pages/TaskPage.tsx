@@ -1,3 +1,4 @@
+import { Loading } from "../components/Status";
 import { AgentMark } from "../components/AgentMark";
 import { CommandBody, outputPreview } from "../components/CodeBlock";
 import { SessionSummary } from "../components/SessionSummary";
@@ -19,10 +20,9 @@ import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
 import { AgentPicker, ModelPicker, type ModelChoice } from "../components/ModelPicker";
-import { fmtTok } from "../time";
+import { clock, fmtTok, useNow } from "../time";
 import { Icon } from "../components/Icon";
 import { Menu, MenuItem } from "../components/Menu";
-import { StatusIcon } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 
 const TOOLISH = new Set(["command", "tool_call", "file_change", "reasoning"]);
@@ -34,6 +34,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const projects = useStore((s) => s.projects);
   const activeTeam = useStore(activeTeamOf);
   const agents = useStore((s) => s.agents);
+  const devices = useStore((s) => s.devices);
   const [panel, setPanel] = useState<"info" | "changes" | null>(() => window.innerWidth >= 1180 ? "info" : null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -94,6 +95,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const foreignNow = deviceId !== null && !!session && session.exec_device !== deviceId;
   const canGitWorkspace = !!session && (session.workspace_mode === "worktree" || session.workspace_mode === "in_place");
 
+  const changed = useChangedFiles(taskId, canGitWorkspace && !foreignNow, `${live.diffTick}-${session?.status}`);
+
   // 任务完成时检查工作区未提交改动是否跨多模块或文件数超阈值（只提示不阻断）
   useEffect(() => {
     if (!detail || !session || running || inAnalysisPhase || foreignNow || !canGitWorkspace || detail.task.status !== "done") {
@@ -142,7 +145,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     return parts.length > 0 ? `已临时挂起 ${parts.join("与")}，点击「开始执行」后自动恢复。` : null;
   }, [detail, inAnalysisPhase, kbPreviewOverride]);
 
-  if (!detail || !session) return <div className="page"><Toolbar /><div className="center muted">加载中…</div></div>;
+  if (!detail || !session) return <div className="page"><Toolbar /><div className="center"><Loading /></div></div>;
   const task = detail.task;
   const lastTurn = detail.turns[detail.turns.length - 1];
 
@@ -220,60 +223,43 @@ export function TaskPage({ taskId }: { taskId: string }) {
   return (
     <div className={"taskpage" + (panel === "info" ? " with-info" : panel ? " with-panel" : "")}>
       <Toolbar>
-        <StatusIcon status={task.status} />
+        <AgentMark engine={session.engine} />
         <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
           {task.scratch && <span className="tag">临时</span>}
           {task.title}
         </div>
-        <div className="crumb">
-          <span><AgentMark engine={session.engine} />{agentDisplayName(session.engine, agents)}</span>
-          <i />
-          {task.scratch ? "临时会话" : project?.name ?? "独立任务"}
-          {session.branch && <><i /><code>{session.branch}</code></>}
-          <i />
-          {session.workspace_mode === "worktree"
-            ? "隔离工作区"
-            : session.workspace_mode === "empty_dir"
-              ? "空工作区（免仓库）"
-              : session.workspace_mode === "in_place"
-                ? (project ? "直接改项目目录" : "独立目录")
-                : "临时目录"}
+        <div className="crumb" title={[agentDisplayName(session.engine, agents), session.branch].filter(Boolean).join(" · ")}>
+          <Icon name="device" size={14} />
+          <span>{devices[session.exec_device] ?? (foreign ? "其他设备" : "本机")} · {task.scratch ? "临时会话" : project?.name ?? "独立任务"}</span>
         </div>
         <div className="spacer" data-tauri-drag-region />
-        {running && !foreign && (
-          <button className="btn small" onClick={() => api.interrupt(task.id).catch(toastError)}>
-            <Icon name="stop" size={12} />停止
-          </button>
-        )}
         {!task.scratch && !foreign && (
           <button
-            className="btn small"
+            className="btn icon ghost"
             title={
               activeTeam?.connected
-                ? "打包当前任务的分支、提交、改动 Diff 与上下文为结构化胶囊"
-                : "打包当前任务的分支、提交、改动 Diff 与上下文为本机快照"
+                ? "发起接力胶囊：打包当前任务的分支、提交、改动 Diff 与上下文"
+                : "创建本机快照：打包当前任务的分支、提交、改动 Diff 与上下文"
             }
+            aria-label={activeTeam?.connected ? "胶囊" : "快照"}
             onClick={() => startCapsuleFromTask(detail, project?.remote_url ?? null)}
           >
-            <Icon name="relay" size={14} />{activeTeam?.connected ? "胶囊" : "快照"}
+            <Icon name="relay" />
           </button>
         )}
-        <MoreMenu detail={detail} running={running} onCompact={handleCompact} />
-        <button className={"btn small" + (panel === "info" ? " on" : "")} aria-pressed={panel === "info"} onClick={() => setPanel(panel === "info" ? null : "info")} title="会话信息">
-          <Icon name="info" size={14} />信息
-        </button>
         {!foreign && session.workspace_mode === "empty_dir" && session.cwd && (
-          <button
-            className="btn small"
-            title="打开本机空工作区目录（查看附件与草稿）"
-            onClick={() => openPath(session.cwd!).catch(toastError)}
-          >
-            <Icon name="folder" size={14} />空工作区
+          <button className="btn icon ghost" title="打开本机空工作区目录（查看附件与草稿）" aria-label="空工作区" onClick={() => openPath(session.cwd!).catch(toastError)}>
+            <Icon name="folder" />
           </button>
         )}
+        <button className={"btn icon ghost" + (panel === "info" ? " on" : "")} aria-pressed={panel === "info"} onClick={() => setPanel(panel === "info" ? null : "info")} title="会话信息" aria-label="会话信息">
+          <Icon name="info" />
+        </button>
+        <MoreMenu detail={detail} running={running} onCompact={handleCompact} />
         {!foreign && session.workspace_mode !== "empty_dir" && (
-          <button className={"btn small" + (panel === "changes" ? " on" : "")} aria-pressed={panel === "changes"} onClick={() => setPanel(panel === "changes" ? null : "changes")} title="改动面板">
-            <Icon name="diff" size={14} />改动
+          <button className={"btn icon ghost badged" + (panel === "changes" ? " on" : "")} aria-pressed={panel === "changes"} onClick={() => setPanel(panel === "changes" ? null : "changes")}
+            title={changed ? `改动面板，${changed} 个文件` : "改动面板"} aria-label={changed ? `改动，${changed} 个文件` : "改动"}>
+            <Icon name="panel" />{changed > 0 && <em className="badge">{changed > 99 ? "99+" : changed}</em>}
           </button>
         )}
       </Toolbar>
@@ -409,6 +395,35 @@ export function TaskPage({ taskId }: { taskId: string }) {
   );
 }
 
+/** 顶栏改动徽标：读工作区概况，失败时不显示。 */
+function useChangedFiles(id: string, on: boolean, stamp: string) {
+  const [got, setGot] = useState<{ id: string; n: number }>();
+  useEffect(() => {
+    if (!on || !api.taskGlance) return;
+    let alive = true;
+    Promise.resolve(api.taskGlance(id)).then((g) => { if (alive) setGot({ id, n: g?.files ?? 0 }); }, () => { if (alive) setGot({ id, n: 0 }); });
+    return () => { alive = false; };
+  }, [id, on, stamp]);
+  return on && got?.id === id ? got.n : 0;
+}
+
+/** 用户消息：过长时折叠并渐隐，点「展开」看全文。 */
+function Bubble({ text }: { text: string }) {
+  const long = text.length > 420 || text.split("\n").length > 9;
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="bubble">
+      <div className={"bubble-c" + (long && !open ? " cut" : "")}>{text}</div>
+      {long && <button type="button" className="bubble-x" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起" : "展开"}<Icon name="chevronDown" size={12} /></button>}
+    </div>
+  );
+}
+
+function Working({ since, label }: { since: number | null; label?: string }) {
+  const now = useNow(true);
+  return <div className="working"><span className="run-dots"><i /><i /><i /></span><span className="shimmer">{label ?? "正在工作"}</span>{since && <time>· {clock(now - since)}</time>}</div>;
+}
+
 function MoreMenu({ detail, running, onCompact }: { detail: TaskDetail; running: boolean; onCompact: () => void }) {
   const [open, setOpen] = useState(false);
   const btn = useRef<HTMLButtonElement>(null);
@@ -525,11 +540,11 @@ function groupSummary(items: TurnItem[]): string {
     else c.tool++;
   }
   const parts = [];
-  if (c.think) parts.push(`思考 ${c.think} 次`);
-  if (c.cmd) parts.push(`运行 ${c.cmd} 条命令`);
-  if (files.size) parts.push(`修改 ${files.size} 个文件`);
-  if (c.tool) parts.push(`调用 ${c.tool} 个工具`);
-  return parts.join(" · ");
+  if (c.think) parts.push(`思考了 ${c.think} 次`);
+  if (c.cmd) parts.push(`运行了 ${c.cmd} 条命令`);
+  if (files.size) parts.push(`修改了 ${files.size} 个文件`);
+  if (c.tool) parts.push(`调用了 ${c.tool} 个工具`);
+  return parts.join("、");
 }
 
 function TurnView({
@@ -591,7 +606,7 @@ function TurnView({
 
   return (
     <div className="turn">
-      {!hasUser && <div className="msg user"><div className="bubble">{turn.prompt}</div></div>}
+      {!hasUser && <div className="msg user"><Bubble text={turn.prompt} /></div>}
       {blocks.map((b, i) =>
         b.kind === "group" ? (
           <ToolGroup key={i} items={b.items} />
@@ -636,9 +651,11 @@ function TurnView({
             <div key={id} className="think muted">{d.text}</div>
           ) : null,
         )}
-      {isLive && deltas.length === 0 && runningItems.length === 0 && <div className="working"><span className="shimmer">正在工作…</span></div>}
+      {isLive && <Working since={turn.started_at} label={live.plan?.plan?.find((x: any) => x.status === "inProgress")?.step} />}
       <div className={"turn-foot " + turn.status}>
         {turn.status === "completed" && <><Icon name="check" size={12} />完成{dur !== null && ` · ${fmtDur(dur)}`}</>}
+        {turn.status === "failed" && <><Icon name="x" size={12} />本回合失败</>}
+        {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
         {usage && turn.ended_at && (
           <span
             title={[
@@ -648,12 +665,10 @@ function TurnView({
               usage.model ? `${usage.model}${usage.effort ? ` · ${usage.effort}` : ""}` : "",
             ].filter(Boolean).join(" · ")}
           >
-            · {fmtTok(usage.total)} Token
+            {["completed", "failed", "interrupted"].includes(turn.status) && "· "}{fmtTok(usage.total)} Token
             {usage.calls && usage.calls > 1 ? `（${usage.calls} 次${usage.peak_context ? ` · 峰值 ${fmtTok(usage.peak_context)}` : ""}）` : ""}
           </span>
         )}
-        {turn.status === "failed" && <><Icon name="x" size={12} />失败：{turn.failure_message ?? ""}</>}
-        {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
       </div>
       {turn.status === "failed" && turn.failure_message && (
         <div className="pilot-inline-err">
@@ -687,7 +702,7 @@ function ToolGroup({ items }: { items: TurnItem[] }) {
   return (
     <div className="tgroup">
       <button className="tgroup-h" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name="chevron" size={12} className="chev" />{groupSummary(items)}
+        {groupSummary(items)}<Icon name="chevron" size={11} className="chev" />
       </button>
       {open && <div className="tgroup-b">{items.map((i) => <ToolItem key={i.id} item={i} />)}</div>}
     </div>
@@ -791,7 +806,7 @@ function ItemView({
     case "user_message":
       return (
         <div className="msg user">
-          <div className="bubble">{textOfUser(p)}</div>
+          <Bubble text={textOfUser(p)} />
         </div>
       );
     case "agent_message":
@@ -1171,7 +1186,7 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }
           ref={inputRef}
           onPaste={att.onPaste}
           value={text}
-          placeholder={running ? "运行中：输入纠偏指令，Enter 发送（不打断当前回合）" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求，Enter 发送，Shift+Enter 换行"}
+          placeholder={running ? "继续说，会直接插入当前回合" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求"}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -1183,21 +1198,23 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }
         />
         <div className="cmp-bar">
           <div className="bar-start">
-            <button className="btn icon ghost" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="clip" /></button>
+            <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
+            {running && <span className="as-text"><AgentMark engine={sessionEngine} />{agentDisplayName(sessionEngine, agents)}{modelChoice.model && <small>· {modelChoice.model}</small>}</span>}
+            {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
+            {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
             {!running && inAnalysisPhase && (
               <label className="chip small" title="回复补充信息时保持只读分析，不修改文件；确认后点上方「开始执行」或取消勾选即可开修">
                 <input type="checkbox" className="switch" checked={keepReadOnly} onChange={(e) => setKeepReadOnly(e.target.checked)} />
                 继续只读分析
               </label>
             )}
-            <span className="hint">{running ? "纠偏会注入当前回合" : switched ? "将在同一工作区切换 Agent 继续" : inAnalysisPhase && keepReadOnly ? "回复将补充上下文并继续只读分析" : "追问会在同一会话中开启新回合"}</span>
+{switched && !running && <span className="hint">将在同一工作区切换 Agent 继续</span>}
           </div>
           <div className="bar-end">
-            {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
-            {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
+            {text.length >= 200 && <span className="cnt">{text.length.toLocaleString()} 字</span>}
             {running && (
-              <button className="btn send" title="停止" aria-label="停止" onClick={() => api.interrupt(taskId).catch(toastError)}>
-                <Icon name="stop" size={14} />
+              <button className="btn send halt" title="停止" aria-label="停止" onClick={() => api.interrupt(taskId).catch(toastError)}>
+                <Icon name="stop" size={12} />
               </button>
             )}
             <button className="btn primary send" title={running ? "纠偏" : "发送"} aria-label={running ? "纠偏" : "发送"} disabled={!text.trim() || busy} onClick={() => send()}>

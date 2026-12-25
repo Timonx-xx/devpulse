@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { AgentMark } from "./AgentMark";
 import type { TaskDetail, TaskSource } from "../api";
 import { agentDisplayName } from "../agent";
@@ -21,6 +22,12 @@ export function SourceMark({ source }: { source?: TaskSource | null }) {
   </span>;
 }
 
+const MODE: Record<string, string> = { worktree: "隔离工作区", empty_dir: "空工作区（免仓库）", in_place: "直接改项目目录", scratch_dir: "临时目录" };
+
+function Line({ icon, title, children }: { icon: ReactNode; title?: string; children: ReactNode }) {
+  return <div className="si-r" title={title}>{icon}<span>{children}</span></div>;
+}
+
 export function SessionInfo({ detail, project, close }: { detail: TaskDetail; project: string; close: () => void }) {
   const { task, turns, usage, sessions } = detail;
   const s = sessions.at(-1)!;
@@ -42,24 +49,22 @@ export function SessionInfo({ detail, project, close }: { detail: TaskDetail; pr
   const status = task.archived_at ? "已归档" : task.status === "done" || task.status === "stopped" ? STATUS_TEXT[task.status]
     : last?.status === "failed" ? "执行失败" : last?.status === "waiting_input" || s.status === "waiting_input" ? "等待审批" : STATUS_TEXT[task.status];
   return <aside aria-label="会话信息" className="sidepanel session-info">
-    <div className="sp-h"><b>会话信息</b><div className="spacer" /><button className="btn icon ghost" aria-label="关闭会话信息" onClick={close}><Icon name="x" /></button></div>
-    <section><h3>环境</h3><dl>
-      <dt>发起人</dt><dd><SourceMark source={src} />{src ? sourceLabels[src.kind] : "来源未记录"}
-        {src?.group && <div>{src.group}</div>}
-        {name && <div className="source-person"><Avatar name={name} />{name}</div>}
-      </dd>
-      <dt>Agent 执行</dt><dd><AgentMark engine={s.engine} />{agentDisplayName(s.engine, agents)}</dd>
-      <dt>机器</dt><dd>{devices[s.exec_device] || (local ? "本机" : "其他设备")}</dd>
-      <dt>项目</dt><dd><ProjectDot id={task.project_id} />{project}</dd>
-      <dt>分支</dt><dd><code>{s.branch ?? "—"}</code></dd>
-    </dl></section>
-    <section><h3>上下文</h3><dl>
-      <dt>模型</dt><dd>{bill?.model || "未上报"}</dd>
-      <dt>推理强度</dt><dd>{bill?.effort || "未上报"}</dd>
-    </dl></section>
-    <section><h3>任务</h3><dl>
-      <dt>状态</dt><dd data-state={status}>{status}</dd>
-      <dt>累计用时</dt><dd>{turns.some(t => t.started_at != null) ? clock(elapsed) : "—"}</dd>
-    </dl></section>
+    <section><h3>环境<button className="btn icon ghost mini" title="关闭" aria-label="关闭会话信息" onClick={close}><Icon name="x" size={14} /></button></h3>
+      <Line icon={src ? <SourceMark source={src} /> : <Icon name="user" />}>{src ? sourceLabels[src.kind] : "来源未记录"}{src?.group && <small> · {src.group}</small>}</Line>
+      {name && <Line icon={<Avatar name={name} />}>{name} <small>发起</small></Line>}
+      <Line icon={<AgentMark engine={s.engine} />}>{agentDisplayName(s.engine, agents)} <small>执行</small></Line>
+      <Line icon={<Icon name="device" />}>{devices[s.exec_device] || (local ? "本机" : "其他设备")}</Line>
+      <Line icon={task.project_id ? <span className="si-d"><ProjectDot id={task.project_id} /></span> : <Icon name="circle" />}>{project}</Line>
+      <Line icon={<Icon name="branch" />} title={s.branch ?? undefined}>{s.branch ?? "无分支"}</Line>
+      {MODE[s.workspace_mode] && <Line icon={<Icon name="folder" />}>{MODE[s.workspace_mode]}</Line>}
+    </section>
+    <section><h3>上下文</h3>
+      <Line icon={<Icon name="cpu" />}>{bill?.model || <small>模型未上报</small>}</Line>
+      <Line icon={<Icon name="gauge" />}><small>推理强度</small> {bill?.effort || "未上报"}</Line>
+    </section>
+    <section><h3>任务</h3>
+      <Line icon={<Icon name="circle" />}><span data-state={status}>{status}</span></Line>
+      <Line icon={<Icon name="clock" />}><small>累计用时</small> {turns.some(t => t.started_at != null) ? clock(elapsed) : "—"}</Line>
+    </section>
   </aside>;
 }

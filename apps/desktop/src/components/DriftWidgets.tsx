@@ -827,8 +827,8 @@ export function TaskRequirementBar({
             )}
           </div>
         ) : (
-          <span className="drift-bar-empty muted small">
-            尚未关联需求条目与验收标准（关联后可在提交/合并前自动检查单号、路径越界、基线哈希并做 AI 只读 Diff 审计）
+          <span className="drift-bar-empty muted small" title="关联后可在提交或合并前自动检查单号、路径越界、基线哈希，并做 AI 只读 Diff 审计">
+            尚未关联需求与验收标准，关联后可在提交前自动检查改动是否偏离
           </span>
         )}
         <div className="spacer" />
