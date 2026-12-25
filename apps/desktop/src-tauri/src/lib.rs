@@ -1701,6 +1701,27 @@ async fn task_confirm_execute(
         .map_err(err)
 }
 
+#[tauri::command]
+fn task_jobs(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<devpulse_core::store::jobs::TaskJob>> {
+    st.engine.jobs_list(&task_id).map_err(err)
+}
+
+#[tauri::command]
+async fn task_job_output(st: State<'_, AppState>, job_id: String) -> CmdResult<devpulse_runner::jobs::JobOutput> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.job_output(&job_id).map_err(err)).await.map_err(err)?
+}
+
+/// 停止单个作业；不传 `job_id` 时停止该任务的全部运行中作业。
+#[tauri::command]
+async fn task_job_stop(st: State<'_, AppState>, task_id: String, job_id: Option<String>) -> CmdResult<()> {
+    match job_id {
+        Some(id) => st.engine.stop_job(&id).await,
+        None => st.engine.stop_all_jobs(&task_id).await,
+    }
+    .map_err(err)
+}
+
 /// 触发 L3 结构化摘要压缩：在新上下文中保留五段摘要并重注 L0/L1 核心规范与索引。
 #[tauri::command]
 async fn compact_task(st: State<'_, AppState>, task_id: String) -> CmdResult<Turn> {
@@ -3356,6 +3377,9 @@ pub fn run() {
             dispatch,
             task_confirm_execute,
             compact_task,
+            task_jobs,
+            task_job_output,
+            task_job_stop,
             interrupt,
             respond_approval,
             pending_approvals,

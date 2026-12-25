@@ -1,6 +1,7 @@
 # 变更记录
 
 ## 0.2.0（v2-rust，未发布）
+- 任务页新增「后台任务」面板：Agent 运行的命令与子智能体统一登记启动、结果、退出码和用时，顶部汇总，按运行中 / 已完成分组折叠，点开可看命令与实时输出，并可停止。右上角图层图标在它与会话信息之间切换。Claude 回合结束后仍在跑的后台命令会继续跟踪，不再随 10 分钟空闲回收中断。
 - 桌面端界面整体换新：中性灰底与单一强调色，统一侧栏、任务行、状态灯、悬浮卡、新任务页、会话页、设置、菜单、弹窗、Toast 与加载态，深浅双主题同步；修复会话页需求栏被页头遮住的问题。规格与对照清单见 [design-system.md](design-system.md)。
 - 团队全员完整加密副本、分级信封解密、签名哈希链与一键重建 Hub（R0–R3）：
   - **R0（完整加密快照三级信封生成分发校验）**：`devpulse-core` 新增纯 Rust 跨平台密码学原语（Ed25519/X25519/XChaCha20-Poly1305/HKDF/HMAC/Argon2id/JCS）、幂次桶填充双哈希 CAS、L1/L2/L3 三级信封、`SealedHubVault`（Sign-then-Encrypt + AAD）、`SnapshotBundleManifest`、四层完整性签名验真流水线、L0 反模式排除护栏与零明文 `LocalReplicaStore`；Hub 升级至 Schema v4（升级前自动物理备份 `hub.db.pre-v4-*.bak`）并新增 `/api/replica/{devices/register,keys,vault,snapshot/build,snapshot}`。

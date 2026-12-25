@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use devpulse_core::model::*;
+use devpulse_core::store::jobs::{JobStatus, NewJob, TaskJob};
 use devpulse_core::{Store, StoreError, ids};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,7 +24,7 @@ use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::kb_qa::{KbQaEvent, QaEmit, QaUsage};
-use crate::{attach, catalog, coauthor, commit_flow, connectors, git, grafana, guardrail, history, kb_mcp, knowledge, pds, project, quota};
+use crate::{attach, catalog, coauthor, commit_flow, connectors, git, grafana, guardrail, history, jobs, kb_mcp, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -51,6 +52,8 @@ pub enum EngineEvent {
     /// 额度有变化；不带内容，界面需要时再查询。
     QuotaChanged,
     ItemAppended { task_id: String, item: TurnItem },
+    /// 作业登记、转入后台或结束；输出按需查询。
+    JobUpdated { task_id: String, job: TaskJob },
     /// 进行中条目（如正在执行的命令），完成后由 `ItemAppended` 取代。
     ItemLive { task_id: String, turn_id: String, item: Value },
     Delta { task_id: String, turn_id: String, item_id: String, kind: String, delta: String },
@@ -504,6 +507,7 @@ pub struct Engine {
     claude_idle_timers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     upgrading_agents: Arc<Mutex<HashSet<String>>>,
     profile_cache: Arc<agents::discovery_cache::AgentProfileCache>,
+    jobs: jobs::JobTracker,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -523,6 +527,7 @@ impl Engine {
         ));
         let kb_mcp = Arc::new(kb_mcp::KbMcpService::with_gateway(mcp_gateway.clone()));
         let engine = Arc::new(Self {
+            jobs: jobs::JobTracker::new(store.clone(), sink.clone()),
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
@@ -940,8 +945,46 @@ impl Engine {
             }
             if let Some(claude_h) = self.claude_sessions.lock().await.remove(&s.id) {
                 claude_h.shutdown().await;
+                self.jobs.settle_session(&s.id);
             }
         }
+    }
+
+    // ------------------------------------------------------------ 作业
+
+    pub fn jobs_list(&self, task_id: &str) -> Result<Vec<TaskJob>> {
+        Ok(self.jobs.list(task_id)?)
+    }
+
+    pub fn job_output(&self, job_id: &str) -> Result<jobs::JobOutput> {
+        Ok(self.jobs.output(job_id)?)
+    }
+
+    /// 停止一个作业：引擎支持单独停止的后台任务只停它自己，其余与会话共用停止信号。
+    pub async fn stop_job(self: &Arc<Self>, job_id: &str) -> Result<()> {
+        let job = self.jobs.get(job_id)?;
+        if job.status != JobStatus::Running {
+            return Ok(());
+        }
+        if let Some(engine_job_id) = &job.engine_job_id
+            && let Some(sess) = self.claude_sessions.lock().await.get(&job.session_id).cloned()
+        {
+            return sess.stop_task(engine_job_id).map_err(EngineError::Invalid);
+        }
+        if self.task_is_running(&job.task_id) {
+            return self.interrupt(&job.task_id).await;
+        }
+        Err(EngineError::Invalid("该命令由 Agent 进程自行管理，当前无法单独停止".into()))
+    }
+
+    pub async fn stop_all_jobs(self: &Arc<Self>, task_id: &str) -> Result<()> {
+        let mut last_err = None;
+        for job in self.jobs.list(task_id)?.into_iter().filter(|j| j.status == JobStatus::Running) {
+            if let Err(e) = self.stop_job(&job.id).await {
+                last_err = Some(e);
+            }
+        }
+        last_err.map_or(Ok(()), Err)
     }
 
     // ------------------------------------------------------------ app-server 生命周期
@@ -974,11 +1017,12 @@ impl Engine {
                 return;
             }
             *lock(&self.server_mcp_fp) = None;
-            {
+            let sessions: Vec<String> = {
                 let mut rt = lock(&self.rt);
-                rt.threads.clear();
                 rt.turn_map.clear();
-            }
+                rt.threads.drain().map(|(_, t)| t.session_id).collect()
+            };
+            sessions.iter().for_each(|sid| self.jobs.settle_session(sid));
             guard.take()
         };
         if let Some(s) = old {
@@ -1076,6 +1120,7 @@ impl Engine {
             if let Some((_, turn_id)) = t.active.or(t.pending_turn.map(|p| (String::new(), p))) {
                 let _ = self.finish_turn(&t.task_id, &t.session_id, &turn_id, TurnStatus::Failed, Some(("agent_crashed", "codex 进程意外退出")));
             }
+            self.jobs.settle_session(&t.session_id);
         }
         self.emit(EngineEvent::EngineStatus { running: false, message: Some("codex app-server 已退出，下次派活将自动重启".into()) });
     }
@@ -3002,6 +3047,19 @@ impl Engine {
                     at.tool_titles.insert(call_id.clone(), t);
                 }
                 let resolved_title = title.or_else(|| at.tool_titles.get(&call_id).cloned()).unwrap_or_else(|| "tool".into());
+                if upd.get("kind").and_then(Value::as_str) == Some("execute") {
+                    let command = upd.pointer("/rawInput/command").and_then(Value::as_str).unwrap_or(&resolved_title);
+                    self.jobs.start(&NewJob {
+                        task_id: &h.task_id,
+                        session_id: &h.session_id,
+                        turn_id: &turn_id,
+                        item_key: &call_id,
+                        kind: "command",
+                        title: "",
+                        command,
+                        background: false,
+                    });
+                }
                 let is_terminal = matches!(status, "completed" | "failed");
                 let first_terminal = if is_terminal {
                     let dedup_key = if call_id.is_empty() {
@@ -3020,6 +3078,16 @@ impl Engine {
                 drop(guard);
 
                 if is_terminal {
+                    let (code, output) = jobs::acp_result(upd);
+                    let ok = status == "completed" && code.unwrap_or(0) == 0;
+                    self.jobs.finish_by_key(
+                        &h.session_id,
+                        &call_id,
+                        if ok { JobStatus::Completed } else { JobStatus::Failed },
+                        code,
+                        Some(&output),
+                        None,
+                    );
                     let payload = json!({
                         "id": call_id,
                         "type": resolved_title,
@@ -3559,7 +3627,7 @@ impl Engine {
         let stream_agent_id = session.engine.clone();
         tokio::spawn(async move {
             let mut detected_model = model;
-            let mut recorded_agent_msg = false;
+            let recorded_agent_msg = AtomicBool::new(false);
             let mut pending_tools: HashMap<String, (ItemKind, String, String)> = HashMap::new();
             let mut calls: i64 = 0;
             let mut cum_input: i64 = 0;
@@ -3600,7 +3668,7 @@ impl Engine {
                     }
                 }
                 stream_cli::StreamCliEvent::AgentText(t) => {
-                    recorded_agent_msg = true;
+                    recorded_agent_msg.store(true, Ordering::Relaxed);
                     if let Ok(Some(it)) = lock(&engine.store).append_item(
                         &turn_id,
                         ItemKind::AgentMessage,
@@ -3628,6 +3696,20 @@ impl Engine {
                     } else {
                         extract_tool_target(&input)
                     };
+                    let is_agent_call = matches!(name.as_str(), "Agent" | "Task");
+                    if kind == ItemKind::Command || is_agent_call || name == "Monitor" {
+                        let text = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default();
+                        engine.jobs.start(&NewJob {
+                            task_id: &task_id,
+                            session_id: &sess_id,
+                            turn_id: &turn_id,
+                            item_key: &id,
+                            kind: if is_agent_call { "subagent" } else { "command" },
+                            title: text("description"),
+                            command: text(if is_agent_call { "prompt" } else { "command" }),
+                            background: input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false),
+                        });
+                    }
                     let payload = if kind == ItemKind::Command {
                         json!({"id": id, "type": "commandExecution", "command": target, "input": input})
                     } else if kind == ItemKind::FileChange {
@@ -3662,7 +3744,37 @@ impl Engine {
                         pending_tools.insert(id, (kind, name, target));
                     }
                 }
+                stream_cli::StreamCliEvent::TaskStarted { tool_use_id, task_id: engine_job, background, output_path } => {
+                    if background {
+                        engine.jobs.to_background(&sess_id, &tool_use_id, &engine_job, output_path.as_deref());
+                    }
+                }
+                stream_cli::StreamCliEvent::TaskFinished {
+                    tool_use_id: _,
+                    task_id: engine_job,
+                    status,
+                    exit_code,
+                    output_path: _,
+                    duration_ms,
+                    summary,
+                } => {
+                    let status = match status.as_str() {
+                        "completed" => JobStatus::Completed,
+                        "failed" => JobStatus::Failed,
+                        _ => JobStatus::Stopped,
+                    };
+                    let exit_code = exit_code.or((status == JobStatus::Completed).then_some(0));
+                    engine.jobs.finish_background(&sess_id, &engine_job, status, exit_code, &summary, duration_ms);
+                }
                 stream_cli::StreamCliEvent::ToolResult { tool_use_id, content, is_error } => {
+                    let (code, body) = if is_error { jobs::split_exit_code(&content) } else { (Some(0), content.as_str()) };
+                    engine.jobs.finish_foreground(
+                        &sess_id,
+                        &tool_use_id,
+                        if is_error { JobStatus::Failed } else { JobStatus::Completed },
+                        code,
+                        body,
+                    );
                     if let Some((kind, name, target)) = pending_tools.remove(&tool_use_id) {
                         let obs = if kind == ItemKind::Command {
                             guardrail::ToolObservation::Command {
@@ -3827,6 +3939,8 @@ impl Engine {
                 }
             };
 
+            // 回合结束后仍有后台任务的长驻会话
+            let mut background_sess: Option<Arc<stream_cli::PersistentClaudeSession>> = None;
             let outcome = if let Some(fp) = claude_fp {
                 // P0：Claude 双向 stream-json 长驻复用 + 10 分钟空闲保活 + set_permission_mode 热切
                 if let Some(old_timer) = lock(&engine.claude_idle_timers).remove(&sess_id) {
@@ -3862,11 +3976,14 @@ impl Engine {
                             };
                             if let Some(old) = removed {
                                 old.shutdown().await;
+                                engine.jobs.settle_session(&sess_id);
                             }
                         }
                     }
-                } else if let Some(old) = engine.claude_sessions.lock().await.remove(&sess_id) {
+                } else if let Some(old) = existing.as_ref() {
+                    engine.claude_sessions.lock().await.remove(&sess_id);
                     old.shutdown().await;
+                    engine.jobs.settle_session(&sess_id);
                 }
 
                 let out = match turn_res {
@@ -3925,43 +4042,18 @@ impl Engine {
 
                 if let Some(sess_ref) = active_sess {
                     if sess_ref.is_alive() {
-                        let eng_weak = Arc::downgrade(&engine);
-                        let sid_key = sess_id.clone();
-                        let tid_key = task_id.clone();
-                        let sess_watch = sess_ref.clone();
-                        let ttl = sess_ref.idle_ttl();
-                        let timer = tokio::spawn(async move {
-                            tokio::time::sleep(ttl).await;
-                            let Some(eng) = eng_weak.upgrade() else { return };
-                            if !sess_watch.is_expired() || eng.is_task_runtime_busy(&tid_key) {
-                                return;
-                            }
-                            let removed = {
-                                let mut map = eng.claude_sessions.lock().await;
-                                if map.get(&sid_key).is_some_and(|c| Arc::ptr_eq(c, &sess_watch)) {
-                                    map.remove(&sid_key)
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(s) = removed {
-                                s.shutdown().await;
-                            }
-                            lock(&eng.claude_idle_timers).remove(&sid_key);
-                        });
-                        if let Some(prev_t) = lock(&engine.claude_idle_timers).insert(sess_id.clone(), timer) {
-                            prev_t.abort();
+                        if sess_ref.has_background() {
+                            background_sess = Some(sess_ref);
+                        } else {
+                            engine.arm_claude_idle_timer(sess_ref, &sess_id, &task_id);
                         }
                     } else {
-                        let mut map = engine.claude_sessions.lock().await;
-                        if map.get(&sess_id).is_some_and(|c| Arc::ptr_eq(c, &sess_ref)) {
-                            map.remove(&sess_id);
-                        }
+                        engine.forget_claude_session(&sess_ref, &sess_id).await;
                     }
                 }
                 out
             } else {
-                stream_cli::run_turn(req, cancel_rx, handle_event).await
+                stream_cli::run_turn(req, cancel_rx, &mut handle_event).await
             };
 
             {
@@ -3975,7 +4067,7 @@ impl Engine {
             {
                 engine.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
             }
-            if !recorded_agent_msg
+            if !recorded_agent_msg.load(Ordering::Relaxed)
                 && let Some(ref txt) = outcome.final_text
                 && !txt.trim().is_empty()
                 && let Ok(Some(it)) = lock(&engine.store).append_item(
@@ -3988,6 +4080,9 @@ impl Engine {
                 engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
             }
             engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+            if background_sess.is_none() {
+                engine.jobs.settle_session(&sess_id);
+            }
 
             let forced_stop = lock(&engine.rt).interrupt_requested.contains(&task_id);
             if outcome.interrupted || forced_stop {
@@ -3997,9 +4092,55 @@ impl Engine {
             } else {
                 let _ = engine.finish_turn(&task_id, &sess_id, &turn_id, TurnStatus::Completed, None);
             }
+
+            let Some(sess) = background_sess else { return };
+            let alive = sess
+                .pump_background(&claude_policy, stream_cli::CLAUDE_BACKGROUND_MAX, |ev| {
+                    // 续跑的累计账单只含它自己，不能覆盖本回合合计
+                    if !matches!(ev, stream_cli::StreamCliEvent::Usage { is_cumulative: true, .. }) {
+                        handle_event(ev);
+                    }
+                })
+                .await;
+            engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+            if !alive {
+                engine.forget_claude_session(&sess, &sess_id).await;
+            } else if !engine.is_task_runtime_busy(&task_id) {
+                engine.arm_claude_idle_timer(sess, &sess_id, &task_id);
+            }
         });
 
         Ok(turn)
+    }
+
+    /// 会话空闲超过保活时长后回收进程。
+    fn arm_claude_idle_timer(self: &Arc<Self>, sess: Arc<stream_cli::PersistentClaudeSession>, sess_id: &str, task_id: &str) {
+        let eng_weak = Arc::downgrade(self);
+        let (sid_key, tid_key) = (sess_id.to_string(), task_id.to_string());
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(sess.idle_ttl()).await;
+            let Some(eng) = eng_weak.upgrade() else { return };
+            if !sess.is_expired() || eng.is_task_runtime_busy(&tid_key) {
+                return;
+            }
+            sess.shutdown().await;
+            eng.forget_claude_session(&sess, &sid_key).await;
+            lock(&eng.claude_idle_timers).remove(&sid_key);
+        });
+        if let Some(prev) = lock(&self.claude_idle_timers).insert(sess_id.to_string(), timer) {
+            prev.abort();
+        }
+    }
+
+    /// 进程已退出的会话：移出复用表并结算其作业。已被新进程取代时只当旧会话处理，不动新会话。
+    async fn forget_claude_session(&self, sess: &Arc<stream_cli::PersistentClaudeSession>, sess_id: &str) {
+        let mut map = self.claude_sessions.lock().await;
+        if map.get(sess_id).is_some_and(|c| !Arc::ptr_eq(c, sess)) {
+            return;
+        }
+        map.remove(sess_id);
+        drop(map);
+        self.jobs.settle_session(sess_id);
     }
 
     /// 指定 Agent 当前可用的模型；`refresh` 时重新拉取。
@@ -4758,7 +4899,9 @@ impl Engine {
                         if let Some(s) = srv {
                             s.shutdown().await;
                         }
-                        lock(&engine.rt).threads.clear();
+                        let sessions: Vec<String> =
+                            lock(&engine.rt).threads.drain().map(|(_, t)| t.session_id).collect();
+                        sessions.iter().for_each(|sid| engine.jobs.settle_session(sid));
                     }
                     let _ = engine.finish_turn(
                         &task_id_owned,
@@ -5273,12 +5416,21 @@ impl Engine {
             "item/started" => {
                 if let (Some(turn_id), Some(item)) = (self.local_turn(tid, engine_turn), p.get("item")) {
                     let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    if ty == "commandExecution" {
+                        self.start_codex_job(&task_id, &session_id, &turn_id, item);
+                    }
                     if !matches!(ty, "userMessage" | "agentMessage" | "reasoning") {
                         self.emit(EngineEvent::ItemLive { task_id, turn_id, item: item.clone() });
                     }
                 }
             }
             "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" | "item/commandExecution/outputDelta" => {
+                if method == "item/commandExecution/outputDelta"
+                    && let (Some(key), Some(delta)) =
+                        (p.get("itemId").and_then(Value::as_str), p.get("delta").and_then(Value::as_str))
+                {
+                    self.jobs.append_output(&session_id, key, delta);
+                }
                 if let Some(turn_id) = self.local_turn(tid, engine_turn) {
                     let kind = match method {
                         "item/agentMessage/delta" => "agent",
@@ -5325,10 +5477,21 @@ impl Engine {
                 if let Some(it) = lock(&self.store).append_item(&turn_id, kind, eid, &compact_item(item))? {
                     self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                 }
-                if kind == ItemKind::Command
-                    && let Some(cmd) = item.get("command").and_then(Value::as_str)
-                {
-                    self.on_kb_local_read(&task_id, &turn_id, cmd);
+                if kind == ItemKind::Command {
+                    self.start_codex_job(&task_id, &session_id, &turn_id, item);
+                    let code = item.get("exitCode").and_then(Value::as_i64);
+                    let ok = item.get("status").and_then(Value::as_str) == Some("completed") && code.unwrap_or(0) == 0;
+                    self.jobs.finish_by_key(
+                        &session_id,
+                        eid.unwrap_or_default(),
+                        if ok { JobStatus::Completed } else { JobStatus::Failed },
+                        code,
+                        item.get("aggregatedOutput").and_then(Value::as_str),
+                        item.get("durationMs").and_then(Value::as_i64),
+                    );
+                    if let Some(cmd) = item.get("command").and_then(Value::as_str) {
+                        self.on_kb_local_read(&task_id, &turn_id, cmd);
+                    }
                 }
                 if kind == ItemKind::FileChange {
                     self.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
@@ -5545,6 +5708,20 @@ impl Engine {
         healthy
     }
 
+    fn start_codex_job(&self, task_id: &str, session_id: &str, turn_id: &str, item: &Value) {
+        let text = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or_default();
+        self.jobs.start(&NewJob {
+            task_id,
+            session_id,
+            turn_id,
+            item_key: text("id"),
+            kind: "command",
+            title: "",
+            command: text("command"),
+            background: false,
+        });
+    }
+
     fn finish_turn(&self, task_id: &str, session_id: &str, turn_id: &str, status: TurnStatus, failure: Option<(&str, &str)>) -> Result<()> {
         let (was_readonly, forced_stop, guardrail_pause) = {
             let mut rt = lock(&self.rt);
@@ -5631,6 +5808,9 @@ impl Engine {
             self.emit(EngineEvent::QuotaChanged);
         }
 
+        // codex 的命令可以比回合活得久，结束通知会晚到；其他引擎的前台命令随回合结束
+        let is_codex = lock(&self.rt).threads.values().any(|t| t.session_id == session_id);
+        self.jobs.settle_turn(session_id, turn_id, is_codex && effective_status == TurnStatus::Completed);
         let turn = lock(&self.store).finish_turn(turn_id, effective_status, effective_failure)?;
         let session = lock(&self.store).set_session_status(session_id, SessionStatus::Idle)?;
         let task_status = match effective_status {
@@ -8062,6 +8242,102 @@ for line in sys.stdin:
                 .any(|e| matches!(e, EngineEvent::Notify { title, .. } if title.contains("额度已耗尽"))),
             "应触发额度耗尽系统通知"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_background_jobs_are_registered_and_finish_after_the_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dp-jobs-e2e-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json, time, os
+def out(o): print(json.dumps(o), flush=True)
+def use(i, inp): out({"type":"assistant","message":{"content":[{"type":"tool_use","id":i,"name":"Bash","input":inp}]}})
+def res(i, text, err, extra): out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":i,"content":text,"is_error":err}]},"tool_use_result":extra})
+log = os.path.join(os.getcwd(), "bg.log")
+for raw in sys.stdin:
+    if json.loads(raw).get("type") != "user":
+        continue
+    out({"type":"system","subtype":"init","session_id":"s"})
+    use("fg", {"command":"false","description":"前台检查"})
+    res("fg", "Exit code 2\nhi", True, "Error")
+    use("bg", {"command":"make","description":"后台构建","run_in_background":True})
+    open(log, "w").write("tick\n")
+    out({"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"bg","is_backgrounded":True})
+    res("bg", "Command running in background", False, {"backgroundTaskId":"b1","backgroundOutputPath":log})
+    out({"type":"result","subtype":"success","result":"ok"})
+    time.sleep(0.6)
+    out({"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"bg","status":"failed","summary":"x failed with exit code 3","duration_ms":600})
+    out({"type":"system","subtype":"init","session_id":"s"})
+    out({"type":"assistant","message":{"content":[{"type":"text","text":"后台构建失败"}]}})
+    out({"type":"result","subtype":"success","result":"后台构建失败","origin":{"kind":"task-notification"}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+        engine
+            .agents_save(AgentConfig {
+                id: "mock-claude".into(),
+                name: "Mock".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::ClaudeStream,
+                explorer_tier: None,
+                command: Some(script.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: None,
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+        let d = engine
+            .create_task(NewTask { scratch: true, engine: Some("mock-claude".into()), ..Default::default() }, "构建".to_string())
+            .await
+            .unwrap();
+        let wait = |want: &'static str| {
+            let (engine, id) = (engine.clone(), d.task.id.clone());
+            async move {
+                for _ in 0..100 {
+                    let done = match want {
+                        "turn" => lock(engine.store()).task_detail(&id).unwrap().turns[0].status == TurnStatus::Completed,
+                        _ => engine.jobs_list(&id).unwrap().iter().all(|j| j.status != JobStatus::Running),
+                    };
+                    if done {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("等待 {want} 超时");
+            }
+        };
+        wait("turn").await;
+        let jobs = engine.jobs_list(&d.task.id).unwrap();
+        assert_eq!(jobs.len(), 2);
+        let bg = jobs.iter().find(|j| j.title == "后台构建").unwrap().clone();
+        assert_eq!((bg.status, bg.background), (JobStatus::Running, true), "回合结束后后台任务仍在运行");
+        assert_eq!(engine.job_output(&bg.id).unwrap().text, "tick\n");
+        let fg = jobs.iter().find(|j| j.title == "前台检查").unwrap();
+        assert_eq!((fg.status, fg.exit_code), (JobStatus::Failed, Some(2)));
+        assert_eq!(engine.job_output(&fg.id).unwrap().text, "hi");
+
+        wait("jobs").await;
+        let bg = engine.job_output(&bg.id).unwrap();
+        assert_eq!((bg.job.status, bg.job.exit_code, bg.text.as_str()), (JobStatus::Failed, Some(3), "tick\n"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let detail = lock(&store).task_detail(&d.task.id).unwrap();
+        assert!(
+            detail.items.iter().any(|i| i.payload["text"] == "后台构建失败"),
+            "自动续跑的回复要留在会话里"
+        );
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

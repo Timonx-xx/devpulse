@@ -368,4 +368,6 @@ ALTER TABLE turn_usage ADD COLUMN context_window INTEGER;
     super::bitable::SCHEMA,
     // 0013 —— 团队项目标识，用于归并同一项目的本地与团队两条登记
     "ALTER TABLE projects ADD COLUMN hub_slug TEXT;",
+    // 0014 —— 作业登记（命令 / 子智能体的启动、结果、退出码与输出），仅本机使用
+    super::jobs::SCHEMA,
 ];

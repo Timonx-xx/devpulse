@@ -653,3 +653,44 @@ fn task_source_is_local_and_removed_on_delete() {
     s.delete_task(&d.task.id).unwrap();
     assert!(s.meta_get(&format!("task_source:{}", d.task.id)).unwrap().is_none());
 }
+
+#[test]
+fn jobs_track_lifecycle_and_converge_on_restart() {
+    use super::jobs::{JobStatus, NewJob};
+    let dir = std::env::temp_dir().join(format!("dp-jobs-{}", new_id()));
+    let path = dir.join("t.db");
+    let (task_id, keep) = {
+        let mut s = Store::open(&path).unwrap();
+        let pid = s.add_project("demo", "/tmp/demo", None).unwrap().project.id;
+        let d = s.create_task(&NewTask { project_id: Some(pid), ..Default::default() }).unwrap();
+        let sid = d.sessions[0].id.clone();
+        let turn = s.start_turn(&sid, TurnIntent::Start, "x").unwrap();
+        let before = s.changes_since(0, 1000).unwrap().len();
+        let job = |key: &'static str| NewJob {
+            task_id: &d.task.id, session_id: &sid, turn_id: &turn.id, item_key: key,
+            kind: "command", title: "构建", command: "make", background: false,
+        };
+        let a = s.job_start(&job("a")).unwrap().unwrap();
+        assert!(s.job_start(&job("a")).unwrap().is_none(), "同一条目不重复登记");
+        let b = s.job_start(&job("b")).unwrap().unwrap();
+
+        let done = s.job_finish(&a.id, JobStatus::Failed, Some(2), "boom", Some(0)).unwrap().unwrap();
+        assert_eq!((done.status, done.exit_code, done.ended_at), (JobStatus::Failed, Some(2), Some(done.started_at)));
+        assert!(s.job_finish(&a.id, JobStatus::Completed, Some(0), "", None).unwrap().is_none(), "真实结果不被改写");
+        assert_eq!(s.job_output(&a.id).unwrap(), "boom");
+
+        s.job_set_background(&b.id, Some("bg-1"), Some("/tmp/out")).unwrap();
+        assert_eq!(s.job_find(&sid, "bg-1").unwrap().unwrap().id, b.id);
+        assert_eq!(s.jobs_of_task(&d.task.id).unwrap()[0].id, b.id, "运行中排在最前");
+        assert_eq!(s.changes_since(0, 1000).unwrap().len(), before, "作业不进入同步日志");
+        (d.task.id, b.id)
+    };
+    let mut s = Store::open(&path).unwrap();
+    let b = s.job_get(&keep).unwrap();
+    assert_eq!(b.status, JobStatus::Stopped);
+    assert!(b.ended_at.is_some());
+    s.delete_task(&task_id).unwrap();
+    assert!(s.jobs_of_task(&task_id).unwrap().is_empty());
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}

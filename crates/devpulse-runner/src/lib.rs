@@ -21,6 +21,7 @@ pub mod grafana;
 pub mod guardrail;
 pub mod history;
 pub mod hooks;
+pub mod jobs;
 pub mod kb_health;
 pub mod kb_mcp;
 pub mod kb_qa;

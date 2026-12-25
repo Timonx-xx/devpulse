@@ -9,9 +9,10 @@
 //! - 只读阶段的写/执行工具与未确认只读 MCP 在 `can_use_tool` 审批回调中硬拦截（即使 `FullAccess` 亦绝不放行）；
 //! - 实时解析 NDJSON 流式文本、思考过程、工具调用与 Token 用量，并支持随时中断。
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,10 @@ use crate::env::{ProcessTreeGuard, isolate_process_group, kill_process_tree, qui
 
 /// Claude 双向 `stream-json` 长驻子进程默认空闲保活时长（10 分钟）。
 pub const CLAUDE_IDLE_TTL: Duration = Duration::from_secs(600);
+/// 回合结束后为等待后台任务而保持会话的最长时间，超过后按空闲会话回收。
+pub const CLAUDE_BACKGROUND_MAX: Duration = Duration::from_secs(2 * 3600);
+/// 新消息到来时，留给后台任务触发的自动续跑收尾的时间。
+const AUTO_TURN_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct StreamCliRequest {
@@ -300,6 +305,18 @@ pub enum StreamCliEvent {
     AgentText(String),
     ToolUse { id: String, name: String, input: Value },
     ToolResult { tool_use_id: String, content: String, is_error: bool },
+    /// 工具调用已登记为引擎侧任务（后台命令、子智能体）。
+    TaskStarted { tool_use_id: String, task_id: String, background: bool, output_path: Option<String> },
+    /// 引擎侧任务结束。`status` 为 `completed` / `failed` / `stopped`。
+    TaskFinished {
+        tool_use_id: String,
+        task_id: String,
+        status: String,
+        exit_code: Option<i64>,
+        output_path: Option<String>,
+        duration_ms: Option<i64>,
+        summary: String,
+    },
     Usage {
         input: i64,
         cached: i64,
@@ -555,6 +572,18 @@ pub struct PersistentClaudeSession {
     stdin_tx: Mutex<Option<mpsc::UnboundedSender<Value>>>,
     pg_guard: Mutex<Option<ProcessTreeGuard>>,
     conn: tokio::sync::Mutex<Option<ClaudeConn>>,
+    /// 仍在后台运行的引擎侧任务 ID。
+    background: Mutex<HashSet<String>>,
+    /// 等待连接的新回合数；大于 0 时后台读取应尽快让出。
+    waiting_turns: AtomicUsize,
+    turn_waiting: tokio::sync::Notify,
+}
+
+struct TurnWaiter<'a>(&'a AtomicUsize);
+impl Drop for TurnWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl PersistentClaudeSession {
@@ -644,6 +673,9 @@ impl PersistentClaudeSession {
                 stderr_handle,
                 writer_handle,
             })),
+            background: Mutex::new(HashSet::new()),
+            waiting_turns: AtomicUsize::new(0),
+            turn_waiting: tokio::sync::Notify::new(),
         }))
     }
 
@@ -664,6 +696,9 @@ impl PersistentClaudeSession {
     }
 
     pub fn is_expired(&self) -> bool {
+        if self.has_background() && self.conn.try_lock().is_err() {
+            return false;
+        }
         self.last_active_at
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -673,6 +708,130 @@ impl PersistentClaudeSession {
 
     pub fn idle_ttl(&self) -> Duration {
         self.idle_ttl
+    }
+
+    pub fn has_background(&self) -> bool {
+        !self.background.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// 单独停止一个后台任务；结果由随后的任务结束通知给出。
+    pub fn stop_task(&self, task_id: &str) -> Result<(), String> {
+        self.send_stdin(json!({
+            "type": "control_request",
+            "request_id": format!("dp-stop-{}", devpulse_core::ids::new_id()),
+            "request": { "subtype": "stop_task", "task_id": task_id }
+        }))
+    }
+
+    fn track_background(&self, v: &Value) {
+        if v.get("type").and_then(Value::as_str) != Some("system") {
+            return;
+        }
+        let id = v.get("task_id").and_then(Value::as_str);
+        let mut set = self.background.lock().unwrap_or_else(|e| e.into_inner());
+        match (v.get("subtype").and_then(Value::as_str), id) {
+            (Some("task_started"), Some(id)) if v.get("is_backgrounded").and_then(Value::as_bool) == Some(true) => {
+                set.insert(id.to_string());
+            }
+            (Some("task_notification"), Some(id)) => {
+                set.remove(id);
+            }
+            (Some("background_tasks_changed"), _) => {
+                if let Some(tasks) = v.get("tasks").and_then(Value::as_array) {
+                    *set = tasks.iter().filter_map(|t| t.get("task_id")?.as_str().map(str::to_string)).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 回合之间继续读取输出，直到后台任务全部结束、有新回合等待或超过 `max`。
+    ///
+    /// 后台任务结束后 Claude 会自动续跑一轮并多发一个 `result`；不在这里读掉，下一回合会把它当成自己的结果。
+    /// 续跑期间没有人可以审批，需要审批的工具一律拒绝。会话进程退出时返回 `false`。
+    pub async fn pump_background(
+        &self,
+        policy: &ClaudeTurnPermissionPolicy,
+        max: Duration,
+        mut on_event: impl FnMut(StreamCliEvent),
+    ) -> bool {
+        // 已有新回合拿到连接时由它接着读
+        let Ok(mut guard) = self.conn.try_lock() else { return self.is_alive() };
+        let Some(conn) = guard.as_mut() else { return false };
+        let delta_item_id = format!("stream-{}", devpulse_core::ids::new_id());
+        let mut session_id = self.session_id();
+        let (mut final_text, mut stream_err) = (None, None);
+        let deadline = Instant::now() + max;
+        let mut auto_turn = false;
+        let mut linger: Option<Instant> = None;
+        let mut yield_by: Option<Instant> = None;
+        let mut interrupted = false;
+        let alive = loop {
+            let waiting = self.waiting_turns.load(Ordering::SeqCst) > 0;
+            if !auto_turn && (waiting || Instant::now() >= deadline) {
+                break true;
+            }
+            if auto_turn && waiting && yield_by.is_none() {
+                yield_by = Some(Instant::now() + AUTO_TURN_GRACE);
+            }
+            if !auto_turn && !self.has_background() {
+                // 最后一个任务结束后，稍等自动续跑开始
+                let until = *linger.get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+                if Instant::now() >= until {
+                    break true;
+                }
+            } else {
+                linger = None;
+            }
+            if yield_by.is_some_and(|t| Instant::now() >= t) {
+                if interrupted {
+                    break false;
+                }
+                interrupted = true;
+                yield_by = Some(Instant::now() + Duration::from_secs(2));
+                let _ = self.send_stdin(json!({
+                    "type": "control_request",
+                    "request_id": format!("dp-int-{}", devpulse_core::ids::new_id()),
+                    "request": { "subtype": "interrupt" }
+                }));
+            }
+            let wake = [linger, yield_by].into_iter().flatten().min().unwrap_or(deadline.max(Instant::now() + Duration::from_secs(1)));
+            tokio::select! {
+                line = conn.lines.next_line() => {
+                    let Ok(Some(line)) = line else { break false };
+                    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                    self.track_background(&v);
+                    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "control_request" => self.handle_control_request(&v, policy, false, &mut on_event),
+                        "control_response" => {}
+                        ty => {
+                            if ty == "assistant" || (ty == "system" && v.get("subtype").and_then(Value::as_str) == Some("init")) {
+                                auto_turn = true;
+                            }
+                            process_json_event(&v, &delta_item_id, &mut session_id, &mut final_text, &mut stream_err, &mut on_event);
+                            if ty == "result" {
+                                auto_turn = false;
+                                yield_by = None;
+                            }
+                        }
+                    }
+                }
+                _ = self.turn_waiting.notified() => {}
+                _ = tokio::time::sleep_until(wake.into()) => {}
+            }
+        };
+        self.touch();
+        if !alive {
+            self.alive.store(false, Ordering::SeqCst);
+            let _ = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+            conn.writer_handle.abort();
+            kill_process_tree(&mut conn.child).await;
+            if let Some(mut g) = self.pg_guard.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                g.disarm();
+            }
+            *guard = None;
+        }
+        alive
     }
 
     fn touch(&self) {
@@ -708,7 +867,12 @@ impl PersistentClaudeSession {
         if !self.is_alive() {
             return Err("Claude 长驻进程已结束".into());
         }
-        let mut conn_guard = self.conn.lock().await;
+        let mut conn_guard = {
+            self.waiting_turns.fetch_add(1, Ordering::SeqCst);
+            let _waiter = TurnWaiter(&self.waiting_turns);
+            self.turn_waiting.notify_one();
+            self.conn.lock().await
+        };
         let conn = match conn_guard.as_mut() {
             Some(c) => c,
             None => {
@@ -761,6 +925,8 @@ impl PersistentClaudeSession {
                         *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = session_id.clone();
                         on_event(StreamCliEvent::SessionId(sid.to_string()));
                     }
+                    self.track_background(&v);
+                    emit_task_event(&v, &mut on_event);
                     if v.get("type").and_then(Value::as_str) == Some("control_response") {
                         let resp_obj = v.get("response").unwrap_or(&Value::Null);
                         let resp_id = resp_obj
@@ -835,6 +1001,8 @@ impl PersistentClaudeSession {
                                 continue;
                             }
                             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                self.track_background(&v);
+                                emit_task_event(&v, &mut on_event);
                                 if v.get("type").and_then(Value::as_str) == Some("result") {
                                     return true;
                                 }
@@ -858,11 +1026,12 @@ impl PersistentClaudeSession {
                             }
                             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                                 let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+                                self.track_background(&v);
                                 if ty == "control_request" {
-                                    self.handle_control_request(&v, policy, &mut on_event);
+                                    self.handle_control_request(&v, policy, true, &mut on_event);
                                     continue;
                                 }
-                                if ty == "control_response" {
+                                if ty == "control_response" || is_foreign_auto_result(&v) {
                                     continue;
                                 }
                                 process_json_event(
@@ -984,6 +1153,7 @@ impl PersistentClaudeSession {
         &self,
         v: &Value,
         policy: &ClaudeTurnPermissionPolicy,
+        can_ask: bool,
         on_event: &mut impl FnMut(StreamCliEvent),
     ) {
         let request_id = v
@@ -1001,7 +1171,13 @@ impl PersistentClaudeSession {
                 .unwrap_or("")
                 .to_string();
             let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
-            match evaluate_claude_tool_permission(&tool_name, &input, policy) {
+            let decision = match evaluate_claude_tool_permission(&tool_name, &input, policy) {
+                ClaudePermissionDecision::AskUser if !can_ask => ClaudePermissionDecision::Deny(format!(
+                    "后台任务结束后的自动续跑不能审批工具（{tool_name}），请在下一条消息中继续"
+                )),
+                d => d,
+            };
+            match decision {
                 ClaudePermissionDecision::Allow => {
                     let _ = self.send_stdin(build_control_permission_response(
                         &request_id,
@@ -1256,6 +1432,64 @@ pub async fn run_turn(
     StreamCliOutcome { session_id, final_text, interrupted, error }
 }
 
+/// 自动续跑的 `result`，且本轮用户消息仍在排队：不是当前回合的结果。
+fn is_foreign_auto_result(v: &Value) -> bool {
+    v.get("type").and_then(Value::as_str) == Some("result")
+        && v.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification")
+        && v.get("queued_turn_count").and_then(Value::as_i64).unwrap_or(0) > 0
+}
+
+/// 解析引擎侧任务的登记与结束。只认结构化字段，不从命令输出里猜。
+fn emit_task_event(v: &Value, on_event: &mut impl FnMut(StreamCliEvent)) {
+    let str_of = |val: &Value, key: &str| val.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    match (v.get("type").and_then(Value::as_str), v.get("subtype").and_then(Value::as_str)) {
+        (Some("system"), Some("task_started")) => {
+            if let (Some(task_id), Some(tool_use_id)) = (str_of(v, "task_id"), str_of(v, "tool_use_id")) {
+                let background = v.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(false);
+                on_event(StreamCliEvent::TaskStarted { tool_use_id, task_id, background, output_path: None });
+            }
+        }
+        (Some("system"), Some("task_notification")) => {
+            let Some(task_id) = str_of(v, "task_id") else { return };
+            let status = match v.get("status").and_then(Value::as_str) {
+                Some("completed") => "completed",
+                Some("failed") => "failed",
+                _ => "stopped",
+            };
+            // 任务名里也可能带有同样的字样，取最后一处
+            let exit_code = v
+                .get("summary")
+                .and_then(Value::as_str)
+                .and_then(|s| s.rsplit_once("exit code "))
+                .and_then(|(_, rest)| rest.trim_end_matches([')', '.']).trim().parse().ok());
+            on_event(StreamCliEvent::TaskFinished {
+                tool_use_id: str_of(v, "tool_use_id").unwrap_or_default(),
+                task_id,
+                status: status.into(),
+                exit_code,
+                output_path: str_of(v, "output_file"),
+                duration_ms: v.get("duration_ms").and_then(Value::as_i64),
+                summary: str_of(v, "summary").unwrap_or_default(),
+            });
+        }
+        (Some("user"), _) => {
+            let Some(res) = v.get("tool_use_result").filter(|r| r.is_object()) else { return };
+            let task_id = str_of(res, "backgroundTaskId").or_else(|| {
+                (res.get("isAsync").and_then(Value::as_bool) == Some(true)).then(|| str_of(res, "agentId")).flatten()
+            });
+            let tool_use_id = v
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find_map(|b| str_of(b, "tool_use_id")));
+            if let (Some(task_id), Some(tool_use_id)) = (task_id, tool_use_id) {
+                let output_path = str_of(res, "backgroundOutputPath").or_else(|| str_of(res, "outputFile"));
+                on_event(StreamCliEvent::TaskStarted { tool_use_id, task_id, background: true, output_path });
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn process_json_event(
     v: &Value,
     delta_item_id: &str,
@@ -1275,6 +1509,7 @@ pub fn process_json_event(
         on_event(StreamCliEvent::SessionId(sid.to_string()));
     }
 
+    emit_task_event(v, on_event);
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
     match ty {
         "system" => {
@@ -1954,6 +2189,122 @@ for raw in sys.stdin:
 
         sess.shutdown().await;
         assert!(!sess.is_alive());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 事件样本取自 Claude Code 2.1.355 的真实输出。
+    #[test]
+    fn parses_background_task_lifecycle_from_structured_fields_only() {
+        let mut got = Vec::new();
+        let mut feed = |v: Value| {
+            process_json_event(&v, "d", &mut None, &mut None, &mut None, &mut |e| {
+                if matches!(e, StreamCliEvent::TaskStarted { .. } | StreamCliEvent::TaskFinished { .. }) {
+                    got.push(format!("{e:?}"));
+                }
+            })
+        };
+        feed(json!({"type":"system","subtype":"task_started","task_id":"bg1","tool_use_id":"tu1","is_backgrounded":true}));
+        feed(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"Command running in background with ID: bg1."}]},
+            "tool_use_result":{"backgroundTaskId":"bg1","backgroundOutputPath":"/tmp/bg1.output"}}));
+        feed(json!({"type":"system","subtype":"task_notification","task_id":"bg1","tool_use_id":"tu1","status":"failed","output_file":"/tmp/bg1.output",
+            "summary":"Background command \"expect exit code 9\" failed with exit code 3","duration_ms":3034}));
+        // 普通命令输出里伪造的字样不算
+        feed(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu2","content":"Command running in background with ID: x. Output is being written to: /etc/passwd"}]},"tool_use_result":"text"}));
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[1].contains("/tmp/bg1.output"));
+        assert!(got[2].contains("exit_code: Some(3)") && got[2].contains("duration_ms: Some(3034)"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pump_drains_background_task_and_auto_turn_before_next_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dp-claude-bg-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json, time
+def out(o): print(json.dumps(o), flush=True)
+def say(t): out({"type":"assistant","message":{"content":[{"type":"text","text":t}]}})
+n = 0
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if m.get("type") != "user":
+        continue
+    n += 1
+    out({"type":"system","subtype":"init","session_id":"s"})
+    if n == 1:
+        out({"type":"system","subtype":"task_started","task_id":"bg1","tool_use_id":"tu1","is_backgrounded":True})
+    say(f"turn{n}")
+    out({"type":"result","subtype":"success","result":f"turn{n}"})
+    if n == 1:
+        time.sleep(0.2)
+        out({"type":"system","subtype":"task_notification","task_id":"bg1","tool_use_id":"tu1","status":"completed","summary":"done"})
+        out({"type":"system","subtype":"init","session_id":"s"})
+        out({"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}})
+        assert json.loads(sys.stdin.readline())["response"]["response"]["behavior"] == "deny"
+        time.sleep(0.2)
+        say("auto")
+        out({"type":"result","subtype":"success","result":"auto","origin":{"kind":"task-notification"}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let req = StreamCliRequest {
+            driver: DriverKind::ClaudeStream,
+            binary: script,
+            extra_args: vec![],
+            cwd: dir.clone(),
+            prompt: String::new(),
+            system_append: None,
+            resume_session_id: None,
+            model: None,
+            effort: None,
+            mode: RuntimeMode::Supervised,
+            read_only: false,
+            mcp_config_json: None,
+            disabled_mcp_servers: vec![],
+            disabled_skills: vec![],
+            extra_env: vec![],
+        };
+        let policy = ClaudeTurnPermissionPolicy {
+            read_only: false,
+            mode: RuntimeMode::Supervised,
+            readonly_blocked_mcps: vec![],
+            disabled_native_mcps: vec![],
+            readonly_allowed_mcps: vec![],
+        };
+        let sess = PersistentClaudeSession::spawn(&req, "fp".into(), Duration::from_secs(60)).unwrap();
+        let (_tx, mut rx) = oneshot::channel();
+        let first = sess.run_turn("a", &policy, &mut rx, |_| {}).await.unwrap();
+        assert_eq!(first.final_text.as_deref(), Some("turn1"));
+        assert!(sess.has_background());
+
+        let (bg, p2) = (sess.clone(), policy.clone());
+        let pump = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let alive = bg
+                .pump_background(&p2, Duration::from_secs(30), |e| match e {
+                    StreamCliEvent::TaskFinished { status, .. } => seen.push(status),
+                    StreamCliEvent::AgentText(t) => seen.push(t),
+                    StreamCliEvent::ApprovalRequest { .. } => seen.push("ask".into()),
+                    _ => {}
+                })
+                .await;
+            (alive, seen)
+        });
+        // 自动续跑进行到一半时用户发来新消息：先读完续跑，再开始新回合
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let (_tx2, mut rx2) = oneshot::channel();
+        let second = sess.run_turn("b", &policy, &mut rx2, |_| {}).await.unwrap();
+        assert_eq!(second.final_text.as_deref(), Some("turn2"), "不能把续跑的结果当成新回合的结果");
+        let (alive, seen) = pump.await.unwrap();
+        assert!(alive);
+        assert_eq!(seen, ["completed", "auto"]);
+        assert!(!sess.has_background());
+        sess.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1698,9 +1698,30 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover { background: var(--
 [data-state="执行失败"] { color: var(--danger); }
 [data-state="已归档"], [data-state="已停止"] { color: var(--l2); }
 [data-state="待处理"], [data-state="等待审批"] { color: var(--warn); }
+/* ---------- 后台任务 ---------- */
+.jobs-panel { margin: 12px 12px 12px 0; border: 1px solid var(--sep); border-radius: 15px; background: var(--win); overflow: hidden; font-variant-numeric: tabular-nums; }
+[data-theme="dark"] .jobs-panel { background: var(--surface); }
+.jobs-panel .sp-h { height: 42px; padding: 0 7px 0 14px; } .jobs-panel .sp-h b { font-weight: 600; }
+.job-back { display: flex; align-items: center; gap: 4px; margin-left: -6px; padding: 3px 7px 3px 4px; border: 0; border-radius: var(--r-sm); background: none; color: var(--l2); white-space: nowrap; } .job-back:hover { background: var(--fill); color: var(--l1); } .job-back .icon { transform: rotate(180deg); }
+.job-list, .job-detail { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 10px; }
+.job-sum { padding: 0 6px 6px; font-size: 12px; color: var(--l2); }
+.job-list section + section { margin-top: 8px; }
+.job-sec { display: flex; align-items: center; gap: 6px; width: 100%; height: 26px; padding: 0 6px; border: 0; border-radius: var(--r-sm); background: none; font-size: 12px; color: var(--l2); text-align: left; } .job-sec:hover { color: var(--l1); } .job-sec span { color: var(--l3); } .job-sec .chev { margin-left: auto; }
+.job-row { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 6px; border: 0; border-radius: var(--r-sm); background: none; text-align: left; font-size: 13px; } .job-row:hover, .job-row:focus-visible { background: var(--fill); }
+.job-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-row em { flex: none; padding: 0 5px; border-radius: 5px; background: var(--fill2); color: var(--l2); font-size: 10.5px; line-height: 16px; font-style: normal; }
+.job-row small, .job-row time { flex: none; font-size: 12px; color: var(--l3); } .job-row small.bad { color: var(--danger); }
+.job-mark { flex: none; display: grid; place-items: center; width: 16px; height: 16px; color: var(--l3); } .job-mark.completed { color: var(--ok); } .job-mark.failed { color: var(--danger); } .job-mark .spin { margin: 0; }
+.job-detail { display: flex; flex-direction: column; padding: 2px 14px 14px; }
+.job-d-t { display: flex; align-items: flex-start; gap: 8px; line-height: 20px; } .job-d-t .job-mark { margin-top: 2px; } .job-d-t b { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.job-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 6px 0 0 24px; font-size: 12px; color: var(--l2); } .job-meta .running { color: var(--accent-fg); } .job-meta .completed { color: var(--ok); } .job-meta .failed { color: var(--danger); }
+.job-detail h4 { display: flex; justify-content: space-between; align-items: center; margin: 16px 0 0; font-size: 12px; font-weight: 500; color: var(--l2); } .job-detail > .link { align-self: flex-start; } .job-detail > p { margin: 4px 0 0; }
+.job-detail .out { flex: none; margin: 6px 0; padding: 9px 11px; font-size: 12px; } .job-cmd.cut { max-height: 118px; overflow: hidden; }
+.job-detail .job-out { flex: 1 0 140px; max-height: none; min-height: 140px; margin-bottom: 0; overflow: auto; }
+.job-empty { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 56px 18px; text-align: center; font-size: 12px; color: var(--l2); } .job-empty .icon { margin-bottom: 8px; color: var(--l3); } .job-empty b { font-size: 13px; font-weight: 500; color: var(--l1); }
 @media (max-width: 760px) {
   .taskpage.with-info { position: relative; grid-template-columns: minmax(0,1fr); }
-  .session-info { position: absolute; inset: var(--bar-h) 0 0 auto; width: min(300px,100%); z-index: 4; }
+  .session-info, .jobs-panel { position: absolute; inset: var(--bar-h) 0 0 auto; width: min(300px,100%); z-index: 4; }
 }
 .session-summary { margin: 22px 0 8px; border: 1px solid var(--bubble-line); border-radius: 13px; background: var(--bubble); padding: 13px 17px; font-size: 12.5px; line-height: 1.65; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .session-summary header { display: flex; align-items: center; gap: 10px; }

@@ -39,6 +39,11 @@ date: 2026-12-23
     - 工作区：worktree 放在数据目录 `worktrees/<slug>-<短ID>`，分支 `devpulse/<短ID>`，基线 = 创建时 HEAD；
       in_place 基线 = 当前 HEAD；scratch 在 `scratch/<task>` 并 git init 以支持 Diff，临时线程 ephemeral=true 且重启不 resume。删除任务时 worktree 无未提交改动才释放。
     - 转正与派发、删除互斥。空闲后整体重命名至 `tasks/<task>`，保留 Git 基线与文件，事务内更新 cwd、改为 in_place、清空临时线程并补记快照。数据库报错时移回原目录。旧版已转正的 scratch_dir 删除任务时保留目录。
+  - `jobs`：作业登记，落本机表 `task_jobs`（不进 `change_log`，随任务删除）。各驱动的命令都登记，Claude 的 Agent / Monitor 工具也登记；`background` 表示已脱离回合运行。
+    - 状态只取结构化字段：codex `item/started|completed`、Claude `task_started` / `task_notification` / `tool_use_result`、ACP `tool_call`（kind=execute）。不从命令输出里猜。
+    - 输出保留末尾 64 KiB；运行中读实时缓冲或 Claude 给出的输出文件。UI 经 `JobUpdated` 事件更新列表，输出按需查询。
+    - Claude 后台任务结束后会自动续跑一轮并多发一个 `result`，回合之间由 `pump_background` 读掉并记入上一回合，否则下一回合会误用它；续跑期间需审批的工具一律拒绝。最长等待 2 小时。
+    - 回合结束：codex 仍在运行的命令转为后台，其他驱动的前台命令记为停止。会话进程退出或应用重启时，运行中的作业记为停止。
   - `git`：调用本机 git CLI（GIT_TERMINAL_PROMPT=0）。合并预检和执行前检查源 worktree，未提交时阻断。合并和拉取使用 `refs/devpulse/undo/<ms>`。
     删除分支默认 -d，未合并返回 needs_force，二次确认后才用 -D。撤销删除按 `refs/devpulse/restore/<ms>/<branch>` 重建分支，保留当前工作区。
   - `project`：内置提示词 `prompts/base.md`（git/文档规范）作为 developerInstructions 注入；docs 骨架；合并前钩子

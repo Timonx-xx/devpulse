@@ -3,6 +3,7 @@ import { AgentMark } from "../components/AgentMark";
 import { CommandBody, outputPreview } from "../components/CodeBlock";
 import { SessionSummary } from "../components/SessionSummary";
 import { SessionInfo } from "../components/SessionInfo";
+import { JobsPanel, shortCmd } from "../components/JobsPanel";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
@@ -30,12 +31,14 @@ const TOOLISH = new Set(["command", "tool_call", "file_change", "reasoning"]);
 export function TaskPage({ taskId }: { taskId: string }) {
   const detail = useStore((s) => s.details[taskId]);
   const live = useStore((s) => liveOf(s, taskId));
+  const jobs = useStore((s) => s.jobs?.[taskId]);
+  const runningJobs = jobs?.filter((j) => j.status === "running").length ?? 0;
   const pending = useStore((s) => s.pendingApprovals);
   const projects = useStore((s) => s.projects);
   const activeTeam = useStore(activeTeamOf);
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
-  const [panel, setPanel] = useState<"info" | "changes" | null>(() => window.innerWidth >= 1180 ? "info" : null);
+  const [panel, setPanel] = useState<"info" | "jobs" | "changes" | null>(() => window.innerWidth >= 1180 ? "info" : null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
 
@@ -62,6 +65,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   useEffect(() => {
     if (!detail) actions.loadDetail(taskId);
   }, [taskId, detail]);
+  useEffect(() => { actions.loadJobs?.(taskId); }, [taskId]);
 
   useEffect(() => {
     if (!detail?.task.archived_at) {
@@ -221,7 +225,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     }
   };
   return (
-    <div className={"taskpage" + (panel === "info" ? " with-info" : panel ? " with-panel" : "")}>
+    <div className={"taskpage" + (panel === "info" || panel === "jobs" ? " with-info" : panel ? " with-panel" : "")}>
       <Toolbar>
         <AgentMark engine={session.engine} />
         <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
@@ -254,6 +258,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
         )}
         <button className={"btn icon ghost" + (panel === "info" ? " on" : "")} aria-pressed={panel === "info"} onClick={() => setPanel(panel === "info" ? null : "info")} title="会话信息" aria-label="会话信息">
           <Icon name="info" />
+        </button>
+        <button className={"btn icon ghost badged" + (panel === "jobs" ? " on" : "")} aria-pressed={panel === "jobs"} onClick={() => setPanel(panel === "jobs" ? "info" : "jobs")}
+          title={panel === "jobs" ? "切换到环境信息" : runningJobs ? `有 ${runningJobs} 条后台任务正在执行` : "后台任务"} aria-label={runningJobs ? `后台任务，${runningJobs} 条正在执行` : "后台任务"}>
+          <Icon name="layers" />{runningJobs > 0 && <em className="badge">{runningJobs > 99 ? "99+" : runningJobs}</em>}
         </button>
         <MoreMenu detail={detail} running={running} onCompact={handleCompact} />
         {!foreign && session.workspace_mode !== "empty_dir" && (
@@ -373,6 +381,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
         {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} running={running} inAnalysisPhase={inAnalysisPhase} switchReq={switchReq} />}
       </div>
       {panel === "info" && <SessionInfo detail={detail} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
+      {panel === "jobs" && <JobsPanel taskId={task.id} jobs={jobs} foreign={foreign} onClose={() => setPanel(null)} />}
       {panel === "changes" && !foreign && (
         <ChangesPanel
           detail={detail}
@@ -690,11 +699,6 @@ function TurnView({
 
 function fmtDur(s: number) {
   return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
-}
-
-function shortCmd(c: string) {
-  const m = /^\S*(?:zsh|bash|sh|pwsh|powershell)(?:\.exe)?\s+-\w*c\s+(['"])([\s\S]*)\1$/.exec(c ?? "");
-  return m ? m[2] : c;
 }
 
 function ToolGroup({ items }: { items: TurnItem[] }) {

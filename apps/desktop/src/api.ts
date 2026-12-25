@@ -457,6 +457,16 @@ export interface HubProjectMember {
   added_at: number;
   disabled: boolean;
 }
+export type JobStatus = "running" | "completed" | "failed" | "stopped";
+/** Agent 在本机启动的一条命令或子智能体。 */
+export interface TaskJob {
+  id: string; task_id: string; session_id: string; turn_id: string;
+  kind: string; title: string; command: string;
+  /** 已脱离回合在后台运行 */
+  background: boolean;
+  status: JobStatus; exit_code: number | null; started_at: number; ended_at: number | null;
+}
+export interface JobOutput { job: TaskJob; text: string; truncated: boolean }
 export interface TaskDetail { source?: TaskSource | null; task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
 export interface ProjectView {
   id: string; space_id: string; name: string; remote_url: string | null;
@@ -1622,6 +1632,7 @@ export type EngineEvent =
   | { type: "quota_changed" }
   | { type: "usage_updated"; task_id: string; usage: TurnUsage }
   | { type: "item_appended"; task_id: string; item: TurnItem }
+  | { type: "job_updated"; task_id: string; job: TaskJob }
   | { type: "item_live"; task_id: string; turn_id: string; item: any }
   | { type: "delta"; task_id: string; turn_id: string; item_id: string; kind: string; delta: string }
   | { type: "plan_updated"; task_id: string; turn_id: string; plan: any }
@@ -1885,6 +1896,10 @@ export const api = {
   taskConfirmExecute: (taskId: string, prompt?: string | null) =>
     invoke<Turn>("task_confirm_execute", { taskId, prompt: prompt ?? null }),
   compactTask: (taskId: string) => invoke<Turn>("compact_task", { taskId }),
+  taskJobs: (taskId: string) => invoke<TaskJob[]>("task_jobs", { taskId }),
+  taskJobOutput: (jobId: string) => invoke<JobOutput>("task_job_output", { jobId }),
+  /** 不传 jobId 时停止该任务全部运行中作业 */
+  taskJobStop: (taskId: string, jobId?: string) => invoke<void>("task_job_stop", { taskId, jobId: jobId ?? null }),
   interrupt: (taskId: string) => invoke<void>("interrupt", { taskId }),
   respondApproval: (approvalId: string, decision: string) => invoke<void>("respond_approval", { approvalId, decision }),
   pendingApprovals: () => invoke<string[]>("pending_approvals"),

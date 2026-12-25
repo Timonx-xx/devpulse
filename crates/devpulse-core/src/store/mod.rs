@@ -6,6 +6,7 @@
 pub mod bitable;
 mod drift;
 mod feishu;
+pub mod jobs;
 pub mod migrations;
 mod project_merge;
 mod requirements;
@@ -975,6 +976,7 @@ impl Store {
         self.ensure_local_exec(id)?;
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM meta WHERE key=?1", [format!("task_source:{id}")])?;
+        tx.execute("DELETE FROM task_jobs WHERE task_id=?1", [id])?;
         if task.scratch {
             tx.execute(
                 "DELETE FROM turn_items WHERE session_id IN (SELECT id FROM sessions WHERE task_id=?1)",
@@ -1437,6 +1439,8 @@ fn converge_after_restart(conn: &mut Connection, device_id: &str) -> Result<()> 
             }
         }
     }
+    // 作业是上个进程的子进程，随应用退出而终止
+    tx.execute("UPDATE task_jobs SET status='stopped', ended_at=?1 WHERE status='running'", [now])?;
     tx.commit()?;
     Ok(())
 }

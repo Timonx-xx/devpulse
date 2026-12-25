@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateProgress, errText } from "./api";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 
 export type View =
@@ -51,6 +51,8 @@ interface State {
   view: View;
   details: Record<string, TaskDetail>;
   live: Record<string, Live>;
+  /** 任务的作业记录，打开任务时加载，之后由事件更新 */
+  jobs: Record<string, TaskJob[]>;
   unread: Record<string, boolean>;
   pendingApprovals: Set<string>;
   toasts: Toast[];
@@ -101,6 +103,7 @@ let state: State = {
   view: { kind: "new" },
   details: {},
   live: {},
+  jobs: {},
   unread: {},
   pendingApprovals: new Set(),
   toasts: [],
@@ -183,6 +186,16 @@ export function scopedTasksOf(s: State): Task[] {
 function resolveActiveSpaceId(spaces: Space[], current: string | null): string | null {
   if (current && spaces.some((sp) => sp.id === current)) return current;
   return spaces.find((sp) => sp.kind === "local")?.id ?? spaces[0]?.id ?? null;
+}
+
+/** 合并作业并按启动时间倒序。查询结果可能晚于事件到达，已结束的不会退回运行中。 */
+export function mergeJobs(cur: TaskJob[], next: TaskJob[]): TaskJob[] {
+  const byId = new Map(cur.map((j) => [j.id, j]));
+  for (const j of next) {
+    const old = byId.get(j.id);
+    if (!old || old.status === "running" || j.status !== "running") byId.set(j.id, j);
+  }
+  return [...byId.values()].sort((a, b) => b.started_at - a.started_at || (a.id < b.id ? 1 : -1));
 }
 
 function emptyLive(): Live {
@@ -565,6 +578,14 @@ export const actions = {
       toastError(e, "加载任务失败");
     }
   },
+  async loadJobs(id: string) {
+    try {
+      const list = await api.taskJobs(id);
+      set((s) => ({ jobs: { ...s.jobs, [id]: mergeJobs(s.jobs[id] ?? [], list) } }));
+    } catch (e) {
+      toastError(e, "加载后台任务失败");
+    }
+  },
   handle(e: EngineEvent) {
     if (e.type === "quota_changed") return quotaSubs.forEach((f) => f());
     if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask" });
@@ -581,8 +602,10 @@ export const actions = {
         set((s) => {
           const details = { ...s.details };
           delete details[e.task_id];
+          const jobs = { ...s.jobs };
+          delete jobs[e.task_id];
           const view = s.view.kind === "task" && s.view.id === e.task_id ? ({ kind: "new" } as View) : s.view;
-          return { tasks: s.tasks.filter((t) => t.id !== e.task_id), details, view };
+          return { tasks: s.tasks.filter((t) => t.id !== e.task_id), details, jobs, view };
         });
         break;
       case "session_updated":
@@ -634,6 +657,9 @@ export const actions = {
           });
         }
         markUnread(e.task_id);
+        break;
+      case "job_updated":
+        set((s) => ({ jobs: { ...s.jobs, [e.task_id]: mergeJobs(s.jobs[e.task_id] ?? [], [e.job]) } }));
         break;
       case "item_live":
         patchLive(e.task_id, (l) => ({ ...l, running: { ...l.running, [e.item.id]: e.item } }));
