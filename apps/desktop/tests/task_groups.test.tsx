@@ -54,7 +54,7 @@ async function open(tasks: Task[]) {
     close: () => a(async () => root?.unmount()),
     async pick(label: string) {
       await click(container.querySelector(".side-by"));
-      await click([...document.querySelectorAll("[role=menuitem]")].find((b) => b.textContent === label));
+      await click([...document.querySelectorAll("[role^=menuitem]")].find((b) => b.textContent === label));
     },
     async filter(text: string) {
       if (!container.querySelector(".side-filter")) await click(container.querySelector(".side-search"));

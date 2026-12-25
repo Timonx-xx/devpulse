@@ -308,7 +308,10 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .menu button > kbd { margin-left: 14px; font: 12px var(--font); color: var(--l3); } .menu button > .tick { margin-left: auto; color: var(--l1); }
 .menu button:disabled { opacity: .4; }
 .menu button small { display: block; font-size: .88em; color: var(--l3); }
-.menu button:hover:not(:disabled), .menu button:focus { background: var(--fill2); outline: none; }
+/* 选中底只属于当前项（与对勾一致）；悬停更浅，键盘焦点用描边，三者不混淆 */
+.menu button:focus { outline: none; } .menu button:hover:not(:disabled) { background: var(--fill); }
+.menu button:focus-visible { background: var(--fill); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 60%, transparent) inset; }
+.menu button:is([aria-checked=true][role=menuitemradio], [aria-selected=true]), .menu button:is([aria-checked=true][role=menuitemradio], [aria-selected=true]):hover { background: var(--fill2); }
 .menu button.danger, .menu button.danger > .icon { color: var(--danger); }
 .select-v em { margin-left: 6px; font-style: normal; color: var(--l3); } .select.model { flex: 0 1 auto; min-width: 0; max-width: 176px; } .invisible { visibility: hidden; }
 .menu:has(.mp) { max-width: 560px; max-height: min(460px, calc(100vh - 16px)); overflow: hidden; } .mp { display: flex; } .mp-l { width: 300px; min-width: 0; display: flex; flex-direction: column; max-height: 440px; } .mp-list { overflow-y: auto; } .mp-r { flex: none; width: 128px; margin-left: 5px; padding-left: 5px; border-left: 1px solid var(--sep); } .mp-h { display: flex; justify-content: space-between; align-items: center; height: 26px; padding: 0 8px; font-size: 11.5px; color: var(--l3); } .menu .mp .link { display: inline; width: auto; min-height: 0; padding: 0 4px; font-size: 11.5px; color: var(--accent-fg); } .mp-err { margin: 8px; color: var(--l2); font-size: 12.5px; } .mp-sync { display: flex; align-items: center; gap: 6px; margin: 4px 8px; font-size: 12px; color: var(--l3); } .mp-r i { margin-left: 6px; font-style: normal; font-size: 11px; color: var(--l3); } .menu .gone > .icon { color: var(--warn); }

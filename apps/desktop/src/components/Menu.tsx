@@ -55,7 +55,7 @@ export function Menu({ anchor, onClose, children, role = "menu" }: { anchor: Anc
 
   // 定位完成、菜单可见后才能聚焦
   useEffect(() => {
-    if (pos) (ref.current?.querySelector<HTMLButtonElement>("[aria-selected=true]") ?? ref.current?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus();
+    if (pos) (ref.current?.querySelector<HTMLButtonElement>("[aria-selected=true], [role=menuitemradio][aria-checked=true]") ?? ref.current?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus();
   }, [pos]);
 
   return createPortal(
@@ -68,12 +68,12 @@ export function Menu({ anchor, onClose, children, role = "menu" }: { anchor: Anc
   );
 }
 
-/** `checked` 在右侧打勾，`kbd` 为快捷键提示。 */
+/** `checked` 表示单选项：当前项有选中底色并在右侧打勾，`kbd` 为快捷键提示。 */
 export function MenuItem({ icon, children, danger, disabled, checked, kbd, onClick }: {
   icon?: IconName; children: ReactNode; danger?: boolean; disabled?: boolean; checked?: boolean; kbd?: string; onClick: () => void;
 }) {
   return (
-    <button role="menuitem" className={danger ? "danger" : ""} disabled={disabled} onClick={onClick}>
+    <button role={checked === undefined ? "menuitem" : "menuitemradio"} aria-checked={checked} className={danger ? "danger" : ""} disabled={disabled} onClick={onClick}>
       {icon && <Icon name={icon} />}
       <span>{children}</span>
       {kbd && <kbd>{kbd}</kbd>}

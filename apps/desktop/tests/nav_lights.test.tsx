@@ -63,3 +63,12 @@ test("设置导航只为同步冲突亮灯，Agent 与关于的更新不亮灯",
   expect(light("多设备同步")).toEqual(["nl-attention", "2 项同步冲突需要你选择保留哪一份"]);
   expect(el.querySelectorAll(".set-nav .dot")).toHaveLength(1);
 });
+
+test("空间菜单只有当前空间带选中态，且与对勾一致", async () => {
+  await mount(<Sidebar />);
+  await act(async () => el.querySelector<HTMLElement>(".space-sw")!.click());
+  const on = [...document.querySelectorAll(".menu [aria-checked=true]")];
+  expect(on.map((b) => b.textContent)).toEqual(["个人空间"]);
+  expect([...document.querySelectorAll(".menu .tick")].map((t) => t.closest("button"))).toEqual(on);
+  expect(document.activeElement).toBe(on[0]);
+});
