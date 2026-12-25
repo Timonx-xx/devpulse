@@ -5279,6 +5279,7 @@ mod tests {
                 clear_encrypt_key: false,
                 ws_enabled: Some(true),
                 brand: Some("feishu".into()),
+                ..Default::default()
             }),
         )
         .await

@@ -715,7 +715,7 @@ pub async fn save_config(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
             }
             trimmed.to_string()
         }
-        None => existing.app_id,
+        None => existing.app_id.clone(),
     };
 
     let app_secret_enc = resolve_secret_column(

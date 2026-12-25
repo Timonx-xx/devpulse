@@ -48,11 +48,12 @@ const sampleProject: ProjectView = {
   name: "devpulse",
   remote_url: "https://example.org/org/devpulse.git",
   local_path: "/tmp/devpulse",
-  default_branch: "main",
-  space_id: null,
+  space_id: "sp-local",
   hub_project_id: null,
   group_id: null,
   created_at: 1,
+  updated_at: 1,
+  rev: 1,
 };
 
 beforeEach(() => {
@@ -116,7 +117,7 @@ test("恢复现场遇到 config.toml 报错时展示失败步骤、人话原因�
     root.render(
       <RestorePanel
         capsuleNo={30}
-        source={{ kind: "capsule", id: "cap-30", no: 30 }}
+        source={{ kind: "capsule" }}
         tagPrefix="H"
         title="恢复排障"
         body=""

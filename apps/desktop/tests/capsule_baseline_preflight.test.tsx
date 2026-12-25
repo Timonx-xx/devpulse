@@ -43,11 +43,12 @@ const sampleProject: ProjectView = {
   name: "devpulse",
   remote_url: "https://example.org/org/devpulse.git",
   local_path: "/tmp/devpulse",
-  default_branch: "main",
-  space_id: null,
+  space_id: "sp-local",
   hub_project_id: null,
   group_id: null,
   created_at: 1,
+  updated_at: 1,
+  rev: 1,
 };
 
 const sampleCtx: CapsuleContext = {
@@ -112,7 +113,7 @@ test("跨设备提交缺失时拦截静默启动并展示三选一，选择改�
     root.render(
       <RestorePanel
         capsuleNo={21}
-        source={{ kind: "capsule", id: "cap-21", no: 21 }}
+        source={{ kind: "capsule" }}
         tagPrefix="H"
         title="修复基准问题"
         body=""
@@ -205,7 +206,7 @@ test("取消并提示发起方推送/附 Patch 会复制催推文案并保持不
     root.render(
       <RestorePanel
         capsuleNo={22}
-        source={{ kind: "capsule", id: "cap-22", no: 22 }}
+        source={{ kind: "capsule" }}
         tagPrefix="H"
         title="未推分支测试"
         body=""

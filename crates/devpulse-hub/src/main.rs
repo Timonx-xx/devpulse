@@ -3051,6 +3051,7 @@ mod tests {
                 clear_encrypt_key: false,
                 ws_enabled: None,
                 brand: Some("lark".into()),
+                ..Default::default()
             }),
         )
         .await

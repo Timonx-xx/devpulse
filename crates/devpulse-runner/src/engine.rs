@@ -3946,8 +3946,8 @@ impl Engine {
             &task_id,
             "streaming",
             format!("{} 已接手，等待输出流…", agent_cfg.name),
-            effective_model.as_deref(),
-            input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+            model.as_deref(),
+            effort.as_deref(),
         );
         self.emit_task(&task_id);
 
@@ -9052,8 +9052,8 @@ for raw in sys.stdin:
             .unwrap();
         let sa = ta.sessions[0].id.clone();
         let sb = tb.sessions[0].id.clone();
-        lock(&store).set_engine_thread(&sa, "th-a").unwrap();
-        lock(&store).set_engine_thread(&sb, "th-b").unwrap();
+        lock(&store).set_session_thread(&sa, "th-a").unwrap();
+        lock(&store).set_session_thread(&sb, "th-b").unwrap();
         let turn_a = lock(&store).start_turn(&sa, TurnIntent::Start, "A").unwrap();
         let turn_b = lock(&store).start_turn(&sb, TurnIntent::Start, "B").unwrap();
         lock(&store).set_session_status(&sa, SessionStatus::Running).unwrap();

@@ -865,7 +865,7 @@ pub fn prepare_restore_strict(
         };
     }
 
-    let fallback = current_branch.as_deref().unwrap_or("当前 HEAD");
+    let fallback = current_branch.clone().unwrap_or_else(|| "当前 HEAD".into());
     RestorePlan {
         matched_ref: None,
         matched_commit: local_head.clone(),
