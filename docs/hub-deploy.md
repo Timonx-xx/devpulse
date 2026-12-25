@@ -172,6 +172,58 @@ docker compose up -d --build
 ```
 Hub 启动时会自动对旧版 `hub.db` 执行无损兼容补列（如 `capsules.context_json`、`invites.revoked_at`），无需手工执行迁移脚本。
 
+### 用更新脚本检查与升级
+
+`deploy/hub/devpulse-upgrade.sh` 供更新面板或管理员调用，默认跟踪 `main`。
+
+```bash
+sudo install -m 755 deploy/hub/devpulse-upgrade.sh /usr/local/bin/devpulse-upgrade.sh
+sudo install -m 644 deploy/hub/upgrade.conf.example /etc/devpulse-upgrade.conf   # 已有配置时不要覆盖
+sudo devpulse-upgrade.sh check      # 只检查，输出一行 JSON
+sudo devpulse-upgrade.sh upgrade    # 拉代码、重建容器、等健康检查
+```
+
+用拥有 `/opt/DevPulse` 的账号运行；换账号时 git 会以目录属主不符为由拒绝，脚本会把原因放进 `reason`。升级前先按上文备份数据。
+
+| `status` | 含义 | 面板应显示 |
+| --- | --- | --- |
+| `up_to_date` | 取到了远端版本，与本地一致，且上次升级已完成 | 已是最新 |
+| `update_available` | 远端有新版本 | 有新版本 |
+| `upgrade_incomplete` | 代码已更新，但上次重建或健康检查没成功 | 升级未完成，请重试 |
+| `check_failed` | 没取到远端或本地版本，退出码 1 | 检查失败，并显示 `reason` |
+| `upgrade_failed` | 升级没完成，退出码 1 | 升级失败，并显示 `reason` |
+
+面板只有拿到 `up_to_date` 才能显示「已是最新」；输出为空、不是 JSON 或出现其他取值时，一律按检查失败处理。
+
+- 配置写着已删除的旧分支 `v2-rust` 时，脚本自动改成 `main`，原文件备份为 `/etc/devpulse-upgrade.conf.bak-<时间>`。
+- 部署目录有本地改动时拒绝升级。自定义端口、挂载请写进 `.env` 或 `docker-compose.override.yml`。
+- 失败后不会自动退回旧版，因为数据库可能已迁移。升级前的代码版本保留在 `refs/devpulse-upgrade/<时间>`。
+- 日志在 `/var/log/devpulse-upgrade.log`。
+
+### 旧更新面板改为跟踪 main
+
+服务器上自行部署的旧面板不在本仓库里，升级 Hub 不会改到它。先找出写着旧分支名的文件：
+
+```bash
+sudo grep -rnI --exclude-dir=.git --exclude-dir=target "v2-rust" /opt /etc/systemd/system /etc/cron* /var/spool/cron /usr/local 2>/dev/null
+sudo grep -rlI --exclude-dir=.git "devpulse-upgrade" /opt /etc /usr/local /root 2>/dev/null
+git -C /opt/DevPulse branch --show-current; git -C /opt/DevPulse config --get-all remote.origin.fetch
+```
+
+第二条列出的文件里，写入 `/var/log/devpulse-upgrade.log` 的就是面板或它调用的脚本。推荐把其中的检查、升级命令换成上面的脚本；只想最小改动时：
+
+1. 备份该文件，把跟踪分支 `v2-rust` 改成 `main`（`origin/v2-rust` 改成 `origin/main`）。版本号标签 `v…-v2-rust.…` 里的同名片段不要改。
+2. 找到比较版本的判断，补上「远端版本为空即检查失败」，不要让空值落进「已是最新」分支。
+3. 让部署目录切到 `main`：
+
+```bash
+cd /opt/DevPulse && git status --short      # 有改动先处理
+git remote set-branches origin main && git fetch origin
+git checkout -B main origin/main
+```
+
+4. 改的是 systemd 单元时执行 `sudo systemctl daemon-reload`，再重启面板服务。
+
 ---
 
 ## 6. 常见问题
