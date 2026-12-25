@@ -1,26 +1,36 @@
-/* 语义色板。基础面由浅至深，暗色由底向上提亮。正文和小字使用实色。 */
+/* 语义色板：中性灰底 + 单一强调色。正文和小字使用实色，数值见 docs/design-system.md。 */
 :root {
-  --canvas: #fcfdff; --surface: #f2f5fa; --raised: #fff; --rail: #eaf0f7;
-  --ink: #202c40; --secondary: #52627a; --quiet: #64738b;
-  --rule: #dfe5ee; --stroke: #cdd6e4;
-  --primary: #4057bd; --primary-hover: #33499f; --primary-text: #394fae;
-  --positive: #11745a; --caution: #975611; --negative: #b9344d; --information: #11699a;
+  --canvas: #ffffff; --surface: #f4f4f7; --raised: #ffffff; --rail: #eaebec;
+  --ink: #262626; --secondary: #6a6a6b; --quiet: #858586; --faint: #adadad;
+  --rule: #ececec; --stroke: #e1e1e2; --rail-rule: #d8d9da;
+  --rail-hover: #e0e0e1; --rail-active: #d8d9da;
+  --control: #e2e2e5; --bubble-bg: #f6f6f7; --bubble-line: #e8e8e9; --code-bg: #efeff0;
+  --popover: #f8f8fa; --inset: #e2e2e5;
+  --primary: #3d5bff; --primary-hover: #2f4bec; --primary-text: #2d4ae6;
+  --positive: #2f7d4a; --caution: #9a5b0b; --negative: #d7333f; --information: #3d5bff;
+  --presence: #34c759; --pending: #e8930c;
   --violet: #7950b4; --aqua: #087782; --rose: #ac417d; --apricot: #ac4e27;
-  --editor: #eff3f9; --contrast: #ffffff;
+  --editor: #f6f6f7; --contrast: #ffffff;
+  --glow-a: #d5edf0; --glow-b: #e6dcff;
 }
 :root[data-theme="dark"] {
-  --canvas: #171d29; --surface: #202838; --raised: #262f42; --rail: #121924;
-  --ink: #e2e9f7; --secondary: #b1bfd6; --quiet: #91a2be;
-  --rule: #303c51; --stroke: #405069;
-  --primary: #5266ca; --primary-hover: #485bb7; --primary-text: #a7b6ff;
-  --positive: #6dd6ae; --caution: #efbd73; --negative: #ff899d; --information: #81c9fa;
+  --canvas: #1e1e21; --surface: #29292d; --raised: #29292d; --rail: #2d2e30;
+  --ink: #e1e1e1; --secondary: #a1a1a2; --quiet: #8a8b8c; --faint: #6e6e71;
+  --rule: #323235; --stroke: #3a3a3d; --rail-rule: #404143;
+  --rail-hover: #38393b; --rail-active: #434446;
+  --control: #3b3b3f; --bubble-bg: #28282b; --bubble-line: #38383b; --code-bg: #2f2f32;
+  --popover: #2a2a2e; --inset: #3c3c40;
+  --primary: #4a66ff; --primary-hover: #5b75ff; --primary-text: #9fb0ff;
+  --positive: #73a968; --caution: #e0a653; --negative: #ff6670; --information: #7d92ff;
+  --presence: #32d05a; --pending: #f0a63a;
   --violet: #c4a5ff; --aqua: #67d0d3; --rose: #ef9bc9; --apricot: #ffa483;
-  --editor: #101723;
+  --editor: #252528; --contrast: #ffffff;
+  --glow-a: #1f3438; --glow-b: #302a47;
 }
 :root {
-  --syntax-keyword: var(--violet); --syntax-string: var(--positive); --syntax-call: var(--information);
+  --syntax-keyword: var(--violet); --syntax-string: var(--positive); --syntax-call: var(--primary-text);
   --syntax-number: var(--apricot); --syntax-comment: var(--quiet);
   --series-1: var(--primary-text); --series-2: var(--positive); --series-3: var(--caution);
   --series-4: var(--violet); --series-5: var(--rose); --series-6: var(--aqua);
-  --series-7: var(--apricot); --series-8: var(--information);
+  --series-7: var(--apricot); --series-8: var(--quiet);
 }
