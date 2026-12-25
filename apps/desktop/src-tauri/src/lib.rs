@@ -1902,6 +1902,17 @@ struct GitOverview {
     commits: Vec<git::CommitInfo>,
 }
 
+/// 当前分支名；游离 HEAD 返回短提交号，非 Git 目录返回空。
+#[tauri::command]
+async fn git_current_branch(st: State<'_, AppState>, target: String) -> CmdResult<Option<String>> {
+    let repo = repo_of(&st, &target)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        git::current_branch(&repo).or_else(|| git::head_commit(&repo).map(|h| h.chars().take(8).collect()))
+    })
+    .await
+    .map_err(err)
+}
+
 #[tauri::command]
 async fn git_overview(st: State<'_, AppState>, target: String, rev: Option<String>, limit: Option<usize>, sessions: Option<bool>) -> CmdResult<GitOverview> {
     let repo = repo_of(&st, &target)?;
@@ -3429,6 +3440,7 @@ pub fn run() {
             diff_stat,
             diff_file,
             git_overview,
+            git_current_branch,
             git_pre_merge_check,
             git_op,
             git_commit_diff,

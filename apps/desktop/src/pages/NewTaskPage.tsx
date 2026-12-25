@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
 import { api, errText, type AgentProbe, type CodexProbe, type DocsState, type KnowledgeManifest, type PilotEnvCheck, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { HumanErrorCard, PilotChecklist } from "../components/PilotChecklist";
@@ -90,8 +91,6 @@ export function NewTaskPage({
     [spaceProjects, inTeam],
   );
   const agents = useStore((s) => s.agents);
-  const devices = useStore((s) => s.devices);
-  const deviceId = useStore((s) => s.deviceId);
   const discovered = useStore((s) => s.discoveredAgents);
   const settings = useStore((s) => s.settings);
   const allTasks = useStore((s) => s.tasks);
@@ -510,11 +509,9 @@ export function NewTaskPage({
     }
   };
 
-  const machine = (deviceId && devices[deviceId]) || "这台电脑";
-  const agentReady = agentId === "codex" ? !!probe && !codexBad : !!activeDisc?.found;
-  const account = !agentReady ? null
-    : agentId === "codex" ? (probe!.account_type === "chatgpt" ? `ChatGPT ${probe!.plan_type ?? ""}`.trim() : probe!.account_type)
-    : `${activeName} 已就绪`;
+  const agentReady = agentId === "codex"
+    ? (probe ? !codexBad : null)
+    : (activeDisc ? activeDisc.found : null);
 
   return (
     <div className="page newtask">
@@ -547,11 +544,14 @@ export function NewTaskPage({
         {!scratch && projects.length === 0 && inTeam && (
           <p className="nt-note">请联系管理员授予项目访问权限，或先开始临时会话。</p>
         )}
-        <p className="nt-mach" title="任务在这台电脑上运行，使用本机已登录的 Agent 账号">
-          <span className="m"><Icon name="device" /><i className={agentReady ? "" : "off"} /></span>
-          {machine}
-          {account && <> · {account}</>}
-        </p>
+        <ReadyLine
+          projectId={selectedProject?.id ?? null}
+          localPath={selectedProject?.local_path ?? null}
+          scratch={scratch}
+          agentName={activeName}
+          ready={agentReady}
+          onBind={bindOptionalCheckout}
+        />
       </div>
       <div className="nt-dock">
         {showPilotChecklist && (
@@ -614,7 +614,6 @@ export function NewTaskPage({
               可参考「{selectedProject.name}」的共享资料分析需求，修改代码前请先绑定本地目录。
             </span>
             <button className="btn small" onClick={() => actions.go({ kind: "docs", projectId: selectedProject.id })}>共享知识库</button>
-            <button className="btn small ghost" title="修改代码或查看差异时需要" onClick={bindOptionalCheckout}>绑定本地目录</button>
           </div>
         )}
         {hasLocalRepo && docs && !docs.has_kb_dirs && (
@@ -640,11 +639,6 @@ export function NewTaskPage({
                 { value: "in_place", label: "直接改项目目录", hint: "改动直接写入当前目录" },
               ]}
             />
-          )}
-          {!scratch && selectedProject && !hasLocalRepo && (
-            <span className="chip" title="附件和草稿保存在本机，可参考项目共享资料">
-              <Icon name="folder" size={13} />未绑定仓库
-            </span>
           )}
           {!scratch && (
             <button

@@ -116,6 +116,7 @@ const { mockApi, mockState, mockGo, mockToast } = vi.hoisted(() => {
       agentsScan: vi.fn(),
       agentsList: vi.fn(),
       agentsEnableDetected: vi.fn(),
+      gitCurrentBranch: vi.fn().mockResolvedValue("main"),
       createTask: vi.fn(),
       projectDocs: vi.fn(),
       kbPlan: vi.fn(),

@@ -1948,6 +1948,7 @@ export const api = {
   worktreeQuotaClean: () => invoke<WorktreeQuotaCleanReport>("worktree_quota_clean"),
   diffStat: (taskId: string) => invoke<FileStat[]>("diff_stat", { taskId }),
   diffFile: (taskId: string, path: string) => invoke<string>("diff_file", { taskId, path }),
+  gitCurrentBranch: (target: string) => invoke<string | null>("git_current_branch", { target }),
   gitOverview: (target: string, rev?: string | null, limit?: number, sessions = false) => invoke<GitOverview>("git_overview", { target, rev, limit, sessions }),
   gitPreMergeCheck: (target: string, branch: string) => invoke<HookFinding[]>("git_pre_merge_check", { target, branch }),
   gitOp: (target: string, op: Record<string, unknown>) => invoke<OpResult>("git_op", { target, op }),
