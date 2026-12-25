@@ -21,6 +21,7 @@ pub mod replica;
 pub mod requirements;
 pub mod sanitize;
 pub mod store;
+pub mod store_mcp;
 pub mod store_pkg;
 pub mod sync;
 

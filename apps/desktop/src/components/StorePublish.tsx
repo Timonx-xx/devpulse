@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, errText, type HubProject, type StoreFile, type StoreItem } from "../api";
+import { api, errText, type HubProject, type StoreFile, type StoreItem, type StoreMcp } from "../api";
 import { toast } from "../store";
-import { AGENTS, KIND, agentNames, decodeText, encodeText, slugOf, type ImportItem, type StorePack } from "../storePkg";
+import { StoreMcpForm } from "./StoreMcpForm";
+import { AGENTS, EMPTY_MCP, KIND, agentNames, decodeText, encodeText, slugOf, type ImportItem, type StorePack } from "../storePkg";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Select } from "./Select";
@@ -11,8 +12,8 @@ import { StoreFiles } from "./StoreFiles";
 /** `base` 为预览时对比的内容：发新版本时是最新版，另存时是来源版本。 */
 export type Draft = { mode: "new" } | { mode: "import"; items: ImportItem[]; total: number } | { mode: "version" | "fork"; item: StoreItem; pack: StorePack; base: StorePack };
 
-export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImport }: {
-  spaceId: string; projects: HubProject[]; draft: Draft; onClose: () => void; onDone: (id: string | null) => void; onImport: () => void;
+export function StorePublish({ spaceId, features, projects, draft, onClose, onDone, onImport }: {
+  spaceId: string; features: string[]; projects: HubProject[]; draft: Draft; onClose: () => void; onDone: (id: string | null) => void; onImport: () => void;
 }) {
   const from = draft.mode === "version" || draft.mode === "fork" ? draft : null;
   const local = draft.mode === "import" ? draft.items[0] : null;
@@ -29,12 +30,14 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
   const seed = from?.pack.files ?? local?.files ?? [];
   const [body, setBody] = useState(kind === "rule" ? decodeText(seed[0]?.content ?? "") ?? "" : "");
   const [skill, setSkill] = useState<StoreFile[]>(kind === "skill" ? seed : []);
+  const [mcp, setMcp] = useState<StoreMcp>(from?.pack.manifest.mcp ?? local?.mcp ?? EMPTY_MCP);
   const [preview, setPreview] = useState<StorePack | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const mine = projects.filter((p) => p.is_member && !p.archived_at);
-  const files = (): StoreFile[] => kind === "rule"
+  const noMcp = kind === "mcp" && !features.includes("store_mcp");
+  const files = (): StoreFile[] => kind === "mcp" ? [] : kind === "rule"
     ? [{ path: "RULE.md", content: encodeText(body) }]
     : skill.map(({ path, content, exec, script }) => ({ path, content, exec: !!(exec ?? script) }));
   const lacking = [
@@ -42,6 +45,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
     !update && !scope && "谁能看到",
     !agents.length && "适用 Agent",
     kind === "rule" && !body.trim() && "规则正文",
+    kind === "mcp" && !(mcp.transport === "http" ? mcp.url : mcp.command).trim() && (mcp.transport === "http" ? "地址" : "启动命令"),
     kind === "skill" && !skill.length && "技能目录",
     kind === "skill" && !update && !slug.trim() && "技能标识",
   ].filter(Boolean);
@@ -62,10 +66,10 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
   });
   const check = () => run(async () => {
     const list = files();
-    setPreview({ manifest: await api.storeCheck(kind, agents, list), files: list });
+    setPreview({ manifest: await api.storeCheck(kind, agents, list, kind === "mcp" ? mcp : null), files: list });
   });
   const publish = () => run(async () => {
-    const pack = { agents, files: preview!.files };
+    const pack = { agents, files: preview!.files, ...(preview!.manifest.mcp && { mcp: preview!.manifest.mcp }) };
     if (update) {
       const r = await api.hub("POST", `/api/store/items/${from!.item.id}/versions`, { ...pack, changelog }, spaceId);
       toast("已发布新版本", `${from!.item.name} 第 ${r.version} 版`, "success");
@@ -91,7 +95,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
         {lacking.length > 0 && <span className="muted small store-lack">还需填写：{lacking.join("、")}</span>}
         <button className="btn" onClick={onClose}>{rest ? "全部取消" : "取消"}</button>
         {rest > 0 && <button className="btn" onClick={() => onDone(null)}>跳过此项</button>}
-        <button className="btn primary" disabled={!!lacking.length || busy} onClick={check}>预览</button>
+        <button className="btn primary" disabled={!!lacking.length || busy || noMcp} onClick={check}>预览</button>
       </>
     )}>
       <ol className="store-steps" aria-label="步骤">
@@ -99,6 +103,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
         <li className={preview ? "on" : ""} aria-current={preview ? "step" : undefined}>2 预览并确认</li>
       </ol>
       {error && <div className="banner warn" role="alert"><Icon name="alert" /><span className="banner-t">{error}</span></div>}
+      {noMcp && <div className="banner warn"><Icon name="alert" /><span className="banner-t">团队中心版本较旧，还不支持 MCP 条目。请先由服务器维护者升级团队中心。</span></div>}
       {preview ? (
         <>
           <dl className="store-facts">
@@ -122,7 +127,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
             {local && <p className="muted small">导入自 {local.path}，路径不会上传。可以修改后再发布，本机文件不变。</p>}
             {draft.mode === "new" && (
               <div className="seg" role="group" aria-label="类型">
-                {["rule", "skill"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{KIND[k]}</button>)}
+                {["rule", "skill", "mcp"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{KIND[k]}</button>)}
               </div>
             )}
             {!update && (
@@ -147,7 +152,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
             {update && <label className="field"><span>版本说明（选填）</span><input className="input block" maxLength={500} placeholder="这一版改了什么" value={changelog} onChange={(e) => setChangelog(e.target.value)} /></label>}
           </div>
           <div>
-            {kind === "rule" ? (
+            {kind === "mcp" ? <StoreMcpForm value={mcp} onChange={setMcp} /> : kind === "rule" ? (
               <label className="field"><span>规则正文（Markdown）</span><textarea className="input" rows={16} value={body} onChange={(e) => setBody(e.target.value)} /></label>
             ) : (
               <>

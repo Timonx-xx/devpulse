@@ -9,7 +9,7 @@ const STATE: Record<FileState, string> = { added: "新增", changed: "修改", r
 /** 文件清单，点开查看全文；给出 `base` 时标出每个文件的变化并默认显示差异。脚本单独标出。 */
 export function StoreFiles({ pack, base }: { pack: StorePack; base?: StorePack | null }) {
   const changes = useMemo(() => fileChanges(pack, base), [pack, base]);
-  const main = pack.manifest.kind === "rule" ? "RULE.md" : "SKILL.md";
+  const main = { rule: "RULE.md", skill: "SKILL.md" }[pack.manifest.kind];
   const [sel, setSel] = useState(() => (base && changes[0]?.state !== "same" ? changes[0]?.path : main));
   const [full, setFull] = useState(!base);
   const cur = changes.find((f) => f.path === sel) ?? changes[0];
@@ -22,6 +22,7 @@ export function StoreFiles({ pack, base }: { pack: StorePack; base?: StorePack |
   return (
     <>
       {scripts > 0 && <div className="banner warn"><Icon name="alert" /><span className="banner-t">包含 {scripts} 个脚本，请逐个查看。脚本标记只作提醒，不代表已通过安全检查。</span></div>}
+      {pack.manifest.mcp?.transport === "stdio" && <div className="banner warn"><Icon name="alert" /><span className="banner-t">这个 MCP 会在使用者的电脑上以其本人权限运行命令，请核对命令与版本号。</span></div>}
       {changes.length > 0 && (
         <div className="store-pack">
           <div className="store-files" role="group" aria-label="文件清单">

@@ -14,7 +14,7 @@ import { KIND, agentNames, type StorePack } from "../storePkg";
 
 /** 团队中心 `/api/health` 里描述程序自身的字段；旧程序没有 schema 与 commit。 */
 interface HubProgram { version?: string; schema?: number; commit?: string | null; features?: string[] }
-const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心" };
+const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心", store_mcp: "MCP 条目" };
 const programText = (p: HubProgram) => [
   `版本 ${p.version ?? "未知"}`,
   p.commit ? `构建 ${p.commit.slice(0, 8)}` : "未上报构建提交",
@@ -163,6 +163,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
   const [items, setItems] = useState<StoreItem[] | null>(null);
   const [state, setState] = useState<"ok" | string>("ok");
   const [lacking, setLacking] = useState<HubProgram | null>(null);
+  const [features, setFeatures] = useState<string[]>([]);
   const [checking, setChecking] = useState(false);
   const [kind, setKind] = useState("");
   const [scope, setScope] = useState("");
@@ -195,6 +196,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
       setState(errText(e));
     }
   }, [spaceId]);
+  useEffect(() => { api.hub("GET", "/api/health", undefined, spaceId).then((h: HubProgram) => setFeatures(h.features ?? []), () => {}); }, [spaceId, revision]);
   const changed = useCallback(() => { setRevision((r) => r + 1); void load(); }, [load]);
   useEffect(() => {
     void load();
@@ -242,7 +244,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
     <>
       <div className="team-bar">
         <div className="seg" role="group" aria-label="类型">
-          {[["", "全部"], ["rule", "规则"], ["skill", "技能"]].map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>)}
+          {[["", "全部"], ["rule", "规则"], ["skill", "技能"], ["mcp", "MCP"]].map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>)}
         </div>
         <Select label="范围" value={scope} onChange={setScope} options={[{ value: "", label: "全部范围" }, { value: "general", label: "通用" }, ...scopes.map(([value, label]) => ({ value, label }))]} />
         <input className="input store-q" type="search" placeholder="搜索名称、说明或作者" aria-label="搜索条目" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -253,7 +255,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
       {state !== "ok" && <div className="banner warn"><Icon name="alert" /><span className="banner-t">{state}</span><button className="btn small" onClick={load}>重试</button></div>}
       {!items ? state === "ok" && <Loading /> : !shown.length ? (
         <div className="empty"><Icon name="layers" size={26} className="empty-i" /><span>{items.length ? "没有符合条件的条目" : "还没有共享内容"}</span>
-          {!items.length && <span className="muted small">把常用的规则或技能上架，同事可以自己挑选。不会自动安装给任何人。</span>}</div>
+          {!items.length && <span className="muted small">把常用的规则、技能或 MCP 上架，同事可以自己挑选。不会自动安装给任何人。</span>}</div>
       ) : (
         <div className="list">
           {shown.map((i) => (
@@ -270,7 +272,7 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
       )}
       {openId && !draft && <ItemDialog key={openId} id={openId} spaceId={spaceId} revision={revision} onClose={() => setOpenId(null)} onChanged={changed} onDraft={setDraft} />}
       {draft && !importing && (
-        <StorePublish key={draft.mode === "import" ? draft.items.length : draft.mode} spaceId={spaceId} projects={projects} draft={draft}
+        <StorePublish features={features} key={draft.mode === "import" ? draft.items.length : draft.mode} spaceId={spaceId} projects={projects} draft={draft}
           onClose={() => setDraft(null)} onImport={() => setImporting(true)}
           onDone={(id) => {
             const more = draft.mode === "import" && draft.items.length > 1;

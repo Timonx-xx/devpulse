@@ -477,13 +477,16 @@ export interface StoreItem {
   status_reason: string | null; recommended: boolean; created_at: number; updated_at: number; can_edit: boolean; can_moderate: boolean;
 }
 export interface StoreVersion { version: number; digest: string; changelog: string; published_at: number }
-export interface StoreManifest { agents: string[]; files: { path: string; script: boolean; sha256: string; size: number }[]; format: number; kind: string }
+export interface StoreManifest { agents: string[]; files: { path: string; script: boolean; sha256: string; size: number }[]; format: number; kind: string; mcp?: StoreMcp }
+/** MCP 模板只有变量名，没有存放值的字段。 */
+export interface StoreMcpVar { key: string; note: string; required: boolean }
+export interface StoreMcp { transport: "stdio" | "http"; command: string; args: string[]; url: string; env: StoreMcpVar[]; headers: StoreMcpVar[] }
 /** `content` 为 Base64 */
 export interface StoreFile { path: string; content: string; exec?: boolean; script?: boolean }
 /** 本机扫描到的规则或技能；`raw_path` 只用于读取正文，不上传。 */
 export interface StoreLocalItem {
-  kind: "rule" | "skill"; agents: string[]; source: "user" | "project"; name: string; description: string;
-  path: string; raw_path: string; bytes: number; blocked: string | null;
+  kind: "rule" | "skill" | "mcp"; agents: string[]; source: "user" | "project"; name: string; description: string;
+  path: string; raw_path: string; bytes: number; blocked: string | null; mcp: StoreMcp | null;
 }
 export type JobStatus = "running" | "completed" | "failed" | "stopped";
 /** Agent 在本机启动的一条命令或子智能体。 */
@@ -2079,7 +2082,7 @@ export const api = {
   hubFeishuOAuthCancel: () => invoke<void>("hub_feishu_oauth_cancel"),
   hub: <T = any>(method: string, path: string, body?: unknown, spaceId?: string | null) =>
     invoke<T>("hub_request", { method, path, body, spaceId: spaceId ?? null }),
-  storeCheck: (kind: string, agents: string[], files: StoreFile[]) => invoke<StoreManifest>("store_check", { kind, agents, files }),
+  storeCheck: (kind: string, agents: string[], files: StoreFile[], mcp: StoreMcp | null) => invoke<StoreManifest>("store_check", { kind, agents, files, mcp }),
   storeLocalList: (projectId: string | null) => invoke<StoreLocalItem[]>("store_local_list", { projectId }),
   storeLocalRead: (projectId: string | null, rawPath: string) => invoke<{ name: string; files: StoreFile[] }>("store_local_read", { projectId, rawPath }),
   storeReadSkill: (dir: string) => invoke<{ name: string; files: StoreFile[] }>("store_read_skill", { dir }),

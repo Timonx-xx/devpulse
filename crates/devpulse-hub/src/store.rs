@@ -10,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_core::sanitize::detect_secret_reason;
+use devpulse_core::store_mcp::McpTemplate;
 use devpulse_core::store_pkg::{self, Manifest, PkgFile};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -242,6 +243,8 @@ pub struct NewItem {
     agents: Vec<String>,
     files: Vec<PkgFile>,
     #[serde(default)]
+    mcp: Option<McpTemplate>,
+    #[serde(default)]
     forked_from: Option<String>,
 }
 
@@ -249,7 +252,7 @@ pub async fn create(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
     // 解码与扫描较慢，先鉴权并在锁外完成
     hub.auth(&headers)?;
     let (name, summary) = (text("名称", &req.name, 64, true)?, text("说明", &req.summary, 200, false)?);
-    let (m, blobs) = store_pkg::build(&req.kind, &req.agents, &req.files).map_err(|e| bad(&e))?;
+    let (m, blobs) = store_pkg::build(&req.kind, &req.agents, &req.files, req.mcp.as_ref()).map_err(|e| bad(&e))?;
     let id = new_id();
     let slug = slug(&req.kind, req.slug.as_deref(), &id)?;
     let mut db = hub.db();
@@ -354,6 +357,8 @@ pub struct NewVersion {
     agents: Vec<String>,
     files: Vec<PkgFile>,
     #[serde(default)]
+    mcp: Option<McpTemplate>,
+    #[serde(default)]
     changelog: String,
 }
 
@@ -364,7 +369,7 @@ pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
         own(&db, &user, &id)?.kind
     };
     let changelog = text("版本说明", &req.changelog, 500, false)?;
-    let (m, blobs) = store_pkg::build(&kind, &req.agents, &req.files).map_err(|e| bad(&e))?;
+    let (m, blobs) = store_pkg::build(&kind, &req.agents, &req.files, req.mcp.as_ref()).map_err(|e| bad(&e))?;
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let user = hub.auth_db(&tx, &headers)?;
@@ -631,6 +636,15 @@ mod tests {
         }
         let _ = post(skill("review")).await.unwrap();
         assert_eq!(post(skill("review")).await.unwrap_err().0, StatusCode::CONFLICT);
+        // MCP 只存变量名；参数里夹带的值由服务端再次拦下，且不落库
+        let mcp = |args: Value| json!({"kind":"mcp","name":"数据库","agents":["codex"],"files":[],
+            "mcp":{"transport":"stdio","command":"npx","args":args,"env":[{"key":"DB_DSN","note":"只读","required":true}]}});
+        let v = post(mcp(json!(["-y", "db-mcp@1.0.0", "${DB_DSN}"]))).await.unwrap().0;
+        let got = get_version(State(h.clone()), amy.clone(), Path((v["item"]["id"].as_str().unwrap().into(), 1))).await.unwrap().0;
+        assert_eq!(got["manifest"]["mcp"]["env"][0], json!({"key":"DB_DSN","note":"只读","required":true}));
+        assert_eq!(post(mcp(json!(["--token", "short-value"]))).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert!(serde_json::from_value::<NewItem>(json!({"kind":"mcp","name":"x","agents":[],"files":[],
+            "mcp":{"transport":"stdio","command":"npx","env":[{"key":"A","value":"b"}]}})).is_err());
         // 未知字段（如夹带变量值）直接拒绝
         assert!(serde_json::from_value::<NewItem>(json!({"kind":"mcp","name":"x","agents":[],"files":[],"env":{"A":"b"}})).is_err());
     }

@@ -164,7 +164,7 @@ test("发新版本时预览列出每个文件的变化，并默认显示与最�
 });
 
 test("从本机导入：勾选多项后逐条上架，本机路径不上传；超限项不可选", async () => {
-  const row = { kind: "rule" as const, agents: ["claude"], source: "user" as const, description: "", bytes: 9, blocked: null };
+  const row = { kind: "rule" as const, agents: ["claude"], source: "user" as const, description: "", bytes: 9, blocked: null, mcp: null };
   vi.spyOn(api, "listProjects").mockResolvedValue([]);
   vi.spyOn(api, "storeLocalList").mockResolvedValue([
     { ...row, name: "commit", path: "~/.claude/rules/commit.md", raw_path: "/本机/commit.md" },
@@ -195,6 +195,34 @@ test("从本机导入：勾选多项后逐条上架，本机路径不上传；�
   // 第二项：固定文件名不预填名称，可跳过
   expect(document.querySelector(".dialog")!.textContent).toContain("第 2 / 2 项");
   expect(document.querySelector<HTMLInputElement>(".dialog input")!.value).toBe("");
+});
+
+test("MCP 只提交变量名与模板；团队中心未升级时不能上架", async () => {
+  const stdio = { transport: "stdio" as const, command: "npx", args: ["-y", "db-mcp@1.0.0"], url: "", env: [{ key: "DB_DSN", note: "只读账号", required: true }], headers: [] };
+  vi.spyOn(api, "storeCheck").mockResolvedValue({ agents: ["codex"], files: [], format: 1, kind: "mcp", mcp: stdio });
+  await mount();
+  await click("上架");
+  await click("MCP");
+  expect(document.querySelector(".dialog")!.textContent).toContain("还不支持 MCP 条目");
+  await act(async () => root.unmount());
+  root = createRoot(el);
+  features = ["store", "store_mcp"];
+  await mount();
+  await click("上架");
+  await click("MCP");
+  await type(document.querySelector<HTMLInputElement>(".dialog input")!, "数据库");
+  await type(document.querySelector<HTMLInputElement>("[aria-label=启动命令]")!, "npx");
+  await type(document.querySelector<HTMLTextAreaElement>("[aria-label=参数]")!, "-y\ndb-mcp@1.0.0");
+  await click("添加变量");
+  await type(document.querySelector<HTMLInputElement>("[aria-label=变量名]")!, "DB_DSN");
+  await type(document.querySelector<HTMLInputElement>("[aria-label=用途]")!, "只读账号");
+  await click("请选择范围");
+  await click("通用");
+  await click("预览");
+  expect(api.storeCheck).toHaveBeenCalledWith("mcp", expect.anything(), [], stdio);
+  expect(document.querySelector(".store-body .out")!.textContent).toContain("DB_DSN（必填） 只读账号");
+  await click("确认发布");
+  expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ kind: "mcp", files: [], mcp: stdio }), "a");
 });
 
 test("缺少必填项时说明还差什么", async () => {
