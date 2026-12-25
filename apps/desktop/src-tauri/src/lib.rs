@@ -1,6 +1,7 @@
 //! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
 mod archive;
+mod backup;
 mod autostart;
 mod connectors;
 mod drift;
@@ -3276,6 +3277,7 @@ pub fn run() {
             hub_bridge.clone().spawn_poll();
             let hub_sync = hub::HubSyncScheduler::new(engine.clone(), hub.clone());
             hub_sync.clone().spawn();
+            backup::spawn(engine.clone(),hub.clone());
             let hub_streams = hub::HubStreamManager::new(
                 app.handle().clone(),
                 engine.clone(),
@@ -3498,6 +3500,7 @@ pub fn run() {
             hub_feishu_oauth_complete,
             hub_feishu_oauth_cancel,
             hub_request,
+            backup::hub_backup,
             store_mcp_import::store_read_mcp,
             store_pkg::store_check,
             store_pkg::store_install,
