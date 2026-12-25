@@ -1910,3 +1910,7 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .agent-inspector-acts { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .agent-rule-preview { margin: 6px 0 0; max-height: 220px; overflow: auto; font-size: 11px; }
 .agent-inspector-note { font-size: 11px; color: var(--l2); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* ---------- 审计与共享中心 ---------- */
+.audit-list { margin: 10px 0 12px; padding: 0; list-style: none; } .audit-list li { display: flex; gap: 12px; padding: 8px 0; line-height: 1.5; } .audit-list li + li { border-top: 1px solid var(--sep); }
+.audit-list li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; } .audit-list b { font-weight: 500; } .audit-list time { flex: none; font-size: 12px; color: var(--l3); }

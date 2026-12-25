@@ -27,6 +27,7 @@ import { confirmDialog, promptDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Loading, Avatar } from "../components/Status";
+import { AuditDialog, OwnerTransferBanner, TransferDialog } from "../components/TeamOwner";
 import { Toolbar, ViewTabs } from "../components/Toolbar";
 import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
@@ -40,6 +41,8 @@ interface HubMember {
   username: string;
   display_name: string;
   role: "admin" | "member" | string;
+  /** 旧 Hub 不返回 */
+  is_owner?: boolean;
   disabled: boolean;
   last_seen: number | null;
   online: boolean;
@@ -607,6 +610,8 @@ function TeamMenu({
   who,
   host,
   isAdmin,
+  canClose,
+  onAudit,
   onRename,
   onDisconnect,
   onLeave,
@@ -615,6 +620,8 @@ function TeamMenu({
   who: string;
   host: string;
   isAdmin: boolean;
+  canClose: boolean;
+  onAudit?: () => void;
   onRename: () => void;
   onDisconnect: () => void;
   onLeave: () => void;
@@ -636,11 +643,12 @@ function TeamMenu({
           <div className="team-menu-h"><b>{who}</b><small>{host}</small></div>
           <hr />
           {isAdmin && <MenuItem icon="pencil" onClick={act(onRename)}>重命名团队…</MenuItem>}
+          {onAudit && <MenuItem icon="list" onClick={act(onAudit)}>审计日志…</MenuItem>}
           <MenuItem icon="plus" onClick={act(() => actions.enterNewTeamConnect())}>连接其他团队…</MenuItem>
           <hr />
           <MenuItem icon="link" danger onClick={act(onDisconnect)}>断开连接…</MenuItem>
           <MenuItem icon="external" danger onClick={act(onLeave)}>退出团队…</MenuItem>
-          {isAdmin && <MenuItem icon="stop" danger onClick={act(onClose)}>关闭团队…</MenuItem>}
+          {canClose && <MenuItem icon="stop" danger onClick={act(onClose)}>关闭团队…</MenuItem>}
         </Menu>
       )}
     </>
@@ -668,6 +676,12 @@ function TeamHome({
   const [tab, setTab] = useState<TeamTab>("projects");
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [contacts, setContacts] = useState<HubMember[]>([]);
+  const myRole = contacts.find((c) => c.id === team.user?.id);
+  // 旧 Hub 没有超级管理员，沿用管理员全权
+  const legacyRoles = contacts.length > 0 && contacts.every((c) => c.is_owner === undefined);
+  const isOwner = !!myRole?.is_owner || (legacyRoles && isAdmin);
+  const [transferTo, setTransferTo] = useState<HubMember | null>(null);
+  const [showAudit, setShowAudit] = useState(false);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);
   const [activityProjectFilter, setActivityProjectFilter] = useState<string>("");
   const [invites, setInvites] = useState<HubInvite[]>([]);
@@ -1031,9 +1045,11 @@ function TeamHome({
           <span className={"dot " + stream.dot} />{stream.label}
         </span>
         <TeamMenu
-          who={`${team.user?.display_name ?? ""}${isAdmin ? "（管理员）" : ""}`}
+          who={`${team.user?.display_name ?? ""}${myRole?.is_owner ? "（超级管理员）" : isAdmin ? "（管理员）" : ""}`}
           host={team.url.replace(/^https?:\/\//, "")}
           isAdmin={isAdmin}
+          canClose={isOwner}
+          onAudit={legacyRoles ? undefined : () => setShowAudit(true)}
           onRename={renameTeam}
           onDisconnect={disconnect}
           onLeave={() => endMembership("leave")}
@@ -1042,6 +1058,7 @@ function TeamHome({
       </Toolbar>
 
       <HttpWarning url={team.url} />
+      <OwnerTransferBanner spaceId={spaceId} me={team.user?.id} onRelogin={() => onLogout(false)} />
       {error && (
         <div className="banner warn">
           <Icon name="alert" />
@@ -1370,7 +1387,7 @@ function TeamHome({
                         <div className="contact-name">
                           <b>{u.display_name}</b>
                           {isSelf && <span className="pill">我</span>}
-                          {u.role === "admin" && <span className="pill team-pill-admin">管理员</span>}
+                          {u.role === "admin" && <span className="pill team-pill-admin">{u.is_owner ? "超级管理员" : "管理员"}</span>}
                           {u.disabled && <span className="pill team-pill-danger">已停用</span>}
                           {u.feishu_bound && <span className="pill" title={u.feishu_name ?? "已绑定飞书"}>飞书</span>}
                         </div>
@@ -1396,23 +1413,12 @@ function TeamHome({
                             {u.feishu_bound ? "管理飞书绑定" : "绑定本人飞书"}
                           </button>
                         )}
-                        {isAdmin && !isSelf && (
+                        {isAdmin && !isSelf && !u.is_owner && (isOwner || u.role !== "admin") && (
                           <>
                             {!u.disabled && (
                               <>
-                                {u.role === "member" && (
-                                  <button className="link small" disabled={rowBusy} onClick={async () => {
-                                    if (!await confirmDialog("转让管理员", <p>将管理员权限转给 {u.display_name}？你将成为普通成员，你发出的有效邀请会作废，双方需重新登录。</p>, { okText: "确认转让", danger: true })) return;
-                                    setBusyId(u.id);
-                                    try {
-                                      await api.hub("POST", `/api/members/${u.id}/transfer`, {}, spaceId);
-                                      toast("已转让管理员", "请重新登录", "success");
-                                      onLogout(false);
-                                    } catch (e) { toastError(e, "转让失败"); }
-                                    finally { setBusyId(null); }
-                                  }}>转让管理员</button>
-                                )}
-                                <button
+                                {myRole?.is_owner && <button className="link small" disabled={rowBusy} onClick={() => setTransferTo(u)}>移交超级管理员</button>}
+                                {isOwner && <button
                                   className="link small"
                                   disabled={rowBusy}
                                   onClick={() =>
@@ -1421,13 +1427,13 @@ function TeamHome({
                                       u.role === "admin" ? "改为普通成员" : "设为管理员",
                                       u.role === "admin"
                                         ? "改为普通成员后，对方需重新登录，且无法再管理成员和邀请码。"
-                                        : "对方重新登录后可管理项目、成员和邀请码。",
+                                        : "对方重新登录后可管理项目、普通成员和邀请码。",
                                       { role: u.role === "admin" ? "member" : "admin" },
                                     )
                                   }
                                 >
                                   {u.role === "admin" ? "改为成员" : "设为管理员"}
-                                </button>
+                                </button>}
                                 <button
                                   className="link small"
                                   disabled={rowBusy}
@@ -1488,7 +1494,7 @@ function TeamHome({
                     <div className="team-inv-ctrl">
                       <div className="seg">
                         <button type="button" className={inviteRole === "member" ? "on" : ""} onClick={() => setInviteRole("member")}>普通成员</button>
-                        <button type="button" className={inviteRole === "admin" ? "on" : ""} onClick={() => setInviteRole("admin")}>管理员</button>
+                        {isOwner && <button type="button" className={inviteRole === "admin" ? "on" : ""} onClick={() => setInviteRole("admin")}>管理员</button>}
                       </div>
                     </div>
                   </div>
@@ -1736,6 +1742,8 @@ function TeamHome({
         </div>
       </div>
 
+      {transferTo && <TransferDialog spaceId={spaceId} user={transferTo} onClose={() => setTransferTo(null)} />}
+      {showAudit && <AuditDialog spaceId={spaceId} isAdmin={isAdmin} onClose={() => setShowAudit(false)} />}
       {showNewProj && (
         <NewProjectDialog
           spaceId={spaceId}
