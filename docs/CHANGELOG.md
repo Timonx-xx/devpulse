@@ -1,6 +1,7 @@
 # 变更记录
 
 ## 0.2.0（v2-rust，未发布）
+- 桌面端界面整体换新：中性灰底与单一强调色，统一侧栏、任务行、状态灯、悬浮卡、新任务页、会话页、设置、菜单、弹窗、Toast 与加载态，深浅双主题同步；修复会话页需求栏被页头遮住的问题。规格与对照清单见 [design-system.md](design-system.md)。
 - 团队全员完整加密副本、分级信封解密、签名哈希链与一键重建 Hub（R0–R3）：
   - **R0（完整加密快照三级信封生成分发校验）**：`devpulse-core` 新增纯 Rust 跨平台密码学原语（Ed25519/X25519/XChaCha20-Poly1305/HKDF/HMAC/Argon2id/JCS）、幂次桶填充双哈希 CAS、L1/L2/L3 三级信封、`SealedHubVault`（Sign-then-Encrypt + AAD）、`SnapshotBundleManifest`、四层完整性签名验真流水线、L0 反模式排除护栏与零明文 `LocalReplicaStore`；Hub 升级至 Schema v4（升级前自动物理备份 `hub.db.pre-v4-*.bak`）并新增 `/api/replica/{devices/register,keys,vault,snapshot/build,snapshot}`。
   - **R1（Shamir 法定人数 / 恢复主口令解封 L3 与一键重建 Hub）**：落地 GF(2^8) Shamir `M-of-N` 门限分片与托管端到端加密信封、256-bit CSPRNG 恢复主口令卡（强制 `Argon2id >= 256 MiB` 拒绝低熵弱口令）、`TeamEpochCertificate` 证书链、`dp-rebind://` 签名重绑口令与防回滚棘轮；Hub 新增空白实例专用 `/api/recovery/{status,init,import-blobs,import-events,finalize}`（原子恢复 `.hub-secret.key` 与飞书配置、签发 `epoch+1` 并退役旧 Hub 签名子钥、finalize 后永久锁定）、老设备 Ed25519 免密挑战归队 `/api/auth/device-{challenge,verify}`、防脑裂自锁围栏 `/api/replica/fencing-check` 与两类离职轮换核销 `/api/replica/offboard/rotate`。
