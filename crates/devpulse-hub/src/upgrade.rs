@@ -2,7 +2,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 // Increase before shipping any new schema or data migration.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 pub fn run(
     db: &mut Connection,

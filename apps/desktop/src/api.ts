@@ -1124,6 +1124,8 @@ export interface CapsuleItem {
   source_url?: string | null;
   source_meta?: CapsuleSourceMeta | null;
   claimed_at?: number | null;
+  /** 类别键；旧团队中心不返回 */
+  category?: string | null;
   created_at: number; updated_at: number; comments: number;
   context?: CapsuleContext | null;
 }

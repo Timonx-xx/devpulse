@@ -9,6 +9,7 @@
 //! 本 crate 不依赖任何 UI / 网络运行时，可同时被桌面端（Tauri）、团队中心（hub）与无头 runner 链接。
 
 pub mod capsule;
+pub mod capsule_category;
 pub mod crypto;
 pub mod drift;
 pub mod feishu;

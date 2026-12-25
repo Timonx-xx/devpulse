@@ -491,8 +491,8 @@ pub(crate) async fn dispatch_requirements_with_api(
             tx.execute(
                 "INSERT INTO capsules
                  (id, no, from_user, to_user, title, body, project_id, status,
-                  source_kind, source_ref, source_url, source_meta_json, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
+                  source_kind, source_ref, source_url, source_meta_json, created_at, updated_at, category)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,'requirement')",
                 params![
                     cap_id,
                     cap_no,

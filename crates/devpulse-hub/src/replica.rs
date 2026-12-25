@@ -705,7 +705,7 @@ fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<Strin
     let mut cap_st = db.prepare(
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
-                created_at, updated_at, project_id
+                created_at, updated_at, project_id, category
          FROM capsules ORDER BY no ASC",
     )?;
     let mut public_capsules = Vec::new();
@@ -734,6 +734,7 @@ fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<Strin
                 "source_url": r.get::<_, Option<String>>(12)?,
                 "source_meta_json": r.get::<_, Option<String>>(13)?,
                 "claimed_at": r.get::<_, Option<i64>>(14)?,
+                "category": r.get::<_, Option<String>>(18)?,
                 "created_at": r.get::<_, i64>(15)?,
                 "updated_at": r.get::<_, i64>(16)?,
                 "project_id": project_id,
@@ -963,7 +964,7 @@ fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Resul
     let mut cap_st = db.prepare(
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
-                created_at, updated_at, project_id
+                created_at, updated_at, project_id, category
          FROM capsules WHERE project_id=?1 ORDER BY no ASC",
     )?;
     let mut capsules = Vec::new();
@@ -988,6 +989,7 @@ fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Resul
                 "source_url": r.get::<_, Option<String>>(12)?,
                 "source_meta_json": r.get::<_, Option<String>>(13)?,
                 "claimed_at": r.get::<_, Option<i64>>(14)?,
+                "category": r.get::<_, Option<String>>(18)?,
                 "created_at": r.get::<_, i64>(15)?,
                 "updated_at": r.get::<_, i64>(16)?,
                 "project_id": r.get::<_, Option<String>>(17)?,
@@ -1043,7 +1045,7 @@ fn export_direct_capsules_l2(
     let mut st = db.prepare(
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
-                created_at, updated_at, project_id
+                created_at, updated_at, project_id, category
          FROM capsules WHERE to_user IS NOT NULL ORDER BY no ASC",
     )?;
     let mut out = Vec::new();
@@ -1075,6 +1077,7 @@ fn export_direct_capsules_l2(
                     "source_url": r.get::<_, Option<String>>(12)?,
                     "source_meta_json": r.get::<_, Option<String>>(13)?,
                     "claimed_at": r.get::<_, Option<i64>>(14)?,
+                    "category": r.get::<_, Option<String>>(18)?,
                     "created_at": r.get::<_, i64>(15)?,
                     "updated_at": r.get::<_, i64>(16)?,
                     "project_id": project_id,

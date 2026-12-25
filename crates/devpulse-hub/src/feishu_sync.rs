@@ -10,6 +10,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use devpulse_core::capsule_category;
 use devpulse_core::feishu::{FeishuBinding, FeishuDocKind, FeishuDocType, FeishuItemSource, build_item_source_url, parse_feishu_url};
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_feishu::api::{FeishuApiError, FeishuBotApi};
@@ -848,6 +849,15 @@ fn build_source_meta(
     Value::Object(obj)
 }
 
+/// 绑定表用途 / 提单意图对应的胶囊类别；普通文档无法判断，留空。
+fn category_of_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "buglist" => Some("bug"),
+        "requirement" => Some("requirement"),
+        _ => None,
+    }
+}
+
 /// 将解析出的飞书源头事项幂等同步到 `capsules`（定向胶囊 / 待认领池 / 改派 / 退池 / 关闭收敛）。
 pub fn apply_source_items(
     hub: &Hub,
@@ -867,6 +877,10 @@ pub fn apply_source_items(
     let mut conn = hub.db();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = now_ms();
+    let binding_category = tx
+        .query_row("SELECT kind FROM hub_feishu_bindings WHERE id=?1", [binding_id], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|kind| category_of_kind(&kind));
 
     for item in items {
         // 防乒乓保护窗口：若该 source_ref 尚有待投递的 Outbox 回写任务，跳过本轮轮询覆盖，防止旧飞书快照覆盖本地新态
@@ -1202,6 +1216,13 @@ pub fn apply_source_items(
                 summary.last_capsule_id = Some(cap_id);
                 summary.last_capsule_no = Some(cap_no);
             }
+        }
+        // 自动类别：标题前缀优先，其次绑定表用途；已有类别不覆盖
+        if let Some(category) = capsule_category::from_title(&item.title).or(binding_category) {
+            tx.execute(
+                "UPDATE capsules SET category=?1 WHERE project_id=?2 AND source_ref=?3 AND category IS NULL",
+                params![category, project_id, item.source_ref],
+            )?;
         }
     }
 
@@ -2395,6 +2416,8 @@ pub async fn create_intake_from_feishu_in_chat(
     let capsule_no = summary.last_capsule_no.unwrap_or(0);
     let intended_oid = assignee_open_id.map(str::trim).filter(|s| !s.is_empty());
     let intended_name = assignee_name.map(str::trim).filter(|s| !s.is_empty());
+    // 提单意图比绑定表用途更准：需求可能因缺少需求表而写进缺陷表
+    let category = capsule_category::from_title(&title).or_else(|| category_of_kind(parsed.kind_hint));
     if !capsule_id.is_empty() {
         let db = hub.db();
         let existing: Option<String> = db
@@ -2426,9 +2449,10 @@ pub async fn create_intake_from_feishu_in_chat(
                  SET source_meta_json=?1,
                      reporter_open_id=COALESCE(NULLIF(?2,''), reporter_open_id),
                      reporter_name=COALESCE(NULLIF(?3,''), reporter_name),
-                     intended_assignee_open_id=COALESCE(?4, intended_assignee_open_id)
+                     intended_assignee_open_id=COALESCE(?4, intended_assignee_open_id),
+                     category=COALESCE(?6, category)
                  WHERE id=?5",
-                params![encoded, reporter_open_id, reporter_name, intended_oid, capsule_id],
+                params![encoded, reporter_open_id, reporter_name, intended_oid, capsule_id, category],
             );
         }
     }
@@ -3132,6 +3156,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome.project_name, "商城系统");
+
+        // 4. 自动类别：提单按意图；同步按标题前缀，其次绑定表用途；已有类别不覆盖
+        let category = |source_ref: &str| -> Option<String> {
+            hub.db().query_row("SELECT category FROM capsules WHERE source_ref=?1", [source_ref], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(category("AppMall:tbl1:rec_recent_1").as_deref(), Some("bug"));
+        let want = parse_intake_command("需求 #mall 支持批量导出").unwrap();
+        create_intake_from_feishu(&hub, &api, &want, "msg-want", "ou_alice", "爱丽丝", None, None).await.unwrap();
+        assert_eq!(category("AppMall:tbl1:rec_recent_1").as_deref(), Some("requirement"));
+        let item = |rec: &str, title: &str| HubFeishuSourceItem {
+            source_kind: "feishu_record".into(),
+            source_ref: format!("AppMall:tbl1:{rec}"),
+            source_url: String::new(),
+            title: title.into(),
+            body: String::new(),
+            table_id: Some("tbl1".into()),
+            table_name: None,
+            record_id: Some(rec.into()),
+            assignee_open_ids: vec![],
+            assignee_name: None,
+            reporter_name: None,
+            priority: None,
+            feishu_status: None,
+            is_closed: false,
+        };
+        let items = [item("r1", "白屏"), item("r2", "运维：扩容"), item("rec_recent_1", "支持批量导出")];
+        apply_source_items(&hub, "p_mall", "b_mall", "商城系统", "AppMall", &items).unwrap();
+        assert_eq!(category("AppMall:tbl1:r1").as_deref(), Some("bug"));
+        assert_eq!(category("AppMall:tbl1:r2").as_deref(), Some("ops"));
+        assert_eq!(category("AppMall:tbl1:rec_recent_1").as_deref(), Some("requirement"));
 
         srv.abort();
         let _ = srv.await;
