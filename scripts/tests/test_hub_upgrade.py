@@ -197,6 +197,10 @@ sleep 15''')
         self.stub("curl", """echo '{"ok":true,"commit":null}'""")
         self.assertIn("恢复冷备", self.run_cmd("upgrade")[1]["reason"])
 
+        self.running.write_text(self.head(self.src)[:8])
+        self.stub("curl", self.live)
+        self.assertIn("完整提交", self.run_cmd("upgrade")[1]["reason"])
+
     def test_prebuilt_image_is_checked_and_never_falls_back_to_build(self):
         self.commit("two")
         self.conf.write_text(self.conf.read_text() + "IMAGE_REPO=ghcr.io/test/devpulse-hub\n")

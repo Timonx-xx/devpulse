@@ -166,6 +166,10 @@ running_matches() {
     REASON="无法确认运行中的构建提交"
     return 1
   fi
+  if [ "${1:-}" = strict ] && [ "$LOCAL_REV" != "$rev" ]; then
+    REASON="运行中的提交 $rev 与目标完整提交 $LOCAL_REV 不一致"
+    return 1
+  fi
   case "$LOCAL_REV" in
     "$rev"*) return 0 ;;
   esac
@@ -213,7 +217,9 @@ run_stage() {
   pid=$!
   if (( cancelled )); then kill -TERM "$pid" 2>/dev/null || :; fi
   while :; do
-    IFS= read -r -t "$HEARTBEAT" line
+    local remaining=$((next - (SECONDS - start)))
+    if (( remaining < 1 )); then remaining=1; fi
+    IFS= read -r -t "$remaining" line
     rc=$?
     if [ -n "$line" ]; then log "$line"; fi
     if (( rc > 0 && rc <= 128 )); then break; fi

@@ -29,8 +29,8 @@ jobs:
           docker run -d --name hub-smoke -p 127.0.0.1::7878 "$IMAGE"
           trap 'docker rm -fv hub-smoke' EXIT
           addr=$(docker port hub-smoke 7878/tcp)
-          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 --max-time 5 "http://$addr/api/health" |
-            jq -e --arg sha "$GITHUB_SHA" '.ok == true and .commit == $sha'
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 --max-time 5 "http://$addr/api/health" -o "$RUNNER_TEMP/health.json"
+          jq -es --arg sha "$GITHUB_SHA" 'length == 1 and .[0].ok == true and .[0].commit == $sha' "$RUNNER_TEMP/health.json"
       - name: Push checked image to GHCR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
