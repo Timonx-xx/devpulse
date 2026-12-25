@@ -29,6 +29,7 @@ Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验
 ## 推荐方式一：GitHub Actions 自动构建发布 Windows 版（优先）
 
 仓库已提供 `.github/workflows/release.yml`（每提交 CI 见 `.github/workflows/ci.yml`，完整基建与本机限流规范见 [ci-and-dev-infra.md](ci-and-dev-infra.md)）：
+- **发布分支**：标签一律打在已推送且 CI 通过的 `main` 提交上。标签里的 `-v2-rust.` 只是版本号后缀，应用内更新靠它比较版本，与分支无关。
 - **触发条件**：推送 SemVer 标签（如 `git tag v0.2.29-v2-rust.<short_sha> && git push origin <tag>`，自动排除 `v1-*`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`。
 - **执行环境**：`windows-latest` 原生 MSVC 构建 NSIS 安装包（自动跳过 `cargo-xwin` 交叉编译，不占用 MacMini 磁盘与算力），生成 `.exe`、`.sig` 并自动合并/产出 `latest.json` 上传至对应 GitHub Release。
 - **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：

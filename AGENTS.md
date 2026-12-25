@@ -1,6 +1,6 @@
 # DevPulse v2 仓库协作规范（AGENTS.md）
 
-面向在本分支（`v2-rust`）工作的开发者与 AI Coding Agent。v1（Go + PDS 对接）已封存，见 `SEALED-V1.md`。
+面向在 `main` 分支工作的开发者与 AI Coding Agent。v1（Go + PDS 对接）已封存，见 `SEALED-V1.md`。
 
 ## 1. 动手前必读
 1. [docs/overview.md](docs/overview.md)：项目现状速览

@@ -154,7 +154,7 @@
 
 | 流水线 | 文件 | 触发时机 | 职责 |
 | :--- | :--- | :--- | :--- |
-| 每提交持续集成 | `.github/workflows/ci.yml` | `push`（`v2-rust` / `main` / `feat/**` / `fix/**` / `chore/**` / `docs/**`）、PR、手动触发 | `ubuntu-latest` 并行跑：① 4 个核心 Rust crates 的 `clippy` + `test`；② `apps/desktop` 前端 `tsc` + `vitest` + `vite build`；③ `devpulse-desktop` Tauri Rust 单元测试 |
+| 每提交持续集成 | `.github/workflows/ci.yml` | `push`（`main` / `feat/**` / `fix/**` / `chore/**` / `docs/**`）、PR、手动触发 | `ubuntu-latest` 并行跑：① 4 个核心 Rust crates 的 `clippy` + `test`；② `apps/desktop` 前端 `tsc` + `vitest` + `vite build`；③ `devpulse-desktop` Tauri Rust 单元测试 |
 | Windows 发版流水线 | `.github/workflows/release.yml` | 推送 `v*` SemVer 标签（排除 `v1-*`）或手动 `workflow_dispatch` | `windows-latest` 原生 MSVC 构建签名版 NSIS 安装包（`.exe` + `.sig`），自动合并/生成 `latest.json`，创建或更新 GitHub Release |
 
 ### 签名私钥配置（仅由管理员配置 Secrets，绝不经手 Agent）

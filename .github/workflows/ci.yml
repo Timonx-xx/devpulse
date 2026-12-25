@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches:
-      - v2-rust
       - main
       - "feat/**"
       - "fix/**"
@@ -11,7 +10,6 @@ on:
       - "docs/**"
   pull_request:
     branches:
-      - v2-rust
       - main
   workflow_dispatch:
 
