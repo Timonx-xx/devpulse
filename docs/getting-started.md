@@ -12,18 +12,7 @@ covers: ["README.zh-CN.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/compo
 
 先装好 **Git**，并确认终端里能运行 `git --version`。
 
-到 [GitHub Releases](https://github.com/Timonx-xx/devpulse/releases) 下载与本机对应的安装包：
-
-| 系统 | 文件 |
-| --- | --- |
-| Mac（Apple 芯片） | `DevPulse_<版本>_aarch64.dmg` |
-| Mac（Intel） | `DevPulse_<版本>_x64.dmg` |
-| Windows | `DevPulse_<版本>_x64-setup.exe` |
-
-- **Mac**：打开 dmg，把 DevPulse 拖进「应用程序」。若提示无法验证开发者，打开「系统设置 → 隐私与安全性」，点「仍要打开」。
-- **Windows**：双击安装包。这是当前用户安装，不需要管理员。缺少 WebView2 时安装器会联网引导安装。
-
-装好后可在 **设置 → 关于** 检查更新。当前测试包多为预发布：看不到新版本时，打开同一页的「接收预发布版本」。
+从 [GitHub Releases](https://github.com/Timonx-xx/devpulse/releases) 下载 Windows x64 安装包 `DevPulse_<版本>_x64-setup.exe`。双击后按提示安装到当前用户。缺少 WebView2 时安装器会引导联网安装。装好后到「设置 → 关于」检查更新。v0.2.62 未发布 macOS 安装包，参考[从源码运行](../README.zh-CN.md#从源码运行)。
 
 ## 2. Windows SmartScreen 放行
 
@@ -47,6 +36,7 @@ covers: ["README.zh-CN.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/compo
 | Claude Code | `npm i -g @anthropic-ai/claude-code`（或官方安装脚本），然后 `claude login`。 |
 | Gemini | `npm i -g @google/gemini-cli`，然后按终端提示完成 `gemini` 登录。 |
 | Grok | 安装官方 Grok CLI（Mac 可用 `brew install grok`），然后 `grok login`。 |
+| WorkBuddy Code | 在「设置 → Agent」找到 CodeBuddy。默认命令为 `codebuddy --acp`，请先确认已登录且本机 CLI 支持该参数。此项尚未做真机派活验收。 |
 | OpenCode | `npm i -g opencode-ai`（Mac 也可用 `brew install anomalyco/tap/opencode`），然后 `opencode auth login`。 |
 
 DevPulse 只调用本机这些命令，不读取、不保存你的模型密钥。
@@ -67,6 +57,16 @@ DevPulse 只调用本机这些命令，不读取、不保存你的模型密钥�
 提交成功即完成注册，并带上该邀请码预授权的项目。已经有账号时，同一页改选 **已有账号登录**。
 
 中心只保存账号、邀请码、协作胶囊和任务摘要。代码、对话和模型凭据留在你这台电脑上。
+
+### 找到已有任务或共享内容
+
+按 Ctrl+K（macOS 用 ⌘K），输入项目、分支或条目名称。结果按任务、胶囊、飞书待处理、知识库和共享中心分组。找不到时检查项目、时间与归档筛选，以及当前团队权限。
+
+在「团队 → 共享中心」打开一个版本，选择产品并核对写入位置、规则差异、技能脚本或 MCP 命令。确认后安装，密钥只在本机填写。安装、钉住和卸载见[共享中心指南](store-install.md)。
+
+### 首次检查团队备份
+
+请运维[先升级 Hub](hub-deploy.md#7-多端备份上线与回滚)，再更新桌面。在「团队 → 备份」查看状态。若接口不可用，先核对登录和部署。只有明确显示未初始化时，管理员才需要设置口令并保存恢复文件。分开保管二者，再运行只读演练。请另一名已登录成员同步到本机，刷新卡片确认出现两名持有人。单人团队会显示仅一人持有。
 
 ## 5. 绑定飞书（扫码）并发布可用范围
 
