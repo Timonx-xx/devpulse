@@ -2958,6 +2958,9 @@ struct CapsuleRestoreReq {
     context: Option<CapsuleContext>,
     #[serde(default)]
     fetch: bool,
+    /// 基准不一致时的用户显式选择：`strict`（默认）| `remote_branch` | `current_head`
+    #[serde(default)]
+    baseline_choice: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2966,7 +2969,7 @@ struct CapsuleRestorePreview {
     prompt: String,
 }
 
-/// 接收方一键恢复现场预检：已绑仓库时严格核对精确提交/远端/基线（禁止分支漂移静默替换、不修改主检出）；免仓库项目在空工作区基于共享知识库/飞书/Apifox 继续。
+/// 接收方一键恢复现场预检：已绑仓库时严格核对精确提交/远端/基线（禁止分支漂移与缺提交静默替换、不修改主检出）；免仓库项目在空工作区基于共享知识库/飞书/Apifox 继续。
 #[tauri::command]
 async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq) -> CmdResult<CapsuleRestorePreview> {
     let local_root = store(&st)
@@ -2976,23 +2979,19 @@ async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
     tauri::async_runtime::spawn_blocking(move || {
-        let plan = if let Some(root) = local_root {
+        let mut plan = if let Some(root) = local_root {
             capsule::prepare_restore_with_context(&root, req.context.as_ref(), req.fetch)
         } else {
             capsule::RestorePlan {
-                matched_ref: None,
-                matched_commit: None,
-                current_branch: None,
-                fetched: false,
-                exact_commit: false,
-                reachable: false,
-                branch_drifted: false,
-                repo_mismatch: false,
-                base_reachable: false,
-                is_shallow: false,
+                baseline_status: "no_baseline".into(),
                 note: "当前项目为免仓库模式（未绑定本地代码目录），将在本机空工作区结合共享知识库、飞书文档与 Apifox 接口摘要继续分析".into(),
+                ..Default::default()
             }
         };
+        let choice = capsule::RestoreBaselineChoice::parse(req.baseline_choice.as_deref());
+        if choice != capsule::RestoreBaselineChoice::Strict {
+            capsule::apply_restore_baseline_choice(&mut plan, choice)?;
+        }
         let prompt = capsule::build_restore_prompt(
             req.capsule_no,
             &req.title,
@@ -3001,10 +3000,10 @@ async fn capsule_prepare_restore(st: State<'_, AppState>, req: CapsuleRestoreReq
             req.context.as_ref(),
             Some(&plan),
         );
-        CapsuleRestorePreview { plan, prompt }
+        Ok(CapsuleRestorePreview { plan, prompt })
     })
     .await
-    .map_err(err)
+    .map_err(err)?
 }
 
 /// P3：扫描指定任务或项目仓库的未推送改动（排除已推送提交、敏感/忽略/二进制/生成物，并在选中文件上执行密钥与 64 KiB 门禁）。

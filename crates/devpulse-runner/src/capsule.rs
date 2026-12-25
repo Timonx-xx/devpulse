@@ -391,14 +391,30 @@ fn collect_diff_manifest(repo: &Path, base: &str) -> git::Result<CapsuleDiff> {
     })
 }
 
-/// 接收方现场恢复预检结果（P2 严格核对：支持浅克隆补取、同名异仓校验、禁止分支漂移静默替换）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// 接收方现场恢复预检结果（P2 严格核对：支持浅克隆补取、同名异仓校验、禁止分支漂移与缺提交静默替换）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RestorePlan {
-    /// 隔离工作区可基于的引用（精确 commit 或旧版无 SHA 时的分支）；不可达或分支漂移时为 `None`。
+    /// 隔离工作区可基于的引用（精确 commit 或旧版无 SHA 时的分支）；不可达或分支漂移时为 `None`（除非用户显式选择偏离基准）。
     pub matched_ref: Option<String>,
     pub matched_commit: Option<String>,
     pub current_branch: Option<String>,
+    #[serde(default)]
+    pub local_head: Option<String>,
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub target_commit: Option<String>,
+    #[serde(default)]
+    pub target_pushed: Option<bool>,
+    #[serde(default)]
+    pub remote_branch_ref: Option<String>,
+    #[serde(default)]
+    pub remote_branch_commit: Option<String>,
     pub fetched: bool,
+    #[serde(default)]
+    pub fetch_attempted: bool,
+    #[serde(default)]
+    pub fetch_error: Option<String>,
     pub exact_commit: bool,
     #[serde(default)]
     pub reachable: bool,
@@ -410,10 +426,39 @@ pub struct RestorePlan {
     pub base_reachable: bool,
     #[serde(default)]
     pub is_shallow: bool,
+    /// `exact` | `branch_matched` | `no_baseline` | `commit_missing` | `branch_drifted` | `branch_missing` | `repo_mismatch` | `deviated_remote` | `deviated_local`
+    #[serde(default)]
+    pub baseline_status: String,
+    /// 是否需要接收方显式三选一确认后方可继续（缺失提交/分支漂移/缺分支/同名异仓均为 true，绝不静默错基准）。
+    #[serde(default)]
+    pub requires_confirmation: bool,
+    /// 用户是否显式选择了与胶囊目标不一致的基准继续。
+    #[serde(default)]
+    pub deviated: bool,
+    #[serde(default)]
+    pub deviation_note: Option<String>,
     pub note: String,
 }
 
-/// 在接收方本地仓库定位胶囊对应的分支/提交（绝不修改当前主检出工作区；指定 SHA 时严禁分支漂移静默替换）。
+/// 接收方在基准不一致时的显式选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreBaselineChoice {
+    Strict,
+    RemoteBranch,
+    CurrentHead,
+}
+
+impl RestoreBaselineChoice {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or("") {
+            "remote_branch" => Self::RemoteBranch,
+            "current_head" => Self::CurrentHead,
+            _ => Self::Strict,
+        }
+    }
+}
+
+/// 在接收方本地仓库定位胶囊对应的分支/提交（绝不修改当前主检出工作区；指定 SHA 或分支不可达时严禁静默替换）。
 pub fn prepare_restore(repo: &Path, branch: Option<&str>, head_commit: Option<&str>, fetch_remote: bool) -> RestorePlan {
     prepare_restore_strict(repo, None, branch, head_commit, None, fetch_remote)
 }
@@ -441,7 +486,85 @@ pub fn prepare_restore_with_context(
     let base = ptr
         .and_then(|p| p.base_commit.as_deref())
         .or_else(|| projected.as_ref().and_then(|c| c.git.as_ref()).and_then(|g| g.base_commit.as_deref()));
-    prepare_restore_strict(repo, expected_remote, branch, head, base, fetch_remote)
+    let mut plan = prepare_restore_strict(repo, expected_remote, branch, head, base, fetch_remote);
+    plan.target_pushed = ptr.and_then(|p| p.pushed);
+    plan
+}
+
+/// 根据接收方显式选择更新预检结果（`RemoteBranch` / `CurrentHead` 会显式标注基准偏离，绝不静默替换）。
+pub fn apply_restore_baseline_choice(
+    plan: &mut RestorePlan,
+    choice: RestoreBaselineChoice,
+) -> Result<(), String> {
+    if plan.repo_mismatch {
+        return Err("本机仓库远端地址与胶囊不一致，请切换正确项目后再恢复".into());
+    }
+    match choice {
+        RestoreBaselineChoice::Strict => Ok(()),
+        RestoreBaselineChoice::RemoteBranch => {
+            if plan.reachable && !plan.requires_confirmation {
+                return Ok(());
+            }
+            let Some(ref remote_ref) = plan.remote_branch_ref else {
+                return Err("远端暂未找到对应分支（发起方可能尚未推送），请提醒对方推送或改用本机当前版本".into());
+            };
+            let target_desc = format_target_desc(plan.target_branch.as_deref(), plan.target_commit.as_deref());
+            let remote_short = plan
+                .remote_branch_commit
+                .as_deref()
+                .map(|s| short_ref(s, 8))
+                .unwrap_or_else(|| "未知".into());
+            let dev_note = format!(
+                "已改用远端分支 {remote_ref}（{remote_short}）继续；原胶囊目标为 {target_desc}（本机与远端均缺失该精确提交，存在基准偏离）"
+            );
+            plan.matched_ref = Some(remote_ref.clone());
+            plan.matched_commit = plan.remote_branch_commit.clone();
+            plan.baseline_status = "deviated_remote".into();
+            plan.requires_confirmation = false;
+            plan.deviated = true;
+            plan.deviation_note = Some(dev_note.clone());
+            plan.note = format!("⚠ 基准偏离：{dev_note}");
+            Ok(())
+        }
+        RestoreBaselineChoice::CurrentHead => {
+            if plan.reachable && !plan.requires_confirmation {
+                return Ok(());
+            }
+            let target_desc = format_target_desc(plan.target_branch.as_deref(), plan.target_commit.as_deref());
+            let local_branch = plan.current_branch.as_deref().unwrap_or("当前 HEAD");
+            let local_short = plan
+                .local_head
+                .as_deref()
+                .map(|s| short_ref(s, 8))
+                .unwrap_or_else(|| "未知".into());
+            let dev_note = format!(
+                "已按用户确认改用本机当前版本 {local_branch}（{local_short}）继续；原胶囊目标为 {target_desc}（本机缺失该提交，存在基准偏离）"
+            );
+            plan.matched_ref = plan.local_head.clone();
+            plan.matched_commit = plan.local_head.clone();
+            plan.baseline_status = "deviated_local".into();
+            plan.requires_confirmation = false;
+            plan.deviated = true;
+            plan.deviation_note = Some(dev_note.clone());
+            plan.note = format!("⚠ 基准偏离：{dev_note}");
+            Ok(())
+        }
+    }
+}
+
+fn format_target_desc(branch: Option<&str>, commit: Option<&str>) -> String {
+    match (branch, commit) {
+        (Some(b), Some(c)) => format!("{b} @ {}", short_ref(c, 8)),
+        (None, Some(c)) => short_ref(c, 8),
+        (Some(b), None) => format!("分支 {b}"),
+        (None, None) => "未指定基准".into(),
+    }
+}
+
+fn sanitize_fetch_err(raw: &str) -> String {
+    let first = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("拉取远端失败");
+    let clean = devpulse_core::sanitize::scan_and_redact_text(first.trim()).redacted;
+    clean.chars().take(180).collect()
 }
 
 pub fn prepare_restore_strict(
@@ -453,30 +576,10 @@ pub fn prepare_restore_strict(
     fetch_remote: bool,
 ) -> RestorePlan {
     let current_branch = git::current_branch(repo);
+    let local_head = git::head_commit(repo);
     let is_shallow = git::run(repo, &["rev-parse", "--is-shallow-repository"])
         .ok()
         .is_some_and(|s| s.trim() == "true");
-
-    // 0. 同名异仓校验：胶囊登记远端与本机 origin 远端 repo_key 不一致时阻断，防止静默错仓定位
-    if let Some(exp_remote) = expected_remote.and_then(repo_key)
-        && let Ok(local_remote) = git::run(repo, &["config", "--get", "remote.origin.url"])
-        && let Some(local_key) = repo_key(&local_remote)
-        && local_key != exp_remote
-    {
-        return RestorePlan {
-            matched_ref: None,
-            matched_commit: None,
-            current_branch,
-            fetched: false,
-            exact_commit: false,
-            reachable: false,
-            branch_drifted: false,
-            repo_mismatch: true,
-            base_reachable: false,
-            is_shallow,
-            note: "本机所选仓库远端地址与胶囊登记仓库不一致（同名异仓），已禁止静默匹配，请切换或绑定正确仓库".into(),
-        };
-    }
 
     let branch_clean = branch
         .map(str::trim)
@@ -488,33 +591,78 @@ pub fn prepare_restore_strict(
         .map(str::trim)
         .filter(|b| is_valid_commit_sha(b));
 
+    let target_branch = branch_clean.map(str::to_string);
+    let target_commit = head_clean.map(str::to_string);
+
+    // 0. 同名异仓校验：胶囊登记远端与本机 origin 远端 repo_key 不一致时阻断，防止静默错仓定位
+    if let Some(exp_remote) = expected_remote.and_then(repo_key)
+        && let Ok(local_remote) = git::run(repo, &["config", "--get", "remote.origin.url"])
+        && let Some(local_key) = repo_key(&local_remote)
+        && local_key != exp_remote
+    {
+        return RestorePlan {
+            matched_ref: None,
+            matched_commit: None,
+            current_branch,
+            local_head,
+            target_branch,
+            target_commit,
+            repo_mismatch: true,
+            is_shallow,
+            baseline_status: "repo_mismatch".into(),
+            requires_confirmation: true,
+            note: "本机所选仓库远端地址与胶囊登记仓库不一致（同名异仓），已禁止静默匹配，请切换或绑定正确仓库".into(),
+            ..Default::default()
+        };
+    }
+
     let resolve_commit_local = |sha: &str| -> Option<String> {
         git::run(repo, &["rev-parse", "--verify", &format!("{sha}^{{commit}}")]).ok()
     };
 
     let mut fetched = false;
+    let mut fetch_attempted = false;
+    let mut fetch_error: Option<String> = None;
     if fetch_remote && git::is_repo(repo) {
+        fetch_attempted = true;
         // 浅克隆或缺失目标提交时，优先按精确 SHA 补取，再尝试按分支补取
         if let Some(h) = head_clean
             && resolve_commit_local(h).is_none()
         {
-            if git::run(repo, &["fetch", "--quiet", "origin", h]).is_ok() {
-                fetched = true;
+            match git::run(repo, &["fetch", "--quiet", "origin", h]) {
+                Ok(_) => fetched = true,
+                Err(e) => fetch_error = Some(sanitize_fetch_err(&e.to_string())),
             }
             if resolve_commit_local(h).is_none()
                 && let Some(b) = branch_clean
-                && git::run(repo, &["fetch", "--quiet", "origin", b]).is_ok()
             {
-                fetched = true;
+                match git::run(repo, &["fetch", "--quiet", "origin", b]) {
+                    Ok(_) => {
+                        fetched = true;
+                        fetch_error = None;
+                    }
+                    Err(e) if fetch_error.is_none() => fetch_error = Some(sanitize_fetch_err(&e.to_string())),
+                    Err(_) => {}
+                }
             }
             if resolve_commit_local(h).is_none() && is_shallow {
                 let _ = git::run(repo, &["fetch", "--quiet", "--deepen=50", "origin"]);
             }
         } else if let Some(b) = branch_clean {
-            fetched = git::run(repo, &["fetch", "--quiet", "origin", b]).is_ok();
+            match git::run(repo, &["fetch", "--quiet", "origin", b]) {
+                Ok(_) => fetched = true,
+                Err(e) => fetch_error = Some(sanitize_fetch_err(&e.to_string())),
+            }
         }
         if !fetched {
-            fetched = git::run(repo, &["fetch", "--quiet", "origin"]).is_ok();
+            match git::run(repo, &["fetch", "--quiet", "origin"]) {
+                Ok(_) => {
+                    fetched = true;
+                    fetch_error = None;
+                }
+                Err(e) if fetch_error.is_none() => fetch_error = Some(sanitize_fetch_err(&e.to_string())),
+                Err(_) => {}
+            }
         }
         if let Some(bc) = base_clean
             && resolve_commit_local(bc).is_none()
@@ -523,9 +671,18 @@ pub fn prepare_restore_strict(
         }
     }
 
+    let (remote_branch_ref, remote_branch_commit) = branch_clean
+        .and_then(|b| {
+            let rr = format!("origin/{b}");
+            git::run(repo, &["rev-parse", "--verify", &format!("refs/remotes/{rr}^{{commit}}")])
+                .ok()
+                .map(|sha| (Some(rr), Some(sha)))
+        })
+        .unwrap_or((None, None));
+
     let base_reachable = base_clean.is_none_or(|b| resolve_commit_local(b).is_some());
 
-    // 1. 提供了明确提交 SHA：必须精确命中该 SHA，绝不允许用漂移后的分支头静默替换！
+    // 1. 提供了明确提交 SHA：必须精确命中该 SHA，绝不允许用漂移后的分支头或当前 HEAD 静默替换！
     if let Some(h) = head_clean {
         if let Some(resolved) = resolve_commit_local(h) {
             let short: String = resolved.chars().take(8).collect();
@@ -539,26 +696,35 @@ pub fn prepare_restore_strict(
                 matched_ref: Some(resolved.clone()),
                 matched_commit: Some(resolved),
                 current_branch,
+                local_head,
+                target_branch,
+                target_commit,
+                remote_branch_ref,
+                remote_branch_commit,
                 fetched,
+                fetch_attempted,
+                fetch_error: None,
                 exact_commit: true,
                 reachable: true,
                 branch_drifted: false,
                 repo_mismatch: false,
                 base_reachable,
                 is_shallow,
+                baseline_status: "exact".into(),
+                requires_confirmation: false,
                 note: format!("已精确定位到提交 {label}，将在隔离工作区基于该提交继续（不改动当前主检出）{base_warn}"),
+                ..Default::default()
             };
         }
 
         // 目标 SHA 不可达：检测分支是否已漂移，明确告警且绝不静默替换
         let mut drifted_sha: Option<(String, String)> = None;
-        if let Some(b) = branch_clean {
-            let remote_ref = format!("origin/{b}");
-            if let Ok(r) = git::run(repo, &["rev-parse", "--verify", &format!("refs/remotes/{remote_ref}^{{commit}}")]) {
-                drifted_sha = Some((remote_ref, r));
-            } else if let Ok(r) = git::run(repo, &["rev-parse", "--verify", &format!("refs/heads/{b}^{{commit}}")]) {
-                drifted_sha = Some((b.to_string(), r));
-            }
+        if let (Some(rr), Some(rsha)) = (remote_branch_ref.clone(), remote_branch_commit.clone()) {
+            drifted_sha = Some((rr, rsha));
+        } else if let Some(b) = branch_clean
+            && let Ok(r) = git::run(repo, &["rev-parse", "--verify", &format!("refs/heads/{b}^{{commit}}")])
+        {
+            drifted_sha = Some((b.to_string(), r));
         }
         let h_short = short_ref(h, 8);
         if let Some((ref_name, other_sha)) = drifted_sha {
@@ -567,16 +733,26 @@ pub fn prepare_restore_strict(
                 matched_ref: None,
                 matched_commit: None,
                 current_branch,
+                local_head,
+                target_branch,
+                target_commit,
+                remote_branch_ref,
+                remote_branch_commit,
                 fetched,
+                fetch_attempted,
+                fetch_error,
                 exact_commit: false,
                 reachable: false,
                 branch_drifted: true,
                 repo_mismatch: false,
                 base_reachable,
                 is_shallow,
+                baseline_status: "branch_drifted".into(),
+                requires_confirmation: true,
                 note: format!(
-                    "目标提交 {h_short} 本机与远端不可达（分支 {ref_name} 已指向 {o_short}，分支漂移已禁止静默替换），请对方推送提交 {h_short} 或更新胶囊指针"
+                    "目标提交 {h_short} 本机与远端不可达（分支 {ref_name} 已指向 {o_short}，分支漂移已禁止静默替换），请选择拉取远端、改用当前版本（标偏离）或联系发起方推送"
                 ),
+                ..Default::default()
             };
         }
         let shallow_hint = if is_shallow { "（当前为浅克隆，可先补全远端历史）" } else { "" };
@@ -584,36 +760,55 @@ pub fn prepare_restore_strict(
             matched_ref: None,
             matched_commit: None,
             current_branch,
+            local_head,
+            target_branch,
+            target_commit,
+            remote_branch_ref,
+            remote_branch_commit,
             fetched,
+            fetch_attempted,
+            fetch_error,
             exact_commit: false,
             reachable: false,
             branch_drifted: false,
             repo_mismatch: false,
             base_reachable,
             is_shallow,
+            baseline_status: "commit_missing".into(),
+            requires_confirmation: true,
             note: format!(
-                "目标提交 {h_short} 不可达{shallow_hint}（对方可能尚未推送），请先推送后再恢复或查看显式确认的 Patch 附件"
+                "目标提交 {h_short} 本机与远端均不可达{shallow_hint}（发起方可能尚未推送），已阻止静默使用错误基准；请选择拉取远端、改用当前版本（标偏离）或提醒发起方推送/附 Patch"
             ),
+            ..Default::default()
         };
     }
 
     // 2. 兼容无提交 SHA 的旧版分支胶囊：按远端分支 -> 本机分支解析
     if let Some(b) = branch_clean {
-        let remote_ref = format!("origin/{b}");
-        if let Ok(resolved) = git::run(repo, &["rev-parse", "--verify", &format!("refs/remotes/{remote_ref}^{{commit}}")]) {
+        if let (Some(remote_ref), Some(resolved)) = (remote_branch_ref.clone(), remote_branch_commit.clone()) {
             let short: String = resolved.chars().take(8).collect();
             return RestorePlan {
                 matched_ref: Some(remote_ref.clone()),
                 matched_commit: Some(resolved),
                 current_branch,
+                local_head,
+                target_branch,
+                target_commit,
+                remote_branch_ref: Some(remote_ref.clone()),
+                remote_branch_commit: remote_branch_commit.clone(),
                 fetched,
+                fetch_attempted,
+                fetch_error: None,
                 exact_commit: false,
                 reachable: true,
                 branch_drifted: false,
                 repo_mismatch: false,
                 base_reachable,
                 is_shallow,
+                baseline_status: "branch_matched".into(),
+                requires_confirmation: false,
                 note: format!("已定位到远端分支 {remote_ref}（{short}），将在隔离工作区基于该分支继续"),
+                ..Default::default()
             };
         }
         if let Ok(resolved) = git::run(repo, &["rev-parse", "--verify", &format!("refs/heads/{b}^{{commit}}")]) {
@@ -622,35 +817,77 @@ pub fn prepare_restore_strict(
                 matched_ref: Some(b.to_string()),
                 matched_commit: Some(resolved),
                 current_branch,
+                local_head,
+                target_branch,
+                target_commit,
+                remote_branch_ref,
+                remote_branch_commit,
                 fetched,
+                fetch_attempted,
+                fetch_error: None,
                 exact_commit: false,
                 reachable: true,
                 branch_drifted: false,
                 repo_mismatch: false,
                 base_reachable,
                 is_shallow,
+                baseline_status: "branch_matched".into(),
+                requires_confirmation: false,
                 note: format!("已定位到本机分支 {b}（{short}），将在隔离工作区基于该分支继续"),
+                ..Default::default()
             };
         }
+        // 指定了分支但本机与远端都找不到：严禁静默落到当前 HEAD！
+        return RestorePlan {
+            matched_ref: None,
+            matched_commit: None,
+            current_branch,
+            local_head,
+            target_branch,
+            target_commit,
+            remote_branch_ref,
+            remote_branch_commit,
+            fetched,
+            fetch_attempted,
+            fetch_error,
+            exact_commit: false,
+            reachable: false,
+            branch_drifted: false,
+            repo_mismatch: false,
+            base_reachable,
+            is_shallow,
+            baseline_status: "branch_missing".into(),
+            requires_confirmation: true,
+            note: format!(
+                "本机与远端均未找到目标分支 {b}（发起方可能尚未推送），已阻止静默使用当前版本；请选择拉取远端、改用当前版本（标偏离）或提醒发起方推送"
+            ),
+            ..Default::default()
+        };
     }
 
     let fallback = current_branch.as_deref().unwrap_or("当前 HEAD");
-    let reason = match branch_clean {
-        Some(b) => format!("本机与远端暂未找到分支 {b}（对方可能尚未推送），将基于 {fallback} 创建隔离工作区并附带现场摘要"),
-        None => format!("胶囊未附带分支信息，将基于 {fallback} 创建隔离工作区并附带交接上下文"),
-    };
     RestorePlan {
         matched_ref: None,
-        matched_commit: git::head_commit(repo),
+        matched_commit: local_head.clone(),
         current_branch,
+        local_head,
+        target_branch,
+        target_commit,
+        remote_branch_ref,
+        remote_branch_commit,
         fetched,
+        fetch_attempted,
+        fetch_error,
         exact_commit: false,
         reachable: false,
         branch_drifted: false,
         repo_mismatch: false,
         base_reachable,
         is_shallow,
-        note: reason,
+        baseline_status: "no_baseline".into(),
+        requires_confirmation: false,
+        note: format!("胶囊未附带分支与提交定位，将基于 {fallback} 创建隔离工作区并附带交接上下文"),
+        ..Default::default()
     }
 }
 
@@ -1097,6 +1334,17 @@ pub fn build_restore_prompt(
         out.push_str("\n## 现场恢复基准\n- ");
         out.push_str(&p.note);
         out.push('\n');
+        if p.deviated {
+            let target = format_target_desc(p.target_branch.as_deref(), p.target_commit.as_deref());
+            let actual = p
+                .matched_ref
+                .as_deref()
+                .or(p.matched_commit.as_deref())
+                .unwrap_or("当前版本");
+            out.push_str(&format!(
+                "- ⚠ 基准偏离提醒：当前工作区并非胶囊记录的原始提交（目标 `{target}`，实际基于 `{actual}`）。动手修改前请先核对相关文件与行号是否一致。\n"
+            ));
+        }
     }
 
     let omit_inline_diff = should_omit_inline_diff(ctx, plan);
@@ -2123,5 +2371,92 @@ mod tests {
                 "应拒绝非法引用 {bad_ref}"
             );
         }
+    }
+
+    #[test]
+    fn cross_device_baseline_preflight_fetches_blocks_missing_and_marks_explicit_deviation() {
+        let bare = TempDir::new();
+        git::run(bare.path(), &["init", "--bare", "-q", "-b", "main"]).unwrap();
+
+        // 设备 A（发起方）：推 main，再建 feat/a 提交推送，再在本地多做一个未推送提交
+        let dev_a = init_repo();
+        let pa = dev_a.path();
+        git::run(pa, &["remote", "add", "origin", &bare.path().to_string_lossy()]).unwrap();
+        git::run(pa, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        // 设备 B（接收方）：克隆同一远端（仅含初始 main）
+        let dev_b = TempDir::new();
+        let pb = dev_b.path().join("repo");
+        git::run(dev_b.path(), &["clone", "-q", &bare.path().to_string_lossy(), "repo"]).unwrap();
+        let local_b_head = git::head_commit(&pb).unwrap();
+
+        // 设备 A 推送一个新分支提交
+        git::create_branch(pa, "feat/cross", None).unwrap();
+        git::checkout(pa, "feat/cross").unwrap();
+        std::fs::write(pa.join("pushed.txt"), "from device A\n").unwrap();
+        git::commit_all(pa, "feat: pushed on device A").unwrap();
+        let pushed_sha = git::head_commit(pa).unwrap();
+        git::run(pa, &["push", "-q", "-u", "origin", "feat/cross"]).unwrap();
+
+        // 1) 未 fetch 时设备 B 缺失该提交 -> 必须拦截（requires_confirmation = true），绝不静默用错基准
+        let no_fetch = prepare_restore(&pb, Some("feat/cross"), Some(&pushed_sha), false);
+        assert_eq!(no_fetch.baseline_status, "commit_missing");
+        assert!(no_fetch.requires_confirmation);
+        assert!(no_fetch.matched_ref.is_none());
+        assert_eq!(no_fetch.local_head.as_deref(), Some(local_b_head.as_str()));
+
+        // 2) 开启自动 fetch 后，设备 B 自动拉到该提交并精确命中
+        let fetched = prepare_restore(&pb, Some("feat/cross"), Some(&pushed_sha), true);
+        assert_eq!(fetched.baseline_status, "exact");
+        assert!(fetched.fetched);
+        assert!(fetched.exact_commit);
+        assert!(!fetched.requires_confirmation);
+        assert_eq!(fetched.matched_commit.as_deref(), Some(pushed_sha.as_str()));
+
+        // 3) 设备 A 在本地再做一个未推送提交并生成胶囊 -> 采集结果标 pushed = Some(false)
+        std::fs::write(pa.join("local_only.txt"), "unpushed\n").unwrap();
+        git::commit_all(pa, "wip: unpushed commit").unwrap();
+        let unpushed_sha = git::head_commit(pa).unwrap();
+        let ctx_a = collect_project_context(ProjectCollectSeed {
+            project: CapsuleProject {
+                name: "cross".into(),
+                remote_url: Some(bare.path().to_string_lossy().into_owned()),
+            },
+            root: Some(pa.to_path_buf()),
+        });
+        assert_eq!(ctx_a.code_pointers[0].pushed, Some(false));
+
+        // 设备 B 尝试恢复该未推送提交（即便自动 fetch）：分支 feat/cross 停在 pushed_sha，属于 branch_drifted，严禁静默替换
+        let mut missing_plan = prepare_restore_with_context(&pb, Some(&ctx_a), true);
+        assert_eq!(missing_plan.baseline_status, "branch_drifted");
+        assert!(missing_plan.requires_confirmation);
+        assert!(missing_plan.matched_ref.is_none());
+        assert_eq!(missing_plan.target_pushed, Some(false));
+        assert_eq!(missing_plan.remote_branch_ref.as_deref(), Some("origin/feat/cross"));
+        assert_eq!(missing_plan.remote_branch_commit.as_deref(), Some(pushed_sha.as_str()));
+
+        // 4) 用户显式选择「拉远端分支继续」-> 明确标注基准偏离
+        let mut remote_plan = missing_plan.clone();
+        apply_restore_baseline_choice(&mut remote_plan, RestoreBaselineChoice::RemoteBranch).unwrap();
+        assert!(remote_plan.deviated);
+        assert!(!remote_plan.requires_confirmation);
+        assert_eq!(remote_plan.matched_ref.as_deref(), Some("origin/feat/cross"));
+        let remote_prompt = build_restore_prompt(18, "跨设备恢复", "", "Alice", Some(&ctx_a), Some(&remote_plan));
+        assert!(remote_prompt.contains("基准偏离"));
+
+        // 5) 用户显式选择「改用当前版本继续」-> 明确标注基准偏离并使用本机 HEAD
+        apply_restore_baseline_choice(&mut missing_plan, RestoreBaselineChoice::CurrentHead).unwrap();
+        assert!(missing_plan.deviated);
+        assert!(!missing_plan.requires_confirmation);
+        assert_eq!(missing_plan.matched_ref.as_deref(), Some(local_b_head.as_str()));
+        let local_prompt = build_restore_prompt(19, "跨设备恢复", "", "Alice", Some(&ctx_a), Some(&missing_plan));
+        assert!(local_prompt.contains("基准偏离"));
+        assert!(local_prompt.contains(&unpushed_sha[..8]));
+
+        // 6) 纯分支（无 SHA）在设备 B 缺失时也必须拦截，不得静默落回 main
+        let missing_branch = prepare_restore(&pb, Some("feat/never-pushed-branch"), None, false);
+        assert_eq!(missing_branch.baseline_status, "branch_missing");
+        assert!(missing_branch.requires_confirmation);
+        assert!(missing_branch.matched_ref.is_none());
     }
 }

@@ -968,6 +968,18 @@ function NewCapsuleDialog({
 
   const effectiveContext = context;
   const chosenHubProj = useMemo(() => hubProjects.find((p) => p.id === hubProjectId) ?? null, [hubProjects, hubProjectId]);
+  const unpushedStatus = useMemo(() => {
+    const ptr = effectiveContext?.code_pointers?.[0];
+    const hasUnpushedCommit = ptr?.pushed === false;
+    const isDirty = !!effectiveContext?.git?.dirty;
+    if (!hasUnpushedCommit && !isDirty) return null;
+    return {
+      branch: ptr?.branch ?? effectiveContext?.git?.branch ?? null,
+      commit: ptr?.commit || effectiveContext?.git?.head_commit || null,
+      hasUnpushedCommit,
+      isDirty,
+    };
+  }, [effectiveContext]);
   const canOfferUnpushedPatch =
     targetMode === "team" &&
     to !== POOL_SENTINEL &&
@@ -1223,6 +1235,31 @@ function NewCapsuleDialog({
 
       {effectiveContext && (
         <div className="cap-preview-box">
+          {targetMode === "team" && unpushedStatus && (
+            <div
+              className={"banner " + (attachUnpushedPatch && patchConfirmed ? "info" : "warn")}
+              role="alert"
+              style={{ marginBottom: 8 }}
+            >
+              <Icon name="alert" />
+              <div className="banner-t">
+                <b>
+                  {unpushedStatus.isDirty
+                    ? "当前仓库存在未提交改动或未推送提交（跨设备恢复将缺失）"
+                    : "当前提交仅存在于本机，尚未推送到远端（跨设备恢复将找不到该基准）"}
+                </b>
+                <div className="small muted" style={{ marginTop: 2 }}>
+                  {unpushedStatus.branch ? `分支 ${unpushedStatus.branch}` : "当前分支"}
+                  {unpushedStatus.commit ? ` @ ${unpushedStatus.commit.slice(0, 8)}` : ""}
+                  {attachUnpushedPatch && patchConfirmed
+                    ? " · 已附加限时 24h Patch 供同事只读预览；如需同事直接基于同一提交创建工作区，仍建议先推送分支。"
+                    : canOfferUnpushedPatch
+                      ? " · 建议先推送分支到远端，或勾选下方「附加未推送 Patch（限时 24h）」，避免同事跨设备恢复时基准缺失。"
+                      : " · 建议先推送当前分支到远端（或联系管理员在团队项目设置中开启限时 Patch 附件），避免同事跨设备恢复时找不到提交。"}
+                </div>
+              </div>
+            </div>
+          )}
           <div className="row-flex">
             <span className="small muted">默认仅附带短结论、代码指针（≤20 文件）与免仓摘要，不附提交历史或完整 Diff 正文。</span>
             <div className="spacer" />
@@ -1308,8 +1345,32 @@ function NewCapsuleDialog({
   );
 }
 
+function capsuleBaselineInfo(context: CapsuleContext | null | undefined) {
+  const ptr = context?.code_pointers?.[0];
+  const branch = ptr?.branch ?? context?.git?.branch ?? null;
+  const commit = (ptr?.commit && ptr.commit.trim()) || context?.git?.head_commit || null;
+  const pushed = ptr?.pushed ?? null;
+  return { branch, commit, pushed, hasBaseline: Boolean(branch || commit) };
+}
+
+function buildMissingBaselineReminder(
+  tagPrefix: "H" | "L",
+  capsuleNo: number,
+  title: string,
+  plan: import("../api").RestorePlan,
+  hasPatch: boolean,
+): string {
+  const targetParts = [
+    plan.target_branch ? `分支 ${plan.target_branch}` : "",
+    plan.target_commit ? `提交 ${plan.target_commit.slice(0, 8)}` : "",
+  ].filter(Boolean);
+  const targetText = targetParts.join(" @ ") || "胶囊代码基准";
+  const patchHint = hasPatch ? "（胶囊已附带限时 Patch，但我需要完整基准提交才能建工作区）" : "，或重发胶囊时附带限时 Patch";
+  return `协作胶囊 #${tagPrefix}-${capsuleNo}「${title}」需要 ${targetText}，我在本机拉取远端后仍找不到该提交，麻烦推送一下该分支/提交${patchHint}。`;
+}
+
 /** 复用的接收方一键恢复现场面板（Hub 胶囊与本机快照共用）。 */
-function RestorePanel({
+export function RestorePanel({
   capsuleNo,
   source,
   tagPrefix,
@@ -1339,15 +1400,87 @@ function RestorePanel({
   onClose: () => void;
 }) {
   const projects = useStore(scopedProjectsOf);
-  const [fetchBeforeRestore, setFetchBeforeRestore] = useState(tagPrefix === "H");
+  const baseline = useMemo(() => capsuleBaselineInfo(context), [context]);
+  const [fetchBeforeRestore, setFetchBeforeRestore] = useState(true);
   const [restoring, setRestoring] = useState<"direct" | "edit" | null>(null);
+  const [restoreStep, setRestoreStep] = useState<string | null>(null);
+  const [preflightConflict, setPreflightConflict] = useState<{
+    mode: "direct" | "edit";
+    preview: import("../api").CapsuleRestorePreview;
+  } | null>(null);
+  const [reminderText, setReminderText] = useState<string | null>(null);
 
   const localProjectOptions = projectOptions(projects);
   const targetHasRepo = !!targetProject?.local_path;
 
-  const restoreAndContinue = async (mode: "direct" | "edit") => {
+  // 切换目标项目时清空上一次冲突预检态
+  useEffect(() => {
+    setPreflightConflict(null);
+    setReminderText(null);
+  }, [targetProject?.id]);
+
+  const executeRestoreWithPreview = async (
+    mode: "direct" | "edit",
+    preview: import("../api").CapsuleRestorePreview,
+  ) => {
+    if (!targetProject) return;
+    if (onBeforeDispatch) {
+      setRestoreStep("正在同步胶囊状态…");
+      await onBeforeDispatch().catch(() => {});
+    }
+
+    if (mode === "direct") {
+      setRestoreStep(targetHasRepo ? "正在创建隔离工作区并启动 Agent…" : "正在创建空工作区并启动分析…");
+      const d = await api.createTask(
+        {
+          source,
+          title: `#${tagPrefix}-${capsuleNo} ${title}`,
+          project_id: targetProject.id,
+          scratch: false,
+          in_place: false,
+          base_ref: targetHasRepo ? preview.plan.matched_ref : null,
+        },
+        preview.prompt,
+      );
+      await actions.refresh();
+      toast(
+        preview.plan.deviated
+          ? `已按偏离基准恢复 #${tagPrefix}-${capsuleNo}`
+          : `已恢复 #${tagPrefix}-${capsuleNo} 并启动任务`,
+        preview.plan.note,
+        preview.plan.deviated ? "warn" : "success",
+        d.task.id,
+      );
+      onClose();
+      actions.go({ kind: "task", id: d.task.id });
+    } else {
+      toast(
+        preview.plan.deviated
+          ? `已按偏离基准准备 #${tagPrefix}-${capsuleNo}`
+          : `已准备 #${tagPrefix}-${capsuleNo} 恢复现场`,
+        preview.plan.note,
+        preview.plan.deviated ? "warn" : "info",
+      );
+      onClose();
+      actions.go({
+        kind: "new",
+        projectId: targetProject.id,
+        prompt: preview.prompt,
+        baseRef: targetHasRepo ? (preview.plan.matched_ref ?? undefined) : undefined,
+        fromCapsule: { source, no: capsuleNo, title, note: preview.plan.note },
+      });
+    }
+  };
+
+  const runPreflight = async (
+    mode: "direct" | "edit",
+    opts?: { fetch?: boolean; choice?: import("../api").RestoreBaselineChoice },
+  ) => {
     if (!targetProject || restoring) return;
+    const shouldFetch = opts?.fetch ?? (fetchBeforeRestore && targetHasRepo && baseline.hasBaseline);
     setRestoring(mode);
+    setReminderText(null);
+    setRestoreStep(shouldFetch ? "正在 fetch 远端并核对代码基准…" : "正在核对本机代码基准…");
     try {
       const preview = await api.capsulePrepareRestore({
         project_id: targetProject.id,
@@ -1356,48 +1489,107 @@ function RestorePanel({
         body,
         from_name: fromName,
         context,
-        fetch: fetchBeforeRestore && targetHasRepo && !!context?.git?.branch,
+        fetch: shouldFetch,
+        baseline_choice: opts?.choice ?? "strict",
       });
 
-      if (mode === "direct" && targetHasRepo && (preview.plan.branch_drifted || preview.plan.repo_mismatch)) {
-        toast("已阻止静默替换", preview.plan.note, "warn");
+      const needsConfirm =
+        targetHasRepo &&
+        (preview.plan.requires_confirmation ||
+          preview.plan.branch_drifted ||
+          preview.plan.repo_mismatch ||
+          (baseline.hasBaseline && !preview.plan.reachable && !preview.plan.deviated));
+
+      if (needsConfirm) {
+        setPreflightConflict({ mode, preview });
         return;
       }
 
-      if (onBeforeDispatch) await onBeforeDispatch().catch(() => {});
-
-      if (mode === "direct") {
-        const d = await api.createTask(
-          {
-            source,
-            title: `#${tagPrefix}-${capsuleNo} ${title}`,
-            project_id: targetProject.id,
-            scratch: false,
-            in_place: false,
-            base_ref: targetHasRepo ? preview.plan.matched_ref : null,
-          },
-          preview.prompt,
-        );
-        await actions.refresh();
-        toast(`已恢复 #${tagPrefix}-${capsuleNo} 并启动任务`, preview.plan.note, "success", d.task.id);
-        onClose();
-        actions.go({ kind: "task", id: d.task.id });
-      } else {
-        toast(`已准备 #${tagPrefix}-${capsuleNo} 恢复现场`, preview.plan.note, "info");
-        onClose();
-        actions.go({
-          kind: "new",
-          projectId: targetProject.id,
-          prompt: preview.prompt,
-          baseRef: targetHasRepo ? (preview.plan.matched_ref ?? undefined) : undefined,
-          fromCapsule: { source, no: capsuleNo, title, note: preview.plan.note },
-        });
-      }
+      setPreflightConflict(null);
+      await executeRestoreWithPreview(mode, preview);
     } catch (e) {
       toastError(e, "恢复现场失败");
     } finally {
       setRestoring(null);
+      setRestoreStep(null);
     }
+  };
+
+  const handleChoosePullRemote = async () => {
+    if (!preflightConflict || !targetProject || restoring) return;
+    const { mode } = preflightConflict;
+    setRestoring(mode);
+    setRestoreStep("正在拉取远端分支并重新核对提交…");
+    try {
+      // 1) 先强制 fetch 看发起方是否刚把精确提交推上来
+      const strictRefetch = await api.capsulePrepareRestore({
+        project_id: targetProject.id,
+        capsule_no: capsuleNo,
+        title,
+        body,
+        from_name: fromName,
+        context,
+        fetch: true,
+        baseline_choice: "strict",
+      });
+      if (strictRefetch.plan.reachable && !strictRefetch.plan.requires_confirmation) {
+        setPreflightConflict(null);
+        await executeRestoreWithPreview(mode, strictRefetch);
+        return;
+      }
+      // 2) 若精确提交仍缺失但远端存在对应分支，基于远端分支继续并显式标注基准偏离
+      if (strictRefetch.plan.remote_branch_ref && !strictRefetch.plan.repo_mismatch) {
+        const remotePreview = await api.capsulePrepareRestore({
+          project_id: targetProject.id,
+          capsule_no: capsuleNo,
+          title,
+          body,
+          from_name: fromName,
+          context,
+          fetch: false,
+          baseline_choice: "remote_branch",
+        });
+        setPreflightConflict(null);
+        await executeRestoreWithPreview(mode, remotePreview);
+        return;
+      }
+      // 3) 远端也没有该提交/分支：更新状态并明确提示对方未推送，绝不静默错基准
+      setPreflightConflict({ mode, preview: strictRefetch });
+      toast(
+        "远端仍未找到该提交",
+        strictRefetch.plan.fetch_error
+          ? `拉取远端失败：${strictRefetch.plan.fetch_error}`
+          : "发起方可能尚未推送，可改用当前版本继续（标偏离）或提醒对方推送/附 Patch",
+        "warn",
+      );
+    } catch (e) {
+      toastError(e, "拉取远端失败");
+    } finally {
+      setRestoring(null);
+      setRestoreStep(null);
+    }
+  };
+
+  const handleChooseCurrentHead = async () => {
+    if (!preflightConflict) return;
+    await runPreflight(preflightConflict.mode, { fetch: false, choice: "current_head" });
+  };
+
+  const handleCancelAndNotifySender = () => {
+    if (!preflightConflict) return;
+    const msg = buildMissingBaselineReminder(
+      tagPrefix,
+      capsuleNo,
+      title,
+      preflightConflict.preview.plan,
+      !!context?.patch_attachment,
+    );
+    setReminderText(msg);
+    setPreflightConflict(null);
+    navigator.clipboard
+      ?.writeText(msg)
+      .then(() => toast("已取消恢复并复制催推提示", "可直接发给发起方请其推送分支或附带限时 Patch", "info"))
+      .catch(() => toast("已取消恢复", "请复制下方提示提醒发起方推送或附带 Patch", "info"));
   };
 
   return (
@@ -1406,9 +1598,9 @@ function RestorePanel({
         <Icon name="spark" size={15} />
         <b>{targetHasRepo ? "恢复任务" : "继续分析"}</b>
         <div className="spacer" />
-        {context?.git?.branch && targetProject && targetHasRepo && (
+        {baseline.hasBaseline && targetProject && targetHasRepo && (
           <label className="chip small">
-            <input type="checkbox" className="switch" checked={fetchBeforeRestore} onChange={(e) => setFetchBeforeRestore(e.target.checked)} /> 先 fetch 远端分支
+            <input type="checkbox" className="switch" checked={fetchBeforeRestore} onChange={(e) => setFetchBeforeRestore(e.target.checked)} /> 启动前自动 fetch 远端
           </label>
         )}
       </div>
@@ -1418,8 +1610,14 @@ function RestorePanel({
             {targetHasRepo ? (
               <>
                 将在本机项目 <b>{targetProject.name}</b> 创建隔离工作区
-                {context?.git?.branch ? <>（优先定位 <code>{context.git.branch}</code>，不影响当前目录）</> : "（基于当前版本）"}
-                ，并根据胶囊内容继续任务。
+                {baseline.hasBaseline ? (
+                  <>
+                    （目标基准 <code>{baseline.branch ?? "提交"}{baseline.commit ? ` @ ${baseline.commit.slice(0, 8)}` : ""}</code>，启动前自动核对，绝不静默错基准）
+                  </>
+                ) : (
+                  "（胶囊未指定提交，将基于当前版本）"
+                )}
+                ，不影响当前目录。
               </>
             ) : (
               <>
@@ -1427,12 +1625,119 @@ function RestorePanel({
               </>
             )}
           </p>
+          {restoreStep && (
+            <div className="banner info small" role="status" style={{ marginBottom: 8 }}>
+              <span className="spin" />
+              <span className="banner-t">{restoreStep}</span>
+            </div>
+          )}
+          {preflightConflict && (
+            <div className="banner warn" role="alert" style={{ flexDirection: "column", alignItems: "stretch", gap: 8, marginBottom: 10 }}>
+              <div className="row-flex" style={{ gap: 6 }}>
+                <Icon name="alert" size={15} />
+                <b>
+                  {preflightConflict.preview.plan.repo_mismatch
+                    ? "仓库地址不一致，已阻止恢复"
+                    : preflightConflict.preview.plan.branch_drifted
+                      ? "胶囊提交不可达（分支已漂移），请选择恢复基准"
+                      : "本机与远端缺失胶囊目标提交，请选择处理方式"}
+                </b>
+                {preflightConflict.preview.plan.target_pushed === false && (
+                  <span className="pill team-st-warn">发起方标注：仅本机未推送</span>
+                )}
+                {context?.patch_attachment && (
+                  <span className="pill">已附带限时 Patch</span>
+                )}
+              </div>
+              <div className="small">
+                <div>
+                  胶囊定位：
+                  <code>
+                    {preflightConflict.preview.plan.target_branch ?? "未知分支"}
+                    {preflightConflict.preview.plan.target_commit ? ` @ ${preflightConflict.preview.plan.target_commit.slice(0, 8)}` : ""}
+                  </code>
+                </div>
+                <div>
+                  本机当前：
+                  <code>
+                    {preflightConflict.preview.plan.current_branch ?? "detached HEAD"}
+                    {preflightConflict.preview.plan.local_head ? ` @ ${preflightConflict.preview.plan.local_head.slice(0, 8)}` : ""}
+                  </code>
+                  {preflightConflict.preview.plan.remote_branch_ref && (
+                    <>
+                      {" · "}远端分支 <code>{preflightConflict.preview.plan.remote_branch_ref}</code>
+                      {preflightConflict.preview.plan.remote_branch_commit && (
+                        <> @ <code>{preflightConflict.preview.plan.remote_branch_commit.slice(0, 8)}</code></>
+                      )}
+                    </>
+                  )}
+                </div>
+                {preflightConflict.preview.plan.fetch_error && (
+                  <div className="muted" style={{ marginTop: 2 }}>
+                    远端拉取报错：{preflightConflict.preview.plan.fetch_error}
+                  </div>
+                )}
+                <div className="muted" style={{ marginTop: 2 }}>{preflightConflict.preview.plan.note}</div>
+              </div>
+              <div className="row-flex" style={{ flexWrap: "wrap", gap: 6 }}>
+                {!preflightConflict.preview.plan.repo_mismatch && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn primary small"
+                      disabled={restoring !== null}
+                      onClick={handleChoosePullRemote}
+                    >
+                      <Icon name="refresh" size={13} />
+                      {preflightConflict.preview.plan.remote_branch_ref
+                        ? `拉取远端 ${preflightConflict.preview.plan.remote_branch_ref} 继续`
+                        : "拉取远端并重试"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={restoring !== null}
+                      onClick={handleChooseCurrentHead}
+                    >
+                      改用当前版本继续（标偏离）
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={restoring !== null}
+                  onClick={handleCancelAndNotifySender}
+                >
+                  取消并提示发起方推送/附 Patch
+                </button>
+              </div>
+            </div>
+          )}
+          {reminderText && (
+            <div className="banner info small" style={{ flexDirection: "column", alignItems: "stretch", gap: 6, marginBottom: 10 }}>
+              <div className="row-flex">
+                <Icon name="relay" size={14} />
+                <b>已取消恢复 · 建议发给发起方的提醒</b>
+                <div className="spacer" />
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => navigator.clipboard?.writeText(reminderText).then(() => toast("已复制提醒文案", undefined, "success")).catch(toastError)}
+                >
+                  <Icon name="copy" size={12} />复制
+                </button>
+                <button type="button" className="link small" onClick={() => setReminderText(null)}>关闭</button>
+              </div>
+              <div className="small muted">{reminderText}</div>
+            </div>
+          )}
           <div className="row-flex">
-            <button className="btn primary small" disabled={restoring !== null} onClick={() => restoreAndContinue("direct")}>
+            <button className="btn primary small" disabled={restoring !== null} onClick={() => runPreflight("direct")}>
               {restoring === "direct" ? <span className="spin" /> : <Icon name="relay" size={14} />}
               {targetHasRepo ? "恢复并启动任务" : "开始分析"}
             </button>
-            <button className="btn small" disabled={restoring !== null} onClick={() => restoreAndContinue("edit")}>
+            <button className="btn small" disabled={restoring !== null} onClick={() => runPreflight("edit")}>
               {restoring === "edit" ? <span className="spin" /> : <Icon name="compose" size={14} />}
               编辑后再启动…
             </button>

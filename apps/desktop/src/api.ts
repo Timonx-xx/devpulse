@@ -1205,11 +1205,25 @@ export interface HubFeishuBinding {
   created_at: number;
   updated_at: number;
 }
+export type RestoreBaselineChoice = "strict" | "remote_branch" | "current_head";
 export interface RestorePlan {
   matched_ref: string | null; matched_commit: string | null; current_branch: string | null;
-  fetched: boolean; exact_commit: boolean;
+  local_head?: string | null;
+  target_branch?: string | null;
+  target_commit?: string | null;
+  target_pushed?: boolean | null;
+  remote_branch_ref?: string | null;
+  remote_branch_commit?: string | null;
+  fetched: boolean;
+  fetch_attempted?: boolean;
+  fetch_error?: string | null;
+  exact_commit: boolean;
   reachable?: boolean; branch_drifted?: boolean; repo_mismatch?: boolean;
   base_reachable?: boolean; is_shallow?: boolean;
+  baseline_status?: string;
+  requires_confirmation?: boolean;
+  deviated?: boolean;
+  deviation_note?: string | null;
   note: string;
 }
 export interface CapsuleRestorePreview { plan: RestorePlan; prompt: string }
@@ -2107,7 +2121,7 @@ export const api = {
   capsuleCollectContext: (target: string) => invoke<CapsuleContext>("capsule_collect_context", { target }),
   capsulePrepareRestore: (req: {
     project_id: string; capsule_no: number; title: string; body: string; from_name: string;
-    context?: CapsuleContext | null; fetch?: boolean;
+    context?: CapsuleContext | null; fetch?: boolean; baseline_choice?: RestoreBaselineChoice;
   }) => invoke<CapsuleRestorePreview>("capsule_prepare_restore", { req }),
   capsulePrepareUnpushedPatch: (target: string, selectedPaths?: string[] | null) =>
     invoke<UnpushedPatchPreview>("capsule_prepare_unpushed_patch", {
