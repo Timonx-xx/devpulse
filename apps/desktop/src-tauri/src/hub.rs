@@ -1009,9 +1009,10 @@ impl HubClient {
                         Err(_) => (None, None, Some("回调参数解析失败".into())),
                     };
                     if let Some(e) = err_desc {
-                        let _ = write_oauth_http_html(&mut stream, 400, "授权取消", &format!("飞书返回错误：{}", oauth_html_escape(&e))).await;
+                        let friendly = humanize_feishu_oauth_error(&e);
+                        let _ = write_oauth_http_html(&mut stream, 400, "飞书授权未完成", &oauth_html_escape(&friendly)).await;
                         if let Some(cb) = &on_done {
-                            cb(Err(format!("飞书授权未完成：{e}")));
+                            cb(Err(friendly));
                         }
                         break;
                     }
@@ -1060,9 +1061,10 @@ impl HubClient {
                             }
                         }
                         Err(e) => {
-                            let _ = write_oauth_http_html(&mut stream, 500, "绑定失败", &oauth_html_escape(&e)).await;
+                            let friendly = humanize_feishu_oauth_error(&e);
+                            let _ = write_oauth_http_html(&mut stream, 500, "绑定失败", &oauth_html_escape(&friendly)).await;
                             if let Some(cb) = &on_done {
-                                cb(Err(e));
+                                cb(Err(friendly));
                             }
                         }
                     }
@@ -1170,6 +1172,59 @@ pub(crate) fn extract_oauth_code_and_state(raw: &str) -> Result<(String, Option<
         return Ok((code, state));
     }
     Ok((trimmed.to_string(), None))
+}
+
+/// 将飞书 OAuth 授权失败原因映射为可读中文（明确区分 20029 重定向未配置、应用可用范围仅创建者与网络异常）。
+pub fn humanize_feishu_oauth_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("20029")
+        || low.contains("redirect_uri")
+        || low.contains("redirect url")
+        || trimmed.contains("重定向")
+    {
+        return "飞书返回错误 20029（重定向 URL 未配置）：请管理员前往飞书开放平台「安全设置 → 重定向 URL」添加 http://127.0.0.1:17879/feishu/oauth/callback 并保存后重试，或直接使用「绑定码」免配置完成绑定。".into();
+    }
+    if low.contains("20003")
+        || low.contains("20006")
+        || low.contains("20010")
+        || low.contains("20013")
+        || low.contains("20014")
+        || low.contains("20027")
+        || low.contains("20028")
+        || low.contains("20063")
+        || low.contains("99991672")
+        || low.contains("99991679")
+        || low.contains("access_denied")
+        || low.contains("no permission")
+        || low.contains("availability")
+        || low.contains("visible")
+        || trimmed.contains("可用范围")
+        || trimmed.contains("仅创建者")
+        || trimmed.contains("无权限")
+    {
+        return "飞书授权被拒（常见原因：应用可用范围仅创建者本人或未发布新版本）：请联系管理员前往飞书开放平台「版本管理与发布」将可用范围扩大到全部成员或指定部门并发布版本后再试。".into();
+    }
+    if low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("dns")
+        || low.contains("connect")
+        || low.contains("network")
+        || low.contains("tls")
+        || low.contains("reset")
+        || low.contains("502")
+        || low.contains("503")
+        || low.contains("504")
+        || trimmed.contains("网络")
+        || trimmed.contains("超时")
+    {
+        return format!("网络异常导致飞书授权失败（{trimmed}）：请检查本机与飞书或团队中心的网络连接及代理设置后重试。");
+    }
+    if trimmed.is_empty() {
+        "飞书授权未完成，请重试或改用绑定码。".into()
+    } else {
+        format!("飞书授权未完成：{trimmed}")
+    }
 }
 
 fn oauth_html_escape(s: &str) -> String {
@@ -3129,6 +3184,21 @@ fn extract_oauth_code_and_state_parses_url_and_raw_code() {
 
     assert!(extract_oauth_code_and_state("   ").is_err());
     assert!(extract_oauth_code_and_state("http://127.0.0.1:17879/feishu/oauth/callback?state=no_code").is_err());
+}
+
+#[test]
+fn humanizes_feishu_oauth_20029_scope_and_network_errors() {
+    let e20029 = humanize_feishu_oauth_error("error=20029 redirect_uri invalid");
+    assert!(e20029.contains("20029"));
+    assert!(e20029.contains("http://127.0.0.1:17879/feishu/oauth/callback"));
+    assert!(e20029.contains("绑定码"));
+
+    let scope = humanize_feishu_oauth_error("access_denied: user not in app availability scope");
+    assert!(scope.contains("可用范围"));
+    assert!(scope.contains("发布版本"));
+
+    let net = humanize_feishu_oauth_error("error sending request: connection timed out");
+    assert!(net.contains("网络异常"));
 }
 
 #[tokio::test]

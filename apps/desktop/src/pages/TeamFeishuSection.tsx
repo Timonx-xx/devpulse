@@ -21,12 +21,15 @@ import {
 } from "../api";
 import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
 import { Group, Row } from "../components/Form";
-import { FeishuBindGuide } from "../components/FeishuBindGuide";
+import {
+  DEFAULT_FEISHU_OAUTH_REDIRECT,
+  FeishuBindGuide,
+  feishuConsoleSecurityUrl,
+  feishuConsoleVersionUrl,
+} from "../components/FeishuBindGuide";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
-
-const DEFAULT_OAUTH_REDIRECT = "http://127.0.0.1:17879/feishu/oauth/callback";
 
 const BOT_STATE_LABEL: Record<BotConnectionState, { text: string; dot: string }> = {
   connected: { text: "已连接", dot: "dot-ok" },
@@ -53,6 +56,92 @@ const DISPATCH_STATUS_LABEL: Record<string, string> = {
   cancelled: "已取消",
 };
 
+export interface ClassifiedFeishuOAuthError {
+  kind: "redirect_20029" | "scope" | "network" | "other";
+  title: string;
+  detail: string;
+  raw: string;
+}
+
+/** 飞书 OAuth 授权失败分类：20029 重定向未配置 / 应用可用范围仅创建者 / 网络异常。 */
+export function classifyFeishuOAuthError(rawInput: unknown): ClassifiedFeishuOAuthError {
+  const raw = errText(rawInput);
+  const low = raw.toLowerCase();
+  if (
+    low.includes("20029") ||
+    low.includes("redirect_uri") ||
+    low.includes("redirect url") ||
+    raw.includes("重定向")
+  ) {
+    return {
+      kind: "redirect_20029",
+      title: "授权失败（错误 20029：重定向 URL 未配置）",
+      detail: `飞书开放平台尚未添加本地回调地址 ${DEFAULT_FEISHU_OAUTH_REDIRECT}。请优先使用上方「绑定码」零配置完成绑定，或联系管理员前往飞书开放平台「安全设置 → 重定向 URL」添加该地址后重试。`,
+      raw,
+    };
+  }
+  if (
+    low.includes("20003") ||
+    low.includes("20006") ||
+    low.includes("20010") ||
+    low.includes("20013") ||
+    low.includes("20014") ||
+    low.includes("20027") ||
+    low.includes("20028") ||
+    low.includes("20063") ||
+    low.includes("99991672") ||
+    low.includes("99991679") ||
+    low.includes("access_denied") ||
+    low.includes("no permission") ||
+    low.includes("availability") ||
+    low.includes("visible") ||
+    raw.includes("可用范围") ||
+    raw.includes("仅创建者") ||
+    raw.includes("无权限")
+  ) {
+    return {
+      kind: "scope",
+      title: "授权被拒（应用可用范围仅限创建者或未发布版本）",
+      detail: "扫码创建的企业自建应用默认仅创建者本人可用。请联系管理员前往飞书开放平台「版本管理与发布」将可用范围扩大到全部成员或指定部门并发布版本后再试。",
+      raw,
+    };
+  }
+  if (
+    low.includes("timeout") ||
+    low.includes("timed out") ||
+    low.includes("dns") ||
+    low.includes("connect") ||
+    low.includes("network") ||
+    low.includes("tls") ||
+    low.includes("reset") ||
+    low.includes("502") ||
+    low.includes("503") ||
+    low.includes("504") ||
+    raw.includes("网络") ||
+    raw.includes("超时")
+  ) {
+    return {
+      kind: "network",
+      title: "网络异常导致授权失败",
+      detail: "连接飞书或团队中心超时/中断，请检查本机网络与代理设置后重试，或改用绑定码完成绑定。",
+      raw,
+    };
+  }
+  return {
+    kind: "other",
+    title: "飞书授权未完成",
+    detail: raw || "请重试，或直接使用上方「绑定码」免配置完成绑定。",
+    raw,
+  };
+}
+
+function tailOfId(raw?: string | null, len = 4): string | null {
+  const s = (raw ?? "").trim();
+  if (!s) return null;
+  if (s.length <= len) return s;
+  return s.slice(-len);
+}
+
 function isLocalOrHttpUrl(raw: string): boolean {
   const s = raw.trim().toLowerCase();
   if (!s) return true;
@@ -73,10 +162,11 @@ function isLocalOrHttpUrl(raw: string): boolean {
 }
 
 /**
- * 团队版飞书配置面板（DevPulse Hub）：
- * - 所有成员可查看当前团队飞书状态与回调地址；
- * - 管理员可在线配置 App ID / App Secret / Verification Token / Encrypt Key，
- *   敏感字段在 Hub 端加密写入数据库（不依赖环境变量），保存后立即生效、绝不回显明文。
+ * 团队版飞书配置与成员身份绑定面板（DevPulse Hub）：
+ * - 成员身份绑定区：明确提示无需自建应用；默认推荐零配置绑定码；OAuth 入口受管理员回调确认状态控制；
+ *   错误分类覆盖 20029、应用可用范围仅创建者与网络异常。
+ * - 团队应用配置区严格状态机：未绑定时管理员扫码创建；已绑定后展示「已绑定应用卡」（名称/AppID尾号/连接状态/清单进度），
+ *   管理员可改显示名、重连、展开高级设置，替换应用收进危险区需二次确认；非管理员只读。
  */
 export function TeamFeishuSection({
   hub: externalHub,
@@ -95,6 +185,7 @@ export function TeamFeishuSection({
   const [myBinding, setMyBinding] = useState<HubFeishuMemberBinding | null>(null);
   const [pairCode, setPairCode] = useState<HubFeishuPairCode | null>(null);
   const [oauthFlow, setOauthFlow] = useState<HubFeishuOAuthStart | null>(null);
+  const [oauthError, setOauthError] = useState<ClassifiedFeishuOAuthError | null>(null);
   const [manualOAuthCode, setManualOAuthCode] = useState("");
   const [memberBusy, setMemberBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -107,6 +198,8 @@ export function TeamFeishuSection({
   const [encryptKey, setEncryptKey] = useState("");
   const [wsEnabled, setWsEnabled] = useState(false);
   const [brand, setBrand] = useState<FeishuBrand>("feishu");
+  const [displayNameDraft, setDisplayNameDraft] = useState("");
+  const [editingDisplayName, setEditingDisplayName] = useState(false);
   const [botStatus, setBotStatus] = useState<BotStatusSnapshot | null>(null);
   const [manualGuide, setManualGuide] = useState<FeishuManualSetupGuide | null>(null);
   const [dispatches, setDispatches] = useState<HubFeishuDispatchSummary[]>([]);
@@ -114,6 +207,8 @@ export function TeamFeishuSection({
   const [qr, setQr] = useState<FeishuRegistrationView | null>(null);
   const [qrStatusText, setQrStatusText] = useState("");
   const [justBound, setJustBound] = useState(false);
+  const [replacingApp, setReplacingApp] = useState(false);
+  const [showDanger, setShowDanger] = useState(false);
   const [busy, setBusy] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
@@ -152,8 +247,12 @@ export function TeamFeishuSection({
         capabilities?: HubFeishuCapabilities;
       }>("GET", "/api/feishu/oauth/binding", undefined, spaceId);
       setMyBinding(res.binding ?? null);
+      if (res.capabilities) {
+        setCaps(res.capabilities);
+      }
       if (res.binding) {
         setPairCode(null);
+        setOauthError(null);
       } else if (res.pending_pair) {
         setPairCode(res.pending_pair);
       }
@@ -192,6 +291,7 @@ export function TeamFeishuSection({
           setAppId(res.config.app_id ?? "");
           setWsEnabled(!!res.config.ws_enabled);
           setBrand((res.config.brand as FeishuBrand) || "feishu");
+          setDisplayNameDraft(res.config.app_display_name ?? "");
           await Promise.all([loadBotStatus(), loadMyBinding()]);
           return;
         } catch (e) {
@@ -242,6 +342,7 @@ export function TeamFeishuSection({
       if (ev.payload.ok) {
         if (ev.payload.binding) setMyBinding(ev.payload.binding);
         setPairCode(null);
+        setOauthError(null);
         toast(
           "团队飞书身份绑定成功",
           ev.payload.binding?.feishu_name ? `已绑定：${ev.payload.binding.feishu_name}` : undefined,
@@ -250,18 +351,21 @@ export function TeamFeishuSection({
         window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
         loadMyBinding();
       } else {
-        toast("飞书 OAuth 授权未完成", ev.payload.error ?? "", "error");
+        const classified = classifyFeishuOAuthError(ev.payload.error ?? "飞书授权未完成");
+        setOauthError(classified);
+        toast(classified.title, classified.detail, "error");
       }
     });
     const unHub = onHubEvent((ev) => {
       if (!spaceId || ev.space_id !== spaceId) return;
       if (ev.kind === "event" && ev.event?.kind === "feishu_binding_updated") {
         setPairCode(null);
+        setOauthError(null);
         toast("团队飞书身份绑定成功", ev.event.body ?? undefined, "success");
         window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
         loadMyBinding();
       } else if (ev.kind === "signal" && ev.topic === "contacts.updated") {
-        loadMyBinding();
+        load();
       }
     });
     return () => {
@@ -275,13 +379,16 @@ export function TeamFeishuSection({
 
   const startMemberOAuth = async () => {
     setMemberBusy(true);
+    setOauthError(null);
     try {
       const flow = await api.hubFeishuOAuthStart(spaceId);
       setOauthFlow(flow);
       await openUrl(flow.authorize_url).catch(() => {});
       toast("已在浏览器打开飞书授权页", "授权后自动返回 DevPulse", "info");
     } catch (e) {
-      toastError(e, "飞书授权失败");
+      const classified = classifyFeishuOAuthError(e);
+      setOauthError(classified);
+      toast(classified.title, classified.detail, "error");
     } finally {
       setMemberBusy(false);
     }
@@ -296,6 +403,7 @@ export function TeamFeishuSection({
   const completeMemberOAuthManual = async () => {
     if (!manualOAuthCode.trim()) return;
     setMemberBusy(true);
+    setOauthError(null);
     try {
       const binding = await api.hubFeishuOAuthComplete(manualOAuthCode, spaceId, oauthFlow?.state ?? null);
       setMyBinding(binding);
@@ -305,7 +413,9 @@ export function TeamFeishuSection({
       toast("团队飞书身份绑定成功", binding.feishu_name, "success");
       window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
     } catch (e) {
-      toastError(e, "提交飞书授权码失败");
+      const classified = classifyFeishuOAuthError(e);
+      setOauthError(classified);
+      toast(classified.title, classified.detail, "error");
     } finally {
       setMemberBusy(false);
     }
@@ -344,6 +454,7 @@ export function TeamFeishuSection({
       setMyBinding(null);
       setPairCode(null);
       setOauthFlow(null);
+      setOauthError(null);
       toast("已解除团队飞书身份绑定", undefined, "info");
       window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
     } catch (e) {
@@ -371,6 +482,13 @@ export function TeamFeishuSection({
           setQr(null);
           setQrStatusText("");
           setJustBound(true);
+          setReplacingApp(false);
+          // 顺手保存本次输入的显示名称（不修改飞书侧应用名）
+          if (qrAppName.trim()) {
+            await api
+              .hub("PUT", "/api/feishu/config", { app_display_name: qrAppName.trim() }, spaceId)
+              .catch(() => {});
+          }
           toast("团队扫码建应用成功", res.message ?? "团队中心已加密保存凭据并启动连接", "success");
           window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
           await load();
@@ -439,26 +557,13 @@ export function TeamFeishuSection({
     }
   };
 
-  const save = async (
-    clearField?: "app_secret" | "verification_token" | "encrypt_key",
+  const patchConfig = async (
+    payload: Record<string, unknown>,
+    successTitle: string,
+    successDesc?: string,
   ) => {
     setBusy(true);
     try {
-      const payload = clearField
-        ? {
-            clear_app_secret: clearField === "app_secret",
-            clear_verification_token: clearField === "verification_token",
-            clear_encrypt_key: clearField === "encrypt_key",
-          }
-        : {
-            app_id: appId,
-            app_secret: appSecret.trim() || null,
-            verification_token: verificationToken.trim() || null,
-            encrypt_key: encryptKey.trim() || null,
-            ws_enabled: wsEnabled,
-            brand,
-          };
-
       const res = await api.hub<{ ok: boolean; config: HubFeishuConfigView; capabilities: HubFeishuCapabilities }>(
         "PUT",
         "/api/feishu/config",
@@ -470,41 +575,90 @@ export function TeamFeishuSection({
       setAppId(res.config.app_id ?? "");
       setWsEnabled(!!res.config.ws_enabled);
       setBrand((res.config.brand as FeishuBrand) || "feishu");
+      setDisplayNameDraft(res.config.app_display_name ?? "");
+      window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
+      toast(successTitle, successDesc, "success");
+      return true;
+    } catch (e) {
+      if (!(await api.hubState(spaceId)).connected) {
+        onAuthExpired?.();
+        return false;
+      }
+      toastError(e, "保存团队飞书配置失败");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = async (
+    clearField?: "app_secret" | "verification_token" | "encrypt_key",
+  ) => {
+    const payload = clearField
+      ? {
+          clear_app_secret: clearField === "app_secret",
+          clear_verification_token: clearField === "verification_token",
+          clear_encrypt_key: clearField === "encrypt_key",
+        }
+      : {
+          app_id: appId,
+          app_secret: appSecret.trim() || null,
+          verification_token: verificationToken.trim() || null,
+          encrypt_key: encryptKey.trim() || null,
+          ws_enabled: wsEnabled,
+          brand,
+        };
+    const labelMap = {
+      app_secret: "已清除 App Secret",
+      verification_token: "已清除 Verification Token",
+      encrypt_key: "已清除 Encrypt Key",
+    };
+    const ok = await patchConfig(
+      payload,
+      clearField ? labelMap[clearField] : "团队飞书配置已保存",
+      clearField ? "团队设置已生效" : "凭据已加密保存并生效",
+    );
+    if (ok) {
       await loadBotStatus();
       if (!clearField) {
         setAppSecret("");
         setVerificationToken("");
         setEncryptKey("");
       }
-      window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
-      const labelMap = {
-        app_secret: "已清除 App Secret",
-        verification_token: "已清除 Verification Token",
-        encrypt_key: "已清除 Encrypt Key",
-      };
-      toast(
-        clearField ? labelMap[clearField] : "团队飞书配置已保存",
-        clearField
-          ? "团队设置已生效"
-          : "凭据已加密保存并生效",
-        "success",
-      );
-    } catch (e) {
-      if (!(await api.hubState(spaceId)).connected) {
-        onAuthExpired?.();
-        return;
-      }
-      toastError(e, "保存团队飞书配置失败");
-    } finally {
-      setBusy(false);
     }
+  };
+
+  const saveDisplayName = async () => {
+    const ok = await patchConfig(
+      { app_display_name: displayNameDraft.trim() },
+      "已更新显示名称",
+      "仅修改 DevPulse 内显示名，飞书侧应用名保持不变",
+    );
+    if (ok) setEditingDisplayName(false);
+  };
+
+  const startReplaceApp = async () => {
+    const ok = await confirmDialog(
+      "替换团队飞书应用（高风险操作）",
+      <div>
+        <p>替换应用会产生以下不可逆影响，请确认：</p>
+        <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
+          <li>所有团队成员现有的飞书身份绑定将失效，需重新使用绑定码或授权绑定；</li>
+          <li>原机器人在各个飞书群聊中的接入将停止响应，新应用需重新配置可用范围并拉入群聊；</li>
+          <li>新应用的 OAuth 重定向 URL 与可用范围确认状态将自动重置。</li>
+        </ul>
+      </div>,
+      { okText: "我了解影响，继续替换", danger: true },
+    );
+    if (!ok) return;
+    setReplacingApp(true);
   };
 
   const clearAll = async () => {
     const ok = await confirmDialog(
       "清空团队飞书配置",
       <p>
-        清除团队应用凭据后，飞书回调和授权将停用，个人绑定不受影响。
+        清除团队应用凭据后，飞书回调、长连接和成员授权将全部停用（现有成员绑定与群机器人将无法继续使用），个人绑定不受影响。
       </p>,
       { okText: "确认清空", danger: true },
     );
@@ -523,9 +677,12 @@ export function TeamFeishuSection({
       setAppSecret("");
       setVerificationToken("");
       setEncryptKey("");
+      setDisplayNameDraft("");
       setJustBound(false);
+      setReplacingApp(false);
+      setShowDanger(false);
       window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
-      toast("已清空团队飞书配置", "请重新配置后再连接", "info");
+      toast("已清空团队飞书配置", "请重新绑定应用后再连接", "info");
     } catch (e) {
       toastError(e, "清空配置失败");
     } finally {
@@ -556,6 +713,14 @@ export function TeamFeishuSection({
   const eventCallbackUrl = baseUrl ? `${baseUrl}${callbackPath}` : callbackPath;
   const needsPublicHttpsHint = isLocalOrHttpUrl(baseUrl);
   const configured = caps?.mode === "configured";
+  const appBound = Boolean(configured || (cfg?.app_id && cfg?.has_app_secret));
+  const oauthRedirectConfirmed = Boolean(cfg?.oauth_redirect_confirmed ?? caps?.oauth_redirect_confirmed);
+  const scopeConfirmed = Boolean(cfg?.scope_confirmed ?? caps?.scope_confirmed);
+  const checklistDoneCount = (scopeConfirmed ? 1 : 0) + (oauthRedirectConfirmed ? 1 : 0);
+  const appIdTail = tailOfId(cfg?.app_id, 6) ?? caps?.app_id_tail ?? null;
+  const boundAppName =
+    (cfg?.app_display_name || caps?.app_display_name || botStatus?.bot_name || "").trim() || "团队飞书应用";
+  const botChatName = (botStatus?.bot_name || pairCode?.bot_name || boundAppName || "团队机器人").trim();
   const hasAnyConfig = Boolean(
     cfg && (cfg.app_id || cfg.has_app_secret || cfg.has_verification_token || cfg.has_encrypt_key),
   );
@@ -568,27 +733,92 @@ export function TeamFeishuSection({
       wsEnabled !== Boolean(cfg?.ws_enabled) ||
       brand !== ((cfg?.brand as FeishuBrand) || "feishu"));
   const wsMeta = BOT_STATE_LABEL[botStatus?.state ?? "disconnected"] ?? BOT_STATE_LABEL.disconnected;
+  const myIdTail = myBinding ? tailOfId(myBinding.open_id, 4) : null;
+
+  const renderQrCreatePanel = (isReplace: boolean) => (
+    <Row
+      stack
+      label={isReplace ? "扫码创建新应用并替换" : "扫码创建并绑定团队应用"}
+      desc={isReplace ? "扫码完成后将覆盖原团队应用凭据，并重置配置清单" : "请管理员使用手机飞书扫码授权"}
+    >
+      <div className="feishu-secret-row">
+        <input
+          className="input"
+          aria-label="团队扫码应用名称"
+          value={qrAppName}
+          onChange={(e) => setQrAppName(e.target.value)}
+          placeholder="DevPulse 团队助手"
+          disabled={!!qr}
+        />
+        <Select
+          label="团队飞书平台"
+          value={brand}
+          onChange={(v) => setBrand(v as FeishuBrand)}
+          options={BRAND_OPTIONS}
+        />
+        {!qr ? (
+          <button type="button" className="btn small primary" disabled={busy} onClick={beginHubQr}>
+            {isReplace ? "扫码创建替换应用" : "扫码创建并绑定"}
+          </button>
+        ) : (
+          <button type="button" className="btn small" onClick={cancelHubQr}>
+            取消扫码
+          </button>
+        )}
+        {isReplace && !qr && (
+          <button type="button" className="btn small" onClick={() => setReplacingApp(false)}>
+            取消替换
+          </button>
+        )}
+      </div>
+      {qr && (
+        <div className="feishu-qr-box">
+          <div
+            className="feishu-qr-svg"
+            aria-label="团队飞书扫码创建应用二维码"
+            dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
+          />
+          <div className="feishu-qr-meta">
+            <b>{qrStatusText || "等待管理员扫码…"}</b>
+            <p className="muted small">
+              扫码创建后请按清单完成两项必做步骤：① 扩大应用可用范围并发布版本；② 在安全设置添加重定向 URL{" "}
+              <code>{DEFAULT_FEISHU_OAUTH_REDIRECT}</code>。
+            </p>
+            <div className="feishu-secret-row">
+              <button type="button" className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
+                <Icon name="external" size={13} />浏览器打开
+              </button>
+              <button type="button" className="btn small" onClick={() => copy(qr.qr_url, "团队扫码注册链接")}>
+                <Icon name="copy" size={13} />复制链接
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </Row>
+  );
 
   return (
     <>
       <Group
         title="我的飞书账号"
-        note="绑定后可通过机器人启动本机任务，认领时自动填写飞书负责人。"
+        note="无需自建应用：直接绑定到团队飞书应用。推荐用绑定码（零配置），也可在管理员配置重定向 URL 后用飞书授权。"
       >
         <Row
           label="绑定状态"
           desc={
             myBinding
-              ? `绑定于 ${timeAgo(myBinding.bound_at)}`
+              ? `已绑定到「${boundAppName}」· 绑定于 ${timeAgo(myBinding.bound_at)}`
               : caps?.oauth_configured
-                ? "可发送绑定码或通过飞书授权绑定"
-                : "请联系管理员配置团队飞书应用"
+                ? `未绑定 · 无需自建应用，请使用下方绑定码私聊机器人「${botChatName}」或飞书授权绑定`
+                : "团队管理员尚未绑定团队飞书应用，请先联系管理员完成配置"
           }
         >
           {myBinding ? (
             <>
               <span className="dot dot-ok" />
               <b>{myBinding.feishu_name}</b>
+              {myIdTail && <span className="pill">尾号 …{myIdTail}</span>}
               <button
                 type="button"
                 className="link danger"
@@ -619,10 +849,11 @@ export function TeamFeishuSection({
           <>
             <Row
               stack
-              label="通过机器人绑定"
-              desc="请在 10 分钟内将绑定码发送给团队机器人"
+              label="通过机器人绑定码（推荐 · 零配置）"
+              desc={`无需配置重定向 URL，在 10 分钟内私聊机器人「${botChatName}」发送绑定口令即可`}
             >
               <div className="feishu-secret-row">
+                <span className="pill team-st-ok">推荐</span>
                 <button
                   type="button"
                   className="btn small primary"
@@ -646,10 +877,10 @@ export function TeamFeishuSection({
               </div>
               {pairCode && (
                 <small className="muted">
-                  请打开飞书单聊机器人「<b>{botStatus?.bot_name || pairCode.bot_name || "团队机器人"}</b>」并发送{" "}
+                  请打开飞书单聊机器人「<b>{botChatName}</b>」并发送{" "}
                   <code>{pairCode.command_hint}</code>；绑定后此处会自动更新。
                   {botStatus && botStatus.state !== "connected" && (
-                    <>（机器人离线，请联系管理员或改用飞书授权）</>
+                    <>（机器人当前离线，请联系管理员检查连接或改用飞书授权）</>
                   )}
                 </small>
               )}
@@ -657,19 +888,30 @@ export function TeamFeishuSection({
 
             <Row
               stack
-              label="通过飞书授权"
-              desc="在浏览器完成授权后将自动绑定"
+              label="通过飞书 OAuth 授权（需管理员先配重定向 URL）"
+              desc={
+                oauthRedirectConfirmed
+                  ? "管理员已确认配置重定向 URL，浏览器授权后自动返回绑定"
+                  : "管理员尚未确认配置 OAuth 重定向 URL，直接授权可能触发 20029 报错，建议优先使用上方绑定码"
+              }
             >
               <div className="feishu-secret-row">
+                <span className={"pill " + (oauthRedirectConfirmed ? "team-st-ok" : "team-st-warn")}>
+                  {oauthRedirectConfirmed ? "OAuth 可用" : "需管理员先配重定向 URL"}
+                </span>
                 {!oauthFlow ? (
                   <button
                     type="button"
-                    className="btn small"
+                    className={"btn small" + (oauthRedirectConfirmed ? "" : " ghost")}
                     disabled={memberBusy}
                     onClick={startMemberOAuth}
                   >
                     <Icon name="external" size={13} />
-                    {myBinding ? "重新授权" : "授权并绑定"}
+                    {myBinding
+                      ? "重新授权"
+                      : oauthRedirectConfirmed
+                        ? "授权并绑定"
+                        : "授权并绑定（未确认回调）"}
                   </button>
                 ) : (
                   <>
@@ -693,6 +935,15 @@ export function TeamFeishuSection({
                   </>
                 )}
               </div>
+              {!oauthRedirectConfirmed && !oauthFlow && (
+                <div className="banner info small" style={{ marginTop: 6 }}>
+                  <Icon name="alert" size={14} />
+                  <span className="banner-t">
+                    为避免撞 <b>20029</b> 重定向报错，建议优先点击上方「生成绑定码」。如需使用浏览器授权，请管理员先在飞书开放平台「安全设置 → 重定向 URL」添加{" "}
+                    <code>{DEFAULT_FEISHU_OAUTH_REDIRECT}</code> 并在下方勾选「我已配置重定向 URL」。
+                  </span>
+                </div>
+              )}
               {oauthFlow && (
                 <>
                   <div className="feishu-secret-row" style={{ marginTop: 6 }}>
@@ -713,10 +964,59 @@ export function TeamFeishuSection({
                     </button>
                   </div>
                   <small className="muted">
-                    提示：使用 OAuth 需管理员在飞书开放平台「安全设置 → 重定向 URL」添加{" "}
-                    <code>{oauthFlow.redirect_uri}</code>；如未配置可直接使用上方绑定码。
+                    重定向地址：<code>{oauthFlow.redirect_uri}</code>（如浏览器提示 20029，请改用上方绑定码）。
                   </small>
                 </>
+              )}
+              {oauthError && (
+                <div className="banner warn small" role="alert" style={{ flexDirection: "column", alignItems: "stretch", gap: 6, marginTop: 8 }}>
+                  <div className="row-flex" style={{ gap: 6 }}>
+                    <Icon name="alert" size={14} />
+                    <b>{oauthError.title}</b>
+                    <div className="spacer" />
+                    <button type="button" className="link small" onClick={() => setOauthError(null)}>关闭</button>
+                  </div>
+                  <div className="small">{oauthError.detail}</div>
+                  <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {oauthError.kind === "redirect_20029" && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn small primary"
+                          onClick={() => copy(DEFAULT_FEISHU_OAUTH_REDIRECT, "OAuth 重定向 URL")}
+                        >
+                          <Icon name="copy" size={12} />复制重定向 URL
+                        </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() => openUrl(feishuConsoleSecurityUrl(brand, cfg?.app_id)).catch(toastError)}
+                          >
+                            <Icon name="external" size={12} />打开开放平台安全设置
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {oauthError.kind === "scope" && isAdmin && (
+                      <button
+                        type="button"
+                        className="btn small primary"
+                        onClick={() => openUrl(feishuConsoleVersionUrl(brand, cfg?.app_id)).catch(toastError)}
+                      >
+                        <Icon name="external" size={12} />打开开放平台扩大可用范围
+                      </button>
+                    )}
+                    {oauthError.kind === "network" && (
+                      <button type="button" className="btn small primary" disabled={memberBusy} onClick={startMemberOAuth}>
+                        重试授权
+                      </button>
+                    )}
+                    <button type="button" className="btn small" disabled={memberBusy} onClick={startMemberPairCode}>
+                      改用绑定码
+                    </button>
+                  </div>
+                </div>
               )}
             </Row>
           </>
@@ -724,28 +1024,13 @@ export function TeamFeishuSection({
       </Group>
 
       <Group
-        title="团队版飞书配置（DevPulse Hub）"
+        title="团队版飞书应用（DevPulse Hub）"
         note={
-          cfg
-            ? `凭据由团队中心加密保存，保存后立即生效。`
-            : "团队中心统一管理应用凭据和事件回调。"
+          appBound
+            ? "团队应用凭据由 Hub 加密保存；成员无需自建应用，直接绑定到本应用即可。"
+            : "尚未绑定团队飞书应用，管理员扫码创建后全团队成员即可共用。"
         }
       >
-        <Row
-          label="当前状态"
-          desc={
-            cfg?.updated_at
-              ? `最近更新：${timeAgo(cfg.updated_at)}${cfg.updated_by_name ? ` · 操作人：${cfg.updated_by_name}` : ""}`
-              : `已连接中心：${baseUrl || "—"}`
-          }
-        >
-          <span className={"dot " + (configured ? "dot-ok" : "dot-n")} />
-          <span>{loading ? "加载中…" : configured ? "已配置团队飞书" : "尚未配置"}</span>
-          <button className="btn icon mini ghost" title="刷新状态" disabled={loading} onClick={load}>
-            <Icon name="refresh" size={13} />
-          </button>
-        </Row>
-
         {loadErr && (
           <Row label="读取异常">
             <span className="small bad">{loadErr}</span>
@@ -762,117 +1047,137 @@ export function TeamFeishuSection({
           </Row>
         )}
 
-        <Row
-          label="机器人连接状态"
-          desc={
-            botStatus?.reason
-              ? botStatus.reason
-              : botStatus?.bot_name
-                ? `机器人：${botStatus.bot_name}${botStatus.connected_at ? ` · 连接于 ${timeAgo(botStatus.connected_at)}` : ""}`
-                : "创建应用后开启连接，即可接收群内任务"
-          }
-        >
-          <span className={"dot " + wsMeta.dot} />
-          <span>{wsMeta.text}</span>
-          {isAdmin && caps?.ws_enabled && (
-            <button type="button" className="btn small" disabled={busy} onClick={reconnectHubWs}>
-              <Icon name="refresh" size={13} />重连
-            </button>
-          )}
-        </Row>
+        {/* 状态 B：已绑定应用卡（不再常驻扫码创建入口） */}
+        {appBound ? (
+          <div data-testid="team-feishu-bound-card">
+            <Row
+              label="已绑定团队应用"
+              desc={
+                cfg?.updated_at
+                  ? `最近更新：${timeAgo(cfg.updated_at)}${cfg.updated_by_name ? ` · 操作人：${cfg.updated_by_name}` : ""}`
+                  : `已连接中心：${baseUrl || "—"}`
+              }
+            >
+              <span className="dot dot-ok" />
+              <b>{boundAppName}</b>
+              <span className="pill">{brand === "lark" ? "Lark" : "飞书"}</span>
+              {appIdTail && <span className="pill">AppID 尾号 …{appIdTail}</span>}
+              <span className={"pill " + (checklistDoneCount === 2 ? "team-st-ok" : "team-st-warn")}>
+                清单 {checklistDoneCount} / 2
+              </span>
+              {isAdmin && cfg && !legacyHub && !editingDisplayName && (
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => {
+                    setDisplayNameDraft(cfg.app_display_name ?? boundAppName);
+                    setEditingDisplayName(true);
+                  }}
+                >
+                  修改显示名
+                </button>
+              )}
+              <button className="btn icon mini ghost" title="刷新状态" disabled={loading} onClick={load}>
+                <Icon name="refresh" size={13} />
+              </button>
+            </Row>
 
-        {isAdmin && cfg && !legacyHub && (
-          <>
-            <label className="fr">
-              <div className="fr-t">
-                启用团队飞书连接
-                <small>实时接收群内提单和任务，无需公网地址</small>
-              </div>
-              <input
-                type="checkbox"
-                className="switch"
-                disabled={busy}
-                checked={wsEnabled}
-                onChange={async (e) => {
-                  const nextVal = e.target.checked;
-                  setWsEnabled(nextVal);
-                  setBusy(true);
-                  try {
-                    const res = await api.hub<{ config: HubFeishuConfigView; capabilities: HubFeishuCapabilities }>(
-                      "PUT",
-                      "/api/feishu/config",
-                      { ws_enabled: nextVal, brand },
-                      spaceId,
-                    );
-                    setCfg(res.config);
-                    setCaps(res.capabilities);
-                    window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
-                    await loadBotStatus();
-                    toast(nextVal ? "已启用团队飞书连接" : "已关闭团队飞书连接", undefined, "success");
-                  } catch (err) {
-                    setWsEnabled(!nextVal);
-                    toastError(err, "切换团队飞书开关失败");
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              />
-            </label>
+            {isAdmin && cfg && editingDisplayName && (
+              <Row
+                stack
+                label="修改显示名称"
+                desc="仅修改 DevPulse 内显示的名称，不会修改飞书开放平台侧的应用名"
+              >
+                <div className="feishu-secret-row">
+                  <input
+                    className="input"
+                    aria-label="团队飞书显示名称"
+                    value={displayNameDraft}
+                    onChange={(e) => setDisplayNameDraft(e.target.value)}
+                    placeholder="例如：研发部派活机器人"
+                  />
+                  <button type="button" className="btn small primary" disabled={busy} onClick={saveDisplayName}>
+                    保存名称
+                  </button>
+                  <button type="button" className="btn small" onClick={() => setEditingDisplayName(false)}>
+                    取消
+                  </button>
+                </div>
+              </Row>
+            )}
 
             <Row
-              stack
-              label="扫码创建并绑定团队应用"
-              desc="请管理员使用手机飞书扫码授权"
+              label="机器人连接状态"
+              desc={
+                botStatus?.reason
+                  ? botStatus.reason
+                  : botStatus?.bot_name
+                    ? `机器人：${botStatus.bot_name}${botStatus.connected_at ? ` · 连接于 ${timeAgo(botStatus.connected_at)}` : ""}`
+                    : "开启长连接即可接收群聊提单与私聊绑定码"
+              }
             >
-              <div className="feishu-secret-row">
-                <input
-                  className="input"
-                  aria-label="团队扫码应用名称"
-                  value={qrAppName}
-                  onChange={(e) => setQrAppName(e.target.value)}
-                  placeholder="DevPulse 团队助手"
-                  disabled={!!qr}
-                />
-                <Select
-                  label="团队飞书平台"
-                  value={brand}
-                  onChange={(v) => setBrand(v as FeishuBrand)}
-                  options={BRAND_OPTIONS}
-                />
-                {!qr ? (
-                  <button type="button" className="btn small primary" disabled={busy} onClick={beginHubQr}>
-                    扫码创建并绑定
-                  </button>
-                ) : (
-                  <button type="button" className="btn small" onClick={cancelHubQr}>
-                    取消扫码
-                  </button>
-                )}
-              </div>
-              {qr && (
-                <div className="feishu-qr-box">
-                  <div
-                    className="feishu-qr-svg"
-                    aria-label="团队飞书扫码创建应用二维码"
-                    dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
-                  />
-                  <div className="feishu-qr-meta">
-                    <b>{qrStatusText || "等待管理员扫码…"}</b>
-                    <p className="muted small">
-                      默认仅创建者可用，请在飞书开放平台调整可用范围并发布版本。
-                    </p>
-                    <div className="feishu-secret-row">
-                      <button type="button" className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
-                        <Icon name="external" size={13} />浏览器打开
-                      </button>
-                      <button type="button" className="btn small" onClick={() => copy(qr.qr_url, "团队扫码注册链接")}>
-                        <Icon name="copy" size={13} />复制链接
-                      </button>
-                    </div>
-                  </div>
-                </div>
+              <span className={"dot " + wsMeta.dot} />
+              <span>{wsMeta.text}</span>
+              {isAdmin && caps?.ws_enabled && (
+                <button type="button" className="btn small" disabled={busy} onClick={reconnectHubWs}>
+                  <Icon name="refresh" size={13} />重连
+                </button>
               )}
             </Row>
+
+            <Row
+              label="清单与 OAuth 配置状态"
+              desc="管理员确认状态实时同步到 Hub，成员绑定页据此显示 OAuth 可用性"
+            >
+              <span className={"pill " + (scopeConfirmed ? "team-st-ok" : "team-st-warn")}>
+                可用范围：{scopeConfirmed ? "已开放发布" : "待确认"}
+              </span>
+              <span className={"pill " + (oauthRedirectConfirmed ? "team-st-ok" : "team-st-warn")}>
+                重定向 URL：{oauthRedirectConfirmed ? "已配置" : "未确认"}
+              </span>
+            </Row>
+
+            {isAdmin && cfg && !legacyHub && (
+              <label className="fr">
+                <div className="fr-t">
+                  启用团队飞书连接
+                  <small>实时接收群内提单与私聊绑定码，无需公网地址</small>
+                </div>
+                <input
+                  type="checkbox"
+                  className="switch"
+                  disabled={busy}
+                  checked={wsEnabled}
+                  onChange={async (e) => {
+                    const nextVal = e.target.checked;
+                    setWsEnabled(nextVal);
+                    const ok = await patchConfig(
+                      { ws_enabled: nextVal, brand },
+                      nextVal ? "已启用团队飞书连接" : "已关闭团队飞书连接",
+                    );
+                    if (ok) await loadBotStatus();
+                    else setWsEnabled(!nextVal);
+                  }}
+                />
+              </label>
+            )}
+
+            {isAdmin && replacingApp && renderQrCreatePanel(true)}
+          </div>
+        ) : (
+          /* 状态 A：未绑定 -> 仅管理员展示扫码创建，非管理员只读 */
+          <>
+            <Row
+              label="当前状态"
+              desc={isAdmin ? "团队尚未绑定飞书应用，请扫码创建或展开高级设置手动填入" : "尚未绑定团队飞书应用，请联系管理员配置"}
+            >
+              <span className="dot dot-n" />
+              <span>{loading ? "加载中…" : "尚未绑定"}</span>
+              <button className="btn icon mini ghost" title="刷新状态" disabled={loading} onClick={load}>
+                <Icon name="refresh" size={13} />
+              </button>
+            </Row>
+            {isAdmin && cfg && !legacyHub && renderQrCreatePanel(false)}
           </>
         )}
 
@@ -880,38 +1185,63 @@ export function TeamFeishuSection({
           scope="team"
           brand={brand}
           appId={cfg?.app_id ?? appId}
-          botName={botStatus?.bot_name || qrAppName}
-          bound={Boolean((cfg?.app_id && cfg?.has_app_secret) || configured)}
+          botName={botStatus?.bot_name || boundAppName}
+          bound={appBound}
           justBound={justBound}
           isAdmin={isAdmin}
           status={botStatus}
+          scopeConfirmed={scopeConfirmed}
+          oauthRedirectConfirmed={oauthRedirectConfirmed}
+          confirmBusy={busy}
+          onToggleScopeConfirmed={
+            isAdmin && cfg && !legacyHub
+              ? (next) =>
+                  void patchConfig(
+                    { scope_confirmed: next },
+                    next ? "已标记应用可用范围已开放" : "已取消可用范围标记",
+                    "状态已同步到团队中心",
+                  )
+              : undefined
+          }
+          onToggleOauthRedirectConfirmed={
+            isAdmin && cfg && !legacyHub
+              ? (next) =>
+                  void patchConfig(
+                    { oauth_redirect_confirmed: next },
+                    next ? "已确认配置 OAuth 重定向 URL" : "已取消 OAuth 回调确认",
+                    next ? "成员页现已开放 OAuth 授权入口" : "成员页将默认引导使用绑定码，避免撞 20029",
+                  )
+              : undefined
+          }
           onCopy={copy}
         />
 
         {!isAdmin && (
           <Row
             label="管理权限"
-            desc="如需创建应用或更改绑定，请联系团队管理员。"
+            desc="当前为只读状态。如需创建、修改或替换团队飞书应用，请联系团队管理员。"
           >
             <span className="pill">仅管理员可编辑</span>
           </Row>
         )}
 
-        <Row
-          label="高级设置（App ID / Secret / 回调 / 令牌）"
-          desc="查看任务记录或手动配置应用凭据和回调地址"
-        >
-          <button
-            type="button"
-            className="btn small"
-            aria-expanded={showAdvanced}
-            onClick={() => setShowAdvanced((v) => !v)}
+        {isAdmin && (
+          <Row
+            label="高级设置（App ID / Secret / 回调 / 令牌）"
+            desc="查看任务记录或手动配置应用凭据和回调地址"
           >
-            {showAdvanced ? "收起高级设置" : "展开高级设置"}
-          </button>
-        </Row>
+            <button
+              type="button"
+              className="btn small"
+              aria-expanded={showAdvanced}
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              {showAdvanced ? "收起高级设置" : "展开高级设置"}
+            </button>
+          </Row>
+        )}
 
-        {showAdvanced && (
+        {isAdmin && showAdvanced && (
           <>
             <Row label="配置摘要">
               <div className="feishu-status-pills">
@@ -950,7 +1280,7 @@ export function TeamFeishuSection({
               </Row>
             )}
 
-            {manualGuide && isAdmin && (
+            {manualGuide && (
               <Row label="手动建应用权限 JSON" desc="受限企业或国际版 Lark 手动建应用时可批量导入">
                 <button
                   type="button"
@@ -988,17 +1318,17 @@ export function TeamFeishuSection({
               label="OAuth 重定向参考地址"
               desc="填到飞书开放平台「安全设置 → 重定向 URL」"
             >
-              <code className="clip feishu-uri" title={DEFAULT_OAUTH_REDIRECT}>{DEFAULT_OAUTH_REDIRECT}</code>
+              <code className="clip feishu-uri" title={DEFAULT_FEISHU_OAUTH_REDIRECT}>{DEFAULT_FEISHU_OAUTH_REDIRECT}</code>
               <button
                 type="button"
                 className="btn small"
-                onClick={() => copy(DEFAULT_OAUTH_REDIRECT, "OAuth 重定向 URL")}
+                onClick={() => copy(DEFAULT_FEISHU_OAUTH_REDIRECT, "OAuth 重定向 URL")}
               >
                 <Icon name="copy" size={13} />复制
               </button>
             </Row>
 
-            {isAdmin && cfg && !legacyHub && (
+            {cfg && !legacyHub && (
               <>
                 <Row stack label="App ID" desc="飞书开放平台「凭证与基础信息」中的 App ID">
                   <input
@@ -1080,11 +1410,6 @@ export function TeamFeishuSection({
                 </Row>
 
                 <Row label="保存高级配置" desc="保存后立即生效">
-                  {hasAnyConfig && (
-                    <button type="button" className="link danger" disabled={busy} onClick={clearAll}>
-                      清空全部
-                    </button>
-                  )}
                   <button type="button" className="btn small primary" disabled={busy || !dirty} onClick={() => save()}>
                     {busy ? "保存中…" : "保存团队飞书配置"}
                   </button>
@@ -1108,9 +1433,42 @@ export function TeamFeishuSection({
                     创建企业自建应用，复制 App ID / App Secret 填入上方。
                   </li>
                   <li>优先启用长连接；如使用 HTTP 回调，请配置 Verification Token / Encrypt Key 并将回调地址设为 <code>{eventCallbackUrl}</code>。</li>
-                  <li>在「安全设置 → 重定向 URL」添加 <code>{DEFAULT_OAUTH_REDIRECT}</code> 并发布版本生效。</li>
+                  <li>在「安全设置 → 重定向 URL」添加 <code>{DEFAULT_FEISHU_OAUTH_REDIRECT}</code> 并发布版本生效。</li>
                 </ol>
               </div>
+            )}
+          </>
+        )}
+
+        {isAdmin && appBound && cfg && !legacyHub && (
+          <>
+            <Row
+              label="危险操作（替换应用 / 清空配置）"
+              desc="替换或清空将导致全团队现有飞书绑定与群机器人失效"
+            >
+              <button
+                type="button"
+                className="btn small danger"
+                aria-expanded={showDanger}
+                onClick={() => setShowDanger((v) => !v)}
+              >
+                {showDanger ? "收起危险操作" : "展开危险操作"}
+              </button>
+            </Row>
+            {showDanger && (
+              <Row
+                label="替换或清空团队应用"
+                desc="替换应用需二次确认并重新拉群和重新绑定成员身份"
+              >
+                <button type="button" className="btn small danger" disabled={busy} onClick={startReplaceApp}>
+                  替换团队飞书应用…
+                </button>
+                {hasAnyConfig && (
+                  <button type="button" className="link danger" disabled={busy} onClick={clearAll}>
+                    清空全部配置
+                  </button>
+                )}
+              </Row>
             )}
           </>
         )}

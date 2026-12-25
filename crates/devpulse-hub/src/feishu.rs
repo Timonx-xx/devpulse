@@ -40,15 +40,18 @@ const AAD_ENCRYPT_KEY: &str = "encrypt_key";
 
 pub const FEISHU_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS feishu_config (
-  id                     INTEGER PRIMARY KEY CHECK (id = 1),
-  app_id                 TEXT NOT NULL DEFAULT '',
-  app_secret_enc         TEXT,
-  verification_token_enc TEXT,
-  encrypt_key_enc        TEXT,
-  ws_enabled             INTEGER NOT NULL DEFAULT 0,
-  brand                  TEXT NOT NULL DEFAULT 'feishu',
-  updated_by             TEXT,
-  updated_at             INTEGER NOT NULL
+  id                       INTEGER PRIMARY KEY CHECK (id = 1),
+  app_id                   TEXT NOT NULL DEFAULT '',
+  app_secret_enc           TEXT,
+  verification_token_enc   TEXT,
+  encrypt_key_enc          TEXT,
+  ws_enabled               INTEGER NOT NULL DEFAULT 0,
+  brand                    TEXT NOT NULL DEFAULT 'feishu',
+  app_display_name         TEXT NOT NULL DEFAULT '',
+  oauth_redirect_confirmed INTEGER NOT NULL DEFAULT 0,
+  scope_confirmed          INTEGER NOT NULL DEFAULT 0,
+  updated_by               TEXT,
+  updated_at               INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS feishu_member_bindings (
   user_id     TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -155,6 +158,15 @@ pub fn ensure_feishu_bot_columns(conn: &Connection) -> rusqlite::Result<()> {
     }
     if !cols.iter().any(|c| c == "brand") {
         conn.execute("ALTER TABLE feishu_config ADD COLUMN brand TEXT NOT NULL DEFAULT 'feishu'", [])?;
+    }
+    if !cols.iter().any(|c| c == "app_display_name") {
+        conn.execute("ALTER TABLE feishu_config ADD COLUMN app_display_name TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !cols.iter().any(|c| c == "oauth_redirect_confirmed") {
+        conn.execute("ALTER TABLE feishu_config ADD COLUMN oauth_redirect_confirmed INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !cols.iter().any(|c| c == "scope_confirmed") {
+        conn.execute("ALTER TABLE feishu_config ADD COLUMN scope_confirmed INTEGER NOT NULL DEFAULT 0", [])?;
     }
     let mut dst = conn.prepare("PRAGMA table_info(feishu_dispatches)")?;
     let dcols: Vec<String> = dst
@@ -448,9 +460,22 @@ pub(crate) struct StoredFeishuConfig {
     pub encrypt_key_enc: Option<String>,
     pub ws_enabled: bool,
     pub brand: String,
+    pub app_display_name: String,
+    pub oauth_redirect_confirmed: bool,
+    pub scope_confirmed: bool,
     pub updated_by: Option<String>,
     pub updated_by_name: Option<String>,
     pub updated_at: Option<i64>,
+}
+
+fn app_id_tail_of(app_id: &str) -> Option<String> {
+    let trimmed = app_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let tail_len = chars.len().min(6);
+    Some(chars[chars.len() - tail_len..].iter().collect())
 }
 
 impl StoredFeishuConfig {
@@ -463,6 +488,7 @@ impl StoredFeishuConfig {
         } else {
             "reserved"
         };
+        let display_name = (!self.app_display_name.trim().is_empty()).then(|| self.app_display_name.trim().to_string());
         HubFeishuCapabilities {
             mode: mode.into(),
             app_id_configured,
@@ -472,10 +498,15 @@ impl StoredFeishuConfig {
             callback_path: FEISHU_CALLBACK_PATH.into(),
             ws_enabled: self.ws_enabled && oauth_configured,
             brand: if self.brand.is_empty() { "feishu".into() } else { self.brand.clone() },
+            app_id_tail: app_id_tail_of(&self.app_id),
+            app_display_name: display_name,
+            oauth_redirect_confirmed: oauth_configured && self.oauth_redirect_confirmed,
+            scope_confirmed: oauth_configured && self.scope_confirmed,
         }
     }
 
     pub(crate) fn view(&self, backend: &str) -> HubFeishuConfigView {
+        let display_name = (!self.app_display_name.trim().is_empty()).then(|| self.app_display_name.trim().to_string());
         HubFeishuConfigView {
             app_id: self.app_id.clone(),
             has_app_secret: self.app_secret_enc.is_some(),
@@ -488,6 +519,9 @@ impl StoredFeishuConfig {
             updated_by_name: self.updated_by_name.clone(),
             ws_enabled: self.ws_enabled,
             brand: if self.brand.is_empty() { "feishu".into() } else { self.brand.clone() },
+            app_display_name: display_name,
+            oauth_redirect_confirmed: self.oauth_redirect_confirmed,
+            scope_confirmed: self.scope_confirmed,
         }
     }
 }
@@ -525,7 +559,10 @@ pub(crate) fn load_stored_config(db: &Connection) -> rusqlite::Result<StoredFeis
                     CASE WHEN c.updated_by IS NULL THEN NULL ELSE COALESCE(u.display_name, '已注销成员') END,
                     c.updated_at,
                     c.ws_enabled,
-                    c.brand
+                    c.brand,
+                    c.app_display_name,
+                    c.oauth_redirect_confirmed,
+                    c.scope_confirmed
              FROM feishu_config c
              LEFT JOIN users u ON u.id = c.updated_by
              WHERE c.id = 1",
@@ -541,6 +578,9 @@ pub(crate) fn load_stored_config(db: &Connection) -> rusqlite::Result<StoredFeis
                     updated_at: Some(r.get(6)?),
                     ws_enabled: r.get::<_, i64>(7)? != 0,
                     brand: r.get::<_, String>(8)?,
+                    app_display_name: r.get::<_, String>(9).unwrap_or_default(),
+                    oauth_redirect_confirmed: r.get::<_, i64>(10).unwrap_or(0) != 0,
+                    scope_confirmed: r.get::<_, i64>(11).unwrap_or(0) != 0,
                 })
             },
         )
@@ -614,6 +654,12 @@ pub struct SaveHubFeishuConfigReq {
     pub ws_enabled: Option<bool>,
     #[serde(default)]
     pub brand: Option<String>,
+    #[serde(default)]
+    pub app_display_name: Option<String>,
+    #[serde(default)]
+    pub oauth_redirect_confirmed: Option<bool>,
+    #[serde(default)]
+    pub scope_confirmed: Option<bool>,
 }
 
 fn validate_secret_input(label: &str, raw: &str) -> Result<String, ApiError> {
@@ -703,11 +749,34 @@ pub async fn save_config(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
         .as_deref()
         .map(|b| if b.trim().eq_ignore_ascii_case("lark") { "lark".to_string() } else { "feishu".to_string() })
         .unwrap_or_else(|| if existing.brand.is_empty() { "feishu".into() } else { existing.brand.clone() });
+    let app_display_name = match req.app_display_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() > 64 {
+                return Err(bad("应用显示名称最多 64 个字符"));
+            }
+            if trimmed.chars().any(|c| c.is_control()) {
+                return Err(bad("应用显示名称不能包含控制字符"));
+            }
+            trimmed.to_string()
+        }
+        None => existing.app_display_name.clone(),
+    };
+    let app_changed = app_id != existing.app_id;
+    let oauth_redirect_confirmed = req
+        .oauth_redirect_confirmed
+        .unwrap_or(if app_changed { false } else { existing.oauth_redirect_confirmed });
+    let scope_confirmed = req
+        .scope_confirmed
+        .unwrap_or(if app_changed { false } else { existing.scope_confirmed });
 
     let now = now_ms();
     tx.execute(
-        "INSERT INTO feishu_config(id, app_id, app_secret_enc, verification_token_enc, encrypt_key_enc, ws_enabled, brand, updated_by, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO feishu_config(
+           id, app_id, app_secret_enc, verification_token_enc, encrypt_key_enc,
+           ws_enabled, brand, app_display_name, oauth_redirect_confirmed, scope_confirmed, updated_by, updated_at
+         )
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(id) DO UPDATE SET
            app_id = excluded.app_id,
            app_secret_enc = excluded.app_secret_enc,
@@ -715,6 +784,9 @@ pub async fn save_config(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
            encrypt_key_enc = excluded.encrypt_key_enc,
            ws_enabled = excluded.ws_enabled,
            brand = excluded.brand,
+           app_display_name = excluded.app_display_name,
+           oauth_redirect_confirmed = excluded.oauth_redirect_confirmed,
+           scope_confirmed = excluded.scope_confirmed,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at",
         params![
@@ -724,6 +796,9 @@ pub async fn save_config(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
             encrypt_key_enc,
             if ws_enabled { 1 } else { 0 },
             brand,
+            app_display_name,
+            if oauth_redirect_confirmed { 1 } else { 0 },
+            if scope_confirmed { 1 } else { 0 },
             actor.id,
             now
         ],
@@ -735,6 +810,7 @@ pub async fn save_config(State(hub): State<Hub>, headers: HeaderMap, Json(req): 
     tx.commit()?;
     drop(conn);
     hub.sync_feishu_ws();
+    hub.stream.notify_team("contacts.updated", &actor.id);
     Ok(Json(json!({
         "ok": true,
         "config": view,

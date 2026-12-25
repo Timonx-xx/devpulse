@@ -385,13 +385,19 @@ pub async fn qr_register_poll(
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let existing = load_stored_config(&tx)?;
                 tx.execute(
-                    "INSERT INTO feishu_config(id, app_id, app_secret_enc, verification_token_enc, encrypt_key_enc, ws_enabled, brand, updated_by, updated_at)
-                     VALUES (1, ?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+                    "INSERT INTO feishu_config(
+                       id, app_id, app_secret_enc, verification_token_enc, encrypt_key_enc,
+                       ws_enabled, brand, app_display_name, oauth_redirect_confirmed, scope_confirmed, updated_by, updated_at
+                     )
+                     VALUES (1, ?1, ?2, ?3, ?4, 1, ?5, ?6, 0, 0, ?7, ?8)
                      ON CONFLICT(id) DO UPDATE SET
                        app_id = excluded.app_id,
                        app_secret_enc = excluded.app_secret_enc,
                        ws_enabled = 1,
                        brand = excluded.brand,
+                       app_display_name = excluded.app_display_name,
+                       oauth_redirect_confirmed = 0,
+                       scope_confirmed = 0,
                        updated_by = excluded.updated_by,
                        updated_at = excluded.updated_at",
                     params![
@@ -400,6 +406,7 @@ pub async fn qr_register_poll(
                         existing.verification_token_enc,
                         existing.encrypt_key_enc,
                         creds.brand.as_str(),
+                        existing.app_display_name,
                         actor.id,
                         now
                     ],

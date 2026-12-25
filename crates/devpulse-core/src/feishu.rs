@@ -264,6 +264,18 @@ pub struct HubFeishuCapabilities {
     pub ws_enabled: bool,
     #[serde(default)]
     pub brand: String,
+    /// 已绑定 App ID 的脱敏尾号（非管理员只读卡片展示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id_tail: Option<String>,
+    /// 管理员设置的 DevPulse 内显示名称（不修改飞书侧应用名）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_display_name: Option<String>,
+    /// 管理员是否已确认在飞书开放平台配置 OAuth 重定向 URL（`http://127.0.0.1:17879/feishu/oauth/callback`）。
+    #[serde(default)]
+    pub oauth_redirect_confirmed: bool,
+    /// 管理员是否已确认在飞书开放平台开放可用范围并发布版本。
+    #[serde(default)]
+    pub scope_confirmed: bool,
 }
 
 /// 团队版：Hub 飞书配置脱敏视图（管理员可见，绝不回显任何密钥明文）。
@@ -282,6 +294,12 @@ pub struct HubFeishuConfigView {
     pub ws_enabled: bool,
     #[serde(default)]
     pub brand: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_display_name: Option<String>,
+    #[serde(default)]
+    pub oauth_redirect_confirmed: bool,
+    #[serde(default)]
+    pub scope_confirmed: bool,
 }
 
 /// 团队版：Hub 成员飞书身份绑定信息。

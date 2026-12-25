@@ -1478,6 +1478,10 @@ export interface HubFeishuCapabilities {
   mode: string; app_id_configured: boolean; oauth_configured: boolean;
   callback_configured: boolean; signature_enforced: boolean; callback_path: string;
   ws_enabled?: boolean; brand?: FeishuBrand;
+  app_id_tail?: string | null;
+  app_display_name?: string | null;
+  oauth_redirect_confirmed?: boolean;
+  scope_confirmed?: boolean;
 }
 export interface HubFeishuConfigView {
   app_id: string;
@@ -1491,6 +1495,9 @@ export interface HubFeishuConfigView {
   updated_by_name: string | null;
   ws_enabled?: boolean;
   brand?: FeishuBrand;
+  app_display_name?: string | null;
+  oauth_redirect_confirmed?: boolean;
+  scope_confirmed?: boolean;
 }
 export interface HubFeishuMemberBinding {
   user_id: string;
