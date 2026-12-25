@@ -116,16 +116,24 @@ date: 2026-12-23
 ## 本机接口文档与团队生命周期
 
 - 可选 Apifox CLI 导出至临时目录，仅缓存筛选后的只读摘要于用户目录 `.devpulse/apifox/`，按 Git 公共目录或非 Git 项目路径散列隔离。虚拟路径 `@apifox/` 复用知识库检索与相关性派活，不进入 Hub 或 Git。
-- Hub 的 POST /api/team/leave 在即时事务内检查可用管理员并复用账号注销清理。POST /api/team/close 仅管理员可用，写入单行 team_closure.closed_at 毫秒时间戳、停用全员、撤销令牌与邀请并关闭飞书入口。健康检查仍可读 closed，原数据目录不能重新初始化。
+- Hub 的 POST /api/team/leave 在即时事务内拒绝超级管理员并复用账号注销清理。POST /api/team/close 仅超级管理员可用，写入单行 team_closure.closed_at 毫秒时间戳、停用全员、撤销令牌与邀请并关闭飞书入口。健康检查仍可读 closed，原数据目录不能重新初始化。
 
 ## Hub 协议、恢复与离线发送
 
 - 匿名 health 返回 protocol_min / protocol_max。桌面协议 1 先检查范围，带 X-DevPulse-Protocol 调用业务接口和 SSE。缺少范围时要求先升级 Hub。兼容矩阵和冷恢复见 docs/hub-deploy.md。
 - Hub 使用 SQLite user_version 2，后续迁移须递增 upgrade::VERSION。已有文件库跨版本时先备份，迁移返回错误则恢复并退出。配套密钥需随卷另行保存。
-- POST /api/members/{id}/transfer 在即时事务内交换管理员与普通成员角色，撤销双方会话和原管理员有效邀请。离开或注销时未完认领回池、定向退回，历史归属保留。邀请在 expires_at 毫秒即失效。
+- POST /api/members/{id}/transfer 已停用并返回 410。离开或注销时未完认领回池、定向退回，历史归属保留。邀请在 expires_at 毫秒即失效。
 - 桌面发送团队胶囊时先写本机 meta，按空间与成员隔离，随 HubSyncScheduler 补发。POST /api/capsules 携带 request_id，Hub 在同一事务内保存成员请求回执、胶囊和通知。同键不同内容返回 409。Patch 附件与管理操作不排队。诊断包仅导出固定构建信息和连接统计。
 ### 桌面会话来源
 - 创建时将入口类别、可用的群名与发起人名写入本机 meta 的 `task_source:<task_id>`，随任务删除。仅 TaskDetail / TaskBrief 读取，不进入任务同步。飞书派活取 dispatch 或个人机器人消息，胶囊取 source_meta（需求批次优先），不从历史正文猜测姓名。
 - 桌面 task_report 仅在执行设备按改动面板有效基线统计工作区，含未提交文件，列出最近 200 条非合并提交。测试按已记录的命令退出状态统计。
 - attach_preview 使用本机文件头识别图片、音视频，最多读取 20 MiB 加一个越界检测字节；音视频仍按普通文件派活，播放器仅使用 data URL。
 - TaskBrief.awaiting_confirmation 仅反映当前会话真实等待输入、只读完成或保护性暂停，概览再按任务终态和归档状态过滤。
+### Hub 角色、审计与共享中心（Schema v6）
+- 超级管理员存 `team_meta.owner_user_id`，`users.role` 仍为 admin。影响他人账号的接口必须在写事务内调用 `owner::guard_target`，含离职轮换。
+- 移交走 `/api/team/owner/transfer`，`owner_transfers` 以部分唯一索引保证同时只有一笔待处理，过期在下次访问时落库。
+- `audit::log` 与业务同事务，表触发器拒绝 UPDATE 与 DELETE。detail 不写正文、密钥、邀请码和路径。
+- 共享中心专属条目的权限只用 `projects::is_project_member`，不用 `can_access_project`（后者放行团队可见项目）。SSE 主题 `store.updated` 同理。
+- 未加入项目的管理员只能经 `/api/store/moderation` 取标题与发布者，并可下架、恢复。
+- 包校验与 digest 在 `devpulse_core::store_pkg`，`Manifest` 字段按字母序声明，改动会使已有 digest 失效。版本与文件不可变，`store_blobs` 不清理。
+- 桌面端按 `/api/health` 的 `features` 判断能力，协议号仍为 1。
