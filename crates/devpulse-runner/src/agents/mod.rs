@@ -14,6 +14,7 @@ pub mod discovery_cache;
 pub mod mcp_merge;
 pub mod setup;
 pub mod store_import;
+pub mod store_install;
 pub mod store_mcp_import;
 pub mod stream_cli;
 pub mod version;
