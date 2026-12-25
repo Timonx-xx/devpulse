@@ -8,6 +8,7 @@ import { api, timeAgo, type Task, type TaskBrief, type TaskGlance, type TaskDeta
 import { liveOf, useStore } from "../store";
 import { clock } from "../time";
 import { taskSignal } from "../taskGroups";
+import { Icon } from "./Icon";
 import { STATUS_TEXT } from "./Status";
 
 export const HOVER_CARD_ID = "task-hover-card";
@@ -52,13 +53,27 @@ export function useHoverCard() {
 }
 
 type Tone = "run" | "warn" | "bad" | "ok" | "mute";
-function statusOf(t: Task, b: TaskBrief | undefined, now: number): [string, Tone] {
+function statusOf(t: Task, b: TaskBrief | undefined): [string, Tone] {
   if (t.archived_at) return ["已归档", "mute"];
   if (t.status === "stopped") return [STATUS_TEXT.stopped, "mute"];
-  if (t.status === "done") return [STATUS_TEXT.done, "ok"];
+  if (t.status === "done") return [STATUS_TEXT.done, "mute"];
   const signal = taskSignal(t, b);
-  if (signal === "运行中") return [b?.started_at ? `运行中 ${clock(now - b.started_at)}` : signal, "run"];
-  return [signal ?? STATUS_TEXT[t.status], signal === "执行失败" ? "bad" : "warn"];
+  if (signal === "运行中") return ["当前进展", "run"];
+  if (signal === "执行失败") return ["最近错误", "bad"];
+  return [signal === "等待审批" ? "等待确认" : signal ?? STATUS_TEXT[t.status], "warn"];
+}
+
+/** 卡片只放纯文本：去掉 Markdown 记号并合并空白。 */
+export function plainText(md: string) {
+  return md.replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+.*$/gm, " ").replace(/^\s*\|.*\|\s*$/gm, (r) => r.replace(/\|/g, " ")).replace(/```[^\n]*\n?/g, " ").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim();
+}
+
+/** 五格增删比例条。 */
+function DiffStat({ add, del }: { add: number; del: number }) {
+  const total = add + del;
+  const a = total ? Math.min(5 - (del ? 1 : 0), Math.max(add ? 1 : 0, Math.round((add / total) * 5))) : 0;
+  return <span className="dstat" aria-hidden="true">{[0, 1, 2, 3, 4].map((i) => <i key={i} className={!total ? "" : i < a ? "a" : "d"} />)}</span>;
 }
 
 function lastReply(detail: TaskDetail) {
@@ -123,12 +138,13 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
   useLayoutEffect(() => {
     const c = ref.current!;
     const r = el.getBoundingClientRect();
-    const left = Math.max(8, Math.min(r.right + 12, innerWidth - c.offsetWidth - 8));
+    const edge = el.closest(".side")?.getBoundingClientRect().right || r.right;
+    const left = Math.max(8, Math.min(edge + 8, innerWidth - c.offsetWidth - 8));
     const top = Math.max(8, Math.min(r.top - 4, innerHeight - c.offsetHeight - 8));
     if (pos?.left !== left || pos.top !== top) setPos({ left, top });
   });
 
-  const [status, tone] = statusOf(task, brief, now);
+  const [status, tone] = statusOf(task, brief);
   const agent = agentOf(brief, agents);
   const machine = brief ? devices[brief.exec_device] ?? (local ? "本机" : "其他设备") : "暂无会话";
   const branch = (local && glance?.branch) || brief?.branch;
@@ -136,19 +152,32 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
   const pending = local && glance === undefined && !failed;
   const absent = !brief ? "暂无会话" : !local ? "仅在执行设备上可见" : pending ? "读取中…" : null;
 
-  const summary = (tone === "bad" && brief?.failure_message) || progress || absent;
+  const committed = local && !!glance && glance.commits > 0 && !!commit;
+  // 失败原因、实时进展优先；已结束且有提交时只看提交，不再重复 Agent 的回复
+  const settled = tone === "mute" && committed;
+  const summary = (tone === "bad" && brief?.failure_message) || (settled ? null : progress && plainText(progress)) || absent;
+  const changed = local && !!glance && (glance.files > 0 || glance.additions + glance.deletions > 0);
   return createPortal(
     <div ref={ref} id={HOVER_CARD_ID} role="tooltip" className="thc glass" style={pos ?? { left: 0, top: 0, visibility: "hidden" }}>
-      <div className="thc-t">{task.title}</div>
-      <div className="thc-place"><SourceMark source={sourceOf(task, brief?.source)} /><ProjectDot id={task.project_id} />{project} · {machine}</div>
-      <div className={"thc-st " + tone}><i />{status}<time>{timeAgo(task.last_activity_at)}</time></div>
-      {summary && <div className="thc-progress">{summary}</div>}
-      {local && glance && glance.commits > 0 && commit && <div className="thc-meta">最近提交 · {commit.short} {commit.subject}</div>}
-      {agent && <div className="thc-meta"><AgentMark engine={brief?.engine} />{[agent.name, brief?.model, branch].filter(Boolean).join(" · ")}</div>}
-      {local && glance && <div className="thc-n">
-        {glance.files} 个文件<b className="add">+{glance.additions.toLocaleString()}</b><b className="del">−{glance.deletions.toLocaleString()}</b>
-        {glance.commits > 0 && <> · {glance.commits} 次提交</>}
-      </div>}
+      <div className="thc-h">
+        <AgentMark engine={brief?.engine} />
+        <div className="thc-ht">
+          <div className="thc-t">{task.title}</div>
+          <div className="thc-place"><SourceMark source={sourceOf(task, brief?.source)} /><ProjectDot id={task.project_id} /><span>{project} · {machine} · {timeAgo(task.last_activity_at)}</span></div>
+        </div>
+      </div>
+      <div className={"thc-box " + (settled ? "ok" : tone)}>
+        <div className="thc-st">
+          {settled ? <Icon name="branch" size={14} /> : tone === "bad" ? <Icon name="alert" size={14} /> : tone === "warn" ? <Icon name="shield" size={14} /> : null}
+          {settled ? "已提交" : status}
+          {tone === "run" && brief?.started_at && <span className="thc-n-t">{clock(now - brief.started_at)}</span>}
+          {changed && <span className="thc-n"><b className="add">+{glance.additions}</b><b className="del">−{glance.deletions}</b><DiffStat add={glance.additions} del={glance.deletions} /></span>}
+        </div>
+        {summary && <div className="thc-progress">{summary}</div>}
+        {branch && (settled || !summary) && <div className="thc-line"><Icon name="branch" size={13} /><code className="br-c">{branch}</code></div>}
+        {settled && <div className="thc-line"><Icon name="commit" size={13} /><code>{commit.short}</code><span>{commit.subject}</span></div>}
+        {(agent || changed) && <div className="thc-foot">{[agent?.name, brief?.model, changed && `${glance.files} 个文件`, settled && `${glance.commits} 次提交`].filter(Boolean).join(" · ")}</div>}
+      </div>
     </div>,
     document.body,
   );
