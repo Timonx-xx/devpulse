@@ -20,7 +20,7 @@ covers:
 
 > 基线：`main@e570e94`（2026-12-25，Hub Schema v5）。第 11 节的五项已按建议确认。
 >
-> **进度**：三层角色、移交、审计，规则、技能与 MCP 模板的上架、作用域、发版、推荐、下架，以及本机导入、上架差异预览、两端安全扫描、版本历史与回滚已实现（Hub Schema v7）。安装、更新提示、钉版本，以及各 Agent 目录的实机验证尚未实现。实际的 MCP 清单不含 `readonly`，另有 `headers`（只存名称）；安全扫描规则见 `crates/devpulse-core/src/store_scan.rs`。
+> **进度**：三层角色、移交、审计，规则、技能与 MCP 模板的上架、作用域、发版、推荐、下架，以及本机导入、上架差异预览、两端安全扫描、版本历史与回滚已实现（Hub Schema v7）。安装、更新提示与钉版本已实现，项目目录写入、凭据及历史以[实际安装说明](store-install.md)为准。各产品目录尚未逐一实机验证。实际的 MCP 清单不含 `readonly`，另有 `headers`（只存名称）；安全扫描规则见 `crates/devpulse-core/src/store_scan.rs`。
 
 ## 1. 结论
 
