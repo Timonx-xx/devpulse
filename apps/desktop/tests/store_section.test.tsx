@@ -256,6 +256,47 @@ test("MCP 只提交变量名与模板；团队中心未升级时不能上架", a
   expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ kind: "mcp", files: [], mcp: stdio }), "a");
 });
 
+test("历史版本：列出发布者、哈希与扫描结论，可看改动；作者可回滚", async () => {
+  features = ["store", "store_history"];
+  items = [item({ can_edit: true, latest_version: 2 })];
+  const normal = hub().getMockImplementation()!;
+  hub().mockImplementation(async (m, path, ...rest) => {
+    if (path.endsWith("/versions/2")) return { version: 2, manifest, files: [{ path: "RULE.md", content: encodeText("用英文写") }] };
+    if (path.endsWith("/rollback/scan")) return { report: { findings: [{ severity: "warning", code: "public_ip", location: "正文", message: "公网 IP" }], warning_digest: "rollback-1" } };
+    if (path.startsWith("/api/audit")) return { logs: [{ seq: 2, at: 1, actor_name: "小林", action: "store.version", target_id: "i1", detail: { name: "提交规范", version: 2 } }, { seq: 1, at: 1, actor_name: "小周", action: "store.publish", target_id: "其他", detail: { name: "无关" } }] };
+    if (m === "GET" && path === "/api/store/items/i1") return { item: items[0], versions: [
+      { version: 2, digest: "b".repeat(64), changelog: "改用英文", published_at: 2, published_by: "小林", scan: [] },
+      { version: 1, digest: "a".repeat(64), changelog: "", published_at: 1, published_by: "小林", scan: null }] };
+    return normal(m, path, ...rest);
+  });
+  await mount();
+  await click("提交规范");
+  await click("历史版本 2");
+  const rows = [...document.querySelectorAll(".store-hist > li")].map((r) => r.textContent!);
+  expect(rows[0]).toContain("bbbbbbbbbbbb");
+  expect(rows[0]).toContain("扫描无命中");
+  expect(rows[1]).toContain("发布时未扫描");
+  await act(async () => document.querySelector<HTMLElement>(".store-hist button")!.click());
+  expect(document.querySelector(".dl.add")!.textContent).toContain("用英文写");
+  expect(document.querySelector(".dl.del")!.textContent).toContain("用中文写");
+  await click("回滚到此版");
+  await click("确认回滚");
+  expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items/i1/rollback", { version: 1, warning_digest: "rollback-1" }, "a");
+  await click("操作记录");
+  expect(document.querySelector(".audit-list")!.textContent).toContain("发布 「提交规范」 第 2 版");
+  expect(document.querySelector(".audit-list")!.textContent).not.toContain("无关");
+});
+
+test("我的上架只列自己的条目；安装记录写明尚未开放且不统计人数", async () => {
+  items = [item({}), item({ id: "i2", name: "我的规则", can_edit: true })];
+  await mount();
+  await click("我的上架");
+  expect([...el.querySelectorAll(".store-row b")].map((b) => b.textContent)).toEqual(["我的规则"]);
+  await click("安装记录");
+  expect(el.textContent).toContain("不统计安装人数");
+  expect(el.querySelector(".store-row")).toBeNull();
+});
+
 test("缺少必填项时说明还差什么", async () => {
   await mount();
   await click("上架");

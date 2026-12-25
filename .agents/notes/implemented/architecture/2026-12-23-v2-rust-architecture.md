@@ -129,11 +129,14 @@ date: 2026-12-23
 - 桌面 task_report 仅在执行设备按改动面板有效基线统计工作区，含未提交文件，列出最近 200 条非合并提交。测试按已记录的命令退出状态统计。
 - attach_preview 使用本机文件头识别图片、音视频，最多读取 20 MiB 加一个越界检测字节；音视频仍按普通文件派活，播放器仅使用 data URL。
 - TaskBrief.awaiting_confirmation 仅反映当前会话真实等待输入、只读完成或保护性暂停，概览再按任务终态和归档状态过滤。
-### Hub 角色、审计与共享中心（Schema v6）
+### Hub 角色、审计与共享中心（Schema v7）
 - 超级管理员存 `team_meta.owner_user_id`，`users.role` 仍为 admin。影响他人账号的接口必须在写事务内调用 `owner::guard_target`，含离职轮换。
 - 移交走 `/api/team/owner/transfer`，`owner_transfers` 以部分唯一索引保证同时只有一笔待处理，过期在下次访问时落库。
 - `audit::log` 与业务同事务，表触发器拒绝 UPDATE 与 DELETE。detail 不写正文、密钥、邀请码和路径。
 - 共享中心专属条目的权限只用 `projects::is_project_member`，不用 `can_access_project`（后者放行团队可见项目）。SSE 主题 `store.updated` 同理。
 - 未加入项目的管理员只能经 `/api/store/moderation` 取标题与发布者，并可下架、恢复。
 - 包校验与 digest 在 `devpulse_core::store_pkg`，`Manifest` 字段按字母序声明，改动会使已有 digest 失效。版本与文件不可变，`store_blobs` 不清理。
-- 桌面端按 `/api/health` 的 `features` 判断能力，协议号仍为 1。
+- 桌面预览和 Hub 发布共用 `store_scan::inspect_with_mcp`。Hub 写入前用 `enforce_scan` 拒绝拦截项和缺少匹配确认摘要的警告，回滚与恢复也须按现行规则复扫。扫描结果只含位置与类别，警告存 `store_versions.scan_json`，旧版本为空。
+- MCP 模板 `store_mcp::McpTemplate` 没有存放值的字段且拒绝未知字段；本机导入经 `from_local` 去值，两端共用 `validate`。
+- 本机导入在 `devpulse_runner::agents::store_import`：只读，正文只能按扫描清单内的路径读取；`raw_path` 不上传。
+- 桌面端按 `/api/health` 的 `features` 判断能力（`store_mcp`、`store_scan`、`store_history`），协议号仍为 1。

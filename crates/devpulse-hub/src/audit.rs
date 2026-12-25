@@ -55,6 +55,9 @@ pub struct AuditQuery {
     before: Option<i64>,
     #[serde(default)]
     limit: Option<i64>,
+    /// 只看某个对象（如共享中心条目）的记录；可见性规则不变
+    #[serde(default)]
+    target: Option<String>,
 }
 
 /// 可见性：
@@ -68,7 +71,7 @@ pub async fn list(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<Au
         "WITH v AS (
            SELECT a.*, a.project_id IS NOT NULL AND EXISTS(
              SELECT 1 FROM hub_project_members m WHERE m.project_id=a.project_id AND m.user_id=?1) AS joined
-           FROM audit_logs a WHERE a.seq<?3)
+           FROM audit_logs a WHERE a.seq<?3 AND (?5 IS NULL OR a.target_id=?5))
          SELECT seq,at,actor_id,actor_name,action,target_kind,target_id,project_id,detail_json FROM v
          WHERE CASE WHEN target_kind='store_item' AND project_id IS NOT NULL
            THEN joined OR (?2 AND action IN ('store.remove','store.restore','store.security'))
@@ -78,7 +81,7 @@ pub async fn list(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<Au
          ORDER BY seq DESC LIMIT ?4",
     )?;
     let mut logs: Vec<Value> = st
-        .query_map(params![user.id, user.role == "admin", q.before.unwrap_or(i64::MAX), limit + 1], |r| {
+        .query_map(params![user.id, user.role == "admin", q.before.unwrap_or(i64::MAX), limit + 1, q.target], |r| {
             let detail: String = r.get(8)?;
             Ok(json!({
                 "seq": r.get::<_, i64>(0)?, "at": r.get::<_, i64>(1)?,

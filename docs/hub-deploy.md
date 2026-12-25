@@ -36,7 +36,7 @@ curl -s http://127.0.0.1:7878/api/health
 
 正常返回示例（首次部署 `initialized` 为 `false`）：
 ```json
-{"commit":null,"features":["owner","audit","store","store_mcp","store_scan"],"initialized":false,"ok":true,"schema":7,"service":"devpulse-hub","version":"0.2.0"}
+{"commit":null,"features":["owner","audit","store","store_mcp","store_scan","store_history"],"initialized":false,"ok":true,"schema":7,"service":"devpulse-hub","version":"0.2.0"}
 ```
 
 `healthy` 只说明有程序在运行，不说明是哪一版。`commit` 是构建当前程序的源码提交，应与部署目录的 `git rev-parse HEAD` 一致；没有这个字段说明运行的仍是旧程序。更新脚本会自动传入并核对，手动升级请执行：

@@ -20,7 +20,7 @@ covers:
 
 > 基线：`main@e570e94`（2026-12-25，Hub Schema v5）。第 11 节的五项已按建议确认。
 >
-> **进度**：三层角色、移交、审计，以及规则、技能及 MCP 模板的上架、作用域、预览差异、安全扫描、发版、推荐、下架已实现（Hub Schema v7）。安装、更新提示、钉版本，以及各 Agent 目录的实机验证尚未实现。
+> **进度**：三层角色、移交、审计，规则、技能与 MCP 模板的上架、作用域、发版、推荐、下架，以及本机导入、上架差异预览、两端安全扫描、版本历史与回滚已实现（Hub Schema v7）。安装、更新提示、钉版本，以及各 Agent 目录的实机验证尚未实现。实际的 MCP 清单不含 `readonly`，另有 `headers`（只存名称）；安全扫描规则见 `crates/devpulse-core/src/store_scan.rs`。
 
 ## 1. 结论
 
@@ -433,6 +433,8 @@ CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit_logs BEGIN SELECT RAISE(AB
 | `PUT /api/store/items/{id}` | 作者改名称、说明 |
 | `POST /api/store/items/{id}/versions` | 作者发新版本 |
 | `GET /api/store/items/{id}/versions/{v}` | 清单与文件，供预览和安装 |
+| `POST /api/store/items/{id}/rollback/scan` | 按当前规则预检旧版本并返回警告摘要 |
+| `POST /api/store/items/{id}/rollback` | 作者确认后将旧版内容作为新版本发布，服务端复扫并校验警告摘要 |
 | `POST /api/store/items/{id}/status` | 撤回、恢复、下架、标记安全问题 |
 | `POST /api/store/items/{id}/recommend` | 推荐或取消推荐 |
 | `POST /api/store/updates` | 提交「条目 ID + 已装版本」，返回有更新、已下架或失去访问权的条目；Hub 不落库 |
