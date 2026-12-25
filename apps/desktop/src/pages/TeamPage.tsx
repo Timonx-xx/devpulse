@@ -31,6 +31,7 @@ import { AuditDialog, OwnerTransferBanner, TransferDialog } from "../components/
 import { Toolbar, ViewTabs } from "../components/Toolbar";
 import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
+import { TeamBackup } from "./TeamBackup";
 import { StoreSection } from "./StoreSection";
 import { TeamActivityRow } from "./OverviewPage";
 import { TeamFeishuSection } from "./TeamFeishuSection";
@@ -599,7 +600,7 @@ function Connect({
   );
 }
 
-type TeamTab = "projects" | "contacts" | "store" | "invites" | "feishu" | "activity";
+type TeamTab = "projects" | "contacts" | "store" | "backup" | "invites" | "feishu" | "activity";
 
 const STREAM_CONNECTING = { dot: "dot-off", label: "连接中", hint: "正在建立实时推送连接…" };
 const STREAM_VIEW: Record<string, typeof STREAM_CONNECTING | undefined> = {
@@ -1032,6 +1033,7 @@ function TeamHome({
     ["projects", "项目", hubProjects.length],
     ["contacts", "通讯录"],
     ["store", "共享中心"],
+    ["backup", "备份"],
     ...(isAdmin ? ([["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
     ["feishu", "飞书"],
     ["activity", "动态"],
@@ -1688,6 +1690,7 @@ function TeamHome({
             </>
           )}
 
+          {tab === "backup" && <TeamBackup key={spaceId} spaceId={spaceId} />}
           {tab === "store" && <StoreSection spaceId={spaceId} isAdmin={isAdmin} projects={hubProjects} initialItem={storeItem} />}
 
           {tab === "feishu" && (

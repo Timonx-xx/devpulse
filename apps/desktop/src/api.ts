@@ -2092,6 +2092,8 @@ export const api = {
       state: state ?? null,
     }),
   hubFeishuOAuthCancel: () => invoke<void>("hub_feishu_oauth_cancel"),
+  hubBackup: (spaceId: string, action: "initialize" | "refresh" | "sync" | "drill", password?: string) =>
+    invoke<void>("hub_backup", { spaceId, action, password }),
   hub: <T = any>(method: string, path: string, body?: unknown, spaceId?: string | null) =>
     invoke<T>("hub_request", { method, path, body, spaceId: spaceId ?? null }),
   storeCheck: (kind: string, agents: string[], files: StoreFile[], metadata: StoreScanMetadata, mcp: StoreMcp | null = null) =>
