@@ -448,6 +448,40 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .todo { position: relative; margin: 14px 0; padding: 10px 14px; border-radius: var(--r-lg); border: 1px solid var(--bubble-line); background: var(--bubble); }
 .todo-i { position: relative; display: flex; gap: 10px; padding: 4px 0; color: var(--l2); }
 .todo-i:not(:last-child)::after { content: ""; position: absolute; left: 7.5px; top: 25px; bottom: -4px; width: 1px; background: var(--edge); }
+
+/* ---------- 会话选字回复与持久化高亮 ---------- */
+.sel-toolbar { position: fixed; z-index: 165; display: inline-flex; align-items: center; gap: 2px; padding: 4px; border-radius: 10px; animation: pop .12s var(--ease); }
+.sel-tb-btn { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border: 0; border-radius: 7px; background: none; color: var(--l1); font-size: 12.5px; font-weight: 500; white-space: nowrap; transition: background var(--t-fast); }
+.sel-tb-btn:hover { background: var(--fill2); }
+.sel-tb-btn > .icon { color: var(--l2); }
+.sel-tb-btn:hover > .icon { color: var(--l1); }
+.sel-tb-sep { width: 1px; height: 16px; background: var(--sep); margin: 0 2px; }
+
+.cmp-quotes { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 0; }
+.cmp-quote { display: flex; align-items: flex-start; gap: 6px; padding: 7px 8px 7px 11px; border-radius: var(--r-md); background: var(--fill); border-left: 2.5px solid var(--accent); }
+.cmp-quote-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 0; border: 0; background: none; text-align: left; }
+.cmp-quote-src { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 500; color: var(--accent-fg); }
+.cmp-quote-text { font-size: 12.5px; line-height: 18px; color: var(--l2); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.cmp-quote-del { flex: none; margin-top: -1px; color: var(--l3); }
+.cmp-quote-del:hover { color: var(--l1); }
+
+mark.dp-hl { background: rgba(250, 204, 21, .34); color: inherit; border-bottom: 1.5px solid rgba(217, 119, 6, .48); border-radius: 3px; padding: 0 1px; cursor: pointer; transition: background var(--t-fast), box-shadow var(--t-fast); }
+mark.dp-hl:hover { background: rgba(250, 204, 21, .52); }
+:root[data-theme="dark"] mark.dp-hl { background: rgba(245, 180, 40, .24); border-bottom-color: rgba(245, 180, 40, .58); }
+:root[data-theme="dark"] mark.dp-hl:hover { background: rgba(245, 180, 40, .36); }
+mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-bg); }
+
+.hl-list { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 18px; display: flex; flex-direction: column; gap: 8px; }
+.hl-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 48px 16px; text-align: center; color: var(--l2); }
+.hl-empty p { margin: 0; }
+.hl-card { border: 1px solid var(--stroke); border-radius: var(--r-lg); background: var(--win2); overflow: hidden; transition: border-color var(--t-fast), box-shadow var(--t-fast); }
+.hl-card:hover { border-color: var(--field-line); }
+.hl-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg); }
+.hl-card-main { display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 10px 12px 8px; border: 0; background: none; text-align: left; }
+.hl-card-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; font-size: 11.5px; color: var(--l3); }
+.hl-card-quote { font-size: 13px; line-height: 19px; color: var(--l1); padding-left: 8px; border-left: 2px solid rgba(217, 119, 6, .55); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere; }
+:root[data-theme="dark"] .hl-card-quote { border-left-color: rgba(245, 180, 40, .62); }
+.hl-card-acts { display: flex; align-items: center; justify-content: flex-end; gap: 4px; padding: 4px 8px 6px; border-top: 1px solid var(--sep); }
 .todo-i.inProgress { color: var(--l1); } .todo-i.completed { color: var(--l3); }
 .todo-mark { flex: none; width: 16px; height: 20px; display: grid; place-items: center; color: var(--l3); } .todo-i.completed .todo-mark { color: var(--ok); } .todo-i.completed::after { background: color-mix(in srgb, var(--ok) 45%, transparent) !important; }
 .approval { border-radius: 13px; border: 1px solid var(--bubble-line); padding: 13px 16px; margin: 14px 0; background: var(--bubble); }

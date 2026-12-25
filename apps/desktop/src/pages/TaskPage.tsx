@@ -8,9 +8,11 @@ import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskHighlight, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
 import { Markdown } from "../components/Markdown";
+import { ComposerQuoteStrip, HighlightsPanel, SelectionToolbar } from "../components/ThreadAnnotations";
+import { applyHighlightsToElement, extractSelectionInThread, formatQuotedDispatch, type QuoteReply, type SelectionCapture } from "../threadSelection";
 import { HumanErrorCard } from "../components/PilotChecklist";
 import { humanizePilotError } from "../pilot";
 import { DiffView } from "../components/DiffView";
@@ -52,9 +54,16 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const activeTeam = useStore(activeTeamOf);
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
-  const [panel, setPanel] = useState<"info" | "jobs" | "changes" | null>(() => window.innerWidth >= 1180 ? "info" : null);
+  const [panel, setPanel] = useState<"info" | "jobs" | "highlights" | "changes" | null>(() => window.innerWidth >= 1180 ? "info" : null);
   const scroller = useRef<HTMLDivElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const [highlights, setHighlights] = useState<TaskHighlight[]>([]);
+  const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<SelectionCapture | null>(null);
+  const [quotes, setQuotes] = useState<QuoteReply[]>([]);
+  const [focusComposerSeq, setFocusComposerSeq] = useState(0);
+  const [expandedBubbles, setExpandedBubbles] = useState<Record<string, boolean>>({});
 
   const [deviceId, setDeviceId] = useState<string | null>(null);
   const [workspaceReleased, setWorkspaceReleased] = useState(false);
@@ -72,8 +81,17 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   useEffect(() => {
     setKbPreviewOverride(null);
+    setSelection(null);
+    setQuotes([]);
+    setActiveHighlightId(null);
+    setExpandedBubbles({});
     let alive = true;
     api.taskKbPrefsGet(taskId).then((p) => { if (alive) setKbPrefs(p); }).catch(() => {});
+    if (api.taskHighlightsList) {
+      api.taskHighlightsList(taskId).then((list) => { if (alive) setHighlights(list ?? []); }).catch(() => { if (alive) setHighlights([]); });
+    } else {
+      setHighlights([]);
+    }
     return () => { alive = false; };
   }, [taskId]);
 
@@ -173,6 +191,117 @@ export function TaskPage({ taskId }: { taskId: string }) {
     return parts.length > 0 ? `已临时挂起 ${parts.join("与")}，点击「开始执行」后自动恢复。` : null;
   }, [detail, inAnalysisPhase, kbPreviewOverride]);
 
+  useLayoutEffect(() => {
+    const root = threadRef.current;
+    if (!root) return;
+    const grouped = new Map<string, TaskHighlight[]>();
+    for (const hl of highlights) {
+      const key = `${hl.turn_id}::${hl.item_id}`;
+      const list = grouped.get(key) ?? [];
+      list.push(hl);
+      grouped.set(key, list);
+    }
+    root.querySelectorAll<HTMLElement>("[data-hl-msg]").forEach((el) => {
+      const tid = el.getAttribute("data-turn-id") ?? "";
+      const iid = el.getAttribute("data-item-id") ?? "";
+      applyHighlightsToElement(el, grouped.get(`${tid}::${iid}`) ?? []);
+    });
+  }, [highlights, detail?.items, detail?.turns, expandedBubbles]);
+
+  const clearBrowserSelection = () => {
+    try { window.getSelection()?.removeAllRanges(); } catch { /* 忽略 */ }
+  };
+
+  const handleThreadSelect = () => {
+    if (foreignNow) return;
+    const cap = extractSelectionInThread(window.getSelection(), threadRef.current);
+    setSelection(cap);
+  };
+
+  const pushQuote = (q: Omit<QuoteReply, "id">) => {
+    setQuotes((prev) => {
+      if (prev.some((x) => x.turnId === q.turnId && x.itemId === q.itemId && x.quote === q.quote)) {
+        return prev;
+      }
+      return [...prev, { ...q, id: `${q.turnId}:${q.itemId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}` }];
+    });
+    setFocusComposerSeq((n) => n + 1);
+  };
+
+  const handleReplyFromSelection = (sel: SelectionCapture) => {
+    pushQuote({
+      quote: sel.quote,
+      turnId: sel.anchor.turnId,
+      itemId: sel.anchor.itemId,
+      turnOrdinal: sel.anchor.turnOrdinal,
+      sourceRole: sel.anchor.sourceRole,
+      agentId: sel.anchor.agentId,
+      agentName: sel.anchor.agentName,
+    });
+    setSelection(null);
+    clearBrowserSelection();
+  };
+
+  const handleAddHighlight = async (sel: SelectionCapture) => {
+    setSelection(null);
+    clearBrowserSelection();
+    if (!api.taskHighlightsAdd) return;
+    try {
+      const saved = await api.taskHighlightsAdd({
+        task_id: taskId,
+        turn_id: sel.anchor.turnId,
+        item_id: sel.anchor.itemId,
+        turn_ordinal: sel.anchor.turnOrdinal,
+        source_role: sel.anchor.sourceRole,
+        agent_id: sel.anchor.agentId || null,
+        quote: sel.quote,
+        prefix: sel.prefix,
+        suffix: sel.suffix,
+        start_offset: sel.startOffset,
+        end_offset: sel.endOffset,
+        color: "amber",
+      });
+      setHighlights((prev) => (prev.some((x) => x.id === saved.id) ? prev : [...prev, saved]));
+      setActiveHighlightId(saved.id);
+      toast("已标记选中内容", "可在右上角「标记」面板查看、定位或取消", "success");
+    } catch (e) {
+      toastError(e, "保存标记失败");
+    }
+  };
+
+  const handleRemoveHighlight = async (hl: TaskHighlight) => {
+    if (!api.taskHighlightsRemove) return;
+    try {
+      await api.taskHighlightsRemove(taskId, hl.id);
+      setHighlights((prev) => prev.filter((x) => x.id !== hl.id));
+      if (activeHighlightId === hl.id) setActiveHighlightId(null);
+    } catch (e) {
+      toastError(e, "取消标记失败");
+    }
+  };
+
+  const jumpToMessage = (turnId: string, itemId: string, highlightId?: string) => {
+    const key = `${turnId}::${itemId}`;
+    setExpandedBubbles((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    if (highlightId) setActiveHighlightId(highlightId);
+    const locate = () => {
+      const root = threadRef.current;
+      if (!root) return;
+      const target =
+        (highlightId ? root.querySelector<HTMLElement>(`mark.dp-hl[data-hl-id="${CSS.escape(highlightId)}"]`) : null) ??
+        root.querySelector<HTMLElement>(`[data-hl-msg][data-turn-id="${CSS.escape(turnId)}"][data-item-id="${CSS.escape(itemId)}"]`);
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (target.tagName === "MARK") {
+        target.classList.remove("dp-hl-flash");
+        void target.offsetWidth;
+        target.classList.add("dp-hl-flash");
+        window.setTimeout(() => target.classList.remove("dp-hl-flash"), 1600);
+      }
+    };
+    window.requestAnimationFrame(() => window.requestAnimationFrame(locate));
+  };
+
   if (!detail || !session) return <div className="page"><Toolbar /><div className="center"><Loading /></div></div>;
   const task = detail.task;
   const lastTurn = detail.turns[detail.turns.length - 1];
@@ -261,7 +390,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     }
   };
   return (
-    <div className={"taskpage" + (panel === "info" || panel === "jobs" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...paneVar("--chg-w", chgW, CHANGES) }}>
+    <div className={"taskpage" + (panel === "info" || panel === "jobs" || panel === "highlights" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...paneVar("--chg-w", chgW, CHANGES) }}>
       <Toolbar>
         <AgentMark engine={session.engine} />
         <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
@@ -312,6 +441,20 @@ export function TaskPage({ taskId }: { taskId: string }) {
           title={panel === "jobs" ? "切换到环境信息" : runningJobs ? `有 ${runningJobs} 条后台任务正在执行` : "后台任务"} aria-label={runningJobs ? `后台任务，${runningJobs} 条正在执行` : "后台任务"}>
           <Icon name="layers" />{runningJobs > 0 && <em className="badge">{runningJobs > 99 ? "99+" : runningJobs}</em>}
         </button>
+        {!foreign && (
+          <button
+            type="button"
+            className={"btn icon ghost badged" + (panel === "highlights" ? " on" : "")}
+            data-testid="highlights-toggle-btn"
+            aria-pressed={panel === "highlights"}
+            onClick={() => setPanel(panel === "highlights" ? null : "highlights")}
+            title={highlights.length > 0 ? `会话标记，共 ${highlights.length} 条` : "会话标记"}
+            aria-label={highlights.length > 0 ? `标记，${highlights.length} 条` : "标记"}
+          >
+            <Icon name="bookmark" />
+            {highlights.length > 0 && <em className="badge">{highlights.length > 99 ? "99+" : highlights.length}</em>}
+          </button>
+        )}
         <MoreMenu detail={detail} foreign={foreign} running={running} onCompact={handleCompact} />
         {!foreign && session.workspace_mode !== "empty_dir" && (
           <button className={"btn icon ghost badged" + (panel === "changes" ? " on" : "")} aria-pressed={panel === "changes"} onClick={() => setPanel(panel === "changes" ? null : "changes")}
@@ -389,9 +532,25 @@ export function TaskPage({ taskId }: { taskId: string }) {
           onScroll={(e) => {
             const el = e.currentTarget;
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+            if (selection) setSelection(null);
           }}
         >
-          <div className="thread">
+          <div
+            className="thread"
+            ref={threadRef}
+            onMouseUp={handleThreadSelect}
+            onKeyUp={handleThreadSelect}
+            onClick={(e) => {
+              const mark = (e.target as HTMLElement).closest<HTMLElement>("mark.dp-hl[data-hl-id]");
+              if (mark) {
+                const hid = mark.getAttribute("data-hl-id");
+                if (hid) {
+                  setActiveHighlightId(hid);
+                  setPanel("highlights");
+                }
+              }
+            }}
+          >
             {foreign && (
               <div className="empty">
                 <Icon name="device" size={26} className="empty-i" />
@@ -402,7 +561,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
               <TurnView
                 key={t.id}
                 agentId={session.engine}
+                agentName={agentDisplayName(session.engine, agents)}
                 turn={t}
+                turnOrdinal={t.ordinal || idx + 1}
+                expandedBubbles={expandedBubbles}
                 items={detail.items.filter((i) => i.turn_id === t.id)}
                 pending={pending}
                 taskId={task.id}
@@ -448,6 +610,19 @@ export function TaskPage({ taskId }: { taskId: string }) {
             onStop={handleForceStop}
             inAnalysisPhase={inAnalysisPhase}
             switchReq={switchReq}
+            quotes={quotes}
+            focusSeq={focusComposerSeq}
+            onRemoveQuote={(id) => setQuotes((prev) => prev.filter((x) => x.id !== id))}
+            onClearQuotes={() => setQuotes([])}
+            onJumpQuote={(q) => jumpToMessage(q.turnId, q.itemId)}
+          />
+        )}
+        {!foreign && selection && (
+          <SelectionToolbar
+            selection={selection}
+            onReply={handleReplyFromSelection}
+            onHighlight={handleAddHighlight}
+            onClose={() => setSelection(null)}
           />
         )}
         {(["left", "right"] as const).map((side) => (
@@ -455,10 +630,30 @@ export function TaskPage({ taskId }: { taskId: string }) {
             edge={side === "left" ? "right" : "left"} size={CONV} width={convW} onCommit={setConvW} limit={convLimit} />
         ))}
       </div>
-      {(panel === "info" || panel === "jobs") && <Splitter className="info-split" label="调整右侧面板宽度" cssVar="--info-w" edge="right" size={INFO} width={infoW} onCommit={setInfoW} limit={infoLimit} current={sidePanelWidth} />}
+      {(panel === "info" || panel === "jobs" || panel === "highlights") && <Splitter className="info-split" label="调整右侧面板宽度" cssVar="--info-w" edge="right" size={INFO} width={infoW} onCommit={setInfoW} limit={infoLimit} current={sidePanelWidth} />}
       {panel === "changes" && !foreign && <Splitter className="chg-split" label="调整改动面板宽度" cssVar="--chg-w" edge="right" size={CHANGES} width={chgW} onCommit={setChgW} limit={chgLimit} current={sidePanelWidth} />}
       {panel === "info" && <SessionInfo detail={detail} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
       {panel === "jobs" && <JobsPanel taskId={task.id} jobs={jobs} foreign={foreign} onClose={() => setPanel(null)} />}
+      {panel === "highlights" && !foreign && (
+        <HighlightsPanel
+          highlights={highlights}
+          activeId={activeHighlightId}
+          onJump={(hl) => jumpToMessage(hl.turn_id, hl.item_id, hl.id)}
+          onReply={(hl) =>
+            pushQuote({
+              quote: hl.quote,
+              turnId: hl.turn_id,
+              itemId: hl.item_id,
+              turnOrdinal: hl.turn_ordinal,
+              sourceRole: hl.source_role,
+              agentId: hl.agent_id ?? session.engine,
+              agentName: agentDisplayName(hl.agent_id ?? session.engine, agents),
+            })
+          }
+          onRemove={handleRemoveHighlight}
+          onClose={() => setPanel(null)}
+        />
+      )}
       {panel === "changes" && !foreign && (
         <ChangesPanel
           detail={detail}
@@ -494,13 +689,22 @@ function useChangedFiles(id: string, on: boolean, stamp: string) {
 }
 
 /** 用户消息：过长时折叠并渐隐，点「展开」看全文。 */
-function Bubble({ text }: { text: string }) {
+function Bubble({
+  text,
+  forceOpen = false,
+  anchorAttrs,
+}: {
+  text: string;
+  forceOpen?: boolean;
+  anchorAttrs?: Record<string, string | number>;
+}) {
   const long = text.length > 420 || text.split("\n").length > 9;
   const [open, setOpen] = useState(false);
+  const expanded = open || forceOpen;
   return (
     <div className="bubble">
-      <div className={"bubble-c" + (long && !open ? " cut" : "")}>{text}</div>
-      {long && <button type="button" className="bubble-x" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起" : "展开"}<Icon name="chevronDown" size={12} /></button>}
+      <div className={"bubble-c" + (long && !expanded ? " cut" : "")} {...anchorAttrs}>{text}</div>
+      {long && <button type="button" className="bubble-x" aria-expanded={expanded} onClick={() => setOpen(!expanded)}>{expanded ? "收起" : "展开"}<Icon name="chevronDown" size={12} /></button>}
     </div>
   );
 }
@@ -780,7 +984,10 @@ function dispatchFailure(message: string, agentId: string) {
 
 function TurnView({
   agentId,
+  agentName,
   turn,
+  turnOrdinal,
+  expandedBubbles,
   items,
   pending,
   taskId,
@@ -799,7 +1006,10 @@ function TurnView({
 }: {
   usage?: TurnUsage;
   agentId: string;
+  agentName: string;
   turn: Turn;
+  turnOrdinal: number;
+  expandedBubbles: Record<string, boolean>;
   items: TurnItem[];
   pending: Set<string>;
   taskId: string;
@@ -839,7 +1049,23 @@ function TurnView({
 
   return (
     <div className="turn">
-      {!hasUser && <div className="msg user"><Bubble text={turn.prompt} /></div>}
+      {!hasUser && (
+        <div className="msg user">
+          <Bubble
+            text={turn.prompt}
+            forceOpen={!!expandedBubbles[`${turn.id}::prompt`]}
+            anchorAttrs={{
+              "data-hl-msg": "1",
+              "data-turn-id": turn.id,
+              "data-item-id": "prompt",
+              "data-turn-ordinal": turnOrdinal,
+              "data-source-role": "user",
+              "data-agent-id": agentId,
+              "data-agent-name": agentName,
+            }}
+          />
+        </div>
+      )}
       {blocks.map((b, i) =>
         b.kind === "group" ? (
           <ToolGroup key={i} items={b.items} />
@@ -847,6 +1073,11 @@ function TurnView({
           <ItemView
             key={b.item.id}
             item={b.item}
+            turnId={turn.id}
+            turnOrdinal={turnOrdinal}
+            agentId={agentId}
+            agentName={agentName}
+            forceOpenBubble={!!expandedBubbles[`${turn.id}::${b.item.id}`]}
             taskId={taskId}
             pending={pending}
             resolved={resolved}
@@ -1019,6 +1250,11 @@ function PlanView({ plan }: { plan: any[] }) {
 
 function ItemView({
   item,
+  turnId,
+  turnOrdinal,
+  agentId,
+  agentName,
+  forceOpenBubble,
   taskId,
   pending,
   resolved,
@@ -1037,6 +1273,11 @@ function ItemView({
   usage,
 }: {
   item: TurnItem;
+  turnId: string;
+  turnOrdinal: number;
+  agentId: string;
+  agentName: string;
+  forceOpenBubble: boolean;
   taskId: string;
   pending: Set<string>;
   resolved: Record<string, string>;
@@ -1055,22 +1296,40 @@ function ItemView({
   usage?: TurnUsage;
 }) {
   const p = item.payload;
+  const userAnchor = {
+    "data-hl-msg": "1",
+    "data-turn-id": turnId,
+    "data-item-id": item.id,
+    "data-turn-ordinal": turnOrdinal,
+    "data-source-role": "user",
+    "data-agent-id": agentId,
+    "data-agent-name": agentName,
+  };
+  const agentAnchor = {
+    "data-hl-msg": "1",
+    "data-turn-id": turnId,
+    "data-item-id": item.id,
+    "data-turn-ordinal": turnOrdinal,
+    "data-source-role": "agent",
+    "data-agent-id": agentId,
+    "data-agent-name": agentName,
+  };
   switch (item.kind) {
     case "user_message":
       return (
         <div className="msg user">
-          <Bubble text={textOfUser(p)} />
+          <Bubble text={textOfUser(p)} forceOpen={forceOpenBubble} anchorAttrs={userAnchor} />
         </div>
       );
     case "agent_message":
       return (
-        <div className="msg agent">
+        <div className="msg agent" {...agentAnchor}>
           <Markdown inThread text={p.text ?? ""} />
         </div>
       );
     case "todo":
       if (p.type === "planSnapshot") return <PlanView plan={p.plan ?? []} />;
-      return <div className="msg agent"><Markdown inThread text={p.text ?? ""} /></div>;
+      return <div className="msg agent" {...agentAnchor}><Markdown inThread text={p.text ?? ""} /></div>;
     case "approval_request":
       return <ApprovalCard payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
     case "error":
@@ -1340,6 +1599,11 @@ function Composer({
   onStop,
   inAnalysisPhase,
   switchReq,
+  quotes = [],
+  focusSeq = 0,
+  onRemoveQuote,
+  onClearQuotes,
+  onJumpQuote,
 }: {
   taskId: string;
   sessionEngine: string;
@@ -1350,6 +1614,11 @@ function Composer({
   onStop?: () => void | Promise<void>;
   inAnalysisPhase: boolean;
   switchReq?: { agentId: string; prompt?: string; seq: number } | null;
+  quotes?: QuoteReply[];
+  focusSeq?: number;
+  onRemoveQuote?: (id: string) => void;
+  onClearQuotes?: () => void;
+  onJumpQuote?: (q: QuoteReply) => void;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1381,6 +1650,10 @@ function Composer({
     inputRef.current?.focus();
   }, [switchReq?.seq]);
 
+  useEffect(() => {
+    if (focusSeq > 0) inputRef.current?.focus();
+  }, [focusSeq]);
+
   // 输入框悬浮在对话之上：把实时高度写给滚动区做底部留白
   useLayoutEffect(() => {
     const el = dock.current!;
@@ -1403,13 +1676,14 @@ function Composer({
   const send = async (intent?: string) => {
     const t = text.trim();
     if (!t || busy) return;
+    const payloadText = formatQuotedDispatch(quotes, t);
     setBusy(true);
     try {
       // 运行中的消息直接插入当前回合，不涉及换模型
       const mc = running ? modelChoice : await prepareModel();
       await api.dispatch(
         taskId,
-        t,
+        payloadText,
         intent,
         att.list.map((a) => a.path),
         {
@@ -1421,6 +1695,7 @@ function Composer({
       );
       setText("");
       att.clear();
+      onClearQuotes?.();
     } catch (e) {
       toastError(e, "发送失败");
     } finally {
@@ -1430,6 +1705,7 @@ function Composer({
   return (
     <div className="cmp-dock" ref={dock}>
       <div className={"cmp glass" + (att.over ? " over" : "")}>
+        <ComposerQuoteStrip quotes={quotes} onRemove={(id) => onRemoveQuote?.(id)} onJump={onJumpQuote} />
         <AttachStrip list={att.list} onRemove={att.remove} />
         <textarea
           ref={inputRef}
