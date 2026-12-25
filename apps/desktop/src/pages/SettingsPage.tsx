@@ -1388,15 +1388,10 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
           )}
         </div>
       )}
-      {info?.from_env && (
-        <div className="banner set-banner">
-          <Icon name="alert" />
-          <span className="banner-t">当前由环境变量 <code>DEVPULSE_DATA_DIR</code> 指定，移除此变量并重启后即可更改。</span>
-        </div>
-      )}
       <Group title="数据目录" note="保存数据库、附件、知识库副本和加密凭据，不影响项目仓库。更改位置见本页底部。">
         <Row stack label="路径">
           <div className="dir-line"><code title={info?.data_dir}>{info?.data_dir ?? "—"}</code><span className="pill">{sourceLabel}</span></div>
+          {info?.from_env && <small className="muted">移除环境变量 <code>DEVPULSE_DATA_DIR</code> 并重启后可更改目录。</small>}
         </Row>
         {info && (
           <Row label="占用" desc={`数据库 ${formatBytes(info.usage.db_bytes)} · 附件 ${formatBytes(info.usage.attachments_bytes)} · 知识库副本与同步 ${formatBytes(Math.max(0, info.data_only_bytes - info.usage.db_bytes - info.usage.attachments_bytes))}`}>

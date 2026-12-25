@@ -1627,7 +1627,7 @@ function HistorySummaryDialog({
       </div>
 
       {statusText && (
-        <div className="banner info" style={{ marginTop: 10 }}>
+        <div className="inline-advice" role="status">
           <Icon name="spark" size={14} />
           <span>{statusText}</span>
         </div>

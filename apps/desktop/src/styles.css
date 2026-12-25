@@ -1978,3 +1978,10 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .sp-k { flex: none; display: flex; align-items: center; gap: 14px; height: 36px; padding: 0 14px; border-top: 1px solid var(--sep); font-size: 12px; color: var(--l2); white-space: nowrap; overflow: hidden; }
 .sp-k kbd { display: inline-block; min-width: 18px; margin-right: 4px; padding: 0 5px; border-radius: 4px; font: inherit; font-size: 11px; line-height: 17px; text-align: center; background: var(--fill2); } .sp-warn { color: var(--warn); }
 @media (max-width: 760px) { .sp-b { grid-template-columns: minmax(0, 1fr); } .sp-p { display: none; } .sp-k > span:nth-child(-n+4) { display: none; } }
+
+/* 常驻说明与需处理的警告分开呈现，窄窗保留换行和操作按钮。 */
+.inline-advice { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0 8px; color: var(--l2); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.inline-advice > .icon { flex: none; width: 14px; height: 14px; }
+.banner.warn, .banner.info, .banner.small, .route-banner { padding: 6px 10px; gap: 7px; font-size: 13px; line-height: 1.45; flex-wrap: wrap; }
+.banner.warn.set-banner, .banner.feishu-banner, .banner.kb-stale { margin-bottom: 8px; }
+.nt-dock > .banner, .nt-dock > .inline-advice { margin: 4px 0; }

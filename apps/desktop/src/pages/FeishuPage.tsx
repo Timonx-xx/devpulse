@@ -400,7 +400,7 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
         </div>
       )}
       {configured && !cfg?.identity && (
-        <div className="banner info feishu-banner">
+        <div className="banner warn feishu-banner">
           <Icon name="link" />
           <span className="banner-t">授权飞书账号后可查看提到你或指派给你的条目。</span>
           <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>去授权</button>

@@ -143,7 +143,7 @@ function LiveView() {
   return (
     <>
       {((hub && !hub.connected) || sync?.last_error) && <div className="route-banner"><Icon name="alert" />
-        {hub && !hub.connected ? "团队中心已离线，本机任务可以继续，团队动态暂时不会更新。" : "上次同步没有成功，其他设备的状态可能已过期。"}
+        {hub && !hub.connected ? "团队中心离线，本机任务可继续。" : "同步失败，其他设备状态可能已过期。"}
       </div>}
       {attention.length > 0 && <div className="route-banner"><Icon name="shield" />有 {attention.length} 个任务需要你确认后才能继续。</div>}
       {attention.length > 0 && (

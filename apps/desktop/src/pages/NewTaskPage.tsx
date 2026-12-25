@@ -589,7 +589,7 @@ export function NewTaskPage({
           </div>
         )}
         {fromCapsule && (
-          <div className="banner info">
+          <div className="inline-advice">
             <Icon name="relay" />
             <span className="banner-t">
               来自胶囊 <b>#H-{fromCapsule.no}</b> {fromCapsule.title}
@@ -600,7 +600,7 @@ export function NewTaskPage({
           </div>
         )}
         {fromFeishu && (
-          <div className="banner info">
+          <div className="inline-advice">
             <Icon name="link" />
             <span className="banner-t">
               来自飞书文档 <b>{fromFeishu.bindingTitle}</b>
@@ -611,18 +611,18 @@ export function NewTaskPage({
           </div>
         )}
         {!scratch && selectedProject && !hasLocalRepo && (
-          <div className="banner info">
+          <div className="banner warn small">
             <Icon name="book" />
             <span className="banner-t">
-              可参考「{selectedProject.name}」的共享资料分析需求，修改代码前请先绑定本地目录。
+              「{selectedProject.name}」未绑定本地目录，暂不能修改代码。
             </span>
             <button className="btn small" onClick={() => actions.go({ kind: "docs", projectId: selectedProject.id })}>共享知识库</button>
           </div>
         )}
         {hasLocalRepo && docs && !docs.has_kb_dirs && (
-          <div className="banner info">
+          <div className="inline-advice">
             <Icon name="book" />
-            <span className="banner-t">项目缺少规范和文档，可创建 <code>.ai/</code> 和 <code>docs/</code> 模板。</span>
+            <span className="banner-t">可为项目补充 <code>.ai/</code> 和 <code>docs/</code> 模板。</span>
             <button className="btn small" onClick={async () => {
               try {
                 const created = await api.scaffoldDocs(projectId);

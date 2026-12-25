@@ -175,7 +175,6 @@ function ItemDialog({ id, spaceId, features, revision, onClose, onChanged, onDra
       </div>
       {row?.scan && <ScanResult report={{ findings: row.scan, warning_digest: null }} />}
       {current ? <StoreFiles key={shown} pack={current} /> : <Loading />}
-      <p className="muted small">当前版本可浏览与上架，安装功能将在后续版本提供。</p>
       </>}
       {editing && <EditDialog spaceId={spaceId} item={it} onClose={() => setEditing(false)} onDone={() => { setEditing(false); toast("已保存", undefined, "success"); onChanged(); }} />}
     </Dialog>

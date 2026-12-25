@@ -724,7 +724,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             ) : (
               <>
                 <p>项目「{curProject?.name}」暂未同步到共享知识库条目</p>
-                <p className="muted small">你当前处于免仓库协作模式（无需本地 Git 仓库）。可拉取团队最新共享镜像、导入 Apifox 接口摘要，或前往「飞书文档」绑定项目文档；开发者提交 <code>docs/</code> / <code>.ai/</code> 并点击「同步中心」后，全员即可免仓库查阅与提问。</p>
+                <p className="muted small">无需本地仓库。可拉取团队资料、导入 Apifox 摘要或绑定飞书文档。</p>
                 <div className="row gap">
                   {activeTeam?.connected && (
                     <button className="btn primary" disabled={syncingHub} onClick={syncWithHub}>

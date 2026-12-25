@@ -1076,12 +1076,6 @@ function TeamHome({
         <div className="team-wrap">
           {tab === "projects" && (
             <>
-              <div className="banner info" style={{ marginBottom: 12 }}>
-                <Icon name="book" />
-                <span className="banner-t">
-                  提单、认领和查阅知识库无需本地仓库，修改代码时再绑定目录。
-                </span>
-              </div>
               <div className="team-policy-card">
                 <div className="team-policy-t">
                   <div className="hook-title-row"><Icon name="team" size={14} /><b>团队名称</b></div>
@@ -1127,7 +1121,8 @@ function TeamHome({
               ) : null}
               <div className="team-bar">
                 <span className="muted small">
-                  仅项目成员可访问私有项目的胶囊和知识库。
+                  提单、认领和查阅知识库无需本地仓库，修改代码时再绑定目录。
+                  <span tabIndex={0} title="仅项目成员可访问私有项目的胶囊和知识库。" aria-label="仅项目成员可访问私有项目的胶囊和知识库。"><Icon name="shield" size={12} /></span>
                 </span>
                 <div className="spacer" />
                 {isAdmin && (
@@ -2194,7 +2189,7 @@ function ProjectFeishuBindingsDialog({
         </>
       }
     >
-      <div className="banner info" style={{ marginBottom: 12 }}>
+      <div className="inline-advice">
         <Icon name="file" />
         <span className="banner-t">
           按飞书负责人指派，无法匹配时转入待认领池。无需 DevPulse 账号即可在群里发送 <code>@机器人 #{project.slug} 提单 &lt;描述&gt;</code>。
@@ -2522,7 +2517,7 @@ function ProjectEnvsDialog({
           )}
 
           {canManage && candidates.length > 0 && (
-            <div className="banner info small" style={{ marginBottom: 12 }}>
+            <div className="banner info small">
               <Icon name="spark" size={14} />
               <span className="banner-t">
                 <b>待确认自动猜测候选（未生效）</b>：

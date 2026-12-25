@@ -29,10 +29,10 @@ export function FeishuSection() {
   if (activeTeam) {
     return (
       <>
-        <div className="banner info" style={{ marginBottom: 12 }}>
+        <div className="inline-advice">
           <Icon name="team" />
           <span className="banner-t">
-            当前为团队空间「<b>{activeTeam.name}</b>」，切换到个人空间可管理个人飞书账号。
+            团队空间「<b>{activeTeam.name}</b>」，切换到个人空间可管理个人飞书账号。
           </span>
         </div>
         <TeamFeishuSection spaceId={activeTeam.space_id} />
@@ -42,10 +42,10 @@ export function FeishuSection() {
 
   return (
     <>
-      <div className="banner info" style={{ marginBottom: 12 }}>
+      <div className="inline-advice">
         <Icon name="device" />
         <span className="banner-t">
-          当前为「<b>个人空间</b>」，切换到团队空间可管理团队飞书账号。
+          <b>个人空间</b>，切换到团队空间可管理团队飞书账号。
         </span>
       </div>
       <FeishuBotSection />
