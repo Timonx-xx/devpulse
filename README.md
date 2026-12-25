@@ -36,7 +36,8 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 ### Multi-agent dispatch
 
-- 21 built-in agent definitions, plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the rest use a shared ACP driver. Capabilities vary by agent.
+- 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers. The others use ACP.
+- For WorkBuddy Code, select **CodeBuddy**. The driver runs `codebuddy --acp`. Sign in locally and verify that your CLI supports this flag.
 - Run a task in an isolated Git worktree, directly in the project folder, or in a scratch session.
 - Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace but starts a new agent session.
 - Review diffs, then commit. Likely secret files are excluded by default. Pushing is a separate step, and force push is not available.
@@ -66,9 +67,24 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 - Accounts, invite codes, roles, project access, the claim pool, capsules and shared knowledge.
 - Product, QA and operations members can file tickets and read project knowledge without a local checkout.
 
-### Replicas and disaster recovery (in progress)
+### Global search
 
-- Encrypted Hub snapshots, verified and replicated to several team devices, so a Hub can be rebuilt after a failure. This is under development; back up the Hub data directory until it ships.
+Press **Ctrl+K** (**⌘K** on macOS) to search tasks, capsules, knowledge documents, pending Feishu items and Shared Center entries. Narrow results by source, project, status or time and open the original item. Team results depend on your sign-in and project access.
+
+### Shared Center
+
+1. Choose a team-wide or project scope. Import rules and Skills from a directory, or create an MCP template using a form or JSON. Only environment variable names are retained.
+2. Desktop previews and the Hub use the same scanner. The Hub rescans before publishing. Suspected secrets and high-risk scripts block publication. Warnings such as IP addresses, device identifiers and possible prompt injection require confirmation tied to the content.
+3. Pick a version and product. Review the rule diff, Skill files and scripts, MCP command and conflicts before installing. Enter MCP credentials locally. Installation does not execute the scripts.
+4. Inspect version history and actions on the listing. Use local installation records to pin or uninstall a version. Updates require a manual install.
+
+[25 product layouts](crates/devpulse-core/src/agent_layouts.json) guide discovery, conflict checks and file placement. Supported content types vary by product. See [installation and scanning](docs/store-install.md).
+
+### Team backups and recovery drills
+
+In **Team → Backup**, an administrator sets a passphrase and saves an encrypted recovery file to initialize the first snapshot. Store the file and passphrase separately offline. Connected desktops check every 15 minutes, download the latest encrypted snapshot and acknowledge it after reading and verifying the local copy. Administrators create subsequent snapshots manually.
+
+The panel lists snapshot time and size, passphrase status, health and holders. Counts use acknowledgements for the latest snapshot from the past 24 hours. Administrators can run a read-only local decryption drill. A drill leaves the server intact. Operators still need regular full-volume backups.
 
 ### Rule governance
 
@@ -77,6 +93,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 ### Quota and usage
 
+- Review the context breakdown before dispatch to see which rules and documents are included.
 - Token usage by task and model, stored locally.
 - Quota windows, plan and reset time for agents that expose them through official interfaces. Unsupported agents are labelled as such.
 - Tasks pause when an agent repeats the same error or action. Read-only analysis has configurable call limits.
@@ -127,7 +144,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 - Your agent sends prompts and relevant code to its model provider, just as it does when run from a terminal.
 - DevPulse uses the CLI's existing sign-in and does not read or copy its credential files.
-- The Hub stores what the team shares: accounts, tickets, capsules and knowledge documents. Capsules and Feishu result cards can contain file names or short code excerpts.
+- The Hub stores team accounts, tickets, capsules, knowledge documents, published packages, encrypted snapshots and replica acknowledgements. Capsules and Feishu result cards can contain file names or short code excerpts.
 
 ## Quick start
 
@@ -135,7 +152,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 Prebuilt releases are currently **Windows x64 only**.
 
-1. Install Git and at least one agent CLI, then sign in. For Codex:
+1. Install Git and at least one agent CLI, then sign in. For example, install and sign in to Codex with the following commands.
    ```bash
    npm install -g @openai/codex
    codex login
@@ -173,8 +190,11 @@ curl http://127.0.0.1:7878/api/health
 
 Then create the first administrator from the Team page in the desktop app. Use HTTPS outside a trusted network. See [Hub deployment](docs/hub-deploy.md).
 
+For existing deployments, take a cold volume backup, update the Hub and check that `/api/health` lists `store_layouts` and `replica_backup` in `features`. Then update the desktops. See [panel, Compose and rollback steps](docs/hub-deploy.md#7-多端备份上线与回滚).
+
 ## Current limitations
 
+- [v0.2.62 CI](https://github.com/Timonx-xx/devpulse/actions/runs/51786553746) covers automated tests and builds. The 25 layouts have not all been tested on actual installations. Live WorkBuddy Code dispatch, production multi-device distribution and a full host restore remain unverified.
 - Agents run on your computer. It must be on, online and running DevPulse to accept work from Feishu.
 - A running session cannot move to another device.
 - There is no hard token cap, so large tasks can still use a lot of quota.
