@@ -29,6 +29,7 @@ import { Select } from "../components/Select";
 import { Loading, Avatar } from "../components/Status";
 import { AuditDialog, OwnerTransferBanner, TransferDialog } from "../components/TeamOwner";
 import { Toolbar, ViewTabs } from "../components/Toolbar";
+import { TeamStoragePanel } from "../components/TeamStoragePanel";
 import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
 import { TeamBackup } from "./TeamBackup";
@@ -600,7 +601,7 @@ function Connect({
   );
 }
 
-type TeamTab = "projects" | "contacts" | "store" | "backup" | "invites" | "feishu" | "activity";
+type TeamTab = "projects" | "contacts" | "store" | "backup" | "storage" | "invites" | "feishu" | "activity";
 
 const STREAM_CONNECTING = { dot: "dot-off", label: "连接中", hint: "正在建立实时推送连接…" };
 const STREAM_VIEW: Record<string, typeof STREAM_CONNECTING | undefined> = {
@@ -1034,7 +1035,7 @@ function TeamHome({
     ["contacts", "通讯录"],
     ["store", "共享中心"],
     ["backup", "备份"],
-    ...(isAdmin ? ([["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
+    ...(isAdmin ? ([["storage", "存储治理"], ["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
     ["feishu", "飞书"],
     ["activity", "动态"],
   ];
@@ -1691,6 +1692,7 @@ function TeamHome({
           )}
 
           {tab === "backup" && <TeamBackup key={spaceId} spaceId={spaceId} />}
+          {tab === "storage" && isAdmin && <TeamStoragePanel key={spaceId} spaceId={spaceId} />}
           {tab === "store" && <StoreSection spaceId={spaceId} isAdmin={isAdmin} projects={hubProjects} initialItem={storeItem} />}
 
           {tab === "feishu" && (
