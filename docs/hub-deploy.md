@@ -180,15 +180,48 @@ sudo devpulse-upgrade.sh upgrade    # 拉代码、重建容器、等健康检查
 | --- | --- | --- |
 | `up_to_date` | 取到了远端版本，与本地一致，且上次升级已完成 | 已是最新 |
 | `update_available` | 远端有新版本 | 有新版本 |
-| `upgrade_incomplete` | 代码已更新，但上次重建或健康检查没成功 | 升级未完成，请重试 |
+| `upgrade_incomplete` | 代码已更新，但上次重建或健康检查没成功 | 显示 reason，进行中时禁用升级按钮 |
 | `check_failed` | 没取到远端或本地版本，退出码 1 | 检查失败，并显示 `reason` |
 | `upgrade_failed` | 升级没完成，退出码 1 | 升级失败，并显示 `reason` |
 
 面板只有拿到 `up_to_date` 才能显示「已是最新」；输出为空、不是 JSON 或出现其他取值时，一律按检查失败处理。
 
 - 部署目录有本地改动时拒绝升级。自定义端口、挂载请写进 `.env` 或 `docker-compose.override.yml`。
-- 失败后不会自动回退，因为数据库可能已迁移。升级前的代码版本保留在 `refs/devpulse-upgrade/<时间>`。
-- 日志在 `/var/log/devpulse-upgrade.log`。
+- 面板调用的是服务器上安装的脚本。仓库更新后，待当前任务退出再重新执行上面的第一条 `install`，保留原配置。若面板内嵌了旧命令，改为调用已安装的脚本。使用 Linux、GNU `timeout`、`flock`、Docker Compose v2 和 BuildKit。所有入口须共用同一个 `STATE_DIR`。
+- 日志默认在 `/var/log/devpulse-upgrade.log`，进度同时写到 stderr，stdout 只供解析最终 JSON。面板应持续读取 stderr，后台执行升级，避免 HTTP 请求超时中断任务。升级前的源码保留在 `refs/devpulse-upgrade/<时间>`，不能代替旧镜像与数据冷备。
+
+### 卡在 Updating crates.io index 时
+
+**不要重复点升级，也不要同时手动执行 Compose。** 例如源码已经到 `122d442`，旧容器仍然 healthy，只能说明旧进程还在服务。先在原 Compose 项目中核实（按配置调整路径、端口）：
+
+```bash
+cd /opt/DevPulse
+git rev-parse HEAD
+docker compose ps devpulse-hub
+curl -fsS --max-time 5 http://127.0.0.1:7878/api/health
+ps -eo pid,ppid,etime,stat,comm --forest | grep -E 'bash|timeout|docker|buildx|cargo|rustc'
+lslocks -o PID,PATH | grep /var/lib/devpulse-upgrade/lock
+tail -n 60 -f /var/log/devpulse-upgrade.log    # Ctrl-C 仅退出跟踪
+```
+
+1. 比对 health 的 `commit` 和 HEAD。查看日志里的升级 PID，用 `ps -p "$pid" -o pid,ppid,etime,stat,args` 和 `pstree -p "$pid"` 核实命令、运行时间和子进程。新脚本静默时约每 20 秒写一次心跳，表明脚本仍在等待。下载或编译行变化才说明构建在推进。BuildKit 可能在另一台主机，宿主机看不到 cargo 也可能正常。旧脚本会缓冲输出，没有心跳。不要仅凭锁文件存在判断正在运行，更不要删锁。
+2. **只在构建或拉取阶段取消。** 新脚本优先等限时退出。需提前取消时，将 `pid` 设为已核实的本次升级脚本 PID，再执行 `kill -TERM "$pid"`。脚本会转发信号，等待子进程退出并报告失败。旧面板若运行 `docker compose up -d --build`，先确认仍在 BuildKit 构建、旧容器 ID 未变且尚未开始重建，优先用面板的构建取消功能，或向已核实的本次 Compose 客户端 PID 单独发 TERM。旧命令可能随时进入切换，阶段不明时不要强杀。禁止批量杀进程、停止 Docker、执行 `down -v` 或清卷。
+3. 等待进程树退出、锁释放，复查容器 ID、health、日志与 `devpulse-upgrade.sh check`。构建（默认 1800 秒）或拉取（300 秒）超时会自动中止本次尝试，保留原容器、已更新的源码及 `incomplete` 标记。原容器若已因冷备停机，仍需按原配置恢复服务。确认原因排除后只重试一次。
+4. 若已进入切换（默认 120 秒）或健康检查（默认 60 次），先查看 `docker compose logs --tail=100 devpulse-hub` 和迁移结果。此时不能假设旧容器仍在。脚本会提示恢复，避免自动降级已迁移的数据库。按第 7.4 节保留故障卷、恢复冷备并切回旧镜像。
+
+### 依赖网络与离线重试
+
+在实际构建网络检查 DNS、代理、证书和到 `https://index.crates.io/config.json`、`static.crates.io` 的访问。宿主机能访问不代表 BuildKit 能访问。默认使用稀疏索引，Cargo HTTP 超时 30 秒、网络重试 3 次。按需在 `/etc/devpulse-upgrade.conf` 调整 `CARGO_HTTP_TIMEOUT`、`CARGO_NET_RETRY`、`BUILD_TIMEOUT`、`HEARTBEAT` 和 `SWITCH_TIMEOUT`（时间单位为秒）。
+
+新 Dockerfile 首次联网构建会在同一 BuildKit builder 缓存 registry 和 Git 依赖。缓存齐全时可设置 `CARGO_NET_OFFLINE=true` 跳过 Cargo 联网。换 builder、清缓存或锁文件引入新包后可能缺包，改回 `false` 联网补齐。该选项不覆盖基础镜像、Dockerfile 前端或 apt 下载。
+
+### 可选的 GHCR 预构建（Linux amd64）
+
+适合服务器编译慢、能访问 GitHub 和 GHCR 的部署。仍需拉取 Git 提交以更新 Compose 配置。ARM64 服务器暂用源码构建。
+
+1. 在目标仓库的 Actions 手动运行 main 上的 **Hub image**，或设置仓库变量 `PUBLISH_HUB_IMAGE=true` 为每次 main 推送构建。需允许工作流写入 Packages。工作流启动临时容器验证 health 和完整提交后才推送 `ghcr.io/<小写组织>/<小写仓库名>-hub:sha-<完整提交>`。旧提交不会自动补发。
+2. 确认目标提交已发布且部署账号可以拉取。私有包用部署账号单独执行 `docker login ghcr.io`，只授予读取权限，凭据不要写入升级配置。仅使用可信仓库，revision 标签用于版本核对，不能证明发布者身份。
+3. 在升级配置加入 `IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`（按实际仓库替换），可调 `PULL_TIMEOUT=300`。脚本核对 Compose 解析结果和镜像 revision 后才切换，启动后再核对 health。发布尚未完成、权限不足或提交不符时停止，不会自动编译。要恢复本地构建，删除该配置行。手动重建时也要显式传入同一完整 `DEVPULSE_HUB_IMAGE` 并使用 `--no-build --pull never`，避免误用本地镜像。
 
 ## 6. 常见问题
 
