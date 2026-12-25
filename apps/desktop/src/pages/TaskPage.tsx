@@ -394,7 +394,15 @@ export function TaskPage({ taskId }: { taskId: string }) {
             ))}
             {deviceId === session.exec_device && !running && lastTurn && ["completed", "failed", "interrupted"].includes(lastTurn.status) &&
               <SessionSummary key={task.id + lastTurn.id} detail={detail} tick={live.diffTick} />}
-            {!foreign && detail.turns.length === 0 && <div className="empty"><span className="shimmer">准备工作区…</span></div>}
+            {!foreign && detail.turns.length === 0 && (
+              <LiveStatusCard
+                taskId={task.id}
+                agentName={agentDisplayName(session.engine, agents)}
+                startedAt={live.progress?.startedAt ?? task.created_at}
+                live={live}
+                onCancel={() => api.interrupt(task.id).catch(toastError)}
+              />
+            )}
           </div>
         </div>
         {!foreign && <Composer taskId={task.id} sessionEngine={session.engine} fork={detail.fork} running={running} inAnalysisPhase={inAnalysisPhase} switchReq={switchReq} />}
@@ -453,9 +461,121 @@ function Bubble({ text }: { text: string }) {
   );
 }
 
-function Working({ since, label }: { since: number | null; label?: string }) {
+const STALL_THRESHOLD_MS = 25_000;
+
+const STAGE_LABEL: Record<string, string> = {
+  workspace: "准备工作区",
+  agent_boot: "启动 Agent",
+  context: "装载上下文",
+  turn_start: "发送请求",
+  streaming: "生成输出",
+  tool: "执行工具",
+  stopping: "正在终止",
+};
+
+export function LiveStatusCard({
+  taskId,
+  agentName,
+  startedAt,
+  live,
+  usage,
+  planStep,
+  retryPrompt,
+  onCancel,
+  onRetry,
+  stallThresholdMs = STALL_THRESHOLD_MS,
+}: {
+  taskId: string;
+  agentName: string;
+  startedAt: number | null;
+  live: ReturnType<typeof liveOf>;
+  usage?: TurnUsage;
+  planStep?: string;
+  retryPrompt?: string;
+  onCancel?: () => void | Promise<void>;
+  onRetry?: () => void | Promise<void>;
+  stallThresholdMs?: number;
+}) {
   const now = useNow(true);
-  return <div className="working"><span className="run-dots"><i /><i /><i /></span><span className="shimmer">{label ?? "正在工作"}</span>{since && <time>· {clock(now - since)}</time>}</div>;
+  const [acting, setActing] = useState<"retry" | "cancel" | null>(null);
+  const progress = live.progress;
+  const effectiveStarted = startedAt ?? progress?.startedAt ?? now;
+  const elapsedMs = Math.max(0, now - effectiveStarted);
+  const lastActivity = progress?.lastActivityAt ?? effectiveStarted;
+  const idleMs = Math.max(0, now - lastActivity);
+  const stalled = idleMs >= stallThresholdMs && progress?.stage !== "stopping";
+
+  const activeModel = progress?.model || usage?.model || null;
+  const activeEffort = progress?.effort || usage?.effort || null;
+  const activeStage = progress?.stage ?? "streaming";
+  const activeLabel = planStep || progress?.label || (activeStage === "workspace" ? "正在准备工作区…" : "正在工作…");
+  const steps = progress?.steps ?? [];
+
+  const handleCancel = async () => {
+    if (!onCancel || acting) return;
+    setActing("cancel");
+    try {
+      await onCancel();
+    } finally {
+      setActing(null);
+    }
+  };
+
+  const handleRetry = async () => {
+    if (!onRetry || acting) return;
+    setActing("retry");
+    try {
+      await onRetry();
+    } finally {
+      setActing(null);
+    }
+  };
+
+  return (
+    <div className={"live-status-card" + (stalled ? " stalled" : "")} data-task-id={taskId} role="status">
+      <div className="working" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
+          <span className="run-dots"><i /><i /><i /></span>
+          <span className="shimmer">{activeLabel}</span>
+          <span className="pill">{agentName}</span>
+          {activeModel && <span className="pill">{activeModel}</span>}
+          {activeEffort && <span className="pill">{activeEffort}</span>}
+          <time className="muted small">已用时 {clock(elapsedMs)}</time>
+        </div>
+      </div>
+      {steps.length > 0 && (
+        <div className="row-flex small muted" style={{ flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+          {steps.map((s, idx) => {
+            const isCurrent = idx === steps.length - 1;
+            return (
+              <span key={`${s.stage}-${idx}`} className={"pill" + (isCurrent ? " team-st-ok" : "")}>
+                {isCurrent ? "● " : "✓ "}
+                {STAGE_LABEL[s.stage] ?? s.stage}
+              </span>
+            );
+          })}
+        </div>
+      )}
+      {stalled && (
+        <div className="banner warn small" role="alert" style={{ marginTop: 8 }}>
+          <Icon name="clock" size={14} />
+          <span className="banner-t">
+            <b>当前步骤长时间无响应</b>：停留在「{activeLabel}」（已等待 {Math.floor(idleMs / 1000)} 秒未收到新输出）。
+          </span>
+          {onRetry && retryPrompt && (
+            <button type="button" className="btn small primary" disabled={acting !== null} onClick={handleRetry}>
+              {acting === "retry" ? "重试中…" : "重试"}
+            </button>
+          )}
+          {onCancel && (
+            <button type="button" className="btn small danger" disabled={acting !== null} onClick={handleCancel}>
+              {acting === "cancel" ? "终止中…" : "取消"}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function MoreMenu({ detail, foreign, running, onCompact }: { detail: TaskDetail; foreign: boolean; running: boolean; onCompact: () => void }) {
@@ -706,7 +826,31 @@ function TurnView({
             <div key={id} className="think muted">{d.text}</div>
           ) : null,
         )}
-      {isLive && <Working since={turn.started_at} label={live.plan?.plan?.find((x: any) => x.status === "inProgress")?.step} />}
+      {isLive && (
+        <LiveStatusCard
+          taskId={taskId}
+          agentName={agentDisplayName(agentId, getState().agents)}
+          startedAt={turn.started_at}
+          live={live}
+          usage={usage}
+          planStep={live.plan?.plan?.find((x: any) => x.status === "inProgress")?.step}
+          retryPrompt={turn.prompt}
+          onCancel={() => api.interrupt(taskId).catch(toastError)}
+          onRetry={async () => {
+            try {
+              await api.interrupt(taskId);
+              await new Promise((r) => setTimeout(r, 300));
+              await api.dispatch(taskId, turn.prompt, "follow_up", [], {
+                model: live.progress?.model ?? usage?.model ?? null,
+                effort: live.progress?.effort ?? usage?.effort ?? null,
+              });
+              toast("已重新发送本回合", undefined, "info");
+            } catch (e) {
+              toastError(e, "重试失败");
+            }
+          }}
+        />
+      )}
       <div className={"turn-foot " + turn.status}>
         {turn.status === "completed" && <><Icon name="check" size={12} />完成{dur !== null && ` · ${fmtDur(dur)}`}</>}
         {turn.status === "failed" && <><Icon name="x" size={12} />本回合失败</>}
@@ -1133,6 +1277,7 @@ function Composer({ taskId, sessionEngine, fork, running, inAnalysisPhase, switc
   const [busy, setBusy] = useState(false);
   const [keepReadOnly, setKeepReadOnly] = useState(inAnalysisPhase);
   const agents = useStore((s) => s.agents);
+  const live = useStore((s) => liveOf(s, taskId));
   const [agentId, setAgentId] = useState<string>(sessionEngine);
   // 分叉会话沿用来源会话的模型，改动只记在本任务；换 Agent 后用该 Agent 自己的选择
   const inherited = fork?.model && fork.source_engine === agentId ? { model: fork.model, effort: fork.effort, custom: true } : undefined;
@@ -1225,7 +1370,18 @@ function Composer({ taskId, sessionEngine, fork, running, inAnalysisPhase, switc
         <div className="cmp-bar">
           <div className="bar-start">
             <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
-            {running && <span className="as-text"><AgentMark engine={sessionEngine} />{agentDisplayName(sessionEngine, agents)}{agentId === sessionEngine && modelChoice.model && <small>· {modelChoice.model}</small>}</span>}
+            {running && (
+              <span className="as-text">
+                <AgentMark engine={sessionEngine} />
+                {agentDisplayName(sessionEngine, agents)}
+                {(live.progress?.model || (agentId === sessionEngine && modelChoice.model)) && (
+                  <small>
+                    · {live.progress?.model || modelChoice.model}
+                    {(live.progress?.effort || modelChoice.effort) ? ` (${live.progress?.effort || modelChoice.effort})` : ""}
+                  </small>
+                )}
+              </span>
+            )}
             {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
             {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
             {!running && inAnalysisPhase && (

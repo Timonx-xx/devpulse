@@ -54,6 +54,17 @@ pub enum EngineEvent {
     ItemAppended { task_id: String, item: TurnItem },
     /// 作业登记、转入后台或结束；输出按需查询。
     JobUpdated { task_id: String, job: TaskJob },
+    /// 任务准备与执行实时分步进度（工作区/启动Agent/上下文/回合启动/流式输出），并上报实际生效模型与推理强度。
+    TaskProgress {
+        task_id: String,
+        stage: String,
+        label: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        started_at: i64,
+    },
     /// 进行中条目（如正在执行的命令），完成后由 `ItemAppended` 取代。
     ItemLive { task_id: String, turn_id: String, item: Value },
     Delta { task_id: String, turn_id: String, item_id: String, kind: String, delta: String },
@@ -1540,6 +1551,8 @@ impl Engine {
             let _ = lock(&self.store).rename_task(&task_id, &auto_title(&first.text), TitleSource::Auto);
         }
         let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
+        self.emit_task(&task_id);
+        self.emit_progress(&task_id, "workspace", "正在准备工作区与分支…", first.model.as_deref(), first.effort.as_deref());
         if let Err(e) = self.prepare_workspace(&detail.task, &session, input.base_ref.as_deref()) {
             let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
             self.emit_task(&task_id);
@@ -1548,6 +1561,24 @@ impl Engine {
         self.emit_task(&task_id);
         self.dispatch(&task_id, DispatchInput { intent: Some("start".into()), ..first }).await?;
         Ok(lock(&self.store).task_detail(&task_id)?)
+    }
+
+    fn emit_progress(
+        &self,
+        task_id: &str,
+        stage: &str,
+        label: impl Into<String>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        self.emit(EngineEvent::TaskProgress {
+            task_id: task_id.to_string(),
+            stage: stage.to_string(),
+            label: label.into(),
+            model: model.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            effort: effort.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            started_at: devpulse_core::ids::now_ms(),
+        });
     }
 
     pub(crate) fn prepare_workspace(&self, task: &Task, session: &Session, base_ref: Option<&str>) -> Result<()> {
@@ -2288,6 +2319,13 @@ impl Engine {
             Some(m) => Some(m),
             None => self.settings_for_agent(agent_cfg).await.model,
         };
+        self.emit_progress(
+            task_id,
+            "agent_boot",
+            format!("正在启动或连接 {} 线程…", agent_cfg.name),
+            model_hint.as_deref(),
+            input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+        );
         let tid = self
             .ensure_thread(session, agent_cfg, model_hint.as_deref(), fresh, read_only)
             .await?;
@@ -2367,6 +2405,13 @@ impl Engine {
         let kb_plan = if task.scratch {
             None
         } else {
+            self.emit_progress(
+                task_id,
+                "context",
+                "正在装载项目知识库与上下文…",
+                model.as_deref().or(model_hint.as_deref()),
+                effort.as_deref(),
+            );
             self.build_knowledge_plan(
                 task,
                 session,
@@ -2444,6 +2489,13 @@ impl Engine {
             params["effort"] = json!(e);
         }
         let server = self.server().await?;
+        self.emit_progress(
+            task_id,
+            "turn_start",
+            format!("正在等待 {} 开始响应…", agent_cfg.name),
+            model.as_deref().or(model_hint.as_deref()),
+            effort.as_deref(),
+        );
         let res = server.request("turn/start", params).await;
         match res {
             Ok(r) => {
@@ -2453,6 +2505,13 @@ impl Engine {
                 if let Some(ref plan) = kb_plan {
                     self.record_knowledge_plan(task_id, Some(&tid), &turn.id, plan);
                 }
+                self.emit_progress(
+                    task_id,
+                    "streaming",
+                    format!("{} 已接手，等待输出流…", agent_cfg.name),
+                    model.as_deref().or(model_hint.as_deref()),
+                    effort.as_deref(),
+                );
                 Ok(lock(&self.store).get_turn(&turn.id)?)
             }
             Err(e) => {
@@ -2493,6 +2552,13 @@ impl Engine {
             .ok_or_else(|| EngineError::Invalid(format!("未找到 {} 可执行文件，请在「设置 → Agent」检查路径或安装该 CLI", agent_cfg.name)))?;
 
         let files = self.collect_attachments(&task_id, input.attachments.clone()).await?;
+        self.emit_progress(
+            &task_id,
+            "agent_boot",
+            format!("正在启动 {} (ACP) 会话…", agent_cfg.name),
+            input.model.as_deref().or(agent_cfg.default_model.as_deref()),
+            input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+        );
         let handle = self.ensure_acp_session(task, session, agent_cfg, &bin, Path::new(&cwd), fresh).await?;
 
         let desired_model = input
@@ -2609,6 +2675,13 @@ impl Engine {
         let kb_plan = if task.scratch {
             None
         } else {
+            self.emit_progress(
+                &task_id,
+                "context",
+                "正在装载项目知识库与上下文…",
+                effective_model_hint.as_deref(),
+                input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+            );
             self.build_knowledge_plan(
                 task,
                 session,
@@ -2696,6 +2769,13 @@ impl Engine {
         let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.clone(), turn: turn.clone() });
+        self.emit_progress(
+            &task_id,
+            "streaming",
+            format!("{} 已接手，等待输出流…", agent_cfg.name),
+            effective_model.as_deref(),
+            input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+        );
         self.emit_task(&task_id);
 
         let engine = self.clone();
@@ -3459,6 +3539,13 @@ impl Engine {
         let kb_plan = if task.scratch {
             None
         } else {
+            self.emit_progress(
+                &task_id,
+                "context",
+                "正在装载项目知识库与上下文…",
+                stream_model_hint.as_deref(),
+                input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+            );
             self.build_knowledge_plan(
                 task,
                 session,
@@ -3600,6 +3687,13 @@ impl Engine {
         if let Some(ref e) = effort {
             lock(&self.rt).session_efforts.insert(session.id.clone(), e.clone());
         }
+        self.emit_progress(
+            &task_id,
+            "agent_boot",
+            format!("正在启动 {} 进程并等待输出流…", agent_cfg.name),
+            model.as_deref(),
+            effort.as_deref(),
+        );
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
         // TS-02：仅首轮/新上下文注入稳定系统提示（不含只读禁令），绝不在后续续接时反复变更系统提示
         let system_append = if session.engine_thread_id.is_none() || fresh {
@@ -3755,6 +3849,13 @@ impl Engine {
         let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.clone(), turn: turn.clone() });
+        self.emit_progress(
+            &task_id,
+            "streaming",
+            format!("{} 已接手，等待输出流…", agent_cfg.name),
+            effective_model.as_deref(),
+            input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+        );
         self.emit_task(&task_id);
 
         let engine = self.clone();

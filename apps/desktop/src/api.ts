@@ -1715,6 +1715,15 @@ export type EngineEvent =
   | { type: "usage_updated"; task_id: string; usage: TurnUsage }
   | { type: "item_appended"; task_id: string; item: TurnItem }
   | { type: "job_updated"; task_id: string; job: TaskJob }
+  | {
+      type: "task_progress";
+      task_id: string;
+      stage: string;
+      label: string;
+      model?: string | null;
+      effort?: string | null;
+      started_at: number;
+    }
   | { type: "item_live"; task_id: string; turn_id: string; item: any }
   | { type: "delta"; task_id: string; turn_id: string; item_id: string; kind: string; delta: string }
   | { type: "plan_updated"; task_id: string; turn_id: string; plan: any }

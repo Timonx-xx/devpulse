@@ -22,12 +22,23 @@ export type View =
   | { kind: "team"; connect?: boolean; storeItem?: string; at?: number }
   | { kind: "settings"; pane?: string };
 
+export interface LiveProgress {
+  stage: string;
+  label: string;
+  model?: string | null;
+  effort?: string | null;
+  startedAt: number;
+  lastActivityAt: number;
+  steps: { stage: string; label: string; at: number }[];
+}
+
 export interface Live {
   /** item_id → 流式文本 */
   deltas: Record<string, { kind: string; text: string; turnId: string }>;
   /** 进行中条目 */
   running: Record<string, any>;
   plan: any | null;
+  progress: LiveProgress | null;
   diffTick: number;
 }
 
@@ -201,7 +212,7 @@ export function mergeJobs(cur: TaskJob[], next: TaskJob[]): TaskJob[] {
 }
 
 function emptyLive(): Live {
-  return { deltas: {}, running: {}, plan: null, diffTick: 0 };
+  return { deltas: {}, running: {}, plan: null, progress: null, diffTick: 0 };
 }
 
 function upsertTask(list: Task[], t: Task): Task[] {
@@ -595,6 +606,9 @@ export const actions = {
     switch (e.type) {
       case "task_updated":
         refreshBriefs();
+        if (e.task.status === "done" || e.task.status === "stopped") {
+          patchLive(e.task.id, (l) => (l.progress ? { ...l, progress: null } : l));
+        }
         set((s) => {
           const d = s.details[e.task.id];
           return { tasks: upsertTask(s.tasks, e.task), details: d ? { ...s.details, [e.task.id]: { ...d, task: e.task } } : s.details };
@@ -629,8 +643,33 @@ export const actions = {
         });
         refreshBriefs();
         if (e.turn.ended_at) {
-          patchLive(e.task_id, (l) => ({ ...l, deltas: {}, running: {}, plan: null, diffTick: l.diffTick + 1 }));
+          patchLive(e.task_id, (l) => ({ ...l, deltas: {}, running: {}, plan: null, progress: null, diffTick: l.diffTick + 1 }));
         }
+        break;
+      case "task_progress":
+        patchLive(e.task_id, (l) => {
+          const now = Date.now();
+          const at = e.started_at || now;
+          const prev = l.progress;
+          const prevSteps = prev?.steps ?? [];
+          const lastStep = prevSteps[prevSteps.length - 1];
+          const steps =
+            lastStep && lastStep.stage === e.stage
+              ? [...prevSteps.slice(0, -1), { stage: e.stage, label: e.label, at }]
+              : [...prevSteps, { stage: e.stage, label: e.label, at }].slice(-8);
+          return {
+            ...l,
+            progress: {
+              stage: e.stage,
+              label: e.label,
+              model: e.model ?? prev?.model ?? null,
+              effort: e.effort ?? prev?.effort ?? null,
+              startedAt: prev?.startedAt ?? at,
+              lastActivityAt: now,
+              steps,
+            },
+          };
+        });
         break;
       case "usage_updated":
         patchDetail(e.task_id, (d) => ({ ...d, usage: [...d.usage.filter((u) => u.turn_id !== e.usage.turn_id), e.usage] }));
@@ -641,12 +680,14 @@ export const actions = {
         patchDetail(e.task_id, (d) => (d.items.some((x) => x.id === e.item.id) ? d : { ...d, items: [...d.items, e.item] }));
         patchLive(e.task_id, (l) => {
           const eid = e.item.payload?.id;
-          if (!eid) return l;
+          const now = Date.now();
+          const progress = l.progress ? { ...l.progress, lastActivityAt: now } : l.progress;
+          if (!eid) return progress === l.progress ? l : { ...l, progress };
           const deltas = { ...l.deltas };
           const running = { ...l.running };
           delete deltas[eid];
           delete running[eid];
-          return { ...l, deltas, running };
+          return { ...l, deltas, running, progress };
         });
         if (e.item.kind === "approval_request") {
           set((s) => ({ pendingApprovals: new Set([...s.pendingApprovals, e.item.payload.approvalId]) }));
@@ -664,16 +705,41 @@ export const actions = {
         set((s) => ({ jobs: { ...s.jobs, [e.task_id]: mergeJobs(s.jobs[e.task_id] ?? [], [e.job]) } }));
         break;
       case "item_live":
-        patchLive(e.task_id, (l) => ({ ...l, running: { ...l.running, [e.item.id]: e.item } }));
+        patchLive(e.task_id, (l) => {
+          const now = Date.now();
+          const label =
+            e.item?.type === "commandExecution"
+              ? "正在执行命令…"
+              : e.item?.type === "fileChange"
+                ? "正在修改文件…"
+                : "正在调用工具…";
+          const progress = l.progress
+            ? { ...l.progress, stage: "tool", label, lastActivityAt: now }
+            : { stage: "tool", label, startedAt: now, lastActivityAt: now, steps: [{ stage: "tool", label, at: now }] };
+          return { ...l, running: { ...l.running, [e.item.id]: e.item }, progress };
+        });
         break;
       case "delta":
         patchLive(e.task_id, (l) => {
+          const now = Date.now();
           const cur = l.deltas[e.item_id];
-          return { ...l, deltas: { ...l.deltas, [e.item_id]: { kind: e.kind, turnId: e.turn_id, text: (cur?.text ?? "") + e.delta } } };
+          const label = e.kind === "reasoning" ? "正在思考推理…" : "正在输出回复…";
+          const progress = l.progress
+            ? { ...l.progress, stage: "streaming", label, lastActivityAt: now }
+            : { stage: "streaming", label, startedAt: now, lastActivityAt: now, steps: [{ stage: "streaming", label, at: now }] };
+          return {
+            ...l,
+            deltas: { ...l.deltas, [e.item_id]: { kind: e.kind, turnId: e.turn_id, text: (cur?.text ?? "") + e.delta } },
+            progress,
+          };
         });
         break;
       case "plan_updated":
-        patchLive(e.task_id, (l) => ({ ...l, plan: e.plan }));
+        patchLive(e.task_id, (l) => ({
+          ...l,
+          plan: e.plan,
+          progress: l.progress ? { ...l.progress, lastActivityAt: Date.now() } : l.progress,
+        }));
         break;
       case "diff_updated":
         patchLive(e.task_id, (l) => ({ ...l, diffTick: l.diffTick + 1 }));
