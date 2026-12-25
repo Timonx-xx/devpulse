@@ -22,6 +22,9 @@ export const sizeText = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? 
 
 /** 一个版本的完整内容。 */
 export interface StorePack { manifest: StoreManifest; files: StoreFile[] }
+/** 从本机导入、待填写的一条；`path` 只在本机界面显示。 */
+export interface ImportItem { kind: string; name: string; summary: string; agents: string[]; files: StoreFile[]; path: string }
+export const slugOf = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
 export type FileState = "added" | "changed" | "removed" | "same";
 export interface FileChange { path: string; state: FileState; script: boolean; size: number; before?: string; after?: string }
 

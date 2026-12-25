@@ -1339,6 +1339,21 @@ impl Engine {
             .map_err(EngineError::Invalid)
     }
 
+    /// 共享中心可导入的本机规则与技能；`project_id` 为空时只扫描用户目录。
+    pub fn store_local_items(&self, project_id: Option<&str>) -> Vec<agents::store_import::LocalItem> {
+        let project_id = project_id.map(str::trim).filter(|s| !s.is_empty());
+        let root = project_id
+            .and_then(|pid| lock(&self.store).get_project(pid).ok())
+            .and_then(|p| p.local_path)
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let parsed: Vec<_> = agents::store_import::AGENTS
+            .iter()
+            .map(|id| (*id, self.agent_profile_context(id, project_id, root.as_deref(), false)))
+            .collect();
+        agents::store_import::list(&parsed, root.as_deref(), agents::mcp_merge::home_dir().as_deref())
+    }
+
     pub fn agents_save(&self, cfg: AgentConfig) -> Result<Vec<AgentConfig>> {
         let id = cfg.id.trim().to_lowercase();
         let list = agents::upsert_config(&mut lock(&self.store), cfg).map_err(EngineError::Invalid)?;

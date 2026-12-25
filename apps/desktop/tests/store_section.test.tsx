@@ -194,6 +194,40 @@ test("发新版本时预览列出每个文件的变化，并默认显示与最�
   expect(document.querySelector(".store-body .out")!.textContent).toBe("用英文写");
 });
 
+test("从本机导入：勾选多项后逐条上架，本机路径不上传；超限项不可选", async () => {
+  const row = { kind: "rule" as const, agents: ["claude"], source: "user" as const, description: "", bytes: 9, blocked: null };
+  vi.spyOn(api, "listProjects").mockResolvedValue([]);
+  vi.spyOn(api, "storeLocalList").mockResolvedValue([
+    { ...row, name: "commit", path: "~/.claude/rules/commit.md", raw_path: "/本机/commit.md" },
+    { ...row, name: "", path: "~/.claude/CLAUDE.md", raw_path: "/本机/CLAUDE.md" },
+    { ...row, name: "big", path: "~/.claude/rules/big.md", raw_path: "/本机/big.md", blocked: "超过 64 KiB" },
+  ]);
+  const read = vi.spyOn(api, "storeLocalRead").mockResolvedValue({ name: "", files: [{ path: "RULE.md", content: encodeText("本机规则") }] });
+  vi.spyOn(api, "storeCheck").mockResolvedValue({ manifest, report: { findings: [], warning_digest: null } });
+  await mount();
+  await click("上架");
+  await click("从本机导入");
+  const boxes = () => [...document.querySelectorAll<HTMLInputElement>(".store-local input")];
+  expect(boxes().map((b) => b.disabled)).toEqual([false, false, true]);
+  await act(async () => { boxes()[0].click(); });
+  await act(async () => { boxes()[1].click(); });
+  await click("导入所选");
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(document.querySelector(".dialog")!.textContent).toContain("第 1 / 2 项");
+  expect(document.querySelector<HTMLInputElement>(".dialog input")!.value).toBe("commit");
+  expect(document.querySelector<HTMLTextAreaElement>(".dialog textarea")!.value).toBe("本机规则");
+  await click("请选择范围");
+  await click("通用");
+  await click("预览");
+  await click("确认发布");
+  const sent = hub().mock.calls.find(([m]) => m === "POST")![2];
+  expect(sent).toMatchObject({ name: "commit", agents: ["claude"] });
+  expect(JSON.stringify(sent)).not.toContain("本机/");
+  // 第二项：固定文件名不预填名称，可跳过
+  expect(document.querySelector(".dialog")!.textContent).toContain("第 2 / 2 项");
+  expect(document.querySelector<HTMLInputElement>(".dialog input")!.value).toBe("");
+});
+
 test("缺少必填项时说明还差什么", async () => {
   await mount();
   await click("上架");

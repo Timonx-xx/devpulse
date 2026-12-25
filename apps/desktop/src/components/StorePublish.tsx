@@ -2,7 +2,7 @@ import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, errText, type HubProject, type StoreFile, type StoreInspection, type StoreItem } from "../api";
 import { toast } from "../store";
-import { AGENTS, KIND, agentNames, decodeText, encodeText, type StorePack } from "../storePkg";
+import { AGENTS, KIND, agentNames, decodeText, encodeText, slugOf, type ImportItem, type StorePack } from "../storePkg";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Select } from "./Select";
@@ -11,28 +11,31 @@ import { StoreFiles } from "./StoreFiles";
 import { ScanResult, isBlocked } from "./StoreScanResult";
 
 /** `base` 为预览时对比的内容：发新版本时是最新版，另存时是来源版本。 */
-export type Draft = { mode: "new" } | { mode: "version" | "fork"; item: StoreItem; pack: StorePack; base: StorePack };
+export type Draft = { mode: "new" } | { mode: "import"; items: ImportItem[]; total: number } | { mode: "version" | "fork"; item: StoreItem; pack: StorePack; base: StorePack };
 
 type PublishInput = { agents: string[]; files: StoreFile[] } & (
   { changelog: string } |
   { name: string; summary: string; kind: string; project_id: string | null; slug: string | null; forked_from: string | null }
 );
 
-export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
-  spaceId: string; projects: HubProject[]; draft: Draft; onClose: () => void; onDone: (id: string) => void;
+export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImport }: {
+  spaceId: string; projects: HubProject[]; draft: Draft; onClose: () => void; onDone: (id: string | null) => void; onImport: () => void;
 }) {
-  const from = draft.mode === "new" ? null : draft;
+  const from = draft.mode === "version" || draft.mode === "fork" ? draft : null;
+  const local = draft.mode === "import" ? draft.items[0] : null;
+  const rest = draft.mode === "import" ? draft.items.length - 1 : 0;
   const update = draft.mode === "version";
-  const [kind, setKind] = useState<string>(from?.item.kind ?? "rule");
-  const [name, setName] = useState(from?.item.name ?? "");
-  const [summary, setSummary] = useState(from?.item.summary ?? "");
-  const [agents, setAgents] = useState<string[]>(from?.pack.manifest.agents ?? AGENTS.map(([id]) => id));
+  const [kind, setKind] = useState<string>(from?.item.kind ?? local?.kind ?? "rule");
+  const [name, setName] = useState(from?.item.name ?? local?.name.slice(0, 64) ?? "");
+  const [summary, setSummary] = useState(from?.item.summary ?? local?.summary.slice(0, 200) ?? "");
+  const [agents, setAgents] = useState<string[]>(from?.pack.manifest.agents ?? local?.agents ?? AGENTS.map(([id]) => id));
   // 首次上架不预选范围：公开后收不回
   const [scope, setScope] = useState("");
-  const [slug, setSlug] = useState(from?.item.kind === "skill" ? from.item.slug : "");
+  const [slug, setSlug] = useState(from?.item.kind === "skill" ? from.item.slug : local ? slugOf(local.name) : "");
   const [changelog, setChangelog] = useState("");
-  const [body, setBody] = useState(from?.item.kind === "rule" ? decodeText(from.pack.files[0]?.content ?? "") ?? "" : "");
-  const [skill, setSkill] = useState<StoreFile[]>(from?.item.kind === "skill" ? from.pack.files : []);
+  const seed = from?.pack.files ?? local?.files ?? [];
+  const [body, setBody] = useState(kind === "rule" ? decodeText(seed[0]?.content ?? "") ?? "" : "");
+  const [skill, setSkill] = useState<StoreFile[]>(kind === "skill" ? seed : []);
   const [mcp, setMcp] = useState(() => initialMcp(from?.item.kind === "mcp" ? from.pack.files[0]?.content : undefined));
   const [preview, setPreview] = useState<(StoreInspection & { input: PublishInput }) | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -65,7 +68,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
     setSkill(got.files);
     if (!update) {
       if (!name) setName(got.name);
-      if (!slug) setSlug(got.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64));
+      if (!slug) setSlug(slugOf(got.name));
     }
   });
   const check = () => run(async () => {
@@ -99,7 +102,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
       onDone(r.item.id);
     });
   };
-  const title = update ? `发布新版本 · ${from!.item.name}` : draft.mode === "fork" ? `另存为新条目 · 来自 ${from!.item.author_name}` : "上架到共享中心";
+  const title = update ? `发布新版本 · ${from!.item.name}` : draft.mode === "fork" ? `另存为新条目 · 来自 ${from!.item.author_name}` : draft.mode === "import" && draft.total > 1 ? `上架到共享中心 · 第 ${draft.total - rest} / ${draft.total} 项` : "上架到共享中心";
   const visibility = preview && "project_id" in preview.input ? preview.input.project_id : null;
   const scopeText = visibility ? `仅「${mine.find((p) => p.id === visibility)?.name}」成员可见` : "全团队可见";
   return (
@@ -111,7 +114,8 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
     ) : (
       <>
         {lacking.length > 0 && <span className="muted small store-lack">还需填写：{lacking.join("、")}</span>}
-        <button className="btn" disabled={busy} onClick={onClose}>取消</button>
+        <button className="btn" disabled={busy} onClick={onClose}>{rest ? "全部取消" : "取消"}</button>
+        {rest > 0 && <button className="btn" disabled={busy} onClick={() => onDone(null)}>跳过此项</button>}
         <button className="btn primary" disabled={!!lacking.length || busy} onClick={check}>{busy ? "处理中…" : "预览"}</button>
       </>
     )}>
@@ -146,7 +150,14 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone }: {
       ) : (
         <div className="store-form" inert={busy}>
           <div>
-            {!from && (
+            {draft.mode === "new" && (
+              <div className="store-src">
+                <button type="button" className="btn small" onClick={onImport}><Icon name="folder" size={14} />从本机导入…</button>
+                <span className="muted small">或在下面手动填写</span>
+              </div>
+            )}
+            {local && <p className="muted small">导入自 {local.path}，路径不会上传。可以修改后再发布，本机文件不变。</p>}
+            {draft.mode === "new" && (
               <div className="seg" role="group" aria-label="类型">
                 {["rule", "skill", "mcp"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{KIND[k]}</button>)}
               </div>

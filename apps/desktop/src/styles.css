@@ -1931,6 +1931,9 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .store-form { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 0 24px; } .store-form > div > .field:first-child { margin-top: 0; }
 .store-lack { flex: 1; align-self: center; }
 .store-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; } .store-facts dt { color: var(--l3); } .store-facts dd { margin: 0; overflow-wrap: anywhere; }
+.store-src { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.store-local { margin: 12px 0 0; padding: 0; border: 0; } .store-local legend { padding: 0; font-size: 12.5px; font-weight: 600; } .store-local label { display: flex; align-items: flex-start; gap: 10px; padding: 7px 8px; border-radius: var(--r-sm); } .store-local label:hover { background: var(--fill); } .store-local input { margin-top: 3px; }
+.store-local b, .store-local small { display: block; overflow-wrap: anywhere; } .store-local b { font-weight: 500; } .store-local small { color: var(--l3); } .store-local .store-no { color: var(--warn); }
 .store-picked { max-height: 220px; margin: 0; padding: 6px 10px; overflow-y: auto; list-style: none; border-radius: var(--r-md); background: var(--fill); font-size: 12.5px; }
 .store-pack { display: grid; grid-template-columns: minmax(180px, 3fr) minmax(0, 7fr); gap: 12px; margin-top: 10px; align-items: start; }
 .store-body { min-width: 0; } .store-body-h { display: flex; align-items: center; justify-content: space-between; min-height: 28px; margin-bottom: 6px; } .store-body .out, .store-diff { max-height: 390px; margin: 0; overflow: auto; } .store-diff { border-radius: var(--r-md); background: var(--fill); }
