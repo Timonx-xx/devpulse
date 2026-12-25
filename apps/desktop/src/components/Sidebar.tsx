@@ -15,6 +15,7 @@ import { HOVER_CARD_ID, TaskHoverCard, useHoverCard } from "./TaskHoverCard";
 import { Splitter } from "./Splitter";
 import { NavLight, type NavTone } from "./Status";
 import { SideToggle } from "./Toolbar";
+import { openSearch } from "../search";
 import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 
@@ -90,14 +91,6 @@ export function Sidebar() {
   const hover = useHoverCard();
   const gone = hidden && !peek;
   useEffect(() => { if (gone) hover.hide(); }, [gone, hover.hide]);
-  useEffect(() => {
-    const onFocusSearch = () => {
-      if (hidden && !peek) layout.toggleSide();
-      setSearching(true);
-    };
-    window.addEventListener("dp-focus-task-search", onFocusSearch);
-    return () => window.removeEventListener("dp-focus-task-search", onFocusSearch);
-  }, [hidden, peek]);
   // 条目换组或删除后原节点已移除，卡片随之消失
   const hovered = hover.target?.el.isConnected ? tasks.find((t) => t.id === hover.target!.id) : undefined;
 
@@ -220,7 +213,7 @@ export function Sidebar() {
       <div className="side-drag" data-tauri-drag-region>
         <SideToggle />
         <span className="side-brand">DevPulse</span>
-        <button className={"btn icon ghost side-search" + (searching ? " on" : "")} title="筛选任务" aria-label="筛选任务" aria-expanded={searching} onClick={() => { setFilter(""); setSearching(!searching); }}><Icon name="search" /></button>
+        <button className="btn icon ghost side-search" title={`搜索（${hint("K")}）`} aria-label="搜索" onClick={() => openSearch()}><Icon name="search" /></button>
       </div>
       <div className="side-top">
         <div className="nav-list">
@@ -240,7 +233,7 @@ export function Sidebar() {
               {!mentionCount && <span className="nav-k" aria-hidden="true">{hint("4")}</span>}
             </button>
             {mentionCount > 0 && (
-              <button className="nav-todo" title={`${mentionLabel(mentions)}\n点击查看待处理列表`} aria-label={mentionLabel(mentions)} onClick={openFeishu}>
+              <button className="nav-todo" title={`${mentionLabel(mentions)}\n点击在搜索面板中逐条处理`} aria-label={mentionLabel(mentions)} onClick={() => openSearch("feishu")}>
                 <span className="dot nl-attention" aria-hidden="true" />{mentionCount > 99 ? "99+" : mentionCount}
               </button>
             )}
@@ -260,6 +253,7 @@ export function Sidebar() {
             <input autoFocus placeholder="筛选任务" aria-label="筛选任务" value={filter} onKeyDown={(e) => { if (e.key === "Escape") { setFilter(""); setSearching(false); } }} onChange={(e) => setFilter(e.target.value)} />
             {filter && <button aria-label="清空筛选" onClick={() => setFilter("")}><Icon name="x" size={12} /></button>}
           </label>}
+          <button className={"btn icon ghost side-filter-btn" + (searching ? " on" : "")} title="筛选任务" aria-label="筛选任务" aria-expanded={searching} onClick={() => { setFilter(""); setSearching(!searching); }}><Icon name="sliders" /></button>
           <button ref={groupBtnRef} className="btn icon ghost side-by" title="分组与排序" aria-label="任务分组与排序" aria-haspopup="menu" aria-expanded={groupMenuOpen} onClick={() => setGroupMenuOpen(true)}>
             <Icon name="sort" />
           </button>

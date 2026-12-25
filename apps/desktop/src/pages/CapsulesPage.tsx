@@ -1,7 +1,7 @@
 import { capsuleSource } from "../taskSource";
 import { CAPSULE_CATEGORIES, capsuleCategoryOf, categoryLabel, composeCapsuleTitle, splitCapsuleTitle, type CapsuleCategory } from "../capsuleCategory";
 import { ClaimButtons } from "../components/ClaimButtons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
@@ -36,7 +36,7 @@ export interface CapsuleDraft {
   to?: string;
 }
 
-interface LocalCapsule {
+export interface LocalCapsule {
   id: string;
   no: number;
   title: string;
@@ -51,7 +51,7 @@ interface LocalCapsule {
 
 const LOCAL_KEY = "dp.localCapsules.v1";
 const LOCAL_MAX = 50;
-const STATUS_LABEL: Record<string, string> = {
+export const STATUS_LABEL: Record<string, string> = {
   pool: "待认领",
   open: "待接收",
   accepted: "处理中",
@@ -141,7 +141,7 @@ export function startCapsuleToUser(userId: string) {
   actions.go({ kind: "capsules" });
 }
 
-function loadLocalCapsules(): LocalCapsule[] {
+export function loadLocalCapsules(): LocalCapsule[] {
   try {
     const raw = localStorage.getItem(LOCAL_KEY);
     if (!raw) return [];
@@ -270,11 +270,11 @@ export function resolvePreviewLocalProject(opts: {
   return matchLocalProject(boundScoped, remote, name) ?? matchLocalProject(boundAll, remote, name);
 }
 
-export function CapsulesPage() {
+export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLocal?: string } = {}) {
   const activeTeam = useStore(activeTeamOf);
   const spaceId = activeTeam?.space_id ?? null;
   const connected = !!activeTeam?.connected;
-  const [box, setBox] = useState<"pool" | "inbox" | "outbox" | "local">(connected ? "inbox" : "local");
+  const [box, setBox] = useState<"pool" | "inbox" | "outbox" | "local">(connected && !openLocal ? "inbox" : "local");
   const [queue, setQueue] = useState<Awaited<ReturnType<typeof api.capsuleQueue>>>([]);
   useEffect(() => {
     setQueue([]);
@@ -299,14 +299,17 @@ export function CapsulesPage() {
     pendingDraft = null;
     return d;
   });
-  const [openHubId, setOpenHubId] = useState<string | null>(null);
-  const [openLocalId, setOpenLocalId] = useState<string | null>(null);
+  const [openHubId, setOpenHubId] = useState<string | null>(openHub ?? null);
+  const [openLocalId, setOpenLocalId] = useState<string | null>(openLocal ?? null);
+  const mounted = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const tasks = useStore(scopedTasksOf);
   const projects = useStore(scopedProjectsOf);
   const deviceId = useStore((s) => s.deviceId);
 
   useEffect(() => {
+    // 首次挂载保留搜索带来的直达条目，之后切换空间才清空
+    if (!mounted.current) { mounted.current = true; return; }
     setProjectFilter("");
     setCategoryFilter("");
     setOpenHubId(null);

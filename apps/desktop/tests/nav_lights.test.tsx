@@ -5,12 +5,12 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { Task } from "../src/api";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-const { data } = vi.hoisted(() => ({ data: { tasks: [] as unknown[], briefs: [] as unknown[], mentions: 0, conflicts: [] as unknown[] } }));
+const { data } = vi.hoisted(() => ({ data: { tasks: [] as unknown[], briefs: [] as unknown[], mentions: [] as unknown[], conflicts: [] as unknown[] } }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 vi.mock("../src/api", async (orig) => {
   const known: Record<string, () => unknown> = {
-    listTasks: () => data.tasks, listProjects: () => [], listSpaces: () => [{ id: "me", kind: "local", name: "个人空间" }],
-    pendingApprovals: () => [], hubSpaces: () => [], taskBriefs: () => data.briefs, agentsList: () => [], feishuMentionCount: () => data.mentions,
+    listTasks: () => data.tasks, listProjects: () => [{ id: "p1", name: "甲项目", space_id: "me" }, { id: "p9", name: "别的空间", space_id: "team" }], listSpaces: () => [{ id: "me", kind: "local", name: "个人空间" }],
+    pendingApprovals: () => [], hubSpaces: () => [], taskBriefs: () => data.briefs, agentsList: () => [], feishuMentionSources: () => data.mentions,
     appInfo: () => ({ device_id: "d", os: "macos" }), syncStatus: () => ({ conflicts: data.conflicts, devices: {} }),
     updateCheck: () => ({ has_update: true }), checkUpdate: () => ({ has_update: true }),
   };
@@ -19,7 +19,7 @@ vi.mock("../src/api", async (orig) => {
 
 import { Sidebar } from "../src/components/Sidebar";
 import { SettingsPage } from "../src/pages/SettingsPage";
-import { actions } from "../src/store";
+import { actions, getState } from "../src/store";
 
 const task = (id: string, status: Task["status"]) => ({
   id, status, project_id: null, space_id: "me", title: id, title_source: "user", scratch: false, pinned: false,
@@ -33,7 +33,7 @@ async function mount(node: React.ReactNode) {
   root = createRoot(el);
   await act(async () => root!.render(node));
 }
-afterEach(async () => { await act(async () => root?.unmount()); el.remove(); Object.assign(data, { tasks: [], briefs: [], mentions: 0, conflicts: [] }); });
+afterEach(async () => { await act(async () => root?.unmount()); el.remove(); Object.assign(data, { tasks: [], briefs: [], mentions: [], conflicts: [] }); });
 const light = (nav: string) => {
   const btn = [...el.querySelectorAll(".nav")].find((b) => b.querySelector(".nav-l")?.textContent === nav)!;
   const l = btn.querySelector(".nav-light");
@@ -42,14 +42,34 @@ const light = (nav: string) => {
 
 test("没有待处理事项时导航不亮灯", async () => {
   await mount(<Sidebar />);
-  expect(el.querySelectorAll(".nav-light")).toHaveLength(0);
+  expect(el.querySelectorAll(".nav-light, .nav-todo")).toHaveLength(0);
 });
 
 test("飞书灯表示待处理的 @我 / 指派，概览灯按 需注意 > 运行 取一盏，均带说明", async () => {
-  data.mentions = 3;
+  data.mentions = [
+    { project_id: "p1", project_name: "甲项目", binding_id: "b1", title: "缺陷表", count: 2 },
+    { project_id: "p1", project_name: "甲项目", binding_id: "b2", title: "需求表", count: 1 },
+    { project_id: "p9", project_name: "别的空间", binding_id: "b3", title: "看不到", count: 5 },
+  ];
   data.tasks = [task("a", "active")];
   await mount(<Sidebar />);
-  expect(light("飞书文档")).toEqual(["nl-attention", "3 条飞书事项 @你 或指派给你，尚未处理"]);
+  const todo = el.querySelector<HTMLButtonElement>(".nav-todo")!;
+  expect(todo.textContent).toBe("3");
+  expect(todo.title).toContain("3 条飞书事项 @你 或指派给你，待处理\n甲项目 · 缺陷表：2 条\n甲项目 · 需求表：1 条");
+  expect(todo.title).not.toContain("看不到");
+  const nav = todo.previousElementSibling as HTMLButtonElement;
+  expect(nav.title).toContain("3 条飞书事项");
+  // 点灯进搜索面板的飞书待处理，点导航直达待处理列表
+  const opened = vi.fn();
+  window.addEventListener("dp-open-search", (e) => opened((e as CustomEvent).detail), { once: true });
+  await act(async () => todo.click());
+  expect(opened).toHaveBeenCalledWith("feishu");
+  await act(async () => nav.click());
+  expect(getState().view).toMatchObject({ kind: "feishu", projectId: "p1", mentions: true });
+  // 处理完即熄灭
+  data.mentions = [];
+  await act(async () => actions.refreshFeishuMentions());
+  expect(el.querySelector(".nav-todo")).toBeNull();
   expect(light("概览")).toEqual(["nl-running", "1 个任务运行中"]);
   data.tasks = [task("a", "active"), task("b", "attention")];
   data.briefs = [{ task_id: "b", turn_status: "waiting_input", exec_device: "d" }];

@@ -144,7 +144,7 @@ function HttpWarning({ url }: { url: string }) {
   return null;
 }
 
-export function TeamPage({ connectMode = false }: { connectMode?: boolean }) {
+export function TeamPage({ connectMode = false, storeItem }: { connectMode?: boolean; storeItem?: string }) {
   const activeTeam = useStore(activeTeamOf);
   const localSpace = useStore(localSpaceOf);
 
@@ -171,6 +171,7 @@ export function TeamPage({ connectMode = false }: { connectMode?: boolean }) {
     <TeamHome
       key={activeTeam.space_id}
       team={activeTeam}
+      storeItem={storeItem}
       onLogout={async (expired, completed, removeSpace = false) => {
         if (!expired) {
           await api.hubLogout(activeTeam.space_id, removeSpace).catch((e) => toastError(e));
@@ -658,9 +659,11 @@ function TeamMenu({
 
 function TeamHome({
   team,
+  storeItem,
   onLogout,
 }: {
   team: HubSpaceState;
+  storeItem?: string;
   onLogout: (expired?: boolean, completed?: string, removeSpace?: boolean) => void;
 }) {
   const spaceId = team.space_id;
@@ -674,7 +677,7 @@ function TeamHome({
   };
   const spaceProjects = useStore(scopedProjectsOf);
   const isAdmin = team.user?.role === "admin";
-  const [tab, setTab] = useState<TeamTab>("projects");
+  const [tab, setTab] = useState<TeamTab>(storeItem ? "store" : "projects");
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [contacts, setContacts] = useState<HubMember[]>([]);
   const myRole = contacts.find((c) => c.id === team.user?.id);
@@ -1690,7 +1693,7 @@ function TeamHome({
             </>
           )}
 
-          {tab === "store" && <StoreSection spaceId={spaceId} isAdmin={isAdmin} projects={hubProjects} />}
+          {tab === "store" && <StoreSection spaceId={spaceId} isAdmin={isAdmin} projects={hubProjects} initialItem={storeItem} />}
 
           {tab === "feishu" && (
             <div className="team-feishu-wrap">

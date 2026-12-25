@@ -18,6 +18,8 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { ModalHost } from "./components/Modals";
 import { FeedbackHost } from "./components/FeedbackDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
+import { SearchPanel } from "./components/SearchPanel";
+import { OPEN_SEARCH, type SearchSource } from "./search";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { detectIsMac, isEditableTarget } from "./shortcuts";
 
@@ -34,6 +36,13 @@ export default function App() {
   const [closeBusy, setCloseBusy] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [appOs, setAppOs] = useState<string | null>(null);
+  const [search, setSearch] = useState<{ source?: SearchSource } | null>(null);
+
+  useEffect(() => {
+    const open = (e: Event) => setSearch({ source: (e as CustomEvent<SearchSource | undefined>).detail ?? undefined });
+    window.addEventListener(OPEN_SEARCH, open);
+    return () => window.removeEventListener(OPEN_SEARCH, open);
+  }, []);
 
   useEffect(() => layout.endPeek(), [view]);
 
@@ -56,7 +65,7 @@ export default function App() {
           actions.go({ kind: "new" });
         } else if (key === "k") {
           e.preventDefault();
-          window.dispatchEvent(new CustomEvent("dp-focus-task-search"));
+          setSearch((v) => (v ? null : {}));
         } else if (key === "b") {
           e.preventDefault();
           layout.toggleSide();
@@ -215,13 +224,13 @@ export default function App() {
       page = <DocsPage key={`${view.projectId}-${view.path}`} initialProject={view.projectId} initialPath={view.path} />;
       break;
     case "capsules":
-      page = <CapsulesPage />;
+      page = <CapsulesPage key={view.at} openHub={view.hubId} openLocal={view.localId} />;
       break;
     case "feishu":
       page = <FeishuPage key={`${view.projectId}-${view.at ?? ""}`} initialProject={view.projectId} mentions={view.mentions} itemId={view.itemId} />;
       break;
     case "team":
-      page = <TeamPage key={view.connect ? "connect" : "home"} connectMode={view.connect} />;
+      page = <TeamPage key={view.connect ? "connect" : `home-${view.at ?? ""}`} connectMode={view.connect} storeItem={view.storeItem} />;
       break;
     case "settings":
       page = <SettingsPage key={view.pane} initial={view.pane} />;
@@ -250,6 +259,7 @@ export default function App() {
       {hidden && peek && <div className="peek-scrim" onMouseDown={layout.endPeek} />}
       <ModalHost />
       <FeedbackHost />
+      {search && <SearchPanel source={search.source} onClose={() => setSearch(null)} />}
       {shortcutsOpen && <ShortcutsDialog os={appOs} onClose={() => setShortcutsOpen(false)} />}
       {closePromptOpen && (
         <Dialog

@@ -57,7 +57,7 @@ async function open(tasks: Task[]) {
       await click([...document.querySelectorAll("[role^=menuitem]")].find((b) => b.textContent === label));
     },
     async filter(text: string) {
-      if (!container.querySelector(".side-filter")) await click(container.querySelector(".side-search"));
+      if (!container.querySelector(".side-filter")) await click(container.querySelector(".side-filter-btn"));
       const input = container.querySelector<HTMLInputElement>(".side-filter input")!;
       await a(async () => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);

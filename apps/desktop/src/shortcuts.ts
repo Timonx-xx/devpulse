@@ -20,7 +20,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: "全局导航",
     items: [
       { id: "new_task", label: "新建任务", desc: "跳转到新任务派发页", keys: ["Mod", "N"] },
-      { id: "search_tasks", label: "搜索 / 筛选任务", desc: "展开并聚焦左侧任务筛选框", keys: ["Mod", "K"] },
+      { id: "search_tasks", label: "全局搜索", desc: "搜索任务、胶囊、知识库、飞书待处理与共享中心", keys: ["Mod", "K"] },
       { id: "toggle_sidebar", label: "折叠 / 展开侧栏", desc: "切换左侧任务栏显示", keys: ["Mod", "B"] },
       { id: "open_settings", label: "打开设置", desc: "跳转到「设置」页面", keys: ["Mod", ","] },
       { id: "shortcuts_help", label: "快捷键清单", desc: "打开或关闭本快捷键说明弹窗", keys: ["Mod", "/"] },

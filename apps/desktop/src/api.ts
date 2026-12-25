@@ -50,7 +50,7 @@ export interface KbHealth {
   unreferenced: number;
   long_docs: { path: string; title: string; tokens: number; limit: number; bytes: number; reason: "budget" | "read" | "skipped" }[];
 }
-export interface KbHit { path: string; line: number | null; snippet: string }
+export interface KbHit { path: string; line: number | null; snippet: string; title?: string; category?: KbCategory }
 export interface KbSnapshot {
   docs: DocsState;
   entries: KbEntry[];
@@ -1717,12 +1717,12 @@ export const api = {
   getAutostart: () => invoke<AutostartState>("get_autostart"),
   setAutostart: (enabled: boolean, startMinimized = true) =>
     invoke<AutostartState>("set_autostart", { enabled, startMinimized }),
+  onboardingDone: () => invoke<boolean>("onboarding_done"),
+  onboardingComplete: () => invoke<void>("onboarding_complete"),
   getNotificationsEnabled: () => invoke<boolean>("get_notifications_enabled"),
   setNotificationsEnabled: (enabled: boolean) =>
     invoke<boolean>("set_notifications_enabled", { enabled }),
   notifyTest: () => invoke<void>("notify_test"),
-  onboardingDone: () => invoke<boolean>("onboarding_done"),
-  onboardingComplete: () => invoke<void>("onboarding_complete"),
   getCloseBehavior: () => invoke<CloseBehavior>("get_close_behavior"),
   setCloseBehavior: (behavior: CloseBehavior) => invoke<CloseBehavior>("set_close_behavior", { behavior }),
   confirmWindowClose: (action: "minimize" | "quit", remember: boolean) =>

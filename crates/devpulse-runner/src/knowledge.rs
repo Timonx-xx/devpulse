@@ -100,6 +100,9 @@ pub struct Hit {
     /// 命中行（1 起，相对整个文件）；仅标题或标签命中时为空
     pub line: Option<usize>,
     pub snippet: String,
+    pub title: String,
+    /// 与 `Entry::category` 一致，供全局搜索把规范与 SOP 排在前面
+    pub category: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -846,7 +849,7 @@ pub fn search(root: &Path, query: &str) -> Vec<Hit> {
             Some((_, i, l)) => (Some(i + 1 + e.head_lines), around(l.trim(), &terms)),
             None => (None, e.summary.clone()),
         };
-        hits.push((score, Hit { path: e.path, line, snippet }));
+        hits.push((score, Hit { path: e.path, line, snippet, title: e.title, category: e.category }));
     }
     hits.sort_by(|a, b| b.0.total_cmp(&a.0));
     hits.into_iter().take(100).map(|h| h.1).collect()
@@ -3031,7 +3034,7 @@ pub fn search_with_overlays(local_root: Option<&Path>, overlays: &[KbOverlay], q
             Some((_, i, l)) => (Some(i + 1 + e.head_lines), around(l.trim(), &terms)),
             None => (None, e.summary.clone()),
         };
-        hits.push((score, Hit { path: e.path, line, snippet }));
+        hits.push((score, Hit { path: e.path, line, snippet, title: e.title, category: e.category }));
     }
     hits.sort_by(|a, b| b.0.total_cmp(&a.0));
     hits.into_iter().take(100).map(|h| h.1).collect()
