@@ -1,12 +1,14 @@
 import { AgentSetup } from "./AgentSetup";
 import { useState } from "react";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { api, errText } from "../api";
 import {
   type HumanErrorHint,
   type PilotActionKind,
   type PilotFunnelState,
   type PilotStage,
 } from "../pilot";
-import { toast } from "../store";
+import { toast, toastError } from "../store";
 import { openFeedbackDialog } from "./FeedbackDialog";
 import { Icon } from "./Icon";
 
@@ -27,6 +29,33 @@ export function HumanErrorCard({
 }) {
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
+  const [repairing, setRepairing] = useState(false);
+  const [repairedNote, setRepairedNote] = useState<string | null>(null);
+
+  const handleRepairCodexConfig = async () => {
+    if (repairing) return;
+    setRepairing(true);
+    try {
+      const res = await api.codexConfigRepair();
+      setRepairedNote(res.message);
+      toast("Codex 配置已备份并修复", res.message, "success");
+      onAction?.("repair_codex_config");
+    } catch (e) {
+      toastError(e, "自动修复失败");
+    } finally {
+      setRepairing(false);
+    }
+  };
+
+  const handleOpenCodexConfigDir = async () => {
+    try {
+      const diag = await api.codexConfigDiagnose();
+      await openPath(diag.config_dir);
+      onAction?.("open_codex_config");
+    } catch (e) {
+      toast("无法打开配置目录", errText(e), "warn");
+    }
+  };
 
   const copyCommand = async () => {
     if (!hint.command) return;
@@ -86,6 +115,25 @@ export function HumanErrorCard({
         </div>
       )}
       <div className="pilot-err-acts">
+        {hint.action === "repair_codex_config" && (
+          <>
+            <button
+              type="button"
+              className="btn small primary"
+              disabled={repairing}
+              onClick={handleRepairCodexConfig}
+            >
+              {repairing ? "备份并修复中…" : "一键备份并修复 config.toml"}
+            </button>
+            <button
+              type="button"
+              className="btn small"
+              onClick={handleOpenCodexConfigDir}
+            >
+              <Icon name="folder" size={13} />打开配置目录
+            </button>
+          </>
+        )}
         {hint.action === "use_in_place" && onAction && (
           <button type="button" className="btn small primary" onClick={() => onAction("use_in_place")}>
             改用「直接改项目目录」
@@ -120,6 +168,11 @@ export function HumanErrorCard({
           </button>
         )}
       </div>
+      {repairedNote && (
+        <div className="small" style={{ color: "var(--ok)", marginTop: 6 }}>
+          {repairedNote}
+        </div>
+      )}
       {showRaw && hint.raw && <pre className="out pilot-err-raw">{hint.raw}</pre>}
     </div>
   );

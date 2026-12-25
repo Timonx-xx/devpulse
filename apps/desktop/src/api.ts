@@ -576,6 +576,24 @@ export interface ResolvedCoAuthor {
   trailer: string;
 }
 
+export interface CodexConfigDiagnosis {
+  config_path: string;
+  config_dir: string;
+  exists: boolean;
+  status: "ok" | "missing" | "wrong_bool" | "parse_error" | "other_error" | string;
+  issue_keys: string[];
+  can_auto_repair: boolean;
+  summary: string;
+}
+
+export interface CodexConfigRepairResult {
+  config_path: string;
+  config_dir: string;
+  backup_file: string;
+  fixed_keys: string[];
+  message: string;
+}
+
 export interface AgentProbe {
   id: string;
   name: string;
@@ -1774,6 +1792,8 @@ export const api = {
   storageMigrate: (targetDir: string, migrateExisting: boolean, cleanupOld: boolean) =>
     invoke<MigrationReport>("storage_migrate", { targetDir, migrateExisting, cleanupOld }),
   codexProbe: () => invoke<CodexProbe>("codex_probe"),
+  codexConfigDiagnose: () => invoke<CodexConfigDiagnosis>("codex_config_diagnose"),
+  codexConfigRepair: () => invoke<CodexConfigRepairResult>("codex_config_repair"),
   codexModels: (refresh = false) => invoke<ModelInfo[]>("codex_models", { refresh }),
   codexQuota: () => invoke<Quota>("codex_quota"),
   agentQuotas: () => invoke<AgentQuotaCard[]>("agent_quotas"),

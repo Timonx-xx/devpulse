@@ -21,8 +21,10 @@ import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard"
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { confirmDialog, promptDialog } from "../components/Modals";
+import { HumanErrorCard } from "../components/PilotChecklist";
 import { Select } from "../components/Select";
 import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
+import { humanizePilotError } from "../pilot";
 import { projectOptions } from "../projects";
 import { addProjectFlow } from "./NewTaskPage";
 
@@ -1403,7 +1405,10 @@ export function RestorePanel({
   const baseline = useMemo(() => capsuleBaselineInfo(context), [context]);
   const [fetchBeforeRestore, setFetchBeforeRestore] = useState(true);
   const [restoring, setRestoring] = useState<"direct" | "edit" | null>(null);
+  const [restoreStepKey, setRestoreStepKey] = useState<"fetch" | "sync" | "launch" | null>(null);
   const [restoreStep, setRestoreStep] = useState<string | null>(null);
+  const [restoreSlow, setRestoreSlow] = useState(false);
+  const [restoreFailure, setRestoreFailure] = useState<{ step: string; mode: "direct" | "edit"; raw: string } | null>(null);
   const [preflightConflict, setPreflightConflict] = useState<{
     mode: "direct" | "edit";
     preview: import("../api").CapsuleRestorePreview;
@@ -1413,11 +1418,22 @@ export function RestorePanel({
   const localProjectOptions = projectOptions(projects);
   const targetHasRepo = !!targetProject?.local_path;
 
-  // 切换目标项目时清空上一次冲突预检态
+  // 切换目标项目时清空上一次冲突预检与报错态
   useEffect(() => {
     setPreflightConflict(null);
     setReminderText(null);
+    setRestoreFailure(null);
   }, [targetProject?.id]);
+
+  // 恢复流程超时提示（超过 18 秒明确指出当前卡在哪一步）
+  useEffect(() => {
+    if (!restoring) {
+      setRestoreSlow(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setRestoreSlow(true), 18_000);
+    return () => window.clearTimeout(timer);
+  }, [restoring, restoreStepKey]);
 
   const executeRestoreWithPreview = async (
     mode: "direct" | "edit",
@@ -1425,11 +1441,13 @@ export function RestorePanel({
   ) => {
     if (!targetProject) return;
     if (onBeforeDispatch) {
-      setRestoreStep("正在同步胶囊状态…");
+      setRestoreStepKey("sync");
+      setRestoreStep("正在同步胶囊接收状态…");
       await onBeforeDispatch().catch(() => {});
     }
 
     if (mode === "direct") {
+      setRestoreStepKey("launch");
       setRestoreStep(targetHasRepo ? "正在创建隔离工作区并启动 Agent…" : "正在创建空工作区并启动分析…");
       const d = await api.createTask(
         {
@@ -1480,6 +1498,9 @@ export function RestorePanel({
     const shouldFetch = opts?.fetch ?? (fetchBeforeRestore && targetHasRepo && baseline.hasBaseline);
     setRestoring(mode);
     setReminderText(null);
+    setRestoreFailure(null);
+    setRestoreStepKey("fetch");
+    let currentStepLabel = shouldFetch ? "拉取远端并核对代码基准" : "核对本机代码基准";
     setRestoreStep(shouldFetch ? "正在 fetch 远端并核对代码基准…" : "正在核对本机代码基准…");
     try {
       const preview = await api.capsulePrepareRestore({
@@ -1506,11 +1527,16 @@ export function RestorePanel({
       }
 
       setPreflightConflict(null);
+      currentStepLabel = mode === "direct" ? (targetHasRepo ? "创建隔离工作区并启动 Agent" : "创建空工作区并启动分析") : "准备恢复现场";
       await executeRestoreWithPreview(mode, preview);
     } catch (e) {
-      toastError(e, "恢复现场失败");
+      const raw = errText(e);
+      setRestoreFailure({ step: currentStepLabel, mode, raw });
+      const hint = humanizePilotError(raw, "dispatch");
+      toast(`恢复失败（${currentStepLabel}）`, hint.title, "error");
     } finally {
       setRestoring(null);
+      setRestoreStepKey(null);
       setRestoreStep(null);
     }
   };
@@ -1519,6 +1545,9 @@ export function RestorePanel({
     if (!preflightConflict || !targetProject || restoring) return;
     const { mode } = preflightConflict;
     setRestoring(mode);
+    setRestoreFailure(null);
+    setRestoreStepKey("fetch");
+    let currentStepLabel = "拉取远端分支并重新核对提交";
     setRestoreStep("正在拉取远端分支并重新核对提交…");
     try {
       // 1) 先强制 fetch 看发起方是否刚把精确提交推上来
@@ -1534,6 +1563,7 @@ export function RestorePanel({
       });
       if (strictRefetch.plan.reachable && !strictRefetch.plan.requires_confirmation) {
         setPreflightConflict(null);
+        currentStepLabel = "创建隔离工作区并启动 Agent";
         await executeRestoreWithPreview(mode, strictRefetch);
         return;
       }
@@ -1550,6 +1580,7 @@ export function RestorePanel({
           baseline_choice: "remote_branch",
         });
         setPreflightConflict(null);
+        currentStepLabel = "创建隔离工作区并启动 Agent";
         await executeRestoreWithPreview(mode, remotePreview);
         return;
       }
@@ -1563,9 +1594,13 @@ export function RestorePanel({
         "warn",
       );
     } catch (e) {
-      toastError(e, "拉取远端失败");
+      const raw = errText(e);
+      setRestoreFailure({ step: currentStepLabel, mode, raw });
+      const hint = humanizePilotError(raw, "dispatch");
+      toast(`恢复失败（${currentStepLabel}）`, hint.title, "error");
     } finally {
       setRestoring(null);
+      setRestoreStepKey(null);
       setRestoreStep(null);
     }
   };
@@ -1626,9 +1661,60 @@ export function RestorePanel({
             )}
           </p>
           {restoreStep && (
-            <div className="banner info small" role="status" style={{ marginBottom: 8 }}>
-              <span className="spin" />
-              <span className="banner-t">{restoreStep}</span>
+            <div className={"banner " + (restoreSlow ? "warn" : "info") + " small"} role="status" style={{ flexDirection: "column", alignItems: "stretch", gap: 6, marginBottom: 8 }}>
+              <div className="row-flex" style={{ gap: 6 }}>
+                <span className="spin" />
+                <span className="banner-t"><b>{restoreStep}</b></span>
+              </div>
+              <div className="row-flex small muted" style={{ gap: 6, flexWrap: "wrap" }}>
+                {(["fetch", "sync", "launch"] as const).map((k, idx) => {
+                  const labels = { fetch: "1. fetch 核对基准", sync: "2. 同步胶囊状态", launch: "3. 创建工作区并启动 Agent" };
+                  const order = { fetch: 0, sync: 1, launch: 2 };
+                  const cur = restoreStepKey ? order[restoreStepKey] : 0;
+                  const done = idx < cur;
+                  const active = idx === cur;
+                  return (
+                    <span key={k} className={"pill" + (active ? " team-st-ok" : "")}>
+                      {done ? "✓ " : active ? "● " : ""}
+                      {labels[k]}
+                    </span>
+                  );
+                })}
+              </div>
+              {restoreSlow && (
+                <div className="small">
+                  当前步骤耗时较长（超过 18 秒），可能正在等待远端 Git 拉取或 Agent 启动，请勿重复点击。
+                </div>
+              )}
+            </div>
+          )}
+          {restoreFailure && (
+            <div style={{ marginBottom: 10 }}>
+              <div className="small muted" style={{ marginBottom: 4 }}>
+                失败步骤：<b>{restoreFailure.step}</b>
+              </div>
+              <HumanErrorCard
+                hint={humanizePilotError(restoreFailure.raw, "dispatch")}
+                stage="dispatch"
+                compact
+                onAction={(kind) => {
+                  if (kind === "open_agents") actions.go({ kind: "settings", pane: "engine" });
+                  else if (kind === "recheck" || kind === "repair_codex_config") {
+                    setRestoreFailure(null);
+                  }
+                }}
+                onDismiss={() => setRestoreFailure(null)}
+              />
+              <div className="row-flex" style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn small primary"
+                  disabled={restoring !== null}
+                  onClick={() => runPreflight(restoreFailure.mode)}
+                >
+                  重试恢复
+                </button>
+              </div>
             </div>
           )}
           {preflightConflict && (

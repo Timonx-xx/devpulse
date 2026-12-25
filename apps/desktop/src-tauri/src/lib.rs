@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, codex_config, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -274,6 +274,16 @@ async fn storage_migrate(
 #[tauri::command]
 async fn codex_probe() -> codex::CodexProbe {
     codex::probe().await
+}
+
+#[tauri::command]
+async fn codex_config_diagnose() -> CmdResult<codex_config::CodexConfigDiagnosis> {
+    codex_config::diagnose().await
+}
+
+#[tauri::command]
+async fn codex_config_repair() -> CmdResult<codex_config::CodexConfigRepairResult> {
+    codex_config::repair().await
 }
 
 #[tauri::command]
@@ -3369,6 +3379,8 @@ pub fn run() {
             storage_migrate,
             storage_set_exec_dir,
             codex_probe,
+            codex_config_diagnose,
+            codex_config_repair,
             agents_list,
             agent_setup_command,
             agent_setup_run,

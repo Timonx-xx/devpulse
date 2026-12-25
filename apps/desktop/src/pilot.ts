@@ -23,6 +23,7 @@ export type PilotErrorCategory =
   | "git_not_repo"
   | "git_empty_repo"
   | "git_worktree"
+  | "codex_config_corrupt"
   | "agent_missing"
   | "agent_not_logged_in"
   | "agent_timeout"
@@ -42,7 +43,9 @@ export type PilotActionKind =
   | "use_scratch"
   | "use_in_place"
   | "open_team"
-  | "open_feedback";
+  | "open_feedback"
+  | "repair_codex_config"
+  | "open_codex_config";
 
 export interface HumanErrorHint {
   category: PilotErrorCategory;
@@ -187,6 +190,28 @@ export function humanizePilotError(
   const agentName = opts?.agentName || "当前 Agent";
   const installHint = opts?.installHint || "npm i -g @openai/codex";
   const loginHint = opts?.loginHint || "codex login";
+
+  // 0. Codex config.toml 类型错误（常见：features / mcp_servers.*.enabled 被写成表而非布尔）
+  if (
+    (low.includes("config.toml") &&
+      (low.includes("invalid type") || low.includes("expected a boolean") || low.includes("expected boolean") || low.includes("toml") || low.includes("bootstrap configuration"))) ||
+    (low.includes("failed to load bootstrap configuration") && (low.includes("expected a boolean") || low.includes("expected boolean") || low.includes("invalid type: map")))
+  ) {
+    const lineMatch = cleanRaw.match(/config\.toml[:：]\s*(\d+)/i);
+    const lineHint = lineMatch ? `（定位到第 ${lineMatch[1]} 行附近）` : "";
+    return {
+      category: "codex_config_corrupt",
+      title: `Codex 配置文件类型错误${lineHint}`,
+      summary: "本机 Codex 的 config.toml 中存在开关项类型错误（把布尔值写成了表/map，常见于 [features] 或 [mcp_servers.*.enabled]），导致启动线程失败。",
+      steps: [
+        "点击「一键备份并修复 config.toml」，DevPulse 会先生成 .bak 备份、修正类型并通过校验后落盘（失败自动回滚）",
+        "如仍需手动核对，可点「打开配置目录」检查 config.toml 对应行是否为 true / false",
+        "修复完成后点击重试即可继续",
+      ],
+      action: "repair_codex_config",
+      raw: cleanRaw,
+    };
+  }
 
   // 1. macOS Xcode CLT 弹窗未完成
   if (low.includes("xcode-select") || low.includes("command line developer tools") || low.includes("命令行开发者工具")) {
