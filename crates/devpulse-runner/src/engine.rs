@@ -1245,24 +1245,6 @@ impl Engine {
         Ok(list)
     }
 
-    // ------------------------------------------------------------ Agent 提交署名映射表
-
-    pub fn coauthors_list(&self) -> Vec<coauthor::CoAuthorEntry> {
-        coauthor::load_table(&lock(&self.store))
-    }
-
-    pub fn coauthors_save(&self, entry: coauthor::CoAuthorEntry) -> Result<Vec<coauthor::CoAuthorEntry>> {
-        coauthor::upsert_entry(&mut lock(&self.store), entry).map_err(EngineError::Invalid)
-    }
-
-    pub fn coauthors_delete(&self, key: &str) -> Result<Vec<coauthor::CoAuthorEntry>> {
-        coauthor::delete_entry(&mut lock(&self.store), key).map_err(EngineError::Invalid)
-    }
-
-    pub fn coauthors_reset(&self, key: Option<&str>) -> Result<Vec<coauthor::CoAuthorEntry>> {
-        coauthor::reset_defaults(&mut lock(&self.store), key).map_err(EngineError::Invalid)
-    }
-
     /// 扫描本机并一键启用所有已发现安装的 Agent。
     pub async fn agents_enable_detected(&self) -> Result<Vec<agents::AgentDiscovery>> {
         let scanned = self.agents_scan().await;
@@ -1795,7 +1777,7 @@ impl Engine {
         {
             return Ok(tid.clone());
         }
-        let settings = self.settings();
+        let settings = self.settings_for_agent(agent_cfg).await;
         let approval_policy = if read_only { "never" } else { settings.mode.approval() };
         let sandbox_mode = if read_only { "read-only" } else { settings.mode.sandbox() };
         let explicit = settings.model.as_deref().is_some_and(|m| !m.is_empty());
@@ -2053,6 +2035,21 @@ impl Engine {
             session = new_sess;
         }
 
+        // 模型必须属于目标 Agent：客户端带来别家模型时改用该 Agent 默认并提示
+        let mut input = input;
+        if let Some(m) = input.model.clone()
+            && self.is_foreign_model(&agent_cfg, m.trim()).await
+        {
+            input.model = None;
+            input.effort = None;
+            self.emit(EngineEvent::Notify {
+                task_id: task_id.into(),
+                title: "已更正模型".into(),
+                body: format!("{} 不能使用 {}，已改用默认模型", agent_cfg.name, m.trim()),
+                level: "warn".into(),
+            });
+        }
+
         match agent_cfg.driver {
             DriverKind::CodexAppServer => self.dispatch_codex(&task, &session, &agent_cfg, input, switched_agent).await,
             DriverKind::Acp => self.dispatch_acp(&task, &session, &agent_cfg, input, switched_agent).await,
@@ -2112,8 +2109,11 @@ impl Engine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .or_else(|| agent_cfg.default_model.clone())
-            .or_else(|| self.settings().model);
+            .or_else(|| agent_cfg.default_model.clone());
+        let model_hint = match model_hint {
+            Some(m) => Some(m),
+            None => self.settings_for_agent(agent_cfg).await.model,
+        };
         let tid = self
             .ensure_thread(session, agent_cfg, model_hint.as_deref(), fresh, read_only)
             .await?;
@@ -4025,6 +4025,42 @@ impl Engine {
         Ok(list)
     }
 
+    /// 该模型是否属于其他 Agent、而目标 Agent 不可用。两边都不认识的 ID 视为用户手动指定，放行。
+    async fn is_foreign_model(self: &Arc<Self>, cfg: &AgentConfig, model: &str) -> bool {
+        if model.is_empty() || cfg.default_model.as_deref() == Some(model) || cfg.custom_models.iter().any(|m| m == model) {
+            return false;
+        }
+        let known_elsewhere = {
+            let map = lock(&self.models);
+            if map.get(&cfg.id).is_some_and(|l| l.iter().any(|m| m.id == model)) {
+                return false;
+            }
+            map.iter().any(|(id, l)| *id != cfg.id && l.iter().any(|m| m.id == model))
+        } || agents::BUILTIN_AGENTS
+            .iter()
+            .any(|a| a.id != cfg.id && a.default_models.iter().any(|m| m.id == model));
+        if !known_elsewhere {
+            return false;
+        }
+        // 目标 Agent 的目录读不到或为空时无法判定，放行
+        match self.agent_models(&cfg.id, false).await {
+            Ok(list) => !list.is_empty() && !list.iter().any(|m| m.id == model),
+            Err(_) => false,
+        }
+    }
+
+    /// 全局设置里的模型与强度只对 Codex 有意义；旧版可能写入了别家模型，读取时剔除。
+    async fn settings_for_agent(self: &Arc<Self>, cfg: &AgentConfig) -> EngineSettings {
+        let mut s = self.settings();
+        if let Some(m) = s.model.clone()
+            && self.is_foreign_model(cfg, m.trim()).await
+        {
+            s.model = None;
+            s.effort = None;
+        }
+        s
+    }
+
     /// codex 当前可用的模型；`refresh` 时重新拉取（向后兼容接口）。
     pub async fn models(self: &Arc<Self>, refresh: bool) -> Result<Vec<catalog::ModelInfo>> {
         self.agent_models(DEFAULT_ENGINE, refresh).await
@@ -4138,7 +4174,7 @@ impl Engine {
         was_prev_read_only: bool,
         is_first_or_fresh: bool,
     ) -> (Option<String>, Option<String>) {
-        let s = self.settings();
+        let s = self.settings_for_agent(agent_cfg).await;
         let chosen = override_model
             .map(str::trim)
             .filter(|m| !m.is_empty())
@@ -6746,6 +6782,32 @@ for raw in sys.stdin:
         assert!(d2.items.iter().any(|i| i.kind == ItemKind::AgentMessage && i.payload["text"] == "Claude reply with claude-opus-4-6"));
         assert!(d2.usage.iter().any(|u| u.model.as_deref() == Some("claude-opus-4-6") && u.total == 65));
 
+        // 别家模型不会带进目标 Agent：mock-m2 只属于 mock-acp
+        let acp = agents::resolve_config(&lock(&store), "mock-acp").unwrap();
+        let claude = agents::resolve_config(&lock(&store), "mock-claude").unwrap();
+        assert!(engine.is_foreign_model(&claude, "mock-m2").await);
+        assert!(!engine.is_foreign_model(&acp, "mock-m2").await);
+        assert!(!engine.is_foreign_model(&claude, "hand-typed-model").await);
+        let mut polluted = engine.settings();
+        polluted.model = Some("mock-m2".into());
+        polluted.effort = Some("high".into());
+        engine.save_settings(&polluted).unwrap();
+        let clean = engine.settings_for_agent(&claude).await;
+        assert_eq!((clean.model, clean.effort), (None, None));
+        engine
+            .dispatch(&tid, DispatchInput { text: "wrong pair".into(), model: Some("mock-m2".into()), ..Default::default() })
+            .await
+            .unwrap();
+        for _ in 0..80 {
+            if !engine.has_active_turns() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let d3 = lock(&store).task_detail(&tid).unwrap();
+        assert_eq!(d3.turns.last().unwrap().status, TurnStatus::Completed);
+        assert!(!d3.items.iter().any(|i| i.payload["text"] == "Claude reply with mock-m2"));
+
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7718,22 +7780,9 @@ elif "MODE_RO_LIMIT" in prompt:
             .unwrap();
         assert!(agy_tail.contains("Co-authored-by: Antigravity / Gemini Neon (High) <antigravity-neon@devpulse.local>"));
 
-        // 用户在设置页修改署名映射后，用户尾部署名提示立即生效
-        engine
-            .coauthors_save(coauthor::CoAuthorEntry {
-                key: "opencode".into(),
-                agent_id: "opencode".into(),
-                model: None,
-                display_name: "OpenCode Studio".into(),
-                email: "opencode-team@devpulse.local".into(),
-                builtin: true,
-                customized: true,
-                note: "团队自定义".into(),
-            })
-            .unwrap();
         let oc_cfg = AgentConfig::from_builtin(agents::builtin_spec("opencode").unwrap(), true);
         let oc_tail = engine.coauthor_user_tail_hint(Some(&oc_cfg), None, false).unwrap();
-        assert!(oc_tail.contains("Co-authored-by: OpenCode Studio <opencode-team@devpulse.local>"));
+        assert!(oc_tail.contains("Co-authored-by: OpenCode <opencode@devpulse.local>"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

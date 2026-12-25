@@ -10,12 +10,12 @@ import {
   type QaAgentInfo,
   type QaUsage,
 } from "../api";
-import { actions, toast, toastError, useStore } from "../store";
+import { actions, toast, toastError } from "../store";
 import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
 import { MethodTag } from "./MethodTag";
-import { ModelPicker, useModels, modelName, type ModelChoice } from "./ModelPicker";
+import { ModelPicker, useAgentModel, modelName, type ModelChoice } from "./ModelPicker";
 import { Select } from "./Select";
 
 interface QaMessage {
@@ -56,19 +56,6 @@ let agentsCache: QaAgentInfo[] | null = null;
 const historyByProject = new Map<string, QaMessage[]>();
 const threadByProject = new Map<string, string>();
 
-function loadSavedModel(): ModelChoice {
-  try {
-    const raw = localStorage.getItem("dp.kbQaModel");
-    if (raw) {
-      const p = JSON.parse(raw);
-      return { model: p.model ?? null, effort: p.effort ?? null };
-    }
-  } catch {
-    /* 忽略异常缓存 */
-  }
-  return { model: null, effort: null };
-}
-
 export function KbQaPanel({
   projectId,
   projectName,
@@ -91,14 +78,9 @@ export function KbQaPanel({
   onClose: () => void;
 }) {
   const scopeKey = envKey ? `${projectId}@${envKey}` : projectId;
-  const settings = useStore((s) => s.settings);
-  const { models } = useModels();
+  const { choice: modelChoice, setChoice, prepare: prepareModel, models } = useAgentModel("codex", "dp.kbQaModel");
   const [agents, setAgents] = useState<QaAgentInfo[]>(agentsCache ?? []);
   const [agent, setAgent] = useState<string>(() => localStorage.getItem("dp.kbQaAgent") ?? "codex");
-  const [modelChoice, setModelChoice] = useState<ModelChoice>(() => {
-    const saved = loadSavedModel();
-    return saved.model ? saved : { model: settings?.model ?? null, effort: settings?.effort ?? null };
-  });
   const [includeCurrent, setIncludeCurrent] = useState<boolean>(!!currentEntry);
   const [question, setQuestion] = useState("");
   const [preview, setPreview] = useState<KbQaContext | null>(null);
@@ -469,7 +451,9 @@ export function KbQaPanel({
 
   const ask = async (rawQuestion?: string, forceFocus?: string | null) => {
     const q = (rawQuestion ?? question).trim();
-    if (!q || isStreaming || agentUnavailable) return;
+    if (!q || isStreaming || starting || agentUnavailable) return;
+    setStarting(true);
+    const picked = agent === "codex" ? await prepareModel() : null;
 
     const history = messages
       .filter((m) => m.status === "completed" && m.answer.trim().length > 0)
@@ -477,8 +461,8 @@ export function KbQaPanel({
       .map((m) => ({ question: m.question, answer: m.answer }));
 
     const localId = `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const chosenModel = agent === "codex" ? modelChoice.model : null;
-    const chosenEffort = agent === "codex" ? modelChoice.effort : null;
+    const chosenModel = picked?.model ?? null;
+    const chosenEffort = picked?.effort ?? null;
     const effectiveFocus = forceFocus !== undefined ? forceFocus : focusPath;
 
     // 是否把当前编辑器里的清单作为最终附带清单发送：
@@ -499,7 +483,6 @@ export function KbQaPanel({
     }
 
     setPickerOpen(false);
-    setStarting(true);
     stick.current = true;
     if (rawQuestion === undefined) setQuestion("");
 
@@ -603,8 +586,7 @@ export function KbQaPanel({
   };
 
   const changeModel = (next: ModelChoice) => {
-    setModelChoice(next);
-    localStorage.setItem("dp.kbQaModel", JSON.stringify(next));
+    setChoice(next);
     threadByProject.delete(scopeKey);
   };
 

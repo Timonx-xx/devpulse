@@ -19,7 +19,7 @@ import { layout } from "../layout";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
-import { AgentPicker, ModelPicker, type ModelChoice } from "../components/ModelPicker";
+import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { clock, fmtTok, useNow } from "../time";
 import { Icon } from "../components/Icon";
 import { Menu, MenuItem } from "../components/Menu";
@@ -1081,16 +1081,9 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [keepReadOnly, setKeepReadOnly] = useState(inAnalysisPhase);
-  const settings = useStore((s) => s.settings);
   const agents = useStore((s) => s.agents);
   const [agentId, setAgentId] = useState<string>(sessionEngine);
-  const [modelChoice, setModelChoice] = useState<ModelChoice>(() => {
-    const cfg = agents.find((a) => a.id === sessionEngine);
-    return {
-      model: cfg?.default_model ?? (sessionEngine === "codex" ? settings?.model ?? null : null),
-      effort: cfg?.default_effort ?? (sessionEngine === "codex" ? settings?.effort ?? null : null),
-    };
-  });
+  const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel } = useAgentModel(agentId);
   const att = useAttachments();
   const dock = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -1101,21 +1094,11 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }
 
   useEffect(() => {
     setAgentId(sessionEngine);
-    const cfg = agents.find((a) => a.id === sessionEngine);
-    setModelChoice({
-      model: cfg?.default_model ?? (sessionEngine === "codex" ? settings?.model ?? null : null),
-      effort: cfg?.default_effort ?? (sessionEngine === "codex" ? settings?.effort ?? null : null),
-    });
   }, [taskId, sessionEngine]);
 
   useEffect(() => {
     if (!switchReq) return;
     setAgentId(switchReq.agentId);
-    const cfg = agents.find((a) => a.id === switchReq.agentId);
-    setModelChoice({
-      model: cfg?.default_model ?? (switchReq.agentId === "codex" ? settings?.model ?? null : null),
-      effort: cfg?.default_effort ?? (switchReq.agentId === "codex" ? settings?.effort ?? null : null),
-    });
     if (switchReq.prompt && !text.trim()) {
       setText(switchReq.prompt);
     }
@@ -1138,18 +1121,6 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }
 
   const onSelectAgent = (nextId: string) => {
     setAgentId(nextId);
-    const cfg = agents.find((a) => a.id === nextId);
-    setModelChoice({
-      model: cfg?.default_model ?? (nextId === "codex" ? settings?.model ?? null : null),
-      effort: cfg?.default_effort ?? (nextId === "codex" ? settings?.effort ?? null : null),
-    });
-  };
-
-  const onChangeModel = (v: ModelChoice) => {
-    setModelChoice(v);
-    if (agentId === "codex" && settings) {
-      actions.saveSettings({ ...settings, model: v.model, effort: v.effort }).catch(() => {});
-    }
   };
 
   const switched = agentId !== sessionEngine;
@@ -1158,6 +1129,8 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }
     if (!t || busy) return;
     setBusy(true);
     try {
+      // 运行中的消息直接插入当前回合，不涉及换模型
+      const mc = running ? modelChoice : await prepareModel();
       await api.dispatch(
         taskId,
         t,
@@ -1165,8 +1138,8 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }
         att.list.map((a) => a.path),
         {
           agent: switched ? agentId : null,
-          model: modelChoice.model,
-          effort: modelChoice.effort,
+          model: mc.model,
+          effort: mc.effort,
           read_only: !running && inAnalysisPhase && keepReadOnly,
         },
       );
@@ -1199,7 +1172,7 @@ function Composer({ taskId, sessionEngine, running, inAnalysisPhase, switchReq }
         <div className="cmp-bar">
           <div className="bar-start">
             <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
-            {running && <span className="as-text"><AgentMark engine={sessionEngine} />{agentDisplayName(sessionEngine, agents)}{modelChoice.model && <small>· {modelChoice.model}</small>}</span>}
+            {running && <span className="as-text"><AgentMark engine={sessionEngine} />{agentDisplayName(sessionEngine, agents)}{agentId === sessionEngine && modelChoice.model && <small>· {modelChoice.model}</small>}</span>}
             {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
             {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
             {!running && inAnalysisPhase && (

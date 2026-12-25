@@ -168,11 +168,13 @@ export default function App() {
     const unHub = onHubEvent((ev) => {
       if (ev.kind === "event") {
         const multiTeam = getState().hubSpaces.filter((h) => h.connected).length > 1;
-        const prefix = multiTeam && ev.space_name ? `[${ev.space_name}] ` : "";
+        // 事件流里的名称是建立连接时的，改名后以当前空间名为准
+        const team = getState().hubSpaces.find((h) => h.space_id === ev.space_id)?.name ?? ev.space_name;
+        const prefix = multiTeam && team ? `[${team}] ` : "";
         toast(`${prefix}${ev.event.title}`, ev.event.body, "info");
       } else if (ev.kind === "signal" && ev.topic === "projects.updated") {
-        actions.refreshProjects().catch(() => {});
-      } else if (ev.kind === "stream_status" && ev.mode === "expired") {
+        actions.refreshSpaces().catch(() => {});   // 含项目与团队名称
+      } else if (ev.kind === "stream_status" && (ev.mode === "expired" || ev.mode === "sse")) {
         actions.refreshSpaces().catch(() => {});
       }
     });

@@ -5,18 +5,13 @@
 //!   GitHub `noreply@github.com`），默认使用公开 noreply 邮箱；
 //! - 无公开 noreply 邮箱的（如 Antigravity 各模型、Grok、OpenCode、自定义 Agent 等），
 //!   默认使用 `<agent标识>@devpulse.local` 本地标识，绝不冒充真人邮箱；
-//! - 用户可在设置页自由编辑、新增（支持按 `agent_id` 或 `agent_id + model` 细分）或恢复默认，
-//!   自定义覆盖持久化于本机 SQLite `meta["agent_coauthors"]`。
+//! - 映射只用内置默认，不提供配置入口；旧版存在 `meta["agent_coauthors"]` 的自定义覆盖不再读取。
 
-use std::collections::{HashMap, HashSet};
-
-use devpulse_core::model::valid_engine_id;
-use devpulse_core::{Store, StoreError};
+use devpulse_core::Store;
 use serde::{Deserialize, Serialize};
 
 use crate::agents;
 
-pub const COAUTHOR_META_KEY: &str = "agent_coauthors";
 pub const LOCAL_EMAIL_DOMAIN: &str = "devpulse.local";
 /// 随用户消息尾部注入的提交署名提示标签（不进 `developerInstructions` 以保系统前缀跨模型稳定；落库 userMessage 时自动滤除）。
 pub const COAUTHOR_PROMPT_TAG: &str = "<!-- devpulse:coauthor -->";
@@ -44,15 +39,6 @@ pub struct CoAuthorEntry {
     pub display_name: String,
     /// 署名邮箱，如 `noreply@openai.com`、`antigravity-neon@devpulse.local`。
     pub email: String,
-    /// 是否属于系统内置项。
-    #[serde(default)]
-    pub builtin: bool,
-    /// 是否已被用户修改或新增（内置项被用户改写后为 `true`，可一键恢复默认）。
-    #[serde(default)]
-    pub customized: bool,
-    /// 可选说明（展示邮箱来源或用途）。
-    #[serde(default)]
-    pub note: String,
 }
 
 impl CoAuthorEntry {
@@ -77,7 +63,6 @@ struct BuiltinCoAuthorSpec {
     model: Option<&'static str>,
     display_name: &'static str,
     email: &'static str,
-    note: &'static str,
 }
 
 /// 内置 Agent → 署名映射表（覆盖 Codex / Claude / Antigravity 各模型 / Grok / OpenCode 及常用内置 Agent）。
@@ -87,91 +72,78 @@ const BUILTIN_COAUTHORS: &[BuiltinCoAuthorSpec] = &[
         model: None,
         display_name: "Codex",
         email: "noreply@openai.com",
-        note: "OpenAI 公开 noreply 邮箱",
     },
     BuiltinCoAuthorSpec {
         agent_id: "claude",
         model: None,
         display_name: "Claude",
         email: "noreply@anthropic.com",
-        note: "Anthropic 公开 noreply 邮箱",
     },
     BuiltinCoAuthorSpec {
         agent_id: "antigravity",
         model: None,
         display_name: "Antigravity",
         email: "antigravity@devpulse.local",
-        note: "无公开 noreply 邮箱，使用 DevPulse 本地标识（不冒充真人）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "antigravity",
         model: Some("gemini-4-neon-high"),
         display_name: "Antigravity / Gemini Neon (High)",
         email: "antigravity-neon@devpulse.local",
-        note: "Antigravity Neon 模型（DevPulse 本地标识）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "antigravity",
         model: Some("gemini-4-carbon-high"),
         display_name: "Antigravity / Gemini Carbon (High)",
         email: "antigravity-carbon@devpulse.local",
-        note: "Antigravity Carbon 模型（DevPulse 本地标识）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "antigravity",
         model: Some("gemini-helium-medium"),
         display_name: "Antigravity / Gemini Helium (Medium)",
         email: "antigravity-helium@devpulse.local",
-        note: "Antigravity Helium 模型（DevPulse 本地标识）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "antigravity",
         model: Some("gemini-hydrogen"),
         display_name: "Antigravity / Gemini Hydrogen",
         email: "antigravity-hydrogen@devpulse.local",
-        note: "Antigravity Hydrogen 模型（DevPulse 本地标识）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "antigravity",
         model: Some("orchestrator"),
         display_name: "Antigravity / Orchestrator",
         email: "antigravity-orchestrator@devpulse.local",
-        note: "Antigravity Orchestrator（DevPulse 本地标识）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "grok",
         model: None,
         display_name: "Grok",
         email: "grok@devpulse.local",
-        note: "无公开 noreply 邮箱，使用 DevPulse 本地标识（不冒充真人）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "opencode",
         model: None,
         display_name: "OpenCode",
         email: "opencode@devpulse.local",
-        note: "无公开 noreply 邮箱，使用 DevPulse 本地标识（不冒充真人）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "gemini",
         model: None,
         display_name: "Gemini CLI",
         email: "gemini@devpulse.local",
-        note: "无公开 noreply 邮箱，使用 DevPulse 本地标识（不冒充真人）",
     },
     BuiltinCoAuthorSpec {
         agent_id: "copilot",
         model: None,
         display_name: "GitHub Copilot",
         email: "noreply@github.com",
-        note: "GitHub 公开 noreply 邮箱",
     },
     BuiltinCoAuthorSpec {
         agent_id: "cursor",
         model: None,
         display_name: "Cursor Agent",
         email: "cursor@devpulse.local",
-        note: "无公开 noreply 邮箱，使用 DevPulse 本地标识（不冒充真人）",
     },
 ];
 
@@ -263,175 +235,26 @@ pub fn builtin_entries() -> Vec<CoAuthorEntry> {
             model: s.model.map(str::to_string),
             display_name: s.display_name.to_string(),
             email: s.email.to_string(),
-            builtin: true,
-            customized: false,
-            note: s.note.to_string(),
         })
         .collect()
 }
 
-fn load_saved_overrides(store: &Store) -> Vec<CoAuthorEntry> {
-    store
-        .meta_get(COAUTHOR_META_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Vec<CoAuthorEntry>>(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_overrides(store: &mut Store, overrides: &[CoAuthorEntry]) -> Result<(), StoreError> {
-    if overrides.is_empty() {
-        store.meta_set(COAUTHOR_META_KEY, None)
-    } else {
-        let raw = serde_json::to_string(overrides)?;
-        store.meta_set(COAUTHOR_META_KEY, Some(&raw))
-    }
-}
-
-/// 读取完整 Agent → 署名映射表：内置默认项 + 用户已保存的覆盖/自定义项 + 已配置的自定义 Agent 兜底项。
+/// 完整 Agent → 署名映射表：内置默认项 + 已配置的自定义 Agent（本地标识）。
 pub fn load_table(store: &Store) -> Vec<CoAuthorEntry> {
-    let overrides = load_saved_overrides(store);
-    let override_map: HashMap<String, CoAuthorEntry> = overrides
-        .iter()
-        .cloned()
-        .map(|e| (canonical_key(&e.agent_id, e.model.as_deref()), e))
-        .collect();
-
-    let mut result = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for mut b in builtin_entries() {
-        let key = b.key.clone();
-        seen.insert(key.clone());
-        if let Some(ov) = override_map.get(&key) {
-            b.display_name = ov.display_name.clone();
-            b.email = ov.email.clone();
-            if !ov.note.trim().is_empty() {
-                b.note = ov.note.clone();
-            }
-            b.customized = true;
-        }
-        result.push(b);
-    }
-
-    // 把用户新增的自定义映射项附在后面
-    for mut ov in overrides {
-        let key = canonical_key(&ov.agent_id, ov.model.as_deref());
-        if seen.insert(key.clone()) {
-            ov.key = key;
-            ov.builtin = false;
-            ov.customized = true;
-            result.push(ov);
-        }
-    }
-
-    // 若用户添加了自定义 Agent（且尚未单独建署名项），自动展示其默认本地署名条目，方便在设置页直接修改
+    let mut table = builtin_entries();
     for cfg in agents::load_configs(store) {
-        if !cfg.builtin {
-            let key = canonical_key(&cfg.id, None);
-            if seen.insert(key.clone()) {
-                result.push(CoAuthorEntry {
-                    key,
-                    agent_id: cfg.id.clone(),
-                    model: None,
-                    display_name: cfg.name.clone(),
-                    email: default_local_email(&cfg.id, None),
-                    builtin: false,
-                    customized: false,
-                    note: "自定义 Agent 默认本地标识（可修改）".into(),
-                });
-            }
+        let key = canonical_key(&cfg.id, None);
+        if !cfg.builtin && !table.iter().any(|e| e.key == key) {
+            table.push(CoAuthorEntry {
+                key,
+                agent_id: cfg.id.clone(),
+                model: None,
+                email: default_local_email(&cfg.id, None),
+                display_name: cfg.name,
+            });
         }
     }
-
-    result
-}
-
-/// 校验并归一化一条映射项。
-pub fn validate_and_normalize(mut entry: CoAuthorEntry) -> Result<CoAuthorEntry, String> {
-    entry.agent_id = entry.agent_id.trim().to_ascii_lowercase();
-    if !valid_engine_id(&entry.agent_id) {
-        return Err("Agent ID 需以小写字母或数字开头，仅允许小写字母、数字、-、_、:（最长 64 字符）".into());
-    }
-    entry.model = entry
-        .model
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty());
-    entry.display_name = sanitize_name(&entry.display_name);
-    if entry.display_name.is_empty() {
-        return Err("署名显示名不能为空".into());
-    }
-    entry.email = sanitize_email(&entry.email);
-    if entry.email.is_empty() {
-        entry.email = default_local_email(&entry.agent_id, entry.model.as_deref());
-    }
-    if !is_valid_email(&entry.email) {
-        return Err(format!(
-            "署名邮箱格式无效（{}），请填写公开 noreply 邮箱或 `<agent>@{LOCAL_EMAIL_DOMAIN}`",
-            entry.email
-        ));
-    }
-    entry.note = entry.note.trim().to_string();
-    entry.key = canonical_key(&entry.agent_id, entry.model.as_deref());
-    Ok(entry)
-}
-
-/// 保存（新增或覆盖）一条 Agent → 署名映射项。
-pub fn upsert_entry(store: &mut Store, entry: CoAuthorEntry) -> Result<Vec<CoAuthorEntry>, String> {
-    let mut normalized = validate_and_normalize(entry)?;
-    let builtin_map: HashMap<String, CoAuthorEntry> =
-        builtin_entries().into_iter().map(|b| (b.key.clone(), b)).collect();
-    normalized.builtin = builtin_map.contains_key(&normalized.key);
-    normalized.customized = true;
-
-    let mut overrides = load_saved_overrides(store);
-    // 若与内置默认值完全一致，清除覆盖记录即可
-    let matches_default = builtin_map.get(&normalized.key).is_some_and(|b| {
-        b.display_name == normalized.display_name
-            && b.email.eq_ignore_ascii_case(&normalized.email)
-            && (normalized.note.is_empty() || normalized.note == b.note)
-    });
-
-    overrides.retain(|x| canonical_key(&x.agent_id, x.model.as_deref()) != normalized.key);
-    if !matches_default {
-        overrides.push(normalized);
-    }
-    save_overrides(store, &overrides).map_err(|e| e.to_string())?;
-    Ok(load_table(store))
-}
-
-/// 删除一条自定义映射项（内置项不可删除，请使用重置恢复默认）。
-pub fn delete_entry(store: &mut Store, key: &str) -> Result<Vec<CoAuthorEntry>, String> {
-    let k = key.trim().to_ascii_lowercase();
-    if builtin_entries().iter().any(|b| b.key == k) {
-        return Err("内置署名映射不可删除，如需还原请点击「恢复默认」".into());
-    }
-    let mut overrides = load_saved_overrides(store);
-    let before = overrides.len();
-    overrides.retain(|x| canonical_key(&x.agent_id, x.model.as_deref()) != k);
-    if overrides.len() == before {
-        return Err(format!("未找到自定义署名项：{key}"));
-    }
-    save_overrides(store, &overrides).map_err(|e| e.to_string())?;
-    Ok(load_table(store))
-}
-
-/// 恢复单条内置映射（`Some(key)`）或全部内置映射（`None`）为默认值。
-pub fn reset_defaults(store: &mut Store, key: Option<&str>) -> Result<Vec<CoAuthorEntry>, String> {
-    let mut overrides = load_saved_overrides(store);
-    match key.map(str::trim).filter(|k| !k.is_empty()) {
-        Some(k) => {
-            let low = k.to_ascii_lowercase();
-            overrides.retain(|x| canonical_key(&x.agent_id, x.model.as_deref()) != low);
-        }
-        None => {
-            // 重置全部内置覆盖，同时保留用户为自定义 Agent 新建的映射？
-            // 用户点“全部恢复默认”时清空所有自定义覆盖，回到干净默认映射表。
-            overrides.clear();
-        }
-    }
-    save_overrides(store, &overrides).map_err(|e| e.to_string())?;
-    Ok(load_table(store))
+    table
 }
 
 fn model_family_token(raw: &str) -> Option<&'static str> {
@@ -764,81 +587,16 @@ mod tests {
     }
 
     #[test]
-    fn settings_crud_overrides_custom_and_reset_work() {
+    fn saved_overrides_are_ignored_and_custom_agents_get_local_identity() {
         let mut store = Store::open_in_memory().unwrap();
-
-        // 1. 修改内置项（Grok）
-        let list = upsert_entry(
-            &mut store,
-            CoAuthorEntry {
-                key: "grok".into(),
-                agent_id: "grok".into(),
-                model: None,
-                display_name: "Grok Team".into(),
-                email: "grok-bot@devpulse.local".into(),
-                builtin: true,
-                customized: true,
-                note: "团队自定义".into(),
-            },
-        )
-        .unwrap();
-        let grok = list.iter().find(|e| e.key == "grok").unwrap();
-        assert!(grok.builtin && grok.customized);
-        assert_eq!(grok.display_name, "Grok Team");
-        assert_eq!(grok.email, "grok-bot@devpulse.local");
-
-        // 内置项不可直接删除，只能恢复默认
-        assert!(delete_entry(&mut store, "grok").is_err());
-
-        // 2. 新增自定义 Agent + 模型映射（空邮箱自动补 @devpulse.local）
-        let list = upsert_entry(
-            &mut store,
-            CoAuthorEntry {
-                key: String::new(),
-                agent_id: "my-bot".into(),
-                model: Some("v2".into()),
-                display_name: "My Bot v2".into(),
-                email: String::new(),
-                builtin: false,
-                customized: true,
-                note: String::new(),
-            },
-        )
-        .unwrap();
-        let custom = list.iter().find(|e| e.key == "my-bot/v2").unwrap();
-        assert_eq!(custom.email, "my-bot-v2@devpulse.local");
-        assert_eq!(
-            resolve(&store, "my-bot", Some("v2"), None).trailer,
-            "Co-authored-by: My Bot v2 <my-bot-v2@devpulse.local>"
-        );
-
-        // 3. 删除自定义映射
-        let list = delete_entry(&mut store, "my-bot/v2").unwrap();
-        assert!(!list.iter().any(|e| e.key == "my-bot/v2"));
-
-        // 4. 恢复内置默认
-        let list = reset_defaults(&mut store, Some("grok")).unwrap();
-        let grok = list.iter().find(|e| e.key == "grok").unwrap();
-        assert!(!grok.customized);
-        assert_eq!(grok.email, "grok@devpulse.local");
-
-        // 5. 校验非法邮箱与自定义 Agent 自动出现在映射表中
-        assert!(
-            upsert_entry(
-                &mut store,
-                CoAuthorEntry {
-                    key: "bad".into(),
-                    agent_id: "bad".into(),
-                    model: None,
-                    display_name: "Bad".into(),
-                    email: "not-an-email".into(),
-                    builtin: false,
-                    customized: true,
-                    note: String::new(),
-                },
+        store
+            .meta_set(
+                "agent_coauthors",
+                Some(r#"[{"key":"grok","agent_id":"grok","model":null,"display_name":"Grok Team","email":"x@example.com"}]"#),
             )
-            .is_err()
-        );
+            .unwrap();
+        assert_eq!(resolve(&store, "grok", None, None).trailer, "Co-authored-by: Grok <grok@devpulse.local>");
+
         agents::upsert_config(
             &mut store,
             AgentConfig {
@@ -857,8 +615,7 @@ mod tests {
             },
         )
         .unwrap();
-        let list = load_table(&store);
-        assert!(list.iter().any(|e| e.key == "team-cli" && e.email == "team-cli@devpulse.local"));
+        assert_eq!(resolve(&store, "team-cli", None, None).trailer, "Co-authored-by: Team CLI <team-cli@devpulse.local>");
     }
 
     #[test]

@@ -414,32 +414,6 @@ async fn agent_models(st: State<'_, AppState>, agent_id: String, refresh: bool) 
 }
 
 #[tauri::command]
-fn coauthors_list(st: State<'_, AppState>) -> Vec<coauthor::CoAuthorEntry> {
-    st.engine.coauthors_list()
-}
-
-#[tauri::command]
-fn coauthors_save(
-    st: State<'_, AppState>,
-    entry: coauthor::CoAuthorEntry,
-) -> CmdResult<Vec<coauthor::CoAuthorEntry>> {
-    st.engine.coauthors_save(entry).map_err(err)
-}
-
-#[tauri::command]
-fn coauthors_delete(st: State<'_, AppState>, key: String) -> CmdResult<Vec<coauthor::CoAuthorEntry>> {
-    st.engine.coauthors_delete(&key).map_err(err)
-}
-
-#[tauri::command]
-fn coauthors_reset(
-    st: State<'_, AppState>,
-    key: Option<String>,
-) -> CmdResult<Vec<coauthor::CoAuthorEntry>> {
-    st.engine.coauthors_reset(key.as_deref()).map_err(err)
-}
-
-#[tauri::command]
 fn get_settings(st: State<'_, AppState>) -> EngineSettings {
     st.engine.settings()
 }
@@ -2056,7 +2030,8 @@ fn resolve_task_coauthor(
     let model = recorded_model
         .or_else(|| agent_cfg.as_ref().and_then(|c| c.default_model.clone()))
         .or_else(|| {
-            if settings.default_agent.as_deref() == Some(agent_id) {
+            // 全局模型只属于 Codex
+            if agent_id == "codex" {
                 settings.model.clone()
             } else {
                 None
@@ -2870,11 +2845,7 @@ async fn hub_request(
     {
         if let Ok(ref v) = result {
             let mut s = store(&st);
-            if method.eq_ignore_ascii_case("PUT")
-                && let Some(new_name) = v.get("name").and_then(Value::as_str)
-            {
-                let _ = s.rename_space(&sid, new_name);
-            }
+            hub::adopt_team_name(&mut s, &sid, v);
             if let Some(req_hook) = v.get("require_commit_hook").and_then(Value::as_bool) {
                 st.hub.set_commit_hook_enforced(&mut s, &sid, req_hook);
             }
@@ -3333,10 +3304,6 @@ pub fn run() {
             agents_check_versions,
             agent_upgrade,
             agent_models,
-            coauthors_list,
-            coauthors_save,
-            coauthors_delete,
-            coauthors_reset,
             get_settings,
             save_settings,
             base_prompt,

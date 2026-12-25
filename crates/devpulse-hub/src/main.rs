@@ -4139,6 +4139,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
 
+        // 普通成员不可改名；管理员改名后成员收到广播并能读到新名称
+        let rename = |name: &str| Json(projects::UpdateTeamReq { name: Some(name.into()), require_commit_hook: None });
+        let err = projects::update_team_meta(State(h.clone()), member.clone(), rename("越权")).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert!(projects::update_team_meta(State(h.clone()), admin.clone(), rename("  ")).await.is_err());
+        let mut signals = h.stream.subscribe();
+        projects::update_team_meta(State(h.clone()), admin.clone(), rename(" 平台组 ")).await.unwrap();
+        assert!(signals.try_recv().is_ok(), "改名应广播给在线成员");
+        assert_eq!(projects::get_team_meta(State(h.clone()), member.clone()).await.unwrap()["name"], "平台组");
+
         // 管理员开启强制策略（无需重传团队名称）
         let updated = projects::update_team_meta(
             State(h.clone()),
