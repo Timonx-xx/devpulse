@@ -326,14 +326,24 @@ pub async fn get(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<Stri
 }
 
 fn load_version(db: &Connection, id: &str, version: i64) -> Result<(Manifest, Vec<Vec<u8>>), ApiError> {
-    let raw: String = db
-        .query_row("SELECT manifest_json FROM store_versions WHERE item_id=?1 AND version=?2", params![id, version], |r| r.get(0))
+    let (raw, digest): (String, String) = db
+        .query_row("SELECT manifest_json,digest FROM store_versions WHERE item_id=?1 AND version=?2", params![id, version], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .ok_or_else(missing)?;
     let m: Manifest = serde_json::from_str(&raw).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "清单损坏".into()))?;
-    let blobs = m.files.iter()
-        .map(|f| db.query_row("SELECT content FROM store_blobs WHERE sha256=?1", [&f.sha256], |r| r.get(0)))
-        .collect::<Result<_, _>>()?;
+    let corrupt = || ApiError(StatusCode::INTERNAL_SERVER_ERROR, "历史版本内容与哈希不一致".into());
+    if m.digest() != digest {
+        return Err(corrupt());
+    }
+    let mut blobs = Vec::with_capacity(m.files.len());
+    let mut statement = db.prepare("SELECT content FROM store_blobs WHERE sha256=?1")?;
+    for file in &m.files {
+        let bytes: Vec<u8> = statement.query_row([&file.sha256], |r| r.get(0))?;
+        if bytes.len() != file.size || devpulse_core::sanitize::sha256_hex(&bytes) != file.sha256 {
+            return Err(corrupt());
+        }
+        blobs.push(bytes);
+    }
     Ok((m, blobs))
 }
 
@@ -429,11 +439,7 @@ pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
 }
 
 fn scan_stored_version(db: &Connection, item: &Item) -> Result<ScanReport, ApiError> {
-    let manifest: Manifest = serde_json::from_str(&item.manifest)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "清单损坏".into()))?;
-    let mut statement = db.prepare("SELECT content FROM store_blobs WHERE sha256=?1")?;
-    let blobs = manifest.files.iter().map(|f| statement.query_row([&f.sha256], |r| r.get(0)))
-        .collect::<rusqlite::Result<Vec<Vec<u8>>>>()?;
+    let (manifest, blobs) = load_version(db, &item.id, item.latest_version)?;
     let changelog = db.query_row("SELECT changelog FROM store_versions WHERE item_id=?1 AND version=?2",
         params![item.id, item.latest_version], |r| r.get(0))?;
     let metadata = Metadata { name: item.name.clone(), summary: item.summary.clone(), slug: item.slug.clone(), changelog };
@@ -795,10 +801,20 @@ mod tests {
         assert!(!logs.to_string().contains(&other));
         let hidden = audit::list(State(h.clone()), bob.clone(), Query(serde_json::from_value(json!({"target": id})).unwrap())).await.unwrap().0;
         assert_eq!(hidden["logs"], json!([]));
-        // 旧内容不符合现行扫描规则时不能回滚
-        let sha: String = h.db().query_row("SELECT json_extract(manifest_json,'$.files[0].sha256') FROM store_versions WHERE item_id=?1 AND version=2", [&id], |r| r.get(0)).unwrap();
-        h.db().execute("UPDATE store_blobs SET content=?1 WHERE sha256=?2", params!["隐藏\u{202E}".as_bytes(), sha]).unwrap();
+        // 模拟升级前已存且哈希一致、现行规则不再允许发布的内容。
+        let (mut old, _) = load_version(&h.db(), &id, 2).unwrap();
+        let hidden = "隐藏\u{202E}".as_bytes();
+        let hash = devpulse_core::sanitize::sha256_hex(hidden);
+        old.files[0].sha256 = hash.clone();
+        old.files[0].size = hidden.len();
+        h.db().execute("INSERT INTO store_blobs VALUES (?1,?2,?3,?4)", params![hash, hidden, hidden.len() as i64, now_ms()]).unwrap();
+        h.db().execute("UPDATE store_versions SET manifest_json=?1,digest=?2 WHERE item_id=?3 AND version=2",
+            params![serde_json::to_string(&old).unwrap(), old.digest(), id]).unwrap();
         assert!(back(&amy, 2).await.unwrap_err().1.contains("安全扫描"));
+        // 已存文件被替换时，即使替换内容本身安全，也不允许回滚。
+        let sha: String = h.db().query_row("SELECT json_extract(manifest_json,'$.files[0].sha256') FROM store_versions WHERE item_id=?1 AND version=2", [&id], |r| r.get(0)).unwrap();
+        h.db().execute("UPDATE store_blobs SET content=?1 WHERE sha256=?2", params!["已替换".as_bytes(), sha]).unwrap();
+        assert!(back(&amy, 2).await.unwrap_err().1.contains("哈希不一致"));
     }
 
     #[test]
