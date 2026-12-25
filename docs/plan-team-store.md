@@ -82,17 +82,17 @@ Hub 里已有团队共享知识库（`hub_kb_entries`，本机表现为 `@team`�
 
 桌面预览及 Hub 共用 `devpulse_core::store_scan`。命中密钥、本机用户路径或破坏系统的命令会阻止发布。公网 IP、设备标识、风险命令、疑似提示词注入与不透明文件需要确认。报告只显示位置与原因。确认摘要由清单（含文件哈希）、提交的文字字段和命中项计算。修改后重新预览，Hub 对每次写入重新计算，恢复上架时复查已存内容。扫描为启发式检测，发布前仍需人工检查脚本和参数。
 
-当前 MCP 包仅含一个 `mcp.json`，上限 64 KiB。支持本地命令和 HTTP(S) 地址两种格式。
+当前 MCP 条目使用清单的 `mcp` 字段，文件列表为空。支持本地命令和 HTTP(S) 地址两种格式。
 
 ```json
-{"transport":"stdio","command":"npx","args":["-y","example-mcp"],"env_keys":["API_KEY"]}
+{"transport":"stdio","command":"npx","args":["-y","example-mcp"],"env":[{"key":"API_KEY","note":"","required":true}]}
 ```
 
 ```json
-{"transport":"http","url":"https://example.org/mcp","env_keys":[]}
+{"transport":"http","url":"https://example.org/mcp","env":[]}
 ```
 
-原生 JSON 在本机解析，可选择单个服务或从服务表中挑选。环境变量只取键名，忽略请求头和其他额外配置。提交模板时不允许未知字段、变量值、带查询参数或身份信息的服务地址。升级自托管 Hub 后才能使用服务端复扫和 MCP 上架。
+原生 JSON 在本机解析，可选择单个服务或从服务表中挑选。环境变量只取键名，忽略请求头和其他额外配置。提交模板时不允许未知字段、变量值、含身份信息或明文查询参数值的服务地址。升级自托管 Hub 后才能使用服务端复扫和 MCP 上架。
 
 #### 安装阶段规划
 

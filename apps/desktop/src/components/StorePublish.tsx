@@ -1,25 +1,26 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, errText, type HubProject, type StoreFile, type StoreInspection, type StoreItem } from "../api";
+import { api, errText, type HubProject, type StoreFile, type StoreInspection, type StoreMcp, type StoreItem } from "../api";
 import { toast } from "../store";
-import { AGENTS, KIND, agentNames, decodeText, encodeText, slugOf, type ImportItem, type StorePack } from "../storePkg";
+import { StoreMcpForm } from "./StoreMcpForm";
+import { AGENTS, EMPTY_MCP, KIND, agentNames, decodeText, encodeText, slugOf, type ImportItem, type StorePack } from "../storePkg";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Select } from "./Select";
-import { StoreMcp, initialMcp, mcpFile } from "./StoreMcp";
+import { StoreMcpImport } from "./StoreMcp";
 import { StoreFiles } from "./StoreFiles";
 import { ScanResult, isBlocked } from "./StoreScanResult";
 
 /** `base` 为预览时对比的内容：发新版本时是最新版，另存时是来源版本。 */
 export type Draft = { mode: "new" } | { mode: "import"; items: ImportItem[]; total: number } | { mode: "version" | "fork"; item: StoreItem; pack: StorePack; base: StorePack };
 
-type PublishInput = { agents: string[]; files: StoreFile[] } & (
+type PublishInput = { agents: string[]; files: StoreFile[]; mcp?: StoreMcp } & (
   { changelog: string } |
   { name: string; summary: string; kind: string; project_id: string | null; slug: string | null; forked_from: string | null }
 );
 
-export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImport }: {
-  spaceId: string; projects: HubProject[]; draft: Draft; onClose: () => void; onDone: (id: string | null) => void; onImport: () => void;
+export function StorePublish({ spaceId, features, projects, draft, onClose, onDone, onImport }: {
+  spaceId: string; features: string[]; projects: HubProject[]; draft: Draft; onClose: () => void; onDone: (id: string | null) => void; onImport: () => void;
 }) {
   const from = draft.mode === "version" || draft.mode === "fork" ? draft : null;
   const local = draft.mode === "import" ? draft.items[0] : null;
@@ -36,23 +37,23 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
   const seed = from?.pack.files ?? local?.files ?? [];
   const [body, setBody] = useState(kind === "rule" ? decodeText(seed[0]?.content ?? "") ?? "" : "");
   const [skill, setSkill] = useState<StoreFile[]>(kind === "skill" ? seed : []);
-  const [mcp, setMcp] = useState(() => initialMcp(from?.item.kind === "mcp" ? from.pack.files[0]?.content : undefined));
+  const [mcp, setMcp] = useState<StoreMcp>(from?.pack.manifest.mcp ?? local?.mcp ?? EMPTY_MCP);
   const [preview, setPreview] = useState<(StoreInspection & { input: PublishInput }) | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const mine = projects.filter((p) => p.is_member && !p.archived_at);
-  const files = (): StoreFile[] => kind === "rule"
+  const noMcp = kind === "mcp" && !features.includes("store_mcp");
+  const files = (): StoreFile[] => kind === "mcp" ? [] : kind === "rule"
     ? [{ path: "RULE.md", content: encodeText(body) }]
-    : kind === "mcp" ? [mcpFile(mcp)]
     : skill.map(({ path, content, exec, script }) => ({ path, content, exec: !!(exec ?? script) }));
   const lacking = [
     !update && !name.trim() && "名称",
     !update && !scope && "谁能看到",
     !agents.length && "适用 Agent",
-    kind === "mcp" && (mcp.transport === "stdio" ? !mcp.command.trim() && "启动命令" : !mcp.url.trim() && "服务地址"),
     kind === "rule" && !body.trim() && "规则正文",
+    kind === "mcp" && !(mcp.transport === "http" ? mcp.url : mcp.command).trim() && (mcp.transport === "http" ? "地址" : "启动命令"),
     kind === "skill" && !skill.length && "技能目录",
     kind === "skill" && !update && !slug.trim() && "技能标识",
   ].filter(Boolean);
@@ -72,7 +73,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
     }
   });
   const check = () => run(async () => {
-    const pack = { agents, files: files() };
+    const pack = { agents, files: files(), ...(kind === "mcp" && { mcp }) };
     const input: PublishInput = update ? { ...pack, changelog } : {
       ...pack, kind, name: name.trim(), summary, project_id: scope === "general" ? null : scope,
       slug: kind === "skill" ? slug.trim() : null, forked_from: from?.item.id ?? null,
@@ -80,7 +81,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
     const metadata = "changelog" in input
       ? { changelog: input.changelog }
       : { name: input.name, summary: input.summary, slug: input.slug ?? "" };
-    const inspection = await api.storeCheck(kind, agents, pack.files, metadata);
+    const inspection = await api.storeCheck(kind, agents, pack.files, metadata, pack.mcp ?? null);
     setConfirmed(false);
     setPreview({ ...inspection, input });
   });
@@ -116,7 +117,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
         {lacking.length > 0 && <span className="muted small store-lack">还需填写：{lacking.join("、")}</span>}
         <button className="btn" disabled={busy} onClick={onClose}>{rest ? "全部取消" : "取消"}</button>
         {rest > 0 && <button className="btn" disabled={busy} onClick={() => onDone(null)}>跳过此项</button>}
-        <button className="btn primary" disabled={!!lacking.length || busy} onClick={check}>{busy ? "处理中…" : "预览"}</button>
+        <button className="btn primary" disabled={!!lacking.length || busy || noMcp} onClick={check}>{busy ? "处理中…" : "预览"}</button>
       </>
     )}>
       <ol className="store-steps" aria-label="步骤">
@@ -124,6 +125,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
         <li className={preview ? "on" : ""} aria-current={preview ? "step" : undefined}>预览并确认</li>
       </ol>
       {error && <div className="banner warn" role="alert"><Icon name="alert" /><span className="banner-t">{error}</span></div>}
+      {noMcp && <div className="banner warn"><Icon name="alert" /><span className="banner-t">团队中心版本较旧，还不支持 MCP 条目。请先由服务器维护者升级团队中心。</span></div>}
       {preview ? (
         <>
           <ScanResult report={preview.report} />
@@ -185,7 +187,7 @@ export function StorePublish({ spaceId, projects, draft, onClose, onDone, onImpo
           </div>
           <div>
             {kind === "mcp" ? (
-              <StoreMcp value={mcp} onChange={setMcp} run={run} onName={(n) => { if (!update && !name.trim()) setName(n); }} />
+              <><StoreMcpImport onChange={setMcp} run={run} onName={(n) => { if (!update && !name.trim()) setName(n); }} /><StoreMcpForm value={mcp} onChange={setMcp} /></>
             ) : kind === "rule" ? (
               <label className="field"><span>规则正文（Markdown）</span><textarea className="input" rows={16} value={body} onChange={(e) => setBody(e.target.value)} /></label>
             ) : (

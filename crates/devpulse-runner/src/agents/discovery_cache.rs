@@ -688,7 +688,7 @@ fn compute_watch_fingerprint(agent_id: &str, local_root: Option<&Path>, home: Op
     hash_str_short(&parts.join("|"))
 }
 
-fn codex_home_dir(home: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn codex_home_dir(home: Option<&Path>) -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())

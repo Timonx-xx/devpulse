@@ -25,7 +25,7 @@ export function StoreImport({ onClose, onPicked }: { onClose: () => void; onPick
     api.storeLocalList(project || null).then((r) => live && setItems(r), (e) => { if (live) { setItems([]); setError(errText(e)); } });
     return () => { live = false; };
   }, [project]);
-  const groups = useMemo(() => ["rule", "skill"].flatMap((kind) => ["project", "user"].map((source) => ({
+  const groups = useMemo(() => ["rule", "skill", "mcp"].flatMap((kind) => ["project", "user"].map((source) => ({
     kind, source, rows: (items ?? []).filter((i) => i.kind === kind && i.source === source),
   }))).filter((g) => g.rows.length), [items]);
   const load = async () => {
@@ -35,7 +35,7 @@ export function StoreImport({ onClose, onPicked }: { onClose: () => void; onPick
       const out: ImportItem[] = [];
       for (const i of (items ?? []).filter((x) => picked.includes(x.raw_path))) {
         const got = await api.storeLocalRead(project || null, i.raw_path).catch((e) => { throw new Error(`${i.path}：${errText(e)}`); });
-        out.push({ kind: i.kind, name: i.name, summary: i.description, agents: i.agents, files: got.files, path: i.path });
+        out.push({ kind: i.kind, name: i.name, summary: i.description, agents: i.agents, files: got.files, mcp: i.mcp, path: i.path });
       }
       onPicked(out);
     } catch (e) {
@@ -52,13 +52,13 @@ export function StoreImport({ onClose, onPicked }: { onClose: () => void; onPick
         <button className="btn primary" disabled={!picked.length || busy} onClick={load}>{busy ? "读取中…" : "导入所选"}</button>
       </>
     }>
-      <p className="muted small">扫描 {AGENTS.map(([, n]) => n).join("、")} 的用户目录和所选项目的规则。只读取不改动，确认发布前内容不会离开本机。</p>
+      <p className="muted small">扫描 {AGENTS.map(([, n]) => n).join("、")} 的用户目录和所选项目。MCP 只取命令、地址与变量名，变量的值在读取时就丢弃，不会显示也不会上传。只读取不改动，确认发布前内容不会离开本机。</p>
       <div className="team-bar">
         <Select label="项目" value={project} onChange={setProject}
           options={[{ value: "", label: "仅用户目录" }, ...projects.map((p) => ({ value: p.id, label: p.name }))]} />
       </div>
       {error && <div className="banner warn" role="alert"><Icon name="alert" /><span className="banner-t">{error}</span></div>}
-      {!items ? <Loading /> : !groups.length ? !error && <p className="muted">没有找到规则或技能。可以换一个项目，或返回后手动填写。</p> : groups.map((g) => (
+      {!items ? <Loading /> : !groups.length ? !error && <p className="muted">没有找到规则、技能或 MCP。可以换一个项目，或返回后手动填写。</p> : groups.map((g) => (
         <fieldset key={g.kind + g.source} className="store-local">
           <legend>{SOURCE[g.source]} · {KIND[g.kind]}</legend>
           {g.rows.map((i) => (

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use devpulse_core::store_pkg::PkgFile;
 use devpulse_core::store_scan::{self, Inspection, Metadata, ScanReport};
+use devpulse_core::store_mcp::McpTemplate;
 use devpulse_runner::agents::store_import::{self, LocalItem, SkillDir};
 use tauri::State;
 
@@ -11,8 +12,8 @@ use crate::AppState;
 
 /// 本机校验与扫描，返回发布预览。命中的原文不会进入报告。
 #[tauri::command]
-pub async fn store_check(kind: String, agents: Vec<String>, files: Vec<PkgFile>, metadata: Metadata) -> Result<Inspection, String> {
-    tauri::async_runtime::spawn_blocking(move || store_scan::inspect(&kind, &agents, &files, &metadata).map(|x| x.0))
+pub async fn store_check(kind: String, agents: Vec<String>, files: Vec<PkgFile>, metadata: Metadata, mcp: Option<McpTemplate>) -> Result<Inspection, String> {
+    tauri::async_runtime::spawn_blocking(move || store_scan::inspect_with_mcp(&kind, &agents, &files, &metadata, mcp.as_ref()).map(|x| x.0))
         .await
         .map_err(|e| e.to_string())?
 }

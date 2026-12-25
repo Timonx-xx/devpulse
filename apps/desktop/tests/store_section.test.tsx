@@ -195,7 +195,7 @@ test("发新版本时预览列出每个文件的变化，并默认显示与最�
 });
 
 test("从本机导入：勾选多项后逐条上架，本机路径不上传；超限项不可选", async () => {
-  const row = { kind: "rule" as const, agents: ["claude"], source: "user" as const, description: "", bytes: 9, blocked: null };
+  const row = { kind: "rule" as const, agents: ["claude"], source: "user" as const, description: "", bytes: 9, blocked: null, mcp: null };
   vi.spyOn(api, "listProjects").mockResolvedValue([]);
   vi.spyOn(api, "storeLocalList").mockResolvedValue([
     { ...row, name: "commit", path: "~/.claude/rules/commit.md", raw_path: "/本机/commit.md" },
@@ -228,6 +228,34 @@ test("从本机导入：勾选多项后逐条上架，本机路径不上传；�
   expect(document.querySelector<HTMLInputElement>(".dialog input")!.value).toBe("");
 });
 
+test("MCP 只提交变量名与模板；团队中心未升级时不能上架", async () => {
+  const stdio = { transport: "stdio" as const, command: "npx", args: ["-y", "db-mcp@1.0.0"], url: "", env: [{ key: "DB_DSN", note: "只读账号", required: true }], headers: [] };
+  vi.spyOn(api, "storeCheck").mockResolvedValue({ manifest: { agents: ["codex"], files: [], format: 1, kind: "mcp", mcp: stdio }, report: { findings: [], warning_digest: null } });
+  await mount();
+  await click("上架");
+  await click("MCP");
+  expect(document.querySelector(".dialog")!.textContent).toContain("还不支持 MCP 条目");
+  await act(async () => root.unmount());
+  root = createRoot(el);
+  features = ["store", "store_mcp"];
+  await mount();
+  await click("上架");
+  await click("MCP");
+  await type(document.querySelector<HTMLInputElement>(".dialog input")!, "数据库");
+  await type(document.querySelector<HTMLInputElement>("[aria-label=启动命令]")!, "npx");
+  await type(document.querySelector<HTMLTextAreaElement>("[aria-label=参数]")!, "-y\ndb-mcp@1.0.0");
+  await click("添加变量");
+  await type(document.querySelector<HTMLInputElement>("[aria-label=变量名]")!, "DB_DSN");
+  await type(document.querySelector<HTMLInputElement>("[aria-label=用途]")!, "只读账号");
+  await click("请选择范围");
+  await click("通用");
+  await click("预览");
+  expect(api.storeCheck).toHaveBeenCalledWith("mcp", expect.anything(), [], expect.anything(), stdio);
+  expect(document.querySelector(".store-body .out")!.textContent).toContain("DB_DSN（必填） 只读账号");
+  await click("确认发布");
+  expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ kind: "mcp", files: [], mcp: stdio }), "a");
+});
+
 test("缺少必填项时说明还差什么", async () => {
   await mount();
   await click("上架");
@@ -248,14 +276,14 @@ test("文本编解码：保留中文，识别二进制", () => {
 });
 
 test("MCP 多服务导入只预览选中的白名单字段，确认后发送同一份模板", async () => {
+  features = ["store", "store_mcp"];
   vi.spyOn(api, "storeReadMcp").mockResolvedValue([
-    { name: "远端", transport: "http", url: "https://example.org", args: [], command: null, env_keys: [] },
-    { name: "本地示例", transport: "stdio", command: "tool", args: ["a b", "-y"], env_keys: ["API_KEY"], url: null },
+    { name: "远端", template: { transport: "http", url: "https://example.org", args: [], command: "", env: [], headers: [] } },
+    { name: "本地示例", template: { transport: "stdio", command: "tool", args: ["a b", "-y"], env: [{ key: "API_KEY", note: "", required: true }], headers: [], url: "" } },
   ]);
-  const check = vi.spyOn(api, "storeCheck").mockResolvedValue({
-    manifest: { ...manifest, kind: "mcp", files: [{ ...manifest.files[0], path: "mcp.json" }] },
-    report: { findings: [], warning_digest: null },
-  });
+  const check = vi.spyOn(api, "storeCheck").mockImplementation(async (_, agents, files, _metadata, mcp) => ({
+    manifest: { ...manifest, agents, kind: "mcp", files: [], mcp: mcp! }, report: { findings: [], warning_digest: null },
+  }));
   await mount();
   await click("上架");
   await click("MCP");
@@ -264,9 +292,9 @@ test("MCP 多服务导入只预览选中的白名单字段，确认后发送同�
   await click("请选择范围");
   await click("通用");
   await click("预览");
-  const files = check.mock.calls[0][2];
-  expect(JSON.parse(decodeText(files[0].content)!)).toEqual({ transport: "stdio", command: "tool", args: ["a b", "-y"], env_keys: ["API_KEY"] });
+  const mcp = check.mock.calls[0][4];
+  expect(mcp).toEqual({ transport: "stdio", command: "tool", args: ["a b", "-y"], env: [{ key: "API_KEY", note: "", required: true }], headers: [], url: "" });
   expect(hub().mock.calls.some(([m]) => m === "POST")).toBe(false);
   await click("确认发布");
-  expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ name: "本地示例", kind: "mcp", files }), "a");
+  expect(hub()).toHaveBeenCalledWith("POST", "/api/store/items", expect.objectContaining({ name: "本地示例", kind: "mcp", files: [], mcp }), "a");
 });

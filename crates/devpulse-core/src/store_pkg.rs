@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+use crate::store_mcp::{self, McpTemplate};
+
 pub const RULE_FILE: &str = "RULE.md";
 pub const SKILL_FILE: &str = "SKILL.md";
 pub const AGENTS: [&str; 3] = ["claude", "codex", "gemini"];
@@ -50,6 +52,9 @@ pub struct Manifest {
     pub files: Vec<FileMeta>,
     pub format: u32,
     pub kind: String,
+    /// 仅 MCP 条目有；其他条目不写出，摘要与旧版一致
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpTemplate>,
 }
 
 impl Manifest {
@@ -63,19 +68,19 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// 校验并生成清单；返回的文件内容与清单中的顺序一致。
-pub fn build(kind: &str, agents: &[String], files: &[PkgFile]) -> Result<(Manifest, Vec<Vec<u8>>), String> {
-    let (inspection, blobs) = crate::store_scan::inspect(kind, agents, files, &Default::default())?;
-    if let Some(finding) = inspection.report.findings.iter().find(|f| f.severity == crate::store_scan::Severity::Block) {
-        return Err(format!("{}：{}，请移除后再上架", finding.location, finding.message));
+pub fn build(kind: &str, agents: &[String], files: &[PkgFile], mcp: Option<&McpTemplate>) -> Result<(Manifest, Vec<Vec<u8>>), String> {
+    let (inspection, blobs) = crate::store_scan::inspect_with_mcp(kind, agents, files, &Default::default(), mcp)?;
+    if inspection.report.blocked() {
+        return Err("内容未通过安全扫描".into());
     }
     Ok((inspection.manifest, blobs))
 }
 
-pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile]) -> Result<(Manifest, Vec<Vec<u8>>), String> {
+pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile], mcp: Option<&McpTemplate>) -> Result<(Manifest, Vec<Vec<u8>>), String> {
     let main = match kind {
         "rule" => RULE_FILE,
         "skill" => SKILL_FILE,
-        "mcp" => "mcp.json",
+        "mcp" => "",
         _ => return Err("未知条目类型".into()),
     };
     let mut agents: Vec<String> = agents.to_vec();
@@ -83,6 +88,17 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile]) -> Resu
     agents.dedup();
     if agents.is_empty() || agents.iter().any(|a| !AGENTS.contains(&a.as_str())) {
         return Err("请选择适用的 Agent（Claude、Codex 或 Gemini）".into());
+    }
+    if kind == "mcp" {
+        if !files.is_empty() {
+            return Err("MCP 条目不能附带文件".into());
+        }
+        let mcp = mcp.ok_or("缺少 MCP 模板")?;
+        store_mcp::validate(mcp)?;
+        return Ok((Manifest { agents, files: Vec::new(), format: 1, kind: kind.into(), mcp: Some(mcp.clone()) }, Vec::new()));
+    }
+    if mcp.is_some() {
+        return Err("只有 MCP 条目可以包含 MCP 模板".into());
     }
     if files.len() > MAX_FILES {
         return Err(format!("文件过多，最多 {MAX_FILES} 个"));
@@ -113,12 +129,6 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile]) -> Resu
     if text.trim().is_empty() {
         return Err(format!("{main} 不能为空"));
     }
-    if kind == "mcp" {
-        if decoded.len() != 1 || body.1 || text.len() > MAX_RULE {
-            return Err("MCP 只能包含一个不超过 64 KiB 的非可执行 mcp.json".into());
-        }
-        crate::store_mcp::scan_input(text)?;
-    }
     if kind == "rule" {
         if decoded.len() != 1 {
             return Err(format!("规则只能包含 {RULE_FILE}"));
@@ -135,7 +145,7 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile]) -> Resu
         metas.push(FileMeta { script: is_script(&path, &bytes, exec), sha256: hex(&bytes), size: bytes.len(), path });
         contents.push(bytes);
     }
-    Ok((Manifest { agents, files: metas, format: 1, kind: kind.into() }, contents))
+    Ok((Manifest { agents, files: metas, format: 1, kind: kind.into(), mcp: None }, contents))
 }
 
 /// 仅作提醒，不代表安全检测。
@@ -196,19 +206,34 @@ mod tests {
         PkgFile::new(path.into(), body.as_bytes(), false)
     }
     fn pkg(kind: &str, files: &[PkgFile]) -> Result<Manifest, String> {
-        build(kind, &["codex".into(), "claude".into()], files).map(|x| x.0)
+        build(kind, &["codex".into(), "claude".into()], files, None).map(|x| x.0)
     }
 
     #[test]
     fn digest_ignores_input_order_and_tracks_content() {
         let a = pkg("skill", &[f("SKILL.md", "说明"), f("run", "#!/bin/sh\necho 1")]).unwrap();
-        let b = build("skill", &["claude".into(), "codex".into(), "codex".into()], &[f("run", "#!/bin/sh\necho 1"), f("SKILL.md", "说明")]).unwrap().0;
+        let b = build("skill", &["claude".into(), "codex".into(), "codex".into()], &[f("run", "#!/bin/sh\necho 1"), f("SKILL.md", "说明")], None).unwrap().0;
         assert_eq!(a.digest(), b.digest());
         assert_eq!(a.files.iter().map(|x| x.script).collect::<Vec<_>>(), [false, true]);
         assert_ne!(a.digest(), pkg("skill", &[f("SKILL.md", "说明2"), f("run", "#!/bin/sh\necho 1")]).unwrap().digest());
         let mut exec = f("tool", "x");
         exec.exec = true;
         assert!(pkg("skill", &[f("SKILL.md", "说明"), exec]).unwrap().files[1].script);
+    }
+
+    #[test]
+    fn mcp_packages_carry_template_only() {
+        let t = McpTemplate { command: "npx".into(), args: vec!["-y".into(), "x@1.0.0".into()], transport: "stdio".into(), ..Default::default() };
+        let agents = ["claude".to_string()];
+        let m = build("mcp", &agents, &[], Some(&t)).unwrap().0;
+        let mut other = t.clone();
+        other.args[1] = "x@1.0.1".into();
+        assert_ne!(m.digest(), build("mcp", &agents, &[], Some(&other)).unwrap().0.digest());
+        assert!(build("mcp", &agents, &[f("a", "x")], Some(&t)).is_err());
+        assert!(build("rule", &agents, &[f("RULE.md", "x")], Some(&t)).is_err());
+        // 旧条目的清单不含 mcp 字段，摘要不变
+        let rule = serde_json::to_string(&pkg("rule", &[f("RULE.md", "x")]).unwrap()).unwrap();
+        assert!(!rule.contains("mcp"));
     }
 
     #[test]
@@ -234,7 +259,7 @@ mod tests {
             pkg("skill", &[f("README.md", "x")]),
             pkg("skill", &[f("SKILL.md", "x"), f("big", &"x".repeat(MAX_FILE + 1))]),
             pkg("mcp", &[]),
-            build("rule", &["cursor".into()], &[f("RULE.md", "x")]).map(|x| x.0),
+            build("rule", &["cursor".into()], &[f("RULE.md", "x")], None).map(|x| x.0),
         ] {
             assert!(bad.is_err());
         }

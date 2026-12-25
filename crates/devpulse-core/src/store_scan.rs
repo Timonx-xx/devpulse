@@ -57,7 +57,17 @@ pub fn inspect(
     files: &[PkgFile],
     metadata: &Metadata,
 ) -> Result<(Inspection, Vec<Vec<u8>>), String> {
-    let (manifest, blobs) = crate::store_pkg::assemble(kind, agents, files)?;
+    inspect_with_mcp(kind, agents, files, metadata, None)
+}
+
+pub fn inspect_with_mcp(
+    kind: &str,
+    agents: &[String],
+    files: &[PkgFile],
+    metadata: &Metadata,
+    mcp: Option<&crate::store_mcp::McpTemplate>,
+) -> Result<(Inspection, Vec<Vec<u8>>), String> {
+    let (manifest, blobs) = crate::store_pkg::assemble(kind, agents, files, mcp)?;
     let report = scan(metadata, Some((&manifest, &blobs)));
     Ok((Inspection { manifest, report }, blobs))
 }
@@ -236,24 +246,29 @@ pub fn scan(metadata: &Metadata, package: Option<(&Manifest, &[Vec<u8>])>) -> Sc
         scan_text(&mut report.findings, label, "", value);
     }
     if let Some((manifest, blobs)) = package {
+        if let Some(mcp) = &manifest.mcp {
+            let command = std::iter::once(mcp.command.as_str())
+                .chain(mcp.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            scan_text(&mut report.findings, "MCP 命令与参数", "", &command);
+            scan_text(&mut report.findings, "MCP 地址", "", &mcp.url);
+            for (i, var) in mcp.env.iter().chain(&mcp.headers).enumerate() {
+                let location = format!("MCP 变量或请求头 {}", i + 1);
+                scan_text(
+                    &mut report.findings,
+                    &location,
+                    "",
+                    &format!("{}\n{}", var.key, var.note),
+                );
+            }
+        }
         for (i, (file, bytes)) in manifest.files.iter().zip(blobs).enumerate() {
             let location = format!("文件 {} 的路径", i + 1);
             scan_text(&mut report.findings, &location, &file.path, &file.path);
             let location = format!("文件 {} 的内容", i + 1);
             let text = String::from_utf8_lossy(bytes);
-            if manifest.kind == "mcp" {
-                match crate::store_mcp::scan_input(&text) {
-                    Ok(input) => scan_text(&mut report.findings, &location, "", &input),
-                    Err(_) => report.findings.push(Finding {
-                        severity: Severity::Block,
-                        code: "invalid_mcp",
-                        location: location.clone(),
-                        message: "MCP 模板无效",
-                    }),
-                }
-            } else {
-                scan_text(&mut report.findings, &location, "", &text);
-            }
+            scan_text(&mut report.findings, &location, "", &text);
             if matches!(text, std::borrow::Cow::Owned(_)) || text.contains('\0') {
                 report.findings.push(Finding {
                     severity: Severity::Warning,

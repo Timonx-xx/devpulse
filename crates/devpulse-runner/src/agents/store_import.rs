@@ -1,23 +1,29 @@
-//! 从本机 Agent 目录与项目目录导入规则、技能到共享中心的上架草稿。
+//! 从本机 Agent 目录与项目目录导入规则、技能与 MCP 到共享中心的上架草稿。
 //!
 //! 只读：清单来自 `discovery_cache` 的扫描结果，正文只能按清单内的路径读取，不接受任意路径。
+//! MCP 配置在解析时即丢弃变量与请求头的值，只有脱敏后的模板会离开本模块。
 //! 读到的内容只回到本机界面，用户预览并确认后才会上传。
 
 use std::path::{Path, PathBuf};
 
+use devpulse_core::store_mcp::{self, McpTemplate};
 use devpulse_core::store_pkg::{MAX_FILE, MAX_FILES, MAX_RULE, MAX_TOTAL, PkgFile, RULE_FILE, SKILL_FILE};
 use serde::Serialize;
+use serde_json::Value;
 
 use super::discovery_cache::{
-    MAX_RULE_FILE_BYTES, ParsedNativeContext, display_with_tilde, normalize_path_key, read_text_capped, scan_skills_in_dir,
+    MAX_RULE_FILE_BYTES, ParsedNativeContext, codex_home_dir, display_with_tilde, normalize_path_key, read_text_capped, scan_skills_in_dir,
 };
+
+/// `~/.claude.json` 含历史记录，常有数 MB。
+const MAX_CONFIG: u64 = 16 * 1024 * 1024;
 
 /// 共享中心支持的三类 Agent，与 `store_pkg::AGENTS` 一致。
 pub use devpulse_core::store_pkg::AGENTS;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LocalItem {
-    /// `rule` | `skill`
+    /// `rule` | `skill` | `mcp`
     pub kind: String,
     /// 读取该文件的 Agent；同一文件被多个 Agent 读取时合并为一项
     pub agents: Vec<String>,
@@ -32,6 +38,8 @@ pub struct LocalItem {
     pub bytes: u64,
     /// 不能上架的原因
     pub blocked: Option<String>,
+    /// 已脱敏的 MCP 模板
+    pub mcp: Option<McpTemplate>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +83,16 @@ pub fn list(parsed: &[(&str, ParsedNativeContext)], root: Option<&Path>, home: O
             skill_item("gemini", "user".into(), name, desc, disp, raw)
         });
     }
+    for (agent, ..) in parsed {
+        for (path, source, name, mcp) in local_mcps(agent, root, home) {
+            let raw_path = format!("{}#{name}", crate::storage::display_path(&path));
+            let blocked = store_mcp::validate(&mcp).err();
+            push(agent, LocalItem {
+                kind: "mcp".into(), agents: vec![agent.to_string()], source: source.into(), name, description: String::new(),
+                path: display_with_tilde(&path, home), raw_path, bytes: 0, blocked, mcp: Some(mcp),
+            });
+        }
+    }
     out.sort_by(|a, b| (&a.kind, &a.source, &a.path).cmp(&(&b.kind, &b.source, &b.path)));
     out
 }
@@ -91,6 +109,74 @@ fn gemini_cli(home: Option<&Path>) -> Vec<(&'static str, String, String, PathBuf
     out
 }
 
+/// 各 Agent 配置文件里的 MCP。
+fn local_mcps(agent: &str, root: Option<&Path>, home: Option<&Path>) -> Vec<(PathBuf, &'static str, String, McpTemplate)> {
+    let mut files: Vec<(PathBuf, &'static str)> = Vec::new();
+    match agent {
+        "codex" => {
+            files.extend(codex_home_dir(home).map(|d| (d.join("config.toml"), "user")));
+            files.extend(root.map(|r| (r.join(".codex/config.toml"), "project")));
+        }
+        "claude" => {
+            files.extend(home.map(|h| (h.join(".claude.json"), "user")));
+            files.extend(root.map(|r| (r.join(".mcp.json"), "project")));
+        }
+        "gemini" => {
+            for rel in [".gemini/settings.json", ".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] {
+                files.extend(home.map(|h| (h.join(rel), "user")));
+            }
+            files.extend(root.map(|r| (r.join(".gemini/settings.json"), "project")));
+        }
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for (path, source) in files {
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_CONFIG) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let toml = path.extension().is_some_and(|e| e == "toml");
+        let Some(cfg) = (if toml { toml::from_str::<Value>(&text).ok() } else { serde_json::from_str(&text).ok() }) else { continue };
+        let mut add = |servers: Option<&Value>, source| {
+            for (name, server) in servers.and_then(Value::as_object).into_iter().flatten() {
+                if let Some(t) = template(server) {
+                    out.push((path.clone(), source, name.clone(), t));
+                }
+            }
+        };
+        add(cfg.get(if toml { "mcp_servers" } else { "mcpServers" }), source);
+        // Claude 按项目路径存放的个人配置
+        if let (Some(root), Some(projects)) = (root, cfg.get("projects").and_then(Value::as_object)) {
+            let want = normalize_path_key(&root.to_string_lossy());
+            for (_, p) in projects.iter().filter(|(k, _)| normalize_path_key(k) == want) {
+                add(p.get("mcpServers"), "project");
+            }
+        }
+    }
+    out
+}
+
+/// 只取结构与名称；`env`、`headers` 的值不读出。
+fn template(server: &Value) -> Option<McpTemplate> {
+    let text = |keys: &[&str]| keys.iter().find_map(|k| server.get(*k).and_then(Value::as_str)).unwrap_or("").trim().to_string();
+    let keys = |names: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = names.iter().filter_map(|n| server.get(*n).and_then(Value::as_object)).flat_map(|m| m.keys().cloned()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let (command, url) = (text(&["command"]), text(&["url", "httpUrl", "serverUrl"]));
+    if command.is_empty() && url.is_empty() {
+        return None;
+    }
+    let args: Vec<String> = server.get("args").and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.as_str().map(Into::into)).collect();
+    let mut headers = keys(&["headers", "http_headers", "env_http_headers"]);
+    if server.get("bearer_token_env_var").is_some() && !headers.iter().any(|h| h.eq_ignore_ascii_case("authorization")) {
+        headers.push("Authorization".into());
+    }
+    Some(store_mcp::from_local(&command, &args, &url, &keys(&["env"]), &headers))
+}
+
 fn rule_item(agent: &str, source: String, path: String, raw_path: String, bytes: u64) -> LocalItem {
     // AGENTS.md 这类固定文件名不能当条目名，留空由用户填写
     let stem = Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -99,11 +185,12 @@ fn rule_item(agent: &str, source: String, path: String, raw_path: String, bytes:
         kind: "rule".into(), agents: vec![agent.into()], source, name: if generic { String::new() } else { stem },
         description: String::new(), path, raw_path, bytes,
         blocked: (bytes > MAX_RULE as u64).then(|| "超过 64 KiB，请拆分后再上架".into()),
+        mcp: None,
     }
 }
 
 fn skill_item(agent: &str, source: String, name: String, description: String, path: String, raw_path: String) -> LocalItem {
-    LocalItem { kind: "skill".into(), agents: vec![agent.into()], source, name, description, path, raw_path, bytes: 0, blocked: None }
+    LocalItem { kind: "skill".into(), agents: vec![agent.into()], source, name, description, path, raw_path, bytes: 0, blocked: None, mcp: None }
 }
 
 /// 读取清单内某一项的正文；不在清单内的路径一律拒绝。
@@ -112,6 +199,9 @@ pub fn read(items: &[LocalItem], raw_path: &str) -> Result<SkillDir, String> {
     let item = items.iter().find(|i| normalize_path_key(&i.raw_path) == want).ok_or("该文件不在扫描结果中，请重新扫描")?;
     if let Some(reason) = &item.blocked {
         return Err(reason.clone());
+    }
+    if item.kind == "mcp" {
+        return Ok(SkillDir { name: item.name.clone(), files: Vec::new() });
     }
     let path = Path::new(&item.raw_path);
     if item.kind == "skill" {
@@ -186,7 +276,7 @@ fn reads_skill_directory_and_refuses_symlinks_and_oversize() {
     let got = read_skill(&root).unwrap();
     assert_eq!(got.name, "review");
     assert_eq!(got.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["SKILL.md", "scripts/run.sh"]);
-    assert!(devpulse_core::store_pkg::build("skill", &["claude".into()], &got.files).unwrap().0.files[1].script);
+    assert!(devpulse_core::store_pkg::build("skill", &["claude".into()], &got.files, None).unwrap().0.files[1].script);
     std::fs::write(root.join("big"), vec![0; MAX_FILE + 1]).unwrap();
     assert!(read_skill(&root).is_err());
     std::fs::remove_file(root.join("big")).unwrap();
@@ -236,4 +326,31 @@ fn lists_agent_dirs_and_reads_only_listed_paths() {
     assert_eq!(read(&items, &find("review").raw_path).unwrap().files.len(), 2);
     assert!(read(&items, &find("big").raw_path).unwrap_err().contains("64 KiB"));
     assert!(read(&items, &root.join("private.md").to_string_lossy()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_configs_become_templates_without_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(root.join(".codex")).unwrap();
+    std::fs::create_dir_all(root.join(".gemini")).unwrap();
+    let value = format!("Zz{}", "7k".repeat(14));
+    std::fs::write(root.join(".codex/config.toml"), format!(
+        "[mcp_servers.db]\ncommand = \"/opt/bin/uvx\"\nargs = [\n  \"db-mcp==1.0\",\n  \"--token\", \"{value}\",\n]\n[mcp_servers.db.env]\nDB_DSN = \"{value}\"\n"
+    )).unwrap();
+    std::fs::write(root.join(".mcp.json"), format!(
+        r#"{{"mcpServers":{{"docs":{{"type":"http","url":"https://docs.example.com/mcp?key={value}","headers":{{"X-Api-Key":"{value}"}}}},"empty":{{}}}}}}"#
+    )).unwrap();
+    std::fs::write(root.join(".gemini/settings.json"), "不是 JSON").unwrap();
+    let all: Vec<_> = AGENTS.iter().flat_map(|a| local_mcps(a, Some(&root), None)).filter(|m| m.1 == "project").collect();
+    assert_eq!(all.iter().map(|m| m.2.as_str()).collect::<Vec<_>>(), ["docs", "db"]);
+    assert_eq!(all[0].3.url, "https://docs.example.com/mcp?key=${KEY}");
+    assert_eq!(all[0].3.headers[0].key, "X-Api-Key");
+    assert_eq!(all[1].3.args, ["db-mcp==1.0", "--token", "${TOKEN}"]);
+    assert_eq!(all[1].3.command, "uvx");
+    for m in &all {
+        assert!(!serde_json::to_string(&m.3).unwrap().contains(&value));
+        store_mcp::validate(&m.3).unwrap();
+    }
 }

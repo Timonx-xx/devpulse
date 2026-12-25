@@ -10,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_core::sanitize::detect_secret_reason;
+use devpulse_core::store_mcp::McpTemplate;
 use devpulse_core::store_pkg::{self, Manifest, PkgFile};
 use devpulse_core::store_scan::{self, Finding, Inspection, Metadata, ScanReport, Severity};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -251,6 +252,8 @@ pub struct NewItem {
     agents: Vec<String>,
     files: Vec<PkgFile>,
     #[serde(default)]
+    mcp: Option<McpTemplate>,
+    #[serde(default)]
     forked_from: Option<String>,
     #[serde(default)]
     warning_digest: Option<String>,
@@ -264,7 +267,7 @@ pub async fn create(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
     let slug = slug(&req.kind, req.slug.as_deref(), &id)?;
     let metadata = Metadata { name: name.clone(), summary: summary.clone(), slug: req.slug.unwrap_or_default(), ..Metadata::default() };
     let (Inspection { manifest: m, report }, blobs) =
-        store_scan::inspect(&req.kind, &req.agents, &req.files, &metadata).map_err(|e| bad(&e))?;
+        store_scan::inspect_with_mcp(&req.kind, &req.agents, &req.files, &metadata, req.mcp.as_ref()).map_err(|e| bad(&e))?;
     enforce_scan(&report, req.warning_digest.as_deref())?;
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -372,6 +375,8 @@ pub struct NewVersion {
     agents: Vec<String>,
     files: Vec<PkgFile>,
     #[serde(default)]
+    mcp: Option<McpTemplate>,
+    #[serde(default)]
     changelog: String,
     #[serde(default)]
     warning_digest: Option<String>,
@@ -386,7 +391,7 @@ pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<
     let changelog = text("版本说明", &req.changelog, 500, false)?;
     let metadata = Metadata { changelog: changelog.clone(), ..Metadata::default() };
     let (Inspection { manifest: m, report }, blobs) =
-        store_scan::inspect(&kind, &req.agents, &req.files, &metadata).map_err(|e| bad(&e))?;
+        store_scan::inspect_with_mcp(&kind, &req.agents, &req.files, &metadata, req.mcp.as_ref()).map_err(|e| bad(&e))?;
     enforce_scan(&report, req.warning_digest.as_deref())?;
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -689,22 +694,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_only_accepts_templates_and_scans_split_arguments() {
+    async fn mcp_scan_binds_confirmation_to_arguments() {
         let (h, [_, amy, ..]) = setup();
-        let post = |template: Value| {
-            let files = json!([{"path":"mcp.json","content":STANDARD.encode(template.to_string())}]);
-            let req = json!({"kind":"mcp","name":"工具","agents":["codex"],"files":files});
+        let post = |command: &str, args: Value, digest: Option<String>| {
+            let req = json!({"kind":"mcp","name":"工具","agents":["codex"],"files":[],
+                "mcp":{"transport":"stdio","command":command,"args":args},"warning_digest":digest});
             create(State(h.clone()), amy.clone(), Json(serde_json::from_value(req).unwrap()))
         };
-        let mut template = json!({"transport":"stdio","command":"tool","args":[],"env_keys":["API_KEY"]});
-        template["env"] = json!({"API_KEY":"opaque-value"});
-        assert!(post(template.clone()).await.is_err());
-        template.as_object_mut().unwrap().remove("env");
-        template["args"] = json!(["--api-key", "opaque-value"]);
-        assert_eq!(post(template.clone()).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+        let template = McpTemplate { transport: "stdio".into(), command: "tool".into(), args: vec!["8.8.8.8".into()], ..Default::default() };
+        let meta = Metadata { name: "工具".into(), ..Metadata::default() };
+        let digest = store_scan::inspect_with_mcp("mcp", &["codex".into()], &[], &meta, Some(&template)).unwrap().0.report.warning_digest;
+        assert!(digest.is_some());
+        assert_eq!(post("rm", json!(["-rf","/"]), digest.clone()).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(post("tool", json!(["8.8.4.4"]), digest.clone()).await.unwrap_err().0, StatusCode::CONFLICT);
         assert!(names(&h, &amy).await.is_empty());
-        template["args"] = json!(["--stdio"]);
-        assert_eq!(post(template).await.unwrap().0["item"]["kind"], "mcp");
+        assert!(post("tool", json!(["8.8.8.8"]), digest).await.is_ok());
     }
 
     #[tokio::test]
@@ -765,6 +769,15 @@ mod tests {
         }
         let _ = post(skill("review")).await.unwrap();
         assert_eq!(post(skill("review")).await.unwrap_err().0, StatusCode::CONFLICT);
+        // MCP 只存变量名；参数里夹带的值由服务端再次拦下，且不落库
+        let mcp = |args: Value| json!({"kind":"mcp","name":"数据库","agents":["codex"],"files":[],
+            "mcp":{"transport":"stdio","command":"npx","args":args,"env":[{"key":"DB_DSN","note":"只读","required":true}]}});
+        let v = post(mcp(json!(["-y", "db-mcp@1.0.0", "${DB_DSN}"]))).await.unwrap().0;
+        let got = get_version(State(h.clone()), amy.clone(), Path((v["item"]["id"].as_str().unwrap().into(), 1))).await.unwrap().0;
+        assert_eq!(got["manifest"]["mcp"]["env"][0], json!({"key":"DB_DSN","note":"只读","required":true}));
+        assert_eq!(post(mcp(json!(["--token", "short-value"]))).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert!(serde_json::from_value::<NewItem>(json!({"kind":"mcp","name":"x","agents":[],"files":[],
+            "mcp":{"transport":"stdio","command":"npx","env":[{"key":"A","value":"b"}]}})).is_err());
         // 未知字段（如夹带变量值）直接拒绝
         assert!(serde_json::from_value::<NewItem>(json!({"kind":"mcp","name":"x","agents":[],"files":[],"env":{"A":"b"}})).is_err());
     }
