@@ -1,8 +1,8 @@
 # DevPulse Hub 部署与管理教程
 
-DevPulse Hub 是 DevPulse v2 的自托管团队中心（单 Rust 二进制 + SQLite WAL），提供账号与权限、邀请码、通讯录在线状态、`#H-xx` 协作胶囊接力与团队任务动态同步。
+DevPulse Hub 使用 Rust 和 SQLite WAL，提供账号与权限、项目、提单、协作胶囊、共享知识库、共享中心和备份接口。Hub 存储主动分享的内容（包括技能脚本）、团队元数据、加密快照和校验回执。Agent 在成员机器执行，不通过 Hub 代理模型订阅。
 
-Hub **不存储代码、不存储会话内容、不代理个人模型订阅**，仅保存账号、邀请码、协作胶囊与任务元数据。
+已有部署直接看[面板或 Compose 更新与回滚](#7-多端备份上线与回滚)。首次创建管理员使用的初始化口令和团队备份的恢复口令用途不同。
 
 ---
 
@@ -19,7 +19,7 @@ Hub **不存储代码、不存储会话内容、不代理个人模型订阅**，
 在仓库根目录（`main` 分支）执行：
 
 ```bash
-docker compose up -d --build
+DEVPULSE_BUILD_COMMIT=$(git rev-parse HEAD) docker compose up -d --build
 ```
 
 默认配置：
@@ -34,15 +34,13 @@ docker compose ps
 curl -s http://127.0.0.1:7878/api/health
 ```
 
-正常返回示例（首次部署 `initialized` 为 `false`）：
-```json
-{"commit":null,"features":["owner","audit","store","store_mcp","store_scan","store_history"],"initialized":false,"ok":true,"schema":7,"service":"devpulse-hub","version":"0.2.0"}
-```
+首次部署会返回 `initialized: false`。已有团队应核对 `team_id`，并确认 `ok` 为真。构建时传入的 `commit` 应与目标提交一致。容器健康只说明服务可响应，不能代替功能核对。
 
-`healthy` 只说明有程序在运行，不说明是哪一版。`commit` 是构建当前程序的源码提交，应与部署目录的 `git rev-parse HEAD` 一致；没有这个字段说明运行的仍是旧程序。更新脚本会自动传入并核对，手动升级请执行：
-```bash
-git pull && DEVPULSE_BUILD_COMMIT=$(git rev-parse HEAD) docker compose up -d --build
-```
+| 使用场景 | `features` 需包含 |
+| --- | --- |
+| 共享中心上架与历史 | `store`、`store_mcp`、`store_scan`、`store_history` |
+| 产品映射与扩展范围 | `store_layouts` |
+| 多端备份状态和初始化 | `replica_backup` |
 
 ### 1.3 常用自定义项
 
@@ -176,7 +174,7 @@ sudo devpulse-upgrade.sh check      # 只检查，输出一行 JSON
 sudo devpulse-upgrade.sh upgrade    # 拉代码、重建容器、等健康检查
 ```
 
-用拥有 `/opt/DevPulse` 的账号运行；换账号时 git 会以目录属主不符为由拒绝，脚本会把原因放进 `reason`。升级前先按上文备份数据。
+使用实际部署目录的属主账号运行；换账号时 git 会以目录属主不符为由拒绝，脚本会把原因放进 `reason`。升级前先按上文备份数据。
 
 | `status` | 含义 | 面板应显示 |
 | --- | --- | --- |
@@ -188,36 +186,9 @@ sudo devpulse-upgrade.sh upgrade    # 拉代码、重建容器、等健康检查
 
 面板只有拿到 `up_to_date` 才能显示「已是最新」；输出为空、不是 JSON 或出现其他取值时，一律按检查失败处理。
 
-- 配置写着已删除的旧分支 `v2-rust` 时，脚本自动改成 `main`，原文件备份为 `/etc/devpulse-upgrade.conf.bak-<时间>`。
 - 部署目录有本地改动时拒绝升级。自定义端口、挂载请写进 `.env` 或 `docker-compose.override.yml`。
-- 失败后不会自动退回旧版，因为数据库可能已迁移。升级前的代码版本保留在 `refs/devpulse-upgrade/<时间>`。
+- 失败后不会自动回退，因为数据库可能已迁移。升级前的代码版本保留在 `refs/devpulse-upgrade/<时间>`。
 - 日志在 `/var/log/devpulse-upgrade.log`。
-
-### 旧更新面板改为跟踪 main
-
-服务器上自行部署的旧面板不在本仓库里，升级 Hub 不会改到它。先找出写着旧分支名的文件：
-
-```bash
-sudo grep -rnI --exclude-dir=.git --exclude-dir=target "v2-rust" /opt /etc/systemd/system /etc/cron* /var/spool/cron /usr/local 2>/dev/null
-sudo grep -rlI --exclude-dir=.git "devpulse-upgrade" /opt /etc /usr/local /root 2>/dev/null
-git -C /opt/DevPulse branch --show-current; git -C /opt/DevPulse config --get-all remote.origin.fetch
-```
-
-第二条列出的文件里，写入 `/var/log/devpulse-upgrade.log` 的就是面板或它调用的脚本。推荐把其中的检查、升级命令换成上面的脚本；只想最小改动时：
-
-1. 备份该文件，把跟踪分支 `v2-rust` 改成 `main`（`origin/v2-rust` 改成 `origin/main`）。版本号标签 `v…-v2-rust.…` 里的同名片段不要改。
-2. 找到比较版本的判断，补上「远端版本为空即检查失败」，不要让空值落进「已是最新」分支。
-3. 让部署目录切到 `main`：
-
-```bash
-cd /opt/DevPulse && git status --short      # 有改动先处理
-git remote set-branches origin main && git fetch origin
-git checkout -B main origin/main
-```
-
-4. 改的是 systemd 单元时执行 `sudo systemctl daemon-reload`，再重启面板服务。
-
----
 
 ## 6. 常见问题
 
@@ -227,44 +198,21 @@ git checkout -B main origin/main
 | 桌面端提示「无法连接团队中心」 | 确认服务器防火墙已放行 `7878` 端口，并在宿主机 `curl http://127.0.0.1:7878/api/health` 验证 |
 | 登录连续失败后提示 429 | 同一用户名 60 秒固定窗口内最多允许失败 5 次，等待窗口结束即可重试 |
 | 成员被误停用 | 管理员在 **团队 → 通讯录** 点击该成员行的 **启用**，成员重新登录即可 |
-| 共享中心提示程序缺少能力，但更新面板显示已是最新 | 代码更新了但容器没有重建。按 1.2 执行重建命令，再确认 `/api/health` 的 `features` 含 `store` |
+| 共享中心提示程序缺少能力，但更新面板显示已是最新 | 代码更新了但容器没有重建。按第 7 节重建，再按 1.2 核对能力 |
 | 全部管理员忘记密码 | 联系运维保全整卷并核实账号恢复方案，禁止清空数据库 |
 
 ## 桌面与 Hub 升级顺序
 
 先升级 Hub，再分批升级桌面。协议号独立于安装包版本。桌面登录和恢复连接前读取匿名 GET /api/health，成功结果按地址缓存 60 秒。业务请求和 SSE 携带 X-DevPulse-Protocol，Hub 对越界请求返回 426。
 
-| 桌面协议 | Hub 接受范围 | 操作 |
-| --- | --- | --- |
-| 旧版无请求头 | 当前 1–1 | 保留旧接口兼容，尽快更新桌面 |
-| 当前 1 | 旧版无范围或上限低于 1 | 先升级 Hub |
-| 当前 1 | 含 1 | 可连接 |
-| 当前 1 | 下限高于 1 | 先升级桌面 |
+遇到 HTTP 426 时，核对桌面发送的协议号是否在 Hub 声明的 `protocol_min` 和 `protocol_max` 之间。先更新协议范围落后的一端。
 
-### Schema v6：三层角色、审计与共享中心
+### 权限、上架与备份边界
 
-必须先升级 Hub，再升级桌面端。首次启动自动备份为 `hub.db.pre-v6-*.bak`，失败自动回滚。
-- 最早创建的已启用管理员自动成为超级管理员，并通知全部管理员。人选不对时，用移交或 `owner set` 更换。没有已启用管理员时留空，由 `owner set` 指定。
-- 管理员不能再任免、停用、注销其他管理员，也不能关闭团队；未用完的管理员邀请码在升级时作废。
-- 旧桌面端可继续使用，但「转让管理员」会提示升级桌面端。新桌面端连接旧 Hub 时，共享中心提示先升级 Hub，其余功能照旧。
-- 新增 `owner_transfers`、`audit_logs`、`store_items`、`store_versions`、`store_blobs`。共享中心条目与审计只随 `hub.db` 备份，不进入全员加密副本；超级管理员会进入副本。
-- 反向代理需允许至少 8 MiB 的请求体，否则较大的技能无法上架。
-
-迁移后旧版 Hub 会拒绝打开 v6 库，回退须恢复升级前的 `hub.db.pre-v6-*.bak`。
-
-### Schema v7：共享中心安全扫描
-
-先升级 Hub，再升级桌面端。首次启动自动备份为 `hub.db.pre-v7-*.bak`，失败自动回滚；迁移只给 `store_versions` 增加 `scan_json` 一列。旧版 Hub 会拒绝打开 v7 库，回退须恢复该备份。
-
-- 上架、发新版本时由 Hub 重新扫描，不采信桌面端结论。密钥、本机用户路径和破坏系统的命令直接拒绝。公网或内网 IP、设备标识、提示词注入等提醒须确认，随版本保存。
-- 升级前发布的版本没有历史扫描记录，恢复上架时仍会复扫。
-- 扫描只匹配已知模式，不代表内容安全。
-
-### Schema v5：胶囊类别
-
-Hub 库版本由 v4 升至 v5：新增 `capsules.category`，首次启动时先自动备份，再按存量标题前缀回填类别，不改标题与更新时间。
-先升级 Hub，再升级桌面端。桌面端先升级时仍可发胶囊和按标题前缀显示类别，但旧 Hub 不保存类别字段，飞书提单也不会自动归类；Hub 升级时会按标题前缀补齐。
-迁移后旧版 Hub 会拒绝打开 v5 库，回退须恢复升级前的 `hub.db.pre-v5-*.bak`。
+- 超级管理员可移交所有权。普通管理员不能任免、停用或注销其他管理员，也不能关闭团队。
+- 反向代理需允许至少 8 MiB 的请求体。上架或发布新版本时，Hub 对内容独立复扫，详见[共享中心指南](store-install.md)。恢复上架也会复扫。
+- 当前数据库为 Schema v7。副本相关附表在启动时幂等建立。同一 Schema 更新不一定触发自动数据库备份，运维需先冷备。
+- 共享中心条目与审计保存在 `hub.db`，不在成员加密快照中。请保留原卷的独立备份，覆盖这些数据以及最新的集成配置。
 
 ## 升级失败与恢复入口
 
@@ -293,6 +241,7 @@ Hub 库版本由 v4 升至 v5：新增 `capsules.category`，首次启动时先�
 set -eu
 : "${RELEASE_TAG:?请先指定完整发布标签}"
 git fetch --tags
+git diff --quiet && git diff --cached --quiet || exit 1
 git rev-parse --verify "$RELEASE_TAG^{commit}"
 cid=$(docker compose ps -q devpulse-hub)
 test -n "$cid"
