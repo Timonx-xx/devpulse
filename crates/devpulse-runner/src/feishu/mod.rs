@@ -659,12 +659,13 @@ impl FeishuService {
         // 3. 按文档类型拉取全部子表/正文原始数据并收割人名
         match effective_type {
             FeishuDocType::Bitable => {
-                let (title_opt, fetched_tables) = self
+                let (title_opt, fetched_tables, listed_all) = self
                     .fetch_bitable_all_tables(&cfg.api_base, &token, &effective_token, binding.table_id.as_deref())
                     .await?;
                 if let Some(t) = title_opt.filter(|s| !s.is_empty()) {
                     doc_title = t;
                 }
+                scope.all_tables = listed_all;
                 for ft in &fetched_tables {
                     parser::harvest_bitable_users(&ft.records, &mut user_names, &mut unresolved_ids);
                 }
@@ -728,9 +729,10 @@ impl FeishuService {
                 markdown_body = md;
             }
             FeishuDocType::Sheet => {
-                let (title_opt, sheets) = self
+                let (title_opt, sheets, listed_all) = self
                     .fetch_all_sheets(&cfg.api_base, &token, &effective_token, resolved_table_id.as_deref())
                     .await?;
+                scope.all_tables = listed_all;
                 if let Some(t) = title_opt.filter(|s| !s.is_empty()) {
                     doc_title = t;
                 }
@@ -913,7 +915,7 @@ impl FeishuService {
                 md
             }
             FeishuDocType::Bitable => {
-                let (title_opt, tables) = self
+                let (title_opt, tables, _) = self
                     .fetch_bitable_all_tables(&cfg.api_base, &token, &effective_token, parsed.table_id.as_deref())
                     .await?;
                 if let Some(t) = title_opt.filter(|s| !s.trim().is_empty()) {
@@ -944,7 +946,7 @@ impl FeishuService {
                 sections.join("\n\n")
             }
             FeishuDocType::Sheet => {
-                let (title_opt, sheets) = self
+                let (title_opt, sheets, _) = self
                     .fetch_all_sheets(&cfg.api_base, &token, &effective_token, parsed.table_id.as_deref())
                     .await?;
                 if let Some(t) = title_opt.filter(|s| !s.trim().is_empty()) {
@@ -1009,7 +1011,7 @@ impl FeishuService {
         } else if let Some(first) = binding.tables.first() {
             first.table_id.clone()
         } else {
-            let (_, tables) = self.fetch_bitable_all_tables(&cfg.api_base, &token, &app_token, None).await?;
+            let (_, tables, _) = self.fetch_bitable_all_tables(&cfg.api_base, &token, &app_token, None).await?;
             tables
                 .first()
                 .map(|t| t.table_id.clone())
@@ -1543,14 +1545,14 @@ impl FeishuService {
         }
     }
 
-    /// 枚举多维表格 Base 下的全部子表并逐表拉取字段与记录。
+    /// 枚举多维表格 Base 下的全部子表并逐表拉取字段与记录；末项表示子表清单是否完整。
     async fn fetch_bitable_all_tables(
         &self,
         api_base: &str,
         token: &str,
         app_token: &str,
         fallback_table_id: Option<&str>,
-    ) -> Result<(Option<String>, Vec<FetchedBitableTable>), String> {
+    ) -> Result<(Option<String>, Vec<FetchedBitableTable>, bool), String> {
         let mut title = None;
         if let Ok(resp) = self
             .http
@@ -1565,6 +1567,7 @@ impl FeishuService {
 
         // 完整分页枚举 Base 全部子表（支持任意多张子表，防游标死循环）
         let mut table_metas: Vec<(String, String)> = Vec::new();
+        let mut listed_all = false;
         let mut page_token: Option<String> = None;
         let mut seen_table_cursors: HashSet<String> = HashSet::new();
         for page in 0..MAX_BITABLE_TABLE_PAGES {
@@ -1594,6 +1597,7 @@ impl FeishuService {
                         let has_more = v.pointer("/data/has_more").and_then(Value::as_bool).unwrap_or(false);
                         page_token = v.pointer("/data/page_token").and_then(Value::as_str).map(str::to_string);
                         if !next_page_bounded(page, MAX_BITABLE_TABLE_PAGES, has_more, page_token.as_deref(), &mut seen_table_cursors)? {
+                            listed_all = !has_more && !table_metas.is_empty();
                             break;
                         }
                     }
@@ -1727,7 +1731,7 @@ impl FeishuService {
         if let Some(e) = first_err {
             return Err(e);
         }
-        Ok((title, out))
+        Ok((title, out, listed_all))
     }
 
     async fn fetch_docx(
@@ -1786,7 +1790,7 @@ impl FeishuService {
         token: &str,
         sheet_token: &str,
         fallback_sheet_id: Option<&str>,
-    ) -> Result<(Option<String>, Vec<FetchedSheet>), String> {
+    ) -> Result<(Option<String>, Vec<FetchedSheet>, bool), String> {
         let mut title = None;
         if let Ok(resp) = self
             .http
@@ -1824,6 +1828,7 @@ impl FeishuService {
                 }
             }
         }
+        let listed_all = !metas.is_empty();
         if metas.is_empty() {
             let sid = fallback_sheet_id
                 .filter(|s| !s.is_empty())
@@ -1865,7 +1870,7 @@ impl FeishuService {
                 return Err(format!("读取工作表「{stitle}」失败，请检查权限和网络"));
             }
         }
-        Ok((title, out))
+        Ok((title, out, listed_all))
     }
 
     async fn fetch_comments(
@@ -2016,12 +2021,13 @@ async fn bitable_sync_handles_9_subtables_and_7_pages_without_5_page_error() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
     let svc = FeishuService::new(store, dir.path().to_path_buf());
-    let (title, tables) = svc
+    let (title, tables, listed_all) = svc
         .fetch_bitable_all_tables(&format!("http://{addr}"), "tok", "AppLG", None)
         .await
         .unwrap();
     assert_eq!(title.as_deref(), Some("灵光 Buglist"));
     assert_eq!(tables.len(), 9);
+    assert!(listed_all);
     assert_eq!(tables[0].records.len(), 7);
     assert_eq!(tables.iter().map(|t| t.records.len()).sum::<usize>(), 15);
     srv.abort();
@@ -2366,8 +2372,16 @@ mod tests {
                 raw_meta: None, source_updated_at: 1,
             }).unwrap();
         }
-        assert_eq!(svc.open_mention_count().unwrap(), 4);
-        assert_eq!(svc.sync_binding(&binding.id).await.unwrap().closed_items, 2);
+        // 整张子表被删除时，表内条目同样收起
+        store.lock().unwrap().upsert_feishu_item(UpsertFeishuItem {
+            binding_id: bug.binding_id.clone(), project_id: bug.project_id.clone(), table_id: Some("tblGone".into()),
+            table_name: Some("已删子表".into()), source_kind: bug.source_kind, external_id: "tblGone:rec_1".into(),
+            item_type: bug.item_type, title: "已删子表条目".into(), content: String::new(), author_name: None, author_open_id: None,
+            mentioned_me: true, source_closed: false, source_url: bug.source_url.clone(), revision_hash: "x".into(),
+            raw_meta: None, source_updated_at: 1,
+        }).unwrap();
+        assert_eq!(svc.open_mention_count().unwrap(), 5);
+        assert_eq!(svc.sync_binding(&binding.id).await.unwrap().closed_items, 3);
         assert_eq!(svc.open_mention_count().unwrap(), 2);
         let draft = svc.prepare_task_draft(&bug.id).unwrap();
         assert_eq!(draft.title, "[Bug] 支付页偶现重复扣款");

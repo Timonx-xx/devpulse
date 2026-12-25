@@ -413,7 +413,7 @@ impl Store {
             for row in rows {
                 let it = row?;
                 let fetched = match (it.source_kind, it.table_name.as_deref()) {
-                    (FeishuItemSource::Record, _) => it.table_id.as_ref().is_some_and(|t| scope.table_ids.contains(t)),
+                    (FeishuItemSource::Record, _) => scope.all_tables || it.table_id.as_ref().is_some_and(|t| scope.table_ids.contains(t)),
                     (FeishuItemSource::Comment, _) | (FeishuItemSource::Mention, Some(COMMENTS_GROUP)) => scope.comments,
                     (FeishuItemSource::Section, _) | (FeishuItemSource::Mention, Some(BODY_GROUP)) => scope.body,
                     // 旧版条目没有分组名，分不清来自评论还是正文
@@ -647,7 +647,7 @@ mod tests {
 
         // 没有完整拉取时不动；完整拉取后收起已删除的条目，重新出现则恢复
         let seen = HashSet::from([(FeishuItemSource::Record, "t1:open".to_string()), (FeishuItemSource::Record, "t1:done".to_string())]);
-        assert_eq!(s.close_missing_feishu_items(&b.id, &FeishuFetchedScope { comments: true, body: true, table_ids: vec!["t2".into()] }, &seen).unwrap(), 0);
+        assert_eq!(s.close_missing_feishu_items(&b.id, &FeishuFetchedScope { comments: true, body: true, all_tables: false, table_ids: vec!["t2".into()] }, &seen).unwrap(), 0);
         let full = FeishuFetchedScope { table_ids: vec!["t1".into()], ..Default::default() };
         assert_eq!(s.close_missing_feishu_items(&b.id, &full, &seen).unwrap(), 1);
         assert_eq!(s.count_open_feishu_mentions().unwrap(), 2);
@@ -661,6 +661,12 @@ mod tests {
         s.set_feishu_item_status(&open.id, FeishuItemStatus::Dismissed, None).unwrap();
         s.upsert_feishu_item(UpsertFeishuItem { revision_hash: "again".into(), ..rec(&b, "open", true) }).unwrap();
         assert_eq!(s.get_feishu_item(&open.id).unwrap().status, FeishuItemStatus::Dismissed);
+
+        // 整张子表被删除：清单完整时才据此收起
+        s.upsert_feishu_item(UpsertFeishuItem { table_id: Some("t9".into()), external_id: "t9:x".into(), ..rec(&b, "t9", false) }).unwrap();
+        assert_eq!(s.close_missing_feishu_items(&b.id, &full, &seen).unwrap(), 0);
+        let listed = FeishuFetchedScope { all_tables: true, ..full.clone() };
+        assert_eq!(s.close_missing_feishu_items(&b.id, &listed, &seen).unwrap(), 1);
 
         // 移除项目后不再计数，也不再轮询
         s.remove_project(&q).unwrap();

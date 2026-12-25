@@ -224,6 +224,8 @@ pub struct FeishuMentionSource {
 pub struct FeishuFetchedScope {
     pub comments: bool,
     pub body: bool,
+    /// 子表清单已完整列出：不在 `table_ids` 里的子表视为已从飞书删除
+    pub all_tables: bool,
     pub table_ids: Vec<String>,
 }
 
