@@ -1927,6 +1927,7 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .nav-todo:hover { background: var(--fill2); color: var(--l1); }
 .nt-dot.wait { background: var(--l3); }
 .feishu-item-card.spot { box-shadow: 0 0 0 2px var(--accent); }
+.team-bar + .team-bar { margin-top: 10px; }
 .store-steps { display: flex; gap: 18px; margin: 0 0 10px; padding: 0; list-style: none; font-size: 12.5px; color: var(--l3); } .store-steps .on { color: var(--l1); font-weight: 600; }
 .store-form { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 0 24px; } .store-form > div > .field:first-child { margin-top: 0; }
 .store-lack { flex: 1; align-self: center; }
