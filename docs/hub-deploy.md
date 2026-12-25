@@ -163,26 +163,7 @@ server {
 
 ## 5. 升级与备份
 
-### 备份数据库
-SQLite 使用 WAL 模式，建议在容器停止时备份，或使用 `sqlite3` 在线热备（避免直接拷走不完整的 `-wal` 文件）：
-
-```bash
-# 方式 A：短暂停机备份命名卷
-docker compose stop devpulse-hub
-docker run --rm \
-  -v "$(basename "$PWD")_devpulse-hub-data:/data:ro" \
-  -v "$PWD/backups:/backup" \
-  debian:bookworm-slim \
-  tar czf "/backup/hub-$(date +%Y%m%d-%H%M%S).tar.gz" -C /data .
-docker compose start devpulse-hub
-```
-
-### 升级版本
-```bash
-git pull
-docker compose up -d --build
-```
-Hub 启动时会自动对旧版 `hub.db` 执行无损兼容补列（如 `capsules.context_json`、`invites.revoked_at`），无需手工执行迁移脚本。
+面板或 Compose 请按[多端备份上线与回滚](#7-多端备份上线与回滚)先核实原卷并冷备。团队管理员只需使用桌面「团队 → 备份」。
 
 ### 用更新脚本检查与升级
 
@@ -247,7 +228,7 @@ git checkout -B main origin/main
 | 登录连续失败后提示 429 | 同一用户名 60 秒固定窗口内最多允许失败 5 次，等待窗口结束即可重试 |
 | 成员被误停用 | 管理员在 **团队 → 通讯录** 点击该成员行的 **启用**，成员重新登录即可 |
 | 共享中心提示程序缺少能力，但更新面板显示已是最新 | 代码更新了但容器没有重建。按 1.2 执行重建命令，再确认 `/api/health` 的 `features` 含 `store` |
-| 全部管理员忘记密码 | 在宿主机备份 `hub.db` 后如需重置，清空 `/data/hub.db*` 重启容器再重新初始化 |
+| 全部管理员忘记密码 | 联系运维保全整卷并核实账号恢复方案，禁止清空数据库 |
 
 ## 桌面与 Hub 升级顺序
 
@@ -292,29 +273,80 @@ Hub 库版本由 v4 升至 v5：新增 `capsules.category`，首次启动时先�
 3. 进程异常中断或自动恢复失败时，先停止所有实例并另存故障卷。选择本次升级前的备份，用 `sqlite3 "$BACKUP" 'PRAGMA integrity_check;'` 确认返回 ok。新建空数据卷，复制该文件为 hub.db，恢复配套的 .hub-secret.key（权限 0600）及其他配置并保持服务账号属主。不要混入故障库的 -wal、-shm。也可直接恢复完整冷备卷。
 4. 挂载恢复卷并启动匹配的旧镜像。验证 /api/health 的 team_id、管理员登录、项目和飞书配置，再开放写入。恢复会丢弃备份之后的写入。备份含敏感数据，限制访问，验收后按保留策略清理。
 
-## 7. 团队全员完整加密副本与一键重建 Hub（Schema v4 · R0–R3）
+## 7. 多端备份上线与回滚
 
-自 Schema `v4` 起，Hub 内置全员完整加密快照、三级信封分级解密（L1 公开授权数据 / L2 盲化私有项目与双人私密胶囊 / L3 `SealedHubVault` 飞书密钥与 Hub 权威延续根）、签名事件因果哈希链与空白 Hub 一键灾备重建能力（详见 [docs/plan-team-replica-recovery.md](plan-team-replica-recovery.md)）。
+**先更新 Hub，验收后再更新桌面。** 桌面安装包不会更新容器。团队管理员无需服务器账号，备份检查、初始化和只读演练全部在「团队 → 备份」内完成。运维负责以下部署和整卷冷备。两种部署方式任选一种。
 
-### 7.1 Hub 迁移与部署顺序（强制先升级 Hub、再升级桌面端）
+### 7.1 在现有面板更新
 
-1. **停服冷备原数据卷**：升级前停止旧 `devpulse-hub` 实例，完整备份 `/data` 目录（同时含 `hub.db`、`-wal`、`-shm` 与 `.hub-secret.key`）。
-2. **先部署新版 Hub（Schema v3 → v4 自动备份迁移）**：
-   - 启动新版 `devpulse-hub` 时，`upgrade.rs` 检测到 `PRAGMA user_version < 4` 会先通过 SQLite Backup API 在同目录生成 `hub.db.pre-v4-<ms>.bak`（Unix `0600`），再幂等追加 `replica_*` 全部新表（零改动既有业务表与飞书配置）；若任一迁移步骤报错将自动回滚至备份并退出。
-   - 验证 `GET /api/health` 返回 `ok: true`、`initialized: true` 且 `team_id` 与升级前一致。
-3. **再分批升级桌面端与初始化灾备根**：
-   - 未升级旧客户端继续兼容原有协议读写；新版客户端登录后自动通过 `POST /api/replica/devices/register` 上报本机 `(Ed25519, X25519)` 设备公钥（私钥锁入 OS Keychain）。
-   - 首位管理员在本地内存生成灾备根、分发 `M-of-N` Shamir 托管分片（<=5 人默认 `2-of-3`，>=6 人默认 `3-of-5`）并离线存档 256-bit 恢复主口令救援卡（`dp-recovery-v1:...`，强制 `Argon2id >= 256 MiB`），随后密封 L3 `SealedHubVault`（`POST /api/replica/vault`）并触发首次全量快照构建（`POST /api/replica/snapshot/build`）。
-   - 全体成员客户端随后经 `GET /api/replica/snapshot`、`POST /api/replica/handshake` 与 SSE `replica.stream_updated` 静默维护本机零明文加密副本（`<data_dir>/team-replicas/<team_id>/`，默认 1 GiB 软配额 / 85% 水位修剪 180 天前已淘汰中间修订）。
+1. 在容器面板打开正在提供服务的 Compose 项目，记录项目名、镜像 ID、源提交、启动参数、端口映射、环境变量引用和反向代理配置。把运行中的镜像另打回滚标签并保留原项目配置。记录健康接口的团队 ID。切勿将令牌或密钥贴入工单。
+2. 查看容器挂载详情。目标必须是 `/data`，逻辑挂载为 `devpulse-hub-data:/data`。实际卷名可能带项目名前缀，使用面板显示的原卷。不要新建同名项目。预留冷备、镜像和数据库空间。
+3. 暂停写入并停止服务，在卷管理中导出**整个原卷**到受限存储。核对含 `hub.db`、隐藏文件 `.hub-secret.key` 和存在的 WAL、SHM、附件等，保留属主和权限。确认备份可读再继续。
+4. 在原项目选择对应发布标签或其准确提交，使用仓库 Dockerfile 重新构建，构建参数 `DEVPULSE_BUILD_COMMIT` 填完整提交号。如面板只支持镜像，先由运维构建并推到自己的镜像库，再选择新镜像摘要。保留原卷、容器端口 7878、环境和代理前缀，重建该服务。单纯刷新源码或重启容器不会更新二进制。
+5. 按 7.3 验收。若失败，在面板停止新容器，保留故障卷，切回回滚镜像和原项目配置。数据库不兼容时按 7.4 恢复到新卷。不要点清空数据、删除卷或重新创建团队。
 
-### 7.2 整机损毁一键满血重建顺序
+### 7.2 运维使用 Compose 更新
 
-1. 在全新空数据卷启动空白 `devpulse-hub` 容器，确认 `GET /api/recovery/status` 返回 `recovery_open: true`。
-2. 任意幸存成员（普通成员亦可）导出本机完整加密快照并完成四层完整性签名预检；经法定人数 `M-of-N` 分片或 256-bit 恢复主口令解封 L3 `SealedHubVault` 并验证管理员内层签名。
-3. 依次调用 `POST /api/recovery/init`（恢复 `.hub-secret.key` 与飞书配置、签发 `TeamEpochCertificate(epoch+1)` 并退役旧 Hub 签名子钥）→ `POST /api/recovery/import-blobs` → `POST /api/recovery/import-events` → `POST /api/recovery/finalize`（永久锁定恢复入口、自动重连飞书长连接并签发 `dp-rebind://...`）。
-4. 其余成员凭 `dp-rebind://...` 验签接入并通过 `/api/auth/device-{challenge,verify}` 免密归队、自动补推离线签名事件并合并 DAG；若原旧服务器意外复活，向其推送 `POST /api/replica/fencing-check` 使其立即进入 `fenced_readonly` 自锁防脑裂。
+在原部署仓库和原 Compose 项目上下文执行，沿用相同的项目名、配置文件与环境文件。先确认工作区干净，`RELEASE_TAG` 由运维设为 GitHub Releases 中完整标签。以下示例针对命名卷，绑定目录挂载请改用存储平台的整目录冷备。
 
-### 7.3 两类离职运维动作
+```bash
+set -eu
+: "${RELEASE_TAG:?请先指定完整发布标签}"
+git fetch --tags
+git rev-parse --verify "$RELEASE_TAG^{commit}"
+cid=$(docker compose ps -q devpulse-hub)
+test -n "$cid"
+vol=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$cid")
+test -n "$vol"
+docker volume inspect "$vol" >/dev/null
+rollback="devpulse-hub:rollback-$(date +%Y%m%d%H%M%S)"
+image=$(docker inspect -f '{{.Config.Image}}' "$cid")
+docker image tag "$(docker inspect -f '{{.Image}}' "$cid")" "$rollback"
+old=$(git rev-parse HEAD)
+umask 077
+archive=$(mktemp -d)
+printf '记录原提交、镜像、回滚标签、原卷、冷备位置 %s %s %s %s %s\n' "$old" "$image" "$rollback" "$vol" "$archive"
+docker pull debian:bookworm-slim
+docker compose stop devpulse-hub
+docker run --rm -v "$vol:/data:ro" debian:bookworm-slim tar czf - -C /data . >"$archive/data.tgz"
+tar tzf "$archive/data.tgz" >"$archive/files"
+grep -Fx './hub.db' "$archive/files"
+grep -Fx './.hub-secret.key' "$archive/files"
+git switch --detach "$RELEASE_TAG"
+export DEVPULSE_BUILD_COMMIT=$(git rev-parse HEAD)
+docker compose build devpulse-hub
+docker compose up -d --no-build --force-recreate devpulse-hub
+docker compose ps devpulse-hub
+```
 
-- **普通成员离职**：调用 `POST /api/replica/offboard/rotate`（`was_admin_or_custodian: false`），推进 `team_epoch + 1` 并向在线端下发签名吊销回执执行本地钥匙串清空与副本密码学粉碎，无需改动飞书后台。
-- **管理员或持片骨干离职**（目标为管理员时须由超级管理员操作，超级管理员须先移交）：调用 `POST /api/replica/offboard/rotate`（`was_admin_or_custodian: true`），推进 `team_epoch + 1` 与 `recovery_gen + 1` 并退役旧 Hub 签名子钥，随后按返回的核销清单前往飞书开放平台重置 `App Secret` 与 `Encrypt Key` 并重封新版 `SealedHubVault`。
+保存输出的回滚信息并将冷备移到受限持久存储，勿只留在临时目录。若构建失败且尚未替换容器，切回原提交后启动原容器。
+
+### 7.3 验收与产品内自检
+
+- 从桌面实际访问的基址检查 `GET /api/health`，保留部署子路径，例如 `https://<团队域名>/devpulse/api/health`。确认 `ok` 为真、`commit` 对应目标、`features` 包含 `replica_backup`、团队 ID 未变。若意外出现空团队，立即停服检查挂载。这里的 `initialized` 仅说明团队已创建。
+- 升级管理员桌面，进入「团队 → 备份」。卡片读取鉴权的 `GET /api/replica/status`。接口不可用时先检查登录、反代和镜像，不能据此判断没有副本。Hub 启动会补表，不会自动创建恢复根或首份快照。
+- 仅在显示「尚未初始化」时，由管理员输入并确认至少 12 字符的独立强口令，点「保存恢复文件并一键初始化」，选择全新文件名。原生层生成随机恢复根，用 Argon2id 和 XChaCha20-Poly1305 加密保存为 `.dp-recovery`，回读通过才提交恢复公钥。Hub 在管理员授权下用一次性创世签名身份封存密钥库并创建快照。文件和口令分开离线保管，均不上传。网络中断请先刷新并用保留的文件演练，避免误用未生效的文件。
+- 分批升级成员桌面。保持登录，启动约 15 秒后和其后每 15 分钟检查一次，也可点「同步到本机」。最新密文包保存在数据目录 `team-replicas/<team_id>/replica.db` 的 `backup_slot`。首次信任已认证连接提供的签名公钥，后续检测签名变化或回退会拒收。签名、密钥库外层、密文哈希与 Merkle 校验及落盘回读通过才提交回执。生产使用 HTTPS。
+- 卡片只统计最新快照最近 24 小时内有效账号的客户端自报回执，同一账号同一安装去重。多台设备可属于同一成员。零回执也可能是客户端离线、未升级或回执过期。快照超过 24 小时会提示过期。管理员手动「生成新快照」后重新统计，自动拉取不等于定时生成。该操作沿用初始化时的密钥库，不会重新封存后来更改的飞书凭据。保留定期整卷备份。
+- 在管理员端选择「只读恢复演练」，提供同一团队文件和口令，确认最新快照能校验授权、打开密钥库并解密各流。演练不会重建 Hub。口令状态代表配置记录，不能证明文件仍在。已有其他恢复方案的团队继续使用原流程，卡片不会覆盖初始化。尚未记录大小的快照显示未知。恢复根和主口令均不可通过状态接口取回。
+
+### 7.4 回滚
+
+保持停写。先停止新服务，另存故障卷并确认是否已有新增写入。若数据兼容且无跨版本迁移，使用 7.2 记录的变量恢复原镜像和配置。以下适用于可重新打标签的 Compose 构建镜像。
+
+```bash
+docker compose stop devpulse-hub
+git switch --detach "$old"
+docker image tag "$rollback" "$image"
+docker compose up -d --no-build --pull never --force-recreate devpulse-hub
+```
+
+若需回退数据库，**在启动旧镜像前**先恢复升级前整卷。将下列命令生成的新卷作为原 Compose 项目中 `devpulse-hub-data` 的外部卷（顶层卷设置 `external: true` 和实际 `name`），确认挂载后再启动。旧卷保留用于核对差异。冷备之后的写入需先评估和补录。
+
+```bash
+restored=$(docker volume create)
+docker run --rm -i -v "$restored:/data" debian:bookworm-slim tar xzf - -C /data <"$archive/data.tgz"
+printf '恢复卷 %s\n' "$restored"
+```
+
+验收原团队 ID、管理员登录、项目和飞书配置，再开放写入。禁止 `docker compose down -v`。不要把恢复接口当作初始化备份入口。
