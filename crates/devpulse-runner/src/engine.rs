@@ -1740,7 +1740,7 @@ impl Engine {
             .map(|i| format!("{}|env={}", i.fingerprint, target_env.as_deref().unwrap_or("")));
         // 自定义连接器（仅对开启只读模式且未探测过的条目快速探测；未启用项目零探测、零注入）
         self.connectors.discover_best_effort(project_id).await;
-        let desired_connectors_fp = self.connectors.combined_fingerprint(project_id);
+        let desired_connectors_fp = self.connectors.combined_fingerprint(project_id, &agent_cfg.id);
         // Grafana/Loki：L2 按需只读检索，绝不预拉取日志，仅在启用时挂载回环 MCP 端点并绑定目标环境
         let grafana_inj = self.grafana.prepare_for_project(project_id);
         let desired_grafana_fp = grafana_inj
@@ -1853,7 +1853,7 @@ impl Engine {
                 tool_timeout_sec: 30,
             });
         }
-        let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
+        let custom_mounted = self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await;
         for mc in &custom_mounted {
             dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
                 base_name: mc.server_name.clone(),
@@ -2846,7 +2846,7 @@ impl Engine {
             .grafana
             .prepare_for_project(project_id)
             .map(|i| format!("{}|env={}|cap={}", i.fingerprint, target_env.as_deref().unwrap_or(""), is_capsule_task));
-        let desired_connectors_fp = self.connectors.combined_fingerprint(project_id);
+        let desired_connectors_fp = self.connectors.combined_fingerprint(project_id, &agent_cfg.id);
         let kb_url = self.ensure_kb_mcp_url(task, session, agent_cfg).await;
         let grafana_url = if desired_grafana_fp.is_some() {
             self.grafana
@@ -2855,7 +2855,7 @@ impl Engine {
         } else {
             None
         };
-        let custom_mounted = self.connectors.ensure_mcp_endpoints(&task.id, project_id).await;
+        let custom_mounted = self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await;
         let parsed_native = self.agent_profile_context(&agent_cfg.id, project_id, Some(cwd), false);
         let scope_ov = self
             .agent_extension_overrides_get()
@@ -3421,7 +3421,7 @@ impl Engine {
         };
         let stream_custom_mounted = if agent_cfg.driver == DriverKind::ClaudeStream {
             self.connectors.discover_best_effort(project_id).await;
-            self.connectors.ensure_mcp_endpoints(&task.id, project_id).await
+            self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await
         } else {
             Vec::new()
         };

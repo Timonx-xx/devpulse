@@ -221,7 +221,7 @@ async fn forward_http(
 ) -> Result<Response, StatusCode> {
     let service = state.service.upgrade().ok_or(StatusCode::GONE)?;
     let cfg = service
-        .find_config(&state.connector_id)
+        .runtime_config(&state.connector_id)
         .ok_or(StatusCode::FORBIDDEN)?;
     if cfg.transport != ConnectorTransport::McpHttp
         || !cfg.matches_project(state.project_id.as_deref())
@@ -234,14 +234,16 @@ async fn forward_http(
     let secret = resolve_secret_async(&service, &cfg)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let bindings=service.bindings(&cfg.id).await?;
     let mut req = service
         .http
-        .post(&cfg.url)
+        .post(if cfg.id.starts_with("store-"){bindings.expand(&cfg.url)}else{cfg.url.clone()})
         .json(&payload)
         .header("accept", "application/json, text/event-stream");
     if let Some(tok) = secret {
         req = req.bearer_auth(tok.expose());
     }
+    for (key,value) in &bindings.headers{req=req.header(key,value);}
     for name in ["mcp-session-id", "mcp-protocol-version"] {
         if let Some(h) = headers.get(name) {
             req = req.header(name, h);
@@ -283,7 +285,7 @@ async fn forward_stdio(
 ) -> Result<Response, StatusCode> {
     let service = state.service.upgrade().ok_or(StatusCode::GONE)?;
     let cfg = service
-        .find_config(&state.connector_id)
+        .runtime_config(&state.connector_id)
         .ok_or(StatusCode::FORBIDDEN)?;
     if cfg.transport != ConnectorTransport::McpStdio
         || !cfg.matches_project(state.project_id.as_deref())
@@ -315,9 +317,12 @@ async fn forward_stdio(
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let env_pair = build_stdio_env_pair(&cfg, secret.as_ref());
+        let bindings=service.bindings(&cfg.id).await?;
+        let args=zeroize::Zeroizing::new(if cfg.id.starts_with("store-"){cfg.args.iter().map(|s|bindings.expand(s)).collect()}else{cfg.args.clone()});
         let proc = spawn_stdio_process(
             &cfg.command,
-            &cfg.args,
+            &args,
+            &bindings.env,
             env_pair.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
         )
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -403,6 +408,7 @@ fn resolve_command_path(command: &str) -> std::path::PathBuf {
 fn spawn_stdio_process(
     command: &str,
     args: &[String],
+    extra:&std::collections::BTreeMap<String,String>,
     inject_env: Option<(&str, &str)>,
 ) -> Result<StdioProcess, String> {
     let bin = resolve_command_path(command);
@@ -416,6 +422,7 @@ fn spawn_stdio_process(
     crate::env::quiet_tokio(&mut cmd);
     crate::env::isolate_process_group(&mut cmd);
     // 仅在 quiet_tokio 移除全局受保护变量之后，单独向当前连接器子进程注入它自己的凭据变量。
+    cmd.envs(extra);
     if let Some((k, v)) = inject_env {
         cmd.env(k, v);
     }
@@ -497,7 +504,7 @@ pub(super) async fn probe_stdio_mcp(
     timeout: Duration,
 ) -> Result<ProbeOutput, String> {
     let secret_val = inject_env.map(|(_, v)| v);
-    let mut proc = spawn_stdio_process(command, args, inject_env)
+    let mut proc = spawn_stdio_process(command, args, &Default::default(), inject_env)
         .map_err(|e| redact_connector_text(&e, secret_val))?;
 
     let result = async {

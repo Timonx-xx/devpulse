@@ -7,6 +7,7 @@
 //! - 派活时按项目范围按需挂载本机回环 MCP 端点，不预塞上下文，不向 Agent 子进程暴露凭据明文。
 
 mod bridge;
+mod installed;
 pub mod secrets;
 
 use std::collections::{HashMap, HashSet};
@@ -1113,8 +1114,11 @@ impl ConnectorsService {
     }
 
     pub fn prepare_for_project(&self, project_id: Option<&str>) -> Vec<PreparedConnector> {
+        self.prepare_for_agent(project_id,"")
+    }
+    fn prepare_for_agent(&self,project_id:Option<&str>,agent:&str)->Vec<PreparedConnector>{
         let mut out = Vec::new();
-        for cfg in self.load_configs() {
+        for cfg in self.configs_for(agent) {
             if cfg.transport == ConnectorTransport::LegacyGrafana
                 || !cfg.matches_project(project_id)
                 || !cfg.is_configured_basics()
@@ -1158,8 +1162,8 @@ impl ConnectorsService {
         out
     }
 
-    pub fn combined_fingerprint(&self, project_id: Option<&str>) -> Option<String> {
-        let items = self.prepare_for_project(project_id);
+    pub fn combined_fingerprint(&self, project_id: Option<&str>, agent:&str) -> Option<String> {
+        let items = self.prepare_for_agent(project_id,agent);
         if items.is_empty() {
             return None;
         }
@@ -1218,11 +1222,14 @@ impl ConnectorsService {
         task_id: &str,
         project_id: Option<&str>,
     ) -> Vec<MountedConnector> {
-        let prepared = self.prepare_for_project(project_id);
+        self.mount_for_agent(task_id,project_id,"").await
+    }
+    pub async fn mount_for_agent(self:&Arc<Self>,task_id:&str,project_id:Option<&str>,agent:&str)->Vec<MountedConnector>{
+        let prepared = self.prepare_for_agent(project_id,agent);
         if prepared.is_empty() {
             return Vec::new();
         }
-        let configs = self.load_configs();
+        let configs = self.configs_for(agent);
         let mut mounted = Vec::new();
         let mut map = self.endpoints.lock().await;
 
@@ -1412,6 +1419,35 @@ mod tests {
             Arc::new(InMemoryConnectorKeyring::new()),
         ));
         (store, grafana, svc)
+    }
+
+    #[tokio::test]
+    async fn installed_mcp_is_agent_scoped_and_only_keyring_keeps_values() {
+        use crate::agents::store_install::run;
+        let (store,_,svc)=make_service();
+        crate::agents::set_enabled(&mut store.lock().unwrap(),"codex",true).unwrap();
+        let template=serde_json::from_value(json!({"transport":"stdio","command":"not-executed","args":["${DEMO}"],"env":[{"key":"DEMO","required":true}]})).unwrap();
+        let m=devpulse_core::store_pkg::build("mcp",&["codex".into()],&[],Some(&template)).unwrap().0;
+        let pkg=json!({"space":"s","agent":"codex","item":"test","version":1,"latest":2,"digest":m.digest(),"manifest":m,"files":[],"metadata":{"slug":"test","name":"test"}});
+        let send=|req|run(&mut store.lock().unwrap(),svc.backend.as_ref(),serde_json::from_value(req).unwrap());
+        let preview=send(json!({"action":"preview","package":pkg})).unwrap();
+        let mut apply=json!({"action":"apply","package":pkg,"token":"old","values":{"DEMO":"local-only-example"},"pinned":false});
+        assert!(send(apply.clone()).is_err());
+        apply["token"]=preview["token"].clone();
+        send(apply.clone()).unwrap();
+        assert!(send(apply).is_err());
+        let list=send(json!({"action":"list","space":"s"})).unwrap();
+        assert!(!list.to_string().contains("local-only-example"));
+        assert_eq!(list["active"][0]["pinned"],true);
+        let id=list["active"][0]["id"].as_str().unwrap();
+        assert!(svc.prepare_for_agent(None,"claude").is_empty());
+        assert_eq!(svc.prepare_for_agent(None,"codex").len(),1);
+        assert_eq!(svc.bindings(id).await.unwrap().expand("${DEMO}"),"local-only-example");
+        send(json!({"action":"pin","space":"s","id":id,"pinned":false})).unwrap();
+        send(json!({"action":"remove","space":"s","id":id})).unwrap();
+        assert!(svc.backend.load(id).unwrap().is_none());
+        assert!(svc.prepare_for_agent(None,"codex").is_empty());
+        assert_eq!(send(json!({"action":"list","space":"s"})).unwrap()["history"].as_array().unwrap().len(),3);
     }
 
     async fn spawn_mock_http_mcp(expected_token: Option<&'static str>) -> (String, tokio::task::JoinHandle<()>) {
