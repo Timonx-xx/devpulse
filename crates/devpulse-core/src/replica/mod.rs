@@ -5,6 +5,7 @@
 //!   `SnapshotBundleManifest`、四层完整性签名校验器与 L0 反模式排除护栏；
 //! - [`store`]：本机 `team-replicas/<team_id>/` 零明文加密副本库、内存按需解密与密码学粉碎。
 
+pub mod backup;
 pub mod envelope;
 pub mod events;
 pub mod gc;

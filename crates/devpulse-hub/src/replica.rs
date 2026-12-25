@@ -2429,6 +2429,20 @@ mod tests {
         assert!(!state.to_string().contains("pubkey"));
         let response=call_json(&app,"GET","/api/replica/snapshot",d,None).await.1;
         assert_eq!(response["snapshot"],state["snapshot"]);
+        use devpulse_core::replica::backup::check_copy;
+        let dir=std::env::temp_dir().join(new_id());
+        let pk=response["hub_signing_pubkey_b64"].as_str().unwrap();
+        let mut bundle: FullSnapshotBundle=serde_json::from_value(response["bundle"].clone()).unwrap();
+        let id=state["snapshot"].as_i64().unwrap();
+        let at=state["created_at"].as_i64().unwrap();
+        check_copy(&dir,&team_id,id,at,Some((&bundle,pk)),None).unwrap();
+        check_copy(&dir,&team_id,id,at,None,Some(&root)).unwrap();
+        let wrong=devpulse_core::replica::RecoveryRootKeys::generate().unwrap();
+        assert!(check_copy(&dir,&team_id,id,at,None,Some(&wrong)).is_err());
+        bundle.manifest.signature.clear();
+        assert!(check_copy(&dir,&team_id,id,at,Some((&bundle,pk)),None).is_err());
+        check_copy(&dir,&team_id,id,at,None,None).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         let receipt = || Some(json!({"snapshot":state["snapshot"],"installation":"a".repeat(64)}));
         for tok in [a,a,d] {
             assert_eq!(call_json(&app,"POST",ack,tok,receipt()).await.0,StatusCode::OK);
