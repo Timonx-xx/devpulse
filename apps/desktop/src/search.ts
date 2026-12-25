@@ -126,7 +126,7 @@ export function storeHit(i: StoreItem, me: string | null, projects: ProjectView[
 
 /**
  * 筛选、排序并按来源分组。来源不具备某个筛选项的信息时（如知识库没有时间），启用该筛选即不显示。
- * 组内顺序：优先项 > 与我相关 > 运行中 > 最近活跃；知识库在此之外保持检索得分的先后。
+ * 组内顺序：与我相关 > 优先项 > 运行中 > 最近活跃；知识库在此之外保持检索得分的先后。
  */
 export function searchGroups(hits: SearchHit[], query: string, f: SearchFilters, now = Date.now()) {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -144,7 +144,7 @@ export function searchGroups(hits: SearchHit[], query: string, f: SearchFilters,
     && (!f.mine || h.mine)
     && (f.archived || !h.archived));
   const order = (a: SearchHit, b: SearchHit) =>
-    Number(b.first) - Number(a.first) || Number(b.mine) - Number(a.mine)
+    Number(b.mine) - Number(a.mine) || Number(b.first) - Number(a.first)
     || Number(b.status === "running") - Number(a.status === "running") || (b.at ?? 0) - (a.at ?? 0);
   return SOURCES.map((s) => ({ ...s, hits: kept.filter((h) => h.ref.source === s.key).sort(order) })).filter((g) => g.hits.length);
 }

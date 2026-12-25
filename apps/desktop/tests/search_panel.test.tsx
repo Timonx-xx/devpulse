@@ -80,11 +80,11 @@ test("任务按 与我相关 > 运行中 > 最近活跃 排序，默认不含已
   expect(titles()).toContain("旧任务");
 });
 
-test("一次搜索覆盖全部来源：分支与 Agent 可搜，待认领胶囊与规范排在各自组的最前", async () => {
+test("一次搜索覆盖全部来源：分支与 Agent 可搜，胶囊先列与我相关的再列待认领，规范排在知识库最前", async () => {
   await mount();
   await type("登录");
   expect(groups()).toEqual(["任务 1", "协作胶囊 2", "飞书待处理 1", "知识库 2", "共享中心 1"]);
-  expect(titles()).toEqual(["登录修复", "缺陷：登录失败", "接力：登录改造", "登录白屏", "登录规范", "登录指南", "登录约定"]);
+  expect(titles()).toEqual(["登录修复", "接力：登录改造", "缺陷：登录失败", "登录白屏", "登录规范", "登录指南", "登录约定"]);
   expect(panel().querySelector("[role=status]")!.textContent).toBe("7 项结果");
   await type("feat/export");
   expect(titles()).toContain("导出报表");
@@ -137,6 +137,12 @@ test("某个来源读取失败不影响其他来源，并在底部说明", async
   await mount();
   expect(titles()).toContain("登录修复");
   expect(panel().querySelector(".sp-warn")!.textContent).toBe("协作胶囊、共享中心暂时读不到");
+});
+
+test("组内顺序：与我相关 > 待认领 > 运行中 > 最近活跃", () => {
+  const hit = (key: string, o: Partial<SearchHit>) => ({ key, title: "", text: "", projectId: null, project: "", at: 0, status: null, mine: false, first: false, archived: false, ref: { source: "capsule" }, ...o }) as SearchHit;
+  const hits = [hit("recent", { at: now }), hit("running", { status: "running" }), hit("pool", { first: true }), hit("mine", { mine: true }), hit("mine-pool", { mine: true, first: true })];
+  expect(searchGroups(hits, "", NO_FILTERS, now)[0].hits.map((h) => h.key)).toEqual(["mine-pool", "mine", "pool", "running", "recent"]);
 });
 
 test("筛选项不适用的来源不显示", () => {
