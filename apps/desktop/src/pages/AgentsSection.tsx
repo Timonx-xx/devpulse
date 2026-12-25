@@ -396,7 +396,7 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
           ))}
         </div>
         {s.mode === "supervised" && (
-          <p className="hint" style={{ marginTop: 8 }}>
+          <p className="hint" style={{ margin: "8px 14px 12px" }}>
             Claude 和 Grok 会直接拒绝受限操作，如需逐次审批，请使用 Codex 或支持审批的 ACP Agent。
           </p>
         )}
