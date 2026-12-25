@@ -1505,23 +1505,30 @@ impl Engine {
         out
     }
 
-    /// 按当前执行 Agent 与模型拼装完整派活指令，内置该 Agent 对应的 `Co-authored-by` 提交署名约束。
+    /// 拼装稳定的系统/开发者级派活指令（P1：不掺入随模型/Agent 抖动的 `Co-authored-by` 署名块，
+    /// 署名提示改为仅在执行阶段附于用户消息尾部，保住跨模型/跨任务的 `developerInstructions` 前缀缓存）。
     pub fn instructions_for_agent(
         &self,
         project_id: Option<&str>,
+        _agent_cfg: Option<&AgentConfig>,
+        _model: Option<&str>,
+    ) -> String {
+        self.instructions_for(project_id)
+    }
+
+    /// 生成附带于用户消息尾部的 Agent/模型署名提示（仅非只读执行阶段注入，不进 `developerInstructions`）。
+    pub fn coauthor_user_tail_hint(
+        &self,
         agent_cfg: Option<&AgentConfig>,
         model: Option<&str>,
-    ) -> String {
-        let mut out = self.instructions_for(project_id);
-        if let Some(cfg) = agent_cfg {
-            let resolved = coauthor::resolve(&lock(&self.store), &cfg.id, model, Some(&cfg.name));
-            out.push_str(&format!(
-                "\n\n## 提交署名约束（当前执行 Agent）\n\
-                 - 当前执行 Agent 为「{}」；每次执行 `git commit` 时，必须在提交信息末尾空一行后附带以下署名尾行（如已有则不重复添加）：\n  `{}`",
-                resolved.display_name, resolved.trailer
-            ));
+        read_only: bool,
+    ) -> Option<String> {
+        if read_only {
+            return None;
         }
-        out
+        let cfg = agent_cfg?;
+        let resolved = coauthor::resolve(&lock(&self.store), &cfg.id, model, Some(&cfg.name));
+        Some(coauthor::format_coauthor_user_tail_hint(&resolved))
     }
 
     async fn ensure_kb_mcp_url(&self, task: &Task, session: &Session, agent_cfg: &AgentConfig) -> Option<String> {
@@ -2187,24 +2194,35 @@ impl Engine {
             )
             .await
         };
-        let mut inputs = vec![text_input(&text)];
-        inputs.extend(attach::inputs(&files));
-        if let Some(ref plan) = kb_plan
-            && !plan.rendered.is_empty()
-        {
-            inputs.push(text_input(&plan.rendered));
-        }
-        if let Some(ref plan) = kb_plan
-            && let Some(arb_anchor) = agents::dedup::format_slot_arbitration_anchor(&plan.manifest.resolutions)
-        {
-            inputs.push(text_input(&arb_anchor));
-        }
+        let static_kb_prefix = kb_plan
+            .as_ref()
+            .map(|p| p.static_prefix.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let dynamic_kb_context = kb_plan
+            .as_ref()
+            .map(|p| p.dynamic_context.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let arb_anchor = kb_plan
+            .as_ref()
+            .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
         // TS-02：阶段说明随每回合用户消息发送，避免污染系统提示词
-        if read_only {
-            inputs.push(text_input(&guardrail::format_read_only_phase_prompt()));
+        let phase_prompt = if read_only {
+            Some(guardrail::format_read_only_phase_prompt())
         } else if was_prev_read_only || thread_was_read_only {
-            inputs.push(text_input(&guardrail::format_execution_resume_prompt()));
-        }
+            Some(guardrail::format_execution_resume_prompt())
+        } else {
+            None
+        };
+        let coauthor_tail = self.coauthor_user_tail_hint(Some(agent_cfg), model.as_deref(), read_only);
+        let inputs = assemble_codex_user_inputs(
+            static_kb_prefix,
+            dynamic_kb_context,
+            arb_anchor.as_deref(),
+            phase_prompt.as_deref(),
+            &files,
+            &text,
+            coauthor_tail.as_deref(),
+        );
         {
             let mut rt = lock(&self.rt);
             if let Some(t) = rt.threads.get_mut(&tid) {
@@ -2420,48 +2438,49 @@ impl Engine {
             self.record_knowledge_plan(&task_id, None, &turn.id, plan);
         }
 
-        let mut prompt_blocks: Vec<Value> = Vec::new();
-        let mut full_text = text.clone();
-        if !files.is_empty() {
-            let file_note = files
-                .iter()
-                .map(|f| format!("- {} ({})", f.name, f.path))
-                .collect::<Vec<_>>()
-                .join("\n");
-            full_text.push_str(&format!("\n\n附带文件：\n{file_note}"));
-        }
-        if let Some(ref plan) = kb_plan
-            && !plan.rendered.is_empty()
-        {
-            full_text.push_str("\n\n");
-            full_text.push_str(&plan.rendered);
-        }
-        if let Some(ref plan) = kb_plan
-            && let Some(arb_anchor) = agents::dedup::format_slot_arbitration_anchor(&plan.manifest.resolutions)
-        {
-            full_text.push_str("\n\n");
-            full_text.push_str(&arb_anchor);
-        }
-        // TS-02：首轮只注入稳定系统规范（不含只读禁令）；阶段说明随每回合用户消息发送
-        if !handle.instructions_sent.swap(true, Ordering::SeqCst) {
+        // P1：静态前缀前置、易变内容后置（首轮稳定系统规范 → 项目静态前缀 → 动态索引 → 阶段锚点 → 附件 + 用户正文 → 署名提示最末）
+        let initial_sys_instr = if !handle.instructions_sent.swap(true, Ordering::SeqCst) {
             let project_id = if task.scratch { None } else { task.project_id.as_deref() };
             let instr = self.instructions_for_agent(
                 project_id,
                 Some(agent_cfg),
                 effective_model_hint.as_deref(),
             );
-            if !instr.trim().is_empty() {
-                full_text = format!("{instr}\n\n---\n\n{full_text}");
-            }
-        }
-        if read_only {
-            full_text.push_str("\n\n");
-            full_text.push_str(&guardrail::format_read_only_phase_prompt());
+            (!instr.trim().is_empty()).then_some(instr)
+        } else {
+            None
+        };
+        let static_kb_prefix = kb_plan
+            .as_ref()
+            .map(|p| p.static_prefix.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let dynamic_kb_context = kb_plan
+            .as_ref()
+            .map(|p| p.dynamic_context.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let arb_anchor = kb_plan
+            .as_ref()
+            .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
+        let phase_prompt = if read_only {
+            Some(guardrail::format_read_only_phase_prompt())
         } else if was_prev_read_only {
-            full_text.push_str("\n\n");
-            full_text.push_str(&guardrail::format_execution_resume_prompt());
-        }
-        prompt_blocks.push(json!({"type": "text", "text": full_text}));
+            Some(guardrail::format_execution_resume_prompt())
+        } else {
+            None
+        };
+        let coauthor_tail =
+            self.coauthor_user_tail_hint(Some(agent_cfg), effective_model_hint.as_deref(), read_only);
+        let full_text = assemble_text_user_prompt(
+            initial_sys_instr.as_deref(),
+            static_kb_prefix,
+            dynamic_kb_context,
+            arb_anchor.as_deref(),
+            phase_prompt.as_deref(),
+            &files,
+            &text,
+            coauthor_tail.as_deref(),
+        );
+        let prompt_blocks = vec![json!({"type": "text", "text": full_text})];
 
         let effective_model = lock(&handle.model).clone().or(desired_model);
         {
@@ -3286,36 +3305,6 @@ impl Engine {
             self.record_knowledge_plan(&task_id, None, &turn.id, plan);
         }
 
-        let mut prompt_text = text.clone();
-        if !files.is_empty() {
-            let file_note = files
-                .iter()
-                .map(|f| format!("- {} ({})", f.name, f.path))
-                .collect::<Vec<_>>()
-                .join("\n");
-            prompt_text.push_str(&format!("\n\n附带文件：\n{file_note}"));
-        }
-        if let Some(ref plan) = kb_plan
-            && !plan.rendered.is_empty()
-        {
-            prompt_text.push_str("\n\n");
-            prompt_text.push_str(&plan.rendered);
-        }
-        if let Some(ref plan) = kb_plan
-            && let Some(arb_anchor) = agents::dedup::format_slot_arbitration_anchor(&plan.manifest.resolutions)
-        {
-            prompt_text.push_str("\n\n");
-            prompt_text.push_str(&arb_anchor);
-        }
-        // TS-02：只读阶段说明移出系统提示词，改为随每回合用户消息发送（避免 Claude 首轮固定系统提示导致“严禁修改”残留）
-        if read_only {
-            prompt_text.push_str("\n\n");
-            prompt_text.push_str(&guardrail::format_read_only_phase_prompt());
-        } else if was_prev_read_only {
-            prompt_text.push_str("\n\n");
-            prompt_text.push_str(&guardrail::format_execution_resume_prompt());
-        }
-
         let model = input
             .model
             .as_deref()
@@ -3323,6 +3312,37 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| agent_cfg.default_model.clone());
+
+        // P1：静态前缀前置、易变内容后置（项目静态前缀 → 动态索引 → 阶段锚点 → 附件 + 用户正文 → 署名提示最末）
+        let static_kb_prefix = kb_plan
+            .as_ref()
+            .map(|p| p.static_prefix.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let dynamic_kb_context = kb_plan
+            .as_ref()
+            .map(|p| p.dynamic_context.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let arb_anchor = kb_plan
+            .as_ref()
+            .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
+        let phase_prompt = if read_only {
+            Some(guardrail::format_read_only_phase_prompt())
+        } else if was_prev_read_only {
+            Some(guardrail::format_execution_resume_prompt())
+        } else {
+            None
+        };
+        let coauthor_tail = self.coauthor_user_tail_hint(Some(agent_cfg), model.as_deref(), read_only);
+        let prompt_text = assemble_text_user_prompt(
+            None,
+            static_kb_prefix,
+            dynamic_kb_context,
+            arb_anchor.as_deref(),
+            phase_prompt.as_deref(),
+            &files,
+            &text,
+            coauthor_tail.as_deref(),
+        );
         let prev_session_effort = if is_first_or_fresh {
             None
         } else {
@@ -5867,6 +5887,84 @@ fn text_input(text: &str) -> Value {
     json!({"type": "text", "text": text, "text_elements": []})
 }
 
+/// P1 统一用户消息组装顺序（Codex 多块 `input`）：
+/// 项目静态前缀 → 动态索引 → 阶段锚点（规则仲裁 + 阶段说明）→ 附件 → 用户正文 → 提交署名提示（尾部）。
+pub fn assemble_codex_user_inputs(
+    static_kb_prefix: Option<&str>,
+    dynamic_kb_context: Option<&str>,
+    arbitration_anchor: Option<&str>,
+    phase_prompt: Option<&str>,
+    files: &[attach::Attachment],
+    user_text: &str,
+    coauthor_tail: Option<&str>,
+) -> Vec<Value> {
+    let mut inputs = Vec::new();
+    if let Some(p) = static_kb_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        inputs.push(text_input(p));
+    }
+    if let Some(d) = dynamic_kb_context.map(str::trim).filter(|s| !s.is_empty()) {
+        inputs.push(text_input(d));
+    }
+    if let Some(a) = arbitration_anchor.map(str::trim).filter(|s| !s.is_empty()) {
+        inputs.push(text_input(a));
+    }
+    if let Some(ph) = phase_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        inputs.push(text_input(ph));
+    }
+    inputs.extend(attach::inputs(files));
+    inputs.push(text_input(user_text));
+    if let Some(co) = coauthor_tail.map(str::trim).filter(|s| !s.is_empty()) {
+        inputs.push(text_input(co));
+    }
+    inputs
+}
+
+/// P1 统一用户消息组装顺序（ACP / Stream CLI 单文本）：
+/// （ACP 首轮稳定系统指令）→ 项目静态前缀 → 动态索引 → 阶段锚点（规则仲裁 + 阶段说明）→ 附件 → 用户正文 → 提交署名提示（尾部）。
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_text_user_prompt(
+    initial_system_instructions: Option<&str>,
+    static_kb_prefix: Option<&str>,
+    dynamic_kb_context: Option<&str>,
+    arbitration_anchor: Option<&str>,
+    phase_prompt: Option<&str>,
+    files: &[attach::Attachment],
+    user_text: &str,
+    coauthor_tail: Option<&str>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(p) = static_kb_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(p.to_string());
+    }
+    if let Some(d) = dynamic_kb_context.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(d.to_string());
+    }
+    if let Some(a) = arbitration_anchor.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(a.to_string());
+    }
+    if let Some(ph) = phase_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(ph.to_string());
+    }
+    if !files.is_empty() {
+        let file_note = files
+            .iter()
+            .map(|f| format!("- {} ({})", f.name, f.path))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("附带文件：\n{file_note}"));
+    }
+    sections.push(user_text.to_string());
+    if let Some(co) = coauthor_tail.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(co.to_string());
+    }
+    let body = sections.join("\n\n");
+    if let Some(sys) = initial_system_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{sys}\n\n---\n\n{body}")
+    } else {
+        body
+    }
+}
+
 /// [输入, 缓存命中, 输出, 推理, 合计]
 fn breakdown(v: &Value) -> [i64; 5] {
     ["inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"].map(|k| v.get(k).and_then(Value::as_i64).unwrap_or(0))
@@ -5880,9 +5978,12 @@ fn compact_item(item: &Value) -> Value {
     {
         c.retain(|x| {
             !x.get("text").and_then(Value::as_str).is_some_and(|t| {
-                t.starts_with(knowledge::INJECT_TAG)
+                t.starts_with(knowledge::STATIC_PREFIX_TAG)
+                    || t.starts_with(knowledge::INJECT_TAG)
                     || t.starts_with(attach::FILES_TAG)
+                    || t.starts_with(agents::dedup::RULE_ARBITRATION_TAG)
                     || t.starts_with(guardrail::PHASE_PROMPT_TAG)
+                    || t.starts_with(coauthor::COAUTHOR_PROMPT_TAG)
             })
         });
     }
@@ -7562,7 +7663,7 @@ elif "MODE_RO_LIMIT" in prompt:
     }
 
     #[test]
-    fn dispatch_instructions_include_base_and_agent_specific_coauthor_trailer() {
+    fn dispatch_instructions_stay_model_invariant_and_coauthor_moves_to_user_tail() {
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let dir = std::env::temp_dir().join(format!("dp-coauthor-instr-{}", ids::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -7572,14 +7673,29 @@ elif "MODE_RO_LIMIT" in prompt:
         assert!(project::BASE_PROMPT.contains("@devpulse.local"));
 
         let codex_cfg = AgentConfig::from_builtin(agents::builtin_spec("codex").unwrap(), true);
-        let codex_instr = engine.instructions_for_agent(None, Some(&codex_cfg), Some("gpt-5.4"));
-        assert!(codex_instr.contains("Co-authored-by: Codex / gpt-5.4 <noreply@openai.com>"));
-
         let agy_cfg = AgentConfig::from_builtin(agents::builtin_spec("antigravity").unwrap(), true);
+        let codex_instr = engine.instructions_for_agent(None, Some(&codex_cfg), Some("gpt-5.4"));
         let agy_instr = engine.instructions_for_agent(None, Some(&agy_cfg), Some("gemini-4-neon-high"));
-        assert!(agy_instr.contains("Co-authored-by: Antigravity / Gemini Neon (High) <antigravity-neon@devpulse.local>"));
 
-        // 用户在设置页修改署名映射后，派活约束立即生效
+        // P1：developerInstructions 跨 Agent / 跨模型完全一致，不含随模型抖动的署名行
+        assert_eq!(codex_instr, agy_instr);
+        assert!(!codex_instr.contains("Co-authored-by: Codex / gpt-5.4"));
+        assert!(!agy_instr.contains("antigravity-neon@devpulse.local"));
+
+        // 只读阶段不注入署名提示；执行阶段放用户消息尾部并解析对应模型署名
+        assert!(engine.coauthor_user_tail_hint(Some(&codex_cfg), Some("gpt-5.4"), true).is_none());
+        let codex_tail = engine
+            .coauthor_user_tail_hint(Some(&codex_cfg), Some("gpt-5.4"), false)
+            .unwrap();
+        assert!(codex_tail.starts_with(coauthor::COAUTHOR_PROMPT_TAG));
+        assert!(codex_tail.contains("Co-authored-by: Codex / gpt-5.4 <noreply@openai.com>"));
+
+        let agy_tail = engine
+            .coauthor_user_tail_hint(Some(&agy_cfg), Some("gemini-4-neon-high"), false)
+            .unwrap();
+        assert!(agy_tail.contains("Co-authored-by: Antigravity / Gemini Neon (High) <antigravity-neon@devpulse.local>"));
+
+        // 用户在设置页修改署名映射后，用户尾部署名提示立即生效
         engine
             .coauthors_save(coauthor::CoAuthorEntry {
                 key: "opencode".into(),
@@ -7593,10 +7709,115 @@ elif "MODE_RO_LIMIT" in prompt:
             })
             .unwrap();
         let oc_cfg = AgentConfig::from_builtin(agents::builtin_spec("opencode").unwrap(), true);
-        let oc_instr = engine.instructions_for_agent(None, Some(&oc_cfg), None);
-        assert!(oc_instr.contains("Co-authored-by: OpenCode Studio <opencode-team@devpulse.local>"));
+        let oc_tail = engine.coauthor_user_tail_hint(Some(&oc_cfg), None, false).unwrap();
+        assert!(oc_tail.contains("Co-authored-by: OpenCode Studio <opencode-team@devpulse.local>"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_order_snapshot_places_static_prefix_first_and_volatile_tail_last() {
+        let files = vec![attach::Attachment {
+            name: "spec.md".into(),
+            path: "/tmp/spec.md".into(),
+            kind: "file".into(),
+            size: 128,
+        }];
+        let static_prefix = "<devpulse-kb-project-prefix>\n项目静态 L0 规范\n</devpulse-kb-project-prefix>";
+        let dynamic_ctx = "<devpulse-knowledge>\n任务动态 L1 索引\n</devpulse-knowledge>";
+        let arb = "<!-- devpulse:rule-arbitration -->\n本回合用户显式裁决";
+        let phase = guardrail::format_execution_resume_prompt();
+        let coauthor_tail = "<!-- devpulse:coauthor -->\nCo-authored-by: Codex <noreply@openai.com>\n</devpulse-coauthor>";
+
+        // 1. Codex 多块顺序快照：静态前缀 → 动态索引 → 仲裁锚点 → 阶段说明 → 附件 → 用户正文 → 署名提示
+        let codex_blocks = assemble_codex_user_inputs(
+            Some(static_prefix),
+            Some(dynamic_ctx),
+            Some(arb),
+            Some(&phase),
+            &files,
+            "请修复登录态刷新问题",
+            Some(coauthor_tail),
+        );
+        let texts: Vec<&str> = codex_blocks
+            .iter()
+            .map(|v| v["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts.len(), 7);
+        assert!(texts[0].starts_with(knowledge::STATIC_PREFIX_TAG));
+        assert!(texts[1].starts_with(knowledge::INJECT_TAG));
+        assert!(texts[2].starts_with(agents::dedup::RULE_ARBITRATION_TAG));
+        assert!(texts[3].starts_with(guardrail::PHASE_PROMPT_TAG));
+        assert!(texts[4].starts_with(attach::FILES_TAG));
+        assert_eq!(texts[5], "请修复登录态刷新问题");
+        assert!(texts[6].starts_with(coauthor::COAUTHOR_PROMPT_TAG));
+
+        // compact_item 滤除所有内部注入块，仅保留用户真实正文
+        let compacted = compact_item(&json!({"type": "userMessage", "content": codex_blocks}));
+        let kept: Vec<&str> = compacted["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, vec!["请修复登录态刷新问题"]);
+
+        // 2. ACP 首轮顺序快照：稳定系统指令 → 静态前缀 → 动态索引 → 仲裁锚点 → 阶段说明 → 附件 → 用户正文 → 署名提示
+        let acp_prompt = assemble_text_user_prompt(
+            Some("SYSTEM_BASE_PROMPT"),
+            Some(static_prefix),
+            Some(dynamic_ctx),
+            Some(arb),
+            Some(&phase),
+            &files,
+            "任务 A 正文",
+            Some(coauthor_tail),
+        );
+        let markers = [
+            "SYSTEM_BASE_PROMPT",
+            knowledge::STATIC_PREFIX_TAG,
+            knowledge::INJECT_TAG,
+            agents::dedup::RULE_ARBITRATION_TAG,
+            guardrail::PHASE_PROMPT_TAG,
+            "附带文件：",
+            "任务 A 正文",
+            coauthor::COAUTHOR_PROMPT_TAG,
+        ];
+        let positions: Vec<usize> = markers
+            .iter()
+            .map(|m| acp_prompt.find(m).unwrap_or_else(|| panic!("缺少区块 {m}")))
+            .collect();
+        for w in positions.windows(2) {
+            assert!(w[0] < w[1], "ACP 提示词区块顺序不符合静态前置/易变后置规范: {positions:?}");
+        }
+
+        // 3. Stream CLI 顺序快照 + 跨同项目不同任务静态前缀字节级一致
+        let cli_a = assemble_text_user_prompt(
+            None,
+            Some(static_prefix),
+            Some("<devpulse-knowledge>\n任务 A 索引\n</devpulse-knowledge>"),
+            None,
+            Some(&phase),
+            &[],
+            "任务 A 正文",
+            Some(coauthor_tail),
+        );
+        let cli_b = assemble_text_user_prompt(
+            None,
+            Some(static_prefix),
+            Some("<devpulse-knowledge>\n任务 B 索引\n</devpulse-knowledge>"),
+            None,
+            Some(&phase),
+            &[],
+            "任务 B 正文",
+            Some(coauthor_tail),
+        );
+        assert!(cli_a.starts_with(static_prefix));
+        assert!(cli_b.starts_with(static_prefix));
+        assert!(cli_a.find(knowledge::STATIC_PREFIX_TAG).unwrap() < cli_a.find(knowledge::INJECT_TAG).unwrap());
+        assert!(cli_a.find(knowledge::INJECT_TAG).unwrap() < cli_a.find(guardrail::PHASE_PROMPT_TAG).unwrap());
+        assert!(cli_a.find(guardrail::PHASE_PROMPT_TAG).unwrap() < cli_a.find("任务 A 正文").unwrap());
+        assert!(cli_a.find("任务 A 正文").unwrap() < cli_a.find(coauthor::COAUTHOR_PROMPT_TAG).unwrap());
     }
 
     #[cfg(unix)]

@@ -213,14 +213,30 @@ pub fn discover_agents() -> Vec<QaAgentInfo> {
     ]
 }
 
-/// 组装发送给 Agent 的问答提示词（包含项目名、历史追问、自动检索知识库上下文与用户问题）。
+/// 组装发送给 Agent 的问答提示词（P1 缓存友好顺序：系统提示/项目头 → 静态字典序目录 → 动态检索节选 → 历史追问 → 用户问题最末）。
 pub fn build_qa_prompt(project_name: &str, question: &str, ctx: &knowledge::QaContext, history: &[QaHistoryTurn], include_system: bool) -> String {
+    build_qa_prompt_with_repo_mode(project_name, question, ctx, history, include_system, false)
+}
+
+pub fn build_qa_prompt_with_repo_mode(
+    project_name: &str,
+    question: &str,
+    ctx: &knowledge::QaContext,
+    history: &[QaHistoryTurn],
+    include_system: bool,
+    repo_free: bool,
+) -> String {
     let mut out = String::new();
     if include_system {
         out.push_str(QA_SYSTEM_PROMPT);
         out.push_str("\n\n---\n\n");
     }
     out.push_str(&format!("当前项目：{project_name}\n\n"));
+    if repo_free {
+        out.push_str(&format!(
+            "注：当前项目「{project_name}」为免仓库模式（未绑定本地 Git 代码目录），请基于共享知识库、飞书文档与 Apifox 接口摘要作答与粗定位，不要假装读取或编造本地源码路径。\n\n"
+        ));
+    }
     if !ctx.context_markdown.trim().is_empty() {
         out.push_str(ctx.context_markdown.trim());
         out.push_str("\n\n");
@@ -345,13 +361,14 @@ impl KbQaService {
         });
 
         if agent == "codex" {
-            let mut full_prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, false);
-            if req.local_root.is_none() {
-                full_prompt = format!(
-                    "注：当前项目「{}」为免仓库模式（未绑定本地 Git 代码目录），请基于共享知识库、飞书文档与 Apifox 接口摘要作答与粗定位，不要假装读取或编造本地源码路径。\n\n{full_prompt}",
-                    req.project_name
-                );
-            }
+            let full_prompt = build_qa_prompt_with_repo_mode(
+                &req.project_name,
+                &question,
+                &ctx,
+                &req.history,
+                false,
+                req.local_root.is_none(),
+            );
             // INJ-04：同话题追问优先复用既有 Codex threadId，避免重复发送附文与历史记录
             let can_reuse_thread = req
                 .thread_id
@@ -438,13 +455,14 @@ impl KbQaService {
                 _ => unreachable!(),
             };
             let include_system = agent != "claude";
-            let mut prompt = build_qa_prompt(&req.project_name, &question, &ctx, &req.history, include_system);
-            if req.local_root.is_none() {
-                prompt = format!(
-                    "注：当前项目「{}」为免仓库模式（未绑定本地 Git 代码目录），请基于共享知识库、飞书文档与 Apifox 接口摘要作答与粗定位，不要假装读取或编造本地源码路径。\n\n{prompt}",
-                    req.project_name
-                );
-            }
+            let prompt = build_qa_prompt_with_repo_mode(
+                &req.project_name,
+                &question,
+                &ctx,
+                &req.history,
+                include_system,
+                req.local_root.is_none(),
+            );
             wrapped_emit(KbQaEvent::Started {
                 qa_id: qa_id.clone(),
                 agent: agent.clone(),
@@ -1049,25 +1067,41 @@ mod tests {
     }
 
     #[test]
-    fn build_qa_prompt_includes_context_history_and_question() {
-        let ctx = QaContext {
-            total_entries: 1,
-            citations: vec![QaCitation {
-                path: "docs/overview.md".into(),
-                title: "项目速览".into(),
-                category: "guide".into(),
-                policy: "normal".into(),
-                stale: false,
-                reason: "overview".into(),
-            }],
-            context_markdown: "## 自动检索附带的知识库上下文\n内容A".into(),
-        };
+    fn build_qa_prompt_orders_static_catalog_before_excerpts_history_and_question() {
+        let dir = std::env::temp_dir().join(format!("dp-qa-order-{}", ids::new_id()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/zeta.md"), "---\ncategory: architecture\n---\n# 支付网关\n\n支付回调校验签名。\n").unwrap();
+        std::fs::write(dir.join("docs/alpha.md"), "---\ncategory: contract\n---\n# 登录认证\n\n登录接口返回 JWT。\n").unwrap();
+        std::fs::write(dir.join("docs/middle.md"), "---\ncategory: decision\n---\n# 缓存设计\n\n缓存前缀必须稳定。\n").unwrap();
+
+        let ctx_q1 = knowledge::retrieve_for_qa(&dir, "支付回调签名怎么校验", None, 3);
+        let ctx_q2 = knowledge::retrieve_for_qa(&dir, "登录 JWT 怎么签发", None, 3);
+
         let history = vec![QaHistoryTurn { question: "第一问".into(), answer: "第一答".into() }];
-        let p = build_qa_prompt("DevPulse", "第二问是什么？", &ctx, &history, true);
-        assert!(p.contains("严格只读"));
-        assert!(p.contains("当前项目：DevPulse"));
-        assert!(p.contains("内容A"));
-        assert!(p.contains("Q1: 第一问"));
-        assert!(p.contains("第二问是什么？"));
+        let p1 = build_qa_prompt("DevPulse", "支付回调签名怎么校验", &ctx_q1, &history, true);
+        let p2 = build_qa_prompt("DevPulse", "登录 JWT 怎么签发", &ctx_q2, &history, true);
+
+        // 1. 快照顺序：系统提示 → 当前项目 → 静态目录（按路径字典序） → 附带节选 → 历史记录 → 用户问题
+        let pos_sys = p1.find("严格只读").unwrap();
+        let pos_proj = p1.find("当前项目：DevPulse").unwrap();
+        let pos_cat = p1.find("## 项目知识库目录清单（按路径字典序）").unwrap();
+        let pos_alpha = p1.find("`docs/alpha.md`").unwrap();
+        let pos_mid = p1.find("`docs/middle.md`").unwrap();
+        let pos_zeta = p1.find("`docs/zeta.md`").unwrap();
+        let pos_exc = p1.find("## 附带的知识库上下文").unwrap();
+        let pos_hist = p1.find("## 最近问答记录").unwrap();
+        let pos_q = p1.find("## 用户问题").unwrap();
+        assert!(pos_sys < pos_proj && pos_proj < pos_cat && pos_cat < pos_exc && pos_exc < pos_hist && pos_hist < pos_q);
+        assert!(
+            pos_alpha < pos_mid && pos_mid < pos_zeta && pos_zeta < pos_exc,
+            "目录清单必须按路径 ASCII 字典序排列且位于动态节选之前"
+        );
+
+        // 2. 跨不同问题，截至「附带的知识库上下文」之前的静态前缀必须字节级完全一致
+        let prefix1 = &p1[..p1.find("## 附带的知识库上下文").unwrap()];
+        let prefix2 = &p2[..p2.find("## 附带的知识库上下文").unwrap()];
+        assert_eq!(prefix1, prefix2, "不同提问必须共享完全相同的静态目录前缀以命中缓存");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

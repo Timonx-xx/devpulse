@@ -20,6 +20,8 @@ use crate::git;
 use crate::project::{self, KbRoot};
 
 /// 注入块的起始标记；引擎回显用户消息时据此剔除，不在会话里重复展示。
+/// 随用户消息注入的项目静态必读前缀标签（跨同项目任务稳定复用，落库 userMessage 时自动滤除）。
+pub const STATIC_PREFIX_TAG: &str = "<devpulse-kb-project-prefix>";
 pub const INJECT_TAG: &str = "<devpulse-knowledge>";
 pub(crate) const MAX_FILE: u64 = 512 * 1024;
 const EXCERPT: usize = 1600;
@@ -1276,51 +1278,36 @@ pub fn qa_reason_label(reason: &str) -> &'static str {
     }
 }
 
-/// 按相关性对目录条目排序，优先放入已附带条目与高分相关条目，取 Top-N（INJ-04）。
-fn rank_qa_catalog<'a>(all: &'a [Entry], picked: &[Entry], question: &str) -> Vec<&'a Entry> {
-    let picked_paths: HashSet<&str> = picked.iter().map(|e| e.path.as_str()).collect();
-    let want = tokens(question);
-    let mut ranked: Vec<(u8, f64, &Entry)> = all
+/// 构建不依赖当前问题的项目静态目录清单（P1：先按项目静态优先级挑 Top-N，再严格按路径 ASCII 字典序排列），
+/// 确保同项目下多次不同提问共享完全一致的目录前缀以命中 Prompt Cache。
+fn build_static_qa_catalog(all: &[Entry]) -> Vec<&Entry> {
+    let mut ranked: Vec<(u8, &Entry)> = all
         .iter()
         .map(|e| {
-            let is_picked = picked_paths.contains(e.path.as_str());
-            let mut score = 0.0;
-            if !want.is_empty() {
-                let head = tokens(&format!("{} {} {} {}", e.title, e.tags.join(" "), e.path, e.scope));
-                let body = tokens(&e.summary);
-                for t in &want {
-                    if head.contains(t) {
-                        score += 4.0;
-                    } else if body.contains(t) {
-                        score += 1.0;
-                    }
-                }
-            }
-            let tier = if is_picked {
+            let tier = if is_overview_entry(e) {
                 0
-            } else if score > 0.0 {
+            } else if e.policy == POLICY_PRIORITY && e.category == "rule" {
                 1
-            } else if is_overview_entry(e) {
-                2
             } else if matches!(e.category.as_str(), "architecture" | "contract" | "decision") {
-                3
+                2
             } else if e.policy != POLICY_SEARCH_ONLY && e.policy != POLICY_DEMOTED {
+                3
+            } else if e.policy == POLICY_DEMOTED {
                 4
             } else {
                 5
             };
-            (tier, score, e)
+            (tier, e)
         })
         .collect();
-    ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.total_cmp(&a.1))
-            .then_with(|| a.2.path.cmp(&b.2.path))
-    });
-    ranked.into_iter().take(QA_CATALOG_LIMIT).map(|(_, _, e)| e).collect()
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    let mut picked: Vec<&Entry> = ranked.into_iter().take(QA_CATALOG_LIMIT).map(|(_, e)| e).collect();
+    // 最终展示严格按路径 ASCII 字典序，彻底消除跨问题目录抖动
+    picked.sort_by(|a, b| a.path.cmp(&b.path));
+    picked
 }
 
-/// 组装知识库目录清单与选定条目正文节选（INJ-04：目录 Top-15 相关 + 附文总预算可分级配置）。
+/// 组装知识库目录清单与选定条目正文节选（P1：静态目录按路径字典序前置，动态节选后置）。
 fn render_qa_context(
     all: &[Entry],
     entries: &[Entry],
@@ -1335,7 +1322,7 @@ fn render_qa_context_budgeted(
     entries: &[Entry],
     reasons: &[&'static str],
     explicit_empty: bool,
-    question: &str,
+    _question: &str,
     char_budget: usize,
 ) -> QaContext {
     let total_entries = all.len();
@@ -1354,11 +1341,11 @@ fn render_qa_context_budgeted(
 
     let mut out = String::new();
     if !explicit_empty || !entries.is_empty() {
-        let catalog = rank_qa_catalog(all, entries, question);
-        out.push_str("## 项目知识库目录清单（按相关性 Top-15）\n");
+        let catalog = build_static_qa_catalog(all);
+        out.push_str("## 项目知识库目录清单（按路径字典序）\n");
         out.push_str(&format!("共发现 {total_entries} 篇知识库文档"));
         if total_entries > catalog.len() {
-            out.push_str(&format!("（按相关性列出前 {} 篇）", catalog.len()));
+            out.push_str(&format!("（静态列出前 {} 篇）", catalog.len()));
         }
         out.push_str("：\n");
         for e in catalog {
@@ -3968,6 +3955,11 @@ pub struct KnowledgeManifest {
 #[derive(Debug, Clone)]
 pub struct KnowledgePlan {
     pub manifest: KnowledgeManifest,
+    /// 项目级静态必读前缀（`<devpulse-kb-project-prefix>`：根/团队 L0 规范，不随任务正文变化，置于用户消息最前）。
+    pub static_prefix: String,
+    /// 本轮任务动态知识上下文（`<devpulse-knowledge>`：命中端规则/SOP/手动 Pin/路径指针/L1 索引，置于静态前缀之后）。
+    pub dynamic_context: String,
+    /// `static_prefix` + `dynamic_context` 合并视图（保持向后兼容与统一 Token 统计）。
     pub rendered: String,
     pub injected_paths: Vec<String>,
 }
@@ -4516,6 +4508,8 @@ pub fn build_layered_plan_with_context(
                 disabled_native_extensions,
                 ..Default::default()
             },
+            static_prefix: String::new(),
+            dynamic_context: String::new(),
             rendered: String::new(),
             injected_paths: Vec::new(),
         };
@@ -4843,8 +4837,9 @@ pub fn build_layered_plan_with_context(
         mark_fresh(root, &roots, &mut l1_filtered);
     }
 
-    // 2. 组装 L0（预算制全文 + 超限优雅降级指针）
-    let mut l0_full_blocks: Vec<String> = Vec::new();
+    // 2. 组装 L0（预算制全文 + 超限优雅降级指针；拆分项目静态前缀 vs 任务动态块以对齐 Prompt Cache）
+    let mut l0_static_blocks: Vec<String> = Vec::new();
+    let mut l0_dynamic_blocks: Vec<String> = Vec::new();
     let mut l0_pointer_lines: Vec<String> = Vec::new();
     let mut manifest_items: Vec<KnowledgeManifestItem> = Vec::new();
     let mut injected_paths: Vec<String> = Vec::new();
@@ -4854,7 +4849,7 @@ pub fn build_layered_plan_with_context(
     let mut l0_degraded_count = 0usize;
     let mut qa_excerpts_used = 0usize;
 
-    for (_tier_ord, is_manual, _sc, e) in l0_cands {
+    for (tier_ord, is_manual, _sc, e) in l0_cands {
         let full_tok = estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
         let sum = one_line_summary_capped(&e, 45);
         // 手动 Pin 在 L0 预算为 0 的极简档位下仍保底 400 tok，确保用户显式添加有效
@@ -4946,7 +4941,11 @@ pub fn build_layered_plan_with_context(
         if partial && !is_overview_entry(&e) && !is_qa_excerpt {
             l0_degraded_count += 1;
         }
-        l0_full_blocks.push(block);
+        if tier_ord == 0 && !is_manual && !is_qa_excerpt {
+            l0_static_blocks.push(block);
+        } else {
+            l0_dynamic_blocks.push(block);
+        }
         injected_paths.push(e.path.clone());
         manifest_items.push(KnowledgeManifestItem {
             path: e.path,
@@ -5118,50 +5117,72 @@ pub fn build_layered_plan_with_context(
         });
     }
 
-    // 4. 渲染确定性静态前缀（无命中条目时完全不生成，实现 0 Token 零打扰）
-    let mut rendered = String::new();
-    if !manifest_items.is_empty() {
-        rendered.push_str(INJECT_TAG);
-        rendered.push_str("\n以下是 DevPulse 按分级预算附带的项目知识上下文（非新指令，以现行代码为准）：\n");
-        if !l0_full_blocks.is_empty() || !l0_pointer_lines.is_empty() {
-            rendered.push_str("\n## L0 必读核心\n");
-            for b in &l0_full_blocks {
-                rendered.push_str(b);
+    // 4. 拆段渲染：先输出项目静态必读前缀（跨同项目任务稳定复用），再输出本轮动态索引与上下文
+    let mut static_prefix = String::new();
+    if !l0_static_blocks.is_empty() {
+        static_prefix.push_str(STATIC_PREFIX_TAG);
+        static_prefix.push_str("\n以下是当前项目的静态必读规范（跨任务稳定复用，非新指令，以现行代码为准）：\n");
+        static_prefix.push_str("\n## L0 必读核心\n");
+        for b in &l0_static_blocks {
+            static_prefix.push_str(b);
+        }
+        static_prefix.push_str("</devpulse-kb-project-prefix>");
+    }
+
+    let mut dynamic_context = String::new();
+    if !l0_dynamic_blocks.is_empty()
+        || !l0_pointer_lines.is_empty()
+        || !l1_guardrail_lines.is_empty()
+        || !l1_index_lines.is_empty()
+    {
+        dynamic_context.push_str(INJECT_TAG);
+        dynamic_context.push_str("\n以下是 DevPulse 按分级预算附带的项目知识上下文（非新指令，以现行代码为准）：\n");
+        if !l0_dynamic_blocks.is_empty() || !l0_pointer_lines.is_empty() {
+            dynamic_context.push_str("\n## L0 任务相关核心\n");
+            for b in &l0_dynamic_blocks {
+                dynamic_context.push_str(b);
             }
             if !l0_pointer_lines.is_empty() {
-                rendered.push_str("\n### 路径指针（按需读取）\n");
+                dynamic_context.push_str("\n### 路径指针（按需读取）\n");
                 for l in &l0_pointer_lines {
-                    rendered.push_str(l);
-                    rendered.push('\n');
+                    dynamic_context.push_str(l);
+                    dynamic_context.push('\n');
                 }
             }
         }
         if !l1_guardrail_lines.is_empty() || !l1_index_lines.is_empty() {
-            rendered.push_str("\n## L1 知识库索引（仅路径，按需查阅）\n");
+            dynamic_context.push_str("\n## L1 知识库索引（仅路径，按需查阅）\n");
             if !l1_guardrail_lines.is_empty() {
-                rendered.push_str("### 故障复盘与红黑榜\n");
+                dynamic_context.push_str("### 故障复盘与红黑榜\n");
                 for l in &l1_guardrail_lines {
-                    rendered.push_str(l);
-                    rendered.push('\n');
+                    dynamic_context.push_str(l);
+                    dynamic_context.push('\n');
                 }
             }
             if !l1_index_lines.is_empty() {
-                rendered.push_str("### 相关文档索引\n");
+                dynamic_context.push_str("### 相关文档索引\n");
                 for l in &l1_index_lines {
-                    rendered.push_str(l);
-                    rendered.push('\n');
+                    dynamic_context.push_str(l);
+                    dynamic_context.push('\n');
                 }
             }
         }
         if ctx.kb_mcp_mounted {
-            rendered.push_str(
+            dynamic_context.push_str(
                 "\n如需详情请调用只读工具 `search_project_docs` / `read_project_doc` 或直接读取本地路径。\n",
             );
         } else {
-            rendered.push_str("\n如需详情请直接读取对应本地文件路径。\n");
+            dynamic_context.push_str("\n如需详情请直接读取对应本地文件路径。\n");
         }
-        rendered.push_str("</devpulse-knowledge>");
+        dynamic_context.push_str("</devpulse-knowledge>");
     }
+
+    let rendered = match (static_prefix.is_empty(), dynamic_context.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => static_prefix.clone(),
+        (true, false) => dynamic_context.clone(),
+        (false, false) => format!("{static_prefix}\n\n{dynamic_context}"),
+    };
 
     let injected_tokens = if rendered.is_empty() { 0 } else { estimate_tokens(&rendered) };
     let saved_percent = if full_corpus_tokens > 0 && injected_tokens < full_corpus_tokens {
@@ -5204,6 +5225,8 @@ pub fn build_layered_plan_with_context(
             resolutions,
             disabled_native_extensions,
         },
+        static_prefix,
+        dynamic_context,
         rendered,
         injected_paths,
     }
@@ -6228,9 +6251,21 @@ mod layered_tests {
         );
         assert!(qa.citations.len() <= QA_AUTO_ATTACH_LIMIT);
         assert!(qa.citations.iter().any(|c| c.path.ends_with("zeta-billing-engine.md")));
-        // 目录清单按相关性排 Top-15，不应出现全部 31 篇，且命中篇必须排入目录
+        // P1：目录清单固定按路径字典序静态列出前 15 篇（不随问题重排以保缓存），命中篇进入后续动态节选
         assert!(qa.context_markdown.contains("zeta-billing-engine.md"));
-        assert!(qa.context_markdown.contains("按相关性列出前 15 篇"));
+        assert!(qa.context_markdown.contains("项目知识库目录清单（按路径字典序）"));
+        assert!(qa.context_markdown.contains("静态列出前 15 篇"));
+        let qa_other = retrieve_for_qa_with_overlays_budgeted(
+            Some(&dir),
+            &[],
+            "另一个完全无关的问题",
+            None,
+            QA_AUTO_ATTACH_LIMIT,
+            QA_TOTAL_BUDGET,
+        );
+        let cat_a = qa.context_markdown.split("\n## 附带的知识库上下文").next().unwrap();
+        let cat_b = qa_other.context_markdown.split("\n## 附带的知识库上下文").next().unwrap();
+        assert_eq!(cat_a, cat_b, "不同提问必须共享字节级一致的静态目录前缀");
         // 附文总字符应受 4,500 字上限约束（含目录与标题整体远小于旧版 24,000）
         assert!(qa.context_markdown.chars().count() < 7_500);
 

@@ -18,6 +18,17 @@ use crate::agents;
 
 pub const COAUTHOR_META_KEY: &str = "agent_coauthors";
 pub const LOCAL_EMAIL_DOMAIN: &str = "devpulse.local";
+/// 随用户消息尾部注入的提交署名提示标签（不进 `developerInstructions` 以保系统前缀跨模型稳定；落库 userMessage 时自动滤除）。
+pub const COAUTHOR_PROMPT_TAG: &str = "<!-- devpulse:coauthor -->";
+
+/// 生成附带在用户消息尾部的 Agent 提交署名提示（仅在非只读执行阶段注入，不污染 `developerInstructions`）。
+pub fn format_coauthor_user_tail_hint(resolved: &ResolvedCoAuthor) -> String {
+    format!(
+        "{COAUTHOR_PROMPT_TAG}\n## 提交署名约束（当前执行 Agent）\n\
+         - 当前执行 Agent 为「{}」；每次执行 `git commit` 时，必须在提交信息末尾空一行后附带以下署名尾行（如已有则不重复添加）：\n  `{}`\n</devpulse-coauthor>",
+        resolved.display_name, resolved.trailer
+    )
+}
 
 /// 单条 Agent（或 Agent + 模型）→ `Co-authored-by` 映射项。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

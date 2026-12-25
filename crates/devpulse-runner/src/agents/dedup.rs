@@ -419,6 +419,8 @@ pub fn arbitrate_six_slots(
     out
 }
 
+pub const RULE_ARBITRATION_TAG: &str = "<!-- devpulse:rule-arbitration -->";
+
 /// 仅当用户在账单中显式点击「本次改用此项」翻转软裁决槽位时，生成 ≤ 60 tok 的本轮尾部锚点；
 /// 无显式翻转时返回 `None`（0 字节，绝不破坏 Prompt Cache）。
 pub fn format_slot_arbitration_anchor(resolutions: &[RuleResolutionEntry]) -> Option<String> {
@@ -449,7 +451,7 @@ pub fn format_slot_arbitration_anchor(resolutions: &[RuleResolutionEntry]) -> Op
         return None;
     }
     Some(format!(
-        "<!-- devpulse:rule-arbitration -->\n本回合用户显式裁决：\n{}",
+        "{RULE_ARBITRATION_TAG}\n本回合用户显式裁决：\n{}",
         lines.join("\n")
     ))
 }
