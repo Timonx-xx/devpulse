@@ -22,7 +22,7 @@ import { SyncSection } from "./SyncSection";
 
 type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "feishu_docs" | "connectors" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
-  ["general", "外观与常规", "overview"],
+  ["general", "外观与常规", "sliders"],
   ["engine", "Agent", "spark"],
   ["prompt", "规范与知识库", "book"],
   ["projects", "项目", "folder"],
@@ -31,8 +31,10 @@ const PANES: [Pane, string, IconName][] = [
   ["feishu_docs", "飞书文档", "file"],
   ["connectors", "连接器", "tool"],
   ["sync", "多设备同步", "device"],
-  ["about", "关于", "alert"],
+  ["about", "关于", "info"],
 ];
+/** 导航分组：这些项前留出间隔。 */
+const GAP_BEFORE = new Set<Pane>(["prompt", "feishu", "sync", "about"]);
 const DEFAULT_PANE: Pane = PANES[0][0];
 const resolvePane = (initial?: string): Pane => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
 
@@ -78,7 +80,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
       <div className="set">
         <nav className="set-nav" aria-label="设置分类">
           {PANES.map(([k, label, icon]) => (
-            <button key={k} className={"nav" + (pane === k ? " sel" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{((k === "about" && hasUpdate) || (k === "engine" && hasAgentUpdate) || (k === "sync" && hasSyncConflict)) && <span className="dot dot-w" />}</button>
+            <button key={k} className={"nav" + (pane === k ? " sel" : "") + (GAP_BEFORE.has(k) ? " gap" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{((k === "about" && hasUpdate) || (k === "engine" && hasAgentUpdate) || (k === "sync" && hasSyncConflict)) && <span className="dot dot-w" />}</button>
           ))}
         </nav>
         <div className="set-body" key={pane}><div className="set-form"><h2>{PANES.find((p) => p[0] === pane)![1]}</h2>{view[pane]}</div></div>

@@ -1,3 +1,4 @@
+import { Loading } from "./Status";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
@@ -106,7 +107,7 @@ export function PushConfirmDialog({
       }
     >
       {loading && !info ? (
-        <p className="muted">正在读取远端与分支信息…</p>
+        <p><Loading>正在读取远端与分支信息</Loading></p>
       ) : info ? (
         <div className="commit-push-box">
           <div className="commit-push-kv">

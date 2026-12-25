@@ -26,7 +26,7 @@ import { Menu, MenuItem } from "../components/Menu";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
-import { Avatar } from "../components/Status";
+import { Loading, Avatar } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
@@ -2486,7 +2486,7 @@ function ProjectEnvsDialog({
       </p>
 
       {loading ? (
-        <p className="muted">正在读取环境配置…</p>
+        <p><Loading>正在读取环境配置</Loading></p>
       ) : (
         <>
           {canManage && (

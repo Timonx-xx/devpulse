@@ -1,3 +1,4 @@
+import { Loading } from "../components/Status";
 import { AgentMark } from "../components/AgentMark";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentDisplayName } from "../agent";
@@ -466,7 +467,7 @@ export function Usage({ projects, agents, devices, localId, state, onChange }: U
   }, [turns, range, filter, group, agents, projects, localId, todayStamp, currentHour]);
 
   if (error) return <div className="ov-card ov-empty">读取活动记录失败：{error}</div>;
-  if (!turns) return <div className="ov-card ov-empty">加载中…</div>;
+  if (!turns) return <div className="ov-card ov-empty"><Loading /></div>;
 
   const parts = computed.split?.parts ?? [];
   const alone = parts.find((p) => p.id === solo) ?? null;

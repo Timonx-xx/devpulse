@@ -1,3 +1,4 @@
+import { Loading } from "../components/Status";
 import { AgentMark } from "../components/AgentMark";
 import { useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -646,7 +647,7 @@ export function CoAuthorSection() {
       )}
 
       {loading && entries.length === 0 ? (
-        <div className="muted small pad">正在读取署名映射表…</div>
+        <div className="pad"><Loading>正在读取署名映射表</Loading></div>
       ) : entries.length === 0 ? (
         <div className="muted small pad">暂无署名映射项</div>
       ) : (

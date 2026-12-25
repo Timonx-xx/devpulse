@@ -1,3 +1,4 @@
+import { Loading } from "../components/Status";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api, errText, onHubEvent, onKbProgress, onKbUpdated, timeAgo, type DocsState, type HubProjectEnv, type HubProjectEnvsResponse, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
@@ -774,7 +775,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             await load(writtenPath, false, true);
           }}
         />
-      ) : error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? "正在读取本地知识库索引…" : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported && pullingHub ? (
+      ) : error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? <Loading>正在读取本地知识库索引</Loading> : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported && pullingHub ? (
         <div className="center muted"><span className="spin" style={{ marginRight: 8 }} />正在首次拉取团队共享知识库…</div>
       ) : !docs.has_kb_dirs && !imported ? (
         <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")} style={paneVars}>

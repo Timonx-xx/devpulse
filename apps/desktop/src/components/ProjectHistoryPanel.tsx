@@ -1,3 +1,4 @@
+import { Loading } from "./Status";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -637,7 +638,7 @@ export function ProjectHistoryPanel({
         {error ? (
           <div className="center muted">{error}</div>
         ) : loading && items.length === 0 ? (
-          <div className="center muted">正在读取 Git 提交历史…</div>
+          <div className="center"><Loading>正在读取 Git 提交历史</Loading></div>
         ) : items.length === 0 ? (
           <div className="center">
             <Icon name="clock" size={26} className="empty-i" />

@@ -1,3 +1,4 @@
+import { Loading } from "../components/Status";
 import { useEffect, useState } from "react";
 import {
   api,
@@ -278,7 +279,7 @@ export function ConnectorsSection() {
   const connectors = data?.connectors ?? [];
 
   if (loading && !data) {
-    return <div className="muted small pad">正在读取连接器配置…</div>;
+    return <div className="pad"><Loading>正在读取连接器配置</Loading></div>;
   }
 
   if (connectors.length === 0) {

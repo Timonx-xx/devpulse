@@ -3,7 +3,7 @@ import { api, timeAgo, type BranchInfo, type CommitInfo, type GitOverview, type 
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { Menu, MenuItem, type Anchor } from "../components/Menu";
-import { Avatar } from "../components/Status";
+import { Loading, Avatar } from "../components/Status";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { DriftPreActionDialog } from "../components/DriftWidgets";
@@ -270,7 +270,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       ) : error ? (
         <div className="center muted"><Icon name="alert" size={24} className="empty-i" />{error}</div>
       ) : !ov ? (
-        <div className="center muted">加载中…</div>
+        <div className="center"><Loading /></div>
       ) : (
         <>
           <div className="gs">
@@ -448,7 +448,7 @@ function CommitPanel({ target, commit: c, onClose }: { target: string; commit: C
       </div>
       <div className="cp-b">
         <div className="cp-m"><button title="复制完整提交号" onClick={() => navigator.clipboard.writeText(c.hash).then(() => toast("已复制提交号"), toastError)}><code>{c.short}</code><Icon name="copy" size={12} /></button>{diffs.length > 0 && <span>{diffs.length} 个文件</span>}{c.parents.length > 1 && <span>合并提交</span>}</div>
-        {error ? <p className="bad">{error}</p> : text === null ? <p className="muted">加载中…</p> : diffs.length === 0 ? <pre className="out">{text}</pre> : diffs.map((d, i) => {
+        {error ? <p className="bad">{error}</p> : text === null ? <p><Loading /></p> : diffs.length === 0 ? <pre className="out">{text}</pre> : diffs.map((d, i) => {
           const name = /^diff --git .* "?b\/(.*?)"?$/m.exec(d)?.[1] ?? "文件";
           const body = d.indexOf("\n@@");
           const add = (d.match(/^\+(?!\+\+ )/gm) ?? []).length, del = (d.match(/^-(?!-- )/gm) ?? []).length;
