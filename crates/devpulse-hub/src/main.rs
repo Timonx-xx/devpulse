@@ -6,6 +6,7 @@
 //!
 //! 运行：`devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data`
 
+mod attachment_store;
 mod audit;
 mod backup;
 mod feishu;
@@ -34,7 +35,7 @@ use argon2::Argon2;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use devpulse_core::capsule_category;
 use devpulse_core::ids::{new_id, now_ms};
@@ -142,6 +143,7 @@ impl ReadPool {
 struct Hub {
     db: Arc<Mutex<Connection>>,
     read_pool: Option<ReadPool>,
+    objects_dir: Option<PathBuf>,
     cipher: feishu::HubSecretCipher,
     bot: feishu_bot::HubFeishuBot,
     stream: stream::StreamBus,
@@ -268,6 +270,7 @@ fn prune_events(db: &Connection, now: i64) -> rusqlite::Result<()> {
     db.execute("DELETE FROM feishu_webhook_events WHERE received_at < ?1", [cutoff])?;
     let _ = kb::prune_kb_and_blobs(db, now);
     let _ = patch_store::prune_expired_patches(db, now);
+    let _ = attachment_store::prune_expired_and_orphans(db, attachment_store::objects_dir_for_conn(db).as_deref(), now);
     Ok(())
 }
 
@@ -289,6 +292,7 @@ impl Hub {
             ensure_invite_revoked_column(conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
             projects::ensure_project_migrations(conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
             patch_store::ensure_patch_migrations(conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
+            attachment_store::ensure_attachment_migrations(conn).map_err(|e| format!("升级胶囊加密附件与治理策略表失败：{e}"))?;
             feishu_sync::ensure_m3_migrations(conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
             // 须在 M3 之后：M3 可能重建 capsules 表
             ensure_capsule_category_column(conn).map_err(|e| format!("升级胶囊类别列失败：{e}"))?;
@@ -304,9 +308,11 @@ impl Hub {
             Ok(())
         })?;
         let read_pool = ReadPool::open(path)?;
+        let objects_dir = attachment_store::objects_dir_for_db(path);
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
             read_pool,
+            objects_dir,
             next_prune: Arc::default(),
             cipher,
             bot: feishu_bot::HubFeishuBot::new(),
@@ -1840,10 +1846,12 @@ async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
                 "cancel",
                 json!({ "actor_name": u.display_name }),
             )?;
+            let _ = attachment_store::cleanup_capsule_attachments(&tx, hub.objects_dir.as_deref(), &id);
             (true, rev, wb)
         } else {
             tx.execute("DELETE FROM capsule_events WHERE capsule_id=?1", [&id])?;
             tx.execute("UPDATE feishu_dispatches SET capsule_id=NULL WHERE capsule_id=?1", [&id])?;
+            let _ = attachment_store::cleanup_capsule_attachments(&tx, hub.objects_dir.as_deref(), &id);
             let deleted = tx.execute(
                 "DELETE FROM capsules WHERE id=?1 AND status='pool' AND to_user IS NULL",
                 [&id],
@@ -1904,6 +1912,9 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         }
         let now = now_ms();
         db.execute("UPDATE capsules SET status=?1, updated_at=?2 WHERE id=?3", params![req.status, now, id])?;
+        if matches!(req.status.as_str(), "done" | "declined") {
+            let _ = attachment_store::cleanup_capsule_attachments(&db, hub.objects_dir.as_deref(), &id);
+        }
         db.execute(
             "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at) VALUES (?1,?2,?3,'status',?4,?5,?6)",
             params![new_id(), id, u.id, req.status, u.display_name, now],
@@ -2306,6 +2317,23 @@ fn app(hub: Hub) -> Router {
         .route(
             "/api/capsules/{id}/patch/{att_id}",
             get(patch_store::download_patch).delete(patch_store::revoke_patch),
+        )
+        .route(
+            "/api/capsules/{id}/attachments",
+            post(attachment_store::upload_attachment)
+                .layer(DefaultBodyLimit::max(attachment_store::UPLOAD_ROUTE_BODY_LIMIT)),
+        )
+        .route(
+            "/api/capsules/{id}/attachments/{att_id}",
+            get(attachment_store::download_attachment).delete(attachment_store::delete_attachment),
+        )
+        .route("/api/capsule-storage/policy", get(attachment_store::get_public_policy))
+        .route("/api/admin/storage", get(attachment_store::admin_storage_overview))
+        .route("/api/admin/storage/policy", put(attachment_store::admin_update_policy))
+        .route("/api/admin/storage/gc", post(attachment_store::admin_run_gc))
+        .route(
+            "/api/replica/attachment-blobs/{sha256}",
+            get(attachment_store::download_replica_attachment_blob),
         )
         .route("/api/capsules/{id}/claim", post(claim_capsule))
         .route("/api/capsules/{id}/release", post(release_capsule))

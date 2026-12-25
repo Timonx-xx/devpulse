@@ -450,6 +450,50 @@ impl HubSecretCipher {
             }
         }
     }
+
+    /// 二进制对象加密（Encrypt-then-MAC）：`b"DPENC1"`(6B) + nonce(16B) + mac(32B) + ciphertext。
+    pub fn encrypt_bytes(&self, field: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| format!("生成随机数失败：{e}"))?;
+        let (mut enc_key, mut mac_key) = {
+            let m = self.master.read().unwrap_or_else(|e| e.into_inner());
+            derive_subkeys(&m.0, field)
+        };
+        let ct = xor_keystream(&enc_key, &nonce, plaintext);
+        enc_key.zeroize();
+        let mac = compute_mac(&mac_key, 1, field, &nonce, &ct);
+        mac_key.zeroize();
+        let mut out = Vec::with_capacity(6 + 16 + 32 + ct.len());
+        out.extend_from_slice(b"DPENC1");
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&mac);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// 二进制对象解密并常量时间验证 MAC。
+    pub fn decrypt_bytes(&self, field: &str, encoded: &[u8]) -> Result<Vec<u8>, String> {
+        if encoded.len() < 6 + 16 + 32 || &encoded[0..6] != b"DPENC1" {
+            return Err("密文对象头格式无效或已损坏".into());
+        }
+        let nonce = &encoded[6..22];
+        let mac = &encoded[22..54];
+        let ct = &encoded[54..];
+        let (mut enc_key, mut mac_key) = {
+            let m = self.master.read().unwrap_or_else(|e| e.into_inner());
+            derive_subkeys(&m.0, field)
+        };
+        let expected = compute_mac(&mac_key, 1, field, nonce, ct);
+        let mac_ok = bool::from(expected.ct_eq(mac));
+        mac_key.zeroize();
+        if !mac_ok {
+            enc_key.zeroize();
+            return Err("密文对象完整性校验失败".into());
+        }
+        let pt = xor_keystream(&enc_key, nonce, ct);
+        enc_key.zeroize();
+        Ok(pt)
+    }
 }
 
 #[derive(Default)]

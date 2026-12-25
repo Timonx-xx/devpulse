@@ -862,6 +862,11 @@ fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<Strin
         }
     }
 
+    let public_capsule_attachments = crate::attachment_store::export_snapshot_attachments(
+        db,
+        crate::attachment_store::objects_dir_for_conn(db).as_deref(),
+        &public_cap_ids,
+    )?;
     let mut payload = json!({
         "kind": "l1_team_public",
         "team_meta": {
@@ -878,6 +883,7 @@ fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<Strin
         "kb_entries": kb_entries,
         "capsules": public_capsules,
         "capsule_events": public_capsule_events,
+        "capsule_attachments": public_capsule_attachments,
         "requirement_batches": public_req_batches,
         "requirement_items": public_req_items,
     });
@@ -1033,6 +1039,11 @@ fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Resul
         }
     }
 
+    let project_capsule_attachments = crate::attachment_store::export_snapshot_attachments(
+        db,
+        crate::attachment_store::objects_dir_for_conn(db).as_deref(),
+        &cap_ids,
+    )?;
     let mut payload = json!({
         "kind": "l2_private_project",
         "project": proj,
@@ -1040,6 +1051,7 @@ fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Resul
         "kb_entries": kb_entries,
         "capsules": capsules,
         "capsule_events": capsule_events,
+        "capsule_attachments": project_capsule_attachments,
     });
     sanitize_l0_excluded_fields(&mut payload);
     Ok((member_ids, payload))
@@ -1115,6 +1127,14 @@ fn export_direct_capsules_l2(
             })?
             .collect::<Result<Vec<_>, _>>()?;
         val["capsule_events"] = Value::Array(events);
+        let mut single_set = HashSet::new();
+        single_set.insert(cap_id.clone());
+        let cap_atts = crate::attachment_store::export_snapshot_attachments(
+            db,
+            crate::attachment_store::objects_dir_for_conn(db).as_deref(),
+            &single_set,
+        )?;
+        val["capsule_attachments"] = Value::Array(cap_atts);
         sanitize_l0_excluded_fields(&mut val);
         let mut participants = vec![from_user];
         if !participants.contains(&to_user) {
