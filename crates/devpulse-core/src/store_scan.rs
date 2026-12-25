@@ -241,7 +241,19 @@ pub fn scan(metadata: &Metadata, package: Option<(&Manifest, &[Vec<u8>])>) -> Sc
             scan_text(&mut report.findings, &location, &file.path, &file.path);
             let location = format!("文件 {} 的内容", i + 1);
             let text = String::from_utf8_lossy(bytes);
-            scan_text(&mut report.findings, &location, "", &text);
+            if manifest.kind == "mcp" {
+                match crate::store_mcp::scan_input(&text) {
+                    Ok(input) => scan_text(&mut report.findings, &location, "", &input),
+                    Err(_) => report.findings.push(Finding {
+                        severity: Severity::Block,
+                        code: "invalid_mcp",
+                        location: location.clone(),
+                        message: "MCP 模板无效",
+                    }),
+                }
+            } else {
+                scan_text(&mut report.findings, &location, "", &text);
+            }
             if matches!(text, std::borrow::Cow::Owned(_)) || text.contains('\0') {
                 report.findings.push(Finding {
                     severity: Severity::Warning,

@@ -75,7 +75,7 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile]) -> Resu
     let main = match kind {
         "rule" => RULE_FILE,
         "skill" => SKILL_FILE,
-        "mcp" => return Err("MCP 模板将在后续版本开放".into()),
+        "mcp" => "mcp.json",
         _ => return Err("未知条目类型".into()),
     };
     let mut agents: Vec<String> = agents.to_vec();
@@ -112,6 +112,12 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile]) -> Resu
     let text = std::str::from_utf8(&body.0).map_err(|_| format!("{main} 需为 UTF-8 文本"))?;
     if text.trim().is_empty() {
         return Err(format!("{main} 不能为空"));
+    }
+    if kind == "mcp" {
+        if decoded.len() != 1 || body.1 || text.len() > MAX_RULE {
+            return Err("MCP 只能包含一个不超过 64 KiB 的非可执行 mcp.json".into());
+        }
+        crate::store_mcp::scan_input(text)?;
     }
     if kind == "rule" {
         if decoded.len() != 1 {
