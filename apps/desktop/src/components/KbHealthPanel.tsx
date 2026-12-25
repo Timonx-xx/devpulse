@@ -193,7 +193,7 @@ export function KbHealthPanel({
               <>
                 {gaps.length > 0 && <h4>无文档模块 <span>{gaps.length}</span></h4>}
                 {gaps.length > 0 && <Rows items={gaps} render={(m) => (
-                  <div key={m.paths.join()} className="kbh-mod"><i className="dot dot-w" /><b>{m.name}</b><code>{where(m.paths)}</code></div>
+                  <div key={m.paths.join()} className="kbh-mod"><i className="dot dot-w" title="这个模块还没有文档" /><b>{m.name}</b><code>{where(m.paths)}</code></div>
                 )} />}
                 {covered.length > 0 && <h4>已有文档 <span>{covered.length}</span></h4>}
                 <Rows items={covered} render={(m) => (

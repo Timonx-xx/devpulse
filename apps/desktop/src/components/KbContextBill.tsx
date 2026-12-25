@@ -169,7 +169,7 @@ export function KbContextBill({
             title={e.stale ? `${labelPath(e.path)}（${ATTR_LABEL.stale}）` : labelPath(e.path)}
             onClick={() => actions.go({ kind: "docs", projectId: projectId ?? undefined, path: e.path })}
           >
-            {e.stale && <i className="dot dot-w" />}
+            {e.stale && <i className="dot dot-w" title={ATTR_LABEL.stale} />}
             {e.title}
           </button>
         ))}

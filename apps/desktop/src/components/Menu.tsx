@@ -68,15 +68,14 @@ export function Menu({ anchor, onClose, children, role = "menu" }: { anchor: Anc
   );
 }
 
-/** `checked` 在右侧打勾，`kbd` 为快捷键提示，`dot` 为更新提醒点。 */
-export function MenuItem({ icon, children, danger, disabled, checked, kbd, dot, onClick }: {
-  icon?: IconName; children: ReactNode; danger?: boolean; disabled?: boolean; checked?: boolean; kbd?: string; dot?: boolean; onClick: () => void;
+/** `checked` 在右侧打勾，`kbd` 为快捷键提示。 */
+export function MenuItem({ icon, children, danger, disabled, checked, kbd, onClick }: {
+  icon?: IconName; children: ReactNode; danger?: boolean; disabled?: boolean; checked?: boolean; kbd?: string; onClick: () => void;
 }) {
   return (
     <button role="menuitem" className={danger ? "danger" : ""} disabled={disabled} onClick={onClick}>
       {icon && <Icon name={icon} />}
       <span>{children}</span>
-      {dot && <i className="dot dot-u" />}
       {kbd && <kbd>{kbd}</kbd>}
       {checked && <Icon name="check" size={14} className="tick" />}
     </button>

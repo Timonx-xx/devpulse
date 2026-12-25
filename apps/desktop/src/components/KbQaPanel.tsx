@@ -696,7 +696,7 @@ export function KbQaPanel({
                       title={`${c.path} · ${REASON_LABEL[c.reason] ?? c.reason}${c.stale ? `（${ATTR_LABEL.stale}）` : ""}`}
                       onClick={() => onSelectDoc(c.path)}
                     >
-                      {c.stale && <i className="dot dot-w" />}
+                      {c.stale && <i className="dot dot-w" title={ATTR_LABEL.stale} />}
                       {c.title}
                       <em>{REASON_LABEL[c.reason] ?? c.reason}</em>
                     </button>
@@ -834,7 +834,7 @@ export function KbQaPanel({
                   title={`${c.path} · ${REASON_LABEL[c.reason] ?? c.reason}${c.stale ? `（${ATTR_LABEL.stale}）` : ""}`}
                 >
                   <button type="button" className="kbqa-att-open" onClick={() => onSelectDoc(c.path)}>
-                    {c.stale && <i className="dot dot-w" />}
+                    {c.stale && <i className="dot dot-w" title={ATTR_LABEL.stale} />}
                     <span className="kbqa-att-t">{c.title}</span>
                     <em>{REASON_LABEL[c.reason] ?? c.reason}</em>
                   </button>

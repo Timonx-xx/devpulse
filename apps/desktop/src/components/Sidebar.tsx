@@ -13,6 +13,7 @@ import { confirmDialog, promptDialog } from "./Modals";
 import { openFeedbackDialog } from "./FeedbackDialog";
 import { HOVER_CARD_ID, TaskHoverCard, useHoverCard } from "./TaskHoverCard";
 import { Splitter } from "./Splitter";
+import { NavLight, type NavTone } from "./Status";
 import { SideToggle } from "./Toolbar";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 
@@ -26,6 +27,8 @@ const hint = (key: string) => {
   const mac = detectIsMac(document.documentElement.dataset.os === "mac" ? "macos" : document.documentElement.dataset.os);
   return formatShortcutKeys(["Mod", key], mac).join(mac ? "" : "+");
 };
+
+const linkText = (connected: boolean) => (connected ? "团队中心已连接" : "团队中心未连接，需要重新连接");
 
 /** 运行中的三点波浪，与其他状态灯占同一位置。 */
 export function TaskLight({ signal }: { signal: string }) {
@@ -70,7 +73,6 @@ export function Sidebar() {
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
   const feishuMentions = useStore((s) => s.feishuMentions);
-  const hasUpdate = useStore((s) => Boolean(s.updateCheck?.has_update));
   const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at));
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
@@ -107,15 +109,23 @@ export function Sidebar() {
   }, [by, matched, showArchived, allProjects, spaceId, newest, briefs, agents]);
 
   const isSel = (v: View) => v.kind === view.kind && !(v.kind === "team" && view.kind === "team" && view.connect);
-  const nav = (v: View, label: string, icon: IconName, key?: string, dot?: boolean) => (
+  const nav = (v: View, label: string, icon: IconName, key?: string, light?: { tone: NavTone; label: string } | null) => (
     <button className={"nav" + (isSel(v) ? " sel" : "")} aria-current={isSel(v) ? "page" : undefined} onClick={() => actions.go(v)}>
       <Icon name={icon} />
       <span className="nav-l">{label}</span>
-      {dot && <span className="dot dot-w" />}
+      {light && <NavLight {...light} />}
       {key && <span className="nav-k" aria-hidden="true">{hint(key)}</span>}
     </button>
   );
   const inTeam = activeSpace?.kind === "team";
+  const live = tasks.filter((t) => !t.archived_at);
+  const confirming = live.filter((t) => needsConfirmation(t, briefs[t.id])).length;
+  const unreadCount = live.filter((t) => unread[t.id]).length;
+  const runningCount = live.filter((t) => t.status === "active").length;
+  /** 概览只亮一盏灯，按紧急程度取：需注意 > 未读 > 运行 */
+  const overviewLight = confirming ? { tone: "attention" as const, label: `${confirming} 个任务等待你确认` }
+    : unreadCount ? { tone: "unread" as const, label: `${unreadCount} 个任务有未读结果` }
+    : runningCount ? { tone: "running" as const, label: `${runningCount} 个任务运行中` } : null;
   const projectName = (id: string | null) => id && (projects.find((p) => p.id === id || p.merged_ids?.includes(id)) ??
     allProjects.find((p) => p.id === id || p.merged_ids?.includes(id)))?.name;
 
@@ -192,7 +202,7 @@ export function Sidebar() {
   };
 
   const spaceIcon = <span className="space-sw-ic"><Icon name={inTeam ? "team" : "device"} size={13} />
-    {inTeam && <span className={"dot " + (activeTeam?.connected ? "dot-ok" : "dot-w")} />}</span>;
+    {inTeam && <span className={"dot " + (activeTeam?.connected ? "dot-ok" : "dot-w")} role="img" aria-label={linkText(!!activeTeam?.connected)} title={linkText(!!activeTeam?.connected)} />}</span>;
 
   return (
     <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "")} inert={gone}>
@@ -208,10 +218,10 @@ export function Sidebar() {
             <span className="nav-l">新任务</span>
             <span className="nav-k" aria-hidden="true">{hint("N")}</span>
           </button>
-          {nav({ kind: "overview" }, "概览", "overview", "1", tasks.some(t => needsConfirmation(t, briefs[t.id])))}
+          {nav({ kind: "overview" }, "概览", "overview", "1", overviewLight)}
           {nav({ kind: "git" }, "代码与分支", "branch", "2")}
           {nav({ kind: "docs" }, "项目知识库", "book", "3")}
-          {nav({ kind: "feishu" }, "飞书文档", "link", "4", feishuMentions > 0)}
+          {nav({ kind: "feishu" }, "飞书文档", "link", "4", feishuMentions > 0 ? { tone: "attention", label: `${feishuMentions} 条飞书事项 @你 或指派给你，尚未处理` } : null)}
           {!inTeam && nav({ kind: "capsules" }, "本机快照", "relay", "5")}
           {inTeam && (
             <>
@@ -290,7 +300,6 @@ export function Sidebar() {
         >
           {spaceIcon}
           <span className="space-sw-name">{activeSpace?.name ?? "个人空间"}</span>
-          {hasUpdate && <span className="dot dot-u" role="img" aria-label="有新版本" title="有新版本" />}
           <Icon name="chevronDown" size={13} className="space-sw-chev" />
         </button>
       </div>
@@ -347,7 +356,7 @@ export function Sidebar() {
             >
               <span className="space-menu-item">
                 <span>{hs.name}</span>
-                <span className={"dot " + (hs.connected ? "dot-ok" : "dot-w")} />
+                <span className={"dot " + (hs.connected ? "dot-ok" : "dot-w")} role="img" aria-label={linkText(hs.connected)} title={linkText(hs.connected)} />
               </span>
             </MenuItem>
           ))}
@@ -363,7 +372,7 @@ export function Sidebar() {
           </MenuItem>
           <hr />
           <MenuItem icon="info" onClick={() => { setSpaceMenuOpen(false); openFeedbackDialog(); }}>反馈与诊断…</MenuItem>
-          <MenuItem icon="gear" kbd={hint(",")} dot={hasUpdate} onClick={() => { setSpaceMenuOpen(false); actions.go({ kind: "settings" }); }}>设置…</MenuItem>
+          <MenuItem icon="gear" kbd={hint(",")} onClick={() => { setSpaceMenuOpen(false); actions.go({ kind: "settings" }); }}>设置…</MenuItem>
         </Menu>
       )}
     </aside>

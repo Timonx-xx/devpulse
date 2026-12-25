@@ -13,6 +13,7 @@ import { confirmDialog } from "../components/Modals";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { buildDiagnosticReport, buildGitHubIssueUrl, DEFAULT_FEEDBACK_REPO } from "../pilot";
 import { Select } from "../components/Select";
+import { NavLight } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectorsSection } from "./ConnectorsSection";
@@ -41,16 +42,14 @@ const resolvePane = (initial?: string): Pane => (PANES.some((p) => p[0] === init
 export function SettingsPage({ initial }: { initial?: string }) {
   const [pane, setPane] = useState<Pane>(() => resolvePane(initial));
   const [s, setS] = useState<EngineSettings | null>(null);
-  const hasUpdate = useStore((st) => Boolean(st.updateCheck?.has_update));
-  const hasAgentUpdate = useStore((st) => Object.values(st.agentVersions).some((v) => v.has_update));
-  const [hasSyncConflict, setHasSyncConflict] = useState(false);
+  const [syncConflicts, setSyncConflicts] = useState(0);
   const saved = useRef("");
   useEffect(() => {
     setPane(resolvePane(initial));
   }, [initial]);
   useEffect(() => {
     api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
-    const checkSync = () => api.syncStatus().then((st) => setHasSyncConflict((st.conflicts?.length ?? 0) > 0)).catch(() => {});
+    const checkSync = () => api.syncStatus().then((st) => setSyncConflicts(st.conflicts?.length ?? 0)).catch(() => {});
     checkSync();
     const un = listen("dp-sync", checkSync);
     return () => { un.then((f) => f()); };
@@ -80,7 +79,7 @@ export function SettingsPage({ initial }: { initial?: string }) {
       <div className="set">
         <nav className="set-nav" aria-label="设置分类">
           {PANES.map(([k, label, icon]) => (
-            <button key={k} className={"nav" + (pane === k ? " sel" : "") + (GAP_BEFORE.has(k) ? " gap" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{((k === "about" && hasUpdate) || (k === "engine" && hasAgentUpdate) || (k === "sync" && hasSyncConflict)) && <span className="dot dot-w" />}</button>
+            <button key={k} className={"nav" + (pane === k ? " sel" : "") + (GAP_BEFORE.has(k) ? " gap" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{k === "sync" && syncConflicts > 0 && <NavLight tone="attention" label={`${syncConflicts} 项同步冲突需要你选择保留哪一份`} />}</button>
           ))}
         </nav>
         <div className="set-body" key={pane}><div className="set-form"><h2>{PANES.find((p) => p[0] === pane)![1]}</h2>{view[pane]}</div></div>
@@ -1504,7 +1503,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
       : !check
         ? "尚未检查"
         : check.has_update && latest
-          ? <><span className="dot dot-w" />发现新版本 {latest.tag_name}</>
+          ? <>发现新版本 {latest.tag_name}</>
           : <><span className="dot dot-ok" />已是最新版本</>;
 
   const statusDesc = check

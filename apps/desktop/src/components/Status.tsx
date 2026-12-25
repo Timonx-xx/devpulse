@@ -9,6 +9,13 @@ export function StatusIcon({ status }: { status: TaskStatus }) {
   return <Icon name={status === "attention" ? "alert" : "checkCircle"} className={"s-" + status} />;
 }
 
+export type NavTone = "attention" | "unread" | "running";
+
+/** 导航指示灯，全站统一：黄=需注意，蓝=未读，绿=运行。必须带悬停说明；更新提示不用灯。 */
+export function NavLight({ tone, label }: { tone: NavTone; label: string }) {
+  return <span className={"dot nav-light nl-" + tone} role="img" aria-label={label} title={label} />;
+}
+
 /** 加载态：三点波浪加扫光文字，全站统一。 */
 export function Loading({ children = "加载中" }: { children?: string }) {
   return <span className="loading" role="status"><span className="run-dots" aria-hidden="true"><i /><i /><i /></span><span className="shimmer">{children}</span></span>;
