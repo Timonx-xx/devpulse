@@ -689,6 +689,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_only_accepts_templates_and_scans_split_arguments() {
+        let (h, [_, amy, ..]) = setup();
+        let post = |template: Value| {
+            let files = json!([{"path":"mcp.json","content":STANDARD.encode(template.to_string())}]);
+            let req = json!({"kind":"mcp","name":"工具","agents":["codex"],"files":files});
+            create(State(h.clone()), amy.clone(), Json(serde_json::from_value(req).unwrap()))
+        };
+        let mut template = json!({"transport":"stdio","command":"tool","args":[],"env_keys":["API_KEY"]});
+        template["env"] = json!({"API_KEY":"opaque-value"});
+        assert!(post(template.clone()).await.is_err());
+        template.as_object_mut().unwrap().remove("env");
+        template["args"] = json!(["--api-key", "opaque-value"]);
+        assert_eq!(post(template.clone()).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(names(&h, &amy).await.is_empty());
+        template["args"] = json!(["--stdio"]);
+        assert_eq!(post(template).await.unwrap().0["item"]["kind"], "mcp");
+    }
+
+    #[tokio::test]
     async fn server_rescans_and_rejects_stale_warning_confirmation() {
         let (h, [_, amy, ..]) = setup();
         let post = |body: &str, digest: Option<String>| {

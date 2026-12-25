@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use devpulse_core::store_pkg::{MAX_FILE, MAX_FILES};
+use devpulse_core::store_scan::{self, Metadata};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 
 #[derive(Default, Deserialize)]
@@ -48,6 +49,26 @@ fn parse(input: &[u8]) -> Result<Vec<ImportedMcp>, String> {
                 (None, Some(url)) if !url.trim().is_empty() && config.args.is_empty() => "http",
                 _ => return Err("MCP 服务需填写命令或服务地址".into()),
             };
+            // 不把带凭据的参数、地址或机器路径回填到 WebView。
+            let metadata = Metadata {
+                name: name.clone(),
+                summary: config
+                    .command
+                    .iter()
+                    .chain(&config.args)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                slug: config.url.clone().unwrap_or_default(),
+                changelog: config.env.keys().cloned().collect::<Vec<_>>().join("\n"),
+            };
+            if store_scan::scan(&metadata, None).blocked()
+                || config.url.as_ref().is_some_and(|u| u.contains(['?', '#']))
+                || config.env.keys().any(|k| k.contains('='))
+                || config.args.iter().any(|a| a.contains(['\r', '\n']))
+            {
+                return Err("MCP 配置含敏感信息、风险命令或不支持的参数，请清理后再导入".into());
+            }
             Ok(ImportedMcp {
                 name,
                 transport,
@@ -87,6 +108,18 @@ pub async fn store_read_mcp(path: String) -> Result<Vec<ImportedMcp>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_credentials_before_returning_to_webview() {
+        for input in [
+            r#"{"command":"tool","args":["--api-key","opaque-value"]}"#,
+            r#"{"url":"https://example.org/?token=opaque-value"}"#,
+            r#"{"command":"tool","env":{"A=opaque-value":""}}"#,
+        ] {
+            let error = parse(input.as_bytes()).err().unwrap();
+            assert!(!error.contains("opaque-value"));
+        }
+    }
 
     #[test]
     fn shares_only_mcp_template_fields_and_env_names() {
