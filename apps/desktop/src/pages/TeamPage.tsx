@@ -8,6 +8,7 @@ import {
   timeAgo,
   type FeishuDocKind,
   type HubFeishuBinding,
+  type HubProbeResult,
   type HubProject,
   type HubProjectEnv,
   type HubProjectEnvsResponse,
@@ -18,8 +19,10 @@ import {
   type TeamActivityItem,
 } from "../api";
 import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
+import { ChangeHubUrlDialog } from "../components/ChangeHubUrlDialog";
 import { CopyLine } from "../components/CopyLine";
 import { Dialog } from "../components/Dialog";
+import { HubMigrationWizard } from "../components/HubMigrationWizard";
 import { HumanErrorCard } from "../components/PilotChecklist";
 import { Icon } from "../components/Icon";
 import { Menu, MenuItem } from "../components/Menu";
@@ -213,9 +216,38 @@ function Connect({
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const [url, setUrl] = useState(initialUrl ?? "http://");
-  const [f, setF] = useState({ username: "", password: "", display_name: "", invite_code: "", setup_token: "", team_name: "" });
+  const [f, setF] = useState({ username: reconnectSpace?.user?.username ?? "", password: "", display_name: "", invite_code: "", setup_token: "", team_name: "" });
   const [busy, setBusy] = useState(false);
   const [connectErr, setConnectErr] = useState<string | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [probe, setProbe] = useState<HubProbeResult | null>(null);
+
+  const probeReconnectUrl = async () => {
+    const cleanUrl = url.trim().replace(/\/+$/, "");
+    if (!cleanUrl || !(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://"))) {
+      toast("地址格式不对", "请以 http:// 或 https:// 开头", "warn");
+      return;
+    }
+    setProbing(true);
+    setConnectErr(null);
+    try {
+      const res = await api.hubProbe(cleanUrl, reconnectSpace?.team_id ?? null);
+      setProbe(res);
+      if (res.team_id_status === "mismatch") {
+        setConnectErr(`目标中心 team_id（${res.team_id}）与当前团队（${reconnectSpace?.team_id}）不一致，已拦截防连错团队`);
+      } else if (res.migrated_to && res.migration_status === "migrated") {
+        toast("检测到该旧中心已迁至新地址", `已自动填入新地址：${res.migrated_to}`, "info");
+        setUrl(res.migrated_to);
+      } else {
+        toast("连接测试通过", `${res.team_name ?? cleanUrl}（${res.latency_ms} ms）`, "success");
+      }
+    } catch (e) {
+      setProbe(null);
+      setConnectErr(errText(e));
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const validateAndSubmit = async (authKind: "login" | "register" | "setup") => {
     setConnectErr(null);
@@ -244,6 +276,14 @@ function Connect({
 
     setBusy(true);
     try {
+      // 重连已有团队且修改了 Hub 地址时，走 hubChangeUrl 强制校验 team_id 并原地保留空间与本地仓库绑定
+      const savedClean = reconnectSpace?.url?.trim().replace(/\/+$/, "") ?? "";
+      if (authKind === "login" && reconnectSpace && savedClean && cleanUrl.toLowerCase() !== savedClean.toLowerCase()) {
+        const switched = await api.hubChangeUrl(reconnectSpace.space_id, cleanUrl, username, f.password);
+        await onDone(switched.space);
+        toast("已切换团队中心并重新登录", switched.message, "success");
+        return;
+      }
       const payload = {
         username,
         password: f.password,
@@ -411,14 +451,47 @@ function Connect({
               <div className="team-form">
                 <label className="field">
                   <span>团队中心地址</span>
-                  <input
-                    className="input"
-                    value={url}
-                    onChange={(e) => setUrl(e.target.value)}
-                    placeholder="例如 http://192.168.1.10:7878"
-                  />
-                  <small className="team-field-hint">请输入以 http:// 或 https:// 开头的团队地址。</small>
+                  <div className="mig-inline">
+                    <input
+                      className="input"
+                      value={url}
+                      onChange={(e) => {
+                        setUrl(e.target.value);
+                        setProbe(null);
+                      }}
+                      placeholder="例如 http://192.168.1.10:7878"
+                    />
+                    {reconnectSpace && (
+                      <button
+                        type="button"
+                        className="btn small"
+                        disabled={probing || busy}
+                        onClick={probeReconnectUrl}
+                      >
+                        {probing ? "探测中…" : "测试连接并校验团队"}
+                      </button>
+                    )}
+                  </div>
+                  <small className="team-field-hint">
+                    {reconnectSpace
+                      ? "若团队已迁至新服务器，可直接改为新地址并点击「测试连接并校验团队」，系统会校验 team_id 一致性并保留本机目录绑定。"
+                      : "请输入以 http:// 或 https:// 开头的团队地址。"}
+                  </small>
                 </label>
+                {reconnectSpace && probe && (
+                  <div className={"mig-probe-card " + (probe.team_id_status === "mismatch" ? "is-danger" : "is-ok")}>
+                    <div className="mig-probe-head">
+                      <b>
+                        {probe.team_id_status === "mismatch"
+                          ? "团队标识不一致（禁止连错团队）"
+                          : probe.team_id_status === "match"
+                            ? "team_id 一致，可安全登录切换"
+                            : "连接正常"}
+                      </b>
+                      <span className="muted small">{probe.latency_ms} ms · {probe.team_name ?? ""}</span>
+                    </div>
+                  </div>
+                )}
 
                 <HttpWarning url={url} />
                 {joinTab === "register" && (
@@ -617,6 +690,8 @@ function TeamMenu({
   canClose,
   onAudit,
   onRename,
+  onChangeUrl,
+  onMigrate,
   onDisconnect,
   onLeave,
   onClose,
@@ -627,6 +702,8 @@ function TeamMenu({
   canClose: boolean;
   onAudit?: () => void;
   onRename: () => void;
+  onChangeUrl: () => void;
+  onMigrate?: () => void;
   onDisconnect: () => void;
   onLeave: () => void;
   onClose: () => void;
@@ -643,10 +720,12 @@ function TeamMenu({
         <Icon name="more" />
       </button>
       {open && (
-        <Menu anchor={{ el: btn.current!, align: "right", minWidth: 208 }} onClose={() => setOpen(false)}>
+        <Menu anchor={{ el: btn.current!, align: "right", minWidth: 216 }} onClose={() => setOpen(false)}>
           <div className="team-menu-h"><b>{who}</b><small>{host}</small></div>
           <hr />
           {isAdmin && <MenuItem icon="pencil" onClick={act(onRename)}>重命名团队…</MenuItem>}
+          <MenuItem icon="link" onClick={act(onChangeUrl)}>更换中心地址…</MenuItem>
+          {onMigrate && <MenuItem icon="relay" onClick={act(onMigrate)}>迁移到新服务器…</MenuItem>}
           {onAudit && <MenuItem icon="list" onClick={act(onAudit)}>审计日志…</MenuItem>}
           <MenuItem icon="plus" onClick={act(() => actions.enterNewTeamConnect())}>连接其他团队…</MenuItem>
           <hr />
@@ -688,6 +767,9 @@ function TeamHome({
   const isOwner = !!myRole?.is_owner || (legacyRoles && isAdmin);
   const [transferTo, setTransferTo] = useState<HubMember | null>(null);
   const [showAudit, setShowAudit] = useState(false);
+  const [switchUrlModal, setSwitchUrlModal] = useState<{ open: boolean; initialUrl?: string }>({ open: false });
+  const [showMigrationWizard, setShowMigrationWizard] = useState(false);
+  const [migrationBanner, setMigrationBanner] = useState<{ status: string; target: string | null } | null>(null);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);
   const [activityProjectFilter, setActivityProjectFilter] = useState<string>("");
   const [invites, setInvites] = useState<HubInvite[]>([]);
@@ -748,8 +830,24 @@ function TeamHome({
     }
   };
 
+  const checkMigrationBanner = () => {
+    api
+      .hubProbe(team.url, team.team_id ?? null)
+      .then((p) => {
+        if (p && typeof p === "object" && "migration_status" in p) {
+          if (p.migration_status === "frozen" || p.migration_status === "migrated") {
+            setMigrationBanner({ status: p.migration_status, target: p.migrated_to ?? null });
+          } else {
+            setMigrationBanner(null);
+          }
+        }
+      })
+      .catch(() => {});
+  };
+
   useEffect(() => {
     load(false, activityProjectFilter);
+    checkMigrationBanner();
     api.hubStreamStatus()
       .then((list) => {
         const hit = list.find((s) => s.space_id === spaceId);
@@ -778,9 +876,10 @@ function TeamHome({
       }
       if (
         ev.kind === "signal" &&
-        ["capsules.updated", "kb.updated", "projects.updated", "contacts.updated"].includes(ev.topic)
+        ["capsules.updated", "kb.updated", "projects.updated", "contacts.updated", "team.updated"].includes(ev.topic)
       ) {
         scheduleRefresh();
+        if (ev.topic === "team.updated") checkMigrationBanner();
       } else if (ev.kind === "event") {
         scheduleRefresh();
       }
@@ -1059,6 +1158,8 @@ function TeamHome({
           canClose={isOwner}
           onAudit={legacyRoles ? undefined : () => setShowAudit(true)}
           onRename={renameTeam}
+          onChangeUrl={() => setSwitchUrlModal({ open: true, initialUrl: migrationBanner?.target ?? undefined })}
+          onMigrate={isOwner ? () => setShowMigrationWizard(true) : undefined}
           onDisconnect={disconnect}
           onLeave={() => endMembership("leave")}
           onClose={() => endMembership("close")}
@@ -1066,6 +1167,28 @@ function TeamHome({
       </Toolbar>
 
       <HttpWarning url={team.url} />
+      {migrationBanner && (
+        <div className="banner warn" role="status">
+          <Icon name="relay" />
+          <span className="banner-t">
+            {migrationBanner.status === "migrated"
+              ? `团队中心已迁移至新服务器${migrationBanner.target ? `（${migrationBanner.target}）` : ""}，当前旧中心已只读封存。`
+              : `团队中心正处于迁移只读冻结期（暂不可写入）${migrationBanner.target ? `，目标新地址：${migrationBanner.target}` : ""}。`}
+          </span>
+          <button
+            type="button"
+            className="btn small primary"
+            onClick={() => setSwitchUrlModal({ open: true, initialUrl: migrationBanner.target ?? undefined })}
+          >
+            {migrationBanner.target ? "立即切换到新地址" : "更换中心地址…"}
+          </button>
+          {isOwner && (
+            <button type="button" className="btn small" onClick={() => setShowMigrationWizard(true)}>
+              迁移向导 / 回滚
+            </button>
+          )}
+        </div>
+      )}
       <OwnerTransferBanner spaceId={spaceId} me={team.user?.id} onRelogin={() => onLogout(false)} />
       {error && (
         <div className="banner warn">
@@ -1086,6 +1209,41 @@ function TeamHome({
                 </div>
                 <span className="team-name-v" title={team.name}>{team.name}</span>
                 {isAdmin && <button className="btn small" onClick={renameTeam}>重命名…</button>}
+              </div>
+              <div className="team-policy-card">
+                <div className="team-policy-t">
+                  <div className="hook-title-row">
+                    <Icon name="link" size={14} />
+                    <b>团队中心地址</b>
+                    {team.team_id && (
+                      <span className="pill" title={`team_id: ${team.team_id}`}>
+                        ID {team.team_id.slice(0, 8)}
+                      </span>
+                    )}
+                  </div>
+                  <small className="muted">
+                    换服务器或换域名时可原地更换地址（强制校验 team_id 防连错团队，保留本地仓库绑定）。
+                  </small>
+                </div>
+                <span className="team-name-v" title={team.url}><code>{team.url}</code></span>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => setSwitchUrlModal({ open: true, initialUrl: migrationBanner?.target ?? undefined })}
+                  >
+                    更换地址…
+                  </button>
+                  {isOwner && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => setShowMigrationWizard(true)}
+                    >
+                      迁移服务器…
+                    </button>
+                  )}
+                </div>
               </div>
               {isAdmin ? (
                 <div className="team-policy-card">
@@ -1691,7 +1849,14 @@ function TeamHome({
             </>
           )}
 
-          {tab === "backup" && <TeamBackup key={spaceId} spaceId={spaceId} />}
+          {tab === "backup" && (
+            <TeamBackup
+              key={spaceId}
+              spaceId={spaceId}
+              isOwner={isOwner}
+              onOpenMigration={isOwner ? () => setShowMigrationWizard(true) : undefined}
+            />
+          )}
           {tab === "storage" && isAdmin && <TeamStoragePanel key={spaceId} spaceId={spaceId} />}
           {tab === "store" && <StoreSection spaceId={spaceId} isAdmin={isAdmin} projects={hubProjects} initialItem={storeItem} />}
 
@@ -1751,6 +1916,33 @@ function TeamHome({
 
       {transferTo && <TransferDialog spaceId={spaceId} user={transferTo} onClose={() => setTransferTo(null)} />}
       {showAudit && <AuditDialog spaceId={spaceId} isAdmin={isAdmin} onClose={() => setShowAudit(false)} />}
+      {switchUrlModal.open && (
+        <ChangeHubUrlDialog
+          team={team}
+          initialNewUrl={switchUrlModal.initialUrl}
+          onClose={() => setSwitchUrlModal({ open: false })}
+          onSwitched={async (res) => {
+            localStorage.removeItem(`dp.hubCursor.${team.space_id}`);
+            await actions.refreshSpaces();
+            await actions.refreshProjects().catch(() => {});
+            if (res.reauthenticated) {
+              checkMigrationBanner();
+              await load(true);
+            }
+          }}
+        />
+      )}
+      {showMigrationWizard && (
+        <HubMigrationWizard
+          team={team}
+          onClose={() => setShowMigrationWizard(false)}
+          onStatusChanged={() => checkMigrationBanner()}
+          onOpenSwitchUrl={(target) => {
+            setShowMigrationWizard(false);
+            setSwitchUrlModal({ open: true, initialUrl: target });
+          }}
+        />
+      )}
       {showNewProj && (
         <NewProjectDialog
           spaceId={spaceId}

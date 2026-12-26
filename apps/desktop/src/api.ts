@@ -1053,6 +1053,148 @@ export interface DocsState {
   kb_roots: KbRoot[];
   files: string[];
 }
+export interface HubProbeResult {
+  url: string;
+  latency_ms: number;
+  version: string;
+  schema: number;
+  commit: string | null;
+  features: string[];
+  has_migration_feature: boolean;
+  protocol_ok: boolean;
+  protocol_error: string | null;
+  initialized: boolean;
+  closed: boolean;
+  team_id: string | null;
+  team_name: string | null;
+  migration_status: "active" | "frozen" | "migrated" | string;
+  migrated_to: string | null;
+  team_id_status: "match" | "mismatch" | "uninitialized" | "unknown" | "unverified";
+  can_import: boolean;
+  can_switch_to: boolean;
+}
+
+export interface HubSwitchResult {
+  space: HubSpaceState;
+  reauthenticated: boolean;
+  synced_projects: number;
+  team_id_verified: boolean;
+  message: string;
+}
+
+export interface MigrationCounts {
+  users_total: number;
+  users_active: number;
+  users_disabled: number;
+  invites_active: number;
+  projects_total: number;
+  projects_active: number;
+  project_members: number;
+  project_env_branches: number;
+  capsules: number;
+  capsule_events: number;
+  capsule_attachments: number;
+  capsule_attachment_objects: number;
+  capsule_attachment_cipher_bytes: number;
+  kb_entries: number;
+  kb_revisions: number;
+  kb_blobs: number;
+  store_items: number;
+  store_versions: number;
+  store_blobs: number;
+  feishu_configured: boolean;
+  feishu_ws_enabled: boolean;
+  feishu_member_bindings: number;
+  feishu_project_bindings: number;
+  feishu_capsule_cards: number;
+  requirement_batches: number;
+  requirement_items: number;
+  replica_configured: boolean;
+  replica_manifests: number;
+  replica_vaults: number;
+  replica_epoch_certs: number;
+  replica_devices: number;
+  audit_logs: number;
+}
+
+export interface MigrationHashes {
+  db_sha256: string;
+  master_key_sha256: string;
+  attachments_merkle_sha256: string;
+  payload_sha256: string;
+  ciphertext_sha256: string;
+  manifest_sha256: string;
+}
+
+export interface MigrationNotMigratedItem {
+  key: string;
+  label: string;
+  reason: string;
+}
+
+export interface MigrationManifest {
+  format_version: number;
+  bundle_id: string;
+  team_id: string;
+  team_name: string;
+  source_hub_version: string;
+  source_schema_version: number;
+  source_commit?: string | null;
+  exported_at: number;
+  exported_by: string;
+  counts: MigrationCounts;
+  hashes: MigrationHashes;
+  not_migrated: MigrationNotMigratedItem[];
+}
+
+export interface MigrationExportResult {
+  file_path: string;
+  file_size: number;
+  manifest: MigrationManifest;
+}
+
+export interface HubMigrationStatus {
+  team_id: string;
+  team_name: string;
+  is_owner: boolean;
+  is_admin: boolean;
+  status: "active" | "frozen" | "migrated" | string;
+  target_hub_url: string | null;
+  frozen_at: number | null;
+  frozen_by: string | null;
+  migrated_at: number | null;
+  bundle_sha256: string | null;
+  note: string | null;
+  updated_at: number;
+  feishu_ws_enabled: boolean;
+  feishu_ws_connected: boolean;
+  counts: MigrationCounts;
+  not_migrated: MigrationNotMigratedItem[];
+  version: string;
+  schema: number;
+  commit: string | null;
+}
+
+export interface MigrationImportReport {
+  ok: boolean;
+  bundle_id: string;
+  team_id: string;
+  team_name: string;
+  imported_at: number;
+  counts_matched: boolean;
+  expected_counts: MigrationCounts;
+  actual_counts: MigrationCounts;
+  hashes_verified: MigrationHashes;
+  restored_attachment_files: number;
+  restored_attachment_bytes: number;
+  feishu_config_verified: boolean;
+  feishu_app_id: string;
+  feishu_ws_enabled: boolean;
+  feishu_ws_reconnected: boolean;
+  backup_material_verified: boolean;
+  not_migrated: MigrationNotMigratedItem[];
+}
+
 export interface HubState {
   space_id?: string | null;
   team_id?: string | null;
@@ -2239,6 +2381,46 @@ export const api = {
   hubFeishuOAuthCancel: () => invoke<void>("hub_feishu_oauth_cancel"),
   hubBackup: (spaceId: string, action: "initialize" | "refresh" | "sync" | "drill", password?: string) =>
     invoke<void>("hub_backup", { spaceId, action, password }),
+  hubProbe: (url: string, expectedTeamId?: string | null) =>
+    invoke<HubProbeResult>("hub_probe", { url, expectedTeamId: expectedTeamId ?? null }),
+  hubChangeUrl: (
+    spaceId: string,
+    newUrl: string,
+    username?: string | null,
+    password?: string | null,
+  ) =>
+    invoke<HubSwitchResult>("hub_change_url", {
+      spaceId,
+      newUrl,
+      username: username ?? null,
+      password: password ?? null,
+    }),
+  hubMigrationExport: (
+    spaceId: string,
+    passphrase: string,
+    opts?: { targetHubUrl?: string | null; freeze?: boolean; pickSavePath?: boolean },
+  ) =>
+    invoke<MigrationExportResult>("hub_migration_export", {
+      spaceId,
+      passphrase,
+      targetHubUrl: opts?.targetHubUrl ?? null,
+      freeze: opts?.freeze ?? true,
+      pickSavePath: opts?.pickSavePath ?? true,
+    }),
+  hubMigrationPickFile: () => invoke<MigrationExportResult>("hub_migration_pick_file"),
+  hubMigrationImport: (
+    newUrl: string,
+    filePath: string,
+    passphrase: string,
+    opts?: { setupToken?: string | null; reconnectFeishu?: boolean },
+  ) =>
+    invoke<MigrationImportReport>("hub_migration_import", {
+      newUrl,
+      filePath,
+      passphrase,
+      setupToken: opts?.setupToken ?? null,
+      reconnectFeishu: opts?.reconnectFeishu ?? true,
+    }),
   hub: <T = any>(method: string, path: string, body?: unknown, spaceId?: string | null) =>
     invoke<T>("hub_request", { method, path, body, spaceId: spaceId ?? null }),
   storeCheck: (kind: string, agents: string[], files: StoreFile[], metadata: StoreScanMetadata, mcp: StoreMcp | null = null) =>

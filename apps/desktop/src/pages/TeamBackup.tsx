@@ -17,7 +17,15 @@ const done = {
   drill: "演练通过，已验证恢复授权、密钥库和各数据流，未写入线上团队数据。",
 };
 
-export function TeamBackup({ spaceId }: { spaceId: string }) {
+export function TeamBackup({
+  spaceId,
+  isOwner = false,
+  onOpenMigration,
+}: {
+  spaceId: string;
+  isOwner?: boolean;
+  onOpenMigration?: () => void;
+}) {
   const [info, setInfo] = useState<Status>();
   const [error, setError] = useState(false);
   const [message, setMessage] = useState("");
@@ -85,5 +93,27 @@ export function TeamBackup({ spaceId }: { spaceId: string }) {
       </>}
     </>}
     <p role="status">{busy ? "正在处理，请稍候…" : message}</p>
+    <hr style={{ margin: "18px 0", border: 0, borderTop: "1px solid var(--sep)" }} />
+    <div className="mig-backup-compare">
+      <div className="team-bar">
+        <strong>换服务器迁移 vs 多端加密备份范围</strong>
+        {isOwner && onOpenMigration && (
+          <button type="button" className="btn small primary" onClick={onOpenMigration}>
+            打开换服务器迁移向导…
+          </button>
+        )}
+      </div>
+      <ul className="muted small" style={{ margin: "8px 0 0", paddingLeft: 18, lineHeight: 1.65 }}>
+        <li>
+          <b>换服务器完整迁移向导（推荐日常搬迁）</b>：由超级管理员冻结旧中心并导出加密 <code>.dpmig</code>，完整覆盖团队/成员（含密码哈希）、项目、知识库、胶囊与<b>全部加密附件对象</b>、共享中心、飞书加密配置/绑定与多端备份密钥材料，自动断开旧中心飞书长连接并在新中心重连。
+        </li>
+        <li>
+          <b>多端加密备份快照（灾备兜底）</b>：覆盖团队元数据、项目、知识库、胶囊、≤256 KiB 小附件、飞书密文与恢复密钥库；<b>不包含</b>成员密码哈希（需设备免密归队或超管 CLI 重设）、共享中心条目与审计日志、&gt;256 KiB 大附件磁盘对象。
+        </li>
+        <li>
+          <b>永不随包迁移项</b>：在线登录令牌（切换新地址后重新登录一次即可）、临时限流/OAuth 状态、以及驻留成员本机的代码仓库与会话全文。
+        </li>
+      </ul>
+    </div>
   </section>;
 }

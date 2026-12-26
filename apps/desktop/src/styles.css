@@ -1572,6 +1572,40 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .team-policy-card > .team-policy-t { flex: 1; } .team-name-v { min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .team-policy-t { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 
+/* Hub 地址更换弹窗与换服务器迁移向导 */
+.mig-stack { display: flex; flex-direction: column; gap: 12px; }
+.mig-inline { display: flex; gap: 8px; align-items: center; }
+.mig-inline .input { flex: 1; min-width: 0; }
+.mig-meta-box { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--r-md); background: var(--win2); border: 1px solid var(--sep); overflow-wrap: anywhere; }
+.mig-probe-card { padding: 10px 12px; border-radius: var(--r-md); border: 1px solid var(--sep); background: var(--win2); }
+.mig-probe-card.is-ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--sep)); background: color-mix(in srgb, var(--ok) 7%, var(--win2)); }
+.mig-probe-card.is-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--sep)); background: color-mix(in srgb, var(--warn) 7%, var(--win2)); }
+.mig-probe-card.is-danger { border-color: color-mix(in srgb, var(--danger) 55%, var(--sep)); background: color-mix(in srgb, var(--danger) 8%, var(--win2)); }
+.mig-probe-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.mig-probe-grid { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 6px; }
+.mig-relogin-box { padding: 12px; border-radius: var(--r-md); background: var(--win2); border: 1px solid var(--sep); }
+.mig-wizard { display: flex; flex-direction: column; gap: 12px; }
+.mig-stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.mig-step-btn { padding: 8px 10px; border-radius: var(--r-sm); border: 1px solid var(--sep); background: var(--win2); color: var(--fg2); font-size: 12px; text-align: left; cursor: pointer; }
+.mig-step-btn.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--win2)); color: var(--fg); font-weight: 600; }
+.mig-step-btn.done { color: var(--fg); }
+.mig-scope-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.mig-scope-card { padding: 11px 13px; border-radius: var(--r-md); border: 1px solid var(--sep); background: var(--win2); font-size: 12px; line-height: 1.55; }
+.mig-scope-card ul { margin: 6px 0 0; padding-left: 16px; }
+.mig-scope-card li { margin: 3px 0; }
+.mig-form-card { display: flex; flex-direction: column; gap: 10px; padding: 13px 14px; border-radius: var(--r-md); border: 1px solid var(--sep); background: var(--win2); }
+.mig-form-card h4 { margin: 0; font-size: 13.5px; }
+.mig-check { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; cursor: pointer; }
+.mig-hash-list { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; overflow-wrap: anywhere; }
+.mig-table-wrap { max-height: 280px; overflow: auto; border: 1px solid var(--sep); border-radius: var(--r-md); }
+.mig-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.mig-table th, .mig-table td { padding: 6px 10px; border-bottom: 1px solid var(--sep); }
+.mig-table thead th { position: sticky; top: 0; background: var(--win2); font-weight: 600; text-align: left; }
+@media (max-width: 760px) {
+  .mig-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mig-scope-grid { grid-template-columns: 1fr; }
+}
+
 @media (max-width: 760px) {
   .hist-sum-grid { grid-template-columns: minmax(0, 1fr); }
   .hist-search { width: 100%; }

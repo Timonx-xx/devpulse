@@ -136,6 +136,11 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
     "store.restore": `恢复 ${item}`,
     "store.recommend": `推荐 ${item}`,
     "store.unrecommend": `取消推荐 ${item}`,
+    "migration.freeze": `只读冻结团队中心以准备迁移${d.target_hub_url ? `（目标：${d.target_hub_url}）` : ""}`,
+    "migration.export": `导出加密整站迁移包（${d.bundle_id ?? ""}）`,
+    "migration.imported": `导入整站迁移包并完成校验（${d.bundle_id ?? ""}）`,
+    "migration.completed": `完成迁移并封存旧团队中心${d.target_hub_url ? `（新地址：${d.target_hub_url}）` : ""}`,
+    "migration.rollback": "回滚解冻旧团队中心并恢复服务",
   };
   return map[action] ?? action;
 }
