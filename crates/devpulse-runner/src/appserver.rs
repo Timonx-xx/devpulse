@@ -18,7 +18,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::codex::CodexBinary;
-use crate::env::{ProcessTreeGuard, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
+use crate::env::{ProcessTreeGuard, apply_agent_proxy_env_tokio, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
@@ -110,6 +110,7 @@ impl AppServer {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env("PATH", bin.path_env());
+        apply_agent_proxy_env_tokio(&mut cmd);
         for (k, v) in &bin.env {
             cmd.env(k, v);
         }
@@ -294,6 +295,6 @@ impl AppServer {
 
 /// 测试辅助：确认 PATH 已合并（避免未使用警告）。
 #[allow(dead_code)]
-fn _path_used() -> &'static std::ffi::OsString {
+fn _path_used() -> std::ffi::OsString {
     tool_path()
 }

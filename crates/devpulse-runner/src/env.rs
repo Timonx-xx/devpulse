@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-static TOOL_PATH: OnceLock<OsString> = OnceLock::new();
+static TOOL_PATH: LazyLock<RwLock<Option<OsString>>> = LazyLock::new(|| RwLock::new(None));
+static SHELL_PROXY_VARS: LazyLock<RwLock<Option<HashMap<String, String>>>> = LazyLock::new(|| RwLock::new(None));
 
 /// Windows 下禁止子进程弹出控制台窗口。
 #[cfg(windows)]
@@ -170,14 +171,27 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
-/// 合并后的工具 PATH（进程内缓存）。
-pub fn tool_path() -> &'static OsString {
-    TOOL_PATH.get_or_init(compute_tool_path)
+/// 合并后的工具 PATH（支持经 `refresh_tool_path()` 热刷新，安装新 CLI 后无需重启即可扫到）。
+pub fn tool_path() -> OsString {
+    if let Some(cached) = TOOL_PATH.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return cached;
+    }
+    let computed = compute_tool_path();
+    *TOOL_PATH.write().unwrap_or_else(|e| e.into_inner()) = Some(computed.clone());
+    computed
+}
+
+/// 刷新进程内 PATH 与登录 Shell 代理快照（用于点击「重新检测」或终端安装完成后）。
+pub fn refresh_tool_path() {
+    *SHELL_PROXY_VARS.write().unwrap_or_else(|e| e.into_inner()) = None;
+    let computed = compute_tool_path();
+    *TOOL_PATH.write().unwrap_or_else(|e| e.into_inner()) = Some(computed);
 }
 
 /// 列出扫描目录（当前 PATH + 登录 Shell PATH + 常见工具与 Agent 安装目录）。
 pub fn scan_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(tool_path()).collect()
+    let tp = tool_path();
+    std::env::split_paths(&tp).collect()
 }
 
 fn compute_tool_path() -> OsString {
@@ -217,11 +231,18 @@ fn extra_dirs() -> Vec<PathBuf> {
             v.push(l.join("Programs").join("Git").join("cmd"));
             v.push(l.join("Programs").join("nodejs"));
             v.push(l.join("Programs").join("Antigravity").join("bin"));
+            v.push(l.join("Programs").join("Claude"));
+            v.push(l.join("Programs").join("CodeBuddy").join("bin"));
+            v.push(l.join("Programs").join("WorkBuddy").join("bin"));
             v.push(l.join("Programs").join("cursor").join("resources").join("app").join("bin"));
             v.push(l.join("pnpm"));
             v.push(l.join("Volta").join("bin"));
             v.push(l.join("mise").join("shims"));
+            v.push(l.join("fnm_multishells"));
             v.push(l.join("Microsoft").join("WinGet").join("Links"));
+        }
+        if let Some(nvm_sym) = std::env::var_os("NVM_SYMLINK") {
+            v.push(PathBuf::from(nvm_sym));
         }
         if let Some(h) = &home {
             for rel in [
@@ -238,6 +259,13 @@ fn extra_dirs() -> Vec<PathBuf> {
                 ".gemini\\bin",
                 ".kiro\\bin",
                 ".goose\\bin",
+                ".codebuddy\\bin",
+                ".qwen\\bin",
+                ".kimi\\bin",
+                ".amp\\bin",
+                ".factory\\bin",
+                ".augment\\bin",
+                ".fnm\\current",
                 "scoop\\shims",
                 "go\\bin",
             ] {
@@ -312,9 +340,17 @@ fn extra_dirs() -> Vec<PathBuf> {
 #[cfg(unix)]
 fn login_shell_path() -> Option<OsString> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    // -i 才会加载 .zshrc（nvm 通常在这里）；用标记包裹避免 rc 中的输出污染。
+    // -i 才会加载 .zshrc（nvm 与常用 proxy export 通常在这里）；单次执行同时导出 PATH 与白名单代理/证书变量。
+    let script = r#"printf '__DP_ENV_BEGIN__\nPATH=%s\n' "$PATH"
+for k in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE NODE_EXTRA_CA_CERTS REQUESTS_CA_BUNDLE; do
+  eval "v=\${$k:-}"
+  if [ -n "$v" ]; then
+    printf '%s=%s\n' "$k" "$v"
+  fi
+done
+printf '__DP_ENV_END__\n'"#;
     let mut child = std::process::Command::new(&shell)
-        .args(["-ilc", "printf '__DP_PATH__%s__DP_END__' \"$PATH\""])
+        .args(["-ilc", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -327,15 +363,45 @@ fn login_shell_path() -> Option<OsString> {
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(30)),
             _ => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
         }
     }
     let out = child.wait_with_output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
-    let start = s.find("__DP_PATH__")? + "__DP_PATH__".len();
-    let end = s[start..].find("__DP_END__")? + start;
-    Some(OsString::from(&s[start..end]))
+    let start = s.find("__DP_ENV_BEGIN__")? + "__DP_ENV_BEGIN__".len();
+    let body = s[start..].split("__DP_ENV_END__").next().unwrap_or(&s[start..]);
+    let mut found_path: Option<OsString> = None;
+    let mut proxy_map: HashMap<String, String> = HashMap::new();
+    for line in body.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "PATH" && !val.is_empty() {
+                found_path = Some(OsString::from(val));
+            } else if !val.is_empty()
+                && matches!(
+                    key,
+                    "HTTP_PROXY"
+                        | "HTTPS_PROXY"
+                        | "ALL_PROXY"
+                        | "NO_PROXY"
+                        | "http_proxy"
+                        | "https_proxy"
+                        | "all_proxy"
+                        | "no_proxy"
+                        | "SSL_CERT_FILE"
+                        | "NODE_EXTRA_CA_CERTS"
+                        | "REQUESTS_CA_BUNDLE"
+                )
+            {
+                proxy_map.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+    *SHELL_PROXY_VARS.write().unwrap_or_else(|e| e.into_inner()) = Some(proxy_map);
+    found_path
 }
 
 #[cfg(windows)]
@@ -358,7 +424,8 @@ fn login_shell_path() -> Option<OsString> {
 
 /// 在合并 PATH 中查找可执行文件。
 pub fn find_tool(name: &str) -> Option<PathBuf> {
-    which::which_in(name, Some(tool_path()), std::env::current_dir().unwrap_or_default()).ok()
+    let tp = tool_path();
+    which::which_in(name, Some(&tp), std::env::current_dir().unwrap_or_default()).ok()
 }
 
 /// 展开以 `~/` 开头的路径。
@@ -757,23 +824,54 @@ pub fn resolve_proxy_env_overrides() -> (Vec<(String, String)>, ProxyEnvInspecti
                 }
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         {
-            let (m_http, m_https, m_all, m_no) = query_macos_system_proxy();
-            if m_http.is_some() || m_https.is_some() || m_all.is_some() {
-                http_p = m_http;
-                https_p = m_https;
-                all_p = m_all;
-                no_p = m_no;
-                source = "macos_system_proxy".to_string();
+            // 先检查 Unix 登录 Shell（~/.zshrc / ~/.bash_profile）中导出的代理变量，再回退 macOS 系统代理
+            let _ = tool_path();
+            let shell_vars = SHELL_PROXY_VARS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_default();
+            let pick_shell = |u: &str, l: &str| {
+                shell_vars
+                    .get(u)
+                    .or_else(|| shell_vars.get(l))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let s_http = pick_shell("HTTP_PROXY", "http_proxy");
+            let s_https = pick_shell("HTTPS_PROXY", "https_proxy");
+            let s_all = pick_shell("ALL_PROXY", "all_proxy");
+            let s_no = pick_shell("NO_PROXY", "no_proxy");
+            if s_http.is_some() || s_https.is_some() || s_all.is_some() {
+                http_p = s_http;
+                https_p = s_https;
+                all_p = s_all;
+                if no_p.is_none() {
+                    no_p = s_no;
+                }
+                source = "login_shell_env".to_string();
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let (m_http, m_https, m_all, m_no) = query_macos_system_proxy();
+                    if m_http.is_some() || m_https.is_some() || m_all.is_some() {
+                        http_p = m_http;
+                        https_p = m_https;
+                        all_p = m_all;
+                        no_p = m_no;
+                        source = "macos_system_proxy".to_string();
+                    }
+                }
             }
         }
     }
 
     let mut overrides: Vec<(String, String)> = Vec::new();
     let has_any = http_p.is_some() || https_p.is_some() || all_p.is_some();
+    let merged_no_proxy = ensure_loopback_no_proxy(no_p.as_deref());
     if has_any {
-        let merged_no_proxy = ensure_loopback_no_proxy(no_p.as_deref());
         no_p = Some(merged_no_proxy.clone());
         if let Some(ref v) = http_p {
             overrides.push(("HTTP_PROXY".into(), v.clone()));
@@ -787,8 +885,22 @@ pub fn resolve_proxy_env_overrides() -> (Vec<(String, String)>, ProxyEnvInspecti
             overrides.push(("ALL_PROXY".into(), v.clone()));
             overrides.push(("all_proxy".into(), v.clone()));
         }
-        overrides.push(("NO_PROXY".into(), merged_no_proxy.clone()));
-        overrides.push(("no_proxy".into(), merged_no_proxy));
+    }
+    // 始终放行本机回环地址，保护本机回环 MCP 不被系统/第三方代理劫持
+    overrides.push(("NO_PROXY".into(), merged_no_proxy.clone()));
+    overrides.push(("no_proxy".into(), merged_no_proxy));
+
+    // 同步透传登录 Shell 中的证书变量（若当前进程未显式指定）
+    #[cfg(unix)]
+    if let Some(shell_vars) = SHELL_PROXY_VARS.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for cert_key in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
+            if std::env::var_os(cert_key).is_none()
+                && let Some(val) = shell_vars.get(cert_key)
+                && !val.trim().is_empty()
+            {
+                overrides.push((cert_key.into(), val.trim().to_string()));
+            }
+        }
     }
 
     let safe_http = http_p.as_deref().map(sanitize_proxy_url).filter(|s| !s.is_empty());
@@ -798,6 +910,14 @@ pub fn resolve_proxy_env_overrides() -> (Vec<(String, String)>, ProxyEnvInspecti
     let summary = match source.as_str() {
         "process_env" => format!(
             "已从进程环境变量继承代理（{}，已放行本地回环 NO_PROXY）",
+            safe_https
+                .as_deref()
+                .or(safe_http.as_deref())
+                .or(safe_all.as_deref())
+                .unwrap_or("已配置")
+        ),
+        "login_shell_env" => format!(
+            "已从登录 Shell 环境变量自动继承代理（{}，已放行本地回环）",
             safe_https
                 .as_deref()
                 .or(safe_http.as_deref())
@@ -841,6 +961,24 @@ pub fn resolve_proxy_env_overrides() -> (Vec<(String, String)>, ProxyEnvInspecti
         summary,
     };
     (overrides, inspection)
+}
+
+/// 为 std Agent 子进程统一注入代理环境变量与本机回环 `NO_PROXY` 豁免。
+pub fn apply_agent_proxy_env_std(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    let (overrides, _) = resolve_proxy_env_overrides();
+    for (k, v) in overrides {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// 为 tokio Agent 子进程统一注入代理环境变量与本机回环 `NO_PROXY` 豁免。
+pub fn apply_agent_proxy_env_tokio(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    let (overrides, _) = resolve_proxy_env_overrides();
+    for (k, v) in overrides {
+        cmd.env(k, v);
+    }
+    cmd
 }
 
 #[cfg(test)]
@@ -933,13 +1071,17 @@ mod tests {
         let mut child = cmd.spawn().unwrap();
         let guard = ProcessTreeGuard::new(child.id());
 
-        for _ in 0..50 {
-            if pid_file.exists() {
-                break;
+        let mut gpid = String::new();
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                let t = raw.trim();
+                if !t.is_empty() {
+                    gpid = t.to_string();
+                    break;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let gpid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
         assert!(!gpid.is_empty());
 
         // 模拟调用方未显式 shutdown 直接 drop 守卫

@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::appserver::AppServer;
-use crate::env::{find_tool, home_dir, quiet_std, tool_path};
+use crate::env::{apply_agent_proxy_env_std, find_tool, home_dir, quiet_std, tool_path};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CodexBinary {
@@ -30,9 +30,10 @@ pub struct CodexBinary {
 
 impl CodexBinary {
     pub fn path_env(&self) -> std::ffi::OsString {
+        let tp = tool_path();
         let mut dirs = self.extra_path.clone();
-        dirs.extend(std::env::split_paths(tool_path()));
-        std::env::join_paths(dirs).unwrap_or_else(|_| tool_path().clone())
+        dirs.extend(std::env::split_paths(&tp));
+        std::env::join_paths(dirs).unwrap_or(tp)
     }
 }
 
@@ -106,6 +107,7 @@ pub fn locate() -> Option<CodexBinary> {
             entries.push(h.join(c));
         }
     }
+    let mut fallback_shim: Option<CodexBinary> = None;
     for entry in entries.into_iter().filter(|p| p.exists()) {
         if let Some(root) = package_root_of(&entry)
             && let Some(native) = native_from_package_root(&root)
@@ -118,8 +120,16 @@ pub fn locate() -> Option<CodexBinary> {
         if !is_shim {
             return Some(CodexBinary { path: entry, native: true, extra_path: vec![], env: vec![] });
         }
+        // Windows pnpm/volta/scoop 垫片结构与标准 npm 不同时保留 .cmd/.bat 兜底，避免误报未安装
+        if fallback_shim.is_none()
+            && entry
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        {
+            fallback_shim = Some(CodexBinary { path: entry, native: false, extra_path: vec![], env: vec![] });
+        }
     }
-    None
+    fallback_shim
 }
 
 /// 探测结论。「没探测成」与「确实未登录」必须分开：前者应自动重试，不能让用户去登录。
@@ -172,6 +182,7 @@ pub async fn probe() -> CodexProbe {
         out.version = tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(&b.path);
             cmd.arg("--version").env("PATH", b.path_env());
+            apply_agent_proxy_env_std(&mut cmd);
             let o = quiet_std(&mut cmd).output().ok()?;
             Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
         }))

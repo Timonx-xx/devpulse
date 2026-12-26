@@ -29,7 +29,7 @@ use super::{
     AgentConfig, AgentDiscovery, BUILTIN_AGENTS, DriverKind, is_confined_rule_file, locate_binary,
     read_cli_version,
 };
-use crate::env::tool_path;
+use crate::env::{refresh_tool_path, tool_path};
 use crate::knowledge::estimate_tokens;
 
 pub const META_AGENT_DISCOVERY_CACHE: &str = "agent_discovery_cache_v1";
@@ -171,6 +171,9 @@ pub async fn scan_all_cached(
     configs: Vec<AgentConfig>,
     force_refresh: bool,
 ) -> (Vec<AgentDiscovery>, usize) {
+    if force_refresh {
+        tokio::task::spawn_blocking(refresh_tool_path).await.ok();
+    }
     let cur_path_hash = hash_str_short(&tool_path().to_string_lossy());
     let cached_snap = {
         let st = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -190,7 +193,7 @@ pub async fn scan_all_cached(
             let still_valid = match &prev.binary_path {
                 Some(bp) => file_mtime_and_size(Path::new(bp))
                     .is_some_and(|(mt, sz)| prev.mtime_ms == Some(mt) && prev.size == Some(sz)),
-                None => true,
+                None => locate_binary(&cfg).is_none(),
             };
             if still_valid {
                 let disc = build_discovery_item(
@@ -219,7 +222,7 @@ pub async fn scan_all_cached(
                 .unwrap_or((None, None));
             let version = bin
                 .as_deref()
-                .and_then(|p| read_cli_version(p, Duration::from_secs(2)));
+                .and_then(|p| read_cli_version(p, Duration::from_secs(4)));
             let display_bin = bin.map(|p| crate::storage::display_path(&p));
             let disc = build_discovery_item(&cfg, install_hint, login_hint, display_bin.clone(), version.clone());
             let entry = BinaryCacheEntry {

@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 
 use crate::codex;
 use crate::engine::Engine;
-use crate::env::{find_tool, home_dir, quiet_tokio, tool_path};
+use crate::env::{apply_agent_proxy_env_tokio, find_tool, home_dir, quiet_tokio, tool_path};
 use crate::knowledge;
 
 pub const QA_SYSTEM_PROMPT: &str = "\
@@ -975,6 +975,7 @@ async fn run_cli_qa(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    apply_agent_proxy_env_tokio(&mut cmd);
     quiet_tokio(&mut cmd);
 
     readonly_args(&mut cmd, &agent, &system_prompt);

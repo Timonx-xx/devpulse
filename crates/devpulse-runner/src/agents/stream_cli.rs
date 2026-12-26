@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agents::DriverKind;
 use crate::engine::RuntimeMode;
-use crate::env::{ProcessTreeGuard, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
+use crate::env::{ProcessTreeGuard, apply_agent_proxy_env_tokio, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
 /// Claude 双向 `stream-json` 长驻子进程默认空闲保活时长（10 分钟）。
 pub const CLAUDE_IDLE_TTL: Duration = Duration::from_secs(600);
@@ -605,6 +605,7 @@ impl PersistentClaudeSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        apply_agent_proxy_env_tokio(&mut cmd);
         for (k, v) in &req.extra_env {
             cmd.env(k, v);
         }
@@ -1274,6 +1275,7 @@ pub async fn run_turn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    apply_agent_proxy_env_tokio(&mut cmd);
     for (k, v) in &req.extra_env {
         cmd.env(k, v);
     }
