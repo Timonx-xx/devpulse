@@ -28,6 +28,7 @@ import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastErr
 import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
+import { SourceBadge, resolveCapsuleSourceDisplay } from "../components/SourceBadge";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { HumanErrorCard } from "../components/PilotChecklist";
 import { Select } from "../components/Select";
@@ -97,12 +98,6 @@ function saveLastHubProject(spaceId: string | null, projectId: string) {
   } catch {
     /* 忽略受限存储异常 */
   }
-}
-
-function sourceLabel(kind?: string): string | null {
-  if (kind === "feishu_record") return "飞书多维表";
-  if (kind === "feishu_mention") return "飞书评论";
-  return null;
 }
 
 function buildClaimDispatchPrompt(c: CapsuleItem): string {
@@ -622,7 +617,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
             )}
             {hubCapsules.map((c) => {
               const previewText = (c.body || c.context?.task?.last_summary || c.context?.task?.goal || "").replace(/\s+/g, " ").trim();
-              const srcTag = sourceLabel(c.source_kind);
+              const srcDisp = resolveCapsuleSourceDisplay(c);
               const meta = c.source_meta;
               return (
                 <div
@@ -637,7 +632,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                     <span className="cap-no">#H-{c.no}</span>
                     <CategoryPill capsule={c} />
                     {c.project_name && <span className="pill">{c.project_name}</span>}
-                    {srcTag && <span className="pill">{srcTag}</span>}
+                    <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={13} />
                     {meta?.priority && <span className="pill">{meta.priority}</span>}
                     {meta?.feishu_status && <span className="pill">{meta.feishu_status}</span>}
                     {meta?.assignee_unbound && meta.assignee_name && (
@@ -734,6 +729,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                   <div className="cap-card-top">
                     <span className="cap-no">#L-{c.no}</span>
                     <CategoryPill capsule={c} />
+                    <SourceBadge kind="snapshot" label="本机快照" size={12} />
                     <span className="cap-t" title={c.title}>{cardTitle(c)}</span>
                     <span className="cap-st accepted">本机快照</span>
                   </div>
@@ -2229,7 +2225,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
   const isPool = c.status === "pool" && !c.to_user;
   const isReceiver = c.to_user === me?.id;
   const canRestore = isReceiver && ["open", "accepted"].includes(c.status);
-  const srcTag = sourceLabel(c.source_kind);
+  const srcDisp = resolveCapsuleSourceDisplay(c);
   const meta = c.source_meta;
 
   const setStatus = async (status: string) => {
@@ -2370,7 +2366,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
         <span><b>{c.from_name}</b> → <b>{c.to_name ?? "待认领池"}</b></span>
         <CategoryPill capsule={c} />
         {c.project_name && <span className="pill">{c.project_name}</span>}
-        {srcTag && <span className="pill">{srcTag}</span>}
+        <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={13} />
         {meta?.priority && <span className="pill">{meta.priority}</span>}
         {meta?.feishu_status && <span className="pill">{meta.feishu_status}</span>}
         <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
@@ -2401,7 +2397,7 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
 
       {c.body.trim() && (
         <div className="cap-note-box">
-          <div className="cap-block-l">{srcTag ? "飞书源头详情" : "交接说明"}</div>
+          <div className="cap-block-l">{srcDisp.isFeishu ? "飞书源头详情" : "交接说明"}</div>
           <pre className="capsule-body">{c.body}</pre>
         </div>
       )}

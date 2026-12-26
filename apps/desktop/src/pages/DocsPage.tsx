@@ -6,6 +6,7 @@ import { applyFreshnessUpdates, getCachedKbSnapshot, kbCacheKey, patchCachedKbFr
 import { Dialog } from "../components/Dialog";
 import { FilterTabs } from "../components/FilterTabs";
 import { Icon, type IconName } from "../components/Icon";
+import { SourceBadge, resolveKbSourceDisplay } from "../components/SourceBadge";
 import { KbHealthPanel } from "../components/KbHealthPanel";
 import { KbQaPanel } from "../components/KbQaPanel";
 import { MethodTag } from "../components/MethodTag";
@@ -53,14 +54,6 @@ function matchEntryPath(list: KbEntry[], want: string | null): string | null {
   const hit = list.find((e) => e.path === want || e.path === `docs/${want}`);
   return hit ? hit.path : null;
 }
-
-const SOURCE_BADGE: Record<string, string> = {
-  team: "团队公共层",
-  feishu: "飞书沉淀",
-  capsule: "胶囊沉淀",
-  hub: "云端共享",
-  apifox: "Apifox",
-};
 
 const NAV = { min: 220, max: 560, def: 296 };
 const QA = { min: 320, max: 720, def: 390 };
@@ -562,12 +555,12 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
       );
     }
     const pm = POLICY_META[e.policy] ?? POLICY_META.normal;
-    const srcBadge = SOURCE_BADGE[e.source_kind];
+    const srcDisp = resolveKbSourceDisplay(e.source_kind);
     return (
       <button key={e.path} className={"kb-row" + (sel === e.path ? " sel" : "")} aria-current={sel === e.path || undefined} title={`${e.path}${pm.tip ? ` · ${pm.tip}` : ""}`} onClick={() => pick(e.path)}>
         <span className="kb-row-t">
           <b>{e.title}</b>
-          {srcBadge && <em className="kb-pol normal">{srcBadge}</em>}
+          {srcDisp && <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={11} className="kb-src-badge" />}
           {pm.short && <em className={"kb-pol " + pm.cls}>{pm.short}</em>}
           {e.freshness.state === "stale" && <i className="dot dot-w" title={ATTR_LABEL.stale} />}
         </span>
@@ -885,7 +878,10 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
               <article className="kb-doc">
                 <header className="kb-h">
                   <span className="pill">{CATS[cur.category].label}</span>
-                  {SOURCE_BADGE[cur.source_kind] && <span className="pill">{SOURCE_BADGE[cur.source_kind]}</span>}
+                  {(() => {
+                    const sd = resolveKbSourceDisplay(cur.source_kind);
+                    return sd ? <SourceBadge kind={sd.kind} label={sd.label} size={12} /> : null;
+                  })()}
                   <span className={"kb-pol " + (POLICY_META[cur.policy]?.cls ?? "normal")} title={POLICY_META[cur.policy]?.tip}>{POLICY_META[cur.policy]?.label ?? "常规"}</span>
                   {cur.tags.map((t) => <button key={t} className="kb-tag" onClick={() => setTag(tag === t ? "" : t)}>#{t}</button>)}
                   <span className="kb-path">{cur.api ? "导入于" : `${cur.path} ·`} {timeAgo(cur.updated_at)}</span>

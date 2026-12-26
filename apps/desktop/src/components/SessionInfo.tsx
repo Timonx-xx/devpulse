@@ -6,6 +6,7 @@ import { useStore } from "../store";
 import { sourceCaption, sourceLabels, taskSource } from "../taskSource";
 import { clock, useNow } from "../time";
 import { Avatar, STATUS_TEXT } from "./Status";
+import { FeishuLogo } from "./SourceBadge";
 import { Icon } from "./Icon";
 
 export function ProjectDot({ id }: { id: string | null }) {
@@ -14,12 +15,35 @@ export function ProjectDot({ id }: { id: string | null }) {
   return <i aria-hidden="true" className="project-dot" style={{ background: `var(--g${1 + hash % 8})` }} />;
 }
 
-const icons = { feishu: "relay", desktop: "device", capsule: "link", requirement: "list", snapshot: "archive" } as const;
+const icons = { desktop: "device", capsule: "link", requirement: "list", snapshot: "archive" } as const;
 export function SourceMark({ source }: { source?: TaskSource | null }) {
-  if (!source || !icons[source.kind]) return null;
-  return <span className="source-mark" data-source={source.kind} title={sourceLabels[source.kind]} role="img" aria-label={sourceLabels[source.kind]}>
-    <Icon name={icons[source.kind]} size={13} />
-  </span>;
+  if (!source) return null;
+  if (source.kind === "feishu") {
+    return (
+      <span
+        className="source-mark source-mark-feishu"
+        data-source="feishu"
+        title={sourceCaption(source)}
+        role="img"
+        aria-label={sourceLabels.feishu}
+      >
+        <FeishuLogo size={14} title={sourceLabels.feishu} />
+      </span>
+    );
+  }
+  const iconName = icons[source.kind];
+  if (!iconName) return null;
+  return (
+    <span
+      className="source-mark"
+      data-source={source.kind}
+      title={sourceLabels[source.kind]}
+      role="img"
+      aria-label={sourceLabels[source.kind]}
+    >
+      <Icon name={iconName} size={13} />
+    </span>
+  );
 }
 
 const MODE: Record<string, string> = { worktree: "隔离工作区", empty_dir: "空工作区（免仓库）", in_place: "直接改项目目录", scratch_dir: "临时目录" };

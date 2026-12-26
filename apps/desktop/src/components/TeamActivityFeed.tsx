@@ -10,16 +10,18 @@ import {
 } from "../activityFeed";
 import { actions } from "../store";
 import { Icon } from "./Icon";
+import { FeishuLogo, SourceBadge, isFeishuSourceKind, resolveActivitySourceDisplay } from "./SourceBadge";
 import { Avatar } from "./Status";
 
 export function TeamActivityRow({ item }: { item: TeamActivityItem }) {
+  const src = resolveActivitySourceDisplay(item);
   const onClick = () => {
     if (item.kind === "kb") actions.go({ kind: "docs" });
     else actions.go({ kind: "capsules" });
   };
   return (
     <button type="button" className="lrow" onClick={onClick}>
-      <Avatar name={item.actor_name || "?"} />
+      {src.isFeishu ? <FeishuLogo size={20} title={src.label} /> : <Avatar name={item.actor_name || "?"} />}
       <span className="lrow-t">
         <b>{item.title}</b>
         <small>
@@ -27,6 +29,7 @@ export function TeamActivityRow({ item }: { item: TeamActivityItem }) {
           {item.project_name ? ` · ${item.project_name}` : ""}
         </small>
       </span>
+      <SourceBadge kind={src.kind} label={src.label} size={12} />
       <span className="pill">{item.badge}</span>
       <time>{timeAgo(item.at)}</time>
     </button>
@@ -42,6 +45,7 @@ function TeamActivityBatchRow({
   open: boolean;
   onToggle: () => void;
 }) {
+  const isFeishu = isFeishuSourceKind(entry.sourceKind);
   return (
     <div className={"act-batch" + (open ? " open" : "")}>
       <button
@@ -53,6 +57,7 @@ function TeamActivityBatchRow({
         <span className="act-batch-ico" aria-hidden="true">
           <Icon name={open ? "chevronDown" : "chevron"} size={14} />
         </span>
+        {isFeishu && <FeishuLogo size={16} title={entry.sourceLabel} />}
         <span className="lrow-t">
           <b>{entry.title}</b>
           <small>
@@ -60,6 +65,7 @@ function TeamActivityBatchRow({
             {entry.projectName ? ` · ${entry.projectName}` : ""}
           </small>
         </span>
+        <SourceBadge kind={entry.sourceKind} label={entry.sourceLabel} size={12} />
         <span className="pill act-batch-pill">{entry.badge}</span>
         <time>{timeAgo(entry.at)}</time>
       </button>

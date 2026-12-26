@@ -16,6 +16,7 @@ import { STATUS_LABEL as CAPSULE_LABEL, loadLocalCapsules } from "../pages/Capsu
 import { AgentMark } from "./AgentMark";
 import { Icon, type IconName } from "./Icon";
 import { Select } from "./Select";
+import { FeishuLogo, isFeishuSourceKind, resolveCapsuleSourceDisplay } from "./SourceBadge";
 import { STATUS_TEXT } from "./Status";
 import { plainText } from "./TaskHoverCard";
 
@@ -201,7 +202,17 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
       <div key={h.key} id={"sp-" + h.key} role="option" aria-selected={h.key === current?.key} className="sp-row"
         onClick={() => { setPicked(h.key); input.current?.focus(); }} onDoubleClick={() => open(h)}>
         <span className="sp-ic">
-          {h.engine ? <AgentMark engine={h.engine} /> : <Icon name={ICON[r.source]} size={16} />}
+          {h.engine ? (
+            <AgentMark engine={h.engine} />
+          ) : r.source === "feishu" ? (
+            <FeishuLogo size={16} title="飞书" />
+          ) : r.source === "capsule" && r.hub && resolveCapsuleSourceDisplay(r.hub).isFeishu ? (
+            <FeishuLogo size={16} title={resolveCapsuleSourceDisplay(r.hub).label} />
+          ) : r.source === "doc" && isFeishuSourceKind((r.hit as { source_kind?: string }).source_kind) ? (
+            <FeishuLogo size={16} title="飞书沉淀" />
+          ) : (
+            <Icon name={ICON[r.source]} size={16} />
+          )}
           {(h.status === "running" || (h.mine && h.status === "todo")) && <i className={"sp-dot " + (h.status === "running" ? "run" : "wait")} />}
         </span>
         <span className="sp-main">

@@ -15,6 +15,7 @@ import {
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
+import { FeishuLogo } from "../components/SourceBadge";
 import { confirmDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
@@ -630,7 +631,10 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
                             return (
                               <article key={it.id} ref={it.id === itemId ? spotlight : undefined} className={"feishu-item-card" + (it.mentioned_me ? " mention" : "") + (it.id === itemId ? " spot" : "")}>
                                 <header className="feishu-item-h">
-                                  <span className="pill feishu-table-pill" title="所属子表">{subLabel}</span>
+                                  <span className="pill feishu-table-pill source-badge source-badge-feishu" data-source="feishu" title="来源：飞书">
+                                    <FeishuLogo size={12} title="飞书" />
+                                    <span>{subLabel}</span>
+                                  </span>
                                   <span className={"pill feishu-type-" + it.item_type}>{ITEM_TYPE_LABEL[it.item_type]}</span>
                                   {it.mentioned_me && (
                                     <span className="pill feishu-mention-pill">{mentionReason ? `@我 · ${mentionReason}` : "@我"}</span>
