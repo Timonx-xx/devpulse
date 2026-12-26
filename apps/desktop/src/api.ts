@@ -1572,7 +1572,8 @@ export interface CapsuleSourceMeta {
   reporter_user_id?: string;
   priority?: string;
   feishu_status?: string;
-  last_writeback?: { attempted?: boolean; ok?: boolean; stage?: string; error?: string; at?: number };
+  last_writeback?: { attempted?: boolean; ok?: boolean; stage?: string; error?: string; at?: number; status_written?: string | null; desc_marked?: boolean; note_written?: boolean; degraded?: boolean };
+  last_card_sync?: { ok?: boolean; stage?: string; revision?: number; card_message_id?: string; via?: string; error?: string; at?: number };
 }
 export interface CapsuleItem {
   id: string; no: number; from_user: string; from_name: string; to_user: string | null; to_name: string | null;
@@ -1609,6 +1610,7 @@ export interface HubFeishuGroupDetection {
   semantic: FeishuDetectedGroupSemantic;
   reason: string;
   suggested_status_mapping?: HubFeishuGroupStatusMapping;
+  suggested_default_group?: string | null;
   candidate_fields?: string[];
 }
 export interface HubFeishuIntakeFieldMapping {
@@ -2597,6 +2599,7 @@ export const api = {
     invoke<DiagnosticSnapshot>("collect_diagnostics_snapshot", { req: req ?? null }),
   diagnosticsRecordClientEvent: (level: string, source: string, message: string) =>
     invoke<void>("diagnostics_record_client_event", { level, source, message }),
+  copyToClipboard: (text: string) => invoke<void>("copy_to_clipboard", { text }),
   exportDiagnosticsBundle: (req?: ExportDiagnosticsBundleRequest) =>
     invoke<ExportDiagnosticsResult>("export_diagnostics_bundle", { req: req ?? null }),
   exportDiagnostics: () => invoke<string>("export_diagnostics"),

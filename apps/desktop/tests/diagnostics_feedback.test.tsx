@@ -623,3 +623,15 @@ test("关于页反馈与诊断区采用分行响应式布局并合并重复的�
   });
   expect(mockApi.exportDiagnosticsBundle).toHaveBeenCalledTimes(1);
 });
+
+test("WebView2 剪贴板 API 拒绝写入时自动回退原生 copyToClipboard 命令并成功复制", async () => {
+  const nativeCopy = vi.fn(() => Promise.resolve());
+  (mockApi as Record<string, unknown>).copyToClipboard = nativeCopy;
+  writeClipboard.mockRejectedValueOnce(new Error("NotAllowedError: Document is not focused."));
+
+  const { copyTextToClipboard } = await import("../src/diagnostics");
+  const ok = await copyTextToClipboard("# DevPulse 诊断摘要");
+  expect(ok).toBe(true);
+  expect(nativeCopy).toHaveBeenCalledWith("# DevPulse 诊断摘要");
+  delete (mockApi as Record<string, unknown>).copyToClipboard;
+});

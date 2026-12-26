@@ -3,6 +3,8 @@ import type { UpdateConfig } from "./api";
 export const STARTUP_UPDATE_CHECK_DELAY_MS = 1_500;
 export const DEFAULT_AUTO_CHECK_INTERVAL_HOURS = 6;
 export const DEFAULT_AUTO_CHECK_INTERVAL_MS = DEFAULT_AUTO_CHECK_INTERVAL_HOURS * 60 * 60 * 1000;
+export const RETRY_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
+const MIN_RECOVERY_RETRY_GAP_MS = 15_000;
 
 export function resolveAutoCheckEnabled(cfg: UpdateConfig | null | undefined): boolean {
   return cfg?.auto_check !== false;
@@ -47,6 +49,9 @@ export function startAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUpd
   let enabled = false;
   let intervalMs = DEFAULT_AUTO_CHECK_INTERVAL_MS;
   let lastAttemptAt = 0;
+  let lastCheckFailed = false;
+  let consecutiveFailures = 0;
+  let inFlight = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const clearTimer = () => {
@@ -66,21 +71,55 @@ export function startAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUpd
   };
 
   const runSilentCheck = () => {
-    if (stopped || !enabled) return;
+    if (stopped || !enabled || inFlight) return;
     if (deps.isBusy?.()) {
       // 当前正在检查或安装更新，顺延到下一个周期再检查，避免干扰升级流程
       scheduleNext(intervalMs);
       return;
     }
+    inFlight = true;
     lastAttemptAt = now();
     scheduleNext(intervalMs);
-    void Promise.resolve(deps.checkSilent()).catch(() => {});
+    const onFailed = () => {
+      inFlight = false;
+      if (stopped || !enabled) return;
+      lastCheckFailed = true;
+      const idx = Math.min(consecutiveFailures, RETRY_BACKOFF_MS.length - 1);
+      consecutiveFailures += 1;
+      scheduleNext(Math.min(intervalMs, RETRY_BACKOFF_MS[idx]));
+    };
+    let raw: unknown;
+    try {
+      raw = deps.checkSilent();
+    } catch {
+      onFailed();
+      return;
+    }
+    void Promise.resolve(raw)
+      .then((res) => {
+        inFlight = false;
+        if (stopped || !enabled) return;
+        if (res === false) {
+          lastCheckFailed = true;
+          const idx = Math.min(consecutiveFailures, RETRY_BACKOFF_MS.length - 1);
+          consecutiveFailures += 1;
+          scheduleNext(Math.min(intervalMs, RETRY_BACKOFF_MS[idx]));
+        } else {
+          lastCheckFailed = false;
+          consecutiveFailures = 0;
+        }
+      })
+      .catch(onFailed);
   };
 
-  const catchUpIfDue = () => {
-    if (stopped || !enabled) return;
+  const catchUpIfDue = (isOnlineEvent = false) => {
+    if (stopped || !enabled || inFlight) return;
     if (lastAttemptAt === 0) return;
     const elapsed = now() - lastAttemptAt;
+    if (lastCheckFailed && (isOnlineEvent || elapsed >= MIN_RECOVERY_RETRY_GAP_MS)) {
+      runSilentCheck();
+      return;
+    }
     if (elapsed >= intervalMs) {
       runSilentCheck();
     }
@@ -88,12 +127,16 @@ export function startAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUpd
 
   const onVisibilityChange = () => {
     if (doc?.visibilityState === "visible") {
-      catchUpIfDue();
+      catchUpIfDue(false);
     }
   };
 
-  const onFocusOrOnline = () => {
-    catchUpIfDue();
+  const onFocus = () => {
+    catchUpIfDue(false);
+  };
+
+  const onOnline = () => {
+    catchUpIfDue(true);
   };
 
   const applyConfig = (cfg: UpdateConfig | null | undefined, isInitial = false) => {
@@ -130,8 +173,8 @@ export function startAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUpd
     }
   };
 
-  win?.addEventListener("focus", onFocusOrOnline);
-  win?.addEventListener("online", onFocusOrOnline);
+  win?.addEventListener("focus", onFocus);
+  win?.addEventListener("online", onOnline);
   doc?.addEventListener("visibilitychange", onVisibilityChange);
 
   let configAppliedExternally = false;
@@ -156,8 +199,8 @@ export function startAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUpd
       if (stopped) return;
       stopped = true;
       clearTimer();
-      win?.removeEventListener("focus", onFocusOrOnline);
-      win?.removeEventListener("online", onFocusOrOnline);
+      win?.removeEventListener("focus", onFocus);
+      win?.removeEventListener("online", onOnline);
       doc?.removeEventListener("visibilitychange", onVisibilityChange);
     },
   };

@@ -40,7 +40,13 @@ export function InstallDialog({ item, row, pack, space, agents, close, done, pre
   close: () => void; done: () => void; preferred?: string;
 }) {
   const options = AGENTS.filter(([id]) => agents.includes(id)).map(([value, label]) => ({ value, label }));
-  const [agent, setAgent] = useState(preferred ?? options.find((o) => pack.manifest.agents.includes(o.value))?.value ?? options[0]?.value ?? "");
+  const defaultAgent = preferred ?? options.find((o) => pack.manifest.agents.includes(o.value))?.value ?? options[0]?.value ?? "";
+  const [agent, setAgent] = useState(defaultAgent);
+  useEffect(() => {
+    if ((!agent || !options.some((o) => o.value === agent)) && defaultAgent) {
+      setAgent(defaultAgent);
+    }
+  }, [agent, defaultAgent, agents]);
   const [preview, setPreview] = useState<Preview>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);

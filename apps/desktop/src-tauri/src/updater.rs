@@ -53,7 +53,7 @@ pub struct UpdaterState {
 
 impl UpdaterState {
     pub fn new() -> Self {
-        let http = build_http_client(false).expect("updater http client");
+        let http = build_http_client(false, None).expect("updater http client");
         Self {
             http,
             install_lock: Arc::new(Mutex::new(())),
@@ -62,7 +62,30 @@ impl UpdaterState {
     }
 }
 
-fn build_http_client(allow_loopback: bool) -> Result<reqwest::Client, reqwest::Error> {
+fn select_proxy_url_from_overrides(overrides: &[(String, String)]) -> Option<Url> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Some((_, raw)) = overrides.iter().find(|(k, _)| k == key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = Url::parse(trimmed)
+                && matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h" | "socks4")
+                && parsed.host_str().is_some()
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_updater_proxy_url() -> Option<Url> {
+    let (overrides, _) = devpulse_runner::env::resolve_proxy_env_overrides();
+    select_proxy_url_from_overrides(&overrides)
+}
+
+fn build_http_client(allow_loopback: bool, proxy: Option<&Url>) -> Result<reqwest::Client, reqwest::Error> {
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("重定向次数过多");
@@ -72,11 +95,16 @@ fn build_http_client(allow_loopback: bool) -> Result<reqwest::Client, reqwest::E
         }
         attempt.follow()
     });
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(format!("DevPulse/{}", env!("DEVPULSE_VERSION")))
         .connect_timeout(Duration::from_secs(10))
-        .redirect(policy)
-        .build()
+        .redirect(policy);
+    if let Some(proxy_url) = proxy
+        && let Ok(p) = reqwest::Proxy::all(proxy_url.as_str())
+    {
+        builder = builder.proxy(p);
+    }
+    builder.build()
 }
 
 pub fn build_commit() -> Option<&'static str> {
@@ -1317,13 +1345,22 @@ async fn check_with_plugin(
     updater_state: &UpdaterState,
     cfg: &UpdateConfig,
 ) -> CmdResult<(UpdateCheckResult, Option<PendingUpdate>)> {
-    let sources = resolve_manifest_sources(&updater_state.http, API_BASE, GITHUB_BASE, cfg, false).await?;
+    // 动态解析进程环境变量与 Windows/macOS 系统代理，确保代理环境下自动检查与下载更新均可直达 GitHub
+    let proxy_url = tokio::task::spawn_blocking(resolve_updater_proxy_url)
+        .await
+        .ok()
+        .flatten();
+    let http_client = match proxy_url.as_ref() {
+        Some(p) => build_http_client(false, Some(p)).unwrap_or_else(|_| updater_state.http.clone()),
+        None => updater_state.http.clone(),
+    };
+    let sources = resolve_manifest_sources(&http_client, API_BASE, GITHUB_BASE, cfg, false).await?;
 
     let current_ver = env!("DEVPULSE_VERSION");
     let current_tag = build_tag();
     let current_commit = build_commit();
 
-    let builder = app
+    let mut builder = app
         .updater_builder()
         .endpoints(sources.endpoints.clone())
         .map_err(|e| format_updater_error(&e, std::env::consts::OS, std::env::consts::ARCH))?
@@ -1336,6 +1373,9 @@ async fn check_with_plugin(
                 &remote.version.to_string(),
             )
         });
+    if let Some(proxy) = proxy_url {
+        builder = builder.proxy(proxy);
+    }
 
     let plugin_updater = builder
         .build()
@@ -2279,7 +2319,7 @@ mod tests {
             }
         });
 
-        let http = build_http_client(true).unwrap();
+        let http = build_http_client(true, None).unwrap();
 
         // 1. 默认正式版通道（include_prerelease = false）：命中正式版 Release 的 latest.json 与元信息（prerelease = false）
         let cfg_stable = UpdateConfig {
@@ -2631,5 +2671,26 @@ mod tests {
 
         assert!(version_eq("v0.2.53", TO) && !version_eq("0.2.53-v2-rust.ccccccc3", TO) && !version_eq(FROM, TO));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selects_proxy_url_from_system_overrides() {
+        let overrides = vec![
+            ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+            ("HTTPS_PROXY".into(), "http://127.0.0.1:7897".into()),
+        ];
+        assert_eq!(
+            select_proxy_url_from_overrides(&overrides).map(|u| u.to_string()),
+            Some("http://127.0.0.1:7897/".into())
+        );
+
+        let socks = vec![("ALL_PROXY".into(), "socks5://127.0.0.1:1080".into())];
+        assert_eq!(
+            select_proxy_url_from_overrides(&socks).map(|u| u.to_string()),
+            Some("socks5://127.0.0.1:1080".into())
+        );
+
+        let invalid = vec![("HTTPS_PROXY".into(), "not-a-url".into())];
+        assert_eq!(select_proxy_url_from_overrides(&invalid), None);
     }
 }

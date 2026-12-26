@@ -200,10 +200,10 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("dp-worktree-quota-cleaned"));
       }
     });
-    // 启动时及每 6 小时自动静默检查更新（可在「设置 → 关于」关闭）；网络不可达时静默忽略
+    // 启动时及每 6 小时自动静默检查更新（可在「设置 → 关于」关闭）；网络/代理瞬时失败时自动退避重试并在联网恢复后补检
     const autoUpdater = startAutoUpdateScheduler({
       loadConfig: () => actions.loadUpdateConfig(),
-      checkSilent: () => actions.checkUpdate(true),
+      checkSilent: async () => (await actions.checkUpdate(true)) !== null,
       isBusy: () => {
         const s = getState();
         return s.updateChecking || s.updateInstalling;

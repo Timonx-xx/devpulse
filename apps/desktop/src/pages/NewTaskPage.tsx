@@ -582,6 +582,7 @@ export function NewTaskPage({
       );
       if (fromFeishu) {
         await api.feishuSetItemStatus(fromFeishu.itemId, "converted", d.task.id).catch(() => {});
+        actions.refreshFeishuMentions().catch(() => {});
       }
       if (!nextScratch && reqDraft) {
         await api.driftTaskSpecSave({ task_id: d.task.id, ...reqDraft }).catch(() => {});

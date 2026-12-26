@@ -16,13 +16,8 @@ fn io(e: std::io::Error) -> String {
     format!("无法读写安装目录：{e}")
 }
 fn link(m: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if m.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
+    // Rust std `Metadata::is_symlink()` 在 Windows 上已精确识别符号链接（IO_REPARSE_TAG_SYMLINK）
+    // 与目录联接点（IO_REPARSE_TAG_MOUNT_POINT），同时避免误拦截 OneDrive / Cloud Files / 存储去重等合法重解析点（0x400）。
     m.is_symlink()
 }
 pub fn check(path: &Path) -> Res<bool> {
@@ -160,24 +155,35 @@ impl Edit {
         let mut offset = 0;
         for line in text.split_inclusive('\n') {
             if line.contains(MARKER) {
-                if let Some((key, v)) = line
+                let line_no_eol = line
+                    .strip_suffix("\r\n")
+                    .or_else(|| line.strip_suffix('\n'))
+                    .unwrap_or(line);
+                if let Some((key, v)) = line_no_eol
                     .strip_prefix("<!-- devpulse-store:begin id=")
                     .and_then(|s| s.split_once(" v="))
                 {
-                    if active.is_some() || !v.ends_with(" -->\n") {
+                    if active.is_some() || !v.ends_with(" -->") {
                         return Err(CHANGED.into());
                     }
                     active = Some((key, offset));
                 } else {
                     let (key, start) = active.take().ok_or(CHANGED)?;
-                    if line != format!("<!-- devpulse-store:end id={key} -->\n") {
+                    if line_no_eol != format!("<!-- devpulse-store:end id={key} -->") {
                         return Err(CHANGED.into());
                     }
                     if key == id {
                         if range.is_some() || (shared && !text[..start].ends_with('\n')) {
                             return Err(CHANGED.into());
                         }
-                        range = Some(start - usize::from(shared)..offset + line.len());
+                        let prefix_len = if !shared {
+                            0
+                        } else if text[..start].ends_with("\r\n") {
+                            2
+                        } else {
+                            1
+                        };
+                        range = Some(start - prefix_len..offset + line.len());
                     }
                 }
             }
@@ -192,8 +198,10 @@ impl Edit {
             range.unwrap_or(text.len()..text.len())
         };
         let removed = text[range.clone()].to_owned();
+        let removed_norm = removed.replace("\r\n", "\n");
         if let Some((hash, _)) = old
-            && (sha256_hex(removed.as_bytes()) != hash || (!shared && removed != text))
+            && ((sha256_hex(removed.as_bytes()) != hash && sha256_hex(removed_norm.as_bytes()) != hash)
+                || (!shared && removed != text))
         {
             return Err(CHANGED.into());
         }
@@ -352,6 +360,30 @@ mod tests {
         remove.commit(|| Ok(())).unwrap();
         assert!(!p.exists());
     }
+    #[test]
+    fn markers_handle_windows_crlf_line_endings_on_update_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("AGENTS.md");
+        fs::write(&p, "原有说明\r\n第二行").unwrap();
+        let first = Edit::rule(p.clone(), "win", true, None, Some((1, "rule line"))).unwrap();
+        first.commit(|| Ok(())).unwrap();
+        // 模拟 Windows Git core.autocrlf 将文件整体转换为 CRLF
+        let crlf = fs::read_to_string(&p).unwrap().replace("\r\n", "\n").replace('\n', "\r\n");
+        fs::write(&p, crlf).unwrap();
+
+        let upd = Edit::rule(p.clone(), "win", true, Some((&first.managed, false)), Some((2, "rule v2"))).unwrap();
+        upd.commit(|| Ok(())).unwrap();
+        assert!(fs::read_to_string(&p).unwrap().contains("rule v2"));
+
+        let crlf2 = fs::read_to_string(&p).unwrap().replace("\r\n", "\n").replace('\n', "\r\n");
+        fs::write(&p, crlf2).unwrap();
+        Edit::rule(p.clone(), "win", true, Some((&upd.managed, false)), None)
+            .unwrap()
+            .commit(|| Ok(()))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "原有说明\r\n第二行");
+    }
+
     #[cfg(unix)]
     #[test]
     fn no_symlink_parent() {

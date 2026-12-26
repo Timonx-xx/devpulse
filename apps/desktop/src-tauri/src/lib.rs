@@ -3727,6 +3727,7 @@ pub fn run() {
             app_info,
             diagnostics::collect_diagnostics_snapshot,
             diagnostics::diagnostics_record_client_event,
+            diagnostics::copy_to_clipboard,
             diagnostics::export_diagnostics_bundle,
             diagnostics::export_diagnostics,
             diagnostics::env_self_check,

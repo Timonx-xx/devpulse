@@ -2015,6 +2015,121 @@ pub async fn export_diagnostics(
     Ok(res.path)
 }
 
+#[cfg(windows)]
+fn write_os_clipboard(text: &str) -> Result<(), String> {
+    use std::ptr;
+    use std::thread::sleep;
+    use std::time::Duration;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+    };
+    const CF_UNICODETEXT: u32 = 13;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len().saturating_mul(std::mem::size_of::<u16>());
+
+    let mut opened = false;
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        sleep(Duration::from_millis(15));
+    }
+    if !opened {
+        return Err("系统剪贴板正被其他程序占用，请稍后重试".into());
+    }
+
+    let result = (|| -> Result<(), String> {
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err("清空系统剪贴板失败".into());
+        }
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+        if hmem.is_null() {
+            return Err("申请系统剪贴板内存失败".into());
+        }
+        let dst = unsafe { GlobalLock(hmem) } as *mut u16;
+        if dst.is_null() {
+            unsafe { GlobalFree(hmem) };
+            return Err("锁定系统剪贴板内存失败".into());
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            GlobalUnlock(hmem);
+        }
+        let set_res = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
+        if set_res.is_null() {
+            unsafe { GlobalFree(hmem) };
+            return Err("写入系统剪贴板失败".into());
+        }
+        Ok(())
+    })();
+
+    unsafe { CloseClipboard() };
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn write_os_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 pbcopy 失败：{e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("写入 pbcopy 失败：{e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("等待 pbcopy 失败：{e}"))?;
+    if !out.status.success() {
+        return Err(format!("pbcopy 返回错误：{}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn write_os_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (bin, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["--clipboard", "--input"][..]),
+    ] {
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(text.as_bytes()).is_ok()
+            && child.wait().is_ok_and(|s| s.success())
+        {
+            return Ok(());
+        }
+    }
+    Err("未找到可用的系统剪贴板工具（wl-copy / xclip / xsel）".into())
+}
+
+/// 原生写入系统剪贴板：规避 Windows WebView2 异步采集后用户激活态过期导致的 `navigator.clipboard` 拒绝写入。
+#[tauri::command]
+pub async fn copy_to_clipboard(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || write_os_clipboard(&text))
+        .await
+        .map_err(|e| format!("写入剪贴板任务中断：{e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

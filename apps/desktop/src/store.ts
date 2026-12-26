@@ -535,6 +535,8 @@ export const actions = {
         } else {
           toast("已是最新版本", `当前为 DevPulse ${displayVersion(res.current_version)}`, "success");
         }
+      } else if (res.has_update && res.latest && !res.dismissed && discoveredNewerTag) {
+        toast("发现新版本", `${displayVersion(res.latest.tag_name)} 已可更新，可在顶部横幅一键升级`, "info");
       }
       return res;
     } catch (e) {

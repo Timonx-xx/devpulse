@@ -293,6 +293,7 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
     }
     let mut root = None;
     let mut project = None;
+    let mut unbound_project_session_rule = false;
     if let Some(pid) = &p.project {
         let view = db
             .list_projects_in_space(&p.space)
@@ -307,7 +308,11 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
             .map(PathBuf::from)
             .filter(|p| p.is_dir());
         if m.kind != "mcp" && root.is_none() {
-            return Err("请先绑定项目本地目录".into());
+            if m.kind == "rule" && cfg.is_some() {
+                unbound_project_session_rule = true;
+            } else {
+                return Err("请先绑定项目本地目录".into());
+            }
         }
     }
     let home = crate::env::home_dir().ok_or("找不到用户目录")?;
@@ -318,7 +323,7 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
     if (m.kind == "skill" && spec.no_skills) || (m.kind == "mcp" && spec.no_mcp) {
         return Err("此产品不支持该类型".into());
     }
-    let (path, shared) = if m.kind == "mcp" {
+    let (path, shared) = if m.kind == "mcp" || unbound_project_session_rule {
         (PathBuf::new(), false)
     } else {
         layout.target(&m.kind, slug)
@@ -389,7 +394,9 @@ pub fn run(db: &mut Store, backend: &dyn ConnectorCredentialBackend, req: Reques
     if !m.agents.contains(&e.agent) && !m.agents.iter().any(|a| a == "all") {
         warnings.push("作者未标注此产品，请核对兼容性".to_owned())
     }
-    if e.session.is_some() {
+    if unbound_project_session_rule {
+        warnings.push("该项目尚未绑定本地目录，规则将作为 DevPulse 会话规则在派活时自动注入（终端直接运行不生效）；绑定目录后可卸载重装为原生文件".into())
+    } else if e.session.is_some() {
         warnings.push("仅在 DevPulse 派活时注入，终端直接运行不生效".into())
     }
     if e.project.is_some() && change.is_some() {
@@ -528,9 +535,90 @@ fn validate_skill(bytes: &[u8]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectors::secrets::InMemoryConnectorKeyring;
+    use devpulse_core::store_pkg::PkgFile;
+
     #[test]
     fn skill_header() {
         assert!(validate_skill(b"---\nname: check\ndescription: test\n---\nbody").is_ok());
         assert!(validate_skill(b"---\nname: check\n---").is_err());
+    }
+
+    #[test]
+    fn project_rule_installs_as_session_rule_when_local_dir_unbound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().join("devpulse.db")).unwrap();
+        let space = db
+            .upsert_team_space("https://hub.example.test", Some("team-1"), "测试一组")
+            .unwrap();
+        let proj = db
+            .upsert_hub_project(&space.id, "hub-proj-1", "测试飞书联动", None, None)
+            .unwrap();
+        let files = vec![PkgFile {
+            path: "rule.md".into(),
+            content: "仅当用户明确输入 B27 共享验收时，回复 STORE-B27-OK。".into(),
+            exec: false,
+        }];
+        let mk_meta = || Metadata {
+            name: "devpulse-win-b27".into(),
+            summary: "验收规则".into(),
+            slug: "devpulse-win-b27".into(),
+            changelog: "v1".into(),
+        };
+        let (inspected, _) =
+            store_scan::inspect_with_mcp("rule", &["codex".into()], &files, &mk_meta(), None).unwrap();
+        let mk_pkg = || {
+            Box::new(Package {
+                space: space.id.clone(),
+                item: "item-1".into(),
+                agent: "codex".into(),
+                project: Some("hub-proj-1".into()),
+                version: 1,
+                latest: 1,
+                digest: inspected.manifest.digest(),
+                manifest: inspected.manifest.clone(),
+                files: files.clone(),
+                metadata: mk_meta(),
+            })
+        };
+        let backend = InMemoryConnectorKeyring::default();
+        let preview = run(&mut db, &backend, Request::Preview { package: mk_pkg() }).unwrap();
+        assert!(preview["target"].as_str().unwrap().contains("DevPulse · codex · devpulse-win-b27"));
+        assert!(preview["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("尚未绑定本地目录")));
+        let token = preview["token"].as_str().unwrap().to_string();
+        run(
+            &mut db,
+            &backend,
+            Request::Apply {
+                package: mk_pkg(),
+                token,
+                values: Values::new(),
+                pinned: false,
+            },
+        )
+        .unwrap();
+
+        let injected = session_rules(&db, "codex", Some(&proj.project.id));
+        assert!(injected.contains("STORE-B27-OK"), "{injected}");
+        // 不泄漏到其他项目
+        assert!(session_rules(&db, "codex", Some("other-project")).is_empty());
+
+        // 支持正常卸载
+        let listed = run(&mut db, &backend, Request::List { space: space.id.clone() }).unwrap();
+        let installed_id = listed["active"][0]["id"].as_str().unwrap().to_string();
+        run(
+            &mut db,
+            &backend,
+            Request::Remove {
+                space: space.id.clone(),
+                id: installed_id,
+            },
+        )
+        .unwrap();
+        assert!(session_rules(&db, "codex", Some(&proj.project.id)).is_empty());
     }
 }

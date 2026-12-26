@@ -23,7 +23,7 @@ import { Icon, type IconName } from "../components/Icon";
 import { Markdown } from "../components/Markdown";
 import { confirmDialog } from "../components/Modals";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
-import { buildFullDiagnosticReport, copyTextToClipboard } from "../diagnostics";
+import { buildFullDiagnosticReport, copyTextToClipboard, sanitizeDiagnosticText } from "../diagnostics";
 import { buildGitHubIssueUrl, DEFAULT_FEEDBACK_REPO } from "../pilot";
 import { Select } from "../components/Select";
 import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
@@ -1776,7 +1776,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
     setDiagBusy(true);
     try {
       const report = await collectReport();
-      const ok = await copyTextToClipboard(report.markdown);
+      const ok = await copyTextToClipboard(sanitizeDiagnosticText(report.markdown));
       if (!ok) throw new Error("剪贴板写入失败");
       toast("已复制全部脱敏诊断信息", "含版本、环境、配置自检、Hub、飞书与日志尾部，可直接贴飞书或私聊", "success");
     } catch (e) {

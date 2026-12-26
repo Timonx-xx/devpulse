@@ -1884,8 +1884,9 @@ impl FeishuService {
         let mut page_token: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
         for page in 0..MAX_COMMENT_PAGES {
+            // 不传 `is_whole=false`：同时拉取全文评论与局部划词评论，避免遗漏全文评论中的 `@我` 提及
             let mut url = format!(
-                "{api_base}/open-apis/drive/v1/files/{file_token}/comments?file_type={file_type}&is_whole=false&user_id_type=open_id&page_size=100"
+                "{api_base}/open-apis/drive/v1/files/{file_token}/comments?file_type={file_type}&user_id_type=open_id&page_size=100"
             );
             if let Some(pt) = page_token.as_deref() {
                 url.push_str(&format!("&page_token={}", url_encode(pt)));

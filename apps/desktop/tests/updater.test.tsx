@@ -619,3 +619,58 @@ test("定时静默检查发现同版本不重复打扰已稍后提醒的横幅�
   expect(container.textContent).toContain("发现新版本 v0.2.86");
   expect(container.textContent).toContain("一键更新并重启");
 });
+
+test("启动自动检查失败时按退避重试并在网络恢复后立即补检，不静默等待 6 小时", async () => {
+  vi.useFakeTimers();
+  try {
+    let nowMs = 2_000_000;
+    const checkSilent = vi
+      .fn<() => Promise<boolean>>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+
+    const scheduler = startAutoUpdateScheduler({
+      loadConfig: async () => ({
+        repo: "Timonx-xx/devpulse",
+        default_repo: "Timonx-xx/devpulse",
+        include_prerelease: false,
+        auto_check: true,
+        check_interval_hours: 6,
+        dismissed_tag: null,
+        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+      }),
+      checkSilent,
+      now: () => nowMs,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 1. 启动首次检查失败（如代理/网络未就绪）
+    nowMs += STARTUP_UPDATE_CHECK_DELAY_MS;
+    await vi.advanceTimersByTimeAsync(STARTUP_UPDATE_CHECK_DELAY_MS);
+    expect(checkSilent).toHaveBeenCalledTimes(1);
+
+    // 2. 60 秒退避后自动重试，不必死等 6 小时
+    nowMs += 60_000;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(checkSilent).toHaveBeenCalledTimes(2);
+
+    // 3. 网络恢复（online 事件）立即补检并成功
+    nowMs += 5_000;
+    window.dispatchEvent(new Event("online"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(checkSilent).toHaveBeenCalledTimes(3);
+
+    // 4. 恢复成功后回归正常 6 小时周期，窗口聚焦不反复触发
+    nowMs += 60_000;
+    window.dispatchEvent(new Event("focus"));
+    expect(checkSilent).toHaveBeenCalledTimes(3);
+
+    scheduler.stop();
+  } finally {
+    vi.useRealTimers();
+  }
+});

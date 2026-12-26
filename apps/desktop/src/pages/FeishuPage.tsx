@@ -396,7 +396,14 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
           {!configured && (
         <div className="banner warn feishu-banner">
           <Icon name="alert" />
-          <span className="banner-t">请先配置飞书应用并授权，再同步文档和评论。</span>
+          <span className="banner-t">
+            {activeTeam?.connected
+              ? "个人飞书文档尚未配置。团队绑定的飞书文档与评论 @ 提及已由团队中心自动同步至「协作胶囊」，也可配置个人飞书应用在本页直连同步。"
+              : "请先配置飞书应用并授权，再同步文档和评论。"}
+          </span>
+          {activeTeam?.connected && (
+            <button className="btn small" onClick={() => actions.go({ kind: "capsules" })}>查看协作胶囊</button>
+          )}
           <button className="btn small primary" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>前往配置</button>
         </div>
       )}

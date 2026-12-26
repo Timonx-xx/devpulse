@@ -195,15 +195,35 @@ export function clearClientDiagnosticEventsForTest() {
   clientEvents.length = 0;
 }
 
-/** 带 execCommand 兜底的剪贴板写入，规避部分 WebView 环境下 clipboard API 失焦报错。 */
+/** 带原生 Tauri 剪贴板命令与 execCommand 多级兜底的剪贴板写入，规避 Windows WebView2 异步采集后失焦/激活态过期报错。 */
 export async function copyTextToClipboard(text: string): Promise<boolean> {
+  const inTauriRuntime =
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window &&
+    typeof api.copyToClipboard === "function";
+  if (inTauriRuntime) {
+    try {
+      await api.copyToClipboard(text);
+      return true;
+    } catch {
+      /* 继续回退 Web API */
+    }
+  }
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
       return true;
     }
   } catch {
-    /* 回退到 textarea 选区复制 */
+    /* 回退到原生命令或 textarea 选区复制 */
+  }
+  if (!inTauriRuntime && typeof api.copyToClipboard === "function") {
+    try {
+      await api.copyToClipboard(text);
+      return true;
+    } catch {
+      /* 继续回退 execCommand */
+    }
   }
   try {
     const ta = document.createElement("textarea");
