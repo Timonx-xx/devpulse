@@ -126,12 +126,24 @@ describe("activityFeed noise reduction", () => {
       ),
     ];
 
-    // 1. 默认与我相关 + 最近 3 条
+    // 1. 默认与我相关 + 最近 3 条，且选中态类与 aria-pressed 准确
     await act(async () => {
       root.render(
         <TeamActivityFeed items={items} me={me} scope="mine" onScopeChange={() => {}} defaultLimit={3} />,
       );
     });
+    const mineBtn = findBtn(/^与我相关$/);
+    const allScopeBtn = findBtn(/^全部动态$/);
+    const initialAllKindBtn = findBtn(/^全部类型$/);
+    const capsuleKindBtn = findBtn(/^胶囊交接/);
+    expect(mineBtn?.className).toContain("on");
+    expect(mineBtn?.getAttribute("aria-pressed")).toBe("true");
+    expect(allScopeBtn?.className).not.toContain("on");
+    expect(allScopeBtn?.getAttribute("aria-pressed")).toBe("false");
+    expect(initialAllKindBtn?.className).toContain("on");
+    expect(initialAllKindBtn?.getAttribute("aria-pressed")).toBe("true");
+    expect(capsuleKindBtn?.className).not.toContain("on");
+    expect(capsuleKindBtn?.getAttribute("aria-pressed")).toBe("false");
     expect(el.textContent).toContain("我的知识规范");
     expect(el.textContent).toContain("我的胶囊 1");
     expect(el.textContent).toContain("我的胶囊 2");
@@ -144,10 +156,14 @@ describe("activityFeed noise reduction", () => {
     await act(async () => expandAllBtn!.click());
     expect(el.textContent).toContain("我的胶囊 5");
 
-    // 3. 类型筛选：仅看「知识沉淀」
+    // 3. 类型筛选：仅看「知识沉淀」，验证选中态切换
     const kbChip = findBtn(/知识沉淀/);
     expect(kbChip).toBeTruthy();
     await act(async () => kbChip!.click());
+    expect(kbChip?.className).toContain("on");
+    expect(kbChip?.getAttribute("aria-pressed")).toBe("true");
+    expect(initialAllKindBtn?.className).not.toContain("on");
+    expect(initialAllKindBtn?.getAttribute("aria-pressed")).toBe("false");
     expect(el.textContent).toContain("我的知识规范");
     expect(el.textContent).not.toContain("我的胶囊 1");
 
@@ -157,9 +173,15 @@ describe("activityFeed noise reduction", () => {
         <TeamActivityFeed items={items} me={me} scope="all" onScopeChange={() => {}} defaultLimit={10} />,
       );
     });
+    expect(findBtn(/^全部动态$/)?.className).toContain("on");
+    expect(findBtn(/^全部动态$/)?.getAttribute("aria-pressed")).toBe("true");
+    expect(findBtn(/^与我相关$/)?.className).not.toContain("on");
+    expect(findBtn(/^与我相关$/)?.getAttribute("aria-pressed")).toBe("false");
     const allKindBtn = findBtn(/^全部类型$/);
     expect(allKindBtn).toBeTruthy();
     await act(async () => allKindBtn!.click());
+    expect(allKindBtn?.className).toContain("on");
+    expect(allKindBtn?.getAttribute("aria-pressed")).toBe("true");
 
     const batchBtn = findBtn(/飞书多维表批量同步 · 4 条提单/);
     expect(batchBtn).toBeTruthy();
