@@ -13,6 +13,7 @@ import {
 import { toast, toastError } from "../store";
 import { Group, Row } from "../components/Form";
 import { FeishuBindGuide } from "../components/FeishuBindGuide";
+import { FeishuPipeline } from "../components/FeishuPipeline";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
@@ -329,6 +330,18 @@ export function FeishuBotSection() {
           </div>
         )}
       </Row>
+
+      <FeishuPipeline
+        scope="personal"
+        brand={cfg.brand}
+        bound={Boolean(cfg.app_id && cfg.has_app_secret)}
+        canVerify={Boolean(cfg.owner_open_id)}
+        verifyBlockReason="请先完成扫码绑定或在高级设置中用 6 位认领码绑定个人账号后，再发送验证消息测试。"
+        status={cfg.status}
+        scopesImportJson={cfg.manual_guide.scopes_import_json}
+        onReconnect={reconnect}
+        onCopy={copy}
+      />
 
       <FeishuBindGuide
         scope="personal"

@@ -2209,6 +2209,59 @@ export type BotConnectionState =
   | "unauthorized"
   | "failed";
 export type BotConnectionStage = "fetch_token" | "dial_ws" | "wait_first_frame";
+export interface BotChatSummary {
+  chat_id: string;
+  name: string;
+}
+
+export interface FeishuDocDiagItem {
+  title: string;
+  url: string;
+  status: "ok" | "missing_app_scope" | "missing_collaborator" | "error";
+  summary: string;
+  error_code?: string | null;
+  fix_steps: string[];
+  fix_url?: string | null;
+}
+
+export interface FeishuDiagCheck {
+  id: string;
+  title: string;
+  status: "ok" | "warn" | "error" | "skipped";
+  summary: string;
+  detail?: string | null;
+  error_code?: string | null;
+  fix_label?: string | null;
+  fix_url?: string | null;
+  fix_steps: string[];
+}
+
+export interface FeishuDiagnosticsReport {
+  checked_at: number;
+  brand: FeishuBrand;
+  app_id: string;
+  bot_name?: string | null;
+  bot_open_id?: string | null;
+  overall_ok: boolean;
+  checks: FeishuDiagCheck[];
+  chats: BotChatSummary[];
+  docs: FeishuDocDiagItem[];
+  console_version_url: string;
+  console_auth_url: string;
+  console_security_url: string;
+}
+
+export interface FeishuVerifyPingView {
+  ping_id?: string | null;
+  message_id?: string | null;
+  status: "idle" | "sent" | "confirmed" | "expired";
+  sent_at?: number | null;
+  expires_at?: number | null;
+  confirmed_at?: number | null;
+  confirmed_by?: string | null;
+  last_verified_at?: number | null;
+}
+
 export interface BotStatusSnapshot {
   state: BotConnectionState;
   reason: string | null;
@@ -2979,6 +3032,10 @@ export const api = {
   feishuBotPairingCode: () => invoke<FeishuPairingCodeView>("feishu_bot_pairing_code"),
   feishuBotUnbindOwner: () => invoke<FeishuBotConfigView>("feishu_bot_unbind_owner"),
   feishuBotReconnect: () => invoke<BotStatusSnapshot>("feishu_bot_reconnect"),
+  feishuBotDiagnostics: () => invoke<FeishuDiagnosticsReport>("feishu_bot_diagnostics"),
+  feishuBotVerifySend: () => invoke<FeishuVerifyPingView>("feishu_bot_verify_send"),
+  feishuBotVerifyStatus: (pingId?: string | null) =>
+    invoke<FeishuVerifyPingView>("feishu_bot_verify_status", { pingId: pingId ?? null }),
   reqImportLocalFile: (path: string) => invoke<ImportedRequirementDoc>("req_import_local_file", { path }),
   reqImportFeishuDoc: (url: string) => invoke<ImportedRequirementDoc>("req_import_feishu_doc", { url }),
   reqProjectEnds: (projectId: string) =>

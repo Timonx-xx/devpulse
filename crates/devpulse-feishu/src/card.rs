@@ -292,6 +292,43 @@ pub fn split_markdown(md: &str, limit: usize) -> Vec<String> {
     out
 }
 
+/// 构造飞书绑定「双向验证测试」交互卡片（带 5 分钟有效的一次性确认按钮）。
+pub fn verify_ping_card(bot_name: &str, scope_label: &str, token: String) -> CardOut {
+    let name = if bot_name.trim().is_empty() { "DevPulse 机器人" } else { bot_name.trim() };
+    CardOut {
+        title: Some("DevPulse 飞书连接验证".into()),
+        template: CardTemplate::Blue,
+        markdown: format!(
+            "如果你看到这条消息，说明 **{name}**（{scope_label}）的发送通道已连通。\n\n请点击下方按钮验证回传通道，桌面端将实时亮绿确认。"
+        ),
+        buttons: vec![CardButton {
+            label: "确认收到（完成验证）".into(),
+            style: ButtonStyle::Primary,
+            token,
+        }],
+        muted: false,
+    }
+}
+
+/// 构造飞书绑定「双向验证已通过」原位更新卡片。
+pub fn verify_confirmed_card(bot_name: &str, operator_name: Option<&str>) -> CardOut {
+    let name = if bot_name.trim().is_empty() { "DevPulse 机器人" } else { bot_name.trim() };
+    let who = operator_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("（操作人：{s}）"))
+        .unwrap_or_default();
+    CardOut {
+        title: Some("DevPulse 飞书双向验证已通过".into()),
+        template: CardTemplate::Green,
+        markdown: format!(
+            "已收到你的点击回执{who}，**{name}** 的发送与实时回调通道均已验证正常，现在可以放心使用飞书派活与卡片交互。"
+        ),
+        buttons: Vec::new(),
+        muted: false,
+    }
+}
+
 /// 构造任务完成/失败/中止的结果卡片。
 pub fn task_result_card(
     status: &str,
@@ -978,5 +1015,18 @@ mod tests {
         );
         assert!(s1_with_notice.markdown.contains("版本：v1.1"));
         assert!(s1_with_notice.markdown.contains("提示：版本「v1.9」在「版本」列中无对应选项，已留空"));
+
+        let dm_place = ChatPlace { kind: ChatKind::Dm, id: "ou_user".into(), name: None };
+        let ping = verify_ping_card("团队助手", "团队版", "verify_tok_1".into());
+        let jp = build_card_value(&ping, &dm_place);
+        assert_eq!(jp["header"]["template"], "blue");
+        assert_eq!(ping.buttons.len(), 1);
+        assert_eq!(ping.buttons[0].token, "verify_tok_1");
+
+        let ok_card = verify_confirmed_card("团队助手", Some("张三"));
+        let jo = build_card_value(&ok_card, &dm_place);
+        assert_eq!(jo["header"]["template"], "green");
+        assert!(ok_card.buttons.is_empty());
+        assert!(ok_card.markdown.contains("张三"));
     }
 }

@@ -29,7 +29,7 @@ const baseFunnel: PilotFunnelState = {
     { id: "git", title: "Git", status: "done", detail: "git 2.49" },
     { id: "agent", title: "Agent", status: "done", detail: "Codex 已就绪" },
     { id: "workspace", title: "项目", status: "done", detail: "已选项目" },
-    { id: "first_task", title: "首单", status: "pending", detail: "等待首单" },
+    { id: "first_dispatch", title: "首单", status: "pending", detail: "等待首单" },
   ],
   completedCount: 3,
   totalCount: 4,

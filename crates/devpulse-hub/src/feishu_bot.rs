@@ -9,15 +9,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use devpulse_core::ids::{new_id, now_ms};
-use devpulse_feishu::api::FeishuBotApi;
+use devpulse_feishu::api::{
+    FeishuBotApi, FeishuDiagnosticsReport, FeishuDocTarget, FeishuVerifyPingView,
+};
 use devpulse_feishu::card::{
     CardOut, CardTemplate, analysis_result_card_with_release, analyzing_card, approval_card,
     cancelled_capsule_card, card_callback_response, claimed_idle_card, directed_intake_card_with_group,
     done_capsule_card, executing_capsule_card, failed_capsule_card, pool_intake_card_with_group,
-    task_result_card,
+    task_result_card, verify_confirmed_card, verify_ping_card,
 };
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
@@ -37,6 +39,19 @@ use crate::{ApiError, ApiResult, Hub, User, bad, push_event, require_admin};
 const MAX_EVENT_AGE_MS: i64 = 24 * 3600 * 1000;
 const PAIR_FAIL_WINDOW_MS: i64 = 10 * 60_000;
 const PAIR_FAIL_LIMIT: u32 = 5;
+const VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
+
+struct PendingHubVerifyPing {
+    ping_id: String,
+    user_id: String,
+    open_id: String,
+    message_id: String,
+    bot_name: String,
+    sent_at: i64,
+    expires_at: i64,
+    confirmed_at: Option<i64>,
+    confirmed_by: Option<String>,
+}
 
 struct HubBotInner {
     shutdown_tx: Option<watch::Sender<bool>>,
@@ -45,6 +60,8 @@ struct HubBotInner {
     qr_session: Option<(String, RegistrationSession)>,
     pending_welcome_open_id: Option<String>,
     pair_failures: HashMap<String, (u32, i64)>,
+    pending_verifies: HashMap<String, PendingHubVerifyPing>,
+    last_verified_at: Option<i64>,
 }
 
 /// 挂载在 `Hub` 上的中心长连接状态机。
@@ -69,6 +86,8 @@ impl HubFeishuBot {
                 qr_session: None,
                 pending_welcome_open_id: None,
                 pair_failures: HashMap::new(),
+                pending_verifies: HashMap::new(),
+                last_verified_at: None,
             })),
         }
     }
@@ -560,6 +579,198 @@ pub async fn reconnect(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult 
         "last_error_code": st.last_error_code,
         "next_retry_at": st.next_retry_at,
     })))
+}
+
+fn build_hub_feishu_api(hub: &Hub) -> Result<FeishuBotApi, ApiError> {
+    if let Some(api) = hub.bot.current_api() {
+        return Ok(api);
+    }
+    let db = hub.db();
+    let stored = load_stored_config(&db)?;
+    let app_id = stored.app_id.trim().to_string();
+    if app_id.is_empty() {
+        return Err(bad("团队尚未配置飞书应用 App ID，请先由管理员扫码创建并绑定"));
+    }
+    let enc = stored
+        .app_secret_enc
+        .as_deref()
+        .ok_or_else(|| bad("团队尚未配置飞书应用 App Secret"))?;
+    let secret = hub
+        .cipher
+        .decrypt(AAD_APP_SECRET, enc)
+        .map_err(|_| bad("无法解密已保存的飞书 App Secret，请重新保存凭据"))?;
+    if secret.trim().is_empty() {
+        return Err(bad("团队飞书 App Secret 为空，请重新保存凭据"));
+    }
+    Ok(FeishuBotApi::new(app_id, secret, Brand::parse(&stored.brand)))
+}
+
+/// 团队版飞书自动体检接口：自动探测凭据、机器人发版、可用范围与已入群、及已绑定项目表格/文档协作者权限。
+pub async fn diagnostics(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let targets: Vec<FeishuDocTarget> = {
+        let db = hub.db();
+        let _user = hub.auth_db(&db, &headers)?;
+        let mut st = db.prepare(
+            "SELECT title, doc_url, doc_type, doc_token, table_id
+             FROM hub_feishu_bindings
+             ORDER BY updated_at DESC
+             LIMIT 10",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(FeishuDocTarget {
+                title: r.get(0)?,
+                url: r.get(1)?,
+                doc_type: r.get(2)?,
+                doc_token: r.get(3)?,
+                table_id: r.get(4)?,
+            })
+        })?;
+        rows.filter_map(Result::ok).collect()
+    };
+
+    let api = build_hub_feishu_api(&hub)?;
+    let ws_status = hub.bot.status();
+    let last_verified_at = hub
+        .bot
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_verified_at;
+    let report: FeishuDiagnosticsReport = api
+        .run_diagnostics(&ws_status, &targets, last_verified_at)
+        .await;
+    Ok(Json(json!(report)))
+}
+
+/// 团队版双向验证测试：向当前登录成员已绑定的飞书账号私聊发送带「确认收到」按钮的验证卡片。
+pub async fn verify_send(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    let (user_id, open_id) = {
+        let db = hub.db();
+        let user = hub.auth_db(&db, &headers)?;
+        let oid: Option<String> = db
+            .query_row(
+                "SELECT open_id FROM feishu_member_bindings WHERE user_id = ?1",
+                [&user.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let oid = oid
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| bad("你尚未绑定团队飞书账号，请先在上方通过 6 位绑定码绑定后再发送验证消息"))?;
+        (user.id, oid)
+    };
+
+    let api = build_hub_feishu_api(&hub)?;
+    let bot_name = hub
+        .bot
+        .status()
+        .bot_name
+        .unwrap_or_else(|| "团队派活助手".into());
+    let ping_id = new_id();
+    let token = format!("hverify_{}", new_id());
+    let place = ChatPlace {
+        kind: ChatKind::Dm,
+        id: open_id.clone(),
+        name: None,
+    };
+    let card = verify_ping_card(&bot_name, "团队版", token.clone());
+    let mid = api
+        .send_card(&place, None, &card)
+        .await
+        .map_err(|e| bad(&api.format_availability_error(&e.to_string())))?;
+    let sent_at = now_ms();
+    let expires_at = sent_at + VERIFY_TTL_MS;
+    let last_verified_at = {
+        let mut g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending_verifies
+            .retain(|_, v| v.expires_at > sent_at || v.confirmed_at.is_some());
+        g.pending_verifies.insert(
+            token,
+            PendingHubVerifyPing {
+                ping_id: ping_id.clone(),
+                user_id,
+                open_id,
+                message_id: mid.clone(),
+                bot_name,
+                sent_at,
+                expires_at,
+                confirmed_at: None,
+                confirmed_by: None,
+            },
+        );
+        g.last_verified_at
+    };
+    Ok(Json(json!(FeishuVerifyPingView {
+        ping_id: Some(ping_id),
+        message_id: Some(mid),
+        status: "sent".into(),
+        sent_at: Some(sent_at),
+        expires_at: Some(expires_at),
+        confirmed_at: None,
+        confirmed_by: None,
+        last_verified_at,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyStatusQuery {
+    pub ping_id: Option<String>,
+}
+
+/// 查询团队版双向验证回执状态。
+pub async fn verify_status(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Query(q): Query<VerifyStatusQuery>,
+) -> ApiResult {
+    let user_id = {
+        let db = hub.db();
+        hub.auth_db(&db, &headers)?.id
+    };
+    let now = now_ms();
+    let g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let last_verified_at = g.last_verified_at;
+    let found = if let Some(pid) = q.ping_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        g.pending_verifies
+            .values()
+            .find(|v| v.ping_id == pid && v.user_id == user_id)
+    } else {
+        g.pending_verifies
+            .values()
+            .filter(|v| v.user_id == user_id)
+            .max_by_key(|v| v.sent_at)
+    };
+    let view = if let Some(p) = found {
+        let status = if p.confirmed_at.is_some() {
+            "confirmed"
+        } else if p.expires_at <= now {
+            "expired"
+        } else {
+            "sent"
+        };
+        FeishuVerifyPingView {
+            ping_id: Some(p.ping_id.clone()),
+            message_id: Some(p.message_id.clone()),
+            status: status.into(),
+            sent_at: Some(p.sent_at),
+            expires_at: Some(p.expires_at),
+            confirmed_at: p.confirmed_at,
+            confirmed_by: p.confirmed_by.clone(),
+            last_verified_at,
+        }
+    } else {
+        FeishuVerifyPingView {
+            ping_id: None,
+            message_id: None,
+            status: if last_verified_at.is_some() { "confirmed" } else { "idle" }.into(),
+            sent_at: None,
+            expires_at: None,
+            confirmed_at: last_verified_at,
+            confirmed_by: None,
+            last_verified_at,
+        }
+    };
+    Ok(Json(json!(view)))
 }
 
 /// 桌面端拉取派发给当前登录成员的待领取飞书任务及已决审批。
@@ -2867,6 +3078,58 @@ async fn handle_intake_message(
 }
 
 pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
+    // 0. 优先处理「双向验证测试卡片」按钮回执
+    let verify_hit = {
+        let now = now_ms();
+        let mut g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = g.pending_verifies.get_mut(&action.token) {
+            if item.confirmed_at.is_some() {
+                return Some(card_callback_response("info", "双向验证已完成，无需重复点击", None));
+            }
+            if item.expires_at <= now {
+                return Some(card_callback_response("warning", "验证卡片已过期，请在桌面端重新发送测试", None));
+            }
+            if !item.open_id.is_empty() && item.open_id != action.operator_open_id {
+                return Some(card_callback_response("warning", "请由发起验证测试的本人点击确认", None));
+            }
+            item.confirmed_at = Some(now);
+            item.confirmed_by = action.operator_name.clone();
+            let hit = (
+                item.user_id.clone(),
+                item.bot_name.clone(),
+                item.message_id.clone(),
+                item.ping_id.clone(),
+                now,
+                action.operator_name.clone(),
+            );
+            g.last_verified_at = Some(now);
+            Some(hit)
+        } else {
+            None
+        }
+    };
+    if let Some((user_id, bot_name, mid, ping_id, _confirmed_at, confirmed_by)) = verify_hit {
+        let done_card = verify_confirmed_card(&bot_name, confirmed_by.as_deref());
+        let _ = api.update_card(&action.place, &mid, &done_card).await;
+        let seq = {
+            let db = hub.db();
+            push_event(
+                &db,
+                &user_id,
+                &user_id,
+                "feishu_verify_confirmed",
+                &ping_id,
+                "飞书双向验证已通过",
+                &format!("已收到飞书验证卡片回执（{ping_id}）"),
+            )
+            .ok()
+        };
+        if let Some(Some(seq)) = seq {
+            hub.stream.notify_user_event(&user_id, seq);
+        }
+        return Some(card_callback_response("success", "双向验证已通过，桌面端已收到回执", None));
+    }
+
     let row: Option<(String, String, String, String, String, String, String, Option<String>, bool)> = {
         let db = hub.db();
         match db
@@ -8024,5 +8287,105 @@ mod tests {
             )
             .unwrap();
         assert_eq!((d2.as_str(), s2.as_str()), ("failed", "failed"));
+    }
+
+    #[tokio::test]
+    async fn hub_verify_card_roundtrip_updates_card_and_records_receipt() {
+        use axum::routing::{patch, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let patched = Arc::new(AtomicUsize::new(0));
+        let patched_c = patched.clone();
+        let app = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_v", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages",
+                post(|| async { Json(json!({"code": 0, "data": {"message_id": "om_verify_1"}})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}",
+                patch(move || {
+                    let p = patched_c.clone();
+                    async move {
+                        p.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"code": 0, "data": {}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = std::env::temp_dir().join(format!("dp-hub-verify-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(&dir.join("hub.db")).unwrap();
+        let api = FeishuBotApi::with_base("cli_v", "sec_v", Brand::Feishu, format!("http://{addr}"));
+        hub.bot.set_api_for_test(api.clone());
+
+        let token = "hverify_test_tok".to_string();
+        let now = now_ms();
+        {
+            let mut g = hub.bot.inner.lock().unwrap();
+            g.pending_verifies.insert(
+                token.clone(),
+                PendingHubVerifyPing {
+                    ping_id: "ping_1".into(),
+                    user_id: "u_1".into(),
+                    open_id: "ou_u1".into(),
+                    message_id: "om_verify_1".into(),
+                    bot_name: "团队助手".into(),
+                    sent_at: now,
+                    expires_at: now + VERIFY_TTL_MS,
+                    confirmed_at: None,
+                    confirmed_by: None,
+                },
+            );
+        }
+
+        // 他人点击被拒绝
+        let deny = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_1".into(),
+                operator_open_id: "ou_other".into(),
+                operator_name: Some("路人".into()),
+                message_id: "om_verify_1".into(),
+                place: ChatPlace { kind: ChatKind::Dm, id: "ou_u1".into(), name: None },
+                token: token.clone(),
+            },
+        )
+        .await
+        .expect("toast");
+        assert!(deny.to_string().contains("本人"));
+
+        // 本人点击通过并原位改卡
+        let ok = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_2".into(),
+                operator_open_id: "ou_u1".into(),
+                operator_name: Some("张三".into()),
+                message_id: "om_verify_1".into(),
+                place: ChatPlace { kind: ChatKind::Dm, id: "ou_u1".into(), name: None },
+                token: token.clone(),
+            },
+        )
+        .await
+        .expect("toast");
+        assert!(ok.to_string().contains("双向验证已通过"));
+        assert_eq!(patched.load(Ordering::SeqCst), 1);
+        assert!(hub.bot.inner.lock().unwrap().last_verified_at.is_some());
+
+        srv.abort();
+        let _ = srv.await;
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

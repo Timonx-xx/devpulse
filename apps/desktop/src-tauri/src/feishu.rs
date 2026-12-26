@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use devpulse_core::feishu::*;
+use devpulse_feishu::api::{FeishuDiagnosticsReport, FeishuVerifyPingView};
 use devpulse_feishu::register::RegistrationView;
 use devpulse_feishu::{BotStatusSnapshot, Brand};
 use devpulse_runner::feishu::bot::{
@@ -255,4 +256,22 @@ pub fn feishu_bot_unbind_owner(bot: State<'_, BotHandle>) -> CmdResult<FeishuBot
 pub async fn feishu_bot_reconnect(bot: State<'_, BotHandle>) -> CmdResult<BotStatusSnapshot> {
     bot.inner().sync_connection();
     Ok(bot.status())
+}
+
+#[tauri::command]
+pub async fn feishu_bot_diagnostics(bot: State<'_, BotHandle>) -> CmdResult<FeishuDiagnosticsReport> {
+    bot.inner().run_diagnostics().await
+}
+
+#[tauri::command]
+pub async fn feishu_bot_verify_send(bot: State<'_, BotHandle>) -> CmdResult<FeishuVerifyPingView> {
+    bot.inner().send_verify_ping().await
+}
+
+#[tauri::command]
+pub fn feishu_bot_verify_status(
+    bot: State<'_, BotHandle>,
+    ping_id: Option<String>,
+) -> CmdResult<FeishuVerifyPingView> {
+    Ok(bot.inner().verify_ping_status(ping_id.as_deref()))
 }

@@ -11,8 +11,13 @@ use std::time::Duration;
 use devpulse_core::Store;
 use devpulse_core::ids::now_ms;
 use devpulse_core::model::{ItemKind, NewTask, ProjectView, TaskStatus, TurnStatus};
-use devpulse_feishu::api::FeishuBotApi;
-use devpulse_feishu::card::{CardOut, CardTemplate, analysis_result_card, approval_card, card_callback_response, task_result_card};
+use devpulse_feishu::api::{
+    FeishuBotApi, FeishuDiagnosticsReport, FeishuDocTarget, FeishuVerifyPingView,
+};
+use devpulse_feishu::card::{
+    CardOut, CardTemplate, analysis_result_card, approval_card, card_callback_response,
+    task_result_card, verify_confirmed_card, verify_ping_card,
+};
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
     ManualSetupGuide, PollOutcome, RegisterConfig, RegistrationSession, RegistrationView,
@@ -34,11 +39,13 @@ const META_BOT_OWNER_OPEN_ID: &str = "feishu_bot_owner_open_id";
 const META_BOT_OWNER_NAME: &str = "feishu_bot_owner_name";
 const META_BOT_DEFAULT_PROJECT: &str = "feishu_bot_default_project_id";
 const META_BOT_ALLOW_OTHERS: &str = "feishu_bot_allow_others";
+const META_BOT_VERIFIED_AT: &str = "feishu_bot_verified_at";
 const META_DOC_APP_ID: &str = "feishu_app_id";
 
 const MAX_EVENT_AGE_MS: i64 = 24 * 3600 * 1000;
 const SEEN_CAP: usize = 2048;
 const PAIR_TTL_MS: i64 = 3600 * 1000;
+const VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
 
 /// 面向 UI 的个人版飞书机器人脱敏配置视图。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +151,17 @@ struct PendingApprovalButton {
     card_message_id: String,
 }
 
+struct PendingVerifyPing {
+    ping_id: String,
+    owner_open_id: String,
+    message_id: String,
+    bot_name: String,
+    sent_at: i64,
+    expires_at: i64,
+    confirmed_at: Option<i64>,
+    confirmed_by: Option<String>,
+}
+
 struct BotRuntime {
     shutdown_tx: Option<watch::Sender<bool>>,
     status_rx: watch::Receiver<BotStatusSnapshot>,
@@ -167,6 +185,8 @@ struct BotRuntime {
     confirm_tokens: HashMap<String, PendingConfirmButton>,
     /// 首次扫码建应用连上后发送一次欢迎私信
     pending_welcome_open_id: Option<String>,
+    /// 双向验证卡片待回执列表（key = token）
+    pending_verifies: HashMap<String, PendingVerifyPing>,
 }
 
 impl BotRuntime {
@@ -187,6 +207,7 @@ impl BotRuntime {
             approval_tokens: HashMap::new(),
             confirm_tokens: HashMap::new(),
             pending_welcome_open_id: None,
+            pending_verifies: HashMap::new(),
         }
     }
 
@@ -208,6 +229,7 @@ impl BotRuntime {
 }
 
 pub type StatusCallback = Arc<dyn Fn(BotStatusSnapshot) + Send + Sync>;
+pub type VerifyCallback = Arc<dyn Fn(FeishuVerifyPingView) + Send + Sync>;
 
 /// 个人版飞书机器人本地长连接服务。
 pub struct FeishuBotService {
@@ -216,6 +238,7 @@ pub struct FeishuBotService {
     http: reqwest::Client,
     rt: Mutex<BotRuntime>,
     on_status: Mutex<Option<StatusCallback>>,
+    on_verify: Mutex<Option<VerifyCallback>>,
 }
 
 impl FeishuBotService {
@@ -229,11 +252,178 @@ impl FeishuBotService {
                 .expect("feishu bot register http client"),
             rt: Mutex::new(BotRuntime::new()),
             on_status: Mutex::new(None),
+            on_verify: Mutex::new(None),
         })
     }
 
     pub fn set_status_callback(&self, cb: StatusCallback) {
         *self.on_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    pub fn set_verify_callback(&self, cb: VerifyCallback) {
+        *self.on_verify.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    fn emit_verify(&self, view: FeishuVerifyPingView) {
+        if let Some(cb) = self.on_verify.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            cb(view);
+        }
+    }
+
+    fn last_verified_at(&self) -> Option<i64> {
+        self.lock_store()
+            .meta_get(META_BOT_VERIFIED_AT)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+    }
+
+    fn build_api_for_check(&self) -> Result<FeishuBotApi, String> {
+        if let Some(api) = self.lock_rt().api.clone() {
+            return Ok(api);
+        }
+        let (app_id, brand) = {
+            let s = self.lock_store();
+            let app_id = s.meta_get(META_BOT_APP_ID).map_err(|e| e.to_string())?.unwrap_or_default();
+            let brand = s
+                .meta_get(META_BOT_BRAND)
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                .map(Brand::parse)
+                .unwrap_or_default();
+            (app_id, brand)
+        };
+        if app_id.trim().is_empty() {
+            return Err("尚未配置个人飞书应用 App ID，请先扫码创建并绑定".into());
+        }
+        let secret = self
+            .vault
+            .load()?
+            .bot_app_secret
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "尚未配置个人飞书应用 App Secret".to_string())?;
+        Ok(FeishuBotApi::new(app_id, secret, brand))
+    }
+
+    /// 自动体检个人版飞书配置（凭据 / 版本发布 / 可用范围与入群 / 已绑定文档与多维表权限 / 双向验证）。
+    pub async fn run_diagnostics(&self) -> Result<FeishuDiagnosticsReport, String> {
+        let api = self.build_api_for_check()?;
+        let status = self.status();
+        let verified_at = self.last_verified_at();
+        let targets: Vec<FeishuDocTarget> = {
+            let s = self.lock_store();
+            s.list_feishu_bindings(None)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| FeishuDocTarget {
+                    title: b.title,
+                    url: b.doc_url,
+                    doc_type: b.doc_type.as_str().to_string(),
+                    doc_token: b.doc_token,
+                    table_id: b.table_id,
+                })
+                .collect()
+        };
+        Ok(api.run_diagnostics(&status, &targets, verified_at).await)
+    }
+
+    /// 发送个人版双向验证测试卡片到已绑定的本人飞书账号。
+    pub async fn send_verify_ping(&self) -> Result<FeishuVerifyPingView, String> {
+        let api = self.build_api_for_check()?;
+        let owner_open_id = self
+            .lock_store()
+            .meta_get(META_BOT_OWNER_OPEN_ID)
+            .map_err(|e| e.to_string())?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "尚未绑定个人飞书账号，请先扫码建应用或在高级设置中用 6 位认领码完成绑定".to_string())?;
+        let bot_name = self
+            .status()
+            .bot_name
+            .unwrap_or_else(|| "DevPulse 个人助手".into());
+        let ping_id = devpulse_core::ids::new_id();
+        let token = format!("pverify_{}", devpulse_core::ids::new_id());
+        let place = ChatPlace {
+            kind: ChatKind::Dm,
+            id: owner_open_id.clone(),
+            name: None,
+        };
+        let card = verify_ping_card(&bot_name, "个人版", token.clone());
+        let mid = api
+            .send_card(&place, None, &card)
+            .await
+            .map_err(|e| api.format_availability_error(&e.to_string()))?;
+        let sent_at = now_ms();
+        let expires_at = sent_at + VERIFY_TTL_MS;
+        let last_verified_at = self.last_verified_at();
+        {
+            let mut rt = self.lock_rt();
+            rt.pending_verifies.retain(|_, v| v.expires_at > sent_at || v.confirmed_at.is_some());
+            rt.pending_verifies.insert(
+                token.clone(),
+                PendingVerifyPing {
+                    ping_id: ping_id.clone(),
+                    owner_open_id,
+                    message_id: mid.clone(),
+                    bot_name,
+                    sent_at,
+                    expires_at,
+                    confirmed_at: None,
+                    confirmed_by: None,
+                },
+            );
+        }
+        Ok(FeishuVerifyPingView {
+            ping_id: Some(ping_id),
+            message_id: Some(mid),
+            status: "sent".into(),
+            sent_at: Some(sent_at),
+            expires_at: Some(expires_at),
+            confirmed_at: None,
+            confirmed_by: None,
+            last_verified_at,
+        })
+    }
+
+    /// 查询个人版双向验证卡片回执状态。
+    pub fn verify_ping_status(&self, ping_id: Option<&str>) -> FeishuVerifyPingView {
+        let now = now_ms();
+        let last_verified_at = self.last_verified_at();
+        let rt = self.lock_rt();
+        let found = if let Some(pid) = ping_id.filter(|s| !s.trim().is_empty()) {
+            rt.pending_verifies.values().find(|v| v.ping_id == pid)
+        } else {
+            rt.pending_verifies.values().max_by_key(|v| v.sent_at)
+        };
+        if let Some(p) = found {
+            let status = if p.confirmed_at.is_some() {
+                "confirmed"
+            } else if p.expires_at <= now {
+                "expired"
+            } else {
+                "sent"
+            };
+            return FeishuVerifyPingView {
+                ping_id: Some(p.ping_id.clone()),
+                message_id: Some(p.message_id.clone()),
+                status: status.into(),
+                sent_at: Some(p.sent_at),
+                expires_at: Some(p.expires_at),
+                confirmed_at: p.confirmed_at,
+                confirmed_by: p.confirmed_by.clone(),
+                last_verified_at,
+            };
+        }
+        FeishuVerifyPingView {
+            ping_id: None,
+            message_id: None,
+            status: if last_verified_at.is_some() { "confirmed" } else { "idle" }.into(),
+            sent_at: None,
+            expires_at: None,
+            confirmed_at: last_verified_at,
+            confirmed_by: None,
+            last_verified_at,
+        }
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -437,9 +627,22 @@ impl FeishuBotService {
                         .map_err(|e| e.to_string())?;
                     s.meta_set(META_BOT_ENABLED, Some("1"))
                         .map_err(|e| e.to_string())?;
+                    // 个人版扫码后若「飞书文档」尚未单独配置，自动共享同一应用凭据消除双应用割裂
+                    let doc_id_empty = s
+                        .meta_get(META_DOC_APP_ID)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|v| v.trim().is_empty());
+                    if doc_id_empty {
+                        let _ = s.meta_set(META_DOC_APP_ID, Some(&creds.app_id));
+                    }
                 }
+                let secret_for_doc = creds.app_secret.clone();
                 self.vault.update(|s| {
                     s.bot_app_secret = Some(creds.app_secret);
+                    if s.app_secret.as_deref().is_none_or(|v| v.trim().is_empty()) {
+                        s.app_secret = Some(secret_for_doc);
+                    }
                 })?;
                 if let Some(ref oid) = creds.owner_open_id {
                     self.lock_rt().pending_welcome_open_id = Some(oid.clone());
@@ -1510,6 +1713,54 @@ impl FeishuBotService {
     }
 
     async fn handle_card_action(&self, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
+        // 0. 优先检查是否为双向验证测试卡片按钮
+        let verify_hit = {
+            let now = now_ms();
+            let mut rt = self.lock_rt();
+            if let Some(item) = rt.pending_verifies.get_mut(&action.token) {
+                if item.confirmed_at.is_some() {
+                    return Some(card_callback_response("info", "双向验证已完成，无需重复点击", None));
+                }
+                if item.expires_at <= now {
+                    return Some(card_callback_response("warning", "验证卡片已过期，请在桌面端重新发送测试", None));
+                }
+                if !item.owner_open_id.is_empty() && item.owner_open_id != action.operator_open_id {
+                    return Some(card_callback_response("warning", "仅绑定的本人账号可确认验证", None));
+                }
+                item.confirmed_at = Some(now);
+                item.confirmed_by = action.operator_name.clone();
+                Some((
+                    item.bot_name.clone(),
+                    item.message_id.clone(),
+                    item.ping_id.clone(),
+                    item.sent_at,
+                    item.expires_at,
+                    now,
+                    action.operator_name.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((bot_name, mid, ping_id, sent_at, expires_at, confirmed_at, confirmed_by)) = verify_hit {
+            let _ = self
+                .lock_store()
+                .meta_set(META_BOT_VERIFIED_AT, Some(&confirmed_at.to_string()));
+            let done_card = verify_confirmed_card(&bot_name, confirmed_by.as_deref());
+            let _ = api.update_card(&action.place, &mid, &done_card).await;
+            self.emit_verify(FeishuVerifyPingView {
+                ping_id: Some(ping_id),
+                message_id: Some(mid),
+                status: "confirmed".into(),
+                sent_at: Some(sent_at),
+                expires_at: Some(expires_at),
+                confirmed_at: Some(confirmed_at),
+                confirmed_by,
+                last_verified_at: Some(confirmed_at),
+            });
+            return Some(card_callback_response("success", "双向验证已通过，桌面端已收到回执", None));
+        }
+
         // 1. 优先检查是否为只读分析确认卡片的「开始执行 / 取消」按钮
         let allow_others = self
             .lock_store()

@@ -203,6 +203,28 @@ impl FeishuBotApi {
         self.brand.app_console_url(Some(&self.creds.app_id))
     }
 
+    /// 返回当前应用在开放平台的「权限管理」直达链接。
+    pub fn app_auth_url(&self) -> String {
+        let base = self.brand.bases().0;
+        let id = self.creds.app_id.trim();
+        if id.is_empty() {
+            format!("{base}/app")
+        } else {
+            format!("{base}/app/{}/auth", url_encode_seg(id))
+        }
+    }
+
+    /// 返回当前应用在开放平台的「安全设置（重定向 URL）」直达链接。
+    pub fn app_security_url(&self) -> String {
+        let base = self.brand.bases().0;
+        let id = self.creds.app_id.trim();
+        if id.is_empty() {
+            format!("{base}/app")
+        } else {
+            format!("{base}/app/{}/safe", url_encode_seg(id))
+        }
+    }
+
     /// 构造拉群/发消息失败时的可用范围排查提示（附开放平台直达链接）。
     pub fn format_availability_error(&self, detail: &str) -> String {
         let url = self.app_console_url();
@@ -907,6 +929,473 @@ impl FeishuBotApi {
         self.paginate_items(&path, 60).await
     }
 
+    /// 查询机器人当前已加入的群聊列表（使用已有 `im:chat:read` 权限，仅取前 `page_size` 条）。
+    pub async fn list_bot_chats(&self, page_size: u32) -> Result<Vec<BotChatSummary>, FeishuApiError> {
+        let sz = page_size.clamp(1, 50);
+        let path = format!("/open-apis/im/v1/chats?page_size={sz}");
+        let data = self.call_json(reqwest::Method::GET, &path, None).await?;
+        let items = data
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(items
+            .into_iter()
+            .filter_map(|it| {
+                let chat_id = it.get("chat_id").and_then(Value::as_str)?.trim().to_string();
+                if chat_id.is_empty() {
+                    return None;
+                }
+                let name = it
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未命名群聊")
+                    .to_string();
+                Some(BotChatSummary { chat_id, name })
+            })
+            .collect())
+    }
+
+    /// 执行飞书 5 步流水线自动体检：
+    /// 1) 应用凭据有效（tenant_access_token）
+    /// 2) 机器人能力与版本发布（bot/v3/info + 长连接状态）
+    /// 3) 可用范围与机器人入群状态（im/v1/chats + 最近发送错误）
+    /// 4) 已绑定多维表格/云文档的应用权限与文档协作者权限探针
+    /// 5) 双向消息验证回执状态
+    pub async fn run_diagnostics(
+        &self,
+        ws_status: &crate::BotStatusSnapshot,
+        targets: &[FeishuDocTarget],
+        verified_at: Option<i64>,
+    ) -> FeishuDiagnosticsReport {
+        let console_version_url = self.app_console_url();
+        let console_auth_url = self.app_auth_url();
+        let console_security_url = self.app_security_url();
+        let mut checks: Vec<FeishuDiagCheck> = Vec::new();
+        let mut bot_name: Option<String> = ws_status.bot_name.clone();
+        let mut bot_open_id: Option<String> = ws_status.bot_open_id.clone();
+        let mut chats: Vec<BotChatSummary> = Vec::new();
+        let mut docs: Vec<FeishuDocDiagItem> = Vec::new();
+
+        // 1. 应用凭证
+        let cred_ok = match self.tenant_token(true).await {
+            Ok(_) => {
+                checks.push(FeishuDiagCheck {
+                    id: "credentials".into(),
+                    title: "应用凭证有效".into(),
+                    status: "ok".into(),
+                    summary: "已成功换取飞书 tenant_access_token".into(),
+                    detail: None,
+                    error_code: None,
+                    fix_label: None,
+                    fix_url: None,
+                    fix_steps: Vec::new(),
+                });
+                true
+            }
+            Err(e) => {
+                let raw = e.to_string();
+                checks.push(FeishuDiagCheck {
+                    id: "credentials".into(),
+                    title: "应用凭证有效".into(),
+                    status: "error".into(),
+                    summary: "应用 App ID 或 App Secret 无效，无法换取令牌".into(),
+                    detail: Some(raw.clone()),
+                    error_code: extract_feishu_code(&raw),
+                    fix_label: Some("打开飞书开放平台核对凭据".into()),
+                    fix_url: Some(console_version_url.clone()),
+                    fix_steps: vec![
+                        "核对 App ID 与 App Secret 是否来自同一个自建应用".into(),
+                        "或在 DevPulse 中重新扫码创建并覆盖应用凭据".into(),
+                    ],
+                });
+                false
+            }
+        };
+
+        // 2. 机器人启用与版本发布
+        let mut bot_ok = false;
+        if cred_ok {
+            match self.bot_info().await {
+                Ok(info) => {
+                    bot_name = Some(info.app_name.clone());
+                    bot_open_id = Some(info.open_id.clone());
+                    if ws_status.state == crate::BotConnectionState::Connected {
+                        bot_ok = true;
+                        checks.push(FeishuDiagCheck {
+                            id: "bot_release".into(),
+                            title: "机器人启用与版本发布".into(),
+                            status: "ok".into(),
+                            summary: format!("机器人「{}」已启用且实时通道已连通", info.app_name),
+                            detail: None,
+                            error_code: None,
+                            fix_label: None,
+                            fix_url: None,
+                            fix_steps: Vec::new(),
+                        });
+                    } else if ws_status.state == crate::BotConnectionState::NotReady {
+                        checks.push(FeishuDiagCheck {
+                            id: "bot_release".into(),
+                            title: "机器人启用与版本发布".into(),
+                            status: "error".into(),
+                            summary: "应用尚未发布版本或未在事件/回调配置中开启长连接".into(),
+                            detail: ws_status.reason.clone(),
+                            error_code: ws_status.last_error_code.clone(),
+                            fix_label: Some("直达开放平台「版本管理与发布」".into()),
+                            fix_url: Some(console_version_url.clone()),
+                            fix_steps: vec![
+                                "前往开放平台「事件与回调」，确认订阅方式已选「使用长连接接收事件」".into(),
+                                "前往「版本管理与发布」创建新版本，将可用范围改为全部成员或指定部门并点击发布".into(),
+                                "发布生效后返回 DevPulse 点「重连」与「重新体检」".into(),
+                            ],
+                        });
+                    } else {
+                        checks.push(FeishuDiagCheck {
+                            id: "bot_release".into(),
+                            title: "机器人启用与版本发布".into(),
+                            status: "warn".into(),
+                            summary: format!("机器人「{}」接口可用，但实时通道当前未连接", info.app_name),
+                            detail: ws_status.reason.clone(),
+                            error_code: ws_status.last_error_code.clone(),
+                            fix_label: Some("检查版本发布与连接状态".into()),
+                            fix_url: Some(console_version_url.clone()),
+                            fix_steps: vec![
+                                "确认已开启机器人连接开关并点击「重连」".into(),
+                                "若持续失败，请检查服务器/本机网络及开放平台是否已发布版本".into(),
+                            ],
+                        });
+                    }
+                }
+                Err(e) => {
+                    let raw = e.to_string();
+                    checks.push(FeishuDiagCheck {
+                        id: "bot_release".into(),
+                        title: "机器人启用与版本发布".into(),
+                        status: "error".into(),
+                        summary: "无法获取机器人信息：应用可能未启用机器人能力或未发布版本".into(),
+                        detail: Some(raw.clone()),
+                        error_code: extract_feishu_code(&raw),
+                        fix_label: Some("前往开放平台发布版本".into()),
+                        fix_url: Some(console_version_url.clone()),
+                        fix_steps: vec![
+                            "在开放平台「添加应用能力」确认已开启「机器人」".into(),
+                            "在「版本管理与发布」创建并发布版本后重新体检".into(),
+                        ],
+                    });
+                }
+            }
+        } else {
+            checks.push(FeishuDiagCheck {
+                id: "bot_release".into(),
+                title: "机器人启用与版本发布".into(),
+                status: "skipped".into(),
+                summary: "需先修复应用凭证后再检测".into(),
+                detail: None,
+                error_code: None,
+                fix_label: None,
+                fix_url: None,
+                fix_steps: Vec::new(),
+            });
+        }
+
+        // 3. 可用范围与机器人入群状态
+        if cred_ok {
+            let last_send_err = ws_status.last_send_error.clone().filter(|s| !s.trim().is_empty());
+            match self.list_bot_chats(20).await {
+                Ok(list) => {
+                    chats = list;
+                    if let Some(ref send_err) = last_send_err {
+                        checks.push(FeishuDiagCheck {
+                            id: "scope_chats".into(),
+                            title: "可用范围与群聊可达性".into(),
+                            status: "error".into(),
+                            summary: "近期发消息/拉群曾被飞书拒绝，疑似应用「可用范围」未覆盖全部目标成员".into(),
+                            detail: Some(send_err.clone()),
+                            error_code: extract_feishu_code(send_err),
+                            fix_label: Some("直达「版本管理与发布」扩大可用范围".into()),
+                            fix_url: Some(console_version_url.clone()),
+                            fix_steps: vec![
+                                "前往开放平台「版本管理与发布」创建新版本".into(),
+                                "将「可用范围」改为全部成员或包含项目同事的部门并点击发布".into(),
+                                "发布生效后在下方第 5 步发送验证消息复测".into(),
+                            ],
+                        });
+                    } else if chats.is_empty() {
+                        let bname = bot_name.as_deref().unwrap_or("机器人");
+                        checks.push(FeishuDiagCheck {
+                            id: "scope_chats".into(),
+                            title: "可用范围与群聊可达性".into(),
+                            status: "warn".into(),
+                            summary: "机器人已就绪，但当前尚未被拉进任何飞书群".into(),
+                            detail: Some("如需群聊 @机器人 提单/派活，请先将机器人添加到目标群；若仅单聊使用可忽略。".into()),
+                            error_code: None,
+                            fix_label: Some("检查可用范围设置".into()),
+                            fix_url: Some(console_version_url.clone()),
+                            fix_steps: vec![
+                                format!("打开目标飞书群 → 右上角群设置 → 群机器人 → 添加机器人 → 搜索「{bname}」"),
+                                "若搜索不到或提示不在可用范围内，请先点击上方按钮扩大应用可用范围并发布版本".into(),
+                                "加群完成后点击「重新体检」即可看到已入群列表".into(),
+                            ],
+                        });
+                    } else {
+                        let preview = chats
+                            .iter()
+                            .take(3)
+                            .map(|c| c.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        let more = if chats.len() > 3 {
+                            format!(" 等 {} 个群", chats.len())
+                        } else {
+                            format!("（共 {} 个群）", chats.len())
+                        };
+                        checks.push(FeishuDiagCheck {
+                            id: "scope_chats".into(),
+                            title: "可用范围与群聊可达性".into(),
+                            status: "ok".into(),
+                            summary: format!("机器人已加入：{preview}{more}"),
+                            detail: None,
+                            error_code: None,
+                            fix_label: None,
+                            fix_url: None,
+                            fix_steps: Vec::new(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    let raw = e.to_string();
+                    let code = extract_feishu_code(&raw);
+                    let is_scope = raw.contains("99991672") || raw.contains("99991679");
+                    checks.push(FeishuDiagCheck {
+                        id: "scope_chats".into(),
+                        title: "可用范围与群聊可达性".into(),
+                        status: "error".into(),
+                        summary: if is_scope {
+                            "应用缺少群聊读取权限（im:chat:read）或版本未发布生效".into()
+                        } else {
+                            "查询机器人群列表失败，疑似应用可用范围未开放或未发布".into()
+                        },
+                        detail: Some(raw),
+                        error_code: code,
+                        fix_label: Some(if is_scope {
+                            "直达「权限管理」补齐权限".into()
+                        } else {
+                            "直达「版本管理与发布」修改可用范围".into()
+                        }),
+                        fix_url: Some(if is_scope {
+                            console_auth_url.clone()
+                        } else {
+                            console_version_url.clone()
+                        }),
+                        fix_steps: vec![
+                            "在开放平台确认已开通 im:chat:read 与 im:message 权限".into(),
+                            "在「版本管理与发布」将可用范围设为全部成员或指定部门并发布版本".into(),
+                        ],
+                    });
+                }
+            }
+        } else {
+            checks.push(FeishuDiagCheck {
+                id: "scope_chats".into(),
+                title: "可用范围与群聊可达性".into(),
+                status: "skipped".into(),
+                summary: "需先修复应用凭证后再检测".into(),
+                detail: None,
+                error_code: None,
+                fix_label: None,
+                fix_url: None,
+                fix_steps: Vec::new(),
+            });
+        }
+
+        // 4. 文档 / 多维表格协作者与 API 权限自动探针
+        if !cred_ok {
+            checks.push(FeishuDiagCheck {
+                id: "doc_permissions".into(),
+                title: "表格 / 文档协作者权限".into(),
+                status: "skipped".into(),
+                summary: "需先修复应用凭证后再检测".into(),
+                detail: None,
+                error_code: None,
+                fix_label: None,
+                fix_url: None,
+                fix_steps: Vec::new(),
+            });
+        } else if targets.is_empty() {
+            checks.push(FeishuDiagCheck {
+                id: "doc_permissions".into(),
+                title: "表格 / 文档协作者权限".into(),
+                status: "skipped".into(),
+                summary: "当前尚未绑定多维表格或云文档（绑定后将自动体检权限）".into(),
+                detail: None,
+                error_code: None,
+                fix_label: None,
+                fix_url: None,
+                fix_steps: Vec::new(),
+            });
+        } else {
+            let bname = bot_name.as_deref().unwrap_or("机器人");
+            for t in targets.iter().take(6) {
+                let probe_res = self.probe_doc_target(t).await;
+                match probe_res {
+                    Ok(msg) => docs.push(FeishuDocDiagItem {
+                        title: t.title.clone(),
+                        url: t.url.clone(),
+                        status: "ok".into(),
+                        summary: msg,
+                        error_code: None,
+                        fix_steps: Vec::new(),
+                        fix_url: None,
+                    }),
+                    Err(e) => {
+                        let raw = e.to_string();
+                        docs.push(classify_feishu_doc_error(
+                            t,
+                            &raw,
+                            bname,
+                            &console_auth_url,
+                        ));
+                    }
+                }
+            }
+            let failed_docs: Vec<&FeishuDocDiagItem> = docs.iter().filter(|d| d.status != "ok").collect();
+            if failed_docs.is_empty() {
+                checks.push(FeishuDiagCheck {
+                    id: "doc_permissions".into(),
+                    title: "表格 / 文档协作者权限".into(),
+                    status: "ok".into(),
+                    summary: format!("已验证 {} 篇绑定表格/文档的读取权限均正常", docs.len()),
+                    detail: None,
+                    error_code: None,
+                    fix_label: None,
+                    fix_url: None,
+                    fix_steps: Vec::new(),
+                });
+            } else {
+                let first = failed_docs[0];
+                let has_collab = failed_docs.iter().any(|d| d.status == "missing_collaborator");
+                let has_scope = failed_docs.iter().any(|d| d.status == "missing_app_scope");
+                checks.push(FeishuDiagCheck {
+                    id: "doc_permissions".into(),
+                    title: "表格 / 文档协作者权限".into(),
+                    status: "error".into(),
+                    summary: if has_collab && !has_scope {
+                        format!("{} 篇表格/文档尚未将「{bname}」添加为文档应用/协作者", failed_docs.len())
+                    } else if has_scope && !has_collab {
+                        format!("应用缺少多维表格/文档 API 权限，影响 {} 篇绑定文档", failed_docs.len())
+                    } else {
+                        format!("{} / {} 篇绑定表格/文档存在权限异常", failed_docs.len(), docs.len())
+                    },
+                    detail: Some(format!("{}：{}", first.title, first.summary)),
+                    error_code: first.error_code.clone(),
+                    fix_label: Some(if first.status == "missing_app_scope" {
+                        "直达开放平台「权限管理」".into()
+                    } else {
+                        "打开该飞书文档添加协作者".into()
+                    }),
+                    fix_url: first.fix_url.clone().or_else(|| Some(console_auth_url.clone())),
+                    fix_steps: first.fix_steps.clone(),
+                });
+            }
+        }
+
+        // 5. 双向验证回执状态
+        if let Some(ts) = verified_at {
+            checks.push(FeishuDiagCheck {
+                id: "verify_roundtrip".into(),
+                title: "验证消息双向回执".into(),
+                status: "ok".into(),
+                summary: "已完成飞书验证卡片发送与按钮回传确认".into(),
+                detail: Some(format!("验证时间戳：{ts}")),
+                error_code: None,
+                fix_label: None,
+                fix_url: None,
+                fix_steps: Vec::new(),
+            });
+        } else {
+            checks.push(FeishuDiagCheck {
+                id: "verify_roundtrip".into(),
+                title: "验证消息双向回执".into(),
+                status: "warn".into(),
+                summary: "尚未完成端到端双向验证，建议在步骤 5 发送测试卡片确认".into(),
+                detail: None,
+                error_code: None,
+                fix_label: None,
+                fix_url: None,
+                fix_steps: vec![
+                    "点击下方「发送验证消息测试」".into(),
+                    "在飞书私聊中点卡片上的「确认收到（完成验证）」按钮，桌面端即刻亮绿".into(),
+                ],
+            });
+        }
+
+        let overall_ok = cred_ok
+            && bot_ok
+            && !checks.iter().any(|c| c.status == "error");
+
+        FeishuDiagnosticsReport {
+            checked_at: crate::now_ms(),
+            brand: self.brand,
+            app_id: self.creds.app_id.clone(),
+            bot_name,
+            bot_open_id,
+            overall_ok,
+            checks,
+            chats,
+            docs,
+            console_version_url,
+            console_auth_url,
+            console_security_url,
+        }
+    }
+
+    async fn probe_doc_target(&self, target: &FeishuDocTarget) -> Result<String, FeishuApiError> {
+        let token = target.doc_token.trim();
+        if token.is_empty() {
+            return Err(FeishuApiError::Other("缺少文档 token".into()));
+        }
+        match target.doc_type.as_str() {
+            "wiki" => {
+                let (obj_type, obj_token) = self.resolve_wiki_node(token).await?;
+                if obj_type == "bitable" {
+                    let tables = self.list_bitable_tables(&obj_token).await?;
+                    let tid = target
+                        .table_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| tables.first().map(|(id, _)| id.as_str()));
+                    if let Some(tid) = tid {
+                        let fields = self.list_bitable_fields(&obj_token, tid).await?;
+                        return Ok(format!("知识库多维表可读（{} 张子表，{} 列字段）", tables.len(), fields.len()));
+                    }
+                    Ok(format!("知识库多维表可读（{} 张子表）", tables.len()))
+                } else {
+                    let blocks = self.list_docx_blocks(&obj_token).await?;
+                    Ok(format!("知识库文档可读（{} 个内容块）", blocks.len()))
+                }
+            }
+            "bitable" => {
+                let tables = self.list_bitable_tables(token).await?;
+                let tid = target
+                    .table_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| tables.first().map(|(id, _)| id.as_str()));
+                if let Some(tid) = tid {
+                    let fields = self.list_bitable_fields(token, tid).await?;
+                    return Ok(format!("多维表可读（{} 张子表，{} 列字段）", tables.len(), fields.len()));
+                }
+                Ok(format!("多维表可读（{} 张子表）", tables.len()))
+            }
+            _ => {
+                let blocks = self.list_docx_blocks(token).await?;
+                Ok(format!("云文档可读（{} 个内容块）", blocks.len()))
+            }
+        }
+    }
+
     async fn post_message(
         &self,
         place: &ChatPlace,
@@ -1075,6 +1564,174 @@ fn url_encode_seg(s: &str) -> String {
         }
     }
     out
+}
+
+/// 机器人已入群摘要。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotChatSummary {
+    pub chat_id: String,
+    pub name: String,
+}
+
+/// 待自动体检权限的飞书表格/文档目标。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeishuDocTarget {
+    pub title: String,
+    pub url: String,
+    /// `bitable` | `wiki` | `docx` | `sheet`
+    pub doc_type: String,
+    pub doc_token: String,
+    pub table_id: Option<String>,
+}
+
+/// 单篇飞书文档/表格的权限体检结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeishuDocDiagItem {
+    pub title: String,
+    pub url: String,
+    /// `ok` | `missing_app_scope` | `missing_collaborator` | `error`
+    pub status: String,
+    pub summary: String,
+    pub error_code: Option<String>,
+    pub fix_steps: Vec<String>,
+    pub fix_url: Option<String>,
+}
+
+/// 飞书自动体检单项结论。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeishuDiagCheck {
+    pub id: String,
+    pub title: String,
+    /// `ok` | `warn` | `error` | `skipped`
+    pub status: String,
+    pub summary: String,
+    pub detail: Option<String>,
+    pub error_code: Option<String>,
+    pub fix_label: Option<String>,
+    pub fix_url: Option<String>,
+    pub fix_steps: Vec<String>,
+}
+
+/// 飞书 5 步流水线自动体检报告。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeishuDiagnosticsReport {
+    pub checked_at: i64,
+    pub brand: Brand,
+    pub app_id: String,
+    pub bot_name: Option<String>,
+    pub bot_open_id: Option<String>,
+    pub overall_ok: bool,
+    pub checks: Vec<FeishuDiagCheck>,
+    pub chats: Vec<BotChatSummary>,
+    pub docs: Vec<FeishuDocDiagItem>,
+    pub console_version_url: String,
+    pub console_auth_url: String,
+    pub console_security_url: String,
+}
+
+/// 飞书验证消息双向回执状态视图。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeishuVerifyPingView {
+    pub ping_id: Option<String>,
+    pub message_id: Option<String>,
+    /// `idle` | `sent` | `confirmed` | `expired`
+    pub status: String,
+    pub sent_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub confirmed_at: Option<i64>,
+    pub confirmed_by: Option<String>,
+    pub last_verified_at: Option<i64>,
+}
+
+/// 从飞书错误消息中提取数字错误码（如 `99991672`、`91403`、`1254302`、`230013`）。
+pub fn extract_feishu_code(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    for pat in ["code=", "code ", "code:", "err="] {
+        if let Some(pos) = lower.find(pat) {
+            let digits: String = raw[pos + pat.len()..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if digits.len() >= 4 {
+                return Some(digits);
+            }
+        }
+    }
+    for token in raw.split(|c: char| !c.is_ascii_digit()) {
+        if (5..=8).contains(&token.len()) {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+/// 将文档/多维表探测错误精准区分为「缺应用 API 权限」与「未把机器人加为文档协作者/文档应用」。
+pub fn classify_feishu_doc_error(
+    target: &FeishuDocTarget,
+    raw: &str,
+    bot_name: &str,
+    console_auth_url: &str,
+) -> FeishuDocDiagItem {
+    let low = raw.to_ascii_lowercase();
+    let code = extract_feishu_code(raw);
+    let is_app_scope = raw.contains("99991672")
+        || raw.contains("99991679")
+        || raw.contains("99991668")
+        || low.contains("no permission to call")
+        || low.contains("scope");
+    if is_app_scope {
+        return FeishuDocDiagItem {
+            title: target.title.clone(),
+            url: target.url.clone(),
+            status: "missing_app_scope".into(),
+            summary: "飞书应用缺少多维表格/云文档 API 权限（如 bitable:app / docx:document:readonly / wiki:wiki:readonly）".into(),
+            error_code: code,
+            fix_steps: vec![
+                "前往飞书开放平台「权限管理」，开通 bitable:app、docx:document:readonly、wiki:wiki:readonly、drive:drive:readonly".into(),
+                "前往「版本管理与发布」创建并发布新版本，然后回到这里点「重新体检」".into(),
+            ],
+            fix_url: Some(console_auth_url.to_string()),
+        };
+    }
+
+    let is_collab = raw.contains("91403")
+        || raw.contains("1254302")
+        || raw.contains("1254043")
+        || raw.contains("1770032")
+        || low.contains("forbidden")
+        || low.contains("not allowed")
+        || low.contains("no permission")
+        || low.contains("access denied")
+        || raw.contains("无权限");
+    if is_collab {
+        return FeishuDocDiagItem {
+            title: target.title.clone(),
+            url: target.url.clone(),
+            status: "missing_collaborator".into(),
+            summary: format!("机器人「{bot_name}」尚未被添加为这篇表格/文档的协作者（文档应用）"),
+            error_code: code,
+            fix_steps: vec![
+                "点击下方按钮打开这篇飞书表格/文档".into(),
+                format!("点击文档右上角「…」→「更多」→「添加文档应用」→ 搜索并添加「{bot_name}」（如需回写状态请授「可编辑」权限）"),
+                "保存后回到 DevPulse 点击「重新体检」验证通过".into(),
+            ],
+            fix_url: Some(target.url.clone()),
+        };
+    }
+
+    FeishuDocDiagItem {
+        title: target.title.clone(),
+        url: target.url.clone(),
+        status: "error".into(),
+        summary: format!("读取失败：{raw}"),
+        error_code: code,
+        fix_steps: vec![
+            "确认文档链接有效且未被删除或移至无权限知识库".into(),
+            format!("在文档右上角「… → 添加文档应用」确认已添加「{bot_name}」"),
+        ],
+        fix_url: Some(target.url.clone()),
+    }
 }
 
 #[cfg(test)]
@@ -1350,6 +2007,85 @@ mod tests {
             api.resolve_member_name(None, "ou_unknown").await,
             None
         );
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn run_diagnostics_detects_chats_collaborator_and_app_scope_errors() {
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_diag", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|| async {
+                    Json(json!({"code": 0, "bot": {"open_id": "ou_bot_diag", "app_name": "测试助手"}}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": { "items": [{"chat_id": "oc_1", "name": "研发反馈群"}] }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/app_no_collab/tables",
+                get(|| async {
+                    Json(json!({"code": 91403, "msg": "Forbidden: bot is not a collaborator"}))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/app_no_scope/tables",
+                get(|| async {
+                    Json(json!({"code": 99991672, "msg": "no permission to call bitable API"}))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = FeishuBotApi::with_base("cli_diag", "sec_diag", Brand::Feishu, format!("http://{addr}"));
+        let ws = crate::BotStatusSnapshot {
+            state: crate::BotConnectionState::Connected,
+            bot_name: Some("测试助手".into()),
+            bot_open_id: Some("ou_bot_diag".into()),
+            ..Default::default()
+        };
+        let targets = vec![
+            FeishuDocTarget {
+                title: "缺陷跟踪表".into(),
+                url: "https://acme.feishu.cn/base/app_no_collab".into(),
+                doc_type: "bitable".into(),
+                doc_token: "app_no_collab".into(),
+                table_id: None,
+            },
+            FeishuDocTarget {
+                title: "需求池".into(),
+                url: "https://acme.feishu.cn/base/app_no_scope".into(),
+                doc_type: "bitable".into(),
+                doc_token: "app_no_scope".into(),
+                table_id: None,
+            },
+        ];
+
+        let rep = api.run_diagnostics(&ws, &targets, None).await;
+        assert!(!rep.overall_ok);
+        assert_eq!(rep.chats.len(), 1);
+        assert_eq!(rep.chats[0].name, "研发反馈群");
+        assert_eq!(rep.docs.len(), 2);
+        assert_eq!(rep.docs[0].status, "missing_collaborator");
+        assert_eq!(rep.docs[1].status, "missing_app_scope");
+        assert!(rep.console_version_url.contains("/app/cli_diag/version"));
+        assert!(rep.console_auth_url.contains("/app/cli_diag/auth"));
 
         srv.abort();
         let _ = srv.await;

@@ -3601,6 +3601,10 @@ pub fn run() {
                 diag_bot.record_feishu_bot("personal", &snap);
                 let _ = bot_emit_handle.emit("dp-feishu-bot-status", snap);
             }));
+            let verify_emit_handle = app.handle().clone();
+            feishu_bot.set_verify_callback(Arc::new(move |view| {
+                let _ = verify_emit_handle.emit("dp-feishu-verify-confirmed", view);
+            }));
             let _ = bot_slot.set(feishu_bot.clone());
             let bot_boot = feishu_bot.clone();
             tauri::async_runtime::spawn(async move {
@@ -3920,6 +3924,9 @@ pub fn run() {
             feishu::feishu_bot_pairing_code,
             feishu::feishu_bot_unbind_owner,
             feishu::feishu_bot_reconnect,
+            feishu::feishu_bot_diagnostics,
+            feishu::feishu_bot_verify_send,
+            feishu::feishu_bot_verify_status,
             requirements::req_import_local_file,
             requirements::req_import_feishu_doc,
             requirements::req_project_ends,

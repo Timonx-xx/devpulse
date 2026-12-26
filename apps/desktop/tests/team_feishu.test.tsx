@@ -161,7 +161,15 @@ test("普通成员在团队飞书页可见本人绑定入口，支持生成绑�
   await flush();
   expect(container.textContent).toContain("绑定 246810");
 
-  // 3. 点击发起 OAuth 扫码/授权绑定，并通过手动提交授权码完成绑定
+  // 3. OAuth 默认折叠，展开后可发起 OAuth 授权并通过手动提交授权码完成绑定
+  expect([...container.querySelectorAll("button")].find((b) => b.textContent?.includes("授权并绑定"))).toBeUndefined();
+  const toggleOauthBtn = container.querySelector('[data-testid="toggle-member-oauth"]') as HTMLButtonElement;
+  expect(toggleOauthBtn).not.toBeNull();
+  await act(async () => {
+    toggleOauthBtn.click();
+  });
+  await flush();
+
   const oauthBtn = [...container.querySelectorAll("button")].find((b) =>
     b.textContent?.includes("授权并绑定"),
   )!;

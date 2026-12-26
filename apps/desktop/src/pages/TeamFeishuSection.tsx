@@ -28,6 +28,7 @@ import {
   feishuConsoleSecurityUrl,
   feishuConsoleVersionUrl,
 } from "../components/FeishuBindGuide";
+import { FeishuPipeline } from "../components/FeishuPipeline";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
@@ -209,6 +210,7 @@ export function TeamFeishuSection({
   const [oauthFlow, setOauthFlow] = useState<HubFeishuOAuthStart | null>(null);
   const [oauthError, setOauthError] = useState<ClassifiedFeishuOAuthError | null>(null);
   const [manualOAuthCode, setManualOAuthCode] = useState("");
+  const [showMemberOAuth, setShowMemberOAuth] = useState(false);
   const [memberBusy, setMemberBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<string | null>(null);
@@ -941,135 +943,150 @@ export function TeamFeishuSection({
 
             <Row
               stack
-              label="通过飞书 OAuth 授权（需管理员先配重定向 URL）"
+              label="其他绑定方式 · 飞书浏览器 OAuth 授权（默认折叠）"
               desc={
                 oauthRedirectConfirmed
-                  ? "管理员已确认配置重定向 URL，浏览器授权后自动返回绑定"
-                  : "管理员尚未确认配置 OAuth 重定向 URL，直接授权可能触发 20029 报错，建议优先使用上方绑定码"
+                  ? "管理员已确认配置重定向 URL，如不便用绑定码可展开浏览器授权"
+                  : "需管理员先配重定向 URL（未配置可能撞 20029 报错），成员默认推荐上方 6 位绑定码"
               }
             >
               <div className="feishu-secret-row">
                 <span className={"pill " + (oauthRedirectConfirmed ? "team-st-ok" : "team-st-warn")}>
                   {oauthRedirectConfirmed ? "OAuth 可用" : "需管理员先配重定向 URL"}
                 </span>
-                {!oauthFlow ? (
-                  <button
-                    type="button"
-                    className={"btn small" + (oauthRedirectConfirmed ? "" : " ghost")}
-                    disabled={memberBusy}
-                    onClick={startMemberOAuth}
-                  >
-                    <Icon name="external" size={13} />
-                    {myBinding
-                      ? "重新授权"
-                      : oauthRedirectConfirmed
-                        ? "授权并绑定"
-                        : "授权并绑定（未确认回调）"}
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => openUrl(oauthFlow.authorize_url).catch(() => {})}
-                    >
-                      <Icon name="external" size={13} />重新打开浏览器
-                    </button>
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => copy(oauthFlow.authorize_url, "飞书 OAuth 授权链接")}
-                    >
-                      <Icon name="copy" size={13} />复制授权链接
-                    </button>
-                    <button type="button" className="btn small" onClick={cancelMemberOAuth}>
-                      取消
-                    </button>
-                  </>
-                )}
+                <button
+                  type="button"
+                  className="btn small"
+                  data-testid="toggle-member-oauth"
+                  aria-expanded={showMemberOAuth || Boolean(oauthFlow) || Boolean(oauthError)}
+                  onClick={() => setShowMemberOAuth((v) => !v)}
+                >
+                  {showMemberOAuth || oauthFlow || oauthError ? "收起 OAuth 授权" : "展开 OAuth 授权"}
+                </button>
               </div>
-              {!oauthRedirectConfirmed && !oauthFlow && (
-                <div className="banner info small" style={{ marginTop: 6 }}>
-                  <Icon name="alert" size={14} />
-                  <span className="banner-t">
-                    为避免撞 <b>20029</b> 重定向报错，建议优先点击上方「生成绑定码」。如需使用浏览器授权，请管理员先在飞书开放平台「安全设置 → 重定向 URL」添加{" "}
-                    <code>{DEFAULT_FEISHU_OAUTH_REDIRECT}</code> 并在下方勾选「我已配置重定向 URL」。
-                  </span>
-                </div>
-              )}
-              {oauthFlow && (
+              {(showMemberOAuth || oauthFlow || oauthError) && (
                 <>
                   <div className="feishu-secret-row" style={{ marginTop: 6 }}>
-                    <input
-                      className="input"
-                      aria-label="飞书 OAuth 回调链接或授权码"
-                      value={manualOAuthCode}
-                      onChange={(e) => setManualOAuthCode(e.target.value)}
-                      placeholder="未自动返回时，请粘贴回调地址或授权码"
-                    />
-                    <button
-                      type="button"
-                      className="btn small primary"
-                      disabled={memberBusy || !manualOAuthCode.trim()}
-                      onClick={completeMemberOAuthManual}
-                    >
-                      提交授权码
-                    </button>
-                  </div>
-                  <small className="muted">
-                    重定向地址：<code>{oauthFlow.redirect_uri}</code>（如浏览器提示 20029，请改用上方绑定码）。
-                  </small>
-                </>
-              )}
-              {oauthError && (
-                <div className="banner warn small" role="alert" style={{ flexDirection: "column", alignItems: "stretch", gap: 6, marginTop: 8 }}>
-                  <div className="row-flex" style={{ gap: 6 }}>
-                    <Icon name="alert" size={14} />
-                    <b>{oauthError.title}</b>
-                    <div className="spacer" />
-                    <button type="button" className="link small" onClick={() => setOauthError(null)}>关闭</button>
-                  </div>
-                  <div className="small">{oauthError.detail}</div>
-                  <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
-                    {oauthError.kind === "redirect_20029" && (
+                    {!oauthFlow ? (
+                      <button
+                        type="button"
+                        className={"btn small" + (oauthRedirectConfirmed ? "" : " ghost")}
+                        disabled={memberBusy}
+                        onClick={startMemberOAuth}
+                      >
+                        <Icon name="external" size={13} />
+                        {myBinding
+                          ? "重新授权"
+                          : oauthRedirectConfirmed
+                            ? "授权并绑定"
+                            : "授权并绑定（未确认回调）"}
+                      </button>
+                    ) : (
                       <>
                         <button
                           type="button"
-                          className="btn small primary"
-                          onClick={() => copy(DEFAULT_FEISHU_OAUTH_REDIRECT, "OAuth 重定向 URL")}
+                          className="btn small"
+                          onClick={() => openUrl(oauthFlow.authorize_url).catch(() => {})}
                         >
-                          <Icon name="copy" size={12} />复制重定向 URL
+                          <Icon name="external" size={13} />重新打开浏览器
                         </button>
-                        {isAdmin && (
-                          <button
-                            type="button"
-                            className="btn small"
-                            onClick={() => openUrl(feishuConsoleSecurityUrl(brand, cfg?.app_id)).catch(toastError)}
-                          >
-                            <Icon name="external" size={12} />打开开放平台安全设置
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() => copy(oauthFlow.authorize_url, "飞书 OAuth 授权链接")}
+                        >
+                          <Icon name="copy" size={13} />复制授权链接
+                        </button>
+                        <button type="button" className="btn small" onClick={cancelMemberOAuth}>
+                          取消
+                        </button>
                       </>
                     )}
-                    {oauthError.kind === "scope" && isAdmin && (
-                      <button
-                        type="button"
-                        className="btn small primary"
-                        onClick={() => openUrl(feishuConsoleVersionUrl(brand, cfg?.app_id)).catch(toastError)}
-                      >
-                        <Icon name="external" size={12} />打开开放平台扩大可用范围
-                      </button>
-                    )}
-                    {oauthError.kind === "network" && (
-                      <button type="button" className="btn small primary" disabled={memberBusy} onClick={startMemberOAuth}>
-                        重试授权
-                      </button>
-                    )}
-                    <button type="button" className="btn small" disabled={memberBusy} onClick={startMemberPairCode}>
-                      改用绑定码
-                    </button>
                   </div>
-                </div>
+                  {!oauthRedirectConfirmed && !oauthFlow && (
+                    <div className="banner info small" style={{ marginTop: 6 }}>
+                      <Icon name="alert" size={14} />
+                      <span className="banner-t">
+                        为避免撞 <b>20029</b> 重定向报错，建议优先点击上方「生成绑定码」。如需使用浏览器授权，请管理员先在飞书开放平台「安全设置 → 重定向 URL」添加{" "}
+                        <code>{DEFAULT_FEISHU_OAUTH_REDIRECT}</code> 并在下方勾选「我已配置重定向 URL」。
+                      </span>
+                    </div>
+                  )}
+                  {oauthFlow && (
+                    <>
+                      <div className="feishu-secret-row" style={{ marginTop: 6 }}>
+                        <input
+                          className="input"
+                          aria-label="飞书 OAuth 回调链接或授权码"
+                          value={manualOAuthCode}
+                          onChange={(e) => setManualOAuthCode(e.target.value)}
+                          placeholder="未自动返回时，请粘贴回调地址或授权码"
+                        />
+                        <button
+                          type="button"
+                          className="btn small primary"
+                          disabled={memberBusy || !manualOAuthCode.trim()}
+                          onClick={completeMemberOAuthManual}
+                        >
+                          提交授权码
+                        </button>
+                      </div>
+                      <small className="muted">
+                        重定向地址：<code>{oauthFlow.redirect_uri}</code>（如浏览器提示 20029，请改用上方绑定码）。
+                      </small>
+                    </>
+                  )}
+                  {oauthError && (
+                    <div className="banner warn small" role="alert" style={{ flexDirection: "column", alignItems: "stretch", gap: 6, marginTop: 8 }}>
+                      <div className="row-flex" style={{ gap: 6 }}>
+                        <Icon name="alert" size={14} />
+                        <b>{oauthError.title}</b>
+                        <div className="spacer" />
+                        <button type="button" className="link small" onClick={() => setOauthError(null)}>关闭</button>
+                      </div>
+                      <div className="small">{oauthError.detail}</div>
+                      <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
+                        {oauthError.kind === "redirect_20029" && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn small primary"
+                              onClick={() => copy(DEFAULT_FEISHU_OAUTH_REDIRECT, "OAuth 重定向 URL")}
+                            >
+                              <Icon name="copy" size={12} />复制重定向 URL
+                            </button>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                className="btn small"
+                                onClick={() => openUrl(feishuConsoleSecurityUrl(brand, cfg?.app_id)).catch(toastError)}
+                              >
+                                <Icon name="external" size={12} />打开开放平台安全设置
+                              </button>
+                            )}
+                          </>
+                        )}
+                        {oauthError.kind === "scope" && isAdmin && (
+                          <button
+                            type="button"
+                            className="btn small primary"
+                            onClick={() => openUrl(feishuConsoleVersionUrl(brand, cfg?.app_id)).catch(toastError)}
+                          >
+                            <Icon name="external" size={12} />打开开放平台扩大可用范围
+                          </button>
+                        )}
+                        {oauthError.kind === "network" && (
+                          <button type="button" className="btn small primary" disabled={memberBusy} onClick={startMemberOAuth}>
+                            重试授权
+                          </button>
+                        )}
+                        <button type="button" className="btn small" disabled={memberBusy} onClick={startMemberPairCode}>
+                          改用绑定码
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </Row>
           </>
@@ -1287,6 +1304,19 @@ export function TeamFeishuSection({
             )}
 
             {isAdmin && replacingApp && renderQrCreatePanel(true)}
+
+            <FeishuPipeline
+              scope="team"
+              spaceId={spaceId}
+              brand={brand}
+              bound={appBound}
+              canVerify={Boolean(myBinding)}
+              verifyBlockReason="请先在上方「我的飞书账号」中用 6 位绑定码绑定本人飞书后，即可发送验证消息测试双向回执。"
+              status={botStatus}
+              scopesImportJson={manualGuide?.scopes_import_json}
+              onReconnect={isAdmin && caps?.ws_enabled ? reconnectHubWs : undefined}
+              onCopy={copy}
+            />
           </div>
         ) : (
           /* 状态 A：未绑定 -> 仅管理员展示扫码创建，非管理员只读 */
