@@ -1697,6 +1697,226 @@ export interface PilotEnvCheck {
   data_dir_on_c_drive: boolean;
   data_dir_source: "default" | "custom" | "env" | string;
 }
+
+export interface DiagnosticLogEntry {
+  ts_ms: number;
+  level: string;
+  source: string;
+  message: string;
+}
+
+export interface StatusTransition {
+  ts_ms: number;
+  entity: string;
+  entity_id: string;
+  from_status: string | null;
+  to_status: string;
+  detail: string | null;
+}
+
+export interface DiagnosticAppInfo {
+  version: string;
+  build_tag: string | null;
+  build_commit: string | null;
+  os: string;
+  arch: string;
+  schema_version: number;
+  protocol_version: number;
+  device_id: string;
+}
+
+export interface DiagnosticTurnBrief {
+  turn_id: string;
+  ordinal: number;
+  intent: string;
+  status: string;
+  model: string | null;
+  effort: string | null;
+  failure_kind: string | null;
+  failure_message: string | null;
+  started_at: number | null;
+  ended_at: number | null;
+}
+
+export interface DiagnosticTaskContext {
+  task_id: string;
+  task_status: string;
+  task_scratch: boolean;
+  space_id: string;
+  space_kind: string;
+  session_id: string | null;
+  session_status: string | null;
+  engine: string | null;
+  engine_thread_id: string | null;
+  workspace_mode: string | null;
+  turn_id: string | null;
+  turn_ordinal: number | null;
+  turn_status: string | null;
+  failure_kind: string | null;
+  failure_message: string | null;
+  model: string | null;
+  effort: string | null;
+  recent_turns: DiagnosticTurnBrief[];
+}
+
+export interface DiagnosticAgentBrief {
+  id: string;
+  name: string;
+  driver: string;
+  found: boolean;
+  enabled: boolean;
+  version: string | null;
+  default_model: string | null;
+}
+
+export interface DiagnosticAgentsSummary {
+  default_agent: string;
+  default_model: string | null;
+  default_effort: string | null;
+  runtime_mode: string;
+  installed_count: number;
+  enabled_count: number;
+  items: DiagnosticAgentBrief[];
+}
+
+export interface DiagnosticConfigCheck {
+  git_ok: boolean;
+  git_version: string | null;
+  git_error: string | null;
+  codex_config_status: string;
+  codex_config_exists: boolean;
+  codex_config_issue_keys: string[];
+  codex_config_can_auto_repair: boolean;
+  codex_config_summary: string;
+  data_dir_source: string;
+  data_dir_on_c_drive: boolean;
+  exec_dir_separate: boolean;
+  should_prompt_location: boolean;
+  hub_migration_pending: boolean;
+}
+
+export interface DiagnosticHubStatus {
+  space_id: string;
+  team_name: string;
+  url_masked: string;
+  connected: boolean;
+  reachable: boolean;
+  latency_ms: number | null;
+  version: string | null;
+  commit: string | null;
+  schema: number | null;
+  protocol_ok: boolean | null;
+  protocol_error: string | null;
+  initialized: boolean | null;
+  closed: boolean | null;
+  migration_status: string | null;
+  features: string[];
+  health_error: string | null;
+  stream_mode: string | null;
+  stream_connected: boolean | null;
+  stream_last_seq: number | null;
+  stream_error: string | null;
+}
+
+export interface DiagnosticFeishuBotStatus {
+  configured: boolean;
+  enabled: boolean;
+  brand: string;
+  state: string;
+  stage: string | null;
+  last_attempt_at: number | null;
+  connected_at: number | null;
+  last_error: string | null;
+  last_error_code: string | null;
+  next_retry_at: number | null;
+  reconnects: number;
+  events_received: number;
+}
+
+export interface DiagnosticFeishuDocsStatus {
+  configured: boolean;
+  oauth_bound: boolean;
+  poll_enabled: boolean;
+  poll_interval_secs: number;
+  binding_count: number;
+}
+
+export interface DiagnosticHubFeishuStatus {
+  space_id: string;
+  team_name: string;
+  configured: boolean;
+  enabled: boolean;
+  brand: string | null;
+  state: string;
+  stage: string | null;
+  last_attempt_at: number | null;
+  connected_at: number | null;
+  last_error: string | null;
+  last_error_code: string | null;
+  next_retry_at: number | null;
+  reconnects: number | null;
+  events_received: number | null;
+  probe_error: string | null;
+}
+
+export interface DiagnosticFeishuSummary {
+  personal_bot: DiagnosticFeishuBotStatus;
+  personal_docs: DiagnosticFeishuDocsStatus;
+  hub_bots: DiagnosticHubFeishuStatus[];
+}
+
+export interface DiagnosticErrorItem {
+  source: string;
+  message: string;
+  ts_ms: number | null;
+}
+
+export interface DiagnosticSnapshot {
+  format: number;
+  collected_at_ms: number;
+  app: DiagnosticAppInfo;
+  active_context: DiagnosticTaskContext | null;
+  agents: DiagnosticAgentsSummary;
+  config_check: DiagnosticConfigCheck;
+  hubs: DiagnosticHubStatus[];
+  feishu: DiagnosticFeishuSummary;
+  raw_errors: DiagnosticErrorItem[];
+  recent_transitions: StatusTransition[];
+  log_tail: DiagnosticLogEntry[];
+}
+
+export interface DiagnosticCollectRequest {
+  task_id?: string | null;
+  space_id?: string | null;
+  error_raw?: string | null;
+  stage?: string | null;
+}
+
+export interface FeedbackPayload {
+  category?: string | null;
+  title?: string | null;
+  phenomenon?: string | null;
+  expected?: string | null;
+  repro_steps?: string | null;
+}
+
+export interface ExportDiagnosticsBundleRequest {
+  task_id?: string | null;
+  space_id?: string | null;
+  error_raw?: string | null;
+  stage?: string | null;
+  feedback?: FeedbackPayload | null;
+  markdown?: string | null;
+  format?: "json" | "markdown";
+  save_with_dialog?: boolean;
+}
+
+export interface ExportDiagnosticsResult {
+  path: string;
+  dir: string;
+  bytes: number;
+  format: "json" | "markdown" | string;
+}
 export interface DataDirUsage {
   total_bytes: number;
   total_files: number;
@@ -2182,6 +2402,12 @@ export const api = {
   setCloseBehavior: (behavior: CloseBehavior) => invoke<CloseBehavior>("set_close_behavior", { behavior }),
   confirmWindowClose: (action: "minimize" | "quit", remember: boolean) =>
     invoke<void>("confirm_window_close", { action, remember }),
+  collectDiagnosticsSnapshot: (req?: DiagnosticCollectRequest) =>
+    invoke<DiagnosticSnapshot>("collect_diagnostics_snapshot", { req: req ?? null }),
+  diagnosticsRecordClientEvent: (level: string, source: string, message: string) =>
+    invoke<void>("diagnostics_record_client_event", { level, source, message }),
+  exportDiagnosticsBundle: (req?: ExportDiagnosticsBundleRequest) =>
+    invoke<ExportDiagnosticsResult>("export_diagnostics_bundle", { req: req ?? null }),
   exportDiagnostics: () => invoke<string>("export_diagnostics"),
   storageInfo: () => invoke<StorageInfo>("storage_info"),
   storageSetExecDir: (dir: string | null) => invoke<StorageInfo>("storage_set_exec_dir", { dir }),

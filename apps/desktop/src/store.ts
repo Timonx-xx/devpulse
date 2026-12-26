@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
 import { displayVersion } from "./version";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
+import { recordClientDiagnosticEvent } from "./diagnostics";
 
 export type View =
   | {
@@ -242,7 +243,9 @@ export function dismissToast(id: number) {
 }
 
 export function toastError(e: unknown, title = "操作失败") {
-  toast(title, errText(e), "error");
+  const msg = errText(e);
+  recordClientDiagnosticEvent("error", "ui", `${title}: ${msg}`);
+  toast(title, msg, "error");
 }
 
 /** 链路图的一次性流光：ask 请求确认、done 回合结束、sync 设备同步。 */

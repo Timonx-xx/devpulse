@@ -11,6 +11,7 @@ import type {
   TaskBrief,
 } from "./api";
 import { agentState, codexState } from "./agentProbe";
+import { sanitizeDiagnosticText as sanitizeDiagnosticTextCore } from "./diagnostics";
 
 export const DEFAULT_FEEDBACK_REPO = "Timonx-xx/devpulse";
 export const MAX_GITHUB_ISSUE_URL_LEN = 3800;
@@ -104,10 +105,19 @@ export interface PilotFunnelInput {
 
 export interface FeedbackContext {
   stage?: PilotStage;
-  category?: "onboarding" | "dispatch" | "bug" | "suggestion";
+  category?: "onboarding" | "dispatch" | "bug" | "collab" | "suggestion";
   title?: string;
   errorRaw?: string;
   hintSummary?: string;
+  phenomenon?: string;
+  expected?: string;
+  reproSteps?: string;
+  taskId?: string;
+  sessionId?: string;
+  turnId?: string;
+  agentId?: string;
+  model?: string | null;
+  effort?: string | null;
 }
 
 export interface DiagnosticReportInput {
@@ -135,29 +145,9 @@ export interface DiagnosticReport {
   compactBody: string;
 }
 
-/** 严格脱敏诊断与错误文本：清除密钥、Token、URL 内联凭据、本机用户名路径及内网地址。 */
+/** 严格脱敏诊断与错误文本：清除密钥、Token、JWT、URL 内联凭据、查询串密钥、本机用户名路径、UNC 及内网地址。 */
 export function sanitizeDiagnosticText(raw: string | null | undefined): string {
-  if (!raw) return "";
-  let s = String(raw);
-  // PEM 私钥块
-  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_KEY]");
-  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_KEY]");
-  // URL 内联账号密码 scheme://user:pass@host
-  s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, "$1[REDACTED]@");
-  // Bearer / Basic 授权头
-  s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]");
-  // 常见 API Key / Token 前缀
-  s = s.replace(/\b(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|dph_[A-Za-z0-9_-]{8,}|dp_runner_[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED_TOKEN]");
-  // KV 形式敏感字段 password/token/secret/api_key
-  s = s.replace(/\b(password|passwd|pwd|token|api[_-]?key|secret|app_secret|access_token|refresh_token)\s*([:=])\s*([^\s,;"'&]+)/gi, "$1$2[REDACTED]");
-  // 私网 IPv4 地址（10.x / 172.16-31.x / 192.168.x）
-  s = s.replace(/\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(?::\d{1,5})?\b/g, "<private-ip>");
-  // 本机用户主目录（macOS / Linux / Windows），不暴露真实用户名
-  s = s.replace(/\/Users\/[^/\s"'`<>]+/g, "~");
-  s = s.replace(/\/home\/[^/\s"'`<>]+/g, "~");
-  s = s.replace(/[A-Za-z]:\\Users\\[^\\\s"'`<>]+/g, "%USERPROFILE%");
-  s = s.replace(/[A-Za-z]:\/Users\/[^/\s"'`<>]+/g, "%USERPROFILE%");
-  return s.trim();
+  return sanitizeDiagnosticTextCore(raw);
 }
 
 export function osLabel(os?: string | null, arch?: string | null): string {
@@ -1057,6 +1047,7 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): DiagnosticR
     onboarding: "首装引导卡住",
     dispatch: "派活 / 执行失败",
     bug: "界面或功能异常",
+    collab: "Hub / 飞书协作异常",
     suggestion: "使用建议",
   };
 
@@ -1131,9 +1122,11 @@ export function buildGitHubIssueUrl(
       ? `[首装反馈] ${report.osArchLabel} - `
       : opts?.category === "dispatch"
         ? `[派活异常] ${report.osArchLabel} - `
-        : opts?.category === "suggestion"
-          ? `[建议] `
-          : `[反馈] ${report.versionLabel} (${report.osArchLabel}) - `;
+        : opts?.category === "collab"
+          ? `[Hub/飞书异常] ${report.osArchLabel} - `
+          : opts?.category === "suggestion"
+            ? `[建议] `
+            : `[反馈] ${report.versionLabel} (${report.osArchLabel}) - `;
   const title = sanitizeDiagnosticText(opts?.title) || defaultTitle;
   const labels = opts?.category === "suggestion" ? "enhancement" : "bug";
 
