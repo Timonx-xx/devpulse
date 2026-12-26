@@ -7,16 +7,28 @@ LOG_FILE=/var/log/devpulse-upgrade.log
 STATE_DIR=/var/lib/devpulse-upgrade
 # 改过 DEVPULSE_HUB_PORT 时同步改端口。
 HEALTH_URL=http://127.0.0.1:7878/api/health
+
+# 升级模式（默认镜像优先，拉取失败绝不自动回退本机编译）：
+#   image：拉取 GHCR 预构建镜像并核对 revision 标签后切换（推荐，免服务器编译防 OOM）
+#   build：仅限 ARM64 或离线自建等必须本机编译的场景，须同时显式设置 ALLOW_SOURCE_BUILD=true
+UPGRADE_MODE=image
+ALLOW_SOURCE_BUILD=false
+IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub
+PULL_TIMEOUT=300
+
 # 秒，需 GNU timeout 与 flock
 GIT_TIMEOUT=30
 BUILD_TIMEOUT=1800
 SWITCH_TIMEOUT=120
 HEARTBEAT=20
 HEALTH_TRIES=60
+
+# 本机编译兜底限流与内存预检（仅 UPGRADE_MODE=build 且 ALLOW_SOURCE_BUILD=true 时生效）：
+# 启动编译前检测可用内存，低于 MIN_BUILD_MEM_MB 直接报错中止，绝不硬编触发 SIGKILL/OOM。
+CARGO_BUILD_JOBS=1
+CARGO_CODEGEN_UNITS=1
+MIN_BUILD_MEM_MB=2048
 # 同一 BuildKit builder 已缓存全部依赖时可改为 true
 CARGO_NET_OFFLINE=false
 CARGO_HTTP_TIMEOUT=30
 CARGO_NET_RETRY=3
-# 可选，取消下一行注释前确认对应提交已发布。仅拉镜像，不回退到编译。
-# IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub
-PULL_TIMEOUT=300

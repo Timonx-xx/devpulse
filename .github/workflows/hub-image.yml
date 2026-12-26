@@ -32,7 +32,10 @@ jobs:
           git checkout --detach "$REVISION"
           image="ghcr.io/${GITHUB_REPOSITORY,,}-hub:sha-$REVISION"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --provenance=false --build-arg DEVPULSE_BUILD_COMMIT="$REVISION" \
+          docker build --provenance=false \
+            --build-arg DEVPULSE_BUILD_COMMIT="$REVISION" \
+            --build-arg CARGO_BUILD_JOBS=4 \
+            --build-arg CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$REVISION" -t "$image" .
       - name: Check live commit on a disposable volume

@@ -10,6 +10,8 @@ services:
         CARGO_HTTP_TIMEOUT: "${CARGO_HTTP_TIMEOUT:-30}"
         CARGO_NET_RETRY: "${CARGO_NET_RETRY:-3}"
         CARGO_NET_OFFLINE: "${CARGO_NET_OFFLINE:-false}"
+        CARGO_BUILD_JOBS: "${CARGO_BUILD_JOBS:-1}"
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "${CARGO_CODEGEN_UNITS:-1}"
     container_name: devpulse-hub
     restart: unless-stopped
     ports:

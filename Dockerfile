@@ -13,10 +13,15 @@ COPY apps/desktop/src-tauri/Cargo.toml apps/desktop/src-tauri/build.rs ./apps/de
 COPY apps/desktop/src-tauri/src ./apps/desktop/src-tauri/src
 
 # 同一 BuildKit builder 跨源码版本复用索引及包。离线模式缺包即失败。
+# 兜底本机编译默认单并发（jobs=1, codegen-units=1）防小内存服务器 OOM/SIGKILL；CI 镜像构建可按需调高。
 ARG CARGO_HTTP_TIMEOUT=30
 ARG CARGO_NET_RETRY=3
 ARG CARGO_NET_OFFLINE=false
-ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
+ARG CARGO_BUILD_JOBS=1
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse \
+    CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}
 # 写入 /api/health 的 commit，用来核对正在运行的程序；放在构建前一行，提交变化时必定重新编译
 ARG DEVPULSE_BUILD_COMMIT=
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
