@@ -25,7 +25,7 @@ use devpulse_feishu::register::{
     poll_registration_once,
 };
 use devpulse_feishu::ws::{BoxFuture, EventHandler, InboundCardAction, InboundEvent, InboundMessage, run_long_connection};
-use devpulse_feishu::{BotStatusSnapshot, Brand, ChatKind, ChatPlace};
+use devpulse_feishu::{BotConnectionStage, BotConnectionState, BotStatusSnapshot, Brand, ChatKind, ChatPlace};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -122,29 +122,47 @@ impl HubFeishuBot {
             g.api = None;
         }
 
-        let (ws_enabled, app_id, app_secret, brand) = {
+        let (ws_enabled, app_id, secret_state, brand) = {
             let db = hub.db();
             let closed: bool = db
                 .query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))
                 .unwrap_or(false);
             let frozen = crate::migration::is_write_frozen(&db);
             if closed || frozen {
-                let (_tx, rx) = watch::channel(BotStatusSnapshot::default());
+                let reason = if closed {
+                    "团队中心已关闭，飞书长连接已停止"
+                } else {
+                    "团队中心已只读冻结迁移，飞书长连接已停止"
+                };
+                let (_tx, rx) = watch::channel(BotStatusSnapshot {
+                    state: BotConnectionState::Disconnected,
+                    reason: Some(reason.into()),
+                    ..Default::default()
+                });
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).status_rx = rx;
                 return;
             }
             let Ok(stored) = load_stored_config(&db) else {
                 return;
             };
-            let secret = stored
-                .app_secret_enc
-                .as_deref()
-                .and_then(|enc| hub.cipher.decrypt(AAD_APP_SECRET, enc).ok());
-            (stored.ws_enabled, stored.app_id, secret, Brand::parse(&stored.brand))
+            let secret_state = match stored.app_secret_enc.as_deref() {
+                None => Err(("SECRET_MISSING", "尚未配置飞书 App Secret，请在高级设置中填写 App Secret 并保存")),
+                Some(enc) => match hub.cipher.decrypt(AAD_APP_SECRET, enc) {
+                    Ok(s) if !s.trim().is_empty() => Ok(s),
+                    Ok(_) => Err(("SECRET_MISSING", "飞书 App Secret 为空，请在高级设置中重新填写并保存")),
+                    Err(_) => Err((
+                        "SECRET_DECRYPT_FAILED",
+                        "无法解密已保存的飞书 App Secret（可能更换了服务器密钥），请在高级设置中重新填写 App Secret 并保存",
+                    )),
+                },
+            };
+            (stored.ws_enabled, stored.app_id, secret_state, Brand::parse(&stored.brand))
         };
 
-        if !ws_enabled || app_id.trim().is_empty() || app_secret.as_deref().is_none_or(str::is_empty) {
+        // 明确区分「未启动」（未开启开关或未绑定 App ID）与「连接失败」（已开启但凭据缺失/解密失败）
+        if !ws_enabled || app_id.trim().is_empty() {
             let (_tx, rx) = watch::channel(BotStatusSnapshot {
+                state: BotConnectionState::Disconnected,
                 brand,
                 ..Default::default()
             });
@@ -152,16 +170,41 @@ impl HubFeishuBot {
             return;
         }
 
+        let app_secret = match secret_state {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                let at = now_ms();
+                eprintln!("[feishu-ws] 启动中心长连接失败（brand={}, code={code}, reason={msg}）", brand.as_str());
+                let (_tx, rx) = watch::channel(BotStatusSnapshot {
+                    state: BotConnectionState::Failed,
+                    stage: None,
+                    reason: Some(msg.into()),
+                    last_attempt_at: Some(at),
+                    last_error: Some(msg.into()),
+                    last_error_code: Some(code.into()),
+                    next_retry_at: None,
+                    brand,
+                    ..Default::default()
+                });
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).status_rx = rx;
+                return;
+            }
+        };
+
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
 
-        let api = FeishuBotApi::new(app_id, app_secret.unwrap_or_default(), brand);
+        let api = FeishuBotApi::new(app_id, app_secret, brand);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (status_tx, status_rx) = watch::channel(BotStatusSnapshot {
+        let initial_snap = BotStatusSnapshot {
+            state: BotConnectionState::Connecting,
+            stage: Some(BotConnectionStage::FetchToken),
             brand,
+            last_attempt_at: Some(now_ms()),
             ..Default::default()
-        });
+        };
+        let (status_tx, status_rx) = watch::channel(initial_snap);
         {
             let stx = status_tx.clone();
             api.set_send_error_callback(move |err| {
@@ -280,8 +323,13 @@ pub async fn status(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
             }))
         })?
         .collect::<Result<_, _>>()?;
+    let bot_status = hub.bot.status();
     Ok(Json(json!({
-        "status": hub.bot.status(),
+        "status": bot_status,
+        "last_attempt_at": bot_status.last_attempt_at,
+        "last_error": bot_status.last_error,
+        "last_error_code": bot_status.last_error_code,
+        "next_retry_at": bot_status.next_retry_at,
         "ws_enabled": stored.ws_enabled,
         "brand": stored.brand,
         "capabilities": stored.capabilities(),
@@ -488,13 +536,30 @@ pub async fn qr_register_cancel(State(hub): State<Hub>, headers: HeaderMap) -> A
 }
 
 pub async fn reconnect(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    {
+    let (actor_name, ws_enabled, has_app_id) = {
         let db = hub.db();
         let actor = hub.auth_db(&db, &headers)?;
         require_admin(&actor)?;
+        let stored = load_stored_config(&db)?;
+        (actor.username, stored.ws_enabled, !stored.app_id.trim().is_empty())
+    };
+    if !has_app_id {
+        return Err(bad("尚未配置团队飞书应用，请先扫码创建或填写 App ID 后再重连"));
     }
+    if !ws_enabled {
+        return Err(bad("尚未启用团队飞书长连接，请先打开「启用团队飞书连接」开关后再重连"));
+    }
+    eprintln!("[feishu-ws] 管理员 {actor_name} 手动触发团队飞书长连接重连");
     hub.sync_feishu_ws();
-    Ok(Json(json!({ "ok": true, "status": hub.bot.status() })))
+    let st = hub.bot.status();
+    Ok(Json(json!({
+        "ok": true,
+        "status": st,
+        "last_attempt_at": st.last_attempt_at,
+        "last_error": st.last_error,
+        "last_error_code": st.last_error_code,
+        "next_retry_at": st.next_retry_at,
+    })))
 }
 
 /// 桌面端拉取派发给当前登录成员的待领取飞书任务及已决审批。
@@ -6374,5 +6439,68 @@ mod tests {
 
         srv.abort();
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn hub_feishu_reconnect_separates_stopped_failed_and_connecting_stages() {
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let admin_hdr = {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES ('u_adm','admin','管理员','h','admin',1)",
+                [],
+            )
+            .unwrap();
+            let tok = hub.issue_token(&db, "u_adm", None).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            h
+        };
+
+        // 1. 未开启长连接 -> 状态为 disconnected（未启动），无 last_error，手动重连给出明确提示
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT OR REPLACE INTO feishu_config(id, app_id, ws_enabled, brand, updated_at) VALUES (1, 'cli_demo', 0, 'feishu', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        hub.sync_feishu_ws();
+        let st_off = hub.bot.status();
+        assert_eq!(st_off.state, BotConnectionState::Disconnected);
+        assert!(st_off.last_error.is_none());
+        let err_off = reconnect(State(hub.clone()), admin_hdr.clone()).await.unwrap_err();
+        assert_eq!(err_off.0, StatusCode::BAD_REQUEST);
+        assert!(err_off.1.contains("尚未启用"));
+
+        // 2. 开启长连接但缺少 App Secret -> 状态为 failed（不是未启动！），带错误码与最近尝试时间
+        {
+            let db = hub.db();
+            db.execute("UPDATE feishu_config SET ws_enabled = 1 WHERE id = 1", []).unwrap();
+        }
+        let Json(rec_missing) = reconnect(State(hub.clone()), admin_hdr.clone()).await.unwrap();
+        assert_eq!(rec_missing["status"]["state"], json!("failed"));
+        assert_eq!(rec_missing["status"]["last_error_code"], json!("SECRET_MISSING"));
+        assert!(rec_missing["last_attempt_at"].as_i64().is_some());
+        assert!(rec_missing["last_error"].as_str().unwrap().contains("App Secret"));
+
+        // 3. 写入合法密文 App Secret 后点重连 -> 立即返回 connecting + stage=fetch_token + last_attempt_at（绝不返回未启动）
+        {
+            let enc = hub.cipher.encrypt(AAD_APP_SECRET, "sec_demo_value").unwrap();
+            let db = hub.db();
+            db.execute("UPDATE feishu_config SET app_secret_enc = ?1 WHERE id = 1", [&enc]).unwrap();
+        }
+        let Json(rec_ok) = reconnect(State(hub.clone()), admin_hdr.clone()).await.unwrap();
+        assert_eq!(rec_ok["status"]["state"], json!("connecting"));
+        assert_eq!(rec_ok["status"]["stage"], json!("fetch_token"));
+        assert!(rec_ok["last_attempt_at"].as_i64().is_some());
+
+        // 4. GET /api/feishu/bot/status 返回带 last_attempt_at 的状态快照
+        let Json(st_resp) = status(State(hub.clone()), admin_hdr).await.unwrap();
+        assert!(st_resp["last_attempt_at"].as_i64().is_some());
+        assert_ne!(st_resp["status"]["state"], json!("disconnected"));
+
+        hub.bot.shutdown();
     }
 }

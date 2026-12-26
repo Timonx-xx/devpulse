@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use crate::api::{FeishuApiError, FeishuBotApi, WsClientConfig};
 use crate::card::{card_callback_response, parse_button_callback_value};
 use crate::proto::{PbFrame, decode_frame, encode_frame};
-use crate::{BotConnectionState, BotStatusSnapshot, ChatKind, ChatPlace, now_ms};
+use crate::{BotConnectionStage, BotConnectionState, BotStatusSnapshot, ChatKind, ChatPlace, now_ms};
 
 /// 入站 `@提及` 信息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +124,124 @@ impl Timing {
     }
 }
 
+/// 从原始错误串中提取飞书业务码或 HTTP 状态码（仅数字/短标识，绝不含密钥）。
+fn extract_numeric_code(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    for prefix in ["code ", "code=", "code:", "http "] {
+        if let Some(pos) = lower.find(prefix) {
+            let rest = &raw[pos + prefix.len()..];
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if !digits.is_empty() && digits != "-" {
+                return Some(if prefix.starts_with("http") {
+                    format!("HTTP_{digits}")
+                } else {
+                    digits
+                });
+            }
+        }
+    }
+    None
+}
+
+/// 剥离日志或报错中的 URL 查询参数（防 WSS ticket / token 泄漏）。
+fn strip_url_queries(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find("://") {
+        let end = rest[idx..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '）' | ',' | ';'))
+            .map(|rel| idx + rel)
+            .unwrap_or(rest.len());
+        let url_part = &rest[..end];
+        if let Some(q) = url_part.find('?') {
+            out.push_str(&url_part[..q]);
+            out.push_str("?***");
+        } else {
+            out.push_str(url_part);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 将底层长连接/接口错误映射为 `(错误码, 人话原因)`；严禁输出任何密钥或令牌。
+pub fn classify_ws_error(err: &FeishuApiError) -> (String, String) {
+    match err {
+        FeishuApiError::Unauthorized(raw) => {
+            let code = extract_numeric_code(raw).unwrap_or_else(|| "AUTH_INVALID".into());
+            (
+                code,
+                "应用凭据（App ID / App Secret）无效或已失效，请在飞书开放平台核对凭据后重新保存".into(),
+            )
+        }
+        FeishuApiError::NotReady(raw) => {
+            let code = extract_numeric_code(raw).unwrap_or_else(|| "NOT_READY".into());
+            (
+                code,
+                "飞书尚未开启长连接或应用版本未发布，请前往开放平台开启「使用长连接接收事件」、检查可用范围并发布版本".into(),
+            )
+        }
+        FeishuApiError::RateLimited(d) => (
+            "HTTP_429".into(),
+            format!("触发飞书接口限流，将在约 {} 秒后自动重试", d.as_secs().max(1)),
+        ),
+        FeishuApiError::NotAllowed(raw) => {
+            let code = extract_numeric_code(raw).unwrap_or_else(|| "FORBIDDEN".into());
+            (
+                code,
+                "应用权限不足或可用范围受限，请前往飞书开放平台核对权限与可用范围并发布版本".into(),
+            )
+        }
+        FeishuApiError::Other(raw) => {
+            let clean = strip_url_queries(raw);
+            let low = clean.to_ascii_lowercase();
+            if low.contains("first_frame_timeout") || clean.contains("等待飞书首帧确认超时") {
+                return (
+                    "FIRST_FRAME_TIMEOUT".into(),
+                    "长连接已握手但等待飞书首帧确认超时，请检查服务器出网链路或稍后重试".into(),
+                );
+            }
+            if low.contains("timed out") || low.contains("timeout") || clean.contains("超时") {
+                return (
+                    "TIMEOUT".into(),
+                    "连接飞书服务器超时，请检查 Hub 服务器出网、防火墙或代理设置".into(),
+                );
+            }
+            if low.contains("dns") || low.contains("failed to lookup") || low.contains("name or service") {
+                return (
+                    "DNS_ERROR".into(),
+                    "无法解析飞书服务器域名，请检查 Hub 服务器 DNS 配置".into(),
+                );
+            }
+            if low.contains("tls") || low.contains("certificate") || low.contains("ssl") {
+                return (
+                    "TLS_ERROR".into(),
+                    "飞书 TLS/证书校验失败，请检查服务器系统时间与根证书配置".into(),
+                );
+            }
+            if low.contains("connection refused") || low.contains("connection reset") || low.contains("broken pipe") {
+                return (
+                    "NET_CONN".into(),
+                    "无法连接到飞书长连接网关，连接被拒绝或中断，请检查服务器出网连通性".into(),
+                );
+            }
+            let code = extract_numeric_code(&clean).unwrap_or_else(|| {
+                if clean.contains("WebSocket") || clean.contains("长连接") {
+                    "WS_ERROR".into()
+                } else {
+                    "CONNECT_FAILED".into()
+                }
+            });
+            (code, clean)
+        }
+    }
+}
+
 /// 启动并维护飞书 WebSocket 长连接直至收到 `shutdown_rx` 信号或鉴权永久失效。
 pub async fn run_long_connection(
     api: FeishuBotApi,
@@ -133,21 +251,36 @@ pub async fn run_long_connection(
 ) {
     let timing = Arc::new(Mutex::new(Timing::default()));
     let mut fails: u32 = 0;
+    let mut attempt_no: u64 = 0;
 
     let update_status = |f: &dyn Fn(&mut BotStatusSnapshot)| {
         status_tx.send_modify(|s| f(s));
     };
 
-    update_status(&|s| {
-        s.brand = api.brand();
-        s.state = BotConnectionState::Connecting;
-        s.reason = None;
-    });
-
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
+        attempt_no = attempt_no.saturating_add(1);
+        let attempt_at = now_ms();
+        let is_reconnecting = fails > 0 || status_tx.borrow().connected_at.is_some();
+        update_status(&|s| {
+            s.brand = api.brand();
+            s.state = if is_reconnecting {
+                BotConnectionState::Reconnecting
+            } else {
+                BotConnectionState::Connecting
+            };
+            s.stage = Some(BotConnectionStage::FetchToken);
+            s.last_attempt_at = Some(attempt_at);
+            s.next_retry_at = None;
+            s.reason = None;
+        });
+        eprintln!(
+            "[feishu-ws] 开始第 {attempt_no} 次连接尝试（brand={}, stage=fetch_token）",
+            api.brand().as_str()
+        );
+
         let res = connect_once(&api, &handler, &timing, &status_tx, &mut shutdown_rx, &mut fails).await;
         if *shutdown_rx.borrow() {
             break;
@@ -157,44 +290,72 @@ pub async fn run_long_connection(
                 // 正常关闭
                 break;
             }
-            Err(FeishuApiError::Unauthorized(reason)) => {
+            Err(err @ FeishuApiError::Unauthorized(_)) => {
+                let (code, human) = classify_ws_error(&err);
+                eprintln!(
+                    "[feishu-ws] 第 {attempt_no} 次连接失败（brand={}, state=unauthorized, code={code}, 自动重试=已停止, reason={human}）",
+                    api.brand().as_str()
+                );
                 update_status(&|s| {
                     s.state = BotConnectionState::Unauthorized;
-                    s.reason = Some(reason.clone());
+                    s.stage = None;
+                    s.reason = Some(human.clone());
+                    s.last_error = Some(human.clone());
+                    s.last_error_code = Some(code.clone());
+                    s.next_retry_at = None;
                 });
                 return;
             }
-            Err(FeishuApiError::NotReady(reason)) => {
+            Err(err @ FeishuApiError::NotReady(_)) => {
+                let (code, human) = classify_ws_error(&err);
+                let delay = Duration::from_secs(60);
+                let retry_at = now_ms() + delay.as_millis() as i64;
+                eprintln!(
+                    "[feishu-ws] 第 {attempt_no} 次连接未就绪（brand={}, state=not_ready, code={code}, 下次自动重试={}s, reason={human}）",
+                    api.brand().as_str(),
+                    delay.as_secs()
+                );
                 update_status(&|s| {
                     s.state = BotConnectionState::NotReady;
-                    s.reason = Some(reason.clone());
+                    s.stage = None;
+                    s.reason = Some(human.clone());
+                    s.last_error = Some(human.clone());
+                    s.last_error_code = Some(code.clone());
+                    s.next_retry_at = Some(retry_at);
                 });
-                if !sleep_or_shutdown(&mut shutdown_rx, Duration::from_secs(60)).await {
+                fails = fails.saturating_add(1);
+                if !sleep_or_shutdown(&mut shutdown_rx, delay).await {
                     break;
                 }
             }
             Err(err) => {
-                let reason = err.to_string();
-                update_status(&|s| {
-                    s.state = if s.connected_at.is_some() {
-                        BotConnectionState::Reconnecting
-                    } else {
-                        BotConnectionState::Failed
-                    };
-                    s.reason = Some(reason.clone());
-                    s.reconnects = s.reconnects.saturating_add(1);
-                });
+                let (code, human) = classify_ws_error(&err);
                 let delay = {
                     let t = timing.lock().unwrap_or_else(|e| e.into_inner());
                     if fails == 0 {
                         let max_ms = t.reconnect_nonce.min(Duration::from_secs(5)).as_millis() as u64;
                         let jitter = rand_u64() % (max_ms.max(1));
-                        Duration::from_millis(jitter.max(300))
+                        Duration::from_millis(jitter.max(1_000))
                     } else {
                         let exp = Duration::from_secs(1u64 << fails.min(7));
                         exp.min(t.reconnect_interval.max(Duration::from_secs(2)))
                     }
                 };
+                let retry_at = now_ms() + delay.as_millis() as i64;
+                eprintln!(
+                    "[feishu-ws] 第 {attempt_no} 次连接失败（brand={}, state=failed, code={code}, 下次自动重试={}s, reason={human}）",
+                    api.brand().as_str(),
+                    delay.as_secs().max(1)
+                );
+                update_status(&|s| {
+                    s.state = BotConnectionState::Failed;
+                    s.stage = None;
+                    s.reason = Some(human.clone());
+                    s.last_error = Some(human.clone());
+                    s.last_error_code = Some(code.clone());
+                    s.next_retry_at = Some(retry_at);
+                    s.reconnects = s.reconnects.saturating_add(1);
+                });
                 fails = fails.saturating_add(1);
                 if !sleep_or_shutdown(&mut shutdown_rx, delay).await {
                     break;
@@ -203,9 +364,12 @@ pub async fn run_long_connection(
         }
     }
 
+    eprintln!("[feishu-ws] 长连接已停止（brand={}）", api.brand().as_str());
     update_status(&|s| {
         s.state = BotConnectionState::Disconnected;
+        s.stage = None;
         s.reason = None;
+        s.next_retry_at = None;
     });
 }
 
@@ -217,7 +381,16 @@ async fn connect_once(
     shutdown_rx: &mut watch::Receiver<bool>,
     fails: &mut u32,
 ) -> Result<(), FeishuApiError> {
+    // 阶段 1：取令牌并校验机器人身份
+    status_tx.send_modify(|s| {
+        s.stage = Some(BotConnectionStage::FetchToken);
+    });
     let bot = api.bot_info().await?;
+
+    // 阶段 2：申请长连接地址并建立 WebSocket 握手
+    status_tx.send_modify(|s| {
+        s.stage = Some(BotConnectionStage::DialWs);
+    });
     let ep = api.ws_endpoint().await?;
     {
         timing.lock().unwrap_or_else(|e| e.into_inner()).apply(&ep.client_config);
@@ -231,23 +404,17 @@ async fn connect_once(
     .map_err(|_| FeishuApiError::Other("连接飞书长连接超时".into()))?
     .map_err(|e| FeishuApiError::Other(format!("建立飞书 WebSocket 失败：{e}")))?;
 
-    *fails = 0;
-    status_tx.send_modify(|s| {
-        s.state = BotConnectionState::Connected;
-        s.reason = None;
-        s.brand = api.brand();
-        s.bot_open_id = Some(bot.open_id.clone());
-        s.bot_name = Some(bot.app_name.clone());
-        s.connected_at = Some(now_ms());
-    });
-    handler.on_connected(&bot.open_id, &bot.app_name).await;
-
     let (mut sink, mut stream) = ws_stream.split();
-    let mut parts: HashMap<String, Vec<Option<Vec<u8>>>> = HashMap::new();
-    let mut next_ping = Instant::now() + timing.lock().unwrap_or_else(|e| e.into_inner()).ping;
 
+    // 阶段 3：等待首帧（优先接收服务端已推首帧；若 150ms 无入站帧则主动发 ping 并等待首帧/pong 确认）
+    status_tx.send_modify(|s| {
+        s.stage = Some(BotConnectionStage::WaitFirstFrame);
+    });
+    let mut initial_msg: Option<WsMessage> = None;
+    let mut ping_sent = false;
+    let first_frame_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let probe_ping_at = tokio::time::Instant::now() + Duration::from_millis(150);
     loop {
-        let ping_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(next_ping));
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -255,20 +422,107 @@ async fn connect_once(
                     return Ok(());
                 }
             }
-            _ = ping_sleep => {
+            _ = tokio::time::sleep_until(probe_ping_at), if !ping_sent => {
+                ping_sent = true;
                 let ping_bytes = encode_frame(&PbFrame::ping(ep.service_id));
                 sink.send(WsMessage::Binary(ping_bytes.into()))
                     .await
-                    .map_err(|e| FeishuApiError::Other(format!("发送长连接心跳失败：{e}")))?;
-                let every = timing.lock().unwrap_or_else(|e| e.into_inner()).ping;
-                next_ping = Instant::now() + every;
+                    .map_err(|e| FeishuApiError::Other(format!("发送首帧心跳探测失败：{e}")))?;
+            }
+            _ = tokio::time::sleep_until(first_frame_deadline) => {
+                let _ = sink.close().await;
+                return Err(FeishuApiError::Other("等待飞书首帧确认超时（FIRST_FRAME_TIMEOUT）".into()));
             }
             maybe_msg = stream.next() => {
                 let Some(msg_res) = maybe_msg else {
-                    return Err(FeishuApiError::Other("飞书长连接已断开".into()));
+                    return Err(FeishuApiError::Other("飞书长连接在首帧确认前已断开".into()));
                 };
-                let msg = msg_res.map_err(|e| FeishuApiError::Other(format!("读取长连接帧失败：{e}")))?;
+                let msg = msg_res.map_err(|e| FeishuApiError::Other(format!("等待首帧时读取失败：{e}")))?;
                 match msg {
+                    WsMessage::Close(_) => {
+                        return Err(FeishuApiError::Other("服务端在首帧确认前关闭了长连接".into()));
+                    }
+                    WsMessage::Ping(p) => {
+                        let _ = sink.send(WsMessage::Pong(p)).await;
+                        break;
+                    }
+                    WsMessage::Pong(_) => {
+                        break;
+                    }
+                    WsMessage::Binary(data) => {
+                        if let Ok(frame) = decode_frame(&data) {
+                            if frame.method == 0 {
+                                if frame.header("type") == Some("pong") && !frame.payload.is_empty()
+                                    && let Ok(cfg) = serde_json::from_slice::<WsClientConfig>(&frame.payload)
+                                {
+                                    timing.lock().unwrap_or_else(|e| e.into_inner()).apply(&cfg);
+                                }
+                                break;
+                            }
+                            initial_msg = Some(WsMessage::Binary(data));
+                            break;
+                        }
+                    }
+                    WsMessage::Text(_) | WsMessage::Frame(_) => {}
+                }
+            }
+        }
+    }
+
+    *fails = 0;
+    let connected_at = now_ms();
+    status_tx.send_modify(|s| {
+        s.state = BotConnectionState::Connected;
+        s.stage = None;
+        s.reason = None;
+        s.last_error = None;
+        s.last_error_code = None;
+        s.next_retry_at = None;
+        s.brand = api.brand();
+        s.bot_open_id = Some(bot.open_id.clone());
+        s.bot_name = Some(bot.app_name.clone());
+        s.connected_at = Some(connected_at);
+    });
+    eprintln!(
+        "[feishu-ws] 飞书长连接已就绪（brand={}, bot={}）",
+        api.brand().as_str(),
+        bot.app_name
+    );
+    handler.on_connected(&bot.open_id, &bot.app_name).await;
+
+    let mut parts: HashMap<String, Vec<Option<Vec<u8>>>> = HashMap::new();
+    let mut next_ping = Instant::now() + timing.lock().unwrap_or_else(|e| e.into_inner()).ping;
+
+    loop {
+        let incoming = if let Some(m) = initial_msg.take() {
+            Some(Ok(m))
+        } else {
+            let ping_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(next_ping));
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        let _ = sink.close().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                _ = ping_sleep => {
+                    let ping_bytes = encode_frame(&PbFrame::ping(ep.service_id));
+                    sink.send(WsMessage::Binary(ping_bytes.into()))
+                        .await
+                        .map_err(|e| FeishuApiError::Other(format!("发送长连接心跳失败：{e}")))?;
+                    let every = timing.lock().unwrap_or_else(|e| e.into_inner()).ping;
+                    next_ping = Instant::now() + every;
+                    continue;
+                }
+                maybe_msg = stream.next() => maybe_msg,
+            }
+        };
+        let Some(msg_res) = incoming else {
+            return Err(FeishuApiError::Other("飞书长连接已断开".into()));
+        };
+        let msg = msg_res.map_err(|e| FeishuApiError::Other(format!("读取长连接帧失败：{e}")))?;
+        match msg {
                     WsMessage::Binary(data) => {
                         let Ok(mut frame) = decode_frame(&data) else {
                             continue;
@@ -367,8 +621,6 @@ async fn connect_once(
                     }
                     _ => {}
                 }
-            }
-        }
     }
 }
 
@@ -1020,5 +1272,122 @@ mod tests {
         assert_eq!(data_json["toast"]["type"], "error");
         assert!(data_json["toast"]["content"].as_str().unwrap().contains("卡片回调解析失败"));
         assert!(ws_api.last_send_error().is_some());
+    }
+
+    #[tokio::test]
+    async fn ws_first_frame_ping_pong_and_failure_report_code_attempt_and_retry_countdown() {
+        // 1. 错误分类提取错误码并脱敏 URL 查询参数（不泄密钥/ticket）
+        let (code_u, reason_u) = classify_ws_error(&FeishuApiError::Unauthorized("code 99991663: bad secret".into()));
+        assert_eq!(code_u, "99991663");
+        assert!(reason_u.contains("凭据"));
+        let (code_nr, reason_nr) = classify_ws_error(&FeishuApiError::NotReady("code 1000040343 not enabled".into()));
+        assert_eq!(code_nr, "1000040343");
+        assert!(reason_nr.contains("开启长连接"));
+        let (_, reason_q) = classify_ws_error(&FeishuApiError::Other(
+            "建立飞书 WebSocket 失败：wss://msg.feishu.cn/ws?ticket=SECRET_TICKET_123".into(),
+        ));
+        assert!(!reason_q.contains("SECRET_TICKET_123"));
+
+        // 2. 空闲服务端：客户端在 150ms 后发 ping，服务端回 pong 确认首帧 -> 状态转为 Connected 且清空错误
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_task = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(WsMessage::Binary(b))) = ws.next().await {
+                let ping = decode_frame(&b).unwrap();
+                assert_eq!(ping.method, 0);
+                assert_eq!(ping.header("type"), Some("ping"));
+                let pong = PbFrame {
+                    seq: ping.seq,
+                    log_id: ping.log_id,
+                    service: ping.service,
+                    method: 0,
+                    headers: vec![("type".into(), "pong".into())],
+                    payload: br#"{"PingInterval":60}"#.to_vec(),
+                    ..Default::default()
+                };
+                ws.send(WsMessage::Binary(encode_frame(&pong).into())).await.unwrap();
+                // 保持连接直到客户端主动关闭
+                let _ = ws.next().await;
+            }
+        });
+
+        let ws_url = format!("ws://{ws_addr}/ws?service_id=9");
+        let http_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code": 0, "tenant_access_token": "tok_ok", "expire": 7200})) }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|| async { Json(json!({"code": 0, "bot": {"open_id": "ou_ping", "app_name": "PingBot"}})) }),
+            )
+            .route(
+                "/callback/ws/endpoint",
+                post(move || {
+                    let ws_url = ws_url.clone();
+                    async move { Json(json!({"code": 0, "data": {"URL": ws_url}})) }
+                }),
+            );
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_srv = tokio::spawn(async move { axum::serve(http_listener, http_app).await.unwrap() });
+
+        let api_ok = FeishuBotApi::with_base("cli_ping", "sec_ping", Brand::Feishu, format!("http://{http_addr}"));
+        let handler = Arc::new(CaptureHandler { events: Arc::new(Mutex::new(Vec::new())) });
+        let (status_tx, mut status_rx) = watch::channel(BotStatusSnapshot::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runner = tokio::spawn(run_long_connection(api_ok, handler.clone(), status_tx, shutdown_rx));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if status_rx.borrow().state == BotConnectionState::Connected {
+                    break;
+                }
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("首帧 pong 确认后应进入 Connected");
+
+        let snap = status_rx.borrow().clone();
+        assert_eq!(snap.state, BotConnectionState::Connected);
+        assert_eq!(snap.stage, None);
+        assert!(snap.connected_at.is_some());
+        assert!(snap.last_attempt_at.is_some());
+        assert!(snap.last_error.is_none());
+        assert!(snap.next_retry_at.is_none());
+
+        let _ = shutdown_tx.send(true);
+        let _ = runner.await;
+        let _ = ws_task.await;
+        http_srv.abort();
+        let _ = http_srv.await;
+
+        // 3. 连接失败：进入 Failed（非 Disconnected），带人话原因、错误码、最近尝试时间与下次重试倒计时
+        let api_fail = FeishuBotApi::with_base("cli_fail", "sec_fail", Brand::Feishu, "http://127.0.0.1:1");
+        let (ftx, mut frx) = watch::channel(BotStatusSnapshot::default());
+        let (fshut_tx, fshut_rx) = watch::channel(false);
+        let fail_runner = tokio::spawn(run_long_connection(api_fail, handler, ftx, fshut_rx));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if frx.borrow().state == BotConnectionState::Failed {
+                    break;
+                }
+                frx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("连接失败后应进入 Failed 状态");
+        let fsnap = frx.borrow().clone();
+        assert_eq!(fsnap.state, BotConnectionState::Failed);
+        assert_eq!(fsnap.stage, None);
+        assert!(fsnap.last_attempt_at.is_some());
+        assert!(fsnap.last_error.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(fsnap.last_error_code.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(fsnap.next_retry_at.unwrap() > fsnap.last_attempt_at.unwrap());
+        let _ = fshut_tx.send(true);
+        let _ = fail_runner.await;
     }
 }

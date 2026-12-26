@@ -70,15 +70,52 @@ pub enum BotConnectionState {
     Failed,
 }
 
+/// 飞书长连接建连阶段（用于「连接中」过程可见：取令牌 / 建长连接 / 等首帧）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotConnectionStage {
+    /// 获取租户令牌并校验机器人身份。
+    FetchToken,
+    /// 申请长连接地址并建立 WebSocket 握手。
+    DialWs,
+    /// 等待飞书首帧/心跳确认长连接可用。
+    WaitFirstFrame,
+}
+
+impl BotConnectionStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FetchToken => "fetch_token",
+            Self::DialWs => "dial_ws",
+            Self::WaitFirstFrame => "wait_first_frame",
+        }
+    }
+}
+
 /// 面向 UI / Hub API 的飞书长连接实时快照。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct BotStatusSnapshot {
     pub state: BotConnectionState,
     pub reason: Option<String>,
+    /// 连接中/重连中当前阶段：`fetch_token` | `dial_ws` | `wait_first_frame`。
+    #[serde(default)]
+    pub stage: Option<BotConnectionStage>,
     pub brand: Brand,
     pub bot_open_id: Option<String>,
     pub bot_name: Option<String>,
     pub connected_at: Option<i64>,
+    /// 最近一次发起连接尝试的时间（毫秒 Unix 时间戳）。
+    #[serde(default)]
+    pub last_attempt_at: Option<i64>,
+    /// 最近一次连接失败的人话原因（连接成功后自动清空；未启动态不为失败）。
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// 最近一次连接失败的错误码（飞书业务码 / HTTP 状态码 / 网络错误码，不含密钥）。
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    /// 下次自动重试的时间点（毫秒 Unix 时间戳，前端据此显示倒计时）。
+    #[serde(default)]
+    pub next_retry_at: Option<i64>,
     pub last_event_at: Option<i64>,
     pub events_received: u64,
     pub reconnects: u64,
