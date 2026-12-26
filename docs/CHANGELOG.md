@@ -1,5 +1,16 @@
 # 变更记录
 
+## 全量 Agent 接入排查修复：全驱动代理/PATH 热刷新、登录态纠偏与 ACP 模型/模式热切（Hub 同步：无需升级 Hub，纯桌面端修复，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端与 Runner 层 Agent 接入修复，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），无需升级 Hub。完整逐 Agent 接入排查矩阵与真机验证清单见 [agent-integration-matrix.md](agent-integration-matrix.md)。
+- **全驱动代理继承、回环 `NO_PROXY` 与可刷新 PATH 扫描**：`devpulse-runner::env` 将 `TOOL_PATH` 升级为可热刷新快照，补充 Unix 登录 Shell 代理与证书环境变量继承，并把 `resolve_proxy_env_overrides` + 强制本机回环 `NO_PROXY` 统一推广至 Codex (`appserver`/`codex`)、Claude/Grok (`stream_cli`/`run_short_cli`) 与知识库问答 (`kb_qa`) 全部驱动；Windows 补全 CodeBuddy/WorkBuddy/Claude/nvm/fnm 安装目录与 Codex `.cmd`/`.bat` 垫片兜底；修复 `discovery_cache` 永久负缓存未找到 CLI 的问题（强刷同步刷新 PATH 快照）。
+- **Claude / Grok / 自定义 Codex 登录态与模型列表修复**：
+  - **Claude Code**：正确解析 `claude auth status` 新版 JSON（修复原代码展示 `"{"`、未判 `loggedIn=false`、超时伪造就绪与潜在邮箱/orgId 泄露），并将 `sonnet`/`opus`/`haiku` 官方别名置顶且只读合入 `~/.claude/settings.json` 中的默认模型；
+  - **Grok**：修复未登录时 `grok whoami` 返回退出码 0 + `"Not logged in"` 误报已登录及明文露出邮箱的问题，过滤未登录 `grok models` 返回的 `default` 占位模型；
+  - **Codex 自定义路径**：补齐 `account/read` 登录态校验；
+  - **Gemini & Cursor**：`gemini` 默认参数升级为 `--acp` 并在 `AcpClient` 内置 `--acp` ↔ `--experimental-acp` 未知参数双向自动回退；`cursor` 增补 `agent` 二进制别名。
+- **ACP 模型/模式热切、双驱动配置与 Windows 一键安装修复**：修复 Antigravity (`agy`) 同时返回 `models.availableModels` 与 `configOptions` 导致选模型静默失效的问题（按模型来源对齐 `session/set_model` / `session/set_config_option` 并互为兜底）；支持 OpenCode / Antigravity 等 ACP 服务端按只读/执行阶段自动热切 `plan`/`build`/`accept-edits`/`auto`/`default`；`agent_models` 不再把空列表写入内存死缓存；设置页编辑面板开放原生 / ACP 驱动协议切换；新任务页重新检测同步清理模型缓存；Windows 安装白名单补齐 `claude`/`opencode` 并在 PowerShell 启动前刷新注册表 User+Machine PATH。
+
 ## 三步首次向导、环境自检中心与飞书绑定 5 步流水线（Hub 同步：需同步升级 Hub，Schema 仍为 v9，无需改库）
 
 - **Hub 同步说明（团队版需同步升级 Hub · Schema 仍为 v9 · 协议 1 向下兼容）**：团队版飞书自动体检与双向验证消息回执新增 3 个 Hub 接口：`POST /api/feishu/bot/diagnostics`（自动探测应用凭证、机器人版本发布、可用范围与已入群、以及 `hub_feishu_bindings` 表格/文档协作者权限）、`POST /api/feishu/bot/verify/send`（向当前已绑定成员发送带 5 分钟短令牌确认按钮的验证卡片）与 `GET /api/feishu/bot/verify/status`（查询双向回执状态），并在 Hub 卡片回调 `handle_hub_card_action` 优先处理验证确认并原位更新绿卡及经 SSE 推送 `feishu_verify_confirmed`。**Schema 仍为 v9 无需改库**；团队部署请同步升级并重启 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），未升级旧版 Hub 下桌面端会优雅提示升级而不影响既有派活。单人本地模式无需 Hub。
