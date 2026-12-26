@@ -528,9 +528,100 @@ async fn agents_enable_detected(st: State<'_, AppState>) -> CmdResult<Vec<agents
     st.engine.agents_enable_detected().await.map_err(err)
 }
 
+#[derive(Clone, Serialize)]
+struct AgentProbeStagePayload {
+    probe_id: Option<String>,
+    agent_id: String,
+    current_stage_id: String,
+    current_stage_label: String,
+    status: String,
+    stages: Vec<agents::acp::ProbeStageResult>,
+    elapsed_ms: u64,
+    cold_start_relaxed: bool,
+}
+
+#[derive(Serialize)]
+struct AgentProbeLogView {
+    log_path: String,
+    logs_dir: String,
+    content: String,
+}
+
 #[tauri::command]
-async fn agent_probe(st: State<'_, AppState>, agent_id: String) -> CmdResult<agents::AgentProbe> {
-    st.engine.agent_probe(&agent_id).await.map_err(err)
+async fn agent_probe(
+    app: tauri::AppHandle,
+    st: State<'_, AppState>,
+    agent_id: String,
+    probe_id: Option<String>,
+    relax_timeout: Option<bool>,
+) -> CmdResult<agents::AgentProbe> {
+    let pid = probe_id.clone();
+    st.engine
+        .agent_probe_with_progress(&agent_id, relax_timeout.unwrap_or(false), move |ev| {
+            let _ = app.emit(
+                "dp-agent-probe-stage",
+                AgentProbeStagePayload {
+                    probe_id: pid.clone(),
+                    agent_id: ev.agent_id,
+                    current_stage_id: ev.current_stage_id,
+                    current_stage_label: ev.current_stage_label,
+                    status: ev.status,
+                    stages: ev.stages,
+                    elapsed_ms: ev.elapsed_ms,
+                    cold_start_relaxed: ev.cold_start_relaxed,
+                },
+            );
+        })
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn open_agent_probe_log_dir(st: State<'_, AppState>) -> CmdResult<String> {
+    let dir = agents::probe_logs_dir(&st.engine.data_dir());
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let display = devpulse_runner::storage::display_path(&dir);
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(err)?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.arg(&dir);
+        devpulse_runner::env::quiet_std(&mut cmd);
+        cmd.spawn().map_err(err)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(err)?;
+    }
+    Ok(display)
+}
+
+#[tauri::command]
+async fn read_agent_probe_log(
+    st: State<'_, AppState>,
+    max_bytes: Option<usize>,
+) -> CmdResult<AgentProbeLogView> {
+    let data_dir = st.engine.data_dir();
+    let logs_dir = devpulse_runner::storage::display_path(&agents::probe_logs_dir(&data_dir));
+    let (log_path, content) = tauri::async_runtime::spawn_blocking(move || {
+        agents::read_probe_log_tail(&data_dir, max_bytes.unwrap_or(16 * 1024))
+    })
+    .await
+    .map_err(err)??;
+    Ok(AgentProbeLogView {
+        log_path,
+        logs_dir,
+        content,
+    })
 }
 
 #[tauri::command]
@@ -3602,6 +3693,8 @@ pub fn run() {
             agents_remove,
             agents_enable_detected,
             agent_probe,
+            open_agent_probe_log_dir,
+            read_agent_probe_log,
             agents_check_versions,
             agent_upgrade,
             agent_models,
