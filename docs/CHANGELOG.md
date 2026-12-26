@@ -1,5 +1,16 @@
 # 变更记录
 
+## devpulse：公司 Win 全链路实测 7 项未过问题修复（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 无需停服改库）**：本次修复包含飞书迭代分组自动识别、取消三处同步终态证据、胶囊评论与飞书文档评论双向回写等 Hub 服务端能力升级，**团队部署请同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；数据库 Schema 仍为 v9，无破坏性迁移，旧版桌面端可兼容新版 Hub，升级桌面端后同步获得共享中心免仓库安装、Windows 剪贴板原生复制、文档全文评论 `@` 转任务与代理感知自动更新修复）。
+- **1. 飞书迭代分组为空修复**：`devpulse-feishu::intake_fields` 将 `待排期 / 未排期 / 待规划 / 需求池 / Backlog` 区分识别为版本/迭代列的未排期兜底桶，不再把真实飞书「需求管理」表（如 `迭代版本` 含 `v1.0 / v1.1 / 待排期`）误判为「版本与状态混合语义不明确」；新增 `suggested_default_group`，提单未指明版本号时自动落入 `待排期`（含存量 `Auto` 绑定自动生效），指明 `v1.1` 时精准写入 `v1.1`。
+- **2. 取消三处同步终态证据加固**：修复 `sync_capsule_cancelled_in_tx` 遗漏 `stopping` 态在途派活的问题；扩展多维表取消状态候选词并新增受限单选表降级兜底——若多维表状态列不含「已取消」选项且无备注列，自动在描述列末尾 `[DevPulse:...]` 之前写入 `[已取消 · 操作人]` 终态留痕；同时在 `capsules.source_meta_json` 完整落盘 `last_card_sync`（飞书群卡片终态修订号与结果）与 `last_writeback`（多维表/评论回写明细），确保卡片、胶囊与多维表三处终态均有可审计证据。
+- **3. 共享中心安装失败修复**：免仓库/未绑定本地目录的团队项目安装项目专属规则（`rule`）时，自动转为 DevPulse 会话规则在派活时按项目隔离注入（并附明确提示），不再硬报错阻塞安装；修复 Windows 下 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 误拦 OneDrive/Cloud Files 目录与 `core.autocrlf=true` 导致 `\r\n` 规则标记校验失败；修复 `StoreInstall` 异步加载 Agent 列表时默认目标为空的问题。
+- **4. 飞书文档 `@` 转任务修复**：移除个人飞书评论拉取接口的 `is_whole=false` 限制，恢复全文评论与局部划词评论全量同步；兼容 `person.open_id` / `mention_user.user_id` 等多种飞书评论 `@` 元素格式；在 `NewTaskPage` 完成飞书条目转任务后立即刷新侧栏 `@我` 计数，并在团队已连接但未配个人飞书时于「飞书文档」页提示一键前往「协作胶囊」查看团队同步条目。
+- **5. 评论回写全链路打通**：`devpulse-feishu::api` 新增 `reply_drive_comment` 接口；`POST /api/capsules/{id}/comments` 在桌面端提交回复时自动入队 `bitable_writeback_outbox`（`supplement`），多维表来源胶囊回写描述/备注列（保留 `[DevPulse:...]` 标记），飞书文档评论 `@` 提及来源胶囊（`feishu_mention`）全生命周期（认领/释放/评论/完成/取消）自动回复对应飞书原评论。
+- **6. 诊断复制 Windows WebView2 兜底修复**：桌面端新增原生 Rust 命令 `copy_to_clipboard`（Windows 采用 Win32 `CF_UNICODETEXT` 剪贴板 API 带占用重试，macOS 走 `pbcopy`，Linux 依次兼容 `wl-copy`/`xclip`/`xsel`）；`copyTextToClipboard` 在 Tauri 运行时优先走原生系统剪贴板并保留 Web Clipboard / `execCommand` 兜底，彻底规避异步采集诊断后用户激活态过期导致复制失败的问题。
+- **7. 自动更新提示代理继承与失败退避恢复**：`updater.rs` 每次检查更新动态继承进程环境变量与 Windows/macOS 系统代理（同时作用于 GitHub API 与 `tauri-plugin-updater`）；`autoUpdate.ts` 启动检查失败时改为 `60s → 5m → 15m` 退避重试并在 `online` / 窗口恢复聚焦时立即补检（不再因启动瞬时网络/代理未就绪而静默死等 6 小时），静默发现新版本时同步展示顶部横幅与轻量提示。
+
 ## devpulse：Agent 列表简洁化与二级详情页改版（Hub 同步：无需升级 Hub，纯桌面端界面重构，Schema 仍为 v9）
 
 - **Hub 同步说明**：本次为纯桌面端「设置 → Agent」列表与二级详情页重构，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
