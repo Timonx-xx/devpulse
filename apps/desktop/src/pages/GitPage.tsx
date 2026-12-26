@@ -20,7 +20,7 @@ const SIDE = { min: 180, max: 520, def: 272 };
 /** 与 styles.css 中 --git-side 的百分比上限一致。 */
 const sideLimit = (el: HTMLElement) => el.clientWidth * 0.5;
 const sideNow = (el: HTMLElement) => el.querySelector<HTMLElement>(":scope > .git-side")?.offsetWidth;
-const COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => `var(--g${n})`);
+const COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => `var(--series-${n})`);
 const LANE_W = 15;
 const ROW_H = 34;
 const DAY_H = 30;
@@ -78,7 +78,7 @@ function GraphCell({ row, width, head, merge }: { row: GraphRow; width: number; 
       {row.after.map((h, i) => h && (!row.parentLanes.includes(i) || (i !== row.lane && row.before[i] === h)) ? <path key={"a" + i} d={`M${x(i)} ${mid}V${ROW_H}`} {...stroke(i)} /> : null)}
       {row.parentLanes.map((l, i) => <path key={"p" + i} d={l === row.lane ? `M${me} ${mid}V${ROW_H}` : `M${me} ${mid}C${me} ${ROW_H * 0.86} ${x(l)} ${mid} ${x(l)} ${ROW_H}`} {...stroke(l)} />)}
       {head && <circle cx={me} cy={mid} r={8} fill={color} opacity={0.22} />}
-      <circle cx={me} cy={mid} r={merge ? 3.4 : 4.6} fill={merge ? "var(--win)" : color} stroke={merge ? color : "var(--win)"} strokeWidth={merge ? 1.8 : 1.6} />
+      <circle cx={me} cy={mid} r={merge ? 3.4 : 4.6} fill={merge ? "var(--bg-canvas)" : color} stroke={merge ? color : "var(--bg-canvas)"} strokeWidth={merge ? 1.8 : 1.6} />
     </svg>
   );
 }

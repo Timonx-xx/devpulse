@@ -2966,7 +2966,7 @@ export function ProjectFeishuBindingsDialog({
                       {savedSemantic === "version" && <span className="pill team-st-ok">分组：版本类</span>}
                       {savedSemantic === "custom" && <span className="pill">分组：自定义</span>}
                       {needsConfirm && (
-                        <span className="pill" style={{ color: "var(--warn, #d97706)" }}>
+                        <span className="pill team-st-warn">
                           分组语义待确认（空分组兜底）
                         </span>
                       )}

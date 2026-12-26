@@ -97,7 +97,7 @@ interface PartSeries {
   buckets: BucketVal[];
 }
 
-const partColor = (p: PartSeries) => (p.color < 0 ? "var(--us-other)" : `var(--us-s${p.color + 1})`);
+const partColor = (p: PartSeries) => (p.color < 0 ? "var(--text-tertiary)" : `var(--series-${p.color + 1})`);
 
 interface UsageProps {
   projects: ProjectView[];

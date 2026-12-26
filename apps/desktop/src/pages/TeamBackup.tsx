@@ -93,7 +93,7 @@ export function TeamBackup({
       </>}
     </>}
     <p role="status">{busy ? "正在处理，请稍候…" : message}</p>
-    <hr style={{ margin: "18px 0", border: 0, borderTop: "1px solid var(--sep)" }} />
+    <hr style={{ margin: "18px 0", border: 0, borderTop: "1px solid var(--border-subtle)" }} />
     <div className="mig-backup-compare">
       <div className="team-bar">
         <strong>换服务器迁移 vs 多端加密备份范围</strong>

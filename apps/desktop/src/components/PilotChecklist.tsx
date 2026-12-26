@@ -239,7 +239,7 @@ export function HumanErrorCard({
         />
       )}
       {repairedNote && (
-        <div className="small" style={{ color: "var(--ok)", marginTop: 6 }}>
+        <div className="small" style={{ color: "var(--success-text)", marginTop: 6 }}>
           {repairedNote}
         </div>
       )}

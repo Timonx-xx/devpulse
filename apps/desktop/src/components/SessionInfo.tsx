@@ -12,7 +12,7 @@ import { Icon } from "./Icon";
 export function ProjectDot({ id }: { id: string | null }) {
   if (!id) return null;
   const hash = Array.from(id).reduce((h, c) => (31 * h + c.charCodeAt(0)) >>> 0, 0);
-  return <i aria-hidden="true" className="project-dot" style={{ background: `var(--g${1 + hash % 8})` }} />;
+  return <i aria-hidden="true" className="project-dot" style={{ background: `var(--series-${1 + hash % 8})` }} />;
 }
 
 const icons = { desktop: "device", capsule: "link", requirement: "list", snapshot: "archive" } as const;

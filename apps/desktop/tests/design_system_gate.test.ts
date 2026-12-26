@@ -1,0 +1,110 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, test } from "vitest";
+
+const srcDir = fileURLToPath(new URL("../src", import.meta.url));
+const paletteCss = readFileSync(join(srcDir, "palette.css"), "utf8");
+const stylesCss = readFileSync(join(srcDir, "styles.css"), "utf8");
+
+function walkTsFiles(dir: string, acc: string[] = []): string[] {
+  for (const name of readdirSync(dir)) {
+    if (name === "assets" || name === "brand") continue;
+    const full = join(dir, name);
+    const st = statSync(full);
+    if (st.isDirectory()) walkTsFiles(full, acc);
+    else if (/\.(ts|tsx)$/.test(name)) acc.push(full);
+  }
+  return acc;
+}
+
+const DYNAMIC_RUNTIME_VARS = new Set([
+  "--chg-w",
+  "--git-side-w",
+  "--info-w",
+  "--kb-nav-w",
+  "--kb-qa-w",
+  "--set-nav-w",
+  "--n",
+  "--weeks",
+  "--h",
+  "--series-",
+]);
+
+describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
+  const definedVars = new Set([
+    ...[...paletteCss.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]),
+    ...[...stylesCss.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]),
+  ]);
+
+  test("styles.css 与 TSX 中不存在未定义的幽灵 CSS 变量", () => {
+    const styleUses = [...stylesCss.matchAll(/var\((--[\w-]+)/g)].map((m) => m[1]);
+    const undefInStyles = [...new Set(styleUses)].filter(
+      (v) => !definedVars.has(v) && !DYNAMIC_RUNTIME_VARS.has(v),
+    );
+    expect(undefInStyles).toEqual([]);
+
+    const undefInTsx: string[] = [];
+    for (const file of walkTsFiles(srcDir)) {
+      const text = readFileSync(file, "utf8");
+      for (const m of text.matchAll(/var\((--[\w-]+)/g)) {
+        const v = m[1];
+        if (!definedVars.has(v) && !DYNAMIC_RUNTIME_VARS.has(v)) {
+          undefInTsx.push(`${relative(srcDir, file)}: ${v}`);
+        }
+      }
+    }
+    expect(undefInTsx).toEqual([]);
+  });
+
+  test("TS/TSX 文件中不存在散落的 #hex 或 rgb/rgba 硬编码色值", () => {
+    const violations: string[] = [];
+    for (const file of walkTsFiles(srcDir)) {
+      const lines = readFileSync(file, "utf8").split("\n");
+      lines.forEach((line, idx) => {
+        if (/#[0-9a-fA-F]{3,8}\b|rgba?\(/.test(line)) {
+          violations.push(`${relative(srcDir, file)}:${idx + 1}: ${line.trim()}`);
+        }
+      });
+    }
+    expect(violations).toEqual([]);
+  });
+
+  test("styles.css 不存在违规硬编码色值、亚像素描边或按钮 brightness 滤镜", () => {
+    const colorViolations: string[] = [];
+    const lines = stylesCss.split("\n");
+    lines.forEach((line, idx) => {
+      // 允许的豁免：SVG data URI、CSS mask-image 透明遮罩 #000、二维码静区、主题预览缩略图常量、Agent 官方白底徽章
+      if (
+        line.includes("mask-image:") ||
+        line.includes("-webkit-mask:") ||
+        line.includes(".look-w.") ||
+        line.includes(".feishu-qr-svg") ||
+        line.includes(".nt-agents ")
+      ) {
+        return;
+      }
+      const cleaned = line.replace(/url\("data:[^"]*"\)/g, "");
+      if (/#[0-9a-fA-F]{3,8}\b|rgba?\(|(?<!-)\bwhite\b(?!-)/.test(cleaned)) {
+        colorViolations.push(`L${idx + 1}: ${line.trim()}`);
+      }
+    });
+    expect(colorViolations).toEqual([]);
+
+    // 禁止 .5px / .75px 亚像素边框
+    const subpixelMatches = [...stylesCss.matchAll(/(?<![0-9])0?\.(?:5|75)px/g)];
+    expect(subpixelMatches).toHaveLength(0);
+
+    // 禁止交互按钮/胶囊使用 filter: brightness()（仅保留暗色品牌图标反色）
+    const brightnessViolations = lines
+      .map((l, i) => ({ l, i: i + 1 }))
+      .filter(({ l }) => l.includes("brightness(") && !l.includes(".agent-mark"));
+    expect(brightnessViolations).toEqual([]);
+  });
+
+  test("状态灯语义门禁：已完成不亮绿点、离线点与头像在线点绑定规范令牌", () => {
+    expect(stylesCss).toMatch(/\.nt-recent-dot\.done\s*\{\s*display:\s*none;\s*\}/);
+    expect(stylesCss).toMatch(/\.avatar i\.on\s*\{\s*background:\s*var\(--light-running\);\s*\}/);
+    expect(stylesCss).toMatch(/\.dot-off\s*\{\s*background:\s*var\(--light-idle\);\s*\}/);
+  });
+});
