@@ -1,0 +1,31 @@
+# DevPulse Hub 原生二进制一键更新脚本配置模板（复制到 /etc/devpulse-hub/update.conf）
+# 只按 KEY=VALUE 解析，不会作为 shell 脚本执行；切勿写入任何密钥或凭据。
+
+# 发布源仓库（默认官方开源仓库）
+REPO=Timonx-xx/devpulse
+
+# 目标发布标签：latest 跟踪最新正式版 Release，也可固定为具体标签（例如 v0.2.68-v2-rust.abcd1234）
+TARGET_TAG=latest
+
+# 可选下载加速前缀（留空直连 https://github.com）。
+# 如在境内轻量服务器通过自建反代加速 GitHub Release 下载，可填例如 https://gh-proxy.example.com/https://github.com
+# DOWNLOAD_BASE_URL=
+
+# 架构留空时自动按 uname -m 识别（x86_64 / aarch64）
+# ARCH=
+
+# 二进制安装路径、旧版本备份目录与保留份数
+BIN_PATH=/usr/local/bin/devpulse-hub
+BACKUP_DIR=/var/lib/devpulse-hub/backups/bin
+KEEP_BACKUPS=5
+
+# systemd 服务名与本机健康检查地址（需与 /etc/devpulse-hub/hub.env 中 DEVPULSE_HUB_LISTEN 端口一致）
+SERVICE_NAME=devpulse-hub
+HEALTH_URL=http://127.0.0.1:7878/api/health
+HEALTH_TRIES=30
+HEALTH_INTERVAL=1
+
+# 网络超时与锁/日志路径
+DOWNLOAD_TIMEOUT=300
+STATE_DIR=/var/lib/devpulse-hub-update
+LOG_FILE=/var/log/devpulse-hub-update.log
