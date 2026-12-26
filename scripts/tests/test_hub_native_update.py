@@ -364,9 +364,9 @@ printf '%s' "$bin_commit" > "{self.running_commit_file}"
         # 构造不含 jq 的 PATH，强制覆盖纯 awk/sed 清单解析路径
         no_jq_dir = self.root / "no-jq-bin"
         no_jq_dir.mkdir()
-        for cmd in ("bash", "sh", "cat", "cp", "mv", "rm", "mkdir", "chmod", "ln", "readlink",
+        for cmd in ("bash", "sh", "env", "cat", "cp", "mv", "rm", "mkdir", "chmod", "ln", "readlink",
                     "dirname", "basename", "date", "tr", "sed", "awk", "grep", "head", "sort",
-                    "find", "tar", "mktemp", "sleep", "uname", "sha256sum", "shasum", "flock"):
+                    "find", "tar", "gzip", "mktemp", "sleep", "uname", "sha256sum", "shasum", "flock"):
             for d in os.environ["PATH"].split(":"):
                 candidate = Path(d) / cmd
                 if candidate.is_file() and os.access(candidate, os.X_OK):
