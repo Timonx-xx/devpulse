@@ -1,5 +1,24 @@
 # 变更记录
 
+## devpulse：合入全链路模拟脚手架与 6 项缺陷修复并新增桌面端双层单实例保护（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 无需停服改库）**：本次包含 Hub 服务端确认执行旧卡片令牌清理、群定向提单前导 `@` 提及解析、断网/重启 Outbox 回写成功后飞书群卡片自愈与 `feishu_status` 同步刷新，以及沙箱飞书 Open API 基址与 Outbox 节奏环境变量覆写（未设置时严格沿用官方默认域名与退避策略）；**团队部署请同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；数据库 Schema 仍为 v9，无破坏性迁移，升级桌面端后同步获得双层单实例防双开保护与前端列表/展示修复）。
+- **1. 桌面端双层单实例保护（防双开并发访问本地数据库）**：
+  - **进程级唤醒与拦截**：在 `apps/desktop/src-tauri` 首位注册 `tauri-plugin-single-instance`（未显式设置 `DEVPULSE_DATA_DIR` 隔离目录时默认启用）；重复启动桌面端时自动唤醒并置顶已有主窗口（含最小化到系统托盘场景，静默 `--minimized` 参数不误弹窗口）并立即退出新进程，不进入初始化、不触碰 `devpulse.db`；`--git-hook` 钩子调用在 `main.rs` 前置返回不受影响。
+  - **数据目录级独占文件锁**：新增 `instance_lock::DataDirLock`（`<data_dir>/.devpulse.instance.lock`，基于 Rust 标准库 `File::try_lock` 调用 Unix `flock` / Windows `LockFileEx`），在 `Store::open` 与 `converge_after_restart` 之前严格拦截任何指向同一数据目录的并发实例（如不同安装包/开发版撞库），弹可读中文提示后安全退出；内置 2.5 秒重启交接重试窗口并在应用内静默更新重启前主动释放锁，数据目录迁移时同步对目标目录加锁并先释放旧锁句柄再清理旧目录；异常崩溃由内核自动回收锁，绝不遗留死锁。
+- **2. 合入 6 项全链路缺陷修复（基于最新 `main` 核对冲突去重并补齐遗漏点）**：
+  - 修复确认执行漏消旧卡片令牌：`feishu_bot.rs` 的 `report_result` 与 `handle_hub_confirm_action` 推进卡片阶段时统一消费该胶囊全部未消费旧令牌，杜绝旧按钮重放；
+  - 修复群定向提单前导 `@` 提及解析：`feishu_sync.rs` 新增 `strip_leading_at_mentions` 剥离前导 `@人名` 后再解析 `#project` / `/project` 与正文；
+  - 修复断网/重启后 Outbox 补写卡片滞后：`drain_writeback_outbox_once` 补写成功后主动调用 `sync_capsule_card_now` 原位自愈飞书群卡片；
+  - 修复过期飞书状态标签：`record_last_writeback` 回写成功时同步更新 `source_meta_json.feishu_status`；桌面端 `CapsulesPage.tsx` 列表卡片与详情弹窗统一通过 `shouldShowFeishuStatusPill`（结合 `capsuleDisplayStatus` 含 `stopping` 态）隐藏过期初始态及与当前胶囊态重复的标签；
+  - 修复 `FeishuPage.tsx` 绑定与条目列表空/非数组防御保护；
+  - 修复 `TeamBackup.tsx` 最近快照时间与字节数间距规范化（` · ` 分隔）。
+- **3. 合入全链路模拟测试脚手架、10 大领域矩阵测试与 CI 接入**：
+  - 合入假飞书服务器 + 沙箱 Hub + 假 Agent 四端断言脚手架、`e2e_lifecycle`、`e2e_fault_injection`（7 大异常注入）、`e2e_full_matrix`（10 大领域矩阵）、可视化演练驱动脚本、`scripts/run-e2e-sim.sh` 及 `.github/workflows/ci.yml` 的 `e2e-simulation` 作业，并同步让 `feishu_bot::diagnostics` 体检接口遵循 `DEVPULSE_FEISHU_OPEN_BASE` 覆写。
+- **4. 主线构建与单测回归修复**：
+  - 修复 Windows 下 `apps/desktop/src-tauri/src/diagnostics.rs` 的 `GlobalFree` 导入路径（移至 `windows_sys::Win32::Foundation::GlobalFree`），恢复 Windows NSIS 安装包构建；
+  - 修复 `crates/devpulse-runner/src/agents/store_install/mod.rs` 免仓库项目规则单测的文件名（`RULE.md`）与 Base64 编码（`PkgFile::new`），恢复 CI 绿灯。
+
 ## devpulse：公司 Win 全链路实测 7 项未过问题修复（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库迁移）
 
 - **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 无需停服改库）**：本次修复包含飞书迭代分组自动识别、取消三处同步终态证据、胶囊评论与飞书文档评论双向回写等 Hub 服务端能力升级，**团队部署请同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；数据库 Schema 仍为 v9，无破坏性迁移，旧版桌面端可兼容新版 Hub，升级桌面端后同步获得共享中心免仓库安装、Windows 剪贴板原生复制、文档全文评论 `@` 转任务与代理感知自动更新修复）。
