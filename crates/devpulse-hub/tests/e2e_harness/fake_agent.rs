@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -31,7 +32,7 @@ pub struct ClaimedDispatch {
 
 pub struct FakeAgent {
     _temp_dir: TempDir,
-    pub store: Store,
+    pub store: Mutex<Store>,
     pub hub_url: String,
     pub token: String,
     pub user_id: String,
@@ -75,7 +76,7 @@ impl FakeAgent {
             .expect("fake agent http client");
         Self {
             _temp_dir: temp_dir,
-            store,
+            store: Mutex::new(store),
             hub_url: hub_url.to_string(),
             token: token.to_string(),
             user_id: user_id.to_string(),
@@ -138,7 +139,7 @@ impl FakeAgent {
                 .or_else(|| self.active_dispatches.get(did).map(|c| c.task_id.clone()));
 
             if let Some(ref local_tid) = tid {
-                let _ = self.store.set_task_status(local_tid, TaskStatus::Stopped);
+                let _ = self.store.lock().unwrap().set_task_status(local_tid, TaskStatus::Stopped);
             }
             self.active_dispatches.remove(did);
             let (ack_st, ack_val) = self
@@ -219,32 +220,34 @@ impl FakeAgent {
             .await;
         assert_eq!(cst, StatusCode::OK, "claim_dispatch failed: {cval}");
 
-        let task_id = if let Some(ptid) = parent_task_id
-            && self.store.get_task(&ptid).is_ok()
-        {
-            let _ = self.store.set_task_status(&ptid, TaskStatus::Active);
-            ptid
-        } else {
-            let local_pid = hub_project_id
-                .as_deref()
-                .and_then(|h| self.project_map.get(h))
-                .cloned();
-            let detail = self
-                .store
-                .create_task(&NewTask {
-                    title: Some(title_clean.clone()),
-                    project_id: local_pid.clone(),
-                    space_id: Some(self.space_id.clone()),
-                    scratch: local_pid.is_none(),
-                    source: Some(TaskSource::feishu(
-                        reporter_name.as_deref(),
-                        chat_name.as_deref(),
-                    )),
-                    engine: Some("fake-agent".into()),
-                    ..Default::default()
-                })
-                .expect("create fake agent local task");
-            detail.task.id
+        let task_id = {
+            let mut st_guard = self.store.lock().unwrap();
+            if let Some(ptid) = parent_task_id
+                && st_guard.get_task(&ptid).is_ok()
+            {
+                let _ = st_guard.set_task_status(&ptid, TaskStatus::Active);
+                ptid
+            } else {
+                let local_pid = hub_project_id
+                    .as_deref()
+                    .and_then(|h| self.project_map.get(h))
+                    .cloned();
+                let detail = st_guard
+                    .create_task(&NewTask {
+                        title: Some(title_clean.clone()),
+                        project_id: local_pid.clone(),
+                        space_id: Some(self.space_id.clone()),
+                        scratch: local_pid.is_none(),
+                        source: Some(TaskSource::feishu(
+                            reporter_name.as_deref(),
+                            chat_name.as_deref(),
+                        )),
+                        engine: Some("fake-agent".into()),
+                        ..Default::default()
+                    })
+                    .expect("create fake agent local task");
+                detail.task.id
+            }
         };
 
         let (bst, bval) = self
@@ -301,6 +304,8 @@ impl FakeAgent {
     ) -> (StatusCode, Value) {
         let task_title = self
             .store
+            .lock()
+            .unwrap()
             .get_task(task_id)
             .map(|t| t.title)
             .unwrap_or_else(|_| "假Agent任务".into());
@@ -326,7 +331,7 @@ impl FakeAgent {
                 "interrupted" | "cancelled" | "stopped" => TaskStatus::Stopped,
                 _ => TaskStatus::Attention,
             };
-            let _ = self.store.set_task_status(task_id, local_st);
+            let _ = self.store.lock().unwrap().set_task_status(task_id, local_st);
             self.active_dispatches.remove(dispatch_id);
         }
         (st, val)
@@ -334,6 +339,8 @@ impl FakeAgent {
 
     pub fn task_status(&self, task_id: &str) -> TaskStatus {
         self.store
+            .lock()
+            .unwrap()
             .get_task(task_id)
             .expect("get fake agent local task")
             .status

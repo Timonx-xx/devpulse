@@ -178,11 +178,11 @@ if [ "$USE_LOW_PRIO" = "1" ] && [ -x "${REPO_ROOT}/scripts/cargo-lowprio.sh" ]; 
   CARGO_CMD=("${REPO_ROOT}/scripts/cargo-lowprio.sh")
 fi
 
-echo "[e2e-sim] 正在运行全链路模拟测试套件（e2e_lifecycle + e2e_fault_injection）..."
+echo "[e2e-sim] 正在运行全链路模拟测试套件（e2e_lifecycle + e2e_fault_injection + e2e_full_matrix）..."
 if [ ${#EXTRA_CARGO_ARGS[@]} -gt 0 ]; then
-  "${CARGO_CMD[@]}" test --locked -p devpulse-hub --test e2e_lifecycle --test e2e_fault_injection "${EXTRA_CARGO_ARGS[@]}"
+  "${CARGO_CMD[@]}" test --locked -p devpulse-hub --test e2e_lifecycle --test e2e_fault_injection --test e2e_full_matrix "${EXTRA_CARGO_ARGS[@]}"
 else
-  "${CARGO_CMD[@]}" test --locked -p devpulse-hub --test e2e_lifecycle --test e2e_fault_injection
+  "${CARGO_CMD[@]}" test --locked -p devpulse-hub --test e2e_lifecycle --test e2e_fault_injection --test e2e_full_matrix
 fi
 
 echo "[e2e-sim] 全链路模拟测试全部通过！"

@@ -62,7 +62,7 @@ impl SandboxHub {
     }
 
     async fn spawn_process(&mut self) {
-        let bin = env!("CARGO_BIN_EXE_devpulse-hub");
+        let bin = resolve_hub_binary();
         let child = Command::new(bin)
             .arg("--listen")
             .arg(self.listen_addr.to_string())
@@ -424,4 +424,24 @@ impl SandboxHub {
 fn pick_ephemeral_addr() -> SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     l.local_addr().unwrap()
+}
+
+fn resolve_hub_binary() -> PathBuf {
+    if let Ok(p) = std::env::var("DEVPULSE_HUB_BIN")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = option_env!("CARGO_BIN_EXE_devpulse-hub") {
+        return PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent().and_then(|p| p.parent())
+    {
+        let cand = dir.join(format!("devpulse-hub{}", std::env::consts::EXE_SUFFIX));
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from("devpulse-hub")
 }
