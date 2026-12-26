@@ -1,6 +1,7 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
+import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateConfig, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
+import { startAutoUpdateScheduler } from "./autoUpdate";
 import { actions, dismissToast, getState, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
@@ -199,10 +200,19 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("dp-worktree-quota-cleaned"));
       }
     });
-    // 启动后异步检查一次 GitHub Release 更新，网络不可达时静默忽略
-    const updateTimer = setTimeout(() => {
-      actions.checkUpdate(true).catch(() => {});
-    }, 1500);
+    // 启动时及每 6 小时自动静默检查更新（可在「设置 → 关于」关闭）；网络不可达时静默忽略
+    const autoUpdater = startAutoUpdateScheduler({
+      loadConfig: () => actions.loadUpdateConfig(),
+      checkSilent: () => actions.checkUpdate(true),
+      isBusy: () => {
+        const s = getState();
+        return s.updateChecking || s.updateInstalling;
+      },
+    });
+    const onUpdateConfigChanged = (ev: Event) => {
+      autoUpdater.applyConfig((ev as CustomEvent<UpdateConfig | null>).detail);
+    };
+    window.addEventListener("dp-update-config-changed", onUpdateConfigChanged);
     // 订阅 Rust HubPool 实时 SSE 事件流（取代原 8 秒多中心轮询）
     const unHub = onHubEvent((ev) => {
       if (ev.kind === "event") {
@@ -230,7 +240,8 @@ export default function App() {
       unAutoArchive.then((f) => f());
       unWorktreeQuota.then((f) => f());
       unHub.then((f) => f());
-      clearTimeout(updateTimer);
+      window.removeEventListener("dp-update-config-changed", onUpdateConfigChanged);
+      autoUpdater.stop();
     };
   }, []);
 

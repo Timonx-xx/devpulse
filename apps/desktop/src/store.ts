@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateConfig, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
 import { displayVersion } from "./version";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 import { recordClientDiagnosticEvent } from "./diagnostics";
@@ -82,6 +82,7 @@ interface State {
   engineMessage: string | null;
   /** 待处理的飞书 @我 / 指派给我，按文档汇总（全部空间） */
   feishuMentions: FeishuMentionSource[];
+  updateConfig: UpdateConfig | null;
   updateCheck: UpdateCheckResult | null;
   updateChecking: boolean;
   updateError: string | null;
@@ -133,6 +134,7 @@ let state: State = {
   toasts: [],
   engineMessage: null,
   feishuMentions: [],
+  updateConfig: null,
   updateCheck: null,
   updateChecking: false,
   updateError: null,
@@ -488,19 +490,37 @@ export const actions = {
     set({ updateRollback: null });
     await api.updateRollbackAck?.().catch(() => {});
   },
+  async loadUpdateConfig(): Promise<UpdateConfig | null> {
+    try {
+      const cfg = await api.updateConfig();
+      set({ updateConfig: cfg });
+      return cfg;
+    } catch {
+      return state.updateConfig;
+    }
+  },
+  async saveUpdateConfig(req: { include_prerelease?: boolean; auto_check?: boolean }): Promise<UpdateConfig> {
+    const updated = await api.updateSaveConfig(req);
+    set({ updateConfig: updated });
+    window.dispatchEvent(new CustomEvent<UpdateConfig>("dp-update-config-changed", { detail: updated }));
+    return updated;
+  },
   async checkUpdate(silent = false): Promise<UpdateCheckResult | null> {
     if (state.updateChecking) return state.updateCheck;
-    set({ updateChecking: true, updateError: null });
+    const prevTag = state.updateCheck?.latest?.tag_name ?? null;
+    set({ updateChecking: true, ...(silent ? {} : { updateError: null }) });
     try {
       const res = await api.updateCheck();
       const manualUrl = res.latest?.html_url ?? res.manual_download_url;
+      const nextTag = res.has_update && res.latest ? res.latest.tag_name : null;
+      const discoveredNewerTag = Boolean(nextTag && nextTag !== prevTag);
       set({
         updateCheck: res,
         updateChecking: false,
         updateError: null,
         updateInstallError: null,
         updateManualUrl: manualUrl,
-        updateBannerHidden: silent ? state.updateBannerHidden : false,
+        updateBannerHidden: !silent ? false : discoveredNewerTag ? false : state.updateBannerHidden,
       });
       if (!silent) {
         if (res.has_update && res.latest) {
@@ -514,9 +534,14 @@ export const actions = {
       const msg = errText(e);
       const fallbackUrl =
         state.updateManualUrl ??
+        state.updateConfig?.manual_download_url ??
         (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
         "https://github.com/Timonx-xx/devpulse/releases/latest";
-      set({ updateChecking: false, updateError: msg, updateManualUrl: fallbackUrl });
+      set({
+        updateChecking: false,
+        updateError: silent ? state.updateError : msg,
+        updateManualUrl: fallbackUrl,
+      });
       if (!silent) toastError(e, "检查更新失败");
       return null;
     }

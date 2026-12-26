@@ -4,6 +4,11 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "../src/api";
+import {
+  DEFAULT_AUTO_CHECK_INTERVAL_MS,
+  STARTUP_UPDATE_CHECK_DELAY_MS,
+  startAutoUpdateScheduler,
+} from "../src/autoUpdate";
 import { displayVersion } from "../src/version";
 import { actions } from "../src/store";
 import { UpdateBanner } from "../src/components/UpdateBanner";
@@ -181,8 +186,12 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
   expect(container.textContent).toContain("v0.2.36");
   expect(container.querySelector(".update-card .pill.s-attention")).toBeNull();
 
-  // 3. 接收预发布版本开关默认关闭，手动勾选后仅提交 include_prerelease: true 并重新检查
-  const sw = container.querySelector('input[type="checkbox"].switch') as HTMLInputElement;
+  // 3. 自动检查更新默认开启，接收预发布版本开关默认关闭
+  const autoSw = container.querySelector('input[aria-label="自动检查更新"]') as HTMLInputElement;
+  expect(autoSw).toBeTruthy();
+  expect(autoSw.checked).toBe(true);
+
+  const sw = container.querySelector('input[aria-label="接收预发布版本"]') as HTMLInputElement;
   expect(sw).toBeTruthy();
   expect(sw.checked).toBe(false);
 
@@ -295,8 +304,12 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
   expect(container.textContent).toContain("v0.2.36");
   expect(container.querySelector(".update-card .pill.s-attention")).toBeNull();
 
-  // 3. 接收预发布版本开关默认关闭，手动勾选后仅提交 include_prerelease: true 并重新检查
-  const sw = container.querySelector('input[type="checkbox"].switch') as HTMLInputElement;
+  // 3. 自动检查更新默认开启，接收预发布版本开关默认关闭
+  const autoSw = container.querySelector('input[aria-label="自动检查更新"]') as HTMLInputElement;
+  expect(autoSw).toBeTruthy();
+  expect(autoSw.checked).toBe(true);
+
+  const sw = container.querySelector('input[aria-label="接收预发布版本"]') as HTMLInputElement;
   expect(sw).toBeTruthy();
   expect(sw.checked).toBe(false);
 
@@ -368,4 +381,241 @@ test("更新失败自动回滚后横幅展示回滚版本、原因、手动下�
   await act(async () => ackBtn.click());
   expect(api.updateRollbackAck).toHaveBeenCalledTimes(1);
   expect(container.querySelector(".update-rollback-banner")).toBeNull();
+});
+
+test("关于页支持开关自动检查更新并广播配置变更事件，关闭时不主动检查", async () => {
+  vi.mocked(api.updateConfig).mockResolvedValueOnce({
+    repo: "Timonx-xx/devpulse",
+    default_repo: "Timonx-xx/devpulse",
+    include_prerelease: false,
+    auto_check: true,
+    check_interval_hours: 6,
+    dismissed_tag: null,
+    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+  });
+  vi.mocked(api.updateSaveConfig)
+    .mockResolvedValueOnce({
+      repo: "Timonx-xx/devpulse",
+      default_repo: "Timonx-xx/devpulse",
+      include_prerelease: false,
+      auto_check: false,
+      check_interval_hours: 6,
+      dismissed_tag: null,
+      manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    })
+    .mockResolvedValueOnce({
+      repo: "Timonx-xx/devpulse",
+      default_repo: "Timonx-xx/devpulse",
+      include_prerelease: false,
+      auto_check: true,
+      check_interval_hours: 6,
+      dismissed_tag: null,
+      manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    });
+
+  const events: boolean[] = [];
+  const onCfg = (ev: Event) => {
+    events.push((ev as CustomEvent<{ auto_check?: boolean }>).detail?.auto_check !== false);
+  };
+  window.addEventListener("dp-update-config-changed", onCfg);
+
+  await act(async () => {
+    root.render(<About onOpenStorage={vi.fn()} />);
+  });
+
+  const autoSw = container.querySelector('input[aria-label="自动检查更新"]') as HTMLInputElement;
+  expect(autoSw).toBeTruthy();
+  expect(autoSw.checked).toBe(true);
+  expect(container.textContent).toContain("每 6 小时");
+
+  // 关闭自动检查
+  await act(async () => {
+    autoSw.click();
+    await Promise.resolve();
+  });
+  expect(api.updateSaveConfig).toHaveBeenCalledWith({ auto_check: false });
+  expect(api.updateCheck).not.toHaveBeenCalled();
+  expect(autoSw.checked).toBe(false);
+  expect(container.textContent).toContain("自动检查已关闭");
+
+  // 重新开启自动检查
+  await act(async () => {
+    autoSw.click();
+    await Promise.resolve();
+  });
+  expect(api.updateSaveConfig).toHaveBeenCalledWith({ auto_check: true });
+  expect(autoSw.checked).toBe(true);
+  expect(events).toEqual([false, true]);
+
+  window.removeEventListener("dp-update-config-changed", onCfg);
+});
+
+test("定时更新调度器：启动时与每 6 小时自动静默检查、支持休眠唤醒补检及关闭即停", async () => {
+  vi.useFakeTimers();
+  try {
+    let nowMs = 1_700_000_000_000;
+    const checkSilent = vi.fn(() => Promise.resolve(null));
+    const scheduler = startAutoUpdateScheduler({
+      loadConfig: async () => ({
+        repo: "Timonx-xx/devpulse",
+        default_repo: "Timonx-xx/devpulse",
+        include_prerelease: false,
+        auto_check: true,
+        check_interval_hours: 6,
+        dismissed_tag: null,
+        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+      }),
+      checkSilent,
+      now: () => nowMs,
+    });
+
+    // 等待配置异步加载完成
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(checkSilent).toHaveBeenCalledTimes(0);
+
+    // 1. 启动后延迟触发首次静默检查
+    nowMs += STARTUP_UPDATE_CHECK_DELAY_MS;
+    await vi.advanceTimersByTimeAsync(STARTUP_UPDATE_CHECK_DELAY_MS);
+    expect(checkSilent).toHaveBeenCalledTimes(1);
+
+    // 2. 不满 6 小时不会重复检查，窗口聚焦也不打扰
+    nowMs += DEFAULT_AUTO_CHECK_INTERVAL_MS - 60_000;
+    await vi.advanceTimersByTimeAsync(DEFAULT_AUTO_CHECK_INTERVAL_MS - 60_000);
+    window.dispatchEvent(new Event("focus"));
+    expect(checkSilent).toHaveBeenCalledTimes(1);
+
+    // 3. 到达 6 小时自动触发第二次静默检查
+    nowMs += 60_000;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(checkSilent).toHaveBeenCalledTimes(2);
+
+    // 4. 模拟系统休眠 7 小时后唤醒聚焦：立即补检一次
+    nowMs += 7 * 60 * 60 * 1000;
+    window.dispatchEvent(new Event("focus"));
+    expect(checkSilent).toHaveBeenCalledTimes(3);
+
+    // 5. 在设置关闭自动检查后，即使再过 12 小时或聚焦也不会再触发
+    scheduler.applyConfig({
+      repo: "Timonx-xx/devpulse",
+      default_repo: "Timonx-xx/devpulse",
+      include_prerelease: false,
+      auto_check: false,
+      check_interval_hours: 6,
+      dismissed_tag: null,
+      manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    });
+    nowMs += 12 * 60 * 60 * 1000;
+    await vi.advanceTimersByTimeAsync(12 * 60 * 60 * 1000);
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("online"));
+    expect(checkSilent).toHaveBeenCalledTimes(3);
+
+    // 6. 重新开启自动检查后恢复定时调度
+    scheduler.applyConfig({
+      repo: "Timonx-xx/devpulse",
+      default_repo: "Timonx-xx/devpulse",
+      include_prerelease: false,
+      auto_check: true,
+      check_interval_hours: 6,
+      dismissed_tag: null,
+      manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    });
+    nowMs += STARTUP_UPDATE_CHECK_DELAY_MS;
+    await vi.advanceTimersByTimeAsync(STARTUP_UPDATE_CHECK_DELAY_MS);
+    expect(checkSilent).toHaveBeenCalledTimes(4);
+
+    scheduler.stop();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("关闭自动检查启动时完全不发起启动检查与定时检查", async () => {
+  vi.useFakeTimers();
+  try {
+    const checkSilent = vi.fn(() => Promise.resolve(null));
+    const scheduler = startAutoUpdateScheduler({
+      loadConfig: async () => ({
+        repo: "Timonx-xx/devpulse",
+        default_repo: "Timonx-xx/devpulse",
+        include_prerelease: false,
+        auto_check: false,
+        check_interval_hours: 6,
+        dismissed_tag: null,
+        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+      }),
+      checkSilent,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(12 * 60 * 60 * 1000);
+    expect(checkSilent).not.toHaveBeenCalled();
+
+    scheduler.stop();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("定时静默检查发现同版本不重复打扰已稍后提醒的横幅，发现更新版本自动非打扰提示一键升级", async () => {
+  const makeCheck = (tag: string, ver: string) => ({
+    current_version: "0.2.84",
+    current_tag: "v0.2.84",
+    current_commit: "df14110",
+    repo: "Timonx-xx/devpulse",
+    include_prerelease: false,
+    has_update: true,
+    dismissed: false,
+    checked_at: Date.now(),
+    manual_download_url: `https://github.com/Timonx-xx/devpulse/releases/tag/${tag}`,
+    latest: {
+      tag_name: tag,
+      version: ver,
+      name: `DevPulse ${tag}`,
+      body: "新版特性",
+      html_url: `https://github.com/Timonx-xx/devpulse/releases/tag/${tag}`,
+      published_at: "2026-12-27T00:00:00Z",
+      prerelease: false,
+      asset: {
+        name: `DevPulse_${ver}_x64-setup.exe`,
+        size: 5_000_000,
+        download_url: `https://github.com/Timonx-xx/devpulse/releases/download/${tag}/DevPulse_${ver}_x64-setup.exe`,
+        target: "windows",
+        signed: true,
+      },
+    },
+  });
+
+  vi.mocked(api.updateCheck)
+    .mockResolvedValueOnce(makeCheck("v0.2.85", "0.2.85"))
+    .mockResolvedValueOnce(makeCheck("v0.2.85", "0.2.85"))
+    .mockResolvedValueOnce(makeCheck("v0.2.86", "0.2.86"));
+
+  // 首次定时检查发现 v0.2.85 -> 顶部出现非打扰横幅
+  await act(async () => {
+    await actions.checkUpdate(true);
+    root.render(<UpdateBanner />);
+  });
+  expect(container.textContent).toContain("发现新版本 v0.2.85");
+  expect(container.textContent).toContain("一键更新并重启");
+
+  // 用户点「稍后提醒」关闭本次横幅
+  const dismissBtn = container.querySelector('button[aria-label="稍后提醒"]') as HTMLButtonElement;
+  await act(async () => dismissBtn.click());
+  expect(container.textContent).toBe("");
+
+  // 6 小时后定时自检仍是 v0.2.85 -> 保持隐藏，不反复打扰
+  await act(async () => {
+    await actions.checkUpdate(true);
+  });
+  expect(container.textContent).toBe("");
+
+  // 再过 6 小时定时自检发现更新的 v0.2.86 -> 自动重新出现非打扰横幅并支持一键升级
+  await act(async () => {
+    await actions.checkUpdate(true);
+  });
+  expect(container.textContent).toContain("发现新版本 v0.2.86");
+  expect(container.textContent).toContain("一键更新并重启");
 });

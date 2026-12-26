@@ -19,9 +19,11 @@ use url::Url;
 use crate::AppState;
 
 pub const DEFAULT_UPDATE_REPO: &str = "Timonx-xx/devpulse";
+pub const DEFAULT_AUTO_CHECK_INTERVAL_HOURS: u32 = 6;
 const META_REPO_LEGACY: &str = "update_repo";
 const META_PRERELEASE_LEGACY: &str = "update_include_prerelease";
 const META_PRERELEASE: &str = "update_include_prerelease_v2";
+const META_AUTO_CHECK: &str = "update_auto_check";
 const META_DISMISSED_TAG: &str = "update_dismissed_tag";
 const UPDATE_TX_FILE: &str = "update-transaction.json";
 const UPDATE_BACKUP_DIR: &str = "update-backups";
@@ -85,11 +87,23 @@ pub fn build_tag() -> Option<&'static str> {
     option_env!("DEVPULSE_BUILD_TAG").filter(|s| !s.is_empty())
 }
 
+fn default_auto_check_enabled() -> bool {
+    true
+}
+
+fn default_auto_check_interval_hours() -> u32 {
+    DEFAULT_AUTO_CHECK_INTERVAL_HOURS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateConfig {
     pub repo: String,
     pub default_repo: String,
     pub include_prerelease: bool,
+    #[serde(default = "default_auto_check_enabled")]
+    pub auto_check: bool,
+    #[serde(default = "default_auto_check_interval_hours")]
+    pub check_interval_hours: u32,
     pub dismissed_tag: Option<String>,
     pub manual_download_url: String,
 }
@@ -98,6 +112,8 @@ pub struct UpdateConfig {
 pub struct SaveUpdateConfig {
     #[serde(default)]
     pub include_prerelease: Option<bool>,
+    #[serde(default)]
+    pub auto_check: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -744,6 +760,12 @@ pub fn load_config(store: &Store) -> UpdateConfig {
         .flatten()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let auto_check = store
+        .meta_get(META_AUTO_CHECK)
+        .ok()
+        .flatten()
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true);
     let dismissed_tag = store
         .meta_get(META_DISMISSED_TAG)
         .ok()
@@ -754,6 +776,8 @@ pub fn load_config(store: &Store) -> UpdateConfig {
         repo: repo.clone(),
         default_repo: repo,
         include_prerelease,
+        auto_check,
+        check_interval_hours: DEFAULT_AUTO_CHECK_INTERVAL_HOURS,
         dismissed_tag,
         manual_download_url,
     }
@@ -767,6 +791,11 @@ pub fn save_config(store: &mut Store, req: &SaveUpdateConfig) -> CmdResult<Updat
             .map_err(|e| e.to_string())?;
         // 切换正式版 / 预发布通道后清掉旧的忽略标记，避免漏报目标通道的新版本
         store.meta_set(META_DISMISSED_TAG, None).map_err(|e| e.to_string())?;
+    }
+    if let Some(auto) = req.auto_check {
+        store
+            .meta_set(META_AUTO_CHECK, Some(if auto { "1" } else { "0" }))
+            .map_err(|e| e.to_string())?;
     }
     Ok(load_config(store))
 }
@@ -1836,11 +1865,59 @@ mod tests {
             &mut store,
             &SaveUpdateConfig {
                 include_prerelease: Some(false),
+                auto_check: None,
             },
         )
         .unwrap();
         assert!(!saved_off.include_prerelease);
         assert!(!load_config(&store).include_prerelease);
+    }
+
+    #[test]
+    fn auto_check_defaults_enabled_and_persists_independently() {
+        let mut store = Store::open_in_memory().unwrap();
+        let initial = load_config(&store);
+        assert!(initial.auto_check);
+        assert_eq!(initial.check_interval_hours, DEFAULT_AUTO_CHECK_INTERVAL_HOURS);
+
+        // 关闭自动检查并写入忽略标记后，验证关闭状态持久化且不清除忽略标记
+        store.meta_set(META_DISMISSED_TAG, Some("v0.2.85")).unwrap();
+        let off = save_config(
+            &mut store,
+            &SaveUpdateConfig {
+                include_prerelease: None,
+                auto_check: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!off.auto_check);
+        assert_eq!(off.check_interval_hours, 6);
+        assert_eq!(off.dismissed_tag.as_deref(), Some("v0.2.85"));
+        assert!(!load_config(&store).auto_check);
+
+        // 仅修改预发布通道时，不得覆盖用户已关闭的 auto_check
+        let pre = save_config(
+            &mut store,
+            &SaveUpdateConfig {
+                include_prerelease: Some(true),
+                auto_check: None,
+            },
+        )
+        .unwrap();
+        assert!(pre.include_prerelease);
+        assert!(!pre.auto_check);
+
+        // 重新开启自动检查并持久化
+        let on = save_config(
+            &mut store,
+            &SaveUpdateConfig {
+                include_prerelease: None,
+                auto_check: Some(true),
+            },
+        )
+        .unwrap();
+        assert!(on.auto_check);
+        assert!(load_config(&store).auto_check);
     }
 
     #[test]
@@ -2209,6 +2286,8 @@ mod tests {
             repo: DEFAULT_UPDATE_REPO.into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: false,
+            auto_check: true,
+            check_interval_hours: DEFAULT_AUTO_CHECK_INTERVAL_HOURS,
             dismissed_tag: None,
             manual_download_url: releases_page_url(DEFAULT_UPDATE_REPO, false, None),
         };
@@ -2231,6 +2310,8 @@ mod tests {
             repo: "stable/nomanifest".into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: false,
+            auto_check: true,
+            check_interval_hours: DEFAULT_AUTO_CHECK_INTERVAL_HOURS,
             dismissed_tag: None,
             manual_download_url: releases_page_url("stable/nomanifest", false, None),
         };
@@ -2248,6 +2329,8 @@ mod tests {
             repo: "stable/nonsemver".into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: false,
+            auto_check: true,
+            check_interval_hours: DEFAULT_AUTO_CHECK_INTERVAL_HOURS,
             dismissed_tag: None,
             manual_download_url: releases_page_url("stable/nonsemver", false, None),
         };
@@ -2265,6 +2348,8 @@ mod tests {
             repo: "rate/limited".into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: false,
+            auto_check: true,
+            check_interval_hours: DEFAULT_AUTO_CHECK_INTERVAL_HOURS,
             dismissed_tag: None,
             manual_download_url: releases_page_url("rate/limited", false, None),
         };
@@ -2283,6 +2368,8 @@ mod tests {
             repo: "with/manifest".into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: true,
+            auto_check: true,
+            check_interval_hours: DEFAULT_AUTO_CHECK_INTERVAL_HOURS,
             dismissed_tag: None,
             manual_download_url: releases_page_url("with/manifest", true, None),
         };
@@ -2305,6 +2392,8 @@ mod tests {
             repo: "without/manifest".into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: true,
+            auto_check: true,
+            check_interval_hours: DEFAULT_AUTO_CHECK_INTERVAL_HOURS,
             dismissed_tag: None,
             manual_download_url: releases_page_url("without/manifest", true, None),
         };
@@ -2323,6 +2412,8 @@ mod tests {
             repo: "rate/limited".into(),
             default_repo: DEFAULT_UPDATE_REPO.into(),
             include_prerelease: true,
+            auto_check: true,
+            check_interval_hours: DEFAULT_AUTO_CHECK_INTERVAL_HOURS,
             dismissed_tag: None,
             manual_download_url: releases_page_url("rate/limited", true, None),
         };

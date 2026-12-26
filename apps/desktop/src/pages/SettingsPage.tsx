@@ -1644,10 +1644,39 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
     api.updateConfig().then(setCfg).catch(toastError);
   }, []);
 
+  const saveUpdateCfg = async (req: { include_prerelease?: boolean; auto_check?: boolean }) => {
+    if (actions.saveUpdateConfig) {
+      return await actions.saveUpdateConfig(req);
+    }
+    const updated = await api.updateSaveConfig(req);
+    window.dispatchEvent(new CustomEvent<UpdateConfig>("dp-update-config-changed", { detail: updated }));
+    return updated;
+  };
+
+  const toggleAutoCheck = async (nextAuto: boolean) => {
+    setSaving(true);
+    try {
+      const updated = await saveUpdateCfg({ auto_check: nextAuto });
+      setCfg(updated);
+      const hours = updated.check_interval_hours ?? 6;
+      toast(
+        "更新设置已保存",
+        nextAuto
+          ? `已开启自动检查更新（启动时及每 ${hours} 小时后台检查）`
+          : "已关闭自动检查更新，仍可随时手动检查",
+        "success",
+      );
+    } catch (e) {
+      toastError(e, "保存更新设置失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const togglePrerelease = async (nextPre: boolean) => {
     setSaving(true);
     try {
-      const updated = await api.updateSaveConfig({
+      const updated = await saveUpdateCfg({
         include_prerelease: nextPre,
       });
       setCfg(updated);
@@ -1693,10 +1722,14 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
           ? <>发现新版本 {displayVersion(latest.tag_name)}</>
           : <><span className="dot dot-ok" />已是最新版本</>;
 
+  const autoCheckEnabled = cfg?.auto_check !== false;
+  const checkIntervalHours = cfg?.check_interval_hours ?? 6;
   const statusDesc = check
-    ? `上次检查：${timeAgo(check.checked_at)}`
+    ? `上次检查：${timeAgo(check.checked_at)} · ${autoCheckEnabled ? `每 ${checkIntervalHours} 小时自动检查` : "自动检查已关闭"}`
     : cfg
-      ? `从 ${cfg.repo} 检查更新`
+      ? autoCheckEnabled
+        ? `启动时及每 ${checkIntervalHours} 小时从 ${cfg.repo} 自动检查`
+        : "自动检查已关闭，可手动点击检查更新"
       : undefined;
 
   const collectReport = async () => {
@@ -1802,12 +1835,27 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
         </Row>
         <label className="fr">
           <div className="fr-t">
+            自动检查更新
+            <small>启动时及每 {checkIntervalHours} 小时后台静默检查，发现新版顶部非打扰提示并支持一键升级</small>
+          </div>
+          <input
+            type="checkbox"
+            className="switch"
+            aria-label="自动检查更新"
+            disabled={saving || !cfg}
+            checked={autoCheckEnabled}
+            onChange={(e) => cfg && toggleAutoCheck(e.target.checked)}
+          />
+        </label>
+        <label className="fr">
+          <div className="fr-t">
             接收预发布版本
             <small>开启后可提前试用新功能</small>
           </div>
           <input
             type="checkbox"
             className="switch"
+            aria-label="接收预发布版本"
             disabled={saving || !cfg}
             checked={cfg?.include_prerelease ?? false}
             onChange={(e) => cfg && togglePrerelease(e.target.checked)}
