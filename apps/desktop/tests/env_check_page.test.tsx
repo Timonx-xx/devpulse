@@ -36,6 +36,7 @@ vi.mock("../src/api", () => ({
     codexProbe: vi.fn(),
     agentProbe: vi.fn(),
     agentConnectivityTest: vi.fn(),
+    codexConfigDiagnose: vi.fn(),
     codexConfigRepair: vi.fn(),
     agentSetupCommand: vi.fn(async () => "codex login"),
     agentSetupRun: vi.fn(async () => {}),
@@ -165,9 +166,32 @@ test("环境自检中心在每项配置失败时清晰给出修复指引与一�
       config_dir: "/home/.codex",
       exists: true,
       status: "wrong_bool",
-      issue_keys: ["check_for_update_on_startup"],
-      can_auto_repair: true,
-      summary: "布尔字段被写成字符串",
+      issue_keys: ["features.multi_agent"],
+      can_auto_repair: false,
+      can_choose_repair: true,
+      summary: "检测到开关 `features.multi_agent`（第 18 行）被写成了表（map）",
+      error_line: 18,
+      error_key_path: "features.multi_agent",
+      issues: [
+        {
+          key_path: "features.multi_agent",
+          actual_type: "table",
+          actual_type_label: "表（map）",
+          line: 18,
+          end_line: 18,
+          column: 1,
+          inferred_value: null,
+          reason: "开关 `features.multi_agent`（第 18 行）被写成了空表（`{}`），无法自动推断开启或关闭，请直接选择设为 `true` 或 `false`。",
+          context_lines: [
+            { line_no: 17, text: "[features]", is_error_line: false },
+            { line_no: 18, text: "multi_agent = {}", is_error_line: true },
+          ],
+        },
+      ],
+      context_lines: [
+        { line_no: 17, text: "[features]", is_error_line: false },
+        { line_no: 18, text: "multi_agent = {}", is_error_line: true },
+      ],
     },
     data_dir: "/readonly/devpulse",
     exec_dir: "/readonly/devpulse",
@@ -227,10 +251,170 @@ test("环境自检中心在每项配置失败时清晰给出修复指引与一�
 
   expect(container.textContent).toContain("5 项待修复");
   expect(container.textContent).toContain("Codex 尚未登录");
-  expect(container.textContent).toContain("一键备份并修复 config.toml");
+  expect(container.textContent).toContain("features.multi_agent");
+  expect(container.textContent).toContain("multi_agent = {}");
+  expect(container.textContent).toContain("设为 true（开启）");
+  expect(container.textContent).toContain("设为 false（关闭）");
   expect(container.textContent).toContain("1 / 1 个团队中心连接异常");
   expect(container.textContent).toContain("去重连/更换地址");
   expect(container.textContent).toContain("个人飞书连接未就绪（not_ready）");
   expect(container.textContent).toContain("本机未检测到可用 Git");
   expect(container.textContent).toContain("目录只读");
+});
+
+test("环境自检中心点选「设为 true」后自动备份修复并自动重跑 5 秒 AI 连通实测", async () => {
+  const baseReport = {
+    checked_at: Date.now(),
+    app_version: "0.2.85",
+    os: "macos",
+    arch: "aarch64",
+    git: { ok: true, found: true, version: "2.49.0", raw_output: "git version 2.49.0", error: null },
+    default_agent: "codex",
+    default_model: "gpt-5.4",
+    default_effort: "medium",
+    data_dir: "/data/devpulse",
+    exec_dir: "/data/devpulse",
+    data_dir_on_c_drive: false,
+    directories: [
+      { id: "data_dir", label: "数据目录", path: "/data/devpulse", exists: true, readable: true, writable: true, ok: true, warning: null, fix_hint: null },
+    ],
+    feishu_local: {
+      bot_enabled: false,
+      bot_configured: false,
+      bot_state: "disconnected",
+      bot_name: null,
+      bot_owner_name: null,
+      bot_reason: null,
+      doc_configured: false,
+      doc_oauth_bound: false,
+    },
+    hub_spaces: [],
+  };
+
+  vi.mocked(api.envSelfCheck)
+    .mockResolvedValueOnce({
+      ...baseReport,
+      codex_config: {
+        config_path: "/home/.codex/config.toml",
+        config_dir: "/home/.codex",
+        exists: true,
+        status: "wrong_bool",
+        issue_keys: ["features.multi_agent"],
+        can_auto_repair: false,
+        can_choose_repair: true,
+        summary: "检测到开关 `features.multi_agent`（第 5 行）被写成了表（map）",
+        error_line: 5,
+        error_key_path: "features.multi_agent",
+        issues: [
+          {
+            key_path: "features.multi_agent",
+            actual_type: "table",
+            actual_type_label: "表（map）",
+            line: 5,
+            end_line: 6,
+            column: 1,
+            inferred_value: null,
+            reason: "开关 `features.multi_agent`（第 5-6 行）被写成了表（map），请直接选择设为 `true` 或 `false`。",
+            context_lines: [
+              { line_no: 4, text: "model = \"gpt-5.4\"", is_error_line: false },
+              { line_no: 5, text: "[features.multi_agent]", is_error_line: true },
+              { line_no: 6, text: "max_threads = 4", is_error_line: true },
+            ],
+          },
+        ],
+        context_lines: [
+          { line_no: 4, text: "model = \"gpt-5.4\"", is_error_line: false },
+          { line_no: 5, text: "[features.multi_agent]", is_error_line: true },
+          { line_no: 6, text: "max_threads = 4", is_error_line: true },
+        ],
+      },
+    })
+    .mockResolvedValueOnce({
+      ...baseReport,
+      codex_config: {
+        config_path: "/home/.codex/config.toml",
+        config_dir: "/home/.codex",
+        exists: true,
+        status: "ok",
+        issue_keys: [],
+        can_auto_repair: false,
+        can_choose_repair: false,
+        summary: "用户级 Codex config.toml 已通过校验。",
+        issues: [],
+        context_lines: [],
+      },
+    });
+  vi.mocked(api.codexConfigDiagnose).mockResolvedValueOnce({
+    config_path: "/home/.codex/config.toml",
+    config_dir: "/home/.codex",
+    exists: true,
+    status: "ok",
+    issue_keys: [],
+    can_auto_repair: false,
+    can_choose_repair: false,
+    summary: "用户级 Codex config.toml 已通过校验。",
+    issues: [],
+    context_lines: [],
+  });
+  vi.mocked(api.codexConfigRepair).mockResolvedValueOnce({
+    config_path: "/home/.codex/config.toml",
+    config_dir: "/home/.codex",
+    backup_file: "config.toml.019def.bak",
+    fixed_keys: ["features.multi_agent"],
+    verified: true,
+    remaining_issues: 0,
+    message: "已备份原配置为 config.toml.019def.bak，已将 `features.multi_agent` = `true` 并通过配置校验。",
+  });
+  vi.mocked(api.codexProbe).mockResolvedValue({
+    state: "ready",
+    found: true,
+    binary_path: "/usr/local/bin/codex",
+    native: true,
+    version: "0.177.4",
+    app_server_ok: true,
+    account_type: "chatgpt",
+    plan_type: "pro",
+    logged_in: true,
+    error: null,
+    elapsed_ms: 110,
+  });
+  vi.mocked(api.agentConnectivityTest).mockResolvedValueOnce({
+    ok: true,
+    agent_id: "codex",
+    agent_name: "Codex",
+    model: "gpt-5.4",
+    elapsed_ms: 880,
+    timed_out: false,
+    reply_preview: "OK",
+    mode: "live_turn",
+    summary: "AI 连通正常（响应 0.9s）",
+    error: null,
+    fix_hint: null,
+    fix_action: null,
+    checked_at: Date.now(),
+  });
+
+  await act(async () => {
+    root.render(<EnvCheckPage onNavigatePane={vi.fn()} />);
+  });
+  await flush();
+
+  expect(container.textContent).toContain("[features.multi_agent]");
+  expect(container.textContent).toContain("max_threads = 4");
+  const setTrueBtn = container.querySelector(
+    '[data-testid="ccfg-set-true-features.multi_agent"]',
+  ) as HTMLButtonElement;
+  expect(setTrueBtn).not.toBeNull();
+
+  await act(async () => setTrueBtn.click());
+  await flush();
+
+  expect(api.codexConfigRepair).toHaveBeenCalledWith([
+    { key_path: "features.multi_agent", value: true },
+  ]);
+  expect(api.agentConnectivityTest).toHaveBeenCalledWith(
+    expect.objectContaining({ agentId: "codex", timeoutMs: 5000 }),
+  );
+  expect(container.textContent).toContain("config.toml.019def.bak");
+  expect(container.textContent).toContain("AI 连通正常（响应 0.9s）");
 });
