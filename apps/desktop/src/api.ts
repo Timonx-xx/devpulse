@@ -1793,13 +1793,19 @@ export type BotConnectionState =
   | "not_ready"
   | "unauthorized"
   | "failed";
+export type BotConnectionStage = "fetch_token" | "dial_ws" | "wait_first_frame";
 export interface BotStatusSnapshot {
   state: BotConnectionState;
   reason: string | null;
+  stage?: BotConnectionStage | null;
   brand: FeishuBrand;
   bot_open_id: string | null;
   bot_name: string | null;
   connected_at: number | null;
+  last_attempt_at?: number | null;
+  last_error?: string | null;
+  last_error_code?: string | null;
+  next_retry_at?: number | null;
   last_event_at: number | null;
   events_received: number;
   reconnects: number;

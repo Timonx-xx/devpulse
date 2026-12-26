@@ -2036,6 +2036,15 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .agent-conflict-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-top: 4px; }
 .agent-inspector-ignored { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--sep); display: flex; flex-direction: column; gap: 4px; }
 .agent-inspector-ignored-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; border-radius: var(--r-sm); background: var(--fill); font-size: 12px; }
+.feishu-ws-status-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.feishu-ws-stages { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.feishu-ws-stage { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 10px; font-size: 11.5px; background: var(--fill); color: var(--l3); }
+.feishu-ws-stage b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.feishu-ws-stage.done { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+.feishu-ws-stage.active { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); font-weight: 500; }
+.feishu-ws-error-box { margin-top: 6px; padding: 8px 10px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--danger) 7%, var(--fill)); border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--sep)); display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.feishu-ws-error-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--l1); }
+.feishu-ws-error-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .kb-badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
 
 /* 设置-Agent 只读规则与 Skills/MCP 透视抽屉 */

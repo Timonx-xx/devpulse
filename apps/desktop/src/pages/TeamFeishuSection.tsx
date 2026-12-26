@@ -6,6 +6,7 @@ import {
   errText,
   onHubEvent,
   timeAgo,
+  type BotConnectionStage,
   type BotConnectionState,
   type BotStatusSnapshot,
   type FeishuBrand,
@@ -33,13 +34,34 @@ import { Select } from "../components/Select";
 
 const BOT_STATE_LABEL: Record<BotConnectionState, { text: string; dot: string }> = {
   connected: { text: "已连接", dot: "dot-ok" },
-  connecting: { text: "正在连接…", dot: "dot-warn" },
-  reconnecting: { text: "正在重连…", dot: "dot-warn" },
+  connecting: { text: "连接中", dot: "dot-warn" },
+  reconnecting: { text: "重连中", dot: "dot-warn" },
   not_ready: { text: "待应用发布或开启长连接", dot: "dot-warn" },
   unauthorized: { text: "凭据无效，已停止重试", dot: "dot-bad" },
-  failed: { text: "连接失败，等待重试", dot: "dot-bad" },
+  failed: { text: "连接失败", dot: "dot-bad" },
   disconnected: { text: "未启动", dot: "dot-n" },
 };
+
+const BOT_STAGE_ORDER: BotConnectionStage[] = ["fetch_token", "dial_ws", "wait_first_frame"];
+const BOT_STAGE_LABEL: Record<BotConnectionStage, string> = {
+  fetch_token: "取令牌",
+  dial_ws: "建长连接",
+  wait_first_frame: "等首帧",
+};
+
+function formatClockTime(ms?: number | null): string | null {
+  if (!ms || ms <= 0) return null;
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function formatRetryCountdown(nextRetryAt: number | null | undefined, nowMs: number): string | null {
+  if (!nextRetryAt || nextRetryAt <= 0) return null;
+  const remainSec = Math.ceil((nextRetryAt - nowMs) / 1000);
+  if (remainSec <= 0) return "即将自动重试…";
+  return `${remainSec} 秒后自动重试`;
+}
 
 const BRAND_OPTIONS = [
   { value: "feishu", label: "飞书（国内版）" },
@@ -210,6 +232,7 @@ export function TeamFeishuSection({
   const [replacingApp, setReplacingApp] = useState(false);
   const [showDanger, setShowDanger] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const pollTimer = useRef<number | null>(null);
@@ -535,12 +558,42 @@ export function TeamFeishuSection({
     await api.hub("POST", "/api/feishu/bot/register/cancel", undefined, spaceId).catch(() => {});
   };
 
+  const isInFlightWs = botStatus?.state === "connecting" || botStatus?.state === "reconnecting";
+  const hasRetryCountdown = Boolean(
+    (botStatus?.state === "failed" || botStatus?.state === "not_ready") && botStatus?.next_retry_at,
+  );
+
+  // 连接中/重连中高频轮询（800ms）实时展示阶段推进；失败等待重试期间低频同步（3s）并在到点自动刷新
+  useEffect(() => {
+    if (!hub?.connected) return;
+    if (!isInFlightWs && !hasRetryCountdown) return;
+    const intervalMs = isInFlightWs ? 800 : 3000;
+    const timer = window.setInterval(() => {
+      void loadBotStatus();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [hub?.connected, spaceId, isInFlightWs, hasRetryCountdown]);
+
+  // 失败/未就绪存在自动重试倒计时时每秒刷新本地倒计时显示
+  useEffect(() => {
+    if (!hasRetryCountdown) return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasRetryCountdown, botStatus?.next_retry_at]);
+
   const reconnectHubWs = async () => {
     setBusy(true);
     try {
       const res = await api.hub<{ status: BotStatusSnapshot }>("POST", "/api/feishu/bot/reconnect", undefined, spaceId);
       setBotStatus(res.status);
-      toast("正在重连", "团队中心正在连接飞书", "info");
+      setNowTick(Date.now());
+      if (res.status.state === "failed" || res.status.state === "unauthorized") {
+        toast("重连失败", res.status.last_error || res.status.reason || "请检查飞书应用配置", "error");
+      } else {
+        const stageText = res.status.stage ? BOT_STAGE_LABEL[res.status.stage] : "取令牌";
+        toast("正在重连", `当前阶段：${stageText}`, "info");
+      }
     } catch (e) {
       toastError(e, "触发重连失败");
     } finally {
@@ -1107,21 +1160,92 @@ export function TeamFeishuSection({
             )}
 
             <Row
-              label="机器人连接状态"
-              desc={
-                botStatus?.reason
-                  ? botStatus.reason
-                  : botStatus?.bot_name
-                    ? `机器人：${botStatus.bot_name}${botStatus.connected_at ? ` · 连接于 ${timeAgo(botStatus.connected_at)}` : ""}`
-                    : "开启长连接即可接收群聊提单与私聊绑定码"
+              stack={
+                botStatus?.state === "connecting" ||
+                botStatus?.state === "reconnecting" ||
+                botStatus?.state === "failed" ||
+                botStatus?.state === "not_ready" ||
+                botStatus?.state === "unauthorized"
               }
+              label="机器人连接状态"
+              desc={(() => {
+                const st = botStatus?.state ?? "disconnected";
+                if (st === "connected") {
+                  const clock = formatClockTime(botStatus?.connected_at);
+                  const who = botStatus?.bot_name ? `机器人：${botStatus.bot_name}` : "团队飞书长连接正常";
+                  return clock
+                    ? `${who} · 已连接于 ${clock}（${timeAgo(botStatus!.connected_at!)}）`
+                    : who;
+                }
+                if (st === "connecting" || st === "reconnecting") {
+                  const stageName = botStatus?.stage ? BOT_STAGE_LABEL[botStatus.stage] : "取令牌";
+                  const attemptClock = formatClockTime(botStatus?.last_attempt_at);
+                  return `当前阶段：${stageName}${attemptClock ? ` · 尝试时间 ${attemptClock}` : ""}`;
+                }
+                if (st === "failed" || st === "not_ready" || st === "unauthorized") {
+                  const attemptClock = formatClockTime(botStatus?.last_attempt_at);
+                  return attemptClock ? `最近尝试：${attemptClock}` : "连接未成功，请查看下方原因";
+                }
+                return botStatus?.reason || "尚未启动团队飞书长连接；开启下方开关即可接收群聊提单与私聊绑定码";
+              })()}
             >
-              <span className={"dot " + wsMeta.dot} />
-              <span>{wsMeta.text}</span>
-              {isAdmin && caps?.ws_enabled && (
-                <button type="button" className="btn small" disabled={busy} onClick={reconnectHubWs}>
-                  <Icon name="refresh" size={13} />重连
-                </button>
+              <div className="feishu-ws-status-line">
+                <span className={"dot " + wsMeta.dot} />
+                <span>
+                  {wsMeta.text}
+                  {(botStatus?.state === "connecting" || botStatus?.state === "reconnecting") && botStatus.stage
+                    ? `（${BOT_STAGE_LABEL[botStatus.stage]}）`
+                    : ""}
+                </span>
+                {isAdmin && caps?.ws_enabled && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={busy || isInFlightWs}
+                    onClick={reconnectHubWs}
+                  >
+                    <Icon name="refresh" size={13} />
+                    {isInFlightWs ? "连接中…" : "重连"}
+                  </button>
+                )}
+              </div>
+
+              {(botStatus?.state === "connecting" || botStatus?.state === "reconnecting") && (
+                <div className="feishu-ws-stages" aria-label="飞书长连接阶段进度">
+                  {BOT_STAGE_ORDER.map((stageKey, idx) => {
+                    const activeIdx = botStatus.stage ? BOT_STAGE_ORDER.indexOf(botStatus.stage) : 0;
+                    const cls = idx < activeIdx ? "done" : idx === activeIdx ? "active" : "pending";
+                    return (
+                      <span key={stageKey} className={"feishu-ws-stage " + cls}>
+                        <b>{idx + 1}</b>
+                        {BOT_STAGE_LABEL[stageKey]}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(botStatus?.state === "failed" ||
+                botStatus?.state === "not_ready" ||
+                botStatus?.state === "unauthorized") && (
+                <div className="feishu-ws-error-box" role="status">
+                  <div className="feishu-ws-error-head">
+                    <b>{botStatus.last_error || botStatus.reason || "连接飞书长连接失败"}</b>
+                    {botStatus.last_error_code && (
+                      <span className="pill team-st-danger">错误码：{botStatus.last_error_code}</span>
+                    )}
+                  </div>
+                  <div className="feishu-ws-error-meta small muted">
+                    {botStatus.last_attempt_at && (
+                      <span>最近尝试：{formatClockTime(botStatus.last_attempt_at)}</span>
+                    )}
+                    {botStatus.state === "unauthorized" ? (
+                      <span>已停止自动重试，请核对应用凭据后重新保存</span>
+                    ) : formatRetryCountdown(botStatus.next_retry_at, nowTick) ? (
+                      <span>下次重试：{formatRetryCountdown(botStatus.next_retry_at, nowTick)}</span>
+                    ) : null}
+                  </div>
+                </div>
               )}
             </Row>
 

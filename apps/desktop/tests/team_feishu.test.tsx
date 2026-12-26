@@ -336,3 +336,207 @@ test("飞书 OAuth 授权失败清晰区分 20029、可用范围仅创建者与�
   expect(eNet.kind).toBe("network");
   expect(eNet.title).toContain("网络异常");
 });
+
+test("团队飞书机器人重连全过程展示连接阶段、已连接时间与失败人话原因/错误码/重试倒计时，与未启动语义分离", async () => {
+  vi.useFakeTimers();
+  try {
+    const now = new Date("2026-12-26T13:10:00+08:00").getTime();
+    vi.setSystemTime(now);
+
+    let statusPhase = 0;
+    const phases: any[] = [
+      // 初始未启动
+      {
+        state: "disconnected",
+        stage: null,
+        reason: null,
+        brand: "feishu",
+        bot_open_id: null,
+        bot_name: null,
+        connected_at: null,
+        last_attempt_at: null,
+        last_error: null,
+        last_error_code: null,
+        next_retry_at: null,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 0,
+      },
+      // 点击重连后立即返回 connecting + fetch_token
+      {
+        state: "connecting",
+        stage: "fetch_token",
+        reason: null,
+        brand: "feishu",
+        bot_open_id: null,
+        bot_name: null,
+        connected_at: null,
+        last_attempt_at: now,
+        last_error: null,
+        last_error_code: null,
+        next_retry_at: null,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 0,
+      },
+      // 轮询推进：建长连接
+      {
+        state: "connecting",
+        stage: "dial_ws",
+        reason: null,
+        brand: "feishu",
+        bot_open_id: null,
+        bot_name: null,
+        connected_at: null,
+        last_attempt_at: now,
+        last_error: null,
+        last_error_code: null,
+        next_retry_at: null,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 0,
+      },
+      // 轮询推进：连接失败（带人话原因、错误码、最近尝试时间、自动重试倒计时）
+      {
+        state: "failed",
+        stage: null,
+        reason: "连接飞书服务器超时，请检查 Hub 服务器出网、防火墙或代理设置",
+        brand: "feishu",
+        bot_open_id: null,
+        bot_name: null,
+        connected_at: null,
+        last_attempt_at: now,
+        last_error: "连接飞书服务器超时，请检查 Hub 服务器出网、防火墙或代理设置",
+        last_error_code: "TIMEOUT",
+        next_retry_at: now + 15_000,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 1,
+      },
+      // 自动重试后连接成功（显示已连接时间）
+      {
+        state: "connected",
+        stage: null,
+        reason: null,
+        brand: "feishu",
+        bot_open_id: "ou_bot_ok",
+        bot_name: "团队派活助手",
+        connected_at: now + 5_000,
+        last_attempt_at: now + 4_000,
+        last_error: null,
+        last_error_code: null,
+        next_retry_at: null,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 1,
+      },
+    ];
+
+    vi.mocked(api.hub).mockImplementation(async (method, path) => {
+      if (method === "GET" && path === "/api/feishu/config") {
+        return {
+          config: {
+            mode: "configured",
+            app_id: "cli_a1b2c3d4e5",
+            app_display_name: "团队派活助手",
+            has_app_secret: true,
+            has_verification_token: false,
+            has_encrypt_key: false,
+            ws_enabled: true,
+            brand: "feishu",
+            oauth_redirect_confirmed: true,
+            scope_confirmed: true,
+            callback_path: "/api/feishu/events/callback",
+            updated_at: now,
+            updated_by: "u_admin",
+          },
+          capabilities: {
+            mode: "configured",
+            app_id_configured: true,
+            oauth_configured: true,
+            callback_configured: false,
+            signature_enforced: false,
+            callback_path: "/api/feishu/events/callback",
+            ws_enabled: true,
+            brand: "feishu",
+            app_display_name: "团队派活助手",
+            oauth_redirect_confirmed: true,
+            scope_confirmed: true,
+          },
+        };
+      }
+      if (method === "GET" && path === "/api/feishu/oauth/binding") {
+        return { binding: null, pending_pair: null };
+      }
+      if (method === "POST" && path === "/api/feishu/bot/reconnect") {
+        statusPhase = 1;
+        return { ok: true, status: phases[1] };
+      }
+      if (method === "GET" && path === "/api/feishu/bot/status") {
+        if (statusPhase >= 1 && statusPhase < phases.length - 1) {
+          statusPhase += 1;
+        }
+        return { status: phases[statusPhase], ws_enabled: true, brand: "feishu", dispatches: [] };
+      }
+      return {};
+    });
+
+    const adminHub = {
+      space_id: "sp_team",
+      team_id: "t_1",
+      name: "研发组",
+      url: "https://hub.example.com",
+      connected: true,
+      user: { id: "u_admin", username: "admin", display_name: "管理员", role: "admin" },
+      require_commit_hook: false,
+    };
+
+    await act(async () => {
+      root.render(<TeamFeishuSection hub={adminHub} spaceId="sp_team" />);
+    });
+    await flush();
+    expect(container.textContent).toContain("未启动");
+
+    // 点击「重连」-> 立刻展示「连接中（取令牌）」与三阶段进度，绝不再显示「未启动」
+    const reconnectBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("重连"),
+    )!;
+    await act(async () => {
+      reconnectBtn.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("连接中（取令牌）");
+    expect(container.textContent).toContain("建长连接");
+    expect(container.textContent).toContain("等首帧");
+    expect(container.textContent).not.toContain("未启动");
+
+    // 轮询推进到 dial_ws
+    await act(async () => {
+      vi.advanceTimersByTime(850);
+    });
+    await flush();
+    expect(container.textContent).toContain("连接中（建长连接）");
+
+    // 轮询推进到 failed -> 展示连接失败、人话原因、错误码与自动重试倒计时
+    await act(async () => {
+      vi.advanceTimersByTime(850);
+    });
+    await flush();
+    expect(container.textContent).toContain("连接失败");
+    expect(container.textContent).toContain("连接飞书服务器超时");
+    expect(container.textContent).toContain("错误码：TIMEOUT");
+    expect(container.textContent).toContain("秒后自动重试");
+    expect(container.textContent).not.toContain("未启动");
+
+    // 自动重试成功 -> 展示已连接与连接时间
+    await act(async () => {
+      vi.advanceTimersByTime(3100);
+    });
+    await flush();
+    expect(container.textContent).toContain("已连接");
+    expect(container.textContent).toContain("已连接于");
+    expect(container.textContent).not.toContain("错误码：TIMEOUT");
+  } finally {
+    vi.useRealTimers();
+  }
+});
