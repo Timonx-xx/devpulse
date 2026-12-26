@@ -54,13 +54,14 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-test("三步首次向导支持 选Agent → 选项目 → 示例任务 全流程、跳过与重进标记", async () => {
+test("首次欢迎页展示品牌视觉、一句话价值与「开始设置」，进入后走完三步向导并支持返回与跳过", async () => {
   const onSelectAgent = vi.fn();
   const onSelectProject = vi.fn();
   const onSelectScratch = vi.fn();
   const onApplySample = vi.fn();
   const onSkip = vi.fn();
   const onOpenEnvCheck = vi.fn();
+  const onOpenTeamConnect = vi.fn();
 
   await act(async () => {
     root.render(
@@ -90,15 +91,44 @@ test("三步首次向导支持 选Agent → 选项目 → 示例任务 全流程
         onAddProject={async () => null}
         onAction={vi.fn()}
         onOpenEnvCheck={onOpenEnvCheck}
-        onOpenTeamConnect={vi.fn()}
+        onOpenTeamConnect={onOpenTeamConnect}
         onApplySample={onApplySample}
         onSkip={onSkip}
       />,
     );
   });
 
-  // Step 1: 选 Agent
+  // 默认先展示精致欢迎页（品牌视觉 + 一句话价值 + 开始设置），不直接摊开三步向导
+  expect(container.querySelector('[data-testid="onboarding-welcome"]')).not.toBeNull();
+  expect(container.querySelector(".ob-welcome-mark")).not.toBeNull();
+  expect(container.textContent).toContain("欢迎使用 DevPulse");
+  expect(container.textContent).toContain("统一调度多个 AI Agent");
+  expect(container.textContent).toContain("已检测到 2 个本机 Agent");
+  expect(container.querySelector('[data-testid="onboarding-step-1"]')).toBeNull();
+
+  // 次级快捷入口：加入团队 / 环境自检
+  const joinBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "加入团队")!;
+  await act(async () => joinBtn.click());
+  expect(onOpenTeamConnect).toHaveBeenCalledTimes(1);
+
+  const envBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "环境自检")!;
+  await act(async () => envBtn.click());
+  expect(onOpenEnvCheck).toHaveBeenCalledTimes(1);
+
+  // 点击「开始设置」进入 Step 1: 选 Agent
+  const startBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("开始设置"))!;
+  await act(async () => startBtn.click());
   expect(container.querySelector('[data-testid="onboarding-step-1"]')).not.toBeNull();
+
+  // 可返回欢迎页再重新进入
+  const backBtn = container.querySelector<HTMLButtonElement>('button[aria-label="返回欢迎页"]')!;
+  await act(async () => backBtn.click());
+  expect(container.querySelector('[data-testid="onboarding-welcome"]')).not.toBeNull();
+  const startAgainBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("开始设置"))!;
+  await act(async () => startAgainBtn.click());
+  expect(container.querySelector('[data-testid="onboarding-step-1"]')).not.toBeNull();
+
+  // Step 1: 选 Agent
   const claudeCard = [...container.querySelectorAll('button[role="radio"]')].find((b) =>
     b.textContent?.includes("Claude Code"),
   ) as HTMLButtonElement;

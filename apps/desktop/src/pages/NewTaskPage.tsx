@@ -829,12 +829,61 @@ export function NewTaskPage({
       >
       <div
         ref={stageRef}
-        className={"nt-stage" + (canvasLayout.narrow ? " narrow-stage" : "")}
+        className={"nt-stage" + (canvasLayout.narrow ? " narrow-stage" : "") + (showPilotChecklist ? " onboarding-mode" : "")}
         style={{
           width: `${canvasLayout.stageWidth}px`,
           transform: canvasLayout.scale !== 1 ? `scale(${canvasLayout.scale})` : undefined,
         }}
       >
+      {showPilotChecklist ? (
+        <div className="nt-onboarding-stage">
+          <OnboardingWizard
+            agents={agents}
+            discovered={discovered}
+            selectedAgentId={agentId}
+            onSelectAgent={onSelectAgent}
+            agentReady={agentReady}
+            agentProbing={agentProbing}
+            agentHint={agentHint}
+            funnel={funnel}
+            projects={projects}
+            selectedProjectId={projectId}
+            scratch={scratch}
+            inTeam={inTeam}
+            busy={busy || envChecking || agentsScanning || agentProbing || manualRechecking || manualProbe.state.running}
+            onSelectProject={(id) => {
+              setScratch(false);
+              setProjectId(id);
+              setLastFailure(null);
+            }}
+            onSelectScratch={() => {
+              setScratch(true);
+              setLastFailure(null);
+            }}
+            onAddProject={() => addProjectFlow((raw) => setLastFailure({ stage: "project", raw }), { skipScaffoldPrompt: true })}
+            onAction={handlePilotAction}
+            onOpenEnvCheck={() => actions.go({ kind: "settings", pane: "env_check" })}
+            onOpenTeamConnect={() => actions.enterNewTeamConnect()}
+            onApplySample={applySampleTask}
+            onSkip={dismissPilot}
+          />
+          {lastFailure && lastFailureHint && (
+            <HumanErrorCard
+              agentId={agentId}
+              agentName={activeName}
+              hint={lastFailureHint}
+              stage={lastFailure.stage}
+              onAction={handlePilotAction}
+              onProbeResult={(res) => {
+                applyProbeOutcome(res);
+                if (res.ok) setLastFailure(null);
+              }}
+              onDismiss={() => setLastFailure(null)}
+            />
+          )}
+        </div>
+      ) : (
+      <>
       <div className="nt-hero" data-tauri-drag-region>
         <AgentCluster current={agentId} />
         <h1 className="hero">
@@ -875,38 +924,6 @@ export function NewTaskPage({
         />
       </div>
       <div className="nt-dock">
-        {showPilotChecklist && (
-          <OnboardingWizard
-            agents={agents}
-            discovered={discovered}
-            selectedAgentId={agentId}
-            onSelectAgent={onSelectAgent}
-            agentReady={agentReady}
-            agentProbing={agentProbing}
-            agentHint={agentHint}
-            funnel={funnel}
-            projects={projects}
-            selectedProjectId={projectId}
-            scratch={scratch}
-            inTeam={inTeam}
-            busy={busy || envChecking || agentsScanning || agentProbing || manualRechecking || manualProbe.state.running}
-            onSelectProject={(id) => {
-              setScratch(false);
-              setProjectId(id);
-              setLastFailure(null);
-            }}
-            onSelectScratch={() => {
-              setScratch(true);
-              setLastFailure(null);
-            }}
-            onAddProject={() => addProjectFlow((raw) => setLastFailure({ stage: "project", raw }), { skipScaffoldPrompt: true })}
-            onAction={handlePilotAction}
-            onOpenEnvCheck={() => actions.go({ kind: "settings", pane: "env_check" })}
-            onOpenTeamConnect={() => actions.enterNewTeamConnect()}
-            onApplySample={applySampleTask}
-            onSkip={dismissPilot}
-          />
-        )}
         {lastFailure && lastFailureHint && (
           <HumanErrorCard
             agentId={agentId}
@@ -1205,6 +1222,8 @@ export function NewTaskPage({
             </div>
           )}
         </div>
+      )}
+      </>
       )}
       </div>
       </div>

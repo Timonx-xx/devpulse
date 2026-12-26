@@ -9,6 +9,7 @@ import { Icon } from "./Icon";
 import { HumanErrorCard } from "./PilotChecklist";
 
 export type OnboardingStep = 1 | 2 | 3;
+export type OnboardingStage = "welcome" | "setup";
 
 const FEATURED_AGENT_ORDER = ["codex", "claude", "gemini", "codebuddy", "opencode", "qwen"];
 
@@ -26,6 +27,7 @@ export interface OnboardingWizardProps {
   scratch: boolean;
   inTeam: boolean;
   busy?: boolean;
+  initialStage?: OnboardingStage;
   onSelectProject: (id: string) => void;
   onSelectScratch: () => void;
   onAddProject: () => Promise<string | null>;
@@ -43,8 +45,9 @@ const STEP_META: { step: OnboardingStep; title: string; subtitle: string }[] = [
 ];
 
 /**
- * 三步首次引导向导（选 Agent → 选项目 → 示例任务）：
- * - 可随时跳过（记录完成态不再打扰），也可在设置页/侧栏/新任务页随时重进；
+ * 首次使用欢迎页 + 三步设置向导（欢迎页 → 选 Agent → 选项目 → 示例任务）：
+ * - 首次进入先呈现克制精致的品牌欢迎页（品牌视觉 + 一句话价值 + 开始设置）；
+ * - 点击「开始设置」进入三步引导，可随时跳过（记录完成态不再打扰），也可在设置页/侧栏重进；
  * - 保留 `.pilot-card` 语义类以兼容既有首装就绪流与测试契约。
  */
 export function OnboardingWizard({
@@ -61,6 +64,7 @@ export function OnboardingWizard({
   scratch,
   inTeam,
   busy = false,
+  initialStage = "welcome",
   onSelectProject,
   onSelectScratch,
   onAddProject,
@@ -70,6 +74,7 @@ export function OnboardingWizard({
   onApplySample,
   onSkip,
 }: OnboardingWizardProps) {
+  const [stage, setStage] = useState<OnboardingStage>(initialStage);
   const [step, setStep] = useState<OnboardingStep>(1);
   const [showAllAgents, setShowAllAgents] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
@@ -79,6 +84,8 @@ export function OnboardingWizard({
     for (const d of discovered) m.set(d.id, d);
     return m;
   }, [discovered]);
+
+  const installedCount = useMemo(() => discovered.filter((d) => d.found).length, [discovered]);
 
   const sortedAgents = useMemo(() => {
     const list = agents.filter((a) => a.enabled);
@@ -128,17 +135,83 @@ export function OnboardingWizard({
           ? { cls: "pill team-st-warn", text: "需登录或检查" }
           : { cls: "pill", text: "状态未确认" };
 
+  if (stage === "welcome") {
+    return (
+      <section
+        className="pilot-card onboarding-wizard ob-welcome"
+        data-testid="onboarding-wizard"
+        aria-label="欢迎使用 DevPulse"
+      >
+        <div className="ob-welcome-inner" data-testid="onboarding-welcome">
+          <div className="ob-welcome-visual" aria-hidden="true">
+            <div className="ob-welcome-halo" />
+            <div className="ob-welcome-mark" />
+          </div>
+          <span className="ob-welcome-brand">DevPulse</span>
+          <h1 className="ob-welcome-title">欢迎使用 DevPulse</h1>
+          <p className="ob-welcome-desc">
+            在本机代码仓库中统一调度多个 AI Agent，隔离开发、清晰审阅并持续沉淀项目知识。
+          </p>
+          <div className="ob-welcome-meta">
+            <span>复用本机官方 CLI</span>
+            <span aria-hidden="true">·</span>
+            <span>隔离分支不乱代码</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {installedCount > 0 ? `已检测到 ${installedCount} 个本机 Agent` : "凭据不上传"}
+            </span>
+          </div>
+          <div className="ob-welcome-actions">
+            <button
+              type="button"
+              className="btn primary ob-welcome-cta"
+              onClick={() => {
+                setStep(1);
+                setStage("setup");
+              }}
+            >
+              开始设置
+              <Icon name="arrowRight" size={14} />
+            </button>
+          </div>
+          <div className="ob-welcome-links">
+            <button type="button" className="link small" onClick={onSkip}>
+              跳过引导
+            </button>
+            <span className="ob-welcome-sep" aria-hidden="true">·</span>
+            <button type="button" className="link small" onClick={onOpenTeamConnect}>
+              加入团队
+            </button>
+            <span className="ob-welcome-sep" aria-hidden="true">·</span>
+            <button type="button" className="link small" onClick={onOpenEnvCheck}>
+              环境自检
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section
-      className="pilot-card onboarding-wizard"
+      className="pilot-card onboarding-wizard ob-setup"
       data-testid="onboarding-wizard"
       aria-label="首次使用三步向导"
     >
       <div className="ob-head">
         <div className="ob-head-l">
+          <button
+            type="button"
+            className="btn ghost small ob-back-btn"
+            onClick={() => setStage("welcome")}
+            aria-label="返回欢迎页"
+          >
+            <Icon name="chevron" size={12} className="ob-back-ic" />
+            欢迎
+          </button>
           <span className={"dot " + (funnel.hasBlocker ? "dot-w" : "dot-ok")} />
           <strong>快速上手向导</strong>
-          <span className="pill">首装就绪检查 · 第 {step} / 3 步</span>
+          <span className="pill">第 {step} / 3 步</span>
         </div>
         <div className="ob-head-r">
           <button type="button" className="btn small" onClick={onOpenEnvCheck}>

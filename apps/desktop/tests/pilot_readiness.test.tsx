@@ -558,7 +558,16 @@ test("NewTaskPage 首次派活因空 Git 仓库失败时展示持久人话提示
     root.render(<NewTaskPage initialProject="p1" initialPrompt="帮我初始化项目说明" />);
   });
 
-  expect(container.textContent).toContain("首装就绪检查");
+  expect(container.textContent).toContain("欢迎使用 DevPulse");
+  expect(container.textContent).toContain("开始设置");
+  const skipBtn = [...container.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("跳过引导"),
+  );
+  expect(skipBtn).toBeTruthy();
+  await act(async () => {
+    skipBtn!.click();
+  });
+
   const sendBtn = container.querySelector<HTMLButtonElement>("button.send");
   expect(sendBtn).toBeTruthy();
   await act(async () => {
