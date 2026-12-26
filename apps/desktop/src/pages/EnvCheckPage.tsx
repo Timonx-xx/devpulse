@@ -1,0 +1,679 @@
+import { useEffect, useMemo, useState } from "react";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { agentDisplayName } from "../agent";
+import { agentState, codexState } from "../agentProbe";
+import {
+  api,
+  errText,
+  type AgentConnectivityResult,
+  type AgentProbe,
+  type CodexProbe,
+  type EnvSelfCheckReport,
+} from "../api";
+import { AgentSetup } from "../components/AgentSetup";
+import { Group } from "../components/Form";
+import { Icon } from "../components/Icon";
+import { reopenOnboardingWizard } from "../onboarding";
+import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
+
+type CheckLevel = "ok" | "warn" | "error" | "idle";
+
+const LEVEL_META: Record<CheckLevel, { label: string; dot: string; pill: string }> = {
+  ok: { label: "正常", dot: "dot-ok", pill: "pill team-st-ok" },
+  warn: { label: "需注意", dot: "dot-w", pill: "pill team-st-warn" },
+  error: { label: "异常", dot: "dot-bad", pill: "pill ec-pill-bad" },
+  idle: { label: "未配置", dot: "dot-n", pill: "pill" },
+};
+
+function formatClock(ms?: number | null): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/**
+ * 环境自检中心：
+ * 一页看清 Agent 登录 / 模型配置（含 5 秒 AI 连通实测回执）/ Hub 团队中心 / 飞书配置 / 目录与权限五大维度，
+ * 每项异常均提供精准中文原因与一键修复指引。
+ */
+export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: string) => void }) {
+  const agents = useStore((s) => s.agents);
+  const discovered = useStore((s) => s.discoveredAgents);
+  const activeTeam = useStore(activeTeamOf);
+
+  const [report, setReport] = useState<EnvSelfCheckReport | null>(null);
+  const [codexProbe, setCodexProbe] = useState<CodexProbe | null>(null);
+  const [otherProbe, setOtherProbe] = useState<AgentProbe | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [repairingCodex, setRepairingCodex] = useState(false);
+
+  const [pingBusy, setPingBusy] = useState(false);
+  const [pingElapsed, setPingElapsed] = useState(0);
+  const [pingResult, setPingResult] = useState<AgentConnectivityResult | null>(null);
+
+  const [teamFeishuStatus, setTeamFeishuStatus] = useState<{
+    configured: boolean;
+    botState: string;
+    botName?: string | null;
+    memberBound: boolean;
+    error?: string | null;
+  } | null>(null);
+
+  const runAll = async () => {
+    setLoading(true);
+    setLoadErr(null);
+    try {
+      const [rep] = await Promise.all([
+        api.envSelfCheck(),
+        actions.scanAgents().catch(() => []),
+      ]);
+      setReport(rep);
+
+      const targetAgent = rep.default_agent || "codex";
+      if (targetAgent === "codex") {
+        const p = await api.codexProbe().catch(() => null);
+        setCodexProbe(p);
+        setOtherProbe(null);
+      } else {
+        const p = await api.agentProbe(targetAgent).catch(() => null);
+        setOtherProbe(p);
+        setCodexProbe(null);
+      }
+
+      if (activeTeam?.connected) {
+        try {
+          const [capRes, stRes, bindRes] = await Promise.all([
+            api.hub<{ feishu?: { mode?: string } }>("GET", "/api/feishu/capabilities", undefined, activeTeam.space_id),
+            api.hub<{ status?: { state?: string; bot_name?: string | null; reason?: string | null } }>(
+              "GET",
+              "/api/feishu/bot/status",
+              undefined,
+              activeTeam.space_id,
+            ).catch(() => ({ status: undefined })),
+            api.hub<{ binding?: { open_id?: string } | null }>(
+              "GET",
+              "/api/feishu/oauth/binding",
+              undefined,
+              activeTeam.space_id,
+            ).catch(() => ({ binding: null })),
+          ]);
+          setTeamFeishuStatus({
+            configured: capRes?.feishu?.mode === "configured",
+            botState: stRes?.status?.state ?? "disconnected",
+            botName: stRes?.status?.bot_name ?? null,
+            memberBound: Boolean(bindRes?.binding?.open_id),
+            error: stRes?.status?.reason ?? null,
+          });
+        } catch (e) {
+          setTeamFeishuStatus({
+            configured: false,
+            botState: "disconnected",
+            memberBound: false,
+            error: errText(e),
+          });
+        }
+      } else {
+        setTeamFeishuStatus(null);
+      }
+    } catch (e) {
+      setLoadErr(errText(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void runAll();
+  }, [activeTeam?.space_id, activeTeam?.connected]);
+
+  const runConnectivityPing = async () => {
+    if (pingBusy) return;
+    const agentId = report?.default_agent || "codex";
+    setPingBusy(true);
+    setPingElapsed(0);
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setPingElapsed(Math.min(5000, Date.now() - started));
+    }, 150);
+    try {
+      const res = await api.agentConnectivityTest({
+        agentId,
+        model: report?.default_model ?? null,
+        effort: report?.default_effort ?? null,
+        timeoutMs: 5000,
+      });
+      setPingResult(res);
+      if (res.ok) {
+        toast("AI 连通实测通过", res.summary, "success");
+      } else {
+        toast("AI 连通实测未通过", res.error ?? res.summary, "warn");
+      }
+    } catch (e) {
+      const msg = errText(e);
+      setPingResult({
+        ok: false,
+        agent_id: agentId,
+        agent_name: agentDisplayName(agentId, agents),
+        model: report?.default_model ?? null,
+        elapsed_ms: Date.now() - started,
+        timed_out: false,
+        reply_preview: null,
+        mode: "live_turn",
+        summary: "连通测试调用失败",
+        error: msg,
+        fix_hint: "请检查 Agent 是否已安装并登录，或重新检测环境。",
+        fix_action: "open_agents",
+        checked_at: Date.now(),
+      });
+    } finally {
+      window.clearInterval(timer);
+      setPingBusy(false);
+    }
+  };
+
+  const handleRepairCodexConfig = async () => {
+    if (repairingCodex) return;
+    setRepairingCodex(true);
+    try {
+      const res = await api.codexConfigRepair();
+      toast("Codex 配置已备份并修复", res.message, "success");
+      await runAll();
+    } catch (e) {
+      toastError(e, "自动修复 config.toml 失败");
+    } finally {
+      setRepairingCodex(false);
+    }
+  };
+
+  const goPane = (pane: string) => {
+    if (onNavigatePane) onNavigatePane(pane);
+    else actions.go({ kind: "settings", pane });
+  };
+
+  const defaultAgentId = report?.default_agent || "codex";
+  const defaultAgentName = agentDisplayName(defaultAgentId, agents);
+  const discAgent = discovered.find((d) => d.id === defaultAgentId);
+  const installedCount = discovered.filter((d) => d.found).length;
+
+  // 1. Agent 登录状态判定
+  const agentCheck = useMemo((): { level: CheckLevel; summary: string; detail: string; actionKind?: "install" | "login" } => {
+    if (!report) return { level: "idle", summary: "等待检测…", detail: "" };
+    if (defaultAgentId === "codex") {
+      if (!codexProbe) return { level: "warn", summary: "未能读取 Codex 状态", detail: "请点右上角重新检测" };
+      const st = codexState(codexProbe);
+      if (st === "ready") {
+        return {
+          level: "ok",
+          summary: `Codex 已登录就绪${codexProbe.version ? `（${codexProbe.version}）` : ""}`,
+          detail: codexProbe.account_type ? `账号类型：${codexProbe.account_type}${codexProbe.plan_type ? ` · ${codexProbe.plan_type}` : ""}` : "本机登录有效",
+        };
+      }
+      if (st === "not_found") {
+        return { level: "error", summary: "未检测到 Codex CLI", detail: codexProbe.error || "请先安装 @openai/codex", actionKind: "install" };
+      }
+      if (st === "not_logged_in") {
+        return { level: "error", summary: "Codex 尚未登录", detail: codexProbe.error || "请在终端执行 codex login 后复检", actionKind: "login" };
+      }
+      return { level: "warn", summary: "Codex 状态暂未确认", detail: codexProbe.error || "探活超时，可尝试下方 5 秒连通实测" };
+    }
+    if (!otherProbe) {
+      if (discAgent && !discAgent.found) {
+        return { level: "error", summary: `未检测到 ${defaultAgentName}`, detail: discAgent.install_hint || "请先安装 CLI", actionKind: "install" };
+      }
+      return { level: "warn", summary: `${defaultAgentName} 状态待确认`, detail: "点击重新检测获取最新状态" };
+    }
+    const st = agentState(otherProbe);
+    if (st === "ready") {
+      return {
+        level: "ok",
+        summary: `${defaultAgentName} 已就绪${otherProbe.version ? `（${otherProbe.version}）` : ""}`,
+        detail: otherProbe.account_summary || otherProbe.protocol_info || "本机 CLI 可用",
+      };
+    }
+    if (st === "not_found") {
+      return { level: "error", summary: `未检测到 ${defaultAgentName}`, detail: otherProbe.error || "请先安装 CLI", actionKind: "install" };
+    }
+    if (st === "not_logged_in") {
+      return { level: "error", summary: `${defaultAgentName} 尚未登录`, detail: otherProbe.error || "请先在终端登录", actionKind: "login" };
+    }
+    return { level: "warn", summary: `${defaultAgentName} 状态未确认`, detail: otherProbe.error || "可点重新检测或运行 5 秒连通实测" };
+  }, [report, defaultAgentId, defaultAgentName, codexProbe, otherProbe, discAgent]);
+
+  // 2. 模型与 5 秒连通配置状态判定
+  const modelCheck = useMemo((): { level: CheckLevel; summary: string; detail: string } => {
+    if (!report) return { level: "idle", summary: "等待检测…", detail: "" };
+    const codexBroken =
+      defaultAgentId === "codex" &&
+      report.codex_config &&
+      report.codex_config.status !== "ok" &&
+      report.codex_config.status !== "missing";
+    if (codexBroken) {
+      return {
+        level: "error",
+        summary: "Codex config.toml 配置异常",
+        detail: report.codex_config!.summary,
+      };
+    }
+    if (pingResult && !pingResult.ok) {
+      return {
+        level: "error",
+        summary: pingResult.summary,
+        detail: pingResult.error || pingResult.fix_hint || "请检查模型和网络配置",
+      };
+    }
+    const modelLabel = report.default_model ? report.default_model : "跟随 Agent 默认模型";
+    const effortLabel = report.default_effort ? ` · 推理强度 ${report.default_effort}` : "";
+    if (pingResult?.ok) {
+      return {
+        level: "ok",
+        summary: `已通过 5 秒实测（${(pingResult.elapsed_ms / 1000).toFixed(1)}s）`,
+        detail: `模型：${modelLabel}${effortLabel} · 回执：${pingResult.reply_preview || "OK"}`,
+      };
+    }
+    return {
+      level: "ok",
+      summary: `当前模型：${modelLabel}${effortLabel}`,
+      detail: "建议点击「5 秒 AI 连通实测」获取真实响应回执",
+    };
+  }, [report, defaultAgentId, pingResult]);
+
+  // 3. Hub 团队中心状态判定
+  const hubCheck = useMemo((): { level: CheckLevel; summary: string; detail: string } => {
+    if (!report) return { level: "idle", summary: "等待检测…", detail: "" };
+    if (report.hub_spaces.length === 0) {
+      return {
+        level: "ok",
+        summary: "单人本机模式（无需 Hub）",
+        detail: "所有任务与配置保存在本机 SQLite；需要多人协作时可随时加入团队中心。",
+      };
+    }
+    const connected = report.hub_spaces.filter((h) => h.connected);
+    const broken = report.hub_spaces.filter((h) => !h.connected);
+    if (broken.length === 0) {
+      return {
+        level: "ok",
+        summary: `已连接 ${connected.length} 个团队中心`,
+        detail: connected.map((h) => `${h.name}（${h.stream_mode}）`).join(" · "),
+      };
+    }
+    return {
+      level: "error",
+      summary: `${broken.length} / ${report.hub_spaces.length} 个团队中心连接异常`,
+      detail: broken.map((h) => `${h.name}：${h.error || "未连接或登录已过期"}`).join("；"),
+    };
+  }, [report]);
+
+  // 4. 飞书配置状态判定
+  const feishuCheck = useMemo((): { level: CheckLevel; summary: string; detail: string } => {
+    if (!report) return { level: "idle", summary: "等待检测…", detail: "" };
+    if (activeTeam?.connected && teamFeishuStatus) {
+      if (!teamFeishuStatus.configured) {
+        return { level: "idle", summary: `团队「${activeTeam.name}」尚未配置飞书应用`, detail: "可前往飞书 5 步配置页由管理员扫码绑定（可选功能）" };
+      }
+      if (teamFeishuStatus.botState === "connected" && teamFeishuStatus.memberBound) {
+        return {
+          level: "ok",
+          summary: `团队飞书已连接（${teamFeishuStatus.botName || "团队机器人"}）`,
+          detail: "实时通道正常，你的飞书账号已绑定，可前往飞书页运行自动体检或发测试卡片",
+        };
+      }
+      if (teamFeishuStatus.botState === "connected" && !teamFeishuStatus.memberBound) {
+        return {
+          level: "warn",
+          summary: "团队机器人在线，但你尚未绑定个人飞书账号",
+          detail: "前往「设置 → 飞书绑定」生成 6 位绑定码，私聊机器人发送即可零配置绑定",
+        };
+      }
+      return {
+        level: "error",
+        summary: `团队飞书通道异常（${teamFeishuStatus.botState}）`,
+        detail: teamFeishuStatus.error || "请前往飞书配置页运行自动体检并按直达修复指引处理",
+      };
+    }
+    const f = report.feishu_local;
+    if (!f.bot_configured && !f.doc_configured) {
+      return { level: "idle", summary: "个人飞书尚未配置（可选）", detail: "如需在飞书里派活或同步多维表，可在「飞书绑定」按 5 步向导扫码接入" };
+    }
+    if (f.bot_configured && f.bot_state === "connected") {
+      return {
+        level: "ok",
+        summary: `个人飞书机器人已连接${f.bot_name ? `（${f.bot_name}）` : ""}`,
+        detail: f.bot_owner_name ? `已绑定账号：${f.bot_owner_name}` : "已连接飞书实时通道，建议发送验证消息确认双向回执",
+      };
+    }
+    if (f.bot_configured && !f.bot_enabled) {
+      return { level: "warn", summary: "个人飞书已配置但未启用", detail: "前往「设置 → 飞书绑定」开启机器人连接即可使用" };
+    }
+    return {
+      level: "error",
+      summary: `个人飞书连接未就绪（${f.bot_state}）`,
+      detail: f.bot_reason || "请前往「设置 → 飞书绑定」执行自动体检并查看精准修复指引",
+    };
+  }, [report, activeTeam, teamFeishuStatus]);
+
+  // 5. 目录与权限状态判定
+  const dirCheck = useMemo((): { level: CheckLevel; summary: string; detail: string } => {
+    if (!report) return { level: "idle", summary: "等待检测…", detail: "" };
+    const badDirs = report.directories.filter((d) => !d.ok);
+    const warnDirs = report.directories.filter((d) => d.ok && d.warning);
+    if (!report.git.ok) {
+      return {
+        level: "error",
+        summary: "本机未检测到可用 Git",
+        detail: report.git.error || "请先安装 Git（macOS 可运行 xcode-select --install，Windows 安装 Git for Windows）",
+      };
+    }
+    if (badDirs.length > 0) {
+      return {
+        level: "error",
+        summary: `${badDirs.length} 个目录不可读写`,
+        detail: badDirs.map((d) => `${d.label}（${d.warning || "权限不足"}）`).join("；"),
+      };
+    }
+    if (warnDirs.length > 0 || report.data_dir_on_c_drive) {
+      return {
+        level: "warn",
+        summary: `Git ${report.git.version || ""} 正常，数据目录有位置提醒`,
+        detail: warnDirs[0]?.warning || "当前数据目录位于系统盘，建议迁移至其他磁盘",
+      };
+    }
+    return {
+      level: "ok",
+      summary: `Git ${report.git.version || ""} 与 ${report.directories.length} 个目录读写权限全部正常`,
+      detail: `数据目录：${report.data_dir}`,
+    };
+  }, [report]);
+
+  const levels = [agentCheck.level, modelCheck.level, hubCheck.level, feishuCheck.level, dirCheck.level];
+  const okCount = levels.filter((l) => l === "ok").length;
+  const errCount = levels.filter((l) => l === "error").length;
+
+  return (
+    <div className="ec-page" data-testid="env-check-page">
+      <div className="ec-hero">
+        <div>
+          <div className="ec-hero-title">
+            <span className={"dot " + (errCount > 0 ? "dot-bad" : "dot-ok")} />
+            <b>环境自检中心</b>
+            <span className={"pill " + (errCount > 0 ? "team-st-warn" : "team-st-ok")}>
+              {okCount} / 5 项正常{errCount > 0 ? ` · ${errCount} 项待修复` : ""}
+            </span>
+          </div>
+          <p className="muted small">
+            一页核对 Agent 登录、模型与 5 秒 AI 连通、Hub 团队中心、飞书配置与目录权限，定位问题并直达修复。
+            {report?.checked_at ? ` 最近检测：${formatClock(report.checked_at)}` : ""}
+          </p>
+        </div>
+        <div className="ec-hero-acts">
+          <button type="button" className="btn small primary" disabled={loading} onClick={runAll}>
+            {loading ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={13} />重新全面检测</>}
+          </button>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => {
+              reopenOnboardingWizard();
+              actions.go({ kind: "new" });
+            }}
+          >
+            <Icon name="spark" size={13} />重新打开首次向导
+          </button>
+        </div>
+      </div>
+
+      {loadErr && (
+        <div className="banner warn" role="alert">
+          <Icon name="alert" />
+          <span className="banner-t">读取环境自检信息失败：{loadErr}</span>
+          <button type="button" className="btn small" onClick={runAll}>重试</button>
+        </div>
+      )}
+
+      {/* 1. Agent 登录状态 */}
+      <Group title="1. Agent 登录状态" note={`当前默认 Agent：${defaultAgentName} · 本机共扫描到 ${installedCount} 个已安装 CLI`}>
+        <div className="ec-card" data-testid="ec-card-agent">
+          <div className="ec-card-h">
+            <span className={"dot " + LEVEL_META[agentCheck.level].dot} />
+            <b>{agentCheck.summary}</b>
+            <span className={LEVEL_META[agentCheck.level].pill}>{LEVEL_META[agentCheck.level].label}</span>
+            <div className="spacer" />
+            <button type="button" className="btn small" onClick={() => goPane("engine")}>
+              管理 Agent
+            </button>
+          </div>
+          {agentCheck.detail && <div className="muted small">{agentCheck.detail}</div>}
+          {agentCheck.actionKind && (
+            <div className="ec-fix-box">
+              <div className="small"><b>修复指引：</b>完成下方安装或终端登录后，点击「重新全面检测」即可刷新。</div>
+              <AgentSetup
+                agentId={defaultAgentId}
+                action={agentCheck.actionKind}
+                hint={(agentCheck.actionKind === "install" ? discAgent?.install_hint : discAgent?.login_hint) ?? `${defaultAgentId} ${agentCheck.actionKind === "login" ? "login" : ""}`.trim()}
+                onRefresh={runAll}
+              />
+            </div>
+          )}
+        </div>
+      </Group>
+
+      {/* 2. 模型配置与 5 秒 AI 连通回执 */}
+      <Group title="2. 模型配置与 5 秒 AI 连通实测" note="发送最小只读探针（不创建任务、不修改文件），5 秒内返回真实模型响应耗时与回执。">
+        <div className="ec-card" data-testid="ec-card-model">
+          <div className="ec-card-h">
+            <span className={"dot " + LEVEL_META[modelCheck.level].dot} />
+            <b>{modelCheck.summary}</b>
+            <span className={LEVEL_META[modelCheck.level].pill}>{LEVEL_META[modelCheck.level].label}</span>
+            <div className="spacer" />
+            <button
+              type="button"
+              className="btn small primary"
+              data-testid="ec-ping-btn"
+              disabled={pingBusy || loading}
+              onClick={runConnectivityPing}
+            >
+              {pingBusy ? (
+                <><span className="spin" />实测中（{(pingElapsed / 1000).toFixed(1)}s / 5.0s）…</>
+              ) : (
+                <><Icon name="spark" size={13} />5 秒 AI 连通实测</>
+              )}
+            </button>
+          </div>
+          <div className="muted small">{modelCheck.detail}</div>
+
+          {pingResult && (
+            <div
+              className={"ec-ping-receipt " + (pingResult.ok ? "ok" : "bad")}
+              data-testid="ec-ping-receipt"
+              role="status"
+            >
+              <div className="ec-card-h">
+                <Icon name={pingResult.ok ? "checkCircle" : "alert"} size={14} />
+                <b>{pingResult.ok ? `回执已确认 · ${pingResult.summary}` : pingResult.summary}</b>
+                <span className="pill">{(pingResult.elapsed_ms / 1000).toFixed(2)}s</span>
+                <span className="small muted">{formatClock(pingResult.checked_at)}</span>
+              </div>
+              {pingResult.ok && pingResult.reply_preview && (
+                <div className="small">模型回复预览：<code>{pingResult.reply_preview}</code></div>
+              )}
+              {!pingResult.ok && (
+                <div className="ec-fix-box">
+                  {pingResult.error && <div className="small bad">原因：{pingResult.error}</div>}
+                  {pingResult.fix_hint && <div className="small"><b>修复指引：</b>{pingResult.fix_hint}</div>}
+                  <div className="ec-fix-acts">
+                    {pingResult.fix_action === "repair_codex_config" && (
+                      <button type="button" className="btn small primary" disabled={repairingCodex} onClick={handleRepairCodexConfig}>
+                        {repairingCodex ? "修复中…" : "一键备份并修复 config.toml"}
+                      </button>
+                    )}
+                    {(pingResult.fix_action === "install" || pingResult.fix_action === "login") && (
+                      <AgentSetup
+                        agentId={pingResult.agent_id}
+                        action={pingResult.fix_action}
+                        hint={
+                          (pingResult.fix_action === "install" ? discAgent?.install_hint : discAgent?.login_hint) ??
+                          `${pingResult.agent_id} ${pingResult.fix_action === "login" ? "login" : ""}`.trim()
+                        }
+                        onRefresh={runAll}
+                      />
+                    )}
+                    <button type="button" className="btn small" onClick={runConnectivityPing}>重试 5 秒实测</button>
+                    <button type="button" className="btn small" onClick={() => goPane("engine")}>检查 Agent 与模型设置</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {defaultAgentId === "codex" &&
+            report?.codex_config &&
+            report.codex_config.status !== "ok" &&
+            report.codex_config.status !== "missing" && (
+              <div className="ec-fix-box">
+                <div className="small bad">检测到 Codex 配置文件异常：{report.codex_config.summary}</div>
+                <div className="ec-fix-acts">
+                  {report.codex_config.can_auto_repair && (
+                    <button type="button" className="btn small primary" disabled={repairingCodex} onClick={handleRepairCodexConfig}>
+                      {repairingCodex ? "备份并修复中…" : "一键备份并修复 config.toml"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => openPath(report.codex_config!.config_dir).catch((e) => toastError(e, "打开目录失败"))}
+                  >
+                    <Icon name="folder" size={12} />打开配置目录
+                  </button>
+                </div>
+              </div>
+            )}
+        </div>
+      </Group>
+
+      {/* 3. Hub 团队中心状态 */}
+      <Group title="3. Hub 团队中心配置" note="单人使用无需任何服务器；团队模式下检查中心可达性与实时事件通道。">
+        <div className="ec-card" data-testid="ec-card-hub">
+          <div className="ec-card-h">
+            <span className={"dot " + LEVEL_META[hubCheck.level].dot} />
+            <b>{hubCheck.summary}</b>
+            <span className={LEVEL_META[hubCheck.level].pill}>{LEVEL_META[hubCheck.level].label}</span>
+            <div className="spacer" />
+            {report && report.hub_spaces.length > 0 ? (
+              <button type="button" className="btn small" onClick={() => actions.go({ kind: "team" })}>
+                前往团队管理
+              </button>
+            ) : (
+              <button type="button" className="btn small" onClick={() => actions.enterNewTeamConnect()}>
+                加入或部署团队…
+              </button>
+            )}
+          </div>
+          <div className="muted small">{hubCheck.detail}</div>
+          {report && report.hub_spaces.length > 0 && (
+            <div className="ec-sublist">
+              {report.hub_spaces.map((h) => (
+                <div key={h.space_id} className="ec-subrow">
+                  <span className={"dot " + (h.connected ? "dot-ok" : "dot-bad")} />
+                  <b>{h.name}</b>
+                  <code className="small muted">{h.url || "未填地址"}</code>
+                  <span className="pill">{h.connected ? `实时通道：${h.stream_mode}` : "离线"}</span>
+                  {!h.connected && (
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      onClick={() => {
+                        actions.selectSpace(h.space_id);
+                        actions.go({ kind: "team" });
+                      }}
+                    >
+                      去重连/更换地址
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Group>
+
+      {/* 4. 飞书配置状态 */}
+      <Group title="4. 飞书接入配置" note="覆盖个人版与团队版机器人实时通道、文档凭证与成员账号绑定状态。">
+        <div className="ec-card" data-testid="ec-card-feishu">
+          <div className="ec-card-h">
+            <span className={"dot " + LEVEL_META[feishuCheck.level].dot} />
+            <b>{feishuCheck.summary}</b>
+            <span className={LEVEL_META[feishuCheck.level].pill}>{LEVEL_META[feishuCheck.level].label}</span>
+            <div className="spacer" />
+            <button type="button" className="btn small primary" onClick={() => goPane("feishu")}>
+              前往飞书 5 步配置
+            </button>
+          </div>
+          <div className="muted small">{feishuCheck.detail}</div>
+          {feishuCheck.level === "error" && (
+            <div className="ec-fix-box">
+              <div className="small">
+                <b>修复指引：</b>前往「飞书绑定」点击「运行自动体检」，系统会自动定位版本发布、可用范围或表格协作者权限并给出直达链接。
+              </div>
+            </div>
+          )}
+        </div>
+      </Group>
+
+      {/* 5. 目录与权限状态 */}
+      <Group title="5. 目录权限与 Git 环境" note="实时验证本机 Git、数据目录、执行区与项目目录的可读可写权限。">
+        <div className="ec-card" data-testid="ec-card-dirs">
+          <div className="ec-card-h">
+            <span className={"dot " + LEVEL_META[dirCheck.level].dot} />
+            <b>{dirCheck.summary}</b>
+            <span className={LEVEL_META[dirCheck.level].pill}>{LEVEL_META[dirCheck.level].label}</span>
+            <div className="spacer" />
+            <button type="button" className="btn small" onClick={() => goPane("storage")}>
+              数据目录设置
+            </button>
+          </div>
+          <div className="muted small">{dirCheck.detail}</div>
+
+          {report && !report.git.ok && (
+            <div className="ec-fix-box">
+              <div className="small bad">Git 缺失或不可执行：{report.git.error || "未在 PATH 找到 git"}</div>
+              <div className="small">
+                <b>修复指引：</b>
+                {report.os === "macos"
+                  ? "在终端运行 xcode-select --install 安装命令行工具后点击重新检测。"
+                  : "请安装 Git for Windows 并勾选「Add Git to PATH」，重启 DevPulse 后复检。"}
+              </div>
+            </div>
+          )}
+
+          {report && report.directories.length > 0 && (
+            <div className="ec-sublist">
+              {report.directories.map((d) => (
+                <div key={d.id} className="ec-subrow">
+                  <span className={"dot " + (!d.ok ? "dot-bad" : d.warning ? "dot-w" : "dot-ok")} />
+                  <b>{d.label}</b>
+                  <code className="small muted ec-path" title={d.path}>{d.path}</code>
+                  <span className={"pill " + (!d.ok ? "ec-pill-bad" : d.warning ? "team-st-warn" : "team-st-ok")}>
+                    {!d.exists ? "不存在" : d.readable && d.writable ? "可读写" : d.readable ? "只读" : "无权限"}
+                  </span>
+                  {d.exists && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => openPath(d.path).catch((e) => toastError(e, "打开目录失败"))}
+                    >
+                      打开目录
+                    </button>
+                  )}
+                  {(!d.ok || d.warning) && d.fix_hint && (
+                    <div className="ec-subrow-hint small">{d.warning ? `${d.warning} · ` : ""}{d.fix_hint}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Group>
+    </div>
+  );
+}

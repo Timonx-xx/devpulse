@@ -14,7 +14,7 @@ use std::time::Duration;
 use devpulse_core::ids::now_ms;
 use devpulse_core::model::{TaskDetail, TurnStatus};
 use devpulse_feishu::BotStatusSnapshot;
-use devpulse_runner::{EngineEvent, codex_config, git, storage};
+use devpulse_runner::{EngineEvent, codex_config, git, kb_qa, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{Manager, State};
@@ -2281,4 +2281,271 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn check_directory_rw_handles_writable_and_missing_dirs() {
+        let base = std::env::temp_dir().join(format!("devpulse-diag-test-{}", devpulse_core::ids::new_id()));
+        fs::create_dir_all(&base).expect("create temp test dir");
+        let ok = check_directory_rw("data_dir", "数据目录", &base, false);
+        assert!(ok.ok);
+        assert!(ok.exists);
+        assert!(ok.readable);
+        assert!(ok.writable);
+        assert!(ok.warning.is_none());
+
+        let missing_path = base.join("does-not-exist-dir");
+        let miss = check_directory_rw("missing", "缺失目录", &missing_path, true);
+        assert!(!miss.ok);
+        assert!(!miss.exists);
+        assert_eq!(miss.is_git_repo, Some(false));
+        assert!(miss.fix_hint.is_some());
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+// ---------------------------------------------------------------- 环境自检中心 & 5 秒 AI 连通实测
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirPermissionCheck {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub exists: bool,
+    pub readable: bool,
+    pub writable: bool,
+    pub is_git_repo: Option<bool>,
+    pub ok: bool,
+    pub warning: Option<String>,
+    pub fix_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeishuLocalSummary {
+    pub bot_enabled: bool,
+    pub bot_configured: bool,
+    pub bot_state: String,
+    pub bot_name: Option<String>,
+    pub bot_owner_name: Option<String>,
+    pub bot_reason: Option<String>,
+    pub doc_configured: bool,
+    pub doc_oauth_bound: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubCheckItem {
+    pub space_id: String,
+    pub name: String,
+    pub url: String,
+    pub connected: bool,
+    pub stream_mode: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvSelfCheckReport {
+    pub checked_at: i64,
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub git: git::GitProbe,
+    pub default_agent: String,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub codex_config: Option<codex_config::CodexConfigDiagnosis>,
+    pub data_dir: String,
+    pub exec_dir: String,
+    pub data_dir_on_c_drive: bool,
+    pub directories: Vec<DirPermissionCheck>,
+    pub feishu_local: FeishuLocalSummary,
+    pub hub_spaces: Vec<HubCheckItem>,
+}
+
+/// 实测目标目录是否存在、可读、可写（通过创建后即删的隐藏探测文件验证写权限，不留残余）。
+pub fn check_directory_rw(id: &str, label: &str, path: &Path, check_git: bool) -> DirPermissionCheck {
+    let display = storage::strip_verbatim_prefix(&path.to_string_lossy());
+    if !path.exists() {
+        return DirPermissionCheck {
+            id: id.into(),
+            label: label.into(),
+            path: display,
+            exists: false,
+            readable: false,
+            writable: false,
+            is_git_repo: check_git.then_some(false),
+            ok: false,
+            warning: Some("目录不存在或尚未挂载".into()),
+            fix_hint: Some("请检查磁盘/移动硬盘是否连接，或在设置中重新选择有效目录。".into()),
+        };
+    }
+    let readable = fs::read_dir(path).is_ok();
+    let probe_name = format!(".devpulse-rw-probe-{}.tmp", devpulse_core::ids::new_id());
+    let probe_path = path.join(probe_name);
+    let writable = match OpenOptions::new().create_new(true).write(true).open(&probe_path) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe_path);
+            true
+        }
+        Err(_) => false,
+    };
+    let is_git_repo = if check_git {
+        Some(path.join(".git").exists())
+    } else {
+        None
+    };
+    let ok = readable && writable;
+    let (warning, fix_hint) = if !readable {
+        (
+            Some("无目录读取权限".into()),
+            Some("请检查操作系统文件夹访问权限，或将目录迁至当前用户有权限的路径。".into()),
+        )
+    } else if !writable {
+        (
+            Some("目录只读，无法写入数据或临时文件".into()),
+            Some("请授予当前用户写权限，或在「设置 → 数据目录」更换到可写目录。".into()),
+        )
+    } else {
+        (None, None)
+    };
+    DirPermissionCheck {
+        id: id.into(),
+        label: label.into(),
+        path: display,
+        exists: true,
+        readable,
+        writable,
+        is_git_repo,
+        ok,
+        warning,
+        fix_hint,
+    }
+}
+
+#[tauri::command]
+pub async fn env_self_check(
+    st: State<'_, AppState>,
+    feishu_svc: State<'_, feishu::Handle>,
+    feishu_bot: State<'_, feishu::BotHandle>,
+) -> Result<EnvSelfCheckReport, String> {
+    let config_dir = st.config_dir.clone();
+    let default_dir = st.default_data_dir.clone();
+    let active_dir = st.engine.data_dir();
+    let from_env = st.from_env;
+    let settings = st.engine.settings();
+    let default_agent = settings
+        .default_agent
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "codex".to_string());
+
+    let local_projects: Vec<(String, String, String)> = {
+        let store = st.engine.store();
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        s.list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.local_path.map(|lp| (p.project.id, p.project.name, lp)))
+            .take(5)
+            .collect()
+    };
+
+    let (git_probe, st_info, directories) = tauri::async_runtime::spawn_blocking(move || {
+        let git_probe = git::probe();
+        let st_info = storage::storage_info(&config_dir, &default_dir, &active_dir, from_env);
+        let mut dirs = Vec::new();
+        let data_path = PathBuf::from(&st_info.data_dir);
+        let mut data_chk = check_directory_rw("data_dir", "数据目录", &data_path, false);
+        if st_info.on_c_drive && data_chk.warning.is_none() {
+            data_chk.warning = Some("当前位于 Windows C 盘，建议迁至非系统盘".into());
+            data_chk.fix_hint = Some("前往「设置 → 数据目录」一键安全迁移到 D 盘或其他非系统盘。".into());
+        }
+        dirs.push(data_chk);
+
+        let exec_path = PathBuf::from(&st_info.exec_dir);
+        if st_info.exec_dir != st_info.data_dir {
+            dirs.push(check_directory_rw("exec_dir", "执行区目录", &exec_path, false));
+        }
+
+        for (pid, pname, lp) in local_projects {
+            dirs.push(check_directory_rw(
+                &format!("project:{pid}"),
+                &format!("项目目录 · {pname}"),
+                Path::new(&lp),
+                true,
+            ));
+        }
+        (git_probe, st_info, dirs)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let codex_cfg = codex_config::diagnose().await.ok();
+
+    let bot_view = feishu_bot.config_view().ok();
+    let doc_view = feishu_svc.config_view().ok();
+    let feishu_local = FeishuLocalSummary {
+        bot_enabled: bot_view.as_ref().is_some_and(|b| b.enabled),
+        bot_configured: bot_view.as_ref().is_some_and(|b| !b.app_id.is_empty() && b.has_app_secret),
+        bot_state: bot_view
+            .as_ref()
+            .map(|b| serde_json::to_value(b.status.state).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "disconnected".into()))
+            .unwrap_or_else(|| "disconnected".into()),
+        bot_name: bot_view.as_ref().and_then(|b| b.status.bot_name.clone()),
+        bot_owner_name: bot_view.as_ref().and_then(|b| b.owner_name.clone()),
+        bot_reason: bot_view.as_ref().and_then(|b| b.status.reason.clone()),
+        doc_configured: doc_view.as_ref().is_some_and(|d| !d.app_id.is_empty() && d.has_app_secret),
+        doc_oauth_bound: doc_view.as_ref().is_some_and(|d| d.identity.is_some()),
+    };
+
+    let streams = st.hub_streams.statuses();
+    let hub_spaces = {
+        let store = st.engine.store();
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        s.list_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|sp| sp.kind == devpulse_core::model::SpaceKind::Team)
+            .map(|sp| {
+                let st_item = streams.iter().find(|x| x.space_id == sp.id);
+                HubCheckItem {
+                    space_id: sp.id.clone(),
+                    name: sp.name.clone(),
+                    url: sp.hub_url.unwrap_or_default(),
+                    connected: st_item.is_some_and(|x| x.connected),
+                    stream_mode: st_item.map(|x| x.mode.clone()).unwrap_or_else(|| "disconnected".into()),
+                    error: st_item.and_then(|x| x.error.clone()),
+                }
+            })
+            .collect()
+    };
+
+    Ok(EnvSelfCheckReport {
+        checked_at: now_ms(),
+        app_version: env!("DEVPULSE_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        git: git_probe,
+        default_agent,
+        default_model: settings.model,
+        default_effort: settings.effort,
+        codex_config: codex_cfg,
+        data_dir: st_info.data_dir,
+        exec_dir: st_info.exec_dir,
+        data_dir_on_c_drive: st_info.on_c_drive,
+        directories,
+        feishu_local,
+        hub_spaces,
+    })
+}
+
+#[tauri::command]
+pub async fn agent_connectivity_test(
+    qa: State<'_, Arc<kb_qa::KbQaService>>,
+    agent_id: String,
+    model: Option<String>,
+    effort: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<kb_qa::AgentConnectivityResult, String> {
+    Ok(qa
+        .connectivity_ping(&agent_id, model, effort, timeout_ms)
+        .await)
 }

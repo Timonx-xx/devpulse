@@ -21,13 +21,15 @@ import { NavLight } from "../components/Status";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectorsSection } from "./ConnectorsSection";
+import { EnvCheckPage } from "./EnvCheckPage";
 import { addProjectFlow } from "./NewTaskPage";
 import { FeishuDocsSettings, FeishuSection } from "./FeishuSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "feishu_docs" | "connectors" | "sync" | "about";
+type Pane = "general" | "env_check" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "feishu_docs" | "connectors" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观与常规", "sliders"],
+  ["env_check", "环境自检", "shield"],
   ["engine", "Agent", "spark"],
   ["prompt", "规范与知识库", "book"],
   ["projects", "项目", "folder"],
@@ -83,7 +85,8 @@ export function SettingsPage({
     try { await actions.saveSettings(next); saved.current = key; toast("设置已保存", undefined, "success"); } catch (e) { toastError(e); }
   };
   const view: Record<Pane, ReactNode> = {
-    general: <Look s={s} save={save} />,
+    general: <Look s={s} save={save} onOpenEnvCheck={() => setPane("env_check")} />,
+    env_check: <EnvCheckPage onNavigatePane={(next) => setPane(resolvePane(next))} />,
     engine: s && (
       <AgentsSection
         s={s}
@@ -139,7 +142,15 @@ export function formatArchiveWhen(c: Pick<AutoArchiveCandidate, "status" | "rema
   return `${days} 天后归档`;
 }
 
-function Look({ s, save }: { s: EngineSettings | null; save: (next: EngineSettings) => Promise<void> }) {
+function Look({
+  s,
+  save,
+  onOpenEnvCheck,
+}: {
+  s: EngineSettings | null;
+  save: (next: EngineSettings) => Promise<void>;
+  onOpenEnvCheck?: () => void;
+}) {
   const theme = useTheme();
   const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("ask");
   const [savingClose, setSavingClose] = useState(false);
@@ -193,6 +204,25 @@ function Look({ s, save }: { s: EngineSettings | null; save: (next: EngineSettin
             onChange={updateCloseBehavior}
             options={CLOSE_BEHAVIOR_OPTIONS}
           />
+        </Row>
+      </Group>
+      <Group title="首次向导与环境自检" note="随时重新走一遍 3 步快速上手向导，或进入环境自检中心核对配置。">
+        <Row label="首次使用向导" desc="选 Agent → 选项目 → 安全只读示例任务">
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => {
+              reopenPilot();
+              actions.go({ kind: "new" });
+            }}
+          >
+            <Icon name="spark" size={13} />重新打开首次向导
+          </button>
+          {onOpenEnvCheck && (
+            <button type="button" className="btn small" onClick={onOpenEnvCheck}>
+              <Icon name="shield" size={13} />打开环境自检
+            </button>
+          )}
         </Row>
       </Group>
       <DesktopExperienceSection />

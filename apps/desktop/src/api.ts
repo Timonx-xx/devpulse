@@ -1689,6 +1689,73 @@ export interface GitProbe {
   raw_output: string | null;
   error: string | null;
 }
+export interface DirPermissionCheck {
+  id: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  readable: boolean;
+  writable: boolean;
+  is_git_repo?: boolean | null;
+  ok: boolean;
+  warning?: string | null;
+  fix_hint?: string | null;
+}
+
+export interface FeishuLocalSummary {
+  bot_enabled: boolean;
+  bot_configured: boolean;
+  bot_state: string;
+  bot_name?: string | null;
+  bot_owner_name?: string | null;
+  bot_reason?: string | null;
+  doc_configured: boolean;
+  doc_oauth_bound: boolean;
+}
+
+export interface HubCheckItem {
+  space_id: string;
+  name: string;
+  url: string;
+  connected: boolean;
+  stream_mode: string;
+  error?: string | null;
+}
+
+export interface EnvSelfCheckReport {
+  checked_at: number;
+  app_version: string;
+  os: string;
+  arch: string;
+  git: GitProbe;
+  default_agent: string;
+  default_model?: string | null;
+  default_effort?: string | null;
+  codex_config?: CodexConfigDiagnosis | null;
+  data_dir: string;
+  exec_dir: string;
+  data_dir_on_c_drive: boolean;
+  directories: DirPermissionCheck[];
+  feishu_local: FeishuLocalSummary;
+  hub_spaces: HubCheckItem[];
+}
+
+export interface AgentConnectivityResult {
+  ok: boolean;
+  agent_id: string;
+  agent_name: string;
+  model?: string | null;
+  elapsed_ms: number;
+  timed_out: boolean;
+  reply_preview?: string | null;
+  mode: string;
+  summary: string;
+  error?: string | null;
+  fix_hint?: string | null;
+  fix_action?: "install" | "login" | "repair_codex_config" | "open_agents" | "retry" | string | null;
+  checked_at: number;
+}
+
 export interface PilotEnvCheck {
   app_version: string;
   build_tag?: string | null;
@@ -2390,6 +2457,14 @@ export interface DesktopCapabilities {
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   pilotEnvCheck: () => invoke<PilotEnvCheck>("pilot_env_check"),
+  envSelfCheck: () => invoke<EnvSelfCheckReport>("env_self_check"),
+  agentConnectivityTest: (req: { agentId: string; model?: string | null; effort?: string | null; timeoutMs?: number }) =>
+    invoke<AgentConnectivityResult>("agent_connectivity_test", {
+      agentId: req.agentId,
+      model: req.model ?? null,
+      effort: req.effort ?? null,
+      timeoutMs: req.timeoutMs ?? 5000,
+    }),
   desktopFrontendReady: () => invoke<void>("desktop_frontend_ready"),
   desktopCapabilities: () => invoke<DesktopCapabilities>("desktop_capabilities"),
   getAutostart: () => invoke<AutostartState>("get_autostart"),

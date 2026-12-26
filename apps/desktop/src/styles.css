@@ -2375,3 +2375,22 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 @media (max-width: 720px) {
   .ob-stepper, .ob-agent-grid, .ob-proj-grid, .ob-sample-grid, .nt-sample-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 环境自检中心 */
+.ec-page { display: flex; flex-direction: column; gap: 14px; }
+.ec-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border: 1px solid var(--sep); border-radius: var(--r-lg); background: var(--win2); }
+.ec-hero-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ec-hero p { margin: 4px 0 0; }
+.ec-hero-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ec-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
+.ec-card-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ec-pill-bad { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.ec-fix-box { display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; border-radius: var(--r-md); background: var(--fill); border-left: 3px solid var(--warn); }
+.ec-fix-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ec-ping-receipt { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--r-md); border: 1px solid var(--sep); background: var(--win); }
+.ec-ping-receipt.ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--sep)); background: color-mix(in srgb, var(--ok) 6%, var(--win)); }
+.ec-ping-receipt.bad { border-color: color-mix(in srgb, var(--danger) 40%, var(--sep)); }
+.ec-sublist { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.ec-subrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border-radius: var(--r-sm); background: var(--fill); }
+.ec-path { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ec-subrow-hint { flex: 1 1 100%; color: var(--l2); padding-left: 14px; }

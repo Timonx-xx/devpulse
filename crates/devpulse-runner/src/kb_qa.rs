@@ -80,6 +80,79 @@ pub struct KbQaRequest {
     pub thread_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConnectivityResult {
+    pub ok: bool,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub model: Option<String>,
+    pub elapsed_ms: u64,
+    pub timed_out: bool,
+    pub reply_preview: Option<String>,
+    /// `live_turn`（真实只读对话回执）或 `rpc_handshake`（协议握手回执）
+    pub mode: String,
+    pub summary: String,
+    pub error: Option<String>,
+    pub fix_hint: Option<String>,
+    /// `install` | `login` | `repair_codex_config` | `open_agents` | `retry`
+    pub fix_action: Option<String>,
+    pub checked_at: i64,
+}
+
+/// 将 5 秒 AI 连通实测的失败原因分类为结构化修复建议。
+pub fn classify_connectivity_error(agent_id: &str, raw: &str) -> (String, Option<String>) {
+    let low = raw.to_ascii_lowercase();
+    if low.contains("config.toml")
+        || low.contains("invalid type: string")
+        || low.contains("expected a boolean")
+        || low.contains("toml")
+    {
+        return (
+            "检测到 ~/.codex/config.toml 配置格式异常，可点下方按钮自动备份并修复。".into(),
+            Some("repair_codex_config".into()),
+        );
+    }
+    if low.contains("未检测到")
+        || low.contains("not found")
+        || low.contains("enoent")
+        || low.contains("未在 path")
+    {
+        return (
+            format!("本机尚未安装 {agent_id} CLI，请先安装后再重试。"),
+            Some("install".into()),
+        );
+    }
+    if low.contains("not logged in")
+        || low.contains("not authenticated")
+        || low.contains("未登录")
+        || low.contains("auth_required")
+        || low.contains("unauthorized")
+        || low.contains("401")
+        || low.contains("login")
+    {
+        return (
+            format!("{agent_id} 登录已失效或尚未登录，请在终端重新登录后复测。"),
+            Some("login".into()),
+        );
+    }
+    if low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("超时")
+        || low.contains("dns")
+        || low.contains("connect")
+        || low.contains("network")
+    {
+        return (
+            "请求超时或网络受阻，请检查代理/网络连接，或切换响应更快的模型后重试。".into(),
+            Some("retry".into()),
+        );
+    }
+    (
+        "请检查 Agent 配置、可用模型与本机网络后重试。".into(),
+        Some("open_agents".into()),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct CustomPromptRequest {
     pub project_root: PathBuf,
@@ -605,6 +678,234 @@ impl KbQaService {
             }
         }
     }
+
+    /// 5 秒 AI 连通实测：发送极短只读探针（不写任务表、不改文件），返回往返耗时与回执/修复指引。
+    pub async fn connectivity_ping(
+        &self,
+        agent_id: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> AgentConnectivityResult {
+        let started = std::time::Instant::now();
+        let timeout_ms = timeout_ms.unwrap_or(5_000).clamp(2_000, 15_000);
+        let agent = agent_id.trim().to_ascii_lowercase();
+        let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+        let agent_name = self
+            .engine
+            .agents_list()
+            .into_iter()
+            .find(|a| a.id == agent)
+            .map(|a| a.name)
+            .unwrap_or_else(|| agent.clone());
+        let model_clean = model.filter(|m| !m.trim().is_empty());
+        let effort_clean = effort.filter(|e| !e.trim().is_empty());
+
+        let fail = |elapsed_ms: u64, timed_out: bool, err: String, mode: &str| {
+            let (fix_hint, fix_action) = if timed_out {
+                (
+                    "5 秒内未收到回复：可能是网络代理较慢、模型首次冷启动或账号需重新登录。请检查网络后重试，或点击「Agent 设置」核对登录状态。".to_string(),
+                    Some("retry".to_string()),
+                )
+            } else {
+                classify_connectivity_error(&agent, &err)
+            };
+            AgentConnectivityResult {
+                ok: false,
+                agent_id: agent.clone(),
+                agent_name: agent_name.clone(),
+                model: model_clean.clone(),
+                elapsed_ms,
+                timed_out,
+                reply_preview: None,
+                mode: mode.to_string(),
+                summary: if timed_out {
+                    format!("超过 {:.0} 秒未收到回复", timeout_ms as f64 / 1000.0)
+                } else {
+                    "AI 连通测试未通过".to_string()
+                },
+                error: Some(err),
+                fix_hint: Some(fix_hint),
+                fix_action,
+                checked_at: ids::now_ms(),
+            }
+        };
+
+        // 其余 ACP / Grok 等驱动走限时探活握手验证
+        if !matches!(agent.as_str(), "codex" | "claude" | "opencode" | "gemini") {
+            let fut = self.engine.agent_probe(&agent);
+            return match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), fut).await {
+                Ok(Ok(p)) if p.ok => {
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    AgentConnectivityResult {
+                        ok: true,
+                        agent_id: agent,
+                        agent_name,
+                        model: model_clean,
+                        elapsed_ms: elapsed,
+                        timed_out: false,
+                        reply_preview: p.account_summary.or(p.protocol_info),
+                        mode: "rpc_handshake".into(),
+                        summary: format!("协议握手连通正常（{:.1}s）", elapsed as f64 / 1000.0),
+                        error: None,
+                        fix_hint: None,
+                        fix_action: None,
+                        checked_at: ids::now_ms(),
+                    }
+                }
+                Ok(Ok(p)) => fail(
+                    started.elapsed().as_millis() as u64,
+                    false,
+                    p.error.unwrap_or_else(|| format!("{} 未就绪", p.name)),
+                    "rpc_handshake",
+                ),
+                Ok(Err(e)) => fail(started.elapsed().as_millis() as u64, false, e.to_string(), "rpc_handshake"),
+                Err(_) => fail(started.elapsed().as_millis() as u64, true, "协议握手超时".into(), "rpc_handshake"),
+            };
+        }
+
+        // 先快速校验 CLI 可执行文件存在
+        if agent == "codex" {
+            if codex::locate().is_none() {
+                return fail(
+                    started.elapsed().as_millis() as u64,
+                    false,
+                    "未检测到 codex 命令，请先安装并登录 Codex".into(),
+                    "live_turn",
+                );
+            }
+        } else {
+            let bin = match agent.as_str() {
+                "claude" => locate_cli("DEVPULSE_CLAUDE_BIN", "claude", &[".local/bin/claude", ".claude/local/claude"]),
+                "opencode" => locate_cli("DEVPULSE_OPENCODE_BIN", "opencode", &[".local/bin/opencode", ".opencode/bin/opencode"]),
+                "gemini" => locate_cli("DEVPULSE_GEMINI_BIN", "gemini", &[".local/bin/gemini"]),
+                _ => None,
+            };
+            if bin.is_none() {
+                return fail(
+                    started.elapsed().as_millis() as u64,
+                    false,
+                    format!("未检测到 {agent} 命令，请先安装并登录 {agent_name}"),
+                    "live_turn",
+                );
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(String::new()));
+        let (done_tx, done_rx) = oneshot::channel::<(String, Option<String>)>();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let buf_cb = buf.clone();
+        let done_cb = done_tx.clone();
+
+        let emit: QaEmit = Arc::new(move |ev: KbQaEvent| match ev {
+            KbQaEvent::Delta { kind, delta, .. } if kind == "agent" => {
+                let mut g = buf_cb.lock().unwrap_or_else(|e| e.into_inner());
+                if g.len() < 512 {
+                    g.push_str(&delta);
+                }
+            }
+            KbQaEvent::Done { status, error, .. } => {
+                if let Some(tx) = done_cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send((status, error));
+                }
+            }
+            _ => {}
+        });
+
+        let req = CustomPromptRequest {
+            project_root: std::env::temp_dir(),
+            agent: agent.clone(),
+            model: model_clean.clone(),
+            effort: effort_clean,
+            system_prompt: "You are running a 5-second connectivity health check. Reply with only OK. Do not call tools or modify files.".into(),
+            prompt: "Reply with exactly: OK".into(),
+        };
+
+        let qa_id = match self.start_custom(req, emit).await {
+            Ok(id) => id,
+            Err(e) => return fail(started.elapsed().as_millis() as u64, false, e, "live_turn"),
+        };
+
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), done_rx).await {
+            Ok(Ok((status, _error))) if status == "completed" => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let preview = buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .trim()
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                let preview = if preview.is_empty() {
+                    Some("OK".to_string())
+                } else {
+                    Some(preview)
+                };
+                AgentConnectivityResult {
+                    ok: true,
+                    agent_id: agent,
+                    agent_name,
+                    model: model_clean,
+                    elapsed_ms: elapsed,
+                    timed_out: false,
+                    reply_preview: preview,
+                    mode: "live_turn".into(),
+                    summary: format!("AI 连通正常（响应 {:.1}s）", elapsed as f64 / 1000.0),
+                    error: None,
+                    fix_hint: None,
+                    fix_action: None,
+                    checked_at: ids::now_ms(),
+                }
+            }
+            Ok(Ok((_status, error))) => {
+                let _ = self.stop(&qa_id).await;
+                fail(
+                    started.elapsed().as_millis() as u64,
+                    false,
+                    error.unwrap_or_else(|| "模型未能返回有效回复".into()),
+                    "live_turn",
+                )
+            }
+            Ok(Err(_)) => {
+                let _ = self.stop(&qa_id).await;
+                fail(started.elapsed().as_millis() as u64, false, "探测通道意外中断".into(), "live_turn")
+            }
+            Err(_) => {
+                let _ = self.stop(&qa_id).await;
+                let partial = buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .trim()
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                if !partial.is_empty() {
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    return AgentConnectivityResult {
+                        ok: true,
+                        agent_id: agent,
+                        agent_name,
+                        model: model_clean,
+                        elapsed_ms: elapsed,
+                        timed_out: false,
+                        reply_preview: Some(partial),
+                        mode: "live_turn".into(),
+                        summary: format!("AI 已响应首包（{:.1}s）", elapsed as f64 / 1000.0),
+                        error: None,
+                        fix_hint: None,
+                        fix_action: None,
+                        checked_at: ids::now_ms(),
+                    };
+                }
+                fail(
+                    started.elapsed().as_millis() as u64,
+                    true,
+                    format!("{} 秒内未收到模型回复", timeout_ms / 1000),
+                    "live_turn",
+                )
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- CLI Agent 流式执行与解析
@@ -1103,5 +1404,20 @@ mod tests {
         assert_eq!(prefix1, prefix2, "不同提问必须共享完全相同的静态目录前缀以命中缓存");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connectivity_error_classifier_maps_common_failures() {
+        let (_, act1) = classify_connectivity_error("codex", "invalid type: string in config.toml");
+        assert_eq!(act1.as_deref(), Some("repair_codex_config"));
+
+        let (_, act2) = classify_connectivity_error("claude", "未检测到 claude 命令");
+        assert_eq!(act2.as_deref(), Some("install"));
+
+        let (_, act3) = classify_connectivity_error("codex", "401 Unauthorized: please login");
+        assert_eq!(act3.as_deref(), Some("login"));
+
+        let (_, act4) = classify_connectivity_error("codex", "request timed out");
+        assert_eq!(act4.as_deref(), Some("retry"));
     }
 }

@@ -38,14 +38,14 @@ const META_CLOSE_BEHAVIOR: &str = "desktop_close_behavior";
 const META_NOTIFICATIONS_ENABLED: &str = "desktop_notifications_enabled";
 
 pub struct AppState {
-    engine: Arc<Engine>,
-    config_dir: PathBuf,
-    default_data_dir: PathBuf,
-    from_env: bool,
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) default_data_dir: PathBuf,
+    pub(crate) from_env: bool,
     hub: hub::HubClient,
     hub_bridge: Arc<hub::HubDispatchBridge>,
     hub_sync: Arc<hub::HubSyncScheduler>,
-    hub_streams: Arc<hub::HubStreamManager>,
+    pub(crate) hub_streams: Arc<hub::HubStreamManager>,
     diagnostics: Arc<diagnostics::DiagnosticsRecorder>,
     kb_cache: Arc<kb_cache::KbCache>,
     allow_close: Arc<AtomicBool>,
@@ -3711,6 +3711,8 @@ pub fn run() {
             diagnostics::diagnostics_record_client_event,
             diagnostics::export_diagnostics_bundle,
             diagnostics::export_diagnostics,
+            diagnostics::env_self_check,
+            diagnostics::agent_connectivity_test,
             pilot_env_check,
             desktop_frontend_ready,
             desktop_capabilities,
