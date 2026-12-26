@@ -58,18 +58,22 @@ jobs:
           -p devpulse-runner
 
   hub-upgrade-script:
-    name: Hub Upgrade Script (shellcheck + test)
+    name: Hub Upgrade Scripts (shellcheck + test)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Lint script
-        run: shellcheck deploy/hub/devpulse-upgrade.sh
+      - name: Lint scripts
+        run: |
+          shellcheck deploy/hub/devpulse-upgrade.sh
+          shellcheck deploy/hub/native/devpulse-hub-update.sh
 
       - name: Run script tests
-        run: python3 scripts/tests/test_hub_upgrade.py
+        run: |
+          python3 scripts/tests/test_hub_upgrade.py
+          python3 scripts/tests/test_hub_native_update.py
 
   desktop-frontend:
     name: Desktop Frontend (typecheck + vitest + build)
