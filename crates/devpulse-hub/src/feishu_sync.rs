@@ -2442,6 +2442,12 @@ pub struct IntakeOutcome {
     pub group_label: Option<String>,
     #[serde(default)]
     pub group_notice: Option<String>,
+    #[serde(default)]
+    pub replayed: bool,
+    #[serde(default)]
+    pub replayed_from_window: bool,
+    #[serde(default)]
+    pub reporter_unbound: bool,
 }
 
 #[derive(Debug)]
@@ -2494,7 +2500,8 @@ pub async fn create_intake_from_feishu_in_chat(
     assignee_open_id: Option<&str>,
     assignee_name: Option<&str>,
 ) -> Result<IntakeOutcome, IntakeError> {
-    if parsed.text.trim().is_empty() {
+    let clean_description = devpulse_feishu::sanitize_feishu_text(&parsed.text);
+    if clean_description.trim().is_empty() {
         return Err(IntakeError::MissingDescription);
     }
 
@@ -2503,15 +2510,35 @@ pub async fn create_intake_from_feishu_in_chat(
         &hub.db(),
         &["intake", reporter_open_id],
         Some(message_id),
-        &(&parsed.project_hint, parsed.kind_hint, &parsed.text, assignee_open_id),
+        &(&parsed.project_hint, parsed.kind_hint, &clean_description, assignee_open_id),
     )
     .map_err(fail)?;
     if let Some(raw) = previous {
-        return serde_json::from_str(&raw).map_err(|e| IntakeError::Failed(e.to_string()));
+        let mut prev: IntakeOutcome =
+            serde_json::from_str(&raw).map_err(|e| IntakeError::Failed(e.to_string()))?;
+        prev.replayed = true;
+        return Ok(prev);
     }
-    let (project_id, project_name, binding) = {
+    let (project_id, project_name, binding, bound_reporter) = {
         let db = hub.db();
         let (pid, pname) = resolve_intake_project(&db, parsed.project_hint.as_deref(), chat_id, reporter_open_id)?;
+
+        // 解析提单人是否已绑定团队中心成员身份（已绑定则直接归属至该成员账号，未绑定则保留飞书未绑归属标记）
+        let bound_rep: Option<(String, String)> = if !reporter_open_id.is_empty() {
+            db.query_row(
+                "SELECT b.user_id, u.display_name
+                 FROM feishu_member_bindings b
+                 JOIN users u ON u.id = b.user_id
+                 WHERE b.open_id = ?1 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
+                [reporter_open_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
 
         // 定向指派时：若被 @ 成员已绑定 DevPulse 账号但不具备该私有项目访问权限，直接拦截，不写越权单据
         if let Some(aoid) = assignee_open_id.filter(|s| !s.is_empty())
@@ -2546,8 +2573,91 @@ pub async fn create_intake_from_feishu_in_chat(
         let Some(binding) = binding else {
             return Err(IntakeError::NoBitableBinding { project_name: pname });
         };
-        (pid, pname, binding)
+        (pid, pname, binding, bound_rep)
     };
+
+    let effective_reporter_name = match bound_reporter.as_ref() {
+        Some((_, display_name)) if !display_name.trim().is_empty() => display_name.clone(),
+        _ => {
+            let trimmed = reporter_name.trim();
+            if !trimmed.is_empty() && !matches!(trimmed, "飞书提单人" | "飞书用户" | "飞书成员") {
+                trimmed.to_string()
+            } else if !reporter_open_id.is_empty() {
+                devpulse_feishu::parser::display_person_name(reporter_open_id, &HashMap::new())
+            } else {
+                "飞书提单人".into()
+            }
+        }
+    };
+    let reporter_unbound = bound_reporter.is_none();
+    let title = devpulse_feishu::clean_feishu_title(&clean_description, 72);
+    let description = clean_description;
+
+    // 短窗口重复提单幂等（60 秒内同项目 + 同提单人 + 同标题 + 同指派人的活跃非终态单据直接复用，防止手抖连发写双表建双卡）
+    if !reporter_open_id.is_empty() {
+        let cutoff = now_ms().saturating_sub(60_000);
+        let dup_hit: Option<(String, i64, String, Option<String>, Option<String>, Option<String>, Option<String>)> = {
+            let db = hub.db();
+            db.query_row(
+                "SELECT c.id, c.no, c.status, c.source_url, u.display_name, c.intended_assignee_open_id, c.source_meta_json
+                 FROM capsules c
+                 LEFT JOIN users u ON u.id = c.to_user
+                 WHERE c.project_id=?1
+                   AND c.reporter_open_id=?2
+                   AND c.title=?3
+                   AND c.status IN ('pool','open','accepted')
+                   AND c.created_at >= ?4
+                   AND COALESCE(c.intended_assignee_open_id, '') = COALESCE(?5, '')
+                 ORDER BY c.created_at DESC
+                 LIMIT 1",
+                params![project_id, reporter_open_id, title, cutoff, assignee_open_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        };
+        if let Some((cap_id, cap_no, cap_status, src_url, to_name, int_oid, src_meta_raw)) = dup_hit {
+            let meta_val = src_meta_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let meta_str = |k: &str| {
+                meta_val
+                    .as_ref()
+                    .and_then(|v| v.get(k))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let intended_oid = int_oid.or_else(|| assignee_open_id.map(str::to_string));
+            let intended_name = assignee_name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let assignee_unbound = intended_oid.is_some() && to_name.is_none();
+            let outcome = IntakeOutcome {
+                capsule_id: cap_id,
+                capsule_no: cap_no,
+                project_id,
+                project_name,
+                assigned_to_name: to_name,
+                capsule_status: cap_status,
+                assignee_unbound,
+                intended_assignee_open_id: intended_oid,
+                intended_assignee_name: intended_name,
+                source_url: src_url.unwrap_or_default(),
+                title,
+                description,
+                group_field: meta_str("group_field"),
+                group_value: meta_str("group_value"),
+                group_label: meta_str("group_label"),
+                group_notice: meta_str("group_notice"),
+                replayed: true,
+                replayed_from_window: true,
+                reporter_unbound,
+            };
+            operation.finish(&hub.db(), &outcome).map_err(fail)?;
+            return Ok(outcome);
+        }
+    }
 
     let app_token = if binding.doc_type == "wiki" {
         match api.resolve_wiki_node(&binding.doc_token).await {
@@ -2597,27 +2707,23 @@ pub async fn create_intake_from_feishu_in_chat(
     };
     let hint = BitableSchemaHint::from_fields(&fields_def);
 
-    let mut lines = parsed.text.lines().map(str::trim).filter(|s| !s.is_empty());
-    let first_line = lines.next().unwrap_or(parsed.text.trim());
-    let title: String = first_line.chars().take(72).collect();
-    let description = parsed.text.trim().to_string();
-
     let mut fields = Map::new();
     let create_status_val = hint.resolve_status_value("create");
     let title_col = hint.title_field.clone().unwrap_or_else(|| "标题".into());
     let marker_column = hint.desc_field.clone().unwrap_or_else(|| title_col.clone());
+    let status_col_opt = hint.status_field.clone();
     fields.insert(title_col, json!(title));
     if let Some(ref desc_col) = hint.desc_field {
         fields.insert(desc_col.clone(), json!(description));
     }
-    if let Some(ref status_col) = hint.status_field {
+    if let Some(ref status_col) = status_col_opt {
         fields.insert(status_col.clone(), json!(create_status_val));
     }
     if let Some((ref rep_col, ftype)) = hint.reporter_field {
         if ftype == 11 && !reporter_open_id.is_empty() {
             fields.insert(rep_col.clone(), json!([{ "id": reporter_open_id }]));
-        } else if !reporter_name.is_empty() {
-            fields.insert(rep_col.clone(), json!(reporter_name));
+        } else if !effective_reporter_name.is_empty() {
+            fields.insert(rep_col.clone(), json!(effective_reporter_name));
         }
     }
     if let Some((ass_col, ftype)) =
@@ -2636,7 +2742,7 @@ pub async fn create_intake_from_feishu_in_chat(
     let mut group_value: Option<String> = None;
     let mut group_label: Option<String> = None;
     let mut group_notice: Option<String> = None;
-    match plan_version_field_write(&hint, &binding.intake_config, &parsed.text) {
+    match plan_version_field_write(&hint, &binding.intake_config, &description) {
         VersionFieldPlan::WriteExisting {
             field_name,
             field_value,
@@ -2701,13 +2807,13 @@ pub async fn create_intake_from_feishu_in_chat(
     {
         Ok(rid) => rid,
         Err(FeishuApiError::Other(ref e)) if group_field.is_some() => {
-            // 兜底：若因多维表受限单选列拒收分组值导致新建失败，剥离该分组列重试，绝不阻断提单并在卡片注明
+            // 兜底：若因多维表受限单选列拒收分组值导致新建失败，剥离该分组列重试；若仍因受限状态列拒收，继续剥离状态列重试
             let gf = group_field.take().unwrap();
             let gv = group_value.take().unwrap_or_default();
             group_label = None;
             fields.remove(&gf);
             match api
-                .create_bitable_record(&app_token, &table_id, Value::Object(fields), &marker_column, &write)
+                .create_bitable_record(&app_token, &table_id, Value::Object(fields.clone()), &marker_column, &write)
                 .await
             {
                 Ok(rid) => {
@@ -2719,6 +2825,32 @@ pub async fn create_intake_from_feishu_in_chat(
                         project_name,
                         form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
                     });
+                }
+                Err(e2) if status_col_opt.is_some() => {
+                    let mut fallback_fields = fields;
+                    if let Some(ref sc) = status_col_opt {
+                        fallback_fields.remove(sc.as_str());
+                    }
+                    match api
+                        .create_bitable_record(&app_token, &table_id, Value::Object(fallback_fields), &marker_column, &write)
+                        .await
+                    {
+                        Ok(rid) => {
+                            group_notice = Some(format!("写入「{gf}」选项「{gv}」被多维表拒绝，已回退留空"));
+                            rid
+                        }
+                        Err(FeishuApiError::NotAllowed(_)) => {
+                            return Err(IntakeError::ReadOnlyFallback {
+                                project_name,
+                                form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
+                            });
+                        }
+                        Err(e3) => {
+                            return Err(IntakeError::Failed(format!(
+                                "写入飞书多维表失败：{e}（剥离分组列与状态列重试亦失败：{e2} / {e3}）"
+                            )));
+                        }
+                    }
                 }
                 Err(e2) => {
                     return Err(IntakeError::Failed(format!(
@@ -2733,6 +2865,26 @@ pub async fn create_intake_from_feishu_in_chat(
                 form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
             });
         }
+        Err(first_err) if status_col_opt.is_some() => {
+            // 受限单选状态列拒绝未定义选项时剥离状态列降级重试一次，避免整条提单失败
+            let mut fallback_fields = fields;
+            if let Some(ref sc) = status_col_opt {
+                fallback_fields.remove(sc.as_str());
+            }
+            match api
+                .create_bitable_record(&app_token, &table_id, Value::Object(fallback_fields), &marker_column, &write)
+                .await
+            {
+                Ok(rid) => rid,
+                Err(FeishuApiError::NotAllowed(_)) => {
+                    return Err(IntakeError::ReadOnlyFallback {
+                        project_name,
+                        form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
+                    });
+                }
+                Err(e2) => return Err(IntakeError::Failed(format!("写入飞书多维表失败：{first_err}（降级重试亦失败：{e2}）"))),
+            }
+        }
         Err(e) => return Err(IntakeError::Failed(format!("写入飞书多维表失败：{e}"))),
     };
 
@@ -2745,7 +2897,7 @@ pub async fn create_intake_from_feishu_in_chat(
         FeishuItemSource::Record,
         &ext_id,
     );
-    let mut item_body = format!("{description}\n\n- 提出人：{reporter_name}\n- 状态：待处理");
+    let mut item_body = format!("{description}\n\n- 提出人：{effective_reporter_name}\n- 状态：待处理");
     if let (Some(gf), Some(gv)) = (group_field.as_deref(), group_value.as_deref()) {
         item_body.push_str(&format!("\n- {gf}：{gv}"));
     }
@@ -2763,7 +2915,7 @@ pub async fn create_intake_from_feishu_in_chat(
             .map(|s| vec![s.to_string()])
             .unwrap_or_default(),
         assignee_name: assignee_name.map(str::to_string),
-        reporter_name: (!reporter_name.is_empty()).then(|| reporter_name.to_string()),
+        reporter_name: (!effective_reporter_name.is_empty()).then(|| effective_reporter_name.clone()),
         priority: None,
         feishu_status: Some("待处理".into()),
         is_closed: false,
@@ -2800,8 +2952,12 @@ pub async fn create_intake_from_feishu_in_chat(
         if !reporter_open_id.is_empty() {
             obj.insert("reporter_open_id".into(), json!(reporter_open_id));
         }
-        if !reporter_name.is_empty() {
-            obj.insert("reporter_name".into(), json!(reporter_name));
+        if !effective_reporter_name.is_empty() {
+            obj.insert("reporter_name".into(), json!(effective_reporter_name));
+        }
+        obj.insert("reporter_unbound".into(), json!(reporter_unbound));
+        if let Some((ref rep_uid, _)) = bound_reporter {
+            obj.insert("reporter_user_id".into(), json!(rep_uid));
         }
         if let Some(aoid) = intended_oid {
             obj.insert("intended_assignee_open_id".into(), json!(aoid));
@@ -2822,16 +2978,26 @@ pub async fn create_intake_from_feishu_in_chat(
             obj.insert("group_notice".into(), json!(gn));
         }
         obj.insert("writeback_enabled".into(), json!(binding.writeback_enabled));
+        let bound_from_user = bound_reporter.as_ref().map(|(uid, _)| uid.as_str());
         if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
             let _ = db.execute(
                 "UPDATE capsules
-                 SET source_meta_json=?1,
+                 SET from_user=COALESCE(?7, from_user),
+                     source_meta_json=?1,
                      reporter_open_id=COALESCE(NULLIF(?2,''), reporter_open_id),
                      reporter_name=COALESCE(NULLIF(?3,''), reporter_name),
                      intended_assignee_open_id=COALESCE(?4, intended_assignee_open_id),
                      category=COALESCE(?6, category)
                  WHERE id=?5",
-                params![encoded, reporter_open_id, reporter_name, intended_oid, capsule_id, category],
+                params![
+                    encoded,
+                    reporter_open_id,
+                    effective_reporter_name,
+                    intended_oid,
+                    capsule_id,
+                    category,
+                    bound_from_user
+                ],
             );
         }
     }
@@ -2872,6 +3038,9 @@ pub async fn create_intake_from_feishu_in_chat(
         group_value,
         group_label,
         group_notice,
+        replayed: false,
+        replayed_from_window: false,
+        reporter_unbound,
     };
     operation.finish(&hub.db(), &outcome).map_err(fail)?;
     Ok(outcome)

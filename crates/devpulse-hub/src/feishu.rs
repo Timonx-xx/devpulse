@@ -279,6 +279,52 @@ pub fn ensure_feishu_intake_routing_migrations(conn: &Connection) -> rusqlite::R
          CREATE INDEX IF NOT EXISTS idx_writeback_outbox_due ON bitable_writeback_outbox(next_retry_at);
          CREATE INDEX IF NOT EXISTS idx_writeback_outbox_ref ON bitable_writeback_outbox(source_ref);",
     )?;
+
+    let mut fcc_st = conn.prepare("PRAGMA table_info(feishu_capsule_cards)")?;
+    let fcc_cols: Vec<String> = fcc_st
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(fcc_st);
+    if !fcc_cols.iter().any(|c| c == "chat_name") {
+        conn.execute("ALTER TABLE feishu_capsule_cards ADD COLUMN chat_name TEXT", [])?;
+    }
+    if !fcc_cols.iter().any(|c| c == "cancelled_by_name") {
+        conn.execute("ALTER TABLE feishu_capsule_cards ADD COLUMN cancelled_by_name TEXT", [])?;
+    }
+
+    // 回填清洗历史飞书脏标题（去除原始 HTML 标签、<p>https://... 与旧 [团队飞书]/[飞书] 前缀），幂等且仅改脏行
+    let dirty_caps: Vec<(String, String)> = {
+        let mut st = conn.prepare(
+            "SELECT id, title FROM capsules
+             WHERE title LIKE '%<%' OR title LIKE '[团队飞书]%' OR title LIKE '[飞书]%' OR title LIKE '【飞书提单】%'",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    for (id, raw_title) in dirty_caps {
+        let cleaned = devpulse_feishu::clean_feishu_title(&raw_title, 72);
+        if !cleaned.is_empty() && cleaned != raw_title {
+            let _ = conn.execute("UPDATE capsules SET title=?1 WHERE id=?2", params![cleaned, id]);
+        }
+    }
+    let dirty_disps: Vec<(String, String)> = {
+        let mut st = conn.prepare(
+            "SELECT id, task_title FROM feishu_dispatches
+             WHERE task_title IS NOT NULL
+               AND (task_title LIKE '%<%' OR task_title LIKE '[团队飞书]%' OR task_title LIKE '[飞书]%' OR task_title LIKE '【飞书提单】%')",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    for (id, raw_title) in dirty_disps {
+        let cleaned = devpulse_feishu::clean_feishu_title(&raw_title, 72);
+        if !cleaned.is_empty() && cleaned != raw_title {
+            let _ = conn.execute("UPDATE feishu_dispatches SET task_title=?1 WHERE id=?2", params![cleaned, id]);
+        }
+    }
     Ok(())
 }
 

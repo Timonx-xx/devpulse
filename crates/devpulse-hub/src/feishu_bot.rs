@@ -567,12 +567,18 @@ pub async fn pending_dispatches(State(hub): State<Hub>, headers: HeaderMap) -> A
     let db = hub.db();
     let user = hub.auth_db(&db, &headers)?;
     let mut st = db.prepare(
-        "SELECT id, sender_open_id, sender_name, chat_id, chat_type, chat_name,
-                message_id, parent_id, parent_task_id, project_hint, force_new, prompt, created_at, project_id, mode
-         FROM feishu_dispatches
-         WHERE target_user_id = ?1 AND status = 'queued'
-           AND (project_id IS NULL OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))
-         ORDER BY created_at ASC
+        "SELECT d.id, d.sender_open_id, d.sender_name, d.chat_id, d.chat_type,
+                COALESCE(NULLIF(d.chat_name, ''), NULLIF(fc.chat_name, '')),
+                d.message_id, d.parent_id, d.parent_task_id, d.project_hint, d.force_new, d.prompt,
+                d.created_at, d.project_id, d.mode, d.reporter_open_id, d.capsule_id,
+                COALESCE(NULLIF(fc.reporter_name, ''), NULLIF(c.reporter_name, ''), d.sender_name),
+                EXISTS(SELECT 1 FROM feishu_member_bindings b WHERE b.open_id = COALESCE(NULLIF(d.reporter_open_id,''), d.sender_open_id))
+         FROM feishu_dispatches d
+         LEFT JOIN feishu_capsule_cards fc ON fc.capsule_id = d.capsule_id
+         LEFT JOIN capsules c ON c.id = d.capsule_id
+         WHERE d.target_user_id = ?1 AND d.status = 'queued'
+           AND (d.project_id IS NULL OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=d.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))
+         ORDER BY d.created_at ASC
          LIMIT 20",
     )?;
     let dispatches: Vec<Value> = st
@@ -593,6 +599,10 @@ pub async fn pending_dispatches(State(hub): State<Hub>, headers: HeaderMap) -> A
                 "created_at": r.get::<_, i64>(12)?,
                 "project_id": r.get::<_, Option<String>>(13)?,
                 "mode": r.get::<_, String>(14)?,
+                "reporter_open_id": r.get::<_, Option<String>>(15)?,
+                "capsule_id": r.get::<_, Option<String>>(16)?,
+                "reporter_name": r.get::<_, Option<String>>(17)?,
+                "reporter_bound": r.get::<_, bool>(18)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -1419,22 +1429,51 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
     } else {
         &msg.message_id
     };
+    let msg_dedup_key = (!msg.message_id.is_empty()).then(|| format!("msg:{}", msg.message_id));
     let already_seen = || {
-        hub.db()
+        let db = hub.db();
+        let seen_ev = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM feishu_webhook_events WHERE event_id=?1)",
                 [dedup_id],
                 |r| r.get::<_, bool>(0),
             )
-            .unwrap_or(true)
+            .unwrap_or(true);
+        if seen_ev {
+            return true;
+        }
+        if let Some(ref mkey) = msg_dedup_key {
+            return db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM feishu_webhook_events WHERE event_id=?1)",
+                    [mkey],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+        }
+        false
     };
     let mark_received = || {
-        hub.db()
+        let db = hub.db();
+        let now = now_ms();
+        let n1 = db
             .execute(
                 "INSERT OR IGNORE INTO feishu_webhook_events(event_id,event_type,doc_token,received_at) VALUES (?1,'im.message.receive_v1',?2,?3)",
-                params![dedup_id, msg.message_id, now_ms()],
+                params![dedup_id, msg.message_id, now],
             )
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if let Some(ref mkey) = msg_dedup_key {
+            let n2 = db
+                .execute(
+                    "INSERT OR IGNORE INTO feishu_webhook_events(event_id,event_type,doc_token,received_at) VALUES (?1,'im.message.receive_v1',?2,?3)",
+                    params![mkey, msg.message_id, now],
+                )
+                .unwrap_or(0);
+            if n2 == 0 {
+                return 0;
+            }
+        }
+        n1
     };
 
     let lower = trimmed.to_ascii_lowercase();
@@ -2398,18 +2437,42 @@ async fn handle_intake_message(
     msg: &InboundMessage,
     intake: &crate::feishu_sync::ParsedIntake,
 ) -> bool {
-    let reporter_name = msg
-        .sender_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let bound_name: Option<String> = {
+        let db = hub.db();
+        lookup_bound_member(&db, &msg.sender_open_id)
+            .ok()
+            .flatten()
+            .map(|(_, name)| name)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let reporter_name = bound_name
+        .or_else(|| {
+            msg.sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !matches!(*s, "飞书提单人" | "飞书用户" | "飞书成员"))
+                .map(str::to_string)
+        });
     let reporter_name = match reporter_name {
         Some(n) => n,
         None => api
             .resolve_member_name(Some(&msg.place.id), &msg.sender_open_id)
             .await
-            .unwrap_or_else(|| "飞书提单人".into()),
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !msg.sender_open_id.is_empty() {
+                    devpulse_feishu::parser::display_person_name(&msg.sender_open_id, &HashMap::new())
+                } else {
+                    "飞书提单人".into()
+                }
+            }),
+    };
+    let resolved_chat_name = match msg.place.kind {
+        ChatKind::Group => match msg.place.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => Some(n.to_string()),
+            None => api.resolve_chat_name(&msg.place.id).await,
+        },
+        ChatKind::Dm => None,
     };
     let assignee = msg.other_mentions.first();
     let assignee_oid = assignee.map(|m| m.open_id.as_str());
@@ -2434,6 +2497,23 @@ async fn handle_intake_message(
     .await
     {
         Ok(outcome) => {
+            if outcome.replayed {
+                if outcome.replayed_from_window {
+                    let _ = api.add_glance_reaction(&msg.message_id).await;
+                    let dup_card = CardOut {
+                        title: Some(format!("已自动去重 · #H-{}", outcome.capsule_no)),
+                        template: CardTemplate::Grey,
+                        markdown: format!(
+                            "**{}**\n\n<font color='grey'>1 分钟内已存在相同提单 `#H-{}`，已自动关联原单据，未重复写入多维表与待认领池。</font>",
+                            outcome.title, outcome.capsule_no
+                        ),
+                        buttons: Vec::new(),
+                        muted: true,
+                    };
+                    let _ = api.send_card(&msg.place, Some(&msg.message_id), &dup_card).await;
+                }
+                return true;
+            }
             let _ = api.add_glance_reaction(&msg.message_id).await;
             let is_directed = outcome.intended_assignee_open_id.is_some();
             let assignee_display = outcome
@@ -2443,6 +2523,11 @@ async fn handle_intake_message(
                 .unwrap_or("指定成员");
             let card_stage = if is_directed { "directed_open" } else { "pool" };
             let now = now_ms();
+            let card_reporter_label = if outcome.reporter_unbound && !reporter_name.contains("未绑定") {
+                format!("{reporter_name}（飞书未绑定）")
+            } else {
+                reporter_name.clone()
+            };
 
             // 在发卡前先在本地事务落盘卡片状态与不透明按钮令牌，避免发卡与回调竞态
             let tokens: HashMap<&'static str, String> = if !outcome.capsule_id.is_empty() {
@@ -2451,11 +2536,12 @@ async fn handle_intake_message(
                     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     tx.execute(
                         "INSERT INTO feishu_capsule_cards
-                         (capsule_id, project_id, chat_id, chat_type, source_message_id, card_message_id,
+                         (capsule_id, project_id, chat_id, chat_type, chat_name, source_message_id, card_message_id,
                           reporter_open_id, reporter_name, intended_assignee_open_id, intended_assignee_name,
                           card_stage, card_revision, active_dispatch_id, updated_at)
-                         VALUES (?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10,1,NULL,?11)
+                         VALUES (?1,?2,?3,?4,?5,?6,'',?7,?8,?9,?10,?11,1,NULL,?12)
                          ON CONFLICT(capsule_id) DO UPDATE SET
+                           chat_name=COALESCE(excluded.chat_name, feishu_capsule_cards.chat_name),
                            card_stage=excluded.card_stage,
                            intended_assignee_open_id=excluded.intended_assignee_open_id,
                            intended_assignee_name=excluded.intended_assignee_name,
@@ -2465,6 +2551,7 @@ async fn handle_intake_message(
                             outcome.project_id,
                             msg.place.id,
                             msg.place.kind.as_str(),
+                            resolved_chat_name,
                             msg.message_id,
                             msg.sender_open_id,
                             reporter_name,
@@ -2496,7 +2583,7 @@ async fn handle_intake_message(
                     outcome.assignee_unbound,
                     &outcome.title,
                     &outcome.description,
-                    &reporter_name,
+                    &card_reporter_label,
                     (!outcome.source_url.is_empty()).then_some(outcome.source_url.as_str()),
                     outcome.group_label.as_deref(),
                     outcome.group_notice.as_deref(),
@@ -2511,7 +2598,7 @@ async fn handle_intake_message(
                     &outcome.project_name,
                     &outcome.title,
                     &outcome.description,
-                    &reporter_name,
+                    &card_reporter_label,
                     (!outcome.source_url.is_empty()).then_some(outcome.source_url.as_str()),
                     outcome.group_label.as_deref(),
                     outcome.group_notice.as_deref(),
@@ -2542,10 +2629,11 @@ async fn handle_intake_message(
                 if let Ok(mid) = card_mid && !mid.is_empty() {
                     obj.insert("intake_card_message_id".into(), json!(mid));
                 }
-                if matches!(msg.place.kind, ChatKind::Group) {
-                    obj.insert("chat_name".into(), json!(msg.place.name));
+                if let Some(ref cname) = resolved_chat_name {
+                    obj.insert("chat_name".into(), json!(cname));
                 }
                 obj.insert("sender_name".into(), json!(reporter_name));
+                obj.insert("reporter_unbound".into(), json!(outcome.reporter_unbound));
                 if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
                     let _ = db.execute(
                         "UPDATE capsules SET source_meta_json=?1 WHERE id=?2",
@@ -2968,12 +3056,13 @@ pub(crate) fn render_capsule_card_snapshot(
         Option<String>,
         Option<String>,
         String,
+        Option<String>,
     )> = db
         .query_row(
             "SELECT fc.chat_id, fc.chat_type, fc.card_message_id, fc.reporter_name, fc.card_stage,
                     fc.intended_assignee_open_id, fc.intended_assignee_name,
                     COALESCE(hp.name, ''), fc.card_revision, c.no, c.title, c.body, c.source_url,
-                    c.to_user, u.display_name, c.status
+                    c.to_user, u.display_name, c.status, fc.cancelled_by_name
              FROM feishu_capsule_cards fc
              JOIN capsules c ON c.id = fc.capsule_id
              LEFT JOIN hub_projects hp ON hp.id = c.project_id
@@ -2998,6 +3087,7 @@ pub(crate) fn render_capsule_card_snapshot(
                     r.get(13)?,
                     r.get(14)?,
                     r.get(15)?,
+                    r.get(16)?,
                 ))
             },
         )
@@ -3019,6 +3109,7 @@ pub(crate) fn render_capsule_card_snapshot(
         to_user,
         to_name,
         _cap_status,
+        cancelled_by_name,
     )) = row
     else {
         return Ok(None);
@@ -3114,7 +3205,7 @@ pub(crate) fn render_capsule_card_snapshot(
             &project_name,
             &title,
             &body,
-            "操作人",
+            cancelled_by_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("操作人"),
         ),
         _ => claimed_idle_card(
             cap_no,
@@ -3397,20 +3488,40 @@ async fn handle_capsule_card_action(
                 .query_row("SELECT slug FROM hub_projects WHERE id=?1", [&project_id], |r| r.get(0))
                 .optional()
                 .map_err(|e| e.to_string())?;
+            let resolved_chat_name: Option<String> = tx
+                .query_row(
+                    "SELECT COALESCE(NULLIF(fc.chat_name,''), json_extract(c.source_meta_json, '$.chat_name'))
+                     FROM feishu_capsule_cards fc
+                     JOIN capsules c ON c.id = fc.capsule_id
+                     WHERE fc.capsule_id=?1",
+                    [&capsule_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            let dispatch_sender_name = if !reporter_name.trim().is_empty() {
+                reporter_name.clone()
+            } else {
+                operator.display_name().to_string()
+            };
+            let clean_cap_title = devpulse_feishu::clean_feishu_title(&cap_title, 72);
             tx.execute(
                 "INSERT INTO feishu_dispatches
-                 (id, target_user_id, sender_open_id, sender_name, reporter_open_id, chat_id, chat_type,
+                 (id, target_user_id, sender_open_id, sender_name, reporter_open_id, chat_id, chat_type, chat_name,
                   message_id, parent_id, reply_card_id, project_id, project_hint, force_new, mode, prompt,
                   capsule_id, status, task_title, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,'analysis',?13,?14,'queued',?15,?16,?16)",
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,'analysis',?14,?15,'queued',?16,?17,?17)",
                 params![
                     did,
                     target_uid,
-                    op_oid,
-                    operator.display_name(),
+                    if !reporter_oid.is_empty() { reporter_oid.as_str() } else { op_oid },
+                    dispatch_sender_name,
                     reporter_oid,
                     chat_id,
                     chat_type,
+                    resolved_chat_name,
                     synth_mid,
                     source_msg_id,
                     card_mid,
@@ -3418,7 +3529,7 @@ async fn handle_capsule_card_action(
                     proj_slug,
                     prompt_text,
                     capsule_id,
-                    format!("#H-{cap_no} {cap_title}"),
+                    format!("#H-{cap_no} {clean_cap_title}"),
                     now
                 ],
             )

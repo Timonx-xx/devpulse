@@ -1060,7 +1060,7 @@ async fn revoke_invite(State(hub): State<Hub>, headers: HeaderMap, Path(code): P
 }
 
 const CAPSULE_SELECT: &str = "SELECT c.id,c.no,c.from_user,
-  CASE WHEN c.from_user='feishu-sync' THEN '飞书源同步' ELSE COALESCE(fu.display_name,'已注销成员') END,
+  CASE WHEN c.from_user='feishu-sync' THEN COALESCE(NULLIF(c.reporter_name,''), '飞书用户（未绑定）') ELSE COALESCE(fu.display_name,'已注销成员') END,
   c.to_user,
   CASE WHEN c.to_user IS NULL THEN NULL ELSE COALESCE(tu.display_name,'已注销成员') END,
   c.title,c.body,c.project_remote,c.task_title,c.status,c.created_at,c.updated_at,
@@ -1197,7 +1197,18 @@ fn capsule_row_mode(r: &rusqlite::Row, lite: bool, include_legacy: bool) -> rusq
         match source_meta.as_object() {
             Some(obj) => {
                 let mut slim = serde_json::Map::new();
-                for k in ["priority", "feishu_status", "reporter_name", "assignee_name", "assignee_unbound", "req_code"] {
+                for k in [
+                    "priority",
+                    "feishu_status",
+                    "reporter_name",
+                    "reporter_open_id",
+                    "reporter_unbound",
+                    "sender_name",
+                    "chat_name",
+                    "assignee_name",
+                    "assignee_unbound",
+                    "req_code",
+                ] {
                     if let Some(v) = obj.get(k) {
                         slim.insert(k.to_string(), v.clone());
                     }
