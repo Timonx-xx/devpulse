@@ -895,7 +895,7 @@ pub fn extract_message_text(
             .collect::<Vec<_>>()
             .join("\n");
     }
-    text.trim().to_string()
+    crate::sanitize_feishu_text(&text)
 }
 
 fn extract_post_text(v: &Value) -> String {

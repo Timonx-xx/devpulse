@@ -566,7 +566,7 @@ impl FeishuBotApi {
         Some(name)
     }
 
-    /// 尝试从群成员列表缓存解析用户显示名。
+    /// 尝试从群成员列表（完整分页，覆盖 >100 人大群）或通讯录单查接口解析用户显示名。
     pub async fn resolve_member_name(&self, chat_id: Option<&str>, open_id: &str) -> Option<String> {
         if open_id.is_empty() {
             return None;
@@ -574,22 +574,44 @@ impl FeishuBotApi {
         if let Some(n) = self.cached_user_name(open_id) {
             return Some(n);
         }
-        let cid = chat_id.filter(|s| !s.is_empty())?;
-        let path = format!(
-            "/open-apis/im/v1/chats/{}/members?member_id_type=open_id&page_size=100",
-            url_encode_seg(cid)
-        );
-        let v = self.call_json(reqwest::Method::GET, &path, None).await.ok()?;
-        let items = v.get("items").and_then(Value::as_array)?;
-        for item in items {
-            if let (Some(mid), Some(name)) = (
-                item.get("member_id").and_then(Value::as_str),
-                item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
-            ) {
-                self.cache_user_name(mid, name);
+        if let Some(cid) = chat_id.filter(|s| !s.is_empty()) {
+            let path = format!(
+                "/open-apis/im/v1/chats/{}/members?member_id_type=open_id&page_size=100",
+                url_encode_seg(cid)
+            );
+            if let Ok(items) = self.paginate_items(&path, 10).await {
+                for item in items {
+                    if let (Some(mid), Some(name)) = (
+                        item.get("member_id").and_then(Value::as_str),
+                        item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        self.cache_user_name(mid, name);
+                    }
+                }
+            }
+            if let Some(n) = self.cached_user_name(open_id) {
+                return Some(n);
             }
         }
-        self.cached_user_name(open_id)
+        // 兜底：若群成员列表权限缺失或为单聊场景，尝试通讯录单查（仅成功时缓存）
+        let user_path = format!(
+            "/open-apis/contact/v3/users/{}?user_id_type=open_id",
+            url_encode_seg(open_id)
+        );
+        if let Ok(v) = self.call_json(reqwest::Method::GET, &user_path, None).await {
+            let name = v
+                .pointer("/user/name")
+                .or_else(|| v.pointer("/user/en_name"))
+                .or_else(|| v.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(n) = name {
+                self.cache_user_name(open_id, n);
+                return Some(n.to_string());
+            }
+        }
+        None
     }
 
     // ---------------------------------------------------------------- 多维表与云文档读写（M3 源头同步与提单回写）
@@ -1261,6 +1283,73 @@ mod tests {
         assert_eq!(opts[0]["id"], "opt_1");
         assert_eq!(opts[0]["color"], 1);
         assert_eq!(opts[1]["name"], "v1.1");
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn resolve_member_name_paginates_large_groups_and_falls_back_to_contact() {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_ok", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats/{cid}/members",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    if q.get("page_token").map(String::as_str) == Some("p2") {
+                        Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{"member_id": "ou_page2", "name": "二页小美"}],
+                                "has_more": false
+                            }
+                        }))
+                    } else {
+                        Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{"member_id": "ou_page1", "name": "一页小王"}],
+                                "has_more": true,
+                                "page_token": "p2"
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/contact/v3/users/{uid}",
+                get(|Path(uid): Path<String>| async move {
+                    if uid == "ou_contact_only" {
+                        Json(json!({"code": 0, "data": {"user": {"name": "通讯录阿强"}}}))
+                    } else {
+                        Json(json!({"code": 99991672, "msg": "no permission"}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = FeishuBotApi::with_base("cli_mem", "sec_mem", Brand::Feishu, format!("http://{addr}"));
+        assert_eq!(
+            api.resolve_member_name(Some("oc_big"), "ou_page2").await.as_deref(),
+            Some("二页小美")
+        );
+        assert_eq!(
+            api.resolve_member_name(Some("oc_big"), "ou_contact_only").await.as_deref(),
+            Some("通讯录阿强")
+        );
+        assert_eq!(
+            api.resolve_member_name(None, "ou_unknown").await,
+            None
+        );
 
         srv.abort();
         let _ = srv.await;

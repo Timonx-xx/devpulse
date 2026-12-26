@@ -260,9 +260,334 @@ pub fn analysis_needs_more_info(summary: &str) -> bool {
     INFO_SIGNALS.iter().any(|kw| s.contains(kw))
 }
 
+/// 解码常见 HTML 实体（含命名实体与十进制/十六进制数字字符引用）。
+fn decode_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = s[i..].find(';')
+            && rel_semi >= 2
+            && rel_semi <= 12
+        {
+            let ent = &s[i + 1..i + rel_semi];
+            let decoded = match ent {
+                "nbsp" => Some(" ".to_string()),
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" => Some("'".to_string()),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                }
+                _ if ent.starts_with('#') => ent[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(d) = decoded {
+                out.push_str(&d);
+                i += rel_semi + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 剥离非代码块中的原始 HTML 标签（如飞书富文本粘贴/转发残留的 `<p>`、`<div>`、`<br>`、`<a href="...">`），
+/// 解码 HTML 实体并保留可读换行与链接文本；代码块围栏内的原始内容原样保留。
+pub fn sanitize_feishu_text(raw: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#).unwrap()
+    });
+    static BLOCK_BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)<\s*(?:br\s*/?|/\s*(?:p|div|li|tr|h[1-6]|blockquote))\s*>"#).unwrap()
+    });
+    static HTML_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)</?[a-z][a-z0-9:-]*(?:\s[^<>]*)?/?>"#).unwrap()
+    });
+
+    fn clean_segment(seg: &str) -> String {
+        if !seg.contains('<') && !seg.contains('&') {
+            return seg.to_string();
+        }
+        // 先保留 <a href="url">label</a> 中的语义文本与链接
+        let with_links = ANCHOR_RE.replace_all(seg, |caps: &regex::Captures| {
+            let href = caps[1].trim();
+            let inner = HTML_TAG_RE.replace_all(&caps[2], "");
+            let inner = decode_html_entities(inner.trim());
+            let inner = inner.trim();
+            if inner.is_empty() || inner == href {
+                href.to_string()
+            } else {
+                format!("{inner} ({href})")
+            }
+        });
+        let with_breaks = BLOCK_BREAK_RE.replace_all(&with_links, "\n");
+        let stripped = HTML_TAG_RE.replace_all(&with_breaks, "");
+        decode_html_entities(&stripped)
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut buf = String::new();
+
+    let flush_buf = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let cleaned = clean_segment(buf);
+        for line in cleaned.lines() {
+            out.push(line.trim_end().to_string());
+        }
+        buf.clear();
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if !in_fence {
+                flush_buf(&mut buf, &mut out_lines);
+                in_fence = true;
+                out_lines.push(line.trim_end().to_string());
+            } else {
+                in_fence = false;
+                out_lines.push(line.trim_end().to_string());
+            }
+            continue;
+        }
+        if in_fence {
+            out_lines.push(line.to_string());
+        } else {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+        }
+    }
+    flush_buf(&mut buf, &mut out_lines);
+
+    // 折叠连续空行（最多保留 1 个空行）
+    let mut final_lines: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
+    for l in out_lines {
+        if l.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !final_lines.is_empty() {
+                final_lines.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            final_lines.push(l);
+        }
+    }
+    while final_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        final_lines.pop();
+    }
+    final_lines.join("\n").trim().to_string()
+}
+
+/// 剥离任务标题开头的旧版来源方括号前缀（如 `[团队飞书]`、`[飞书]`、`[飞书提单]`、`[团队飞书群「…」· 来自 …]`）。
+pub fn strip_feishu_title_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("[团队飞书]") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("[飞书]") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("[飞书提单]") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("[飞书评论]") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("[飞书@提及]") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("【飞书提单】") {
+            s = rest.trim_start();
+            continue;
+        }
+        if (s.starts_with("[团队飞书群") || s.starts_with("[团队飞书单聊") || s.starts_with("[飞书群") || s.starts_with("[飞书单聊"))
+            && let Some(end) = s.find(']')
+        {
+            s = s[end + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+/// 为纯 URL 场景生成可读短标题（不含原始协议头与冗长查询参数）。
+fn readable_url_fallback(raw_url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return "飞书分享链接".into();
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().trim_matches('/');
+    if host.contains("feishu.cn") || host.contains("larksuite.com") || host.contains("larkoffice.com") {
+        if path.starts_with("base/") {
+            return "飞书多维表链接".into();
+        }
+        if path.starts_with("docx/") || path.starts_with("docs/") {
+            return "飞书云文档链接".into();
+        }
+        if path.starts_with("wiki/") {
+            return "飞书知识库链接".into();
+        }
+        if path.starts_with("sheets/") {
+            return "飞书电子表格链接".into();
+        }
+        return "飞书链接".into();
+    }
+    let seg = path
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .filter(|s| s.len() <= 32)
+        .map(|s| format!("{host}/{s}"))
+        .unwrap_or_else(|| host.clone());
+    if seg.is_empty() {
+        "外部链接".into()
+    } else {
+        format!("链接：{seg}")
+    }
+}
+
+/// 从飞书消息或历史脏标题生成干净的任务/胶囊标题：
+/// - 剥离原始 HTML 标签与实体；
+/// - 剥离 `[团队飞书]` / `[飞书]` 等旧文本前缀（来源改由图标与元数据承载）；
+/// - 跳过仅含裸 URL 的首行，优先选取有业务语义的正文行，并移除标题中冗余的裸 URL（完整 URL 仍保留在正文/prompt 中）；
+/// - 若全文只有裸 URL，则转为可读短摘要（如「飞书云文档链接」）。
+pub fn clean_feishu_title(raw: &str, max_chars: usize) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static PAREN_URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\s*[\(（]https?://[^\s\)）]+[\)）]"#).unwrap());
+    static BARE_URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"https?://[^\s<>'"`\)）]+"#).unwrap());
+
+    let sanitized = sanitize_feishu_text(raw);
+    let mut first_url: Option<String> = None;
+    let mut capsule_prefix: Option<String> = None;
+    let mut chosen = String::new();
+
+    for raw_line in sanitized.lines() {
+        let mut line = strip_feishu_title_prefix(raw_line).trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        // 提取并保留首行胶囊编号（如 #H-12），以便即使后半段是裸 URL 也不丢失编号
+        if capsule_prefix.is_none() && line.starts_with("#H-") {
+            let after = &line[3..];
+            let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 {
+                let prefix_end = 3 + digits_len;
+                let rest = line[prefix_end..].trim_start();
+                if rest.is_empty() || line[prefix_end..].starts_with(char::is_whitespace) {
+                    capsule_prefix = Some(line[..prefix_end].to_string());
+                    line = rest.to_string();
+                }
+            }
+        }
+        if first_url.is_none()
+            && let Some(m) = BARE_URL_RE.find(&line)
+        {
+            first_url = Some(m.as_str().to_string());
+        }
+        // 移除括号内 URL 与裸 URL，判断本行是否还有有效业务文本
+        let no_paren = PAREN_URL_RE.replace_all(&line, " ");
+        let no_url = BARE_URL_RE.replace_all(&no_paren, " ");
+        let candidate: String = no_url
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_matches(|c: char| matches!(c, '-' | ':' | '：' | '|' | '/' | '·'))
+            .trim()
+            .to_string();
+        if !candidate.is_empty() {
+            chosen = candidate;
+            break;
+        }
+    }
+
+    if chosen.is_empty() {
+        chosen = match first_url.as_deref() {
+            Some(u) => readable_url_fallback(u),
+            None => "飞书任务".into(),
+        };
+    }
+
+    let full = match capsule_prefix {
+        Some(ref p) if !chosen.starts_with(p) => format!("{p} {chosen}"),
+        _ => chosen,
+    };
+
+    let limit = max_chars.max(8);
+    let mut chars = full.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitizes_html_entities_and_cleans_feishu_titles_with_bare_urls() {
+        assert_eq!(
+            sanitize_feishu_text("<p>https://acme.feishu.cn/docx/abc123</p><p>订单页 &amp; 支付超时&nbsp;需要修复</p>"),
+            "https://acme.feishu.cn/docx/abc123\n订单页 & 支付超时 需要修复"
+        );
+        assert_eq!(
+            clean_feishu_title("[团队飞书] <p>https://acme.feishu.cn/docx/abc123</p>\n登录按钮点击无响应", 48),
+            "登录按钮点击无响应"
+        );
+        assert_eq!(
+            clean_feishu_title("[团队飞书] <p>https://acme.feishu.cn/docx/abc123</p>", 48),
+            "飞书云文档链接"
+        );
+        assert_eq!(
+            clean_feishu_title("[团队飞书] #H-42 <p>https://example.com/issue/1</p> 修复导出卡死", 48),
+            "#H-42 修复导出卡死"
+        );
+        assert_eq!(
+            clean_feishu_title(r#"<a href="https://acme.feishu.cn/base/B1">结算缺陷单</a> 回调超时"#, 48),
+            "结算缺陷单 回调超时"
+        );
+        // 代码块内的尖括号与 HTML 原样保留
+        let code = "报错如下：\n```html\n<div class=\"err\">boom</div>\n```";
+        assert!(sanitize_feishu_text(code).contains("<div class=\"err\">boom</div>"));
+    }
 
     #[test]
     fn builds_console_version_url_for_feishu_and_lark() {
