@@ -79,6 +79,23 @@ export function capsuleDisplayStatus(c: Pick<CapsuleItem, "status" | "dispatch_s
   return c.status;
 }
 
+/** 避免胶囊已推进到处理中/终止中/已完成/已取消后仍并排展示过期的飞书初始状态或与当前状态重复的标签。 */
+export function shouldShowFeishuStatusPill(
+  c: Pick<CapsuleItem, "status" | "dispatch_status">,
+  feishuStatus?: string | null,
+): boolean {
+  const fs = feishuStatus?.trim();
+  if (!fs) return false;
+  const disp = capsuleDisplayStatus(c);
+  if (
+    (disp === "accepted" || disp === "stopping" || disp === "done" || disp === "cancelled") &&
+    /^(待处理|待认领|未开始|新建|open)$/i.test(fs)
+  ) {
+    return false;
+  }
+  return fs !== (STATUS_LABEL[disp] ?? disp) && fs !== (STATUS_LABEL[c.status] ?? c.status);
+}
+
 export function canDeletePoolCapsule(c: CapsuleItem, me: any): boolean {
   if (c.status !== "pool" || c.to_user) return false;
   if (!me) return false;
@@ -685,7 +702,9 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                     {c.project_name && <span className="pill">{c.project_name}</span>}
                     <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={13} />
                     {meta?.priority && <span className="pill">{meta.priority}</span>}
-                    {meta?.feishu_status && <span className="pill">{meta.feishu_status}</span>}
+                    {shouldShowFeishuStatusPill(c, meta?.feishu_status) && (
+                      <span className="pill">{meta!.feishu_status}</span>
+                    )}
                     {meta?.assignee_unbound && meta.assignee_name && (
                       <span className="pill team-st-warn" title="原负责人未绑定飞书或不在此项目中">
                         原指派：{meta.assignee_name}（未绑定）
@@ -2453,7 +2472,9 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
         {c.project_name && <span className="pill">{c.project_name}</span>}
         <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={13} />
         {meta?.priority && <span className="pill">{meta.priority}</span>}
-        {meta?.feishu_status && <span className="pill">{meta.feishu_status}</span>}
+        {shouldShowFeishuStatusPill(c, meta?.feishu_status) && (
+          <span className="pill">{meta!.feishu_status}</span>
+        )}
         <span className={"cap-st " + capsuleDisplayStatus(c)}>{STATUS_LABEL[capsuleDisplayStatus(c)] ?? c.status}</span>
         <span className="muted small">{new Date(c.created_at).toLocaleString()}</span>
         <div className="spacer" />

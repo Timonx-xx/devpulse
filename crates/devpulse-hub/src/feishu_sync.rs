@@ -2385,6 +2385,22 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
             Ok(report) => {
                 let _ = hub.db().execute("DELETE FROM bitable_writeback_outbox WHERE id=?1", [&oid]);
                 record_last_writeback(hub, &capsule_id, &report);
+                // 断网恢复或 Hub 重启后经 Outbox 补写成功时，同步自愈原位飞书群卡片，防止多维表已推进但卡片停留在旧态
+                if matches!(stage.as_str(), "claim" | "release" | "done" | "cancel") {
+                    let cur_rev: Option<i64> = hub
+                        .db()
+                        .query_row(
+                            "SELECT card_revision FROM feishu_capsule_cards WHERE capsule_id=?1",
+                            [&capsule_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                    if let Some(rev) = cur_rev {
+                        let _ = crate::feishu_bot::sync_capsule_card_now(hub, &capsule_id, rev).await;
+                    }
+                }
             }
             Err(err_msg) => {
                 let next_attempts = attempts + 1;
@@ -2459,6 +2475,20 @@ fn record_last_writeback(hub: &Hub, capsule_id: &str, report: &Value) {
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     obj.insert("last_writeback".into(), report.clone());
+    if report.get("ok").and_then(Value::as_bool) == Some(true)
+        && let Some(stage) = report.get("stage").and_then(Value::as_str)
+    {
+        let synced_status = match stage {
+            "claim" => Some("进行中"),
+            "release" => Some("待认领"),
+            "done" => Some("待验收"),
+            "cancel" => Some("已取消"),
+            _ => None,
+        };
+        if let Some(st_label) = synced_status {
+            obj.insert("feishu_status".into(), json!(st_label));
+        }
+    }
     if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
         let _ = db.execute(
             "UPDATE capsules SET source_meta_json=?1 WHERE id=?2",

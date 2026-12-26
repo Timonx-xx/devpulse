@@ -67,8 +67,7 @@ export function TeamBackup({
     {error && <p role="alert">无法读取备份状态。请检查登录和网络，并请运维确认 Hub 已升级且支持 replica_backup。</p>}
     {info && <>
       <p><strong>{info.copies} 份副本 · {info.members} 名成员</strong>　恢复主口令{info.password_set ? "已配置" : "未检测到"}</p>
-      <p>最近快照　{info.created_at ? new Date(info.created_at).toLocaleString() : "尚未生成"}　
-        {info.bytes != null ? info.bytes.toLocaleString() + " 字节" : info.created_at ? "大小未知" : ""}</p>
+      <p>最近快照　{info.created_at ? new Date(info.created_at).toLocaleString() : "尚未生成"}{info.bytes != null ? " · " + info.bytes.toLocaleString() + " 字节" : info.created_at ? " · 大小未知" : ""}</p>
       {info.holders.map((h, i) => <div className="team-bar" key={i}>
         <span>{h.name} · {h.copies} 份</span><small>最近校验 {new Date(h.verified_at).toLocaleString()}</small>
       </div>)}

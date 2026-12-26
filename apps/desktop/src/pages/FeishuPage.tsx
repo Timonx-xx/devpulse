@@ -120,12 +120,12 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
     return () => { un.then((f) => f()); };
   }, [pid]);
 
-  const bindingMap = useMemo(() => new Map(bindings.map((b) => [b.id, b])), [bindings]);
+  const bindingMap = useMemo(() => new Map((Array.isArray(bindings) ? bindings : []).map((b) => [b.id, b])), [bindings]);
   const activeBinding = selBinding ? bindingMap.get(selBinding) ?? null : null;
 
   // 当前文档作用域下的条目（尚未按子表/类型过滤，用来算各子表与筛选计数）
   const scopeItems = useMemo(() => {
-    return items.filter((it) => {
+    return (Array.isArray(items) ? items : []).filter((it) => {
       if (selBinding && it.binding_id !== selBinding) return false;
       if (itemView(it) !== statusFilter) return false;
       return true;
