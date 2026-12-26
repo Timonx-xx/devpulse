@@ -155,7 +155,7 @@
 | 流水线 | 文件 | 触发时机 | 职责 |
 | :--- | :--- | :--- | :--- |
 | 每提交持续集成 | `.github/workflows/ci.yml` | `push`（`main` / `feat/**` / `fix/**` / `chore/**` / `docs/**`）、PR、手动触发 | `ubuntu-latest` 并行跑：① 4 个核心 Rust crates 的 `clippy` + `test`；② `apps/desktop` 前端 `tsc` + `vitest` + `vite build`；③ `devpulse-desktop` Tauri Rust 单元测试 |
-| Windows 发版流水线 | `.github/workflows/release.yml` | 推送 `v*` SemVer 标签（排除 `v1-*`）或手动 `workflow_dispatch` | `windows-latest` 原生 MSVC 构建签名版 NSIS 安装包（`.exe` + `.sig`），自动合并/生成 `latest.json`，创建或更新 GitHub Release |
+| 桌面与 Hub 发版流水线 | `.github/workflows/release.yml` | 推送 `v*` SemVer 标签（排除 `v1-*`）或手动 `workflow_dispatch` | 并行执行：① `windows-latest` 构建签名版 NSIS 安装包（`.exe` + `.sig` + `latest.json`）；② `ubuntu-24.04` / `ubuntu-24.04-arm` 构建 `devpulse-hub` `x86_64`/`aarch64` musl 纯静态二进制并实跑 `/api/health` 冒烟；最终原子汇总 `devpulse-hub-manifest.json`、`devpulse-hub-SHA256SUMS.txt` 并发布 GitHub Release |
 
 ### 签名私钥配置（仅由管理员配置 Secrets，绝不经手 Agent）
 `release.yml` 通过 GitHub Repository Secrets 注入签名环境变量，代码与 Agent **绝不读取或接触真实私钥**：

@@ -2,7 +2,7 @@
 
 DevPulse Hub 使用 Rust 和 SQLite WAL，提供账号与权限、项目、提单、协作胶囊、共享知识库、共享中心和备份接口。Hub 存储主动分享的内容（包括技能脚本）、团队元数据、加密快照和校验回执。Agent 在成员机器执行，不通过 Hub 代理模型订阅。
 
-已有部署直接看[面板或 Compose 更新与回滚](#7-多端备份上线与回滚)。首次创建管理员使用的初始化口令和团队备份的恢复口令用途不同。
+已有 Docker 部署直接看[面板或 Compose 更新与回滚](#7-多端备份上线与回滚)；**1 核 2G 轻量服务器免 Docker 部署**直接看[第 2 节轻量服务器原生二进制部署](#2-轻量服务器原生二进制部署免-docker推荐-1-核-2g-vps)。首次创建管理员使用的初始化口令和团队备份的恢复口令用途不同。
 
 ---
 
@@ -79,39 +79,241 @@ docker build \
 
 ---
 
-## 2. 二进制裸机部署（可选）
+## 2. 轻量服务器原生二进制部署（免 Docker，推荐 1 核 2G VPS）
 
-如果服务器不方便运行 Docker，可直接编译单二进制：
+适合 **1 核 2G 及以上轻量云服务器 / 内网 Linux 虚拟机**，无需安装 Docker、containerd 或 Rust 编译环境：
+- **纯静态 musl 二进制**：GitHub Release 每次发版自动产出 `devpulse-hub-linux-x86_64-musl.tar.gz` 与 `devpulse-hub-linux-aarch64-musl.tar.gz`，附带 `devpulse-hub-SHA256SUMS.txt` 与 `devpulse-hub-manifest.json`（内置完整 40 位提交号）。静态链接无宿主机 glibc 版本要求（Ubuntu / Debian / Rocky / Alma / CentOS 7+ / Alpine 通用），内置 SQLite 与 `rustls`（`webpki-roots`），不依赖宿主机 OpenSSL。
+- **1 核 2G 资源基线**：常驻内存约 `20–50 MiB`，配合 systemd 默认资源上限（`MemoryHigh=512M`、`MemoryMax=1G`、`CPUQuota=90%`、`TasksMax=256`、`LimitNOFILE=65536`），与 Caddy 同机运行仍保留 `> 1.4 GiB` 内存裕量，彻底告别服务器本机编译或 Docker 引擎占内存引发的 OOM。
+- **内置模板路径**：
+  - systemd 单元：[deploy/hub/native/devpulse-hub.service](../deploy/hub/native/devpulse-hub.service)
+  - 环境变量模板：[deploy/hub/native/hub.env.example](../deploy/hub/native/hub.env.example)
+  - 一键更新与自动回滚脚本：[deploy/hub/native/devpulse-hub-update.sh](../deploy/hub/native/devpulse-hub-update.sh) 与 [update.conf.example](../deploy/hub/native/update.conf.example)
+  - Caddy 自动 HTTPS 示例：[deploy/hub/native/Caddyfile.example](../deploy/hub/native/Caddyfile.example)
 
+### 2.1 首次安装与 systemd 托管
+
+以下以 Ubuntu / Debian 轻量服务器为例（RHEL / Rocky / Alma 同理）：
+
+1. **创建专用低权限系统账号与目录**：
+   ```bash
+   sudo useradd --system --user-group --home-dir /var/lib/devpulse-hub --shell /usr/sbin/nologin --create-home devpulse
+   sudo install -d -o devpulse -g devpulse -m 0750 /var/lib/devpulse-hub
+   sudo install -d -o root -g devpulse -m 0750 /etc/devpulse-hub
+   ```
+2. **下载、校验 SHA-256 并安装静态二进制**（两种方式任选）：
+   - **方式 A（推荐）：用一键更新脚本首次安装**（自动识别 `x86_64` / `aarch64`、校验 `devpulse-hub-SHA256SUMS.txt` 与 `devpulse-hub-manifest.json` 并预检可执行性）：
+     ```bash
+     sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/devpulse-hub-update.sh \
+       -o /usr/local/bin/devpulse-hub-update.sh
+     sudo chmod 0755 /usr/local/bin/devpulse-hub-update.sh
+     sudo /usr/local/bin/devpulse-hub-update.sh update --install --no-restart
+     ```
+     > 若需固定某个发布版本，附加 `--tag v0.2.68-v2-rust.<short_sha>`；境内轻量机可附加 `--download-base https://<你的GitHub加速前缀>/https://github.com`。
+   - **方式 B：手动下载与校验（x86_64 示例；ARM64 将 `x86_64` 换为 `aarch64`）**：
+     ```bash
+     BASE="https://github.com/Timonx-xx/devpulse/releases/latest/download"
+     TMP="$(mktemp -d)"
+     curl -fsSL "$BASE/devpulse-hub-SHA256SUMS.txt" -o "$TMP/devpulse-hub-SHA256SUMS.txt"
+     curl -fsSL "$BASE/devpulse-hub-linux-x86_64-musl.tar.gz" -o "$TMP/devpulse-hub-linux-x86_64-musl.tar.gz"
+     (cd "$TMP" && grep 'devpulse-hub-linux-x86_64-musl.tar.gz' devpulse-hub-SHA256SUMS.txt | sha256sum -c -)
+     tar -xzf "$TMP/devpulse-hub-linux-x86_64-musl.tar.gz" -C "$TMP" devpulse-hub
+     sudo install -m 0755 "$TMP/devpulse-hub" /usr/local/bin/devpulse-hub
+     rm -rf "$TMP"
+     ```
+3. **配置环境变量与 systemd 单元**：
+   ```bash
+   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/hub.env.example \
+     -o /etc/devpulse-hub/hub.env
+   sudo chown root:devpulse /etc/devpulse-hub/hub.env
+   sudo chmod 0640 /etc/devpulse-hub/hub.env
+
+   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/devpulse-hub.service \
+     -o /etc/systemd/system/devpulse-hub.service
+   sudo chmod 0644 /etc/systemd/system/devpulse-hub.service
+   ```
+   编辑 `/etc/devpulse-hub/hub.env`：
+   - 经 Caddy / Nginx 提供 HTTPS 时保持 `DEVPULSE_HUB_LISTEN=127.0.0.1:7878`；
+   - 首次初始化或换机迁移前，取消注释 `DEVPULSE_HUB_SETUP_TOKEN` 并填入至少 24 位随机口令，初始化完成后再注释并重启；
+   - 数据目录保持 `DEVPULSE_HUB_DATA=/var/lib/devpulse-hub`（与 unit 的 `StateDirectory` 和 `ReadWritePaths` 一致）。
+4. **启用开机自启、验证健康与查看日志**：
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now devpulse-hub
+   sudo systemctl status devpulse-hub --no-pager
+   curl -fsS http://127.0.0.1:7878/api/health
+   sudo journalctl -u devpulse-hub -n 50 --no-pager
+   ```
+   > **1 核 2G 小盘日志收敛建议**：在 `/etc/systemd/journald.conf` 设置 `SystemMaxUse=200M`、`MaxRetentionSec=14day` 后执行 `sudo systemctl restart systemd-journald`，避免长期运行撑满系统盘。
+
+### 2.2 一键更新、健康提交号校验与失败自动回滚
+
+配置更新脚本参数（不写任何凭据）：
 ```bash
-cargo build -p devpulse-hub --release
-./target/release/devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data
+sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/update.conf.example \
+  -o /etc/devpulse-hub/update.conf
+sudo chmod 0644 /etc/devpulse-hub/update.conf
 ```
 
-可配合 `systemd` 托管（收到 `SIGTERM` 会自动优雅退出并完成连接收尾）。
+日常运维命令：
+```bash
+# 1. 只读检查（不改动任何文件，加 --json 可供监控或脚本解析）
+sudo devpulse-hub-update.sh check
+
+# 2. 一键更新至最新正式版（或加 --tag <完整标签> 升级到指定版本）
+sudo devpulse-hub-update.sh update
+
+# 3. 手动回滚到上一次备份的旧二进制
+sudo devpulse-hub-update.sh rollback
+```
+
+脚本完整执行链路与安全护栏：
+1. **下载与双源 SHA-256 校验**：拉取 `devpulse-hub-SHA256SUMS.txt` 与 `devpulse-hub-manifest.json`，先验清单哈希、交叉核对目标架构压缩包哈希，下载后再验压缩包实际 SHA-256；任一不符立即中止，不碰现有进程与二进制。
+2. **预检与备份旧二进制**：解压后先执行 `devpulse-hub --help` 验证架构与可执行性，再将当前二进制备份到 `/var/lib/devpulse-hub/backups/bin/devpulse-hub.<时间>.<提交前8位>.bak`（维护 `devpulse-hub.prev` 软链并自动按 `KEEP_BACKUPS=5` 滚动清理）。
+3. **原子替换与重启**：先在 `/usr/local/bin/` 同目录写临时文件再 `mv -f` 原子替换（POSIX `rename`，避免正在运行二进制报 `ETXTBSY`），随后执行 `systemctl restart devpulse-hub`。
+4. **严格校验 `/api/health` 提交号**：轮询 `http://127.0.0.1:7878/api/health`，必须同时满足 `ok: true` 且 `commit` 严格等于 `devpulse-hub-manifest.json` 中的 **40 位完整提交号**，且 systemd 未进入 `failed`。
+5. **失败自动回滚**：若重启失败、健康检查超时或 `commit` 不符，脚本**自动把备份旧二进制原子写回、重启旧服务并复检旧提交健康状态**，再以非零退出码告警。
+   > 若跨 Schema 大版本升级（例如 v7 → v8）后新进程已迁移库再异常，Hub 本身会在首条迁移前自动写入 `/var/lib/devpulse-hub/hub.db.pre-v<N>-<毫秒>.bak` 并在迁移报错时自动恢复；如需人工回退数据库，请先停服按第 2.4 节恢复备份。
+
+### 2.3 Caddy 反向代理自动 HTTPS 示例
+
+Caddy 无需手动续签证书，单进程内存占用约 15–30 MiB，非常适合 1 核 2G 轻量机与 Hub 同机部署：
+
+1. 安装 Caddy（Debian / Ubuntu 官方源详见 Caddy 文档，或 `apt install caddy`），复制仓库模板：
+   ```bash
+   sudo mkdir -p /var/log/caddy && sudo chown caddy:caddy /var/log/caddy
+   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/Caddyfile.example \
+     -o /etc/caddy/Caddyfile
+   ```
+2. 将 `/etc/caddy/Caddyfile` 中的 `hub.example.com` 替换为你的域名（核心片段如下，完整版含日志轮转见 [Caddyfile.example](../deploy/hub/native/Caddyfile.example)）：
+   ```caddyfile
+   hub.example.com {
+       encode zstd gzip
+       request_body {
+           max_size 512MB
+       }
+       header {
+           X-Content-Type-Options "nosniff"
+           Referrer-Policy "no-referrer"
+           -Server
+       }
+       reverse_proxy 127.0.0.1:7878 {
+           flush_interval -1
+           transport http {
+               dial_timeout 10s
+               response_header_timeout 600s
+               read_timeout 600s
+               write_timeout 600s
+           }
+           header_up Host {host}
+           header_up X-Real-IP {remote_host}
+       }
+   }
+   ```
+   - `flush_interval -1`：**必填**，关闭响应缓冲，确保桌面端 `/api/events` SSE 实时推送不卡顿；
+   - `request_body { max_size 512MB }` 与 `600s` 超时：支持共享中心上架（≥8MB）、协作胶囊大附件与 `.dpmig` 整站迁移包上传；
+   - 防火墙入站**仅需放行 `80/tcp` 与 `443/tcp`**（`7878` 仅监听 `127.0.0.1`，禁止暴露公网）。
+3. 校验配置并生效：
+   ```bash
+   sudo caddy validate --config /etc/caddy/Caddyfile
+   sudo systemctl enable --now caddy
+   curl -fsS https://hub.example.com/api/health
+   ```
+
+### 2.4 数据目录备份与恢复（`/var/lib/devpulse-hub`）
+
+数据目录内关键资产如下（**备份时务必包含隐藏文件 `.hub-secret.key`**）：
+- `hub.db`（及运行中可能伴随的 `hub.db-wal`、`hub.db-shm`）：团队元数据、成员、项目、知识库、胶囊与共享中心主库；
+- `.hub-secret.key`（权限 `0600`）：加密团队飞书凭据的主密钥，丢失会导致已存飞书配置无法解密；
+- `attachments/`：>256 KiB 协作胶囊加密大附件磁盘对象；
+- `hub.db.pre-v*.bak`：跨 Schema 升级前 Hub 自动留存的一致性快照。
+
+**方案 A：跨大版本升级前停服整目录冷备（最稳妥）**
+```bash
+sudo systemctl stop devpulse-hub
+umask 077
+BACKUP_TAR="/var/backups/devpulse-hub-$(date +%Y%m%d%H%M%S).tar.gz"
+sudo mkdir -p /var/backups
+sudo tar -czf "$BACKUP_TAR" -C /var/lib/devpulse-hub --exclude='./backups' .
+# 核对清单必须包含 ./hub.db 与 ./.hub-secret.key
+sudo tar -tzf "$BACKUP_TAR" | grep -E '^\./(hub\.db|\.hub-secret\.key)$'
+sudo systemctl start devpulse-hub
+```
+
+**方案 B：每日零停机在线热备（cron / systemd timer）**
+> **严禁在 Hub 运行期间直接 `cp hub.db`**（SQLite WAL 模式下直接拷文件可能丢失未 checkpoint 事务并损坏备份）。在线热备必须使用 SQLite Online Backup API（`sqlite3 .backup` 或 `VACUUM INTO`）：
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+STAMP="$(date +%Y%m%d%H%M%S)"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+sqlite3 /var/lib/devpulse-hub/hub.db ".timeout 5000" ".backup '${STAGE}/hub.db'"
+sqlite3 "${STAGE}/hub.db" "PRAGMA integrity_check;" | grep -Fx 'ok'
+cp -p /var/lib/devpulse-hub/.hub-secret.key "${STAGE}/.hub-secret.key"
+if [ -d /var/lib/devpulse-hub/attachments ]; then
+  cp -a /var/lib/devpulse-hub/attachments "${STAGE}/attachments"
+fi
+mkdir -p /var/backups/devpulse-hub
+tar -czf "/var/backups/devpulse-hub/hub-${STAMP}.tar.gz" -C "$STAGE" .
+# 仅保留最近 14 天本地备份，并建议同步一份到异地对象存储（S3/OSS/COS）
+find /var/backups/devpulse-hub -name 'hub-*.tar.gz' -mtime +14 -delete
+```
+
+**恢复步骤（避免混入旧 `-wal`/`-shm`）**：
+```bash
+sudo systemctl stop devpulse-hub
+sudo mv /var/lib/devpulse-hub "/var/lib/devpulse-hub.broken-$(date +%Y%m%d%H%M%S)"
+sudo install -d -o devpulse -g devpulse -m 0750 /var/lib/devpulse-hub
+sudo tar -xzf /var/backups/devpulse-hub/hub-<时间>.tar.gz -C /var/lib/devpulse-hub
+sudo rm -f /var/lib/devpulse-hub/hub.db-wal /var/lib/devpulse-hub/hub.db-shm
+sudo chown -R devpulse:devpulse /var/lib/devpulse-hub
+sudo chmod 0600 /var/lib/devpulse-hub/.hub-secret.key
+sudo -u devpulse sqlite3 /var/lib/devpulse-hub/hub.db 'PRAGMA integrity_check;'
+sudo systemctl start devpulse-hub
+curl -fsS http://127.0.0.1:7878/api/health
+```
+
+### 2.5 飞书长连接出网说明（免公网入站回调）
+
+- **纯出站 WebSocket 长连接**：DevPulse Hub 团队版飞书机器人采用飞书开放平台 **长连接（WebSocket）模式**，由 Hub 进程主动向 `https://open.feishu.cn:443` 获取 WS 网关地址并维持出站 TLS `443` 长连接。**无需在飞书开放平台配置公网 HTTP 事件回调 URL，也无需给飞书开放服务器入站端口**——即使 Hub 部署在家庭宽带 NAT、公司内网或仅通过内网 VPN / Tailscale 供桌面端访问，飞书群 `@机器人` 提单、卡片按钮交互与多维表回写均可正常工作。
+- **出网最小要求**：
+  - 允许 `devpulse` 进程向公网 TCP `443` 发起出站连接（`open.feishu.cn` 及飞书动态下发的长连接网关域名 `*.feishu.cn` / `*.larkoffice.com`），并具备正常 DNS 解析；
+  - 静态二进制已内置 `rustls` 与 `webpki-roots` 根证书，不依赖宿主机 OpenSSL 版本；
+  - 若公司内网需经统一出口代理访问外网，在 `/etc/devpulse-hub/hub.env` 配置 `HTTPS_PROXY=http://<代理地址>:<端口>` 与 `NO_PROXY=127.0.0.1,localhost` 后重启 `devpulse-hub` 即可。
+- **何时才需要公网入站 HTTPS**：仅当成员桌面端需要从公网连接 Hub，或你主动启用了传统 HTTP 回调 / OAuth 公网跳转时，才按第 2.3 节通过 Caddy 暴露 `443/tcp`。
+- **单实例防双机器人纪律**：同一飞书应用同一时刻只能由 **一台** Hub 建立长连接。换服务器或做测试演练时，切勿让旧机与新机同时在线连接同一个飞书应用（参考第 8.5 节）。
+
+### 2.6 源码裸机编译（仅无外网或自研魔改时使用）
+
+如不便下载官方 Release 静态包，可在编译机执行：
+```bash
+DEVPULSE_BUILD_COMMIT=$(git rev-parse HEAD) cargo build -p devpulse-hub --release
+./target/release/devpulse-hub --listen 127.0.0.1:7878 --data /var/lib/devpulse-hub
+```
+> 切勿在 1 核 2G 业务服务器上直接执行 `cargo build`，否则极易触发内核 OOM / `SIGKILL`。
 
 ---
 
 ## 3. HTTPS 反向代理（公网 / 跨网段推荐）
 
-局域网内可直接填写 `http://<服务器IP>:7878`；若经公网访问，建议前置 Nginx / Caddy 提供 HTTPS，并将 Hub 仅绑定到本机（如 `127.0.0.1:7878:7878`）。
+局域网内可直接填写 `http://<服务器IP>:7878`；若经公网访问，建议前置 Caddy（完整模板见第 2.3 节与 [Caddyfile.example](../deploy/hub/native/Caddyfile.example)）或 Nginx 提供 HTTPS，并将 Hub 仅绑定到本机（`127.0.0.1:7878`）。
 
-Caddy 示例（自动签发证书）：
-```caddyfile
-hub.example.com {
-    reverse_proxy 127.0.0.1:7878
-}
-```
-
-Nginx 示例：
+Nginx 示例（注意关闭缓冲支持 SSE 并放宽大请求体上限）：
 ```nginx
 server {
     listen 443 ssl http2;
     server_name hub.example.com;
 
+    client_max_body_size 512m;
+
     location / {
         proxy_pass http://127.0.0.1:7878;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }

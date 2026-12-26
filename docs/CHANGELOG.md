@@ -1,5 +1,12 @@
 # 变更记录
 
+## Hub 原生静态二进制发布链与轻量免 Docker 部署（Hub 同步：Schema 仍为 v8，无需改库）
+
+- **Hub 同步说明**：本次仅补齐 Hub 原生静态二进制发版流水线、轻量裸机运维脚本与部署文档，不修改 Hub 业务接口或数据库结构（Schema 仍为 v8）。存量 Docker/GHCR Hub 无需强制停服迁移；准备新装或迁移至 1 核 2G 轻量云服务器的团队可直接下载本版本 GitHub Release 静态二进制部署。
+- **GitHub Release 双架构静态二进制与 SHA-256 校验**：`.github/workflows/release.yml` 在每次发版时于 `ubuntu-24.04` 与 `ubuntu-24.04-arm` 原生构建 `devpulse-hub-linux-x86_64-musl.tar.gz` 与 `devpulse-hub-linux-aarch64-musl.tar.gz`（注入完整 40 位 `DEVPULSE_BUILD_COMMIT`，执行静态链接与实跑 `/api/health` / `--healthcheck` / `SIGTERM` 冒烟），并随 Release 一并发布 `devpulse-hub-manifest.json` 与 `devpulse-hub-SHA256SUMS.txt`。
+- **systemd / Caddy 模板与轻量部署文档**：新增 `deploy/hub/native/devpulse-hub.service`（专用 `devpulse` 账号、`/var/lib/devpulse-hub` 数据目录、环境变量文件、自启、journald 日志与 1 核 2G 资源上限）、`hub.env.example`、`Caddyfile.example`（自动 HTTPS、SSE `flush_interval -1` 与 `512MB` 请求体上限）及 `docs/hub-deploy.md` 第 2 节完整轻量部署、冷热备份与飞书纯出站长连接说明。
+- **一键更新脚本与失败自动回滚**：新增 `deploy/hub/native/devpulse-hub-update.sh`（配套 `update.conf.example` 与 `scripts/tests/test_hub_native_update.py`），支持 `check` / `update` / `rollback` 与首次 `--install`，完整执行下载、双源 SHA-256 校验、可执行预检、旧二进制滚动备份、同目录原子替换、重启与 `/api/health` 40 位提交号严格校验，失败自动回滚恢复旧服务。
+
 ## Hub 升级脚本镜像优先默认模式与 OOM 防护（无需改库）
 
 - **默认镜像优先，永不静默回退编译**：`deploy/hub/devpulse-upgrade.sh` 与 `deploy/hub/upgrade.conf.example` 默认设为 `UPGRADE_MODE=image`、`ALLOW_SOURCE_BUILD=false`、`IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`；拉取、权限或 `revision` 校验失败直接中止并保持旧容器原状，绝不自动回退本机 `cargo` 编译。

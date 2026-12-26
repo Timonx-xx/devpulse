@@ -26,12 +26,14 @@ Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验
 
 ---
 
-## 推荐方式一：GitHub Actions 自动构建发布 Windows 版（优先）
+## 推荐方式一：GitHub Actions 自动构建发布（Windows 桌面 + Hub Linux 静态二进制，优先）
 
 仓库已提供 `.github/workflows/release.yml`（每提交 CI 见 `.github/workflows/ci.yml`，完整基建与本机限流规范见 [ci-and-dev-infra.md](ci-and-dev-infra.md)）：
 - **发布分支**：标签一律打在已推送且 CI 通过的 `main` 提交上。标签里的 `-v2-rust.` 只是版本号后缀，应用内更新靠它比较版本，与分支无关。
-- **触发条件**：推送 SemVer 标签（如 `git tag v0.2.29-v2-rust.<short_sha> && git push origin <tag>`，自动排除 `v1-*`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`。
-- **执行环境**：`windows-latest` 原生 MSVC 构建 NSIS 安装包（自动跳过 `cargo-xwin` 交叉编译，不占用 MacMini 磁盘与算力），生成 `.exe`、`.sig` 并自动合并/产出 `latest.json` 上传至对应 GitHub Release。
+- **触发条件**：推送 SemVer 标签（如 `git tag v0.2.68-v2-rust.<short_sha> && git push timonx-public <tag>`，自动排除 `v1-*`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选 `targets`: `all` / `hub` / `windows`）。
+- **执行环境与产出资产（同一次 Release 原子发布）**：
+  1. **Windows 桌面端（`windows-latest`）**：原生 MSVC 构建 NSIS 安装包（跳过 `cargo-xwin`，不占用 MacMini 磁盘与算力），产出 `.exe`、`.sig` 与合并后的 `latest.json`；
+  2. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `DEVPULSE_BUILD_COMMIT`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 提交号校验与 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`，并统一生成 `devpulse-hub-manifest.json` 与 `devpulse-hub-SHA256SUMS.txt` 随 Release 发布。
 - **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：
   由仓库管理员在 GitHub 仓库 **Settings → Secrets and variables → Actions** 手动新增：
   | Secret 名称 | 是否必填 | 填写内容 |
@@ -116,13 +118,11 @@ pnpm release:manifest -- --tag "$DEVPULSE_RELEASE_TAG"
 ---
 
 ## 团队中心
-Docker Compose 部署（推荐，完整教程见 [hub-deploy.md](hub-deploy.md)）：
-```bash
-docker compose up -d --build
-```
-裸机单二进制运行：
-```bash
-cargo build -p devpulse-hub --release
-./target/release/devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data
-```
+- **轻量服务器免 Docker 原生部署（推荐 1 核 2G VPS）**：随 GitHub Release 发布 `x86_64` / `aarch64` musl 纯静态二进制与 `devpulse-hub-SHA256SUMS.txt`，配套 `systemd` 单元、Caddy 自动 HTTPS 示例与一键更新自动回滚脚本 `deploy/hub/native/devpulse-hub-update.sh`，详见 [hub-deploy.md](hub-deploy.md#2-轻量服务器原生二进制部署免-docker推荐-1-核-2g-vps)。
+- **Docker / GHCR 预构建镜像部署**：完整教程见 [hub-deploy.md](hub-deploy.md#1-docker-compose-快速部署推荐)。
+- **本地开发单二进制运行**：
+  ```bash
+  DEVPULSE_BUILD_COMMIT=$(git rev-parse HEAD) cargo build -p devpulse-hub --release
+  ./target/release/devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data
+  ```
 首次在桌面端「团队 → 初始化中心」创建管理员，再在「团队 → 邀请码」生成邀请码给同事，或在「通讯录」管理成员。
