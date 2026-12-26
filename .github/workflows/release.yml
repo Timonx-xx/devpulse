@@ -1,12 +1,12 @@
-name: Release Windows Desktop
+name: Release Desktop & Hub
 
 # 触发方式：
-#   1. 推送 SemVer 发布标签（例如 v0.2.29 或 v0.2.29-v2-rust.abc1234），排除历史封存标签 v1-*
-#   2. 手动 workflow_dispatch（可指定已有 tag 与 prerelease 策略）
+#   1. 推送 SemVer 发布标签（例如 v0.2.68 或 v0.2.68-v2-rust.abc1234），排除历史封存标签 v1-*
+#   2. 手动 workflow_dispatch（可指定已有 tag、prerelease 策略与构建目标 all / hub / windows）
 #
-# 必需的 GitHub Repository Secrets（由仓库管理员在 GitHub Settings -> Secrets -> Actions 手动填入，
+# 必需的 GitHub Repository Secrets（仅构建 Windows 桌面端时需要，由仓库管理员手动填入，
 # 严禁将真实私钥提交到仓库或经由 Agent / 日志输出）：
-#   - TAURI_SIGNING_PRIVATE_KEY          (必需) ~/.tauri/devpulse-updater.key 的完整内容
+#   - TAURI_SIGNING_PRIVATE_KEY          (Windows 必填) ~/.tauri/devpulse-updater.key 的完整内容
 #   - TAURI_SIGNING_PRIVATE_KEY_PASSWORD (可选) 私钥口令；无口令私钥留空即可
 
 on:
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布标签（SemVer，例如 v0.2.29 或 v0.2.29-v2-rust.abc1234）"
+        description: "发布标签（SemVer，例如 v0.2.68 或 v0.2.68-v2-rust.abc1234）"
         required: true
         type: string
       prerelease:
@@ -29,8 +29,17 @@ on:
           - auto
           - "false"
           - "true"
+      targets:
+        description: "发布目标（all：桌面 + Hub 静态二进制；hub：仅 Hub；windows：仅 Windows 桌面）"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - hub
+          - windows
       notes:
-        description: "可选 Release 更新说明（留空则使用默认说明）"
+        description: "可选 Release 更新说明（留空则自动生成变更说明）"
         required: false
         default: ""
         type: string
@@ -39,7 +48,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-win-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -47,10 +56,17 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  release-windows:
-    name: Build Windows NSIS & Publish Release
-    runs-on: windows-latest
-    timeout-minutes: 45
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      commit: ${{ steps.meta.outputs.commit }}
+      build_hub: ${{ steps.meta.outputs.build_hub }}
+      build_windows: ${{ steps.meta.outputs.build_windows }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,32 +75,210 @@ jobs:
 
       - name: Resolve release metadata
         id: meta
-        shell: pwsh
+        shell: bash
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.tag }}".Trim()
-          } else {
-            "${{ github.ref_name }}".Trim()
-          }
-          if (-not ($tag -match '^[vV]\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$')) {
-            Write-Error "无效发布标签 '$tag'：必须满足 SemVer（例如 v0.2.29 或 v0.2.29-v2-rust.abc1234）。"
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="$(printf '%s' "${{ inputs.tag }}" | xargs)"
+            PRE_INPUT="${{ inputs.prerelease }}"
+            TARGETS="${{ inputs.targets }}"
+          else
+            TAG="$(printf '%s' "${{ github.ref_name }}" | xargs)"
+            PRE_INPUT="auto"
+            TARGETS="all"
+          fi
+
+          if ! [[ "$TAG" =~ ^[vV][0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::无效发布标签 '${TAG}'：必须满足 SemVer（例如 v0.2.68 或 v0.2.68-v2-rust.abc1234）。"
             exit 1
-          }
+          fi
 
-          $preInput = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.prerelease }}" } else { "auto" }
-          $isPre = if ($preInput -eq "true") {
-            "true"
-          } elseif ($preInput -eq "false") {
-            "false"
-          } elseif ($tag -match '-(alpha|beta|rc|pre|dev)(\.|$)') {
-            "true"
-          } else {
-            "false"
-          }
+          VERSION="${TAG#v}"
+          VERSION="${VERSION#V}"
 
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "[release] tag=$tag prerelease=$isPre repo=${{ github.repository }}"
+          if [ "$PRE_INPUT" = "true" ]; then
+            IS_PRE="true"
+          elif [ "$PRE_INPUT" = "false" ]; then
+            IS_PRE="false"
+          elif [[ "$TAG" =~ -(alpha|beta|rc|pre|dev)(\.|$) ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
+              COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+            else
+              COMMIT="$(git rev-parse --verify HEAD)"
+            fi
+          else
+            COMMIT="$(git rev-parse --verify HEAD)"
+          fi
+
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法解析 40 位完整提交号：${COMMIT}"
+            exit 1
+          fi
+
+          BUILD_HUB="false"
+          BUILD_WINDOWS="false"
+          case "$TARGETS" in
+            all)
+              BUILD_HUB="true"
+              BUILD_WINDOWS="true"
+              ;;
+            hub)
+              BUILD_HUB="true"
+              ;;
+            windows)
+              BUILD_WINDOWS="true"
+              ;;
+            *)
+              echo "::error::不支持的 targets：${TARGETS}"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${IS_PRE}"
+            echo "commit=${COMMIT}"
+            echo "build_hub=${BUILD_HUB}"
+            echo "build_windows=${BUILD_WINDOWS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "[release] tag=${TAG} version=${VERSION} commit=${COMMIT} prerelease=${IS_PRE} targets=${TARGETS} repo=${{ github.repository }}"
+
+  build-hub:
+    name: Build Hub Static Binary (${{ matrix.arch }}-musl)
+    needs: prepare
+    if: needs.prepare.outputs.build_hub == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout exact release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install musl C toolchain and verification utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file jq curl
+
+      - name: Install Rust stable toolchain with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: devpulse-hub-${{ matrix.target }}
+
+      - name: Build statically linked devpulse-hub
+        env:
+          TARGET: ${{ matrix.target }}
+          DEVPULSE_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
+          CARGO_BUILD_JOBS: "4"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+        run: |
+          set -euo pipefail
+          TARGET_ENV="${TARGET//-/_}"
+          export "CC_${TARGET_ENV}=musl-gcc"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --locked --target "${TARGET}" -p devpulse-hub
+
+      - name: Verify static linkage and live /api/health smoke test
+        env:
+          TARGET: ${{ matrix.target }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/devpulse-hub"
+          ls -lh "$BIN"
+          file "$BIN"
+          file "$BIN" | grep -Eqi 'statically linked|static-pie linked'
+          if ldd "$BIN" 2>&1 | grep -E 'libc\.so|libstdc\+\+|libssl|libcrypto|libsqlite'; then
+            echo "::error::产物意外依赖动态系统库，不符合纯静态二进制要求"
+            exit 1
+          fi
+
+          TMPDATA="$(mktemp -d)"
+          PORT=17878
+          "$BIN" --listen "127.0.0.1:${PORT}" --data "$TMPDATA" >"$TMPDATA/hub.log" 2>&1 &
+          HUB_PID=$!
+          cleanup() {
+            if kill -0 "$HUB_PID" 2>/dev/null; then
+              kill -TERM "$HUB_PID" 2>/dev/null || true
+              wait "$HUB_PID" 2>/dev/null || true
+            fi
+            rm -rf "$TMPDATA"
+          }
+          trap cleanup EXIT
+
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 5 \
+            "http://127.0.0.1:${PORT}/api/health" -o "$TMPDATA/health.json"
+          cat "$TMPDATA/health.json"
+          echo ""
+          jq -es --arg sha "$COMMIT" \
+            'length == 1 and .[0].ok == true and .[0].service == "devpulse-hub" and .[0].commit == $sha and .[0].initialized == false' \
+            "$TMPDATA/health.json"
+          "$BIN" --listen "127.0.0.1:${PORT}" --healthcheck
+          kill -TERM "$HUB_PID"
+          wait "$HUB_PID"
+
+      - name: Package tarball and checksum
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="dist-hub"
+          ASSET="devpulse-hub-linux-${ARCH}-musl.tar.gz"
+          mkdir -p "$STAGE"
+          chmod 0755 "target/${TARGET}/release/devpulse-hub"
+          tar --owner=0 --group=0 --numeric-owner \
+            -C "target/${TARGET}/release" \
+            -czf "${STAGE}/${ASSET}" devpulse-hub
+          (
+            cd "$STAGE"
+            sha256sum "$ASSET" > "${ASSET}.sha256"
+            sha256sum -c "${ASSET}.sha256"
+            ls -lh "$ASSET" "${ASSET}.sha256"
+          )
+
+      - name: Upload Hub binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hub-${{ matrix.arch }}
+          path: dist-hub/*
+          retention-days: 1
+
+  release-windows:
+    name: Build Windows NSIS Desktop
+    needs: prepare
+    if: needs.prepare.outputs.build_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
 
       - name: Verify signing secret placeholder
         shell: pwsh
@@ -137,7 +331,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = "${{ needs.prepare.outputs.tag }}"
           $outDir = "apps/desktop/dist-release/$tag"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           gh release view "$tag" --repo "${{ github.repository }}" *> $null
@@ -156,7 +350,7 @@ jobs:
         working-directory: apps/desktop
         shell: pwsh
         env:
-          DEVPULSE_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          DEVPULSE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           DEVPULSE_UPDATE_REPO: ${{ github.repository }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -171,7 +365,7 @@ jobs:
       - name: Verify staged release artifacts and latest.json
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = "${{ needs.prepare.outputs.tag }}"
           $outDir = "apps/desktop/dist-release/$tag"
           $manifestPath = Join-Path $outDir "latest.json"
           if (-not (Test-Path $manifestPath)) {
@@ -186,34 +380,140 @@ jobs:
           Write-Host "[release] 已校验 latest.json（version=$($manifest.version)，平台：$($manifest.platforms.PSObject.Properties.Name -join ', ')）"
           Get-ChildItem $outDir | Select-Object Name, Length | Format-Table -AutoSize
 
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
+          retention-days: 1
+
+  publish-release:
+    name: Assemble Checksums & Publish GitHub Release
+    needs: [prepare, build-hub, release-windows]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build-hub.result == 'success' || needs.build-hub.result == 'skipped') &&
+      (needs.release-windows.result == 'success' || needs.release-windows.result == 'skipped') &&
+      (needs.build-hub.result == 'success' || needs.release-windows.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download Windows desktop artifacts
+        if: needs.release-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-windows
+          path: release-assets
+
+      - name: Download Hub x86_64 artifact
+        if: needs.build-hub.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: hub-x86_64
+          path: hub-staged
+
+      - name: Download Hub aarch64 artifact
+        if: needs.build-hub.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: hub-aarch64
+          path: hub-staged
+
+      - name: Generate Hub manifest and combined SHA256SUMS
+        if: needs.build-hub.result == 'success'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for arch in x86_64 aarch64; do
+            asset="devpulse-hub-linux-${arch}-musl.tar.gz"
+            test -f "hub-staged/${asset}"
+            test -f "hub-staged/${asset}.sha256"
+            (cd hub-staged && sha256sum -c "${asset}.sha256")
+            cp "hub-staged/${asset}" "release-assets/${asset}"
+          done
+
+          X86_ASSET="devpulse-hub-linux-x86_64-musl.tar.gz"
+          ARM_ASSET="devpulse-hub-linux-aarch64-musl.tar.gz"
+          X86_SHA="$(awk '{print $1}' "hub-staged/${X86_ASSET}.sha256")"
+          ARM_SHA="$(awk '{print $1}' "hub-staged/${ARM_ASSET}.sha256")"
+          X86_SIZE="$(stat -c '%s' "release-assets/${X86_ASSET}")"
+          ARM_SIZE="$(stat -c '%s' "release-assets/${ARM_ASSET}")"
+          PUBLISHED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+          jq -n \
+            --arg tag "$TAG" \
+            --arg version "$VERSION" \
+            --arg commit "$COMMIT" \
+            --arg published_at "$PUBLISHED_AT" \
+            --arg x86_file "$X86_ASSET" \
+            --arg x86_sha "$X86_SHA" \
+            --argjson x86_size "$X86_SIZE" \
+            --arg arm_file "$ARM_ASSET" \
+            --arg arm_sha "$ARM_SHA" \
+            --argjson arm_size "$ARM_SIZE" \
+            '{
+              tag: $tag,
+              version: $version,
+              commit: $commit,
+              published_at: $published_at,
+              assets: {
+                "linux-x86_64-musl": {
+                  file: $x86_file,
+                  sha256: $x86_sha,
+                  size: $x86_size
+                },
+                "linux-aarch64-musl": {
+                  file: $arm_file,
+                  sha256: $arm_sha,
+                  size: $arm_size
+                }
+              }
+            }' > release-assets/devpulse-hub-manifest.json
+
+          (
+            cd release-assets
+            sha256sum "$X86_ASSET" "$ARM_ASSET" devpulse-hub-manifest.json > devpulse-hub-SHA256SUMS.txt
+            sha256sum -c devpulse-hub-SHA256SUMS.txt
+          )
+          cat release-assets/devpulse-hub-SHA256SUMS.txt
+          cat release-assets/devpulse-hub-manifest.json
+
       - name: Publish or update GitHub Release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRE: ${{ needs.prepare.outputs.prerelease }}
+          NOTES: ${{ inputs.notes }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $isPre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
-          $outDir = "apps/desktop/dist-release/$tag"
-          $files = @(Get-ChildItem -File $outDir | ForEach-Object { $_.FullName })
-          if ($files.Count -eq 0) {
-            Write-Error "发布目录为空：$outDir"
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=(release-assets/*)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::发布目录为空：release-assets"
             exit 1
-          }
+          fi
+          ls -lh "${FILES[@]}"
 
-          gh release view "$tag" --repo "${{ github.repository }}" *> $null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "[release] Release $tag 已存在，覆盖上传 Windows 产物与合并后的 latest.json..."
-            gh release upload "$tag" @files --repo "${{ github.repository }}" --clobber
-          } else {
-            Write-Host "[release] 创建新 Release $tag（prerelease=$isPre）..."
-            $createArgs = @("release", "create", "$tag") + $files + @(
-              "--repo", "${{ github.repository }}",
-              "--title", "DevPulse $tag",
-              "--generate-notes"
-            )
-            if ($isPre) {
-              $createArgs += "--prerelease"
-            }
-            else { $createArgs += "--latest" }
-            gh @createArgs
-          }
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "[release] Release ${TAG} 已存在，覆盖上传本次构建产物..."
+            gh release upload "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --clobber
+          else
+            echo "[release] 创建新 Release ${TAG}（prerelease=${IS_PRE}）..."
+            ARGS=(release create "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --title "DevPulse ${TAG}")
+            if [ -n "$(printf '%s' "$NOTES" | xargs)" ]; then
+              ARGS+=(--notes "$NOTES")
+            else
+              ARGS+=(--generate-notes)
+            fi
+            if [ "$IS_PRE" = "true" ]; then
+              ARGS+=(--prerelease)
+            else
+              ARGS+=(--latest)
+            fi
+            gh "${ARGS[@]}"
+          fi
