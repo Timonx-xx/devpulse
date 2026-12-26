@@ -737,6 +737,120 @@ pub struct AgentProbe {
     pub capabilities: Vec<String>,
     pub error: Option<String>,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub stages: Vec<acp::ProbeStageResult>,
+    #[serde(default)]
+    pub failed_stage: Option<String>,
+    #[serde(default)]
+    pub cold_start_relaxed: bool,
+    #[serde(default)]
+    pub init_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub session_new_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub diagnostics: Option<acp::ProbeDiagnostics>,
+}
+
+pub const AGENT_PROBE_LOG_FILENAME: &str = "agent-probe.log";
+const MAX_PROBE_LOG_BYTES: u64 = 1024 * 1024;
+const KEEP_PROBE_LOG_BYTES: usize = 256 * 1024;
+
+pub fn probe_logs_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
+pub fn probe_log_path(data_dir: &Path) -> PathBuf {
+    probe_logs_dir(data_dir).join(AGENT_PROBE_LOG_FILENAME)
+}
+
+/// 将脱敏后的单次探活摘要与错误日志追加写入 `<data_dir>/logs/agent-probe.log`（超 1 MiB 自动截断保留尾部）。
+pub fn append_probe_log(data_dir: &Path, probe: &AgentProbe) -> Option<String> {
+    let dir = probe_logs_dir(data_dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let path = dir.join(AGENT_PROBE_LOG_FILENAME);
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > MAX_PROBE_LOG_BYTES
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        let start = bytes.len().saturating_sub(KEEP_PROBE_LOG_BYTES);
+        let _ = std::fs::write(&path, &bytes[start..]);
+    }
+
+    let ts = devpulse_core::ids::now_ms();
+    let mut entry = String::new();
+    entry.push_str(&format!(
+        "=== [{ts}] agent={} ({}) driver={:?} ok={} state={:?} elapsed_ms={} cold_relaxed={} ===\n",
+        probe.id, probe.name, probe.driver, probe.ok, probe.state, probe.elapsed_ms, probe.cold_start_relaxed
+    ));
+    if let Some(ref bin) = probe.binary_path {
+        entry.push_str(&format!("binary: {}\n", acp::sanitize_diagnostic_excerpt(bin)));
+    }
+    if let Some(ref ver) = probe.version {
+        entry.push_str(&format!("version: {}\n", acp::sanitize_diagnostic_excerpt(ver)));
+    }
+    for st in &probe.stages {
+        entry.push_str(&format!(
+            "  stage [{}] {}: status={} elapsed_ms={:?} timeout_ms={:?} detail={}\n",
+            st.id,
+            st.label,
+            st.status,
+            st.elapsed_ms,
+            st.timeout_ms,
+            st.detail.as_deref().map(acp::sanitize_diagnostic_excerpt).unwrap_or_default()
+        ));
+    }
+    if let Some(ref err) = probe.error {
+        entry.push_str(&format!("error: {}\n", acp::sanitize_diagnostic_excerpt(err)));
+    }
+    if let Some(ref diag) = probe.diagnostics {
+        if let Some(ref kind) = diag.root_cause_kind {
+            entry.push_str(&format!("root_cause_kind: {kind}\n"));
+        }
+        if let Some(ref sum) = diag.root_cause_summary {
+            entry.push_str(&format!("root_cause: {}\n", acp::sanitize_diagnostic_excerpt(sum)));
+        }
+        if let Some(ref lc) = diag.login_check {
+            entry.push_str(&format!("login_check: [{}] {}\n", lc.status, acp::sanitize_diagnostic_excerpt(&lc.summary)));
+        }
+        if let Some(ref pc) = diag.proxy_check {
+            entry.push_str(&format!(
+                "proxy_check: source={} inherited={} http={:?} https={:?} all={:?} no_proxy={:?}\n",
+                pc.source, pc.inherited_into_child, pc.http_proxy, pc.https_proxy, pc.all_proxy, pc.no_proxy
+            ));
+        }
+        if let Some(ref ex) = diag.stderr_excerpt
+            && !ex.trim().is_empty()
+        {
+            entry.push_str("--- stderr / log excerpt ---\n");
+            entry.push_str(&acp::sanitize_diagnostic_excerpt(ex));
+            entry.push('\n');
+        }
+    }
+    entry.push('\n');
+
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(entry.as_bytes());
+    }
+    Some(crate::storage::display_path(&path))
+}
+
+/// 读取 `<data_dir>/logs/agent-probe.log` 尾部脱敏文本（供前端日志入口展示）。
+pub fn read_probe_log_tail(data_dir: &Path, max_bytes: usize) -> Result<(String, String), String> {
+    let dir = probe_logs_dir(data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建日志目录：{e}"))?;
+    let path = dir.join(AGENT_PROBE_LOG_FILENAME);
+    let display = crate::storage::display_path(&path);
+    if !path.is_file() {
+        return Ok((display, String::new()));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取探活日志失败：{e}"))?;
+    let cap = max_bytes.clamp(1024, 64 * 1024);
+    let slice = if bytes.len() > cap { &bytes[bytes.len() - cap..] } else { &bytes[..] };
+    let text = String::from_utf8_lossy(slice).into_owned();
+    Ok((display, text))
 }
 
 /// 读取已保存的 Agent 配置列表；首次使用时默认启用 `codex`（向后兼容旧版行为）。
@@ -930,15 +1044,42 @@ pub async fn scan_all(configs: Vec<AgentConfig>) -> Vec<AgentDiscovery> {
     results.into_iter().map(|(_, d)| d).collect()
 }
 
-/// 针对单个 Agent 执行深度连通性探活（只读，不接触凭据文件）。
+/// 针对单个 Agent 执行深度连通性探活（只读，不接触凭据文件；使用默认 ACP 超时配置）。
 pub async fn probe_agent(cfg: &AgentConfig) -> AgentProbe {
-    let mut out = probe_agent_inner(cfg).await;
+    probe_agent_with_options(cfg, acp::AcpTimeoutConfig::default(), false, None, |_| {}).await
+}
+
+/// 针对单个 Agent 执行带分阶段回调、可配置超时与日志落盘的深度连通性探活。
+pub async fn probe_agent_with_options<F>(
+    cfg: &AgentConfig,
+    timeouts: acp::AcpTimeoutConfig,
+    force_relax: bool,
+    data_dir: Option<&Path>,
+    mut on_stage: F,
+) -> AgentProbe
+where
+    F: FnMut(acp::ProbeStageProgress) + Send,
+{
+    let mut out = probe_agent_inner(cfg, timeouts, force_relax, &mut on_stage).await;
     if out.ok {
         out.state = ProbeState::Ready;
     } else if !out.found {
         out.state = ProbeState::NotFound;
-    } else if cfg.driver == DriverKind::Acp {
+    } else if cfg.driver == DriverKind::Acp && out.state == ProbeState::Unavailable {
+        // 保持 probe_acp_staged 已识别的 NotLoggedIn；其余再按错误文本兜底核验
         out.state = auth_failure_state(out.error.as_deref().unwrap_or_default());
+    }
+    if let Some(dir) = data_dir
+        && let Some(log_path) = append_probe_log(dir, &out)
+    {
+        if let Some(ref mut diag) = out.diagnostics {
+            diag.log_file_path = Some(log_path);
+        } else {
+            out.diagnostics = Some(acp::ProbeDiagnostics {
+                log_file_path: Some(log_path),
+                ..Default::default()
+            });
+        }
     }
     out
 }
@@ -950,8 +1091,22 @@ fn auth_failure_state(text: &str) -> ProbeState {
     if denied.iter().any(|k| low.contains(k)) || (low.contains("run") && low.contains(" login")) { ProbeState::NotLoggedIn } else { ProbeState::Unavailable }
 }
 
-async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
+async fn probe_agent_inner<F>(
+    cfg: &AgentConfig,
+    timeouts: acp::AcpTimeoutConfig,
+    force_relax: bool,
+    on_stage: &mut F,
+) -> AgentProbe
+where
+    F: FnMut(acp::ProbeStageProgress) + Send,
+{
     let started = Instant::now();
+    let login_hint = builtin_spec(&cfg.id)
+        .map(|s| s.login_hint)
+        .unwrap_or("按该 CLI 文档完成登录");
+    let install_hint = builtin_spec(&cfg.id)
+        .map(|s| s.install_hint)
+        .unwrap_or("请检查命令路径是否正确");
     let mut out = AgentProbe {
         id: cfg.id.clone(),
         name: cfg.name.clone(),
@@ -960,7 +1115,45 @@ async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
     };
 
     if cfg.driver == DriverKind::CodexAppServer && cfg.command.is_none() {
+        let mut stages = vec![
+            acp::ProbeStageResult {
+                id: "spawn".into(),
+                label: "进程启动".into(),
+                status: "running".into(),
+                elapsed_ms: None,
+                timeout_ms: None,
+                detail: Some("正在定位并启动 codex app-server…".into()),
+            },
+            acp::ProbeStageResult {
+                id: "handshake".into(),
+                label: "协议握手".into(),
+                status: "pending".into(),
+                elapsed_ms: None,
+                timeout_ms: Some(40_000),
+                detail: None,
+            },
+            acp::ProbeStageResult {
+                id: "account".into(),
+                label: "账号校验".into(),
+                status: "pending".into(),
+                elapsed_ms: None,
+                timeout_ms: Some(20_000),
+                detail: None,
+            },
+        ];
+        on_stage(acp::ProbeStageProgress {
+            agent_id: cfg.id.clone(),
+            current_stage_id: "spawn".into(),
+            current_stage_label: "进程启动".into(),
+            status: "running".into(),
+            stages: stages.clone(),
+            elapsed_ms: 0,
+            cold_start_relaxed: false,
+        });
         let p = codex::probe().await;
+        let (_, proxy_check) = tokio::task::spawn_blocking(crate::env::resolve_proxy_env_overrides)
+            .await
+            .unwrap_or_default();
         out.found = p.found;
         out.ok = p.found && p.app_server_ok && p.logged_in;
         out.state = p.state;
@@ -975,6 +1168,80 @@ async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
         out.protocol_info = if p.app_server_ok { Some("codex app-server JSON-RPC".into()) } else { None };
         out.error = p.error;
         out.elapsed_ms = p.elapsed_ms;
+
+        if !p.found {
+            stages[0].status = "failed".into();
+            stages[0].elapsed_ms = Some(p.elapsed_ms);
+            stages[0].detail = out.error.clone();
+            stages[1].status = "skipped".into();
+            stages[2].status = "skipped".into();
+            out.failed_stage = Some("spawn".into());
+        } else if !p.app_server_ok {
+            stages[0].status = "ok".into();
+            stages[1].status = "failed".into();
+            stages[1].elapsed_ms = Some(p.elapsed_ms);
+            stages[1].detail = out.error.clone();
+            stages[2].status = "skipped".into();
+            out.failed_stage = Some("handshake".into());
+        } else if !p.logged_in {
+            stages[0].status = "ok".into();
+            stages[1].status = "ok".into();
+            stages[2].status = "failed".into();
+            stages[2].elapsed_ms = Some(p.elapsed_ms);
+            stages[2].detail = Some("未登录".into());
+            out.failed_stage = Some("account".into());
+        } else {
+            stages[0].status = "ok".into();
+            stages[1].status = "ok".into();
+            stages[2].status = "ok".into();
+            stages[2].elapsed_ms = Some(p.elapsed_ms);
+            stages[2].detail = out.account_summary.clone();
+        }
+        out.stages = stages.clone();
+        out.diagnostics = Some(acp::ProbeDiagnostics {
+            root_cause_kind: if out.ok {
+                None
+            } else if !p.found {
+                Some("binary_missing".into())
+            } else if p.state == ProbeState::NotLoggedIn {
+                Some("auth_required".into())
+            } else {
+                Some("unknown".into())
+            },
+            root_cause_summary: out.error.clone(),
+            terminal_command: Some("codex --version && codex login".into()),
+            login_check: Some(acp::LoginCheckStatus {
+                status: if p.logged_in {
+                    "logged_in".into()
+                } else if p.state == ProbeState::NotLoggedIn {
+                    "not_logged_in".into()
+                } else {
+                    "unknown".into()
+                },
+                summary: out
+                    .account_summary
+                    .clone()
+                    .unwrap_or_else(|| if p.state == ProbeState::NotLoggedIn { "Codex 未登录".into() } else { "登录状态未确认".into() }),
+                command: Some("codex login".into()),
+            }),
+            proxy_check: Some(proxy_check),
+            stderr_excerpt: None,
+            log_file_path: None,
+            suggestions: if out.ok {
+                Vec::new()
+            } else {
+                vec!["在终端运行 `codex --version` 与 `codex login` 确认 CLI 与账号状态".into()]
+            },
+        });
+        on_stage(acp::ProbeStageProgress {
+            agent_id: cfg.id.clone(),
+            current_stage_id: out.failed_stage.clone().unwrap_or_else(|| "account".into()),
+            current_stage_label: if out.ok { "账号校验".into() } else { "检测失败".into() },
+            status: if out.ok { "ok".into() } else { "failed".into() },
+            stages,
+            elapsed_ms: out.elapsed_ms,
+            cold_start_relaxed: false,
+        });
         return out;
     }
 
@@ -984,9 +1251,51 @@ async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
         .ok()
         .flatten();
     let Some(bin) = bin else {
-        let hint = builtin_spec(&cfg.id).map(|s| s.install_hint).unwrap_or("请检查命令路径是否正确");
-        out.error = Some(format!("未在 PATH 或常见安装目录中找到 {}（{}）", cfg.name, hint));
+        let (_, proxy_check) = tokio::task::spawn_blocking(crate::env::resolve_proxy_env_overrides)
+            .await
+            .unwrap_or_default();
+        out.error = Some(format!("未在 PATH 或常见安装目录中找到 {}（{}）", cfg.name, install_hint));
         out.elapsed_ms = started.elapsed().as_millis() as u64;
+        out.failed_stage = Some("spawn".into());
+        out.stages = vec![
+            acp::ProbeStageResult {
+                id: "spawn".into(),
+                label: "进程启动".into(),
+                status: "failed".into(),
+                elapsed_ms: Some(out.elapsed_ms),
+                timeout_ms: None,
+                detail: out.error.clone(),
+            },
+            acp::ProbeStageResult {
+                id: "handshake".into(),
+                label: if cfg.driver == DriverKind::Acp { "ACP 握手".into() } else { "版本检测".into() },
+                status: "skipped".into(),
+                elapsed_ms: None,
+                timeout_ms: None,
+                detail: None,
+            },
+            acp::ProbeStageResult {
+                id: if cfg.driver == DriverKind::Acp { "session_new".into() } else { "auth".into() },
+                label: if cfg.driver == DriverKind::Acp { "session/new".into() } else { "登录校验".into() },
+                status: "skipped".into(),
+                elapsed_ms: None,
+                timeout_ms: None,
+                detail: None,
+            },
+        ];
+        out.diagnostics = Some(acp::ProbeDiagnostics {
+            root_cause_kind: Some("binary_missing".into()),
+            root_cause_summary: out.error.clone(),
+            terminal_command: Some(install_hint.to_string()),
+            login_check: None,
+            proxy_check: Some(proxy_check),
+            stderr_excerpt: None,
+            log_file_path: None,
+            suggestions: vec![
+                format!("按安装指引安装 {}：{}", cfg.name, install_hint),
+                "若已安装但未在默认 PATH 中，请前往「设置 → Agent → 配置」手动指定可执行文件路径".into(),
+            ],
+        });
         return out;
     };
     out.found = true;
@@ -1013,6 +1322,9 @@ async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
         }
         DriverKind::ClaudeStream => {
             out.protocol_info = Some("Claude Code stream-json".into());
+            let (_, proxy_check) = tokio::task::spawn_blocking(crate::env::resolve_proxy_env_overrides)
+                .await
+                .unwrap_or_default();
             let bin_auth = bin.clone();
             let auth_out = tokio::task::spawn_blocking(move || run_short_cli(&bin_auth, &["auth", "status"], Duration::from_secs(4)))
                 .await
@@ -1023,27 +1335,68 @@ async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
                 if ok {
                     out.ok = true;
                     out.account_summary = first.or_else(|| Some("已复用本机 Claude 登录".into()));
+                } else if text.contains("unknown command") || text.contains("Unknown command") {
+                    out.ok = out.version.is_some();
+                    out.account_summary = Some("CLI 已就绪（复用本机登录）".into());
                 } else {
-                    // 某些旧版 claude 没有 auth status 子命令，只要 --version 正常即标记 CLI 就绪
-                    if text.contains("unknown command") || text.contains("Unknown command") {
-                        out.ok = out.version.is_some();
-                        out.account_summary = Some("CLI 已就绪（复用本机登录）".into());
-                    } else {
-                        out.ok = false;
-                        out.state = auth_failure_state(&text);
-                        out.error = match out.state {
-                            ProbeState::NotLoggedIn => Some("Claude 未登录，请在终端执行 claude login".into()),
-                            _ => first.or_else(|| Some("Claude 登录状态查询失败".into())),
-                        };
-                    }
+                    out.ok = false;
+                    out.state = auth_failure_state(&text);
+                    out.error = match out.state {
+                        ProbeState::NotLoggedIn => Some("Claude 未登录，请在终端执行 claude login".into()),
+                        _ => first.or_else(|| Some("Claude 登录状态查询失败".into())),
+                    };
                 }
             } else {
                 out.ok = out.version.is_some();
                 out.account_summary = Some("CLI 已就绪（复用本机登录）".into());
             }
+            out.stages = vec![
+                acp::ProbeStageResult {
+                    id: "spawn".into(),
+                    label: "进程启动".into(),
+                    status: "ok".into(),
+                    elapsed_ms: None,
+                    timeout_ms: None,
+                    detail: out.version.clone(),
+                },
+                acp::ProbeStageResult {
+                    id: "auth".into(),
+                    label: "登录校验".into(),
+                    status: if out.ok { "ok".into() } else { "failed".into() },
+                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                    timeout_ms: Some(4000),
+                    detail: if out.ok { out.account_summary.clone() } else { out.error.clone() },
+                },
+            ];
+            if !out.ok {
+                out.failed_stage = Some("auth".into());
+            }
+            out.diagnostics = Some(acp::ProbeDiagnostics {
+                root_cause_kind: if out.ok {
+                    None
+                } else if out.state == ProbeState::NotLoggedIn {
+                    Some("auth_required".into())
+                } else {
+                    Some("unknown".into())
+                },
+                root_cause_summary: out.error.clone(),
+                terminal_command: Some("claude auth status".into()),
+                login_check: Some(acp::LoginCheckStatus {
+                    status: if out.ok { "logged_in".into() } else if out.state == ProbeState::NotLoggedIn { "not_logged_in".into() } else { "unknown".into() },
+                    summary: out.account_summary.clone().or_else(|| out.error.clone()).unwrap_or_default(),
+                    command: Some("claude login".into()),
+                }),
+                proxy_check: Some(proxy_check),
+                stderr_excerpt: None,
+                log_file_path: None,
+                suggestions: if out.ok { Vec::new() } else { vec!["在终端运行 `claude login` 完成登录".into()] },
+            });
         }
         DriverKind::GrokStream => {
             out.protocol_info = Some("Grok stream-json".into());
+            let (_, proxy_check) = tokio::task::spawn_blocking(crate::env::resolve_proxy_env_overrides)
+                .await
+                .unwrap_or_default();
             let bin_who = bin.clone();
             let who = tokio::task::spawn_blocking(move || run_short_cli(&bin_who, &["whoami"], Duration::from_secs(4)))
                 .await
@@ -1066,23 +1419,75 @@ async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
                 out.ok = out.version.is_some();
                 out.account_summary = Some("CLI 已就绪".into());
             }
+            out.stages = vec![
+                acp::ProbeStageResult {
+                    id: "spawn".into(),
+                    label: "进程启动".into(),
+                    status: "ok".into(),
+                    elapsed_ms: None,
+                    timeout_ms: None,
+                    detail: out.version.clone(),
+                },
+                acp::ProbeStageResult {
+                    id: "auth".into(),
+                    label: "登录校验".into(),
+                    status: if out.ok { "ok".into() } else { "failed".into() },
+                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                    timeout_ms: Some(4000),
+                    detail: if out.ok { out.account_summary.clone() } else { out.error.clone() },
+                },
+            ];
+            if !out.ok {
+                out.failed_stage = Some("auth".into());
+            }
+            out.diagnostics = Some(acp::ProbeDiagnostics {
+                root_cause_kind: if out.ok {
+                    None
+                } else if out.state == ProbeState::NotLoggedIn {
+                    Some("auth_required".into())
+                } else {
+                    Some("unknown".into())
+                },
+                root_cause_summary: out.error.clone(),
+                terminal_command: Some("grok whoami".into()),
+                login_check: Some(acp::LoginCheckStatus {
+                    status: if out.ok { "logged_in".into() } else if out.state == ProbeState::NotLoggedIn { "not_logged_in".into() } else { "unknown".into() },
+                    summary: out.account_summary.clone().or_else(|| out.error.clone()).unwrap_or_default(),
+                    command: Some("grok login".into()),
+                }),
+                proxy_check: Some(proxy_check),
+                stderr_excerpt: None,
+                log_file_path: None,
+                suggestions: if out.ok { Vec::new() } else { vec!["在终端运行 `grok login` 完成登录".into()] },
+            });
         }
         DriverKind::Acp => {
             let args = cfg.effective_args();
-            match acp::probe_acp(&bin, &args, Duration::from_secs(12)).await {
-                Ok(info) => {
-                    out.ok = true;
-                    out.protocol_info = Some(format!("ACP v{}", info.protocol_version));
-                    out.capabilities = info.capabilities;
-                    if let Some(summary) = info.agent_title {
-                        out.account_summary = Some(summary);
-                    }
-                }
-                Err(e) => {
-                    out.ok = false;
-                    out.error = Some(e);
-                }
-            }
+            let resolved = timeouts.resolve(&cfg.id, force_relax);
+            let workdir = std::env::temp_dir();
+            let res = acp::probe_acp_staged(
+                &cfg.id,
+                &cfg.name,
+                &bin,
+                &args,
+                &workdir,
+                login_hint,
+                &resolved,
+                |ev| on_stage(ev),
+            )
+            .await;
+            out.ok = res.ok;
+            out.state = res.state;
+            out.protocol_info = res.protocol_info;
+            out.account_summary = res.account_summary;
+            out.capabilities = res.capabilities;
+            out.error = res.error;
+            out.failed_stage = res.failed_stage;
+            out.stages = res.stages;
+            out.cold_start_relaxed = res.cold_start_relaxed;
+            out.init_timeout_ms = Some(res.init_timeout_ms);
+            out.session_new_timeout_ms = Some(res.session_new_timeout_ms);
+            out.diagnostics = Some(res.diagnostics);
         }
     }
 
@@ -1092,6 +1497,15 @@ async fn probe_agent_inner(cfg: &AgentConfig) -> AgentProbe {
 
 /// 获取指定 Agent 的可用模型列表（codex 走 `Engine::models`，其余走 ACP 动态发现 / CLI 子命令 / 内置推荐 + 自定义模型）。
 pub async fn list_models_for_agent(cfg: &AgentConfig, cwd: Option<&Path>) -> Result<Vec<ModelInfo>, String> {
+    list_models_for_agent_with_timeouts(cfg, cwd, acp::AcpTimeoutConfig::default()).await
+}
+
+/// 使用可配置 ACP 超时参数获取指定 Agent 的可用模型列表。
+pub async fn list_models_for_agent_with_timeouts(
+    cfg: &AgentConfig,
+    cwd: Option<&Path>,
+    timeouts: acp::AcpTimeoutConfig,
+) -> Result<Vec<ModelInfo>, String> {
     let mut models: Vec<ModelInfo> = Vec::new();
     let cfg_clone = cfg.clone();
     let bin = tokio::task::spawn_blocking(move || locate_binary(&cfg_clone))
@@ -1104,7 +1518,8 @@ pub async fn list_models_for_agent(cfg: &AgentConfig, cwd: Option<&Path>) -> Res
             if let Some(ref b) = bin {
                 let args = cfg.effective_args();
                 let workdir = cwd.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
-                if let Ok(live) = acp::list_models(b, &args, &workdir, Duration::from_secs(14)).await
+                let resolved = timeouts.resolve(&cfg.id, false);
+                if let Ok(live) = acp::list_models(b, &args, &workdir, resolved, &cfg.id).await
                     && !live.is_empty()
                 {
                     models = live;

@@ -177,6 +177,18 @@ fn default_task_timeout_mins() -> u32 {
     guardrail::DEFAULT_TASK_TIMEOUT_MINS
 }
 
+fn default_acp_init_timeout_secs() -> u32 {
+    agents::acp::DEFAULT_ACP_INIT_TIMEOUT_SECS
+}
+
+fn default_acp_session_new_timeout_secs() -> u32 {
+    agents::acp::DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS
+}
+
+fn default_acp_cold_start_relax() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     #[serde(default)]
@@ -247,6 +259,26 @@ pub struct EngineSettings {
     /// 规则冲突裁决默认档位：`trust_native`（默认信任本机）/ `devpulse_first` / `granular`。
     #[serde(default)]
     pub rule_arbitration_mode: agents::dedup::RuleArbitrationMode,
+    /// ACP 握手（`initialize`）超时秒数（默认 30，范围 5..=300）。
+    #[serde(default = "default_acp_init_timeout_secs")]
+    pub acp_init_timeout_secs: u32,
+    /// ACP 会话初始化（`session/new` / `session/load`）超时秒数（默认 45，范围 10..=600）。
+    #[serde(default = "default_acp_session_new_timeout_secs")]
+    pub acp_session_new_timeout_secs: u32,
+    /// ACP 冷启动自动放宽（默认开启：进程内首次启动某 Agent 时超时自动 ×2，应对 Windows 首启扫描与内嵌服务冷引导）。
+    #[serde(default = "default_acp_cold_start_relax")]
+    pub acp_cold_start_relax: bool,
+}
+
+impl EngineSettings {
+    pub fn acp_timeouts(&self) -> agents::acp::AcpTimeoutConfig {
+        agents::acp::AcpTimeoutConfig {
+            init_timeout_secs: self.acp_init_timeout_secs,
+            session_new_timeout_secs: self.acp_session_new_timeout_secs,
+            cold_start_relax: self.acp_cold_start_relax,
+        }
+        .clamped()
+    }
 }
 
 impl Default for EngineSettings {
@@ -275,6 +307,9 @@ impl Default for EngineSettings {
             readonly_stop_calls: default_readonly_stop_calls(),
             task_timeout_mins: default_task_timeout_mins(),
             rule_arbitration_mode: agents::dedup::RuleArbitrationMode::default(),
+            acp_init_timeout_secs: default_acp_init_timeout_secs(),
+            acp_session_new_timeout_secs: default_acp_session_new_timeout_secs(),
+            acp_cold_start_relax: default_acp_cold_start_relax(),
         }
     }
 }
@@ -723,6 +758,9 @@ impl Engine {
         s.readonly_wrap_up_calls = g.readonly_wrap_up_calls;
         s.readonly_stop_calls = g.readonly_stop_calls;
         s.task_timeout_mins = g.task_timeout_mins;
+        s.acp_init_timeout_secs = agents::acp::clamp_acp_init_timeout_secs(s.acp_init_timeout_secs);
+        s.acp_session_new_timeout_secs =
+            agents::acp::clamp_acp_session_new_timeout_secs(s.acp_session_new_timeout_secs);
         if needs_persist
             && let Ok(v) = serde_json::to_string(&s)
         {
@@ -977,6 +1015,24 @@ impl Engine {
         normalized.readonly_wrap_up_calls = g.readonly_wrap_up_calls;
         normalized.readonly_stop_calls = g.readonly_stop_calls;
         normalized.task_timeout_mins = g.task_timeout_mins;
+        if !(agents::acp::MIN_ACP_INIT_TIMEOUT_SECS..=agents::acp::MAX_ACP_INIT_TIMEOUT_SECS)
+            .contains(&normalized.acp_init_timeout_secs)
+        {
+            return Err(EngineError::Invalid(format!(
+                "ACP 握手超时需在 {} 到 {} 秒之间",
+                agents::acp::MIN_ACP_INIT_TIMEOUT_SECS,
+                agents::acp::MAX_ACP_INIT_TIMEOUT_SECS
+            )));
+        }
+        if !(agents::acp::MIN_ACP_SESSION_NEW_TIMEOUT_SECS..=agents::acp::MAX_ACP_SESSION_NEW_TIMEOUT_SECS)
+            .contains(&normalized.acp_session_new_timeout_secs)
+        {
+            return Err(EngineError::Invalid(format!(
+                "ACP 会话创建超时需在 {} 到 {} 秒之间",
+                agents::acp::MIN_ACP_SESSION_NEW_TIMEOUT_SECS,
+                agents::acp::MAX_ACP_SESSION_NEW_TIMEOUT_SECS
+            )));
+        }
         let v = serde_json::to_string(&normalized).map_err(StoreError::from)?;
         lock(&self.store).meta_set("engine_settings", Some(&v))?;
         Ok(())
@@ -1436,9 +1492,23 @@ impl Engine {
     }
 
     pub async fn agent_probe(&self, id: &str) -> Result<agents::AgentProbe> {
+        self.agent_probe_with_progress(id, false, |_| {}).await
+    }
+
+    pub async fn agent_probe_with_progress<F>(
+        &self,
+        id: &str,
+        force_relax: bool,
+        on_stage: F,
+    ) -> Result<agents::AgentProbe>
+    where
+        F: FnMut(agents::acp::ProbeStageProgress) + Send,
+    {
         let cfg = agents::resolve_config(&lock(&self.store), id)
             .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
-        Ok(agents::probe_agent(&cfg).await)
+        let timeouts = self.settings().acp_timeouts();
+        let data_dir = self.data_dir();
+        Ok(agents::probe_agent_with_options(&cfg, timeouts, force_relax, Some(&data_dir), on_stage).await)
     }
 
     /// 检查本机已安装 Agent（或指定单个 Agent）的本机版本、上游最新版本与可升级状态。
@@ -3217,8 +3287,11 @@ impl Engine {
             extra_env.push(("OPENCODE_CONFIG_CONTENT".into(), oc_json));
         }
         let _ = scope_ov;
+        let resolved_timeouts = self.settings().acp_timeouts().resolve(&agent_cfg.id, false);
         let (client, mut rx) =
-            acp::AcpClient::spawn(bin, &args, Some(cwd), &extra_env).await.map_err(|e| EngineError::Invalid(e.to_string()))?;
+            acp::AcpClient::spawn_with_timeout(bin, &args, Some(cwd), &extra_env, resolved_timeouts.init)
+                .await
+                .map_err(|e| EngineError::Invalid(e.to_string()))?;
 
         let connectors_mounted: Vec<String> = merged
             .mounted_names()
@@ -3242,7 +3315,7 @@ impl Engine {
                 .request_timeout(
                     "session/load",
                     json!({"sessionId": prev_sid, "cwd": cwd.to_string_lossy(), "mcpServers": mcp_servers.clone()}),
-                    Duration::from_secs(15),
+                    resolved_timeouts.session_new,
                 )
                 .await
                 .ok()
@@ -3253,16 +3326,43 @@ impl Engine {
 
         let was_resumed = resumed.is_some();
         let (acp_sid, sess_resp) = match resumed {
-            Some(pair) => pair,
+            Some(pair) => {
+                acp::mark_acp_warm(&agent_cfg.id);
+                pair
+            }
             None => {
-                let r = client
+                let r = match client
                     .request_timeout(
                         "session/new",
                         json!({"cwd": cwd.to_string_lossy(), "mcpServers": mcp_servers}),
-                        Duration::from_secs(20),
+                        resolved_timeouts.session_new,
                     )
                     .await
-                    .map_err(|e| EngineError::Invalid(e.to_string()))?;
+                {
+                    Ok(v) => {
+                        acp::mark_acp_warm(&agent_cfg.id);
+                        v
+                    }
+                    Err(e) => {
+                        let excerpt = client.stderr_excerpt();
+                        client.shutdown().await;
+                        let msg = if excerpt.is_empty() {
+                            format!(
+                                "{e}（超时预算 {}s{}）",
+                                resolved_timeouts.session_new.as_secs(),
+                                if resolved_timeouts.cold_start_relaxed { " · 冷启动已放宽" } else { "" }
+                            )
+                        } else {
+                            let brief: String = excerpt.lines().take(3).collect::<Vec<_>>().join(" | ");
+                            format!(
+                                "{e}（超时预算 {}s{}；stderr：{brief}）",
+                                resolved_timeouts.session_new.as_secs(),
+                                if resolved_timeouts.cold_start_relaxed { " · 冷启动已放宽" } else { "" }
+                            )
+                        };
+                        return Err(EngineError::Invalid(msg));
+                    }
+                };
                 let sid = r
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -4565,7 +4665,7 @@ impl Engine {
             let server = self.server().await?;
             catalog::list(&server).await?
         } else {
-            agents::list_models_for_agent(&cfg, None)
+            agents::list_models_for_agent_with_timeouts(&cfg, None, self.settings().acp_timeouts())
                 .await
                 .map_err(EngineError::Invalid)?
         };

@@ -4,10 +4,13 @@
 //! 以及各 Agent 独立安装目录），因此合并：当前 PATH + 登录 Shell PATH（Unix）/ 注册表 User+Machine PATH（Windows）
 //! + 常见工具链与 Agent 安装目录。
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
 
 static TOOL_PATH: OnceLock<OsString> = OnceLock::new();
 
@@ -419,9 +422,470 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
+/// 代理环境探测摘要（所有 URL 均已脱敏，绝不含内联账号密码）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ProxyEnvInspection {
+    /// 代理来源：`process_env` | `windows_registry_env` | `windows_system_proxy` | `macos_system_proxy` | `none`
+    pub source: String,
+    pub http_proxy: Option<String>,
+    pub https_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+    /// 是否会主动注入到 ACP / CLI 子进程环境变量中
+    pub inherited_into_child: bool,
+    pub summary: String,
+}
+
+/// 脱敏代理 URL 中的内联账号密码（`scheme://user:pass@host:port` → `scheme://***@host:port`）。
+pub fn sanitize_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_pos + 3..];
+        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!(
+                "{}://***@{}",
+                &trimmed[..scheme_pos],
+                &after_scheme[at_pos + 1..]
+            );
+        }
+    } else if let Some(at_pos) = trimmed.rfind('@') {
+        return format!("***@{}", &trimmed[at_pos + 1..]);
+    }
+    trimmed.to_string()
+}
+
+/// 确保 `NO_PROXY` 包含本地回环地址（防止本地 language server / 回环 MCP 流量被代理劫持卡死）。
+pub fn ensure_loopback_no_proxy(existing: Option<&str>) -> String {
+    let mut items: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let s = raw.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("<local>") {
+            return;
+        }
+        if !items.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+            items.push(s.to_string());
+        }
+    };
+    if let Some(ex) = existing {
+        for part in ex.split([',', ';']) {
+            push_unique(part);
+        }
+    }
+    for loopback in ["127.0.0.1", "localhost", "::1"] {
+        push_unique(loopback);
+    }
+    items.join(",")
+}
+
+fn ensure_proxy_scheme(raw: &str, default_scheme: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains("://") {
+        Some(s.to_string())
+    } else {
+        Some(format!("{default_scheme}://{s}"))
+    }
+}
+
+/// 解析 Windows 注册表 `Internet Settings\ProxyServer` 与 `ProxyOverride`。
+///
+/// 兼容常见三种格式：
+/// - `127.0.0.1:7890`（统一 HTTP/HTTPS 代理，如 Clash/v2rayN 系统代理）
+/// - `http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891`
+/// - `http://127.0.0.1:7890`
+pub fn parse_windows_proxy_server(
+    server: &str,
+    override_str: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return (None, None, None, None);
+    }
+    let mut http_p: Option<String> = None;
+    let mut https_p: Option<String> = None;
+    let mut all_p: Option<String> = None;
+
+    if trimmed.contains('=') {
+        for part in trimmed.split(';') {
+            let Some((k, v)) = part.split_once('=') else { continue };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "http" => http_p = ensure_proxy_scheme(val, "http"),
+                "https" => https_p = ensure_proxy_scheme(val, "http"),
+                "socks" | "socks5" => all_p = ensure_proxy_scheme(val, "socks5"),
+                "socks4" => all_p = ensure_proxy_scheme(val, "socks4"),
+                _ => {}
+            }
+        }
+        if https_p.is_none() && http_p.is_some() {
+            https_p = http_p.clone();
+        }
+    } else {
+        let url = ensure_proxy_scheme(trimmed, "http");
+        if url.as_deref().is_some_and(|u| u.starts_with("socks")) {
+            all_p = url;
+        } else {
+            http_p = url.clone();
+            https_p = url;
+        }
+    }
+
+    let no_proxy = if http_p.is_some() || https_p.is_some() || all_p.is_some() {
+        Some(ensure_loopback_no_proxy(override_str))
+    } else {
+        None
+    };
+    (http_p, https_p, all_p, no_proxy)
+}
+
+/// 解析 `reg query` 输出中的键值对（大小写不敏感查找）。
+pub fn parse_reg_query_values(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
+            continue;
+        }
+        // 格式通常为：    ProxyServer    REG_SZ    127.0.0.1:7890
+        let mut parts = trimmed.splitn(3, "    ");
+        let name = parts.next().map(str::trim).unwrap_or("");
+        let _reg_type = parts.next().map(str::trim).unwrap_or("");
+        let value = parts.next().map(str::trim).unwrap_or("");
+        if !name.is_empty() && !value.is_empty() {
+            map.insert(name.to_ascii_lowercase(), value.to_string());
+            continue;
+        }
+        // 兜底：部分语言环境/空白缩进可能不是固定 4 空格
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() >= 3 && tokens[1].starts_with("REG_") {
+            let val_joined = tokens[2..].join(" ");
+            map.insert(tokens[0].to_ascii_lowercase(), val_joined);
+        }
+    }
+    map
+}
+
+/// 解析 macOS `scutil --proxy` 输出。
+pub fn parse_macos_scutil_proxy(
+    raw: &str,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let mut kv: HashMap<String, String> = HashMap::new();
+    let mut exceptions: Vec<String> = Vec::new();
+    let mut in_exceptions = false;
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("ExceptionsList") {
+            in_exceptions = true;
+            continue;
+        }
+        if in_exceptions {
+            if t == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, v)) = t.split_once(':') {
+                let v = v.trim();
+                if !v.is_empty() {
+                    exceptions.push(v.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            kv.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+
+    let build_addr = |enable_k: &str, host_k: &str, port_k: &str, scheme: &str| -> Option<String> {
+        if kv.get(enable_k).map(String::as_str) != Some("1") {
+            return None;
+        }
+        let host = kv.get(host_k).map(String::as_str).unwrap_or("").trim();
+        if host.is_empty() {
+            return None;
+        }
+        let port = kv.get(port_k).map(String::as_str).unwrap_or("").trim();
+        if !port.is_empty() && port != "0" {
+            Some(format!("{scheme}://{host}:{port}"))
+        } else {
+            Some(format!("{scheme}://{host}"))
+        }
+    };
+
+    let http_p = build_addr("HTTPEnable", "HTTPProxy", "HTTPPort", "http");
+    let https_p = build_addr("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http");
+    let all_p = build_addr("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5");
+    let no_proxy = if http_p.is_some() || https_p.is_some() || all_p.is_some() {
+        let joined = exceptions.join(",");
+        Some(ensure_loopback_no_proxy(if joined.is_empty() { None } else { Some(joined.as_str()) }))
+    } else {
+        None
+    };
+    (http_p, https_p, all_p, no_proxy)
+}
+
+fn read_process_proxy_var(upper: &str, lower: &str) -> Option<String> {
+    std::env::var(upper)
+        .ok()
+        .or_else(|| std::env::var(lower).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(windows)]
+fn query_windows_registry(key: &str) -> HashMap<String, String> {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args(["query", key])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    quiet_std(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return HashMap::new();
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HashMap::new();
+            }
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return HashMap::new();
+    };
+    if !out.status.success() {
+        return HashMap::new();
+    }
+    parse_reg_query_values(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_system_proxy() -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let mut cmd = std::process::Command::new("scutil");
+    cmd.arg("--proxy")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(out) = cmd.output() else {
+        return (None, None, None, None);
+    };
+    if !out.status.success() {
+        return (None, None, None, None);
+    }
+    parse_macos_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 解析应注入到 ACP/CLI 子进程的代理环境变量与脱敏诊断摘要。
+///
+/// 解决 Windows（及 macOS GUI 启动）下 `agy` 等 Go/Node CLI 无法读取 WinINET 系统代理或
+/// 注册表用户代理环境变量，以及缺少 `NO_PROXY` 回环放行导致 `session/new` 卡死的问题。
+pub fn resolve_proxy_env_overrides() -> (Vec<(String, String)>, ProxyEnvInspection) {
+    let mut source = "none".to_string();
+    let mut http_p = read_process_proxy_var("HTTP_PROXY", "http_proxy");
+    let mut https_p = read_process_proxy_var("HTTPS_PROXY", "https_proxy");
+    let mut all_p = read_process_proxy_var("ALL_PROXY", "all_proxy");
+    let mut no_p = read_process_proxy_var("NO_PROXY", "no_proxy");
+
+    if http_p.is_some() || https_p.is_some() || all_p.is_some() {
+        source = "process_env".to_string();
+    } else {
+        #[cfg(windows)]
+        {
+            // 1. 先检查 Windows 用户/系统环境变量注册表（用户新配变量或桌面启动未刷新）
+            let user_env = query_windows_registry(r"HKCU\Environment");
+            let sys_env = query_windows_registry(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            );
+            let pick = |k: &str| {
+                user_env
+                    .get(k)
+                    .or_else(|| sys_env.get(k))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let r_http = pick("http_proxy");
+            let r_https = pick("https_proxy");
+            let r_all = pick("all_proxy");
+            let r_no = pick("no_proxy");
+            if r_http.is_some() || r_https.is_some() || r_all.is_some() {
+                http_p = r_http;
+                https_p = r_https;
+                all_p = r_all;
+                no_p = r_no;
+                source = "windows_registry_env".to_string();
+            } else {
+                // 2. 检查 Windows WinINET 系统代理（Clash / v2rayN / 企业代理常见配置）
+                let inet = query_windows_registry(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                );
+                let enabled = inet
+                    .get("proxyenable")
+                    .is_some_and(|v| v == "0x1" || v == "1");
+                if enabled
+                    && let Some(srv) = inet.get("proxyserver")
+                {
+                    let (w_http, w_https, w_all, w_no) = parse_windows_proxy_server(
+                        srv,
+                        inet.get("proxyoverride").map(String::as_str),
+                    );
+                    if w_http.is_some() || w_https.is_some() || w_all.is_some() {
+                        http_p = w_http;
+                        https_p = w_https;
+                        all_p = w_all;
+                        no_p = w_no;
+                        source = "windows_system_proxy".to_string();
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (m_http, m_https, m_all, m_no) = query_macos_system_proxy();
+            if m_http.is_some() || m_https.is_some() || m_all.is_some() {
+                http_p = m_http;
+                https_p = m_https;
+                all_p = m_all;
+                no_p = m_no;
+                source = "macos_system_proxy".to_string();
+            }
+        }
+    }
+
+    let mut overrides: Vec<(String, String)> = Vec::new();
+    let has_any = http_p.is_some() || https_p.is_some() || all_p.is_some();
+    if has_any {
+        let merged_no_proxy = ensure_loopback_no_proxy(no_p.as_deref());
+        no_p = Some(merged_no_proxy.clone());
+        if let Some(ref v) = http_p {
+            overrides.push(("HTTP_PROXY".into(), v.clone()));
+            overrides.push(("http_proxy".into(), v.clone()));
+        }
+        if let Some(ref v) = https_p {
+            overrides.push(("HTTPS_PROXY".into(), v.clone()));
+            overrides.push(("https_proxy".into(), v.clone()));
+        }
+        if let Some(ref v) = all_p {
+            overrides.push(("ALL_PROXY".into(), v.clone()));
+            overrides.push(("all_proxy".into(), v.clone()));
+        }
+        overrides.push(("NO_PROXY".into(), merged_no_proxy.clone()));
+        overrides.push(("no_proxy".into(), merged_no_proxy));
+    }
+
+    let safe_http = http_p.as_deref().map(sanitize_proxy_url).filter(|s| !s.is_empty());
+    let safe_https = https_p.as_deref().map(sanitize_proxy_url).filter(|s| !s.is_empty());
+    let safe_all = all_p.as_deref().map(sanitize_proxy_url).filter(|s| !s.is_empty());
+
+    let summary = match source.as_str() {
+        "process_env" => format!(
+            "已从进程环境变量继承代理（{}，已放行本地回环 NO_PROXY）",
+            safe_https
+                .as_deref()
+                .or(safe_http.as_deref())
+                .or(safe_all.as_deref())
+                .unwrap_or("已配置")
+        ),
+        "windows_registry_env" => format!(
+            "已从 Windows 注册表环境变量自动继承代理（{}）",
+            safe_https
+                .as_deref()
+                .or(safe_http.as_deref())
+                .or(safe_all.as_deref())
+                .unwrap_or("已配置")
+        ),
+        "windows_system_proxy" => format!(
+            "已从 Windows 系统代理自动注入到子进程（{}，已放行本地回环）",
+            safe_https
+                .as_deref()
+                .or(safe_http.as_deref())
+                .or(safe_all.as_deref())
+                .unwrap_or("已配置")
+        ),
+        "macos_system_proxy" => format!(
+            "已从 macOS 系统代理自动注入到子进程（{}，已放行本地回环）",
+            safe_https
+                .as_deref()
+                .or(safe_http.as_deref())
+                .or(safe_all.as_deref())
+                .unwrap_or("已配置")
+        ),
+        _ => "未检测到 HTTP_PROXY / HTTPS_PROXY 或系统代理（若访问 Google/海外模型接口需代理，请开启系统代理或配置 HTTPS_PROXY 后重试）".into(),
+    };
+
+    let inspection = ProxyEnvInspection {
+        source,
+        http_proxy: safe_http,
+        https_proxy: safe_https,
+        all_proxy: safe_all,
+        no_proxy: no_p,
+        inherited_into_child: has_any,
+        summary,
+    };
+    (overrides, inspection)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_windows_and_macos_proxy_and_sanitizes_credentials() {
+        assert_eq!(
+            sanitize_proxy_url("http://alice:s3cr3t@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            sanitize_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+
+        let (h, hs, all, no) = parse_windows_proxy_server("127.0.0.1:7890", Some("localhost;10.*;<local>"));
+        assert_eq!(h.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(hs.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(all.is_none());
+        let no_s = no.unwrap();
+        assert!(no_s.contains("127.0.0.1") && no_s.contains("localhost") && no_s.contains("::1") && no_s.contains("10.*"));
+        assert!(!no_s.contains("<local>"));
+
+        let (h2, hs2, all2, _) = parse_windows_proxy_server(
+            "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892",
+            None,
+        );
+        assert_eq!(h2.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(hs2.as_deref(), Some("http://127.0.0.1:7891"));
+        assert_eq!(all2.as_deref(), Some("socks5://127.0.0.1:7892"));
+
+        let reg_sample = "\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:7897\n    ProxyOverride    REG_SZ    localhost;127.*;<local>\n";
+        let reg_map = parse_reg_query_values(reg_sample);
+        assert_eq!(reg_map.get("proxyenable").map(String::as_str), Some("0x1"));
+        assert_eq!(reg_map.get("proxyserver").map(String::as_str), Some("127.0.0.1:7897"));
+
+        let scutil_sample = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 1\n  SOCKSPort : 7891\n  SOCKSProxy : 127.0.0.1\n}\n";
+        let (mh, mhs, mall, mno) = parse_macos_scutil_proxy(scutil_sample);
+        assert_eq!(mh.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(mhs.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(mall.as_deref(), Some("socks5://127.0.0.1:7891"));
+        assert!(mno.unwrap().contains("*.local"));
+    }
 
     #[test]
     fn expand_tilde_resolves_home_when_present() {
