@@ -46,6 +46,7 @@ pub struct AppState {
     hub_bridge: Arc<hub::HubDispatchBridge>,
     hub_sync: Arc<hub::HubSyncScheduler>,
     hub_streams: Arc<hub::HubStreamManager>,
+    diagnostics: Arc<diagnostics::DiagnosticsRecorder>,
     kb_cache: Arc<kb_cache::KbCache>,
     allow_close: Arc<AtomicBool>,
     frontend_ready: Arc<AtomicBool>,
@@ -235,6 +236,7 @@ async fn storage_migrate(
     let target = PathBuf::from(target_dir.trim());
     let sync_h = sync_svc.inner().clone();
     let feishu_h = feishu_svc.inner().clone();
+    let diag_h = st.diagnostics.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         // 阶段 1：前置校验（不持 Store 锁）
@@ -258,6 +260,8 @@ async fn storage_migrate(
         engine.set_data_dir(new_path.clone());
         sync_h.set_data_dir(&new_path);
         feishu_h.set_data_dir(&new_path);
+        diag_h.set_data_dir(&new_path);
+        diag_h.log("info", "storage", "数据目录迁移完成");
 
         if cleanup_old && migrate_existing && report.can_cleanup_old {
             let clean_warns = storage::cleanup_old_artifacts(&old_path);
@@ -3398,6 +3402,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
         None::<&str>,
     )?;
     let shortcuts_item = MenuItem::with_id(app, "tray_shortcuts", "快捷键清单", true, None::<&str>)?;
+    let feedback_item = MenuItem::with_id(app, "tray_feedback", "反馈与诊断…", true, None::<&str>)?;
     let update_item = MenuItem::with_id(app, "tray_check_update", "检查更新", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "退出 DevPulse", true, None::<&str>)?;
@@ -3409,6 +3414,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
             &sep1,
             &autostart_item,
             &shortcuts_item,
+            &feedback_item,
             &update_item,
             &sep2,
             &quit_item,
@@ -3449,6 +3455,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
             "tray_shortcuts" => {
                 show_main_window(app);
                 let _ = app.emit("dp-tray-action", "shortcuts");
+            }
+            "tray_feedback" => {
+                show_main_window(app);
+                let _ = app.emit("dp-tray-action", "feedback");
             }
             "tray_check_update" => {
                 show_main_window(app);
@@ -3498,11 +3508,25 @@ pub fn run() {
             let data_dir = resolved.active_dir.clone();
             let fresh_install = storage::is_fresh_install(&config_dir, &data_dir, resolved.from_env);
             std::fs::create_dir_all(&data_dir)?;
+            let diagnostics = diagnostics::DiagnosticsRecorder::new(&data_dir);
+            diagnostics::install_global(diagnostics.clone());
+            diagnostics.log(
+                "info",
+                "startup",
+                &format!(
+                    "DevPulse {} ({}) on {}/{}",
+                    env!("DEVPULSE_VERSION"),
+                    updater::build_commit().unwrap_or("dev"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            );
             notify::init(app.handle(), &config_dir);
             let (tray_ready, tray_autostart) = match setup_tray(app) {
                 Ok(item) => (true, Some(item)),
                 Err(e) => {
                     eprintln!("[tray] 初始化系统托盘失败：{e}");
+                    diagnostics.log("warn", "tray", &format!("初始化系统托盘失败：{e}"));
                     (false, None)
                 }
             };
@@ -3526,10 +3550,12 @@ pub fn run() {
             let bridge_slot: Arc<OnceLock<Arc<hub::HubDispatchBridge>>> = Arc::new(OnceLock::new());
             let bot_slot_ev = bot_slot.clone();
             let bridge_slot_ev = bridge_slot.clone();
+            let diag_ev = diagnostics.clone();
             let engine = Engine::new(
                 store,
                 data_dir.clone(),
                 Arc::new(move |e: EngineEvent| {
+                    diag_ev.record_engine_event(&e);
                     if let Some(bot) = bot_slot_ev.get() {
                         bot.on_engine_event(&e);
                     }
@@ -3552,7 +3578,9 @@ pub fn run() {
             let feishu_bot: feishu::BotHandle =
                 devpulse_runner::feishu::bot::FeishuBotService::new(engine.clone(), feishu_svc.vault());
             let bot_emit_handle = app.handle().clone();
+            let diag_bot = diagnostics.clone();
             feishu_bot.set_status_callback(Arc::new(move |snap| {
+                diag_bot.record_feishu_bot("personal", &snap);
                 let _ = bot_emit_handle.emit("dp-feishu-bot-status", snap);
             }));
             let _ = bot_slot.set(feishu_bot.clone());
@@ -3565,6 +3593,7 @@ pub fn run() {
             let hub = hub::HubClient::new(feishu_svc.vault());
             if hub.migrate(&mut engine.store().lock().unwrap_or_else(|e| e.into_inner())).is_err() {
                 eprintln!("团队令牌迁移失败，保留原记录，请检查本地凭据库");
+                diagnostics.log("error", "hub", "团队令牌迁移失败，保留原记录，请检查本地凭据库");
             }
             {
                 // 离线启动时也先收敛历史重复项目
@@ -3589,6 +3618,7 @@ pub fn run() {
                 engine.clone(),
                 hub.clone(),
                 hub_bridge.clone(),
+                diagnostics.clone(),
             );
             hub_streams.clone().spawn();
             let github: sync::Handle = Arc::new(devpulse_runner::sync::GithubSync::new(engine.store().clone(), &data_dir));
@@ -3609,6 +3639,7 @@ pub fn run() {
                 hub_bridge,
                 hub_sync,
                 hub_streams,
+                diagnostics,
                 kb_cache: kb_cache::KbCache::new(),
                 allow_close: Arc::new(AtomicBool::new(false)),
                 frontend_ready: Arc::new(AtomicBool::new(false)),
@@ -3658,6 +3689,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            diagnostics::collect_diagnostics_snapshot,
+            diagnostics::diagnostics_record_client_event,
+            diagnostics::export_diagnostics_bundle,
             diagnostics::export_diagnostics,
             pilot_env_check,
             desktop_frontend_ready,

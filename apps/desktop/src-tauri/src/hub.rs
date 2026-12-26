@@ -144,6 +144,10 @@ impl HubClient {
         result
     }
 
+    pub fn is_migration_pending(&self) -> bool {
+        self.migration_pending.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn import_sessions(&self, s: &mut Store) -> Result<(), String> {
         let v = self.vault.load()?;
         for (id, session) in &v.hub_sessions {
@@ -1771,6 +1775,7 @@ pub struct HubStreamManager {
     hub: HubClient,
     stream_http: reqwest::Client,
     dispatch_bridge: Arc<HubDispatchBridge>,
+    diagnostics: Arc<crate::diagnostics::DiagnosticsRecorder>,
     reconcile: Notify,
     statuses: Mutex<HashMap<String, HubStreamStatus>>,
 }
@@ -1781,6 +1786,7 @@ impl HubStreamManager {
         engine: Arc<Engine>,
         hub: HubClient,
         dispatch_bridge: Arc<HubDispatchBridge>,
+        diagnostics: Arc<crate::diagnostics::DiagnosticsRecorder>,
     ) -> Arc<Self> {
         let stream_http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1794,6 +1800,7 @@ impl HubStreamManager {
             hub,
             stream_http,
             dispatch_bridge,
+            diagnostics,
             reconcile: Notify::new(),
             statuses: Mutex::new(HashMap::new()),
         })
@@ -1809,6 +1816,7 @@ impl HubStreamManager {
     }
 
     fn set_status(&self, status: HubStreamStatus) {
+        self.diagnostics.record_hub_stream(&status);
         let payload = json!({
             "kind": "stream_status",
             "space_id": status.space_id,
