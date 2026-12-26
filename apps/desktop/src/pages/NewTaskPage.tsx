@@ -141,6 +141,7 @@ export function NewTaskPage({
   const lastKbRevRef = useRef(0);
   const [reqDraft, setReqDraft] = useState<DraftRequirementValue | null>(null);
   const [reqModalOpen, setReqModalOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [probe, setProbe] = useState<CodexProbe | null>(probeCache);
   const [otherProbe, setOtherProbe] = useState<AgentProbe | null>(() => agentProbeCache[defaultAgentId] ?? null);
@@ -758,6 +759,14 @@ export function NewTaskPage({
     [scratch, hasLocalRepo, inTeam],
   );
 
+  const kbConflictCount = useMemo(
+    () => (kbPlan?.resolutions ?? []).filter((r) => r.kind !== "dedup_skipped").length,
+    [kbPlan],
+  );
+  const hasCustomOptions =
+    scratch || readOnly || (!scratch && hasLocalRepo && inPlace) || (!scratch && !!reqDraft) ||
+    pinnedKb.length > 0 || excludedKb.length > 0 || !!taskProfileOverride;
+
   const agentReady = probeState === "ready" ? true
     : agentProbing || probeState === "unavailable" ? null
     : probeState ? false
@@ -935,34 +944,7 @@ export function NewTaskPage({
             <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
           </div>
         )}
-        {scratch && <p className="nt-note">临时会话不同步，关闭后会删除记录和文件，想保留请先转为正式任务。</p>}
-        <div className="nt-ws">
-          {!scratch && hasLocalRepo && (
-            <Select
-              label="工作区方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
-              options={[
-                { value: "worktree", label: "隔离工作区", hint: "在新分支修改，不影响当前目录" },
-                { value: "in_place", label: "直接改项目目录", hint: "改动直接写入当前目录" },
-              ]}
-            />
-          )}
-          {!scratch && (
-            <button
-              type="button"
-              className={"btn small" + (reqDraft ? " on" : "")}
-              title="关联需求和验收标准，提交或合并前检查改动"
-              onClick={() => setReqModalOpen(true)}
-            >
-              <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
-            </button>
-          )}
-          <label className="chip" title="只分析，不修改文件，点击「开始执行」后再改动">
-            <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先只读分析
-          </label>
-          <label className="chip">
-            <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 临时会话
-          </label>
-        </div>
+        {scratch && <p className="nt-note">随便聊聊不会改动项目代码，关闭后自动清理；需要保留时可随时转为正式任务。</p>}
         <div className={"nt-card glass" + (att.over ? " over" : "")}>
           <AttachStrip list={att.list} onRemove={att.remove} />
           <textarea
@@ -976,44 +958,47 @@ export function NewTaskPage({
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
             }}
           />
-          {kbPlan && !scratch && (
-            <div className="nt-kb-wrap">
-              <KbContextBill
-                projectId={projectId}
-                agentId={agentId}
-                manifest={kbPlan}
-                pinned={pinnedKb}
-                excluded={excludedKb}
-                editable
-                compact
-                taskProfileOverride={taskProfileOverride}
-                onChangeProfile={setTaskProfileOverride}
-                onFlipSlot={(slot, nextSide) =>
-                  setSlotOverrides((prev) => ({ ...prev, [slot]: nextSide }))
-                }
-                onDisableShadowed={handleDisableShadowed}
-                onRevealConflictPaths={handleRevealConflictPaths}
-                onIgnoreConflict={handleIgnoreConflict}
-                onUndoIgnoreConflict={handleUndoIgnoreConflict}
-                onOpenProjectSlim={handleOpenProjectSlim}
-                onChangePrefs={(nextPinned, nextExcluded) => {
-                  setPinnedKb(nextPinned);
-                  setExcludedKb(nextExcluded);
-                }}
-              />
-            </div>
-          )}
-          {!scratch && reqDraft && (
-            <div className="nt-req-strip">
-              <Icon name="shield" size={13} />
-              <span className="pill">已关联需求</span>
-              {reqDraft.requirement_id && <code>{reqDraft.requirement_id}</code>}
-              <b>{reqDraft.requirement_title || "未命名需求"}</b>
-              <span className="muted small">验收 {reqDraft.acceptance_criteria.length} 条</span>
-              {reqDraft.allowed_paths.length > 0 && <span className="muted small">路径 {reqDraft.allowed_paths.length} 条</span>}
-              <div className="spacer" />
-              <button type="button" className="link small" onClick={() => setReqModalOpen(true)}>编辑</button>
-              <button type="button" className="link small" onClick={() => setReqDraft(null)}>移除</button>
+          {((!scratch && hasLocalRepo && inPlace) || readOnly || scratch || (!scratch && reqDraft)) && (
+            <div className="nt-active-flags" data-testid="nt-active-flags">
+              {!scratch && hasLocalRepo && inPlace && (
+                <span className="nt-flag-chip">
+                  <Icon name="branch" size={12} />
+                  <span>直接改当前目录</span>
+                  <button type="button" className="nt-flag-x" aria-label="恢复独立副本" onClick={() => setInPlace(false)}>
+                    <Icon name="x" size={10} />
+                  </button>
+                </span>
+              )}
+              {readOnly && (
+                <span className="nt-flag-chip">
+                  <Icon name="shield" size={12} />
+                  <span>先看方案，再动手改</span>
+                  <button type="button" className="nt-flag-x" aria-label="取消只看方案" onClick={() => setReadOnly(false)}>
+                    <Icon name="x" size={10} />
+                  </button>
+                </span>
+              )}
+              {scratch && (
+                <span className="nt-flag-chip">
+                  <Icon name="spark" size={12} />
+                  <span>随便聊聊</span>
+                  <button type="button" className="nt-flag-x" aria-label="切回项目任务" onClick={() => setScratch(false)}>
+                    <Icon name="x" size={10} />
+                  </button>
+                </span>
+              )}
+              {!scratch && reqDraft && (
+                <span className="nt-flag-chip accent">
+                  <Icon name="shield" size={12} />
+                  <button type="button" className="nt-flag-edit" onClick={() => setReqModalOpen(true)}>
+                    需求 {reqDraft.requirement_id || reqDraft.requirement_title || "已关联"}
+                    {reqDraft.acceptance_criteria.length > 0 ? ` · 验收 ${reqDraft.acceptance_criteria.length} 条` : ""}
+                  </button>
+                  <button type="button" className="nt-flag-x" aria-label="移除关联需求" onClick={() => setReqDraft(null)}>
+                    <Icon name="x" size={10} />
+                  </button>
+                </span>
+              )}
             </div>
           )}
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
@@ -1025,10 +1010,85 @@ export function NewTaskPage({
             </div>
             <div className="bar-end">
               {prompt.length >= COUNT_FROM && <span className="cnt">{prompt.length.toLocaleString()} 字</span>}
+              <button
+                type="button"
+                className={"nt-adv-trigger" + (advancedOpen ? " on" : "")}
+                data-testid="nt-advanced-toggle"
+                aria-expanded={advancedOpen}
+                title={kbConflictCount > 0 ? `有 ${kbConflictCount} 处重复设置可整理，点击展开高级选项` : "展开执行方式与项目参考资料设置"}
+                onClick={() => setAdvancedOpen((v) => !v)}
+              >
+                <Icon name="sliders" size={13} />
+                <span>高级</span>
+                {kbConflictCount > 0 ? (
+                  <i className="nt-adv-dot warn" aria-hidden="true" />
+                ) : hasCustomOptions ? (
+                  <i className="nt-adv-dot" aria-hidden="true" />
+                ) : null}
+                <Icon name="chevron" size={11} className={"nt-adv-chev" + (advancedOpen ? " rot" : "")} />
+              </button>
               <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={() => start()}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
             </div>
           </div>
         </div>
+        {advancedOpen && (
+          <div className="nt-adv-panel" data-testid="nt-advanced-panel">
+            <div className="nt-ws">
+              {!scratch && hasLocalRepo && (
+                <Select
+                  label="工作方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
+                  options={[
+                    { value: "worktree", label: "独立副本（推荐）", hint: "在单独目录和分支修改，不影响当前代码" },
+                    { value: "in_place", label: "直接改当前目录", hint: "改动直接写入当前文件夹" },
+                  ]}
+                />
+              )}
+              <label className="chip" title="AI 先排查原因并给出计划，你确认后再修改文件">
+                <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先看方案，再动手改
+              </label>
+              <label className="chip" title="不绑定代码仓库，适合提问、试跑或草稿">
+                <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 随便聊聊（不改项目）
+              </label>
+              {!scratch && (
+                <button
+                  type="button"
+                  className={"btn small" + (reqDraft ? " on" : "")}
+                  title="关联需求和验收标准，提交或合并前检查改动"
+                  onClick={() => setReqModalOpen(true)}
+                >
+                  <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
+                </button>
+              )}
+            </div>
+            {kbPlan && !scratch && (
+              <div className="nt-kb-wrap">
+                <KbContextBill
+                  projectId={projectId}
+                  agentId={agentId}
+                  manifest={kbPlan}
+                  pinned={pinnedKb}
+                  excluded={excludedKb}
+                  editable
+                  compact
+                  taskProfileOverride={taskProfileOverride}
+                  onChangeProfile={setTaskProfileOverride}
+                  onFlipSlot={(slot, nextSide) =>
+                    setSlotOverrides((prev) => ({ ...prev, [slot]: nextSide }))
+                  }
+                  onDisableShadowed={handleDisableShadowed}
+                  onRevealConflictPaths={handleRevealConflictPaths}
+                  onIgnoreConflict={handleIgnoreConflict}
+                  onUndoIgnoreConflict={handleUndoIgnoreConflict}
+                  onOpenProjectSlim={handleOpenProjectSlim}
+                  onChangePrefs={(nextPinned, nextExcluded) => {
+                    setPinnedKb(nextPinned);
+                    setExcludedKb(nextExcluded);
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
       </div>
       <div className={"nt-shelf" + (recentTasks.length === 0 ? " empty-recent" : "")} data-testid="nt-shelf">
         <div className="nt-quick-row" aria-label="快捷入口">
