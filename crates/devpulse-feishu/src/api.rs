@@ -694,6 +694,83 @@ impl FeishuBotApi {
         self.paginate_items(&path, 20).await
     }
 
+    /// 为多维表单选（type=3）/ 多选（type=4）字段追加一个新选项，完整保留原有选项及其 id/color。
+    pub async fn add_bitable_field_option(
+        &self,
+        app_token: &str,
+        table_id: &str,
+        field: &crate::parser::BitableFieldMeta,
+        option_name: &str,
+    ) -> Result<(), FeishuApiError> {
+        let opt = option_name.trim();
+        if opt.is_empty() {
+            return Err(FeishuApiError::Other("选项名不能为空".into()));
+        }
+        if field.field_id.trim().is_empty() {
+            return Err(FeishuApiError::Other("字段缺少 field_id，无法新建选项".into()));
+        }
+        if field.field_type != 3 && field.field_type != 4 {
+            return Err(FeishuApiError::Other(format!(
+                "字段类型 type={} 不支持新增单选/多选选项",
+                field.field_type
+            )));
+        }
+        let mut prop = field
+            .raw_property
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut options = prop
+            .get("options")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| {
+                field
+                    .options
+                    .iter()
+                    .map(|o| {
+                        let mut m = serde_json::Map::new();
+                        if let Some(ref id) = o.id {
+                            m.insert("id".into(), json!(id));
+                        }
+                        m.insert("name".into(), json!(o.name));
+                        if let Some(color) = o.color {
+                            m.insert("color".into(), json!(color));
+                        }
+                        Value::Object(m)
+                    })
+                    .collect()
+            });
+        let already_exists = options
+            .iter()
+            .any(|o| o.get("name").and_then(Value::as_str).map(str::trim) == Some(opt));
+        if already_exists {
+            return Ok(());
+        }
+        options.push(json!({ "name": opt }));
+        prop.insert("options".into(), Value::Array(options));
+
+        let path = format!(
+            "/open-apis/bitable/v1/apps/{}/tables/{}/fields/{}",
+            url_encode_seg(app_token),
+            url_encode_seg(table_id),
+            url_encode_seg(&field.field_id)
+        );
+        let _ = self
+            .call_json(
+                reqwest::Method::PUT,
+                &path,
+                Some(json!({
+                    "field_name": field.field_name,
+                    "type": field.field_type,
+                    "property": Value::Object(prop),
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// 拉取多维表子表全部记录（`page_size=500` 完整游标分页，突破单页/5页限制）。
     pub async fn list_bitable_records(&self, app_token: &str, table_id: &str) -> Result<Vec<Value>, FeishuApiError> {
         let path = format!(
@@ -1123,6 +1200,67 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(events[0].as_deref().unwrap().contains("可用范围"));
         assert!(events[1].is_none());
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn add_bitable_field_option_preserves_existing_options_and_appends_new_one() {
+        use axum::routing::put;
+
+        let put_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let pb = put_bodies.clone();
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_opt", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields/{fid}",
+                put(move |Path((_a, _t, _f)): Path<(String, String, String)>, Json(body): Json<Value>| {
+                    let pb = pb.clone();
+                    async move {
+                        pb.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {}}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = FeishuBotApi::with_base("cli_opt", "sec_opt", Brand::Feishu, format!("http://{addr}"));
+        let hint = crate::parser::BitableSchemaHint::from_fields(&[json!({
+            "field_id": "fld_ver",
+            "field_name": "所属版本",
+            "type": 3,
+            "property": {
+                "options": [
+                    {"id": "opt_1", "name": "v1.0", "color": 1}
+                ]
+            }
+        })]);
+        let field = hint.find_field("所属版本").unwrap();
+
+        // 已存在选项不发起网络写请求
+        api.add_bitable_field_option("app1", "tbl1", field, "v1.0").await.unwrap();
+        assert!(put_bodies.lock().unwrap().is_empty());
+
+        // 不存在选项调用 PUT 并完整保留旧选项属性
+        api.add_bitable_field_option("app1", "tbl1", field, "v1.1").await.unwrap();
+        let bodies = put_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["field_name"], "所属版本");
+        assert_eq!(bodies[0]["type"], 3);
+        let opts = bodies[0]["property"]["options"].as_array().unwrap();
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0]["id"], "opt_1");
+        assert_eq!(opts[0]["color"], 1);
+        assert_eq!(opts[1]["name"], "v1.1");
 
         srv.abort();
         let _ = srv.await;

@@ -460,16 +460,52 @@ pub fn pool_intake_card(
     claim_only_token: String,
     cancel_token: String,
 ) -> CardOut {
+    pool_intake_card_with_group(
+        capsule_no,
+        project_name,
+        title,
+        preview,
+        reporter_name,
+        source_url,
+        None,
+        None,
+        claim_analyze_token,
+        claim_only_token,
+        cancel_token,
+    )
+}
+
+/// S1：待认领提单卡（支持展示已写入的分组/版本与未自动填充回退提示）。
+#[allow(clippy::too_many_arguments)]
+pub fn pool_intake_card_with_group(
+    capsule_no: i64,
+    project_name: &str,
+    title: &str,
+    preview: &str,
+    reporter_name: &str,
+    source_url: Option<&str>,
+    group_label: Option<&str>,
+    group_notice: Option<&str>,
+    claim_analyze_token: String,
+    claim_only_token: String,
+    cancel_token: String,
+) -> CardOut {
     let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
     let p = preview.trim();
     if !p.is_empty() && p != title.trim() {
         lines.push(truncate_title(p, 240));
     }
     let mut meta = vec![format!("提单人：{reporter_name}")];
+    if let Some(g) = group_label.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.push(g.to_string());
+    }
     if let Some(url) = source_url.filter(|s| !s.trim().is_empty()) {
         meta.push(format!("[查看飞书源记录]({url})"));
     }
     lines.push(format!("<font color='grey'>{}</font>", meta.join(" · ")));
+    if let Some(notice) = group_notice.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("<font color='orange'>提示：{notice}</font>"));
+    }
     lines.push("<font color='grey'>已入待认领池（未自动启动任何本机 Agent）。原提单人或项目成员可直接引用回复本卡补充信息。</font>".into());
 
     CardOut {
@@ -501,6 +537,42 @@ pub fn directed_intake_card(
     return_pool_token: String,
     cancel_token: String,
 ) -> CardOut {
+    directed_intake_card_with_group(
+        capsule_no,
+        project_name,
+        assignee_name,
+        assignee_unbound,
+        title,
+        preview,
+        reporter_name,
+        source_url,
+        None,
+        None,
+        accept_analyze_token,
+        accept_only_token,
+        return_pool_token,
+        cancel_token,
+    )
+}
+
+/// S2：定向待接手卡（支持展示已写入的分组/版本与未自动填充回退提示）。
+#[allow(clippy::too_many_arguments)]
+pub fn directed_intake_card_with_group(
+    capsule_no: i64,
+    project_name: &str,
+    assignee_name: &str,
+    assignee_unbound: bool,
+    title: &str,
+    preview: &str,
+    reporter_name: &str,
+    source_url: Option<&str>,
+    group_label: Option<&str>,
+    group_notice: Option<&str>,
+    accept_analyze_token: String,
+    accept_only_token: String,
+    return_pool_token: String,
+    cancel_token: String,
+) -> CardOut {
     let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
     let p = preview.trim();
     if !p.is_empty() && p != title.trim() {
@@ -513,10 +585,16 @@ pub fn directed_intake_card(
     };
     lines.push(assign_hint);
     let mut meta = vec![format!("提单人：{reporter_name}")];
+    if let Some(g) = group_label.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.push(g.to_string());
+    }
     if let Some(url) = source_url.filter(|s| !s.trim().is_empty()) {
         meta.push(format!("[查看飞书源记录]({url})"));
     }
     lines.push(format!("<font color='grey'>{}</font>", meta.join(" · ")));
+    if let Some(notice) = group_notice.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("<font color='orange'>提示：{notice}</font>"));
+    }
 
     CardOut {
         title: Some(format!(
@@ -884,5 +962,21 @@ mod tests {
         assert_eq!(j7c["header"]["template"], "grey");
         assert!(s7c.buttons.is_empty());
         assert!(s7c.muted);
+
+        let s1_with_notice = pool_intake_card_with_group(
+            14,
+            "支付网关",
+            "v1.9 结算页白屏",
+            "v1.9 结算页白屏",
+            "产品小美",
+            None,
+            Some("版本：v1.1"),
+            Some("版本「v1.9」在「版本」列中无对应选项，已留空"),
+            "hca_1".into(),
+            "hca_2".into(),
+            "hca_3".into(),
+        );
+        assert!(s1_with_notice.markdown.contains("版本：v1.1"));
+        assert!(s1_with_notice.markdown.contains("提示：版本「v1.9」在「版本」列中无对应选项，已留空"));
     }
 }

@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod card;
+pub mod intake_fields;
 pub mod parser;
 pub mod proto;
 pub mod register;

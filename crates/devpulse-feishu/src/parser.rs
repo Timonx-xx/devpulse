@@ -937,6 +937,29 @@ pub fn parse_sheet_values(
 
 // ---------------------------------------------------------------- M3: Hub 团队源头同步与写回辅助
 
+/// 多维表单选/多选字段的单个选项定义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitableSelectOption {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<i64>,
+}
+
+/// 多维表子表单个字段的结构元数据（支持任意映射列的类型判断与选项创建）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BitableFieldMeta {
+    #[serde(default)]
+    pub field_id: String,
+    pub field_name: String,
+    pub field_type: i64,
+    #[serde(default)]
+    pub options: Vec<BitableSelectOption>,
+    #[serde(skip_serializing, default)]
+    pub raw_property: Option<Value>,
+}
+
 /// 多维表列结构提示（用于 Hub 建源记录、需求拆解写入与认领/完成状态回写）。
 #[derive(Debug, Clone, Default)]
 pub struct BitableSchemaHint {
@@ -956,6 +979,10 @@ pub struct BitableSchemaHint {
     pub acceptance_field: Option<String>,
     pub source_field: Option<String>,
     pub module_field: Option<String>,
+    /// 自动探测到的分组/版本列（单选/多选/文本）
+    pub version_field: Option<String>,
+    /// 子表全量字段元数据（用于显式字段映射与单选/多选选项匹配和新建）
+    pub fields: Vec<BitableFieldMeta>,
 }
 
 impl BitableSchemaHint {
@@ -963,20 +990,38 @@ impl BitableSchemaHint {
         let mut names = Vec::new();
         let mut types: HashMap<String, i64> = HashMap::new();
         let mut options_by_col: HashMap<String, Vec<String>> = HashMap::new();
+        let mut metas = Vec::new();
         for f in fields {
             if let Some(name) = f.get("field_name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let field_id = f.get("field_id").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
                 let ft = f.get("type").and_then(Value::as_i64).unwrap_or(1);
-                names.push(name.to_string());
-                types.insert(name.to_string(), ft);
+                let raw_property = f.get("property").filter(|p| !p.is_null()).cloned();
+                let mut select_opts = Vec::new();
                 if let Some(opts) = f.pointer("/property/options").and_then(Value::as_array) {
-                    let opt_names: Vec<String> = opts
-                        .iter()
-                        .filter_map(|o| o.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                        .collect();
+                    let mut opt_names = Vec::new();
+                    for o in opts {
+                        if let Some(opt_name) = o.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            opt_names.push(opt_name.to_string());
+                            select_opts.push(BitableSelectOption {
+                                id: o.get("id").and_then(Value::as_str).map(str::to_string),
+                                name: opt_name.to_string(),
+                                color: o.get("color").and_then(Value::as_i64),
+                            });
+                        }
+                    }
                     if !opt_names.is_empty() {
                         options_by_col.insert(name.to_string(), opt_names);
                     }
                 }
+                names.push(name.to_string());
+                types.insert(name.to_string(), ft);
+                metas.push(BitableFieldMeta {
+                    field_id,
+                    field_name: name.to_string(),
+                    field_type: ft,
+                    options: select_opts,
+                    raw_property,
+                });
             }
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1027,6 +1072,26 @@ impl BitableSchemaHint {
         let module_field = match_col(&refs, &["端与模块", "建议端与模块", "建议模块", "归属模块", "模块", "业务端", "module", "component", "end"])
             .filter(|c| Some(*c) != title_field.as_deref() && Some(*c) != desc_field.as_deref())
             .map(str::to_string);
+        let version_candidates: Vec<&str> = refs
+            .iter()
+            .copied()
+            .filter(|c| {
+                Some(*c) != title_field.as_deref()
+                    && Some(*c) != desc_field.as_deref()
+                    && Some(*c) != status_field.as_deref()
+                    && Some(*c) != priority_field.as_deref()
+                    && assignee_field.as_ref().is_none_or(|(a, _)| a != c)
+                    && reporter_field.as_ref().is_none_or(|(r, _)| r != c)
+            })
+            .collect();
+        let version_field = match_col(
+            &version_candidates,
+            &[
+                "版本", "所属版本", "迭代版本", "目标版本", "修复版本", "发现版本",
+                "分组", "所属分组", "迭代", "所属迭代", "version", "release", "milestone", "group", "sprint", "iteration",
+            ],
+        )
+        .map(str::to_string);
 
         Self {
             title_field,
@@ -1042,7 +1107,48 @@ impl BitableSchemaHint {
             acceptance_field,
             source_field,
             module_field,
+            version_field,
+            fields: metas,
         }
+    }
+
+    /// 按列名查找子表字段元数据（精确匹配优先，其次忽略首尾空白与大小写）。
+    pub fn find_field(&self, name: &str) -> Option<&BitableFieldMeta> {
+        let target = name.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.fields
+            .iter()
+            .find(|f| f.field_name == target)
+            .or_else(|| self.fields.iter().find(|f| f.field_name.trim().eq_ignore_ascii_case(target)))
+    }
+
+    /// 解析分组/版本目标列：若显式配置了列名则严格按该列名查找（不存在返回 `Err`，不静默写错列），否则使用自动探测结果。
+    pub fn resolve_version_field(&self, configured_name: Option<&str>) -> Result<Option<&BitableFieldMeta>, String> {
+        if let Some(cfg) = configured_name.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .find_field(cfg)
+                .map(Some)
+                .ok_or_else(|| format!("未找到配置的分组/版本字段「{cfg}」"));
+        }
+        Ok(self.version_field.as_deref().and_then(|n| self.find_field(n)))
+    }
+
+    /// 解析负责人目标列（支持显式字段映射覆盖自动探测）。
+    pub fn resolve_assignee_field(&self, configured_name: Option<&str>) -> Option<(String, i64)> {
+        if let Some(cfg) = configured_name.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.find_field(cfg).map(|f| (f.field_name.clone(), f.field_type));
+        }
+        self.assignee_field.clone()
+    }
+
+    /// 解析优先级目标列（支持显式字段映射覆盖自动探测）。
+    pub fn resolve_priority_field(&self, configured_name: Option<&str>) -> Option<&BitableFieldMeta> {
+        if let Some(cfg) = configured_name.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.find_field(cfg);
+        }
+        self.priority_field.as_deref().and_then(|n| self.find_field(n))
     }
 
     /// 按生命周期阶段自适应匹配多维表单选列（`type=3`）既有同义词选项，防止受限表自动新增选项报 400。
