@@ -38,6 +38,31 @@ pub(crate) const AAD_APP_SECRET: &str = "app_secret";
 const AAD_VERIFICATION_TOKEN: &str = "verification_token";
 const AAD_ENCRYPT_KEY: &str = "encrypt_key";
 
+/// 可选的飞书 Open API 基址覆写（仅用于沙箱/CI 模拟测试连接本地假飞书服务器；未设置时严格沿用官方域名）。
+pub(crate) fn feishu_open_base_override() -> Option<String> {
+    parse_feishu_open_base(std::env::var("DEVPULSE_FEISHU_OPEN_BASE").ok().as_deref())
+}
+
+pub(crate) fn parse_feishu_open_base(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn build_feishu_bot_api(
+    app_id: String,
+    app_secret: String,
+    brand: devpulse_feishu::Brand,
+) -> devpulse_feishu::api::FeishuBotApi {
+    match feishu_open_base_override() {
+        Some(base) => devpulse_feishu::api::FeishuBotApi::with_base(app_id, app_secret, brand, base),
+        None => devpulse_feishu::api::FeishuBotApi::new(app_id, app_secret, brand),
+    }
+}
+
 pub const FEISHU_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS feishu_config (
   id                       INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1129,7 +1154,7 @@ async fn exchange_for_brand(
     redirect: String,
     code: String,
 ) -> Result<Identity, ApiError> {
-    let api_base = brand.bases().0;
+    let api_base = feishu_open_base_override().unwrap_or_else(|| brand.bases().0.to_string());
     exchange_at(&format!("{api_base}/open-apis/authen"), app, secret, redirect, code).await
 }
 
@@ -1654,4 +1679,19 @@ async fn oauth_exchanges_code_before_reading_identity() {
     assert_eq!(identity.open_id, "ou_verified");
     server.abort();
     let _ = server.await;
+}
+
+#[test]
+fn parses_feishu_open_base_override_safely() {
+    assert_eq!(parse_feishu_open_base(None), None);
+    assert_eq!(parse_feishu_open_base(Some("")), None);
+    assert_eq!(parse_feishu_open_base(Some("ftp://invalid")), None);
+    assert_eq!(
+        parse_feishu_open_base(Some(" http://127.0.0.1:18080/ ")),
+        Some("http://127.0.0.1:18080".into())
+    );
+    assert_eq!(
+        parse_feishu_open_base(Some("https://mock.local/base/")),
+        Some("https://mock.local/base".into())
+    );
 }

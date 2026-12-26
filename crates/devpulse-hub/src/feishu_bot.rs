@@ -214,7 +214,7 @@ impl HubFeishuBot {
             return;
         };
 
-        let api = FeishuBotApi::new(app_id, app_secret, brand);
+        let api = crate::feishu::build_feishu_bot_api(app_id, app_secret, brand);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let initial_snap = BotStatusSnapshot {
             state: BotConnectionState::Connecting,
@@ -602,7 +602,7 @@ fn build_hub_feishu_api(hub: &Hub) -> Result<FeishuBotApi, ApiError> {
     if secret.trim().is_empty() {
         return Err(bad("团队飞书 App Secret 为空，请重新保存凭据"));
     }
-    Ok(FeishuBotApi::new(app_id, secret, Brand::parse(&stored.brand)))
+    Ok(crate::feishu::build_feishu_bot_api(app_id, secret, Brand::parse(&stored.brand)))
 }
 
 /// 团队版飞书自动体检接口：自动探测凭据、机器人发版、可用范围与已入群、及已绑定项目表格/文档协作者权限。

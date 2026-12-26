@@ -368,7 +368,7 @@ impl Hub {
         if secret.trim().is_empty() {
             return None;
         }
-        Some(devpulse_feishu::api::FeishuBotApi::new(
+        Some(feishu::build_feishu_bot_api(
             stored.app_id,
             secret,
             devpulse_feishu::Brand::parse(&stored.brand),

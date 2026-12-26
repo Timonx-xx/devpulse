@@ -1855,6 +1855,42 @@ const OUTBOX_BACKOFF_MS: [i64; 3] = [5_000, 20_000, 60_000];
 const OUTBOX_LEASE_MS: i64 = 30_000;
 const SUPPLEMENT_MAX_BYTES: usize = 8 * 1024;
 
+pub(crate) fn parse_outbox_backoff_ms(raw: Option<&str>) -> Vec<i64> {
+    if let Some(s) = raw {
+        let parsed: Vec<i64> = s
+            .split(',')
+            .filter_map(|part| part.trim().parse::<i64>().ok())
+            .filter(|&v| v >= 20)
+            .take(8)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    OUTBOX_BACKOFF_MS.to_vec()
+}
+
+fn outbox_backoff_ms() -> Vec<i64> {
+    parse_outbox_backoff_ms(std::env::var("DEVPULSE_FEISHU_OUTBOX_BACKOFF_MS").ok().as_deref())
+}
+
+fn outbox_lease_ms() -> i64 {
+    std::env::var("DEVPULSE_FEISHU_OUTBOX_LEASE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|v| v.clamp(200, 300_000))
+        .unwrap_or(OUTBOX_LEASE_MS)
+}
+
+fn outbox_tick_duration() -> Duration {
+    let ms = std::env::var("DEVPULSE_FEISHU_OUTBOX_TICK_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(50, 60_000))
+        .unwrap_or(5_000);
+    Duration::from_millis(ms)
+}
+
 /// 在事务内把多维表状态回写意图入队 `bitable_writeback_outbox`（状态跃迁类自动覆盖旧未发项，supplement 追加保留）。
 pub(crate) fn enqueue_writeback_in_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -2218,7 +2254,7 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
     #[allow(clippy::type_complexity)]
     let batch: Vec<(String, String, String, String, String, String, String, i64)> = {
         let now = now_ms();
-        let lease_until = now + OUTBOX_LEASE_MS;
+        let lease_until = now + outbox_lease_ms();
         let mut conn = hub.db();
         let res: rusqlite::Result<Vec<_>> = (|| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2353,7 +2389,8 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
             Err(err_msg) => {
                 let next_attempts = attempts + 1;
                 let now = now_ms();
-                if let Some(&backoff) = OUTBOX_BACKOFF_MS.get(attempts as usize) {
+                let backoffs = outbox_backoff_ms();
+                if let Some(&backoff) = backoffs.get(attempts as usize) {
                     let _ = hub.db().execute(
                         "UPDATE bitable_writeback_outbox
                          SET attempts=?1, next_retry_at=?2, lease_until=0, last_error=?3, updated_at=?4
@@ -2381,7 +2418,7 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
 /// 启动后台 Outbox 异步回写协程（收到 notify 立即投递，并每 5 秒检查退避重试）。
 pub fn spawn_writeback_worker(hub: Hub) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut tick = tokio::time::interval(outbox_tick_duration());
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -5281,5 +5318,13 @@ mod tests {
 
         srv.abort();
         let _ = srv.await;
+    }
+
+    #[test]
+    fn parses_outbox_backoff_override_with_safe_fallback() {
+        assert_eq!(parse_outbox_backoff_ms(None), vec![5_000, 20_000, 60_000]);
+        assert_eq!(parse_outbox_backoff_ms(Some("")), vec![5_000, 20_000, 60_000]);
+        assert_eq!(parse_outbox_backoff_ms(Some("5,abc")), vec![5_000, 20_000, 60_000]);
+        assert_eq!(parse_outbox_backoff_ms(Some("100, 250, 500")), vec![100, 250, 500]);
     }
 }
