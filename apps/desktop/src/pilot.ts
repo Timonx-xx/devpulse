@@ -538,14 +538,25 @@ export function humanizePilotError(
 
   // 10. 超时
   if (low.includes("超时") || low.includes("timeout") || low.includes("timed out")) {
+    const isSessionNew = low.includes("session/new");
+    const isAcp = low.includes("acp") || isSessionNew;
     return {
       category: "agent_timeout",
-      title: `${agentName} 启动或响应超时`,
-      summary: "本机 CLI 初始化过慢，或访问模型接口时网络/代理卡住了。",
-      steps: [
-        "先在系统终端直接运行该 Agent，确认它不会卡在首次欢迎确认或浏览器登录页",
-        "检查网络与代理设置是否能正常访问对应模型服务，然后点击「重新检测」",
-      ],
+      title: isSessionNew
+        ? `${agentName} 会话初始化（session/new）响应超时`
+        : `${agentName} 启动或响应超时`,
+      summary: isAcp
+        ? "ACP 进程初始化后端、检查登录态或连接模型服务时超时（Windows 常见原因：未继承系统代理环境变量、首次欢迎确认/浏览器登录阻塞，或冷启动较慢）。"
+        : "本机 CLI 初始化过慢，或访问模型接口时网络/代理卡住了。",
+      steps: isAcp
+        ? [
+            "点击下方「重新检测」查看分阶段进度（进程启动 → ACP 握手 → session/new）与登录态/代理诊断",
+            "也可在「设置 → Agent」调大 ACP 超时或开启冷启动放宽，必要时在系统终端直跑复现命令确认无欢迎确认或浏览器登录阻塞",
+          ]
+        : [
+            "先在系统终端直接运行该 Agent，确认它不会卡在首次欢迎确认或浏览器登录页",
+            "检查网络与代理设置是否能正常访问对应模型服务，然后点击「重新检测」",
+          ],
       action: "recheck",
       raw: cleanRaw,
     };

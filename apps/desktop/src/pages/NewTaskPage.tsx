@@ -1,4 +1,5 @@
 import { AgentSetup } from "../components/AgentSetup";
+import { AgentProbePanel, useStagedAgentProbe } from "../components/AgentProbeView";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -139,6 +140,8 @@ export function NewTaskPage({
   const [probe, setProbe] = useState<CodexProbe | null>(probeCache);
   const [otherProbe, setOtherProbe] = useState<AgentProbe | null>(() => agentProbeCache[defaultAgentId] ?? null);
   const [agentProbing, setAgentProbing] = useState(false);
+  const manualProbe = useStagedAgentProbe(agentId);
+  const [manualRechecking, setManualRechecking] = useState(false);
   const [agentsScanning, setAgentsScanning] = useState(false);
   const [envCheck, setEnvCheck] = useState<PilotEnvCheck | null>(envCheckCache);
   const [envChecking, setEnvChecking] = useState(false);
@@ -618,22 +621,50 @@ export function NewTaskPage({
     [lastFailure, envCheck?.os, activeName, activeDisc?.install_hint, activeDisc?.login_hint],
   );
 
-  const recheckPilot = async () => {
-    setLastFailure(null);
+  const applyProbeOutcome = (res: AgentProbe) => {
+    if (res.id === "codex") {
+      const mapped: CodexProbe = {
+        state: res.state ?? (res.ok ? "ready" : res.found ? "unavailable" : "not_found"),
+        found: res.found,
+        binary_path: res.binary_path,
+        native: true,
+        version: res.version,
+        app_server_ok: res.ok,
+        account_type: res.account_summary,
+        plan_type: null,
+        logged_in: res.ok,
+        error: res.error,
+        elapsed_ms: res.elapsed_ms,
+      };
+      probeCache = mapped.state === "ready" ? mapped : null;
+      setProbe(mapped);
+    } else {
+      if (agentState(res) === "ready") agentProbeCache[res.id] = res;
+      else delete agentProbeCache[res.id];
+      setOtherProbe(res);
+    }
+  };
+
+  const recheckPilot = async (relaxTimeout = false) => {
+    if (manualRechecking || manualProbe.state.running) return;
     envCheckCache = null;
     probeCache = null;
     delete agentProbeCache[agentId];
-    setProbe(null);
-    setOtherProbe(null);
+    setManualRechecking(true);
     setAgentsScanning(true);
     try {
-      await Promise.all([
+      const [, , res] = await Promise.all([
         runEnvCheck(true),
-        actions.scanAgents().catch(() => []),
-        runProbe(),
+        actions.scanAgents(true).catch(() => []),
+        manualProbe.runProbe({ relaxTimeout, notifyToast: true }),
       ]);
+      if (res) {
+        applyProbeOutcome(res);
+        if (res.ok) setLastFailure(null);
+      }
     } finally {
       setAgentsScanning(false);
+      setManualRechecking(false);
     }
   };
 
@@ -759,7 +790,7 @@ export function NewTaskPage({
           <PilotChecklist
             agentId={agentId}
             funnel={funnel}
-            busy={envChecking || agentsScanning || agentProbing}
+            busy={envChecking || agentsScanning || agentProbing || manualRechecking || manualProbe.state.running}
             onAction={handlePilotAction}
             onDismiss={dismissPilot}
           />
@@ -767,26 +798,51 @@ export function NewTaskPage({
         {lastFailure && lastFailureHint && (!showPilotChecklist || funnel.firstTaskSucceeded) && (
           <HumanErrorCard
             agentId={agentId}
+            agentName={activeName}
             hint={lastFailureHint}
             stage={lastFailure.stage}
             onAction={handlePilotAction}
+            onProbeResult={(res) => {
+              applyProbeOutcome(res);
+              if (res.ok) setLastFailure(null);
+            }}
             onDismiss={() => setLastFailure(null)}
+          />
+        )}
+        {(manualProbe.state.running || manualProbe.state.result || manualProbe.state.error) && !lastFailure && (
+          <AgentProbePanel
+            agentId={agentId}
+            agentName={activeName}
+            running={manualProbe.state.running}
+            elapsedMs={manualProbe.state.elapsedMs}
+            stages={manualProbe.state.stages}
+            coldStartRelaxed={manualProbe.state.coldStartRelaxed}
+            result={manualProbe.state.result}
+            error={manualProbe.state.error}
+            compact
+            onRetry={() => void recheckPilot(false)}
+            onRetryRelaxed={() => void recheckPilot(true)}
+            onOpenSettings={() => actions.go({ kind: "settings", pane: "engine", agentId })}
           />
         )}
         {!showPilotChecklist && gitBad && (
           <div className="banner warn">
             <Icon name="alert" />
             <span className="banner-t">{humanizePilotError(envCheck.git.error ?? "未检测到 Git", "git", { os: envCheck.os }).title}</span>
-            <button className="btn small" onClick={recheckPilot}>重新检测</button>
+            <button className="btn small" disabled={manualRechecking} onClick={() => void recheckPilot(false)}>
+              {manualRechecking ? <><span className="spin" />检测中…</> : "重新检测"}
+            </button>
           </div>
         )}
-        {!showPilotChecklist && agentHint && !otherMissing && (
+        {!showPilotChecklist && agentHint && !otherMissing && !manualProbe.state.running && !manualProbe.state.result && (
           <div className={"banner " + (probeState === "unavailable" ? "info" : "warn")}>
             <Icon name="alert" />
             <span className="banner-t" title={agentHint.raw}>{agentHint.title}{!agentHint.command && `。${agentHint.summary}`}</span>
-            {agentHint.command && <AgentSetup agentId={agentId} action={agentHint.category === "agent_missing" ? "install" : "login"} hint={agentHint.command} onRefresh={recheckPilot} />}
-            <button className="btn small" onClick={recheckPilot}>重新检测</button>
-            <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>管理 Agent</button>
+            {agentHint.command && <AgentSetup agentId={agentId} action={agentHint.category === "agent_missing" ? "install" : "login"} hint={agentHint.command} onRefresh={() => void recheckPilot(false)} />}
+            <button className="btn small" disabled={manualRechecking} onClick={() => void recheckPilot(false)}>
+              {manualRechecking ? <><span className="spin" />检测中…</> : "重新检测"}
+            </button>
+            <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine", agentId })}>管理 Agent</button>
           </div>
         )}
         {!showPilotChecklist && otherMissing && (

@@ -1162,12 +1162,24 @@ function TurnView({
         <div className="pilot-inline-err">
           <HumanErrorCard
             agentId={agentId}
+            agentName={agentName}
             hint={dispatchFailure(turn.failure_message, agentId)}
             stage="dispatch"
             compact
             onAction={(kind) => {
-              if (kind === "open_agents") actions.go({ kind: "settings", pane: "engine" });
+              if (kind === "open_agents") actions.go({ kind: "settings", pane: "engine", agentId });
               else if (kind === "open_team") actions.go({ kind: "team" });
+            }}
+            onRetryDispatch={async () => {
+              try {
+                await api.dispatch(taskId, turn.prompt, "follow_up", [], {
+                  model: live.progress?.model ?? usage?.model ?? null,
+                  effort: live.progress?.effort ?? usage?.effort ?? null,
+                });
+                toast("已重新发送本回合", undefined, "info");
+              } catch (e) {
+                toastError(e, "重试失败");
+              }
             }}
           />
         </div>

@@ -1,9 +1,12 @@
 import { AgentSetup } from "../components/AgentSetup";
+import { AgentProbePanel, defaultPendingStages, formatProbeMs } from "../components/AgentProbeView";
 import { AgentMark } from "../components/AgentMark";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
+  errText,
   formatBytes,
   type AgentConfig,
   type AgentDiscovery,
@@ -12,12 +15,14 @@ import {
   type AgentNativeProfile,
   type AgentOverrideScope,
   type AgentProbe,
+  type AgentProbeStageEvent,
   type AgentUpgradeResult,
   type AgentVersionInfo,
   type EngineSettings,
   type ExplorerTier,
   type IgnoredConflictEntry,
   type NativeConflictItem,
+  type ProbeStageResult,
   type RuleArbitrationMode,
 } from "../api";
 import { actions, getState, toast, toastError, useStore } from "../store";
@@ -66,7 +71,12 @@ export function AgentsSection({
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(() => initialAgentId ?? null);
   const [probes, setProbes] = useState<Record<string, AgentProbe>>({});
+  const [probeStages, setProbeStages] = useState<Record<string, ProbeStageResult[]>>({});
+  const [probeElapsed, setProbeElapsed] = useState<Record<string, number>>({});
+  const [probeRelaxed, setProbeRelaxed] = useState<Record<string, boolean>>({});
+  const [probeErrors, setProbeErrors] = useState<Record<string, string | null>>({});
   const [probingId, setProbingId] = useState<string | null>(null);
+  const activeProbeRef = useRef<{ agentId: string; probeId: string; startedAt: number } | null>(null);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, AgentUpgradeResult>>({});
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -163,20 +173,66 @@ export function AgentsSection({
     }
   };
 
-  const probeOne = async (id: string) => {
+  useEffect(() => {
+    if (!probingId) return;
+    const timer = setInterval(() => {
+      const cur = activeProbeRef.current;
+      if (cur && cur.agentId === probingId) {
+        setProbeElapsed((prev) => ({ ...prev, [probingId]: Date.now() - cur.startedAt }));
+      }
+    }, 150);
+    return () => clearInterval(timer);
+  }, [probingId]);
+
+  const probeOne = async (id: string, relaxTimeout = false) => {
+    const probeId = `settings-${id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    activeProbeRef.current = { agentId: id, probeId, startedAt: Date.now() };
     setProbingId(id);
+    setProbeStages((prev) => ({ ...prev, [id]: defaultPendingStages(id) }));
+    setProbeElapsed((prev) => ({ ...prev, [id]: 0 }));
+    setProbeRelaxed((prev) => ({ ...prev, [id]: relaxTimeout }));
+    setProbeErrors((prev) => ({ ...prev, [id]: null }));
+
+    let unlisten: (() => void) | null = null;
     try {
-      const res = await api.agentProbe(id);
+      unlisten = await listen<AgentProbeStageEvent>("dp-agent-probe-stage", (ev) => {
+        const p = ev.payload;
+        if (!p || p.agent_id !== id) return;
+        if (p.probe_id && p.probe_id !== probeId) return;
+        if (p.stages?.length) {
+          setProbeStages((prev) => ({ ...prev, [id]: p.stages }));
+        }
+        setProbeElapsed((prev) => ({ ...prev, [id]: Math.max(prev[id] ?? 0, p.elapsed_ms ?? 0) }));
+        setProbeRelaxed((prev) => ({ ...prev, [id]: p.cold_start_relaxed }));
+      }).catch(() => null);
+
+      const res = await api.agentProbe(id, { probeId, relaxTimeout });
       setProbes((p) => ({ ...p, [id]: res }));
+      if (res.stages?.length) {
+        setProbeStages((prev) => ({ ...prev, [id]: res.stages! }));
+      }
+      setProbeElapsed((prev) => ({ ...prev, [id]: res.elapsed_ms }));
+      setProbeRelaxed((prev) => ({ ...prev, [id]: Boolean(res.cold_start_relaxed) }));
+      setProbeErrors((prev) => ({ ...prev, [id]: res.ok ? null : (res.diagnostics?.root_cause_summary ?? res.error) }));
       if (res.ok) {
-        toast(`${res.name} 探测通过`, res.account_summary ?? res.protocol_info ?? `${res.elapsed_ms} ms`, "success");
+        toast(`${res.name} 检测通过（${formatProbeMs(res.elapsed_ms)}）`, res.account_summary ?? res.protocol_info ?? undefined, "success");
       } else {
-        toast(res.state === "not_logged_in" ? `${res.name} 未登录` : res.state === "unavailable" ? `没能确认 ${res.name} 的状态` : `${res.name} 不可用`, res.error ?? "请检查安装与登录状态", "warn");
+        const failedStageLabel = res.stages?.find((st) => st.id === res.failed_stage)?.label ?? res.failed_stage;
+        toast(
+          `${res.name} 检测失败${failedStageLabel ? `（${failedStageLabel}）` : ""} · ${formatProbeMs(res.elapsed_ms)}`,
+          res.diagnostics?.root_cause_summary ?? res.error ?? "请查看下方诊断信息",
+          "warn",
+        );
       }
     } catch (e) {
+      setProbeErrors((prev) => ({ ...prev, [id]: errText(e) }));
       toastError(e, "探测失败");
     } finally {
-      setProbingId(null);
+      unlisten?.();
+      if (activeProbeRef.current?.probeId === probeId) {
+        activeProbeRef.current = null;
+      }
+      setProbingId((cur) => (cur === id ? null : cur));
     }
   };
 
@@ -305,8 +361,8 @@ export function AgentsSection({
                       设为默认
                     </button>
                   )}
-                  <button className="btn small" disabled={probingId === item.id} onClick={() => probeOne(item.id)}>
-                    {probingId === item.id ? <><span className="spin" />探测中…</> : "测试探测"}
+                  <button className="btn small" disabled={probingId === item.id} onClick={() => void probeOne(item.id, false)}>
+                    {probingId === item.id ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={12} />{pr ? "重新检测" : "测试探测"}</>}
                   </button>
                   <button className="btn small" onClick={() => setEditingId(isEditing ? null : item.id)}>
                     {isEditing ? "收起" : "配置"}
@@ -357,17 +413,19 @@ export function AgentsSection({
                     {expandedLogs[item.id] && up.output && <pre className="out agent-upgrade-log">{up.output}</pre>}
                   </div>
                 )}
-                {pr && (
-                  <div className={"agent-probe " + (pr.ok ? "ok-box" : "warn-box")}>
-                    <span>
-                      {pr.ok ? "连通正常" : "探测未通过"}
-                      {pr.protocol_info ? ` · ${pr.protocol_info}` : ""}
-                      {pr.account_summary ? ` · ${pr.account_summary}` : ""}
-                      {pr.capabilities.length > 0 ? ` · 支持：${pr.capabilities.join(" / ")}` : ""}
-                      {pr.error ? ` · ${pr.error}` : ""}
-                    </span>
-                    <small className="muted">{pr.elapsed_ms} ms</small>
-                  </div>
+                {(probingId === item.id || pr || probeErrors[item.id]) && (
+                  <AgentProbePanel
+                    agentId={item.id}
+                    agentName={item.name}
+                    running={probingId === item.id}
+                    elapsedMs={probeElapsed[item.id] ?? pr?.elapsed_ms ?? 0}
+                    stages={probeStages[item.id] ?? pr?.stages ?? []}
+                    coldStartRelaxed={probeRelaxed[item.id] ?? pr?.cold_start_relaxed ?? false}
+                    result={probingId === item.id ? null : (pr ?? null)}
+                    error={probeErrors[item.id] ?? null}
+                    onRetry={() => void probeOne(item.id, false)}
+                    onRetryRelaxed={() => void probeOne(item.id, true)}
+                  />
                 )}
                 {isEditing && (
                   <EditAgentInline
@@ -449,6 +507,8 @@ export function AgentsSection({
         })}
       </Group>
 
+      <AcpTimeoutSettingsGroup s={s} save={save} />
+
       <Group title="默认权限" note="仅对新会话生效。">
         <div role="radiogroup" aria-label="权限">
           {([
@@ -472,6 +532,124 @@ export function AgentsSection({
         )}
       </Group>
     </>
+  );
+}
+
+function AcpTimeoutSettingsGroup({
+  s,
+  save,
+}: {
+  s: EngineSettings;
+  save: (next: EngineSettings) => void;
+}) {
+  const initSecs = s.acp_init_timeout_secs ?? 30;
+  const sessionSecs = s.acp_session_new_timeout_secs ?? 45;
+  const coldRelax = s.acp_cold_start_relax ?? true;
+
+  const updateInit = (raw: number) => {
+    const val = Math.max(5, Math.min(300, Math.round(raw || 30)));
+    save({ ...s, acp_init_timeout_secs: val });
+  };
+  const updateSession = (raw: number) => {
+    const val = Math.max(10, Math.min(600, Math.round(raw || 45)));
+    save({ ...s, acp_session_new_timeout_secs: val });
+  };
+
+  return (
+    <Group
+      title="ACP 启动与超时"
+      note="适用于 Antigravity（agy）及其他 ACP 驱动的握手、探活与会话建立。开启冷启动放宽后，每个 Agent 首次启动会自动按 2× 放宽超时。"
+    >
+      <Row
+        label="ACP 握手超时（initialize）"
+        desc={`范围 5–300 秒${coldRelax ? `（冷启动自动放宽至 ${Math.min(180, initSecs * 2)} 秒）` : ""}`}
+      >
+        <div className="acp-timeout-ctrl">
+          <div className="acp-timeout-presets">
+            {[15, 30, 60, 120].map((v) => (
+              <button
+                key={v}
+                type="button"
+                className={"chip" + (initSecs === v ? " on" : "")}
+                aria-pressed={initSecs === v}
+                onClick={() => updateInit(v)}
+              >
+                {v}s
+              </button>
+            ))}
+          </div>
+          <input
+            type="number"
+            className="input acp-timeout-num"
+            aria-label="ACP 握手超时秒数"
+            min={5}
+            max={300}
+            value={initSecs}
+            onChange={(e) => updateInit(Number(e.target.value))}
+          />
+          <span className="muted small">秒</span>
+        </div>
+      </Row>
+      <Row
+        label="会话创建超时（session/new）"
+        desc={`范围 10–600 秒${coldRelax ? `（冷启动自动放宽至 ${Math.min(360, sessionSecs * 2)} 秒）` : ""}`}
+      >
+        <div className="acp-timeout-ctrl">
+          <div className="acp-timeout-presets">
+            {[30, 45, 90, 180].map((v) => (
+              <button
+                key={v}
+                type="button"
+                className={"chip" + (sessionSecs === v ? " on" : "")}
+                aria-pressed={sessionSecs === v}
+                onClick={() => updateSession(v)}
+              >
+                {v}s
+              </button>
+            ))}
+          </div>
+          <input
+            type="number"
+            className="input acp-timeout-num"
+            aria-label="ACP session/new 超时秒数"
+            min={10}
+            max={600}
+            value={sessionSecs}
+            onChange={(e) => updateSession(Number(e.target.value))}
+          />
+          <span className="muted small">秒</span>
+        </div>
+      </Row>
+      <Row
+        label="冷启动自动放宽（×2）"
+        desc="应对 Windows 杀毒首扫、代理首连或 agy 首次引导内嵌语言服务耗时偏长"
+      >
+        <input
+          type="checkbox"
+          className="switch"
+          aria-label="冷启动自动放宽"
+          checked={coldRelax}
+          onChange={(e) => save({ ...s, acp_cold_start_relax: e.target.checked })}
+        />
+      </Row>
+      {typeof api.openAgentProbeLogDir === "function" && (
+        <Row label="探活诊断日志" desc="脱敏记录每次 Agent 检测的阶段耗时、代理状态与 stderr 尾部">
+          <button
+            type="button"
+            className="btn small"
+            onClick={() =>
+              api
+                .openAgentProbeLogDir()
+                .then((dir) => toast("已打开日志目录", dir, "info"))
+                .catch((e) => toastError(e, "打开日志目录失败"))
+            }
+          >
+            <Icon name="folder" size={13} />
+            打开日志目录
+          </button>
+        </Row>
+      )}
+    </Group>
   );
 }
 

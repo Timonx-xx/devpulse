@@ -1,7 +1,8 @@
 import { AgentSetup } from "./AgentSetup";
+import { AgentProbePanel, useStagedAgentProbe } from "./AgentProbeView";
 import { useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { api, errText } from "../api";
+import { api, errText, type AgentProbe } from "../api";
 import {
   type HumanErrorHint,
   type PilotActionKind,
@@ -14,23 +15,45 @@ import { Icon } from "./Icon";
 
 export function HumanErrorCard({
   agentId,
+  agentName,
   hint,
   stage,
   compact = false,
   onAction,
+  onProbeResult,
+  onRetryDispatch,
   onDismiss,
 }: {
   agentId?: string;
+  agentName?: string;
   hint: HumanErrorHint;
   stage: PilotStage;
   compact?: boolean;
   onAction?: (kind: PilotActionKind) => void;
+  onProbeResult?: (probe: AgentProbe) => void;
+  onRetryDispatch?: () => void;
   onDismiss?: () => void;
 }) {
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const [repairing, setRepairing] = useState(false);
   const [repairedNote, setRepairedNote] = useState<string | null>(null);
+  const stagedProbe = useStagedAgentProbe(agentId);
+
+  const canInlineAgentProbe =
+    Boolean(agentId) &&
+    (stage === "dispatch" || stage === "agent") &&
+    hint.category !== "git_missing" &&
+    hint.category !== "git_clt_missing";
+
+  const handleRecheck = async (relaxTimeout = false) => {
+    if (canInlineAgentProbe && agentId) {
+      const res = await stagedProbe.runProbe({ relaxTimeout, notifyToast: true });
+      if (res) onProbeResult?.(res);
+      return;
+    }
+    onAction?.("recheck");
+  };
 
   const handleRepairCodexConfig = async () => {
     if (repairing) return;
@@ -144,9 +167,24 @@ export function HumanErrorCard({
             检查 Agent 设置
           </button>
         )}
-        {hint.action === "recheck" && onAction && (
-          <button type="button" className="btn small primary" onClick={() => onAction("recheck")}>
-            重新检测
+        {hint.action === "recheck" && (canInlineAgentProbe || onAction) && (
+          <button
+            type="button"
+            className="btn small primary"
+            disabled={stagedProbe.state.running}
+            onClick={() => void handleRecheck(false)}
+          >
+            {stagedProbe.state.running ? (
+              <>
+                <span className="spin" />
+                检测中…
+              </>
+            ) : (
+              <>
+                <Icon name="refresh" size={12} />
+                重新检测
+              </>
+            )}
           </button>
         )}
         {hint.action === "add_project" && onAction && (
@@ -168,6 +206,24 @@ export function HumanErrorCard({
           </button>
         )}
       </div>
+      {canInlineAgentProbe && agentId && (
+        <AgentProbePanel
+          agentId={agentId}
+          agentName={agentName}
+          running={stagedProbe.state.running}
+          elapsedMs={stagedProbe.state.elapsedMs}
+          stages={stagedProbe.state.stages}
+          coldStartRelaxed={stagedProbe.state.coldStartRelaxed}
+          result={stagedProbe.state.result}
+          error={stagedProbe.state.error}
+          compact
+          onRetry={() => void handleRecheck(false)}
+          onRetryRelaxed={() => void handleRecheck(true)}
+          onOpenSettings={onAction ? () => onAction("open_agents") : undefined}
+          onSuccessAction={onRetryDispatch}
+          successActionLabel="重试本回合"
+        />
+      )}
       {repairedNote && (
         <div className="small" style={{ color: "var(--ok)", marginTop: 6 }}>
           {repairedNote}

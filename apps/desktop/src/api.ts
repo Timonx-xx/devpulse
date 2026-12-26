@@ -651,6 +651,59 @@ export interface CodexConfigRepairResult {
   message: string;
 }
 
+export interface ProbeStageResult {
+  id: string;
+  label: string;
+  status: "pending" | "running" | "ok" | "failed" | "skipped" | string;
+  elapsed_ms?: number | null;
+  timeout_ms?: number | null;
+  detail?: string | null;
+}
+
+export interface LoginCheckStatus {
+  status: "logged_in" | "not_logged_in" | "unknown" | "not_applicable" | string;
+  summary: string;
+  command?: string | null;
+}
+
+export interface ProxyEnvInspection {
+  source: "process_env" | "windows_registry_env" | "windows_system_proxy" | "macos_system_proxy" | "none" | string;
+  http_proxy?: string | null;
+  https_proxy?: string | null;
+  all_proxy?: string | null;
+  no_proxy?: string | null;
+  inherited_into_child: boolean;
+  summary: string;
+}
+
+export interface ProbeDiagnostics {
+  root_cause_kind?: "auth_required" | "welcome_prompt" | "proxy_or_network" | "cold_start_timeout" | "binary_missing" | "process_crash" | "unknown" | string | null;
+  root_cause_summary?: string | null;
+  terminal_command?: string | null;
+  login_check?: LoginCheckStatus | null;
+  proxy_check?: ProxyEnvInspection | null;
+  stderr_excerpt?: string | null;
+  log_file_path?: string | null;
+  suggestions: string[];
+}
+
+export interface AgentProbeStageEvent {
+  probe_id?: string | null;
+  agent_id: string;
+  current_stage_id: string;
+  current_stage_label: string;
+  status: string;
+  stages: ProbeStageResult[];
+  elapsed_ms: number;
+  cold_start_relaxed: boolean;
+}
+
+export interface AgentProbeLogView {
+  log_path: string;
+  logs_dir: string;
+  content: string;
+}
+
 export interface AgentProbe {
   id: string;
   name: string;
@@ -665,6 +718,12 @@ export interface AgentProbe {
   capabilities: string[];
   error: string | null;
   elapsed_ms: number;
+  stages?: ProbeStageResult[];
+  failed_stage?: string | null;
+  cold_start_relaxed?: boolean;
+  init_timeout_ms?: number | null;
+  session_new_timeout_ms?: number | null;
+  diagnostics?: ProbeDiagnostics | null;
 }
 
 export type AgentUpdateStatus = "update_available" | "up_to_date" | "not_installed" | "unknown";
@@ -726,6 +785,9 @@ export interface EngineSettings {
   readonly_stop_calls: number;
   task_timeout_mins: number;
   rule_arbitration_mode?: RuleArbitrationMode;
+  acp_init_timeout_secs?: number;
+  acp_session_new_timeout_secs?: number;
+  acp_cold_start_relax?: boolean;
 }
 export type AutoArchiveStatus = "ready" | "upcoming" | "protected";
 export interface AutoArchiveCandidate {
@@ -2166,7 +2228,15 @@ export const api = {
   agentsToggle: (id: string, enabled: boolean) => invoke<AgentConfig[]>("agents_toggle", { id, enabled }),
   agentsRemove: (id: string) => invoke<AgentConfig[]>("agents_remove", { id }),
   agentsEnableDetected: () => invoke<AgentDiscovery[]>("agents_enable_detected"),
-  agentProbe: (agentId: string) => invoke<AgentProbe>("agent_probe", { agentId }),
+  agentProbe: (agentId: string, opts?: { probeId?: string; relaxTimeout?: boolean }) =>
+    invoke<AgentProbe>("agent_probe", {
+      agentId,
+      probeId: opts?.probeId ?? null,
+      relaxTimeout: opts?.relaxTimeout ?? false,
+    }),
+  openAgentProbeLogDir: () => invoke<string>("open_agent_probe_log_dir"),
+  readAgentProbeLog: (maxBytes?: number) =>
+    invoke<AgentProbeLogView>("read_agent_probe_log", { maxBytes: maxBytes ?? 16384 }),
   agentsCheckVersions: (agentId?: string | null) =>
     invoke<AgentVersionInfo[]>("agents_check_versions", { agentId: agentId ?? null }),
   agentUpgrade: (agentId: string) => invoke<AgentUpgradeResult>("agent_upgrade", { agentId }),
