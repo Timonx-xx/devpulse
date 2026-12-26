@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { ProjectView, Task, TaskBrief } from "./api";
+import type { Live } from "./store";
 import { groupProjects, projectBadges } from "./projects";
 
 export type TaskGroupBy = "status" | "project" | "agent" | "date";
@@ -76,8 +77,9 @@ export function needsConfirmation(t: Task, b?: TaskBrief) {
     (b?.turn_status === "waiting_input" || b?.awaiting_confirmation === true);
 }
 
-export function taskSignal(t: Task, b?: TaskBrief) {
+export function taskSignal(t: Task, b?: TaskBrief, live?: Live | null) {
   if (t.archived_at || t.status === "done" || t.status === "stopped") return null;
+  if (live?.progress?.stage === "stopping") return "终止中";
   if (b?.turn_status === "failed") return "执行失败";
   if (b?.turn_status === "waiting_input" || (b?.turn_status === "running" && needsConfirmation(t, b))) return "等待审批";
   return t.status === "attention" ? "待处理" : "运行中";

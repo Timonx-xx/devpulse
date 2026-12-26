@@ -1520,7 +1520,9 @@ export interface CapsuleItem {
   id: string; no: number; from_user: string; from_name: string; to_user: string | null; to_name: string | null;
   title: string; body: string; project_id?: string | null; project_name?: string | null;
   project_remote: string | null; task_title: string | null;
-  status: "pool" | "open" | "accepted" | "done" | "declined" | string;
+  status: "pool" | "open" | "accepted" | "stopping" | "done" | "declined" | "cancelled" | string;
+  /** 关联在途飞书派活状态（如 stopping / running / awaiting_confirm）；旧版 Hub 可能不返回。 */
+  dispatch_status?: string | null;
   source_kind?: "manual" | "feishu_record" | "feishu_mention" | string;
   source_ref?: string | null;
   source_url?: string | null;
@@ -2357,6 +2359,7 @@ export type EngineEvent =
       model?: string | null;
       effort?: string | null;
       started_at: number;
+      frozen_at?: number | null;
     }
   | { type: "item_live"; task_id: string; turn_id: string; item: any }
   | { type: "delta"; task_id: string; turn_id: string; item_id: string; kind: string; delta: string }

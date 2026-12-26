@@ -10,6 +10,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
 import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskHighlight, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
+import { resolveTaskExecutionView } from "../taskState";
 import { Markdown } from "../components/Markdown";
 import { ComposerQuoteStrip, HighlightsPanel, SelectionToolbar } from "../components/ThreadAnnotations";
 import { applyHighlightsToElement, extractSelectionInThread, formatQuotedDispatch, type QuoteReply, type SelectionCapture } from "../threadSelection";
@@ -71,7 +72,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const [restoring, setRestoring] = useState(false);
   const [confirmingExec, setConfirmingExec] = useState(false);
   const [compacting, setCompacting] = useState(false);
-  const [stopping, setStopping] = useState(false);
+  const [stopReqBusy, setStopReqBusy] = useState(false);
   const [kbPrefs, setKbPrefs] = useState<TaskKbPrefs>({ pinned: [], excluded: [] });
   const [kbPreviewOverride, setKbPreviewOverride] = useState<KnowledgeManifest | null>(null);
   const [splitAdvice, setSplitAdvice] = useState<CommitSplitAdvice | null>(null);
@@ -122,12 +123,14 @@ export function TaskPage({ taskId }: { taskId: string }) {
   }, [panel]);
 
   const session = detail?.sessions[detail.sessions.length - 1];
-  const running = session?.status === "running" || session?.status === "waiting_input";
-  const preparing = !running && (
-    (detail != null && detail.turns.length === 0 && detail.task.status === "active") ||
-    (!!live.progress && live.progress.stage !== "done" && live.progress.stage !== "stopped")
-  );
-  const activeOrPreparing = running || preparing;
+  const lastTurnForState = detail?.turns[detail.turns.length - 1];
+  const execView = detail
+    ? resolveTaskExecutionView(detail.task, session, lastTurnForState, live)
+    : { isStopping: false, frozenAt: null, isRunning: false, isPreparing: false, isActiveOrStopping: false, shouldTick: false, statusLabel: "进行中" };
+  const running = execView.isRunning;
+  const preparing = execView.isPreparing;
+  const stopping = execView.isStopping || stopReqBusy;
+  const activeOrPreparing = execView.isActiveOrStopping;
   const project = projects.find((p) => p.id === detail?.task.project_id);
 
   // 判断最新回合是否处于只读分析阶段（飞书提单默认只读分析，或手动勾选先只读分析）
@@ -367,14 +370,16 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const foreign = deviceId !== null && session.exec_device !== deviceId;
   const handleForceStop = async () => {
     if (stopping) return;
-    setStopping(true);
+    setStopReqBusy(true);
+    actions.markStopping?.(task.id);
     try {
       await api.interrupt(task.id);
-      toast("已发送终止指令", "正在回收子进程，已产生改动与日志均会保留", "info");
+      toast("已发送终止指令", "计时已冻结，正在回收子进程，已产生改动与日志均会保留", "info");
     } catch (e) {
+      actions.clearStopping?.(task.id);
       toastError(e, "终止任务失败");
     } finally {
-      setStopping(false);
+      setStopReqBusy(false);
     }
   };
   const restoreArchived = async () => {
@@ -501,9 +506,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
             </button>
             <button
               className="btn small"
-              onClick={() => api.updateTask(task.id, { op: "status", status: "stopped" }).catch(toastError)}
+              disabled={stopping}
+              onClick={handleForceStop}
             >
-              停止任务
+              {stopping ? "终止中…" : "停止任务"}
             </button>
           </div>
         )}
@@ -572,6 +578,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 projectId={task.project_id}
                 isLastTurn={idx === detail.turns.length - 1}
                 running={running}
+                taskTerminal={!!task.archived_at || task.status === "stopped" || task.status === "done"}
+                stopping={stopping}
+                onCancel={handleForceStop}
                 kbPrefs={kbPrefs}
                 kbPreviewOverride={idx === detail.turns.length - 1 ? kbPreviewOverride : null}
                 onChangeKbPrefs={task.project_id ? handleUpdateKbPrefs : undefined}
@@ -588,7 +597,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             ))}
             {deviceId === session.exec_device && !running && lastTurn && ["completed", "failed", "interrupted"].includes(lastTurn.status) &&
               <SessionSummary key={task.id + lastTurn.id} detail={detail} tick={live.diffTick} />}
-            {!foreign && detail.turns.length === 0 && (
+            {!foreign && detail.turns.length === 0 && activeOrPreparing && (
               <LiveStatusCard
                 taskId={task.id}
                 agentName={agentDisplayName(session.engine, agents)}
@@ -597,6 +606,18 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 stopping={stopping}
                 onCancel={handleForceStop}
               />
+            )}
+            {!foreign && detail.turns.length === 0 && !activeOrPreparing && (
+              <div className="turn-foot stopped" data-testid="zero-turn-terminal-banner">
+                <Icon name={task.status === "done" ? "check" : "stop"} size={12} />
+                {task.archived_at
+                  ? "该会话已归档"
+                  : task.status === "stopped"
+                    ? "已停止（未进入执行回合）"
+                    : task.status === "done"
+                      ? "已完成"
+                      : "任务待处理（尚未产生执行回合）"}
+              </div>
             )}
           </div>
         </div>
@@ -747,19 +768,29 @@ export function LiveStatusCard({
   stopping?: boolean;
   stallThresholdMs?: number;
 }) {
-  const now = useNow(true);
-  const [acting, setActing] = useState<"retry" | "cancel" | null>(null);
   const progress = live.progress;
-  const effectiveStarted = startedAt ?? progress?.startedAt ?? now;
-  const elapsedMs = Math.max(0, now - effectiveStarted);
+  const isStopping = stopping || progress?.stage === "stopping";
+  const localFrozenRef = useRef<number | null>(null);
+  if (isStopping && localFrozenRef.current == null) {
+    localFrozenRef.current = progress?.frozenAt ?? Date.now();
+  } else if (!isStopping) {
+    localFrozenRef.current = null;
+  }
+  const now = useNow(!isStopping);
+  const [acting, setActing] = useState<"retry" | "cancel" | null>(null);
+  const effectiveNow = isStopping ? (progress?.frozenAt ?? localFrozenRef.current ?? now) : now;
+  const effectiveStarted = startedAt ?? progress?.startedAt ?? effectiveNow;
+  const elapsedMs = Math.max(0, effectiveNow - effectiveStarted);
   const lastActivity = progress?.lastActivityAt ?? effectiveStarted;
-  const idleMs = Math.max(0, now - lastActivity);
-  const stalled = idleMs >= stallThresholdMs && progress?.stage !== "stopping";
+  const idleMs = Math.max(0, effectiveNow - lastActivity);
+  const stalled = !isStopping && idleMs >= stallThresholdMs;
 
   const activeModel = progress?.model || usage?.model || null;
   const activeEffort = progress?.effort || usage?.effort || null;
   const activeStage = progress?.stage ?? "streaming";
-  const activeLabel = planStep || progress?.label || (activeStage === "workspace" ? "正在准备工作区…" : "正在工作…");
+  const activeLabel = isStopping
+    ? (progress?.stage === "stopping" && progress?.label ? progress.label : "正在终止并回收子进程…")
+    : (planStep || progress?.label || (activeStage === "workspace" ? "正在准备工作区…" : "正在工作…"));
   const steps = progress?.steps ?? [];
 
   const handleCancel = async () => {
@@ -786,23 +817,23 @@ export function LiveStatusCard({
     <div className={"live-status-card" + (stalled ? " stalled" : "")} data-task-id={taskId} role="status">
       <div className="working" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
-          <span className="run-dots"><i /><i /><i /></span>
-          <span className="shimmer">{activeLabel}</span>
+          {isStopping ? <Icon name="stop" size={13} /> : <span className="run-dots"><i /><i /><i /></span>}
+          <span className={isStopping ? "" : "shimmer"}>{activeLabel}</span>
           <span className="pill">{agentName}</span>
           {activeModel && <span className="pill">{activeModel}</span>}
           {activeEffort && <span className="pill">{activeEffort}</span>}
-          <time className="muted small">已用时 {clock(elapsedMs)}</time>
+          <time className="muted small" data-testid="live-elapsed-time">已用时 {clock(elapsedMs)}</time>
         </div>
         {onCancel && (
           <button
             type="button"
             className="btn small danger"
             data-testid="task-stop-btn-live"
-            disabled={stopping || acting !== null}
+            disabled={isStopping || acting !== null}
             onClick={handleCancel}
           >
             <Icon name="stop" size={12} />
-            {stopping || acting === "cancel" ? "终止中…" : "终止"}
+            {isStopping || acting === "cancel" ? "终止中…" : "终止"}
           </button>
         )}
       </div>
@@ -1035,6 +1066,9 @@ function TurnView({
   projectId,
   isLastTurn,
   running,
+  taskTerminal = false,
+  stopping = false,
+  onCancel,
   kbPrefs,
   kbPreviewOverride,
   onChangeKbPrefs,
@@ -1057,6 +1091,9 @@ function TurnView({
   projectId: string | null;
   isLastTurn: boolean;
   running: boolean;
+  taskTerminal?: boolean;
+  stopping?: boolean;
+  onCancel?: () => void | Promise<void>;
   kbPrefs: TaskKbPrefs;
   kbPreviewOverride: KnowledgeManifest | null;
   onChangeKbPrefs?: (pinned: string[], excluded: string[], nextProfile?: TaskProfile | null) => void;
@@ -1083,7 +1120,7 @@ function TurnView({
     }
     return out;
   }, [items]);
-  const isLive = turn.status === "running" || turn.status === "waiting_input";
+  const isLive = !taskTerminal && (turn.status === "running" || turn.status === "waiting_input" || turn.status === "queued");
   const deltas = Object.entries(live.deltas).filter(([, d]) => d.turnId === turn.id);
   const runningItems = Object.values(live.running);
   const dur = turn.ended_at && turn.started_at ? Math.round((turn.ended_at - turn.started_at) / 1000) : null;
@@ -1165,9 +1202,11 @@ function TurnView({
           usage={usage}
           planStep={live.plan?.plan?.find((x: any) => x.status === "inProgress")?.step}
           retryPrompt={turn.prompt}
-          onCancel={() => api.interrupt(taskId).catch(toastError)}
+          stopping={stopping}
+          onCancel={onCancel ?? (() => api.interrupt(taskId).catch(toastError))}
           onRetry={async () => {
             try {
+              actions.markStopping?.(taskId);
               await api.interrupt(taskId);
               await new Promise((r) => setTimeout(r, 300));
               await api.dispatch(taskId, turn.prompt, "follow_up", [], {

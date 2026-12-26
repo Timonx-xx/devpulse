@@ -66,11 +66,18 @@ export const STATUS_LABEL: Record<string, string> = {
   pool: "待认领",
   open: "待接收",
   accepted: "处理中",
+  stopping: "终止中",
   done: "已完成",
   declined: "已退回",
   cancelled: "已取消",
   stopped: "已停止",
 };
+
+/** 胶囊同源展示态：当关联派活已进入 stopping（终止中）时，与任务页/侧栏/飞书卡片一致显示「终止中」。 */
+export function capsuleDisplayStatus(c: Pick<CapsuleItem, "status" | "dispatch_status">): string {
+  if (c.status === "accepted" && c.dispatch_status === "stopping") return "stopping";
+  return c.status;
+}
 
 export function canDeletePoolCapsule(c: CapsuleItem, me: any): boolean {
   if (c.status !== "pool" || c.to_user) return false;
@@ -685,7 +692,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                       </span>
                     )}
                     <span className="cap-t" title={c.title}>{cardTitle(c)}</span>
-                    <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
+                    <span className={"cap-st " + capsuleDisplayStatus(c)}>{STATUS_LABEL[capsuleDisplayStatus(c)] ?? c.status}</span>
                   </div>
                   <CapsuleMetaPills context={c.context} projectRemote={c.project_remote} />
                   {previewText && <div className="cap-preview">{previewText}</div>}
@@ -726,10 +733,11 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                         <button
                           type="button"
                           className="btn small danger"
-                          disabled={cancellingId === c.id}
+                          disabled={cancellingId === c.id || capsuleDisplayStatus(c) === "stopping"}
                           onClick={() => cancelClaimedItem(c)}
                         >
-                          <Icon name="stop" size={12} />{cancellingId === c.id ? "取消中…" : "取消 / 停止"}
+                          <Icon name="stop" size={12} />
+                          {capsuleDisplayStatus(c) === "stopping" ? "终止中…" : cancellingId === c.id ? "取消中…" : "取消 / 停止"}
                         </button>
                       )}
                       {box === "inbox" && ["open", "accepted"].includes(c.status) && c.context && (
@@ -2446,7 +2454,7 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
         <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={13} />
         {meta?.priority && <span className="pill">{meta.priority}</span>}
         {meta?.feishu_status && <span className="pill">{meta.feishu_status}</span>}
-        <span className={"cap-st " + c.status}>{STATUS_LABEL[c.status] ?? c.status}</span>
+        <span className={"cap-st " + capsuleDisplayStatus(c)}>{STATUS_LABEL[capsuleDisplayStatus(c)] ?? c.status}</span>
         <span className="muted small">{new Date(c.created_at).toLocaleString()}</span>
         <div className="spacer" />
         {c.source_url && (
@@ -2539,8 +2547,13 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
           </button>
         )}
         {canCancelClaimedCapsule(c, me) && (
-          <button className="btn small danger" disabled={cancelling || releasing} onClick={cancelHere}>
-            <Icon name="stop" size={12} />{cancelling ? "取消中…" : "取消 / 停止"}
+          <button
+            className="btn small danger"
+            disabled={cancelling || releasing || capsuleDisplayStatus(c) === "stopping"}
+            onClick={cancelHere}
+          >
+            <Icon name="stop" size={12} />
+            {capsuleDisplayStatus(c) === "stopping" ? "终止中…" : cancelling ? "取消中…" : "取消 / 停止"}
           </button>
         )}
         {c.project_id && ["accepted", "done"].includes(c.status) && (

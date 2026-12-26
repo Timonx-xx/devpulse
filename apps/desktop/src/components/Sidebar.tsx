@@ -71,6 +71,7 @@ export function Sidebar() {
   const [filter, setFilter] = useState("");
   const [searching, setSearching] = useState(false);
   const briefs = useStore((s) => s.briefs);
+  const liveMap = useStore((s) => s.live);
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
@@ -85,7 +86,7 @@ export function Sidebar() {
     const projectId = (mentions.find((m) => m.project_id === last) ?? mentions[0]).project_id;
     actions.go({ kind: "feishu", projectId, mentions: true, at: Date.now() });
   };
-  const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at));
+  const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at && liveMap[t.id]?.progress?.stage !== "stopping"));
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
   const hover = useHoverCard();
@@ -150,8 +151,11 @@ export function Sidebar() {
   };
 
   const row = (t: Task, { place = true, pin }: { place?: boolean; pin?: boolean }) => {
-    const signal = taskSignal(t, briefs[t.id]) ?? (!t.archived_at && unread[t.id] ? "未读" : null);
+    const taskLive = liveMap[t.id];
+    const signal = taskSignal(t, briefs[t.id], taskLive) ?? (!t.archived_at && unread[t.id] ? "未读" : null);
     const origin = sourceOf(t, briefs[t.id]?.source);
+    const frozenAt = signal === "终止中" ? (taskLive?.progress?.frozenAt ?? now) : now;
+    const elapsedStart = briefs[t.id]?.started_at ?? (signal === "终止中" ? (taskLive?.progress?.startedAt ?? t.created_at) : null);
     return (
       <div
         key={t.id}
@@ -185,10 +189,16 @@ export function Sidebar() {
         </div>
         {metadata && <div className="row-bot">
           <div className="row-s">{origin && origin.kind !== "desktop" && origin.kind !== "feishu" && <SourceMark source={origin} />}<span>{whereOf(t, place)}</span></div>
-          <time>{signal === "运行中" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>
+          <time>
+            {signal === "终止中"
+              ? (elapsedStart ? `终止中 · ${clock(Math.max(0, frozenAt - elapsedStart))}` : "终止中")
+              : signal === "运行中" && briefs[t.id]?.started_at
+                ? clock(Math.max(0, now - briefs[t.id].started_at!))
+                : timeAgo(t.last_activity_at)}
+          </time>
         </div>}
         <div className="row-acts">
-          {signal !== "运行中" && <button type="button" className="btn icon ghost" tabIndex={-1} title={t.archived_at ? "恢复会话" : "归档"} aria-label={t.archived_at ? "恢复会话" : "归档"}
+          {signal !== "运行中" && signal !== "终止中" && <button type="button" className="btn icon ghost" tabIndex={-1} title={t.archived_at ? "恢复会话" : "归档"} aria-label={t.archived_at ? "恢复会话" : "归档"}
             onClick={(e) => { e.stopPropagation(); archive(t); }}><Icon name="archive" size={15} /></button>}
           <button type="button" className="btn icon ghost" tabIndex={-1} title="更多操作" aria-label="更多操作" aria-haspopup="menu"
             onClick={(e) => { e.stopPropagation(); hover.hide(); const r = e.currentTarget.getBoundingClientRect(); setMenu({ task: t, x: r.left, y: r.bottom + 4 }); }}><Icon name="more" size={15} /></button>

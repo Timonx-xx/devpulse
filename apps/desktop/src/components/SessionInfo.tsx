@@ -3,9 +3,10 @@ import { AgentMark } from "./AgentMark";
 import type { TaskDetail, TaskSource } from "../api";
 import { agentDisplayName } from "../agent";
 import { useStore } from "../store";
+import { resolveTaskExecutionView } from "../taskState";
 import { sourceCaption, sourceLabels, taskSource } from "../taskSource";
 import { clock, useNow } from "../time";
-import { Avatar, STATUS_TEXT } from "./Status";
+import { Avatar } from "./Status";
 import { FeishuLogo } from "./SourceBadge";
 import { Icon } from "./Icon";
 
@@ -58,20 +59,21 @@ export function SessionInfo({ detail, project, close }: { detail: TaskDetail; pr
   const devices = useStore(x => x.devices);
   const local = useStore(x => x.deviceId) === s.exec_device;
   const agents = useStore(x => x.agents);
+  const live = useStore(x => x.live?.[task.id]);
   const last = turns.findLast(t => t.session_id === s.id);
   const bill = usage.find(u => u.turn_id === last?.id);
-  const active = !task.archived_at && (task.status === "active" || task.status === "attention") &&
-    (last?.status === "running" || last?.status === "waiting_input");
-  const now = useNow(active);
+  const execView = resolveTaskExecutionView(task, s, last, live);
+  const now = useNow(execView.shouldTick);
+  const clockNow = execView.isStopping ? (execView.frozenAt ?? now) : now;
+  const active = execView.isActiveOrStopping && (last?.status === "running" || last?.status === "waiting_input");
   const elapsed = turns.reduce((sum, t) => {
-    const end = t.ended_at ?? (active && t === last ? now : null);
+    const end = t.ended_at ?? (active && t === last ? clockNow : null);
     return sum + (end != null && t.started_at != null ? Math.max(0, end - t.started_at) : 0);
   }, 0);
   const src = taskSource(detail);
   const name = src?.name?.trim();
 
-  const status = task.archived_at ? "已归档" : task.status === "done" || task.status === "stopped" ? STATUS_TEXT[task.status]
-    : last?.status === "failed" ? "执行失败" : last?.status === "waiting_input" || s.status === "waiting_input" ? "等待审批" : STATUS_TEXT[task.status];
+  const status = execView.statusLabel;
   return <aside aria-label="会话信息" className="sidepanel session-info">
     <section><h3>环境<button className="btn icon ghost mini" title="关闭" aria-label="关闭会话信息" onClick={close}><Icon name="x" size={14} /></button></h3>
       <Line icon={src ? <SourceMark source={src} /> : <Icon name="user" />}>{src ? sourceCaption(src) : "来源未记录"}</Line>

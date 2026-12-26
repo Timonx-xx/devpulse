@@ -37,6 +37,8 @@ export interface LiveProgress {
   effort?: string | null;
   startedAt: number;
   lastActivityAt: number;
+  /** 进入终止中态时冻结计时的时间戳（毫秒），计时器据此立刻停止读秒 */
+  frozenAt?: number | null;
   steps: { stage: string; label: string; at: number }[];
 }
 
@@ -609,6 +611,38 @@ export const actions = {
       toastError(e, "加载后台任务失败");
     }
   },
+  /** 点击终止/取消时立即进入「终止中」态并冻结计时，避免子进程回收期间继续读秒。 */
+  markStopping(taskId: string, frozenAt = Date.now()) {
+    patchLive(taskId, (l) => {
+      const prev = l.progress;
+      if (prev?.stage === "stopping" && prev.frozenAt != null) return l;
+      const effectiveFrozen = prev?.frozenAt ?? frozenAt;
+      const label = "正在终止并回收子进程…";
+      const prevSteps = prev?.steps ?? [];
+      const lastStep = prevSteps[prevSteps.length - 1];
+      const steps =
+        lastStep && lastStep.stage === "stopping"
+          ? [...prevSteps.slice(0, -1), { stage: "stopping", label, at: effectiveFrozen }]
+          : [...prevSteps, { stage: "stopping", label, at: effectiveFrozen }].slice(-8);
+      return {
+        ...l,
+        progress: {
+          stage: "stopping",
+          label,
+          model: prev?.model ?? null,
+          effort: prev?.effort ?? null,
+          startedAt: prev?.startedAt ?? effectiveFrozen,
+          lastActivityAt: effectiveFrozen,
+          frozenAt: effectiveFrozen,
+          steps,
+        },
+      };
+    });
+  },
+  /** 仅在终止 IPC 调用本身失败时回滚乐观「终止中」态。 */
+  clearStopping(taskId: string) {
+    patchLive(taskId, (l) => (l.progress?.stage === "stopping" ? { ...l, progress: null } : l));
+  },
   handle(e: EngineEvent) {
     if (e.type === "quota_changed") return quotaSubs.forEach((f) => f());
     if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask" });
@@ -616,8 +650,14 @@ export const actions = {
     switch (e.type) {
       case "task_updated":
         refreshBriefs();
-        if (e.task.status === "done" || e.task.status === "stopped") {
-          patchLive(e.task.id, (l) => (l.progress ? { ...l, progress: null } : l));
+        if (e.task.status === "done" || e.task.status === "stopped" || !!e.task.archived_at) {
+          patchLive(e.task.id, (l) =>
+            l.progress || Object.keys(l.deltas).length > 0 || Object.keys(l.running).length > 0 || l.plan
+              ? { ...l, deltas: {}, running: {}, plan: null, progress: null }
+              : l,
+          );
+        } else if (e.task.status === "attention") {
+          patchLive(e.task.id, (l) => (l.progress?.stage === "stopping" ? { ...l, progress: null } : l));
         }
         set((s) => {
           const d = s.details[e.task.id];
@@ -658,15 +698,21 @@ export const actions = {
         break;
       case "task_progress":
         patchLive(e.task_id, (l) => {
+          const prev = l.progress;
+          // 已进入「终止中」态后，丢弃迟到的非终止进度，防止标签与计时被回写覆盖
+          if (prev?.stage === "stopping" && e.stage !== "stopping") {
+            return l;
+          }
           const now = Date.now();
           const at = e.started_at || now;
-          const prev = l.progress;
+          const isStoppingStage = e.stage === "stopping";
+          const frozenAt = isStoppingStage ? (prev?.frozenAt ?? e.frozen_at ?? now) : null;
           const prevSteps = prev?.steps ?? [];
           const lastStep = prevSteps[prevSteps.length - 1];
           const steps =
             lastStep && lastStep.stage === e.stage
-              ? [...prevSteps.slice(0, -1), { stage: e.stage, label: e.label, at }]
-              : [...prevSteps, { stage: e.stage, label: e.label, at }].slice(-8);
+              ? [...prevSteps.slice(0, -1), { stage: e.stage, label: e.label, at: frozenAt ?? at }]
+              : [...prevSteps, { stage: e.stage, label: e.label, at: frozenAt ?? at }].slice(-8);
           return {
             ...l,
             progress: {
@@ -675,7 +721,8 @@ export const actions = {
               model: e.model ?? prev?.model ?? null,
               effort: e.effort ?? prev?.effort ?? null,
               startedAt: prev?.startedAt ?? at,
-              lastActivityAt: now,
+              lastActivityAt: frozenAt ?? now,
+              frozenAt,
               steps,
             },
           };
@@ -691,7 +738,10 @@ export const actions = {
         patchLive(e.task_id, (l) => {
           const eid = e.item.payload?.id;
           const now = Date.now();
-          const progress = l.progress ? { ...l.progress, lastActivityAt: now } : l.progress;
+          const progress =
+            l.progress && l.progress.stage !== "stopping"
+              ? { ...l.progress, lastActivityAt: now }
+              : l.progress;
           if (!eid) return progress === l.progress ? l : { ...l, progress };
           const deltas = { ...l.deltas };
           const running = { ...l.running };
@@ -716,6 +766,9 @@ export const actions = {
         break;
       case "item_live":
         patchLive(e.task_id, (l) => {
+          if (l.progress?.stage === "stopping") {
+            return { ...l, running: { ...l.running, [e.item.id]: e.item } };
+          }
           const now = Date.now();
           const label =
             e.item?.type === "commandExecution"
@@ -731,15 +784,19 @@ export const actions = {
         break;
       case "delta":
         patchLive(e.task_id, (l) => {
-          const now = Date.now();
           const cur = l.deltas[e.item_id];
+          const nextDeltas = { ...l.deltas, [e.item_id]: { kind: e.kind, turnId: e.turn_id, text: (cur?.text ?? "") + e.delta } };
+          if (l.progress?.stage === "stopping") {
+            return { ...l, deltas: nextDeltas };
+          }
+          const now = Date.now();
           const label = e.kind === "reasoning" ? "正在思考推理…" : "正在输出回复…";
           const progress = l.progress
             ? { ...l.progress, stage: "streaming", label, lastActivityAt: now }
             : { stage: "streaming", label, startedAt: now, lastActivityAt: now, steps: [{ stage: "streaming", label, at: now }] };
           return {
             ...l,
-            deltas: { ...l.deltas, [e.item_id]: { kind: e.kind, turnId: e.turn_id, text: (cur?.text ?? "") + e.delta } },
+            deltas: nextDeltas,
             progress,
           };
         });
@@ -748,7 +805,7 @@ export const actions = {
         patchLive(e.task_id, (l) => ({
           ...l,
           plan: e.plan,
-          progress: l.progress ? { ...l.progress, lastActivityAt: Date.now() } : l.progress,
+          progress: l.progress && l.progress.stage !== "stopping" ? { ...l.progress, lastActivityAt: Date.now() } : l.progress,
         }));
         break;
       case "diff_updated":

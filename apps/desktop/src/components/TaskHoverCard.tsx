@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { createPortal } from "react-dom";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task, type TaskBrief, type TaskGlance, type TaskDetail } from "../api";
-import { liveOf, useStore } from "../store";
+import { liveOf, useStore, type Live } from "../store";
 import { clock } from "../time";
 import { taskSignal } from "../taskGroups";
 import { Icon } from "./Icon";
@@ -53,11 +53,12 @@ export function useHoverCard() {
 }
 
 type Tone = "run" | "warn" | "bad" | "ok" | "mute";
-function statusOf(t: Task, b: TaskBrief | undefined): [string, Tone] {
+function statusOf(t: Task, b: TaskBrief | undefined, live?: Live | null): [string, Tone] {
   if (t.archived_at) return ["已归档", "mute"];
   if (t.status === "stopped") return [STATUS_TEXT.stopped, "mute"];
   if (t.status === "done") return [STATUS_TEXT.done, "mute"];
-  const signal = taskSignal(t, b);
+  const signal = taskSignal(t, b, live);
+  if (signal === "终止中") return ["终止中", "warn"];
   if (signal === "运行中") return ["当前进展", "run"];
   if (signal === "执行失败") return ["最近错误", "bad"];
   return [signal === "等待审批" ? "等待确认" : signal ?? STATUS_TEXT[t.status], "warn"];
@@ -123,6 +124,7 @@ function useGlance(id: string, local: boolean, stamp: string) {
 
 export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTMLElement; project: string; now: number }) {
   const brief = useStore((s) => s.briefs[task.id]);
+  const live = useStore((s) => liveOf(s, task.id));
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
@@ -144,7 +146,8 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
     if (pos?.left !== left || pos.top !== top) setPos({ left, top });
   });
 
-  const [status, tone] = statusOf(task, brief);
+  const [status, tone] = statusOf(task, brief, live);
+  const stoppingFrozen = status === "终止中" ? (live.progress?.frozenAt ?? now) : null;
   const agent = agentOf(brief, agents);
   const machine = brief ? devices[brief.exec_device] ?? (local ? "本机" : "其他设备") : "暂无会话";
   const branch = (local && glance?.branch) || brief?.branch;
@@ -180,7 +183,10 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
         <div className="thc-st">
           {settled ? <Icon name="branch" size={14} /> : tone === "bad" ? <Icon name="alert" size={14} /> : tone === "warn" ? <Icon name="shield" size={14} /> : null}
           {settled ? "已提交" : status}
-          {tone === "run" && brief?.started_at && <span className="thc-n-t">{clock(now - brief.started_at)}</span>}
+          {tone === "run" && brief?.started_at && <span className="thc-n-t">{clock(Math.max(0, now - brief.started_at))}</span>}
+          {stoppingFrozen != null && (brief?.started_at ?? live.progress?.startedAt) && (
+            <span className="thc-n-t">{clock(Math.max(0, stoppingFrozen - (brief?.started_at ?? live.progress!.startedAt)))}</span>
+          )}
           {changed && <span className="thc-n"><b className="add">+{glance.additions}</b><b className="del">−{glance.deletions}</b><DiffStat add={glance.additions} del={glance.deletions} /></span>}
         </div>
         {summary && <div className="thc-progress">{summary}</div>}

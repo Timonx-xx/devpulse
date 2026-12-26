@@ -137,7 +137,7 @@ function LiveView() {
   const working = shown.filter((t) => t.status === "active");
   const stopped = shown.filter((t) => t.status === "stopped").slice(0, 5);
   const done = shown.filter((t) => t.status === "done").slice(0, 5);
-  const now = useNow(tasks.some((t) => t.status === "active"));
+  const now = useNow(tasks.some((t) => t.status === "active" && live[t.id]?.progress?.stage !== "stopping"));
   const place = (t: Task) => {
     const b = briefs[t.id];
     const devName = b ? cleanDeviceName(devices[b.exec_device], b.exec_device) ?? (b.exec_device === localId ? "本机" : null) : null;
@@ -163,13 +163,17 @@ function LiveView() {
         {working.map((t) => {
           const start = briefs[t.id]?.started_at;
           const progress = live[t.id];
-          const step = stepOf(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
-            Object.values(progress?.deltas ?? {}).findLast(d => d.kind === "agent")?.text.slice(-70) || "执行中";
+          const isStopping = progress?.progress?.stage === "stopping";
+          const clockEnd = isStopping ? (progress?.progress?.frozenAt ?? now) : now;
+          const step = isStopping
+            ? "终止中（正在回收子进程…）"
+            : stepOf(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
+              Object.values(progress?.deltas ?? {}).findLast(d => d.kind === "agent")?.text.slice(-70) || "执行中";
           return (
             <button key={t.id} className="lrow" onClick={() => open(t)}>
               <AgentMark engine={briefs[t.id]?.engine} />
               <span className="lrow-t"><b>{t.title}</b><small><ProjectDot id={t.project_id} />{step} · {place(t)}</small></span>
-              <time>{start ? clock(now - start) : ""}</time>
+              <time>{start ? clock(Math.max(0, clockEnd - start)) : ""}</time>
             </button>
           );
         })}
