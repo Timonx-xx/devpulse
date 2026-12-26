@@ -2564,11 +2564,27 @@ fn infer_intake_kind_from_text(text: &str) -> &'static str {
 
 /// 群聊默认提单解析器：兼容旧前缀（`提单`/`报bug`/`需求`/`/intake`）并自动剥离，
 /// 也支持自然表达 `@机器人 #pay 结算页白屏` 或 `@机器人 /project pay 结算页白屏`。
+fn strip_leading_at_mentions(raw: &str) -> &str {
+    let mut rest = raw.trim_start();
+    while rest.starts_with('@') {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let tok = parts.next().unwrap_or("");
+        let tail = parts.next().map(str::trim_start).unwrap_or("");
+        // 仅剥离前导 `@人名`（不含邮箱等含 `.` 的词且后接正文），避免误吞整句
+        if tok.len() <= 1 || tok.contains('.') || tail.is_empty() {
+            break;
+        }
+        rest = tail;
+    }
+    rest
+}
+
 pub fn parse_default_group_intake(raw: &str) -> ParsedIntake {
-    if let Some(explicit) = parse_intake_command(raw) {
+    let raw_no_mentions = strip_leading_at_mentions(raw.trim());
+    if let Some(explicit) = parse_intake_command(raw_no_mentions) {
         return explicit;
     }
-    let mut rest = raw.trim();
+    let mut rest = raw_no_mentions;
     let mut project_hint = None;
 
     if let Some(after) = rest

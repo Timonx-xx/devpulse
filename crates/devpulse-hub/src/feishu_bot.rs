@@ -1246,8 +1246,8 @@ pub async fn report_result(
                 tx.execute(
                     "UPDATE feishu_capsule_card_tokens
                      SET consumed_at=?1
-                     WHERE capsule_id=?2 AND card_revision=?3 AND consumed_at IS NULL",
-                    params![now, cid, cur_rev],
+                     WHERE capsule_id=?2 AND consumed_at IS NULL",
+                    params![now, cid],
                 )?;
                 if is_analysis_done {
                     tx.execute(
@@ -5099,6 +5099,12 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                     .optional()
             {
                 let next_rev = cur_rev + 1;
+                tx.execute(
+                    "UPDATE feishu_capsule_card_tokens
+                     SET consumed_at=?1
+                     WHERE capsule_id=?2 AND consumed_at IS NULL",
+                    params![now, cid],
+                )?;
                 tx.execute(
                     "UPDATE feishu_capsule_cards SET card_stage='executing', card_revision=?1, active_dispatch_id=?2, updated_at=?3 WHERE capsule_id=?4",
                     params![next_rev, exec_dispatch_id, now, cid],
