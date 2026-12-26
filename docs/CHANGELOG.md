@@ -8,6 +8,7 @@
 - **提单幂等、未绑定归属与群成员解析**：Hub 侧同时按 `event_id` 与 `msg:<message_id>` 去重并新增 60 秒活跃单同内容窗口去重（重投绝不覆盖卡片阶段或重复建表/发卡）；多维表新建记录遇受限单选分组列或状态列拒绝时逐级剥离降级重试；`resolve_member_name` 补齐群成员分页查询与 `contact/v3/users` 兜底；已绑定飞书成员提单归属真实 Hub 账号，未绑定成员保留真实飞书名并标记 `reporter_unbound=true`，认领分析派活透传原提单人与群名（不再误覆盖为认领人）。
 - **免仓库空工作区 Codex 线程启动卡死修复**：捕获 `codex app-server` 脱敏 `stderr` 摘要附入超时报错；`thread/start` 独立 45 秒超时并在超时/断开时回收坏进程；0 回合启动失败自动落盘 `boot_failed` 并收敛为待处理（并修复锁重入自死锁）；新增无输出静默看门狗（默认 90 秒预警、180 秒自动中止回收，审批期间自动暂停）；桌面端 `HubDispatchBridge` 改为异步启动派活，杜绝启动期间阻塞审批/取消轮询。
 - **全链路完成与取消状态一致性**：`report_result(completed)` 同步收敛关联胶囊为 `done`、推进卡片终态并经 Outbox 回写多维表「待验收」；桌面端认领后即时 `bind-task` 绑定本地 `task_id`，桌面端停止/删除、`/api/capsules/{id}/cancel` 与飞书卡片取消全链路双向联动，消费全部旧版卡片令牌并记录真实取消操作人（`cancelled_by_name`），严格保留仅认领人/提单人/管理员取消权限与审计留痕，认领/完成/取消全部纳入 `bitable_writeback_outbox` 统一回写防乒乓。
+- **发版流水线严格 SemVer 2.0.0 前置校验（修复 v0.2.75 打包失败）**：修复 `v0.2.75-v2-rust.03623308` 因纯数字带前导零短提交号违反 SemVer 2.0.0 §9 导致 Windows NSIS Tauri CLI 报错中止的问题；在 `.github/workflows/release.yml` `prepare` 阶段与 `apps/desktop/scripts/generate-latest-json.mjs` 前置严格 SemVer 2.0.0 校验，对齐 `build.rs`/`updater.rs`/`displayVersion` 对纯版本号与 `g` 前缀短 SHA 的兼容，并改用纯 SemVer 标签（`v0.2.76` 起）发版。
 
 ## 已认领胶囊取消/停止权限漏洞修复与审计留痕（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库）
 

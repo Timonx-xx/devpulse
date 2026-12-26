@@ -29,8 +29,8 @@ Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验
 ## 推荐方式一：GitHub Actions 自动构建发布（Windows 桌面 + Hub Linux 静态二进制，优先）
 
 仓库已提供 `.github/workflows/release.yml`（每提交 CI 见 `.github/workflows/ci.yml`，完整基建与本机限流规范见 [ci-and-dev-infra.md](ci-and-dev-infra.md)）：
-- **发布分支**：标签一律打在已推送且 CI 通过的 `main` 提交上。标签里的 `-v2-rust.` 只是版本号后缀，应用内更新靠它比较版本，与分支无关。
-- **触发条件**：推送 SemVer 标签（如 `git tag v0.2.68-v2-rust.<short_sha> && git push timonx-public <tag>`，自动排除 `v1-*`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选 `targets`: `all` / `hub` / `windows`）。
+- **发布分支与标签规范（严格 SemVer 2.0.0）**：标签一律打在已推送且 CI 通过的 `main` 提交上。**推荐使用纯三段版本号（如 `v0.2.76`）**；若需附带短提交号后缀，请为短 SHA 加 `g` 前缀（如 `v0.2.76-v2-rust.g03623308`），**切勿将裸短 SHA 直接作为预发布段**——当短 SHA 恰好为带前导 `0` 的纯数字（如 `03623308`）时会违反 SemVer 2.0.0 §9，导致 Tauri CLI 与 `tauri-plugin-updater` 拒绝解析。
+- **触发条件**：推送严格 SemVer 2.0.0 标签（如 `git tag v0.2.76 && git push timonx-public v0.2.76`，自动排除 `v1-*`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选 `targets`: `all` / `hub` / `windows`）。`prepare` 阶段与 `scripts/generate-latest-json.mjs` 均会前置拦截非法 SemVer 标签。
 - **执行环境与产出资产（同一次 Release 原子发布）**：
   1. **Windows 桌面端（`windows-latest`）**：原生 MSVC 构建 NSIS 安装包（跳过 `cargo-xwin`，不占用 MacMini 磁盘与算力），产出 `.exe`、`.sig` 与合并后的 `latest.json`；
   2. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `DEVPULSE_BUILD_COMMIT`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 提交号校验与 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`，并统一生成 `devpulse-hub-manifest.json` 与 `devpulse-hub-SHA256SUMS.txt` 随 Release 发布。

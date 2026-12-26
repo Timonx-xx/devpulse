@@ -1,7 +1,7 @@
 name: Release Desktop & Hub
 
 # 触发方式：
-#   1. 推送 SemVer 发布标签（例如 v0.2.68 或 v0.2.68-v2-rust.abc1234），排除历史封存标签 v1-*
+#   1. 推送严格 SemVer 2.0.0 发布标签（推荐纯版本号如 v0.2.76；若附短提交号请加 g 前缀如 v0.2.76-v2-rust.g03623308，避免纯数字前导 0 违反 SemVer 2.0.0），排除历史封存标签 v1-*
 #   2. 手动 workflow_dispatch（可指定已有 tag、prerelease 策略与构建目标 all / hub / windows）
 #
 # 必需的 GitHub Repository Secrets（仅构建 Windows 桌面端时需要，由仓库管理员手动填入，
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布标签（SemVer，例如 v0.2.68 或 v0.2.68-v2-rust.abc1234）"
+        description: "发布标签（严格 SemVer 2.0.0，推荐 v0.2.76 或 v0.2.76-v2-rust.g03623308）"
         required: true
         type: string
       prerelease:
@@ -88,13 +88,67 @@ jobs:
             TARGETS="all"
           fi
 
-          if ! [[ "$TAG" =~ ^[vV][0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::无效发布标签 '${TAG}'：必须满足 SemVer（例如 v0.2.68 或 v0.2.68-v2-rust.abc1234）。"
+          if [[ ! "$TAG" =~ ^[vV] ]]; then
+            echo "::error::无效发布标签 '${TAG}'：必须以 v 开头且满足严格 SemVer 2.0.0（推荐 v0.2.76 或 v0.2.76-v2-rust.g03623308）。"
             exit 1
           fi
 
           VERSION="${TAG#v}"
           VERSION="${VERSION#V}"
+
+          # 严格 SemVer 2.0.0 校验（与 Rust semver crate / Tauri CLI 一致）：
+          # 主版本三段与纯数字预发布段均禁止前导 0（防止纯数字短 SHA 如 03623308 在 Windows NSIS 打包阶段失败）。
+          BEFORE_BUILD="${VERSION%%+*}"
+          BUILD_META=""
+          HAS_BUILD="false"
+          if [[ "$VERSION" == *"+"* ]]; then
+            HAS_BUILD="true"
+            BUILD_META="${VERSION#*+}"
+          fi
+          CORE="${BEFORE_BUILD%%-*}"
+          PRERELEASE=""
+          HAS_PRE="false"
+          if [[ "$BEFORE_BUILD" == *"-"* ]]; then
+            HAS_PRE="true"
+            PRERELEASE="${BEFORE_BUILD#*-}"
+          fi
+
+          if ! [[ "$CORE" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::无效发布标签 '${TAG}'：主版本段 '${CORE}' 必须为无前导零的三段数字（例如 0.2.76）。"
+            exit 1
+          fi
+
+          if [ "$HAS_PRE" = "true" ]; then
+            if [ -z "$PRERELEASE" ] || [[ "$PRERELEASE" == .* ]] || [[ "$PRERELEASE" == *. ]] || [[ "$PRERELEASE" == *..* ]]; then
+              echo "::error::无效发布标签 '${TAG}'：预发布标识 '${PRERELEASE}' 不能为空或包含空段。"
+              exit 1
+            fi
+            IFS='.' read -r -a PRE_SEGS <<< "$PRERELEASE"
+            for seg in "${PRE_SEGS[@]}"; do
+              if ! [[ "$seg" =~ ^[0-9A-Za-z-]+$ ]]; then
+                echo "::error::无效发布标签 '${TAG}'：预发布段 '${seg}' 仅允许 ASCII 字母、数字或连字符。"
+                exit 1
+              fi
+              if [[ "$seg" =~ ^0[0-9]+$ ]]; then
+                echo "::error::无效发布标签 '${TAG}'：纯数字预发布段 '${seg}' 包含前导 0，违反 SemVer 2.0.0 规范并会被 Tauri CLI 拒绝；请改用纯版本号（如 v${CORE}）或为短提交号加 g 前缀（如 v${CORE}-v2-rust.g${seg}）。"
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "$HAS_BUILD" = "true" ]; then
+            if [ -z "$BUILD_META" ] || [[ "$BUILD_META" == .* ]] || [[ "$BUILD_META" == *. ]] || [[ "$BUILD_META" == *..* ]]; then
+              echo "::error::无效发布标签 '${TAG}'：构建元数据 '${BUILD_META}' 不能为空或包含空段。"
+              exit 1
+            fi
+            IFS='.' read -r -a BUILD_SEGS <<< "$BUILD_META"
+            for seg in "${BUILD_SEGS[@]}"; do
+              if ! [[ "$seg" =~ ^[0-9A-Za-z-]+$ ]]; then
+                echo "::error::无效发布标签 '${TAG}'：构建元数据段 '${seg}' 仅允许 ASCII 字母、数字或连字符。"
+                exit 1
+              fi
+            done
+          fi
 
           if [ "$PRE_INPUT" = "true" ]; then
             IS_PRE="true"
