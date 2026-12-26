@@ -282,13 +282,17 @@ async fn codex_probe() -> codex::CodexProbe {
 }
 
 #[tauri::command]
-async fn codex_config_diagnose() -> CmdResult<codex_config::CodexConfigDiagnosis> {
-    codex_config::diagnose().await
+async fn codex_config_diagnose(
+    error_hint: Option<String>,
+) -> CmdResult<codex_config::CodexConfigDiagnosis> {
+    codex_config::diagnose_with_hint(error_hint.as_deref()).await
 }
 
 #[tauri::command]
-async fn codex_config_repair() -> CmdResult<codex_config::CodexConfigRepairResult> {
-    codex_config::repair().await
+async fn codex_config_repair(
+    choices: Option<Vec<codex_config::CodexConfigBoolChoice>>,
+) -> CmdResult<codex_config::CodexConfigRepairResult> {
+    codex_config::repair_with_choices(choices).await
 }
 
 #[tauri::command]

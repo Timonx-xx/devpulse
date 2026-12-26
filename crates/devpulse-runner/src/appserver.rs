@@ -26,6 +26,8 @@ pub enum RpcError {
     Spawn(std::io::Error),
     #[error("codex app-server 已退出")]
     Closed,
+    #[error("codex app-server 已退出：{0}")]
+    ClosedWithStderr(String),
     #[error("等待 {0} 响应超时")]
     Timeout(String),
     #[error("{method} 失败（{code}）：{message}")]
@@ -241,7 +243,14 @@ impl AppServer {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err((code, message)))) => Err(RpcError::Remote { method: method.into(), code, message }),
-            Ok(Err(_)) => Err(RpcError::Closed),
+            Ok(Err(_)) => {
+                let tail = self.recent_stderr_summary();
+                if tail.is_empty() {
+                    Err(RpcError::Closed)
+                } else {
+                    Err(RpcError::ClosedWithStderr(tail))
+                }
+            }
             Err(_) => {
                 let tail = self.recent_stderr_summary();
                 if tail.is_empty() {

@@ -104,11 +104,14 @@ pub fn classify_connectivity_error(agent_id: &str, raw: &str) -> (String, Option
     let low = raw.to_ascii_lowercase();
     if low.contains("config.toml")
         || low.contains("invalid type: string")
+        || low.contains("invalid type: map")
         || low.contains("expected a boolean")
+        || low.contains("expected boolean")
+        || low.contains("bootstrap configuration")
         || low.contains("toml")
     {
         return (
-            "检测到 ~/.codex/config.toml 配置格式异常，可点下方按钮自动备份并修复。".into(),
+            "检测到 ~/.codex/config.toml 开关配置类型异常，下方已定位报错行与具体开关，请直接选择「设为 true」或「设为 false」自动备份修复并重测。".into(),
             Some("repair_codex_config".into()),
         );
     }

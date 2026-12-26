@@ -226,10 +226,62 @@ fn account_state(account: &Value) -> ProbeState {
 }
 
 async fn probe_app_server(bin: &CodexBinary) -> Result<(Value, Value), crate::appserver::RpcError> {
-    let (server, init, _rx) = AppServer::spawn(bin, None).await?;
-    let account = server.request_timeout("account/read", json!({"refreshToken": false}), Duration::from_secs(20)).await;
+    let (server, init, mut rx) = AppServer::spawn(bin, None).await?;
+    let account = server
+        .request_timeout("account/read", json!({"refreshToken": false}), Duration::from_secs(20))
+        .await;
+    let config_err = extract_config_error_from_probe(&mut rx, &server.recent_stderr_summary());
     server.shutdown().await;
+    if let Some(err) = config_err {
+        return Err(crate::appserver::RpcError::Remote {
+            method: "config/load".into(),
+            code: -32000,
+            message: err,
+        });
+    }
     Ok((init, account?))
+}
+
+fn is_codex_config_failure(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    (low.contains("config.toml")
+        && (low.contains("invalid configuration")
+            || low.contains("invalid type")
+            || low.contains("expected a boolean")
+            || low.contains("expected boolean")
+            || low.contains("toml parse error")))
+        || (low.contains("failed to load bootstrap configuration")
+            && (low.contains("expected a boolean")
+                || low.contains("expected boolean")
+                || low.contains("invalid type")))
+}
+
+fn extract_config_error_from_probe(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::appserver::Inbound>,
+    stderr_summary: &str,
+) -> Option<String> {
+    while let Ok(ev) = rx.try_recv() {
+        if let crate::appserver::Inbound::Notification { method, params } = ev
+            && method == "configWarning"
+        {
+            let summary = params.get("summary").and_then(Value::as_str).unwrap_or("");
+            let details = params.get("details").and_then(Value::as_str).unwrap_or("");
+            let combined = if details.is_empty() {
+                summary.to_string()
+            } else if summary.is_empty() {
+                details.to_string()
+            } else {
+                format!("{summary} {details}")
+            };
+            if is_codex_config_failure(&combined) {
+                return Some(combined);
+            }
+        }
+    }
+    if !stderr_summary.is_empty() && is_codex_config_failure(stderr_summary) {
+        return Some(stderr_summary.to_string());
+    }
+    None
 }
 
 #[test]
@@ -240,4 +292,37 @@ fn account_state_separates_logged_out_from_unknown() {
     assert_eq!(account_state(&json!({})), ProbeState::Unavailable);
     // 超时与进程错误走默认值，不得落成未登录
     assert_eq!(CodexProbe::default().state, ProbeState::Unavailable);
+}
+
+#[test]
+fn probe_extracts_codex_config_warning_and_stderr_errors() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = tx.send(crate::appserver::Inbound::Notification {
+        method: "configWarning".into(),
+        params: json!({
+            "summary": "Invalid configuration; using defaults.",
+            "details": "/tmp/config.toml:2:7: invalid type: map, expected a boolean"
+        }),
+    });
+    let err = extract_config_error_from_probe(&mut rx, "").unwrap();
+    assert!(err.contains("config.toml:2:7"));
+    assert!(err.contains("expected a boolean"));
+
+    let (_, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let err2 = extract_config_error_from_probe(
+        &mut rx2,
+        "ERROR codex_app_server: Invalid configuration; using defaults. /tmp/config.toml:9:1: invalid type: map, expected a boolean",
+    )
+    .unwrap();
+    assert!(err2.contains("config.toml:9:1"));
+
+    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+    let _ = tx3.send(crate::appserver::Inbound::Notification {
+        method: "configWarning".into(),
+        params: json!({
+            "summary": "Unstable feature enabled",
+            "details": "multi_agent is experimental"
+        }),
+    });
+    assert!(extract_config_error_from_probe(&mut rx3, "").is_none());
 }
