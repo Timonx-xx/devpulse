@@ -5,7 +5,7 @@
 //! - 凭据零触碰：子进程继承当前用户环境，由官方 CLI 自管登录态与刷新；对 token 刷新 / attestation
 //!   等反向请求一律以 -32601 拒绝。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -63,6 +63,7 @@ pub struct AppServer {
     pending: Pending,
     child: Mutex<Child>,
     process_guard: StdMutex<ProcessTreeGuard>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
 }
 
 /// `codex app-server` 启动附加选项（用于注入可选 MCP 插件配置与子进程环境变量）。
@@ -106,7 +107,7 @@ impl AppServer {
             .args(&opts.extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env("PATH", bin.path_env());
         for (k, v) in &bin.env {
@@ -124,14 +125,35 @@ impl AppServer {
         let child_pid = child.id();
         let stdin = child.stdin.take().ok_or(RpcError::Closed)?;
         let stdout = child.stdout.take().ok_or(RpcError::Closed)?;
+        let stderr = child.stderr.take();
         let (tx, rx) = mpsc::unbounded_channel();
         let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
+        let stderr_tail: Arc<StdMutex<VecDeque<String>>> = Arc::new(StdMutex::new(VecDeque::with_capacity(24)));
+        if let Some(err_stream) = stderr {
+            let tail_ref = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(err_stream).lines();
+                while let Ok(Some(line)) = err_lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let clipped: String = trimmed.chars().take(240).collect();
+                    let mut g = tail_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.len() >= 20 {
+                        g.pop_front();
+                    }
+                    g.push_back(clipped);
+                }
+            });
+        }
         let server = Arc::new(AppServer {
             stdin: Mutex::new(stdin),
             next_id: AtomicI64::new(1),
             pending: pending.clone(),
             child: Mutex::new(child),
             process_guard: StdMutex::new(ProcessTreeGuard::new(child_pid)),
+            stderr_tail,
         });
 
         let weak = Arc::downgrade(&server);
@@ -219,8 +241,32 @@ impl AppServer {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err((code, message)))) => Err(RpcError::Remote { method: method.into(), code, message }),
             Ok(Err(_)) => Err(RpcError::Closed),
-            Err(_) => Err(RpcError::Timeout(method.into())),
+            Err(_) => {
+                let tail = self.recent_stderr_summary();
+                if tail.is_empty() {
+                    Err(RpcError::Timeout(method.into()))
+                } else {
+                    Err(RpcError::Timeout(format!("{method}（最近 stderr：{tail}）")))
+                }
+            }
         }
+    }
+
+    /// 返回最近几行经过脱敏与长度裁剪的 `codex app-server` stderr 摘要，便于定位启动/线程卡死原因。
+    pub fn recent_stderr_summary(&self) -> String {
+        let g = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        let joined: String = g
+            .iter()
+            .rev()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let clean = devpulse_core::sanitize::scan_and_redact_text(&joined).redacted;
+        clean.chars().take(300).collect()
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {

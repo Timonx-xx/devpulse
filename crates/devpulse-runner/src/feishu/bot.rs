@@ -1834,20 +1834,11 @@ pub fn resolve_project(
 }
 
 fn make_task_title(prompt: &str) -> String {
-    let clean: String = prompt
-        .lines()
-        .next()
-        .unwrap_or(prompt)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(48)
-        .collect();
+    let clean = devpulse_feishu::clean_feishu_title(prompt, 48);
     if clean.is_empty() {
         "飞书派活任务".into()
     } else {
-        format!("[飞书] {clean}")
+        clean
     }
 }
 

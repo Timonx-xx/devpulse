@@ -2224,6 +2224,8 @@ pub struct HubDispatchBridge {
     awaiting_confirm: Mutex<HashMap<String, AwaitingHubConfirm>>,
     inflight_dispatches: Mutex<HashSet<String>>,
     applied_approvals: Mutex<HashSet<String>>,
+    /// 记录尚在 `create_task` 启动期就被飞书取消的派活 ID，任务建好后立即中止并收尾。
+    pending_cancels: Mutex<HashSet<String>>,
 }
 
 impl HubDispatchBridge {
@@ -2236,6 +2238,7 @@ impl HubDispatchBridge {
             awaiting_confirm: Mutex::new(HashMap::new()),
             inflight_dispatches: Mutex::new(HashSet::new()),
             applied_approvals: Mutex::new(HashSet::new()),
+            pending_cancels: Mutex::new(HashSet::new()),
         })
     }
 
@@ -2262,14 +2265,34 @@ impl HubDispatchBridge {
         }
     }
 
-    /// 桌面端在只读分析阶段手动停止任务时，同步上报 Hub 更新飞书卡片与关联胶囊状态。
+    /// 桌面端在运行中、准备期或只读分析待确认阶段手动停止/删除任务时，同步上报 Hub 更新飞书卡片、胶囊与多维表状态。
     pub fn mark_task_stopped_from_desktop(&self, task_id: &str) {
-        let awaiting = self
+        let from_awaiting = self
             .awaiting_confirm
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
-        let Some(a) = awaiting else {
+        let from_active = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+        let target = if let Some(a) = from_active {
+            self.inflight_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&a.inflight_key);
+            Some((a.dispatch_id, a.hub_url, a.hub_token, a.project_name))
+        } else {
+            from_awaiting.map(|a| {
+                self.inflight_dispatches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&a.inflight_key);
+                (a.dispatch_id, a.hub_url, a.hub_token, a.project_name)
+            })
+        };
+        let Some((dispatch_id, hub_url, hub_token, project_name)) = target else {
             return;
         };
         let task_title = self
@@ -2285,15 +2308,15 @@ impl HubDispatchBridge {
         tokio::spawn(async move {
             let _ = hub
                 .request(
-                    &a.hub_url,
-                    &a.hub_token,
+                    &hub_url,
+                    &hub_token,
                     "POST",
-                    &format!("/api/feishu/dispatches/{}/result", a.dispatch_id),
+                    &format!("/api/feishu/dispatches/{dispatch_id}/result"),
                     Some(json!({
                         "status": "cancelled",
                         "task_id": tid,
                         "task_title": task_title,
-                        "project_name": a.project_name,
+                        "project_name": project_name,
                         "summary": "已在 DevPulse 桌面端手动停止该任务。",
                     })),
                 )
@@ -2457,6 +2480,44 @@ impl HubDispatchBridge {
                         .await;
                 });
             }
+            EngineEvent::TaskUpdated { task } if task.status == TaskStatus::Stopped => {
+                // 准备期（尚无 Turn）就被停止时无 TurnUpdated，兜底同步取消状态回 Hub
+                let entry = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&task.id);
+                if let Some(entry) = entry {
+                    self.inflight_dispatches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&entry.inflight_key);
+                    self.awaiting_confirm
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&task.id);
+                    let hub = self.hub.clone();
+                    let tid = task.id.clone();
+                    let title = task.title.clone();
+                    tokio::spawn(async move {
+                        let _ = hub
+                            .request(
+                                &entry.hub_url,
+                                &entry.hub_token,
+                                "POST",
+                                &format!("/api/feishu/dispatches/{}/result", entry.dispatch_id),
+                                Some(json!({
+                                    "status": "cancelled",
+                                    "task_id": tid,
+                                    "task_title": title,
+                                    "project_name": entry.project_name,
+                                    "summary": "任务已在启动阶段停止。",
+                                })),
+                            )
+                            .await;
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -2475,7 +2536,7 @@ impl HubDispatchBridge {
         });
     }
 
-    async fn poll_all_spaces(&self) {
+    async fn poll_all_spaces(self: &Arc<Self>) {
         let targets: Vec<(String, String, String, String)> = {
             let s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
             let device_id = s.device_id().to_string();
@@ -2494,7 +2555,7 @@ impl HubDispatchBridge {
         }
     }
 
-    async fn poll_space(&self, space_id: &str, url: &str, token: &str, device_id: &str) {
+    async fn poll_space(self: &Arc<Self>, space_id: &str, url: &str, token: &str, device_id: &str) {
         let Ok(resp) = self
             .hub
             .request(url, token, "GET", "/api/feishu/dispatches/pending", None)
@@ -2584,7 +2645,7 @@ impl HubDispatchBridge {
                                 Some(&format!("feishu_cancel:{did}")),
                                 &json!({
                                     "type": "feishu_cancelled",
-                                    "text": "已在飞书分析卡片点击「停止 / 取消」，任务已同步停止。",
+                                    "text": "已在飞书卡片点击「停止 / 取消」，任务已同步停止。",
                                 }),
                             )
                             .ok()
@@ -2613,6 +2674,20 @@ impl HubDispatchBridge {
                             eprintln!("[devpulse-desktop] 飞书取消动作更新任务状态失败 task={tid}: {e}");
                             ack_ready = false;
                         }
+                    }
+                } else {
+                    // 若该派活正在后台异步 create_task 启动中，登记待取消标记以便建好任务后立刻中止
+                    let inflight_key = format!("{space_id}:{did}");
+                    if self
+                        .inflight_dispatches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&inflight_key)
+                    {
+                        self.pending_cancels
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(did.to_string());
                     }
                 }
                 if ack_ready {
@@ -2648,14 +2723,32 @@ impl HubDispatchBridge {
             let project_hint = item.get("project_hint").and_then(Value::as_str).map(str::to_string);
             let parent_task_id = item.get("parent_task_id").and_then(Value::as_str).map(str::to_string);
             let force_new = item.get("force_new").and_then(Value::as_bool).unwrap_or(false);
-            let sender_name = item.get("sender_name").and_then(Value::as_str).unwrap_or("飞书成员");
-            let chat_type = item.get("chat_type").and_then(Value::as_str).unwrap_or("dm");
-            let chat_name = item.get("chat_name").and_then(Value::as_str);
+            let sender_name = item
+                .get("reporter_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| item.get("sender_name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+                .unwrap_or("飞书成员")
+                .to_string();
+            let reporter_bound = item.get("reporter_bound").and_then(Value::as_bool).unwrap_or(true);
+            let source_sender = if !reporter_bound && !sender_name.contains("未绑定") && !matches!(sender_name.as_str(), "飞书成员" | "飞书提单人") {
+                format!("{sender_name}（飞书未绑定）")
+            } else {
+                sender_name.clone()
+            };
+            let chat_type = item.get("chat_type").and_then(Value::as_str).unwrap_or("dm").to_string();
+            let chat_name = item
+                .get("chat_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
             let prefix = if chat_type == "group" {
-                format!("[团队飞书群「{}」· 来自 {sender_name}]", chat_name.unwrap_or("飞书群"))
+                format!("[团队飞书群「{}」· 来自 {source_sender}]", chat_name.as_deref().unwrap_or("飞书群"))
             } else {
-                format!("[团队飞书单聊 · 来自 {sender_name}]")
+                format!("[团队飞书单聊 · 来自 {source_sender}]")
             };
             let full_prompt = format!("{prefix}\n{prompt}");
             let title_preview = make_hub_task_title(&prompt);
@@ -2742,118 +2835,163 @@ impl HubDispatchBridge {
                         .is_ok_and(|t| t.archived_at.is_none() && t.space_id == space_id)
                 });
 
-            if can_reuse && let Some(tid) = parent_task_id {
-                self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
-                self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                    tid.clone(),
-                    ActiveHubDispatch {
-                        inflight_key: inflight_key.clone(),
-                        dispatch_id: did.clone(),
-                        hub_url: url.to_string(),
-                        hub_token: token.to_string(),
-                        project_name: proj_name.clone(),
-                        latest_reply: String::new(),
-                        read_only,
-                    },
-                );
-                if let Err(e) = self
+            // 异步执行派活与建任务，绝不阻塞 HubDispatchBridge 轮询主循环消费取消/审批指令
+            let bridge = self.clone();
+            let url_owned = url.to_string();
+            let token_owned = token.to_string();
+            let space_owned = space_id.to_string();
+            tokio::spawn(async move {
+                if can_reuse && let Some(tid) = parent_task_id {
+                    bridge.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+                    bridge.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        tid.clone(),
+                        ActiveHubDispatch {
+                            inflight_key: inflight_key.clone(),
+                            dispatch_id: did.clone(),
+                            hub_url: url_owned.clone(),
+                            hub_token: token_owned.clone(),
+                            project_name: proj_name.clone(),
+                            latest_reply: String::new(),
+                            read_only,
+                        },
+                    );
+                    let _ = bridge
+                        .hub
+                        .request(
+                            &url_owned,
+                            &token_owned,
+                            "POST",
+                            &format!("/api/feishu/dispatches/{did}/bind-task"),
+                            Some(json!({ "task_id": tid, "task_title": title_preview })),
+                        )
+                        .await;
+                    if bridge.pending_cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&did) {
+                        bridge.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+                        bridge.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&inflight_key);
+                        let _ = bridge.engine.interrupt(&tid).await;
+                        return;
+                    }
+                    if let Err(e) = bridge
+                        .engine
+                        .dispatch(
+                            &tid,
+                            DispatchInput {
+                                text: full_prompt,
+                                intent: Some("auto".into()),
+                                read_only,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        bridge.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+                        bridge.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&inflight_key);
+                        let _ = bridge
+                            .hub
+                            .request(
+                                &url_owned,
+                                &token_owned,
+                                "POST",
+                                &format!("/api/feishu/dispatches/{did}/result"),
+                                Some(json!({ "status": "failed", "task_id": tid, "task_title": title_preview, "summary": format!("续接任务失败：{e}") })),
+                            )
+                            .await;
+                    }
+                    return;
+                }
+
+                let new_task = NewTask {
+                    title: Some(title_preview.clone()),
+                    project_id: resolved_proj.as_ref().map(|p| p.project.id.clone()),
+                    space_id: Some(space_owned),
+                    scratch: resolved_proj.is_none(),
+                    in_place: false,
+                    base_ref: None,
+                    source: Some(devpulse_core::model::TaskSource::feishu(
+                        Some(source_sender.as_str()),
+                        chat_name.as_deref(),
+                    )),
+                    engine: None,
+                };
+                match bridge
                     .engine
-                    .dispatch(
-                        &tid,
+                    .create_task(
+                        new_task,
                         DispatchInput {
                             text: full_prompt,
-                            intent: Some("auto".into()),
                             read_only,
                             ..Default::default()
                         },
                     )
                     .await
                 {
-                    self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
-                    self.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&inflight_key);
-                    let _ = self
-                        .hub
-                        .request(
-                            url,
-                            token,
-                            "POST",
-                            &format!("/api/feishu/dispatches/{did}/result"),
-                            Some(json!({ "status": "failed", "task_id": tid, "task_title": title_preview, "summary": format!("续接任务失败：{e}") })),
-                        )
-                        .await;
+                    Ok(detail) => {
+                        let tid = detail.task.id.clone();
+                        if bridge.pending_cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&did) {
+                            bridge.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&inflight_key);
+                            let _ = bridge.engine.interrupt(&tid).await;
+                            let _ = bridge
+                                .hub
+                                .request(
+                                    &url_owned,
+                                    &token_owned,
+                                    "POST",
+                                    &format!("/api/feishu/dispatches/{did}/bind-task"),
+                                    Some(json!({ "task_id": tid, "task_title": detail.task.title })),
+                                )
+                                .await;
+                            return;
+                        }
+                        // 先同步登记 active，避免快速完成或并发取消错过跟踪，再异步回绑 task_id 到 Hub
+                        bridge.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            tid.clone(),
+                            ActiveHubDispatch {
+                                inflight_key,
+                                dispatch_id: did.clone(),
+                                hub_url: url_owned.clone(),
+                                hub_token: token_owned.clone(),
+                                project_name: proj_name,
+                                latest_reply: String::new(),
+                                read_only,
+                            },
+                        );
+                        let _ = bridge
+                            .hub
+                            .request(
+                                &url_owned,
+                                &token_owned,
+                                "POST",
+                                &format!("/api/feishu/dispatches/{did}/bind-task"),
+                                Some(json!({ "task_id": tid, "task_title": detail.task.title })),
+                            )
+                            .await;
+                    }
+                    Err(e) => {
+                        bridge.pending_cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&did);
+                        bridge.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&inflight_key);
+                        let _ = bridge
+                            .hub
+                            .request(
+                                &url_owned,
+                                &token_owned,
+                                "POST",
+                                &format!("/api/feishu/dispatches/{did}/result"),
+                                Some(json!({ "status": "failed", "task_title": title_preview, "summary": format!("创建任务失败：{e}") })),
+                            )
+                            .await;
+                    }
                 }
-                continue;
-            }
-
-            let new_task = NewTask {
-                title: Some(title_preview.clone()),
-                project_id: resolved_proj.as_ref().map(|p| p.project.id.clone()),
-                space_id: Some(space_id.to_string()),
-                scratch: resolved_proj.is_none(),
-                in_place: false,
-                base_ref: None,
-                source: Some(devpulse_core::model::TaskSource::feishu(item["sender_name"].as_str(), chat_name)),
-                engine: None,
-            };
-            match self
-                .engine
-                .create_task(
-                    new_task,
-                    DispatchInput {
-                        text: full_prompt,
-                        read_only,
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                Ok(detail) => {
-                    self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                        detail.task.id,
-                        ActiveHubDispatch {
-                            inflight_key,
-                            dispatch_id: did,
-                            hub_url: url.to_string(),
-                            hub_token: token.to_string(),
-                            project_name: proj_name,
-                            latest_reply: String::new(),
-                            read_only,
-                        },
-                    );
-                }
-                Err(e) => {
-                    self.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&inflight_key);
-                    let _ = self
-                        .hub
-                        .request(
-                            url,
-                            token,
-                            "POST",
-                            &format!("/api/feishu/dispatches/{did}/result"),
-                            Some(json!({ "status": "failed", "task_title": title_preview, "summary": format!("创建任务失败：{e}") })),
-                        )
-                        .await;
-                }
-            }
+            });
         }
     }
 }
 
 fn make_hub_task_title(prompt: &str) -> String {
-    let clean: String = prompt
-        .lines()
-        .next()
-        .unwrap_or(prompt)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(48)
-        .collect();
+    let clean = devpulse_feishu::clean_feishu_title(prompt, 48);
     if clean.is_empty() {
-        "[团队飞书] 派活任务".into()
+        "飞书派活任务".into()
     } else {
-        format!("[团队飞书] {clean}")
+        clean
     }
 }
 

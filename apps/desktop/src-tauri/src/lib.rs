@@ -1904,8 +1904,15 @@ async fn compact_task(st: State<'_, AppState>, task_id: String) -> CmdResult<Tur
 }
 
 #[tauri::command]
-async fn interrupt(st: State<'_, AppState>, task_id: String) -> CmdResult<()> {
-    st.engine.interrupt(&task_id).await.map_err(err)
+async fn interrupt(
+    st: State<'_, AppState>,
+    bot: State<'_, feishu::BotHandle>,
+    task_id: String,
+) -> CmdResult<()> {
+    let res = st.engine.interrupt(&task_id).await.map_err(err);
+    bot.mark_task_stopped_from_desktop(&task_id);
+    st.hub_bridge.mark_task_stopped_from_desktop(&task_id);
+    res
 }
 
 #[tauri::command]
@@ -1960,7 +1967,13 @@ async fn update_task(
 }
 
 #[tauri::command]
-async fn delete_task(st: State<'_, AppState>, id: String) -> CmdResult<Option<String>> {
+async fn delete_task(
+    st: State<'_, AppState>,
+    bot: State<'_, feishu::BotHandle>,
+    id: String,
+) -> CmdResult<Option<String>> {
+    bot.mark_task_stopped_from_desktop(&id);
+    st.hub_bridge.mark_task_stopped_from_desktop(&id);
     st.engine.delete_task(&id).await.map_err(err)
 }
 

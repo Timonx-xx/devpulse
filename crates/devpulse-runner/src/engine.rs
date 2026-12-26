@@ -468,6 +468,10 @@ struct Runtime {
     turn_guards: HashMap<String, guardrail::TurnGuardState>,
     /// 每个活跃回合的时长上限超时提醒定时器句柄（回合结束自动取消）。
     turn_timeouts: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// 每个活跃回合最近一次真实输出/工具/审批活动的时间（供无输出静默看门狗判定）。
+    turn_last_activity: HashMap<String, std::time::Instant>,
+    /// 每个活跃回合的无输出静默看门狗句柄（回合结束自动取消）。
+    turn_silent_watchdogs: HashMap<String, tokio::task::JoinHandle<()>>,
     /// 行为熔断主动触发暂停的本地回合（turn_id → (failure_kind, detail)），结算时任务置为待处理。
     guardrail_paused_turns: HashMap<String, (String, String)>,
     /// 非 Codex 会话当前生效的推理强度（session_id → effort），用于同会话追问保持强度不破坏缓存。
@@ -979,6 +983,21 @@ impl Engine {
     }
 
     fn emit(&self, e: EngineEvent) {
+        match &e {
+            EngineEvent::Delta { turn_id, .. }
+            | EngineEvent::ItemLive { turn_id, .. }
+            | EngineEvent::PlanUpdated { turn_id, .. } => {
+                self.mark_turn_activity(turn_id);
+            }
+            EngineEvent::ItemAppended { item, .. } => {
+                let is_self_warn = item.kind == ItemKind::Notice
+                    && item.payload.get("reason").and_then(Value::as_str) == Some("silent_warn");
+                if !is_self_warn {
+                    self.mark_turn_activity(&item.turn_id);
+                }
+            }
+            _ => {}
+        }
         self.sink.emit(e);
     }
 
@@ -1231,6 +1250,10 @@ impl Engine {
             for (_, h) in rt.turn_timeouts.drain() {
                 h.abort();
             }
+            for (_, h) in rt.turn_silent_watchdogs.drain() {
+                h.abort();
+            }
+            rt.turn_last_activity.clear();
             rt.stream_cancels.drain().map(|(_, tx)| tx).collect()
         };
         self.task_exit_notify.notify_waiters();
@@ -1584,7 +1607,38 @@ impl Engine {
             return Err(e);
         }
         self.emit_task(&task_id);
-        self.dispatch(&task_id, DispatchInput { intent: Some("start".into()), ..first }).await?;
+        if let Err(e) = self
+            .dispatch(&task_id, DispatchInput { intent: Some("start".into()), ..first })
+            .await
+        {
+            // 若在启动/建线程阶段失败（尚未创建任何回合），落盘失败回合并将任务收敛为待处理，
+            // 彻底避免 0 回合任务永久停留在 active + agent_boot 无限计时。
+            let should_settle = lock(&self.store)
+                .task_detail(&task_id)
+                .ok()
+                .is_some_and(|d| d.turns.is_empty() && d.task.status == TaskStatus::Active);
+            if should_settle {
+                let err_text = e.to_string();
+                let fail_prompt = if text_for_fail_turn(&lock(&self.store), &task_id).is_empty() {
+                    "启动任务".to_string()
+                } else {
+                    text_for_fail_turn(&lock(&self.store), &task_id)
+                };
+                if let Ok(turn) = lock(&self.store).start_turn(&session.id, TurnIntent::Start, &fail_prompt) {
+                    let _ = self.finish_turn(
+                        &task_id,
+                        &session.id,
+                        &turn.id,
+                        TurnStatus::Failed,
+                        Some(("boot_failed", &err_text)),
+                    );
+                } else {
+                    let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
+                    self.emit_task(&task_id);
+                }
+            }
+            return Err(e);
+        }
         Ok(lock(&self.store).task_detail(&task_id)?)
     }
 
@@ -2063,9 +2117,16 @@ impl Engine {
         } else {
             None
         };
+        let thread_start_timeout = Duration::from_secs(
+            std::env::var("DEVPULSE_THREAD_START_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|s| s.clamp(5, 120))
+                .unwrap_or(45),
+        );
         let resp = match resumed {
             Some(r) => r,
-            None => match server.request("thread/start", params).await {
+            None => match server.request_timeout("thread/start", params, thread_start_timeout).await {
                 Ok(r) => r,
                 Err(first_err) if agents::mcp_merge::is_codex_mcp_collision_error(&first_err.to_string()) => {
                     // D1 兜底：若 Codex 首次启动仍报 mcp_servers.<name> 字段合并冲突，递增别名重试一次
@@ -2086,11 +2147,20 @@ impl Engine {
                         }
                     }
                     let retry_params = build_codex_params(&merged);
-                    server.request("thread/start", retry_params).await.map_err(|retry_err| {
-                        EngineError::Invalid(format!(
-                            "Codex MCP 服务配置冲突（自动切换别名重试仍失败）：{retry_err}。请检查本机 ~/.codex/config.toml 中的 mcp_servers 配置。"
-                        ))
-                    })?
+                    server
+                        .request_timeout("thread/start", retry_params, thread_start_timeout)
+                        .await
+                        .map_err(|retry_err| {
+                            EngineError::Invalid(format!(
+                                "Codex MCP 服务配置冲突（自动切换别名重试仍失败）：{retry_err}。请检查本机 ~/.codex/config.toml 中的 mcp_servers 配置。"
+                            ))
+                        })?
+                }
+                Err(e @ crate::appserver::RpcError::Timeout(_))
+                | Err(e @ crate::appserver::RpcError::Closed) => {
+                    // 线程启动超时或进程已断开：若共享 app-server 当前无其他活跃任务，立即回收坏进程防止后续派活全部连坐卡死
+                    self.recycle_server_if_no_active_turns().await;
+                    return Err(e.into());
                 }
                 Err(e) => return Err(e.into()),
             },
@@ -5565,7 +5635,47 @@ impl Engine {
         t.active.as_ref().map(|a| a.1.clone()).or_else(|| t.pending_turn.clone())
     }
 
-    /// 为新启动的回合初始化行为熔断状态机与单任务时长上限超时提醒定时器。
+    /// 若共享 `codex app-server` 当前无其他活跃/等待回合且无问答线程，则回收僵死进程以便下次干净重启。
+    async fn recycle_server_if_no_active_turns(&self) {
+        let can_recycle = {
+            let rt = lock(&self.rt);
+            rt.qa_threads.is_empty()
+                && !rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some())
+        };
+        if !can_recycle {
+            return;
+        }
+        let srv = {
+            let mut guard = self.server.lock().await;
+            let still_safe = {
+                let rt = lock(&self.rt);
+                rt.qa_threads.is_empty()
+                    && !rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some())
+            };
+            if !still_safe {
+                return;
+            }
+            *lock(&self.server_mcp_fp) = None;
+            let sessions: Vec<String> = {
+                let mut rt = lock(&self.rt);
+                rt.turn_map.clear();
+                rt.threads.drain().map(|(_, t)| t.session_id).collect()
+            };
+            sessions.iter().for_each(|sid| self.jobs.settle_session(sid));
+            guard.take()
+        };
+        if let Some(s) = srv {
+            s.shutdown().await;
+        }
+    }
+
+    fn mark_turn_activity(&self, turn_id: &str) {
+        lock(&self.rt)
+            .turn_last_activity
+            .insert(turn_id.to_string(), std::time::Instant::now());
+    }
+
+    /// 为新启动的回合初始化行为熔断状态机、单任务时长上限超时提醒与无输出静默看门狗。
     fn begin_turn_guard(self: &Arc<Self>, task_id: &str, session_id: &str, turn_id: &str, read_only: bool) {
         self.begin_turn_guard_inner(task_id, session_id, turn_id, read_only, None);
     }
@@ -5573,19 +5683,142 @@ impl Engine {
     fn begin_turn_guard_inner(
         self: &Arc<Self>,
         task_id: &str,
-        _session_id: &str,
+        session_id: &str,
         turn_id: &str,
         read_only: bool,
         timeout_override_ms: Option<u64>,
+    ) {
+        self.begin_turn_guard_with_silent(task_id, session_id, turn_id, read_only, timeout_override_ms, None);
+    }
+
+    fn begin_turn_guard_with_silent(
+        self: &Arc<Self>,
+        task_id: &str,
+        session_id: &str,
+        turn_id: &str,
+        read_only: bool,
+        timeout_override_ms: Option<u64>,
+        silent_override_ms: Option<(u64, u64)>,
     ) {
         let cfg = self.guardrail_config();
         {
             let mut rt = lock(&self.rt);
             rt.turn_guards
                 .insert(turn_id.to_string(), guardrail::TurnGuardState::new(read_only, cfg));
+            rt.turn_last_activity
+                .insert(turn_id.to_string(), std::time::Instant::now());
             if let Some(old) = rt.turn_timeouts.remove(turn_id) {
                 old.abort();
             }
+            if let Some(old) = rt.turn_silent_watchdogs.remove(turn_id) {
+                old.abort();
+            }
+        }
+        // 启动无输出静默看门狗（默认 90s 预警、180s 自动中止并回收僵死进程，杜绝 483s 静默卡死）
+        let (silent_warn_ms, silent_abort_ms) = silent_override_ms.unwrap_or_else(|| {
+            let abort_secs = std::env::var("DEVPULSE_SILENT_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|s| s.clamp(15, 600))
+                .unwrap_or(180);
+            let warn_secs = std::env::var("DEVPULSE_SILENT_WARN_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|s| s.clamp(5, abort_secs.saturating_sub(5).max(5)))
+                .unwrap_or((abort_secs / 2).max(15));
+            (warn_secs * 1000, abort_secs * 1000)
+        });
+        {
+            let eng = self.clone();
+            let tid_task = task_id.to_string();
+            let tid_sess = session_id.to_string();
+            let tid_turn = turn_id.to_string();
+            let poll_step = Duration::from_millis((silent_warn_ms / 4).clamp(50, 5_000));
+            let handle = tokio::spawn(async move {
+                let mut warned = false;
+                loop {
+                    tokio::time::sleep(poll_step).await;
+                    let (still_running, waiting_approval, silent_ms) = {
+                        let rt = lock(&eng.rt);
+                        let running = rt.turn_guards.contains_key(&tid_turn);
+                        let has_approval = rt.approvals.values().any(|a| a.task_id == tid_task);
+                        let elapsed = rt
+                            .turn_last_activity
+                            .get(&tid_turn)
+                            .map(|t| t.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        (running, has_approval, elapsed)
+                    };
+                    if !still_running {
+                        break;
+                    }
+                    if waiting_approval {
+                        // 等待人工审批期间不计入 Agent 静默卡死
+                        eng.mark_turn_activity(&tid_turn);
+                        continue;
+                    }
+                    if !warned && silent_ms >= silent_warn_ms {
+                        warned = true;
+                        let secs = (silent_ms / 1000).max(1);
+                        let msg = format!(
+                            "Agent 已连续 {secs} 秒无任何输出或工具活动，可能正在等待外部连接或卡住；可随时点击「停止」重试，若仍无响应将自动中止。"
+                        );
+                        eng.emit_progress(&tid_task, "streaming", msg.clone(), None, None);
+                        if let Ok(Some(item)) = lock(&eng.store).append_item(
+                            &tid_turn,
+                            ItemKind::Notice,
+                            Some(&format!("silent_warn:{tid_turn}")),
+                            &json!({ "type": "guardrail_notice", "reason": "silent_warn", "text": msg }),
+                        ) {
+                            eng.emit(EngineEvent::ItemAppended {
+                                task_id: tid_task.clone(),
+                                item,
+                            });
+                        }
+                    }
+                    if silent_ms >= silent_abort_ms {
+                        let secs = (silent_ms / 1000).max(1);
+                        let detail = format!(
+                            "Agent 启动后连续 {secs} 秒无输出（无文本流、无工具调用、无审批请求），已自动中止并回收进程，请检查网络/模型状态后重试或切换其他 Agent。"
+                        );
+                        // 清理本回合活跃状态，先抢占终态结算权再回收可能卡死的进程
+                        let still_same = {
+                            let mut rt = lock(&eng.rt);
+                            if !rt.turn_guards.contains_key(&tid_turn) {
+                                false
+                            } else {
+                                for t in rt.threads.values_mut() {
+                                    if t.task_id == tid_task {
+                                        t.active = None;
+                                        t.pending_turn = None;
+                                    }
+                                }
+                                rt.active_tasks.remove(&tid_task);
+                                if let Some(tx) = rt.stream_cancels.remove(&tid_task) {
+                                    let _ = tx.send(());
+                                }
+                                true
+                            }
+                        };
+                        if !still_same {
+                            break;
+                        }
+                        eng.jobs.settle_session(&tid_sess);
+                        eng.recycle_server_if_no_active_turns().await;
+                        let _ = eng.finish_turn(
+                            &tid_task,
+                            &tid_sess,
+                            &tid_turn,
+                            TurnStatus::Failed,
+                            Some(("silent_timeout", &detail)),
+                        );
+                        break;
+                    }
+                }
+            });
+            lock(&self.rt)
+                .turn_silent_watchdogs
+                .insert(turn_id.to_string(), handle);
         }
         if cfg.task_timeout_mins == 0 && timeout_override_ms.is_none() {
             return;
@@ -5814,6 +6047,7 @@ impl Engine {
             }
             "item/started" => {
                 if let (Some(turn_id), Some(item)) = (self.local_turn(tid, engine_turn), p.get("item")) {
+                    self.mark_turn_activity(&turn_id);
                     let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
                     if ty == "commandExecution" {
                         self.start_codex_job(&task_id, &session_id, &turn_id, item);
@@ -5831,6 +6065,7 @@ impl Engine {
                     self.jobs.append_output(&session_id, key, delta);
                 }
                 if let Some(turn_id) = self.local_turn(tid, engine_turn) {
+                    self.mark_turn_activity(&turn_id);
                     let kind = match method {
                         "item/agentMessage/delta" => "agent",
                         "item/reasoning/summaryTextDelta" => "reasoning",
@@ -5847,6 +6082,7 @@ impl Engine {
             }
             "item/completed" => {
                 let (Some(turn_id), Some(item)) = (self.local_turn(tid, engine_turn), p.get("item")) else { return Ok(()) };
+                self.mark_turn_activity(&turn_id);
                 let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
                 let kind = match ty {
                     "userMessage" => ItemKind::UserMessage,
@@ -6127,7 +6363,11 @@ impl Engine {
             let ro = rt.readonly_turns.remove(turn_id);
             let stopped = rt.interrupt_requested.remove(task_id);
             rt.turn_guards.remove(turn_id);
+            rt.turn_last_activity.remove(turn_id);
             if let Some(h) = rt.turn_timeouts.remove(turn_id) {
+                h.abort();
+            }
+            if let Some(h) = rt.turn_silent_watchdogs.remove(turn_id) {
                 h.abort();
             }
             let paused = rt.guardrail_paused_turns.remove(turn_id);
@@ -6484,6 +6724,13 @@ pub fn should_mount_kb_mcp(
 
 fn is_capsule_relay_task(task: &Task) -> bool {
     task.title.trim_start().starts_with("#H-")
+}
+
+fn text_for_fail_turn(store: &Store, task_id: &str) -> String {
+    store
+        .get_task(task_id)
+        .map(|t| t.title)
+        .unwrap_or_default()
 }
 
 static LOCAL_KB_PATH_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
