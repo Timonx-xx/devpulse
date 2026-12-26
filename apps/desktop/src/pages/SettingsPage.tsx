@@ -1879,19 +1879,25 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
       </Group>
 
       <Group title="反馈与诊断" note="自动采集版本提交号、OS、Agent 与模型、配置自检、Hub 与飞书连接状态、状态流转与脱敏日志尾部，不含路径用户名、源码、对话或凭据。">
-        <Row label="遇到问题或建议" desc="推荐点「填写反馈并预览」可编辑后一键复制贴飞书/私聊，或导出诊断包">
-          <button type="button" className="btn small primary" onClick={() => openFeedbackDialog()}>
-            <Icon name="info" size={13} />填写反馈并预览…
-          </button>
-          <button type="button" className="btn small" disabled={diagBusy} onClick={copyDiagnostic}>
-            <Icon name="copy" size={13} />复制诊断信息
-          </button>
-          <button type="button" className="btn small" disabled={diagBusy} onClick={exportDiagnosticFile}>
-            <Icon name="file" size={13} />导出诊断包文件
-          </button>
-          <button type="button" className="btn small" disabled={diagBusy} onClick={openIssue}>
-            <Icon name="external" size={13} />打开 GitHub Issue
-          </button>
+        <Row
+          stack
+          label="遇到问题或建议"
+          desc="推荐点「填写反馈并预览」可编辑后一键复制贴飞书/私聊，或导出脱敏诊断包"
+        >
+          <div className="about-diag-actions">
+            <button type="button" className="btn small primary" onClick={() => openFeedbackDialog()}>
+              <Icon name="info" size={13} />填写反馈并预览…
+            </button>
+            <button type="button" className="btn small" disabled={diagBusy} onClick={copyDiagnostic}>
+              <Icon name="copy" size={13} />复制诊断信息
+            </button>
+            <button type="button" className="btn small" disabled={diagBusy} onClick={exportDiagnosticFile}>
+              <Icon name="file" size={13} />导出脱敏诊断包
+            </button>
+            <button type="button" className="btn small" disabled={diagBusy} onClick={openIssue}>
+              <Icon name="external" size={13} />打开 GitHub Issue
+            </button>
+          </div>
         </Row>
         <Row label="首装就绪检查" desc="重新展开首装到首次派活的 4 步漏斗检查">
           <button type="button" className="btn small" onClick={reopenOnboarding}>
@@ -1901,9 +1907,6 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
       </Group>
 
       <Group title="本机信息" note="仅同步任务状态摘要，代码和会话内容保留在执行设备上。">
-        <Row label="诊断包" desc="含版本提交号、OS、配置自检、Hub 与飞书状态、状态流转与脱敏日志尾部，不含凭据与代码。">
-          <button className="btn small" disabled={diagBusy} onClick={exportDiagnosticFile}>导出脱敏诊断包</button>
-        </Row>
         <Row label="数据目录">
           <code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code>
           <button className="btn small" onClick={onOpenStorage}>更改/迁移…</button>

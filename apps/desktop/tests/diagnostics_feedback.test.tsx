@@ -14,6 +14,7 @@ import {
 } from "../src/diagnostics";
 import { FeedbackDialog } from "../src/components/FeedbackDialog";
 import { ErrorBoundary } from "../src/components/ErrorBoundary";
+import { About } from "../src/pages/SettingsPage";
 
 const { mockApi, mockState, mockToast, mockToastError } = vi.hoisted(() => {
   const state: any = {
@@ -91,6 +92,7 @@ const { mockApi, mockState, mockToast, mockToastError } = vi.hoisted(() => {
     mockToastError: vi.fn(),
     mockApi: {
       appInfo: vi.fn(),
+      updateConfig: vi.fn(),
       pilotEnvCheck: vi.fn(),
       collectDiagnosticsSnapshot: vi.fn(),
       diagnosticsRecordClientEvent: vi.fn().mockResolvedValue(undefined),
@@ -100,6 +102,12 @@ const { mockApi, mockState, mockToast, mockToastError } = vi.hoisted(() => {
   };
 });
 
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(() => Promise.resolve(() => {})),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
+}));
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(() => Promise.resolve()),
   openPath: vi.fn(() => Promise.resolve()),
@@ -112,6 +120,11 @@ vi.mock("../src/store", () => ({
   useStore: (sel: (s: any) => any) => sel(mockState),
   getState: () => mockState,
   activeSpaceOf: (s: any) => s.spaces.find((x: any) => x.id === s.activeSpaceId) ?? s.spaces[0],
+  actions: {
+    go: vi.fn(),
+    checkUpdate: vi.fn(() => Promise.resolve(null)),
+    installUpdate: vi.fn(() => Promise.resolve()),
+  },
   toast: mockToast,
   toastError: mockToastError,
 }));
@@ -332,6 +345,15 @@ beforeEach(() => {
     data_dir: "D:\\DevPulseData",
     os: "windows",
     arch: "x86_64",
+  });
+  mockApi.updateConfig.mockResolvedValue({
+    repo: "Timonx-xx/devpulse",
+    default_repo: "Timonx-xx/devpulse",
+    include_prerelease: false,
+    auto_check: true,
+    check_interval_hours: 6,
+    dismissed_tag: null,
+    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
   });
   mockApi.pilotEnvCheck.mockResolvedValue(sampleEnv);
   mockApi.collectDiagnosticsSnapshot.mockResolvedValue(sampleSnapshot);
@@ -561,4 +583,43 @@ test("ErrorBoundary 崩溃兜底页使用脱敏 Markdown 复制并通过 Tauri o
   const issueUrl = String(vi.mocked(openUrl).mock.calls[0][0]);
   expect(issueUrl).toContain("https://github.com/Timonx-xx/devpulse/issues/new?");
   expect(decodeURIComponent(issueUrl)).not.toContain("alice");
+});
+
+test("关于页反馈与诊断区采用分行响应式布局并合并重复的诊断包导出入口", async () => {
+  await act(async () => {
+    root.render(<About onOpenStorage={vi.fn()} />);
+  });
+
+  // 1. 反馈与诊断操作行使用 stack 分行布局，按钮包裹在可换行的 .about-diag-actions 容器中
+  const diagRow = [...container.querySelectorAll(".fr")].find((el) =>
+    el.textContent?.includes("遇到问题或建议"),
+  );
+  expect(diagRow).toBeTruthy();
+  expect(diagRow!.classList.contains("stack")).toBe(true);
+  const actionWrap = diagRow!.querySelector(".about-diag-actions");
+  expect(actionWrap).toBeTruthy();
+  expect(actionWrap!.querySelectorAll("button")).toHaveLength(4);
+
+  // 2. 整个关于页仅保留一处诊断包导出入口，本机信息卡片不再出现重复的「诊断包」行
+  const exportButtons = [...container.querySelectorAll("button")].filter((b) =>
+    b.textContent?.includes("诊断包"),
+  );
+  expect(exportButtons).toHaveLength(1);
+  expect(exportButtons[0].textContent).toContain("导出脱敏诊断包");
+
+  const localInfoGroup = [...container.querySelectorAll("section.fg")].find((sec) =>
+    sec.querySelector("h3")?.textContent?.trim() === "本机信息",
+  );
+  expect(localInfoGroup).toBeTruthy();
+  expect(localInfoGroup!.textContent).not.toContain("导出脱敏诊断包");
+  expect(localInfoGroup!.textContent).not.toContain("导出诊断包");
+  expect(localInfoGroup!.textContent).toContain("数据目录");
+  expect(localInfoGroup!.textContent).toContain("设备 ID");
+
+  // 3. 点击合并后的唯一导出入口正常触发诊断包导出
+  await act(async () => {
+    exportButtons[0].click();
+    await Promise.resolve();
+  });
+  expect(mockApi.exportDiagnosticsBundle).toHaveBeenCalledTimes(1);
 });

@@ -107,4 +107,11 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     expect(stylesCss).toMatch(/\.avatar i\.on\s*\{\s*background:\s*var\(--light-running\);\s*\}/);
     expect(stylesCss).toMatch(/\.dot-off\s*\{\s*background:\s*var\(--light-idle\);\s*\}/);
   });
+
+  test("设置页表单行与反馈诊断操作区具备换行防挤扁与窄屏响应式分行规则", () => {
+    expect(stylesCss).toContain(".about-diag-actions { display: flex; flex-wrap: wrap;");
+    expect(stylesCss).toContain(".fr:has(> .fr-v):not(.stack) > .fr-t");
+    expect(stylesCss).toContain("@media (max-width: 720px)");
+    expect(stylesCss).toContain(".dialog-f { display: flex; flex-wrap: wrap;");
+  });
 });
