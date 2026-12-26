@@ -1461,6 +1461,8 @@ export interface CapsuleItem {
   source_url?: string | null;
   source_meta?: CapsuleSourceMeta | null;
   claimed_at?: number | null;
+  /** 服务端计算的取消/停止权限（仅认领人/提单人/管理员为 true）；旧版 Hub 可能不返回。 */
+  can_cancel?: boolean;
   /** 类别键；旧团队中心不返回 */
   category?: string | null;
   created_at: number; updated_at: number; comments: number;

@@ -72,10 +72,23 @@ export const STATUS_LABEL: Record<string, string> = {
   stopped: "已停止",
 };
 
-function canDeletePoolCapsule(c: CapsuleItem, me: any): boolean {
+export function canDeletePoolCapsule(c: CapsuleItem, me: any): boolean {
   if (c.status !== "pool" || c.to_user) return false;
   if (!me) return false;
+  if (typeof c.can_cancel === "boolean") return c.can_cancel;
   return me.role === "admin" || c.from_user === me.id;
+}
+
+/**
+ * 已认领 / 待接收胶囊取消或停止按钮可见性判定：
+ * 严格仅认领人（to_user）、提单人（from_user 或服务端匹配的飞书提单人）或管理员（role === "admin"）可见，
+ * 其他普通成员与非管理员项目维护者隐藏按钮（服务端亦会 403 拒绝并审计）。
+ */
+export function canCancelClaimedCapsule(c: CapsuleItem, me: any): boolean {
+  if (!["open", "accepted"].includes(c.status)) return false;
+  if (!me) return false;
+  if (typeof c.can_cancel === "boolean") return c.can_cancel;
+  return me.role === "admin" || c.to_user === me.id || c.from_user === me.id;
 }
 
 function isLegacyDefaultProject(p: Pick<HubProject, "slug">): boolean {
@@ -294,6 +307,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   const [poolCount, setPoolCount] = useState<number>(0);
   const [claimingId, setClaimingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [projectFilter, setProjectFilter] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<CapsuleCategory | "">("");
@@ -513,6 +527,27 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
     }
   };
 
+  const cancelClaimedItem = async (c: CapsuleItem) => {
+    if (!spaceId || cancellingId) return;
+    const ok = await confirmDialog(
+      "取消 / 停止胶囊",
+      <p>确认取消/停止 <b>#H-{c.no}「{c.title}」</b>？关联的未完分析/执行任务将中止，飞书群卡片与多维表状态将同步更新为已取消。</p>,
+      { danger: true, okText: "确认取消/停止" },
+    );
+    if (!ok) return;
+    setCancellingId(c.id);
+    try {
+      await api.hub("POST", `/api/capsules/${c.id}/cancel`, {}, spaceId);
+      toast(`已取消/停止 #H-${c.no}`, c.title, "info");
+      await loadHub(box, projectFilter);
+    } catch (e) {
+      toastError(e, "取消/停止失败");
+      await loadHub(box, projectFilter);
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
   const recentHubProjectId = useMemo(() => {
     const isValidTarget = (id: string | null | undefined): id is string =>
       !!id && hubProjects.some((p) => p.id === id && !isLegacyDefaultProject(p));
@@ -676,6 +711,16 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                           onClick={() => deletePoolItem(c)}
                         >
                           <Icon name="trash" size={13} />{deletingId === c.id ? "删除中…" : "删除"}
+                        </button>
+                      )}
+                      {canCancelClaimedCapsule(c, activeTeam?.user) && (
+                        <button
+                          type="button"
+                          className="btn small danger"
+                          disabled={cancellingId === c.id}
+                          onClick={() => cancelClaimedItem(c)}
+                        >
+                          <Icon name="stop" size={12} />{cancellingId === c.id ? "取消中…" : "取消 / 停止"}
                         </button>
                       )}
                       {box === "inbox" && ["open", "accepted"].includes(c.status) && c.context && (
@@ -2179,11 +2224,12 @@ function LocalCapsuleView({
   );
 }
 
-function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: string | null; me: any; onClose: () => void }) {
+export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: string | null; me: any; onClose: () => void }) {
   const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
   const [reply, setReply] = useState("");
   const [claiming, setClaiming] = useState(false);
   const [releasing, setReleasing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [distilling, setDistilling] = useState(false);
   const [manualProjectId, setManualProjectId] = useState<string>("");
@@ -2309,6 +2355,27 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
       load();
     } finally {
       setReleasing(false);
+    }
+  };
+
+  const cancelHere = async () => {
+    if (!spaceId || cancelling) return;
+    const ok = await confirmDialog(
+      "取消 / 停止胶囊",
+      <p>确认取消/停止 <b>#H-{c.no}「{c.title}」</b>？关联的未完分析/执行任务将中止，飞书群卡片与多维表状态将同步更新为已取消。</p>,
+      { danger: true, okText: "确认取消/停止" },
+    );
+    if (!ok) return;
+    setCancelling(true);
+    try {
+      await api.hub("POST", `/api/capsules/${id}/cancel`, {}, spaceId);
+      toast(`已取消/停止 #H-${c.no}`, c.title, "info");
+      load();
+    } catch (e) {
+      toastError(e, "取消/停止失败");
+      load();
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -2457,8 +2524,13 @@ function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: str
         )}
         {isReceiver && c.status === "accepted" && <button className="btn primary small" onClick={() => setStatus("done")}>标记完成</button>}
         {c.project_id && ["open", "accepted"].includes(c.status) && (isReceiver || me?.role === "admin") && (
-          <button className="btn small" disabled={releasing} onClick={releaseHere}>
+          <button className="btn small" disabled={releasing || cancelling} onClick={releaseHere}>
             {releasing ? "释放中…" : "释放回待认领池"}
+          </button>
+        )}
+        {canCancelClaimedCapsule(c, me) && (
+          <button className="btn small danger" disabled={cancelling || releasing} onClick={cancelHere}>
+            <Icon name="stop" size={12} />{cancelling ? "取消中…" : "取消 / 停止"}
           </button>
         )}
         {c.project_id && ["accepted", "done"].includes(c.status) && (

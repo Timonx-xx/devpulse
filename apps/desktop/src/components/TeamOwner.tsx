@@ -141,6 +141,12 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
     "migration.imported": `导入整站迁移包并完成校验（${d.bundle_id ?? ""}）`,
     "migration.completed": `完成迁移并封存旧团队中心${d.target_hub_url ? `（新地址：${d.target_hub_url}）` : ""}`,
     "migration.rollback": "回滚解冻旧团队中心并恢复服务",
+    "capsule.cancel": `取消/停止协作胶囊${d.no ? ` #H-${d.no}` : ""}${d.role_label ? `（身份：${d.role_label}）` : ""}${why}`,
+    "capsule.cancel_denied": `越权尝试取消/停止协作胶囊${d.no ? ` #H-${d.no}` : ""}，已被服务端拒绝${why}`,
+    "capsule.release": `将协作胶囊${d.no ? ` #H-${d.no}` : ""} 释放回待认领池`,
+    "capsule.release_denied": `越权尝试释放协作胶囊${d.no ? ` #H-${d.no}` : ""}，已被服务端拒绝`,
+    "capsule.delete": `删除待认领胶囊${d.no ? ` #H-${d.no}` : ""}`,
+    "capsule.delete_denied": `越权尝试删除待认领胶囊${d.no ? ` #H-${d.no}` : ""}，已被服务端拒绝`,
   };
   return map[action] ?? action;
 }
