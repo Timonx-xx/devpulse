@@ -723,6 +723,7 @@ export function NewTaskPage({
   const handlePilotAction = async (kind: PilotActionKind) => {
     switch (kind) {
       case "recheck":
+      case "repair_codex_config":
         await recheckPilot();
         break;
       case "open_agents":
@@ -946,15 +947,26 @@ export function NewTaskPage({
           </div>
         )}
         {!showPilotChecklist && agentHint && !otherMissing && !manualProbe.state.running && !manualProbe.state.result && (
-          <div className={"banner " + (probeState === "unavailable" ? "info" : "warn")}>
-            <Icon name="alert" />
-            <span className="banner-t" title={agentHint.raw}>{agentHint.title}{!agentHint.command && `。${agentHint.summary}`}</span>
-            {agentHint.command && <AgentSetup agentId={agentId} action={agentHint.category === "agent_missing" ? "install" : "login"} hint={agentHint.command} onRefresh={() => void recheckPilot(false)} />}
-            <button className="btn small" disabled={manualRechecking} onClick={() => void recheckPilot(false)}>
-              {manualRechecking ? <><span className="spin" />检测中…</> : "重新检测"}
-            </button>
-            <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine", agentId })}>管理 Agent</button>
-          </div>
+          agentHint.category === "codex_config_corrupt" ? (
+            <HumanErrorCard
+              agentId={agentId}
+              agentName={activeName}
+              hint={agentHint}
+              stage="agent"
+              onAction={handlePilotAction}
+              onProbeResult={applyProbeOutcome}
+            />
+          ) : (
+            <div className={"banner " + (probeState === "unavailable" ? "info" : "warn")}>
+              <Icon name="alert" />
+              <span className="banner-t" title={agentHint.raw}>{agentHint.title}{!agentHint.command && `。${agentHint.summary}`}</span>
+              {agentHint.command && <AgentSetup agentId={agentId} action={agentHint.category === "agent_missing" ? "install" : "login"} hint={agentHint.command} onRefresh={() => void recheckPilot(false)} />}
+              <button className="btn small" disabled={manualRechecking} onClick={() => void recheckPilot(false)}>
+                {manualRechecking ? <><span className="spin" />检测中…</> : "重新检测"}
+              </button>
+              <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine", agentId })}>管理 Agent</button>
+            </div>
+          )
         )}
         {!showPilotChecklist && otherMissing && (
           <div className="banner warn">

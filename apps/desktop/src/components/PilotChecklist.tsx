@@ -1,8 +1,8 @@
 import { AgentSetup } from "./AgentSetup";
 import { AgentProbePanel, useStagedAgentProbe } from "./AgentProbeView";
+import { CodexConfigFixer } from "./CodexConfigFixer";
 import { useState } from "react";
-import { openPath } from "@tauri-apps/plugin-opener";
-import { api, errText, type AgentProbe } from "../api";
+import { type AgentProbe } from "../api";
 import {
   type FeedbackContext,
   type HumanErrorHint,
@@ -10,7 +10,7 @@ import {
   type PilotFunnelState,
   type PilotStage,
 } from "../pilot";
-import { toast, toastError } from "../store";
+import { toast } from "../store";
 import { openFeedbackDialog } from "./FeedbackDialog";
 import { Icon } from "./Icon";
 
@@ -39,8 +39,6 @@ export function HumanErrorCard({
 }) {
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
-  const [repairing, setRepairing] = useState(false);
-  const [repairedNote, setRepairedNote] = useState<string | null>(null);
   const stagedProbe = useStagedAgentProbe(agentId);
 
   const canInlineAgentProbe =
@@ -56,31 +54,6 @@ export function HumanErrorCard({
       return;
     }
     onAction?.("recheck");
-  };
-
-  const handleRepairCodexConfig = async () => {
-    if (repairing) return;
-    setRepairing(true);
-    try {
-      const res = await api.codexConfigRepair();
-      setRepairedNote(res.message);
-      toast("Codex 配置已备份并修复", res.message, "success");
-      onAction?.("repair_codex_config");
-    } catch (e) {
-      toastError(e, "自动修复失败");
-    } finally {
-      setRepairing(false);
-    }
-  };
-
-  const handleOpenCodexConfigDir = async () => {
-    try {
-      const diag = await api.codexConfigDiagnose();
-      await openPath(diag.config_dir);
-      onAction?.("open_codex_config");
-    } catch (e) {
-      toast("无法打开配置目录", errText(e), "warn");
-    }
   };
 
   const copyCommand = async () => {
@@ -151,26 +124,17 @@ export function HumanErrorCard({
           </button>
         </div>
       )}
+      {hint.action === "repair_codex_config" && (
+        <CodexConfigFixer
+          errorHint={hint.raw ?? null}
+          compact={compact}
+          onRepaired={async () => {
+            onAction?.("repair_codex_config");
+          }}
+          onOpenConfig={() => onAction?.("open_codex_config")}
+        />
+      )}
       <div className="pilot-err-acts">
-        {hint.action === "repair_codex_config" && (
-          <>
-            <button
-              type="button"
-              className="btn small primary"
-              disabled={repairing}
-              onClick={handleRepairCodexConfig}
-            >
-              {repairing ? "备份并修复中…" : "一键备份并修复 config.toml"}
-            </button>
-            <button
-              type="button"
-              className="btn small"
-              onClick={handleOpenCodexConfigDir}
-            >
-              <Icon name="folder" size={13} />打开配置目录
-            </button>
-          </>
-        )}
         {hint.action === "use_in_place" && onAction && (
           <button type="button" className="btn small primary" onClick={() => onAction("use_in_place")}>
             改用「直接改项目目录」
@@ -237,11 +201,6 @@ export function HumanErrorCard({
           onSuccessAction={onRetryDispatch}
           successActionLabel="重试本回合"
         />
-      )}
-      {repairedNote && (
-        <div className="small" style={{ color: "var(--success-text)", marginTop: 6 }}>
-          {repairedNote}
-        </div>
       )}
       {showRaw && hint.raw && <pre className="out pilot-err-raw">{hint.raw}</pre>}
     </div>

@@ -2006,7 +2006,7 @@ export function RestorePanel({
                 compact
                 onAction={(kind) => {
                   if (kind === "open_agents") actions.go({ kind: "settings", pane: "engine" });
-                  else if (kind === "recheck" || kind === "repair_codex_config") {
+                  else if (kind === "recheck") {
                     setRestoreFailure(null);
                   }
                 }}

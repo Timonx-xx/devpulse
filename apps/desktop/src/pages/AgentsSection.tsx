@@ -1,6 +1,8 @@
 import { AgentSetup } from "../components/AgentSetup";
 import { AgentProbePanel, defaultPendingStages, formatProbeMs } from "../components/AgentProbeView";
 import { AgentMark } from "../components/AgentMark";
+import { CodexConfigFixer } from "../components/CodexConfigFixer";
+import { humanizePilotError } from "../pilot";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -428,6 +430,22 @@ export function AgentsSection({
                     onRetryRelaxed={() => void probeOne(item.id, true)}
                   />
                 )}
+                {item.id === "codex" &&
+                  probingId !== item.id &&
+                  (() => {
+                    const errMsg = (pr && !pr.ok ? pr.error : null) ?? probeErrors[item.id] ?? null;
+                    if (!errMsg) return null;
+                    if (humanizePilotError(errMsg, "agent").category !== "codex_config_corrupt") return null;
+                    return (
+                      <CodexConfigFixer
+                        errorHint={errMsg}
+                        compact
+                        onRepaired={async () => {
+                          await probeOne(item.id, false);
+                        }}
+                      />
+                    );
+                  })()}
                 {isEditing && (
                   <EditAgentInline
                     item={item}

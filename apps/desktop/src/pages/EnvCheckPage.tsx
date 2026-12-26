@@ -11,6 +11,7 @@ import {
   type EnvSelfCheckReport,
 } from "../api";
 import { AgentSetup } from "../components/AgentSetup";
+import { CodexConfigFixer } from "../components/CodexConfigFixer";
 import { Group } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { reopenOnboardingWizard } from "../onboarding";
@@ -47,7 +48,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
   const [otherProbe, setOtherProbe] = useState<AgentProbe | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const [repairingCodex, setRepairingCodex] = useState(false);
+  const [codexRepairedNote, setCodexRepairedNote] = useState<string | null>(null);
 
   const [pingBusy, setPingBusy] = useState(false);
   const [pingElapsed, setPingElapsed] = useState(0);
@@ -128,8 +129,8 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
     void runAll();
   }, [activeTeam?.space_id, activeTeam?.connected]);
 
-  const runConnectivityPing = async () => {
-    if (pingBusy) return;
+  const runConnectivityPing = async (): Promise<AgentConnectivityResult | null> => {
+    if (pingBusy) return null;
     const agentId = report?.default_agent || "codex";
     setPingBusy(true);
     setPingElapsed(0);
@@ -150,9 +151,10 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
       } else {
         toast("AI 连通实测未通过", res.error ?? res.summary, "warn");
       }
+      return res;
     } catch (e) {
       const msg = errText(e);
-      setPingResult({
+      const fallback: AgentConnectivityResult = {
         ok: false,
         agent_id: agentId,
         agent_name: agentDisplayName(agentId, agents),
@@ -166,24 +168,12 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
         fix_hint: "请检查 Agent 是否已安装并登录，或重新检测环境。",
         fix_action: "open_agents",
         checked_at: Date.now(),
-      });
+      };
+      setPingResult(fallback);
+      return fallback;
     } finally {
       window.clearInterval(timer);
       setPingBusy(false);
-    }
-  };
-
-  const handleRepairCodexConfig = async () => {
-    if (repairingCodex) return;
-    setRepairingCodex(true);
-    try {
-      const res = await api.codexConfigRepair();
-      toast("Codex 配置已备份并修复", res.message, "success");
-      await runAll();
-    } catch (e) {
-      toastError(e, "自动修复 config.toml 失败");
-    } finally {
-      setRepairingCodex(false);
     }
   };
 
@@ -502,11 +492,6 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
                   {pingResult.error && <div className="small bad">原因：{pingResult.error}</div>}
                   {pingResult.fix_hint && <div className="small"><b>修复指引：</b>{pingResult.fix_hint}</div>}
                   <div className="ec-fix-acts">
-                    {pingResult.fix_action === "repair_codex_config" && (
-                      <button type="button" className="btn small primary" disabled={repairingCodex} onClick={handleRepairCodexConfig}>
-                        {repairingCodex ? "修复中…" : "一键备份并修复 config.toml"}
-                      </button>
-                    )}
                     {(pingResult.fix_action === "install" || pingResult.fix_action === "login") && (
                       <AgentSetup
                         agentId={pingResult.agent_id}
@@ -518,7 +503,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
                         onRefresh={runAll}
                       />
                     )}
-                    <button type="button" className="btn small" onClick={runConnectivityPing}>重试 5 秒实测</button>
+                    <button type="button" className="btn small" onClick={() => void runConnectivityPing()}>重试 5 秒实测</button>
                     <button type="button" className="btn small" onClick={() => goPane("engine")}>检查 Agent 与模型设置</button>
                   </div>
                 </div>
@@ -526,28 +511,27 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
             </div>
           )}
 
-          {defaultAgentId === "codex" &&
+          {codexRepairedNote && (
+            <div className="small ok" data-testid="ec-codex-repaired-note">
+              <Icon name="checkCircle" size={12} /> {codexRepairedNote}
+            </div>
+          )}
+
+          {((defaultAgentId === "codex" &&
             report?.codex_config &&
             report.codex_config.status !== "ok" &&
-            report.codex_config.status !== "missing" && (
-              <div className="ec-fix-box">
-                <div className="small bad">检测到 Codex 配置文件异常：{report.codex_config.summary}</div>
-                <div className="ec-fix-acts">
-                  {report.codex_config.can_auto_repair && (
-                    <button type="button" className="btn small primary" disabled={repairingCodex} onClick={handleRepairCodexConfig}>
-                      {repairingCodex ? "备份并修复中…" : "一键备份并修复 config.toml"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn small"
-                    onClick={() => openPath(report.codex_config!.config_dir).catch((e) => toastError(e, "打开目录失败"))}
-                  >
-                    <Icon name="folder" size={12} />打开配置目录
-                  </button>
-                </div>
-              </div>
-            )}
+            report.codex_config.status !== "missing") ||
+            (pingResult && !pingResult.ok && pingResult.fix_action === "repair_codex_config")) && (
+            <CodexConfigFixer
+              initialDiagnosis={report?.codex_config ?? null}
+              errorHint={pingResult && !pingResult.ok ? pingResult.error : null}
+              onRunConnectivityTest={runConnectivityPing}
+              onRepaired={async (res) => {
+                setCodexRepairedNote(res.message);
+                await runAll();
+              }}
+            />
+          )}
         </div>
       </Group>
 
