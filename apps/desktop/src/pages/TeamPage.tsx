@@ -7,7 +7,12 @@ import {
   onHubEvent,
   timeAgo,
   type FeishuDocKind,
+  type FeishuGroupSemantic,
+  type FeishuMissingOptionPolicy,
   type HubFeishuBinding,
+  type HubFeishuBindingFieldsResp,
+  type HubFeishuGroupDetection,
+  type HubFeishuIntakeConfig,
   type HubProbeResult,
   type HubProject,
   type HubProjectEnv,
@@ -2471,7 +2476,85 @@ function ProjectMembersDialog({
   );
 }
 
-function ProjectFeishuBindingsDialog({
+interface IntakeMappingDraft {
+  defaultGroup: string;
+  onMissingOption: FeishuMissingOptionPolicy;
+  groupSemantic: FeishuGroupSemantic;
+  statusInitial: string;
+  statusInProgress: string;
+  statusDone: string;
+  statusCancelled: string;
+  versionField: string;
+  priorityField: string;
+  assigneeField: string;
+}
+
+function emptyIntakeDraft(): IntakeMappingDraft {
+  return {
+    defaultGroup: "",
+    onMissingOption: "fallback_empty",
+    groupSemantic: "auto",
+    statusInitial: "",
+    statusInProgress: "",
+    statusDone: "",
+    statusCancelled: "",
+    versionField: "",
+    priorityField: "",
+    assigneeField: "",
+  };
+}
+
+function draftFromIntakeConfig(cfg?: HubFeishuIntakeConfig | null): IntakeMappingDraft {
+  const gs = cfg?.group_semantic;
+  const groupSemantic: FeishuGroupSemantic =
+    gs === "version" || gs === "status" || gs === "custom" ? gs : "auto";
+  return {
+    defaultGroup: cfg?.default_group ?? "",
+    onMissingOption: cfg?.on_missing_option === "create" ? "create" : "fallback_empty",
+    groupSemantic,
+    statusInitial: cfg?.status_mapping?.initial ?? cfg?.detected_group?.suggested_status_mapping?.initial ?? "",
+    statusInProgress:
+      cfg?.status_mapping?.in_progress ?? cfg?.detected_group?.suggested_status_mapping?.in_progress ?? "",
+    statusDone: cfg?.status_mapping?.done ?? cfg?.detected_group?.suggested_status_mapping?.done ?? "",
+    statusCancelled:
+      cfg?.status_mapping?.cancelled ?? cfg?.detected_group?.suggested_status_mapping?.cancelled ?? "",
+    versionField: cfg?.field_mapping?.version ?? "",
+    priorityField: cfg?.field_mapping?.priority ?? "",
+    assigneeField: cfg?.field_mapping?.assignee ?? "",
+  };
+}
+
+function buildIntakeConfigPayload(
+  draft: IntakeMappingDraft,
+  detectedGroup?: HubFeishuGroupDetection | null,
+): HubFeishuIntakeConfig {
+  return {
+    default_group: draft.defaultGroup.trim() || null,
+    on_missing_option: draft.onMissingOption,
+    group_semantic: draft.groupSemantic,
+    status_mapping: {
+      initial: draft.statusInitial.trim() || null,
+      in_progress: draft.statusInProgress.trim() || null,
+      done: draft.statusDone.trim() || null,
+      cancelled: draft.statusCancelled.trim() || null,
+    },
+    field_mapping: {
+      version: draft.versionField.trim() || null,
+      priority: draft.priorityField.trim() || null,
+      assignee: draft.assigneeField.trim() || null,
+    },
+    ...(detectedGroup !== undefined ? { detected_group: detectedGroup } : {}),
+  };
+}
+
+function detectedSemanticLabel(det?: HubFeishuGroupDetection | null): string {
+  if (!det) return "";
+  if (det.semantic === "version") return "自动识别：版本类";
+  if (det.semantic === "status") return "自动识别：状态类";
+  return "识别不确定（未猜测，空分组兜底）";
+}
+
+export function ProjectFeishuBindingsDialog({
   spaceId,
   project,
   canManage,
@@ -2488,6 +2571,12 @@ function ProjectFeishuBindingsDialog({
   const [title, setTitle] = useState("");
   const [intakeFormUrl, setIntakeFormUrl] = useState("");
   const [writeback, setWriteback] = useState(true);
+  const [createDraft, setCreateDraft] = useState<IntakeMappingDraft>(emptyIntakeDraft);
+  const [showCreateMapping, setShowCreateMapping] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<IntakeMappingDraft>(emptyIntakeDraft);
+  const [inspectedById, setInspectedById] = useState<Record<string, HubFeishuBindingFieldsResp>>({});
+  const [inspectingId, setInspectingId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
 
@@ -2508,7 +2597,8 @@ function ProjectFeishuBindingsDialog({
     if (!docUrl.trim() || busy) return;
     setBusy(true);
     try {
-      await api.hub(
+      const intakeConfig = buildIntakeConfigPayload(createDraft);
+      const created = (await api.hub(
         "POST",
         `/api/projects/${project.id}/feishu-bindings`,
         {
@@ -2518,16 +2608,95 @@ function ProjectFeishuBindingsDialog({
           intake_form_url: intakeFormUrl.trim() || null,
           writeback_enabled: writeback,
           poll_enabled: true,
+          intake_config: intakeConfig,
         },
         spaceId,
-      );
+      )) as { binding?: HubFeishuBinding };
       setDocUrl("");
       setTitle("");
       setIntakeFormUrl("");
-      toast("已绑定项目飞书源", "点击「立即同步」导入未指派事项", "success");
+      setCreateDraft(emptyIntakeDraft());
+      setShowCreateMapping(false);
+      const saved = created?.binding;
+      const det = saved?.intake_config?.detected_group;
+      if (det?.semantic === "status") {
+        toast("已绑定并识别为状态类分组", det.reason, "success");
+      } else if (det?.semantic === "version") {
+        toast("已绑定并识别为版本类分组", det.reason, "success");
+      } else if (det?.semantic === "uncertain" && saved) {
+        toast("已绑定，分组语义待确认", "未自动猜测；可在下方手动选择，不选将空分组兜底且不阻塞提单", "info");
+        setEditingId(saved.id);
+        setEditDraft(draftFromIntakeConfig(saved.intake_config));
+      } else {
+        toast("已绑定项目飞书源", "点击「立即同步」导入未指派事项", "success");
+      }
       await loadBindings();
     } catch (e) {
       toastError(e, "绑定飞书源失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openEditMapping = (b: HubFeishuBinding) => {
+    if (editingId === b.id) {
+      setEditingId(null);
+      return;
+    }
+    setEditingId(b.id);
+    setEditDraft(draftFromIntakeConfig(b.intake_config));
+  };
+
+  const inspectBindingFields = async (b: HubFeishuBinding, targetField?: string) => {
+    if (inspectingId) return;
+    setInspectingId(b.id);
+    try {
+      const qs = targetField?.trim() ? `?field=${encodeURIComponent(targetField.trim())}` : "";
+      const resp = (await api.hub(
+        "GET",
+        `/api/projects/${project.id}/feishu-bindings/${b.id}/fields${qs}`,
+        undefined,
+        spaceId,
+      )) as HubFeishuBindingFieldsResp;
+      setInspectedById((prev) => ({ ...prev, [b.id]: resp }));
+      const det = resp.detection;
+      if (det?.suggested_status_mapping) {
+        setEditDraft((d) => ({
+          ...d,
+          statusInitial: d.statusInitial || det.suggested_status_mapping?.initial || "",
+          statusInProgress: d.statusInProgress || det.suggested_status_mapping?.in_progress || "",
+          statusDone: d.statusDone || det.suggested_status_mapping?.done || "",
+          statusCancelled: d.statusCancelled || det.suggested_status_mapping?.cancelled || "",
+        }));
+      }
+      toast(
+        `已读取字段 · ${resp.table_name || b.title}`,
+        det ? `${detectedSemanticLabel(det)}：${det.reason}` : `共 ${resp.fields?.length ?? 0} 列`,
+        "success",
+      );
+    } catch (e) {
+      toastError(e, "读取多维表字段失败");
+    } finally {
+      setInspectingId(null);
+    }
+  };
+
+  const saveEditMapping = async (b: HubFeishuBinding) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const latestDetection = inspectedById[b.id]?.detection ?? b.intake_config?.detected_group;
+      await api.hub(
+        "PUT",
+        `/api/projects/${project.id}/feishu-bindings/${b.id}`,
+        { intake_config: buildIntakeConfigPayload(editDraft, latestDetection) },
+        spaceId,
+      );
+      toast("已保存分组与字段映射", b.title, "success");
+      setEditingId(null);
+      await loadBindings();
+    } catch (e) {
+      toastError(e, "保存分组与字段映射失败");
     } finally {
       setBusy(false);
     }
@@ -2581,6 +2750,7 @@ function ProjectFeishuBindingsDialog({
     try {
       await api.hub("DELETE", `/api/projects/${project.id}/feishu-bindings/${b.id}`, undefined, spaceId);
       toast("已解绑飞书源", b.title, "info");
+      if (editingId === b.id) setEditingId(null);
       await loadBindings();
     } catch (e) {
       toastError(e, "解绑失败");
@@ -2591,7 +2761,7 @@ function ProjectFeishuBindingsDialog({
 
   const intakeGuide = [
     `【${project.name} 非开发提单指引（无需 DevPulse 账号）】`,
-    `1. 飞书群内直接发送：@机器人 #${project.slug} 提单 <问题描述>（同时 @某研发 可直接指派，未 @ 则进入项目待认领池）`,
+    `1. 飞书群内直接发送：@机器人 #${project.slug} 提单 <问题描述>（支持带版本标记如 v1.1 自动写入分组/版本列；同时 @某研发 可直接指派，未 @ 则进入项目待认领池）`,
     ...bindings
       .filter((b) => b.intake_form_url)
       .map((b) => `2. 飞书收集表直填（${b.title}）：${b.intake_form_url}`),
@@ -2618,7 +2788,7 @@ function ProjectFeishuBindingsDialog({
       <div className="inline-advice">
         <Icon name="file" />
         <span className="banner-t">
-          按飞书负责人指派，无法匹配时转入待认领池。无需 DevPulse 账号即可在群里发送 <code>@机器人 #{project.slug} 提单 &lt;描述&gt;</code>。
+          按飞书负责人指派，无法匹配时转入待认领池。群里提单含版本标记（如 <code>v1.1</code>）将自动匹配写入表格分组/版本列，解析不确定时绝不乱填。
         </span>
       </div>
 
@@ -2664,6 +2834,76 @@ function ProjectFeishuBindingsDialog({
               />
             </label>
           </div>
+          {kind !== "doc" && (
+            <>
+              <div className="team-form-grid" style={{ marginTop: 8 }}>
+                <label className="field">
+                  <span>默认分组 / 版本（选填）</span>
+                  <input
+                    className="input"
+                    value={createDraft.defaultGroup}
+                    onChange={(e) => setCreateDraft((d) => ({ ...d, defaultGroup: e.target.value }))}
+                    placeholder="如：v1.1 或 待排期（无版本标记时使用）"
+                  />
+                </label>
+                <label className="field">
+                  <span>分组选项不存在时</span>
+                  <Select
+                    block
+                    label="分组选项不存在时"
+                    value={createDraft.onMissingOption}
+                    onChange={(v) =>
+                      setCreateDraft((d) => ({ ...d, onMissingOption: v as FeishuMissingOptionPolicy }))
+                    }
+                    options={[
+                      { value: "fallback_empty", label: "回退留空并在卡片注明（默认）" },
+                      { value: "create", label: "自动在多维表创建新选项" },
+                    ]}
+                  />
+                </label>
+              </div>
+              <div style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="link small"
+                  onClick={() => setShowCreateMapping((v) => !v)}
+                >
+                  {showCreateMapping ? "收起字段映射" : "展开字段映射（选填，留空自动探测）"}
+                </button>
+                {showCreateMapping && (
+                  <div className="team-form-grid" style={{ marginTop: 8 }}>
+                    <label className="field">
+                      <span>分组 / 版本字段名</span>
+                      <input
+                        className="input"
+                        value={createDraft.versionField}
+                        onChange={(e) => setCreateDraft((d) => ({ ...d, versionField: e.target.value }))}
+                        placeholder="留空自动探测（如：版本 / 分组 / 归属迭代）"
+                      />
+                    </label>
+                    <label className="field">
+                      <span>优先级字段名（可扩展）</span>
+                      <input
+                        className="input"
+                        value={createDraft.priorityField}
+                        onChange={(e) => setCreateDraft((d) => ({ ...d, priorityField: e.target.value }))}
+                        placeholder="留空自动探测（如：优先级）"
+                      />
+                    </label>
+                    <label className="field">
+                      <span>负责人字段名（可扩展）</span>
+                      <input
+                        className="input"
+                        value={createDraft.assigneeField}
+                        onChange={(e) => setCreateDraft((d) => ({ ...d, assigneeField: e.target.value }))}
+                        placeholder="留空自动探测（如：负责人）"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
           <div className="row-flex" style={{ marginTop: 10 }}>
             <label className="small">
               <input type="checkbox" checked={writeback} onChange={(e) => setWriteback(e.target.checked)} />{" "}
@@ -2681,42 +2921,298 @@ function ProjectFeishuBindingsDialog({
         <p className="muted small">此项目还未绑定飞书文档。</p>
       ) : (
         <div className="list">
-          {bindings.map((b) => (
-            <div key={b.id} className="team-proj-item">
-              <div className="team-proj-main">
-                <div className="team-proj-head">
-                  <Icon name="file" size={14} />
-                  <b>{b.title}</b>
-                  <span className="pill">{b.doc_type}</span>
-                  <span className="pill">{b.kind}</span>
-                  {b.writeback_enabled && <span className="pill team-st-ok">已开回写</span>}
-                </div>
-                <div className="team-proj-meta muted small">
-                  <span>{b.last_synced_at ? `上次同步：${timeAgo(b.last_synced_at)}` : "尚未同步"}</span>
-                  {b.last_error && <span className="err">{b.last_error}</span>}
-                </div>
-              </div>
-              <div className="team-proj-acts">
-                <button className="link small" onClick={() => openUrl(b.doc_url).catch(toastError)}>原文</button>
-                {b.intake_form_url && (
-                  <button className="link small" onClick={() => openUrl(b.intake_form_url!).catch(toastError)}>收集表</button>
-                )}
-                <button className="btn small" disabled={syncingId === b.id} onClick={() => syncNow(b)}>
-                  <Icon name="refresh" size={12} />{syncingId === b.id ? "同步中…" : "立即同步"}
-                </button>
-                {canManage && (
-                  <>
-                    <button className="btn small" disabled={busy} onClick={() => toggleWriteback(b)}>
-                      {b.writeback_enabled ? "关回写" : "开回写"}
+          {bindings.map((b) => {
+            const ic = b.intake_config;
+            const isBitable = b.doc_type === "bitable" || b.doc_type === "wiki";
+            const isEditing = editingId === b.id;
+            const inspected = inspectedById[b.id];
+            const detection = inspected?.detection ?? ic?.detected_group ?? null;
+            const effectiveSemantic: FeishuGroupSemantic =
+              editDraft.groupSemantic !== "auto"
+                ? editDraft.groupSemantic
+                : detection?.semantic === "status"
+                  ? "status"
+                  : detection?.semantic === "version"
+                    ? "version"
+                    : "auto";
+            const activeVersionCol =
+              editDraft.versionField.trim() || detection?.field_name || inspected?.detected?.version || "";
+            const versionOptions =
+              inspected?.fields?.find((f) => f.field_name === activeVersionCol)?.options.map((o) => o.name) ??
+              detection?.options ??
+              [];
+            const savedSemantic = ic?.group_semantic ?? "auto";
+            const needsConfirm =
+              savedSemantic === "auto" && detection?.semantic === "uncertain";
+
+            return (
+              <div key={b.id} className="team-proj-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                <div className="row-flex" style={{ gap: 10, alignItems: "center" }}>
+                  <div className="team-proj-main">
+                    <div className="team-proj-head">
+                      <Icon name="file" size={14} />
+                      <b>{b.title}</b>
+                      <span className="pill">{b.doc_type}</span>
+                      <span className="pill">{b.kind}</span>
+                      {b.writeback_enabled && <span className="pill team-st-ok">已开回写</span>}
+                      {savedSemantic === "status" && (
+                        <span className="pill team-st-ok">
+                          分组：状态类{ic?.status_mapping?.initial ? `（初始 ${ic.status_mapping.initial}）` : ""}
+                        </span>
+                      )}
+                      {savedSemantic === "version" && <span className="pill team-st-ok">分组：版本类</span>}
+                      {savedSemantic === "custom" && <span className="pill">分组：自定义</span>}
+                      {needsConfirm && (
+                        <span className="pill" style={{ color: "var(--warn, #d97706)" }}>
+                          分组语义待确认（空分组兜底）
+                        </span>
+                      )}
+                      {ic?.default_group && savedSemantic !== "status" && (
+                        <span className="pill">默认分组：{ic.default_group}</span>
+                      )}
+                      {ic?.on_missing_option === "create" && <span className="pill">缺失选项自动创建</span>}
+                      {ic?.field_mapping?.version && <span className="pill">分组列：{ic.field_mapping.version}</span>}
+                    </div>
+                    <div className="team-proj-meta muted small">
+                      <span>{b.last_synced_at ? `上次同步：${timeAgo(b.last_synced_at)}` : "尚未同步"}</span>
+                      {detection && (
+                        <span>
+                          {detectedSemanticLabel(detection)}
+                          {detection.field_name ? ` · 列「${detection.field_name}」` : ""}
+                        </span>
+                      )}
+                      {b.last_error && <span className="err">{b.last_error}</span>}
+                    </div>
+                  </div>
+                  <div className="team-proj-acts">
+                    <button className="link small" onClick={() => openUrl(b.doc_url).catch(toastError)}>原文</button>
+                    {b.intake_form_url && (
+                      <button className="link small" onClick={() => openUrl(b.intake_form_url!).catch(toastError)}>收集表</button>
+                    )}
+                    <button className="btn small" disabled={syncingId === b.id} onClick={() => syncNow(b)}>
+                      <Icon name="refresh" size={12} />{syncingId === b.id ? "同步中…" : "立即同步"}
                     </button>
-                    <button className="link small danger" disabled={busy} onClick={() => removeBinding(b)}>
-                      解绑
-                    </button>
-                  </>
+                    {canManage && isBitable && (
+                      <button className="btn small" disabled={busy} onClick={() => openEditMapping(b)}>
+                        {isEditing ? "收起映射" : "配置映射"}
+                      </button>
+                    )}
+                    {canManage && (
+                      <>
+                        <button className="btn small" disabled={busy} onClick={() => toggleWriteback(b)}>
+                          {b.writeback_enabled ? "关回写" : "开回写"}
+                        </button>
+                        <button className="link small danger" disabled={busy} onClick={() => removeBinding(b)}>
+                          解绑
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {isEditing && canManage && (
+                  <div className="card" style={{ padding: 10 }}>
+                    <div className="row-flex" style={{ marginBottom: 8 }}>
+                      <b className="small">提单分组语义与字段映射（绑定自动识别，可随时修改）</b>
+                      <div className="spacer" />
+                      <button
+                        type="button"
+                        className="btn small"
+                        disabled={inspectingId === b.id}
+                        onClick={() => inspectBindingFields(b, editDraft.versionField)}
+                      >
+                        <Icon name="refresh" size={12} />
+                        {inspectingId === b.id ? "读取中…" : "读取表格字段"}
+                      </button>
+                    </div>
+                    {detection && (
+                      <div
+                        className="inline-advice"
+                        style={{ marginBottom: 8, padding: "6px 10px" }}
+                      >
+                        <span className="banner-t small">
+                          <b>{detectedSemanticLabel(detection)}</b>
+                          {detection.field_name ? `（字段：${detection.field_name}）` : ""}：{detection.reason}
+                          {detection.semantic === "uncertain" && editDraft.groupSemantic === "auto"
+                            ? " 未手动选择时将以空分组兜底，绝不阻塞提单。"
+                            : ""}
+                        </span>
+                      </div>
+                    )}
+                    {inspected && (
+                      <div className="muted small" style={{ marginBottom: 8 }}>
+                        已读取子表「{inspected.table_name}」共 {inspected.fields.length} 列（点击列名填入分组字段）：
+                        <div className="row-flex" style={{ flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                          {inspected.fields.map((f) => (
+                            <button
+                              key={f.field_id || f.field_name}
+                              type="button"
+                              className="pill"
+                              title="点击设为分组/版本字段并识别选项语义"
+                              onClick={() => {
+                                setEditDraft((d) => ({ ...d, versionField: f.field_name }));
+                                inspectBindingFields(b, f.field_name);
+                              }}
+                            >
+                              {f.field_name}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <div className="team-form-grid">
+                      <label className="field">
+                        <span>分组选项语义</span>
+                        <Select
+                          block
+                          label="分组选项语义"
+                          value={editDraft.groupSemantic}
+                          onChange={(v) => setEditDraft((d) => ({ ...d, groupSemantic: v as FeishuGroupSemantic }))}
+                          options={[
+                            { value: "auto", label: "自动识别（不确定时留空兜底，不猜测）" },
+                            { value: "version", label: "版本类（解析提单文本版本标记如 v1.1）" },
+                            { value: "status", label: "状态类（提单写初始状态，流转同步更新）" },
+                            { value: "custom", label: "自定义分组（按默认分组或显式「分组:」标签）" },
+                          ]}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>分组 / 版本字段名（留空自动探测）</span>
+                        <input
+                          className="input"
+                          value={editDraft.versionField}
+                          onChange={(e) => setEditDraft((d) => ({ ...d, versionField: e.target.value }))}
+                          placeholder="如：分组 / 版本 / 归属迭代"
+                        />
+                      </label>
+                    </div>
+
+                    {effectiveSemantic === "status" ? (
+                      <div style={{ marginTop: 8 }}>
+                        <div className="muted small" style={{ marginBottom: 4 }}>
+                          状态类分组流转映射（提单写初始状态；认领、释放、完成、取消时自动同步更新，留空阶段不改动）：
+                        </div>
+                        {versionOptions.length > 0 && (
+                          <div className="muted small" style={{ marginBottom: 6 }}>
+                            表格已有选项：{versionOptions.join(" / ")}
+                          </div>
+                        )}
+                        <div className="team-form-grid">
+                          <label className="field">
+                            <span>提单初始 / 释放回池</span>
+                            <input
+                              className="input"
+                              value={editDraft.statusInitial}
+                              onChange={(e) => setEditDraft((d) => ({ ...d, statusInitial: e.target.value }))}
+                              placeholder="如：待实现 / 待处理"
+                            />
+                          </label>
+                          <label className="field">
+                            <span>认领 / 处理中（无此选项可留空）</span>
+                            <input
+                              className="input"
+                              value={editDraft.statusInProgress}
+                              onChange={(e) => setEditDraft((d) => ({ ...d, statusInProgress: e.target.value }))}
+                              placeholder="如：进行中 / 开发中"
+                            />
+                          </label>
+                          <label className="field">
+                            <span>完成 / 待验收</span>
+                            <input
+                              className="input"
+                              value={editDraft.statusDone}
+                              onChange={(e) => setEditDraft((d) => ({ ...d, statusDone: e.target.value }))}
+                              placeholder="如：已实现 / 待验收"
+                            />
+                          </label>
+                          <label className="field">
+                            <span>取消 / 作废（无此选项可留空）</span>
+                            <input
+                              className="input"
+                              value={editDraft.statusCancelled}
+                              onChange={(e) => setEditDraft((d) => ({ ...d, statusCancelled: e.target.value }))}
+                              placeholder="如：已取消 / 作废"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="team-form-grid" style={{ marginTop: 8 }}>
+                        <label className="field">
+                          <span>默认分组 / 版本（选填）</span>
+                          <input
+                            className="input"
+                            value={editDraft.defaultGroup}
+                            onChange={(e) => setEditDraft((d) => ({ ...d, defaultGroup: e.target.value }))}
+                            placeholder="如：v1.1 或 待排期（无版本标记时使用）"
+                          />
+                          {versionOptions.length > 0 && (
+                            <div className="row-flex" style={{ flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                              {versionOptions.slice(0, 12).map((opt) => (
+                                <button
+                                  key={opt}
+                                  type="button"
+                                  className="pill"
+                                  title="点击设为默认分组"
+                                  onClick={() => setEditDraft((d) => ({ ...d, defaultGroup: opt }))}
+                                >
+                                  {opt}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </label>
+                        <label className="field">
+                          <span>选项不存在时处理</span>
+                          <Select
+                            block
+                            label="选项不存在时处理"
+                            value={editDraft.onMissingOption}
+                            onChange={(v) =>
+                              setEditDraft((d) => ({ ...d, onMissingOption: v as FeishuMissingOptionPolicy }))
+                            }
+                            options={[
+                              { value: "fallback_empty", label: "回退留空并在卡片注明（默认）" },
+                              { value: "create", label: "自动在多维表创建新选项" },
+                            ]}
+                          />
+                        </label>
+                      </div>
+                    )}
+
+                    <div className="team-form-grid" style={{ marginTop: 8 }}>
+                      <label className="field">
+                        <span>优先级字段名（选填，可扩展）</span>
+                        <input
+                          className="input"
+                          value={editDraft.priorityField}
+                          onChange={(e) => setEditDraft((d) => ({ ...d, priorityField: e.target.value }))}
+                          placeholder="留空自动探测（如：优先级）"
+                        />
+                      </label>
+                      <label className="field">
+                        <span>负责人字段名（选填，可扩展）</span>
+                        <input
+                          className="input"
+                          value={editDraft.assigneeField}
+                          onChange={(e) => setEditDraft((d) => ({ ...d, assigneeField: e.target.value }))}
+                          placeholder="留空自动探测（如：负责人）"
+                        />
+                      </label>
+                    </div>
+                    <div className="row-flex" style={{ marginTop: 10 }}>
+                      <span className="muted small">识别不确定或版本冲突时绝不乱填，以空分组兜底且不阻塞提单。</span>
+                      <div className="spacer" />
+                      <button type="button" className="btn small" onClick={() => setEditingId(null)}>取消</button>
+                      <button type="button" className="btn primary small" disabled={busy} onClick={() => saveEditMapping(b)}>
+                        保存映射
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </Dialog>

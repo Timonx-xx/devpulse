@@ -1466,6 +1466,59 @@ export interface CapsuleItem {
   created_at: number; updated_at: number; comments: number;
   context?: CapsuleContext | null;
 }
+export type FeishuMissingOptionPolicy = "fallback_empty" | "create";
+export type FeishuGroupSemantic = "auto" | "version" | "status" | "custom";
+export type FeishuDetectedGroupSemantic = "version" | "status" | "uncertain";
+export interface HubFeishuGroupStatusMapping {
+  initial?: string | null;
+  in_progress?: string | null;
+  done?: string | null;
+  cancelled?: string | null;
+}
+export interface HubFeishuGroupDetection {
+  field_name?: string | null;
+  field_type?: number | null;
+  options: string[];
+  semantic: FeishuDetectedGroupSemantic;
+  reason: string;
+  suggested_status_mapping?: HubFeishuGroupStatusMapping;
+  candidate_fields?: string[];
+}
+export interface HubFeishuIntakeFieldMapping {
+  version?: string | null;
+  priority?: string | null;
+  assignee?: string | null;
+}
+export interface HubFeishuIntakeConfig {
+  default_group?: string | null;
+  on_missing_option?: FeishuMissingOptionPolicy;
+  group_semantic?: FeishuGroupSemantic;
+  status_mapping?: HubFeishuGroupStatusMapping;
+  field_mapping?: HubFeishuIntakeFieldMapping;
+  detected_group?: HubFeishuGroupDetection | null;
+}
+export interface HubFeishuBitableSelectOption {
+  id?: string | null;
+  name: string;
+  color?: number | null;
+}
+export interface HubFeishuBitableFieldMeta {
+  field_id: string;
+  field_name: string;
+  field_type: number;
+  options: HubFeishuBitableSelectOption[];
+}
+export interface HubFeishuBindingFieldsResp {
+  table_id: string;
+  table_name: string;
+  fields: HubFeishuBitableFieldMeta[];
+  detected: {
+    version?: string | null;
+    priority?: string | null;
+    assignee?: string | null;
+  };
+  detection?: HubFeishuGroupDetection | null;
+}
 export interface HubFeishuBinding {
   id: string;
   project_id: string;
@@ -1484,6 +1537,7 @@ export interface HubFeishuBinding {
   created_by: string;
   created_at: number;
   updated_at: number;
+  intake_config?: HubFeishuIntakeConfig;
 }
 export type RestoreBaselineChoice = "strict" | "remote_branch" | "current_head";
 export interface RestorePlan {
