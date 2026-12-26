@@ -625,10 +625,11 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
         {box !== "local" && connected && (
           <>
             {hubProjects.length > 0 && (
-              <div className="team-chips" style={{ marginBottom: 12 }}>
+              <div className="team-chips" role="group" aria-label="按项目筛选" style={{ marginBottom: 12 }}>
                 <button
                   type="button"
                   className={"team-chip" + (projectFilter === "" ? " on" : "")}
+                  aria-pressed={projectFilter === ""}
                   onClick={() => setProjectFilter("")}
                 >
                   全部项目
@@ -638,6 +639,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                     key={p.id}
                     type="button"
                     className={"team-chip" + (projectFilter === p.id ? " on" : "")}
+                    aria-pressed={projectFilter === p.id}
                     onClick={() => setProjectFilter(p.id)}
                   >
                     {p.name}

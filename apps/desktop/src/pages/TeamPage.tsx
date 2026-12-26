@@ -1904,7 +1904,7 @@ function TeamHome({
                     <div className="team-inv-row">
                       <span className="team-inv-lbl">预授权项目</span>
                       <div className="team-inv-ctrl">
-                        <div className="team-chips">
+                        <div className="team-chips" role="group" aria-label="预授权项目">
                           {hubProjects.map((p) => {
                             const on = inviteProjectIds.includes(p.id);
                             return (
@@ -1912,6 +1912,7 @@ function TeamHome({
                                 key={p.id}
                                 type="button"
                                 className={"team-chip" + (on ? " on" : "")}
+                                aria-pressed={on}
                                 onClick={() => toggleInviteProject(p.id)}
                               >
                                 {on ? "✓ " : ""}{p.name}
@@ -1926,9 +1927,9 @@ function TeamHome({
                   <div className="team-inv-row">
                     <span className="team-inv-lbl">最多可用次数</span>
                     <div className="team-inv-ctrl">
-                      <div className="team-chips">
+                      <div className="team-chips" role="group" aria-label="最多可用次数">
                         {MAX_USES_PRESETS.map((n) => (
-                          <button key={n} type="button" className={"team-chip" + (parsedMaxUses === n ? " on" : "")} onClick={() => setMaxUsesText(String(n))}>
+                          <button key={n} type="button" className={"team-chip" + (parsedMaxUses === n ? " on" : "")} aria-pressed={parsedMaxUses === n} onClick={() => setMaxUsesText(String(n))}>
                             {n === 1 ? "1 次（单人）" : `${n} 次`}
                           </button>
                         ))}
@@ -1955,9 +1956,9 @@ function TeamHome({
                   <div className="team-inv-row">
                     <span className="team-inv-lbl">有效期</span>
                     <div className="team-inv-ctrl">
-                      <div className="team-chips">
+                      <div className="team-chips" role="group" aria-label="有效期">
                         {TTL_PRESETS.map((p) => (
-                          <button key={p.hours} type="button" className={"team-chip" + (ttlHours === p.hours ? " on" : "")} onClick={() => setTtlHours(p.hours)}>
+                          <button key={p.hours} type="button" className={"team-chip" + (ttlHours === p.hours ? " on" : "")} aria-pressed={ttlHours === p.hours} onClick={() => setTtlHours(p.hours)}>
                             {p.label}
                           </button>
                         ))}
@@ -2003,14 +2004,14 @@ function TeamHome({
               </section>
 
               <div className="team-bar">
-                <div className="team-chips">
-                  <button type="button" className={"team-chip" + (inviteFilter === "all" ? " on" : "")} onClick={() => setInviteFilter("all")}>
+                <div className="team-chips" role="group" aria-label="按邀请码状态筛选">
+                  <button type="button" className={"team-chip" + (inviteFilter === "all" ? " on" : "")} aria-pressed={inviteFilter === "all"} onClick={() => setInviteFilter("all")}>
                     全部 <em>{inviteView.items.length}</em>
                   </button>
-                  <button type="button" className={"team-chip" + (inviteFilter === "active" ? " on" : "")} onClick={() => setInviteFilter("active")}>
+                  <button type="button" className={"team-chip" + (inviteFilter === "active" ? " on" : "")} aria-pressed={inviteFilter === "active"} onClick={() => setInviteFilter("active")}>
                     有效中 <em>{inviteView.active}</em>
                   </button>
-                  <button type="button" className={"team-chip" + (inviteFilter === "inactive" ? " on" : "")} onClick={() => setInviteFilter("inactive")}>
+                  <button type="button" className={"team-chip" + (inviteFilter === "inactive" ? " on" : "")} aria-pressed={inviteFilter === "inactive"} onClick={() => setInviteFilter("inactive")}>
                     已失效 <em>{inviteView.inactive}</em>
                   </button>
                 </div>
@@ -2109,10 +2110,11 @@ function TeamHome({
           {tab === "activity" && (
             <>
               <div className="team-bar">
-                <div className="team-chips">
+                <div className="team-chips" role="group" aria-label="按项目筛选协作动态">
                   <button
                     type="button"
                     className={"team-chip" + (activityProjectFilter === "" ? " on" : "")}
+                    aria-pressed={activityProjectFilter === ""}
                     onClick={() => setActivityProjectFilter("")}
                   >
                     全部授权项目
@@ -2124,6 +2126,7 @@ function TeamHome({
                         key={p.id}
                         type="button"
                         className={"team-chip" + (activityProjectFilter === p.id ? " on" : "")}
+                        aria-pressed={activityProjectFilter === p.id}
                         onClick={() => setActivityProjectFilter(p.id)}
                       >
                         {p.name}

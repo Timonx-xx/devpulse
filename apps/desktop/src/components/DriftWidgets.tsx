@@ -927,6 +927,7 @@ export function TaskRequirementBar({
                     key={r.id}
                     type="button"
                     className={"drift-hist-tab" + (r.id === activeReport.id ? " on" : "")}
+                    aria-pressed={r.id === activeReport.id}
                     onClick={() => setSelectedReportId(r.id)}
                   >
                     <span className={`dot-mini ${vm.cls}`} />

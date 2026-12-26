@@ -621,7 +621,9 @@ export function ProjectHistoryPanel({
               {tags.slice(0, 16).map((t) => (
                 <button
                   key={t.name}
+                  type="button"
                   className={"hist-tag-pill" + (queryInput === t.name ? " on" : "")}
+                  aria-pressed={queryInput === t.name}
                   title={`${t.name} · ${fmtDate(t.committed_at)} · ${t.short}\n${t.subject}`}
                   onClick={() => setQueryInput((cur) => (cur === t.name ? "" : t.name))}
                 >

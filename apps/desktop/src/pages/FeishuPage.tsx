@@ -528,9 +528,11 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
           <div className="feishu-main">
             {/* 顶部视图定位 + 多子表快捷切换/聚合条 */}
             {activeBinding && activeSubTabs.length > 1 && (
-              <div className="feishu-subbar">
+              <div className="feishu-subbar" role="group" aria-label="子表筛选">
                 <button
+                  type="button"
                   className={"feishu-subtab" + (!selTable ? " on" : "")}
+                  aria-pressed={!selTable}
                   onClick={() => setSelTable("")}
                 >
                   全部子表聚合 <em>{scopeItems.length}</em>
@@ -538,7 +540,9 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
                 {activeSubTabs.map((t) => (
                   <button
                     key={t.key}
+                    type="button"
                     className={"feishu-subtab" + (selTable === t.key ? " on" : "")}
+                    aria-pressed={selTable === t.key}
                     onClick={() => setSelTable(selTable === t.key ? "" : t.key)}
                   >
                     <span>{t.label}</span>
@@ -560,7 +564,9 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
                 ] as const).map(([k, label, n]) => (
                   <button
                     key={k}
+                    type="button"
                     className={(typeFilter === k ? "on" : "") + (k === "mention" && n > 0 ? " feishu-chip-mention" : "")}
+                    aria-pressed={typeFilter === k}
                     onClick={() => setTypeFilter(k)}
                   >
                     {label}<em>{n}</em>
