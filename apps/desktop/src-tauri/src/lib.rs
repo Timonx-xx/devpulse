@@ -585,6 +585,16 @@ async fn agent_probe(
 }
 
 #[tauri::command]
+fn acp_adaptive_status(st: State<'_, AppState>) -> agents::acp::AcpAdaptiveStatus {
+    st.engine.acp_adaptive_status()
+}
+
+#[tauri::command]
+fn acp_reset_adaptive_defaults(st: State<'_, AppState>) -> CmdResult<agents::acp::AcpAdaptiveStatus> {
+    st.engine.acp_reset_adaptive_defaults().map_err(err)
+}
+
+#[tauri::command]
 async fn open_agent_probe_log_dir(st: State<'_, AppState>) -> CmdResult<String> {
     let dir = agents::probe_logs_dir(&st.engine.data_dir());
     std::fs::create_dir_all(&dir).map_err(err)?;
@@ -3755,6 +3765,8 @@ pub fn run() {
             agents_remove,
             agents_enable_detected,
             agent_probe,
+            acp_adaptive_status,
+            acp_reset_adaptive_defaults,
             open_agent_probe_log_dir,
             read_agent_probe_log,
             agents_check_versions,

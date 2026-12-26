@@ -262,15 +262,18 @@ pub struct EngineSettings {
     /// 规则冲突裁决默认档位：`trust_native`（默认信任本机）/ `devpulse_first` / `granular`。
     #[serde(default)]
     pub rule_arbitration_mode: agents::dedup::RuleArbitrationMode,
-    /// ACP 握手（`initialize`）超时秒数（默认 30，范围 5..=300）。
+    /// ACP 握手（`initialize`）超时秒数（遗留兼容字段；运行时已全面改为按历史启动耗时与冷启动自适应）。
     #[serde(default = "default_acp_init_timeout_secs")]
     pub acp_init_timeout_secs: u32,
-    /// ACP 会话初始化（`session/new` / `session/load`）超时秒数（默认 45，范围 10..=600）。
+    /// ACP 会话初始化（`session/new` / `session/load`）超时秒数（遗留兼容字段；运行时已全面改为自适应）。
     #[serde(default = "default_acp_session_new_timeout_secs")]
     pub acp_session_new_timeout_secs: u32,
-    /// ACP 冷启动自动放宽（默认开启：进程内首次启动某 Agent 时超时自动 ×2，应对 Windows 首启扫描与内嵌服务冷引导）。
+    /// ACP 冷启动自动放宽（遗留兼容字段；运行时始终自动识别冷启动并放宽）。
     #[serde(default = "default_acp_cold_start_relax")]
     pub acp_cold_start_relax: bool,
+    /// 专家模式：默认关闭；开启后在设置页展开 ACP 启动档案、探活日志等专业排查项。
+    #[serde(default)]
+    pub expert_mode: bool,
 }
 
 impl EngineSettings {
@@ -313,6 +316,7 @@ impl Default for EngineSettings {
             acp_init_timeout_secs: default_acp_init_timeout_secs(),
             acp_session_new_timeout_secs: default_acp_session_new_timeout_secs(),
             acp_cold_start_relax: default_acp_cold_start_relax(),
+            expert_mode: false,
         }
     }
 }
@@ -605,6 +609,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, data_dir: PathBuf, sink: Arc<dyn EventSink>) -> Arc<Self> {
         attach::clear_inbox(&data_dir);
+        if let Ok(Some(raw)) = store.lock().unwrap_or_else(|e| e.into_inner()).meta_get(agents::acp::META_ACP_STARTUP_HISTORY)
+            && let Ok(hist) = serde_json::from_str::<agents::acp::AcpStartupHistory>(&raw)
+        {
+            agents::acp::load_startup_history(hist);
+        }
         let mcp_gateway = crate::mcp_loopback::LoopbackMcpGateway::new_preferred();
         let pds = Arc::new(pds::PdsMcpService::with_gateway(store.clone(), mcp_gateway.clone()));
         let grafana = Arc::new(grafana::GrafanaService::with_gateway(store.clone(), mcp_gateway.clone()));
@@ -1050,27 +1059,43 @@ impl Engine {
         normalized.readonly_wrap_up_calls = g.readonly_wrap_up_calls;
         normalized.readonly_stop_calls = g.readonly_stop_calls;
         normalized.task_timeout_mins = g.task_timeout_mins;
-        if !(agents::acp::MIN_ACP_INIT_TIMEOUT_SECS..=agents::acp::MAX_ACP_INIT_TIMEOUT_SECS)
-            .contains(&normalized.acp_init_timeout_secs)
-        {
-            return Err(EngineError::Invalid(format!(
-                "ACP 握手超时需在 {} 到 {} 秒之间",
-                agents::acp::MIN_ACP_INIT_TIMEOUT_SECS,
-                agents::acp::MAX_ACP_INIT_TIMEOUT_SECS
-            )));
-        }
-        if !(agents::acp::MIN_ACP_SESSION_NEW_TIMEOUT_SECS..=agents::acp::MAX_ACP_SESSION_NEW_TIMEOUT_SECS)
-            .contains(&normalized.acp_session_new_timeout_secs)
-        {
-            return Err(EngineError::Invalid(format!(
-                "ACP 会话创建超时需在 {} 到 {} 秒之间",
-                agents::acp::MIN_ACP_SESSION_NEW_TIMEOUT_SECS,
-                agents::acp::MAX_ACP_SESSION_NEW_TIMEOUT_SECS
-            )));
-        }
+        normalized.acp_init_timeout_secs =
+            agents::acp::clamp_acp_init_timeout_secs(normalized.acp_init_timeout_secs);
+        normalized.acp_session_new_timeout_secs =
+            agents::acp::clamp_acp_session_new_timeout_secs(normalized.acp_session_new_timeout_secs);
         let v = serde_json::to_string(&normalized).map_err(StoreError::from)?;
         lock(&self.store).meta_set("engine_settings", Some(&v))?;
         Ok(())
+    }
+
+    fn persist_acp_startup_history(&self) {
+        let hist = agents::acp::export_startup_history();
+        if let Ok(raw) = serde_json::to_string(&hist) {
+            let _ = lock(&self.store).meta_set(agents::acp::META_ACP_STARTUP_HISTORY, Some(&raw));
+        }
+    }
+
+    /// 返回当前各 ACP Agent 的自适应启动状态快照（供设置页专家模式只读展示）。
+    pub fn acp_adaptive_status(&self) -> agents::acp::AcpAdaptiveStatus {
+        let ids: Vec<String> = self
+            .agents_list()
+            .into_iter()
+            .filter(|a| a.driver == DriverKind::Acp && a.enabled)
+            .map(|a| a.id)
+            .collect();
+        agents::acp::acp_adaptive_status_snapshot(&ids)
+    }
+
+    /// 恢复 ACP 启动默认配置：清空已学习的启动耗时、复位冷启动缓存，并重置遗留设置字段。
+    pub fn acp_reset_adaptive_defaults(&self) -> Result<agents::acp::AcpAdaptiveStatus> {
+        agents::acp::reset_acp_adaptive_defaults();
+        let _ = lock(&self.store).meta_set(agents::acp::META_ACP_STARTUP_HISTORY, None);
+        let mut s = self.settings();
+        s.acp_init_timeout_secs = default_acp_init_timeout_secs();
+        s.acp_session_new_timeout_secs = default_acp_session_new_timeout_secs();
+        s.acp_cold_start_relax = true;
+        self.save_settings(&s)?;
+        Ok(self.acp_adaptive_status())
     }
 
     fn emit(&self, e: EngineEvent) {
@@ -1551,7 +1576,11 @@ impl Engine {
             .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
         let timeouts = self.settings().acp_timeouts();
         let data_dir = self.data_dir();
-        Ok(agents::probe_agent_with_options(&cfg, timeouts, force_relax, Some(&data_dir), on_stage).await)
+        let probe = agents::probe_agent_with_options(&cfg, timeouts, force_relax, Some(&data_dir), on_stage).await;
+        if cfg.driver == DriverKind::Acp {
+            self.persist_acp_startup_history();
+        }
+        Ok(probe)
     }
 
     /// 检查本机已安装 Agent（或指定单个 Agent）的本机版本、上游最新版本与可升级状态。
@@ -3552,10 +3581,26 @@ impl Engine {
         }
         let _ = scope_ov;
         let resolved_timeouts = self.settings().acp_timeouts().resolve(&agent_cfg.id, false);
-        let (client, mut rx) =
-            acp::AcpClient::spawn_with_timeout(bin, &args, Some(cwd), &extra_env, resolved_timeouts.init)
-                .await
-                .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let init_started = std::time::Instant::now();
+        let (client, mut rx) = match acp::AcpClient::spawn_with_timeout(
+            bin,
+            &args,
+            Some(cwd),
+            &extra_env,
+            resolved_timeouts.init,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                if matches!(e, acp::AcpError::Timeout(_)) {
+                    acp::record_acp_startup_timeout(&agent_cfg.id);
+                    self.persist_acp_startup_history();
+                }
+                return Err(EngineError::Invalid(e.to_string()));
+            }
+        };
+        let init_elapsed_ms = init_started.elapsed().as_millis() as u64;
 
         let connectors_mounted: Vec<String> = merged
             .mounted_names()
@@ -3571,6 +3616,7 @@ impl Engine {
                 .insert(session.id.clone(), merged.aliases.clone());
         }
         let mcp_servers = Value::Array(merged.to_acp_mcp_servers());
+        let sess_started = std::time::Instant::now();
         let resumed = if !task.scratch
             && !fresh
             && let Some(ref prev_sid) = session.engine_thread_id
@@ -3591,10 +3637,13 @@ impl Engine {
         let was_resumed = resumed.is_some();
         let (acp_sid, sess_resp) = match resumed {
             Some(pair) => {
-                acp::mark_acp_warm(&agent_cfg.id);
+                let sess_elapsed_ms = sess_started.elapsed().as_millis() as u64;
+                acp::record_acp_startup_success(&agent_cfg.id, Some(init_elapsed_ms), Some(sess_elapsed_ms));
+                self.persist_acp_startup_history();
                 pair
             }
             None => {
+                let sess_new_started = std::time::Instant::now();
                 let r = match client
                     .request_timeout(
                         "session/new",
@@ -3604,24 +3653,37 @@ impl Engine {
                     .await
                 {
                     Ok(v) => {
-                        acp::mark_acp_warm(&agent_cfg.id);
+                        let sess_elapsed_ms = sess_new_started.elapsed().as_millis() as u64;
+                        acp::record_acp_startup_success(&agent_cfg.id, Some(init_elapsed_ms), Some(sess_elapsed_ms));
+                        self.persist_acp_startup_history();
                         v
                     }
                     Err(e) => {
+                        if matches!(e, acp::AcpError::Timeout(_)) {
+                            acp::record_acp_startup_timeout(&agent_cfg.id);
+                            self.persist_acp_startup_history();
+                        }
                         let excerpt = client.stderr_excerpt();
                         client.shutdown().await;
+                        let relax_tag = if resolved_timeouts.cold_start_relaxed && resolved_timeouts.adaptive_relaxed {
+                            " · 冷启动与历史耗时已自动放宽"
+                        } else if resolved_timeouts.cold_start_relaxed {
+                            " · 冷启动已自动放宽"
+                        } else if resolved_timeouts.adaptive_relaxed {
+                            " · 已按历史耗时自动放宽"
+                        } else {
+                            ""
+                        };
                         let msg = if excerpt.is_empty() {
                             format!(
-                                "{e}（超时预算 {}s{}）",
+                                "{e}（自动等待上限 {}s{relax_tag}）",
                                 resolved_timeouts.session_new.as_secs(),
-                                if resolved_timeouts.cold_start_relaxed { " · 冷启动已放宽" } else { "" }
                             )
                         } else {
                             let brief: String = excerpt.lines().take(3).collect::<Vec<_>>().join(" | ");
                             format!(
-                                "{e}（超时预算 {}s{}；stderr：{brief}）",
+                                "{e}（自动等待上限 {}s{relax_tag}；stderr：{brief}）",
                                 resolved_timeouts.session_new.as_secs(),
-                                if resolved_timeouts.cold_start_relaxed { " · 冷启动已放宽" } else { "" }
                             )
                         };
                         return Err(EngineError::Invalid(msg));
@@ -4931,9 +4993,13 @@ impl Engine {
             let server = self.server().await?;
             catalog::list(&server).await?
         } else {
-            agents::list_models_for_agent_with_timeouts(&cfg, None, self.settings().acp_timeouts())
+            let res = agents::list_models_for_agent_with_timeouts(&cfg, None, self.settings().acp_timeouts())
                 .await
-                .map_err(EngineError::Invalid)?
+                .map_err(EngineError::Invalid);
+            if cfg.driver == DriverKind::Acp {
+                self.persist_acp_startup_history();
+            }
+            res?
         };
         // 仅缓存非空模型列表，避免未登录或冷启动超时导致的空结果被长期死缓存
         if !list.is_empty() {
@@ -10046,5 +10112,40 @@ for raw in sys.stdin:
         assert_eq!(pick_acp_mode(&agy, false, RuntimeMode::FullAccess).as_deref(), Some("auto"));
 
         assert_eq!(pick_acp_mode(&[], true, RuntimeMode::Auto), None);
+    }
+
+    #[test]
+    fn engine_persists_expert_mode_and_resets_acp_adaptive_defaults() {
+        let dir = std::env::temp_dir().join(format!("dp-acp-adaptive-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open(&dir.join("devpulse.db")).unwrap()));
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(|_: EngineEvent| {}));
+
+        // 专家模式默认关闭，开启后可持久化
+        assert!(!engine.settings().expert_mode);
+        let mut s = engine.settings();
+        s.expert_mode = true;
+        s.acp_init_timeout_secs = 120;
+        s.acp_session_new_timeout_secs = 240;
+        s.acp_cold_start_relax = false;
+        engine.save_settings(&s).unwrap();
+        assert!(engine.settings().expert_mode);
+
+        // 记录历史并持久化
+        agents::acp::record_acp_startup_success("antigravity", Some(16_000), Some(36_000));
+        engine.persist_acp_startup_history();
+        assert!(lock(&store).meta_get(agents::acp::META_ACP_STARTUP_HISTORY).unwrap().is_some());
+
+        // 恢复默认后，历史记录清空且遗留超时字段归位，同时保留专家模式开关状态
+        let after = engine.acp_reset_adaptive_defaults().unwrap();
+        assert!(lock(&store).meta_get(agents::acp::META_ACP_STARTUP_HISTORY).unwrap().is_none());
+        let restored = engine.settings();
+        assert_eq!(restored.acp_init_timeout_secs, agents::acp::DEFAULT_ACP_INIT_TIMEOUT_SECS);
+        assert_eq!(restored.acp_session_new_timeout_secs, agents::acp::DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS);
+        assert!(restored.acp_cold_start_relax);
+        assert!(restored.expert_mode);
+        assert!(after.agents.iter().all(|a| a.success_count == 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -44,11 +44,119 @@ pub const ACP_COLD_START_MULTIPLIER: u32 = 2;
 pub const MAX_COLD_START_INIT_SECS: u32 = 180;
 pub const MAX_COLD_START_SESSION_NEW_SECS: u32 = 360;
 
+/// 自适应超时常量：距上次成功启动超过 30 分钟后自动重新识别为冷启动；每个 Agent 保留最近 8 次成功样本。
+pub const ACP_COLD_IDLE_EXPIRY_MINS: u32 = 30;
+pub const ACP_COLD_IDLE_EXPIRY_MS: i64 = (ACP_COLD_IDLE_EXPIRY_MINS as i64) * 60 * 1000;
+const MAX_STARTUP_SAMPLES: usize = 8;
+const ADAPTIVE_INIT_MARGIN_SECS: u32 = 10;
+const ADAPTIVE_SESSION_NEW_MARGIN_SECS: u32 = 15;
+pub const META_ACP_STARTUP_HISTORY: &str = "acp_startup_history_v1";
+
 const MAX_DIAG_LINES: usize = 80;
 const MAX_DIAG_BYTES: usize = 16 * 1024;
 
 static WARM_ACP_AGENTS: LazyLock<StdMutex<HashSet<String>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
+
+static ACP_STARTUP_HISTORY: LazyLock<StdMutex<AcpStartupHistory>> =
+    LazyLock::new(|| StdMutex::new(AcpStartupHistory::default()));
+
+/// 单个 ACP Agent 的历史启动耗时档案（仅存本机，用于自适应超时放宽与冷启动识别）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AcpStartupProfile {
+    #[serde(default)]
+    pub init_samples_ms: VecDeque<u64>,
+    #[serde(default)]
+    pub session_new_samples_ms: VecDeque<u64>,
+    #[serde(default)]
+    pub last_init_ms: Option<u64>,
+    #[serde(default)]
+    pub last_session_new_ms: Option<u64>,
+    #[serde(default)]
+    pub consecutive_timeouts: u32,
+    #[serde(default)]
+    pub success_count: u32,
+    #[serde(default)]
+    pub last_success_ms: Option<i64>,
+    #[serde(default)]
+    pub last_timeout_ms: Option<i64>,
+}
+
+/// 全量 ACP Agent 历史启动耗时持久化快照。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AcpStartupHistory {
+    #[serde(default)]
+    pub agents: HashMap<String, AcpStartupProfile>,
+}
+
+/// 供专家模式只读展示的单个 Agent 自适应启动状态快照。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpAgentAdaptiveSnapshot {
+    pub agent_id: String,
+    pub is_cold: bool,
+    pub success_count: u32,
+    pub consecutive_timeouts: u32,
+    pub last_init_ms: Option<u64>,
+    pub avg_init_ms: Option<u64>,
+    pub last_session_new_ms: Option<u64>,
+    pub avg_session_new_ms: Option<u64>,
+    pub current_init_budget_secs: u32,
+    pub current_session_new_budget_secs: u32,
+    pub adaptive_relaxed: bool,
+    pub cold_start_relaxed: bool,
+    pub last_success_ms: Option<i64>,
+}
+
+/// 供专家模式只读展示的全局 ACP 自适应状态。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AcpAdaptiveStatus {
+    pub default_init_secs: u32,
+    pub default_session_new_secs: u32,
+    pub max_init_secs: u32,
+    pub max_session_new_secs: u32,
+    pub cold_idle_expiry_mins: u32,
+    pub agents: Vec<AcpAgentAdaptiveSnapshot>,
+}
+
+fn norm_agent_key(agent_id: &str) -> String {
+    agent_id.trim().to_ascii_lowercase()
+}
+
+fn push_bounded_sample(buf: &mut VecDeque<u64>, val_ms: u64) {
+    let clamped = val_ms.clamp(1, 600_000);
+    while buf.len() >= MAX_STARTUP_SAMPLES {
+        buf.pop_front();
+    }
+    buf.push_back(clamped);
+}
+
+fn avg_sample_ms(buf: &VecDeque<u64>) -> Option<u64> {
+    if buf.is_empty() {
+        return None;
+    }
+    let sum: u128 = buf.iter().map(|v| u128::from(*v)).sum();
+    Some((sum / (buf.len() as u128)) as u64)
+}
+
+fn compute_adaptive_base_secs(
+    samples: &VecDeque<u64>,
+    default_secs: u32,
+    margin_secs: u32,
+    max_secs: u32,
+) -> (u32, bool) {
+    if samples.is_empty() {
+        return (default_secs, false);
+    }
+    let avg_ms = avg_sample_ms(samples).unwrap_or(0);
+    let max_ms = samples.iter().copied().max().unwrap_or(0);
+    // 取 max(历史均值 × 2.5, 最近峰值 × 1.8) + 安全余量，保证平时不膨胀、慢环境自动放宽
+    let by_avg = avg_ms.saturating_mul(5) / 2;
+    let by_max = max_ms.saturating_mul(9) / 5;
+    let needed_secs = by_avg.max(by_max).div_ceil(1000) as u32;
+    let candidate = needed_secs.saturating_add(margin_secs).min(max_secs);
+    let effective = candidate.max(default_secs);
+    (effective, effective > default_secs)
+}
 
 pub fn clamp_acp_init_timeout_secs(secs: u32) -> u32 {
     if secs == 0 {
@@ -67,27 +175,227 @@ pub fn clamp_acp_session_new_timeout_secs(secs: u32) -> u32 {
 }
 
 pub fn mark_acp_warm(agent_id: &str) {
-    let key = agent_id.trim().to_ascii_lowercase();
+    let key = norm_agent_key(agent_id);
     if !key.is_empty() {
         WARM_ACP_AGENTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
     }
 }
 
 pub fn is_acp_cold(agent_id: &str) -> bool {
-    let key = agent_id.trim().to_ascii_lowercase();
+    let key = norm_agent_key(agent_id);
     if key.is_empty() {
         return true;
     }
     !WARM_ACP_AGENTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
 }
 
-#[cfg(test)]
-pub fn reset_acp_warm_for_test(agent_id: &str) {
-    let key = agent_id.trim().to_ascii_lowercase();
-    WARM_ACP_AGENTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+/// 从持久化快照加载历史启动耗时（合并进内存表，不抹掉当前进程已采集的新样本）。
+pub fn load_startup_history(snapshot: AcpStartupHistory) {
+    let mut guard = ACP_STARTUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    for (k, v) in snapshot.agents {
+        let key = norm_agent_key(&k);
+        if key.is_empty() {
+            continue;
+        }
+        guard.agents.entry(key).or_insert(v);
+    }
 }
 
-/// 可配置的 ACP 握手与会话创建超时参数。
+/// 导出当前全量历史启动耗时，供 Engine 持久化至本机 SQLite `meta`。
+pub fn export_startup_history() -> AcpStartupHistory {
+    ACP_STARTUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 记录一次成功的 ACP 启动阶段耗时（握手 / 会话建立），同时清零连续超时计数并标记进程热态。
+pub fn record_acp_startup_success(
+    agent_id: &str,
+    init_ms: Option<u64>,
+    session_new_ms: Option<u64>,
+) {
+    record_acp_startup_success_at(agent_id, init_ms, session_new_ms, devpulse_core::ids::now_ms());
+}
+
+pub(crate) fn record_acp_startup_success_at(
+    agent_id: &str,
+    init_ms: Option<u64>,
+    session_new_ms: Option<u64>,
+    now_ms: i64,
+) {
+    let key = norm_agent_key(agent_id);
+    if key.is_empty() {
+        return;
+    }
+    mark_acp_warm(&key);
+    let mut guard = ACP_STARTUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.agents.entry(key).or_default();
+    if let Some(ms) = init_ms {
+        push_bounded_sample(&mut entry.init_samples_ms, ms);
+        entry.last_init_ms = Some(ms);
+    }
+    if let Some(ms) = session_new_ms {
+        push_bounded_sample(&mut entry.session_new_samples_ms, ms);
+        entry.last_session_new_ms = Some(ms);
+    }
+    entry.consecutive_timeouts = 0;
+    entry.success_count = entry.success_count.saturating_add(1);
+    entry.last_success_ms = Some(now_ms);
+}
+
+/// 记录一次 ACP 启动超时，使下次重试自动按阶梯放宽等待预算。
+pub fn record_acp_startup_timeout(agent_id: &str) {
+    record_acp_startup_timeout_at(agent_id, devpulse_core::ids::now_ms());
+}
+
+pub(crate) fn record_acp_startup_timeout_at(agent_id: &str, now_ms: i64) {
+    let key = norm_agent_key(agent_id);
+    if key.is_empty() {
+        return;
+    }
+    let mut guard = ACP_STARTUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.agents.entry(key).or_default();
+    entry.consecutive_timeouts = entry.consecutive_timeouts.saturating_add(1).min(3);
+    entry.last_timeout_ms = Some(now_ms);
+}
+
+/// 恢复默认：清空所有已学习的启动耗时历史并复位进程内冷启动缓存。
+pub fn reset_acp_adaptive_defaults() {
+    WARM_ACP_AGENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ACP_STARTUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).agents.clear();
+}
+
+/// 按历史启动耗时与冷启动自动识别计算本次有效超时预算（无需用户手调秒数）。
+pub fn resolve_adaptive_acp_timeouts(agent_id: &str, force_relax: bool) -> ResolvedAcpTimeouts {
+    resolve_adaptive_acp_timeouts_at(agent_id, force_relax, devpulse_core::ids::now_ms())
+}
+
+pub(crate) fn resolve_adaptive_acp_timeouts_at(
+    agent_id: &str,
+    force_relax: bool,
+    now_ms: i64,
+) -> ResolvedAcpTimeouts {
+    let key = norm_agent_key(agent_id);
+    let profile = ACP_STARTUP_HISTORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .agents
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+
+    let (mut base_init, init_hist_relaxed) = compute_adaptive_base_secs(
+        &profile.init_samples_ms,
+        DEFAULT_ACP_INIT_TIMEOUT_SECS,
+        ADAPTIVE_INIT_MARGIN_SECS,
+        MAX_COLD_START_INIT_SECS,
+    );
+    let (mut base_session, sess_hist_relaxed) = compute_adaptive_base_secs(
+        &profile.session_new_samples_ms,
+        DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS,
+        ADAPTIVE_SESSION_NEW_MARGIN_SECS,
+        MAX_COLD_START_SESSION_NEW_SECS,
+    );
+
+    // 连续超时阶梯退避：1 次 ×1.5，2 次及以上 ×2（封顶上限）
+    let mut adaptive_relaxed = init_hist_relaxed || sess_hist_relaxed;
+    if profile.consecutive_timeouts > 0 {
+        let pct: u32 = if profile.consecutive_timeouts == 1 { 150 } else { 200 };
+        base_init = (base_init.saturating_mul(pct) / 100).min(MAX_COLD_START_INIT_SECS);
+        base_session = (base_session.saturating_mul(pct) / 100).min(MAX_COLD_START_SESSION_NEW_SECS);
+        adaptive_relaxed = true;
+    }
+
+    // 冷启动自动识别：
+    // 1. 进程内该 Agent 尚未热启；
+    // 2. 或从未有历史成功记录；
+    // 3. 或距上次成功启动已超过 30 分钟（Windows Defender 首扫 / 内嵌语言服务休眠）；
+    // 4. 或调用方显式触发「放宽重试」。
+    let cold_by_process = is_acp_cold(&key);
+    let cold_by_idle = profile
+        .last_success_ms
+        .map(|ts| now_ms.saturating_sub(ts) >= ACP_COLD_IDLE_EXPIRY_MS)
+        .unwrap_or(true);
+    let is_cold = cold_by_process || cold_by_idle || profile.success_count == 0;
+    let cold_start_relaxed = force_relax || is_cold;
+
+    let init_secs = if cold_start_relaxed {
+        base_init
+            .saturating_mul(ACP_COLD_START_MULTIPLIER)
+            .min(MAX_COLD_START_INIT_SECS)
+    } else {
+        base_init
+    };
+    let session_secs = if cold_start_relaxed {
+        base_session
+            .saturating_mul(ACP_COLD_START_MULTIPLIER)
+            .min(MAX_COLD_START_SESSION_NEW_SECS)
+    } else {
+        base_session
+    };
+
+    ResolvedAcpTimeouts {
+        init: Duration::from_secs(u64::from(init_secs)),
+        session_new: Duration::from_secs(u64::from(session_secs)),
+        cold_start_relaxed,
+        adaptive_relaxed,
+        base_init_secs: base_init,
+        base_session_new_secs: base_session,
+    }
+}
+
+/// 生成供专家模式只读查看的自适应状态快照（按已记录/指定 Agent 列表排序）。
+pub fn acp_adaptive_status_snapshot(agent_ids: &[String]) -> AcpAdaptiveStatus {
+    let now_ms = devpulse_core::ids::now_ms();
+    let history = ACP_STARTUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut keys: Vec<String> = agent_ids.iter().map(|s| norm_agent_key(s)).filter(|s| !s.is_empty()).collect();
+    for k in history.agents.keys() {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+
+    let agents = keys
+        .into_iter()
+        .map(|id| {
+            let p = history.agents.get(&id).cloned().unwrap_or_default();
+            let resolved = resolve_adaptive_acp_timeouts_at(&id, false, now_ms);
+            AcpAgentAdaptiveSnapshot {
+                agent_id: id,
+                is_cold: resolved.cold_start_relaxed,
+                success_count: p.success_count,
+                consecutive_timeouts: p.consecutive_timeouts,
+                last_init_ms: p.last_init_ms,
+                avg_init_ms: avg_sample_ms(&p.init_samples_ms),
+                last_session_new_ms: p.last_session_new_ms,
+                avg_session_new_ms: avg_sample_ms(&p.session_new_samples_ms),
+                current_init_budget_secs: resolved.init.as_secs() as u32,
+                current_session_new_budget_secs: resolved.session_new.as_secs() as u32,
+                adaptive_relaxed: resolved.adaptive_relaxed,
+                cold_start_relaxed: resolved.cold_start_relaxed,
+                last_success_ms: p.last_success_ms,
+            }
+        })
+        .collect();
+
+    AcpAdaptiveStatus {
+        default_init_secs: DEFAULT_ACP_INIT_TIMEOUT_SECS,
+        default_session_new_secs: DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS,
+        max_init_secs: MAX_COLD_START_INIT_SECS,
+        max_session_new_secs: MAX_COLD_START_SESSION_NEW_SECS,
+        cold_idle_expiry_mins: ACP_COLD_IDLE_EXPIRY_MINS,
+        agents,
+    }
+}
+
+#[cfg(test)]
+pub fn reset_acp_warm_for_test(agent_id: &str) {
+    let key = norm_agent_key(agent_id);
+    WARM_ACP_AGENTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    ACP_STARTUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).agents.remove(&key);
+}
+
+/// ACP 握手与会话创建超时配置（保留结构兼容旧配置反序列化；运行时完全走自适应历史耗时 + 冷启动自动识别）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AcpTimeoutConfig {
     pub init_timeout_secs: u32,
@@ -114,32 +422,9 @@ impl AcpTimeoutConfig {
         }
     }
 
-    /// 计算本次调用的有效超时：当进程内该 Agent 尚未完成过首次冷启动且开启了 `cold_start_relax`（或调用方显式要求放宽）时，自动按 2× 放宽。
+    /// 计算本次调用的有效超时：按该 Agent 历史启动耗时自动放宽，并自动识别冷启动（无需手动调秒数）。
     pub fn resolve(self, agent_id: &str, force_relax: bool) -> ResolvedAcpTimeouts {
-        let cfg = self.clamped();
-        let cold = is_acp_cold(agent_id);
-        let relaxed = force_relax || (cfg.cold_start_relax && cold);
-        let init_secs = if relaxed {
-            cfg.init_timeout_secs
-                .saturating_mul(ACP_COLD_START_MULTIPLIER)
-                .min(MAX_COLD_START_INIT_SECS.max(cfg.init_timeout_secs))
-        } else {
-            cfg.init_timeout_secs
-        };
-        let session_secs = if relaxed {
-            cfg.session_new_timeout_secs
-                .saturating_mul(ACP_COLD_START_MULTIPLIER)
-                .min(MAX_COLD_START_SESSION_NEW_SECS.max(cfg.session_new_timeout_secs))
-        } else {
-            cfg.session_new_timeout_secs
-        };
-        ResolvedAcpTimeouts {
-            init: Duration::from_secs(u64::from(init_secs)),
-            session_new: Duration::from_secs(u64::from(session_secs)),
-            cold_start_relaxed: relaxed,
-            base_init_secs: cfg.init_timeout_secs,
-            base_session_new_secs: cfg.session_new_timeout_secs,
-        }
+        resolve_adaptive_acp_timeouts(agent_id, force_relax)
     }
 }
 
@@ -148,6 +433,7 @@ pub struct ResolvedAcpTimeouts {
     pub init: Duration,
     pub session_new: Duration,
     pub cold_start_relaxed: bool,
+    pub adaptive_relaxed: bool,
     pub base_init_secs: u32,
     pub base_session_new_secs: u32,
 }
@@ -927,7 +1213,7 @@ pub fn classify_acp_failure(
             s.push(format!("已检测到代理（{}），请确认代理节点可正常访问 daily-cloudcode-pa.googleapis.com 且未拦截 TLS 证书", proxy.https_proxy.as_deref().or(proxy.http_proxy.as_deref()).or(proxy.all_proxy.as_deref()).unwrap_or("已配置")));
         }
         s.push("复制下方终端直跑命令测试本地启动与登录态，确认无网络报错或浏览器登录弹窗".into());
-        s.push("如冷启动/代理首连偏慢，可在「设置 → Agent」调大 ACP 超时秒数，或直接点击「放宽超时重试」".into());
+        s.push("系统已自动识别冷启动并按历史耗时放宽等待，可直接点击「放宽超时重试」再试一次".into());
         (
             ProbeState::Unavailable,
             "proxy_or_network",
@@ -949,10 +1235,18 @@ pub fn classify_acp_failure(
             "cold_start_timeout",
             format!(
                 "{agent_name} 在「{stage_label}」阶段超过 {budget_secs} 秒未响应{}。",
-                if timeouts.cold_start_relaxed { "（已应用冷启动 2× 放宽）" } else { "" }
+                if timeouts.cold_start_relaxed && timeouts.adaptive_relaxed {
+                    "（已按冷启动与历史耗时自动放宽）"
+                } else if timeouts.cold_start_relaxed {
+                    "（已自动识别冷启动并放宽）"
+                } else if timeouts.adaptive_relaxed {
+                    "（已按历史启动耗时自动放宽）"
+                } else {
+                    ""
+                }
             ),
             vec![
-                "首次启动（尤其 Windows Defender 扫描或初次引导内嵌语言服务）耗时较长，可点击「放宽超时重试」或在「设置 → Agent」增大 ACP 超时".into(),
+                "首次启动（尤其 Windows 杀毒扫描或初次引导内嵌服务）耗时较长，系统下次会自动继续放宽等待，也可直接点击「放宽超时重试」".into(),
                 format!("在系统终端直接运行 `{}` 检查是否卡在首次欢迎确认或浏览器登录页", if agent_id == "antigravity" { "agy" } else { agent_id }),
                 "点击下方「打开日志目录」查看 agent-probe.log 定位具体阻塞点".into(),
             ],
@@ -1134,6 +1428,9 @@ where
     let init = match client.initialize_raw(timeouts.init).await {
         Ok(v) => v,
         Err(e) => {
+            if matches!(e, AcpError::Timeout(_)) {
+                record_acp_startup_timeout(agent_id);
+            }
             tokio::time::sleep(Duration::from_millis(80)).await;
             let stderr_part = client.stderr_excerpt();
             client.shutdown().await;
@@ -1197,8 +1494,9 @@ where
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let init_elapsed_ms = s2_start.elapsed().as_millis() as u64;
     stages[1].status = "ok".into();
-    stages[1].elapsed_ms = Some(s2_start.elapsed().as_millis() as u64);
+    stages[1].elapsed_ms = Some(init_elapsed_ms);
     stages[1].detail = Some(format!("ACP v{protocol_version}"));
     stages[2].status = "running".into();
     stages[2].detail = Some(format!(
@@ -1228,7 +1526,8 @@ where
 
     match sess_res {
         Ok(sess) => {
-            mark_acp_warm(agent_id);
+            let sess_elapsed_ms = s3_start.elapsed().as_millis() as u64;
+            record_acp_startup_success(agent_id, Some(init_elapsed_ms), Some(sess_elapsed_ms));
             let models = parse_session_models(&sess, supports_images);
             let detail = if models.is_empty() {
                 "会话建立成功".to_string()
@@ -1236,7 +1535,7 @@ where
                 format!("会话建立成功 · 发现 {} 个模型", models.len())
             };
             stages[2].status = "ok".into();
-            stages[2].elapsed_ms = Some(s3_start.elapsed().as_millis() as u64);
+            stages[2].elapsed_ms = Some(sess_elapsed_ms);
             stages[2].detail = Some(detail);
             emit(&mut on_stage, &stages, "session_new", "session/new", "ok");
 
@@ -1271,6 +1570,9 @@ where
             }
         }
         Err(e) => {
+            if matches!(e, AcpError::Timeout(_)) {
+                record_acp_startup_timeout(agent_id);
+            }
             stages[2].status = "failed".into();
             stages[2].elapsed_ms = Some(s3_start.elapsed().as_millis() as u64);
             stages[2].detail = Some(e.to_string());
@@ -1347,25 +1649,42 @@ pub async fn list_models(
 ) -> Result<Vec<ModelInfo>, String> {
     let total_budget = timeouts.init + timeouts.session_new + Duration::from_secs(5);
     let fut = async {
-        let (client, _rx) = AcpClient::spawn_with_timeout(bin, args, Some(cwd), &[], timeouts.init)
-            .await
-            .map_err(|e| e.to_string())?;
-        let sess = client
+        let init_started = Instant::now();
+        let (client, _rx) = match AcpClient::spawn_with_timeout(bin, args, Some(cwd), &[], timeouts.init).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                if matches!(e, AcpError::Timeout(_)) {
+                    record_acp_startup_timeout(agent_id);
+                }
+                return Err(e.to_string());
+            }
+        };
+        let init_ms = init_started.elapsed().as_millis() as u64;
+        let sess_started = Instant::now();
+        let sess_raw = client
             .request_timeout(
                 "session/new",
                 json!({"cwd": cwd.to_string_lossy(), "mcpServers": []}),
                 timeouts.session_new,
             )
-            .await
-            .map_err(|e| e.to_string());
+            .await;
+        let sess_ms = sess_started.elapsed().as_millis() as u64;
         let supports_images = client
             .init
             .pointer("/agentCapabilities/promptCapabilities/image")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         client.shutdown().await;
-        let sess = sess?;
-        mark_acp_warm(agent_id);
+        let sess = match sess_raw {
+            Ok(v) => v,
+            Err(e) => {
+                if matches!(e, AcpError::Timeout(_)) {
+                    record_acp_startup_timeout(agent_id);
+                }
+                return Err(e.to_string());
+            }
+        };
+        record_acp_startup_success(agent_id, Some(init_ms), Some(sess_ms));
         Ok(parse_session_models(&sess, supports_images))
     };
     tokio::time::timeout(total_budget, fut)
@@ -1667,27 +1986,80 @@ mod tests {
     fn timeout_config_relaxes_cold_start_and_tightens_after_warm() {
         let agent = "test-cold-agent-1";
         reset_acp_warm_for_test(agent);
-        let cfg = AcpTimeoutConfig {
-            init_timeout_secs: 25,
-            session_new_timeout_secs: 40,
-            cold_start_relax: true,
-        };
-        let cold = cfg.resolve(agent, false);
+        let now = 1_700_000_000_000i64;
+
+        // 1. 首次冷启动自动按 2x 放宽
+        let cold = resolve_adaptive_acp_timeouts_at(agent, false, now);
         assert!(cold.cold_start_relaxed);
-        assert_eq!(cold.init, Duration::from_secs(50));
-        assert_eq!(cold.session_new, Duration::from_secs(80));
+        assert!(!cold.adaptive_relaxed);
+        assert_eq!(cold.init, Duration::from_secs(u64::from(DEFAULT_ACP_INIT_TIMEOUT_SECS * 2)));
+        assert_eq!(cold.session_new, Duration::from_secs(u64::from(DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS * 2)));
 
-        mark_acp_warm(agent);
-        let warm = cfg.resolve(agent, false);
+        // 2. 快速启动成功后转为热态，恢复紧凑默认基线
+        record_acp_startup_success_at(agent, Some(180), Some(1_200), now);
+        let warm = resolve_adaptive_acp_timeouts_at(agent, false, now + 5_000);
         assert!(!warm.cold_start_relaxed);
-        assert_eq!(warm.init, Duration::from_secs(25));
-        assert_eq!(warm.session_new, Duration::from_secs(40));
+        assert!(!warm.adaptive_relaxed);
+        assert_eq!(warm.init, Duration::from_secs(u64::from(DEFAULT_ACP_INIT_TIMEOUT_SECS)));
+        assert_eq!(warm.session_new, Duration::from_secs(u64::from(DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS)));
 
-        // 显式要求放宽重试时仍然放宽 2x
-        let forced = cfg.resolve(agent, true);
+        // 3. 显式要求放宽重试时仍然放宽 2x
+        let forced = resolve_adaptive_acp_timeouts_at(agent, true, now + 5_000);
         assert!(forced.cold_start_relaxed);
-        assert_eq!(forced.session_new, Duration::from_secs(80));
+        assert_eq!(forced.session_new, Duration::from_secs(u64::from(DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS * 2)));
+
+        // 4. 超过冷启动闲置时间（30 分钟）后自动重新识别为冷启动
+        let idle_cold = resolve_adaptive_acp_timeouts_at(agent, false, now + ACP_COLD_IDLE_EXPIRY_MS + 1_000);
+        assert!(idle_cold.cold_start_relaxed);
+        assert_eq!(idle_cold.init, Duration::from_secs(u64::from(DEFAULT_ACP_INIT_TIMEOUT_SECS * 2)));
+
         reset_acp_warm_for_test(agent);
+    }
+
+    #[test]
+    fn adaptive_timeout_relaxes_from_slow_history_and_timeout_backoff_and_resets() {
+        let agent = "test-adaptive-slow-agent";
+        reset_acp_warm_for_test(agent);
+        let now = 1_700_000_100_000i64;
+
+        // 记录较慢的历史启动样本（init ~20s, session/new ~42s）
+        record_acp_startup_success_at(agent, Some(18_000), Some(38_000), now);
+        record_acp_startup_success_at(agent, Some(22_000), Some(46_000), now + 10_000);
+
+        let adapted = resolve_adaptive_acp_timeouts_at(agent, false, now + 20_000);
+        assert!(!adapted.cold_start_relaxed);
+        assert!(adapted.adaptive_relaxed);
+        assert!(adapted.init.as_secs() > u64::from(DEFAULT_ACP_INIT_TIMEOUT_SECS));
+        assert!(adapted.session_new.as_secs() > u64::from(DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS));
+
+        // 发生一次超时后，下次自动退避放宽
+        record_acp_startup_timeout_at(agent, now + 30_000);
+        let after_timeout = resolve_adaptive_acp_timeouts_at(agent, false, now + 35_000);
+        assert!(after_timeout.adaptive_relaxed);
+        assert!(after_timeout.session_new > adapted.session_new);
+        assert!(after_timeout.init <= Duration::from_secs(u64::from(MAX_COLD_START_INIT_SECS)));
+        assert!(after_timeout.session_new <= Duration::from_secs(u64::from(MAX_COLD_START_SESSION_NEW_SECS)));
+
+        // 导出/快照可观测
+        let snap = acp_adaptive_status_snapshot(&[agent.to_string()]);
+        let item = snap.agents.iter().find(|a| a.agent_id == agent).expect("snapshot entry");
+        assert_eq!(item.success_count, 2);
+        assert_eq!(item.consecutive_timeouts, 1);
+        assert_eq!(item.last_init_ms, Some(22_000));
+        assert!(item.adaptive_relaxed);
+
+        // 成功后连续超时清零
+        record_acp_startup_success_at(agent, Some(5_000), Some(8_000), now + 40_000);
+        let exported = export_startup_history();
+        assert_eq!(exported.agents.get(agent).unwrap().consecutive_timeouts, 0);
+
+        // 恢复默认清理状态
+        reset_acp_warm_for_test(agent);
+        let after_reset = resolve_adaptive_acp_timeouts_at(agent, false, now + 45_000);
+        assert!(after_reset.cold_start_relaxed);
+        assert!(!after_reset.adaptive_relaxed);
+        assert_eq!(after_reset.base_init_secs, DEFAULT_ACP_INIT_TIMEOUT_SECS);
+        assert_eq!(after_reset.base_session_new_secs, DEFAULT_ACP_SESSION_NEW_TIMEOUT_SECS);
     }
 
     #[test]
@@ -1696,6 +2068,7 @@ mod tests {
             init: Duration::from_secs(30),
             session_new: Duration::from_secs(45),
             cold_start_relaxed: false,
+            adaptive_relaxed: false,
             base_init_secs: 30,
             base_session_new_secs: 45,
         };
@@ -1799,6 +2172,7 @@ for line in sys.stdin:
             init: Duration::from_secs(3),
             session_new: Duration::from_millis(600),
             cold_start_relaxed: false,
+            adaptive_relaxed: false,
             base_init_secs: 3,
             base_session_new_secs: 1,
         };
