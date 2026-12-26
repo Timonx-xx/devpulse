@@ -17,6 +17,7 @@ import {
   type RuleResolutionEntry,
 } from "../src/api";
 import { KbContextBill } from "../src/components/KbContextBill";
+import { setAllExpertFlags } from "../src/expertMode";
 import { AgentsSection } from "../src/pages/AgentsSection";
 import { actions, getState } from "../src/store";
 
@@ -26,6 +27,8 @@ let el: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  localStorage.clear();
+  setAllExpertFlags(false);
   el = document.body.appendChild(document.createElement("div"));
   root = createRoot(el);
 });
@@ -111,6 +114,10 @@ test("新任务页冲突卡片提供四个可执行动作，且处理后提示�
 
   await act(async () => el.querySelector<HTMLButtonElement>(".kb-bill-head")!.click());
   expect(el.textContent).not.toMatch(FORBIDDEN_JARGON);
+  // 规则冲突明细默认关闭，仅显示温和提示，点击后展开 4 个动作
+  expect(el.querySelector('[data-testid="kb-conflict-brief"]')).not.toBeNull();
+  await act(async () => el.querySelector<HTMLButtonElement>(".kb-bill-show-conflicts")!.click());
+  expect(el.textContent).toContain("1 项规则冲突已裁决");
 
   // 1. 保留生效版并停用被遮蔽版
   await act(async () => findBtn("保留生效版并停用被遮蔽版")!.click());

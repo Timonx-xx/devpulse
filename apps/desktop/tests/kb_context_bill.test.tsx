@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { formatTokenBrief, KbContextBill } from "../src/components/KbContextBill";
-import { setExpertMode } from "../src/expertMode";
+import { setAllExpertFlags, setExpertFlag } from "../src/expertMode";
 import { api, type KnowledgeManifest, type TurnUsage } from "../src/api";
 
 vi.mock("../src/api", () => ({
@@ -18,7 +18,7 @@ let root: ReturnType<typeof createRoot>;
 
 beforeEach(() => {
   localStorage.clear();
-  setExpertMode(false);
+  setAllExpertFlags(false);
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -147,17 +147,26 @@ test("普通模式默认仅展示人话参考资料，不暴露 token 细目；�
   expect(expandedPlain).not.toContain("外置工具说明");
   expect(container.querySelector(".kb-bill-adv-btn")).toBeNull();
 
-  // 点击「查看用量账单（专家模式）」切换至专家模式，展示完整账单与高级微调
+  // 点击「查看用量账单」只单独开启 tokenBill，不暴露注入细目/任务类型微调
   const expertToggle = container.querySelector<HTMLButtonElement>(".kb-bill-expert-toggle")!;
-  expect(expertToggle.textContent).toContain("专家模式");
+  expect(expertToggle.textContent).toContain("查看用量账单");
   await act(async () => {
     expertToggle.click();
   });
 
+  const tokenOnlyText = container.textContent ?? "";
+  expect(tokenOnlyText).toContain("已添加项目资料 · 约 1.1k token");
+  expect(tokenOnlyText).toContain("首轮上下文合计约 1.7k token");
+  expect(tokenOnlyText).toContain("项目知识 3 篇（约 1,120 / 上限 1,200 token）");
+  expect(tokenOnlyText).not.toContain("系统指令约 340 token");
+  expect(container.querySelector(".kb-bill-adv-btn")).toBeNull();
+
+  // 再开启 injectionDetails 后，才展示系统指令、工具说明、去重统计、文档分层标签与任务类型微调
+  await act(async () => {
+    setExpertFlag("injectionDetails", true);
+  });
+
   const expandedExpert = container.textContent ?? "";
-  expect(expandedExpert).toContain("已添加项目资料 · 约 1.1k token");
-  expect(expandedExpert).toContain("首轮上下文合计约 1.7k token");
-  expect(expandedExpert).toContain("项目知识 3 篇（约 1,120 / 上限 1,200 token）");
   expect(expandedExpert).toContain("系统指令约 340 token");
   expect(expandedExpert).toContain("外置工具说明约 260 token");
   expect(expandedExpert).toContain("Agent 已读取 AGENTS.md，避免重复发送约 300 token");
@@ -380,18 +389,20 @@ test("展示原生税、规则冲突裁决明细与派活前一键改判按钮�
   expect(collapsedPlain).not.toMatch(/token/i);
   expect(collapsedPlain).not.toMatch(FORBIDDEN_JARGON);
 
-  // 普通模式展开：看不到「本机自带 token」和「可按项目精简」账单条，但保留一键改判
+  // 普通模式展开：看不到「本机自带 token」、「可按项目精简」与完整规则冲突明细，只展示温和简讯
   await act(async () => {
     container.querySelector<HTMLButtonElement>(".kb-bill-head")!.click();
   });
   const expandedPlain = container.textContent ?? "";
   expect(expandedPlain).not.toContain("本机自带（估算）");
   expect(expandedPlain).not.toMatch(/token/i);
-  expect(expandedPlain).toContain("AGENTS.md 第 5 行（要求英文提交格式）");
+  expect(expandedPlain).toContain("已自动处理 2 处本机与项目重复设置");
+  expect(container.querySelector(".kb-bill-resolutions")).toBeNull();
 
-  // 切到专家模式后展示完整原生税、精简提示与规则裁决明细
+  // 分别开启 tokenBill 与 ruleConflicts 后，展示完整原生税、精简提示与规则裁决明细
   await act(async () => {
     container.querySelector<HTMLButtonElement>(".kb-bill-expert-toggle")!.click();
+    container.querySelector<HTMLButtonElement>(".kb-bill-show-conflicts")!.click();
   });
   const expanded = container.textContent ?? "";
   expect(expanded).toContain("2 项规则冲突已裁决");

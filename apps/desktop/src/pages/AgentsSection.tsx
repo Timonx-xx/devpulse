@@ -30,6 +30,7 @@ import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { formatTokenBrief } from "../components/KbContextBill";
+import { setExpertFlag, useExpertFlag } from "../expertMode";
 import { invalidateModelsCache, ModelPicker, useModels } from "../components/ModelPicker";
 import { choiceKey, fitEffort, saveChoice } from "../modelChoice";
 import { Select } from "../components/Select";
@@ -542,9 +543,33 @@ function AcpTimeoutSettingsGroup({
   s: EngineSettings;
   save: (next: EngineSettings) => void;
 }) {
+  const showAcpTimeout = useExpertFlag("acpTimeout");
   const initSecs = s.acp_init_timeout_secs ?? 30;
   const sessionSecs = s.acp_session_new_timeout_secs ?? 45;
   const coldRelax = s.acp_cold_start_relax ?? true;
+
+  if (!showAcpTimeout) {
+    return (
+      <Group
+        title="ACP 启动与超时"
+        note="默认采用自动超时与冷启动放宽策略，无需手动调整。"
+      >
+        <Row
+          label="高级超时参数（专家选项）"
+          desc={`当前自动配置：握手 ${initSecs}s · 会话建立 ${sessionSecs}s${coldRelax ? " · 冷启动 ×2" : ""}`}
+        >
+          <button
+            type="button"
+            className="btn small"
+            data-testid="acp-timeout-expert-open"
+            onClick={() => setExpertFlag("acpTimeout", true)}
+          >
+            开启并调整超时参数
+          </button>
+        </Row>
+      </Group>
+    );
+  }
 
   const updateInit = (raw: number) => {
     const val = Math.max(5, Math.min(300, Math.round(raw || 30)));
@@ -560,6 +585,15 @@ function AcpTimeoutSettingsGroup({
       title="ACP 启动与超时"
       note="适用于 Antigravity（agy）及其他 ACP 驱动的握手、探活与会话建立。开启冷启动放宽后，每个 Agent 首次启动会自动按 2× 放宽超时。"
     >
+      <Row label="专家参数显示" desc="不需要微调时可收起回默认简洁模式">
+        <button
+          type="button"
+          className="btn small"
+          onClick={() => setExpertFlag("acpTimeout", false)}
+        >
+          收起超时参数
+        </button>
+      </Row>
       <Row
         label="ACP 握手超时（initialize）"
         desc={`范围 5–300 秒${coldRelax ? `（冷启动自动放宽至 ${Math.min(180, initSecs * 2)} 秒）` : ""}`}

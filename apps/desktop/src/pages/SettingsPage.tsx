@@ -1,5 +1,14 @@
 import { reopenPilot } from "../onboarding";
-import { setExpertMode, useExpertMode } from "../expertMode";
+import {
+  countExpertOn,
+  EXPERT_FLAG_META,
+  isAllExpertOn,
+  isAnyExpertOn,
+  setAllExpertFlags,
+  setExpertFlag,
+  useExpertFlag,
+  useExpertFlags,
+} from "../expertMode";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -63,14 +72,26 @@ export function SettingsPage({
   agentTab?: "rules" | "skills" | "mcp" | "conflicts";
   focusAt?: number;
 }) {
-  const [pane, setPane] = useState<Pane>(() => resolvePane(initial));
+  const showMultiDeviceSync = useExpertFlag("multiDeviceSync");
+  const visiblePanes = useMemo(
+    () => (showMultiDeviceSync ? PANES : PANES.filter(([k]) => k !== "sync")),
+    [showMultiDeviceSync],
+  );
+  const [pane, setPane] = useState<Pane>(() => {
+    const resolved = resolvePane(initial);
+    return resolved === "sync" && !showMultiDeviceSync ? DEFAULT_PANE : resolved;
+  });
   const [s, setS] = useState<EngineSettings | null>(null);
   const [syncConflicts, setSyncConflicts] = useState(0);
   const [navW, setNavW] = usePaneWidth("dp.setNavWidth", NAV);
   const saved = useRef("");
   useEffect(() => {
-    setPane(resolvePane(initial));
-  }, [initial]);
+    const resolved = resolvePane(initial);
+    setPane(resolved === "sync" && !showMultiDeviceSync ? DEFAULT_PANE : resolved);
+  }, [initial, showMultiDeviceSync]);
+  useEffect(() => {
+    if (pane === "sync" && !showMultiDeviceSync) setPane(DEFAULT_PANE);
+  }, [pane, showMultiDeviceSync]);
   useEffect(() => {
     api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
     const checkSync = () => api.syncStatus().then((st) => setSyncConflicts(st.conflicts?.length ?? 0)).catch(() => {});
@@ -113,7 +134,7 @@ export function SettingsPage({
       <div className="set" style={paneVar("--set-nav-w", navW, NAV)}>
         <Splitter className="set-split" label="调整设置分类宽度" cssVar="--set-nav-w" size={NAV} width={navW} onCommit={setNavW} limit={navLimit} />
         <nav className="set-nav" aria-label="设置分类">
-          {PANES.map(([k, label, icon]) => (
+          {visiblePanes.map(([k, label, icon]) => (
             <button key={k} className={"nav" + (pane === k ? " sel" : "") + (GAP_BEFORE.has(k) ? " gap" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{k === "sync" && syncConflicts > 0 && <NavLight tone="attention" label={`${syncConflicts} 项同步冲突需要你选择保留哪一份`} />}</button>
           ))}
         </nav>
@@ -153,7 +174,10 @@ function Look({
   onOpenEnvCheck?: () => void;
 }) {
   const theme = useTheme();
-  const expertMode = useExpertMode();
+  const expertFlags = useExpertFlags();
+  const allExpertOn = isAllExpertOn(expertFlags);
+  const anyExpertOn = isAnyExpertOn(expertFlags);
+  const expertOnCount = countExpertOn(expertFlags);
   const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("ask");
   const [savingClose, setSavingClose] = useState(false);
 
@@ -208,28 +232,68 @@ function Look({
           />
         </Row>
       </Group>
-      <Group title="界面显示与专家模式" note="默认隐藏底层上下文账单与技术参数，保持日常界面清爽。">
-        <label className="fr">
+      <Group
+        title="界面显示与专家模式"
+        note="默认全部关闭，仅展示简洁人话界面；可按需单独开启某项，或用总开关一键全开全关。"
+      >
+        <div className="fr expert-master-row">
           <div className="fr-t">
-            专家模式
-            <small>在参考资料详情中查看上下文 token 账单、本机扩展开销与任务类型微调</small>
+            专家模式（总开关）
+            <small>
+              {allExpertOn
+                ? `已全部开启（${expertOnCount}/${EXPERT_FLAG_META.length} 项）`
+                : anyExpertOn
+                  ? `已开启 ${expertOnCount}/${EXPERT_FLAG_META.length} 项（下方可单独微调）`
+                  : `默认全关（0/${EXPERT_FLAG_META.length} 项）`}
+            </small>
           </div>
-          <input
-            type="checkbox"
-            className="switch"
-            aria-label="专家模式"
-            checked={expertMode}
-            onChange={(e) => {
-              const next = e.target.checked;
-              setExpertMode(next);
-              toast(
-                next ? "已开启专家模式" : "已关闭专家模式",
-                next ? "展开参考资料详情时将展示完整 token 账单与高级微调" : "已切回简洁人话模式",
-                "info",
-              );
-            }}
-          />
-        </label>
+          <div className="expert-master-acts">
+            {anyExpertOn && !allExpertOn && (
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  setAllExpertFlags(false);
+                  toast("已全部关闭专家选项", "已切回简洁人话模式", "info");
+                }}
+              >
+                全部关闭
+              </button>
+            )}
+            <input
+              type="checkbox"
+              className="switch"
+              aria-label="专家模式总开关"
+              checked={allExpertOn}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setAllExpertFlags(next);
+                toast(
+                  next ? "已一键开启全部专家选项" : "已一键关闭全部专家选项",
+                  next ? "token 账单、注入细目、规则冲突明细、ACP 超时与多设备同步均已展示" : "已切回简洁人话模式",
+                  "info",
+                );
+              }}
+            />
+          </div>
+        </div>
+        <div className="expert-sub-list" data-testid="expert-sub-toggles">
+          {EXPERT_FLAG_META.map((item) => (
+            <label key={item.key} className="fr expert-sub-row">
+              <div className="fr-t">
+                {item.label}
+                <small>{item.desc}</small>
+              </div>
+              <input
+                type="checkbox"
+                className="switch"
+                aria-label={item.label}
+                checked={expertFlags[item.key]}
+                onChange={(e) => setExpertFlag(item.key, e.target.checked)}
+              />
+            </label>
+          ))}
+        </div>
       </Group>
       <Group title="首次向导与环境自检" note="随时重新走一遍 3 步快速上手向导，或进入环境自检中心核对配置。">
         <Row label="首次使用向导" desc="选 Agent → 选项目 → 安全只读示例任务">

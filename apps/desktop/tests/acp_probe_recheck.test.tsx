@@ -395,7 +395,14 @@ test("检测通过时支持一键触发重试本回合，设置页支持配置 A
     root.render(<AgentsSection s={baseSettings} save={save} />);
   });
 
+  // 默认专家项 acpTimeout 关闭：仅显示自动策略摘要，点击开启后展开完整超时参数
   expect(container.textContent).toContain("ACP 启动与超时");
+  const openExpertBtn = container.querySelector<HTMLButtonElement>('[data-testid="acp-timeout-expert-open"]');
+  expect(openExpertBtn).toBeTruthy();
+  await act(async () => {
+    openExpertBtn!.click();
+  });
+
   expect(container.textContent).toContain("冷启动自动放宽（×2）");
 
   const chip90 = [...container.querySelectorAll<HTMLButtonElement>("button.chip")].find((b) => b.textContent === "90s");

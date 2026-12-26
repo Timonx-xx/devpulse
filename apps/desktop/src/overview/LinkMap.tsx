@@ -1,6 +1,7 @@
 import { AgentMark } from "../components/AgentMark";
 import { timeAgo, type HubState, type ProjectView, type SyncStatus, type Task, type TaskBrief, type TaskSource } from "../api";
 import { actions } from "../store";
+import { useExpertFlag } from "../expertMode";
 import { Icon } from "../components/Icon";
 import { ProjectDot, SourceMark } from "../components/SessionInfo";
 import { sourceCaption, sourceOf } from "../taskSource";
@@ -30,6 +31,7 @@ function Agents({ list, briefs }: { list: Task[]; briefs: Props["briefs"] }) {
 export function LinkMap({
   tasks, briefs, projects, me, devices, localId, hub, sync, engines, model, pick, onPick, onAddProject, memberByDevice,
 }: Props) {
+  const showMultiDeviceSync = useExpertFlag("multiDeviceSync");
   const isTeam = !!hub;
   const activePick = !isTeam && pick?.kind === "device" ? null : pick;
   const toggle = (kind: "device" | "project", id: string) =>
@@ -140,7 +142,9 @@ export function LinkMap({
           </span>}
         </Machine>
         <strong>{stats.label}</strong>
-        <button className="link" onClick={() => actions.go({kind:"settings",pane:"sync"})}>{sync?.enabled ? "查看同步" : "同步设置"}</button>
+        {showMultiDeviceSync && (
+          <button className="link" onClick={() => actions.go({kind:"settings",pane:"sync"})}>{sync?.enabled ? "查看同步" : "同步设置"}</button>
+        )}
       </div>
       {repos.map((p,i) => <button key={p.id} className="route-node project" style={{top:pos(i,count)+"%"}}
         aria-pressed={activePick?.kind==="project" && activePick.id===p.id} onClick={() => toggle("project",p.id)} title={p.name}>

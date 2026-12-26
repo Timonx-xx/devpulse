@@ -19,6 +19,7 @@ vi.mock("../src/api", async (orig) => {
 
 import { Sidebar } from "../src/components/Sidebar";
 import { SettingsPage } from "../src/pages/SettingsPage";
+import { setAllExpertFlags, setExpertFlag } from "../src/expertMode";
 import { actions, getState } from "../src/store";
 
 const task = (id: string, status: Task["status"]) => ({
@@ -33,7 +34,7 @@ async function mount(node: React.ReactNode) {
   root = createRoot(el);
   await act(async () => root!.render(node));
 }
-afterEach(async () => { await act(async () => root?.unmount()); el.remove(); Object.assign(data, { tasks: [], briefs: [], mentions: [], conflicts: [] }); });
+afterEach(async () => { await act(async () => root?.unmount()); el.remove(); localStorage.clear(); setAllExpertFlags(false); Object.assign(data, { tasks: [], briefs: [], mentions: [], conflicts: [] }); });
 const light = (nav: string) => {
   const btn = [...el.querySelectorAll(".nav")].find((b) => b.querySelector(".nav-l")?.textContent === nav)!;
   const l = btn.querySelector(".nav-light");
@@ -77,9 +78,13 @@ test("飞书灯表示待处理的 @我 / 指派，概览灯按 需注意 > 运�
   expect(light("概览")).toEqual(["nl-attention", "1 个任务等待你确认"]);
 });
 
-test("设置导航只为同步冲突亮灯，Agent 与关于的更新不亮灯", async () => {
+test("设置导航默认隐藏多设备同步，开启专家项后仅为同步冲突亮灯，Agent 与关于的更新不亮灯", async () => {
   data.conflicts = [{}, {}];
   await mount(<SettingsPage />);
+  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).not.toContain("多设备同步");
+  await act(async () => {
+    setExpertFlag("multiDeviceSync", true);
+  });
   expect(light("多设备同步")).toEqual(["nl-attention", "2 项同步冲突需要你选择保留哪一份"]);
   expect(el.querySelectorAll(".set-nav .dot")).toHaveLength(1);
 });
