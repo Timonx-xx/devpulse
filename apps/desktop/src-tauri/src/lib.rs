@@ -2004,9 +2004,17 @@ async fn interrupt(
     bot: State<'_, feishu::BotHandle>,
     task_id: String,
 ) -> CmdResult<()> {
+    // 由 Engine::interrupt 统一驱动「终止中(冻结计时) -> 子进程回收/超时强制结算 -> 已停止」状态机；
+    // 运行中任务由 TaskProgress(stopping) 与终态 TurnUpdated/TaskUpdated 联动 Hub/飞书，
+    // 仅当任务已在无在途回合态（如只读待确认）同步结算为 Stopped 时，兜底清理等待确认映射并上报取消。
     let res = st.engine.interrupt(&task_id).await.map_err(err);
-    bot.mark_task_stopped_from_desktop(&task_id);
-    st.hub_bridge.mark_task_stopped_from_desktop(&task_id);
+    let settled_stopped = store(&st)
+        .get_task(&task_id)
+        .is_ok_and(|t| t.status == TaskStatus::Stopped);
+    if settled_stopped {
+        bot.mark_task_stopped_from_desktop(&task_id);
+        st.hub_bridge.mark_task_stopped_from_desktop(&task_id);
+    }
     res
 }
 
@@ -2048,6 +2056,16 @@ async fn update_task(
             } else {
                 st.engine.unarchive_task(&id).await.map(|r| r.task).map_err(err)
             };
+        }
+        TaskUpdate::Status { status: TaskStatus::Stopped } => {
+            // 统一经 Engine::interrupt 驱动终止状态机，避免仅改 tasks.status 造成回合/会话仍 running 的状态分裂
+            st.engine.interrupt(&id).await.map_err(err)?;
+            let t = store(&st).get_task(&id).map_err(err)?;
+            if t.status == TaskStatus::Stopped {
+                bot.mark_task_stopped_from_desktop(&id);
+                st.hub_bridge.mark_task_stopped_from_desktop(&id);
+            }
+            return Ok(t);
         }
         TaskUpdate::Status { status } => store(&st).set_task_status(&id, status),
         TaskUpdate::Promote { project_id } => return st.engine.promote_scratch(&id, project_id.as_deref()).await.map_err(err),

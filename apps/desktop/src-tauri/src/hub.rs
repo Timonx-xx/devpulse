@@ -2488,6 +2488,49 @@ impl HubDispatchBridge {
                         .await;
                 });
             }
+            EngineEvent::TaskProgress { task_id, stage, .. } if stage == "stopping" => {
+                // 终止指令发出后先向 Hub 同步「终止中」态（保持 active 跟踪直到子进程回收/超时结算）
+                let target = {
+                    let g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                    g.get(task_id).map(|a| {
+                        (
+                            a.dispatch_id.clone(),
+                            a.hub_url.clone(),
+                            a.hub_token.clone(),
+                            a.project_name.clone(),
+                        )
+                    })
+                };
+                if let Some((dispatch_id, hub_url, hub_token, project_name)) = target {
+                    let task_title = self
+                        .engine
+                        .store()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_task(task_id)
+                        .map(|t| t.title)
+                        .ok();
+                    let hub = self.hub.clone();
+                    let tid = task_id.clone();
+                    tokio::spawn(async move {
+                        let _ = hub
+                            .request(
+                                &hub_url,
+                                &hub_token,
+                                "POST",
+                                &format!("/api/feishu/dispatches/{dispatch_id}/result"),
+                                Some(json!({
+                                    "status": "stopping",
+                                    "task_id": tid,
+                                    "task_title": task_title,
+                                    "project_name": project_name,
+                                    "summary": "正在终止并回收子进程…",
+                                })),
+                            )
+                            .await;
+                    });
+                }
+            }
             EngineEvent::TaskUpdated { task } if task.status == TaskStatus::Stopped => {
                 // 准备期（尚无 Turn）就被停止时无 TurnUpdated，兜底同步取消状态回 Hub
                 let entry = self
@@ -2641,46 +2684,42 @@ impl HubDispatchBridge {
                     self.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
                     if let Err(e) = self.engine.interrupt(&tid).await {
                         eprintln!("[devpulse-desktop] 飞书取消动作 interrupt 失败 task={tid}: {e}");
-                    }
-                    let update_res = {
-                        let mut s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
-                        let updated_task = s.set_task_status(&tid, TaskStatus::Stopped);
-                        let notice_item = s.task_detail(&tid).ok().and_then(|d| {
-                            let turn = d.turns.last()?;
-                            s.append_item(
-                                &turn.id,
-                                ItemKind::Notice,
-                                Some(&format!("feishu_cancel:{did}")),
-                                &json!({
-                                    "type": "feishu_cancelled",
-                                    "text": "已在飞书卡片点击「停止 / 取消」，任务已同步停止。",
-                                }),
-                            )
-                            .ok()
-                            .flatten()
-                        });
-                        (updated_task, notice_item)
-                    };
-                    match update_res.0 {
-                        Ok(task) => {
-                            let title = task.title.clone();
-                            if let Some(item) = update_res.1 {
-                                self.engine.emit_public(EngineEvent::ItemAppended {
-                                    task_id: tid.clone(),
-                                    item,
-                                });
-                            }
-                            self.engine.emit_public(EngineEvent::TaskUpdated { task });
+                        ack_ready = false;
+                    } else {
+                        // 交由 Engine::interrupt 驱动「终止中 -> 原子结算已停止」，不再直接覆写 tasks.status 引发状态分裂
+                        let (task_title, notice_item) = {
+                            let mut s = self.engine.store().lock().unwrap_or_else(|e| e.into_inner());
+                            let detail = s.task_detail(&tid).ok();
+                            let title = detail.as_ref().map(|d| d.task.title.clone());
+                            let item = detail.and_then(|d| {
+                                let turn = d.turns.last()?;
+                                s.append_item(
+                                    &turn.id,
+                                    ItemKind::Notice,
+                                    Some(&format!("feishu_cancel:{did}")),
+                                    &json!({
+                                        "type": "feishu_cancelled",
+                                        "text": "已在飞书卡片点击「停止 / 取消」，任务已同步停止。",
+                                    }),
+                                )
+                                .ok()
+                                .flatten()
+                            });
+                            (title, item)
+                        };
+                        if let Some(item) = notice_item {
+                            self.engine.emit_public(EngineEvent::ItemAppended {
+                                task_id: tid.clone(),
+                                item,
+                            });
+                        }
+                        if let Some(title) = task_title {
                             self.engine.emit_public(EngineEvent::Notify {
                                 task_id: tid,
                                 level: "info".into(),
                                 title: "飞书卡片已停止任务".into(),
                                 body: title,
                             });
-                        }
-                        Err(e) => {
-                            eprintln!("[devpulse-desktop] 飞书取消动作更新任务状态失败 task={tid}: {e}");
-                            ack_ready = false;
                         }
                     }
                 } else {
