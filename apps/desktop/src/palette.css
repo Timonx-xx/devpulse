@@ -1,36 +1,412 @@
-/* 语义色板：中性灰底 + 单一强调色。正文和小字使用实色，对比度由 tests/palette_contrast.test.ts 守护，数值见 docs/design-system.md。 */
+/* DevPulse v2 双主题唯一色彩令牌源。所有实色采用 #rrggbb 供 tests/palette_contrast.test.ts 逐项校验 WCAG AA (>= 4.5:1)。 */
 :root {
-  --canvas: #ffffff; --surface: #f4f4f7; --raised: #ffffff; --rail: #f4f4f7;
-  --ink: #242424; --secondary: #5a5a5f; --quiet: #67676c; --faint: #a3a3a8;
-  --rule: #ececec; --stroke: #e1e1e2; --rail-rule: #e4e4e8; --field-line: #d6d6d8;
-  --rail-hover: #ebebee; --rail-active: #e1e1e5;
-  --control: #e8e8ec; --tile: #ffffff; --bubble-bg: #f6f6f7; --bubble-line: #e8e8e9; --code-bg: #eeeef1;
-  --popover: #f8f8fa; --inset: #e8e8ec;
-  --primary: #3d5bff; --primary-hover: #2f4bec; --primary-text: #2d4ae6;
-  --positive: #0f6b39; --caution: #844c06; --negative: #b92632; --information: #3d5bff;
-  --presence: #34c759; --pending: #d0700a;
-  --violet: #7950b4; --aqua: #087782; --rose: #ac417d; --apricot: #ac4e27;
-  --editor: #f6f7fa; --contrast: #ffffff;
-  --glow-a: #d5edf0; --glow-b: #e6dcff;
+  color-scheme: light;
+
+  /* 1. 背景层级 */
+  --bg-rail: #f3f4f7;
+  --bg-canvas: #ffffff;
+  --bg-surface: #f6f7fa;
+  --bg-raised: #ffffff;
+  --bg-tile: #ffffff;
+  --bg-control: #e9ebf0;
+  --bg-seg-thumb: #ffffff;
+  --bg-popover: #fcfcfd;
+  --bg-dialog: #ffffff;
+  --bg-editor: #f5f6f9;
+  --bg-bubble: #f4f5f8;
+  --bg-code: #eceef3;
+  --bg-toolbar: rgba(255, 255, 255, 0.86);
+  --bg-scrim: rgba(18, 21, 28, 0.24);
+  --glow-a: #d8eef2;
+  --glow-b: #e7dfff;
+
+  /* 2. 文字层级 */
+  --text-primary: #181a20;
+  --text-secondary: #484c56;
+  --text-tertiary: #565b66;
+  --text-disabled: #989ea9;
+  --text-on-solid: #ffffff;
+  --decorative-faint: #989ea9;
+
+  /* 3. 边框层级（全站统一 1px） */
+  --border-subtle: #eceef2;
+  --border-rail: #e3e5ec;
+  --border-default: #dfe2e9;
+  --border-strong: #cfd3dd;
+  --border-selected: #c1c7d4;
+
+  /* 4. 强调色 */
+  --accent: #3655f5;
+  --accent-hover: #2946e0;
+  --accent-active: #1f3ac7;
+  --accent-text: #2541d4;
+  --accent-subtle: rgba(54, 85, 245, 0.10);
+  --accent-subtle-hover: rgba(54, 85, 245, 0.15);
+  --accent-subtle-active: rgba(54, 85, 245, 0.20);
+  --accent-border: rgba(54, 85, 245, 0.30);
+  --accent-border-strong: #3655f5;
+
+  /* 5. 悬停、按下与浏览选中阶梯 */
+  --bg-rail-hover: #e9ebf0;
+  --bg-rail-selected: #dfe2ea;
+  --bg-rail-selected-hover: #d7dbe5;
+  --bg-rail-pressed: #d3d7e2;
+  --fill-hover: rgba(24, 26, 32, 0.05);
+  --fill-subtle: rgba(24, 26, 32, 0.075);
+  --fill-selected: rgba(24, 26, 32, 0.08);
+  --fill-pressed: rgba(24, 26, 32, 0.10);
+  --fill-selected-hover: rgba(24, 26, 32, 0.11);
+  --bg-btn: #ffffff;
+  --bg-btn-hover: #f2f4f8;
+  --bg-btn-active: #e7eaf0;
+  --bg-card-hover: #eef0f5;
+  --bg-card-active: #e6e9f0;
+
+  /* 6. 禁用与焦点环 */
+  --bg-disabled: #f1f2f6;
+  --border-disabled: #e4e6ec;
+  --opacity-disabled: 0.45;
+  --opacity-muted-row: 0.65;
+  --focus-ring-color: rgba(54, 85, 245, 0.72);
+  --focus-ring-halo: rgba(54, 85, 245, 0.16);
+
+  /* 7. 成功 / 警告 / 危险 / 信息 / Diff / 选字高亮 */
+  --success: #127d48;
+  --success-hover: #0e6b3d;
+  --success-active: #0a5933;
+  --success-text: #0c6137;
+  --success-subtle: rgba(12, 97, 55, 0.11);
+  --success-border: rgba(12, 97, 55, 0.28);
+
+  --warning: #994c05;
+  --warning-hover: #854104;
+  --warning-active: #703603;
+  --warning-text: #783f04;
+  --warning-subtle: rgba(184, 92, 7, 0.12);
+  --warning-border: rgba(184, 92, 7, 0.32);
+
+  --danger: #cf2736;
+  --danger-hover: #b51e2c;
+  --danger-active: #9c1723;
+  --danger-text: #a81c29;
+  --danger-subtle: rgba(207, 39, 54, 0.10);
+  --danger-border: rgba(207, 39, 54, 0.30);
+
+  --info-text: #2541d4;
+  --info-subtle: rgba(54, 85, 245, 0.09);
+  --info-border: rgba(54, 85, 245, 0.26);
+
+  --diff-add-text: var(--success-text);
+  --diff-add-bg: rgba(12, 97, 55, 0.10);
+  --diff-del-text: var(--danger-text);
+  --diff-del-bg: rgba(207, 39, 54, 0.09);
+
+  --hl-bg: rgba(245, 184, 20, 0.30);
+  --hl-bg-hover: rgba(245, 184, 20, 0.46);
+  --hl-border: rgba(180, 105, 6, 0.52);
+
+  /* 8. 状态灯 */
+  --light-running: #28c052;
+  --light-attention: #d97706;
+  --light-attention-halo: rgba(217, 119, 6, 0.22);
+  --light-failed: #dc2626;
+  --light-unread: #3655f5;
+  --light-idle: #8b919e;
+
+  /* 9. 阴影、滚动条与分类/品牌扩展 */
+  --shadow-xs: 0 1px 2px rgba(16, 20, 28, 0.06);
+  --shadow-lift: 0 0 0 1px var(--border-default), 0 2px 6px rgba(16, 20, 28, 0.05);
+  --shadow-popover: 0 0 0 1px var(--border-default), 0 4px 12px rgba(16, 20, 28, 0.08), 0 16px 40px rgba(16, 20, 28, 0.14);
+  --shadow-dialog: 0 0 0 1px var(--border-default), 0 24px 72px rgba(16, 20, 28, 0.22);
+  --shadow-drawer: -12px 0 34px rgba(16, 20, 28, 0.10);
+  --scrollbar-thumb: rgba(24, 26, 32, 0.20);
+  --scrollbar-thumb-hover: rgba(24, 26, 32, 0.36);
+
+  --cat-violet: #663ea0;
+  --cat-aqua: #066068;
+  --cat-rose: #913166;
+  --cat-apricot: #8f3d1c;
+  --feishu-badge-bg: rgba(51, 112, 255, 0.11);
+  --feishu-badge-text: #1749c9;
+  --avatar-bg-sl: 26% 89%;
+  --avatar-fg-sl: 28% 30%;
+  --knob-bg: #ffffff;
 }
+
 :root[data-theme="dark"] {
-  --canvas: #1e1e21; --surface: #29292d; --raised: #29292d; --rail: #25252a;
-  --ink: #e3e3e5; --secondary: #b4b4b8; --quiet: #a3a3a8; --faint: #6e6e71;
-  --rule: #323235; --stroke: #3a3a3d; --rail-rule: #36363b; --field-line: #46464b;
-  --rail-hover: #303035; --rail-active: #3c3c41;
-  --control: #38383d; --tile: #323237; --bubble-bg: #28282b; --bubble-line: #38383b; --code-bg: #2f2f32;
-  --popover: #2c2c30; --inset: #38383d;
-  --primary: #4a66ff; --primary-hover: #5b75ff; --primary-text: #9fb0ff;
-  --positive: #3fcf86; --caution: #f0ad52; --negative: #ff858d; --information: #7d92ff;
-  --presence: #32d05a; --pending: #ffab3d;
-  --violet: #c4a5ff; --aqua: #67d0d3; --rose: #ef9bc9; --apricot: #ffa483;
-  --editor: #18181b; --contrast: #ffffff;
-  --glow-a: #1f3438; --glow-b: #302a47;
+  color-scheme: dark;
+
+  /* 1. 背景层级 */
+  --bg-editor: #141519;
+  --bg-control: #15161a;
+  --bg-rail: #17181c;
+  --bg-canvas: #1b1c21;
+  --bg-bubble: #22242b;
+  --bg-surface: #23252c;
+  --bg-dialog: #23252c;
+  --bg-popover: #262931;
+  --bg-code: #282a32;
+  --bg-raised: #282b33;
+  --bg-tile: #2b2e37;
+  --bg-seg-thumb: #2d3039;
+  --bg-toolbar: rgba(27, 28, 33, 0.84);
+  --bg-scrim: rgba(0, 0, 0, 0.52);
+  --glow-a: #1c2f34;
+  --glow-b: #2a2540;
+
+  /* 2. 文字层级 */
+  --text-primary: #eaecf2;
+  --text-secondary: #b9bdc9;
+  --text-tertiary: #a9aebc;
+  --text-disabled: #686d7b;
+  --text-on-solid: #ffffff;
+  --decorative-faint: #686d7b;
+
+  /* 3. 边框层级 */
+  --border-subtle: #2b2e36;
+  --border-rail: #292c34;
+  --border-default: #343843;
+  --border-strong: #454a58;
+  --border-selected: #4d5365;
+
+  /* 4. 强调色 */
+  --accent: #3b59f8;
+  --accent-hover: #4764ff;
+  --accent-active: #2e4be6;
+  --accent-text: #a3b4ff;
+  --accent-subtle: rgba(92, 120, 255, 0.15);
+  --accent-subtle-hover: rgba(92, 120, 255, 0.21);
+  --accent-subtle-active: rgba(92, 120, 255, 0.26);
+  --accent-border: rgba(118, 142, 255, 0.38);
+  --accent-border-strong: #5c78ff;
+
+  /* 5. 悬停、按下与浏览选中阶梯 */
+  --bg-rail-hover: #22242b;
+  --bg-rail-selected: #2c2f39;
+  --bg-rail-selected-hover: #323642;
+  --bg-rail-pressed: #272a33;
+  --fill-hover: rgba(234, 236, 242, 0.055);
+  --fill-subtle: rgba(234, 236, 242, 0.08);
+  --fill-selected: rgba(234, 236, 242, 0.09);
+  --fill-pressed: rgba(234, 236, 242, 0.11);
+  --fill-selected-hover: rgba(234, 236, 242, 0.125);
+  --bg-btn: #282b33;
+  --bg-btn-hover: #30343e;
+  --bg-btn-active: #24272f;
+  --bg-card-hover: #292c35;
+  --bg-card-active: #24272f;
+
+  /* 6. 禁用与焦点环 */
+  --bg-disabled: #202229;
+  --border-disabled: #2c2f38;
+  --focus-ring-color: rgba(118, 142, 255, 0.78);
+  --focus-ring-halo: rgba(92, 120, 255, 0.24);
+
+  /* 7. 成功 / 警告 / 危险 / 信息 / Diff / 选字高亮 */
+  --success: #117a46;
+  --success-hover: #13834c;
+  --success-active: #0e693c;
+  --success-text: #4ad890;
+  --success-subtle: rgba(74, 216, 144, 0.14);
+  --success-border: rgba(74, 216, 144, 0.32);
+
+  --warning: #9c4e07;
+  --warning-hover: #ab5608;
+  --warning-active: #874305;
+  --warning-text: #f5b55c;
+  --warning-subtle: rgba(245, 181, 92, 0.15);
+  --warning-border: rgba(245, 181, 92, 0.35);
+
+  --danger: #c72837;
+  --danger-hover: #d42f3e;
+  --danger-active: #ad202d;
+  --danger-text: #ff8f98;
+  --danger-subtle: rgba(255, 143, 152, 0.14);
+  --danger-border: rgba(255, 143, 152, 0.35);
+
+  --info-text: #9eb2ff;
+  --info-subtle: rgba(92, 120, 255, 0.14);
+  --info-border: rgba(118, 142, 255, 0.34);
+
+  --diff-add-bg: rgba(74, 216, 144, 0.12);
+  --diff-del-bg: rgba(255, 143, 152, 0.12);
+
+  --hl-bg: rgba(245, 180, 40, 0.22);
+  --hl-bg-hover: rgba(245, 180, 40, 0.34);
+  --hl-border: rgba(245, 180, 40, 0.60);
+
+  /* 8. 状态灯 */
+  --light-running: #32d45e;
+  --light-attention: #f59e0b;
+  --light-attention-halo: rgba(245, 158, 11, 0.28);
+  --light-failed: #f87171;
+  --light-unread: #5c78ff;
+  --light-idle: #727887;
+
+  /* 9. 阴影、滚动条与分类/品牌扩展 */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-lift: 0 0 0 1px var(--border-default), 0 2px 8px rgba(0, 0, 0, 0.26);
+  --shadow-popover: 0 0 0 1px var(--border-default), 0 4px 12px rgba(0, 0, 0, 0.32), 0 18px 44px rgba(0, 0, 0, 0.52);
+  --shadow-dialog: 0 0 0 1px var(--border-default), 0 24px 72px rgba(0, 0, 0, 0.64);
+  --shadow-drawer: -12px 0 36px rgba(0, 0, 0, 0.42);
+  --scrollbar-thumb: rgba(234, 236, 242, 0.20);
+  --scrollbar-thumb-hover: rgba(234, 236, 242, 0.36);
+
+  --cat-violet: #c9acff;
+  --cat-aqua: #6cd5d8;
+  --cat-rose: #f2a3cf;
+  --cat-apricot: #ffaa8b;
+  --feishu-badge-bg: rgba(78, 131, 255, 0.18);
+  --feishu-badge-text: #9abaff;
+  --avatar-bg-sl: 18% 28%;
+  --avatar-fg-sl: 36% 84%;
+  --knob-bg: #ffffff;
 }
+
+/* 衍生焦点环、语法高亮与 8 色图表序列（双主题自动联动） */
 :root {
-  --syntax-keyword: var(--violet); --syntax-string: var(--positive); --syntax-call: var(--primary-text);
-  --syntax-number: var(--apricot); --syntax-comment: var(--quiet);
-  --series-1: var(--primary-text); --series-2: var(--positive); --series-3: var(--caution);
-  --series-4: var(--violet); --series-5: var(--rose); --series-6: var(--aqua);
-  --series-7: var(--apricot); --series-8: var(--quiet);
+  --focus-ring-input: 0 0 0 1px var(--accent) inset, 0 0 0 3px var(--focus-ring-halo);
+  --focus-ring-danger: 0 0 0 1px var(--danger) inset, 0 0 0 3px var(--danger-subtle);
+
+  --syntax-keyword: var(--cat-violet);
+  --syntax-string: var(--success-text);
+  --syntax-call: var(--accent-text);
+  --syntax-number: var(--cat-apricot);
+  --syntax-comment: var(--text-tertiary);
+
+  --series-1: var(--accent-text);
+  --series-2: var(--success-text);
+  --series-3: var(--warning-text);
+  --series-4: var(--cat-violet);
+  --series-5: var(--cat-rose);
+  --series-6: var(--cat-aqua);
+  --series-7: var(--cat-apricot);
+  --series-8: var(--text-tertiary);
+}
+
+/* 过渡期旧变量别名桥（待 P1~P3 全量替换完成后移除） */
+:root {
+  --canvas: var(--bg-canvas);
+  --surface: var(--bg-surface);
+  --raised: var(--bg-raised);
+  --rail: var(--bg-rail);
+  --ink: var(--text-primary);
+  --secondary: var(--text-secondary);
+  --quiet: var(--text-tertiary);
+  --faint: var(--decorative-faint);
+  --rule: var(--border-subtle);
+  --stroke: var(--border-default);
+  --rail-rule: var(--border-rail);
+  --field-line: var(--border-strong);
+  --rail-hover: var(--bg-rail-hover);
+  --rail-active: var(--bg-rail-selected);
+  --control: var(--bg-control);
+  --tile: var(--bg-tile);
+  --bubble-bg: var(--bg-bubble);
+  --bubble-line: var(--border-default);
+  --code-bg: var(--bg-code);
+  --popover: var(--bg-popover);
+  --inset: var(--bg-control);
+  --primary: var(--accent);
+  --primary-hover: var(--accent-hover);
+  --primary-text: var(--accent-text);
+  --positive: var(--success-text);
+  --caution: var(--warning-text);
+  --negative: var(--danger-text);
+  --information: var(--info-text);
+  --presence: var(--light-running);
+  --pending: var(--light-attention);
+  --violet: var(--cat-violet);
+  --aqua: var(--cat-aqua);
+  --rose: var(--cat-rose);
+  --apricot: var(--cat-apricot);
+  --editor: var(--bg-editor);
+  --contrast: var(--text-on-solid);
+
+  --win: var(--bg-canvas);
+  --win2: var(--bg-surface);
+  --win3: var(--bg-card-hover);
+  --side: var(--bg-rail);
+  --side-sel: var(--bg-rail-selected);
+  --l1: var(--text-primary);
+  --l2: var(--text-secondary);
+  --l3: var(--text-tertiary);
+  --l4: var(--border-default);
+  --sep: var(--border-subtle);
+  --edge: var(--border-default);
+  --fill: var(--fill-hover);
+  --fill2: var(--fill-subtle);
+  --fill3: var(--fill-pressed);
+  --chip-bg: var(--fill-hover);
+  --chip-hover-bg: var(--fill-subtle);
+  --chip-bd: var(--border-subtle);
+  --chip-on-bg: var(--accent-subtle);
+  --chip-on-hover-bg: var(--accent-subtle-hover);
+  --chip-on-fg: var(--accent-text);
+  --chip-on-bd: var(--accent-border);
+  --accent-h: var(--accent-hover);
+  --accent-fg: var(--accent-text);
+  --accent-bg: var(--accent-subtle);
+  --ok: var(--success-text);
+  --warn: var(--warning-text);
+  --danger-bg: var(--danger);
+  --dot-w: var(--light-attention);
+  --dot-ok: var(--light-running);
+  --btn: var(--bg-btn);
+  --btn-ring: 0 0 0 1px var(--border-default);
+  --seg: var(--bg-control);
+  --seg-on: var(--bg-seg-thumb);
+  --field: var(--bg-raised);
+  --field-bd: var(--border-strong);
+  --glass: var(--bg-popover);
+  --glass-bd: var(--border-default);
+  --code: var(--bg-editor);
+  --scrim: var(--bg-scrim);
+  --add-fg: var(--diff-add-text);
+  --del-fg: var(--diff-del-text);
+  --add-bg: var(--diff-add-bg);
+  --del-bg: var(--diff-del-bg);
+  --bubble: var(--bg-bubble);
+  --bubble-fg: var(--text-primary);
+  --live: var(--light-running);
+  --comet: var(--accent-text);
+  --comet-glow: 25%;
+  --node: var(--bg-tile);
+  --node-bd: var(--border-subtle);
+  --node-hover: var(--border-strong);
+  --line: var(--border-default);
+  --hub: var(--bg-tile);
+  --hub-sh: 0 0 0 1px var(--border-default);
+  --av-bg: var(--avatar-bg-sl);
+  --av-fg: var(--avatar-fg-sl);
+  --thumb: var(--scrollbar-thumb);
+  --c0: var(--decorative-faint);
+  --c1: var(--series-1);
+  --c2: var(--series-2);
+  --c3: var(--series-3);
+  --c4: var(--series-5);
+  --us-a1: var(--accent);
+  --us-a2: var(--cat-violet);
+  --orange: var(--cat-apricot);
+  --us-other: var(--text-tertiary);
+  --us-s1: var(--accent);
+  --us-s2: var(--cat-apricot);
+  --us-s3: var(--success-text);
+  --us-s4: var(--warning-text);
+  --us-s5: var(--cat-rose);
+  --us-s6: var(--cat-violet);
+  --g1: var(--series-1);
+  --g2: var(--series-2);
+  --g3: var(--series-3);
+  --g4: var(--series-4);
+  --g5: var(--series-5);
+  --g6: var(--series-6);
+  --g7: var(--series-7);
+  --g8: var(--series-8);
+  --sh-1: var(--shadow-xs);
+  --shadow: var(--shadow-popover);
+  --sheet: var(--shadow-dialog);
+  --lift: var(--shadow-lift);
+  --lift-f: 0 0 0 1px var(--accent-border-strong), 0 0 0 3px var(--focus-ring-halo), var(--shadow-xs);
+  --ring: var(--focus-ring-input);
 }
