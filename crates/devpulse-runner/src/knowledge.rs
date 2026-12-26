@@ -3862,6 +3862,8 @@ pub struct InjectionContext {
     pub arbitration_mode: crate::agents::dedup::RuleArbitrationMode,
     /// 显式槽位覆盖表（含账单「本次改用此项」单轮翻转与项目级 `granular` 设定）。
     pub slot_overrides: std::collections::BTreeMap<String, String>,
+    /// 已持久忽略的规则/扩展冲突（同名同路径不再提示，支持随时撤销）。
+    pub ignored_conflicts: Vec<crate::agents::discovery_cache::IgnoredConflictEntry>,
 }
 
 impl Default for InjectionContext {
@@ -3880,6 +3882,7 @@ impl Default for InjectionContext {
             native_context: None,
             arbitration_mode: crate::agents::dedup::RuleArbitrationMode::TrustNative,
             slot_overrides: std::collections::BTreeMap::new(),
+            ignored_conflicts: Vec::new(),
         }
     }
 }
@@ -3951,6 +3954,8 @@ pub struct KnowledgeManifest {
     pub native_tax: crate::agents::dedup::NativeTaxSummary,
     #[serde(default)]
     pub resolutions: Vec<crate::agents::dedup::RuleResolutionEntry>,
+    #[serde(default)]
+    pub ignored_conflicts: Vec<crate::agents::discovery_cache::IgnoredConflictEntry>,
     #[serde(default)]
     pub disabled_native_extensions: Vec<String>,
 }
@@ -4456,12 +4461,15 @@ pub fn build_layered_plan_with_context(
         .native_context
         .as_ref()
         .map(|nc| {
-            crate::agents::dedup::arbitrate_six_slots(
-                nc,
-                ctx.arbitration_mode,
-                ctx.read_only,
-                &ctx.slot_overrides,
-                &mcp_mounted,
+            crate::agents::dedup::filter_ignored_resolutions(
+                crate::agents::dedup::arbitrate_six_slots(
+                    nc,
+                    ctx.arbitration_mode,
+                    ctx.read_only,
+                    &ctx.slot_overrides,
+                    &mcp_mounted,
+                ),
+                &ctx.ignored_conflicts,
             )
         })
         .unwrap_or_default();
@@ -4470,7 +4478,7 @@ pub fn build_layered_plan_with_context(
         .as_ref()
         .map(|nc| {
             let mut list = Vec::new();
-            for sk in nc.profile.skills.iter().filter(|s| s.overridden && !s.effective_enabled) {
+            for sk in nc.profile.skills.iter().filter(|s| s.shadowed_by.is_none() && s.overridden && !s.effective_enabled) {
                 list.push(format!("skill:{}", sk.name));
             }
             for m in nc.profile.mcps.iter().filter(|m| m.overridden && !m.effective_enabled) {
@@ -4508,6 +4516,7 @@ pub fn build_layered_plan_with_context(
                 native_prefix_estimated_tokens,
                 native_tax,
                 resolutions,
+                ignored_conflicts: ctx.ignored_conflicts.clone(),
                 disabled_native_extensions,
                 ..Default::default()
             },
@@ -4598,6 +4607,7 @@ pub fn build_layered_plan_with_context(
                                 saved_tokens: saved,
                                 overridable: false,
                                 flipped: false,
+                                ..Default::default()
                             });
                             native_dedup_paths.push(e.path);
                             continue;
@@ -4624,6 +4634,7 @@ pub fn build_layered_plan_with_context(
                                     saved_tokens: saved,
                                     overridable: false,
                                     flipped: false,
+                                    ..Default::default()
                                 });
                             }
                             e.body = remaining_body;
@@ -4661,6 +4672,7 @@ pub fn build_layered_plan_with_context(
                     saved_tokens: saved,
                     overridable: false,
                     flipped: false,
+                    ..Default::default()
                 });
                 continue;
             }
@@ -5226,6 +5238,7 @@ pub fn build_layered_plan_with_context(
             native_prefix_estimated_tokens,
             native_tax,
             resolutions,
+            ignored_conflicts: ctx.ignored_conflicts.clone(),
             disabled_native_extensions,
         },
         static_prefix,

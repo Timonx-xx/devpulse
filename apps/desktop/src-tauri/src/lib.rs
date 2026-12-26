@@ -411,6 +411,103 @@ async fn open_rule_in_editor(
     Ok(())
 }
 
+/// 在系统文件管理器中定位并高亮展示冲突涉及的本机配置文件（最多 2 处，严格校验白名单，绝不打开任意路径）。
+#[tauri::command]
+async fn reveal_agent_conflict_paths(
+    st: State<'_, AppState>,
+    agent_id: String,
+    paths: Vec<String>,
+    project_id: Option<String>,
+) -> CmdResult<usize> {
+    let engine = st.engine.clone();
+    let validated: Vec<String> = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let local_root = project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| engine.store().lock().ok().and_then(|s| s.get_project(pid).ok()))
+            .and_then(|p| p.local_path)
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let ctx = engine.agent_profile_context(
+            &agent_id,
+            project_id.as_deref(),
+            local_root.as_deref(),
+            false,
+        );
+        let mut whitelist: Vec<(String, String)> = Vec::new();
+        for r in &ctx.profile.rules {
+            whitelist.push((agents::discovery_cache::normalize_path_key(&r.raw_path), r.raw_path.clone()));
+            whitelist.push((agents::discovery_cache::normalize_path_key(&r.path), r.raw_path.clone()));
+        }
+        for sk in &ctx.profile.skills {
+            whitelist.push((agents::discovery_cache::normalize_path_key(&sk.raw_path), sk.raw_path.clone()));
+            whitelist.push((agents::discovery_cache::normalize_path_key(&sk.path), sk.raw_path.clone()));
+        }
+        for m in ctx.profile.mcps.iter().chain(ctx.shadowed_mcps.iter()) {
+            let raw = if !m.raw_source_path.is_empty() {
+                m.raw_source_path.clone()
+            } else {
+                m.source_path.clone()
+            };
+            whitelist.push((agents::discovery_cache::normalize_path_key(&raw), raw.clone()));
+            whitelist.push((agents::discovery_cache::normalize_path_key(&m.source_path), raw));
+        }
+
+        let mut out: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for req in paths.into_iter().take(4) {
+            let want = agents::discovery_cache::normalize_path_key(&req);
+            if want.is_empty() {
+                continue;
+            }
+            if let Some((_, real)) = whitelist.iter().find(|(k, _)| k == &want) {
+                let real_key = agents::discovery_cache::normalize_path_key(real);
+                if seen.insert(real_key) {
+                    out.push(real.clone());
+                    if out.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err("所选路径不在当前 Agent 的本机配置白名单中".into());
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(err)??;
+
+    for target in &validated {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .args(["-R", target])
+                .spawn()
+                .map_err(err)?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let p = PathBuf::from(target);
+            let mut cmd = std::process::Command::new("explorer");
+            cmd.arg(format!("/select,{}", p.display()));
+            devpulse_runner::env::quiet_std(&mut cmd);
+            cmd.spawn().map_err(err)?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let p = PathBuf::from(target);
+            let dir = p.parent().unwrap_or(&p);
+            std::process::Command::new("xdg-open")
+                .arg(dir)
+                .spawn()
+                .map_err(err)?;
+        }
+    }
+    Ok(validated.len())
+}
+
 #[tauri::command]
 fn agents_save(st: State<'_, AppState>, config: agents::AgentConfig) -> CmdResult<Vec<agents::AgentConfig>> {
     st.engine.agents_save(config).map_err(err)
@@ -1150,6 +1247,7 @@ async fn kb_plan(
         native_context: Some(parsed_native),
         arbitration_mode: effective_mode,
         slot_overrides: merged_slots,
+        ignored_conflicts: scope_ov.ignored_conflicts,
         ..Default::default()
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -3485,6 +3583,7 @@ pub fn run() {
             agent_extension_overrides_get,
             agent_extension_overrides_save,
             open_rule_in_editor,
+            reveal_agent_conflict_paths,
             agents_save,
             agents_toggle,
             agents_remove,

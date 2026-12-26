@@ -1328,7 +1328,13 @@ impl Engine {
         let mode = self.arbitration_mode_of(&scope);
         let mut names = vec![kb_mcp::KB_MCP_SERVER_NAME.to_string()];
         names.extend(self.connectors.enabled_server_names(project_id));
-        let conflicts = agents::conflicts::scan_conflicts(&ctx, mode, &scope.slot_overrides, &names);
+        let conflicts = agents::conflicts::scan_conflicts_with_ignored(
+            &ctx,
+            mode,
+            &scope.slot_overrides,
+            &names,
+            &scope.ignored_conflicts,
+        );
         let mut profile = ctx.profile;
         profile.conflicts = conflicts;
         Ok(profile)
@@ -3038,7 +3044,7 @@ impl Engine {
             .profile
             .skills
             .iter()
-            .filter(|s| s.overridden && !s.effective_enabled)
+            .filter(|s| s.shadowed_by.is_none() && s.overridden && !s.effective_enabled)
             .map(|s| s.name.clone())
             .collect();
         let active_disabled_mcps: Vec<String> = parsed_native
@@ -3815,7 +3821,7 @@ impl Engine {
                 .profile
                 .skills
                 .iter()
-                .filter(|s| s.overridden && !s.effective_enabled)
+                .filter(|s| s.shadowed_by.is_none() && s.overridden && !s.effective_enabled)
                 .map(|s| s.name.clone())
                 .collect();
             list.sort();
@@ -4959,6 +4965,7 @@ impl Engine {
             native_context: Some(parsed_native),
             arbitration_mode: effective_mode,
             slot_overrides: merged_slot_overrides,
+            ignored_conflicts: scope_ov.ignored_conflicts,
         };
         let text = text.to_string();
         let plan = tokio::task::spawn_blocking(move || {

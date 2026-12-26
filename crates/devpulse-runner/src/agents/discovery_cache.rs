@@ -261,14 +261,35 @@ pub async fn scan_all_cached(
 
 // ------------------------------------------------------------------ 非破坏性扩展覆盖表（全局 + 按项目）
 
+/// 持久忽略的一条规则/扩展冲突记录（按同名同路径精确指纹匹配，支持随时撤销）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IgnoredConflictEntry {
+    pub key: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub winner_path: Option<String>,
+    #[serde(default)]
+    pub loser_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct AgentOverrideScope {
     /// 在 DevPulse 中停用的原生 Skill 名称列表（按 ASCII 排序）。
     #[serde(default)]
     pub disabled_skills: Vec<String>,
+    /// 按具体路径停用的原生 Skill（用于「保留生效版并停用被遮蔽版」差量启停，不删原文件不改原生配置）。
+    #[serde(default)]
+    pub disabled_skill_paths: Vec<String>,
+    /// 按具体路径停用的原生被遮蔽/重复规则文件（仅工作台差量停用，绝不写回原生文件）。
+    #[serde(default)]
+    pub disabled_rule_paths: Vec<String>,
     /// 在 DevPulse 中停用的原生 MCP 服务名列表（按 ASCII 排序）。
     #[serde(default)]
     pub disabled_mcps: Vec<String>,
+    /// 按具体 `name@source_path` 或路径停用的原生被遮蔽 MCP 配置（不写回原生配置）。
+    #[serde(default)]
+    pub disabled_mcp_paths: Vec<String>,
     /// 用户显式标定为“纯只读”的本机原生 MCP 服务名（只读阶段可放行）。
     #[serde(default)]
     pub readonly_marked_mcps: Vec<String>,
@@ -278,6 +299,9 @@ pub struct AgentOverrideScope {
     /// `granular` 模式下的六槽位覆盖（`slot -> "native" | "devpulse"`）。
     #[serde(default)]
     pub slot_overrides: BTreeMap<String, String>,
+    /// 持久忽略的规则/扩展冲突列表（按同名同路径指纹匹配，支持随时撤销）。
+    #[serde(default)]
+    pub ignored_conflicts: Vec<IgnoredConflictEntry>,
 }
 
 /// 持久化于本机 `meta["agent_extension_overrides_v1"]` 的扩展启停与规则裁决覆盖表。
@@ -321,21 +345,33 @@ impl AgentExtensionOverrides {
         };
         let mut disabled_skills: BTreeSet<String> = g.disabled_skills.into_iter().collect();
         disabled_skills.extend(p.disabled_skills.iter().cloned());
+        let mut disabled_skill_paths: Vec<String> = g.disabled_skill_paths;
+        disabled_skill_paths.extend(p.disabled_skill_paths.iter().cloned());
+        let mut disabled_rule_paths: Vec<String> = g.disabled_rule_paths;
+        disabled_rule_paths.extend(p.disabled_rule_paths.iter().cloned());
         let mut disabled_mcps: BTreeSet<String> = g.disabled_mcps.into_iter().collect();
         disabled_mcps.extend(p.disabled_mcps.iter().cloned());
+        let mut disabled_mcp_paths: Vec<String> = g.disabled_mcp_paths;
+        disabled_mcp_paths.extend(p.disabled_mcp_paths.iter().cloned());
         let mut readonly_marked_mcps: BTreeSet<String> = g.readonly_marked_mcps.into_iter().collect();
         readonly_marked_mcps.extend(p.readonly_marked_mcps.iter().cloned());
         let mut slot_overrides = g.slot_overrides;
         for (k, v) in &p.slot_overrides {
             slot_overrides.insert(k.clone(), v.clone());
         }
-        AgentOverrideScope {
+        let mut ignored_conflicts = g.ignored_conflicts;
+        ignored_conflicts.extend(p.ignored_conflicts.iter().cloned());
+        normalize_scope(AgentOverrideScope {
             disabled_skills: disabled_skills.into_iter().collect(),
+            disabled_skill_paths,
+            disabled_rule_paths,
             disabled_mcps: disabled_mcps.into_iter().collect(),
+            disabled_mcp_paths,
             readonly_marked_mcps: readonly_marked_mcps.into_iter().collect(),
             arbitration_mode: p.arbitration_mode.clone().or(g.arbitration_mode),
             slot_overrides,
-        }
+            ignored_conflicts,
+        })
     }
 
     pub fn set_scope(
@@ -369,9 +405,35 @@ fn normalize_scope(mut s: AgentOverrideScope) -> AgentOverrideScope {
             .collect();
         set.into_iter().collect()
     };
+    let clean_paths = |v: Vec<String>| -> Vec<String> {
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for item in v {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = normalize_path_key(trimmed);
+            map.entry(key).or_insert_with(|| trimmed.to_string());
+        }
+        map.into_values().collect()
+    };
     s.disabled_skills = clean_vec(s.disabled_skills);
+    s.disabled_skill_paths = clean_paths(s.disabled_skill_paths);
+    s.disabled_rule_paths = clean_paths(s.disabled_rule_paths);
     s.disabled_mcps = clean_vec(s.disabled_mcps);
+    s.disabled_mcp_paths = clean_paths(s.disabled_mcp_paths);
     s.readonly_marked_mcps = clean_vec(s.readonly_marked_mcps);
+    let mut ignored_map: BTreeMap<String, IgnoredConflictEntry> = BTreeMap::new();
+    for mut ent in s.ignored_conflicts {
+        let key = ent.key.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        ent.key = key.clone();
+        ent.label = ent.label.trim().to_string();
+        ignored_map.insert(key, ent);
+    }
+    s.ignored_conflicts = ignored_map.into_values().collect();
     s
 }
 
@@ -442,6 +504,8 @@ pub struct NativeRuleItem {
     pub truncation_warning: Option<String>,
     pub actually_loaded: bool,
     pub content_hash: String,
+    #[serde(default)]
+    pub overridden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,6 +529,8 @@ pub struct NativeMcpView {
     pub name: String,
     pub source: String,
     pub source_path: String,
+    #[serde(default)]
+    pub raw_source_path: String,
     pub transport: NativeMcpTransport,
     pub sanitized_target: String,
     pub target_key: String,
@@ -695,6 +761,7 @@ fn mcp_view(
         name: entry.name.clone(),
         source: entry.source.clone(),
         source_path: display_with_tilde(Path::new(&entry.source_path), home),
+        raw_source_path: crate::storage::display_path(Path::new(&entry.source_path)),
         transport: entry.transport,
         sanitized_target: entry.sanitized_target.clone(),
         target_key: entry.target_key.clone(),
@@ -721,22 +788,31 @@ fn scan_native_profile_uncached(
 ) -> ParsedNativeContext {
     let mut rule_texts: Vec<(NativeRuleItem, String)> = Vec::new();
     let mut seen_rule_paths: HashSet<String> = HashSet::new();
+    let disabled_rule_path_set: HashSet<String> = scope_ov
+        .disabled_rule_paths
+        .iter()
+        .map(|s| normalize_path_key(s))
+        .collect();
 
     let mut push_rule = |path: &Path, disp: String, layer: &str, trigger: &str, actually_loaded: bool| {
         let key = normalize_path_key(&path.to_string_lossy());
-        if !seen_rule_paths.insert(key) {
+        if !seen_rule_paths.insert(key.clone()) {
             return;
         }
         let Some((text, bytes, modified_ms)) = read_text_capped(path, MAX_RULE_FILE_BYTES) else {
             return;
         };
+        let raw_path = crate::storage::display_path(path);
+        let overridden = disabled_rule_path_set.contains(&key)
+            || disabled_rule_path_set.contains(&normalize_path_key(&raw_path))
+            || disabled_rule_path_set.contains(&normalize_path_key(&disp));
         let raw_tok = estimate_tokens(&text);
         let cap=devpulse_core::agent_layouts::layout(agent_id).map_or(0,|l|l.rule_cap);
         let truncation_warning=(cap>0 && bytes>cap as u64).then(||format!("超过默认 {} KiB，规则尾部可能被截断",cap/1024));
         let capped_tok=if truncation_warning.is_some(){estimate_tokens(&text.chars().take(cap/2).collect::<String>())}else{raw_tok};
         let item = NativeRuleItem {
             path: disp,
-            raw_path: crate::storage::display_path(path),
+            raw_path,
             layer: layer.to_string(),
             trigger: trigger.to_string(),
             bytes,
@@ -745,6 +821,7 @@ fn scan_native_profile_uncached(
             truncation_warning,
             actually_loaded,
             content_hash: hash_str_short(&text),
+            overridden,
         };
         rule_texts.push((item, text));
     };
@@ -831,6 +908,11 @@ fn scan_native_profile_uncached(
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let disabled_skill_path_set: HashSet<String> = scope_ov
+        .disabled_skill_paths
+        .iter()
+        .map(|s| normalize_path_key(s))
+        .collect();
     let mut seen_skill_winner: HashMap<String, String> = HashMap::new();
     let mut skills: Vec<NativeSkillItem> = Vec::new();
     let mut skill_bodies: BTreeMap<String, String> = BTreeMap::new();
@@ -841,6 +923,8 @@ fn scan_native_profile_uncached(
         found_skill_names.insert(key.clone());
         let dir_tokens = (estimate_tokens(&name) + estimate_tokens(&desc) + 12).max(20);
         let body_tokens = if body.is_empty() { 0 } else { estimate_tokens(&body) };
+        let path_disabled = disabled_skill_path_set.contains(&normalize_path_key(&raw_p))
+            || disabled_skill_path_set.contains(&normalize_path_key(&disp));
         let (final_source, shadowed_by) = if let Some(winner) = seen_skill_winner.get(&key) {
             ("shadowed".to_string(), Some(winner.clone()))
         } else {
@@ -850,7 +934,7 @@ fn scan_native_profile_uncached(
             }
             (source, None)
         };
-        let is_overridden_off = disabled_skill_set.contains(&key);
+        let is_overridden_off = disabled_skill_set.contains(&key) || path_disabled;
         let effective_enabled = shadowed_by.is_none() && !is_overridden_off;
         skills.push(NativeSkillItem {
             name,
@@ -876,11 +960,26 @@ fn scan_native_profile_uncached(
         .collect();
 
     // 4. 扫描本机原生 MCP（Parse-Time 强脱敏，绝不读密钥）
+    let disabled_mcp_path_set: HashSet<String> = scope_ov
+        .disabled_mcp_paths
+        .iter()
+        .map(|s| normalize_path_key(s))
+        .collect();
     let (mut native_mcps, lost) = split_shadowed_mcps(discover_native_mcps_layered(agent_id, local_root, home));
     let shadowed_mcps: Vec<NativeMcpView> = lost
         .iter()
         .filter(|e| e.enabled)
-        .map(|e| mcp_view(e, home, None, 0, false, false))
+        .map(|e| {
+            let disp_p = display_with_tilde(Path::new(&e.source_path), home);
+            let raw_p = crate::storage::display_path(Path::new(&e.source_path));
+            let name_raw = format!("{}@{}", e.name.to_ascii_lowercase(), normalize_path_key(&raw_p));
+            let name_disp = format!("{}@{}", e.name.to_ascii_lowercase(), normalize_path_key(&disp_p));
+            let overridden = disabled_mcp_path_set.contains(&name_raw)
+                || disabled_mcp_path_set.contains(&name_disp)
+                || disabled_mcp_path_set.contains(&normalize_path_key(&raw_p))
+                || disabled_mcp_path_set.contains(&normalize_path_key(&disp_p));
+            mcp_view(e, home, None, 0, false, overridden)
+        })
         .collect();
     let readonly_marked: HashSet<String> = scope_ov
         .readonly_marked_mcps
@@ -1226,6 +1325,7 @@ mod tests {
                 readonly_marked_mcps: vec![],
                 arbitration_mode: Some("trust_native".into()),
                 slot_overrides: BTreeMap::new(),
+                ..Default::default()
             },
         );
         ov.set_scope(
@@ -1237,6 +1337,7 @@ mod tests {
                 readonly_marked_mcps: vec!["metrics_ro".into()],
                 arbitration_mode: Some("devpulse_first".into()),
                 slot_overrides: BTreeMap::new(),
+                ..Default::default()
             },
         );
         ov.save(&mut store).unwrap();

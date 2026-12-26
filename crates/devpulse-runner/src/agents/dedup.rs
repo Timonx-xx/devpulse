@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::discovery_cache::ParsedNativeContext;
+use super::discovery_cache::{IgnoredConflictEntry, ParsedNativeContext, normalize_path_key};
 
 /// 用户可控规则裁决三档开关（全局默认 + 按项目覆盖）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -45,10 +45,51 @@ impl RuleArbitrationMode {
     }
 }
 
+/// 生成规则/扩展冲突的稳定指纹（按槽位 + 同名 + 同路径精确匹配，用于持久忽略与撤销）。
+pub fn conflict_fingerprint(
+    slot_or_kind: &str,
+    name_or_title: &str,
+    winner_path: Option<&str>,
+    loser_path: Option<&str>,
+) -> String {
+    let s = slot_or_kind.trim().to_ascii_lowercase();
+    let n = name_or_title.trim().to_ascii_lowercase();
+    let w = winner_path.map(normalize_path_key).unwrap_or_default();
+    let l = loser_path.map(normalize_path_key).unwrap_or_default();
+    format!("{s}|{n}|{w}|{l}")
+}
+
+/// 过滤已被用户持久忽略（同名同路径匹配）的规则冲突条目。
+pub fn filter_ignored_resolutions(
+    resolutions: Vec<RuleResolutionEntry>,
+    ignored: &[IgnoredConflictEntry],
+) -> Vec<RuleResolutionEntry> {
+    if ignored.is_empty() {
+        return resolutions;
+    }
+    let set: HashSet<String> = ignored
+        .iter()
+        .map(|i| i.key.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if set.is_empty() {
+        return resolutions;
+    }
+    resolutions
+        .into_iter()
+        .filter(|r| {
+            let Some(ref key) = r.conflict_key else {
+                return true;
+            };
+            !set.contains(&key.trim().to_ascii_lowercase())
+        })
+        .collect()
+}
+
 /// 单条去重或冲突仲裁明细（仅含路径、槽位与预估 Token，绝不落库规则正文或敏感配置值）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuleResolutionEntry {
-    /// `rule_dedup | git_push_safety | phase_write_lock | commit_convention | doc_sync_target | skill_sop_overlap | mcp_collision`
+    /// `rule_dedup | git_push_safety | phase_write_lock | commit_convention | doc_sync_target | skill_sop_overlap | rule_shadowed | rule_duplicate | mcp_shadowed | mcp_collision`
     pub slot: String,
     /// `dedup_skipped` | `conflict_overridden` | `readonly_suspended`
     pub kind: String,
@@ -68,6 +109,21 @@ pub struct RuleResolutionEntry {
     /// 本轮用户是否已在账单中显式翻转了该槽位。
     #[serde(default)]
     pub flipped: bool,
+    /// 稳定冲突指纹（同名同路径匹配，用于「忽略此冲突」与撤销）。
+    #[serde(default)]
+    pub conflict_key: Option<String>,
+    /// 生效方真实磁盘路径（供「打开两处文件位置对比」使用）。
+    #[serde(default)]
+    pub winner_raw_path: Option<String>,
+    /// 被遮蔽/让位方真实磁盘路径（供「打开两处文件位置对比」与差量停用使用）。
+    #[serde(default)]
+    pub overridden_raw_path: Option<String>,
+    /// 差量停用目标类型：`skill_path` | `rule_path` | `mcp_name` | `mcp_path`。
+    #[serde(default)]
+    pub disable_target_kind: Option<String>,
+    /// 差量停用目标值（仅写入工作台差量覆盖，绝不删文件不写回原生配置）。
+    #[serde(default)]
+    pub disable_target_value: Option<String>,
 }
 
 /// 本机自带（原生前缀税）全口径估算明细（入账单，标明估算与未知，绝不做阻断闸门）。
@@ -242,7 +298,7 @@ pub fn arbitrate_six_slots(
 
     // 1. 槽位 git_push_safety（P1 不可覆盖）
     for (rule, text) in &ctx.rule_texts {
-        if !rule.actually_loaded {
+        if !rule.actually_loaded || rule.overridden {
             continue;
         }
         if let Some(line_no) = find_affirmative_git_push_line(text) {
@@ -257,6 +313,16 @@ pub fn arbitrate_six_slots(
                 saved_tokens: 0,
                 overridable: false,
                 flipped: false,
+                conflict_key: Some(conflict_fingerprint(
+                    "git_push_safety",
+                    &rule.path,
+                    None,
+                    Some(&rule.raw_path),
+                )),
+                winner_raw_path: None,
+                overridden_raw_path: Some(rule.raw_path.clone()),
+                disable_target_kind: None,
+                disable_target_value: None,
             });
             break;
         }
@@ -265,7 +331,7 @@ pub fn arbitrate_six_slots(
     // 2. 槽位 phase_write_lock（P2 只读分析阶段临时挂起，不可覆盖）
     if read_only {
         for (rule, text) in &ctx.rule_texts {
-            if !rule.actually_loaded {
+            if !rule.actually_loaded || rule.overridden {
                 continue;
             }
             if let Some(line_no) = find_auto_edit_rule_line(text) {
@@ -280,16 +346,29 @@ pub fn arbitrate_six_slots(
                     saved_tokens: 0,
                     overridable: false,
                     flipped: false,
+                    conflict_key: None,
+                    winner_raw_path: None,
+                    overridden_raw_path: Some(rule.raw_path.clone()),
+                    disable_target_kind: None,
+                    disable_target_value: None,
                 });
                 break;
             }
         }
     }
 
+    let active_rule_texts: Vec<_> = ctx
+        .rule_texts
+        .iter()
+        .filter(|(r, _)| !r.overridden)
+        .cloned()
+        .collect();
+
     // 3. 槽位 commit_convention（P3/P4 vs P5 默认中文 Conventional Commits）
-    if let Some((rule, line_no, desc)) = find_commit_convention_conflict(&ctx.rule_texts) {
+    if let Some((rule, line_no, desc)) = find_commit_convention_conflict(&active_rule_texts) {
         let (use_dp, flipped) = prefer_devpulse_for("commit_convention");
         let native_layer = if rule.layer == "user_global" { "P4_user_global" } else { "P3_project" };
+        let ckey = conflict_fingerprint("commit_convention", &rule.path, Some(&rule.raw_path), None);
         if use_dp {
             out.push(RuleResolutionEntry {
                 slot: "commit_convention".into(),
@@ -302,6 +381,11 @@ pub fn arbitrate_six_slots(
                 saved_tokens: 0,
                 overridable: true,
                 flipped,
+                conflict_key: Some(ckey),
+                winner_raw_path: None,
+                overridden_raw_path: Some(rule.raw_path.clone()),
+                disable_target_kind: None,
+                disable_target_value: None,
             });
         } else {
             out.push(RuleResolutionEntry {
@@ -315,14 +399,20 @@ pub fn arbitrate_six_slots(
                 saved_tokens: 0,
                 overridable: true,
                 flipped,
+                conflict_key: Some(ckey),
+                winner_raw_path: Some(rule.raw_path.clone()),
+                overridden_raw_path: None,
+                disable_target_kind: None,
+                disable_target_value: None,
             });
         }
     }
 
     // 4. 槽位 doc_sync_target（P3/P4 vs P5 默认 docs/ 与 CHANGELOG）
-    if let Some((rule, line_no, desc)) = find_doc_sync_conflict(&ctx.rule_texts) {
+    if let Some((rule, line_no, desc)) = find_doc_sync_conflict(&active_rule_texts) {
         let (use_dp, flipped) = prefer_devpulse_for("doc_sync_target");
         let native_layer = if rule.layer == "user_global" { "P4_user_global" } else { "P3_project" };
+        let ckey = conflict_fingerprint("doc_sync_target", &rule.path, Some(&rule.raw_path), None);
         if use_dp {
             out.push(RuleResolutionEntry {
                 slot: "doc_sync_target".into(),
@@ -335,6 +425,11 @@ pub fn arbitrate_six_slots(
                 saved_tokens: 0,
                 overridable: true,
                 flipped,
+                conflict_key: Some(ckey),
+                winner_raw_path: None,
+                overridden_raw_path: Some(rule.raw_path.clone()),
+                disable_target_kind: None,
+                disable_target_value: None,
             });
         } else {
             out.push(RuleResolutionEntry {
@@ -348,29 +443,147 @@ pub fn arbitrate_six_slots(
                 saved_tokens: 0,
                 overridable: true,
                 flipped,
+                conflict_key: Some(ckey),
+                winner_raw_path: Some(rule.raw_path.clone()),
+                overridden_raw_path: None,
+                disable_target_kind: None,
+                disable_target_value: None,
             });
         }
     }
 
-    // 5. 槽位 skill_sop_overlap（同名 Skill 跨层遮蔽提醒；L0 SOP 同源去重由 knowledge.rs 补充）
-    for sk in &ctx.profile.skills {
-        if let Some(ref winner) = sk.shadowed_by {
+    // 4b. 本机规则被遮蔽 / 内容完全重复（差量停用被遮蔽版后即消失，不删文件不写回原生配置）
+    let loaded_rules: Vec<_> = ctx
+        .profile
+        .rules
+        .iter()
+        .filter(|r| r.actually_loaded && !r.overridden && r.bytes > 0)
+        .collect();
+    for r in ctx.profile.rules.iter().filter(|r| !r.actually_loaded && !r.overridden) {
+        if let Some(first) = loaded_rules
+            .iter()
+            .find(|w| (w.layer == "user_global") == (r.layer == "user_global"))
+        {
             out.push(RuleResolutionEntry {
-                slot: "skill_sop_overlap".into(),
+                slot: "rule_shadowed".into(),
                 kind: "conflict_overridden".into(),
-                winner_layer: if ctx.profile.agent_id == "claude" { "P4_user_global" } else { "P3_project" }.into(),
-                winner_label: format!("生效 Skill `{}`（{}）", sk.name, winner),
-                winner_source_path: Some(winner.clone()),
-                overridden_label: format!("同名被遮蔽 Skill `{}`（{}）", sk.name, sk.path),
-                overridden_source_path: Some(sk.path.clone()),
+                winner_layer: if first.layer == "user_global" { "P4_user_global" } else { "P3_project" }.into(),
+                winner_label: format!("生效规则 {}", first.path),
+                winner_source_path: Some(first.path.clone()),
+                overridden_label: format!("被遮蔽规则 {}", r.path),
+                overridden_source_path: Some(r.path.clone()),
                 saved_tokens: 0,
                 overridable: false,
                 flipped: false,
+                conflict_key: Some(conflict_fingerprint(
+                    "rule_shadowed",
+                    &r.path,
+                    Some(&first.raw_path),
+                    Some(&r.raw_path),
+                )),
+                winner_raw_path: Some(first.raw_path.clone()),
+                overridden_raw_path: Some(r.raw_path.clone()),
+                disable_target_kind: Some("rule_path".into()),
+                disable_target_value: Some(r.raw_path.clone()),
+            });
+        }
+    }
+    for (i, r) in loaded_rules.iter().enumerate() {
+        if let Some(first) = loaded_rules[..i].iter().find(|x| x.content_hash == r.content_hash) {
+            out.push(RuleResolutionEntry {
+                slot: "rule_duplicate".into(),
+                kind: "conflict_overridden".into(),
+                winner_layer: if first.layer == "user_global" { "P4_user_global" } else { "P3_project" }.into(),
+                winner_label: format!("保留规则 {}", first.path),
+                winner_source_path: Some(first.path.clone()),
+                overridden_label: format!("重复规则 {}", r.path),
+                overridden_source_path: Some(r.path.clone()),
+                saved_tokens: 0,
+                overridable: false,
+                flipped: false,
+                conflict_key: Some(conflict_fingerprint(
+                    "rule_duplicate",
+                    &r.path,
+                    Some(&first.raw_path),
+                    Some(&r.raw_path),
+                )),
+                winner_raw_path: Some(first.raw_path.clone()),
+                overridden_raw_path: Some(r.raw_path.clone()),
+                disable_target_kind: Some("rule_path".into()),
+                disable_target_value: Some(r.raw_path.clone()),
             });
         }
     }
 
-    // 6. 槽位 mcp_collision（只读阶段禁写用户外部工具 + 同名外部工具服务冲突）
+    // 5. 槽位 skill_sop_overlap（同名 Skill 跨层遮蔽提醒；被遮蔽版已在工作台差量停用后不再提示）
+    for sk in ctx.profile.skills.iter().filter(|s| s.shadowed_by.is_some() && !s.overridden) {
+        let win = ctx
+            .profile
+            .skills
+            .iter()
+            .find(|w| w.shadowed_by.is_none() && w.name.eq_ignore_ascii_case(&sk.name));
+        let winner_disp = win
+            .map(|w| w.path.clone())
+            .or_else(|| sk.shadowed_by.clone())
+            .unwrap_or_else(|| sk.name.clone());
+        let winner_raw = win.map(|w| w.raw_path.clone());
+        out.push(RuleResolutionEntry {
+            slot: "skill_sop_overlap".into(),
+            kind: "conflict_overridden".into(),
+            winner_layer: if ctx.profile.agent_id == "claude" { "P4_user_global" } else { "P3_project" }.into(),
+            winner_label: format!("生效 Skill `{}`（{}）", sk.name, winner_disp),
+            winner_source_path: Some(winner_disp),
+            overridden_label: format!("同名被遮蔽 Skill `{}`（{}）", sk.name, sk.path),
+            overridden_source_path: Some(sk.path.clone()),
+            saved_tokens: 0,
+            overridable: false,
+            flipped: false,
+            conflict_key: Some(conflict_fingerprint(
+                "skill_sop_overlap",
+                &sk.name,
+                winner_raw.as_deref(),
+                Some(&sk.raw_path),
+            )),
+            winner_raw_path: winner_raw,
+            overridden_raw_path: Some(sk.raw_path.clone()),
+            disable_target_kind: Some("skill_path".into()),
+            disable_target_value: Some(sk.raw_path.clone()),
+        });
+    }
+
+    // 6. 槽位 mcp_collision（只读阶段禁写用户外部工具 + 同名外部工具服务冲突 + 多处同名遮蔽）
+    for lost in ctx.shadowed_mcps.iter().filter(|m| !m.overridden) {
+        let Some(win) = ctx.profile.mcps.iter().find(|m| m.effective_enabled && m.name == lost.name) else {
+            continue;
+        };
+        if win.source_path == lost.source_path {
+            continue;
+        }
+        let target_val = format!("{}@{}", lost.name.to_ascii_lowercase(), normalize_path_key(&lost.raw_source_path));
+        out.push(RuleResolutionEntry {
+            slot: "mcp_shadowed".into(),
+            kind: "conflict_overridden".into(),
+            winner_layer: "P3_project".into(),
+            winner_label: format!("生效外部服务 `{}`（{}）", win.name, win.source_path),
+            winner_source_path: Some(win.source_path.clone()),
+            overridden_label: format!("同名被遮蔽外部服务 `{}`（{}）", lost.name, lost.source_path),
+            overridden_source_path: Some(lost.source_path.clone()),
+            saved_tokens: 0,
+            overridable: false,
+            flipped: false,
+            conflict_key: Some(conflict_fingerprint(
+                "mcp_shadowed",
+                &lost.name,
+                Some(&win.raw_source_path),
+                Some(&lost.raw_source_path),
+            )),
+            winner_raw_path: Some(win.raw_source_path.clone()),
+            overridden_raw_path: Some(lost.raw_source_path.clone()),
+            disable_target_kind: Some("mcp_path".into()),
+            disable_target_value: Some(target_val),
+        });
+    }
+
     let dp_set: HashSet<String> = devpulse_mcp_names
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -394,6 +607,11 @@ pub fn arbitrate_six_slots(
                 saved_tokens: m.estimated_schema_tokens,
                 overridable: false,
                 flipped: false,
+                conflict_key: None,
+                winner_raw_path: None,
+                overridden_raw_path: Some(m.raw_source_path.clone()),
+                disable_target_kind: None,
+                disable_target_value: None,
             });
         } else if dp_set.contains(&m.name.to_ascii_lowercase()) {
             let (use_dp, flipped) = prefer_devpulse_for("mcp_collision");
@@ -412,6 +630,16 @@ pub fn arbitrate_six_slots(
                 saved_tokens: 0,
                 overridable: true,
                 flipped,
+                conflict_key: Some(conflict_fingerprint(
+                    "mcp_collision",
+                    &m.name,
+                    Some(&m.raw_source_path),
+                    Some(&m.raw_source_path),
+                )),
+                winner_raw_path: Some(m.raw_source_path.clone()),
+                overridden_raw_path: None,
+                disable_target_kind: Some("mcp_name".into()),
+                disable_target_value: Some(m.name.clone()),
             });
         }
     }
