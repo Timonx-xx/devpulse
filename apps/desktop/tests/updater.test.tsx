@@ -311,7 +311,10 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
 
 test("显示用版本号去掉旧分支后缀，整段文字与文件名同样处理", async () => {
   expect(displayVersion("v0.2.53-v2-rust.b3c46d3f")).toBe("v0.2.53");
+  expect(displayVersion("v0.2.76-v2-rust.g03623308")).toBe("v0.2.76");
+  expect(displayVersion("v0.2.76")).toBe("v0.2.76");
   expect(displayVersion("DevPulse_0.2.53-v2-rust.b3c46d3f_x64-setup.exe")).toBe("DevPulse_0.2.53_x64-setup.exe");
+  expect(displayVersion("DevPulse_0.2.76-v2-rust.g03623308_x64-setup.exe")).toBe("DevPulse_0.2.76_x64-setup.exe");
   expect(displayVersion("v0.3.0-beta.1")).toBe("v0.3.0-beta.1");
   await act(async () => {
     actions.setUpdateRollback({

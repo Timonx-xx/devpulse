@@ -894,9 +894,10 @@ fn tag_matches_commit(tag: &str, commit: &str) -> bool {
     tag.to_ascii_lowercase()
         .split(['.', '-', '_', '+'])
         .any(|tok| {
-            tok.len() >= 7
-                && tok.bytes().all(|b| b.is_ascii_hexdigit())
-                && (tok.starts_with(&c) || c.starts_with(tok))
+            let hex = tok.strip_prefix('g').unwrap_or(tok);
+            hex.len() >= 7
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && (hex.starts_with(&c) || c.starts_with(hex))
         })
 }
 
@@ -1866,8 +1867,8 @@ mod tests {
     #[test]
     fn injected_version_tracks_release_tag_or_package() {
         let expected = build_tag()
-            .filter(|tag| parse_semver(tag).is_some())
             .map(|tag| tag.trim_start_matches(['v', 'V']))
+            .filter(|ver| semver::Version::parse(ver).is_ok())
             .unwrap_or(env!("CARGO_PKG_VERSION"));
         assert_eq!(env!("DEVPULSE_VERSION"), expected);
     }
@@ -1909,6 +1910,25 @@ mod tests {
             Some("v0.2.36-v2-rust.726173c0"),
             Some("726173c"),
             "0.2.36-v2-rust.726173c0"
+        ));
+        // 正式版纯 SemVer 与带 g 前缀短提交号均可从旧版 -v2-rust.<sha> 平滑升级并匹配提交
+        assert!(is_newer_release(
+            "0.2.74-v2-rust.64d2a1b1",
+            Some("v0.2.74-v2-rust.64d2a1b1"),
+            Some("64d2a1b"),
+            "0.2.76"
+        ));
+        assert!(is_newer_release(
+            "0.2.74-v2-rust.64d2a1b1",
+            Some("v0.2.74-v2-rust.64d2a1b1"),
+            Some("64d2a1b"),
+            "v0.2.76-v2-rust.g03623308"
+        ));
+        assert!(!is_newer_release(
+            "0.2.0",
+            None,
+            Some("0362330"),
+            "v0.2.76-v2-rust.g03623308"
         ));
         // 非三段式 tag（如 v1-pds-final）不应触发误报
         assert!(!is_newer_release("0.2.0", None, None, "v1-pds-final"));
@@ -1960,6 +1980,48 @@ mod tests {
             "dW50cnVzdGVkIGNvbW1lbnQ6IG1hYwo="
         );
         assert!(manifest.download_url("linux-x86_64").is_err());
+
+        // 纯 SemVer 与 g 前缀短 SHA 可被 Tauri updater 严格 SemVer 解析；前导零纯数字段应被拒绝
+        let clean_raw = serde_json::json!({
+            "version": "0.2.76",
+            "notes": "DevPulse v0.2.76",
+            "pub_date": "2026-12-26T12:00:00Z",
+            "platforms": {
+                "windows-x86_64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=",
+                    "url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.76/DevPulse_0.2.76_x64-setup.exe"
+                }
+            }
+        });
+        let clean_manifest: RemoteRelease = serde_json::from_value(clean_raw).unwrap();
+        assert_eq!(clean_manifest.version.to_string(), "0.2.76");
+
+        let g_prefixed_raw = serde_json::json!({
+            "version": "0.2.76-v2-rust.g03623308",
+            "notes": "DevPulse v0.2.76-v2-rust.g03623308",
+            "pub_date": "2026-12-26T12:00:00Z",
+            "platforms": {
+                "windows-x86_64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=",
+                    "url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.76-v2-rust.g03623308/DevPulse_0.2.76-v2-rust.g03623308_x64-setup.exe"
+                }
+            }
+        });
+        let g_manifest: RemoteRelease = serde_json::from_value(g_prefixed_raw).unwrap();
+        assert_eq!(g_manifest.version.to_string(), "0.2.76-v2-rust.g03623308");
+
+        let invalid_leading_zero_raw = serde_json::json!({
+            "version": "0.2.75-v2-rust.03623308",
+            "notes": "invalid semver",
+            "pub_date": "2026-12-26T12:00:00Z",
+            "platforms": {
+                "windows-x86_64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=",
+                    "url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.75-v2-rust.03623308/DevPulse.exe"
+                }
+            }
+        });
+        assert!(serde_json::from_value::<RemoteRelease>(invalid_leading_zero_raw).is_err());
     }
 
     #[test]

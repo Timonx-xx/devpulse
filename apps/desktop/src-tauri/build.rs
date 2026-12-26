@@ -37,16 +37,25 @@ fn main() {
         println!("cargo:rustc-env=DEVPULSE_BUILD_SHA={sha}");
     }
 
-    let tag = std::env::var("DEVPULSE_RELEASE_TAG")
+    let env_tag = std::env::var("DEVPULSE_RELEASE_TAG")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let tag = env_tag
+        .clone()
         .or_else(|| git_stdout(&["describe", "--tags", "--exact-match"]));
     let version = tag
         .as_deref()
         .map(|t| t.strip_prefix(['v', 'V']).unwrap_or(t))
         .filter(|v| semver::Version::parse(v).is_ok())
-        .unwrap_or(env!("CARGO_PKG_VERSION"));
+        .unwrap_or_else(|| {
+            if let Some(ref bad) = env_tag {
+                println!(
+                    "cargo:warning=DEVPULSE_RELEASE_TAG `{bad}` 不是合法 SemVer 2.0.0，已回退 CARGO_PKG_VERSION"
+                );
+            }
+            env!("CARGO_PKG_VERSION")
+        });
     println!("cargo:rustc-env=DEVPULSE_VERSION={version}");
     if let Some(tag) = tag {
         println!("cargo:rustc-env=DEVPULSE_BUILD_TAG={tag}");
