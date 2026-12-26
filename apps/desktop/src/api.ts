@@ -395,7 +395,12 @@ export interface TeamActivityItem {
   title: string;
   summary: string;
   status: string;
+  source_kind?: string;
+  actor_id?: string;
   actor_name: string;
+  from_user?: string | null;
+  to_user?: string | null;
+  related_to_me?: boolean;
   project_id: string | null;
   project_name: string | null;
   source_url: string | null;

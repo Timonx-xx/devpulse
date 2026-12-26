@@ -37,7 +37,8 @@ import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
 import { TeamBackup } from "./TeamBackup";
 import { StoreSection } from "./StoreSection";
-import { TeamActivityRow } from "./OverviewPage";
+import { TeamActivityFeed } from "../components/TeamActivityFeed";
+import type { ActivityScope } from "../activityFeed";
 import { TeamFeishuSection } from "./TeamFeishuSection";
 
 export { startCapsuleFromTask } from "./CapsulesPage";
@@ -1005,6 +1006,7 @@ function TeamHome({
   const [migrationBanner, setMigrationBanner] = useState<{ status: string; target: string | null } | null>(null);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);
   const [activityProjectFilter, setActivityProjectFilter] = useState<string>("");
+  const [activityScope, setActivityScope] = useState<ActivityScope>("mine");
   const [invites, setInvites] = useState<HubInvite[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -1030,12 +1032,12 @@ function TeamHome({
   const parsedMaxUses = Number.parseInt(maxUsesText.trim(), 10);
   const validMaxUses = Number.isFinite(parsedMaxUses) && parsedMaxUses >= 1 && parsedMaxUses <= 100;
 
-  const load = async (manual = false, nextActivityProject = activityProjectFilter) => {
+  const load = async (manual = false, nextActivityProject = activityProjectFilter, nextScope = activityScope) => {
     if (manual) setRefreshing(true);
     try {
-      const actUrl = nextActivityProject
-        ? `/api/activity?project_id=${encodeURIComponent(nextActivityProject)}`
-        : "/api/activity";
+      const qs = new URLSearchParams({ limit: "100", scope: nextScope });
+      if (nextActivityProject) qs.set("project_id", nextActivityProject);
+      const actUrl = `/api/activity?${qs.toString()}`;
       const projUrl = isAdmin ? "/api/projects?all=true" : "/api/projects";
       const [p, u, a] = await Promise.all([
         api.hub("GET", projUrl, undefined, spaceId),
@@ -1079,7 +1081,7 @@ function TeamHome({
   };
 
   useEffect(() => {
-    load(false, activityProjectFilter);
+    load(false, activityProjectFilter, activityScope);
     checkMigrationBanner();
     api.hubStreamStatus()
       .then((list) => {
@@ -1092,7 +1094,7 @@ function TeamHome({
     const scheduleRefresh = () => {
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        load(false, activityProjectFilter);
+        load(false, activityProjectFilter, activityScope);
       }, 150);
     };
 
@@ -1122,14 +1124,14 @@ function TeamHome({
     window.addEventListener("dp-hub-feishu-updated", onFeishuUpdated);
 
     // SSE 正常工作时不再高频轮询；仅保留 60 秒低频兜底防止极端代理丢包
-    const fallbackTimer = setInterval(() => load(false, activityProjectFilter), 60_000);
+    const fallbackTimer = setInterval(() => load(false, activityProjectFilter, activityScope), 60_000);
     return () => {
       clearTimeout(debounceTimer);
       clearInterval(fallbackTimer);
       window.removeEventListener("dp-hub-feishu-updated", onFeishuUpdated);
       un.then((f) => f());
     };
-  }, [spaceId, activityProjectFilter]);
+  }, [spaceId, activityProjectFilter, activityScope]);
 
   const now = Date.now();
   const memberStats = useMemo(() => {
@@ -2129,19 +2131,13 @@ function TeamHome({
                 </button>
               </div>
 
-              {activity.length === 0 ? (
-                <div className="empty">
-                  <Icon name="relay" size={26} className="empty-i" />
-                  <span>当前项目暂无协作动态</span>
-                  <span className="muted small">这里显示胶囊交接、任务认领、飞书提单和知识库更新。</span>
-                </div>
-              ) : (
-                <div className="list">
-                  {activity.map((item) => (
-                    <TeamActivityRow key={item.id} item={item} />
-                  ))}
-                </div>
-              )}
+              <TeamActivityFeed
+                items={activity}
+                me={team.user}
+                scope={activityScope}
+                onScopeChange={setActivityScope}
+                defaultLimit={10}
+              />
             </>
           )}
         </div>

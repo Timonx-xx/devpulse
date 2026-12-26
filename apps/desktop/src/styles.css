@@ -2151,3 +2151,16 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .agent-setup { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; flex: 1 1 100%; min-width: 0; font-size: 12px; margin: 4px 0; }
 .agent-setup code, .agent-setup-preview { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; background: var(--code); padding: 5px 8px; border-radius: var(--r-sm); }
 .agent-setup code { flex: 1 1 160px; min-width: 0; }
+
+/* 协作动态降噪：范围/类型筛选、同源批量同步折叠组与展开更多 */
+.act-feed { display: flex; flex-direction: column; gap: 8px; }
+.act-feed.compact { gap: 6px; }
+.act-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.act-scope { padding-right: 6px; border-right: 1px solid var(--sep); }
+.act-batch { display: flex; flex-direction: column; }
+.act-batch-ico { flex: none; width: 22px; height: 22px; display: grid; place-items: center; border-radius: 6px; background: var(--fill); color: var(--l2); }
+.act-batch.open > .act-batch-head .act-batch-ico { background: var(--accent-bg); color: var(--accent); }
+.act-batch-pill { background: var(--accent-bg); color: var(--accent); }
+.act-batch-children { display: flex; flex-direction: column; margin: 2px 0 6px 18px; padding-left: 10px; border-left: 2px solid var(--sep); }
+.act-more { display: flex; justify-content: center; padding-top: 4px; }
+.act-empty-inline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

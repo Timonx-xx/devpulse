@@ -5,7 +5,8 @@ import { ProjectDot } from "../components/SessionInfo";
 import { api, onHubEvent, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief, type TeamActivityItem } from "../api";
 import { actions, activeTeamOf, onPulse, scopedProjectsOf, scopedTasksOf, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
-import { Avatar } from "../components/Status";
+import { TeamActivityFeed, TeamActivityRow } from "../components/TeamActivityFeed";
+import type { ActivityScope } from "../activityFeed";
 import { Toolbar } from "../components/Toolbar";
 import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
@@ -81,6 +82,7 @@ function LiveView() {
   const { choice: activeModel, models } = useAgentModel(activeAgentId);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);
+  const [activityScope, setActivityScope] = useState<ActivityScope>("mine");
   const [pick, setPick] = useState<Pick>(null);
   const hub: HubState | null = activeTeam
     ? {
@@ -104,7 +106,10 @@ function LiveView() {
     }
     const sid = activeTeam.space_id;
     const fetchActivity = () => {
-      api.hub("GET", "/api/activity?limit=12", undefined, sid).then((r) => setActivity(r.activity ?? [])).catch(() => {});
+      api
+        .hub("GET", `/api/activity?limit=60&scope=${activityScope}`, undefined, sid)
+        .then((r) => setActivity(r.activity ?? []))
+        .catch(() => {});
     };
     fetchActivity();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -123,7 +128,7 @@ function LiveView() {
       clearTimeout(timer);
       un.then((f) => f());
     };
-  }, [activeTeam?.space_id, activeTeam?.connected]);
+  }, [activeTeam?.space_id, activeTeam?.connected, activityScope]);
 
   const tasks = allTasks.filter((t) => !t.archived_at);
   const shown = tasks.filter((t) => !pick || (!hub && pick.kind === "device") || (pick.kind === "project" ? t.project_id === pick.id : briefs[t.id]?.exec_device === pick.id));
@@ -199,14 +204,16 @@ function LiveView() {
       {hub?.connected && (
         <Section
           title="团队协作动态"
-          count={activity.length}
           aside={<button className="link" onClick={() => actions.go({ kind: "capsules" })}>协作胶囊…</button>}
         >
-          {activity.length === 0 ? (
-            <p className="ov-none">暂无协作动态，团队认领任务或交接胶囊后会显示在这里。</p>
-          ) : (
-            activity.map((a) => <TeamActivityRow key={a.id} item={a} />)
-          )}
+          <TeamActivityFeed
+            items={activity}
+            me={hub.user}
+            scope={activityScope}
+            onScopeChange={setActivityScope}
+            defaultLimit={5}
+            compact
+          />
         </Section>
       )}
     </>
@@ -246,23 +253,4 @@ function AttentionRow({ t, b, place }: { t: Task; b?: TaskBrief; place: string }
   );
 }
 
-export function TeamActivityRow({ item }: { item: TeamActivityItem }) {
-  const onClick = () => {
-    if (item.kind === "kb") actions.go({ kind: "docs" });
-    else actions.go({ kind: "capsules" });
-  };
-  return (
-    <button type="button" className="lrow" onClick={onClick}>
-      <Avatar name={item.actor_name || "?"} />
-      <span className="lrow-t">
-        <b>{item.title}</b>
-        <small>
-          {item.actor_name} · {item.summary}
-          {item.project_name ? ` · ${item.project_name}` : ""}
-        </small>
-      </span>
-      <span className="pill">{item.badge}</span>
-      <time>{timeAgo(item.at)}</time>
-    </button>
-  );
-}
+export { TeamActivityRow };
