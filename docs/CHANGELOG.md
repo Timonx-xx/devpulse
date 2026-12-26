@@ -1,5 +1,12 @@
 # 变更记录
 
+## Codex `config.toml` 布尔类型错误精准定位、true/false 交互修复与自动重跑 AI 连通测试（Hub 同步：无需升级 Hub，纯桌面端修复，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端与 Runner 层本机 Codex 配置诊断修复，不涉及 Hub 服务端接口或数据库变更（Schema 仍为 v9），无需升级 Hub。
+- **报错行原文、前后上下文与具体开关精准定位**：升级 `devpulse-runner::codex_config`（基于 `toml_edit::Document` 保留精确字节 span 与行号），支持定位空表 `{}`、多键子表（如 `[features.multi_agent]`）、任意嵌套布尔路径（如 `analytics.enabled`、`mcp_servers.*.enabled`）及仅含行号的报错，返回具体哪一个开关被写成了表/错误类型与脱敏后的报错行原文及前后上下文（邻近凭据自动打码）；即使在 TOML 语法错误或无法推断具体开关名时，也直接展示定位行上下文而不再让用户自己翻行；同时补全 `codex::probe` 对 `configWarning` / `stderr` 配置错误的捕获，避免坏配置被静默吞掉。
+- **「设为 true / 设为 false」双按钮交互修复与表头保护**：支持按用户显式选择（`codex_config_repair(choices)`）精准改写目标开关，修正原配置无显式 `[features]` 父表头时替换子表导致表头丢失的风险，并在写入前先生成 `.bak` 原子备份、落盘回读与隔离 `CODEX_HOME` 跑 `codex features list` 校验（失败自动回滚）；支持多处错误逐项修复。
+- **修复后全入口自动重跑 AI 连通测试**：新增通用交互组件 `CodexConfigFixer` 并接入环境自检中心（`EnvCheckPage`）、报错卡片（`HumanErrorCard`）、新任务页、Agent 设置页与胶囊恢复面板，用户点选「设为 true」或「设为 false」并校验通过后立即自动重跑 5 秒 AI 连通实测并回显最新回执与状态。
+
 ## 反馈与诊断页响应式布局修复、入口合并与定时自动检查更新（Hub 同步：无需升级 Hub，纯桌面端更新，Schema 仍为 v9）
 
 - **Hub 同步说明**：本次为纯桌面端 UI 布局修复与自动更新定时自检功能，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），无需升级 Hub。
