@@ -20,7 +20,14 @@ export type View =
   | { kind: "capsules"; hubId?: string; localId?: string; at?: number }
   | { kind: "feishu"; projectId?: string; /** 打开时定位到待处理的 @我；itemId 指定单条 */ mentions?: boolean; itemId?: string; at?: number }
   | { kind: "team"; connect?: boolean; storeItem?: string; at?: number }
-  | { kind: "settings"; pane?: string };
+  | {
+      kind: "settings";
+      pane?: string;
+      agentId?: string;
+      projectId?: string;
+      agentTab?: "rules" | "skills" | "mcp" | "conflicts";
+      at?: number;
+    };
 
 export interface LiveProgress {
   stage: string;

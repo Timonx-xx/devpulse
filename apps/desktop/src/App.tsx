@@ -233,7 +233,16 @@ export default function App() {
       page = <TeamPage key={view.connect ? "connect" : `home-${view.at ?? ""}`} connectMode={view.connect} storeItem={view.storeItem} />;
       break;
     case "settings":
-      page = <SettingsPage key={view.pane} initial={view.pane} />;
+      page = (
+        <SettingsPage
+          key={`${view.pane ?? ""}-${view.agentId ?? ""}-${view.projectId ?? ""}-${view.agentTab ?? ""}-${view.at ?? ""}`}
+          initial={view.pane}
+          agentId={view.agentId}
+          projectId={view.projectId}
+          agentTab={view.agentTab}
+          focusAt={view.at}
+        />
+      );
       break;
   }
 

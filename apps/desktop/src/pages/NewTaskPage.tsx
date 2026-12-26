@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, errText, timeAgo, type AgentProbe, type CodexProbe, type DocsState, type KnowledgeManifest, type PilotEnvCheck, type TaskProfile } from "../api";
+import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type CodexProbe, type DocsState, type IgnoredConflictEntry, type KnowledgeManifest, type PilotEnvCheck, type RuleResolutionEntry, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
@@ -127,10 +127,12 @@ export function NewTaskPage({
   const [baseRef, setBaseRef] = useState<string | null>(initialBaseRef ?? null);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [kbPlan, setKbPlan] = useState<KnowledgeManifest | null>(null);
+  const [kbPlanRev, setKbPlanRev] = useState(0);
   const [pinnedKb, setPinnedKb] = useState<string[]>([]);
   const [excludedKb, setExcludedKb] = useState<string[]>([]);
   const [taskProfileOverride, setTaskProfileOverride] = useState<TaskProfile | null>(null);
   const [slotOverrides, setSlotOverrides] = useState<Record<string, string>>({});
+  const lastKbRevRef = useRef(0);
   const [reqDraft, setReqDraft] = useState<DraftRequirementValue | null>(null);
   const [reqModalOpen, setReqModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -324,6 +326,8 @@ export function NewTaskPage({
       return;
     }
     let off = false;
+    const immediate = lastKbRevRef.current !== kbPlanRev;
+    lastKbRevRef.current = kbPlanRev;
     const t = setTimeout(
       () =>
         api
@@ -339,13 +343,141 @@ export function NewTaskPage({
           })
           .then((m) => !off && setKbPlan(m))
           .catch(() => !off && setKbPlan(null)),
-      260,
+      immediate ? 0 : 260,
     );
     return () => {
       off = true;
       clearTimeout(t);
     };
-  }, [prompt, projectId, scratch, settings?.knowledge_off, pinnedKb, excludedKb, agentId, readOnly, taskProfileOverride, reqDraft, fromCapsule, slotOverrides]);
+  }, [prompt, projectId, scratch, settings?.knowledge_off, pinnedKb, excludedKb, agentId, readOnly, taskProfileOverride, reqDraft, fromCapsule, slotOverrides, kbPlanRev]);
+
+  const mutateAgentOverrideScope = async (
+    updater: (cur: AgentOverrideScope) => AgentOverrideScope,
+    okTitle: string,
+    okBody: string,
+  ) => {
+    try {
+      const ov = await api.agentExtensionOverridesGet();
+      const targetProject = projectId || null;
+      const empty: AgentOverrideScope = {
+        disabled_skills: [],
+        disabled_skill_paths: [],
+        disabled_rule_paths: [],
+        disabled_mcps: [],
+        disabled_mcp_paths: [],
+        readonly_marked_mcps: [],
+        arbitration_mode: null,
+        slot_overrides: {},
+        ignored_conflicts: [],
+      };
+      const base: AgentOverrideScope = targetProject
+        ? (ov.projects?.[targetProject]?.[agentId] ?? empty)
+        : (ov.global?.[agentId] ?? empty);
+      const next = updater({
+        ...empty,
+        ...base,
+        disabled_skills: [...(base.disabled_skills ?? [])],
+        disabled_skill_paths: [...(base.disabled_skill_paths ?? [])],
+        disabled_rule_paths: [...(base.disabled_rule_paths ?? [])],
+        disabled_mcps: [...(base.disabled_mcps ?? [])],
+        disabled_mcp_paths: [...(base.disabled_mcp_paths ?? [])],
+        readonly_marked_mcps: [...(base.readonly_marked_mcps ?? [])],
+        slot_overrides: { ...(base.slot_overrides ?? {}) },
+        ignored_conflicts: [...(base.ignored_conflicts ?? [])],
+      });
+      await api.agentExtensionOverridesSave(agentId, targetProject, next);
+      setKbPlanRev((v) => v + 1);
+      toast(okTitle, okBody, "success");
+    } catch (e) {
+      toastError(e, "更新规则冲突设置失败");
+    }
+  };
+
+  const handleDisableShadowed = async (entry: RuleResolutionEntry) => {
+    if (!entry.disable_target_kind || !entry.disable_target_value) return;
+    const val = entry.disable_target_value;
+    const norm = (s: string) => s.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    await mutateAgentOverrideScope(
+      (cur) => {
+        if (entry.disable_target_kind === "skill_path") {
+          if (!cur.disabled_skill_paths!.some((p) => norm(p) === norm(val))) cur.disabled_skill_paths!.push(val);
+        } else if (entry.disable_target_kind === "rule_path") {
+          if (!cur.disabled_rule_paths!.some((p) => norm(p) === norm(val))) cur.disabled_rule_paths!.push(val);
+        } else if (entry.disable_target_kind === "mcp_path") {
+          if (!cur.disabled_mcp_paths!.some((p) => norm(p) === norm(val))) cur.disabled_mcp_paths!.push(val);
+        } else if (entry.disable_target_kind === "mcp_name") {
+          if (!cur.disabled_mcps.includes(val)) cur.disabled_mcps.push(val);
+        }
+        return cur;
+      },
+      "已保留生效版并停用被遮蔽版",
+      "仅保存在 DevPulse 差量启停中，未删除文件也未改写原生配置",
+    );
+  };
+
+  const handleRevealConflictPaths = async (paths: string[]) => {
+    try {
+      const n = await api.revealAgentConflictPaths(agentId, paths, projectId || null);
+      toast(n >= 2 ? `已打开 ${n} 处文件位置对比` : "已打开文件位置", undefined, "success");
+    } catch (e) {
+      toastError(e, "打开文件位置失败");
+    }
+  };
+
+  const handleIgnoreConflict = async (entry: RuleResolutionEntry) => {
+    const key =
+      entry.conflict_key?.trim() ||
+      `${entry.slot}|${entry.winner_raw_path ?? entry.winner_source_path ?? ""}|${entry.overridden_raw_path ?? entry.overridden_source_path ?? ""}`;
+    const ignored: IgnoredConflictEntry = {
+      key,
+      label: `${entry.winner_label} ← ${entry.overridden_label}`,
+      winner_path: entry.winner_raw_path ?? entry.winner_source_path ?? null,
+      loser_path: entry.overridden_raw_path ?? entry.overridden_source_path ?? null,
+    };
+    await mutateAgentOverrideScope(
+      (cur) => ({
+        ...cur,
+        ignored_conflicts: [...(cur.ignored_conflicts ?? []).filter((i) => i.key !== key), ignored],
+      }),
+      "已忽略此冲突",
+      "同名同路径冲突将不再提示，可在展开明细或设置中随时撤销",
+    );
+  };
+
+  const handleUndoIgnoreConflict = async (conflictKey: string) => {
+    try {
+      const ov = await api.agentExtensionOverridesGet();
+      const targetProject = projectId || null;
+      const cleanScope = (scope?: AgentOverrideScope): AgentOverrideScope | null => {
+        if (!scope?.ignored_conflicts?.some((i) => i.key === conflictKey)) return null;
+        return {
+          ...scope,
+          ignored_conflicts: scope.ignored_conflicts.filter((i) => i.key !== conflictKey),
+        };
+      };
+      if (targetProject) {
+        const nextProj = cleanScope(ov.projects?.[targetProject]?.[agentId]);
+        if (nextProj) await api.agentExtensionOverridesSave(agentId, targetProject, nextProj);
+      }
+      const nextGlobal = cleanScope(ov.global?.[agentId]);
+      if (nextGlobal) await api.agentExtensionOverridesSave(agentId, null, nextGlobal);
+      setKbPlanRev((v) => v + 1);
+      toast("已撤销忽略该冲突", "若冲突仍存在将重新提示", "success");
+    } catch (e) {
+      toastError(e, "撤销忽略失败");
+    }
+  };
+
+  const handleOpenProjectSlim = (tab: "rules" | "skills" | "mcp" | "conflicts" = "conflicts") => {
+    actions.go({
+      kind: "settings",
+      pane: "engine",
+      agentId,
+      projectId: projectId || undefined,
+      agentTab: tab,
+      at: Date.now(),
+    });
+  };
 
   const chosen = models?.find((m) => (modelChoice.model ? m.id === modelChoice.model : m.is_default));
   const noImage = !!chosen && !chosen.images && att.list.some((a) => a.kind === "image");
@@ -754,6 +886,7 @@ export function NewTaskPage({
             <div className="nt-kb-wrap">
               <KbContextBill
                 projectId={projectId}
+                agentId={agentId}
                 manifest={kbPlan}
                 pinned={pinnedKb}
                 excluded={excludedKb}
@@ -764,6 +897,11 @@ export function NewTaskPage({
                 onFlipSlot={(slot, nextSide) =>
                   setSlotOverrides((prev) => ({ ...prev, [slot]: nextSide }))
                 }
+                onDisableShadowed={handleDisableShadowed}
+                onRevealConflictPaths={handleRevealConflictPaths}
+                onIgnoreConflict={handleIgnoreConflict}
+                onUndoIgnoreConflict={handleUndoIgnoreConflict}
+                onOpenProjectSlim={handleOpenProjectSlim}
                 onChangePrefs={(nextPinned, nextExcluded) => {
                   setPinnedKb(nextPinned);
                   setExcludedKb(nextExcluded);

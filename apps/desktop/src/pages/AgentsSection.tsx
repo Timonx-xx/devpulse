@@ -16,6 +16,8 @@ import {
   type AgentVersionInfo,
   type EngineSettings,
   type ExplorerTier,
+  type IgnoredConflictEntry,
+  type NativeConflictItem,
   type RuleArbitrationMode,
 } from "../api";
 import { actions, getState, toast, toastError, useStore } from "../store";
@@ -41,14 +43,28 @@ const DRIVER_OPTIONS: { value: AgentDriver; label: string; hint: string }[] = [
   { value: "codex_app_server", label: "原生 Codex App-Server", hint: "codex app-server JSON-RPC" },
 ];
 
-export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: EngineSettings) => void }) {
+export function AgentsSection({
+  s,
+  save,
+  initialAgentId,
+  initialProjectId,
+  initialTab,
+  focusAt,
+}: {
+  s: EngineSettings;
+  save: (next: EngineSettings) => void;
+  initialAgentId?: string;
+  initialProjectId?: string;
+  initialTab?: ResourceTab;
+  focusAt?: number;
+}) {
   const discovered = useStore((st) => st.discoveredAgents);
   const versions = useStore((st) => st.agentVersions);
   const versionsChecking = useStore((st) => st.agentVersionsChecking);
   const upgrading = useStore((st) => st.agentUpgrading);
   const [scanning, setScanning] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(() => initialAgentId ?? null);
   const [probes, setProbes] = useState<Record<string, AgentProbe>>({});
   const [probingId, setProbingId] = useState<string | null>(null);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, AgentUpgradeResult>>({});
@@ -56,7 +72,15 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [profiles, setProfiles] = useState<Record<string, AgentNativeProfile>>({});
-  const [resTab, setResTab] = useState<ResourceTab>("rules");
+  const [resTab, setResTab] = useState<ResourceTab>(() => initialTab ?? "rules");
+
+  useEffect(() => {
+    if (initialAgentId) {
+      setExpanded(initialAgentId);
+      setEditingId(null);
+      setResTab(initialTab ?? "conflicts");
+    }
+  }, [initialAgentId, initialTab, focusAt]);
 
   const runScan = async (silent = false, checkVersions = false, forceRefresh = false) => {
     setScanning(true);
@@ -366,6 +390,8 @@ export function AgentsSection({ s, save }: { s: EngineSettings; save: (next: Eng
                   agent={item}
                   tab={resTab}
                   onTab={setResTab}
+                  initialProjectId={item.id === initialAgentId ? initialProjectId : undefined}
+                  focusAt={focusAt}
                   onGlobalProfile={(p) => setProfiles((prev) => ({ ...prev, [item.id]: p }))}
                 />
                 {item.found ? (
@@ -717,11 +743,19 @@ const MCP_SOURCE_LABEL: Record<string, string> = {
 function emptyOverrideScope(): AgentOverrideScope {
   return {
     disabled_skills: [],
+    disabled_skill_paths: [],
+    disabled_rule_paths: [],
     disabled_mcps: [],
+    disabled_mcp_paths: [],
     readonly_marked_mcps: [],
     arbitration_mode: null,
     slot_overrides: {},
+    ignored_conflicts: [],
   };
+}
+
+function normPathKey(raw: string): string {
+  return raw.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
 type ResourceTab = "rules" | "skills" | "mcp" | "conflicts";
@@ -741,16 +775,20 @@ function AgentResourcesInspector({
   agent,
   tab,
   onTab: setTab,
+  initialProjectId,
+  focusAt,
   onGlobalProfile,
 }: {
   agent: AgentDiscovery;
   tab: ResourceTab;
   onTab: (tab: ResourceTab) => void;
+  initialProjectId?: string;
+  focusAt?: number;
   onGlobalProfile: (p: AgentNativeProfile) => void;
 }) {
   const projects = useStore((st) => st.projects);
   const localProjects = useMemo(() => projects.filter((p) => Boolean(p.local_path)), [projects]);
-  const [scopeProjectId, setScopeProjectId] = useState<string>("");
+  const [scopeProjectId, setScopeProjectId] = useState<string>(() => initialProjectId ?? "");
   const [profile, setProfile] = useState<AgentNativeProfile | null>(null);
   const [overrides, setOverrides] = useState<AgentExtensionOverrides | null>(null);
   const [loading, setLoading] = useState(false);
@@ -759,6 +797,12 @@ function AgentResourcesInspector({
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [projectConflicts, setProjectConflicts] = useState<{ id: string; name: string; count: number }[]>([]);
+
+  useEffect(() => {
+    if (initialProjectId !== undefined) {
+      setScopeProjectId(initialProjectId);
+    }
+  }, [initialProjectId, focusAt]);
 
   const loadData = async (forceRefresh = false) => {
     setLoading(true);
@@ -902,10 +946,90 @@ function AgentResourcesInspector({
     );
   };
 
+  const disableConflictLoser = (c: NativeConflictItem) => {
+    if (!c.disable_target_kind || !c.disable_target_value) return;
+    const val = c.disable_target_value;
+    const next: AgentOverrideScope = {
+      ...emptyOverrideScope(),
+      ...currentScope,
+      disabled_skill_paths: [...(currentScope.disabled_skill_paths ?? [])],
+      disabled_rule_paths: [...(currentScope.disabled_rule_paths ?? [])],
+      disabled_mcp_paths: [...(currentScope.disabled_mcp_paths ?? [])],
+      disabled_mcps: [...(currentScope.disabled_mcps ?? [])],
+      ignored_conflicts: [...(currentScope.ignored_conflicts ?? [])],
+    };
+    if (c.disable_target_kind === "skill_path") {
+      if (!next.disabled_skill_paths!.some((p) => normPathKey(p) === normPathKey(val))) {
+        next.disabled_skill_paths!.push(val);
+      }
+    } else if (c.disable_target_kind === "rule_path") {
+      if (!next.disabled_rule_paths!.some((p) => normPathKey(p) === normPathKey(val))) {
+        next.disabled_rule_paths!.push(val);
+      }
+    } else if (c.disable_target_kind === "mcp_path") {
+      if (!next.disabled_mcp_paths!.some((p) => normPathKey(p) === normPathKey(val))) {
+        next.disabled_mcp_paths!.push(val);
+      }
+    } else if (c.disable_target_kind === "mcp_name") {
+      if (!next.disabled_mcps.includes(val)) {
+        next.disabled_mcps.push(val);
+      }
+    }
+    void saveScope(next, "已保留生效版并停用被遮蔽版");
+  };
+
+  const restoreDisabledPath = (kind: "skill_path" | "rule_path" | "mcp_path", target: string) => {
+    const k = normPathKey(target);
+    const next: AgentOverrideScope = {
+      ...emptyOverrideScope(),
+      ...currentScope,
+      disabled_skill_paths: (currentScope.disabled_skill_paths ?? []).filter((p) => kind !== "skill_path" || normPathKey(p) !== k),
+      disabled_rule_paths: (currentScope.disabled_rule_paths ?? []).filter((p) => kind !== "rule_path" || normPathKey(p) !== k),
+      disabled_mcp_paths: (currentScope.disabled_mcp_paths ?? []).filter((p) => kind !== "mcp_path" || normPathKey(p) !== k),
+    };
+    void saveScope(next, "已恢复该项");
+  };
+
+  const ignoreConflict = (c: NativeConflictItem) => {
+    const key = c.conflict_key?.trim() || `${c.kind}|${c.title}|${c.winner_path ?? ""}|${c.loser_path ?? ""}`;
+    const entry: IgnoredConflictEntry = {
+      key,
+      label: `${c.title}（${c.loser}）`,
+      winner_path: c.winner_path ?? null,
+      loser_path: c.loser_path ?? null,
+    };
+    const prev = currentScope.ignored_conflicts ?? [];
+    const nextIgnored = [...prev.filter((i) => i.key !== key), entry];
+    void saveScope(
+      { ...emptyOverrideScope(), ...currentScope, ignored_conflicts: nextIgnored },
+      "已忽略此冲突（可随时撤销）",
+    );
+  };
+
+  const undoIgnoreConflict = (key: string) => {
+    const nextIgnored = (currentScope.ignored_conflicts ?? []).filter((i) => i.key !== key);
+    void saveScope(
+      { ...emptyOverrideScope(), ...currentScope, ignored_conflicts: nextIgnored },
+      "已撤销忽略该冲突",
+    );
+  };
+
+  const revealConflictPaths = async (paths: string[]) => {
+    const clean = [...new Set(paths.map((p) => p.trim()).filter(Boolean))];
+    if (!clean.length) return;
+    try {
+      const n = await api.revealAgentConflictPaths(agent.id, clean, scopeProjectId || null);
+      toast(n >= 2 ? `已打开 ${n} 处文件位置对比` : "已打开文件位置", undefined, "success");
+    } catch (e) {
+      toastError(e, "打开文件位置失败");
+    }
+  };
+
   const rules = profile?.rules ?? [];
   const skills = profile?.skills ?? [];
   const mcps = profile?.mcps ?? [];
   const conflicts = profile?.conflicts ?? [];
+  const ignoredConflicts = currentScope.ignored_conflicts ?? [];
   const activeSkillCount = skills.filter((s) => s.effective_enabled).length;
 
   return (
@@ -962,28 +1086,57 @@ function AgentResourcesInspector({
           {conflicts.length === 0 && (
             <div className="muted small">{loading ? "正在扫描…" : scopeProjectId ? "该项目没有发现冲突" : "全局配置没有发现冲突"}</div>
           )}
-          {conflicts.map((c, i) => (
-            <div key={`${c.kind}-${i}`} className="agent-inspector-row">
-              <div className="agent-inspector-main">
-                <div className="agent-inspector-title">
-                  <span className="pill s-attention">{AREA_LABEL[c.area] ?? c.area}</span>
-                  <b>{c.title}</b>
+          {conflicts.map((c, i) => {
+            const comparePaths = [c.winner_path, c.loser_path].filter((p): p is string => Boolean(p && p.trim()));
+            return (
+              <div key={`${c.kind}-${i}`} className="agent-inspector-row">
+                <div className="agent-inspector-main">
+                  <div className="agent-inspector-title">
+                    <span className="pill s-attention">{AREA_LABEL[c.area] ?? c.area}</span>
+                    <b>{c.title}</b>
+                  </div>
+                  <dl className="agent-conflict">
+                    <dt>{c.kind === "mcp_same_target" || c.kind === "rule_duplicate" ? "已有" : "生效"}</dt>
+                    <dd title={c.winner_path ?? undefined}>{c.winner}</dd>
+                    <dt>{c.kind === "mcp_same_target" || c.kind === "rule_duplicate" ? "重复" : "未采用"}</dt>
+                    <dd title={c.loser_path ?? undefined}>{c.loser}</dd>
+                  </dl>
+                  <div className="muted small">{c.advice}</div>
+                  <div className="agent-conflict-acts">
+                    {c.disable_target_kind && c.disable_target_value && (
+                      <button type="button" className="link small" disabled={saving} onClick={() => disableConflictLoser(c)}>
+                        保留生效版并停用被遮蔽版
+                      </button>
+                    )}
+                    {comparePaths.length > 0 && (
+                      <button type="button" className="link small" onClick={() => void revealConflictPaths(comparePaths)}>
+                        {comparePaths.length >= 2 ? "打开两处文件位置对比" : "打开文件位置"}
+                      </button>
+                    )}
+                    <button type="button" className="link small" disabled={saving} onClick={() => ignoreConflict(c)}>
+                      忽略此冲突
+                    </button>
+                    <button type="button" className="link small" onClick={() => setTab(c.area)}>
+                      {`查看 ${AREA_LABEL[c.area] ?? ""}`}
+                    </button>
+                  </div>
                 </div>
-                <dl className="agent-conflict">
-                  <dt>{c.kind === "mcp_same_target" || c.kind === "rule_duplicate" ? "已有" : "生效"}</dt>
-                  <dd title={c.winner_path ?? undefined}>{c.winner}</dd>
-                  <dt>{c.kind === "mcp_same_target" || c.kind === "rule_duplicate" ? "重复" : "未采用"}</dt>
-                  <dd title={c.loser_path ?? undefined}>{c.loser}</dd>
-                </dl>
-                <div className="muted small">{c.advice}</div>
               </div>
-              <div className="agent-inspector-acts">
-                <button type="button" className="link small" onClick={() => setTab(c.area)}>
-                  {`查看 ${AREA_LABEL[c.area] ?? ""}`}
-                </button>
-              </div>
+            );
+          })}
+          {ignoredConflicts.length > 0 && (
+            <div className="agent-inspector-ignored">
+              <div className="muted small">已忽略的冲突（{ignoredConflicts.length} 项，同名同路径不再提示）：</div>
+              {ignoredConflicts.map((ig) => (
+                <div key={ig.key} className="agent-inspector-ignored-row">
+                  <span>{ig.label || ig.key}</span>
+                  <button type="button" className="link small" disabled={saving} onClick={() => undoIgnoreConflict(ig.key)}>
+                    撤销忽略
+                  </button>
+                </div>
+              ))}
             </div>
-          ))}
+          )}
           {!scopeProjectId && projectConflicts.length > 0 && (
             <div className="agent-inspector-note">
               <span>项目内：</span>
@@ -1005,11 +1158,12 @@ function AgentResourcesInspector({
             </div>
           ) : (
             rules.map((r) => (
-              <div key={r.raw_path} className="agent-inspector-row">
+              <div key={r.raw_path} className={"agent-inspector-row" + (r.overridden ? " is-dim" : "")}>
                 <div className="agent-inspector-main">
                   <div className="agent-inspector-title">
                     <span className="pill">{RULE_LAYER_LABEL[r.layer] ?? r.layer}</span>
                     <code>{r.path}</code>
+                    {r.overridden && <span className="pill">已在工作台停用</span>}
                     <span className="muted small">
                       {formatBytes(r.bytes)} · ~{formatTokenBrief(r.estimated_tokens)} tok
                     </span>
@@ -1025,6 +1179,11 @@ function AgentResourcesInspector({
                   )}
                 </div>
                 <div className="agent-inspector-acts">
+                  {r.overridden && (
+                    <button type="button" className="link small" disabled={saving} onClick={() => restoreDisabledPath("rule_path", r.raw_path)}>
+                      恢复
+                    </button>
+                  )}
                   <button type="button" className="link small" onClick={() => void openPreview(r.raw_path)}>
                     {previewPath === r.raw_path ? "收起预览" : "只读预览"}
                   </button>
@@ -1071,6 +1230,16 @@ function AgentResourcesInspector({
                     </div>
                   </div>
                   <div className="agent-inspector-acts">
+                    {isShadowed && sk.overridden && (
+                      <button
+                        type="button"
+                        className="link small"
+                        disabled={saving}
+                        onClick={() => restoreDisabledPath("skill_path", sk.raw_path)}
+                      >
+                        恢复
+                      </button>
+                    )}
                     {canToggle && (
                       <input
                         type="checkbox"

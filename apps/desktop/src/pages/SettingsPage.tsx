@@ -46,7 +46,19 @@ const NAV = { min: 170, max: 360, def: 210 };
 /** 与 styles.css 中 --set-nav 的百分比上限一致。 */
 const navLimit = (el: HTMLElement) => el.clientWidth * 0.4;
 
-export function SettingsPage({ initial }: { initial?: string }) {
+export function SettingsPage({
+  initial,
+  agentId,
+  projectId,
+  agentTab,
+  focusAt,
+}: {
+  initial?: string;
+  agentId?: string;
+  projectId?: string;
+  agentTab?: "rules" | "skills" | "mcp" | "conflicts";
+  focusAt?: number;
+}) {
   const [pane, setPane] = useState<Pane>(() => resolvePane(initial));
   const [s, setS] = useState<EngineSettings | null>(null);
   const [syncConflicts, setSyncConflicts] = useState(0);
@@ -71,7 +83,16 @@ export function SettingsPage({ initial }: { initial?: string }) {
   };
   const view: Record<Pane, ReactNode> = {
     general: <Look s={s} save={save} />,
-    engine: s && <AgentsSection s={s} save={save} />,
+    engine: s && (
+      <AgentsSection
+        s={s}
+        save={save}
+        initialAgentId={agentId}
+        initialProjectId={projectId}
+        initialTab={agentTab}
+        focusAt={focusAt}
+      />
+    ),
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
     storage: <Storage s={s} save={save} onOpenAutoArchive={() => setPane("general")} />,

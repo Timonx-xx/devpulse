@@ -48,6 +48,7 @@ function labelPath(p: string) {
 
 export function KbContextBill({
   projectId,
+  agentId,
   manifest,
   legacyEntries,
   l2Expanded = [],
@@ -59,10 +60,16 @@ export function KbContextBill({
   taskProfileOverride = null,
   onChangeProfile,
   onFlipSlot,
+  onDisableShadowed,
+  onRevealConflictPaths,
+  onIgnoreConflict,
+  onUndoIgnoreConflict,
+  onOpenProjectSlim,
   turnUsage = null,
   hintText,
 }: {
   projectId?: string | null;
+  agentId?: string | null;
   manifest?: KnowledgeManifest | null;
   legacyEntries?: { path: string; title: string; stale: boolean }[];
   l2Expanded?: L2ExpandedItem[];
@@ -74,6 +81,11 @@ export function KbContextBill({
   taskProfileOverride?: TaskProfile | null;
   onChangeProfile?: (nextProfile: TaskProfile | null) => void;
   onFlipSlot?: (slot: string, nextSide: "native" | "devpulse") => void;
+  onDisableShadowed?: (entry: RuleResolutionEntry) => void | Promise<void>;
+  onRevealConflictPaths?: (paths: string[]) => void | Promise<void>;
+  onIgnoreConflict?: (entry: RuleResolutionEntry) => void | Promise<void>;
+  onUndoIgnoreConflict?: (conflictKey: string) => void | Promise<void>;
+  onOpenProjectSlim?: (tab?: "rules" | "skills" | "mcp" | "conflicts") => void;
   turnUsage?: TurnUsage | null;
   hintText?: string;
 }) {
@@ -191,6 +203,7 @@ export function KbContextBill({
   const dedupPaths = manifest.native_dedup_paths ?? [];
   const resolutions: RuleResolutionEntry[] = manifest.resolutions ?? [];
   const conflictResolutions = resolutions.filter((r) => r.kind !== "dedup_skipped");
+  const ignoredConflicts = manifest.ignored_conflicts ?? [];
   const nativeTax = manifest.native_tax;
   const nativeTotalTok = manifest.native_prefix_estimated_tokens ?? nativeTax?.total_tokens ?? 0;
   const showNativeTax = Boolean(nativeTax && (nativeTotalTok > 0 || nativeTax.has_unknown_mcp));
@@ -295,7 +308,18 @@ export function KbContextBill({
               <button
                 type="button"
                 className="link small"
-                onClick={() => actions.go({ kind: "settings", pane: "engine" })}
+                onClick={() => {
+                  if (onOpenProjectSlim) onOpenProjectSlim("skills");
+                  else
+                    actions.go({
+                      kind: "settings",
+                      pane: "engine",
+                      agentId: agentId ?? undefined,
+                      projectId: projectId ?? undefined,
+                      agentTab: "skills",
+                      at: Date.now(),
+                    });
+                }}
               >
                 前往设置 →
               </button>
@@ -317,28 +341,126 @@ export function KbContextBill({
                     r.winner_layer === "devpulse_team" ? "native" : "devpulse";
                   const flipLabel =
                     r.winner_layer === "devpulse_team" ? "本次改用本机规则" : "本次改用工作台规范";
+                  const comparePaths = [
+                    ...new Set(
+                      [r.winner_raw_path, r.overridden_raw_path]
+                        .map((p) => p?.trim() ?? "")
+                        .filter(Boolean),
+                    ),
+                  ];
+                  const isConflict = r.kind === "conflict_overridden";
+                  const canDisableShadowed = Boolean(
+                    editable && isConflict && r.disable_target_kind && r.disable_target_value && onDisableShadowed,
+                  );
+                  const canReveal = Boolean(editable && isConflict && comparePaths.length > 0 && onRevealConflictPaths);
+                  const canIgnore = Boolean(editable && isConflict && onIgnoreConflict && (r.conflict_key || r.slot));
+                  const canSlim = Boolean(editable && isConflict && (onOpenProjectSlim || projectId));
+                  const slimTab: "rules" | "skills" | "mcp" | "conflicts" = r.slot.startsWith("skill")
+                    ? "skills"
+                    : r.slot.startsWith("mcp")
+                      ? "mcp"
+                      : "conflicts";
+                  const hasAnyAction =
+                    canDisableShadowed ||
+                    Boolean(editable && r.overridable && onFlipSlot) ||
+                    canReveal ||
+                    canIgnore ||
+                    canSlim;
                   return (
-                    <div key={`${r.slot}-${idx}`} className="kb-res-row">
-                      <span className={"kb-badge " + badgeKind.cls}>{badgeKind.text}</span>
-                      <span className="kb-res-text">
-                        <b>{r.winner_label}</b>
-                        <span className="muted"> ← 已覆盖：{r.overridden_label}</span>
-                        {r.saved_tokens > 0 && (
-                          <span className="ok">（省约 {formatTokenBrief(r.saved_tokens)} token）</span>
-                        )}
-                      </span>
-                      {editable && r.overridable && onFlipSlot && (
-                        <button
-                          type="button"
-                          className="kb-bill-link-act kb-res-flip"
-                          onClick={() => onFlipSlot(r.slot, nextFlipSide)}
-                        >
-                          {r.flipped ? "已改用 · 切回" : flipLabel}
-                        </button>
+                    <div key={`${r.slot}-${r.conflict_key ?? idx}`} className="kb-res-row">
+                      <div className="kb-res-main">
+                        <span className={"kb-badge " + badgeKind.cls}>{badgeKind.text}</span>
+                        <span className="kb-res-text">
+                          <b>{r.winner_label}</b>
+                          <span className="muted"> ← 已覆盖：{r.overridden_label}</span>
+                          {r.saved_tokens > 0 && (
+                            <span className="ok">（省约 {formatTokenBrief(r.saved_tokens)} token）</span>
+                          )}
+                        </span>
+                      </div>
+                      {hasAnyAction && (
+                        <div className="kb-res-acts">
+                          {canDisableShadowed && (
+                            <button
+                              type="button"
+                              className="kb-bill-link-act kb-res-disable"
+                              onClick={() => void onDisableShadowed!(r)}
+                            >
+                              保留生效版并停用被遮蔽版
+                            </button>
+                          )}
+                          {editable && r.overridable && onFlipSlot && (
+                            <button
+                              type="button"
+                              className="kb-bill-link-act kb-res-flip"
+                              onClick={() => onFlipSlot(r.slot, nextFlipSide)}
+                            >
+                              {r.flipped ? "已改用 · 切回" : flipLabel}
+                            </button>
+                          )}
+                          {canReveal && (
+                            <button
+                              type="button"
+                              className="kb-bill-link-act kb-res-reveal"
+                              onClick={() => void onRevealConflictPaths!(comparePaths)}
+                            >
+                              {comparePaths.length >= 2 ? "打开两处文件位置对比" : "打开文件位置"}
+                            </button>
+                          )}
+                          {canIgnore && (
+                            <button
+                              type="button"
+                              className="kb-bill-link-act kb-res-ignore"
+                              onClick={() => void onIgnoreConflict!(r)}
+                            >
+                              忽略此冲突
+                            </button>
+                          )}
+                          {canSlim && (
+                            <button
+                              type="button"
+                              className="kb-bill-link-act kb-res-slim"
+                              onClick={() => {
+                                if (onOpenProjectSlim) onOpenProjectSlim(slimTab);
+                                else
+                                  actions.go({
+                                    kind: "settings",
+                                    pane: "engine",
+                                    agentId: agentId ?? undefined,
+                                    projectId: projectId ?? undefined,
+                                    agentTab: slimTab,
+                                    at: Date.now(),
+                                  });
+                              }}
+                            >
+                              按项目精简
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {editable && ignoredConflicts.length > 0 && onUndoIgnoreConflict && (
+            <div className="kb-bill-sub kb-bill-ignored">
+              <div className="kb-bill-sub-h">已忽略的冲突（{ignoredConflicts.length} 项）</div>
+              <div className="kb-ignored-list">
+                {ignoredConflicts.map((ig) => (
+                  <div key={ig.key} className="kb-ignored-row">
+                    <span className="muted small">{ig.label || ig.key}</span>
+                    <button
+                      type="button"
+                      className="kb-bill-link-act kb-res-undo-ignore"
+                      onClick={() => void onUndoIgnoreConflict(ig.key)}
+                    >
+                      撤销忽略
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
           )}

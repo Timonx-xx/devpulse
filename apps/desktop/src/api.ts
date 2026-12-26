@@ -95,6 +95,13 @@ export type ExplorerTier = "native_explorer" | "guided_explorer" | "repo_free";
 export type TaskProfile = "locate" | "small_edit" | "standard_edit" | "knowledge_qa" | "requirement_split";
 export type RuleArbitrationMode = "trust_native" | "devpulse_first" | "granular";
 
+export interface IgnoredConflictEntry {
+  key: string;
+  label: string;
+  winner_path?: string | null;
+  loser_path?: string | null;
+}
+
 export interface RuleResolutionEntry {
   slot: string;
   kind: "dedup_skipped" | "conflict_overridden" | "readonly_suspended" | string;
@@ -106,6 +113,11 @@ export interface RuleResolutionEntry {
   saved_tokens: number;
   overridable: boolean;
   flipped?: boolean;
+  conflict_key?: string | null;
+  winner_raw_path?: string | null;
+  overridden_raw_path?: string | null;
+  disable_target_kind?: "skill_path" | "rule_path" | "mcp_name" | "mcp_path" | string | null;
+  disable_target_value?: string | null;
 }
 
 export interface NativeTaxSummary {
@@ -139,6 +151,7 @@ export interface NativeRuleItem {
   truncation_warning?: string | null;
   actually_loaded: boolean;
   content_hash: string;
+  overridden?: boolean;
 }
 
 export interface NativeSkillItem {
@@ -159,6 +172,7 @@ export interface NativeMcpView {
   name: string;
   source: string;
   source_path: string;
+  raw_source_path?: string;
   transport: "http" | "stdio" | "unknown" | string;
   sanitized_target: string;
   target_key: string;
@@ -182,6 +196,9 @@ export interface NativeConflictItem {
   loser: string;
   loser_path?: string | null;
   advice: string;
+  conflict_key?: string | null;
+  disable_target_kind?: "skill_path" | "rule_path" | "mcp_name" | "mcp_path" | string | null;
+  disable_target_value?: string | null;
 }
 
 export interface AgentNativeProfile {
@@ -204,10 +221,14 @@ export interface AgentNativeProfile {
 
 export interface AgentOverrideScope {
   disabled_skills: string[];
+  disabled_skill_paths?: string[];
+  disabled_rule_paths?: string[];
   disabled_mcps: string[];
+  disabled_mcp_paths?: string[];
   readonly_marked_mcps: string[];
   arbitration_mode?: RuleArbitrationMode | null;
   slot_overrides: Record<string, string>;
+  ignored_conflicts?: IgnoredConflictEntry[];
 }
 
 export interface AgentExtensionOverrides {
@@ -246,6 +267,7 @@ export interface KnowledgeManifest {
   native_prefix_estimated_tokens?: number;
   native_tax?: NativeTaxSummary;
   resolutions?: RuleResolutionEntry[];
+  ignored_conflicts?: IgnoredConflictEntry[];
   disabled_native_extensions?: string[];
 }
 export interface TaskKbPrefs {
@@ -2062,6 +2084,12 @@ export const api = {
     invoke<void>("open_rule_in_editor", {
       agentId,
       rawPath,
+      projectId: projectId ?? null,
+    }),
+  revealAgentConflictPaths: (agentId: string, paths: string[], projectId?: string | null) =>
+    invoke<number>("reveal_agent_conflict_paths", {
+      agentId,
+      paths,
       projectId: projectId ?? null,
     }),
   agentsSave: (config: AgentConfig) => invoke<AgentConfig[]>("agents_save", { config }),
