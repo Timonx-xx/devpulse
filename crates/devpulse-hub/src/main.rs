@@ -1066,7 +1066,8 @@ const CAPSULE_SELECT: &str = "SELECT c.id,c.no,c.from_user,
   c.title,c.body,c.project_remote,c.task_title,c.status,c.created_at,c.updated_at,
   (SELECT COUNT(*) FROM capsule_events e WHERE e.capsule_id=c.id AND e.kind='comment'),
   c.context_json,c.project_id,hp.name,
-  c.source_kind,c.source_ref,c.source_url,c.source_meta_json,c.claimed_at,c.category
+  c.source_kind,c.source_ref,c.source_url,c.source_meta_json,c.claimed_at,c.category,
+  (SELECT d.status FROM feishu_dispatches d WHERE d.capsule_id=c.id AND d.status IN ('queued','running','stopping','awaiting_confirm') ORDER BY d.updated_at DESC LIMIT 1)
   FROM capsules c LEFT JOIN users fu ON fu.id=c.from_user LEFT JOIN users tu ON tu.id=c.to_user LEFT JOIN hub_projects hp ON hp.id=c.project_id";
 
 fn ensure_capsule_context_column(conn: &Connection) -> rusqlite::Result<()> {
@@ -1234,6 +1235,7 @@ fn capsule_row_mode(r: &rusqlite::Row, lite: bool, include_legacy: bool) -> rusq
         "source_meta": source_meta_out,
         "claimed_at": r.get::<_, Option<i64>>(21)?,
         "category": r.get::<_, Option<String>>(22)?,
+        "dispatch_status": r.get::<_, Option<String>>(23)?,
     }))
 }
 
@@ -1751,7 +1753,7 @@ async fn release_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
             let mut st = tx.prepare(
                 "SELECT id, target_user_id, task_id, status, reply_card_id
                  FROM feishu_dispatches
-                 WHERE capsule_id=?1 AND status IN ('queued','running','awaiting_confirm')",
+                 WHERE capsule_id=?1 AND status IN ('queued','running','stopping','awaiting_confirm')",
             )?;
             let rows = st
                 .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
@@ -1769,7 +1771,7 @@ async fn release_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
                 "UPDATE feishu_dispatch_actions SET decision='cancel', decided_at=?1 WHERE dispatch_id=?2 AND decision IS NULL",
                 params![now, did],
             )?;
-            if updated_acts == 0 && st_name == "running" {
+            if updated_acts == 0 && matches!(st_name.as_str(), "running" | "stopping") {
                 let et = format!("hexec_{}", uuid::Uuid::new_v4().simple());
                 let ct = format!("hcan_{}", uuid::Uuid::new_v4().simple());
                 tx.execute(
@@ -2279,7 +2281,7 @@ async fn cancel_capsule_inner(
             let mut st = tx.prepare(
                 "SELECT id, target_user_id, task_id, status, reply_card_id
                  FROM feishu_dispatches
-                 WHERE capsule_id=?1 AND status IN ('queued','running','awaiting_confirm')",
+                 WHERE capsule_id=?1 AND status IN ('queued','running','stopping','awaiting_confirm')",
             )?;
             st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                 .filter_map(Result::ok)
@@ -2295,7 +2297,7 @@ async fn cancel_capsule_inner(
                 "UPDATE feishu_dispatch_actions SET decision='cancel', decided_at=?1 WHERE dispatch_id=?2 AND decision IS NULL",
                 params![now, did],
             )?;
-            if updated_acts == 0 && st_name == "running" {
+            if updated_acts == 0 && matches!(st_name.as_str(), "running" | "stopping") {
                 let et = format!("hexec_{}", uuid::Uuid::new_v4().simple());
                 let ct = format!("hcan_{}", uuid::Uuid::new_v4().simple());
                 tx.execute(
@@ -3194,6 +3196,7 @@ async fn main() {
     hub.sync_feishu_ws();
     feishu_sync::spawn_poll_loop(hub.clone());
     feishu_sync::spawn_writeback_worker(hub.clone());
+    feishu_bot::spawn_stale_dispatch_watchdog(hub.clone());
     let listener = tokio::net::TcpListener::bind(listen).await.expect("监听端口");
     println!("devpulse-hub {}（构建 {}）监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), build_commit().unwrap_or("未知"), data.display());
     let hub_shutdown = hub.clone();

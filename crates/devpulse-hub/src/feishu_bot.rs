@@ -841,12 +841,14 @@ pub async fn report_result(
     let norm_status = match req.status.as_str() {
         "completed" => "completed",
         "failed" => "failed",
+        "stopping" => "stopping",
         "interrupted" | "stopped" => "interrupted",
         "cancelled" => "cancelled",
         "analysis_ready" => "analysis_ready",
         "needs_info" => "needs_info",
         _ => return Err(bad("未知结束状态")),
     };
+    let is_stopping = norm_status == "stopping";
     let is_analysis_done = matches!(norm_status, "analysis_ready" | "needs_info");
     let is_stopped_or_cancelled = matches!(norm_status, "interrupted" | "cancelled");
     let db_status = if is_analysis_done { "awaiting_confirm" } else { norm_status };
@@ -923,11 +925,12 @@ pub async fn report_result(
         }
         // 迟到或重试的回报不能改写终态、清掉停止动作或重新生成确认按钮。
         let current: String = tx.query_row("SELECT status FROM feishu_dispatches WHERE id=?1", [&id], |r| r.get(0))?;
-        if current == "queued" {
+        if current == "queued" && !is_stopping && !is_stopped_or_cancelled {
             return Err(ApiError(StatusCode::CONFLICT, "请先领取派活任务再回报结果".into()));
         }
         if matches!(current.as_str(), "cancelled" | "completed" | "failed" | "interrupted")
             || (current == "awaiting_confirm" && is_analysis_done)
+            || (current == "stopping" && (is_stopping || is_analysis_done))
         {
             return Ok(Json(json!({"ok":true, "ignored":current})));
         }
@@ -1044,6 +1047,13 @@ pub async fn report_result(
                     )?;
                     let toks = issue_capsule_card_tokens_in_tx(&tx, cid, next_rev, &["return_pool"])?;
                     release_tok_s5 = toks.get("return_pool").cloned();
+                } else if is_stopping {
+                    tx.execute(
+                        "UPDATE feishu_capsule_cards
+                         SET card_stage='stopping', card_revision=?1, active_dispatch_id=?2, updated_at=?3
+                         WHERE capsule_id=?4",
+                        params![next_rev, id, now, cid],
+                    )?;
                 } else if norm_status == "completed" {
                     tx.execute(
                         "UPDATE feishu_capsule_cards
@@ -1141,6 +1151,14 @@ pub async fn report_result(
                 (!open_id.is_empty()).then_some(open_id.as_str()),
                 "任务已手动停止，胶囊状态同步更新",
             )?
+        } else if is_stopping
+            && let Some(ref cid) = linked_capsule_id
+        {
+            let cap_pid: Option<String> = tx
+                .query_row("SELECT project_id FROM capsules WHERE id=?1", [cid], |r| r.get(0))
+                .optional()?
+                .flatten();
+            Some((cap_pid, Vec::new()))
         } else {
             done_cap_notify
         };
@@ -1288,6 +1306,20 @@ pub async fn report_result(
                 retry_tok,
                 pool_tok,
             ),
+            ("stopping", Some((cap_no, _, _)), _) => stopping_capsule_card(
+                *cap_no,
+                &user_display_name,
+                &fallback_title,
+            ),
+            ("stopping", None, _) => CardOut {
+                title: Some(format!("终止中 · {}", truncate_preview(&fallback_title, 44))),
+                template: CardTemplate::Grey,
+                markdown: format!(
+                    "已收到 **{user_display_name}** 的终止指令，计时已冻结，正在回收子进程并结算状态…"
+                ),
+                buttons: Vec::new(),
+                muted: true,
+            },
             ("interrupted" | "cancelled", Some((cap_no, proj_name, _)), _) => cancelled_capsule_card(
                 *cap_no,
                 req.project_name.as_deref().unwrap_or(proj_name.as_str()),
@@ -1347,7 +1379,7 @@ pub async fn report_result(
         }
     }
 
-    Ok(Json(json!({ "ok": true, "card_replied": card_replied, "card_error": card_error })))
+    Ok(Json(json!({ "ok": true, "card_replied": card_replied, "card_error": card_error, "status": db_status })))
 }
 
 #[derive(Deserialize, Default)]
@@ -3300,6 +3332,7 @@ pub(crate) fn render_capsule_card_snapshot(
             &title,
             toks.get("cancel_intake").cloned().unwrap_or_else(|| random_token("hca")),
         ),
+        "stopping" => stopping_capsule_card(cap_no, &claimer, &title),
         "done" => done_capsule_card(
             cap_no,
             &claimer,
@@ -3336,6 +3369,173 @@ pub(crate) fn render_capsule_card_snapshot(
         ),
     };
     Ok(Some((card, place, card_mid, rev, claimer)))
+}
+
+/// 飞书主控卡「终止中」态：冻结操作按钮，明确告知已发出终止指令正在回收子进程。
+fn stopping_capsule_card(cap_no: i64, claimer: &str, title: &str) -> CardOut {
+    CardOut {
+        title: Some(format!("终止中 · #H-{cap_no} {}", truncate_preview(title, 36))),
+        template: CardTemplate::Grey,
+        markdown: format!(
+            "**执行人**：{claimer}\n\n已收到终止指令，计时已冻结，正在回收本机子进程；完成后将自动更新为「已停止 / 取消」。"
+        ),
+        buttons: Vec::new(),
+        muted: true,
+    }
+}
+
+/// 僵尸派活看门狗默认超时：
+/// - `stopping` 超过 2 分钟未收到桌面端回收回报 -> 自动强制结算为 `interrupted` + 取消胶囊并刷卡；
+/// - `running` 超过 6 小时无任何状态更新 -> 自动超时结算为 `failed` 并刷新可重试/回池卡片。
+const STALE_STOPPING_TTL_MS: i64 = 2 * 60 * 1000;
+const STALE_RUNNING_TTL_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// 启动 Hub 时立即扫描一次僵尸派活，并每 60 秒后台巡检自动结算长时间卡死的派活。
+pub(crate) fn spawn_stale_dispatch_watchdog(hub: Hub) {
+    tokio::spawn(async move {
+        let _ = converge_stale_dispatches(&hub, STALE_STOPPING_TTL_MS, STALE_RUNNING_TTL_MS).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let _ = converge_stale_dispatches(&hub, STALE_STOPPING_TTL_MS, STALE_RUNNING_TTL_MS).await;
+        }
+    });
+}
+
+/// 扫描并自动结算僵尸 `stopping` / 长时间无响应 `running` 派活，保证胶囊、派活与飞书卡片三端同源收敛。
+pub(crate) async fn converge_stale_dispatches(hub: &Hub, stopping_ttl_ms: i64, running_ttl_ms: i64) -> usize {
+    let now = now_ms();
+    let stopping_cutoff = now.saturating_sub(stopping_ttl_ms.max(0));
+    let running_cutoff = now.saturating_sub(running_ttl_ms.max(0));
+
+    let mut settled_count = 0usize;
+    let mut notify_projects: Vec<String> = Vec::new();
+    let mut notify_users: Vec<(String, i64)> = Vec::new();
+    let mut card_refresh_caps: Vec<(String, i64)> = Vec::new();
+    let mut need_writeback = false;
+
+    {
+        let mut conn = hub.db();
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return 0;
+        };
+
+        // 1) 超时仍停留在 stopping 的派活 -> 强制结算为 interrupted 并收敛关联胶囊与主控卡
+        let stale_stopping: Vec<(String, String, Option<String>)> = {
+            let mut st = match tx.prepare(
+                "SELECT id, target_user_id, capsule_id FROM feishu_dispatches
+                 WHERE status='stopping' AND updated_at <= ?1",
+            ) {
+                Ok(s) => s,
+                Err(_) => return 0,
+            };
+            st.query_map([stopping_cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        };
+        for (did, tuid, cap_id) in stale_stopping {
+            let _ = tx.execute(
+                "UPDATE feishu_dispatches SET status='interrupted', result_summary='终止回收超时，Hub 看门狗已强制结算为已停止', updated_at=?1 WHERE id=?2",
+                params![now, did],
+            );
+            let _ = tx.execute("DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1", [&did]);
+            let _ = tx.execute("DELETE FROM feishu_dispatch_actions WHERE dispatch_id=?1", [&did]);
+            if let Some(ref cid) = cap_id {
+                if let Ok(Some((pid, notes))) = sync_capsule_cancelled_in_tx(
+                    &tx,
+                    cid,
+                    &tuid,
+                    "系统看门狗",
+                    None,
+                    "终止超时，Hub 看门狗已强制结算为已停止",
+                ) {
+                    if let Some(p) = pid {
+                        notify_projects.push(p);
+                    }
+                    notify_users.extend(notes);
+                    need_writeback = true;
+                }
+                if let Ok(Some(rev)) = tx
+                    .query_row("SELECT card_revision FROM feishu_capsule_cards WHERE capsule_id=?1", [cid], |r| r.get::<_, i64>(0))
+                    .optional()
+                {
+                    card_refresh_caps.push((cid.clone(), rev));
+                }
+            }
+            settled_count += 1;
+        }
+
+        // 2) 长时间无响应卡死在 running 的派活 -> 自动超时结算为 failed 并下发可重试/回池主控卡
+        let stale_running: Vec<(String, Option<String>)> = {
+            let mut st = match tx.prepare(
+                "SELECT id, capsule_id FROM feishu_dispatches
+                 WHERE status='running' AND updated_at <= ?1",
+            ) {
+                Ok(s) => s,
+                Err(_) => return settled_count,
+            };
+            st.query_map([running_cutoff], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        };
+        for (did, cap_id) in stale_running {
+            let _ = tx.execute(
+                "UPDATE feishu_dispatches SET status='failed', result_summary='长时间无响应，Hub 看门狗已自动超时结算', updated_at=?1 WHERE id=?2",
+                params![now, did],
+            );
+            let _ = tx.execute("DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1", [&did]);
+            let _ = tx.execute("DELETE FROM feishu_dispatch_actions WHERE dispatch_id=?1", [&did]);
+            if let Some(ref cid) = cap_id {
+                if let Ok(Some(cur_rev)) = tx
+                    .query_row("SELECT card_revision FROM feishu_capsule_cards WHERE capsule_id=?1", [cid], |r| r.get::<_, i64>(0))
+                    .optional()
+                {
+                    let next_rev = cur_rev + 1;
+                    let _ = tx.execute(
+                        "UPDATE feishu_capsule_card_tokens SET consumed_at=?1 WHERE capsule_id=?2 AND consumed_at IS NULL",
+                        params![now, cid],
+                    );
+                    let _ = tx.execute(
+                        "UPDATE feishu_capsule_cards SET card_stage='failed', card_revision=?1, active_dispatch_id=NULL, updated_at=?2 WHERE capsule_id=?3",
+                        params![next_rev, now, cid],
+                    );
+                    let _ = issue_capsule_card_tokens_in_tx(&tx, cid, next_rev, &["retry_analyze", "return_pool"]);
+                    card_refresh_caps.push((cid.clone(), next_rev));
+                }
+                if let Ok(Some(Some(pid))) = tx
+                    .query_row("SELECT project_id FROM capsules WHERE id=?1", [cid], |r| r.get::<_, Option<String>>(0))
+                    .optional()
+                {
+                    notify_projects.push(pid);
+                }
+            }
+            settled_count += 1;
+        }
+
+        if tx.commit().is_err() {
+            return 0;
+        }
+    }
+
+    for (uid, seq) in notify_users {
+        hub.stream.notify_user_event(&uid, seq);
+    }
+    notify_projects.sort();
+    notify_projects.dedup();
+    for pid in notify_projects {
+        hub.stream.notify_capsule_project(&pid, None, now_ms(), "system");
+    }
+    if need_writeback {
+        hub.notify_writeback();
+    }
+    for (cid, rev) in card_refresh_caps {
+        spawn_sync_capsule_card_update(hub.clone(), cid, rev);
+    }
+    settled_count
 }
 
 /// 桌面端操作后同步原位更新飞书群卡片（受 `card_revision == expected_revision` CAS 保护，防止乱序回写覆盖新态）。
@@ -3675,7 +3875,7 @@ async fn handle_capsule_card_action(
                 .prepare(
                     "SELECT id, target_user_id, task_id, status
                      FROM feishu_dispatches
-                     WHERE capsule_id=?1 AND status IN ('queued','running','awaiting_confirm')",
+                     WHERE capsule_id=?1 AND status IN ('queued','running','stopping','awaiting_confirm')",
                 )
                 .map_err(|e| e.to_string())?;
             for row in st
@@ -3690,7 +3890,7 @@ async fn handle_capsule_card_action(
                 && !disp_ids.iter().any(|(id, _, _, _)| id == adid)
                 && let Ok(Some(row)) = tx
                     .query_row(
-                        "SELECT id, target_user_id, task_id, status FROM feishu_dispatches WHERE id=?1 AND status IN ('queued','running','awaiting_confirm')",
+                        "SELECT id, target_user_id, task_id, status FROM feishu_dispatches WHERE id=?1 AND status IN ('queued','running','stopping','awaiting_confirm')",
                         [adid],
                         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)),
                     )
@@ -3712,7 +3912,7 @@ async fn handle_capsule_card_action(
                         params![now, did],
                     )
                     .map_err(|e| e.to_string())?;
-                if updated_acts == 0 && st_name == "running" {
+                if updated_acts == 0 && matches!(st_name.as_str(), "running" | "stopping") {
                     let et = random_token("hexec");
                     let ct = random_token("hcan");
                     tx.execute(
@@ -4808,7 +5008,7 @@ fn sync_capsule_cancelled_in_tx(
             "UPDATE feishu_dispatch_actions SET decision='cancel', decided_at=?1 WHERE dispatch_id=?2 AND decision IS NULL",
             params![now, did],
         )?;
-        if updated_acts == 0 && st_name == "running" {
+        if updated_acts == 0 && matches!(st_name.as_str(), "running" | "stopping") {
             let et = random_token("hexec");
             let ct = random_token("hcan");
             tx.execute(
@@ -7631,5 +7831,198 @@ mod tests {
         }
         drop(hub2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stopping_to_cancelled_state_machine_syncs_dispatch_capsule_and_card_stage() {
+        let (h, admin_h, _bob_h) = make_hub_with_members();
+        let pid = "proj_stop";
+        let now = now_ms();
+        {
+            let db = h.db();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at)
+                 VALUES (?1,'stop','停止测试项目','team','u_admin',?2,?2)",
+                params![pid, now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,created_at,updated_at)
+                 VALUES ('cap_stop_1',901,'u_admin','u_admin','终止状态机验证','正文',?1,'accepted',?2,?2)",
+                params![pid, now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_capsule_cards
+                 (capsule_id,project_id,chat_id,chat_type,source_message_id,card_message_id,reporter_open_id,reporter_name,card_stage,card_revision,active_dispatch_id,updated_at)
+                 VALUES ('cap_stop_1',?1,'oc_stop','group','om_src','om_card','ou_admin','管理员','analyzing',1,'disp_stop_1',?2)",
+                params![pid, now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_dispatches
+                 (id,target_user_id,sender_open_id,chat_id,chat_type,message_id,prompt,mode,status,capsule_id,created_at,updated_at)
+                 VALUES ('disp_stop_1','u_admin','ou_admin','oc_stop','group','om_disp_1','修复问题','analysis','running','cap_stop_1',?1,?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+
+        // 1) 上报 stopping：派活与主控卡立即进入 stopping，胶囊仍保持 accepted 且通过 dispatch_status='stopping' 同源透出
+        let resp_stopping = report_result(
+            State(h.clone()),
+            admin_h.clone(),
+            Path("disp_stop_1".into()),
+            Json(DispatchResultReq {
+                status: "stopping".into(),
+                task_id: Some("t_local_1".into()),
+                task_title: Some("终止状态机验证".into()),
+                project_name: Some("停止测试项目".into()),
+                branch: None,
+                agent: Some("codex".into()),
+                summary: "正在终止并回收子进程…".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_stopping["status"], "stopping");
+        {
+            let db = h.db();
+            let (ds, cs, stage): (String, String, String) = db
+                .query_row(
+                    "SELECT d.status, c.status, fc.card_stage
+                     FROM feishu_dispatches d
+                     JOIN capsules c ON c.id=d.capsule_id
+                     JOIN feishu_capsule_cards fc ON fc.capsule_id=c.id
+                     WHERE d.id='disp_stop_1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(ds, "stopping");
+            assert_eq!(cs, "accepted");
+            assert_eq!(stage, "stopping");
+        }
+        // 列表接口应返回 dispatch_status = "stopping"
+        let list_res = crate::list_capsules(
+            State(h.clone()),
+            admin_h.clone(),
+            axum::extract::Query(crate::BoxQuery::default()),
+        )
+        .await
+        .unwrap();
+        let cap_item = list_res["capsules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "cap_stop_1")
+            .unwrap();
+        assert_eq!(cap_item["dispatch_status"], "stopping");
+
+        // 2) 子进程回收完成上报 interrupted -> 派活、胶囊与主控卡全部同源收敛为终态
+        let resp_final = report_result(
+            State(h.clone()),
+            admin_h,
+            Path("disp_stop_1".into()),
+            Json(DispatchResultReq {
+                status: "interrupted".into(),
+                task_id: Some("t_local_1".into()),
+                task_title: Some("终止状态机验证".into()),
+                project_name: Some("停止测试项目".into()),
+                branch: None,
+                agent: Some("codex".into()),
+                summary: "子进程已回收，任务已停止".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_final["status"], "interrupted");
+        {
+            let db = h.db();
+            let (ds, cs, stage): (String, String, String) = db
+                .query_row(
+                    "SELECT d.status, c.status, fc.card_stage
+                     FROM feishu_dispatches d
+                     JOIN capsules c ON c.id=d.capsule_id
+                     JOIN feishu_capsule_cards fc ON fc.capsule_id=c.id
+                     WHERE d.id='disp_stop_1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(ds, "interrupted");
+            assert_eq!(cs, "cancelled");
+            assert_eq!(stage, "cancelled");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_stopping_and_running_dispatches_are_auto_settled_by_watchdog() {
+        let (h, _admin_h, _bob_h) = make_hub_with_members();
+        let pid = "proj_wd";
+        let old_ts = now_ms() - 10_000;
+        {
+            let db = h.db();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at)
+                 VALUES (?1,'wd','看门狗项目','team','u_admin',?2,?2)",
+                params![pid, old_ts],
+            )
+            .unwrap();
+            for (cid, no, did, dst, stage) in [
+                ("cap_wd_stop", 911, "disp_wd_stop", "stopping", "stopping"),
+                ("cap_wd_run", 912, "disp_wd_run", "running", "analyzing"),
+            ] {
+                db.execute(
+                    "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,created_at,updated_at)
+                     VALUES (?1,?2,'u_admin','u_admin','僵尸任务','正文',?3,'accepted',?4,?4)",
+                    params![cid, no, pid, old_ts],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO feishu_capsule_cards
+                     (capsule_id,project_id,chat_id,chat_type,source_message_id,card_message_id,reporter_open_id,reporter_name,card_stage,card_revision,active_dispatch_id,updated_at)
+                     VALUES (?1,?2,'oc_wd','group','om_src','om_card','ou_admin','管理员',?3,1,?4,?5)",
+                    params![cid, pid, stage, did, old_ts],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO feishu_dispatches
+                     (id,target_user_id,sender_open_id,chat_id,chat_type,message_id,prompt,mode,status,capsule_id,created_at,updated_at)
+                     VALUES (?1,'u_admin','ou_admin','oc_wd','group',?2,'卡死任务','analysis',?3,?4,?5,?5)",
+                    params![did, format!("om_{did}"), dst, cid, old_ts],
+                )
+                .unwrap();
+            }
+        }
+
+        let settled = converge_stale_dispatches(&h, 1_000, 1_000).await;
+        assert_eq!(settled, 2, "卡死的 stopping 与长时间无响应的 running 派活都必须自动结算");
+
+        let db = h.db();
+        let (d1, c1, s1): (String, String, String) = db
+            .query_row(
+                "SELECT d.status, c.status, fc.card_stage
+                 FROM feishu_dispatches d
+                 JOIN capsules c ON c.id=d.capsule_id
+                 JOIN feishu_capsule_cards fc ON fc.capsule_id=c.id
+                 WHERE d.id='disp_wd_stop'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((d1.as_str(), c1.as_str(), s1.as_str()), ("interrupted", "cancelled", "cancelled"));
+
+        let (d2, s2): (String, String) = db
+            .query_row(
+                "SELECT d.status, fc.card_stage
+                 FROM feishu_dispatches d
+                 JOIN feishu_capsule_cards fc ON fc.capsule_id=d.capsule_id
+                 WHERE d.id='disp_wd_run'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((d2.as_str(), s2.as_str()), ("failed", "failed"));
     }
 }
