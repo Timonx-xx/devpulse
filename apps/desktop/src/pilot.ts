@@ -187,19 +187,24 @@ export function humanizePilotError(
   // 0. Codex config.toml 类型错误（常见：features / mcp_servers.*.enabled 被写成表而非布尔）
   if (
     (low.includes("config.toml") &&
-      (low.includes("invalid type") || low.includes("expected a boolean") || low.includes("expected boolean") || low.includes("toml") || low.includes("bootstrap configuration"))) ||
-    (low.includes("failed to load bootstrap configuration") && (low.includes("expected a boolean") || low.includes("expected boolean") || low.includes("invalid type: map")))
+      (low.includes("invalid type") ||
+        low.includes("expected a boolean") ||
+        low.includes("expected boolean") ||
+        low.includes("invalid configuration") ||
+        low.includes("toml") ||
+        low.includes("bootstrap configuration"))) ||
+    (low.includes("failed to load bootstrap configuration") &&
+      (low.includes("expected a boolean") || low.includes("expected boolean") || low.includes("invalid type")))
   ) {
     const lineMatch = cleanRaw.match(/config\.toml[:：]\s*(\d+)/i);
-    const lineHint = lineMatch ? `（定位到第 ${lineMatch[1]} 行附近）` : "";
+    const lineHint = lineMatch ? `（定位到第 ${lineMatch[1]} 行）` : "";
     return {
       category: "codex_config_corrupt",
       title: `Codex 配置文件类型错误${lineHint}`,
-      summary: "本机 Codex 的 config.toml 中存在开关项类型错误（把布尔值写成了表/map，常见于 [features] 或 [mcp_servers.*.enabled]），导致启动线程失败。",
+      summary: "本机 Codex 的 config.toml 中存在开关项类型错误（例如把布尔开关写成了表/map），导致启动或连通失败。下方已直接定位报错行与具体开关。",
       steps: [
-        "点击「一键备份并修复 config.toml」，DevPulse 会先生成 .bak 备份、修正类型并通过校验后落盘（失败自动回滚）",
-        "如仍需手动核对，可点「打开配置目录」检查 config.toml 对应行是否为 true / false",
-        "修复完成后点击重试即可继续",
+        "核对下方展示的报错行原文、上下文与具体开关名，直接点击「设为 true」或「设为 false」",
+        "DevPulse 会先自动生成 .bak 备份、改写并通过校验（失败自动回滚），随后自动重跑 AI 连通测试",
       ],
       action: "repair_codex_config",
       raw: cleanRaw,

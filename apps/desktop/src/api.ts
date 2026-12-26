@@ -633,14 +633,44 @@ export interface ResolvedCoAuthor {
   trailer: string;
 }
 
+export interface CodexConfigContextLine {
+  line_no: number;
+  text: string;
+  is_error_line: boolean;
+}
+
+export interface CodexConfigIssue {
+  key_path: string;
+  actual_type: "table" | "string" | "integer" | "float" | "array" | "other" | string;
+  actual_type_label: string;
+  line?: number | null;
+  end_line?: number | null;
+  column?: number | null;
+  inferred_value?: boolean | null;
+  reason: string;
+  context_lines: CodexConfigContextLine[];
+}
+
+export interface CodexConfigBoolChoice {
+  key_path: string;
+  value: boolean;
+}
+
 export interface CodexConfigDiagnosis {
   config_path: string;
   config_dir: string;
   exists: boolean;
-  status: "ok" | "missing" | "wrong_bool" | "parse_error" | "other_error" | string;
+  status: "ok" | "missing" | "wrong_bool" | "parse_error" | "other_error" | "timeout" | string;
   issue_keys: string[];
   can_auto_repair: boolean;
+  can_choose_repair?: boolean;
   summary: string;
+  issues?: CodexConfigIssue[];
+  error_line?: number | null;
+  error_column?: number | null;
+  error_key_path?: string | null;
+  raw_error?: string | null;
+  context_lines?: CodexConfigContextLine[];
 }
 
 export interface CodexConfigRepairResult {
@@ -648,6 +678,8 @@ export interface CodexConfigRepairResult {
   config_dir: string;
   backup_file: string;
   fixed_keys: string[];
+  verified?: boolean;
+  remaining_issues?: number;
   message: string;
 }
 
@@ -2547,8 +2579,10 @@ export const api = {
   storageMigrate: (targetDir: string, migrateExisting: boolean, cleanupOld: boolean) =>
     invoke<MigrationReport>("storage_migrate", { targetDir, migrateExisting, cleanupOld }),
   codexProbe: () => invoke<CodexProbe>("codex_probe"),
-  codexConfigDiagnose: () => invoke<CodexConfigDiagnosis>("codex_config_diagnose"),
-  codexConfigRepair: () => invoke<CodexConfigRepairResult>("codex_config_repair"),
+  codexConfigDiagnose: (errorHint?: string | null) =>
+    invoke<CodexConfigDiagnosis>("codex_config_diagnose", { errorHint: errorHint ?? null }),
+  codexConfigRepair: (choices?: CodexConfigBoolChoice[] | null) =>
+    invoke<CodexConfigRepairResult>("codex_config_repair", { choices: choices ?? null }),
   codexModels: (refresh = false) => invoke<ModelInfo[]>("codex_models", { refresh }),
   codexQuota: () => invoke<Quota>("codex_quota"),
   agentQuotas: () => invoke<AgentQuotaCard[]>("agent_quotas"),
