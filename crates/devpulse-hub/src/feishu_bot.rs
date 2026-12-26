@@ -3801,6 +3801,26 @@ pub(crate) async fn converge_stale_dispatches(hub: &Hub, stopping_ttl_ms: i64, r
     settled_count
 }
 
+fn record_last_card_sync_in_db(db: &rusqlite::Connection, capsule_id: &str, report: &Value) {
+    let existing: Option<String> = db
+        .query_row("SELECT source_meta_json FROM capsules WHERE id=?1", [capsule_id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let mut obj = existing
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("last_card_sync".into(), report.clone());
+    if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
+        let _ = db.execute(
+            "UPDATE capsules SET source_meta_json=?1 WHERE id=?2",
+            params![encoded, capsule_id],
+        );
+    }
+}
+
 /// 桌面端操作后同步原位更新飞书群卡片（受 `card_revision == expected_revision` CAS 保护，防止乱序回写覆盖新态）。
 pub(crate) async fn sync_capsule_card_now(hub: &Hub, capsule_id: &str, expected_revision: i64) -> bool {
     let Some(api) = hub.feishu_api() else {
@@ -3810,13 +3830,47 @@ pub(crate) async fn sync_capsule_card_now(hub: &Hub, capsule_id: &str, expected_
         let db = hub.db();
         render_capsule_card_snapshot(&db, capsule_id).ok().flatten()
     };
-    let Some((card, place, card_mid, cur_rev, _)) = snap else {
+    let Some((card, place, card_mid, cur_rev, stage)) = snap else {
         return false;
     };
     if card_mid.is_empty() || cur_rev != expected_revision {
         return false;
     }
-    api.update_card(&place, &card_mid, &card).await.is_ok()
+    match api.update_card(&place, &card_mid, &card).await {
+        Ok(()) => {
+            let db = hub.db();
+            record_last_card_sync_in_db(
+                &db,
+                capsule_id,
+                &json!({
+                    "ok": true,
+                    "stage": stage,
+                    "revision": cur_rev,
+                    "card_message_id": card_mid,
+                    "via": "card_patch",
+                    "at": now_ms(),
+                }),
+            );
+            true
+        }
+        Err(e) => {
+            let db = hub.db();
+            record_last_card_sync_in_db(
+                &db,
+                capsule_id,
+                &json!({
+                    "ok": false,
+                    "stage": stage,
+                    "revision": cur_rev,
+                    "card_message_id": card_mid,
+                    "via": "card_patch",
+                    "error": e.to_string(),
+                    "at": now_ms(),
+                }),
+            );
+            false
+        }
+    }
 }
 
 pub(crate) fn spawn_sync_capsule_card_update(hub: Hub, capsule_id: String, expected_revision: i64) {
@@ -4552,6 +4606,19 @@ async fn handle_capsule_card_action(
                     &cap_body,
                     operator.display_name(),
                 );
+                record_last_card_sync_in_db(
+                    &tx,
+                    &capsule_id,
+                    &json!({
+                        "ok": true,
+                        "stage": "cancelled",
+                        "revision": next_rev,
+                        "card_message_id": card_mid,
+                        "via": "card_callback",
+                        "actor_name": operator.display_name(),
+                        "at": now,
+                    }),
+                );
                 ("info", "已取消此提单".into(), card)
             }
             _ => {
@@ -5251,7 +5318,7 @@ fn sync_capsule_cancelled_in_tx(
         let mut st = tx.prepare(
             "SELECT id, target_user_id, task_id, status, reply_card_id
              FROM feishu_dispatches
-             WHERE capsule_id=?1 AND status IN ('queued','running','awaiting_confirm')",
+             WHERE capsule_id=?1 AND status IN ('queued','running','stopping','awaiting_confirm')",
         )?;
         for row in st
             .query_map([capsule_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?

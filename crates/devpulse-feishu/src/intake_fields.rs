@@ -135,6 +135,9 @@ pub struct GroupFieldDetection {
     /// 状态类识别结果对应的建议阶段映射
     #[serde(default)]
     pub suggested_status_mapping: GroupStatusMapping,
+    /// 版本/迭代类识别结果对应的建议默认分组（如列中自带的 `待排期` / `需求池` / `Backlog` 兜底桶）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_default_group: Option<String>,
     /// 表格内候选分组/版本列（识别不确定或多列并存时供用户点选）
     #[serde(default)]
     pub candidate_fields: Vec<String>,
@@ -248,6 +251,9 @@ impl IntakeFieldConfig {
                     if self.field_mapping.version.is_none() {
                         self.field_mapping.version = detection.field_name.clone();
                     }
+                    if self.default_group.is_none() {
+                        self.default_group = detection.suggested_default_group.clone();
+                    }
                 }
                 DetectedGroupSemantic::Status => {
                     self.group_semantic = GroupSemantic::Status;
@@ -259,6 +265,10 @@ impl IntakeFieldConfig {
                 DetectedGroupSemantic::Uncertain => {
                     // 识别不确定时不猜测语义，保留 Auto 并在配置页明示由用户选
                 }
+            }
+        } else if self.group_semantic == GroupSemantic::Version {
+            if self.default_group.is_none() {
+                self.default_group = detection.suggested_default_group.clone();
             }
         } else if self.group_semantic == GroupSemantic::Status {
             self.status_mapping.fill_missing_from(&detection.suggested_status_mapping);
@@ -370,6 +380,11 @@ const STATUS_INITIAL_CANDIDATES: &[&str] = &[
     "todo", "to do", "open", "pending", "new", "backlog", "unstarted",
 ];
 
+/// 版本/迭代列中常见的未排期/兜底分桶选项（与 `v1.0`/`v1.1` 共存时属于版本列的默认未排期桶，而非状态流转列）。
+const VERSION_BACKLOG_CANDIDATES: &[&str] = &[
+    "待排期", "未排期", "待规划", "未规划", "需求池", "backlog", "unscheduled", "triage",
+];
+
 const STATUS_IN_PROGRESS_CANDIDATES: &[&str] = &[
     "实现中", "开发中", "进行中", "处理中", "修复中", "跟进中", "研发中", "联调中", "排期中", "测试中",
     "in progress", "in_progress", "doing", "wip", "working", "developing", "fixing",
@@ -442,6 +457,14 @@ fn is_version_like_option(name: &str) -> bool {
     normalize_version_key(s).is_some()
         || ITERATION_OPT_RE.is_match(s)
         || matches!(parse_version_from_text(s), ParsedFieldValue::Certain { .. })
+}
+
+fn is_version_backlog_option(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    VERSION_BACKLOG_CANDIDATES.iter().any(|kw| low == *kw)
 }
 
 fn is_status_like_option(name: &str) -> bool {
@@ -522,6 +545,7 @@ pub fn detect_group_field_and_semantic(
                     semantic: DetectedGroupSemantic::Uncertain,
                     reason: format!("未在多维表中找到配置的分组字段「{cfg}」，请核对列名或手动选择"),
                     suggested_status_mapping: GroupStatusMapping::default(),
+                    suggested_default_group: None,
                     candidate_fields: candidate_names,
                 };
             }
@@ -539,6 +563,7 @@ pub fn detect_group_field_and_semantic(
                 candidate_names.join("、")
             ),
             suggested_status_mapping: GroupStatusMapping::default(),
+            suggested_default_group: None,
             candidate_fields: candidate_names,
         };
     } else {
@@ -549,6 +574,7 @@ pub fn detect_group_field_and_semantic(
             semantic: DetectedGroupSemantic::Uncertain,
             reason: "未在多维表中自动探测到分组/版本列，如需自动填充请手动指定字段名".into(),
             suggested_status_mapping: GroupStatusMapping::default(),
+            suggested_default_group: None,
             candidate_fields: candidate_names,
         };
     };
@@ -571,6 +597,7 @@ pub fn classify_field_semantic(field: &BitableFieldMeta, candidate_fields: Vec<S
                 semantic: DetectedGroupSemantic::Version,
                 reason: format!("「{}」为文本列且列名明确指向版本，按提单文本版本标记填充", field.field_name),
                 suggested_status_mapping: GroupStatusMapping::default(),
+                suggested_default_group: None,
                 candidate_fields,
             };
         }
@@ -581,6 +608,7 @@ pub fn classify_field_semantic(field: &BitableFieldMeta, candidate_fields: Vec<S
             semantic: DetectedGroupSemantic::Uncertain,
             reason: format!("「{}」为文本列且无固定选项，无法自动区分版本类或状态类，请手动选择语义", field.field_name),
             suggested_status_mapping: GroupStatusMapping::default(),
+            suggested_default_group: None,
             candidate_fields,
         };
     }
@@ -593,6 +621,7 @@ pub fn classify_field_semantic(field: &BitableFieldMeta, candidate_fields: Vec<S
             semantic: DetectedGroupSemantic::Uncertain,
             reason: format!("「{}」字段类型（type={}）不支持作为分组选项自动写入，请另选列", field.field_name, field.field_type),
             suggested_status_mapping: GroupStatusMapping::default(),
+            suggested_default_group: None,
             candidate_fields,
         };
     }
@@ -605,18 +634,27 @@ pub fn classify_field_semantic(field: &BitableFieldMeta, candidate_fields: Vec<S
             semantic: DetectedGroupSemantic::Uncertain,
             reason: format!("「{}」列暂无预设选项，无法自动区分版本类或状态类，请手动选择", field.field_name),
             suggested_status_mapping: GroupStatusMapping::default(),
+            suggested_default_group: None,
             candidate_fields,
         };
     }
 
     let total = field.options.len();
     let mut ver_hits = Vec::new();
+    let mut backlog_hits = Vec::new();
+    let mut workflow_status_hits = Vec::new();
     let mut status_hits = Vec::new();
     for o in &field.options {
+        let is_backlog = is_version_backlog_option(&o.name);
         let is_st = is_status_like_option(&o.name);
         let is_ver = !is_st && is_version_like_option(&o.name);
         if is_st {
             status_hits.push(o.name.clone());
+            if is_backlog {
+                backlog_hits.push(o.name.clone());
+            } else {
+                workflow_status_hits.push(o.name.clone());
+            }
         } else if is_ver {
             ver_hits.push(o.name.clone());
         }
@@ -636,34 +674,48 @@ pub fn classify_field_semantic(field: &BitableFieldMeta, candidate_fields: Vec<S
                 field.field_name
             ),
             suggested_status_mapping: suggested,
+            suggested_default_group: None,
             candidate_fields,
         };
     }
 
-    // 2. 明确版本类：无状态类选项，且版本选项 >=1 并占全部选项 >=50%
-    if status_hits.is_empty() && !ver_hits.is_empty() && ver_hits.len() * 2 >= total {
+    // 2. 明确版本/迭代类：无工作流状态类选项（允许搭配 `待排期`/`未排期`/`需求池`/`Backlog` 等未排期兜底桶），
+    //    且版本选项 >=1，版本+兜底桶合计占全部选项 >=50%
+    if workflow_status_hits.is_empty()
+        && !ver_hits.is_empty()
+        && (ver_hits.len() + backlog_hits.len()) * 2 >= total
+    {
+        let suggested_default = pick_best_status_option(&field.options, VERSION_BACKLOG_CANDIDATES);
         let preview = ver_hits.iter().take(4).cloned().collect::<Vec<_>>().join("、");
+        let reason = match suggested_default.as_deref() {
+            Some(def) => format!(
+                "已识别「{}」为版本/迭代类分组（选项含：{preview}，未指明版本时默认填入「{def}」）",
+                field.field_name
+            ),
+            None => format!(
+                "已识别「{}」为版本类分组（选项含：{preview}），提单将按文本版本标记自动匹配填充",
+                field.field_name
+            ),
+        };
         return GroupFieldDetection {
             field_name: Some(field.field_name.clone()),
             field_type: Some(field.field_type),
             options: opt_names,
             semantic: DetectedGroupSemantic::Version,
-            reason: format!(
-                "已识别「{}」为版本类分组（选项含：{preview}），提单将按文本版本标记自动匹配填充",
-                field.field_name
-            ),
+            reason,
             suggested_status_mapping: GroupStatusMapping::default(),
+            suggested_default_group: suggested_default,
             candidate_fields,
         };
     }
 
     // 3. 混合或未知选项 -> 识别不确定，交由用户手动选择，绝不乱猜
-    let reason = if !ver_hits.is_empty() && !status_hits.is_empty() {
+    let reason = if !ver_hits.is_empty() && !workflow_status_hits.is_empty() {
         format!(
             "「{}」同时包含版本类（{}）与状态类（{}）选项，无法自动确定语义，请手动选择",
             field.field_name,
             ver_hits.iter().take(2).cloned().collect::<Vec<_>>().join("、"),
-            status_hits.iter().take(2).cloned().collect::<Vec<_>>().join("、"),
+            workflow_status_hits.iter().take(2).cloned().collect::<Vec<_>>().join("、"),
         )
     } else {
         let preview = opt_names.iter().take(4).cloned().collect::<Vec<_>>().join("、");
@@ -680,6 +732,7 @@ pub fn classify_field_semantic(field: &BitableFieldMeta, candidate_fields: Vec<S
         semantic: DetectedGroupSemantic::Uncertain,
         reason,
         suggested_status_mapping: infer_status_mapping_from_options(&field.options),
+        suggested_default_group: None,
         candidate_fields,
     }
 }
@@ -1151,8 +1204,15 @@ pub fn plan_version_field_write(
                     };
                 }
                 ParsedFieldValue::Absent => {
-                    match config.default_group.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(def) => (def.to_string(), true),
+                    let fallback = config
+                        .default_group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| detection.suggested_default_group.clone());
+                    match fallback {
+                        Some(def) => (def, true),
                         None => return VersionFieldPlan::Skip,
                     }
                 }
@@ -1592,5 +1652,49 @@ mod tests {
             }
             other => panic!("expected FallbackEmpty, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn iteration_version_column_with_backlog_bucket_auto_detects_and_fills_default() {
+        // 真实飞书「需求管理」模板：迭代版本含 v1.0 / v1.1 / 待排期，不再误判为语义不明确导致分组为空
+        let hint = BitableSchemaHint::from_fields(&[
+            json!({"field_id": "f1", "field_name": "需求名称", "type": 1}),
+            mk_select_field("f2", "状态", 3, &["待讨论", "待处理", "开发中", "已完成"]),
+            mk_select_field("f3", "迭代版本", 3, &["v1.0", "v1.1", "待排期"]),
+        ]);
+        let det = detect_group_field_and_semantic(&hint, None);
+        assert_eq!(det.field_name.as_deref(), Some("迭代版本"));
+        assert_eq!(det.semantic, DetectedGroupSemantic::Version);
+        assert_eq!(det.suggested_default_group.as_deref(), Some("待排期"));
+
+        // 即使存量绑定仍是默认 Auto + 无手动 default_group，无版本号提单也自动落入「待排期」而非留空
+        let auto_cfg = IntakeFieldConfig::default();
+        assert_eq!(
+            plan_version_field_write(&hint, &auto_cfg, "WIN-FS27 飞书回写验收，仅回复 FS27-OK"),
+            VersionFieldPlan::WriteExisting {
+                field_name: "迭代版本".into(),
+                field_value: json!("待排期"),
+                display_value: "待排期".into(),
+                source_tag: Some("默认".into()),
+            }
+        );
+
+        // 文本明确带 v1.1 时精确写入 v1.1
+        assert_eq!(
+            plan_version_field_write(&hint, &auto_cfg, "v1.1 修复结算按钮"),
+            VersionFieldPlan::WriteExisting {
+                field_name: "迭代版本".into(),
+                field_value: json!("v1.1"),
+                display_value: "v1.1".into(),
+                source_tag: None,
+            }
+        );
+
+        // apply_detection 自动把建议默认分组写入配置
+        let mut applied = IntakeFieldConfig::default();
+        applied.apply_detection(det);
+        assert_eq!(applied.group_semantic, GroupSemantic::Version);
+        assert_eq!(applied.field_mapping.version.as_deref(), Some("迭代版本"));
+        assert_eq!(applied.default_group.as_deref(), Some("待排期"));
     }
 }

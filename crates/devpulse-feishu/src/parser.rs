@@ -219,8 +219,15 @@ pub fn parse_comments(
                                     segs.push(replace_open_ids_in_text(t, user_names));
                                 }
                             }
-                            "person" => {
-                                let uid = el.pointer("/person/user_id").and_then(Value::as_str).unwrap_or("");
+                            "person" | "mention" | "mention_user" => {
+                                let uid = el
+                                    .pointer("/person/user_id")
+                                    .or_else(|| el.pointer("/person/open_id"))
+                                    .or_else(|| el.pointer("/person/id"))
+                                    .or_else(|| el.pointer("/mention_user/user_id"))
+                                    .or_else(|| el.pointer("/mention/user_id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
                                 if let Some(me) = my_open_id
                                     && uid == me
                                 {
@@ -1154,10 +1161,13 @@ impl BitableSchemaHint {
     /// 按生命周期阶段自适应匹配多维表单选列（`type=3`）既有同义词选项，防止受限表自动新增选项报 400。
     pub fn resolve_status_value(&self, stage: &str) -> String {
         let candidates: &[&str] = match stage {
-            "create" | "release" => &["待处理", "待认领", "待修复", "未开始", "Open", "Todo"],
+            "create" | "release" => &["待处理", "待认领", "待修复", "未开始", "待讨论", "Open", "Todo"],
             "claim" => &["处理中", "进行中", "修复中", "开发中", "In Progress"],
-            "done" => &["待验收", "待验证", "已修复", "待测试", "Resolved"],
-            "cancel" => &["已取消", "不予处理", "作废", "已关闭", "Cancelled", "Canceled"],
+            "done" => &["待验收", "待验证", "已修复", "待测试", "已完成", "Resolved", "Done"],
+            "cancel" => &[
+                "已取消", "不予处理", "作废", "已作废", "已关闭", "已拒绝", "暂缓", "搁置",
+                "Cancelled", "Canceled", "Closed", "Rejected",
+            ],
             other => return other.to_string(),
         };
         if self.status_field_type == 3 && !self.status_options.is_empty() {
@@ -1172,6 +1182,17 @@ impl BitableSchemaHint {
             }
         }
         candidates[0].to_string()
+    }
+
+    /// 检查单选状态列中是否已有可匹配目标阶段的预设选项（文本列恒返回 true）。
+    pub fn has_matching_status_option(&self, stage: &str) -> bool {
+        if self.status_field_type != 3 || self.status_options.is_empty() {
+            return true;
+        }
+        let val = self.resolve_status_value(stage);
+        self.status_options
+            .iter()
+            .any(|opt| opt.trim().eq_ignore_ascii_case(&val))
     }
 }
 
@@ -1534,8 +1555,15 @@ pub fn parse_hub_comments(
                                     segs.push(replace_open_ids_in_text(t, user_names));
                                 }
                             }
-                            "person" => {
-                                let uid = el.pointer("/person/user_id").and_then(Value::as_str).unwrap_or("");
+                            "person" | "mention" | "mention_user" => {
+                                let uid = el
+                                    .pointer("/person/user_id")
+                                    .or_else(|| el.pointer("/person/open_id"))
+                                    .or_else(|| el.pointer("/person/id"))
+                                    .or_else(|| el.pointer("/mention_user/user_id"))
+                                    .or_else(|| el.pointer("/mention/user_id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
                                 if uid.starts_with("ou_") && !mentioned_open_ids.iter().any(|x| x == uid) {
                                     mentioned_open_ids.push(uid.to_string());
                                 }
@@ -1779,5 +1807,39 @@ mod tests {
         let capped = insert_supplement_preserving_marker(&long_body, "[补充] 追加内容", 300);
         assert!(capped.len() <= 300);
         assert!(capped.ends_with("[DevPulse:op_keep_123]"));
+    }
+
+    #[test]
+    fn parses_comment_mentions_across_person_open_id_and_mention_user_shapes() {
+        let mut names = HashMap::new();
+        names.insert("ou_me".into(), "彭彭".into());
+        let items = vec![json!({
+            "comment_id": "cmt_101",
+            "user_id": "ou_pm",
+            "is_solved": false,
+            "quote": "登录页验证码",
+            "reply_list": {
+                "replies": [{
+                    "user_id": "ou_pm",
+                    "content": {
+                        "elements": [
+                            {"type": "mention_user", "mention_user": {"user_id": "ou_me"}},
+                            {"type": "text_run", "text_run": {"text": " 请排查验证码为空"}}
+                        ]
+                    }
+                }]
+            }
+        })];
+        let hub_items = parse_hub_comments(
+            "https://acme.feishu.cn/docx/Doc1",
+            FeishuDocType::Docx,
+            "Doc1",
+            &items,
+            &names,
+        );
+        assert_eq!(hub_items.len(), 1);
+        assert_eq!(hub_items[0].source_ref, "Doc1:comment:cmt_101");
+        assert_eq!(hub_items[0].assignee_open_ids, vec!["ou_me"]);
+        assert!(hub_items[0].body.contains("@彭彭"));
     }
 }

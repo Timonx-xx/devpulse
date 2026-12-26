@@ -1020,6 +1020,7 @@ fn build_source_meta(
             "resolution_note",
             "handover_notified_to",
             "last_writeback",
+            "last_card_sync",
             "chat_name",
             "sender_name",
             "writeback_enabled",
@@ -1031,6 +1032,8 @@ fn build_source_meta(
             "group_value",
             "group_label",
             "group_notice",
+            "comment_id",
+            "file_type",
         ] {
             if let Some(v) = prev.get(keep) {
                 obj.insert(keep.to_string(), v.clone());
@@ -1040,6 +1043,11 @@ fn build_source_meta(
     obj.insert("binding_id".into(), json!(binding_id));
     obj.insert("binding_title".into(), json!(binding_title));
     obj.insert("app_token".into(), json!(app_token));
+    if let Some((_, cid)) = item.source_ref.split_once(":comment:")
+        && !cid.is_empty()
+    {
+        obj.insert("comment_id".into(), json!(cid));
+    }
     if let Some(ref tid) = item.table_id {
         obj.insert("table_id".into(), json!(tid));
     }
@@ -1461,18 +1469,37 @@ pub fn apply_source_items(
 
 // ---------------------------------------------------------------- 可选回写飞书多维表
 
-struct WritebackTarget {
-    app_token: String,
-    table_id: String,
-    record_id: String,
-    intake_config: IntakeFieldConfig,
+const COMMENT_OUTBOX_TABLE_PREFIX: &str = "__comment__:";
+
+enum WritebackTarget {
+    BitableRecord {
+        app_token: String,
+        table_id: String,
+        record_id: String,
+        intake_config: IntakeFieldConfig,
+    },
+    DriveComment {
+        file_token: String,
+        file_type: String,
+        comment_id: String,
+    },
 }
 
-fn resolve_writeback_target(db: &Connection, source_meta: &Value) -> rusqlite::Result<Option<WritebackTarget>> {
+fn binding_file_type(doc_type: &str) -> &'static str {
+    match doc_type {
+        "bitable" => "bitable",
+        "sheet" => "sheet",
+        _ => "docx",
+    }
+}
+
+fn resolve_writeback_target(
+    db: &Connection,
+    source_meta: &Value,
+    source_ref: Option<&str>,
+) -> rusqlite::Result<Option<WritebackTarget>> {
     let binding_id = source_meta.get("binding_id").and_then(Value::as_str).unwrap_or("");
-    let table_id = source_meta.get("table_id").and_then(Value::as_str).unwrap_or("");
-    let record_id = source_meta.get("record_id").and_then(Value::as_str).unwrap_or("");
-    if binding_id.is_empty() || table_id.is_empty() || record_id.is_empty() {
+    if binding_id.is_empty() {
         return Ok(None);
     }
     let Some(binding) = load_binding(db, binding_id)? else {
@@ -1491,12 +1518,40 @@ fn resolve_writeback_target(db: &Connection, source_meta: &Value) -> rusqlite::R
         .filter(|s| !s.is_empty())
         .unwrap_or(&binding.doc_token)
         .to_string();
-    Ok(Some(WritebackTarget {
-        app_token,
-        table_id: table_id.to_string(),
-        record_id: record_id.to_string(),
-        intake_config: binding.intake_config,
-    }))
+    let table_id = source_meta.get("table_id").and_then(Value::as_str).unwrap_or("");
+    let record_id = source_meta.get("record_id").and_then(Value::as_str).unwrap_or("");
+    if !table_id.is_empty() && !record_id.is_empty() {
+        return Ok(Some(WritebackTarget::BitableRecord {
+            app_token,
+            table_id: table_id.to_string(),
+            record_id: record_id.to_string(),
+            intake_config: binding.intake_config,
+        }));
+    }
+    let comment_id = source_meta
+        .get("comment_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            source_ref
+                .and_then(|r| r.split_once(":comment:"))
+                .map(|(_, cid)| cid)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(cid) = comment_id {
+        let file_type = source_meta
+            .get("file_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| binding_file_type(&binding.doc_type))
+            .to_string();
+        return Ok(Some(WritebackTarget::DriveComment {
+            file_token: app_token,
+            file_type,
+            comment_id: cid.to_string(),
+        }));
+    }
+    Ok(None)
 }
 
 /// 认领池项或接手定向胶囊后按开关回写飞书多维表（负责人 + 状态「处理中」），绝不阻塞或回滚本地操作。
@@ -1521,7 +1576,13 @@ pub(crate) async fn maybe_writeback_claim_with_api(
 ) -> Value {
     let (target, claimer_open_id) = {
         let db = hub.db();
-        let target = resolve_writeback_target(&db, source_meta).ok().flatten();
+        let source_ref: Option<String> = db
+            .query_row("SELECT source_ref FROM capsules WHERE id=?1", [capsule_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        let target = resolve_writeback_target(&db, source_meta, source_ref.as_deref()).ok().flatten();
         let oid: Option<String> = db
             .query_row(
                 "SELECT open_id FROM feishu_member_bindings WHERE user_id=?1",
@@ -1540,32 +1601,57 @@ pub(crate) async fn maybe_writeback_claim_with_api(
         return json!({ "attempted": false, "reason": "未配置飞书应用" });
     };
 
-    let res = perform_claim_writeback(
-        api,
-        &target.app_token,
-        &target.table_id,
-        &target.record_id,
-        claimer_open_id.as_deref(),
-        claimer_name,
-        &target.intake_config,
-    )
-    .await;
-
-    let report = match res {
-        Ok(outcome) => {
-            let mut obj = json!({
-                "attempted": true,
-                "ok": true,
-                "stage": "claim",
-                "assignee_written": outcome.assignee_written,
-                "at": now_ms(),
-            });
-            if outcome.assignee_skipped_unbound {
-                obj["assignee_skipped"] = json!("unbound");
+    let report = match target {
+        WritebackTarget::BitableRecord {
+            app_token,
+            table_id,
+            record_id,
+            intake_config,
+        } => {
+            let res = perform_claim_writeback(
+                api,
+                &app_token,
+                &table_id,
+                &record_id,
+                claimer_open_id.as_deref(),
+                claimer_name,
+                &intake_config,
+            )
+            .await;
+            match res {
+                Ok(outcome) => {
+                    let mut obj = json!({
+                        "attempted": true,
+                        "ok": true,
+                        "stage": "claim",
+                        "assignee_written": outcome.assignee_written,
+                        "at": now_ms(),
+                    });
+                    if outcome.assignee_skipped_unbound {
+                        obj["assignee_skipped"] = json!("unbound");
+                    }
+                    obj
+                }
+                Err(msg) => json!({ "attempted": true, "ok": false, "stage": "claim", "error": msg, "at": now_ms() }),
             }
-            obj
         }
-        Err(msg) => json!({ "attempted": true, "ok": false, "stage": "claim", "error": msg, "at": now_ms() }),
+        WritebackTarget::DriveComment {
+            file_token,
+            file_type,
+            comment_id,
+        } => {
+            let payload = json!({ "assignee_name": claimer_name });
+            match perform_comment_writeback(api, &file_token, &file_type, &comment_id, "claim", &payload).await {
+                Ok(()) => json!({
+                    "attempted": true,
+                    "ok": true,
+                    "stage": "claim",
+                    "target": "drive_comment",
+                    "at": now_ms(),
+                }),
+                Err(msg) => json!({ "attempted": true, "ok": false, "stage": "claim", "target": "drive_comment", "error": msg, "at": now_ms() }),
+            }
+        }
     };
     record_last_writeback(hub, capsule_id, &report);
     report
@@ -1669,7 +1755,13 @@ pub(crate) async fn maybe_writeback_done_with_api(
 ) -> Value {
     let target = {
         let db = hub.db();
-        resolve_writeback_target(&db, source_meta).ok().flatten()
+        let source_ref: Option<String> = db
+            .query_row("SELECT source_ref FROM capsules WHERE id=?1", [capsule_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        resolve_writeback_target(&db, source_meta, source_ref.as_deref()).ok().flatten()
     };
     let Some(target) = target else {
         return json!({ "attempted": false });
@@ -1678,19 +1770,30 @@ pub(crate) async fn maybe_writeback_done_with_api(
         return json!({ "attempted": false, "reason": "未配置飞书应用" });
     };
 
-    let res = perform_done_writeback(
-        api,
-        &target.app_token,
-        &target.table_id,
-        &target.record_id,
-        note,
-        &target.intake_config,
-    )
-    .await;
-
-    let report = match res {
-        Ok(()) => json!({ "attempted": true, "ok": true, "stage": "done", "at": now_ms() }),
-        Err(msg) => json!({ "attempted": true, "ok": false, "stage": "done", "error": msg, "at": now_ms() }),
+    let report = match target {
+        WritebackTarget::BitableRecord {
+            app_token,
+            table_id,
+            record_id,
+            intake_config,
+        } => {
+            let res = perform_done_writeback(api, &app_token, &table_id, &record_id, note, &intake_config).await;
+            match res {
+                Ok(()) => json!({ "attempted": true, "ok": true, "stage": "done", "at": now_ms() }),
+                Err(msg) => json!({ "attempted": true, "ok": false, "stage": "done", "error": msg, "at": now_ms() }),
+            }
+        }
+        WritebackTarget::DriveComment {
+            file_token,
+            file_type,
+            comment_id,
+        } => {
+            let payload = json!({ "note": note });
+            match perform_comment_writeback(api, &file_token, &file_type, &comment_id, "done", &payload).await {
+                Ok(()) => json!({ "attempted": true, "ok": true, "stage": "done", "target": "drive_comment", "at": now_ms() }),
+                Err(msg) => json!({ "attempted": true, "ok": false, "stage": "done", "target": "drive_comment", "error": msg, "at": now_ms() }),
+            }
+        }
     };
     record_last_writeback(hub, capsule_id, &report);
     report
@@ -1773,12 +1876,38 @@ pub(crate) fn enqueue_writeback_in_tx(
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .unwrap_or(Value::Null);
-    let Some(target) = resolve_writeback_target(tx, &source_meta)? else {
+    let Some(target) = resolve_writeback_target(tx, &source_meta, source_ref_opt.as_deref())? else {
         return Ok(false);
+    };
+    let (outbox_app_token, outbox_table_id, outbox_record_id, default_source_ref, intake_cfg_opt) = match target {
+        WritebackTarget::BitableRecord {
+            app_token,
+            table_id,
+            record_id,
+            intake_config,
+        } => {
+            let def_ref = format!("{app_token}:{table_id}:{record_id}");
+            let cfg_opt = (!intake_config.is_default()).then_some(intake_config);
+            (app_token, table_id, record_id, def_ref, cfg_opt)
+        }
+        WritebackTarget::DriveComment {
+            file_token,
+            file_type,
+            comment_id,
+        } => {
+            let def_ref = format!("{file_token}:comment:{comment_id}");
+            (
+                file_token,
+                format!("{COMMENT_OUTBOX_TABLE_PREFIX}{file_type}"),
+                comment_id,
+                def_ref,
+                None,
+            )
+        }
     };
     let source_ref = source_ref_opt
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}:{}:{}", target.app_token, target.table_id, target.record_id));
+        .unwrap_or(default_source_ref);
     let now = now_ms();
 
     // 同一胶囊的未发送状态跃迁（claim / release / done / cancel）以最新意图覆盖旧未发项，防止连续操作抖动
@@ -1792,10 +1921,10 @@ pub(crate) fn enqueue_writeback_in_tx(
 
     let id = new_id();
     let mut payload = payload;
-    if !target.intake_config.is_default()
+    if let Some(intake_config) = intake_cfg_opt
         && let Some(obj) = payload.as_object_mut()
     {
-        obj.insert("intake_config".into(), json!(target.intake_config));
+        obj.insert("intake_config".into(), json!(intake_config));
     }
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
     tx.execute(
@@ -1807,9 +1936,9 @@ pub(crate) fn enqueue_writeback_in_tx(
             id,
             capsule_id,
             source_ref,
-            target.app_token,
-            target.table_id,
-            target.record_id,
+            outbox_app_token,
+            outbox_table_id,
+            outbox_record_id,
             stage,
             payload_str,
             now
@@ -1869,6 +1998,38 @@ async fn perform_release_writeback(
     }
 }
 
+struct CancelWritebackOutcome {
+    status_written: Option<String>,
+    group_written: Option<String>,
+    note_written: bool,
+    desc_marked: bool,
+    degraded: bool,
+}
+
+async fn append_desc_marker_for_cancel(
+    api: &FeishuBotApi,
+    app_token: &str,
+    table_id: &str,
+    record_id: &str,
+    desc_col: &str,
+    who: &str,
+) -> Result<String, String> {
+    let rec = api
+        .get_bitable_record(app_token, table_id, record_id)
+        .await
+        .map_err(|e| format!("读取多维表原记录失败：{e}"))?;
+    let existing_desc = rec
+        .pointer(&format!("/fields/{desc_col}"))
+        .map(|v| devpulse_feishu::parser::extract_bitable_cell(v, &HashMap::new()).text)
+        .unwrap_or_default();
+    let line = format!("[已取消 · {who}] 该提单已在 DevPulse 取消");
+    Ok(devpulse_feishu::parser::insert_supplement_preserving_marker(
+        &existing_desc,
+        &line,
+        SUPPLEMENT_MAX_BYTES,
+    ))
+}
+
 async fn perform_cancel_writeback(
     api: &FeishuBotApi,
     app_token: &str,
@@ -1876,43 +2037,95 @@ async fn perform_cancel_writeback(
     record_id: &str,
     actor_name: &str,
     intake_config: &IntakeFieldConfig,
-) -> Result<(), String> {
+) -> Result<CancelWritebackOutcome, String> {
     let fields_def = api
         .list_bitable_fields(app_token, table_id)
         .await
         .map_err(|e| format!("读取多维表字段失败：{e}"))?;
     let hint = BitableSchemaHint::from_fields(&fields_def);
+    let who = if actor_name.trim().is_empty() { "操作人" } else { actor_name.trim() };
     let mut patch = Map::new();
     let mut select_cols: Vec<String> = Vec::new();
+    let mut status_val_planned: Option<String> = None;
+    let mut group_val_planned: Option<String> = None;
+    let mut note_written = false;
+    let mut desc_marked = false;
+
     if let Some(ref col) = hint.status_field {
-        patch.insert(col.clone(), json!(hint.resolve_status_value("cancel")));
+        let st_val = hint.resolve_status_value("cancel");
+        patch.insert(col.clone(), json!(st_val));
+        status_val_planned = Some(st_val);
         select_cols.push(col.clone());
     }
     if let Some((gcol, gval)) = resolve_status_group_transition(&hint, intake_config, "cancel") {
+        group_val_planned = gval.as_str().map(str::to_string).or_else(|| {
+            gval.as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
         patch.insert(gcol.clone(), gval);
         if !select_cols.contains(&gcol) {
             select_cols.push(gcol);
         }
     }
-    if let Some(col) = hint.note_field {
-        let who = if actor_name.trim().is_empty() { "操作人" } else { actor_name.trim() };
-        patch.insert(col, json!(format!("已取消（操作人：{who}）")));
+    if let Some(ref col) = hint.note_field {
+        patch.insert(col.clone(), json!(format!("已取消（操作人：{who}）")));
+        note_written = true;
+    } else if (!hint.has_matching_status_option("cancel") || hint.status_field.is_none())
+        && let Some(ref desc_col) = hint.desc_field
+        && let Ok(updated_desc) =
+            append_desc_marker_for_cancel(api, app_token, table_id, record_id, desc_col, who).await
+    {
+        patch.insert(desc_col.clone(), json!(updated_desc));
+        desc_marked = true;
     }
     if patch.is_empty() {
-        return Ok(());
+        return Ok(CancelWritebackOutcome {
+            status_written: None,
+            group_written: None,
+            note_written: false,
+            desc_marked: false,
+            degraded: false,
+        });
     }
     match api
         .update_bitable_record(app_token, table_id, record_id, Value::Object(patch.clone()))
         .await
     {
-        Ok(()) => Ok(()),
-        Err(e) if !select_cols.is_empty() && patch.len() > select_cols.len() => {
+        Ok(()) => Ok(CancelWritebackOutcome {
+            status_written: status_val_planned,
+            group_written: group_val_planned,
+            note_written,
+            desc_marked,
+            degraded: false,
+        }),
+        Err(e) if !select_cols.is_empty() => {
+            // 受限单选状态列不含「已取消」选项时，剥离被拒单选列并确保在备注列或描述列落盘终态取消留痕，绝不静默残留「开发中」
             for col in &select_cols {
                 patch.remove(col.as_str());
             }
+            if patch.is_empty()
+                && let Some(ref desc_col) = hint.desc_field
+                && let Ok(updated_desc) =
+                    append_desc_marker_for_cancel(api, app_token, table_id, record_id, desc_col, who).await
+            {
+                patch.insert(desc_col.clone(), json!(updated_desc));
+                desc_marked = true;
+            }
+            if patch.is_empty() {
+                return Err(format!("回写取消状态失败：{e}"));
+            }
             api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
                 .await
-                .map_err(|e2| format!("回写取消状态失败：{e}（降级重试亦失败：{e2}）"))
+                .map_err(|e2| format!("回写取消状态失败：{e}（降级重试亦失败：{e2}）"))?;
+            Ok(CancelWritebackOutcome {
+                status_written: None,
+                group_written: None,
+                note_written,
+                desc_marked,
+                degraded: true,
+            })
         }
         Err(e) => Err(format!("回写取消状态失败：{e}")),
     }
@@ -1931,7 +2144,7 @@ async fn perform_supplement_writeback(
         .await
         .map_err(|e| format!("读取多维表字段失败：{e}"))?;
     let hint = BitableSchemaHint::from_fields(&fields_def);
-    let Some(desc_col) = hint.desc_field else {
+    let Some(target_col) = hint.desc_field.or(hint.note_field) else {
         return Ok(());
     };
     let rec = api
@@ -1939,7 +2152,7 @@ async fn perform_supplement_writeback(
         .await
         .map_err(|e| format!("读取多维表原记录失败：{e}"))?;
     let existing_desc = rec
-        .pointer(&format!("/fields/{desc_col}"))
+        .pointer(&format!("/fields/{target_col}"))
         .map(|v| devpulse_feishu::parser::extract_bitable_cell(v, &HashMap::new()).text)
         .unwrap_or_default();
     let who = if actor_name.trim().is_empty() { "成员" } else { actor_name.trim() };
@@ -1950,10 +2163,54 @@ async fn perform_supplement_writeback(
         SUPPLEMENT_MAX_BYTES,
     );
     let mut patch = Map::new();
-    patch.insert(desc_col, json!(updated_desc));
+    patch.insert(target_col, json!(updated_desc));
     api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
         .await
         .map_err(|e| format!("回写补充说明失败：{e}"))
+}
+
+async fn perform_comment_writeback(
+    api: &FeishuBotApi,
+    file_token: &str,
+    file_type: &str,
+    comment_id: &str,
+    stage: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    let text = match stage {
+        "claim" => {
+            let who = payload.get("assignee_name").and_then(Value::as_str).unwrap_or("成员");
+            format!("[DevPulse] {who} 已认领处理")
+        }
+        "release" => "[DevPulse] 已释放回待认领池".to_string(),
+        "supplement" => {
+            let who = payload.get("actor_name").and_then(Value::as_str).unwrap_or("成员");
+            let body = payload.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if body.is_empty() {
+                return Ok(());
+            }
+            format!("[DevPulse · {who}] {body}")
+        }
+        "done" => {
+            let note = payload
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match note {
+                Some(n) => format!("[DevPulse] 已完成（待验收）：{n}"),
+                None => "[DevPulse] 已完成（待验收）".to_string(),
+            }
+        }
+        "cancel" => {
+            let who = payload.get("actor_name").and_then(Value::as_str).unwrap_or("操作人");
+            format!("[DevPulse] 已取消（操作人：{who}）")
+        }
+        other => return Err(format!("未知评论回写阶段：{other}")),
+    };
+    api.reply_drive_comment(file_token, file_type, comment_id, &text)
+        .await
+        .map_err(|e| format!("回写飞书文档评论失败：{e}"))
 }
 
 /// 立即拉取并投递当前到期的 Outbox 回写任务（单次批处理，返回已处理条数；支持测试直接驱动）。
@@ -2007,57 +2264,85 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
             .get("intake_config")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let exec_res: Result<Value, String> = match stage.as_str() {
-            "claim" => {
-                let claimer_oid = payload.get("assignee_open_id").and_then(Value::as_str).filter(|s| !s.is_empty());
-                let claimer_name = payload.get("assignee_name").and_then(Value::as_str).unwrap_or("成员");
-                perform_claim_writeback(
-                    api,
-                    &app_token,
-                    &table_id,
-                    &record_id,
-                    claimer_oid,
-                    claimer_name,
-                    &intake_config,
-                )
-                    .await
-                    .map(|o| {
-                        let mut rep = json!({
-                            "attempted": true,
-                            "ok": true,
-                            "stage": "claim",
-                            "assignee_written": o.assignee_written,
-                            "at": now_ms(),
-                        });
-                        if o.assignee_skipped_unbound {
-                            rep["assignee_skipped"] = json!("unbound");
-                        }
-                        rep
-                    })
-            }
-            "release" => perform_release_writeback(api, &app_token, &table_id, &record_id, &intake_config)
+        let exec_res: Result<Value, String> = if let Some(file_type) = table_id.strip_prefix(COMMENT_OUTBOX_TABLE_PREFIX) {
+            perform_comment_writeback(api, &app_token, file_type, &record_id, &stage, &payload)
                 .await
-                .map(|()| json!({"attempted": true, "ok": true, "stage": "release", "at": now_ms()})),
-            "supplement" => {
-                let actor_name = payload.get("actor_name").and_then(Value::as_str).unwrap_or("成员");
-                let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-                perform_supplement_writeback(api, &app_token, &table_id, &record_id, actor_name, text)
+                .map(|()| {
+                    json!({
+                        "attempted": true,
+                        "ok": true,
+                        "stage": stage,
+                        "target": "drive_comment",
+                        "comment_id": record_id,
+                        "at": now_ms(),
+                    })
+                })
+        } else {
+            match stage.as_str() {
+                "claim" => {
+                    let claimer_oid = payload.get("assignee_open_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let claimer_name = payload.get("assignee_name").and_then(Value::as_str).unwrap_or("成员");
+                    perform_claim_writeback(
+                        api,
+                        &app_token,
+                        &table_id,
+                        &record_id,
+                        claimer_oid,
+                        claimer_name,
+                        &intake_config,
+                    )
+                        .await
+                        .map(|o| {
+                            let mut rep = json!({
+                                "attempted": true,
+                                "ok": true,
+                                "stage": "claim",
+                                "assignee_written": o.assignee_written,
+                                "at": now_ms(),
+                            });
+                            if o.assignee_skipped_unbound {
+                                rep["assignee_skipped"] = json!("unbound");
+                            }
+                            rep
+                        })
+                }
+                "release" => perform_release_writeback(api, &app_token, &table_id, &record_id, &intake_config)
                     .await
-                    .map(|()| json!({"attempted": true, "ok": true, "stage": "supplement", "at": now_ms()}))
+                    .map(|()| json!({"attempted": true, "ok": true, "stage": "release", "at": now_ms()})),
+                "supplement" => {
+                    let actor_name = payload.get("actor_name").and_then(Value::as_str).unwrap_or("成员");
+                    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    perform_supplement_writeback(api, &app_token, &table_id, &record_id, actor_name, text)
+                        .await
+                        .map(|()| json!({"attempted": true, "ok": true, "stage": "supplement", "at": now_ms()}))
+                }
+                "done" => {
+                    let note = payload.get("note").and_then(Value::as_str);
+                    perform_done_writeback(api, &app_token, &table_id, &record_id, note, &intake_config)
+                        .await
+                        .map(|()| json!({"attempted": true, "ok": true, "stage": "done", "at": now_ms()}))
+                }
+                "cancel" => {
+                    let actor_name = payload.get("actor_name").and_then(Value::as_str).unwrap_or("操作人");
+                    perform_cancel_writeback(api, &app_token, &table_id, &record_id, actor_name, &intake_config)
+                        .await
+                        .map(|o| {
+                            json!({
+                                "attempted": true,
+                                "ok": true,
+                                "stage": "cancel",
+                                "actor_name": actor_name,
+                                "status_written": o.status_written,
+                                "group_written": o.group_written,
+                                "note_written": o.note_written,
+                                "desc_marked": o.desc_marked,
+                                "degraded": o.degraded,
+                                "at": now_ms(),
+                            })
+                        })
+                }
+                other => Err(format!("未知回写阶段：{other}")),
             }
-            "done" => {
-                let note = payload.get("note").and_then(Value::as_str);
-                perform_done_writeback(api, &app_token, &table_id, &record_id, note, &intake_config)
-                    .await
-                    .map(|()| json!({"attempted": true, "ok": true, "stage": "done", "at": now_ms()}))
-            }
-            "cancel" => {
-                let actor_name = payload.get("actor_name").and_then(Value::as_str).unwrap_or("操作人");
-                perform_cancel_writeback(api, &app_token, &table_id, &record_id, actor_name, &intake_config)
-                    .await
-                    .map(|()| json!({"attempted": true, "ok": true, "stage": "cancel", "at": now_ms()}))
-            }
-            other => Err(format!("未知回写阶段：{other}")),
         };
 
         match exec_res {
@@ -4723,6 +5008,276 @@ mod tests {
         assert!(outcome_unc.group_value.is_none(), "语义不确定时应以空分组兜底，不乱填也不阻塞提单");
         assert!(outcome_unc.group_notice.as_deref().unwrap().contains("语义不明确"));
         assert!(created_records.lock().unwrap().last().unwrap()["fields"].get("分组").is_none());
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn win_repro_iteration_group_backlog_cancel_degrade_and_comment_writeback() {
+        use axum::routing::{get, post};
+        use devpulse_feishu::Brand;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let (hub, pid, _alice_h, _bob_h, _charlie_h) = setup_team_with_project();
+        let owner_tok = hub.issue_token(&hub.db(), "owner", None).unwrap();
+        let owner_h = auth_header(&owner_tok);
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT OR REPLACE INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at)
+                 VALUES ('owner','ou_owner','彭彭',1,1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let created_records: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let updated_records: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let comment_replies: Arc<StdMutex<Vec<(String, String, Value)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let stored_desc: Arc<StdMutex<String>> = Arc::new(StdMutex::new("初始描述\n\n[DevPulse:op_keep_win]".into()));
+
+        let cr = created_records.clone();
+        let ur = updated_records.clone();
+        let rp = comment_replies.clone();
+        let sd_get = stored_desc.clone();
+        let sd_put = stored_desc.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code": 0, "tenant_access_token": "t-win", "expire": 7200})) }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables",
+                get(|| async {
+                    Json(json!({"code": 0, "data": {"items": [{"table_id": "tbl_req", "name": "需求管理"}], "has_more": false}}))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"field_id": "f1", "field_name": "需求名称", "type": 1},
+                                {"field_id": "f2", "field_name": "需求描述", "type": 1},
+                                {"field_id": "f3", "field_name": "负责人", "type": 11},
+                                {"field_id": "f4", "field_name": "状态", "type": 3, "property": {"options": [
+                                    {"id": "s1", "name": "待讨论"},
+                                    {"id": "s2", "name": "待处理"},
+                                    {"id": "s3", "name": "开发中"},
+                                    {"id": "s4", "name": "已完成"}
+                                ]}},
+                                {"field_id": "f5", "field_name": "迭代版本", "type": 3, "property": {"options": [
+                                    {"id": "v1", "name": "v1.0"},
+                                    {"id": "v2", "name": "v1.1"},
+                                    {"id": "v3", "name": "待排期"}
+                                ]}}
+                            ],
+                            "has_more": false
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records",
+                post(move |Json(body): Json<Value>| {
+                    let cr = cr.clone();
+                    async move {
+                        let idx = {
+                            let mut g = cr.lock().unwrap();
+                            g.push(body);
+                            g.len()
+                        };
+                        Json(json!({"code": 0, "data": {"record": {"record_id": format!("rec_win_{idx}")}}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records/{rid}",
+                get(move || {
+                    let sd_get = sd_get.clone();
+                    async move {
+                        let d = sd_get.lock().unwrap().clone();
+                        Json(json!({"code": 0, "data": {"record": {"record_id": "rec_win_1", "fields": {"需求描述": d}}}}))
+                    }
+                })
+                .put(move |Json(body): Json<Value>| {
+                    let ur = ur.clone();
+                    let sd_put = sd_put.clone();
+                    async move {
+                        // 模拟真实飞书受限单选表：状态列无「已取消」选项时拒收
+                        if body.pointer("/fields/状态").and_then(Value::as_str) == Some("已取消") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"code": 1254060, "msg": "SingleSelect option not found: 已取消"})),
+                            );
+                        }
+                        if let Some(d) = body.pointer("/fields/需求描述").and_then(Value::as_str) {
+                            *sd_put.lock().unwrap() = d.to_string();
+                        }
+                        ur.lock().unwrap().push(body);
+                        (StatusCode::OK, Json(json!({"code": 0, "data": {}})))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/drive/v1/files/{token}/comments/{cid}/replies",
+                post(move |Path((token, cid)): Path<(String, String)>, Json(body): Json<Value>| {
+                    let rp = rp.clone();
+                    async move {
+                        rp.lock().unwrap().push((token, cid, body));
+                        Json(json!({"code": 0, "data": {"reply_id": "rep_1"}}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = FeishuBotApi::with_base("cli_win", "sec_win", Brand::Feishu, format!("http://{addr}"));
+
+        // 1. 迭代版本含 v1.0 / v1.1 / 待排期 -> 自动识别为版本类且默认填「待排期」，不再空分组
+        let created = create_binding_with_api(
+            &hub,
+            Some(&api),
+            &owner_h,
+            &pid,
+            CreateBindingReq {
+                doc_url: "https://acme.feishu.cn/base/AppWin?table=tbl_req".into(),
+                kind: Some("requirement".into()),
+                title: Some("需求管理".into()),
+                intake_form_url: None,
+                writeback_enabled: true,
+                poll_enabled: true,
+                intake_config: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["binding"]["intake_config"]["group_semantic"], "version");
+        assert_eq!(created["binding"]["intake_config"]["default_group"], "待排期");
+
+        let parsed_no_ver = parse_default_group_intake("#pay 提单 WIN-FS27 飞书回写验收");
+        let out1 = create_intake_from_feishu(&hub, &api, &parsed_no_ver, "msg_win_1", "ou_owner", "彭彭", None, None)
+            .await
+            .unwrap();
+        assert_eq!(out1.group_field.as_deref(), Some("迭代版本"));
+        assert_eq!(out1.group_value.as_deref(), Some("待排期"));
+        assert!(out1.group_notice.is_none());
+        assert_eq!(created_records.lock().unwrap()[0]["fields"]["迭代版本"], "待排期");
+
+        let parsed_v11 = parse_default_group_intake("#pay v1.1 结算按钮错位");
+        let out2 = create_intake_from_feishu(&hub, &api, &parsed_v11, "msg_win_2", "ou_owner", "彭彭", None, None)
+            .await
+            .unwrap();
+        assert_eq!(out2.group_value.as_deref(), Some("v1.1"));
+        assert_eq!(created_records.lock().unwrap()[1]["fields"]["迭代版本"], "v1.1");
+
+        // 2. 胶囊评论回写（桌面端回复自动入队 supplement 回写多维表描述列且保留 [DevPulse:...]）
+        {
+            let mut conn = hub.db();
+            let tx = conn.transaction().unwrap();
+            assert!(enqueue_writeback_in_tx(
+                &tx,
+                &out1.capsule_id,
+                "supplement",
+                json!({"actor_name": "彭彭", "text": "已补充复现步骤"}),
+            )
+            .unwrap());
+            tx.commit().unwrap();
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        let desc_after_comment = stored_desc.lock().unwrap().clone();
+        assert!(desc_after_comment.contains("[补充 · 彭彭] 已补充复现步骤"), "{desc_after_comment}");
+        assert!(desc_after_comment.ends_with("[DevPulse:op_keep_win]"), "{desc_after_comment}");
+
+        // 3. 取消回写：即使多维表状态列无「已取消」选项且无备注列，仍降级把终态取消留痕写入描述列并记录 last_writeback
+        {
+            let mut conn = hub.db();
+            let tx = conn.transaction().unwrap();
+            assert!(enqueue_writeback_in_tx(
+                &tx,
+                &out1.capsule_id,
+                "cancel",
+                json!({"actor_name": "彭彭"}),
+            )
+            .unwrap());
+            tx.commit().unwrap();
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        let desc_after_cancel = stored_desc.lock().unwrap().clone();
+        assert!(desc_after_cancel.contains("[已取消 · 彭彭]"), "{desc_after_cancel}");
+        assert!(desc_after_cancel.ends_with("[DevPulse:op_keep_win]"), "{desc_after_cancel}");
+        let meta_after_cancel: Value = {
+            let db = hub.db();
+            let raw: String = db
+                .query_row("SELECT source_meta_json FROM capsules WHERE id=?1", [&out1.capsule_id], |r| r.get(0))
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(meta_after_cancel["last_writeback"]["ok"], true);
+        assert_eq!(meta_after_cancel["last_writeback"]["stage"], "cancel");
+        assert_eq!(meta_after_cancel["last_writeback"]["desc_marked"], true);
+        assert_eq!(meta_after_cancel["last_writeback"]["degraded"], true);
+
+        // 4. 飞书文档评论来源胶囊（source_ref = "DocWin:comment:cmt_42"）支持全生命周期评论回写
+        let comment_binding_id = created["binding"]["id"].as_str().unwrap().to_string();
+        let comment_cap_id = "cap_cmt_42".to_string();
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,source_ref,source_meta_json,created_at,updated_at)
+                 VALUES (?1,99,'owner','owner','文档评论@我','请修复登录',?3,'accepted','feishu_mention','DocWin:comment:cmt_42',?2,1,1)",
+                params![
+                    comment_cap_id,
+                    json!({
+                        "binding_id": comment_binding_id,
+                        "app_token": "DocWin",
+                        "comment_id": "cmt_42",
+                        "file_type": "docx",
+                        "writeback_enabled": true,
+                    })
+                    .to_string(),
+                    pid,
+                ],
+            )
+            .unwrap();
+        }
+        {
+            let mut conn = hub.db();
+            let tx = conn.transaction().unwrap();
+            assert!(enqueue_writeback_in_tx(
+                &tx,
+                &comment_cap_id,
+                "supplement",
+                json!({"actor_name": "彭彭", "text": "已在桌面端修复并提交"}),
+            )
+            .unwrap());
+            assert!(enqueue_writeback_in_tx(
+                &tx,
+                &comment_cap_id,
+                "done",
+                json!({"note": "请验收"}),
+            )
+            .unwrap());
+            tx.commit().unwrap();
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 2);
+        let replies = comment_replies.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0].0, "DocWin");
+        assert_eq!(replies[0].1, "cmt_42");
+        assert!(replies[0].2["content"]["elements"][0]["text_run"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[DevPulse · 彭彭] 已在桌面端修复并提交"));
+        assert!(replies[1].2["content"]["elements"][0]["text_run"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[DevPulse] 已完成（待验收）：请验收"));
 
         srv.abort();
         let _ = srv.await;

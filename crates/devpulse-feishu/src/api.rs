@@ -920,6 +920,34 @@ impl FeishuBotApi {
         self.paginate_items(&path, 50).await
     }
 
+    /// 在飞书云文档/多维表指定评论下回复一条文本（用于评论来源胶囊认领/回复/完成/取消回写）。
+    pub async fn reply_drive_comment(
+        &self,
+        file_token: &str,
+        file_type: &str,
+        comment_id: &str,
+        text: &str,
+    ) -> Result<(), FeishuApiError> {
+        let path = format!(
+            "/open-apis/drive/v1/files/{}/comments/{}/replies?file_type={}&user_id_type=open_id",
+            url_encode_seg(file_token),
+            url_encode_seg(comment_id),
+            url_encode_seg(file_type)
+        );
+        let body = json!({
+            "content": {
+                "elements": [
+                    {
+                        "type": "text_run",
+                        "text_run": { "text": text }
+                    }
+                ]
+            }
+        });
+        let _ = self.call_json(reqwest::Method::POST, &path, Some(body)).await?;
+        Ok(())
+    }
+
     /// 拉取飞书新版云文档（docx）全部内容块（`page_size=500` 完整游标分页），用于自动转 Markdown 沉淀至项目共享知识库。
     pub async fn list_docx_blocks(&self, document_id: &str) -> Result<Vec<Value>, FeishuApiError> {
         let path = format!(

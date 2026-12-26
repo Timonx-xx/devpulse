@@ -2549,6 +2549,12 @@ async fn capsule_comment(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
         params![new_id(), id, u.id, body, now],
     )?;
     db.execute("UPDATE capsules SET updated_at=?1 WHERE id=?2", params![now, id])?;
+    let enqueued_wb = feishu_sync::enqueue_writeback_in_tx(
+        &db,
+        &id,
+        "supplement",
+        json!({ "actor_name": u.display_name, "text": body }),
+    )?;
     let mut pushed = Vec::new();
     for target in [c["to_user"].as_str(), c["from_user"].as_str()].into_iter().flatten() {
         if let Some(seq) = push_event(&db, target, &u.id, "capsule_comment", &id, &format!("#H-{} 新回复", c["no"]), &format!("{}：{body}", u.display_name))? {
@@ -2559,7 +2565,10 @@ async fn capsule_comment(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
     for (target, seq) in pushed {
         hub.stream.notify_user_event(&target, seq);
     }
-    Ok(Json(json!({"ok": true})))
+    if enqueued_wb {
+        hub.notify_writeback();
+    }
+    Ok(Json(json!({"ok": true, "writeback_queued": enqueued_wb})))
 }
 
 #[derive(Deserialize, Default)]
