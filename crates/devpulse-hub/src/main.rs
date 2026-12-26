@@ -543,7 +543,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "hub_migration"];
+const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "hub_migration", "feishu_intake_mapping"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -2463,6 +2463,7 @@ fn app(hub: Hub) -> Router {
             axum::routing::put(feishu_sync::update_binding).delete(feishu_sync::delete_binding),
         )
         .route("/api/projects/{id}/feishu-bindings/{bid}/sync", post(feishu_sync::sync_binding_now))
+        .route("/api/projects/{id}/feishu-bindings/{bid}/fields", get(feishu_sync::list_binding_fields))
         .route("/api/projects/{id}/feishu-doc-preview", post(requirements::preview_feishu_doc))
         .route("/api/projects/{id}/requirements/dispatch", post(requirements::dispatch_requirements))
         .route("/api/projects/{id}/requirements/batches", get(requirements::list_batches))

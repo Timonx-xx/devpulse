@@ -15,8 +15,8 @@ use devpulse_core::ids::{new_id, now_ms};
 use devpulse_feishu::api::FeishuBotApi;
 use devpulse_feishu::card::{
     CardOut, CardTemplate, analysis_result_card_with_release, analyzing_card, approval_card,
-    cancelled_capsule_card, card_callback_response, claimed_idle_card, directed_intake_card,
-    done_capsule_card, executing_capsule_card, failed_capsule_card, pool_intake_card,
+    cancelled_capsule_card, card_callback_response, claimed_idle_card, directed_intake_card_with_group,
+    done_capsule_card, executing_capsule_card, failed_capsule_card, pool_intake_card_with_group,
     task_result_card,
 };
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
@@ -2489,7 +2489,7 @@ async fn handle_intake_message(
             };
 
             let card = if is_directed {
-                directed_intake_card(
+                directed_intake_card_with_group(
                     outcome.capsule_no,
                     &outcome.project_name,
                     assignee_display,
@@ -2498,19 +2498,23 @@ async fn handle_intake_message(
                     &outcome.description,
                     &reporter_name,
                     (!outcome.source_url.is_empty()).then_some(outcome.source_url.as_str()),
+                    outcome.group_label.as_deref(),
+                    outcome.group_notice.as_deref(),
                     tokens.get("accept_analyze").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("accept_only").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("return_pool").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("cancel_intake").cloned().unwrap_or_else(|| random_token("hca")),
                 )
             } else {
-                pool_intake_card(
+                pool_intake_card_with_group(
                     outcome.capsule_no,
                     &outcome.project_name,
                     &outcome.title,
                     &outcome.description,
                     &reporter_name,
                     (!outcome.source_url.is_empty()).then_some(outcome.source_url.as_str()),
+                    outcome.group_label.as_deref(),
+                    outcome.group_notice.as_deref(),
                     tokens.get("claim_analyze").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("claim_only").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("cancel_intake").cloned().unwrap_or_else(|| random_token("hca")),
@@ -2910,6 +2914,37 @@ fn render_capsule_card_for_active_dispatch(
     Ok(Some((card, place, card_mid)))
 }
 
+fn load_capsule_group_hints(
+    db: &rusqlite::Connection,
+    capsule_id: &str,
+) -> (Option<String>, Option<String>) {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT source_meta_json FROM capsules WHERE id=?1",
+            [capsule_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(v) = raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+        return (None, None);
+    };
+    let label = v
+        .get("group_label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let notice = v
+        .get("group_notice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (label, notice)
+}
+
 /// 根据数据库当前状态构造胶囊主控卡片快照（用于并发抢单 CAS 刷新与桌面端反向同步改卡）。
 pub(crate) fn render_capsule_card_snapshot(
     db: &rusqlite::Connection,
@@ -2995,14 +3030,17 @@ pub(crate) fn render_capsule_card_snapshot(
         name: None,
     };
     let claimer = to_name.clone().unwrap_or_else(|| "成员".into());
+    let (group_label, group_notice) = load_capsule_group_hints(db, capsule_id);
     let card = match stage.as_str() {
-        "pool" => pool_intake_card(
+        "pool" => pool_intake_card_with_group(
             cap_no,
             &project_name,
             &title,
             &body,
             &reporter_name,
             source_url.as_deref(),
+            group_label.as_deref(),
+            group_notice.as_deref(),
             toks.get("claim_analyze").cloned().unwrap_or_else(|| random_token("hca")),
             toks.get("claim_only").cloned().unwrap_or_else(|| random_token("hca")),
             toks.get("cancel_intake").cloned().unwrap_or_else(|| random_token("hca")),
@@ -3013,7 +3051,7 @@ pub(crate) fn render_capsule_card_snapshot(
                 .or(intended_name.as_deref())
                 .unwrap_or("指定成员");
             let unbound = intended_oid.is_some() && to_user.is_none();
-            directed_intake_card(
+            directed_intake_card_with_group(
                 cap_no,
                 &project_name,
                 assignee,
@@ -3022,6 +3060,8 @@ pub(crate) fn render_capsule_card_snapshot(
                 &body,
                 &reporter_name,
                 source_url.as_deref(),
+                group_label.as_deref(),
+                group_notice.as_deref(),
                 toks.get("accept_analyze").cloned().unwrap_or_else(|| random_token("hca")),
                 toks.get("accept_only").cloned().unwrap_or_else(|| random_token("hca")),
                 toks.get("return_pool").cloned().unwrap_or_else(|| random_token("hca")),
@@ -3712,13 +3752,16 @@ async fn handle_capsule_card_action(
                 )
                 .map_err(|e| e.to_string())?;
                 let _ = crate::feishu_sync::enqueue_writeback_in_tx(&tx, &capsule_id, "release", json!({}));
-                let card = pool_intake_card(
+                let (group_label, group_notice) = load_capsule_group_hints(&tx, &capsule_id);
+                let card = pool_intake_card_with_group(
                     cap_no,
                     &project_name,
                     &cap_title,
                     &cap_body,
                     &reporter_name,
                     source_url.as_deref(),
+                    group_label.as_deref(),
+                    group_notice.as_deref(),
                     toks["claim_analyze"].clone(),
                     toks["claim_only"].clone(),
                     toks["cancel_intake"].clone(),

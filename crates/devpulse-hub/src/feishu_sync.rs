@@ -8,12 +8,16 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use devpulse_core::capsule_category;
 use devpulse_core::feishu::{FeishuBinding, FeishuDocKind, FeishuDocType, FeishuItemSource, build_item_source_url, parse_feishu_url};
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_feishu::api::{FeishuApiError, FeishuBotApi};
+use devpulse_feishu::intake_fields::{
+    GroupFieldDetection, IntakeFieldConfig, VersionFieldPlan, build_bitable_field_value,
+    detect_group_field_and_semantic, plan_version_field_write, resolve_status_group_transition,
+};
 use devpulse_feishu::parser::{
     BitableSchemaHint, HubFeishuSourceItem, collect_comment_open_ids, collect_docx_open_ids, harvest_bitable_users,
     parse_docx_blocks, parse_hub_bitable_records, parse_hub_comments,
@@ -35,14 +39,15 @@ CREATE TABLE IF NOT EXISTS hub_feishu_bindings (
   view_id           TEXT,
   kind              TEXT NOT NULL DEFAULT 'buglist' CHECK (kind IN ('buglist','requirement','doc')),
   title             TEXT NOT NULL,
-  intake_form_url   TEXT,
-  writeback_enabled INTEGER NOT NULL DEFAULT 1,
-  poll_enabled      INTEGER NOT NULL DEFAULT 1,
-  last_synced_at    INTEGER,
-  last_error        TEXT,
-  created_by        TEXT NOT NULL,
-  created_at        INTEGER NOT NULL,
-  updated_at        INTEGER NOT NULL,
+  intake_form_url    TEXT,
+  writeback_enabled  INTEGER NOT NULL DEFAULT 1,
+  poll_enabled       INTEGER NOT NULL DEFAULT 1,
+  last_synced_at     INTEGER,
+  last_error         TEXT,
+  created_by         TEXT NOT NULL,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  intake_config_json TEXT,
   UNIQUE(project_id, doc_token, table_id)
 );
 CREATE INDEX IF NOT EXISTS idx_hub_feishu_bindings_project ON hub_feishu_bindings(project_id, created_at DESC);
@@ -56,6 +61,15 @@ const POLL_INTERVAL_SECS: u64 = 120;
 /// 2. 无损将旧版 `capsules.to_user TEXT NOT NULL` 重建为可空，并补齐 `source_kind / source_ref / source_url / source_meta_json / claimed_at`。
 pub fn ensure_m3_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.execute_batch(HUB_FEISHU_SYNC_SCHEMA)?;
+
+    let has_intake_config: bool = {
+        let mut st = conn.prepare("PRAGMA table_info(hub_feishu_bindings)")?;
+        let cols: Vec<String> = st.query_map([], |r| r.get(1))?.filter_map(Result::ok).collect();
+        cols.iter().any(|c| c == "intake_config_json")
+    };
+    if !has_intake_config {
+        conn.execute("ALTER TABLE hub_feishu_bindings ADD COLUMN intake_config_json TEXT", [])?;
+    }
 
     let (to_user_not_null, existing_cols) = {
         let mut st = conn.prepare("PRAGMA table_info(capsules)")?;
@@ -178,10 +192,25 @@ pub struct BindingRecord {
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub intake_config: IntakeFieldConfig,
+}
+
+fn parse_intake_config_json(raw: Option<&str>) -> IntakeFieldConfig {
+    raw.and_then(|s| serde_json::from_str::<IntakeFieldConfig>(s).ok())
+        .unwrap_or_default()
+}
+
+fn encode_intake_config(cfg: &IntakeFieldConfig) -> Option<String> {
+    if cfg.is_default() {
+        None
+    } else {
+        serde_json::to_string(cfg).ok()
+    }
 }
 
 impl BindingRecord {
     fn from_row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
+        let intake_config_raw: Option<String> = r.get(17)?;
         Ok(Self {
             id: r.get(0)?,
             project_id: r.get(1)?,
@@ -200,6 +229,7 @@ impl BindingRecord {
             created_by: r.get(14)?,
             created_at: r.get(15)?,
             updated_at: r.get(16)?,
+            intake_config: parse_intake_config_json(intake_config_raw.as_deref()),
         })
     }
 
@@ -222,6 +252,7 @@ impl BindingRecord {
             "created_by": self.created_by,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "intake_config": self.intake_config,
         })
     }
 }
@@ -229,7 +260,7 @@ impl BindingRecord {
 const BINDING_SELECT: &str = "
 SELECT id, project_id, doc_url, doc_type, doc_token, table_id, view_id, kind, title,
        intake_form_url, writeback_enabled, poll_enabled, last_synced_at, last_error,
-       created_by, created_at, updated_at
+       created_by, created_at, updated_at, intake_config_json
 FROM hub_feishu_bindings
 ";
 
@@ -296,6 +327,8 @@ pub struct CreateBindingReq {
     pub writeback_enabled: bool,
     #[serde(default = "default_true")]
     pub poll_enabled: bool,
+    #[serde(default)]
+    pub intake_config: Option<IntakeFieldConfig>,
 }
 
 fn default_true() -> bool {
@@ -318,6 +351,17 @@ pub async fn create_binding(
     Path(project_id): Path<String>,
     Json(req): Json<CreateBindingReq>,
 ) -> ApiResult {
+    let api = hub.feishu_api();
+    create_binding_with_api(&hub, api.as_ref(), &headers, &project_id, req).await
+}
+
+pub(crate) async fn create_binding_with_api(
+    hub: &Hub,
+    api: Option<&FeishuBotApi>,
+    headers: &HeaderMap,
+    project_id: &str,
+    req: CreateBindingReq,
+) -> ApiResult {
     let parsed = parse_feishu_url(&req.doc_url).map_err(|e| bad(&e))?;
     let kind = req
         .kind
@@ -330,6 +374,8 @@ pub async fn create_binding(
             FeishuDocType::Docx | FeishuDocType::Wiki => FeishuDocKind::Doc,
         });
     let intake_form_url = validate_optional_url(req.intake_form_url.as_deref())?;
+    let mut intake_config = req.intake_config.unwrap_or_default();
+    intake_config.normalize_and_validate().map_err(|e| bad(&e))?;
     let default_title = match parsed.doc_type {
         FeishuDocType::Bitable => format!("飞书多维表 {}", &parsed.doc_token[..parsed.doc_token.len().min(8)]),
         FeishuDocType::Docx => format!("飞书云文档 {}", &parsed.doc_token[..parsed.doc_token.len().min(8)]),
@@ -345,10 +391,44 @@ pub async fn create_binding(
         .to_string();
     let table_id = parsed.table_id.unwrap_or_default();
 
+    // 先校验权限与查重，避免未授权请求触发外部飞书探测
+    {
+        let db = hub.db();
+        let actor = hub.auth_db(&db, headers)?;
+        if !projects::can_manage_project(&db, &actor, project_id)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员或项目维护者可绑定项目飞书源".into()));
+        }
+        let dup: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hub_feishu_bindings WHERE project_id=?1 AND doc_token=?2 AND table_id=?3)",
+            params![project_id, parsed.doc_token, table_id],
+            |r| r.get(0),
+        )?;
+        if dup {
+            return Err(ApiError(StatusCode::CONFLICT, "该项目已绑定相同的飞书文档/子表".into()));
+        }
+    }
+
+    // 绑定多维表/知识库时自动探测分组字段及选项语义（版本类/状态类/不确定）；探测失败不阻断绑定
+    if matches!(parsed.doc_type, FeishuDocType::Bitable | FeishuDocType::Wiki)
+        && let Some(api) = api
+        && let Ok((_, _, _, detection)) = inspect_doc_fields_and_detection(
+            api,
+            parsed.doc_type.as_str(),
+            &parsed.doc_token,
+            &table_id,
+            &title,
+            intake_config.field_mapping.version.as_deref(),
+        )
+        .await
+    {
+        intake_config.apply_detection(detection);
+    }
+    let intake_config_json = encode_intake_config(&intake_config);
+
     let mut conn = hub.db();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let actor = hub.auth_db(&tx, &headers)?;
-    if !projects::can_manage_project(&tx, &actor, &project_id)? {
+    let actor = hub.auth_db(&tx, headers)?;
+    if !projects::can_manage_project(&tx, &actor, project_id)? {
         return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员或项目维护者可绑定项目飞书源".into()));
     }
     let dup: bool = tx.query_row(
@@ -364,8 +444,8 @@ pub async fn create_binding(
     tx.execute(
         "INSERT INTO hub_feishu_bindings
          (id, project_id, doc_url, doc_type, doc_token, table_id, view_id, kind, title,
-          intake_form_url, writeback_enabled, poll_enabled, created_by, created_at, updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+          intake_form_url, writeback_enabled, poll_enabled, created_by, created_at, updated_at, intake_config_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15)",
         params![
             id,
             project_id,
@@ -380,12 +460,13 @@ pub async fn create_binding(
             if req.writeback_enabled { 1 } else { 0 },
             if req.poll_enabled { 1 } else { 0 },
             actor.id,
-            now
+            now,
+            intake_config_json
         ],
     )?;
     let saved = load_binding(&tx, &id)?.ok_or_else(|| bad("读取新建绑定失败"))?;
     tx.commit()?;
-    hub.stream.notify_projects(vec![project_id], "projects.updated", &actor.id);
+    hub.stream.notify_projects(vec![project_id.to_string()], "projects.updated", &actor.id);
     Ok(Json(json!({ "binding": saved.json() })))
 }
 
@@ -403,6 +484,8 @@ pub struct UpdateBindingReq {
     pub writeback_enabled: Option<bool>,
     #[serde(default)]
     pub poll_enabled: Option<bool>,
+    #[serde(default)]
+    pub intake_config: Option<IntakeFieldConfig>,
 }
 
 pub async fn update_binding(
@@ -447,17 +530,29 @@ pub async fn update_binding(
     };
     let writeback = req.writeback_enabled.unwrap_or(cur.writeback_enabled);
     let poll = req.poll_enabled.unwrap_or(cur.poll_enabled);
+    let intake_config = match req.intake_config {
+        Some(mut cfg) => {
+            cfg.normalize_and_validate().map_err(|e| bad(&e))?;
+            if cfg.detected_group.is_none() {
+                cfg.detected_group = cur.intake_config.detected_group;
+            }
+            cfg
+        }
+        None => cur.intake_config,
+    };
+    let intake_config_json = encode_intake_config(&intake_config);
     let now = now_ms();
     tx.execute(
         "UPDATE hub_feishu_bindings
-         SET title=?1, kind=?2, intake_form_url=?3, writeback_enabled=?4, poll_enabled=?5, updated_at=?6
-         WHERE id=?7",
+         SET title=?1, kind=?2, intake_form_url=?3, writeback_enabled=?4, poll_enabled=?5, intake_config_json=?6, updated_at=?7
+         WHERE id=?8",
         params![
             title,
             kind,
             intake_form_url,
             if writeback { 1 } else { 0 },
             if poll { 1 } else { 0 },
+            intake_config_json,
             now,
             bid
         ],
@@ -512,6 +607,126 @@ pub async fn sync_binding_now(
         .ok_or_else(|| ApiError(StatusCode::SERVICE_UNAVAILABLE, "团队中心尚未配置飞书应用凭据".into()))?;
     let summary = sync_binding_with_api(&hub, &binding, &api).await?;
     Ok(Json(json!({ "ok": true, "summary": summary })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListBindingFieldsQuery {
+    #[serde(default)]
+    pub field: Option<String>,
+}
+
+/// 读取已绑定飞书多维表的列结构、单选/多选选项与自动识别的分组语义，便于管理员在桌面端明示查看与修改。
+pub async fn list_binding_fields(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path((project_id, bid)): Path<(String, String)>,
+    Query(query): Query<ListBindingFieldsQuery>,
+) -> ApiResult {
+    let binding = {
+        let db = hub.db();
+        let user = hub.auth_db(&db, &headers)?;
+        if user.role != "admin" && !projects::can_access_project(&db, &user.id, &project_id)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "无权查看该项目飞书源字段".into()));
+        }
+        load_binding(&db, &bid)?
+            .filter(|b| b.project_id == project_id)
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "飞书源绑定不存在".into()))?
+    };
+    if !matches!(binding.doc_type.as_str(), "bitable" | "wiki") {
+        return Err(bad("仅多维表（或指向多维表的知识库节点）支持读取字段定义"));
+    }
+    let api = hub
+        .feishu_api()
+        .ok_or_else(|| ApiError(StatusCode::SERVICE_UNAVAILABLE, "团队中心尚未配置飞书应用凭据".into()))?;
+    let target_col = query
+        .field
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(binding.intake_config.field_mapping.version.as_deref());
+    let payload = inspect_binding_fields_with_api_for_col(&binding, &api, target_col).await?;
+    Ok(Json(payload))
+}
+
+async fn inspect_doc_fields_and_detection(
+    api: &FeishuBotApi,
+    doc_type: &str,
+    doc_token: &str,
+    table_id_hint: &str,
+    title_hint: &str,
+    configured_group_col: Option<&str>,
+) -> Result<(String, String, BitableSchemaHint, GroupFieldDetection), ApiError> {
+    let app_token = if doc_type == "wiki" {
+        let (obj_type, obj_token) = api
+            .resolve_wiki_node(doc_token)
+            .await
+            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("解析飞书 Wiki 节点失败：{e}")))?;
+        if obj_type != "bitable" {
+            return Err(bad("该知识库节点不是多维表格，无法读取字段"));
+        }
+        obj_token
+    } else {
+        doc_token.to_string()
+    };
+    let (table_id, table_name) = if !table_id_hint.is_empty() {
+        (table_id_hint.to_string(), title_hint.to_string())
+    } else {
+        let tables = api
+            .list_bitable_tables(&app_token)
+            .await
+            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("读取多维表子表失败：{e}")))?;
+        tables
+            .into_iter()
+            .next()
+            .ok_or_else(|| ApiError(StatusCode::BAD_GATEWAY, "该飞书多维表下没有子表".into()))?
+    };
+    let fields_def = api
+        .list_bitable_fields(&app_token, &table_id)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("读取多维表字段失败：{e}")))?;
+    let hint = BitableSchemaHint::from_fields(&fields_def);
+    let detection = detect_group_field_and_semantic(&hint, configured_group_col);
+    Ok((table_id, table_name, hint, detection))
+}
+
+#[cfg(test)]
+pub(crate) async fn inspect_binding_fields_with_api(
+    binding: &BindingRecord,
+    api: &FeishuBotApi,
+) -> Result<Value, ApiError> {
+    inspect_binding_fields_with_api_for_col(
+        binding,
+        api,
+        binding.intake_config.field_mapping.version.as_deref(),
+    )
+    .await
+}
+
+pub(crate) async fn inspect_binding_fields_with_api_for_col(
+    binding: &BindingRecord,
+    api: &FeishuBotApi,
+    target_col: Option<&str>,
+) -> Result<Value, ApiError> {
+    let (table_id, table_name, hint, detection) = inspect_doc_fields_and_detection(
+        api,
+        &binding.doc_type,
+        &binding.doc_token,
+        &binding.table_id,
+        &binding.title,
+        target_col,
+    )
+    .await?;
+    Ok(json!({
+        "table_id": table_id,
+        "table_name": table_name,
+        "fields": hint.fields,
+        "detected": {
+            "version": detection.field_name.clone().or(hint.version_field.clone()),
+            "priority": hint.priority_field,
+            "assignee": hint.assignee_field.as_ref().map(|(c, _)| c),
+        },
+        "detection": detection,
+    }))
 }
 
 // ---------------------------------------------------------------- 核心幂等同步状态机
@@ -812,6 +1027,10 @@ fn build_source_meta(
             "reporter_open_id",
             "intended_assignee_open_id",
             "intended_assignee_name",
+            "group_field",
+            "group_value",
+            "group_label",
+            "group_notice",
         ] {
             if let Some(v) = prev.get(keep) {
                 obj.insert(keep.to_string(), v.clone());
@@ -1246,6 +1465,7 @@ struct WritebackTarget {
     app_token: String,
     table_id: String,
     record_id: String,
+    intake_config: IntakeFieldConfig,
 }
 
 fn resolve_writeback_target(db: &Connection, source_meta: &Value) -> rusqlite::Result<Option<WritebackTarget>> {
@@ -1275,6 +1495,7 @@ fn resolve_writeback_target(db: &Connection, source_meta: &Value) -> rusqlite::R
         app_token,
         table_id: table_id.to_string(),
         record_id: record_id.to_string(),
+        intake_config: binding.intake_config,
     }))
 }
 
@@ -1326,6 +1547,7 @@ pub(crate) async fn maybe_writeback_claim_with_api(
         &target.record_id,
         claimer_open_id.as_deref(),
         claimer_name,
+        &target.intake_config,
     )
     .await;
 
@@ -1361,6 +1583,7 @@ async fn perform_claim_writeback(
     record_id: &str,
     claimer_open_id: Option<&str>,
     claimer_name: &str,
+    intake_config: &IntakeFieldConfig,
 ) -> Result<ClaimWritebackOutcome, String> {
     let fields_def = api
         .list_bitable_fields(app_token, table_id)
@@ -1370,7 +1593,7 @@ async fn perform_claim_writeback(
     let mut patch = Map::new();
     let mut assignee_written = false;
     let mut assignee_skipped_unbound = false;
-    if let Some((ref col, ftype)) = hint.assignee_field {
+    if let Some((ref col, ftype)) = hint.resolve_assignee_field(intake_config.field_mapping.assignee.as_deref()) {
         if ftype == 11 {
             if let Some(oid) = claimer_open_id {
                 patch.insert(col.clone(), json!([{ "id": oid }]));
@@ -1383,34 +1606,16 @@ async fn perform_claim_writeback(
             assignee_written = true;
         }
     }
+    let mut select_cols: Vec<String> = Vec::new();
     if let Some(ref col) = hint.status_field {
         let status_val = hint.resolve_status_value("claim");
         patch.insert(col.clone(), json!(status_val));
-        if patch.is_empty() {
-            return Err("多维表缺少可回写的负责人/状态列".into());
-        }
-        match api
-            .update_bitable_record(app_token, table_id, record_id, Value::Object(patch.clone()))
-            .await
-        {
-            Ok(()) => {
-                return Ok(ClaimWritebackOutcome {
-                    assignee_written,
-                    assignee_skipped_unbound,
-                });
-            }
-            Err(e) if patch.len() > 1 => {
-                // 单选列被受限表拒收时剥离状态列仅回写负责人
-                patch.remove(col.as_str());
-                api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
-                    .await
-                    .map_err(|e2| format!("回写多维表失败：{e}（降级重试亦失败：{e2}）"))?;
-                return Ok(ClaimWritebackOutcome {
-                    assignee_written,
-                    assignee_skipped_unbound,
-                });
-            }
-            Err(e) => return Err(format!("回写多维表失败：{e}")),
+        select_cols.push(col.clone());
+    }
+    if let Some((gcol, gval)) = resolve_status_group_transition(&hint, intake_config, "claim") {
+        patch.insert(gcol.clone(), gval);
+        if !select_cols.contains(&gcol) {
+            select_cols.push(gcol);
         }
     }
     if patch.is_empty() {
@@ -1419,13 +1624,29 @@ async fn perform_claim_writeback(
         }
         return Err("多维表缺少可回写的负责人/状态列".into());
     }
-    api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
+    match api
+        .update_bitable_record(app_token, table_id, record_id, Value::Object(patch.clone()))
         .await
-        .map_err(|e| format!("回写多维表失败：{e}"))?;
-    Ok(ClaimWritebackOutcome {
-        assignee_written,
-        assignee_skipped_unbound,
-    })
+    {
+        Ok(()) => Ok(ClaimWritebackOutcome {
+            assignee_written,
+            assignee_skipped_unbound,
+        }),
+        Err(e) if !select_cols.is_empty() && patch.len() > select_cols.len() => {
+            // 单选列被受限表拒收时剥离状态/分组单选列仅回写负责人
+            for col in &select_cols {
+                patch.remove(col.as_str());
+            }
+            api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
+                .await
+                .map_err(|e2| format!("回写多维表失败：{e}（降级重试亦失败：{e2}）"))?;
+            Ok(ClaimWritebackOutcome {
+                assignee_written,
+                assignee_skipped_unbound,
+            })
+        }
+        Err(e) => Err(format!("回写多维表失败：{e}")),
+    }
 }
 
 /// 胶囊标记 `done` 后按开关回写飞书多维表（状态「待验收」+ 可选解决说明）。
@@ -1463,6 +1684,7 @@ pub(crate) async fn maybe_writeback_done_with_api(
         &target.table_id,
         &target.record_id,
         note,
+        &target.intake_config,
     )
     .await;
 
@@ -1480,6 +1702,7 @@ async fn perform_done_writeback(
     table_id: &str,
     record_id: &str,
     note: Option<&str>,
+    intake_config: &IntakeFieldConfig,
 ) -> Result<(), String> {
     let fields_def = api
         .list_bitable_fields(app_token, table_id)
@@ -1487,9 +1710,16 @@ async fn perform_done_writeback(
         .map_err(|e| format!("读取多维表字段失败：{e}"))?;
     let hint = BitableSchemaHint::from_fields(&fields_def);
     let mut patch = Map::new();
-    let status_col_opt = hint.status_field.clone();
-    if let Some(ref col) = status_col_opt {
+    let mut select_cols: Vec<String> = Vec::new();
+    if let Some(ref col) = hint.status_field {
         patch.insert(col.clone(), json!(hint.resolve_status_value("done")));
+        select_cols.push(col.clone());
+    }
+    if let Some((gcol, gval)) = resolve_status_group_transition(&hint, intake_config, "done") {
+        patch.insert(gcol.clone(), gval);
+        if !select_cols.contains(&gcol) {
+            select_cols.push(gcol);
+        }
     }
     if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty())
         && let Some(col) = hint.note_field
@@ -1504,9 +1734,9 @@ async fn perform_done_writeback(
         .await
     {
         Ok(()) => Ok(()),
-        Err(e) if status_col_opt.is_some() && patch.len() > 1 => {
-            if let Some(col) = status_col_opt {
-                patch.remove(&col);
+        Err(e) if !select_cols.is_empty() && patch.len() > select_cols.len() => {
+            for col in &select_cols {
+                patch.remove(col.as_str());
             }
             api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
                 .await
@@ -1561,6 +1791,12 @@ pub(crate) fn enqueue_writeback_in_tx(
     }
 
     let id = new_id();
+    let mut payload = payload;
+    if !target.intake_config.is_default()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("intake_config".into(), json!(target.intake_config));
+    }
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
     tx.execute(
         "INSERT INTO bitable_writeback_outbox
@@ -1587,6 +1823,7 @@ async fn perform_release_writeback(
     app_token: &str,
     table_id: &str,
     record_id: &str,
+    intake_config: &IntakeFieldConfig,
 ) -> Result<(), String> {
     let fields_def = api
         .list_bitable_fields(app_token, table_id)
@@ -1594,16 +1831,23 @@ async fn perform_release_writeback(
         .map_err(|e| format!("读取多维表字段失败：{e}"))?;
     let hint = BitableSchemaHint::from_fields(&fields_def);
     let mut patch = Map::new();
-    if let Some((ref col, ftype)) = hint.assignee_field {
+    if let Some((ref col, ftype)) = hint.resolve_assignee_field(intake_config.field_mapping.assignee.as_deref()) {
         if ftype == 11 {
             patch.insert(col.clone(), json!([]));
         } else {
             patch.insert(col.clone(), json!(""));
         }
     }
-    let status_col_opt = hint.status_field.clone();
-    if let Some(ref col) = status_col_opt {
+    let mut select_cols: Vec<String> = Vec::new();
+    if let Some(ref col) = hint.status_field {
         patch.insert(col.clone(), json!(hint.resolve_status_value("release")));
+        select_cols.push(col.clone());
+    }
+    if let Some((gcol, gval)) = resolve_status_group_transition(&hint, intake_config, "release") {
+        patch.insert(gcol.clone(), gval);
+        if !select_cols.contains(&gcol) {
+            select_cols.push(gcol);
+        }
     }
     if patch.is_empty() {
         return Ok(());
@@ -1613,9 +1857,9 @@ async fn perform_release_writeback(
         .await
     {
         Ok(()) => Ok(()),
-        Err(e) if status_col_opt.is_some() && patch.len() > 1 => {
-            if let Some(col) = status_col_opt {
-                patch.remove(&col);
+        Err(e) if !select_cols.is_empty() && patch.len() > select_cols.len() => {
+            for col in &select_cols {
+                patch.remove(col.as_str());
             }
             api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
                 .await
@@ -1631,6 +1875,7 @@ async fn perform_cancel_writeback(
     table_id: &str,
     record_id: &str,
     actor_name: &str,
+    intake_config: &IntakeFieldConfig,
 ) -> Result<(), String> {
     let fields_def = api
         .list_bitable_fields(app_token, table_id)
@@ -1638,9 +1883,16 @@ async fn perform_cancel_writeback(
         .map_err(|e| format!("读取多维表字段失败：{e}"))?;
     let hint = BitableSchemaHint::from_fields(&fields_def);
     let mut patch = Map::new();
-    let status_col_opt = hint.status_field.clone();
-    if let Some(ref col) = status_col_opt {
+    let mut select_cols: Vec<String> = Vec::new();
+    if let Some(ref col) = hint.status_field {
         patch.insert(col.clone(), json!(hint.resolve_status_value("cancel")));
+        select_cols.push(col.clone());
+    }
+    if let Some((gcol, gval)) = resolve_status_group_transition(&hint, intake_config, "cancel") {
+        patch.insert(gcol.clone(), gval);
+        if !select_cols.contains(&gcol) {
+            select_cols.push(gcol);
+        }
     }
     if let Some(col) = hint.note_field {
         let who = if actor_name.trim().is_empty() { "操作人" } else { actor_name.trim() };
@@ -1654,9 +1906,9 @@ async fn perform_cancel_writeback(
         .await
     {
         Ok(()) => Ok(()),
-        Err(e) if status_col_opt.is_some() && patch.len() > 1 => {
-            if let Some(col) = status_col_opt {
-                patch.remove(&col);
+        Err(e) if !select_cols.is_empty() && patch.len() > select_cols.len() => {
+            for col in &select_cols {
+                patch.remove(col.as_str());
             }
             api.update_bitable_record(app_token, table_id, record_id, Value::Object(patch))
                 .await
@@ -1751,11 +2003,23 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
     let processed = batch.len();
     for (oid, capsule_id, app_token, table_id, record_id, stage, payload_raw, attempts) in batch {
         let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+        let intake_config: IntakeFieldConfig = payload
+            .get("intake_config")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
         let exec_res: Result<Value, String> = match stage.as_str() {
             "claim" => {
                 let claimer_oid = payload.get("assignee_open_id").and_then(Value::as_str).filter(|s| !s.is_empty());
                 let claimer_name = payload.get("assignee_name").and_then(Value::as_str).unwrap_or("成员");
-                perform_claim_writeback(api, &app_token, &table_id, &record_id, claimer_oid, claimer_name)
+                perform_claim_writeback(
+                    api,
+                    &app_token,
+                    &table_id,
+                    &record_id,
+                    claimer_oid,
+                    claimer_name,
+                    &intake_config,
+                )
                     .await
                     .map(|o| {
                         let mut rep = json!({
@@ -1771,7 +2035,7 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
                         rep
                     })
             }
-            "release" => perform_release_writeback(api, &app_token, &table_id, &record_id)
+            "release" => perform_release_writeback(api, &app_token, &table_id, &record_id, &intake_config)
                 .await
                 .map(|()| json!({"attempted": true, "ok": true, "stage": "release", "at": now_ms()})),
             "supplement" => {
@@ -1783,13 +2047,13 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
             }
             "done" => {
                 let note = payload.get("note").and_then(Value::as_str);
-                perform_done_writeback(api, &app_token, &table_id, &record_id, note)
+                perform_done_writeback(api, &app_token, &table_id, &record_id, note, &intake_config)
                     .await
                     .map(|()| json!({"attempted": true, "ok": true, "stage": "done", "at": now_ms()}))
             }
             "cancel" => {
                 let actor_name = payload.get("actor_name").and_then(Value::as_str).unwrap_or("操作人");
-                perform_cancel_writeback(api, &app_token, &table_id, &record_id, actor_name)
+                perform_cancel_writeback(api, &app_token, &table_id, &record_id, actor_name, &intake_config)
                     .await
                     .map(|()| json!({"attempted": true, "ok": true, "stage": "cancel", "at": now_ms()}))
             }
@@ -2170,6 +2434,14 @@ pub struct IntakeOutcome {
     pub title: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub group_field: Option<String>,
+    #[serde(default)]
+    pub group_value: Option<String>,
+    #[serde(default)]
+    pub group_label: Option<String>,
+    #[serde(default)]
+    pub group_notice: Option<String>,
 }
 
 #[derive(Debug)]
@@ -2332,23 +2604,24 @@ pub async fn create_intake_from_feishu_in_chat(
 
     let mut fields = Map::new();
     let create_status_val = hint.resolve_status_value("create");
-    let title_col = hint.title_field.unwrap_or_else(|| "标题".into());
+    let title_col = hint.title_field.clone().unwrap_or_else(|| "标题".into());
     let marker_column = hint.desc_field.clone().unwrap_or_else(|| title_col.clone());
     fields.insert(title_col, json!(title));
-    if let Some(desc_col) = hint.desc_field {
-        fields.insert(desc_col, json!(description));
+    if let Some(ref desc_col) = hint.desc_field {
+        fields.insert(desc_col.clone(), json!(description));
     }
-    if let Some(status_col) = hint.status_field {
-        fields.insert(status_col, json!(create_status_val));
+    if let Some(ref status_col) = hint.status_field {
+        fields.insert(status_col.clone(), json!(create_status_val));
     }
-    if let Some((rep_col, ftype)) = hint.reporter_field {
+    if let Some((ref rep_col, ftype)) = hint.reporter_field {
         if ftype == 11 && !reporter_open_id.is_empty() {
-            fields.insert(rep_col, json!([{ "id": reporter_open_id }]));
+            fields.insert(rep_col.clone(), json!([{ "id": reporter_open_id }]));
         } else if !reporter_name.is_empty() {
-            fields.insert(rep_col, json!(reporter_name));
+            fields.insert(rep_col.clone(), json!(reporter_name));
         }
     }
-    if let Some((ass_col, ftype)) = hint.assignee_field
+    if let Some((ass_col, ftype)) =
+        hint.resolve_assignee_field(binding.intake_config.field_mapping.assignee.as_deref())
         && let Some(aoid) = assignee_open_id.filter(|s| !s.is_empty())
     {
         if ftype == 11 {
@@ -2356,6 +2629,63 @@ pub async fn create_intake_from_feishu_in_chat(
         } else if let Some(aname) = assignee_name.filter(|s| !s.is_empty()) {
             fields.insert(ass_col, json!(aname));
         }
+    }
+
+    // 解析版本/分组字段并按配置匹配既有选项、创建新选项或安全回退留空（不确定绝不乱填）
+    let mut group_field: Option<String> = None;
+    let mut group_value: Option<String> = None;
+    let mut group_label: Option<String> = None;
+    let mut group_notice: Option<String> = None;
+    match plan_version_field_write(&hint, &binding.intake_config, &parsed.text) {
+        VersionFieldPlan::WriteExisting {
+            field_name,
+            field_value,
+            display_value,
+            source_tag,
+        } => {
+            fields.insert(field_name.clone(), field_value);
+            group_label = Some(match source_tag {
+                Some(tag) => format!("{field_name}：{display_value}（{tag}）"),
+                None => format!("{field_name}：{display_value}"),
+            });
+            group_field = Some(field_name);
+            group_value = Some(display_value);
+        }
+        VersionFieldPlan::CreateAndWrite {
+            field,
+            option_name,
+            source_tag,
+        } => match api
+            .add_bitable_field_option(&app_token, &table_id, &field, &option_name)
+            .await
+        {
+            Ok(()) => {
+                if let Some(val) = build_bitable_field_value(field.field_type, &option_name) {
+                    fields.insert(field.field_name.clone(), val);
+                    group_label = Some(match source_tag {
+                        Some(tag) => format!("{}：{option_name}（{tag}·已新建选项）", field.field_name),
+                        None => format!("{}：{option_name}（已新建选项）", field.field_name),
+                    });
+                    group_field = Some(field.field_name);
+                    group_value = Some(option_name);
+                }
+            }
+            Err(err) => {
+                let src = source_tag.as_deref().unwrap_or("版本");
+                let reason = match err {
+                    FeishuApiError::NotAllowed(_) => "飞书应用缺少编辑表格字段权限".to_string(),
+                    other => other.to_string().chars().take(80).collect(),
+                };
+                group_notice = Some(format!(
+                    "{src}「{option_name}」在「{}」列自动创建选项失败（{reason}），已留空",
+                    field.field_name
+                ));
+            }
+        },
+        VersionFieldPlan::FallbackEmpty { notice } => {
+            group_notice = Some(notice);
+        }
+        VersionFieldPlan::Skip => {}
     }
 
     let write = operation
@@ -2366,10 +2696,37 @@ pub async fn create_intake_from_feishu_in_chat(
         )
         .map_err(fail)?;
     let record_id = match api
-        .create_bitable_record(&app_token, &table_id, Value::Object(fields), &marker_column, &write)
+        .create_bitable_record(&app_token, &table_id, Value::Object(fields.clone()), &marker_column, &write)
         .await
     {
         Ok(rid) => rid,
+        Err(FeishuApiError::Other(ref e)) if group_field.is_some() => {
+            // 兜底：若因多维表受限单选列拒收分组值导致新建失败，剥离该分组列重试，绝不阻断提单并在卡片注明
+            let gf = group_field.take().unwrap();
+            let gv = group_value.take().unwrap_or_default();
+            group_label = None;
+            fields.remove(&gf);
+            match api
+                .create_bitable_record(&app_token, &table_id, Value::Object(fields), &marker_column, &write)
+                .await
+            {
+                Ok(rid) => {
+                    group_notice = Some(format!("写入「{gf}」选项「{gv}」被多维表拒绝，已回退留空"));
+                    rid
+                }
+                Err(FeishuApiError::NotAllowed(_)) => {
+                    return Err(IntakeError::ReadOnlyFallback {
+                        project_name,
+                        form_url: binding.intake_form_url.clone().unwrap_or_else(|| binding.doc_url.clone()),
+                    });
+                }
+                Err(e2) => {
+                    return Err(IntakeError::Failed(format!(
+                        "写入飞书多维表失败：{e}（剥离分组列重试亦失败：{e2}）"
+                    )));
+                }
+            }
+        }
         Err(FeishuApiError::NotAllowed(_)) => {
             return Err(IntakeError::ReadOnlyFallback {
                 project_name,
@@ -2388,12 +2745,16 @@ pub async fn create_intake_from_feishu_in_chat(
         FeishuItemSource::Record,
         &ext_id,
     );
+    let mut item_body = format!("{description}\n\n- 提出人：{reporter_name}\n- 状态：待处理");
+    if let (Some(gf), Some(gv)) = (group_field.as_deref(), group_value.as_deref()) {
+        item_body.push_str(&format!("\n- {gf}：{gv}"));
+    }
     let source_item = HubFeishuSourceItem {
         source_kind: "feishu_record".into(),
         source_ref: format!("{app_token}:{table_id}:{record_id}"),
         source_url: source_url.clone(),
         title: title.clone(),
-        body: format!("{description}\n\n- 提出人：{reporter_name}\n- 状态：待处理"),
+        body: item_body,
         table_id: Some(table_id),
         table_name: Some(table_name),
         record_id: Some(record_id.clone()),
@@ -2448,6 +2809,18 @@ pub async fn create_intake_from_feishu_in_chat(
         if let Some(aname) = intended_name {
             obj.insert("intended_assignee_name".into(), json!(aname));
         }
+        if let Some(ref gf) = group_field {
+            obj.insert("group_field".into(), json!(gf));
+        }
+        if let Some(ref gv) = group_value {
+            obj.insert("group_value".into(), json!(gv));
+        }
+        if let Some(ref gl) = group_label {
+            obj.insert("group_label".into(), json!(gl));
+        }
+        if let Some(ref gn) = group_notice {
+            obj.insert("group_notice".into(), json!(gn));
+        }
         obj.insert("writeback_enabled".into(), json!(binding.writeback_enabled));
         if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
             let _ = db.execute(
@@ -2495,6 +2868,10 @@ pub async fn create_intake_from_feishu_in_chat(
         source_url,
         title,
         description,
+        group_field,
+        group_value,
+        group_label,
+        group_notice,
     };
     operation.finish(&hub.db(), &outcome).map_err(fail)?;
     Ok(outcome)
@@ -3770,6 +4147,413 @@ mod tests {
             assert!(patches.len() >= 4, "桌面端认领/释放/完成/软取消应触发反向 PATCH 改卡，实际={}", patches.len());
             assert!(patches.iter().all(|(mid, _)| mid == "om_card_f3"));
         }
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn intake_version_group_matching_creation_default_and_uncertainty_guard() {
+        use devpulse_feishu::intake_fields::{IntakeFieldConfig, IntakeFieldMapping, MissingOptionPolicy};
+
+        let (hub, pid, _alice_h, _bob_h, _charlie_h) = setup_team_with_project();
+        let owner_tok = hub.issue_token(&hub.db(), "owner", None).unwrap();
+        let owner_h = auth_header(&owner_tok);
+
+        let created_records = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let field_updates = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let deny_field_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rec_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let cr = created_records.clone();
+        let fu = field_updates.clone();
+        let dfu = deny_field_update.clone();
+        let rseq = rec_seq.clone();
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_ver", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "has_more": false,
+                            "items": [
+                                {"field_id": "fld_title", "field_name": "标题", "type": 1},
+                                {"field_id": "fld_desc", "field_name": "描述", "type": 1},
+                                {"field_id": "fld_status", "field_name": "状态", "type": 3, "property": {"options": [{"id": "s1", "name": "待处理"}]}},
+                                {"field_id": "fld_group", "field_name": "归属迭代", "type": 3, "property": {"options": [
+                                    {"id": "opt_10", "name": "v1.0", "color": 1},
+                                    {"id": "opt_11", "name": "1.1", "color": 2}
+                                ]}},
+                                {"field_id": "fld_rep", "field_name": "提出人", "type": 1}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields/{fid}",
+                put(move |Json(body): Json<Value>| {
+                    let fu = fu.clone();
+                    let dfu = dfu.clone();
+                    async move {
+                        if dfu.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Json(json!({"code": 99991672, "msg": "permission denied"}));
+                        }
+                        fu.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records",
+                post(move |Json(body): Json<Value>| {
+                    let cr = cr.clone();
+                    let rseq = rseq.clone();
+                    async move {
+                        let n = rseq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        cr.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {"record": {"record_id": format!("rec_v_{n}")}}}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = FeishuBotApi::with_base("cli_ver", "sec_ver", Brand::Feishu, format!("http://{addr}"));
+
+        // 1. 通过接口创建带字段映射与默认分组的项目飞书源绑定
+        let created = create_binding(
+            State(hub.clone()),
+            owner_h.clone(),
+            AxumPath(pid.clone()),
+            Json(CreateBindingReq {
+                doc_url: "https://acme.feishu.cn/base/AppVer?table=tbl_ver".into(),
+                kind: Some("buglist".into()),
+                title: Some("版本缺陷表".into()),
+                intake_form_url: None,
+                writeback_enabled: true,
+                poll_enabled: true,
+                intake_config: Some(IntakeFieldConfig {
+                    default_group: Some("v1.0".into()),
+                    on_missing_option: MissingOptionPolicy::FallbackEmpty,
+                    field_mapping: IntakeFieldMapping {
+                        version: Some("归属迭代".into()),
+                        priority: None,
+                        assignee: None,
+                    },
+                    ..Default::default()
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let bind_id = created["binding"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["binding"]["intake_config"]["default_group"], "v1.0");
+        assert_eq!(created["binding"]["intake_config"]["field_mapping"]["version"], "归属迭代");
+        assert_eq!(created["binding"]["intake_config"]["on_missing_option"], "fallback_empty");
+
+        // 1b. 验证字段读取辅助接口
+        let binding = load_binding(&hub.db(), &bind_id).unwrap().unwrap();
+        let inspected = inspect_binding_fields_with_api(&binding, &api).await.unwrap();
+        assert_eq!(inspected["detected"]["version"], "归属迭代");
+        assert_eq!(inspected["fields"].as_array().unwrap().len(), 5);
+
+        // 2. 文本含 v1.1 -> 规范化命中已有选项 "1.1"
+        let p1 = parse_default_group_intake("#pay v1.1 结算页按钮错位");
+        let o1 = create_intake_from_feishu(&hub, &api, &p1, "msg_v1", "ou_pm", "产品小美", None, None)
+            .await
+            .unwrap();
+        assert_eq!(o1.group_field.as_deref(), Some("归属迭代"));
+        assert_eq!(o1.group_value.as_deref(), Some("1.1"));
+        assert_eq!(o1.group_label.as_deref(), Some("归属迭代：1.1"));
+        assert!(o1.group_notice.is_none());
+        assert_eq!(created_records.lock().unwrap().last().unwrap()["fields"]["归属迭代"], "1.1");
+
+        // 3. 文本含 v1.9（选项不存在 + fallback_empty）-> 分组留空 + 卡片注明原因
+        let p2 = parse_default_group_intake("#pay v1.9 退款回调超时");
+        let o2 = create_intake_from_feishu(&hub, &api, &p2, "msg_v2", "ou_pm", "产品小美", None, None)
+            .await
+            .unwrap();
+        assert!(o2.group_value.is_none());
+        assert!(o2.group_notice.as_deref().unwrap().contains("v1.9"));
+        assert!(o2.group_notice.as_deref().unwrap().contains("留空"));
+        assert!(created_records.lock().unwrap().last().unwrap()["fields"].get("归属迭代").is_none());
+
+        // 4. 文本不含版本标记 -> 使用项目默认分组 v1.0
+        let p3 = parse_default_group_intake("#pay 登录页样式错乱");
+        let o3 = create_intake_from_feishu(&hub, &api, &p3, "msg_v3", "ou_pm", "产品小美", None, None)
+            .await
+            .unwrap();
+        assert_eq!(o3.group_value.as_deref(), Some("v1.0"));
+        assert!(o3.group_label.as_deref().unwrap().contains("默认"));
+        assert_eq!(created_records.lock().unwrap().last().unwrap()["fields"]["归属迭代"], "v1.0");
+
+        // 5. 文本出现多版本冲突 -> 不乱填（也不强套默认分组）并在卡片注明
+        let p4 = parse_default_group_intake("#pay v1.0 升级到 v1.1 报错");
+        let o4 = create_intake_from_feishu(&hub, &api, &p4, "msg_v4", "ou_pm", "产品小美", None, None)
+            .await
+            .unwrap();
+        assert!(o4.group_value.is_none());
+        assert!(o4.group_notice.as_deref().unwrap().contains("多个不同版本标记"));
+        assert!(created_records.lock().unwrap().last().unwrap()["fields"].get("归属迭代").is_none());
+
+        // 6. 切换策略为 create -> 选项不存在时自动创建并写入
+        let _ = update_binding(
+            State(hub.clone()),
+            owner_h.clone(),
+            AxumPath((pid.clone(), bind_id.clone())),
+            Json(UpdateBindingReq {
+                intake_config: Some(IntakeFieldConfig {
+                    default_group: Some("v1.0".into()),
+                    on_missing_option: MissingOptionPolicy::Create,
+                    field_mapping: IntakeFieldMapping {
+                        version: Some("归属迭代".into()),
+                        priority: None,
+                        assignee: None,
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let p5 = parse_default_group_intake("#pay v1.9 新功能导出异常");
+        let o5 = create_intake_from_feishu(&hub, &api, &p5, "msg_v5", "ou_pm", "产品小美", None, None)
+            .await
+            .unwrap();
+        assert_eq!(o5.group_value.as_deref(), Some("v1.9"));
+        assert!(o5.group_label.as_deref().unwrap().contains("已新建选项"));
+        assert_eq!(field_updates.lock().unwrap().len(), 1);
+        assert_eq!(created_records.lock().unwrap().last().unwrap()["fields"]["归属迭代"], "v1.9");
+
+        // 7. create 模式下若飞书拒绝改表结构 -> 优雅降级留空且不阻断提单，并在卡片注明
+        deny_field_update.store(true, std::sync::atomic::Ordering::SeqCst);
+        let p6 = parse_default_group_intake("#pay v2.0 导出超时");
+        let o6 = create_intake_from_feishu(&hub, &api, &p6, "msg_v6", "ou_pm", "产品小美", None, None)
+            .await
+            .unwrap();
+        assert!(o6.group_value.is_none());
+        assert!(o6.group_notice.as_deref().unwrap().contains("自动创建选项失败"));
+        assert!(created_records.lock().unwrap().last().unwrap()["fields"].get("归属迭代").is_none());
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn status_semantic_group_auto_detect_on_bind_and_lifecycle_sync() {
+        let (hub, pid, _alice_h, _bob_h, _charlie_h) = setup_team_with_project();
+        let owner_tok = hub.issue_token(&hub.db(), "owner", None).unwrap();
+        let owner_h = auth_header(&owner_tok);
+
+        let created_records = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let updated_records = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cr = created_records.clone();
+        let ur = updated_records.clone();
+        let rseq = rec_seq.clone();
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_stgrp", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|AxumPath((_app, tbl)): AxumPath<(String, String)>| async move {
+                    if tbl == "tbl_uncertain" {
+                        return Json(json!({
+                            "code": 0,
+                            "data": {
+                                "has_more": false,
+                                "items": [
+                                    {"field_id": "f1", "field_name": "标题", "type": 1},
+                                    {"field_id": "f2", "field_name": "描述", "type": 1},
+                                    {"field_id": "f3", "field_name": "分组", "type": 3, "property": {"options": [
+                                        {"id": "c1", "name": "前端"},
+                                        {"id": "c2", "name": "后端"}
+                                    ]}}
+                                ]
+                            }
+                        }));
+                    }
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "has_more": false,
+                            "items": [
+                                {"field_id": "f1", "field_name": "标题", "type": 1},
+                                {"field_id": "f2", "field_name": "描述", "type": 1},
+                                {"field_id": "f3", "field_name": "负责人", "type": 11},
+                                {"field_id": "f4", "field_name": "分组", "type": 3, "property": {"options": [
+                                    {"id": "s1", "name": "待实现"},
+                                    {"id": "s2", "name": "进行中"},
+                                    {"id": "s3", "name": "已实现"},
+                                    {"id": "s4", "name": "已通过"},
+                                    {"id": "s5", "name": "已取消"}
+                                ]}},
+                                {"field_id": "f5", "field_name": "处理说明", "type": 1}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records",
+                post(move |Json(body): Json<Value>| {
+                    let cr = cr.clone();
+                    let rseq = rseq.clone();
+                    async move {
+                        let n = rseq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        cr.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {"record": {"record_id": format!("rec_st_{n}")}}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records/{rid}",
+                put(move |Json(body): Json<Value>| {
+                    let ur = ur.clone();
+                    async move {
+                        ur.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {}}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = FeishuBotApi::with_base("cli_st", "sec_st", Brand::Feishu, format!("http://{addr}"));
+
+        // 1. 绑定状态类多维表时自动识别出分组字段与状态语义及阶段映射
+        let created = create_binding_with_api(
+            &hub,
+            Some(&api),
+            &owner_h,
+            &pid,
+            CreateBindingReq {
+                doc_url: "https://acme.feishu.cn/base/AppSt?table=tbl_status".into(),
+                kind: Some("buglist".into()),
+                title: Some("状态分组缺陷表".into()),
+                intake_form_url: None,
+                writeback_enabled: true,
+                poll_enabled: true,
+                intake_config: None,
+            },
+        )
+        .await
+        .unwrap();
+        let ic = &created["binding"]["intake_config"];
+        assert_eq!(ic["group_semantic"], "status");
+        assert_eq!(ic["field_mapping"]["version"], "分组");
+        assert_eq!(ic["status_mapping"]["initial"], "待实现");
+        assert_eq!(ic["status_mapping"]["in_progress"], "进行中");
+        assert_eq!(ic["status_mapping"]["done"], "已实现");
+        assert_eq!(ic["status_mapping"]["cancelled"], "已取消");
+        assert_eq!(ic["detected_group"]["semantic"], "status");
+
+        // 2. 群提单（即使文本带 v1.1）也按状态类初始状态写入「待实现」
+        let parsed = parse_default_group_intake("#pay v1.1 结算按钮无响应");
+        let outcome = create_intake_from_feishu(&hub, &api, &parsed, "msg_st_1", "ou_pm", "产品小美", None, None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.group_field.as_deref(), Some("分组"));
+        assert_eq!(outcome.group_value.as_deref(), Some("待实现"));
+        assert!(outcome.group_label.as_deref().unwrap().contains("初始状态"));
+        assert_eq!(created_records.lock().unwrap().last().unwrap()["fields"]["分组"], "待实现");
+
+        // 3. 生命周期流转同步更新分组值：claim -> 进行中、release -> 待实现、done -> 已实现、cancel -> 已取消
+        {
+            let mut conn = hub.db();
+            let tx = conn.transaction().unwrap();
+            enqueue_writeback_in_tx(&tx, &outcome.capsule_id, "claim", json!({
+                "assignee_open_id": "ou_alice",
+                "assignee_name": "爱丽丝"
+            })).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        assert_eq!(updated_records.lock().unwrap().last().unwrap()["fields"]["分组"], "进行中");
+
+        {
+            let mut conn = hub.db();
+            let tx = conn.transaction().unwrap();
+            enqueue_writeback_in_tx(&tx, &outcome.capsule_id, "release", json!({})).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        assert_eq!(updated_records.lock().unwrap().last().unwrap()["fields"]["分组"], "待实现");
+
+        {
+            let mut conn = hub.db();
+            let tx = conn.transaction().unwrap();
+            enqueue_writeback_in_tx(&tx, &outcome.capsule_id, "done", json!({"note": "已修复"})).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        assert_eq!(updated_records.lock().unwrap().last().unwrap()["fields"]["分组"], "已实现");
+
+        {
+            let mut conn = hub.db();
+            let tx = conn.transaction().unwrap();
+            enqueue_writeback_in_tx(&tx, &outcome.capsule_id, "cancel", json!({"actor_name": "产品小美"})).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(drain_writeback_outbox_once(&hub, &api).await, 1);
+        assert_eq!(updated_records.lock().unwrap().last().unwrap()["fields"]["分组"], "已取消");
+
+        // 4. 语义不确定表（分组=前端/后端）：绑定时不猜语义（保持 auto + detected_group.semantic=uncertain）；
+        //    用户不选时提单以空分组兜底、不阻塞提单，并在卡片注明
+        let pid2 = "proj_unc".to_string();
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES (?1,'unc','未定语义项目','private','owner',2,2)",
+                [&pid2],
+            ).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES (?1,'owner','maintainer',2)", [&pid2]).unwrap();
+        }
+        let created_unc = create_binding_with_api(
+            &hub,
+            Some(&api),
+            &owner_h,
+            &pid2,
+            CreateBindingReq {
+                doc_url: "https://acme.feishu.cn/base/AppUnc?table=tbl_uncertain".into(),
+                kind: Some("buglist".into()),
+                title: Some("分类缺陷表".into()),
+                intake_form_url: None,
+                writeback_enabled: true,
+                poll_enabled: true,
+                intake_config: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_unc["binding"]["intake_config"]["group_semantic"], "auto");
+        assert_eq!(created_unc["binding"]["intake_config"]["detected_group"]["semantic"], "uncertain");
+
+        let parsed_unc = parse_default_group_intake("#unc v1.1 页面样式异常");
+        let outcome_unc = create_intake_from_feishu(&hub, &api, &parsed_unc, "msg_unc_1", "ou_pm", "产品小美", None, None)
+            .await
+            .unwrap();
+        assert!(outcome_unc.group_value.is_none(), "语义不确定时应以空分组兜底，不乱填也不阻塞提单");
+        assert!(outcome_unc.group_notice.as_deref().unwrap().contains("语义不明确"));
+        assert!(created_records.lock().unwrap().last().unwrap()["fields"].get("分组").is_none());
 
         srv.abort();
         let _ = srv.await;
