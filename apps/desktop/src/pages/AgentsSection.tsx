@@ -26,6 +26,7 @@ import {
   type IgnoredConflictEntry,
   type NativeConflictItem,
   type ProbeStageResult,
+  type ProxyEnvInspection,
   type RuleArbitrationMode,
 } from "../api";
 import { actions, getState, toast, toastError, useStore } from "../store";
@@ -34,9 +35,9 @@ import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { formatTokenBrief } from "../components/KbContextBill";
 import { setExpertFlag, useExpertFlag } from "../expertMode";
-import { invalidateModelsCache, ModelPicker, useModels } from "../components/ModelPicker";
+import { effortLabel, invalidateModelsCache, useModels } from "../components/ModelPicker";
 import { choiceKey, fitEffort, saveChoice } from "../modelChoice";
-import { Select } from "../components/Select";
+import { Select, type Option } from "../components/Select";
 
 function fmtVer(ver?: string | null): string | null {
   if (!ver) return null;
@@ -51,6 +52,54 @@ const DRIVER_OPTIONS: { value: AgentDriver; label: string; hint: string }[] = [
   { value: "grok_stream", label: "原生 Grok Stream", hint: "grok -p --output-format stream-json" },
   { value: "codex_app_server", label: "原生 Codex App-Server", hint: "codex app-server JSON-RPC" },
 ];
+
+const PROXY_SOURCE_LABEL: Record<string, string> = {
+  process_env: "进程环境变量",
+  windows_registry_env: "Windows 环境变量",
+  windows_system_proxy: "Windows 系统代理",
+  macos_system_proxy: "macOS 系统代理",
+  none: "直连（未配置代理）",
+};
+
+function isAgentLoggedIn(probe?: AgentProbe | null): boolean {
+  if (!probe) return false;
+  return Boolean(probe.ok || probe.state === "ready");
+}
+
+function loginRank(probe?: AgentProbe | null): number {
+  if (!probe) return 1;
+  if (probe.ok || probe.state === "ready") return 0;
+  if (probe.state === "not_logged_in") return 2;
+  return 3;
+}
+
+function formatProxyEndpoints(proxy: ProxyEnvInspection): string[] {
+  const parts: string[] = [];
+  if (proxy.https_proxy) parts.push(`HTTPS ${proxy.https_proxy}`);
+  if (proxy.http_proxy && proxy.http_proxy !== proxy.https_proxy) parts.push(`HTTP ${proxy.http_proxy}`);
+  if (proxy.all_proxy) parts.push(`ALL ${proxy.all_proxy}`);
+  return parts;
+}
+
+const EMPTY_PROBES: Record<string, AgentProbe> = {};
+
+function buildAgentConfig(item: AgentDiscovery, patch: Partial<AgentConfig> = {}): AgentConfig {
+  return {
+    id: item.id,
+    name: item.name,
+    vendor: item.vendor,
+    builtin: item.builtin,
+    enabled: item.enabled,
+    driver: item.driver,
+    explorer_tier: item.explorer_tier ?? "guided_explorer",
+    command: item.command ?? null,
+    args: item.args ?? [],
+    default_model: item.default_model ?? null,
+    default_effort: item.default_effort ?? null,
+    custom_models: item.custom_models ?? [],
+    ...patch,
+  };
+}
 
 export function AgentsSection({
   s,
@@ -68,30 +117,44 @@ export function AgentsSection({
   focusAt?: number;
 }) {
   const discovered = useStore((st) => st.discoveredAgents);
+  const storedProbes = useStore((st) => st.agentProbes) ?? EMPTY_PROBES;
+  const [localProbes, setLocalProbes] = useState<Record<string, AgentProbe>>({});
+  const probes = useMemo(
+    () => (Object.keys(localProbes).length > 0 ? { ...storedProbes, ...localProbes } : storedProbes),
+    [storedProbes, localProbes],
+  );
+  const recordProbe = (id: string, res: AgentProbe) => {
+    if (typeof actions.setAgentProbe === "function") {
+      actions.setAgentProbe(id, res);
+    } else {
+      setLocalProbes((prev) => ({ ...prev, [id]: res }));
+    }
+  };
   const versions = useStore((st) => st.agentVersions);
   const versionsChecking = useStore((st) => st.agentVersionsChecking);
   const upgrading = useStore((st) => st.agentUpgrading);
   const [scanning, setScanning] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(() => initialAgentId ?? null);
-  const [probes, setProbes] = useState<Record<string, AgentProbe>>({});
+  const [selectedId, setSelectedId] = useState<string | null>(() => initialAgentId ?? null);
+  const [showUninstalled, setShowUninstalled] = useState(false);
+  const [bgProbing, setBgProbing] = useState<Record<string, boolean>>({});
+  const bgProbedRef = useRef(new Set<string>());
   const [probeStages, setProbeStages] = useState<Record<string, ProbeStageResult[]>>({});
   const [probeElapsed, setProbeElapsed] = useState<Record<string, number>>({});
   const [probeRelaxed, setProbeRelaxed] = useState<Record<string, boolean>>({});
   const [probeErrors, setProbeErrors] = useState<Record<string, string | null>>({});
+  const [manualProbedIds, setManualProbedIds] = useState<Record<string, boolean>>({});
   const [probingId, setProbingId] = useState<string | null>(null);
   const activeProbeRef = useRef<{ agentId: string; probeId: string; startedAt: number } | null>(null);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, AgentUpgradeResult>>({});
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
-  const [editingId, setEditingId] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [profiles, setProfiles] = useState<Record<string, AgentNativeProfile>>({});
   const [resTab, setResTab] = useState<ResourceTab>(() => initialTab ?? "rules");
 
   useEffect(() => {
     if (initialAgentId) {
-      setExpanded(initialAgentId);
-      setEditingId(null);
+      setSelectedId(initialAgentId);
       setResTab(initialTab ?? "conflicts");
     }
   }, [initialAgentId, initialTab, focusAt]);
@@ -100,6 +163,9 @@ export function AgentsSection({
     setScanning(true);
     try {
       const list = await actions.scanAgents(forceRefresh);
+      if (forceRefresh) {
+        bgProbedRef.current.clear();
+      }
       if (!silent) {
         const foundCount = list.filter((a) => a.found).length;
         toast("Agent 扫描完成", `找到 ${foundCount} 个已安装的 Agent`, "success");
@@ -120,12 +186,99 @@ export function AgentsSection({
   }, []);
 
   const enabledList = useMemo(() => discovered.filter((a) => a.enabled), [discovered]);
-  const installedCount = useMemo(() => discovered.filter((a) => a.found).length, [discovered]);
-  const catalog = useMemo(() => [...discovered].sort((a, b) =>
-    Number(b.enabled) - Number(a.enabled) || Number(b.found) - Number(a.found)
-  ), [discovered]);
+  const effectiveDefaultAgent = useMemo(() => {
+    if (s.default_agent && enabledList.some((a) => a.id === s.default_agent)) return s.default_agent;
+    return enabledList[0]?.id ?? "codex";
+  }, [s.default_agent, enabledList]);
 
-  // 折叠时也能看到计数：逐个读取已启用 Agent 的全局配置（后端按文件指纹缓存）
+  // 后台轻量探测已安装 Agent 的登录态与代理状态（每项至多探测一次，不弹打扰提示）
+  const installedIdsKey = useMemo(
+    () => discovered.filter((a) => a.found).map((a) => a.id).join(","),
+    [discovered],
+  );
+  useEffect(() => {
+    if (typeof api.agentProbe !== "function") return;
+    const curProbes = getState().agentProbes ?? EMPTY_PROBES;
+    const ids = installedIdsKey
+      .split(",")
+      .filter(Boolean)
+      .filter((id) => !curProbes[id] && !bgProbedRef.current.has(id));
+    if (ids.length === 0) return;
+
+    let live = true;
+    const queue = [...ids];
+    for (const id of queue) bgProbedRef.current.add(id);
+
+    const worker = async () => {
+      while (live && queue.length > 0) {
+        const id = queue.shift()!;
+        if (!live) return;
+        setBgProbing((prev) => ({ ...prev, [id]: true }));
+        try {
+          const res = await api.agentProbe(id);
+          if (live && res && typeof res.id === "string") {
+            recordProbe(id, res);
+          }
+        } catch {
+          // 后台静默探测失败不弹报错，用户可进入详情页点重新检测
+        } finally {
+          if (live) {
+            setBgProbing((prev) => {
+              if (!prev[id]) return prev;
+              const next = { ...prev };
+              delete next[id];
+              return next;
+            });
+          }
+        }
+      }
+    };
+
+    const concurrency = Math.min(2, queue.length);
+    for (let i = 0; i < concurrency; i++) {
+      void worker();
+    }
+    return () => {
+      live = false;
+    };
+  }, [installedIdsKey]);
+
+  const installedList = useMemo(() => {
+    const order = new Map(discovered.map((a, idx) => [a.id, idx]));
+    return discovered
+      .filter((a) => a.found)
+      .sort((a, b) => {
+        const lr = loginRank(probes[a.id]) - loginRank(probes[b.id]);
+        if (lr !== 0) return lr;
+        const en = Number(b.enabled) - Number(a.enabled);
+        if (en !== 0) return en;
+        const def = Number(b.id === effectiveDefaultAgent) - Number(a.id === effectiveDefaultAgent);
+        if (def !== 0) return def;
+        return (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0);
+      });
+  }, [discovered, probes, effectiveDefaultAgent]);
+
+  const uninstalledList = useMemo(() => {
+    const order = new Map(discovered.map((a, idx) => [a.id, idx]));
+    return discovered
+      .filter((a) => !a.found)
+      .sort((a, b) => Number(b.enabled) - Number(a.enabled) || (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+  }, [discovered]);
+
+  const loggedInCount = useMemo(
+    () => installedList.filter((a) => isAgentLoggedIn(probes[a.id])).length,
+    [installedList, probes],
+  );
+
+  // 共享本机代理观测（系统/环境代理对全部本机 Agent 同源）
+  const sharedProxyCheck = useMemo<ProxyEnvInspection | null>(() => {
+    for (const p of Object.values(probes)) {
+      if (p?.diagnostics?.proxy_check) return p.diagnostics.proxy_check;
+    }
+    return null;
+  }, [probes]);
+
+  // 列表内显示冲突轻提醒：逐个读取已启用已安装 Agent 的全局配置（后端按文件指纹缓存）
   const profileIds = enabledList.filter((a) => a.found).map((a) => a.id).join(",");
   useEffect(() => {
     let live = true;
@@ -161,11 +314,6 @@ export function AgentsSection({
     }
   };
 
-  const effectiveDefaultAgent = useMemo(() => {
-    if (s.default_agent && enabledList.some((a) => a.id === s.default_agent)) return s.default_agent;
-    return enabledList[0]?.id ?? "codex";
-  }, [s.default_agent, enabledList]);
-
   const toggleAgent = async (item: AgentDiscovery, nextEnabled: boolean) => {
     try {
       const nextAgents = await api.agentsToggle(item.id, nextEnabled);
@@ -188,10 +336,11 @@ export function AgentsSection({
     return () => clearInterval(timer);
   }, [probingId]);
 
-  const probeOne = async (id: string, relaxTimeout = false) => {
+  const probeOne = async (id: string, relaxTimeout = false, opts?: { refreshScanAndVersion?: boolean }) => {
     const probeId = `settings-${id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     activeProbeRef.current = { agentId: id, probeId, startedAt: Date.now() };
     setProbingId(id);
+    setManualProbedIds((prev) => ({ ...prev, [id]: true }));
     setProbeStages((prev) => ({ ...prev, [id]: defaultPendingStages(id) }));
     setProbeElapsed((prev) => ({ ...prev, [id]: 0 }));
     setProbeRelaxed((prev) => ({ ...prev, [id]: relaxTimeout }));
@@ -210,14 +359,24 @@ export function AgentsSection({
         setProbeRelaxed((prev) => ({ ...prev, [id]: p.cold_start_relaxed }));
       }).catch(() => null);
 
+      if (opts?.refreshScanAndVersion) {
+        invalidateModelsCache(id);
+        await actions.scanAgents(true).catch(() => []);
+      }
+
       const res = await api.agentProbe(id, { probeId, relaxTimeout });
-      setProbes((p) => ({ ...p, [id]: res }));
+      if (res && typeof res.id === "string") {
+        recordProbe(id, res);
+      }
       if (res.stages?.length) {
         setProbeStages((prev) => ({ ...prev, [id]: res.stages! }));
       }
       setProbeElapsed((prev) => ({ ...prev, [id]: res.elapsed_ms }));
       setProbeRelaxed((prev) => ({ ...prev, [id]: Boolean(res.cold_start_relaxed) }));
       setProbeErrors((prev) => ({ ...prev, [id]: res.ok ? null : (res.diagnostics?.root_cause_summary ?? res.error) }));
+      if (opts?.refreshScanAndVersion) {
+        void actions.checkAgentVersions(true, id);
+      }
       if (res.ok) {
         toast(`${res.name} 检测通过（${formatProbeMs(res.elapsed_ms)}）`, res.account_summary ?? res.protocol_info ?? undefined, "success");
       } else {
@@ -251,6 +410,7 @@ export function AgentsSection({
       const nextAgents = await api.agentsRemove(item.id);
       invalidateModelsCache(item.id);
       actions.removeDiscoveredAgent(item.id, nextAgents);
+      if (selectedId === item.id) setSelectedId(null);
       toast("已删除自定义 Agent", item.name, "success");
     } catch (e) {
       toastError(e, "删除失败");
@@ -262,11 +422,165 @@ export function AgentsSection({
     save({ ...s, default_agent: id });
   };
 
+  const selectedItem = useMemo(
+    () => (selectedId ? discovered.find((a) => a.id === selectedId) ?? null : null),
+    [selectedId, discovered],
+  );
+
+  // 点击某 Agent 进入二级详情页
+  if (selectedItem) {
+    const ver = versions[selectedItem.id];
+    const pr = probes[selectedItem.id];
+    const isUpgrading = Boolean(upgrading[selectedItem.id]);
+    const isCheckingOne =
+      checkingId === selectedItem.id || (versionsChecking && !ver && selectedItem.found);
+    const isProbingThis = probingId === selectedItem.id || Boolean(bgProbing[selectedItem.id]);
+    const isDef = selectedItem.id === effectiveDefaultAgent;
+
+    return (
+      <AgentDetailPage
+        item={selectedItem}
+        isDef={isDef}
+        ver={ver}
+        probe={pr}
+        sharedProxyCheck={sharedProxyCheck}
+        isUpgrading={isUpgrading}
+        isCheckingVersion={isCheckingOne}
+        isProbing={isProbingThis}
+        manualProbing={probingId === selectedItem.id}
+        manualProbed={Boolean(manualProbedIds[selectedItem.id])}
+        probeElapsedMs={probeElapsed[selectedItem.id] ?? pr?.elapsed_ms ?? 0}
+        probeStages={probeStages[selectedItem.id] ?? pr?.stages ?? []}
+        probeRelaxed={probeRelaxed[selectedItem.id] ?? pr?.cold_start_relaxed ?? false}
+        probeError={probeErrors[selectedItem.id] ?? null}
+        upgradeResult={upgradeResults[selectedItem.id]}
+        logExpanded={Boolean(expandedLogs[selectedItem.id])}
+        resTab={resTab}
+        initialProjectId={selectedItem.id === initialAgentId ? initialProjectId : undefined}
+        focusAt={focusAt}
+        onBack={() => setSelectedId(null)}
+        onToggle={(nextEnabled) => void toggleAgent(selectedItem, nextEnabled)}
+        onSetDefault={() => setDefaultAgent(selectedItem.id)}
+        onRemove={() => void removeCustom(selectedItem)}
+        onRecheck={(relax = false) => void probeOne(selectedItem.id, relax, { refreshScanAndVersion: true })}
+        onCheckVersion={() => void checkOneVersion(selectedItem.id)}
+        onUpgrade={() => void runUpgrade(selectedItem)}
+        onToggleLog={() =>
+          setExpandedLogs((prev) => ({ ...prev, [selectedItem.id]: !prev[selectedItem.id] }))
+        }
+        onCloseUpgradeResult={() =>
+          setUpgradeResults((prev) => {
+            const next = { ...prev };
+            delete next[selectedItem.id];
+            return next;
+          })
+        }
+        onResTab={setResTab}
+        onGlobalProfile={(p) => setProfiles((prev) => ({ ...prev, [selectedItem.id]: p }))}
+      />
+    );
+  }
+
+  const renderAgentRow = (item: AgentDiscovery) => {
+    const pr = probes[item.id];
+    const ver = versions[item.id];
+    const isUpgrading = Boolean(upgrading[item.id]);
+    const isCheckingBg = Boolean(bgProbing[item.id]) || probingId === item.id;
+    const isDef = item.id === effectiveDefaultAgent;
+    const conflictCount = profiles[item.id]?.conflicts?.length ?? 0;
+    const localVerText = fmtVer(ver?.current_version) ?? fmtVer(item.version);
+
+    let statusText = "未安装";
+    let statusTone: "ok" | "warn" | "muted" = "muted";
+    let dotCls = "dot-off";
+    if (!item.found) {
+      statusText = "未安装";
+      statusTone = "muted";
+      dotCls = "dot-off";
+    } else if (isUpgrading) {
+      statusText = "升级中…";
+      statusTone = "muted";
+      dotCls = "dot-off";
+    } else if (isCheckingBg) {
+      statusText = "检测中…";
+      statusTone = "muted";
+      dotCls = "dot-off";
+    } else if (isAgentLoggedIn(pr)) {
+      statusText = "已登录";
+      statusTone = "ok";
+      dotCls = "dot-ok";
+    } else if (pr?.state === "not_logged_in") {
+      statusText = "未登录";
+      statusTone = "warn";
+      dotCls = "dot-w";
+    } else if (pr && !pr.ok) {
+      statusText = "需检查";
+      statusTone = "warn";
+      dotCls = "dot-w";
+    } else {
+      statusText = "已安装";
+      statusTone = "muted";
+      dotCls = "dot-off";
+    }
+
+    return (
+      <div key={item.id} className="agent-row" data-agent-id={item.id}>
+        <button
+          type="button"
+          className="agent-row-btn"
+          aria-label={`查看 ${item.name} 详情`}
+          onClick={() => {
+            setSelectedId(item.id);
+            setResTab("rules");
+          }}
+        >
+          <AgentMark engine={item.id} />
+          <span className="agent-row-main">
+            <span className="agent-row-name">{item.name}</span>
+            {isDef && item.enabled && <span className="agent-row-tag accent">默认</span>}
+            {item.found && ver?.has_update && <span className="agent-row-tag warn">有更新</span>}
+            {item.enabled && item.found && conflictCount > 0 && (
+              <span
+                className="agent-row-tag warn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedId(item.id);
+                  setResTab("conflicts");
+                }}
+              >
+                冲突 {conflictCount}
+              </span>
+            )}
+          </span>
+          <span className={`agent-row-status st-${statusTone}`}>
+            {isCheckingBg || isUpgrading ? <span className="spin" /> : <span className={`dot ${dotCls}`} aria-hidden="true" />}
+            <span>{statusText}</span>
+            {item.found && localVerText && !isUpgrading && (
+              <span className="agent-row-ver">{localVerText}</span>
+            )}
+          </span>
+          <Icon name="chevron" size={13} className="agent-row-chev" />
+        </button>
+        <input
+          type="checkbox"
+          className="switch"
+          aria-label={`启用 ${item.name}`}
+          checked={item.enabled}
+          onChange={(e) => void toggleAgent(item, e.target.checked)}
+        />
+      </div>
+    );
+  };
+
   return (
     <>
       <div className="agent-scan-acts">
-        <span>已启用 {enabledList.length} · 已安装 {installedCount}</span>
-        <button className="btn small" disabled={scanning} onClick={() => runScan(false, true, true)}>
+        <span>
+          {loggedInCount > 0
+            ? `已登录 ${loggedInCount} · 已安装 ${installedList.length} · 已启用 ${enabledList.length}`
+            : `已安装 ${installedList.length} · 已启用 ${enabledList.length}`}
+        </span>
+        <button className="btn small" disabled={scanning} onClick={() => void runScan(false, true, true)}>
           {scanning ? <><span className="spin" />扫描中…</> : <><Icon name="refresh" size={13} />重新扫描</>}
         </button>
         <button className="btn small" onClick={() => setShowAdd((v) => !v)}>
@@ -285,247 +599,37 @@ export function AgentsSection({
         />
       )}
 
-      <Group>
-        {!catalog.length && <Row label={scanning ? "正在扫描…" : "暂无 Agent"} />}
-        {catalog.map((item) => {
-          const open = expanded === item.id;
-          const pr = probes[item.id];
-          const ver: AgentVersionInfo | undefined = versions[item.id];
-          const up = upgradeResults[item.id];
-          const isUpgrading = Boolean(upgrading[item.id]);
-          const isCheckingOne = checkingId === item.id || (versionsChecking && !ver && item.found);
-          const isDef = item.id === effectiveDefaultAgent;
-          const isEditing = editingId === item.id;
-          const localVerText = fmtVer(ver?.current_version) ?? fmtVer(item.version) ?? "已安装";
-          const latestVerText = fmtVer(ver?.latest_version);
-          return (
-            <div key={item.id} className="agent-card">
-              <div className="agent-card-top">
-                <button className="agent-summary" aria-expanded={open} onClick={() => {
-                  setExpanded(open ? null : item.id);
-                  setEditingId(null);
-                  setResTab("rules");
-                }}>
-                  <Icon name="chevron" size={13} />
-                  <AgentMark engine={item.id} />
-                  <span className="agent-identity">
-                    <b>{item.name}</b>
-                    <span>{item.vendor || "自定义"}</span>
-                  </span>
-                  <span className="agent-version">
-                    {!item.found ? "未检测到" : isUpgrading ? "升级中…" : <>
-                      {localVerText}
-                      {isCheckingOne ? " · 检查中…" : ver?.has_update ? <strong>有更新</strong>
-                        : ver?.status === "up_to_date" ? " · 最新" : null}
-                    </>}
-                  </span>
-                </button>
-                <input type="checkbox" className="switch" aria-label={`启用 ${item.name}`}
-                  checked={item.enabled} onChange={(e) => toggleAgent(item, e.target.checked)} />
-              </div>
-              {item.enabled && item.found && profiles[item.id] && (
-                <div className="agent-badges">
-                  {resourceTabs(profiles[item.id]).map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      className={"agent-badge" + (t.id === "conflicts" && t.count ? " warn" : "")}
-                      aria-label={`查看 ${item.name} 的${t.label}，${t.count} 项`}
-                      onClick={() => {
-                        setExpanded(item.id);
-                        setEditingId(null);
-                        setResTab(t.id);
-                      }}
-                    >
-                      {t.label}<b>{t.count}</b>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {open && <div className="agent-details">
-                <div className="agent-card-acts">
-                  <span className="muted">{item.driver_label}{isDef && item.enabled ? " · 默认" : ""}</span>
-                  {item.found && ver?.can_upgrade && (ver.has_update || ver.status === "unknown") && (
-                    <button
-                      className={"btn small" + (ver.has_update ? " primary" : "")}
-                      disabled={isUpgrading}
-                      title={ver.upgrade_command ? `执行：${ver.upgrade_command}` : undefined}
-                      onClick={() => runUpgrade(item)}
-                    >
-                      {isUpgrading ? <><span className="spin" />升级中…</> : "升级"}
-                    </button>
-                  )}
-                  {item.found && ver?.has_update && !ver.can_upgrade && ver.release_url && (
-                    <button className="btn small" onClick={() => openUrl(ver.release_url!).catch(toastError)}>
-                      <Icon name="external" size={13} />查看新版
-                    </button>
-                  )}
-                  {item.enabled && !isDef && (
-                    <button className="btn small" onClick={() => setDefaultAgent(item.id)}>
-                      设为默认
-                    </button>
-                  )}
-                  <button className="btn small" disabled={probingId === item.id} onClick={() => void probeOne(item.id, false)}>
-                    {probingId === item.id ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={12} />{pr ? "重新检测" : "测试探测"}</>}
-                  </button>
-                  <button className="btn small" onClick={() => setEditingId(isEditing ? null : item.id)}>
-                    {isEditing ? "收起" : "配置"}
-                  </button>
-                  {!item.builtin && (
-                    <button className="link danger" onClick={() => removeCustom(item)}>
-                      删除
-                    </button>
-                  )}
-                </div>
-                {up && (
-                  <div className={"agent-upgrade-res " + (up.ok ? "ok-box" : "warn-box")}>
-                    <div className="agent-upgrade-top">
-                      <span>
-                        {up.ok
-                          ? up.upgraded
-                            ? `升级成功：${fmtVer(up.before_version) ?? "旧版"} → ${fmtVer(up.after_version) ?? "新版"}`
-                            : `升级命令执行完成 · 当前版本 ${fmtVer(up.after_version) ?? "已检测"}`
-                          : `升级失败：${up.error ?? "请查看日志"}`}
-                      </span>
-                      <div className="agent-upgrade-acts">
-                        <code className="agent-ver-cmd" title={up.command}>{up.command}</code>
-                        <small className="muted">{up.elapsed_ms} ms</small>
-                        {up.output && (
-                          <button
-                            type="button"
-                            className="link"
-                            onClick={() => setExpandedLogs((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
-                          >
-                            {expandedLogs[item.id] ? "收起日志" : "查看日志"}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="link"
-                          onClick={() =>
-                            setUpgradeResults((prev) => {
-                              const next = { ...prev };
-                              delete next[item.id];
-                              return next;
-                            })
-                          }
-                        >
-                          关闭
-                        </button>
-                      </div>
-                    </div>
-                    {expandedLogs[item.id] && up.output && <pre className="out agent-upgrade-log">{up.output}</pre>}
-                  </div>
-                )}
-                {(probingId === item.id || pr || probeErrors[item.id]) && (
-                  <AgentProbePanel
-                    agentId={item.id}
-                    agentName={item.name}
-                    running={probingId === item.id}
-                    elapsedMs={probeElapsed[item.id] ?? pr?.elapsed_ms ?? 0}
-                    stages={probeStages[item.id] ?? pr?.stages ?? []}
-                    coldStartRelaxed={probeRelaxed[item.id] ?? pr?.cold_start_relaxed ?? false}
-                    result={probingId === item.id ? null : (pr ?? null)}
-                    error={probeErrors[item.id] ?? null}
-                    onRetry={() => void probeOne(item.id, false)}
-                    onRetryRelaxed={() => void probeOne(item.id, true)}
-                  />
-                )}
-                {item.id === "codex" &&
-                  probingId !== item.id &&
-                  (() => {
-                    const errMsg = (pr && !pr.ok ? pr.error : null) ?? probeErrors[item.id] ?? null;
-                    if (!errMsg) return null;
-                    if (humanizePilotError(errMsg, "agent").category !== "codex_config_corrupt") return null;
-                    return (
-                      <CodexConfigFixer
-                        errorHint={errMsg}
-                        compact
-                        onRepaired={async () => {
-                          await probeOne(item.id, false);
-                        }}
-                      />
-                    );
-                  })()}
-                {isEditing && (
-                  <EditAgentInline
-                    item={item}
-                    onSaved={async (savedCfg, nextAgents) => {
-                      setEditingId(null);
-                      invalidateModelsCache(item.id);
-                      if (savedCfg.default_model !== item.default_model || savedCfg.default_effort !== item.default_effort) {
-                        saveChoice(choiceKey(item.id), null);   // 改了默认就以新默认为准
-                      }
-                      if ((savedCfg.command ?? null) !== (item.command ?? null)) {
-                        await actions.scanAgents(false);
-                      } else {
-                        actions.patchDiscoveredAgentConfig(savedCfg, nextAgents);
-                      }
-                    }}
-                  />
-                )}
-                <AgentResourcesInspector
-                  agent={item}
-                  tab={resTab}
-                  onTab={setResTab}
-                  initialProjectId={item.id === initialAgentId ? initialProjectId : undefined}
-                  focusAt={focusAt}
-                  onGlobalProfile={(p) => setProfiles((prev) => ({ ...prev, [item.id]: p }))}
-                />
-                {item.found ? (
-                  <>
-                    <div className="agent-ver-bar">
-                      <span className="agent-ver-kv">
-                        <span className="muted">最新版</span>
-                        {isCheckingOne ? (
-                          <span className="muted">检查中…</span>
-                        ) : latestVerText ? (
-                          ver?.release_url ? (
-                            <button
-                              type="button"
-                              className="link agent-ver-link"
-                              title={ver.source_label ?? ver.release_url}
-                              onClick={() => openUrl(ver.release_url!).catch(toastError)}
-                            >
-                              {latestVerText}
-                            </button>
-                          ) : (
-                            <b>{latestVerText}</b>
-                          )
-                        ) : (
-                          <span className="muted">{ver?.error ?? "未检查"}</span>
-                        )}
-                      </span>
-                      {ver?.source_label && <span className="muted agent-ver-src">({ver.source_label})</span>}
-                      {ver?.upgrade_command && ver.has_update && (
-                        <code className="agent-ver-cmd" title={ver.upgrade_command}>{ver.upgrade_command}</code>
-                      )}
-                      <button
-                        type="button"
-                        className="link agent-ver-refresh"
-                        disabled={isCheckingOne || isUpgrading}
-                        onClick={() => checkOneVersion(item.id)}
-                      >
-                        {isCheckingOne ? "检查中…" : "检查"}
-                      </button>
-                    </div>
-                    <div className="agent-card-meta">
-                      {ver?.install_method && <span className="pill">{ver.install_method}</span>}
-                      <code>{item.binary_path}</code>
-                    </div>
-                  </>
-                ) : (
-                  <span className="muted small">未检测到命令行工具，可安装后重新检测或在配置中指定路径。</span>
-                )}
-                {!item.found && <AgentSetup key={item.id + "-install"} agentId={item.id} action="install" hint={item.install_hint}
-                  onRefresh={async () => { await probeOne(item.id); void actions.checkAgentVersions(true); }} />}
-                <AgentSetup key={item.id + "-login"} agentId={item.id} action="login" hint={item.login_hint}
-                  onRefresh={() => probeOne(item.id)} />
-              </div>}
-            </div>
-          );
-        })}
+      <Group title="已安装 Agent">
+        {!discovered.length && <Row label={scanning ? "正在扫描…" : "暂无 Agent"} />}
+        {discovered.length > 0 && installedList.length === 0 && (
+          <Row
+            label="暂未检测到已安装的 Agent"
+            desc="可展开下方未安装列表查看安装指引，或添加自定义 Agent 路径。"
+          />
+        )}
+        {installedList.map(renderAgentRow)}
       </Group>
+
+      {uninstalledList.length > 0 && (
+        <div className="agent-uninstalled-card" data-testid="agent-uninstalled-group">
+          <button
+            type="button"
+            className="agent-uninstalled-toggle"
+            aria-expanded={showUninstalled}
+            onClick={() => setShowUninstalled((v) => !v)}
+          >
+            <Icon name="chevron" size={13} />
+            <span className="agent-uninstalled-title">未安装</span>
+            <span className="pill">{uninstalledList.length}</span>
+            <span className="agent-uninstalled-hint">{showUninstalled ? "收起" : "展开查看"}</span>
+          </button>
+          {showUninstalled && (
+            <div className="agent-uninstalled-list" data-testid="agent-uninstalled-list">
+              {uninstalledList.map(renderAgentRow)}
+            </div>
+          )}
+        </div>
+      )}
 
       <AcpStartupSettingsGroup s={s} save={save} />
 
@@ -552,6 +656,565 @@ export function AgentsSection({
         )}
       </Group>
     </>
+  );
+}
+
+function AgentDetailPage({
+  item,
+  isDef,
+  ver,
+  probe,
+  sharedProxyCheck,
+  isUpgrading,
+  isCheckingVersion,
+  isProbing,
+  manualProbing,
+  manualProbed,
+  probeElapsedMs,
+  probeStages,
+  probeRelaxed,
+  probeError,
+  upgradeResult,
+  logExpanded,
+  resTab,
+  initialProjectId,
+  focusAt,
+  onBack,
+  onToggle,
+  onSetDefault,
+  onRemove,
+  onRecheck,
+  onCheckVersion,
+  onUpgrade,
+  onToggleLog,
+  onCloseUpgradeResult,
+  onResTab,
+  onGlobalProfile,
+}: {
+  item: AgentDiscovery;
+  isDef: boolean;
+  ver?: AgentVersionInfo;
+  probe?: AgentProbe;
+  sharedProxyCheck: ProxyEnvInspection | null;
+  isUpgrading: boolean;
+  isCheckingVersion: boolean;
+  isProbing: boolean;
+  manualProbing: boolean;
+  manualProbed: boolean;
+  probeElapsedMs: number;
+  probeStages: ProbeStageResult[];
+  probeRelaxed: boolean;
+  probeError: string | null;
+  upgradeResult?: AgentUpgradeResult;
+  logExpanded: boolean;
+  resTab: ResourceTab;
+  initialProjectId?: string;
+  focusAt?: number;
+  onBack: () => void;
+  onToggle: (nextEnabled: boolean) => void;
+  onSetDefault: () => void;
+  onRemove: () => void;
+  onRecheck: (relax?: boolean) => void;
+  onCheckVersion: () => void;
+  onUpgrade: () => void;
+  onToggleLog: () => void;
+  onCloseUpgradeResult: () => void;
+  onResTab: (tab: ResourceTab) => void;
+  onGlobalProfile: (p: AgentNativeProfile) => void;
+}) {
+  const { models, loading: modelsLoading, reload: reloadModels } = useModels(item.id);
+  const [savingModel, setSavingModel] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showRelogin, setShowRelogin] = useState(false);
+
+  const localVerText = fmtVer(ver?.current_version) ?? fmtVer(item.version);
+  const latestVerText = fmtVer(ver?.latest_version);
+  const loggedIn = isAgentLoggedIn(probe);
+  const effectiveProxy = probe?.diagnostics?.proxy_check ?? sharedProxyCheck;
+
+  const defModel = useMemo(() => models?.find((m) => m.is_default) ?? null, [models]);
+  const activeModel = useMemo(
+    () => (item.default_model ? models?.find((m) => m.id === item.default_model) ?? null : defModel),
+    [models, item.default_model, defModel],
+  );
+  const availableEfforts = activeModel?.efforts ?? [];
+
+  const modelOptions = useMemo<Option[]>(() => {
+    const opts: Option[] = [
+      {
+        value: "",
+        label: defModel ? `跟随默认（${defModel.name}）` : "跟随 CLI 默认",
+        hint: "未指定时使用 CLI 自身默认模型",
+      },
+    ];
+    const seen = new Set<string>();
+    for (const m of models ?? []) {
+      seen.add(m.id);
+      opts.push({
+        value: m.id,
+        label: m.name,
+        hint: m.description || m.id,
+      });
+    }
+    for (const cid of item.custom_models ?? []) {
+      if (cid && !seen.has(cid)) {
+        seen.add(cid);
+        opts.push({ value: cid, label: cid, hint: "自定义模型 ID" });
+      }
+    }
+    if (item.default_model && !seen.has(item.default_model)) {
+      opts.push({ value: item.default_model, label: item.default_model, hint: "当前已配置模型" });
+    }
+    return opts;
+  }, [models, defModel, item.custom_models, item.default_model]);
+
+  const persistModelChoice = async (nextModel: string | null, nextEffort: string | null) => {
+    setSavingModel(true);
+    try {
+      const targetModel = nextModel ? models?.find((m) => m.id === nextModel) : defModel ?? undefined;
+      const fittedEffort = fitEffort(targetModel, nextEffort);
+      const cfg = buildAgentConfig(item, {
+        default_model: nextModel,
+        default_effort: fittedEffort,
+      });
+      const nextAgents = await api.agentsSave(cfg);
+      saveChoice(choiceKey(item.id), null);
+      actions.patchDiscoveredAgentConfig(cfg, nextAgents);
+      toast("已更新默认模型设置", cfg.name, "success");
+    } catch (e) {
+      toastError(e, "保存模型设置失败");
+    } finally {
+      setSavingModel(false);
+    }
+  };
+
+  const copyBinaryPath = async () => {
+    if (!item.binary_path) return;
+    try {
+      await navigator.clipboard.writeText(item.binary_path);
+      toast("已复制可执行文件路径", item.binary_path, "success");
+    } catch {
+      toast("复制失败", "请手动选中路径复制", "warn");
+    }
+  };
+
+  const loginBadge = !item.found
+    ? { cls: "pill", text: "未安装" }
+    : isProbing
+      ? { cls: "pill", text: "检测中…" }
+      : loggedIn
+        ? { cls: "pill team-st-ok", text: "已登录" }
+        : probe?.state === "not_logged_in"
+          ? { cls: "pill team-st-warn", text: "未登录" }
+          : probe && !probe.ok
+            ? { cls: "pill team-st-warn", text: "需检查" }
+            : { cls: "pill", text: "待检测" };
+
+  const loginDesc = !item.found
+    ? "未检测到命令行工具，请先安装后再完成登录"
+    : isProbing
+      ? "正在核验进程启动、协议与登录态…"
+      : loggedIn
+        ? [probe?.account_summary, probe?.protocol_info].filter(Boolean).join(" · ") || "账号与协议连通正常"
+        : probe?.state === "not_logged_in"
+          ? probe.error ?? "尚未登录官方账号，请在终端完成登录"
+          : probe && !probe.ok
+            ? probe.diagnostics?.root_cause_summary ?? probe.error ?? "探测未通过，请查看下方诊断信息"
+            : "点击「重新检测」立即核验登录态与可用性";
+
+  const proxySourceText = effectiveProxy
+    ? PROXY_SOURCE_LABEL[effectiveProxy.source] ?? effectiveProxy.summary ?? effectiveProxy.source
+    : "自动继承系统与终端代理";
+  const proxyEndpoints = effectiveProxy ? formatProxyEndpoints(effectiveProxy) : [];
+  const proxyDesc = effectiveProxy
+    ? proxyEndpoints.length > 0
+      ? `${proxySourceText} · 本机回环自动放行（NO_PROXY）`
+      : `${effectiveProxy.summary || proxySourceText} · 未检测到 HTTP/HTTPS 代理`
+    : "未运行检测前自动跟随本机系统与 Shell 代理，点击「重新检测」查看详情";
+
+  const installMethodLabel = !item.found
+    ? "未安装"
+    : item.command
+      ? "自定义路径"
+      : ver?.install_method ?? "本机 PATH";
+
+  const showProbePanel =
+    manualProbing ||
+    Boolean(probeError) ||
+    (Boolean(probe) && (!probe!.ok || manualProbed));
+
+  const codexErrMsg =
+    item.id === "codex" && !manualProbing
+      ? (probe && !probe.ok ? probe.error : null) ?? probeError
+      : null;
+  const showCodexFixer = Boolean(
+    codexErrMsg && humanizePilotError(codexErrMsg, "agent").category === "codex_config_corrupt",
+  );
+
+  return (
+    <div className="agent-detail-page" data-testid="agent-detail-page" data-agent-id={item.id}>
+      <div className="agent-detail-nav">
+        <button type="button" className="btn ghost small agent-back-btn" onClick={onBack}>
+          <Icon name="chevron" size={13} className="agent-back-ic" />
+          返回 Agent 列表
+        </button>
+      </div>
+
+      <div className="agent-detail-hero">
+        <div className="agent-detail-hero-l">
+          <div className="agent-detail-mark">
+            <AgentMark engine={item.id} />
+          </div>
+          <div className="agent-detail-id">
+            <div className="agent-detail-title-row">
+              <h3>{item.name}</h3>
+              {isDef && item.enabled && <span className="agent-row-tag accent">默认</span>}
+              <span className={loginBadge.cls}>{loginBadge.text}</span>
+            </div>
+            <span className="agent-detail-sub">
+              {item.vendor || "自定义"} · {item.driver_label}
+            </span>
+          </div>
+        </div>
+        <div className="agent-detail-hero-r">
+          <button
+            type="button"
+            className="btn small"
+            disabled={isProbing}
+            onClick={() => onRecheck(false)}
+          >
+            {isProbing ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={12} />重新检测</>}
+          </button>
+          {item.enabled && !isDef && (
+            <button type="button" className="btn small" onClick={onSetDefault}>
+              设为默认
+            </button>
+          )}
+          {!item.builtin && (
+            <button type="button" className="link danger" onClick={onRemove}>
+              删除
+            </button>
+          )}
+          <input
+            type="checkbox"
+            className="switch"
+            aria-label={`启用 ${item.name}`}
+            checked={item.enabled}
+            onChange={(e) => onToggle(e.target.checked)}
+          />
+        </div>
+      </div>
+
+      <Group title="状态与环境">
+        <Row
+          label="版本"
+          desc={
+            !item.found
+              ? "尚未安装命令行工具"
+              : isCheckingVersion
+                ? "正在检查上游最新版本…"
+                : ver?.has_update && latestVerText
+                  ? `发现新版本 ${latestVerText}${ver.source_label ? `（${ver.source_label}）` : ""}`
+                  : ver?.status === "up_to_date"
+                    ? `已是最新版本${ver.source_label ? `（${ver.source_label}）` : ""}`
+                    : latestVerText
+                      ? `上游版本 ${latestVerText}`
+                      : ver?.error ?? "点击检查更新获取上游版本"
+          }
+        >
+          <div className="agent-detail-val">
+            <code>{item.found ? localVerText ?? "已安装" : "未安装"}</code>
+            {item.found && ver?.can_upgrade && (ver.has_update || ver.status === "unknown") && (
+              <button
+                type="button"
+                className={"btn small" + (ver.has_update ? " primary" : "")}
+                disabled={isUpgrading}
+                title={ver.upgrade_command ? `执行：${ver.upgrade_command}` : undefined}
+                onClick={onUpgrade}
+              >
+                {isUpgrading ? <><span className="spin" />升级中…</> : "升级"}
+              </button>
+            )}
+            {item.found && ver?.has_update && !ver.can_upgrade && ver.release_url && (
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => openUrl(ver.release_url!).catch(toastError)}
+              >
+                <Icon name="external" size={13} />查看新版
+              </button>
+            )}
+            {item.found && (
+              <button
+                type="button"
+                className="btn small"
+                disabled={isCheckingVersion || isUpgrading}
+                onClick={onCheckVersion}
+              >
+                {isCheckingVersion ? "检查中…" : "检查更新"}
+              </button>
+            )}
+          </div>
+        </Row>
+        {upgradeResult && (
+          <div className="agent-detail-block">
+            <div className={"agent-upgrade-res " + (upgradeResult.ok ? "ok-box" : "warn-box")}>
+              <div className="agent-upgrade-top">
+                <span>
+                  {upgradeResult.ok
+                    ? upgradeResult.upgraded
+                      ? `升级成功：${fmtVer(upgradeResult.before_version) ?? "旧版"} → ${fmtVer(upgradeResult.after_version) ?? "新版"}`
+                      : `升级命令执行完成 · 当前版本 ${fmtVer(upgradeResult.after_version) ?? "已检测"}`
+                    : `升级失败：${upgradeResult.error ?? "请查看日志"}`}
+                </span>
+                <div className="agent-upgrade-acts">
+                  <code className="agent-ver-cmd" title={upgradeResult.command}>{upgradeResult.command}</code>
+                  <small className="muted">{upgradeResult.elapsed_ms} ms</small>
+                  {upgradeResult.output && (
+                    <button type="button" className="link" onClick={onToggleLog}>
+                      {logExpanded ? "收起日志" : "查看日志"}
+                    </button>
+                  )}
+                  <button type="button" className="link" onClick={onCloseUpgradeResult}>
+                    关闭
+                  </button>
+                </div>
+              </div>
+              {logExpanded && upgradeResult.output && (
+                <pre className="out agent-upgrade-log">{upgradeResult.output}</pre>
+              )}
+            </div>
+          </div>
+        )}
+
+        <Row label="登录态" desc={loginDesc}>
+          <div className="agent-detail-val">
+            <span className={loginBadge.cls}>{loginBadge.text}</span>
+            {item.found && loggedIn && (
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => setShowRelogin((v) => !v)}
+              >
+                {showRelogin ? "收起登录指引" : "重新登录"}
+              </button>
+            )}
+          </div>
+        </Row>
+        {(showProbePanel || showCodexFixer || (item.found && (!loggedIn || showRelogin))) && (
+          <div className="agent-detail-block">
+            {showProbePanel && (
+              <AgentProbePanel
+                agentId={item.id}
+                agentName={item.name}
+                running={manualProbing}
+                elapsedMs={probeElapsedMs}
+                stages={probeStages}
+                coldStartRelaxed={probeRelaxed}
+                result={manualProbing ? null : (probe ?? null)}
+                error={probeError}
+                onRetry={() => onRecheck(false)}
+                onRetryRelaxed={() => onRecheck(true)}
+              />
+            )}
+            {showCodexFixer && codexErrMsg && (
+              <CodexConfigFixer
+                errorHint={codexErrMsg}
+                compact
+                onRepaired={async () => {
+                  onRecheck(false);
+                }}
+              />
+            )}
+            {item.found && (!loggedIn || showRelogin) && (
+              <AgentSetup
+                key={item.id + "-login"}
+                agentId={item.id}
+                action="login"
+                hint={item.login_hint}
+                onRefresh={() => onRecheck(false)}
+              />
+            )}
+          </div>
+        )}
+
+        <Row label="代理" desc={proxyDesc}>
+          <div className="agent-detail-val">
+            <span className="pill">{proxySourceText}</span>
+            {proxyEndpoints.map((ep) => (
+              <code key={ep} className="agent-ver-cmd" title={ep}>{ep}</code>
+            ))}
+          </div>
+        </Row>
+
+        <Row
+          label="安装来源"
+          desc={
+            item.found
+              ? ver?.source_label
+                ? `来源：${ver.source_label}`
+                : "通过本机可执行文件自动发现"
+              : "未在本机 PATH 或常见安装目录中找到该 CLI"
+          }
+        >
+          <div className="agent-detail-val">
+            <span className="pill">{installMethodLabel}</span>
+            {item.found && item.binary_path && (
+              <>
+                <code className="agent-detail-path" title={item.binary_path}>
+                  {item.binary_path}
+                </code>
+                <button
+                  type="button"
+                  className="btn small"
+                  aria-label="复制可执行文件路径"
+                  onClick={() => void copyBinaryPath()}
+                >
+                  <Icon name="copy" size={12} />复制
+                </button>
+              </>
+            )}
+          </div>
+        </Row>
+        {!item.found && (
+          <div className="agent-detail-block">
+            <AgentSetup
+              key={item.id + "-install"}
+              agentId={item.id}
+              action="install"
+              hint={item.install_hint}
+              onRefresh={async () => {
+                onRecheck(false);
+                void actions.checkAgentVersions(true, item.id);
+              }}
+            />
+          </div>
+        )}
+      </Group>
+
+      <Group title="模型与推理" note="作为该 Agent 新建任务时的默认选择，单次派活仍可临时切换。">
+        <Row
+          label="默认模型"
+          desc={
+            modelsLoading
+              ? "正在加载可用模型列表…"
+              : activeModel?.description || "留空时跟随 CLI 自身默认模型"
+          }
+        >
+          <div className="agent-detail-val">
+            <Select
+              label="默认模型"
+              value={item.default_model ?? ""}
+              onChange={(v) => {
+                if (savingModel) return;
+                const nextModel = v || null;
+                void persistModelChoice(nextModel, item.default_effort ?? null);
+              }}
+              options={modelOptions}
+            />
+            <button
+              type="button"
+              className="btn small"
+              disabled={modelsLoading}
+              aria-label="刷新模型列表"
+              onClick={reloadModels}
+            >
+              <Icon name="refresh" size={12} />
+            </button>
+          </div>
+        </Row>
+        <Row
+          label="推理强度"
+          desc={
+            availableEfforts.length > 0
+              ? "控制思考深度与响应耗时"
+              : "当前模型未提供可调节的推理强度档位"
+          }
+        >
+          {availableEfforts.length > 0 ? (
+            <div className="agent-effort-group" role="group" aria-label="默认推理强度">
+              <button
+                type="button"
+                className={"preset-chip" + (!item.default_effort ? " on" : "")}
+                aria-pressed={!item.default_effort}
+                disabled={savingModel}
+                onClick={() => void persistModelChoice(item.default_model ?? null, null)}
+              >
+                默认
+              </button>
+              {availableEfforts.map((ef) => {
+                const on = item.default_effort === ef.id;
+                return (
+                  <button
+                    key={ef.id}
+                    type="button"
+                    className={"preset-chip" + (on ? " on" : "")}
+                    aria-pressed={on}
+                    disabled={savingModel}
+                    title={ef.description}
+                    onClick={() => void persistModelChoice(item.default_model ?? null, ef.id)}
+                  >
+                    {effortLabel(ef.id)}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="muted small">自动</span>
+          )}
+        </Row>
+      </Group>
+
+      <Group title="规则、Skills 与 MCP">
+        <div className="agent-detail-block">
+          <AgentResourcesInspector
+            agent={item}
+            tab={resTab}
+            onTab={onResTab}
+            initialProjectId={initialProjectId}
+            focusAt={focusAt}
+            onGlobalProfile={onGlobalProfile}
+          />
+        </div>
+      </Group>
+
+      <Group title="高级配置">
+        <button
+          type="button"
+          className="agent-adv-toggle"
+          aria-expanded={showAdvanced}
+          onClick={() => setShowAdvanced((v) => !v)}
+        >
+          <span className="agent-adv-toggle-l">
+            <Icon name="chevron" size={13} />
+            <span>驱动协议、自定义路径与启动参数</span>
+          </span>
+          <span className="muted small">{showAdvanced ? "收起" : "配置"}</span>
+        </button>
+        {showAdvanced && (
+          <div className="agent-detail-block">
+            <EditAgentInline
+              item={item}
+              onSaved={async (savedCfg, nextAgents) => {
+                setShowAdvanced(false);
+                invalidateModelsCache(item.id);
+                if (
+                  savedCfg.default_model !== item.default_model ||
+                  savedCfg.default_effort !== item.default_effort
+                ) {
+                  saveChoice(choiceKey(item.id), null);
+                }
+                if ((savedCfg.command ?? null) !== (item.command ?? null)) {
+                  await actions.scanAgents(false);
+                } else {
+                  actions.patchDiscoveredAgentConfig(savedCfg, nextAgents);
+                }
+              }}
+            />
+          </div>
+        )}
+      </Group>
+    </div>
   );
 }
 
@@ -722,9 +1385,6 @@ function EditAgentInline({
   const [driver, setDriver] = useState<AgentDriver>(item.driver);
   const [command, setCommand] = useState(item.command ?? "");
   const [argsText, setArgsText] = useState(item.args.join(" "));
-  const [defaultModel, setDefaultModel] = useState<string | null>(item.default_model);
-  const [defaultEffort, setDefaultEffort] = useState<string | null>(item.default_effort);
-  const { models } = useModels(item.id);
   const [explorerTier, setExplorerTier] = useState<ExplorerTier>(item.explorer_tier ?? "guided_explorer");
   const [customModelsText, setCustomModelsText] = useState(item.custom_models.join(", "));
   const [saving, setSaving] = useState(false);
@@ -745,8 +1405,8 @@ function EditAgentInline({
           .split(/\s+/)
           .map((x) => x.trim())
           .filter(Boolean),
-        default_model: defaultModel,
-        default_effort: fitEffort(models?.find((m) => (defaultModel ? m.id === defaultModel : m.is_default)), defaultEffort),
+        default_model: item.default_model ?? null,
+        default_effort: item.default_effort ?? null,
         custom_models: customModelsText
           .split(/[,\n]/)
           .map((x) => x.trim())
@@ -804,20 +1464,6 @@ function EditAgentInline({
             placeholder={driver === "acp" ? "例如 acp 或 --acp" : "可选附加参数"}
           />
         </label>
-      </div>
-      <div className="agent-edit-grid">
-        <div className="field">
-          <span>默认模型与推理强度</span>
-          <ModelPicker
-            agentId={item.id}
-            block
-            value={{ model: defaultModel, effort: defaultEffort }}
-            onChange={(v) => {
-              setDefaultModel(v.model);
-              setDefaultEffort(v.effort);
-            }}
-          />
-        </div>
       </div>
       <div className="agent-edit-grid">
         <label className="field">

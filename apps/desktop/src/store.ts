@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateConfig, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type AgentProbe, type AgentUpgradeResult, type AgentVersionInfo, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskJob, type UpdateCheckResult, type UpdateConfig, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
 import { displayVersion } from "./version";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 import { recordClientDiagnosticEvent } from "./diagnostics";
@@ -61,6 +61,7 @@ interface State {
   settings: EngineSettings | null;
   agents: AgentConfig[];
   discoveredAgents: AgentDiscovery[];
+  agentProbes: Record<string, AgentProbe>;
   agentVersions: Record<string, AgentVersionInfo>;
   agentVersionsChecking: boolean;
   agentUpgrading: Record<string, boolean>;
@@ -116,6 +117,7 @@ let state: State = {
   settings: null,
   agents: [],
   discoveredAgents: [],
+  agentProbes: {},
   agentVersions: {},
   agentVersionsChecking: false,
   agentUpgrading: {},
@@ -353,6 +355,11 @@ export const actions = {
     const agents = await api.agentsList().catch(() => state.agents);
     set({ discoveredAgents, agents });
     return discoveredAgents;
+  },
+  setAgentProbe(id: string, probe: AgentProbe) {
+    set((s) => ({
+      agentProbes: { ...s.agentProbes, [id]: probe },
+    }));
   },
   patchDiscoveredAgentEnabled(id: string, enabled: boolean, nextAgents?: AgentConfig[]) {
     set((s) => ({
