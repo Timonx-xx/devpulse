@@ -33,7 +33,7 @@ use tokio::task::JoinSet;
 use crate::codex::ProbeState;
 use crate::catalog::{Effort, ModelInfo};
 use crate::codex;
-use crate::env::{find_tool_with_extras, quiet_std, tool_path};
+use crate::env::{apply_agent_proxy_env_std, find_tool_with_extras, quiet_std, tool_path};
 
 pub const CONFIG_META_KEY: &str = "agent_configs";
 
@@ -125,26 +125,26 @@ const GEMINI_EFFORTS: &[&str] = &["low", "medium", "high"];
 
 const CLAUDE_MODELS: &[StaticModel] = &[
     StaticModel {
-        id: "claude-sonnet-4-6",
-        name: "Claude Sonnet 4.6",
-        description: "日常编码与均衡推理",
+        id: "sonnet",
+        name: "Claude Sonnet（官方默认最新）",
+        description: "始终指向当前最新 Sonnet",
         efforts: CLAUDE_EFFORTS,
         default_effort: Some("medium"),
         images: true,
         is_default: true,
     },
     StaticModel {
-        id: "claude-opus-4-6",
-        name: "Claude Opus 4.6",
-        description: "深度架构分析与复杂重构",
+        id: "opus",
+        name: "Claude Opus（官方最新旗舰）",
+        description: "深度架构分析与复杂重构（始终指向最新 Opus）",
         efforts: CLAUDE_EFFORTS,
         default_effort: Some("medium"),
         images: true,
         is_default: false,
     },
     StaticModel {
-        id: "claude-haiku-4-5",
-        name: "Claude Haiku 4.5",
+        id: "haiku",
+        name: "Claude Haiku（官方最新轻量）",
         description: "快速轻量问答与修改",
         efforts: &["low", "medium"],
         default_effort: Some("low"),
@@ -152,20 +152,20 @@ const CLAUDE_MODELS: &[StaticModel] = &[
         is_default: false,
     },
     StaticModel {
-        id: "sonnet",
-        name: "sonnet（官方别名）",
-        description: "始终指向当前最新 Sonnet",
+        id: "claude-sonnet-4-6",
+        name: "Claude Sonnet 4.6",
+        description: "日常编码与均衡推理",
         efforts: CLAUDE_EFFORTS,
-        default_effort: None,
+        default_effort: Some("medium"),
         images: true,
         is_default: false,
     },
     StaticModel {
-        id: "opus",
-        name: "opus（官方别名）",
-        description: "始终指向当前最新 Opus",
+        id: "claude-opus-4-6",
+        name: "Claude Opus 4.6",
+        description: "深度架构分析与复杂重构",
         efforts: CLAUDE_EFFORTS,
-        default_effort: None,
+        default_effort: Some("medium"),
         images: true,
         is_default: false,
     },
@@ -287,7 +287,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         login_hint: "agy login",
         default_models: ANTIGRAVITY_MODELS,
     },
-    // 4. Gemini CLI (Google) — ACP 统一驱动
+    // 4. Gemini CLI (Google) — ACP 统一驱动（自动兼容旧版 --experimental-acp）
     BuiltinAgentSpec {
         id: "gemini",
         name: "Gemini CLI",
@@ -295,7 +295,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         driver: DriverKind::Acp,
         explorer_tier: ExplorerTier::NativeExplorer,
         binaries: &["gemini"],
-        acp_args: &["--experimental-acp"],
+        acp_args: &["--acp"],
         extra_home_paths: &[".local/bin/gemini", ".gemini/bin/gemini"],
         install_hint: "npm i -g @google/gemini-cli",
         login_hint: "gemini（按终端提示完成 Google 登录）",
@@ -336,7 +336,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         vendor: "Cursor",
         driver: DriverKind::Acp,
         explorer_tier: ExplorerTier::NativeExplorer,
-        binaries: &["cursor-agent"],
+        binaries: &["cursor-agent", "agent"],
         acp_args: &["acp"],
         extra_home_paths: &[".local/bin/cursor-agent", ".cursor/bin/cursor-agent"],
         install_hint: "curl https://cursor.com/install -fsS | bash",
@@ -1009,7 +1009,7 @@ pub async fn scan_all(configs: Vec<AgentConfig>) -> Vec<AgentDiscovery> {
     for (idx, (cfg, install_hint, login_hint)) in ordered.into_iter().enumerate() {
         set.spawn_blocking(move || {
             let bin = locate_binary(&cfg);
-            let version = bin.as_deref().and_then(|p| read_cli_version(p, Duration::from_secs(2)));
+            let version = bin.as_deref().and_then(|p| read_cli_version(p, Duration::from_secs(4)));
             let disc = AgentDiscovery {
                 id: cfg.id.clone(),
                 name: cfg.name.clone(),
@@ -1087,8 +1087,133 @@ where
 /// CLI 的登录查询以非零退出时，只有明确说未登录才算未登录；崩溃、断网等一律视为没探测成。
 fn auth_failure_state(text: &str) -> ProbeState {
     let low = text.to_lowercase();
-    let denied = ["not logged in", "not authenticated", "logged out", "未登录", "please log in", "please login", "authentication required", "auth_required", "no credentials", "unauthenticated", "\"loggedin\": false", "\"loggedin\":false"];
-    if denied.iter().any(|k| low.contains(k)) || (low.contains("run") && low.contains(" login")) { ProbeState::NotLoggedIn } else { ProbeState::Unavailable }
+    let denied = [
+        "not logged in",
+        "not authenticated",
+        "logged out",
+        "未登录",
+        "请先登录",
+        "please log in",
+        "please login",
+        "please sign in",
+        "authentication required",
+        "auth_required",
+        "no credentials",
+        "unauthenticated",
+        "invalid_grant",
+        "token expired",
+        "session expired",
+        "\"loggedin\": false",
+        "\"loggedin\":false",
+        "（-32000）",
+        "(-32000)",
+    ];
+    if denied.iter().any(|k| low.contains(k))
+        || (low.contains("run") && low.contains(" login"))
+        || (low.contains("missing") && low.contains("api key"))
+    {
+        ProbeState::NotLoggedIn
+    } else {
+        ProbeState::Unavailable
+    }
+}
+
+/// 解析 `claude auth status` 输出（支持新版 JSON 与旧版纯文本），绝不暴露邮箱或组织 ID。
+fn parse_claude_auth_status(exit_ok: bool, raw: &str) -> (ProbeState, Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && v.is_object()
+    {
+        let logged_in = v.get("loggedIn").and_then(|x| x.as_bool());
+        if logged_in == Some(true) {
+            let method = v.get("authMethod").and_then(|x| x.as_str()).unwrap_or("");
+            let plan = v
+                .get("subscriptionType")
+                .or_else(|| v.get("planTier"))
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty());
+            let summary = match (method, plan) {
+                ("claude.ai", Some(p)) => format!("Claude.ai ({p})"),
+                ("claude.ai", None) => "Claude.ai".into(),
+                (m, Some(p)) if !m.is_empty() && m != "none" => format!("{m} ({p})"),
+                (m, None) if !m.is_empty() && m != "none" => m.to_string(),
+                _ => "已复用本机 Claude 登录".into(),
+            };
+            return (ProbeState::Ready, Some(summary), None);
+        }
+        if logged_in == Some(false) {
+            return (
+                ProbeState::NotLoggedIn,
+                None,
+                Some("Claude 未登录，请在终端执行 claude login 完成浏览器登录".into()),
+            );
+        }
+    }
+    if exit_ok {
+        if auth_failure_state(trimmed) == ProbeState::NotLoggedIn {
+            return (
+                ProbeState::NotLoggedIn,
+                None,
+                Some("Claude 未登录，请在终端执行 claude login 完成浏览器登录".into()),
+            );
+        }
+        let summary = first_clean_line(trimmed)
+            .filter(|l| !l.starts_with('{') && !l.contains('@'))
+            .or_else(|| Some("已复用本机 Claude 登录".into()));
+        return (ProbeState::Ready, summary, None);
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("unknown command") || low.contains("unrecognized") {
+        return (ProbeState::Ready, Some("CLI 已就绪（旧版不支持 auth status，复用本机登录）".into()), None);
+    }
+    let st = auth_failure_state(trimmed);
+    let err = match st {
+        ProbeState::NotLoggedIn => Some("Claude 未登录，请在终端执行 claude login 完成浏览器登录".into()),
+        _ => first_clean_line(trimmed)
+            .filter(|l| !l.starts_with('{'))
+            .or_else(|| Some("Claude 登录状态查询失败".into())),
+    };
+    (st, None, err)
+}
+
+/// 解析 `grok whoami` 输出：未登录时实测返回退出码 0 + `Not logged in`，必须按正文严格拦截并脱敏邮箱。
+fn parse_grok_whoami(exit_ok: bool, raw: &str) -> (ProbeState, Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if auth_failure_state(trimmed) == ProbeState::NotLoggedIn {
+        return (
+            ProbeState::NotLoggedIn,
+            None,
+            Some("Grok 未登录，请在终端执行 grok login 完成登录".into()),
+        );
+    }
+    if exit_ok && !trimmed.is_empty() {
+        let low = trimmed.to_ascii_lowercase();
+        let summary = if low.contains("cursor.com") {
+            "已登录本机 Grok（Cursor / xAI）".into()
+        } else {
+            "已复用本机 Grok 登录".into()
+        };
+        return (ProbeState::Ready, Some(summary), None);
+    }
+    let st = auth_failure_state(trimmed);
+    let err = first_clean_line(trimmed).or_else(|| Some("Grok 登录状态查询失败".into()));
+    (st, None, err)
+}
+
+/// 只读提取 `~/.claude/settings.json` 中的 `model` 默认值（零凭据读取，不读 env/apiKeyHelper）。
+fn read_claude_configured_model() -> Option<String> {
+    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::env::home_dir().map(|h| h.join(".claude")))?;
+    let path = base.join("settings.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("model")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_string)
 }
 
 async fn probe_agent_inner<F>(
@@ -1301,23 +1426,56 @@ where
     out.found = true;
     out.binary_path = Some(crate::storage::display_path(&bin));
     let bin_for_ver = bin.clone();
-    out.version = tokio::task::spawn_blocking(move || read_cli_version(&bin_for_ver, Duration::from_secs(3)))
+    out.version = tokio::task::spawn_blocking(move || read_cli_version(&bin_for_ver, Duration::from_secs(6)))
         .await
         .ok()
         .flatten();
 
     match cfg.driver {
         DriverKind::CodexAppServer => {
-            // 自定义路径 codex
+            // 自定义路径 codex：补齐 account/read 校验，避免未登录时误报就绪
             let bin_struct = codex::CodexBinary { path: bin, native: true, extra_path: vec![], env: vec![] };
-            match tokio::time::timeout(Duration::from_secs(20), crate::appserver::AppServer::spawn(&bin_struct, None)).await {
-                Ok(Ok((srv, _init, _rx))) => {
-                    srv.shutdown().await;
-                    out.ok = true;
+            let fut = async {
+                let (srv, _init, _rx) = crate::appserver::AppServer::spawn(&bin_struct, None).await?;
+                let acct = srv
+                    .request_timeout("account/read", serde_json::json!({"refreshToken": false}), Duration::from_secs(20))
+                    .await;
+                srv.shutdown().await;
+                acct
+            };
+            match tokio::time::timeout(Duration::from_secs(40), fut).await {
+                Ok(Ok(account)) => {
                     out.protocol_info = Some("codex app-server JSON-RPC".into());
+                    let requires = account.get("requiresOpenaiAuth").and_then(|x| x.as_bool());
+                    if let Some(a) = account.get("account").filter(|a| !a.is_null()) {
+                        out.ok = true;
+                        out.state = ProbeState::Ready;
+                        let ty = a.get("type").and_then(|x| x.as_str());
+                        let plan = a.get("planType").and_then(|x| x.as_str());
+                        out.account_summary = match (ty, plan) {
+                            (Some("chatgpt"), Some(p)) => Some(format!("ChatGPT {p}")),
+                            (Some("chatgpt"), None) => Some("ChatGPT".into()),
+                            (Some(t), _) if t != "none" => Some(t.to_string()),
+                            _ => None,
+                        };
+                    } else if requires == Some(false) {
+                        out.ok = true;
+                        out.state = ProbeState::Ready;
+                        out.account_summary = Some("自定义 Provider（免 OpenAI 登录）".into());
+                    } else {
+                        out.ok = false;
+                        out.state = ProbeState::NotLoggedIn;
+                        out.error = Some("Codex 未登录，请在终端执行 codex login".into());
+                    }
                 }
-                Ok(Err(e)) => out.error = Some(e.to_string()),
-                Err(_) => out.error = Some("codex app-server 探活超时".into()),
+                Ok(Err(e)) => {
+                    out.state = ProbeState::Unavailable;
+                    out.error = Some(e.to_string());
+                }
+                Err(_) => {
+                    out.state = ProbeState::Unavailable;
+                    out.error = Some("codex app-server 探活超时".into());
+                }
             }
         }
         DriverKind::ClaudeStream => {
@@ -1326,29 +1484,20 @@ where
                 .await
                 .unwrap_or_default();
             let bin_auth = bin.clone();
-            let auth_out = tokio::task::spawn_blocking(move || run_short_cli(&bin_auth, &["auth", "status"], Duration::from_secs(4)))
+            let auth_out = tokio::task::spawn_blocking(move || run_short_cli(&bin_auth, &["auth", "status"], Duration::from_secs(8)))
                 .await
                 .ok()
                 .flatten();
             if let Some((ok, text)) = auth_out {
-                let first = first_clean_line(&text);
-                if ok {
-                    out.ok = true;
-                    out.account_summary = first.or_else(|| Some("已复用本机 Claude 登录".into()));
-                } else if text.contains("unknown command") || text.contains("Unknown command") {
-                    out.ok = out.version.is_some();
-                    out.account_summary = Some("CLI 已就绪（复用本机登录）".into());
-                } else {
-                    out.ok = false;
-                    out.state = auth_failure_state(&text);
-                    out.error = match out.state {
-                        ProbeState::NotLoggedIn => Some("Claude 未登录，请在终端执行 claude login".into()),
-                        _ => first.or_else(|| Some("Claude 登录状态查询失败".into())),
-                    };
-                }
+                let (st, summary, err) = parse_claude_auth_status(ok, &text);
+                out.state = st;
+                out.ok = st == ProbeState::Ready;
+                out.account_summary = summary;
+                out.error = err;
             } else {
-                out.ok = out.version.is_some();
-                out.account_summary = Some("CLI 已就绪（复用本机登录）".into());
+                out.ok = false;
+                out.state = ProbeState::Unavailable;
+                out.error = Some("claude auth status 探活超时（请检查代理或先在终端运行 claude 确认无首次欢迎提示）".into());
             }
             out.stages = vec![
                 acp::ProbeStageResult {
@@ -1364,7 +1513,7 @@ where
                     label: "登录校验".into(),
                     status: if out.ok { "ok".into() } else { "failed".into() },
                     elapsed_ms: Some(started.elapsed().as_millis() as u64),
-                    timeout_ms: Some(4000),
+                    timeout_ms: Some(8000),
                     detail: if out.ok { out.account_summary.clone() } else { out.error.clone() },
                 },
             ];
@@ -1389,7 +1538,7 @@ where
                 proxy_check: Some(proxy_check),
                 stderr_excerpt: None,
                 log_file_path: None,
-                suggestions: if out.ok { Vec::new() } else { vec!["在终端运行 `claude login` 完成登录".into()] },
+                suggestions: if out.ok { Vec::new() } else { vec!["在终端运行 `claude login` 完成浏览器登录与首次目录信任".into()] },
             });
         }
         DriverKind::GrokStream => {
@@ -1398,26 +1547,20 @@ where
                 .await
                 .unwrap_or_default();
             let bin_who = bin.clone();
-            let who = tokio::task::spawn_blocking(move || run_short_cli(&bin_who, &["whoami"], Duration::from_secs(4)))
+            let who = tokio::task::spawn_blocking(move || run_short_cli(&bin_who, &["whoami"], Duration::from_secs(8)))
                 .await
                 .ok()
                 .flatten();
             if let Some((ok, text)) = who {
-                let first = first_clean_line(&text);
-                if ok {
-                    out.ok = true;
-                    out.account_summary = first.or_else(|| Some("已复用本机 Grok 登录".into()));
-                } else {
-                    out.ok = false;
-                    out.state = auth_failure_state(&text);
-                    out.error = match out.state {
-                        ProbeState::NotLoggedIn => Some("Grok 未登录，请在终端执行 grok login".into()),
-                        _ => first.or_else(|| Some("Grok 登录状态查询失败".into())),
-                    };
-                }
+                let (st, summary, err) = parse_grok_whoami(ok, &text);
+                out.state = st;
+                out.ok = st == ProbeState::Ready;
+                out.account_summary = summary;
+                out.error = err;
             } else {
-                out.ok = out.version.is_some();
-                out.account_summary = Some("CLI 已就绪".into());
+                out.ok = false;
+                out.state = ProbeState::Unavailable;
+                out.error = Some("grok whoami 探活超时（请检查网络代理或先在终端运行 grok）".into());
             }
             out.stages = vec![
                 acp::ProbeStageResult {
@@ -1433,7 +1576,7 @@ where
                     label: "登录校验".into(),
                     status: if out.ok { "ok".into() } else { "failed".into() },
                     elapsed_ms: Some(started.elapsed().as_millis() as u64),
-                    timeout_ms: Some(4000),
+                    timeout_ms: Some(8000),
                     detail: if out.ok { out.account_summary.clone() } else { out.error.clone() },
                 },
             ];
@@ -1571,6 +1714,32 @@ pub async fn list_models_for_agent_with_timeouts(
             .collect();
     }
 
+    // Claude Code：只读合入 ~/.claude/settings.json 中用户配置的默认模型（零凭据）
+    if cfg.driver == DriverKind::ClaudeStream
+        && let Some(configured) = read_claude_configured_model()
+    {
+        if !models.iter().any(|m| m.id == configured) {
+            models.insert(
+                0,
+                ModelInfo {
+                    id: configured.clone(),
+                    name: format!("{configured}（来自 Claude 配置）"),
+                    description: "本机 ~/.claude/settings.json 当前默认模型".into(),
+                    efforts: CLAUDE_EFFORTS
+                        .iter()
+                        .map(|e| Effort { id: (*e).to_string(), description: String::new() })
+                        .collect(),
+                    default_effort: Some("medium".into()),
+                    images: true,
+                    is_default: true,
+                },
+            );
+        }
+        for m in &mut models {
+            m.is_default = m.id == configured;
+        }
+    }
+
     // 合并用户在设置页填写的自定义模型
     for cm in &cfg.custom_models {
         if !models.iter().any(|m| m.id == *cm) {
@@ -1613,13 +1782,16 @@ pub async fn list_models_for_agent_with_timeouts(
 }
 
 pub fn parse_grok_models(raw: &str) -> Vec<ModelInfo> {
+    if auth_failure_state(raw) == ProbeState::NotLoggedIn {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut default_id: Option<String> = None;
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Default model:") {
             let id = rest.trim();
-            if !id.is_empty() {
+            if !id.is_empty() && !id.eq_ignore_ascii_case("default") {
                 default_id = Some(id.to_string());
             }
             continue;
@@ -1627,7 +1799,7 @@ pub fn parse_grok_models(raw: &str) -> Vec<ModelInfo> {
         if let Some(rest) = trimmed.strip_prefix("* ").or_else(|| trimmed.strip_prefix("- ")) {
             let is_def = rest.contains("(default)");
             let id = rest.split_whitespace().next().unwrap_or("").trim();
-            if !id.is_empty() && !out.iter().any(|m: &ModelInfo| m.id == id) {
+            if !id.is_empty() && !id.eq_ignore_ascii_case("default") && !out.iter().any(|m: &ModelInfo| m.id == id) {
                 out.push(ModelInfo {
                     id: id.to_string(),
                     name: id.to_string(),
@@ -1695,6 +1867,7 @@ pub(crate) fn run_short_cli(bin: &Path, args: &[&str], timeout: Duration) -> Opt
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_agent_proxy_env_std(&mut cmd);
     quiet_std(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + timeout;
@@ -1783,6 +1956,42 @@ mod tests {
     }
 
     #[test]
+    fn claude_auth_status_parses_json_without_leaking_email_or_brace() {
+        let ok_json = r#"{
+  "loggedIn": true,
+  "authMethod": "claude.ai",
+  "email": "secret@example.com",
+  "subscriptionType": "pro"
+}"#;
+        let (st, summary, err) = parse_claude_auth_status(true, ok_json);
+        assert_eq!(st, ProbeState::Ready);
+        assert_eq!(summary.as_deref(), Some("Claude.ai (pro)"));
+        assert!(err.is_none());
+        assert!(!summary.unwrap().contains("secret@example.com"));
+
+        let out_json = r#"{"loggedIn": false, "authMethod": "none"}"#;
+        let (st2, summary2, err2) = parse_claude_auth_status(true, out_json);
+        assert_eq!(st2, ProbeState::NotLoggedIn);
+        assert!(summary2.is_none());
+        assert!(err2.unwrap().contains("claude login"));
+    }
+
+    #[test]
+    fn grok_whoami_catches_exit_zero_not_logged_in_and_redacts_email() {
+        let (st_out, sum_out, err_out) = parse_grok_whoami(true, "Not logged in\n");
+        assert_eq!(st_out, ProbeState::NotLoggedIn);
+        assert!(sum_out.is_none());
+        assert!(err_out.unwrap().contains("grok login"));
+
+        let (st_ok, sum_ok, err_ok) = parse_grok_whoami(true, "✓ Logged in as user@example.com\nYou are logged in with cursor.com.\n");
+        assert_eq!(st_ok, ProbeState::Ready);
+        assert!(err_ok.is_none());
+        let s = sum_ok.unwrap();
+        assert!(!s.contains("user@example.com"));
+        assert!(s.contains("Grok"));
+    }
+
+    #[test]
     fn parses_grok_models_output() {
         let sample = "You are logged in.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  * grok-code-fast-1\n";
         let list = parse_grok_models(sample);
@@ -1791,6 +2000,9 @@ mod tests {
         assert!(list[0].is_default);
         assert_eq!(list[1].id, "grok-code-fast-1");
         assert!(!list[1].is_default);
+
+        let unauth = "You are not authenticated.\n\nDefault model: default\n\nAvailable models:\n  * default (default)\n";
+        assert!(parse_grok_models(unauth).is_empty());
     }
 
     #[tokio::test]

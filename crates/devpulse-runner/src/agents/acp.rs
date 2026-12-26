@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use crate::catalog::ModelInfo;
+use crate::catalog::{Effort, ModelInfo};
 use crate::codex::ProbeState;
 use crate::env::{
     ProcessTreeGuard, ProxyEnvInspection, isolate_process_group, kill_process_tree, quiet_tokio,
@@ -150,6 +150,49 @@ pub struct ResolvedAcpTimeouts {
     pub cold_start_relaxed: bool,
     pub base_init_secs: u32,
     pub base_session_new_secs: u32,
+}
+
+/// ACP 会话切换模型应优先使用的 RPC 方法（与模型目录来源严格对齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpModelSwitchMethod {
+    /// 来源于 `models.availableModels`（如 Antigravity），优先 `session/set_model`
+    SetModel,
+    /// 来源于 `configOptions[category="model"]`（如 OpenCode），优先 `session/set_config_option`
+    SetConfigOption,
+}
+
+/// 从 ACP `session/new` 响应中提取的完整能力快照（模型、切换方式、可用模式与推理档位）。
+#[derive(Debug, Clone)]
+pub struct AcpSessionCapabilities {
+    pub models: Vec<ModelInfo>,
+    pub current_model: Option<String>,
+    pub model_switch: AcpModelSwitchMethod,
+    pub mode_config_id: Option<String>,
+    pub current_mode: Option<String>,
+    pub available_modes: Vec<String>,
+    pub thought_config_id: Option<String>,
+    pub available_thoughts: Vec<String>,
+}
+
+/// 当 CLI 因版本差异不识别 `--acp` 或 `--experimental-acp` 时生成双向回退参数（兼容新旧版 Gemini CLI）。
+pub(crate) fn fallback_acp_flag_args(args: &[String], diag_excerpt: &str) -> Option<Vec<String>> {
+    let low = diag_excerpt.to_ascii_lowercase();
+    let unknown_flag = low.contains("unknown option")
+        || low.contains("unknown flag")
+        || low.contains("unknown argument")
+        || low.contains("unrecognized option")
+        || low.contains("unexpected argument")
+        || low.contains("flag provided but not defined");
+    if !unknown_flag {
+        return None;
+    }
+    if args.iter().any(|a| a == "--acp") {
+        Some(args.iter().map(|a| if a == "--acp" { "--experimental-acp".into() } else { a.clone() }).collect())
+    } else if args.iter().any(|a| a == "--experimental-acp") {
+        Some(args.iter().map(|a| if a == "--experimental-acp" { "--acp".into() } else { a.clone() }).collect())
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -339,7 +382,7 @@ impl AcpClient {
         .await
     }
 
-    /// 启动 ACP 子进程并以指定超时完成 `initialize` 握手。
+    /// 启动 ACP 子进程并以指定超时完成 `initialize` 握手（遇 `--acp` / `--experimental-acp` 未知参数自动双向回退）。
     pub async fn spawn_with_timeout(
         bin: &Path,
         args: &[String],
@@ -351,7 +394,19 @@ impl AcpClient {
         let init = match client.initialize_raw(init_timeout).await {
             Ok(v) => v,
             Err(e) => {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let excerpt = client.stderr_excerpt();
                 client.shutdown().await;
+                if let Some(alt_args) = fallback_acp_flag_args(args, &excerpt) {
+                    let (c2, rx2, _) = Self::spawn_raw(bin, &alt_args, cwd, extra_env).await?;
+                    match c2.initialize_raw(init_timeout).await {
+                        Ok(v2) => return Ok((Self::attach_init(c2, v2), rx2)),
+                        Err(e2) => {
+                            c2.shutdown().await;
+                            return Err(e2);
+                        }
+                    }
+                }
                 return Err(e);
             }
         };
@@ -1318,12 +1373,68 @@ pub async fn list_models(
         .map_err(|_| "ACP 模型列表获取超时".to_string())?
 }
 
-/// 解析 ACP `session/new` 返回的模型目录（支持 `models.availableModels` 与 `configOptions[category="model"]` 两种标准格式）。
-pub fn parse_session_models(session_resp: &Value, supports_images: bool) -> Vec<ModelInfo> {
+/// 解析 ACP `session/new` 返回的完整会话能力：模型目录、首选切换方式、可用会话模式与推理档位。
+pub fn parse_session_capabilities(session_resp: &Value, supports_images: bool) -> AcpSessionCapabilities {
+    let mut mode_config_id: Option<String> = None;
+    let mut current_mode: Option<String> = None;
+    let mut available_modes: Vec<String> = Vec::new();
+    let mut thought_config_id: Option<String> = None;
+    let mut thought_efforts: Vec<Effort> = Vec::new();
+    let mut default_thought: Option<String> = None;
+
+    if let Some(opts) = session_resp.get("configOptions").and_then(Value::as_array) {
+        for opt in opts {
+            let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
+            let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+            if cat == "mode" || id == "mode" {
+                mode_config_id = Some(if id.is_empty() { "mode".into() } else { id.to_string() });
+                current_mode = opt.get("currentValue").and_then(Value::as_str).map(str::to_string);
+                if let Some(vals) = opt.get("options").and_then(Value::as_array) {
+                    for v in vals {
+                        if let Some(val) = v.get("value").or_else(|| v.get("id")).and_then(Value::as_str)
+                            && !val.is_empty()
+                        {
+                            available_modes.push(val.to_string());
+                        }
+                    }
+                }
+            } else if cat == "thought_level" || id == "thought_level" || cat == "reasoning_effort" {
+                thought_config_id = Some(if id.is_empty() { "thought_level".into() } else { id.to_string() });
+                default_thought = opt.get("currentValue").and_then(Value::as_str).map(str::to_string);
+                if let Some(vals) = opt.get("options").and_then(Value::as_array) {
+                    for v in vals {
+                        if let Some(val) = v.get("value").or_else(|| v.get("id")).and_then(Value::as_str)
+                            && !val.is_empty()
+                        {
+                            thought_efforts.push(Effort {
+                                id: val.to_string(),
+                                description: v.get("description").or_else(|| v.get("name")).and_then(Value::as_str).unwrap_or("").to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if available_modes.is_empty()
+        && let Some(arr) = session_resp.pointer("/modes/availableModes").and_then(Value::as_array)
+    {
+        current_mode = session_resp.pointer("/modes/currentModeId").and_then(Value::as_str).map(str::to_string);
+        for item in arr {
+            if let Some(val) = item.get("id").and_then(Value::as_str)
+                && !val.is_empty()
+            {
+                available_modes.push(val.to_string());
+            }
+        }
+    }
+
+    let available_thoughts: Vec<String> = thought_efforts.iter().map(|e| e.id.clone()).collect();
     let mut out = Vec::new();
 
-    // 格式 1：models.availableModels（如 Antigravity / 早期 ACP 规范）
-    if let Some(arr) = session_resp.pointer("/models/availableModels").and_then(Value::as_array) {
+    if let Some(arr) = session_resp.pointer("/models/availableModels").and_then(Value::as_array)
+        && !arr.is_empty()
+    {
         let current = session_resp.pointer("/models/currentModelId").and_then(Value::as_str);
         for item in arr {
             let Some(id) = item.get("modelId").or_else(|| item.get("id")).and_then(Value::as_str) else { continue };
@@ -1342,10 +1453,22 @@ pub fn parse_session_models(session_resp: &Value, supports_images: bool) -> Vec<
         if !out.is_empty() && !out.iter().any(|m| m.is_default) {
             out[0].is_default = true;
         }
-        return out;
+        let current_model = current
+            .map(str::to_string)
+            .or_else(|| out.iter().find(|m| m.is_default).map(|m| m.id.clone()));
+        return AcpSessionCapabilities {
+            models: out,
+            current_model,
+            model_switch: AcpModelSwitchMethod::SetModel,
+            mode_config_id,
+            current_mode,
+            available_modes,
+            thought_config_id,
+            available_thoughts,
+        };
     }
 
-    // 格式 2：configOptions 中 category == "model" 或 id == "model"（如 OpenCode / 新版 ACP 规范）
+    let mut current_opt: Option<String> = None;
     if let Some(opts) = session_resp.get("configOptions").and_then(Value::as_array) {
         for opt in opts {
             let is_model = opt.get("category").and_then(Value::as_str) == Some("model")
@@ -1354,6 +1477,9 @@ pub fn parse_session_models(session_resp: &Value, supports_images: bool) -> Vec<
                 continue;
             }
             let current = opt.get("currentValue").and_then(Value::as_str);
+            if current_opt.is_none() {
+                current_opt = current.map(str::to_string);
+            }
             if let Some(values) = opt.get("options").and_then(Value::as_array) {
                 for v in values {
                     let Some(id) = v.get("value").or_else(|| v.get("id")).and_then(Value::as_str) else { continue };
@@ -1363,8 +1489,8 @@ pub fn parse_session_models(session_resp: &Value, supports_images: bool) -> Vec<
                         id: id.to_string(),
                         name,
                         description,
-                        efforts: Vec::new(),
-                        default_effort: None,
+                        efforts: thought_efforts.clone(),
+                        default_effort: default_thought.clone(),
                         images: supports_images,
                         is_default: current == Some(id),
                     });
@@ -1376,7 +1502,22 @@ pub fn parse_session_models(session_resp: &Value, supports_images: bool) -> Vec<
     if !out.is_empty() && !out.iter().any(|m| m.is_default) {
         out[0].is_default = true;
     }
-    out
+    let current_model = current_opt.or_else(|| out.iter().find(|m| m.is_default).map(|m| m.id.clone()));
+    AcpSessionCapabilities {
+        models: out,
+        current_model,
+        model_switch: AcpModelSwitchMethod::SetConfigOption,
+        mode_config_id,
+        current_mode,
+        available_modes,
+        thought_config_id,
+        available_thoughts,
+    }
+}
+
+/// 解析 ACP `session/new` 返回的模型目录（支持 `models.availableModels` 与 `configOptions[category="model"]` 两种标准格式）。
+pub fn parse_session_models(session_resp: &Value, supports_images: bool) -> Vec<ModelInfo> {
+    parse_session_capabilities(session_resp, supports_images).models
 }
 
 /// 根据用户审批决定构造 ACP `session/request_permission` 回包。
@@ -1475,6 +1616,39 @@ mod tests {
             permission_response(&params, "cancel"),
             json!({"outcome": {"outcome": "cancelled"}})
         );
+    }
+
+    #[test]
+    fn parses_dual_structure_capabilities_and_flag_fallback() {
+        let agy_dual = json!({
+            "sessionId": "s-agy",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                    {"modelId": "gemini-4-carbon-high", "name": "Gemini Carbon (High)"}
+                ]
+            },
+            "configOptions": [
+                {"id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon", "name": "Gemini Neon"}]},
+                {"id": "mode", "category": "mode", "currentValue": "default", "options": [{"value": "default"}, {"value": "plan"}]}
+            ]
+        });
+        let caps = parse_session_capabilities(&agy_dual, true);
+        assert_eq!(caps.model_switch, AcpModelSwitchMethod::SetModel);
+        assert_eq!(caps.current_model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(caps.mode_config_id.as_deref(), Some("mode"));
+        assert!(caps.available_modes.contains(&"plan".to_string()));
+
+        assert_eq!(
+            fallback_acp_flag_args(&["--acp".into()], "error: unknown option '--acp'"),
+            Some(vec!["--experimental-acp".into()])
+        );
+        assert_eq!(
+            fallback_acp_flag_args(&["--experimental-acp".into()], "unknown flag: --experimental-acp"),
+            Some(vec!["--acp".into()])
+        );
+        assert_eq!(fallback_acp_flag_args(&["--acp".into()], "Authentication required"), None);
     }
 
     #[test]
