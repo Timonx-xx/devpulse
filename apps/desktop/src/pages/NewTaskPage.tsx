@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type CodexProbe, type DocsState, type IgnoredConflictEntry, type KnowledgeManifest, type PilotEnvCheck, type RuleResolutionEntry, type TaskProfile } from "../api";
+import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type CodexProbe, type IgnoredConflictEntry, type KnowledgeManifest, type PilotEnvCheck, type RuleResolutionEntry, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
@@ -156,7 +156,6 @@ export function NewTaskPage({
   const [onboarding, setOnboarding] = useState<boolean | null>(null);
   const [pilotForcedOpen, setPilotForcedOpen] = useState(takePilotReopen);
   const att = useAttachments();
-  const [docs, setDocs] = useState<DocsState | null>(null);
   const autoScaffolded = useRef(new Set<string>());
   const scrollRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -297,24 +296,17 @@ export function NewTaskPage({
   };
 
   useEffect(() => {
-    setDocs(null);
-    if (!projectId || scratch || !hasLocalRepo) return;
+    if (!projectId || scratch || !hasLocalRepo || !settings?.auto_scaffold_kb || autoScaffolded.current.has(projectId)) return;
     let off = false;
     api.projectDocs(projectId).then(async (d) => {
-      if (off) return;
-      if (!d.has_kb_dirs && settings?.auto_scaffold_kb && !autoScaffolded.current.has(projectId)) {
-        autoScaffolded.current.add(projectId);
-        try {
-          const created = await api.scaffoldDocs(projectId);
-          if (created.length) toast("已自动创建项目模板", created.join("、"), "success");
-          const next = await api.projectDocs(projectId);
-          if (!off) setDocs(next);
-          return;
-        } catch {
-          /* 忽略自动创建失败，退回提示条 */
-        }
+      if (off || d.has_kb_dirs || autoScaffolded.current.has(projectId)) return;
+      autoScaffolded.current.add(projectId);
+      try {
+        const created = await api.scaffoldDocs(projectId);
+        if (created.length) toast("已自动创建项目模板", created.join("、"), "success");
+      } catch {
+        /* 忽略自动创建失败，可在项目知识库页手动初始化 */
       }
-      setDocs(d);
     }).catch(() => {});
     return () => { off = true; };
   }, [projectId, scratch, hasLocalRepo, settings?.auto_scaffold_kb]);
@@ -827,6 +819,7 @@ export function NewTaskPage({
           ready={agentReady}
           note={agentProbing ? "检测中" : probeState === "unavailable" ? "状态未确认" : undefined}
           onBind={bindOptionalCheckout}
+          onOpenDocs={selectedProject && !hasLocalRepo ? () => actions.go({ kind: "docs", projectId: selectedProject.id }) : undefined}
         />
       </div>
       <div className="nt-dock">
@@ -940,28 +933,6 @@ export function NewTaskPage({
               {" · "}{fromFeishu.title}（已附原文和字段，创建后自动关联任务状态）
             </span>
             <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
-          </div>
-        )}
-        {!scratch && selectedProject && !hasLocalRepo && (
-          <div className="banner warn small">
-            <Icon name="book" />
-            <span className="banner-t">
-              「{selectedProject.name}」未绑定本地目录，暂不能修改代码。
-            </span>
-            <button className="btn small" onClick={() => actions.go({ kind: "docs", projectId: selectedProject.id })}>共享知识库</button>
-          </div>
-        )}
-        {hasLocalRepo && docs && !docs.has_kb_dirs && (
-          <div className="inline-advice">
-            <Icon name="book" />
-            <span className="banner-t">可为项目补充 <code>.ai/</code> 和 <code>docs/</code> 模板。</span>
-            <button className="btn small" onClick={async () => {
-              try {
-                const created = await api.scaffoldDocs(projectId);
-                toast("已创建项目模板", created.join("、") || "无需新建", "success");
-                setDocs(await api.projectDocs(projectId));
-              } catch (e) { toastError(e); }
-            }}>创建项目模板</button>
           </div>
         )}
         {scratch && <p className="nt-note">临时会话不同步，关闭后会删除记录和文件，想保留请先转为正式任务。</p>}

@@ -11,6 +11,7 @@ export function ReadyLine({
   ready,
   note,
   onBind,
+  onOpenDocs,
 }: {
   projectId: string | null;
   localPath: string | null;
@@ -20,6 +21,7 @@ export function ReadyLine({
   ready: boolean | null;
   note?: string;
   onBind: () => void;
+  onOpenDocs?: () => void;
 }) {
   const [branch, setBranch] = useState<string | null>(null);
   useEffect(() => {
@@ -55,9 +57,16 @@ export function ReadyLine({
           {branch && <span className="nt-seg nt-branch" title={`当前分支：${branch}`}><Icon name="branch" size={14} /><span>{branch}</span></span>}
         </>
       ) : projectId ? (
-        <span className="nt-seg">
-          <Icon name="folder" size={14} />未绑定
-          <button type="button" className="link" title="修改代码或查看差异时需要" onClick={onBind}>绑定本地目录…</button>
+        <span className="nt-seg nt-unbound" data-testid="nt-unbound-inline">
+          <Icon name="folder" size={14} />
+          <span>未绑定本地目录（仅分析与问答）</span>
+          <button type="button" className="link" title="修改代码或查看差异时需要" onClick={onBind}>绑定目录…</button>
+          {onOpenDocs && (
+            <>
+              <span className="nt-sep" aria-hidden="true">·</span>
+              <button type="button" className="link" onClick={onOpenDocs}>共享知识库</button>
+            </>
+          )}
         </span>
       ) : null}
       {ready !== null ? (

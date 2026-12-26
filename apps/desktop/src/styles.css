@@ -405,6 +405,8 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .nt-hero > .btn, .nt-hero > .row-flex { margin-top: 8px; }
 .nt-mach { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 2px 16px; max-width: 100%; margin: 2px 0 0; padding: 0; font-size: 13px; line-height: 20px; color: var(--text-secondary); }
 .nt-seg { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; } .nt-seg > .icon { flex: none; color: var(--text-secondary); }
+.nt-unbound { gap: 5px; flex-wrap: wrap; justify-content: center; } .nt-unbound > .link { font-size: inherit; line-height: inherit; }
+.nt-sep { color: var(--text-tertiary); }
 .nt-path { max-width: min(420px, 100%); gap: 0; } .nt-path > .icon { margin-right: 6px; } .nt-path-h { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .nt-path-t { flex: 0 1 auto; max-width: 70%; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nt-branch > span { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nt-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--light-running); } .nt-dot.off { background: var(--light-idle); }
