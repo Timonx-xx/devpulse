@@ -565,12 +565,13 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
       </label>
       <Row label="闲置天数">
         <div className="archive-days">
-          <div className="archive-presets">
+          <div className="archive-presets" role="group" aria-label="闲置归档天数预设">
             {ARCHIVE_DAY_PRESETS.map((d) => (
               <button
                 key={d}
                 type="button"
-                className={"btn small" + (s.auto_archive_days === d ? " primary" : "")}
+                className={"preset-chip" + (s.auto_archive_days === d ? " on" : "")}
+                aria-pressed={s.auto_archive_days === d}
                 onClick={() => commitDays(d)}
               >
                 {d} 天
@@ -744,9 +745,15 @@ function Prompt({ s, setS, save }: Edit) {
           <>
             <Row label="核心内容上限" desc="优先提供项目规范和操作指南">
               <div className="archive-days">
-                <div className="archive-presets">
+                <div className="archive-presets" role="group" aria-label="核心内容上限预设">
                   {L0_PRESETS.map((v) => (
-                    <button key={v} type="button" className={"btn small" + (l0Cap === v ? " primary" : "")} onClick={() => commitL0(v)}>
+                    <button
+                      key={v}
+                      type="button"
+                      className={"preset-chip" + (l0Cap === v ? " on" : "")}
+                      aria-pressed={l0Cap === v}
+                      onClick={() => commitL0(v)}
+                    >
                       {v}
                     </button>
                   ))}
@@ -770,9 +777,15 @@ function Prompt({ s, setS, save }: Edit) {
             </Row>
             <Row label="索引上限" desc="包含相关文档目录和问题复盘">
               <div className="archive-days">
-                <div className="archive-presets">
+                <div className="archive-presets" role="group" aria-label="索引上限预设">
                   {L1_PRESETS.map((v) => (
-                    <button key={v} type="button" className={"btn small" + (l1Cap === v ? " primary" : "")} onClick={() => commitL1(v)}>
+                    <button
+                      key={v}
+                      type="button"
+                      className={"preset-chip" + (l1Cap === v ? " on" : "")}
+                      aria-pressed={l1Cap === v}
+                      onClick={() => commitL1(v)}
+                    >
                       {v}
                     </button>
                   ))}
@@ -1281,12 +1294,13 @@ function WorktreeQuotaSection({
 
       <Row label="磁盘配额上限" desc="0 表示不限制，最大 1024 GB">
         <div className="archive-days">
-          <div className="archive-presets">
+          <div className="archive-presets" role="group" aria-label="磁盘配额上限预设">
             {WORKTREE_QUOTA_PRESETS_MB.map((p) => (
               <button
                 key={p.mb}
                 type="button"
-                className={"btn small" + (curQuotaMb === p.mb ? " primary" : "")}
+                className={"preset-chip" + (curQuotaMb === p.mb ? " on" : "")}
+                aria-pressed={curQuotaMb === p.mb}
                 onClick={() => commitQuotaMb(p.mb)}
               >
                 {p.label}
@@ -1313,12 +1327,13 @@ function WorktreeQuotaSection({
 
       <Row label="工作区数量上限" desc="同时保留的隔离工作区总数上限，0 表示不限制">
         <div className="archive-days">
-          <div className="archive-presets">
+          <div className="archive-presets" role="group" aria-label="工作区数量上限预设">
             {WORKTREE_COUNT_PRESETS.map((n) => (
               <button
                 key={n}
                 type="button"
-                className={"btn small" + (curMaxCount === n ? " primary" : "")}
+                className={"preset-chip" + (curMaxCount === n ? " on" : "")}
+                aria-pressed={curMaxCount === n}
                 onClick={() => commitMaxCount(n)}
               >
                 {n === 0 ? "不限" : `${n} 个`}

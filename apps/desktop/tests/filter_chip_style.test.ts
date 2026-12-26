@@ -35,6 +35,8 @@ const contrast = (a: Rgb, b: Rgb) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.m
 
 const FILTER_CHIP_SELECTORS = [
   ".team-chip.on",
+  ".preset-chip.on",
+  "button.chip.on",
   ".kb-chips button.on",
   ".feishu-subtab.on",
   ".hist-chip.on",
@@ -116,6 +118,19 @@ describe("全站双轨选中态体系与对比度回归守护", () => {
 
     // 确认旧版末尾一刀切中性灰覆盖块已彻底移除
     expect(stylesCss).not.toContain("/* 列表与卡片选中保持中性灰");
+  });
+
+  test("设置页保留的预设 chip 全部统一采用 .preset-chip 与 aria-pressed，不再混用实心主按钮", () => {
+    const settingsTsx = readFileSync(new URL("../src/pages/SettingsPage.tsx", import.meta.url), "utf8");
+    const presetBlocks = [...settingsTsx.matchAll(/className="archive-presets"[\s\S]*?<\/div>/g)];
+    expect(presetBlocks.length).toBeGreaterThanOrEqual(5);
+    for (const [block] of presetBlocks) {
+      expect(block).toContain('role="group"');
+      expect(block).toContain("preset-chip");
+      expect(block).toContain("aria-pressed=");
+      expect(block).not.toContain("btn small");
+      expect(block).not.toContain(" primary");
+    }
   });
 
   test("S1a 侧栏与 S1b 主区浏览列表选中态统一采用中性选中底 + 1px --border-selected 内描边", () => {

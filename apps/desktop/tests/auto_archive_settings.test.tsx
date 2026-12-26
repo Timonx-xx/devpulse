@@ -376,4 +376,12 @@ test("规范设置区分两类上限，并解释超时提醒", async () => {
     const input = form.querySelector<HTMLInputElement>(`input[aria-label="${label} Token 上限"]`);
     expect(input?.value).toBe(value);
   }
+  const presetChips = [...form.querySelectorAll<HTMLButtonElement>("button.preset-chip")];
+  expect(presetChips.length).toBe(6);
+  const chip800 = presetChips.find((b) => b.textContent === "800");
+  const chip400L1 = presetChips.filter((b) => b.textContent === "400")[1];
+  expect(chip800?.classList.contains("on")).toBe(true);
+  expect(chip800?.getAttribute("aria-pressed")).toBe("true");
+  expect(chip400L1?.classList.contains("on")).toBe(true);
+  expect(chip400L1?.getAttribute("aria-pressed")).toBe("true");
 });

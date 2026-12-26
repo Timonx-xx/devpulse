@@ -259,7 +259,15 @@ input[type="checkbox"]:not(.switch):checked { background-color: var(--accent); b
 input[type="checkbox"]:not(.switch):checked:hover:not(:disabled) { background-color: var(--accent-hover); }
 input[type="checkbox"]:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
 .page > label.small { flex: none; display: flex; align-items: center; gap: 8px; padding: 4px 21px 8px; color: var(--text-secondary); }
-.chip { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 9px; color: var(--text-secondary); border-radius: var(--r-md); white-space: nowrap; } .chip:hover { background: var(--fill-hover); }
+.chip { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 9px; color: var(--text-secondary); border-radius: var(--r-md); white-space: nowrap; transition: background var(--t-fast), color var(--t-fast), box-shadow var(--t-fast); } .chip:hover { background: var(--fill-hover); }
+button.chip { height: 26px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--fill-hover); box-shadow: inset 0 0 0 1px var(--border-subtle); font-size: 12px; font-weight: 400; }
+button.chip:hover:not(:disabled) { background: var(--fill-subtle); color: var(--text-primary); }
+button.chip:active:not(:disabled) { background: var(--fill-pressed); transition-duration: 80ms; }
+button.chip.on { background: var(--accent-subtle); color: var(--accent-text); font-weight: 500; box-shadow: inset 0 0 0 1px var(--accent-border); }
+button.chip.on:hover:not(:disabled) { background: var(--accent-subtle-hover); color: var(--accent-text); }
+button.chip.on:active:not(:disabled) { background: var(--accent-subtle-active); }
+button.chip:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: 1px; }
+button.chip:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
 .field { display: flex; flex-direction: column; gap: 6px; margin: 14px 0; color: var(--text-secondary); }
 .field .input, .field .select { color: var(--text-primary); }
 .seg { display: inline-flex; flex: none; background: var(--bg-control); border-radius: 14px; padding: 2px; }
@@ -1391,7 +1399,15 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .banner.update > .icon { color: var(--accent-text); }
 .archive-banner { margin: 10px 21px 0; flex-wrap: wrap; }
 .archive-days { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
-.archive-presets { display: flex; gap: 5px; flex-wrap: wrap; }
+.archive-presets { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.preset-chip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--fill-hover); color: var(--text-secondary); box-shadow: inset 0 0 0 1px var(--border-subtle); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; transition: background var(--t-fast), color var(--t-fast), box-shadow var(--t-fast); }
+.preset-chip:hover:not(:disabled) { background: var(--fill-subtle); color: var(--text-primary); }
+.preset-chip:active:not(:disabled) { background: var(--fill-pressed); transition-duration: 80ms; }
+.preset-chip.on { background: var(--accent-subtle); color: var(--accent-text); font-weight: 500; box-shadow: inset 0 0 0 1px var(--accent-border); }
+.preset-chip.on:hover:not(:disabled) { background: var(--accent-subtle-hover); color: var(--accent-text); }
+.preset-chip.on:active:not(:disabled) { background: var(--accent-subtle-active); }
+.preset-chip:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: 1px; }
+.preset-chip:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
 .archive-days-input { display: flex; align-items: center; gap: 6px; }
 .archive-days-input .input { width: 72px; text-align: center; padding-left: 8px; padding-right: 8px; }
 .archive-preview-box { gap: 10px; }
