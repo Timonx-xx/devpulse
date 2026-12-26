@@ -245,3 +245,43 @@ test("待处理只接受实际确认信号，终态优先于旧审批", async ()
   for (const status of ["stopped","done","active"] as const) expect(needsConfirmation({...t,status}, b)).toBe(false);
   expect(needsConfirmation({...t, archived_at:1}, b)).toBe(false);
 });
+
+test("飞书群聊任务列表显示飞书icon+任务名，悬浮卡显示飞书icon+群聊名+提单人+任务名", async () => {
+  localStorage.setItem("dp.taskMetadata", "0");
+  const tasks = [task("订单提交偶发 502", "solo", 1, { status: "active" })];
+  data.briefs = [{
+    task_id: tasks[0].id,
+    engine: "codex",
+    exec_device: "d",
+    turn_status: "running",
+    source: { kind: "feishu", group: "支付研发群", name: "产品小美（飞书未绑定）" },
+  }];
+  const ui = await open(tasks);
+  const rowEl = [...container.querySelectorAll(".row")].find((el) => el.querySelector(".row-t")?.textContent === "订单提交偶发 502")!;
+  expect(rowEl).toBeTruthy();
+  // 即使隐藏元数据行，标题行仍显示官方飞书 Logo + 清洗后的纯任务名，且整行仅渲染一次飞书图标（与 v0.2.72 去重）
+  expect(rowEl.querySelector(".row-t .source-mark[data-source=feishu] .feishu-logo")).toBeTruthy();
+  expect(rowEl.querySelectorAll(".source-mark[data-source=feishu]").length).toBe(1);
+  expect(rowEl.querySelector(".row-t")?.textContent).toBe("订单提交偶发 502");
+
+  // 触发悬浮卡：必须同时展示官方飞书 Logo、群聊名称、提单人、任务名，且不在 thc-place 重复渲染
+  await ui.run(() => rowEl.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true })));
+  const cardEl = document.querySelector<HTMLElement>('[role="tooltip"]')!;
+  expect(cardEl).toBeTruthy();
+  expect(cardEl.querySelector(".thc-feishu .source-mark[data-source=feishu] .feishu-logo")).toBeTruthy();
+  expect(cardEl.querySelectorAll(".source-mark[data-source=feishu]").length).toBe(1);
+  expect(cardEl.querySelector(".thc-feishu-group")?.textContent).toBe("支付研发群");
+  expect(cardEl.querySelector(".thc-feishu-reporter")?.textContent).toBe("产品小美（飞书未绑定）");
+  expect(cardEl.querySelector(".thc-t")?.textContent).toBe("订单提交偶发 502");
+
+  // capsuleSource 正确透传未绑定飞书提单人与群名
+  const { capsuleSource } = await import("../src/taskSource");
+  const src = capsuleSource({
+    id: "c1", no: 1, from_user: "feishu-sync", from_name: "产品小美", to_user: null, to_name: null,
+    title: "订单提交偶发 502", body: "", project_remote: null, task_title: null, status: "pool",
+    source_kind: "feishu_mention",
+    source_meta: { sender_name: "产品小美", chat_name: "支付研发群", reporter_unbound: true },
+    created_at: 1, updated_at: 1, comments: 0,
+  });
+  expect(src).toEqual({ kind: "feishu", name: "产品小美（飞书未绑定）", group: "支付研发群" });
+});

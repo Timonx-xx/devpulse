@@ -1619,12 +1619,13 @@ impl Engine {
                 .is_some_and(|d| d.turns.is_empty() && d.task.status == TaskStatus::Active);
             if should_settle {
                 let err_text = e.to_string();
-                let fail_prompt = if text_for_fail_turn(&lock(&self.store), &task_id).is_empty() {
-                    "启动任务".to_string()
-                } else {
-                    text_for_fail_turn(&lock(&self.store), &task_id)
+                let fail_prompt = {
+                    let s = lock(&self.store);
+                    let t = text_for_fail_turn(&s, &task_id);
+                    if t.is_empty() { "启动任务".to_string() } else { t }
                 };
-                if let Ok(turn) = lock(&self.store).start_turn(&session.id, TurnIntent::Start, &fail_prompt) {
+                let started = lock(&self.store).start_turn(&session.id, TurnIntent::Start, &fail_prompt);
+                if let Ok(turn) = started {
                     let _ = self.finish_turn(
                         &task_id,
                         &session.id,
@@ -9350,6 +9351,100 @@ for raw in sys.stdin:
         assert_eq!(db.task.status, TaskStatus::Active, "其他会话不应被连带终止");
         assert_eq!(db.turns[0].status, TurnStatus::Running);
         assert!(lock(&engine.rt).threads.get("th-b").and_then(|t| t.active.as_ref()).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_workspace_boot_failure_settles_zero_turn_task_instead_of_hanging() {
+        let (dir, _repo, bin) = fork_fixture(
+            "empty-ws-boot-fail",
+            r#"#!/usr/bin/env python3
+import sys, json
+def out(o): print(json.dumps(o), flush=True)
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if "id" not in m or "method" not in m: continue
+    if m["method"] == "initialize":
+        out({"id": m["id"], "result": {"userAgent": "mock-codex"}})
+    elif m["method"] == "thread/start":
+        sys.stderr.write("mock auth failure\n")
+        sys.stderr.flush()
+        out({"id": m["id"], "error": {"code": -32000, "message": "authentication required"}})
+    else:
+        out({"id": m["id"], "result": {"data": []}})
+"#,
+        );
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let proj_id = {
+            let mut st = lock(&store);
+            let sp = st.upsert_team_space("https://hub.example.com", Some("t-boot"), "测试团队").unwrap();
+            let p = st.upsert_hub_project(&sp.id, "hp-empty", "免仓库项目", None, None).unwrap();
+            p.project.id
+        };
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+        let mock = CodexBinary { path: bin, native: true, extra_path: vec![], env: vec![] };
+        let (server, _init, rx) = AppServer::spawn_with_options(&mock, None, SpawnOptions::default()).await.unwrap();
+        *lock(&engine.server_mcp_fp) = Some(engine.pds.load_config().normalized_env_var());
+        *engine.server.lock().await = Some(server.clone());
+        let me = engine.clone();
+        tokio::spawn(async move { me.inbound_loop(server, rx).await });
+
+        // 免仓库（空工作区）新建任务：thread/start 报错时必须将 0 回合任务落盘为 boot_failed + Attention，绝不能永久卡死在 active
+        let err = engine
+            .create_task(
+                NewTask { title: Some("空工作区启动失败".into()), project_id: Some(proj_id), engine: Some("codex".into()), ..Default::default() },
+                "帮我分析原因".to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("authentication required"), "unexpected err: {err}");
+
+        let tasks = lock(&store).list_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        let detail = lock(&store).task_detail(&tasks[0].id).unwrap();
+        assert_eq!(detail.task.status, TaskStatus::Attention, "启动失败不得遗留 active 状态");
+        assert_eq!(detail.sessions[0].workspace_mode, WorkspaceMode::EmptyDir);
+        assert_eq!(detail.turns.len(), 1);
+        assert_eq!(detail.turns[0].status, TurnStatus::Failed);
+        assert_eq!(detail.turns[0].failure_kind.as_deref(), Some("boot_failed"));
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn silent_output_watchdog_warns_and_auto_aborts_hung_turn() {
+        let dir = std::env::temp_dir().join(format!("dp-silent-wd-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+
+        let detail = lock(&store)
+            .create_task(&NewTask { title: Some("静默卡死看门狗".into()), scratch: true, engine: Some("codex".into()), ..Default::default() })
+            .unwrap();
+        let sid = detail.sessions[0].id.clone();
+        let turn = lock(&store).start_turn(&sid, TurnIntent::Start, "分析问题").unwrap();
+        lock(&store).set_session_status(&sid, SessionStatus::Running).unwrap();
+
+        // 100ms 预警、240ms 自动中止，绝不卡死 483 秒
+        engine.begin_turn_guard_with_silent(&detail.task.id, &sid, &turn.id, true, None, Some((100, 240)));
+
+        for _ in 0..30 {
+            let d = lock(&store).task_detail(&detail.task.id).unwrap();
+            if d.turns[0].status == TurnStatus::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let after = lock(&store).task_detail(&detail.task.id).unwrap();
+        assert_eq!(after.task.status, TaskStatus::Attention);
+        assert_eq!(after.turns[0].status, TurnStatus::Failed);
+        assert_eq!(after.turns[0].failure_kind.as_deref(), Some("silent_timeout"));
+        assert!(
+            after.items.iter().any(|i| i.kind == ItemKind::Notice && i.payload["reason"] == "silent_warn"),
+            "中止前应先写入无输出预警 Notice"
+        );
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

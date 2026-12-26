@@ -7072,4 +7072,564 @@ mod tests {
             .unwrap();
         assert_eq!(ok_count, 1);
     }
+
+    #[tokio::test]
+    async fn e2e_feishu_capsule_pipeline_covers_html_dedup_attribution_analysis_done_and_cancel_consistency() {
+        use axum::{Router, extract::Path as AxumPath, routing::{get, patch, post, put}};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let created_records = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let updated_records = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sent_replies = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let patched_cards = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let rec_seq = Arc::new(AtomicUsize::new(0));
+        let card_seq = Arc::new(AtomicUsize::new(0));
+        let rejected_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let cr = created_records.clone();
+        let ur = updated_records.clone();
+        let sr = sent_replies.clone();
+        let pc = patched_cards.clone();
+        let rseq = rec_seq.clone();
+        let cseq = card_seq.clone();
+        let rej = rejected_once.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code": 0, "tenant_access_token": "tok_e2e", "expire": 7200})) }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"field_name": "标题", "type": 1},
+                                {"field_name": "描述", "type": 1},
+                                {"field_name": "状态", "type": 3},
+                                {"field_name": "负责人", "type": 11},
+                                {"field_name": "提出人", "type": 1},
+                                {"field_name": "处理说明", "type": 1}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records",
+                post(move |Json(body): Json<Value>| {
+                    let cr = cr.clone();
+                    let rseq = rseq.clone();
+                    let rej = rej.clone();
+                    async move {
+                        // 首次带「状态」单选字段时模拟受限单选 1254064 拒绝，验证自动去状态字段降级重试
+                        if body["fields"].get("状态").is_some() && !rej.swap(true, Ordering::SeqCst) {
+                            return Json(json!({"code": 1254064, "msg": "invalid single select option"}));
+                        }
+                        let idx = rseq.fetch_add(1, Ordering::SeqCst) + 1;
+                        cr.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {"record": {"record_id": format!("rec_e2e_{idx}")}}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records/{rid}",
+                put(move |AxumPath((_app, _tbl, rid)): AxumPath<(String, String, String)>, Json(body): Json<Value>| {
+                    let ur = ur.clone();
+                    async move {
+                        ur.lock().unwrap().push(json!({"record_id": rid, "body": body}));
+                        Json(json!({"code": 0, "data": {"record": {"record_id": rid}}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reactions",
+                post(|| async { Json(json!({"code": 0, "data": {"reaction_id": "rx_e2e"}})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reply",
+                post(move |Json(body): Json<Value>| {
+                    let sr = sr.clone();
+                    let cseq = cseq.clone();
+                    async move {
+                        let idx = cseq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mid = format!("om_e2e_card_{idx}");
+                        let content = body["content"].as_str().unwrap_or("").to_string();
+                        sr.lock().unwrap().push((mid.clone(), content));
+                        Json(json!({"code": 0, "data": {"message_id": mid}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}",
+                patch(move |AxumPath(mid): AxumPath<String>, Json(body): Json<Value>| {
+                    let pc = pc.clone();
+                    async move {
+                        let content = body["content"].as_str().unwrap_or("").to_string();
+                        pc.lock().unwrap().push((mid, content));
+                        Json(json!({"code": 0, "data": {}}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let now = now_ms();
+        let (alice_h, _bob_h) = {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('owner','owner','管理员','h','admin',1,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_alice','alice','爱丽丝','h','member',2,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_bob','bob','小博','h','member',3,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at)
+                 VALUES ('p_pay','pay','支付网关','team','owner',1,1)",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('p_pay','u_alice','developer',1)", []).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('p_pay','u_bob','developer',1)", []).unwrap();
+            db.execute(
+                "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at)
+                 VALUES ('u_alice','ou_alice','爱丽丝',?1,?1),('u_bob','ou_bob','小博',?1,?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO hub_feishu_bindings
+                 (id,project_id,doc_url,doc_type,doc_token,table_id,kind,title,writeback_enabled,poll_enabled,created_by,created_at,updated_at)
+                 VALUES ('b_pay','p_pay','https://acme.feishu.cn/base/AppPay?table=tblPay','bitable','AppPay','tblPay','buglist','支付缺陷表',1,1,'owner',?1,?1)",
+                [now],
+            )
+            .unwrap();
+            let ta = hub.issue_token(&db, "u_alice", None).unwrap();
+            let tb = hub.issue_token(&db, "u_bob", None).unwrap();
+            let mk = |tok: String| {
+                let mut h = HeaderMap::new();
+                h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+                h
+            };
+            (mk(ta), mk(tb))
+        };
+        let api = FeishuBotApi::with_base("cli_e2e", "sec_e2e", Brand::Feishu, format!("http://{addr}"));
+        hub.bot.set_api_for_test(api.clone());
+
+        // ===== 第 1 段：未绑定飞书用户在群内 @机器人 提单（含原始 HTML + 裸 URL）+ 多维表受限单选降级重试 =====
+        let dirty_msg = InboundMessage {
+            event_id: "ev_e2e_1".into(),
+            message_id: "om_e2e_1".into(),
+            parent_id: None,
+            place: ChatPlace { id: "oc_e2e".into(), kind: ChatKind::Group, name: Some("产品研发群".into()) },
+            sender_open_id: "ou_pm_e2e".into(),
+            sender_name: Some("产品小美".into()),
+            sender_type: "user".into(),
+            from_self: false,
+            text: "#pay <p>https://acme.feishu.cn/docx/xyz123</p>\n登录按钮点击无响应".into(),
+            mentions_bot: true,
+            reply_to_bot: false,
+            other_mentions: vec![],
+            create_time_ms: now_ms(),
+        };
+        handle_hub_message(&hub, &api, dirty_msg.clone()).await;
+
+        assert!(rejected_once.load(Ordering::SeqCst), "应触发过一次受限单选降级重试");
+        {
+            let recs = created_records.lock().unwrap();
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0]["fields"]["标题"], "登录按钮点击无响应", "写表标题必须剔除 HTML 与裸 URL");
+            assert_eq!(recs[0]["fields"]["提出人"], "产品小美");
+        }
+        let replies_after_first = sent_replies.lock().unwrap().len();
+        assert_eq!(replies_after_first, 1);
+
+        // ===== 第 2 段：重复提单幂等（2a: 同 message_id 新 event_id 静默跳过；2b: 60s 内同内容新 message_id 轻提示不重复建单） =====
+        let mut redeliver = dirty_msg.clone();
+        redeliver.event_id = "ev_e2e_1_redeliver".into();
+        handle_hub_message(&hub, &api, redeliver).await;
+        assert_eq!(created_records.lock().unwrap().len(), 1, "同 message_id 重投不得重复建表");
+        assert_eq!(sent_replies.lock().unwrap().len(), 1, "同 message_id 重投不得重发卡片");
+
+        let mut quick_dup = dirty_msg.clone();
+        quick_dup.event_id = "ev_e2e_dup_win".into();
+        quick_dup.message_id = "om_e2e_dup_win".into();
+        handle_hub_message(&hub, &api, quick_dup).await;
+        assert_eq!(created_records.lock().unwrap().len(), 1, "60s 窗口内同内容重发不得重复建表");
+        assert_eq!(sent_replies.lock().unwrap().len(), 2, "窗口去重应回复一条轻量去重提示");
+
+        // 检查胶囊池归属与元数据
+        let pool = crate::list_capsules(
+            State(hub.clone()),
+            alice_h.clone(),
+            axum::extract::Query(crate::BoxQuery { b: Some("pool".into()), project_id: Some("p_pay".into()), ..Default::default() }),
+        )
+        .await
+        .unwrap();
+        let caps = pool["capsules"].as_array().unwrap();
+        assert_eq!(caps.len(), 1);
+        let cap1_id = caps[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(caps[0]["title"], "登录按钮点击无响应");
+        assert_eq!(caps[0]["from_user"], "feishu-sync");
+        assert_eq!(caps[0]["from_name"], "产品小美");
+        assert_eq!(caps[0]["source_meta"]["reporter_unbound"], true);
+        assert_eq!(caps[0]["source_meta"]["chat_name"], "产品研发群");
+
+        // ===== 第 3 段：已绑定飞书成员提单应直接归属其 Hub 用户 ID =====
+        let bound_msg = InboundMessage {
+            event_id: "ev_e2e_bound".into(),
+            message_id: "om_e2e_bound".into(),
+            parent_id: None,
+            place: ChatPlace { id: "oc_e2e".into(), kind: ChatKind::Group, name: Some("产品研发群".into()) },
+            sender_open_id: "ou_bob".into(),
+            sender_name: Some("小博".into()),
+            sender_type: "user".into(),
+            from_self: false,
+            text: "#pay 支付重试队列偶发积压".into(),
+            mentions_bot: true,
+            reply_to_bot: false,
+            other_mentions: vec![],
+            create_time_ms: now_ms(),
+        };
+        handle_hub_message(&hub, &api, bound_msg).await;
+        let (cap2_id, cap2_from): (String, String) = hub
+            .db()
+            .query_row("SELECT id, from_user FROM capsules WHERE title='支付重试队列偶发积压'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(cap2_from, "u_bob", "已绑定飞书提单人必须归属真实 Hub 用户");
+
+        // ===== 第 4-7 段：卡片 [认领并分析] → 桌面拉单透传群名与原提单人 → bind-task → 分析回写 → [开始执行] → 完成回写四端一致 =====
+        let (tok_claim1, card1_mid): (String, String) = hub
+            .db()
+            .query_row(
+                "SELECT t.token, c.card_message_id FROM feishu_capsule_card_tokens t
+                 JOIN feishu_capsule_cards c ON c.capsule_id = t.capsule_id
+                 WHERE t.capsule_id=?1 AND t.action_kind='claim_analyze' AND t.consumed_at IS NULL LIMIT 1",
+                [&cap1_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+
+        let claim1_resp = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_e2e_claim1".into(),
+                operator_open_id: "ou_alice".into(),
+                operator_name: Some("爱丽丝".into()),
+                message_id: card1_mid.clone(),
+                place: ChatPlace { id: "oc_e2e".into(), kind: ChatKind::Group, name: Some("产品研发群".into()) },
+                token: tok_claim1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(claim1_resp["toast"]["type"], "success");
+
+        // 桌面端拉取待执行任务：必须携带原提单人「产品小美」（绝非认领人「爱丽丝」）与群聊名称「产品研发群」
+        let pend1 = pending_dispatches(State(hub.clone()), alice_h.clone()).await.unwrap();
+        let dlist1 = pend1["dispatches"].as_array().unwrap();
+        assert_eq!(dlist1.len(), 1);
+        let disp1_id = dlist1[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(dlist1[0]["chat_name"], "产品研发群");
+        assert_eq!(dlist1[0]["reporter_name"], "产品小美");
+        assert_eq!(dlist1[0]["reporter_bound"], false);
+        assert_eq!(dlist1[0]["capsule_id"], cap1_id);
+
+        // 桌面端认领并立刻绑定本地 task_id
+        let _ = claim_dispatch(
+            State(hub.clone()),
+            alice_h.clone(),
+            Path(disp1_id.clone()),
+            Json(ClaimDispatchReq { device: Some("mac-e2e".into()), ..Default::default() }),
+        )
+        .await
+        .unwrap();
+        let _ = bind_dispatch_task(
+            State(hub.clone()),
+            alice_h.clone(),
+            Path(disp1_id.clone()),
+            Json(BindDispatchTaskReq { task_id: "local_task_e2e_1".into(), task_title: Some("登录按钮点击无响应".into()) }),
+        )
+        .await
+        .unwrap();
+
+        // 上报分析结果 -> 进入 S5 awaiting_confirm，旧版池/分析按钮令牌消费
+        let _ = report_result(
+            State(hub.clone()),
+            alice_h.clone(),
+            Path(disp1_id.clone()),
+            Json(DispatchResultReq {
+                status: "analysis_ready".into(),
+                task_id: Some("local_task_e2e_1".into()),
+                task_title: Some("登录按钮点击无响应".into()),
+                project_name: Some("支付网关".into()),
+                branch: Some("fix/login-btn".into()),
+                agent: Some("codex".into()),
+                summary: "根因：点击回调未解除 loading 锁。方案：在 finally 中复位。".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let tok_confirm1: String = hub
+            .db()
+            .query_row("SELECT token_execute FROM feishu_dispatch_actions WHERE dispatch_id=?1", [&disp1_id], |r| r.get(0))
+            .unwrap();
+        let confirm1_resp = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_e2e_confirm1".into(),
+                operator_open_id: "ou_alice".into(),
+                operator_name: Some("爱丽丝".into()),
+                message_id: card1_mid.clone(),
+                place: ChatPlace { id: "oc_e2e".into(), kind: ChatKind::Group, name: Some("产品研发群".into()) },
+                token: tok_confirm1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirm1_resp["toast"]["type"], "success");
+
+        // 桌面端拉取 [开始执行] 产生的 execute 派活并领取执行，完成后上报 completed -> 三端一致为 done / 待验收
+        let pend_exec = pending_dispatches(State(hub.clone()), alice_h.clone()).await.unwrap();
+        let exec_did = pend_exec["dispatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["mode"] == "execute" && d["parent_task_id"] == "local_task_e2e_1")
+            .expect("点击开始执行后桌面端应收到 execute 派活")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = claim_dispatch(
+            State(hub.clone()),
+            alice_h.clone(),
+            Path(exec_did.clone()),
+            Json(ClaimDispatchReq { device: Some("mac-e2e".into()), task_id: Some("local_task_e2e_1".into()), ..Default::default() }),
+        )
+        .await
+        .unwrap();
+        let _ = report_result(
+            State(hub.clone()),
+            alice_h.clone(),
+            Path(exec_did),
+            Json(DispatchResultReq {
+                status: "completed".into(),
+                task_id: Some("local_task_e2e_1".into()),
+                task_title: Some("登录按钮点击无响应".into()),
+                project_name: Some("支付网关".into()),
+                branch: Some("fix/login-btn".into()),
+                agent: Some("codex".into()),
+                summary: "已修复登录按钮 loading 状态未释放问题并补测通过。".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (cap1_status, card1_stage): (String, String) = hub
+            .db()
+            .query_row(
+                "SELECT c.status, fc.card_stage FROM capsules c
+                 JOIN feishu_capsule_cards fc ON fc.capsule_id = c.id
+                 WHERE c.id=?1",
+                [&cap1_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cap1_status, "done", "执行完成后胶囊必须同步变为 done");
+        assert_eq!(card1_stage, "done", "执行完成后卡片阶段必须同步变为 done");
+        let drained_done = crate::feishu_sync::drain_writeback_outbox_once(&hub, &api).await;
+        assert!(drained_done >= 1, "执行完成后 Outbox 应有一条回写任务");
+        assert!(
+            updated_records.lock().unwrap().iter().any(|u| u["record_id"] == "rec_e2e_1" && u["body"]["fields"]["状态"] == "待验收"),
+            "执行完成后应将多维表状态回写为待验收"
+        );
+
+        // ===== 第 8-9 段：第二条任务分析中取消 -> 卡片灰化+消费全部旧令牌+胶囊取消+桌面下发 cancel+多维表回写已取消 =====
+        let (tok_claim2, card2_mid): (String, String) = hub
+            .db()
+            .query_row(
+                "SELECT t.token, c.card_message_id FROM feishu_capsule_card_tokens t
+                 JOIN feishu_capsule_cards c ON c.capsule_id = t.capsule_id
+                 WHERE t.capsule_id=?1 AND t.action_kind='claim_analyze' AND t.consumed_at IS NULL LIMIT 1",
+                [&cap2_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let _ = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_e2e_claim2".into(),
+                operator_open_id: "ou_alice".into(),
+                operator_name: Some("爱丽丝".into()),
+                message_id: card2_mid.clone(),
+                place: ChatPlace { id: "oc_e2e".into(), kind: ChatKind::Group, name: Some("产品研发群".into()) },
+                token: tok_claim2,
+            },
+        )
+        .await
+        .unwrap();
+
+        let pend2 = pending_dispatches(State(hub.clone()), alice_h.clone()).await.unwrap();
+        let disp2_id = pend2["dispatches"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+        let _ = claim_dispatch(
+            State(hub.clone()),
+            alice_h.clone(),
+            Path(disp2_id.clone()),
+            Json(ClaimDispatchReq { device: Some("mac-e2e".into()), ..Default::default() }),
+        )
+        .await
+        .unwrap();
+        let _ = bind_dispatch_task(
+            State(hub.clone()),
+            alice_h.clone(),
+            Path(disp2_id.clone()),
+            Json(BindDispatchTaskReq { task_id: "local_task_e2e_2".into(), task_title: Some("支付重试队列偶发积压".into()) }),
+        )
+        .await
+        .unwrap();
+
+        let tok_cancel2: String = hub
+            .db()
+            .query_row(
+                "SELECT token FROM feishu_capsule_card_tokens
+                 WHERE capsule_id=?1 AND action_kind='cancel_intake' AND consumed_at IS NULL ORDER BY card_revision DESC LIMIT 1",
+                [&cap2_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // 原提单人小博在 S4 阶段点击取消
+        let cancel2_resp = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_e2e_cancel2".into(),
+                operator_open_id: "ou_bob".into(),
+                operator_name: Some("小博".into()),
+                message_id: card2_mid,
+                place: ChatPlace { id: "oc_e2e".into(), kind: ChatKind::Group, name: Some("产品研发群".into()) },
+                token: tok_cancel2,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel2_resp["toast"]["type"], "info");
+        assert_eq!(cancel2_resp["card"]["data"]["header"]["template"], "grey");
+
+        let (cap2_status, card2_stage, cancelled_by, live_tokens, disp2_status): (String, String, Option<String>, i64, String) = {
+            let db = hub.db();
+            let (cs, stage, cby): (String, String, Option<String>) = db
+                .query_row(
+                    "SELECT c.status, fc.card_stage, fc.cancelled_by_name FROM capsules c
+                     JOIN feishu_capsule_cards fc ON fc.capsule_id = c.id WHERE c.id=?1",
+                    [&cap2_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let lt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM feishu_capsule_card_tokens WHERE capsule_id=?1 AND consumed_at IS NULL",
+                    [&cap2_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let ds: String = db
+                .query_row("SELECT status FROM feishu_dispatches WHERE id=?1", [&disp2_id], |r| r.get(0))
+                .unwrap();
+            (cs, stage, cby, lt, ds)
+        };
+        assert_eq!(cap2_status, "cancelled");
+        assert_eq!(card2_stage, "cancelled");
+        assert_eq!(cancelled_by.as_deref(), Some("小博"));
+        assert_eq!(live_tokens, 0, "取消后所有旧版卡片令牌必须全部消费");
+        assert_eq!(disp2_status, "cancelled");
+
+        // 桌面端收到带 task_id 的 cancel 同步指令
+        let pend_cancel = pending_dispatches(State(hub.clone()), alice_h).await.unwrap();
+        let acts = pend_cancel["decided_actions"].as_array().unwrap();
+        assert!(
+            acts.iter().any(|a| a["dispatch_id"] == disp2_id && a["task_id"] == "local_task_e2e_2" && a["decision"] == "cancel"),
+            "取消后桌面端必须收到绑定 task_id 的 cancel 指令: {acts:?}"
+        );
+
+        // 多维表状态回写为已取消（经 Outbox 确定性投递）
+        let drained_cancel = crate::feishu_sync::drain_writeback_outbox_once(&hub, &api).await;
+        assert!(drained_cancel >= 1, "取消后 Outbox 应有一条回写任务");
+        assert!(
+            updated_records.lock().unwrap().iter().any(|u| u["record_id"] == "rec_e2e_2" && u["body"]["fields"]["状态"] == "已取消"),
+            "取消后应将多维表状态回写为已取消"
+        );
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn schema_v9_existing_db_still_backfills_chat_name_and_cancelled_by_name_idempotently() {
+        let dir = std::env::temp_dir().join(format!("dp-hub-v9-backfill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("hub.db");
+        {
+            // 模拟已升级到 v0.2.73/74 的数据库：PRAGMA user_version 已为 9，但 feishu_capsule_cards 尚无 chat_name/cancelled_by_name 两列
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE feishu_capsule_cards (
+                    capsule_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    chat_type TEXT NOT NULL DEFAULT 'group',
+                    card_message_id TEXT NOT NULL,
+                    source_message_id TEXT NOT NULL DEFAULT '',
+                    card_stage TEXT NOT NULL DEFAULT 'pool',
+                    card_revision INTEGER NOT NULL DEFAULT 1,
+                    reporter_open_id TEXT NOT NULL DEFAULT '',
+                    reporter_name TEXT NOT NULL DEFAULT '',
+                    intended_assignee_open_id TEXT,
+                    intended_assignee_name TEXT,
+                    active_dispatch_id TEXT,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+        // 首次以新版 Hub::open 打开已 v9 库：绝不因 user_version == 9 而跳过幂等补列
+        let hub = Hub::open(&db_path).unwrap();
+        {
+            let db = hub.db();
+            let mut st = db.prepare("PRAGMA table_info(feishu_capsule_cards)").unwrap();
+            let cols: Vec<String> = st
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert!(cols.iter().any(|c| c == "chat_name"), "Schema 已 v9 时必须补齐 chat_name 列: {cols:?}");
+            assert!(cols.iter().any(|c| c == "cancelled_by_name"), "Schema 已 v9 时必须补齐 cancelled_by_name 列: {cols:?}");
+            // 写入一条历史脏标题以验证重启清洗幂等
+            db.execute("INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES ('u_v9','v9','测试员','h','admin',1)", []).unwrap();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,title,body,status,created_at,updated_at)
+                 VALUES ('cap_dirty_v9',1,'u_v9','[团队飞书] <p>https://acme.feishu.cn/docx/xyz</p>\n结账失败','','pool',1,1)",
+                [],
+            )
+            .unwrap();
+        }
+        drop(hub);
+
+        // 二次打开仍为 v9：幂等补列不报错，且历史脏标题被自动清洗
+        let hub2 = Hub::open(&db_path).unwrap();
+        {
+            let db = hub2.db();
+            let title: String = db
+                .query_row("SELECT title FROM capsules WHERE id='cap_dirty_v9'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(title, "结账失败");
+        }
+        drop(hub2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
