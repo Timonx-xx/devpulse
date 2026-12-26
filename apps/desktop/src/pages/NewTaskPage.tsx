@@ -17,7 +17,7 @@ import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentMark } from "../components/AgentMark";
-import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
+import { AgentPicker, invalidateModelsCache, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
 import { buildPilotFunnel, humanizePilotError, probeHint, type PilotActionKind, type PilotStage } from "../pilot";
 import { projectOptions, validProjectId } from "../projects";
@@ -666,6 +666,7 @@ export function NewTaskPage({
     envCheckCache = null;
     probeCache = null;
     delete agentProbeCache[agentId];
+    invalidateModelsCache(agentId);
     setManualRechecking(true);
     setAgentsScanning(true);
     try {

@@ -358,12 +358,22 @@ export const actions = {
     }));
   },
   patchDiscoveredAgentConfig(cfg: AgentConfig, nextAgents?: AgentConfig[]) {
+    const driverLabel = (d: AgentConfig["driver"]) =>
+      d === "codex_app_server"
+        ? "原生 Codex App-Server"
+        : d === "claude_stream"
+          ? "原生 Claude Stream"
+          : d === "grok_stream"
+            ? "原生 Grok Stream"
+            : "ACP 统一驱动";
     set((s) => ({
       discoveredAgents: s.discoveredAgents.map((a) =>
         a.id === cfg.id
           ? {
               ...a,
               name: cfg.name,
+              driver: cfg.driver,
+              driver_label: driverLabel(cfg.driver),
               command: cfg.command,
               args: cfg.args,
               default_model: cfg.default_model,

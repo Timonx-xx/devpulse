@@ -24,6 +24,8 @@ fn allowed(id: &str, action: Action, os: &str) -> Option<&'static str> {
         Action::Install => match id {
             "codex" | "gemini" | "copilot" | "cline" | "kilo" | "amp" | "qwen" | "kimi"
             | "auggie" | "codebuddy" | "aider" => Some(spec.install_hint),
+            "claude" if os == "windows" => Some("npm i -g @anthropic-ai/claude-code"),
+            "opencode" if os == "windows" => Some("npm i -g opencode-ai"),
             "grok" if os == "macos" => Some("brew install grok"),
             "claude" | "opencode" | "cursor" | "goose" | "kiro" | "droid" if os == "macos" => {
                 Some(spec.install_hint)
@@ -74,7 +76,11 @@ fn terminal(line: &str) -> Result<(), String> {
         std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let line = line.replacen("npm i -g ", "npm.cmd i -g ", 1);
     let script = format!(
-        r#"{line}
+        r#"$u = [Environment]::GetEnvironmentVariable('Path','User')
+$m = [Environment]::GetEnvironmentVariable('Path','Machine')
+$npmDir = Join-Path $env:APPDATA 'npm'
+$env:Path = (@($u, $m, $npmDir, $env:Path) | Where-Object {{ -not [string]::IsNullOrWhiteSpace($_) }}) -join ';'
+{line}
 if (-not $? -or ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0)) {{ Read-Host 'Command failed. Press Enter to close'; exit 1 }}"#
     );
     let mut process = std::process::Command::new(exe);
@@ -127,6 +133,8 @@ mod tests {
                 }
             }
         }
+        assert_eq!(allowed("claude", Action::Install, "windows"), Some("npm i -g @anthropic-ai/claude-code"));
+        assert_eq!(allowed("opencode", Action::Install, "windows"), Some("npm i -g opencode-ai"));
         assert!(allowed("aider", Action::Login, "macos").is_none());
         assert!(allowed("antigravity", Action::Install, "macos").is_none());
         assert!(allowed("codebuddy", Action::Login, "linux").is_none());

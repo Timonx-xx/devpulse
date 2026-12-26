@@ -661,6 +661,7 @@ function EditAgentInline({
   onSaved: (cfg: AgentConfig, nextAgents: AgentConfig[]) => Promise<void>;
 }) {
   const [name, setName] = useState(item.name);
+  const [driver, setDriver] = useState<AgentDriver>(item.driver);
   const [command, setCommand] = useState(item.command ?? "");
   const [argsText, setArgsText] = useState(item.args.join(" "));
   const [defaultModel, setDefaultModel] = useState<string | null>(item.default_model);
@@ -679,7 +680,7 @@ function EditAgentInline({
         vendor: item.vendor,
         builtin: item.builtin,
         enabled: item.enabled,
-        driver: item.driver,
+        driver,
         explorer_tier: explorerTier,
         command: command.trim() || null,
         args: argsText
@@ -710,6 +711,23 @@ function EditAgentInline({
           <span>显示名称</span>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
         </label>
+        <div className="field">
+          <span>驱动协议（原生 / ACP）</span>
+          <Select
+            label="驱动协议"
+            block
+            value={driver}
+            onChange={(v) => {
+              const next = v as AgentDriver;
+              setDriver(next);
+              if (next === "acp" && !argsText.trim()) setArgsText("acp");
+              if (next !== "acp" && (argsText.trim() === "acp" || argsText.trim() === "--acp")) setArgsText("");
+            }}
+            options={DRIVER_OPTIONS}
+          />
+        </div>
+      </div>
+      <div className="agent-edit-grid">
         <label className="field">
           <span>命令路径（留空自动查找）</span>
           <input
@@ -719,17 +737,17 @@ function EditAgentInline({
             placeholder={item.binary_path ?? "例如 /opt/homebrew/bin/agy"}
           />
         </label>
-      </div>
-      <div className="agent-edit-grid">
         <label className="field">
           <span>启动参数（空格分隔）</span>
           <input
             className="input"
             value={argsText}
             onChange={(e) => setArgsText(e.target.value)}
-            placeholder={item.driver === "acp" ? "例如 acp 或 --acp" : "可选附加参数"}
+            placeholder={driver === "acp" ? "例如 acp 或 --acp" : "可选附加参数"}
           />
         </label>
+      </div>
+      <div className="agent-edit-grid">
         <div className="field">
           <span>默认模型与推理强度</span>
           <ModelPicker

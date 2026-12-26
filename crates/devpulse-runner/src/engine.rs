@@ -452,7 +452,10 @@ struct AcpSessionHandle {
     session_id: String,
     acp_session_id: String,
     client: Arc<acp::AcpClient>,
-    uses_config_options: bool,
+    model_switch: acp::AcpModelSwitchMethod,
+    mode_config_id: Option<String>,
+    available_modes: Vec<String>,
+    current_mode: Mutex<Option<String>>,
     instructions_sent: AtomicBool,
     kb_mcp_url: Option<String>,
     grafana_fp: Option<String>,
@@ -465,6 +468,29 @@ struct AcpSessionHandle {
     disabled_native_mcps: Vec<String>,
     model: Mutex<Option<String>>,
     active_turn: Mutex<Option<AcpActiveTurn>>,
+}
+
+/// 按 ACP 服务端实际宣称的可用 mode 列表与当前阶段/权限档位挑选最匹配的模式值。
+fn pick_acp_mode(available: &[String], read_only: bool, mode: RuntimeMode) -> Option<String> {
+    if available.is_empty() {
+        return None;
+    }
+    let find = |candidates: &[&str]| -> Option<String> {
+        for want in candidates {
+            if let Some(hit) = available.iter().find(|a| a.eq_ignore_ascii_case(want)) {
+                return Some(hit.clone());
+            }
+        }
+        None
+    };
+    if read_only {
+        return find(&["plan", "read-only", "readonly", "ask"]);
+    }
+    match mode {
+        RuntimeMode::Supervised => find(&["default", "ask", "build"]),
+        RuntimeMode::Auto => find(&["accept-edits", "auto", "build", "default"]),
+        RuntimeMode::FullAccess => find(&["auto", "build", "bypassPermissions", "accept-edits", "default"]),
+    }
 }
 
 struct QaThread {
@@ -2990,7 +3016,8 @@ impl Engine {
         if let Some(ref m) = desired_model {
             let current = lock(&handle.model).clone();
             if current.as_deref() != Some(m.as_str()) {
-                let res = if handle.uses_config_options {
+                let primary_is_config = handle.model_switch == acp::AcpModelSwitchMethod::SetConfigOption;
+                let primary_res = if primary_is_config {
                     handle
                         .client
                         .request_timeout(
@@ -3009,8 +3036,52 @@ impl Engine {
                         )
                         .await
                 };
-                if res.is_ok() {
+                let ok = if primary_res.is_ok() {
+                    true
+                } else if primary_is_config {
+                    handle
+                        .client
+                        .request_timeout(
+                            "session/set_model",
+                            json!({"sessionId": handle.acp_session_id, "modelId": m}),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                        .is_ok()
+                } else {
+                    handle
+                        .client
+                        .request_timeout(
+                            "session/set_config_option",
+                            json!({"sessionId": handle.acp_session_id, "configId": "model", "value": m}),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                        .is_ok()
+                };
+                if ok {
                     *lock(&handle.model) = Some(m.clone());
+                }
+            }
+        }
+
+        // 若 ACP 服务端宣称支持 mode 配置（如 OpenCode build/plan、Antigravity default/accept-edits/auto/plan），按当前阶段热切
+        if let Some(ref mode_cfg_id) = handle.mode_config_id {
+            let runtime_mode = self.settings().mode;
+            if let Some(target_mode) = pick_acp_mode(&handle.available_modes, read_only, runtime_mode) {
+                let cur_mode = lock(&handle.current_mode).clone();
+                if cur_mode.as_deref() != Some(target_mode.as_str()) {
+                    let res = handle
+                        .client
+                        .request_timeout(
+                            "session/set_config_option",
+                            json!({"sessionId": handle.acp_session_id, "configId": mode_cfg_id, "value": target_mode}),
+                            Duration::from_secs(10),
+                        )
+                        .await;
+                    if res.is_ok() {
+                        *lock(&handle.current_mode) = Some(target_mode);
+                    }
                 }
             }
         }
@@ -3565,28 +3636,13 @@ impl Engine {
             }
         };
 
-        let uses_config_options = sess_resp
-            .get("configOptions")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().any(|o| {
-                    o.get("category").and_then(Value::as_str) == Some("model")
-                        || o.get("id").and_then(Value::as_str) == Some("model")
-                })
-            });
-        let initial_model = sess_resp
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                sess_resp.get("configOptions").and_then(Value::as_array).and_then(|arr| {
-                    arr.iter().find_map(|o| {
-                        let is_m = o.get("category").and_then(Value::as_str) == Some("model")
-                            || o.get("id").and_then(Value::as_str) == Some("model");
-                        if is_m { o.get("currentValue").and_then(Value::as_str).map(str::to_string) } else { None }
-                    })
-                })
-            });
+        let supports_images = client
+            .init
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let caps = acp::parse_session_capabilities(&sess_resp, supports_images);
+        let initial_model = caps.current_model;
 
         if session.engine_thread_id.as_deref() != Some(&acp_sid) {
             let s = lock(&self.store).set_session_thread(&session.id, &acp_sid)?;
@@ -3599,7 +3655,10 @@ impl Engine {
             session_id: session.id.clone(),
             acp_session_id: acp_sid,
             client: client.clone(),
-            uses_config_options,
+            model_switch: caps.model_switch,
+            mode_config_id: caps.mode_config_id,
+            available_modes: caps.available_modes,
+            current_mode: Mutex::new(caps.current_mode),
             instructions_sent: AtomicBool::new(was_resumed),
             kb_mcp_url: kb_url,
             grafana_fp: desired_grafana_fp,
@@ -4876,7 +4935,12 @@ impl Engine {
                 .await
                 .map_err(EngineError::Invalid)?
         };
-        lock(&self.models).insert(key, list.clone());
+        // 仅缓存非空模型列表，避免未登录或冷启动超时导致的空结果被长期死缓存
+        if !list.is_empty() {
+            lock(&self.models).insert(key, list.clone());
+        } else {
+            lock(&self.models).remove(&key);
+        }
         Ok(list)
     }
 
@@ -9967,5 +10031,20 @@ for raw in sys.stdin:
         assert!(after.turns[0].ended_at.is_some());
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_acp_mode_maps_opencode_and_antigravity_modes() {
+        let opencode = vec!["build".to_string(), "plan".to_string()];
+        assert_eq!(pick_acp_mode(&opencode, true, RuntimeMode::FullAccess).as_deref(), Some("plan"));
+        assert_eq!(pick_acp_mode(&opencode, false, RuntimeMode::Auto).as_deref(), Some("build"));
+
+        let agy = vec!["default".to_string(), "accept-edits".to_string(), "auto".to_string(), "plan".to_string()];
+        assert_eq!(pick_acp_mode(&agy, true, RuntimeMode::FullAccess).as_deref(), Some("plan"));
+        assert_eq!(pick_acp_mode(&agy, false, RuntimeMode::Supervised).as_deref(), Some("default"));
+        assert_eq!(pick_acp_mode(&agy, false, RuntimeMode::Auto).as_deref(), Some("accept-edits"));
+        assert_eq!(pick_acp_mode(&agy, false, RuntimeMode::FullAccess).as_deref(), Some("auto"));
+
+        assert_eq!(pick_acp_mode(&[], true, RuntimeMode::Auto), None);
     }
 }

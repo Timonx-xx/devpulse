@@ -213,3 +213,46 @@ test("折叠时就显示冲突计数，点击徽标直达冲突分区，并能�
     vi.restoreAllMocks();
   }
 });
+
+test("Agent 配置面板支持原生与 ACP 双驱动协议切换", async () => {
+  const agent: AgentDiscovery = {
+    id: "antigravity",
+    name: "Antigravity",
+    vendor: "Google",
+    driver: "acp",
+    driver_label: "ACP 统一驱动",
+    builtin: true,
+    enabled: true,
+    found: true,
+    binary_path: "/opt/homebrew/bin/agy",
+    command: null,
+    args: ["acp"],
+    version: "1.6.4",
+    install_hint: "安装 agy",
+    login_hint: "agy login",
+    default_model: null,
+    default_effort: null,
+    custom_models: [],
+  };
+  vi.spyOn(api, "agentsScan").mockResolvedValue([agent]);
+  vi.spyOn(api, "agentsList").mockResolvedValue([]);
+  vi.spyOn(api, "agentsCheckVersions").mockResolvedValue([]);
+  vi.spyOn(api, "agentProfileInspect").mockResolvedValue(mockProfile("antigravity"));
+  vi.spyOn(api, "agentExtensionOverridesGet").mockResolvedValue({ global: {}, projects: {} });
+  vi.spyOn(api, "agentModels").mockResolvedValue([]);
+
+  const el = document.createElement("div");
+  document.body.append(el);
+  const root = createRoot(el);
+  try {
+    await act(async () => root.render(<AgentsSection s={{} as EngineSettings} save={vi.fn()} />));
+    await act(async () => el.querySelector<HTMLButtonElement>(".agent-summary")!.click());
+    const cfgBtn = [...el.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "配置")!;
+    await act(async () => cfgBtn.click());
+    expect(el.textContent).toContain("驱动协议（原生 / ACP）");
+  } finally {
+    await act(async () => root.unmount());
+    el.remove();
+    vi.restoreAllMocks();
+  }
+});
