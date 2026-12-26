@@ -1313,6 +1313,10 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
             (list, total)
         }
     };
+    let mut v = v;
+    for item in &mut v {
+        attach_capsule_permissions(&db, &u, item);
+    }
     let has_more = offset + (v.len() as i64) < total;
     Ok(Json(json!({
         "capsules": v,
@@ -1559,7 +1563,8 @@ async fn get_capsule(
 ) -> ApiResult {
     let u = hub.auth(&headers)?;
     let db = hub.db();
-    let c = load_capsule_opts(&db, &id, &u, q.include_legacy.unwrap_or(false))?;
+    let mut c = load_capsule_opts(&db, &id, &u, q.include_legacy.unwrap_or(false))?;
+    attach_capsule_permissions(&db, &u, &mut c);
     let mut st = db.prepare(
         "SELECT e.id,
                 COALESCE(NULLIF(e.actor_name, ''), CASE WHEN e.user_id='feishu-sync' THEN '飞书源同步' ELSE COALESCE(u.display_name,'已注销成员') END),
@@ -1669,6 +1674,15 @@ async fn release_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
         let is_holder = to_user.as_deref() == Some(u.id.as_str());
         let can_manage = projects::can_manage_project(&tx, &u, pid)?;
         if !is_holder && !can_manage {
+            let _ = audit::log(
+                &tx,
+                &u,
+                "capsule.release_denied",
+                ("capsule", &id),
+                Some(pid),
+                json!({ "no": cap_no, "status": status, "via": "api", "actor_role": u.role }),
+            );
+            tx.commit()?;
             return Err(ApiError(
                 StatusCode::FORBIDDEN,
                 "仅当前认领/接收人、项目维护者或团队管理员可释放回待认领池".into(),
@@ -1746,6 +1760,14 @@ async fn release_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
 
         let card_rev_opt = advance_feishu_capsule_card_in_tx(&tx, &id, "pool", now)?;
         let enqueued_wb = feishu_sync::enqueue_writeback_in_tx(&tx, &id, "release", json!({}))?;
+        let _ = audit::log(
+            &tx,
+            &u,
+            "capsule.release",
+            ("capsule", &id),
+            Some(pid),
+            json!({ "no": cap_no, "prev_status": status, "via": "api" }),
+        );
         let c = tx.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
         tx.commit()?;
         (u.id, pid.clone(), cap_no, c, user_notes, card_rev_opt, enqueued_wb)
@@ -1872,6 +1894,15 @@ async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
                 })
         };
         if !is_admin && !is_initiator {
+            let _ = audit::log(
+                &tx,
+                &u,
+                "capsule.delete_denied",
+                ("capsule", &id),
+                project_id.as_deref(),
+                json!({ "no": no, "status": status, "via": "api", "actor_role": u.role }),
+            );
+            tx.commit()?;
             return Err(ApiError(StatusCode::FORBIDDEN, "仅发起者或团队管理员可删除待认领任务".into()));
         }
         if status != "pool" || to_user.is_some() {
@@ -1929,6 +1960,14 @@ async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
             }
             (false, None, false)
         };
+        let _ = audit::log(
+            &tx,
+            &u,
+            "capsule.delete",
+            ("capsule", &id),
+            project_id.as_deref(),
+            json!({ "no": no, "soft_cancelled": soft, "via": "api" }),
+        );
         tx.commit()?;
         (u.id, project_id, no, soft, card_rev, enqueued)
     };
@@ -1945,6 +1984,362 @@ async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
     Ok(Json(json!({ "ok": true, "deleted_id": id, "no": cap_no, "soft_cancelled": soft_cancelled })))
 }
 
+/// 判断当前用户是否为胶囊提单人（含直接发起 `from_user` 或已绑定飞书 `open_id` 匹配原飞书提单人）。
+fn is_capsule_reporter_in_db(
+    db: &Connection,
+    user_id: &str,
+    capsule_id: &str,
+    from_user: &str,
+    source_meta_json: Option<&str>,
+    reporter_open_id: Option<&str>,
+) -> bool {
+    if from_user == user_id {
+        return true;
+    }
+    let my_open_id: Option<String> = db
+        .query_row(
+            "SELECT open_id FROM feishu_member_bindings WHERE user_id=?1",
+            [user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(my_oid) = my_open_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if reporter_open_id.map(str::trim) == Some(my_oid) {
+        return true;
+    }
+    if source_meta_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|v| {
+            v.get("reporter_open_id").and_then(Value::as_str) == Some(my_oid)
+                || v.get("sender_open_id").and_then(Value::as_str) == Some(my_oid)
+        })
+    {
+        return true;
+    }
+    let card_rep: Option<String> = db
+        .query_row(
+            "SELECT reporter_open_id FROM feishu_capsule_cards WHERE capsule_id=?1",
+            [capsule_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    card_rep.as_deref().map(str::trim) == Some(my_oid)
+}
+
+/// 严格校验取消/停止胶囊权限：
+/// - 已认领/待接收胶囊（`open` / `accepted`）：仅认领人（`to_user`）、提单人或团队管理员（`role == "admin"`）允许；
+/// - 待认领池胶囊（`pool`）：仅提单人或团队管理员允许；
+/// 普通项目成员与项目维护者（非管理员、非认领人、非提单人）一律拒绝。
+fn evaluate_capsule_cancel_permission(
+    db: &Connection,
+    user: &User,
+    capsule_id: &str,
+    from_user: &str,
+    to_user: Option<&str>,
+    status: &str,
+    source_meta_json: Option<&str>,
+    reporter_open_id: Option<&str>,
+) -> (bool, &'static str) {
+    let is_claimer = to_user == Some(user.id.as_str());
+    let is_reporter = is_capsule_reporter_in_db(db, &user.id, capsule_id, from_user, source_meta_json, reporter_open_id);
+    let is_admin = user.role == "admin";
+    let allowed = if status == "pool" {
+        is_reporter || is_admin
+    } else {
+        is_claimer || is_reporter || is_admin
+    };
+    let role_label = if is_claimer {
+        "认领人"
+    } else if is_reporter {
+        "提单人"
+    } else if is_admin {
+        "管理员"
+    } else {
+        "无权成员"
+    };
+    (allowed, role_label)
+}
+
+fn attach_capsule_permissions(db: &Connection, user: &User, cap: &mut Value) {
+    let Some(obj) = cap.as_object_mut() else {
+        return;
+    };
+    let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    let from_user = obj.get("from_user").and_then(Value::as_str).unwrap_or("");
+    let to_user = obj.get("to_user").and_then(Value::as_str);
+    let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+    let active = matches!(status, "pool" | "open" | "accepted");
+    let can_cancel = if !active || id.is_empty() {
+        false
+    } else {
+        let meta_row: Option<(Option<String>, Option<String>)> = db
+            .query_row(
+                "SELECT source_meta_json, reporter_open_id FROM capsules WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (sm, rep_oid) = meta_row.unwrap_or((None, None));
+        evaluate_capsule_cancel_permission(
+            db,
+            user,
+            id,
+            from_user,
+            to_user,
+            status,
+            sm.as_deref(),
+            rep_oid.as_deref(),
+        )
+        .0
+    };
+    obj.insert("can_cancel".into(), json!(can_cancel));
+}
+
+#[derive(Deserialize, Default)]
+struct CancelCapsuleReq {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// 取消/停止协作胶囊（含已认领胶囊）：严格仅限认领人、提单人或管理员，越权尝试拒绝（403）并强制写入审计日志。
+async fn cancel_capsule(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    req: Option<Json<CancelCapsuleReq>>,
+) -> ApiResult {
+    let reason = req
+        .and_then(|Json(r)| r.reason)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    cancel_capsule_inner(&hub, &headers, &id, reason, "api").await
+}
+
+async fn cancel_capsule_inner(
+    hub: &Hub,
+    headers: &HeaderMap,
+    id: &str,
+    reason: Option<String>,
+    via: &str,
+) -> ApiResult {
+    let (actor_id, project_id, cap_no, capsule, user_notes, card_rev_opt, enqueued_wb) = {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let u = hub.auth_db(&tx, headers)?;
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            i64,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+        )> = tx
+            .query_row(
+                "SELECT no, from_user, to_user, status, project_id, title, source_meta_json, reporter_open_id
+                 FROM capsules WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((cap_no, from_user, to_user, status, project_id, cap_title, source_meta_json, reporter_open_id)) = row else {
+            return Err(ApiError(StatusCode::NOT_FOUND, "胶囊不存在".into()));
+        };
+
+        let (allowed, role_label) = evaluate_capsule_cancel_permission(
+            &tx,
+            &u,
+            id,
+            &from_user,
+            to_user.as_deref(),
+            &status,
+            source_meta_json.as_deref(),
+            reporter_open_id.as_deref(),
+        );
+        if !allowed {
+            let _ = audit::log(
+                &tx,
+                &u,
+                "capsule.cancel_denied",
+                ("capsule", id),
+                project_id.as_deref(),
+                json!({
+                    "no": cap_no,
+                    "status": status,
+                    "via": via,
+                    "actor_role": u.role,
+                    "reason": "仅认领人、提单人或管理员可取消/停止",
+                }),
+            );
+            tx.commit()?;
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "仅认领人、提单人或管理员可取消/停止该胶囊".into(),
+            ));
+        }
+
+        if !matches!(status.as_str(), "pool" | "open" | "accepted") {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "该胶囊已结束，不可取消或停止".into(),
+            ));
+        }
+
+        let now = now_ms();
+        let changed = tx.execute(
+            "UPDATE capsules SET status='cancelled', updated_at=?1 WHERE id=?2 AND status IN ('pool','open','accepted')",
+            params![now, id],
+        )?;
+        if changed == 0 {
+            return Err(ApiError(StatusCode::CONFLICT, "胶囊状态已变更，请刷新后重试".into()));
+        }
+        tx.execute(
+            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at)
+             VALUES (?1,?2,?3,'status','cancelled',?4,?5)",
+            params![new_id(), id, u.id, u.display_name, now],
+        )?;
+        let comment_text = match reason.as_deref() {
+            Some(r) => format!("已由{role_label}取消/停止：{r}"),
+            None => format!("已由{role_label}取消/停止该胶囊"),
+        };
+        tx.execute(
+            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at)
+             VALUES (?1,?2,?3,'comment',?4,?5,?6)",
+            params![new_id(), id, u.id, comment_text, u.display_name, now],
+        )?;
+
+        // 同步中止关联的未决飞书分析/执行派活，向执行人桌面端下发 cancel 决定
+        let mut user_notes: Vec<(String, i64)> = Vec::new();
+        let active_disps: Vec<(String, String, Option<String>, String, Option<String>)> = {
+            let mut st = tx.prepare(
+                "SELECT id, target_user_id, task_id, status, reply_card_id
+                 FROM feishu_dispatches
+                 WHERE capsule_id=?1 AND status IN ('queued','running','awaiting_confirm')",
+            )?;
+            st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .filter_map(Result::ok)
+                .collect()
+        };
+        for (did, tuid, tid, st_name, card_mid) in active_disps {
+            tx.execute(
+                "UPDATE feishu_dispatches SET status='cancelled', updated_at=?1 WHERE id=?2",
+                params![now, did],
+            )?;
+            tx.execute("DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1", [&did])?;
+            let updated_acts = tx.execute(
+                "UPDATE feishu_dispatch_actions SET decision='cancel', decided_at=?1 WHERE dispatch_id=?2 AND decision IS NULL",
+                params![now, did],
+            )?;
+            if updated_acts == 0 && st_name == "running" {
+                let et = format!("hexec_{}", uuid::Uuid::new_v4().simple());
+                let ct = format!("hcan_{}", uuid::Uuid::new_v4().simple());
+                tx.execute(
+                    "INSERT INTO feishu_dispatch_actions
+                     (token_execute, token_cancel, dispatch_id, task_id, target_user_id, authorized_open_id,
+                      task_title, summary, card_message_id, decision, decided_at, created_at)
+                     VALUES (?1,?2,?3,?4,?5,'',?6,'',?7,'cancel',?8,?8)",
+                    params![et, ct, did, tid, tuid, cap_title, card_mid.unwrap_or_default(), now],
+                )?;
+            }
+            if let Some(seq) = push_event(
+                &tx,
+                &tuid,
+                &u.id,
+                "feishu_approval_decision",
+                &did,
+                &format!("#H-{cap_no} 已取消/停止"),
+                &cap_title,
+            )? {
+                user_notes.push((tuid, seq));
+            }
+        }
+
+        // 通知胶囊收发另一方状态变更
+        for target in [to_user.as_deref(), Some(from_user.as_str())].into_iter().flatten() {
+            if target != u.id
+                && let Some(seq) = push_event(
+                    &tx,
+                    target,
+                    &u.id,
+                    "capsule_status",
+                    id,
+                    &format!("#H-{cap_no} 已取消/停止"),
+                    &format!("{}：{}", u.display_name, cap_title),
+                )?
+            {
+                user_notes.push((target.to_string(), seq));
+            }
+        }
+
+        let _ = attachment_store::cleanup_capsule_attachments(&tx, hub.objects_dir.as_deref(), id);
+        let card_rev_opt = advance_feishu_capsule_card_in_tx(&tx, id, "cancelled", now)?;
+        let enqueued_wb = feishu_sync::enqueue_writeback_in_tx(
+            &tx,
+            id,
+            "cancel",
+            json!({ "actor_name": u.display_name }),
+        )?;
+        let mut audit_detail = json!({
+            "no": cap_no,
+            "prev_status": status,
+            "via": via,
+            "role_label": role_label,
+        });
+        if let Some(ref r) = reason {
+            audit_detail["reason"] = json!(r);
+        }
+        let _ = audit::log(
+            &tx,
+            &u,
+            "capsule.cancel",
+            ("capsule", id),
+            project_id.as_deref(),
+            audit_detail,
+        );
+
+        let mut c = tx.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [id], capsule_row)?;
+        attach_capsule_permissions(&tx, &u, &mut c);
+        tx.commit()?;
+        (u.id, project_id, cap_no, c, user_notes, card_rev_opt, enqueued_wb)
+    };
+
+    for (uid, seq) in user_notes {
+        hub.stream.notify_user_event(&uid, seq);
+    }
+    if let Some(pid) = project_id {
+        hub.stream
+            .notify_capsule_project(&pid, Some(format!("#H-{cap_no}")), now_ms(), &actor_id);
+    }
+    if enqueued_wb {
+        hub.notify_writeback();
+    }
+    if let Some(rev) = card_rev_opt {
+        feishu_bot::spawn_sync_capsule_card_update(hub.clone(), id.to_string(), rev);
+    }
+    Ok(Json(json!({ "ok": true, "capsule": capsule, "writeback_queued": enqueued_wb })))
+}
+
 #[derive(Deserialize)]
 struct StatusReq {
     status: String,
@@ -1954,6 +2349,9 @@ struct StatusReq {
 
 async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<StatusReq>) -> ApiResult {
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if req.status == "cancelled" {
+        return cancel_capsule_inner(&hub, &headers, &id, note, "status_api").await;
+    }
     let (actor_id, actor_name, other, seq, project_id, cap_no, source_meta, card_rev_opt) = {
         let mut conn = hub.db();
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2505,6 +2903,7 @@ fn app(hub: Hub) -> Router {
         )
         .route("/api/capsules/{id}/claim", post(claim_capsule))
         .route("/api/capsules/{id}/release", post(release_capsule))
+        .route("/api/capsules/{id}/cancel", post(cancel_capsule))
         .route("/api/capsules/{id}/distill", post(kb::distill_capsule))
         .route("/api/capsules/{id}/status", post(capsule_status))
         .route("/api/capsules/{id}/comments", post(capsule_comment))
@@ -5159,6 +5558,135 @@ mod tests {
         let kb_list = kb_only["activity"].as_array().unwrap();
         assert_eq!(kb_list.len(), 2);
         assert!(kb_list.iter().all(|x| x["kind"] == "kb"));
+    }
+
+    #[tokio::test]
+    async fn claimed_capsule_cancel_enforces_claimer_reporter_admin_only_and_audits() {
+        let h = hub();
+        let auth = |tok: &str| {
+            let mut hm = HeaderMap::new();
+            hm.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            hm
+        };
+        let (admin, reporter, claimer, maintainer, outsider) = {
+            let db = h.db();
+            db.execute("INSERT INTO users VALUES ('u_admin','admin','管理员','h','admin',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_rep','rep','提单人','h','member',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_clm','clm','认领人','h','member',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_mnt','mnt','项目维护者','h','member',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_out','out','无关成员','h','member',0,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,name,slug,visibility,created_by,created_at,updated_at)
+                 VALUES ('p1','主项目','main-app','team','u_admin',100,100)",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('p1','u_mnt','maintainer',100)", []).unwrap();
+            db.execute(
+                "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at)
+                 VALUES ('u_rep','ou_rep_1','提单人飞书',100,100)",
+                [],
+            )
+            .unwrap();
+            (
+                auth(&h.issue_token(&db, "u_admin", None).unwrap()),
+                auth(&h.issue_token(&db, "u_rep", None).unwrap()),
+                auth(&h.issue_token(&db, "u_clm", None).unwrap()),
+                auth(&h.issue_token(&db, "u_mnt", None).unwrap()),
+                auth(&h.issue_token(&db, "u_out", None).unwrap()),
+            )
+        };
+
+        // 1. 提单人发起池胶囊，认领人认领为 accepted
+        let created = create_capsule(
+            State(h.clone()),
+            reporter.clone(),
+            Json(serde_json::from_value(json!({"project_id": "p1", "title": "已认领敏感胶囊 1"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let cap1 = created["capsule"]["id"].as_str().unwrap().to_string();
+        let _ = claim_capsule(State(h.clone()), claimer.clone(), Path(cap1.clone())).await.unwrap();
+
+        // get_capsule 返回 can_cancel=true 给认领人与提单人
+        let det_clm = get_capsule(State(h.clone()), claimer.clone(), Path(cap1.clone()), Query(CapsuleDetailQuery::default())).await.unwrap();
+        assert_eq!(det_clm["capsule"]["can_cancel"], true);
+        let det_rep = get_capsule(State(h.clone()), reporter.clone(), Path(cap1.clone()), Query(CapsuleDetailQuery::default())).await.unwrap();
+        assert_eq!(det_rep["capsule"]["can_cancel"], true);
+
+        // 无关成员尝试取消 -> 403 且写入 capsule.cancel_denied 审计日志
+        let err_out = cancel_capsule(State(h.clone()), outsider.clone(), Path(cap1.clone()), None).await.unwrap_err();
+        assert_eq!(err_out.0, StatusCode::FORBIDDEN);
+
+        // 普通项目维护者（非管理员、非认领人、非提单人）尝试取消 -> 403 且写入 capsule.cancel_denied 审计日志
+        let err_mnt = cancel_capsule(State(h.clone()), maintainer.clone(), Path(cap1.clone()), None).await.unwrap_err();
+        assert_eq!(err_mnt.0, StatusCode::FORBIDDEN);
+
+        // 尝试借道 /status 传 status="cancelled" 绕过 -> 同样 403 且记入审计
+        let err_bypass = capsule_status(
+            State(h.clone()),
+            maintainer.clone(),
+            Path(cap1.clone()),
+            Json(StatusReq { status: "cancelled".into(), note: None }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_bypass.0, StatusCode::FORBIDDEN);
+
+        let denied_cnt: i64 = h
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_logs WHERE action='capsule.cancel_denied' AND target_id=?1",
+                [&cap1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(denied_cnt, 3);
+
+        // 认领人取消 -> 200 OK，状态变 cancelled，审计记录 role_label="认领人"
+        let ok_clm = cancel_capsule(
+            State(h.clone()),
+            claimer.clone(),
+            Path(cap1.clone()),
+            Some(Json(CancelCapsuleReq { reason: Some("方案变更".into()) })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_clm["capsule"]["status"], "cancelled");
+        assert_eq!(ok_clm["capsule"]["can_cancel"], false);
+
+        // 2. 飞书源提单（from_user='feishu-sync', reporter_open_id='ou_rep_1'）被认领后，已绑定飞书的原提单人可取消
+        let cap2 = new_id();
+        {
+            let db = h.db();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,source_meta_json,reporter_open_id,claimed_at,created_at,updated_at)
+                 VALUES (?1,902,'feishu-sync','u_clm','飞书提单被认领','','p1','accepted','feishu_record',?2,'ou_rep_1',200,100,200)",
+                params![&cap2, json!({"reporter_open_id": "ou_rep_1"}).to_string()],
+            )
+            .unwrap();
+        }
+        let ok_rep = cancel_capsule(State(h.clone()), reporter.clone(), Path(cap2.clone()), None).await.unwrap();
+        assert_eq!(ok_rep["capsule"]["status"], "cancelled");
+
+        // 3. 团队管理员可取消他人已认领胶囊并写入审计
+        let c3 = create_capsule(
+            State(h.clone()),
+            reporter.clone(),
+            Json(serde_json::from_value(json!({"project_id": "p1", "title": "已认领敏感胶囊 3"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let cap3 = c3["capsule"]["id"].as_str().unwrap().to_string();
+        let _ = claim_capsule(State(h.clone()), claimer.clone(), Path(cap3.clone())).await.unwrap();
+        let ok_adm = cancel_capsule(State(h.clone()), admin.clone(), Path(cap3.clone()), None).await.unwrap();
+        assert_eq!(ok_adm["capsule"]["status"], "cancelled");
+
+        let ok_cnt: i64 = h
+            .db()
+            .query_row("SELECT COUNT(*) FROM audit_logs WHERE action='capsule.cancel'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok_cnt, 3);
     }
 }
 

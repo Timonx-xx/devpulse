@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::feishu::{AAD_APP_SECRET, load_stored_config, upsert_member_binding_in_tx};
-use crate::{ApiError, ApiResult, Hub, bad, push_event, require_admin};
+use crate::{ApiError, ApiResult, Hub, User, bad, push_event, require_admin};
 
 const MAX_EVENT_AGE_MS: i64 = 24 * 3600 * 1000;
 const PAIR_FAIL_WINDOW_MS: i64 = 10 * 60_000;
@@ -3320,9 +3320,14 @@ async fn handle_capsule_card_action(
         }
 
         let op_oid = action.operator_open_id.trim();
-        let is_reporter = !op_oid.is_empty() && reporter_oid == op_oid;
+        let cap_from_user: String = tx
+            .query_row("SELECT from_user FROM capsules WHERE id=?1", [&capsule_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let is_reporter_oid = !op_oid.is_empty() && reporter_oid == op_oid;
         let is_intended = !op_oid.is_empty() && intended_oid.as_deref() == Some(op_oid);
-        let fallback_rep = is_reporter.then_some(reporter_name.as_str());
+        let fallback_rep = is_reporter_oid.then_some(reporter_name.as_str());
         let fallback_int = is_intended.then(|| intended_name.as_deref()).flatten();
         let operator = resolve_card_operator_local(
             &tx,
@@ -3332,6 +3337,10 @@ async fn handle_capsule_card_action(
             fallback_int,
         );
         let bound_user = operator.bound_user();
+        let is_reporter = is_reporter_oid
+            || bound_user
+                .as_ref()
+                .is_some_and(|u| !cap_from_user.is_empty() && u.id == cap_from_user);
         let can_access_proj = bound_user
             .as_ref()
             .is_some_and(|u| crate::projects::can_access_project(&tx, &u.id, &project_id).unwrap_or(false));
@@ -3342,6 +3351,16 @@ async fn handle_capsule_card_action(
         let is_current_claimer = bound_user
             .as_ref()
             .is_some_and(|u| to_user.as_deref() == Some(u.id.as_str()));
+        let audit_actor = bound_user.clone().unwrap_or_else(|| User {
+            id: if op_oid.is_empty() {
+                "feishu:unknown".into()
+            } else {
+                format!("feishu:{op_oid}")
+            },
+            username: String::new(),
+            display_name: operator.display_name().to_string(),
+            role: "member".into(),
+        });
 
         let now = now_ms();
         let place = ChatPlace {
@@ -3769,19 +3788,45 @@ async fn handle_capsule_card_action(
                 ("info", "已退回待认领池".into(), card)
             }
             "cancel_intake" => {
+                let is_admin = operator.is_team_admin();
                 let allowed = match card_stage.as_str() {
-                    "pool" => is_reporter || is_admin_or_maintainer,
-                    "directed_open" => is_reporter || is_intended || is_admin_or_maintainer,
-                    _ => is_reporter || is_current_claimer || is_admin_or_maintainer,
+                    "pool" => is_reporter || is_admin,
+                    "directed_open" => is_reporter || is_intended || is_admin,
+                    // 已认领阶段严格仅限认领人、提单人或管理员，禁止普通项目维护者或无关成员越权取消/停止
+                    _ => is_reporter || is_current_claimer || is_admin,
                 };
                 if !allowed {
+                    let _ = crate::audit::log(
+                        &tx,
+                        &audit_actor,
+                        "capsule.cancel_denied",
+                        ("capsule", &capsule_id),
+                        (!project_id.is_empty()).then_some(project_id.as_str()),
+                        json!({
+                            "no": cap_no,
+                            "stage": card_stage,
+                            "via": "feishu_card",
+                            "operator_open_id": op_oid,
+                            "reason": "仅认领人、提单人或管理员可取消/停止",
+                        }),
+                    );
+                    tx.commit().map_err(|e| e.to_string())?;
                     let msg = if card_stage == "pool" {
-                        "仅提单发起人或项目管理员可取消此提单"
+                        "仅提单人或管理员可取消此提单"
                     } else {
-                        "仅提单发起人、执行成员或管理员可停止/取消"
+                        "仅认领人、提单人或管理员可取消/停止该胶囊"
                     };
                     return Ok(ActionOutcome::Reject("warning", msg.into()));
                 }
+                let role_label = if is_current_claimer {
+                    "认领人"
+                } else if is_reporter {
+                    "提单人"
+                } else if is_admin {
+                    "管理员"
+                } else {
+                    "被指派人"
+                };
                 consume_current_rev(&tx)?;
                 cancel_active_dispatch_in_tx(&tx, &mut user_events)?;
                 if let Some((_, notes)) = sync_capsule_cancelled_in_tx(
@@ -3796,6 +3841,19 @@ async fn handle_capsule_card_action(
                 {
                     user_events.extend(notes);
                 }
+                let _ = crate::audit::log(
+                    &tx,
+                    &audit_actor,
+                    "capsule.cancel",
+                    ("capsule", &capsule_id),
+                    (!project_id.is_empty()).then_some(project_id.as_str()),
+                    json!({
+                        "no": cap_no,
+                        "stage": card_stage,
+                        "via": "feishu_card",
+                        "role_label": role_label,
+                    }),
+                );
                 let card = cancelled_capsule_card(
                     cap_no,
                     &project_name,
@@ -3958,7 +4016,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
 
     // 双轨身份解析：先解 CardOperator（已绑成员 vs 未绑飞书提单人），再按动作验权，绝不前置一刀切误拦未绑定提单人！
     let op_oid = action.operator_open_id.trim();
-    let (operator, linked_cap_id, cap_reporter_oid, target_display_name) = {
+    let (operator, linked_cap_id, cap_reporter_oid, cap_meta, target_display_name) = {
         let db = hub.db();
         let linked_cid = dispatch_capsule_id.clone().or_else(|| {
             resolve_linked_capsule_id(&db, dispatch_project_id.as_deref(), &[&task_title, &dispatch_prompt])
@@ -3966,6 +4024,16 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         let cap_rep_oid = linked_cid
             .as_deref()
             .and_then(|cid| lookup_capsule_reporter_open_id(&db, cid));
+        let cap_meta: Option<(i64, String, Option<String>)> = linked_cid.as_deref().and_then(|cid| {
+            db.query_row(
+                "SELECT no, from_user, to_user FROM capsules WHERE id=?1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
         let cap_rep_name: Option<String> = linked_cid.as_deref().and_then(|cid| {
             db.query_row(
                 "SELECT COALESCE(NULLIF(fc.reporter_name,''), c.reporter_name)
@@ -3993,13 +4061,24 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
             is_rep_match.then(|| cap_rep_name.as_deref()).flatten(),
             None,
         );
-        (op, linked_cid, cap_rep_oid, target_name)
+        (op, linked_cid, cap_rep_oid, cap_meta, target_name)
     };
 
     let bound_user = operator.bound_user();
     let is_target = bound_user
         .as_ref()
         .is_some_and(|u| u.id == target_uid && !authorized_open_id.is_empty() && authorized_open_id == op_oid);
+    let audit_actor = bound_user.clone().unwrap_or_else(|| User {
+        id: if op_oid.is_empty() {
+            "feishu:unknown".into()
+        } else {
+            format!("feishu:{op_oid}")
+        },
+        username: String::new(),
+        display_name: operator.display_name().to_string(),
+        role: "member".into(),
+    });
+    let mut cancel_role_label = "认领人";
 
     if is_execute {
         if !is_target {
@@ -4011,25 +4090,51 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         }
     } else {
         let is_team_admin = operator.is_team_admin();
-        let is_proj_maintainer = match (bound_user.as_ref(), dispatch_project_id.as_deref()) {
-            (Some(u), Some(pid)) if !pid.is_empty() => {
-                let db = hub.db();
-                crate::projects::can_manage_project(&db, u, pid).unwrap_or(false)
-            }
-            _ => false,
-        };
-        let is_reporter_or_sender = !op_oid.is_empty()
+        let is_claimer = is_target
+            || bound_user.as_ref().is_some_and(|u| {
+                u.id == target_uid || cap_meta.as_ref().and_then(|m| m.2.as_deref()) == Some(u.id.as_str())
+            });
+        let is_reporter_or_sender = (!op_oid.is_empty()
             && (sender_open_id.as_deref() == Some(op_oid)
                 || dispatch_reporter_open_id.as_deref() == Some(op_oid)
                 || action_reporter_open_id.as_deref() == Some(op_oid)
-                || cap_reporter_oid.as_deref() == Some(op_oid));
-        if !is_target && !is_reporter_or_sender && !is_team_admin && !is_proj_maintainer {
+                || cap_reporter_oid.as_deref() == Some(op_oid)))
+            || bound_user
+                .as_ref()
+                .is_some_and(|u| cap_meta.as_ref().map(|m| m.1.as_str()) == Some(u.id.as_str()));
+        if !is_claimer && !is_reporter_or_sender && !is_team_admin {
+            let db = hub.db();
+            let target = match linked_cap_id.as_deref() {
+                Some(cid) => ("capsule", cid),
+                None => ("feishu_dispatch", dispatch_id.as_str()),
+            };
+            let _ = crate::audit::log(
+                &db,
+                &audit_actor,
+                "capsule.cancel_denied",
+                target,
+                dispatch_project_id.as_deref().filter(|s| !s.is_empty()),
+                json!({
+                    "no": cap_meta.as_ref().map(|m| m.0),
+                    "via": "feishu_confirm_card",
+                    "dispatch_id": dispatch_id,
+                    "operator_open_id": op_oid,
+                    "reason": "仅认领人、提单人或管理员可取消/停止",
+                }),
+            );
             return Some(card_callback_response(
                 "warning",
-                "仅任务发起人、执行成员或管理员可停止/取消",
+                "仅认领人、提单人或管理员可取消/停止该胶囊",
                 None,
             ));
         }
+        cancel_role_label = if is_claimer {
+            "认领人"
+        } else if is_reporter_or_sender {
+            "提单人"
+        } else {
+            "管理员"
+        };
     }
 
     let now = now_ms();
@@ -4079,6 +4184,23 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                 } else {
                     None
                 };
+                let audit_target = match linked_cap_id.as_deref() {
+                    Some(cid) => ("capsule", cid),
+                    None => ("feishu_dispatch", dispatch_id.as_str()),
+                };
+                let _ = crate::audit::log(
+                    &tx,
+                    &audit_actor,
+                    "capsule.cancel",
+                    audit_target,
+                    dispatch_project_id.as_deref().filter(|s| !s.is_empty()),
+                    json!({
+                        "no": cap_meta.as_ref().map(|m| m.0),
+                        "via": "feishu_confirm_card",
+                        "dispatch_id": dispatch_id,
+                        "role_label": cancel_role_label,
+                    }),
+                );
                 tx.commit()?;
                 Ok((changed, seq, cap_sync))
             })();
@@ -5210,7 +5332,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(deny["toast"]["type"], "warning");
-        assert!(deny["toast"]["content"].as_str().unwrap().contains("仅任务发起人"));
+        assert!(deny["toast"]["content"].as_str().unwrap().contains("仅认领人、提单人或管理员"));
+        let carol_denied: i64 = hub
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_logs WHERE action='capsule.cancel_denied'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(carol_denied, 1);
 
         // 2. 订阅 SSE 流确认胶囊状态同步广播
         let mut sse_rx = hub.stream.subscribe();
@@ -6545,5 +6676,97 @@ mod tests {
         assert_ne!(st_resp["status"]["state"], json!("disconnected"));
 
         hub.bot.shutdown();
+    }
+
+    #[tokio::test]
+    async fn feishu_card_claimed_cancel_blocks_non_admin_maintainer_and_audits() {
+        let hub = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        let now = now_ms();
+        {
+            let db = hub.db();
+            db.execute("INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES ('u_adm','adm','管理员','h','admin',1)", []).unwrap();
+            db.execute("INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES ('u_clm','clm','认领人','h','member',1)", []).unwrap();
+            db.execute("INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES ('u_mnt','mnt','项目维护者','h','member',1)", []).unwrap();
+            db.execute("INSERT INTO hub_projects(id,name,slug,visibility,created_by,created_at,updated_at) VALUES ('p_sec','安全项目','sec','team','u_adm',1,1)", []).unwrap();
+            db.execute("INSERT INTO hub_project_members VALUES ('p_sec','u_mnt','maintainer',1)", []).unwrap();
+            db.execute("INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('u_adm','ou_adm','管理员',1,1)", []).unwrap();
+            db.execute("INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('u_clm','ou_clm','认领人',1,1)", []).unwrap();
+            db.execute("INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at) VALUES ('u_mnt','ou_mnt','项目维护者',1,1)", []).unwrap();
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,reporter_open_id,claimed_at,created_at,updated_at)
+                 VALUES ('cap_sec','701','feishu-sync','u_clm','已认领卡片安全测试','','p_sec','accepted','feishu_bot','ou_rep',?1,?1,?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_capsule_cards
+                 (capsule_id,project_id,chat_id,chat_type,source_message_id,card_message_id,reporter_open_id,reporter_name,card_stage,card_revision,updated_at)
+                 VALUES ('cap_sec','p_sec','oc_sec','group','om_src','om_card','ou_rep','提单人','claimed_idle',2,?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_capsule_card_tokens(token,capsule_id,action_kind,card_revision,created_at)
+                 VALUES ('hca_cancel_sec','cap_sec','cancel_intake',2,?1)",
+                [now],
+            )
+            .unwrap();
+        }
+
+        let api = FeishuBotApi::with_base("cli_sec", "sec_sec", Brand::Feishu, "http://127.0.0.1:9");
+        let place = ChatPlace { id: "oc_sec".into(), kind: ChatKind::Group, name: None };
+
+        // 1. 普通项目维护者（非管理员/认领人/提单人）点击已认领卡片 [取消] -> 拒绝并写审计日志
+        let deny = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_sec_deny".into(),
+                operator_open_id: "ou_mnt".into(),
+                operator_name: Some("项目维护者".into()),
+                message_id: "om_card".into(),
+                place: place.clone(),
+                token: "hca_cancel_sec".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(deny["toast"]["type"], "warning");
+        assert!(deny["toast"]["content"].as_str().unwrap().contains("仅认领人、提单人或管理员"));
+        let denied_count: i64 = hub
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_logs WHERE action='capsule.cancel_denied' AND target_id='cap_sec'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(denied_count, 1);
+
+        // 2. 团队管理员点击 -> 成功取消并写 capsule.cancel 审计日志
+        let ok = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_sec_ok".into(),
+                operator_open_id: "ou_adm".into(),
+                operator_name: Some("管理员".into()),
+                message_id: "om_card".into(),
+                place,
+                token: "hca_cancel_sec".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["toast"]["type"], "info");
+        let ok_count: i64 = hub
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_logs WHERE action='capsule.cancel' AND target_id='cap_sec'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ok_count, 1);
     }
 }
