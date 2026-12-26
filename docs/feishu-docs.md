@@ -49,6 +49,9 @@ Hub 团队版飞书派活与协作接口一览：
 | `GET /api/feishu/bot/status` | 登录成员 | 查看中心长连接状态、手动权限 JSON 与最近派活记录 |
 | `POST /api/feishu/bot/register/begin` / `poll` / `cancel` | 仅管理员 | 扫码一步创建团队自建应用并加密落库、热启中心长连接 |
 | `POST /api/feishu/bot/reconnect` | 仅管理员 | 手动触发中心长连接重连 |
+| `POST /api/feishu/bot/diagnostics` | 登录成员 | 5 步流水线自动体检：探测应用凭证、机器人版本发布、可用范围与已入群、以及 `hub_feishu_bindings` 表格/文档协作者权限 |
+| `POST /api/feishu/bot/verify/send` | 已绑飞书成员 | 向本人已绑定的飞书账号私聊发送带 5 分钟短令牌确认按钮的双向验证测试卡片 |
+| `GET /api/feishu/bot/verify/status` | 登录成员 | 查询双向验证卡片发送与飞书点击回执状态 |
 | `POST /api/capsules/{id}/release` | 认领人/维护者/管理员 | 桌面端将已认领/待接收任务释放回待认领池，同时中止在途分析、反向更新飞书群卡片并入队多维表释放回写 |
 | `GET /api/feishu/dispatches/pending` | 登录成员 | 成员桌面端拉取待领取的飞书派活、已决审批与取消指令 |
 | `POST /api/feishu/dispatches/{id}/claim` | 登录成员 | 原子领取派活任务（防多设备双跑）并更新进展卡片 |
