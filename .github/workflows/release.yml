@@ -234,7 +234,7 @@ jobs:
           cat "$TMPDATA/health.json"
           echo ""
           jq -es --arg sha "$COMMIT" \
-            'length == 1 and .[0].ok == true and .[0].service == "devpulse-hub" and .[0].commit == $sha and .[0].initialized == false' \
+            'length == 1 and .[0].ok == true and .[0].service == "devpulse-hub" and .[0].commit == $sha and .[0].initialized == false and .[0].setup_token_required == false' \
             "$TMPDATA/health.json"
           "$BIN" --listen "127.0.0.1:${PORT}" --healthcheck
           kill -TERM "$HUB_PID"

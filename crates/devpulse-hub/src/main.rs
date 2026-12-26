@@ -550,13 +550,23 @@ fn build_commit() -> Option<&'static str> {
     option_env!("DEVPULSE_BUILD_COMMIT").map(str::trim).filter(|s| !s.is_empty())
 }
 
-async fn health(State(hub): State<Hub>) -> ApiResult {
+fn configured_setup_token() -> Option<String> {
+    std::env::var("DEVPULSE_HUB_SETUP_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn setup_token_required_from(expected: Option<&str>) -> bool {
+    expected.is_some_and(|s| !s.is_empty())
+}
+
+fn health_payload(hub: &Hub, configured_token: Option<&str>) -> Result<Value, ApiError> {
     let db = hub.db();
     let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
     let mig = migration::load_state(&db);
-    Ok(Json(json!({
+    Ok(json!({
         "ok": true,
         "service": "devpulse-hub",
         "protocol_min": devpulse_core::protocol::MIN,
@@ -570,8 +580,14 @@ async fn health(State(hub): State<Hub>) -> ApiResult {
         "team_id": team_id,
         "team_name": team_name,
         "migration_status": mig.status,
-        "migrated_to": mig.target_hub_url
-    })))
+        "migrated_to": mig.target_hub_url,
+        "setup_token_required": setup_token_required_from(configured_token)
+    }))
+}
+
+async fn health(State(hub): State<Hub>) -> ApiResult {
+    let token = configured_setup_token();
+    Ok(Json(health_payload(&hub, token.as_deref())?))
 }
 
 fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
@@ -579,14 +595,24 @@ fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
     expected.filter(|s| !s.is_empty()).is_none_or(|secret| bool::from(secret.as_bytes().ct_eq(supplied.as_bytes())))
 }
 
+fn check_setup_token(expected: Option<&str>, supplied: &str) -> Result<(), ApiError> {
+    if valid_setup_token(expected, supplied) {
+        return Ok(());
+    }
+    let msg = if supplied.trim().is_empty() {
+        "服务器已设置初始化口令，请填写初始化口令后再试"
+    } else {
+        "初始化口令无效或不正确，请向部署服务器的运维人员确认 DEVPULSE_HUB_SETUP_TOKEN"
+    };
+    Err(ApiError(StatusCode::FORBIDDEN, msg.into()))
+}
+
 async fn setup(State(hub): State<Hub>, Json(req): Json<SetupReq>) -> ApiResult {
     let users: i64 = hub.db().query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     if users > 0 {
         return Err(ApiError(StatusCode::FORBIDDEN, "团队中心已初始化，请登录或使用邀请码加入".into()));
     }
-    if !valid_setup_token(std::env::var("DEVPULSE_HUB_SETUP_TOKEN").ok().as_deref(), &req.setup_token) {
-        return Err(ApiError(StatusCode::FORBIDDEN, "初始化口令无效".into()));
-    }
+    check_setup_token(configured_setup_token().as_deref(), &req.setup_token)?;
     tokio::task::spawn_blocking(move || create_user(&hub, &req, true)).await.map_err(|_| bad("初始化失败"))?
 }
 
@@ -2639,7 +2665,27 @@ mod tests {
         assert!(valid_setup_token(None, ""));
         assert!(!valid_setup_token(Some("required"), ""));
         assert!(valid_setup_token(Some("required"), "required"));
+        assert!(!setup_token_required_from(None));
+        assert!(!setup_token_required_from(Some("")));
+        assert!(setup_token_required_from(Some("required")));
+
+        assert!(check_setup_token(None, "").is_ok());
+        let missing_err = check_setup_token(Some("required"), "   ").unwrap_err();
+        assert_eq!(missing_err.0, StatusCode::FORBIDDEN);
+        assert!(missing_err.1.contains("请填写初始化口令"));
+        let wrong_err = check_setup_token(Some("required"), "wrong").unwrap_err();
+        assert_eq!(wrong_err.0, StatusCode::FORBIDDEN);
+        assert!(wrong_err.1.contains("初始化口令无效或不正确"));
+
         let h = hub();
+        let health_no_tok = health_payload(&h, None).unwrap();
+        assert_eq!(health_no_tok["initialized"], json!(false));
+        assert_eq!(health_no_tok["setup_token_required"], json!(false));
+        let health_empty_tok = health_payload(&h, Some("")).unwrap();
+        assert_eq!(health_empty_tok["setup_token_required"], json!(false));
+        let health_with_tok = health_payload(&h, Some("secret-24-chars")).unwrap();
+        assert_eq!(health_with_tok["setup_token_required"], json!(true));
+
         let db = h.db();
         for ts in [0, now_ms()] {
             db.execute("INSERT INTO events(user_id,actor_id,kind,title,body,created_at) VALUES('a','b','k','t','b',?1)", [ts])
