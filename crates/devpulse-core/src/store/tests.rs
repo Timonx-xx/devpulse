@@ -788,3 +788,49 @@ fn onboarding_mark_survives_restart_and_backfills_existing_users() {
     assert!(old.onboarding_done().unwrap());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn legacy_feishu_task_titles_are_cleaned_and_source_backfilled_on_open() {
+    let dir = std::env::temp_dir().join(format!("dp-feishu-backfill-{}", crate::ids::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("legacy.db");
+    let (dirty_id, clean_id) = {
+        let mut s = Store::open(&db).unwrap();
+        let p = s.add_project("devpulse", "/tmp/dp-backfill", None).unwrap();
+        let dirty = s
+            .create_task(&NewTask {
+                title: Some("[团队飞书] <p>https://acme.feishu.cn/docx/abc</p>".into()),
+                project_id: Some(p.project.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let sid = dirty.sessions[0].id.clone();
+        let _ = s
+            .start_turn(
+                &sid,
+                TurnIntent::Start,
+                "[团队飞书群「支付研发群」· 来自 产品小美]\n<p>https://acme.feishu.cn/docx/abc</p>\n订单提交偶发 502",
+            )
+            .unwrap();
+        let clean = s
+            .create_task(&NewTask {
+                title: Some("https://example.com 手动任务标题不清洗".into()),
+                project_id: Some(p.project.id),
+                ..Default::default()
+            })
+            .unwrap();
+        // 模拟老版本数据库尚未执行过回填标记
+        s.meta_set("feishu_title_backfill_v1", None).unwrap();
+        (dirty.task.id, clean.task.id)
+    };
+    let s = Store::open(&db).unwrap();
+    let d1 = s.task_detail(&dirty_id).unwrap();
+    assert_eq!(d1.task.title, "订单提交偶发 502");
+    assert_eq!(d1.source, Some(TaskSource::feishu(Some("产品小美"), Some("支付研发群"))));
+    let d2 = s.task_detail(&clean_id).unwrap();
+    assert_eq!(d2.task.title, "https://example.com 手动任务标题不清洗");
+    assert_eq!(d2.source, None);
+    assert_eq!(s.meta_get("feishu_title_backfill_v1").unwrap().as_deref(), Some("1"));
+    drop(s);
+    std::fs::remove_dir_all(&dir).ok();
+}

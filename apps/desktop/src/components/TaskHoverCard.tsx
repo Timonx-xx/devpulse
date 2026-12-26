@@ -157,13 +157,23 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
   const settled = tone === "mute" && committed;
   const summary = (tone === "bad" && brief?.failure_message) || (settled ? null : progress && plainText(progress)) || absent;
   const changed = local && !!glance && (glance.files > 0 || glance.additions + glance.deletions > 0);
+  const origin = sourceOf(task, brief?.source);
+  const isFeishu = origin?.kind === "feishu";
+  const feishuGroup = origin?.group || (origin?.name ? "飞书单聊" : "飞书来源");
   return createPortal(
     <div ref={ref} id={HOVER_CARD_ID} role="tooltip" className="thc glass" style={pos ?? { left: 0, top: 0, visibility: "hidden" }}>
       <div className="thc-h">
         <AgentMark engine={brief?.engine} />
         <div className="thc-ht">
+          {isFeishu && (
+            <div className="thc-feishu">
+              <SourceMark source={origin} />
+              <span className="thc-feishu-group">{feishuGroup}</span>
+              {origin.name && <><span className="thc-feishu-sep" aria-hidden="true">·</span><span className="thc-feishu-reporter">{origin.name}</span></>}
+            </div>
+          )}
           <div className="thc-t">{task.title}</div>
-          <div className="thc-place"><SourceMark source={sourceOf(task, brief?.source)} /><ProjectDot id={task.project_id} /><span>{project} · {machine} · {timeAgo(task.last_activity_at)}</span></div>
+          <div className="thc-place">{!isFeishu && <SourceMark source={origin} />}<ProjectDot id={task.project_id} /><span>{project} · {machine} · {timeAgo(task.last_activity_at)}</span></div>
         </div>
       </div>
       <div className={"thc-box " + (settled ? "ok" : tone)}>

@@ -94,6 +94,7 @@ impl Store {
             }
         };
         converge_after_restart(&mut conn, &device_id)?;
+        backfill_legacy_feishu_task_titles(&mut conn, &device_id)?;
         Ok(Self { conn, device_id, local_space_id })
     }
 
@@ -1732,6 +1733,94 @@ fn rebase_path(raw: &str, old_dir: &Path, new_dir: &Path) -> Option<String> {
         return Some(new_dir.join(rest).to_string_lossy().into_owned());
     }
     None
+}
+
+fn backfill_legacy_feishu_task_titles(conn: &mut Connection, device_id: &str) -> Result<()> {
+    const BACKFILL_KEY: &str = "feishu_title_backfill_v1";
+    let done: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key=?1", [BACKFILL_KEY], |r| r.get(0))
+        .optional()?;
+    if done.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    let now = now_ms();
+    let tasks: Vec<(String, String, bool, i64)> = {
+        let mut st = tx.prepare("SELECT id, title, scratch, rev FROM tasks WHERE deleted_at IS NULL")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<_, _>>()?
+    };
+    for (id, title, scratch, rev) in tasks {
+        let src_key = format!("task_source:{id}");
+        let existing_source: Option<TaskSource> = tx
+            .query_row("SELECT value FROM meta WHERE key=?1", [&src_key], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let first_prompt: Option<String> = tx
+            .query_row(
+                "SELECT t.prompt FROM turns t JOIN sessions s ON s.id=t.session_id
+                 WHERE s.task_id=?1 ORDER BY s.created_at ASC, t.ordinal ASC LIMIT 1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let prompt_src = first_prompt
+            .as_deref()
+            .and_then(crate::feishu::parse_legacy_feishu_prompt_source);
+        let trimmed = title.trim();
+        let has_feishu_prefix = trimmed.starts_with("[团队飞书]")
+            || trimmed.starts_with("[飞书]")
+            || trimmed.starts_with("[飞书提单]")
+            || trimmed.starts_with("[飞书评论]")
+            || trimmed.starts_with("[飞书@提及]")
+            || trimmed.starts_with("【飞书提单】")
+            || trimmed.starts_with("[团队飞书群")
+            || trimmed.starts_with("[飞书群")
+            || trimmed == "飞书派活任务";
+        let is_feishu = existing_source.as_ref().is_some_and(|s| s.kind == "feishu")
+            || has_feishu_prefix
+            || prompt_src.is_some();
+        if !is_feishu {
+            continue;
+        }
+        let mut next_source = match existing_source.as_ref() {
+            Some(s) if s.kind == "feishu" => s.clone(),
+            _ => TaskSource::feishu(None, None),
+        };
+        if let Some((pname, pgroup)) = prompt_src {
+            if next_source.name.as_deref().map(str::trim).unwrap_or("").is_empty() && pname.is_some() {
+                next_source.name = pname;
+            }
+            if next_source.group.as_deref().map(str::trim).unwrap_or("").is_empty() && pgroup.is_some() {
+                next_source.group = pgroup;
+            }
+        }
+        if existing_source.as_ref() != Some(&next_source) {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![src_key, serde_json::to_string(&next_source)?],
+            )?;
+        }
+        if crate::feishu::title_needs_feishu_cleanup(&title) {
+            let cleaned = crate::feishu::clean_legacy_feishu_task_title(&title, first_prompt.as_deref(), 48);
+            if !cleaned.trim().is_empty() && cleaned != title {
+                let next_rev = rev + 1;
+                tx.execute(
+                    "UPDATE tasks SET title=?1, updated_at=?2, rev=?3 WHERE id=?4",
+                    params![cleaned, now, next_rev, id],
+                )?;
+                if !scratch {
+                    log_change(&tx, "task", &id, "upsert", next_rev, device_id)?;
+                }
+            }
+        }
+    }
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES (?1,'1') ON CONFLICT(key) DO UPDATE SET value='1'",
+        [BACKFILL_KEY],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]

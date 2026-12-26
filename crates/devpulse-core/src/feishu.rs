@@ -666,4 +666,232 @@ mod tests {
         assert!(prompt.contains("docs/feishu/buglist-app1.md"));
         assert!(prompt.contains("Storage quota error"));
     }
+
+    #[test]
+    fn cleans_legacy_feishu_titles_and_extracts_prompt_source() {
+        let src = parse_legacy_feishu_prompt_source("[团队飞书群「支付研发群」· 来自 产品小美]\n<p>https://acme.feishu.cn/docx/abc</p>\n登录超时");
+        assert_eq!(src, Some((Some("产品小美".into()), Some("支付研发群".into()))));
+        assert_eq!(
+            clean_legacy_feishu_task_title(
+                "[团队飞书] <p>https://acme.feishu.cn/docx/abc</p>",
+                Some("[团队飞书群「支付研发群」· 来自 产品小美]\n<p>https://acme.feishu.cn/docx/abc</p>\n订单页点击无响应"),
+                48
+            ),
+            "订单页点击无响应"
+        );
+        assert_eq!(
+            clean_legacy_feishu_task_title("[团队飞书] <p>https://acme.feishu.cn/base/B1</p>", None, 48),
+            "飞书多维表链接"
+        );
+        assert_eq!(
+            clean_legacy_feishu_task_title("[飞书] #H-12 <p>https://x.com/1</p> 修复白屏", None, 48),
+            "#H-12 修复白屏"
+        );
+    }
+}
+
+/// 判断任务标题是否包含需清洗的飞书旧前缀或原始 HTML 标签（用于历史任务标题清洗回填）。
+pub fn title_needs_feishu_cleanup(title: &str) -> bool {
+    let t = title.trim();
+    if t.starts_with("[团队飞书]")
+        || t.starts_with("[飞书]")
+        || t.starts_with("[飞书提单]")
+        || t.starts_with("[飞书评论]")
+        || t.starts_with("[飞书@提及]")
+        || t.starts_with("【飞书提单】")
+        || t.starts_with("[团队飞书群")
+        || t.starts_with("[飞书群")
+    {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    ["<p>", "<p ", "</p>", "<br", "<div", "<a ", "</a>", "<span", "&nbsp;", "&amp;"]
+        .iter()
+        .any(|pat| low.contains(pat))
+        || t.starts_with("http://")
+        || t.starts_with("https://")
+}
+
+/// 从旧版飞书派活首轮 prompt 头部解析 `(提单人, 群聊名)`，用于给无 `task_source` 的历史任务补写来源元数据。
+pub fn parse_legacy_feishu_prompt_source(prompt: &str) -> Option<(Option<String>, Option<String>)> {
+    let first = prompt.lines().next()?.trim();
+    let inner = first.strip_prefix('[')?.strip_suffix(']')?;
+    if !inner.contains("飞书") {
+        return None;
+    }
+    let group = if let Some(start) = inner.find('「')
+        && let Some(end) = inner[start + '「'.len_utf8()..].find('」')
+    {
+        let g = inner[start + '「'.len_utf8()..start + '「'.len_utf8() + end].trim();
+        (!g.is_empty() && g != "飞书群").then(|| g.to_string())
+    } else {
+        None
+    };
+    let name = inner
+        .split("来自 ")
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(*s, "飞书成员" | "飞书提单人" | "飞书用户"))
+        .map(str::to_string);
+    Some((name, group))
+}
+
+fn strip_html_tags_basic(raw: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#).unwrap()
+    });
+    static BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)<\s*(?:br\s*/?|/\s*(?:p|div|li|tr|h[1-6]|blockquote))\s*>"#).unwrap()
+    });
+    static TAG_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?is)</?[a-z][a-z0-9:-]*(?:\s[^<>]*)?/?>"#).unwrap());
+
+    let with_links = ANCHOR_RE.replace_all(raw, |caps: &regex::Captures| {
+        let href = caps[1].trim();
+        let inner = TAG_RE.replace_all(&caps[2], "");
+        let inner = inner.trim();
+        if inner.is_empty() || inner == href {
+            href.to_string()
+        } else {
+            format!("{inner} ({href})")
+        }
+    });
+    let with_breaks = BREAK_RE.replace_all(&with_links, "\n");
+    let stripped = TAG_RE.replace_all(&with_breaks, "");
+    stripped
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn strip_legacy_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(r) = s
+            .strip_prefix("[团队飞书]")
+            .or_else(|| s.strip_prefix("[飞书]"))
+            .or_else(|| s.strip_prefix("[飞书提单]"))
+            .or_else(|| s.strip_prefix("[飞书评论]"))
+            .or_else(|| s.strip_prefix("[飞书@提及]"))
+            .or_else(|| s.strip_prefix("【飞书提单】"))
+        {
+            s = r.trim_start();
+            continue;
+        }
+        if (s.starts_with("[团队飞书群") || s.starts_with("[团队飞书单聊") || s.starts_with("[飞书群") || s.starts_with("[飞书单聊"))
+            && let Some(end) = s.find(']')
+        {
+            s = s[end + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+/// 清洗历史飞书任务标题（去 `[团队飞书]`/`[飞书]`、去 HTML 标签与实体、跳过裸 URL 首行；若原标题仅含裸 URL 则尝试从首轮正文提取）。
+pub fn clean_legacy_feishu_task_title(raw_title: &str, first_prompt: Option<&str>, max_chars: usize) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static PAREN_URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\s*[\(（]https?://[^\s\)）]+[\)）]"#).unwrap());
+    static BARE_URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"https?://[^\s<>'"`\)）]+"#).unwrap());
+
+    let extract_from = |src: &str| -> (Option<String>, Option<String>, Option<String>) {
+        let plain = strip_html_tags_basic(src);
+        let mut cap_prefix: Option<String> = None;
+        let mut first_url: Option<String> = None;
+        let mut chosen: Option<String> = None;
+        for raw_line in plain.lines() {
+            let mut line = strip_legacy_prefix(raw_line).trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            if cap_prefix.is_none() && line.starts_with("#H-") {
+                let after = &line[3..];
+                let dlen = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if dlen > 0 {
+                    let end = 3 + dlen;
+                    let rest = line[end..].trim_start();
+                    if rest.is_empty() || line[end..].starts_with(char::is_whitespace) {
+                        cap_prefix = Some(line[..end].to_string());
+                        line = rest.to_string();
+                    }
+                }
+            }
+            if first_url.is_none()
+                && let Some(m) = BARE_URL_RE.find(&line)
+            {
+                first_url = Some(m.as_str().to_string());
+            }
+            let no_paren = PAREN_URL_RE.replace_all(&line, " ");
+            let no_url = BARE_URL_RE.replace_all(&no_paren, " ");
+            let cand: String = no_url
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim_matches(|c: char| matches!(c, '-' | ':' | '：' | '|' | '/' | '·'))
+                .trim()
+                .to_string();
+            if !cand.is_empty() {
+                chosen = Some(cand);
+                break;
+            }
+        }
+        (cap_prefix, chosen, first_url)
+    };
+
+    let (mut cap_prefix, mut chosen, mut first_url) = extract_from(raw_title);
+    if chosen.is_none()
+        && let Some(prompt) = first_prompt
+    {
+        let (p_cap, p_chosen, p_url) = extract_from(prompt);
+        if cap_prefix.is_none() {
+            cap_prefix = p_cap;
+        }
+        if first_url.is_none() {
+            first_url = p_url;
+        }
+        chosen = p_chosen;
+    }
+
+    let body = chosen.unwrap_or_else(|| match first_url.as_deref() {
+        Some(u) => {
+            let low = u.to_ascii_lowercase();
+            if low.contains("feishu.cn/base/") || low.contains("larksuite.com/base/") {
+                "飞书多维表链接".into()
+            } else if low.contains("feishu.cn/docx/") || low.contains("feishu.cn/docs/") {
+                "飞书云文档链接".into()
+            } else if low.contains("feishu.cn/wiki/") {
+                "飞书知识库链接".into()
+            } else if low.contains("feishu.cn/sheets/") {
+                "飞书电子表格链接".into()
+            } else if low.contains("feishu.cn") || low.contains("larksuite.com") {
+                "飞书链接".into()
+            } else {
+                "外部链接".into()
+            }
+        }
+        None => "飞书任务".into(),
+    });
+
+    let full = match cap_prefix {
+        Some(ref p) if !body.starts_with(p) => format!("{p} {body}"),
+        _ => body,
+    };
+    let limit = max_chars.max(8);
+    let mut chars = full.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }

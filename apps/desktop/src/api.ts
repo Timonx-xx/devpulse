@@ -1447,6 +1447,9 @@ export interface CapsuleSourceMeta {
   assignee_open_ids?: string[];
   assignee_unbound?: boolean;
   reporter_name?: string;
+  reporter_open_id?: string;
+  reporter_unbound?: boolean;
+  reporter_user_id?: string;
   priority?: string;
   feishu_status?: string;
   last_writeback?: { attempted?: boolean; ok?: boolean; stage?: string; error?: string; at?: number };

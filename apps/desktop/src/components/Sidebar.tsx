@@ -174,6 +174,7 @@ export function Sidebar() {
         <div className="row-top">
           <div className="row-t">
             {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
+            {origin?.kind === "feishu" && <SourceMark source={origin} />}
             <span className="row-tx">{t.title}</span>
           </div>
           <div className="row-ind">
@@ -183,7 +184,7 @@ export function Sidebar() {
           </div>
         </div>
         {metadata && <div className="row-bot">
-          <div className="row-s">{origin && origin.kind !== "desktop" && <SourceMark source={origin} />}<span>{whereOf(t, place)}</span></div>
+          <div className="row-s">{origin && origin.kind !== "desktop" && origin.kind !== "feishu" && <SourceMark source={origin} />}<span>{whereOf(t, place)}</span></div>
           <time>{signal === "运行中" && briefs[t.id]?.started_at ? clock(now - briefs[t.id].started_at!) : timeAgo(t.last_activity_at)}</time>
         </div>}
         <div className="row-acts">

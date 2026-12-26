@@ -76,7 +76,14 @@ export function canDeletePoolCapsule(c: CapsuleItem, me: any): boolean {
   if (c.status !== "pool" || c.to_user) return false;
   if (!me) return false;
   if (typeof c.can_cancel === "boolean") return c.can_cancel;
-  return me.role === "admin" || c.from_user === me.id;
+  return me.role === "admin" || c.from_user === me.id || c.source_meta?.reporter_user_id === me.id;
+}
+
+function formatCapsuleReporter(c: CapsuleItem): string {
+  const meta = c.source_meta;
+  const raw = (meta?.reporter_name || meta?.sender_name || c.from_name || "").trim() || "飞书用户";
+  if (meta?.reporter_unbound && !raw.includes("未绑定")) return `${raw}（飞书未绑定）`;
+  return raw;
 }
 
 /**
@@ -88,7 +95,7 @@ export function canCancelClaimedCapsule(c: CapsuleItem, me: any): boolean {
   if (!["open", "accepted"].includes(c.status)) return false;
   if (!me) return false;
   if (typeof c.can_cancel === "boolean") return c.can_cancel;
-  return me.role === "admin" || c.to_user === me.id || c.from_user === me.id;
+  return me.role === "admin" || c.to_user === me.id || c.from_user === me.id || c.source_meta?.reporter_user_id === me.id;
 }
 
 function isLegacyDefaultProject(p: Pick<HubProject, "slug">): boolean {
@@ -683,9 +690,9 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                   <div className="cap-card-foot">
                     <span className="muted small">
                       {box === "pool"
-                        ? `${meta?.reporter_name ? `提出人 ${meta.reporter_name}` : c.from_name} · ${timeAgo(c.updated_at)}`
+                        ? `${meta?.chat_name ? `群「${meta.chat_name}」 · ` : ""}${meta?.reporter_name || meta?.sender_name || meta?.reporter_unbound ? `提出人 ${formatCapsuleReporter(c)}` : c.from_name} · ${timeAgo(c.updated_at)}`
                         : box === "inbox"
-                          ? `来自 ${c.from_name} · ${timeAgo(c.updated_at)}`
+                          ? `来自 ${c.source_kind?.startsWith("feishu") || meta?.reporter_unbound ? formatCapsuleReporter(c) : c.from_name} · ${timeAgo(c.updated_at)}`
                           : `给 ${c.to_name ?? "待认领池"} · ${timeAgo(c.updated_at)}`}
                       {c.comments ? ` · ${c.comments} 条回复` : ""}
                     </span>
@@ -2430,7 +2437,8 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
   return (
     <Dialog title={`#H-${c.no} ${c.title}`} onClose={onClose} wide>
       <div className="cap-detail-meta">
-        <span><b>{c.from_name}</b> → <b>{c.to_name ?? "待认领池"}</b></span>
+        <span><b>{c.source_kind?.startsWith("feishu") || meta?.reporter_unbound ? formatCapsuleReporter(c) : c.from_name}</b> → <b>{c.to_name ?? "待认领池"}</b></span>
+        {meta?.chat_name && <span className="pill">群「{meta.chat_name}」</span>}
         <CategoryPill capsule={c} />
         {c.project_name && <span className="pill">{c.project_name}</span>}
         <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={13} />

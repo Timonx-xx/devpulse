@@ -3,8 +3,11 @@ import type { CapsuleItem, TaskDetail, TaskSource, Task } from "./api";
 export function capsuleSource(c: CapsuleItem): TaskSource {
   const m = c.source_meta;
   if (m?.req_batch_id || c.source_kind === "requirement_split") return { kind: "requirement", name: c.from_name };
-  if (c.source_kind?.startsWith("feishu") || m?.sender_name || m?.reporter_name)
-    return { kind: "feishu", name: m?.sender_name || m?.reporter_name, group: m?.chat_name };
+  if (c.source_kind?.startsWith("feishu") || m?.sender_name || m?.reporter_name) {
+    const rawName = (m?.sender_name || m?.reporter_name || "").trim();
+    const name = rawName ? (m?.reporter_unbound && !rawName.includes("未绑定") ? `${rawName}（飞书未绑定）` : rawName) : undefined;
+    return { kind: "feishu", name, group: m?.chat_name };
+  }
   return { kind: "capsule", name: c.from_name };
 }
 

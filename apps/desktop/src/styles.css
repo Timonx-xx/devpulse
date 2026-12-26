@@ -142,6 +142,8 @@ html[data-os="mac"] .side-drag { padding-left: 78px; }   /* 让位给红绿灯 *
 .row-top { height: 18px; } .row-bot { height: 15px; margin-top: 4px; }
 .row-t { flex: 1; min-width: 0; font-size: 14px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-t > span { display: inline; }
+.row-t .source-mark { display: inline-flex; align-items: center; margin-right: 5px; vertical-align: -2px; }
+.row-t .source-mark .icon, .row-t .source-mark .feishu-logo { width: 13px !important; height: 13px !important; }
 .row-s { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; font-size: 12px; line-height: 15px; color: var(--l3); } .row-s > span:last-child { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-s :is(.agent-mark,.source-mark,.project-dot) { margin: 0; flex: none; } .row-s .agent-mark { --mark-size: 12px; } .row-s .source-mark .icon { width: 12px; height: 12px; } .row-s .project-dot { width: 6px; height: 6px; }
 .row time { flex: none; font-size: 12px; line-height: 15px; color: var(--l3); font-variant-numeric: tabular-nums; }
@@ -285,6 +287,12 @@ h3 { font-size: 1em; margin: 28px 0 9px; padding: 0 2px; display: flex; align-it
 .thc { position: fixed; z-index: 120; width: min(312px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: hidden; padding: 12px; border-radius: 13px; pointer-events: none; animation: pop .14s var(--ease); }
 .thc-h { display: flex; gap: 9px; } .thc-h > .agent-mark { --mark-size: 18px; margin: 1px 0 0; }
 .thc-ht { flex: 1; min-width: 0; }
+.thc-feishu { display: flex; align-items: center; gap: 5px; margin-bottom: 2px; font-size: 12px; line-height: 16px; color: var(--l2); min-width: 0; white-space: nowrap; }
+.thc-feishu .source-mark { margin: 0; flex: none; }
+.thc-feishu .source-mark .feishu-logo { width: 13px !important; height: 13px !important; }
+.thc-feishu-group { font-weight: 500; color: var(--l1); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.thc-feishu-sep { flex: none; color: var(--l3); }
+.thc-feishu-reporter { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--l2); }
 .thc-t { font-size: 14px; font-weight: 600; line-height: 19px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .thc-place { display: flex; align-items: center; gap: 5px; margin-top: 1px; font-size: 12px; line-height: 17px; color: var(--l2); white-space: nowrap; } .thc-place :is(.source-mark,.project-dot) { margin: 0; flex: none; } .thc-place > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .thc-box { --tone: var(--ink); margin-top: 11px; padding: 8px 9px 9px; border-radius: 8px; background: color-mix(in srgb,var(--tone) 4%,transparent); border: 1px solid color-mix(in srgb,var(--tone) 10%,transparent); font-size: 12.5px; line-height: 17px; }
