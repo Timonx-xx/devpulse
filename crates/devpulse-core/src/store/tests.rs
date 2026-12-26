@@ -338,6 +338,27 @@ fn multi_team_spaces_and_hub_project_auto_checkout_isolation() {
     assert_eq!(s.hub_cursor_get(&team_a.id).unwrap(), None);
     s.hub_cursor_set(&team_a.id, "https://hub-a.example.com", 42).unwrap();
     s.hub_cursor_set(&team_b.id, "https://hub-b.example.com", 7).unwrap();
+
+    // 更换 Hub 地址：team_id 不一致时强制拦截
+    assert!(
+        s.update_team_hub_url(&team_b.id, "https://hub-other.example.com", Some("team-uuid-wrong"), None)
+            .is_err()
+    );
+    // 更换 Hub 地址：team_id 一致时原地保留 space_id、项目与本机目录绑定
+    let updated_b = s
+        .update_team_hub_url(
+            &team_b.id,
+            "https://hub-b-new.example.com/",
+            Some("team-uuid-b"),
+            Some("财务新中心"),
+        )
+        .unwrap();
+    assert_eq!(updated_b.id, team_b.id);
+    assert_eq!(updated_b.hub_url.as_deref(), Some("https://hub-b-new.example.com"));
+    assert_eq!(updated_b.name, "财务新中心");
+    let proj_after_switch = s.get_project(&hub_b_proj.project.id).unwrap();
+    assert_eq!(proj_after_switch.local_path.as_deref(), Some("/tmp/fin"));
+    assert_eq!(s.list_local_tasks_in_space(&team_b.id).unwrap().len(), 1);
     assert_eq!(s.hub_cursor_get(&team_a.id).unwrap(), Some(42));
     assert_eq!(s.hub_cursor_get(&team_b.id).unwrap(), Some(7));
     s.hub_cursor_clear(&team_a.id).unwrap();

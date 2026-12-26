@@ -292,6 +292,46 @@ impl Store {
         self.get_space(&id)
     }
 
+    /// 原地更新指定团队空间的 Hub 地址（严格校验 `team_id` 一致性防连错团队，保留 `space_id`、本地项目与检出路径）。
+    pub fn update_team_hub_url(
+        &mut self,
+        space_id: &str,
+        new_hub_url: &str,
+        verified_team_id: Option<&str>,
+        team_name: Option<&str>,
+    ) -> Result<Space> {
+        let url = new_hub_url.trim().trim_end_matches('/');
+        if url.is_empty() {
+            return Err(StoreError::Invalid("团队中心地址不能为空".into()));
+        }
+        let current = self.get_space(space_id)?;
+        if current.kind != SpaceKind::Team {
+            return Err(StoreError::Invalid("仅团队空间支持更换 Hub 地址".into()));
+        }
+        let clean_tid = verified_team_id.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(existing_tid), Some(incoming_tid)) = (current.team_id.as_deref(), clean_tid)
+            && !existing_tid.is_empty()
+            && existing_tid != incoming_tid
+        {
+            return Err(StoreError::Invalid(format!(
+                "目标中心团队标识（{incoming_tid}）与当前团队（{existing_tid}）不一致，已拦截切换"
+            )));
+        }
+        let next_name = team_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&current.name);
+        let n = self.conn.execute(
+            "UPDATE spaces SET hub_url=?1, team_id=COALESCE(?2, team_id), name=?3, updated_at=?4, rev=rev+1
+             WHERE id=?5 AND kind='team' AND deleted_at IS NULL",
+            params![url, clean_tid, next_name, now_ms(), space_id],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("space {space_id}")));
+        }
+        self.get_space(space_id)
+    }
+
     pub fn rename_space(&mut self, id: &str, name: &str) -> Result<Space> {
         let name = name.trim();
         if name.is_empty() {

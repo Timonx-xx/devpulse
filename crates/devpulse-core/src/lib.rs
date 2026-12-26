@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod drift;
 pub mod feishu;
 pub mod ids;
+pub mod migration;
 pub mod model;
 pub mod protocol;
 pub mod remote;
