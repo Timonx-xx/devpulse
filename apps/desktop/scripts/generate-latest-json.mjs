@@ -17,15 +17,65 @@ import { fileURLToPath } from "node:url";
 
 export const DEFAULT_REPO = "Timonx-xx/devpulse";
 
+const SEMVER_CORE_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const SEMVER_IDENT_RE = /^[0-9A-Za-z-]+$/;
+const NUMERIC_LEADING_ZERO_RE = /^0\d+$/;
+
 /**
- * 去掉标签前导 v/V，并校验是否为 Tauri updater 可解析的三段式 SemVer。
+ * 去掉标签前导 v/V，并按严格 SemVer 2.0.0（与 Rust `semver` crate / Tauri CLI 一致）校验。
  */
 export function normalizeVersion(tagOrVersion) {
   const raw = String(tagOrVersion ?? "").trim();
   const stripped = raw.replace(/^[vV]/, "");
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(stripped)) {
-    throw new Error(`无效版本号或发布标签「${raw}」，需满足 SemVer（如 v0.2.29-v2-rust.abc1234）`);
+  if (!stripped) {
+    throw new Error(`无效版本号或发布标签「${raw}」，需满足严格 SemVer 2.0.0（如 v0.2.76 或 v0.2.76-v2-rust.g03623308）`);
   }
+
+  const plusIdx = stripped.indexOf("+");
+  const beforeBuild = plusIdx === -1 ? stripped : stripped.slice(0, plusIdx);
+  const buildMeta = plusIdx === -1 ? null : stripped.slice(plusIdx + 1);
+
+  const dashIdx = beforeBuild.indexOf("-");
+  const core = dashIdx === -1 ? beforeBuild : beforeBuild.slice(0, dashIdx);
+  const prerelease = dashIdx === -1 ? null : beforeBuild.slice(dashIdx + 1);
+
+  if (!SEMVER_CORE_RE.test(core)) {
+    throw new Error(
+      `无效版本号或发布标签「${raw}」：主版本号段「${core}」必须为无前导零的三段数字（如 0.2.76）`,
+    );
+  }
+
+  if (prerelease !== null) {
+    if (!prerelease) {
+      throw new Error(`无效版本号或发布标签「${raw}」：预发布标识不能为空`);
+    }
+    for (const seg of prerelease.split(".")) {
+      if (!seg || !SEMVER_IDENT_RE.test(seg)) {
+        throw new Error(
+          `无效版本号或发布标签「${raw}」：预发布段「${seg}」仅允许非空 ASCII 字母、数字或连字符`,
+        );
+      }
+      if (NUMERIC_LEADING_ZERO_RE.test(seg)) {
+        throw new Error(
+          `无效版本号或发布标签「${raw}」：纯数字预发布段「${seg}」包含前导 0，违反 SemVer 2.0.0 规范且会被 Tauri CLI 拒绝；请改用纯版本号（如 v${core}）或为短提交号加 g 前缀（如 v${core}-v2-rust.g${seg}）`,
+        );
+      }
+    }
+  }
+
+  if (buildMeta !== null) {
+    if (!buildMeta) {
+      throw new Error(`无效版本号或发布标签「${raw}」：构建元数据不能为空`);
+    }
+    for (const seg of buildMeta.split(".")) {
+      if (!seg || !SEMVER_IDENT_RE.test(seg)) {
+        throw new Error(
+          `无效版本号或发布标签「${raw}」：构建元数据段「${seg}」仅允许非空 ASCII 字母、数字或连字符`,
+        );
+      }
+    }
+  }
+
   return stripped;
 }
 
