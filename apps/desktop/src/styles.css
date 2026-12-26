@@ -1607,7 +1607,9 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .kb-bill-chip:hover { background: var(--fill-pressed); }
 .kb-bill-chip em { font-style: normal; font-size: 10.5px; color: var(--text-secondary); }
 .kb-bill-chip.excluded { cursor: default; background: var(--fill-hover); color: var(--text-secondary); }
+.kb-bill-plain-note { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--text-secondary); line-height: 18px; }
 .kb-bill-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border-subtle); }
+.kb-bill-foot-end { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 .kb-bill-link-act { border: 0; background: none; padding: 2px 4px; border-radius: 5px; display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--text-tertiary); cursor: pointer; transition: color .12s, background .12s; }
 .kb-bill-link-act:hover, .kb-bill-link-act.on { color: var(--text-primary); background: var(--fill-hover); }
 .kb-bill-adv-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); display: inline-block; }

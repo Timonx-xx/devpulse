@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { formatTokenBrief, KbContextBill } from "../src/components/KbContextBill";
+import { setExpertMode } from "../src/expertMode";
 import { api, type KnowledgeManifest, type TurnUsage } from "../src/api";
 
 vi.mock("../src/api", () => ({
@@ -16,6 +17,8 @@ let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 
 beforeEach(() => {
+  localStorage.clear();
+  setExpertMode(false);
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -35,7 +38,7 @@ test("formatTokenBrief 格式化千级 token 为简洁 k 单位", () => {
   expect(formatTokenBrief(4500)).toBe("4.5k");
 });
 
-test("有注入知识时默认仅一行大白话，无术语与数字噪音，展开才显示完整账单口径", async () => {
+test("普通模式默认仅展示人话参考资料，不暴露 token 细目；切至专家模式后才显示完整账单与档位微调", async () => {
   const onChangeProfile = vi.fn();
   const onChangePrefs = vi.fn();
   const manifest: KnowledgeManifest = {
@@ -121,33 +124,49 @@ test("有注入知识时默认仅一行大白话，无术语与数字噪音，�
     );
   });
 
-  // 默认折叠态：仅一行大白话，不展示档位下拉、不展示任何术语或噪音
-  const collapsedText = container.textContent ?? "";
-  expect(collapsedText).toContain("已添加项目资料 · 约 1.1k token");
-  expect(collapsedText).not.toMatch(FORBIDDEN_JARGON);
-  expect(collapsedText).not.toContain("718");
-  expect(collapsedText).not.toContain("系统指令");
+  // 默认普通模式折叠态：人话文案，不展示任何 token 数字或术语
+  const collapsedPlain = container.textContent ?? "";
+  expect(collapsedPlain).toContain("已参考 3 篇项目资料");
+  expect(collapsedPlain).not.toMatch(/token/i);
+  expect(collapsedPlain).not.toMatch(FORBIDDEN_JARGON);
   expect(container.querySelector("select")).toBeNull();
   expect(container.querySelector(".kb-bill-body")).toBeNull();
 
-  // 展开详情：显示完整账单口径与文档清单，但档位下拉仍隐藏在「高级」内
+  // 普通模式展开态：展示人话说明与文档清单，但不显示 token 细目、系统指令账单与任务类型下拉
   const headBtn = container.querySelector<HTMLButtonElement>(".kb-bill-head")!;
   await act(async () => {
     headBtn.click();
   });
 
-  const expandedText = container.textContent ?? "";
-  expect(expandedText).toContain("首轮上下文合计约 1.7k token");
-  expect(expandedText).toContain("项目知识 3 篇（约 1,120 / 上限 1,200 token）");
-  expect(expandedText).toContain("系统指令约 340 token");
-  expect(expandedText).toContain("外置工具说明约 260 token");
-  expect(expandedText).toContain("Agent 已读取 AGENTS.md，避免重复发送约 300 token");
-  expect(expandedText).toContain("任务类型：常规开发（自动识别）");
-  expect(expandedText).toContain("开发规范");
-  expect(expandedText).toContain("核心");
-  expect(expandedText).toContain("参考");
-  expect(expandedText).not.toMatch(FORBIDDEN_JARGON);
-  expect(expandedText).not.toContain("718");
+  const expandedPlain = container.textContent ?? "";
+  expect(expandedPlain).toContain("AI 会自动参考以下项目文档");
+  expect(expandedPlain).toContain("开发规范");
+  expect(expandedPlain).toContain("旧缓存方案踩坑");
+  expect(expandedPlain).not.toMatch(/token/i);
+  expect(expandedPlain).not.toContain("系统指令");
+  expect(expandedPlain).not.toContain("外置工具说明");
+  expect(container.querySelector(".kb-bill-adv-btn")).toBeNull();
+
+  // 点击「查看用量账单（专家模式）」切换至专家模式，展示完整账单与高级微调
+  const expertToggle = container.querySelector<HTMLButtonElement>(".kb-bill-expert-toggle")!;
+  expect(expertToggle.textContent).toContain("专家模式");
+  await act(async () => {
+    expertToggle.click();
+  });
+
+  const expandedExpert = container.textContent ?? "";
+  expect(expandedExpert).toContain("已添加项目资料 · 约 1.1k token");
+  expect(expandedExpert).toContain("首轮上下文合计约 1.7k token");
+  expect(expandedExpert).toContain("项目知识 3 篇（约 1,120 / 上限 1,200 token）");
+  expect(expandedExpert).toContain("系统指令约 340 token");
+  expect(expandedExpert).toContain("外置工具说明约 260 token");
+  expect(expandedExpert).toContain("Agent 已读取 AGENTS.md，避免重复发送约 300 token");
+  expect(expandedExpert).toContain("任务类型：常规开发（自动识别）");
+  expect(expandedExpert).toContain("开发规范");
+  expect(expandedExpert).toContain("核心");
+  expect(expandedExpert).toContain("参考");
+  expect(expandedExpert).not.toMatch(FORBIDDEN_JARGON);
+  expect(expandedExpert).not.toContain("718");
   expect(container.querySelector("select")).toBeNull();
 
   // 点击「高级」小入口才出现档位下拉，并支持手动改档
@@ -231,6 +250,7 @@ test("零注入时显示「需要时再查阅项目资料」，支持高级恢�
         manifest={manifest}
         editable
         compact
+        expertMode
         taskProfileOverride="locate"
         onChangeProfile={onChangeProfile}
         onChangePrefs={onChangePrefs}
@@ -266,8 +286,8 @@ test("零注入时显示「需要时再查阅项目资料」，支持高级恢�
   });
   expect(onChangeProfile).toHaveBeenCalledWith(null);
 
-  // 弱化的「手动添加知识库文档」入口保留可用
-  const addBtn = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("手动添加知识库文档"))!;
+  // 弱化的「手动添加项目文档」入口保留可用
+  const addBtn = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("手动添加项目文档"))!;
   expect(addBtn).toBeTruthy();
   await act(async () => {
     addBtn.click();
@@ -354,16 +374,27 @@ test("展示原生税、规则冲突裁决明细与派活前一键改判按钮�
     );
   });
 
-  // 折叠态显示冲突裁决计数胶囊，不泄术语
-  const collapsed = container.textContent ?? "";
-  expect(collapsed).toContain("2 项规则冲突已裁决");
-  expect(collapsed).not.toMatch(FORBIDDEN_JARGON);
+  // 普通模式折叠态：人话提示重复设置，不展示 token 账单与 Skills/外部服务固定前缀账单
+  const collapsedPlain = container.textContent ?? "";
+  expect(collapsedPlain).toContain("2 处重复设置");
+  expect(collapsedPlain).not.toMatch(/token/i);
+  expect(collapsedPlain).not.toMatch(FORBIDDEN_JARGON);
 
-  // 展开详情：可见原生税（含部分未知提示）、温和精简提醒、两条裁决明细与仅对软裁决可见的一键翻转按钮
+  // 普通模式展开：看不到「本机自带 token」和「可按项目精简」账单条，但保留一键改判
   await act(async () => {
     container.querySelector<HTMLButtonElement>(".kb-bill-head")!.click();
   });
+  const expandedPlain = container.textContent ?? "";
+  expect(expandedPlain).not.toContain("本机自带（估算）");
+  expect(expandedPlain).not.toMatch(/token/i);
+  expect(expandedPlain).toContain("AGENTS.md 第 5 行（要求英文提交格式）");
+
+  // 切到专家模式后展示完整原生税、精简提示与规则裁决明细
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>(".kb-bill-expert-toggle")!.click();
+  });
   const expanded = container.textContent ?? "";
+  expect(expanded).toContain("2 项规则冲突已裁决");
   expect(expanded).toContain("本机自带（估算）：约 5.2k token");
   expect(expanded).toContain("部分未知");
   expect(expanded).toContain("可按项目精简");

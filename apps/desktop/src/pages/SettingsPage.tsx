@@ -1,4 +1,5 @@
 import { reopenPilot } from "../onboarding";
+import { setExpertMode, useExpertMode } from "../expertMode";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -152,6 +153,7 @@ function Look({
   onOpenEnvCheck?: () => void;
 }) {
   const theme = useTheme();
+  const expertMode = useExpertMode();
   const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("ask");
   const [savingClose, setSavingClose] = useState(false);
 
@@ -205,6 +207,29 @@ function Look({
             options={CLOSE_BEHAVIOR_OPTIONS}
           />
         </Row>
+      </Group>
+      <Group title="界面显示与专家模式" note="默认隐藏底层上下文账单与技术参数，保持日常界面清爽。">
+        <label className="fr">
+          <div className="fr-t">
+            专家模式
+            <small>在参考资料详情中查看上下文 token 账单、本机扩展开销与任务类型微调</small>
+          </div>
+          <input
+            type="checkbox"
+            className="switch"
+            aria-label="专家模式"
+            checked={expertMode}
+            onChange={(e) => {
+              const next = e.target.checked;
+              setExpertMode(next);
+              toast(
+                next ? "已开启专家模式" : "已关闭专家模式",
+                next ? "展开参考资料详情时将展示完整 token 账单与高级微调" : "已切回简洁人话模式",
+                "info",
+              );
+            }}
+          />
+        </label>
       </Group>
       <Group title="首次向导与环境自检" note="随时重新走一遍 3 步快速上手向导，或进入环境自检中心核对配置。">
         <Row label="首次使用向导" desc="选 Agent → 选项目 → 安全只读示例任务">

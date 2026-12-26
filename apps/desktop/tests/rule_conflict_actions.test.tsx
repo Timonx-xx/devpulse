@@ -106,7 +106,7 @@ test("新任务页冲突卡片提供四个可执行动作，且处理后提示�
     );
   });
 
-  expect(el.textContent).toContain("1 项规则冲突已裁决");
+  expect(el.textContent).toContain("1 处重复设置");
   expect(el.textContent).not.toMatch(FORBIDDEN_JARGON);
 
   await act(async () => el.querySelector<HTMLButtonElement>(".kb-bill-head")!.click());
@@ -155,6 +155,7 @@ test("新任务页冲突卡片提供四个可执行动作，且处理后提示�
     );
   });
 
+  expect(el.textContent).not.toContain("处重复设置");
   expect(el.textContent).not.toContain("项规则冲突已裁决");
   expect(el.textContent).toContain("已忽略的冲突（1 项）");
   await act(async () => findBtn("撤销忽略")!.click());
