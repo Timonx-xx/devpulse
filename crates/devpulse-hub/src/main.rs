@@ -13,6 +13,7 @@ mod feishu;
 mod feishu_bot;
 mod feishu_sync;
 mod kb;
+mod migration;
 mod owner;
 mod upgrade;
 mod patch_store;
@@ -106,31 +107,46 @@ const READ_POOL_SIZE: usize = 4;
 
 #[derive(Clone)]
 struct ReadPool {
+    path: PathBuf,
     conns: Arc<Vec<Mutex<Connection>>>,
     next: Arc<AtomicUsize>,
 }
 
 impl ReadPool {
+    fn open_one(path: &std::path::Path) -> Result<Connection, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|e| format!("打开只读数据库连接失败：{e}"))?;
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(|e| format!("设置只读连接 query_only 失败：{e}"))?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(|e| format!("设置只读连接 busy_timeout 失败：{e}"))?;
+        Ok(conn)
+    }
+
     fn open(path: &std::path::Path) -> Result<Option<Self>, String> {
         let raw = path.to_string_lossy();
         if raw == ":memory:" || raw.is_empty() {
             return Ok(None);
         }
         let mut conns = Vec::with_capacity(READ_POOL_SIZE);
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         for _ in 0..READ_POOL_SIZE {
-            let conn = Connection::open_with_flags(path, flags)
-                .map_err(|e| format!("打开只读数据库连接失败：{e}"))?;
-            conn.pragma_update(None, "query_only", "ON")
-                .map_err(|e| format!("设置只读连接 query_only 失败：{e}"))?;
-            conn.pragma_update(None, "busy_timeout", 5000)
-                .map_err(|e| format!("设置只读连接 busy_timeout 失败：{e}"))?;
-            conns.push(Mutex::new(conn));
+            conns.push(Mutex::new(Self::open_one(path)?));
         }
         Ok(Some(Self {
+            path: path.to_path_buf(),
             conns: Arc::new(conns),
             next: Arc::new(AtomicUsize::new(0)),
         }))
+    }
+
+    /// 主库整库 restore 后重建只读连接池，避免旧 SQLite 页/Schema 缓存残留。
+    fn reopen(&self) -> Result<(), String> {
+        for slot in self.conns.iter() {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Self::open_one(&self.path)?;
+        }
+        Ok(())
     }
 
     fn acquire(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -274,6 +290,38 @@ fn prune_events(db: &Connection, now: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(crate) fn run_all_migrations(
+    conn: &mut Connection,
+    path: &std::path::Path,
+    cipher: &feishu::HubSecretCipher,
+) -> Result<(), String> {
+    conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
+    conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
+    conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
+    feishu::ensure_feishu_bot_columns(conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
+    ensure_capsule_context_column(conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
+    ensure_capsule_expires_column(conn).map_err(|e| format!("升级胶囊有效期列失败：{e}"))?;
+    ensure_events_slim_columns(conn).map_err(|e| format!("升级事件表失败：{e}"))?;
+    ensure_invite_revoked_column(conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
+    projects::ensure_project_migrations(conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
+    patch_store::ensure_patch_migrations(conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
+    attachment_store::ensure_attachment_migrations(conn).map_err(|e| format!("升级胶囊加密附件与治理策略表失败：{e}"))?;
+    feishu_sync::ensure_m3_migrations(conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
+    // 须在 M3 之后：M3 可能重建 capsules 表
+    ensure_capsule_category_column(conn).map_err(|e| format!("升级胶囊类别列失败：{e}"))?;
+    feishu::ensure_feishu_intake_routing_migrations(conn).map_err(|e| format!("升级飞书群聊分流与卡片状态表失败：{e}"))?;
+    requirements::ensure_requirement_migrations(conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
+    kb::ensure_kb_migrations(conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
+    replica::ensure_replica_migrations(conn, cipher).map_err(|e| format!("升级完整加密副本表失败：{e}"))?;
+    audit::migrate(conn).map_err(|e| format!("初始化审计表失败：{e}"))?;
+    owner::migrate(conn).map_err(|e| format!("升级超级管理员失败：{e}"))?;
+    store::migrate(conn).map_err(|e| format!("初始化共享中心表失败：{e}"))?;
+    migration::ensure_migration_tables(conn).map_err(|e| format!("初始化服务器迁移状态表失败：{e}"))?;
+    projects::archive_empty_default_project(conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
+    devpulse_core::remote::scrub_stored_remotes(conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
+    Ok(())
+}
+
 impl Hub {
     fn open(path: &std::path::Path) -> Result<Self, String> {
         let cipher = feishu::HubSecretCipher::for_db_path(path)?;
@@ -281,32 +329,7 @@ impl Hub {
         conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| format!("设置 WAL 失败：{e}"))?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(|e| format!("启用外键失败：{e}"))?;
         conn.pragma_update(None, "busy_timeout", 5000).map_err(|e| format!("设置 busy_timeout 失败：{e}"))?;
-        upgrade::run(&mut conn, path, |conn| {
-            conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
-            conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
-            conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
-            feishu::ensure_feishu_bot_columns(conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
-            ensure_capsule_context_column(conn).map_err(|e| format!("升级胶囊表失败：{e}"))?;
-            ensure_capsule_expires_column(conn).map_err(|e| format!("升级胶囊有效期列失败：{e}"))?;
-            ensure_events_slim_columns(conn).map_err(|e| format!("升级事件表失败：{e}"))?;
-            ensure_invite_revoked_column(conn).map_err(|e| format!("升级邀请码表失败：{e}"))?;
-            projects::ensure_project_migrations(conn).map_err(|e| format!("升级团队项目表失败：{e}"))?;
-            patch_store::ensure_patch_migrations(conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
-            attachment_store::ensure_attachment_migrations(conn).map_err(|e| format!("升级胶囊加密附件与治理策略表失败：{e}"))?;
-            feishu_sync::ensure_m3_migrations(conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
-            // 须在 M3 之后：M3 可能重建 capsules 表
-            ensure_capsule_category_column(conn).map_err(|e| format!("升级胶囊类别列失败：{e}"))?;
-            feishu::ensure_feishu_intake_routing_migrations(conn).map_err(|e| format!("升级飞书群聊分流与卡片状态表失败：{e}"))?;
-            requirements::ensure_requirement_migrations(conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
-            kb::ensure_kb_migrations(conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
-            replica::ensure_replica_migrations(conn, &cipher).map_err(|e| format!("升级完整加密副本表失败：{e}"))?;
-            audit::migrate(conn).map_err(|e| format!("初始化审计表失败：{e}"))?;
-            owner::migrate(conn).map_err(|e| format!("升级超级管理员失败：{e}"))?;
-            store::migrate(conn).map_err(|e| format!("初始化共享中心表失败：{e}"))?;
-            projects::archive_empty_default_project(conn).map_err(|e| format!("清理空默认项目失败：{e}"))?;
-            devpulse_core::remote::scrub_stored_remotes(conn, true).map_err(|e| format!("清理远端地址失败：{e}"))?;
-            Ok(())
-        })?;
+        upgrade::run(&mut conn, path, |conn| run_all_migrations(conn, path, &cipher))?;
         let read_pool = ReadPool::open(path)?;
         let objects_dir = attachment_store::objects_dir_for_db(path);
         Ok(Self {
@@ -520,7 +543,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup"];
+const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "hub_migration"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -532,7 +555,23 @@ async fn health(State(hub): State<Hub>) -> ApiResult {
     let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
-    Ok(Json(json!({"ok": true, "service": "devpulse-hub", "protocol_min": devpulse_core::protocol::MIN, "protocol_max": devpulse_core::protocol::CURRENT, "version": env!("CARGO_PKG_VERSION"), "schema": upgrade::VERSION, "commit": build_commit(), "features": FEATURES, "initialized": users > 0, "closed": closed, "team_id": team_id, "team_name": team_name})))
+    let mig = migration::load_state(&db);
+    Ok(Json(json!({
+        "ok": true,
+        "service": "devpulse-hub",
+        "protocol_min": devpulse_core::protocol::MIN,
+        "protocol_max": devpulse_core::protocol::CURRENT,
+        "version": env!("CARGO_PKG_VERSION"),
+        "schema": upgrade::VERSION,
+        "commit": build_commit(),
+        "features": FEATURES,
+        "initialized": users > 0,
+        "closed": closed,
+        "team_id": team_id,
+        "team_name": team_name,
+        "migration_status": mig.status,
+        "migrated_to": mig.target_hub_url
+    })))
 }
 
 fn valid_setup_token(expected: Option<&str>, supplied: &str) -> bool {
@@ -2256,8 +2295,46 @@ async fn team_guard(State(hub): State<Hub>, req: axum::extract::Request, next: a
     }
     // Authenticated routes already reject revoked tokens with 401, clearing desktop sessions.
     let path = req.uri().path();
+    let method = req.method();
     if path.starts_with("/api/feishu/") || matches!(path, "/api/setup" | "/api/register" | "/api/login") {
         ensure_open(&hub.db())?;
+    }
+    // 迁移只读冻结与封存期：拦截所有业务写入与飞书回调防双写，仅放行读请求与迁移控制面/登出登录
+    let is_mutating = !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    let allowed_while_frozen = path.starts_with("/api/migration/")
+        || matches!(
+            path,
+            "/api/login"
+                | "/api/logout"
+                | "/api/kb/blobs/batch"
+                | "/api/replica/blobs/fetch"
+                | "/api/replica/handshake"
+                | "/api/replica/fencing-check"
+        );
+    if is_mutating && !allowed_while_frozen {
+        let mig = migration::load_state(&hub.db());
+        if mig.status == "frozen" || mig.status == "migrated" {
+            let msg = if mig.status == "migrated" {
+                match mig.target_hub_url.as_deref() {
+                    Some(u) if !u.is_empty() => {
+                        format!("团队中心已迁移至新地址（{u}），当前旧中心已只读封存，请切换到新地址后继续协作")
+                    }
+                    _ => "团队中心已完成迁移并只读封存，请切换到新团队中心地址".into(),
+                }
+            } else {
+                "团队中心正处于迁移只读冻结期，暂不接受写入，请稍候并在迁移完成后切换至新地址".into()
+            };
+            return Ok((
+                StatusCode::LOCKED,
+                Json(json!({
+                    "error": msg,
+                    "code": "HUB_MIGRATION_FROZEN",
+                    "migration_status": mig.status,
+                    "target_hub_url": mig.target_hub_url,
+                })),
+            )
+                .into_response());
+        }
     }
     Ok(next.run(req).await)
 }
@@ -2368,6 +2445,15 @@ fn app(hub: Hub) -> Router {
         .route("/api/recovery/import-blobs", post(recovery::recovery_import_blobs))
         .route("/api/recovery/import-events", post(recovery::recovery_import_events))
         .route("/api/recovery/finalize", post(recovery::recovery_finalize))
+        .route("/api/migration/status", get(migration::status))
+        .route("/api/migration/freeze", post(migration::freeze))
+        .route("/api/migration/unfreeze", post(migration::unfreeze))
+        .route("/api/migration/export", post(migration::export_bundle))
+        .route(
+            "/api/migration/import",
+            post(migration::import_bundle).layer(DefaultBodyLimit::max(migration::IMPORT_BODY_LIMIT)),
+        )
+        .route("/api/migration/complete", post(migration::complete))
         .route("/api/auth/device-challenge", post(recovery::device_challenge))
         .route("/api/auth/device-verify", post(recovery::device_verify))
         .route("/api/activity", get(team_activity))
@@ -2692,7 +2778,8 @@ mod tests {
         let live: Vec<String> = db.prepare("SELECT role FROM invites WHERE revoked_at IS NULL").unwrap()
             .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(live, ["member"]);
-        assert!(std::fs::read_dir(&dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("pre-v7")));
+        let expected_bak = format!("pre-v{}", upgrade::VERSION);
+        assert!(std::fs::read_dir(&dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains(&expected_bak)));
         drop(db);
         // 命令行重设：原超级管理员保留管理员
         assert_eq!(owner::set_from_cli(&h, "new").unwrap(), "新");

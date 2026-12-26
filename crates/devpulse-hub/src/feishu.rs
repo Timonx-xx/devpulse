@@ -363,6 +363,14 @@ impl HubSecretCipher {
         self.master.read().unwrap_or_else(|e| e.into_inner()).0
     }
 
+    /// 构造仅内存主密钥加密器（用于导入暂存库密文验真，不触碰磁盘密钥文件）。
+    pub(crate) fn from_memory_key(key: [u8; 32]) -> Self {
+        Self {
+            master: Arc::new(std::sync::RwLock::new(MasterKey(key))),
+            key_path: None,
+        }
+    }
+
     /// 灾备重建时原子替换 `.hub-secret.key` 与内存主密钥（零重启即可无缝恢复既有飞书密文）。
     pub(crate) fn replace_master_key(&self, new_key: [u8; 32]) -> Result<(), String> {
         if let Some(ref key_path) = self.key_path {

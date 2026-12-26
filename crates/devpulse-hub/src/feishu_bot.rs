@@ -103,6 +103,12 @@ impl HubFeishuBot {
         if let Some(tx) = g.shutdown_tx.take() {
             let _ = tx.send(true);
         }
+        let brand = g.status_rx.borrow().brand;
+        let (_tx, rx) = watch::channel(BotStatusSnapshot {
+            brand,
+            ..Default::default()
+        });
+        g.status_rx = rx;
         g.api = None;
     }
 
@@ -121,7 +127,10 @@ impl HubFeishuBot {
             let closed: bool = db
                 .query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))
                 .unwrap_or(false);
-            if closed {
+            let frozen = crate::migration::is_write_frozen(&db);
+            if closed || frozen {
+                let (_tx, rx) = watch::channel(BotStatusSnapshot::default());
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).status_rx = rx;
                 return;
             }
             let Ok(stored) = load_stored_config(&db) else {

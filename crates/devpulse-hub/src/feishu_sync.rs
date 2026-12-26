@@ -1839,12 +1839,18 @@ pub fn spawn_writeback_worker(hub: Hub) {
                 _ = hub.writeback_notify.notified() => {},
                 _ = tick.tick() => {},
             }
-            let closed: bool = hub
-                .db()
-                .query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))
-                .unwrap_or(false);
+            let (closed, frozen) = {
+                let db = hub.db();
+                let closed: bool = db
+                    .query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))
+                    .unwrap_or(false);
+                (closed, crate::migration::is_write_frozen(&db))
+            };
             if closed {
                 break;
+            }
+            if frozen {
+                continue;
             }
             let Some(api) = hub.feishu_api() else {
                 continue;
@@ -2558,6 +2564,9 @@ pub fn spawn_poll_loop(hub: Hub) {
                     .unwrap_or(false);
                 if closed {
                     break;
+                }
+                if crate::migration::is_write_frozen(&db) {
+                    continue;
                 }
                 let Ok(mut st) = db.prepare(&format!(
                     "{BINDING_SELECT} WHERE poll_enabled=1 AND project_id IN (SELECT id FROM hub_projects WHERE archived_at IS NULL)"

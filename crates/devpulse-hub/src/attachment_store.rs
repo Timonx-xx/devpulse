@@ -136,7 +136,7 @@ fn object_rel_path(sha256: &str) -> String {
     format!("{prefix}/{sha256}.enc")
 }
 
-fn write_object_file(objects_dir: &Path, rel_path: &str, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_object_file(objects_dir: &Path, rel_path: &str, data: &[u8]) -> Result<(), String> {
     let dest = objects_dir.join(rel_path);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建附件对象目录失败：{e}"))?;
@@ -149,7 +149,7 @@ fn write_object_file(objects_dir: &Path, rel_path: &str, data: &[u8]) -> Result<
     })
 }
 
-fn read_object_ciphertext(
+pub(crate) fn read_object_ciphertext(
     db: &Connection,
     objects_dir: Option<&Path>,
     sha256: &str,
