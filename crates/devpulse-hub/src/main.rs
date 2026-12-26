@@ -2067,6 +2067,12 @@ struct ActivityQuery {
     project_id: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    /// 范围筛选：`mine`（仅与我相关）| `all`（默认，全部授权范围，兼容旧客户端）。
+    #[serde(default)]
+    scope: Option<String>,
+    /// 类型筛选：`all` 或逗号分隔的 `capsule`/`claim`/`intake`/`pool`/`kb`。
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// 团队协作动态流：只汇总胶囊接力、待认领池认领、飞书提单与共享知识库沉淀等协作事件，
@@ -2074,7 +2080,7 @@ struct ActivityQuery {
 async fn team_activity(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<ActivityQuery>) -> ApiResult {
     let u = hub.auth(&headers)?;
     let db = hub.db();
-    let limit = q.limit.unwrap_or(40).clamp(1, 100);
+    let limit = q.limit.unwrap_or(60).clamp(1, 200);
     let pid_filter = q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if let Some(pid) = pid_filter
         && !projects::can_access_project(&db, &u.id, pid)?
@@ -2082,157 +2088,215 @@ async fn team_activity(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
         return Err(ApiError(StatusCode::FORBIDDEN, "无权查看该项目协作动态".into()));
     }
 
+    let scope_mine = matches!(q.scope.as_deref().map(str::trim), Some("mine"));
+    let kind_filters: Vec<String> = q
+        .kind
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "all")
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let allow_kind = |k: &str| kind_filters.is_empty() || kind_filters.iter().any(|f| f == k);
+    let need_capsules = kind_filters.is_empty()
+        || kind_filters.iter().any(|f| matches!(f.as_str(), "capsule" | "claim" | "intake" | "pool"));
+    let need_kb = allow_kind("kb");
+
+    let my_open_id: String = db
+        .query_row("SELECT open_id FROM feishu_member_bindings WHERE user_id=?1", [&u.id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+
     let mut items: Vec<(i64, Value)> = Vec::new();
 
     // 1. 协作胶囊 / 待认领池 / 飞书提单动态（按项目权限硬隔离）
-    let cap_access = if pid_filter.is_some() {
-        "c.project_id=?2"
-    } else {
-        "(c.project_id IS NULL AND (c.from_user=?1 OR c.to_user=?1)) OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1)))"
-    };
-    let cap_sql = format!(
-        "SELECT c.id, c.no, c.title, c.status, c.source_kind, c.project_id, hp.name,
-                CASE WHEN c.from_user='feishu-sync' THEN '飞书源同步' ELSE COALESCE(fu.display_name,'已注销成员') END,
-                CASE WHEN c.to_user IS NULL THEN NULL ELSE COALESCE(tu.display_name,'已注销成员') END,
-                c.claimed_at, c.updated_at, c.source_url
-         FROM capsules c
-         LEFT JOIN users fu ON fu.id=c.from_user
-         LEFT JOIN users tu ON tu.id=c.to_user
-         LEFT JOIN hub_projects hp ON hp.id=c.project_id
-         WHERE ({cap_access})
-         ORDER BY c.updated_at DESC LIMIT ?3"
-    );
-    let mut cap_st = db.prepare(&cap_sql)?;
-    let map_cap = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
-        let id: String = r.get(0)?;
-        let no: i64 = r.get(1)?;
-        let title: String = r.get(2)?;
-        let status: String = r.get(3)?;
-        let source_kind: String = r.get(4)?;
-        let project_id: Option<String> = r.get(5)?;
-        let project_name: Option<String> = r.get(6)?;
-        let from_name: String = r.get(7)?;
-        let to_name: Option<String> = r.get(8)?;
-        let claimed_at: Option<i64> = r.get(9)?;
-        let updated_at: i64 = r.get(10)?;
-        let source_url: Option<String> = r.get(11)?;
-        let kind = if status == "pool" {
-            if source_kind != "manual" { "intake" } else { "pool" }
-        } else if claimed_at.is_some() && status == "accepted" {
-            "claim"
+    if need_capsules {
+        let cap_access = if pid_filter.is_some() {
+            "c.project_id=?2"
         } else {
-            "capsule"
+            "(c.project_id IS NULL AND (c.from_user=?1 OR c.to_user=?1)) OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1)))"
         };
-        let actor_name = match kind {
-            "claim" => to_name.clone().unwrap_or_else(|| from_name.clone()),
-            _ => from_name.clone(),
+        let cap_mine_clause = if scope_mine {
+            " AND (c.from_user=?1 OR c.to_user=?1 OR EXISTS(SELECT 1 FROM capsule_events ce WHERE ce.capsule_id=c.id AND ce.user_id=?1) OR (?4 <> '' AND (COALESCE(c.intended_assignee_open_id,'')=?4 OR COALESCE(json_extract(c.source_meta_json,'$.reporter_open_id'),'')=?4 OR COALESCE(json_extract(c.source_meta_json,'$.sender_open_id'),'')=?4)))"
+        } else {
+            ""
         };
-        let summary = match status.as_str() {
-            "pool" => "进入待认领池".to_string(),
-            "open" => format!("指派给 {}", to_name.as_deref().unwrap_or("成员")),
-            "accepted" if claimed_at.is_some() => format!("{} 已认领处理", to_name.as_deref().unwrap_or("成员")),
-            "accepted" => format!("{} 已接收处理", to_name.as_deref().unwrap_or("成员")),
-            "done" => format!("{} 已完成", to_name.as_deref().unwrap_or("成员")),
-            "declined" => format!("{} 已退回", to_name.as_deref().unwrap_or("成员")),
-            "cancelled" => "已停止 / 取消".to_string(),
-            _ => status.clone(),
+        let cap_sql = format!(
+            "SELECT c.id, c.no, c.title, c.status, c.source_kind, c.project_id, hp.name,
+                    CASE WHEN c.from_user='feishu-sync' THEN '飞书源同步' ELSE COALESCE(fu.display_name,'已注销成员') END,
+                    CASE WHEN c.to_user IS NULL THEN NULL ELSE COALESCE(tu.display_name,'已注销成员') END,
+                    c.claimed_at, c.updated_at, c.source_url,
+                    c.from_user, c.to_user, c.source_meta_json, c.intended_assignee_open_id,
+                    EXISTS(SELECT 1 FROM capsule_events ce WHERE ce.capsule_id=c.id AND ce.user_id=?1)
+             FROM capsules c
+             LEFT JOIN users fu ON fu.id=c.from_user
+             LEFT JOIN users tu ON tu.id=c.to_user
+             LEFT JOIN hub_projects hp ON hp.id=c.project_id
+             WHERE ({cap_access}){cap_mine_clause}
+             ORDER BY c.updated_at DESC LIMIT ?3"
+        );
+        let mut cap_st = db.prepare(&cap_sql)?;
+        let cap_fetch_limit = if kind_filters.is_empty() { limit as i64 } else { (limit * 3).min(400) as i64 };
+        let map_cap = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
+            let id: String = r.get(0)?;
+            let no: i64 = r.get(1)?;
+            let title: String = r.get(2)?;
+            let status: String = r.get(3)?;
+            let source_kind: String = r.get(4)?;
+            let project_id: Option<String> = r.get(5)?;
+            let project_name: Option<String> = r.get(6)?;
+            let from_name: String = r.get(7)?;
+            let to_name: Option<String> = r.get(8)?;
+            let claimed_at: Option<i64> = r.get(9)?;
+            let updated_at: i64 = r.get(10)?;
+            let source_url: Option<String> = r.get(11)?;
+            let from_user: String = r.get(12)?;
+            let to_user: Option<String> = r.get(13)?;
+            let source_meta_json: Option<String> = r.get(14)?;
+            let intended_open_id: Option<String> = r.get(15)?;
+            let participated: bool = r.get(16)?;
+            let kind = if status == "pool" {
+                if source_kind != "manual" { "intake" } else { "pool" }
+            } else if claimed_at.is_some() && status == "accepted" {
+                "claim"
+            } else {
+                "capsule"
+            };
+            let (actor_id, actor_name) = match kind {
+                "claim" => (
+                    to_user.clone().unwrap_or_else(|| from_user.clone()),
+                    to_name.clone().unwrap_or_else(|| from_name.clone()),
+                ),
+                _ => (from_user.clone(), from_name.clone()),
+            };
+            let meta_open_id_match = !my_open_id.is_empty()
+                && (intended_open_id.as_deref() == Some(my_open_id.as_str())
+                    || source_meta_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .is_some_and(|v| {
+                            v.get("reporter_open_id").and_then(Value::as_str) == Some(my_open_id.as_str())
+                                || v.get("sender_open_id").and_then(Value::as_str) == Some(my_open_id.as_str())
+                        }));
+            let related_to_me =
+                from_user == u.id || to_user.as_deref() == Some(u.id.as_str()) || participated || meta_open_id_match;
+            let summary = match status.as_str() {
+                "pool" => "进入待认领池".to_string(),
+                "open" => format!("指派给 {}", to_name.as_deref().unwrap_or("成员")),
+                "accepted" if claimed_at.is_some() => format!("{} 已认领处理", to_name.as_deref().unwrap_or("成员")),
+                "accepted" => format!("{} 已接收处理", to_name.as_deref().unwrap_or("成员")),
+                "done" => format!("{} 已完成", to_name.as_deref().unwrap_or("成员")),
+                "declined" => format!("{} 已退回", to_name.as_deref().unwrap_or("成员")),
+                "cancelled" => "已停止 / 取消".to_string(),
+                _ => status.clone(),
+            };
+            Ok((
+                updated_at,
+                json!({
+                    "id": format!("cap:{id}"),
+                    "kind": kind,
+                    "ref_id": id,
+                    "badge": format!("#H-{no}"),
+                    "title": title,
+                    "summary": summary,
+                    "status": status,
+                    "source_kind": source_kind,
+                    "actor_id": actor_id,
+                    "actor_name": actor_name,
+                    "from_user": from_user,
+                    "to_user": to_user,
+                    "related_to_me": related_to_me,
+                    "project_id": project_id,
+                    "project_name": project_name,
+                    "source_url": source_url,
+                    "at": updated_at,
+                }),
+            ))
         };
-        Ok((
-            updated_at,
-            json!({
-                "id": format!("cap:{id}"),
-                "kind": kind,
-                "ref_id": id,
-                "badge": format!("#H-{no}"),
-                "title": title,
-                "summary": summary,
-                "status": status,
-                "actor_name": actor_name,
-                "project_id": project_id,
-                "project_name": project_name,
-                "source_url": source_url,
-                "at": updated_at,
-            }),
-        ))
-    };
-    if let Some(pid) = pid_filter {
-        let rows = cap_st.query_map(params![u.id, pid, limit as i64], map_cap)?;
-        for r in rows.flatten() {
-            items.push(r);
-        }
-    } else {
-        let rows = cap_st.query_map(params![u.id, "", limit as i64], map_cap)?;
-        for r in rows.flatten() {
-            items.push(r);
+        let pid_arg = pid_filter.unwrap_or("");
+        let rows = if scope_mine {
+            cap_st.query_map(params![u.id, pid_arg, cap_fetch_limit, my_open_id], map_cap)?
+        } else {
+            cap_st.query_map(params![u.id, pid_arg, cap_fetch_limit], map_cap)?
+        };
+        for (at, v) in rows.flatten() {
+            if v["kind"].as_str().is_some_and(allow_kind) {
+                items.push((at, v));
+            }
         }
     }
 
     // 2. 共享知识库沉淀与同步动态（团队公共层 + 授权项目层）
-    let kb_where = if pid_filter.is_some() {
-        "(k.scope='project' AND k.project_id=?2)"
-    } else {
-        "(k.scope='team' OR (k.scope='project' AND EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=k.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1)))))"
-    };
-    let kb_sql = format!(
-        "SELECT k.id, k.scope, k.project_id, hp.name, k.path, k.source_kind, k.title, k.version,
-                CASE WHEN k.updated_by='feishu-sync' THEN '飞书源同步' ELSE COALESCE(u.display_name,'已注销成员') END,
-                k.updated_at, k.source_url
-         FROM hub_kb_entries k
-         LEFT JOIN hub_projects hp ON hp.id=k.project_id AND k.project_id<>''
-         LEFT JOIN users u ON u.id=k.updated_by
-         WHERE k.deleted_at IS NULL AND {kb_where}
-         ORDER BY k.updated_at DESC LIMIT ?3"
-    );
-    let mut kb_st = db.prepare(&kb_sql)?;
-    let map_kb = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
-        let id: String = r.get(0)?;
-        let scope: String = r.get(1)?;
-        let pid: String = r.get(2)?;
-        let pname: Option<String> = r.get(3)?;
-        let path: String = r.get(4)?;
-        let source_kind: String = r.get(5)?;
-        let title: String = r.get(6)?;
-        let version: i64 = r.get(7)?;
-        let actor: String = r.get(8)?;
-        let at: i64 = r.get(9)?;
-        let source_url: Option<String> = r.get(10)?;
-        let summary = match source_kind.as_str() {
-            "feishu" => format!("飞书文档沉淀（v{version}）· {path}"),
-            "capsule" => format!("胶囊沉淀词条（v{version}）· {path}"),
-            "repo_sync" => format!("仓库知识同步（v{version}）· {path}"),
-            _ => format!("{}更新知识词条（v{version}）· {path}", if scope == "team" { "团队公共层" } else { "" }),
+    if need_kb {
+        let kb_where = if pid_filter.is_some() {
+            "(k.scope='project' AND k.project_id=?2)"
+        } else {
+            "(k.scope='team' OR (k.scope='project' AND EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=k.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1)))))"
         };
-        Ok((
-            at,
-            json!({
-                "id": format!("kb:{id}"),
-                "kind": "kb",
-                "ref_id": id,
-                "badge": if scope == "team" { "团队规范" } else { "知识沉淀" },
-                "title": title,
-                "summary": summary,
-                "status": source_kind,
-                "actor_name": actor,
-                "project_id": if pid.is_empty() { Value::Null } else { json!(pid) },
-                "project_name": if scope == "team" { json!("团队公共层") } else { json!(pname) },
-                "source_url": source_url,
-                "at": at,
-            }),
-        ))
-    };
-    if let Some(pid) = pid_filter {
-        let rows = kb_st.query_map(params![u.id, pid, limit as i64], map_kb)?;
-        for r in rows.flatten() {
-            items.push(r);
-        }
-    } else {
-        let rows = kb_st.query_map(params![u.id, "", limit as i64], map_kb)?;
+        let kb_mine_clause = if scope_mine { " AND k.updated_by=?1" } else { "" };
+        let kb_sql = format!(
+            "SELECT k.id, k.scope, k.project_id, hp.name, k.path, k.source_kind, k.title, k.version,
+                    CASE WHEN k.updated_by='feishu-sync' THEN '飞书源同步' ELSE COALESCE(u.display_name,'已注销成员') END,
+                    k.updated_at, k.source_url, k.updated_by
+             FROM hub_kb_entries k
+             LEFT JOIN hub_projects hp ON hp.id=k.project_id AND k.project_id<>''
+             LEFT JOIN users u ON u.id=k.updated_by
+             WHERE k.deleted_at IS NULL AND {kb_where}{kb_mine_clause}
+             ORDER BY k.updated_at DESC LIMIT ?3"
+        );
+        let mut kb_st = db.prepare(&kb_sql)?;
+        let map_kb = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
+            let id: String = r.get(0)?;
+            let scope: String = r.get(1)?;
+            let pid: String = r.get(2)?;
+            let pname: Option<String> = r.get(3)?;
+            let path: String = r.get(4)?;
+            let source_kind: String = r.get(5)?;
+            let title: String = r.get(6)?;
+            let version: i64 = r.get(7)?;
+            let actor: String = r.get(8)?;
+            let at: i64 = r.get(9)?;
+            let source_url: Option<String> = r.get(10)?;
+            let updated_by: String = r.get(11)?;
+            let related_to_me = updated_by == u.id;
+            let summary = match source_kind.as_str() {
+                "feishu" => format!("飞书文档沉淀（v{version}）· {path}"),
+                "capsule" => format!("胶囊沉淀词条（v{version}）· {path}"),
+                "repo_sync" => format!("仓库知识同步（v{version}）· {path}"),
+                _ => format!("{}更新知识词条（v{version}）· {path}", if scope == "team" { "团队公共层" } else { "" }),
+            };
+            Ok((
+                at,
+                json!({
+                    "id": format!("kb:{id}"),
+                    "kind": "kb",
+                    "ref_id": id,
+                    "badge": if scope == "team" { "团队规范" } else { "知识沉淀" },
+                    "title": title,
+                    "summary": summary,
+                    "status": source_kind,
+                    "source_kind": source_kind,
+                    "actor_id": updated_by,
+                    "actor_name": actor,
+                    "related_to_me": related_to_me,
+                    "project_id": if pid.is_empty() { Value::Null } else { json!(pid) },
+                    "project_name": if scope == "team" { json!("团队公共层") } else { json!(pname) },
+                    "source_url": source_url,
+                    "at": at,
+                }),
+            ))
+        };
+        let pid_arg = pid_filter.unwrap_or("");
+        let rows = kb_st.query_map(params![u.id, pid_arg, limit as i64], map_kb)?;
         for r in rows.flatten() {
             items.push(r);
         }
     }
 
-    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
     items.truncate(limit);
     let activity: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
     Ok(Json(json!({ "activity": activity })))
@@ -3779,10 +3843,14 @@ mod tests {
 
         // 2. 团队协作动态严格按项目隔离：非成员查询他项目动态返回 403
         assert_eq!(
-            team_activity(State(h.clone()), bob.clone(), Query(ActivityQuery { project_id: Some(pa_id.clone()), limit: None }))
-                .await
-                .unwrap_err()
-                .0,
+            team_activity(
+                State(h.clone()),
+                bob.clone(),
+                Query(ActivityQuery { project_id: Some(pa_id.clone()), ..Default::default() }),
+            )
+            .await
+            .unwrap_err()
+            .0,
             StatusCode::FORBIDDEN
         );
 
@@ -4960,6 +5028,136 @@ mod tests {
         // 数据库原始 JSON 未被批量改写
         let db_raw: String = h.db().query_row("SELECT context_json FROM capsules WHERE id='cap-v1'", [], |r| r.get(0)).unwrap();
         assert_eq!(db_raw, raw_v1);
+    }
+
+    #[tokio::test]
+    async fn team_activity_supports_scope_mine_kind_filter_and_source_metadata() {
+        let h = hub();
+        let auth = |tok: &str| {
+            let mut hm = HeaderMap::new();
+            hm.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            hm
+        };
+        let (alice, bob) = {
+            let db = h.db();
+            db.execute("INSERT INTO users VALUES ('u_alice','alice','爱丽丝','h','admin',0,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_bob','bob','鲍勃','h','member',0,NULL)", []).unwrap();
+            db.execute(
+                "INSERT INTO hub_projects(id,name,slug,visibility,created_by,created_at,updated_at)
+                 VALUES ('p1','主项目','main-app','team','u_alice',100,100)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at)
+                 VALUES ('u_bob','ou_bob_1','鲍勃飞书',100,100)",
+                [],
+            )
+            .unwrap();
+            // 1. 写入 15 条更新的飞书批量同步待认领条目（与 Bob 无关），模拟海量同步噪声
+            for i in 0..15 {
+                db.execute(
+                    "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,source_url,created_at,updated_at)
+                     VALUES (?1,?2,'feishu-sync',NULL,?3,'','p1','pool','feishu_record','https://example.feishu.cn/base/x',?4,?4)",
+                    params![format!("c_sync_{i}"), 100 + i, format!("飞书批量条目 {i}"), 5000 + i],
+                )
+                .unwrap();
+            }
+            // 2. 写入 1 条较早的、由飞书提单人 open_id 匹配 Bob 的条目
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,source_meta_json,created_at,updated_at)
+                 VALUES ('c_bob_rep',201,'feishu-sync',NULL,'鲍勃飞书提单','','p1','pool','feishu_mention',?1,1000,1000)",
+                params![json!({"reporter_open_id": "ou_bob_1"}).to_string()],
+            )
+            .unwrap();
+            // 3. 写入 1 条 Alice 指派给 Bob 的胶囊
+            db.execute(
+                "INSERT INTO capsules(id,no,from_user,to_user,title,body,project_id,status,source_kind,created_at,updated_at)
+                 VALUES ('c_to_bob',202,'u_alice','u_bob','给鲍勃的接力','','p1','open','manual',2000,2000)",
+                [],
+            )
+            .unwrap();
+            // 4. 写入 2 条知识库条目（1 条飞书同步，1 条 Bob 本人更新）
+            db.execute(
+                "INSERT INTO hub_kb_blobs(content_sha256,content,byte_len,created_at) VALUES ('sha_body','body',4,100)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO hub_kb_entries(id,scope,project_id,path,category,title,content_sha256,source_kind,version,updated_by,created_at,updated_at)
+                 VALUES ('k_fs','project','p1','docs/a.md','guide','飞书沉淀文档','sha_body','feishu',1,'feishu-sync',6000,6000)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO hub_kb_entries(id,scope,project_id,path,category,title,content_sha256,source_kind,version,updated_by,created_at,updated_at)
+                 VALUES ('k_bob','project','p1','docs/b.md','guide','鲍勃规范文档','sha_body','manual',1,'u_bob',1500,1500)",
+                [],
+            )
+            .unwrap();
+            (
+                auth(&h.issue_token(&db, "u_alice", None).unwrap()),
+                auth(&h.issue_token(&db, "u_bob", None).unwrap()),
+            )
+        };
+
+        // scope=mine + 小 limit=5 时，Bob 相关条目不得被 15 条更新的飞书批量同步挤出
+        let bob_mine = team_activity(
+            State(h.clone()),
+            bob.clone(),
+            Query(ActivityQuery {
+                project_id: Some("p1".into()),
+                limit: Some(5),
+                scope: Some("mine".into()),
+                kind: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let mine_list = bob_mine["activity"].as_array().unwrap();
+        let mine_ids: Vec<&str> = mine_list.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(mine_ids, vec!["cap:c_to_bob", "kb:k_bob", "cap:c_bob_rep"]);
+        assert!(mine_list.iter().all(|x| x["related_to_me"] == true));
+        assert_eq!(mine_list[2]["source_kind"], "feishu_mention");
+
+        // scope=all 保留所有授权动态并正确标注 related_to_me 与 source_kind
+        let bob_all = team_activity(
+            State(h.clone()),
+            bob.clone(),
+            Query(ActivityQuery {
+                project_id: Some("p1".into()),
+                limit: Some(30),
+                scope: Some("all".into()),
+                kind: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let all_list = bob_all["activity"].as_array().unwrap();
+        assert_eq!(all_list.len(), 19);
+        let fs_kb = all_list.iter().find(|x| x["id"] == "kb:k_fs").unwrap();
+        assert_eq!(fs_kb["source_kind"], "feishu");
+        assert_eq!(fs_kb["related_to_me"], false);
+
+        // kind=kb 仅返回知识库动态
+        let kb_only = team_activity(
+            State(h.clone()),
+            alice,
+            Query(ActivityQuery {
+                project_id: Some("p1".into()),
+                limit: Some(20),
+                scope: Some("all".into()),
+                kind: Some("kb".into()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let kb_list = kb_only["activity"].as_array().unwrap();
+        assert_eq!(kb_list.len(), 2);
+        assert!(kb_list.iter().all(|x| x["kind"] == "kb"));
     }
 }
 
