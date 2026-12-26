@@ -762,6 +762,58 @@ pub async fn claim_dispatch(
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct BindDispatchTaskReq {
+    pub task_id: String,
+    #[serde(default)]
+    pub task_title: Option<String>,
+}
+
+/// 桌面端在 `create_task` 完成后立即回绑本机 `task_id`（幂等），确保运行期或跨重启时飞书取消能精准命中本机任务。
+pub async fn bind_dispatch_task(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<BindDispatchTaskReq>,
+) -> ApiResult {
+    let task_id = req.task_id.trim();
+    if task_id.is_empty() {
+        return Err(bad("task_id 不能为空"));
+    }
+    let clean_title = req
+        .task_title
+        .as_deref()
+        .map(|t| devpulse_feishu::clean_feishu_title(t, 72))
+        .filter(|s| !s.is_empty());
+    let mut conn = hub.db();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let user = hub.auth_db(&tx, &headers)?;
+    let owner: Option<String> = tx
+        .query_row("SELECT target_user_id FROM feishu_dispatches WHERE id=?1", [&id], |r| r.get(0))
+        .optional()?;
+    let Some(target_uid) = owner else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "派活任务不存在".into()));
+    };
+    if target_uid != user.id {
+        return Err(ApiError(StatusCode::FORBIDDEN, "无权更新他人派活任务".into()));
+    }
+    let now = now_ms();
+    tx.execute(
+        "UPDATE feishu_dispatches
+         SET task_id=?1, task_title=COALESCE(?2, task_title), updated_at=?3
+         WHERE id=?4",
+        params![task_id, clean_title, now, id],
+    )?;
+    tx.execute(
+        "UPDATE feishu_dispatch_actions
+         SET task_id=COALESCE(NULLIF(task_id,''), ?1)
+         WHERE dispatch_id=?2",
+        params![task_id, id],
+    )?;
+    tx.commit()?;
+    Ok(Json(json!({ "ok": true, "id": id, "task_id": task_id })))
+}
+
 #[derive(Deserialize)]
 pub struct DispatchResultReq {
     pub status: String,
@@ -957,10 +1009,11 @@ pub async fn report_result(
             )?;
         }
 
-        // 同步更新 feishu_capsule_cards 阶段、版本号与胶囊按钮令牌
+        // 同步更新 feishu_capsule_cards 阶段、版本号、胶囊终态与胶囊按钮令牌
         let mut release_tok_s5: Option<String> = None;
         let mut failed_toks: Option<(String, String)> = None;
         let mut linked_cap_meta: Option<(i64, String, Option<String>)> = None;
+        let mut done_cap_notify: Option<(Option<String>, Vec<(String, i64)>)> = None;
         if let Some(ref cid) = linked_capsule_id {
             let has_card: Option<(i64, i64, String, Option<String>)> = tx
                 .query_row(
@@ -976,6 +1029,12 @@ pub async fn report_result(
             if let Some((cur_rev, cap_no, proj_name, source_url)) = has_card {
                 let next_rev = cur_rev + 1;
                 linked_cap_meta = Some((cap_no, proj_name, source_url));
+                tx.execute(
+                    "UPDATE feishu_capsule_card_tokens
+                     SET consumed_at=?1
+                     WHERE capsule_id=?2 AND card_revision=?3 AND consumed_at IS NULL",
+                    params![now, cid, cur_rev],
+                )?;
                 if is_analysis_done {
                     tx.execute(
                         "UPDATE feishu_capsule_cards
@@ -992,12 +1051,6 @@ pub async fn report_result(
                          WHERE capsule_id=?3",
                         params![next_rev, now, cid],
                     )?;
-                    let _ = crate::feishu_sync::enqueue_writeback_in_tx(
-                        &tx,
-                        cid,
-                        "done",
-                        json!({ "note": short_summary }),
-                    );
                 } else if norm_status == "failed" {
                     tx.execute(
                         "UPDATE feishu_capsule_cards
@@ -1010,6 +1063,70 @@ pub async fn report_result(
                         failed_toks = Some((rt, pt));
                     }
                 }
+            }
+            // 执行完成：无论是否有卡片行，都必须同步把关联胶囊状态收敛为 done 并入队多维表完成回写，杜绝三端状态分裂
+            if norm_status == "completed" {
+                let cap_row: Option<(i64, String, String, String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT no, from_user, title, status, project_id FROM capsules WHERE id=?1",
+                        [cid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?;
+                if let Some((cap_no, from_user, cap_title, cur_cap_status, cap_pid)) = cap_row
+                    && !matches!(cur_cap_status.as_str(), "done" | "cancelled")
+                {
+                    tx.execute(
+                        "UPDATE capsules SET status='done', updated_at=?1 WHERE id=?2",
+                        params![now, cid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,actor_open_id,created_at)
+                         VALUES (?1,?2,?3,'status','done',?4,?5,?6)",
+                        params![
+                            new_id(),
+                            cid,
+                            user.id,
+                            user.display_name,
+                            (!open_id.is_empty()).then_some(open_id.as_str()),
+                            now
+                        ],
+                    )?;
+                    if !short_summary.trim().is_empty() {
+                        tx.execute(
+                            "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,actor_open_id,created_at)
+                             VALUES (?1,?2,?3,'comment',?4,?5,?6,?7)",
+                            params![
+                                new_id(),
+                                cid,
+                                user.id,
+                                format!("完成说明：{short_summary}"),
+                                user.display_name,
+                                (!open_id.is_empty()).then_some(open_id.as_str()),
+                                now
+                            ],
+                        )?;
+                    }
+                    let mut notes = Vec::new();
+                    if let Some(seq) = push_event(
+                        &tx,
+                        &from_user,
+                        &user.id,
+                        "capsule_status",
+                        cid,
+                        &format!("#H-{cap_no} 已完成"),
+                        &format!("{}：{cap_title}", user.display_name),
+                    )? {
+                        notes.push((from_user, seq));
+                    }
+                    done_cap_notify = Some((cap_pid, notes));
+                }
+                let _ = crate::feishu_sync::enqueue_writeback_in_tx(
+                    &tx,
+                    cid,
+                    "done",
+                    json!({ "note": short_summary }),
+                );
             }
         }
 
@@ -1025,7 +1142,7 @@ pub async fn report_result(
                 "任务已手动停止，胶囊状态同步更新",
             )?
         } else {
-            None
+            done_cap_notify
         };
 
         tx.commit()?;
@@ -4343,14 +4460,34 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         }
         hub.notify_writeback();
 
-        let stopped_card = task_result_card(
-            "cancelled",
-            &task_title,
-            project_name.as_deref(),
-            branch.as_deref(),
-            agent.as_deref(),
-            &summary,
-        );
+        let stopped_card = if let Some(ref cid) = linked_cap_id
+            && let Ok(Some((cap_no, proj_name, cap_title))) = hub.db().query_row(
+                "SELECT c.no, COALESCE(hp.name, ''), c.title
+                 FROM feishu_capsule_cards fc
+                 JOIN capsules c ON c.id = fc.capsule_id
+                 LEFT JOIN hub_projects hp ON hp.id = c.project_id
+                 WHERE fc.capsule_id=?1",
+                [cid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            ).optional()
+        {
+            cancelled_capsule_card(
+                cap_no,
+                project_name.as_deref().unwrap_or(proj_name.as_str()),
+                &cap_title,
+                &summary,
+                &actor_name,
+            )
+        } else {
+            task_result_card(
+                "cancelled",
+                &task_title,
+                project_name.as_deref(),
+                branch.as_deref(),
+                agent.as_deref(),
+                &summary,
+            )
+        };
         return Some(card_callback_response(
             "info",
             "已停止并取消任务",
@@ -4633,11 +4770,67 @@ fn sync_capsule_cancelled_in_tx(
         params![now, capsule_id],
     )?;
     tx.execute(
-        "UPDATE feishu_capsule_cards
-         SET card_stage='cancelled', card_revision=card_revision+1, active_dispatch_id=NULL, updated_at=?1
-         WHERE capsule_id=?2",
-        params![now, capsule_id],
+        "UPDATE feishu_capsule_card_tokens
+         SET consumed_at=?1, consumed_by_open_id=COALESCE(?2, consumed_by_open_id)
+         WHERE capsule_id=?3 AND consumed_at IS NULL",
+        params![now, actor_open_id, capsule_id],
     )?;
+    tx.execute(
+        "UPDATE feishu_capsule_cards
+         SET card_stage='cancelled', card_revision=card_revision+1, active_dispatch_id=NULL,
+             cancelled_by_name=?1, updated_at=?2
+         WHERE capsule_id=?3",
+        params![actor_name, now, capsule_id],
+    )?;
+    // 兜底取消任何仍处于在途状态的关联派活，确保四端状态完全收敛
+    let mut active_disps: Vec<(String, String, Option<String>, String, Option<String>)> = Vec::new();
+    {
+        let mut st = tx.prepare(
+            "SELECT id, target_user_id, task_id, status, reply_card_id
+             FROM feishu_dispatches
+             WHERE capsule_id=?1 AND status IN ('queued','running','awaiting_confirm')",
+        )?;
+        for row in st
+            .query_map([capsule_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .flatten()
+        {
+            active_disps.push(row);
+        }
+    }
+    let mut notes = Vec::new();
+    for (did, tuid, tid, st_name, card_mid) in active_disps {
+        tx.execute(
+            "UPDATE feishu_dispatches SET status='cancelled', updated_at=?1 WHERE id=?2",
+            params![now, did],
+        )?;
+        tx.execute("DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1", [&did])?;
+        let updated_acts = tx.execute(
+            "UPDATE feishu_dispatch_actions SET decision='cancel', decided_at=?1 WHERE dispatch_id=?2 AND decision IS NULL",
+            params![now, did],
+        )?;
+        if updated_acts == 0 && st_name == "running" {
+            let et = random_token("hexec");
+            let ct = random_token("hcan");
+            tx.execute(
+                "INSERT INTO feishu_dispatch_actions
+                 (token_execute, token_cancel, dispatch_id, task_id, target_user_id, authorized_open_id,
+                  task_title, summary, card_message_id, decision, decided_at, created_at)
+                 VALUES (?1,?2,?3,?4,?5,'',?6,'',?7,'cancel',?8,?8)",
+                params![et, ct, did, tid, tuid, cap_title, card_mid.unwrap_or_default(), now],
+            )?;
+        }
+        if let Some(seq) = push_event(
+            tx,
+            &tuid,
+            actor_uid,
+            "feishu_approval_decision",
+            &did,
+            &format!("#H-{cap_no} 已取消"),
+            &cap_title,
+        )? {
+            notes.push((tuid, seq));
+        }
+    }
     tx.execute(
         "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,actor_open_id,created_at)
          VALUES (?1,?2,?3,'status','cancelled',?4,?5,?6)",
@@ -4656,7 +4849,6 @@ fn sync_capsule_cancelled_in_tx(
             params![new_id(), capsule_id, actor_uid, reason, actor_name, actor_open_id, now],
         )?;
     }
-    let mut notes = Vec::new();
     for target in [Some(from_user.as_str()), to_user.as_deref()].into_iter().flatten() {
         if let Some(seq) = push_event(
             tx,

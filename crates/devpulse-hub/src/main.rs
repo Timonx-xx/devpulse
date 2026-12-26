@@ -1624,6 +1624,22 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
             "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at) VALUES (?1,?2,?3,'status','已从待认领池认领',?4,?5)",
             params![new_id(), id, u.id, u.display_name, now],
         )?;
+        let claimer_open_id: Option<String> = db
+            .query_row(
+                "SELECT open_id FROM feishu_member_bindings WHERE user_id=?1",
+                [&u.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let _ = feishu_sync::enqueue_writeback_in_tx(
+            &db,
+            &id,
+            "claim",
+            json!({
+                "assignee_open_id": claimer_open_id.unwrap_or_default(),
+                "assignee_name": u.display_name,
+            }),
+        )?;
         let card_rev_opt = advance_feishu_capsule_card_in_tx(&db, &id, "claimed_idle", now)?;
         let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [&id], capsule_row)?;
         let sm = c["source_meta"].clone();
@@ -1654,6 +1670,14 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
         feishu_bot::spawn_sync_capsule_card_update(hub.clone(), id.clone(), rev);
     }
     let writeback = feishu_sync::maybe_writeback_claim(&hub, &id, &source_meta, &user.id, &user.display_name).await;
+    if writeback.get("ok").and_then(Value::as_bool) == Some(true) {
+        let _ = hub.db().execute(
+            "DELETE FROM bitable_writeback_outbox WHERE capsule_id=?1 AND stage='claim'",
+            [&id],
+        );
+    } else if writeback.get("attempted").and_then(Value::as_bool) == Some(true) {
+        hub.notify_writeback();
+    }
     Ok(Json(json!({"ok": true, "capsule": capsule, "writeback": writeback})))
 }
 
@@ -1819,8 +1843,8 @@ fn advance_feishu_capsule_card_in_tx(
     tx.execute(
         "UPDATE feishu_capsule_card_tokens
          SET consumed_at=?1
-         WHERE capsule_id=?2 AND card_revision=?3 AND consumed_at IS NULL",
-        params![now, capsule_id, rev],
+         WHERE capsule_id=?2 AND consumed_at IS NULL",
+        params![now, capsule_id],
     )?;
     if target_stage == "pool" {
         tx.execute(
@@ -1947,6 +1971,15 @@ async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
                 params![new_id(), id, u.id, u.display_name, now],
             )?;
             let rev = advance_feishu_capsule_card_in_tx(&tx, &id, "cancelled", now)?;
+            let _ = tx.execute(
+                "UPDATE feishu_capsule_cards SET cancelled_by_name=?1 WHERE capsule_id=?2",
+                params![u.display_name, id],
+            );
+            let _ = tx.execute(
+                "UPDATE feishu_dispatches SET status='cancelled', updated_at=?1
+                 WHERE capsule_id=?2 AND status IN ('queued','running','awaiting_confirm')",
+                params![now, id],
+            );
             let wb = feishu_sync::enqueue_writeback_in_tx(
                 &tx,
                 &id,
@@ -2305,6 +2338,10 @@ async fn cancel_capsule_inner(
 
         let _ = attachment_store::cleanup_capsule_attachments(&tx, hub.objects_dir.as_deref(), id);
         let card_rev_opt = advance_feishu_capsule_card_in_tx(&tx, id, "cancelled", now)?;
+        let _ = tx.execute(
+            "UPDATE feishu_capsule_cards SET cancelled_by_name=?1 WHERE capsule_id=?2",
+            params![u.display_name, id],
+        );
         let enqueued_wb = feishu_sync::enqueue_writeback_in_tx(
             &tx,
             id,
@@ -2400,8 +2437,43 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
             )?;
         }
         let card_rev_opt = match req.status.as_str() {
-            "accepted" => advance_feishu_capsule_card_in_tx(&db, &id, "claimed_idle", now)?,
-            "done" => advance_feishu_capsule_card_in_tx(&db, &id, "done", now)?,
+            "accepted" => {
+                let claimer_open_id: Option<String> = db
+                    .query_row(
+                        "SELECT open_id FROM feishu_member_bindings WHERE user_id=?1",
+                        [&u.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let _ = feishu_sync::enqueue_writeback_in_tx(
+                    &db,
+                    &id,
+                    "claim",
+                    json!({
+                        "assignee_open_id": claimer_open_id.unwrap_or_default(),
+                        "assignee_name": u.display_name,
+                    }),
+                )?;
+                advance_feishu_capsule_card_in_tx(&db, &id, "claimed_idle", now)?
+            }
+            "done" => {
+                let _ = db.execute(
+                    "UPDATE feishu_dispatches SET status='completed', updated_at=?1
+                     WHERE capsule_id=?2 AND status IN ('queued','running','awaiting_confirm')",
+                    params![now, id],
+                );
+                let _ = db.execute(
+                    "DELETE FROM feishu_dispatch_actions WHERE dispatch_id IN (SELECT id FROM feishu_dispatches WHERE capsule_id=?1)",
+                    [&id],
+                );
+                let _ = feishu_sync::enqueue_writeback_in_tx(
+                    &db,
+                    &id,
+                    "done",
+                    json!({ "note": note.as_deref().unwrap_or("") }),
+                )?;
+                advance_feishu_capsule_card_in_tx(&db, &id, "done", now)?
+            }
             _ => None,
         };
         let other = if c["to_user"] == u.id.as_str() { c["from_user"].as_str() } else { c["to_user"].as_str() }.unwrap_or("").to_string();
@@ -2428,9 +2500,27 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         feishu_bot::spawn_sync_capsule_card_update(hub.clone(), id.clone(), rev);
     }
     let writeback = if req.status == "done" {
-        feishu_sync::maybe_writeback_done(&hub, &id, &source_meta, note.as_deref()).await
+        let wb = feishu_sync::maybe_writeback_done(&hub, &id, &source_meta, note.as_deref()).await;
+        if wb.get("ok").and_then(Value::as_bool) == Some(true) {
+            let _ = hub.db().execute(
+                "DELETE FROM bitable_writeback_outbox WHERE capsule_id=?1 AND stage='done'",
+                [&id],
+            );
+        } else if wb.get("attempted").and_then(Value::as_bool) == Some(true) {
+            hub.notify_writeback();
+        }
+        wb
     } else if req.status == "accepted" {
-        feishu_sync::maybe_writeback_claim(&hub, &id, &source_meta, &actor_id, &actor_name).await
+        let wb = feishu_sync::maybe_writeback_claim(&hub, &id, &source_meta, &actor_id, &actor_name).await;
+        if wb.get("ok").and_then(Value::as_bool) == Some(true) {
+            let _ = hub.db().execute(
+                "DELETE FROM bitable_writeback_outbox WHERE capsule_id=?1 AND stage='claim'",
+                [&id],
+            );
+        } else if wb.get("attempted").and_then(Value::as_bool) == Some(true) {
+            hub.notify_writeback();
+        }
+        wb
     } else {
         json!({"attempted": false})
     };
@@ -2980,6 +3070,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/bot/reconnect", post(feishu_bot::reconnect))
         .route("/api/feishu/dispatches/pending", get(feishu_bot::pending_dispatches))
         .route("/api/feishu/dispatches/{id}/claim", post(feishu_bot::claim_dispatch))
+        .route("/api/feishu/dispatches/{id}/bind-task", post(feishu_bot::bind_dispatch_task))
         .route(
             "/api/feishu/dispatches/{id}/result",
             get(feishu_bot::get_dispatch_result).post(feishu_bot::report_result),
