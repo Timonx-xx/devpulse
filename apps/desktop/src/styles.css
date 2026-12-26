@@ -2339,3 +2339,39 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .source-badge { display: inline-flex; align-items: center; gap: 4px; flex: none; vertical-align: middle; }
 .source-badge-feishu { background: var(--feishu-badge-bg); color: var(--feishu-badge-text); }
 .kb-src-badge { padding: 0 5px; font-size: 11px; line-height: 17px; }
+
+/* 三步首次引导向导与安全示例任务卡 */
+.onboarding-wizard { display: flex; flex-direction: column; gap: 12px; }
+.ob-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ob-head-l, .ob-head-r { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ob-stepper { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; list-style: none; margin: 0; padding: 0; }
+.ob-step-btn { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border: 1px solid var(--sep); border-radius: var(--r-md); background: var(--win); text-align: left; transition: border-color var(--t-fast), background var(--t-fast); }
+.ob-step-btn:hover { background: var(--fill); }
+.ob-step.active .ob-step-btn { border-color: var(--chip-on-bd); background: var(--chip-on-bg); }
+.ob-step.done .ob-step-btn { border-color: color-mix(in srgb, var(--ok) 45%, var(--sep)); }
+.ob-step-num { flex: none; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; font-size: 11px; font-weight: 600; background: var(--fill2); color: var(--l2); }
+.ob-step.active .ob-step-num { background: var(--accent); color: #fff; }
+.ob-step.done .ob-step-num { background: var(--ok); color: #fff; }
+.ob-step-tx { display: flex; flex-direction: column; min-width: 0; }
+.ob-step-tx b { font-size: 12.5px; line-height: 1.3; }
+.ob-step-tx small { font-size: 11px; color: var(--l2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ob-body { display: flex; flex-direction: column; gap: 10px; }
+.ob-subhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ob-subhead p { margin: 2px 0 0; }
+.ob-subhead-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ob-agent-grid, .ob-proj-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.ob-sample-grid, .nt-sample-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ob-choice-card, .nt-sample-card { display: flex; flex-direction: column; gap: 4px; padding: 10px 11px; border: 1px solid var(--sep); border-radius: var(--r-md); background: var(--win); text-align: left; transition: border-color var(--t-fast), background var(--t-fast); }
+.ob-choice-card:hover, .nt-sample-card:hover { background: var(--fill); border-color: var(--edge); }
+.ob-choice-card.sel { border-color: var(--chip-on-bd); background: var(--chip-on-bg); }
+.ob-choice-top, .nt-sample-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ob-choice-top b, .nt-sample-top b { font-size: 13px; }
+.ob-choice-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ob-sample-card .ob-choice-desc { white-space: normal; }
+.ob-inline-fix { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: var(--r-md); background: var(--fill); }
+.ob-sample-preview { padding: 8px 10px; border-radius: var(--r-md); background: var(--fill); display: flex; flex-direction: column; gap: 3px; }
+.ob-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--sep); }
+.nt-samples { display: flex; flex-direction: column; gap: 6px; width: 100%; margin-top: 4px; }
+@media (max-width: 720px) {
+  .ob-stepper, .ob-agent-grid, .ob-proj-grid, .ob-sample-grid, .nt-sample-grid { grid-template-columns: minmax(0, 1fr); }
+}

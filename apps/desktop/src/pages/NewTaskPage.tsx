@@ -9,7 +9,8 @@ import { actions, activeSpaceOf, getState, scopedProjectsOf, scopedTasksOf, toas
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
-import { HumanErrorCard, PilotChecklist } from "../components/PilotChecklist";
+import { HumanErrorCard } from "../components/PilotChecklist";
+import { OnboardingWizard } from "../components/OnboardingWizard";
 import { TaskRequirementModal, type DraftRequirementValue } from "../components/DriftWidgets";
 import { KbContextBill } from "../components/KbContextBill";
 import { confirmDialog } from "../components/Modals";
@@ -21,7 +22,7 @@ import { Toolbar } from "../components/Toolbar";
 import { buildPilotFunnel, humanizePilotError, probeHint, type PilotActionKind, type PilotStage } from "../pilot";
 import { projectOptions, validProjectId } from "../projects";
 import { RECHECK_MS, agentState, codexState, probeWithRetry } from "../agentProbe";
-import { completeOnboarding, needsOnboarding, takePilotReopen } from "../onboarding";
+import { completeOnboarding, needsOnboarding, sampleTasksForMode, takePilotReopen, type SampleTaskTemplate } from "../onboarding";
 import { computeNewTaskCanvasLayout, type NewTaskCanvasLayout } from "../newTaskLayout";
 
 // 探测结果只缓存「已就绪」；未就绪的结论随时可能过期，每次进入都重新探测
@@ -35,7 +36,10 @@ export function resetPilotPageCaches() {
   for (const k of Object.keys(agentProbeCache)) delete agentProbeCache[k];
 }
 
-export async function addProjectFlow(onError?: (raw: string) => void): Promise<string | null> {
+export async function addProjectFlow(
+  onError?: (raw: string) => void,
+  opts?: { skipScaffoldPrompt?: boolean },
+): Promise<string | null> {
   const dir = await open({ directory: true, multiple: false, title: "选择 Git 仓库" });
   if (!dir || Array.isArray(dir)) return null;
   try {
@@ -49,6 +53,7 @@ export async function addProjectFlow(onError?: (raw: string) => void): Promise<s
       return p.id;
     }
     toast("已添加项目", p.name, "success");
+    if (opts?.skipScaffoldPrompt) return p.id;
     const ds = await api.projectDocs(p.id).catch(() => null);
     if (ds && !ds.has_kb_dirs) {
       const ok = await confirmDialog(
@@ -494,35 +499,46 @@ export function NewTaskPage({
     localStorage.setItem("dp.lastAgent", nextId);
   };
 
-  const start = async () => {
-    if (!prompt.trim() || busy || noImage) return;
-    if (!scratch && !projectId) {
+  const start = async (override?: {
+    prompt?: string;
+    scratch?: boolean;
+    projectId?: string;
+    readOnly?: boolean;
+  }) => {
+    const nextPrompt = override?.prompt ?? prompt;
+    const nextScratch = override?.scratch ?? scratch;
+    const nextProjectId = override?.projectId ?? projectId;
+    const nextReadOnly = override?.readOnly ?? readOnly;
+    const nextProject = projects.find((p) => p.id === nextProjectId) ?? null;
+    const nextHasLocalRepo = !!nextProject?.local_path;
+    if (!nextPrompt.trim() || busy || noImage) return;
+    if (!nextScratch && !nextProjectId) {
       toast("请先选择项目", "或切换为临时会话", "warn");
       return;
     }
     setBusy(true);
     setLastFailure(null);
     try {
-      localStorage.setItem("dp.lastProject", projectId);
+      localStorage.setItem("dp.lastProject", nextProjectId);
       localStorage.setItem("dp.lastAgent", agentId);
       const mc = await prepareModel();
       const d = await api.createTask(
         {
           source: fromCapsule?.source ?? (fromFeishu ? { kind: "feishu", name: fromFeishu.author } : { kind: "desktop" }),
           title: fromCapsule ? `#H-${fromCapsule.no} ${fromCapsule.title}` : fromFeishu ? fromFeishu.title : null,
-          project_id: scratch ? null : projectId,
+          project_id: nextScratch ? null : nextProjectId,
           space_id: activeSpace?.id ?? null,
-          scratch,
-          in_place: hasLocalRepo ? inPlace : false,
-          base_ref: !scratch && hasLocalRepo && !inPlace ? baseRef : null,
+          scratch: nextScratch,
+          in_place: nextHasLocalRepo ? inPlace : false,
+          base_ref: !nextScratch && nextHasLocalRepo && !inPlace ? baseRef : null,
           engine: agentId,
         },
-        prompt,
+        nextPrompt,
         att.list.map((a) => a.path),
         mc.model,
         mc.effort,
         {
-          read_only: readOnly,
+          read_only: nextReadOnly,
           pinned_kb: pinnedKb,
           excluded_kb: excludedKb,
           task_profile: taskProfileOverride,
@@ -532,9 +548,9 @@ export function NewTaskPage({
       if (fromFeishu) {
         await api.feishuSetItemStatus(fromFeishu.itemId, "converted", d.task.id).catch(() => {});
       }
-      if (!scratch && reqDraft) {
+      if (!nextScratch && reqDraft) {
         await api.driftTaskSpecSave({ task_id: d.task.id, ...reqDraft }).catch(() => {});
-      } else if (!scratch && fromFeishu?.itemType === "requirement") {
+      } else if (!nextScratch && fromFeishu?.itemType === "requirement") {
         await api
           .driftTaskSpecSave({
             task_id: d.task.id,
@@ -726,6 +742,29 @@ export function NewTaskPage({
     completeOnboarding().catch(() => {});
   };
 
+  const applySampleTask = (sample: SampleTaskTemplate, runNow: boolean) => {
+    const useScratch = sample.scratchOnly || (!projectId && !hasLocalRepo) || scratch;
+    setScratch(useScratch);
+    setReadOnly(sample.readOnly);
+    setPrompt(sample.prompt);
+    dismissPilot();
+    if (runNow) {
+      void start({
+        prompt: sample.prompt,
+        scratch: useScratch,
+        projectId: useScratch ? "" : projectId,
+        readOnly: sample.readOnly,
+      });
+    } else {
+      toast("已填入示例任务", "默认开启「先只读分析」，你可以直接发送或按需修改", "info");
+    }
+  };
+
+  const sampleTemplates = useMemo(
+    () => sampleTasksForMode(!scratch && hasLocalRepo, inTeam),
+    [scratch, hasLocalRepo, inTeam],
+  );
+
   const agentReady = probeState === "ready" ? true
     : agentProbing || probeState === "unavailable" ? null
     : probeState ? false
@@ -791,15 +830,38 @@ export function NewTaskPage({
       </div>
       <div className="nt-dock">
         {showPilotChecklist && (
-          <PilotChecklist
-            agentId={agentId}
+          <OnboardingWizard
+            agents={agents}
+            discovered={discovered}
+            selectedAgentId={agentId}
+            onSelectAgent={onSelectAgent}
+            agentReady={agentReady}
+            agentProbing={agentProbing}
+            agentHint={agentHint}
             funnel={funnel}
-            busy={envChecking || agentsScanning || agentProbing || manualRechecking || manualProbe.state.running}
+            projects={projects}
+            selectedProjectId={projectId}
+            scratch={scratch}
+            inTeam={inTeam}
+            busy={busy || envChecking || agentsScanning || agentProbing || manualRechecking || manualProbe.state.running}
+            onSelectProject={(id) => {
+              setScratch(false);
+              setProjectId(id);
+              setLastFailure(null);
+            }}
+            onSelectScratch={() => {
+              setScratch(true);
+              setLastFailure(null);
+            }}
+            onAddProject={() => addProjectFlow((raw) => setLastFailure({ stage: "project", raw }), { skipScaffoldPrompt: true })}
             onAction={handlePilotAction}
-            onDismiss={dismissPilot}
+            onOpenEnvCheck={() => actions.go({ kind: "settings", pane: "env_check" })}
+            onOpenTeamConnect={() => actions.enterNewTeamConnect()}
+            onApplySample={applySampleTask}
+            onSkip={dismissPilot}
           />
         )}
-        {lastFailure && lastFailureHint && (!showPilotChecklist || funnel.firstTaskSucceeded) && (
+        {lastFailure && lastFailureHint && (
           <HumanErrorCard
             agentId={agentId}
             agentName={activeName}
@@ -991,7 +1053,7 @@ export function NewTaskPage({
             </div>
             <div className="bar-end">
               {prompt.length >= COUNT_FROM && <span className="cnt">{prompt.length.toLocaleString()} 字</span>}
-              <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={start}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
+              <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={() => start()}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
             </div>
           </div>
         </div>
@@ -1027,7 +1089,37 @@ export function NewTaskPage({
               <Icon name="team" size={13} />团队协作
             </button>
           )}
+          <button type="button" className="nt-quick-btn" onClick={() => actions.go({ kind: "settings", pane: "env_check" })}>
+            <Icon name="shield" size={13} />环境自检
+          </button>
+          <button type="button" className="nt-quick-btn" onClick={() => setPilotForcedOpen(true)}>
+            <Icon name="spark" size={13} />首次向导
+          </button>
         </div>
+        {recentTasks.length === 0 && !showPilotChecklist && (
+          <div className="nt-samples" data-testid="nt-sample-tasks" aria-label="安全示例任务">
+            <div className="nt-recent-h">
+              <span>试试示例任务</span>
+              <span>只看不改 · 点一下即可试跑</span>
+            </div>
+            <div className="nt-sample-grid">
+              {sampleTemplates.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className="nt-sample-card"
+                  onClick={() => applySampleTask(s, false)}
+                >
+                  <div className="nt-sample-top">
+                    <b>{s.title}</b>
+                    <span className="pill team-st-ok">{s.badge}</span>
+                  </div>
+                  <div className="muted small">{s.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         {recentTasks.length > 0 && (
           <div className="nt-recent" data-testid="nt-recent-tasks">
             <div className="nt-recent-h">

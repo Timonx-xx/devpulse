@@ -16,6 +16,7 @@ import { Splitter } from "./Splitter";
 import { NavLight, type NavTone } from "./Status";
 import { SideToggle } from "./Toolbar";
 import { openSearch } from "../search";
+import { reopenOnboardingWizard } from "../onboarding";
 import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 
@@ -399,6 +400,25 @@ export function Sidebar() {
             加入或部署团队…
           </MenuItem>
           <hr />
+          <MenuItem
+            icon="shield"
+            onClick={() => {
+              setSpaceMenuOpen(false);
+              actions.go({ kind: "settings", pane: "env_check" });
+            }}
+          >
+            环境自检中心…
+          </MenuItem>
+          <MenuItem
+            icon="spark"
+            onClick={() => {
+              setSpaceMenuOpen(false);
+              reopenOnboardingWizard();
+              actions.go({ kind: "new" });
+            }}
+          >
+            首次使用向导…
+          </MenuItem>
           <MenuItem
             icon="info"
             onClick={() => {
