@@ -198,6 +198,34 @@ export function TeamPage({ connectMode = false, storeItem }: { connectMode?: boo
 
 type GuideMode = "solo" | "join" | "deploy";
 
+export type SetupTokenFieldMode = "hidden" | "required" | "legacy_optional";
+
+/** 判断输入是否为结构完整、可用于探测的 http(s) Hub 地址。 */
+export function isProbableHubUrl(raw: string): boolean {
+  const clean = raw.trim().replace(/\/+$/, "");
+  if (!(clean.startsWith("http://") || clean.startsWith("https://"))) return false;
+  try {
+    const parsed = new URL(clean);
+    return parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 决定创建团队表单中「初始化口令」字段的展示与校验模式：
+ * - 新版 Hub 明确返回 `setup_token_required === true` → 展示必填字段；
+ * - 新版 Hub 明确返回 `setup_token_required === false` / 尚未探测 / 已初始化或已关闭 → 完全隐藏不占位；
+ * - 旧版 Hub 未返回该标记（`null`/`undefined`）→ 兼容旧行为，展示选填字段并注明。
+ */
+export function resolveSetupTokenMode(probe: HubProbeResult | null | undefined): SetupTokenFieldMode {
+  if (!probe) return "hidden";
+  if (probe.initialized || probe.closed) return "hidden";
+  if (probe.setup_token_required === true) return "required";
+  if (probe.setup_token_required === false) return "hidden";
+  return "legacy_optional";
+}
+
 function Connect({
   initialUrl,
   reconnectSpace,
@@ -221,6 +249,79 @@ function Connect({
   const [connectErr, setConnectErr] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<HubProbeResult | null>(null);
+  const [setupProbeState, setSetupProbeState] = useState<{ url: string; result: HubProbeResult } | null>(null);
+  const [setupProbing, setSetupProbing] = useState(false);
+  const [setupTokenErr, setSetupTokenErr] = useState<string | null>(null);
+  const setupProbeSeq = useRef(0);
+  const setupTokenInputRef = useRef<HTMLInputElement | null>(null);
+
+  const cleanUrlNow = url.trim().replace(/\/+$/, "");
+  const activeSetupProbe = setupProbeState && setupProbeState.url === cleanUrlNow ? setupProbeState.result : null;
+  const setupTokenMode = resolveSetupTokenMode(activeSetupProbe);
+
+  const probeSetupUrl = async (targetUrl: string, silent = false): Promise<HubProbeResult | null> => {
+    const clean = targetUrl.trim().replace(/\/+$/, "");
+    if (!isProbableHubUrl(clean)) {
+      setSetupProbeState(null);
+      setSetupTokenErr(null);
+      if (!silent) toast("地址格式不对", "请填写完整的 http:// 或 https:// 团队中心地址", "warn");
+      return null;
+    }
+    const seq = ++setupProbeSeq.current;
+    setSetupProbing(true);
+    if (!silent) setConnectErr(null);
+    try {
+      const res = await api.hubProbe(clean, null);
+      if (setupProbeSeq.current !== seq) return null;
+      setSetupProbeState({ url: clean, result: res });
+      if (res.setup_token_required === false) {
+        setSetupTokenErr(null);
+        setF((cur) => (cur.setup_token ? { ...cur, setup_token: "" } : cur));
+      }
+      if (!silent) {
+        if (res.closed) {
+          toast("该团队中心已关闭", clean, "warn");
+        } else if (res.initialized) {
+          toast("该团队中心已初始化", "如需加入请切回「加入已有团队」", "info");
+        } else if (res.setup_token_required === true) {
+          toast("已检测到初始化口令保护", "请填写服务器配置的初始化口令", "info");
+        } else if (res.setup_token_required === false) {
+          toast("中心已就绪", "服务器未设置初始化口令，可直接创建首位管理员", "success");
+        } else {
+          toast("中心已就绪（旧版 Hub）", "未声明初始化口令状态，若服务器已配置可按需填写", "info");
+        }
+      }
+      return res;
+    } catch (e) {
+      if (setupProbeSeq.current !== seq) return null;
+      setSetupProbeState(null);
+      if (!silent) {
+        const raw = errText(e);
+        setConnectErr(raw);
+      }
+      return null;
+    } finally {
+      if (setupProbeSeq.current === seq) {
+        setSetupProbing(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (guide !== "deploy") return;
+    if (!isProbableHubUrl(cleanUrlNow)) {
+      setupProbeSeq.current += 1;
+      setSetupProbeState(null);
+      setSetupProbing(false);
+      setSetupTokenErr(null);
+      return;
+    }
+    if (setupProbeState?.url === cleanUrlNow) return;
+    const timer = setTimeout(() => {
+      void probeSetupUrl(cleanUrlNow, true);
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [guide, cleanUrlNow, setupProbeState?.url]);
 
   const probeReconnectUrl = async () => {
     const cleanUrl = url.trim().replace(/\/+$/, "");
@@ -251,13 +352,14 @@ function Connect({
 
   const validateAndSubmit = async (authKind: "login" | "register" | "setup") => {
     setConnectErr(null);
+    setSetupTokenErr(null);
     const cleanUrl = url.trim().replace(/\/+$/, "");
     if (!cleanUrl || cleanUrl === "http://" || cleanUrl === "https://") {
       toast("请填写团队中心地址", "例如 http://192.168.1.10:7878 或公司内网域名", "warn");
       return;
     }
-    if (!(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://"))) {
-      toast("地址格式不对", "请以 http:// 或 https:// 开头", "warn");
+    if (!isProbableHubUrl(cleanUrl)) {
+      toast("地址格式不对", "请以 http:// 或 https:// 开头并包含有效主机名", "warn");
       return;
     }
     const username = f.username.trim();
@@ -273,6 +375,14 @@ function Connect({
       toast("密码太短", "密码至少 6 位", "warn");
       return;
     }
+    if (authKind === "setup" && setupTokenMode === "required" && !f.setup_token.trim()) {
+      const msg = "服务器已设置初始化口令，请填写初始化口令后再试";
+      setSetupTokenErr("请填写初始化口令");
+      setConnectErr(msg);
+      toast("请填写初始化口令", "该团队中心已开启初始化口令保护，请向服务器管理员获取后填写", "warn");
+      setTimeout(() => setupTokenInputRef.current?.focus(), 0);
+      return;
+    }
 
     setBusy(true);
     try {
@@ -284,12 +394,46 @@ function Connect({
         toast("已切换团队中心并重新登录", switched.message, "success");
         return;
       }
+
+      let effectiveSetupMode: SetupTokenFieldMode = setupTokenMode;
+      if (authKind === "setup") {
+        let latestProbe = setupProbeState?.url === cleanUrl ? setupProbeState.result : null;
+        if (!latestProbe) {
+          const seq = ++setupProbeSeq.current;
+          latestProbe = await api.hubProbe(cleanUrl, null);
+          if (setupProbeSeq.current === seq) {
+            setSetupProbeState({ url: cleanUrl, result: latestProbe });
+          }
+        }
+        if (latestProbe.closed) {
+          const msg = "该团队中心已关闭，无法创建团队";
+          setConnectErr(msg);
+          toast("初始化失败", humanizePilotError(msg, "team").title, "error");
+          return;
+        }
+        if (latestProbe.initialized) {
+          const msg = "团队中心已初始化，请登录或使用邀请码加入";
+          setConnectErr(msg);
+          toast("该中心已初始化", humanizePilotError(msg, "team").title, "warn");
+          return;
+        }
+        effectiveSetupMode = resolveSetupTokenMode(latestProbe);
+        if (effectiveSetupMode === "required" && !f.setup_token.trim()) {
+          const msg = "服务器已设置初始化口令，请填写初始化口令后再试";
+          setSetupTokenErr("请填写初始化口令");
+          setConnectErr(msg);
+          toast("请填写初始化口令", "该团队中心已开启初始化口令保护，请向服务器管理员获取后填写", "warn");
+          setTimeout(() => setupTokenInputRef.current?.focus(), 0);
+          return;
+        }
+      }
+
       const payload = {
         username,
         password: f.password,
         display_name: f.display_name.trim(),
         invite_code: f.invite_code.trim(),
-        setup_token: authKind === "setup" ? f.setup_token : undefined,
+        setup_token: authKind === "setup" && effectiveSetupMode !== "hidden" ? f.setup_token : undefined,
         team_name: authKind === "setup" ? f.team_name.trim() : undefined,
       };
       const space = await api.hubAuth(cleanUrl, authKind, payload);
@@ -304,6 +448,10 @@ function Connect({
     } catch (e) {
       const raw = errText(e);
       setConnectErr(raw);
+      if (authKind === "setup" && /初始化口令|setup_token/i.test(raw)) {
+        setSetupTokenErr(/请填写|必填|缺少|不能为空/.test(raw) ? "请填写初始化口令" : "初始化口令不正确，请核对后重试");
+        setTimeout(() => setupTokenInputRef.current?.focus(), 0);
+      }
       const hint = humanizePilotError(raw, "team");
       toast(authKind === "setup" ? "初始化失败" : authKind === "register" ? "加入失败" : "登录失败", hint.title, "error");
     } finally {
@@ -607,12 +755,25 @@ function Connect({
                   <div className="team-form-grid">
                     <label className="field">
                       <span>团队中心地址</span>
-                      <input
-                        className="input"
-                        value={url}
-                        onChange={(e) => setUrl(e.target.value)}
-                        placeholder="例如 http://192.168.1.10:7878"
-                      />
+                      <div className="mig-inline">
+                        <input
+                          className="input"
+                          value={url}
+                          onChange={(e) => {
+                            setUrl(e.target.value);
+                            setSetupTokenErr(null);
+                          }}
+                          placeholder="例如 http://192.168.1.10:7878"
+                        />
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={setupProbing || busy || !isProbableHubUrl(cleanUrlNow)}
+                          onClick={() => void probeSetupUrl(cleanUrlNow, false)}
+                        >
+                          {setupProbing ? "检测中…" : "检查状态"}
+                        </button>
+                      </div>
                     </label>
                     <label className="field">
                       <span>团队名称（选填）</span>
@@ -625,10 +786,82 @@ function Connect({
                     </label>
                   </div>
                   <HttpWarning url={url} />
-                  <label className="field">
-                    <span>初始化口令（服务器设置后必填）</span>
-                    <input className="input" type="password" value={f.setup_token} onChange={(e) => setF({ ...f, setup_token: e.target.value })} />
-                  </label>
+                  {activeSetupProbe?.initialized && (
+                    <div className="banner warn">
+                      <Icon name="alert" />
+                      <span className="banner-t">这台团队中心已经初始化过了，如需加入请使用账号登录或邀请码注册。</span>
+                      <button type="button" className="btn small" onClick={() => setGuide("join")}>切到加入已有团队</button>
+                    </div>
+                  )}
+                  {activeSetupProbe?.closed && (
+                    <div className="banner warn">
+                      <Icon name="alert" />
+                      <span className="banner-t">这台团队中心已关闭，无法继续创建团队。</span>
+                    </div>
+                  )}
+                  {setupTokenMode === "required" && (
+                    <label className="field">
+                      <span>
+                        初始化口令<em className="team-req" aria-hidden="true">*</em>
+                        <span className="muted small">（服务器已开启口令保护，必填）</span>
+                      </span>
+                      <input
+                        ref={setupTokenInputRef}
+                        className={"input" + (setupTokenErr ? " is-error" : "")}
+                        aria-label="初始化口令"
+                        aria-required="true"
+                        aria-invalid={!!setupTokenErr}
+                        required
+                        type="password"
+                        autoComplete="off"
+                        value={f.setup_token}
+                        onChange={(e) => {
+                          setF({ ...f, setup_token: e.target.value });
+                          if (setupTokenErr) {
+                            setSetupTokenErr(null);
+                            setConnectErr(null);
+                          }
+                        }}
+                        placeholder="请输入服务器配置的初始化口令"
+                      />
+                      {setupTokenErr ? (
+                        <small className="team-field-err" role="alert">{setupTokenErr}</small>
+                      ) : (
+                        <small className="team-field-hint">
+                          请向部署此服务器的运维/管理员获取 <code>DEVPULSE_HUB_SETUP_TOKEN</code>；它与团队备份恢复口令不同。
+                        </small>
+                      )}
+                    </label>
+                  )}
+                  {setupTokenMode === "legacy_optional" && (
+                    <label className="field">
+                      <span>初始化口令（旧版中心兼容 · 选填）</span>
+                      <input
+                        ref={setupTokenInputRef}
+                        className={"input" + (setupTokenErr ? " is-error" : "")}
+                        aria-label="初始化口令"
+                        aria-invalid={!!setupTokenErr}
+                        type="password"
+                        autoComplete="off"
+                        value={f.setup_token}
+                        onChange={(e) => {
+                          setF({ ...f, setup_token: e.target.value });
+                          if (setupTokenErr) {
+                            setSetupTokenErr(null);
+                            setConnectErr(null);
+                          }
+                        }}
+                        placeholder="若服务器设置了初始化口令请填写，未设置可留空"
+                      />
+                      {setupTokenErr ? (
+                        <small className="team-field-err" role="alert">{setupTokenErr}</small>
+                      ) : (
+                        <small className="team-field-hint">
+                          当前团队中心为旧版，未声明是否设置了初始化口令，已按旧版兼容方式保留选填框；未设置时留空即可，建议同步升级 Hub。
+                        </small>
+                      )}
+                    </label>
+                  )}
                   <div className="team-form-grid">
                     <label className="field">
                       <span>管理员用户名</span>

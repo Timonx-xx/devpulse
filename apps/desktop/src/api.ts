@@ -1072,6 +1072,8 @@ export interface HubProbeResult {
   team_id_status: "match" | "mismatch" | "uninitialized" | "unknown" | "unverified";
   can_import: boolean;
   can_switch_to: boolean;
+  /** Hub `/api/health` 声明是否设置了初始化口令：`true` 必填、`false` 未设置、`null`/`undefined` 为旧版 Hub */
+  setup_token_required?: boolean | null;
 }
 
 export interface HubSwitchResult {

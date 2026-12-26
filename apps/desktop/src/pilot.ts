@@ -31,6 +31,9 @@ export type PilotErrorCategory =
   | "network"
   | "permission"
   | "invite_invalid"
+  | "setup_token_required"
+  | "setup_token_invalid"
+  | "team_already_initialized"
   | "team_unreachable"
   | "auth_failed"
   | "unknown";
@@ -319,14 +322,81 @@ export function humanizePilotError(
     };
   }
 
-  // 6. 团队连接 / 邀请码相关错误
+  // 6. 团队连接 / 初始化口令 / 邀请码相关错误
   if (
     stage === "team" ||
+    low.includes("初始化口令") ||
+    low.includes("setup_token") ||
+    low.includes("devpulse_hub_setup_token") ||
+    low.includes("已初始化") ||
     low.includes("邀请码") ||
     low.includes("invite") ||
     low.includes("team hub") ||
     low.includes("团队中心")
   ) {
+    if (
+      low.includes("初始化口令") ||
+      low.includes("setup_token") ||
+      low.includes("devpulse_hub_setup_token")
+    ) {
+      const missing =
+        low.includes("请填写") ||
+        low.includes("必填") ||
+        low.includes("缺少") ||
+        low.includes("不能为空") ||
+        low.includes("未填写");
+      if (missing) {
+        return {
+          category: "setup_token_required",
+          title: "该团队中心要求填写初始化口令",
+          summary: "这台服务器启动时开启了初始化口令保护，必须填入正确口令才能创建首位管理员。",
+          steps: [
+            "向部署这台团队中心的运维或管理员索取初始化口令（环境变量 DEVPULSE_HUB_SETUP_TOKEN 的值）",
+            "在上方「初始化口令」输入框粘贴后，重新点击「创建团队并连接」",
+            "如果是你自己部署且不需要口令保护，可在服务器移除该环境变量并重启团队中心",
+          ],
+          action: "open_team",
+          raw: cleanRaw,
+        };
+      }
+      return {
+        category: "setup_token_invalid",
+        title: "初始化口令不正确",
+        summary: "团队中心拒绝了本次初始化请求，输入的口令与服务器配置的不一致。",
+        steps: [
+          "检查是否多复制了空格，或误填成了邀请码 / 团队备份恢复口令",
+          "向部署服务器的运维核对环境变量 DEVPULSE_HUB_SETUP_TOKEN 的最新值后重试",
+          "注意：只有首次搭建中心才需要初始化口令；加入已有团队请切回「加入已有团队」",
+        ],
+        action: "open_team",
+        raw: cleanRaw,
+      };
+    }
+    if (low.includes("已初始化") || low.includes("already initialized")) {
+      return {
+        category: "team_already_initialized",
+        title: "这台团队中心已经初始化过了",
+        summary: "首位管理员账号已经创建，不能重复初始化。",
+        steps: [
+          "请切到「加入已有团队」，使用已有账号登录或向管理员索取邀请码注册",
+          "若确定要清空重搭，需在服务器清空数据目录后重启团队中心",
+        ],
+        action: "open_team",
+        raw: cleanRaw,
+      };
+    }
+    if (low.includes("已关闭") && (stage === "team" || low.includes("团队") || low.includes("中心"))) {
+      return {
+        category: "permission",
+        title: "该团队中心已关闭",
+        summary: "管理员已关闭这台团队中心，当前无法初始化、注册或登录。",
+        steps: [
+          "请联系团队管理员确认是否已迁往新的团队中心地址",
+        ],
+        action: "open_team",
+        raw: cleanRaw,
+      };
+    }
     if (low.includes("邀请码") || low.includes("invite")) {
       return {
         category: "invite_invalid",
@@ -360,7 +430,8 @@ export function humanizePilotError(
       low.includes("timeout") ||
       low.includes("error sending request") ||
       low.includes("failed to connect") ||
-      low.includes("无法连接")
+      low.includes("无法连接") ||
+      low.includes("缺少 /api/health")
     ) {
       return {
         category: "team_unreachable",
@@ -370,6 +441,19 @@ export function humanizePilotError(
           "检查地址是否以 http:// 或 https:// 开头、端口是否写对",
           "如果在公司外访问内网地址，请先连接公司 VPN",
           "个人使用无需连团队中心，可切回「个人空间」直接派活",
+        ],
+        action: "open_team",
+        raw: cleanRaw,
+      };
+    }
+    if (stage === "team") {
+      return {
+        category: "unknown",
+        title: "连接团队中心失败",
+        summary: cleanRaw || "团队中心返回了未预期的错误。",
+        steps: [
+          "核对团队中心地址、账号信息与服务状态后重试",
+          "如问题持续，可展开下方技术细节并联系部署服务器的管理员排查",
         ],
         action: "open_team",
         raw: cleanRaw,
@@ -523,9 +607,7 @@ export function humanizePilotError(
         ? `${agentName} 检测未通过`
         : stage === "project"
           ? "添加或准备项目失败"
-          : stage === "team"
-            ? "连接团队中心失败"
-            : "本次操作未完成",
+          : "本次操作未完成",
     summary: cleanRaw || "发生了未归类的异常，建议先重试或复制诊断信息排查。",
     steps: [
       "先点击重试或检查下方原始提示中的关键报错",

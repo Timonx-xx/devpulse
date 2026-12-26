@@ -101,6 +101,8 @@ pub struct HubProbeResult {
     pub team_id_status: String,
     pub can_import: bool,
     pub can_switch_to: bool,
+    /// Hub `/api/health` 声明是否设置了初始化口令：`Some(true)` 要求、`Some(false)` 未设置、`None` 旧版 Hub 未提供。
+    pub setup_token_required: Option<bool>,
 }
 
 fn user_meta_key(space_id: &str) -> String {
@@ -449,6 +451,7 @@ impl HubClient {
             && !closed
             && protocol_ok
             && matches!(team_id_status.as_str(), "match" | "unverified");
+        let setup_token_required = v.get("setup_token_required").and_then(Value::as_bool);
 
         Ok(HubProbeResult {
             url: base,
@@ -469,6 +472,7 @@ impl HubClient {
             team_id_status,
             can_import,
             can_switch_to,
+            setup_token_required,
         })
     }
 

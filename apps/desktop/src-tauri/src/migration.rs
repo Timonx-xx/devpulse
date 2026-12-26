@@ -408,6 +408,11 @@ pub async fn hub_migration_import(
     if probe.closed {
         return Err("目标新 Hub 已关闭，无法导入".into());
     }
+    if probe.setup_token_required == Some(true)
+        && setup_token.as_deref().map(str::trim).is_none_or(str::is_empty)
+    {
+        return Err("目标新 Hub 已设置初始化口令，请填写初始化口令后再导入".into());
+    }
 
     let path = PathBuf::from(file_path.trim());
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
@@ -467,6 +472,16 @@ mod tests {
         initialized: bool,
         migration_status: &'static str,
     ) -> String {
+        mock_hub_server_with_setup_flag(team_id, team_name, initialized, migration_status, None).await
+    }
+
+    async fn mock_hub_server_with_setup_flag(
+        team_id: &'static str,
+        team_name: &'static str,
+        initialized: bool,
+        migration_status: &'static str,
+        setup_token_required: Option<bool>,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -480,7 +495,7 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
                     let body = if first_line.starts_with("GET /api/health") {
-                        json!({
+                        let mut v = json!({
                             "ok": true,
                             "service": "devpulse-hub",
                             "protocol_min": protocol::MIN,
@@ -494,8 +509,11 @@ mod tests {
                             "team_name": team_name,
                             "migration_status": migration_status,
                             "migrated_to": null
-                        })
-                        .to_string()
+                        });
+                        if let Some(req_flag) = setup_token_required {
+                            v["setup_token_required"] = json!(req_flag);
+                        }
+                        v.to_string()
                     } else if first_line.starts_with("POST /api/login") {
                         json!({
                             "token": "dph_new_token_123",
@@ -611,6 +629,24 @@ mod tests {
         }
 
         drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_distinguishes_setup_token_required_and_legacy_hub() {
+        let dir = std::env::temp_dir().join(format!("dp-desk-setup-flag-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Arc::new(devpulse_runner::feishu::secrets::SecretVault::new(dir.clone()));
+        let hub = HubClient::new(vault);
+
+        let url_required = mock_hub_server_with_setup_flag("t1", "新组", false, "active", Some(true)).await;
+        let url_not_required = mock_hub_server_with_setup_flag("t2", "新组", false, "active", Some(false)).await;
+        let url_legacy = mock_hub_server_with_setup_flag("t3", "旧组", false, "active", None).await;
+
+        assert_eq!(hub.probe(&url_required, None).await.unwrap().setup_token_required, Some(true));
+        assert_eq!(hub.probe(&url_not_required, None).await.unwrap().setup_token_required, Some(false));
+        assert_eq!(hub.probe(&url_legacy, None).await.unwrap().setup_token_required, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

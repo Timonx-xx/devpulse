@@ -223,6 +223,9 @@ export function HubMigrationWizard({
     try {
       const p = await api.hubProbe(clean, null);
       setTargetProbe(p);
+      if (p.setup_token_required === false) {
+        setSetupToken("");
+      }
     } catch (e) {
       setTargetProbe(null);
       setTargetProbeErr(errText(e));
@@ -302,11 +305,15 @@ export function HubMigrationWizard({
       setActionErr("请输入迁移包加密口令");
       return;
     }
+    if (targetProbe?.setup_token_required === true && !setupToken.trim()) {
+      setActionErr("目标新 Hub 已开启初始化口令保护，请填写新中心初始化口令后再导入");
+      return;
+    }
     setBusy(true);
     setActionErr(null);
     try {
       const report = await api.hubMigrationImport(cleanTarget, exported.file_path, passphrase.trim(), {
-        setupToken: setupToken.trim() || null,
+        setupToken: targetProbe?.setup_token_required === false ? null : (setupToken.trim() || null),
         reconnectFeishu,
       });
       setImported(report);
@@ -581,19 +588,41 @@ export function HubMigrationWizard({
                   </div>
                 </label>
 
-                <label className="field">
-                  <span>新中心初始化口令（如新服务器设置了 DEVPULSE_HUB_SETUP_TOKEN 则必填）</span>
-                  <input
-                    className="input"
-                    aria-label="新中心初始化口令"
-                    type="password"
-                    autoComplete="off"
-                    value={setupToken}
-                    onChange={(e) => setSetupToken(e.target.value)}
-                    placeholder="未设置可留空"
-                    disabled={busy}
-                  />
-                </label>
+                {targetProbe && !targetProbe.initialized && !targetProbe.closed && targetProbe.setup_token_required === true && (
+                  <label className="field">
+                    <span>
+                      新中心初始化口令<em className="team-req" aria-hidden="true">*</em>
+                      <span className="muted small">（必填）</span>
+                    </span>
+                    <input
+                      className="input"
+                      aria-label="新中心初始化口令"
+                      aria-required="true"
+                      required
+                      type="password"
+                      autoComplete="off"
+                      value={setupToken}
+                      onChange={(e) => setSetupToken(e.target.value)}
+                      placeholder="请输入新服务器配置的 DEVPULSE_HUB_SETUP_TOKEN"
+                      disabled={busy}
+                    />
+                  </label>
+                )}
+                {targetProbe && !targetProbe.initialized && !targetProbe.closed && targetProbe.setup_token_required == null && (
+                  <label className="field">
+                    <span>新中心初始化口令（旧版 Hub 兼容 · 选填）</span>
+                    <input
+                      className="input"
+                      aria-label="新中心初始化口令"
+                      type="password"
+                      autoComplete="off"
+                      value={setupToken}
+                      onChange={(e) => setSetupToken(e.target.value)}
+                      placeholder="若新服务器设置了 DEVPULSE_HUB_SETUP_TOKEN 请填写，未设置可留空"
+                      disabled={busy}
+                    />
+                  </label>
+                )}
               </div>
 
               <label className="mig-check">
@@ -732,6 +761,42 @@ export function HubMigrationWizard({
                   />
                 </label>
               </div>
+
+              {targetProbe && !targetProbe.initialized && !targetProbe.closed && targetProbe.setup_token_required === true && (
+                <label className="field">
+                  <span>
+                    新中心初始化口令<em className="team-req" aria-hidden="true">*</em>
+                    <span className="muted small">（必填）</span>
+                  </span>
+                  <input
+                    className="input"
+                    aria-label="新中心初始化口令"
+                    aria-required="true"
+                    required
+                    type="password"
+                    autoComplete="off"
+                    value={setupToken}
+                    onChange={(e) => setSetupToken(e.target.value)}
+                    placeholder="请输入新服务器配置的 DEVPULSE_HUB_SETUP_TOKEN"
+                    disabled={busy}
+                  />
+                </label>
+              )}
+              {targetProbe && !targetProbe.initialized && !targetProbe.closed && targetProbe.setup_token_required == null && (
+                <label className="field">
+                  <span>新中心初始化口令（旧版 Hub 兼容 · 选填）</span>
+                  <input
+                    className="input"
+                    aria-label="新中心初始化口令"
+                    type="password"
+                    autoComplete="off"
+                    value={setupToken}
+                    onChange={(e) => setSetupToken(e.target.value)}
+                    placeholder="若新服务器设置了 DEVPULSE_HUB_SETUP_TOKEN 请填写，未设置可留空"
+                    disabled={busy}
+                  />
+                </label>
+              )}
 
               <label className="mig-check">
                 <input
