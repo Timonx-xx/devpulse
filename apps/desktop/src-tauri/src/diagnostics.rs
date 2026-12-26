@@ -2020,11 +2020,12 @@ fn write_os_clipboard(text: &str) -> Result<(), String> {
     use std::ptr;
     use std::thread::sleep;
     use std::time::Duration;
+    use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
     const CF_UNICODETEXT: u32 = 13;
 

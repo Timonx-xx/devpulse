@@ -554,11 +554,11 @@ mod tests {
         let proj = db
             .upsert_hub_project(&space.id, "hub-proj-1", "测试飞书联动", None, None)
             .unwrap();
-        let files = vec![PkgFile {
-            path: "rule.md".into(),
-            content: "仅当用户明确输入 B27 共享验收时，回复 STORE-B27-OK。".into(),
-            exec: false,
-        }];
+        let files = vec![PkgFile::new(
+            "RULE.md".into(),
+            "仅当用户明确输入 B27 共享验收时，回复 STORE-B27-OK。".as_bytes(),
+            false,
+        )];
         let mk_meta = || Metadata {
             name: "devpulse-win-b27".into(),
             summary: "验收规则".into(),
