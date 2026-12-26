@@ -62,7 +62,7 @@ pub struct HubState {
     pub require_commit_hook: bool,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct HubSpaceState {
     pub space_id: String,
     pub team_id: Option<String>,
@@ -78,6 +78,29 @@ pub struct HubAuthResult {
     pub user: Value,
     pub team_id: Option<String>,
     pub team_name: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct HubProbeResult {
+    pub url: String,
+    pub latency_ms: u64,
+    pub version: String,
+    pub schema: i64,
+    pub commit: Option<String>,
+    pub features: Vec<String>,
+    pub has_migration_feature: bool,
+    pub protocol_ok: bool,
+    pub protocol_error: Option<String>,
+    pub initialized: bool,
+    pub closed: bool,
+    pub team_id: Option<String>,
+    pub team_name: Option<String>,
+    pub migration_status: String,
+    pub migrated_to: Option<String>,
+    /// `"match" | "mismatch" | "uninitialized" | "unknown" | "unverified"`
+    pub team_id_status: String,
+    pub can_import: bool,
+    pub can_switch_to: bool,
 }
 
 fn user_meta_key(space_id: &str) -> String {
@@ -316,6 +339,11 @@ impl HubClient {
         }
     }
 
+    pub fn clear_checked(&self, url: &str) {
+        let base = url.trim().trim_end_matches('/');
+        self.checked.lock().unwrap_or_else(|e| e.into_inner()).remove(base);
+    }
+
     async fn handshake(&self, base: &str) -> Result<(), String> {
         if self.checked.lock().unwrap().get(base).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             return Ok(());
@@ -347,6 +375,101 @@ impl HubClient {
         let team_id = v.get("team_id").and_then(Value::as_str).map(str::to_string);
         let team_name = v.get("team_name").and_then(Value::as_str).map(str::to_string);
         Ok(HubAuthResult { token, user, team_id, team_name })
+    }
+
+    /// 探测任意 Hub 地址的健康状态、能力列表、迁移状态与 `team_id` 一致性（绕过 60 秒握手缓存）。
+    pub async fn probe(&self, url: &str, expected_team_id: Option<&str>) -> Result<HubProbeResult, String> {
+        let base = normalize(url)?;
+        let started = Instant::now();
+        let resp = self
+            .http
+            .get(format!("{base}/api/health"))
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send()
+            .await
+            .map_err(net_err)?;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err("目标地址缺少 /api/health 接口，请检查地址或先升级 Hub".into());
+        }
+        let v = parse(resp).await?;
+        if v["service"] != "devpulse-hub" {
+            return Err("目标地址不是有效的 DevPulse 团队中心（service 不匹配）".into());
+        }
+        let number = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        let pmin = number("protocol_min");
+        let pmax = number("protocol_max");
+        let (protocol_ok, protocol_error) = match protocol::check(protocol::CURRENT, pmin, pmax) {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some(e.to_string())),
+        };
+        let features: Vec<String> = v["features"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let has_migration_feature = features.iter().any(|f| f == "hub_migration");
+        let initialized = v["initialized"].as_bool().unwrap_or(false);
+        let closed = v["closed"].as_bool().unwrap_or(false);
+        let team_id = v["team_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let team_name = v["team_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let migration_status = v["migration_status"]
+            .as_str()
+            .unwrap_or("active")
+            .to_string();
+        let migrated_to = v["migrated_to"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_expected = expected_team_id.map(str::trim).filter(|s| !s.is_empty());
+        let team_id_status = match clean_expected {
+            Some(exp) => {
+                if !initialized {
+                    "uninitialized"
+                } else if let Some(ref got) = team_id {
+                    if got == exp { "match" } else { "mismatch" }
+                } else {
+                    "unknown"
+                }
+            }
+            None => "unverified",
+        }
+        .to_string();
+
+        let can_import = !initialized && !closed && protocol_ok && has_migration_feature;
+        let can_switch_to = initialized
+            && !closed
+            && protocol_ok
+            && matches!(team_id_status.as_str(), "match" | "unverified");
+
+        Ok(HubProbeResult {
+            url: base,
+            latency_ms,
+            version: v["version"].as_str().unwrap_or("").to_string(),
+            schema: v["schema"].as_i64().unwrap_or(0),
+            commit: v["commit"].as_str().map(str::to_string),
+            features,
+            has_migration_feature,
+            protocol_ok,
+            protocol_error,
+            initialized,
+            closed,
+            team_id,
+            team_name,
+            migration_status,
+            migrated_to,
+            team_id_status,
+            can_import,
+            can_switch_to,
+        })
     }
 
     pub async fn request(&self, url: &str, token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {

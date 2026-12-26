@@ -11,6 +11,7 @@ mod grafana;
 mod hub;
 mod hub_credentials;
 mod kb_cache;
+mod migration;
 mod notify;
 mod pds;
 mod requirements;
@@ -3608,6 +3609,11 @@ pub fn run() {
             hub_feishu_oauth_complete,
             hub_feishu_oauth_cancel,
             hub_request,
+            migration::hub_probe,
+            migration::hub_change_url,
+            migration::hub_migration_export,
+            migration::hub_migration_pick_file,
+            migration::hub_migration_import,
             backup::hub_backup,
             store_mcp_import::store_read_mcp,
             store_pkg::store_check,
