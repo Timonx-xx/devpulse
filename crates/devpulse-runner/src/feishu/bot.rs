@@ -984,6 +984,33 @@ impl FeishuBotService {
                     }
                 });
             }
+            EngineEvent::TaskUpdated { task } if task.status == TaskStatus::Stopped => {
+                // 准备期（尚无回合）即被停止时无 TurnUpdated，兜底同步刷新个人飞书卡片为已停止
+                let update_target = {
+                    let mut rt = self.lock_rt();
+                    let ctx = rt.active_tasks.remove(&task.id);
+                    rt.approval_tokens.retain(|_, v| v.task_id != task.id);
+                    rt.confirm_tokens.retain(|_, v| v.task_id != task.id);
+                    ctx.and_then(|c| rt.api.clone().map(|api| (api, c)))
+                };
+                if let Some((api, ctx)) = update_target {
+                    let title = task.title.clone();
+                    let tid = task.id.clone();
+                    let svc = Arc::clone(self);
+                    let card = task_result_card("cancelled", &title, None, None, None, "任务已停止。");
+                    tokio::spawn(async move {
+                        if let Some(ref existing_mid) = ctx.progress_card_id
+                            && api.update_card(&ctx.place, existing_mid, &card).await.is_ok()
+                        {
+                            svc.lock_rt().card_tasks.insert(existing_mid.clone(), tid);
+                            return;
+                        }
+                        if let Ok(mid) = api.send_card(&ctx.place, Some(&ctx.anchor_message_id), &card).await {
+                            svc.lock_rt().card_tasks.insert(mid, tid);
+                        }
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -1519,26 +1546,12 @@ impl FeishuBotService {
         if let Some(btn) = confirm_hit {
             if btn.action == "cancel" {
                 self.lock_rt().active_tasks.remove(&btn.task_id);
+                // 交由 Engine::interrupt 统一驱动「终止中 -> 原子结算已停止」状态机，避免任务已停但回合仍 running 的分裂
                 if let Err(e) = self.engine.interrupt(&btn.task_id).await {
-                    eprintln!("[devpulse-runner] 飞书卡片停止任务 interrupt 告警：{e}");
-                }
-                match self.lock_store().set_task_status(&btn.task_id, TaskStatus::Stopped) {
-                    Ok(t) => {
-                        let title = t.title.clone();
-                        self.engine.emit_public(EngineEvent::TaskUpdated { task: t });
-                        self.engine.emit_public(EngineEvent::Notify {
-                            task_id: btn.task_id.clone(),
-                            level: "info".into(),
-                            title: "飞书卡片已停止任务".into(),
-                            body: title,
-                        });
-                    }
-                    Err(e) => {
-                        let msg = format!("停止本地任务失败：{e}");
-                        eprintln!("[devpulse-runner] {msg}");
-                        api.record_callback_error(msg.clone());
-                        return Some(card_callback_response("error", &msg, None));
-                    }
+                    let msg = format!("停止本地任务失败：{e}");
+                    eprintln!("[devpulse-runner] {msg}");
+                    api.record_callback_error(msg.clone());
+                    return Some(card_callback_response("error", &msg, None));
                 }
                 let stopped_card = task_result_card(
                     "cancelled",

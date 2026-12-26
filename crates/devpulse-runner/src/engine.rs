@@ -54,7 +54,7 @@ pub enum EngineEvent {
     ItemAppended { task_id: String, item: TurnItem },
     /// 作业登记、转入后台或结束；输出按需查询。
     JobUpdated { task_id: String, job: TaskJob },
-    /// 任务准备与执行实时分步进度（工作区/启动Agent/上下文/回合启动/流式输出），并上报实际生效模型与推理强度。
+    /// 任务准备与执行实时分步进度（工作区/启动Agent/上下文/回合启动/流式输出/终止中），并上报实际生效模型与推理强度。
     TaskProgress {
         task_id: String,
         stage: String,
@@ -64,6 +64,9 @@ pub enum EngineEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
         started_at: i64,
+        /// 进入终止中态时冻结计时的时间戳（毫秒），前端与各状态视图据此同源冻结计时。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frozen_at: Option<i64>,
     },
     /// 进行中条目（如正在执行的命令），完成后由 `ItemAppended` 取代。
     ItemLive { task_id: String, turn_id: String, item: Value },
@@ -491,6 +494,12 @@ struct Runtime {
     prep_cancels: HashMap<String, tokio::sync::oneshot::Sender<()>>,
     /// 已请求手动停止的任务集合（防止引擎竞态回报 completed/failed 覆盖用户手动停止语义）。
     interrupt_requested: HashSet<String>,
+    /// 处于「终止中」态的任务及其冻结计时时间戳（毫秒），直到子进程回收完成或超时强制结算后移除。
+    stopping_since: HashMap<String, i64>,
+    /// 准备阶段（工作区/线程启动/上下文装载）无响应看门狗句柄（按 task_id），进入回合或结算后自动取消。
+    prep_watchdogs: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// 终止超时强制结算看门狗句柄（按 task_id），正常回收结算后自动取消。
+    stop_watchdogs: HashMap<String, tokio::task::JoinHandle<()>>,
     /// 当前运行回合为只读分析模式的本地 turn_id 集合（分析完成后置为待确认而非已完成）。
     readonly_turns: HashSet<String>,
     /// 已触发过 75% L3 阈值提醒的会话集合（避免同一会话每条 usage 重复刷屏）。
@@ -1066,6 +1075,7 @@ impl Engine {
         rt.active_tasks.contains(task_id)
             || rt.stream_cancels.contains_key(task_id)
             || rt.dispatching_tasks.contains(task_id)
+            || rt.stopping_since.contains_key(task_id)
             || rt.approvals.values().any(|a| a.task_id == task_id)
             || rt.threads.values().any(|t| t.task_id == task_id && (t.active.is_some() || t.pending_turn.is_some()))
     }
@@ -1299,10 +1309,17 @@ impl Engine {
             rt.threads.clear();
             rt.approvals.clear();
             rt.interrupt_requested.clear();
+            rt.stopping_since.clear();
             rt.readonly_turns.clear();
             rt.turn_guards.clear();
             rt.guardrail_paused_turns.clear();
             rt.session_efforts.clear();
+            for (_, h) in rt.prep_watchdogs.drain() {
+                h.abort();
+            }
+            for (_, h) in rt.stop_watchdogs.drain() {
+                h.abort();
+            }
             for (_, h) in rt.turn_timeouts.drain() {
                 h.abort();
             }
@@ -1654,6 +1671,7 @@ impl Engine {
         let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
         self.emit_task(&task_id);
         self.emit_progress(&task_id, "workspace", "正在准备工作区与分支…", first.model.as_deref(), first.effort.as_deref());
+        self.arm_prep_watchdog(&task_id, &session.id);
         let prep_rx = self.arm_prep_cancel(&task_id);
         let engine_prep = self.clone();
         let task_for_prep = detail.task.clone();
@@ -1672,6 +1690,7 @@ impl Engine {
             return Ok(lock(&self.store).task_detail(&task_id)?);
         }
         if let Some(Err(e)) = prep_res {
+            self.clear_prep_watchdog(&task_id);
             let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
             self.emit_task(&task_id);
             return Err(e);
@@ -1723,14 +1742,143 @@ impl Engine {
         lock(&self.rt).prep_cancels.remove(task_id);
     }
 
-    /// 在尚未进入正式回合（或准备阶段被用户终止）时，将任务标为 `Stopped`（绝不误标完成），保留工作区与已有日志。
-    fn mark_task_stopped_preserving_workspace(&self, task_id: &str, session_id: &str) {
-        self.jobs.settle_session(session_id);
-        if let Ok(s) = lock(&self.store).set_session_status(session_id, SessionStatus::Idle) {
-            self.emit(EngineEvent::SessionUpdated { task_id: task_id.to_string(), session: s });
+    fn arm_prep_watchdog(self: &Arc<Self>, task_id: &str, session_id: &str) {
+        let secs = std::env::var("DEVPULSE_PREP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|s| s.clamp(10, 600))
+            .unwrap_or(180);
+        self.arm_prep_watchdog_with_timeout(task_id, session_id, Duration::from_secs(secs));
+    }
+
+    pub(crate) fn arm_prep_watchdog_with_timeout(
+        self: &Arc<Self>,
+        task_id: &str,
+        session_id: &str,
+        timeout: Duration,
+    ) {
+        let eng = self.clone();
+        let tid_task = task_id.to_string();
+        let tid_sess = session_id.to_string();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let should_abort = {
+                let mut rt = lock(&eng.rt);
+                if rt.stopping_since.contains_key(&tid_task) {
+                    rt.prep_watchdogs.remove(&tid_task);
+                    false
+                } else {
+                    rt.prep_watchdogs.remove(&tid_task).is_some()
+                }
+            };
+            if !should_abort {
+                return;
+            }
+            let prep_tx = lock(&eng.rt).prep_cancels.remove(&tid_task);
+            if let Some(tx) = prep_tx {
+                let _ = tx.send(());
+            }
+            let detail_opt = lock(&eng.store).task_detail(&tid_task).ok();
+            let Some(detail) = detail_opt else {
+                return;
+            };
+            if detail.task.status != TaskStatus::Active {
+                return;
+            }
+            let secs = timeout.as_secs().max(1);
+            let msg = format!(
+                "任务在准备/启动阶段连续 {secs} 秒无响应，看门狗已自动中止并结算，请检查工作区、网络或 Agent 状态后重试。"
+            );
+            if let Some(open_turn) = detail
+                .turns
+                .iter()
+                .rev()
+                .find(|t| matches!(t.status, TurnStatus::Queued | TurnStatus::Running | TurnStatus::WaitingInput))
+            {
+                // 若已进入回合看门狗则交由回合静默看门狗处理
+                if lock(&eng.rt).turn_guards.contains_key(&open_turn.id) {
+                    return;
+                }
+                eng.jobs.settle_session(&tid_sess);
+                let _ = eng.finish_turn(
+                    &tid_task,
+                    &tid_sess,
+                    &open_turn.id,
+                    TurnStatus::Failed,
+                    Some(("prep_timeout", &msg)),
+                );
+            } else if detail.turns.is_empty() {
+                let prompt = {
+                    let s = lock(&eng.store);
+                    let t = text_for_fail_turn(&s, &tid_task);
+                    if t.is_empty() { "启动任务".to_string() } else { t }
+                };
+                let started = lock(&eng.store).start_turn(&tid_sess, TurnIntent::Start, &prompt);
+                if let Ok(turn) = started {
+                    let _ = eng.finish_turn(
+                        &tid_task,
+                        &tid_sess,
+                        &turn.id,
+                        TurnStatus::Failed,
+                        Some(("prep_timeout", &msg)),
+                    );
+                } else {
+                    let _ = lock(&eng.store).set_session_status(&tid_sess, SessionStatus::Idle);
+                    let _ = lock(&eng.store).set_task_status(&tid_task, TaskStatus::Attention);
+                    eng.emit_task(&tid_task);
+                }
+            }
+        });
+        let mut rt = lock(&self.rt);
+        if let Some(old) = rt.prep_watchdogs.insert(task_id.to_string(), handle) {
+            old.abort();
         }
-        let _ = lock(&self.store).set_task_status(task_id, TaskStatus::Stopped);
-        self.emit_task(task_id);
+    }
+
+    fn clear_prep_watchdog(&self, task_id: &str) {
+        if let Some(h) = lock(&self.rt).prep_watchdogs.remove(task_id) {
+            h.abort();
+        }
+    }
+
+    /// 在尚未进入正式回合（或准备阶段被用户终止）时，将任务原子收敛为 `Stopped`（绝不误标完成），保留工作区与已有日志。
+    fn mark_task_stopped_preserving_workspace(&self, task_id: &str, session_id: &str) {
+        let frozen_at = {
+            let mut rt = lock(&self.rt);
+            rt.interrupt_requested.remove(task_id);
+            if let Some(h) = rt.prep_watchdogs.remove(task_id) {
+                h.abort();
+            }
+            if let Some(h) = rt.stop_watchdogs.remove(task_id) {
+                h.abort();
+            }
+            rt.stopping_since.remove(task_id).unwrap_or_else(devpulse_core::ids::now_ms)
+        };
+        self.jobs.settle_session(session_id);
+        let settled = lock(&self.store).converge_task_stopped(
+            task_id,
+            Some(frozen_at),
+            Some(("user_stopped", "用户已在准备阶段停止任务")),
+        );
+        match settled {
+            Ok((task, sessions, turns)) => {
+                self.task_exit_notify.notify_waiters();
+                for turn in turns {
+                    self.emit(EngineEvent::TurnUpdated { task_id: task_id.to_string(), turn });
+                }
+                for session in sessions {
+                    self.emit(EngineEvent::SessionUpdated { task_id: task_id.to_string(), session });
+                }
+                self.emit(EngineEvent::TaskUpdated { task });
+            }
+            Err(_) => {
+                if let Ok(s) = lock(&self.store).set_session_status(session_id, SessionStatus::Idle) {
+                    self.emit(EngineEvent::SessionUpdated { task_id: task_id.to_string(), session: s });
+                }
+                let _ = lock(&self.store).set_task_status(task_id, TaskStatus::Stopped);
+                self.emit_task(task_id);
+            }
+        }
     }
 
     fn emit_progress(
@@ -1741,6 +1889,17 @@ impl Engine {
         model: Option<&str>,
         effort: Option<&str>,
     ) {
+        let frozen_at = {
+            let rt = lock(&self.rt);
+            if stage != "stopping" && rt.stopping_since.contains_key(task_id) {
+                return;
+            }
+            if stage == "stopping" {
+                rt.stopping_since.get(task_id).copied().or_else(|| Some(devpulse_core::ids::now_ms()))
+            } else {
+                None
+            }
+        };
         self.emit(EngineEvent::TaskProgress {
             task_id: task_id.to_string(),
             stage: stage.to_string(),
@@ -1748,6 +1907,7 @@ impl Engine {
             model: model.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             effort: effort.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             started_at: devpulse_core::ids::now_ms(),
+            frozen_at,
         });
     }
 
@@ -2409,7 +2569,14 @@ impl Engine {
             }
             let _ = self.task_kb_prefs_set(task_id, &prefs);
         }
-        lock(&self.rt).interrupt_requested.remove(task_id);
+        {
+            let mut rt = lock(&self.rt);
+            rt.interrupt_requested.remove(task_id);
+            rt.stopping_since.remove(task_id);
+            if let Some(h) = rt.stop_watchdogs.remove(task_id) {
+                h.abort();
+            }
+        }
 
         if switched_agent {
             let new_sess = lock(&self.store).add_session_for_agent(task_id, &target_agent)?;
@@ -2520,13 +2687,11 @@ impl Engine {
             }
             _ = prep_rx => {
                 self.clear_prep_cancel(task_id);
-                lock(&self.rt).interrupt_requested.remove(task_id);
                 self.mark_task_stopped_preserving_workspace(task_id, &session.id);
                 return Err(EngineError::Invalid("任务已手动停止".into()));
             }
         };
         if lock(&self.rt).interrupt_requested.contains(task_id) {
-            lock(&self.rt).interrupt_requested.remove(task_id);
             self.mark_task_stopped_preserving_workspace(task_id, &session.id);
             return Err(EngineError::Invalid("任务已手动停止".into()));
         }
@@ -2613,20 +2778,34 @@ impl Engine {
                 model.as_deref().or(model_hint.as_deref()),
                 effort.as_deref(),
             );
-            self.build_knowledge_plan(
-                task,
-                session,
-                agent_cfg,
-                Some(&tid),
-                &text,
-                fresh,
-                read_only,
-                input.task_profile,
-                kb_mcp_mounted,
-                mcp_mounted,
-                system_prompt_tokens,
-            )
-            .await
+            let prep_rx = self.arm_prep_cancel(task_id);
+            let kb_res = tokio::select! {
+                p = self.build_knowledge_plan(
+                    task,
+                    session,
+                    agent_cfg,
+                    Some(&tid),
+                    &text,
+                    fresh,
+                    read_only,
+                    input.task_profile,
+                    kb_mcp_mounted,
+                    mcp_mounted,
+                    system_prompt_tokens,
+                ) => {
+                    self.clear_prep_cancel(task_id);
+                    Some(p)
+                }
+                _ = prep_rx => {
+                    self.clear_prep_cancel(task_id);
+                    None
+                }
+            };
+            if kb_res.is_none() || lock(&self.rt).interrupt_requested.contains(task_id) {
+                self.finish_turn(task_id, &session.id, &turn.id, TurnStatus::Interrupted, Some(("user_stopped", "用户已在准备阶段停止任务")))?;
+                return Ok(lock(&self.store).get_turn(&turn.id)?);
+            }
+            kb_res.unwrap()
         };
         let static_kb_prefix = kb_plan
             .as_ref()
@@ -2922,20 +3101,34 @@ impl Engine {
                 effective_model_hint.as_deref(),
                 input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
             );
-            self.build_knowledge_plan(
-                task,
-                session,
-                agent_cfg,
-                None,
-                &text,
-                fresh,
-                read_only,
-                input.task_profile,
-                kb_mcp_mounted,
-                mcp_mounted,
-                system_prompt_tokens,
-            )
-            .await
+            let prep_rx = self.arm_prep_cancel(&task_id);
+            let kb_res = tokio::select! {
+                p = self.build_knowledge_plan(
+                    task,
+                    session,
+                    agent_cfg,
+                    None,
+                    &text,
+                    fresh,
+                    read_only,
+                    input.task_profile,
+                    kb_mcp_mounted,
+                    mcp_mounted,
+                    system_prompt_tokens,
+                ) => {
+                    self.clear_prep_cancel(&task_id);
+                    Some(p)
+                }
+                _ = prep_rx => {
+                    self.clear_prep_cancel(&task_id);
+                    None
+                }
+            };
+            if kb_res.is_none() || lock(&self.rt).interrupt_requested.contains(&task_id) {
+                self.finish_turn(&task_id, &session.id, &turn.id, TurnStatus::Interrupted, Some(("user_stopped", "用户已在准备阶段停止任务")))?;
+                return Ok(lock(&self.store).get_turn(&turn.id)?);
+            }
+            kb_res.unwrap()
         };
         if let Some(ref plan) = kb_plan {
             self.record_knowledge_plan(&task_id, None, &turn.id, plan);
@@ -3816,20 +4009,34 @@ impl Engine {
                 stream_model_hint.as_deref(),
                 input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
             );
-            self.build_knowledge_plan(
-                task,
-                session,
-                agent_cfg,
-                None,
-                &text,
-                fresh,
-                read_only,
-                input.task_profile,
-                stream_kb_mcp_url.is_some(),
-                stream_mcp_mounted,
-                system_prompt_tokens,
-            )
-            .await
+            let prep_rx = self.arm_prep_cancel(&task_id);
+            let kb_res = tokio::select! {
+                p = self.build_knowledge_plan(
+                    task,
+                    session,
+                    agent_cfg,
+                    None,
+                    &text,
+                    fresh,
+                    read_only,
+                    input.task_profile,
+                    stream_kb_mcp_url.is_some(),
+                    stream_mcp_mounted,
+                    system_prompt_tokens,
+                ) => {
+                    self.clear_prep_cancel(&task_id);
+                    Some(p)
+                }
+                _ = prep_rx => {
+                    self.clear_prep_cancel(&task_id);
+                    None
+                }
+            };
+            if kb_res.is_none() || lock(&self.rt).interrupt_requested.contains(&task_id) {
+                self.mark_task_stopped_preserving_workspace(&task_id, &session.id);
+                return Err(EngineError::Invalid("任务已手动停止".into()));
+            }
+            kb_res.unwrap()
         };
 
         let ti = match intent {
@@ -5275,24 +5482,40 @@ impl Engine {
     }
 
     pub(crate) async fn interrupt_with_grace(self: &Arc<Self>, task_id: &str, grace: Duration) -> Result<()> {
-        lock(&self.rt).interrupt_requested.insert(task_id.to_string());
-        self.emit_progress(task_id, "stopping", "正在强制停止并回收子进程…", None, None);
-        // 0) 若正处于准备阶段（准备工作区/启动线程/ACP建连/turn_start），立即唤醒取消句柄
+        // 终止状态机入口：指令发出立即冻结计时并进入「终止中」态（同源冻结时间，不允许后续非终态事件覆盖）
+        let frozen_at = {
+            let mut rt = lock(&self.rt);
+            rt.interrupt_requested.insert(task_id.to_string());
+            if let Some(h) = rt.prep_watchdogs.remove(task_id) {
+                h.abort();
+            }
+            *rt.stopping_since
+                .entry(task_id.to_string())
+                .or_insert_with(devpulse_core::ids::now_ms)
+        };
+        self.emit_progress(task_id, "stopping", "正在终止并回收子进程…", None, None);
+
+        // 0) 若正处于准备阶段（准备工作区/启动线程/ACP建连/上下文装载/turn_start），立即唤醒取消句柄
         let cancelled_prep = lock(&self.rt)
             .prep_cancels
             .remove(task_id)
             .is_some_and(|tx| tx.send(()).is_ok());
-        // 先回复并清理该任务挂起的全部审批，避免 ACP / Codex 进程卡死在等待回包上。
+        // 先回复并清理该任务挂起的全部审批，避免 ACP / Codex / Claude 进程卡死在等待回包上
         self.cancel_pending_approvals(task_id).await;
 
-        // 1) Claude / Grok 流式 CLI
-        if let Some(tx) = lock(&self.rt).stream_cancels.remove(task_id) {
+        let session = lock(&self.store).current_session(task_id)?;
+
+        // 1) Claude / Grok 流式 CLI：发送取消并挂载终止超时强制结算兜底（杜绝子进程挂死导致永远终止中）
+        let stream_tx = lock(&self.rt).stream_cancels.remove(task_id);
+        if let Some(tx) = stream_tx {
             let _ = tx.send(());
+            self.arm_stop_timeout(task_id, &session.id, grace, frozen_at);
             return Ok(());
         }
-        let session = lock(&self.store).current_session(task_id)?;
+
         // 2) ACP 会话：先发 session/cancel 优雅取消，超时未退出则强制回收整棵子进程树并结算回合
-        if let Some(acp_h) = self.acp_sessions.lock().await.get(&session.id).cloned() {
+        let acp_opt = self.acp_sessions.lock().await.get(&session.id).cloned();
+        if let Some(acp_h) = acp_opt {
             let active_turn_id = {
                 let mut at_slot = lock(&acp_h.active_turn);
                 if let Some(at) = at_slot.as_mut() {
@@ -5306,52 +5529,8 @@ impl Engine {
                 .client
                 .notify("session/cancel", json!({"sessionId": acp_h.acp_session_id}))
                 .await;
-            if let Some(turn_id) = active_turn_id {
-                let engine = self.clone();
-                let task_id_owned = task_id.to_string();
-                let sess_id_owned = session.id.clone();
-                let handle_bg = acp_h.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(grace).await;
-                    let still_same_turn = lock(&handle_bg.active_turn)
-                        .as_ref()
-                        .is_some_and(|at| at.turn_id == turn_id);
-                    if !still_same_turn {
-                        return;
-                    }
-                    // 先原子认领 active_turn 结算权，再强杀 ACP 及其所有派生孙进程，避免 Exited 回调竞态改写为 Failed
-                    let cleared = {
-                        let mut at_slot = lock(&handle_bg.active_turn);
-                        if at_slot.as_ref().is_some_and(|at| at.turn_id == turn_id) {
-                            at_slot.take()
-                        } else {
-                            None
-                        }
-                    };
-                    if cleared.is_none() {
-                        return;
-                    }
-                    let removed = {
-                        let mut map = engine.acp_sessions.lock().await;
-                        if map.get(&sess_id_owned).is_some_and(|cur| Arc::ptr_eq(cur, &handle_bg)) {
-                            map.remove(&sess_id_owned)
-                        } else {
-                            None
-                        }
-                    };
-                    if removed.is_some() {
-                        handle_bg.client.shutdown().await;
-                    }
-                    lock(&engine.rt).active_tasks.remove(&task_id_owned);
-                    engine.task_exit_notify.notify_waiters();
-                    let _ = engine.finish_turn(
-                        &task_id_owned,
-                        &sess_id_owned,
-                        &turn_id,
-                        TurnStatus::Interrupted,
-                        Some(("cancel_force_killed", "Agent 未响应取消，已强制清理残留进程")),
-                    );
-                });
+            if active_turn_id.is_some() {
+                self.arm_stop_timeout(task_id, &session.id, grace, frozen_at);
                 return Ok(());
             }
             // ACP 会话存在但无活跃回合（如卡在启动或收尾）：仅回收当前会话子进程，不波及其他会话
@@ -5366,15 +5545,16 @@ impl Engine {
             if removed.is_some() {
                 acp_h.client.shutdown().await;
             }
-            lock(&self.rt).active_tasks.remove(task_id);
-            self.task_exit_notify.notify_waiters();
-            self.settle_orphaned_or_preparing_stop(task_id, &session.id);
+            self.force_settle_stopped(task_id, frozen_at, Some(("user_stopped", "用户已手动停止")));
             return Ok(());
         }
+
         // 3) Codex 原生线程：限超时发送 turn/interrupt；失败或超时后兜底结算，并在无其他活跃线程时回收卡死的 app-server 进程树
         let Some(tid) = session.engine_thread_id.clone() else {
-            if !cancelled_prep {
-                self.settle_orphaned_or_preparing_stop(task_id, &session.id);
+            if cancelled_prep {
+                self.arm_stop_timeout(task_id, &session.id, grace, frozen_at);
+            } else {
+                self.force_settle_stopped(task_id, frozen_at, Some(("user_stopped", "用户已手动停止")));
             }
             return Ok(());
         };
@@ -5385,7 +5565,7 @@ impl Engine {
                 None => (None, None),
             }
         };
-        if let Some((engine_turn, local_turn_id)) = active {
+        if let Some((engine_turn, _local_turn_id)) = active {
             let server_res = self.server().await;
             let rpc_res = match &server_res {
                 Ok(server) => server
@@ -5398,88 +5578,180 @@ impl Engine {
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
-            let engine = self.clone();
-            let task_id_owned = task_id.to_string();
-            let sess_id_owned = session.id.clone();
-            let tid_owned = tid.clone();
-            let wait_dur = if rpc_res.is_err() { Duration::from_millis(0) } else { grace.max(Duration::from_secs(3)) };
-            tokio::spawn(async move {
-                if !wait_dur.is_zero() {
-                    tokio::time::sleep(wait_dur).await;
-                }
-                let still_stuck = {
-                    let mut rt = lock(&engine.rt);
-                    let matched = rt
-                        .threads
-                        .get(&tid_owned)
-                        .and_then(|t| t.active.as_ref())
-                        .is_some_and(|(_, lt)| lt == &local_turn_id);
-                    if matched {
-                        if let Some(t) = rt.threads.get_mut(&tid_owned) {
-                            t.active = None;
-                            t.pending_turn = None;
-                        }
-                    }
-                    matched
-                };
-                if still_stuck {
-                    // 仅清理本会话作业；若有其他 Codex 会话仍在运行，绝不连带关闭共享 app-server！
-                    engine.jobs.settle_session(&sess_id_owned);
-                    let can_recycle_server = {
-                        let rt = lock(&engine.rt);
-                        rt.qa_threads.is_empty()
-                            && !rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some())
-                    };
-                    if can_recycle_server {
-                        let srv = engine.server.lock().await.take();
-                        if let Some(s) = srv {
-                            s.shutdown().await;
-                        }
-                        let sessions: Vec<String> =
-                            lock(&engine.rt).threads.drain().map(|(_, t)| t.session_id).collect();
-                        sessions.iter().for_each(|sid| engine.jobs.settle_session(sid));
-                    }
-                    let _ = engine.finish_turn(
-                        &task_id_owned,
-                        &sess_id_owned,
-                        &local_turn_id,
-                        TurnStatus::Interrupted,
-                        Some(("cancel_force_killed", "Agent 未响应取消，已强制清理残留进程")),
-                    );
-                }
-            });
+            let wait_dur = if rpc_res.is_err() { Duration::from_millis(0) } else { grace };
+            self.arm_stop_timeout(task_id, &session.id, wait_dur, frozen_at);
         } else if let Some(local_turn_id) = pending {
             // 回合尚未收到引擎 turnId 就被手动停止，直接结算为已停止
             self.jobs.settle_session(&session.id);
             let _ = self.finish_turn(task_id, &session.id, &local_turn_id, TurnStatus::Interrupted, None);
-        } else if !cancelled_prep {
-            self.settle_orphaned_or_preparing_stop(task_id, &session.id);
+        } else if cancelled_prep {
+            self.arm_stop_timeout(task_id, &session.id, grace, frozen_at);
+        } else {
+            self.force_settle_stopped(task_id, frozen_at, Some(("user_stopped", "用户已手动停止")));
         }
         Ok(())
     }
 
-    fn settle_orphaned_or_preparing_stop(&self, task_id: &str, session_id: &str) {
-        let running_turn_id = lock(&self.store)
-            .task_detail(task_id)
-            .ok()
-            .and_then(|d| {
-                d.turns
-                    .into_iter()
-                    .rev()
-                    .find(|t| t.session_id == session_id && matches!(t.status, TurnStatus::Running | TurnStatus::WaitingInput))
-                    .map(|t| t.id)
-            });
-        if let Some(tid) = running_turn_id {
-            let _ = self.finish_turn(
-                task_id,
-                session_id,
-                &tid,
-                TurnStatus::Interrupted,
-                Some(("user_stopped", "用户已手动停止")),
+    /// 通用终止超时强制结算看门狗：无论驱动类型或阶段，超过宽限期仍未完成回收则强制清理子进程并原子结算为已停止。
+    fn arm_stop_timeout(self: &Arc<Self>, task_id: &str, session_id: &str, grace: Duration, frozen_at: i64) {
+        let engine = self.clone();
+        let task_id_owned = task_id.to_string();
+        let sess_id_owned = session_id.to_string();
+        let handle = tokio::spawn(async move {
+            if !grace.is_zero() {
+                tokio::time::sleep(grace).await;
+            }
+            let still_stopping = {
+                let mut rt = lock(&engine.rt);
+                if rt.stopping_since.contains_key(&task_id_owned) {
+                    rt.stop_watchdogs.remove(&task_id_owned);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_stopping {
+                return;
+            }
+            // 1) 强杀并清理 ACP 子进程树
+            let acp_removed = {
+                let mut map = engine.acp_sessions.lock().await;
+                map.remove(&sess_id_owned)
+            };
+            if let Some(acp_h) = acp_removed {
+                let _ = lock(&acp_h.active_turn).take();
+                acp_h.client.shutdown().await;
+            }
+            // 2) 强杀并清理 Claude 长驻会话
+            let claude_timer = lock(&engine.claude_idle_timers).remove(&sess_id_owned);
+            if let Some(timer) = claude_timer {
+                timer.abort();
+            }
+            let claude_removed = {
+                let mut map = engine.claude_sessions.lock().await;
+                map.remove(&sess_id_owned)
+            };
+            if let Some(ch) = claude_removed {
+                ch.shutdown().await;
+            }
+            // 3) 清理 Codex 线程活跃态；若有其他 Codex 会话仍在运行，绝不连带关闭共享 app-server
+            let can_recycle_server = {
+                let mut rt = lock(&engine.rt);
+                let mut touched_codex = false;
+                for t in rt.threads.values_mut() {
+                    if t.task_id == task_id_owned {
+                        t.active = None;
+                        t.pending_turn = None;
+                        touched_codex = true;
+                    }
+                }
+                touched_codex
+                    && rt.qa_threads.is_empty()
+                    && !rt.threads.values().any(|t| t.active.is_some() || t.pending_turn.is_some())
+            };
+            if can_recycle_server {
+                let srv = engine.server.lock().await.take();
+                if let Some(s) = srv {
+                    s.shutdown().await;
+                }
+                let sessions: Vec<String> =
+                    lock(&engine.rt).threads.drain().map(|(_, t)| t.session_id).collect();
+                sessions.iter().for_each(|sid| engine.jobs.settle_session(sid));
+            }
+            // 4) 唤醒残留取消句柄并强制原子结算
+            let leftover_stream = lock(&engine.rt).stream_cancels.remove(&task_id_owned);
+            if let Some(tx) = leftover_stream {
+                let _ = tx.send(());
+            }
+            let leftover_prep = lock(&engine.rt).prep_cancels.remove(&task_id_owned);
+            if let Some(tx) = leftover_prep {
+                let _ = tx.send(());
+            }
+            engine.force_settle_stopped(
+                &task_id_owned,
+                frozen_at,
+                Some(("cancel_force_killed", "Agent 未响应取消，已强制清理残留进程")),
             );
-        } else {
-            lock(&self.rt).interrupt_requested.remove(task_id);
-            self.mark_task_stopped_preserving_workspace(task_id, session_id);
+        });
+        let mut rt = lock(&self.rt);
+        if let Some(old) = rt.stop_watchdogs.insert(task_id.to_string(), handle) {
+            old.abort();
+        }
+    }
+
+    /// 原子清理内存态与数据库态，确保任务、会话、回合与作业同源收敛为「已停止」且计时严格冻结于 `frozen_at`。
+    fn force_settle_stopped(&self, task_id: &str, frozen_at: i64, failure: Option<(&str, &str)>) {
+        let (session_ids, turn_ids): (Vec<String>, Vec<String>) = lock(&self.store)
+            .task_detail(task_id)
+            .map(|d| {
+                (
+                    d.sessions.into_iter().map(|s| s.id).collect(),
+                    d.turns.into_iter().map(|t| t.id).collect(),
+                )
+            })
+            .unwrap_or_default();
+        {
+            let mut rt = lock(&self.rt);
+            rt.interrupt_requested.remove(task_id);
+            rt.stopping_since.remove(task_id);
+            rt.active_tasks.remove(task_id);
+            rt.stream_cancels.remove(task_id);
+            rt.prep_cancels.remove(task_id);
+            if let Some(h) = rt.prep_watchdogs.remove(task_id) {
+                h.abort();
+            }
+            if let Some(h) = rt.stop_watchdogs.remove(task_id) {
+                h.abort();
+            }
+            rt.approvals.retain(|_, a| a.task_id != task_id);
+            for t in rt.threads.values_mut() {
+                if t.task_id == task_id {
+                    t.active = None;
+                    t.pending_turn = None;
+                }
+            }
+            for tid in &turn_ids {
+                rt.readonly_turns.remove(tid);
+                rt.turn_guards.remove(tid);
+                rt.turn_last_activity.remove(tid);
+                rt.guardrail_paused_turns.remove(tid);
+                if let Some(h) = rt.turn_timeouts.remove(tid) {
+                    h.abort();
+                }
+                if let Some(h) = rt.turn_silent_watchdogs.remove(tid) {
+                    h.abort();
+                }
+            }
+        }
+        for sid in &session_ids {
+            self.jobs.settle_session(sid);
+        }
+        let settled = lock(&self.store).converge_task_stopped(task_id, Some(frozen_at), failure);
+        match settled {
+            Ok((task, sessions, turns)) => {
+                self.fork_context_delivered(task_id);
+                self.task_exit_notify.notify_waiters();
+                for turn in turns {
+                    self.emit(EngineEvent::TurnUpdated { task_id: task_id.to_string(), turn });
+                }
+                for session in sessions {
+                    self.emit(EngineEvent::SessionUpdated { task_id: task_id.to_string(), session });
+                }
+                let body = match failure {
+                    Some((_, m)) => format!("{}：{}", task.title, m),
+                    None => task.title.clone(),
+                };
+                self.emit(EngineEvent::TaskUpdated { task });
+                self.emit(EngineEvent::Notify {
+                    task_id: task_id.to_string(),
+                    title: "任务已停止".into(),
+                    body,
+                    level: "info".into(),
+                });
+            }
+            Err(_) => {
+                self.task_exit_notify.notify_waiters();
+            }
         }
     }
 
@@ -5804,6 +6076,9 @@ impl Engine {
         let cfg = self.guardrail_config();
         {
             let mut rt = lock(&self.rt);
+            if let Some(old_prep) = rt.prep_watchdogs.remove(task_id) {
+                old_prep.abort();
+            }
             rt.turn_guards
                 .insert(turn_id.to_string(), guardrail::TurnGuardState::new(read_only, cfg));
             rt.turn_last_activity
@@ -5882,10 +6157,10 @@ impl Engine {
                         let detail = format!(
                             "Agent 启动后连续 {secs} 秒无输出（无文本流、无工具调用、无审批请求），已自动中止并回收进程，请检查网络/模型状态后重试或切换其他 Agent。"
                         );
-                        // 清理本回合活跃状态，先抢占终态结算权再回收可能卡死的进程
+                        // 清理本回合活跃状态，先抢占终态结算权再回收可能卡死的进程（若用户已主动终止则交由终止状态机结算）
                         let still_same = {
                             let mut rt = lock(&eng.rt);
-                            if !rt.turn_guards.contains_key(&tid_turn) {
+                            if !rt.turn_guards.contains_key(&tid_turn) || rt.stopping_since.contains_key(&tid_task) {
                                 false
                             } else {
                                 for t in rt.threads.values_mut() {
@@ -5903,6 +6178,24 @@ impl Engine {
                         };
                         if !still_same {
                             break;
+                        }
+                        // 全驱动回收：ACP / Claude 长驻 / Codex app-server
+                        let acp_removed = eng.acp_sessions.lock().await.remove(&tid_sess);
+                        if let Some(acp_h) = acp_removed {
+                            let _ = lock(&acp_h.active_turn).take();
+                            let _ = acp_h
+                                .client
+                                .notify("session/cancel", json!({"sessionId": acp_h.acp_session_id}))
+                                .await;
+                            acp_h.client.shutdown().await;
+                        }
+                        let idle_timer = lock(&eng.claude_idle_timers).remove(&tid_sess);
+                        if let Some(timer) = idle_timer {
+                            timer.abort();
+                        }
+                        let claude_removed = eng.claude_sessions.lock().await.remove(&tid_sess);
+                        if let Some(ch) = claude_removed {
+                            ch.shutdown().await;
                         }
                         eng.jobs.settle_session(&tid_sess);
                         eng.recycle_server_if_no_active_turns().await;
@@ -6459,12 +6752,23 @@ impl Engine {
     }
 
     fn finish_turn(&self, task_id: &str, session_id: &str, turn_id: &str, status: TurnStatus, failure: Option<(&str, &str)>) -> Result<()> {
-        let (was_readonly, forced_stop, guardrail_pause) = {
+        let already_settled = lock(&self.store)
+            .get_turn(turn_id)
+            .map(|t| t.ended_at.is_some())
+            .unwrap_or(false);
+        let (was_readonly, forced_stop, frozen_at, guardrail_pause) = {
             let mut rt = lock(&self.rt);
             let ro = rt.readonly_turns.remove(turn_id);
             let stopped = rt.interrupt_requested.remove(task_id);
+            let frozen = rt.stopping_since.remove(task_id);
             rt.turn_guards.remove(turn_id);
             rt.turn_last_activity.remove(turn_id);
+            if let Some(h) = rt.prep_watchdogs.remove(task_id) {
+                h.abort();
+            }
+            if let Some(h) = rt.stop_watchdogs.remove(task_id) {
+                h.abort();
+            }
             if let Some(h) = rt.turn_timeouts.remove(turn_id) {
                 h.abort();
             }
@@ -6473,8 +6777,12 @@ impl Engine {
             }
             let paused = rt.guardrail_paused_turns.remove(turn_id);
             rt.approvals.retain(|_, a| a.turn_id != turn_id);
-            (ro, stopped, paused)
+            (ro, stopped, frozen, paused)
         };
+        if already_settled {
+            self.task_exit_notify.notify_waiters();
+            return Ok(());
+        }
         let effective_status = if guardrail_pause.is_some() || (forced_stop && status != TurnStatus::Failed) {
             TurnStatus::Interrupted
         } else {
@@ -6551,7 +6859,8 @@ impl Engine {
         // codex 的命令可以比回合活得久，结束通知会晚到；其他引擎的前台命令随回合结束
         let is_codex = lock(&self.rt).threads.values().any(|t| t.session_id == session_id);
         self.jobs.settle_turn(session_id, turn_id, is_codex && effective_status == TurnStatus::Completed);
-        let turn = lock(&self.store).finish_turn(turn_id, effective_status, effective_failure)?;
+        let ended_override = (effective_status == TurnStatus::Interrupted).then_some(frozen_at).flatten();
+        let turn = lock(&self.store).finish_turn_at(turn_id, effective_status, effective_failure, ended_override)?;
         let session = lock(&self.store).set_session_status(session_id, SessionStatus::Idle)?;
         let task_status = match effective_status {
             TurnStatus::Failed => TaskStatus::Attention,
@@ -9544,6 +9853,118 @@ for raw in sys.stdin:
             after.items.iter().any(|i| i.kind == ItemKind::Notice && i.payload["reason"] == "silent_warn"),
             "中止前应先写入无输出预警 Notice"
         );
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_freezes_timer_ignores_late_progress_and_force_settles_hung_stream_cli() {
+        let dir = std::env::temp_dir().join(format!("dp-stream-force-stop-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = events.clone();
+        let engine = Engine::new(
+            store.clone(),
+            dir.join("data"),
+            Arc::new(move |e: EngineEvent| {
+                ev_sink.lock().unwrap().push(e);
+            }),
+        );
+
+        let detail = lock(&store)
+            .create_task(&NewTask {
+                title: Some("流式CLI终止超时强制结算".into()),
+                scratch: true,
+                engine: Some("claude".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let sid = detail.sessions[0].id.clone();
+        let _turn = lock(&store).start_turn(&sid, TurnIntent::Start, "长时间任务").unwrap();
+        lock(&store).set_session_status(&sid, SessionStatus::Running).unwrap();
+
+        // 模拟流式 CLI 注册了 cancel_rx 但子进程挂死未响应取消
+        let (tx, _rx_kept_alive) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut rt = lock(&engine.rt);
+            rt.active_tasks.insert(detail.task.id.clone());
+            rt.stream_cancels.insert(detail.task.id.clone(), tx);
+        }
+
+        engine
+            .interrupt_with_grace(&detail.task.id, Duration::from_millis(60))
+            .await
+            .unwrap();
+
+        // 终止中收到迟到的 streaming 进度，必须被忽略，不得覆盖终止中与冻结时间
+        engine.emit_progress(&detail.task.id, "streaming", "迟到的输出", None, None);
+
+        let stopping_ev = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                EngineEvent::TaskProgress { stage, frozen_at, .. } if stage == "stopping" => *frozen_at,
+                _ => None,
+            });
+        assert!(stopping_ev.is_some(), "发出终止指令必须立刻推送带 frozen_at 的 stopping 进度事件");
+        let has_late_streaming = events.lock().unwrap().iter().any(|e| match e {
+            EngineEvent::TaskProgress { stage, label, .. } => stage == "streaming" && label == "迟到的输出",
+            _ => false,
+        });
+        assert!(!has_late_streaming, "终止中态下迟到的非终态进度必须被丢弃");
+
+        // 等待终止超时兜底自动强制结算
+        for _ in 0..30 {
+            let d = lock(&store).task_detail(&detail.task.id).unwrap();
+            if d.task.status == TaskStatus::Stopped && d.turns[0].ended_at.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after = lock(&store).task_detail(&detail.task.id).unwrap();
+        assert_eq!(after.task.status, TaskStatus::Stopped);
+        assert_eq!(after.sessions[0].status, SessionStatus::Idle);
+        assert_eq!(after.turns[0].status, TurnStatus::Interrupted);
+        assert_eq!(after.turns[0].failure_kind.as_deref(), Some("cancel_force_killed"));
+        assert_eq!(after.turns[0].ended_at, stopping_ev, "强制结算的结束时间应与发出终止时的冻结时间一致");
+        assert!(!lock(&engine.rt).stopping_since.contains_key(&detail.task.id));
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prep_watchdog_auto_settles_hung_zero_turn_task() {
+        let dir = std::env::temp_dir().join(format!("dp-prep-wd-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+
+        let detail = lock(&store)
+            .create_task(&NewTask {
+                title: Some("0回合准备卡死任务".into()),
+                scratch: true,
+                engine: Some("codex".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let sid = detail.sessions[0].id.clone();
+
+        engine.arm_prep_watchdog_with_timeout(&detail.task.id, &sid, Duration::from_millis(60));
+        for _ in 0..30 {
+            let d = lock(&store).task_detail(&detail.task.id).unwrap();
+            if d.task.status != TaskStatus::Active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after = lock(&store).task_detail(&detail.task.id).unwrap();
+        assert_eq!(after.task.status, TaskStatus::Attention);
+        assert_eq!(after.turns.len(), 1);
+        assert_eq!(after.turns[0].status, TurnStatus::Failed);
+        assert_eq!(after.turns[0].failure_kind.as_deref(), Some("prep_timeout"));
+        assert!(after.turns[0].ended_at.is_some());
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
