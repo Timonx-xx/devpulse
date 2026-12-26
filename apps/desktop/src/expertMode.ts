@@ -49,7 +49,7 @@ export const EXPERT_FLAG_META: ReadonlyArray<{
   {
     key: "acpTimeout",
     label: "ACP 启动与超时参数",
-    desc: "在「设置 → Agent」显示 ACP 握手超时、会话创建超时与冷启动放宽配置",
+    desc: "在「设置 → Agent」查看各 ACP Agent 的历史启动耗时、冷启动自适应档案与探活诊断日志（超时自动适应，无需手动调秒）",
   },
   {
     key: "multiDeviceSync",

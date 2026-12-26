@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { AgentProbe, AgentProbeStageEvent, EngineSettings } from "../src/api";
 import { HumanErrorCard } from "../src/components/PilotChecklist";
+import { setAllExpertFlags, setExpertFlag } from "../src/expertMode";
 import { AgentsSection } from "../src/pages/AgentsSection";
 import { humanizePilotError } from "../src/pilot";
 
@@ -15,6 +16,8 @@ const { mockApi, mockToast, mockGo, listeners, mockStoreState } = vi.hoisted(() 
     mockGo: vi.fn(),
     mockApi: {
       agentProbe: vi.fn(),
+      acpAdaptiveStatus: vi.fn(),
+      acpResetAdaptiveDefaults: vi.fn(),
       openAgentProbeLogDir: vi.fn(),
       readAgentProbeLog: vi.fn(),
       agentSetupCommand: vi.fn().mockResolvedValue(null),
@@ -106,6 +109,8 @@ let root: Root;
 const writeClipboard = vi.fn(() => Promise.resolve());
 
 beforeEach(() => {
+  localStorage.clear();
+  setAllExpertFlags(false);
   listeners.clear();
   container = document.createElement("div");
   document.body.append(container);
@@ -115,6 +120,38 @@ beforeEach(() => {
     value: { writeText: writeClipboard },
   });
   mockApi.agentProbe.mockReset();
+  mockApi.acpAdaptiveStatus.mockReset().mockResolvedValue({
+    default_init_secs: 30,
+    default_session_new_secs: 45,
+    max_init_secs: 180,
+    max_session_new_secs: 360,
+    cold_idle_expiry_mins: 30,
+    agents: [
+      {
+        agent_id: "antigravity",
+        is_cold: false,
+        success_count: 3,
+        consecutive_timeouts: 0,
+        last_init_ms: 1800,
+        avg_init_ms: 1650,
+        last_session_new_ms: 18200,
+        avg_session_new_ms: 16400,
+        current_init_budget_secs: 30,
+        current_session_new_budget_secs: 56,
+        adaptive_relaxed: true,
+        cold_start_relaxed: false,
+        last_success_ms: 1700000000000,
+      },
+    ],
+  });
+  mockApi.acpResetAdaptiveDefaults.mockReset().mockResolvedValue({
+    default_init_secs: 30,
+    default_session_new_secs: 45,
+    max_init_secs: 180,
+    max_session_new_secs: 360,
+    cold_idle_expiry_mins: 30,
+    agents: [],
+  });
   mockApi.openAgentProbeLogDir.mockReset().mockResolvedValue("C:\\DevPulse\\logs");
   mockApi.readAgentProbeLog.mockReset().mockResolvedValue({
     log_path: "C:\\DevPulse\\logs\\agent-probe.log",
@@ -314,7 +351,7 @@ test("ACP session/new 超时后点击重新检测立即进入进行中、实时�
   expect(container.textContent).toContain("2.5s");
 });
 
-test("检测通过时支持一键触发重试本回合，设置页支持配置 ACP 超时与冷启动放宽", async () => {
+test("检测通过时支持一键触发重试本回合，设置页收敛为人话说明与恢复默认并将专业信息隐藏进专家模式", async () => {
   const onRetryDispatch = vi.fn();
   mockApi.agentProbe.mockResolvedValueOnce({
     id: "antigravity",
@@ -368,7 +405,7 @@ test("检测通过时支持一键触发重试本回合，设置页支持配置 A
   });
   expect(onRetryDispatch).toHaveBeenCalledTimes(1);
 
-  // 验证设置页 ACP 超时与冷启动放宽配置项
+  // 验证普通设置：只留人话说明 + 恢复默认 + 专家模式开关，默认隐藏专业信息且不提供调秒数控件
   const save = vi.fn();
   const baseSettings: EngineSettings = {
     mode: "auto",
@@ -389,37 +426,56 @@ test("检测通过时支持一键触发重试本回合，设置页支持配置 A
     acp_init_timeout_secs: 30,
     acp_session_new_timeout_secs: 45,
     acp_cold_start_relax: true,
+    expert_mode: false,
   };
 
   await act(async () => {
     root.render(<AgentsSection s={baseSettings} save={save} />);
   });
 
-  // 默认专家项 acpTimeout 关闭：仅显示自动策略摘要，点击开启后展开完整超时参数
-  expect(container.textContent).toContain("ACP 启动与超时");
-  const openExpertBtn = container.querySelector<HTMLButtonElement>('[data-testid="acp-timeout-expert-open"]');
-  expect(openExpertBtn).toBeTruthy();
-  await act(async () => {
-    openExpertBtn!.click();
-  });
+  // 默认专家项 acpTimeout 关闭：只留一句人话说明 + 恢复默认，隐藏所有专业参数且无调秒输入框
+  expect(container.textContent).toContain("启动与连接");
+  expect(container.textContent).toContain("首次启动或电脑较忙时会自动多等一会儿");
+  expect(container.textContent).toContain("恢复默认");
+  expect(container.textContent).not.toContain("ACP 握手超时（initialize）");
+  expect(container.textContent).not.toContain("会话创建超时（session/new）");
+  expect(container.textContent).not.toContain("自适应启动档案（只读）");
+  expect(container.querySelector('input[type="number"]')).toBeNull();
 
-  expect(container.textContent).toContain("冷启动自动放宽（×2）");
-
-  const chip90 = [...container.querySelectorAll<HTMLButtonElement>("button.chip")].find((b) => b.textContent === "90s");
-  expect(chip90).toBeTruthy();
+  // 点击「恢复默认」调用后端重置并归位遗留设置字段
+  const resetBtn = [...container.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("恢复默认"),
+  );
+  expect(resetBtn).toBeTruthy();
   await act(async () => {
-    chip90!.click();
+    resetBtn!.click();
   });
+  expect(mockApi.acpResetAdaptiveDefaults).toHaveBeenCalledTimes(1);
   expect(save).toHaveBeenCalledWith(
-    expect.objectContaining({ acp_session_new_timeout_secs: 90 }),
+    expect.objectContaining({
+      acp_init_timeout_secs: 30,
+      acp_session_new_timeout_secs: 45,
+      acp_cold_start_relax: true,
+    }),
   );
 
-  const relaxSwitch = container.querySelector<HTMLInputElement>('input[aria-label="冷启动自动放宽"]');
-  expect(relaxSwitch).toBeTruthy();
+  // 通过全站专家模式开关开启 acpTimeout：展示只读自适应启动档案与诊断日志，但绝不提供调秒输入框
   await act(async () => {
-    relaxSwitch!.click();
+    setExpertFlag("acpTimeout", true);
   });
-  expect(save).toHaveBeenCalledWith(
-    expect.objectContaining({ acp_cold_start_relax: false }),
+  expect(mockApi.acpAdaptiveStatus).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toContain("自适应启动档案（只读）");
+  expect(container.textContent).toContain("按历史耗时放宽");
+  expect(container.textContent).toContain("打开日志目录");
+  expect(container.querySelector('input[type="number"]')).toBeNull();
+
+  // 点击「收起专家视图」重新隐藏专业档案
+  const collapseBtn = [...container.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("收起专家视图"),
   );
+  expect(collapseBtn).toBeTruthy();
+  await act(async () => {
+    collapseBtn!.click();
+  });
+  expect(container.textContent).not.toContain("自适应启动档案（只读）");
 });

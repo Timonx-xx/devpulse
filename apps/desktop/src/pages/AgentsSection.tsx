@@ -10,6 +10,7 @@ import {
   api,
   errText,
   formatBytes,
+  type AcpAdaptiveStatus,
   type AgentConfig,
   type AgentDiscovery,
   type AgentDriver,
@@ -526,7 +527,7 @@ export function AgentsSection({
         })}
       </Group>
 
-      <AcpTimeoutSettingsGroup s={s} save={save} />
+      <AcpStartupSettingsGroup s={s} save={save} />
 
       <Group title="默认权限" note="仅对新会话生效。">
         <div role="radiogroup" aria-label="权限">
@@ -554,152 +555,157 @@ export function AgentsSection({
   );
 }
 
-function AcpTimeoutSettingsGroup({
+function AcpStartupSettingsGroup({
   s,
   save,
 }: {
   s: EngineSettings;
   save: (next: EngineSettings) => void;
 }) {
-  const showAcpTimeout = useExpertFlag("acpTimeout");
-  const initSecs = s.acp_init_timeout_secs ?? 30;
-  const sessionSecs = s.acp_session_new_timeout_secs ?? 45;
-  const coldRelax = s.acp_cold_start_relax ?? true;
+  const showExpert = useExpertFlag("acpTimeout");
+  const [resetting, setResetting] = useState(false);
+  const [statusLoading, setStatusLoading] = useState(false);
+  const [adaptive, setAdaptive] = useState<AcpAdaptiveStatus | null>(null);
 
-  if (!showAcpTimeout) {
-    return (
-      <Group
-        title="ACP 启动与超时"
-        note="默认采用自动超时与冷启动放宽策略，无需手动调整。"
-      >
-        <Row
-          label="高级超时参数（专家选项）"
-          desc={`当前自动配置：握手 ${initSecs}s · 会话建立 ${sessionSecs}s${coldRelax ? " · 冷启动 ×2" : ""}`}
-        >
-          <button
-            type="button"
-            className="btn small"
-            data-testid="acp-timeout-expert-open"
-            onClick={() => setExpertFlag("acpTimeout", true)}
-          >
-            开启并调整超时参数
-          </button>
-        </Row>
-      </Group>
-    );
-  }
-
-  const updateInit = (raw: number) => {
-    const val = Math.max(5, Math.min(300, Math.round(raw || 30)));
-    save({ ...s, acp_init_timeout_secs: val });
+  const loadAdaptiveStatus = async () => {
+    if (typeof api.acpAdaptiveStatus !== "function") return;
+    setStatusLoading(true);
+    try {
+      const snap = await api.acpAdaptiveStatus();
+      setAdaptive(snap);
+    } catch {
+      // 只读状态读取失败不阻塞设置页
+    } finally {
+      setStatusLoading(false);
+    }
   };
-  const updateSession = (raw: number) => {
-    const val = Math.max(10, Math.min(600, Math.round(raw || 45)));
-    save({ ...s, acp_session_new_timeout_secs: val });
+
+  useEffect(() => {
+    if (!showExpert) return;
+    void loadAdaptiveStatus();
+  }, [showExpert]);
+
+  const handleResetDefaults = async () => {
+    if (resetting) return;
+    setResetting(true);
+    try {
+      if (typeof api.acpResetAdaptiveDefaults === "function") {
+        const nextSnap = await api.acpResetAdaptiveDefaults();
+        setAdaptive(nextSnap);
+      }
+      save({
+        ...s,
+        acp_init_timeout_secs: 30,
+        acp_session_new_timeout_secs: 45,
+        acp_cold_start_relax: true,
+      });
+      toast("已恢复默认启动设置", "系统将在下次启动时重新按实际耗时自适应", "success");
+    } catch (e) {
+      toastError(e, "恢复默认失败");
+    } finally {
+      setResetting(false);
+    }
   };
 
   return (
-    <Group
-      title="ACP 启动与超时"
-      note="适用于 Antigravity（agy）及其他 ACP 驱动的握手、探活与会话建立。开启冷启动放宽后，每个 Agent 首次启动会自动按 2× 放宽超时。"
-    >
-      <Row label="专家参数显示" desc="不需要微调时可收起回默认简洁模式">
+    <Group title="启动与连接">
+      <Row
+        label="智能等待"
+        desc="首次启动或电脑较忙时会自动多等一会儿，并按历史启动耗时动态放宽，无需手动设置。"
+      >
         <button
           type="button"
           className="btn small"
-          onClick={() => setExpertFlag("acpTimeout", false)}
+          disabled={resetting}
+          onClick={() => void handleResetDefaults()}
         >
-          收起超时参数
+          {resetting ? "恢复中…" : "恢复默认"}
         </button>
       </Row>
-      <Row
-        label="ACP 握手超时（initialize）"
-        desc={`范围 5–300 秒${coldRelax ? `（冷启动自动放宽至 ${Math.min(180, initSecs * 2)} 秒）` : ""}`}
-      >
-        <div className="acp-timeout-ctrl">
-          <div className="acp-timeout-presets">
-            {[15, 30, 60, 120].map((v) => (
+      {showExpert && (
+        <>
+          <Row label="专家排查视图" desc="已通过专家模式展开，不需要排查时可随时收起">
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => setExpertFlag("acpTimeout", false)}
+            >
+              收起专家视图
+            </button>
+          </Row>
+          <div className="acp-expert-box">
+            <div className="acp-expert-head">
+              <span>
+                <strong>自适应启动档案（只读）</strong>
+                <small className="muted">
+                  超时完全由系统按冷启动与历史启动耗时自动放宽，不支持手工改秒数
+                </small>
+              </span>
               <button
-                key={v}
                 type="button"
-                className={"chip" + (initSecs === v ? " on" : "")}
-                aria-pressed={initSecs === v}
-                onClick={() => updateInit(v)}
+                className="btn small"
+                disabled={statusLoading}
+                onClick={() => void loadAdaptiveStatus()}
               >
-                {v}s
+                <Icon name="refresh" size={12} />
+                {statusLoading ? "刷新中…" : "刷新状态"}
               </button>
-            ))}
+            </div>
+            {adaptive && adaptive.agents.length > 0 ? (
+              <div className="acp-adaptive-list">
+                {adaptive.agents.map((a) => {
+                  const badge = a.cold_start_relaxed && a.adaptive_relaxed
+                    ? "冷启动 + 历史放宽"
+                    : a.cold_start_relaxed
+                      ? "冷启动自动放宽"
+                      : a.adaptive_relaxed
+                        ? "按历史耗时放宽"
+                        : "标准自适应";
+                  const initHist = a.avg_init_ms != null ? formatProbeMs(a.avg_init_ms) : "暂无样本";
+                  const sessHist = a.avg_session_new_ms != null ? formatProbeMs(a.avg_session_new_ms) : "暂无样本";
+                  return (
+                    <div key={a.agent_id} className="acp-adaptive-item">
+                      <div className="acp-adaptive-title">
+                        <b>{a.agent_id}</b>
+                        <span className="pill">{badge}</span>
+                        {a.consecutive_timeouts > 0 && (
+                          <span className="pill">连续超时 {a.consecutive_timeouts} 次 · 已退避</span>
+                        )}
+                      </div>
+                      <div className="acp-adaptive-meta muted small">
+                        <span>历史均耗：握手 {initHist} · 建会话 {sessHist}（已成功 {a.success_count} 次）</span>
+                        <span>当前自动上限：握手 {a.current_init_budget_secs}s · 建会话 {a.current_session_new_budget_secs}s</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="muted small">
+                {statusLoading
+                  ? "正在读取各 ACP Agent 的历史启动记录…"
+                  : "暂无已记录的 ACP 启动样本，首次探活或派活后将自动学习。"}
+              </div>
+            )}
           </div>
-          <input
-            type="number"
-            className="input acp-timeout-num"
-            aria-label="ACP 握手超时秒数"
-            min={5}
-            max={300}
-            value={initSecs}
-            onChange={(e) => updateInit(Number(e.target.value))}
-          />
-          <span className="muted small">秒</span>
-        </div>
-      </Row>
-      <Row
-        label="会话创建超时（session/new）"
-        desc={`范围 10–600 秒${coldRelax ? `（冷启动自动放宽至 ${Math.min(360, sessionSecs * 2)} 秒）` : ""}`}
-      >
-        <div className="acp-timeout-ctrl">
-          <div className="acp-timeout-presets">
-            {[30, 45, 90, 180].map((v) => (
+          {typeof api.openAgentProbeLogDir === "function" && (
+            <Row label="探活诊断日志" desc="脱敏记录每次 Agent 检测的阶段耗时、代理状态与 stderr 尾部">
               <button
-                key={v}
                 type="button"
-                className={"chip" + (sessionSecs === v ? " on" : "")}
-                aria-pressed={sessionSecs === v}
-                onClick={() => updateSession(v)}
+                className="btn small"
+                onClick={() =>
+                  api
+                    .openAgentProbeLogDir()
+                    .then((dir) => toast("已打开日志目录", dir, "info"))
+                    .catch((e) => toastError(e, "打开日志目录失败"))
+                }
               >
-                {v}s
+                <Icon name="folder" size={13} />
+                打开日志目录
               </button>
-            ))}
-          </div>
-          <input
-            type="number"
-            className="input acp-timeout-num"
-            aria-label="ACP session/new 超时秒数"
-            min={10}
-            max={600}
-            value={sessionSecs}
-            onChange={(e) => updateSession(Number(e.target.value))}
-          />
-          <span className="muted small">秒</span>
-        </div>
-      </Row>
-      <Row
-        label="冷启动自动放宽（×2）"
-        desc="应对 Windows 杀毒首扫、代理首连或 agy 首次引导内嵌语言服务耗时偏长"
-      >
-        <input
-          type="checkbox"
-          className="switch"
-          aria-label="冷启动自动放宽"
-          checked={coldRelax}
-          onChange={(e) => save({ ...s, acp_cold_start_relax: e.target.checked })}
-        />
-      </Row>
-      {typeof api.openAgentProbeLogDir === "function" && (
-        <Row label="探活诊断日志" desc="脱敏记录每次 Agent 检测的阶段耗时、代理状态与 stderr 尾部">
-          <button
-            type="button"
-            className="btn small"
-            onClick={() =>
-              api
-                .openAgentProbeLogDir()
-                .then((dir) => toast("已打开日志目录", dir, "info"))
-                .catch((e) => toastError(e, "打开日志目录失败"))
-            }
-          >
-            <Icon name="folder" size={13} />
-            打开日志目录
-          </button>
-        </Row>
+            </Row>
+          )}
+        </>
       )}
     </Group>
   );

@@ -820,6 +820,32 @@ export interface EngineSettings {
   acp_init_timeout_secs?: number;
   acp_session_new_timeout_secs?: number;
   acp_cold_start_relax?: boolean;
+  expert_mode?: boolean;
+}
+
+export interface AcpAgentAdaptiveSnapshot {
+  agent_id: string;
+  is_cold: boolean;
+  success_count: number;
+  consecutive_timeouts: number;
+  last_init_ms: number | null;
+  avg_init_ms: number | null;
+  last_session_new_ms: number | null;
+  avg_session_new_ms: number | null;
+  current_init_budget_secs: number;
+  current_session_new_budget_secs: number;
+  adaptive_relaxed: boolean;
+  cold_start_relaxed: boolean;
+  last_success_ms: number | null;
+}
+
+export interface AcpAdaptiveStatus {
+  default_init_secs: number;
+  default_session_new_secs: number;
+  max_init_secs: number;
+  max_session_new_secs: number;
+  cold_idle_expiry_mins: number;
+  agents: AcpAgentAdaptiveSnapshot[];
 }
 export type AutoArchiveStatus = "ready" | "upcoming" | "protected";
 export interface AutoArchiveCandidate {
@@ -2627,6 +2653,8 @@ export const api = {
       probeId: opts?.probeId ?? null,
       relaxTimeout: opts?.relaxTimeout ?? false,
     }),
+  acpAdaptiveStatus: () => invoke<AcpAdaptiveStatus>("acp_adaptive_status"),
+  acpResetAdaptiveDefaults: () => invoke<AcpAdaptiveStatus>("acp_reset_adaptive_defaults"),
   openAgentProbeLogDir: () => invoke<string>("open_agent_probe_log_dir"),
   readAgentProbeLog: (maxBytes?: number) =>
     invoke<AgentProbeLogView>("read_agent_probe_log", { maxBytes: maxBytes ?? 16384 }),

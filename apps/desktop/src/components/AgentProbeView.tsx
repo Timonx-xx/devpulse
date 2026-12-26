@@ -321,7 +321,7 @@ export function AgentProbePanel({
           )}
           {causeBadge && isFail && <span className="pill">{causeBadge}</span>}
           {(coldStartRelaxed || result?.cold_start_relaxed) && (
-            <span className="pill" title="本次检测已自动放宽冷启动超时（×2）">
+            <span className="pill" title="系统已自动识别冷启动并放宽本次等待时间">
               冷启动放宽
             </span>
           )}
@@ -464,7 +464,7 @@ export function AgentProbePanel({
             )}
             <button type="button" className="btn small" onClick={handleOpenSettings}>
               <Icon name="sliders" size={12} />
-              调整超时设置
+              连接与排查设置
             </button>
             <button type="button" className="btn small" onClick={toggleLogViewer}>
               <Icon name="file" size={12} />
