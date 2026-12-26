@@ -57,6 +57,28 @@ jobs:
           -p devpulse-hub
           -p devpulse-runner
 
+  e2e-simulation:
+    name: Full-Chain E2E Simulation (Fake Feishu + Sandbox Hub + Fake Agent)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint simulation runner script
+        run: shellcheck scripts/run-e2e-sim.sh
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: devpulse-rust-crates
+
+      - name: Run full-chain simulation & verify zero sandbox residue
+        run: ./scripts/run-e2e-sim.sh --no-low-prio --keep-target --verify-clean --allow-low-disk -- --nocapture
+
   hub-upgrade-script:
     name: Hub Upgrade Scripts (shellcheck + test)
     runs-on: ubuntu-latest
