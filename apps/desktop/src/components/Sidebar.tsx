@@ -389,7 +389,16 @@ export function Sidebar() {
             加入或部署团队…
           </MenuItem>
           <hr />
-          <MenuItem icon="info" onClick={() => { setSpaceMenuOpen(false); openFeedbackDialog(); }}>反馈与诊断…</MenuItem>
+          <MenuItem
+            icon="info"
+            onClick={() => {
+              setSpaceMenuOpen(false);
+              const curTaskId = view.kind === "task" ? view.id : undefined;
+              openFeedbackDialog(curTaskId ? { taskId: curTaskId } : undefined);
+            }}
+          >
+            反馈与诊断…
+          </MenuItem>
           <MenuItem icon="gear" kbd={hint(",")} onClick={() => { setSpaceMenuOpen(false); actions.go({ kind: "settings" }); }}>设置…</MenuItem>
         </Menu>
       )}

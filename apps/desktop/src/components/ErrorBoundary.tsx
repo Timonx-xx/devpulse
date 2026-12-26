@@ -1,5 +1,13 @@
 import { Component, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
-import { DEFAULT_FEEDBACK_REPO, sanitizeDiagnosticText } from "../pilot";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  copyTextToClipboard,
+  osDisplayLabel,
+  readCachedBootAppMeta,
+  recordClientDiagnosticEvent,
+  sanitizeDiagnosticText,
+} from "../diagnostics";
+import { DEFAULT_FEEDBACK_REPO } from "../pilot";
 
 interface ErrorDetails {
   title: string;
@@ -7,15 +15,49 @@ interface ErrorDetails {
   stack: string;
 }
 
+function buildSanitizedCrashMarkdown(details: ErrorDetails): string {
+  const meta = readCachedBootAppMeta();
+  const ver = meta
+    ? `\`${meta.build_tag || meta.version}\` / \`${meta.build_commit || "unknown"}\``
+    : "`unknown`";
+  const os = meta ? osDisplayLabel(meta.os, meta.arch) : (navigator.platform || "未知系统");
+  const cleanMsg = sanitizeDiagnosticText(details.message);
+  const cleanStack = sanitizeDiagnosticText(details.stack).slice(0, 2000);
+  return [
+    "## DevPulse 崩溃诊断反馈（已自动脱敏）",
+    "",
+    `- **App 版本 / 提交号**：${ver}`,
+    `- **操作系统**：${os}`,
+    `- **触发阶段**：前端启动 / 渲染兜底保护`,
+    "",
+    "### 错误摘要",
+    cleanMsg || "未知渲染异常",
+    "",
+    "### 脱敏调用栈",
+    "```text",
+    cleanStack || "（无调用栈）",
+    "```",
+  ].join("\n");
+}
+
 function crashIssueUrl(details: ErrorDetails): string {
   const cleanMsg = sanitizeDiagnosticText(details.message).slice(0, 120);
-  const cleanStack = sanitizeDiagnosticText(details.stack).slice(0, 1200);
+  const body = buildSanitizedCrashMarkdown(details).slice(0, 2400);
   const params = new URLSearchParams({
     title: `[崩溃反馈] ${cleanMsg || "启动或渲染异常"}`,
     labels: "bug",
-    body: `### 崩溃现象\n界面触发启动兜底保护。\n\n### 脱敏错误摘要\n\`\`\`text\n${cleanStack}\n\`\`\`\n`,
+    body,
   });
   return `https://github.com/${DEFAULT_FEEDBACK_REPO}/issues/new?${params.toString()}`;
+}
+
+async function openExternalIssue(details: ErrorDetails) {
+  const url = crashIssueUrl(details);
+  try {
+    await openUrl(url);
+  } catch {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
 }
 
 const UI_RESET_KEYS = [
@@ -187,20 +229,27 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("[DevPulse] React render crash:", error, info.componentStack);
-    this.setState({ error: formatError(error, info.componentStack) });
+    const formatted = formatError(error, info.componentStack);
+    recordClientDiagnosticEvent("error", "react_crash", formatted.stack.slice(0, 600));
+    this.setState({ error: formatted });
   }
 
   private copy = () => {
-    const text = this.state.error?.stack ?? "";
-    navigator.clipboard?.writeText(text).then(() => {
-      this.setState({ copied: true });
-      setTimeout(() => this.setState({ copied: false }), 2500);
-    }).catch(() => {});
+    if (!this.state.error) return;
+    const text = buildSanitizedCrashMarkdown(this.state.error);
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) {
+        this.setState({ copied: true });
+        setTimeout(() => this.setState({ copied: false }), 2500);
+      }
+    });
   };
 
   render() {
     if (!this.state.error) return this.props.children;
     const { title, message, stack } = this.state.error;
+    const cleanMsg = sanitizeDiagnosticText(message);
+    const cleanStack = sanitizeDiagnosticText(stack);
     return (
       <div style={STYLES.wrap} role="alert">
         <div style={STYLES.card}>
@@ -209,8 +258,8 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
           <p style={STYLES.desc}>
             界面渲染发生未捕获异常，已阻止黑屏退出。你的本地数据库与项目代码均完好无损，可尝试重新加载或重置界面缓存状态。
           </p>
-          <div style={STYLES.msg}>{message}</div>
-          {stack && <pre style={STYLES.pre}>{stack}</pre>}
+          <div style={STYLES.msg}>{cleanMsg}</div>
+          {cleanStack && <pre style={STYLES.pre}>{cleanStack}</pre>}
           <div style={STYLES.actions}>
             <button type="button" style={STYLES.btnPrimary} onClick={() => window.location.reload()}>
               重新加载界面
@@ -226,16 +275,16 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
               重置界面状态并重试
             </button>
             <button type="button" style={STYLES.btn} onClick={this.copy}>
-              复制错误信息
+              复制脱敏诊断信息
             </button>
             <button
               type="button"
               style={STYLES.btn}
-              onClick={() => window.open(crashIssueUrl(this.state.error!), "_blank", "noopener,noreferrer")}
+              onClick={() => void openExternalIssue(this.state.error!)}
             >
               提交 GitHub 反馈
             </button>
-            {this.state.copied && <span style={STYLES.copied}>已复制到剪贴板</span>}
+            {this.state.copied && <span style={STYLES.copied}>已复制脱敏诊断信息到剪贴板</span>}
           </div>
         </div>
       </div>
@@ -254,6 +303,9 @@ export function renderFatalFallback(err: unknown) {
   const root = document.getElementById("root") ?? document.body;
   if (!root) return;
   const details = formatError(err);
+  recordClientDiagnosticEvent("error", "fatal_startup", details.stack.slice(0, 600));
+  const cleanMsg = sanitizeDiagnosticText(details.message);
+  const cleanStack = sanitizeDiagnosticText(details.stack);
 
   root.innerHTML = "";
   const wrap = document.createElement("div");
@@ -273,15 +325,15 @@ export function renderFatalFallback(err: unknown) {
 
   const desc = document.createElement("p");
   Object.assign(desc.style, STYLES.desc);
-  desc.textContent = "应用启动阶段发生未捕获异常，已阻止黑屏。本地数据库与项目代码不受影响，可点击下方按钮重试或复制错误反馈排查。";
+  desc.textContent = "应用启动阶段发生未捕获异常，已阻止黑屏。本地数据库与项目代码不受影响，可点击下方按钮重试或复制脱敏诊断信息反馈排查。";
 
   const msg = document.createElement("div");
   Object.assign(msg.style, STYLES.msg);
-  msg.textContent = details.message;
+  msg.textContent = cleanMsg;
 
   const pre = document.createElement("pre");
   Object.assign(pre.style, STYLES.pre);
-  pre.textContent = details.stack;
+  pre.textContent = cleanStack;
 
   const actions = document.createElement("div");
   Object.assign(actions.style, STYLES.actions);
@@ -304,15 +356,25 @@ export function renderFatalFallback(err: unknown) {
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
   Object.assign(copyBtn.style, STYLES.btn);
-  copyBtn.textContent = "复制错误信息";
+  copyBtn.textContent = "复制脱敏诊断信息";
   copyBtn.onclick = () => {
-    navigator.clipboard?.writeText(details.stack).then(() => {
-      copyBtn.textContent = "已复制";
-      setTimeout(() => { copyBtn.textContent = "复制错误信息"; }, 2000);
-    }).catch(() => {});
+    void copyTextToClipboard(buildSanitizedCrashMarkdown(details)).then((ok) => {
+      if (ok) {
+        copyBtn.textContent = "已复制";
+        setTimeout(() => { copyBtn.textContent = "复制脱敏诊断信息"; }, 2000);
+      }
+    });
   };
 
-  actions.append(reloadBtn, resetBtn, copyBtn);
+  const issueBtn = document.createElement("button");
+  issueBtn.type = "button";
+  Object.assign(issueBtn.style, STYLES.btn);
+  issueBtn.textContent = "提交 GitHub 反馈";
+  issueBtn.onclick = () => {
+    void openExternalIssue(details);
+  };
+
+  actions.append(reloadBtn, resetBtn, copyBtn, issueBtn);
   card.append(badge, h1, desc, msg, pre, actions);
   wrap.append(card);
   root.append(wrap);

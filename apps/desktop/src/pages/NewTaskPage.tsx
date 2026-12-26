@@ -709,6 +709,10 @@ export function NewTaskPage({
         openFeedbackDialog({
           stage: lastFailure?.stage ?? (funnel.firstBlocker?.id === "git" ? "git" : funnel.firstBlocker?.id === "agent" ? "agent" : "dispatch"),
           category: funnel.firstTaskSucceeded ? "dispatch" : "onboarding",
+          agentId,
+          model: modelChoice.model ?? null,
+          effort: modelChoice.effort ?? null,
+          phenomenon: lastFailureHint?.summary ?? funnel.firstBlocker?.hint?.summary,
           hintSummary: lastFailureHint?.summary ?? funnel.firstBlocker?.hint?.summary,
           errorRaw: lastFailure?.raw ?? funnel.firstBlocker?.hint?.raw,
         });

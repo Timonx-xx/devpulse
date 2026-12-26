@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
+import { api, errText, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
 import { displayVersion } from "../version";
 import { actions, toast, toastError, useStore } from "../store";
 import { groupProjectHooks, normLocalPath } from "../projects";
@@ -13,7 +13,8 @@ import { Icon, type IconName } from "../components/Icon";
 import { Markdown } from "../components/Markdown";
 import { confirmDialog } from "../components/Modals";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
-import { buildDiagnosticReport, buildGitHubIssueUrl, DEFAULT_FEEDBACK_REPO } from "../pilot";
+import { buildFullDiagnosticReport, copyTextToClipboard } from "../diagnostics";
+import { buildGitHubIssueUrl, DEFAULT_FEEDBACK_REPO } from "../pilot";
 import { Select } from "../components/Select";
 import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { NavLight } from "../components/Status";
@@ -1580,11 +1581,13 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
       : undefined;
 
   const collectReport = async () => {
-    const [curInfo, env] = await Promise.all([
+    const [curInfo, env, snapshot] = await Promise.all([
       info ? Promise.resolve(info) : api.appInfo().catch(() => null),
       api.pilotEnvCheck ? api.pilotEnvCheck().catch(() => null) : Promise.resolve(null),
+      api.collectDiagnosticsSnapshot ? api.collectDiagnosticsSnapshot().catch(() => null) : Promise.resolve(null),
     ]);
-    return buildDiagnosticReport({
+    return buildFullDiagnosticReport({
+      snapshot,
       appInfo: curInfo,
       env,
       discoveredAgents,
@@ -1592,6 +1595,13 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
       projectCount: projects.length,
       localProjectCount: projects.filter((p) => Boolean(p.local_path)).length,
       taskCount: tasks.length,
+      feedback: {
+        category: "bug",
+        title: "",
+        phenomenon: "",
+        expected: "",
+        reproSteps: "",
+      },
     });
   };
 
@@ -1599,10 +1609,34 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
     setDiagBusy(true);
     try {
       const report = await collectReport();
-      await navigator.clipboard.writeText(report.markdown);
-      toast("已复制脱敏诊断信息", "不含路径用户名、代码、对话或凭据，可直接发送排查", "success");
+      const ok = await copyTextToClipboard(report.markdown);
+      if (!ok) throw new Error("剪贴板写入失败");
+      toast("已复制全部脱敏诊断信息", "含版本、环境、配置自检、Hub、飞书与日志尾部，可直接贴飞书或私聊", "success");
     } catch (e) {
       toastError(e, "复制诊断信息失败");
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const exportDiagnosticFile = async () => {
+    setDiagBusy(true);
+    try {
+      const report = await collectReport();
+      if (api.exportDiagnosticsBundle) {
+        const res = await api.exportDiagnosticsBundle({
+          markdown: report.markdown,
+          format: "json",
+          save_with_dialog: true,
+        });
+        toast("诊断包已导出", res.path, "success");
+      } else {
+        const path = await api.exportDiagnostics();
+        toast("诊断包已保存", path, "success");
+      }
+    } catch (e) {
+      if (errText(e).includes("已取消")) return;
+      toastError(e, "导出诊断包失败");
     } finally {
       setDiagBusy(false);
     }
@@ -1616,7 +1650,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
         repo: cfg?.repo ?? DEFAULT_FEEDBACK_REPO,
       });
       if (truncated) {
-        await navigator.clipboard?.writeText(report.markdown).catch(() => {});
+        await copyTextToClipboard(report.markdown);
       }
       await openUrl(url);
       toast("已打开 GitHub Issue", "已自动预填版本与脱敏环境信息", "success");
@@ -1725,16 +1759,19 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
         )}
       </Group>
 
-      <Group title="反馈与诊断" note="自动收集版本、系统与 Agent 探测状态，已脱敏不含路径用户名、项目源码、对话或凭据。">
-        <Row label="遇到问题或建议" desc="可先一键复制发给同事，或直接带环境信息提 Issue">
+      <Group title="反馈与诊断" note="自动采集版本提交号、OS、Agent 与模型、配置自检、Hub 与飞书连接状态、状态流转与脱敏日志尾部，不含路径用户名、源码、对话或凭据。">
+        <Row label="遇到问题或建议" desc="推荐点「填写反馈并预览」可编辑后一键复制贴飞书/私聊，或导出诊断包">
+          <button type="button" className="btn small primary" onClick={() => openFeedbackDialog()}>
+            <Icon name="info" size={13} />填写反馈并预览…
+          </button>
           <button type="button" className="btn small" disabled={diagBusy} onClick={copyDiagnostic}>
             <Icon name="copy" size={13} />复制诊断信息
           </button>
-          <button type="button" className="btn small primary" disabled={diagBusy} onClick={openIssue}>
-            <Icon name="external" size={13} />打开 GitHub Issue
+          <button type="button" className="btn small" disabled={diagBusy} onClick={exportDiagnosticFile}>
+            <Icon name="file" size={13} />导出诊断包文件
           </button>
-          <button type="button" className="btn small" onClick={() => openFeedbackDialog()}>
-            详细反馈…
+          <button type="button" className="btn small" disabled={diagBusy} onClick={openIssue}>
+            <Icon name="external" size={13} />打开 GitHub Issue
           </button>
         </Row>
         <Row label="首装就绪检查" desc="重新展开首装到首次派活的 4 步漏斗检查">
@@ -1745,10 +1782,8 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
       </Group>
 
       <Group title="本机信息" note="仅同步任务状态摘要，代码和会话内容保留在执行设备上。">
-        <Row label="诊断包" desc="仅含版本、系统类型和连接统计，不含日志、账号、路径或会话内容。">
-          <button className="btn small" onClick={() => api.exportDiagnostics()
-            .then((path) => toast("诊断包已保存", path, "success"))
-            .catch((e) => toastError(e, "导出失败"))}>导出脱敏诊断包</button>
+        <Row label="诊断包" desc="含版本提交号、OS、配置自检、Hub 与飞书状态、状态流转与脱敏日志尾部，不含凭据与代码。">
+          <button className="btn small" disabled={diagBusy} onClick={exportDiagnosticFile}>导出脱敏诊断包</button>
         </Row>
         <Row label="数据目录">
           <code className="clip" title={info?.data_dir}>{info?.data_dir ?? "—"}</code>

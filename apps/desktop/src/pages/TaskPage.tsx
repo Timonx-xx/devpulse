@@ -14,6 +14,7 @@ import { Markdown } from "../components/Markdown";
 import { ComposerQuoteStrip, HighlightsPanel, SelectionToolbar } from "../components/ThreadAnnotations";
 import { applyHighlightsToElement, extractSelectionInThread, formatQuotedDispatch, type QuoteReply, type SelectionCapture } from "../threadSelection";
 import { HumanErrorCard } from "../components/PilotChecklist";
+import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { humanizePilotError } from "../pilot";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
@@ -834,6 +835,24 @@ export function LiveStatusCard({
               {acting === "cancel" ? "终止中…" : "取消"}
             </button>
           )}
+          <button
+            type="button"
+            className="btn small"
+            onClick={() =>
+              openFeedbackDialog({
+                taskId,
+                stage: "dispatch",
+                category: "dispatch",
+                title: `任务长时间无响应（${activeLabel}）`,
+                phenomenon: `停留在「${activeLabel}」，已等待 ${Math.floor(idleMs / 1000)} 秒未收到新输出`,
+                expected: "Agent 持续流式输出或及时返回结果/报错",
+                model: activeModel,
+                effort: activeEffort,
+              })
+            }
+          >
+            <Icon name="info" size={12} />反馈与诊断
+          </button>
         </div>
       )}
     </div>
@@ -930,6 +949,28 @@ function MoreMenu({ detail, foreign, running, onCompact }: { detail: TaskDetail;
                 恢复会话
               </MenuItem>
             )}
+            <hr />
+            <MenuItem
+              icon="info"
+              onClick={() => {
+                setOpen(false);
+                const lastTurn = detail.turns[detail.turns.length - 1];
+                const lastUsage = detail.usage.find((u) => u.turn_id === lastTurn?.id) ?? detail.usage[detail.usage.length - 1];
+                openFeedbackDialog({
+                  taskId: task.id,
+                  sessionId: session?.id,
+                  turnId: lastTurn?.id,
+                  agentId: session?.engine,
+                  model: lastUsage?.model ?? null,
+                  effort: lastUsage?.effort ?? null,
+                  stage: "dispatch",
+                  category: lastTurn?.status === "failed" ? "dispatch" : "bug",
+                  errorRaw: lastTurn?.failure_message ?? undefined,
+                });
+              }}
+            >
+              反馈与诊断…
+            </MenuItem>
         </Menu>
       )}
     </>
@@ -1166,6 +1207,14 @@ function TurnView({
             hint={dispatchFailure(turn.failure_message, agentId)}
             stage="dispatch"
             compact
+            feedbackContext={{
+              taskId,
+              sessionId: turn.session_id,
+              turnId: turn.id,
+              agentId,
+              model: usage?.model ?? null,
+              effort: usage?.effort ?? null,
+            }}
             onAction={(kind) => {
               if (kind === "open_agents") actions.go({ kind: "settings", pane: "engine", agentId });
               else if (kind === "open_team") actions.go({ kind: "team" });

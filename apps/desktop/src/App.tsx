@@ -16,7 +16,8 @@ import { FeishuPage } from "./pages/FeishuPage";
 import { TeamPage } from "./pages/TeamPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { ModalHost } from "./components/Modals";
-import { FeedbackHost } from "./components/FeedbackDialog";
+import { FeedbackHost, openFeedbackDialog } from "./components/FeedbackDialog";
+import { cacheBootAppMeta, recordClientDiagnosticEvent } from "./diagnostics";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { SearchPanel } from "./components/SearchPanel";
 import { OPEN_SEARCH, type SearchSource } from "./search";
@@ -47,7 +48,28 @@ export default function App() {
   useEffect(() => layout.endPeek(), [view]);
 
   useEffect(() => {
-    api.appInfo?.().then((info) => setAppOs(info.os)).catch(() => {});
+    api.appInfo?.().then((info) => {
+      setAppOs(info.os);
+      cacheBootAppMeta(info);
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onWinError = (ev: ErrorEvent) => {
+      const msg = ev.error instanceof Error ? ev.error.stack || ev.error.message : ev.message;
+      if (msg) recordClientDiagnosticEvent("error", "window", msg);
+    };
+    const onRejection = (ev: PromiseRejectionEvent) => {
+      const r = ev.reason;
+      const msg = r instanceof Error ? r.stack || r.message : typeof r === "string" ? r : String(r ?? "");
+      if (msg) recordClientDiagnosticEvent("error", "promise", msg);
+    };
+    window.addEventListener("error", onWinError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => {
+      window.removeEventListener("error", onWinError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
   }, []);
 
   useEffect(() => {
@@ -129,6 +151,12 @@ export default function App() {
         case "shortcuts":
           setShortcutsOpen(true);
           break;
+        case "feedback": {
+          const cur = getState();
+          const taskId = cur.view.kind === "task" ? cur.view.id : undefined;
+          openFeedbackDialog(taskId ? { taskId } : undefined);
+          break;
+        }
         case "check_update":
           actions.go({ kind: "settings", pane: "about" });
           actions.checkUpdate(false).catch(() => {});

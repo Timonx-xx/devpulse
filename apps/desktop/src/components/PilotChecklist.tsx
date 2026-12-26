@@ -4,6 +4,7 @@ import { useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api, errText, type AgentProbe } from "../api";
 import {
+  type FeedbackContext,
   type HumanErrorHint,
   type PilotActionKind,
   type PilotFunnelState,
@@ -19,6 +20,7 @@ export function HumanErrorCard({
   hint,
   stage,
   compact = false,
+  feedbackContext,
   onAction,
   onProbeResult,
   onRetryDispatch,
@@ -29,6 +31,7 @@ export function HumanErrorCard({
   hint: HumanErrorHint;
   stage: PilotStage;
   compact?: boolean;
+  feedbackContext?: Partial<FeedbackContext>;
   onAction?: (kind: PilotActionKind) => void;
   onProbeResult?: (probe: AgentProbe) => void;
   onRetryDispatch?: () => void;
@@ -94,11 +97,22 @@ export function HumanErrorCard({
 
   const openFeedback = () => {
     openFeedbackDialog({
+      ...feedbackContext,
+      agentId: feedbackContext?.agentId ?? agentId,
       stage,
-      category: stage === "git" || stage === "agent" ? "onboarding" : stage === "dispatch" ? "dispatch" : "bug",
-      title: `[${stage === "git" || stage === "agent" ? "首装" : "排障"}] ${hint.title}`,
+      category:
+        feedbackContext?.category ??
+        (stage === "git" || stage === "agent"
+          ? "onboarding"
+          : stage === "dispatch"
+            ? "dispatch"
+            : stage === "team"
+              ? "collab"
+              : "bug"),
+      title: feedbackContext?.title ?? `[${stage === "git" || stage === "agent" ? "首装" : "排障"}] ${hint.title}`,
+      phenomenon: feedbackContext?.phenomenon ?? hint.summary,
       hintSummary: hint.summary,
-      errorRaw: hint.raw,
+      errorRaw: feedbackContext?.errorRaw ?? hint.raw,
     });
   };
 
