@@ -597,10 +597,10 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 
 ### P0：令牌底座收口与对比度门禁升级（必先落地）
 
-- [ ] **P0-1 重写 `apps/desktop/src/palette.css`**：按本规范 §3.12 写入浅色（`:root`）与深色（`:root[data-theme="dark"]`）全量语义令牌，并在同文件末尾附上过渡期旧变量兼容桥（如 `--canvas: var(--bg-canvas); --ink: var(--text-primary);` 等），确保单一文件统管全部色彩。
-- [ ] **P0-2 清理 `apps/desktop/src/styles.css:3-48` 顶层色彩重复定义**：移除 `--danger-bg: #d7333f`（L12）、`--scrim: rgba(...)`（L17/L45）、`--seg-on: #56565b`（L45）及重复阴影色值，令 `styles.css` 顶层仅保留布局尺寸（`--side-w`、`--conv-w`、`--bar-h`、`--dock-h`）、圆角（`--r-*`）、字体（`--font`、`--mono`、`--fs`）和动效时长（`--ease`、`--t-*`），或将旧短别名全部指向 `palette.css` 标准令牌。
-- [ ] **P0-3 修复未定义幽灵变量**：将 `apps/desktop/src/styles.css:1601-1603` 中 `.mig-step-btn` 的 `var(--fg2)` 改为 `var(--text-secondary)`，`var(--fg)` 改为 `var(--text-primary)`。
-- [ ] **P0-4 升级 `apps/desktop/tests/palette_contrast.test.ts`**：
+- [x] **P0-1 重写 `apps/desktop/src/palette.css`**：按本规范 §3.12 写入浅色（`:root`）与深色（`:root[data-theme="dark"]`）全量语义令牌，并在同文件末尾附上过渡期旧变量兼容桥（如 `--canvas: var(--bg-canvas); --ink: var(--text-primary);` 等），确保单一文件统管全部色彩。
+- [x] **P0-2 清理 `apps/desktop/src/styles.css:3-48` 顶层色彩重复定义**：移除 `--danger-bg: #d7333f`（L12）、`--scrim: rgba(...)`（L17/L45）、`--seg-on: #56565b`（L45）及重复阴影色值，令 `styles.css` 顶层仅保留布局尺寸（`--side-w`、`--conv-w`、`--bar-h`、`--dock-h`）、圆角（`--r-*`）、字体（`--font`、`--mono`、`--fs`）和动效时长（`--ease`、`--t-*`），或将旧短别名全部指向 `palette.css` 标准令牌。
+- [x] **P0-3 修复未定义幽灵变量**：将 `apps/desktop/src/styles.css:1601-1603` 中 `.mig-step-btn` 的 `var(--fg2)` 改为 `var(--text-secondary)`，`var(--fg)` 改为 `var(--text-primary)`。
+- [x] **P0-4 升级 `apps/desktop/tests/palette_contrast.test.ts`**：
   1. 校验 `--text-primary`、`--text-secondary`、`--text-tertiary`、`--accent-text`、`--success-text`、`--warning-text`、`--danger-text`、`--info-text`、`--cat-violet`、`--cat-aqua`、`--cat-rose`、`--cat-apricot`、`--feishu-badge-text` 在全部实色底（`bg-editor`、`bg-control`、`bg-rail`、`bg-canvas`、`bg-bubble`、`bg-surface`、`bg-code`、`bg-raised`、`bg-tile`、`bg-seg-thumb`、`bg-popover`、`bg-dialog`、`bg-rail-hover`、`bg-rail-selected`、`bg-rail-selected-hover`、`bg-rail-pressed`）及透明合成底（`fill-selected`、`fill-selected-hover`）上对比度 **`≥ 4.5:1`**；
   2. 校验同色柔底徽标（`accent-subtle`、`success-subtle`、`warning-subtle`、`danger-subtle`、`info-subtle`、`feishu-badge-bg` 在 `bg-canvas` 与 `bg-surface` 上合成后）承载对应 `*-text` 对比度 **`≥ 4.5:1`**；
   3. 校验实底按钮（`accent`、`accent-hover`、`accent-active`、`danger`、`danger-hover`、`danger-active`、`success`、`success-hover`、`warning`）承载 `--text-on-solid`（`#ffffff`）对比度 **`≥ 4.5:1`**；
@@ -608,33 +608,33 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 
 ### P1：选中态重构与末尾覆盖补丁拆除（解决“选中态弱”）
 
-- [ ] **P1-1 拆除末尾一刀切补丁**：删除 `apps/desktop/src/styles.css:1974-1983` 中强制把筛选胶囊、绑定卡、团队模式卡拍成 5% `--fill` 灰底的 `:is(...)` 覆盖规则块。
-- [ ] **P1-2 落地 S1a 侧栏选中态**（`styles.css:109-111, 138-140, 1287-1290`）：`.side .nav.sel` 与 `.side .row.sel` 统一使用 `background: var(--bg-rail-selected); box-shadow: inset 0 0 0 1px var(--border-selected);`，补齐 `:hover` 为 `var(--bg-rail-selected-hover)` 及 `:active` 为 `var(--bg-rail-pressed)`。
-- [ ] **P1-3 落地 S1b 主区与浮层浏览列表选中态**（`styles.css:322, 565, 728, 730, 737, 771, 1047, 1548, 2092, 2124, 2131`）：统一 `.set-nav .nav.sel`、`.kb-row.sel`、`.gb-all.on`、`.br.on`、`.git-row.on`、`.sp-file.sel`、`.commit-file-row.sel`、`.store-files button.on`、`.sp-tabs button.on`、**`.sp-row[aria-selected=true]`**（原漏网蓝底改为中性浏览选中）与 `.menu button[aria-checked=true]` 为 `--fill-selected` + `1px --border-selected` 内描边 + `--fill-selected-hover`（菜单单选项对勾 `.tick` 改用 `--accent-text`）。
-- [ ] **P1-4 落地 S2 分段控件与下划线页签**（`styles.css:250-252, 756, 1522-1524, 2073`）：合并 `.seg button.on` 与 `.commit-mode-tab.on` 样式为 `--bg-seg-thumb` + `1px --border-selected` + `--shadow-xs`；将 `.ftabs-l button.on` 下划线由 `var(--l1)` 升级为 `2px var(--accent-border-strong)`。
-- [ ] **P1-5 落地 S3a 筛选激活胶囊与 S3b 可选定方案卡**（`styles.css:487, 599, 761, 779, 836, 857, 889, 949, 1116, 1146, 1152, 1159, 1334, 1356, 1530, 1602, 1661, 1670, 1686, 1781, 1946, 1960`）：
+- [x] **P1-1 拆除末尾一刀切补丁**：删除 `apps/desktop/src/styles.css:1974-1983` 中强制把筛选胶囊、绑定卡、团队模式卡拍成 5% `--fill` 灰底的 `:is(...)` 覆盖规则块。
+- [x] **P1-2 落地 S1a 侧栏选中态**（`styles.css:109-111, 138-140, 1287-1290`）：`.side .nav.sel` 与 `.side .row.sel` 统一使用 `background: var(--bg-rail-selected); box-shadow: inset 0 0 0 1px var(--border-selected);`，补齐 `:hover` 为 `var(--bg-rail-selected-hover)` 及 `:active` 为 `var(--bg-rail-pressed)`。
+- [x] **P1-3 落地 S1b 主区与浮层浏览列表选中态**（`styles.css:322, 565, 728, 730, 737, 771, 1047, 1548, 2092, 2124, 2131`）：统一 `.set-nav .nav.sel`、`.kb-row.sel`、`.gb-all.on`、`.br.on`、`.git-row.on`、`.sp-file.sel`、`.commit-file-row.sel`、`.store-files button.on`、`.sp-tabs button.on`、**`.sp-row[aria-selected=true]`**（原漏网蓝底改为中性浏览选中）与 `.menu button[aria-checked=true]` 为 `--fill-selected` + `1px --border-selected` 内描边 + `--fill-selected-hover`（菜单单选项对勾 `.tick` 改用 `--accent-text`）。
+- [x] **P1-4 落地 S2 分段控件与下划线页签**（`styles.css:250-252, 756, 1522-1524, 2073`）：合并 `.seg button.on` 与 `.commit-mode-tab.on` 样式为 `--bg-seg-thumb` + `1px --border-selected` + `--shadow-xs`；将 `.ftabs-l button.on` 下划线由 `var(--l1)` 升级为 `2px var(--accent-border-strong)`。
+- [x] **P1-5 落地 S3a 筛选激活胶囊与 S3b 可选定方案卡**（`styles.css:487, 599, 761, 779, 836, 857, 889, 949, 1116, 1146, 1152, 1159, 1334, 1356, 1530, 1602, 1661, 1670, 1686, 1781, 1946, 1960`）：
   - 筛选胶囊（`.kb-chips button.on`、`.feishu-subtab.on`、`.team-chip.on`、`.hist-chip.on`、`.hist-tag-pill.on`、`.us-pop.on`、`.drift-hist-tab.on`、`.kbqa-att-btn.on`）统一为 `--accent-subtle` + `inset 0 0 0 1px var(--accent-border)` + `--accent-text`；
   - 可选配置卡（`.team-mode.on`、`.feishu-bind-card.sel`、`.feishu-all-btn.sel`、`.feishu-sub-row.sel`、`.sync-ver.sel`、`.req-draft-item.sel`、`.kb-cats .on`、`.hl-card.active`、`.mig-step-btn.on`、`.route-node[aria-pressed=true]`）统一为 `--accent-subtle` + `1px var(--accent-border-strong)` + `--accent-subtle-hover`。
 
 ### P2：五态闭环（Hover / Pressed / Disabled / Focus）、暗色补丁清理与 `1px` 边界
 
-- [ ] **P2-1 替换按钮 `filter: brightness()` 并补齐整站 `:active`**（`styles.css:207-222` 及各列表/卡片组件）：`.btn` 改用 `--bg-btn` / `--bg-btn-hover` / `--bg-btn-active`；`.btn.primary` 补齐 `--accent-active`；`.btn.primary.danger` 改用 `--danger` / `--danger-hover` / `--danger-active`；为 `.nav`、`.row`、`.menu button`、`.list-row`、`.lrow`、`.kb-row`、`.git-row`、`.seg button`、筛选胶囊、`.capsule-card` 全部补齐 `:active` 态。
-- [ ] **P2-2 统一禁用态令牌**（`styles.css:57, 218, 224, 240, 245, 317, 808, 964, 972, 2077`）：收敛 `button:disabled`、`.input:disabled`、`.select:disabled`、`.switch:disabled`、`checkbox:disabled` 为 `--bg-disabled` / `--text-disabled` / `--border-disabled` 与 `--opacity-disabled`（`0.45`），只读停用列表行统一为 `--opacity-muted-row`（`0.65`）。
-- [ ] **P2-3 统一键盘焦点环**（`styles.css:37, 62, 112, 223, 321, 756, 778, 867, 912, 1505, 1876, 2089`）：将 `.side-filter:focus-within`、`.gb-q:focus-within`、`.kb-edit:focus`、`.kbqa-box:focus-within` 统一为 `var(--focus-ring-input)`；修复 `.ftabs-l button:focus-visible`、`.job-row:focus-visible`、`.store-row:focus-visible` 丢失焦点外框问题。
-- [ ] **P2-4 拆除深色层级塌陷临时补丁**：删除 `styles.css:908`（`.team-cmd`）、`958`（`.team-fresh-code`）、`1070`（`.feishu-callback-row`）、`1087-1088`（`.feishu-next-card`）、`1264`（`.archive-list`）、`1846`（`.session-info section`）、`1869`（`.jobs-panel`）处的 `[data-theme="dark"]` 背景覆写，统一按容器/内嵌节点语义使用 `--bg-surface` / `--bg-raised` / `--bg-editor`。
-- [ ] **P2-5 清理亚像素边框**：将 `styles.css` 中全部 `.5px` 与 `.75px` 描边/内阴影（L223, 231, 369, 588, 675, 719, 759, 778, 850, 866, 907, 956, 957, 1024, 1061, 1069, 1075, 1081, 1085, 1114, 1134, 1250, 1263, 1372, 1504, 1519, 1566, 1673, 1776, 1788 等）统一收敛为 `1px` 对应层级边框令牌。
+- [x] **P2-1 替换按钮 `filter: brightness()` 并补齐整站 `:active`**（`styles.css:207-222` 及各列表/卡片组件）：`.btn` 改用 `--bg-btn` / `--bg-btn-hover` / `--bg-btn-active`；`.btn.primary` 补齐 `--accent-active`；`.btn.primary.danger` 改用 `--danger` / `--danger-hover` / `--danger-active`；为 `.nav`、`.row`、`.menu button`、`.list-row`、`.lrow`、`.kb-row`、`.git-row`、`.seg button`、筛选胶囊、`.capsule-card` 全部补齐 `:active` 态。
+- [x] **P2-2 统一禁用态令牌**（`styles.css:57, 218, 224, 240, 245, 317, 808, 964, 972, 2077`）：收敛 `button:disabled`、`.input:disabled`、`.select:disabled`、`.switch:disabled`、`checkbox:disabled` 为 `--bg-disabled` / `--text-disabled` / `--border-disabled` 与 `--opacity-disabled`（`0.45`），只读停用列表行统一为 `--opacity-muted-row`（`0.65`）。
+- [x] **P2-3 统一键盘焦点环**（`styles.css:37, 62, 112, 223, 321, 756, 778, 867, 912, 1505, 1876, 2089`）：将 `.side-filter:focus-within`、`.gb-q:focus-within`、`.kb-edit:focus`、`.kbqa-box:focus-within` 统一为 `var(--focus-ring-input)`；修复 `.ftabs-l button:focus-visible`、`.job-row:focus-visible`、`.store-row:focus-visible` 丢失焦点外框问题。
+- [x] **P2-4 拆除深色层级塌陷临时补丁**：删除 `styles.css:908`（`.team-cmd`）、`958`（`.team-fresh-code`）、`1070`（`.feishu-callback-row`）、`1087-1088`（`.feishu-next-card`）、`1264`（`.archive-list`）、`1846`（`.session-info section`）、`1869`（`.jobs-panel`）处的 `[data-theme="dark"]` 背景覆写，统一按容器/内嵌节点语义使用 `--bg-surface` / `--bg-raised` / `--bg-editor`。
+- [x] **P2-5 清理亚像素边框**：将 `styles.css` 中全部 `.5px` 与 `.75px` 描边/内阴影（L223, 231, 369, 588, 675, 719, 759, 778, 850, 866, 907, 956, 957, 1024, 1061, 1069, 1075, 1081, 1085, 1114, 1134, 1250, 1263, 1372, 1504, 1519, 1566, 1673, 1776, 1788 等）统一收敛为 `1px` 对应层级边框令牌。
 
 ### P3：散落硬编码色值、70+ 处即兴混色与状态灯收口
 
-- [ ] **P3-1 改造 `apps/desktop/src/components/ErrorBoundary.tsx:76-174`**：移除 `STYLES` 中全部旧暗色硬编码回退值与直写 `rgba(239, 68, 68, ...)` / `#3b82f6` / `#141518`，改为引用 `--bg-canvas`、`--bg-surface`、`--border-default`、`--text-primary`、`--text-secondary`、`--danger-subtle`、`--danger-border`、`--danger-text`、`--bg-editor`、`--accent`、`--text-on-solid`、`--shadow-dialog`（保留浅色安全默认值以防极端情况下样式表未加载）。
-- [ ] **P3-2 清理 TSX 与 CSS 散落硬编码**：
+- [x] **P3-1 改造 `apps/desktop/src/components/ErrorBoundary.tsx:76-174`**：移除 `STYLES` 中全部旧暗色硬编码回退值与直写 `rgba(239, 68, 68, ...)` / `#3b82f6` / `#141518`，改为引用 `--bg-canvas`、`--bg-surface`、`--border-default`、`--text-primary`、`--text-secondary`、`--danger-subtle`、`--danger-border`、`--danger-text`、`--bg-editor`、`--accent`、`--text-on-solid`、`--shadow-dialog`（保留浅色安全默认值以防极端情况下样式表未加载）。
+- [x] **P3-2 清理 TSX 与 CSS 散落硬编码**：
   - `apps/desktop/src/pages/TeamPage.tsx:2966`：`style={{ color: "var(--warn, #d97706)" }}` 改为语义类 `.pill` 警告变体（`--warning-subtle` + `--warning-text`）；
   - `styles.css:476-491`：`mark.dp-hl` 与 `.hl-card-quote` 改用 `--hl-bg` / `--hl-bg-hover` / `--hl-border`；
   - `styles.css:2182-2183`：`.source-badge-feishu` 改用 `--feishu-badge-bg` / `--feishu-badge-text`；
   - `styles.css:177, 199, 213, 239, 745, 746, 760, 858, 1059, 1411`：裸写的 `white` / `#fff` 统一替换为 `--knob-bg` 或 `--text-on-solid`；
   - `styles.css:1062`：设置页主题缩略图 `.look-w.light` / `.look-w.dark` 同步对齐新版浅色（`#f3f4f7 / #ffffff / #eceef2 / #dfe2ea`）与深色（`#17181c / #1b1c21 / #23252c / #2c2f39`）真实色值；`styles.css:1076` `.feishu-qr-svg` 保留 `#ffffff` 并注释说明“二维码扫码光学静区豁免”。
-- [ ] **P3-3 收口 70+ 处语义状态即兴 `color-mix()`**：将全站横幅、胶囊状态、知识库徽标、偏离审计卡、迁移探针卡、飞书阶段条、额度告警（L692/705 由 `--orange` 归位 `--warning-*`）中的 `color-mix(in srgb, var(--ok/--warn/--danger/--accent) ...)` 全部替换为 `--success-subtle`/`--success-border`/`--success-text`、`--warning-*`、`--danger-*`、`--info-*`，并移除 `color-mix(..., var(--l1))` 二次文字混色。
-- [ ] **P3-4 统一状态灯语义与类名**：
+- [x] **P3-3 收口 70+ 处语义状态即兴 `color-mix()`**：将全站横幅、胶囊状态、知识库徽标、偏离审计卡、迁移探针卡、飞书阶段条、额度告警（L692/705 由 `--orange` 归位 `--warning-*`）中的 `color-mix(in srgb, var(--ok/--warn/--danger/--accent) ...)` 全部替换为 `--success-subtle`/`--success-border`/`--success-text`、`--warning-*`、`--danger-*`、`--info-*`，并移除 `color-mix(..., var(--l1))` 二次文字混色。
+- [x] **P3-4 统一状态灯语义与类名**：
   - 将 `.task-light`、`.nav-light`、`.dot-*`、`.nt-dot`、`.nt-recent-dot`、`.presence`、`.route-live`、`.sp-dot`、`.dot-mini` 统一绑定至 `--light-running`、`--light-attention`、`--light-failed`、`--light-unread`、`--light-idle`；
   - 修复 `.avatar i.on`（L267）改用 `--light-running`；
   - 修复 `.nt-recent-dot.done`（L405）取消绿点（改为不显示或 `--light-idle`，绿点仅保留给 `.active` 运行中）；
