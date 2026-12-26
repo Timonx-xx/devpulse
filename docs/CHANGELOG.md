@@ -1,5 +1,11 @@
 # 变更记录
 
+## Hub 升级脚本镜像优先默认模式与 OOM 防护（无需改库）
+
+- **默认镜像优先，永不静默回退编译**：`deploy/hub/devpulse-upgrade.sh` 与 `deploy/hub/upgrade.conf.example` 默认设为 `UPGRADE_MODE=image`、`ALLOW_SOURCE_BUILD=false`、`IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`；拉取、权限或 `revision` 校验失败直接中止并保持旧容器原状，绝不自动回退本机 `cargo` 编译。
+- **显式编译兜底限流与内存预检**：仅当同时显式配置 `UPGRADE_MODE=build` 与 `ALLOW_SOURCE_BUILD=true` 才允许本机编译；`Dockerfile` / `docker-compose.yml` 默认限制 `CARGO_BUILD_JOBS=1` 与 `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`（GHCR CI 保持 `4` 并发），并在编译前校验 `/proc/meminfo` 可用内存，低于 `MIN_BUILD_MEM_MB`（默认 `2048` MiB）直接报 `[OOM]` 拒绝硬编。
+- **失败原因分类日志与 JSON 字段**：日志与 stdout JSON（新增 `error_class` 字段与 `[分类]` 前缀）明确区分 `OOM`（含 `SIGKILL`/退出码 `137` 与内存预检不足，不再误报超时）、`网络`、`校验`、`权限`、`超时`、`配置`、`取消`；运维从旧脚本切换至镜像模式的确切步骤见 [hub-deploy.md](hub-deploy.md#从旧版编译模式升级到默认镜像模式运维确切步骤)。
+
 ## 换服务器完整迁移向导与客户端更换 Hub 地址（需同步升级 Hub）
 
 - **Hub 同步升级要求（Schema v8 · `hub_migration`）**：使用整站迁移向导前，请先将旧 Hub 升级至包含 `hub_migration` 能力的镜像（启动自动备份 `hub.db.pre-v8-*.bak`），并用同一提交的 GHCR 镜像在新服务器启动全新空白 Hub，再升级桌面端；仅使用客户端「更换中心地址」时兼容旧版 Hub 的 `team_id` 校验，完整迁移向导需新旧 Hub 均具备 `hub_migration`。

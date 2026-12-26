@@ -164,32 +164,88 @@ server {
 
 面板或 Compose 请按[多端备份上线与回滚](#7-多端备份上线与回滚)先核实原卷并冷备。团队管理员只需使用桌面「团队 → 备份」。
 
-### 用更新脚本检查与升级
+### 用更新脚本检查与升级（默认镜像优先）
 
-`deploy/hub/devpulse-upgrade.sh` 供更新面板或管理员调用，默认跟踪 `main`。
+`deploy/hub/devpulse-upgrade.sh` 供更新面板或管理员调用，默认跟踪 `main` 并**默认采用 GHCR 预构建镜像模式（`UPGRADE_MODE=image`、`IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`）**；拉取或校验失败时**绝不自动回退本机 `cargo` 编译**，防止小内存业务机触发内核 OOM/SIGKILL。
 
 ```bash
 sudo install -m 755 deploy/hub/devpulse-upgrade.sh /usr/local/bin/devpulse-upgrade.sh
 sudo install -m 644 deploy/hub/upgrade.conf.example /etc/devpulse-upgrade.conf   # 已有配置时不要覆盖
 sudo devpulse-upgrade.sh check      # 只检查，输出一行 JSON
-sudo devpulse-upgrade.sh upgrade    # 拉代码、重建容器、等健康检查
+sudo devpulse-upgrade.sh upgrade    # 拉取代码、拉取并校验预构建镜像、切换容器、等健康检查
 ```
 
-使用实际部署目录的属主账号运行；换账号时 git 会以目录属主不符为由拒绝，脚本会把原因放进 `reason`。升级前先按上文备份数据。
+使用实际部署目录的属主账号运行；换账号时 git 会以目录属主不符为由拒绝，脚本会把原因放进 `reason`。升级前先按上文冷备数据卷。
 
 | `status` | 含义 | 面板应显示 |
 | --- | --- | --- |
 | `up_to_date` | 取到了远端版本，与本地一致，且上次升级已完成 | 已是最新 |
 | `update_available` | 远端有新版本 | 有新版本 |
 | `upgrade_incomplete` | 代码已更新，但上次重建或健康检查没成功 | 显示 reason，进行中时禁用升级按钮 |
-| `check_failed` | 没取到远端或本地版本，退出码 1 | 检查失败，并显示 `reason` |
-| `upgrade_failed` | 升级没完成，退出码 1 | 升级失败，并显示 `reason` |
+| `check_failed` | 没取到远端或本地版本，退出码 1 | 检查失败，并显示 `error_class` 与 `reason` |
+| `upgrade_failed` | 升级没完成，退出码 1 | 升级失败，并显示 `error_class` 与 `reason` |
 
 面板只有拿到 `up_to_date` 才能显示「已是最新」；输出为空、不是 JSON 或出现其他取值时，一律按检查失败处理。
+
+#### 失败原因分类（`error_class` 与日志 `分类：...`）
+
+每次失败均在 `/var/log/devpulse-upgrade.log` 记录 `升级失败｜分类：<类型>｜原因：...`，并在 stdout JSON 输出 `error_class` 及 `[<类型>]` 前缀的 `reason`：
+
+| 分类 | 触发条件 | 建议处理 |
+| --- | --- | --- |
+| `OOM` | 编译前内存预检不足（`< MIN_BUILD_MEM_MB`），或子进程未到超时即被 `SIGKILL`（退出码 `137`）/ 日志含 `Out of memory` / `SIGKILL` | **优先切换镜像模式（`UPGRADE_MODE=image`）**；如确需本机编译，先扩容/释放内存并保持 `CARGO_BUILD_JOBS=1` |
+| `网络` | `git ls-remote/fetch` 失败、拉取镜像或 `crates.io` 索引发生 TCP/DNS/TLS/5xx/超时 | 检查服务器到 GitHub / `ghcr.io` 的网络与代理配置后重试 |
+| `校验` | 镜像 `manifest unknown`（对应提交尚未在 Actions 发布镜像）、镜像 `org.opencontainers.image.revision` 不符、Compose 解析镜像不符、或 `/api/health` 返回的 `commit` 不一致 | 检查 GitHub Actions「Hub image」是否已为该提交推送镜像，或检查 `docker-compose.override.yml` |
+| `权限` | `ghcr.io` 返回 `denied` / `unauthorized` / `permission denied` | 用部署账号执行 `docker login ghcr.io`（仅授予 `read:packages`） |
+| `超时` | 阶段运行达到 `BUILD_TIMEOUT` / `SWITCH_TIMEOUT` 上限 | 查看 `/var/log/devpulse-upgrade.log` 定位卡顿阶段 |
+| `配置` | 未开 `ALLOW_SOURCE_BUILD=true` 却选了 `build`、目录有本地未提交改动、锁占用或参数格式非法 | 按 `reason` 修正 `/etc/devpulse-upgrade.conf` 或工作区状态 |
+| `取消` | 收到 `TERM` / `INT` / `HUP` 主动取消 | 确认锁已释放、旧容器正常后按需重试 |
 
 - 部署目录有本地改动时拒绝升级。自定义端口、挂载请写进 `.env` 或 `docker-compose.override.yml`。
 - 面板调用的是服务器上安装的脚本。仓库更新后，待当前任务退出再重新执行上面的第一条 `install`，保留原配置。若面板内嵌了旧命令，改为调用已安装的脚本。使用 Linux、GNU `timeout`、`flock`、Docker Compose v2 和 BuildKit。所有入口须共用同一个 `STATE_DIR`。
 - 日志默认在 `/var/log/devpulse-upgrade.log`，进度同时写到 stderr，stdout 只供解析最终 JSON。面板应持续读取 stderr，后台执行升级，避免 HTTP 请求超时中断任务。升级前的源码保留在 `refs/devpulse-upgrade/<时间>`，不能代替旧镜像与数据冷备。
+
+### 从旧版编译模式升级到默认镜像模式（运维确切步骤）
+
+若服务器此前安装过旧版 `devpulse-upgrade.sh`（默认空 `IMAGE_REPO` 导致走本机 `cargo` 编译并在小内存机器上 `SIGKILL`/OOM），请按以下 6 步一次性切换到镜像优先模式：
+
+1. **确认无残留升级进程并先冷备数据卷**：
+   ```bash
+   ps -eo pid,ppid,etime,stat,comm --forest | grep -E 'devpulse-upgrade|docker|cargo|rustc'
+   lslocks -o PID,PATH | grep /var/lib/devpulse-upgrade/lock || true
+   ```
+   确认没有正在运行的旧升级任务（如有卡死的旧构建按下方指引先安全终止），并按第 7.2 节完成原卷冷备。
+2. **拉取仓库最新脚本与 Compose 模板（不触发编译）**：
+   ```bash
+   cd /opt/DevPulse
+   git fetch origin main
+   git checkout main && git pull --ff-only origin main
+   ```
+3. **覆盖更新系统安装的升级脚本（保留现有 `/etc/devpulse-upgrade.conf` 不覆盖）**：
+   ```bash
+   sudo install -m 755 /opt/DevPulse/deploy/hub/devpulse-upgrade.sh /usr/local/bin/devpulse-upgrade.sh
+   ```
+4. **备份并更新 `/etc/devpulse-upgrade.conf` 明确启用镜像模式**：
+   ```bash
+   sudo cp -p /etc/devpulse-upgrade.conf "/etc/devpulse-upgrade.conf.bak-$(date +%Y%m%d%H%M%S)"
+   ```
+   编辑 `/etc/devpulse-upgrade.conf`，删除旧的注释行并确保包含以下 4 项（按实际镜像仓库名替换 `IMAGE_REPO`）：
+   ```ini
+   UPGRADE_MODE=image
+   ALLOW_SOURCE_BUILD=false
+   IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub
+   PULL_TIMEOUT=300
+   ```
+   > 说明：即使旧配置暂未显式写 `IMAGE_REPO`，新版脚本也已默认采用 `UPGRADE_MODE=image` 与 `ghcr.io/timonx-xx/devpulse-hub`，且拉取失败绝不回退本机编译；显式写入 `/etc/devpulse-upgrade.conf` 便于运维审计与明确锁定行为。
+5. **（如包为私有）配置 GHCR 只读登录**：
+   用实际执行升级的部署账号运行一次 `docker login ghcr.io`（Token 仅需 `read:packages` 权限；切勿把凭据写入 `/etc/devpulse-upgrade.conf`）。若为公开包可跳过此步。
+6. **核对配置并执行镜像模式升级**：
+   ```bash
+   grep -E '^(UPGRADE_MODE|ALLOW_SOURCE_BUILD|IMAGE_REPO|PULL_TIMEOUT|BRANCH)=' /etc/devpulse-upgrade.conf
+   devpulse-upgrade.sh check
+   devpulse-upgrade.sh upgrade
+   ```
+   观察 `/var/log/devpulse-upgrade.log` 应出现 `升级模式：image（镜像优先，拉取失败不自动回退编译；目标镜像=ghcr.io/...:sha-...）`，并完成 `拉取镜像` → `切换` → `健康检查`（全程零本机 Rust 编译）。
 
 ### 卡在 Updating crates.io index 时
 
@@ -216,13 +272,25 @@ tail -n 60 -f /var/log/devpulse-upgrade.log    # Ctrl-C 仅退出跟踪
 
 新 Dockerfile 首次联网构建会在同一 BuildKit builder 缓存 registry 和 Git 依赖。缓存齐全时可设置 `CARGO_NET_OFFLINE=true` 跳过 Cargo 联网。换 builder、清缓存或锁文件引入新包后可能缺包，改回 `false` 联网补齐。该选项不覆盖基础镜像、Dockerfile 前端或 apt 下载。
 
-### 可选的 GHCR 预构建（Linux amd64）
+### GHCR 预构建镜像（Linux amd64，默认）与显式本机编译兜底（ARM64 / 离线）
 
-适合服务器编译慢、能访问 GitHub 和 GHCR 的部署。仍需拉取 Git 提交以更新 Compose 配置。ARM64 服务器暂用源码构建。
+**默认镜像模式（Linux amd64 推荐）**：
+1. 在目标仓库的 Actions 手动运行 `main` 上的 **Hub image**，或设置仓库变量 `PUBLISH_HUB_IMAGE=true` 为每次 `main` 推送自动构建。需允许工作流写入 Packages。工作流启动临时容器验证 `/api/health` 和完整 40 位提交后才推送 `ghcr.io/<小写组织>/<小写仓库名>-hub:sha-<完整提交>`。旧提交不会自动补发。
+2. 确认目标提交已发布且部署账号可拉取（私有包用部署账号单独执行 `docker login ghcr.io`，只授 `read:packages`，凭据不写入配置）。
+3. 脚本默认 `UPGRADE_MODE=image` 与 `IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`：依次核对 Compose 解析结果、拉取镜像、核对 `org.opencontainers.image.revision` 标签，再执行 `docker compose up -d --no-build --pull never` 并严格校验 `/api/health` 的完整 `commit`。**镜像未发布、拉取断网、权限拒绝或 revision 不符时立即停止并保留旧容器，绝不自动回退编译。**
 
-1. 在目标仓库的 Actions 手动运行 main 上的 **Hub image**，或设置仓库变量 `PUBLISH_HUB_IMAGE=true` 为每次 main 推送构建。需允许工作流写入 Packages。工作流启动临时容器验证 health 和完整提交后才推送 `ghcr.io/<小写组织>/<小写仓库名>-hub:sha-<完整提交>`。旧提交不会自动补发。
-2. 确认目标提交已发布且部署账号可以拉取。私有包用部署账号单独执行 `docker login ghcr.io`，只授予读取权限，凭据不要写入升级配置。仅使用可信仓库，revision 标签用于版本核对，不能证明发布者身份。
-3. 在升级配置加入 `IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`（按实际仓库替换），可调 `PULL_TIMEOUT=300`。脚本核对 Compose 解析结果和镜像 revision 后才切换，启动后再核对 health。发布尚未完成、权限不足或提交不符时停止，不会自动编译。要恢复本地构建，删除该配置行。手动重建时也要显式传入同一完整 `DEVPULSE_HUB_IMAGE` 并使用 `--no-build --pull never`，避免误用本地镜像。
+**显式开启本机源码编译兜底（仅限 ARM64 或离线自建，须保证足够内存）**：
+若确需在服务器上本机编译，必须在 `/etc/devpulse-upgrade.conf` **同时显式配置**以下两项开关与限流参数：
+```ini
+UPGRADE_MODE=build
+ALLOW_SOURCE_BUILD=true
+CARGO_BUILD_JOBS=1
+CARGO_CODEGEN_UNITS=1
+MIN_BUILD_MEM_MB=2048
+```
+- 启动 `docker compose build` 前，脚本先读取 `/proc/meminfo` 的 `MemAvailable`：若低于 `MIN_BUILD_MEM_MB`（默认 `2048` MiB），直接报 `[OOM]` 中止，**绝不硬编**；
+- `Dockerfile` 与 `docker-compose.yml` 默认将 `CARGO_BUILD_JOBS=1`、`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` 压至单并发以降低峰值内存（GitHub Actions `hub-image.yml` 仍传 `jobs=4` 保持 3 分钟快构建）；
+- 如编译中途仍因宿主机内存耗尽被 `SIGKILL`（退出码 `137`），脚本会明确归类为 `[OOM]` 而非误报超时，且旧容器保持原状。
 
 ## 6. 常见问题
 
