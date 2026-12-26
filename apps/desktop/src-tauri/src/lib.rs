@@ -10,6 +10,7 @@ mod feishu;
 mod grafana;
 mod hub;
 mod hub_credentials;
+mod instance_lock;
 mod kb_cache;
 mod migration;
 mod notify;
@@ -48,6 +49,7 @@ pub struct AppState {
     pub(crate) hub_streams: Arc<hub::HubStreamManager>,
     diagnostics: Arc<diagnostics::DiagnosticsRecorder>,
     kb_cache: Arc<kb_cache::KbCache>,
+    instance_lock: Arc<Mutex<Option<instance_lock::DataDirLock>>>,
     allow_close: Arc<AtomicBool>,
     frontend_ready: Arc<AtomicBool>,
     tray_ready: Arc<AtomicBool>,
@@ -85,6 +87,14 @@ pub(crate) fn revert_update_install_close_flag(app: &tauri::AppHandle) {
     if let Some(st) = app.try_state::<AppState>() {
         st.allow_close.store(false, Ordering::SeqCst);
     }
+}
+
+/// 应用内静默更新即将重启前释放单实例锁与数据目录独占锁，避免新旧进程交接期发生误拦截。
+pub(crate) fn release_instance_locks_for_restart(app: &tauri::AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        st.instance_lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    tauri_plugin_single_instance::destroy(app);
 }
 
 fn normalize_close_behavior(raw: Option<&str>) -> &'static str {
@@ -237,10 +247,12 @@ async fn storage_migrate(
     let sync_h = sync_svc.inner().clone();
     let feishu_h = feishu_svc.inner().clone();
     let diag_h = st.diagnostics.clone();
+    let instance_lock_slot = st.instance_lock.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        // 阶段 1：前置校验（不持 Store 锁）
+        // 阶段 1：前置校验（不持 Store 锁），并提前锁住目标数据目录防止与另一实例撞库
         let plan = storage::plan_migration(&config_dir, &default_dir, &old_dir, &target, from_env, migrate_existing)?;
+        let new_lock = instance_lock::DataDirLock::try_acquire(&plan.new_canon).map_err(|e| e.user_message())?;
         // 阶段 2：仅在 SQLite VACUUM INTO 瞬间持 Store 锁，拷贝大体积 worktrees/ 期间释放锁免阻塞 UI 只读查询
         let db_bytes = {
             let store_guard = engine.store().lock().unwrap_or_else(|e| e.into_inner());
@@ -256,6 +268,12 @@ async fn storage_migrate(
             let old_store = std::mem::replace(&mut *store_guard, new_store);
             drop(old_store);
         }
+        // 切换数据目录独占锁至新目录并释放旧锁句柄（Windows 清理旧目录前必须释放）
+        {
+            let mut lock_guard = instance_lock_slot.lock().unwrap_or_else(|e| e.into_inner());
+            *lock_guard = Some(new_lock);
+        }
+        let _ = std::fs::remove_file(old_path.join(instance_lock::INSTANCE_LOCK_FILENAME));
 
         engine.set_data_dir(new_path.clone());
         sync_h.set_data_dir(&new_path);
@@ -3524,7 +3542,17 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    let data_dir_env = std::env::var("DEVPULSE_DATA_DIR").ok();
+    if instance_lock::should_enable_process_single_instance(data_dir_env.as_deref()) {
+        // 必须作为首个插件注册，确保双开时先唤醒已有主窗口并立即退出，不进入 setup 打开 SQLite
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if instance_lock::should_focus_on_second_instance(&args) {
+                show_main_window(app);
+            }
+        }));
+    }
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -3540,6 +3568,25 @@ pub fn run() {
             let data_dir = resolved.active_dir.clone();
             let fresh_install = storage::is_fresh_install(&config_dir, &data_dir, resolved.from_env);
             std::fs::create_dir_all(&data_dir)?;
+            // 第二道防线：数据目录级独占锁，在打开 devpulse.db 与 converge_after_restart 前严格拦截并发访问
+            let data_dir_lock = match instance_lock::DataDirLock::acquire_with_retry(
+                &data_dir,
+                instance_lock::STARTUP_LOCK_RETRY_TIMEOUT,
+            ) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    let msg = err.user_message();
+                    eprintln!("[instance-lock] {msg}");
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    app.dialog()
+                        .message(msg)
+                        .title("DevPulse 已在运行")
+                        .kind(MessageDialogKind::Warning)
+                        .blocking_show();
+                    tauri_plugin_single_instance::destroy(app);
+                    std::process::exit(0);
+                }
+            };
             let diagnostics = diagnostics::DiagnosticsRecorder::new(&data_dir);
             diagnostics::install_global(diagnostics.clone());
             diagnostics.log(
@@ -3677,6 +3724,7 @@ pub fn run() {
                 hub_streams,
                 diagnostics,
                 kb_cache: kb_cache::KbCache::new(),
+                instance_lock: Arc::new(Mutex::new(Some(data_dir_lock))),
                 allow_close: Arc::new(AtomicBool::new(false)),
                 frontend_ready: Arc::new(AtomicBool::new(false)),
                 tray_ready: Arc::new(AtomicBool::new(tray_ready)),
@@ -3993,6 +4041,7 @@ pub fn run() {
                 if let Some(st) = app.try_state::<AppState>() {
                     let engine = st.engine.clone();
                     tauri::async_runtime::block_on(async move { engine.shutdown().await });
+                    st.instance_lock.lock().unwrap_or_else(|e| e.into_inner()).take();
                 }
             }
         });

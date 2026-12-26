@@ -1829,6 +1829,7 @@ pub async fn update_download_install(
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(350)).await;
+        crate::release_instance_locks_for_restart(&handle);
         handle.restart();
     });
 
