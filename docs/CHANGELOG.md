@@ -1,5 +1,11 @@
 # 变更记录
 
+## 已认领胶囊取消/停止权限漏洞修复与审计留痕（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库）
+
+- **Hub 同步说明（安全必升）**：本次修复涉及服务端越权拦截与审计留痕，**团队请务必同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；Schema 仍为 v9，无需二次改库或停服迁移）。Hub 新增 `POST /api/capsules/{id}/cancel` 并在 `/api/capsules/{id}/status`、`POST /api/capsules/{id}/release`、`DELETE /api/capsules/{id}` 及飞书群卡片「停止 / 取消」回调中统一强制校验权限与落盘审计日志，旧版 Hub 无法拦截非管理员项目维护者越权取消。
+- **权限边界严格收紧**：已认领/处理中胶囊的取消与停止操作严格仅限**认领人（执行成员）、提单人（含已绑定飞书 `open_id` 的原提单人）或团队管理员**，移除了飞书卡片回调中普通项目维护者越权取消他人已认领胶囊的漏洞，并封堵经由 `/status` 传 `cancelled` 绕过的路径。
+- **按钮隐藏 + 服务端 403 拒绝 + 审计日志**：桌面端协作胶囊列表与详情页根据服务端 `can_cancel` 与本地身份双重判断，对无权成员彻底隐藏「取消 / 停止」按钮；任何越权 API 或飞书卡片取消尝试均由服务端拒绝（HTTP `403` / 飞书卡片警告提示）并强制提交追加式审计日志（`capsule.cancel_denied` / `capsule.cancel`），可在「团队 → 审计日志」查看完整记录。
+
 ## 飞书群提单分组字段语义自动识别、版本/状态双语义填充、流转同步与字段映射（Hub 同步：需先升级 Hub 至 Schema v9，再升级桌面端）
 
 - **Hub 同步说明**：`devpulse-hub` Schema 由 v8 升至 v9（启动升级前自动备份 `hub.db.pre-v9-*.bak`，失败自动回滚），`hub_feishu_bindings` 幂等新增 `intake_config_json` 列，`/api/health` 的 `features` 新增 `feishu_intake_mapping`，并新增 `GET /api/projects/{id}/feishu-bindings/{bid}/fields` 读取多维表列定义、选项及分组语义识别结果。请**先升级 Hub，再升级桌面端**；旧版桌面端与新版 Hub 完全兼容。
