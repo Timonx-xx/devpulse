@@ -834,3 +834,110 @@ fn legacy_feishu_task_titles_are_cleaned_and_source_backfilled_on_open() {
     drop(s);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn restart_cleans_zero_turn_orphan_and_split_brain_stuck_tasks() {
+    let dir = std::env::temp_dir().join(format!("dp-restart-stuck-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("stuck.db");
+    let (zero_turn_id, split_brain_id, orphan_interrupted_id, orphan_completed_id) = {
+        let mut s = Store::open(&db).unwrap();
+        let p = s.add_project("demo", "/tmp/demo-stuck", None).unwrap();
+
+        // 1) 0 回合卡死在 active（准备阶段崩溃/卡死）
+        let t0 = s
+            .create_task(&NewTask {
+                title: Some("准备期卡死任务".into()),
+                project_id: Some(p.project.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 2) 分裂脏数据：任务已被置 stopped，但会话与回合仍停留在 running
+        let t1 = s
+            .create_task(&NewTask {
+                title: Some("分裂脏数据任务".into()),
+                project_id: Some(p.project.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let _turn1 = s.start_turn(&t1.sessions[0].id, TurnIntent::Start, "分析问题").unwrap();
+        s.set_session_status(&t1.sessions[0].id, SessionStatus::Running).unwrap();
+        s.set_task_status(&t1.task.id, TaskStatus::Stopped).unwrap();
+
+        // 3) 孤儿 active：回合已 interrupted 但任务主状态残留 active
+        let t2 = s
+            .create_task(&NewTask {
+                title: Some("孤儿已中断任务".into()),
+                project_id: Some(p.project.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let turn2 = s.start_turn(&t2.sessions[0].id, TurnIntent::Start, "中途停止").unwrap();
+        s.finish_turn(&turn2.id, TurnStatus::Interrupted, Some(("user_stopped", "用户停止"))).unwrap();
+        s.set_task_status(&t2.task.id, TaskStatus::Active).unwrap();
+
+        // 4) 孤儿 active：回合已完成但缺失 ended_at 且任务状态残留 active
+        let t3 = s
+            .create_task(&NewTask {
+                title: Some("孤儿已完成任务".into()),
+                project_id: Some(p.project.id),
+                ..Default::default()
+            })
+            .unwrap();
+        let turn3 = s.start_turn(&t3.sessions[0].id, TurnIntent::Start, "完成").unwrap();
+        s.conn
+            .execute("UPDATE turns SET status='completed', ended_at=NULL WHERE id=?1", [&turn3.id])
+            .unwrap();
+
+        (t0.task.id, t1.task.id, t2.task.id, t3.task.id)
+    };
+
+    let s = Store::open(&db).unwrap();
+    let d0 = s.task_detail(&zero_turn_id).unwrap();
+    assert_eq!(d0.task.status, TaskStatus::Stopped, "0 回合历史卡死任务启动时必须清理为 stopped");
+    assert_eq!(d0.sessions[0].status, SessionStatus::Idle);
+
+    let d1 = s.task_detail(&split_brain_id).unwrap();
+    assert_eq!(d1.task.status, TaskStatus::Stopped, "已停任务不应被误改为 attention");
+    assert_eq!(d1.sessions[0].status, SessionStatus::Idle);
+    assert_eq!(d1.turns[0].status, TurnStatus::Interrupted);
+    assert!(d1.turns[0].ended_at.is_some(), "残留 running 回合必须写入 ended_at 冻结计时");
+
+    let d2 = s.task_detail(&orphan_interrupted_id).unwrap();
+    assert_eq!(d2.task.status, TaskStatus::Stopped, "末回合为 interrupted 的孤儿 active 任务必须收敛为 stopped");
+
+    let d3 = s.task_detail(&orphan_completed_id).unwrap();
+    assert_eq!(d3.task.status, TaskStatus::Done, "末回合为 completed 的孤儿 active 任务必须收敛为 done");
+    assert!(d3.turns[0].ended_at.is_some(), "终态缺失 ended_at 的回合必须补齐结束时间");
+
+    drop(s);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn converge_task_stopped_atomically_settles_turns_sessions_and_freezes_end_time() {
+    let (mut s, pid) = store_with_project();
+    let d = s
+        .create_task(&NewTask {
+            title: Some("原子停止测试".into()),
+            project_id: Some(pid),
+            ..Default::default()
+        })
+        .unwrap();
+    let sid = d.sessions[0].id.clone();
+    let turn = s.start_turn(&sid, TurnIntent::Start, "长时间执行").unwrap();
+    s.set_session_status(&sid, SessionStatus::Running).unwrap();
+    let frozen_ts = turn.started_at.unwrap() + 1234;
+
+    let (task, sessions, turns) = s
+        .converge_task_stopped(&d.task.id, Some(frozen_ts), Some(("user_stopped", "用户已停止")))
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::Stopped);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].status, SessionStatus::Idle);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, TurnStatus::Interrupted);
+    assert_eq!(turns[0].ended_at, Some(frozen_ts.min(turns[0].updated_at)));
+    assert_eq!(turns[0].failure_kind.as_deref(), Some("user_stopped"));
+}

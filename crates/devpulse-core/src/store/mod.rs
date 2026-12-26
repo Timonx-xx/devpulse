@@ -111,6 +111,14 @@ impl Store {
         Ok(self.conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?)
     }
 
+    /// 按前缀枚举本机键值配置（不同步）。
+    pub fn meta_list_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let pattern = format!("{prefix}%");
+        let mut st = self.conn.prepare("SELECT key, value FROM meta WHERE key LIKE ?1 ORDER BY key")?;
+        let rows = st.query_map([pattern], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// 写入本机键值配置；`None` 删除。
     pub fn meta_set(&mut self, key: &str, value: Option<&str>) -> Result<()> {
         match value {
@@ -1043,7 +1051,10 @@ impl Store {
         let task = self.get_task(id)?;
         self.ensure_local_exec(id)?;
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM meta WHERE key IN (?1,?2)", [format!("task_source:{id}"), format!("task_fork:{id}")])?;
+        tx.execute(
+            "DELETE FROM meta WHERE key IN (?1,?2,?3)",
+            [format!("task_source:{id}"), format!("task_fork:{id}"), format!("hub_dispatch:{id}")],
+        )?;
         tx.execute("DELETE FROM task_jobs WHERE task_id=?1", [id])?;
         if task.scratch {
             tx.execute(
@@ -1313,13 +1324,153 @@ impl Store {
         status: TurnStatus,
         failure: Option<(&str, &str)>,
     ) -> Result<Turn> {
+        self.finish_turn_at(id, status, failure, None)
+    }
+
+    /// 结束回合并可指定冻结的结束时间戳（如点击终止时冻结计时），自动约束 `ended_at >= started_at`。
+    pub fn finish_turn_at(
+        &mut self,
+        id: &str,
+        status: TurnStatus,
+        failure: Option<(&str, &str)>,
+        ended_at: Option<i64>,
+    ) -> Result<Turn> {
         let (fk, fm) = failure.map(|(k, m)| (Some(k), Some(m))).unwrap_or((None, None));
         self.update_turn(id, |tx, now| {
+            let effective_end = match ended_at {
+                Some(ts) => ts.min(now),
+                None => now,
+            };
             tx.execute(
-                "UPDATE turns SET status=?1, failure_kind=?2, failure_message=?3, ended_at=?4, updated_at=?4, rev=rev+1 WHERE id=?5",
-                params![status.as_str(), fk, fm, now, id],
+                "UPDATE turns
+                 SET status=?1, failure_kind=?2, failure_message=?3,
+                     ended_at=CASE WHEN started_at IS NOT NULL AND ?4 < started_at THEN started_at ELSE ?4 END,
+                     updated_at=?5, rev=rev+1
+                 WHERE id=?6",
+                params![status.as_str(), fk, fm, effective_end, now, id],
             )
         })
+    }
+
+    /// 原子收敛某任务为「已停止」：同事务结算该任务下全部未结束回合、活跃会话、运行中作业与任务主状态，
+    /// 从根本上杜绝任务表已停但回合/会话仍处于 running 的状态分裂。
+    pub fn converge_task_stopped(
+        &mut self,
+        task_id: &str,
+        ended_at: Option<i64>,
+        failure: Option<(&str, &str)>,
+    ) -> Result<(Task, Vec<Session>, Vec<Turn>)> {
+        let (fk, fm) = failure.map(|(k, m)| (Some(k), Some(m))).unwrap_or((None, None));
+        let (settled_session_ids, settled_turn_ids) = {
+            let tx = self.conn.transaction()?;
+            let scratch: bool = tx
+                .query_row("SELECT scratch FROM tasks WHERE id=?1 AND deleted_at IS NULL", [task_id], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+            let now = now_ms();
+            let effective_end = ended_at.map(|ts| ts.min(now)).unwrap_or(now);
+
+            let turn_rows: Vec<(String, i64)> = {
+                let mut st = tx.prepare(
+                    "UPDATE turns
+                     SET status='interrupted',
+                         failure_kind=COALESCE(?1, failure_kind),
+                         failure_message=COALESCE(?2, failure_message),
+                         ended_at=CASE WHEN started_at IS NOT NULL AND ?3 < started_at THEN started_at ELSE ?3 END,
+                         updated_at=?4, rev=rev+1
+                     WHERE session_id IN (SELECT id FROM sessions WHERE task_id=?5 AND deleted_at IS NULL)
+                       AND status IN ('queued','running','waiting_input')
+                     RETURNING id, rev",
+                )?;
+                st.query_map(params![fk, fm, effective_end, now, task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?
+            };
+            let mut turn_ids = Vec::with_capacity(turn_rows.len());
+            for (tid, rev) in turn_rows {
+                if !scratch {
+                    log_change(&tx, "turn", &tid, "upsert", rev, &self.device_id)?;
+                }
+                turn_ids.push(tid);
+            }
+
+            // 补齐已终态但缺失 ended_at 的历史异常回合
+            let fix_end_rows: Vec<(String, i64)> = {
+                let mut st = tx.prepare(
+                    "UPDATE turns
+                     SET ended_at=COALESCE(updated_at, started_at, ?1), updated_at=?1, rev=rev+1
+                     WHERE session_id IN (SELECT id FROM sessions WHERE task_id=?2 AND deleted_at IS NULL)
+                       AND status IN ('completed','failed','interrupted')
+                       AND ended_at IS NULL
+                     RETURNING id, rev",
+                )?;
+                st.query_map(params![effective_end, task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?
+            };
+            for (tid, rev) in fix_end_rows {
+                if !scratch {
+                    log_change(&tx, "turn", &tid, "upsert", rev, &self.device_id)?;
+                }
+                if !turn_ids.contains(&tid) {
+                    turn_ids.push(tid);
+                }
+            }
+
+            let sess_rows: Vec<(String, i64)> = {
+                let mut st = tx.prepare(
+                    "UPDATE sessions
+                     SET status='idle', updated_at=?1, rev=rev+1
+                     WHERE task_id=?2 AND deleted_at IS NULL AND status IN ('running','waiting_input')
+                     RETURNING id, rev",
+                )?;
+                st.query_map(params![now, task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?
+            };
+            let mut sess_ids = Vec::with_capacity(sess_rows.len());
+            for (sid, rev) in sess_rows {
+                if !scratch {
+                    log_change(&tx, "session", &sid, "upsert", rev, &self.device_id)?;
+                }
+                sess_ids.push(sid);
+            }
+
+            let task_rows: Vec<i64> = {
+                let mut st = tx.prepare(
+                    "UPDATE tasks
+                     SET status='stopped', updated_at=?1, rev=rev+1
+                     WHERE id=?2 AND deleted_at IS NULL AND status!='stopped'
+                     RETURNING rev",
+                )?;
+                st.query_map(params![now, task_id], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?
+            };
+            for rev in task_rows {
+                if !scratch {
+                    log_change(&tx, "task", task_id, "upsert", rev, &self.device_id)?;
+                }
+            }
+
+            tx.execute(
+                "UPDATE task_jobs SET status='stopped', ended_at=?1 WHERE task_id=?2 AND status='running'",
+                params![effective_end, task_id],
+            )?;
+            tx.commit()?;
+            (sess_ids, turn_ids)
+        };
+
+        let task = self.get_task(task_id)?;
+        let mut sessions = Vec::with_capacity(settled_session_ids.len());
+        for sid in settled_session_ids {
+            if let Ok(s) = self.get_session(&sid) {
+                sessions.push(s);
+            }
+        }
+        let mut turns = Vec::with_capacity(settled_turn_ids.len());
+        for tid in settled_turn_ids {
+            if let Ok(t) = self.get_turn(&tid) {
+                turns.push(t);
+            }
+        }
+        Ok((task, sessions, turns))
     }
 
     fn update_turn(&mut self, id: &str, f: impl FnOnce(&Transaction, i64) -> rusqlite::Result<usize>) -> Result<Turn> {
@@ -1467,29 +1618,94 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// 进程重启后，本机上次运行中的会话/回合不可能还活着：收敛为崩溃/中断，避免任务栏永远“运行中”。
+/// 进程重启后，本机上次运行中或历史卡死的会话/回合/任务不可能还活着：全面清理结算，避免任务栏与详情页永远“运行中/无限计时”。
 /// 只处理本机执行的会话（同步来的可能仍在其他设备运行），并写入 change_log 让其他设备一起收敛。
 fn converge_after_restart(conn: &mut Connection, device_id: &str) -> Result<()> {
-    const STEPS: [(&str, &str, &str); 3] = [
+    const STEPS: [(&str, &str, &str); 6] = [
+        // 1) 收敛全部未结束回合（含已标 stopped/done/archived 但回合残留 running/queued/waiting_input 的分裂脏数据）
         (
             "turn",
-            "UPDATE turns SET status='interrupted', failure_kind='agent_crashed', failure_message='应用重启，回合已中止', ended_at=?1, updated_at=?1, rev=rev+1
+            "UPDATE turns SET status='interrupted', failure_kind='agent_crashed', failure_message='应用重启，回合已中止',
+                 ended_at=CASE WHEN started_at IS NOT NULL AND ?1 < started_at THEN started_at ELSE ?1 END,
+                 updated_at=?1, rev=rev+1
              WHERE status IN ('queued','running','waiting_input')
                AND session_id IN (SELECT id FROM sessions WHERE exec_device=?2) RETURNING id, rev",
             "SELECT k.scratch FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id WHERE t.id=?1",
         ),
+        // 2) 补齐本机已终态但缺失 ended_at 的历史异常回合，防止计时器继续读秒
+        (
+            "turn",
+            "UPDATE turns SET ended_at=COALESCE(updated_at, started_at, ?1), updated_at=?1, rev=rev+1
+             WHERE status IN ('completed','failed','interrupted') AND ended_at IS NULL
+               AND session_id IN (SELECT id FROM sessions WHERE exec_device=?2) RETURNING id, rev",
+            "SELECT k.scratch FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id WHERE t.id=?1",
+        ),
+        // 3) 收敛全部本机未归位的 running/waiting_input 会话为 idle
         (
             "session",
             "UPDATE sessions SET status='idle', updated_at=?1, rev=rev+1
              WHERE status IN ('running','waiting_input') AND exec_device=?2 RETURNING id, rev",
             "SELECT k.scratch FROM sessions s JOIN tasks k ON k.id=s.task_id WHERE s.id=?1",
         ),
+        // 4) 本次重启刚因崩溃中止回合的 active 任务收敛为 attention（提示用户关注/重试）
         (
             "task",
             "UPDATE tasks SET status='attention', updated_at=?1, rev=rev+1
-             WHERE status='active' AND archived_at IS NULL AND id IN (
+             WHERE status='active' AND archived_at IS NULL AND deleted_at IS NULL AND id IN (
                SELECT s.task_id FROM sessions s JOIN turns t ON t.session_id=s.id
                WHERE t.failure_kind='agent_crashed' AND t.ended_at=?1 AND s.exec_device=?2) RETURNING id, rev",
+            "SELECT scratch FROM tasks WHERE id=?1",
+        ),
+        // 5) 历史 0 回合卡死在 active 的本机任务（如准备/启动阶段崩溃），直接结算为 stopped，避免永久显示“正在工作/无限计时”
+        (
+            "task",
+            "UPDATE tasks SET status='stopped', updated_at=?1, rev=rev+1
+             WHERE status='active' AND deleted_at IS NULL
+               AND EXISTS (SELECT 1 FROM sessions s WHERE s.task_id=tasks.id AND s.exec_device=?2 AND s.deleted_at IS NULL)
+               AND NOT EXISTS (
+                 SELECT 1 FROM sessions s JOIN turns t ON t.session_id=s.id
+                 WHERE s.task_id=tasks.id AND s.deleted_at IS NULL
+               ) RETURNING id, rev",
+            "SELECT scratch FROM tasks WHERE id=?1",
+        ),
+        // 6) 历史孤儿 active 任务（本机所有回合均已终态，但任务主状态遗留 active）：按末回合真实结果对齐结算
+        (
+            "task",
+            "UPDATE tasks
+             SET status=CASE
+                   WHEN (SELECT t.status FROM sessions s JOIN turns t ON t.session_id=s.id
+                         WHERE s.task_id=tasks.id AND s.deleted_at IS NULL
+                         ORDER BY s.created_at DESC, s.id DESC, t.ordinal DESC LIMIT 1) = 'completed'
+                    AND NOT EXISTS (
+                         SELECT 1 FROM sessions s JOIN turns t ON t.session_id=s.id JOIN turn_items i ON i.turn_id=t.id
+                         WHERE s.task_id=tasks.id AND s.deleted_at IS NULL
+                           AND t.id=(SELECT t2.id FROM sessions s2 JOIN turns t2 ON t2.session_id=s2.id
+                                     WHERE s2.task_id=tasks.id AND s2.deleted_at IS NULL
+                                     ORDER BY s2.created_at DESC, s2.id DESC, t2.ordinal DESC LIMIT 1)
+                           AND i.kind='notice' AND json_extract(i.payload,'$.type')='phase'
+                           AND json_extract(i.payload,'$.read_only')=1
+                    ) THEN 'done'
+                   WHEN (SELECT t.status FROM sessions s JOIN turns t ON t.session_id=s.id
+                         WHERE s.task_id=tasks.id AND s.deleted_at IS NULL
+                         ORDER BY s.created_at DESC, s.id DESC, t.ordinal DESC LIMIT 1) = 'interrupted'
+                    AND NOT EXISTS (
+                         SELECT 1 FROM sessions s JOIN turns t ON t.session_id=s.id JOIN turn_items i ON i.turn_id=t.id
+                         WHERE s.task_id=tasks.id AND s.deleted_at IS NULL
+                           AND t.id=(SELECT t2.id FROM sessions s2 JOIN turns t2 ON t2.session_id=s2.id
+                                     WHERE s2.task_id=tasks.id AND s2.deleted_at IS NULL
+                                     ORDER BY s2.created_at DESC, s2.id DESC, t2.ordinal DESC LIMIT 1)
+                           AND i.kind='notice' AND json_extract(i.payload,'$.type')='guardrail_paused'
+                    ) THEN 'stopped'
+                   ELSE 'attention'
+                 END,
+                 updated_at=?1, rev=rev+1
+             WHERE status='active' AND deleted_at IS NULL
+               AND EXISTS (SELECT 1 FROM sessions s WHERE s.task_id=tasks.id AND s.exec_device=?2 AND s.deleted_at IS NULL)
+               AND NOT EXISTS (
+                 SELECT 1 FROM sessions s JOIN turns t ON t.session_id=s.id
+                 WHERE s.task_id=tasks.id AND s.deleted_at IS NULL
+                   AND t.status IN ('queued','running','waiting_input')
+               ) RETURNING id, rev",
             "SELECT scratch FROM tasks WHERE id=?1",
         ),
     ];
