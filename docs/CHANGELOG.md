@@ -1,5 +1,14 @@
 # 变更记录
 
+## 飞书-胶囊全链路审计修复与飞书来源展示规范（Hub 同步：必须先升级 Hub，Schema 仍为 v9，已 v9 库自动幂等补列）
+
+- **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 已 v9 库幂等补列不跳过）**：团队部署请**先升级 Hub，再升级桌面端**。本版 Hub 保持 Schema v9（从 v8 及以下升级时仍自动生成 `0600` 权限 `hub.db.pre-v9-*.bak` 备份并支持失败回滚；**已在 v0.2.73/v0.2.74 升至 Schema v9 的库启动时绝不跳过迁移**，自动幂等补齐 `feishu_capsule_cards.chat_name` / `cancelled_by_name` 两列并清洗历史 `capsules`/`feishu_dispatches` 脏标题）。Hub 新增 `POST /api/feishu/dispatches/{id}/bind-task` 并扩展 `pending_dispatches` 透传原提单人/绑定状态/群名；旧版桌面端可继续兼容新版 Hub，升级桌面端后获得完整的非阻塞派活、双向取消同步与飞书展示规范。
+- **标题清洗与历史回填**：`devpulse-feishu` 统一剥离飞书富文本/文本消息中的 HTML 标签（保留 `<a href>` 文本与链接及代码块）、实体与 `[团队飞书]`/`[飞书]` 前缀，跳过纯裸 URL 首行并保留 `#H-N` 编号前缀；Hub 升级与桌面端本地 SQLite 打开时均自动幂等清洗历史飞书任务标题，并从历史首轮提示词补全缺失的 `task_source`（提单人/群名）元数据。
+- **飞书来源任务列表与悬浮卡展示规范（复用飞书官方 Logo）**：复用官方彩色飞书 Logo 组件，飞书来源任务在侧栏列表标题行直接展示「飞书 Logo + 清洗后任务名」（隐藏元数据行时仍可见，开启元数据行时不重复渲染图标），悬浮卡顶部展示「飞书 Logo + 群聊名称 + 提单人 + 任务名」；协作胶囊池与详情页同步展示群名与未绑定标记，并保留既有统一来源徽标与取消权限隐藏逻辑。
+- **提单幂等、未绑定归属与群成员解析**：Hub 侧同时按 `event_id` 与 `msg:<message_id>` 去重并新增 60 秒活跃单同内容窗口去重（重投绝不覆盖卡片阶段或重复建表/发卡）；多维表新建记录遇受限单选分组列或状态列拒绝时逐级剥离降级重试；`resolve_member_name` 补齐群成员分页查询与 `contact/v3/users` 兜底；已绑定飞书成员提单归属真实 Hub 账号，未绑定成员保留真实飞书名并标记 `reporter_unbound=true`，认领分析派活透传原提单人与群名（不再误覆盖为认领人）。
+- **免仓库空工作区 Codex 线程启动卡死修复**：捕获 `codex app-server` 脱敏 `stderr` 摘要附入超时报错；`thread/start` 独立 45 秒超时并在超时/断开时回收坏进程；0 回合启动失败自动落盘 `boot_failed` 并收敛为待处理（并修复锁重入自死锁）；新增无输出静默看门狗（默认 90 秒预警、180 秒自动中止回收，审批期间自动暂停）；桌面端 `HubDispatchBridge` 改为异步启动派活，杜绝启动期间阻塞审批/取消轮询。
+- **全链路完成与取消状态一致性**：`report_result(completed)` 同步收敛关联胶囊为 `done`、推进卡片终态并经 Outbox 回写多维表「待验收」；桌面端认领后即时 `bind-task` 绑定本地 `task_id`，桌面端停止/删除、`/api/capsules/{id}/cancel` 与飞书卡片取消全链路双向联动，消费全部旧版卡片令牌并记录真实取消操作人（`cancelled_by_name`），严格保留仅认领人/提单人/管理员取消权限与审计留痕，认领/完成/取消全部纳入 `bitable_writeback_outbox` 统一回写防乒乓。
+
 ## 已认领胶囊取消/停止权限漏洞修复与审计留痕（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库）
 
 - **Hub 同步说明（安全必升）**：本次修复涉及服务端越权拦截与审计留痕，**团队请务必同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；Schema 仍为 v9，无需二次改库或停服迁移）。Hub 新增 `POST /api/capsules/{id}/cancel` 并在 `/api/capsules/{id}/status`、`POST /api/capsules/{id}/release`、`DELETE /api/capsules/{id}` 及飞书群卡片「停止 / 取消」回调中统一强制校验权限与落盘审计日志，旧版 Hub 无法拦截非管理员项目维护者越权取消。
