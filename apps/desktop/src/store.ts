@@ -3,6 +3,7 @@ import { api, type AgentConfig, type AgentDiscovery, type AgentUpgradeResult, ty
 import { displayVersion } from "./version";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 import { recordClientDiagnosticEvent } from "./diagnostics";
+import { markTaskViewed } from "./newTaskLayout";
 
 export type View =
   | {
@@ -598,6 +599,7 @@ export const actions = {
     set(tasks ? { projects, tasks } : { projects });
   },
   go(view: View) {
+    if (view.kind === "task") markTaskViewed(view.id);
     set((s) => {
       const unread = { ...s.unread };
       if (view.kind === "task") delete unread[view.id];

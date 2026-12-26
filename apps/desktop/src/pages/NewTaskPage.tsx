@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type CodexProbe, type IgnoredConflictEntry, type KnowledgeManifest, type PilotEnvCheck, type RuleResolutionEntry, type TaskProfile } from "../api";
+import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type CodexProbe, type IgnoredConflictEntry, type KnowledgeManifest, type PilotEnvCheck, type RuleResolutionEntry, type TaskGlance, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
@@ -23,7 +23,7 @@ import { buildPilotFunnel, humanizePilotError, probeHint, type PilotActionKind, 
 import { projectOptions, validProjectId } from "../projects";
 import { RECHECK_MS, agentState, codexState, probeWithRetry } from "../agentProbe";
 import { completeOnboarding, needsOnboarding, sampleTasksForMode, takePilotReopen, type SampleTaskTemplate } from "../onboarding";
-import { computeNewTaskCanvasLayout, type NewTaskCanvasLayout } from "../newTaskLayout";
+import { computeNewTaskCanvasLayout, selectContinuableTasks, type NewTaskCanvasLayout } from "../newTaskLayout";
 
 // 探测结果只缓存「已就绪」；未就绪的结论随时可能过期，每次进入都重新探测
 let probeCache: CodexProbe | null = null;
@@ -105,14 +105,56 @@ export function NewTaskPage({
   const allTasks = useStore((s) => s.tasks);
   const spaceTasks = useStore(scopedTasksOf);
   const briefs = useStore((s) => s.briefs);
+  const unread = useStore((s) => s.unread);
+  const pendingApprovals = useStore((s) => s.pendingApprovals);
 
-  const recentTasks = useMemo(
+  const hasAnySpaceTask = useMemo(() => spaceTasks.some((t) => !t.archived_at), [spaceTasks]);
+
+  const glanceCandidateIds = useMemo(
     () =>
       [...spaceTasks]
-        .filter((t) => !t.archived_at)
-        .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
-        .slice(0, 4),
+        .filter((t) => !t.archived_at && t.status !== "active" && !t.scratch && !!t.project_id)
+        .sort((a, b) => (b.last_activity_at ?? b.updated_at ?? 0) - (a.last_activity_at ?? a.updated_at ?? 0))
+        .slice(0, 6)
+        .map((t) => t.id),
     [spaceTasks],
+  );
+  const glanceCandidateKey = glanceCandidateIds.join(",");
+  const [glances, setGlances] = useState<Record<string, TaskGlance | null>>({});
+
+  useEffect(() => {
+    if (!glanceCandidateIds.length || typeof api.taskGlance !== "function") {
+      setGlances({});
+      return;
+    }
+    let alive = true;
+    Promise.all(
+      glanceCandidateIds.map((id) =>
+        Promise.resolve(api.taskGlance(id))
+          .then((g) => [id, g] as const)
+          .catch(() => [id, null] as const),
+      ),
+    ).then((entries) => {
+      if (!alive) return;
+      const next: Record<string, TaskGlance | null> = {};
+      for (const [id, g] of entries) next[id] = g;
+      setGlances(next);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [glanceCandidateKey]);
+
+  const continuableTasks = useMemo(
+    () =>
+      selectContinuableTasks({
+        tasks: spaceTasks,
+        briefs,
+        unread,
+        pendingApprovals,
+        glances,
+      }),
+    [spaceTasks, briefs, unread, pendingApprovals, glances],
   );
 
   const enabledAgents = useMemo(() => agents.filter((a) => a.enabled), [agents]);
@@ -1090,107 +1132,68 @@ export function NewTaskPage({
           </div>
         )}
       </div>
-      <div className={"nt-shelf" + (recentTasks.length === 0 ? " empty-recent" : "")} data-testid="nt-shelf">
-        <div className="nt-quick-row" aria-label="快捷入口">
-          <button type="button" className="nt-quick-btn" onClick={() => actions.go({ kind: "capsules" })}>
-            <Icon name="relay" size={13} />{inTeam ? "协作胶囊" : "本机快照"}
-          </button>
-          {(selectedProject || projects.length > 0) && (
-            <button
-              type="button"
-              className="nt-quick-btn"
-              onClick={() => actions.go({ kind: "docs", projectId: selectedProject?.id ?? projects[0]?.id })}
-            >
-              <Icon name="book" size={13} />项目知识库
-            </button>
-          )}
-          {hasLocalRepo && selectedProject && (
-            <button
-              type="button"
-              className="nt-quick-btn"
-              onClick={() => actions.go({ kind: "git", projectId: selectedProject.id })}
-            >
-              <Icon name="branch" size={13} />代码与分支
-            </button>
-          )}
-          <button type="button" className="nt-quick-btn" onClick={() => actions.go({ kind: "overview" })}>
-            <Icon name="layers" size={13} />工作台概览
-          </button>
-          {inTeam && (
-            <button type="button" className="nt-quick-btn" onClick={() => actions.go({ kind: "team" })}>
-              <Icon name="team" size={13} />团队协作
-            </button>
-          )}
-          <button type="button" className="nt-quick-btn" onClick={() => actions.go({ kind: "settings", pane: "env_check" })}>
-            <Icon name="shield" size={13} />环境自检
-          </button>
-          <button type="button" className="nt-quick-btn" onClick={() => setPilotForcedOpen(true)}>
-            <Icon name="spark" size={13} />首次向导
-          </button>
-        </div>
-        {recentTasks.length === 0 && !showPilotChecklist && (
-          <div className="nt-samples" data-testid="nt-sample-tasks" aria-label="安全示例任务">
-            <div className="nt-recent-h">
-              <span>试试示例任务</span>
-              <span>只看不改 · 点一下即可试跑</span>
-            </div>
-            <div className="nt-sample-grid">
-              {sampleTemplates.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  className="nt-sample-card"
-                  onClick={() => applySampleTask(s, false)}
-                >
-                  <div className="nt-sample-top">
-                    <b>{s.title}</b>
-                    <span className="pill team-st-ok">{s.badge}</span>
-                  </div>
-                  <div className="muted small">{s.desc}</div>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-        {recentTasks.length > 0 && (
-          <div className="nt-recent" data-testid="nt-recent-tasks">
-            <div className="nt-recent-h">
-              <span>最近任务</span>
-              <span>继续最近的工作</span>
-            </div>
-            <div className="nt-recent-grid">
-              {recentTasks.map((t) => {
-                const proj = projects.find((p) => p.id === t.project_id) ?? spaceProjects.find((p) => p.id === t.project_id);
-                const statusLabel =
-                  t.status === "active"
-                    ? "进行中"
-                    : t.status === "attention"
-                      ? "待处理"
-                      : t.status === "stopped"
-                        ? "已停止"
-                        : "已完成";
-                return (
+      {((!hasAnySpaceTask && !showPilotChecklist) || continuableTasks.length > 0) && (
+        <div className={"nt-shelf" + (continuableTasks.length === 0 ? " empty-recent" : "")} data-testid="nt-shelf">
+          {!hasAnySpaceTask && !showPilotChecklist && (
+            <div className="nt-samples" data-testid="nt-sample-tasks" aria-label="安全示例任务">
+              <div className="nt-recent-h">
+                <span>试试示例任务</span>
+                <span>只看不改 · 点一下即可试跑</span>
+              </div>
+              <div className="nt-sample-grid">
+                {sampleTemplates.map((s) => (
                   <button
-                    key={t.id}
+                    key={s.id}
                     type="button"
-                    className="nt-recent-item"
-                    onClick={() => actions.go({ kind: "task", id: t.id })}
+                    className="nt-sample-card"
+                    onClick={() => applySampleTask(s, false)}
                   >
-                    <div className="nt-recent-top">
-                      <span className={"nt-recent-dot " + t.status} aria-hidden="true" />
-                      <span className="nt-recent-t" title={t.title}>{t.title}</span>
+                    <div className="nt-sample-top">
+                      <b>{s.title}</b>
+                      <span className="pill team-st-ok">{s.badge}</span>
                     </div>
-                    <div className="nt-recent-meta">
-                      <span>{t.scratch ? "临时会话" : (proj?.name ?? "独立任务")} · {statusLabel}</span>
-                      <time>{timeAgo(t.updated_at)}</time>
-                    </div>
+                    <div className="muted small">{s.desc}</div>
                   </button>
-                );
-              })}
+                ))}
+              </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+          {continuableTasks.length > 0 && (
+            <div className="nt-recent" data-testid="nt-recent-tasks">
+              <div className="nt-recent-h">
+                <span>可继续的任务</span>
+                <span>仅展示待确认、未提交改动或刚完成项</span>
+              </div>
+              <div className="nt-recent-list">
+                {continuableTasks.map(({ task: t, kind, badge, nextStep }) => {
+                  const proj = projects.find((p) => p.id === t.project_id) ?? spaceProjects.find((p) => p.id === t.project_id);
+                  const dotCls = kind === "confirm" ? "attention" : kind === "uncommitted" ? "uncommitted" : "just-done";
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className="nt-recent-item"
+                      data-continuable-kind={kind}
+                      onClick={() => actions.go({ kind: "task", id: t.id })}
+                    >
+                      <div className="nt-recent-top">
+                        <span className={"nt-recent-dot " + dotCls} aria-hidden="true" />
+                        <span className="nt-recent-t" title={t.title}>{t.title}</span>
+                        <span className={"nt-recent-badge " + kind}>{badge}</span>
+                      </div>
+                      <div className="nt-recent-meta">
+                        <span className="nt-recent-next">{nextStep}</span>
+                        <span className="nt-recent-proj">{t.scratch ? "临时会话" : (proj?.name ?? "独立任务")}</span>
+                        <time>{timeAgo(t.last_activity_at ?? t.updated_at)}</time>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
       </div>
       </div>
       </div>

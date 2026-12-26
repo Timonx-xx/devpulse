@@ -9,9 +9,10 @@ vi.mock("@tauri-apps/api/webview", () => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 
-import { computeNewTaskCanvasLayout, NEW_TASK_CANVAS } from "../src/newTaskLayout";
+import { computeNewTaskCanvasLayout, NEW_TASK_CANVAS, resetViewedTasks } from "../src/newTaskLayout";
 import { NewTaskPage, resetPilotPageCaches } from "../src/pages/NewTaskPage";
-import { api, type ProjectView, type Space, type Task } from "../src/api";
+import { api, type KnowledgeManifest, type ProjectView, type Space, type Task, type TaskBrief, type TaskGlance } from "../src/api";
+import { setExpertMode } from "../src/expertMode";
 import { actions } from "../src/store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -45,14 +46,20 @@ function makeProject(id: string, name: string): ProjectView {
   };
 }
 
-function makeTask(id: string, title: string, updatedAt: number, archivedAt: number | null = null): Task {
+function makeTask(
+  id: string,
+  title: string,
+  updatedAt: number,
+  archivedAt: number | null = null,
+  status: Task["status"] = "done",
+): Task {
   return {
     id,
     space_id: "sp-local",
     project_id: "p-1",
     title,
     title_source: "auto",
-    status: "done",
+    status,
     scratch: false,
     pinned: false,
     archived_at: archivedAt,
@@ -113,15 +120,17 @@ describe("newTaskLayout proportional design-canvas scaling", () => {
   });
 });
 
-describe("NewTaskPage recent tasks & empty state", () => {
+describe("NewTaskPage progressive disclosure & continuable tasks", () => {
   let host: HTMLDivElement;
 
   beforeEach(() => {
     host = document.createElement("div");
     document.body.appendChild(host);
     resetPilotPageCaches();
+    resetViewedTasks();
     localStorage.clear();
     localStorage.setItem("dp.onboarded", "1");
+    setExpertMode(false);
     vi.spyOn(api, "pilotEnvCheck").mockResolvedValue({
       os: "macos",
       arch: "arm64",
@@ -146,6 +155,7 @@ describe("NewTaskPage recent tasks & empty state", () => {
     vi.spyOn(api, "kbPlan").mockResolvedValue(null as never);
     vi.spyOn(api, "agentModels").mockResolvedValue([]);
     vi.spyOn(api, "gitOverview").mockResolvedValue({ status: { branch: "main" } } as never);
+    vi.spyOn(api, "taskGlance").mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -153,55 +163,178 @@ describe("NewTaskPage recent tasks & empty state", () => {
     vi.restoreAllMocks();
   });
 
-  async function mountWithTasks(tasks: Task[]) {
-    vi.spyOn(api, "listSpaces").mockResolvedValue([makeSpace()]);
+  async function mountWithTasks(
+    tasks: Task[],
+    opts?: {
+      briefs?: TaskBrief[];
+      glances?: Record<string, TaskGlance | null>;
+      projects?: ProjectView[];
+      space?: Space;
+      kbPlan?: KnowledgeManifest | null;
+    },
+  ) {
+    const space = opts?.space ?? makeSpace();
+    vi.spyOn(api, "listSpaces").mockResolvedValue([space]);
     vi.spyOn(api, "hubSpaces").mockResolvedValue([]);
-    vi.spyOn(api, "listProjects").mockResolvedValue([makeProject("p-1", "devpulse")]);
+    vi.spyOn(api, "listProjects").mockResolvedValue(opts?.projects ?? [makeProject("p-1", "devpulse")]);
     vi.spyOn(api, "listTasks").mockResolvedValue(tasks);
     vi.spyOn(api, "pendingApprovals").mockResolvedValue([]);
-    vi.spyOn(api, "taskBriefs").mockResolvedValue([]);
+    vi.spyOn(api, "taskBriefs").mockResolvedValue(opts?.briefs ?? []);
     vi.spyOn(api, "syncStatus").mockResolvedValue({ enabled: false, devices: {} } as never);
     vi.spyOn(api, "getSettings").mockResolvedValue({ default_agent: "codex" } as never);
     vi.spyOn(api, "agentsList").mockResolvedValue([]);
     vi.spyOn(api, "feishuListBindings").mockResolvedValue([]);
     vi.spyOn(api, "feishuListItems").mockResolvedValue([]);
+    if (opts?.glances) {
+      vi.spyOn(api, "taskGlance").mockImplementation(async (id) => opts.glances![id] ?? null);
+    }
+    if (opts && "kbPlan" in opts) {
+      vi.spyOn(api, "kbPlan").mockResolvedValue(opts.kbPlan as never);
+    }
 
     await actions.refresh();
     const root = createRoot(host);
     await act(async () => {
       root.render(<NewTaskPage />);
     });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
     return root;
   }
 
-  it("renders no fake recent tasks when space has no active/history tasks", async () => {
+  it("drops quick-entry row and shows only sample tasks when space has no tasks", async () => {
     const root = await mountWithTasks([]);
-    const shelf = host.querySelector('[data-testid="nt-shelf"]');
-    expect(shelf).not.toBeNull();
-    expect(shelf!.classList.contains("empty-recent")).toBe(true);
+    expect(host.querySelector(".nt-quick-row")).toBeNull();
+    expect(host.querySelector('[data-testid="nt-sample-tasks"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="nt-recent-tasks"]')).toBeNull();
     await act(async () => {
       root.unmount();
     });
   });
 
-  it("renders up to 4 non-archived recent tasks sorted by updated_at desc", async () => {
-    const now = Date.now();
+  it("hides entire continuable-task block when existing tasks have nothing actionable", async () => {
+    const old = Date.now() - 2 * 3600_000;
     const root = await mountWithTasks([
-      makeTask("t-old", "最旧任务", now - 600_000),
-      makeTask("t-arch", "已归档任务", now - 10_000, now - 5_000),
-      makeTask("t-1", "最新任务一", now - 20_000),
-      makeTask("t-2", "任务二", now - 40_000),
-      makeTask("t-3", "任务三", now - 60_000),
-      makeTask("t-4", "任务四", now - 80_000),
+      makeTask("t-old-1", "两小时前完成的任务", old),
+      makeTask("t-old-2", "昨天完成的任务", old - 86_400_000),
     ]);
+    expect(host.querySelector(".nt-quick-row")).toBeNull();
+    expect(host.querySelector('[data-testid="nt-recent-tasks"]')).toBeNull();
+    expect(host.querySelector('[data-testid="nt-shelf"]')).toBeNull();
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("shows at most 3 continuable tasks (confirm / uncommitted / just_done) with clear next steps", async () => {
+    const now = Date.now();
+    const old = now - 3 * 3600_000;
+    const root = await mountWithTasks(
+      [
+        makeTask("t-old-done", "早已完成无改动", old),
+        makeTask("t-arch", "已归档任务", now - 5_000, now - 1_000, "attention"),
+        makeTask("t-confirm", "待确认接口重构方案", now - 40_000, null, "attention"),
+        makeTask("t-dirty", "登录页样式调整", old, null, "done"),
+        makeTask("t-fresh-1", "刚完成的性能分析", now - 60_000, null, "done"),
+        makeTask("t-fresh-2", "第四条应被截断", now - 120_000, null, "done"),
+      ],
+      {
+        glances: {
+          "t-dirty": { branch: "feat/login", files: 3, additions: 20, deletions: 4, commits: 0, last_commit: null },
+        },
+      },
+    );
     const recent = host.querySelector('[data-testid="nt-recent-tasks"]');
     expect(recent).not.toBeNull();
-    expect(recent!.textContent).toContain("最新任务一");
-    expect(recent!.textContent).toContain("任务四");
+    const items = host.querySelectorAll(".nt-recent-item");
+    expect(items.length).toBe(3);
+    expect(recent!.textContent).toContain("待确认接口重构方案");
+    expect(recent!.textContent).toContain("等待你确认方案，点击继续处理");
+    expect(recent!.textContent).toContain("登录页样式调整");
+    expect(recent!.textContent).toContain("有 3 个文件未提交，点击查看并提交");
+    expect(recent!.textContent).toContain("刚完成的性能分析");
+    expect(recent!.textContent).toContain("结果已生成，点击查看详情");
+    expect(recent!.textContent).not.toContain("早已完成无改动");
     expect(recent!.textContent).not.toContain("已归档任务");
-    expect(recent!.textContent).not.toContain("最旧任务");
-    expect(host.querySelectorAll(".nt-recent-item").length).toBe(4);
+    expect(recent!.textContent).not.toContain("第四条应被截断");
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("folds advanced options and KB details by default and compacts unbound notice into single line", async () => {
+    const teamSpace: Space = {
+      id: "sp-team",
+      kind: "team",
+      name: "研发团队",
+      hub_url: "https://hub.example.com",
+      created_at: 1,
+      updated_at: 1,
+      rev: 1,
+    };
+    const unboundProject: ProjectView = {
+      id: "p-unbound",
+      name: "团队无仓项目",
+      remote_url: null,
+      local_path: null,
+      space_id: "sp-team",
+      hub_project_id: "hp-1",
+      created_at: 1,
+      updated_at: 1,
+      rev: 1,
+    };
+    const manifest: KnowledgeManifest = {
+      total_kb_entries: 10,
+      l0_count: 1,
+      l0_tokens: 400,
+      l0_degraded_count: 0,
+      l1_count: 0,
+      l1_tokens: 0,
+      guardrail_count: 0,
+      injected_count: 1,
+      injected_tokens: 400,
+      full_corpus_tokens: 2000,
+      saved_percent: 80,
+      l0_budget: 800,
+      l1_budget: 400,
+      total_budget: 1200,
+      skipped_low_relevance: 9,
+      items: [],
+      task_profile: "standard_edit",
+      system_prompt_tokens: 300,
+      mcp_schema_tokens: 0,
+    };
+
+    const root = await mountWithTasks([], {
+      space: teamSpace,
+      projects: [unboundProject],
+      kbPlan: manifest,
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+
+    // 未绑定提示收敛在 ReadyLine 单行，无黄色大横幅
+    expect(host.querySelector('[data-testid="nt-unbound-inline"]')).not.toBeNull();
+    expect(host.querySelector(".banner.warn.small")).toBeNull();
+
+    // 默认折叠高级面板，不露知识注入与 token 细目
+    expect(host.querySelector('[data-testid="nt-advanced-panel"]')).toBeNull();
+    expect(host.textContent).not.toMatch(/token/i);
+
+    // 展开高级面板后才看到执行方式与人话参考资料，且普通模式仍无 token 细目
+    const toggle = host.querySelector<HTMLButtonElement>('[data-testid="nt-advanced-toggle"]')!;
+    await act(async () => {
+      toggle.click();
+    });
+    const panel = host.querySelector('[data-testid="nt-advanced-panel"]');
+    expect(panel).not.toBeNull();
+    expect(panel!.textContent).toContain("先看方案，再动手改");
+    expect(panel!.textContent).toContain("随便聊聊");
+    expect(panel!.textContent).toContain("已参考 1 篇项目资料");
+    expect(panel!.textContent).not.toMatch(/token/i);
+
     await act(async () => {
       root.unmount();
     });
