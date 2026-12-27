@@ -13,6 +13,8 @@ import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } 
 import { getCapsuleAutoSync, subscribeCapsuleAutoSync, syncCompletedTurnToCapsule } from "../capsuleAutoSync";
 import { resolveTaskExecutionView } from "../taskState";
 import { Markdown } from "../components/Markdown";
+import { TaskChecklist } from "../components/TaskChecklist";
+import { normalizePlanPayload, resolveDockedChecklist, summarizeChecklist, type DockedChecklistState } from "../taskChecklist";
 import { ComposerQuoteStrip, HighlightsPanel, SelectionToolbar } from "../components/ThreadAnnotations";
 import { applyHighlightsToElement, extractSelectionInThread, formatQuotedDispatch, type QuoteReply, type SelectionCapture } from "../threadSelection";
 import { HumanErrorCard } from "../components/PilotChecklist";
@@ -375,6 +377,15 @@ export function TaskPage({ taskId }: { taskId: string }) {
   };
 
   const foreign = deviceId !== null && session.exec_device !== deviceId;
+  const taskTerminal = !!task.archived_at || task.status === "stopped" || task.status === "done";
+  const isLastTurnLive =
+    !taskTerminal &&
+    !!lastTurn &&
+    (lastTurn.status === "running" || lastTurn.status === "waiting_input" || lastTurn.status === "queued");
+  const dockedChecklist = useMemo(
+    () => (foreign ? null : resolveDockedChecklist(detail, live, isLastTurnLive)),
+    [foreign, detail, live, isLastTurnLive],
+  );
   const handleForceStop = async () => {
     if (stopping) return;
     setStopReqBusy(true);
@@ -627,8 +638,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 projectId={task.project_id}
                 isLastTurn={idx === detail.turns.length - 1}
                 running={running}
-                taskTerminal={!!task.archived_at || task.status === "stopped" || task.status === "done"}
+                taskTerminal={taskTerminal}
                 stopping={stopping}
+                dockedPersistedItemId={dockedChecklist?.persistedItemId ?? null}
                 onCancel={handleForceStop}
                 kbPrefs={kbPrefs}
                 kbPreviewOverride={idx === detail.turns.length - 1 ? kbPreviewOverride : null}
@@ -686,6 +698,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             onRemoveQuote={(id) => setQuotes((prev) => prev.filter((x) => x.id !== id))}
             onClearQuotes={() => setQuotes([])}
             onJumpQuote={(q) => jumpToMessage(q.turnId, q.itemId)}
+            dockedChecklist={dockedChecklist}
           />
         )}
         {!foreign && selection && (
@@ -1122,6 +1135,7 @@ function TurnView({
   running,
   taskTerminal = false,
   stopping = false,
+  dockedPersistedItemId = null,
   onCancel,
   kbPrefs,
   kbPreviewOverride,
@@ -1147,6 +1161,7 @@ function TurnView({
   running: boolean;
   taskTerminal?: boolean;
   stopping?: boolean;
+  dockedPersistedItemId?: string | null;
   onCancel?: () => void | Promise<void>;
   kbPrefs: TaskKbPrefs;
   kbPreviewOverride: KnowledgeManifest | null;
@@ -1175,6 +1190,12 @@ function TurnView({
     return out;
   }, [items]);
   const isLive = !taskTerminal && (turn.status === "running" || turn.status === "waiting_input" || turn.status === "queued");
+  const liveActiveStep = useMemo(() => {
+    const normalized = normalizePlanPayload(live.plan);
+    if (!normalized) return undefined;
+    const step = summarizeChecklist(normalized, true).activeStep;
+    return step ? (step.activeForm ?? step.title) : undefined;
+  }, [live.plan]);
   const deltas = Object.entries(live.deltas).filter(([, d]) => d.turnId === turn.id);
   const runningItems = Object.values(live.running);
   const dur = turn.ended_at && turn.started_at ? Math.round((turn.ended_at - turn.started_at) / 1000) : null;
@@ -1216,6 +1237,7 @@ function TurnView({
             projectId={projectId}
             isLastTurn={isLastTurn}
             running={running}
+            dockedPersistedItemId={dockedPersistedItemId}
             hasKbNotice={hasKbNotice}
             l2Expanded={l2Expanded}
             kbPrefs={kbPrefs}
@@ -1238,7 +1260,6 @@ function TurnView({
           ))}
         </div>
       )}
-      {isLive && live.plan && <PlanView plan={live.plan.plan} />}
       {isLive &&
         deltas.map(([id, d]) =>
           d.kind === "agent" ? (
@@ -1254,7 +1275,7 @@ function TurnView({
           startedAt={turn.started_at}
           live={live}
           usage={usage}
-          planStep={live.plan?.plan?.find((x: any) => x.status === "inProgress")?.step}
+          planStep={liveActiveStep}
           retryPrompt={turn.prompt}
           stopping={stopping}
           waitingInput={
@@ -1398,20 +1419,6 @@ function ToolItem({ item }: { item: TurnItem }) {
   );
 }
 
-function PlanView({ plan }: { plan: any[] }) {
-  if (!plan?.length) return null;
-  return (
-    <div className="todo">
-      {plan.map((s, i) => (
-        <div key={i} className={"todo-i " + s.status}>
-          <span className="todo-mark">{s.status === "inProgress" ? <span className="spin" /> : <Icon name={s.status === "completed" ? "checkCircle" : "circle"} />}</span>
-          <span>{s.step}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function ItemView({
   item,
   turnId,
@@ -1425,6 +1432,7 @@ function ItemView({
   projectId,
   isLastTurn,
   running,
+  dockedPersistedItemId,
   hasKbNotice,
   l2Expanded,
   kbPrefs,
@@ -1448,6 +1456,7 @@ function ItemView({
   projectId: string | null;
   isLastTurn: boolean;
   running: boolean;
+  dockedPersistedItemId: string | null;
   hasKbNotice: boolean;
   l2Expanded: L2ExpandedItem[];
   kbPrefs: TaskKbPrefs;
@@ -1492,7 +1501,17 @@ function ItemView({
         </div>
       );
     case "todo":
-      if (p.type === "planSnapshot") return <PlanView plan={p.plan ?? []} />;
+      if (p.type === "planSnapshot") {
+        if (dockedPersistedItemId === item.id) return null;
+        return (
+          <TaskChecklist
+            data={p}
+            variant="inline"
+            scopeKey={`${turnId}:${item.id}`}
+            defaultExpanded={isLastTurn}
+          />
+        );
+      }
       return <div className="msg agent" {...agentAnchor}><Markdown inThread text={p.text ?? ""} /></div>;
     case "approval_request":
       return <ApprovalCard payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
@@ -1768,6 +1787,7 @@ function Composer({
   onRemoveQuote,
   onClearQuotes,
   onJumpQuote,
+  dockedChecklist,
 }: {
   taskId: string;
   sessionEngine: string;
@@ -1783,6 +1803,7 @@ function Composer({
   onRemoveQuote?: (id: string) => void;
   onClearQuotes?: () => void;
   onJumpQuote?: (q: QuoteReply) => void;
+  dockedChecklist?: DockedChecklistState | null;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1868,6 +1889,14 @@ function Composer({
   };
   return (
     <div className="cmp-dock" ref={dock}>
+      {dockedChecklist && (
+        <TaskChecklist
+          data={dockedChecklist.data}
+          variant="dock"
+          isLive={dockedChecklist.isLive}
+          scopeKey={dockedChecklist.scopeKey}
+        />
+      )}
       <div className={"cmp glass" + (att.over ? " over" : "")}>
         <ComposerQuoteStrip quotes={quotes} onRemove={(id) => onRemoveQuote?.(id)} onJump={onJumpQuote} />
         <AttachStrip list={att.list} onRemove={att.remove} />

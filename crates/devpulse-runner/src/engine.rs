@@ -486,6 +486,190 @@ struct AcpActiveTurn {
     tool_call_count: u32,
     read_only: bool,
     cancel_requested: bool,
+    plan: Option<Value>,
+}
+
+/// 统一规范化各 Agent（Codex / ACP / Claude Code）上报的计划步骤状态。
+fn normalize_plan_status(raw: &str) -> &'static str {
+    match raw.trim() {
+        "in_progress" | "inProgress" | "running" | "active" => "inProgress",
+        "completed" | "done" => "completed",
+        "skipped" | "cancelled" | "canceled" => "skipped",
+        "failed" | "error" => "failed",
+        _ => "pending",
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct StreamPlanStep {
+    id: String,
+    step: String,
+    active_form: Option<String>,
+    status: &'static str,
+}
+
+/// 跟踪 Stream CLI（如 Claude Code）会话回合中的 `TodoWrite` / `TaskCreate` / `TaskUpdate` / `update_steps` 任务清单，
+/// 统一产出与 Codex / ACP 对齐的 `PlanUpdated` 与 `planSnapshot` 载荷。
+#[derive(Debug, Default)]
+struct StreamPlanTracker {
+    steps: Vec<StreamPlanStep>,
+    next_id: usize,
+}
+
+impl StreamPlanTracker {
+    fn apply_tool(&mut self, name: &str, input: &Value) -> Option<Value> {
+        match name {
+            "TodoWrite" => {
+                let arr = input.get("todos").and_then(Value::as_array)?;
+                let mut next = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let text = item
+                        .get("content")
+                        .or_else(|| item.get("step"))
+                        .or_else(|| item.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| (idx + 1).to_string());
+                    let active_form = item
+                        .get("activeForm")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let status = normalize_plan_status(
+                        item.get("status").and_then(Value::as_str).unwrap_or("pending"),
+                    );
+                    next.push(StreamPlanStep { id, step: text.to_string(), active_form, status });
+                }
+                self.steps = next;
+                self.next_id = self.steps.len();
+                self.snapshot()
+            }
+            "update_steps" => {
+                let arr = input.get("steps").and_then(Value::as_array)?;
+                let mut next = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let text = item
+                        .get("title")
+                        .or_else(|| item.get("step"))
+                        .or_else(|| item.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let status = normalize_plan_status(
+                        item.get("status").and_then(Value::as_str).unwrap_or("pending"),
+                    );
+                    next.push(StreamPlanStep {
+                        id: (idx + 1).to_string(),
+                        step: text.to_string(),
+                        active_form: None,
+                        status,
+                    });
+                }
+                self.steps = next;
+                self.next_id = self.steps.len();
+                self.snapshot()
+            }
+            "TaskCreate" => {
+                let text = input
+                    .get("subject")
+                    .or_else(|| input.get("title"))
+                    .or_else(|| input.get("description"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if text.is_empty() {
+                    return None;
+                }
+                self.next_id += 1;
+                let id = input
+                    .get("taskId")
+                    .or_else(|| input.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.next_id.to_string());
+                let active_form = input
+                    .get("activeForm")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let status = normalize_plan_status(
+                    input.get("status").and_then(Value::as_str).unwrap_or("pending"),
+                );
+                self.steps.push(StreamPlanStep { id, step: text.to_string(), active_form, status });
+                self.snapshot()
+            }
+            "TaskUpdate" => {
+                let task_id = input
+                    .get("taskId")
+                    .or_else(|| input.get("id"))
+                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))?;
+                let pos = self.steps.iter().position(|s| s.id == task_id).or_else(|| {
+                    task_id
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|&i| i < self.steps.len())
+                })?;
+                if input
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("deleted"))
+                {
+                    self.steps.remove(pos);
+                    return Some(self.to_value());
+                }
+                let entry = &mut self.steps[pos];
+                if let Some(st) = input.get("status").and_then(Value::as_str) {
+                    entry.status = normalize_plan_status(st);
+                }
+                if let Some(subj) = input.get("subject").or_else(|| input.get("title")).and_then(Value::as_str)
+                    && !subj.trim().is_empty()
+                {
+                    entry.step = subj.trim().to_string();
+                }
+                if let Some(af) = input.get("activeForm").and_then(Value::as_str) {
+                    let trimmed = af.trim();
+                    entry.active_form = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                self.snapshot()
+            }
+            _ => None,
+        }
+    }
+
+    fn snapshot(&self) -> Option<Value> {
+        (!self.steps.is_empty()).then(|| self.to_value())
+    }
+
+    fn to_value(&self) -> Value {
+        let plan: Vec<Value> = self
+            .steps
+            .iter()
+            .map(|s| {
+                let mut obj = json!({"id": s.id, "step": s.step, "status": s.status});
+                if let Some(ref af) = s.active_form {
+                    obj["activeForm"] = json!(af);
+                }
+                obj
+            })
+            .collect();
+        json!({"plan": plan})
+    }
 }
 
 struct AcpSessionHandle {
@@ -3414,6 +3598,7 @@ impl Engine {
                 tool_call_count: 0,
                 read_only,
                 cancel_requested: false,
+                plan: None,
             });
         }
         lock(&self.rt).active_tasks.insert(task_id.clone());
@@ -3487,6 +3672,17 @@ impl Engine {
                     )
                 {
                     engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                }
+                if let Some(ref plan) = at.plan {
+                    let eid = format!("plan:{}", at.turn_id);
+                    if let Ok(Some(it)) = lock(&engine.store).append_item(
+                        &at.turn_id,
+                        ItemKind::Todo,
+                        Some(&eid),
+                        &json!({"type": "planSnapshot", "plan": plan.get("plan"), "explanation": plan.get("explanation")}),
+                    ) {
+                        engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                    }
                 }
                 let acp_usage = res.as_ref().ok().and_then(|v| {
                     let u = v.get("usage").filter(|x| x.is_object())?;
@@ -4036,25 +4232,48 @@ impl Engine {
                 }
             }
             "plan" => {
-                let turn_id = lock(&h.active_turn).as_ref().map(|a| a.turn_id.clone());
-                if let Some(turn_id) = turn_id
-                    && let Some(entries) = upd.get("entries").and_then(Value::as_array)
-                {
+                if let Some(entries) = upd.get("entries").and_then(Value::as_array) {
                     let plan: Vec<Value> = entries
                         .iter()
-                        .map(|e| {
-                            let st = match e.get("status").and_then(Value::as_str).unwrap_or("pending") {
-                                "in_progress" => "inProgress",
-                                other => other,
-                            };
-                            json!({"step": e.get("content").and_then(Value::as_str).unwrap_or(""), "status": st})
+                        .filter_map(|e| {
+                            let text = e
+                                .get("content")
+                                .or_else(|| e.get("step"))
+                                .or_else(|| e.get("title"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            if text.is_empty() {
+                                return None;
+                            }
+                            let st = normalize_plan_status(
+                                e.get("status").and_then(Value::as_str).unwrap_or("pending"),
+                            );
+                            let mut obj = json!({"step": text, "status": st});
+                            if let Some(af) = e.get("activeForm").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                                obj["activeForm"] = json!(af.trim());
+                            }
+                            Some(obj)
                         })
                         .collect();
-                    self.emit(EngineEvent::PlanUpdated {
-                        task_id: h.task_id.clone(),
-                        turn_id,
-                        plan: json!({"plan": plan}),
-                    });
+                    let mut payload = json!({"plan": plan});
+                    if let Some(exp) = upd.get("explanation").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                        payload["explanation"] = json!(exp.trim());
+                    }
+                    let turn_id = {
+                        let mut guard = lock(&h.active_turn);
+                        guard.as_mut().map(|a| {
+                            a.plan = Some(payload.clone());
+                            a.turn_id.clone()
+                        })
+                    };
+                    if let Some(turn_id) = turn_id {
+                        self.emit(EngineEvent::PlanUpdated {
+                            task_id: h.task_id.clone(),
+                            turn_id,
+                            plan: payload,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -4590,6 +4809,7 @@ impl Engine {
             let mut detected_model = model;
             let recorded_agent_msg = AtomicBool::new(false);
             let mut pending_tools: HashMap<String, (ItemKind, String, String)> = HashMap::new();
+            let plan_tracker = Mutex::new(StreamPlanTracker::default());
             let mut calls: i64 = 0;
             let mut cum_input: i64 = 0;
             let mut cum_cached: i64 = 0;
@@ -4640,6 +4860,13 @@ impl Engine {
                     }
                 }
                 stream_cli::StreamCliEvent::ToolUse { id, name, input } => {
+                    if let Some(plan_val) = lock(&plan_tracker).apply_tool(&name, &input) {
+                        engine.emit(EngineEvent::PlanUpdated {
+                            task_id: task_id.clone(),
+                            turn_id: turn_id.clone(),
+                            plan: plan_val,
+                        });
+                    }
                     let kind = match stream_cli::classify_tool_name(&name) {
                         "command" => ItemKind::Command,
                         "file_change" => ItemKind::FileChange,
@@ -5044,6 +5271,17 @@ impl Engine {
                 )
             {
                 engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+            if let Some(plan) = lock(&plan_tracker).snapshot() {
+                let eid = format!("plan:{turn_id}");
+                if let Ok(Some(it)) = lock(&engine.store).append_item(
+                    &turn_id,
+                    ItemKind::Todo,
+                    Some(&eid),
+                    &json!({"type": "planSnapshot", "plan": plan.get("plan"), "explanation": plan.get("explanation")}),
+                ) {
+                    engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                }
             }
             engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
             if background_sess.is_none() {
@@ -10657,5 +10895,71 @@ for raw in sys.stdin:
         assert!(after.agents.iter().all(|a| a.success_count == 0));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_plan_tracker_normalizes_todowrite_task_tools_and_update_steps() {
+        let mut tracker = StreamPlanTracker::default();
+
+        // 1. Claude TodoWrite
+        let v = tracker
+            .apply_tool(
+                "TodoWrite",
+                &json!({
+                    "todos": [
+                        {"id": "a", "content": "排查根因", "status": "completed"},
+                        {"id": "b", "content": "实现复刻 UI", "activeForm": "正在实现复刻 UI", "status": "in_progress"},
+                        {"id": "c", "content": "补充测试", "status": "pending"},
+                        {"id": "d", "content": "已取消步骤", "status": "cancelled"}
+                    ]
+                }),
+            )
+            .expect("TodoWrite 应产出计划");
+        let plan = v["plan"].as_array().unwrap();
+        assert_eq!(plan.len(), 4);
+        assert_eq!(plan[0]["status"], "completed");
+        assert_eq!(plan[1]["status"], "inProgress");
+        assert_eq!(plan[1]["activeForm"], "正在实现复刻 UI");
+        assert_eq!(plan[2]["status"], "pending");
+        assert_eq!(plan[3]["status"], "skipped");
+
+        // 2. Claude TaskCreate + TaskUpdate（含 deleted）
+        let mut t2 = StreamPlanTracker::default();
+        let c1 = t2
+            .apply_tool("TaskCreate", &json!({"subject": "步骤一", "activeForm": "执行步骤一"}))
+            .unwrap();
+        assert_eq!(c1["plan"].as_array().unwrap().len(), 1);
+        let c2 = t2.apply_tool("TaskCreate", &json!({"subject": "步骤二"})).unwrap();
+        assert_eq!(c2["plan"].as_array().unwrap().len(), 2);
+
+        let u1 = t2
+            .apply_tool("TaskUpdate", &json!({"taskId": "1", "status": "in_progress"}))
+            .unwrap();
+        assert_eq!(u1["plan"][0]["status"], "inProgress");
+
+        let u2 = t2
+            .apply_tool("TaskUpdate", &json!({"taskId": "2", "status": "deleted"}))
+            .unwrap();
+        assert_eq!(u2["plan"].as_array().unwrap().len(), 1);
+
+        // 3. update_steps
+        let u3 = t2
+            .apply_tool(
+                "update_steps",
+                &json!({
+                    "steps": [
+                        {"title": "读规范", "status": "done"},
+                        {"title": "写代码", "status": "in_progress"},
+                        {"title": "跳过项", "status": "skipped"},
+                        {"title": "失败项", "status": "failed"}
+                    ]
+                }),
+            )
+            .unwrap();
+        let p3 = u3["plan"].as_array().unwrap();
+        assert_eq!(p3[0]["status"], "completed");
+        assert_eq!(p3[1]["status"], "inProgress");
+        assert_eq!(p3[2]["status"], "skipped");
+        assert_eq!(p3[3]["status"], "failed");
     }
 }
