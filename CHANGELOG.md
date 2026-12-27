@@ -4,6 +4,11 @@
 
 ## 近期重点版本速览
 
+### [v0.2.111](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.111)（纯桌面端升级）
+- **任务进度清单 UI**：复刻 Hermesh 进度清单体验，当前回合停靠于输入框上方常驻展示进度环、细进度轨、`已完成/总计` 等宽计数与折叠态当前步骤预览，全完成自动折叠为单行，历史回合以可折叠清单卡保留在步骤流中。
+- **全引擎计划同步**：打通 Codex、ACP 与 Claude Code（`TodoWrite` / `TaskCreate` / `TaskUpdate`）实时计划同步与回合末快照落库。
+- **仓库清理**：全仓移除历史旧版封存提及与无效残留文档。
+
 ### [v0.2.110](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.110)（需先升 Hub 再升桌面端）
 - **概览「提交」Tab 优化**：仅统计本人 Git 提交（按仓库生效邮箱与 `.mailmap` 口径），分支筛选带上项目名。
 - **团队中心 Hub 10 倍数据提速**：为胶囊评论、派活与收发人补齐索引，10 倍数据下列表响应降至毫秒级（首次启动自动补建，Schema 仍为 v9）。

@@ -1,5 +1,12 @@
 # 变更记录
 
+## devpulse：任务进度清单 UI 与全引擎计划同步（v0.2.111）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端与本机 Runner 升级）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端 UI 与本机 `devpulse-runner` 计划同步升级，不涉及 `devpulse-hub` 接口或数据库结构变更，旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **1. 任务进度清单 UI（`apps/desktop`）**：新增 `TaskChecklist` 组件与 `taskChecklist` 归并模型，当前回合停靠于输入框上方常驻展示 16×16 矢量进度环、细进度轨、`已完成/总计` 等宽计数与折叠态当前步骤预览（全部完成后自动折叠为单行）；历史回合以可折叠清单卡保留在步骤流中，并补齐单元测试 `tests/task_checklist.test.tsx`。
+- **2. 全引擎计划实时同步（`devpulse-runner`）**：统一支持 Codex、ACP 与 Claude Code（`TodoWrite` / `TaskCreate` / `TaskUpdate`）计划步骤增量解析、实时推送与回合末快照落库，切换任务或重启后可无损回显历史进度清单。
+- **3. 仓库历史清理**：全仓移除历史旧版封存文档与过期标签提及，更新文档与发布流水线配置保持一致。
+
 ## devpulse：提交 Tab 只看本人、分支带项目名，Hub 列表 10 倍数据提速与死代码清理（v0.2.110）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，启动时自动补建索引）
 
 - **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9）**：列表提速与释放残留清理在 Hub 侧，首次启动自动补建索引；只升桌面端时，仅「提交」Tab 的改动生效。
