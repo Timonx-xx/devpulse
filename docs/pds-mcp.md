@@ -12,16 +12,16 @@ covers: ["crates/devpulse-runner/src/pds/mod.rs", "crates/devpulse-runner/src/pd
 
 ## 1. 边界与定位
 
-- **不参与登录鉴权**：单人零中心模式无需登录；团队模式统一走自托管 `devpulse-hub` 鉴权。旧版 `contracts/pds-api.md` 中的 `verify-token`、`verify-credentials`、`verify-subject` 接口在 v2 中完全剥离。
+- **不参与登录鉴权**：单人零中心模式无需登录；团队模式统一走自托管 `devpulse-hub` 鉴权，不包含任何登录或令牌校验接口。
 - **开关默认关闭、按项目隔离**：
   - 总开关 `enabled` 默认 `false`；关闭时对所有项目零影响。
   - 开启后需显式勾选 `enabled_project_ids`（启用项目列表）。
   - 派活时仅对已勾选项目的线程在 `thread/start` / `thread/resume` 注入 `config.mcp_servers.pds` 与只读指引；**未勾选项目与临时会话零探测、零注入**，也不向全局 `codex app-server` 注册 PDS MCP。
 - **只读优先**：探测工具列表（`initialize` + `tools/list`）时依据 MCP `annotations`（`readOnlyHint` / `destructiveHint`）与工具命名自动过滤写/发布/鉴权工具，仅将只读工具放行到 `enabled_tools`。
 
-## 2. 参考只读接口范围（对齐旧版 `contracts/pds-api.md`）
+## 2. 参考只读接口范围
 
-| 能力范围 | 旧版 `contracts/pds-api.md` 只读接口 | 用途与边界 |
+| 能力范围 | 参考只读接口 | 用途与边界 |
 | :--- | :--- | :--- |
 | 项目与运行版本 | `GET /api/v1/internal/projects/runtime-summary` | 查询项目列表及 `test / gray / prod` 部署版本、提交与健康状态 |
 | 项目活跃成员 | `GET /api/v1/internal/projects/{id}/members` | 查询项目活跃个人成员基础标识（`subject_id` / `login_name` / `kind` / `status`），不含凭据 |

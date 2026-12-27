@@ -1,7 +1,7 @@
 name: Release Desktop & Hub
 
 # 触发方式：
-#   1. 推送严格 SemVer 2.0.0 发布标签（推荐纯版本号如 v0.2.76；若附短提交号请加 g 前缀如 v0.2.76-v2-rust.g03623308，避免纯数字前导 0 违反 SemVer 2.0.0），排除历史封存标签 v1-*
+#   1. 推送严格 SemVer 2.0.0 发布标签（推荐纯版本号如 v0.2.76；若附短提交号请加 g 前缀如 v0.2.76-v2-rust.g03623308，避免纯数字前导 0 违反 SemVer 2.0.0）
 #   2. 手动 workflow_dispatch（可指定已有 tag、prerelease 策略与构建目标 all / hub / windows）
 #
 # 必需的 GitHub Repository Secrets（仅构建 Windows 桌面端时需要，由仓库管理员手动填入，
@@ -13,7 +13,6 @@ on:
   push:
     tags:
       - "v*"
-      - "!v1-*"
   workflow_dispatch:
     inputs:
       tag:

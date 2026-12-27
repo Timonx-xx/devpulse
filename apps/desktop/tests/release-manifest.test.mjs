@@ -30,7 +30,7 @@ test("规范化版本号与 GitHub Release 下载链接", () => {
   expect(normalizeVersion("v0.2.76-v2-rust.0")).toBe("0.2.76-v2-rust.0");
   expect(normalizeVersion("v0.2.76-rc.1+build.01")).toBe("0.2.76-rc.1+build.01");
   expect(normalizeVersion("0.3.0")).toBe("0.3.0");
-  expect(() => normalizeVersion("v1-pds-final")).toThrow(/无效版本号/);
+  expect(() => normalizeVersion("legacy-archive")).toThrow(/无效版本号/);
   // SemVer 2.0.0 §9 禁止纯数字预发布段带前导 0（v0.2.75-v2-rust.03623308 回归用例）
   expect(() => normalizeVersion("v0.2.75-v2-rust.03623308")).toThrow(/前导 0.*SemVer 2\.0\.0/);
   expect(() => normalizeVersion("v0.02.75")).toThrow(/无前导零/);

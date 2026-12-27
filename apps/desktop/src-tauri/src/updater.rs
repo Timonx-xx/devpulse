@@ -943,7 +943,7 @@ impl PartialOrd for SemVer {
     }
 }
 
-/// 解析 `v?major.minor.patch(-prerelease)?(+build)?`。忽略 `v1-pds-final` 等非三段式标签。
+/// 解析 `v?major.minor.patch(-prerelease)?(+build)?`。忽略 `legacy-archive` 等非三段式标签。
 pub fn parse_semver(raw: &str) -> Option<SemVer> {
     let s = raw
         .trim()
@@ -2130,8 +2130,8 @@ mod tests {
             Some("0362330"),
             "v0.2.76-v2-rust.g03623308"
         ));
-        // 非三段式 tag（如 v1-pds-final）不应触发误报
-        assert!(!is_newer_release("0.2.0", None, None, "v1-pds-final"));
+        // 非三段式 tag（如 legacy-archive）不应触发误报
+        assert!(!is_newer_release("0.2.0", None, None, "legacy-archive"));
     }
 
     #[test]
@@ -2360,10 +2360,10 @@ mod tests {
         .to_string();
 
         let latest_non_semver = serde_json::json!({
-            "tag_name": "v1-pds-final",
-            "name": "v1 封存",
+            "tag_name": "legacy-archive",
+            "name": "非语义化标签",
             "body": "",
-            "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/v1-pds-final",
+            "html_url": "https://github.com/Timonx-xx/devpulse/releases/tag/legacy-archive",
             "draft": false,
             "prerelease": false,
             "published_at": "2026-12-20T00:00:00Z",

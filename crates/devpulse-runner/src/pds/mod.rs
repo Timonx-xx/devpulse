@@ -5,7 +5,7 @@
 //! - 默认关闭（并非所有人和项目都有 PDS）；开启后仅需配置：PDS 地址、环境变量名、启用项目列表。
 //! - **按项目隔离注入**：仅对已勾选项目在 `thread/start` / `thread/resume` 时通过 `config.mcp_servers.pds`
 //!   与 `developerInstructions` 注入；未启用项目与临时会话完全不注入 MCP，对无 PDS 团队/项目零影响。
-//! - **只读优先**：参考旧版 `contracts/pds-api.md` 只读接口边界（项目运行版本、项目成员、错误日志快照），
+//! - **只读优先**：仅放行只读接口边界（项目运行版本、项目成员、错误日志快照），
 //!   自动按 MCP `annotations` 与工具命名过滤写/发布/鉴权工具，仅将只读工具放行到 `enabled_tools`。
 //! - **环境变量凭据**：统一通过操作系统环境变量提供令牌（默认 `DEVPULSE_PDS_MCP_TOKEN`），绝不落 SQLite，
 //!   不写入磁盘文件，不出现在命令行参数或 JSON-RPC 报文明文中。
@@ -40,7 +40,7 @@ pub struct PdsToolInfo {
     pub reason: String,
 }
 
-/// 参考旧版 `contracts/pds-api.md` 的只读能力映射说明。
+/// PDS 只读能力映射说明。
 #[derive(Debug, Clone, Serialize)]
 pub struct PdsReadonlyRef {
     pub scope: &'static str,
