@@ -1,0 +1,56 @@
+# DevPulse Hub Caddy 自动 HTTPS 反向代理示例（复制到 /etc/caddy/Caddyfile）
+#
+# 前置要求：
+#   1. 将 hub.example.com 的 DNS A/AAAA 记录解析到本服务器公网 IP；
+#   2. 防火墙入站仅需放行 80/tcp（ACME 验证与 HTTP→HTTPS 跳转）与 443/tcp（HTTPS），
+#      7878/tcp 保持仅监听 127.0.0.1，不要对公网开放；
+#   3. 飞书团队机器人采用 Hub 主动出站 WebSocket 长连接（TCP 443 出网），无需额外开放回调端口；
+#   4. 修改后执行：sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
+
+{
+	# 可选：接收 Let's Encrypt / ZeroSSL 证书到期或异常提醒邮件
+	# email ops@example.com
+}
+
+hub.example.com {
+	# 启用静态压缩（SSE 响应本身为 text/event-stream，Caddy 不会缓冲流式事件）
+	encode zstd gzip
+
+	# 放宽请求体上限：共享中心单次上架至少需 8MB，换服务器上传 .dpmig 迁移包或大附件建议 512MB
+	request_body {
+		max_size 512MB
+	}
+
+	# 基础安全响应头
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:7878 {
+		# 关键：关闭缓冲以支持 DevPulse Hub SSE（/api/events）实时推送
+		flush_interval -1
+
+		# 适配大文件附件上传、迁移包导入与长连接
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 600s
+			read_timeout 600s
+			write_timeout 600s
+		}
+
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+	}
+
+	# 访问日志滚动（适配 1 核 2G 轻量机小磁盘，最多保留 5 × 20MB = 100MB）
+	log {
+		output file /var/log/caddy/devpulse-hub.access.log {
+			roll_size 20mb
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format json
+	}
+}

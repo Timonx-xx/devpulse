@@ -1,0 +1,39 @@
+name: 功能建议
+description: 提出新功能想法、体验改进或新增 Agent/集成适配
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 描述你当前在做什么流程，以及哪里不够顺手。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的行为或方案
+      description: 你希望 DevPulse 如何处理这个场景？
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: 涉及范围
+      options:
+        - 个人单机工作台（派活 / 知识库 / Git）
+        - 团队中心 Hub（成员 / 胶囊 / 共享中心 / 备份）
+        - 飞书绑定与群提单
+        - Agent 接入与模型配置
+        - 文档与新手引导
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明或参考截图（选填）
+      description: 请确保截图已脱敏。

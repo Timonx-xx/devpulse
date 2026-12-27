@@ -1,0 +1,639 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { TeamFeishuSection } from "../src/pages/TeamFeishuSection";
+import { api } from "../src/api";
+import { confirmDialog } from "../src/components/Modals";
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(() => Promise.resolve(() => {})),
+}));
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(() => Promise.resolve()),
+}));
+vi.mock("../src/components/Modals", () => ({
+  confirmDialog: vi.fn(() => Promise.resolve(true)),
+}));
+vi.mock("../src/store", () => ({
+  actions: { go: vi.fn() },
+  activeTeamOf: () => null,
+  toast: vi.fn(),
+  toastError: vi.fn(),
+  useStore: () => null,
+}));
+vi.mock("../src/api", () => ({
+  api: {
+    hubState: vi.fn(),
+    hub: vi.fn(),
+    hubFeishuOAuthStart: vi.fn(),
+    hubFeishuOAuthComplete: vi.fn(),
+    hubFeishuOAuthCancel: vi.fn(() => Promise.resolve()),
+  },
+  errText: String,
+  onHubEvent: vi.fn(() => Promise.resolve(() => {})),
+  timeAgo: () => "刚刚",
+}));
+
+vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+let container: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+
+beforeEach(() => {
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  container.remove();
+  vi.clearAllMocks();
+});
+
+const flush = () => act(async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+});
+
+test("普通成员在团队飞书页可见本人绑定入口，支持生成绑定码、发起 OAuth 及解绑", async () => {
+  let bound: any = null;
+  vi.mocked(api.hub).mockImplementation(async (method, path) => {
+    if (method === "GET" && path === "/api/feishu/capabilities") {
+      return {
+        feishu: {
+          mode: "configured",
+          app_id_configured: true,
+          oauth_configured: true,
+          callback_configured: false,
+          signature_enforced: false,
+          callback_path: "/api/feishu/events/callback",
+          ws_enabled: true,
+          brand: "feishu",
+        },
+      };
+    }
+    if (method === "GET" && path === "/api/feishu/bot/status") {
+      return {
+        status: {
+          state: "connected",
+          reason: null,
+          brand: "feishu",
+          bot_open_id: "ou_bot",
+          bot_name: "团队助手",
+          connected_at: 1000,
+          last_event_at: null,
+          events_received: 2,
+          reconnects: 0,
+        },
+        ws_enabled: true,
+        brand: "feishu",
+        dispatches: [],
+      };
+    }
+    if (method === "GET" && path === "/api/feishu/oauth/binding") {
+      return { binding: bound, pending_pair: null };
+    }
+    if (method === "POST" && path === "/api/feishu/binding/pair/start") {
+      return {
+        code: "246810",
+        expires_at: Date.now() + 600_000,
+        command_hint: "绑定 246810",
+        bot_name: "团队助手",
+        bot_connected: true,
+      };
+    }
+    if (method === "DELETE" && path === "/api/feishu/oauth/binding") {
+      bound = null;
+      return { ok: true };
+    }
+    return {};
+  });
+  vi.mocked(api.hubFeishuOAuthStart).mockResolvedValue({
+    space_id: "sp_team",
+    authorize_url: "https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=st_1",
+    redirect_uri: "http://127.0.0.1:17879/feishu/oauth/callback",
+    state: "st_1",
+    expires_at: Date.now() + 180_000,
+    brand: "feishu",
+  });
+  vi.mocked(api.hubFeishuOAuthComplete).mockImplementation(async () => {
+    bound = {
+      user_id: "u_li",
+      open_id: "ou_li_999",
+      union_id: null,
+      tenant_key: null,
+      feishu_name: "李四",
+      avatar_url: null,
+      bound_at: Date.now(),
+      updated_at: Date.now(),
+    };
+    return bound;
+  });
+
+  const memberHub = {
+    space_id: "sp_team",
+    team_id: "t_1",
+    name: "研发组",
+    url: "https://hub.example.com",
+    connected: true,
+    user: { id: "u_li", username: "li", display_name: "李四", role: "member" },
+    require_commit_hook: false,
+  };
+
+  await act(async () => {
+    root.render(<TeamFeishuSection hub={memberHub} spaceId="sp_team" />);
+  });
+  await flush();
+
+  // 1. 普通成员可见本人身份绑定区，初始未绑定
+  expect(container.textContent).toContain("我的飞书账号");
+  expect(container.textContent).toContain("未绑定");
+
+  // 2. 点击生成绑定码 -> 显示「绑定 246810」
+  const pairBtn = [...container.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("生成绑定码"),
+  )!;
+  await act(async () => {
+    pairBtn.click();
+  });
+  await flush();
+  expect(container.textContent).toContain("绑定 246810");
+
+  // 3. OAuth 默认折叠，展开后可发起 OAuth 授权并通过手动提交授权码完成绑定
+  expect([...container.querySelectorAll("button")].find((b) => b.textContent?.includes("授权并绑定"))).toBeUndefined();
+  const toggleOauthBtn = container.querySelector('[data-testid="toggle-member-oauth"]') as HTMLButtonElement;
+  expect(toggleOauthBtn).not.toBeNull();
+  await act(async () => {
+    toggleOauthBtn.click();
+  });
+  await flush();
+
+  const oauthBtn = [...container.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("授权并绑定"),
+  )!;
+  await act(async () => {
+    oauthBtn.click();
+  });
+  await flush();
+  expect(api.hubFeishuOAuthStart).toHaveBeenCalledWith("sp_team");
+
+  const codeInput = container.querySelector<HTMLInputElement>('input[aria-label="飞书 OAuth 回调链接或授权码"]')!;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(codeInput, "http://127.0.0.1:17879/feishu/oauth/callback?code=c1&state=st_1");
+    codeInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const submitBtn = [...container.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("提交授权码"),
+  )!;
+  await act(async () => {
+    submitBtn.click();
+  });
+  await flush();
+
+  // 4. 绑定成功后展示飞书昵称与解绑按钮，隐藏内部标识
+  expect(container.textContent).toContain("李四");
+  expect(container.textContent).not.toContain("ou_li_999");
+  expect(container.textContent).not.toContain("open_id");
+
+  // 5. 点击解绑 -> 调用 DELETE /api/feishu/oauth/binding 并恢复未绑定
+  const unbindBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "解绑")!;
+  await act(async () => {
+    unbindBtn.click();
+  });
+  await flush();
+  expect(confirmDialog).toHaveBeenCalled();
+  expect(api.hub).toHaveBeenCalledWith("DELETE", "/api/feishu/oauth/binding", undefined, "sp_team");
+  expect(container.textContent).toContain("未绑定");
+});
+
+test("团队已绑定应用后不常驻扫码创建，展示已绑定应用卡；管理员可改显示名、同步回调状态，替换需危险二次确认", async () => {
+  let cfgState: any = {
+    app_id: "cli_a1b2c3d4e5f6",
+    has_app_secret: true,
+    has_verification_token: false,
+    has_encrypt_key: false,
+    storage_backend: "sqlite_encrypted_0600",
+    callback_path: "/api/feishu/events/callback",
+    updated_at: 1000,
+    updated_by: "u_admin",
+    updated_by_name: "管理员",
+    ws_enabled: true,
+    brand: "feishu",
+    app_display_name: "研发助手",
+    oauth_redirect_confirmed: false,
+    scope_confirmed: false,
+  };
+  let capState: any = {
+    mode: "configured",
+    app_id_configured: true,
+    oauth_configured: true,
+    callback_configured: false,
+    signature_enforced: false,
+    callback_path: "/api/feishu/events/callback",
+    ws_enabled: true,
+    brand: "feishu",
+    app_id_tail: "d4e5f6",
+    app_display_name: "研发助手",
+    oauth_redirect_confirmed: false,
+    scope_confirmed: false,
+  };
+
+  vi.mocked(api.hub).mockImplementation(async (method, path, body: any) => {
+    if (method === "GET" && path === "/api/feishu/config") {
+      return { config: cfgState, capabilities: capState };
+    }
+    if (method === "PUT" && path === "/api/feishu/config") {
+      cfgState = { ...cfgState, ...body };
+      capState = {
+        ...capState,
+        app_display_name: cfgState.app_display_name,
+        oauth_redirect_confirmed: !!cfgState.oauth_redirect_confirmed,
+        scope_confirmed: !!cfgState.scope_confirmed,
+      };
+      return { ok: true, config: cfgState, capabilities: capState };
+    }
+    if (method === "GET" && path === "/api/feishu/bot/status") {
+      return { status: { state: "connected", bot_name: "研发助手", brand: "feishu" }, ws_enabled: true, brand: "feishu", dispatches: [] };
+    }
+    if (method === "GET" && path === "/api/feishu/oauth/binding") {
+      return { binding: null, pending_pair: null, capabilities: capState };
+    }
+    return {};
+  });
+
+  const adminHub = {
+    space_id: "sp_team",
+    team_id: "t_1",
+    name: "研发组",
+    url: "https://hub.example.com",
+    connected: true,
+    user: { id: "u_admin", username: "admin", display_name: "管理员", role: "admin" },
+    require_commit_hook: false,
+  };
+
+  await act(async () => {
+    root.render(<TeamFeishuSection hub={adminHub} spaceId="sp_team" />);
+  });
+  await flush();
+
+  // 1. 已绑定时展示已绑定应用卡，不再常驻「扫码创建并绑定」
+  expect(container.querySelector('[data-testid="team-feishu-bound-card"]')).not.toBeNull();
+  expect(container.textContent).toContain("AppID 尾号 …d4e5f6");
+  expect(container.textContent).toContain("清单 0 / 2");
+  expect(container.textContent).not.toContain("扫码创建并绑定");
+  // 未确认回调时成员侧给出 20029 降级提示并默认推荐绑定码
+  expect(container.textContent).toContain("通过机器人绑定码（推荐 · 零配置）");
+  expect(container.textContent).toContain("需管理员先配重定向 URL");
+
+  // 2. 管理员点击「我已配置重定向 URL」同步 Hub 后，OAuth 状态变为可用
+  const confirmOauthBtn = [...container.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("我已配置重定向 URL"),
+  )!;
+  await act(async () => {
+    confirmOauthBtn.click();
+  });
+  await flush();
+  expect(api.hub).toHaveBeenCalledWith(
+    "PUT",
+    "/api/feishu/config",
+    { oauth_redirect_confirmed: true },
+    "sp_team",
+  );
+  expect(container.textContent).toContain("OAuth 可用");
+  expect(container.textContent).toContain("清单 1 / 2");
+
+  // 3. 管理员点击修改显示名，提示不修改飞书侧应用名
+  const renameBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "修改显示名")!;
+  await act(async () => {
+    renameBtn.click();
+  });
+  expect(container.textContent).toContain("不会修改飞书开放平台侧的应用名");
+
+  // 4. 替换应用收进危险区并需二次确认
+  const dangerToggle = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("展开危险操作"))!;
+  await act(async () => {
+    dangerToggle.click();
+  });
+  const replaceBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("替换团队飞书应用"))!;
+  await act(async () => {
+    replaceBtn.click();
+  });
+  await flush();
+  expect(confirmDialog).toHaveBeenCalledWith(
+    expect.stringContaining("替换团队飞书应用"),
+    expect.anything(),
+    expect.objectContaining({ danger: true }),
+  );
+  expect(container.textContent).toContain("扫码创建替换应用");
+});
+
+test("飞书 OAuth 授权失败清晰区分 20029、可用范围仅创建者与网络异常", async () => {
+  const { classifyFeishuOAuthError } = await import("../src/pages/TeamFeishuSection");
+  const e20029 = classifyFeishuOAuthError("error 20029: redirect_uri not configured");
+  expect(e20029.kind).toBe("redirect_20029");
+  expect(e20029.detail).toContain("http://127.0.0.1:17879/feishu/oauth/callback");
+
+  const eScope = classifyFeishuOAuthError("access_denied: user not in app availability scope");
+  expect(eScope.kind).toBe("scope");
+  expect(eScope.detail).toContain("可用范围");
+
+  const eNet = classifyFeishuOAuthError("connection timed out");
+  expect(eNet.kind).toBe("network");
+  expect(eNet.title).toContain("网络异常");
+});
+
+test("团队飞书机器人重连全过程展示连接阶段、已连接时间与失败人话原因/错误码/重试倒计时，与未启动语义分离", async () => {
+  vi.useFakeTimers();
+  try {
+    const now = new Date("2026-12-26T13:10:00+08:00").getTime();
+    vi.setSystemTime(now);
+
+    let statusPhase = 0;
+    const phases: any[] = [
+      // 初始未启动
+      {
+        state: "disconnected",
+        stage: null,
+        reason: null,
+        brand: "feishu",
+        bot_open_id: null,
+        bot_name: null,
+        connected_at: null,
+        last_attempt_at: null,
+        last_error: null,
+        last_error_code: null,
+        next_retry_at: null,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 0,
+      },
+      // 点击重连后立即返回 connecting + fetch_token
+      {
+        state: "connecting",
+        stage: "fetch_token",
+        reason: null,
+        brand: "feishu",
+        bot_open_id: null,
+        bot_name: null,
+        connected_at: null,
+        last_attempt_at: now,
+        last_error: null,
+        last_error_code: null,
+        next_retry_at: null,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 0,
+      },
+      // 轮询推进：建长连接
+      {
+        state: "connecting",
+        stage: "dial_ws",
+        reason: null,
+        brand: "feishu",
+        bot_open_id: null,
+        bot_name: null,
+        connected_at: null,
+        last_attempt_at: now,
+        last_error: null,
+        last_error_code: null,
+        next_retry_at: null,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 0,
+      },
+      // 轮询推进：连接失败（带人话原因、错误码、最近尝试时间、自动重试倒计时）
+      {
+        state: "failed",
+        stage: null,
+        reason: "连接飞书服务器超时，请检查 Hub 服务器出网、防火墙或代理设置",
+        brand: "feishu",
+        bot_open_id: null,
+        bot_name: null,
+        connected_at: null,
+        last_attempt_at: now,
+        last_error: "连接飞书服务器超时，请检查 Hub 服务器出网、防火墙或代理设置",
+        last_error_code: "TIMEOUT",
+        next_retry_at: now + 15_000,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 1,
+      },
+      // 自动重试后连接成功（显示已连接时间）
+      {
+        state: "connected",
+        stage: null,
+        reason: null,
+        brand: "feishu",
+        bot_open_id: "ou_bot_ok",
+        bot_name: "团队派活助手",
+        connected_at: now + 5_000,
+        last_attempt_at: now + 4_000,
+        last_error: null,
+        last_error_code: null,
+        next_retry_at: null,
+        last_event_at: null,
+        events_received: 0,
+        reconnects: 1,
+      },
+    ];
+
+    vi.mocked(api.hub).mockImplementation(async (method, path) => {
+      if (method === "GET" && path === "/api/feishu/config") {
+        return {
+          config: {
+            mode: "configured",
+            app_id: "cli_a1b2c3d4e5",
+            app_display_name: "团队派活助手",
+            has_app_secret: true,
+            has_verification_token: false,
+            has_encrypt_key: false,
+            ws_enabled: true,
+            brand: "feishu",
+            oauth_redirect_confirmed: true,
+            scope_confirmed: true,
+            callback_path: "/api/feishu/events/callback",
+            updated_at: now,
+            updated_by: "u_admin",
+          },
+          capabilities: {
+            mode: "configured",
+            app_id_configured: true,
+            oauth_configured: true,
+            callback_configured: false,
+            signature_enforced: false,
+            callback_path: "/api/feishu/events/callback",
+            ws_enabled: true,
+            brand: "feishu",
+            app_display_name: "团队派活助手",
+            oauth_redirect_confirmed: true,
+            scope_confirmed: true,
+          },
+        };
+      }
+      if (method === "GET" && path === "/api/feishu/oauth/binding") {
+        return { binding: null, pending_pair: null };
+      }
+      if (method === "POST" && path === "/api/feishu/bot/reconnect") {
+        statusPhase = 1;
+        return { ok: true, status: phases[1] };
+      }
+      if (method === "GET" && path === "/api/feishu/bot/status") {
+        if (statusPhase >= 1 && statusPhase < phases.length - 1) {
+          statusPhase += 1;
+        }
+        return { status: phases[statusPhase], ws_enabled: true, brand: "feishu", dispatches: [] };
+      }
+      return {};
+    });
+
+    const adminHub = {
+      space_id: "sp_team",
+      team_id: "t_1",
+      name: "研发组",
+      url: "https://hub.example.com",
+      connected: true,
+      user: { id: "u_admin", username: "admin", display_name: "管理员", role: "admin" },
+      require_commit_hook: false,
+    };
+
+    await act(async () => {
+      root.render(<TeamFeishuSection hub={adminHub} spaceId="sp_team" />);
+    });
+    await flush();
+    expect(container.textContent).toContain("未启动");
+
+    // 点击「重连」-> 立刻展示「连接中（取令牌）」与三阶段进度，绝不再显示「未启动」
+    const reconnectBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("重连"),
+    )!;
+    await act(async () => {
+      reconnectBtn.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("连接中（取令牌）");
+    expect(container.textContent).toContain("建长连接");
+    expect(container.textContent).toContain("等首帧");
+    expect(container.textContent).not.toContain("未启动");
+
+    // 轮询推进到 dial_ws
+    await act(async () => {
+      vi.advanceTimersByTime(850);
+    });
+    await flush();
+    expect(container.textContent).toContain("连接中（建长连接）");
+
+    // 轮询推进到 failed -> 展示连接失败、人话原因、错误码与自动重试倒计时
+    await act(async () => {
+      vi.advanceTimersByTime(850);
+    });
+    await flush();
+    expect(container.textContent).toContain("连接失败");
+    expect(container.textContent).toContain("连接飞书服务器超时");
+    expect(container.textContent).toContain("错误码：TIMEOUT");
+    expect(container.textContent).toContain("秒后自动重试");
+    expect(container.textContent).not.toContain("未启动");
+
+    // 自动重试成功 -> 展示已连接与连接时间
+    await act(async () => {
+      vi.advanceTimersByTime(3100);
+    });
+    await flush();
+    expect(container.textContent).toContain("已连接");
+    expect(container.textContent).toContain("已连接于");
+    expect(container.textContent).not.toContain("错误码：TIMEOUT");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("成员飞书账号实名与团队名不一致且撞名其他成员时展示疑似绑错告警横幅", async () => {
+  vi.mocked(api.hub).mockImplementation(async (method, path) => {
+    if (method === "GET" && path === "/api/feishu/capabilities") {
+      return {
+        feishu: {
+          mode: "configured",
+          app_id_configured: true,
+          oauth_configured: true,
+          callback_configured: false,
+          signature_enforced: false,
+          callback_path: "/api/feishu/events/callback",
+          ws_enabled: true,
+          brand: "feishu",
+        },
+      };
+    }
+    if (method === "GET" && path === "/api/feishu/bot/status") {
+      return {
+        status: {
+          state: "connected",
+          reason: null,
+          brand: "feishu",
+          bot_open_id: "ou_bot",
+          bot_name: "DevPulse助手",
+          connected_at: 1000,
+          last_event_at: null,
+          events_received: 1,
+          reconnects: 0,
+        },
+        ws_enabled: true,
+        brand: "feishu",
+        dispatches: [],
+      };
+    }
+    if (method === "GET" && path === "/api/feishu/oauth/binding") {
+      return {
+        binding: {
+          user_id: "member_b",
+          open_id: "ou_demo_mock_00000000000000000097",
+          union_id: null,
+          tenant_key: null,
+          feishu_name: "成员甲",
+          avatar_url: null,
+          bound_at: Date.now() - 60_000,
+          updated_at: Date.now() - 60_000,
+        },
+        identity: {
+          real_feishu_name: "成员甲",
+          open_id_tail: "0097",
+          name_mismatch: true,
+          collision_with: "成员甲",
+        },
+        pending_pair: null,
+        capabilities: {
+          mode: "configured",
+          app_id_configured: true,
+          oauth_configured: true,
+          callback_configured: false,
+          signature_enforced: false,
+          callback_path: "/api/feishu/events/callback",
+          ws_enabled: true,
+          brand: "feishu",
+        },
+      };
+    }
+    return {};
+  });
+
+  const memberHub = {
+    space_id: "sp_team",
+    team_id: "t_1",
+    name: "示例研发组",
+    url: "https://hub.example.com",
+    connected: true,
+    user: { id: "member_b", username: "member_b", display_name: "成员乙", role: "member" },
+    require_commit_hook: false,
+  };
+
+  await act(async () => {
+    root.render(<TeamFeishuSection hub={memberHub} spaceId="sp_team" />);
+  });
+  await flush();
+  const text = container.textContent ?? "";
+  expect(text).toContain("成员甲");
+  expect(text).toContain("尾号 …0097");
+  expect(text).toContain("疑似绑错");
+  expect(text).toContain("与你的团队显示名「成员乙」不一致，且与团队成员「成员甲」同名");
+});

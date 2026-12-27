@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+  <title>Aider</title>
+  <rect x="6" y="4" width="10" height="2.4" rx="1.2"/>
+  <rect x="15" y="6.8" width="2.6" height="2.4" rx="1.2"/>
+  <rect x="6" y="10.2" width="11.6" height="2.4" rx="1.2"/>
+  <rect x="4.4" y="13.4" width="2.6" height="3.2" rx="1.2"/>
+  <rect x="15" y="13.4" width="2.6" height="3.2" rx="1.2"/>
+  <rect x="6" y="17.2" width="12.6" height="2.4" rx="1.2"/>
+</svg>

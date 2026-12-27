@@ -1,0 +1,36 @@
+{
+  "name": "devpulse-desktop",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "test": "tsc -p tests && vitest run",
+    "build": "tsc -b && vite build",
+    "tauri": "tauri",
+    "release:win": "node scripts/release-build.mjs --target win",
+    "release:mac": "node scripts/release-build.mjs --target mac",
+    "release:manifest": "node scripts/generate-latest-json.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2",
+    "@tauri-apps/plugin-notification": "^2",
+    "@tauri-apps/plugin-opener": "^2",
+    "dompurify": "^3.5.2",
+    "highlight.js": "11.11.1",
+    "marked": "^18.4.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^6.4.0",
+    "happy-dom": "21.0.4",
+    "typescript": "^6",
+    "vite": "^8.4.5",
+    "vitest": "5.1.2"
+  }
+}

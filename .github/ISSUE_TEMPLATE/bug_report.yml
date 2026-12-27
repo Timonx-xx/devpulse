@@ -1,0 +1,60 @@
+name: Bug 反馈
+description: 反馈安装卡住、派活异常、飞书同步或团队 Hub 故障
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！建议先查看 [新手图文入门手册](https://timonx-xx.github.io/devpulse/#sec-faq) 的常见问题。
+        **提示**：可使用应用内「反馈与诊断 → 一键复制诊断信息」（已自动脱敏，不含源码、对话与密钥）直接贴在下方。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题现象
+      description: 简述你遇到了什么问题，以及预期应该发生什么。
+      placeholder: 例如：在飞书群点击「认领并分析」后，卡片状态没有更新。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 照着能稳定复现的操作顺序。
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 看到报错 ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: DevPulse 版本（桌面端 / Hub）
+      description: 如连接了团队中心，请同时写明 Hub 版本。
+      placeholder: 例如：桌面 v0.2.110 / Hub v0.2.110
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (Hub / 桌面)
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断信息 / 报错日志（选填）
+      description: 请勿粘贴真实 Token、App Secret、内网地址或业务敏感代码。
+      render: markdown
