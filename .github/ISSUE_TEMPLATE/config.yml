@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 新手图文入门手册
+    url: https://timonx-xx.github.io/devpulse/
+    about: 零门槛图文教程：安装向导、Agent 连接、胶囊协作、飞书提单与常见问题
+  - name: 私密报告安全漏洞
+    url: https://github.com/Timonx-xx/devpulse/security/advisories/new
+    about: 发现安全隐患请走私密报告通道，勿在公开 Issue 披露

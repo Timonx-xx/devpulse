@@ -1,0 +1,28 @@
+# Changelog / 变更记录
+
+> 完整逐版技术变更明细维护在 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**，预编译安装包与 Hub 产物见 **[GitHub Releases](https://github.com/Timonx-xx/devpulse/releases)**。
+
+## 近期重点版本速览
+
+### [v0.2.110](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.110)（需先升 Hub 再升桌面端）
+- **概览「提交」Tab 优化**：仅统计本人 Git 提交（按仓库生效邮箱与 `.mailmap` 口径），分支筛选带上项目名。
+- **团队中心 Hub 10 倍数据提速**：为胶囊评论、派活与收发人补齐索引，10 倍数据下列表响应降至毫秒级（首次启动自动补建，Schema 仍为 v9）。
+- **释放回池与清理**：清掉群提单指定处理人残留元数据；删除 13 个无人调用的旧桌面命令与死代码。
+
+### [v0.2.109](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.109)（需先升 Hub 再升桌面端）
+- **审计日志按动作筛选**：支持按协作胶囊、越权被拒、成员等分组筛选，翻页保留条件。
+- **飞书负责人回写回读核对**：写入多维表人员列后用同一飞书应用回读 `open_id` 校验一致才报成功。
+- **自动化验证补强**：覆盖群提单 60 秒全文去重、六种飞书卡片被拒审计与自助解绑审计。
+
+### [v0.2.108](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.108)（需先升 Hub 再升桌面端）
+- 补齐卡片与桌面被拒操作审计、修复换人连续释放误写回、60 秒提单去重升级为比对全文、统一全局搜索「分支已合并」口径。
+
+### [v0.2.107](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.107)（纯桌面端升级）
+- 概览页新增本机只读 Git「提交」Tab，支持按今天 / 7 天 / 30 天、项目与多分支筛选。
+
+### [v0.2.104](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.104)（纯桌面端升级）
+- 新增顶栏铃铛「通知中心」（按时间分组、展示 Agent 头像、状态与 `+/-` 代码行数）及失焦系统横幅摘要。
+
+---
+
+查看更早版本的全部变更与回滚说明，请直接阅读 [docs/CHANGELOG.md](docs/CHANGELOG.md)。

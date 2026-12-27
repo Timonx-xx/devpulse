@@ -1,0 +1,42 @@
+[package]
+name = "devpulse-desktop"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "DevPulse 研发工作台"
+
+[lib]
+name = "devpulse_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+semver = "1"
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+keyring = { version = "3.6.3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
+devpulse-core = { path = "../../../crates/devpulse-core" }
+devpulse-feishu = { path = "../../../crates/devpulse-feishu" }
+devpulse-runner = { path = "../../../crates/devpulse-runner" }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+# 界面就绪前的启动失败提示（与 tauri-plugin-dialog 共用同一版本）
+rfd = { version = "0.18", default-features = false }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+url = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_UI_Shell"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util"] }

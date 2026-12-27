@@ -1,0 +1,71 @@
+# DevPulse Hub systemd 服务单元模板（轻量服务器免 Docker 原生部署）
+#
+# 安装示例：
+#   sudo install -m 644 deploy/hub/native/devpulse-hub.service /etc/systemd/system/devpulse-hub.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now devpulse-hub
+#   sudo journalctl -u devpulse-hub -f
+#
+# 适用规格：1 核 2G 及以上 Linux 服务器（静态 musl 二进制，无 glibc/Docker 依赖）。
+
+[Unit]
+Description=DevPulse Team Hub (Self-hosted SQLite team server)
+Documentation=https://github.com/Timonx-xx/devpulse/blob/main/docs/hub-deploy.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=devpulse
+Group=devpulse
+
+# 数据目录：保存 hub.db（WAL）、.hub-secret.key（0600）、attachments/ 与升级前自动备份。
+# 配合 systemd 自动创建并维持属主与 0750 权限（也可手动创建并 chown devpulse:devpulse）。
+WorkingDirectory=/var/lib/devpulse-hub
+StateDirectory=devpulse-hub
+StateDirectoryMode=0750
+UMask=0027
+
+# 默认环境变量（可在 /etc/devpulse-hub/hub.env 中覆盖，前缀 "-" 表示文件不存在时不报错）
+Environment=DEVPULSE_HUB_LISTEN=127.0.0.1:7878
+Environment=DEVPULSE_HUB_DATA=/var/lib/devpulse-hub
+Environment=TZ=Asia/Shanghai
+EnvironmentFile=-/etc/devpulse-hub/hub.env
+
+ExecStart=/usr/local/bin/devpulse-hub
+
+# 优雅停机与自启拉起：DevPulse Hub 捕获 SIGTERM 后平滑收尾 HTTP 连接并断开飞书长连接
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+
+# 日志统一写入 systemd journal（建议在 /etc/systemd/journald.conf 配置 SystemMaxUse=200M 防占满小盘）
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=devpulse-hub
+
+# 资源限制（按 1 核 2G 轻量服务器默认收敛；团队人数或附件量增大后可按需放宽）
+MemoryHigh=512M
+MemoryMax=1G
+CPUQuota=90%
+TasksMax=256
+LimitNOFILE=65536
+
+# 进程安全加固（仅允许读写数据目录，保留出站 443 联网以支持飞书 WebSocket 长连接）
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/devpulse-hub
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

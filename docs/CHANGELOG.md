@@ -1,0 +1,608 @@
+# 变更记录
+
+## devpulse：提交 Tab 只看本人、分支带项目名，Hub 列表 10 倍数据提速与死代码清理（v0.2.110）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，启动时自动补建索引）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9）**：列表提速与释放残留清理在 Hub 侧，首次启动自动补建索引；只升桌面端时，仅「提交」Tab 的改动生效。
+- **1. 「提交」Tab 只统计本人提交（`devpulse-runner` / `apps/desktop`）**：按各仓库实际生效的 Git 提交身份认定，邮箱一致即本人，忽略大小写并遵循 `.mailmap`；没配 `user.email` 时邮箱由主机名拼出、会变，此时同名也算。次数、图表、项目与分支计数同口径；他人提交不再占用单仓 1500 条上限。仓库未设置 Git 身份时明确提示。
+- **2. 分支筛选带项目名**：选项与已选状态显示为「项目 / 分支」，不同项目的同名分支（如 `main`）分开筛选与计数。
+- **3. Hub 列表提速（`devpulse-hub`）**：胶囊评论、派活与收发人补建索引；此前每行都全表扫描，数据放大 10 倍后「我的动态」单请求超过 7 秒，且会阻塞其他人的请求。
+- **4. 释放回池**：群提单指定处理人的姓名与账号不再残留在胶囊元数据里。
+- **5. 删除无人调用的代码**：13 个桌面命令（旧 PDS / Grafana 单独配置入口，已由连接器取代；以及 codex 模型与额度、知识库匹配预览等）、相关前端接口与类型、无引用的 Rust 函数与样式。灾备方案 R2 预留的副本与钥匙串代码保留。
+
+## devpulse：审计日志按动作筛选、负责人回写回读核对、去重与被拒审计自动化验证（v0.2.109）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：回读核对在 Hub 侧；只升桌面端时，仅审计筛选生效，且要求 Hub 不低于 v0.2.108。
+- **1. 审计日志筛选（`apps/desktop`）**：弹窗新增动作下拉，按类别分组，由 Hub 筛选，翻页保留条件。无匹配记录、加载失败（可重试）与 Hub 版本过旧分别提示。
+- **2. 负责人回写核对（`devpulse-hub`）**：认领与释放写入飞书人员列后，用同一飞书应用回读该记录，open_id 完全一致才报成功。不一致时报错并给出写入与实际账号的尾号，转待处理，不自动重写；此前飞书接口返回成功就直接报 ok。`last_writeback` 新增 `assignee_readback_open_id`。
+- **3. 核对账号须用同一飞书应用**：open_id 按应用隔离，同一个人在 DevPulse 应用与 `lark-cli` 中的 open_id 不同。核对回写请看 `assignee_readback_open_id`，不要拿其他应用读到的 open_id 比较。
+- **4. 自动化验证**：真实 Hub 进程用例新增群提单 60 秒全文去重、六种卡片被拒动作审计、自助解绑审计、回写与回读不一致。
+
+## devpulse：遗留验收项闭环——卡片权限审计、换人释放、长需求去重、迁移向导与搜索误标（v0.2.108）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：释放回写、去重与审计都在 Hub 侧；只升桌面端时，仅搜索与迁移向导的修复生效。
+- **1. 卡片权限与审计（`devpulse-hub`）**：飞书卡片上被拒的认领、接手、启动分析、释放、确认执行，以及桌面端被拒的认领，现在都写审计（此前只有取消被拒会记）；卡片释放成功记录操作人身份。`GET /api/audit` 支持 `action` 过滤（此前参数被忽略）。桌面端补齐全部审计动作的中文描述，并有测试防止再漏。
+- **2. 释放回池**：释放后清掉胶囊里前认领人的负责人与状态，卡片正文不再残留；修复「甲认领并释放、乙随后认领并释放」会把甲当成原负责人写回飞书表的问题。认领前原表已有的负责人仍会恢复。
+- **3. 提单去重**：60 秒去重改为比对全文。此前只比前 72 字，开头相同、后文不同的两条需求会被误并并丢掉后一条。
+- **4. 迁移向导（C2）**：封存、切换与成员通知只使用实际导入成功的地址；导出后的状态刷新不再清空已完成的探测。
+- **5. 全局搜索**：「分支已合并」改与侧栏同一口径，零提交或有未提交改动的分支不再误标。
+- **6. 认领写回：昵称缺失不再误报绑错**：飞书不返回成员昵称时，Hub 自拼的「飞书用户(ou_…)」曾被当成真实姓名，写对了账号也提示「实名不一致」。现在单独标记为昵称缺失，胶囊详情说明原表可能显示「飞书个人用户」；历史误标在下次同步时自动清除。人员列显示什么名字由飞书决定；要在表里看到姓名，可把负责人映射到文本列。
+- **7. 解绑审计**：本人自助解绑飞书也写入审计（此前只有管理员代解绑会记）。
+- **8. 回归验证**：新增真实 Hub 进程用例 `e2e_open_items`（三身份点卡、连续换人释放、云文档独立评论闭环、未绑定提单与迭代分组、昵称缺失认领写回），并收紧 `fault_4` / `fault_7`。
+
+## devpulse：概览用量旁新增本地 Git「提交」Tab 与多分支筛选（v0.2.107）（Hub 同步：无需升级 Hub，纯桌面端与本机 Runner 升级，Schema 仍为 v9）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端概览页与本机只读 Git 统计功能升级，所有提交记录仅在本机离线读取与展示，不写入数据库、不进入 `change_log` 同步、绝不上传至团队中心；旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **1. 概览页「用量」旁新增「提交」Tab（`apps/desktop`）**：
+  - **风格统一与共享组件（`overview/shared.tsx` / `Usage.tsx` / `Commits.tsx`）**：在 `OverviewPage` 顶部分段切换栏新增「提交」页签（`实时 | 用量 | 提交 | 额度`），抽取与「用量」共用的筛选菜单、指标卡、图例与堆叠柱图组件，保持深浅双主题层级、描边、焦点环与无硬编码令牌完全一致。
+  - **提交次数趋势与多维筛选**：支持按 **今天 / 7 天 / 30 天**、**项目**、**分支**（常规分支与 `devpulse/`/`hermesh/` 等会话分支分组展示）筛选及 **不分组 / 项目** 柱图堆叠与手动刷新；指标卡展示总提交次数、周期环比、涉及项目数、涉及分支数与活跃天数/时段。
+  - **commit 标题与多分支标注/筛选**：提交列表按日分组呈现完整 commit 标题、可一键复制的短提交号、所属项目与作者；每条提交标注其所属全部分支（2 个分支并列展示并标注「多分支」，3 个及以上默认展示前 2 个并支持 `+N 分支` 行内展开/收起，点击任意分支或项目标签可直接联动筛选）。
+- **2. 本机只读 Git 提交与拓扑多分支归属引擎（`devpulse-runner` / `apps/desktop/src-tauri`）**：
+  - 新增 `git::local_commits_since`，每仓库仅调用 2 条离线只读命令（`for-each-ref` + `log --topo-order --branches`），基于拓扑序位图传播高效计算每条提交所属全部本地分支（按当前/主干/常规/会话分支排序，同仓按 SHA 去重，兼容空仓库与游离 HEAD）；
+  - 新增 Tauri 命令 `local_git_commits`，按当前空间扫描已绑定本机目录的项目（按真实仓库根路径去重、自动跳过未绑仓库或失效目录），严格只读不联网、不上报团队。
+- **3. 回归验证**：
+  - 新增 `devpulse-runner::git::tests::local_commits_since_tracks_multi_branch_and_time_window` 回归单测与前端 `apps/desktop/tests/overview_commits.test.tsx`（覆盖 Tab 位置、不触发团队接口、多分支展开/收起、今天/7天/30天与项目/分支筛选及空态）；
+  - 全量通过前端 Vitest（含 `design_system_gate`、`filter_chip_style`、`palette_contrast`、`icon_containers`）与 `tsc -b && vite build`、远端构建机 `cargo clippy` / `cargo test` 及 `src-tauri` 编译检查，并完成深浅双主题截图验收。
+
+## devpulse：修复飞书成员实名伪造与串绑隐身（Hub 负责人与飞书表实显不一致），补齐写回列回显、实名自愈与管理员解绑（v0.2.106）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：本次修复覆盖 `devpulse-feishu`、`devpulse-hub` 飞书成员实名核验/自愈、多维表回写响应核对、管理员解绑接口与桌面端胶囊/通讯录/飞书页告警提示；**团队部署必须先升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），再升级桌面端**。数据库 Schema 仍为 v9，无破坏性改库迁移；升级 Hub 后下一次自动/手动同步或认领回写即会自动将历史被占位名/Hub 名覆盖的 `feishu_member_bindings.feishu_name` 自愈为飞书真实账号名并显性提示串绑。
+- **1. 根因定位与飞书成员身份绑定防伪造/防串绑修复（`devpulse-hub::feishu` / `feishu_bot`）**：
+  - **杜绝以 Hub `display_name` 伪造 `feishu_name`**：修复 `qr_register_poll`、`upsert_member_binding_in_tx`、`oauth_callback`、`handle_bind_code`、`get_binding` 与 `/api/contacts` 在飞书未返回真实昵称或返回占位名「飞书个人用户」时将 Hub `users.display_name` 写入或冒充为 `feishu_name` 的缺陷——此前当他人代扫建应用或错绑另一飞书账号时（例如某团队中 Hub 成员「成员乙」误绑了实名为「成员甲」的 `open_id`），库内 `feishu_name` 被写成「成员乙」，导致桌面与 Hub 误判一致，而飞书多维表人员列按真实 `open_id` 渲染为「成员甲」。
+  - **扫码建应用撞名防错绑（`qr_register_poll`）**：扫码建应用返回 `owner_open_id` 后先尝试通过新应用凭据解析扫码人真实飞书名；若实名与当前登录管理员不同且与同团队另一活跃成员同名，自动跳过绑定个人身份并在返回 `auto_bind_skipped_reason` 中提示各自绑定本人飞书。
+  - **绑定码确认卡撞名告警与管理员自助解绑**：`handle_bind_code` 在实名与目标成员不同或撞名同团队另一成员时发出橙色提醒卡片；新增管理员接口 `DELETE /api/members/{id}/feishu-binding`（遵循超级管理员/角色层级护栏并写入 `member.feishu_unbind` 审计日志），支持在通讯录直接解绑错绑账号。
+- **2. 多维表写回列优先级、回显核对与飞书实名双向自愈（`devpulse-feishu` / `devpulse-hub::feishu_sync`）**：
+  - **写回列优先级与元数据留痕**：`BitableSchemaHint::from_fields` 与 `parse_hub_bitable_records_with_assignee_col` 优先锁定研发/主责人员列（存在「开发负责人/研发负责人」时避让「产品负责人/设计负责人」等辅助角色列）；`perform_claim_writeback` 改用 `update_bitable_record_with_response` 解析飞书 PUT 回显记录，在 `last_writeback` 与 `source_meta` 中落盘 `assignee_field`、`assignee_field_type` 与 `feishu_raw_assignee_name`。
+  - **飞书真实姓名自动收割与自愈**：新增 `harvest_bitable_raw_feishu_names` 与 `refresh_bound_feishu_names`，在多维表同步拉取（`fetch_binding_source_items`）及认领回写 PUT 回显时自动以飞书原生返回的真实 `name` 自愈 `feishu_member_bindings.feishu_name` 并广播 `contacts.updated`。
+  - **实显身份差异与撞名显性标注**：`HubFeishuSourceItem` 新增 `raw_assignee_name` 保留飞书多维表原生渲染人名；`apply_source_items` 与 `record_last_writeback` 在 `open_id` 归属一致但飞书实显姓名 ≠ Hub 成员名时落盘 `feishu_account_mismatch` / `feishu_account_name` / `feishu_account_collision_user`，`CAPSULE_SELECT` 同步返回 `to_feishu_open_id_tail`。
+  - **动态机器人名称过滤**：新增 `is_bot_display_name`，结合运行态 `bot_name`、配置 `app_display_name` 与默认名动态过滤机器人 `created_by`，兼容默认名「DevPulse助手」与「团队派活助手」等自定义机器人名，互不硬编码混淆。
+- **3. 桌面端胶囊、飞书绑定与通讯录清晰告警与一键解绑（`apps/desktop`）**：
+  - **协作胶囊列表与详情（`CapsulesPage.tsx`）**：当胶囊存在 `feishu_account_mismatch` 时展示「疑绑错：飞书实显 … / 飞书实显：…」琥珀色徽标与详情横幅，明确告知命中的多维表列名、绑定 `open_id` 尾号、撞名成员，并说明单纯重推仍会显示该飞书账号名、引导前往「团队 → 飞书」解绑重绑。
+  - **我的飞书账号与通讯录（`TeamFeishuSection.tsx` / `TeamPage.tsx`）**：如实展示飞书实名（未返回时显示「飞书未返回昵称」而非冒充 Hub 名）与 `open_id` 尾号；实名不一致或撞名时展示醒目告警横幅与徽标，通讯录为管理员提供「解绑飞书」入口。
+- **4. 回归验证**：
+  - 新增 `devpulse-feishu::parser`、`devpulse-hub::feishu_sync`（完整复现成员误绑他人飞书实名+ 历史伪造 `feishu_name` 自愈 + 写回回显 + 撞名告警 + 通讯录/绑定接口 + 管理员解绑权限 + `DevPulse助手`/`团队派活助手` 动态识别）及桌面端 `capsule_writeback_retry.test.tsx` / `team_feishu.test.tsx` 回归测试。
+  - 远端 CI 流水线 `cargo clippy`、`cargo test`（`devpulse-core` / `devpulse-feishu` / `devpulse-hub` / `devpulse-runner` 全绿，其中 `devpulse-hub` 116/116）、前端 66+ 文件 Vitest 与 `tsc -b && vite build` 全部通过。
+
+## devpulse：修复飞书图标左侧裁切并全面加固全站图标资产与容器（v0.2.105）（Hub 同步：无需升级 Hub，纯桌面端升级，Schema 仍为 v9）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端前端 SVG 图标资产与样式容器修复，不涉及 `devpulse-hub` 接口或数据库结构变更，旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **1. 飞书官方图标左侧裁切根因修复与容器加固**：
+  - **SVG 资产修复（`apps/desktop/src/assets/sources/feishu-color.svg`）**：补齐显式 `width="24" height="24"`（此前为全仓唯一缺少尺寸属性的 SVG，易触发 `150×150` 自然尺寸回退）并替换为居中官方三色飞书羽翼矢量（`viewBox="0 0 48 48"`，四周安全留白 ≥ 8.8%），消除左侧平切偏心观感。
+  - **容器与属性加固（`SourceBadge.tsx` / `styles.css`）**：`<FeishuLogo>` 为 `<img>` 补齐显式 `width`/`height`；`.feishu-logo` 改用 `inline-flex` 居中并补齐子元素 `min/max` 约束、`object-fit: contain` 与 `object-position: center`。
+- **2. 全站 SVG 图标资产与内置线性图标防裁切排查修复**：
+  - **内置线性图标（`Icon.tsx`）**：全量 `getBBox()` 扫描 54 个图标，修复侧栏「飞书文档」所用 `link`（左右描边越界裁切）与 `tool`（右侧越界裁切），全部收束至 `16×16` 安全区间内。
+  - **Agent 品牌图标（`aider.svg` / `amp-color.svg`）**：将 `aider.svg` 由内嵌 `@font-face` `<text>`（在 CSS `mask-image` 下失效退化为实心方块且上下越界）重构为纯矢量 `24×24` 路径；将 `amp-color.svg` 扩至 `viewBox="-0.5 -0.5 25 25"` 消除左侧 `-0.11` 越界裁切。
+- **3. 全站图标/图片容器尺寸、居中与 `object-fit` 全面加固（`styles.css`）**：
+  - `.si-r > :first-child`（会话信息面板）与 `.att-p` 由隐式轨道 `grid` 改为 `flex` 居中，根治单色 Agent 遮罩（Aider / Cursor / OpenAI / Grok 等）在 `SessionInfo` 中塌陷为 `0×0` 不可见的隐藏缺陷；
+  - `.agent-mark` 与 `.source-mark` 统一改用 `inline-flex` 居中并补齐完整标准 + `-webkit-mask-{position,size,repeat}`；清除 `.sp-ic`、`.ob-choice-top` 中 `.agent-mark` 与 `.route-node .source-mark` 继承的多余 `margin-right`；
+  - `.side-brand::before` 补齐 `flex: none` 防窄栏压扁；`.lrow > .icon` 补齐 `height: 22px` 保持正方形；`.att-p img` / `.cap-att-thumb` / `.cap-att-preview img` / `.media-preview` 补齐完整 `object-fit` 与 `object-position: center`。
+- **4. 自动化门禁与深浅双主题验收**：
+  - 新增 `apps/desktop/tests/icon_containers.test.ts` 静态守护全站 SVG 属性/禁 `@font-face` 与全部关键图标容器规则；
+  - 前端 68 个测试文件 / 308 项 Vitest 单测（含 `notifications.test.tsx`、双主题对比度与设计系统门禁）与 `tsc -b && vite build` 零错误通过，并完成 Chrome 与 macOS WKWebView 深浅双主题截图及 DOM 几何断言零缺陷验收。
+
+## devpulse：通知中心与任务通知复刻 Hermesh（v0.2.104）（Hub 同步：无需升级 Hub，纯桌面端与本机 Runner 升级，Schema 仍为 v9）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端通知中心 / Toast 升级与本机只读 Git 增删行数统计，不涉及 `devpulse-hub` 接口或数据库结构变更，旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **1. 桌面端通知中心复刻 Hermesh（`apps/desktop`）**：
+  - **统一入口与未读提示**：在侧栏顶部与侧栏折叠后的顶栏新增铃铛入口及未读蓝点（`NotificationCenter.tsx` / `Sidebar.tsx` / `Toolbar.tsx`），点击呼出双主题浮层通知中心（`Esc` 与点外部自动关闭）。
+  - **单条通知信息结构**：逐条展示 **Agent 头像**（`AgentMark`，飞书/团队协作事件自动展示对应来源图标）、**状态文案**（`已完成` / `等待审批` / `执行失败` / `分析完成` / `已停止`）、**`+/-` 代码行数**（`+N -M` 等宽语义色，无改动时不显示 `+0 -0` 噪声）、**任务名**、相对时间与未读蓝点；点击条目自动标记已读并直达对应任务。
+  - **时间分组展开与筛选**：按「今天 / 昨天 / 近 7 天 / 更早」归组（`notifications.ts`），首组与含未读分组默认展开、旧分组默认折叠，支持点击分组头展开/折叠、一键「展开全部 / 折叠」、单组超 8 条分页展开、「全部 / 未读」筛选与「全部已读」。
+  - **应用内 Toast 与失焦系统横幅同步升级**：任务类 Toast 同步呈现 Agent 头像、`已完成`、`+/-` 行数与任务名；失焦系统横幅标题自动附带 `· +N -M` 行数摘要。
+- **2. 轻量 `+/-` 代码行数统计与零迁移缓存（`devpulse-core` / `devpulse-runner` / `devpulse-desktop`）**：
+  - 新增 `git::parse_shortstat`、`diff_line_totals`、`diff_line_totals_range` 与 `batch_task_diff_totals`，同时覆盖活跃工作区（含未跟踪文件）及已释放工作区但仍保留分支的历史任务；
+  - 回合结束时自动计算并缓存至本地 SQLite `meta` 键 `task_diff_totals:<task_id>`，随 `TaskBrief` 直接下发（零库迁移、零启动阻塞）；`EngineEvent::Notify` 增补可选 `engine` / `additions` / `deletions`；新增 Tauri 命令 `task_diff_totals` 在打开通知中心时按需异步回填历史任务行数，并与任务悬停卡共享缓存。
+- **3. 回归验证**：
+  - 新增 `devpulse-core::store` 行数缓存单测、`devpulse-runner::git` 活跃/已释放工作区批量统计单测与前端 `notifications.test.tsx`（覆盖时间分组、展开折叠、Agent 头像、`已完成`、`+/-` 行数、任务名、未读联动与按需回填）；
+  - 远端 CI 流水线 `cargo clippy` 零告警与 `devpulse-core` / `devpulse-runner` `cargo test` 全量通过，本机 `devpulse-desktop` 57/57 通过，前端 67 个测试文件 / 305 项测试（含双主题对比度与设计系统静态门禁）及 `vite build` 零错误。
+
+## devpulse：修复飞书评论历史重复回复清理（94-CMT / 93-CMT）、写入前去重与 `done` 回写租约竞态（v0.2.103）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：本次修复集中在 `devpulse-feishu` 与 `devpulse-hub` 服务端飞书 Drive 评论同步清理及回写幂等链路；**团队部署必须先升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），再升级桌面端**，升级 Hub 后下一次自动或手动同步即可自动清理飞书原评论线程及 Hub 胶囊正文中残留的重复 `[DevPulse]` 回复。数据库 Schema 仍为 v9，无破坏性改库迁移。
+- **1. 飞书 Drive 评论历史重复回复自动清理（`94-CMT` / `93-CMT` 回归修复）**：
+  - **新增评论回复分页查询与删除接口（`devpulse-feishu::api`）**：补齐 `list_drive_comment_replies`（`GET .../comments/{cid}/replies`）与 `delete_drive_comment_reply`（`DELETE .../comments/{cid}/replies/{rid}`），统一支持 `bitable`/`docx`/`doc`/`sheet`/`file`/`slides` 及 `docx -> doc` 的 `99992402` 兼容回退。
+  - **生命周期感知去重与标题防污染（`devpulse-feishu::parser`）**：新增 `classify_devpulse_comment_reply`、`find_duplicate_devpulse_reply_indices`、`dedup_devpulse_comment_replies` 与 `order_comment_reply_indices`；仅作用于 DevPulse 自动回写前缀（`[DevPulse] ...` / `[DevPulse · ...]`），绝不触碰任何人类评论，并完整保留合法的「认领 → 释放 → 再认领」生命周期；同轮重复认领（`94-CMT`）与重复完成说明（`93-CMT`）保留首条（无说明 `done` 与带说明 `done` 共存时保留带说明版）；`parse_hub_comments` 与 `parse_comments` 统一按 `create_time` 稳定排序、去重正文，并优先选取首条非系统回复作为标题，根治 `[DevPulse] ... 已认领处理` 污染标题的问题。
+  - **同步期自动清理与无权降级（`devpulse-hub::feishu_sync`）**：`fetch_binding_source_items` 在同步多维表及云文档/表格/Wiki 评论时调用 `cleanup_duplicate_drive_comment_replies`，对存在重复回复的线程自动调用飞书 `DELETE` 接口清理冗余回复并计入 `SyncSummary.cleaned_duplicate_replies`；若飞书侧权限受限（如 `1069303`）仅告警不阻断同步，同时 Hub 胶囊正文仍完成去重收敛并广播 `capsules.updated` 刷新桌面端。
+- **2. 写入前幂等防重与 `done` 阶段 Outbox 租约竞态修复（`devpulse-hub`）**：
+  - **补齐 `done` 回写 15 秒租约（`main.rs::capsule_status`）**：修复 `status="done"` 仍使用无租约 `enqueue_writeback_in_tx` 导致后台 Outbox 轮询与同步 `maybe_writeback_done` 并发双发重复完成说明（`93-CMT` 根因）的回归，对齐 `enqueue_writeback_in_tx_with_lease(..., 15_000)` 与 `finalize_sync_writeback_failure`。
+  - **写入前现存回复查重（`feishu_sync::perform_comment_writeback`）**：回写评论前尽力读取线程现存回复，顺带清理既有冗余重复项，并在目标阶段/文本已存在时直接幂等跳过 `POST`（`done` 阶段仍确保调用 `patch_drive_comment_solved(true)`）；带说明 `done` 升级覆盖旧无说明 `done` 后自动删除旧裸条目。
+- **3. 回归验证**：
+  - 新增 `devpulse-feishu::api`、`devpulse-feishu::parser`、`devpulse-hub::feishu_sync` 多项端到端与单元回归测试（完整覆盖 `94-CMT` 双认领清理、`93-CMT` 双完成清理与乱序标题自愈、合法释放再认领保留、删评权限受限降级、重复写入防重与 `done` 15 秒租约拦截）。
+  - 远端 CI 流水线 `cargo clippy` 与 `cargo test`（`devpulse-feishu` / `devpulse-hub` / `devpulse-runner`）全量零警告通过。
+
+## devpulse：任务列表图标复刻 Hermesh 语义与样式（v0.2.102）（Hub 同步：无需升级 Hub，纯桌面端与本机 Runner 升级，Schema 仍为 v9）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端任务列表/悬停卡/搜索图标与本机只读 Git 交付态探测升级，不涉及 `devpulse-hub` 接口或数据库结构变更，旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **1. 侧栏任务行与折叠组图标严格对齐 Hermesh 语义与优先级**：
+  - **单图标优先级**：严格按「等待审批 / 待处理 / 终止中（`7px` 琥珀橙点）> 执行失败（`7px` 红点）> 运行中（品牌蓝三点波浪 `3×3.2px` + 标题扫光）> 刚完成未读（`7px` 品牌蓝点，淡入 `0.2s`）> Git 已合并（`13.5px` 紫色 `merge` 标）> Git 已推送（`13.5px` 绿色 `gitPushed` 标）> 已停止（`7px` 空心灰环）」收敛，每行最多展示 1 个主标；
+  - **归档与跨设备细节**：已归档任务行淡化标题并保留 `0.52` 透明度的 Git 已推送/已合并交付标；其他设备执行的任务在次行时间前增加 `13px` `cloud` 云标；折叠分组头按「待处理（橙）> 执行失败（红）> 刚完成未读（蓝）」展示单点，运行计数统一为品牌蓝三点波浪。
+- **2. 悬停卡片四态 Git 交付与全局搜索同步升级**：
+  - **悬停卡 `TaskHoverCard`**：复刻 Hermesh `GitDeliveryBox` 四态图标与语义色（未提交改动 `gitDirty` 琥珀棕、本地提交待推送 `gitUnpushed` 钢蓝、已提交并推送 `gitPushed` 绿、已合并至主干 `merge` 紫）；未提交与本地未推属于中间态，不在侧栏喧宾夺主；
+  - **全局搜索 `SearchPanel`**：任务结果行同步展示已推送/已合并彩色交付标，头像角标补齐失败（红）与已归档（空心环）状态点；
+  - **双主题令牌与门禁**：`palette.css` 补齐 `--git-pushed` / `--git-merged` / `--git-unpushed` / `--git-dirty` 双主题令牌并全量纳入 `palette_contrast.test.ts`（WCAG AA ≥ 4.5:1）校验。
+- **3. 本机批量只读 Git 交付状态引擎（`devpulse-core` / `devpulse-runner` / `devpulse-desktop`）**：
+  - 新增 `LocalTaskGitTarget`、`GitDeliveryState`、`TaskGitMark` 与 Tauri 命令 `task_git_marks`，按仓库聚合仅执行 2~3 条 `for-each-ref` 快速计算全量任务交付态；通过 `base_commit` 防止无提交新分支误标、排除 `InPlace` 主干分支误挂，已推送/已合并分支工作区改脏时自动降级回 `dirty`；提交、推送、合并及窗口回前台自动刷新。
+
+## devpulse：修复飞书群卡取消后胶囊详情刷新不及时与未认领取消态 403（v0.2.101）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：本次修复涵盖 `devpulse-hub` 详情权限校验、飞书群卡取消持久化事件推送与异步回写广播，以及桌面端 Tauri 轮询降级信号与 `HubCapsuleView` 刷新链路；**团队部署必须先升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），再升级桌面端**。数据库 Schema 仍为 v9，无破坏性改库迁移。
+- **1. Hub 详情权限与实时事件链路修复（`devpulse-hub`）**：
+  - **未认领池胶囊取消后不再 403 卡旧态（`main.rs::load_capsule_opts`）**：放行未认领团队项目胶囊的取消终态（`to_user IS NULL && status == "cancelled" && has_project`）及飞书源已绑定原提单人查看详情，同时严格保留 `can_access_project` 项目成员隔离与已认领双人胶囊私有隔离边界。
+  - **群卡取消本人与绑定提单人事件不丢失（`feishu_bot.rs`）**：`sync_capsule_cancelled_in_tx` 接收 `event_actor`，飞书群卡/分析卡取消时以 `"feishu-bot"` 写入持久化 `capsule_status` / `feishu_approval_decision` 事件（不再因 `user_id == actor` 被去重吞掉）并补推已绑定飞书原提单人；`handle_capsule_card_action` / `handle_hub_confirm_action` 广播 `capsules.updated` 时统一携带 `#H-{no}` 短码并兜底 `dispatch_project_id`。
+  - **异步多维表回写完成后补发刷新信号（`feishu_sync.rs::record_last_writeback`）**：回写落盘 `feishu_status` 与 `last_writeback` 后主动广播 `capsules.updated`，避免详情页残留过期元信息。
+- **2. 桌面端轮询降级与胶囊详情即时收敛（`apps/desktop`）**：
+  - **轮询降级补发胶囊信号（`src-tauri/src/hub.rs::HubStreamManager`）**：SSE 降级为 `/api/events` 轮询模式时，每次成功轮询后补发 `capsules.updated` 信号驱动池列表与详情弹窗收敛。
+  - **详情弹窗多触发源补刷与并发保护（`CapsulesPage.tsx::HubCapsuleView`）**：补齐 `feishu_approval_decision`、`capsule_status`、`stream_status`（`sse`/`polling`）与窗口 `focus` / `visibilitychange` 触发刷新；非 SSE 态启用 4 秒轻量兜底补刷并在恢复 SSE 后停用；引入请求序号 `reqSeq` 防止慢请求乱序覆写新终态，静默 403/404 友好提示关闭；终态胶囊（`cancelled`/`done`）自动隐藏残留的「进行中 / 处理中 / 分析中」飞书状态标签。
+- **3. 回归验证**：
+  - 新增 `devpulse-hub` 单元测试（`group_card_cancel_refreshes_pool_and_claimed_capsule_detail_events_and_permissions` 与回写信号断言）及桌面端 Vitest 回归测试（`capsule_cancel_permission.test.tsx`）。
+  - 基于 `v0.2.100` 主线全量通过：`devpulse-hub` 113 项单元 + `e2e_lifecycle` 3 项 + `e2e_fault_injection` 7 项、`apps/desktop/src-tauri` `cargo check`、前端 66 文件 / 299 条 Vitest 与 `tsc -b && vite build`。
+
+## devpulse：修复 #H-57 桌面与飞书原表负责人不一致及 Windows 长路径 worktree 根失败（v0.2.100）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：本次包含 `devpulse-hub`、`devpulse-feishu` 服务端负责人一致性/双向对齐接口、以及 `devpulse-runner` / 桌面端修复；**团队部署必须先升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），再升级桌面端**。数据库 Schema 仍为 v9，无破坏性改库迁移；升级 Hub 后下一次自动或手动同步即会在胶囊上自动显露历史偏差，并可在桌面端一键对齐（按飞书同步或回写当前负责人到飞书）。
+- **1. `#H-57` 桌面负责人与飞书原表不一致根因修复与双向对齐闭环**：
+  - **已认领胶囊负责人偏移显性化与防丢更新（`feishu_sync::apply_source_items`）**：修复胶囊已为 `accepted` 状态后，飞书原表负责人改派给他人（已绑定成员、未绑定外部人或被清空）时，桌面仍静默显示旧认领人且第二次轮询（`prev_notified == new_uid`）跳过正文/元数据刷新的缺陷；现同步记录结构化字段 `assignee_mismatch` / `feishu_assignee_name` / `feishu_assignee_user_id` / `feishu_assignee_open_id`，飞书原表与 Hub 恢复一致时自动清标。
+  - **未绑定飞书认领人自愈与实时绑定回写（`feishu_sync` / `feishu` / `feishu_bot`）**：认领人尚未绑定飞书时不再静默丢弃负责人写回，现标记 `assignee_sync_pending=true`、`assignee_skipped="unbound"` 与 `assignee_mismatch=true`；`drain_writeback_outbox_once` 执行 `claim` 时改为实时查询 `feishu_member_bindings.open_id` 与 `users.display_name`；成员通过 OAuth、6 位绑定码或扫码创建应用完成绑定后，自动将名下未写回的进行中认领单重新入队补写飞书原表；`capsule_status("accepted")` 同步对齐 15 秒 Outbox 租约与失败收敛机制。
+  - **多维表负责人列类型与多选/单选写回兼容（`devpulse-feishu::parser` / `feishu_sync`）**：`BitableSchemaHint::from_fields` 优先锁定 `type == 11` 人员列，避免「研发模块」等非人员列抢占；`fetch_binding_source_items` 回读与写回统一复用同一列解析逻辑；`perform_claim_writeback` 修复 `type == 4` 多选负责人列须写数组（如 `["成员乙"]`）及 `type == 3` 单选列大小写匹配与自动补选项。
+  - **双向一键对齐 API 与桌面端清晰呈现（`devpulse-hub` / `apps/desktop`）**：新增 `POST /api/capsules/{id}/sync-assignee`（支持 `adopt_feishu` 与 `push_hub`）；`CAPSULE_SELECT` 新增 `to_feishu_name`（过滤占位名）供桌面端在成员 Hub 昵称与飞书账号名不一致时明确展示「飞书账号：…」，同时在列表徽标与详情页提供差异横幅及「按飞书同步」/「回写到飞书」一键操作。
+- **2. Windows 长路径 worktree 根（`>= 240/260` 字符）全生命周期修复**：
+  - **根因**：即使已开启 Git `core.longpaths=true`，当 Windows 系统注册表默认 `LongPathsEnabled=0` 时，Win32 `CreateProcessW(lpCurrentDirectory)` 与 `SetCurrentDirectoryW` 仍会直接拒绝超过 259 字符的工作目录，导致 `git worktree add`（内部子进程 `git reset --hard`）以及后续在 worktree 根执行 git / Agent 进程全部失败。
+  - **短路径透明桥接（新增 `devpulse-runner::win_longpath`）**：在 Windows 下当目录长度接近或超过 220 字符时，优先调用 `GetShortPathNameW` 获取 8.3 短路径；卷禁用 8.3 时自动回退为免管理员权限的临时 NTFS 目录联接（`FSCTL_SET_REPARSE_POINT` / `IO_REPARSE_TAG_MOUNT_POINT`），并通过 RAII `ShortDirGuard` 在命令结束后仅安全拆桥不删真实目录。
+  - **worktree 创建/恢复/清理/运行全链路接入（`git.rs` / `engine.rs` / `storage.rs` / `agents/*`）**：`add_worktree_from` 与 `reattach_worktree` 通过短路径代理父目录创建/恢复 worktree 后，立即将 `<dir>/.git` 与 `<repo>/.git/worktrees/<name>/gitdir` 反向指针规范写回真实路径；`git::run_raw_with_env`、`toplevel` 与全部 Agent 子进程（`appserver` / `acp` / `stream_cli`）统一使用安全短路径 `cwd`；`build_worktree_dir` 在执行目录偏长时自动压缩叶目录为短 ID；`inspect_worktree` / `remove_worktree` / `diff_stat` / `prepare_workspace` / `storage` 补齐 `prepare_long_fs_path` 与超长路径 `remove_dir_all_long` + `git worktree prune` 兜底清理。
+- **3. 回归验证**：
+  - 新增 `devpulse-feishu::parser`、`devpulse-hub::feishu_sync`、`devpulse-runner::win_longpath` / `git` 及桌面端 `capsule_writeback_retry.test.tsx` 多项端到端与单元回归测试（覆盖 `#H-57` 差异显露/双向对齐、未绑认领自愈、多选负责人列数组回写、超 260 字符 worktree 根创建/提交/重挂/移除与叶目录压缩）。
+  - 远端 CI 流水线 `cargo clippy`、`cargo test`（`devpulse-feishu` / `devpulse-hub` / `devpulse-runner`）、前端 `pnpm test` / `pnpm build` 及 Windows 目标 `cargo xwin check --target x86_64-pc-windows-msvc -p devpulse-runner --lib --tests` 全部通过。
+
+## devpulse：修复 v0.2.97 C8 认领后同步负责人身份与列映射漂移（v0.2.99）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：本次修复集中在 `devpulse-hub` 与 `devpulse-feishu` 服务端飞书源同步/回写身份映射链路；**团队部署必须先升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），再升级桌面端**。数据库 Schema 仍为 v9，无破坏性改库迁移；升级 Hub 后下一次自动或手动同步即可收敛历史胶囊正文与 `source_meta.assignee_name`。
+- **1. 根因定位与身份映射修复（C8 认领人/负责人同源收敛）**：
+  - **Hub 成员权威姓名优先级修正（`feishu_sync::load_bound_member_display_names` & `parser::extract_bitable_cell_prefer_known`）**：修复 `fetch_binding_source_items` 预加载 `user_names` 时将 `feishu_member_bindings.feishu_name` 排在 `users.display_name` 之前，以及 `extract_bitable_cell` 无条件采信飞书多维表原始昵称 `obj["name"]` 覆盖已绑定成员 `display_name` 的缺陷——当认领人（如 `display_name="成员乙"`）对应的飞书账号在飞书侧昵称为另一名字（如「成员甲」）时，认领回写后再次同步不再把胶囊正文 `- 负责人：…`、`source_meta.assignee_name` 与知识库摘要表漂移改写成飞书侧昵称，全链路统一以 Hub 成员 `display_name` 为准（同步接入 `requirements::fetch_feishu_source_markdown`）。
+  - **认领回写与同步结果同源收敛**：`apply_source_items` 命中 `resolved_assignee` 时强制用权威成员 `display_name` 写入 `source_meta.assignee_name`，并补齐 `open` 改派与 `accepted` 交接分支的 `from_user`/`reporter_open_id`/`reporter_name` 自愈（修复历史已污染 `reporter_name` 未回正问题）；`record_last_writeback` 在 `claim` 写回负责人成功后即时刷新 `source_meta.assignee_name` / `assignee_open_ids` / `assignee_unbound=false`；扫码创建应用自动绑定管理员（`qr_register_poll`）同步过滤「飞书个人用户」占位名。
+- **2. 多维表负责人列探测、自定义列映射与文本列防 `@` 劫持修复**：
+  - **写回与回读列探测对齐**：`BitableSchemaHint::from_fields` 与个人版 `parse_bitable_records` 补齐 `!is_creator_col_name` 过滤，避免表中存在「测试负责人」时认领写回与同步回读错位；`fetch_binding_source_items` 新增透传 `binding.intake_config.field_mapping.assignee` 至 `parse_hub_bitable_records_with_assignee_col`，确保自定义负责人列写回与回读严格同列。
+  - **文本型负责人列防正文 `@提及` 劫持与唯一姓名回退**：`parse_hub_bitable_records` 仅在主负责人列既无 `open_id` 也无显式非占位文本时才回退采信正文富文本 `@提及`，防止文本型「负责人」列已写入认领人（如「成员乙」）却被描述中的 `@其他成员` 劫持改派；`resolve_authorized_assignee` 在 `open_ids` 为空时新增项目活跃授权成员唯一精确姓名回退匹配，避免文本负责人被误标未绑定或误清出池。
+- **3. 回归验证**：
+  - 新增 `devpulse-feishu::parser` 与 `devpulse-hub::feishu_sync` 共 4 项端到端与单元回归测试（覆盖飞书昵称与 Hub 姓名不同时认领后同步、文本负责人列防 `@` 劫持、「测试负责人/开发负责人」与自定义负责人列对齐）；`devpulse-feishu`、`devpulse-hub`、`devpulse-runner` 全量 `cargo clippy` 与 `cargo test` 均已通过。
+
+## devpulse：Windows Git 长路径（core.longpaths）默认开启、Agent 子进程注入与首装/自检一键引导（Hub 同步：无需升级 Hub，Schema 仍为 v9，仅升级桌面端即可）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无数据库迁移）**：本次仅改动本机 `devpulse-runner` 与桌面端（`apps/desktop`），不涉及 `devpulse-hub` 协议或数据库结构变化，团队部署无需升级 Hub，客户端升级至 `v0.2.98` 即可生效。
+- **1. Windows Git `core.longpaths` 默认开启与尊重用户显式配置**：
+  - `devpulse-runner::git` 新增 `ensure_default_longpaths_with` / `ensure_windows_git_longpaths` / `enable_global_longpaths`：Windows 启动时与 `git::probe()` 探测本机 Git 可用后，依次检查 `--global` 与 `--system` 的 `core.longpaths`；未配置时自动执行 `git config --global core.longpaths true` 并回读验证（标记 `auto_enabled`），系统或全局已开启时保持不改动，用户显式在全局设为 `false` 时尊重原设置不静默覆盖，`.gitconfig` 只读/受限时安全降级返回 `unset` 并在 UI 提示。
+  - `git::run_raw_with_env` 放宽 Windows 扩展路径前缀（`\\?\` / `//?/`）参数剥离至全部 Git 子命令；`add_worktree_from` 与 `reattach_worktree` 创建工作区父目录改走 `prepare_long_fs_path`；`sync::prepare_clone` 本地仓库配置默认写入 `core.longpaths=true`，`probe_public` 与 `git_commit_tree` 补齐 Windows `-c core.longpaths=true` 与 `clean_path`。
+- **2. 全部 Agent 子进程默认继承 Windows `core.longpaths=true`**：
+  - `devpulse-runner::env` 新增 `git_longpaths_env_overrides` / `apply_windows_git_longpaths_env_{std,tokio}` 并接入 `apply_agent_proxy_env_*` 与 `acp::spawn_raw`：在 Windows 下以 `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` 追加注入 `core.longpaths=true`（完整保留用户已有 `GIT_CONFIG_COUNT` 条目，已声明时不重复覆盖），确保 Codex / Claude / Gemini / Grok / ACP 等 Agent 子进程内部直接调用 `git` 时同样不受 260 字符限制。
+- **3. 首装引导、环境自检中心与脱敏诊断补齐**：
+  - 桌面端新增 Tauri 命令 `git_enable_longpaths`；`GitProbe` 与 `DiagnosticConfigCheck` 增加 `longpaths_enabled` / `longpaths_state` 字段并体现在脱敏诊断 Markdown 中。
+  - 首装漏斗（`PilotChecklist` / `OnboardingWizard`）、人话报错引擎（`humanizePilotError` 识别 `Filename too long` / `core.longpaths`）与「环境自检中心 → 5. 目录权限与 Git 环境」在 Windows 检测到 `core.longpaths` 未开启时展示清晰中文原因、可复制终端命令与 **「一键开启 core.longpaths」** 按钮，自动开启后直通就绪并显示状态；同步更新 [首装引导](getting-started.md)。
+
+## devpulse：按 v0.2.96 审查与多机复测未闭环整批修复（C7 待认领池收敛、C8 身份自愈、CI Full-Chain E2E 绿灯与多 Agent 连通/探活/流式修复）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：本次包含 `devpulse-hub` 与 `devpulse-feishu` 服务端核心修复（`claim_capsule` 同步先行回写持租约防与后台 Outbox worker 并发双发并确定性收敛权限错误、**Opus C7 全面拦截并同步自动清出存量误入待认领池的「修复中/待验收/未绑定外部负责人」Bug（`#H-39`/`#H-40`/`#H-28~#H-34`）**、**Opus C8 彻底自愈存量胶囊 `from_user`/`reporter_name`/`reporter_unbound` 身份分裂（`#H-25`/`#H-41~#H-46`）与 `CAPSULE_SELECT` 即时按 `open_id` 查表映射真实姓名**、`feishu_member_bindings` 历史占位名 `飞书个人用户` 自动回退成员真实 `display_name`、多维表轮询过滤机器人 `created_by`（如 `DevPulse助手`）且 `build_source_meta` 持久保留原群提单人）；**团队部署必须先升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），再升级桌面端**。数据库 Schema 仍为 v9，无破坏性改库迁移。
+- **1. CI Full-Chain E2E 红灯、Opus C7 与 Opus C8 根因修复**：
+  - **Outbox 并发租约与 `fault_3` 收敛确定性（CI Full-Chain E2E 门禁）**：`claim_capsule` 入队 Outbox 时先持 15s 租约防止与后台 `spawn_writeback_worker` 并发双发 PUT，同步失败后由 `finalize_sync_writeback_failure` 统一收敛退避或永久权限错误（`blocked_at`），对齐 I5 策略并在权限恢复后通过 `POST /api/capsules/:id/writeback/retry` 立即补写收敛；消除 `fault_3_permission_revocation_feishu_and_hub` 在 CI 中的竞态超时。
+  - **Opus C7 待认领池规则收严与存量自动清理（`#H-39` / `#H-40` / `#H-28~#H-34`）**：`apply_source_items` 全面拦截「修复中 / 开发中 / 进行中 / 待验收 / 测试中 / 已提测」以及「飞书原表已指派未绑定/外部成员」的条目进入待认领池（群聊定向 `@机器人 @同事` 提单仍走定向卡保留）；同时对历史已误入 `pool` 且无人认领的存量记录在同步时自动收敛移出待认领池。
+  - **Opus C8 身份映射与历史胶囊自愈（`#H-25` / `#H-41~#H-46` / `FP-05`）**：`apply_source_items` 更新既有胶囊时同步自愈 `from_user`、`reporter_open_id`、`reporter_name` 并保证 `source_meta.reporter_unbound` 与 `from_user == 'feishu-sync'` 严格一致；`CAPSULE_SELECT` 对历史 `feishu-sync` 胶囊直接按 `reporter_open_id` 关联 `feishu_member_bindings` 返回真实姓名；`devpulse-feishu::parser` 与 `devpulse-hub` 全链路过滤 `飞书个人用户` 占位名与机器人 `created_by`（如 `DevPulse助手`），杜绝群提单发送方被覆盖。
+- **2. 多 Agent 探活、流式输出与真实模型连通实测修复**：
+  - **全部 ACP 与 Grok 驱动接入真实 `live_turn` 模型连通实测（`FP-96-01`）**：`kb_qa::connectivity_ping` 为 `DriverKind::GrokStream` 与全部 `DriverKind::Acp`（Antigravity / CodeBuddy / DeepSeek / Cursor / Copilot / 自定义 ACP 等）新增只读单轮真实模型回合实测，完整遵守 5 秒初测超时与「延长至 60 秒复测」预算；仅真正不支持无头回合的驱动回退 `rpc_handshake` 并在前端如实标为「仅通过本地协议握手（未发云端模型请求）」。
+  - **Grok CLI 探活与 `1.0.41` `--single <PROMPT>` 兼容**：`agents::probe_agent_inner` 先检查 `grok --help` 的 `Commands` 列表，仅当该版本声明 `whoami` 或 `about` 子命令时才调用对应命令（支持脱敏解析 `grok about`），对不含该子命令的 Windows `grok 1.0.106` 直接验证可执行与版本即就绪，杜绝 8s 误报「需检查」；`stream_cli::build_cli_args` 对常规长度提示词直接传递 `-p <PROMPT>`（超 12KB 回退 stdin），同时兼容旧版 `grok 1.0.41`（强制要求 `--single <PROMPT>`）与新版 `1.0.106 / 2.0.15`。
+  - **Cursor Agent 二进制厂商校验防误扫 Grok**：`is_binary_compatible_with_agent` 在 `locate_binary`、`scan_all` 与 `discovery_cache`（含历史缓存水合）中拦截 `.grok/` 路径与 `grok` 版本特征，避免泛化名 `"agent"` 在 Windows 上将 `.grok\bin\agent.exe` 误报为 `Cursor Agent vgrok 1.0.106`。
+  - **`GrokStream` 流式分片错行与重复输出修复**：`stream_cli::process_json_event` 识别 Grok `--include-partial-messages` 带 `timestamp_ms` 的增量 `assistant` 帧按 `StreamCliEvent::Delta` 推送、仅最终完整帧落盘 `AgentText`，消除按片换行拆碎（`-` 变列表圆点）与末尾重复拼接，同时补齐 `thinking` 增量与 `cacheReadTokens`/`cacheWriteTokens` 用量解析。
+- **3. 桌面端诊断、环境自检、审批看门狗与窗口 ACL 修复**：
+  - **诊断团队飞书状态解析修复（`FP-96-06`）**：`diagnostics::parse_hub_feishu_status` 对齐真实 `/api/feishu/bot/status` 返回结构（顶层 `ws_enabled`、`capabilities.mode`、`brand`），修复恒报 `configured=false, enabled=false` 的矛盾输出，并对未配置/未启用空间拦截假「已连接」。
+  - **环境自检与诊断消除跨 Agent 模型残留**：新增 `resolve_agent_default_model_effort`，`env_self_check` 与 `collect_snapshot_internal` 仅在默认 Agent 为 `codex` 时回退全局 `settings.model`/`effort`，切换为 Antigravity / Grok 等引擎后不再残留串用 `gpt-6.3-astra · low`；`EnvCheckPage` 切换默认 Agent 时自动清空旧连通回执。
+  - **审批等待期不再误弹无进展告警**：`TaskPage` 的 `LiveStatusCard` 传入 `waitingInput`（`turn.status === "waiting_input"` 或存在待处理审批），审批等待期间暂停无响应计时并显示「等待你的审批确认…」。
+  - **窗口拖拽 Tauri ACL 权限补齐**：`apps/desktop/src-tauri/capabilities/default.json` 补加 `core:window:allow-start-dragging`，消除 `[ERROR] Command plugin:window|start_dragging not allowed by ACL` 运行期报错。
+
+## devpulse：合并 Carbon 与 Opus 双审查清单整批修复（评论链路复核、本地私改合入、释放恢复原表、飞书转任务/回合完成自动联动与长路径生产兼容）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v9 · 无需改库迁移）**：本次包含 `devpulse-hub` 服务端多项行为修复与新增接口（已取消胶囊刷新飞书源详情、释放回池保留并恢复认领前原表负责人与状态、无负责人进行中/待验收条目不误入待认领池、评论/记录提报人按 `open_id` 映射已绑定团队成员并过滤占位名、新增 `POST /api/capsules/claim-by-source` 供桌面端飞书转任务联动认领与回写，以及 Windows 长路径 SQLite 打开兼容）；**团队部署必须先升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），再升级桌面端**。数据库 Schema 仍为 v9，无破坏性迁移。
+- **1. 飞书与 Hub 协同核心缺陷修复**：
+  - **已取消胶囊同屏状态分裂（`#H-17` / `#H-19` / `#H-23`）**：`feishu_sync::apply_source_items` 在 `cur_status == "cancelled"` 时仍同步刷新源记录 `title` / `body` / `source_url` / `source_meta_json`（严守永不复活、不改 `status`、不改归属且二次轮询幂等），消除徽标「已取消」而源详情永久卡在「开发中 / 待讨论」的分裂。
+  - **释放回池保护飞书原表存量负责人（`#H-10`）**：`enqueue_writeback_in_tx` 认领前自动在 `source_meta_json.pre_claim_snapshot` 记录原表外部负责人与状态；释放回池（`release`）时若认领前原表已有外部存量负责人，自动恢复原负责人与原状态而非清空重置为待处理。
+  - **无负责人进行中/待验收单不误入待认领池（`#H-39` / `#H-40`）**：`devpulse-feishu::parser` 新增 `is_non_pool_active_feishu_status`，对无负责人且本地尚未建过胶囊的「修复中 / 开发中 / 进行中 / 处理中 / 联调中 / 测试中 / 待验收 / 待验证 / 待测试 / 已提测」记录不再自动灌入待认领池。
+  - **身份显示与提报人映射纠偏（`#H-21` 等）**：`HubFeishuSourceItem` 补齐 `reporter_open_id`，同步新建/更新胶囊时按 `feishu_member_bindings` 映射已绑定团队成员并准确设置 `from_user` / `reporter_name` / `reporter_unbound`，并统一过滤 `飞书个人用户` 等占位名不覆盖真实昵称或回写原表。
+  - **飞书文档转本机任务联动团队胶囊（A3 / C6）**：Hub 新增 `POST /api/capsules/claim-by-source`，桌面端 `FeishuPage` → `NewTaskPage` 转任务时自动认领同项目对应团队胶囊并触发飞书原表回写，已被他人认领时返回 `409` 拦截防重复认领。
+  - **多维表 `@` 评论同步复核**：基于 `v0.2.94` 恢复的 `file_type=bitable` Drive 评论同步与 `99992402` 降级回写链路补全端到端回归与提报人身份绑定校验。
+- **2. 8 项本地私改与工程稳定性补齐**：
+  - **换服务器迁移向导改址拦截（C2）**：`HubMigrationWizard` 修改目标 URL 立即清空 `targetProbe` / `targetProbeErr` / `setupToken`，未探测确认目标为空白中心时严格禁用冻结导出与导入按钮。
+  - **AI 连通自检 60 秒延长复测（C3）**：`kb_qa::connectivity_ping` 超时上限由 15 秒放宽至 60 秒，前端 `EnvCheckPage` 超时后提供一键「延长至 60 秒复测」并实时展示当前预算与回执。
+  - **Windows Git 扩展路径与中文路径兼容（C4）**：修复 `storage::strip_verbatim_prefix` 对中文路径 UTF-8 切片边界 panic；`git::run_raw_with_env` 在 Windows 自动传 `-c core.longpaths=true` 并对 `cwd` 与路径类子命令参数剥离 `\\?\` / `//?/` 前缀；单测统一 `core.autocrlf=false`。
+  - **SQLite 与本地加密副本长路径生产兼容（A4）**：`devpulse-core::store` 新增 `prepare_long_fs_path` / `open_sqlite_connection` / `open_sqlite_with_flags` 并在 `Store::open`、`LocalReplicaStore::open`、`Hub::open`、`ReadPool::open_one`、`kb.rs` 统一接入；`gameday_tests` 与 `recovery` 在 `srv_a.abort()` 后补 `await` 消除 Windows 删库文件锁 `os error 32`。
+  - **设置页专家模式不跳页（C5）与团队飞书源提示区分**：修复 `SettingsPage` 开关「多设备同步（实验性）」触发跳页；`FeishuPage` 对已由 Hub 同步的团队项目展示团队同步提示条，不再误弹个人 OAuth 配置警告黄条。
+  - **CI 全链路模拟脚本参数与并发单测稳定**：修复 `scripts/run-e2e-sim.sh` 透传 `-- --nocapture` 给测试二进制并对齐 `.github/workflows/ci.yml`；提升 `task_groups.test.tsx` 并发超时阈值。
+- **3. 关联胶囊任务完成自动摘要回写闭环（FP-04）**：
+  - 本机 `TaskSource` 新增可选字段 `capsule_id` / `capsule_no` / `space_id`（纯本机不入同步快照）；从协作胶囊或团队飞书条目创建任务时自动绑定胶囊上下文；
+  - 新增 `capsuleAutoSync.ts`：回合成功完成后按 `turn_id` 幂等提取最新 Agent 摘要自动回写 Hub（执行回合推进 `done` 并触发飞书多维表/评论/群卡片回写；只读分析回合仅追加分析评论不提前关单），任务页顶部展示回写状态并支持离线失败一键重试。
+
+## devpulse：整体审计整批修复（阻断 4 项 + 重要 17 项）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v9）
+
+依据 2026-12-26 整体审计逐项修复，编号与审计报告一致。
+
+- **Hub 同步说明（必升 Hub）**：
+  - 升级顺序：先升级 Hub，再升级桌面端。Schema 仍为 v9，新增的表和列在启动时自动补齐，无需手动改库。
+  - 旧版桌面端可以继续连接新版 Hub，但停止任务时飞书侧可能显示「已中断」，护栏暂停也仍按旧方式上报；请尽快升级桌面端。
+  - 原生部署请重新下载 `deploy/hub/native/devpulse-hub-update.sh`，旧脚本不会在回滚时恢复数据库。
+  - **权限变化**：共享知识库的写入与同步现在要求是项目成员；一次清理超过 10 篇须由项目维护者执行。
+- **阻断项**：
+  - **B1**：护栏暂停、异常中断不再把胶囊、飞书卡片和多维表标为「已取消」，显示为等待确认，用户继续后结果照常回写。
+  - **B2**：派活结果先写入本机再发送，断网、Hub 重启或本机重启后自动补发；执行设备定期报到，15 分钟没有报到标记为「设备失联」；领取响应丢失可重新领取。
+  - **B3**：编译、测试等长命令执行中没有输出不再被当作卡死，改用独立时限；中止 ACP 任务时确实结束进程。
+  - **B4**：单实例与数据目录独占锁和主线已有实现合并为一套；锁等待延长到 8 秒，网络盘不支持文件锁时放行，被占用或无法写入时用系统对话框说明。
+- **回合结算与启动**：
+  - **I1**：回合终态只结算一次，迟到的结果不再覆盖失败原因。
+  - **I2**：Codex 退出或回收时不再清掉其他 Agent 的审批，也不影响正在启动的任务。
+  - **I3**：工作区准备失败会留下回合和原因，重试时重新准备并沿用原来选定的基准分支。
+  - **I4**：启动失败用系统对话框说明；升级本机数据库前自动备份，保留最近两份。
+- **飞书与协作**：
+  - **I5**：多维表回写遇到临时错误持续重试，永久错误标为待处理，可在胶囊里手动重试。
+  - **I6**：飞书审批在 Agent 生效后才确认；派活入库后才回复「已受理」。
+  - **I7**：胶囊退回、重新打开时，同步更新飞书卡片、多维表和在途派活。
+  - **I8**：成员注销、停用或移出项目时，交接名下未完成的胶囊与派活，操作前显示影响数量。
+- **升级、备份与恢复**：
+  - **I9**：Hub 更新失败回滚旧版时，自动恢复升级前的数据库。
+  - **I10**：有任务运行时更新先询问（等任务结束或立即更新）；安装失败后恢复已停下的服务。
+  - **I11**：服务器丢失后，可在空白 Hub 上用备份和恢复文件重建团队中心，见 [hub-deploy.md](hub-deploy.md)。
+  - **I12**：团队备份每天自动更新（内容有变化才生成），保留 14 份；飞书凭据改过后可重新封存。
+  - **I13**：共享知识库写入限项目成员，大批清理限维护者，并写入审计记录。
+  - **I14**：换服务器迁移包预计超过 512 MiB 时，在冻结旧中心之前就拦下并说明。**打包和上传仍是整包进行，尚未改为流式。**
+- **本机数据与排障**：
+  - **I15**：遗留工作区只要无法确认没有未提交改动，一律保留。
+  - **I16**：迁移数据目录期间的新写入不再丢失。
+  - **I17**：任务、会话、回合与派活的状态变化写入本机滚动日志，保留 ACP Agent 错误输出的最后一段；日志先脱敏，不含提示词和对话内容，随诊断包导出。
+- **尚未真机验证**：三种 Agent 的长时间编译、Windows / macOS 双击启动、更新等待与失败恢复、真实服务器整机恢复。以上目前由自动化测试覆盖。
+
+## devpulse：恢复多维表 Drive `@` 评论同步与回写链路（修复 v0.2.93 误跳过致 `#H-21` 未复现）（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 无需停服改库）**：本次修复直接位于 `devpulse-feishu` 与 `devpulse-hub` 飞书同步/回写服务端链路（恢复多维表与 Wiki 内嵌多维表发起 `file_type=bitable` 的 Drive 评论查询、`@` 评论生成定向/待认领池胶囊与评论双向回写，并保留服务端实报 `99992402` 时的无感降级）；**团队部署请同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；数据库 Schema 仍为 v9，无破坏性迁移，升级桌面端同步获得一致的 `devpulse-feishu` 评论解析与诊断指引）。
+- **根因定位**：`v0.2.93`（`1fdfc4c`）治理飞书评论 `99992402` 时过度收敛，一方面在 `normalize_drive_comment_file_type` 中将 `"bitable"` 直接拦截为 `None`，另一方面删除了 `devpulse-hub::feishu_sync` 在 `FeishuDocType::Bitable` 分支中调用 `list_drive_comments(&token, "bitable")` 的查询代码，导致多维表（及 Wiki 内嵌多维表）中的 `@` 评论被前置跳过，无法像 `#H-21` 链路那样生成 `feishu_mention` 胶囊与触发评论回写。
+- **修复与回归覆盖**：
+  - `devpulse-feishu::api`：`normalize_drive_comment_file_type` 放行 `"bitable"` / `"base"` → `Some("bitable")`（仍严格拦截未解析 `"wiki"`）；`list_drive_comments` 对多维表真实发起 `GET /open-apis/drive/v1/files/{token}/comments?file_type=bitable` 查询，仅当飞书服务端实际返回 `99992402` 时优雅降级为空列表而不阻断同步；`reply_drive_comment` / `create_drive_global_comment` / `patch_drive_comment_solved` 同步恢复对 `bitable` 评论来源胶囊的回写与已解决标记。
+  - `devpulse-feishu::parser`：`collect_comment_open_ids` 对齐 `parse_hub_comments` / `parse_comments` 补齐 `person.open_id`、`person.id`、`mention_user.user_id`、`mention.user_id` 多种 `@` 元素人名预解析；`parse_hub_comments` 为多维表评论准确落盘 `file_type = "bitable"`。
+  - `devpulse-hub::feishu_sync`：`fetch_binding_source_items` 在 `FeishuDocType::Bitable`（含 Wiki 解析出的底层多维表）同步完全部子表记录后，恢复调用 `list_drive_comments(&token, "bitable")` 解析 `@` 评论生成定向/待认领池胶囊并写入 `source_meta_json.file_type = "bitable"`，评论接口异常记录日志但不阻断子表记录同步。
+  - 回归测试：补齐 `devpulse-feishu`（API 查询/实报 `99992402` 降级/降级回写 + Parser 多维表评论解析）与 `devpulse-hub`（`#H-21` 链路端到端回归：直绑多维表 + Wiki 内嵌多维表 `@` 评论生成定向/池胶囊、与 Bug 子表共存、回写降级全文评论 + `PATCH` 已解决、源评论已解决收敛，以及服务端实报 `99992402` 优雅降级）。
+
+## devpulse：修复 Bug 子表记录未入待认领池与飞书原生评论接口 99992402 故障（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 无需停服改库）**：本次修复涉及 `devpulse-hub` 飞书多维表多子表同步、Bug 子表负责人列识别、云文档原生评论 `file_type` 规范化与 `99992402` 官方全文评论降级回写及完成时自动标记已解决；**团队部署请同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；数据库 Schema 仍为 v9，无破坏性迁移，升级桌面端同步获得个人模式 Bitable 评论 99992402 静默收敛与 `field_violations` 报错明细展示）。
+- **1. Bug 子表记录未进待认领池修复（双根因闭环）**：
+  - **多维表多子表全量同步**：修复 Hub `fetch_binding_source_items` 在粘贴带 `?table=...` 的常见飞书多维表链接时只同步单一主子表、遗漏同一多维表内 Bug 子表的问题；现对齐个人版逻辑自动枚举 Base 下全部子表（自动避让同项目已单独绑定的其他子表，列举失败时回退原 `table_id`），并按子表名（如 `Bug列表` / `缺陷清单`）自动归类胶囊 `category = "bug"`，同时隔离跨子表回写的字段映射配置。
+  - **Bug 子表「测试人 / 测试负责人」不抢占待认领池**：修复 `devpulse-feishu::parser` 将 `"测试人"` 归入 `is_assignee_col_name` 且主负责人列为空时继续扫描其他人员列导致未指派 Bug 被误派给已绑定 QA 而跳过待认领池的问题；现将测试人/测试人员/测试负责人/发现人/提报人/验收人统一归入非研发指派列，表内存在明确主负责人列时严格以主负责人列为准。
+- **2. 飞书原生评论接口 `99992402` 修复与可操作指引**：
+  - **拦截非法 `file_type`**：飞书官方 Drive 评论 API（`/open-apis/drive/v1/files/:token/comments`）仅支持 `doc`/`docx`/`sheet`/`file`/`slides`，不支持 `bitable` 与未解析的 `wiki`；新增 `normalize_drive_comment_file_type`，对多维表直接跳过 Drive 评论接口（个人版亦不再因 `bitable` 返回 `99992402` 报同步警告），对旧版 `/docs/`（`doccn...`）自动切换 `file_type=doc`（并在 `docx` 返回 `99992402` 时自动以 `doc` 重试一次），对 Wiki 节点落盘解析后的真实 `file_type` 至 `source_meta_json`。
+  - **原生回复端点 `99992402` / `404` / `405` 自动降级官方全文评论**：飞书 Drive v1 官方未开放 `POST .../comments/:id/replies`，`reply_drive_comment` 在该端点返回 `99992402`/`404`/`405` 时自动降级调用官方 `POST /open-apis/drive/v1/files/:token/comments`（标准 `reply_list.replies[].content.elements` 结构），并在 `done` 阶段追加调用 `PATCH .../comments/:id`（`{"is_solved": true}`）标记原评论已解决，同时在 `last_writeback.mode` 落盘实际命中模式（`thread_reply` / `global_comment_fallback`）。
+  - **错误明细透传与排查文档**：`call_json` 与 `parse_feishu_json` 完整透传飞书响应中的 `error.field_violations`、`error.permission_violations` 与 `error.log_id`，`classify_feishu_doc_error` 与 [feishu-docs.md](feishu-docs.md#45-飞书原生评论接口与-99992402field-validation-failed排查指引) 补齐评论权限清单、应用版本发布与文档协作者授权指引。
+
+## devpulse：合入全链路模拟脚手架与 6 项缺陷修复并新增桌面端双层单实例保护（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 无需停服改库）**：本次包含 Hub 服务端确认执行旧卡片令牌清理、群定向提单前导 `@` 提及解析、断网/重启 Outbox 回写成功后飞书群卡片自愈与 `feishu_status` 同步刷新，以及沙箱飞书 Open API 基址与 Outbox 节奏环境变量覆写（未设置时严格沿用官方默认域名与退避策略）；**团队部署请同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；数据库 Schema 仍为 v9，无破坏性迁移，升级桌面端后同步获得双层单实例防双开保护与前端列表/展示修复）。
+- **1. 桌面端双层单实例保护（防双开并发访问本地数据库）**：
+  - **进程级唤醒与拦截**：在 `apps/desktop/src-tauri` 首位注册 `tauri-plugin-single-instance`（未显式设置 `DEVPULSE_DATA_DIR` 隔离目录时默认启用）；重复启动桌面端时自动唤醒并置顶已有主窗口（含最小化到系统托盘场景，静默 `--minimized` 参数不误弹窗口）并立即退出新进程，不进入初始化、不触碰 `devpulse.db`；`--git-hook` 钩子调用在 `main.rs` 前置返回不受影响。
+  - **数据目录级独占文件锁**：新增 `instance_lock::DataDirLock`（`<data_dir>/.devpulse.instance.lock`，基于 Rust 标准库 `File::try_lock` 调用 Unix `flock` / Windows `LockFileEx`），在 `Store::open` 与 `converge_after_restart` 之前严格拦截任何指向同一数据目录的并发实例（如不同安装包/开发版撞库），弹可读中文提示后安全退出；内置 8 秒重启交接重试窗口并在应用内静默更新重启前主动释放锁，数据目录迁移时同步对目标目录加锁并先释放旧锁句柄再清理旧目录；异常崩溃由内核自动回收锁，绝不遗留死锁。
+- **2. 合入 6 项全链路缺陷修复（基于最新 `main` 核对冲突去重并补齐遗漏点）**：
+  - 修复确认执行漏消旧卡片令牌：`feishu_bot.rs` 的 `report_result` 与 `handle_hub_confirm_action` 推进卡片阶段时统一消费该胶囊全部未消费旧令牌，杜绝旧按钮重放；
+  - 修复群定向提单前导 `@` 提及解析：`feishu_sync.rs` 新增 `strip_leading_at_mentions` 剥离前导 `@人名` 后再解析 `#project` / `/project` 与正文；
+  - 修复断网/重启后 Outbox 补写卡片滞后：`drain_writeback_outbox_once` 补写成功后主动调用 `sync_capsule_card_now` 原位自愈飞书群卡片；
+  - 修复过期飞书状态标签：`record_last_writeback` 回写成功时同步更新 `source_meta_json.feishu_status`；桌面端 `CapsulesPage.tsx` 列表卡片与详情弹窗统一通过 `shouldShowFeishuStatusPill`（结合 `capsuleDisplayStatus` 含 `stopping` 态）隐藏过期初始态及与当前胶囊态重复的标签；
+  - 修复 `FeishuPage.tsx` 绑定与条目列表空/非数组防御保护；
+  - 修复 `TeamBackup.tsx` 最近快照时间与字节数间距规范化（` · ` 分隔）。
+- **3. 合入全链路模拟测试脚手架、10 大领域矩阵测试与 CI 接入**：
+  - 合入假飞书服务器 + 沙箱 Hub + 假 Agent 四端断言脚手架、`e2e_lifecycle`、`e2e_fault_injection`（7 大异常注入）、`e2e_full_matrix`（10 大领域矩阵）、可视化演练驱动脚本、`scripts/run-e2e-sim.sh` 及 `.github/workflows/ci.yml` 的 `e2e-simulation` 作业，并同步让 `feishu_bot::diagnostics` 体检接口遵循 `DEVPULSE_FEISHU_OPEN_BASE` 覆写。
+- **4. 主线构建与单测回归修复**：
+  - 修复 Windows 下 `apps/desktop/src-tauri/src/diagnostics.rs` 的 `GlobalFree` 导入路径（移至 `windows_sys::Win32::Foundation::GlobalFree`），恢复 Windows NSIS 安装包构建；
+  - 修复 `crates/devpulse-runner/src/agents/store_install/mod.rs` 免仓库项目规则单测的文件名（`RULE.md`）与 Base64 编码（`PkgFile::new`），恢复 CI 绿灯。
+
+## devpulse：Windows 全链路实测 7 项未过问题修复（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 无需停服改库）**：本次修复包含飞书迭代分组自动识别、取消三处同步终态证据、胶囊评论与飞书文档评论双向回写等 Hub 服务端能力升级，**团队部署请同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；数据库 Schema 仍为 v9，无破坏性迁移，旧版桌面端可兼容新版 Hub，升级桌面端后同步获得共享中心免仓库安装、Windows 剪贴板原生复制、文档全文评论 `@` 转任务与代理感知自动更新修复）。
+- **1. 飞书迭代分组为空修复**：`devpulse-feishu::intake_fields` 将 `待排期 / 未排期 / 待规划 / 需求池 / Backlog` 区分识别为版本/迭代列的未排期兜底桶，不再把真实飞书「需求管理」表（如 `迭代版本` 含 `v1.0 / v1.1 / 待排期`）误判为「版本与状态混合语义不明确」；新增 `suggested_default_group`，提单未指明版本号时自动落入 `待排期`（含存量 `Auto` 绑定自动生效），指明 `v1.1` 时精准写入 `v1.1`。
+- **2. 取消三处同步终态证据加固**：修复 `sync_capsule_cancelled_in_tx` 遗漏 `stopping` 态在途派活的问题；扩展多维表取消状态候选词并新增受限单选表降级兜底——若多维表状态列不含「已取消」选项且无备注列，自动在描述列末尾 `[DevPulse:...]` 之前写入 `[已取消 · 操作人]` 终态留痕；同时在 `capsules.source_meta_json` 完整落盘 `last_card_sync`（飞书群卡片终态修订号与结果）与 `last_writeback`（多维表/评论回写明细），确保卡片、胶囊与多维表三处终态均有可审计证据。
+- **3. 共享中心安装失败修复**：免仓库/未绑定本地目录的团队项目安装项目专属规则（`rule`）时，自动转为 DevPulse 会话规则在派活时按项目隔离注入（并附明确提示），不再硬报错阻塞安装；修复 Windows 下 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 误拦 OneDrive/Cloud Files 目录与 `core.autocrlf=true` 导致 `\r\n` 规则标记校验失败；修复 `StoreInstall` 异步加载 Agent 列表时默认目标为空的问题。
+- **4. 飞书文档 `@` 转任务修复**：移除个人飞书评论拉取接口的 `is_whole=false` 限制，恢复全文评论与局部划词评论全量同步；兼容 `person.open_id` / `mention_user.user_id` 等多种飞书评论 `@` 元素格式；在 `NewTaskPage` 完成飞书条目转任务后立即刷新侧栏 `@我` 计数，并在团队已连接但未配个人飞书时于「飞书文档」页提示一键前往「协作胶囊」查看团队同步条目。
+- **5. 评论回写全链路打通**：`devpulse-feishu::api` 新增 `reply_drive_comment` 接口；`POST /api/capsules/{id}/comments` 在桌面端提交回复时自动入队 `bitable_writeback_outbox`（`supplement`），多维表来源胶囊回写描述/备注列（保留 `[DevPulse:...]` 标记），飞书文档评论 `@` 提及来源胶囊（`feishu_mention`）全生命周期（认领/释放/评论/完成/取消）自动回复对应飞书原评论。
+- **6. 诊断复制 Windows WebView2 兜底修复**：桌面端新增原生 Rust 命令 `copy_to_clipboard`（Windows 采用 Win32 `CF_UNICODETEXT` 剪贴板 API 带占用重试，macOS 走 `pbcopy`，Linux 依次兼容 `wl-copy`/`xclip`/`xsel`）；`copyTextToClipboard` 在 Tauri 运行时优先走原生系统剪贴板并保留 Web Clipboard / `execCommand` 兜底，彻底规避异步采集诊断后用户激活态过期导致复制失败的问题。
+- **7. 自动更新提示代理继承与失败退避恢复**：`updater.rs` 每次检查更新动态继承进程环境变量与 Windows/macOS 系统代理（同时作用于 GitHub API 与 `tauri-plugin-updater`）；`autoUpdate.ts` 启动检查失败时改为 `60s → 5m → 15m` 退避重试并在 `online` / 窗口恢复聚焦时立即补检（不再因启动瞬时网络/代理未就绪而静默死等 6 小时），静默发现新版本时同步展示顶部横幅与轻量提示。
+
+## devpulse：Agent 列表简洁化与二级详情页改版（Hub 同步：无需升级 Hub，纯桌面端界面重构，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端「设置 → Agent」列表与二级详情页重构，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **Agent 列表简洁化（替代原展开长列表）**：
+  - 后台静默探测已安装 Agent 的登录态并缓存至全局状态，主列表严格按**「已安装已登录 → 其他已安装」**优先排序；
+  - 所有未安装的 Agent 默认折叠为单行计数条（`未安装 [N]`），按需点击展开查看；
+  - 每个 Agent 仅保留紧凑一行（官方图标 + 名称/默认/更新/冲突轻标签 + 单项状态灯与版本号 + 启用开关），切开关原地更新不触发冗余全扫。
+- **点击进入二级详情页（7 项核心信息与操作一站式收口）**：
+  - 点击任意 Agent 行钻取至独立二级详情页（顶部提供「返回 Agent 列表」与「重新检测」入口），完整呈现并可直接操作：**版本**（含当前/最新版、检查更新与一键升级）、**登录态**（含账号摘要、分阶段探活诊断、Codex 配置交互修复与登录指引）、**代理**（展示当前继承的系统/环境代理来源、脱敏代理端点与回环 `NO_PROXY` 放行状态）、**安装来源**（安装方式、上游来源与可复制可执行文件路径）、**默认模型**（直选即时保存）、**推理强度**（按双主题 S3a `.preset-chip` 档位直选即时保存）与**重新检测**；
+  - 完整保留原生规则只读透视、Skills/MCP 差量启停与冲突处置以及「高级配置」（原生/ACP 双驱动协议、自定义路径与启动参数）。
+
+## devpulse：首次欢迎页精致化（品牌视觉、一句话价值与开始设置）（Hub 同步：无需升级 Hub，纯桌面端界面升级，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端首次欢迎体验与视觉质感优化，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **首次欢迎页精致化（参考桌面工具留白质感，使用 DevPulse 自有品牌与双主题令牌）**：
+  - 首次启动或重进首装引导时，新任务页以居中留白的独立欢迎画布呈现，不再把引导卡片与空任务输入框叠挤在一起；
+  - 欢迎页聚焦「DevPulse 深浅自适应品牌视觉徽标 + 一句话核心价值 + 轻量本机能力说明 + 主按钮「开始设置」」，底部收敛「跳过引导 / 加入团队 / 环境自检」克制次级入口；
+  - 点击「开始设置」进入三步快速上手向导（选 Agent → 选项目 → 示例任务），支持随时返回欢迎页或一键跳过直达工作台；全量样式严格绑定 `palette.css` 双主题语义令牌并通过对比度与静态门禁校验。
+
+## ACP 启动自适应超时、专家模式收敛与保留预设 Chip 选中态统一（Hub 同步：无需升级 Hub，纯桌面端与 Runner 优化，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端与本机 `devpulse-runner` 执行引擎优化，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），旧版 Hub 无需重启或升级，升级桌面端即可生效。
+- **ACP 超时改为自适应（按历史启动耗时自动放宽 + 冷启动自动识别），取消手工调秒**：
+  - `devpulse-runner::agents::acp` 为每个 ACP Agent 记录最近成功启动耗时样本并持久化至本机 SQLite `meta["acp_startup_history_v1"]`：根据历史均值与峰值自动计算并放宽等待上限，发生连续超时时按阶梯自动退避放宽（成功后清零）；
+  - 自动识别冷启动（进程内首次启动、从未成功启动或距上次成功已超过 30 分钟闲置），冷启动时自动 2× 放宽（握手上限 180s、建会话上限 360s），在探活、模型枚举与真实派活全链路生效；
+  - 新增 `acp_adaptive_status` 与 `acp_reset_adaptive_defaults` 后端命令支持只读观测与一键恢复默认（清空已学习样本与冷启动缓存）。
+- **ACP 启动设置收敛与全站专家模式打通**：
+  - 「设置 → Agent」原「ACP 启动与超时」收敛为「启动与连接」：普通模式仅展示一句大白话说明（「首次启动或电脑较忙时会自动多等一会儿，并按历史启动耗时动态放宽，无需手动设置」）与「恢复默认」按钮；
+  - 专业排查视图统一接入全站「专家模式 → ACP 启动与超时参数」（默认关闭），开启后展示只读自适应启动档案与探活诊断日志目录入口，彻底移除用户手工调秒数的输入框与秒数预设按钮，同步更新探活面板与失败引导文案。
+- **保留的预设 Chip 选中态按双主题设计令牌统一**：
+  - 引入 `.preset-chip` 与 `button.chip.on` 标准七态样式（S3a：`--accent-subtle` + `1px --accent-border` + `--accent-text` + 字重 `500` + 悬停/按下/焦点/禁用闭环），将设置页全部 5 组保留预设（自动归档闲置天数、知识库核心内容/索引 Token 上限、工作区磁盘配额/数量上限）从混用的实心主按钮（`.btn.primary`）统一为 `.preset-chip`，补齐 `role="group"` 与 `aria-pressed` 并纳入 `filter_chip_style.test.ts` 自动化门禁守护。
+
+## Codex `config.toml` 布尔类型错误精准定位、true/false 交互修复与自动重跑 AI 连通测试（Hub 同步：无需升级 Hub，纯桌面端修复，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端与 Runner 层本机 Codex 配置诊断修复，不涉及 Hub 服务端接口或数据库变更（Schema 仍为 v9），无需升级 Hub。
+- **报错行原文、前后上下文与具体开关精准定位**：升级 `devpulse-runner::codex_config`（基于 `toml_edit::Document` 保留精确字节 span 与行号），支持定位空表 `{}`、多键子表（如 `[features.multi_agent]`）、任意嵌套布尔路径（如 `analytics.enabled`、`mcp_servers.*.enabled`）及仅含行号的报错，返回具体哪一个开关被写成了表/错误类型与脱敏后的报错行原文及前后上下文（邻近凭据自动打码）；即使在 TOML 语法错误或无法推断具体开关名时，也直接展示定位行上下文而不再让用户自己翻行；同时补全 `codex::probe` 对 `configWarning` / `stderr` 配置错误的捕获，避免坏配置被静默吞掉。
+- **「设为 true / 设为 false」双按钮交互修复与表头保护**：支持按用户显式选择（`codex_config_repair(choices)`）精准改写目标开关，修正原配置无显式 `[features]` 父表头时替换子表导致表头丢失的风险，并在写入前先生成 `.bak` 原子备份、落盘回读与隔离 `CODEX_HOME` 跑 `codex features list` 校验（失败自动回滚）；支持多处错误逐项修复。
+- **修复后全入口自动重跑 AI 连通测试**：新增通用交互组件 `CodexConfigFixer` 并接入环境自检中心（`EnvCheckPage`）、报错卡片（`HumanErrorCard`）、新任务页、Agent 设置页与胶囊恢复面板，用户点选「设为 true」或「设为 false」并校验通过后立即自动重跑 5 秒 AI 连通实测并回显最新回执与状态。
+
+## 反馈与诊断页响应式布局修复、入口合并与定时自动检查更新（Hub 同步：无需升级 Hub，纯桌面端更新，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端 UI 布局修复与自动更新定时自检功能，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），无需升级 Hub。
+- **关于页「反馈与诊断」布局修复与入口合并**：将「遇到问题或建议」行改为上下分行（`Row stack`）+ 可换行按钮组（`.about-diag-actions`），并补齐 `.fr` 表单行防挤扁最小宽度与 `≤720px` 窄屏响应式分行规则以及弹窗底部按钮换行，彻底解决左侧文案被挤成竖排与按钮溢出问题；合并移除「本机信息」中重复的「诊断包」行，整页仅在「反馈与诊断」保留唯一的「导出脱敏诊断包」入口。
+- **启动时 + 每 6 小时定时自动检查更新与非打扰提示**：新增后台更新调度器（`autoUpdate.ts`），默认开启——应用启动延迟 1.5 秒静默检查一次，之后每 6 小时自动静默检查（并在休眠唤醒/切回前台/网络恢复满 6 小时后自动补检）；发现新版时通过顶部非打扰横幅提示并支持「一键更新并重启」（已点「稍后提醒」的同版本不再反复打扰，发现更新版本后自动重新提示；静默检查网络异常不弹报错）。「设置 → 关于」新增「自动检查更新」开关（持久化至本地 SQLite `meta`），关闭后立即停止后台自检并随时可重新开启。
+
+## 新任务页信息密度精简、可继续任务筛选与分项专家模式开关（Hub 同步：无需升级 Hub，纯桌面端 UI 渐进披露升级，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端界面渐进披露与交互精简，不涉及 Hub 服务端接口或数据库结构变更（Schema 仍为 v9），无需升级或重启 Hub，升级桌面端即可生效。
+- **新任务页默认只留任务输入与必要状态（渐进披露）**：
+  - 移除输入框上方常驻的 4 组执行开关排与输入卡片底部常驻的知识注入区块，统一收进输入栏右侧「高级」折叠面板，默认不展开；仅当用户主动偏离默认配置（如开启「先看方案，再动手改」「直接改当前目录」「随便聊聊」或「关联需求」）时，在输入卡片内呈现可一键关闭的轻量状态标签。
+  - 执行选项文案全面人话化（工作方式改为「独立副本（推荐）/ 直接改当前目录」，开关改为「先看方案，再动手改」与「随便聊聊（不改项目）」）。
+  - 移除新任务页重复的黄色「未绑定本地目录」大横幅与 `.ai/`/`docs/` 模板打扰横幅，将未绑定提示收敛进 `ReadyLine` 紧凑单行（`未绑定本地目录（仅分析与问答） · 绑定目录… · 共享知识库`）。
+- **砍掉重复快捷入口排，最近任务仅保留可继续项（最多 3 条写清下一步）**：
+  - 移除与侧栏重复的 7 项快捷入口按钮排；
+  - 「最近任务」改为仅筛选三类真正可继续的事项——**待确认/待审批**、**有未提交改动**、**刚完成待查看**，最多展示 3 条并写清明确下一步动作；无可继续任务时整块消失，保持新任务页干净透气（空间无任何历史任务时仍保留安全只读示例任务）。
+- **分项独立专家模式与一键总开关（默认全关）**：
+  - 在「设置 → 外观与常规」提供 **专家模式总开关（一键全开 / 全关）** 及 **5 项独立子开关**，默认全部关闭：
+    1. **Token 用量账单**：关闭时普通界面不暴露任何 token 细目及本机 Skills / 外部服务固定前缀开销估算；
+    2. **知识注入细目与任务类型**：控制文档分层（核心/参考/全文/节选）、系统指令/外部工具说明、去重统计与手动指定任务类型；
+    3. **规则冲突裁决明细**：关闭时仅展示温和简讯，开启后展开完整规则/Skills/外部服务裁决细节与处置动作；
+    4. **ACP 启动与超时参数**：关闭时在「设置 → Agent」隐藏秒数预设与输入框，采用自动超时与冷启动放宽策略；
+    5. **多设备同步（实验性）**：默认关闭，在设置侧栏与概览链路图中均不露出入口，开启后恢复展示。
+
+## 全量 Agent 接入排查修复：全驱动代理/PATH 热刷新、登录态纠偏与 ACP 模型/模式热切（Hub 同步：无需升级 Hub，纯桌面端修复，Schema 仍为 v9）
+
+- **Hub 同步说明**：本次为纯桌面端与 Runner 层 Agent 接入修复，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），无需升级 Hub。完整逐 Agent 接入排查矩阵与真机验证清单见 [agent-integration-matrix.md](agent-integration-matrix.md)。
+- **全驱动代理继承、回环 `NO_PROXY` 与可刷新 PATH 扫描**：`devpulse-runner::env` 将 `TOOL_PATH` 升级为可热刷新快照，补充 Unix 登录 Shell 代理与证书环境变量继承，并把 `resolve_proxy_env_overrides` + 强制本机回环 `NO_PROXY` 统一推广至 Codex (`appserver`/`codex`)、Claude/Grok (`stream_cli`/`run_short_cli`) 与知识库问答 (`kb_qa`) 全部驱动；Windows 补全 CodeBuddy/WorkBuddy/Claude/nvm/fnm 安装目录与 Codex `.cmd`/`.bat` 垫片兜底；修复 `discovery_cache` 永久负缓存未找到 CLI 的问题（强刷同步刷新 PATH 快照）。
+- **Claude / Grok / 自定义 Codex 登录态与模型列表修复**：
+  - **Claude Code**：正确解析 `claude auth status` 新版 JSON（修复原代码展示 `"{"`、未判 `loggedIn=false`、超时伪造就绪与潜在邮箱/orgId 泄露），并将 `sonnet`/`opus`/`haiku` 官方别名置顶且只读合入 `~/.claude/settings.json` 中的默认模型；
+  - **Grok**：修复未登录时 `grok whoami` 返回退出码 0 + `"Not logged in"` 误报已登录及明文露出邮箱的问题，过滤未登录 `grok models` 返回的 `default` 占位模型；
+  - **Codex 自定义路径**：补齐 `account/read` 登录态校验；
+  - **Gemini & Cursor**：`gemini` 默认参数升级为 `--acp` 并在 `AcpClient` 内置 `--acp` ↔ `--experimental-acp` 未知参数双向自动回退；`cursor` 增补 `agent` 二进制别名。
+- **ACP 模型/模式热切、双驱动配置与 Windows 一键安装修复**：修复 Antigravity (`agy`) 同时返回 `models.availableModels` 与 `configOptions` 导致选模型静默失效的问题（按模型来源对齐 `session/set_model` / `session/set_config_option` 并互为兜底）；支持 OpenCode / Antigravity 等 ACP 服务端按只读/执行阶段自动热切 `plan`/`build`/`accept-edits`/`auto`/`default`；`agent_models` 不再把空列表写入内存死缓存；设置页编辑面板开放原生 / ACP 驱动协议切换；新任务页重新检测同步清理模型缓存；Windows 安装白名单补齐 `claude`/`opencode` 并在 PowerShell 启动前刷新注册表 User+Machine PATH。
+
+## 三步首次向导、环境自检中心与飞书绑定 5 步流水线（Hub 同步：需同步升级 Hub，Schema 仍为 v9，无需改库）
+
+- **Hub 同步说明（团队版需同步升级 Hub · Schema 仍为 v9 · 协议 1 向下兼容）**：团队版飞书自动体检与双向验证消息回执新增 3 个 Hub 接口：`POST /api/feishu/bot/diagnostics`（自动探测应用凭证、机器人版本发布、可用范围与已入群、以及 `hub_feishu_bindings` 表格/文档协作者权限）、`POST /api/feishu/bot/verify/send`（向当前已绑定成员发送带 5 分钟短令牌确认按钮的验证卡片）与 `GET /api/feishu/bot/verify/status`（查询双向回执状态），并在 Hub 卡片回调 `handle_hub_card_action` 优先处理验证确认并原位更新绿卡及经 SSE 推送 `feishu_verify_confirmed`。**Schema 仍为 v9 无需改库**；团队部署请同步升级并重启 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），未升级旧版 Hub 下桌面端会优雅提示升级而不影响既有派活。单人本地模式无需 Hub。
+- **三步首次引导向导（选 Agent → 选项目 → 示例任务，可跳过可重进）**：升级首装体验为清晰的 3 步引导（`OnboardingWizard`）：① 选 Agent（优先突出本机已安装的主流 Agent，实时探活并提供一键安装/登录与团队加入入口）；② 选项目（选择本地 Git 目录或「暂不选项目 · 随便聊聊」，首装添加项目不再弹 `.ai/` 模板打断框）；③ 示例任务（3 张「只看不改 · 放心试跑」只读示例卡，点一下填入或立即运行）。每步支持一键「跳过引导」，并可在侧栏空间菜单、「设置 → 外观与常规 / 环境自检 / 关于」及新任务页快捷条随时重进。
+- **环境自检中心与 5 秒 AI 连通实测回执**：在设置页新增「环境自检」独立分区（侧栏空间菜单与新任务页可一键直达），一页清晰呈现 **Agent 登录状态 / 模型配置（含 Codex `config.toml` 检查）/ Hub 团队中心 / 飞书配置 / Git 与目录读写权限** 五大维度；新增 `env_self_check` 与 `agent_connectivity_test` 后端命令，提供不写任务表、不改文件的 **5 秒 AI 连通实测**，返回真实响应耗时与模型回复预览，每项失败均附人话原因与一键修复指引（安装/登录、自动备份修复 `config.toml`、重连 Hub、跳转飞书 5 步配置、打开目录等）。
+- **飞书绑定 5 步流水线、自动体检、验证消息双向回执与成员默认绑定码折叠 OAuth**：
+  - 个人版与团队版共用 5 步可见流水线（① 创建/连接应用 → ② 建立实时通道（统一展示「取令牌 → 建长连接 → 等首帧」）→ ③ 自动体检 → ④ 精准直达修复 → ⑤ 验证消息双向回执）；个人版扫码建应用后自动共享凭据给本地「飞书文档」，消除双应用割裂。
+  - 自动体检调用真实飞书 Open API 检测应用凭证、版本发布与长连接、可用范围与机器人已入群列表（`im/v1/chats`）、以及已绑定多维表/云文档权限，精准区分缺少应用 API 权限（`99991672` 等，直达 `/app/{id}/auth`）与未添加机器人为文档协作者（`91403` / `1254302` 等，直达文档原文并给出「`…` → 更多 → 添加文档应用」步骤）。
+  - 一键「发送验证消息测试」后桌面端实时显示双灯回执（① 发出测试卡片 → ② 飞书端点击确认回执），用户在飞书点卡片按钮后原位更新绿色确认卡并实时推送回执至桌面端亮绿。
+  - 团队成员「我的飞书账号」默认展示零配置 6 位绑定码主路径，将易触发 `20029` 的浏览器 OAuth 入口默认折叠进「其他绑定方式」展开区。
+
+## 任务终止状态机、计时冻结与无响应看门狗自动结算（Hub 同步：推荐同步升级 Hub，Schema 仍为 v9，无需改库，兼容旧版 Hub）
+
+- **Hub 同步说明（推荐同步升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次同步扩展 `devpulse-hub` 支持派活「终止中（`stopping`）」中间态回写、胶囊接口透出 `dispatch_status` 及启动/后台僵尸派活看门狗自动结算，**团队推荐同步升级 Hub 与桌面端**以获得任务页、右侧栏、列表、胶囊与飞书卡片五端「终止中 → 已停止 / 已取消」完全一致体验；未升级旧版 Hub 时桌面端可向下兼容正常运行（仅终态回写取消）。
+- **修复点终止/取消后继续读秒与顶部/右侧状态分裂**：修复 0 回合已停止任务仍无条件挂载 `LiveStatusCard` 导致出现「已用时 9:23:57 / 已等待 33837 秒」与顶部「正在工作」而右侧「已停止」分裂的缺陷；新增前端同源状态选择器 `taskState.ts`，统一驱动顶栏终止按钮、主区进度卡、右侧 `SessionInfo`、左侧任务栏、悬浮卡、概览与协作胶囊，并彻底阻止终态或归档任务继续读秒。
+- **终止状态机与计时冻结（全驱动超时强制结算）**：点击终止/取消或飞书卡片停止后立即进入「终止中（`stopping`）」态并在前后端同源冻结计时（丢弃迟到的 `delta`/`item_live`/`streaming` 进度，不可解冻或覆盖文案）；`Engine::interrupt` 为 Codex / ACP / Claude / Grok 流式 CLI 及准备阶段统一挂载终止宽限超时看门狗，子进程正常回收即置「已停止」，超时未退则强杀子进程树并通过 `Store::converge_task_stopped` 同事务原子结算任务、会话、回合（结束时间对齐冻结时刻）与作业。
+- **长时间无响应看门狗与历史卡死任务启动自动清理**：新增准备/启动期无响应看门狗（默认 180 秒自动结算，杜绝 0 回合永久卡死）；补全回合静默看门狗对 ACP / Claude 长驻 / Codex 全驱动进程回收；Hub 新增启动及每 60 秒僵尸派活看门狗（`stopping` 超 2 分钟强结为 `interrupted` + 取消胶囊刷卡，`running` 超 6 小时自动结算为 `failed`）；桌面端启动 `converge_after_restart` 全覆盖清理历史 0 回合卡死 `active` 任务、孤儿 `active` 任务、缺失 `ended_at` 回合以及任务已停但回合残留 `running` 的分裂脏数据。
+
+## 桌面端深浅双主题设计令牌统一、规范七态闭环与 20 类组件迁移（Hub 同步：无需升级 Hub，纯桌面端视觉与交互系统升级，Schema 仍为 v9）
+
+- **Hub 同步说明（无需升级 Hub）**：本次为纯桌面端双主题设计令牌与组件状态重构，不涉及 Hub 服务端接口或数据库结构变更（Schema 仍为 v9），旧版 Hub 无需重启或升级，升级桌面端即可生效。
+- **单一色彩令牌源与幽灵变量清零**：以 `apps/desktop/src/palette.css` 统一收口 121 个浅/深双主题语义令牌（背景海拔、文字层级、1px 边框、强调色、悬停/按下/选中阶梯、禁用/焦点环、成功/警告/危险/信息/Diff/选字高亮、状态灯与阴影），彻底移除 `styles.css` 顶层双套短别名与旧过渡桥，修复迁移向导 `.mig-step-btn` 未定义变量 `--fg` / `--fg2`。
+- **双轨选中态重构（选中高于悬停，消除 6 种样式冲突）**：拆除 `styles.css` 末尾一刀切中性灰覆盖补丁，将 20 类组件（C01–C20）收敛为 S1a 侧栏中性微描边选中、S1b 主区/浮层中性微描边选中（含全局搜索 `.sp-row` 与菜单单选项蓝色对勾）、S2 深浅同构分段滑块与 2px 强调下划线页签、S3a 筛选激活胶囊（强调柔底 + 1px 强调描边 + 强调文字）、S3b 可选定方案/配置卡（强调柔底 + 1px 强强调描边）与 S3c 实底开关/复选/单选。
+- **规范七态交互闭环与 1px 边界**：全面废除按钮与可点胶囊的 `filter: brightness()`，为按钮、导航、任务行、列表行、菜单项、分段项、筛选胶囊与可点卡片补齐默认 / 悬停 / 按下（`:active`）/ 选中 / 禁用 / 键盘焦点（`:focus-visible`）/ 危险完整七态；拆除 7 处深色层级塌陷临时补丁；收敛全站 32 处 `.5px` / `.75px` 亚像素描边为整数 `1px`。
+- **硬编码、即兴混色与状态灯收口 + 自动化门禁**：改造 `ErrorBoundary.tsx` 崩溃兜底页与 `TeamPage.tsx` 内联色值为双主题语义令牌；收口 170+ 处语义即兴 `color-mix()` 与额度告警色；统一 9 套状态灯类名至 `--light-*` 信号色并修复 `.nt-recent-dot.done` 误亮绿点、`.avatar i.on` 与 `.dot-off` 语义偏差；升级 `palette_contrast.test.ts` 全矩阵 WCAG AA（≥ 4.5:1）与选中单调性校验，并新增 `design_system_gate.test.ts` 静态门禁（零未定义变量、零违规硬编码、零亚像素描边）。
+
+## App 内全链路诊断反馈、可编辑脱敏预览与诊断包导出（Hub 同步：无需升级 Hub，纯桌面端能力增强，Schema 仍为 v9）
+
+- **Hub 同步说明（无需升级 Hub）**：本次为纯桌面端诊断采集、脱敏导出与反馈入口升级，复用现有 Hub `/api/health` 与 `/api/feishu/bot/status` 接口，不涉及 Hub 服务端或数据库变更（Schema 仍为 v9），无需升级或重启 Hub，升级桌面端即可生效。
+- **App 内结构化反馈与全链路调试信息一键复制**：重构「反馈与环境诊断」弹窗，支持填写「现象 / 期望结果 / 复现步骤」与问题类型并关联任务上下文，自动采集 10 项关键调试信息——App 版本与提交号、操作系统与架构、Agent 与模型（含推理强度与权限模式）、任务/会话/回合 ID、错误原始报错、关键日志尾部、Hub 健康与版本（含延迟、Schema、Commit 与 SSE 流状态）、飞书连接状态（团队 Hub 机器人 + 本机个人机器人 + 本机文档 OAuth）、配置自检结果（Git、Codex `config.toml`、数据/执行目录、凭据库迁移）与最近状态流转，输出结构化 Markdown 方便直接粘贴到飞书或私聊。
+- **复制前可编辑预览与全链路自动脱敏**：预览区默认展开且支持直接编辑（提供「已手动编辑 / 恢复自动生成」与按节开关）；前后端双侧自动脱敏私钥、API Key/Token、JWT、飞书凭据、查询串密钥、macOS/Linux/Windows 路径用户名、UNC 共享主机、私网 IPv4/IPv6 与内网域名/Hub 地址，手动编辑区若新填入疑似敏感信息会即时提醒并在复制/导出时强制二次脱敏；剪贴板复制补充 `execCommand` 兜底。
+- **运行日志环缓冲与诊断包文件导出（与审计 I17 共用底座）**：新增 `DiagnosticsRecorder` 内存环形缓冲与有界滚动脱敏日志（`<data_dir>/logs/diagnostics.log`，上限 512 KiB 自动轮转，重启后保留上次尾部日志，并暴露全局与派活日志接口供审计 I17 直接复用）；支持通过原生保存对话框导出完整脱敏 `.json` 诊断包或 `.md` 报告，并在界面提供「打开所在目录」直达。
+- **现有反馈与诊断入口全量排查修复**：
+  - 修复 `ErrorBoundary` / 启动崩溃兜底页直接复制未脱敏原始调用栈及 `window.open` 在 Tauri WebView 中打不开 GitHub 反馈页的缺陷，改为输出含缓存版本提交号/OS 的脱敏 Markdown 并走 `@tauri-apps/plugin-opener`；
+  - 打通任务页「更多操作 → 反馈与诊断…」、无响应卡死横幅「反馈与诊断」与失败回合错误卡，自动带入当前任务/会话/回合 ID、Agent 与模型；
+  - 侧栏空间菜单与系统托盘「反馈与诊断…」自动关联当前查看任务；设置 →「关于」统一升级为全量脱敏复制与完整诊断包导出。
+
+## Antigravity（agy）ACP 超时重新检测修复、分阶段诊断与 Windows 代理继承（Hub 同步：无需升级 Hub，纯桌面端与 Runner 修复，Schema 仍为 v9）
+
+- **Hub 同步说明（无需升级 Hub）**：本次修复仅涉及桌面端与本机 `devpulse-runner` 执行引擎，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v9），旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **修复 ACP `session/new` 超时后点「重新检测」无反应**：修复任务页失败卡片忽略 `recheck` 动作及新任务页点击「重新检测」后错误卡片瞬间消失无反馈的问题；现在点击「重新检测」立即进入进行中状态、实时计时，并在结束后明确展示成功/失败原因与总耗时（任务页检测通过后支持一键「重试本回合」）。
+- **分阶段实时检测进度**：ACP 探活升级为完整三阶段「进程启动 → ACP 握手（`initialize`）→ `session/new`」（不再只测 `initialize` 导致漏报 `session/new` 超时或未登录），经 Tauri 事件实时推进每阶段状态与耗时。
+- **可配置超时与冷启动自动放宽**：设置 →「Agent」新增「ACP 启动与超时」配置组，支持自定义 ACP 握手超时（默认 30s，范围 5–300s）、`session/new` 会话创建超时（默认 45s，范围 10–600s）与「冷启动自动放宽（×2）」开关（默认开启，应对 Windows 首启杀毒扫描与 `agy` 首次引导内嵌语言服务），并在探活、模型枚举与真实派活三处统一生效，失败时还支持一键「放宽超时重试」。
+- **可执行诊断与 Windows `agy` 卡住根因修复**：
+  - **代理环境变量自动继承**：`devpulse-runner` 自动检测进程环境变量、Windows 注册表用户/系统环境变量与 WinINET 系统代理（`ProxyEnable`/`ProxyServer`/`ProxyOverride`，macOS 同步支持 `scutil --proxy`），自动注入到 ACP 子进程并强制放行本地回环 `NO_PROXY=127.0.0.1,localhost,::1`，解决 Windows 上 Go 版 `agy` 不读系统代理导致 `session/new` 直连超时卡死的问题。
+  - **stderr/内部日志捕获与阻塞归类**：不再丢弃 ACP `stderr` 与非 JSON `stdout`，探活 `agy` 时前置非交互 `agy login --status` 登录态检查并附加临时 `--log-file` 捕获脱敏尾部日志，精准识别未登录/浏览器登录阻塞、首次欢迎确认提示、代理/网络不可达与冷启动超时。
+  - **可执行诊断面板与日志入口**：失败时给出终端直跑命令一键复制、登录态检查（含无浏览器登录提示与终端登录入口）、脱敏代理检查摘要、内联查看脱敏诊断日志与「打开日志目录」（`<data_dir>/logs/agent-probe.log`）。
+
+## 全站筛选 Chip 选中态强化与视觉统一（Hub 同步：无需升级 Hub，纯桌面端 UI 优化，Schema 仍为 v9）
+
+- **Hub 同步说明（无需升级 Hub）**：本次为纯桌面端样式与无障碍交互优化，不涉及 Hub 接口或数据库变更（Schema 仍为 v9），旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **协作动态与全站同类筛选 Chip 选中态统一强化**：解除底部中性灰样式对筛选 chip 的覆盖，引入统一的深浅双主题筛选 chip 令牌（`--chip-bg` / `--chip-bd` / `--chip-on-bg` / `--chip-on-hover-bg` / `--chip-on-fg` / `--chip-on-bd`），采用强调色浅底 + 醒目强调描边 + 强调文字加粗（600），并保证深浅双主题选中态与悬停态对比度均 ≥ 4.5:1。
+- **覆盖范围与无障碍一致性**：统一覆盖概览与团队协作动态（「与我相关 / 全部动态」与「全部类型 / 胶囊交接 / 任务认领 / 飞书提单 / 待认领池 / 知识沉淀」及项目筛选）、协作胶囊类别与项目筛选、团队邀请码筛选与预设、共享中心适用 Agent 多选、飞书待处理子表切换与条目筛选、项目历史按端与版本标签筛选、全局搜索来源标签、知识库属性/跨项目参考多选、设置-Agent 原生配置标签、偏离报告历史切换与概览用量筛选激活态，并补齐 `aria-pressed` 与 `role="group"` 语义属性及自动化回归测试。
+
+## 飞书-胶囊全链路审计修复与飞书来源展示规范（Hub 同步：必须先升级 Hub，Schema 仍为 v9，已 v9 库自动幂等补列）
+
+- **Hub 同步说明（必升 Hub · Schema 仍为 v9 · 已 v9 库幂等补列不跳过）**：团队部署请**先升级 Hub，再升级桌面端**。本版 Hub 保持 Schema v9（从 v8 及以下升级时仍自动生成 `0600` 权限 `hub.db.pre-v9-*.bak` 备份并支持失败回滚；**已在 v0.2.73/v0.2.74 升至 Schema v9 的库启动时绝不跳过迁移**，自动幂等补齐 `feishu_capsule_cards.chat_name` / `cancelled_by_name` 两列并清洗历史 `capsules`/`feishu_dispatches` 脏标题）。Hub 新增 `POST /api/feishu/dispatches/{id}/bind-task` 并扩展 `pending_dispatches` 透传原提单人/绑定状态/群名；旧版桌面端可继续兼容新版 Hub，升级桌面端后获得完整的非阻塞派活、双向取消同步与飞书展示规范。
+- **标题清洗与历史回填**：`devpulse-feishu` 统一剥离飞书富文本/文本消息中的 HTML 标签（保留 `<a href>` 文本与链接及代码块）、实体与 `[团队飞书]`/`[飞书]` 前缀，跳过纯裸 URL 首行并保留 `#H-N` 编号前缀；Hub 升级与桌面端本地 SQLite 打开时均自动幂等清洗历史飞书任务标题，并从历史首轮提示词补全缺失的 `task_source`（提单人/群名）元数据。
+- **飞书来源任务列表与悬浮卡展示规范（复用飞书官方 Logo）**：复用官方彩色飞书 Logo 组件，飞书来源任务在侧栏列表标题行直接展示「飞书 Logo + 清洗后任务名」（隐藏元数据行时仍可见，开启元数据行时不重复渲染图标），悬浮卡顶部展示「飞书 Logo + 群聊名称 + 提单人 + 任务名」；协作胶囊池与详情页同步展示群名与未绑定标记，并保留既有统一来源徽标与取消权限隐藏逻辑。
+- **提单幂等、未绑定归属与群成员解析**：Hub 侧同时按 `event_id` 与 `msg:<message_id>` 去重并新增 60 秒活跃单同内容窗口去重（重投绝不覆盖卡片阶段或重复建表/发卡）；多维表新建记录遇受限单选分组列或状态列拒绝时逐级剥离降级重试；`resolve_member_name` 补齐群成员分页查询与 `contact/v3/users` 兜底；已绑定飞书成员提单归属真实 Hub 账号，未绑定成员保留真实飞书名并标记 `reporter_unbound=true`，认领分析派活透传原提单人与群名（不再误覆盖为认领人）。
+- **免仓库空工作区 Codex 线程启动卡死修复**：捕获 `codex app-server` 脱敏 `stderr` 摘要附入超时报错；`thread/start` 独立 45 秒超时并在超时/断开时回收坏进程；0 回合启动失败自动落盘 `boot_failed` 并收敛为待处理（并修复锁重入自死锁）；新增无输出静默看门狗（默认 90 秒预警、180 秒自动中止回收，审批期间自动暂停）；桌面端 `HubDispatchBridge` 改为异步启动派活，杜绝启动期间阻塞审批/取消轮询。
+- **全链路完成与取消状态一致性**：`report_result(completed)` 同步收敛关联胶囊为 `done`、推进卡片终态并经 Outbox 回写多维表「待验收」；桌面端认领后即时 `bind-task` 绑定本地 `task_id`，桌面端停止/删除、`/api/capsules/{id}/cancel` 与飞书卡片取消全链路双向联动，消费全部旧版卡片令牌并记录真实取消操作人（`cancelled_by_name`），严格保留仅认领人/提单人/管理员取消权限与审计留痕，认领/完成/取消全部纳入 `bitable_writeback_outbox` 统一回写防乒乓。
+- **发版流水线严格 SemVer 2.0.0 前置校验（修复 v0.2.75 打包失败）**：修复 `v0.2.75-v2-rust.03623308` 因纯数字带前导零短提交号违反 SemVer 2.0.0 §9 导致 Windows NSIS Tauri CLI 报错中止的问题；在 `.github/workflows/release.yml` `prepare` 阶段与 `apps/desktop/scripts/generate-latest-json.mjs` 前置严格 SemVer 2.0.0 校验，对齐 `build.rs`/`updater.rs`/`displayVersion` 对纯版本号与 `g` 前缀短 SHA 的兼容，并改用纯 SemVer 标签（`v0.2.76` 起）发版。
+
+## 已认领胶囊取消/停止权限漏洞修复与审计留痕（Hub 同步：必须同步升级 Hub，Schema 仍为 v9，无需改库）
+
+- **Hub 同步说明（安全必升）**：本次修复涉及服务端越权拦截与审计留痕，**团队请务必同步升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制；Schema 仍为 v9，无需二次改库或停服迁移）。Hub 新增 `POST /api/capsules/{id}/cancel` 并在 `/api/capsules/{id}/status`、`POST /api/capsules/{id}/release`、`DELETE /api/capsules/{id}` 及飞书群卡片「停止 / 取消」回调中统一强制校验权限与落盘审计日志，旧版 Hub 无法拦截非管理员项目维护者越权取消。
+- **权限边界严格收紧**：已认领/处理中胶囊的取消与停止操作严格仅限**认领人（执行成员）、提单人（含已绑定飞书 `open_id` 的原提单人）或团队管理员**，移除了飞书卡片回调中普通项目维护者越权取消他人已认领胶囊的漏洞，并封堵经由 `/status` 传 `cancelled` 绕过的路径。
+- **按钮隐藏 + 服务端 403 拒绝 + 审计日志**：桌面端协作胶囊列表与详情页根据服务端 `can_cancel` 与本地身份双重判断，对无权成员彻底隐藏「取消 / 停止」按钮；任何越权 API 或飞书卡片取消尝试均由服务端拒绝（HTTP `403` / 飞书卡片警告提示）并强制提交追加式审计日志（`capsule.cancel_denied` / `capsule.cancel`），可在「团队 → 审计日志」查看完整记录。
+
+## 飞书群提单分组字段语义自动识别、版本/状态双语义填充、流转同步与字段映射（Hub 同步：需先升级 Hub 至 Schema v9，再升级桌面端）
+
+- **Hub 同步说明**：`devpulse-hub` Schema 由 v8 升至 v9（启动升级前自动备份 `hub.db.pre-v9-*.bak`，失败自动回滚），`hub_feishu_bindings` 幂等新增 `intake_config_json` 列，`/api/health` 的 `features` 新增 `feishu_intake_mapping`，并新增 `GET /api/projects/{id}/feishu-bindings/{bid}/fields` 读取多维表列定义、选项及分组语义识别结果。请**先升级 Hub，再升级桌面端**；旧版桌面端与新版 Hub 完全兼容。
+- **绑定时自动识别分组字段及选项语义（绝不乱猜）**：绑定飞书多维表源时自动探测分组/版本列及其选项语义——选项为版本/迭代类（如 `v1.0`、`1.1`、`v1.2`）自动识别为**版本类**；选项为工作流状态类（如 `待实现`、`进行中`、`已实现`、`已通过`、`已取消`）自动识别为**状态类**并推导各阶段映射；遇到多候选列、混合选项或未知业务分类（如 `前端`/`后端`）时标为**识别不确定**，绝不乱猜，并在配置页明示供用户手动选择（用户未选时以空分组兜底，绝不阻塞提单）。
+- **版本类严格解析与状态类流转同步更新**：
+  - **版本类分组**：保守解析群提单文本中的版本标记（如 `v1.1`、`【V1.2】`、`1.1版本`、`版本: v1.1`）并唯一匹配写入表格分组/版本列（单选/多选/文本列均支持）；选项不存在时按项目飞书源配置自动创建新选项或回退留空并在飞书卡片注明；多版本冲突、疑问/否定语境、多选项歧义或 URL/代码/协议/运行环境版本一律不乱填。
+  - **状态类分组**：群提单按配置的初始状态映射写入（如 `待实现`），并在后续认领（如 `进行中`）、释放回池（`待实现`）、完成（如 `已实现`）与取消（如 `已取消`）流转时自动同步更新该分组列（未配置对应阶段选项时不乱改）。
+- **项目飞书源配置页明示与可扩展字段映射**：桌面端「团队 → 项目 → 飞书源」明示当前识别到的分组列与选项语义（支持随时切换版本类/状态类/自定义分组/自动识别、编辑状态四阶段映射、设置默认分组与缺失选项策略，以及扩展映射分组/版本、优先级、负责人列），支持一键「读取表格字段」点选真实列名与既有选项。
+
+## 飞书来源条目官方 Logo 图标与全场景来源标识（Hub 同步：无需升级 Hub，纯桌面端展示优化，Schema 仍为 v8）
+
+- **Hub 同步说明**：本次为纯桌面端图标与来源标识优化，不涉及 Hub 接口或数据库结构变更（Schema 仍为 v8），无需升级 Hub 即可立即生效；若 Hub 已同步至含协作动态 `source_kind` 的版本，动态流来源识别将更精确，未升级旧版 Hub 亦完全兼容。
+- **飞书来源统一展示飞书官方 Logo**：新增内置飞书品牌彩色 SVG Logo，任务栏/悬浮卡/会话信息/链路图、协作胶囊列表与详情、团队协作动态（单条与批量同步组）、知识库飞书沉淀条目、飞书待处理卡片及全局搜索面板中的飞书来源条目均统一展示飞书官方 Logo 图标与来源细类（飞书多维表 / 飞书评论 / 飞书群聊 / 飞书文档 / 飞书提单）。
+- **其他来源清晰展示来源标识**：手动提单、桌面胶囊、需求拆解、本机快照、仓库同步、团队公共层、胶囊沉淀与 Apifox 等非飞书来源条目统一使用对应来源图标与文字标识徽标，来源一目了然。
+
+## 团队协作动态降噪：默认与我相关、同源批量同步折叠与类型筛选（Hub 同步：推荐同步升级 Hub，Schema 仍为 v8，兼容旧 Hub）
+
+- **Hub 同步说明**：`devpulse-hub` 的 `GET /api/activity` 新增 `scope`（`mine` / `all`）与 `kind` 服务端筛选参数（上限提至 200 条），并在每条动态补充 `related_to_me`、`source_kind`、`actor_id`、`from_user`、`to_user` 字段（Schema 仍为 v8，无需改库或停服迁移）。推荐同步升级 Hub，避免海量飞书/仓库批量同步将「与我相关」动态挤出查询窗口；未升级旧版 Hub 下桌面端会自动降级按本地字段启发式过滤与同源合并，保持兼容。
+- **默认「与我相关」+ 最近 N 条折叠与展开全部**：概览页「团队协作动态」（默认最近 5 条）与「团队 → 协作动态」（默认最近 10 条）默认仅显示与当前成员相关的动态（含发件人、认领/接收人、参与评论、飞书 `open_id` 提单/指派与本人更新的知识词条），可一键切换「全部动态」并按需点击「展开全部 / 收起」。
+- **同源批量同步合并与类型筛选**：同项目、同来源（飞书多维表/文档/评论、仓库知识、Apifox 等）在短时间窗口内批量同步产生的多条动态自动折叠为一条可展开聚合记录（点击展开查看明细）；顶部新增按动态类型（胶囊交接 / 任务认领 / 飞书提单 / 待认领池 / 知识沉淀）的快速筛选与计数。
+
+## 团队飞书机器人重连全过程可视化与失败诊断（Hub 同步：需同步升级 Hub 以输出建连阶段、错误码与重试倒计时，Schema 仍为 v8）
+
+- **Hub 同步说明**：`devpulse-feishu` 与 `devpulse-hub` 扩展 `/api/feishu/bot/status` 与 `/api/feishu/bot/reconnect` 状态快照（新增 `stage`、`last_attempt_at`、`last_error`、`last_error_code`、`next_retry_at`，Schema 仍为 v8 无需改库），并在 Hub 日志记录每次连接尝试结果与错误码（自动脱敏 URL 查询参数，绝不记录密钥）。同步升级 Hub 与桌面端后可实时查看完整重连进度；旧版 Hub 下桌面端仍兼容既有状态字段。
+- **未启动与连接失败语义分离**：关闭长连接开关或未绑定应用时显示「未启动」；已启用但凭据缺失/解密失败或建连异常时明确进入「连接失败」状态并附人话原因、错误码与最近尝试时间，不再误显示「未启动」。
+- **重连全过程进度与自动重试倒计时**：点击「重连」立即进入「连接中（取令牌 → 建长连接 → 等首帧）」并自动高频轮询推进，建连成功后显示已连接时间，失败或待发布时展示人话原因、错误码与实时自动重试倒计时。
+
+## 创建团队初始化口令条件展示与新任务页规则冲突处理入口（Hub 同步：推荐同步升级 Hub，Schema 仍为 v8，兼容旧 Hub）
+
+- **Hub 同步说明**：`GET /api/health` 新增 `setup_token_required` 布尔字段标明服务端是否设置了 `DEVPULSE_HUB_SETUP_TOKEN`（Schema 仍为 v8，无需改库或停服迁移）。推荐同步升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制）以启用桌面端按服务端真实状态自动显隐初始化口令；未升级旧版 Hub 仍完全兼容，桌面端会自动回退旧行为保留选填输入框并注明「旧版中心兼容」。
+- **创建团队表单初始化口令误导修复**：桌面端「团队 → 自己部署中心」创建团队表单自动探测 `GET /api/health`，仅在服务器声明 `setup_token_required: true` 时显示必填的初始化口令输入框，未设置时完全隐藏不占位；要求口令时提供前端必填校验与人话错误提示（区分未填写、口令不正确与团队中心已初始化，不再误报 Agent 未登录），整站迁移向导同步复用该探测标记。
+- **新任务页规则冲突可执行解决入口**：新任务页上下文账单冲突卡片（及「设置 → Agent → 冲突」）新增四项可执行动作——「保留生效版并停用被遮蔽版」（按精确路径写入工作台差量覆盖，不删除文件、不写回任何原生配置文件，且不影响生效版启用状态）、「打开两处文件位置对比」（白名单校验后在系统文件管理器高亮定位两处文件）、「忽略此冲突」（按同名同路径指纹持久记住不再提示，并可在展开明细或设置页随时撤销忽略）与「按项目精简」（直达设置页目标 Agent 与当前项目覆盖视角）。
+
+## Hub 原生静态二进制发布链与轻量免 Docker 部署（Hub 同步：Schema 仍为 v8，无需改库）
+
+- **Hub 同步说明**：本次仅补齐 Hub 原生静态二进制发版流水线、轻量裸机运维脚本与部署文档，不修改 Hub 业务接口或数据库结构（Schema 仍为 v8）。存量 Docker/GHCR Hub 无需强制停服迁移；准备新装或迁移至 1 核 2G 轻量云服务器的团队可直接下载本版本 GitHub Release 静态二进制部署。
+- **GitHub Release 双架构静态二进制与 SHA-256 校验**：`.github/workflows/release.yml` 在每次发版时于 `ubuntu-24.04` 与 `ubuntu-24.04-arm` 原生构建 `devpulse-hub-linux-x86_64-musl.tar.gz` 与 `devpulse-hub-linux-aarch64-musl.tar.gz`（注入完整 40 位 `DEVPULSE_BUILD_COMMIT`，执行静态链接与实跑 `/api/health` / `--healthcheck` / `SIGTERM` 冒烟），并随 Release 一并发布 `devpulse-hub-manifest.json` 与 `devpulse-hub-SHA256SUMS.txt`。
+- **systemd / Caddy 模板与轻量部署文档**：新增 `deploy/hub/native/devpulse-hub.service`（专用 `devpulse` 账号、`/var/lib/devpulse-hub` 数据目录、环境变量文件、自启、journald 日志与 1 核 2G 资源上限）、`hub.env.example`、`Caddyfile.example`（自动 HTTPS、SSE `flush_interval -1` 与 `512MB` 请求体上限）及 `docs/hub-deploy.md` 第 2 节完整轻量部署、冷热备份与飞书纯出站长连接说明。
+- **一键更新脚本与失败自动回滚**：新增 `deploy/hub/native/devpulse-hub-update.sh`（配套 `update.conf.example` 与 `scripts/tests/test_hub_native_update.py`），支持 `check` / `update` / `rollback` 与首次 `--install`，完整执行下载、双源 SHA-256 校验、可执行预检、旧二进制滚动备份、同目录原子替换、重启与 `/api/health` 40 位提交号严格校验，失败自动回滚恢复旧服务。
+
+## Hub 升级脚本镜像优先默认模式与 OOM 防护（无需改库）
+
+- **默认镜像优先，永不静默回退编译**：`deploy/hub/devpulse-upgrade.sh` 与 `deploy/hub/upgrade.conf.example` 默认设为 `UPGRADE_MODE=image`、`ALLOW_SOURCE_BUILD=false`、`IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`；拉取、权限或 `revision` 校验失败直接中止并保持旧容器原状，绝不自动回退本机 `cargo` 编译。
+- **显式编译兜底限流与内存预检**：仅当同时显式配置 `UPGRADE_MODE=build` 与 `ALLOW_SOURCE_BUILD=true` 才允许本机编译；`Dockerfile` / `docker-compose.yml` 默认限制 `CARGO_BUILD_JOBS=1` 与 `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`（GHCR CI 保持 `4` 并发），并在编译前校验 `/proc/meminfo` 可用内存，低于 `MIN_BUILD_MEM_MB`（默认 `2048` MiB）直接报 `[OOM]` 拒绝硬编。
+- **失败原因分类日志与 JSON 字段**：日志与 stdout JSON（新增 `error_class` 字段与 `[分类]` 前缀）明确区分 `OOM`（含 `SIGKILL`/退出码 `137` 与内存预检不足，不再误报超时）、`网络`、`校验`、`权限`、`超时`、`配置`、`取消`；运维从旧脚本切换至镜像模式的确切步骤见 [hub-deploy.md](hub-deploy.md#从旧版编译模式升级到默认镜像模式运维确切步骤)。
+
+## 换服务器完整迁移向导与客户端更换 Hub 地址（需同步升级 Hub）
+
+- **Hub 同步升级要求（Schema v8 · `hub_migration`）**：使用整站迁移向导前，请先将旧 Hub 升级至包含 `hub_migration` 能力的镜像（启动自动备份 `hub.db.pre-v8-*.bak`），并用同一提交的 GHCR 镜像在新服务器启动全新空白 Hub，再升级桌面端；仅使用客户端「更换中心地址」时兼容旧版 Hub 的 `team_id` 校验，完整迁移向导需新旧 Hub 均具备 `hub_migration`。
+- **旧 Hub 一键冻结与加密迁移包（`.dpmig`）**：超级管理员可一键只读冻结旧中心（业务写入与飞书回调统一返回 `423 Locked` 防双写，同时断开旧中心飞书 WebSocket 长连接防双机器人）并生成 Argon2id + XChaCha20-Poly1305 加密迁移包，完整覆盖团队元数据、成员账号与密码哈希、项目/权限/环境分支、共享知识库、协作胶囊与全部加密附件对象（含 >256 KiB 磁盘大附件）、共享中心全部条目/版本/文件与审计日志、飞书加密配置/绑定/卡片及多端备份密钥材料，附 5 项 SHA-256 完整性哈希与全量条目计数清单，显式标注不迁移/自动重置项。
+- **空白新 Hub 隔离校验导入、飞书切连与失败回滚**：新中心先在隔离暂存库校验 5 项哈希、逐项条目计数及飞书/备份密文解密能力，通过后原子恢复磁盘附件、`.hub-secret.key` 与 SQLite 主库、清空旧令牌并在新中心自动重连飞书长连接；校验失败零污染新中心，旧中心支持一键回滚解冻继续服务并重连飞书。
+- **客户端更换 Hub 地址与成员迁移引导**：「团队」页「团队中心地址」卡片、右上角菜单、迁移冻结/封存顶栏横幅与离线重连页均支持测试连接与 `team_id` 一致性校验（不一致硬拦截防连错团队），支持原地切换地址并一步重新登录/同步（保留本机目录绑定与历史任务）；迁移完成自动生成可复制的 Markdown 迁移报告与成员切换通知。运维 GHCR 镜像部署与完整步骤见 [hub-deploy.md](hub-deploy.md#8-换服务器完整迁移ghcr-镜像部署与迁移向导)。
+
+## [0.2.62](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.62-v2-rust.74801253) · 2026-12-25
+
+- Windows x64 桌面新增「团队 → 备份」。管理员可设置口令、保存恢复文件、初始化、生成快照和执行只读解密演练。在线成员端定期拉取并校验加密副本，状态卡按最新快照近 24 小时回执统计成员和份数。
+- 运维需[先更新 Hub](hub-deploy.md#7-多端备份上线与回滚)，确认健康接口声明 `replica_backup`，再分批更新桌面。自动化测试覆盖临时 Hub 和本地副本，未做生产团队多端及整机恢复验收。
+
+## 已发布功能汇总
+
+- 共享中心支持[预览安装、版本钉住、卸载与本机记录](store-install.md)。新增产品目录映射、规则遮蔽和同名技能检查，MCP 变量写入系统凭据库。请同步更新 Hub 程序以支持扩展的 Agent 范围，Schema 仍为 v7。
+- 团队、项目、知识库、飞书、共享中心、设置、概览和新任务页精简常驻说明。离线、权限、未绑定和更新失败仍有醒目提示。
+- Agent 设置与首装引导可复制安装和登录指引。内置命令支持确认后在 macOS 终端或 Windows PowerShell 中执行，结束后自动扫描和探测。没有适配当前平台的固定命令时仅提供复制。
+- 共享中心新增独立 JSON 配置文件导入。上架、发版、回滚和恢复上架的警告确认均绑定内容摘要，Hub 写入前复扫，读取历史版本时核对清单与文件哈希。请同步更新 Hub，旧版 v7 服务端没有确认摘要校验。
+- 共享中心上架改进（**先升级 Hub 到 Schema v7，再升级桌面端**）：
+  - 上架弹窗分「填写内容」「预览并确认」两步，预览列出每个文件的新增、修改、删除和差异；缺少必填项时写明还差什么。
+  - 可从本机导入：扫描 Claude、Codex、Gemini 用户目录与所选项目的规则、技能和 MCP，勾选后逐条上架；只读，本机路径不上传。手动填写保留。
+  - 支持上架 MCP 模板：只有命令、地址与变量名，没有填值的地方；从本机导入时，变量、请求头、参数和地址里的密钥会在读取时去掉。
+  - 上架前做安全扫描，团队中心收到后再扫一次：密钥、脚本里的高危命令和不可见控制字符直接拦截，IP、设备标识、提示词注入等须确认后才能发布。扫描只匹配已知模式，不代表内容安全。
+  - 条目详情新增「历史版本」（发布者、内容哈希、扫描结论、逐版改动、回滚）与「操作记录」；列表新增「我的上架」「安装记录」视图和审计日志入口。回滚会把旧内容作为新版本发布，历史不删改。安装记录只存本机，不统计安装人数。
+  - 管理员入口「未加入项目的条目」改名为「下架其他项目的条目」，并说明能看到什么、能做什么。
+- 新增全局搜索面板（⌘K / Ctrl+K 或左栏搜索图标）：一次搜索任务、协作胶囊、飞书待处理、知识库全文与共享中心，可按项目、Agent、环境、状态、时间、胶囊类别筛选，只看与我相关或包含已归档；右侧预览分支与合并状态、增删行数，可直接打开或分叉。原侧栏筛选框保留，入口移到任务列表标题旁。
+- 修复飞书黄灯误亮：飞书里已完成、已解决、已勾选或已删除（含整张子表被删）的条目，以及已移除项目的条目不再算待处理，存量随本次升级一并收起，可在飞书页「飞书已完结」查看。灯旁显示条数，悬停写明来源文档；点灯在搜索面板逐条处理，点导航直达待处理列表。
+- 修复更新后反复弹「首装就绪检查」：完成标记存入本机数据库，老用户自动补记，只有真首装或在设置里手动重新检查才显示。
+- 修复启动时把 Agent 误报为未登录：探测超时或进程未就绪时显示「检测中」并自动重试，只有 CLI 明确回答未登录才提示登录；未就绪的结论不缓存，回到窗口会自动复检。
+- 共享中心不可用时显示团队中心正在运行的版本、构建提交与缺少的能力，并以接口是否真的可用为准。Hub `/api/health` 新增 `schema`、`commit`，接口应答禁止中间层缓存；更新脚本会核对正在运行的程序，代码最新但容器没重建时不再报「已是最新」。
+- 修复更新成功后仍弹「更新失败，已回滚」并把旧程序写回磁盘的问题：启动时以当前实际运行版本为准，已是目标版本就清除记录、绝不回滚；只有安装失败且仍在旧版时才恢复，恢复前先校验备份。取消「新版连续启动失败自动退回旧版」。更新相关界面的版本号只显示 `v0.2.x`，不再带旧分支后缀。
+- **先升级 Hub，再升级桌面端（Hub Schema v6）**：团队角色改为超级管理员（唯一）、管理员、成员三层。任免与停用管理员、管理员邀请码和关闭团队仅限超级管理员；移交需本人验密、对方确认。升级时最早创建的已启用管理员成为超级管理员，未用完的管理员邀请码作废。
+- 团队页新增「共享中心」：可上架规则与技能，选择通用或项目专属，支持发新版本、撤回、推荐和下架。专属条目仅项目成员可见，未加入的管理员只能凭标题与发布者下架。
+- 团队页「更多操作」新增审计日志，记录成员、项目与共享中心的管理操作；普通成员只看到与自己相关的记录。
+- 修复：管理员可通过离职轮换接口吊销超级管理员或其他管理员的设备，现按角色校验。
+- 新任务页就绪行改为显示本地目录、当前分支与 Agent 状态，不再显示本机名；未绑定目录时显示「未绑定」并可直接绑定。
+- 设置 →「Agent」每行直接显示规则、Skills、MCP 与冲突计数，点击徽标进入对应分区；冲突分区写明哪一方生效、另一方在哪里，并列出有冲突的项目。扫描只读，启停仍只保存在 DevPulse 本机。
+- 设置 →「数据目录」重排，并新增「执行区目录」单独选择：更换只对新任务生效，已有任务不搬迁；全新安装优先使用非系统盘。
+- 任务详情「更多操作」新增「分叉会话」：复制已结束的回合到新任务，沿用原项目、Agent 与模型，在基于原会话当前提交的新工作区里继续，标题加「（分叉）」。原会话不受影响，运行中也可分叉（只取已结束的回合）；未提交的改动不会带过来。Codex 使用原生分叉保留完整上下文，其他 Agent 随首条消息附带文字历史。
+- 分栏宽度均可拖动：左侧栏（含任务列表）、会话主区（两侧把手，居中伸缩）、右侧信息 / 后台任务 / 改动面板、知识库条目列表与问答栏、分支列表、飞书文档列表、设置分类。宽度存本机，双击把手恢复默认，方向键微调；都有最小与最大宽度，窗口变窄时不会挤没主内容。
+- 任务页新增「后台任务」面板：Agent 运行的命令与子智能体统一登记启动、结果、退出码和用时，顶部汇总，按运行中 / 已完成分组折叠，点开可看命令与实时输出，并可停止。右上角图层图标在它与会话信息之间切换。Claude 回合结束后仍在跑的后台命令会继续跟踪，不再随 10 分钟空闲回收中断。
+- 桌面端界面整体换新：中性灰底与单一强调色，统一侧栏、任务行、状态灯、悬浮卡、新任务页、会话页、设置、菜单、弹窗、Toast 与加载态，深浅双主题同步；修复会话页需求栏被页头遮住的问题。规格与对照清单见 [design-system.md](design-system.md)。
+- 团队全员完整加密副本、分级信封解密、签名哈希链与一键重建 Hub（R0–R3）：
+  - **R0（完整加密快照三级信封生成分发校验）**：`devpulse-core` 新增纯 Rust 跨平台密码学原语（Ed25519/X25519/XChaCha20-Poly1305/HKDF/HMAC/Argon2id/JCS）、幂次桶填充双哈希 CAS、L1/L2/L3 三级信封、`SealedHubVault`（Sign-then-Encrypt + AAD）、`SnapshotBundleManifest`、四层完整性签名验真流水线、L0 反模式排除护栏与零明文 `LocalReplicaStore`；Hub 升级至 Schema v4（升级前自动物理备份 `hub.db.pre-v4-*.bak`）并新增 `/api/replica/{devices/register,keys,vault,snapshot/build,snapshot}`。
+  - **R1（Shamir 法定人数 / 恢复主口令解封 L3 与一键重建 Hub）**：落地 GF(2^8) Shamir `M-of-N` 门限分片与托管端到端加密信封、256-bit CSPRNG 恢复主口令卡（强制 `Argon2id >= 256 MiB` 拒绝低熵弱口令）、`TeamEpochCertificate` 证书链、`dp-rebind://` 签名重绑口令与防回滚棘轮；Hub 新增空白实例专用 `/api/recovery/{status,init,import-blobs,import-events,finalize}`（原子恢复 `.hub-secret.key` 与飞书配置、签发 `epoch+1` 并退役旧 Hub 签名子钥、finalize 后永久锁定）、老设备 Ed25519 免密挑战归队 `/api/auth/device-{challenge,verify}`、防脑裂自锁围栏 `/api/replica/fencing-check` 与两类离职轮换核销 `/api/replica/offboard/rotate`。
+  - **R2（签名事件日志哈希链增量同步与离线 DAG 合并）**：实现 `SignedReplicaEvent`（外置 `hub_receipt` 保障离线子链补推零改写）、`hub_bridge` 硬作用域白名单、因果 Merkle-DAG 确定性全序合并与撤权优先隔离审计、手动文档 LCA 整行三方合并、并发乐观认领 `merge_note` 楼层收敛与 `#H-pending-*` 正式号别名映射；Hub 新增 `/api/replica/{handshake,events,events/push,blobs/fetch,blobs/upload,state-manifest}` 与零业务字段盲化 SSE 事件 `replica.stream_updated`；桌面端补齐 `Online/Degraded/Rebinding` 三态与 `pending_signed_outbox`。
+  - **R3（多设备同步二期共用底座、容量修剪与整机销毁演练门禁）**：抽离 `ReplicaTransport` 与 `PersonalSyncEngine`，个人多设备二期复用同一加密 CAS 内核支持 Git 私有密文仓（兼容读取一期 `SYNC_FORMAT=1`）与 Hub 盲中继 `/api/replica/personal/{push,pull}`（Hub 与管理员零明文可见）；落地 1 GiB 软配额 / 85% 水位 / 180 天已淘汰中间修订修剪器；固化五幕「Hub 整机销毁实战演练」全自动门禁测试（AC-1～AC-7）并更新部署、迁移与同步活文档。
+- 飞书群聊提单默认入池、卡片按钮闭环、免绑定止损权限与多维表全周期异步回写（F1–F4）：
+  - **F1 群聊分流与引用鉴权**：团队群聊只 `@机器人` 一律默认无主入待认领池并写入项目飞书多维表，绝不自动启动任何成员本机 Agent（支持自然表达 `@机器人 #项目名 问题描述`，未写项目按群级绑定/提单人最近项目/唯一活跃绑表非默认项目解析，永不落 `#default`）；`@机器人 @某成员` 废除未绑定回落发消息人逻辑，已绑多维表项目走定向待接手卡片；收紧团队版与个人版卡片引用回复身份白名单（无关路人拦截、非执行人不可提权改代码，未绑定原提单人可引用补充）。
+  - **F2 卡片按钮闭环与免绑止损**：新增 `S1`–`S7c` 全周期卡片（`feishu_capsule_cards` + 不透明令牌表 `feishu_capsule_card_tokens` + `card_revision` 本地事务 CAS <5ms 返回、并发抢单单胜者 + 败者自动刷卡）；原提单人即使未绑定 DevPulse 账号亦可凭飞书 `open_id` 点击 `[取消提单]` / `[停止 / 取消]`，并在 `capsule_events` 留痕真实飞书名（告别「已注销成员」）；超 20KB 分析报告自动将旧卡转为无按钮导航头并把按钮锚点迁移至末片新卡；个人版 `allow_others=true` 下原发起同事可点击停止但不可点执行。
+  - **F3 多维表异步回写 Outbox 与桌面端反向联动**：新增 `bitable_writeback_outbox` 覆盖认领/释放/补充/完成/取消五阶段异步回写（指数退避、同阶段合并、防乒乓保护窗口、单选列同义词自适应与 400 自动剥离状态列重试，补充说明严格插在 `[DevPulse:…]` 幂等标记前）；新建团队飞书源绑定默认开启 `writeback_enabled=true`；新增 `POST /api/capsules/{id}/release` 与桌面端「释放回待认领池」按钮，桌面端认领/释放/完成/删除均通过 `card_revision` CAS 反向更新飞书群卡片；桌面端删除飞书源待认领项改为软取消（`status=cancelled` + 多维表作废回写），2 分钟轮询绝不僵尸复活。
+  - **Hub 迁移顺序**：`devpulse-hub` schema 版本升至 v3（启动前自动备份 `hub.db.pre-v3-<ms>.bak` 并支持失败回滚），团队部署**先升级 Hub，再升级桌面端**。详见 [feishu-docs.md](feishu-docs.md)。
+- 分功能提交纪律与按模块拆分提交：
+  - 派活基础提示词（`prompts/base.md`）内置精简版分功能提交纪律（每完成一个功能点单独提交、写清 Conventional Commits 功能摘要、不攒大提交），总 token 仍控制在 ≤ 380 上限内。
+  - 任务完成时自动检查工作区未提交改动：跨多模块（≥ 2 个模块）或业务文件数超阈值（> 8 个）时追加 `commit_split_hint` 并在任务页顶部提示拆分提交；一键提交弹窗支持按目录/模块预分组展示、按组勾选或切入「按模块分批提交」模式顺序提交，每批独立生成对应变更记录并在有剩余改动时支持继续提交下一批。
+  - 单提交跨多模块在弹窗、后端一键提交与 `pre-commit` 钩子中统一只提示不阻断。
+- 提单与协作胶囊风险止漏及四阶段瘦身（P0-P4）：
+  - **两项风险止漏**：Runner 新增 `env_guard` 对 PDS 只读中继与 Grafana/Loki MCP 强制按提单/胶囊目标环境对齐，禁止无环境省略参数默认查询生产（`prod`）日志，`test` 等非生产单据查询 `prod` 日志拦截（0 次穿透）；Hub SSE 与 `/api/events` 对胶囊事件按当前项目成员实时过滤（撤权立即失效，实时与重连回填均 0 泄漏），禁止无项目全员广播且总线仅传事件类型、项目、短码与更新时间（不含正文、标题、回复或 Patch）。
+  - **四阶段瘦身与兼容迁移**：`CapsuleContext` 容器内升级至 `version=2`（兼容 `schema_version`），默认改为有仓代码指针（仓/分支/完整 SHA/≤20 关键文件 + 截断标记）、环境部署证据与同源免仓运维摘要（未验证建议显式标注），不再默认附带 `recent_commits` 历史串、内联 `diff.summary` 或完整任务结果全文；写入端规范化至 ≤2 KiB 目标并输出明确 `trim_notices`，超硬限拒绝且不静默丢弃验收要点；列表分页精简，历史 v1 记录只做无损读取投影不改库（`?include_legacy=1` 脱敏展示未知扩展）。接收端 `prepare_restore_with_context` 核验远端归属防同名异仓、支持浅克隆按精确 SHA 补取、严禁分支漂移静默替换；`kb_mcp` 支持同次任务补读去重。新增默认关闭的项目开关 `allow_unpushed_patch` 与加密限时未推送 Patch 附件（`/api/capsules/{id}/patch`，≤64 KiB、≤24h 且不超胶囊有效期、双端密钥/忽略/二进制/生成物扫描、仅指定有仓接收人、接收端只读校验预览不自动应用不送模型、撤销/过期即清）。任务结果拆分短结论与原文，新增所有者按需分页接口 `GET /api/feishu/dispatches/{id}/result` 与本机 `task_read_result_page`。
+- 多分支环境知识快照与基础底座（P0+P1）：
+  - **P0 基础底座**：Hub 新增 SQLite 1 写 4 读连接池；`kb_env_blobs_v1` 升级前先 `wal_checkpoint(TRUNCATE)` + `VACUUM INTO '<db>.bak-kb-env-v1'` 一致性备份，显式关外键单事务将旧词条与全部 `hub_kb_revisions` 正文统一抽入 `hub_kb_blobs` 去重并核对行数与 `PRAGMA foreign_key_check`（绝不清零修订历史），配 30 天墓碑清理、单篇 20 版保留与 1 小时孤儿 Blob GC；`GET /api/kb/entries` 支持 `<= 200` 游标分页（默认不含正文）+ `POST /api/kb/blobs/batch`（`<= 50` 哈希 / `<= 4 MiB` + 成员权限隔离），拉取中断 0 误删本地既有镜像；新建 `devpulse-core::sanitize` 多行 PEM / 短密码 DSN & KV / JWT 专用脱敏管线；收紧 H4 隐私口径，未加入私有项目的团队管理员访问/删除其知识库与环境配置一律返回 `403`。
+  - **P1 环境分支快照**：新增 `hub_project_env_branches` 与项目级映射管理接口（`GET/PUT /api/projects/{id}/envs`、`POST .../envs/guess`、`DELETE .../envs/{env_key}`），自动猜测分支仅落 `candidate` 候选、管理员确认后激活并原子迁入旧单快照；单分支或未启用映射保持单快照且隐藏切换器；启用映射后 `POST /api/kb/sync` 拒绝旧版无分支客户端（`426 Upgrade Required`）并以 `mapping_version + expected_head -> new_head` CAS 原子防倒退（`409` 冲突，时间戳仅作展示不死锁，非快进强推跳过并支持管理员 `force_reset`）；`env_key` 贯穿同环境清理、游标查询、`_shared` / `envs/<env_key>` 本地镜像、搜索、问答与缓存键；知识库页为多环境项目（含免仓库成员）提供环境切换器，「团队 → 项目」新增「环境分支」配置弹窗。
+- 设置 →「关于」更新设置修正：更新源固定为 `Timonx-xx/devpulse`（仅只读展示，移除仓库输入框与保存/恢复默认按钮）；「接收预发布版本」默认关闭并将老配置中已开启的旧键重置为关闭，仅用户手动开启后生效；正式版通道优先读取 `/releases/latest` 元信息并保留 `releases/latest/download/latest.json` 直连兜底，确保正式版 Release（含带 `-v2-rust.<sha>` 后缀标签）默认可检出且不被误标为「预发布」。
+- 设置 →「连接器」改造为自定义模式：移除 PDS / Grafana / Apifox 等预设卡片，改为空状态 +「添加连接器」入口；支持自定义 MCP 服务地址（HTTP）与本地命令（Stdio）、无鉴权 / 环境变量名 / 系统凭据库令牌及适用项目范围，添加保存后进入列表并支持编辑、启停、删除与测试连接；已有已配置的旧版 PDS / Grafana 自动迁移为自定义条目继续可用，未配置的旧预设不再显示；派活按需挂载与输出限流逻辑不变。
+- 左栏任务列表可在「按状态」与「按项目」分组间切换：项目组显示任务数与运行中数，可折叠，本地与团队的同一项目归为一组并标注徽标，无项目任务归入「未关联项目」；分组方式与折叠状态会记住，个人与团队空间通用。
+- 大知识库（700+ 篇）文档库与健康度新增前后端异步缓存、单次快速首屏与分批保鲜进度条（先展示已有数据，后台同步镜像与校验保鲜）；设置页 pre-commit 钩子列表复用统一项目去重逻辑并展示「本地 / 团队」徽标；设置页重开默认回到首项「外观与常规」。
+- 个人空间补齐左栏「本机快照」入口与任务顶栏/菜单「快照」创建入口；创建胶囊预览正确识别已绑定团队仓库不再误报「本机未绑定该仓库」；输入框底栏右侧固定分组防发送按钮挤换行，并缓存预热 Agent 模型列表消除切换 Antigravity 时的「正在读取」闪烁。
+- 同一项目的本地登记与团队项目自动归并，任务、飞书绑定与本机目录都会保留；各处项目选择器只显示一项，并标注「本地」「团队」。
+- 团队项目卡片完整显示本地代码目录与仓库地址，点击即可复制；飞书文档页修复页签错位、筛选栏不对齐与窄窗口重叠。
+- 飞书群提单与需求确认会保存写入进度，连接中断后可通过原请求找回多维表记录。详见[重试说明](feishu-docs.md)。
+- 派活提示词增加输出纪律：结论先行，日志只贴关键行，Diff 先看 `--stat`，测试只报失败项，不复述大段代码。
+- PDS 等连接器的 `tools/call` 成功结果默认限制约 2000 token；列表截断时注明总条数与缩小范围的方式，错误信息与 `tools/list` 不截断。见 [pds-mcp.md](pds-mcp.md)。
+- 全 Rust 重写：core / runner / hub / Tauri 桌面壳 + React UI，v1 封存于 tag `v1-pds-final`。
+- 单人派活闭环：codex app-server 多轮、纠偏、审批、步骤流、Diff 审阅、临时会话。
+- 任务栏分桶、系统通知、概览页。
+- 自托管团队中心：账号、邀请码、通讯录、#H 胶囊接力、团队任务动态。
+- Git 面板：提交图、分支、合并（撤销点 + 合并前钩子）、fetch/pull/push。
+- docs 强建议：项目百科、docs 骨架生成、内置 git/文档规范提示词。
+- Windows NSIS 安装包（未签名）。
+- GitHub 私有仓多设备异步同步：增量游标、确定性冲突合并、公开仓拦截，附配置教程。
+- 桌面 UI 重做：深浅双主题（默认跟随系统，可在设置切换）、自绘图标；左栏 288 可拖可收、窄窗自动让位；悬浮输入框；全部页面统一视觉。
+- 概览重做：实时（待处理可直接审批、链路拓扑、进行中与最近完成）、用量（任务、回合、时长、近一年热力图）、额度。
+- 项目百科升级为项目知识库：全文检索、分类与标签、决策 / 架构 / 踩坑 / 契约模板、站内编辑、派活时附带相关条目、关联代码改动后标记待更新。约定见 [knowledge-base.md](knowledge-base.md)。
+- 模型改为列表选择：从 codex 拉取可用模型与各自支持的推理强度，默认值以 codex 配置为准；新任务、会话与设置页共用，下一回合即生效。
+- 任务与会话可带图片和文件附件：选择、拖放、粘贴，最多 10 个。
+- 记录每回合 Token（输入、缓存、输出、推理），用量页可按任务或 Token 查看，并按模型汇总；本版本之前的回合没有记录。
+- 额度页显示 codex 官方限额的已用比例、重置时间与套餐。
+- 链路图重做：我 → 本机 codex → 项目为执行主线，团队中心与同步仓为状态支线；执行中有慢速流光沿连线滑过，请求确认、回合结束与同步完成时各有一次提示，遵循系统“减弱动态效果”。
+- 代码与分支页重做：会话分支分组折叠并默认不进提交图，提交按日期分组，详情在侧栏查看；优化获取/拉取/推送等操作反馈（按钮内加载动画与「…中」提示、顶部操作状态条显示进行中步骤与用时、完成后展示具体更新提交/分支明细、失败归因与一键重试，切页后状态保留）。
+- 设置页重做：按外观、执行引擎、规范与知识库、项目、多设备同步、关于分类。
+- 协作胶囊升级为左栏一级入口「协作胶囊」（任务页顶栏亦提供「胶囊」直达按钮），支持单人零中心模式本机快照（`#L-xx`）与团队中心模式（`#H-xx`）双态使用：自动采集项目、分支、最近提交、改动文件清单与限长 Diff 摘要（自动跳过 `.env`/私钥/凭据文件）及任务上下文，卡片化展示，并支持一键基于隔离工作区恢复现场继续派活与复制结构化 Markdown。
+- 飞书文档绑定（个人版先行、团队版预留）：设置页支持填写飞书自建应用 App ID/Secret（独立 Encrypt-then-MAC 加密存储，不落 SQLite 与明文日志）与本地 OAuth 身份绑定；侧栏新增「飞书文档」页支持按项目绑定多维表（自动枚举全部子表并可切换/聚合、条目按子表分组）/云文档/电子表格/知识库链接、本地定时轮询感知评论/`@提及`（自动解析 `ou_` 为真实人名并按绑定 `open_id` 精准筛选 `@我`）与条目变更、条目卡片展示所属子表/状态/跟进人并一键带完整上下文转 DevPulse 任务、自动同步正文进项目知识库 `docs/feishu/`；Hub 预留中心事件回调（含挑战与验签幂等）与成员 OAuth 绑定接口。指南见 [feishu-docs.md](feishu-docs.md)。
+- 任务栏条目显示处理 agent（按实际执行引擎与模型）；悬停或 Tab 聚焦时出现任务卡片：标题、状态、项目、agent 与模型、分支、相对基线的改动统计、最近提交。在其他设备上执行的任务不显示改动与提交。
+- 知识库多目录索引、`.ai`/`docs` 骨架开关与数据目录可配置迁移：自动发现项目根 `docs/` 与根/子项目 `.ai/`，实行分层派活权重（`AGENT_RULES`/`sop` 高权重注入、变更流水降权、历史快照只检索）；支持设置开关控制新项目/无目录时自动补齐 `.ai`（规则入口+SOP 模板）与 `docs` 骨架；设置页新增「数据目录」支持自定义保存位置、Windows C 盘提示、SQLite `VACUUM INTO` 一致迁移、库内路径改写、`git worktree repair` 与热切换。
+- 知识库列表与分栏优化：分类「契约」改名「接口」；筛选分为类型页签与可多选的属性开关（派活必读 / 需复核 / 仅供检索）两层；显示名统一为规范 / 操作规程 / 接口 / 参考文档 / 故障复盘，数据键不变；列表可按分类 / 目录 / 接口模块分组并折叠，状态按项目记住；接口条目显示方法色标、名称、完整路径与所属模块；条目列表与问答面板可拖拽调宽，双击恢复默认。
+- Hub Docker 部署与团队页重做：新增多阶段 `Dockerfile`、`docker-compose.yml`（7878 端口、`/data` 命名卷、`--healthcheck` 与 `SIGTERM` 优雅退出）及教程 [hub-deploy.md](hub-deploy.md)；Hub 补齐成员永久注销（`DELETE /api/members/{id}`）与邀请码作废（`DELETE /api/invites/{code}` / `POST /api/invites/{code}/revoke`、`invites.revoked_at` 兼容迁移与完整状态列表）；桌面端「团队」页重做信息架构（顶部讲清三种用法：单人不用连 / 加入已有团队 / 自己部署中心，部署 3 步指引含 Docker/裸机/源码一键复制命令与内嵌初始化管理员），已连接态提供独立「邀请码」管理区（按角色/次数/有效期生成、状态筛选、一键复制给同事的邀请文案与随时作废）及通讯录成员注销/角色/停用/强制下线管理，全量大白话文案并适配深浅双主题。
+- 设置页「PDS MCP」改为「连接器」列表，PDS 为首个连接器；团队管理顶栏只留 项目 / 通讯录 / 邀请码 / 飞书 / 动态 页签与连接状态，连接其他团队、断开、退出、关闭收进右上角菜单。
+- PDS MCP 可选只读数据源插件：PDS 降级为可选 MCP 插件且不参与登录鉴权，做成默认关闭开关；开启后仅需填写 PDS 地址、环境变量名（令牌统一走系统环境变量不落盘，附一键打开系统环境变量设置与变量名/值/命令复制助手）并选择启用项目，派活时仅对已启用项目按线程注入 `config.mcp_servers.pds`（只读优先自动过滤写工具），未启用项目与临时会话零注入。契约见 [pds-mcp.md](pds-mcp.md)。
+- App 内更新：启动时自动检查 GitHub Release（仓库地址可配置，默认 `Timonx-xx/devpulse`，支持预发布开关），发现新版顶部横幅提示并支持查看更新说明、一键流式下载、SHA-256 校验与启动安装/替换更新；「设置 → 关于」展示当前版本（含构建提交/标签）、更新状态、检查更新按钮与更新源配置。
+- 团队版飞书 Hub 在线配置：移除 Hub 飞书环境变量依赖，新增管理员接口 `GET/PUT/DELETE /api/feishu/config`，将 App ID 及 Encrypt-then-MAC 加密后的 App Secret / Verification Token / Encrypt Key 安全存入 Hub 数据库 `feishu_config`（主密钥落 `.hub-secret.key` 0600，绝不回显明文、实时生效）；桌面端在「团队 → 飞书配置」与「设置 → 飞书文档」提供管理员配置表单、单项清除/清空及一键复制事件订阅回调地址与 OAuth 重定向地址。
+- 多 Agent 支持（参考 Hermesh 21 内置 + 原生 Codex/Claude/Grok + 统一 ACP 驱动）：新增 `devpulse-runner::agents`（含 `codex`、`claude`、`antigravity`、`gemini`、`grok`、`opencode`、`cursor`、`copilot`、`goose`、`cline`、`kilo`、`amp`、`kiro`、`qwen`、`kimi`、`deepseek`、`droid`、`auggie`、`codebuddy`、`junie`、`aider` 共 21 个内置 Agent 及自定义 ACP/CLI 扩展）；增强登录 Shell PATH 与常见安装目录并发扫描发现、单 Agent 连通探测与模型目录动态拉取（支持 Codex `model/list`、ACP `availableModels`/`configOptions` 与 `grok models`）；设置页「执行引擎」支持扫描发现、一键启用/配置多个 Agent 与添加自定义 Agent；新任务页与会话页均支持自由切换 Agent 与模型（会话内切换保留同一工作区新建 Agent 会话）。
+- Agent 版本管理与一键升级：新增 `devpulse-runner::agents::version` 与 Tauri 命令 `agents_check_versions` / `agent_upgrade`；设置页「Agent」自动展示各已安装 Agent 的本机版本、上游最新版本（覆盖 npm Registry、Anthropic 官方发布、GitHub Releases、PyPI 与 Homebrew）、是否有更新状态及来源链接，并按本机实际安装方式支持安全一键升级（升级前校验活跃回合与并发锁、停止空闲常驻进程，升级后自动重扫版本并可展开查看日志）。
+- 飞书派活（扫码建应用 + 长连接收事件 + 卡片回消息）：新增共享协议 crate `devpulse-feishu`，实现飞书设备流扫码一步创建自建应用（最小权限 `addons` gzip+base64url 打包、本地离线 SVG 二维码、飞书/Lark 自动跟随）、纯 Rust `pbbp2.Frame` Protobuf 编解码与 WebSocket 长连接（心跳动态调参、分片重组、`biz_rt` 回执与卡片回调 toast）、卡片 JSON 2.0（`update_multi: true`、20KB 代码块围栏安全分片）与 IM API 错误码分流；个人版支持本机直连长连接、手动 6 位 `pair` 认领码、群聊 `@机器人`/引用回复与单聊派活（`#项目名`、`/new`、`/stop`、`/projects`、`/tasks`）、`GLANCE`（👀）受理与原位审批卡片；团队版由 `devpulse-hub` 维护中心长连接（管理员扫码建应用或开关启用，免公网回调 URL），按 `feishu_member_bindings` 路由到成员在线桌面端本地原子领取执行并回传结果/审批卡片，严守代码不离机红线。指南见 [feishu-docs.md](feishu-docs.md)。
+- 非开发免仓库绑项目（拆开团队项目与本地检出）：新增 `WorkspaceMode::EmptyDir` 与 `Store::unbind_project_checkout` / `unbind_project_path`，团队空间项目不再强制要求本地 Git 仓库；加入团队后可直接选用中心团队项目发起任务/提单（Hub `POST /api/capsules` 新增直投项目待认领池 `to_user: null`）、看待认领池、查共享知识库与飞书文档；本地代码目录绑定下沉为「高级：开发人员可选」项并支持随时解绑；免仓库模式下任务在 `<data_dir>/workspaces/<task_id>` 本地空工作区运行、附件直接存放在空工作区 `attachments/` 内，Agent 依托团队共享知识库（`@team`/`@hub`）、项目飞书镜像（`<data_dir>/project-kb/<project_id>`）与项目级 Apifox 摘要完成粗定位与分析，全面优化新任务、团队、协作胶囊、共享知识库、飞书、代码与分支及设置页文案。
+- 会话自动归档与工作区安全释放/恢复：新增 `devpulse-runner::auto_archive` 与桌面端低频巡检循环，完成/闲置满设定天数（默认 7 天，可在「设置 → 外观与常规」开关并调整 1～365 天）且工作区干净的本地会话自动归档并释放隔离 `worktree`，Git 分支完整保留并在取消归档或继续派活时自动重建恢复；有未提交改动（含未跟踪文件或进行中的合并/变基）、运行中（含等待审批）、已置顶或处于游离 HEAD 的会话永不自动归档；设置页实时展示归档前列表（待归档、即将到期、受保护及原因），支持单条置顶保护与手动立即归档。
+- 项目历史按端时间线与演进记录总结：新增 `devpulse-runner::history`、`knowledge::write_generated_doc`、`KbQaService::start_custom` 与桌面端「项目知识库 → 项目历史」视图；支持顶层与子项目目录（如 `code/frontend-user`、`code/frontend-admin`、`backend`）多端自动探测与本机手动端/路径映射、按最长改动路径前缀归端与跨端多端共显、版本标签/里程碑/普通提交分级、按月/按天分组与大仓库增量分页读取，以及一键复用本机只读 Agent（或免 Agent 直接生成）将演进记录写入知识库「参考文档（`guide`）」分类。
+- 飞书绑定引导补全：个人版与团队版飞书绑定页共用 `FeishuBindGuide`，绑定完成后展示明确三步下一步清单（① 前往开放平台将可用范围改为全部成员/指定部门并发布版本，附按 `app_id` 生成的飞书/Lark 直达链接与复制按钮；② 把机器人拉入群；③ 群里 `@机器人` 测试），同步更新扫码首条欢迎卡片；`devpulse-feishu` 识别拉群/发消息/可用范围受限错误码（含 `230002`、`230006`、`230013`、`230027`、`230028`、`232025`、`99991672` 等）并在 `BotStatusSnapshot` 记录 `last_send_error`，失败时直指疑似可用范围未开放并给开放平台直达链接。
+- 项目历史修复与增强：修复共享知识库/团队项目点击「查看 Diff」报「未知仓库目标」问题（统一按 `project:<id>` 并兼容本地/团队项目 ID 与 `hub_project_id` 解析绑定的本地 Git 代码目录，未绑定/目录缺失/非 Git 仓库/缺提交时均给出明确可操作提示）；补全提交人邮箱展示（悬停显示邮箱、展开区完整显示与一键按人筛选）及分支级提交人筛选下拉；为「跨端重要特性」等全部里程碑/版本标签新增悬停判定依据说明（含具体命中的类型/端/文件数等），并在「端映射」旁提供「判定规则」弹窗查看全部 7 条判定标准。
+- 知识库健康度看板与文案修正：新增 `devpulse-runner::kb_health` 与「项目知识库 → 健康度」视图，展示分类数量、需复核占比、无文档模块、引用排行与超长文档预警，只统计文档；协作胶囊「认领并派活」改名「认领并让 Agent 开工」；Agent 页的 CLI 路径不再显示 Windows `\\?\` 前缀。
+- 连接器新增 Grafana / Loki 只读日志：设置 →「连接器」新增 Grafana / Loki 卡片（默认关闭），地址与只读令牌统一存于操作系统凭据库（macOS 系统钥匙串 / Windows 凭据管理器 / Linux 系统密钥环，绝不落明文、不降级明文文件、不写入 SQLite），支持测试连接自动枚举 Loki 数据源（兼容只读 Viewer 令牌 403 回退 `/api/frontend/settings`）与选择数据源；派活时按 L2 按需检索口径向 Codex / ACP / Claude 挂载本机回环只读 MCP（`loki_list_labels` / `loki_label_values` / `loki_query_logs`），严格限条数、时间窗与 Token 预算，绝不预塞日志到上下文。契约见 [grafana-loki.md](grafana-loki.md)。
+- 一键提交流程与双轨 Git `pre-commit` 钩子：新增 `devpulse-runner::commit_flow`、`hooks`、轻量 CLI `devpulse-hook`（及桌面端 `--git-hook` 回退）与 `CommitDialog` / `PushConfirmDialog`。支持从任务改动面板（含 worktree 与 direct in-place）与「代码与分支」一键提交，提交与推送严格分离：提交前展示改动清单、diff 统计与单文件 diff，默认排除 `.env`/私钥/凭据类敏感文件并醒目告警（同时自动移出误暂存的敏感文件），基于端映射、任务标题与 diff 摘要自动生成 Conventional Commits 提交信息（允许人工修改），并按端归档变更记录至 `.ai/changes/<end>/YYYY-MM.md`（或子项目 `<end>/.ai/changes/YYYY-MM.md`，跨端归档至 `cross-end`，无目录则自动按知识库骨架创建）随同一次提交入库并触发知识库索引刷新；提交后独立「推送」按钮推送前确认远端与分支并硬禁止 force push。双轨钩子支持一键安装 `.githooks/pre-commit` + `core.hooksPath`（不覆盖已有钩子，自动链式调用 `.githooks/pre-commit.user`、原 `core.hooksPath` 或 `.git/hooks/*` 并透传其他钩子，严格 LF + POSIX `sh` 兼容 Windows Git Bash），CLI/IDE/Agent 任意入口提交均共用同一生成/去重与琐碎提交跳过逻辑（合并/变基/回滚、纯格式/空白、仅记录/锁文件自动跳过），生成失败仅报警不阻断提交；Hub `team_meta` 新增 `require_commit_hook` 团队强制策略（`GET/PUT /api/team`），管理员设强制后成员不可关闭，个人项目可在「设置 → 规范与知识库」自由开关并查看状态。
+- 需求流程①拆解分发闭环：支持本地文件（`.md/.txt/.docx/.html/.json/.yaml/.csv`）与飞书文档导入到本机内存，复用本机只读 Agent（Codex / Claude Code / OpenCode / Gemini CLI）或免 Agent 快速结构拆解为带编号、标题、验收标准、原文溯源与建议端/模块的标准条目（拆解全程在本机执行，原文与代码不上传 Hub）；提供「人工确认闸」支持逐条编辑、增删、重排与多选合并（未确认绝不落库、不写多维表、不分发胶囊）；确认后可选写入飞书多维表并原子映射为 Hub 定向胶囊或项目待认领池（个人模式落本机 SQLite 迁移 0009 并支持个人多维表写入与一键转任务），认领/接手/完成自动双向回写飞书状态（处理中 / 待验收）并支持手动重试回写；桌面端在「飞书文档」、「团队 → 项目」与「项目知识库」均提供入口并实时展示 5 步流程与已分发批次状态。
+- 胶囊接力节流与按需分页增量 Diff（TS-06）：`capsule::build_restore_prompt` 在精确命中提交且发送端无未提交改动时不再预塞内联 Diff 正文，仅附结构化摘要与改动文件清单，并在发送端含未提交改动或未命中提交时保留限长 Diff 摘要；新增 `capsule::read_incremental_diff` 与 `devpulse_kb` 只读 MCP 工具 `read_incremental_diff`（支持 `stat_only`、提交区间 `base_ref..head_ref` 与工作区对比，按行数/字符/Token 三重硬限分页并跳过敏感文件与路径穿越）。
+- 需求流程②（偏离检测完整闭环）：新增 `devpulse-core::drift` + 迁移 `0010`（`task_requirement_links`、`task_drift_reports`）、`devpulse-runner::drift`、`devpulse-hub` 项目级 `drift_policy`（仅管理员可设强制阻断）及桌面端完整 UI；支持任务关联需求条目、验收标准、允许/禁止路径与基线文档 SHA-256 哈希（无缝直连需求流程①已确认拆解条目、项目知识库需求拆解文档、飞书需求或手动填写）；提交前与合并前执行三大确定性检查（需求单号、改动路径越界、基线哈希变化）+ 复用只读多 Agent 沙箱的 AI Diff 审计（逐条输出符合/偏离/无法判断与代码证据）；偏离时引导走需求变更流程生成 `docs/changes/cr-drift-*.md` 草稿更新基线，默认需勾选确认不静默放行也不硬阻断，管理员设强制时前后端双门禁阻断；报告同步沉淀至任务界面步骤流与知识库演进记录 `docs/guides/evolution-drift.md`。

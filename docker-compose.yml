@@ -1,0 +1,39 @@
+services:
+  devpulse-hub:
+    image: "${DEVPULSE_HUB_IMAGE:-}"
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 升级脚本会自动传入；手动构建：DEVPULSE_BUILD_COMMIT=$(git rev-parse HEAD) docker compose up -d --build
+        DEVPULSE_BUILD_COMMIT: "${DEVPULSE_BUILD_COMMIT:-}"
+        CARGO_HTTP_TIMEOUT: "${CARGO_HTTP_TIMEOUT:-30}"
+        CARGO_NET_RETRY: "${CARGO_NET_RETRY:-3}"
+        CARGO_NET_OFFLINE: "${CARGO_NET_OFFLINE:-false}"
+        CARGO_BUILD_JOBS: "${CARGO_BUILD_JOBS:-1}"
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "${CARGO_CODEGEN_UNITS:-1}"
+    container_name: devpulse-hub
+    restart: unless-stopped
+    ports:
+      - "${DEVPULSE_HUB_PORT:-7878}:7878"
+    environment:
+      DEVPULSE_HUB_LISTEN: "0.0.0.0:7878"
+      DEVPULSE_HUB_DATA: "/data"
+      DEVPULSE_HUB_SETUP_TOKEN: "${DEVPULSE_HUB_SETUP_TOKEN:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      # 团队版飞书配置（App ID / App Secret / Verification Token / Encrypt Key）
+      # 已改为管理员在 DevPulse 客户端内在线配置并加密存入 /data/hub.db（密钥文件 /data/.hub-secret.key），无需配置环境变量。
+    volumes:
+      # 默认使用命名卷持久化 SQLite 数据（hub.db / WAL）；
+      # 若需挂载宿主机目录，请改为 ./hub-data:/data 并确保宿主机目录对 uid 10001 可写：
+      #   mkdir -p ./hub-data && chown -R 10001:10001 ./hub-data
+      - devpulse-hub-data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/devpulse-hub", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  devpulse-hub-data:

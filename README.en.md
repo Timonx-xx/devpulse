@@ -1,0 +1,168 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/src/brand/dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="apps/desktop/src/brand/light.svg">
+  <img alt="DevPulse" src="apps/desktop/src/brand/light.svg" width="76" height="76">
+</picture>
+
+# DevPulse
+
+A local-first desktop workbench for dispatching coding agents, picking up tickets, splitting requirements, and handing work over.
+
+[简体中文](README.md) · **English** · [Beginner's Visual Guide (中文)](https://timonx-xx.github.io/devpulse/) · [Latest Release](https://github.com/Timonx-xx/devpulse/releases/latest) · [Changelog](CHANGELOG.md)
+
+[![CI](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Timonx-xx/devpulse?label=latest)](https://github.com/Timonx-xx/devpulse/releases/latest)
+
+</div>
+
+## Downloads & Quick Links
+
+| What you need | Link | Notes |
+| --- | --- | --- |
+| **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `DevPulse_<ver>_x64-setup.exe` (no admin rights needed); macOS can [run from source](#run-from-source) |
+| **Beginner's Visual Guide** | [Read online guide (Chinese, with screenshots)](https://timonx-xx.github.io/devpulse/) | Walkthrough for installation, agent setup, capsules, Feishu tickets, requirement splitting & drift detection |
+| **Team Hub (Optional)** | [Native Linux binaries on Releases](https://github.com/Timonx-xx/devpulse/releases/latest) · [Deploy guide](docs/hub-deploy.md) | Solo use needs no server; teams can run static binaries (`x86_64` / `aarch64`) or Docker / GHCR images |
+| **Changelog** | [Release highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md) | Check whether a release requires upgrading the Hub before desktop clients |
+
+## Screenshots
+
+> All screenshots below use anonymized sandbox demo data.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/overview-notifications.webp" alt="Overview, notification center, and sidebar status lights" />
+      <br /><sub><strong>Overview &amp; Notification Center</strong>: time-grouped notifications with agent avatars and <code>+/-</code> diff counts alongside Git delivery indicators.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/task-analysis.webp" alt="Task detail view with read-only analysis" />
+      <br /><sub><strong>Read-Only Analysis First</strong>: isolated worktree execution with clear root-cause findings, execution plan, and ticket origin.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/capsules-pool.webp" alt="Collaboration capsule detail with release-to-pool and restore" />
+      <br /><sub><strong>Handoff Capsules &amp; Pool</strong>: claim, restore an isolated workspace, release back to the pool, cancel, or archive to the knowledge base.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/requirement-drift.webp" alt="Requirement drift detection report" />
+      <br /><sub><strong>Requirement Drift Detection</strong>: deterministic path/hash checks plus read-only AI diff auditing against each acceptance criterion.</sub>
+    </td>
+  </tr>
+</table>
+
+## What it is
+
+DevPulse runs the coding agent CLIs already installed and signed in on your machine (Codex, Claude Code, Gemini CLI, Grok, OpenCode and others) against your local repositories. It adds the parts around them: task isolation, diff review, a project knowledge base, requirement splitting & drift detection, Feishu (Lark) tickets, and handoffs between teammates.
+
+It does not provide models or resell quota. Solo use needs no server. Teams can self-host a small Hub for accounts, tickets, handoffs, shared knowledge, and a Shared Center.
+
+## Features
+
+### Multi-agent dispatch
+
+- 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the others connect through ACP.
+- For WorkBuddy Code, select **CodeBuddy** (`codebuddy --acp`). Sign in locally and verify that your CLI supports this flag.
+- Run a task in an isolated Git worktree, directly in the project folder, or in a scratch session.
+- Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace and starts a fresh agent session.
+- Review diffs before committing. Suspected secret files are excluded by default. Pushing is a separate step and force push is disabled.
+
+### Feishu tickets and claiming
+
+- Mention the bot in a group chat to file a ticket into the Feishu Bitable and the team claim pool without starting any local agent automatically; mention both the bot and a teammate to assign directly.
+- Claim a ticket on its own or claim and launch read-only analysis immediately; release it back to the pool anytime with full read-back verification.
+- Even teammates who have not bound a DevPulse account can supplement details via reply or cancel their own ticket.
+
+### Requirement splitting & drift detection
+
+- **Requirement splitting**: import local docs or Feishu documents, split them locally in read-only mode into structured items with acceptance criteria, review/merge drafts, then dispatch to Bitable and capsules only after explicit confirmation.
+- **Drift detection**: bind tasks to requirements and acceptance criteria; before commit or merge, run deterministic checks (ID, path scope, baseline SHA-256 hash) and read-only AI diff audits, with an optional change-request flow or admin-enforced blocking.
+
+### Project knowledge base
+
+- Reads Markdown from `docs/` and root/subproject `.ai/` directories so documentation stays versioned with code.
+- Full-text search, in-app editing, tiered context injection, and read-only Q&A with source citations.
+- Marks docs as needing review when covered code paths change.
+
+### Handoff capsules & Team Hub
+
+- Single Rust binary + SQLite (`devpulse-hub`), deployable via static binary, Docker Compose, or GHCR.
+- Accounts, invite codes, roles, project permissions, claim pool, encrypted capsule attachments, shared knowledge, action-filtered audit logs, multi-device encrypted backups, and a guided server-migration wizard.
+- Non-developer teammates (PM / QA / Ops) can file tickets, split requirements, and browse shared knowledge without cloning any repository.
+
+### Global search, notifications & Shared Center
+
+- Press **Ctrl+K** (**⌘K** on macOS) to search tasks, capsules, pending Feishu items, knowledge docs, and Shared Center listings.
+- Notification center groups updates by time with agent icons and `+/-` line counts; the Overview page includes Real-time, Usage, local-only Commits, and Quota tabs.
+- Share rules, Skills, and MCP templates across [25 product layouts](crates/devpulse-core/src/agent_layouts.json) with dual-side security scanning; MCP secrets stay strictly in the local OS credential store. See [store-install.md](docs/store-install.md).
+
+## Architecture
+
+| Path | Contents |
+| --- | --- |
+| `crates/devpulse-core` | Domain model, SQLite storage, sync and redaction |
+| `crates/devpulse-runner` | Agent drivers, Git, knowledge base, drift detection and connectors |
+| `crates/devpulse-feishu` | Feishu protocol, interactive cards and long connection |
+| `crates/devpulse-hub` | Self-hosted Team Hub server |
+| `apps/desktop` | Tauri 2 shell and React/TS workbench UI |
+
+## Quick start
+
+### Install on Windows
+
+Prebuilt desktop releases are currently **Windows x64 only**.
+
+1. Install Git and at least one agent CLI, then sign in (e.g. `npm install -g @openai/codex && codex login`).
+2. Download `DevPulse_…_x64-setup.exe` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest).
+3. Because the installer is not yet code-signed, click **More info → Run anyway** if SmartScreen prompts.
+4. Follow the first-run wizard, or read the [online visual guide](https://timonx-xx.github.io/devpulse/) / [setup guide](docs/getting-started.md).
+
+### Run from source
+
+Requires Rust 1.95+, Node.js 22, pnpm 10 and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/).
+
+```bash
+git clone https://github.com/Timonx-xx/devpulse.git
+cd devpulse/apps/desktop
+pnpm install
+pnpm tauri dev
+```
+
+Run tests from the repository root:
+
+```bash
+cargo test --workspace
+pnpm --dir apps/desktop test
+```
+
+### Deploy a Team Hub (optional)
+
+```bash
+docker compose up -d --build
+curl http://127.0.0.1:7878/api/health
+```
+
+Native static binaries are also published on [Releases](https://github.com/Timonx-xx/devpulse/releases/latest). See [Hub deployment](docs/hub-deploy.md).
+
+## Documentation & Community
+
+Most detailed docs are in Chinese.
+
+- [Beginner's visual guide (online, Chinese)](https://timonx-xx.github.io/devpulse/)
+- [Changelog highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [Project overview](docs/overview.md)
+- [Knowledge base conventions](docs/knowledge-base.md)
+- [Feishu integration](docs/feishu-docs.md)
+- [Multi-device sync](docs/github-sync.md)
+- [Usage and quota](docs/usage-and-quota.md)
+- [Build and release](docs/build-and-release.md)
+- [Contributor rules](AGENTS.md)
+
+## Acknowledgments and license
+
+Task dispatch and multi-agent workflows were inspired by [Hermesh](https://github.com/hermeshai/hermesh). See [NOTICE](NOTICE).
+
+No open-source license has been chosen yet. The package is currently marked `UNLICENSED`.

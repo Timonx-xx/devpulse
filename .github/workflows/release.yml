@@ -1,0 +1,573 @@
+name: Release Desktop & Hub
+
+# 触发方式：
+#   1. 推送严格 SemVer 2.0.0 发布标签（推荐纯版本号如 v0.2.76；若附短提交号请加 g 前缀如 v0.2.76-v2-rust.g03623308，避免纯数字前导 0 违反 SemVer 2.0.0），排除历史封存标签 v1-*
+#   2. 手动 workflow_dispatch（可指定已有 tag、prerelease 策略与构建目标 all / hub / windows）
+#
+# 必需的 GitHub Repository Secrets（仅构建 Windows 桌面端时需要，由仓库管理员手动填入，
+# 严禁将真实私钥提交到仓库或经由 Agent / 日志输出）：
+#   - TAURI_SIGNING_PRIVATE_KEY          (Windows 必填) ~/.tauri/devpulse-updater.key 的完整内容
+#   - TAURI_SIGNING_PRIVATE_KEY_PASSWORD (可选) 私钥口令；无口令私钥留空即可
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "!v1-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布标签（严格 SemVer 2.0.0，推荐 v0.2.76 或 v0.2.76-v2-rust.g03623308）"
+        required: true
+        type: string
+      prerelease:
+        description: "是否标记为预发布版本（auto：仅含 -alpha/-beta/-rc/-pre/-dev 时标记）"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "false"
+          - "true"
+      targets:
+        description: "发布目标（all：桌面 + Hub 静态二进制；hub：仅 Hub；windows：仅 Windows 桌面）"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - hub
+          - windows
+      notes:
+        description: "可选 Release 更新说明（留空则自动生成变更说明）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      commit: ${{ steps.meta.outputs.commit }}
+      build_hub: ${{ steps.meta.outputs.build_hub }}
+      build_windows: ${{ steps.meta.outputs.build_windows }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="$(printf '%s' "${{ inputs.tag }}" | xargs)"
+            PRE_INPUT="${{ inputs.prerelease }}"
+            TARGETS="${{ inputs.targets }}"
+          else
+            TAG="$(printf '%s' "${{ github.ref_name }}" | xargs)"
+            PRE_INPUT="auto"
+            TARGETS="all"
+          fi
+
+          if [[ ! "$TAG" =~ ^[vV] ]]; then
+            echo "::error::无效发布标签 '${TAG}'：必须以 v 开头且满足严格 SemVer 2.0.0（推荐 v0.2.76 或 v0.2.76-v2-rust.g03623308）。"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          VERSION="${VERSION#V}"
+
+          # 严格 SemVer 2.0.0 校验（与 Rust semver crate / Tauri CLI 一致）：
+          # 主版本三段与纯数字预发布段均禁止前导 0（防止纯数字短 SHA 如 03623308 在 Windows NSIS 打包阶段失败）。
+          BEFORE_BUILD="${VERSION%%+*}"
+          BUILD_META=""
+          HAS_BUILD="false"
+          if [[ "$VERSION" == *"+"* ]]; then
+            HAS_BUILD="true"
+            BUILD_META="${VERSION#*+}"
+          fi
+          CORE="${BEFORE_BUILD%%-*}"
+          PRERELEASE=""
+          HAS_PRE="false"
+          if [[ "$BEFORE_BUILD" == *"-"* ]]; then
+            HAS_PRE="true"
+            PRERELEASE="${BEFORE_BUILD#*-}"
+          fi
+
+          if ! [[ "$CORE" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::无效发布标签 '${TAG}'：主版本段 '${CORE}' 必须为无前导零的三段数字（例如 0.2.76）。"
+            exit 1
+          fi
+
+          if [ "$HAS_PRE" = "true" ]; then
+            if [ -z "$PRERELEASE" ] || [[ "$PRERELEASE" == .* ]] || [[ "$PRERELEASE" == *. ]] || [[ "$PRERELEASE" == *..* ]]; then
+              echo "::error::无效发布标签 '${TAG}'：预发布标识 '${PRERELEASE}' 不能为空或包含空段。"
+              exit 1
+            fi
+            IFS='.' read -r -a PRE_SEGS <<< "$PRERELEASE"
+            for seg in "${PRE_SEGS[@]}"; do
+              if ! [[ "$seg" =~ ^[0-9A-Za-z-]+$ ]]; then
+                echo "::error::无效发布标签 '${TAG}'：预发布段 '${seg}' 仅允许 ASCII 字母、数字或连字符。"
+                exit 1
+              fi
+              if [[ "$seg" =~ ^0[0-9]+$ ]]; then
+                echo "::error::无效发布标签 '${TAG}'：纯数字预发布段 '${seg}' 包含前导 0，违反 SemVer 2.0.0 规范并会被 Tauri CLI 拒绝；请改用纯版本号（如 v${CORE}）或为短提交号加 g 前缀（如 v${CORE}-v2-rust.g${seg}）。"
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "$HAS_BUILD" = "true" ]; then
+            if [ -z "$BUILD_META" ] || [[ "$BUILD_META" == .* ]] || [[ "$BUILD_META" == *. ]] || [[ "$BUILD_META" == *..* ]]; then
+              echo "::error::无效发布标签 '${TAG}'：构建元数据 '${BUILD_META}' 不能为空或包含空段。"
+              exit 1
+            fi
+            IFS='.' read -r -a BUILD_SEGS <<< "$BUILD_META"
+            for seg in "${BUILD_SEGS[@]}"; do
+              if ! [[ "$seg" =~ ^[0-9A-Za-z-]+$ ]]; then
+                echo "::error::无效发布标签 '${TAG}'：构建元数据段 '${seg}' 仅允许 ASCII 字母、数字或连字符。"
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "$PRE_INPUT" = "true" ]; then
+            IS_PRE="true"
+          elif [ "$PRE_INPUT" = "false" ]; then
+            IS_PRE="false"
+          elif [[ "$TAG" =~ -(alpha|beta|rc|pre|dev)(\.|$) ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
+              COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+            else
+              COMMIT="$(git rev-parse --verify HEAD)"
+            fi
+          else
+            COMMIT="$(git rev-parse --verify HEAD)"
+          fi
+
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法解析 40 位完整提交号：${COMMIT}"
+            exit 1
+          fi
+
+          BUILD_HUB="false"
+          BUILD_WINDOWS="false"
+          case "$TARGETS" in
+            all)
+              BUILD_HUB="true"
+              BUILD_WINDOWS="true"
+              ;;
+            hub)
+              BUILD_HUB="true"
+              ;;
+            windows)
+              BUILD_WINDOWS="true"
+              ;;
+            *)
+              echo "::error::不支持的 targets：${TARGETS}"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${IS_PRE}"
+            echo "commit=${COMMIT}"
+            echo "build_hub=${BUILD_HUB}"
+            echo "build_windows=${BUILD_WINDOWS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "[release] tag=${TAG} version=${VERSION} commit=${COMMIT} prerelease=${IS_PRE} targets=${TARGETS} repo=${{ github.repository }}"
+
+  build-hub:
+    name: Build Hub Static Binary (${{ matrix.arch }}-musl)
+    needs: prepare
+    if: needs.prepare.outputs.build_hub == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout exact release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install musl C toolchain and verification utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file jq curl
+
+      - name: Install Rust stable toolchain with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: devpulse-hub-${{ matrix.target }}
+
+      - name: Build statically linked devpulse-hub
+        env:
+          TARGET: ${{ matrix.target }}
+          DEVPULSE_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
+          CARGO_BUILD_JOBS: "4"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+        run: |
+          set -euo pipefail
+          TARGET_ENV="${TARGET//-/_}"
+          export "CC_${TARGET_ENV}=musl-gcc"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --locked --target "${TARGET}" -p devpulse-hub
+
+      - name: Verify static linkage and live /api/health smoke test
+        env:
+          TARGET: ${{ matrix.target }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/devpulse-hub"
+          ls -lh "$BIN"
+          file "$BIN"
+          file "$BIN" | grep -Eqi 'statically linked|static-pie linked'
+          if ldd "$BIN" 2>&1 | grep -E 'libc\.so|libstdc\+\+|libssl|libcrypto|libsqlite'; then
+            echo "::error::产物意外依赖动态系统库，不符合纯静态二进制要求"
+            exit 1
+          fi
+
+          TMPDATA="$(mktemp -d)"
+          PORT=17878
+          "$BIN" --listen "127.0.0.1:${PORT}" --data "$TMPDATA" >"$TMPDATA/hub.log" 2>&1 &
+          HUB_PID=$!
+          cleanup() {
+            if kill -0 "$HUB_PID" 2>/dev/null; then
+              kill -TERM "$HUB_PID" 2>/dev/null || true
+              wait "$HUB_PID" 2>/dev/null || true
+            fi
+            rm -rf "$TMPDATA"
+          }
+          trap cleanup EXIT
+
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 5 \
+            "http://127.0.0.1:${PORT}/api/health" -o "$TMPDATA/health.json"
+          cat "$TMPDATA/health.json"
+          echo ""
+          jq -es --arg sha "$COMMIT" \
+            'length == 1 and .[0].ok == true and .[0].service == "devpulse-hub" and .[0].commit == $sha and .[0].initialized == false and .[0].setup_token_required == false' \
+            "$TMPDATA/health.json"
+          "$BIN" --listen "127.0.0.1:${PORT}" --healthcheck
+          kill -TERM "$HUB_PID"
+          wait "$HUB_PID"
+
+      - name: Package tarball and checksum
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="dist-hub"
+          ASSET="devpulse-hub-linux-${ARCH}-musl.tar.gz"
+          mkdir -p "$STAGE"
+          chmod 0755 "target/${TARGET}/release/devpulse-hub"
+          tar --owner=0 --group=0 --numeric-owner \
+            -C "target/${TARGET}/release" \
+            -czf "${STAGE}/${ASSET}" devpulse-hub
+          (
+            cd "$STAGE"
+            sha256sum "$ASSET" > "${ASSET}.sha256"
+            sha256sum -c "${ASSET}.sha256"
+            ls -lh "$ASSET" "${ASSET}.sha256"
+          )
+
+      - name: Upload Hub binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hub-${{ matrix.arch }}
+          path: dist-hub/*
+          retention-days: 1
+
+  release-windows:
+    name: Build Windows NSIS Desktop
+    needs: prepare
+    if: needs.prepare.outputs.build_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+
+      - name: Verify signing secret placeholder
+        shell: pwsh
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if ($env:HAS_SIGNING_KEY -ne "true") {
+            Write-Error @"
+          缺少 GitHub Repository Secret：TAURI_SIGNING_PRIVATE_KEY。
+          请由仓库管理员在 GitHub -> Settings -> Secrets and variables -> Actions 中手动添加：
+            1) TAURI_SIGNING_PRIVATE_KEY          = 本地 ~/.tauri/devpulse-updater.key 原文内容
+            2) TAURI_SIGNING_PRIVATE_KEY_PASSWORD = 私钥口令（无口令可不填）
+          详见仓库 docs/build-and-release.md（私钥绝不入库，也不经手 Agent）。
+          "@
+            exit 1
+          }
+          Write-Host "[release] 已检测到 TAURI_SIGNING_PRIVATE_KEY Secret。"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: devpulse-win-release
+
+      - name: Install frontend dependencies and run pre-release checks
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      - name: Download existing latest.json if release already has other platforms
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ needs.prepare.outputs.tag }}"
+          $outDir = "apps/desktop/dist-release/$tag"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          gh release view "$tag" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "新标签没有旧版清单，将生成新清单。"
+            exit 0
+          } else {
+            Write-Host "[release] Release $tag 已存在，尝试拉取已有 latest.json 以便合并多平台条目..."
+            gh release download "$tag" --repo "${{ github.repository }}" --pattern "latest.json" --dir "$outDir" --clobber *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "[release] 已拉取已有 latest.json，将在构建后自动合并 windows-x86_64 条目。"
+            }
+          }
+
+      - name: Build signed Windows NSIS installer and generate updater manifest
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          DEVPULSE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          DEVPULSE_UPDATE_REPO: ${{ github.repository }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $argsList = @("scripts/release-build.mjs", "--target", "win", "--repo", "${{ github.repository }}")
+          $notes = "${{ inputs.notes }}".Trim()
+          if ($notes) {
+            $argsList += @("--notes", $notes)
+          }
+          node @argsList
+
+      - name: Verify staged release artifacts and latest.json
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.prepare.outputs.tag }}"
+          $outDir = "apps/desktop/dist-release/$tag"
+          $manifestPath = Join-Path $outDir "latest.json"
+          if (-not (Test-Path $manifestPath)) {
+            Write-Error "缺少 $manifestPath"
+            exit 1
+          }
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+          if (-not $manifest.platforms."windows-x86_64".signature) {
+            Write-Error "latest.json 缺少 windows-x86_64 签名条目"
+            exit 1
+          }
+          Write-Host "[release] 已校验 latest.json（version=$($manifest.version)，平台：$($manifest.platforms.PSObject.Properties.Name -join ', ')）"
+          Get-ChildItem $outDir | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
+          retention-days: 1
+
+  publish-release:
+    name: Assemble Checksums & Publish GitHub Release
+    needs: [prepare, build-hub, release-windows]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build-hub.result == 'success' || needs.build-hub.result == 'skipped') &&
+      (needs.release-windows.result == 'success' || needs.release-windows.result == 'skipped') &&
+      (needs.build-hub.result == 'success' || needs.release-windows.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download Windows desktop artifacts
+        if: needs.release-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-windows
+          path: release-assets
+
+      - name: Download Hub x86_64 artifact
+        if: needs.build-hub.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: hub-x86_64
+          path: hub-staged
+
+      - name: Download Hub aarch64 artifact
+        if: needs.build-hub.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: hub-aarch64
+          path: hub-staged
+
+      - name: Generate Hub manifest and combined SHA256SUMS
+        if: needs.build-hub.result == 'success'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for arch in x86_64 aarch64; do
+            asset="devpulse-hub-linux-${arch}-musl.tar.gz"
+            test -f "hub-staged/${asset}"
+            test -f "hub-staged/${asset}.sha256"
+            (cd hub-staged && sha256sum -c "${asset}.sha256")
+            cp "hub-staged/${asset}" "release-assets/${asset}"
+          done
+
+          X86_ASSET="devpulse-hub-linux-x86_64-musl.tar.gz"
+          ARM_ASSET="devpulse-hub-linux-aarch64-musl.tar.gz"
+          X86_SHA="$(awk '{print $1}' "hub-staged/${X86_ASSET}.sha256")"
+          ARM_SHA="$(awk '{print $1}' "hub-staged/${ARM_ASSET}.sha256")"
+          X86_SIZE="$(stat -c '%s' "release-assets/${X86_ASSET}")"
+          ARM_SIZE="$(stat -c '%s' "release-assets/${ARM_ASSET}")"
+          PUBLISHED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+          jq -n \
+            --arg tag "$TAG" \
+            --arg version "$VERSION" \
+            --arg commit "$COMMIT" \
+            --arg published_at "$PUBLISHED_AT" \
+            --arg x86_file "$X86_ASSET" \
+            --arg x86_sha "$X86_SHA" \
+            --argjson x86_size "$X86_SIZE" \
+            --arg arm_file "$ARM_ASSET" \
+            --arg arm_sha "$ARM_SHA" \
+            --argjson arm_size "$ARM_SIZE" \
+            '{
+              tag: $tag,
+              version: $version,
+              commit: $commit,
+              published_at: $published_at,
+              assets: {
+                "linux-x86_64-musl": {
+                  file: $x86_file,
+                  sha256: $x86_sha,
+                  size: $x86_size
+                },
+                "linux-aarch64-musl": {
+                  file: $arm_file,
+                  sha256: $arm_sha,
+                  size: $arm_size
+                }
+              }
+            }' > release-assets/devpulse-hub-manifest.json
+
+          (
+            cd release-assets
+            sha256sum "$X86_ASSET" "$ARM_ASSET" devpulse-hub-manifest.json > devpulse-hub-SHA256SUMS.txt
+            sha256sum -c devpulse-hub-SHA256SUMS.txt
+          )
+          cat release-assets/devpulse-hub-SHA256SUMS.txt
+          cat release-assets/devpulse-hub-manifest.json
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRE: ${{ needs.prepare.outputs.prerelease }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=(release-assets/*)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::发布目录为空：release-assets"
+            exit 1
+          fi
+          ls -lh "${FILES[@]}"
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "[release] Release ${TAG} 已存在，覆盖上传本次构建产物..."
+            gh release upload "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --clobber
+          else
+            echo "[release] 创建新 Release ${TAG}（prerelease=${IS_PRE}）..."
+            ARGS=(release create "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --title "DevPulse ${TAG}")
+            if [ -n "$(printf '%s' "$NOTES" | xargs)" ]; then
+              ARGS+=(--notes "$NOTES")
+            else
+              ARGS+=(--generate-notes)
+            fi
+            if [ "$IS_PRE" = "true" ]; then
+              ARGS+=(--prerelease)
+            else
+              ARGS+=(--latest)
+            fi
+            gh "${ARGS[@]}"
+          fi

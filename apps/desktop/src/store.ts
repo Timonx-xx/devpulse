@@ -1,0 +1,1082 @@
+import { useSyncExternalStore } from "react";
+import { api, type AgentConfig, type AgentDiscovery, type AgentProbe, type AgentUpgradeResult, type AgentVersionInfo, type DiffLineTotals, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskGitMark, type TaskJob, type UpdateCheckResult, type UpdateConfig, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
+import type { LiveNotificationRecord } from "./notifications";
+import { displayVersion } from "./version";
+import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
+import { recordClientDiagnosticEvent } from "./diagnostics";
+import { markTaskViewed } from "./newTaskLayout";
+import { syncCompletedTurnToCapsule } from "./capsuleAutoSync";
+
+export type View =
+  | {
+      kind: "new";
+      projectId?: string;
+      scratch?: boolean;
+      prompt?: string;
+      baseRef?: string;
+      fromCapsule?: { source?: import("./api").TaskSource; id?: string; spaceId?: string; no: number; title: string; note?: string };
+      fromFeishu?: { author?: string | null; itemId: string; externalId?: string | null; tableId?: string | null; sourceKind?: string | null; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
+    }
+  | { kind: "task"; id: string }
+  | { kind: "overview" }
+  | { kind: "git"; projectId?: string }
+  | { kind: "docs"; projectId?: string; path?: string }
+  | { kind: "capsules"; hubId?: string; localId?: string; at?: number }
+  | { kind: "feishu"; projectId?: string; /** 打开时定位到待处理的 @我；itemId 指定单条 */ mentions?: boolean; itemId?: string; at?: number }
+  | { kind: "team"; connect?: boolean; storeItem?: string; at?: number }
+  | {
+      kind: "settings";
+      pane?: string;
+      agentId?: string;
+      projectId?: string;
+      agentTab?: "rules" | "skills" | "mcp" | "conflicts";
+      at?: number;
+    };
+
+export interface LiveProgress {
+  stage: string;
+  label: string;
+  model?: string | null;
+  effort?: string | null;
+  startedAt: number;
+  lastActivityAt: number;
+  /** 进入终止中态时冻结计时的时间戳（毫秒），计时器据此立刻停止读秒 */
+  frozenAt?: number | null;
+  steps: { stage: string; label: string; at: number }[];
+}
+
+export interface Live {
+  /** item_id → 流式文本 */
+  deltas: Record<string, { kind: string; text: string; turnId: string }>;
+  /** 进行中条目 */
+  running: Record<string, any>;
+  plan: any | null;
+  progress: LiveProgress | null;
+  diffTick: number;
+}
+
+export interface Toast {
+  id: number;
+  title: string;
+  body?: string;
+  level: string;
+  taskId?: string;
+  engine?: string | null;
+  additions?: number | null;
+  deletions?: number | null;
+}
+
+interface State {
+  tasks: Task[];
+  briefs: Record<string, TaskBrief>;
+  gitMarks: Record<string, TaskGitMark>;
+  diffTotals: Record<string, DiffLineTotals>;
+  settings: EngineSettings | null;
+  agents: AgentConfig[];
+  discoveredAgents: AgentDiscovery[];
+  agentProbes: Record<string, AgentProbe>;
+  agentVersions: Record<string, AgentVersionInfo>;
+  agentVersionsChecking: boolean;
+  agentUpgrading: Record<string, boolean>;
+  /** 设备 ID → 显示名（本机与已同步设备） */
+  devices: Record<string, string>;
+  deviceId: string | null;
+  spaces: Space[];
+  hubSpaces: HubSpaceState[];
+  activeSpaceId: string | null;
+  projects: ProjectView[];
+  view: View;
+  details: Record<string, TaskDetail>;
+  live: Record<string, Live>;
+  /** 任务的作业记录，打开任务时加载，之后由事件更新 */
+  jobs: Record<string, TaskJob[]>;
+  unread: Record<string, boolean>;
+  notificationRecords: LiveNotificationRecord[];
+  notifReadWatermarkAt: number;
+  notifReadIds: string[];
+  pendingApprovals: Set<string>;
+  toasts: Toast[];
+  engineMessage: string | null;
+  /** 待处理的飞书 @我 / 指派给我，按文档汇总（全部空间） */
+  feishuMentions: FeishuMentionSource[];
+  updateConfig: UpdateConfig | null;
+  updateCheck: UpdateCheckResult | null;
+  updateChecking: boolean;
+  updateError: string | null;
+  updateInstalling: boolean;
+  /** 点了更新但还有任务在运行：这些任务的标题，等用户决定 */
+  updateBusyTasks: string[] | null;
+  updateInstallError: string | null;
+  updateManualUrl: string | null;
+  updateProgress: UpdateProgress | null;
+  updateRollback: RollbackNotice | null;
+  updateBannerHidden: boolean;
+}
+
+function safeStorageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
+let state: State = {
+  tasks: [],
+  briefs: {},
+  gitMarks: {},
+  diffTotals: {},
+  settings: null,
+  agents: [],
+  discoveredAgents: [],
+  agentProbes: {},
+  agentVersions: {},
+  agentVersionsChecking: false,
+  agentUpgrading: {},
+  devices: {},
+  deviceId: null,
+  spaces: [],
+  hubSpaces: [],
+  activeSpaceId: safeStorageGet("dp.activeSpaceId"),
+  projects: [],
+  view: { kind: "new" },
+  details: {},
+  live: {},
+  jobs: {},
+  unread: {},
+  notificationRecords: [],
+  notifReadWatermarkAt: Number(safeStorageGet("dp.notifReadAt") ?? "0") || 0,
+  notifReadIds: [],
+  pendingApprovals: new Set(),
+  toasts: [],
+  engineMessage: null,
+  feishuMentions: [],
+  updateConfig: null,
+  updateCheck: null,
+  updateChecking: false,
+  updateError: null,
+  updateInstalling: false,
+  updateBusyTasks: null,
+  updateInstallError: null,
+  updateManualUrl: null,
+  updateProgress: null,
+  updateRollback: null,
+  updateBannerHidden: false,
+};
+const subs = new Set<() => void>();
+
+function set(patch: Partial<State> | ((s: State) => Partial<State>)) {
+  const p = typeof patch === "function" ? patch(state) : patch;
+  state = { ...state, ...p };
+  subs.forEach((f) => f());
+}
+
+export function useStore<T>(sel: (s: State) => T): T {
+  return useSyncExternalStore(
+    (cb) => {
+      subs.add(cb);
+      return () => subs.delete(cb);
+    },
+    () => sel(state),
+  );
+}
+
+export const getState = () => state;
+
+export function localSpaceOf(s: State): Space | undefined {
+  return s.spaces.find((sp) => sp.kind === "local");
+}
+
+export function activeSpaceOf(s: State): Space | undefined {
+  if (s.activeSpaceId) {
+    const hit = s.spaces.find((sp) => sp.id === s.activeSpaceId);
+    if (hit) return hit;
+  }
+  return localSpaceOf(s) ?? s.spaces[0];
+}
+
+export function activeTeamOf(s: State): HubSpaceState | null {
+  const sp = activeSpaceOf(s);
+  if (!sp || sp.kind !== "team") return null;
+  return s.hubSpaces.find((h) => h.space_id === sp.id) ?? null;
+}
+
+let scopedProjectsCache: { projects: ProjectView[]; spaceId: string | undefined; value: ProjectView[] } | null = null;
+
+export function scopedProjectsOf(s: State): ProjectView[] {
+  const sp = activeSpaceOf(s);
+  const spaceId = sp?.id;
+  if (scopedProjectsCache && scopedProjectsCache.projects === s.projects && scopedProjectsCache.spaceId === spaceId) {
+    return scopedProjectsCache.value;
+  }
+  const value = sp ? s.projects.filter((p) => p.space_id === sp.id) : s.projects;
+  scopedProjectsCache = { projects: s.projects, spaceId, value };
+  return value;
+}
+
+let scopedTasksCache: { tasks: Task[]; spaceId: string | undefined; value: Task[] } | null = null;
+
+export function scopedTasksOf(s: State): Task[] {
+  const sp = activeSpaceOf(s);
+  const spaceId = sp?.id;
+  if (scopedTasksCache && scopedTasksCache.tasks === s.tasks && scopedTasksCache.spaceId === spaceId) {
+    return scopedTasksCache.value;
+  }
+  const value = sp ? s.tasks.filter((t) => t.space_id === sp.id) : s.tasks;
+  scopedTasksCache = { tasks: s.tasks, spaceId, value };
+  return value;
+}
+
+function resolveActiveSpaceId(spaces: Space[], current: string | null): string | null {
+  if (current && spaces.some((sp) => sp.id === current)) return current;
+  return spaces.find((sp) => sp.kind === "local")?.id ?? spaces[0]?.id ?? null;
+}
+
+/** 合并作业并按启动时间倒序。查询结果可能晚于事件到达，已结束的不会退回运行中。 */
+export function mergeJobs(cur: TaskJob[], next: TaskJob[]): TaskJob[] {
+  const byId = new Map(cur.map((j) => [j.id, j]));
+  for (const j of next) {
+    const old = byId.get(j.id);
+    if (!old || old.status === "running" || j.status !== "running") byId.set(j.id, j);
+  }
+  return [...byId.values()].sort((a, b) => b.started_at - a.started_at || (a.id < b.id ? 1 : -1));
+}
+
+function emptyLive(): Live {
+  return { deltas: {}, running: {}, plan: null, progress: null, diffTick: 0 };
+}
+
+function upsertTask(list: Task[], t: Task): Task[] {
+  const i = list.findIndex((x) => x.id === t.id);
+  if (i < 0) return [t, ...list];
+  const next = list.slice();
+  next[i] = t;
+  return next;
+}
+
+let toastSeq = 1;
+export function toast(
+  title: string,
+  body?: string,
+  level = "info",
+  taskId?: string,
+  meta?: { engine?: string | null; additions?: number | null; deletions?: number | null },
+) {
+  const id = toastSeq++;
+  set((s) => ({
+    toasts: [
+      ...s.toasts,
+      {
+        id,
+        title,
+        body,
+        level,
+        taskId,
+        engine: meta?.engine ?? null,
+        additions: meta?.additions ?? null,
+        deletions: meta?.deletions ?? null,
+      },
+    ].slice(-4),
+  }));
+  setTimeout(() => dismissToast(id), level === "error" ? 9000 : 5000);
+}
+
+export function dismissToast(id: number) {
+  set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+}
+
+export function toastError(e: unknown, title = "操作失败") {
+  const msg = errText(e);
+  recordClientDiagnosticEvent("error", "ui", `${title}: ${msg}`);
+  toast(title, msg, "error");
+}
+
+/** 链路图的一次性流光：ask 请求确认、done 回合结束、sync 设备同步。 */
+export type Pulse = { kind: "ask" | "done" | "sync" };
+const pulseSubs = new Set<(p: Pulse) => void>();
+export const onPulse = (f: (p: Pulse) => void) => { pulseSubs.add(f); return () => { pulseSubs.delete(f); }; };
+export const pulse = (p: Pulse) => pulseSubs.forEach((f) => f(p));
+
+const quotaSubs = new Set<() => void>();
+export const onQuota = (f: () => void) => { quotaSubs.add(f); return () => { quotaSubs.delete(f); }; };
+
+export const actions = {
+  async refresh() {
+    const [tasks, projects, pending, spaces, hubSpaces] = await Promise.all([
+      api.listTasks(),
+      api.listProjects(),
+      api.pendingApprovals(),
+      api.listSpaces().catch(() => state.spaces),
+      api.hubSpaces().catch(() => state.hubSpaces),
+    ]);
+    const activeSpaceId = resolveActiveSpaceId(spaces, state.activeSpaceId);
+    if (activeSpaceId) safeStorageSet("dp.activeSpaceId", activeSpaceId);
+    const activeSpace = spaces.find((sp) => sp.id === activeSpaceId);
+    let nextView = state.view;
+    if (
+      activeSpace?.kind !== "team" &&
+      nextView.kind === "team" && !nextView.connect
+    ) {
+      nextView = { kind: "overview" };
+    }
+    set({ tasks, projects, spaces, hubSpaces, activeSpaceId, view: nextView, pendingApprovals: new Set(pending) });
+    await Promise.all([
+      loadBriefs(),
+      loadGitMarks(),
+      loadDevices(),
+      api.getSettings().then((settings) => set({ settings })).catch(() => {}),
+      api.agentsList().then((agents) => set({ agents })).catch(() => {}),
+      actions.refreshFeishuMentions(),
+    ]);
+  },
+  refreshGitMarks() {
+    refreshGitMarks();
+  },
+  async refreshSpaces() {
+    const [spaces, hubSpaces, projects] = await Promise.all([
+      api.listSpaces(),
+      api.hubSpaces(),
+      api.listProjects(),
+    ]);
+    const activeSpaceId = resolveActiveSpaceId(spaces, state.activeSpaceId);
+    if (activeSpaceId) safeStorageSet("dp.activeSpaceId", activeSpaceId);
+    const activeSpace = spaces.find((sp) => sp.id === activeSpaceId);
+    let nextView = state.view;
+    if (
+      activeSpace?.kind !== "team" &&
+      nextView.kind === "team" && !nextView.connect
+    ) {
+      nextView = { kind: "overview" };
+    }
+    set({ spaces, hubSpaces, projects, activeSpaceId, view: nextView });
+    return { spaces, hubSpaces, activeSpaceId };
+  },
+  selectSpace(spaceId: string, nextViewOverride?: View) {
+    const target = state.spaces.find((sp) => sp.id === spaceId);
+    if (!target) return;
+    safeStorageSet("dp.activeSpaceId", spaceId);
+    let view = nextViewOverride ?? state.view;
+    if (target.kind === "local") {
+      if (view.kind === "team" && !view.connect) {
+        view = { kind: "overview" };
+      }
+    } else if (view.kind === "team" && view.connect) {
+      view = { kind: "team" };
+    }
+    if (view.kind === "task") {
+      const taskId = view.id;
+      const task = state.tasks.find((t) => t.id === taskId);
+      if (task && task.space_id !== spaceId) {
+        view = { kind: "overview" };
+      }
+    }
+    set({ activeSpaceId: spaceId, view });
+    if (target.kind === "team") {
+      const hs = state.hubSpaces.find((h) => h.space_id === spaceId);
+      if (hs?.connected) {
+        api.hubSyncProjects(spaceId).then(() => actions.refreshProjects()).catch(() => {});
+      }
+    }
+  },
+  enterNewTeamConnect() {
+    set({ view: { kind: "team", connect: true } });
+  },
+  async refreshAgents() {
+    try {
+      const agents = await api.agentsList();
+      set({ agents });
+      return agents;
+    } catch {
+      return state.agents;
+    }
+  },
+  async scanAgents(forceRefresh = false) {
+    const discoveredAgents = await api.agentsScan(forceRefresh);
+    const agents = await api.agentsList().catch(() => state.agents);
+    set({ discoveredAgents, agents });
+    return discoveredAgents;
+  },
+  setAgentProbe(id: string, probe: AgentProbe) {
+    set((s) => ({
+      agentProbes: { ...s.agentProbes, [id]: probe },
+    }));
+  },
+  patchDiscoveredAgentEnabled(id: string, enabled: boolean, nextAgents?: AgentConfig[]) {
+    set((s) => ({
+      discoveredAgents: s.discoveredAgents.map((a) => (a.id === id ? { ...a, enabled } : a)),
+      agents: nextAgents ?? s.agents.map((a) => (a.id === id ? { ...a, enabled } : a)),
+    }));
+  },
+  patchDiscoveredAgentConfig(cfg: AgentConfig, nextAgents?: AgentConfig[]) {
+    const driverLabel = (d: AgentConfig["driver"]) =>
+      d === "codex_app_server"
+        ? "原生 Codex App-Server"
+        : d === "claude_stream"
+          ? "原生 Claude Stream"
+          : d === "grok_stream"
+            ? "原生 Grok Stream"
+            : "ACP 统一驱动";
+    set((s) => ({
+      discoveredAgents: s.discoveredAgents.map((a) =>
+        a.id === cfg.id
+          ? {
+              ...a,
+              name: cfg.name,
+              driver: cfg.driver,
+              driver_label: driverLabel(cfg.driver),
+              command: cfg.command,
+              args: cfg.args,
+              default_model: cfg.default_model,
+              default_effort: cfg.default_effort,
+              explorer_tier: cfg.explorer_tier ?? a.explorer_tier,
+              custom_models: cfg.custom_models,
+            }
+          : a,
+      ),
+      agents: nextAgents ?? s.agents,
+    }));
+  },
+  removeDiscoveredAgent(id: string, nextAgents?: AgentConfig[]) {
+    set((s) => ({
+      discoveredAgents: s.discoveredAgents.filter((a) => a.id !== id),
+      agents: nextAgents ?? s.agents.filter((a) => a.id !== id),
+    }));
+  },
+  async checkAgentVersions(silent = false, agentId?: string): Promise<AgentVersionInfo[]> {
+    if (!agentId && state.agentVersionsChecking) {
+      return Object.values(state.agentVersions);
+    }
+    if (!agentId) set({ agentVersionsChecking: true });
+    try {
+      const list = await api.agentsCheckVersions(agentId);
+      set((s) => {
+        const next = { ...s.agentVersions };
+        for (const item of list) next[item.id] = item;
+        return {
+          agentVersions: next,
+          agentVersionsChecking: agentId ? s.agentVersionsChecking : false,
+        };
+      });
+      if (!silent) {
+        if (agentId) {
+          const item = list[0];
+          if (item?.has_update && item.latest_version) {
+            toast(`${item.name} 发现新版本`, `当前 v${item.current_version ?? "?"} → 最新 v${item.latest_version}`, "info");
+          } else if (item?.status === "up_to_date") {
+            toast(`${item.name} 已是最新`, item.current_version ? `当前 v${item.current_version}` : undefined, "success");
+          } else if (item) {
+            toast(`${item.name} 版本检查完成`, item.error ?? "暂无可用版本源", "info");
+          }
+        } else {
+          const updatable = list.filter((x) => x.has_update).length;
+          const checked = list.filter((x) => x.found).length;
+          if (updatable > 0) {
+            toast("发现可升级的 Agent", `已检查 ${checked} 个已安装 Agent，其中 ${updatable} 个有新版本`, "info");
+          } else {
+            toast("Agent 版本检查完成", `已检查 ${checked} 个已安装 Agent，暂未发现可升级版本`, "success");
+          }
+        }
+      }
+      return list;
+    } catch (e) {
+      if (!agentId) set({ agentVersionsChecking: false });
+      if (!silent) toastError(e, "检查 Agent 版本失败");
+      return [];
+    }
+  },
+  async upgradeAgent(agentId: string): Promise<AgentUpgradeResult> {
+    set((s) => ({ agentUpgrading: { ...s.agentUpgrading, [agentId]: true } }));
+    try {
+      const res = await api.agentUpgrade(agentId);
+      await actions.scanAgents().catch(() => {});
+      await actions.checkAgentVersions(true, agentId).catch(() => {});
+      if (res.ok) {
+        if (res.upgraded) {
+          toast(
+            `${res.name} 升级成功`,
+            `${res.before_version ? `v${res.before_version}` : "旧版"} → ${res.after_version ? `v${res.after_version}` : "新版"}`,
+            "success",
+          );
+        } else {
+          toast(
+            `${res.name} 升级完成`,
+            res.after_version ? `当前版本 v${res.after_version}` : "命令执行完成",
+            "success",
+          );
+        }
+      } else {
+        toast(`${res.name} 升级失败`, res.error ?? "请查看升级日志", "error");
+      }
+      return res;
+    } finally {
+      set((s) => {
+        const next = { ...s.agentUpgrading };
+        delete next[agentId];
+        return { agentUpgrading: next };
+      });
+    }
+  },
+  async refreshFeishuMentions() {
+    try { const list = await api.feishuMentionSources(); set({ feishuMentions: Array.isArray(list) ? list : [] }); } catch { /* 静默 */ }
+  },
+  setUpdateProgress(updateProgress: UpdateProgress | null) {
+    set({ updateProgress });
+  },
+  setUpdateRollback(updateRollback: RollbackNotice | null) {
+    set({ updateRollback, updateBannerHidden: false });
+  },
+  async loadUpdateRollback() {
+    try {
+      const notice = await api.updateRollbackStatus?.();
+      if (notice) set({ updateRollback: notice, updateBannerHidden: false });
+    } catch {
+      /* 静默 */
+    }
+  },
+  async ackUpdateRollback() {
+    set({ updateRollback: null });
+    await api.updateRollbackAck?.().catch(() => {});
+  },
+  async loadUpdateConfig(): Promise<UpdateConfig | null> {
+    try {
+      const cfg = await api.updateConfig();
+      set({ updateConfig: cfg });
+      return cfg;
+    } catch {
+      return state.updateConfig;
+    }
+  },
+  async saveUpdateConfig(req: { include_prerelease?: boolean; auto_check?: boolean }): Promise<UpdateConfig> {
+    const updated = await api.updateSaveConfig(req);
+    set({ updateConfig: updated });
+    window.dispatchEvent(new CustomEvent<UpdateConfig>("dp-update-config-changed", { detail: updated }));
+    return updated;
+  },
+  async checkUpdate(silent = false): Promise<UpdateCheckResult | null> {
+    if (state.updateChecking) return state.updateCheck;
+    const prevTag = state.updateCheck?.latest?.tag_name ?? null;
+    set({ updateChecking: true, ...(silent ? {} : { updateError: null }) });
+    try {
+      const res = await api.updateCheck();
+      const manualUrl = res.latest?.html_url ?? res.manual_download_url;
+      const nextTag = res.has_update && res.latest ? res.latest.tag_name : null;
+      const discoveredNewerTag = Boolean(nextTag && nextTag !== prevTag);
+      set({
+        updateCheck: res,
+        updateChecking: false,
+        updateError: null,
+        updateInstallError: null,
+        updateManualUrl: manualUrl,
+        updateBannerHidden: !silent ? false : discoveredNewerTag ? false : state.updateBannerHidden,
+      });
+      if (!silent) {
+        if (res.has_update && res.latest) {
+          toast("发现新版本", `${displayVersion(res.latest.tag_name)} 已可更新`, "info");
+        } else {
+          toast("已是最新版本", `当前为 DevPulse ${displayVersion(res.current_version)}`, "success");
+        }
+      } else if (res.has_update && res.latest && !res.dismissed && discoveredNewerTag) {
+        toast("发现新版本", `${displayVersion(res.latest.tag_name)} 已可更新，可在顶部横幅一键升级`, "info");
+      }
+      return res;
+    } catch (e) {
+      const msg = errText(e);
+      const fallbackUrl =
+        state.updateManualUrl ??
+        state.updateConfig?.manual_download_url ??
+        (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
+        "https://github.com/Timonx-xx/devpulse/releases/latest";
+      set({
+        updateChecking: false,
+        updateError: silent ? state.updateError : msg,
+        updateManualUrl: fallbackUrl,
+      });
+      if (!silent) toastError(e, "检查更新失败");
+      return null;
+    }
+  },
+  /** 不带参数时，若有任务在运行会先询问；wait 等任务结束后安装，force 直接安装。 */
+  async installUpdate(whenBusy?: "wait" | "force") {
+    if (state.updateInstalling) return;
+    if (!whenBusy) {
+      const running = await api.updateRunningTasks().catch(() => []);
+      if (running.length) {
+        set({ updateBusyTasks: running });
+        return;
+      }
+    }
+    set({
+      updateBusyTasks: null,
+      updateInstalling: true,
+      updateInstallError: null,
+      updateBannerHidden: false,
+      updateProgress: { stage: "checking", downloaded: 0, total: null, percent: null, message: "正在读取更新清单（latest.json）…" },
+    });
+    try {
+      const res = await api.updateDownloadInstall(whenBusy === "force");
+      toast("更新已安装", res.message, "success");
+      set({
+        updateInstalling: false,
+        updateInstallError: null,
+        updateManualUrl: res.manual_download_url,
+        updateProgress: {
+          stage: "relaunching",
+          downloaded: state.updateProgress?.total ?? 0,
+          total: state.updateProgress?.total ?? null,
+          percent: 100,
+          message: res.message,
+        },
+      });
+    } catch (e) {
+      const msg = errText(e);
+      if (msg === "已取消更新") {
+        set({ updateInstalling: false, updateProgress: null });
+        return;
+      }
+      const fallbackUrl =
+        state.updateCheck?.latest?.html_url ??
+        state.updateCheck?.manual_download_url ??
+        state.updateManualUrl ??
+        (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
+        "https://github.com/Timonx-xx/devpulse/releases/latest";
+      toastError(e, "应用内更新失败");
+      set({
+        updateInstalling: false,
+        updateInstallError: msg,
+        updateManualUrl: fallbackUrl,
+        updateProgress: {
+          stage: "error",
+          downloaded: state.updateProgress?.downloaded ?? 0,
+          total: state.updateProgress?.total ?? null,
+          percent: null,
+          message: msg,
+        },
+      });
+    }
+  },
+  closeUpdateBusy() {
+    set({ updateBusyTasks: null });
+  },
+  /** 等待任务结束期间改为立即安装或取消。 */
+  async resolveUpdateBusy(choice: "force" | "cancel") {
+    await api.updateBusyResolve(choice).catch(toastError);
+  },
+  async dismissUpdate(persist = false) {
+    const tag = state.updateCheck?.latest?.tag_name;
+    set((s) => ({
+      updateBannerHidden: true,
+      updateInstallError: null,
+      updateCheck: persist && s.updateCheck ? { ...s.updateCheck, dismissed: true } : s.updateCheck,
+    }));
+    if (persist && tag) {
+      await api.updateDismiss(tag).catch(() => {});
+    }
+  },
+  /** 多设备同步完成：刷新列表并丢弃可能过期的详情缓存。 */
+  async onSynced() {
+    await actions.refresh();
+    const { view, tasks } = state;
+    const open = view.kind === "task" ? view.id : null;
+    set((s) => ({ details: Object.fromEntries(Object.entries(s.details).filter(([id]) => id === open)) }));
+    if (open && tasks.some((t) => t.id === open)) await actions.loadDetail(open);
+  },
+  async saveSettings(settings: EngineSettings) {
+    const prev = state.settings;
+    set({ settings });
+    try { await api.saveSettings(settings); } catch (e) { set({ settings: prev }); throw e; }
+  },
+  async refreshProjects() {
+    const projects = await api.listProjects();
+    // 有项目被归并或移除时，任务归属也可能已改变
+    const gone = state.projects.some((p) => !projects.some((n) => n.id === p.id));
+    const tasks = gone ? await api.listTasks() : null;
+    set(tasks ? { projects, tasks } : { projects });
+  },
+  /** 缓存单任务代码增删行数（悬停卡/通知流复用来减少重复 git 查询）。 */
+  cacheDiffTotal(taskId: string, totals: DiffLineTotals) {
+    set((s) => {
+      const prev = s.diffTotals[taskId];
+      if (prev && prev.additions === totals.additions && prev.deletions === totals.deletions) return {};
+      return { diffTotals: { ...s.diffTotals, [taskId]: totals } };
+    });
+  },
+  /** 按需批量补齐指定任务的 +/- 行数（供通知中心打开时补齐历史任务统计）。 */
+  async fetchDiffTotals(taskIds: string[]) {
+    if (!taskIds.length || typeof api.taskDiffTotals !== "function") return;
+    try {
+      const map = await api.taskDiffTotals(taskIds);
+      if (map && typeof map === "object" && Object.keys(map).length > 0) {
+        set((s) => ({ diffTotals: { ...s.diffTotals, ...map } }));
+      }
+    } catch {
+      /* 只读增强统计，失败不影响通知展示 */
+    }
+  },
+  /** 记录非任务或协作通知，进入通知中心时间分组列表。 */
+  recordNotification(rec: Omit<LiveNotificationRecord, "id" | "at"> & { id?: string; at?: number }) {
+    const at = rec.at ?? Date.now();
+    const id = rec.id ?? `live:${rec.kind}:${at}:${Math.random().toString(36).slice(2, 7)}`;
+    const next: LiveNotificationRecord = { ...rec, id, at };
+    set((s) => ({
+      notificationRecords: [next, ...s.notificationRecords.filter((x) => x.id !== id)].slice(0, 80),
+    }));
+  },
+  markNotificationRead(item: { id: string; taskId?: string; at: number }) {
+    set((s) => {
+      const unread = { ...s.unread };
+      if (item.taskId) delete unread[item.taskId];
+      const key = item.taskId ? `${item.id}:${item.at}` : item.id;
+      const notifReadIds = s.notifReadIds.includes(key)
+        ? s.notifReadIds
+        : [...s.notifReadIds, key].slice(-200);
+      return { unread, notifReadIds };
+    });
+  },
+  markAllNotificationsRead(taskIds?: string[]) {
+    const now = Date.now();
+    safeStorageSet("dp.notifReadAt", String(now));
+    set((s) => {
+      const unread = { ...s.unread };
+      if (taskIds && taskIds.length > 0) {
+        for (const id of taskIds) delete unread[id];
+      } else {
+        for (const k of Object.keys(unread)) delete unread[k];
+      }
+      return { unread, notifReadWatermarkAt: now };
+    });
+  },
+  go(view: View) {
+    if (view.kind === "task") markTaskViewed(view.id);
+    set((s) => {
+      const unread = { ...s.unread };
+      if (view.kind === "task") delete unread[view.id];
+      return { view, unread };
+    });
+    if (view.kind === "task") actions.loadDetail(view.id);
+  },
+  async loadDetail(id: string) {
+    try {
+      const d = await api.taskDetail(id);
+      set((s) => ({ details: { ...s.details, [id]: d } }));
+    } catch (e) {
+      toastError(e, "加载任务失败");
+    }
+  },
+  async loadJobs(id: string) {
+    try {
+      const list = await api.taskJobs(id);
+      set((s) => ({ jobs: { ...s.jobs, [id]: mergeJobs(s.jobs[id] ?? [], list) } }));
+    } catch (e) {
+      toastError(e, "加载后台任务失败");
+    }
+  },
+  /** 点击终止/取消时立即进入「终止中」态并冻结计时，避免子进程回收期间继续读秒。 */
+  markStopping(taskId: string, frozenAt = Date.now()) {
+    patchLive(taskId, (l) => {
+      const prev = l.progress;
+      if (prev?.stage === "stopping" && prev.frozenAt != null) return l;
+      const effectiveFrozen = prev?.frozenAt ?? frozenAt;
+      const label = "正在终止并回收子进程…";
+      const prevSteps = prev?.steps ?? [];
+      const lastStep = prevSteps[prevSteps.length - 1];
+      const steps =
+        lastStep && lastStep.stage === "stopping"
+          ? [...prevSteps.slice(0, -1), { stage: "stopping", label, at: effectiveFrozen }]
+          : [...prevSteps, { stage: "stopping", label, at: effectiveFrozen }].slice(-8);
+      return {
+        ...l,
+        progress: {
+          stage: "stopping",
+          label,
+          model: prev?.model ?? null,
+          effort: prev?.effort ?? null,
+          startedAt: prev?.startedAt ?? effectiveFrozen,
+          lastActivityAt: effectiveFrozen,
+          frozenAt: effectiveFrozen,
+          steps,
+        },
+      };
+    });
+  },
+  /** 仅在终止 IPC 调用本身失败时回滚乐观「终止中」态。 */
+  clearStopping(taskId: string) {
+    patchLive(taskId, (l) => (l.progress?.stage === "stopping" ? { ...l, progress: null } : l));
+  },
+  handle(e: EngineEvent) {
+    if (e.type === "quota_changed") return quotaSubs.forEach((f) => f());
+    if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask" });
+    else if (e.type === "turn_updated" && e.turn.ended_at) pulse({ kind: "done" });
+    switch (e.type) {
+      case "task_updated":
+        refreshBriefs();
+        if (e.task.status === "done" || e.task.status === "stopped" || !!e.task.archived_at) {
+          refreshGitMarks();
+          patchLive(e.task.id, (l) =>
+            l.progress || Object.keys(l.deltas).length > 0 || Object.keys(l.running).length > 0 || l.plan
+              ? { ...l, deltas: {}, running: {}, plan: null, progress: null }
+              : l,
+          );
+        } else if (e.task.status === "attention") {
+          patchLive(e.task.id, (l) => (l.progress?.stage === "stopping" ? { ...l, progress: null } : l));
+        }
+        set((s) => {
+          const d = s.details[e.task.id];
+          return { tasks: upsertTask(s.tasks, e.task), details: d ? { ...s.details, [e.task.id]: { ...d, task: e.task } } : s.details };
+        });
+        break;
+      case "task_removed":
+        set((s) => {
+          const details = { ...s.details };
+          delete details[e.task_id];
+          const jobs = { ...s.jobs };
+          delete jobs[e.task_id];
+          const view = s.view.kind === "task" && s.view.id === e.task_id ? ({ kind: "new" } as View) : s.view;
+          return { tasks: s.tasks.filter((t) => t.id !== e.task_id), details, jobs, view };
+        });
+        break;
+      case "session_updated":
+        patchDetail(e.task_id, (d) => {
+          const i = d.sessions.findIndex((x) => x.id === e.session.id);
+          const sessions = d.sessions.slice();
+          if (i < 0) sessions.push(e.session);
+          else sessions[i] = e.session;
+          return { ...d, sessions };
+        });
+        break;
+      case "turn_updated":
+        patchDetail(e.task_id, (d) => {
+          const i = d.turns.findIndex((x) => x.id === e.turn.id);
+          const turns = d.turns.slice();
+          if (i < 0) turns.push(e.turn);
+          else turns[i] = e.turn;
+          return { ...d, turns };
+        });
+        refreshBriefs();
+        if (e.turn.ended_at) {
+          refreshGitMarks();
+          patchLive(e.task_id, (l) => ({ ...l, deltas: {}, running: {}, plan: null, progress: null, diffTick: l.diffTick + 1 }));
+          if (e.turn.status === "completed") {
+            const curDetail = state.details[e.task_id];
+            void syncCompletedTurnToCapsule(e.task_id, e.turn, curDetail ?? null, {
+              onToast: (title, body, level) => toast(title, body, level, e.task_id),
+            });
+          }
+        }
+        break;
+      case "task_progress":
+        patchLive(e.task_id, (l) => {
+          const prev = l.progress;
+          // 已进入「终止中」态后，丢弃迟到的非终止进度，防止标签与计时被回写覆盖
+          if (prev?.stage === "stopping" && e.stage !== "stopping") {
+            return l;
+          }
+          const now = Date.now();
+          const at = e.started_at || now;
+          const isStoppingStage = e.stage === "stopping";
+          const frozenAt = isStoppingStage ? (prev?.frozenAt ?? e.frozen_at ?? now) : null;
+          const prevSteps = prev?.steps ?? [];
+          const lastStep = prevSteps[prevSteps.length - 1];
+          const steps =
+            lastStep && lastStep.stage === e.stage
+              ? [...prevSteps.slice(0, -1), { stage: e.stage, label: e.label, at: frozenAt ?? at }]
+              : [...prevSteps, { stage: e.stage, label: e.label, at: frozenAt ?? at }].slice(-8);
+          return {
+            ...l,
+            progress: {
+              stage: e.stage,
+              label: e.label,
+              model: e.model ?? prev?.model ?? null,
+              effort: e.effort ?? prev?.effort ?? null,
+              startedAt: prev?.startedAt ?? at,
+              lastActivityAt: frozenAt ?? now,
+              frozenAt,
+              steps,
+            },
+          };
+        });
+        break;
+      case "usage_updated":
+        patchDetail(e.task_id, (d) => ({ ...d, usage: [...d.usage.filter((u) => u.turn_id !== e.usage.turn_id), e.usage] }));
+        // 模型随首个用量事件才确定，左栏据此显示处理 agent
+        if (e.usage.model && state.briefs[e.task_id]?.model !== e.usage.model) refreshBriefs();
+        break;
+      case "item_appended":
+        patchDetail(e.task_id, (d) => (d.items.some((x) => x.id === e.item.id) ? d : { ...d, items: [...d.items, e.item] }));
+        patchLive(e.task_id, (l) => {
+          const eid = e.item.payload?.id;
+          const now = Date.now();
+          const progress =
+            l.progress && l.progress.stage !== "stopping"
+              ? { ...l.progress, lastActivityAt: now }
+              : l.progress;
+          if (!eid) return progress === l.progress ? l : { ...l, progress };
+          const deltas = { ...l.deltas };
+          const running = { ...l.running };
+          delete deltas[eid];
+          delete running[eid];
+          return { ...l, deltas, running, progress };
+        });
+        if (e.item.kind === "approval_request") {
+          set((s) => ({ pendingApprovals: new Set([...s.pendingApprovals, e.item.payload.approvalId]) }));
+        }
+        if (e.item.kind === "notice" && e.item.payload?.type === "approvalResolved") {
+          set((s) => {
+            const p = new Set(s.pendingApprovals);
+            p.delete(e.item.payload.approvalId);
+            return { pendingApprovals: p };
+          });
+        }
+        markUnread(e.task_id);
+        break;
+      case "job_updated":
+        set((s) => ({ jobs: { ...s.jobs, [e.task_id]: mergeJobs(s.jobs[e.task_id] ?? [], [e.job]) } }));
+        break;
+      case "item_live":
+        patchLive(e.task_id, (l) => {
+          if (l.progress?.stage === "stopping") {
+            return { ...l, running: { ...l.running, [e.item.id]: e.item } };
+          }
+          const now = Date.now();
+          const label =
+            e.item?.type === "commandExecution"
+              ? "正在执行命令…"
+              : e.item?.type === "fileChange"
+                ? "正在修改文件…"
+                : "正在调用工具…";
+          const progress = l.progress
+            ? { ...l.progress, stage: "tool", label, lastActivityAt: now }
+            : { stage: "tool", label, startedAt: now, lastActivityAt: now, steps: [{ stage: "tool", label, at: now }] };
+          return { ...l, running: { ...l.running, [e.item.id]: e.item }, progress };
+        });
+        break;
+      case "delta":
+        patchLive(e.task_id, (l) => {
+          const cur = l.deltas[e.item_id];
+          const nextDeltas = { ...l.deltas, [e.item_id]: { kind: e.kind, turnId: e.turn_id, text: (cur?.text ?? "") + e.delta } };
+          if (l.progress?.stage === "stopping") {
+            return { ...l, deltas: nextDeltas };
+          }
+          const now = Date.now();
+          const label = e.kind === "reasoning" ? "正在思考推理…" : "正在输出回复…";
+          const progress = l.progress
+            ? { ...l.progress, stage: "streaming", label, lastActivityAt: now }
+            : { stage: "streaming", label, startedAt: now, lastActivityAt: now, steps: [{ stage: "streaming", label, at: now }] };
+          return {
+            ...l,
+            deltas: nextDeltas,
+            progress,
+          };
+        });
+        break;
+      case "plan_updated":
+        patchLive(e.task_id, (l) => ({
+          ...l,
+          plan: e.plan,
+          progress: l.progress && l.progress.stage !== "stopping" ? { ...l.progress, lastActivityAt: Date.now() } : l.progress,
+        }));
+        break;
+      case "diff_updated":
+        patchLive(e.task_id, (l) => ({ ...l, diffTick: l.diffTick + 1 }));
+        refreshGitMarks();
+        break;
+      case "notify": {
+        const brief = state.briefs[e.task_id];
+        const cached = state.diffTotals[e.task_id];
+        const engine = e.engine ?? brief?.engine ?? null;
+        const additions = e.additions ?? cached?.additions ?? brief?.additions ?? null;
+        const deletions = e.deletions ?? cached?.deletions ?? brief?.deletions ?? null;
+        if (e.additions != null || e.deletions != null) {
+          actions.cacheDiffTotal(e.task_id, {
+            additions: e.additions ?? 0,
+            deletions: e.deletions ?? 0,
+          });
+        }
+        if (e.level === "success" || e.level === "error" || e.level === "warn") {
+          markUnread(e.task_id);
+        }
+        toast(e.title, e.body, e.level, e.task_id, { engine, additions, deletions });
+        break;
+      }
+      case "engine_status":
+        set({ engineMessage: e.running ? null : e.message });
+        break;
+    }
+  },
+};
+
+async function loadBriefs() {
+  try {
+    const list = await api.taskBriefs();
+    set({ briefs: Object.fromEntries(list.map((b) => [b.task_id, b])) });
+  } catch {
+    /* 摘要只影响次要信息，失败时保留旧值 */
+  }
+}
+
+async function loadGitMarks() {
+  try {
+    if (typeof api.taskGitMarks !== "function") return;
+    const marks = await api.taskGitMarks();
+    if (marks && typeof marks === "object") set({ gitMarks: marks });
+  } catch {
+    /* Git 交付标记为只读增强信息，失败时保留旧值 */
+  }
+}
+
+async function loadDevices() {
+  try {
+    const [info, sync] = await Promise.all([api.appInfo(), api.syncStatus().catch(() => null)]);
+    const osFallback = info.os === "macos" ? "这台 Mac" : info.os === "windows" ? "这台电脑" : "本机";
+    const self = resolveLocalDeviceName([sync?.device_name, info.machine_name], info.device_id, osFallback);
+    const devices: Record<string, string> = { [info.device_id]: self };
+    for (const [id, d] of Object.entries(sync?.devices ?? {})) {
+      if (id === info.device_id) continue;
+      const remoteName = cleanDeviceName(d.name, id);
+      if (remoteName) devices[id] = remoteName;
+    }
+    set({ devices, deviceId: info.device_id });
+  } catch {
+    /* 同上 */
+  }
+}
+
+let briefTimer: ReturnType<typeof setTimeout> | undefined;
+/** 事件密集时合并刷新。 */
+function refreshBriefs() {
+  clearTimeout(briefTimer);
+  briefTimer = setTimeout(loadBriefs, 150);
+}
+
+let gitMarksTimer: ReturnType<typeof setTimeout> | undefined;
+function refreshGitMarks() {
+  clearTimeout(gitMarksTimer);
+  gitMarksTimer = setTimeout(loadGitMarks, 350);
+}
+
+function patchDetail(id: string, f: (d: TaskDetail) => TaskDetail) {
+  set((s) => (s.details[id] ? { details: { ...s.details, [id]: f(s.details[id]) } } : {}));
+}
+
+function patchLive(id: string, f: (l: Live) => Live) {
+  set((s) => ({ live: { ...s.live, [id]: f(s.live[id] ?? emptyLive()) } }));
+}
+
+function markUnread(taskId: string) {
+  const v = state.view;
+  if (v.kind === "task" && v.id === taskId && document.hasFocus()) return;
+  if (state.unread[taskId]) return;
+  set((s) => ({ unread: { ...s.unread, [taskId]: true } }));
+}
+
+export function liveOf(s: State, id: string): Live {
+  return s.live[id] ?? EMPTY_LIVE;
+}
+const EMPTY_LIVE = emptyLive();

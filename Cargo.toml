@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/*",
+  "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+rust-version = "1.95"
+
+[profile.dev]
+# 仅保留行号表，保留完整 panic/backtrace 行号与 debug_assertions（[profile.test] 自动继承），
+# 显著减少 DWARF 体积、链接内存与磁盘占用，且不影响 [profile.release]。
+debug = "line-tables-only"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
+opt-level = "s"

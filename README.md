@@ -1,0 +1,236 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/src/brand/dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="apps/desktop/src/brand/light.svg">
+  <img alt="DevPulse" src="apps/desktop/src/brand/light.svg" width="76" height="76">
+</picture>
+
+# DevPulse
+
+本地优先的桌面研发工作台：给编码 Agent 派活、认领提单、拆解需求、交接工作。
+
+**简体中文** · [English](README.en.md) · [新手图文入门手册](https://timonx-xx.github.io/devpulse/) · [下载最新版本](https://github.com/Timonx-xx/devpulse/releases/latest) · [变更记录](CHANGELOG.md)
+
+[![CI](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Timonx-xx/devpulse?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/Timonx-xx/devpulse/releases/latest)
+
+</div>
+
+## 下载与快速入口
+
+| 你需要什么 | 直达入口 | 说明 |
+| --- | --- | --- |
+| **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `DevPulse_<版本>_x64-setup.exe`，无需管理员权限；macOS 可[从源码运行](#从源码运行) |
+| **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/devpulse/) | 面向零门槛同事：安装向导、连 Agent、胶囊协作、飞书提单、需求拆解与偏离检测、常见问题 |
+| **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/devpulse/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`）与 Docker / GHCR 镜像 |
+| **版本更新记录** | [近期版本速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md) | 团队升级请留意每版是否标注「先升 Hub 再升桌面端」 |
+
+## 界面预览
+
+> 以下截图均来自沙箱演示环境，人名、项目与群名均为虚构脱敏数据。
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/overview-notifications.webp" alt="工作台概览、通知中心与侧栏状态灯" />
+      <br /><sub><strong>工作台概览与通知中心</strong>：顶栏铃铛按时间分组展示 Agent 头像与 <code>+/-</code> 代码行数，侧栏呈现状态灯与 Git 交付标。</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/task-analysis.webp" alt="任务详情页与只读分析结论" />
+      <br /><sub><strong>先只读分析，再动手改</strong>：任务在独立副本运行，清晰展示根因分析、修复方案、飞书来源与执行环境。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/capsules-pool.webp" alt="协作胶囊详情、释放回待认领池与恢复任务" />
+      <br /><sub><strong>协作胶囊接力与闭环</strong>：统一流转提单、认领、恢复隔离工作区、释放回待认领池、取消与沉淀知识词条。</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/requirement-drift.webp" alt="需求偏离检测报告" />
+      <br /><sub><strong>需求偏离检测</strong>：提交/合并前自动做确定性路径与基线哈希检查 + AI 只读 Diff 审计，逐条给出代码证据。</sub>
+    </td>
+  </tr>
+</table>
+
+## 这是什么
+
+DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（Codex、Claude Code、Gemini CLI、Grok、OpenCode 等），让它们在本地仓库里干活，并补上周边环节：任务隔离、改动审阅、项目知识库、需求拆解与偏离检测、飞书提单和同事间的交接。
+
+它不提供模型，也不转售额度。个人使用不需要服务器；团队可以自托管一个轻量的团队中心，用来管理账号、提单、交接、共享知识与共享中心。
+
+## 核心功能
+
+### 多 Agent 派活
+
+- 内置 21 种 Agent 定义，支持自定义 ACP 或 CLI。Codex、Claude Code 和 Grok 使用原生驱动，其余通过 ACP 接入。
+- WorkBuddy Code 使用「CodeBuddy」入口，默认运行 `codebuddy --acp`。请先完成本机 CLI 登录并确认支持该参数。
+- 任务可以在隔离的 Git worktree（独立副本）、项目当前目录或临时会话中运行。
+- 支持追问、运行中纠偏、命令审批和停止。中途换 Agent 会保留工作区，但会开启新的 Agent 会话。
+- 审阅 Diff 后提交，默认排除疑似密钥文件。推送是独立的一步，不提供强制推送。
+
+### 飞书提单与认领
+
+- 在群里 `@机器人` 即可提单并写入飞书多维表、进入待认领池，绝不自动启动任何成员本机 AI；`@机器人 @某成员` 走定向待接手卡。
+- 可以只认领，也可以认领后直接打开已填好内容的 Agent 任务；忙时支持一键「释放回待认领池」，状态四端同步回写并回读校验 `open_id`。
+- 未绑定 DevPulse 的原提单人也可直接在群里引用补充信息或点击取消提单。
+
+### 需求拆解分发与偏离检测
+
+- **需求拆解分发**：导入本地文档或飞书文档，在本机只读拆解为带验收标准与原文出处的草稿；经人工核对修改后，一键批量写入多维表并分发协作胶囊。
+- **需求偏离检测**：任务关联需求条目与验收标准后，提交或合并前自动执行确定性检查（需求单号、允许/禁止路径、基线文档 SHA-256 哈希）与 AI 只读 Diff 审计；发现偏离可走需求变更流程更新基线，默认提示确认，管理员可按项目设为强制阻断。
+
+### 项目知识库
+
+- 直接读取仓库里 `docs/` 和根/子项目 `.ai/` 的 Markdown，文档随代码一起管理版本和评审。
+- 支持全文检索、站内编辑、分层权重派活注入和带原文引用的只读「问知识库」。
+- 文档可声明关联代码，关联代码改动而文档未更新时自动标为「需复核」。
+- 团队可通过团队中心共享知识，并按环境分支保存不同快照。
+
+### 胶囊接力
+
+- 胶囊（团队 `#H-xx`，本机 `#L-xx`）记录项目、分支、提交、关键文件、结构化交接信息与加密附件。
+- 接手的人可据此恢复一个隔离工作区继续处理，完成后可沉淀为知识库词条。
+
+### 团队中心与审计
+
+- 单个 Rust 程序加 SQLite，支持免 Docker 原生二进制、Docker Compose 与 GHCR 镜像部署。
+- 提供账号、邀请码、角色、项目授权、待认领池、胶囊、共享知识库与按动作类型筛选的不可篡改审计日志。
+- 产品、测试、运营同事不需要本地代码，也能提单、拆解需求和查阅项目知识。
+
+### 全局搜索与通知中心
+
+- 按 **Ctrl+K**（macOS 用 **⌘K**）一次搜索任务、协作胶囊、飞书待处理、知识库和共享中心，支持多维筛选与分支交付标。
+- 顶栏铃铛提供按时间分组的通知中心，展示 Agent 头像、任务状态与 `+/-` 代码行数；概览页同步提供「实时 / 用量 / 提交（仅本人本地只读）/ 额度」四视角。
+
+### 共享中心
+
+1. 在「团队 → 共享中心 → 上架」选择通用或项目专属范围，可从本机目录导入规则、技能，或用表单 / JSON 创建 MCP 模板（环境变量仅保留键名）。
+2. 桌面预览与 Hub 入库前共用安全扫描规则，疑似密钥与高危脚本直接拦截。
+3. 支持 [25 套产品配置映射](crates/devpulse-core/src/agent_layouts.json) 预览安装、钉住版本与卸载，MCP 凭据只存本机系统凭据库。详见 [安装边界与扫描规则](docs/store-install.md)。
+
+### 多端备份与换服务器迁移
+
+- 管理员在「团队 → 备份」初始化加密快照后，在线桌面每 15 分钟自动检查、拉取、落盘验签并回传回执，支持本机只读解密演练。
+- 更换服务器时支持 4 步加密迁移向导（冻结旧中心、生成校验迁移包、导入空白新 Hub 并强校验 `team_id` 防连错团队）。
+
+### 规则治理与额度保护
+
+- 查看本机 Agent 规则、Skills 和 MCP 的生效范围与冲突裁决；Skills 与连接器可按项目启停。
+- 派活前可核对上下文账单；本机统计 Token 用量并展示部分 Agent 官方额度窗口；内置无进展暂停与只读分析调用上限。
+
+## 技术要点
+
+- **Rust 核心：** 领域模型、派活引擎、团队中心和桌面壳均用 Rust 编写，界面为 Tauri 2 上的 React + TypeScript。
+- **本地优先：** Agent 在仓库所在的电脑上运行，任务和对话存入本机 SQLite。
+- **按设备追加日志：** 可选的个人多设备同步使用 GitHub 私有仓库，冲突保留双方版本由你选择。
+- **只读分析先行：** 分析和执行是两个独立阶段，只读限制通过各 Agent 权限控制实现。
+- **知识分级注入：** 必读规范在预算内附正文，其他相关文档给索引按需读取。
+- **签名更新与脱敏诊断：** 应用内更新校验 Ed25519 签名，支持一键复制或导出自动脱敏的环境诊断信息。
+
+## 架构
+
+```text
+ 飞书群 / 文档                                  同事的桌面端
+      │                                              │
+      ▼                                              ▼
+┌──────────────────────────────────────────────────────────────┐
+│ 团队中心（可选，自托管）                       devpulse-hub  │
+│ 账号 · 待认领池 · 胶囊 · 共享知识库 · 共享中心 · SQLite      │
+└──────────────────────────────┬───────────────────────────────┘
+                               │ HTTP + 事件流
+┌──────────────────────────────▼───────────────────────────────┐
+│ 桌面端                                     Tauri 2 + React   │
+│ 任务 · 审阅 · 知识库 · 需求拆解 · 胶囊 · 通知 · 概览         │
+├──────────────────────────────────────────────────────────────┤
+│ devpulse-runner                                              │
+│ Agent 驱动 · 工作区 · 知识注入 · 偏离检测 · 行为保护 · 提交  │
+├──────────────────────────────────────────────────────────────┤
+│ devpulse-core                                                │
+│ 领域模型 · SQLite 存储 · 同步 · 脱敏                         │
+└──────────────┬────────────────────────────────┬──────────────┘
+               ▼                                ▼
+      本机 Agent 命令行                  本地 Git 仓库
+```
+
+| 路径 | 内容 |
+| --- | --- |
+| `crates/devpulse-core` | 领域模型、存储、同步与脱敏 |
+| `crates/devpulse-runner` | Agent 驱动、Git、知识库、偏离检测与连接器 |
+| `crates/devpulse-feishu` | 飞书协议、卡片与长连接 |
+| `crates/devpulse-hub` | 团队中心服务端 |
+| `apps/desktop` | Tauri 壳与 React 界面 |
+
+### 数据去向
+
+- Agent 会把提示词和相关代码发给对应的模型服务商，与在终端里直接使用时一样。
+- DevPulse 使用命令行工具已有的登录状态，不读取、不复制其凭据文件。
+- 团队中心保存账号、提单、胶囊、知识文档、上架包、加密快照与副本回执。胶囊和飞书结果卡片可能包含文件名或少量代码片段。
+
+## 快速开始
+
+### 在 Windows 上安装
+
+目前预编译桌面安装包**仅提供 Windows x64**。
+
+1. 安装 Git 和至少一个 Agent 命令行工具，并完成登录。以 Codex 为例：
+   ```bash
+   npm install -g @openai/codex
+   codex login
+   ```
+2. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载 `DevPulse_…_x64-setup.exe`，不需要管理员权限。
+3. 安装包暂无 Windows 代码签名证书，SmartScreen 可能弹出提醒。确认文件来自上述页面后，点 **更多信息 → 仍要运行**。
+4. 打开 DevPulse，按首装向导完成配置；详细图文步骤见 **[新手图文入门手册](https://timonx-xx.github.io/devpulse/)** 或 [首装引导](docs/getting-started.md)。
+
+### 从源码运行
+
+需要 Rust 1.95+、Node.js 22、pnpm 10 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。桌面端也可在 macOS 上从源码构建。
+
+```bash
+git clone https://github.com/Timonx-xx/devpulse.git
+cd devpulse/apps/desktop
+pnpm install
+pnpm tauri dev
+```
+
+在仓库根目录运行测试：
+
+```bash
+cargo test --workspace
+pnpm --dir apps/desktop test
+```
+
+### 部署团队中心（可选）
+
+```bash
+docker compose up -d --build
+curl http://127.0.0.1:7878/api/health
+```
+
+也支持直接从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载免 Docker 的 Linux 静态二进制运行。在可信内网之外使用时请配置 HTTPS，详见 [团队中心部署](docs/hub-deploy.md)。
+
+## 当前限制
+
+- 预编译桌面安装包目前仅发布 Windows x64，macOS 与 Linux 桌面暂需从源码运行；25 套产品映射与 WorkBuddy Code 真机派活仍在持续完善验收。
+- Agent 在你的电脑上运行。要接收飞书派活，电脑需开机联网并保持 DevPulse 运行。
+- 运行中的会话不能迁移到另一台设备。
+- 没有按 Token 数强制拦截，大任务仍可能消耗较多额度。
+
+## 文档与社区
+
+- [新手图文入门手册（在线版）](https://timonx-xx.github.io/devpulse/)
+- [变更记录速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md)
+- [参与贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+- [项目速览](docs/overview.md)
+- [知识库约定](docs/knowledge-base.md)
+- [飞书集成](docs/feishu-docs.md)
+- [多设备同步](docs/github-sync.md)
+- [用量与额度](docs/usage-and-quota.md)
+- [构建与发布](docs/build-and-release.md)
+- [仓库协作规范](AGENTS.md)
+
+## 致谢与许可
+
+任务派发和多 Agent 工作流的设计受 [Hermesh](https://github.com/hermeshai/hermesh) 启发，详见 [NOTICE](NOTICE)。
+
+项目尚未选定开源许可证，目前标记为 `UNLICENSED`。
