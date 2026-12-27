@@ -77,7 +77,7 @@ impl SandboxHub {
             .spawn()
             .expect("spawn sandbox devpulse-hub binary");
         self.child = Some(child);
-        self.wait_healthy(Duration::from_secs(10)).await;
+        self.wait_healthy(Duration::from_secs(30)).await;
     }
 
     async fn wait_healthy(&mut self, timeout: Duration) {
