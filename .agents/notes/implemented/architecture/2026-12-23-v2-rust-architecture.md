@@ -8,7 +8,6 @@ date: 2026-12-23
 # DevPulse v2 全 Rust 架构
 
 ## 背景与定案
-- v1（Go 后端 + PDS 对接）封存于 tag `v1-pds-final` / 分支 `archive/v1-pds`；v2 在孤儿分支 `v2-rust` 从零开始。
 - 定案：全 Rust 核心（core / runner / hub / Tauri 壳）+ React/TS UI；单人零中心（本地 SQLite）；自托管 hub 做团队协作；
   多设备“同步状态、执行驻留、不搬资产”；不做 Her；派活体验复刻 Hermesh；codex 复用本机官方登录走 app-server。
 
