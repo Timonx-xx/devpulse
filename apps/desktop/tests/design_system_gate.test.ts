@@ -181,4 +181,13 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
       .filter((v) => /^[\d.]+px$/.test(v) && !ladder.has(v) && !structural.has(v));
     expect([...new Set(off)]).toEqual([]);
   });
+
+  test("过渡与一次性动画只用统一时长和曲线", () => {
+    const transitions = [...stylesCss.matchAll(/(?<![-\w])transition:\s*([^;}]+)/g)]
+      .flatMap((m) => m[1].split(/,(?![^(]*\))/).map((v) => v.trim()))
+      .filter((v) => !v.startsWith("none"));
+    expect(transitions.filter((v) => !/^[a-z-]+ var\(--t-(press|fast|mid|slow)\) var\(--ease\)$/.test(v) || v.startsWith("all "))).toEqual([]);
+    const once = [...stylesCss.matchAll(/(?<![-\w])animation:\s*([^;}]+)/g)].map((m) => m[1]).filter((v) => !/infinite|none/.test(v));
+    expect(once.filter((v) => !/^[a-z-]+ var\(--t-[a-z]+\) var\(--ease\)$/.test(v))).toEqual([]);
+  });
 });
