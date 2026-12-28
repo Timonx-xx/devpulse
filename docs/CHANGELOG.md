@@ -1,5 +1,18 @@
 # 变更记录
 
+## devpulse：修复飞书昵称补拉与显示回归、折叠接入进度已完成项与已通过检查（v0.2.118）（Hub 同步：需同步升级 Hub，升级顺序不限，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（需同步升级 Hub · 升级顺序不限 · Schema 仍为 v9 · 无需改库迁移）**：本次修改了 `devpulse-feishu` 与 `devpulse-hub` 的飞书昵称获取、缓存、启动/绑定/入群/按需补拉及重绑保留逻辑，并去掉绑定回复卡片中的「飞书暂未返回昵称」提示；团队部署**需同步升级 Hub** 以自动补齐存量及新绑定成员的真实飞书昵称（不涉及数据库 Schema 变更或协议破坏，Hub 与桌面端升级顺序不限，仅升桌面端即可先消除「飞书未返回昵称」吓人文案并启用进度折叠）。
+- **1. 飞书昵称获取、缓存、补拉与防覆盖修复（`devpulse-feishu` / `devpulse-hub` / `devpulse-runner`）**：
+  - `crates/devpulse-feishu/src/api.rs`：`cache_user_name` / `cached_user_name` 拦截占位名（「飞书个人用户」、原始 `ou_`）防污染缓存；新增 `collect_chat_member_names` 与 `collect_bot_chat_member_names`，并在 `resolve_member_name` 通讯录接口无权限（`99991672`）或单聊场景下兜底扫描机器人已入群成员（带 60s 冷却），复用已有 `im:chat:read` + `im:chat.members:read` 权限即可解析真实昵称。
+  - `crates/devpulse-hub/src/feishu.rs` 与 `crates/devpulse-hub/src/feishu_bot.rs`：`upsert_member_binding_in_tx` 与 `qr_register_poll` 重绑同一 `open_id` 时保留已有真实 `feishu_name`（换绑不同账号则绝不沿用旧实名），仍坚持绝不以 Hub `display_name` 伪造写入库内 `feishu_name`；新增 `backfill_missing_member_names`，在 Hub 启动/重连就绪（`on_connected` 及 HTTP 回调模式启动）、机器人新入群（`BotAdded`）、收到带发信人实名事件、`oauth_callback` / `handle_bind_code` 绑定时以及 `GET /api/feishu/oauth/binding` 按需查询时（带 60s 冷却与 2s 超时）自动补拉并回填缺失/占位昵称；绑定回复卡片不再输出「飞书暂未返回昵称」。
+  - `crates/devpulse-runner/src/feishu/bot.rs`：个人版扫码创建、口令认领、启动连接与新入群同步补拉并保留已有主人真实昵称。
+- **2. 桌面端已绑定昵称缺失安全回退（`apps/desktop`）**：
+  - `apps/desktop/src/pages/TeamFeishuSection.tsx`：「我的飞书」与 OAuth 成功提示过滤空串与占位名，未拿到飞书实名时回退展示已有团队显示名（再兜底「已绑定」）并保留 `open_id` 尾号，彻底移除「飞书未返回昵称」吓人文案；实名已返回且与团队名不一致/撞名时的告警横幅与错绑识别保持不变。
+- **3. 飞书接入进度已完成步骤与已通过检查默认折叠（`apps/desktop`）**：
+  - `apps/desktop/src/components/FeishuPipeline.tsx` 与 `apps/desktop/src/styles.css`：接入进度默认折叠已完成步骤（如前 4 步已完成时首屏仅突出显示第 5 步「收发测试」并采用紧凑自适应布局；全部 5 步完成时默认收起），提供「展开已完成（N 步）/ 查看全部 5 步 / 收起已完成」一键切换；检查结果列表与已关联表格同样默认折叠已通过项（全部通过时显示通过摘要），点「展开已通过（N 项）/ 收起已通过」随时查看全部。
+- **4. 回归测试与文档同步**：新增 `devpulse-feishu` 群成员扫描兜底单测、`devpulse-hub` 启动/绑定/按需补拉与重绑保留回归单测、`tests/team_feishu.test.tsx` 昵称缺失回退单测及 `tests/feishu_pipeline.test.tsx` 步骤与检查项折叠展开单测；同步更新 `README.md`、`README.en.md`、`docs/feishu-docs.md` 与 `docs/getting-started.md`。
+
 ## devpulse：统一 Hub 飞书回复与全仓「绑定口令」文案（v0.2.117）（Hub 同步：需同步升级 Hub，升级顺序不限，Schema 仍为 v9，无需改库迁移）
 
 - **Hub 同步说明（需同步升级 Hub · 升级顺序不限 · Schema 仍为 v9 · 无需改库迁移）**：本次修改了 `devpulse-hub` 飞书机器人交互卡片与生成口令接口返回文案，团队部署**需同步升级 Hub** 后飞书群/单聊回复卡片才会统一显示「绑定口令」；不涉及数据库 Schema 变更或协议破坏，Hub 与桌面端升级顺序不限（桌面端 `feishuText.ts` 保留旧词兜底映射以兼容未升级 Hub）。
