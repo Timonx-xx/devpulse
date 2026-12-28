@@ -100,8 +100,8 @@ export function RequirementSplitPanel({
   // ② 本机只读拆解状态
   const [agents, setAgents] = useState<QaAgentInfo[]>([]);
   const [decomposeMode, setDecomposeMode] = useState<"agent" | "deterministic">("agent");
-  const [agentId, setAgentId] = useState("codex");
-  const { choice: modelChoice, setChoice: setModelChoice, prepare: prepareModel } = useAgentModel("codex", "dp.reqModel");
+  const [agentId, setAgentId] = useState("");
+  const { choice: modelChoice, setChoice: setModelChoice, prepare: prepareModel } = useAgentModel(agentId, "dp.reqModel");
   const [extraInstructions, setExtraInstructions] = useState("");
   const [detectedEnds, setDetectedEnds] = useState<{ id: string; name: string; paths: string[] }[]>([]);
   const [runningId, setRunningId] = useState<string | null>(null);
@@ -692,7 +692,7 @@ export function RequirementSplitPanel({
       value: a.id,
       label: a.available ? a.name : `${a.name}（未安装）`,
     }));
-    return opts.length ? opts : [{ value: "codex", label: "Codex" }];
+    return opts.length ? opts : [{ value: "", label: "暂无可用 Agent（请先前往设置绑定）" }];
   }, [agents]);
 
   return (

@@ -541,6 +541,7 @@ test("关于页提供一键复制诊断信息、打开预填 GitHub Issue 与重
 });
 
 test("NewTaskPage 首次派活因空 Git 仓库失败时展示持久人话提示并支持一键切换直接改项目目录", async () => {
+  localStorage.setItem("dp.lastAgent", "codex");
   mockState.projects = [
     {
       id: "p1",

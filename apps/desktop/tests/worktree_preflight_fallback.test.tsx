@@ -192,6 +192,7 @@ test("NewTaskPage 绑定预检不通过时默认选直接改原目录、展示�
     },
   };
 
+  localStorage.setItem("dp.lastAgent", "codex");
   mockState = {
     spaces: [{ id: "sp-local", kind: "local", name: "个人空间" }],
     projects: [degradedProject],
@@ -201,7 +202,8 @@ test("NewTaskPage 绑定预检不通过时默认选直接改原目录、展示�
     unread: new Set(),
     pendingApprovals: new Set(),
     agents: [{ id: "codex", name: "Codex", enabled: true }],
-    discoveredAgents: [{ id: "codex", found: true }],
+    discoveredAgents: [{ id: "codex", name: "Codex", enabled: true, found: true }],
+    agentProbes: { codex: { id: "codex", name: "Codex", ok: true, found: true, state: "ready" } },
     settings: {},
     deviceId: "dev-local",
     devices: { "dev-local": "本机" },

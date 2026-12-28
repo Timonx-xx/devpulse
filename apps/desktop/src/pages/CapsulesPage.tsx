@@ -26,6 +26,8 @@ import {
 } from "../capsuleAttachments";
 import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard";
+import { AgentReadyGuardBanner, AgentSetupRequiredModal, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
+import { AgentPicker } from "../components/ModelPicker";
 import { Dialog } from "../components/Dialog";
 import { FeishuQuickBindDialog } from "../components/FeishuPairPanel";
 import { Icon } from "../components/Icon";
@@ -346,6 +348,13 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   const [claimingId, setClaimingId] = useState<string | null>(null);
   /** 认领飞书单据但还没绑定飞书：就地发口令；next 是关闭后继续的动作。 */
   const [quickBind, setQuickBind] = useState<{ next?: () => void } | null>(null);
+  /** 认领并开工时本机无已就绪 Agent：先提示绑定 Agent 并给入口，支持选择「仅认领，暂不开工」。 */
+  const [agentNeedPrompt, setAgentNeedPrompt] = useState<{
+    title: string;
+    reason: string;
+    installedUnready: string[];
+    onClaimOnly?: () => void;
+  } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
@@ -509,6 +518,21 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
 
   const claimPoolItem = async (c: CapsuleItem, andDispatch: boolean) => {
     if (!spaceId || claimingId) return;
+    if (andDispatch) {
+      const readiness = await checkLocalAgentReadiness(null);
+      if (readiness.ready_agents.length === 0) {
+        setAgentNeedPrompt({
+          title: `认领 #H-${c.no}「${c.title}」并开工需先绑定 Agent`,
+          reason: readiness.summary,
+          installedUnready: readiness.installed_unready.map((a) => a.name),
+          onClaimOnly: () => void claimPoolItem(c, false),
+        });
+        return;
+      }
+      if (readiness.recommended_agent && !localStorage.getItem("dp.lastAgent")) {
+        localStorage.setItem("dp.lastAgent", readiness.recommended_agent);
+      }
+    }
     setClaimingId(c.id);
     try {
       const res = await api.hub("POST", `/api/capsules/${c.id}/claim`, {}, spaceId);
@@ -623,6 +647,16 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
     <div className="page">
       {quickBind && spaceId && (
         <FeishuQuickBindDialog spaceId={spaceId} onClose={() => { const { next } = quickBind; setQuickBind(null); void loadHub(box, projectFilter); next?.(); }} />
+      )}
+      {agentNeedPrompt && (
+        <AgentSetupRequiredModal
+          title={agentNeedPrompt.title}
+          reason={agentNeedPrompt.reason}
+          installedUnready={agentNeedPrompt.installedUnready}
+          secondaryLabel={agentNeedPrompt.onClaimOnly ? "仅认领，暂不开工" : undefined}
+          onSecondary={agentNeedPrompt.onClaimOnly}
+          onClose={() => setAgentNeedPrompt(null)}
+        />
       )}
       <Toolbar title={activeTeam ? "协作胶囊" : "本机快照"}>
         <ViewTabs label="胶囊视图" foldBelow={640} value={box} onChange={setBox} items={[
@@ -1808,6 +1842,8 @@ export function RestorePanel({
   const [restoreStep, setRestoreStep] = useState<string | null>(null);
   const [restoreSlow, setRestoreSlow] = useState(false);
   const [restoreFailure, setRestoreFailure] = useState<{ step: string; mode: "direct" | "edit"; raw: string } | null>(null);
+  const [restoreAgentId, setRestoreAgentId] = useState<string>(() => localStorage.getItem("dp.lastAgent") ?? "");
+  const [restoreAgentGuard, setRestoreAgentGuard] = useState<import("../api").AgentReadinessReport | null>(null);
   const [preflightConflict, setPreflightConflict] = useState<{
     mode: "direct" | "edit";
     preview: import("../api").CapsuleRestorePreview;
@@ -1846,6 +1882,19 @@ export function RestorePanel({
     }
 
     if (mode === "direct") {
+      const readiness = await checkLocalAgentReadiness(restoreAgentId || null);
+      const chosenAgent = readiness.selected_ready
+        ? readiness.selected_agent
+        : readiness.recommended_agent;
+      if (!chosenAgent) {
+        setRestoreAgentGuard(readiness);
+        return;
+      }
+      if (chosenAgent !== restoreAgentId) {
+        setRestoreAgentId(chosenAgent);
+        localStorage.setItem("dp.lastAgent", chosenAgent);
+      }
+      setRestoreAgentGuard(null);
       setRestoreStepKey("launch");
       setRestoreStep(targetHasRepo ? "正在创建隔离工作区并启动 Agent…" : "正在创建空工作区并启动分析…");
       const effectiveSource =
@@ -1861,6 +1910,7 @@ export function RestorePanel({
           scratch: false,
           in_place: preferInPlace,
           base_ref: targetHasRepo && !preferInPlace ? preview.plan.matched_ref : null,
+          engine: chosenAgent,
         },
         preview.prompt,
       );
@@ -2071,6 +2121,31 @@ export function RestorePanel({
               </>
             )}
           </p>
+          <div className="row-flex" style={{ gap: 8, marginBottom: 8, alignItems: "center" }}>
+            <span className="muted small">执行 Agent：</span>
+            <AgentPicker
+              value={restoreAgentId}
+              onChange={(id) => {
+                setRestoreAgentId(id);
+                setRestoreAgentGuard(null);
+                if (id) localStorage.setItem("dp.lastAgent", id);
+              }}
+            />
+          </div>
+          {restoreAgentGuard && (
+            <div style={{ marginBottom: 8 }}>
+              <AgentReadyGuardBanner
+                report={restoreAgentGuard}
+                compact
+                onSelectAgent={(id) => {
+                  setRestoreAgentId(id);
+                  setRestoreAgentGuard(null);
+                  localStorage.setItem("dp.lastAgent", id);
+                }}
+                onDismiss={() => setRestoreAgentGuard(null)}
+              />
+            </div>
+          )}
           {restoreStep && (
             <div className={"banner " + (restoreSlow ? "warn" : "info") + " small"} role="status" style={{ flexDirection: "column", alignItems: "stretch", gap: 6, marginBottom: 8 }}>
               <div className="row-flex" style={{ gap: 6 }}>
@@ -2349,6 +2424,12 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
   const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
   const [reply, setReply] = useState("");
   const [claiming, setClaiming] = useState(false);
+  const [agentNeedPrompt, setAgentNeedPrompt] = useState<{
+    title: string;
+    reason: string;
+    installedUnready: string[];
+    onClaimOnly?: () => void;
+  } | null>(null);
   const [releasing, setReleasing] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [retryingWb, setRetryingWb] = useState(false);
@@ -2529,6 +2610,21 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
 
   const claimHere = async (andDispatch: boolean) => {
     if (!spaceId || claiming) return;
+    if (andDispatch) {
+      const readiness = await checkLocalAgentReadiness(null);
+      if (readiness.ready_agents.length === 0) {
+        setAgentNeedPrompt({
+          title: `认领 #H-${c.no}「${c.title}」并开工需先绑定 Agent`,
+          reason: readiness.summary,
+          installedUnready: readiness.installed_unready.map((a) => a.name),
+          onClaimOnly: () => void claimHere(false),
+        });
+        return;
+      }
+      if (readiness.recommended_agent && !localStorage.getItem("dp.lastAgent")) {
+        localStorage.setItem("dp.lastAgent", readiness.recommended_agent);
+      }
+    }
     setClaiming(true);
     try {
       const res = await api.hub("POST", `/api/capsules/${id}/claim`, {}, spaceId);
@@ -2842,6 +2938,16 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
       )}
 
       <div className="row-flex cap-status-bar">
+        {agentNeedPrompt && (
+          <AgentSetupRequiredModal
+            title={agentNeedPrompt.title}
+            reason={agentNeedPrompt.reason}
+            installedUnready={agentNeedPrompt.installedUnready}
+            secondaryLabel={agentNeedPrompt.onClaimOnly ? "仅认领，暂不开工" : undefined}
+            onSecondary={agentNeedPrompt.onClaimOnly}
+            onClose={() => setAgentNeedPrompt(null)}
+          />
+        )}
         {isPool && (
           <>
             <button className="btn small" disabled={claiming || deleting} onClick={() => claimHere(false)}>

@@ -14,6 +14,7 @@ import {
 } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
+import { AgentSetupRequiredModal, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { Icon } from "../components/Icon";
 import { FeishuDocProbeField, type ProbeState } from "../components/FeishuDocProbeField";
 import { FeishuGapCard } from "../components/FeishuGapCard";
@@ -72,6 +73,12 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
   const [modal, setModal] = useState<"add" | FeishuBinding | null>(null);
+  const [agentNeedPrompt, setAgentNeedPrompt] = useState<{
+    title: string;
+    reason: string;
+    installedUnready: string[];
+    onContinuePreview?: () => void;
+  } | null>(null);
 
   useEffect(() => {
     setPid((cur) => validProjectId(projects, cur));
@@ -310,23 +317,39 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
   const convertToTask = async (item: FeishuItem) => {
     try {
       const draft = await api.feishuPrepareTaskDraft(item.id);
-      actions.go({
-        kind: "new",
-        projectId: draft.project_id,
-        prompt: draft.prompt,
-        fromFeishu: {
-          author: item.author_name,
-          itemId: draft.item_id,
-          externalId: item.external_id,
-          tableId: item.table_id,
-          sourceKind: item.source_kind,
-          title: draft.title,
-          sourceUrl: draft.source_url,
-          bindingTitle: draft.binding_title,
-          tableName: draft.table_name,
-          itemType: draft.item_type,
-        },
-      });
+      const goNew = () => {
+        actions.go({
+          kind: "new",
+          projectId: draft.project_id,
+          prompt: draft.prompt,
+          fromFeishu: {
+            author: item.author_name,
+            itemId: draft.item_id,
+            externalId: item.external_id,
+            tableId: item.table_id,
+            sourceKind: item.source_kind,
+            title: draft.title,
+            sourceUrl: draft.source_url,
+            bindingTitle: draft.binding_title,
+            tableName: draft.table_name,
+            itemType: draft.item_type,
+          },
+        });
+      };
+      const readiness = await checkLocalAgentReadiness(null);
+      if (readiness.ready_agents.length === 0) {
+        setAgentNeedPrompt({
+          title: `开始飞书任务「${draft.title}」需先绑定 Agent`,
+          reason: readiness.summary,
+          installedUnready: readiness.installed_unready.map((a) => a.name),
+          onContinuePreview: goNew,
+        });
+        return;
+      }
+      if (readiness.recommended_agent && !localStorage.getItem("dp.lastAgent")) {
+        localStorage.setItem("dp.lastAgent", readiness.recommended_agent);
+      }
+      goNew();
     } catch (e) {
       toastError(e, "准备任务资料失败");
     }
@@ -364,6 +387,16 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
 
   return (
     <div className="page feishu-page">
+      {agentNeedPrompt && (
+        <AgentSetupRequiredModal
+          title={agentNeedPrompt.title}
+          reason={agentNeedPrompt.reason}
+          installedUnready={agentNeedPrompt.installedUnready}
+          secondaryLabel={agentNeedPrompt.onContinuePreview ? "仍前往新建任务页" : undefined}
+          onSecondary={agentNeedPrompt.onContinuePreview}
+          onClose={() => setAgentNeedPrompt(null)}
+        />
+      )}
       <Toolbar title="飞书文档">
         <Select
           label="项目"

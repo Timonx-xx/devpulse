@@ -1276,8 +1276,8 @@ function HistorySummaryDialog({
   onWritten: (path: string) => void;
 }) {
   const [agents, setAgents] = useState<QaAgentInfo[]>([]);
-  const [agent, setAgent] = useState<string>(() => localStorage.getItem("dp.kbQaAgent") ?? "codex");
-  const { choice: modelChoice, setChoice: setModelChoice, prepare: prepareModel } = useAgentModel("codex", "dp.historyModel");
+  const [agent, setAgent] = useState<string>(() => localStorage.getItem("dp.kbQaAgent") ?? "");
+  const { choice: modelChoice, setChoice: setModelChoice, prepare: prepareModel } = useAgentModel(agent, "dp.historyModel");
 
   const [endId, setEndId] = useState<string>(initialEndId);
   const [onlyImportant, setOnlyImportant] = useState<boolean>(initialOnlyImportant);
@@ -1316,7 +1316,7 @@ function HistorySummaryDialog({
         setAgents(list);
         setAgent((cur) => {
           if (list.some((a) => a.id === cur && a.available)) return cur;
-          return list.find((a) => a.available)?.id ?? cur ?? "codex";
+          return list.find((a) => a.available)?.id ?? "";
         });
       })
       .catch(() => {});
@@ -1586,7 +1586,7 @@ function HistorySummaryDialog({
                 setAgent(v);
                 localStorage.setItem("dp.kbQaAgent", v);
               }}
-              options={(agents.length ? agents : [{ id: "codex", name: "Codex", available: false } as QaAgentInfo]).map((a) => ({
+              options={(agents.length ? agents : [{ id: "", name: "暂无可用 Agent（请先在设置绑定）", available: false } as QaAgentInfo]).map((a) => ({
                 value: a.id,
                 label: a.available ? a.name : `${a.name}（未安装）`,
               }))}

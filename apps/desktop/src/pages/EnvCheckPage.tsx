@@ -74,10 +74,13 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
         actions.scanAgents().catch(() => []),
       ]);
       setReport(rep);
-      setPingResult((prev) => (prev && prev.agent_id !== (rep.default_agent || "codex") ? null : prev));
+      const targetAgent = rep.default_agent || "";
+      setPingResult((prev) => (prev && prev.agent_id !== targetAgent ? null : prev));
 
-      const targetAgent = rep.default_agent || "codex";
-      if (targetAgent === "codex") {
+      if (!targetAgent) {
+        setCodexProbe(null);
+        setOtherProbe(null);
+      } else if (targetAgent === "codex") {
         const p = await api.codexProbe().catch(() => null);
         setCodexProbe(p);
         setOtherProbe(null);
@@ -135,7 +138,11 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
 
   const runConnectivityPing = async (timeoutMs = 5000): Promise<AgentConnectivityResult | null> => {
     if (pingBusy) return null;
-    const agentId = report?.default_agent || "codex";
+    const agentId = report?.default_agent || "";
+    if (!agentId) {
+      toast("请先绑定并启用 Agent", "前往「设置 → Agent」启用并登录任意 CLI 后再运行连通实测", "warn");
+      return null;
+    }
     setPingBusy(true);
     setPingBudget(timeoutMs);
     setPingElapsed(0);
@@ -209,14 +216,24 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
     else actions.go({ kind: "settings", pane });
   };
 
-  const defaultAgentId = report?.default_agent || "codex";
-  const defaultAgentName = agentDisplayName(defaultAgentId, agents);
-  const discAgent = discovered.find((d) => d.id === defaultAgentId);
+  const defaultAgentId = report?.default_agent || "";
+  const defaultAgentName = defaultAgentId ? agentDisplayName(defaultAgentId, agents) : "未绑定";
+  const discAgent = defaultAgentId ? discovered.find((d) => d.id === defaultAgentId) : undefined;
   const installedCount = discovered.filter((d) => d.found).length;
 
   // 1. Agent 登录状态判定
   const agentCheck = useMemo((): { level: CheckLevel; summary: string; detail: string; actionKind?: "install" | "login" } => {
     if (!report) return { level: "idle", summary: "等待检测…", detail: "" };
+    if (!defaultAgentId) {
+      return {
+        level: "warn",
+        summary: "尚未绑定并启用任何 Agent",
+        detail:
+          installedCount > 0
+            ? `本机已扫描到 ${installedCount} 个已安装 CLI，请前往「设置 → Agent」启用并确认登录`
+            : "请前往「设置 → Agent」安装并登录任意 AI Agent（如 Codex、Claude Code、Gemini CLI、OpenCode 等）",
+      };
+    }
     if (defaultAgentId === "codex") {
       if (!codexProbe) return { level: "warn", summary: "未能读取 Codex 状态", detail: "请点右上角重新检测" };
       const st = codexState(codexProbe);
@@ -473,7 +490,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
       )}
 
       {/* 1. Agent 登录状态 */}
-      <Group title="1. Agent 登录状态" note={`当前默认 Agent：${defaultAgentName} · 本机共扫描到 ${installedCount} 个已安装 CLI`}>
+      <Group title="1. Agent 登录状态" note={defaultAgentId ? `当前检测 Agent：${defaultAgentName} · 本机共扫描到 ${installedCount} 个已安装 CLI` : `尚未启用任何 Agent · 本机共扫描到 ${installedCount} 个已安装 CLI`}>
         <div className="ec-card" data-testid="ec-card-agent">
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[agentCheck.level].dot} />

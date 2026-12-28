@@ -78,9 +78,9 @@ export function KbQaPanel({
   onClose: () => void;
 }) {
   const scopeKey = envKey ? `${projectId}@${envKey}` : projectId;
-  const { choice: modelChoice, setChoice, prepare: prepareModel, models } = useAgentModel("codex", "dp.kbQaModel");
   const [agents, setAgents] = useState<QaAgentInfo[]>(agentsCache ?? []);
-  const [agent, setAgent] = useState<string>(() => localStorage.getItem("dp.kbQaAgent") ?? "codex");
+  const [agent, setAgent] = useState<string>(() => localStorage.getItem("dp.kbQaAgent") ?? "");
+  const { choice: modelChoice, setChoice, prepare: prepareModel, models } = useAgentModel(agent, "dp.kbQaModel");
   const [includeCurrent, setIncludeCurrent] = useState<boolean>(!!currentEntry);
   const [question, setQuestion] = useState("");
   const [preview, setPreview] = useState<KbQaContext | null>(null);
@@ -181,7 +181,7 @@ export function KbQaPanel({
         setAgent((cur) => {
           const curInfo = list.find((a) => a.id === cur);
           if (curInfo?.available) return cur;
-          return list.find((a) => a.available)?.id ?? cur ?? "codex";
+          return list.find((a) => a.available)?.id ?? "";
         });
       })
       .catch(toastError);
@@ -626,7 +626,7 @@ export function KbQaPanel({
           options={
             agentOptions.length
               ? agentOptions
-              : [{ value: "codex", label: "Codex", hint: "检测本机 Agent 中…" }]
+              : [{ value: "", label: "暂无可用 Agent（请先前往设置绑定）" }]
           }
         />
         {agent === "codex" && <ModelPicker value={modelChoice} onChange={changeModel} />}

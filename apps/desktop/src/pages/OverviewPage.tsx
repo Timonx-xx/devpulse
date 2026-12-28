@@ -80,10 +80,13 @@ function LiveView() {
   const devices = useStore((s) => s.devices);
   const localId = useStore((s) => s.deviceId);
   const live = useStore((s) => s.live);
-  const settings = useStore((s) => s.settings);
   const agents = useStore((s) => s.agents);
   const enabledAgents = agents.filter((a) => a.enabled);
-  const activeAgentId = (settings?.default_agent && enabledAgents.some((a) => a.id === settings.default_agent)) ? settings.default_agent : enabledAgents[0]?.id ?? "codex";
+  const lastPickedAgent = localStorage.getItem("dp.lastAgent")?.trim() ?? "";
+  const activeAgentId =
+    (lastPickedAgent && enabledAgents.some((a) => a.id === lastPickedAgent) ? lastPickedAgent : null) ??
+    enabledAgents[0]?.id ??
+    "";
   const { choice: activeModel, models } = useAgentModel(activeAgentId);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);

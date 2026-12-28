@@ -186,10 +186,6 @@ export function AgentsSection({
   }, []);
 
   const enabledList = useMemo(() => discovered.filter((a) => a.enabled), [discovered]);
-  const effectiveDefaultAgent = useMemo(() => {
-    if (s.default_agent && enabledList.some((a) => a.id === s.default_agent)) return s.default_agent;
-    return enabledList[0]?.id ?? "codex";
-  }, [s.default_agent, enabledList]);
 
   // 后台轻量探测已安装 Agent 的登录态与代理状态（每项至多探测一次，不弹打扰提示）
   const installedIdsKey = useMemo(
@@ -252,11 +248,9 @@ export function AgentsSection({
         if (lr !== 0) return lr;
         const en = Number(b.enabled) - Number(a.enabled);
         if (en !== 0) return en;
-        const def = Number(b.id === effectiveDefaultAgent) - Number(a.id === effectiveDefaultAgent);
-        if (def !== 0) return def;
         return (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0);
       });
-  }, [discovered, probes, effectiveDefaultAgent]);
+  }, [discovered, probes]);
 
   const uninstalledList = useMemo(() => {
     const order = new Map(discovered.map((a, idx) => [a.id, idx]));
@@ -417,11 +411,6 @@ export function AgentsSection({
     }
   };
 
-  const setDefaultAgent = (id: string) => {
-    // model / effort 只属于 Codex，不随默认 Agent 改写
-    save({ ...s, default_agent: id });
-  };
-
   const selectedItem = useMemo(
     () => (selectedId ? discovered.find((a) => a.id === selectedId) ?? null : null),
     [selectedId, discovered],
@@ -435,12 +424,10 @@ export function AgentsSection({
     const isCheckingOne =
       checkingId === selectedItem.id || (versionsChecking && !ver && selectedItem.found);
     const isProbingThis = probingId === selectedItem.id || Boolean(bgProbing[selectedItem.id]);
-    const isDef = selectedItem.id === effectiveDefaultAgent;
 
     return (
       <AgentDetailPage
         item={selectedItem}
-        isDef={isDef}
         ver={ver}
         probe={pr}
         sharedProxyCheck={sharedProxyCheck}
@@ -460,7 +447,6 @@ export function AgentsSection({
         focusAt={focusAt}
         onBack={() => setSelectedId(null)}
         onToggle={(nextEnabled) => void toggleAgent(selectedItem, nextEnabled)}
-        onSetDefault={() => setDefaultAgent(selectedItem.id)}
         onRemove={() => void removeCustom(selectedItem)}
         onRecheck={(relax = false) => void probeOne(selectedItem.id, relax, { refreshScanAndVersion: true })}
         onCheckVersion={() => void checkOneVersion(selectedItem.id)}
@@ -486,7 +472,6 @@ export function AgentsSection({
     const ver = versions[item.id];
     const isUpgrading = Boolean(upgrading[item.id]);
     const isCheckingBg = Boolean(bgProbing[item.id]) || probingId === item.id;
-    const isDef = item.id === effectiveDefaultAgent;
     const conflictCount = profiles[item.id]?.conflicts?.length ?? 0;
     const localVerText = fmtVer(ver?.current_version) ?? fmtVer(item.version);
 
@@ -537,7 +522,6 @@ export function AgentsSection({
           <AgentMark engine={item.id} />
           <span className="agent-row-main">
             <span className="agent-row-name">{item.name}</span>
-            {isDef && item.enabled && <span className="agent-row-tag accent">默认</span>}
             {item.found && ver?.has_update && <span className="agent-row-tag warn">有更新</span>}
             {item.enabled && item.found && conflictCount > 0 && (
               <span
@@ -661,7 +645,6 @@ export function AgentsSection({
 
 function AgentDetailPage({
   item,
-  isDef,
   ver,
   probe,
   sharedProxyCheck,
@@ -681,7 +664,6 @@ function AgentDetailPage({
   focusAt,
   onBack,
   onToggle,
-  onSetDefault,
   onRemove,
   onRecheck,
   onCheckVersion,
@@ -692,7 +674,6 @@ function AgentDetailPage({
   onGlobalProfile,
 }: {
   item: AgentDiscovery;
-  isDef: boolean;
   ver?: AgentVersionInfo;
   probe?: AgentProbe;
   sharedProxyCheck: ProxyEnvInspection | null;
@@ -712,7 +693,6 @@ function AgentDetailPage({
   focusAt?: number;
   onBack: () => void;
   onToggle: (nextEnabled: boolean) => void;
-  onSetDefault: () => void;
   onRemove: () => void;
   onRecheck: (relax?: boolean) => void;
   onCheckVersion: () => void;
@@ -868,7 +848,6 @@ function AgentDetailPage({
           <div className="agent-detail-id">
             <div className="agent-detail-title-row">
               <h3>{item.name}</h3>
-              {isDef && item.enabled && <span className="agent-row-tag accent">默认</span>}
               <span className={loginBadge.cls}>{loginBadge.text}</span>
             </div>
             <span className="agent-detail-sub">
@@ -885,11 +864,6 @@ function AgentDetailPage({
           >
             {isProbing ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={12} />重新检测</>}
           </button>
-          {item.enabled && !isDef && (
-            <button type="button" className="btn small" onClick={onSetDefault}>
-              设为默认
-            </button>
-          )}
           {!item.builtin && (
             <button type="button" className="link danger" onClick={onRemove}>
               删除

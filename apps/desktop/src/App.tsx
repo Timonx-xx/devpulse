@@ -23,6 +23,7 @@ import { FeedbackHost, openFeedbackDialog } from "./components/FeedbackDialog";
 import { cacheBootAppMeta, recordClientDiagnosticEvent } from "./diagnostics";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { SearchPanel } from "./components/SearchPanel";
+import { AgentSetupRequiredModal } from "./components/AgentReadyGuard";
 import { OPEN_SEARCH, type SearchSource } from "./search";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { detectIsMac, isEditableTarget } from "./shortcuts";
@@ -30,6 +31,7 @@ import { detectIsMac, isEditableTarget } from "./shortcuts";
 export default function App() {
   const view = useStore((s) => s.view);
   const toasts = useStore((s) => s.toasts);
+  const agentSetupPrompt = useStore((s) => s.agentSetupPrompt);
   const engineMessage = useStore((s) => s.engineMessage);
   const sideW = useLayout((l) => l.width);
   const hidden = useLayout(sideHidden);
@@ -328,6 +330,14 @@ export default function App() {
       <FeedbackHost />
       {search && <SearchPanel source={search.source} onClose={() => setSearch(null)} />}
       {shortcutsOpen && <ShortcutsDialog os={appOs} onClose={() => setShortcutsOpen(false)} />}
+      {agentSetupPrompt && (
+        <AgentSetupRequiredModal
+          title={agentSetupPrompt.title}
+          reason={agentSetupPrompt.reason}
+          installedUnready={agentSetupPrompt.installed_unready}
+          onClose={() => actions.dismissAgentSetupPrompt()}
+        />
+      )}
       {closePromptOpen && (
         <Dialog
           title="关闭 DevPulse"

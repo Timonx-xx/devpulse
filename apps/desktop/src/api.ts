@@ -2708,7 +2708,52 @@ export type EngineEvent =
       additions?: number | null;
       deletions?: number | null;
     }
+  | {
+      type: "agent_setup_required";
+      source: string;
+      title: string;
+      reason: string;
+      capsule_no?: number | null;
+      dispatch_id?: string | null;
+      installed_unready?: string[];
+    }
   | { type: "engine_status"; running: boolean; message: string | null };
+
+export interface ReadyAgentSummary {
+  id: string;
+  name: string;
+  vendor: string;
+  version?: string | null;
+  account_summary?: string | null;
+}
+
+export interface UnreadyAgentSummary {
+  id: string;
+  name: string;
+  vendor: string;
+  enabled: boolean;
+  found: boolean;
+  state: ProbeState;
+  reason: string;
+  install_hint: string;
+  login_hint: string;
+}
+
+export interface AgentReadinessReport {
+  selected_agent: string | null;
+  selected_ready: boolean;
+  selected_name: string | null;
+  selected_enabled: boolean;
+  selected_found: boolean;
+  selected_state: ProbeState | null;
+  selected_reason: string | null;
+  selected_install_hint: string | null;
+  selected_login_hint: string | null;
+  ready_agents: ReadyAgentSummary[];
+  installed_unready: UnreadyAgentSummary[];
+  recommended_agent: string | null;
+  summary: string;
+}
 
 export type CloseBehavior = "ask" | "minimize" | "quit";
 
@@ -2809,6 +2854,11 @@ export const api = {
   agentsToggle: (id: string, enabled: boolean) => invoke<AgentConfig[]>("agents_toggle", { id, enabled }),
   agentsRemove: (id: string) => invoke<AgentConfig[]>("agents_remove", { id }),
   agentsEnableDetected: () => invoke<AgentDiscovery[]>("agents_enable_detected"),
+  agentsReadinessCheck: (agentId?: string | null, refresh = false) =>
+    invoke<AgentReadinessReport>("agents_readiness_check", {
+      agentId: agentId ?? null,
+      refresh,
+    }),
   agentProbe: (agentId: string, opts?: { probeId?: string; relaxTimeout?: boolean }) =>
     invoke<AgentProbe>("agent_probe", {
       agentId,

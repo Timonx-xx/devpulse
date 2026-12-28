@@ -760,9 +760,10 @@ export function buildPilotFunnel(input: PilotFunnelInput): PilotFunnelState {
 
   // Step 2: 执行 Agent 安装与登录
   let agentStep: PilotFunnelStep;
-  const agentName = activeDisc?.name ?? (input.selectedAgentId === "codex" ? "Codex" : input.selectedAgentId);
-  const installHint = activeDisc?.install_hint ?? "npm i -g @openai/codex";
-  const loginHint = activeDisc?.login_hint ?? "codex login";
+  const hasSelected = Boolean(input.selectedAgentId?.trim());
+  const agentName = activeDisc?.name ?? (hasSelected ? (input.selectedAgentId === "codex" ? "Codex" : input.selectedAgentId) : "执行 Agent");
+  const installHint = activeDisc?.install_hint ?? "";
+  const loginHint = activeDisc?.login_hint ?? "";
 
   if ((input.agentsScanning && input.discoveredAgents.length === 0) || input.agentProbing) {
     agentStep = {
@@ -809,6 +810,15 @@ export function buildPilotFunnel(input: PilotFunnelInput): PilotFunnelState {
       hint,
       primaryAction: { label: `一键启用 (${installedAgents.length})`, kind: "enable_agents" },
       secondaryAction: { label: "管理 Agent", kind: "open_agents" },
+    };
+  } else if (!hasSelected && enabledInstalledAgents.length > 0) {
+    const names = enabledInstalledAgents.slice(0, 3).map((a) => a.name).join("、");
+    agentStep = {
+      id: "agent",
+      title: "执行 Agent",
+      status: "pending",
+      detail: `请先在下方选择执行 Agent（已启用 ${names}${enabledInstalledAgents.length > 3 ? " 等" : ""}）`,
+      primaryAction: { label: "管理 Agent", kind: "open_agents" },
     };
   } else if (input.selectedAgentId === "codex" && input.codexProbe) {
     const p = input.codexProbe;

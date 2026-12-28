@@ -29,6 +29,7 @@ import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
 import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
+import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { clock, fmtTok, useNow } from "../time";
 import { Icon } from "../components/Icon";
 import { RawReason } from "../components/RawReason";
@@ -1887,6 +1888,7 @@ function Composer({
   const agents = useStore((s) => s.agents);
   const live = useStore((s) => liveOf(s, taskId));
   const [agentId, setAgentId] = useState<string>(sessionEngine);
+  const [composerGuard, setComposerGuard] = useState<import("../api").AgentReadinessReport | null>(null);
   // 分叉会话沿用来源会话的模型，改动只记在本任务；换 Agent 后用该 Agent 自己的选择
   const inherited = fork?.model && fork.source_engine === agentId ? { model: fork.model, effort: fork.effort, custom: true } : undefined;
   const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel } = useAgentModel(agentId, inherited && `dp.forkChoice.${taskId}`, inherited);
@@ -1931,12 +1933,28 @@ function Composer({
 
   const onSelectAgent = (nextId: string) => {
     setAgentId(nextId);
+    setComposerGuard(null);
   };
 
   const switched = agentId !== sessionEngine;
   const send = async (intent?: string) => {
     const t = text.trim();
     if (!t || busy) return;
+    const st = getState();
+    const shouldCheckReadiness =
+      !running &&
+      (!agentId ||
+        typeof api.agentsReadinessCheck === "function" ||
+        (st.discoveredAgents?.length ?? 0) > 0 ||
+        Boolean(st.agentProbes?.[agentId]));
+    if (shouldCheckReadiness) {
+      const rep = await checkLocalAgentReadiness(agentId || null);
+      if (!rep.selected_ready) {
+        setComposerGuard(rep);
+        return;
+      }
+      setComposerGuard(null);
+    }
     const payloadText = formatQuotedDispatch(quotes, t);
     setBusy(true);
     try {
@@ -1965,6 +1983,14 @@ function Composer({
   };
   return (
     <div className="cmp-dock" ref={dock}>
+      {composerGuard && (
+        <AgentReadyGuardBanner
+          report={composerGuard}
+          compact
+          onSelectAgent={(id) => onSelectAgent(id)}
+          onDismiss={() => setComposerGuard(null)}
+        />
+      )}
       {dockedChecklist && (
         <TaskChecklist
           data={dockedChecklist.data}

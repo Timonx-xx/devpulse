@@ -97,6 +97,14 @@ interface State {
   notifReadIds: string[];
   pendingApprovals: Set<string>;
   toasts: Toast[];
+  agentSetupPrompt: {
+    source: string;
+    title: string;
+    reason: string;
+    capsule_no?: number | null;
+    dispatch_id?: string | null;
+    installed_unready?: string[];
+  } | null;
   engineMessage: string | null;
   /** 待处理的飞书 @我 / 指派给我，按文档汇总（全部空间） */
   feishuMentions: FeishuMentionSource[];
@@ -159,6 +167,7 @@ let state: State = {
   notifReadIds: [],
   pendingApprovals: new Set(),
   toasts: [],
+  agentSetupPrompt: null,
   engineMessage: null,
   feishuMentions: [],
   updateConfig: null,
@@ -695,6 +704,12 @@ export const actions = {
     set({ settings });
     try { await api.saveSettings(settings); } catch (e) { set({ settings: prev }); throw e; }
   },
+  dismissAgentSetupPrompt() {
+    set({ agentSetupPrompt: null });
+  },
+  showAgentSetupPrompt(prompt: NonNullable<State["agentSetupPrompt"]>) {
+    set({ agentSetupPrompt: prompt });
+  },
   async refreshProjects() {
     const projects = await api.listProjects();
     // 有项目被归并或移除时，任务归属也可能已改变
@@ -1007,6 +1022,26 @@ export const actions = {
         toast(e.title, e.body, e.level, e.task_id, { engine, additions, deletions });
         break;
       }
+      case "agent_setup_required":
+        set({
+          agentSetupPrompt: {
+            source: e.source,
+            title: e.title,
+            reason: e.reason,
+            capsule_no: e.capsule_no ?? null,
+            dispatch_id: e.dispatch_id ?? null,
+            installed_unready: e.installed_unready ?? [],
+          },
+        });
+        actions.recordNotification({
+          kind: "system",
+          statusLabel: "需绑定 Agent",
+          tone: "attention",
+          title: `需先绑定 Agent · ${e.title}`,
+          detail: e.reason,
+          targetView: { kind: "settings", pane: "engine", at: Date.now() },
+        });
+        break;
       case "engine_status":
         set({ engineMessage: e.running ? null : e.message });
         break;

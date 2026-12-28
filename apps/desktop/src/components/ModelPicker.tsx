@@ -52,7 +52,8 @@ function cachedOrStoredModels(agentId: string): ModelInfo[] | null {
 }
 
 export function fetchModelsCached(agentId: string, refresh = false): Promise<ModelInfo[]> {
-  const key = agentId || "codex";
+  const key = agentId?.trim();
+  if (!key) return Promise.resolve([]);
   if (!refresh) {
     const pending = inflight.get(key);
     if (pending) return pending;
@@ -72,8 +73,8 @@ export function fetchModelsCached(agentId: string, refresh = false): Promise<Mod
 }
 
 export function prefetchAgentModels(agentId: string) {
-  const key = agentId || "codex";
-  if (cache.has(key) || inflight.has(key)) return;
+  const key = agentId?.trim();
+  if (!key || cache.has(key) || inflight.has(key)) return;
   fetchModelsCached(key, false).catch(() => {});
 }
 
@@ -86,18 +87,26 @@ export function invalidateModelsCache(agentId?: string) {
   }
 }
 
-/** 按 Agent ID 拉取并缓存可用模型目录；命中本地缓存立即返回并静默后台更新，切 Agent 不闪「正在读取」。 */
-export function useModels(agentId = "codex") {
-  const key = agentId || "codex";
-  const [loaded, setLoaded] = useState<{ key: string; models: ModelInfo[] | null }>(() => ({ key, models: cachedOrStoredModels(key) }));
+/** 按 Agent ID 拉取并缓存可用模型目录；未选择 Agent 时不触发请求，命中缓存立即返回。 */
+export function useModels(agentId = "") {
+  const key = agentId?.trim() || "";
+  const [loaded, setLoaded] = useState<{ key: string; models: ModelInfo[] | null }>(() => ({
+    key,
+    models: key ? cachedOrStoredModels(key) : null,
+  }));
   const setModels = (models: ModelInfo[] | null) => setLoaded({ key, models });
   // 切换 Agent 的首帧状态还属于旧 Agent，直接读新 Agent 的缓存
-  const models = loaded.key === key ? loaded.models : cachedOrStoredModels(key);
+  const models = !key ? null : loaded.key === key ? loaded.models : cachedOrStoredModels(key);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const reqSeq = useRef(0);
 
   const load = (refresh = false) => {
+    if (!key) {
+      setModels(null);
+      setLoading(false);
+      return;
+    }
     const seq = ++reqSeq.current;
     setError(null);
     setLoading(true);
@@ -114,6 +123,12 @@ export function useModels(agentId = "codex") {
   };
 
   useEffect(() => {
+    if (!key) {
+      setModels(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     const hit = cachedOrStoredModels(key);
     setModels(hit);
     setError(null);
@@ -179,6 +194,7 @@ export function useAgentModel(agentId: string, storageKey?: string, initial?: Mo
   };
 
   const prepare = async (): Promise<ModelChoice> => {
+    if (!agentId?.trim()) return { model: null, effort: null };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const list =
       models ??
@@ -219,18 +235,34 @@ export function AgentPicker({
 }) {
   const ref = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
-  const agents = useStore((s) => s.agents);
+  const agents = useStore((s) => s.agents) ?? [];
+  const discovered = useStore((s) => s.discoveredAgents) ?? [];
+  const probes = useStore((s) => s.agentProbes) ?? {};
   const enabled = agents.filter((a) => a.enabled);
-  const list = enabled.length > 0 ? enabled : agents;
-  const current = list.find((a) => a.id === value) ?? agents.find((a) => a.id === value);
-  const label = current?.name ?? agentDisplayName(value, agents);
+  const list = enabled;
+  const current = value ? (list.find((a) => a.id === value) ?? agents.find((a) => a.id === value)) : undefined;
+  const label = value ? (current?.name ?? agentDisplayName(value, agents)) : "选择 Agent";
+
+  const statusTagOf = (id: string): string => {
+    const disc = discovered.find((d) => d.id === id);
+    const pr = probes[id];
+    if (disc && !disc.found) return "未安装";
+    if (pr) {
+      if (pr.ok || pr.state === "ready") return "已就绪";
+      if (pr.state === "not_logged_in") return "未登录";
+      if (pr.state === "not_found") return "未安装";
+      return "待确认";
+    }
+    return "";
+  };
 
   useEffect(() => {
-    // 轻量后台预热其他已启用 Agent 的模型目录，切换时不再闪现「正在读取」
+    // 轻量后台预热其他已启用且已安装 Agent 的模型目录，切换时不再闪现「正在读取」
     for (const a of list) {
-      if (a.id !== value) prefetchAgentModels(a.id);
+      const disc = discovered.find((d) => d.id === a.id);
+      if (a.id !== value && (!disc || disc.found)) prefetchAgentModels(a.id);
     }
-  }, [list.map((a) => a.id).join(","), value]);
+  }, [list.map((a) => a.id).join(","), value, discovered.length]);
 
   return (
     <>
@@ -238,18 +270,20 @@ export function AgentPicker({
         ref={ref}
         type="button"
         disabled={disabled}
-        className={"select agent" + (block ? " block" : "") + (open ? " open" : "")}
+        className={"select agent" + (block ? " block" : "") + (open ? " open" : "") + (!value ? " placeholder" : "")}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={`执行 Agent：${label}`}
-        title="切换执行 Agent"
+        title={value ? "切换执行 Agent" : "请选择已就绪的执行 Agent"}
         onClick={() => {
-          // 打开 Agent 菜单时顺手预热已启用 Agent 的模型列表，切换后立即可用
-          for (const a of list) prefetchAgentModels(a.id);
+          for (const a of list) {
+            const disc = discovered.find((d) => d.id === a.id);
+            if (!disc || disc.found) prefetchAgentModels(a.id);
+          }
           setOpen(true);
         }}
       >
-        <AgentMark engine={value} />
+        {value ? <AgentMark engine={value} /> : <Icon name="cpu" size={14} />}
         <span className="select-v">{label}</span>
         <Icon name="chevronDown" size={12} className="select-c" />
       </button>
@@ -265,31 +299,52 @@ export function AgentPicker({
                 actions.go({ kind: "settings", pane: "engine" });
               }}
             >
-              管理 / 扫描…
+              管理 / 绑定…
             </button>
           </div>
-          {list.map((a) => (
+          {list.length === 0 && (
             <button
-              key={a.id}
               type="button"
               role="option"
-              aria-selected={a.id === value}
+              aria-selected={false}
               onClick={() => {
-                onChange(a.id, a);
                 setOpen(false);
+                actions.go({ kind: "settings", pane: "engine" });
               }}
             >
-              <Icon name="check" className={a.id === value ? "" : "invisible"} />
-              <AgentMark engine={a.id} />
+              <Icon name="alert" size={14} />
               <span>
-                {a.name}
-                <small>
-                  {a.vendor || "自定义"} · {DRIVER_SHORT[a.driver] ?? a.driver}
-                  {a.default_model ? ` · 默认 ${a.default_model}` : ""}
-                </small>
+                尚未绑定任何 Agent
+                <small>前往「设置 → Agent」启用并登录已安装的 CLI</small>
               </span>
             </button>
-          ))}
+          )}
+          {list.map((a) => {
+            const tag = statusTagOf(a.id);
+            return (
+              <button
+                key={a.id}
+                type="button"
+                role="option"
+                aria-selected={a.id === value}
+                onClick={() => {
+                  onChange(a.id, a);
+                  setOpen(false);
+                }}
+              >
+                <Icon name="check" className={a.id === value ? "" : "invisible"} />
+                <AgentMark engine={a.id} />
+                <span>
+                  {a.name}
+                  <small>
+                    {tag ? `${tag} · ` : ""}
+                    {a.vendor || "自定义"} · {DRIVER_SHORT[a.driver] ?? a.driver}
+                    {a.default_model ? ` · 默认 ${a.default_model}` : ""}
+                  </small>
+                </span>
+              </button>
+            );
+          })}
           {!list.some((a) => a.id === value) && value && (
             <button
               type="button"
@@ -311,9 +366,9 @@ export function AgentPicker({
   );
 }
 
-/** 模型与推理强度：左列选模型，右列选该模型支持的强度。都为空表示跟随当前 Agent 默认。 */
+/** 模型与推理强度：左列选模型，右列选该模型支持的强度。未选择 Agent 时不展示。 */
 export function ModelPicker({
-  agentId = "codex",
+  agentId = "",
   value,
   onChange,
   block,
@@ -329,6 +384,7 @@ export function ModelPicker({
   const agents = useStore((s) => s.agents);
   const agentLabel = agentDisplayName(agentId, agents);
   const { models, loading, error, reload } = useModels(agentId);
+  if (!agentId?.trim()) return null;
   const def = models?.find((m) => m.is_default);
   const cur = value.model ? models?.find((m) => m.id === value.model) : def;
   const effort = fitEffort(cur, value.model ? value.effort ?? cur?.default_effort ?? null : def?.default_effort ?? null);

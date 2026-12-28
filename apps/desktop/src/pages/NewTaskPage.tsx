@@ -1,10 +1,11 @@
 import { AgentSetup } from "../components/AgentSetup";
 import { AgentProbePanel, useStagedAgentProbe } from "../components/AgentProbeView";
+import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type CodexProbe, type IgnoredConflictEntry, type KnowledgeManifest, type PilotEnvCheck, type RuleResolutionEntry, type TaskGlance, type TaskProfile } from "../api";
+import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type CodexProbe, type IgnoredConflictEntry, type KnowledgeManifest, type PilotEnvCheck, type RuleResolutionEntry, type TaskGlance, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
@@ -180,14 +181,19 @@ export function NewTaskPage({
 
   const enabledAgents = useMemo(() => agents.filter((a) => a.enabled), [agents]);
   const defaultAgentId = useMemo(() => {
-    const saved = localStorage.getItem("dp.lastAgent");
-    if (saved && enabledAgents.some((a) => a.id === saved)) return saved;
-    if (settings?.default_agent && enabledAgents.some((a) => a.id === settings.default_agent)) return settings.default_agent;
-    return enabledAgents[0]?.id ?? "codex";
-  }, [enabledAgents, settings?.default_agent]);
+    // 去掉默认 codex：仅在用户上次明确选用过且该 Agent 当前仍已启用（若已扫描则已安装）时沿用，否则留空由用户明确选择
+    const saved = localStorage.getItem("dp.lastAgent")?.trim();
+    if (saved && enabledAgents.some((a) => a.id === saved)) {
+      const disc = discovered.find((d) => d.id === saved);
+      if (!disc || disc.found) return saved;
+    }
+    return "";
+  }, [enabledAgents, discovered]);
 
   const [agentId, setAgentId] = useState<string>(defaultAgentId);
   const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel, models } = useAgentModel(agentId);
+  const [readinessGuard, setReadinessGuard] = useState<AgentReadinessReport | null>(null);
+  const [checkingReadiness, setCheckingReadiness] = useState(false);
 
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
   const [scratch, setScratch] = useState(!!initialScratch);
@@ -305,15 +311,21 @@ export function NewTaskPage({
   }, [discovered.length]);
 
   useEffect(() => {
-    if (enabledAgents.length > 0 && !enabledAgents.some((a) => a.id === agentId)) {
+    if (agentId && enabledAgents.length > 0 && !enabledAgents.some((a) => a.id === agentId)) {
+      setAgentId(defaultAgentId);
+    } else if (!agentId && defaultAgentId) {
       setAgentId(defaultAgentId);
     }
   }, [enabledAgents, agentId, defaultAgentId]);
 
-  const agentFound = agentId === "codex" || !!discovered.find((d) => d.id === agentId)?.found;
+  const agentFound = Boolean(agentId) && Boolean(discovered.find((d) => d.id === agentId)?.found);
   const probeRun = useRef(0);
   /** quiet：后台复检，期间保留当前结论不闪动 */
   const runProbe = async (quiet = false) => {
+    if (!agentId) {
+      setAgentProbing(false);
+      return;
+    }
     const run = ++probeRun.current;
     const alive = () => probeRun.current === run;
     if (!quiet) setAgentProbing(true);
@@ -321,23 +333,62 @@ export function NewTaskPage({
       const p = quiet ? await api.codexProbe().catch(() => null) : await probeWithRetry(() => api.codexProbe(), codexState, alive);
       if (!alive()) return;
       probeCache = p && codexState(p) === "ready" ? p : null;
-      if (p) setProbe(p);
+      if (p) {
+        setProbe(p);
+        actions.setAgentProbe?.("codex", {
+          id: "codex",
+          name: "Codex",
+          driver: "codex_app_server",
+          found: p.found,
+          ok: codexState(p) === "ready",
+          state: codexState(p),
+          binary_path: p.binary_path,
+          version: p.version,
+          account_summary: p.account_type,
+          protocol_info: p.app_server_ok ? "codex app-server JSON-RPC" : null,
+          capabilities: [],
+          error: p.error,
+          elapsed_ms: p.elapsed_ms,
+        });
+      }
     } else {
       const p = quiet ? await api.agentProbe(agentId).catch(() => null) : await probeWithRetry(() => api.agentProbe(agentId), agentState, alive);
       if (!alive()) return;
       if (p && agentState(p) === "ready") agentProbeCache[agentId] = p; else delete agentProbeCache[agentId];
-      if (p) setOtherProbe(p);
+      if (p) {
+        setOtherProbe(p);
+        actions.setAgentProbe?.(agentId, p);
+      }
     }
     setAgentProbing(false);
   };
 
   useEffect(() => {
+    if (!agentId) {
+      setProbe(null);
+      setOtherProbe(null);
+      setAgentProbing(false);
+      return;
+    }
     const cached = agentId === "codex" ? probeCache : agentProbeCache[agentId];
     if (agentId === "codex") setProbe(probeCache); else setOtherProbe(cached as AgentProbe ?? null);
     if (!cached && agentFound) void runProbe();
     else setAgentProbing(false);
     return () => { probeRun.current++; };
   }, [agentId, agentFound]);
+
+  // 来自飞书/胶囊跳转入新建任务页时，若尚未选定或本机无就绪 Agent，主动前置提示引导绑定/选择，不静默报错
+  useEffect(() => {
+    if (!fromFeishu && !fromCapsule) return;
+    let alive = true;
+    void checkLocalAgentReadiness(agentId || null).then((rep) => {
+      if (!alive) return;
+      if (!rep.selected_ready) setReadinessGuard(rep);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [fromFeishu?.itemId, fromCapsule?.id]);
 
   useEffect(() => {
     setProjectId((cur) => validProjectId(projects, cur));
@@ -583,13 +634,24 @@ export function NewTaskPage({
   const chosen = models?.find((m) => (modelChoice.model ? m.id === modelChoice.model : m.is_default));
   const noImage = !!chosen && !chosen.images && att.list.some((a) => a.kind === "image");
 
-  const activeDisc = discovered.find((d) => d.id === agentId);
-  const activeCfg = agents.find((a) => a.id === agentId);
+  const activeDisc = agentId ? discovered.find((d) => d.id === agentId) : undefined;
+  const activeCfg = agentId ? agents.find((a) => a.id === agentId) : undefined;
   const activeName = activeCfg?.name ?? agentDisplayName(agentId, agents);
 
   const onSelectAgent = (nextId: string) => {
     setAgentId(nextId);
-    localStorage.setItem("dp.lastAgent", nextId);
+    setReadinessGuard(null);
+    if (nextId) localStorage.setItem("dp.lastAgent", nextId);
+  };
+
+  const recheckReadinessGuard = async () => {
+    setCheckingReadiness(true);
+    try {
+      const rep = await checkLocalAgentReadiness(agentId || null, { refresh: true });
+      setReadinessGuard(rep.selected_ready ? null : rep);
+    } finally {
+      setCheckingReadiness(false);
+    }
   };
 
   const start = async (override?: {
@@ -609,8 +671,50 @@ export function NewTaskPage({
       toast("请先选择项目", "或切换为临时会话", "warn");
       return;
     }
+
+    // 派活前复用现有发现与登录检测校验 Agent 就绪态：未选择/未启用/未安装/未登录时先提示引导，不直接创建失败任务
+    const currentProbeKnownReady =
+      Boolean(agentId) &&
+      (agentId === "codex"
+        ? probe != null && codexState(probe) === "ready"
+        : otherProbe?.id === agentId && agentState(otherProbe) === "ready");
+    if (!agentId || !activeCfg?.enabled || !agentFound || !currentProbeKnownReady) {
+      setCheckingReadiness(true);
+      try {
+        const localProbe: AgentProbe | null =
+          agentId === "codex" && probe
+            ? {
+                id: "codex",
+                name: "Codex",
+                driver: "codex_app_server",
+                found: probe.found,
+                ok: codexState(probe) === "ready",
+                state: codexState(probe),
+                binary_path: probe.binary_path,
+                version: probe.version,
+                account_summary: probe.account_type,
+                protocol_info: probe.app_server_ok ? "codex app-server JSON-RPC" : null,
+                capabilities: [],
+                error: probe.error,
+                elapsed_ms: probe.elapsed_ms,
+              }
+            : otherProbe?.id === agentId
+              ? otherProbe
+              : null;
+        const rep = await checkLocalAgentReadiness(agentId || null, { localProbe });
+        if (!rep.selected_ready) {
+          setReadinessGuard(rep);
+          return;
+        }
+        setReadinessGuard(null);
+      } finally {
+        setCheckingReadiness(false);
+      }
+    }
+
     setBusy(true);
     setLastFailure(null);
+    setReadinessGuard(null);
     try {
       localStorage.setItem("dp.lastProject", nextProjectId);
       localStorage.setItem("dp.lastAgent", agentId);
@@ -728,22 +832,22 @@ export function NewTaskPage({
     }
   };
 
-  const probeState = agentProbing ? null : agentId === "codex" ? probe && codexState(probe) : otherProbe?.id === agentId ? agentState(otherProbe) : null;
-  const agentHint = probeState && probeState !== "ready"
+  const probeState = !agentId || agentProbing ? null : agentId === "codex" ? probe && codexState(probe) : otherProbe?.id === agentId ? agentState(otherProbe) : null;
+  const agentHint = agentId && probeState && probeState !== "ready"
     ? probeHint(probeState, (agentId === "codex" ? probe?.error : otherProbe?.error) ?? null, {
         os: envCheck?.os, agentName: activeName,
-        installHint: activeDisc?.install_hint ?? "npm i -g @openai/codex", loginHint: activeDisc?.login_hint ?? "codex login",
+        installHint: activeDisc?.install_hint ?? "", loginHint: activeDisc?.login_hint ?? "",
       })
     : null;
   // 未就绪时自动复检：登录或安装完成后回到窗口即恢复，不必手动点
   useEffect(() => {
-    if (!probeState || probeState === "ready") return;
+    if (!agentId || !probeState || probeState === "ready") return;
     const again = () => { void runProbe(true); };
     window.addEventListener("focus", again);
     const timer = setInterval(again, RECHECK_MS);
     return () => { window.removeEventListener("focus", again); clearInterval(timer); };
   }, [probeState, agentId]);
-  const otherMissing = agentId !== "codex" && activeDisc && !activeDisc.found;
+  const otherMissing = Boolean(agentId) && Boolean(activeDisc) && !activeDisc!.found;
 
   const funnel = useMemo(
     () =>
@@ -961,10 +1065,17 @@ export function NewTaskPage({
     scratch || readOnly || (!scratch && hasLocalRepo && inPlace) || (!scratch && !!reqDraft) ||
     pinnedKb.length > 0 || excludedKb.length > 0 || !!taskProfileOverride;
 
-  const agentReady = probeState === "ready" ? true
-    : agentProbing || probeState === "unavailable" ? null
-    : probeState ? false
-    : activeDisc && !activeDisc.found ? false : null;
+  const agentReady = !agentId
+    ? false
+    : probeState === "ready"
+      ? true
+      : agentProbing || probeState === "unavailable"
+        ? null
+        : probeState
+          ? false
+          : activeDisc && !activeDisc.found
+            ? false
+            : null;
   const gitBad = !!envCheck && !envCheck.git.ok;
 
   return (
@@ -1067,14 +1178,23 @@ export function NewTaskPage({
           projectId={selectedProject?.id ?? null}
           localPath={selectedProject?.local_path ?? null}
           scratch={scratch}
-          agentName={activeName}
+          agentName={agentId ? activeName : "未选择 Agent"}
           ready={agentReady}
-          note={agentProbing ? "检测中" : probeState === "unavailable" ? "状态未确认" : undefined}
+          note={!agentId ? "请先选择或绑定 Agent" : agentProbing ? "检测中" : probeState === "unavailable" ? "状态未确认" : undefined}
           onBind={bindOptionalCheckout}
           onOpenDocs={selectedProject && !hasLocalRepo ? () => actions.go({ kind: "docs", projectId: selectedProject.id }) : undefined}
         />
       </div>
       <div className="nt-dock">
+        {readinessGuard && (
+          <AgentReadyGuardBanner
+            report={readinessGuard}
+            rechecking={checkingReadiness}
+            onSelectAgent={(id) => onSelectAgent(id)}
+            onRecheck={() => void recheckReadinessGuard()}
+            onDismiss={() => setReadinessGuard(null)}
+          />
+        )}
         {lastFailure && lastFailureHint && (
           <HumanErrorCard
             agentId={agentId}

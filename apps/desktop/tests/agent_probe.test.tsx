@@ -34,6 +34,8 @@ const checklist = () => el.querySelector(".pilot-card");
 beforeEach(async () => {
   vi.useFakeTimers();
   localStorage.clear();
+  // 已去掉默认 codex：本测试聚焦已选定 Codex 时的探活退避与自动恢复行为，显式设置上次选用 Agent
+  localStorage.setItem("dp.lastAgent", "codex");
   calls.length = 0;
   for (const k of Object.keys(known)) delete known[k];
   Object.assign(known, {

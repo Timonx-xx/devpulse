@@ -44,13 +44,13 @@ export interface Agent {
 }
 
 export function agentDisplayName(id: string | null | undefined, configs?: AgentConfig[]): string {
-  if (!id) return "Codex";
+  if (!id) return "未选择 Agent";
   const custom = configs?.find((a) => a.id === id)?.name;
   return custom || ENGINES[id] || id;
 }
 
 export function agentOf(b: TaskBrief | undefined, configs?: AgentConfig[]): Agent | null {
-  if (!b) return null;
+  if (!b || !b.engine) return null;
   const engine = agentDisplayName(b.engine, configs);
   const vendor = b.model ? VENDORS.find(([re]) => re.test(b.model!))?.[1] : undefined;
   const sameFamily =
