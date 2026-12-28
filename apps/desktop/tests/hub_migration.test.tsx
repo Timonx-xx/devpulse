@@ -314,7 +314,7 @@ test("HubMigrationWizard 展示完整迁移范围与不迁移清单，并完成�
     { setupToken: null, reconnectFeishu: true },
   );
   expect(document.body.textContent).toContain("计数与哈希 100% 一致");
-  expect(document.body.textContent).toContain("旧中心已断开，新中心已自动重连飞书长连接");
+  expect(document.body.textContent).toContain("旧中心已断开，新中心已自动重连飞书机器人连接");
 
   // 导入完成后回到第 1 步改成别的地址：封存与广播仍只能指向实际导入成功的中心
   const step = (n: number) => document.querySelectorAll<HTMLButtonElement>(".mig-step-btn")[n - 1];

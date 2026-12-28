@@ -13,6 +13,7 @@ import {
 import { AgentSetup } from "../components/AgentSetup";
 import { CodexConfigFixer } from "../components/CodexConfigFixer";
 import { Group } from "../components/Form";
+import { humanizeFeishuText } from "../feishuText";
 import { Icon } from "../components/Icon";
 import { reopenOnboardingWizard } from "../onboarding";
 import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
@@ -333,46 +334,46 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
     if (!report) return { level: "idle", summary: "等待检测…", detail: "" };
     if (activeTeam?.connected && teamFeishuStatus) {
       if (!teamFeishuStatus.configured) {
-        return { level: "idle", summary: `团队「${activeTeam.name}」尚未配置飞书应用`, detail: "可前往飞书 5 步配置页由管理员扫码绑定（可选功能）" };
+        return { level: "idle", summary: `团队「${activeTeam.name}」还没有飞书机器人`, detail: "需要时由管理员在「设置 → 飞书」扫码创建（可选功能）" };
       }
       if (teamFeishuStatus.botState === "connected" && teamFeishuStatus.memberBound) {
         return {
           level: "ok",
           summary: `团队飞书已连接（${teamFeishuStatus.botName || "团队机器人"}）`,
-          detail: "实时通道正常，你的飞书账号已绑定，可前往飞书页运行自动体检或发测试卡片",
+          detail: "连接正常，你的飞书已绑定，可前往「设置 → 飞书」发一张测试卡片",
         };
       }
       if (teamFeishuStatus.botState === "connected" && !teamFeishuStatus.memberBound) {
         return {
           level: "warn",
-          summary: "团队机器人在线，但你尚未绑定个人飞书账号",
-          detail: "前往「设置 → 飞书绑定」生成 6 位绑定码，私聊机器人发送即可零配置绑定",
+          summary: "团队机器人在线，但你还没绑定自己的飞书",
+          detail: "前往「设置 → 飞书」获取绑定口令，私聊发给机器人即可",
         };
       }
       return {
         level: "error",
-        summary: `团队飞书通道异常（${teamFeishuStatus.botState}）`,
-        detail: teamFeishuStatus.error || "请前往飞书配置页运行自动体检并按直达修复指引处理",
+        summary: `团队飞书机器人没有接通`,
+        detail: humanizeFeishuText(teamFeishuStatus.error) || "请前往「设置 → 飞书」查看原因并按提示处理",
       };
     }
     const f = report.feishu_local;
     if (!f.bot_configured && !f.doc_configured) {
-      return { level: "idle", summary: "个人飞书尚未配置（可选）", detail: "如需在飞书里派活或同步多维表，可在「飞书绑定」按 5 步向导扫码接入" };
+      return { level: "idle", summary: "个人飞书尚未配置（可选）", detail: "如需在飞书里派活或同步多维表，可在「设置 → 飞书」扫码创建机器人" };
     }
     if (f.bot_configured && f.bot_state === "connected") {
       return {
         level: "ok",
         summary: `个人飞书机器人已连接${f.bot_name ? `（${f.bot_name}）` : ""}`,
-        detail: f.bot_owner_name ? `已绑定账号：${f.bot_owner_name}` : "已连接飞书实时通道，建议发送验证消息确认双向回执",
+        detail: f.bot_owner_name ? `已绑定账号：${f.bot_owner_name}` : "已接通飞书，建议发一张测试卡片确认收发正常",
       };
     }
     if (f.bot_configured && !f.bot_enabled) {
-      return { level: "warn", summary: "个人飞书已配置但未启用", detail: "前往「设置 → 飞书绑定」开启机器人连接即可使用" };
+      return { level: "warn", summary: "个人飞书已配置但未启用", detail: "前往「设置 → 飞书」打开「接收飞书消息派活」即可使用" };
     }
     return {
       level: "error",
-      summary: `个人飞书连接未就绪（${f.bot_state}）`,
-      detail: f.bot_reason || "请前往「设置 → 飞书绑定」执行自动体检并查看精准修复指引",
+      summary: `个人飞书机器人没有接通`,
+      detail: humanizeFeishuText(f.bot_reason) || "请前往「设置 → 飞书」查看原因并按提示处理",
     };
   }, [report, activeTeam, teamFeishuStatus]);
 
@@ -643,14 +644,14 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
             <span className={LEVEL_META[feishuCheck.level].pill}>{LEVEL_META[feishuCheck.level].label}</span>
             <div className="spacer" />
             <button type="button" className="btn small primary" onClick={() => goPane("feishu")}>
-              前往飞书 5 步配置
+              前往飞书设置
             </button>
           </div>
           <div className="muted small">{feishuCheck.detail}</div>
           {feishuCheck.level === "error" && (
             <div className="ec-fix-box">
               <div className="small">
-                <b>修复指引：</b>前往「飞书绑定」点击「运行自动体检」，系统会自动定位版本发布、可用范围或表格协作者权限并给出直达链接。
+                <b>修复指引：</b>前往「设置 → 飞书」，页面会自动检查并给出处理办法和直达按钮。
               </div>
             </div>
           )}

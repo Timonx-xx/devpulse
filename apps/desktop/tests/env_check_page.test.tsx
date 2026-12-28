@@ -290,7 +290,7 @@ test("环境自检中心在每项配置失败时清晰给出修复指引与一�
   expect(container.textContent).toContain("设为 false（关闭）");
   expect(container.textContent).toContain("1 / 1 个团队中心连接异常");
   expect(container.textContent).toContain("去重连/更换地址");
-  expect(container.textContent).toContain("个人飞书连接未就绪（not_ready）");
+  expect(container.textContent).toContain("个人飞书机器人没有接通");
   expect(container.textContent).toContain("本机未检测到可用 Git");
   expect(container.textContent).toContain("目录只读");
 });

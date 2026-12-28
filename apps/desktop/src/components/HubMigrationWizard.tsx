@@ -52,7 +52,7 @@ export const MIGRATION_COUNT_ROWS: CountRowSpec[] = [
   },
   {
     key: "feishu_ws_enabled",
-    label: "飞书中心长连接开关",
+    label: "飞书机器人连接开关",
     format: (v) => (v ? "已开启" : "未开启"),
   },
   { key: "feishu_member_bindings", label: "飞书成员身份绑定" },
@@ -126,7 +126,7 @@ export function buildMigrationReportMarkdown(params: {
     ``,
     `## 2. 飞书与备份材料核验`,
     `- 飞书加密配置解密校验：${imported.feishu_config_verified ? `✅ 通过（App ID: \`${imported.feishu_app_id || "未填"}\`）` : "未配置飞书"}`,
-    `- 飞书中心长连接切换：${imported.feishu_ws_enabled ? (imported.feishu_ws_reconnected ? "✅ 旧中心已断开，新中心已自动重连" : "⚠️ 已开启但未自动重连，请在新中心飞书页手动重连") : "未启用长连接"}`,
+    `- 飞书机器人连接切换：${imported.feishu_ws_enabled ? (imported.feishu_ws_reconnected ? "✅ 旧中心已断开，新中心已自动重连" : "⚠️ 已开启但未自动重连，请在新中心飞书页手动重连") : "未启用飞书机器人"}`,
     `- 附件加密对象落盘校验：已恢复 ${imported.restored_attachment_files} 个对象（${formatBytesHuman(imported.restored_attachment_bytes)}）`,
     `- 多端备份密钥材料校验：${imported.backup_material_verified ? "✅ 通过" : "⚠️ 请检查"}`,
     ``,
@@ -266,7 +266,7 @@ export function HubMigrationWizard({
       setExported(res);
       toast(
         "加密迁移包已导出并验签落盘",
-        freezeOnExport ? "旧中心已只读冻结并断开飞书长连接" : `文件大小 ${formatBytesHuman(res.file_size)}`,
+        freezeOnExport ? "旧中心已只读冻结并断开飞书机器人连接" : `文件大小 ${formatBytesHuman(res.file_size)}`,
         "success",
       );
       await loadStatus();
@@ -351,7 +351,7 @@ export function HubMigrationWizard({
       <>
         <p>确认解除旧中心（<code>{team.url}</code>）的只读冻结并恢复读写？</p>
         <p className="muted small">
-          如果新中心已经启动了飞书长连接，请先停止新中心容器再解冻旧中心，防止双机器人同时响应同一飞书群。
+          如果新中心已经启动了飞书机器人连接，请先停止新中心容器再解冻旧中心，防止双机器人同时响应同一飞书群。
         </p>
       </>,
       { okText: "确认回滚解冻", danger: true },
@@ -362,7 +362,7 @@ export function HubMigrationWizard({
     try {
       await api.hub("POST", "/api/migration/unfreeze", {}, team.space_id);
       setOldHubSealed(false);
-      toast("已回滚解冻旧中心", "旧中心已恢复正常写入并重连飞书长连接", "success");
+      toast("已回滚解冻旧中心", "旧中心已恢复正常写入并重连飞书机器人连接", "success");
       await loadStatus();
       onStatusChanged?.();
     } catch (e) {
@@ -486,7 +486,7 @@ export function HubMigrationWizard({
             <Icon name="shield" size={14} />
             <span className="banner-t">
               旧中心当前状态：<b>{status.status === "migrated" ? "已只读封存" : "迁移只读冻结中"}</b>
-              （已拦截业务写入并断开旧中心飞书长连接，防双写防双机器人）
+              （已拦截业务写入并断开旧中心飞书机器人连接，防双写防双机器人）
               {status.target_hub_url ? ` · 目标：${status.target_hub_url}` : ""}
             </span>
           </div>
@@ -661,7 +661,7 @@ export function HubMigrationWizard({
                   onChange={(e) => setFreezeOnExport(e.target.checked)}
                   disabled={busy}
                 />
-                <span>导出前自动将旧中心设为只读冻结并断开旧中心飞书长连接（强烈推荐，彻底防双写与双机器人）</span>
+                <span>导出前自动将旧中心设为只读冻结并断开旧中心飞书机器人连接（强烈推荐，彻底防双写与双机器人）</span>
               </label>
 
               <div className="team-panel-acts">
@@ -835,7 +835,7 @@ export function HubMigrationWizard({
                   onChange={(e) => setReconnectFeishu(e.target.checked)}
                   disabled={busy}
                 />
-                <span>导入校验通过后，在新中心自动重连飞书长连接（旧中心已断开，确保单机器人在线）</span>
+                <span>导入校验通过后，在新中心自动重连飞书机器人连接（旧中心已断开，确保单机器人在线）</span>
               </label>
 
               <p className="muted small">
@@ -880,7 +880,7 @@ export function HubMigrationWizard({
                       飞书切换：
                       {imported.feishu_ws_enabled
                         ? imported.feishu_ws_reconnected
-                          ? "旧中心已断开，新中心已自动重连飞书长连接"
+                          ? "旧中心已断开，新中心已自动重连飞书机器人连接"
                           : "已开启但未自动重连，请在新中心飞书页手动重连"
                         : imported.feishu_config_verified
                           ? "飞书加密配置已核验恢复"

@@ -44,7 +44,7 @@ const PANES: [Pane, string, IconName][] = [
   ["prompt", "规范与知识库", "book"],
   ["projects", "项目", "folder"],
   ["storage", "数据目录", "archive"],
-  ["feishu", "飞书绑定", "link"],
+  ["feishu", "飞书", "link"],
   ["feishu_docs", "飞书文档", "file"],
   ["connectors", "连接器", "tool"],
   ["sync", "多设备同步", "device"],
