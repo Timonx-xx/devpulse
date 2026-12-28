@@ -1673,7 +1673,6 @@ function NewCapsuleDialog({
             <div
               className={"banner " + (attachUnpushedPatch && patchConfirmed ? "info" : "warn")}
               role="alert"
-              style={{ marginBottom: 8 }}
             >
               <Icon name="alert" />
               <div className="banner-t">
@@ -1714,7 +1713,7 @@ function NewCapsuleDialog({
             )}
           </div>
           {attachUnpushedPatch && canOfferUnpushedPatch && (
-            <div className="cap-sec" style={{ marginTop: 8 }}>
+            <div className="cap-sec">
               <div className="cap-sec-h">
                 <Icon name="diff" size={14} />
                 <b>未推送改动显式确认（排除已推送、敏感/忽略/二进制/生成物，上限 64 KiB）</b>

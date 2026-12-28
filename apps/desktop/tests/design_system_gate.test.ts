@@ -208,12 +208,16 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
   test("深色弹窗交接说明分层、分隔线令牌、飞书左栏对齐与提单弹窗 16px 组间距门禁", () => {
     expect(stylesCss).toMatch(/:root\[data-theme="dark"\] \.dialog :is\([^)]*\.capsule-body[^)]*\)\s*\{\s*background:\s*var\(--bg-raised\);\s*border:\s*1px solid var\(--border-default\);/);
     expect(stylesCss).toMatch(/\.menu hr\s*\{[^}]*border-top:\s*1px solid var\(--border-subtle\);/);
+    expect(stylesCss).toMatch(/:root\[data-theme="dark"\] \.menu hr\s*\{\s*border-top-color:\s*var\(--border-default\);\s*\}/);
     expect(stylesCss).toMatch(/\.shortcut-row\s*\{[^}]*border-bottom:\s*1px solid var\(--border-subtle\);/);
+    expect(stylesCss).toMatch(/:root\[data-theme="dark"\] \.shortcut-row\s*\{\s*border-bottom-color:\s*var\(--border-default\);\s*\}/);
     expect(stylesCss).toMatch(/\.feishu-nav \.kb-top\s*\{\s*padding:\s*6px 12px;\s*\}/);
     expect(stylesCss).toMatch(/\.feishu-nav \.kb-list\s*\{\s*padding-top:\s*8px;\s*\}/);
     expect(stylesCss).toMatch(/\.dialog-b > :is\([^)]*\.cap-form-row[^)]*\.cap-title-row[^)]*\)\s*\{\s*margin:\s*16px 0;\s*\}/);
     expect(stylesCss).toMatch(/\.cap-form-row > \.field\s*\{\s*margin:\s*0;\s*\}/);
     expect(stylesCss).toMatch(/\.cap-title-row > \.field\s*\{\s*margin:\s*0;\s*\}/);
+    expect(stylesCss).toMatch(/\.cap-preview-box\s*\{[^}]*gap:\s*16px;/);
+    expect(stylesCss).toMatch(/\.cap-preview-box > :is\([^)]*\.banner[^)]*\.cap-ctx[^)]*\),\s*\.cap-preview-box > \*\s*\{\s*margin:\s*0;\s*\}/);
     expect(stylesCss).toMatch(/\.hero \.select\s*\{[^}]*height:\s*32px;/);
   });
 });
