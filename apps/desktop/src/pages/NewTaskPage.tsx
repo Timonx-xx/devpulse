@@ -22,7 +22,18 @@ import { Toolbar } from "../components/Toolbar";
 import { buildPilotFunnel, humanizePilotError, probeHint, type PilotActionKind, type PilotStage } from "../pilot";
 import { projectOptions, validProjectId } from "../projects";
 import { RECHECK_MS, agentState, codexState, probeWithRetry } from "../agentProbe";
-import { completeOnboarding, needsOnboarding, sampleTasksForMode, takePilotReopen, type SampleTaskTemplate } from "../onboarding";
+import {
+  completeOnboarding,
+  dismissSampleTasks,
+  enableNewUserSampleTasks,
+  getSampleTasksState,
+  needsOnboarding,
+  sampleTasksForMode,
+  shouldShowSampleTasks,
+  takePilotReopen,
+  type SampleTasksState,
+  type SampleTaskTemplate,
+} from "../onboarding";
 import { computeNewTaskCanvasLayout, selectContinuableTasks, type NewTaskCanvasLayout } from "../newTaskLayout";
 
 // 探测结果只缓存「已就绪」；未就绪的结论随时可能过期，每次进入都重新探测
@@ -104,12 +115,19 @@ export function NewTaskPage({
   const discovered = useStore((s) => s.discoveredAgents);
   const settings = useStore((s) => s.settings);
   const allTasks = useStore((s) => s.tasks);
+  const tasksLoaded = useStore((s) => s.tasksLoaded);
   const spaceTasks = useStore(scopedTasksOf);
   const briefs = useStore((s) => s.briefs);
   const unread = useStore((s) => s.unread);
   const pendingApprovals = useStore((s) => s.pendingApprovals);
 
-  const hasAnySpaceTask = useMemo(() => spaceTasks.some((t) => !t.archived_at), [spaceTasks]);
+  const [sampleTasksState, setSampleTasksState] = useState<SampleTasksState>(getSampleTasksState);
+
+  useEffect(() => {
+    if (tasksLoaded && allTasks.length > 0 && sampleTasksState !== "dismissed") {
+      setSampleTasksState(dismissSampleTasks());
+    }
+  }, [tasksLoaded, allTasks.length, sampleTasksState]);
 
   const glanceCandidateIds = useMemo(
     () =>
@@ -652,6 +670,7 @@ export function NewTaskPage({
           })
           .catch(() => {});
       }
+      setSampleTasksState(dismissSampleTasks());
       await actions.refresh();
       actions.go({ kind: "task", id: d.task.id });
     } catch (e) {
@@ -845,10 +864,18 @@ export function NewTaskPage({
     }
   };
 
-  const dismissPilot = () => {
+  const dismissPilot = (allowNewUserSamples = false) => {
+    const isFreshNewUser = onboarding === true && !pilotForcedOpen && allTasks.length === 0;
+    if (allowNewUserSamples && isFreshNewUser) {
+      setSampleTasksState(enableNewUserSampleTasks());
+    }
     setPilotForcedOpen(false);
     setOnboarding(false);
     completeOnboarding().catch(() => {});
+  };
+
+  const handleDismissSampleTasks = () => {
+    setSampleTasksState(dismissSampleTasks());
   };
 
   const applySampleTask = (sample: SampleTaskTemplate, runNow: boolean) => {
@@ -856,7 +883,12 @@ export function NewTaskPage({
     setScratch(useScratch);
     setReadOnly(sample.readOnly);
     setPrompt(sample.prompt);
-    dismissPilot();
+    if (runNow) {
+      setSampleTasksState(dismissSampleTasks());
+    }
+    if (showPilotChecklist) {
+      dismissPilot(!runNow);
+    }
     if (runNow) {
       void start({
         prompt: sample.prompt,
@@ -868,6 +900,14 @@ export function NewTaskPage({
       toast("已填入示例任务", "默认开启「先只读分析」，你可以直接发送或按需修改", "info");
     }
   };
+
+  const showSampleTasks = shouldShowSampleTasks({
+    tasksLoaded,
+    onboarding,
+    showPilotChecklist,
+    totalTaskCount: allTasks.length,
+    sampleState: sampleTasksState,
+  });
 
   const sampleTemplates = useMemo(
     () => sampleTasksForMode(!scratch && hasLocalRepo, inTeam),
@@ -937,7 +977,7 @@ export function NewTaskPage({
             onOpenEnvCheck={() => actions.go({ kind: "settings", pane: "env_check" })}
             onOpenTeamConnect={() => actions.enterNewTeamConnect()}
             onApplySample={applySampleTask}
-            onSkip={dismissPilot}
+            onSkip={() => dismissPilot(true)}
           />
           {lastFailure && lastFailureHint && (
             <HumanErrorCard
@@ -1233,13 +1273,23 @@ export function NewTaskPage({
           </div>
         )}
       </div>
-      {((!hasAnySpaceTask && !showPilotChecklist) || continuableTasks.length > 0) && (
+      {(showSampleTasks || continuableTasks.length > 0) && (
         <div className={"nt-shelf" + (continuableTasks.length === 0 ? " empty-recent" : "")} data-testid="nt-shelf">
-          {!hasAnySpaceTask && !showPilotChecklist && (
+          {showSampleTasks && (
             <div className="nt-samples" data-testid="nt-sample-tasks" aria-label="安全示例任务">
-              <div className="nt-recent-h">
-                <span>试试示例任务</span>
-                <span>只看不改 · 点一下即可试跑</span>
+              <div className="nt-samples-h">
+                <div className="nt-samples-hl">
+                  <span className="nt-samples-heading">试试示例任务</span>
+                  <span className="nt-samples-sub">只看不改 · 点一下即可试跑</span>
+                </div>
+                <button
+                  type="button"
+                  className="nt-samples-dismiss"
+                  data-testid="nt-samples-dismiss"
+                  onClick={handleDismissSampleTasks}
+                >
+                  不再显示
+                </button>
               </div>
               <div className="nt-sample-grid">
                 {sampleTemplates.map((s) => (

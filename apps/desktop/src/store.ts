@@ -68,6 +68,7 @@ export interface Toast {
 
 interface State {
   tasks: Task[];
+  tasksLoaded: boolean;
   briefs: Record<string, TaskBrief>;
   gitMarks: Record<string, TaskGitMark>;
   diffTotals: Record<string, DiffLineTotals>;
@@ -131,6 +132,7 @@ function safeStorageSet(key: string, value: string) {
 
 let state: State = {
   tasks: [],
+  tasksLoaded: false,
   briefs: {},
   gitMarks: {},
   diffTotals: {},
@@ -327,7 +329,7 @@ export const actions = {
     ) {
       nextView = { kind: "overview" };
     }
-    set({ tasks, projects, spaces, hubSpaces, activeSpaceId, view: nextView, pendingApprovals: new Set(pending) });
+    set({ tasks, tasksLoaded: true, projects, spaces, hubSpaces, activeSpaceId, view: nextView, pendingApprovals: new Set(pending) });
     await Promise.all([
       loadBriefs(),
       loadGitMarks(),

@@ -2,7 +2,62 @@ import { api } from "./api";
 
 /** 旧版只记在界面缓存里的「已收起」标记，读到即补记到数据库。 */
 const LEGACY_KEY = "dp.dismissPilotChecklist";
+/** 新任务页底部示例任务状态：仅首次使用的新用户跳过向导后为 eligible，一旦关闭或产生历史任务即永久 dismissed。 */
+const SAMPLE_TASKS_STATE_KEY = "dp.sampleTasksState";
 let reopen = false;
+
+export type SampleTasksState = "eligible" | "dismissed" | null;
+
+export function getSampleTasksState(): SampleTasksState {
+  try {
+    const v = localStorage.getItem(SAMPLE_TASKS_STATE_KEY);
+    return v === "eligible" || v === "dismissed" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 真新用户跳过首次向导且尚无历史任务时启用示例任务；已永久关闭的不再重新开启。 */
+export function enableNewUserSampleTasks(): SampleTasksState {
+  if (getSampleTasksState() === "dismissed") return "dismissed";
+  try {
+    localStorage.setItem(SAMPLE_TASKS_STATE_KEY, "eligible");
+  } catch {
+    /* 存储受限 */
+  }
+  return "eligible";
+}
+
+/** 永久关闭新任务页底部示例任务（用户点击「不再显示」或已有历史任务后自动记住）。 */
+export function dismissSampleTasks(): "dismissed" {
+  try {
+    localStorage.setItem(SAMPLE_TASKS_STATE_KEY, "dismissed");
+  } catch {
+    /* 存储受限 */
+  }
+  return "dismissed";
+}
+
+/**
+ * 判断新任务页底部是否应展示示例任务卡片：
+ * 1. 必须已完成初始任务加载（避免冷启动首帧闪烁）且首装状态已确认；
+ * 2. 首次使用向导展开时不重复展示；
+ * 3. 只要全库存在任意历史任务（跨所有空间、包含已归档任务）即视为老用户，一律不显示；
+ * 4. 仅明确处于新用户待试跑态（eligible）才显示，老用户（null）及已永久关闭（dismissed）一律不显示。
+ */
+export function shouldShowSampleTasks(params: {
+  tasksLoaded: boolean;
+  onboarding: boolean | null;
+  showPilotChecklist: boolean;
+  totalTaskCount: number;
+  sampleState: SampleTasksState;
+}): boolean {
+  if (!params.tasksLoaded) return false;
+  if (params.onboarding !== false) return false;
+  if (params.showPilotChecklist) return false;
+  if (params.totalTaskCount > 0) return false;
+  return params.sampleState === "eligible";
+}
 
 export interface SampleTaskTemplate {
   id: string;
