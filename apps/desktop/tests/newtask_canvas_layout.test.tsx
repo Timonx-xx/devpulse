@@ -24,7 +24,6 @@ import { actions } from "../src/store";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const SIDE_W = 288;
-const BAR_H = 44;
 
 function makeSpace(): Space {
   return {
@@ -77,52 +76,23 @@ function makeTask(
   };
 }
 
-describe("newTaskLayout proportional design-canvas scaling", () => {
-  it("keeps identical canvas proportion across 1080p, 1440p, and 4K", () => {
-    const r1080 = computeNewTaskCanvasLayout(1920 - SIDE_W, 1080 - BAR_H);
-    const r1440 = computeNewTaskCanvasLayout(2560 - SIDE_W, 1440 - BAR_H);
-    const r4k = computeNewTaskCanvasLayout(3840 - SIDE_W, 2160 - BAR_H);
-
-    expect(r1080.stageWidth).toBe(NEW_TASK_CANVAS.stageWidth);
-    expect(r1440.stageWidth).toBe(NEW_TASK_CANVAS.stageWidth);
-    expect(r4k.stageWidth).toBe(NEW_TASK_CANVAS.stageWidth);
-
-    expect(r1080.scale).toBeCloseTo(1.275, 2);
-    expect(r1440.scale).toBeCloseTo(1.7235, 2);
-    expect(r4k.scale).toBeCloseTo(2.6123, 2);
-
-    const wRatio1080 = r1080.scaledWidth / (1920 - SIDE_W);
-    const wRatio1440 = r1440.scaledWidth / (2560 - SIDE_W);
-    const wRatio4k = r4k.scaledWidth / (3840 - SIDE_W);
-    expect(Math.abs(wRatio1080 - wRatio1440)).toBeLessThan(0.03);
-    expect(Math.abs(wRatio1440 - wRatio4k)).toBeLessThan(0.03);
-    expect(r1080.narrow).toBe(false);
-    expect(r1440.narrow).toBe(false);
-    expect(r4k.narrow).toBe(false);
+describe("newTaskLayout 固定字号的内容列", () => {
+  it("1080p、1440p、4K 与默认窗口下列宽相同，不再整页缩放", () => {
+    for (const w of [1240, 1920, 2560, 3840]) {
+      expect(computeNewTaskCanvasLayout(w - SIDE_W)).toEqual({ stageWidth: NEW_TASK_CANVAS.stageWidth, narrow: false });
+    }
   });
 
-  it("fits cleanly inside Tauri minimum window size (1024x680) without clipping or narrow collapse", () => {
-    const paneW = 1024 - SIDE_W;
-    const paneH = 680 - BAR_H;
-    const minLayout = computeNewTaskCanvasLayout(paneW, paneH);
-
-    expect(minLayout.clampedMin).toBe(true);
-    expect(minLayout.scale).toBe(NEW_TASK_CANVAS.minScale);
-    expect(minLayout.stageWidth).toBe(NEW_TASK_CANVAS.stageWidth);
-    expect(minLayout.scaledWidth).toBeLessThanOrEqual(paneW - NEW_TASK_CANVAS.edgePadX * 2);
-    expect(minLayout.narrow).toBe(false);
-  });
-
-  it("handles half-screen narrow (960x1080) and ultra-narrow viewports without horizontal overflow", () => {
-    const halfPaneW = 960 - SIDE_W;
-    const half = computeNewTaskCanvasLayout(halfPaneW, 1080 - BAR_H);
-    expect(half.scale).toBe(NEW_TASK_CANVAS.minScale);
-    expect(half.scaledWidth).toBeLessThanOrEqual(halfPaneW - NEW_TASK_CANVAS.edgePadX * 2);
-
-    const tiny = computeNewTaskCanvasLayout(480, 520);
-    expect(tiny.scale).toBe(NEW_TASK_CANVAS.minScale);
+  it("最小窗口与半屏只收窄列宽，不横向溢出", () => {
+    for (const w of [1024, 960]) {
+      const pane = w - SIDE_W;
+      const layout = computeNewTaskCanvasLayout(pane);
+      expect(layout.stageWidth).toBe(pane - NEW_TASK_CANVAS.edgePadX * 2);
+      expect(layout.narrow).toBe(false);
+    }
+    const tiny = computeNewTaskCanvasLayout(480);
+    expect(tiny.stageWidth).toBe(480 - NEW_TASK_CANVAS.edgePadX * 2);
     expect(tiny.narrow).toBe(true);
-    expect(tiny.scaledWidth).toBeLessThanOrEqual(480 - NEW_TASK_CANVAS.edgePadX * 2 + 1);
   });
 });
 

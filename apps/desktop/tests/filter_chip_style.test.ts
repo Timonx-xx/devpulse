@@ -105,7 +105,7 @@ describe("全站双轨选中态体系与对比度回归守护", () => {
       expect(lastBody, `${sel} 应使用 --accent-subtle`).toContain("var(--accent-subtle)");
       expect(lastBody, `${sel} 应使用 --accent-text`).toContain("var(--accent-text)");
       expect(lastBody, `${sel} 应包含 --accent-border 描边`).toContain("var(--accent-border)");
-      expect(lastBody, `${sel} 应设置字重 500 或 600`).toMatch(/font-weight:\s*(500|600)/);
+      expect(lastBody, `${sel} 应引用字重令牌`).toMatch(/font-weight:\s*var\(--fw-(medium|strong)\)/);
       expect(
         stylesCss,
         `${sel} 悬停态应使用 --accent-subtle-hover`,

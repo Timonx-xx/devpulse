@@ -155,4 +155,13 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     );
     expect(stylesCss).toMatch(/\.feishu-secret-row \.select:not\(\.block\) \.select-c\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/);
   });
+
+  test("字号与字重只引用令牌，不写裸 px 或 em 连乘", () => {
+    const sizes = [...stylesCss.matchAll(/font-size:\s*([^;}]+)/g)].map((m) => m[1].trim());
+    expect(sizes.filter((v) => !/^(var\(--fs-[a-z]+\)|inherit)$/.test(v))).toEqual([]);
+    const weights = [...stylesCss.matchAll(/font-weight:\s*([^;}]+)/g)].map((m) => m[1].trim());
+    expect(weights.filter((v) => !/^var\(--fw-[a-z]+\)$/.test(v))).toEqual([]);
+    const tokens = [...stylesCss.matchAll(/--fs-[a-z]+:\s*([^;]+)/g)].map((m) => m[1]);
+    expect(tokens.filter((v) => !/^\d+px$/.test(v))).toEqual([]);
+  });
 });

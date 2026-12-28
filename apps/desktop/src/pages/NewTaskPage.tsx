@@ -228,49 +228,25 @@ export function NewTaskPage({
   const att = useAttachments();
   const autoScaffolded = useRef(new Set<string>());
   const scrollRef = useRef<HTMLDivElement>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
-  const [canvasLayout, setCanvasLayout] = useState<NewTaskCanvasLayout>(() => computeNewTaskCanvasLayout(0, 0));
-  const [stageHeight, setStageHeight] = useState<number>(0);
+  const [canvasLayout, setCanvasLayout] = useState<NewTaskCanvasLayout>(() => computeNewTaskCanvasLayout(0));
 
   useLayoutEffect(() => {
     const scrollEl = scrollRef.current;
-    const stageEl = stageRef.current;
-    if (!scrollEl || !stageEl) return;
-
-    const measureViewport = () => {
+    if (!scrollEl) return;
+    const measure = () => {
       const w = scrollEl.clientWidth;
-      const h = scrollEl.clientHeight;
-      if (w > 0 && h > 0) {
-        const next = computeNewTaskCanvasLayout(w, h);
-        setCanvasLayout((prev) =>
-          prev.scale === next.scale && prev.stageWidth === next.stageWidth && prev.narrow === next.narrow ? prev : next,
-        );
-      }
+      if (w <= 0) return;
+      const next = computeNewTaskCanvasLayout(w);
+      setCanvasLayout((prev) => (prev.stageWidth === next.stageWidth ? prev : next));
     };
-
-    const measureStage = () => {
-      const h = stageEl.offsetHeight;
-      if (h > 0) setStageHeight((prev) => (prev === h ? prev : h));
+    measure();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    ro?.observe(scrollEl);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
     };
-
-    measureViewport();
-    measureStage();
-
-    if (typeof ResizeObserver !== "undefined") {
-      const roScroll = new ResizeObserver(measureViewport);
-      const roStage = new ResizeObserver(measureStage);
-      roScroll.observe(scrollEl);
-      roStage.observe(stageEl);
-      window.addEventListener("resize", measureViewport);
-      return () => {
-        roScroll.disconnect();
-        roStage.disconnect();
-        window.removeEventListener("resize", measureViewport);
-      };
-    }
-
-    window.addEventListener("resize", measureViewport);
-    return () => window.removeEventListener("resize", measureViewport);
   }, []);
 
   useEffect(() => {
@@ -1081,21 +1057,10 @@ export function NewTaskPage({
   return (
     <div className="page newtask">
       <Toolbar title="新任务" />
-      <div className="nt-scroll" ref={scrollRef} data-nt-scale={canvasLayout.scale.toFixed(3)}>
+      <div className="nt-scroll" ref={scrollRef}>
       <div
-        className="nt-sizer"
-        style={{
-          width: `${canvasLayout.scaledWidth}px`,
-          height: stageHeight > 0 ? `${Math.ceil(stageHeight * canvasLayout.scale)}px` : undefined,
-        }}
-      >
-      <div
-        ref={stageRef}
         className={"nt-stage" + (canvasLayout.narrow ? " narrow-stage" : "") + (showPilotChecklist ? " onboarding-mode" : "")}
-        style={{
-          width: `${canvasLayout.stageWidth}px`,
-          transform: canvasLayout.scale !== 1 ? `scale(${canvasLayout.scale})` : undefined,
-        }}
+        style={{ width: `${canvasLayout.stageWidth}px` }}
       >
       {showPilotChecklist ? (
         <div className="nt-onboarding-stage">
@@ -1564,7 +1529,6 @@ export function NewTaskPage({
       )}
       </>
       )}
-      </div>
       </div>
       </div>
       {reqModalOpen && (
