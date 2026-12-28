@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DevPulse 新手图文入门手册（v0.2.120）</title>
+<title>DevPulse 新手图文入门手册（v0.2.121）</title>
 <style>
 :root {
   --bg: #f8fafc;
@@ -779,7 +779,7 @@ pre {
       <span class="brand-badge">&lt;/&gt;</span>
       <span>DevPulse 新手入门</span>
     </a>
-    <span class="ver-pill">v0.2.120</span>
+    <span class="ver-pill">v0.2.121</span>
   </div>
   <div class="topbar-right">
     <a class="gh-btn" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer" title="返回 DevPulse GitHub 仓库并点个 Star">
@@ -877,7 +877,7 @@ pre {
         </ol>
       </div>
       <div class="hero-meta">
-        <span>对应版本：DevPulse v0.2.120（飞书与设置章节已按新版更新）</span>
+        <span>对应版本：DevPulse v0.2.121（已同步去默认 Agent 与飞书前置绑定说明）</span>
         <span>截图来自演示环境，人名、项目、群名都是虚构的；部分截图来自稍早版本，个别按钮文字以软件为准</span>
       </div>
     </div>
@@ -1767,6 +1767,12 @@ pre {
               <td><span class="ui">开始只读分析</span></td>
               <td>当前认领人本人</td>
               <td>唤醒你电脑的 DevPulse 开始只读分析（此卡同时带「释放回池」「取消提单」按钮）。</td>
+            </tr>
+            <tr>
+              <td><strong>需先绑定 Agent 卡（橙色）</strong></td>
+              <td><span class="ui">已就绪，开始分析</span>（另带 <span class="ui">释放回池</span> / <span class="ui">取消提单</span>）</td>
+              <td>当前认领人本人</td>
+              <td>认领人本机暂无已安装且已登录的 Agent 时自动切换此卡，<strong>保留认领态且不启动报错</strong>；在桌面端 <span class="ui">设置 → Agent</span> 绑定登录任意 Agent 后点此按钮即可直接开始只读分析。</td>
             </tr>
             <tr>
               <td rowspan="3"><strong>分析完成 · 待确认卡</strong></td>
@@ -2689,7 +2695,7 @@ pre {
         <li><strong>顶栏与溢出菜单 <code>…</code></strong>：<span class="ui">刷新</span>（重算索引并后台拉取团队镜像）、<span class="ui">问知识库</span>（开关右侧只读问答面板）；溢出菜单含 <span class="ui">新建条目…</span>（7 类：规范/操作规程/接口/参考文档/故障复盘/决策/架构，并可填「关联代码」开启保鲜监控）、<span class="ui">新建团队规范…</span>（管理员发布全员共享 <code>@team/</code> 规范）、<span class="ui">同步到团队中心 / 拉取团队知识库</span>（自动拦截疑似敏感文件）、<span class="ui">导入 Apifox 接口…</span>（填 1–20 位纯数字项目 ID，免仓库也能导入检索）。</li>
         <li><strong>左侧筛选栏</strong>：全文搜索框；团队配置 ≥ 2 个环境分支时显示 <span class="ui">环境分支快照</span> 切换器（本地 / 生产 / 预发等）；类型筛选标签；3 项属性多选（<span class="ui">派活必读</span> / <span class="ui">需复核</span> / <span class="ui">仅供检索</span>）；目录与标签下拉；跨项目 <span class="ui">参考项目</span> 多选；分组切换（<span class="ui">分类</span> / <span class="ui">目录</span> / <span class="ui">接口模块</span>）与一键折展。</li>
         <li><strong>正文阅读与编辑区</strong>：顶部标签点击快筛；右上提供 <span class="ui">问这篇</span>（自动附带当前文档提问）、<span class="ui">属性</span>（改分类/标签/关联代码）、<span class="ui">编辑</span>（直接编辑 Markdown 并保存回本地文件）；若文档关联的代码发生变动，顶部亮黄条「代码保鲜横幅」，可点 <span class="ui">内容仍正确</span>（写入核对记录消除黄点）或 <span class="ui">派活更新…</span>（带改动代码清单去新任务让 AI 更新文档）。</li>
-        <li><strong>右侧「问知识库」面板</strong>：选本机 Agent/模型（默认 Codex），提供 4 个空态快捷提问按钮、引用文档芯片直达原文、回答下方支持 <span class="ui">复制</span> / <span class="ui">重问</span> / <span class="ui">转任务…</span>；下方支持点 <span class="ui">添加文档</span> 精确增删本次附带文档（上限 20 篇）及开关 <span class="ui">附带当前文档</span>。</li>
+        <li><strong>右侧「问知识库」面板</strong>：需先选择本机已就绪的 Agent/模型（无默认回退，未绑定时可直达设置页），提供 4 个空态快捷提问按钮、引用文档芯片直达原文、回答下方支持 <span class="ui">复制</span> / <span class="ui">重问</span> / <span class="ui">转任务…</span>；下方支持点 <span class="ui">添加文档</span> 精确增删本次附带文档（上限 20 篇）及开关 <span class="ui">附带当前文档</span>。</li>
       </ul>
 
       <h4 id="ref-docs-history">② 项目历史（需已绑定本地目录）</h4>
@@ -2964,7 +2970,7 @@ pre {
           </tbody>
         </table>
       </div>
-      <p><strong>点击任意 Agent 进入二级详情页</strong>，包含 5 块完整配置：① 顶栏（<span class="ui">重新检测</span>、<span class="ui">设为默认</span>、自定义项 <span class="ui">删除</span>、启停开关）；② 状态与环境（上游版本 <span class="ui">升级 / 检查更新</span>、登录态 <span class="ui">重新登录</span> 与分阶段探活日志、代理来源与可执行文件路径 <span class="ui">复制</span>）；③ 模型与推理（<span class="ui">默认模型</span> 下拉 + 刷新列表、<span class="ui">推理强度</span> 芯片默认跟随 CLI）；④ <strong>规则、Skills 与 MCP（4 Tab：<span class="ui">规则</span> / <span class="ui">Skills</span> / <span class="ui">MCP</span> / <span class="ui">冲突</span>）</strong>——支持切「全局默认 / 项目覆盖」与项目冲突策略，只读预览原生规则并在 DevPulse 本机覆盖层做差量启停、在 MCP Tab 点 <span class="ui">标为只读</span>（<strong>注意：误把含写操作的 MCP 标为只读会削弱只读分析保护</strong>）、在冲突 Tab 一键「保留生效版并停用被遮蔽版」或「忽略/撤销忽略」，<strong>绝不改写原生配置文件</strong>；⑤ 折叠「高级配置」（修改显示名、驱动协议、自定义路径、启动参数、项目资料读取方式与补充自定义模型 ID）。</p>
+      <p><strong>无默认 Agent 约束</strong>：DevPulse 不再预设默认 Agent（不会强制回退 Codex）；新建任务、续聊、知识库问答或飞书认领开工前会自动复用本机发现与登录检测校验所选 Agent，未选择或未就绪时先明确提示并引导一键切换已就绪 Agent 或前往本页绑定登录，不直接报错。<strong>点击任意 Agent 进入二级详情页</strong>，包含 5 块完整配置：① 顶栏（<span class="ui">重新检测</span>、自定义项 <span class="ui">删除</span>、启停开关）；② 状态与环境（上游版本 <span class="ui">升级 / 检查更新</span>、登录态 <span class="ui">重新登录</span> 与分阶段探活日志、代理来源与可执行文件路径 <span class="ui">复制</span>）；③ 模型与推理（<span class="ui">默认模型</span> 下拉 + 刷新列表、<span class="ui">推理强度</span> 芯片默认跟随 CLI）；④ <strong>规则、Skills 与 MCP（4 Tab：<span class="ui">规则</span> / <span class="ui">Skills</span> / <span class="ui">MCP</span> / <span class="ui">冲突</span>）</strong>——支持切「全局默认 / 项目覆盖」与项目冲突策略，只读预览原生规则并在 DevPulse 本机覆盖层做差量启停、在 MCP Tab 点 <span class="ui">标为只读</span>（<strong>注意：误把含写操作的 MCP 标为只读会削弱只读分析保护</strong>）、在冲突 Tab 一键「保留生效版并停用被遮蔽版」或「忽略/撤销忽略」，<strong>绝不改写原生配置文件</strong>；⑤ 折叠「高级配置」（修改显示名、驱动协议、自定义路径、启动参数、项目资料读取方式与补充自定义模型 ID）。</p>
 
       <!-- 17.4 规范与知识库 -->
       <h3 id="ref-set-rules">17.4 规范与知识库（含知识预算、Git 钩子、偏离策略与任务运行保护）</h3>
@@ -3123,7 +3129,7 @@ pre {
           <a class="star-btn-primary" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer">★ 点个 Star 支持</a>
         </div>
       </div>
-      <p><strong>DevPulse 新手图文入门手册</strong> · 适用版本 v0.2.120 · 2026 年 12 月 28 日</p>
+      <p><strong>DevPulse 新手图文入门手册</strong> · 适用版本 v0.2.121 · 2026 年 12 月 28 日</p>
     </footer>
   </main>
 </div>
