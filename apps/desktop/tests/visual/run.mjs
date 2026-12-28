@@ -3,7 +3,9 @@
  * 双主题界面巡检：固定数据、固定时间渲染主要界面，输出截图与字号、控件高度清单。
  * 只在测试时由 Vite 插件注入桩代码，src/ 与正式产物不受影响。
  *
- *   pnpm test:visual [--out <目录>] [--only new,task] [--size 1240x800] [--dpr 1] [--os windows|mac]
+ *   pnpm test:visual [--out <目录>] [--only new,task] [--size 1240x800] [--dpr 1] [--os windows|mac] [--set manual]
+ *
+ * --set manual 改拍新手手册与 README 配图（虚构的完整演示数据，仅浅色）。
  *
  * 任一界面崩溃、字号非整数或同屏字号超过上限时以非零状态退出。需要本机 Google Chrome（或设 CHROME_BIN）。
  */
@@ -15,11 +17,11 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { createServer } from "vite";
 import { buildFixtures } from "./fixtures.mjs";
+import { buildManual } from "./manual.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
 const CHROME = process.env.CHROME_BIN || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const FIXED_NOW = Date.UTC(2026, 0, 15, 2, 0, 0);
 const MAX_FONT_SIZES = 6;
 
 const arg = (name, fallback) => {
@@ -35,7 +37,10 @@ const only = arg("only", "")?.split(",").filter(Boolean);
 const text = (label) => `[...document.querySelectorAll("button")].filter(b => b.textContent.trim().includes(${JSON.stringify(label)})).at(-1)?.click()`;
 const key = (k) => `window.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, ctrlKey: true, bubbles: true }))`;
 const pane = (p) => ({ kind: "settings", pane: p });
-const VIEWS = [
+const isManual = arg("set", "") === "manual";
+const FIXED_NOW = isManual ? Date.UTC(2026, 11, 29, 8, 0, 0) : Date.UTC(2026, 0, 15, 2, 0, 0);
+const manual = isManual ? buildManual(FIXED_NOW) : null;
+const VIEWS = (manual?.views ?? [
   ["new", { kind: "new" }],
   ["overview", { kind: "overview" }],
   ["overview-usage", { kind: "overview" }, text("用量")],
@@ -54,7 +59,7 @@ const VIEWS = [
   ["settings-prompt", pane("prompt")],
   ["search", { kind: "overview" }, key("k")],
   ["shortcuts", { kind: "overview" }, key("/")],
-].filter(([name]) => !only.length || only.includes(name));
+]).filter(([name]) => !only.length || only.includes(name));
 
 /** 统计当前界面实际渲染出的字号、控件高度。 */
 const MEASURE = `(() => {
@@ -148,7 +153,7 @@ fs.mkdirSync(outDir, { recursive: true });
 const report = {};
 const failures = [];
 
-async function capture(theme, [name, view, action]) {
+async function capture(theme, [name, view, action, scene = {}]) {
   const tab = await Tab.open(port);
   try {
     await tab.send("Page.enable");
@@ -157,15 +162,18 @@ async function capture(theme, [name, view, action]) {
     await tab.send("Emulation.setUserAgentOverride", { userAgent: osName === "mac" ? "Mozilla/5.0 (Macintosh) Chrome/140" : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140", platform: osName === "mac" ? "MacIntel" : "Win32" });
     await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: `
       window.__OS = ${JSON.stringify(osName === "mac" ? "macos" : "windows")};
+      ${manual ? "localStorage.clear();" : ""}
       localStorage.setItem("dp.theme", ${JSON.stringify(theme)});
-      localStorage.setItem("dp.activeSpaceId", "sp-team");
+      localStorage.setItem("dp.activeSpaceId", ${JSON.stringify(scene.space ?? "sp-team")});
+      for (const [k, v] of Object.entries(${JSON.stringify(scene.ls ?? {})})) localStorage.setItem(k, v);
+      window.__OV = ${JSON.stringify(manual ? { cmd: { ...manual.cmd, ...scene.cmd }, hub: { ...manual.hub, ...scene.hub } } : {})};
       { const Real = Date, now = ${FIXED_NOW}; window.Date = class extends Real { constructor(...a) { a.length ? super(...a) : super(now); } static now() { return now; } }; }` });
     await tab.send("Page.navigate", { url: base });
     for (let i = 0; i < 100 && !(await tab.eval("!!window.__go && !!document.querySelector('.side')").catch(() => false)); i++) await sleep(100);
     await sleep(400);
     await tab.eval(`window.__go(${JSON.stringify(view)})`);
     await sleep(900);
-    if (action) { await tab.eval(action); await sleep(600); }
+    for (const step of [action ?? []].flat()) { await tab.eval(step); await sleep(600); }
     const m = await tab.eval(MEASURE);
     const shot = await tab.send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(outDir, `${name}-${theme}.png`), Buffer.from(shot.data, "base64"));
@@ -187,9 +195,9 @@ async function capture(theme, [name, view, action]) {
 
 try {
   await fetch(base);
-  const jobs = ["light", "dark"].flatMap((theme) => VIEWS.map((v) => [theme, v]));
+  const jobs = (manual ? ["light"] : ["light", "dark"]).flatMap((theme) => VIEWS.map((v) => [theme, v]));
   await capture(...jobs.shift()); // 首个界面先跑，预热依赖预构建
-  await Promise.all([0, 1, 2, 3].map(async () => { while (jobs.length) await capture(...jobs.shift()); }));
+  await Promise.all((manual ? [0] : [0, 1, 2, 3]).map(async () => { while (jobs.length) await capture(...jobs.shift()); }));
 } finally {
   const gone = new Promise((ok) => chrome.once("exit", ok));
   chrome.kill();

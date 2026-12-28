@@ -671,7 +671,7 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 1. `pnpm --dir apps/desktop test` 全绿（其中 `tests/palette_contrast.test.ts` 全矩阵 0 失败、`tests/nav_lights.test.tsx` 导航灯与菜单选中态断言全绿）。
 2. `pnpm --dir apps/desktop build` 零警告零报错。
 3. 静态扫描门禁：`apps/desktop/src/`（排除 `assets/`、`brand/`、`palette.css`、二维码静区与主题预览缩略图常量）无新增 `#hex` / `rgba()` 硬编码，无未定义 `var(--*)` 引用；字号、字重、圆角、间距、动效时长不得绕开 §4 令牌（`tests/design_system_gate.test.ts`）。
-4. `pnpm --dir apps/desktop test:visual`：渲染 18 个界面的双主题截图，出现兜底页、横向溢出、非整数字号或同屏超过 6 种字号即失败（需本机 Chrome）。
+4. `pnpm --dir apps/desktop test:visual`：渲染 18 个界面的双主题截图，出现兜底页、横向溢出、非整数字号或同屏超过 6 种字号即失败（需本机 Chrome）。加 `--set manual --size 1440x900 --dpr 1.25` 改拍新手手册与 README 配图。
 
 ### 7.2 深浅双主题 × 跨平台 10 项人眼走查
 在 **浅色** 与 **深色** 两种模式下（含 Windows `100%` / `125%` 缩放与 macOS Retina），逐项核对：
