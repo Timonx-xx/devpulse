@@ -315,6 +315,17 @@ export function TaskPage({ taskId }: { taskId: string }) {
     window.requestAnimationFrame(() => window.requestAnimationFrame(locate));
   };
 
+  const taskTerminal = !!detail && (!!detail.task.archived_at || detail.task.status === "stopped" || detail.task.status === "done");
+  const isLastTurnLive =
+    !taskTerminal &&
+    !!lastTurnForState &&
+    (lastTurnForState.status === "running" || lastTurnForState.status === "waiting_input" || lastTurnForState.status === "queued");
+  const dockedChecklist = useMemo(
+    () => (foreignNow ? null : resolveDockedChecklist(detail, live, isLastTurnLive)),
+    [foreignNow, detail, live, isLastTurnLive],
+  );
+
+  // 所有 hooks 必须在此行之前调用：详情异步到达前后 hooks 数量须一致，否则 React 抛 310 号错误导致整页崩溃。
   if (!detail || !session) return <div className="page"><Toolbar /><div className="center"><Loading /></div></div>;
   const task = detail.task;
   const lastTurn = detail.turns[detail.turns.length - 1];
@@ -377,15 +388,6 @@ export function TaskPage({ taskId }: { taskId: string }) {
   };
 
   const foreign = deviceId !== null && session.exec_device !== deviceId;
-  const taskTerminal = !!task.archived_at || task.status === "stopped" || task.status === "done";
-  const isLastTurnLive =
-    !taskTerminal &&
-    !!lastTurn &&
-    (lastTurn.status === "running" || lastTurn.status === "waiting_input" || lastTurn.status === "queued");
-  const dockedChecklist = useMemo(
-    () => (foreign ? null : resolveDockedChecklist(detail, live, isLastTurnLive)),
-    [foreign, detail, live, isLastTurnLive],
-  );
   const handleForceStop = async () => {
     if (stopping) return;
     setStopReqBusy(true);
