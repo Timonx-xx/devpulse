@@ -19,10 +19,8 @@ const INTERVALS = [
 ];
 
 /**
- * 设置页独立入口「飞书绑定」：
- * - 按当前空间自动分开显示个人版或团队版，互不混杂；
- * - 默认只露出扫码创建并绑定 + 启用开关 + 状态；
- * - App ID / App Secret / OAuth / 回调地址 / 令牌等高级项统一折叠隐藏。
+ * 设置页「飞书」：按当前空间分开显示个人版或团队版。
+ * 个人空间顶部给团队成员一个明确出口，避免误建私人机器人；密钥、浏览器授权等统一折叠。
  */
 export function FeishuSection() {
   const activeTeam = useStore(activeTeamOf);
@@ -32,10 +30,10 @@ export function FeishuSection() {
         <div className="inline-advice">
           <Icon name="team" />
           <span className="banner-t">
-            团队空间「<b>{activeTeam.name}</b>」，切换到个人空间可管理个人飞书账号。
+            团队空间「<b>{activeTeam.name}</b>」，切换到个人空间可设置自己的机器人。
           </span>
         </div>
-        <TeamFeishuSection spaceId={activeTeam.space_id} />
+        <TeamFeishuSection key={activeTeam.space_id} spaceId={activeTeam.space_id} />
       </>
     );
   }
@@ -45,8 +43,11 @@ export function FeishuSection() {
       <div className="inline-advice">
         <Icon name="device" />
         <span className="banner-t">
-          <b>个人空间</b>，切换到团队空间可管理团队飞书账号。
+          这里设置只归你自己用的飞书机器人。团队共用的机器人由管理员创建，成员不用自己建。
         </span>
+        <button className="btn small" onClick={() => actions.go({ kind: "team", connect: true })}>
+          我是团队成员，去连接团队 →
+        </button>
       </div>
       <FeishuBotSection />
       <PersonalFeishuAdvanced />
@@ -54,7 +55,7 @@ export function FeishuSection() {
   );
 }
 
-/** 个人版高级项（默认折叠）：文档只读 OAuth 身份绑定、手动 App ID / Secret 与回调端口。 */
+/** 个人版高级项（默认折叠）：文档只读浏览器授权、手动 App ID / Secret 与回调端口。 */
 function PersonalFeishuAdvanced() {
   const [open, setOpen] = useState(false);
   const [cfg, setCfg] = useState<FeishuConfigView | null>(null);
@@ -82,7 +83,7 @@ function PersonalFeishuAdvanced() {
     const un = listen<{ ok: boolean; identity?: { name: string }; error?: string }>("dp-feishu-oauth", (ev) => {
       setOauthFlow(null);
       if (ev.payload.ok) {
-        toast("飞书身份绑定成功", ev.payload.identity?.name ?? "", "success");
+        toast("飞书授权成功", ev.payload.identity?.name ?? "", "success");
       } else {
         toast("飞书授权未完成", ev.payload.error ?? "", "error");
       }
@@ -141,7 +142,7 @@ function PersonalFeishuAdvanced() {
       await openUrl(flow.authorize_url).catch(() => {});
       toast("已在浏览器打开飞书授权页", "授权后自动返回 DevPulse", "info");
     } catch (e) {
-      toastError(e, "发起 OAuth 授权失败");
+      toastError(e, "打开飞书授权失败");
     } finally {
       setBusy(false);
     }
@@ -154,21 +155,21 @@ function PersonalFeishuAdvanced() {
       const id = await api.feishuOAuthComplete(manualCode);
       setManualCode("");
       setOauthFlow(null);
-      toast("飞书身份绑定成功", id.name, "success");
+      toast("飞书授权成功", id.name, "success");
       await load();
     } catch (e) {
-      toastError(e, "换取令牌失败");
+      toastError(e, "提交授权码失败");
     } finally {
       setBusy(false);
     }
   };
 
   const unbind = async () => {
-    if (!(await confirmDialog("解除飞书 OAuth 授权", <p>将清除本机加密保存的 OAuth 令牌。</p>, { danger: true, okText: "解除绑定" }))) return;
+    if (!(await confirmDialog("解除飞书文档授权", <p>将清除本机加密保存的授权信息。</p>, { danger: true, okText: "解除绑定" }))) return;
     setBusy(true);
     try {
       await api.feishuOAuthUnbind();
-      toast("已解除飞书 OAuth 授权", undefined, "info");
+      toast("已解除飞书文档授权", undefined, "info");
       await load();
     } catch (e) {
       toastError(e);
@@ -181,15 +182,15 @@ function PersonalFeishuAdvanced() {
   const redirectPreview = `http://127.0.0.1:${Number(oauthPort) || cfg.oauth_port}/feishu/oauth/callback`;
 
   return (
-    <Group title="高级设置 · 文档应用与授权">
+    <Group title="读取飞书表格与文档">
       <Row
-        label="手动凭证与 OAuth 授权"
+        label="高级设置"
         desc={
           cfg.identity
-            ? `已授权个人文档身份：${cfg.identity.name}（${cfg.app_id || "未填 App ID"}）`
+            ? `已用你的飞书身份授权：${cfg.identity.name}`
             : cfg.app_id
-              ? `已配置 App ID：${cfg.app_id}，默认折叠`
-              : "如需单独设置文档应用，请填写应用凭据和回调地址"
+              ? "已设置读取文档用的飞书应用"
+              : "需要在本机同步飞书表格或文档时，在这里设置"
         }
       >
         <button className="btn small" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
@@ -341,7 +342,7 @@ export function FeishuDocsSettings() {
   return (
     <Group
       title="个人飞书文档同步"
-      note="在这里设置同步频率，账号授权请前往「飞书绑定」。"
+      note="在这里设置同步频率，机器人与账号绑定请前往「设置 → 飞书」。"
     >
       <Row label="文档与多维表绑定" desc="为本机项目添加多维表格、云文档或知识库">
         <button className="btn small primary" onClick={() => actions.go({ kind: "feishu" })}>

@@ -3,7 +3,6 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
-  type BotConnectionState,
   type BotStatusSnapshot,
   type FeishuBotConfigView,
   type FeishuBrand,
@@ -15,19 +14,20 @@ import { Group, Row } from "../components/Form";
 import { FeishuBindGuide } from "../components/FeishuBindGuide";
 import { FeishuPipeline } from "../components/FeishuPipeline";
 import { Icon } from "../components/Icon";
+import { RawReason } from "../components/RawReason";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
+import {
+  BOT_STATE_META,
+  FEISHU_CONNECTING_TEXT,
+  FEISHU_SLOW_TEXT,
+  botProblemText,
+  botRawReasons,
+  humanizeFeishuText,
+  isBotConnecting,
+  useSlowConnect,
+} from "../feishuText";
 import { groupProjects, projectOptions } from "../projects";
-
-const STATE_LABEL: Record<BotConnectionState, { text: string; dot: string }> = {
-  connected: { text: "已连接", dot: "dot-ok" },
-  connecting: { text: "正在连接…", dot: "dot-warn" },
-  reconnecting: { text: "断线重连中…", dot: "dot-warn" },
-  not_ready: { text: "待应用发布或开启长连接", dot: "dot-warn" },
-  unauthorized: { text: "凭据无效，已停止重试", dot: "dot-bad" },
-  failed: { text: "连接失败，等待重试", dot: "dot-bad" },
-  disconnected: { text: "未启动", dot: "dot-n" },
-};
 
 const BRAND_OPTIONS = [
   { value: "feishu", label: "飞书（国内版）" },
@@ -39,7 +39,7 @@ function botProjectOptions(projects: ProjectView[], saved: string) {
   return projectOptions(groupProjects(projects).map((g) => ({ ...g, id: g.members.find((m) => m.id === saved)?.id ?? g.id })));
 }
 
-/** 设置页：个人版飞书派活（扫码一步创建自建应用 + 本机 WebSocket 长连接收事件 + 卡片回复）。 */
+/** 设置页：个人飞书机器人。未绑定时只露出扫码创建；绑定后收起创建框，展示机器人卡与接入进度。 */
 export function FeishuBotSection() {
   const [cfg, setCfg] = useState<FeishuBotConfigView | null>(null);
   const [projects, setProjects] = useState<ProjectView[]>([]);
@@ -54,7 +54,9 @@ export function FeishuBotSection() {
   const [qrStatusText, setQrStatusText] = useState("");
   const [justBound, setJustBound] = useState(false);
   const [showManual, setShowManual] = useState(false);
+  const [replacing, setReplacing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const slowConnect = useSlowConnect(cfg?.status.state);
   const pollTimer = useRef<number | null>(null);
 
   const clearPoll = () => {
@@ -90,19 +92,30 @@ export function FeishuBotSection() {
     };
   }, []);
 
+  // 口令发给机器人后自动刷新，无需手动点
+  const waitingPair = Boolean(cfg?.pairing && !cfg.owner_open_id);
+  useEffect(() => {
+    if (!waitingPair) return;
+    const timer = window.setInterval(() => {
+      api.feishuBotConfig().then(setCfg).catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [waitingPair]);
+
   const schedulePoll = (sessionId: string, secs: number) => {
     clearPoll();
     pollTimer.current = window.setTimeout(async () => {
       try {
         const res = await api.feishuBotQrPoll(sessionId);
         if (res.status === "pending") {
-          setQrStatusText("等待手机飞书扫码确认创建应用…");
+          setQrStatusText("等待手机飞书扫码确认…");
           schedulePoll(sessionId, res.interval_secs ?? 5);
         } else if (res.status === "completed") {
           setQr(null);
           setQrStatusText("");
           setJustBound(true);
-          toast("扫码建应用成功", res.message ?? "已连接飞书", "success");
+          setReplacing(false);
+          toast("机器人创建成功", "正在接通飞书，接通后单聊即可使用", "success");
           if (res.config) {
             setCfg(res.config);
             setEnabled(res.config.enabled);
@@ -114,7 +127,7 @@ export function FeishuBotSection() {
         } else {
           setQr(null);
           setQrStatusText("");
-          toast("扫码创建未完成", res.message ?? res.status, res.status === "denied" ? "info" : "warn");
+          toast("扫码未完成", humanizeFeishuText(res.message ?? res.status), res.status === "denied" ? "info" : "warn");
         }
       } catch (e) {
         setQr(null);
@@ -129,10 +142,10 @@ export function FeishuBotSection() {
     try {
       const reg = await api.feishuBotQrBegin({ brand, name: qrAppName });
       setQr(reg);
-      setQrStatusText("用手机飞书扫码创建应用并授权连接");
+      setQrStatusText("请用手机飞书扫码");
       schedulePoll(reg.session_id, reg.interval_secs);
     } catch (e) {
-      toastError(e, "获取扫码建应用二维码失败");
+      toastError(e, "获取二维码失败");
     } finally {
       setBusy(false);
     }
@@ -164,7 +177,7 @@ export function FeishuBotSection() {
       setAppId(next.app_id);
       setAppSecret("");
       if (opts?.clearSecret) setJustBound(false);
-      toast("飞书绑定设置已保存", next.enabled ? "已启用连接" : "已关闭连接", "success");
+      toast("飞书设置已保存", next.enabled ? "已开启接收飞书消息" : "已停止接收飞书消息", "success");
     } catch (e) {
       toastError(e, "保存飞书配置失败");
     } finally {
@@ -177,9 +190,9 @@ export function FeishuBotSection() {
     try {
       const p = await api.feishuBotPairingCode();
       setCfg((prev) => (prev ? { ...prev, pairing: p } : prev));
-      toast("已生成 6 位认领码", `请在飞书单聊机器人发送：${p.command_hint}`, "success");
+      toast("绑定口令已生成", `在飞书私聊机器人发送：${p.command_hint}`, "success");
     } catch (e) {
-      toastError(e, "生成认领码失败");
+      toastError(e, "获取绑定口令失败");
     } finally {
       setBusy(false);
     }
@@ -187,8 +200,8 @@ export function FeishuBotSection() {
 
   const unbindOwner = async () => {
     const ok = await confirmDialog(
-      "解除机器人绑定",
-      <p>解绑后机器人将停止接收任务，重新扫码或使用认领码即可恢复。</p>,
+      "解除我的飞书绑定",
+      <p>解绑后机器人将停止接收任务，重新发一次绑定口令即可恢复。</p>,
       { okText: "解除绑定", danger: true },
     );
     if (!ok) return;
@@ -209,7 +222,7 @@ export function FeishuBotSection() {
     try {
       const st = await api.feishuBotReconnect();
       setCfg((prev) => (prev ? { ...prev, status: st } : prev));
-      toast("已触发重连", "正在重新连接飞书", "info");
+      toast(FEISHU_CONNECTING_TEXT, undefined, "info");
     } catch (e) {
       toastError(e);
     } finally {
@@ -227,134 +240,186 @@ export function FeishuBotSection() {
   };
 
   if (!cfg) return null;
-  const stMeta = STATE_LABEL[cfg.status.state] ?? STATE_LABEL.disconnected;
+  const stMeta = BOT_STATE_META[cfg.status.state] ?? BOT_STATE_META.disconnected;
+  const bound = Boolean(cfg.app_id && cfg.has_app_secret);
+  // 「等待发布」由下方带直达按钮的提示卡说明，这里不重复
+  const problem = cfg.status.state === "not_ready" ? null : botProblemText(cfg.status);
+  const connecting = isBotConnecting(cfg.status.state);
+  const botName = cfg.status.bot_name?.trim() || "个人机器人";
   const projectOptions = [
     { value: "", label: "使用首个本机项目，无项目时开启临时会话" },
     ...botProjectOptions(projects, defaultProjectId),
   ];
 
   return (
-    <Group
-      title="个人版飞书绑定"
-      note="用手机飞书扫码创建应用并绑定你的账号。"
-    >
-      <Row
-        label="连接状态"
-        desc={
-          cfg.status.reason
-            ? cfg.status.reason
-            : cfg.status.bot_name
-              ? `机器人：${cfg.status.bot_name}${cfg.owner_name ? ` · 已绑定：${cfg.owner_name}` : ""}`
-              : cfg.owner_name
-                ? `已绑定：${cfg.owner_name}`
-                : "创建应用后开启连接"
-        }
-      >
-        <span className={"dot " + stMeta.dot} />
-        <span>{stMeta.text}</span>
-        {cfg.enabled && cfg.app_id && cfg.has_app_secret && (
-          <button className="btn small" disabled={busy} onClick={reconnect}>
-            <Icon name="refresh" size={13} />重连
-          </button>
-        )}
-      </Row>
+    <Group title="个人飞书机器人" note="任务只在你这台电脑上运行。">
+      {bound && (
+        <div data-testid="personal-feishu-bound-card">
+          <Row
+            stack={Boolean(problem)}
+            label={botName}
+            desc={cfg.status.state === "disconnected" ? "打开下方开关后即可接收飞书消息" : undefined}
+          >
+            <div className="feishu-ws-status-line">
+              <span className={"dot " + stMeta.dot} />
+              <span>{connecting && slowConnect ? FEISHU_SLOW_TEXT : stMeta.text}</span>
+              {cfg.enabled && (
+                <button className="btn small" disabled={busy || connecting} onClick={reconnect}>
+                  <Icon name="refresh" size={13} />重连
+                </button>
+              )}
+              {!replacing && (
+                <button className="btn small" disabled={busy} onClick={() => setReplacing(true)}>
+                  重新扫码更换
+                </button>
+              )}
+            </div>
+            {problem && (
+              <div className="feishu-ws-error-box" role="status">
+                <div className="feishu-ws-error-head">
+                  <b>{problem}</b>
+                </div>
+                <RawReason lines={botRawReasons(cfg.status)} />
+              </div>
+            )}
+          </Row>
 
-      <label className="fr">
-        <div className="fr-t">
-          启用个人飞书机器人
-          <small>单聊机器人或在群里 @它，即可在本机启动任务</small>
-        </div>
-        <input
-          type="checkbox"
-          className="switch"
-          disabled={busy}
-          checked={enabled}
-          onChange={(e) => {
-            const v = e.target.checked;
-            setEnabled(v);
-            save({ enabledOverride: v });
-          }}
-        />
-      </label>
+          <Row
+            label="我的飞书"
+            desc={cfg.owner_open_id ? "只有你能让机器人执行敏感操作" : "把绑定口令私聊发给机器人，1 秒自动认出你"}
+          >
+            {cfg.owner_open_id ? (
+              <>
+                <span className="dot dot-ok" />
+                <b>{cfg.owner_name || "已绑定"}</b>
+                <button className="link danger" disabled={busy} onClick={unbindOwner}>解绑</button>
+              </>
+            ) : (
+              <button className="btn small primary" disabled={busy} onClick={genPairing}>
+                获取绑定口令
+              </button>
+            )}
+          </Row>
 
-      <Row
-        stack
-        label="扫码创建并绑定"
-        desc="扫码账号将成为机器人的唯一所有者"
-      >
-        <div className="feishu-secret-row">
-          <input
-            className="input"
-            aria-label="扫码创建的应用名称"
-            value={qrAppName}
-            onChange={(e) => setQrAppName(e.target.value)}
-            placeholder="DevPulse 个人助手"
-            disabled={!!qr}
-          />
-          <Select
-            label="飞书平台"
-            value={brand}
-            onChange={(v) => setBrand(v as FeishuBrand)}
-            options={BRAND_OPTIONS}
-          />
-          {!qr ? (
-            <button className="btn small primary" disabled={busy} onClick={beginQr}>
-              扫码创建并绑定
-            </button>
-          ) : (
-            <button className="btn small" onClick={cancelQr}>取消扫码</button>
+          {cfg.pairing && !cfg.owner_open_id && (
+            <Row label="绑定口令" desc="私聊发给机器人，1 小时内有效，输错 5 次需重新获取">
+              <code className="feishu-uri">{cfg.pairing.command_hint}</code>
+              <button className="btn small" onClick={() => copy(cfg.pairing!.command_hint, "去飞书私聊机器人发送即可")}>
+                <Icon name="copy" size={13} />复制口令
+              </button>
+            </Row>
           )}
-        </div>
 
-        {qr && (
-          <div className="feishu-qr-box">
-            <div
-              className="feishu-qr-svg"
-              aria-label="飞书扫码创建应用二维码"
-              dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
+          <label className="fr">
+            <div className="fr-t">
+              接收飞书消息派活
+              <small>DevPulse 运行时，在飞书给机器人发消息即可启动本机任务</small>
+            </div>
+            <input
+              type="checkbox"
+              className="switch"
+              disabled={busy}
+              checked={enabled}
+              onChange={(e) => {
+                const v = e.target.checked;
+                setEnabled(v);
+                save({ enabledOverride: v });
+              }}
             />
-            <div className="feishu-qr-meta">
-              <b>{qrStatusText || "等待扫码…"}</b>
-              <p className="muted small">
-                默认仅创建者可用，请在飞书开放平台调整可用范围并发布版本。
-              </p>
-              <div className="feishu-secret-row">
-                <button className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
-                  <Icon name="external" size={13} />浏览器打开
-                </button>
-                <button className="btn small" onClick={() => copy(qr.qr_url, "扫码注册链接")}>
-                  <Icon name="copy" size={13} />复制链接
-                </button>
+          </label>
+        </div>
+      )}
+
+      {(!bound || replacing) && (
+        <Row
+          stack
+          label={bound ? "扫码创建新机器人并替换" : "扫码创建机器人"}
+          desc={bound ? "扫码完成后原机器人将停止工作" : "用手机飞书扫一下，生成只听你指挥的专属机器人"}
+        >
+          <div className="feishu-secret-row">
+            <input
+              className="input"
+              aria-label="机器人名称"
+              value={qrAppName}
+              onChange={(e) => setQrAppName(e.target.value)}
+              placeholder="DevPulse 个人助手"
+              disabled={!!qr}
+            />
+            <Select
+              label="飞书平台"
+              value={brand}
+              onChange={(v) => setBrand(v as FeishuBrand)}
+              options={BRAND_OPTIONS}
+            />
+            {!qr ? (
+              <button className="btn small primary" disabled={busy} onClick={beginQr}>
+                {bound ? "扫码创建并替换" : "扫码创建并绑定"}
+              </button>
+            ) : (
+              <button className="btn small" onClick={cancelQr}>取消扫码</button>
+            )}
+            {bound && !qr && (
+              <button className="btn small" onClick={() => {
+                setReplacing(false);
+                setBrand(cfg.brand);
+              }}>取消更换</button>
+            )}
+          </div>
+
+          {qr && (
+            <div className="feishu-qr-box">
+              <div
+                className="feishu-qr-svg"
+                aria-label="飞书扫码二维码"
+                dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
+              />
+              <div className="feishu-qr-meta">
+                <b>{qrStatusText || "等待扫码…"}</b>
+                <p className="muted small">
+                  扫码的人会自动绑定为机器人的主人，接通后单聊即可使用。
+                </p>
+                <div className="feishu-secret-row">
+                  <button className="btn small" onClick={() => openUrl(qr.qr_url).catch(() => {})}>
+                    <Icon name="external" size={13} />浏览器打开
+                  </button>
+                  <button className="btn small" onClick={() => copy(qr.qr_url, "扫码链接")}>
+                    <Icon name="copy" size={13} />复制链接
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        )}
-      </Row>
+          )}
+        </Row>
+      )}
 
-      <FeishuPipeline
-        scope="personal"
-        brand={cfg.brand}
-        bound={Boolean(cfg.app_id && cfg.has_app_secret)}
-        canVerify={Boolean(cfg.owner_open_id)}
-        verifyBlockReason="请先完成扫码绑定或在高级设置中用 6 位认领码绑定个人账号后，再发送验证消息测试。"
-        status={cfg.status}
-        scopesImportJson={cfg.manual_guide.scopes_import_json}
-        onReconnect={reconnect}
-        onCopy={copy}
-      />
+      {bound && (
+        <FeishuPipeline
+          key={cfg.app_id}
+          scope="personal"
+          brand={cfg.brand}
+          bound
+          canVerify={Boolean(cfg.owner_open_id)}
+          verifyBlockReason="先在上方用绑定口令绑定你的飞书，再发测试卡片。"
+          status={cfg.status}
+          scopesImportJson={cfg.manual_guide.scopes_import_json}
+          onReconnect={reconnect}
+          onCopy={copy}
+        />
+      )}
 
       <FeishuBindGuide
         scope="personal"
         brand={cfg.brand}
         appId={cfg.app_id}
-        botName={cfg.status.bot_name || qrAppName}
-        bound={Boolean(cfg.app_id && cfg.has_app_secret)}
+        botName={cfg.status.bot_name}
+        bound={bound}
         justBound={justBound}
+        chatReady={cfg.status.state === "connected" && Boolean(cfg.owner_open_id)}
         status={cfg.status}
         onCopy={copy}
       />
 
-      <Row label="高级设置" desc="手动配置凭据、认领码和默认项目">
+      <Row label="高级设置" desc="默认项目、群成员权限与手动填写密钥">
         <button className="btn small" aria-expanded={showManual} onClick={() => setShowManual(!showManual)}>
           {showManual ? "收起高级设置" : "展开高级设置"}
         </button>
@@ -370,36 +435,6 @@ export function FeishuBotSection() {
               options={projectOptions}
             />
           </Row>
-
-          <Row
-            label="绑定账号"
-            desc={
-              cfg.owner_open_id
-                ? "仅绑定账号可审批敏感操作"
-                : "请在机器人单聊中发送 pair <认领码>"
-            }
-          >
-            {cfg.owner_open_id ? (
-              <>
-                <span className="dot dot-ok" />
-                <b>{cfg.owner_name || cfg.owner_open_id}</b>
-                <button className="link danger" disabled={busy} onClick={unbindOwner}>解绑</button>
-              </>
-            ) : (
-              <button className="btn small" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={genPairing}>
-                生成 6 位认领码
-              </button>
-            )}
-          </Row>
-
-          {cfg.pairing && !cfg.owner_open_id && (
-            <Row label="待认领口令" desc="请单聊发送，1 小时内有效，输错 5 次将锁定">
-              <code className="feishu-uri">{cfg.pairing.command_hint}</code>
-              <button className="btn small" onClick={() => copy(cfg.pairing!.command_hint, "认领口令")}>
-                <Icon name="copy" size={13} />复制
-              </button>
-            </Row>
-          )}
 
           <label className="fr">
             <div className="fr-t">
