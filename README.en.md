@@ -33,21 +33,21 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/overview-notifications.webp" alt="Overview, notification center, and sidebar status lights" />
+      <img src="docs/assets/overview-notifications.png" alt="Overview, notification center, and sidebar status lights" />
       <br /><sub><strong>Overview &amp; Notification Center</strong>: time-grouped notifications with agent avatars and <code>+/-</code> diff counts alongside Git delivery indicators.</sub>
     </td>
     <td width="50%">
-      <img src="docs/assets/task-analysis.webp" alt="Task detail view with read-only analysis" />
+      <img src="docs/assets/task-analysis.png" alt="Task detail view with read-only analysis" />
       <br /><sub><strong>Read-Only Analysis First</strong>: isolated worktree execution with clear root-cause findings, execution plan, and ticket origin.</sub>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/assets/capsules-pool.webp" alt="Collaboration capsule detail with release-to-pool and restore" />
+      <img src="docs/assets/capsules-pool.png" alt="Collaboration capsule detail with release-to-pool and restore" />
       <br /><sub><strong>Handoff Capsules &amp; Pool</strong>: claim, restore an isolated workspace, release back to the pool, cancel, or archive to the knowledge base.</sub>
     </td>
     <td width="50%">
-      <img src="docs/assets/requirement-drift.webp" alt="Requirement drift detection report" />
+      <img src="docs/assets/requirement-drift.png" alt="Requirement drift detection report" />
       <br /><sub><strong>Requirement Drift Detection</strong>: deterministic path/hash checks plus read-only AI diff auditing against each acceptance criterion.</sub>
     </td>
   </tr>

@@ -33,21 +33,21 @@
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/overview-notifications.webp" alt="工作台概览、通知中心与侧栏状态灯" />
+      <img src="docs/assets/overview-notifications.png" alt="工作台概览、通知中心与侧栏状态灯" />
       <br /><sub><strong>工作台概览与通知中心</strong>：顶栏铃铛按时间分组展示 Agent 头像与 <code>+/-</code> 代码行数，侧栏呈现状态灯与 Git 交付标。</sub>
     </td>
     <td width="50%">
-      <img src="docs/assets/task-analysis.webp" alt="任务详情页与只读分析结论" />
+      <img src="docs/assets/task-analysis.png" alt="任务详情页与只读分析结论" />
       <br /><sub><strong>先只读分析，再动手改</strong>：任务在独立副本运行，清晰展示根因分析、修复方案、飞书来源与执行环境。</sub>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/assets/capsules-pool.webp" alt="协作胶囊详情、释放回待认领池与恢复任务" />
+      <img src="docs/assets/capsules-pool.png" alt="协作胶囊详情、释放回待认领池与恢复任务" />
       <br /><sub><strong>协作胶囊接力与闭环</strong>：统一流转提单、认领、恢复隔离工作区、释放回待认领池、取消与沉淀知识词条。</sub>
     </td>
     <td width="50%">
-      <img src="docs/assets/requirement-drift.webp" alt="需求偏离检测报告" />
+      <img src="docs/assets/requirement-drift.png" alt="需求偏离检测报告" />
       <br /><sub><strong>需求偏离检测</strong>：提交/合并前自动做确定性路径与基线哈希检查 + AI 只读 Diff 审计，逐条给出代码证据。</sub>
     </td>
   </tr>
