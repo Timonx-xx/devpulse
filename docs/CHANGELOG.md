@@ -1,5 +1,16 @@
 # 变更记录
 
+## devpulse：统一 Hub 飞书回复与全仓「绑定口令」文案（v0.2.117）（Hub 同步：需同步升级 Hub，升级顺序不限，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（需同步升级 Hub · 升级顺序不限 · Schema 仍为 v9 · 无需改库迁移）**：本次修改了 `devpulse-hub` 飞书机器人交互卡片与生成口令接口返回文案，团队部署**需同步升级 Hub** 后飞书群/单聊回复卡片才会统一显示「绑定口令」；不涉及数据库 Schema 变更或协议破坏，Hub 与桌面端升级顺序不限（桌面端 `feishuText.ts` 保留旧词兜底映射以兼容未升级 Hub）。
+- **1. Hub 飞书机器人与接口文案统一（`devpulse-hub`）**：
+  - `crates/devpulse-hub/src/feishu_bot.rs` 中 `/help` 指南、未绑定提示、验证消息前校验、群聊发口令拦截卡、尝试次数过多卡、口令无效/过期卡与提交期失效报错全部由「绑定码」统一改为「绑定口令」，并将旧菜单指引「设置 → 飞书绑定」同步更新为「设置 → 飞书」。
+  - `crates/devpulse-hub/src/feishu.rs` 口令生成失败提示同步改为「绑定口令」；新增回归断言覆盖群聊拦截与无效口令卡片，确保不再回退出现「绑定码」或「飞书绑定」。
+- **2. 全仓「绑定码 / 认领码」残留清理（`devpulse-runner` / `devpulse-core` / `apps/desktop/src-tauri` / `docs`）**：
+  - `crates/devpulse-runner/src/feishu/bot.rs` 个人版飞书机器人未绑定引导、口令校验（未生成/过期/锁定/错误）与发送测试卡报错全部由「认领码」「设置 → 飞书派活」统一改为「绑定口令」「设置 → 飞书」。
+  - `apps/desktop/src-tauri/src/hub.rs` 20029 报错兜底与 `crates/devpulse-core/src/migration.rs` 不迁移项清单，以及 `docs/hub-deploy.md`、`docs/feishu-docs.md`、`docs/plan-feishu-intake-routing.md` 同步统一为「绑定口令」。
+  - 前端 `apps/desktop/src/feishuText.ts` 的旧词兜底映射与零黑话门禁单测保持不动，确保存量旧版 Hub 与未来回归均受保护。
+
 ## devpulse：独立工作区绑定预检、建任务兜底自动降级与分支保护提示（v0.2.116）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端与本机引擎升级）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次改动仅涉及本机 SQLite `project_checkouts`（追加纯本机迁移 0018，不进入 `change_log`、不跨设备同步）、`devpulse-runner` 预检降级引擎与桌面端界面，不涉及 `devpulse-hub` 接口或数据结构；旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
