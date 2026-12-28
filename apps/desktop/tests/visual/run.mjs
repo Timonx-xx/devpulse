@@ -52,6 +52,7 @@ const VIEWS = (manual?.views ?? [
   ["capsules", { kind: "capsules" }],
   ["capsule-detail", { kind: "capsules" }, "document.querySelector('.capsule-card')?.click()"],
   ["capsule-new", { kind: "capsules" }, text("提单或发送胶囊")],
+  ["capsule-new-bottom", { kind: "capsules" }, [text("提单或发送胶囊"), "document.querySelector('[data-testid=\"capsule-create-layer3\"]')?.scrollIntoView({ block: 'start' })"]],
   ["feishu", { kind: "feishu" }],
   ["team", { kind: "team" }],
   ["team-contacts", { kind: "team" }, text("通讯录")],
@@ -61,11 +62,12 @@ const VIEWS = (manual?.views ?? [
   ["settings-prompt", pane("prompt")],
   ["search", { kind: "overview" }, key("k")],
   ["shortcuts", { kind: "overview" }, key("/")],
+  ["menu-open", { kind: "overview" }, "document.querySelector('.space-sw')?.click()"],
 ]).filter(([name]) => !only.length || only.includes(name));
 
 /** 统计当前界面实际渲染出的字号、标准控件高度。 */
 const MEASURE = `(() => {
-  const root = document.querySelector(".dialog, .sp") || document.querySelector(".content");
+  const root = document.querySelector(".dialog, .sp, .menu") || document.querySelector(".content");
   const fonts = {}, heights = {}, stdHeights = {};
   for (const el of root.querySelectorAll("*")) {
     const r = el.getBoundingClientRect();
