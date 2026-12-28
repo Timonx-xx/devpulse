@@ -927,8 +927,8 @@ pre {
             </tr>
             <tr>
               <td>独立副本（隔离工作区 / worktree）</td>
-              <td>Git 帮你临时拉出来的一份独立代码目录和新分支。</td>
-              <td>同时处理 3 个任务也不会把你当前手头写到一半的代码改乱。</td>
+              <td>Git 帮你临时拉出来的一份独立代码目录和新分支；绑定目录与建任务前会自动预检是否可用。</td>
+              <td>同时处理 3 个任务也不会把你当前手头写到一半的代码改乱；若遇锁文件、权限、磁盘或空仓限制，会自动降级为「直接改原项目目录」并明示原因与分支保护提示。</td>
             </tr>
             <tr>
               <td>只读分析（先看方案，再动手改）</td>
@@ -1119,7 +1119,7 @@ pre {
         <li>在输入框左下角确认本次要用的 Agent（如 <code>Codex</code>）和模型（如 <code>GPT-5.4</code>）；如果有报错截图或日志文档，可以点左侧 <span class="ui">+</span> 添加附件。</li>
         <li>点击右下角 <span class="ui">高级</span> 展开常用开关（日常保持默认就很安全）：
           <ul>
-            <li><strong>独立副本（推荐）</strong>：自动建一个隔离工作区和新分支，AI 改坏了也不影响你手头正在改的目录。如果是刚 <code>git init</code> 还没提交过的新空仓，可以临时改选「直接改项目目录」。</li>
+            <li><strong>独立副本（推荐）</strong>：自动建一个隔离工作区和新分支，AI 改坏了也不影响你手头正在改的目录。<strong>绑定目录时即会自动预检</strong> Git/worktree 支持、锁文件、路径权限与磁盘余量，建任务时再做兜底复检；若任一项暂不满足，会自动降级为「直接改原项目目录」继续执行（不会直接失败），并在页面明示当前模式、降级原因与<strong>分支保护提示</strong>，环境修复后点 <span class="ui">重新检测</span> 即可恢复独立副本。</li>
             <li><strong>先看方案，再动手改</strong>（只读分析）：让 AI 先读代码查清原因并给出方案，不改任何文件，你满意后再点按钮执行修改。</li>
             <li><strong>随便聊聊（不改项目）</strong>（临时会话）：临时问问题或写个小脚本，不改动代码仓库；聊完如果觉得有价值，还能一键转为独立任务。</li>
             <li><strong>关联需求</strong>：可选填验收标准或导入需求文档，提交前系统可协助核对改动是否偏离原需求。</li>
@@ -2398,7 +2398,7 @@ pre {
         <div class="faq-body">
           <ul>
             <li><strong>先看是不是在等你审批</strong>：看左侧栏任务旁是不是亮了<strong>琥珀橙点</strong>——如果默认权限是「严格监督」，AI 执行第一条命令前会停下来等你点「允许一次 / 本会话都允许」。</li>
-            <li><strong>刚 <code>git init</code> 的空仓库提示 <code>invalid reference: HEAD</code></strong>：还没有任何提交记录的空仓库无法切出独立副本（worktree）。点报错卡片里的 <span class="ui">改用「直接改项目目录」</span>，或者先在仓库里做一次初始提交（<code>git commit --allow-empty -m "chore: init"</code>）即可。</li>
+            <li><strong>仓库锁文件残留、权限/磁盘不足或空仓（<code>invalid reference: HEAD</code>）时怎么办？</strong>：绑定目录时 DevPulse 会立刻预检这 4 项条件并定好默认模式，建任务时还会再兜底复检；独立工作区不可用时会自动降级为 <span class="ui">直接改原项目目录</span> 继续执行（不再直接回合失败），同时明确提示降级原因并保留<strong>分支保护提示</strong>（严禁 AI 擅自切分支或 <code>git push</code>）。清理 <code>.git/index.lock</code> 等锁文件、补齐首次提交（<code>git commit --allow-empty -m "chore: init"</code>）或修复权限/磁盘空间后，点 <span class="ui">重新检测</span> 即可恢复独立副本。</li>
             <li><strong>Windows 提示 <code>Filename too long</code></strong>：在首装检查或「设置 → 环境自检」点击 <span class="ui">一键开启 core.longpaths</span>，或在终端运行 <code>git config --global core.longpaths true</code>。</li>
             <li><strong>AI 原地打转或网络代理异常</strong>：检查本机网络与代理；DevPulse 默认开启「无进展暂停」保护，暂停后可点任务页右上角查看原因，或直接点 <span class="ui">反馈与环境诊断</span> 复制脱敏报告发给团队协助排查。</li>
           </ul>
@@ -2513,7 +2513,7 @@ pre {
             <tr><td>任务描述输入框 + <span class="ui">+</span> 附件按钮</td><td>多行输入 + 文件选择</td><td>空</td><td>写清需求，支持拖拽/粘贴报错截图或文件，按 <code>⌘/Ctrl+Enter</code> 或点 <span class="ui">开始</span> 发送（模型不支持图片时红字拦截）</td><td>—</td></tr>
             <tr><td><span class="ui">AgentPicker</span> / <span class="ui">ModelPicker</span></td><td>下拉选择</td><td>上次所选 Agent / 默认模型</td><td>单次切换执行引擎、模型与推理强度，不影响全局默认设置</td><td>推理强度调高会增加耗时与 Token</td></tr>
             <tr><td><span class="ui">高级</span> 展开按钮</td><td>折叠开关</td><td><strong>默认收起</strong></td><td>展开执行方式、关联需求与项目参考资料账单（有规则冲突时亮橙点）</td><td>—</td></tr>
-            <tr><td>└ <span class="ui">工作方式</span>（<span class="ui">独立副本（推荐）</span> / <span class="ui">直接改当前目录</span>）</td><td>下拉选择</td><td><strong>独立副本</strong></td><td>隔离 worktree 新分支开发，互不干扰；仅在刚 <code>git init</code> 空仓或确需原地改文件时切「直接改当前目录」</td><td><strong>直接改当前目录</strong>会写入你手头正在改的文件夹，容易混在一起</td></tr>
+            <tr><td>└ <span class="ui">工作方式</span>（<span class="ui">独立副本（推荐）</span> / <span class="ui">直接改当前目录</span>）</td><td>下拉选择</td><td><strong>依绑定预检自动决定</strong>（可用时为独立副本，不可用时自动默认直接改原目录）</td><td>绑定目录即预检 Git/worktree 支持、锁文件、权限与磁盘余量，建任务时再兜底复检；不可用时自动降级并在输入框上方展示降级原因、分支保护提示、可展开「查看原因」与 <span class="ui">重新检测</span> 按钮</td><td><strong>直接改原项目目录</strong>会写入你当前工作区，界面与 AI 上下文会持续提醒分支保护（严禁擅自切/删分支或 <code>git push</code>）</td></tr>
             <tr><td>└ <span class="ui">先看方案，再动手改</span></td><td>开关</td><td>默认<strong>关</strong>（来自飞书默认<strong>开</strong>）</td><td>首轮只读分析不改任何文件，挂起未标定只读的 MCP，确认方案后再点「开始执行」</td><td>安全护栏，复杂需求建议开启</td></tr>
             <tr><td>└ <span class="ui">随便聊聊（不改项目）</span></td><td>开关</td><td><strong>关</strong></td><td>开启临时会话，不改项目仓库；聊完有价值可在任务页「转为正式任务」</td><td>关闭临时会话会清空临时目录</td></tr>
             <tr><td>└ <span class="ui">关联需求</span></td><td>弹窗按钮</td><td>未关联</td><td>打开「关联需求条目与验收标准」弹窗（详见 <a href="#sec-req-drift">第 8.6 节</a>）</td><td>提交/合并前自动触发需求偏离检查</td></tr>
@@ -2600,7 +2600,7 @@ pre {
         <table>
           <thead><tr><th>按钮 / 菜单项</th><th>位置与出现条件</th><th>作用与何时使用</th><th>影响 / 风险</th></tr></thead>
           <tbody>
-            <tr><td>任务标题（双击）</td><td>顶栏左侧</td><td>双击标题直接弹窗重命名</td><td>仅改标题，不动分支与代码</td></tr>
+            <tr><td>任务标题（双击）与工作方式徽章</td><td>顶栏左侧</td><td>双击标题直接弹窗重命名；右侧常驻显示当前工作方式（<span class="ui">隔离工作区</span> / <span class="ui">直接改原目录 · 已降级</span> / <span class="ui">直接改原目录</span>）</td><td>随时确认当前是否处于隔离副本，悬停可看分支与降级原因</td></tr>
             <tr><td><span class="ui">终止</span>（红字按钮）</td><td>运行中 / 准备中显示</td><td>立刻打断 Agent、回收子进程并冻结计时</td><td>已改代码与日志完整保留</td></tr>
             <tr><td><span class="ui">胶囊</span>（团队）/ <span class="ui">快照</span>（个人）</td><td>非临时会话顶栏</td><td>把当前分支、提交与改动打包为接力胶囊或本机快照</td><td>仅传元数据，不传凭据</td></tr>
             <tr><td><span class="ui">空工作区</span></td><td>免仓库任务顶栏</td><td>在系统文件管理器打开本机空工作区目录查看附件与草稿</td><td>只读打开</td></tr>
@@ -2616,6 +2616,7 @@ pre {
 
       <h4>② 顶部状态条、步骤流、划词引用/标记与底部输入栏</h4>
       <ul>
+        <li><strong>工作方式与分支保护横幅</strong>：当任务直接在原项目目录运行（尤其是因锁文件、权限、磁盘或空仓自动降级）时，会话顶部会持久显示醒目横幅，写明当前模式、降级原因、所在分支（主干/发布分支额外标出 <span class="ui">受保护分支</span>）、可展开「查看原因」及分支保护约束；首轮步骤流也会留存一条降级 Notice，绝不静默切换。</li>
         <li><strong>需求偏离条</strong>：位于对话流正上方，提供 <span class="ui">关联需求</span> / <span class="ui">编辑需求</span>、<span class="ui">偏离检测</span> 与 <span class="ui">报告 (N)</span>（详见 <a href="#sec-req-drift">第 8.6 节</a>）。任务处于只读分析阶段时，下方还会出现蓝色提示横幅，提供 <span class="ui">开始执行</span>（解除只读开始改码）与 <span class="ui">停止任务</span>。</li>
         <li><strong>步骤流内卡片</strong>：长用户消息默认折叠可点 <span class="ui">展开</span>；思考/命令/文件改动自动收为折叠组；遇权限审批时弹出审批卡（<span class="ui">允许一次</span> / <span class="ui">本会话都允许</span> / <span class="ui">拒绝</span>）；额度触顶时弹出切换卡（一键切到其他已装 Agent 在同一工作区继续）；无响应满 25 秒弹出 <span class="ui">重试</span> / <span class="ui">取消</span> / <span class="ui">反馈与诊断</span>；回合结束底部展示「会话汇总卡」（提交数、增删行数、输入/缓存/输出 Token 与测试通过统计）。</li>
         <li><strong>划词引用回复与持久标记</strong>：用鼠标在 AI 回复中划选任意文字，会立刻浮出 2 按钮工具条——点 <span class="ui">回复</span> 会把这段话带来源放进底部输入框引用条（支持多条引用、点引用跳回原文）；点 <span class="ui">标记</span> 会以琥珀色高亮持久保存到本机数据库，并汇总到右侧 <span class="ui">标记</span> 面板（可跳转定位、转引用回复或取消标记）。</li>
@@ -2969,7 +2970,7 @@ pre {
 
       <!-- 17.5 项目 -->
       <h3 id="ref-set-projects">17.5 项目</h3>
-      <p>集中管理本机已登记的项目目录：① <strong>团队项目</strong>（存在时显示）：对每个已授权团队项目提供 <span class="ui">绑定本地目录…</span> / <span class="ui">更换目录…</span> 与 <span class="ui">解绑</span>（解绑保留硬盘文件和历史任务，仅切回免仓库只读态）；② <strong>个人项目</strong>：列出个人本地 Git 仓库，提供 <span class="ui">移除</span>（仅取消登记，绝不删硬盘文件）与底部 <span class="ui">选择目录…</span> 添加新仓库。</p>
+      <p>集中管理本机已登记的项目目录，<strong>每次添加或绑定本地目录都会立刻预检独立工作区可用性并自动决定默认工作方式</strong>：① <strong>团队项目</strong>（存在时显示）：对每个已授权团队项目提供 <span class="ui">绑定本地目录…</span> / <span class="ui">更换目录…</span> 与 <span class="ui">解绑</span>（解绑保留硬盘文件和历史任务，仅切回免仓库只读态）；② <strong>个人项目</strong>：列出个人本地 Git 仓库，提供 <span class="ui">移除</span>（仅取消登记，绝不删硬盘文件）与底部 <span class="ui">选择目录…</span> 添加新仓库。若某项目因预检未通过默认处于「直接改原目录」，条目会标注原因并提供 <span class="ui">重检隔离区</span> 按钮，修复环境后可一键恢复隔离工作区。</p>
 
       <!-- 17.6 数据目录 -->
       <h3 id="ref-set-storage">17.6 数据目录（含执行区目录、工作区配额与安全迁移）</h3>
