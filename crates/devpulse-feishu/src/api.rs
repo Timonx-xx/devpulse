@@ -30,6 +30,21 @@ const NOT_ALLOWED_CODES: &[i64] = &[
 const AVAILABILITY_IM_CODES: &[i64] = &[230002, 230006, 230013, 230027, 230028, 232025, 10012];
 const RATE_LIMITED_CODE: i64 = 99991400;
 const SENT_KEPT: usize = 4096;
+const CHAT_MEMBER_SCAN_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// 从飞书返回的昵称中清洗出真实可信姓名（拒绝空串、原始 `ou_`、兜底拼装名及占位名「飞书个人用户」）。
+pub(crate) fn clean_feishu_user_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("ou_")
+        || trimmed.starts_with("飞书用户(ou_")
+        || crate::parser::is_placeholder_feishu_name(trimmed)
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 pub type SendErrorCallback = Arc<dyn Fn(Option<(String, i64)>) + Send + Sync>;
 
@@ -153,6 +168,7 @@ pub struct FeishuBotApi {
     sent_ids: Arc<Mutex<(HashSet<String>, VecDeque<String>)>>,
     chat_names: Arc<Mutex<HashMap<String, String>>>,
     user_names: Arc<Mutex<HashMap<String, String>>>,
+    last_chat_member_scan: Arc<Mutex<Option<Instant>>>,
     last_send_error: Arc<Mutex<Option<(String, i64)>>>,
     on_send_error: Arc<Mutex<Option<SendErrorCallback>>>,
 }
@@ -185,6 +201,7 @@ impl FeishuBotApi {
             sent_ids: Arc::new(Mutex::new((HashSet::new(), VecDeque::new()))),
             chat_names: Arc::new(Mutex::new(HashMap::new())),
             user_names: Arc::new(Mutex::new(HashMap::new())),
+            last_chat_member_scan: Arc::new(Mutex::new(None)),
             last_send_error: Arc::new(Mutex::new(None)),
             on_send_error: Arc::new(Mutex::new(None)),
         }
@@ -281,11 +298,13 @@ impl FeishuBotApi {
     }
 
     pub fn cache_user_name(&self, open_id: &str, name: &str) {
-        if !open_id.is_empty() && !name.is_empty() {
+        if !open_id.is_empty()
+            && let Some(clean) = clean_feishu_user_name(name)
+        {
             self.user_names
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(open_id.to_string(), name.to_string());
+                .insert(open_id.to_string(), clean);
         }
     }
 
@@ -294,7 +313,7 @@ impl FeishuBotApi {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(open_id)
-            .cloned()
+            .and_then(|s| clean_feishu_user_name(s))
     }
 
     pub fn cache_chat_name(&self, chat_id: &str, name: &str) {
@@ -588,7 +607,48 @@ impl FeishuBotApi {
         Some(name)
     }
 
-    /// 尝试从群成员列表（完整分页，覆盖 >100 人大群）或通讯录单查接口解析用户显示名。
+    /// 收集指定群聊内所有成员的 `(open_id -> 飞书昵称)` 并写入内存缓存。
+    pub async fn collect_chat_member_names(&self, chat_id: &str) -> HashMap<String, String> {
+        let mut collected = HashMap::new();
+        let cid = chat_id.trim();
+        if cid.is_empty() {
+            return collected;
+        }
+        let path = format!(
+            "/open-apis/im/v1/chats/{}/members?member_id_type=open_id&page_size=100",
+            url_encode_seg(cid)
+        );
+        if let Ok(items) = self.paginate_items(&path, 10).await {
+            for item in items {
+                if let (Some(mid), Some(raw_name)) = (
+                    item.get("member_id").and_then(Value::as_str),
+                    item.get("name").and_then(Value::as_str),
+                ) && let Some(name) = clean_feishu_user_name(raw_name)
+                {
+                    self.cache_user_name(mid, &name);
+                    collected.insert(mid.to_string(), name);
+                }
+            }
+        }
+        collected
+    }
+
+    /// 扫描机器人已加入的群聊成员，批量收获 `(open_id -> 飞书昵称)` 并预热内存缓存。
+    /// 复用扫码应用默认即拥有的 `im:chat:read` + `im:chat.members:read`，不依赖通讯录权限。
+    pub async fn collect_bot_chat_member_names(&self, max_chats: u32) -> HashMap<String, String> {
+        *self.last_chat_member_scan.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let mut collected = HashMap::new();
+        let Ok(chats) = self.list_bot_chats(max_chats).await else {
+            return collected;
+        };
+        for chat in chats {
+            let names = self.collect_chat_member_names(&chat.chat_id).await;
+            collected.extend(names);
+        }
+        collected
+    }
+
+    /// 尝试从群成员列表（完整分页，覆盖 >100 人大群）、通讯录单查或机器人已入群成员扫描解析用户真实显示名。
     pub async fn resolve_member_name(&self, chat_id: Option<&str>, open_id: &str) -> Option<String> {
         if open_id.is_empty() {
             return None;
@@ -597,25 +657,12 @@ impl FeishuBotApi {
             return Some(n);
         }
         if let Some(cid) = chat_id.filter(|s| !s.is_empty()) {
-            let path = format!(
-                "/open-apis/im/v1/chats/{}/members?member_id_type=open_id&page_size=100",
-                url_encode_seg(cid)
-            );
-            if let Ok(items) = self.paginate_items(&path, 10).await {
-                for item in items {
-                    if let (Some(mid), Some(name)) = (
-                        item.get("member_id").and_then(Value::as_str),
-                        item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
-                    ) {
-                        self.cache_user_name(mid, name);
-                    }
-                }
-            }
+            let _ = self.collect_chat_member_names(cid).await;
             if let Some(n) = self.cached_user_name(open_id) {
                 return Some(n);
             }
         }
-        // 兜底：若群成员列表权限缺失或为单聊场景，尝试通讯录单查（仅成功时缓存）
+        // 兜底 1：若群成员列表权限缺失或为单聊场景，尝试通讯录单查（仅真实昵称时缓存）
         let user_path = format!(
             "/open-apis/contact/v3/users/{}?user_id_type=open_id",
             url_encode_seg(open_id)
@@ -626,11 +673,30 @@ impl FeishuBotApi {
                 .or_else(|| v.pointer("/user/en_name"))
                 .or_else(|| v.get("name"))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .and_then(clean_feishu_user_name);
             if let Some(n) = name {
-                self.cache_user_name(open_id, n);
-                return Some(n.to_string());
+                self.cache_user_name(open_id, &n);
+                return Some(n);
+            }
+        }
+        // 兜底 2：单聊绑定或缺少 contact:user.base:readonly 权限时，扫描机器人已入群成员（带冷却防刷接口）
+        let should_scan = {
+            let mut g = self.last_chat_member_scan.lock().unwrap_or_else(|e| e.into_inner());
+            let due = g.is_none_or(|t| t.elapsed() >= CHAT_MEMBER_SCAN_COOLDOWN);
+            if due {
+                *g = Some(Instant::now());
+            }
+            due
+        };
+        if should_scan && let Ok(chats) = self.list_bot_chats(50).await {
+            for chat in chats {
+                if chat_id.is_some_and(|cid| cid == chat.chat_id) {
+                    continue;
+                }
+                let _ = self.collect_chat_member_names(&chat.chat_id).await;
+                if let Some(n) = self.cached_user_name(open_id) {
+                    return Some(n);
+                }
             }
         }
         None
@@ -2383,6 +2449,88 @@ mod tests {
             api.resolve_member_name(None, "ou_unknown").await,
             None
         );
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn resolve_member_name_scans_bot_chats_when_contact_lacks_scope_and_ignores_placeholders() {
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_scan", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/contact/v3/users/{uid}",
+                get(|Path(_uid): Path<String>| async move {
+                    Json(json!({"code": 99991672, "msg": "no contact permission"}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"chat_id": "oc_team_1", "name": "研发大群"},
+                                {"chat_id": "oc_team_2", "name": "产品群"}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats/{cid}/members",
+                get(|Path(cid): Path<String>| async move {
+                    if cid == "oc_team_1" {
+                        Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [
+                                    {"member_id": "ou_placeholder", "name": "飞书个人用户"},
+                                    {"member_id": "ou_dm_alice", "name": "爱丽丝"}
+                                ],
+                                "has_more": false
+                            }
+                        }))
+                    } else {
+                        Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [
+                                    {"member_id": "ou_dm_bob", "name": "小博"}
+                                ],
+                                "has_more": false
+                            }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = FeishuBotApi::with_base("cli_scan", "sec_scan", Brand::Feishu, format!("http://{addr}"));
+        // 占位名绝不污染缓存
+        api.cache_user_name("ou_dm_alice", "飞书个人用户");
+        assert_eq!(api.cached_user_name("ou_dm_alice"), None);
+
+        // 单聊（chat_id=None）且通讯录无权限时，扫描已入群成员自动拿到真实昵称
+        assert_eq!(
+            api.resolve_member_name(None, "ou_dm_alice").await.as_deref(),
+            Some("爱丽丝")
+        );
+        // 批量收集所有群成员并预热缓存，占位名被过滤
+        let all = api.collect_bot_chat_member_names(20).await;
+        assert_eq!(all.get("ou_dm_alice").map(String::as_str), Some("爱丽丝"));
+        assert_eq!(all.get("ou_dm_bob").map(String::as_str), Some("小博"));
+        assert!(!all.contains_key("ou_placeholder"));
+        assert_eq!(api.cached_user_name("ou_dm_bob").as_deref(), Some("小博"));
 
         srv.abort();
         let _ = srv.await;

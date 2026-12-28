@@ -47,6 +47,19 @@ const SEEN_CAP: usize = 2048;
 const PAIR_TTL_MS: i64 = 3600 * 1000;
 const VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
 
+fn clean_owner_feishu_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("ou_")
+        || trimmed.starts_with("飞书用户(ou_")
+        || devpulse_feishu::parser::is_placeholder_feishu_name(trimmed)
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// 面向 UI 的个人版飞书机器人脱敏配置视图。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeishuBotConfigView {
@@ -615,15 +628,46 @@ impl FeishuBotService {
                 })
             }
             PollOutcome::Completed(creds) => {
+                let resolved_owner_name: Option<String> = match (
+                    creds.owner_open_id.as_deref(),
+                    creds.owner_name.as_deref().and_then(clean_owner_feishu_name),
+                ) {
+                    (_, Some(n)) => Some(n),
+                    (Some(oid), None) => {
+                        let tmp_api = FeishuBotApi::new(creds.app_id.clone(), creds.app_secret.clone(), creds.brand);
+                        tokio::time::timeout(
+                            Duration::from_secs(3),
+                            tmp_api.resolve_member_name(None, oid),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|s| clean_owner_feishu_name(&s))
+                    }
+                    (None, None) => None,
+                };
                 {
                     let mut s = self.lock_store();
+                    let prev_owner_oid = s.meta_get(META_BOT_OWNER_OPEN_ID).ok().flatten();
+                    let prev_owner_name = s
+                        .meta_get(META_BOT_OWNER_NAME)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| clean_owner_feishu_name(&v));
+                    let effective_owner_name = resolved_owner_name.or_else(|| {
+                        if prev_owner_oid.is_some() && prev_owner_oid == creds.owner_open_id {
+                            prev_owner_name
+                        } else {
+                            None
+                        }
+                    });
                     s.meta_set(META_BOT_APP_ID, Some(&creds.app_id))
                         .map_err(|e| e.to_string())?;
                     s.meta_set(META_BOT_BRAND, Some(creds.brand.as_str()))
                         .map_err(|e| e.to_string())?;
                     s.meta_set(META_BOT_OWNER_OPEN_ID, creds.owner_open_id.as_deref())
                         .map_err(|e| e.to_string())?;
-                    s.meta_set(META_BOT_OWNER_NAME, creds.owner_name.as_deref())
+                    s.meta_set(META_BOT_OWNER_NAME, effective_owner_name.as_deref())
                         .map_err(|e| e.to_string())?;
                     s.meta_set(META_BOT_ENABLED, Some("1"))
                         .map_err(|e| e.to_string())?;
@@ -1433,10 +1477,35 @@ impl FeishuBotService {
 
         match outcome {
             Ok(()) => {
+                let group_chat = (msg.place.kind == ChatKind::Group).then_some(msg.place.id.as_str());
+                let resolved_name = msg
+                    .sender_name
+                    .as_deref()
+                    .and_then(clean_owner_feishu_name);
+                let resolved_name = match resolved_name {
+                    Some(n) => Some(n),
+                    None => api
+                        .resolve_member_name(group_chat, &msg.sender_open_id)
+                        .await
+                        .and_then(|s| clean_owner_feishu_name(&s)),
+                };
                 {
                     let mut s = self.lock_store();
+                    let prev_oid = s.meta_get(META_BOT_OWNER_OPEN_ID).ok().flatten();
+                    let prev_name = s
+                        .meta_get(META_BOT_OWNER_NAME)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| clean_owner_feishu_name(&v));
+                    let effective_name = resolved_name.or_else(|| {
+                        if prev_oid.as_deref() == Some(msg.sender_open_id.as_str()) {
+                            prev_name
+                        } else {
+                            None
+                        }
+                    });
                     let _ = s.meta_set(META_BOT_OWNER_OPEN_ID, Some(&msg.sender_open_id));
-                    let _ = s.meta_set(META_BOT_OWNER_NAME, msg.sender_name.as_deref());
+                    let _ = s.meta_set(META_BOT_OWNER_NAME, effective_name.as_deref());
                 }
                 let card = CardOut {
                     title: Some("认领成功".into()),
@@ -1964,6 +2033,35 @@ impl EventHandler for LocalBotHandler {
                 };
                 let _ = api.send_card(&place, None, &card).await;
             }
+            // 启动/重连就绪后若主人已绑定但缺少真实昵称，自动补拉一次并落库
+            let missing_owner = {
+                let s = svc.lock_store();
+                let oid = s.meta_get(META_BOT_OWNER_OPEN_ID).ok().flatten();
+                let name = s
+                    .meta_get(META_BOT_OWNER_NAME)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| clean_owner_feishu_name(&v));
+                match (oid, name) {
+                    (Some(o), None) if !o.trim().is_empty() => Some(o),
+                    _ => None,
+                }
+            };
+            if let Some(oid) = missing_owner
+                && let Some(real_name) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    api.resolve_member_name(None, &oid),
+                )
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| clean_owner_feishu_name(&s))
+            {
+                let mut s = svc.lock_store();
+                if s.meta_get(META_BOT_OWNER_OPEN_ID).ok().flatten().as_deref() == Some(oid.as_str()) {
+                    let _ = s.meta_set(META_BOT_OWNER_NAME, Some(&real_name));
+                }
+            }
         })
     }
 
@@ -1977,7 +2075,32 @@ impl EventHandler for LocalBotHandler {
                     None
                 }
                 InboundEvent::CardAction(action) => svc.handle_card_action(&api, action).await,
-                InboundEvent::BotAdded { .. } | InboundEvent::BotDeleted { .. } => None,
+                InboundEvent::BotAdded { chat_id, .. } => {
+                    let missing_owner = {
+                        let s = svc.lock_store();
+                        let oid = s.meta_get(META_BOT_OWNER_OPEN_ID).ok().flatten();
+                        let name = s
+                            .meta_get(META_BOT_OWNER_NAME)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| clean_owner_feishu_name(&v));
+                        match (oid, name) {
+                            (Some(o), None) if !o.trim().is_empty() => Some(o),
+                            _ => None,
+                        }
+                    };
+                    if let Some(oid) = missing_owner {
+                        let names = api.collect_chat_member_names(&chat_id).await;
+                        if let Some(real_name) = names.get(&oid).and_then(|s| clean_owner_feishu_name(s)) {
+                            let mut s = svc.lock_store();
+                            if s.meta_get(META_BOT_OWNER_OPEN_ID).ok().flatten().as_deref() == Some(oid.as_str()) {
+                                let _ = s.meta_set(META_BOT_OWNER_NAME, Some(&real_name));
+                            }
+                        }
+                    }
+                    None
+                }
+                InboundEvent::BotDeleted { .. } => None,
             }
         })
     }

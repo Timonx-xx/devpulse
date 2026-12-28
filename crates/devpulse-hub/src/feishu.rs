@@ -1108,38 +1108,88 @@ pub(crate) fn refresh_bound_feishu_names(
 }
 
 pub async fn get_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
-    let db = hub.db();
-    let u = hub.auth_db(&db, &headers)?;
-    let now = now_ms();
-    let binding_raw: Option<(HubFeishuMemberBinding, String)> = db
-        .query_row(
-            "SELECT b.user_id,b.open_id,b.union_id,b.tenant_key,b.feishu_name,b.avatar_url,b.bound_at,b.updated_at,u.display_name
-             FROM feishu_member_bindings b
-             LEFT JOIN users u ON u.id = b.user_id
-             WHERE b.user_id=?1",
-            [&u.id],
-            |r| {
-                let raw_fname: String = r.get(4)?;
-                let dname: String = r.get::<_, Option<String>>(8)?.unwrap_or_else(|| u.display_name.clone());
-                let feishu_name = clean_real_feishu_name(&raw_fname).unwrap_or_default();
-                Ok((
-                    HubFeishuMemberBinding {
-                        user_id: r.get(0)?,
-                        open_id: r.get(1)?,
-                        union_id: r.get(2)?,
-                        tenant_key: r.get(3)?,
-                        feishu_name,
-                        avatar_url: r.get(5)?,
-                        bound_at: r.get(6)?,
-                        updated_at: r.get(7)?,
-                    },
-                    dname,
-                ))
-            },
+    let (u, mut binding_raw, pending_pair, caps) = {
+        let db = hub.db();
+        let u = hub.auth_db(&db, &headers)?;
+        let now = now_ms();
+        let binding_raw: Option<(HubFeishuMemberBinding, String)> = db
+            .query_row(
+                "SELECT b.user_id,b.open_id,b.union_id,b.tenant_key,b.feishu_name,b.avatar_url,b.bound_at,b.updated_at,u.display_name
+                 FROM feishu_member_bindings b
+                 LEFT JOIN users u ON u.id = b.user_id
+                 WHERE b.user_id=?1",
+                [&u.id],
+                |r| {
+                    let raw_fname: String = r.get(4)?;
+                    let dname: String = r.get::<_, Option<String>>(8)?.unwrap_or_else(|| u.display_name.clone());
+                    let feishu_name = clean_real_feishu_name(&raw_fname).unwrap_or_default();
+                    Ok((
+                        HubFeishuMemberBinding {
+                            user_id: r.get(0)?,
+                            open_id: r.get(1)?,
+                            union_id: r.get(2)?,
+                            tenant_key: r.get(3)?,
+                            feishu_name,
+                            avatar_url: r.get(5)?,
+                            bound_at: r.get(6)?,
+                            updated_at: r.get(7)?,
+                        },
+                        dname,
+                    ))
+                },
+            )
+            .optional()?;
+        let pending_pair: Option<Value> = db
+            .query_row(
+                "SELECT code, expires_at FROM feishu_member_bind_codes WHERE user_id=?1 AND expires_at>?2",
+                params![&u.id, now],
+                |r| {
+                    let code: String = r.get(0)?;
+                    let expires_at: i64 = r.get(1)?;
+                    Ok(json!({
+                        "code": code,
+                        "expires_at": expires_at,
+                        "command_hint": format!("绑定 {code}"),
+                    }))
+                },
+            )
+            .optional()?;
+        let caps = load_stored_config(&db)?.capabilities();
+        (u, binding_raw, pending_pair, caps)
+    };
+
+    // 已绑定但尚未缓存到真实飞书昵称时，借用已运行的机器人 API 尝试按需补拉一次（带冷却与 2s 超时）
+    if let Some((ref mut b, _)) = binding_raw
+        && b.feishu_name.is_empty()
+        && let Some(api) = hub.bot.current_api()
+        && hub.bot.should_try_name_backfill(&b.open_id)
+        && let Some(real_name) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            api.resolve_member_name(None, &b.open_id),
         )
-        .optional()?;
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| clean_real_feishu_name(&s))
+    {
+        let bot_snap = hub.bot.status();
+        let ignore_bot = bot_snap.bot_name.as_deref().unwrap_or("");
+        let mut observed = HashMap::new();
+        observed.insert(b.open_id.clone(), real_name.clone());
+        let updated = {
+            let db = hub.db();
+            refresh_bound_feishu_names(&db, &observed, bot_snap.bot_open_id.as_deref(), &[ignore_bot])
+        };
+        if updated > 0 {
+            b.feishu_name = real_name;
+            b.updated_at = now_ms();
+            hub.stream.notify_team("contacts.updated", &u.id);
+        }
+    }
+
     let (binding, identity) = match binding_raw {
         Some((b, dname)) => {
+            let db = hub.db();
             let check = inspect_feishu_identity(&db, &b.user_id, &dname, &b.open_id, &b.feishu_name);
             let ident = json!({
                 "real_feishu_name": check.real_feishu_name,
@@ -1151,22 +1201,6 @@ pub async fn get_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResul
         }
         None => (None, None),
     };
-    let pending_pair: Option<Value> = db
-        .query_row(
-            "SELECT code, expires_at FROM feishu_member_bind_codes WHERE user_id=?1 AND expires_at>?2",
-            params![&u.id, now],
-            |r| {
-                let code: String = r.get(0)?;
-                let expires_at: i64 = r.get(1)?;
-                Ok(json!({
-                    "code": code,
-                    "expires_at": expires_at,
-                    "command_hint": format!("绑定 {code}"),
-                }))
-            },
-        )
-        .optional()?;
-    let caps = load_stored_config(&db)?.capabilities();
     Ok(Json(json!({
         "binding": binding,
         "identity": identity,
@@ -1405,8 +1439,33 @@ pub(crate) fn upsert_member_binding_in_tx(
     if open_id.len() < 4 || !open_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
         return Err(bad("非法的飞书 open_id"));
     }
-    // 仅存储飞书侧真实返回的昵称；未获取到实名或为占位名时存空串，绝不用 Hub display_name 伪造覆盖。
-    let effective_name = clean_real_feishu_name(feishu_name).unwrap_or_default();
+    // 仅存储飞书侧真实返回的昵称；未获取到实名或为占位名时，若重绑的是同一个 open_id 则保留已有真实昵称，
+    // 绝不将已有实名覆写为空，也绝不用 Hub display_name 伪造覆盖。
+    let existing_same: Option<(Option<String>, Option<String>, String, Option<String>)> = tx
+        .query_row(
+            "SELECT union_id, tenant_key, feishu_name, avatar_url
+             FROM feishu_member_bindings
+             WHERE user_id=?1 AND open_id=?2",
+            params![user_id, open_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let effective_name = clean_real_feishu_name(feishu_name)
+        .or_else(|| {
+            existing_same
+                .as_ref()
+                .and_then(|(_, _, prev_name, _)| clean_real_feishu_name(prev_name))
+        })
+        .unwrap_or_default();
+    let effective_union_id = union_id
+        .map(str::to_string)
+        .or_else(|| existing_same.as_ref().and_then(|(u, _, _, _)| u.clone()));
+    let effective_tenant_key = tenant_key
+        .map(str::to_string)
+        .or_else(|| existing_same.as_ref().and_then(|(_, t, _, _)| t.clone()));
+    let effective_avatar_url = avatar_url
+        .map(str::to_string)
+        .or_else(|| existing_same.as_ref().and_then(|(_, _, _, a)| a.clone()));
     let name = effective_name.as_str();
     let taken_by: Option<String> = tx
         .query_row("SELECT user_id FROM feishu_member_bindings WHERE open_id=?1", [open_id], |r| r.get(0))
@@ -1422,15 +1481,23 @@ pub(crate) fn upsert_member_binding_in_tx(
          VALUES (?1,?2,?3,?4,?5,?6,?7,?7)
          ON CONFLICT(user_id) DO UPDATE SET open_id=excluded.open_id,union_id=excluded.union_id,
            tenant_key=excluded.tenant_key,feishu_name=excluded.feishu_name,avatar_url=excluded.avatar_url,updated_at=excluded.updated_at",
-        params![user_id, open_id, union_id, tenant_key, name, avatar_url, now],
+        params![
+            user_id,
+            open_id,
+            effective_union_id.as_deref(),
+            effective_tenant_key.as_deref(),
+            name,
+            effective_avatar_url.as_deref(),
+            now
+        ],
     )?;
     Ok(HubFeishuMemberBinding {
         user_id: user_id.to_string(),
         open_id: open_id.to_string(),
-        union_id: union_id.map(str::to_string),
-        tenant_key: tenant_key.map(str::to_string),
+        union_id: effective_union_id,
+        tenant_key: effective_tenant_key,
         feishu_name: name.to_string(),
-        avatar_url: avatar_url.map(str::to_string),
+        avatar_url: effective_avatar_url,
         bound_at: now,
         updated_at: now,
     })
@@ -1478,6 +1545,21 @@ async fn complete_with_brand<F: std::future::Future<Output = Result<Identity, Ap
     };
     let brand = devpulse_feishu::Brand::parse(&cfg.brand);
     let req = fetch(brand, cfg.app_id.clone(), secret, redirect, input.code).await?;
+    let mut resolved_oauth_name = clean_real_feishu_name(&req.feishu_name)
+        .or_else(|| req.en_name.as_deref().and_then(clean_real_feishu_name));
+    if resolved_oauth_name.is_none()
+        && !req.open_id.trim().is_empty()
+        && let Some(api) = hub.bot.current_api()
+    {
+        resolved_oauth_name = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            api.resolve_member_name(None, req.open_id.trim()),
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| clean_real_feishu_name(&s));
+    }
     let (binding, identity, requeued) = {
         let mut conn = hub.db();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1486,9 +1568,7 @@ async fn complete_with_brand<F: std::future::Future<Output = Result<Identity, Ap
         if u.id != owner || cfg.app_id != current.app_id || cfg.app_secret_enc != current.app_secret_enc {
             return Err(bad("授权期间配置已改变，请重试"));
         }
-        let real_name = clean_real_feishu_name(&req.feishu_name)
-            .or_else(|| req.en_name.as_deref().and_then(clean_real_feishu_name))
-            .unwrap_or_default();
+        let real_name = resolved_oauth_name.unwrap_or_default();
         let binding = upsert_member_binding_in_tx(
             &tx,
             &u.id,

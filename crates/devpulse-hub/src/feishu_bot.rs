@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -40,6 +40,7 @@ const MAX_EVENT_AGE_MS: i64 = 24 * 3600 * 1000;
 const PAIR_FAIL_WINDOW_MS: i64 = 10 * 60_000;
 const PAIR_FAIL_LIMIT: u32 = 5;
 const VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
+const NAME_BACKFILL_COOLDOWN: Duration = Duration::from_secs(60);
 
 struct PendingHubVerifyPing {
     ping_id: String,
@@ -62,6 +63,7 @@ struct HubBotInner {
     pair_failures: HashMap<String, (u32, i64)>,
     pending_verifies: HashMap<String, PendingHubVerifyPing>,
     last_verified_at: Option<i64>,
+    name_backfill_cooldown: HashMap<String, Instant>,
 }
 
 /// 挂载在 `Hub` 上的中心长连接状态机。
@@ -88,6 +90,7 @@ impl HubFeishuBot {
                 pair_failures: HashMap::new(),
                 pending_verifies: HashMap::new(),
                 last_verified_at: None,
+                name_backfill_cooldown: HashMap::new(),
             })),
         }
     }
@@ -107,6 +110,23 @@ impl HubFeishuBot {
             .unwrap_or_else(|e| e.into_inner())
             .api
             .clone()
+    }
+
+    /// 针对单个 `open_id` 的按需昵称补拉冷却（60s 内不重复打飞书接口）。
+    pub(crate) fn should_try_name_backfill(&self, open_id: &str) -> bool {
+        let oid = open_id.trim();
+        if oid.is_empty() {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let due = g
+            .name_backfill_cooldown
+            .get(oid)
+            .is_none_or(|t| t.elapsed() >= NAME_BACKFILL_COOLDOWN);
+        if due {
+            g.name_backfill_cooldown.insert(oid.to_string(), Instant::now());
+        }
+        due
     }
 
     #[cfg(test)]
@@ -186,6 +206,23 @@ impl HubFeishuBot {
                 ..Default::default()
             });
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).status_rx = rx;
+            // 即使未开启长连接（HTTP 回调模式），启动/配置保存时若已有完整应用凭据且存在缺昵称绑定，后台补拉一次
+            if !app_id.trim().is_empty()
+                && let Ok(app_secret) = secret_state
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let has_missing: bool = {
+                    let db = hub.db();
+                    has_missing_bound_feishu_names(&db)
+                };
+                if has_missing {
+                    let hub_c = hub.clone();
+                    let api = crate::feishu::build_feishu_bot_api(app_id, app_secret, brand);
+                    handle.spawn(async move {
+                        let _ = backfill_missing_member_names(&hub_c, &api, None, None).await;
+                    });
+                }
+            }
             return;
         }
 
@@ -260,9 +297,11 @@ struct HubBotHandler {
 }
 
 impl EventHandler for HubBotHandler {
-    fn on_connected(&self, _bot_open_id: &str, _bot_name: &str) -> BoxFuture<'_, ()> {
+    fn on_connected(&self, bot_open_id: &str, bot_name: &str) -> BoxFuture<'_, ()> {
         let hub = self.hub.clone();
         let api = self.api.clone();
+        let bot_oid = (!bot_open_id.trim().is_empty()).then(|| bot_open_id.to_string());
+        let bot_nm = (!bot_name.trim().is_empty()).then(|| bot_name.to_string());
         Box::pin(async move {
             let welcome = hub
                 .bot
@@ -284,6 +323,8 @@ impl EventHandler for HubBotHandler {
                 };
                 let _ = api.send_card(&place, None, &card).await;
             }
+            // 启动/重连就绪后为缺失或占位昵称的已绑定成员自动补拉真实飞书昵称
+            let _ = backfill_missing_member_names(&hub, &api, bot_oid.as_deref(), bot_nm.as_deref()).await;
         })
     }
 
@@ -297,10 +338,98 @@ impl EventHandler for HubBotHandler {
                     None
                 }
                 InboundEvent::CardAction(action) => handle_hub_card_action(&hub, &api, action).await,
-                InboundEvent::BotAdded { .. } | InboundEvent::BotDeleted { .. } => None,
+                InboundEvent::BotAdded { chat_id, .. } => {
+                    let observed = api.collect_chat_member_names(&chat_id).await;
+                    if !observed.is_empty() {
+                        let snap = hub.bot.status();
+                        let ignore_bot = snap.bot_name.as_deref().unwrap_or("");
+                        let updated = {
+                            let db = hub.db();
+                            crate::feishu::refresh_bound_feishu_names(
+                                &db,
+                                &observed,
+                                snap.bot_open_id.as_deref(),
+                                &[ignore_bot],
+                            )
+                        };
+                        if updated > 0 {
+                            hub.stream.notify_team("contacts.updated", "system");
+                        }
+                    }
+                    None
+                }
+                InboundEvent::BotDeleted { .. } => None,
             }
         })
     }
+}
+
+fn missing_bound_feishu_open_ids(db: &rusqlite::Connection) -> Vec<String> {
+    let Ok(mut st) = db.prepare("SELECT open_id, feishu_name FROM feishu_member_bindings") else {
+        return Vec::new();
+    };
+    let rows = match st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    rows.flatten()
+        .filter(|(oid, fname)| {
+            !oid.trim().is_empty() && crate::feishu::clean_real_feishu_name(fname).is_none()
+        })
+        .map(|(oid, _)| oid)
+        .collect()
+}
+
+fn has_missing_bound_feishu_names(db: &rusqlite::Connection) -> bool {
+    !missing_bound_feishu_open_ids(db).is_empty()
+}
+
+/// 启动 / 飞书就绪时为尚未拿到真实飞书昵称（或仍为占位名）的已绑定成员批量补拉并回填昵称：
+/// 1) 优先扫描机器人已入群成员（无需通讯录权限）；
+/// 2) 仍缺失的按 `resolve_member_name` 尝试通讯录单查；
+/// 3) 仅写回清洗后的真实飞书昵称，绝不用 Hub `display_name` 冒充。
+pub(crate) async fn backfill_missing_member_names(
+    hub: &Hub,
+    api: &FeishuBotApi,
+    bot_open_id: Option<&str>,
+    bot_name: Option<&str>,
+) -> usize {
+    let missing = {
+        let db = hub.db();
+        missing_bound_feishu_open_ids(&db)
+    };
+    if missing.is_empty() {
+        return 0;
+    }
+    let mut observed = api.collect_bot_chat_member_names(50).await;
+    for oid in missing.iter().take(20) {
+        if observed.contains_key(oid) {
+            continue;
+        }
+        if let Some(name) = tokio::time::timeout(
+            Duration::from_secs(2),
+            api.resolve_member_name(None, oid),
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| crate::feishu::clean_real_feishu_name(&s))
+        {
+            observed.insert(oid.clone(), name);
+        }
+    }
+    if observed.is_empty() {
+        return 0;
+    }
+    let ignore_bot = bot_name.unwrap_or("");
+    let updated = {
+        let db = hub.db();
+        crate::feishu::refresh_bound_feishu_names(&db, &observed, bot_open_id, &[ignore_bot])
+    };
+    if updated > 0 {
+        hub.stream.notify_team("contacts.updated", "system");
+    }
+    updated
 }
 
 // ---------------------------------------------------------------- REST 接口
@@ -538,12 +667,7 @@ pub async fn qr_register_poll(
                             ));
                         } else {
                             let fname = resolved_owner_name.as_deref().unwrap_or("");
-                            tx.execute(
-                                "INSERT INTO feishu_member_bindings(user_id,open_id,union_id,tenant_key,feishu_name,avatar_url,bound_at,updated_at)
-                                 VALUES (?1,?2,NULL,NULL,?3,NULL,?4,?4)
-                                 ON CONFLICT(user_id) DO UPDATE SET open_id=excluded.open_id, feishu_name=excluded.feishu_name, updated_at=excluded.updated_at",
-                                params![actor.id, oid, fname, now],
-                            )?;
+                            let _ = upsert_member_binding_in_tx(&tx, &actor.id, oid, None, None, fname, None)?;
                             auto_bound = true;
                             requeued = crate::feishu_sync::requeue_unbound_assignee_claims_in_tx(
                                 &tx,
@@ -2121,6 +2245,30 @@ pub(crate) async fn handle_hub_message_for_test(hub: &Hub, api: &FeishuBotApi, m
 async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) {
     if msg.from_self || now_ms().saturating_sub(msg.create_time_ms) > MAX_EVENT_AGE_MS {
         return;
+    }
+    // 若飞书事件已顺带解析出真实发信人昵称，顺手自愈已绑定成员的 feishu_name（不覆盖未变化记录）
+    if !msg.sender_open_id.is_empty()
+        && let Some(real_sender) = msg
+            .sender_name
+            .as_deref()
+            .and_then(crate::feishu::clean_real_feishu_name)
+    {
+        let snap = hub.bot.status();
+        let ignore_bot = snap.bot_name.as_deref().unwrap_or("");
+        let mut observed = HashMap::new();
+        observed.insert(msg.sender_open_id.clone(), real_sender);
+        let updated = {
+            let db = hub.db();
+            crate::feishu::refresh_bound_feishu_names(
+                &db,
+                &observed,
+                snap.bot_open_id.as_deref(),
+                &[ignore_bot],
+            )
+        };
+        if updated > 0 {
+            hub.stream.notify_team("contacts.updated", "system");
+        }
     }
     if msg.place.kind == ChatKind::Group && !msg.mentions_bot && !msg.reply_to_bot {
         return;
@@ -5996,10 +6144,11 @@ async fn handle_member_bind_code(hub: &Hub, api: &FeishuBotApi, msg: &InboundMes
         .sender_name
         .as_deref()
         .and_then(crate::feishu::clean_real_feishu_name);
+    let group_chat = (msg.place.kind == ChatKind::Group).then_some(msg.place.id.as_str());
     let feishu_name = match resolved_name {
         Some(n) => n,
         None => api
-            .resolve_member_name(Some(&msg.place.id), sender_oid)
+            .resolve_member_name(group_chat, sender_oid)
             .await
             .and_then(|s| crate::feishu::clean_real_feishu_name(&s))
             .unwrap_or_default(),
@@ -6080,7 +6229,7 @@ async fn handle_member_bind_code(hub: &Hub, api: &FeishuBotApi, msg: &InboundMes
             let bound_display = match (&identity.real_feishu_name, &identity.open_id_tail) {
                 (Some(n), Some(t)) => format!("**{n}**（尾号 `…{t}`）"),
                 (Some(n), None) => format!("**{n}**"),
-                (None, Some(t)) => format!("尾号 `…{t}`（飞书暂未返回昵称）"),
+                (None, Some(t)) => format!("尾号 `…{t}`"),
                 (None, None) => "当前飞书账号".into(),
             };
             let warn_block = if let Some(ref coll) = identity.collision_with {
@@ -9498,6 +9647,195 @@ mod tests {
         .unwrap_err();
         assert_eq!(peer_err.0, StatusCode::FORBIDDEN, "已认领胶囊取消后仍须对非收发第三方保密");
 
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nickname_backfill_on_startup_bind_and_get_binding_and_preserve_on_rebind() {
+        use axum::routing::{get, post};
+
+        let sent_cards = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sc_msg = sent_cards.clone();
+        let sc_reply = sent_cards.clone();
+        let app = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_nick", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/contact/v3/users/{uid}",
+                get(|axum::extract::Path(_uid): axum::extract::Path<String>| async {
+                    Json(json!({"code": 99991672, "msg": "no contact permission"}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [{"chat_id": "oc_team_nick", "name": "核心群"}]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats/{cid}/members",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"member_id": "ou_alice_99", "name": "飞书爱丽丝"},
+                                {"member_id": "ou_bob_88", "name": "飞书小博"}
+                            ],
+                            "has_more": false
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages",
+                post(move |Json(body): Json<Value>| {
+                    let sc = sc_msg.clone();
+                    async move {
+                        sc.lock().unwrap().push(body.to_string());
+                        Json(json!({"code": 0, "data": {"message_id": "om_nick_card"}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reply",
+                post(move |Json(body): Json<Value>| {
+                    let sc = sc_reply.clone();
+                    async move {
+                        sc.lock().unwrap().push(body.to_string());
+                        Json(json!({"code": 0, "data": {"message_id": "om_nick_reply"}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reactions",
+                post(|| async { Json(json!({"code": 0, "data": {}})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("dp-nick-backfill-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(&dir.join("hub.db")).unwrap();
+        let api = FeishuBotApi::with_base("cli_nick", "sec_nick", Brand::Feishu, format!("http://{addr}"));
+        hub.bot.set_api_for_test(api.clone());
+
+        let (alice_h, carol_h) = {
+            let db = hub.db();
+            db.execute("INSERT INTO users VALUES ('u_alice','alice','爱丽丝','h','member',1,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_bob','bob','小博','h','member',2,NULL)", []).unwrap();
+            db.execute("INSERT INTO users VALUES ('u_carol','carol','小卡','h','member',3,NULL)", []).unwrap();
+            let ta = hub.issue_token(&db, "u_alice", None).unwrap();
+            let tc = hub.issue_token(&db, "u_carol", None).unwrap();
+            // 1. 历史存量绑定：u_bob 昵称为空，u_alice 为占位名
+            db.execute(
+                "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at)
+                 VALUES ('u_bob','ou_bob_88','',1,1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_member_bindings(user_id,open_id,feishu_name,bound_at,updated_at)
+                 VALUES ('u_alice','ou_alice_99','飞书个人用户',1,1)",
+                [],
+            )
+            .unwrap();
+            // 配置应用信息以允许 pair_start
+            let enc = hub.cipher.encrypt(AAD_APP_SECRET, "sec_nick").unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO feishu_config(id,app_id,app_secret_enc,ws_enabled,brand,updated_at)
+                 VALUES (1,'cli_nick',?1,1,'feishu',1)",
+                [enc],
+            )
+            .unwrap();
+            let mut alice_h = HeaderMap::new();
+            alice_h.insert("authorization", format!("Bearer {ta}").parse().unwrap());
+            let mut carol_h = HeaderMap::new();
+            carol_h.insert("authorization", format!("Bearer {tc}").parse().unwrap());
+            (alice_h, carol_h)
+        };
+
+        // 2. 启动补拉：一次批量修复 u_bob 与 u_alice 的缺失/占位昵称
+        let healed = backfill_missing_member_names(&hub, &api, Some("ou_bot"), Some("团队助手")).await;
+        assert_eq!(healed, 2, "启动补拉应自动补全缺昵称与占位名成员");
+
+        // 3. 重绑同一 open_id 时若本次未拿到昵称，绝不能把已有真实昵称清空；换绑新 open_id 则不沿用旧昵称
+        {
+            let mut conn = hub.db();
+            let tx = conn.transaction().unwrap();
+            let kept = upsert_member_binding_in_tx(&tx, "u_bob", "ou_bob_88", None, None, "", None).unwrap();
+            assert_eq!(kept.feishu_name, "飞书小博", "重绑同一 open_id 必须保留已有真实昵称");
+            let switched = upsert_member_binding_in_tx(&tx, "u_bob", "ou_bob_new", None, None, "", None).unwrap();
+            assert_eq!(switched.feishu_name, "", "换绑不同 open_id 不得沿用旧账号昵称");
+            tx.commit().unwrap();
+        }
+
+        // 4. get_binding 按需补拉：把 u_alice 清空后请求 get_binding，立即自愈返回真实昵称
+        {
+            let db = hub.db();
+            db.execute("UPDATE feishu_member_bindings SET feishu_name='' WHERE user_id='u_alice'", []).unwrap();
+        }
+        let Json(alice_bind) = crate::feishu::get_binding(State(hub.clone()), alice_h).await.unwrap();
+        assert_eq!(alice_bind["binding"]["feishu_name"], "飞书爱丽丝");
+        assert_eq!(alice_bind["identity"]["real_feishu_name"], "飞书爱丽丝");
+
+        // 5. 私聊口令绑定：完全查不到昵称的用户（ou_carol_hidden），回复卡片不得出现「未返回昵称」吓人文案
+        let Json(pair_res) = crate::feishu::pair_start(State(hub.clone()), carol_h).await.unwrap();
+        let code = pair_res["code"].as_str().unwrap().to_string();
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_bind_carol".into(),
+                message_id: "om_bind_carol".into(),
+                parent_id: None,
+                place: ChatPlace { kind: ChatKind::Dm, id: "oc_dm_carol".into(), name: None },
+                sender_open_id: "ou_carol_hidden".into(),
+                sender_name: None,
+                sender_type: "user".into(),
+                text: format!("绑定 {code}"),
+                mentions_bot: false,
+                other_mentions: vec![],
+                reply_to_bot: false,
+                from_self: false,
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+
+        let cards_dump = {
+            hub.db()
+                .query_row("SELECT open_id, feishu_name FROM feishu_member_bindings WHERE user_id='u_carol'", [], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .unwrap()
+        };
+        assert_eq!(cards_dump.0, "ou_carol_hidden");
+        assert_eq!(cards_dump.1, "");
+        let cards_text = sent_cards.lock().unwrap().join("\n");
+        assert!(cards_text.contains("团队飞书身份绑定成功"), "应发出绑定成功卡片：{cards_text}");
+        assert!(cards_text.contains("dden"), "卡片应包含 open_id 尾号：{cards_text}");
+        assert!(
+            !cards_text.contains("未返回昵称"),
+            "绑定成功卡片不得出现「未返回昵称」吓人文案：{cards_text}"
+        );
+
+        srv.abort();
+        let _ = srv.await;
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
     }
