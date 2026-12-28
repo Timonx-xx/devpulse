@@ -27,6 +27,7 @@ import {
 import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { CapsuleContextCard, CapsuleMetaPills } from "../components/CapsuleCard";
 import { Dialog } from "../components/Dialog";
+import { FeishuQuickBindDialog } from "../components/FeishuPairPanel";
 import { Icon } from "../components/Icon";
 import { SourceBadge, resolveCapsuleSourceDisplay } from "../components/SourceBadge";
 import { confirmDialog, promptDialog } from "../components/Modals";
@@ -343,6 +344,8 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   const [hubCapsules, setHubCapsules] = useState<CapsuleItem[]>([]);
   const [poolCount, setPoolCount] = useState<number>(0);
   const [claimingId, setClaimingId] = useState<string | null>(null);
+  /** 认领飞书单据但还没绑定飞书：就地发口令；next 是关闭后继续的动作。 */
+  const [quickBind, setQuickBind] = useState<{ next?: () => void } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
@@ -518,7 +521,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
       const wb = res?.writeback;
       const unboundAssignee = wb?.attempted && wb?.ok && wb?.assignee_skipped === "unbound";
       const wbMsg = unboundAssignee
-        ? "已更新飞书状态，请绑定团队飞书账号后再填写负责人"
+        ? "发一句口令绑定飞书，负责人会自动补上"
         : wb?.attempted && wb?.ok
           ? "并已回写飞书负责人与状态"
           : wb?.attempted && !wb?.ok
@@ -526,7 +529,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
             : undefined;
       toast(`已认领 #H-${c.no}`, wbMsg ?? c.title, unboundAssignee ? "warn" : "success");
       await loadHub(box, projectFilter);
-      if (andDispatch) {
+      const dispatch = () => {
         const localProj =
           (c.project_id ? projects.find((p) => p.local_path && p.hub_project_id === c.project_id) : null) ??
           (c.project_id ? projects.find((p) => p.hub_project_id === c.project_id) : null) ??
@@ -544,7 +547,9 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
             note: c.source_url ? "来自飞书待认领池" : "来自项目待认领池",
           },
         });
-      }
+      };
+      if (unboundAssignee) setQuickBind({ next: andDispatch ? dispatch : undefined });
+      else if (andDispatch) dispatch();
     } catch (e) {
       const txt = errText(e);
       if (txt.includes("409") || txt.includes("已被他人认领")) {
@@ -616,6 +621,9 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
 
   return (
     <div className="page">
+      {quickBind && spaceId && (
+        <FeishuQuickBindDialog spaceId={spaceId} onClose={() => { const { next } = quickBind; setQuickBind(null); void loadHub(box, projectFilter); next?.(); }} />
+      )}
       <Toolbar title={activeTeam ? "协作胶囊" : "本机快照"}>
         <ViewTabs label="胶囊视图" foldBelow={640} value={box} onChange={setBox} items={[
           ...(connected ? [
@@ -2534,7 +2542,7 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
       toast(
         `已认领 #H-${c.no}`,
         unboundAssignee
-          ? "已更新飞书状态，请绑定团队飞书账号后再填写负责人"
+          ? "发一句口令绑定飞书，负责人会自动补上"
           : wb?.attempted && wb?.ok
             ? "已回写飞书负责人与状态"
             : c.title,

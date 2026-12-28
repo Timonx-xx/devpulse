@@ -27,6 +27,8 @@ const LIST_MAX = 200;
 const DOC_PROJECTS = 8;
 const DOC_LABEL: Partial<Record<KbCategory, string>> = { rule: "规范", sop: "SOP", decision: "决策", architecture: "架构", pitfall: "避坑", contract: "契约", guide: "指南" };
 const ICON: Record<SearchSource, IconName> = { task: "list", capsule: "relay", feishu: "link", doc: "book", store: "layers" };
+/** 输入这些词时，结果顶部给出直达「设置 → 飞书」的命令。 */
+const FEISHU_CMD = /飞书|feishu|lark|绑定|诊断|体检/i;
 const KIND: Record<string, string> = { rule: "规则", skill: "技能", mcp: "MCP" };
 
 /** 读取一个来源；失败时保留空结果并给出说明，不影响其他来源。 */
@@ -124,6 +126,8 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
   const at = Math.max(0, flat.findIndex((h) => h.key === picked));
   const current = flat[at] as SearchHit | undefined;
   const loading = capsules.loading || feishu.loading || store.loading || docs.loading || query.trim() !== term;
+  const feishuCmd = !f.source && FEISHU_CMD.test(query);
+  const openFeishuSetup = () => { onClose(); actions.go({ kind: "settings", pane: "feishu", at: Date.now() }); };
   const failed = ([["协作胶囊", capsules.error], ["飞书待处理", feishu.error], ["知识库", docs.error], ["共享中心", store.error]] as const).filter(([, e]) => e);
 
   // 与侧栏同一口径：零提交分支没有标记，工作区有改动时为 dirty，都不算已合并
@@ -169,6 +173,9 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
       e.preventDefault();
       const next = Math.abs(step) === 1 ? (at + step + flat.length) % flat.length : Math.max(0, Math.min(flat.length - 1, at + step));
       setPicked(flat[next].key);
+    } else if (e.key === "Enter" && feishuCmd && !picked && !(e.target instanceof HTMLButtonElement)) {
+      e.preventDefault();
+      openFeishuSetup();
     } else if (e.key === "Enter" && current && !(e.target instanceof HTMLButtonElement)) {
       e.preventDefault();
       open(current);
@@ -265,6 +272,13 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
         </div>
         <div className="sp-b">
           <div ref={list} id="sp-list" className="sp-list" role="listbox" aria-label="搜索结果">
+            {feishuCmd && (
+              <button type="button" className="sp-row sp-cmd" onClick={openFeishuSetup}>
+                <span className="sp-ic"><FeishuLogo size={16} title="飞书" /></span>
+                <span className="sp-main"><span className="sp-t"><b>飞书绑定与诊断</b></span><span className="sp-s">设置 → 飞书</span></span>
+                {!picked && <kbd>Enter</kbd>}
+              </button>
+            )}
             {shown.map((g) => (
               <div key={g.key} role="group" aria-label={g.label}>
                 <div className="sp-h"><span>{g.label}</span><span>{g.hits.length}</span></div>
