@@ -1,5 +1,20 @@
 # 变更记录
 
+## devpulse：去掉默认 Agent 并补齐全链路及飞书认领前置绑定引导（v0.2.121）（Hub 同步：需同步升级 Hub，升级顺序不限，Schema 仍为 v9，无需改库迁移）
+
+- **Hub 同步说明（需同步升级 Hub · 升级顺序不限 · Schema 仍为 v9 · 无需改库迁移）**：`devpulse-hub` 新增 `GET /api/feishu/dispatches/pending` 可选 `agent_ready` 在线就绪态追踪（纯内存，不改表结构）、`POST /api/feishu/dispatches/{id}/result` 的 `need_agent` 状态、胶囊卡片 `need_agent` 阶段与 `feishu_need_agent` 桌面端事件，并在 `/api/health` 的 `features` 中声明 `agent_readiness_guard`。团队部署需同步升级 Hub 以在飞书卡片侧即时展示「需先绑定 Agent」橙色引导卡与「已就绪，开始分析 / 释放回池 / 取消提单」按钮；未升级旧版 Hub 时桌面端亦自动降级送达友好绑定提示，不丢弃通知、不崩溃。
+- **1. 去掉默认 Agent 与统一就绪判定（`devpulse-runner`）**：
+  - `agents::load_configs` 未配置时返回空列表，不再默认启用 `codex`；`Engine::create_task`、`agent_models` 与 `kb_qa` 去掉静默 `codex` 回退，未指定 Agent 时返回明确提示。
+  - 新增 `AgentReadinessReport` / `build_readiness_report` 与 `Engine::inspect_agent_readiness` / `has_ready_agent_fast`，复用现有 `discovery_cache::scan_all_cached` 与 `probe_agent_with_options`（覆盖 Codex / Claude Code / Grok / Gemini / ACP 登录与连通检测）并辅以短期探活缓存判定本机已就绪（已启用 + 已安装 + 登录通过）Agent。
+- **2. 飞书发起任务与认领胶囊前置绑定引导（`devpulse-feishu` / `devpulse-hub` / `devpulse-runner` / `apps/desktop/src-tauri`）**：
+  - `devpulse-feishu` 新增 `need_agent_card` 与 `capsule_need_agent_card` 橙色引导卡。
+  - 个人飞书机器人建任务/续接/确认执行前先检本机就绪 Agent；无就绪 Agent 时直接回发引导卡并触发桌面端 `AgentSetupRequired` 弹窗，不创建失败任务。
+  - 团队 Hub 与 `HubDispatchBridge` 双重前置守卫：在线设备上报 `agent_ready=0` 时，群聊 `@机器人` 派活或卡片点「认领并分析 / 接手并分析 / 开始分析」立即返回绑定引导卡（保留认领态，不创建失败派活）并向桌面端推送 `feishu_need_agent`；离线入队派活在桌面端上线领取前同样复检就绪态并上报 `need_agent`，零启动报错。
+- **3. 桌面端全入口去默认 Agent 与引导体验（`apps/desktop`）**：
+  - 移除设置页「默认 Agent / 设为默认」及新任务、概览、环境自检、问知识库、需求拆解、历史总结中的 `codex` 默认回退；`AgentPicker` 空态展示「选择 Agent」并标注各 Agent 就绪状态。
+  - 新增 `AgentReadyGuardBanner` 与 `AgentSetupRequiredModal`：新任务发送、任务续聊、待认领池「认领并让 Agent 开工」、胶囊「恢复并启动任务」与飞书文档转任务前统一校验就绪态，未选择或所选未就绪时引导一键切换已就绪 Agent 或直达「设置 → Agent」（待认领池支持「仅认领，暂不开工」）；全局监听 `agent_setup_required` 弹出绑定入口。
+- **4. 验证与文档同步**：`ai-sandbox` 远端 `cargo clippy` 与全量 Rust 单测通过（`devpulse-core` / `devpulse-feishu` / `devpulse-hub` 121/121 + e2e / `devpulse-runner` 346/346），本机 `devpulse-desktop` 58/58 通过，前端 Vitest 77 文件 367/367 与生产构建通过；同步更新 `README.md`、`README.en.md`、`docs/getting-started.md`、`docs/feishu-docs.md`、`CHANGELOG.md` 与在线入门手册（`gh-pages`）。
+
 ## devpulse：修复飞书设置三项 UI 排版与控件样式错位（v0.2.120）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端 UI 修复）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端样式与布局修复，不涉及 `devpulse-hub`、`devpulse-core` 或 `devpulse-runner` 任何改动；团队部署的 Hub 无需升级或重启，直接升级桌面端即可生效。

@@ -63,7 +63,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 ### Multi-agent dispatch
 
-- 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the others connect through ACP.
+- 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the others connect through ACP. No default agent (no silent Codex fallback): before creating or dispatching a task, DevPulse reuses local CLI discovery and login probes to verify readiness—if no agent is selected or the selected agent is not enabled/installed/signed in, it clearly prompts you to switch to a ready agent or jump to **Settings → Agent** instead of failing mid-start.
 - For WorkBuddy Code, select **CodeBuddy** (`codebuddy --acp`). Sign in locally and verify that your CLI supports this flag.
 - Run tasks in an isolated Git worktree by default, directly in the project folder, or in a scratch session. Binding a local repository immediately preflights worktree readiness (Git/worktree support, lock files, path permissions, free disk space) to pick the default mode, with a second safeguard check at task creation; if worktrees are unavailable, DevPulse automatically falls back to in-place editing without failing the turn, clearly displays the active mode, fallback reason, and branch-protection notice (including protected branches), and lets you re-check to restore worktree isolation once fixed.
 - Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace and starts a fresh agent session.
@@ -76,7 +76,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 - **Team**: an admin enables one shared bot in 3 steps (scan, open it to colleagues, add it to a group). Members never create their own bot and bind in 2 steps: send the prepared phrase to the bot, then confirm their identity. Feishu nicknames are filled in automatically, falling back to the existing display name.
 - **Linking tables and docs**: add the bot to the document, then paste the link. DevPulse checks access immediately and offers a direct fix when something is missing.
 - Mention the bot in a group chat to file a ticket into the Feishu Bitable and the team claim pool without starting any local agent automatically; mention both the bot and a teammate to assign directly.
-- Claim a ticket on its own or claim and launch read-only analysis immediately; release it back to the pool anytime with full read-back verification.
+- Claim a ticket on its own or claim and launch read-only analysis immediately; release it back to the pool anytime with full read-back verification. When starting a task from Feishu or claiming a capsule/pool item to work on while the claimer has no ready local agent, both the Feishu card and desktop app prompt to bind/sign in an agent first (preserving the claim with a direct **Settings → Agent** entry and a **Claim only** / **Ready, start analysis** option) instead of starting and failing.
 - Even teammates who have not bound a DevPulse account can supplement details via reply or cancel their own ticket.
 
 ### Requirement splitting & drift detection
