@@ -23,6 +23,7 @@ covers:
 # devpulse：个人与团队飞书绑定流程简化及新人引导重设计方案
 
 > **方案基线**：`main@1dc6d8f`（v0.2.112，2026-12-28）  
+> **落地状态**：P0 已于 v0.2.115 落地（设置左栏先更名为「飞书」，与「飞书文档」的合并及其余 P1 项待实施）  
 > **任务性质**：纯产品与交互架构设计方案（本回合不改动业务代码；标注 `search_only: true` 避免常规编码派活误注入首轮上下文）  
 > **视觉与令牌约束**：严格遵循 [design-system.md](design-system.md) v2 双主题语义令牌与原创合规红线  
 > **参考交互模式说明**：已实际访问参考站 **`https://mira.pro`**（原名 Mirasim，多人 AI Agent 协作工作台），逐项走查其官网中文页（`mira.pro/zh`）、免登录网页交互引导页（`mira.pro/zh/demo?from=hero`）及快速上手与团队协作文档（`mira.pro/docs/zh/quickstart`、`mira.pro/docs/zh/team`），提炼其真实的顶部胶囊步骤轨、就近微提示信标（Whisper + Beacon）、已就绪项自动跳过、「还差一步」语境回跳卡与角色清单隔离机制（详见第 **2.6 节**），并在严守 [design-system.md](design-system.md) 原创合规红线的前提下合入本方案。
