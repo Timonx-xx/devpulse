@@ -86,6 +86,8 @@ const MEASURE = `(() => {
   const brief = (o) => Object.fromEntries(Object.entries(o).sort((a, b) => parseFloat(a[0]) - parseFloat(b[0])).map(([k, v]) => [k, [...new Set(v)].slice(0, 6)]));
   return {
     fonts: brief(fonts), heights: brief(heights), stdHeights: brief(stdHeights),
+    theme: document.documentElement.dataset.theme || "",
+    bgRgb: getComputedStyle(document.body).backgroundColor,
     firstTaskY: Math.round(rows[0]?.getBoundingClientRect().top ?? 0),
     tasksVisible: rows.filter((e) => e.getBoundingClientRect().bottom <= foot).length,
     overflowX: document.documentElement.scrollWidth > innerWidth,
@@ -150,7 +152,7 @@ await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "devpulse-visual-chrome-"));
-const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--hide-scrollbars", "--force-color-profile=srgb"], { stdio: ["ignore", "ignore", "pipe"] });
+const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--hide-scrollbars", "--force-color-profile=srgb"], { stdio: ["ignore", "ignore", "pipe"] });
 const port = await new Promise((ok, bad) => {
   let log = "";
   chrome.stderr.on("data", (d) => { log += d; const m = log.match(/127\.0\.0\.1:(\d+)\/devtools/); if (m) ok(Number(m[1])); });
@@ -167,7 +169,12 @@ async function capture(theme, [name, view, action, scene = {}]) {
   try {
     await tab.send("Page.enable");
     await tab.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
-    await tab.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await tab.send("Emulation.setEmulatedMedia", {
+      features: [
+        { name: "prefers-reduced-motion", value: "reduce" },
+        { name: "prefers-color-scheme", value: theme },
+      ],
+    });
     await tab.send("Emulation.setUserAgentOverride", { userAgent: osName === "mac" ? "Mozilla/5.0 (Macintosh) Chrome/140" : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140", platform: osName === "mac" ? "MacIntel" : "Win32" });
     await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: `
       window.__OS = ${JSON.stringify(osName === "mac" ? "macos" : "windows")};
@@ -184,10 +191,18 @@ async function capture(theme, [name, view, action, scene = {}]) {
     await sleep(900);
     for (const step of [action ?? []].flat()) { await tab.eval(step); await sleep(600); }
     const m = await tab.eval(MEASURE);
-    const shot = await tab.send("Page.captureScreenshot", { format: "png" });
+    await tab.send("Page.bringToFront");
+    const shot = await tab.send("Page.captureScreenshot", { format: "png", fromSurface: true });
     fs.writeFileSync(path.join(outDir, `${name}-${theme}.png`), Buffer.from(shot.data, "base64"));
     if (m.fatal) failures.push(`${name}/${theme}: 进入兜底页`);
     if (m.overflowX) failures.push(`${name}/${theme}: 横向溢出`);
+    if (m.theme !== theme) failures.push(`${name}/${theme}: 实际主题为 ${m.theme || "(空)"}，与预期 ${theme} 不符`);
+    const rgb = m.bgRgb?.match(/\d+/g)?.map(Number);
+    if (rgb && rgb.length >= 3) {
+      const luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+      if (theme === "light" && luma < 180) failures.push(`${name}/${theme}: 浅色截图背景过暗（${m.bgRgb}），疑似串入深色主题`);
+      if (theme === "dark" && luma > 80) failures.push(`${name}/${theme}: 深色截图背景过亮（${m.bgRgb}），疑似串入浅色主题`);
+    }
     if (!manual) {
       if (theme === "light") report[name] = m;
       else report[`${name}:dark`] = m;
@@ -196,7 +211,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
       if (fractional.length) failures.push(`${name}/${theme}: 非整数字号 ${fractional.join(" ")}`);
       if (sizes.length > MAX_FONT_SIZES) failures.push(`${name}/${theme}: 同屏 ${sizes.length} 种字号（上限 ${MAX_FONT_SIZES}）`);
       const stdH = Object.keys(m.stdHeights).map(Number);
-      const ALLOWED_H = new Set([24, 28, 32, 34]);
+      const ALLOWED_H = new Set([24, 28, 32]);
       const offH = stdH.filter((h) => !ALLOWED_H.has(h));
       if (offH.length) failures.push(`${name}/${theme}: 非标准控件高度 ${offH.join("/")}px（标准 24/28/32px）`);
       if (stdH.length > 3) failures.push(`${name}/${theme}: 同屏 ${stdH.length} 种标准控件高度（上限 3）`);
@@ -212,9 +227,17 @@ async function capture(theme, [name, view, action, scene = {}]) {
 
 try {
   await fetch(base);
-  const jobs = (manual ? ["light"] : ["light", "dark"]).flatMap((theme) => VIEWS.map((v) => [theme, v]));
-  await capture(...jobs.shift()); // 首个界面先跑，预热依赖预构建
-  await Promise.all((manual ? [0] : [0, 1, 2, 3]).map(async () => { while (jobs.length) await capture(...jobs.shift()); }));
+  // 深浅主题分批执行，避免同源并发标签页互相覆盖 localStorage("dp.theme")
+  const themes = manual ? ["light"] : ["light", "dark"];
+  let warmed = false;
+  for (const theme of themes) {
+    const jobs = VIEWS.map((v) => [theme, v]);
+    if (!warmed && jobs.length) {
+      await capture(...jobs.shift()); // 首个界面先跑，预热依赖预构建
+      warmed = true;
+    }
+    await Promise.all((manual ? [0] : [0, 1, 2, 3]).map(async () => { while (jobs.length) await capture(...jobs.shift()); }));
+  }
 } finally {
   const gone = new Promise((ok) => chrome.once("exit", ok));
   chrome.kill();
