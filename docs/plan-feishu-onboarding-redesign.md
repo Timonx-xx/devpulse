@@ -10,8 +10,10 @@ covers:
   - "apps/desktop/src/pages/TeamFeishuSection.tsx"
   - "apps/desktop/src/pages/FeishuPage.tsx"
   - "apps/desktop/src/pages/TeamPage.tsx"
-  - "apps/desktop/src/components/FeishuBindGuide.tsx"
-  - "apps/desktop/src/components/FeishuPipeline.tsx"
+  - "apps/desktop/src/components/FeishuWizard.tsx"
+  - "apps/desktop/src/components/FeishuSteadyCard.tsx"
+  - "apps/desktop/src/components/FeishuDocProbeField.tsx"
+  - "crates/devpulse-runner/src/feishu/single_app.rs"
   - "crates/devpulse-feishu/src/register.rs"
   - "crates/devpulse-feishu/src/api.rs"
   - "crates/devpulse-runner/src/feishu/mod.rs"
@@ -23,7 +25,7 @@ covers:
 # devpulse：个人与团队飞书绑定流程简化及新人引导重设计方案
 
 > **方案基线**：`main@1dc6d8f`（v0.2.112，2026-12-28）  
-> **落地状态**：P0 已于 v0.2.115 落地（设置左栏先更名为「飞书」，与「飞书文档」的合并及其余 P1 项待实施）  
+> **落地状态**：P0 已于 v0.2.115 落地；P1 已于 v0.2.119 全部落地（与方案的差异见 3.6 节）  
 > **任务性质**：纯产品与交互架构设计方案（本回合不改动业务代码；标注 `search_only: true` 避免常规编码派活误注入首轮上下文）  
 > **视觉与令牌约束**：严格遵循 [design-system.md](design-system.md) v2 双主题语义令牌与原创合规红线  
 > **参考交互模式说明**：已实际访问参考站 **`https://mira.pro`**（原名 Mirasim，多人 AI Agent 协作工作台），逐项走查其官网中文页（`mira.pro/zh`）、免登录网页交互引导页（`mira.pro/zh/demo?from=hero`）及快速上手与团队协作文档（`mira.pro/docs/zh/quickstart`、`mira.pro/docs/zh/team`），提炼其真实的顶部胶囊步骤轨、就近微提示信标（Whisper + Beacon）、已就绪项自动跳过、「还差一步」语境回跳卡与角色清单隔离机制（详见第 **2.6 节**），并在严守 [design-system.md](design-system.md) 原创合规红线的前提下合入本方案。
@@ -503,3 +505,10 @@ flowchart TD
    - **团队管理员**：从空状态到团队机器人进群可用 **≤ 3 步**（不设耗时秒数门禁）；每步飞书侧操作生效后，桌面端在窗口回焦或后台轮询周期内自动亮绿推进，无需手点刷新或人工自证按钮；
    - **存量迁移门禁**：模拟 S1 / S2 / S3 / S4 四类存量 `meta` + `.feishu-vault.enc` 数据升级启动后，既有聊天连接、文档轮询与 OAuth 令牌 **0 报错、0 丢失**，异源双应用（S4）绝不发生静默覆盖。
 4. **双主题视觉门禁**：新增胶囊步骤轨、就近微提示、绿勾步骤条与稳态总览卡 100% 复用 `palette.css` v2 标准语义令牌（`--bg-raised`、`--bg-popover`、`--accent-subtle`、`--accent-border-strong`、`--success-*`、`--warning-*`、`--light-running`），深浅双主题全矩阵对比度通过 `palette_contrast.test.ts`（`≥ 4.5:1`）。
+
+### 3.6 P1 落地记录与方案差异（v0.2.119）
+
+1. **「开放给同事」不以机器人已发布为准**：发布成功只说明机器人可用，不能证明同事看得到。Hub 改为读取线上版本的真实可见名单，或以其他成员绑定成功为证据；查不到时保持未确认，不变绿，管理员可先继续下一步。旧版 Hub 无此接口时仍显示手动确认按钮。
+2. **单应用用「空的文档配置」表示共用**，不把同一份凭据写进两处，避免两份密钥不一致。共用期间更换聊天机器人时，旧应用会保留下来继续读文档，由用户决定是否合并。
+3. **成员核对身份**可用确认卡，也可直接点「身份无误，完成绑定」：核对名字只能由本人判断，不属于系统可探测的状态。
+4. **未做真实飞书租户验证**：可见名单、待审批状态与文档核验使用模拟飞书接口测试；真实租户的字段差异会落到「未确认」，不会误报成功。
