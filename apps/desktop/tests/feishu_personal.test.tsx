@@ -121,6 +121,11 @@ test("S0 新用户：全程 2 步，扫码接通亮绿 0.8 秒后自动进入第
   const whisper = container.querySelector(".fw-whisper");
   expect(whisper?.tagName).toBe("SPAN");
   expect(whisper?.textContent).toBe("点一下，用手机扫");
+  const secretRow = container.querySelector(".feishu-secret-row");
+  expect(secretRow?.querySelector('input.input[aria-label="机器人名称"]')).not.toBeNull();
+  const brandSelect = secretRow?.querySelector('button.select[title="飞书平台"]');
+  expect(brandSelect?.textContent).toContain("飞书（国内版）");
+  expect(brandSelect?.querySelector(".select-c")).not.toBeNull();
   expect(text()).not.toMatch(JARGON);
   expect(text()).not.toContain("高级设置");
 

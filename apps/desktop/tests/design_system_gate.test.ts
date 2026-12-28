@@ -147,4 +147,12 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
       /\.fw-whisper\s*\{[^}]*border:\s*0;[^}]*border-radius:\s*0;[^}]*background:\s*transparent;[^}]*pointer-events:\s*none;/,
     );
   });
+
+  test("飞书平台下拉框具备输入框同款边框、背景与下拉箭头，且 32px 等高对齐", () => {
+    expect(stylesCss).toMatch(/\.feishu-secret-row \.input\s*\{[^}]*height:\s*32px;/);
+    expect(stylesCss).toMatch(
+      /\.feishu-secret-row \.select:not\(\.block\)\s*\{[^}]*height:\s*32px;[^}]*background:\s*var\(--bg-raised\);[^}]*box-shadow:\s*inset 0 0 0 1px var\(--border-strong\);/,
+    );
+    expect(stylesCss).toMatch(/\.feishu-secret-row \.select:not\(\.block\) \.select-c\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;/);
+  });
 });

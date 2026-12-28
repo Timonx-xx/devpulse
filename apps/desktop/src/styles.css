@@ -1335,7 +1335,7 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 
 /* ---------- 飞书文档绑定 ---------- */
 .feishu-secret-row { display: flex; align-items: center; gap: 8px; width: 100%; }
-.feishu-secret-row .input { flex: 1; min-width: 0; }
+.feishu-secret-row .input { flex: 1; min-width: 0; height: 32px; }
 .feishu-uri { max-width: 280px; font-size: 11.5px; color: var(--text-primary); background: var(--fill-hover); padding: 2px 7px; border-radius: 6px; }
 .feishu-callback-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border-radius: var(--r-md); background: var(--bg-editor); border: 1px solid var(--border-subtle); }
 .feishu-callback-code { flex: 1; min-width: 0; font-size: 12px; line-height: 1.5; color: var(--text-primary); overflow-x: auto; white-space: nowrap; }
@@ -2762,6 +2762,13 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .fw-list { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.6; color: var(--text-primary); }
 .fw-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .fw-whisper { display: inline-flex; align-items: center; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--text-tertiary); font-size: 12px; line-height: 1.5; cursor: default; pointer-events: none; user-select: none; }
+.feishu-secret-row .select:not(.block) { flex: none; justify-content: space-between; gap: 8px; height: 32px; min-height: 32px; min-width: 136px; padding: 0 10px 0 11px; background: var(--bg-raised); box-shadow: inset 0 0 0 1px var(--border-strong); color: var(--text-primary); cursor: pointer; }
+.feishu-secret-row .select:not(.block):hover:not(:disabled) { background: var(--bg-btn-hover); box-shadow: inset 0 0 0 1px var(--border-selected); color: var(--text-primary); }
+.feishu-secret-row .select:not(.block):active:not(:disabled) { background: var(--bg-btn-active); transition-duration: 80ms; }
+.feishu-secret-row .select:not(.block).open, .feishu-secret-row .select:not(.block):focus-visible { outline: none; background: var(--bg-raised); box-shadow: var(--focus-ring-input); color: var(--text-primary); }
+.feishu-secret-row .select:not(.block):disabled { background: var(--bg-disabled); color: var(--text-disabled); box-shadow: inset 0 0 0 1px var(--border-disabled); cursor: not-allowed; }
+.feishu-secret-row .select:not(.block) .select-c { flex: none; width: 14px; height: 14px; color: var(--text-secondary); transition: transform var(--t-fast), color var(--t-fast); }
+.feishu-secret-row .select:not(.block).open .select-c { transform: rotate(180deg); color: var(--text-primary); }
 .fw-wait, .fw-ok { display: flex; align-items: center; gap: 8px; padding: 8px 11px; border-radius: var(--r-md); font-size: 12.5px; line-height: 1.5; }
 .fw-wait { background: var(--fill-hover); color: var(--text-secondary); }
 .fw-ok { border: 1px solid var(--success-border); background: var(--success-subtle); color: var(--success-text); }
