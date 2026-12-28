@@ -1,5 +1,19 @@
 # 变更记录
 
+## devpulse：独立工作区绑定预检、建任务兜底自动降级与分支保护提示（v0.2.116）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端与本机引擎升级）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次改动仅涉及本机 SQLite `project_checkouts`（追加纯本机迁移 0018，不进入 `change_log`、不跨设备同步）、`devpulse-runner` 预检降级引擎与桌面端界面，不涉及 `devpulse-hub` 接口或数据结构；旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
+- **1. 根因修复与独立工作区四维预检（`devpulse-core` / `devpulse-runner`）**：
+  - 此前 `add_project` / `bind_project_path` 未对目录执行独立工作区预检，且 `Engine::prepare_workspace` 在 `git::add_worktree_from` 报错后直接写入 `workspace_failed` 失败回合并中止任务，同时未在 `worktree add` 前执行 `git worktree prune`。
+  - 新增 `git::preflight_worktree` 四维预检（Git 与 worktree 支持/空仓/`safe.directory`/`devpulse` 分支冲突、`.git/*.lock` 残留锁文件、`.git` 与执行区目录读写权限、跨平台磁盘可用空间），并在 `add_worktree_from` 前置安全 `git worktree prune`；新增本机迁移 0018 持久化各项目 `default_workspace_mode` 与 `worktree_preflight`。
+- **2. 绑定即定默认模式 + 建任务兜底复检与自动降级（`devpulse-runner` / `apps/desktop/src-tauri`）**：
+  - 绑定或添加本地目录时立刻执行预检并决定默认工作方式；新增 `recheck_project_worktree` 命令支持修复环境后一键复检恢复独立工作区。
+  - 建任务（含桌面端、协作胶囊与飞书派活）执行兜底复检；当预检不通过或运行期 `git worktree add` 失败时，自动清理残留并原子切换会话为 `in_place`（原项目目录）继续执行而非直接失败，同时持久化 `WorkspaceFallbackInfo`、发送 `warn` 通知并在首轮步骤流写入显性 `workspace_fallback` Notice（显式指定不存在 `base_ref` 时仍按原契约阻断报错）。
+- **3. 界面明示当前模式与分支保护提示（`apps/desktop`）**：
+  - 绑定目录降级时弹出明确告警 Toast（不静默）；新任务页自动按预检同步默认工作方式，展示当前模式、降级原因、分支保护提示、可展开「查看原因」与「重新检测」入口；设置页与团队项目列表标注默认降级状态并支持重检。
+  - 任务页顶栏明示当前模式徽章（`隔离工作区` / `直接改原目录 · 已降级` / `直接改原目录`），会话顶部与步骤流持久展示降级原因、当前分支（含受保护分支标注）与分支保护提醒，并向 Agent 动态上下文注入原目录分支保护红线。
+- **4. 回归验证**：新增 `devpulse-core`（预检与降级持久化）、`devpulse-runner`（四维预检 + 锁文件自动降级与恢复全链路）、`devpulse-desktop`（绑定预检与重检恢复）与前端 `tests/worktree_preflight_fallback.test.tsx` 回归测试，全量测试与构建通过。
+
 ## devpulse：飞书绑定简化 P0（v0.2.115）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端升级）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：只改桌面端界面与本机报错文案，不涉及 `devpulse-hub` 接口或数据结构。机器人在飞书里回复的文字由 Hub 发出，本次未改，仍称「绑定码」，与桌面端的「绑定口令」是同一个东西。
