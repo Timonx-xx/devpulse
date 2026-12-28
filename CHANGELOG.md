@@ -4,6 +4,10 @@
 
 ## 近期重点版本速览
 
+### [v0.2.112](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.112)（纯清理版 · 无需升级 Hub）
+- **示例项目名脱敏与规范化**：测试样例、Rust/Tauri 单元测试与优化方案文档中的具体项目名称及示例仓库路径统一替换为通用示例（`示例项目` / `demo-project`），保持全部测试语义与断言完整。
+- **公开仓历史重写清理**：重写公开仓主线提交历史以彻底清除历史提交中的残留示例名称，既有 Release 标签产物与客户端自动更新端点保持不变。
+
 ### [v0.2.111](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.111)（纯桌面端升级）
 - **任务进度清单 UI**：复刻 Hermesh 进度清单体验，当前回合停靠于输入框上方常驻展示进度环、细进度轨、`已完成/总计` 等宽计数与折叠态当前步骤预览，全完成自动折叠为单行，历史回合以可折叠清单卡保留在步骤流中。
 - **全引擎计划同步**：打通 Codex、ACP 与 Claude Code（`TodoWrite` / `TaskCreate` / `TaskUpdate`）实时计划同步与回合末快照落库。

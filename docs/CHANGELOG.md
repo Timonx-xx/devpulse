@@ -1,5 +1,11 @@
 # 变更记录
 
+## devpulse：公开仓示例项目名清理与历史脱敏（v0.2.112）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯清理版）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为公开仓测试样例、方案文档示例名规范化与历史脱敏清理版本，不涉及 `devpulse-hub` 接口、数据结构或桌面端运行时行为变更，旧版 Hub 无需重启或升级。
+- **1. 测试样例与方案文档脱敏（`devpulse-core` / `devpulse-runner` / `apps/desktop` / `docs`）**：将 10 个测试与源码单测文件及 `docs/plan-injection-optimization.md` 中的具体项目名、团队名与示例路径统一替换为通用示例（`示例项目` / `demo-project` / `示例团队`），同步校验全部 Rust 与前端单元测试通过。
+- **2. 公开仓主线历史重写**：使用 `git filter-repo` 重写公开仓 `main` 分支完整提交历史，全仓及全部历史提交关键词复扫零命中；既有 Release 标签产物与客户端自动更新端点保持不变。
+
 ## devpulse：任务进度清单 UI 与全引擎计划同步（v0.2.111）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端与本机 Runner 升级）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端 UI 与本机 `devpulse-runner` 计划同步升级，不涉及 `devpulse-hub` 接口或数据库结构变更，旧版 Hub 无需重启或升级，直接升级桌面端即可生效。
