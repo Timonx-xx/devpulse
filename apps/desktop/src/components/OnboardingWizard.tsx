@@ -468,11 +468,11 @@ export function OnboardingWizard({
                   className={"ob-choice-card ob-sample-card" + (sel ? " sel" : "")}
                   onClick={() => setSelectedSampleId(s.id)}
                 >
-                  <div className="ob-choice-top">
-                    <b>{s.title}</b>
-                    <span className="pill team-st-ok">{s.badge}</span>
+                  <div className="nt-sample-title">{s.title}</div>
+                  <p className="nt-sample-desc">{s.desc}</p>
+                  <div className="nt-sample-foot">
+                    <span className="nt-sample-badge">{s.badge}</span>
                   </div>
-                  <div className="ob-choice-desc muted small">{s.desc}</div>
                 </button>
               );
             })}

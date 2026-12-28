@@ -1299,11 +1299,11 @@ export function NewTaskPage({
                     className="nt-sample-card"
                     onClick={() => applySampleTask(s, false)}
                   >
-                    <div className="nt-sample-top">
-                      <b>{s.title}</b>
-                      <span className="pill team-st-ok">{s.badge}</span>
+                    <div className="nt-sample-title">{s.title}</div>
+                    <p className="nt-sample-desc">{s.desc}</p>
+                    <div className="nt-sample-foot">
+                      <span className="nt-sample-badge">{s.badge}</span>
                     </div>
-                    <div className="muted small">{s.desc}</div>
                   </button>
                 ))}
               </div>

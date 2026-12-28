@@ -284,6 +284,11 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     expect(samples).not.toBeNull();
     const cards = samples!.querySelectorAll(".nt-sample-card");
     expect(cards.length).toBe(3);
+    for (const card of cards) {
+      expect(card.querySelector(".nt-sample-title")?.textContent?.trim().length).toBeGreaterThan(0);
+      expect(card.querySelector(".nt-sample-desc")?.textContent?.trim().length).toBeGreaterThan(0);
+      expect(card.querySelector(".nt-sample-foot .nt-sample-badge")?.textContent?.trim().length).toBeGreaterThan(0);
+    }
 
     // 3. 点击「不再显示」立即隐藏并持久化记住
     const dismissBtn = host.querySelector<HTMLButtonElement>('[data-testid="nt-samples-dismiss"]')!;

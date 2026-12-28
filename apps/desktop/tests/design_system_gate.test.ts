@@ -114,4 +114,21 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     expect(stylesCss).toContain("@media (max-width: 720px)");
     expect(stylesCss).toContain(".dialog-f { display: flex; flex-wrap: wrap;");
   });
+
+  test("示例任务卡片三列等高对齐、标签底槽固定且严格绑定双主题设计令牌", () => {
+    expect(stylesCss).toMatch(
+      /\.ob-sample-grid,\s*\.nt-sample-grid\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);[^}]*align-items:\s*stretch;/,
+    );
+    expect(stylesCss).toMatch(
+      /\.ob-sample-card,\s*\.nt-sample-card\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*height:\s*100%;/,
+    );
+    expect(stylesCss).toMatch(/\.nt-sample-foot\s*\{[^}]*margin-top:\s*auto;/);
+    expect(stylesCss).toMatch(
+      /\.nt-sample-card\s*\{[^}]*background:\s*var\(--bg-surface\);/,
+    );
+    expect(stylesCss).toMatch(
+      /\.nt-sample-badge\s*\{[^}]*background:\s*var\(--success-subtle\);[^}]*color:\s*var\(--success-text\);[^}]*border:\s*1px solid var\(--success-border\);/,
+    );
+    expect(stylesCss).toContain(".nt-stage.narrow-stage .nt-sample-grid { grid-template-columns: minmax(0, 1fr); }");
+  });
 });
