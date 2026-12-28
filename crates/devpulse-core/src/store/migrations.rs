@@ -391,4 +391,9 @@ WHERE json_valid(raw_meta) AND (
     super::highlights::SCHEMA,
     // 0017 —— 团队飞书派活的本机关联与结果待发队列，仅本机使用
     super::hub_dispatch::SCHEMA,
+    // 0018 —— 绑定目录时的独立工作区预检结果与默认工作方式（仅本机 project_checkouts，不同步）
+    r#"
+ALTER TABLE project_checkouts ADD COLUMN default_workspace_mode TEXT NOT NULL DEFAULT 'worktree';
+ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
+"#,
 ];

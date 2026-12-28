@@ -1020,3 +1020,71 @@ fn task_briefs_returns_cached_diff_line_totals() {
     assert_eq!(brief_after.additions, Some(128));
     assert_eq!(brief_after.deletions, Some(45));
 }
+
+#[test]
+fn project_worktree_preflight_and_session_fallback_persist_locally() {
+    let (mut s, pid) = store_with_project();
+    let initial = s.get_project(&pid).unwrap();
+    assert_eq!(initial.default_workspace_mode, Some(WorkspaceMode::Worktree));
+    assert!(initial.worktree_preflight.is_none());
+
+    let preflight = WorktreePreflight {
+        supported: false,
+        recommended_mode: WorkspaceMode::InPlace,
+        reason: Some("检测到锁文件 .git/index.lock".into()),
+        raw_error: Some("index.lock exists".into()),
+        suggestions: vec!["清理残留锁文件".into()],
+        checks: vec![WorktreePreflightCheck {
+            id: "lock_files".into(),
+            label: "仓库锁文件".into(),
+            ok: false,
+            detail: "检测到 .git/index.lock".into(),
+            raw_error: None,
+        }],
+        current_branch: Some("feat".into()),
+        protected_branch: false,
+        branch_protection_notice: Some("分支保护提醒：当前在 feat 分支直接修改原目录".into()),
+        checked_at: 1_700_000_000_000,
+    };
+    let updated = s.set_project_worktree_preflight(&pid, &preflight).unwrap();
+    assert_eq!(updated.default_workspace_mode, Some(WorkspaceMode::InPlace));
+    assert_eq!(updated.worktree_preflight.as_ref(), Some(&preflight));
+
+    // 换绑不同目录时自动重置旧预检，避免沿用过期结论
+    let rebound = s.bind_project_checkout(&pid, "/tmp/demo-other").unwrap();
+    assert_eq!(rebound.default_workspace_mode, Some(WorkspaceMode::Worktree));
+    assert!(rebound.worktree_preflight.is_none());
+
+    // 会话工作区自动降级回写模式 + 持久化 fallback 信息，随 task_detail 一起返回
+    let detail = s
+        .create_task(&NewTask {
+            title: Some("降级测试".into()),
+            project_id: Some(pid.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let sid = detail.sessions[0].id.clone();
+    assert_eq!(detail.sessions[0].workspace_mode, WorkspaceMode::Worktree);
+    let sess = s
+        .set_session_workspace_with_mode(&sid, WorkspaceMode::InPlace, "/tmp/demo-other", Some("feat"), Some("abc123"))
+        .unwrap();
+    assert_eq!(sess.workspace_mode, WorkspaceMode::InPlace);
+    let fb = WorkspaceFallbackInfo {
+        source: "runtime_fallback".into(),
+        reason: "独立工作区创建失败，已自动降级为直接修改原项目目录".into(),
+        raw_error: Some("fatal: Unable to create index.lock".into()),
+        branch: Some("feat".into()),
+        protected_branch: false,
+        branch_protection_notice: "分支保护提醒：当前在原项目目录的「feat」分支修改".into(),
+        occurred_at: 1_700_000_000_123,
+    };
+    s.set_session_workspace_fallback(&sid, Some(&fb)).unwrap();
+    let loaded = s.task_detail(&detail.task.id).unwrap();
+    assert_eq!(loaded.sessions[0].workspace_mode, WorkspaceMode::InPlace);
+    assert_eq!(loaded.workspace_fallback.as_ref(), Some(&fb));
+
+    // 解绑目录后清空预检展示
+    let unbound = s.unbind_project_checkout(&pid).unwrap();
+    assert_eq!(unbound.default_workspace_mode, None);
+    assert!(unbound.worktree_preflight.is_none());
+}

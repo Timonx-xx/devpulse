@@ -2185,6 +2185,8 @@ mod tests {
                 rev: 1,
             },
             local_path: path.map(str::to_string),
+            default_workspace_mode: None,
+            worktree_preflight: None,
             group_id: None,
             merged_ids: vec![],
         };

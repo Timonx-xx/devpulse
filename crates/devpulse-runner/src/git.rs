@@ -571,6 +571,8 @@ pub fn add_worktree_from(repo: &Path, dir: &Path, branch: &str, base_ref: Option
         _ => clean_dir.clone(),
     };
     let d = effective_dir.to_string_lossy();
+    // 先清理失效/残留的 worktree 登记记录，避免历史删除或移动的 worktree 元数据阻断新建
+    let _ = run(effective_repo, &["worktree", "prune"]);
     run(effective_repo, &["worktree", "add", "-b", branch, &d, &base])?;
     if parent_guard.as_ref().is_some_and(|g| g.alias_mapping().is_some())
         || repo_guard.alias_mapping().is_some()
@@ -580,6 +582,514 @@ pub fn add_worktree_from(repo: &Path, dir: &Path, branch: &str, base_ref: Option
     drop(parent_guard);
     drop(repo_guard);
     Ok(base)
+}
+
+/// 隔离工作区预检建议的最低磁盘可用空间（256 MiB）。
+pub const MIN_WORKTREE_FREE_DISK_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 判断分支名是否属于常见受保护主干/发布分支（用于在自动降级或直接改原目录时加强保护提醒）。
+pub fn is_protected_branch(branch: Option<&str>) -> bool {
+    let Some(raw) = branch.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let low = raw.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "main" | "master" | "develop" | "dev" | "prod" | "production" | "trunk" | "staging"
+    ) || low.starts_with("release/")
+        || low.starts_with("release-")
+        || low.starts_with("hotfix/")
+        || low.starts_with("prod/")
+        || low.starts_with("production/")
+}
+
+/// 生成降级或直接改原项目目录时的分支保护提示文案，返回 `(是否受保护分支, 提示文案)`。
+pub fn format_branch_protection_notice(branch: Option<&str>) -> (bool, String) {
+    let clean = branch.map(str::trim).filter(|s| !s.is_empty());
+    let protected = is_protected_branch(clean);
+    let notice = match (clean, protected) {
+        (Some(b), true) => format!(
+            "分支保护提醒：当前直接在受保护分支「{b}」的原项目目录修改（无独立工作区隔离）；严禁擅自切/删分支、git push 或改写历史，建议先切出开发分支或在提交前逐项核对改动。"
+        ),
+        (Some(b), false) => format!(
+            "分支保护提醒：当前直接在原项目目录的「{b}」分支修改，与你本地工作区共用文件；Agent 已被约束严禁擅自切/合/删分支或 git push，提交前请核对改动。"
+        ),
+        (None, _) => {
+            "目录保护提醒：当前直接在原项目目录修改（无独立工作区隔离）；Agent 已被约束严禁擅自切分支或执行破坏性 Git 操作，修改后请及时核对文件变更。"
+                .into()
+        }
+    };
+    (protected, notice)
+}
+
+/// 从 `git --version` 文本中解析 `(major, minor)`，用于判定是否支持 `git worktree`（需 >= 2.5）。
+fn parse_git_major_minor(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// 查询路径所在卷的可用磁盘字节数（跨平台零额外 crate 依赖；查询失败返回 `None` 不误拦截）。
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let clean = crate::storage::clean_path(existing);
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+        }
+        let prepared = devpulse_core::store::prepare_long_fs_path(&clean);
+        let wide: Vec<u16> = prepared.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let mut free_avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        // SAFETY: `wide` 为 NUL 结尾有效 UTF-16，三个输出指针均为有效本地 u64。
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+        };
+        if ok != 0 { Some(free_avail) } else { None }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("df");
+        cmd.args(["-Pk"])
+            .arg(&clean)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null());
+        let out = quiet_std(&mut cmd).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // POSIX `df -Pk` 输出第二行（或末行）字段：Filesystem 1024-blocks Used Available Capacity Mounted
+        let line = stdout.lines().rev().find(|l| !l.trim().is_empty())?;
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            return None;
+        }
+        let avail_kib = cols[3].parse::<u64>().ok()?;
+        avail_kib.checked_mul(1024)
+    }
+}
+
+fn resolve_git_dir_path(repo: &Path, flag: &str) -> Option<PathBuf> {
+    let raw = run(repo, &["rev-parse", flag]).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    Some(if p.is_absolute() {
+        crate::storage::clean_path(&p)
+    } else {
+        crate::storage::clean_path(&repo.join(p))
+    })
+}
+
+fn collect_git_lock_files(repo: &Path, git_dir: Option<&Path>, common_dir: Option<&Path>) -> Vec<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in [git_dir, common_dir].into_iter().flatten() {
+        if !dirs.iter().any(|x| x == d) {
+            dirs.push(d.to_path_buf());
+        }
+    }
+    let mut found: Vec<String> = Vec::new();
+    let mut record = |p: &Path| {
+        let label = p
+            .strip_prefix(repo)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| crate::storage::display_path(p));
+        if !found.iter().any(|x| x == &label) {
+            found.push(label);
+        }
+    };
+    const TOP_LOCKS: &[&str] = &[
+        "index.lock",
+        "HEAD.lock",
+        "packed-refs.lock",
+        "config.lock",
+        "shallow.lock",
+    ];
+    for dir in &dirs {
+        for name in TOP_LOCKS {
+            let p = dir.join(name);
+            if devpulse_core::store::prepare_long_fs_path(&p).exists() {
+                record(&p);
+            }
+        }
+        // 检查 refs/heads 与 refs/heads/devpulse 下的分支锁文件
+        for sub in ["refs/heads", "refs/heads/devpulse", "worktrees"] {
+            let sub_dir = dir.join(sub);
+            if let Ok(rd) = std::fs::read_dir(devpulse_core::store::prepare_long_fs_path(&sub_dir)) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".lock") {
+                        record(&entry.path());
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn probe_dir_writable(dir: &Path) -> std::result::Result<(), String> {
+    let probe_target = if devpulse_core::store::prepare_long_fs_path(dir).exists() {
+        dir.to_path_buf()
+    } else {
+        let Some(anc) = dir.ancestors().find(|p| devpulse_core::store::prepare_long_fs_path(p).exists()) else {
+            return Err(format!("目录及上级路径不存在：{}", crate::storage::display_path(dir)));
+        };
+        anc.to_path_buf()
+    };
+    let prepared_dir = devpulse_core::store::prepare_long_fs_path(&probe_target);
+    if !prepared_dir.is_dir() {
+        return Err(format!("目标路径不是目录：{}", crate::storage::display_path(&probe_target)));
+    }
+    let probe_file = prepared_dir.join(format!(".devpulse-wt-probe-{}", devpulse_core::ids::new_id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe_file) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe_file);
+            Ok(())
+        }
+        Err(e) => Err(format!("{}：{e}", crate::storage::display_path(&probe_target))),
+    }
+}
+
+/// 绑定目录与建任务兜底通用的独立工作区（git worktree）可用性预检。
+/// 依次检查：Git/worktree 支持、锁文件残留、路径读写权限、磁盘余量；不可用时给出降级原因与分支保护提示。
+pub fn preflight_worktree(repo: &Path, worktrees_root: &Path) -> devpulse_core::model::WorktreePreflight {
+    preflight_worktree_with_min_free_bytes(repo, worktrees_root, MIN_WORKTREE_FREE_DISK_BYTES)
+}
+
+/// 可配置最低可用磁盘阈值的独立工作区预检（便于回归测试覆盖低磁盘场景）。
+pub fn preflight_worktree_with_min_free_bytes(
+    repo: &Path,
+    worktrees_root: &Path,
+    min_free_bytes: u64,
+) -> devpulse_core::model::WorktreePreflight {
+    use devpulse_core::model::{WorkspaceMode, WorktreePreflight, WorktreePreflightCheck};
+
+    let checked_at = devpulse_core::ids::now_ms();
+    let mut checks: Vec<WorktreePreflightCheck> = Vec::with_capacity(4);
+    let mut suggestions: Vec<String> = Vec::new();
+    let mut add_suggestion = |s: String| {
+        if !suggestions.iter().any(|x| x == &s) {
+            suggestions.push(s);
+        }
+    };
+
+    let clean_repo = crate::storage::clean_path(repo);
+    let mut git_dir: Option<PathBuf> = None;
+    let mut common_dir: Option<PathBuf> = None;
+    let mut branch: Option<String> = None;
+    let mut is_valid_git_worktree = false;
+
+    // 1. Git 与 worktree 支持度检查
+    let git_probe = probe();
+    if !git_probe.ok {
+        let raw = git_probe.error.clone().or(git_probe.raw_output.clone());
+        checks.push(WorktreePreflightCheck {
+            id: "worktree_support".into(),
+            label: "Git 与 worktree 支持".into(),
+            ok: false,
+            detail: "本机未检测到可用 Git，无法创建隔离工作区".into(),
+            raw_error: raw,
+        });
+        add_suggestion("安装或修复本机 Git 后点击「重新检测」".into());
+    } else if git_probe
+        .version
+        .as_deref()
+        .and_then(parse_git_major_minor)
+        .is_some_and(|(maj, min)| maj < 2 || (maj == 2 && min < 5))
+    {
+        let ver = git_probe.version.clone().unwrap_or_default();
+        checks.push(WorktreePreflightCheck {
+            id: "worktree_support".into(),
+            label: "Git 与 worktree 支持".into(),
+            ok: false,
+            detail: format!("本机 Git 版本过旧（{ver}），需要 Git >= 2.5 才支持隔离工作区"),
+            raw_error: git_probe.raw_output,
+        });
+        add_suggestion("升级本机 Git 至 2.5 以上版本后点击「重新检测」".into());
+    } else if !devpulse_core::store::prepare_long_fs_path(&clean_repo).is_dir() {
+        checks.push(WorktreePreflightCheck {
+            id: "worktree_support".into(),
+            label: "Git 与 worktree 支持".into(),
+            ok: false,
+            detail: format!("项目目录不存在：{}", crate::storage::display_path(&clean_repo)),
+            raw_error: None,
+        });
+        add_suggestion("请重新选择有效的本地项目目录".into());
+    } else {
+        match run(&clean_repo, &["rev-parse", "--is-inside-work-tree"]) {
+            Ok(out) if out.trim() == "true" => {
+                branch = current_branch(&clean_repo);
+                git_dir = resolve_git_dir_path(&clean_repo, "--git-dir");
+                common_dir = resolve_git_dir_path(&clean_repo, "--git-common-dir");
+                let is_bare = run(&clean_repo, &["rev-parse", "--is-bare-repository"])
+                    .map(|s| s.trim() == "true")
+                    .unwrap_or(false);
+                if is_bare {
+                    checks.push(WorktreePreflightCheck {
+                        id: "worktree_support".into(),
+                        label: "Git 与 worktree 支持".into(),
+                        ok: false,
+                        detail: "当前目录是裸仓库（bare repo），不支持默认工作区隔离流程".into(),
+                        raw_error: None,
+                    });
+                } else if head_commit(&clean_repo).is_none() {
+                    checks.push(WorktreePreflightCheck {
+                        id: "worktree_support".into(),
+                        label: "Git 与 worktree 支持".into(),
+                        ok: false,
+                        detail: "当前 Git 仓库还没有任何提交（空仓库），无法基于 HEAD 建立隔离工作区".into(),
+                        raw_error: Some("fatal: ambiguous argument 'HEAD': unborn branch".into()),
+                    });
+                    add_suggestion("先在仓库做一次初始提交后点击「重新检测」，或直接使用原目录修改".into());
+                } else if let Err(e) = run(&clean_repo, &["worktree", "list", "--porcelain"]) {
+                    checks.push(WorktreePreflightCheck {
+                        id: "worktree_support".into(),
+                        label: "Git 与 worktree 支持".into(),
+                        ok: false,
+                        detail: "当前仓库执行 git worktree 失败，无法创建隔离工作区".into(),
+                        raw_error: Some(e.to_string()),
+                    });
+                    add_suggestion("查看原始报错修复仓库元数据后点击「重新检测」".into());
+                } else if branch_exists(&clean_repo, "devpulse") {
+                    checks.push(WorktreePreflightCheck {
+                        id: "worktree_support".into(),
+                        label: "Git 与 worktree 支持".into(),
+                        ok: false,
+                        detail: "仓库已存在名为 devpulse 的本地分支，与隔离工作区分支前缀 devpulse/* 冲突".into(),
+                        raw_error: Some("refs/heads/devpulse conflicts with refs/heads/devpulse/<id>".into()),
+                    });
+                    add_suggestion("重命名或删除本地分支 devpulse 后点击「重新检测」".into());
+                } else {
+                    is_valid_git_worktree = true;
+                    let ver_label = git_probe
+                        .version
+                        .as_deref()
+                        .map(|v| format!("Git {v} 支持隔离工作区"))
+                        .unwrap_or_else(|| "支持隔离工作区".into());
+                    checks.push(WorktreePreflightCheck {
+                        id: "worktree_support".into(),
+                        label: "Git 与 worktree 支持".into(),
+                        ok: true,
+                        detail: ver_label,
+                        raw_error: None,
+                    });
+                }
+            }
+            Ok(_) => {
+                checks.push(WorktreePreflightCheck {
+                    id: "worktree_support".into(),
+                    label: "Git 与 worktree 支持".into(),
+                    ok: false,
+                    detail: "当前目录不是有效 Git 工作树，无法创建隔离工作区".into(),
+                    raw_error: None,
+                });
+            }
+            Err(e) => {
+                let raw = e.to_string();
+                let low = raw.to_ascii_lowercase();
+                if low.contains("dubious ownership") {
+                    checks.push(WorktreePreflightCheck {
+                        id: "worktree_support".into(),
+                        label: "Git 与 worktree 支持".into(),
+                        ok: false,
+                        detail: "Git 安全策略拒绝访问该仓库（目录所有者不匹配 / safe.directory）".into(),
+                        raw_error: Some(raw),
+                    });
+                    add_suggestion(format!(
+                        "执行 git config --global --add safe.directory \"{}\" 后点击「重新检测」",
+                        crate::storage::display_path(&clean_repo)
+                    ));
+                } else {
+                    checks.push(WorktreePreflightCheck {
+                        id: "worktree_support".into(),
+                        label: "Git 与 worktree 支持".into(),
+                        ok: false,
+                        detail: "当前目录不是 Git 仓库（缺少 .git），无法创建隔离工作区".into(),
+                        raw_error: Some(raw),
+                    });
+                    add_suggestion("若需要隔离副本，请在仓库根目录执行 git init 并提交一次，或改选包含 .git 的目录".into());
+                }
+            }
+        }
+    }
+
+    // 2. 仓库锁文件检查
+    if git_dir.is_some() || common_dir.is_some() {
+        let locks = collect_git_lock_files(&clean_repo, git_dir.as_deref(), common_dir.as_deref());
+        if locks.is_empty() {
+            checks.push(WorktreePreflightCheck {
+                id: "lock_files".into(),
+                label: "仓库锁文件".into(),
+                ok: true,
+                detail: "未发现残留锁文件".into(),
+                raw_error: None,
+            });
+        } else {
+            let joined = locks.join("、");
+            checks.push(WorktreePreflightCheck {
+                id: "lock_files".into(),
+                label: "仓库锁文件".into(),
+                ok: false,
+                detail: format!("检测到仓库锁文件残留（{joined}），Git 暂时无法创建隔离工作区"),
+                raw_error: Some(format!("lock files: {}", locks.join(", "))),
+            });
+            add_suggestion(format!(
+                "确认无其他 Git 进程占用后，清理 {joined} 并点击「重新检测」"
+            ));
+        }
+    } else {
+        checks.push(WorktreePreflightCheck {
+            id: "lock_files".into(),
+            label: "仓库锁文件".into(),
+            ok: true,
+            detail: "跳过（非 Git 仓库）".into(),
+            raw_error: None,
+        });
+    }
+
+    // 3. 路径读写权限检查（仓库 .git 管理目录 + 执行区 worktrees 目录）
+    let mut perm_errors: Vec<String> = Vec::new();
+    let mut perm_raws: Vec<String> = Vec::new();
+    if is_valid_git_worktree {
+        if let Some(ref cdir) = common_dir {
+            if let Err(e) = probe_dir_writable(cdir) {
+                perm_errors.push("仓库 .git 目录不可写（权限不足或只读）".into());
+                perm_raws.push(format!(".git dir: {e}"));
+            } else {
+                let wt_meta = cdir.join("worktrees");
+                if devpulse_core::store::prepare_long_fs_path(&wt_meta).is_dir()
+                    && let Err(e) = probe_dir_writable(&wt_meta)
+                {
+                    perm_errors.push("仓库 .git/worktrees 目录不可写（权限不足或只读）".into());
+                    perm_raws.push(format!(".git/worktrees: {e}"));
+                }
+            }
+        }
+    }
+    if let Err(e) = probe_dir_writable(worktrees_root) {
+        perm_errors.push("执行区隔离工作区目录不可写（权限不足、磁盘只读或目录不可达）".into());
+        perm_raws.push(format!("worktrees root: {e}"));
+        add_suggestion("检查目录权限，或在「设置 → 存储」更换可写的执行区目录后点击「重新检测」".into());
+    }
+    if perm_errors.is_empty() {
+        checks.push(WorktreePreflightCheck {
+            id: "permissions".into(),
+            label: "路径读写权限".into(),
+            ok: true,
+            detail: "仓库管理目录与执行区均可写".into(),
+            raw_error: None,
+        });
+    } else {
+        checks.push(WorktreePreflightCheck {
+            id: "permissions".into(),
+            label: "路径读写权限".into(),
+            ok: false,
+            detail: perm_errors.join("；"),
+            raw_error: Some(perm_raws.join(" | ")),
+        });
+        if perm_errors.iter().any(|s| s.contains(".git")) {
+            add_suggestion("检查仓库 .git 目录权限或是否被杀毒软件/只读挂载锁定".into());
+        }
+    }
+
+    // 4. 磁盘可用空间检查
+    let avail_exec = available_disk_bytes(worktrees_root);
+    let avail_repo = available_disk_bytes(&clean_repo);
+    let min_avail = match (avail_exec, avail_repo) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(avail) = min_avail {
+        let avail_mib = avail / (1024 * 1024);
+        let min_mib = (min_free_bytes / (1024 * 1024)).max(1);
+        if avail < min_free_bytes {
+            checks.push(WorktreePreflightCheck {
+                id: "disk_space".into(),
+                label: "磁盘可用空间".into(),
+                ok: false,
+                detail: format!("磁盘可用空间不足（仅剩 {avail_mib} MiB，低于隔离工作区最低要求 {min_mib} MiB）"),
+                raw_error: Some(format!("available_bytes={avail}, required_bytes={min_free_bytes}")),
+            });
+            add_suggestion("释放磁盘空间或在「设置 → 存储」将执行区目录切换至空间充足的磁盘后点击「重新检测」".into());
+        } else {
+            let human = if avail_mib >= 1024 {
+                format!("{:.1} GiB", avail as f64 / (1024.0 * 1024.0 * 1024.0))
+            } else {
+                format!("{avail_mib} MiB")
+            };
+            checks.push(WorktreePreflightCheck {
+                id: "disk_space".into(),
+                label: "磁盘可用空间".into(),
+                ok: true,
+                detail: format!("可用空间充足（约 {human}）"),
+                raw_error: None,
+            });
+        }
+    } else {
+        checks.push(WorktreePreflightCheck {
+            id: "disk_space".into(),
+            label: "磁盘可用空间".into(),
+            ok: true,
+            detail: "未探测到磁盘空间异常".into(),
+            raw_error: None,
+        });
+    }
+
+    let failed: Vec<&WorktreePreflightCheck> = checks.iter().filter(|c| !c.ok).collect();
+    let supported = failed.is_empty();
+    let recommended_mode = if supported {
+        WorkspaceMode::Worktree
+    } else {
+        WorkspaceMode::InPlace
+    };
+    let reason = if supported {
+        None
+    } else {
+        Some(
+            failed
+                .iter()
+                .map(|c| c.detail.as_str())
+                .collect::<Vec<_>>()
+                .join("；"),
+        )
+    };
+    let raw_error = {
+        let raws: Vec<&str> = failed
+            .iter()
+            .filter_map(|c| c.raw_error.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if raws.is_empty() { None } else { Some(raws.join("\n")) }
+    };
+    let (protected_branch, branch_protection_notice) = format_branch_protection_notice(branch.as_deref());
+
+    WorktreePreflight {
+        supported,
+        recommended_mode,
+        reason,
+        raw_error,
+        suggestions,
+        checks,
+        current_branch: branch,
+        protected_branch,
+        branch_protection_notice: Some(branch_protection_notice),
+        checked_at,
+    }
 }
 
 /// 工作区洁净度快照，用于自动归档前安全判定。
@@ -3383,6 +3893,88 @@ mod tests {
         assert!(id(true).matches("Me", "me@mac.lan"), "主机名变化后仍认得本人");
         assert!(!id(true).matches("Peer", "peer@mac.lan"));
         assert!(!id(false).matches("Me", "me@mac.lan"), "已配置邮箱时只认邮箱");
+    }
+
+    #[test]
+    fn worktree_preflight_detects_healthy_locks_empty_devpulse_branch_disk_and_permissions() {
+        use devpulse_core::model::WorkspaceMode;
+
+        // 1. 健康仓库（feat 分支）-> 支持 worktree，同时附带分支保护提醒文案
+        let dir = tempdir::TempDir::new();
+        let repo = dir.path().join("demo-repo");
+        let exec_wt = dir.path().join("exec").join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&exec_wt).unwrap();
+        run(&repo, &["init", "-b", "feat"]).unwrap();
+        run(&repo, &["config", "user.name", "Tester"]).unwrap();
+        run(&repo, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        // 空仓库（无提交）-> 预检失败，默认降级 in_place
+        let pf_empty = preflight_worktree(&repo, &exec_wt);
+        assert!(!pf_empty.supported);
+        assert_eq!(pf_empty.recommended_mode, WorkspaceMode::InPlace);
+        assert!(pf_empty.reason.as_deref().unwrap_or("").contains("还没有任何提交"));
+
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run(&repo, &["add", "."]).unwrap();
+        run(&repo, &["commit", "-q", "-m", "chore: init"]).unwrap();
+
+        let pf_ok = preflight_worktree(&repo, &exec_wt);
+        assert!(pf_ok.supported, "健康仓库预检应通过: {:?}", pf_ok);
+        assert_eq!(pf_ok.recommended_mode, WorkspaceMode::Worktree);
+        assert_eq!(pf_ok.current_branch.as_deref(), Some("feat"));
+        assert!(!pf_ok.protected_branch);
+        assert!(pf_ok.branch_protection_notice.as_deref().unwrap_or("").contains("feat"));
+
+        // 2. 锁文件残留（.git/index.lock）-> 预检失败并精确定位锁文件
+        let lock_file = repo.join(".git").join("index.lock");
+        std::fs::write(&lock_file, b"locked").unwrap();
+        let pf_lock = preflight_worktree(&repo, &exec_wt);
+        assert!(!pf_lock.supported);
+        assert_eq!(pf_lock.recommended_mode, WorkspaceMode::InPlace);
+        assert!(pf_lock.reason.as_deref().unwrap_or("").contains("index.lock"));
+        assert!(pf_lock.checks.iter().any(|c| c.id == "lock_files" && !c.ok));
+        std::fs::remove_file(&lock_file).unwrap();
+
+        // 3. 存在同名本地分支 devpulse -> 与 devpulse/* 冲突，预检拦截
+        run(&repo, &["branch", "devpulse"]).unwrap();
+        let pf_conflict = preflight_worktree(&repo, &exec_wt);
+        assert!(!pf_conflict.supported);
+        assert_eq!(pf_conflict.recommended_mode, WorkspaceMode::InPlace);
+        assert!(pf_conflict.reason.as_deref().unwrap_or("").contains("devpulse"));
+        run(&repo, &["branch", "-D", "devpulse"]).unwrap();
+
+        // 4. 磁盘可用空间低于阈值 -> 预检失败并降级
+        let pf_disk = preflight_worktree_with_min_free_bytes(&repo, &exec_wt, u64::MAX);
+        assert!(!pf_disk.supported);
+        assert_eq!(pf_disk.recommended_mode, WorkspaceMode::InPlace);
+        assert!(pf_disk.checks.iter().any(|c| c.id == "disk_space" && !c.ok));
+
+        // 5. 执行区路径指向普通文件（不可写目录）-> permissions 检查失败并降级
+        let bad_exec = dir.path().join("not-a-dir");
+        std::fs::write(&bad_exec, b"file").unwrap();
+        let pf_perm = preflight_worktree(&repo, &bad_exec);
+        assert!(!pf_perm.supported);
+        assert_eq!(pf_perm.recommended_mode, WorkspaceMode::InPlace);
+        assert!(pf_perm.checks.iter().any(|c| c.id == "permissions" && !c.ok));
+
+        // 6. 非 Git 目录 -> worktree_support 失败并降级
+        let plain = dir.path().join("plain-dir");
+        std::fs::create_dir_all(&plain).unwrap();
+        let pf_plain = preflight_worktree(&plain, &exec_wt);
+        assert!(!pf_plain.supported);
+        assert_eq!(pf_plain.recommended_mode, WorkspaceMode::InPlace);
+        assert!(pf_plain.reason.as_deref().unwrap_or("").contains("不是 Git 仓库"));
+
+        // 7. 受保护分支判定与提示文案
+        assert!(is_protected_branch(Some("main")));
+        assert!(is_protected_branch(Some("master")));
+        assert!(is_protected_branch(Some("release/1.2")));
+        assert!(!is_protected_branch(Some("feat")));
+        let (prot_main, msg_main) = format_branch_protection_notice(Some("main"));
+        assert!(prot_main && msg_main.contains("受保护分支") && msg_main.contains("main"));
+        let (prot_feat, msg_feat) = format_branch_protection_notice(Some("feat"));
+        assert!(!prot_feat && msg_feat.contains("分支保护提醒") && msg_feat.contains("feat"));
     }
 
     /// 极简临时目录（避免额外依赖）。

@@ -575,10 +575,38 @@ impl Store {
     pub fn bind_project_checkout(&mut self, project_id: &str, local_path: &str) -> Result<ProjectView> {
         self.get_project(project_id)?;
         self.conn.execute(
-            "INSERT INTO project_checkouts(project_id,device_id,path,updated_at) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(project_id,device_id) DO UPDATE SET path=excluded.path, updated_at=excluded.updated_at",
+            "INSERT INTO project_checkouts(project_id,device_id,path,default_workspace_mode,worktree_preflight_json,updated_at)
+             VALUES (?1,?2,?3,'worktree',NULL,?4)
+             ON CONFLICT(project_id,device_id) DO UPDATE
+               SET path=excluded.path,
+                   default_workspace_mode=CASE WHEN project_checkouts.path=excluded.path THEN project_checkouts.default_workspace_mode ELSE 'worktree' END,
+                   worktree_preflight_json=CASE WHEN project_checkouts.path=excluded.path THEN project_checkouts.worktree_preflight_json ELSE NULL END,
+                   updated_at=excluded.updated_at",
             params![project_id, self.device_id, local_path, now_ms()],
         )?;
+        self.get_project(project_id)
+    }
+
+    /// 保存本机项目目录的独立工作区预检结果与默认工作区模式（仅本机 `project_checkouts`，不同步）。
+    pub fn set_project_worktree_preflight(
+        &mut self,
+        project_id: &str,
+        preflight: &WorktreePreflight,
+    ) -> Result<ProjectView> {
+        let mode = match preflight.recommended_mode {
+            WorkspaceMode::InPlace => WorkspaceMode::InPlace,
+            _ => WorkspaceMode::Worktree,
+        };
+        let raw = serde_json::to_string(preflight)?;
+        let n = self.conn.execute(
+            "UPDATE project_checkouts
+             SET default_workspace_mode=?1, worktree_preflight_json=?2, updated_at=?3
+             WHERE project_id=?4 AND device_id=?5",
+            params![mode.as_str(), raw, now_ms(), project_id, self.device_id],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Invalid("项目尚未绑定本机目录，无法写入工作区预检结果".into()));
+        }
         self.get_project(project_id)
     }
 
@@ -1069,7 +1097,10 @@ impl Store {
         let source = self.meta_get(&format!("task_source:{task_id}"))?
             .and_then(|v| serde_json::from_str(&v).ok());
         let fork = self.task_fork_get(task_id)?;
-        Ok(TaskDetail { source, fork, task, sessions, turns, items, usage })
+        let workspace_fallback = sessions
+            .last()
+            .and_then(|s| self.get_session_workspace_fallback(&s.id).ok().flatten());
+        Ok(TaskDetail { source, fork, workspace_fallback, task, sessions, turns, items, usage })
     }
 
     pub fn rename_task(&mut self, id: &str, title: &str, source: TitleSource) -> Result<Task> {
@@ -1293,6 +1324,41 @@ impl Store {
                 params![cwd, branch, base_commit, now, id],
             )
         })
+    }
+
+    /// 原子更新会话工作区模式与目录/分支/基线（用于独立工作区自动降级为直接改原目录等场景）。
+    pub fn set_session_workspace_with_mode(
+        &mut self,
+        id: &str,
+        mode: WorkspaceMode,
+        cwd: &str,
+        branch: Option<&str>,
+        base_commit: Option<&str>,
+    ) -> Result<Session> {
+        self.update_session(id, |tx, now| {
+            tx.execute(
+                "UPDATE sessions SET workspace_mode=?1, cwd=?2, branch=?3, base_commit=?4, updated_at=?5, rev=rev+1 WHERE id=?6",
+                params![mode.as_str(), cwd, branch, base_commit, now, id],
+            )
+        })
+    }
+
+    /// 持久化会话的工作区自动降级说明（仅本机 `meta` 表，不进入同步日志）。
+    pub fn set_session_workspace_fallback(
+        &mut self,
+        session_id: &str,
+        info: Option<&WorkspaceFallbackInfo>,
+    ) -> Result<()> {
+        let key = format!("workspace_fallback:{session_id}");
+        match info {
+            Some(v) => self.meta_set(&key, Some(&serde_json::to_string(v)?)),
+            None => self.meta_set(&key, None),
+        }
+    }
+
+    pub fn get_session_workspace_fallback(&self, session_id: &str) -> Result<Option<WorkspaceFallbackInfo>> {
+        let key = format!("workspace_fallback:{session_id}");
+        Ok(self.meta_get(&key)?.and_then(|v| serde_json::from_str(&v).ok()))
     }
 
     pub fn set_session_branch(&mut self, id: &str, branch: Option<&str>) -> Result<Session> {
@@ -1948,10 +2014,28 @@ fn space_from_row(r: &Row) -> rusqlite::Result<Space> {
     })
 }
 
-const PROJECT_SELECT: &str = "SELECT p.id,p.space_id,p.name,p.remote_url,p.hub_project_id,p.created_at,p.updated_at,p.rev,c.path,p.hub_slug
+const PROJECT_SELECT: &str = "SELECT p.id,p.space_id,p.name,p.remote_url,p.hub_project_id,p.created_at,p.updated_at,p.rev,c.path,p.hub_slug,c.default_workspace_mode,c.worktree_preflight_json
   FROM projects p LEFT JOIN project_checkouts c ON c.project_id=p.id AND c.device_id=?1";
 
 fn project_from_row(r: &Row) -> rusqlite::Result<ProjectView> {
+    let local_path: Option<String> = r.get(8)?;
+    let default_mode_raw: Option<String> = r.get(10)?;
+    let preflight_raw: Option<String> = r.get(11)?;
+    let default_workspace_mode = if local_path.is_some() {
+        default_mode_raw
+            .as_deref()
+            .and_then(WorkspaceMode::parse)
+            .or(Some(WorkspaceMode::Worktree))
+    } else {
+        None
+    };
+    let worktree_preflight = if local_path.is_some() {
+        preflight_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<WorktreePreflight>(raw).ok())
+    } else {
+        None
+    };
     Ok(ProjectView {
         project: Project {
             id: r.get(0)?,
@@ -1964,7 +2048,9 @@ fn project_from_row(r: &Row) -> rusqlite::Result<ProjectView> {
             rev: r.get(7)?,
             hub_slug: r.get(9)?,
         },
-        local_path: r.get(8)?,
+        local_path,
+        default_workspace_mode,
+        worktree_preflight,
         group_id: None,
         merged_ids: Vec::new(),
     })

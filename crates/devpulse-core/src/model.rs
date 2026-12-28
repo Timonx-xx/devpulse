@@ -303,12 +303,83 @@ pub struct Change {
     pub changed_at: i64,
 }
 
+/// 独立工作区（git worktree）单维度预检明细（仅本机使用，不跨设备同步）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreePreflightCheck {
+    /// 检查项标识：`worktree_support` / `lock_files` / `permissions` / `disk_space`
+    pub id: String,
+    pub label: String,
+    pub ok: bool,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_error: Option<String>,
+}
+
+/// 绑定目录与建任务时的独立工作区可用性预检结果（仅本机存储，不进入同步日志）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreePreflight {
+    pub supported: bool,
+    /// 预检决定的默认工作区模式：`Worktree` 或 `InPlace`。
+    pub recommended_mode: WorkspaceMode,
+    /// 不可用时给用户看的一句话中文原因摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 不可用时的原始报错或诊断明细。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_error: Option<String>,
+    /// 面向用户的可执行修复建议。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    /// 四项预检明细（worktree 支持 / 锁文件 / 路径权限 / 磁盘余量）。
+    #[serde(default)]
+    pub checks: Vec<WorktreePreflightCheck>,
+    /// 检测时的当前分支名（用于分支保护提示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    /// 是否为受保护分支（如 main / master / release/* 等）。
+    #[serde(default)]
+    pub protected_branch: bool,
+    /// 降级为直接改原目录时的分支保护提示文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_protection_notice: Option<String>,
+    /// 预检时间戳（毫秒 Unix 时间戳）。
+    pub checked_at: i64,
+}
+
+/// 会话由隔离工作区自动降级为直接改原目录时的显性说明（仅本机存储，刷新/重启可持久化展示）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceFallbackInfo {
+    /// 触发来源：`bind_preflight` / `task_preflight` / `runtime_fallback`
+    pub source: String,
+    /// 中文降级原因摘要。
+    pub reason: String,
+    /// 原始报错或诊断细节（供展开排查）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_error: Option<String>,
+    /// 实际工作的原项目目录分支名（如 `feat`、`main`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// 当前分支是否为常见受保护分支。
+    #[serde(default)]
+    pub protected_branch: bool,
+    /// 分支保护提示文案（降级后始终保留展示）。
+    pub branch_protection_notice: String,
+    /// 降级发生时间（毫秒 Unix 时间戳）。
+    pub occurred_at: i64,
+}
+
 /// 项目 + 本机检出路径。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProjectView {
     #[serde(flatten)]
     pub project: Project,
     pub local_path: Option<String>,
+    /// 绑定目录预检决定的本机默认工作区模式（仅本机 `project_checkouts`，不同步）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace_mode: Option<WorkspaceMode>,
+    /// 最近一次独立工作区预检结果（仅本机 `project_checkouts`，不同步）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_preflight: Option<WorktreePreflight>,
     /// 与其同属一个项目的团队项目 ID（跨空间展示合并用），仅 [`crate::Store::list_projects`] 填充。
     #[serde(default)]
     pub group_id: Option<String>,
@@ -378,6 +449,9 @@ pub struct TaskDetail {
     /// 由其他会话分叉而来时的来源信息（仅本机）。
     #[serde(default)]
     pub fork: Option<crate::store::fork::TaskFork>,
+    /// 当前会话由隔离工作区自动降级为直接改原目录时的说明与分支保护提示（仅本机）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_fallback: Option<WorkspaceFallbackInfo>,
     pub task: Task,
     pub sessions: Vec<Session>,
     pub turns: Vec<Turn>,

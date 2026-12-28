@@ -2262,8 +2262,168 @@ impl Engine {
         });
     }
 
+    /// 预检指定本地仓库目录在本机当前执行区下是否支持建立隔离工作区（git worktree）。
+    pub fn preflight_worktree(&self, repo_root: &Path) -> WorktreePreflight {
+        let exec_root = match self.new_exec_dir() {
+            Ok(d) => d.join("worktrees"),
+            Err(e) => {
+                let branch = git::current_branch(repo_root);
+                let (protected_branch, branch_protection_notice) =
+                    git::format_branch_protection_notice(branch.as_deref());
+                let detail = format!("执行区目录不可用：{e}");
+                return WorktreePreflight {
+                    supported: false,
+                    recommended_mode: WorkspaceMode::InPlace,
+                    reason: Some(detail.clone()),
+                    raw_error: Some(e.to_string()),
+                    suggestions: vec![
+                        "检查移动盘/磁盘连接，或在「设置 → 存储」更换可用的执行区目录后点击「重新检测」".into(),
+                    ],
+                    checks: vec![WorktreePreflightCheck {
+                        id: "permissions".into(),
+                        label: "路径读写权限".into(),
+                        ok: false,
+                        detail,
+                        raw_error: Some(e.to_string()),
+                    }],
+                    current_branch: branch,
+                    protected_branch,
+                    branch_protection_notice: Some(branch_protection_notice),
+                    checked_at: devpulse_core::ids::now_ms(),
+                };
+            }
+        };
+        git::preflight_worktree(repo_root, &exec_root)
+    }
+
+    /// 重新检测已绑定本机目录项目的独立工作区可用性，并刷新其默认工作方式与预检报告。
+    pub fn recheck_project_worktree(&self, project_id: &str) -> Result<ProjectView> {
+        let proj = lock(&self.store).get_project(project_id)?;
+        let Some(lp) = proj.local_path.filter(|s| !s.trim().is_empty()) else {
+            return Err(EngineError::Invalid("该项目尚未绑定本地代码目录".into()));
+        };
+        let root = PathBuf::from(&lp);
+        let preflight = self.preflight_worktree(&root);
+        let updated = lock(&self.store).set_project_worktree_preflight(project_id, &preflight)?;
+        Ok(updated)
+    }
+
+    fn pending_fallback_notice_key(session_id: &str) -> String {
+        format!("pending_workspace_fallback_notice:{session_id}")
+    }
+
+    /// 在首轮/新回合启动时把待落盘的工作区自动降级说明写入步骤流（`ItemKind::Notice`），确保用户不遗漏。
+    fn emit_pending_workspace_fallback_notice(&self, task_id: &str, session_id: &str, turn_id: &str) {
+        let key = Self::pending_fallback_notice_key(session_id);
+        let pending = lock(&self.store).meta_get(&key).ok().flatten().is_some();
+        if !pending {
+            return;
+        }
+        let _ = lock(&self.store).meta_set(&key, None);
+        let Some(fb) = lock(&self.store).get_session_workspace_fallback(session_id).ok().flatten() else {
+            return;
+        };
+        let text = format!(
+            "当前任务已自动降级为「直接改原项目目录」模式：{}。{}",
+            fb.reason, fb.branch_protection_notice
+        );
+        if let Ok(Some(it)) = lock(&self.store).append_item(
+            turn_id,
+            ItemKind::Notice,
+            None,
+            &json!({
+                "type": "workspace_fallback",
+                "source": fb.source,
+                "reason": fb.reason,
+                "raw_error": fb.raw_error,
+                "branch": fb.branch,
+                "protected_branch": fb.protected_branch,
+                "branch_protection_notice": fb.branch_protection_notice,
+                "text": text,
+            }),
+        ) {
+            self.emit(EngineEvent::ItemAppended {
+                task_id: task_id.to_string(),
+                item: it,
+            });
+        }
+    }
+
+    /// 当会话直接在原项目目录运行（含自动降级）时，在动态上下文中补强分支保护红线提醒。
+    fn with_workspace_guard_context(
+        &self,
+        session: &Session,
+        include_guard: bool,
+        dynamic: Option<String>,
+    ) -> Option<String> {
+        if !include_guard || session.workspace_mode != WorkspaceMode::InPlace {
+            return dynamic;
+        }
+        let fb = lock(&self.store)
+            .get_session_workspace_fallback(&session.id)
+            .ok()
+            .flatten();
+        let (protected, notice) = match fb.as_ref() {
+            Some(f) => (f.protected_branch, f.branch_protection_notice.clone()),
+            None => git::format_branch_protection_notice(session.branch.as_deref()),
+        };
+        let branch_label = session
+            .branch
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("当前工作目录（无分支）");
+        let fallback_line = match fb.as_ref() {
+            Some(f) => format!("- 降级原因：{}\n", f.reason),
+            None => String::new(),
+        };
+        let extra = if protected {
+            "- 当前为受保护主干/发布分支，修改必须严格聚焦当前任务，严禁顺手格式化无关文件或擅自切分支/提交推送。\n"
+        } else {
+            ""
+        };
+        let guard = format!(
+            "## 原项目目录修改与分支保护约束（强制）\n\
+             - 当前会话直接运行在原项目目录（非隔离 worktree），所在分支：{branch_label}。\n\
+             {fallback_line}\
+             - {notice}\n\
+             {extra}\
+             - 严禁执行 `git checkout`/`git switch`/`git merge`/`git reset --hard`/`git clean -fd`/`git push`，不得覆盖或丢弃用户工作区已有未提交改动。"
+        );
+        match dynamic {
+            Some(d) if !d.trim().is_empty() => Some(format!("{guard}\n\n{d}")),
+            _ => Some(guard),
+        }
+    }
+
+    fn summarize_runtime_worktree_error(raw: &str) -> String {
+        let low = raw.to_ascii_lowercase();
+        if low.contains(".lock") || low.contains("unable to create") && low.contains("file exists") {
+            "检测到仓库锁文件冲突".into()
+        } else if low.contains("permission denied") || low.contains("access is denied") || low.contains("read-only file system") {
+            "目录权限不足或只读".into()
+        } else if low.contains("no space left") || low.contains("not enough space") || low.contains("disk full") {
+            "磁盘空间不足".into()
+        } else if low.contains("dubious ownership") {
+            "Git 安全目录策略拦截（dubious ownership）".into()
+        } else if low.contains("unborn") || low.contains("invalid reference: head") || low.contains("没有任何提交") {
+            "仓库尚无初始提交".into()
+        } else if low.contains("already checked out") {
+            "目标分支已被其他工作区检出".into()
+        } else {
+            raw.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| l.chars().take(120).collect::<String>())
+                .unwrap_or_else(|| "git worktree add 执行失败".into())
+        }
+    }
+
     pub(crate) fn prepare_workspace(&self, task: &Task, session: &Session, base_ref: Option<&str>) -> Result<()> {
         let short: String = task.id.chars().rev().take(8).collect::<String>().chars().rev().collect();
+        let mut fallback_info: Option<WorkspaceFallbackInfo> = None;
+        let mut actual_mode = session.workspace_mode;
+        let mut notify_fallback = false;
+
         let (cwd, branch, base) = match session.workspace_mode {
             WorkspaceMode::ScratchDir => {
                 let dir = self.new_exec_dir()?.join("scratch").join(&task.id);
@@ -2289,17 +2449,112 @@ impl Engine {
                     if !devpulse_core::store::prepare_long_fs_path(&root).is_dir() {
                         return Err(EngineError::Invalid(format!("项目目录不存在：{}", root.display())));
                     }
-                    if mode == WorkspaceMode::InPlace || !git::is_repo(&root) {
+                    if mode == WorkspaceMode::InPlace {
+                        let cur_branch = git::current_branch(&root);
                         let base = git::head_commit(&root);
-                        (root.clone(), git::current_branch(&root), base)
+                        // 若因绑定目录预检已将默认模式降级为直接改原目录，为本会话保留降级说明与分支保护提示
+                        if proj.default_workspace_mode == Some(WorkspaceMode::InPlace)
+                            && let Some(pf) = proj.worktree_preflight.as_ref().filter(|p| !p.supported)
+                        {
+                            let (protected_branch, branch_protection_notice) =
+                                git::format_branch_protection_notice(cur_branch.as_deref());
+                            fallback_info = Some(WorkspaceFallbackInfo {
+                                source: "bind_preflight".into(),
+                                reason: pf
+                                    .reason
+                                    .clone()
+                                    .unwrap_or_else(|| "绑定目录预检未通过，默认直接修改原项目目录".into()),
+                                raw_error: pf.raw_error.clone(),
+                                branch: cur_branch.clone(),
+                                protected_branch,
+                                branch_protection_notice,
+                                occurred_at: devpulse_core::ids::now_ms(),
+                            });
+                        }
+                        (root, cur_branch, base)
                     } else {
-                        let slug = slugify(&proj.project.name);
-                        let dir = build_worktree_dir(&self.new_exec_dir()?.join("worktrees"), &slug, &short);
-                        let branch = format!("devpulse/{short}");
-                        let base = git::add_worktree_from(&root, &dir, &branch, base_ref)?;
-                        (dir, Some(branch), Some(base))
+                        // 建任务兜底复检：先做 4 项预检，不通过则自动降级为直接改原项目目录（绝不静默、不直接失败）
+                        let preflight = self.preflight_worktree(&root);
+                        if !preflight.supported {
+                            let _ = lock(&self.store).set_project_worktree_preflight(pid, &preflight);
+                            actual_mode = WorkspaceMode::InPlace;
+                            notify_fallback = true;
+                            let cur_branch = git::current_branch(&root);
+                            let base = git::head_commit(&root);
+                            let (protected_branch, branch_protection_notice) =
+                                git::format_branch_protection_notice(cur_branch.as_deref());
+                            fallback_info = Some(WorkspaceFallbackInfo {
+                                source: "task_preflight".into(),
+                                reason: preflight
+                                    .reason
+                                    .clone()
+                                    .unwrap_or_else(|| "当前仓库暂不支持建立隔离工作区，已自动改为直接修改原项目目录".into()),
+                                raw_error: preflight.raw_error.clone(),
+                                branch: cur_branch.clone(),
+                                protected_branch,
+                                branch_protection_notice,
+                                occurred_at: devpulse_core::ids::now_ms(),
+                            });
+                            (root, cur_branch, base)
+                        } else {
+                            // 预检通过时，若调用方显式指定了不存在的 base_ref，按原契约阻断报错，避免在错基线上静默修改
+                            if let Some(target_ref) = base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+                                git::valid_ref_name(target_ref)?;
+                                if git::run(&root, &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")]).is_err() {
+                                    return Err(git::GitError::Invalid(format!(
+                                        "无法定位基准引用 {target_ref}，请先获取远端或改用当前分支"
+                                    ))
+                                    .into());
+                                }
+                            }
+                            let slug = slugify(&proj.project.name);
+                            let dir = build_worktree_dir(&self.new_exec_dir()?.join("worktrees"), &slug, &short);
+                            let wt_branch = format!("devpulse/{short}");
+                            match git::add_worktree_from(&root, &dir, &wt_branch, base_ref) {
+                                Ok(base) => {
+                                    if proj.default_workspace_mode == Some(WorkspaceMode::InPlace) {
+                                        let _ = lock(&self.store).set_project_worktree_preflight(pid, &preflight);
+                                    }
+                                    (dir, Some(wt_branch), Some(base))
+                                }
+                                Err(git_err) => {
+                                    // 运行期 worktree 创建失败：清理残留空目录并自动降级为直接改原项目目录
+                                    let _ = crate::win_longpath::remove_dir_all_long(&dir);
+                                    let _ = git::run(&root, &["worktree", "prune"]);
+                                    actual_mode = WorkspaceMode::InPlace;
+                                    notify_fallback = true;
+                                    let cur_branch = git::current_branch(&root);
+                                    let base = git::head_commit(&root);
+                                    let raw = git_err.to_string();
+                                    let summary = Self::summarize_runtime_worktree_error(&raw);
+                                    let reason = format!(
+                                        "创建隔离工作区失败（{summary}），已自动降级为直接修改原项目目录"
+                                    );
+                                    let (protected_branch, branch_protection_notice) =
+                                        git::format_branch_protection_notice(cur_branch.as_deref());
+                                    let mut updated_pf = preflight;
+                                    updated_pf.supported = false;
+                                    updated_pf.recommended_mode = WorkspaceMode::InPlace;
+                                    updated_pf.reason = Some(reason.clone());
+                                    updated_pf.raw_error = Some(raw.clone());
+                                    updated_pf.checked_at = devpulse_core::ids::now_ms();
+                                    let _ = lock(&self.store).set_project_worktree_preflight(pid, &updated_pf);
+                                    fallback_info = Some(WorkspaceFallbackInfo {
+                                        source: "runtime_fallback".into(),
+                                        reason,
+                                        raw_error: Some(raw),
+                                        branch: cur_branch.clone(),
+                                        protected_branch,
+                                        branch_protection_notice,
+                                        occurred_at: devpulse_core::ids::now_ms(),
+                                    });
+                                    (root, cur_branch, base)
+                                }
+                            }
+                        }
                     }
                 } else {
+                    actual_mode = WorkspaceMode::EmptyDir;
                     let dir = self.new_exec_dir()?.join("workspaces").join(&task.id);
                     std::fs::create_dir_all(devpulse_core::store::prepare_long_fs_path(&dir))
                         .map_err(|e| EngineError::Invalid(format!("创建空工作区失败：{e}")))?;
@@ -2307,8 +2562,34 @@ impl Engine {
                 }
             }
         };
-        let s = lock(&self.store).set_session_workspace(&session.id, &cwd.to_string_lossy(), branch.as_deref(), base.as_deref())?;
+        let s = {
+            let mut st = lock(&self.store);
+            let updated = if actual_mode != session.workspace_mode {
+                st.set_session_workspace_with_mode(
+                    &session.id,
+                    actual_mode,
+                    &cwd.to_string_lossy(),
+                    branch.as_deref(),
+                    base.as_deref(),
+                )?
+            } else {
+                st.set_session_workspace(&session.id, &cwd.to_string_lossy(), branch.as_deref(), base.as_deref())?
+            };
+            let _ = st.set_session_workspace_fallback(&session.id, fallback_info.as_ref());
+            if notify_fallback && fallback_info.is_some() {
+                let _ = st.meta_set(&Self::pending_fallback_notice_key(&session.id), Some("1"));
+            }
+            updated
+        };
         self.emit(EngineEvent::SessionUpdated { task_id: task.id.clone(), session: s });
+        if notify_fallback && let Some(ref fb) = fallback_info {
+            self.emit(EngineEvent::notify(
+                task.id.clone(),
+                "已自动降级为直接修改原目录",
+                format!("{}。{}", fb.reason, fb.branch_protection_notice),
+                "warn",
+            ));
+        }
         Ok(())
     }
 
@@ -3090,6 +3371,7 @@ impl Engine {
             _ => TurnIntent::FollowUp,
         };
         let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        self.emit_pending_workspace_fallback_notice(&task.id, &session.id, &turn.id);
         if read_only {
             lock(&self.rt).readonly_turns.insert(turn.id.clone());
             if let Ok(Some(it)) = lock(&self.store).append_item(
@@ -3174,6 +3456,7 @@ impl Engine {
             .map(|p| p.dynamic_context.as_str())
             .filter(|s| !s.trim().is_empty());
         let dynamic_kb_context = self.with_fork_context(&task.id, fresh, switched_agent, dynamic_kb_context);
+        let dynamic_kb_context = self.with_workspace_guard_context(session, is_first_or_fresh, dynamic_kb_context);
         let dynamic_kb_context = dynamic_kb_context.as_deref();
         let arb_anchor = kb_plan
             .as_ref()
@@ -3429,6 +3712,7 @@ impl Engine {
             _ => TurnIntent::FollowUp,
         };
         let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        self.emit_pending_workspace_fallback_notice(&task.id, &session.id, &turn.id);
         if read_only {
             lock(&self.rt).readonly_turns.insert(turn.id.clone());
             if let Ok(Some(it)) = lock(&self.store).append_item(
@@ -3558,6 +3842,11 @@ impl Engine {
             .map(|p| p.dynamic_context.as_str())
             .filter(|s| !s.trim().is_empty());
         let dynamic_kb_context = self.with_fork_context(&task.id, fresh, switched_agent, dynamic_kb_context);
+        let dynamic_kb_context = self.with_workspace_guard_context(
+            session,
+            fresh || switched_agent || initial_sys_instr.is_some(),
+            dynamic_kb_context,
+        );
         let dynamic_kb_context = dynamic_kb_context.as_deref();
         let arb_anchor = kb_plan
             .as_ref()
@@ -4511,6 +4800,7 @@ impl Engine {
             _ => TurnIntent::FollowUp,
         };
         let turn = lock(&self.store).start_turn(&session.id, ti, &text)?;
+        self.emit_pending_workspace_fallback_notice(&task.id, &session.id, &turn.id);
         if read_only {
             lock(&self.rt).readonly_turns.insert(turn.id.clone());
             if let Ok(Some(it)) = lock(&self.store).append_item(
@@ -4573,6 +4863,7 @@ impl Engine {
             .map(|p| p.dynamic_context.as_str())
             .filter(|s| !s.trim().is_empty());
         let dynamic_kb_context = self.with_fork_context(&task.id, fresh, switched_agent, dynamic_kb_context);
+        let dynamic_kb_context = self.with_workspace_guard_context(session, is_first_or_fresh, dynamic_kb_context);
         let dynamic_kb_context = dynamic_kb_context.as_deref();
         let arb_anchor = kb_plan
             .as_ref()
@@ -10961,5 +11252,134 @@ for raw in sys.stdin:
         assert_eq!(p3[1]["status"], "inProgress");
         assert_eq!(p3[2]["status"], "skipped");
         assert_eq!(p3[3]["status"], "failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_lock_auto_degrades_to_in_place_with_notice_and_recovers_on_recheck() {
+        let (dir, repo, bin) = fork_fixture(
+            "wt-auto-fallback",
+            r#"#!/usr/bin/env python3
+import sys, json
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "s-fallback-1"}), flush=True)
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "已在原目录安全完成排查"}]}}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok"}), flush=True)
+"#,
+        );
+        // 切到 feat 分支复现真实业务仓库分支场景
+        git::run(&repo, &["checkout", "-q", "-b", "feat"]).unwrap();
+        let lock_file = repo.join(".git").join("index.lock");
+        std::fs::write(&lock_file, b"stale-lock").unwrap();
+
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = events.clone();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(
+            store.clone(),
+            dir.join("data"),
+            Arc::new(move |e: EngineEvent| {
+                events_sink.lock().unwrap().push(e);
+            }),
+        );
+        engine
+            .agents_save(AgentConfig {
+                id: "mock-claude".into(),
+                name: "Mock".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::ClaudeStream,
+                explorer_tier: None,
+                command: Some(bin.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: None,
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+        let pid = lock(&store)
+            .add_project("demo-repo", &repo.to_string_lossy(), None)
+            .unwrap()
+            .project
+            .id;
+
+        // 即使调用方仍以默认 in_place=false 发起，建任务兜底复检应自动降级为 in_place 而非直接回合失败
+        let created = engine
+            .create_task(
+                NewTask {
+                    project_id: Some(pid.clone()),
+                    engine: Some("mock-claude".into()),
+                    in_place: false,
+                    ..Default::default()
+                },
+                "排查登录异常".to_string(),
+            )
+            .await
+            .expect("锁文件存在时应自动降级原目录，而非建任务直接失败");
+
+        fork_wait(&engine, &created.task.id, 1).await;
+        let detail = lock(&store).task_detail(&created.task.id).unwrap();
+        assert_eq!(detail.sessions[0].workspace_mode, WorkspaceMode::InPlace);
+        assert_eq!(detail.sessions[0].cwd.as_deref(), Some(repo.to_string_lossy().as_ref()));
+        assert_eq!(detail.sessions[0].branch.as_deref(), Some("feat"));
+        assert_eq!(detail.turns.len(), 1);
+        assert_eq!(detail.turns[0].status, TurnStatus::Completed);
+
+        // 1. 持久化降级说明 + 分支保护提示完整保留
+        let fb = detail.workspace_fallback.as_ref().expect("应持久化降级信息");
+        assert_eq!(fb.source, "task_preflight");
+        assert!(fb.reason.contains("index.lock"), "reason={}", fb.reason);
+        assert_eq!(fb.branch.as_deref(), Some("feat"));
+        assert!(fb.branch_protection_notice.contains("分支保护提醒") && fb.branch_protection_notice.contains("feat"));
+
+        // 2. 步骤流首轮存在显性 workspace_fallback Notice，绝不静默
+        assert!(
+            detail
+                .items
+                .iter()
+                .any(|it| it.kind == ItemKind::Notice && it.payload["type"] == "workspace_fallback"),
+            "步骤流应写入显性 workspace_fallback Notice"
+        );
+
+        // 3. 同步发送了 warn 级 Notify 事件，并刷新项目默认模式为 in_place
+        assert!(events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            EngineEvent::Notify { level, title, .. } if level == "warn" && title.contains("降级")
+        )));
+        let proj_after_fb = lock(&store).get_project(&pid).unwrap();
+        assert_eq!(proj_after_fb.default_workspace_mode, Some(WorkspaceMode::InPlace));
+
+        // 4. 分支保护动态上下文注入验证
+        let guard_ctx = engine
+            .with_workspace_guard_context(&detail.sessions[0], true, None)
+            .expect("InPlace 首轮应注入分支保护约束");
+        assert!(guard_ctx.contains("feat") && guard_ctx.contains("git push"));
+
+        // 5. 清理锁文件后重新检测，默认模式自动恢复为 worktree，新任务可正常创建独立 worktree
+        std::fs::remove_file(&lock_file).unwrap();
+        let rechecked = engine.recheck_project_worktree(&pid).unwrap();
+        assert_eq!(rechecked.default_workspace_mode, Some(WorkspaceMode::Worktree));
+        assert!(rechecked.worktree_preflight.as_ref().is_some_and(|p| p.supported));
+
+        let next = engine
+            .create_task(
+                NewTask {
+                    project_id: Some(pid),
+                    engine: Some("mock-claude".into()),
+                    in_place: false,
+                    ..Default::default()
+                },
+                "新建隔离任务".to_string(),
+            )
+            .await
+            .unwrap();
+        fork_wait(&engine, &next.task.id, 1).await;
+        let next_detail = lock(&store).task_detail(&next.task.id).unwrap();
+        assert_eq!(next_detail.sessions[0].workspace_mode, WorkspaceMode::Worktree);
+        assert!(next_detail.workspace_fallback.is_none());
+        assert!(next_detail.sessions[0].branch.as_deref().unwrap_or("").starts_with("devpulse/"));
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
