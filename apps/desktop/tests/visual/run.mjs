@@ -1,0 +1,209 @@
+#!/usr/bin/env node
+/**
+ * 双主题界面巡检：固定数据、固定时间渲染主要界面，输出截图与字号、控件高度清单。
+ * 只在测试时由 Vite 插件注入桩代码，src/ 与正式产物不受影响。
+ *
+ *   pnpm test:visual [--out <目录>] [--only new,task] [--size 1240x800] [--dpr 1] [--os windows|mac]
+ *
+ * 任一界面崩溃、字号非整数或同屏字号超过上限时以非零状态退出。需要本机 Google Chrome（或设 CHROME_BIN）。
+ */
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import react from "@vitejs/plugin-react";
+import { createServer } from "vite";
+import { buildFixtures } from "./fixtures.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "../..");
+const CHROME = process.env.CHROME_BIN || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const FIXED_NOW = Date.UTC(2026, 0, 15, 2, 0, 0);
+const MAX_FONT_SIZES = 6;
+
+const arg = (name, fallback) => {
+  const i = process.argv.indexOf(`--${name}`);
+  return i > 0 ? process.argv[i + 1] : fallback;
+};
+const outDir = path.resolve(arg("out", path.join(os.tmpdir(), "devpulse-visual")));
+const [width, height] = arg("size", "1240x800").split("x").map(Number);
+const dpr = Number(arg("dpr", "1"));
+const osName = arg("os", "windows");
+const only = arg("only", "")?.split(",").filter(Boolean);
+
+const text = (label) => `[...document.querySelectorAll("button")].filter(b => b.textContent.trim().includes(${JSON.stringify(label)})).at(-1)?.click()`;
+const key = (k) => `window.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, ctrlKey: true, bubbles: true }))`;
+const pane = (p) => ({ kind: "settings", pane: p });
+const VIEWS = [
+  ["new", { kind: "new" }],
+  ["overview", { kind: "overview" }],
+  ["overview-usage", { kind: "overview" }, text("用量")],
+  ["task-approval", { kind: "task", id: "t1" }],
+  ["task-running", { kind: "task", id: "t2" }],
+  ["task-done", { kind: "task", id: "t3" }],
+  ["git", { kind: "git" }],
+  ["docs", { kind: "docs" }],
+  ["capsules", { kind: "capsules" }],
+  ["capsule-new", { kind: "capsules" }, text("提单或发送胶囊")],
+  ["feishu", { kind: "feishu" }],
+  ["team", { kind: "team" }],
+  ["settings-general", pane("general")],
+  ["settings-engine", pane("engine")],
+  ["settings-env", pane("env_check")],
+  ["settings-prompt", pane("prompt")],
+  ["search", { kind: "overview" }, key("k")],
+  ["shortcuts", { kind: "overview" }, key("/")],
+].filter(([name]) => !only.length || only.includes(name));
+
+/** 统计当前界面实际渲染出的字号、控件高度。 */
+const MEASURE = `(() => {
+  const root = document.querySelector(".dialog, .sp") || document.querySelector(".content");
+  const fonts = {}, heights = {};
+  for (const el of root.querySelectorAll("*")) {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) continue;
+    const cs = getComputedStyle(el);
+    if ([...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) (fonts[cs.fontSize] ||= []).push(el.className?.baseVal ?? (el.className || el.tagName));
+    if (el.matches("button, input:not([type=checkbox]):not([type=radio]), .select") && r.height <= 40) (heights[Math.round(r.height * 10) / 10] ||= []).push(String(el.className || el.tagName));
+  }
+  const rows = [...document.querySelectorAll(".side .row")];
+  const foot = document.querySelector(".side-foot")?.getBoundingClientRect().top ?? innerHeight;
+  const brief = (o) => Object.fromEntries(Object.entries(o).sort((a, b) => parseFloat(a[0]) - parseFloat(b[0])).map(([k, v]) => [k, [...new Set(v)].slice(0, 6)]));
+  return {
+    fonts: brief(fonts), heights: brief(heights),
+    firstTaskY: Math.round(rows[0]?.getBoundingClientRect().top ?? 0),
+    tasksVisible: rows.filter((e) => e.getBoundingClientRect().bottom <= foot).length,
+    overflowX: document.documentElement.scrollWidth > innerWidth,
+    fatal: /渲染异常/.test(document.body.innerText),
+  };
+})()`;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+class Tab {
+  static async open(port) {
+    const info = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
+    const tab = new Tab();
+    tab.port = port;
+    tab.id = info.id;
+    tab.seq = 0;
+    tab.pending = new Map();
+    tab.ws = new WebSocket(info.webSocketDebuggerUrl);
+    await new Promise((ok, bad) => { tab.ws.onopen = ok; tab.ws.onerror = bad; });
+    tab.ws.onmessage = ({ data }) => {
+      const m = JSON.parse(data);
+      const p = tab.pending.get(m.id);
+      if (!p) return;
+      tab.pending.delete(m.id);
+      m.error ? p.bad(new Error(m.error.message)) : p.ok(m.result);
+    };
+    return tab;
+  }
+  send(method, params = {}) {
+    const id = ++this.seq;
+    return new Promise((ok, bad) => { this.pending.set(id, { ok, bad }); this.ws.send(JSON.stringify({ id, method, params })); });
+  }
+  async eval(expression) {
+    const r = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+    return r.result.value;
+  }
+  async close() {
+    this.ws.close();
+    await fetch(`http://127.0.0.1:${this.port}/json/close/${this.id}`).catch(() => {});
+  }
+}
+
+const fixtures = JSON.stringify(buildFixtures(FIXED_NOW));
+const mock = fs.readFileSync(path.join(HERE, "mock.js"), "utf8");
+const server = await createServer({
+  root: ROOT, configFile: false, logLevel: "silent", cacheDir: path.join(os.tmpdir(), "devpulse-visual-vite"),
+  server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
+  plugins: [react(), {
+    name: "devpulse-visual",
+    configureServer(s) {
+      s.middlewares.use("/__visual/fx.json", (_req, res) => { res.setHeader("content-type", "application/json"); res.end(fixtures); });
+      s.middlewares.use("/__visual/mock.js", (_req, res) => { res.setHeader("content-type", "text/javascript"); res.end(mock); });
+    },
+    transformIndexHtml: (html) => html.replace("<head>", '<head><script src="/__visual/mock.js"></script>'),
+    transform(code, id) {
+      if (id.endsWith("/src/store.ts")) return `${code}\n;window.__go = (view) => actions.go(view);`;
+    },
+  }],
+});
+await server.listen();
+const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
+
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), "devpulse-visual-chrome-"));
+const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--hide-scrollbars", "--force-color-profile=srgb"], { stdio: ["ignore", "ignore", "pipe"] });
+const port = await new Promise((ok, bad) => {
+  let log = "";
+  chrome.stderr.on("data", (d) => { log += d; const m = log.match(/127\.0\.0\.1:(\d+)\/devtools/); if (m) ok(Number(m[1])); });
+  chrome.on("error", bad);
+  setTimeout(() => bad(new Error("Chrome 未能启动")), 20000).unref();
+});
+
+fs.mkdirSync(outDir, { recursive: true });
+const report = {};
+const failures = [];
+
+async function capture(theme, [name, view, action]) {
+  const tab = await Tab.open(port);
+  try {
+    await tab.send("Page.enable");
+    await tab.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
+    await tab.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await tab.send("Emulation.setUserAgentOverride", { userAgent: osName === "mac" ? "Mozilla/5.0 (Macintosh) Chrome/140" : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140", platform: osName === "mac" ? "MacIntel" : "Win32" });
+    await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.__OS = ${JSON.stringify(osName === "mac" ? "macos" : "windows")};
+      localStorage.setItem("dp.theme", ${JSON.stringify(theme)});
+      localStorage.setItem("dp.activeSpaceId", "sp-team");
+      { const Real = Date, now = ${FIXED_NOW}; window.Date = class extends Real { constructor(...a) { a.length ? super(...a) : super(now); } static now() { return now; } }; }` });
+    await tab.send("Page.navigate", { url: base });
+    for (let i = 0; i < 100 && !(await tab.eval("!!window.__go && !!document.querySelector('.side')").catch(() => false)); i++) await sleep(100);
+    await sleep(400);
+    await tab.eval(`window.__go(${JSON.stringify(view)})`);
+    await sleep(900);
+    if (action) { await tab.eval(action); await sleep(600); }
+    const m = await tab.eval(MEASURE);
+    const shot = await tab.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(outDir, `${name}-${theme}.png`), Buffer.from(shot.data, "base64"));
+    if (m.fatal) failures.push(`${name}/${theme}: 进入兜底页`);
+    if (m.overflowX) failures.push(`${name}/${theme}: 横向溢出`);
+    if (theme === "light") {
+      report[name] = m;
+      const sizes = Object.keys(m.fonts);
+      const fractional = sizes.filter((s) => !Number.isInteger(parseFloat(s)));
+      if (fractional.length) failures.push(`${name}: 非整数字号 ${fractional.join(" ")}`);
+      if (sizes.length > MAX_FONT_SIZES) failures.push(`${name}: 同屏 ${sizes.length} 种字号（上限 ${MAX_FONT_SIZES}）`);
+    }
+  } catch (e) {
+    failures.push(`${name}/${theme}: ${e.message}`);
+  } finally {
+    await tab.close();
+  }
+}
+
+try {
+  await fetch(base);
+  const jobs = ["light", "dark"].flatMap((theme) => VIEWS.map((v) => [theme, v]));
+  await capture(...jobs.shift()); // 首个界面先跑，预热依赖预构建
+  await Promise.all([0, 1, 2, 3].map(async () => { while (jobs.length) await capture(...jobs.shift()); }));
+} finally {
+  const gone = new Promise((ok) => chrome.once("exit", ok));
+  chrome.kill();
+  await gone;
+  await server.close();
+  fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+}
+
+fs.writeFileSync(path.join(outDir, "report.json"), JSON.stringify(report, null, 2));
+for (const [name, m] of Object.entries(report)) {
+  console.log(`${name.padEnd(18)} 字号 ${Object.keys(m.fonts).map(parseFloat).join("/")} · 控件高 ${Object.keys(m.heights).join("/")} · 首条任务 y=${m.firstTaskY} · 可见任务 ${m.tasksVisible}`);
+}
+console.log(`截图目录：${outDir}`);
+if (failures.length) {
+  console.error(failures.map((f) => `✗ ${f}`).join("\n"));
+  process.exit(1);
+}

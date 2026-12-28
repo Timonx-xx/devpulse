@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "test": "tsc -p tests && vitest run",
+    "test:visual": "node tests/visual/run.mjs",
     "build": "tsc -b && vite build",
     "tauri": "tauri",
     "release:win": "node scripts/release-build.mjs --target win",
