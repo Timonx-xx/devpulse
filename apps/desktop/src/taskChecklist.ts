@@ -257,7 +257,7 @@ export function resolveDockedChecklist(
 
   return {
     data: normalized,
-    isLive: false,
+    isLive: isLiveTurn,
     scopeKey: turnKey,
     persistedItemId: latestSnapshot.id,
   };

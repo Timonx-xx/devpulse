@@ -1750,7 +1750,7 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 
 @media (max-width: 860px) { .us-main { grid-template-columns: minmax(0, 1fr); gap: 20px; } }
 @media (max-width: 760px) { .set { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); } .set-nav { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px 12px 8px; } .set-nav .nav:is(.nav, .nav + .nav, .gap) { width: auto; margin: 0; } .set-body { padding: 8px 20px 32px; } .kb-cats { grid-template-columns: repeat(2, 1fr); } .git-body { --git-side: min(var(--git-side-w, 220px), 50%); } .docs-content { padding: 16px 20px 48px; } .hint { display: none; } .team-modes { grid-template-columns: minmax(0, 1fr); } .team-form-grid { grid-template-columns: minmax(0, 1fr); } .team-inv-row { grid-template-columns: minmax(0, 1fr); gap: 6px; } .team-inv-item { flex-direction: column; align-items: flex-start; } .agent-edit-grid { grid-template-columns: minmax(0, 1fr); } }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 @media (prefers-reduced-transparency: reduce) { .glass { background: var(--bg-surface); -webkit-backdrop-filter: none; backdrop-filter: none; } .ctool { background: var(--bg-canvas); -webkit-backdrop-filter: none; backdrop-filter: none; } }
 
 /* ---------- 项目历史（按端时间线） ---------- */

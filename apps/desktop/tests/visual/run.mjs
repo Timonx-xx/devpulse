@@ -50,9 +50,11 @@ const VIEWS = (manual?.views ?? [
   ["git", { kind: "git" }],
   ["docs", { kind: "docs" }],
   ["capsules", { kind: "capsules" }],
+  ["capsule-detail", { kind: "capsules" }, "document.querySelector('.capsule-card')?.click()"],
   ["capsule-new", { kind: "capsules" }, text("提单或发送胶囊")],
   ["feishu", { kind: "feishu" }],
   ["team", { kind: "team" }],
+  ["team-contacts", { kind: "team" }, text("通讯录")],
   ["settings-general", pane("general")],
   ["settings-engine", pane("engine")],
   ["settings-env", pane("env_check")],
@@ -61,22 +63,29 @@ const VIEWS = (manual?.views ?? [
   ["shortcuts", { kind: "overview" }, key("/")],
 ]).filter(([name]) => !only.length || only.includes(name));
 
-/** 统计当前界面实际渲染出的字号、控件高度。 */
+/** 统计当前界面实际渲染出的字号、标准控件高度。 */
 const MEASURE = `(() => {
   const root = document.querySelector(".dialog, .sp") || document.querySelector(".content");
-  const fonts = {}, heights = {};
+  const fonts = {}, heights = {}, stdHeights = {};
   for (const el of root.querySelectorAll("*")) {
     const r = el.getBoundingClientRect();
     if (!r.width || !r.height) continue;
     const cs = getComputedStyle(el);
     if ([...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) (fonts[cs.fontSize] ||= []).push(el.className?.baseVal ?? (el.className || el.tagName));
-    if (el.matches("button, input:not([type=checkbox]):not([type=radio]), .select") && r.height <= 40) (heights[Math.round(r.height * 10) / 10] ||= []).push(String(el.className || el.tagName));
+    if (el.matches("button, input:not([type=checkbox]):not([type=radio]), .select") && r.height <= 40) {
+      const h = Math.round(r.height * 10) / 10;
+      (heights[h] ||= []).push(String(el.className || el.tagName));
+      // 标准交互控件（排除 30px 发送/附件圆钮、整行/导航点击区、搜索容器内嵌无边框 input 与行内文字链）
+      if (el.matches(".btn:not(.send):not(.attach), .select:not(.hero-select), input.input, .team-chip, .kb-attrs button, .kb-chips button, .seg button, .ftabs-l button") && r.height <= 36) {
+        (stdHeights[Math.round(r.height)] ||= []).push(String(el.className || el.tagName));
+      }
+    }
   }
   const rows = [...document.querySelectorAll(".side .row")];
   const foot = document.querySelector(".side-foot")?.getBoundingClientRect().top ?? innerHeight;
   const brief = (o) => Object.fromEntries(Object.entries(o).sort((a, b) => parseFloat(a[0]) - parseFloat(b[0])).map(([k, v]) => [k, [...new Set(v)].slice(0, 6)]));
   return {
-    fonts: brief(fonts), heights: brief(heights),
+    fonts: brief(fonts), heights: brief(heights), stdHeights: brief(stdHeights),
     firstTaskY: Math.round(rows[0]?.getBoundingClientRect().top ?? 0),
     tasksVisible: rows.filter((e) => e.getBoundingClientRect().bottom <= foot).length,
     overflowX: document.documentElement.scrollWidth > innerWidth,
@@ -179,12 +188,20 @@ async function capture(theme, [name, view, action, scene = {}]) {
     fs.writeFileSync(path.join(outDir, `${name}-${theme}.png`), Buffer.from(shot.data, "base64"));
     if (m.fatal) failures.push(`${name}/${theme}: 进入兜底页`);
     if (m.overflowX) failures.push(`${name}/${theme}: 横向溢出`);
-    if (theme === "light") {
-      report[name] = m;
+    if (!manual) {
+      if (theme === "light") report[name] = m;
+      else report[`${name}:dark`] = m;
       const sizes = Object.keys(m.fonts);
       const fractional = sizes.filter((s) => !Number.isInteger(parseFloat(s)));
-      if (fractional.length) failures.push(`${name}: 非整数字号 ${fractional.join(" ")}`);
-      if (sizes.length > MAX_FONT_SIZES) failures.push(`${name}: 同屏 ${sizes.length} 种字号（上限 ${MAX_FONT_SIZES}）`);
+      if (fractional.length) failures.push(`${name}/${theme}: 非整数字号 ${fractional.join(" ")}`);
+      if (sizes.length > MAX_FONT_SIZES) failures.push(`${name}/${theme}: 同屏 ${sizes.length} 种字号（上限 ${MAX_FONT_SIZES}）`);
+      const stdH = Object.keys(m.stdHeights).map(Number);
+      const ALLOWED_H = new Set([24, 28, 32, 34]);
+      const offH = stdH.filter((h) => !ALLOWED_H.has(h));
+      if (offH.length) failures.push(`${name}/${theme}: 非标准控件高度 ${offH.join("/")}px（标准 24/28/32px）`);
+      if (stdH.length > 3) failures.push(`${name}/${theme}: 同屏 ${stdH.length} 种标准控件高度（上限 3）`);
+    } else if (theme === "light") {
+      report[name] = m;
     }
   } catch (e) {
     failures.push(`${name}/${theme}: ${e.message}`);
@@ -208,7 +225,8 @@ try {
 
 fs.writeFileSync(path.join(outDir, "report.json"), JSON.stringify(report, null, 2));
 for (const [name, m] of Object.entries(report)) {
-  console.log(`${name.padEnd(18)} 字号 ${Object.keys(m.fonts).map(parseFloat).join("/")} · 控件高 ${Object.keys(m.heights).join("/")} · 首条任务 y=${m.firstTaskY} · 可见任务 ${m.tasksVisible}`);
+  if (name.endsWith(":dark")) continue;
+  console.log(`${name.padEnd(18)} 字号 ${Object.keys(m.fonts).map(parseFloat).join("/")} · 标准高 ${Object.keys(m.stdHeights || {}).join("/") || "-"} · 首条任务 y=${m.firstTaskY} · 可见任务 ${m.tasksVisible}`);
 }
 console.log(`截图目录：${outDir}`);
 if (failures.length) {
