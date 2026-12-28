@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use devpulse_core::feishu::*;
-use devpulse_feishu::api::{FeishuDiagnosticsReport, FeishuVerifyPingView};
+use devpulse_feishu::api::{FeishuDiagnosticsReport, FeishuDocProbe, FeishuVerifyPingView};
 use devpulse_feishu::register::RegistrationView;
 use devpulse_feishu::{BotStatusSnapshot, Brand};
 use devpulse_runner::feishu::bot::{
-    FeishuBotConfigView, FeishuBotService, PairingCodeView, QrPollResponse, SaveFeishuBotConfig,
+    FeishuBotConfigView, FeishuBotService, PairingCodeView, PingKind, QrPollResponse, SaveFeishuBotConfig,
 };
+use devpulse_runner::feishu::single_app::{AppLinkView, MergeDocCheck};
 use devpulse_runner::feishu::{
     FeishuOAuthStart, FeishuService, FeishuSyncReport, FeishuTaskDraft, FeishuTestResult, SaveFeishuConfig,
 };
@@ -257,8 +258,50 @@ pub async fn feishu_bot_diagnostics(bot: State<'_, BotHandle>) -> CmdResult<Feis
 }
 
 #[tauri::command]
-pub async fn feishu_bot_verify_send(bot: State<'_, BotHandle>) -> CmdResult<FeishuVerifyPingView> {
-    bot.inner().send_verify_ping().await
+pub async fn feishu_bot_verify_send(bot: State<'_, BotHandle>, demo: Option<bool>) -> CmdResult<FeishuVerifyPingView> {
+    let kind = if demo.unwrap_or(false) { PingKind::Demo } else { PingKind::Verify };
+    bot.inner().send_verify_ping(kind).await
+}
+
+// ---------------------------------------------------------------- 聊天与文档共用一个应用
+
+#[tauri::command]
+pub async fn feishu_probe_doc_url(
+    svc: State<'_, Handle>,
+    bot: State<'_, BotHandle>,
+    url: String,
+) -> CmdResult<FeishuDocProbe> {
+    let name = bot.status().bot_name.unwrap_or_default();
+    svc.probe_doc_url(&url, &name).await
+}
+
+#[tauri::command]
+pub fn feishu_app_link(svc: State<'_, Handle>) -> CmdResult<AppLinkView> {
+    svc.app_link()
+}
+
+#[tauri::command]
+pub fn feishu_dismiss_reuse(svc: State<'_, Handle>) -> CmdResult<AppLinkView> {
+    svc.dismiss_reuse()
+}
+
+#[tauri::command]
+pub async fn feishu_merge_preview(svc: State<'_, Handle>) -> CmdResult<Vec<MergeDocCheck>> {
+    svc.merge_preview().await
+}
+
+#[tauri::command]
+pub async fn feishu_merge_apply(app: tauri::AppHandle, svc: State<'_, Handle>) -> CmdResult<AppLinkView> {
+    let view = svc.merge_apply().await?;
+    let _ = app.emit("dp-feishu-updated", json!({"config": true}));
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn feishu_merge_rollback(app: tauri::AppHandle, svc: State<'_, Handle>) -> CmdResult<AppLinkView> {
+    let view = svc.merge_rollback().await?;
+    let _ = app.emit("dp-feishu-updated", json!({"config": true}));
+    Ok(view)
 }
 
 #[tauri::command]

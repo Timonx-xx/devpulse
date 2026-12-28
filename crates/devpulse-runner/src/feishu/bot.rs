@@ -16,12 +16,12 @@ use devpulse_feishu::api::{
 };
 use devpulse_feishu::card::{
     CardOut, CardTemplate, analysis_result_card, approval_card, card_callback_response,
-    task_result_card, verify_confirmed_card, verify_ping_card,
+    demo_card, demo_done_card, task_result_card, verify_confirmed_card, verify_ping_card, welcome_ping_card,
 };
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
     ManualSetupGuide, PollOutcome, RegisterConfig, RegistrationSession, RegistrationView,
-    begin_registration, manual_setup_guide, poll_registration_once,
+    AppProfile, begin_registration, manual_setup_guide, poll_registration_once,
 };
 use devpulse_feishu::ws::{BoxFuture, EventHandler, InboundCardAction, InboundEvent, InboundMessage, run_long_connection};
 use devpulse_feishu::{BotStatusSnapshot, Brand, ChatKind, ChatPlace};
@@ -31,12 +31,13 @@ use tokio::sync::watch;
 
 use crate::engine::{DispatchInput, Engine, EngineEvent};
 use crate::feishu::secrets::SecretVault;
+use crate::feishu::single_app;
 
 const META_BOT_ENABLED: &str = "feishu_bot_enabled";
-const META_BOT_APP_ID: &str = "feishu_bot_app_id";
-const META_BOT_BRAND: &str = "feishu_bot_brand";
-const META_BOT_OWNER_OPEN_ID: &str = "feishu_bot_owner_open_id";
-const META_BOT_OWNER_NAME: &str = "feishu_bot_owner_name";
+pub(super) const META_BOT_APP_ID: &str = "feishu_bot_app_id";
+pub(super) const META_BOT_BRAND: &str = "feishu_bot_brand";
+pub(super) const META_BOT_OWNER_OPEN_ID: &str = "feishu_bot_owner_open_id";
+pub(super) const META_BOT_OWNER_NAME: &str = "feishu_bot_owner_name";
 const META_BOT_DEFAULT_PROJECT: &str = "feishu_bot_default_project_id";
 const META_BOT_ALLOW_OTHERS: &str = "feishu_bot_allow_others";
 const META_BOT_VERIFIED_AT: &str = "feishu_bot_verified_at";
@@ -164,7 +165,36 @@ struct PendingApprovalButton {
     card_message_id: String,
 }
 
+/// 发给本人的确认类卡片；三种都靠点按钮证明收发正常。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PingKind {
+    /// 「发测试卡」
+    Verify,
+    /// 首次接通后的欢迎卡
+    Welcome,
+    /// 交互示例卡
+    Demo,
+}
+
+impl PingKind {
+    fn card(self, bot_name: &str, token: String) -> CardOut {
+        match self {
+            Self::Verify => verify_ping_card(bot_name, "个人版", token),
+            Self::Welcome => welcome_ping_card(bot_name, token),
+            Self::Demo => demo_card(token),
+        }
+    }
+
+    fn done_card(self, bot_name: &str, operator: Option<&str>) -> CardOut {
+        match self {
+            Self::Demo => demo_done_card(),
+            _ => verify_confirmed_card(bot_name, operator),
+        }
+    }
+}
+
 struct PendingVerifyPing {
+    kind: PingKind,
     ping_id: String,
     owner_open_id: String,
     message_id: String,
@@ -338,11 +368,12 @@ impl FeishuBotService {
                 })
                 .collect()
         };
-        Ok(api.run_diagnostics(&status, &targets, verified_at).await)
+        let doc_api = single_app::doc_check_api(self.engine.store(), &self.vault).unwrap_or_else(|| api.clone());
+        Ok(api.run_diagnostics_with(&status, &targets, verified_at, &doc_api).await)
     }
 
     /// 发送个人版双向验证测试卡片到已绑定的本人飞书账号。
-    pub async fn send_verify_ping(&self) -> Result<FeishuVerifyPingView, String> {
+    pub async fn send_verify_ping(&self, kind: PingKind) -> Result<FeishuVerifyPingView, String> {
         let api = self.build_api_for_check()?;
         let owner_open_id = self
             .lock_store()
@@ -361,7 +392,7 @@ impl FeishuBotService {
             id: owner_open_id.clone(),
             name: None,
         };
-        let card = verify_ping_card(&bot_name, "个人版", token.clone());
+        let card = kind.card(&bot_name, token.clone());
         let mid = api
             .send_card(&place, None, &card)
             .await
@@ -375,6 +406,7 @@ impl FeishuBotService {
             rt.pending_verifies.insert(
                 token.clone(),
                 PendingVerifyPing {
+                    kind,
                     ping_id: ping_id.clone(),
                     owner_open_id,
                     message_id: mid.clone(),
@@ -495,12 +527,17 @@ impl FeishuBotService {
             storage_backend: self.vault.backend_name().to_string(),
             status,
             pairing,
-            manual_guide: manual_setup_guide(),
+            manual_guide: manual_setup_guide(AppProfile::Personal),
         })
     }
 
     pub fn save_config(self: &Arc<Self>, req: SaveFeishuBotConfig) -> Result<FeishuBotConfigView, String> {
         let mut restart_needed = false;
+        if req.clear_secret {
+            single_app::before_bot_change(self.engine.store(), &self.vault, None)?;
+        } else if let Some(next) = req.app_id.as_deref().filter(|_| !req.reuse_doc_app) {
+            single_app::before_bot_change(self.engine.store(), &self.vault, Some(next))?;
+        }
 
         if req.reuse_doc_app {
             let doc_app_id = self
@@ -517,9 +554,17 @@ impl FeishuBotService {
             if doc_app_id.trim().is_empty() {
                 return Err("尚未在上方配置飞书文档自建应用的 App ID".into());
             }
-            self.lock_store()
-                .meta_set(META_BOT_APP_ID, Some(doc_app_id.trim()))
-                .map_err(|e| e.to_string())?;
+            {
+                let mut s = self.lock_store();
+                let (brand, identity) = single_app::doc_app_profile(&s)?;
+                let mut set = |k: &str, v: Option<&str>| s.meta_set(k, v).map_err(|e| e.to_string());
+                set(META_BOT_APP_ID, Some(doc_app_id.trim()))?;
+                set(META_BOT_BRAND, Some(brand.as_str()))?;
+                set(META_BOT_VERIFIED_AT, None)?;
+                // 换了应用，原机器人里的主人标识不再有效；同一应用授权过的身份可以直接沿用
+                set(META_BOT_OWNER_OPEN_ID, identity.as_ref().map(|i| i.open_id.as_str()))?;
+                set(META_BOT_OWNER_NAME, identity.as_ref().map(|i| i.name.as_str()))?;
+            }
             self.vault.update(|s| {
                 s.bot_app_secret = Some(doc_secret);
             })?;
@@ -533,13 +578,23 @@ impl FeishuBotService {
                     .map_err(|e| e.to_string())?;
                 restart_needed = true;
             }
-            if let Some(ref aid) = req.app_id {
+            if req.clear_secret {
+                // 移除机器人：App ID 与只在该应用内有效的主人标识一并清空
+                for k in [META_BOT_APP_ID, META_BOT_OWNER_OPEN_ID, META_BOT_OWNER_NAME, META_BOT_VERIFIED_AT] {
+                    s.meta_set(k, None).map_err(|e| e.to_string())?;
+                }
+            } else if let Some(ref aid) = req.app_id {
                 let clean = aid.trim();
+                if s.meta_get(META_BOT_APP_ID).map_err(|e| e.to_string())?.is_some_and(|old| old != clean) {
+                    for k in [META_BOT_OWNER_OPEN_ID, META_BOT_OWNER_NAME, META_BOT_VERIFIED_AT] {
+                        s.meta_set(k, None).map_err(|e| e.to_string())?;
+                    }
+                }
                 s.meta_set(META_BOT_APP_ID, (!clean.is_empty()).then_some(clean))
                     .map_err(|e| e.to_string())?;
                 restart_needed = true;
             }
-            if let Some(brand) = req.brand {
+            if let Some(brand) = req.brand.filter(|_| !req.reuse_doc_app) {
                 s.meta_set(META_BOT_BRAND, Some(brand.as_str()))
                     .map_err(|e| e.to_string())?;
                 restart_needed = true;
@@ -561,11 +616,20 @@ impl FeishuBotService {
             })?;
             restart_needed = true;
         } else if let Some(sec) = req.app_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let same_app = {
+                let s = self.lock_store();
+                let bot_id = s.meta_get(META_BOT_APP_ID).map_err(|e| e.to_string())?;
+                bot_id.is_some() && bot_id == s.meta_get(META_DOC_APP_ID).map_err(|e| e.to_string())?
+            };
             self.vault.update(|s| {
                 s.bot_app_secret = Some(sec.to_string());
+                if same_app {
+                    s.app_secret = Some(sec.to_string());
+                }
             })?;
             restart_needed = true;
         }
+        single_app::reconcile(self.engine.store(), &self.vault)?;
 
         if restart_needed {
             self.sync_connection();
@@ -581,6 +645,7 @@ impl FeishuBotService {
         app_desc: Option<String>,
     ) -> Result<RegistrationView, String> {
         let cfg = RegisterConfig {
+            profile: AppProfile::Personal,
             brand: brand.unwrap_or(Brand::Feishu),
             accounts_base: None,
             name: app_name
@@ -646,6 +711,8 @@ impl FeishuBotService {
                     }
                     (None, None) => None,
                 };
+                // 文档没有单独设置应用时直接共用新机器人；旧机器人仍在读文档时保留它继续读
+                single_app::before_bot_change(self.engine.store(), &self.vault, Some(&creds.app_id))?;
                 {
                     let mut s = self.lock_store();
                     let prev_owner_oid = s.meta_get(META_BOT_OWNER_OPEN_ID).ok().flatten();
@@ -671,22 +738,10 @@ impl FeishuBotService {
                         .map_err(|e| e.to_string())?;
                     s.meta_set(META_BOT_ENABLED, Some("1"))
                         .map_err(|e| e.to_string())?;
-                    // 个人版扫码后若「飞书文档」尚未单独配置，自动共享同一应用凭据消除双应用割裂
-                    let doc_id_empty = s
-                        .meta_get(META_DOC_APP_ID)
-                        .ok()
-                        .flatten()
-                        .is_none_or(|v| v.trim().is_empty());
-                    if doc_id_empty {
-                        let _ = s.meta_set(META_DOC_APP_ID, Some(&creds.app_id));
-                    }
+                    s.meta_set(META_BOT_VERIFIED_AT, None).map_err(|e| e.to_string())?;
                 }
-                let secret_for_doc = creds.app_secret.clone();
                 self.vault.update(|s| {
                     s.bot_app_secret = Some(creds.app_secret);
-                    if s.app_secret.as_deref().is_none_or(|v| v.trim().is_empty()) {
-                        s.app_secret = Some(secret_for_doc);
-                    }
                 })?;
                 if let Some(ref oid) = creds.owner_open_id {
                     self.lock_rt().pending_welcome_open_id = Some(oid.clone());
@@ -696,10 +751,7 @@ impl FeishuBotService {
                     status: "completed".into(),
                     interval_secs: None,
                     brand: Some(creds.brand),
-                    message: Some(
-                        "飞书自建应用已创建并启动本地长连接；扫码应用默认可用范围仅创建者，请按页面下一步清单在开放平台修改可用范围并发布版本后再拉群使用"
-                            .into(),
-                    ),
+                    message: Some("机器人已创建，正在接通飞书".into()),
                     config: Some(self.config_view()?),
                 })
             }
@@ -1788,22 +1840,23 @@ impl FeishuBotService {
             let mut rt = self.lock_rt();
             if let Some(item) = rt.pending_verifies.get_mut(&action.token) {
                 if item.confirmed_at.is_some() {
-                    let done_card = verify_confirmed_card(&item.bot_name, item.confirmed_by.as_deref());
+                    let done_card = item.kind.done_card(&item.bot_name, item.confirmed_by.as_deref());
                     return Some(card_callback_response(
                         "info",
-                        "双向验证已完成，无需重复点击",
+                        "已经确认过了，不用重复点",
                         Some((&done_card, &action.place)),
                     ));
                 }
                 if item.expires_at <= now {
-                    return Some(card_callback_response("warning", "验证卡片已过期，请在桌面端重新发送测试", None));
+                    return Some(card_callback_response("warning", "这张卡片已过期，请在 DevPulse 里重新发一张", None));
                 }
                 if !item.owner_open_id.is_empty() && item.owner_open_id != action.operator_open_id {
-                    return Some(card_callback_response("warning", "仅绑定的本人账号可确认验证", None));
+                    return Some(card_callback_response("warning", "只有绑定的本人可以点这个按钮", None));
                 }
                 item.confirmed_at = Some(now);
                 item.confirmed_by = action.operator_name.clone();
                 Some((
+                    item.kind,
                     item.bot_name.clone(),
                     item.message_id.clone(),
                     item.ping_id.clone(),
@@ -1816,12 +1869,12 @@ impl FeishuBotService {
                 None
             }
         };
-        if let Some((bot_name, mid, ping_id, sent_at, expires_at, confirmed_at, confirmed_by)) = verify_hit {
+        if let Some((kind, bot_name, mid, ping_id, sent_at, expires_at, confirmed_at, confirmed_by)) = verify_hit {
             let _ = self
                 .lock_store()
                 .meta_set(META_BOT_VERIFIED_AT, Some(&confirmed_at.to_string()));
             // 改卡必须随回调响应返回：响应前调用 PATCH 改卡会被飞书用原卡片还原，按钮看起来没有变化。
-            let done_card = verify_confirmed_card(&bot_name, confirmed_by.as_deref());
+            let done_card = kind.done_card(&bot_name, confirmed_by.as_deref());
             self.emit_verify(FeishuVerifyPingView {
                 ping_id: Some(ping_id),
                 message_id: Some(mid),
@@ -1834,7 +1887,7 @@ impl FeishuBotService {
             });
             return Some(card_callback_response(
                 "success",
-                "双向验证已通过，桌面端已收到回执",
+                "已收到，DevPulse 那边已经变绿",
                 Some((&done_card, &action.place)),
             ));
         }
@@ -2016,22 +2069,9 @@ impl EventHandler for LocalBotHandler {
         let api = self.api.clone();
         Box::pin(async move {
             let welcome_to = svc.lock_rt().pending_welcome_open_id.take();
-            if let Some(owner_open_id) = welcome_to {
-                let place = ChatPlace {
-                    id: owner_open_id,
-                    kind: ChatKind::Dm,
-                    name: None,
-                };
-                let console_url = api.app_console_url();
-                let card = CardOut {
-                    title: Some("DevPulse 本地飞书长连接已就绪".into()),
-                    template: CardTemplate::Green,
-                    markdown: format!(
-                        "扫码建应用与长连接握手已完成！扫码创建的自建应用默认**可用范围仅创建者**，未开放前无法拉入群聊。\n\n**下一步清单（完成即可拉群使用）：**\n1. 前往开放平台将「可用范围」改为**全部成员**或**指定部门**并**发布版本**：[打开版本管理与发布]({console_url})\n2. 把机器人拉入目标飞书群\n3. 在群里 `@机器人 /help`（或直接 `@机器人` 派活）测试\n\n也可以直接在此单聊发消息派活给本机 DevPulse。"
-                    ),
-                    ..Default::default()
-                };
-                let _ = api.send_card(&place, None, &card).await;
+            // 主人身份在扫码完成时已写入；卡片同时是向导第 2 步要点的「确认收到」
+            if welcome_to.is_some() {
+                let _ = svc.send_verify_ping(PingKind::Welcome).await;
             }
             // 启动/重连就绪后若主人已绑定但缺少真实昵称，自动补拉一次并落库
             let missing_owner = {
@@ -2335,6 +2375,7 @@ mod tests {
         svc.lock_rt().pending_verifies.insert(
             "pverify_1".into(),
             PendingVerifyPing {
+                kind: PingKind::Verify,
                 ping_id: "ping_1".into(),
                 owner_open_id: "ou_owner".into(),
                 message_id: "om_v".into(),

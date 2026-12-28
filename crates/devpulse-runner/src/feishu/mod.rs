@@ -3,6 +3,7 @@
 pub mod bot;
 pub mod parser;
 pub mod secrets;
+pub mod single_app;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use self::secrets::SecretVault;
+use self::single_app::DocCredentials;
 
 const DEFAULT_API_BASE: &str = "https://open.feishu.cn";
 const DEFAULT_OAUTH_PORT: u16 = 17879;
@@ -93,6 +95,7 @@ pub struct FeishuTaskDraft {
 }
 
 struct TenantTokenCache {
+    app_id: String,
     token: String,
     expires_at: i64,
 }
@@ -151,13 +154,9 @@ impl FeishuService {
 
     /// 返回脱敏配置视图（绝不含 App Secret / OAuth Token 明文）。
     pub fn config_view(&self) -> Result<FeishuConfigView, String> {
+        let sec = self.vault.load().unwrap_or_default();
         let s = self.lock_store();
-        let app_id = s.meta_get(META_APP_ID).map_err(|e| e.to_string())?.unwrap_or_default();
-        let api_base = s
-            .meta_get(META_API_BASE)
-            .map_err(|e| e.to_string())?
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_API_BASE.to_string());
+        let creds = DocCredentials::resolve(&s, &sec)?;
         let oauth_port = s
             .meta_get(META_OAUTH_PORT)
             .map_err(|e| e.to_string())?
@@ -181,55 +180,78 @@ impl FeishuService {
             .and_then(|raw| serde_json::from_str::<FeishuIdentity>(&raw).ok());
         drop(s);
 
-        let sec = self.vault.load().unwrap_or_default();
+        let filled = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.is_empty());
+        let user_authorized = identity.is_some() && (filled(&sec.user_access_token) || filled(&sec.user_refresh_token));
+        if identity.is_none() {
+            identity = creds.owner_identity();
+        }
         if let Some(id) = identity.as_mut() {
             id.token_expires_at = sec.token_expires_at;
             id.has_refresh_token = sec.user_refresh_token.as_deref().is_some_and(|t| !t.is_empty());
         }
 
         Ok(FeishuConfigView {
-            app_id,
-            has_app_secret: sec.app_secret.as_deref().is_some_and(|v| !v.is_empty()),
+            app_id: creds.app_id,
+            has_app_secret: creds.app_secret.is_some(),
             redirect_uri: format!("http://127.0.0.1:{oauth_port}/feishu/oauth/callback"),
-            api_base,
+            api_base: creds.api_base,
             oauth_port,
             poll_enabled,
             poll_interval_secs,
             storage_backend: self.vault.backend_name().to_string(),
             identity,
+            shared_with_bot: creds.shared,
+            user_authorized,
         })
     }
 
     pub fn save_config(&self, req: SaveFeishuConfig) -> Result<FeishuConfigView, String> {
         let app_id = req.app_id.trim().to_string();
-        let api_base = normalize_api_base(req.api_base.as_deref().unwrap_or(DEFAULT_API_BASE))?;
-        let oauth_port = req.oauth_port.unwrap_or(DEFAULT_OAUTH_PORT);
-        if oauth_port < 1024 {
+        let api_base = req.api_base.as_deref().map(normalize_api_base).transpose()?;
+        if req.oauth_port.is_some_and(|p| p < 1024) {
             return Err("本地 OAuth 回调端口需在 1024–65535 之间".into());
         }
-        let poll_interval = req.poll_interval_secs.unwrap_or(DEFAULT_POLL_INTERVAL_SECS).clamp(60, 3600);
+        let secret = req.app_secret.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-        {
+        // 与机器人共用时界面回传的就是机器人的 App ID：没有另填密钥就不必单独占用文档槽位
+        let same_as_bot = {
             let mut s = self.lock_store();
-            s.meta_set(META_APP_ID, (!app_id.is_empty()).then_some(app_id.as_str()))
-                .map_err(|e| e.to_string())?;
-            s.meta_set(META_API_BASE, Some(&api_base)).map_err(|e| e.to_string())?;
-            s.meta_set(META_OAUTH_PORT, Some(&oauth_port.to_string())).map_err(|e| e.to_string())?;
-            if let Some(en) = req.poll_enabled {
-                s.meta_set(META_POLL_ENABLED, Some(if en { "1" } else { "0" }))
-                    .map_err(|e| e.to_string())?;
+            let get = |s: &Store, k: &str| s.meta_get(k).map(|v| v.unwrap_or_default()).map_err(|e| e.to_string());
+            let same_as_bot = !app_id.is_empty() && get(&s, bot::META_BOT_APP_ID)? == app_id;
+            let keep_shared = same_as_bot && get(&s, META_APP_ID)?.is_empty() && secret.is_none();
+            let mut set = |k: &str, v: Option<&str>| s.meta_set(k, v).map_err(|e| e.to_string());
+            if req.clear_secret {
+                // 移除单独的文档应用；有机器人时随即改为共用
+                set(META_APP_ID, None)?;
+            } else if !keep_shared {
+                set(META_APP_ID, (!app_id.is_empty()).then_some(app_id.as_str()))?;
             }
-            s.meta_set(META_POLL_INTERVAL, Some(&poll_interval.to_string()))
-                .map_err(|e| e.to_string())?;
-        }
+            // 未提交的项保持原值，避免只改同步频率却把地区和端口重置为默认
+            if let Some(base) = &api_base {
+                set(META_API_BASE, Some(base))?;
+            }
+            if let Some(port) = req.oauth_port {
+                set(META_OAUTH_PORT, Some(&port.to_string()))?;
+            }
+            if let Some(en) = req.poll_enabled {
+                set(META_POLL_ENABLED, Some(if en { "1" } else { "0" }))?;
+            }
+            if let Some(secs) = req.poll_interval_secs {
+                set(META_POLL_INTERVAL, Some(&secs.clamp(60, 3600).to_string()))?;
+            }
+            same_as_bot
+        };
 
         if req.clear_secret {
             self.vault.update(|sec| {
                 sec.app_secret = None;
             })?;
-        } else if let Some(secret) = req.app_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        } else if let Some(secret) = secret {
             self.vault.update(|sec| {
                 sec.app_secret = Some(secret.to_string());
+                if same_as_bot {
+                    sec.bot_app_secret = Some(secret.to_string());
+                }
             })?;
         }
         *self.tenant_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -437,11 +459,8 @@ impl FeishuService {
 
         let cfg = self.config_view()?;
         let sec = self.vault.load()?;
-        let app_secret = sec
-            .app_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "尚未配置 App Secret".to_string())?;
+        let creds = DocCredentials::resolve(&self.lock_store(), &sec)?;
+        let app_secret = creds.app_secret.as_deref().ok_or_else(|| "尚未配置 App Secret".to_string())?;
         let redirect_uri = pending_redirect.unwrap_or(cfg.redirect_uri.clone());
 
         // 优先使用飞书 OAuth v2 `/open-apis/authen/v2/oauth/token`，不兼容时回退 v1 oidc
@@ -1260,19 +1279,17 @@ impl FeishuService {
     }
 
     async fn tenant_access_token(&self, force_refresh: bool) -> Result<String, String> {
+        let cfg = self.config_view()?;
         if !force_refresh
             && let Some(c) = self.tenant_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && c.app_id == cfg.app_id
             && c.expires_at - now_ms() > 120_000
         {
             return Ok(c.token.clone());
         }
-        let cfg = self.config_view()?;
         let sec = self.vault.load()?;
-        let app_secret = sec
-            .app_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "未配置 App Secret".to_string())?;
+        let creds = DocCredentials::resolve(&self.lock_store(), &sec)?;
+        let app_secret = creds.app_secret.as_deref().ok_or_else(|| "未配置 App Secret".to_string())?;
         let url = format!("{}/open-apis/auth/v3/tenant_access_token/internal", cfg.api_base);
         let resp = self
             .http
@@ -1289,6 +1306,7 @@ impl FeishuService {
             .to_string();
         let expire = v.get("expire").and_then(Value::as_i64).unwrap_or(7200);
         *self.tenant_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(TenantTokenCache {
+            app_id: cfg.app_id,
             token: token.clone(),
             expires_at: now_ms() + expire * 1000,
         });
@@ -1365,11 +1383,8 @@ impl FeishuService {
     async fn refresh_user_token(&self, refresh_token: &str) -> Result<String, String> {
         let cfg = self.config_view()?;
         let sec = self.vault.load()?;
-        let app_secret = sec
-            .app_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "缺少 App Secret".to_string())?;
+        let creds = DocCredentials::resolve(&self.lock_store(), &sec)?;
+        let app_secret = creds.app_secret.as_deref().ok_or_else(|| "缺少 App Secret".to_string())?;
         let url = format!("{}/open-apis/authen/v2/oauth/token", cfg.api_base);
         let resp = self
             .http

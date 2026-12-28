@@ -3883,6 +3883,10 @@ pub fn run() {
             engine.set_exec_dirs(storage::resolve_exec_dirs(&config_dir, resolved.from_env));
             let feishu_svc: feishu::Handle =
                 Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
+            // 存量用户：同一应用补齐两侧配置；不同应用保持原样，由用户决定是否合并
+            if let Err(e) = feishu_svc.reconcile_apps() {
+                devpulse_runner::oplog::warn("feishu", &format!("飞书配置整理未完成，保留原配置：{e}"));
+            }
             let feishu_bot: feishu::BotHandle =
                 devpulse_runner::feishu::bot::FeishuBotService::new(engine.clone(), feishu_svc.vault());
             let bot_emit_handle = app.handle().clone();
@@ -4221,6 +4225,12 @@ pub fn run() {
             feishu::feishu_bot_diagnostics,
             feishu::feishu_bot_verify_send,
             feishu::feishu_bot_verify_status,
+            feishu::feishu_probe_doc_url,
+            feishu::feishu_app_link,
+            feishu::feishu_dismiss_reuse,
+            feishu::feishu_merge_preview,
+            feishu::feishu_merge_apply,
+            feishu::feishu_merge_rollback,
             requirements::req_import_local_file,
             requirements::req_import_feishu_doc,
             requirements::req_project_ends,

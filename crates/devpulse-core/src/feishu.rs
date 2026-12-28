@@ -99,6 +99,12 @@ pub struct FeishuConfigView {
     pub poll_interval_secs: u64,
     pub storage_backend: String,
     pub identity: Option<FeishuIdentity>,
+    /// 读取文档与聊天机器人是同一个应用。
+    #[serde(default)]
+    pub shared_with_bot: bool,
+    /// 身份来自浏览器授权（而非扫码 / 口令绑定机器人时认出的主人）。
+    #[serde(default)]
+    pub user_authorized: bool,
 }
 
 /// 多维表子表元数据（绑定一个 Base 时枚举其全部子表）。

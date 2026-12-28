@@ -100,6 +100,15 @@ pub struct FeishuSecrets {
     pub user_refresh_token: Option<String>,
     #[serde(default)]
     pub token_expires_at: Option<i64>,
+    /// 合并为单应用前的文档应用凭据，仅供回退。
+    #[serde(default)]
+    pub legacy_doc_app_secret: Option<String>,
+    #[serde(default)]
+    pub legacy_user_access_token: Option<String>,
+    #[serde(default)]
+    pub legacy_user_refresh_token: Option<String>,
+    #[serde(default)]
+    pub legacy_token_expires_at: Option<i64>,
 }
 
 impl Drop for FeishuSecrets {
@@ -109,17 +118,16 @@ impl Drop for FeishuSecrets {
             sess.hub_token.zeroize();
         }
         self.hub_sessions.clear();
-        if let Some(s) = self.app_secret.as_mut() {
-            s.zeroize();
-        }
-        if let Some(s) = self.bot_app_secret.as_mut() {
-            s.zeroize();
-        }
-        if let Some(s) = self.user_access_token.as_mut() {
-            s.zeroize();
-        }
-        if let Some(s) = self.user_refresh_token.as_mut() {
-            s.zeroize();
+        for v in [
+            &mut self.app_secret,
+            &mut self.bot_app_secret,
+            &mut self.user_access_token,
+            &mut self.user_refresh_token,
+            &mut self.legacy_doc_app_secret,
+            &mut self.legacy_user_access_token,
+            &mut self.legacy_user_refresh_token,
+        ] {
+            v.zeroize();
         }
     }
 }
@@ -133,6 +141,7 @@ impl fmt::Debug for FeishuSecrets {
             .field("user_access_token", &self.user_access_token.as_ref().map(|_| "[REDACTED]"))
             .field("user_refresh_token", &self.user_refresh_token.as_ref().map(|_| "[REDACTED]"))
             .field("token_expires_at", &self.token_expires_at)
+            .field("legacy_doc_app_secret", &self.legacy_doc_app_secret.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -215,6 +224,9 @@ impl SecretVault {
                     s.bot_app_secret.as_deref(),
                     s.user_access_token.as_deref(),
                     s.user_refresh_token.as_deref(),
+                    s.legacy_doc_app_secret.as_deref(),
+                    s.legacy_user_access_token.as_deref(),
+                    s.legacy_user_refresh_token.as_deref(),
                 ]
                     .into_iter()
                     .flatten()
@@ -476,6 +488,10 @@ mod tests {
 
         vault
             .save(&FeishuSecrets {
+                legacy_doc_app_secret: None,
+                legacy_user_access_token: None,
+                legacy_user_refresh_token: None,
+                legacy_token_expires_at: None,
                 hub_token: None,
                 hub_url: None,
                 hub_sessions: Default::default(),
