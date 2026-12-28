@@ -34,10 +34,10 @@ import { ConnectorsSection } from "./ConnectorsSection";
 import { EnvCheckPage } from "./EnvCheckPage";
 import { addProjectFlow } from "./NewTaskPage";
 import { notifyProjectBindResult } from "../workspaceMode";
-import { FeishuDocsSettings, FeishuSection } from "./FeishuSection";
+import { FeishuSection } from "./FeishuSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "env_check" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "feishu_docs" | "connectors" | "sync" | "about";
+type Pane = "general" | "env_check" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "connectors" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观与常规", "sliders"],
   ["env_check", "环境自检", "shield"],
@@ -46,7 +46,6 @@ const PANES: [Pane, string, IconName][] = [
   ["projects", "项目", "folder"],
   ["storage", "数据目录", "archive"],
   ["feishu", "飞书", "link"],
-  ["feishu_docs", "飞书文档", "file"],
   ["connectors", "连接器", "tool"],
   ["sync", "多设备同步", "device"],
   ["about", "关于", "info"],
@@ -54,7 +53,8 @@ const PANES: [Pane, string, IconName][] = [
 /** 导航分组：这些项前留出间隔。 */
 const GAP_BEFORE = new Set<Pane>(["prompt", "feishu", "sync", "about"]);
 const DEFAULT_PANE: Pane = PANES[0][0];
-const resolvePane = (initial?: string): Pane => (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
+/** 旧版独立的「飞书文档」已并入「飞书」。 */
+const resolvePane = (initial?: string): Pane => initial === "feishu_docs" ? "feishu" : (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
 
 const NAV = { min: 170, max: 360, def: 210 };
 /** 与 styles.css 中 --set-nav 的百分比上限一致。 */
@@ -124,7 +124,6 @@ export function SettingsPage({
     projects: <Projects />,
     storage: <Storage s={s} save={save} onOpenAutoArchive={() => setPane("general")} />,
     feishu: <FeishuSection />,
-    feishu_docs: <FeishuDocsSettings />,
     connectors: <ConnectorsSection />,
     sync: <SyncSection />,
     about: <About onOpenStorage={() => setPane("storage")} />,

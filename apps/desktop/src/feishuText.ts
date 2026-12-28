@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { BotConnectionState, BotStatusSnapshot, FeishuDiagCheck, FeishuDocDiagItem } from "./api";
+import type { BotConnectionState, BotStatusSnapshot, FeishuBrand, FeishuDiagCheck, FeishuDocDiagItem } from "./api";
 
 /**
  * 飞书界面的人话文案层：后端返回的原因、体检结果与错误文本统一在这里翻译。
@@ -48,6 +48,12 @@ export function humanizeFeishuText(raw?: string | null): string {
   let out = (raw ?? "").trim();
   for (const [re, to] of REPLACEMENTS) out = out.replace(re, to);
   return out.trim();
+}
+
+/** 飞书暂未返回真实昵称（空串、占位名、原始账号 ID）时返回空串，由调用方回退到已有名字。 */
+export function realFeishuName(raw?: string | null): string {
+  const s = (raw ?? "").trim();
+  return s === "飞书个人用户" || s.startsWith("ou_") || s.startsWith("飞书用户(ou_") ? "" : s;
 }
 
 /** 未接通时的一句话说明；已接通、接通中与未启动返回 null。 */
@@ -209,3 +215,38 @@ export function friendlyDoc(d: FeishuDocDiagItem, botName?: string | null): Frie
     raw,
   };
 }
+
+export const DEFAULT_FEISHU_OAUTH_REDIRECT = "http://127.0.0.1:17879/feishu/oauth/callback";
+
+/** 构造飞书 / Lark 开放平台应用「版本管理与发布（可用范围）」直达链接。 */
+export function feishuConsoleVersionUrl(brand?: FeishuBrand, appId?: string | null): string {
+  const base = brand === "lark" ? "https://open.larksuite.com" : "https://open.feishu.cn";
+  const cleanId = (appId ?? "").trim();
+  return cleanId ? `${base}/app/${encodeURIComponent(cleanId)}/version` : `${base}/app`;
+}
+
+/** 构造飞书 / Lark 开放平台应用「安全设置（重定向 URL）」直达链接。 */
+export function feishuConsoleSecurityUrl(brand?: FeishuBrand, appId?: string | null): string {
+  const base = brand === "lark" ? "https://open.larksuite.com" : "https://open.feishu.cn";
+  const cleanId = (appId ?? "").trim();
+  return cleanId ? `${base}/app/${encodeURIComponent(cleanId)}/safe` : `${base}/app`;
+}
+
+const AVAILABILITY_ERROR_RE =
+  /可用范围|拉群|发消息|未发布|无权限|不在群|availability|visible|not in chat|not in the group|permission|230002|230006|230013|230027|230028|232025|99991672|99991679|99991668|10012/i;
+
+/** 判断飞书错误提示是否疑似由应用「可用范围」未开放或未发布版本引起。 */
+export function isFeishuAvailabilityError(text?: string | null): boolean {
+  if (!text) return false;
+  return AVAILABILITY_ERROR_RE.test(text);
+}
+
+/** 剩余时间显示为 mm:ss；已到期返回 null。 */
+export function countdownText(expiresAt: number | null | undefined, now: number): string | null {
+  const left = Math.ceil(((expiresAt ?? 0) - now) / 1000);
+  if (left <= 0) return null;
+  return `${String(Math.floor(left / 60)).padStart(2, "0")}:${String(left % 60).padStart(2, "0")}`;
+}
+
+/** 旧版团队中心没有对应接口。 */
+export const isMissingEndpoint = (msg: string) => msg.includes("404") || msg.includes("Not Found");

@@ -1,375 +1,74 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, timeAgo, type FeishuConfigView, type FeishuOAuthStart } from "../api";
-import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
-import { Group, Row } from "../components/Form";
+import { api } from "../api";
+import { actions, activeTeamOf, useStore } from "../store";
+import { getFeishuFlow } from "../feishuFlow";
 import { Icon } from "../components/Icon";
-import { confirmDialog } from "../components/Modals";
-import { Select } from "../components/Select";
 import { FeishuBotSection } from "./FeishuBotSection";
 import { TeamFeishuSection } from "./TeamFeishuSection";
 
-const INTERVALS = [
-  { value: "60", label: "每 1 分钟" },
-  { value: "180", label: "每 3 分钟" },
-  { value: "300", label: "每 5 分钟（推荐）" },
-  { value: "900", label: "每 15 分钟" },
-  { value: "1800", label: "每 30 分钟" },
-];
+const PERSONAL = "personal";
 
 /**
- * 设置页「飞书」：按当前空间分开显示个人版或团队版。
- * 个人空间顶部给团队成员一个明确出口，避免误建私人机器人；密钥、浏览器授权等统一折叠。
+ * 「设置 → 飞书」唯一入口：
+ * 没有团队时先选「我自己用 / 和团队一起用」；有团队时页顶直接切换团队与个人，不受左下角空间影响。
+ * 团队内再由 TeamFeishuSection 按成员 / 管理员分流。
  */
 export function FeishuSection() {
+  const teams = useStore((s) => s.hubSpaces);
   const activeTeam = useStore(activeTeamOf);
-  if (activeTeam) {
+  const [picked, setPicked] = useState<string | null>(null);
+  /** null 表示还在读取本机是否已用过个人飞书。 */
+  const [hasPersonal, setHasPersonal] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    api.feishuAppLink()
+      .then((l) => setHasPersonal(l.state !== "none" || getFeishuFlow(PERSONAL) !== null))
+      .catch(() => setHasPersonal(getFeishuFlow(PERSONAL) !== null));
+  }, []);
+
+  const joinTeam = () => actions.go({ kind: "team", connect: true });
+  const fallback = activeTeam?.space_id ?? (hasPersonal ? PERSONAL : (teams.find((t) => t.connected) ?? teams[0])?.space_id);
+  const mode = picked ?? fallback;
+  if (hasPersonal === null && !activeTeam && !picked) return null;
+
+  if (teams.length === 0 && !hasPersonal && picked !== PERSONAL) {
     return (
-      <>
-        <div className="inline-advice">
-          <Icon name="team" />
-          <span className="banner-t">
-            团队空间「<b>{activeTeam.name}</b>」，切换到个人空间可设置自己的机器人。
-          </span>
+      <div className="fw-gate" data-testid="feishu-gate">
+        <p className="fw-lead">在飞书里发消息派活、群聊提单，或把缺陷表和需求文档同步到项目。你准备怎么用？</p>
+        <div className="fw-gate-cards">
+          <article>
+            <h4><Icon name="device" />我自己用</h4>
+            <p>手机扫一下，生成你的专属机器人。私聊发一句话，就能让本机 AI 干活。</p>
+            <small>共 2 步，不需要服务器</small>
+            <button type="button" className="btn primary" onClick={() => setPicked(PERSONAL)}>开始个人绑定 →</button>
+          </article>
+          <article>
+            <h4><Icon name="team" />和团队一起用</h4>
+            <p>全团队共用一个机器人，群里提单进待认领池。成员不用自己建机器人。</p>
+            <small>成员 2 步，管理员 3 步</small>
+            <button type="button" className="btn" onClick={joinTeam}>去连接团队 →</button>
+          </article>
         </div>
-        <TeamFeishuSection key={activeTeam.space_id} spaceId={activeTeam.space_id} />
-      </>
+      </div>
     );
   }
 
   return (
     <>
-      <div className="inline-advice">
-        <Icon name="device" />
-        <span className="banner-t">
-          这里设置只归你自己用的飞书机器人。团队共用的机器人由管理员创建，成员不用自己建。
-        </span>
-        <button className="btn small" onClick={() => actions.go({ kind: "team", connect: true })}>
-          我是团队成员，去连接团队 →
-        </button>
-      </div>
-      <FeishuBotSection />
-      <PersonalFeishuAdvanced />
-    </>
-  );
-}
-
-/** 个人版高级项（默认折叠）：文档只读浏览器授权、手动 App ID / Secret 与回调端口。 */
-function PersonalFeishuAdvanced() {
-  const [open, setOpen] = useState(false);
-  const [cfg, setCfg] = useState<FeishuConfigView | null>(null);
-  const [appId, setAppId] = useState("");
-  const [appSecret, setAppSecret] = useState("");
-  const [oauthPort, setOauthPort] = useState("17879");
-  const [busy, setBusy] = useState(false);
-  const [oauthFlow, setOauthFlow] = useState<FeishuOAuthStart | null>(null);
-  const [manualCode, setManualCode] = useState("");
-  const [showGuide, setShowGuide] = useState(false);
-
-  const load = async () => {
-    try {
-      const c = await api.feishuConfig();
-      setCfg(c);
-      setAppId(c.app_id);
-      setOauthPort(String(c.oauth_port));
-    } catch {
-      /* 忽略 */
-    }
-  };
-
-  useEffect(() => {
-    load();
-    const un = listen<{ ok: boolean; identity?: { name: string }; error?: string }>("dp-feishu-oauth", (ev) => {
-      setOauthFlow(null);
-      if (ev.payload.ok) {
-        toast("飞书授权成功", ev.payload.identity?.name ?? "", "success");
-      } else {
-        toast("飞书授权未完成", ev.payload.error ?? "", "error");
-      }
-      load();
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, []);
-
-  const copy = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast("已复制", label, "success");
-    } catch (e) {
-      toastError(e);
-    }
-  };
-
-  const saveConfig = async (clearSecret = false) => {
-    setBusy(true);
-    try {
-      const next = await api.feishuSaveConfig({
-        app_id: appId,
-        app_secret: clearSecret ? null : (appSecret.trim() || null),
-        clear_secret: clearSecret,
-        oauth_port: Number(oauthPort) || 17879,
-      });
-      setCfg(next);
-      setAppSecret("");
-      toast("高级配置已保存", clearSecret ? "已清除本机加密存储的 App Secret" : "凭据已加密保存", "success");
-    } catch (e) {
-      toastError(e, "保存飞书配置失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const testConn = async () => {
-    setBusy(true);
-    try {
-      const r = await api.feishuTestConnection();
-      toast(r.ok ? "飞书应用连接正常" : "连接异常", r.message, r.ok ? "success" : "error");
-    } catch (e) {
-      toastError(e, "连接测试失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const startOAuth = async () => {
-    setBusy(true);
-    try {
-      const flow = await api.feishuOAuthStart();
-      setOauthFlow(flow);
-      await openUrl(flow.authorize_url).catch(() => {});
-      toast("已在浏览器打开飞书授权页", "授权后自动返回 DevPulse", "info");
-    } catch (e) {
-      toastError(e, "打开飞书授权失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const completeManual = async () => {
-    if (!manualCode.trim()) return;
-    setBusy(true);
-    try {
-      const id = await api.feishuOAuthComplete(manualCode);
-      setManualCode("");
-      setOauthFlow(null);
-      toast("飞书授权成功", id.name, "success");
-      await load();
-    } catch (e) {
-      toastError(e, "提交授权码失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const unbind = async () => {
-    if (!(await confirmDialog("解除飞书文档授权", <p>将清除本机加密保存的授权信息。</p>, { danger: true, okText: "解除绑定" }))) return;
-    setBusy(true);
-    try {
-      await api.feishuOAuthUnbind();
-      toast("已解除飞书文档授权", undefined, "info");
-      await load();
-    } catch (e) {
-      toastError(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (!cfg) return null;
-  const redirectPreview = `http://127.0.0.1:${Number(oauthPort) || cfg.oauth_port}/feishu/oauth/callback`;
-
-  return (
-    <Group title="读取飞书表格与文档">
-      <Row
-        label="高级设置"
-        desc={
-          cfg.identity
-            ? `已用你的飞书身份授权：${cfg.identity.name}`
-            : cfg.app_id
-              ? "已设置读取文档用的飞书应用"
-              : "需要在本机同步飞书表格或文档时，在这里设置"
-        }
-      >
-        <button className="btn small" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-          {open ? "收起高级设置" : "展开高级设置"}
-        </button>
-      </Row>
-
-      {open && (
-        <>
-          <Row stack label="App ID" desc="飞书开放平台自建应用的凭证与基础信息（如 cli_xxxxxxxx）">
-            <input className="input" aria-label="飞书 App ID" value={appId} onChange={(e) => setAppId(e.target.value)} placeholder="cli_xxxxxxxxxxxxxxxx" />
-          </Row>
-          <Row
-            stack
-            label="App Secret"
-            desc={cfg.has_app_secret ? `已加密保存，留空不变` : "保存后加密"}
-          >
-            <div className="feishu-secret-row">
-              <input
-                className="input"
-                type="password"
-                aria-label="飞书 App Secret"
-                autoComplete="off"
-                value={appSecret}
-                onChange={(e) => setAppSecret(e.target.value)}
-                placeholder={cfg.has_app_secret ? "••••••••••••（已安全保存）" : "粘贴 App Secret"}
-              />
-              {cfg.has_app_secret && (
-                <button className="link danger" disabled={busy} onClick={() => saveConfig(true)}>清除密钥</button>
-              )}
-            </div>
-          </Row>
-          <Row label="OAuth 本地回调地址" desc="原样添加到飞书开放平台「安全设置 → 重定向 URL」">
-            <code className="clip feishu-uri" title={redirectPreview}>{redirectPreview}</code>
-            <button className="btn small" onClick={() => copy(redirectPreview, "OAuth 重定向 URL")}><Icon name="copy" size={13} />复制</button>
-          </Row>
-          <Row label="本地回调端口" desc="默认 17879，冲突时可更换（1024–65535）">
-            <input className="input feishu-port" type="number" min={1024} max={65535} value={oauthPort} onChange={(e) => setOauthPort(e.target.value)} />
-          </Row>
-          <Row label="保存与验证">
-            <button className="btn small" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={testConn}>测试连接</button>
-            <button className="btn small primary" disabled={busy || !appId.trim()} onClick={() => saveConfig(false)}>
-              {busy ? "保存中…" : "保存配置"}
-            </button>
-          </Row>
-
-          {cfg.identity ? (
-            <Row label="OAuth 身份绑定" desc={`open_id：${cfg.identity.open_id} · 绑定于 ${timeAgo(cfg.identity.bound_at)}`}>
-              <span className="dot dot-ok" /><b>{cfg.identity.name}</b>
-              <button className="btn small" disabled={busy} onClick={startOAuth}>重新授权</button>
-              <button className="link danger" disabled={busy} onClick={unbind}>解绑</button>
-            </Row>
-          ) : (
-            <Row label="OAuth 身份绑定" desc="按你的权限读取私有文档并识别提及">
-              <button className="btn small primary" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={startOAuth}>
-                <Icon name="external" size={13} />打开飞书授权
+      {teams.length > 0 && (
+        <div className="fw-mode">
+          <div className="seg" role="group" aria-label="飞书使用方式">
+            {teams.map((t) => (
+              <button key={t.space_id} type="button" className={mode === t.space_id ? "on" : ""} aria-pressed={mode === t.space_id} onClick={() => setPicked(t.space_id)}>
+                团队飞书 · {t.name}
               </button>
-            </Row>
-          )}
-
-          {oauthFlow && (
-            <Row stack label="等待授权…" desc="未自动返回时，可手动打开授权链接或粘贴回调地址">
-              <div className="feishu-secret-row">
-                <button className="btn small" onClick={() => openUrl(oauthFlow.authorize_url).catch(() => {})}>重新打开浏览器</button>
-                <button className="btn small" onClick={() => copy(oauthFlow.authorize_url, "授权链接")}>复制授权链接</button>
-              </div>
-              <div className="feishu-secret-row">
-                <input className="input" value={manualCode} onChange={(e) => setManualCode(e.target.value)} placeholder="粘贴完整回调 URL 或 code 授权码" />
-                <button className="btn small primary" disabled={busy || !manualCode.trim()} onClick={completeManual}>提交授权码</button>
-              </div>
-            </Row>
-          )}
-
-          <Row label="建应用步骤参考">
-            <button className="btn small" aria-expanded={showGuide} onClick={() => setShowGuide(!showGuide)}>{showGuide ? "收起" : "查看步骤"}</button>
-          </Row>
-          {showGuide && (
-            <div className="feishu-guide">
-              <ol>
-                <li>登录 <button className="link" onClick={() => openUrl("https://open.feishu.cn/app").catch(() => {})}>飞书开放平台</button> 创建企业自建应用并复制 App ID 与 App Secret。</li>
-                <li>在「安全设置 → 重定向 URL」添加 <code>{redirectPreview}</code>。</li>
-                <li>开通只读权限：<code>docx:document:readonly</code>、<code>bitable:app:readonly</code>、<code>sheets:spreadsheet:readonly</code>、<code>drive:drive:readonly</code>、<code>wiki:wiki:readonly</code>、<code>contact:user.base:readonly</code>，发布后点击上方授权。</li>
-              </ol>
-            </div>
-          )}
-        </>
-      )}
-    </Group>
-  );
-}
-
-/**
- * 设置页独立入口「飞书文档」：
- * 只负责飞书文档同步策略与文档绑定管理入口，不再混杂应用凭据与飞书账号绑定。
- */
-export function FeishuDocsSettings() {
-  const activeTeam = useStore(activeTeamOf);
-  const [cfg, setCfg] = useState<FeishuConfigView | null>(null);
-  const [pollEnabled, setPollEnabled] = useState(true);
-  const [pollInterval, setPollInterval] = useState("300");
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    api.feishuConfig().then((c) => {
-      setCfg(c);
-      setPollEnabled(c.poll_enabled);
-      setPollInterval(String(c.poll_interval_secs));
-    }).catch(() => {});
-  }, []);
-
-  const savePoll = async (nextEnabled: boolean, nextInterval: string) => {
-    if (!cfg) return;
-    setPollEnabled(nextEnabled);
-    setPollInterval(nextInterval);
-    setBusy(true);
-    try {
-      const saved = await api.feishuSaveConfig({
-        app_id: cfg.app_id,
-        poll_enabled: nextEnabled,
-        poll_interval_secs: Number(nextInterval) || 300,
-      });
-      setCfg(saved);
-      toast("飞书文档同步设置已保存", undefined, "success");
-    } catch (e) {
-      toastError(e, "保存文档同步设置失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (activeTeam) {
-    return (
-      <Group
-        title={`团队飞书文档绑定 · ${activeTeam.name}`}
-        note="团队中心按项目同步飞书内容到待认领池和共享知识库。"
-      >
-        <Row label="项目飞书源管理" desc="在团队项目中绑定多维表格或云文档">
-          <button className="btn small primary" onClick={() => actions.go({ kind: "team" })}>
-            <Icon name="team" size={13} />管理团队项目…
-          </button>
-        </Row>
-        <Row label="同步方式" desc="文档变更后自动同步，并定期检查更新">
-          <span className="pill team-st-ok">中心自动同步</span>
-        </Row>
-      </Group>
-    );
-  }
-
-  return (
-    <Group
-      title="个人飞书文档同步"
-      note="在这里设置同步频率，机器人与账号绑定请前往「设置 → 飞书」。"
-    >
-      <Row label="文档与多维表绑定" desc="为本机项目添加多维表格、云文档或知识库">
-        <button className="btn small primary" onClick={() => actions.go({ kind: "feishu" })}>
-          <Icon name="file" size={13} />管理文档绑定…
-        </button>
-      </Row>
-      <label className="fr">
-        <div className="fr-t">
-          自动同步文档
-          <small>定期检查评论、提及和条目变更并更新知识库</small>
+            ))}
+            <button type="button" className={mode === PERSONAL ? "on" : ""} aria-pressed={mode === PERSONAL} onClick={() => setPicked(PERSONAL)}>个人独立飞书</button>
+          </div>
+          <span className="small muted">{mode === PERSONAL ? "只归你自己用，和团队互不影响" : "全团队共用一个机器人"}</span>
         </div>
-        <input
-          type="checkbox"
-          className="switch"
-          disabled={busy || !cfg}
-          checked={pollEnabled}
-          onChange={(e) => savePoll(e.target.checked, pollInterval)}
-        />
-      </label>
-      <Row label="同步间隔">
-        <Select
-          label="同步间隔"
-          value={pollInterval}
-          onChange={(v) => savePoll(pollEnabled, v)}
-          options={INTERVALS}
-        />
-      </Row>
-    </Group>
+      )}
+      {mode && mode !== PERSONAL ? <TeamFeishuSection key={mode} spaceId={mode} /> : <FeishuBotSection onJoinTeam={teams.length ? undefined : joinTeam} />}
+    </>
   );
 }

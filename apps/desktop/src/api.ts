@@ -2311,6 +2311,40 @@ export interface FeishuConfigView {
   app_id: string; has_app_secret: boolean; api_base: string; oauth_port: number;
   redirect_uri: string; poll_enabled: boolean; poll_interval_secs: number;
   storage_backend: string; identity: FeishuIdentity | null;
+  /** 读取文档与聊天机器人是同一个应用。 */
+  shared_with_bot?: boolean;
+  /** 身份来自浏览器授权。 */
+  user_authorized?: boolean;
+}
+/** 关联前对单篇文档的核验结果。 */
+export interface FeishuDocProbe {
+  ok: boolean;
+  status: "ok" | "missing_app_scope" | "missing_collaborator" | "error";
+  doc_type: string;
+  title: string | null;
+  subtable_count: number | null;
+  can_write: boolean | null;
+  error_code: string | null;
+  detail: string | null;
+  fix_url: string | null;
+}
+/** 个人版聊天机器人与文档应用的关系。 */
+export interface FeishuAppLink {
+  state: "none" | "single" | "bot_only" | "doc_only" | "split";
+  doc_app_tail: string | null;
+  can_rollback: boolean;
+  reuse_dismissed: boolean;
+}
+export interface FeishuMergeDocCheck { binding_id: string; title: string; url: string; probe: FeishuDocProbe }
+/** 团队管理员向导的实时进度。 */
+export interface HubFeishuOnboarding {
+  visibility: "open" | "creator_only" | "unknown";
+  pending_review: boolean;
+  scope_confirmed: boolean;
+  chats: BotChatSummary[] | null;
+  chats_ok: boolean;
+  bot_name: string | null;
+  console_url: string;
 }
 export interface FeishuTestResult { ok: boolean; message: string; tenant_token_ok: boolean; user_bound: boolean }
 export interface FeishuOAuthStart { authorize_url: string; redirect_uri: string; state: string; expires_at: number }
@@ -3229,7 +3263,13 @@ export const api = {
   feishuBotUnbindOwner: () => invoke<FeishuBotConfigView>("feishu_bot_unbind_owner"),
   feishuBotReconnect: () => invoke<BotStatusSnapshot>("feishu_bot_reconnect"),
   feishuBotDiagnostics: () => invoke<FeishuDiagnosticsReport>("feishu_bot_diagnostics"),
-  feishuBotVerifySend: () => invoke<FeishuVerifyPingView>("feishu_bot_verify_send"),
+  feishuBotVerifySend: (demo = false) => invoke<FeishuVerifyPingView>("feishu_bot_verify_send", { demo }),
+  feishuProbeDocUrl: (url: string) => invoke<FeishuDocProbe>("feishu_probe_doc_url", { url }),
+  feishuAppLink: () => invoke<FeishuAppLink>("feishu_app_link"),
+  feishuDismissReuse: () => invoke<FeishuAppLink>("feishu_dismiss_reuse"),
+  feishuMergePreview: () => invoke<FeishuMergeDocCheck[]>("feishu_merge_preview"),
+  feishuMergeApply: () => invoke<FeishuAppLink>("feishu_merge_apply"),
+  feishuMergeRollback: () => invoke<FeishuAppLink>("feishu_merge_rollback"),
   feishuBotVerifyStatus: (pingId?: string | null) =>
     invoke<FeishuVerifyPingView>("feishu_bot_verify_status", { pingId: pingId ?? null }),
   reqImportLocalFile: (path: string) => invoke<ImportedRequirementDoc>("req_import_local_file", { path }),
