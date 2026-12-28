@@ -52,7 +52,7 @@ export function ViewTabs<K extends string>({ label, value, items, onChange, fold
   );
 }
 
-export interface OverflowItem { icon: IconName; label: string; hint?: string; disabled?: boolean; onClick: () => void }
+export interface OverflowItem { icon: IconName; label: string; hint?: string; disabled?: boolean; danger?: boolean; onClick: () => void }
 
 /** 工具栏溢出菜单：次要操作统一收在这里；没有可用项时不显示。 */
 export function Overflow({ caption, items }: { caption?: string; items: (OverflowItem | false | null | undefined)[] }) {
@@ -67,7 +67,7 @@ export function Overflow({ caption, items }: { caption?: string; items: (Overflo
         <Menu anchor={{ el: btn.current!, align: "right", minWidth: 208 }} onClose={() => setOpen(false)}>
           {caption && <div className="menu-caption">{caption}</div>}
           {shown.map((i) => (
-            <MenuItem key={i.label} icon={i.icon} disabled={i.disabled} onClick={() => { setOpen(false); i.onClick(); }}>
+            <MenuItem key={i.label} icon={i.icon} disabled={i.disabled} danger={i.danger} onClick={() => { setOpen(false); i.onClick(); }}>
               {i.label}{i.hint && <small>{i.hint}</small>}
             </MenuItem>
           ))}

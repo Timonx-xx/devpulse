@@ -1,4 +1,5 @@
-import { Loading } from "../components/Status";
+import { EmptyState, Loading, SkeletonList } from "../components/Status";
+import { Menu } from "../components/Menu";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api, errText, onHubEvent, onKbProgress, onKbUpdated, timeAgo, type DocsState, type HubProjectEnv, type HubProjectEnvsResponse, type KbCategory, type KbEntry, type KbHit, type KbPolicy, type KbRoot } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
@@ -538,7 +539,11 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     if (Object.keys(open).length) saveFolds(open);
     pick(path);
   };
-  const clearFilters = () => { setQuery(""); setCat("all"); setAttrs([]); setTag(""); setRootFilter(""); };
+  const clearFilters = () => { setQuery(""); setCat("all"); setAttrs([]); setTag(""); setRootFilter(""); setExtraProjectIds([]); };
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterBtnRef = useRef<HTMLButtonElement>(null);
+  const extraFilterCount = attrs.length + (rootFilter ? 1 : 0) + (tag ? 1 : 0) + extraProjectIds.length;
+  const hasExtraFilters = attrBtns.length > 0 || (docs?.kb_roots.length ?? 0) > 1 || tags.length > 0 || siblingHubProjects.length > 0;
   const act = async (f: () => Promise<unknown>) => { setBusy(true); try { await f(); } catch (e) { toastError(e); } finally { setBusy(false); } };
 
   // 仅当项目根及全部子项目均不存在 .ai/ 或 docs/ 时提示骨架缺失；任一存在即不再催补根骨架
@@ -589,7 +594,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
 
   return (
     <div className="page docspage">
-      <Toolbar title={activeTeam ? "共享知识库" : "项目知识库"}>
+      <Toolbar title="项目知识库">
         <Select
           label="项目"
           icon="folder"
@@ -698,8 +703,16 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             await load(writtenPath, false, true);
           }}
         />
-      ) : error ? <div className="center muted">{error}</div> : !docs ? <div className="center muted">{projects.length ? <Loading>正在读取本地知识库索引</Loading> : activeTeam ? "当前团队暂无已授权项目，请联系管理员在「团队管理 → 项目」中分配" : "先在“新任务”中添加项目"}</div> : !docs.has_kb_dirs && !imported && pullingHub ? (
-        <div className="center muted"><span className="spin" style={{ marginRight: 8 }} />正在首次拉取团队共享知识库…</div>
+      ) : error ? <div className="center muted">{error}</div> : !docs ? (
+        projects.length ? <div className="docs-skel-wrap"><SkeletonList rows={5} label="正在读取本地知识库索引" /></div> : (
+          <EmptyState
+            icon="book"
+            title={activeTeam ? "暂无已授权项目" : "还没有项目"}
+            description={activeTeam ? "请联系管理员在「团队管理 → 项目」中分配项目权限。" : "先在「新任务」中添加本地项目，即可浏览与检索知识库。"}
+          />
+        )
+      ) : !docs.has_kb_dirs && !imported && pullingHub ? (
+        <div className="center muted"><Loading>正在首次拉取项目知识库</Loading></div>
       ) : !docs.has_kb_dirs && !imported ? (
         <div className={"docs-empty-wrap" + (qaOpen ? " with-qa" : "")} style={paneVars}>
           <div className="center">
@@ -756,11 +769,29 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
         <div className={"docs-body" + (qaOpen ? " with-qa" : "")} style={paneVars}>
           <div className="docs-nav">
             <div className="kb-top">
-              <label className="side-filter">
-                <Icon name="search" size={14} />
-                <input placeholder="搜索标题、标签、路径和正文" aria-label="搜索知识库" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
-                {query && <button aria-label="清空搜索" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
-              </label>
+              <div className="kb-search-row">
+                <label className="side-filter">
+                  <Icon name="search" size={14} />
+                  <input placeholder="搜索标题、标签、路径和正文" aria-label="搜索知识库" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
+                  {query && <button aria-label="清空搜索" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
+                </label>
+                {hasExtraFilters && (
+                  <button
+                    ref={filterBtnRef}
+                    type="button"
+                    className={"btn kb-filter-btn" + (extraFilterCount > 0 ? " on" : "")}
+                    aria-haspopup="menu"
+                    aria-expanded={filterOpen}
+                    aria-label={extraFilterCount > 0 ? `筛选，已启用 ${extraFilterCount} 项` : "筛选"}
+                    title="目录、标签、属性与跨项目筛选"
+                    onClick={() => setFilterOpen((v) => !v)}
+                  >
+                    <Icon name="sliders" size={13} />
+                    <span>筛选</span>
+                    {extraFilterCount > 0 && <em className="kb-filter-cnt">{extraFilterCount}</em>}
+                  </button>
+                )}
+              </div>
               {showEnvSwitcher && curProject && (
                 <div className="seg kb-env" role="group" aria-label="环境分支快照">
                   {curProject.local_path && (
@@ -806,51 +837,80 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 </p>
               )}
               <FilterTabs label="类型" value={cat} items={typeTabs} onChange={setCat} />
-              {attrBtns.length > 0 && (
-                <div className="kb-attrs" role="group" aria-label="属性">
-                  {attrBtns.map((a) => {
-                    const on = attrs.includes(a.key);
-                    return <button key={a.key} className={on ? "on" : ""} aria-pressed={on} title={a.tip} onClick={() => setAttrs(on ? attrs.filter((x) => x !== a.key) : [...attrs, a.key])}><i>{on && <Icon name="check" size={9} />}</i>{a.label}<em>{a.count}</em></button>;
-                  })}
-                </div>
-              )}
-              {(docs.kb_roots.length > 1 || tags.length > 0) && <div className="kb-selects">
-              {docs.kb_roots.length > 1 && (
-                <Select
-                  label="目录"
-                  icon="folder"
-                  value={rootFilter}
-                  onChange={setRootFilter}
-                  options={[
-                    { value: "", label: "全部目录" },
-                    ...docs.kb_roots.map((r) => ({
-                      value: r.path,
-                      label: `${r.path}/`,
-                      hint: `${r.kind === "ai" ? "AI 规范" : "文档"} · ${rootCounts.get(r.path) ?? 0} 篇`,
-                    })),
-                  ]}
-                />
-              )}
-              {tags.length > 0 && <Select label="标签" icon="tag" value={tag} onChange={setTag} options={[{ value: "", label: "全部标签" }, ...tags.map(([t, n]) => ({ value: t, label: t, hint: `${n} 篇` }))]} />}
-              </div>}
-              {siblingHubProjects.length > 0 && (
-                <div className="kb-attrs" role="group" aria-label="跨项目参考">
-                  <span>参考项目</span>
-                  {siblingHubProjects.map((sp) => {
-                    const on = extraProjectIds.includes(sp.id);
-                    return (
-                      <button
-                        key={sp.id}
-                        className={on ? "on" : ""}
-                        aria-pressed={on}
-                        title={`勾选后将同步纳入「${sp.name}」的共享知识库用于检索与 AI 问答`}
-                        onClick={() => setExtraProjectIds((curIds) => (on ? curIds.filter((x) => x !== sp.id) : [...curIds, sp.id]))}
-                      >
-                        <i>{on && <Icon name="check" size={9} />}</i>{sp.name}
-                      </button>
-                    );
-                  })}
-                </div>
+              {filterOpen && filterBtnRef.current && (
+                <Menu anchor={{ el: filterBtnRef.current, align: "right", minWidth: 276 }} onClose={() => setFilterOpen(false)}>
+                  <div className="kb-filter-pop" onClick={(e) => e.stopPropagation()}>
+                    <div className="kb-filter-pop-h">
+                      <b>筛选条件</b>
+                      {extraFilterCount > 0 && (
+                        <button
+                          type="button"
+                          className="link"
+                          onClick={() => { setAttrs([]); setRootFilter(""); setTag(""); setExtraProjectIds([]); }}
+                        >
+                          清除筛选
+                        </button>
+                      )}
+                    </div>
+                    {attrBtns.length > 0 && (
+                      <div className="kb-filter-sec">
+                        <span className="kb-filter-lbl">属性</span>
+                        <div className="kb-attrs" role="group" aria-label="属性">
+                          {attrBtns.map((a) => {
+                            const on = attrs.includes(a.key);
+                            return <button key={a.key} type="button" className={on ? "on" : ""} aria-pressed={on} title={a.tip} onClick={() => setAttrs(on ? attrs.filter((x) => x !== a.key) : [...attrs, a.key])}><i>{on && <Icon name="check" size={9} />}</i>{a.label}<em>{a.count}</em></button>;
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    {(docs.kb_roots.length > 1 || tags.length > 0) && (
+                      <div className="kb-filter-sec">
+                        <span className="kb-filter-lbl">目录与标签</span>
+                        <div className="kb-selects">
+                          {docs.kb_roots.length > 1 && (
+                            <Select
+                              label="目录"
+                              icon="folder"
+                              value={rootFilter}
+                              onChange={setRootFilter}
+                              options={[
+                                { value: "", label: "全部目录" },
+                                ...docs.kb_roots.map((r) => ({
+                                  value: r.path,
+                                  label: `${r.path}/`,
+                                  hint: `${r.kind === "ai" ? "AI 规范" : "文档"} · ${rootCounts.get(r.path) ?? 0} 篇`,
+                                })),
+                              ]}
+                            />
+                          )}
+                          {tags.length > 0 && <Select label="标签" icon="tag" value={tag} onChange={setTag} options={[{ value: "", label: "全部标签" }, ...tags.map(([t, n]) => ({ value: t, label: t, hint: `${n} 篇` }))]} />}
+                        </div>
+                      </div>
+                    )}
+                    {siblingHubProjects.length > 0 && (
+                      <div className="kb-filter-sec">
+                        <span className="kb-filter-lbl">参考项目</span>
+                        <div className="kb-attrs" role="group" aria-label="跨项目参考">
+                          {siblingHubProjects.map((sp) => {
+                            const on = extraProjectIds.includes(sp.id);
+                            return (
+                              <button
+                                key={sp.id}
+                                type="button"
+                                className={on ? "on" : ""}
+                                aria-pressed={on}
+                                title={`勾选后将同步纳入「${sp.name}」的项目知识库用于检索与 AI 问答`}
+                                onClick={() => setExtraProjectIds((curIds) => (on ? curIds.filter((x) => x !== sp.id) : [...curIds, sp.id]))}
+                              >
+                                <i>{on && <Icon name="check" size={9} />}</i>{sp.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </Menu>
               )}
             </div>
             {!hits && shown.length > 0 && (

@@ -512,7 +512,8 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
                         {b.last_error && <div className="feishu-bind-err" title={b.last_error}>{b.last_error}</div>}
                         <div className="feishu-bind-acts" onClick={(e) => e.stopPropagation()}>
                           <button
-                            className="link small"
+                            type="button"
+                            className="btn compact"
                             onClick={() => {
                               setReqSeedDoc({ url: b.doc_url, title: b.title });
                               setPageMode("requirements");
@@ -520,12 +521,15 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
                           >
                             拆解需求
                           </button>
-                          <button className="link small" onClick={() => openUrl(b.doc_url).catch(toastError)}>原文</button>
-                          {b.kb_path && (
-                            <button className="link small" onClick={() => actions.go({ kind: "docs", projectId: pid, path: b.kb_path! })}>知识库</button>
-                          )}
-                          <button className="link small" onClick={() => setModal(b)}>设置</button>
-                          <button className="link small danger" onClick={() => removeBinding(b)}>解绑</button>
+                          <div className="spacer" />
+                          <Overflow
+                            items={[
+                              { icon: "external", label: "打开原文", onClick: () => { void openUrl(b.doc_url).catch(toastError); } },
+                              !!b.kb_path && { icon: "book", label: "在项目知识库查看", onClick: () => actions.go({ kind: "docs", projectId: pid, path: b.kb_path! }) },
+                              { icon: "sliders", label: "同步设置", onClick: () => setModal(b) },
+                              { icon: "trash", label: "解绑文档", danger: true, onClick: () => { void removeBinding(b); } },
+                            ]}
+                          />
                         </div>
                       </div>
 
@@ -600,25 +604,18 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
             )}
 
             <div className="feishu-filters">
-              <div className="kb-chips" role="group" aria-label="条目筛选">
-                {([
-                  ["all", "全部", counts.all],
-                  ["mention", "@我", counts.mention],
-                  ["bug", "Bug", counts.bug],
-                  ["requirement", "需求", counts.requirement],
-                  ["comment", "评论", counts.comment],
-                ] as const).map(([k, label, n]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    className={(typeFilter === k ? "on" : "") + (k === "mention" && n > 0 ? " feishu-chip-mention" : "")}
-                    aria-pressed={typeFilter === k}
-                    onClick={() => setTypeFilter(k)}
-                  >
-                    {label}<em>{n}</em>
-                  </button>
-                ))}
-              </div>
+              <Select
+                label="条目类型"
+                value={typeFilter}
+                onChange={(v) => setTypeFilter(v as typeof typeFilter)}
+                options={[
+                  { value: "all", label: `全部（${counts.all}）` },
+                  { value: "mention", label: `@我（${counts.mention}）` },
+                  { value: "bug", label: `Bug（${counts.bug}）` },
+                  { value: "requirement", label: `需求（${counts.requirement}）` },
+                  { value: "comment", label: `评论（${counts.comment}）` },
+                ]}
+              />
               <div className="seg" role="group" aria-label="处理状态">
                 {([["open", "待处理"], ["converted", "已转任务"], ["dismissed", "已忽略"], ["closed", "飞书已完结"]] as const).map(([st, label]) => (
                   <button key={st} className={statusFilter === st ? "on" : ""} onClick={() => setStatusFilter(st)}>{label}</button>
