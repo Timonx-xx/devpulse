@@ -31,6 +31,56 @@ pub const BOT_SCOPES: &[&str] = &[
     "im:chat.members:bot_access",
 ];
 
+/// 只读文档权限：个人版扫码时一并申请，机器人被加进表格 / 文档后即可直接读取。
+pub const DOC_READ_SCOPES: &[&str] = &[
+    "docx:document:readonly",
+    "bitable:app:readonly",
+    "sheets:spreadsheet:readonly",
+    "drive:drive:readonly",
+    "wiki:wiki:readonly",
+];
+
+/// 团队版额外权限：读取机器人自身的版本信息，用来判断是否已对同事开放。
+pub const SELF_INFO_SCOPES: &[&str] = &["application:application:self_manage"];
+
+/// 团队版手动补权清单中的文档权限（需要回写认领人与状态，因此多维表为可编辑）。
+pub const TEAM_DOC_SCOPES: &[&str] = &[
+    "docx:document:readonly",
+    "bitable:app",
+    "sheets:spreadsheet:readonly",
+    "drive:drive:readonly",
+    "wiki:wiki:readonly",
+];
+
+/// 扫码建应用的使用场景，决定申请哪些权限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppProfile {
+    /// 个人版：聊天 + 只读文档，一个应用全部打通。
+    Personal,
+    /// 团队版：聊天 + 读取自身发布状态；文档权限由管理员按需补齐。
+    Team,
+}
+
+impl AppProfile {
+    /// 扫码创建时申请的权限。
+    pub fn register_scopes(self) -> Vec<&'static str> {
+        let extra = match self {
+            Self::Personal => DOC_READ_SCOPES,
+            Self::Team => SELF_INFO_SCOPES,
+        };
+        BOT_SCOPES.iter().chain(extra).copied().collect()
+    }
+
+    /// 供用户复制到飞书后台批量导入的完整权限清单（含文档）。
+    pub fn import_scopes(self) -> Vec<&'static str> {
+        let mut out = self.register_scopes();
+        if self == Self::Team {
+            out.extend(TEAM_DOC_SCOPES);
+        }
+        out
+    }
+}
+
 /// 长连接订阅事件清单。
 pub const BOT_EVENTS: &[&str] = &[
     "im.message.receive_v1",
@@ -49,11 +99,11 @@ pub struct ManualSetupGuide {
     pub callbacks: Vec<String>,
 }
 
-pub fn manual_setup_guide() -> ManualSetupGuide {
+pub fn manual_setup_guide(profile: AppProfile) -> ManualSetupGuide {
     ManualSetupGuide {
         scopes_import_json: json!({
             "scopes": {
-                "tenant": BOT_SCOPES,
+                "tenant": profile.import_scopes(),
                 "user": []
             }
         }),
@@ -63,11 +113,11 @@ pub fn manual_setup_guide() -> ManualSetupGuide {
 }
 
 /// 打包 `addons`：JSON -> gzip -> base64url（无填充）。
-pub fn pack_addons() -> Result<String, String> {
+pub fn pack_addons(profile: AppProfile) -> Result<String, String> {
     let payload = json!({
         "preset": false,
         "scopes": {
-            "tenant": BOT_SCOPES,
+            "tenant": profile.register_scopes(),
         },
         "events": {
             "items": {
@@ -100,6 +150,7 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
 
 #[derive(Debug, Clone)]
 pub struct RegisterConfig {
+    pub profile: AppProfile,
     pub brand: Brand,
     pub accounts_base: Option<String>,
     pub name: String,
@@ -109,6 +160,7 @@ pub struct RegisterConfig {
 impl Default for RegisterConfig {
     fn default() -> Self {
         Self {
+            profile: AppProfile::Personal,
             brand: Brand::Feishu,
             accounts_base: None,
             name: "DevPulse 派活助手".into(),
@@ -260,7 +312,7 @@ pub async fn begin_registration(
     }
 
     let mut url = Url::parse(link).map_err(|e| format!("解析飞书注册链接失败：{e}"))?;
-    let addons = pack_addons()?;
+    let addons = pack_addons(cfg.profile)?;
     {
         let mut q = url.query_pairs_mut();
         if complete_uri.is_none()
@@ -405,7 +457,7 @@ mod tests {
 
     #[test]
     fn packs_addons_as_gzip_base64url_without_group_msg() {
-        let packed = pack_addons().unwrap();
+        let packed = pack_addons(AppProfile::Personal).unwrap();
         assert!(!packed.contains('='));
         let gz = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&packed).unwrap();
         let mut dec = GzDecoder::new(gz.as_slice());
@@ -418,6 +470,22 @@ mod tests {
         assert!(scopes.iter().any(|s| s == "im:message.group_at_msg:readonly"));
         assert!(!scopes.iter().any(|s| s == "im:message.group_msg"));
         assert_eq!(v["callbacks"]["items"][0], "card.action.trigger");
+        // 个人版一次扫码打通聊天与只读文档，且不申请任何文档写权限
+        for need in DOC_READ_SCOPES {
+            assert!(scopes.iter().any(|s| s == need), "缺少 {need}");
+        }
+        assert!(!scopes.iter().any(|s| s == "bitable:app" || s == "drive:drive"));
+    }
+
+    #[test]
+    fn team_profile_keeps_registration_minimal_but_import_list_covers_docs() {
+        let reg = AppProfile::Team.register_scopes();
+        assert!(reg.contains(&"application:application:self_manage"));
+        assert!(!reg.iter().any(|s| s.starts_with("bitable") || s.starts_with("docx")));
+        let guide = manual_setup_guide(AppProfile::Team);
+        let import = guide.scopes_import_json["scopes"]["tenant"].as_array().unwrap();
+        assert!(import.iter().any(|s| s == "bitable:app"));
+        assert!(import.iter().any(|s| s == "im:message:send_as_bot"));
     }
 
     #[test]
@@ -478,6 +546,7 @@ mod tests {
         let mut sess = begin_registration(
             &http,
             RegisterConfig {
+                profile: AppProfile::Personal,
                 brand: Brand::Feishu,
                 accounts_base: Some(format!("http://{addr}")),
                 name: "DevPulse".into(),

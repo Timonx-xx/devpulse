@@ -292,6 +292,41 @@ pub fn split_markdown(md: &str, limit: usize) -> Vec<String> {
     out
 }
 
+/// 个人版首次接通后的欢迎卡：点「确认收到」即完成绑定向导第 2 步。
+pub fn welcome_ping_card(bot_name: &str, token: String) -> CardOut {
+    let mut card = verify_ping_card(bot_name, "个人版", token);
+    card.title = Some("机器人已接通".into());
+    card.template = CardTemplate::Green;
+    card.markdown = "以后在这里直接发消息，就能让你电脑上的 DevPulse 干活。\n\n点一下「确认收到」，电脑上的设置就完成了。".into();
+    card
+}
+
+/// 只读交互示例卡：让用户体验点卡片联动，不会启动任何任务。
+pub fn demo_card(token: String) -> CardOut {
+    CardOut {
+        title: Some("示例 · 导出订单报 502".into()),
+        template: CardTemplate::Blue,
+        markdown: "群里提单后，你会收到类似这样的卡片。点下方按钮，看看卡片怎么变。\n\n这是演示，不会启动任何任务。".into(),
+        buttons: vec![CardButton {
+            label: "认领并分析（演示）".into(),
+            style: ButtonStyle::Primary,
+            token,
+        }],
+        muted: false,
+    }
+}
+
+/// 示例卡点击后的结果卡。
+pub fn demo_done_card() -> CardOut {
+    CardOut {
+        title: Some("示例 · 已认领，分析完成".into()),
+        template: CardTemplate::Green,
+        markdown: "**真实任务里会这样进行：**\n1. 你电脑上的 AI 先只读分析，不改代码\n2. 分析结论回到这张卡片\n3. 你点「开始执行」后才会动手改\n\n这是演示，没有启动任何任务。".into(),
+        buttons: Vec::new(),
+        muted: false,
+    }
+}
+
 /// 构造飞书绑定「双向验证测试」交互卡片（带 5 分钟有效的一次性确认按钮）。
 pub fn verify_ping_card(bot_name: &str, scope_label: &str, token: String) -> CardOut {
     let name = if bot_name.trim().is_empty() { "DevPulse 机器人" } else { bot_name.trim() };
@@ -299,7 +334,7 @@ pub fn verify_ping_card(bot_name: &str, scope_label: &str, token: String) -> Car
         title: Some("DevPulse 飞书连接验证".into()),
         template: CardTemplate::Blue,
         markdown: format!(
-            "如果你看到这条消息，说明 **{name}**（{scope_label}）的发送通道已连通。\n\n请点击下方按钮验证回传通道，桌面端将实时亮绿确认。"
+            "看到这条消息，说明 **{name}**（{scope_label}）能给你发消息了。\n\n点一下「确认收到」，DevPulse 里会马上变绿。"
         ),
         buttons: vec![CardButton {
             label: "确认收到（完成验证）".into(),

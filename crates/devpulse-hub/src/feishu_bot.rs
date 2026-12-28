@@ -23,7 +23,7 @@ use devpulse_feishu::card::{
 };
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
-    PollOutcome, RegisterConfig, RegistrationSession, begin_registration, manual_setup_guide,
+    AppProfile, PollOutcome, RegisterConfig, RegistrationSession, begin_registration, manual_setup_guide,
     poll_registration_once,
 };
 use devpulse_feishu::ws::{BoxFuture, EventHandler, InboundCardAction, InboundEvent, InboundMessage, run_long_connection};
@@ -481,7 +481,7 @@ pub async fn status(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
         "ws_enabled": stored.ws_enabled,
         "brand": stored.brand,
         "capabilities": stored.capabilities(),
-        "manual_guide": manual_setup_guide(),
+        "manual_guide": manual_setup_guide(AppProfile::Team),
         "dispatches": dispatches,
     })))
 }
@@ -508,6 +508,7 @@ pub async fn qr_register_begin(
         u
     };
     let cfg = RegisterConfig {
+        profile: AppProfile::Team,
         brand: req.brand.unwrap_or(Brand::Feishu),
         accounts_base: None,
         name: req

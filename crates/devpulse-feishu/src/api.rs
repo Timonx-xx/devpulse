@@ -164,6 +164,8 @@ pub struct FeishuBotApi {
     creds: Arc<CredentialsInner>,
     http: reqwest::Client,
     token: Arc<tokio::sync::Mutex<Option<TokenCache>>>,
+    /// 以用户身份访问时的固定令牌；仅用于读取用户本人有权限的文档。
+    user_token: Option<Arc<zeroize::Zeroizing<String>>>,
     self_bot: Arc<Mutex<Option<BotIdentity>>>,
     sent_ids: Arc<Mutex<(HashSet<String>, VecDeque<String>)>>,
     chat_names: Arc<Mutex<HashMap<String, String>>>,
@@ -197,6 +199,7 @@ impl FeishuBotApi {
             }),
             http,
             token: Arc::new(tokio::sync::Mutex::new(None)),
+            user_token: None,
             self_bot: Arc::new(Mutex::new(None)),
             sent_ids: Arc::new(Mutex::new((HashSet::new(), VecDeque::new()))),
             chat_names: Arc::new(Mutex::new(HashMap::new())),
@@ -205,6 +208,12 @@ impl FeishuBotApi {
             last_send_error: Arc::new(Mutex::new(None)),
             on_send_error: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 改用用户身份访问接口（不影响原实例）。
+    pub fn with_user_token(mut self, token: impl Into<String>) -> Self {
+        self.user_token = Some(Arc::new(zeroize::Zeroizing::new(token.into())));
+        self
     }
 
     pub fn app_id(&self) -> &str {
@@ -364,6 +373,9 @@ impl FeishuBotApi {
     }
 
     pub async fn tenant_token(&self, force_refresh: bool) -> Result<String, FeishuApiError> {
+        if let Some(t) = &self.user_token {
+            return Ok(t.as_str().to_string());
+        }
         let mut guard = self.token.lock().await;
         if !force_refresh
             && let Some(ref c) = *guard
@@ -1269,6 +1281,18 @@ impl FeishuBotApi {
         targets: &[FeishuDocTarget],
         verified_at: Option<i64>,
     ) -> FeishuDiagnosticsReport {
+        self.run_diagnostics_with(ws_status, targets, verified_at, self).await
+    }
+
+    /// 同 [`Self::run_diagnostics`]，但用 `doc_api` 检查文档：聊天与文档分属两个应用时，
+    /// 不能拿聊天机器人的权限去判断文档是否可读。
+    pub async fn run_diagnostics_with(
+        &self,
+        ws_status: &crate::BotStatusSnapshot,
+        targets: &[FeishuDocTarget],
+        verified_at: Option<i64>,
+        doc_api: &FeishuBotApi,
+    ) -> FeishuDiagnosticsReport {
         let console_version_url = self.app_console_url();
         let console_auth_url = self.app_auth_url();
         let console_security_url = self.app_security_url();
@@ -1537,7 +1561,7 @@ impl FeishuBotApi {
         } else {
             let bname = bot_name.as_deref().unwrap_or("机器人");
             for t in targets.iter().take(6) {
-                let probe_res = self.probe_doc_target(t).await;
+                let probe_res = doc_api.probe_doc_target(t).await;
                 match probe_res {
                     Ok(msg) => docs.push(FeishuDocDiagItem {
                         title: t.title.clone(),
@@ -1554,7 +1578,7 @@ impl FeishuBotApi {
                             t,
                             &raw,
                             bname,
-                            &console_auth_url,
+                            &doc_api.app_auth_url(),
                         ));
                     }
                 }
@@ -1671,8 +1695,8 @@ impl FeishuBotApi {
                     }
                     Ok(format!("知识库多维表可读（{} 张子表）", tables.len()))
                 } else {
-                    let blocks = self.list_docx_blocks(&obj_token).await?;
-                    Ok(format!("知识库文档可读（{} 个内容块）", blocks.len()))
+                    self.doc_title_and_tables(&obj_type, &obj_token).await?;
+                    Ok("知识库文档可读".into())
                 }
             }
             "bitable" => {
@@ -1688,10 +1712,138 @@ impl FeishuBotApi {
                 }
                 Ok(format!("多维表可读（{} 张子表）", tables.len()))
             }
-            _ => {
-                let blocks = self.list_docx_blocks(token).await?;
-                Ok(format!("云文档可读（{} 个内容块）", blocks.len()))
+            other => {
+                self.doc_title_and_tables(other, token).await?;
+                Ok(if other == "sheet" { "表格可读" } else { "云文档可读" }.into())
             }
+        }
+    }
+
+    /// 读取文档标题与子表数量，同时验证读取权限（`wiki` 需先解析为底层类型）。
+    async fn doc_title_and_tables(&self, doc_type: &str, token: &str) -> Result<(Option<String>, Option<usize>), FeishuApiError> {
+        let seg = url_encode_seg(token);
+        let title_at = |v: &Value, ptr: &str| {
+            v.pointer(ptr).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        };
+        match doc_type {
+            "bitable" => {
+                let app = self.call_json(reqwest::Method::GET, &format!("/open-apis/bitable/v1/apps/{seg}"), None).await?;
+                let tables = self.list_bitable_tables(token).await?;
+                Ok((title_at(&app, "/app/name"), Some(tables.len())))
+            }
+            "sheet" => {
+                let meta = self.call_json(reqwest::Method::GET, &format!("/open-apis/sheets/v3/spreadsheets/{seg}"), None).await?;
+                let sheets = self
+                    .call_json(reqwest::Method::GET, &format!("/open-apis/sheets/v3/spreadsheets/{seg}/sheets/query"), None)
+                    .await?;
+                let n = sheets.get("sheets").and_then(Value::as_array).map(Vec::len);
+                Ok((title_at(&meta, "/spreadsheet/title"), n))
+            }
+            _ => {
+                let doc = self.call_json(reqwest::Method::GET, &format!("/open-apis/docx/v1/documents/{seg}"), None).await?;
+                Ok((title_at(&doc, "/document/title"), None))
+            }
+        }
+    }
+
+    /// 是否有这篇文档的编辑权限；没有查询权限或接口异常时返回 `None`（不确定），不猜测。
+    async fn can_edit_doc(&self, doc_type: &str, token: &str) -> Option<bool> {
+        let path = format!(
+            "/open-apis/drive/v1/permissions/{}/members/auth?type={doc_type}&action=edit",
+            url_encode_seg(token)
+        );
+        self.call_json(reqwest::Method::GET, &path, None)
+            .await
+            .ok()?
+            .get("auth_result")
+            .and_then(Value::as_bool)
+    }
+
+    /// 关联前核验一篇文档：能否读取、标题、子表数量与是否可编辑。权限问题以 `status` 返回而非报错。
+    pub async fn probe_doc(&self, target: &FeishuDocTarget, bot_name: &str) -> FeishuDocProbe {
+        let res = async {
+            let token = target.doc_token.trim();
+            let (kind, token) = if target.doc_type == "wiki" {
+                self.resolve_wiki_node(token).await?
+            } else {
+                (target.doc_type.clone(), token.to_string())
+            };
+            let (title, tables) = self.doc_title_and_tables(&kind, &token).await?;
+            let can_write = self.can_edit_doc(&kind, &token).await;
+            Ok::<_, FeishuApiError>((kind, title, tables, can_write))
+        }
+        .await;
+        match res {
+            Ok((doc_type, title, subtable_count, can_write)) => FeishuDocProbe {
+                ok: true,
+                status: "ok".into(),
+                doc_type,
+                title,
+                subtable_count,
+                can_write,
+                error_code: None,
+                detail: None,
+                fix_url: None,
+            },
+            Err(e) => {
+                let item = classify_feishu_doc_error(target, &e.to_string(), bot_name, &self.app_auth_url());
+                FeishuDocProbe {
+                    ok: false,
+                    status: item.status,
+                    doc_type: target.doc_type.clone(),
+                    title: None,
+                    subtable_count: None,
+                    can_write: None,
+                    error_code: item.error_code,
+                    detail: Some(e.to_string()),
+                    fix_url: item.fix_url,
+                }
+            }
+        }
+    }
+
+    /// 读取机器人线上版本的可见范围，判断是否已对创建者以外的人开放。
+    ///
+    /// 扫码创建的机器人一开始就是已发布状态，但只有创建者能看见，所以「能连上」不代表同事能用；
+    /// 这里只认线上版本里真实的可见名单，读不到（多为旧机器人缺少权限）时返回 `unknown`。
+    pub async fn app_visibility(&self) -> AppVisibility {
+        let unknown = AppVisibility { state: "unknown".into(), pending_review: false };
+        let Ok(info) = self
+            .call_json(reqwest::Method::GET, "/open-apis/application/v6/applications/me?lang=zh_cn", None)
+            .await
+        else {
+            return unknown;
+        };
+        let app = info.get("app").unwrap_or(&info);
+        let text = |k: &str| app.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let pending_review = text("unaudit_version_id").is_some();
+        let Some(version) = text("online_version_id") else {
+            return AppVisibility { pending_review, ..unknown };
+        };
+        let path = format!(
+            "/open-apis/application/v6/applications/me/app_versions/{}?lang=zh_cn",
+            url_encode_seg(version)
+        );
+        let Ok(ver) = self.call_json(reqwest::Method::GET, &path, None).await else {
+            return AppVisibility { pending_review, ..unknown };
+        };
+        let Some(vis) = ver.pointer("/app_version/remark/visibility").filter(|v| v.is_object()) else {
+            return AppVisibility { pending_review, ..unknown };
+        };
+        let ids = |k: &str| {
+            vis.pointer(&format!("/visible_list/{k}"))
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let owners = [text("creator_id"), app.pointer("/owner/owner_id").and_then(Value::as_str)];
+        let open = vis.get("is_all").and_then(Value::as_bool) == Some(true)
+            || !ids("department_ids").is_empty()
+            || !ids("group_ids").is_empty()
+            || ids("open_ids").iter().any(|id| !owners.contains(&Some(id)));
+        AppVisibility {
+            state: if open { "open" } else { "creator_only" }.into(),
+            pending_review,
         }
     }
 
@@ -2007,6 +2159,31 @@ pub struct FeishuDocTarget {
     pub doc_type: String,
     pub doc_token: String,
     pub table_id: Option<String>,
+}
+
+/// 机器人对同事的可见情况。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppVisibility {
+    /// `open` | `creator_only` | `unknown`
+    pub state: String,
+    /// 有新版本正在等企业管理员审核。
+    pub pending_review: bool,
+}
+
+/// 关联前对单篇文档的核验结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeishuDocProbe {
+    pub ok: bool,
+    /// `ok` | `missing_app_scope` | `missing_collaborator` | `error`
+    pub status: String,
+    pub doc_type: String,
+    pub title: Option<String>,
+    pub subtable_count: Option<usize>,
+    /// `None` 表示暂时无法确认。
+    pub can_write: Option<bool>,
+    pub error_code: Option<String>,
+    pub detail: Option<String>,
+    pub fix_url: Option<String>,
 }
 
 /// 单篇飞书文档/表格的权限体检结果。
@@ -2613,6 +2790,92 @@ mod tests {
 
         srv.abort();
         let _ = srv.await;
+    }
+
+    async fn serve(app: Router) -> (FeishuBotApi, tokio::task::JoinHandle<()>) {
+        let app = app.route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            post(|| async { Json(json!({"code": 0, "tenant_access_token": "t", "expire": 7200})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (FeishuBotApi::with_base("cli_v", "sec_v", Brand::Feishu, format!("http://{addr}")), srv)
+    }
+
+    fn visibility_app(visibility: Value) -> Router {
+        Router::new()
+            .route(
+                "/open-apis/application/v6/applications/me",
+                get(|| async {
+                    Json(json!({"code": 0, "data": {"app": {
+                        "creator_id": "ou_me", "online_version_id": "oav_1", "unaudit_version_id": ""
+                    }}}))
+                }),
+            )
+            .route(
+                "/open-apis/application/v6/applications/me/app_versions/oav_1",
+                get(move || async move {
+                    Json(json!({"code": 0, "data": {"app_version": {"remark": {"visibility": visibility}}}}))
+                }),
+            )
+    }
+
+    #[tokio::test]
+    async fn visibility_only_opens_when_someone_else_can_see_the_bot() {
+        for (vis, want) in [
+            (json!({"is_all": false, "visible_list": {"open_ids": ["ou_me"]}}), "creator_only"),
+            (json!({"is_all": false, "visible_list": {"open_ids": ["ou_me", "ou_li"]}}), "open"),
+            (json!({"is_all": false, "visible_list": {"department_ids": ["od_1"]}}), "open"),
+            (json!({"is_all": true}), "open"),
+            (Value::Null, "unknown"),
+        ] {
+            let (api, srv) = serve(visibility_app(vis.clone())).await;
+            assert_eq!(api.app_visibility().await.state, want, "{vis}");
+            srv.abort();
+        }
+        // 旧机器人没有读取权限时不能当作已开放
+        let (api, srv) = serve(Router::new().route(
+            "/open-apis/application/v6/applications/me",
+            get(|| async { Json(json!({"code": 99991672, "msg": "no permission"})) }),
+        ))
+        .await;
+        assert_eq!(api.app_visibility().await.state, "unknown");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_doc_reports_title_tables_write_access_and_missing_member() {
+        let app = Router::new()
+            .route("/open-apis/bitable/v1/apps/ok", get(|| async { Json(json!({"code": 0, "data": {"app": {"name": "支付中心缺陷表"}}})) }))
+            .route(
+                "/open-apis/bitable/v1/apps/ok/tables",
+                get(|| async { Json(json!({"code": 0, "data": {"items": [{"table_id": "a"}, {"table_id": "b"}, {"table_id": "c"}]}})) }),
+            )
+            .route("/open-apis/drive/v1/permissions/ok/members/auth", get(|| async { Json(json!({"code": 0, "data": {"auth_result": true}})) }))
+            .route("/open-apis/bitable/v1/apps/no", get(|| async { Json(json!({"code": 91403, "msg": "Forbidden"})) }))
+            .route("/open-apis/docx/v1/documents/ro", get(|| async { Json(json!({"code": 0, "data": {"document": {"title": "需求"}}})) }))
+            .route("/open-apis/drive/v1/permissions/ro/members/auth", get(|| async { Json(json!({"code": 99991672, "msg": "no scope"})) }));
+        let (api, srv) = serve(app).await;
+        let target = |ty: &str, tok: &str| FeishuDocTarget {
+            title: String::new(),
+            url: format!("https://acme.feishu.cn/base/{tok}"),
+            doc_type: ty.into(),
+            doc_token: tok.into(),
+            table_id: None,
+        };
+        let ok = api.probe_doc(&target("bitable", "ok"), "助手").await;
+        assert!(ok.ok);
+        assert_eq!((ok.title.as_deref(), ok.subtable_count, ok.can_write), (Some("支付中心缺陷表"), Some(3), Some(true)));
+
+        let no = api.probe_doc(&target("bitable", "no"), "助手").await;
+        assert_eq!((no.ok, no.status.as_str()), (false, "missing_collaborator"));
+        assert_eq!(no.fix_url.as_deref(), Some("https://acme.feishu.cn/base/no"));
+
+        // 查不到编辑权限时是「不确定」，不是「不可写」
+        let ro = api.probe_doc(&target("docx", "ro"), "助手").await;
+        assert_eq!((ro.ok, ro.can_write), (true, None));
+        srv.abort();
     }
 
     #[tokio::test]
