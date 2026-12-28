@@ -763,7 +763,7 @@ async function main() {
     await clickByText(cdp, "button, a", "团队管理");
     await waitForText(cdp, "全链路演练团队", 8000);
     await clickByText(cdp, "button", "飞书", true);
-    await waitForText(cdp, "已连接", 8000).catch(() => waitForText(cdp, "长连接", 8000));
+    await waitForText(cdp, "现在可以在飞书这样用", 8000);
     await sleep(600);
     const f07 = "07-团队飞书中心长连接-连接状态与多维表绑定.png";
     await cdp.screenshot(path.join(outDir, f07));

@@ -1377,7 +1377,7 @@ async function main() {
     await clickByText(cdp, "button", "反馈与诊断").catch(async () => {
       await openSettings(cdp);
       await clickByText(cdp, ".set button, button", "关于", true);
-      await clickByText(cdp, "button", "详细反馈");
+      await clickByText(cdp, "button", "填写反馈并预览");
     });
     await waitForText(cdp, "反馈与环境诊断");
     await clickByText(cdp, "button", "预览完整诊断信息").catch(() => {});
