@@ -69,8 +69,10 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 - Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace and starts a fresh agent session.
 - Review diffs before committing. Suspected secret files are excluded by default. Pushing is a separate step and force push is disabled.
 
-### Feishu tickets and claiming
+### Feishu binding, tickets and claiming
 
+- **Personal**: scan a QR code with Feishu on your phone under **Settings → Feishu**, then message the bot directly to start tasks. One-on-one chat needs no setup in the Feishu console.
+- **Team**: an admin creates one shared bot by QR code and opens it to colleagues. Members never create their own bot; they get a one-time binding phrase in DevPulse and send it to the bot in a private chat.
 - Mention the bot in a group chat to file a ticket into the Feishu Bitable and the team claim pool without starting any local agent automatically; mention both the bot and a teammate to assign directly.
 - Claim a ticket on its own or claim and launch read-only analysis immediately; release it back to the pool anytime with full read-back verification.
 - Even teammates who have not bound a DevPulse account can supplement details via reply or cancel their own ticket.
