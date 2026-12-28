@@ -684,11 +684,22 @@ footer.doc-foot {
   margin: 14px 0 22px;
 }
 .compare-card {
+  min-width: 0;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   padding: 15px 17px;
   border-top: 3px solid var(--line-strong);
+  overflow-wrap: anywhere;
+}
+ol.steps > li, .callout, .mini-card, main p, main li {
+  overflow-wrap: anywhere;
+}
+code {
+  overflow-wrap: anywhere;
+}
+pre {
+  max-width: 100%;
 }
 .compare-card.good {
   border-top-color: var(--ok);
