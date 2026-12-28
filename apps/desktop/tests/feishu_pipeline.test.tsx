@@ -51,7 +51,7 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-test("飞书绑定 5 步流水线支持自动体检可用范围/版本发布/表格协作者权限直达修复及验证消息双向回执", async () => {
+test("接通后自动检查一次并给出人话修复卡，收发测试确认后变绿", async () => {
   vi.useFakeTimers();
   try {
     vi.mocked(api.feishuBotVerifyStatus)
@@ -147,29 +147,33 @@ test("飞书绑定 5 步流水线支持自动体检可用范围/版本发布/表
 
     // 5 步进度条全部可见
     expect(container.querySelectorAll(".fp-step").length).toBe(5);
-    expect(container.textContent).toContain("创建/连接应用");
-    expect(container.textContent).toContain("建立实时通道");
-    expect(container.textContent).toContain("自动体检");
-    expect(container.textContent).toContain("直达修复");
-    expect(container.textContent).toContain("验证消息回执");
+    expect(container.textContent).toContain("创建机器人");
+    expect(container.textContent).toContain("接通飞书");
+    expect(container.textContent).toContain("自动检查");
+    expect(container.textContent).toContain("处理问题");
+    expect(container.textContent).toContain("收发测试");
 
-    // 点击运行自动体检 -> 展示可用范围与表格协作者权限直达修复卡
-    const diagBtn = container.querySelector('[data-testid="fp-run-diag-btn"]') as HTMLButtonElement;
-    await act(async () => diagBtn.click());
-    await flush();
+    // 接通后无需点击即自动检查一次
+    expect(api.feishuBotDiagnostics).toHaveBeenCalledTimes(1);
 
     expect(container.textContent).toContain("已入群 1 个");
-    expect(container.textContent).toContain("缺少文档协作者");
-    expect(container.textContent).toContain("打开该文档添加协作者");
-    expect(container.textContent).toContain("直达「版本管理与发布」扩大可用范围");
+    expect(container.textContent).toContain("还没把机器人加进这篇飞书表格");
+    expect(container.textContent).toContain("搜「测试助手」加为可编辑");
+    expect(container.textContent).toContain("飞书群或同事还看不到这个机器人");
+    expect(container.textContent).not.toMatch(/协作者|230013|91403/);
+
+    // 原始报错只在点开「查看原因」后出现
+    const rawBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "查看原因")!;
+    await act(async () => rawBtn.click());
+    expect(container.textContent).toMatch(/230013|91403/);
 
     const fixDocBtn = [...container.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("打开该文档添加协作者"),
+      b.textContent?.includes("打开这篇表格去添加"),
     )!;
     await act(async () => fixDocBtn.click());
     expect(openUrl).toHaveBeenCalledWith("https://acme.feishu.cn/base/app_1");
 
-    // 发送验证消息测试 -> 收到回执后亮绿「飞书双向验证已通过」
+    // 发送验证消息测试 -> 收到回执后亮绿「飞书收发正常」
     const verifyBtn = container.querySelector('[data-testid="fp-verify-send-btn"]') as HTMLButtonElement;
     await act(async () => verifyBtn.click());
     await flush();
@@ -179,7 +183,43 @@ test("飞书绑定 5 步流水线支持自动体检可用范围/版本发布/表
       await vi.advanceTimersByTimeAsync(2100);
     });
     await flush();
-    expect(container.textContent).toContain("飞书双向验证已通过");
+    expect(container.textContent).toContain("飞书收发正常");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+const connected = (over = {}) => ({
+  state: "connected" as const, reason: null, brand: "feishu" as const, bot_open_id: "ou_bot", bot_name: "测试助手",
+  connected_at: 1, last_event_at: null, events_received: 0, reconnects: 0, ...over,
+});
+
+test("未接通时不自动检查；接通后只自动检查一次，失败与重连都不重复触发", async () => {
+  vi.mocked(api.feishuBotVerifyStatus).mockResolvedValue({ status: "idle" });
+  vi.mocked(api.feishuBotDiagnostics).mockRejectedValue(new Error("网络错误"));
+  const render = async (status: ReturnType<typeof connected> | object) => {
+    await act(async () => root.render(<FeishuPipeline scope="personal" bound canVerify status={status as never} />));
+    await flush();
+  };
+  await render(connected({ state: "connecting", stage: "dial_ws" }));
+  expect(api.feishuBotDiagnostics).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("正在接通飞书…");
+  expect(container.textContent).not.toMatch(/取令牌|长连接|首帧/);
+
+  await render(connected());
+  expect(api.feishuBotDiagnostics).toHaveBeenCalledTimes(1);
+  await render(connected({ state: "reconnecting" }));
+  await render(connected());
+  expect(api.feishuBotDiagnostics).toHaveBeenCalledTimes(1);
+});
+
+test("接通超过 8 秒提示网络较慢", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.mocked(api.feishuBotVerifyStatus).mockResolvedValue({ status: "idle" });
+    await act(async () => root.render(<FeishuPipeline scope="personal" bound canVerify status={connected({ state: "connecting" }) as never} />));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(8100)));
+    expect(container.textContent).toContain("网络较慢，正在重试接通…");
   } finally {
     vi.useRealTimers();
   }
