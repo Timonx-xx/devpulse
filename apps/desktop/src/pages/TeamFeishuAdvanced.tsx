@@ -114,7 +114,7 @@ export function TeamFeishuAdvanced({ hubUrl, cfg, caps, manualGuide, dispatches,
           </Row>
         </>
       )}
-            <Row label="配置摘要">
+            <Row stack label="配置摘要">
               <div className="feishu-status-pills">
                 <span className={"pill " + (caps?.app_id_configured ? "team-st-ok" : "team-st-muted")}>
                   App ID：{caps?.app_id_configured ? `已填${appIdTail ? `（尾号 …${appIdTail}）` : ""}` : "未填"}

@@ -1339,7 +1339,10 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .feishu-uri { max-width: 280px; font-size: 11.5px; color: var(--text-primary); background: var(--fill-hover); padding: 2px 7px; border-radius: 6px; }
 .feishu-callback-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border-radius: var(--r-md); background: var(--bg-editor); border: 1px solid var(--border-subtle); }
 .feishu-callback-code { flex: 1; min-width: 0; font-size: 12px; line-height: 1.5; color: var(--text-primary); overflow-x: auto; white-space: nowrap; }
-.feishu-status-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.feishu-status-pills { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; align-items: stretch; }
+.feishu-status-pills .pill { display: flex; align-items: center; justify-content: flex-start; min-width: 0; padding: 5px 10px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); line-height: 1.45; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.feishu-status-pills .pill.team-st-ok { border-color: var(--success-border); }
+@media (max-width: 560px) { .feishu-status-pills { grid-template-columns: minmax(0, 1fr); } }
 .feishu-hint-warn { font-size: 11.5px; line-height: 1.5; color: var(--warning-text); }
 .feishu-hint-warn code { font-size: 11px; color: var(--text-primary); background: var(--fill-hover); padding: 1px 4px; border-radius: 4px; }
 .feishu-qr-box { display: flex; align-items: flex-start; gap: 16px; padding: 12px; border-radius: var(--r-md); background: var(--bg-canvas); border: 1px solid var(--border-default); margin-top: 6px; flex-wrap: wrap; }

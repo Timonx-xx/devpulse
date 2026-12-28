@@ -289,9 +289,12 @@ test("管理员已建好机器人后直接看总览，专家项折叠；可改�
   expect(container.textContent).not.toMatch(/扫码创建|App ID|替换团队机器人/);
   expect(container.textContent).not.toMatch(JARGON);
 
-  // 2. 浏览器授权开关收在高级设置，确认后同步 Hub
+  // 2. 浏览器授权开关收在高级设置，确认后同步 Hub；配置摘要使用堆叠行与 4 枚状态标签网格
   await clickText("展开高级与运维设置");
   expect(container.textContent).toContain("d4e5f6");
+  const summaryGrid = container.querySelector(".feishu-status-pills");
+  expect(summaryGrid?.closest(".fr.stack")).not.toBeNull();
+  expect(summaryGrid?.querySelectorAll(".pill")).toHaveLength(4);
   const confirmOauthBtn = [...container.querySelectorAll("button")].find((b) =>
     b.textContent?.includes("我已配置重定向 URL"),
   )!;

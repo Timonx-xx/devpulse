@@ -131,4 +131,14 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     );
     expect(stylesCss).toContain(".nt-stage.narrow-stage .nt-sample-grid { grid-template-columns: minmax(0, 1fr); }");
   });
+
+  test("团队机器人配置摘要采用左对齐两列网格排布且窄屏单列回落", () => {
+    expect(stylesCss).toMatch(
+      /\.feishu-status-pills\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*width:\s*100%;/,
+    );
+    expect(stylesCss).toMatch(
+      /\.feishu-status-pills \.pill\s*\{[^}]*justify-content:\s*flex-start;[^}]*text-align:\s*left;/,
+    );
+    expect(stylesCss).toContain("@media (max-width: 560px) { .feishu-status-pills { grid-template-columns: minmax(0, 1fr); } }");
+  });
 });
