@@ -13,6 +13,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
+
+export const BEGINNER_MANUAL_URL = "https://timonx-xx.github.io/devpulse/";
 import { api, errText, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
 import { displayVersion } from "../version";
 import { actions, toast, toastError, useStore } from "../store";
@@ -2004,6 +2006,18 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
             )}
           </div>
         )}
+      </Group>
+
+      <Group title="使用帮助" note="图文版在线手册随时可查，涵盖安装向导、连接 Agent、飞书个人/成员/管理员三路径绑定与常见问题。">
+        <Row label="新手图文入门手册" desc="在浏览器中一键打开在线图文手册（含真实界面截图与逐步说明）">
+          <button
+            type="button"
+            className="btn small primary"
+            onClick={() => openUrl(BEGINNER_MANUAL_URL).catch((e) => toastError(e, "打开新手入门手册失败"))}
+          >
+            <Icon name="book" size={13} />打开新手入门手册
+          </button>
+        </Row>
       </Group>
 
       <Group title="反馈与诊断" note="自动采集版本提交号、OS、Agent 与模型、配置自检、Hub 与飞书连接状态、状态流转与脱敏日志尾部，不含路径用户名、源码、对话或凭据。">
